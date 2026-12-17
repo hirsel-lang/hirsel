@@ -3,6 +3,7 @@ use super::grants::StartupRole;
 use super::startup::LauncherService;
 use super::{Metadata, OsConfig, OsStr, OsStrExt, OwnedFd, Path, StartupError, bytes, io};
 use crate::host::front_rights::FrontRights;
+use hirsel_core_ids::foreign_settings::{ForeignSettings, HELPER_STACK, WASM_STACK, WIDTH};
 use hirsel_core_ids::launch::GrantKind;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -262,6 +263,56 @@ fn configure_place(
     Ok(launch)
 }
 
+fn invalid_option() -> io::Error {
+    io::Error::from_raw_os_error(libc::EINVAL)
+}
+
+// Match unsigned decimal launch operands, including an optional leading '+'.
+#[inline(never)]
+fn decimal(bytes: &[u8]) -> Option<u64> {
+    let digits = bytes.strip_prefix(b"+").unwrap_or(bytes);
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value = 0u64;
+    for &byte in digits {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u64::from(digit))?;
+    }
+    Some(value)
+}
+
+#[inline(never)]
+fn validate_hex(text: &[u8]) -> io::Result<()> {
+    hex_pairs(text)?.try_for_each(|byte| byte.map(drop))
+}
+
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
+#[inline(never)]
+fn set_foreign(assignment: &[u8], foreign: &mut [Option<u64>; 3]) -> io::Result<()> {
+    let text = std::str::from_utf8(assignment).map_err(io::Error::other)?;
+    let (key, value) = text
+        .split_once('=')
+        .ok_or_else(|| io::Error::other("expected qualified setting=value"))?;
+    let (field, slot) = [WIDTH, HELPER_STACK, WASM_STACK]
+        .into_iter()
+        .zip(foreign)
+        .find(|(field, _)| field.key == key)
+        .ok_or_else(|| io::Error::other(format!("unknown native host setting {key}")))?;
+    let parsed = decimal(value.as_bytes())
+        .ok_or_else(|| io::Error::other(format!("{key} requires a u64")))?;
+    if slot
+        .replace(field.check(parsed).map_err(io::Error::other)?)
+        .is_some()
+    {
+        return Err(io::Error::other(format!("repeated setting {key}")));
+    }
+    Ok(())
+}
+
 #[cfg_attr(hirsel_runtime_size, optimize(size))]
 #[inline(never)]
 pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
@@ -296,7 +347,6 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
     let mut classes = Vec::new();
     let mut caller_birth = None;
     let mut prefix = 0;
-    use hirsel_core_ids::foreign_settings::{ForeignSettings, HELPER_STACK, WASM_STACK, WIDTH};
     let mut foreign = [None; 3];
     let compiler_worker = (!OUTPUT_ONLY
         && config.grant_mask & GrantKind::Compiler.bit() != 0
@@ -324,9 +374,9 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
                 .ok()
                 .and_then(|fd| fd.parse::<i32>().ok())
                 .filter(|fd| *fd >= hirsel_test_platform::fault::disk::MIN_FD)
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+                .ok_or_else(invalid_option)?;
             if prefix != 0 || fault_disk.replace(fd).is_some() {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                return Err(invalid_option().into());
             }
             prefix += 1;
             continue;
@@ -336,9 +386,9 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
             let fd = std::str::from_utf8(fd)
                 .ok()
                 .and_then(|fd| fd.parse().ok())
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+                .ok_or_else(invalid_option)?;
             if OUTPUT_ONLY || prefix != 0 || fault_wire.replace(fd).is_some() {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                return Err(invalid_option().into());
             }
             prefix += 1;
             continue;
@@ -347,40 +397,19 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
         if let Some(attempt) =
             argument.strip_prefix(hirsel_test_platform::fault::INSTALL_FLAG.as_bytes())
         {
-            let attempt = std::str::from_utf8(attempt)
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
+            let attempt = decimal(attempt)
                 .filter(|value| *value != 0)
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+                .ok_or_else(invalid_option)?;
             if fault_install.replace(attempt).is_some() {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                return Err(invalid_option().into());
             }
             prefix += 1;
             continue;
         }
         if let Some(assignment) = argument.strip_prefix(b"--hirsel-set=") {
-            let text = std::str::from_utf8(assignment).map_err(io::Error::other)?;
-            let (key, value) = text
-                .split_once('=')
-                .ok_or_else(|| io::Error::other("expected qualified setting=value"))?;
-            let (field, slot) = [WIDTH, HELPER_STACK, WASM_STACK]
-                .into_iter()
-                .zip(&mut foreign)
-                .find(|(field, _)| field.key == key)
-                .ok_or_else(|| io::Error::other(format!("unknown native host setting {key}")))?;
-            let parsed = value
-                .parse()
-                .map_err(|_| io::Error::other(format!("{key} requires a u64")))?;
-            if slot
-                .replace(field.check(parsed).map_err(io::Error::other)?)
-                .is_some()
-            {
-                return Err(io::Error::other(format!("repeated setting {key}")).into());
-            }
+            set_foreign(assignment, &mut foreign)?;
         } else if !OUTPUT_ONLY && let Some(value) = argument.strip_prefix(b"--hirsel-cores=") {
-            let count = std::str::from_utf8(value)
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok());
+            let count = decimal(value).and_then(|value| u32::try_from(value).ok());
             if cores_seen || count.is_none() || count != config.cores_grant() {
                 return Err(io::Error::other(
                     "Cores count differs from the image grant or is repeated",
@@ -409,7 +438,7 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
             exec_approvals.push(approval);
         } else if argument == b"--hirsel-describe" || argument == b"--hirsel-preview" {
             if describe_mode {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                return Err(invalid_option().into());
             }
             describe_mode = true;
             preview_mode = argument == b"--hirsel-preview";
@@ -417,27 +446,21 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
             if move_envelope.is_some()
                 || value.len() > 2 * hirsel_core_ids::launch::MAX_MOVE_ENVELOPE
             {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                return Err(invalid_option().into());
             }
-            let mut digits = hex_pairs(value)?;
             move_envelope = Some(if OUTPUT_ONLY {
-                digits.try_for_each(|byte| byte.map(drop))?;
+                validate_hex(value)?;
                 Vec::new()
             } else {
-                digits.collect::<io::Result<Vec<_>>>()?
+                hex_pairs(value)?.collect::<io::Result<Vec<_>>>()?
             });
         } else if let Some(value) = argument.strip_prefix(b"--hirsel-install-child=") {
-            install_child = Some(
-                std::str::from_utf8(value)
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?,
-            );
+            install_child = Some(decimal(value).ok_or_else(invalid_option)?);
             prefix += 1;
             break;
         } else if let Some(value) = argument.strip_prefix(b"--hirsel-install-predecessor=") {
             if install_predecessor.is_some() {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                return Err(invalid_option().into());
             }
             install_predecessor = Some(prepare_hex(value)?);
         } else if argument == b"--hirsel-dev-install" {
@@ -450,61 +473,48 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
             break;
         } else if let Some(value) = argument.strip_prefix(b"--hirsel-asset-generation=") {
             if asset_generation.replace(prepare_hex(value)?).is_some() {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                return Err(invalid_option().into());
             }
         } else if let Some(value) = argument.strip_prefix(b"--hirsel-generation=") {
-            let parsed = std::str::from_utf8(value)
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            let parsed = decimal(value).ok_or_else(invalid_option)?;
             if generation.replace(parsed).is_some() {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                return Err(invalid_option().into());
             }
         } else if argument == b"--hirsel-wake" {
             if wake {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                return Err(invalid_option().into());
             }
             wake = true;
         } else if argument == b"--hirsel-wake-phases" {
             if wake_phases {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                return Err(invalid_option().into());
             }
             wake_phases = true;
         } else if let Some(value) = argument.strip_prefix(b"--hirsel-idle=") {
             if idle_ms.is_some() {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                return Err(invalid_option().into());
             }
-            let idle = std::str::from_utf8(value)
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
+            let idle = decimal(value)
                 .filter(|idle| *idle != 0)
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+                .ok_or_else(invalid_option)?;
             idle_ms = Some(idle);
         } else if let Some(value) = argument.strip_prefix(b"--hirsel-store-id=") {
-            let parsed = std::str::from_utf8(value).ok().and_then(|value| {
-                if value.len() != 32 || !value.as_bytes().iter().all(u8::is_ascii_hexdigit) {
-                    return None;
-                }
-                let (hi, lo) = value.split_at(16);
-                Some((
-                    u64::from_str_radix(hi, 16).ok()?,
-                    u64::from_str_radix(lo, 16).ok()?,
-                ))
+            let parsed = prepare_hex::<16>(value).ok().map(|bytes| {
+                let id = u128::from_be_bytes(bytes);
+                ((id >> 64) as u64, id as u64)
             });
             if store_id.is_some() || parsed.is_none() {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                return Err(invalid_option().into());
             }
             store_id = parsed;
         } else if let Some(value) = argument.strip_prefix(b"--hirsel-witness=") {
             if witness.is_some() {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                return Err(invalid_option().into());
             }
             witness = Some(
-                std::str::from_utf8(value)
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
+                decimal(value)
                     .filter(|version| *version != 0)
-                    .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?,
+                    .ok_or_else(invalid_option)?,
             );
         } else if let Some(value) = argument.strip_prefix(b"--hirsel-caller=") {
             let birth = std::str::from_utf8(value).map_err(io::Error::other)?;
@@ -516,14 +526,11 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
                 classes.push(class);
             }
         } else if let Some(value) = argument.strip_prefix(b"--hirsel-n-place=") {
-            let bytes = std::str::from_utf8(value)
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            let bytes = decimal(value).ok_or_else(invalid_option)?;
             if (config.place != 0 && bytes > config.root_limit)
                 || launch_allowance.replace(bytes).is_some()
             {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                return Err(invalid_option().into());
             }
         } else {
             break;
@@ -531,7 +538,7 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
         prefix += 1;
     }
     if move_envelope.is_some() && !wake && install_child.is_none() && !dev_install {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+        return Err(invalid_option().into());
     }
     let allowance = launch_allowance.or(image_allowance);
     let [width, helper_stack, wasm_stack] = foreign;
@@ -574,84 +581,71 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
 }
 
 #[inline(never)]
+fn class_field<'a>(remaining: &mut Option<&'a str>) -> io::Result<&'a str> {
+    let text = remaining.take().ok_or_else(invalid_option)?;
+    if let Some(end) = text.as_bytes().iter().position(|&byte| byte == b':') {
+        // An ASCII delimiter lies on a UTF-8 character boundary.
+        let (field, tail) = text.split_at(end);
+        *remaining = Some(&tail[1..]);
+        Ok(field)
+    } else {
+        Ok(text)
+    }
+}
+
+fn class_number(remaining: &mut Option<&str>) -> io::Result<u64> {
+    decimal(class_field(remaining)?.as_bytes()).ok_or_else(invalid_option)
+}
+
+fn class_u32(remaining: &mut Option<&str>) -> io::Result<u32> {
+    u32::try_from(class_number(remaining)?).map_err(|_| invalid_option())
+}
+
+#[inline(never)]
 #[cfg_attr(hirsel_runtime_size, optimize(size))]
 fn parse_class<const OUTPUT_ONLY: bool>(
     value: &[u8],
 ) -> Result<Option<hirsel_core_ids::launch::LaunchClass>, StartupError> {
-    let text =
-        std::str::from_utf8(value).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let mut parts = text.split(':');
-    let param = parts
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let tag_hex = parts
-        .next()
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let bound = parts
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let fence_hex = parts
-        .next()
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let key_bytes = parts
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let seed_bytes = parts
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let origin_hex = parts
-        .next()
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let name_hex = parts
-        .next()
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let incarnation = parts
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let room = parts
-        .next()
-        .and_then(hirsel_core_ids::launch::LaunchRoom::parse_argument)
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let tenant_hex = parts
-        .next()
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let hub_hex = parts
-        .next()
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let hub_incarnation = parts
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    if parts.next().is_some() {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+    let text = std::str::from_utf8(value).map_err(|_| invalid_option())?;
+    let mut parts = Some(text);
+    let param = class_u32(&mut parts)?;
+    let tag_hex = class_field(&mut parts)?;
+    let bound = class_u32(&mut parts)?;
+    let fence_hex = class_field(&mut parts)?;
+    let key_bytes = class_u32(&mut parts)?;
+    let seed_bytes = class_u32(&mut parts)?;
+    let origin_hex = class_field(&mut parts)?;
+    let name_hex = class_field(&mut parts)?;
+    let incarnation = class_number(&mut parts)?;
+    let room = hirsel_core_ids::launch::LaunchRoom::parse_argument(class_field(&mut parts)?)
+        .ok_or_else(invalid_option)?;
+    let tenant_hex = class_field(&mut parts)?;
+    let hub_hex = class_field(&mut parts)?;
+    let hub_incarnation = class_number(&mut parts)?;
+    if parts.is_some() {
+        return Err(invalid_option().into());
     }
     let tag: [u8; 5] = prepare_hex(tag_hex.as_bytes())?;
     if OUTPUT_ONLY {
         // The output-only entry validates the launch words before discarding them.
         // Reuse a single buffer for UTF-8 validation of the encoded text fields.
-        hex_pairs(fence_hex.as_bytes())?.try_for_each(|byte| byte.map(drop))?;
+        validate_hex(fence_hex.as_bytes())?;
         let mut bytes = Vec::new();
         for field in [origin_hex, name_hex, tenant_hex, hub_hex] {
             bytes.clear();
             for byte in hex_pairs(field.as_bytes())? {
                 bytes.push(byte?);
             }
-            std::str::from_utf8(&bytes).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+            std::str::from_utf8(&bytes).map_err(|_| invalid_option())?;
         }
         return Ok(None);
     }
     let fence = hex_pairs(fence_hex.as_bytes())?.collect::<io::Result<Vec<u8>>>()?;
     let origin = hex_pairs(origin_hex.as_bytes())?.collect::<io::Result<Vec<u8>>>()?;
-    let front_origin =
-        String::from_utf8(origin).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let front_origin = String::from_utf8(origin).map_err(|_| invalid_option())?;
     let text = |hex: &str| -> io::Result<String> {
         let raw = hex_pairs(hex.as_bytes())?.collect::<io::Result<Vec<u8>>>()?;
-        String::from_utf8(raw).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+        String::from_utf8(raw).map_err(|_| invalid_option())
     };
     let name = text(name_hex)?;
     let tenant = text(tenant_hex)?;

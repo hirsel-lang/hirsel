@@ -274,6 +274,7 @@ fn advance_window(ctx: &mut Context, count: u64, debit: u64) -> Option<u64> {
 
 impl NestedWork {
     /// The caller has returned the window and holds the paid row.
+    #[inline(never)]
     unsafe fn advance_flushed(context: *mut Context, count: u64, site: u64) -> Option<u64> {
         // SAFETY: no borrow spans a checkpoint. Restore the window even on cancellation.
         unsafe {
@@ -390,6 +391,23 @@ pub unsafe fn run_work(
             }
             return true;
         };
+        run_split_work(context, work, units, site, count, &mut run)
+    }
+}
+
+// Strict hits keep the leaf operation inline. A split row shares the cursor
+// and checkpoint loop across operations and runs the same leaf for each span.
+#[inline(never)]
+unsafe fn run_split_work(
+    context: *mut Context,
+    work: Work,
+    units: u64,
+    site: u64,
+    count: u64,
+    run: &mut dyn FnMut(std::ops::Range<u64>),
+) -> bool {
+    // SAFETY: the live cursor is private and no context borrow spans a switch.
+    unsafe {
         let Some(mut row) = WorkCursor::begin_outside_window(context, work, units, site, count)
         else {
             return false;
