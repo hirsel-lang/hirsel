@@ -15,10 +15,39 @@ use std::sync::Arc;
 pub(crate) struct ReleaseTable {
     pub(super) image: Option<ContentHash>,
     pub(super) files: Vec<(Arc<str>, ContentHash, bool)>,
-    pub(super) rows: Vec<Box<UnitRow>>,
+    instances: Vec<Identity>,
+    pub(super) rows: Vec<Option<Box<UnitRow>>>,
     pub(super) roots: BTreeMap<Identity, RootBody>,
     pub(super) classes: Vec<(ContentHash, Option<InlineGroup>)>,
     pub(super) groups: Option<Groups>,
+}
+
+impl ReleaseTable {
+    /// Rows and the plan's address mask use the same positions. A changed
+    /// closure invalidates the plan, but surviving identities can still
+    /// supply units after the normal record, value and source checks.
+    pub(super) fn align(&mut self, instances: &[Identity]) {
+        if self.instances == instances {
+            return;
+        }
+        self.groups = None;
+        if !self.rows.is_empty() {
+            let mut old = self
+                .instances
+                .iter()
+                .zip(std::mem::take(&mut self.rows))
+                .peekable();
+            self.rows = instances
+                .iter()
+                .map(|id| {
+                    while old.next_if(|(prior, _)| *prior < id).is_some() {}
+                    old.next_if(|(prior, _)| *prior == id)
+                        .and_then(|(_, row)| row)
+                })
+                .collect();
+        }
+        instances.clone_into(&mut self.instances);
+    }
 }
 
 /// Entry and factory annexes carry request-specific declarations. Retain
@@ -42,7 +71,6 @@ impl RootBody {
 /// body, function and value hashes, and the files its anchored items are in.
 /// Equal inputs make an equal annex, as sites resolve by file path and offset.
 pub(super) struct UnitRow {
-    pub(super) identity: Identity,
     pub(super) record: Option<ContentHash>,
     pub(super) body: ContentHash,
     pub(super) function: hirsel_core_ir::FuncId,
@@ -77,7 +105,8 @@ impl UnitRow {
 }
 
 pub(crate) struct Groups {
-    instances: Vec<Identity>,
+    roots: Vec<Identity>,
+    pub(super) addressed: Vec<bool>,
     rows: Vec<Row>,
     foreign: BTreeMap<Identity, ContentHash>,
     pub(super) plan: GroupPlan,
@@ -89,6 +118,20 @@ struct Row {
     slots: Arc<[Identity]>,
     signatures: Arc<CodeSignatures>,
     adapters: Arc<[Adapter]>,
+}
+
+pub(super) fn addressed(
+    instances: &[Identity],
+    addresses: &BTreeMap<Identity, ContentHash>,
+) -> Vec<bool> {
+    let mut keys = addresses.keys().peekable();
+    instances
+        .iter()
+        .map(|id| {
+            while keys.next_if(|key| *key < id).is_some() {}
+            keys.peek() == Some(&id)
+        })
+        .collect()
 }
 
 impl Groups {
@@ -112,7 +155,8 @@ impl Groups {
             })
             .collect();
         Some(Self {
-            instances: instances.to_vec(),
+            roots: roots.to_vec(),
+            addressed: addressed(instances, &plan.addresses()),
             rows,
             foreign: materialized.foreign_addresses.clone(),
             plan,
@@ -123,8 +167,13 @@ impl Groups {
     /// validation and the prior strongly connected components. Read those
     /// fields only on changed definitions; a materialised instance is a
     /// function of its identity and published definition record.
-    pub(super) fn update(&mut self, instances: &[Identity], materialized: &InstanceSet) -> bool {
-        if self.instances != instances || self.foreign != materialized.foreign_addresses {
+    pub(super) fn update(
+        &mut self,
+        roots: &[Identity],
+        instances: &[Identity],
+        materialized: &InstanceSet,
+    ) -> bool {
+        if self.roots != roots || self.foreign != materialized.foreign_addresses {
             return false;
         }
         let mut changed = Vec::new();

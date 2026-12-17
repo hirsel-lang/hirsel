@@ -65,8 +65,9 @@ impl ReleaseUnitsProduct for CheckProduct {
             } else {
                 table.roots.clear();
             }
+            table.align(instances);
         }
-        let (previous, previous_files) = match table.as_deref_mut() {
+        let (mut previous, previous_files) = match table.as_deref_mut() {
             Some(table) if reusable && table.image == image => (
                 std::mem::take(&mut table.rows),
                 std::mem::take(&mut table.files),
@@ -79,7 +80,6 @@ impl ReleaseUnitsProduct for CheckProduct {
             }
             _ => (Vec::new(), Vec::new()),
         };
-        let mut previous = previous.into_iter().peekable();
         let factory_of = |identity: &Identity| {
             self.serving_selection
                 .as_ref()
@@ -121,9 +121,9 @@ impl ReleaseUnitsProduct for CheckProduct {
             let row = match (reusable, index) {
                 (true, Some(index)) if identity != entry && factory_of(identity).is_none() => {
                     let meta = materialized.meta_at(idx, identity);
-                    while previous.next_if(|row| row.identity < *identity).is_some() {}
                     previous
-                        .next_if(|row| row.identity == *identity)
+                        .get_mut(idx)
+                        .and_then(Option::take)
                         .filter(|row| row.same_instance(meta))
                         .and_then(|row| {
                             if row.files.iter().all(|&file| valid_files[file as usize]) {
@@ -280,11 +280,9 @@ impl ReleaseUnitsProduct for CheckProduct {
             at.dedup();
             at.into_boxed_slice()
         };
-        let unit_row = |identity: &Identity,
-                        instance: &crate::instances::InstanceBody,
+        let unit_row = |instance: &crate::instances::InstanceBody,
                         anchored: &[DefPath],
                         memo: ContentHash| UnitRow {
-            identity: identity.clone(),
             record: instance.product.as_ref().map(|product| product.record),
             body: instance.body,
             function: instance.function,
@@ -303,7 +301,10 @@ impl ReleaseUnitsProduct for CheckProduct {
         let mut raw_bodies = BTreeMap::new();
         let mut deferred_bodies: FxHashMap<ContentHash, (u32, Arc<crate::instances::RecipeWalk>)> =
             FxHashMap::default();
-        let mut next = Vec::with_capacity(instances.len());
+        let mut next = Vec::new();
+        if reusable {
+            next.resize_with(instances.len(), || None);
+        }
         for (idx, ((identity, anchored), kept)) in
             instances.iter().zip(&anchored).zip(kept).enumerate()
         {
@@ -313,7 +314,7 @@ impl ReleaseUnitsProduct for CheckProduct {
                         *file = prev_to_next[*file as usize];
                     }
                     memos.insert(identity.clone(), (row.memo, memo));
-                    next.push(row);
+                    next[idx] = Some(row);
                     continue;
                 }
                 Some((None, mut row)) => {
@@ -337,8 +338,8 @@ impl ReleaseUnitsProduct for CheckProduct {
                             Arc::clone(prior),
                         ),
                     );
-                    codes.push((identity, made.code));
-                    next.push(row);
+                    codes.push((idx, made.code));
+                    next[idx] = Some(row);
                     continue;
                 }
                 None => (),
@@ -367,8 +368,8 @@ impl ReleaseUnitsProduct for CheckProduct {
                     files.as_ref().unwrap(),
                 )?;
                 raw_bodies.insert(made.code.body.hash, (body.clone(), bytes));
-                codes.push((identity, made.code));
-                next.push(row);
+                codes.push((idx, made.code));
+                next[idx] = Some(row);
                 continue;
             }
             let instance = || {
@@ -388,7 +389,7 @@ impl ReleaseUnitsProduct for CheckProduct {
                     {
                         memos.insert(identity.clone(), (key, memo));
                         if reusable {
-                            next.push(Box::new(unit_row(identity, instance(), anchored, key)));
+                            next[idx] = Some(Box::new(unit_row(instance(), anchored, key)));
                         }
                         continue;
                     }
@@ -460,14 +461,14 @@ impl ReleaseUnitsProduct for CheckProduct {
                 )
             };
             if let Some(key) = memo.filter(|_| reusable) {
-                let mut row = unit_row(identity, instance(), anchored, key);
+                let mut row = unit_row(instance(), anchored, key);
                 let rebind = (retain_roots && row.files.iter().any(|&i| next_files[i as usize].2))
                     .then(|| (body.clone(), Arc::clone(&instance().pass.sites)));
                 row.made = Some(Made { code, rebind });
-                next.push(Box::new(row));
+                next[idx] = Some(Box::new(row));
             }
             raw_bodies.insert(code.body.hash, (body.clone(), annex_bytes));
-            codes.push((identity, code));
+            codes.push((idx, code));
             if let Some(module) = module {
                 units.insert(
                     identity.clone(),
@@ -488,13 +489,15 @@ impl ReleaseUnitsProduct for CheckProduct {
         let _phase = crate::meter::trace::span("release unit groups");
         let mut groups = Vec::new();
         let mut inline_groups = Vec::new();
-        let addresses = if let Some(table) = table.as_deref_mut() {
+        let cold_membership;
+        let (addresses, addressed) = if let Some(table) = table.as_deref_mut() {
             if reusable {
-                crate::meter::trace::count("release table rows", next.len() as u64);
+                let mut retained = 0;
                 // Charge retained source units against one chunk of uncompressed
                 // input per table, including rows carried over from prior edits.
                 let mut remaining = crate::code_admission::packed::PACK_CHUNK_RAW_CAP as u64;
-                for row in &mut next {
+                for row in next.iter_mut().flatten() {
+                    retained += 1;
                     if let Some(made) = &mut row.made
                         && made.rebind.is_some()
                     {
@@ -506,6 +509,7 @@ impl ReleaseUnitsProduct for CheckProduct {
                         }
                     }
                 }
+                crate::meter::trace::count("release table rows", retained);
                 table.files = next_files;
                 table.rows = next;
                 table.roots = next_roots;
@@ -513,7 +517,7 @@ impl ReleaseUnitsProduct for CheckProduct {
             if !table
                 .groups
                 .as_mut()
-                .is_some_and(|groups| groups.update(instances, materialized))
+                .is_some_and(|groups| groups.update(roots, instances, materialized))
             {
                 table.groups = Some(
                     super::recipe_groups::Groups::new(roots, instances, materialized)
@@ -526,7 +530,8 @@ impl ReleaseUnitsProduct for CheckProduct {
                 groups: plan,
                 ..
             } = table;
-            let plan = &plan.as_ref().unwrap().plan;
+            let retained = plan.as_ref().unwrap();
+            let plan = &retained.plan;
             // GroupPlan keeps frame order across body edits. A changed
             // graph can reorder frames, so always compare the content hash.
             let mut count = 0;
@@ -543,7 +548,7 @@ impl ReleaseUnitsProduct for CheckProduct {
                 count += 1;
             }
             classes.truncate(count);
-            plan.addresses()
+            (plan.addresses(), &retained.addressed)
         } else {
             let mut pending = Vec::new();
             let addresses = materialized
@@ -561,19 +566,18 @@ impl ReleaseUnitsProduct for CheckProduct {
                     None => groups.push(store.put_addressed(ObjectKind::Group, *hash, bytes)?),
                 }
             }
-            Arc::new(addresses)
+            cold_membership = super::recipe_groups::addressed(instances, &addresses);
+            (Arc::new(addresses), &cold_membership)
         };
         groups.sort_unstable_by_key(|group| group.hash);
         inline_groups.sort_unstable_by_key(|group| group.hash);
         units.retain(|identity, _| addresses.contains_key(identity));
         crate::meter::trace::count("release assembly units", units.len() as u64);
-        let mut addressed = addresses.keys().peekable();
-        codes.retain(|&(identity, _)| {
-            while addressed.peek().is_some_and(|&id| id < identity) {
-                addressed.next();
-            }
-            addressed.peek().is_some_and(|&id| id == identity)
-        });
+        let codes = codes
+            .into_iter()
+            .filter(|(i, _)| addressed[*i])
+            .map(|(i, code)| (&instances[i], code))
+            .collect();
         memos.retain(|identity, _| addresses.contains_key(identity));
         Ok(Released {
             units,
