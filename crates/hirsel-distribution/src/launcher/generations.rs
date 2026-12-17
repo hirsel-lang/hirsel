@@ -18,6 +18,7 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::Seek,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -292,14 +293,21 @@ pub(super) fn ensure(
     admit(home, release, &admission, authority).map(|(lease, _)| lease)
 }
 
-fn supplied(path: &Path, release: &Release) -> Result<File> {
+fn supplied(path: &Path, release: &Release, copy: &mut File) -> Result<()> {
     let refused = |mut failure: Failure| {
         if failure.code == Code::IntegrityFailure {
             failure.field = Some("archive");
         }
         failure
     };
-    let input = File::open(path).map_err(fsx::io_failure("open supplied archive"))?;
+    let input = File::from(
+        rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(fsx::fs("open supplied archive"))?,
+    );
     let metadata = input
         .metadata()
         .map_err(fsx::io_failure("inspect supplied archive"))?;
@@ -314,16 +322,14 @@ fn supplied(path: &Path, release: &Release) -> Result<File> {
             release.size
         ))));
     }
-    let mut copy =
-        tempfile::tempfile().map_err(fsx::io_failure("create anonymous archive scratch"))?;
     let digest =
-        crate::transport::stream(input, None, release.size, &name, &mut copy).map_err(refused)?;
+        crate::transport::stream(input, None, release.size, &name, copy).map_err(refused)?;
     if digest != release.archive {
         return Err(refused(Failure::integrity(format!(
             "supplied {name} differs from the signed archive digest"
         ))));
     }
-    Ok(copy)
+    Ok(())
 }
 
 pub(super) fn admit(
@@ -351,109 +357,223 @@ pub(super) fn admit(
             "the export destination already exists",
         ));
     }
-    // Provenance and export read the compressed bytes of an installed tree too.
-    let bytes = admission.provenance.is_some() || admission.export.is_some();
+    let bytes =
+        admission.archive.is_some() || admission.provenance.is_some() || admission.export.is_some();
     if !bytes && let Some(dir) = lease(home, super::state(home)?.as_ref(), release)? {
         return Ok((dir, Reuse::Installed));
     }
-    let plan = plan(release);
-    let state = super::state(home)?;
-    let cache = state
-        .as_ref()
-        .map(|dir| fsx::owned_dir(dir, "archives", None))
-        .transpose()?
-        .flatten();
-    let name = release.archive.to_string();
-    let cached = cache
-        .as_ref()
-        .map(|dir| fsx::open_owned_file(dir, &name))
-        .transpose()?
-        .flatten();
-    let (mut archive, source) = match (admission.archive, cached) {
-        (Some(path), _) => (supplied(path, release)?, Reuse::Archive),
-        (None, Some(mut file)) => {
-            if bytes {
-                // Extraction checks this digest only for a tree it publishes.
-                let digest = crate::transport::stream(
-                    &mut file,
-                    None,
-                    release.size,
-                    &plan.asset,
-                    std::io::sink(),
-                )?;
-                if digest != release.archive {
-                    return Err(Failure::integrity(
-                        "retained archive differs from the signed archive digest",
-                    ));
-                }
-            }
-            (file, Reuse::Store)
-        }
-        (None, None) if admission.offline => return Err(missing(release)),
-        (None, None) => {
-            let mut file = tempfile::tempfile()
-                .map_err(fsx::io_failure("create anonymous archive scratch"))?;
-            let mut limits = ArchiveLimits::default();
-            limits.compressed = limits.compressed.min(release.size);
-            authority.assets.download_to(&plan, limits, &mut file)?;
-            (file, Reuse::None)
-        }
-    };
-    if archive
-        .metadata()
-        .map_err(fsx::io_failure("inspect archive size"))?
-        .len()
-        != release.size
-    {
+    if release.size > ArchiveLimits::default().compressed {
         return Err(Failure::integrity(
-            "archive length differs from signed host size",
+            "compressed archive exceeds its byte limit",
         ));
     }
     let locked = super::lock(home, true)?.expect("created manager home");
-    let installed = lease(home, Some(locked.state()), release)?;
+    let state = locked.state();
+    let installed = lease(home, Some(state), release)?;
     if !bytes && let Some(dir) = installed {
         return Ok((dir, Reuse::Installed));
     }
-    catalog::recheck(&locked, authority, release)?;
-    let cache =
-        fsx::owned_dir(locked.state(), "archives", Some(0o700))?.expect("created archive cache");
-    if source != Reuse::Store {
-        archive
-            .rewind()
-            .map_err(fsx::io_failure("rewind verified archive"))?;
-        fsx::write_file(&cache, &name, 0o600, |output| {
-            std::io::copy(&mut archive, output).map_err(fsx::io_failure("retain verified archive"))
-        })?;
-        collect_archives(&cache)?;
-    }
-    if let Some(token) = admission.provenance {
-        let retained = locked.prefix().join(STATE).join("archives").join(&name);
-        authority.provenance.verify(&retained, release, token)?;
-    }
-    let reuse = if installed.is_some() {
-        Reuse::Installed
+    let name = release.archive.to_string();
+    let cached = if admission.archive.is_none()
+        && let Some(cache) = fsx::owned_dir(state, "archives", None)?
+    {
+        fsx::open_owned_file(&cache, &name)?
     } else {
-        source
+        None
     };
-    let dir = match installed {
-        Some(dir) => dir,
-        None => {
-            publish(&locked, release, &mut archive, authority.hooks)?;
-            lease(home, Some(locked.state()), release)?.ok_or_else(|| missing(release))?
+    let (mut file, source) = if let Some(file) = cached {
+        (file, Reuse::Store)
+    } else {
+        if admission.archive.is_none() && admission.offline {
+            return Err(missing(release));
         }
+        let file = stage_archive(&locked, release, admission, authority)?;
+        (
+            file,
+            if admission.archive.is_some() {
+                Reuse::Archive
+            } else {
+                Reuse::None
+            },
+        )
     };
-    if let Some(path) = admission.export {
-        let mut retained = fsx::open_owned_file(&cache, &name)?.ok_or_else(|| missing(release))?;
-        let mut output = File::options()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(fsx::io_failure("create exported archive"))?;
-        std::io::copy(&mut retained, &mut output)
-            .and_then(|_| output.sync_all())
-            .map_err(fsx::io_failure("write exported archive"))?;
+    let result = (|| {
+        catalog::recheck(&locked, authority, release)?;
+        let before = file
+            .metadata()
+            .map_err(fsx::io_failure("inspect archive size"))?;
+        if before.len() != release.size {
+            return Err(Failure::integrity(
+                "archive length differs from signed host size",
+            ));
+        }
+        if source == Reuse::Store && (installed.is_some() || admission.provenance.is_some()) {
+            crate::verify_archive(&mut file, release.archive, ArchiveLimits::default())?;
+        }
+        if let Some(token) = admission.provenance {
+            let path = locked.prefix().join(STATE);
+            let archive = if source == Reuse::Store {
+                path.join("archives").join(&name)
+            } else {
+                path.join(STAGED_ARCHIVE)
+            };
+            authority.provenance.verify(&archive, release, token)?;
+        }
+        let cold = installed.is_none();
+        let promote = |file: &File| {
+            let after = file
+                .metadata()
+                .map_err(fsx::io_failure("inspect verified archive"))?;
+            let stamp = |meta: &std::fs::Metadata| {
+                (
+                    meta.len(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                )
+            };
+            if stamp(&before) != stamp(&after) {
+                return Err(Failure::integrity("archive changed during admission"));
+            }
+            if source != Reuse::Store {
+                retain(&locked, &name, file, &after, authority.hooks)?;
+            } else if cold {
+                // A writer could have exited between archive rename and directory sync.
+                let cache =
+                    fsx::owned_dir(state, "archives", None)?.ok_or_else(|| missing(release))?;
+                collect_archives(&cache)?;
+                fsx::sync(state).map_err(fsx::fs("sync recovered archive"))?;
+            }
+            Ok(())
+        };
+        let (dir, reuse) = match installed {
+            Some(dir) => {
+                promote(&file)?;
+                (dir, Reuse::Installed)
+            }
+            None => {
+                publish(&locked, release, &mut file, authority.hooks, promote)?;
+                (
+                    lease(home, Some(state), release)?.ok_or_else(|| missing(release))?,
+                    source,
+                )
+            }
+        };
+        if let Some(path) = admission.export {
+            export(path, release, &mut file)?;
+        }
+        Ok((dir, reuse))
+    })();
+    if result.is_err() {
+        fsx::remove_tree(state, OsStr::new("staging-generation"))?;
+        if source != Reuse::Store {
+            fsx::remove(state, STAGED_ARCHIVE)?;
+        }
     }
-    Ok((dir, reuse))
+    result
+}
+
+pub(super) const STAGED_ARCHIVE: &str = "staging-archive";
+
+fn stage_archive(
+    locked: &Locked,
+    release: &Release,
+    admission: &Admission<'_>,
+    authority: &super::Authority<'_>,
+) -> Result<File> {
+    let state = locked.state();
+    fsx::remove(state, STAGED_ARCHIVE)?;
+    let mut file = File::from(
+        openat(
+            state,
+            STAGED_ARCHIVE,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(fsx::fs("create archive scratch"))?,
+    );
+    let transfer = match admission.archive {
+        Some(path) => supplied(path, release, &mut file),
+        None => authority.assets.download_to(
+            &plan(release),
+            ArchiveLimits {
+                compressed: release.size,
+                ..ArchiveLimits::default()
+            },
+            &mut file,
+        ),
+    };
+    if let Err(error) = transfer {
+        fsx::remove(state, STAGED_ARCHIVE)?;
+        return Err(error);
+    }
+    Ok(file)
+}
+
+fn retain(
+    locked: &Locked,
+    name: &str,
+    file: &File,
+    verified: &std::fs::Metadata,
+    hooks: &dyn crate::Hooks,
+) -> Result<()> {
+    let state = locked.state();
+    let cache = fsx::owned_dir(state, "archives", Some(0o700))?.expect("created archive cache");
+    fsx::sync(file).map_err(fsx::fs("sync verified archive"))?;
+    let same_file = |dir: &OwnedFd, path: &str| -> Result<bool> {
+        let Some(opened) = fsx::open_owned_file(dir, path)? else {
+            return Ok(false);
+        };
+        let meta = opened
+            .metadata()
+            .map_err(fsx::io_failure("inspect archive identity"))?;
+        let identity =
+            |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        Ok(meta.nlink() == 1 && identity(&meta) == identity(verified))
+    };
+    if !same_file(state, STAGED_ARCHIVE)? {
+        return Err(Failure::integrity("verified archive was replaced"));
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "rename between pinned directories, file synced above and both parents below"
+    )]
+    renameat_with(state, STAGED_ARCHIVE, &cache, name, RenameFlags::empty())
+        .map_err(fsx::fs("retain verified archive"))?;
+    hooks.after_archive_rename();
+    if !same_file(&cache, name)? {
+        fsx::remove(&cache, name)?;
+        return Err(Failure::integrity("verified archive was replaced"));
+    }
+    collect_archives(&cache)?;
+    fsx::sync(state).map_err(fsx::fs("sync archive publication"))
+}
+
+fn export(path: &Path, release: &Release, file: &mut File) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut output = tempfile::NamedTempFile::new_in(parent)
+        .map_err(fsx::io_failure("create exported archive"))?;
+    file.rewind()
+        .map_err(fsx::io_failure("rewind verified archive"))?;
+    let digest = crate::transport::stream(
+        file,
+        Some(release.size),
+        release.size,
+        "exported archive",
+        &mut output,
+    )?;
+    if digest != release.archive {
+        return Err(Failure::integrity("exported archive checksum mismatch"));
+    }
+    fsx::sync(output.as_file()).map_err(fsx::fs("sync exported archive"))?;
+    output
+        .persist_noclobber(path)
+        .map_err(|error| Failure::filesystem("publish exported archive", error.error))?;
+    Ok(())
 }
 
 fn publish(
@@ -461,6 +581,7 @@ fn publish(
     release: &Release,
     archive: &mut File,
     hooks: &dyn crate::Hooks,
+    promote: impl FnOnce(&File) -> Result<()>,
 ) -> Result<()> {
     let state = locked.state();
     let owner = owned_id(state)?;
@@ -508,6 +629,7 @@ fn publish(
     };
     fsx::write_record(&dir, RECEIPT, &receipt)?;
     fsx::sync_tree(&dir)?;
+    promote(archive)?;
     let digest = inventory::write(state, release.archive, &members)?;
     #[derive(Deserialize)]
     struct Capabilities {
@@ -661,6 +783,7 @@ pub(super) fn collect(locked: &Locked, dry: bool, quiesced: bool) -> Result<()> 
         collect_archives(&cache)?;
     }
     if !dry {
+        fsx::remove(state, STAGED_ARCHIVE)?;
         fsx::remove_tree(state, OsStr::new("collecting-generation"))?;
         fsx::remove_tree(state, OsStr::new("staging-generation"))?;
     }

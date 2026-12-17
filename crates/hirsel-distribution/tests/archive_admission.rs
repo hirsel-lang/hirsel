@@ -175,7 +175,57 @@ fn archive_admission() {
         let error = extract(&mut file, valid, &parent, OsStr::new(name), cap).unwrap_err();
         assert_eq!(error.code, Code::IntegrityFailure);
         assert!(error.detail.contains(message), "{error:?}");
+        assert!(!root.path().join(name).exists());
     }
+    for (name, path, reason) in [
+        ("depth", "d/".repeat(128) + "f", "depth limit"),
+        ("component", "f".repeat(256), "path exceeds its byte limit"),
+        (
+            "headers",
+            "a".repeat(1 << 20),
+            "headers exceed their byte limit",
+        ),
+    ] {
+        let bytes = archive(|builder| {
+            member(builder, b"real", EntryType::Regular, None, b"fixture");
+            builder
+                .append_pax_extensions([("path", path.as_bytes())])
+                .unwrap();
+            member(builder, b"fallback", EntryType::Regular, None, b"");
+        });
+        let case = tempfile::tempdir().unwrap();
+        let mut input = write_archive(case.path(), &bytes);
+        let error = extract(
+            &mut input,
+            Digest::of(&bytes),
+            &parent,
+            OsStr::new(name),
+            limits,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, Code::IntegrityFailure);
+        assert!(error.detail.contains(reason), "{error:?}");
+        assert!(!root.path().join(name).exists());
+    }
+    let bytes = archive(|builder| {
+        member(builder, b"./", EntryType::Directory, None, b"");
+        member(builder, b"real", EntryType::Regular, None, b"x");
+    });
+    let case = tempfile::tempdir().unwrap();
+    let mut input = write_archive(case.path(), &bytes);
+    let error = extract(
+        &mut input,
+        Digest::of(&bytes),
+        &parent,
+        OsStr::new("root-count"),
+        ArchiveLimits {
+            members: 1,
+            ..limits
+        },
+    )
+    .unwrap_err();
+    assert!(error.detail.contains("member count"), "{error:?}");
+    assert!(!root.path().join("root-count").exists());
 
     for (name, path, kind, target) in [
         (
@@ -235,6 +285,7 @@ fn archive_admission() {
         .unwrap_err();
         assert_eq!(error.code, Code::IntegrityFailure, "{name}: {error:?}");
         assert!(!root.path().join("outside").exists());
+        assert!(!root.path().join(name).exists());
     }
 
     let bytes = archive(|builder| {
@@ -277,6 +328,11 @@ fn archive_admission() {
         .unwrap_err()
         .code,
         Code::IntegrityFailure
+    );
+    assert!(!root.path().join("truncated").exists());
+    assert_eq!(
+        fs::read(stage.join("bin/tool")).unwrap(),
+        b"synthetic darwin-cc"
     );
 }
 

@@ -178,21 +178,44 @@ fn matches(found: &MemberKind, expected: &MemberKind) -> bool {
 
 type InventoryIndex<'a> = BTreeMap<&'a Path, &'a MemberKind>;
 
-fn walk(dir: &OwnedFd, base: &Path, out: &mut Vec<(PathBuf, Option<MemberKind>)>) -> Result<()> {
+fn charge_path(budget: &mut u64, path: &Path) -> Result<()> {
+    *budget = budget
+        .checked_sub(path.as_os_str().len() as u64)
+        .ok_or_else(|| Failure::integrity("generation paths exceed their byte limit"))?;
+    Ok(())
+}
+
+fn walk(
+    dir: &OwnedFd,
+    base: &Path,
+    budget: &mut u64,
+    out: &mut Vec<(PathBuf, Option<MemberKind>)>,
+) -> Result<()> {
     let device = fstat(dir)
         .map_err(fs("inspect generation directory"))?
         .st_dev;
     let uid = rustix::process::geteuid().as_raw();
     let limits = crate::ArchiveLimits::default();
-    for (name, _) in fsx::entries(dir)? {
-        let path = base.join(&name);
+    let mut entries = rustix::fs::Dir::read_from(dir).map_err(fs("list generation directory"))?;
+    while let Some(entry) = entries.next() {
+        use std::os::unix::ffi::OsStrExt;
+        let entry = entry.map_err(fs("list generation directory"))?;
+        let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
+        if name == "." || name == ".." {
+            continue;
+        }
+        let path = base.join(name);
+        crate::archive::check_path_length(&path)?;
+        if path != Path::new(RECEIPT) {
+            charge_path(budget, &path)?;
+        }
         if out.len() > limits.members {
             return Err(Failure::integrity(format!(
                 "generation exceeds the member limit at {}",
                 display_path(&path)
             )));
         }
-        let stat = statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)
+        let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(fs("inspect generation member"))?;
         let kind = FileType::from_raw_mode(stat.st_mode);
         let group_other_write = stat.st_mode as u32 & 0o022;
@@ -201,7 +224,7 @@ fn walk(dir: &OwnedFd, base: &Path, out: &mut Vec<(PathBuf, Option<MemberKind>)>
             && (kind == FileType::Symlink || group_other_write == 0);
         let member = match (kind, protected) {
             (FileType::Directory, true) => {
-                let child = fsx::open_dir(dir, &name).map_err(fs("open generation"))?;
+                let child = fsx::open_dir(dir, name).map_err(fs("open generation"))?;
                 let opened = fstat(&child).map_err(fs("inspect generation directory"))?;
                 if (opened.st_dev, opened.st_ino, opened.st_mode)
                     != (stat.st_dev, stat.st_ino, stat.st_mode)
@@ -213,7 +236,7 @@ fn walk(dir: &OwnedFd, base: &Path, out: &mut Vec<(PathBuf, Option<MemberKind>)>
                     path.clone(),
                     Some(MemberKind::Directory { group_other_write }),
                 ));
-                walk(&child, &path, out)?;
+                walk(&child, &path, budget, out)?;
                 continue;
             }
             (FileType::RegularFile, true)
@@ -221,7 +244,7 @@ fn walk(dir: &OwnedFd, base: &Path, out: &mut Vec<(PathBuf, Option<MemberKind>)>
             {
                 let fd = openat(
                     dir,
-                    name.as_os_str(),
+                    name,
                     OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                     Mode::empty(),
                 )
@@ -242,7 +265,12 @@ fn walk(dir: &OwnedFd, base: &Path, out: &mut Vec<(PathBuf, Option<MemberKind>)>
                 })
             }
             (FileType::Symlink, true) => {
-                fsx::link(dir, &name)?.map(|target| MemberKind::Symlink { target })
+                let target = fsx::link(dir, name)?;
+                if let Some(target) = &target {
+                    crate::archive::check_path_length(target)?;
+                    charge_path(budget, target)?;
+                }
+                target.map(|target| MemberKind::Symlink { target })
             }
             _ => None,
         };
@@ -264,7 +292,8 @@ pub(crate) fn inventory_differences(
         return Err(Failure::integrity("invalid generation inventory"));
     }
     let mut seen = Vec::new();
-    walk(tree, Path::new(""), &mut seen)?;
+    let mut budget = crate::archive::PATH_BYTES;
+    walk(tree, Path::new(""), &mut budget, &mut seen)?;
     let mut differences = Vec::new();
     for (path, kind) in seen {
         if has_receipt && path == Path::new(RECEIPT) && kind.is_some() {
@@ -313,7 +342,8 @@ pub(crate) fn remove_inventory(
         .map(|member| (member.path.as_path(), &member.kind))
         .collect();
     let mut seen = Vec::new();
-    walk(tree, Path::new(""), &mut seen)?;
+    let mut budget = crate::archive::PATH_BYTES;
+    walk(tree, Path::new(""), &mut budget, &mut seen)?;
     for (path, kind) in seen.iter().rev() {
         if path == Path::new(RECEIPT) {
             continue;

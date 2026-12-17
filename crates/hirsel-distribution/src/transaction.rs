@@ -26,6 +26,7 @@ pub trait Hooks {
         Ok(())
     }
     fn after(&self, _barrier: Barrier) {}
+    fn after_archive_rename(&self) {}
 }
 
 impl Hooks for () {}

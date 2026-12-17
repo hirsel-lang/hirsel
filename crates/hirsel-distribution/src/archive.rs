@@ -24,6 +24,19 @@ const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC);
 const HEADERS_LIMIT: u64 = 1024 * 1024;
 const BLOCK: u64 = 512;
+pub(crate) const PATH_BYTES: u64 = 64 << 20;
+const MAX_PATH: usize = 4095;
+const MAX_DEPTH: usize = 128;
+
+pub(crate) fn check_path_length(path: &Path) -> Result<()> {
+    if path.as_os_str().len() > MAX_PATH || path.iter().any(|name| name.len() > 255) {
+        return Err(Failure::integrity("archive path exceeds its byte limit"));
+    }
+    if path.iter().count() > MAX_DEPTH {
+        return Err(Failure::integrity("archive path exceeds its depth limit"));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 pub struct ArchiveLimits {
@@ -108,8 +121,8 @@ pub fn verify_archive(file: &mut File, expected: Digest, limits: ArchiveLimits) 
 }
 
 /// Verify the same private archive descriptor used for admission. Create a
-/// fresh stage relative to the caller's protected directory descriptor. The
-/// caller owns the stage name and any cleanup after failure.
+/// fresh stage relative to the caller's protected directory descriptor. Remove
+/// only the newly created stage on refusal.
 pub fn extract(
     file: &mut File,
     expected: Digest,
@@ -125,7 +138,16 @@ pub fn extract(
     }
     verify_archive(file, expected, limits)?;
     mkdirat(stage_parent, stage_name, Mode::from_bits_truncate(0o700)).map_err(stage_error)?;
-    let root = openat(stage_parent, stage_name, DIR_FLAGS, Mode::empty()).map_err(stage_error)?;
+    let result = openat(stage_parent, stage_name, DIR_FLAGS, Mode::empty())
+        .map_err(stage_error)
+        .and_then(|root| unpack(file, root, limits));
+    if result.is_err() {
+        crate::fsx::remove_tree(stage_parent, stage_name)?;
+    }
+    result
+}
+
+fn unpack(file: &mut File, root: OwnedFd, limits: ArchiveLimits) -> Result<Vec<Member>> {
     let position = Cell::new(0);
     let header_end = Cell::new(HEADERS_LIMIT);
     let mut archive = Archive::new(Expanded {
@@ -139,15 +161,19 @@ pub fn extract(
         members: BTreeMap::new(),
         limit: limits.members,
         path_bytes: 0,
-        path_limit: limits.expanded,
+        path_limit: limits.expanded.min(PATH_BYTES),
     };
     let mut root_entry = false;
+    let mut remaining = limits.members;
     let mut entries = archive.entries().map_err(invalid_tar)?;
     loop {
         header_end.set(position.get().saturating_add(HEADERS_LIMIT));
         let Some(entry) = entries.next() else { break };
         header_end.set(u64::MAX);
         let mut entry = entry.map_err(invalid_tar)?;
+        remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| Failure::integrity("archive exceeds its member count limit"))?;
         let path = normalize(&entry.path().map_err(invalid_tar)?)?;
         let kind = entry.header().entry_type();
         let size = entry.size();
@@ -222,6 +248,7 @@ pub fn extract(
                     .map_err(invalid_tar)?
                     .ok_or_else(|| Failure::integrity("missing symbolic link target"))?
                     .into_owned();
+                check_path_length(&target)?;
                 MemberKind::Symlink { target }
             }
             _ => return Err(Failure::integrity("unsupported archive member type")),
@@ -253,6 +280,7 @@ fn member_error(error: Errno) -> Failure {
 }
 
 fn normalize(path: &Path) -> Result<PathBuf> {
+    check_path_length(path)?;
     let text = path
         .to_str()
         .ok_or_else(|| Failure::integrity("non-UTF-8 archive path"))?;
@@ -388,9 +416,11 @@ impl Tree {
             .saturating_add(link_bytes);
         if self.path_bytes > self.path_limit {
             return Err(Failure::integrity(
-                "archive inventory paths exceed the expanded byte limit",
+                "archive inventory paths exceed their byte limit",
             ));
         }
+        let mut path = path;
+        path.shrink_to_fit();
         match self.members.entry(path) {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(Record { kind, explicit });

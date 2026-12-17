@@ -1,5 +1,6 @@
 use crate::{ArchiveLimits, Digest, Failure, Member, Result, fsx, tree::HashWriter};
 use rustix::fd::OwnedFd;
+use serde::de::{Deserializer, Error as _, SeqAccess, Visitor};
 use sha2::{Digest as _, Sha256};
 use std::{
     fs::File,
@@ -14,7 +15,7 @@ fn byte_limit(limits: ArchiveLimits) -> u64 {
     // and link targets, including full paths of implicitly created directories.
     // The fixed part is largest for an executable regular file plus a comma.
     const ROW: u64 = br#"{"path":"","kind":"file","executable":73,"sha256":"0000000000000000000000000000000000000000000000000000000000000000","group_other_write":18},"#.len() as u64;
-    3 + limits.expanded * 6 + limits.members as u64 * ROW
+    3 + limits.expanded.min(crate::archive::PATH_BYTES) * 6 + limits.members as u64 * ROW
 }
 
 pub(crate) fn write(state: &OwnedFd, archive: Digest, members: &[Member]) -> Result<Digest> {
@@ -38,6 +39,42 @@ pub(crate) fn write(state: &OwnedFd, archive: Digest, members: &[Member]) -> Res
     })
 }
 
+struct Inventory(ArchiveLimits);
+
+impl<'de> Visitor<'de> for Inventory {
+    type Value = Vec<Member>;
+
+    fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("a bounded generation inventory")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut rows: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut inventory = Vec::new();
+        let mut budget = crate::archive::PATH_BYTES;
+        while let Some(row) = rows.next_element::<Member>()? {
+            if inventory.len() >= self.0.members {
+                return Err(A::Error::custom("inventory member count limit"));
+            }
+            let mut charge = |path: &std::path::Path| {
+                crate::archive::check_path_length(path).map_err(|e| A::Error::custom(e.detail))?;
+                budget = budget
+                    .checked_sub(path.as_os_str().len() as u64)
+                    .ok_or_else(|| A::Error::custom("inventory path limit"))?;
+                Ok::<_, A::Error>(())
+            };
+            charge(&row.path)?;
+            if let crate::MemberKind::Symlink { target } = &row.kind {
+                charge(target)?;
+            }
+            inventory.push(row);
+        }
+        Ok(inventory)
+    }
+}
+
 pub(crate) fn read(state: &OwnedFd, archive: Digest, digest: Digest) -> Result<Vec<Member>> {
     let missing = || Failure::integrity(format!("missing or changed inventory for {archive}"));
     let directory = fsx::owned_dir(state, DIRECTORY, None)?.ok_or_else(missing)?;
@@ -50,10 +87,12 @@ pub(crate) fn read(state: &OwnedFd, archive: Digest, digest: Digest) -> Result<V
     }
     file.rewind()
         .map_err(fsx::io_failure("rewind generation inventory"))?;
-    let inventory: Vec<Member> = serde_json::from_reader(BufReader::new(
-        (&file).take(byte_limit(limits) + 1),
-    ))
-    .map_err(|_| Failure::integrity(format!("invalid generation inventory for {archive}")))?;
+    let mut reader =
+        serde_json::Deserializer::from_reader(BufReader::new((&file).take(byte_limit(limits) + 1)));
+    let inventory = reader
+        .deserialize_seq(Inventory(limits))
+        .and_then(|rows| reader.end().map(|()| rows))
+        .map_err(|_| Failure::integrity(format!("invalid generation inventory for {archive}")))?;
     let after = file
         .metadata()
         .map_err(fsx::io_failure("inspect generation inventory"))?;
@@ -66,7 +105,7 @@ pub(crate) fn read(state: &OwnedFd, archive: Digest, digest: Digest) -> Result<V
             meta.mtime_nsec(),
         )
     };
-    if stamp(&before) != stamp(&after) || inventory.len() > limits.members {
+    if stamp(&before) != stamp(&after) {
         return Err(missing());
     }
     Ok(inventory)

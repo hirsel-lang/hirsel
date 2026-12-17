@@ -481,9 +481,207 @@ fn asset_mirror_flat_file_worker_and_offline() {
         manifest
     );
     fs::rename(mirror, root.join("unavailable")).unwrap();
+    let input = root.join("supplied");
+    let export = root.join("export");
+    let offline = Some(OsStr::new("1"));
+    let supplied = [&install[..], &["--archive", input.to_str().unwrap()]].concat();
+    let bytes = fs::read(generation.join("hirsel")).unwrap();
+    let active = fs::read(home.join(".install/default.json")).unwrap();
+    let cache = home
+        .join(".install/archives")
+        .join(Digest::of(&uncached.archive).to_string());
+    let mut corrupt = uncached.archive.clone();
+    corrupt[0] ^= 1;
+    for data in [
+        &corrupt[..],
+        &uncached.archive[..uncached.archive.len() - 1],
+    ] {
+        fs::write(&input, data).unwrap();
+        let failure = command(&supplied, offline).unwrap_err();
+        assert_eq!(failure.code, Code::IntegrityFailure);
+        assert_eq!(failure.field, Some("archive"));
+        assert_eq!(fs::read(&cache).unwrap(), uncached.archive);
+        assert_eq!(fs::read(generation.join("hirsel")).unwrap(), bytes);
+        assert_eq!(
+            fs::read(home.join(".install/default.json")).unwrap(),
+            active
+        );
+    }
+    fs::remove_file(&input).unwrap();
+    assert_eq!(
+        command(&supplied, offline).unwrap_err().code,
+        Code::Filesystem
+    );
+    let exporting = [
+        &install[..],
+        &["--export-archive", export.to_str().unwrap()],
+    ]
+    .concat();
+    fs::write(&cache, &corrupt).unwrap();
+    assert_eq!(
+        command(&exporting, offline).unwrap_err().code,
+        Code::IntegrityFailure
+    );
+    assert!(!export.exists());
+    fs::write(&input, &uncached.archive).unwrap();
+    command(&supplied, offline).unwrap();
+    command(&exporting, offline).unwrap();
+    assert_eq!(fs::read(&export).unwrap(), uncached.archive);
+    assert_eq!(
+        command(&exporting, offline).unwrap_err().field,
+        Some("export-archive")
+    );
     command(&install, Some(OsStr::new("1"))).unwrap();
     command(&install, None).unwrap();
     assert!(published.web.asset_requests().is_empty());
+}
+
+#[test]
+fn archive_promotion_across_interruption() {
+    use crate::{Barrier, Hooks};
+    use std::os::unix::fs::MetadataExt;
+
+    struct During<F>(F);
+    impl<F: Fn()> Hooks for During<F> {
+        fn after(&self, barrier: Barrier) {
+            if barrier == Barrier::Extract {
+                (self.0)();
+            }
+        }
+    }
+    struct Crash;
+    impl Hooks for Crash {
+        fn after_archive_rename(&self) {
+            std::process::exit(86);
+        }
+    }
+    const CHILD: &str = "HIRSEL_TEST_PROMOTION_PREFIX";
+    let published = Published::new();
+    let old = published.release("9.0.0");
+    let next = published.release("9.1.0");
+    for release in [&old, &next] {
+        for (name, data) in release.assets() {
+            published
+                .web
+                .put(format!("{BASE}/{}/{name}", release.tag.canonical()), data);
+        }
+    }
+    let mirror = ReleaseSource::mirror(BASE.as_ref(), DOWNLOAD_BASE).unwrap();
+    published.web.attach(&mirror);
+    let authority = published.authority().with_assets(&mirror);
+    if let Some(home) = std::env::var_os(CHILD) {
+        upgrade_to(
+            Path::new(&home),
+            &next,
+            &[],
+            &Authority {
+                hooks: &Crash,
+                ..authority
+            },
+        )
+        .unwrap();
+        panic!("did not reach archive rename");
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().canonicalize().unwrap().join("home");
+    let state = home.join(".install");
+    let staged = state.join(generations::STAGED_ARCHIVE);
+    let cached = |release: &TestRelease| {
+        state
+            .join("archives")
+            .join(Digest::of(&release.archive).to_string())
+    };
+    let observe = std::cell::Cell::new(0);
+    install(
+        &home,
+        &old,
+        &Authority {
+            hooks: &During(|| {
+                let file = fs::metadata(&staged).unwrap();
+                assert_eq!(file.len(), old.archive.len() as u64);
+                observe.set(file.ino());
+                assert!(!cached(&old).exists());
+            }),
+            ..authority
+        },
+    );
+    assert_eq!(fs::metadata(cached(&old)).unwrap().ino(), observe.get());
+    assert_eq!(fs::read(cached(&old)).unwrap(), old.archive);
+    let active = state.join("default.json");
+    let before = fs::read(&active).unwrap();
+    let target = home
+        .join("toolchains/v9.1.0")
+        .join(HOST)
+        .join(Digest::of(&next.archive).to_string());
+    for swap in [false, true] {
+        let sabotage = During(|| {
+            if swap {
+                fs::rename(&staged, state.join("moved")).unwrap();
+            }
+            fs::write(&staged, vec![0; next.archive.len()]).unwrap();
+        });
+        let error = upgrade_to(
+            &home,
+            &next,
+            &[],
+            &Authority {
+                hooks: &sabotage,
+                ..authority
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, Code::IntegrityFailure);
+        assert!(
+            matches!(
+                error.detail.as_str(),
+                "archive changed during admission" | "verified archive was replaced"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(&active).unwrap(), before);
+        assert!(!cached(&next).exists() && !staged.exists() && !target.exists());
+        assert!(!state.join("staging-generation").exists());
+    }
+    let competing = During(|| {
+        let failure = upgrade_to(&home, &next, &[], &authority).unwrap_err();
+        assert_eq!(failure.code, Code::Busy);
+        assert_eq!(fs::read(&active).unwrap(), before);
+        assert!(!cached(&next).exists());
+        fs::remove_file(&staged).unwrap();
+    });
+    let failure = upgrade_to(
+        &home,
+        &next,
+        &[],
+        &Authority {
+            hooks: &competing,
+            ..authority
+        },
+    )
+    .unwrap_err();
+    assert_eq!(failure.code, Code::IntegrityFailure);
+    assert!(!cached(&next).exists());
+
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "launcher::mirror_laws::archive_promotion_across_interruption",
+        ])
+        .env(CHILD, &home)
+        .status()
+        .unwrap();
+    assert_eq!(child.code(), Some(86));
+    assert_eq!(fs::read(&active).unwrap(), before);
+    assert_eq!(fs::read(cached(&next)).unwrap(), next.archive);
+    assert!(!target.exists());
+    published.web.asset_requests();
+    assert_eq!(upgrade_to(&home, &next, &[], &authority).unwrap(), 0);
+    assert_eq!(
+        published.web.asset_requests(),
+        [format!("{BASE}/v9.1.0/hirsel-launcher-{HOST}")]
+    );
+    assert!(target.join("hirsel").is_file());
+    assert_ne!(fs::read(&active).unwrap(), before);
 }
 
 #[test]
