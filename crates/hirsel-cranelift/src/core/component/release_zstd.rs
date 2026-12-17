@@ -227,16 +227,6 @@ impl Service<'_, '_, '_> {
                 .create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, n, 3));
         self.b.ins().stack_addr(types::I64, slot, 0)
     }
-    fn clear(&mut self, dst: Value, bytes: Value) -> Result<()> {
-        let zero = self.b.ins().iconst(types::I32, 0);
-        self.provider(
-            "memset",
-            &[P, Ty::Scalar(Scalar::U32), U],
-            &[P],
-            &[dst, zero, bytes],
-        )?;
-        Ok(())
-    }
     fn reject_if(&mut self, bad: Value, fail: ir::Block) {
         let pass = self.b.create_block();
         self.b.ins().brif(bad, fail, &[], pass, &[]);
@@ -358,7 +348,7 @@ impl Service<'_, '_, '_> {
         let new = self.word(out, 0);
         let null = self.b.ins().icmp_imm_s(IntCC::Equal, new, 0);
         self.reject_if(null, capacity);
-        self.clear(new, size)?;
+        // The provider zeroes the fresh ledger and session before publication.
         self.put(owner, new, z::OWNER);
         self.put(new, new, z::SELF);
         let unbounded = self.icon(u64::MAX);

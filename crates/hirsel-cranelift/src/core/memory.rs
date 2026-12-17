@@ -430,6 +430,7 @@ impl Function<'_, '_, '_> {
                 };
                 // Allocation = {pointer, Capacity{requested,available}}, a C
                 // struct of three words. On refusal only the pointer is null.
+                let mut provider_zeroed = false;
                 let values = if let AllocPlace::LentFrame(frame) = place {
                     let frame = self.addr(frame);
                     let overflow = overflow.map_or_else(
@@ -459,6 +460,7 @@ impl Function<'_, '_, '_> {
                     let r = self.c_call(name, &signature, &[p, u, u], &args)?;
                     [r[0], r[1], r[2]]
                 } else if resource.is_none() && !matches!(place, AllocPlace::Region(_)) {
+                    provider_zeroed = self.calls.release_zstd;
                     let overflow = overflow.map(|v| self.get(v));
                     let values =
                         self.own_alloc(native_kind, size, alignment, charge, overflow, None)?;
@@ -473,6 +475,7 @@ impl Function<'_, '_, '_> {
                             &[ctx, payer, size, align, charge, overflow],
                         )?
                     } else {
+                        provider_zeroed = self.calls.release_zstd;
                         let reserved = self.b.ins().iconst(types::I64, 0);
                         let kind = self.b.ins().iconst(types::I8, i64::from(native_kind));
                         self.c_call(
@@ -497,12 +500,7 @@ impl Function<'_, '_, '_> {
                     )?;
                     [resource[0], resource[1], resource[2]]
                 } else {
-                    let values = match place {
-                        AllocPlace::Region(_) => {
-                            self.region_alloc(payer, size, alignment, charge)?
-                        }
-                        _ => self.own_alloc(native_kind, size, alignment, charge, None, None)?,
-                    };
+                    let values = self.region_alloc(payer, size, alignment, charge)?;
                     [values[0], self.b.ins().iconst(types::I64, 0), values[1]]
                 };
                 self.set(result, values[0]);
@@ -522,7 +520,11 @@ impl Function<'_, '_, '_> {
                     self.b.switch_to_block(join);
                     self.set(token, self.b.block_params(join)[0]);
                 }
-                self.zero_block(values[0], None, bytes, carrier)?;
+                // Only fresh hirsel_core_alloc blocks on this row come from
+                // hirsel_release_zstd_alloc, which guarantees zeroed bytes.
+                if !provider_zeroed {
+                    self.zero_block(values[0], None, bytes, carrier)?;
+                }
                 let refused = self.b.ins().icmp_imm_s(IntCC::Equal, values[0], 0);
                 if let Some(count) = counted {
                     let init = self.b.create_block();
