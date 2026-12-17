@@ -118,7 +118,7 @@ impl Fixture {
         let seeded = Command::new("/bin/sh")
             .args([
                 "-c",
-                &format!("mkdir -p \"$2\" && {copy} && chmod 700 \"$2/compiler\" \"$2/code\""),
+                &format!("mkdir -p \"$2\" && {copy} && chmod 700 \"$2/code\""),
                 "seed",
             ])
             .arg(&seed)
@@ -131,7 +131,6 @@ impl Fixture {
             String::from_utf8_lossy(&seeded.stderr)
         );
         let dev = crate::launcher::private_dir(law.path("runner/.hirsel-dev")).unwrap();
-        fs::rename(law.path("cache/compiler"), dev.join("compiler")).unwrap();
         fs::rename(law.path("cache/code"), dev.join("code")).unwrap();
         fs::create_dir(law.path("run")).unwrap();
         let fixture = Self {

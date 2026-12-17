@@ -419,8 +419,8 @@ class DriverBuildTest(unittest.TestCase):
 
         def seed(compiler, cache, env, *, dedicated=False):
             seeded.append((compiler, cache, env["HIRSEL_CORE_RT_ARCHIVE"], dedicated))
-            (cache / "compiler").mkdir(parents=True)
-            (cache / "compiler/FORMAT").write_text(compiler.name)
+            (cache / "hirsel/store").mkdir(parents=True)
+            (cache / "hirsel/store/FORMAT").write_text(compiler.name)
 
         argv = ["mac_native", "build-driver", str(self.bundle), str(inputs), "--parts", str(self.parts)]
         with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", assemble),
@@ -458,8 +458,8 @@ class DriverBuildTest(unittest.TestCase):
         for prefix in ("place-install", "fault-install"):
             for helper in mac_native.INSTALL_HELPERS:
                 files[f"{prefix}/libexec/hirsel/{helper}"] = f"helper {helper}"
-        files["dev-cache/compiler/FORMAT"] = "compiler"
-        files["fault-dev-cache/compiler/FORMAT"] = "fault-compiler"
+        files["dev-cache/hirsel/store/FORMAT"] = "compiler"
+        files["fault-dev-cache/hirsel/store/FORMAT"] = "fault-compiler"
         self.assertEqual({str(p.relative_to(self.bundle)): p.read_text()
                           for p in self.bundle.rglob("*") if p.is_file()}, files)
         for name in files:

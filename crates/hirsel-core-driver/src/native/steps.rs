@@ -280,6 +280,10 @@ impl NativeSteps for CheckProduct {
         damaged: &BTreeSet<Identity>,
     ) -> Result<Linked, NativeStop> {
         let (link_archives, foreign_modules, address, files, recorded_items, item_paths) = {
+            if options.require_entry_grants {
+                let decl = self.entry_decl(entry)?;
+                crate::native_entry::launch_plan(&entry.to_string(), &decl.parameters, options)?;
+            }
             let inputs = &reached.native;
             let (link_archives, foreign_modules) =
                 self.preflight_foreign_link(reached, entry, options, inputs)?;

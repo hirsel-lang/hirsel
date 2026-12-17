@@ -746,7 +746,7 @@ def seed_dev_cache(compiler, cache, env, *, dedicated=False):
             ))
             run_timed(
                 f"{prefix}: release {release} ({backend})",
-                [compiler, "build", work / "runner", "--store", dev / "compiler",
+                [compiler, "build", work / "runner",
                  "--dir", dev / "stores/1/app", "--backend", backend, "--source-core", "--source-std",
                  "--runtime", env["HIRSEL_CORE_RT_ARCHIVE"], "--libraries", work / "libraries",
                  "--set", "build.root_limit=1610612736", "--set", "place.n_place=8388608",
@@ -756,7 +756,6 @@ def seed_dev_cache(compiler, cache, env, *, dedicated=False):
                 check=True, cwd=work, env=dict(env, XDG_CACHE_HOME=str(cache),
                                                XDG_STATE_HOME=str(Path(cache) / "state")),
             )
-        shutil.move(dev / "compiler", Path(cache) / "compiler")
 
 
 def place_test_install(compiler, inputs, install, env, pack_host, *, label="place-install"):

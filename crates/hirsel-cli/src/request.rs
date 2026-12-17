@@ -443,33 +443,14 @@ fn run_compiler_request(
         Ok(options)
     };
     if let Some(publication) = stored_recipe {
-        let root = publication.root();
-        let recipe = publication.recipe();
-        let mut options = native_options(
-            output_path.unwrap_or_else(|| output::default_path(output_kind)),
-            store.clone(),
-            true,
-        )?;
+        let output = output_path.unwrap_or_else(|| output::default_path(output_kind));
+        let mut options = native_options(output, store.clone(), true)?;
         options.require_entry_grants = output_kind == OutputKind::Executable;
-        options.backend = output::recipe_backend(recipe.launch.backend, backend)?;
-        options.codegen = hirsel_core_ids::CodegenProfile::native_default(
-            release || (matches!(options.backend, Backend::Llvm) && backend.is_none()),
-        );
         options.logical_charge_report = logical_charge_report;
-        let recipe = release_manifest.as_ref().map(|_| recipe.clone());
-        let library = installed_std
-            .as_ref()
-            .map(|image| image.store_root().to_owned());
-        let product =
-            publication.assemble_with(&options, Default::default(), library.as_deref())?;
-        if let (Some(path), Some(recipe)) = (release_manifest, recipe) {
-            release::write_manifest(&path, &product.executable, root, &recipe, place_timeout)?;
-        }
-        if json {
-            release::built(&product);
-        } else {
-            println!("built {}", product.executable.display());
-        }
+        let library = installed_std.as_ref().map(|image| image.store_root());
+        let manifest = release_manifest.map(|path| (path, place_timeout));
+        let build = (backend, release, json);
+        release::assemble_stored(publication, options, build, library, manifest)?;
         return conclude(Outcome::Exit(0));
     }
     if command == "core-product" || command == "std-product" {
@@ -796,9 +777,13 @@ fn run_compiler_request(
             return conclude(Outcome::Exit(0));
         }
     }
+    // A dev executable is a working build: it links its objects directly and
+    // publishes no release recipe.
+    let dev_executable =
+        dev.is_some() && output_kind == OutputKind::Executable && release_manifest.is_none();
     let use_recipe = place_module
         || output_kind != OutputKind::Module
-            && (recipe_command
+            && ((recipe_command && !dev_executable)
                 || grant_lines
                 || matches!(&prepared, Some(Ok(options)) if options.llvm_release()));
     let (mut reach, mut reach_native) = (None, None);

@@ -682,6 +682,15 @@ pub mod recipe_grants {
         }
     }
 
+    pub(crate) fn refuse_ungranted_rows(
+        rows: &[(u32, u8, bool)],
+        parameters: &[EntryParameter],
+    ) -> Result<(), NativeStop> {
+        let names: Vec<&str> = parameters.iter().map(|p| p.name.as_str()).collect();
+        let reply: Result<(), String> = eval(&(7u8, rows, names));
+        reply.map_err(NativeStop::Entry)
+    }
+
     pub(super) fn refuse_ungranted(
         bindings: &[GrantBinding],
         parameters: &[EntryParameter],
@@ -690,9 +699,7 @@ pub mod recipe_grants {
             .iter()
             .map(|b| (b.ordinal, b.kind as u8, b.values.is_empty()))
             .collect();
-        let names: Vec<&str> = parameters.iter().map(|p| p.name.as_str()).collect();
-        let reply: Result<(), String> = eval(&(7u8, rows, names));
-        reply.map_err(NativeStop::Entry)
+        refuse_ungranted_rows(&rows, parameters)
     }
 
     #[cfg(test)]
@@ -748,6 +755,58 @@ pub mod recipe_grants {
                     (GrantKind::Seed, 4, "tenant_seed", [].as_slice()),
                 ]
             );
+        }
+
+        #[test]
+        fn launch_plan_enforces_required_entry_grants_without_a_recipe() {
+            let mut options = NativeOptions::development(
+                hirsel_core_ids::CompilerIdentity::new(hirsel_core_ids::ContentHash([1; 32])),
+                crate::host::HOST_TARGET.triple().to_owned(),
+                std::path::PathBuf::from("/runtime.a"),
+                crate::native::Link::Driver(std::path::PathBuf::from("/cc")),
+                std::path::PathBuf::from("/out/app"),
+                std::path::PathBuf::from("/cas"),
+            );
+            options.require_entry_grants = true;
+            let parameters = [
+                EntryParameter {
+                    hub: None,
+                    ty: "core@1/core/Args".into(),
+                    name: "args".into(),
+                },
+                EntryParameter {
+                    hub: None,
+                    ty: "core@1/core/Clock".into(),
+                    name: "clock".into(),
+                },
+                EntryParameter {
+                    hub: None,
+                    ty: "core@1/core/Env".into(),
+                    name: "env".into(),
+                },
+                EntryParameter {
+                    hub: None,
+                    ty: "core@1/places/Places".into(),
+                    name: "items".into(),
+                },
+            ];
+            let err =
+                crate::native_entry::launch_plan("local/app@1/main/serve", &parameters, &options)
+                    .unwrap_err();
+            let NativeStop::Entry(message) = err else {
+                panic!("{err:?}");
+            };
+            assert!(message.contains("not granted: `clock`"), "{message}");
+            assert!(message.contains("not granted: `env`"), "{message}");
+            assert!(!message.contains("not granted: `args`"), "{message}");
+            assert!(!message.contains("not granted: `items`"), "{message}");
+
+            let mut grants = hirsel_pkg::package_dir::grants::Grants::default();
+            grants.grant("Clock").unwrap();
+            grants.grant("Env=HOME").unwrap();
+            options.apply_grants(&grants);
+            crate::native_entry::launch_plan("local/app@1/main/serve", &parameters, &options)
+                .expect("granted parameters must pass");
         }
     }
 }

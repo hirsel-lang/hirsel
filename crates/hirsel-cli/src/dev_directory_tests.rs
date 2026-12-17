@@ -372,3 +372,16 @@ fn fresh_open_with_sources_retires_prior_generations() {
         "second --fresh should unlink prior store 2 supervisor lock"
     );
 }
+
+#[test]
+fn supplied_store_overlapping_shared_compiler_store_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let server = root.join("server");
+    fs::create_dir(&server).unwrap();
+    let shared = hirsel_config_schema::user_config::compiler_store().unwrap();
+    let error = Directory::open(&server, Some(&shared), false, None)
+        .err()
+        .expect("overlapping the shared compiler store must be refused");
+    assert!(error.to_string().contains("overlaps"), "{error}");
+}

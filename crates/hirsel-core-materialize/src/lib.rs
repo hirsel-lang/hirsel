@@ -37,7 +37,7 @@ pub struct Child {
     pub closures: Vec<Arc<Closure>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Resolver {
     closures: HashMap<ContentHash, Arc<Closure>>,
 }

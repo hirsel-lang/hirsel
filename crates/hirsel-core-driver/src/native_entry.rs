@@ -40,6 +40,7 @@ mod child_call_class_law;
 mod engine_law;
 pub(crate) use foreign::reached_engine;
 pub use hirsel_pkg::installed::registration::Engine;
+mod grant_plan;
 #[cfg(test)]
 mod recording_slots_law;
 pub(crate) mod slab_host;
@@ -47,6 +48,7 @@ mod start;
 use code::{Code, I8, I32, I64};
 pub(crate) use data::encode_module_sources;
 pub use data::source_site;
+pub use grant_plan::launch_plan;
 pub(crate) use sites::{
     Referenced, RuntimeUses, check_linked_sites, emit_site_symbols, runtime_sources,
     runtime_sources_checked, runtime_sources_planned,
@@ -267,137 +269,6 @@ fn all_host_providers(providers: &&[crate::native::EntryProvider]) -> bool {
     providers
         .iter()
         .all(|provider| matches!(provider, crate::native::EntryProvider::Host))
-}
-/// The launch plan of an entry: its parameters as grant requirements and the
-/// grant bindings `options` carries for them. The link step and a host that
-/// serves the recipe in its own process both take their grants from this value.
-pub fn launch_plan(
-    identity: &str,
-    parameters: &[hirsel_core_ir::normal::EntryParameter],
-    options: &NativeOptions,
-) -> std::result::Result<hirsel_core_net::LaunchPlan, NativeStop> {
-    use hirsel_core_ids::launch::GrantKind;
-    use hirsel_core_net::{LaunchBinding, LaunchParameter, MaskedGrant};
-    crate::native::recipe_grants::refuse_unmatched_grants(identity, parameters, options)?;
-    crate::native::recipe_grants::refuse_ungranted_foreign(parameters, options)?;
-    let mut ordinals = [0u64; hirsel_pkg::grant::GRANT_NAMES.len()];
-    let mut matched_secrets = 0usize;
-    let mut matched_creds = 0usize;
-    let parameters = parameters
-        .iter()
-        .enumerate()
-        .map(|(slot, p)| {
-            let kind = if p.foreign_interface().is_some() {
-                GrantKind::Foreign
-            } else {
-                hirsel_pkg::grant::kind_of_type(&p.ty)
-                    .and_then(GrantKind::from_tag)
-                    .ok_or_else(|| {
-                        NativeStop::Entry(format!("unsupported provider parameter {}", p.ty))
-                    })?
-            };
-            let provider = options.entry_providers.get(slot);
-            let sim_net = kind == GrantKind::Net
-                && (provider.is_some_and(|p| p.is_sim_net())
-                    || options.entry_providers.is_empty() && options.sim_providers.net.is_some());
-            let sim_fs = kind == GrantKind::Dir
-                && (provider.is_some_and(|p| p.is_sim_fs())
-                    || options.entry_providers.is_empty() && options.sim_providers.fs.is_some());
-            let sim_bound = kind == GrantKind::Clock
-                && (provider.and_then(|p| p.as_sim_clock()).is_some()
-                    || options.entry_providers.is_empty() && options.sim_providers.clock.is_some())
-                || kind == GrantKind::Random
-                    && (provider.is_some_and(|p| p.is_sim_random())
-                        || options.entry_providers.is_empty()
-                            && options.sim_providers.random.is_some())
-                || sim_net
-                || sim_fs;
-            let index = if sim_bound {
-                0
-            } else {
-                let index = ordinals[kind as usize];
-                ordinals[kind as usize] += 1;
-                index
-            };
-            let binding = match kind {
-                GrantKind::Dir => {
-                    if sim_fs {
-                        LaunchBinding::Dir(None)
-                    } else {
-                        LaunchBinding::Dir(options.directories.get(index as usize).cloned())
-                    }
-                }
-                GrantKind::Secret => {
-                    let grant = options
-                        .secret_grants
-                        .iter()
-                        .find(|g| g.parameter() == p.name)
-                        .cloned();
-                    if grant.is_some() {
-                        matched_secrets += 1;
-                    }
-                    LaunchBinding::Secret(grant)
-                }
-                GrantKind::Cred => {
-                    let grant = options
-                        .cred_grants
-                        .iter()
-                        .find(|g| g.parameter() == p.name)
-                        .cloned();
-                    if grant.is_some() {
-                        matched_creds += 1;
-                    }
-                    LaunchBinding::Cred(grant)
-                }
-                GrantKind::Loader => {
-                    LaunchBinding::Loader(options.loader_pools.get(index as usize).cloned())
-                }
-                GrantKind::Args => LaunchBinding::Args,
-                GrantKind::Foreign => LaunchBinding::Foreign,
-                GrantKind::Exec => LaunchBinding::Exec,
-                GrantKind::Places => match options.delegated_places.get(&p.name) {
-                    Some(target) => LaunchBinding::DelegatedPlaces(target.clone()),
-                    None => LaunchBinding::Places,
-                },
-                GrantKind::Hub => LaunchBinding::Hub(options.hub_entries.get(&p.name).cloned()),
-                GrantKind::ChildCall => {
-                    LaunchBinding::ChildCall(options.child_calls.get(&p.name).cloned())
-                }
-                GrantKind::Seed => LaunchBinding::Seed,
-                GrantKind::TelemetrySource => LaunchBinding::TelemetrySource,
-                GrantKind::Cores => LaunchBinding::Cores(options.cores),
-                other => LaunchBinding::Masked {
-                    kind: MaskedGrant::from_kind(other).expect("all remaining kinds are masked"),
-                    granted: sim_bound || options.grant_mask & other.bit() != 0,
-                },
-            };
-            Ok(LaunchParameter {
-                index,
-                name: p.name.clone(),
-                binding,
-            })
-        })
-        .collect::<std::result::Result<Vec<_>, NativeStop>>()?;
-    if matched_secrets != options.secret_grants.len() {
-        return Err(NativeStop::Entry(
-            "Secret grants must name distinct Secret parameters".into(),
-        ));
-    }
-    if matched_creds != options.cred_grants.len() {
-        return Err(NativeStop::Entry(
-            "Cred grants must name distinct Cred parameters".into(),
-        ));
-    }
-    Ok(hirsel_core_net::LaunchPlan {
-        parameters,
-        net_rules: options.net_rules.clone(),
-        unix_roots: options.unix_roots.clone(),
-        env_patterns: options.env_patterns.clone(),
-        root_limit: options.root_limit,
-        place_allowance: options.place_allowance,
-        accepts_place_links: options.accepts_place_links,
-        target: options.target.clone(),
-    })
 }
 /// A development build's launch plan. The build decides from what it reached the
 /// facts a release takes from its recipe.
@@ -646,12 +517,22 @@ impl<'a> Plan<'a> {
         self.place = place;
         self.activation = activation;
         self.root_limit = options.launch_root(place);
-        if place && options.workers.is_some() {
+        let is_place = self.is_place();
+        if is_place && options.workers.is_some() {
             return Err(NativeStop::Entry(
                 "build.workers is unavailable for Places".into(),
             ));
         }
-        if let Some(bytes) = options.place_allowance {
+        if is_place {
+            use hirsel_config_schema::launch::{
+                BUILD_ROOT, PLACE_BYTES, PLACE_DEFAULT_BYTES, check_bounds,
+            };
+            let bytes = options.place_allowance.unwrap_or(PLACE_DEFAULT_BYTES);
+            PLACE_BYTES.check(bytes).map_err(NativeStop::Entry)?;
+            check_bounds(&[(PLACE_BYTES, bytes), (BUILD_ROOT, self.root_limit)])
+                .map_err(NativeStop::Entry)?;
+            self.place_allowance = Some(bytes);
+        } else if let Some(bytes) = options.place_allowance {
             use hirsel_config_schema::launch::{BUILD_ROOT, PLACE_BYTES, check_bounds};
             check_bounds(&[(PLACE_BYTES, bytes), (BUILD_ROOT, self.root_limit)])
                 .map_err(NativeStop::Entry)?;

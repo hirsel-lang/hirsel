@@ -309,6 +309,34 @@ impl Report {
     }
 }
 
+/// Assemble a stored recipe's executable, write its release manifest when
+/// asked, and report the build.
+pub(super) fn assemble_stored(
+    publication: Publication,
+    mut options: NativeOptions,
+    (backend, release, json): (Option<hirsel_core_driver::native::Backend>, bool, bool),
+    library: Option<PathBuf>,
+    manifest: Option<(PathBuf, Duration)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use hirsel_core_driver::native::Backend;
+    let (root, recipe) = (publication.root(), publication.recipe());
+    options.backend = super::output::recipe_backend(recipe.launch.backend, backend)?;
+    options.codegen = hirsel_core_ids::CodegenProfile::native_default(
+        release || (matches!(options.backend, Backend::Llvm) && backend.is_none()),
+    );
+    let recipe = manifest.as_ref().map(|_| recipe.clone());
+    let product = publication.assemble_with(&options, Default::default(), library.as_deref())?;
+    if let (Some((path, timeout)), Some(recipe)) = (manifest, recipe) {
+        write_manifest(&path, &product.executable, root, &recipe, timeout)?;
+    }
+    if json {
+        built(&product);
+    } else {
+        println!("built {}", product.executable.display());
+    }
+    Ok(())
+}
+
 pub(super) fn built(native: &hirsel_core_driver::BuildProduct) {
     use hirsel_cli_output::{ContractMode, Effect, Envelope};
     let mut env = Envelope::read("build");

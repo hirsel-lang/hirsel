@@ -23,10 +23,10 @@ if [ "$1" = -- ]; then
     mkdir "$dev/code"
 else
     test -s "$1/state/hirsel/store.key"
-    test -s "$1/compiler/FORMAT"
+    test -s "$1/hirsel/store/FORMAT"
     cp -RP "$1/." "$cache/"
     chmod -R u+rwX,go-rwx "$cache"
-    mv "$cache/compiler" "$cache/code" "$dev/"
+    mv "$cache/code" "$dev/"
     shift
 fi
 test "$1" = --
@@ -56,7 +56,7 @@ build() {
     backend=$1
     grant=$2
     shift 2
-    "$compiler" build "$work/workspace/runner" --store "$dev/compiler" --dir "$dev/stores/1/app" \
+    "$compiler" build "$work/workspace/runner" --dir "$dev/stores/1/app" \
         --backend "$backend" --source-core --source-std --runtime "$runtime" --libraries "$work/workspace/libraries" \
         --set build.root_limit=1610612736 --set place.n_place=8388608 \
         --grant Clock --grant Random --grant Telemetry --grant Tasks --grant Process --grant Stderr --grant "$grant" \
@@ -72,4 +72,4 @@ for mode do
         *) exit 2 ;;
     esac
 done
-mv "$dev/compiler" "$dev/code" "$cache/"
+mv "$dev/code" "$cache/"

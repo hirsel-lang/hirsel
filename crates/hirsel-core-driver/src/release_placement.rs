@@ -108,14 +108,33 @@ impl ReleasePlacementProduct for CheckProduct {
         // A build its reach record answers was checked when it was drafted.
         if !reached.reach.as_ref().is_some_and(|reach| reach.hit) {
             let materialized = &reached.materialized;
-            let handoffs = instances
-                .iter()
-                .filter(|id| {
-                    crate::native::module::activation::is_handoff(&id.definition, |package| {
-                        self.index.supplied_by_toolchain(package)
-                    })
+            let handoff_ids = instances.iter().filter(|id| {
+                crate::native::module::activation::is_handoff(&id.definition, |package| {
+                    self.index.supplied_by_toolchain(package)
                 })
-                .map(|id| materialized.get(id).transient_ir())
+            });
+            // A record hit or a reach-table expansion leaves its body unmade;
+            // admission reads the handoff's own IR, so make it here, with the
+            // closures the reach walk resolved for its arguments.
+            let unmade: Vec<Identity> = handoff_ids
+                .clone()
+                .filter(|id| materialized.get_opt(id).is_none())
+                .cloned()
+                .collect();
+            let mut made = crate::instances::InstanceSet::for_reach()
+                .for_target(Some(crate::native::reached::build_target(options)?))
+                .resolving_from(materialized);
+            if !unmade.is_empty() {
+                self.instances_into(unmade, options.instances(), &mut made)
+                    .map_err(|stop| NativeStop::Entry(stop.to_string()))?;
+            }
+            let handoffs = handoff_ids
+                .map(|id| {
+                    materialized
+                        .get_opt(id)
+                        .unwrap_or_else(|| made.get(id))
+                        .transient_ir()
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             crate::native::module::activation::admit_handoff(
                 module,

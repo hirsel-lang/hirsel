@@ -429,12 +429,11 @@ impl Directory {
         })?;
         if let Some(sources) = sources {
             for source in sources {
-                for area in ["compiler", "gen", "scratch"] {
+                for area in ["gen", "scratch"] {
                     check_overlap(&root.join(area), source)?;
                 }
             }
         }
-        let compiler = crate::launcher::private_dir(root.join("compiler"))?;
         crate::launcher::private_dir(root.join("gen"))?;
         crate::launcher::private_dir(root.join("scratch"))?;
         let stores_path = root.join("stores");
@@ -443,7 +442,8 @@ impl Directory {
         let selected = current(&stores)?;
         let (store, store_dir, retire_below) = if let Some(supplied) = supplied {
             let supplied = resolve(&std::path::absolute(supplied)?)?;
-            check_overlap(&supplied, &compiler)?;
+            let compiler = hirsel_config_schema::user_config::compiler_store()?;
+            check_overlap(&supplied, &resolve(&std::path::absolute(compiler)?)?)?;
             check_overlap(&supplied, &root)?;
             for ancestor in server.ancestors() {
                 check_overlap(&supplied, &ancestor.join(hirsel_pkg::package_dir::MANIFEST))?;
@@ -536,7 +536,7 @@ impl Directory {
                     let path = entry.path();
                     if !sources
                         .iter()
-                        .chain([&directory.store, &compiler])
+                        .chain([&directory.store])
                         .any(|source| overlap(&path, source))
                         && let Err(error) = retire(&path, &runtime)
                     {

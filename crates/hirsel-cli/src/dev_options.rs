@@ -367,21 +367,16 @@ impl Options {
         inputs: &Sources,
         emit: &[OsString],
     ) -> Result<Vec<String>, Error> {
-        [
-            OsString::from("build"),
-            self.server.clone().into(),
-            "--store".into(),
-            directory.root.join("compiler").into(),
-        ]
-        .into_iter()
-        .chain(self.grants(&directory.store.join("app"), inputs))
-        .chain(emit.iter().cloned())
-        .chain(["--output".into(), output.into()])
-        .map(|arg| {
-            arg.into_string()
-                .map_err(|_| "dev build arguments must be UTF-8".into())
-        })
-        .collect()
+        [OsString::from("build"), self.server.clone().into()]
+            .into_iter()
+            .chain(self.grants(&directory.store.join("app"), inputs))
+            .chain(emit.iter().cloned())
+            .chain(["--output".into(), output.into()])
+            .map(|arg| {
+                arg.into_string()
+                    .map_err(|_| "dev build arguments must be UTF-8".into())
+            })
+            .collect()
     }
 }
 

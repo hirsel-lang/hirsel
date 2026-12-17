@@ -532,7 +532,7 @@ impl CheckProduct {
         instances.recipe_prior = recipe_prior.cloned();
         let view_walk = view_results::ViewWalk::new(self, instances.build_target(), limit);
         let mut walk = Walk {
-            resolver: Resolver::default(),
+            resolver: std::mem::take(&mut instances.resolved),
             instances,
             recipe_prior: recipe_prior.map(Arc::as_ref),
         };
@@ -602,7 +602,7 @@ impl CheckProduct {
             }
             Err(stop) => (Err(stop), None),
         };
-        drop(walk);
+        walk.instances.resolved = walk.resolver;
         self.shared.prune();
         (result, next_walk)
     }

@@ -238,6 +238,10 @@ pub struct InstanceSet {
     /// Whether a record hit is materialised too. A prebuild takes the hit's
     /// object and still needs the instance's module for its recipe object.
     materialize_hits: bool,
+    /// The closures the set's walks resolved, by hash. A later walk into the
+    /// set starts with them, so it can make an instance whose arguments only an
+    /// earlier walk reached.
+    resolved: Resolver,
     target: Option<hirsel_core_layout::BuildTarget>,
     target_inputs: bool,
     pub foreign: BTreeSet<Identity>,
@@ -508,6 +512,11 @@ impl InstanceSet {
     /// the instance's module for its recipe object.
     pub fn materialize_hits(mut self) -> Self {
         self.materialize_hits = true;
+        self
+    }
+    /// Start this set's walks with the closures `reached`'s walks resolved.
+    pub fn resolving_from(mut self, reached: &InstanceSet) -> Self {
+        self.resolved = reached.resolved.clone();
         self
     }
     /// Materialise each instance's retained code for `target` (PROG-10).

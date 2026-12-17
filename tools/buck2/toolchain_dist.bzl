@@ -229,8 +229,9 @@ def _dev_fixture_cache_impl(ctx):
             ("watch", diff, "watch", ["module", "dedicated"]),
         ]
 
-    # Each action extends a private copy of the preceding compiler, code and
-    # XDG stores. The state directory holds the key for all of their packs.
+    # Each action extends a private copy of the preceding code store and XDG
+    # cache, whose hirsel/store is the compiler store dev builds against. The
+    # state directory holds the key for all of their packs.
     cache = None
     for index, (name, testdata, source, builds) in enumerate(stages):
         previous = [cache] if cache != None else []
