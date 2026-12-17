@@ -317,7 +317,7 @@ def exercise(prefix, work, phase):
             refusal("corrupt Describe preparation", *bindings(), "--approve-classes", digest, *select)
             install(sealed(flip(original[32:], 32)))
             refusal("prepared Describe result mismatch", *bindings(), "--approve-classes", digest, *select)
-            install(sealed(original[32:96]))
+            install(sealed(original[32:128]))
             refusal("incomplete prepared Describe", *bindings(), "--approve-classes", digest, *select)
             install(original)
             app = root / "app.hirsel"
@@ -401,7 +401,7 @@ def exercise(prefix, work, phase):
                     service.write_text(spec)
 
         return
-    assert phase in ("launch", "publish", "restart")
+    assert phase in ("launch", "publish", "restart", "private-cold", "private-warm")
     with subprocess.Popen(approved,
                           cwd=root, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as dev:
         try:
@@ -417,6 +417,19 @@ def exercise(prefix, work, phase):
             else:
                 raise AssertionError(dev.wait())
             assert port == fixed
+            if phase in ("private-cold", "private-warm"):
+                warm = phase == "private-warm"
+                manager = probe(port, kind="manager")
+                checks = probe(port, kind="checks")
+                assert manager != checks
+                native(f"http://127.0.0.1:{port}/hirsel", 1, 2 if warm else 1)
+                if warm:
+                    print("publishing", flush=True)
+                    published = probe(port, kind="open")
+                    assert published == probe(port, kind="listed")
+                    assert published not in (manager, checks)
+                print(phase, "passed", flush=True)
+                return
             path = work / "reaches.json"
             original = json.loads(path.read_text()) if phase != "launch" else {}
             manager = probe(port, kind="manager")
