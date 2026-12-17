@@ -1,5 +1,5 @@
-// The envoy_fixture laws replay upstream topologies only and hold Fleet to its divergence laws on them;
-// a zone-aware Fleet capacity predicate is an open gap. The pollen and replica_release laws cover G13 and G14.
+// The envoy_fixture laws replay upstream topologies. The fleet_placement laws use the
+// same topologies with Fleet site eligibility and surviving capacity requirements.
 
 fn tripped(got: Result[(), String], want: String) -> bool {
     match got {
@@ -425,5 +425,140 @@ fn fleet_replica_release_needs_surviving_capacity_and_a_fenced_move() -> Result[
         ports.check_release_handoff(unfenced, lowest),
         "the releasing writer lost the head before its claim settled",
     ))
+    Ok(())
+}
+
+// One admitted, idle host per upstream host, each funding one free slot.
+// Keep the full page even for denied sites. The Placement command's own
+// filters decide which of these slots can satisfy the reviewed goal.
+type PlacementPage {
+    views: List[fleet_kernel.placement.Candidate],
+    plan: fleet_kernel.placement.Plan
+}
+
+fn zone(id: u64) -> fleet_kernel.roster.Domain {
+    option.unwrap(fleet_kernel.roster.parse_domain("zone-\(id)"))
+}
+
+fn assign_domain(mut page: PlacementPage, target: fleet_kernel.survival.Target, id: u64) {
+    page.views[target.node - 1].failure_domain = Some(zone(id))
+    let mut site = option.unwrap(map.remove(mut page.plan.sites, target))
+    site.domain = Some(id)
+    map.insert(mut page.plan.sites, target, take site)
+}
+
+fn placement_page(f: envoy.Fixture) -> PlacementPage {
+    let mut views: List[fleet_kernel.placement.Candidate] = list.new()
+    let mut targets: List[fleet_kernel.survival.Target] = list.new()
+    for row in f.upstream {
+        for _ in 0 .. row.hosts {
+            let node = list.len(targets) + 1
+            let score = fleet.live.ScoreView(
+                node,
+                held: 0,
+                wanted_bytes: 0,
+                capacity_bytes: 0,
+                shares_pool: false,
+                preferred_anchor: false,
+            )
+            list.push(mut targets, fleet_kernel.survival.Target(node, incarnation: 1))
+            list.push(mut views, fleet.live.candidate(score, 1, 1, None))
+        }
+    }
+    let mut page = PlacementPage(views: take views, plan: fleet.scale_sim.triangle(targets, 1, 0))
+    for target in targets {
+        assign_domain(mut page, target, f.upstream[ports.locality_of(f, target.node)].zone)
+    }
+    take page
+}
+
+fn preview(page: PlacementPage, digest: u64) -> fleet.live.PlacementDecision {
+    let input = fleet.live.PlacementInput(
+        request_alias: 1,
+        plan_digest: digest,
+        command: fleet.scale_sim.placement_command(),
+        plan: clone(page.plan),
+    )
+    let limits = fleet_kernel.placement.Limits(
+        host_max: 1,
+        prefer_ppm: 0,
+        max_ppm: fleet.live.SCORE_ONE,
+    )
+    fleet.live.preview_placement(input, page.views, limits, 0)
+}
+
+fn refused(d: fleet.live.PlacementDecision) -> bool {
+    d.decision == Refused(TargetFull) && list.len(d.candidates) == 0
+}
+
+@test
+fn fleet_placement_ineligible_site() -> Result[(), ()] {
+    let f = envoy.residuals_mismatched()
+    let mut page = placement_page(f)
+    // Only the first host is in A. Its low node ID must not override a denial.
+    let a = fleet_kernel.survival.Target(node: 1, incarnation: 1)
+    let mut site = option.unwrap(map.remove(mut page.plan.sites, a))
+    site.approved = false
+    map.insert(mut page.plan.sites, a, take site)
+    let eligible = preview(page, 1)
+    assert(eligible.decision == Selected(2, 1, Load) && list.len(eligible.candidates) == 7)
+    assert(!std.list.contains(eligible.candidates, a))
+    page
+        .plan
+        .domains = Some(fleet_kernel.placement.DomainGoal(
+        mandatory: [zone(f.local[0].zone)],
+        surviving_slots: 0,
+    ))
+    assert(refused(preview(page, 2)))
+    // Fault: count a denied site as approved.
+    let mut forged = option.unwrap(map.remove(mut page.plan.sites, a))
+    forged.approved = true
+    map.insert(mut page.plan.sites, a, take forged)
+    let fault = preview(page, 3)
+    assert(!refused(fault) && fault.decision == Selected(1, 1, Load))
+    Ok(())
+}
+
+@test
+fn fleet_placement_absent_mandatory_site() -> Result[(), ()] {
+    let f = envoy.no_matching_zones()
+    let mut page = placement_page(f)
+    // Demand requires A, but the available hosts are in D, E and F.
+    page
+        .plan
+        .domains = Some(fleet_kernel.placement.DomainGoal(
+        mandatory: [zone(f.local[0].zone)],
+        surviving_slots: 0,
+    ))
+    assert(refused(preview(page, 4)))
+    // Fault: join by row position, substituting D for A.
+    page
+        .plan
+        .domains = Some(fleet_kernel.placement.DomainGoal(
+        mandatory: [zone(f.upstream[0].zone)],
+        surviving_slots: 0,
+    ))
+    let fault = preview(page, 5)
+    assert(!refused(fault) && fault.decision == Selected(1, 1, Load))
+    assert(list.len(fault.candidates) == 3)
+    Ok(())
+}
+
+@test
+fn fleet_placement_surviving_slots() -> Result[(), ()] {
+    let mut page = placement_page(envoy.empty_localities())
+    // C and F each lose two hosts. Either loss leaves four, while losing
+    // E or H leaves five. Empty localities contribute no capacity.
+    page.plan.domains = Some(fleet_kernel.placement.DomainGoal(mandatory: [], surviving_slots: 4))
+    let boundary = preview(page, 6)
+    assert(boundary.decision == Selected(1, 1, Load) && list.len(boundary.candidates) == 6)
+    page.plan.domains = Some(fleet_kernel.placement.DomainGoal(mandatory: [], surviving_slots: 5))
+    assert(refused(preview(page, 7)))
+    // Fault: treat each host as an independent failure domain.
+    for target in boundary.candidates {
+        assign_domain(mut page, target, target.node)
+    }
+    let fault = preview(page, 8)
+    assert(!refused(fault) && fault.decision == Selected(1, 1, Load))
     Ok(())
 }
