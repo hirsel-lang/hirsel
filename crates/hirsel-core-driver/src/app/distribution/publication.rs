@@ -197,9 +197,6 @@ pub(super) fn collect(
             .permissions
             .get(&child.peer)
             .ok_or("missing publication member")?;
-        if permissions.is_empty() {
-            return Err("publication requires a checked Runner operation".into());
-        }
         if !child.value.is_empty() {
             return Err("publication requires the package entry".into());
         }

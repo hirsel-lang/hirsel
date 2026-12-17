@@ -77,13 +77,15 @@ fn name(s: &str) -> bool {
 }
 
 fn validate(member: &str, interfaces: &BTreeSet<&str>, rows: &[PermissionOffer]) -> Result<()> {
+    if !name(member) {
+        return Err(format!("invalid permission member {member}"));
+    }
     if rows.len() > 64 {
         return Err("more than 64 permission offers".into());
     }
     let mut previous = None;
     for offer in rows {
         if offer.member != member
-            || !name(member)
             || !name(&offer.interface)
             || !name(&offer.key)
             || !interfaces.contains(offer.interface.as_str())
@@ -138,12 +140,16 @@ impl Evaluator {
                 })
                 .ok_or("missing permission owner")?;
             let rows = members.entry(root.key.clone()).or_default();
-            if !member
+            let published = plan
+                .provenance
+                .iter()
+                .any(|(r, _)| r.kind == Kind::Publication && r.peer == root.key);
+            let declared = member
                 .content
                 .files
                 .values()
-                .any(|s| source::declared(&s.bytes))
-            {
+                .any(|s| source::declared(&s.bytes));
+            if !published && !declared {
                 continue;
             }
             let dir = capture
@@ -166,6 +172,8 @@ impl Evaluator {
             let mut proof = Proof {
                 package,
                 entry,
+                published,
+                declared,
                 offers: None,
             };
             self.check_offers(request, &mut proof)
@@ -236,6 +244,8 @@ impl Evaluator {
 struct Proof {
     package: PackageId,
     entry: Option<DefPath>,
+    published: bool,
+    declared: bool,
     offers: Option<Vec<PermissionOffer>>,
 }
 
@@ -255,6 +265,8 @@ fn permission_order_compares_encoded_binding_tuples() {
         review: "Read".into(),
     };
     let interfaces = BTreeSet::from(["z", "aa"]);
+    validate("api", &interfaces, &[]).unwrap();
+    assert!(validate("-api", &interfaces, &[]).is_err());
     let valid = [
         offer("z", "z", 256),
         offer("z", "z", 255),

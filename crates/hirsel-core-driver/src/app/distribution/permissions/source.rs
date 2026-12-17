@@ -362,26 +362,6 @@ impl Proof {
         p: &Program<'_>,
         product: &crate::CheckProduct,
     ) -> Result<Vec<PermissionOffer>> {
-        let mut declarations = p
-            .fns
-            .iter()
-            .filter(|f| f.path.0.package == self.package && f.path.0.name == DECLARATION);
-        let f = declarations.next().ok_or("missing app_permissions")?;
-        if declarations.next().is_some()
-            || !f.params.is_empty()
-            || f.waits
-            || !f.generics.is_empty()
-            || f.is_test
-        {
-            return Err("expected one static app_permissions declaration".into());
-        }
-        let ty = arguments(p, f.result, "core@1/core/List")?[0];
-        arguments(p, ty, "runner@1/runner/PermissionOffer")?;
-        let body = Body::new(p, f)?;
-        let offers = body.children(body.tail()?, N::Array)?;
-        if offers.len() > 64 {
-            return Err("more than 64 permission offers".into());
-        }
         let path = if let Some(driver) = &product.driver_launch {
             driver
                 .references
@@ -407,6 +387,33 @@ impl Proof {
             return Err("registration outside permission owner".into());
         }
         let exported = registration(p, &path)?;
+        if self.published && exported.is_empty() {
+            return Err("publication requires a checked Runner operation".into());
+        }
+        let mut declarations = p
+            .fns
+            .iter()
+            .filter(|f| f.path.0.package == self.package && f.path.0.name == DECLARATION);
+        let f = match declarations.next() {
+            Some(f) => f,
+            None if !self.declared => return Ok(Vec::new()),
+            None => return Err("missing app_permissions".into()),
+        };
+        if declarations.next().is_some()
+            || !f.params.is_empty()
+            || f.waits
+            || !f.generics.is_empty()
+            || f.is_test
+        {
+            return Err("expected one static app_permissions declaration".into());
+        }
+        let ty = arguments(p, f.result, "core@1/core/List")?[0];
+        arguments(p, ty, "runner@1/runner/PermissionOffer")?;
+        let body = Body::new(p, f)?;
+        let offers = body.children(body.tail()?, N::Array)?;
+        if offers.len() > 64 {
+            return Err("more than 64 permission offers".into());
+        }
         offers
             .iter()
             .map(|&id| body.offer(id, p, &exported))

@@ -42,6 +42,8 @@ Place with an exposed Runner interface. Declare the child with `local` as
 a source input. It cannot be a hosted root. The manager needs a matching
 `places.Places` parameter. A publication binds the
 child source tree, requested grants, immutable assets and its checked offers.
+A child with a registered Runner operation may omit `app_permissions` or
+return an empty list. Both forms expose zero operations through consent.
 A pinned template cannot also supply this binding. Use `template_sdk_from`
 to name the separate source package.
 

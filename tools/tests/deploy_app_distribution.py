@@ -103,13 +103,38 @@ def check_publication(hirsel, work, env):
         assert publication["permissions"] == result["permissions"]["api"]
         assert publication["assets"] is None
         assert report["result"]["declarations"] == result["declarations"]
-        return result["declarations"], publication["tree"]
+        assert report["result"]["root"] == result["root"]
+        return result["declarations"], publication["tree"], result["root"]
 
     source.write_text(original)
-    first, tree = packed("publication")
+    first, tree, _ = packed("publication")
     child = checkout / "api/main.hirsel"
-    child.write_text(child.read_text().replace("number * 2u64", "number + number"))
-    changed, next_tree = packed("successor")
+    registered = child.read_text()
+    body = registered[:registered.index("fn app_permissions")]
+    empty = "fn app_permissions() -> List[runner.PermissionOffer] { [] }\n"
+    prior = tree
+    for label, declaration in [("absent", ""), ("empty", empty)]:
+        child.write_text(body + declaration)
+        digest, current, root = packed(label)
+        assert current != prior and digest != first
+        review = run_json(hirsel, env, "deploy", work / f"{label}.hpkg", "--as", "example",
+                          "--root", root, "--offline", "--plan", "--json")["result"]["distribution"]
+        [row] = review["publications"]
+        assert row["tree"] == current and row["permissions"] == review["permissions"]["api"] == []
+        assert review["declarations"] == digest and review["reviewable"] is False
+        prior = current
+    policy = """
+fn check(_context: runner.PermissionContext, _offer: runner.PermissionOffer, _args: Bytes) -> bool {
+    false
+}
+"""
+    child.write_text(body.replace(
+        "runner.compute(mut r, code.describe(double), 65536u64, runner.DEFAULT_STEPS)",
+        "runner.on_permission(mut r, check)",
+    ) + policy)
+    packed("missing-operation", "publication requires a checked Runner operation")
+    child.write_text(registered.replace("number * 2u64", "number + number"))
+    changed, next_tree, _ = packed("successor")
     assert first != changed and tree != next_tree
     for old, new, refusal in [
         ('app.publication(b, "items", a)', 'app.publication(b, "other", a)', "requires a class"),
