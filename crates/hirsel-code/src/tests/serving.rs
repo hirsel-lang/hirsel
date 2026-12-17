@@ -543,3 +543,80 @@ fn serving_install_place_uses_file_backed_base_and_preserves_incremental_hotswap
     drop((held1, held2, held_packed));
     installer.loader().reclaim().unwrap();
 }
+
+#[test]
+fn retired_candidate_only_leaves_blocks_shared_with_its_live_predecessor() {
+    if !crate::host::slab() {
+        return;
+    }
+    let installer = ServingInstaller::new(Config {
+        mask: Mask::PROVIDER,
+        band_bytes: 32 << 20,
+        installed_bytes: 32 << 20,
+        ..config()
+    })
+    .unwrap();
+    let (a, recipe) = serving_module(Density::Edit, 16, 0x90);
+    let (b, _) = serving_module(Density::Edit, 16, 0x91);
+    let da = hirsel_mod::digest(&a);
+    let db = hirsel_mod::digest(&b);
+    let live = installer.install_place(&recipe, &a, da).unwrap();
+    let file = Module::parse(&a).unwrap().geometry().file();
+    let partial = (file.front + 32 * file.blocks + BLOCK) as u64;
+    let counted = Counted {
+        bytes: &b,
+        read: Cell::new(0),
+    };
+    for reclaim in [false, true] {
+        let staged = installer.install_place(&recipe, &counted, db).unwrap();
+        assert_eq!(counted.read.replace(0), partial);
+        drop(staged);
+        if reclaim {
+            installer.loader().reclaim().unwrap();
+        }
+    }
+    assert!(installer.live_place(&recipe, db).unwrap().is_none());
+    let active = installer.live_place(&recipe, da).unwrap().unwrap();
+    assert!(Arc::ptr_eq(active.bindings(), live.bindings()));
+    drop(active);
+    let mut stale = recipe.clone();
+    stale.factory.revision.0[0] ^= 1;
+    assert_eq!(
+        installer.install_place(&stale, &counted, db).err(),
+        Some(Refusal::Mismatch("serving factory"))
+    );
+    assert_eq!(counted.read.replace(0), partial);
+    let mut tampered = b.clone();
+    tampered[file.sections[0].0 + 2 * BLOCK + 8] ^= 1;
+    assert_eq!(
+        installer.install_place(&recipe, &tampered, db).err(),
+        Some(Refusal::NotAdmitted)
+    );
+    assert!(installer.live_place(&recipe, db).unwrap().is_none());
+    assert!(installer.live_place(&recipe, da).unwrap().is_some());
+
+    drop(live);
+    for quarantine in [false, true] {
+        let live = installer.install_place(&recipe, &a, da).unwrap();
+        let staged = installer.install_place(&recipe, &counted, db).unwrap();
+        assert_eq!(counted.read.replace(0), partial);
+        if quarantine {
+            installer.loader().quarantine(da);
+            assert_eq!(
+                installer.live_place(&recipe, da).err(),
+                Some(Refusal::Quarantined)
+            );
+        } else {
+            drop(live);
+        }
+        drop(staged);
+        installer.loader().reclaim().unwrap();
+        let restored = installer.install_place(&recipe, &counted, db).unwrap();
+        assert_eq!(
+            counted.read.replace(0),
+            (file.front + 32 * file.blocks + file.blocks().map(|b| b.3 as usize).sum::<usize>())
+                as u64
+        );
+        assert_eq!(restored.bindings().image().digest(), db);
+    }
+}

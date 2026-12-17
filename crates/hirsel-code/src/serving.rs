@@ -9,6 +9,48 @@ use std::sync::{Arc, Weak};
 #[path = "tests/serving.rs"]
 mod tests;
 
+pub(super) struct Base {
+    owner: ContentHash,
+    file: hirsel_mod::VerifiedFile,
+    previous: Option<(ContentHash, hirsel_mod::VerifiedDelta)>,
+}
+
+impl Base {
+    pub(super) fn invalidate(mut self, digest: ContentHash, quarantined: bool) -> Option<Self> {
+        if self.owner == digest {
+            if quarantined {
+                return None;
+            }
+            let (previous, delta) = self.previous.take()?;
+            self.file.exclude_changed(delta);
+            self.owner = previous;
+        } else if self
+            .previous
+            .as_ref()
+            .is_some_and(|(key, _)| *key == digest)
+        {
+            self.previous = None;
+        }
+        Some(self)
+    }
+}
+
+impl super::Slab {
+    fn take_base(&mut self) -> Option<(hirsel_mod::VerifiedFile, Arc<super::Image>)> {
+        let mut base = self.base.take()?;
+        let pin = |digest| self.images.get(&digest)?.1.upgrade();
+        let image = match pin(base.owner) {
+            Some(image) => image,
+            None => {
+                let owner = base.owner;
+                base = base.invalidate(owner, false)?;
+                pin(base.owner)?
+            }
+        };
+        (!self.quarantined.contains(&image.digest)).then_some((base.file, image))
+    }
+}
+
 pub(crate) struct Place {
     recipe: ServingRecipe,
     class_install: usize,
@@ -187,11 +229,9 @@ impl ServingInstaller {
 
     /// Install the module `assembly_digest` names from `source`, checking its
     /// package identities before publishing the image to the serving pool. Its
-    /// head and table must compose to that digest; the blocks whose entries equal
-    /// the pool's base (the verified bytes of the last edit-density install, while
-    /// that image is live and unquarantined) are taken from the base, and every
-    /// other block is read and checked. Assembled edit-density bytes become the
-    /// next base; a packed module, which no edit relinks, leaves the pool none.
+    /// head and table must compose to that digest. Only matching blocks of a live,
+    /// unquarantined image can be reused. If a replacement retires first, the
+    /// predecessor still owns their shared blocks in the pool's one backing file.
     pub fn install_place(
         &self,
         recipe: &ServingRecipe,
@@ -199,19 +239,7 @@ impl ServingInstaller {
         assembly_digest: ContentHash,
     ) -> Result<ServingInstallation, Refusal> {
         // The base's image stays pinned while its blocks are taken.
-        let (base, pin) = {
-            let mut slab = self.loader.0.slab.lock().unwrap();
-            let base = slab
-                .base
-                .take()
-                .filter(|base| !slab.quarantined.contains(&base.digest()));
-            let pin = base.as_ref().and_then(|base| {
-                slab.images
-                    .get(&base.digest())
-                    .and_then(|(_, image)| image.upgrade())
-            });
-            (base.filter(|_| pin.is_some()), pin)
-        };
+        let (base, pin) = self.loader.0.slab.lock().unwrap().take_base().unzip();
         let map_refused = |refused| match refused {
             hirsel_mod::Refused::Digest => Refusal::NotAdmitted,
             hirsel_mod::Refused::Malformed(malformed) => Refusal::Malformed(malformed),
@@ -236,6 +264,7 @@ impl ServingInstaller {
             }
             Err(refused) => return Err(map_refused(refused)),
         };
+        let previous = pin.as_ref().map(|image| image.digest);
         drop(pin);
         let mapped = backing::MappedFile::map(assembly.module.file(), assembly.module.len())
             .map_err(|err| Refusal::Read(err.kind()))?;
@@ -256,11 +285,23 @@ impl ServingInstaller {
         if !edit {
             backing::advise_cold(assembly.module.file());
         }
-        // The bytes are verified whatever the recipe checks said; a later take
-        // uses them only while this digest's image is live.
         let mut slab = self.loader.0.slab.lock().unwrap();
         if edit && !slab.quarantined.contains(&assembly_digest) {
-            slab.base = Some(assembly.module);
+            let previous = previous
+                .filter(|digest| {
+                    *digest != assembly_digest
+                        && !slab.quarantined.contains(digest)
+                        && slab
+                            .images
+                            .get(digest)
+                            .is_some_and(|(_, image)| image.strong_count() > 0)
+                })
+                .zip(assembly.delta);
+            slab.base = Some(Base {
+                owner: assembly_digest,
+                file: assembly.module,
+                previous,
+            });
         }
         installation
     }
@@ -276,9 +317,9 @@ impl ServingInstaller {
             .as_ref()
             .map(|base| {
                 (
-                    base.digest(),
-                    base.len(),
-                    backing::has_mapped_inode(base.file()),
+                    base.owner,
+                    base.file.len(),
+                    backing::has_mapped_inode(base.file.file()),
                 )
             })
     }

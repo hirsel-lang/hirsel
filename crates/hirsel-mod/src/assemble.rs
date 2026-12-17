@@ -250,6 +250,8 @@ pub struct VerifiedFile {
     len: usize,
     digest: ContentHash,
     validated: bool,
+    target: hirsel_core_layout::Target,
+    excluded: Vec<(SectionId, u32)>,
     layout: File,
     geometry: Vec<u8>,
 }
@@ -267,6 +269,11 @@ impl VerifiedFile {
     pub fn digest(&self) -> ContentHash {
         self.digest
     }
+    /// Only blocks shared with the validated predecessor remain eligible for reuse.
+    pub fn exclude_changed(&mut self, delta: VerifiedDelta) {
+        self.excluded.extend(delta.changed_blocks);
+    }
+
     pub fn mark_validated(&mut self) {
         self.validated = true;
     }
@@ -372,7 +379,9 @@ pub fn assemble_file(
     }
     let file = front.file;
     let (held, target, fresh, can_delta) = match base {
-        Some(base) if base.digest == expected && base.len == file.len => {
+        Some(base)
+            if base.excluded.is_empty() && base.digest == expected && base.len == file.len =>
+        {
             let delta = base.validated.then(|| VerifiedDelta {
                 changed_blocks: Vec::new(),
             });
@@ -384,9 +393,15 @@ pub fn assemble_file(
             });
         }
         Some(base) => {
-            let can_delta =
-                base.validated && base.layout == file && base.geometry == front.bytes[HEADER..];
-            (read_held_blocks(&base.file)?, base.file, false, can_delta)
+            let can_delta = base.validated
+                && base.target == front.header.target
+                && base.layout == file
+                && base.geometry == front.bytes[HEADER..];
+            let mut held = read_held_blocks(&base.file)?;
+            for block in base.excluded {
+                held.remove(&block);
+            }
+            (held, base.file, false, can_delta)
         }
         None => (HashMap::new(), create()?, true, false),
     };
@@ -459,6 +474,8 @@ pub fn assemble_file(
             len: file.len,
             digest: expected,
             validated: false,
+            target: front.header.target,
+            excluded: Vec::new(),
             layout: file,
             geometry: front.bytes[HEADER..].to_vec(),
         },

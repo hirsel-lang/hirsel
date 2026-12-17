@@ -248,3 +248,42 @@ fn assemble_file_writes_zero_pages_sparsely() {
         bytes.len()
     );
 }
+
+#[test]
+fn successive_discarded_edits_reread_the_union_of_displaced_blocks() {
+    let a = sized(8).encode();
+    let mut image = sized(8);
+    let mut base = verified_file(&a);
+    for block in [1usize, 3, 5] {
+        image.text[block * BLOCK + 4] = 0xcc;
+        let bytes = image.encode_ref();
+        let digest = crate::digest(&bytes);
+        crate::Module::parse(&read_all(&base)).unwrap();
+        base.mark_validated();
+        let edit = assemble_file(&bytes, digest, Some(base), temp_backing).unwrap();
+        assert_eq!(edit.read, block.div_ceil(2));
+        assert_eq!(read_all(&edit.module), bytes);
+        base = edit.module;
+        base.exclude_changed(edit.delta.unwrap());
+    }
+    let restored = assemble_file(&a, crate::digest(&a), Some(base), temp_backing).unwrap();
+    assert_eq!(restored.read, 3);
+    assert_eq!(read_all(&restored.module), a);
+}
+
+#[test]
+fn changing_architecture_rechecks_even_unchanged_fixup_records() {
+    let mut image = sized(8);
+    let bytes = image.encode_ref();
+    crate::Module::parse(&bytes).unwrap();
+    let mut base = verified_file(&bytes);
+    base.mark_validated();
+    image.header.target = hirsel_core_layout::Target::Aarch64Linux;
+    let bytes = image.encode_ref();
+    let edit = assemble_file(&bytes, crate::digest(&bytes), Some(base), temp_backing).unwrap();
+    assert!(edit.delta.is_none());
+    assert_eq!(
+        crate::Module::parse(&read_all(&edit.module)).err(),
+        Some(crate::Malformed::TextFixups)
+    );
+}

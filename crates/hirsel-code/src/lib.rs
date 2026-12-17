@@ -239,11 +239,7 @@ struct Slab {
     /// digest. A generation owns the directory, so its last pin makes the next
     /// install of that digest cold.
     places: HashMap<ContentHash, serving::Place>,
-    /// The verified file backing of the last edit-density serving install, while
-    /// its image is live and unquarantined: the base whose unchanged blocks the
-    /// next install keeps without reading them again or pinning anonymous heap.
-    /// One per pool; retirement and quarantine of its digest drop it.
-    base: Option<hirsel_mod::VerifiedFile>,
+    base: Option<serving::Base>,
 }
 
 struct Shared {
@@ -502,13 +498,10 @@ impl Loader {
     pub fn quarantine(&self, digest: ContentHash) {
         let mut slab = self.0.slab.lock().unwrap();
         slab.quarantined.insert(digest);
-        if slab
+        slab.base = slab
             .base
-            .as_ref()
-            .is_some_and(|base| base.digest() == digest)
-        {
-            slab.base = None;
-        }
+            .take()
+            .and_then(|base| base.invalidate(digest, true));
     }
 
     /// The text band `[low, high)`: every loaded code address is in it.
