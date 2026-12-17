@@ -36,11 +36,11 @@ def reference_frames(ref, rdg):
             raise ValueError(error_name(n))
         return n
 
-    def frame(data, dictionary=b"", content_size=True):
+    def frame(data, dictionary=b"", content_size=True, level=1):
         ctx = create()
         dctx = create_decoder()
         try:
-            checked(param(ctx, 100, 1))
+            checked(param(ctx, 100, level))
             checked(param(ctx, 200, content_size))
             checked(param(ctx, 201, 1))
             checked(load(ctx, dictionary, len(dictionary)))
@@ -65,6 +65,8 @@ def reference_frames(ref, rdg):
             free(ctx)
 
     source = rdg(131073, 50, 0, 0)
+    negative = rdg(65536, 50, 0, 309)[11333:11333 + 29336]
+    (HERE / "negative.zst").write_bytes(bytes.fromhex(frame(negative, level=-6)))
     return dict(dictionary_frame=frame(source, source[:131072]),
                 unsized_frame=frame(rdg(1024, 50, 0, 0), content_size=False))
 
@@ -100,6 +102,12 @@ def emit():
     print((HERE / "datagen.hirsel").read_text())
     for name in ("dictionary_frame", "unsized_frame"):
         print(f"fn {name}() -> Bytes {{ {literal(bytes.fromhex(fixtures[name]))} }}")
+    print("fn negative_frame() -> Bytes {")
+    print("    let mut wire: Bytes = list.new()")
+    negative = (HERE / "negative.zst").read_bytes()
+    for at in range(0, len(negative), 4096):
+        print(f"    list.append(mut wire, {literal(negative[at:at + 4096])})")
+    print("    take wire\n}")
     print("fn reference_samples() -> List[(u64, u64, u64, u32, Bytes)] {")
     print("    let mut rows: List[(u64, u64, u64, u32, Bytes)] = list.new()")
     for size, match, lit, seed, digest in fixtures["samples"]:
