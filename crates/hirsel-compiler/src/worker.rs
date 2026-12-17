@@ -10,6 +10,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use supervise::Reply;
 
+pub(crate) enum Invocation<'a> {
+    Command(&'a str),
+    Evaluate(crate::EvaluateLimits),
+}
+
+impl<'a> From<&'a str> for Invocation<'a> {
+    fn from(arg: &'a str) -> Self {
+        Self::Command(arg)
+    }
+}
+
 /// A Hirsel program's exit status for a run stop (programs.md).
 const RUN_STOP_STATUS: i32 = 102;
 const HOST_MEMORY_STOP: &[u8] = b"run stop: HostMemory\n";
@@ -25,7 +36,7 @@ pub(crate) fn run(
 ) -> Result<Reply, Refusal> {
     run_with(
         service,
-        arg,
+        arg.into(),
         caps,
         diagnostics_limit,
         cancelled,
@@ -38,18 +49,18 @@ pub(crate) fn run(
 
 /// Use the existing PACK-3 module process caps. Registry admission and, where
 /// the host can confine it, guest evaluation run under OS confinement.
-pub(crate) fn run_module(
+pub(crate) fn run_module<'a>(
     service: &Service,
     input_bytes: u64,
     cancelled: &AtomicBool,
-    arg: &str,
+    arg: impl Into<Invocation<'a>>,
     caps: Caps,
     diagnostics_limit: usize,
     write: impl FnOnce(&mut supervise::Input<'_>) -> std::io::Result<()> + Send,
 ) -> Result<Reply, Refusal> {
     run_with(
         service,
-        arg,
+        arg.into(),
         caps,
         diagnostics_limit,
         cancelled,
@@ -62,7 +73,7 @@ pub(crate) fn run_module(
 
 fn run_with(
     service: &Service,
-    arg: &str,
+    invocation: Invocation<'_>,
     caps: Caps,
     diagnostics_limit: usize,
     cancelled: &AtomicBool,
@@ -74,6 +85,10 @@ fn run_with(
     if cancelled.load(Ordering::Acquire) {
         return Err(unavailable("cancelled"));
     }
+    let arg = match invocation {
+        Invocation::Command(name) => name,
+        Invocation::Evaluate(_) => EVALUATE_WORKER,
+    };
     let executable = service.executable(arg)?;
     let seat = service.seat(input_bytes)?;
 
@@ -96,7 +111,7 @@ fn run_with(
     };
     setup().map_err(unavailable)?;
     let guest = arg == EVALUATE_WORKER;
-    let staging = if guest {
+    let staging = if matches!(invocation, Invocation::Evaluate(_)) {
         service.stage_guest(&name).ok().flatten()
     } else if images {
         service.stage(&name).map_err(unavailable)?
@@ -228,8 +243,19 @@ fn run_with(
     if cancelled.load(Ordering::Acquire) {
         return Err(unavailable("cancelled"));
     }
-    // An accepted or rejected head leaves complete images of what it checked.
-    if let (Some(staging), Some(0 | 1)) = (&staging, status.code()) {
+    let keep = match invocation {
+        Invocation::Evaluate(limits) if status.success() => {
+            crate::grant::module::validate_reply(&reply.bytes, limits)?;
+            true
+        }
+        Invocation::Evaluate(_) => false,
+        // A rejected library head can still have checked dependencies.
+        Invocation::Command(_) => matches!(status.code(), Some(0 | 1)),
+    };
+    if keep && let Some(staging) = &staging {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(unavailable("cancelled"));
+        }
         service.promote(staging);
     }
     Ok(reply)

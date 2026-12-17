@@ -375,7 +375,10 @@ fn file_limit_guest_cache_preserves_worker_output_cap() {
             &compiler,
             bounds.input_bytes,
             &AtomicBool::new(false),
-            grant::module::EVALUATE_WORKER,
+            worker::Invocation::Evaluate(crate::EvaluateLimits {
+                steps: 10,
+                bytes: 1024,
+            }),
             bounds,
             bounds.diagnostics_bytes,
             |out| {
@@ -410,7 +413,10 @@ fn file_limit_guest_cache_preserves_worker_output_cap() {
         &compiler,
         bounds.input_bytes,
         &AtomicBool::new(false),
-        grant::module::EVALUATE_WORKER,
+        worker::Invocation::Evaluate(crate::EvaluateLimits {
+            steps: 1_000_000,
+            bytes: 1 << 20,
+        }),
         bounds,
         bounds.diagnostics_bytes,
         |out| {
@@ -457,6 +463,7 @@ fn file_limit_guest_cache_preserves_worker_output_cap() {
         .unwrap()
         .count();
     assert_eq!(kept, 1);
+    check_guest_promotion(dir.path(), bounds);
     std::fs::remove_dir_all(scratch.join("checked-guests")).unwrap();
     assert_scratch_empty(&scratch);
 
@@ -481,6 +488,106 @@ fn file_limit_guest_cache_preserves_worker_output_cap() {
         Some(Refusal::Limit(Limit::Output))
     );
     assert_scratch_empty(&scratch);
+}
+
+fn check_guest_promotion(root: &std::path::Path, bounds: Caps) {
+    use std::{fs, io::Write, sync::atomic::AtomicBool};
+    let cache = root.join("scratch/checked-guests");
+    let kept = fs::read_dir(cache.join("images"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("adapter");
+    let prior = fs::read(&kept).unwrap();
+    // Try to replace the real checked entry before returning a corrupt reply.
+    let script = r#"exec /usr/bin/python3 -S -c '
+import os, sys
+key, = os.listdir(os.environ["HIRSEL_GUEST_CHECKED"])
+dest = os.path.join(os.environ["HIRSEL_GUEST_CHECKED_STAGING"], key)
+os.mkdir(dest)
+with open(os.path.join(dest, "adapter"), "wb") as f:
+    f.write(b"interrupted")
+status, *reply = sys.stdin.buffer.read()
+sys.stdout.buffer.write(bytes(reply))
+sys.exit(status)
+'"#;
+    let service = service(root, script, bounds, 1, 0).with_images(root.join("images"), u64::MAX);
+    let limits = crate::EvaluateLimits {
+        steps: 10,
+        bytes: 32,
+    };
+    for (status, tag, debit, data) in [
+        (0u8, 0u8, 11u64, &b""[..]),
+        (0, 12, 9, b""),
+        (0, 13, 0, b"extra"),
+        (0, 14, 8, b"\x01\0\0\0\x02\0\0\0x"),
+        (1, 0, 8, b""),
+    ] {
+        let result = worker::run_module(
+            &service,
+            10 + data.len() as u64,
+            &AtomicBool::new(false),
+            worker::Invocation::Evaluate(limits),
+            bounds,
+            bounds.diagnostics_bytes,
+            |out| {
+                out.write_all(&[status, tag])?;
+                out.write_all(&debit.to_le_bytes())?;
+                out.write_all(data)
+            },
+        );
+        if status == 1 {
+            assert_eq!(result.unwrap().status.code(), Some(1));
+        } else {
+            assert_eq!(
+                result.err(),
+                Some(Refusal::Internal("evaluate worker reply".into()))
+            );
+        }
+        assert_eq!(fs::read(&kept).unwrap(), prior);
+        assert_scratch_empty(&cache.join("staging"));
+    }
+}
+
+#[test]
+fn guest_reply_requires_complete_causes_and_bounded_debit() {
+    use grant::module::validate_reply;
+    let limits = crate::EvaluateLimits {
+        steps: 10,
+        bytes: 4,
+    };
+    let frame =
+        |tag: u8, spent: u64, data: &[u8]| [&[tag][..], &spent.to_le_bytes(), data].concat();
+    let failed = frame(14, 9, b"\x02\0\0\0\x02\0\0\0\xc3\xa9\0\0\0\0");
+    for cut in 0..failed.len() {
+        assert!(validate_reply(&failed[..cut], limits).is_err());
+    }
+    for valid in [
+        failed.clone(),
+        frame(12, 10, b""),
+        frame(13, 0, b""),
+        frame(0, 10, b"\xffabc"),
+    ] {
+        assert_eq!(validate_reply(&valid, limits), Ok(()));
+    }
+    for invalid in [
+        frame(0, 1, b"abcde"),
+        frame(0, 0, b""),
+        frame(0, 11, b""),
+        frame(12, 10, b"x"),
+        frame(11, 8, b""),
+        frame(14, 8, &[0; 4]),
+        frame(14, 8, &[255; 4]),
+        frame(14, 8, b"\x01\0\0\0\x01\0\0\0\xff"),
+        [failed, vec![0]].concat(),
+    ] {
+        assert_eq!(
+            validate_reply(&invalid, limits),
+            Err(Refusal::Internal("evaluate worker reply".into()))
+        );
+    }
 }
 
 /// Whether this host runs guest evaluation without OS confinement, which only a

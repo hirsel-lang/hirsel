@@ -1,6 +1,6 @@
 //! The source module service and its designation-local PACK-1 admissions.
 use super::{Designation, refusal};
-use crate::{Limit, Refusal, worker};
+use crate::{EvaluateLimits, Limit, Refusal, worker};
 use hirsel_core_ids::ContentHash;
 use std::fs::File;
 use std::io::Write;
@@ -23,12 +23,42 @@ pub const GUEST_STAGING: &str = "HIRSEL_GUEST_CHECKED_STAGING";
 pub const GUEST_IMAGE_LIMIT: &str = "HIRSEL_GUEST_CHECKED_IMAGE_LIMIT";
 /// The evaluate reply tags the worker writes before its step count:
 /// returned, out of steps, out of bytes, failed.
-pub const EVALUATE_TAGS: [u8; 4] = [0, 12, 13, 14];
+pub const EVALUATE_TAGS: [u8; 4] = [RETURNED, OUT_OF_TIME, CAPACITY, FAILED];
+const RETURNED: u8 = 0;
+const OUT_OF_TIME: u8 = 12;
+const CAPACITY: u8 = 13;
+const FAILED: u8 = 14;
 /// The result cannot fit in the worker reply format.
 pub const OUTPUT_STATUS: i32 = 5;
 /// Off by default. When the host process has this variable, the module
 /// worker writes its `Meter` stages to the path it names; nothing reads it back.
 pub const METRICS: &str = "HIRSEL_MODULE_METRICS";
+
+pub(crate) fn validate_reply(bytes: &[u8], limits: EvaluateLimits) -> Result<(), Refusal> {
+    let invalid = || Refusal::Internal("evaluate worker reply".into());
+    let mut input = crate::workspace::Reader(bytes);
+    let tag = input.byte().map_err(|_| invalid())?;
+    let spent = input.word().map_err(|_| invalid())?;
+    if spent > limits.steps {
+        return Err(invalid());
+    }
+    match tag {
+        RETURNED if spent > 0 && input.0.len() as u64 <= limits.bytes => return Ok(()),
+        OUT_OF_TIME if spent == limits.steps => {}
+        CAPACITY => {}
+        FAILED if spent > 0 => {
+            let count = input.count().map_err(|_| invalid())?;
+            if count == 0 {
+                return Err(invalid());
+            }
+            for _ in 0..count {
+                input.text().map_err(|_| invalid())?;
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    input.finish().map_err(|_| invalid())
+}
 
 impl Designation {
     /// Open the exact bytes admitted by this designation. The loader supplies its own pool.
@@ -68,7 +98,7 @@ impl Designation {
             .map_err(|_| refusal(Refusal::Limit(Limit::Input)))
     }
 
-    fn evaluate_limits(&self, input: &[u8]) -> Result<(u64, u64), ()> {
+    fn evaluate_limits(&self, input: &[u8]) -> Result<EvaluateLimits, ()> {
         let steps = input.get(..8).ok_or(())?;
         let bytes = input.get(8..16).ok_or(())?;
         let steps = u64::from_le_bytes(steps.try_into().unwrap());
@@ -81,7 +111,7 @@ impl Designation {
         {
             return Err(());
         }
-        Ok((steps, bytes))
+        Ok(EvaluateLimits { steps, bytes })
     }
 
     /// Run one guest evaluation. A reply is the result tag and the steps it
@@ -96,18 +126,23 @@ impl Designation {
         cancelled: &AtomicBool,
         evaluate: bool,
     ) -> Result<(u64, Vec<u8>), Refusal> {
-        if evaluate {
-            self.evaluate_limits(input)
-                .map_err(|()| Refusal::Limit(Limit::Input))?;
-        } else if input.len() as u64 > self.bounds.max_raw_content_bytes {
-            return Err(Refusal::Limit(Limit::Input));
-        }
+        let invocation = if evaluate {
+            worker::Invocation::Evaluate(
+                self.evaluate_limits(input)
+                    .map_err(|()| Refusal::Limit(Limit::Input))?,
+            )
+        } else {
+            if input.len() as u64 > self.bounds.max_raw_content_bytes {
+                return Err(Refusal::Limit(Limit::Input));
+            }
+            worker::Invocation::Command(WORKER)
+        };
         let bound = self.service().map_err(crate::unavailable)?;
         let result = worker::run_module(
             &bound.service,
             input.len() as u64,
             cancelled,
-            if evaluate { EVALUATE_WORKER } else { WORKER },
+            invocation,
             bound.service.caps,
             self.bounds.diagnostics_bytes,
             |out| {
@@ -140,12 +175,11 @@ impl Designation {
             }
         }
         if evaluate {
-            return match result.bytes.split_first() {
-                Some((tag, rest)) if EVALUATE_TAGS.contains(tag) && rest.len() >= 8 => {
-                    Ok((u64::from(*tag), rest.to_vec()))
-                }
-                _ => Err(Refusal::Internal("evaluate worker reply".into())),
-            };
+            let (tag, rest) = result
+                .bytes
+                .split_first()
+                .expect("validated evaluate reply");
+            return Ok((u64::from(*tag), rest.to_vec()));
         }
         let module = hirsel_mod::Module::parse(&result.bytes)
             .map_err(|error| Refusal::Internal(format!("module worker reply: {error:?}")))?;
