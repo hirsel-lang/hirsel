@@ -210,3 +210,19 @@ assert.equal('slots' in moveCard.entry, false);
 for (const frozen of [stub, cards, cards.entry, cards.entry.slots, cards.entry.slots[0], cards.entry.retention, cards.entry.module])
   assert.ok(Object.isFrozen(frozen));
 assert.throws(() => { cards.entry = {}; }, TypeError);
+
+// Shared Rust vectors catch numeric instead of encoded length order and
+// metadata changes hiding a duplicate after a successful match.
+const {selectOffer} = await import('../client/app.js');
+const offers = JSON.parse(process.argv[1]).map(([key, iface, length, byte], limit) => ({
+  key, interface: iface, member: 'api', identity: new Uint8Array(length).fill(byte), limit,
+}));
+for (const offer of offers) assert.equal(selectOffer('api', offers, structuredClone(offer)), offer);
+for (let i = 1; i < offers.length; i++) {
+  const reversed = offers.slice();
+  [reversed[i - 1], reversed[i]] = [reversed[i], reversed[i - 1]];
+  assert.throws(() => selectOffer('api', reversed, offers[0]), /UnorderedBinding/);
+}
+assert.throws(() => selectOffer('api', [...offers, {...offers.at(-1), limit: 99}], offers[0]), /DuplicateBinding/);
+assert.throws(() => selectOffer('other', offers, offers[0]), /WrongMember/);
+assert.throws(() => selectOffer('api', offers, {...offers[0], key: 'new'}), /MissingBinding/);

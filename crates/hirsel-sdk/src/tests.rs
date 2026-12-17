@@ -5,6 +5,7 @@ mod describe_wire;
 mod export_keys;
 mod http_contract;
 mod native_exports;
+mod permissions;
 
 use describe_wire::{
     blob, board_entries, entry, exported, exported_wire, query_result, retain, room_result, scalar,
@@ -574,6 +575,7 @@ fn sdk_event_entry_contract() {
             "-e",
             include_str!("contract_vectors.mjs"),
         ])
+        .arg(serde_json::to_string(permissions::APP_BINDINGS).unwrap())
         .status()
         .unwrap();
     assert!(status.success());

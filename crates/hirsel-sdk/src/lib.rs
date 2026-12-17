@@ -11,6 +11,7 @@ const ESM: &str = "{\"type\":\"module\"}\n";
 // Match code_admission/limits.rs DECODER_NESTING; hirsel-sdk sits below hirsel-core-driver in the crate graph.
 const MAX_SCHEMA_DEPTH: usize = 512;
 
+pub mod app;
 pub mod binding;
 mod browser;
 pub mod compute;

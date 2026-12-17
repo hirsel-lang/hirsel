@@ -99,6 +99,36 @@ It returns the client options `identity`, `wants`, `kinds` and `stubs`, plus `re
 `room(key, args, handlers?)`. Values are decoded at runtime and typed as `unknown`.
 Observe publications and close handles as with generated bindings.
 
+## App permissions
+
+Use `client/app.js` with an authenticated operator channel. Select one binding
+from the verified projection for the reviewed member. Keep its exact scope,
+including the activation and offer digest. Other bindings with the same key
+or identity require their own selection.
+
+```ts
+import {selectOffer, callApp} from './sdk/client/app.js';
+
+const {key, interface: iface, identity} = selectOffer(scope.member, offers, reviewed);
+const selection = {scope, key, interface: iface, identity};
+const result = await callApp(journal, operator, operation, {grant, selection, args});
+```
+
+Supply the authenticated grant separately from argument bytes. The operator
+accepts the tagged asks and returns the corresponding answer or rejects with
+the original refusal, conflict or transport error. Use a distinct 16-byte
+caller operation for each intentional call. Journal `begin` must atomically
+save the operation and full intent if absent and return the persisted row
+with a null request until issuance succeeds. Journal `issued` must durably
+bind the 16-byte Platform request before resolving. Serialize updates per
+operation and never replace a binding or treat a failed read as absence.
+
+After a lost reply, reopen the journal and call again with the original
+operation and intent. An outstanding issue reconciles with the same operation.
+A saved request goes directly to dispatch to recover the original receipt.
+If the record is unavailable or authority has expired, preserve uncertainty.
+Never substitute a new operation or request to recover.
+
 ## Runtime development
 
 The `.ts` sources generate the runtime modules in `dist/`. For a source change,

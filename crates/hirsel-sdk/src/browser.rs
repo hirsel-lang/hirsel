@@ -15,6 +15,8 @@ macro_rules! browser_sources {
 }
 
 browser_sources!(
+    "app.js",
+    "app.d.ts",
     "bindings.js",
     "bindings.d.ts",
     "browser.js",

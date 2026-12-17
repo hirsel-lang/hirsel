@@ -127,3 +127,115 @@ test('native reply reads respect view offsets, payload boundaries and truncated 
   assert.equal(inbox.drain(), undefined);
   assert.deepEqual(events, [...payloads, ...payloads, 'invalid']);
 });
+
+const {callApp, selectOffer} = await import(join(sdk.dir, 'app.js'));
+const bytes16 = n => new Uint8Array(16).fill(n);
+const session = {issuer: bytes16(1), caller: bytes16(2), session: bytes16(3), grant: bytes16(4), until_ms: high};
+const scope = {
+  tenant: 'tenant', alias: 'demo', install_id: bytes16(5), revision: bytes16(6), root: bytes16(7),
+  release: none, member: 'api', birth: 2n, activation: 3n, generation: 4n, digest: new Uint8Array(32).fill(8),
+};
+const offers = ['one', 'two'].map((key, index) => ({
+  key, member: 'api', interface: 'items', identity: Uint8Array.of(3, 42), limit: index + 1,
+}));
+function intent(key) {
+  const {identity, interface: iface} = selectOffer(scope.member, offers, {...offers[0], key});
+  return structuredClone({grant: session, selection: {scope, key, interface: iface, identity},
+    args: new TextEncoder().encode('{"grant":"two","key":"two","caller":"other"}')});
+}
+
+function reopen(records) {
+  return {
+    async begin(operation, input) {
+      const key = operation.toString();
+      if (!records.has(key)) records.set(key, structuredClone({intent: input, request: null}));
+      return structuredClone(records.get(key));
+    },
+    async issued(operation, request) {
+      const row = records.get(operation.toString());
+      assert.equal(row.request, null);
+      row.request = request.slice();
+    },
+  };
+}
+
+test('App dispatch after a lost reply and restart cannot mint a second request or change its intent', async () => {
+  const records = new Map(), receipts = new Map(), asks = [];
+  const operation = bytes16(11), request = bytes16(22), input = intent('one');
+  const operator = async ({tag, values}) => {
+    asks.push(tag);
+    const saved = records.get(operation.toString());
+    assert.deepEqual(saved.intent, input);
+    if (tag === 'AppIssueAsk') {
+      assert.deepEqual(values, [session, operation, input.selection, input.args]);
+      return {tag: 'AppRequestAnswer', value: request};
+    }
+    assert.deepEqual(saved.request, request);
+    assert.deepEqual(values, [session, input.selection, request, input.args]);
+    const id = values[2].toString();
+    if (!receipts.has(id)) {
+      receipts.set(id, Uint8Array.of(82));
+      throw new Error('lost dispatch reply');
+    }
+    return {tag: 'AppResultAnswer', value: receipts.get(id)};
+  };
+  await assert.rejects(callApp(reopen(records), operator, operation, input), /lost dispatch reply/);
+  for (const change of [
+    i => i.grant.grant.fill(10), i => i.grant.session.fill(10), i => i.selection.scope.install_id.fill(10),
+    i => i.selection.scope.birth++, i => i.selection.scope.digest.fill(10), i => i.selection.key = 'two',
+    i => i.selection.interface = 'other', i => i.selection.identity.fill(0), i => i.args.fill(0),
+  ]) {
+    const changed = structuredClone(input);
+    change(changed);
+    await assert.rejects(callApp(reopen(records), operator, operation, changed), /Conflict/);
+  }
+  assert.deepEqual(await callApp(reopen(records), operator, operation, input), Uint8Array.of(82));
+  assert.deepEqual(asks, ['AppIssueAsk', 'AppDispatchAsk', 'AppDispatchAsk']);
+  assert.deepEqual([...receipts.keys()], [request.toString()]);
+});
+
+test('App issue recovery keeps the operation and stops before dispatch on malformed IDs or failed persistence', async () => {
+  const records = new Map(), op = bytes16(13), input = intent('one');
+  const sent = [];
+  const issue = async ({tag, values}) => {
+    assert.equal(tag, 'AppIssueAsk');
+    assert.deepEqual(values, [session, op, input.selection, input.args]);
+    sent.push(values[1]);
+    if (sent.length === 1) throw new Error('lost issue reply');
+    return {tag: 'AppRequestAnswer', value: sent.length === 2 ? bytes16(1).slice(1) : bytes16(14)};
+  };
+  await assert.rejects(callApp(reopen(records), issue, op, input), /lost issue reply/);
+  await assert.rejects(callApp(reopen(records), issue, op, input), /InvalidAppId/);
+  const broken = {...reopen(records), async issued() { throw new Error('disk full'); }};
+  await assert.rejects(callApp(broken, issue, op, input), /disk full/);
+  const result = await callApp(reopen(records), async ask => {
+    if (ask.tag === 'AppIssueAsk') return issue(ask);
+    assert.deepEqual(ask.values[2], bytes16(14));
+    return {tag: 'AppResultAnswer', value: Uint8Array.of(5)};
+  }, op, input);
+  assert.deepEqual(result, Uint8Array.of(5));
+  assert.deepEqual(sent, [op, op, op, op]);
+});
+
+test('App keys sharing a callable cannot inherit sibling consent or authority claimed by the payload', async () => {
+  const records = new Map(), effects = [], allowed = new Set(['one', 'two']);
+  const operator = async ({tag, values}) => {
+    assert.deepEqual(values[0], session);
+    const choice = values[tag === 'AppIssueAsk' ? 2 : 1];
+    if (!allowed.has(choice.key) || choice.scope.member !== 'api') throw new Error('Denied');
+    if (tag === 'AppIssueAsk') return {tag: 'AppRequestAnswer', value: bytes16(values[1][0] + 20)};
+    const row = selectOffer('api', offers, choice);
+    effects.push([choice.key, values[2][0]]);
+    return {tag: 'AppResultAnswer', value: Uint8Array.of(row.limit)};
+  };
+  const invoke = (n, input) => callApp(reopen(records), operator, bytes16(n), input);
+  assert.deepEqual(await invoke(1, intent('one')), Uint8Array.of(1));
+  assert.deepEqual(await invoke(2, intent('two')), Uint8Array.of(2));
+  allowed.delete('one');
+  await assert.rejects(invoke(1, intent('one')), /Denied/);
+  const added = intent('two');
+  added.selection.scope.member = 'worker';
+  await assert.rejects(invoke(3, added), /Denied/);
+  assert.deepEqual(await invoke(4, intent('two')), Uint8Array.of(2));
+  assert.deepEqual(effects, [['one', 21], ['two', 22], ['two', 24]]);
+});
