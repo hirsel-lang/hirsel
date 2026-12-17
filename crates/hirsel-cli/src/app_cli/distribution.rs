@@ -233,6 +233,11 @@ pub(crate) fn update(
     let translate = |opt| -> Result<D, Error> {
         Ok(match opt {
             U::Instance(s) => D::Instance(s),
+            U::MemberRecipe(s) => D::MemberRecipe(s),
+            U::CodeStore(s) => D::CodeStore(s),
+            U::PlanOut(s) => D::PlanOut(s),
+            U::DeployApprove(s) => D::DeployApprove(s),
+            U::Wait(s) => D::Wait(s),
             U::AppRoot(s) => D::AppRoot(s),
             U::Context(s) => D::Context(s),
             U::RequestId(s) => D::RequestId(s),
@@ -304,13 +309,26 @@ mod tests {
             "--instance",
             "personal",
             "acme.dev/notes@2",
+            "--recipe",
+            "api=abc",
+            "--code-store",
+            "objects",
             "--plan",
+            "--plan-out",
+            "checked.json",
             "--json",
         ]) else {
             panic!()
         };
         let request = update(u).unwrap();
         assert_eq!(request.positional.as_deref(), Some("acme.dev/notes@2"));
+        assert!(
+            request
+                .options
+                .contains(&hirsel_cli_args::DeployOption::PlanOut(
+                    "checked.json".into()
+                ))
+        );
         assert!(
             request
                 .options

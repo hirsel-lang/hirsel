@@ -11,6 +11,7 @@ mod capture;
 mod manifest;
 mod permissions;
 mod publication;
+mod recipe;
 pub use permissions::{PermissionKind, PermissionOffer, PermissionRecovery};
 pub use publication::Publication;
 mod wire;

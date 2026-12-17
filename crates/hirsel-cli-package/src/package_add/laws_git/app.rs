@@ -123,13 +123,31 @@ fn app_snapshot_reopens_offline() {
         declarations: original.declarations(),
         requirements: original.requirements().clone(),
     };
-    let prior = Previous {
+    let mut prior = Previous {
+        repair: false,
         revision: [2; 32],
         id: [3; 16],
         floor: Some(Floor::from_release(&statement).unwrap()),
         bindings: sites.encode(),
         members: vec!["api".into(), "jobs".into()],
     };
+    resolved.app.release = Some(statement.clone());
+    assert!(
+        resolved
+            .review("personal", true, Some(&prior), None, &[])
+            .is_err()
+    );
+    prior.repair = true;
+    resolved
+        .review("personal", true, Some(&prior), None, &[])
+        .unwrap();
+    resolved.app.release.as_mut().unwrap().version = "1.0.0+replacement".into();
+    assert!(
+        resolved
+            .review("personal", true, Some(&prior), None, &[])
+            .is_err()
+    );
+    prior.repair = false;
     statement.version = "2.0.0".into();
     resolved.app.release = Some(statement);
     let update = |guard| resolved.review("personal", true, Some(&prior), Some(guard), &[]);

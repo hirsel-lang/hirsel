@@ -274,6 +274,24 @@ Sign with `pack app.hirsel --version 1.2.0 --app-name pkg.example/ada/notes --ag
 
 `update --instance personal pkg.example/ada/notes@2 --plan --json` selects installation review. Combining it with customization or dependency options fails. Review requires the same publisher lineage and name and greater version precedence. Build metadata alone never advances the floor. A static offline review cannot establish the host predecessor, reserve an alias, authorize work or start a guest.
 
+For a local installation, bind locally built recipes with repeated
+`--recipe MEMBER=HASH` and supply the matching `--code-store DIR`.
+`deploy FILE.hpkg --as personal --offline --plan-out review.json` uses the
+active local host to freeze the installation, bindings, recipes and member
+preconditions. Include all required settings and recipe arguments. Adding
+`--plan` without a context selects static offline planning instead.
+
+Review the JSON and its unresolved checks. Only a host review marked
+`reviewable` can proceed. `hirsel op decide @review.json --wait` rechecks
+that exact decision and submits the stack. Creation and admission can each
+hold a member for its own decision. Reuse the same review after a lost
+response. The host checks the original operation before comparing the head.
+An update keeps its reviewed predecessor, including when the plan obtained
+it from the host. A mixed revision can be repaired with the same mapping,
+and rollback preserves the version floor. Use `rollback --revision REV
+--plan --plan-out rollback.json` and review the result before
+`hirsel op decide @rollback.json`.
+
 ### Static Place permission offers
 
 Expose a named Runner endpoint with `app.expose(app.endpoint(place, "numbers", app.Runner))`. The owning package can declare one `fn app_permissions() -> List[runner.PermissionOffer]` with a literal list as its entire body. The compiler reads the checked declaration without calling the function. Omission gives that member an empty list. The [two-Place example](../../crates/hirsel-core-driver/src/app/distribution/permissions/fixture/api/main.hirsel) binds an offer to a registered operation.
@@ -281,3 +299,13 @@ Expose a named Runner endpoint with `app.expose(app.endpoint(place, "numbers", a
 The identity expression is `clone(code.identity(code.describe(operation)))`. The other fields are literals or Runner variants. Use the complete exported codec fingerprints. The checker compares them against the checked operation, including the result wrapper. It verifies the member, interface, kind, recovery and registered reply bound. It rejects registrations or schema expressions it cannot resolve statically. Review text must be nonblank, at most 512 UTF-8 bytes and free of ASCII controls.
 
 The declaration digest includes the per-member map ordered by encoded member key. Each row contains the member text and a count followed by the offers in strictly increasing encoded `(key, interface, identity)` order, up to 64 per member. Each offer carries key, member, interface, identity bytes, kind, optional recovery, argument and result fingerprints, argument and reply bounds, and review text in that order. The App encoding uses unsigned LEB128, byte-counted text and bytes, and the Runner kind and recovery tags. Compare the minimal unsigned LEB128 length prefix and payload of each field bytewise. For the same key and interface, a 256-byte identity sorts before a 255-byte identity. Distinct keys can offer the same operation and a key can cover several operations. Repeating the tuple with different metadata fails. Offers grant no authority or session consent.
+
+### Class ingress review
+
+Use `--set deploy.front.MANAGER.PARAM=*.jobs.example,private` to keep the
+class private. To approve a declared surface, supply its exact suffix, wake
+policy and one or more exact allowed HTTPS Origins, for example
+`--set deploy.front.hub.items=*.jobs.example,no-wake,https://ui.example`.
+The operator can select `wake` only if the class allows it. The selected
+surface kind, path and admission policy remain fixed. A missing decision
+stays unresolved, and a duplicate decision fails.

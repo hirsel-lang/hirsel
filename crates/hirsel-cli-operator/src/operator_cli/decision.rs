@@ -369,6 +369,18 @@ pub fn decide(compiler: hirsel_core_ids::CompilerIdentity, mut req: Request<O>) 
     {
         Some(path) => match saved_plan::read(path) {
             Ok(reply)
+                if reply["result"]["distribution"].is_object()
+                    || (reply["command"] == "rollback"
+                        && reply["result"]["installation_decision"].is_string()) =>
+            {
+                if let Err(f) = super::app_deploy::distribution::approval::decide(
+                    compiler, req, reply, &mut env,
+                ) {
+                    env.fail(f)
+                }
+                return env.render(json);
+            }
+            Ok(reply)
                 if matches!(reply["command"].as_str(), Some("add" | "update"))
                     || (reply["command"] == "op decide"
                         && matches!(

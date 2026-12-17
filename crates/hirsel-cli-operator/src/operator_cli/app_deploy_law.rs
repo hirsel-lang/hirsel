@@ -190,3 +190,46 @@ fn inputs(root: &Path) -> super::receipt::Inputs {
         ..Default::default()
     }
 }
+
+#[test]
+fn explicit_front_decisions_bind_before_review() {
+    let dir = project();
+    let source = COMPOSE.replace("app.host(api),", r#"app.host(api),
+        http.publish(http.site("*.jobs.example", api)),
+        app.wire_class(api, "jobs", app.pinned(app.template("worker","seed")),
+            app.ClassPolicy(children: 2, memory: 4096, retire: app.Keep, room: app.Process, fork: false, origin: Some(app.Suffix("*.jobs.example")), asset_bytes: 0, net_allowances: None, delegation: None),
+            app.WireOnly(surface: "feed", path: "/live", origins: ["https://a.example","https://b.example"], wake: false, admission: app.ByHub("check"))),"#);
+    write(dir.path(), "app.hirsel", &source);
+    let bind = |values: &[&str]| open(dir.path(), true, &[], values);
+    let allowed = "deploy.front.api.jobs=*.jobs.example,no-wake,https://a.example";
+    let approved = bind(&[allowed]).unwrap();
+    let private = bind(&["deploy.front.api.jobs=*.jobs.example,private"]).unwrap();
+    assert!(
+        private
+            .plan
+            .approved_class_front("api", "jobs")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        approved
+            .plan
+            .approved_class_front("api", "jobs")
+            .unwrap()
+            .is_some()
+    );
+    assert_ne!(
+        private.plan.operator_decision_digest,
+        approved.plan.operator_decision_digest
+    );
+    for bad in [
+        allowed.replace("api.jobs", "other.jobs"),
+        allowed.replace("*.jobs", "*.other"),
+        allowed.replace("no-wake", "wake"),
+        allowed.replace("a.example", "other.example"),
+        format!("{allowed},https://a.example"),
+    ] {
+        assert!(bind(&[&bad]).is_err());
+    }
+    assert!(bind(&[allowed, allowed]).is_err());
+}

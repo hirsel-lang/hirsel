@@ -38,14 +38,53 @@ impl Inputs {
         saved_digest: Option<&str>,
         package_store: Option<&Path>,
     ) -> Result<Prepared, Failure> {
-        let declaration = config::group(
-            compiler,
-            &self.manifest,
-            self.member.as_deref(),
-            &self.settings,
-            &self.recipes,
-            package_store,
-        )?;
+        let _app;
+        let declaration = if self.manifest.extension().is_some_and(|s| s == "hpkg")
+            && !self.manifest.is_dir()
+        {
+            if package_store.is_some() {
+                return Err(Failure::input(
+                    "package-store",
+                    "installation approval uses the reviewed store",
+                ));
+            }
+            let (app, group) = super::app_deploy::distribution::approval::reopen(compiler, self)?;
+            _app = app;
+            group
+        } else if self
+            .settings
+            .iter()
+            .any(|s| s.starts_with(super::app_deploy::FRONT))
+        {
+            let store = hirsel_config_schema::user_config::compiler_store().map_err(Failure::io)?;
+            let review = Review::open(
+                compiler,
+                &store,
+                &self.manifest,
+                false,
+                package_store,
+                &Bindings::Keyed(self.recipes.clone()),
+                &self.settings,
+            )?
+            .ok_or_else(|| Failure::input("front", "missing reviewed App"))?;
+            let member = self
+                .member
+                .as_deref()
+                .ok_or_else(|| Failure::input("front", "missing reviewed member"))?;
+            review
+                .declaration(&self.settings)?
+                .group(member)
+                .map_err(|why| Failure::input("manifest", why))?
+        } else {
+            config::group(
+                compiler,
+                &self.manifest,
+                self.member.as_deref(),
+                &self.settings,
+                &self.recipes,
+                package_store,
+            )?
+        };
         let submission = self.resolve_submission(&declaration, bounds, saved_digest)?;
         self.prepare_registration(TemplateAudit::Decision, bounds, declaration, submission)
     }
@@ -435,7 +474,7 @@ fn submit(
     if rollback.is_none() {
         inputs.package = req.positional;
     }
-    if offline {
+    if offline && alias.is_none() {
         if approve.is_some() {
             return Err(Failure::input(
                 "approve",
@@ -490,11 +529,27 @@ fn submit(
     {
         let alias = alias
             .ok_or_else(|| Failure::input("as", "distributed deployment requires --as NAME"))?;
-        if !plan || approve.is_some() || wait.is_some() {
+        let approval = match &approve {
+            Some(DeployApprove::File(path)) => Some(super::saved_plan::read(
+                path.to_str()
+                    .ok_or_else(|| Failure::input("approve", "invalid review path"))?,
+            )?),
+            Some(_) => {
+                return Err(Failure::input(
+                    "approve",
+                    "installation requires the exact @PLAN file",
+                ));
+            }
+            None => None,
+        };
+        if (approval.is_none() && wait.is_some()) || (approval.is_some() && plan_out.is_some()) {
             return Err(Failure::input(
                 "plan",
-                "App installation requires static review with --plan",
+                "use --wait only with a reviewed installation and --plan-out only when planning",
             ));
+        }
+        if approval.is_none() {
+            env.contract = super::finite::ContractMode::Plan;
         }
         if name.is_some() || inputs.source.is_some() || inputs.rollback.is_some() {
             return Err(Failure::input(
@@ -516,6 +571,9 @@ fn submit(
             context: context.as_deref(),
             request,
             recipes: &bindings,
+            static_only: offline && plan && context.is_none(),
+            approval: approval.as_ref(),
+            wait: wait.as_ref(),
         }
         .review(compiler, inputs, env)?;
         if let Some(path) = &plan_out {

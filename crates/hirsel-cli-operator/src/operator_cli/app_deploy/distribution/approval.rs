@@ -1,0 +1,322 @@
+use super::{Bindings, Envelope, Failure, Inputs, Install, Target, hex};
+use crate::operator_cli::{
+    decision::DeployApprove, finite::ContractMode, request_id, stack, wait::Wait,
+};
+use hirsel_cli_args::{DecideOption, Request};
+use hirsel_cli_launcher::operator_cli::receipt::{operations_dir, persist};
+use hirsel_core_ids::CompilerIdentity;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Frozen {
+    previous: Option<super::Previous>,
+    context: Option<String>,
+    package_store: Option<PathBuf>,
+    code: Option<PathBuf>,
+    settings: Vec<String>,
+    offline: bool,
+    registry: Option<String>,
+    target: Value,
+    result: Value,
+}
+
+pub(super) fn stale() -> Failure {
+    Failure::input(
+        "approve",
+        "APP-STALE: installation differs from its reviewed plan",
+    )
+}
+
+fn file(authority: u128, id: &[u8]) -> Result<PathBuf, Failure> {
+    Ok(operations_dir()?.join(format!("app-{authority:032x}-{}.json", hex::encode(id))))
+}
+
+fn load(path: &Path) -> Result<Frozen, Failure> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(Failure::io)?;
+    let m = f.metadata().map_err(Failure::io)?;
+    if !m.is_file() || m.uid() != crate::operator::operator_uid() || m.mode() & 0o077 != 0 {
+        return Err(stale());
+    }
+    serde_json::from_reader(f).map_err(|_| stale())
+}
+
+pub(super) fn save(
+    plan: &Install<'_>,
+    inputs: &Inputs,
+    resolved: &hirsel_cli_package::apps::Resolved,
+    previous: Option<super::Previous>,
+    host: &Target,
+    id: &[u8],
+    env: &mut Envelope,
+) -> Result<(), Failure> {
+    let authority = host.authority()?;
+    let path = file(authority, id)?;
+    let registry = if !plan.reference.ends_with(".hpkg") && !plan.reference.starts_with("github:") {
+        let s = resolved.app.release.as_ref().ok_or_else(stale)?;
+        Some(format!("{}@{}", s.scoped_name, s.version))
+    } else {
+        None
+    };
+    let frozen = Frozen {
+        previous,
+        context: plan.context.map(str::to_owned),
+        package_store: plan.cache.map(Path::to_owned),
+        code: inputs.code.clone(),
+        settings: inputs.settings.clone(),
+        offline: plan.offline,
+        registry,
+        target: json!(host),
+        result: env.result_ref().clone(),
+    };
+    match persist(&path, &frozen) {
+        Ok(()) => (),
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists && load(&path)?.result == frozen.result =>
+        {
+            ()
+        }
+        Err(e) => return Err(Failure::io(e)),
+    }
+    if frozen.registry.is_none() {
+        let archive = path.with_extension("hpkg");
+        let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(Failure::io)?;
+        f.write_all(resolved.archive()).map_err(Failure::io)?;
+        f.as_file().sync_all().map_err(Failure::io)?;
+        match f.persist_noclobber(&archive) {
+            Ok(_) => (),
+            Err(e)
+                if e.error.kind() == io::ErrorKind::AlreadyExists
+                    && hirsel_cli_package::apps::file(&archive)
+                        .is_ok_and(|bytes| bytes == resolved.archive()) =>
+            {
+                ()
+            }
+            Err(e) => return Err(Failure::io(e.error)),
+        }
+        std::fs::File::open(path.parent().unwrap())
+            .and_then(|d| d.sync_all())
+            .map_err(Failure::io)?;
+    }
+    env.operation_mut()["id"] = format!("app/{authority:032x}/{}", hex::encode(id)).into();
+    Ok(())
+}
+
+pub(in crate::operator_cli) fn decide(
+    compiler: CompilerIdentity,
+    req: Request<DecideOption>,
+    reply: Value,
+    env: &mut Envelope,
+) -> Result<(), Failure> {
+    let mut context = None;
+    let mut wait = None;
+    for opt in req.options {
+        match opt {
+            DecideOption::Context(v) => context = Some(v),
+            DecideOption::Wait(v) => {
+                wait = Some(Wait::start_deploy(v)?);
+                env.contract = ContractMode::Wait
+            }
+            DecideOption::Json => (),
+            _ => {
+                return Err(Failure::input(
+                    "approve",
+                    "installation decision requires only the exact @PLAN file",
+                ));
+            }
+        }
+    }
+    if reply["outcome"]["effect"] != "none" || reply["outcome"]["kind"] != "Planned" {
+        return Err(stale());
+    }
+    let operation = &reply["operation"];
+    let request = operation["request_id"].as_str().ok_or_else(stale)?;
+    let id = request_id(Some(request.into())).map_err(|_| stale())?;
+    if reply["command"] == "rollback" && operation["kind"] == "stack_rollback" {
+        let host = Target::resolve(context.as_deref())?;
+        if json!(host) != reply["target"] {
+            return Err(stale());
+        }
+        let path = req
+            .positional
+            .as_deref()
+            .and_then(|s| s.strip_prefix('@'))
+            .ok_or_else(stale)?;
+        return stack::rollback(
+            operation["rolled_back_revision"]
+                .as_str()
+                .ok_or_else(stale)?,
+            &host,
+            &id,
+            false,
+            Some(&DeployApprove::File(path.into())),
+            wait.as_ref(),
+            env,
+        );
+    }
+    let authority = reply["target"]["authority"]
+        .as_str()
+        .and_then(hirsel_cli_args::catalog_id)
+        .ok_or_else(stale)?;
+    if operation["id"] != format!("app/{authority:032x}/{}", hex::encode(&id)) {
+        return Err(stale());
+    }
+    let path = file(authority, &id)?;
+    let frozen = load(&path)?;
+    let report = &frozen.result["distribution"];
+    let updating = report["action"] == "update";
+    if frozen.result != reply["result"]
+        || frozen.target != reply["target"]
+        || report["operation"] != request
+        || report["reviewable"] != true
+        || reply["command"] != if updating { "update" } else { "deploy" }
+    {
+        return Err(stale());
+    }
+    let archive = path.with_extension("hpkg");
+    let reference = frozen
+        .registry
+        .as_deref()
+        .or_else(|| archive.to_str())
+        .ok_or_else(stale)?;
+    let bindings =
+        Bindings::Keyed(serde_json::from_value(report["recipes"].clone()).map_err(|_| stale())?);
+    Install {
+        alias: report["alias"].as_str().ok_or_else(stale)?,
+        update: updating,
+        reference,
+        pin: report["root"].as_str(),
+        cache: frozen.package_store.as_deref(),
+        offline: frozen.offline,
+        context: context.as_deref().or(frozen.context.as_deref()),
+        request: Some(request.into()),
+        recipes: &bindings,
+        approval: Some(&reply),
+        wait: wait.as_ref(),
+        static_only: false,
+    }
+    .review(
+        compiler,
+        Inputs {
+            code: frozen.code,
+            settings: frozen.settings,
+            ..Default::default()
+        },
+        env,
+    )
+}
+
+pub(super) fn archive(host: &Target, id: &[u8]) -> Result<PathBuf, Failure> {
+    Ok(file(host.authority()?, id)?.with_extension("hpkg"))
+}
+
+pub(in crate::operator_cli) fn reopen(
+    compiler: CompilerIdentity,
+    inputs: &Inputs,
+) -> Result<
+    (
+        hirsel_cli_package::apps::Resolved,
+        hirsel_cli_launcher::operator_cli::config::GroupPlan,
+    ),
+    Failure,
+> {
+    use hirsel_cli_launcher::operator_cli::config;
+    use hirsel_core_driver::app::{Command, Evaluator, Selection, distribution::SiteBindings};
+    let frozen = load(&inputs.manifest.with_extension("json"))?;
+    let report = &frozen.result["distribution"];
+    let store = hirsel_config_schema::user_config::compiler_store().map_err(Failure::io)?;
+    let mut evaluator = Evaluator::new(compiler, &store).map_err(Failure::io)?;
+    let selection = Selection {
+        command: Command::Deploy,
+        offline: frozen.offline,
+        ..Default::default()
+    };
+    let reference = frozen
+        .registry
+        .as_deref()
+        .or_else(|| inputs.manifest.to_str())
+        .ok_or_else(stale)?;
+    let bad = |why: String| Failure::input("app", why);
+    let resolved = hirsel_cli_package::apps::resolve(
+        &mut evaluator,
+        reference,
+        report["root"].as_str(),
+        &selection,
+        frozen.package_store.as_deref(),
+        frozen.offline,
+    )
+    .map_err(|e| bad(e.to_string()))?;
+    if report["evidence"] != hex::encode(&resolved.evidence)
+        || report["recipes"] != json!(inputs.recipes)
+        || inputs.code != frozen.code
+    {
+        return Err(stale());
+    }
+    let sites: Vec<String> =
+        serde_json::from_value(report["bindings"].clone()).map_err(|_| stale())?;
+    let bindings = SiteBindings::parse(&sites).map_err(bad)?;
+    let capture = evaluator
+        .revalidate(&resolved.app.plan)
+        .map_err(super::refusal)?;
+    let mut plan = evaluator
+        .check_at(&capture, &selection, &bindings)
+        .map_err(super::refusal)?;
+    let mut fronts = frozen
+        .settings
+        .iter()
+        .filter(|s| s.starts_with(super::super::FRONT))
+        .cloned()
+        .collect::<Vec<_>>();
+    super::super::bind_fronts(&mut plan, &mut fronts)?;
+    super::bind(&mut plan, &Bindings::Keyed(inputs.recipes.clone()))?;
+    config::settle(&mut plan).map_err(bad)?;
+    let declaration = config::Declaration::from_plan(&plan, &capture, &inputs.settings)
+        .map_err(|e| bad(e.to_string()))?;
+    let member = inputs.member.as_deref().ok_or_else(stale)?;
+    let group = declaration.group(member).map_err(|e| bad(e.to_string()))?;
+    Ok((resolved, group))
+}
+
+pub(super) fn check(
+    saved: &Value,
+    host: &Target,
+    update: bool,
+    alias: &str,
+    offline: bool,
+    inputs: &Inputs,
+) -> Result<Option<super::Previous>, Failure> {
+    let report = &saved["result"]["distribution"];
+    let id = request_id(Some(
+        report["operation"].as_str().ok_or_else(stale)?.to_owned(),
+    ))
+    .map_err(|_| stale())?;
+    let authority = host.authority()?;
+    let frozen = load(&file(authority, &id)?)?;
+    if frozen.offline != offline
+        || frozen.settings != inputs.settings
+        || frozen.code != inputs.code
+        || frozen.previous.is_some() != update
+        || saved["operation"]["request_id"] != report["operation"]
+        || saved["operation"]["kind"] != "stack"
+        || saved["operation"]["id"] != format!("app/{authority:032x}/{}", hex::encode(&id))
+        || saved["outcome"]["effect"] != "none"
+        || saved["outcome"]["kind"] != "Planned"
+        || saved["target"] != json!(host)
+        || saved["target"] != frozen.target
+        || saved["result"] != frozen.result
+        || report["reviewable"] != true
+        || report["alias"] != alias
+        || saved["command"] != if update { "update" } else { "deploy" }
+    {
+        return Err(stale());
+    }
+    Ok(frozen.previous)
+}

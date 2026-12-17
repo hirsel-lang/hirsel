@@ -240,6 +240,7 @@ fn app_registry_selects_verified_exact_and_stable() {
     assert_eq!(reopened.content.members()["api"], content.members()["api"]);
 
     let item = crate::apps::Resolved {
+        archive: bytes.clone(),
         app: reopened,
         prefix: Some(report),
         evidence: Sha256::digest(&bytes).into(),

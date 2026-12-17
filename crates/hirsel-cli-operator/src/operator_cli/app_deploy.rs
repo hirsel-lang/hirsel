@@ -108,6 +108,8 @@ impl Review {
         else {
             return Ok(None);
         };
+        let mut assignments = settings.to_vec();
+        bind_fronts(&mut plan, &mut assignments)?;
         bind(&mut plan, bindings)?;
         config::settle(&mut plan).map_err(|why| Failure::input("grants", why))?;
         let mut reviewed = settings.to_vec();
@@ -120,9 +122,14 @@ impl Review {
         }))
     }
 
-    fn declaration(&self, settings: &[String]) -> Result<config::Declaration, Failure> {
+    pub(super) fn declaration(&self, settings: &[String]) -> Result<config::Declaration, Failure> {
         let capture = self.evaluator.revalidate(&self.plan).map_err(refusal)?;
-        config::Declaration::from_plan(&self.plan, &capture, settings)
+        let assignments = settings
+            .iter()
+            .filter(|s| !s.starts_with(FRONT))
+            .cloned()
+            .collect::<Vec<_>>();
+        config::Declaration::from_plan(&self.plan, &capture, &assignments)
             .map_err(|why| Failure::input("manifest", why))
     }
 
@@ -225,3 +232,37 @@ fn bind(plan: &mut CheckedPlan, bindings: &Bindings) -> Result<(), Failure> {
 }
 
 pub(super) mod distribution;
+
+pub(super) const FRONT: &str = "deploy.front.";
+
+fn bind_fronts(plan: &mut CheckedPlan, settings: &mut Vec<String>) -> Result<(), Failure> {
+    let bad = |why: &str| Failure::input("front", why.to_owned());
+    for text in settings.iter().filter_map(|s| s.strip_prefix(FRONT)) {
+        let (key, value) = text
+            .split_once('=')
+            .ok_or_else(|| bad("expected class Front assignment"))?;
+        let (manager, param) = key
+            .rsplit_once('.')
+            .ok_or_else(|| bad("expected manager and class parameter"))?;
+        let mut fields = value.split(',');
+        let suffix = fields.next().unwrap_or_default();
+        let mode = fields.next();
+        let access = match mode {
+            Some("private") if fields.next().is_none() => None,
+            Some("wake" | "no-wake") => {
+                let mut origins = fields.map(str::to_owned).collect::<Vec<_>>();
+                origins.sort();
+                Some((origins, mode == Some("wake")))
+            }
+            _ => {
+                return Err(bad(
+                    "expected suffix,private or suffix,wake|no-wake,ORIGIN[,ORIGIN...]",
+                ));
+            }
+        };
+        plan.bind_front_access(manager, param, suffix, access)
+            .map_err(|why| bad(&why))?;
+    }
+    settings.retain(|s| !s.starts_with(FRONT));
+    Ok(())
+}

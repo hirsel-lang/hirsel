@@ -45,6 +45,7 @@ pub fn capture(e: &mut Evaluator, dir: &Path, sources: PackageSources) -> Result
 }
 
 pub struct Resolved {
+    pub(crate) archive: Vec<u8>,
     pub app: Reopened,
     pub prefix: Option<Value>,
     pub evidence: [u8; 32],
@@ -52,6 +53,9 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    pub fn archive(&self) -> &[u8] {
+        &self.archive
+    }
     pub fn report(&self) -> Value {
         let p = &self.app.content;
         json!({
@@ -181,6 +185,7 @@ pub fn resolve(
         prefix,
         app,
         evidence: Sha256::digest(&bytes).into(),
+        archive: bytes,
         provenance,
     })
 }

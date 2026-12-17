@@ -2,7 +2,7 @@ use super::Resolved;
 use hirsel_core_driver::app::distribution::{ReleaseStatement, SiteBindings, precedence};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct Floor {
     pub lineage: [u8; 32],
     pub name: String,
@@ -30,7 +30,9 @@ impl Floor {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct Previous {
+    pub repair: bool,
     pub revision: [u8; 32],
     pub id: [u8; 16],
     pub floor: Option<Floor>,
@@ -83,10 +85,15 @@ impl Resolved {
                 if guard.is_some_and(|g| g != p.revision) {
                     return Err("App predecessor conflict".into());
                 }
-                p.floor
+                let floor = p
+                    .floor
                     .as_ref()
-                    .ok_or("raw App has no publisher update channel")?
-                    .check(release)?;
+                    .ok_or("raw App has no publisher update channel")?;
+                // Only an exact retained mapping may repair a mixed revision or return
+                // from rollback. The host checks both the floor and actual settlement.
+                if !p.repair || *floor != Floor::from_release(release)? {
+                    floor.check(release)?;
+                }
                 for key in &p.members {
                     if !added.remove(key) {
                         return Err("member removal requires reviewed retirement".into());

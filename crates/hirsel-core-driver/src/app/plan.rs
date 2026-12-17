@@ -527,6 +527,23 @@ impl CheckedPlan {
         }
     }
 
+    /// Approve exactly the declared surface, optionally reducing wake and Origins.
+    pub fn bind_front_access(
+        &mut self,
+        manager: &str,
+        param: &str,
+        origin: &str,
+        access: Option<(Vec<String>, bool)>,
+    ) -> Result<(), String> {
+        let policy = self
+            .class_fronts_mut()
+            .get(manager)
+            .and_then(|classes| classes.get(param))
+            .ok_or("unknown or private class Front")?;
+        let requested = access.map(|(origins, wake)| policy.ceiling.with_access(origins, wake));
+        self.bind_class_front(manager, param, origin, requested)
+    }
+
     /// Bind one verified operator decision. A declaration alone never authorizes a route.
     pub fn bind_class_front(
         &mut self,

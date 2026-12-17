@@ -24,7 +24,12 @@ fn install_publications(
         .collect()
 }
 
+pub(in crate::operator_cli) mod approval;
+
 pub(in crate::operator_cli) struct Install<'a> {
+    pub approval: Option<&'a serde_json::Value>,
+    pub wait: Option<&'a super::Wait>,
+    pub static_only: bool,
     pub alias: &'a str,
     pub update: bool,
     pub reference: &'a str,
@@ -60,6 +65,7 @@ impl Install<'_> {
             self.offline,
         )
         .map_err(|e| bad(e.to_string()))?;
+        let original = inputs.clone();
         let (sites, settings): (Vec<_>, Vec<_>) = inputs.settings.into_iter().partition(|s| {
             ["deploy.origin.", "deploy.suffix.", "deploy.region."]
                 .iter()
@@ -73,12 +79,34 @@ impl Install<'_> {
             .map(|s| hex::decode_lower_32(s).ok_or_else(|| bad("invalid previous revision".into())))
             .transpose()?;
         let tenant = installation_tenant(&inputs.settings)?;
-        let target = if self.offline {
+        let mut reviewed_previous = None;
+        let target = if self.static_only {
             None
         } else {
-            Some(Target::resolve(self.context)?)
+            let target = Target::resolve(self.context)?;
+            if self.offline && !target.is_local() {
+                return Err(bad("offline installation requires a local host".into()));
+            }
+            if let Some(saved) = self.approval {
+                reviewed_previous = approval::check(
+                    saved,
+                    &target,
+                    self.update,
+                    self.alias,
+                    self.offline,
+                    &original,
+                )?;
+                if saved["result"]["distribution"]["evidence"] != hex::encode(&resolved.evidence) {
+                    return Err(approval::stale());
+                }
+            }
+            Some(target)
         };
-        let previous = if let Some(host) = &target {
+        // Do not look up a new head on replay. StackSave checks the recorded
+        // operation before enforcing this exact predecessor atomically.
+        let previous = if self.approval.is_some() {
+            reviewed_previous
+        } else if let Some(host) = &target {
             let authority = host.authority()?;
             let receipt = match host.exchange(
                 authority,
@@ -137,6 +165,7 @@ impl Install<'_> {
         let mut plan = evaluator
             .check_at(&capture, &selection, &bindings)
             .map_err(refusal)?;
+        super::bind_fronts(&mut plan, &mut inputs.settings)?;
         bind(&mut plan, self.recipes)?;
         config::settle(&mut plan).map_err(bad)?;
         inputs.manifest = plan.workspace.clone();
@@ -150,11 +179,20 @@ impl Install<'_> {
         report["requested_grants"] = json!(plan.requested_grants);
         report["effective_grants"] = json!(plan.effective_grants);
         report["configuration"] = json!(plan.release.configuration);
+        report["class_fronts"] = json!(&plan.release)["class_fronts"].clone();
         report["classes"] = json!(plan.class_ceilings);
         report["limits"] = json!(plan.root_limits);
+        report["recipes"] = json!(inputs.recipes);
         report["reviewable"] = false.into();
-        let operation =
-            super::super::request_id(self.request).map_err(|e| Failure::input("request-id", e))?;
+        let approved = self.approval.map(|s| &s["result"]["distribution"]);
+        let request = approved
+            .and_then(|s| s["operation"].as_str())
+            .map(str::to_owned);
+        if self.request.is_some() && approved.is_some() && self.request != request {
+            return Err(approval::stale());
+        }
+        let operation = super::super::request_id(self.request.clone().or(request))
+            .map_err(|e| Failure::input("request-id", e))?;
         report["operation"] = hex::encode(&operation).into();
         env.text.push(format!(
             "{} {} {} ({})",
@@ -163,7 +201,14 @@ impl Install<'_> {
             report["root"],
             resolved.provenance
         ));
-        if plan.unresolved.iter().any(|s| s.starts_with("deploy.")) {
+        if plan
+            .unresolved
+            .iter()
+            .any(|s| s.starts_with("deploy.") || s.starts_with("class Front "))
+        {
+            if self.approval.is_some() {
+                return Err(approval::stale());
+            }
             env.text
                 .push(format!("Unresolved site bindings {}", report["unresolved"]));
             env.set_result(json!({"distribution":report}));
@@ -177,8 +222,12 @@ impl Install<'_> {
         if !self.update || previous.is_some() {
             let id = match &previous {
                 Some(p) => p.id.to_vec(),
-                None => super::super::request_id(None)
-                    .map_err(|why| Failure::input("install-id", why))?,
+                None => super::super::request_id(
+                    approved
+                        .and_then(|s| s["installation"].as_str())
+                        .map(str::to_owned),
+                )
+                .map_err(|why| Failure::input("install-id", why))?,
             };
             let install = InstallPlan {
                 tenant,
@@ -233,7 +282,11 @@ impl Install<'_> {
             let mut verified = Vec::new();
             for (key, recipe) in &inputs.recipes {
                 let (_, upload, _, _) = inputs.attested_submission(recipe, &[], &bounds)?;
-                if upload.is_none_or(|u| u.recipe.launch.target != bounds.target) {
+                let upload = upload.ok_or_else(|| bad(format!("missing recipe for {key}")))?;
+                capture
+                    .check_app_recipe(&plan, key, &upload.recipe)
+                    .map_err(bad)?;
+                if upload.recipe.launch.target != bounds.target {
                     return Err(bad(format!("wrong recipe target for {key}")));
                 }
                 verified.push(key.clone());
@@ -241,6 +294,31 @@ impl Install<'_> {
             plan.verify_recipes(&verified).map_err(bad)?;
             report["unresolved"] = json!(plan.unresolved);
             if plan.unresolved.is_empty() {
+                inputs.manifest = approval::archive(host, &operation)?;
+                let planning = self.approval.is_none();
+                if let Some(saved) = self.approval {
+                    let digest = saved["result"]["installation_decision"]
+                        .as_str()
+                        .and_then(hex::decode_lower_32)
+                        .ok_or_else(approval::stale)?;
+                    report["stage_digest"] =
+                        hex::encode(&hirsel_core_driver::app::distribution::review_digest(
+                            digest,
+                            compiler,
+                            &bounds.target,
+                        ))
+                        .into();
+                    report["reviewable"] = true.into();
+                    if saved["result"]["distribution"] != report {
+                        return Err(approval::stale());
+                    }
+                    declaration
+                        .installation
+                        .as_mut()
+                        .ok_or_else(approval::stale)?
+                        .decision = digest.to_vec();
+                    self.wait.map(super::Wait::restart).transpose()?;
+                }
                 super::super::stack::submit(
                     compiler,
                     inputs,
@@ -248,12 +326,18 @@ impl Install<'_> {
                     plan.key.clone(),
                     host,
                     &operation,
-                    true,
+                    planning,
                     None,
-                    None,
+                    self.wait,
                     env,
                     &|| evaluator.revalidate(&plan).map(drop).map_err(refusal),
                 )?;
+                if !planning {
+                    report["reviewable"] = false.into();
+                    report["effects"] = env.outcome.effect.as_str().into();
+                    env.result_mut()["distribution"] = report;
+                    return Ok(());
+                }
                 let digest = env.result_mut()["installation_decision"]
                     .as_str()
                     .and_then(hex::decode_lower_32)
@@ -265,7 +349,14 @@ impl Install<'_> {
                         &bounds.target,
                     ))
                     .into();
+                report["reviewable"] = true.into();
+                env.result_mut()["distribution"] = report;
+                approval::save(&self, &original, &resolved, previous, host, &operation, env)?;
+                return Ok(());
             } else {
+                if self.approval.is_some() {
+                    return Err(approval::stale());
+                }
                 env.set_outcome("Planned", super::super::finite::Effect::None);
                 env.set_result(json!({"mode":"static"}));
             }
@@ -317,6 +408,7 @@ fn previous(receipt: InstallationReceipt) -> Result<Previous, Failure> {
         })
         .transpose()?;
     Ok(Previous {
+        repair: !receipt.settled || receipt.plan.rollback.is_some(),
         revision: fixed(receipt.revision)?,
         id: receipt
             .plan
