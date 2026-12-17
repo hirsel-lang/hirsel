@@ -40,13 +40,28 @@ fn write_step(mut path: Bytes, i: u64, step: PathStep) noalloc {
     list.set_word_le(mut path, at + 16, last)
 }
 
+// Even with the seeding pass, a symbol occurs at most twice per
+// three input bytes. Keep its weight beside the count until it changes.
+type SymbolPrice {
+    count: u32,
+    bits: u32
+}
+
+fn observe(mut symbol: SymbolPrice) noalloc {
+    symbol.count += 1
+    symbol.bits = int.narrow(weight(int.widen(symbol.count)))
+}
+
 type Prices {
     bytes_seen: u64,
     sequences: u64,
     literal: Inline[u64, 256],
-    ll: Inline[u64, 64],
-    ml: Inline[u64, 64],
-    of: Inline[u64, 64]
+    ll: Inline[SymbolPrice, 64],
+    ml: Inline[SymbolPrice, 64],
+    of: Inline[SymbolPrice, 64],
+    ll_total: u64,
+    of_total: u64,
+    match_base: u64
 }
 
 // Fractional bits, with integer arithmetic for identical parses on all targets.
@@ -57,7 +72,7 @@ fn weight(count: u64) -> u64 noalloc {
 
 fn run_price(ll: u64, p: View[Prices]) -> u64 noalloc {
     let c = ll_code(ll)
-    weight(p.sequences + 36) + (zstd.LL_BITS[c] << 8) - weight(p.ll[c])
+    p.ll_total + (zstd.LL_BITS[c] << 8) - int.widen(p.ll[c].bits)
 }
 
 fn offer_match(
@@ -84,17 +99,17 @@ fn offer_match(
         let mut r = here.repeats
         let off = encode_offset_value(here.literals, dist, mut r)
         let oc = zstd.log2(off)
-        let cost = here.cost + (oc << 8) + weight(p.sequences + 32) - weight(p.of[oc])
+        let cost = here.cost + (oc << 8) + p.of_total - int.widen(p.of[oc].bits)
         if cost < best {
             best = cost
             parent = index
             next = r
         }
     }
-    let base = best + run_price(0, p) + weight(p.sequences + 53)
+    let base = best + p.match_base
     for length in low .. high + 1 {
         let mc = ml_code(length)
-        let cost = base + (zstd.ML_BITS[mc] << 8) - weight(p.ml[mc])
+        let cost = base + (zstd.ML_BITS[mc] << 8) - int.widen(p.ml[mc].bits)
         let to = (from + length) * 2
         if from + length > reach || cost < path_cost(path, to) {
             write_step(mut path, to, PathStep(cost: cost, prev: parent, literals: 0, repeats: next))
@@ -125,43 +140,64 @@ fn insert_suffix(
     mut reach: u64,
     horizon: u64,
 ) -> (u64, u64) noalloc {
-    let w: u32 = list.word_le(src, pos)
+    let avail = end - pos
+    let prefix: u64 = if avail >= 8 {
+        list.word_le(src, pos)
+    } else {
+        let short: u32 = list.word_le(src, pos)
+        int.widen(short)
+    }
+    let w: u32 = int.truncate(prefix)
     let h: u64 = int.widen(int.wrapping_mul(w & 0xffffffu32, 2654435761u32) >> shift)
     let mut cand: u64 = int.widen(heads[h])
     heads[h] = int.narrow(rel + 1)
     let mut left = (rel & mask) * 2
     let mut right = left + 1
-    let avail = end - pos
     let mut best = 2u64
     let mut tail_len = 0u64
     let mut tail_dist = 0u64
-    let reps = if horizon > 0 {
-        6u64
-    } else {
-        0u64
-    }
-    for j in 0u64 .. depth + reps {
-        let dist = if j < reps {
-            let here = read_step(path, from * 2 + j / 3)
+    let mut offsets: Inline[u64, 6] = [0; 6]
+    let mut reps = 0u64
+    if horizon > 0 {
+        for side in 0u64 .. 2 {
+            let here = read_step(path, from * 2 + side)
             if here.cost == UNREACHED {
                 continue
             }
-            if j % 3 == 0 && here.literals == 0 {
+            let first = if here.literals == 0 {
                 here.repeats[0] - 1
             } else {
-                here.repeats[j % 3]
+                here.repeats[0]
             }
+            for d in [first, here.repeats[1], here.repeats[2]] {
+                if d > 0 && d <= limit && d != offsets[0] && d != offsets[1] && d != offsets[2] {
+                    offsets[reps] = d
+                    reps += 1
+                }
+            }
+        }
+    }
+    for j in 0u64 .. depth + reps {
+        let dist = if j < reps {
+            offsets[j]
         } else {
             if cand == 0 || cand > rel || rel + 1 - cand > limit {
                 break
             }
             rel + 1 - cand
         }
-        if dist == 0 || dist > limit {
-            continue
-        }
         let idx = history_at(pos, dist, ring)
-        let n = shared(src, idx, pos, avail)
+        let n: u64 = if avail >= 8 {
+            let word: u64 = list.word_le(src, idx)
+            let diff = word ^ prefix
+            if diff != 0 {
+                int.widen(int.trailing_zeros(diff)) >> 3
+            } else {
+                8 + shared(src, idx + 8, pos + 8, avail - 8)
+            }
+        } else {
+            shared(src, idx, pos, avail)
+        }
         if horizon > 0 && n >= 3 && (n > best || (j < reps && tail_len == 0)) {
             if from + n > horizon || n >= 256 {
                 tail_len = n
@@ -228,9 +264,12 @@ fn scan_priced(
         bytes_seen: 256,
         sequences: 0,
         literal: [1; 256],
-        ll: [1; 64],
-        ml: [1; 64],
-        of: [1; 64],
+        ll: [SymbolPrice(count: 1, bits: 0); 64],
+        ml: [SymbolPrice(count: 1, bits: 0); 64],
+        of: [SymbolPrice(count: 1, bits: 0); 64],
+        ll_total: weight(36),
+        of_total: weight(32),
+        match_base: weight(36) + weight(53),
     )
     if depth >= 1024 && start == 0 && ring == 0 && end >= 1024 {
         let _ = price_block(
@@ -436,9 +475,9 @@ fn price_block(
             } else {
                 let run = pos - anchor
                 let offset = encode_offset_value(run, edge >> 32, mut reps)
-                prices.ll[ll_code(run)] += 1
-                prices.of[zstd.log2(offset)] += 1
-                prices.ml[ml_code(length)] += 1
+                observe(mut prices.ll[ll_code(run)])
+                observe(mut prices.of[zstd.log2(offset)])
+                observe(mut prices.ml[ml_code(length)])
                 prices.sequences += 1
                 if run > 0 {
                     copy_lits_at(mut block_lits, mut literals, src, anchor, pos)
@@ -448,6 +487,11 @@ fn price_block(
                 anchor = pos + length
             }
             j += length
+        }
+        if anchor > at {
+            prices.ll_total = weight(prices.sequences + 36)
+            prices.of_total = weight(prices.sequences + 32)
+            prices.match_base = run_price(0, view prices) + weight(prices.sequences + 53)
         }
         at += stop
     }

@@ -114,9 +114,9 @@ is cleared. An input longer than `max_input` is `Over` for `encode_bounded`, and
   buffers from each parsed frame header within those caps. `try_decoder` admits exactly
   `decoder_bytes`. `encoder` admits its level's
   sliding window, hash/chain tables and per-block scratch up front
-  (about 1.0 MiB at level 1, 1.7 MiB at level 3, 3.7 MiB at level 9, and 8.2 MiB at level 19).
-  `try_encoder` admits exactly `encoder_bytes`, sized to `max_input` (109 KiB for Store's
-  profile at 4 KiB). Both are under the current limit. Whole-buffer outputs grow by GROWTH
+  (about 1.0 MiB at level 1, 1.7 MiB at level 3, 3.5 MiB at level 9, and 8.0 MiB at level 19).
+  `try_encoder` admits exactly `encoder_bytes`, sized to `max_input`. Store's profile charges
+  110,200 bytes at 4 KiB and 956,704 bytes at 128 KiB. Whole-buffer outputs grow by GROWTH
   and are refunded on failure. The step operations, `decode_frame`, `frame_info` and
   `encode_bounded` admit nothing; the caller sizes `out`.
 - **Failures.** A refused allocation raises `Capacity`. A decoder that reports a
