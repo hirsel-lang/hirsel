@@ -237,6 +237,8 @@ fn main() -> io::Result<()> {
             name,
             "ci_oidc"
                 | "dns_providers"
+                | "package_consent"
+                | "sizing_evidence"
                 | "dev_classes"
                 | "dev_history_desk"
                 | "dev_history_image"
