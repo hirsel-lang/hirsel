@@ -1,3 +1,12 @@
+pub type StandardSource {
+    path: String,
+    module: String,
+    checked: bool,
+    extends_core: bool,
+    digest: Inline[u8, 32],
+    text: Bytes,
+}
+
 pub type Overlay {
     path: String,
     body: (u64, u64),
@@ -182,23 +191,245 @@ fn primary(job: Job, site: source.lex.Span) -> compiler.Span {
     take at
 }
 
-fn refusal(job: Job, take issue: closed.PrepareIssue) -> GuestIssue {
+type Suggestion {
+    rank: (u64, u64, u64, u64),
+    at: compiler.Span,
+    text: String,
+}
+
+fn by_rank(a: Suggestion, b: Suggestion) -> Order {
+    let cmp = order.compare(a.rank, b.rank)
+    if cmp == Equal {
+        order.compare(a.text, b.text)
+    } else {
+        cmp
+    }
+}
+
+fn scalars(text: String) -> List[char] {
+    let mut chars: List[char] = list.new()
+    let mut pos = 0u64
+    while let Some((c, next)) = string.next_scalar(text, pos) {
+        list.push(mut chars, c)
+        pos = next
+    }
+    take chars
+}
+
+fn delta(a: u64, b: u64) -> u64 {
+    if a > b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+fn similar(written: String, name: String) -> Option[(u64, u64, u64, u64)] {
+    let mut a = string.new()
+    let mut b = string.new()
+    string.push_lower(mut a, written)
+    string.push_lower(mut b, name)
+    if a == b {
+        return Some((0, 0, 0, 0))
+    }
+    if string.ends_with(b, "_\(a)") {
+        return Some((1, 0, 0, 0))
+    }
+    let n = string.scalar_count(a)
+    let limit = if n < 3 {
+        1u64
+    } else {
+        n / 3
+    }
+    if delta(n, string.scalar_count(b)) > limit {
+        return None
+    }
+    let distance = evaluator.docs_library.spelling_distance(scalars(a), scalars(b))
+    if distance > limit {
+        None
+    } else {
+        Some((2, distance, 0, 0))
+    }
+}
+
+// References outside the executable closure contribute only public names.
+// The substring test skips parsing files which cannot contain this name.
+fn public_value(data: Bytes, name: String) -> Option[bool] {
+    let Some(s) = string.view_utf8(data) else {
+        return None
+    }
+    if !string.contains(s, name) {
+        return Some(false)
+    }
+    let Ok(m) = source.syntax.read(clone(data), list.len(data)) else {
+        return None
+    }
+    for f in m.functions {
+        if f.visibility == source.syntax.PUBLIC && check.spelled(m, f.name, name) {
+            return Some(true)
+        }
+    }
+    for k in m.constants {
+        if k.visibility == source.syntax.PUBLIC && check.spelled(m, k.name, name) {
+            return Some(true)
+        }
+    }
+    Some(false)
+}
+
+fn repairs(
+    job: Job,
+    take names: closed.ExportNames,
+    at: compiler.Span,
+    member: compiler.Span,
+    standard: List[StandardSource],
+) -> Option[List[compiler.Fix]] {
+    let mut choices: List[Suggestion] = list.new()
+    for name in names.members {
+        if let Some(rank) = similar(job.export, name) {
+            list.push(mut choices, Suggestion(rank: rank, at: clone(member), text: clone(name)))
+        }
+    }
+    let closed.ExportNames(
+        modules: take paths_in,
+        standard: bound,
+        shadows: take shadows,
+        ..,
+    ) = take names
+    let mut paths = take paths_in
+    if bound {
+        for file in standard {
+            let Some(found) = public_value(file.text, job.export) else {
+                return None
+            }
+            if found {
+                let path = if file.extends_core && option.is_none(map.get(shadows, file.module)) {
+                    clone(file.module)
+                } else {
+                    "std.\(file.module)"
+                }
+                list.push(mut paths, take path)
+            }
+        }
+    }
+    let mut dotted = clone(string.as_bytes(job.module))
+    for i in 0u64 .. list.len(dotted) {
+        if dotted[i] == b'/' {
+            dotted[i] = b'.'
+        }
+    }
+    let Some(written) = string.view_utf8(dotted) else {
+        return None
+    }
+    let chars = scalars(written)
+    let mut seen: Map[String, bool] = map.new()
+    for path in paths {
+        if path == written || option.is_some(map.get(seen, path)) {
+            continue
+        }
+        map.insert(mut seen, clone(path), true)
+        let mut segments = 1u64
+        for b in string.as_bytes(path) {
+            if b == b'.' {
+                segments += 1
+            }
+        }
+        let count = string.scalar_count(path)
+        let distance = evaluator.docs_library.spelling_distance(chars, scalars(path))
+        let mut site = clone(at)
+        let mut text = clone(path)
+        if string.ends_with(path, ".\(written)") {
+            site.end_line = site.line
+            site.end_column = site.column
+            text = clone(string.slice(path, 0, string.byte_len(path) - list.len(dotted)))
+        }
+        list.push(
+            mut choices,
+            Suggestion(
+                rank: (3, distance, segments, delta(list.len(chars), count)),
+                at: take site,
+                text: take text,
+            ),
+        )
+    }
+    list.sort_stable(mut choices, by_rank)
+    let mut fixes: List[compiler.Fix] = list.new()
+    for choice in choices {
+        if list.len(fixes) == 3 {
+            break
+        }
+        list.push(
+            mut fixes,
+            compiler.Fix(
+                applicability: Maybe,
+                edits: [compiler.Edit(at: clone(choice.at), text: clone(choice.text))],
+            ),
+        )
+    }
+    Some(take fixes)
+}
+
+fn checked_diagnostic(
+    job: Job,
+    e: check.Refusal,
+    take names: Option[closed.ExportNames],
+    standard: List[StandardSource],
+) -> Option[compiler.Diagnostic] {
+    let Some(f) = view e.finding else {
+        return None
+    }
+    let Some(take at) = location(job, f.at, CheckedToken) else {
+        return None
+    }
+    let mut related: List[compiler.Related] = list.new()
+    if let Some(span) = f.definition {
+        let Some(take site) = location(job, span, CheckedToken) else {
+            return None
+        }
+        list.push(mut related, compiler.Related(at: take site, role: "declared here"))
+    }
+    let mut fixes: List[compiler.Fix] = list.new()
+    if let Some(q) = f.qualifier {
+        let Some(take scope) = take names else {
+            return None
+        }
+        let Some(take prefix) = location(job, q, CheckedToken) else {
+            return None
+        }
+        let Some(take member) = location(job, e.span, CheckedToken) else {
+            return None
+        }
+        let Some(take edits) = repairs(job, take scope, prefix, member, standard) else {
+            return None
+        }
+        fixes = take edits
+    }
+    Some(compiler.Diagnostic(
+        rule: clone(f.rule),
+        at: take at,
+        message: clone(f.message),
+        declared: clone(f.declared),
+        required: clone(f.required),
+        related: take related,
+        fixes: take fixes,
+    ))
+}
+
+fn refusal(
+    job: Job,
+    take issue: closed.PrepareIssue,
+    standard: List[StandardSource],
+) -> GuestIssue {
     match take issue {
         Check(take e) => {
-            // Only a confirmed rule with a captured source site is a
-            // submission diagnostic. Subset refusals stay internal.
-            if let Some(finding) = view e.finding {
-                if let Some(take at) = location(job, e.span, CheckedToken) {
-                    return Rejection(compiler.Diagnostic(
-                        rule: clone(finding.rule),
-                        at: take at,
-                        message: clone(finding.message),
-                        declared: None,
-                        required: None,
-                        related: [],
-                        fixes: [],
-                    ))
-                }
+            if let Some(take row) = checked_diagnostic(job, e, None, standard) {
+                return Rejection(take row)
+            }
+            Prepare(Check(take e))
+        }
+        Missing(take e, take names) => {
+            if let Some(take row) = checked_diagnostic(job, e, Some(take names), standard) {
+                return Rejection(take row)
             }
             Prepare(Check(take e))
         }
@@ -238,6 +469,7 @@ pub fn evaluate_code(
     take job: Job,
     accepted: Bytes,
     image_limit: u64,
+    standard: List[StandardSource],
 ) -> Result[GuestCall, GuestIssue] {
     let identity = key(job)
     let mut hit = false
@@ -248,7 +480,7 @@ pub fn evaluate_code(
         take cached
     } else {
         let code = match closed.compile_guest(job.request) {
-            Error(e) => return Error(refusal(job, take e)),
+            Error(e) => return Error(refusal(job, take e, standard)),
             Ok(take section) => take section,
         }
         match evaluator.hook_ops.checked_guest(take code, identity.artifact) {

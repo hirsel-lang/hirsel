@@ -122,14 +122,18 @@ def stage_reference(root, compiler=bootstrap.PACKAGE):
         shutil.copyfile(compiler / "tests" / name, package / name)
         tests.append(f'            ("{name}", "laws"),')
     inputs = []
+    core_modules = {path.stem for path, _, _ in providers if path.parent == Path(".")}
     found = set()
     for path, module, data in standard:
-        if module not in GUEST_MODULES:
+        if module == "manifest":
             continue
-        found.add(module)
-        literal = "".join(f"\\x{b:02x}" for b in data)
+        checked = module in GUEST_MODULES
+        if checked:
+            found.add(module)
+        literal = "".join(chr(b) if 32 <= b < 127 and b not in (34, 92) else f"\\x{b:02x}" for b in data)
         digest = ", ".join(str(b) for b in hashlib.sha256(data).digest())
         inputs.append(f'    guest_worker.StandardSource(path: "{path}", module: "{module}", '
+                      f'checked: {str(checked).lower()}, extends_core: {str(module in core_modules).lower()}, '
                       f'digest: [{digest}], text: b"{literal}"),')
     if found != GUEST_MODULES:
         raise bootstrap.Refused(f"missing std inputs for guest laws: {sorted(GUEST_MODULES - found)}")
@@ -163,6 +167,8 @@ def stage_reference(root, compiler=bootstrap.PACKAGE):
 def run_laws(root, hirsel):
     """Run hirsel test against the projected worker and its actual provider inventory."""
     cases = (
+        "local/hirsel_compiler@0/laws/guest_archive_reports_the_whole_export_and_atomic_repairs",
+        "local/hirsel_compiler@0/laws/guest_archive_ranks_visible_members_and_core_extensions",
         "local/hirsel_compiler@0/laws/guest_archive_calls_string_provider",
         "local/hirsel_compiler@0/laws/guest_archive_charges_the_failed_generic_binding",
         "local/hirsel_compiler@0/laws/guest_archive_matches_a_concrete_result_without_an_erasure_edge",
