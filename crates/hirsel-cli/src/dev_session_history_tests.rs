@@ -75,8 +75,6 @@ fn proxied_calls_join_exactly_their_own_receipts_or_refuse() {
     let v1 = describe_with(vec![exported(
         EntryKind::Transact,
         "pkg/main/put_row(v1)",
-        50,
-        60,
         Some(hirsel_sdk::Recovery::Unrecovered),
     )]);
     let ring = Arc::new(Mutex::new(CallRing::in_memory()));
@@ -131,12 +129,7 @@ fn proxied_calls_join_exactly_their_own_receipts_or_refuse() {
         );
 
         let hello = Frame::Hello(
-            vec![Want {
-                identity: entry_id("pkg/main/put_row(v1)"),
-                args_fp: 50,
-                result_fp: 60,
-                recovery: Some(Recovery::Unrecovered),
-            }],
+            vec![want(&v1.exported[0])],
             WindowWant {
                 calls: 4,
                 byte_count: 1024,

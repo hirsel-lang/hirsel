@@ -6,7 +6,7 @@ use hirsel_client::{
         StoreId, Want, WindowWant,
     },
 };
-use hirsel_sdk::{Describe, EntryKind, Exported, Schema};
+use hirsel_sdk::{Describe, EntryKind, Exported, Schema, codec_fingerprint};
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -45,8 +45,6 @@ fn blob(wire: &mut Vec<u8>, bytes: &[u8]) {
 fn describe_one(
     kind: EntryKind,
     sig: &str,
-    args_fp: u64,
-    result_fp: u64,
     recovery: Option<hirsel_sdk::Recovery>,
     result: &[u8],
 ) -> Result<Describe, Box<dyn std::error::Error>> {
@@ -70,8 +68,8 @@ fn describe_one(
     if kind == EntryKind::Query {
         wire.extend_from_slice(&0u32.to_le_bytes());
     }
-    wire.extend_from_slice(&args_fp.to_le_bytes());
-    wire.extend_from_slice(&result_fp.to_le_bytes());
+    wire.extend_from_slice(&codec_fingerprint(UNIT_SCHEMA).to_le_bytes());
+    wire.extend_from_slice(&codec_fingerprint(result).to_le_bytes());
     blob(&mut wire, &[1; 32]);
     wire.extend_from_slice(&[0; 20]);
     Describe::read(&wire)
@@ -80,29 +78,49 @@ fn describe_one(
 pub(super) fn exported(
     kind: EntryKind,
     sig: &str,
-    args_fp: u64,
-    result_fp: u64,
     recovery: Option<hirsel_sdk::Recovery>,
+) -> Exported {
+    exported_with_result(kind, sig, recovery, UNIT_SCHEMA)
+}
+
+fn exported_with_result(
+    kind: EntryKind,
+    sig: &str,
+    recovery: Option<hirsel_sdk::Recovery>,
+    value: &[u8],
 ) -> Exported {
     let mut result = Vec::new();
     match kind {
         EntryKind::Query => {
-            blob(&mut result, UNIT_SCHEMA);
+            blob(&mut result, value);
             result.extend_from_slice(&0u32.to_le_bytes());
         }
         EntryKind::Room => {
-            for bytes in [UNIT_SCHEMA, &[0; 4], UNIT_SCHEMA, UNIT_SCHEMA] {
+            for bytes in [value, &[0; 4], UNIT_SCHEMA, UNIT_SCHEMA] {
                 blob(&mut result, bytes);
             }
             result.extend_from_slice(&[0; 16]);
         }
-        _ => result.extend_from_slice(UNIT_SCHEMA),
+        _ => result.extend_from_slice(value),
     }
-    describe_one(kind, sig, args_fp, result_fp, recovery, &result)
+    describe_one(kind, sig, recovery, &result)
         .unwrap()
         .exported
         .pop()
         .unwrap()
+}
+
+fn want(entry: &Exported) -> Want {
+    Want {
+        identity: entry.identity.clone(),
+        args_fp: entry.args_fp(),
+        result_fp: entry.result_fp(),
+        recovery: entry.recovery().map(|kind| match kind {
+            hirsel_sdk::Recovery::Recovered => Recovery::Recovered,
+            hirsel_sdk::Recovery::Unrecovered => Recovery::Unrecovered,
+            hirsel_sdk::Recovery::Participating => Recovery::Participating,
+        }),
+    }
 }
 
 fn describe_with(exported: Vec<Exported>) -> Arc<Describe> {
@@ -229,23 +247,12 @@ fn room_admission(peer: u32, incarnation: (u64, u64)) -> Frame {
 fn describe_projection_has_one_source() {
     use serde_json::{Value, json};
 
-    let describe = |result: &[u8], fp| {
-        describe_one(
-            EntryKind::Query,
-            "pkg/main/board(())->()",
-            0x679b0e2adaf39430,
-            fp,
-            None,
-            result,
-        )
-    };
+    let describe =
+        |result: &[u8]| describe_one(EntryKind::Query, "pkg/main/board(())->()", None, result);
     let output = tempfile::tempdir().unwrap();
     let bindings = output.path().join("bindings");
     assert_eq!(
-        describe(UNIT_SCHEMA, 0x679b0e2adaf39430)
-            .err()
-            .unwrap()
-            .to_string(),
+        describe(UNIT_SCHEMA).err().unwrap().to_string(),
         "Malformed: truncated"
     );
 
@@ -275,15 +282,15 @@ fn describe_projection_has_one_source() {
     let addr = listener.local_addr().unwrap();
     let codec = Arc::new(Schema::read(hirsel_bundled::FRAME_SCHEMA).unwrap());
     let schema = |op, key| json!({"root": [op], "definitions": [], "key": key});
-    for (row_op, fp) in [(5, 0xae8bd5fe0607a0d1u64), (1, 0x1d4cfb64db4ae739)] {
+    for row_op in [5, 1] {
         result[row_at] = row_op;
-        let description = describe(&result, fp).unwrap();
+        let description = describe(&result).unwrap();
         hirsel_sdk::write_with_frame(&description, hirsel_bundled::FRAME_SCHEMA, &bindings)
             .unwrap();
         let cli = std::fs::read(bindings.join("manifest.json")).unwrap();
         let manifest: Value = serde_json::from_slice(&cli).unwrap();
         let entry = &manifest["entries"][0];
-        assert_eq!(entry["result_fp"], fp.to_string());
+        assert_eq!(entry["result_fp"], codec_fingerprint(&result).to_string());
         assert_eq!(entry["result"], schema(0, false));
         assert_eq!(
             entry["slots"],
@@ -312,21 +319,13 @@ fn describe_projection_has_one_source() {
         assert_eq!(body.as_bytes(), cli);
     }
 
-    let manifest_entry = |kind: EntryKind, result: &[u8], fp| {
-        let description = describe_one(
-            kind,
-            "pkg/main/control(())->()",
-            0x679b0e2adaf39430,
-            fp,
-            None,
-            result,
-        )
-        .unwrap();
+    let manifest_entry = |kind: EntryKind, result: &[u8]| {
+        let description = describe_one(kind, "pkg/main/control(())->()", None, result).unwrap();
         let files = hirsel_sdk::generate(&description).unwrap();
         let manifest: Value = serde_json::from_str(&files["manifest.json"]).unwrap();
         manifest["entries"][0].clone()
     };
-    let compute = manifest_entry(EntryKind::Compute, &[3, 0, 0, 0, 0, 6], 1);
+    let compute = manifest_entry(EntryKind::Compute, &[3, 0, 0, 0, 0, 6]);
     assert_eq!(compute["result"], schema(6, false));
     assert_eq!(compute["slots"], json!([]));
 
@@ -342,7 +341,7 @@ fn describe_projection_has_one_source() {
     for bound in [2u32, 3, 8, 32] {
         room.extend_from_slice(&bound.to_le_bytes());
     }
-    let room = manifest_entry(EntryKind::Room, &room, 2);
+    let room = manifest_entry(EntryKind::Room, &room);
     assert_eq!(room["result"], schema(0, false));
     assert_eq!(
         room["room"],
@@ -357,7 +356,7 @@ fn describe_projection_has_one_source() {
     blob(&mut event, UNIT_SCHEMA);
     event.extend_from_slice(&0u32.to_le_bytes());
     blob(&mut event, &[3, 0, 0, 0, 0, 3]);
-    let event = manifest_entry(EntryKind::Event, &event, 0xcb169ffb36dbd486);
+    let event = manifest_entry(EntryKind::Event, &event);
     assert_eq!(event["result"], schema(0, false));
     assert_eq!(event["event"]["payload"], schema(3, false));
 }
@@ -371,28 +370,29 @@ fn rejoin_rebinds_room_transact_compute_preserves_set_and_ends_incompatible_subs
     let backend_addr = backend.local_addr().unwrap();
 
     let v1 = describe_with(vec![
-        exported(EntryKind::Query, "pkg/main/q(v1)", 10, 20, None),
-        exported(EntryKind::Room, "pkg/main/lobby(v1)", 30, 40, None),
+        exported(EntryKind::Query, "pkg/main/q(v1)", None),
+        exported(EntryKind::Room, "pkg/main/lobby(v1)", None),
         exported(
             EntryKind::Transact,
             "pkg/main/write(v1)",
-            50,
-            60,
             Some(hirsel_sdk::Recovery::Recovered),
         ),
-        exported(EntryKind::Compute, "pkg/main/calc(v1)", 70, 80, None),
+        exported(EntryKind::Compute, "pkg/main/calc(v1)", None),
     ]);
     let v2 = describe_with(vec![
-        exported(EntryKind::Query, "pkg/main/q(v2)", 10, 21, None),
-        exported(EntryKind::Room, "pkg/main/lobby(v2)", 30, 40, None),
+        exported_with_result(
+            EntryKind::Query,
+            "pkg/main/q(v2)",
+            None,
+            &[3, 0, 0, 0, 0, 1],
+        ),
+        exported(EntryKind::Room, "pkg/main/lobby(v2)", None),
         exported(
             EntryKind::Transact,
             "pkg/main/write(v2)",
-            50,
-            60,
             Some(hirsel_sdk::Recovery::Recovered),
         ),
-        exported(EntryKind::Compute, "pkg/main/calc(v2)", 70, 80, None),
+        exported(EntryKind::Compute, "pkg/main/calc(v2)", None),
     ]);
     assert!(session::schema_changed(&v1, &v2));
 
@@ -418,32 +418,7 @@ fn rejoin_rebinds_room_transact_compute_preserves_set_and_ends_incompatible_subs
     client.read_exact(&mut vec![0; switching.len()]).unwrap();
 
     let hello = Frame::Hello(
-        vec![
-            Want {
-                identity: entry_id("pkg/main/q(v1)"),
-                args_fp: 10,
-                result_fp: 20,
-                recovery: None,
-            },
-            Want {
-                identity: entry_id("pkg/main/lobby(v1)"),
-                args_fp: 30,
-                result_fp: 40,
-                recovery: None,
-            },
-            Want {
-                identity: entry_id("pkg/main/write(v1)"),
-                args_fp: 50,
-                result_fp: 60,
-                recovery: Some(Recovery::Recovered),
-            },
-            Want {
-                identity: entry_id("pkg/main/calc(v1)"),
-                args_fp: 70,
-                result_fp: 80,
-                recovery: None,
-            },
-        ],
+        v1.exported.iter().map(want).collect(),
         WindowWant {
             calls: 4,
             byte_count: 1024,
@@ -506,7 +481,7 @@ fn rejoin_rebinds_room_transact_compute_preserves_set_and_ends_incompatible_subs
         panic!("expected Hello on rejoin");
     };
     assert_eq!(wants[0].identity, entry_id("pkg/main/q(v1)"));
-    assert_eq!(wants[0].result_fp, 20);
+    assert_eq!(wants[0].result_fp, v1.exported[0].result_fp());
     assert_eq!(wants[1].identity, entry_id("pkg/main/lobby(v2)"));
     assert_eq!(wants[2].identity, entry_id("pkg/main/write(v2)"));
     assert_eq!(wants[3].identity, entry_id("pkg/main/calc(v2)"));
@@ -571,20 +546,8 @@ fn sse_survives_a_swap_the_place_keeps_and_ends_with_retry_50_once_a_generation_
     let public = TcpListener::bind("127.0.0.1:0").unwrap();
     let public_addr = public.local_addr().unwrap();
 
-    let v1 = describe_with(vec![exported(
-        EntryKind::Query,
-        "pkg/main/q(v1)",
-        1,
-        2,
-        None,
-    )]);
-    let v2 = describe_with(vec![exported(
-        EntryKind::Query,
-        "pkg/main/q(v1)",
-        1,
-        2,
-        None,
-    )]);
+    let v1 = describe_with(vec![exported(EntryKind::Query, "pkg/main/q(v1)", None)]);
+    let v2 = describe_with(vec![exported(EntryKind::Query, "pkg/main/q(v1)", None)]);
     let current: Current = Releases::for_member("app");
     current
         .lock()
@@ -773,7 +736,6 @@ fn wire_write(reply: bool) {
     use hirsel_client::protocol::{CallItem, Done, Server, StreamId};
     use std::sync::Mutex;
 
-    const UNIT_FP: u64 = 0x679b0e2adaf39430;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (relay, _) = listener.accept().unwrap();
@@ -783,8 +745,6 @@ fn wire_write(reply: bool) {
     let v1 = describe_with(vec![exported(
         EntryKind::Transact,
         "pkg/main/put_row(v1)",
-        UNIT_FP,
-        UNIT_FP,
         Some(hirsel_sdk::Recovery::Unrecovered),
     )]);
     let ring = Arc::new(Mutex::new(CallRing::in_memory()));
@@ -811,12 +771,7 @@ fn wire_write(reply: bool) {
     client.read_exact(&mut vec![0; switching.len()]).unwrap();
 
     let hello = Frame::Hello(
-        vec![Want {
-            identity: entry_id("pkg/main/put_row(v1)"),
-            args_fp: UNIT_FP,
-            result_fp: UNIT_FP,
-            recovery: Some(Recovery::Unrecovered),
-        }],
+        v1.exported.iter().map(want).collect(),
         WindowWant {
             calls: 4,
             byte_count: 1024,

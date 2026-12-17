@@ -444,8 +444,8 @@ pub struct QuerySlot {
     pub disclosure: Disclosure,
 }
 
-// std.codec.fingerprint_of uses the reflected CRC-64-AVRO polynomial.
-fn codec_fingerprint(bytes: &[u8]) -> u64 {
+/// Fingerprint an encoded schema or result descriptor as `std.codec.fingerprint_of` does.
+pub fn codec_fingerprint(bytes: &[u8]) -> u64 {
     const POLYNOMIAL: u64 = 0xc15d213aa4d7a795;
     let mut fingerprint = POLYNOMIAL;
     for &byte in bytes {

@@ -21,7 +21,7 @@ fn http_release(byte: u8) -> ([u8; 32], hirsel_sdk::Describe) {
     use crate::request::launch::dev::session_tests::exported;
     use hirsel_sdk::{EntryKind, HttpBinding, HttpMethod, HttpMode};
     let (id, mut description) = release(byte);
-    let export = exported(EntryKind::Compute, "demo@1/main/ping()", 1, 2, None);
+    let export = exported(EntryKind::Compute, "demo@1/main/ping()", None);
     let mut entry = export.identity.clone();
     entry.extend(export.args_fp().to_le_bytes());
     entry.extend(export.result_fp().to_le_bytes());
