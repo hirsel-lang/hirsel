@@ -589,48 +589,63 @@ fn send_progress(
     ))
 }
 
-fn send_head(
+pkg fn unguarded() -> Option[()] waits {
+    Some(())
+}
+
+fn send_head[G](
     mut c: Connection,
     headers: List[Header],
     body: Option[View[List[Segment]]],
     encoded: http_request.EncodedHead,
     marks: List[u64],
+    acquire: scoped[view] fn() -> Option[G] waits,
 ) -> Result[(), Error] waits {
     if let Some(mut writer) = c.output {
         let empty = string.as_bytes("")
+        let mut secrets: List[Secret] = list.new()
         if encoded.secrets != 0 {
-            // One message: the head, any sealed body, and every secret (TLS-5).
-            let mut secrets: List[Secret] = list.new()
             http_request.secret_list(mut secrets, headers, body, encoded.secrets)
-            // send_secret does not return a committed count on failure.
-            c.head_committed = true
-            write_result(tls.send_secret(
+        }
+        let Some(take guard) = acquire() else {
+            c.phase = Idle
+            return Error(Write(Denied))
+        }
+        if host.mono_ns(c.clock) >= c.deadline {
+            return Error(Deadline)
+        }
+        let until = At(c.clock, c.deadline)
+        if encoded.secrets != 0 {
+            let mut spent = false
+            let sent = tls.send_secret_tracked(
                 mut writer,
                 c.encoding,
                 secrets,
                 marks,
-                At(c.clock, c.deadline),
-            ))?
+                until,
+                mut spent,
+            )
+            c.head_committed = spent || result.is_ok(sent)
+            let _ = take guard
+            write_result(sent)?
         } else {
-            let end = list.len(c.encoding)
-            let mut at = 0u64
-            while at < end {
-                if host.mono_ns(c.clock) >= c.deadline {
-                    return Error(Deadline)
-                }
-                match host.send_pair(
-                    mut writer,
-                    list.slice(c.encoding, at, end),
-                    empty,
-                    At(c.clock, c.deadline),
-                ) {
-                    Ok(0) => return Error(Write(Reset)),
-                    Ok(n) => {
-                        c.head_committed = true
-                        at += n
-                    },
-                    Error(e) => return write_result(Error(e)),
-                }
+            let first = host.send_pair(mut writer, c.encoding, empty, until)
+            let _ = take guard
+            match first {
+                Ok(0) => return Error(Write(Reset)),
+                Ok(n) => {
+                    c.head_committed = true
+                    if n < list.len(c.encoding) {
+                        send(
+                            mut writer,
+                            list.slice(c.encoding, n, list.len(c.encoding)),
+                            empty,
+                            c.clock,
+                            c.deadline,
+                        )?
+                    }
+                },
+                Error(e) => return write_result(Error(e)),
             }
         }
         if encoded.plain_body {
@@ -838,19 +853,7 @@ pub fn accept_trailers(mut c: Connection, enabled: bool) -> Result[(), Error] no
 
 /// Begins another request after the previous body has reached EOF.
 pub fn start(mut c: Connection, req: Request, deadline_ns: u64) -> Result[(), Error] waits {
-    start_parts(
-        mut c,
-        None,
-        req.method,
-        req.target,
-        req.headers,
-        request_upload(req),
-        request_segments(req),
-        request_trailer_plan(req),
-        false,
-        false,
-        deadline_ns,
-    )
+    start_guarded(mut c, req, false, deadline_ns, unguarded)
 }
 
 /// `start` for a request whose head asks for `100 (Continue)` before its body
@@ -860,6 +863,16 @@ pub fn start_continue(
     mut c: Connection,
     req: Request,
     deadline_ns: u64,
+) -> Result[(), Error] waits {
+    start_guarded(mut c, req, true, deadline_ns, unguarded)
+}
+
+pkg fn start_guarded[G](
+    mut c: Connection,
+    req: Request,
+    expect: bool,
+    deadline_ns: u64,
+    acquire: scoped[view] fn() -> Option[G] waits,
 ) -> Result[(), Error] waits {
     start_parts(
         mut c,
@@ -871,8 +884,9 @@ pub fn start_continue(
         request_segments(req),
         request_trailer_plan(req),
         false,
-        true,
+        expect,
         deadline_ns,
+        acquire,
     )
 }
 
@@ -933,6 +947,19 @@ pub fn start_fetch(
     segments: List[Segment],
     deadline_ns: u64,
 ) -> Result[(), Error] waits {
+    start_fetch_guarded(mut c, authority, method, target, headers, segments, deadline_ns, unguarded)
+}
+
+pkg fn start_fetch_guarded[G](
+    mut c: Connection,
+    authority: String,
+    method: String,
+    target: String,
+    headers: List[Header],
+    segments: List[Segment],
+    deadline_ns: u64,
+    acquire: scoped[view] fn() -> Option[G] waits,
+) -> Result[(), Error] waits {
     let unframed = list.len(segments) == 0
         && (
             method == "GET"
@@ -953,10 +980,11 @@ pub fn start_fetch(
         unframed,
         false,
         deadline_ns,
+        acquire,
     )
 }
 
-fn start_parts(
+fn start_parts[G](
     mut c: Connection,
     authority: Option[View[String]],
     method: String,
@@ -968,6 +996,7 @@ fn start_parts(
     unframed: bool,
     expect: bool,
     deadline_ns: u64,
+    acquire: scoped[view] fn() -> Option[G] waits,
 ) -> Result[(), Error] waits {
     if c.phase != Idle {
         return Error(State)
@@ -1007,7 +1036,7 @@ fn start_parts(
     c.accepts_trailers = false
     c.close_after = encoded.close
     c.phase = Closed
-    send_head(mut c, headers, body, encoded, marks)?
+    send_head(mut c, headers, body, encoded, marks, acquire)?
     check_deadline(mut c)?
     c.upload = mode
     c.head_request = method == "HEAD"
@@ -1791,7 +1820,7 @@ pub type ContentCoding: key + send = Gzip | Deflate | Zstd
 
 pub type CodingError: send = Unsupported | Flate(flate.FlateError) | Zstd(zstd.ZstdError)
 
-/// `Uncertain(e)` is a connection error after request bytes left and before any response
+/// `Uncertain(e)` means request bytes may have left before any response
 /// byte arrived: the server may have acted on the request (HTTP-18).
 pub type FetchError: send =
     Http(Error)
@@ -1815,6 +1844,18 @@ pub fn fetch(cl: Client, req: Fetch, deadline_ns: u64) -> Result[Response, Fetch
     http_fetch.fetch(cl, req, deadline_ns)
 }
 
+/// One hop, without redirects. After encoding, acquire must exclude withdrawal
+/// until the returned guard drops after the first write. Each retry acquires
+/// again. None refuses without writing or retrying (Http(Write(Denied))).
+pub fn fetch_guarded[G](
+    cl: Client,
+    req: Fetch,
+    deadline_ns: u64,
+    acquire: scoped[view] fn() -> Option[G] waits,
+) -> Result[Response, FetchError] waits {
+    http_fetch.fetch_guarded(cl, req, deadline_ns, acquire)
+}
+
 pub fn call(e: Endpoint, req: Call, deadline_ns: u64) -> Result[Response, FetchError] waits {
     http_fetch.call(e, req, deadline_ns)
 }
@@ -1834,6 +1875,19 @@ pub fn upload(
     http_fetch.upload(cl, method, url, headers, length, deadline_ns)
 }
 
+/// Applies the same issue guard as `fetch_guarded` to each upload head.
+pub fn upload_guarded[G](
+    cl: Client,
+    method: String,
+    url: String,
+    headers: List[Header],
+    length: Option[u64],
+    deadline_ns: u64,
+    acquire: scoped[view] fn() -> Option[G] waits,
+) -> Result[Upload, FetchError] waits {
+    http_fetch.upload_guarded(cl, method, url, headers, length, deadline_ns, acquire)
+}
+
 pub type Expected = http_fetch.Expected
 
 /// `upload` whose head carries `Expect: 100-continue` (HTTP-18). It returns
@@ -1850,6 +1904,19 @@ pub fn upload_continue(
     deadline_ns: u64,
 ) -> Result[Expected, FetchError] waits {
     http_fetch.upload_continue(cl, method, url, headers, length, deadline_ns)
+}
+
+/// Applies the same issue guard as `fetch_guarded` to each upload head.
+pub fn upload_continue_guarded[G](
+    cl: Client,
+    method: String,
+    url: String,
+    headers: List[Header],
+    length: Option[u64],
+    deadline_ns: u64,
+    acquire: scoped[view] fn() -> Option[G] waits,
+) -> Result[Expected, FetchError] waits {
+    http_fetch.upload_continue_guarded(cl, method, url, headers, length, deadline_ns, acquire)
 }
 
 pub fn upload_write(mut u: Upload, data: Bytes) -> Result[(), FetchError] waits {

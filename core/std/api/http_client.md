@@ -206,6 +206,7 @@ pub type CodingError: send = Unsupported | Flate(flate.FlateError) | Zstd(zstd.Z
 pub type FetchError: send = Http(Error) | Uncertain(Error) | Url(uri.Error) | Scheme | UserInfo | Resolve(NetError) | NoAddress | Location | TooManyRedirects | CrossOriginSecret | CrossOrigin | Coding(CodingError) | Busy | Gone
 pub opaque type Response: send
 pub fn fetch(cl: Client, req: Fetch, deadline_ns: u64) -> Result[Response, FetchError] waits
+pub fn fetch_guarded[G](cl: Client, req: Fetch, deadline_ns: u64, acquire: scoped[view] fn() -> Option[G] waits) -> Result[Response, FetchError] waits
 pub fn call(e: Endpoint, req: Call, deadline_ns: u64) -> Result[Response, FetchError] waits
 pub fn fetch_all(cl: Client, mut out: Bytes, req: Fetch, deadline_ns: u64) -> Result[ResponseHead, FetchError] waits
 pub fn get(cl: Client, mut out: Bytes, url: String, deadline_ns: u64) -> Result[u16, FetchError] waits
@@ -215,8 +216,10 @@ pub fn fetch_coding(r: Response) -> Option[ContentCoding]
 pub fn fetch_read(mut r: Response, mut into: Bytes) -> Result[u64, FetchError] waits
 pub opaque type Upload: send
 pub fn upload(cl: Client, method: String, url: String, headers: List[Header], length: Option[u64], deadline_ns: u64) -> Result[Upload, FetchError] waits
+pub fn upload_guarded[G](cl: Client, method: String, url: String, headers: List[Header], length: Option[u64], deadline_ns: u64, acquire: scoped[view] fn() -> Option[G] waits) -> Result[Upload, FetchError] waits
 pub type Expected: send = Proceed(Upload) | Answered(Response)
 pub fn upload_continue(cl: Client, method: String, url: String, headers: List[Header], length: Option[u64], deadline_ns: u64) -> Result[Expected, FetchError] waits
+pub fn upload_continue_guarded[G](cl: Client, method: String, url: String, headers: List[Header], length: Option[u64], deadline_ns: u64, acquire: scoped[view] fn() -> Option[G] waits) -> Result[Expected, FetchError] waits
 pub fn upload_write(mut u: Upload, data: Bytes) -> Result[(), FetchError] waits
 pub fn upload_finish(take u: Upload) -> Result[Response, FetchError] waits
 ```
@@ -355,12 +358,19 @@ fn put_asking(cl: std.http_client.Client, url: String, mut source: HostFile, siz
   idle ages. `trust` verifies every `https` hop. A `Protected` header or `Sealed` segment
   still passes the secret sink check ([secrets](../../../docs/spec/tls.md#tls-5-secrets)) on each hop's verified name. A `Client` carries the
   pool's authority, and an `Endpoint` narrows it to one origin.
+- **Withdrawal.** `fetch_guarded` sends one hop and returns redirects to the caller.
+  It calls `acquire` after encoding, immediately before the first write on each attempt.
+  Return `Some(guard)` only if the guard excludes withdrawal until it drops after that
+  write. A prior authorization lookup alone cannot do this. If authority is unavailable,
+  return `None`. This yields `Http(Write(Denied))` without writing or retrying.
+  `upload_guarded` and `upload_continue_guarded` apply the same rule to every head,
+  including a replacement after a 417.
 - **Failures.** Each `FetchError` names one cause. `Http(e)` is the connection's own error
   on any hop, including `TooLarge` for either body bound and `Deadline`, which also ends
-  a wait for a connection. `Uncertain(e)` is that error after request bytes left and
+  a wait for a connection. `Uncertain(e)` is that error when request bytes may have left and
   before any response byte: the server may have acted on the request, and only the caller
   can decide whether to send it again. A request on a reused connection that fails before
-  any response byte with `Write(_)`, `Receive(_)` or `MalformedHead` goes once more on a
+  any response byte with `Write(_)` (except `Write(Denied)`), `Receive(_)` or `MalformedHead` goes once more on a
   fresh connection when no request byte left, or when its method is GET, HEAD, OPTIONS or
   TRACE ([HTTP-18](../../../docs/spec/http.md#http-18-client-fetch-redirects-decoding-and-reuse)).
   An `Idempotency-Key` field does not make a request eligible. `NoAddress` means the name resolved to no address. `Location`

@@ -595,7 +595,7 @@ const BUILTIN_SEMANTICS: &[(&str, Definitions)] = &[
             ("accept_verified_raw", 1),
             ("connect_presenting_raw", 1),
             ("connect_raw", 1),
-            ("send_secret", 1),
+            ("send_secret_tracked", 1),
         ],
     ),
     ("unique", &[("new", 1)]),

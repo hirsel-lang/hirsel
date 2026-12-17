@@ -465,6 +465,7 @@ pub fn narrow(s: Secret, uses: String) -> Result[Secret, SecretError]
 pub fn share(s: Secret) -> Secret
 pub fn render(s: Secret) -> View[String] in s
 pub fn send_secret(mut w: WriteHalf, wire: Bytes, secrets: List[Secret], marks: List[u64], until: Until) -> Result[(), NetError] waits
+pub fn send_secret_tracked(mut w: WriteHalf, wire: Bytes, secrets: List[Secret], marks: List[u64], until: Until, mut spent: bool) -> Result[(), NetError] waits
 pub type SecretError: codec + cross = Invalid | Capacity(Capacity)
 pub fn ticket_key(r: Random) -> Result[Secret, KeyError]
 pub fn ticket_seal(key: Secret, psk: Secret, scope: Bytes, metadata: Bytes, mut out: Bytes) -> Result[u64, KeyError]
@@ -779,7 +780,11 @@ stream's checks again.
 Failure after a partial send is different from `send_pair`. On `TimedOut`, `Aborted` or
 a transport error after some bytes were committed, the half is **spent**: every later
 send on it gives `Reset`. The reason is that the caller cannot resume in the middle of
-bytes it cannot read. A failure before any byte was committed leaves the half usable.
+bytes it cannot read. A failure proven to have committed zero bytes does not spend the half.
+`send_secret_tracked` performs the same operation and sets `spent` if this call failed
+and may have committed bytes. In particular a served send that fails after issue
+may already have been forwarded. A pre-issue refusal clears the flag. Neither path
+exposes a secret length or a committed count.
 
 [HTTP-17](http.md#http-17-client-request-bodies) specifies the HTTP client's use of this sink.
 

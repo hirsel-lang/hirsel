@@ -1,6 +1,22 @@
 use super::*;
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
+    pub(super) fn net_read_case(
+        &mut self,
+        ty: TyId,
+        at: AddressId,
+        case: u32,
+        field: u32,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        let (child, addr) = self.net_case_field(ty, at, case, field, n)?;
+        match self.rep(child).ok()? {
+            Rep::Scalar(t) => Some(self.read_bits(addr, t, n)),
+            Rep::Place(_) => Some(self.pointer(addr, n)),
+            Rep::None => None,
+        }
+    }
+
     pub(super) fn net_case_field(
         &mut self,
         ty: TyId,

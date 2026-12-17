@@ -484,7 +484,7 @@ operations! {
     ("tls", "accept_raw", Lane::Runtime(Kernel::Net(HostOp::TlsAccept)), "B", "tls-accept-build-2679", false),
     ("tls", "accept_verified_raw", Lane::Runtime(Kernel::Net(HostOp::TlsAcceptVerified)), "B", "tls9-mtls-build-9086", false),
     ("tls", "verified_name", Lane::Runtime(Kernel::Env(HostOp::TlsVerifiedName)), "B", "tls9-mtls-build-9086", false),
-    ("tls", "send_secret", Lane::Runtime(Kernel::Net(HostOp::SendSecret)), "B", "tls-t4-1447", false),
+    ("tls", "send_secret_tracked", Lane::Runtime(Kernel::Net(HostOp::SendSecret)), "B", "tls-t4-1447", false),
     ("secret", "seal", Lane::Runtime(Kernel::SecretSeal), "A", "tls-t4-1447", false),
     ("secret", "narrow", Lane::Runtime(Kernel::Net(HostOp::SecretNarrow)), "B", "tls-t4-1447", false),
     ("secret", "hmac_sha1", Lane::Runtime(Kernel::Net(HostOp::SecretHmacSha1)), "B", "stun-message-layer-2384", false),

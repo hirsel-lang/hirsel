@@ -897,12 +897,19 @@ pub(crate) unsafe fn send_sink(context: *mut Context, mut request: Request) -> O
         let send = &*request.path.cast::<crate::secret::SendRequest>();
         // A server reports no committed count: any failure after issue may
         // follow a partial forward. A queued call has taken its narrowed Secret.
-        if (outcome.status != 0 || outcome.error != IoError::OK)
-            && (served && send.narrowed.is_none() || outcome.written != 0 || send.committed != 0)
-        {
+        let spent = (outcome.status != 0 || outcome.error != IoError::OK)
+            && (served && send.narrowed.is_none() || outcome.written != 0 || send.committed != 0);
+        if spent {
             spend_write(files, key);
         }
-        outcome
+        if request.operation == SEND_SECRET {
+            Outcome {
+                written: u64::from(spent),
+                ..outcome
+            }
+        } else {
+            outcome
+        }
     }
 }
 

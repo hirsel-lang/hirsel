@@ -608,9 +608,12 @@ impl Machine<'_> {
             self.check_cancel(t)?;
             let deadline = self.until(a, 4);
             let mut secret = Some(narrowed);
-            let row = self.port_call_with(t, c, w, fields, None, live, &mut secret, deadline);
+            let mut row = self.port_call_with(t, c, w, fields, None, live, &mut secret, deadline);
             if secret.is_none() && !matches!(&row, Ok(row) if row[1] == 0) {
                 self.host.world.tls_writes.get_mut(&(key & !3)).unwrap().1 = true;
+                if let Ok(words) = &mut row {
+                    words[3] = 1;
+                }
             }
             return row;
         }

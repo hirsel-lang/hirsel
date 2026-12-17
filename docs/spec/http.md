@@ -870,11 +870,18 @@ fragment. Its sendable `Endpoint` is confined to that origin. `call` requires a 
 beginning with slash (`Url(Invalid(0))` otherwise). Follow redirects within the origin. A
 redirect out of it gives `CrossOrigin` before any byte goes to the other origin.
 
+`fetch_guarded` returns redirects without following them. It and the guarded upload
+operations call the caller's acquisition function once per attempt, after checkout and
+encoding and immediately before the first write. This includes fresh retries and the
+second head after a 417. A returned guard must exclude withdrawal through that write.
+The client releases it before waiting for a response. Returning `None` parks the unused
+connection and yields `Http(Write(Denied))` with zero request bytes on that attempt.
+
 Retry a reused connection on a fresh connection **once**, only before any response byte and
-only for `Write(_)`, `Receive(_)` or a head cut short by peer close (`MalformedHead`).
+only for `Write(_)` other than `Write(Denied)`, `Receive(_)` or a head cut short by peer close (`MalformedHead`).
 Either the request has not started, or its method must be safe under RFC 9110 §9.2.1. An
 `Idempotency-Key` field does not make a request eligible. A new connection gets no retry.
-A connection error after any request byte left and before any response byte, when not
+A connection error when a request byte may have left and before any response byte, when not
 retried, is `Uncertain(e)`: the server may have acted on the request. Every other connection
 error is `Http(e)`.
 

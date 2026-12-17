@@ -866,8 +866,6 @@ fn park(take lease: Lease) {
     }
 }
 
-// The outcome of a failed exchange: once request bytes left and no response byte
-// arrived, the server may have acted on the request.
 fn outcome_of(
     take e: http_client.Error,
     conn: http_client.Connection,
@@ -881,6 +879,7 @@ fn outcome_of(
 
 fn transport(e: http_client.Error) -> bool noalloc {
     match e {
+        Write(Denied) => false,
         Write(_) => true,
         Receive(_) => true,
         MalformedHead => true,
@@ -908,15 +907,16 @@ fn retryable(
     }
 }
 
-fn exchange(
+fn exchange[G](
     mut conn: http_client.Connection,
     u: HopUrl,
     method: String,
     headers: List[http_client.Header],
     segments: List[http_client.Segment],
     deadline: u64,
+    acquire: scoped[view] fn() -> Option[G] waits,
 ) -> Result[(), http_client.Error] waits {
-    http_client.start_fetch(
+    http_client.start_fetch_guarded(
         mut conn,
         u.site.authority,
         method,
@@ -924,13 +924,14 @@ fn exchange(
         headers,
         segments,
         deadline,
+        acquire,
     )?
     // The final head determines whether the caller's bound applies to wire
     // bytes, decoded bytes, or a discarded redirect body.
     http_client.finish_request(mut conn, 0xffffffffffffffff)
 }
 
-fn hop(
+fn hop[G](
     cl: Client,
     u: HopUrl,
     take kept: Option[Lease],
@@ -938,12 +939,13 @@ fn hop(
     headers: List[http_client.Header],
     segments: List[http_client.Segment],
     deadline: u64,
+    acquire: scoped[view] fn() -> Option[G] waits,
 ) -> Result[Lease, http_client.FetchError] waits {
     let mut lease = match take kept {
         Some(take held) => take held,
         None => checkout(cl, u.site, false, deadline)?,
     }
-    match exchange(mut lease.conn, u, method, headers, segments, deadline) {
+    match exchange(mut lease.conn, u, method, headers, segments, deadline, acquire) {
         Ok(()) => {
             lease.reused = true
             return Ok(take lease)
@@ -951,6 +953,7 @@ fn hop(
         Error(take e) => {
             let f = outcome_of(take e, lease.conn)
             if !lease.reused || !retryable(f, lease.conn, method) {
+                park(take lease)
                 return Error(take f)
             }
         },
@@ -959,8 +962,12 @@ fn hop(
         let stale = take lease
     }
     let mut fresh = checkout(cl, u.site, true, deadline)?
-    if let Error(take e) = exchange(mut fresh.conn, u, method, headers, segments, deadline) {
-        return Error(outcome_of(take e, fresh.conn))
+    if let Error(
+        take e,
+    ) = exchange(mut fresh.conn, u, method, headers, segments, deadline, acquire) {
+        let f = outcome_of(take e, fresh.conn)
+        park(take fresh)
+        return Error(take f)
     }
     fresh.reused = true
     Ok(take fresh)
@@ -1189,7 +1196,16 @@ fn run(
         } else {
             view request_body
         }
-        let mut lease = hop(cl, current, take kept, method, headers, segments, deadline_ns)?
+        let mut lease = hop(
+            cl,
+            current,
+            take kept,
+            method,
+            headers,
+            segments,
+            deadline_ns,
+            http_client.unguarded,
+        )?
         kept = None
         let code = http_client.status(http_client.head(lease.conn))
         if let Follow(max) = cl.limits.redirects {
@@ -1243,6 +1259,19 @@ pub fn fetch(
     run(cl, take first, req.method, req.headers, req.body, false, deadline_ns)
 }
 
+pkg fn fetch_guarded[G](
+    cl: Client,
+    req: http_client.Fetch,
+    deadline_ns: u64,
+    acquire: scoped[view] fn() -> Option[G] waits,
+) -> Result[Response, http_client.FetchError] waits {
+    let first = parse_url(string.from(req.url))?
+    let offer = automatic(cl, req.method, req.headers, false)
+    let headers = hop_headers(req.headers, false, false, offer)
+    let lease = hop(cl, first, None, req.method, headers, req.body, deadline_ns, acquire)?
+    response(cl, take lease, take first, offer, deadline_ns)
+}
+
 /// A request on a pooled connection whose head is sent and whose body the caller
 /// streams (HTTP-18). Dropping it closes the connection and frees its slot.
 pub opaque type Upload: send {
@@ -1284,40 +1313,30 @@ fn upload_request(
     )
 }
 
-fn write_head(
-    mut conn: http_client.Connection,
-    req: http_client.Request,
-    expect: bool,
-    deadline: u64,
-) -> Result[(), http_client.Error] waits {
-    if expect {
-        http_client.start_continue(mut conn, req, deadline)
-    } else {
-        http_client.start(mut conn, req, deadline)
-    }
-}
-
-// Sends an upload's head on a lease, under the retry rule, before any body byte.
-fn upload_head(
+fn upload_head[G](
     cl: Client,
     site: Arc[Site],
     req: http_client.Request,
     expect: bool,
     fresh: bool,
     deadline: u64,
+    acquire: scoped[view] fn() -> Option[G] waits,
 ) -> Result[Lease, http_client.FetchError] waits {
-    let mut lease = checkout(cl, site, fresh, deadline)?
-    if let Error(take e) = write_head(mut lease.conn, req, expect, deadline) {
-        let f = outcome_of(take e, lease.conn)
-        if !lease.reused || !retryable(f, lease.conn, req.method) {
-            return Error(take f)
-        }
-        lease = checkout(cl, site, true, deadline)?
-        if let Error(take again) = write_head(mut lease.conn, req, expect, deadline) {
-            return Error(outcome_of(take again, lease.conn))
+    let mut force_dial = fresh
+    loop {
+        let mut lease = checkout(cl, site, force_dial, deadline)?
+        match http_client.start_guarded(mut lease.conn, req, expect, deadline, acquire) {
+            Ok(()) => return Ok(take lease),
+            Error(take e) => {
+                let f = outcome_of(take e, lease.conn)
+                if force_dial || !lease.reused || !retryable(f, lease.conn, req.method) {
+                    park(take lease)
+                    return Error(take f)
+                }
+                force_dial = true
+            },
         }
     }
-    Ok(take lease)
 }
 
 fn streaming(
@@ -1346,10 +1365,22 @@ pub fn upload(
     length: Option[u64],
     deadline_ns: u64,
 ) -> Result[Upload, http_client.FetchError] waits {
+    upload_guarded(cl, method, url, headers, length, deadline_ns, http_client.unguarded)
+}
+
+pkg fn upload_guarded[G](
+    cl: Client,
+    method: String,
+    url: String,
+    headers: List[http_client.Header],
+    length: Option[u64],
+    deadline_ns: u64,
+    acquire: scoped[view] fn() -> Option[G] waits,
+) -> Result[Upload, http_client.FetchError] waits {
     let first = parse_url(string.from(url))?
     let offer = automatic(cl, method, headers, false)
     let req = upload_request(method, first, headers, length, offer)
-    let lease = upload_head(cl, first.site, req, false, false, deadline_ns)?
+    let lease = upload_head(cl, first.site, req, false, false, deadline_ns, acquire)?
     Ok(streaming(cl, take first, take lease, offer, deadline_ns))
 }
 
@@ -1367,11 +1398,23 @@ pub fn upload_continue(
     length: Option[u64],
     deadline_ns: u64,
 ) -> Result[Expected, http_client.FetchError] waits {
+    upload_continue_guarded(cl, method, url, headers, length, deadline_ns, http_client.unguarded)
+}
+
+pkg fn upload_continue_guarded[G](
+    cl: Client,
+    method: String,
+    url: String,
+    headers: List[http_client.Header],
+    length: Option[u64],
+    deadline_ns: u64,
+    acquire: scoped[view] fn() -> Option[G] waits,
+) -> Result[Expected, http_client.FetchError] waits {
     let first = parse_url(string.from(url))?
     let offer = automatic(cl, method, headers, false)
     let req = upload_request(method, first, headers, length, offer)
     let expect = length != Some(0)
-    let mut lease = upload_head(cl, first.site, req, expect, false, deadline_ns)?
+    let mut lease = upload_head(cl, first.site, req, expect, false, deadline_ns, acquire)?
     if expect {
         match http_client.await_continue(mut lease.conn, cl.limits.continue_ns) {
             Ok(Continued) => {},
@@ -1383,7 +1426,7 @@ pub fn upload_continue(
                 {
                     let refused = take lease
                 }
-                lease = upload_head(cl, first.site, req, false, true, deadline_ns)?
+                lease = upload_head(cl, first.site, req, false, true, deadline_ns, acquire)?
             },
             Error(take e) => return Error(outcome_of(take e, lease.conn)),
         }

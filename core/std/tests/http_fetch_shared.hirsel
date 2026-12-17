@@ -301,3 +301,376 @@ fn pooled_post_black_hole_is_uncertain(tasks: Tasks) -> Result[(), ()] waits {
     black_hole_post(tasks, true)
     Ok(())
 }
+
+type IssueCase: key + send =
+    WrongName
+    | LostReply
+    | SinkDenied
+    | Stale
+    | Expectation
+    | Withdraw
+    | Expire
+    | Cancel
+    | Interrupted
+    | Late
+
+type IssueTrace: send {
+    connections: u64,
+    warm: u64,
+    attempts: u64,
+    bytes_seen: u64,
+    sibling: u64
+}
+
+fn issue_peer(
+    take job: (Served[NetOp], IssueCase, Receiver[()], Sender[()], Receiver[()]),
+) -> IssueTrace waits {
+    let (take port, mode, take released, take pending, take ended) = take job
+    let mut s = take port
+    let mut trace = IssueTrace(connections: 0, warm: 0, attempts: 0, bytes_seen: 0, sibling: 0)
+    let mut answering = false
+    while let Some(take call) = provide.next(mut s) {
+        let mut c = take call
+        let mut withdrawn = false
+        let answer: NetReply = match provide.net_op(c) {
+            Connect(..) => {
+                trace.connections += 1
+                Socket(trace.connections, net.localhost(443))
+            },
+            Ready(..) => Failed(TimedOut),
+            Handshake(..) => Secured(Handshake(protocol: None, peer: (0, 0, 0, 0))),
+            Recv(..) => {
+                let effect = answering
+                answering = false
+                if effect {
+                    assert(channel.depth(released) == 1)
+                }
+                if effect && mode == LostReply {
+                    Failed(Reset)
+                } else {
+                    let response = if effect && mode == Expectation {
+                        b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                    }
+                    Count(provide.fill(mut s, mut c, response))
+                }
+            },
+            Released(..) => Done,
+            op => {
+                let (socket, size, protected) = match op {
+                    Send(socket: id, prefix: p, tail: t) => (id, p + t, false),
+                    SendSecret(socket: id, wire, secrets, ..) => {
+                        assert(secrets > 0)
+                        (id, wire, true)
+                    },
+                    _ => fail("unexpected TLS operation"),
+                }
+                let mut wire: Bytes = list.with_capacity(1024)
+                provide.payload(c, 1, mut wire)
+                assert(list.len(wire) == size)
+                if std.list.starts_with(wire, b"GET /warm ") {
+                    trace.warm = socket
+                    Count(size)
+                } else if std.list.starts_with(wire, b"POST /sibling ") {
+                    assert(socket == trace.warm)
+                    trace.sibling += 1
+                    Count(size)
+                } else {
+                    assert(std.list.starts_with(wire, b"POST /effect "))
+                    assert(channel.depth(released) == 0)
+                    trace.attempts += 1
+                    if trace.attempts == 1 {
+                        assert(socket == trace.warm)
+                    }
+                    if mode == Stale && socket == trace.warm {
+                        Count(0)
+                    } else {
+                        trace.bytes_seen += size
+                        answering = true
+                        if mode == SinkDenied {
+                            Failed(Denied)
+                        } else if mode == Late || mode == Interrupted {
+                            result.unwrap(channel.send(pending, ()))
+                            result.unwrap(channel.receive(ended))
+                            withdrawn = true
+                            Failed(Refused)
+                        } else if protected {
+                            Done
+                        } else {
+                            Count(size)
+                        }
+                    }
+                }
+            },
+        }
+        match provide.reply(mut s, take c, provide.net_reply(answer)) {
+            Error(Withdrawn()) => assert(withdrawn),
+            Ok(()) => assert(!withdrawn),
+        }
+    }
+    take trace
+}
+
+fn issue_request(protected: bool, wrong: bool, upload: bool) -> std.http_client.Fetch {
+    let mut req = std.http_client.Fetch(
+        method: "POST",
+        url: "https://127.0.0.1/effect",
+        headers: list.new(),
+        body: list.new(),
+    )
+    if protected {
+        let uses = if wrong {
+            "tls_send(other.test)"
+        } else {
+            "tls_send(127.0.0.1)"
+        }
+        let token = result.unwrap(secret.seal(string.into_bytes("pencil"), uses))
+        list.push(
+            mut req.headers,
+            std.http_client.Header(name: "X-Test", value: Protected(b"id=", secret.share(token))),
+        )
+        if !upload {
+            list.push(mut req.body, Sealed(take token, Raw))
+        }
+    }
+    take req
+}
+
+resource type WritePermit: send {
+    released: Sender[()]
+} drop(g) noalloc {
+    // try_send-drop-ok: one issued attempt per control
+    let _ = channel.try_send(g.released, ())
+}
+
+type Attempt: send {
+    client: std.http_client.Client,
+    mode: IssueCase,
+    protected: bool,
+    upload: bool,
+    entered: Sender[()],
+    resume: Receiver[bool],
+    released: Sender[()]
+}
+
+fn issue_attempt(take job: Attempt) waits {
+    let mode = job.mode
+    let req = issue_request(job.protected, mode == WrongName, job.upload)
+    let acquire: scoped[view] fn() -> Option[
+        WritePermit,
+    ] waits = scoped fn() -> Option[WritePermit] waits {
+        result.unwrap(channel.send(job.entered, ()))
+        if let Ok(true) = channel.receive(job.resume) {
+            return Some(result.unwrap(WritePermit(released: channel.sender(job.released))))
+        }
+        None
+    }
+    if mode == Expectation {
+        match std.http_client.upload_continue_guarded(
+            job.client,
+            req.method,
+            req.url,
+            req.headers,
+            Some(1),
+            1000,
+            acquire,
+        ) {
+            Error(Http(Write(Denied))) => return,
+            _ => fail("second head bypassed withdrawal"),
+        }
+    }
+    let sent = if job.upload {
+        match std.http_client.upload_guarded(
+            job.client,
+            req.method,
+            req.url,
+            req.headers,
+            Some(0),
+            1000,
+            acquire,
+        ) {
+            Ok(take u) => std.http_client.upload_finish(take u),
+            Error(take e) => Error(take e),
+        }
+    } else {
+        std.http_client.fetch_guarded(job.client, req, 1000, acquire)
+    }
+    match sent {
+        Error(
+            Http(Write(Denied)),
+        ) => assert(mode == WrongName || mode == Withdraw || mode == Stale),
+        Error(Uncertain(Write(Denied))) => assert(mode == SinkDenied),
+        Error(Uncertain(Receive(Reset))) => assert(mode == LostReply),
+        Error(Http(Deadline)) => assert(mode == Expire || mode == Late && !job.protected),
+        Error(Http(Cancelled)) => assert(mode == Interrupted && !job.protected),
+        Error(Uncertain(Deadline)) => assert(mode == Late && job.protected),
+        Error(Uncertain(Cancelled)) => assert(mode == Interrupted && job.protected),
+        _ => fail("unexpected POST outcome"),
+    }
+}
+
+fn pooled_issue(tasks: Tasks, mode: IssueCase, protected: bool, upload: bool) waits {
+    let (c, take hand) = provide.clock(0, 0)
+    let mut h = take hand
+    let (n, take port) = provide.net(bytes 65536)
+    let (released, drops): (Sender[()], Receiver[()]) = channel.new(2)
+    let (pending, issued): (Sender[()], Receiver[()]) = channel.new(1)
+    let (settled, ended): (Sender[()], Receiver[()]) = channel.new(1)
+    let peer = task.spawn(
+        tasks,
+        bytes 65536,
+        (take port, mode, take drops, take pending, take ended),
+        issue_peer,
+    )
+    let mut cfg = std.http_client.limits(64)
+    cfg.conns_max = 1
+    let pool = result.unwrap(std.http_client.pool(n, c, tasks, System, cfg))
+    let cl = std.http_client.handle(pool)
+    let mut body: Bytes = list.with_capacity(16)
+    assert(result.unwrap(std.http_client.get(cl, mut body, "https://127.0.0.1/warm", 1000)) == 200)
+    let (entered, waiting): (Sender[()], Receiver[()]) = channel.new(2)
+    let (decision, resume): (Sender[bool], Receiver[bool]) = channel.new(1)
+    let job = Attempt(
+        client: std.http_client.share(cl),
+        mode,
+        protected,
+        upload,
+        entered: take entered,
+        resume: take resume,
+        released: take released,
+    )
+    let mut worker = task.spawn(tasks, bytes 262144, take job, issue_attempt)
+    result.unwrap(channel.receive(waiting))
+    let retry = mode == Stale || mode == Expectation
+    if mode == Cancel {
+        task.cancel(mut worker)
+    } else {
+        if mode == Expire {
+            clock.advance_to(mut h, 1000)
+        }
+        result.unwrap(channel.send(decision, mode != Withdraw))
+        if mode == Late || mode == Interrupted {
+            result.unwrap(channel.receive(issued))
+            if mode == Late {
+                clock.advance_to(mut h, 1000)
+            } else {
+                task.cancel(mut worker)
+            }
+        }
+        if retry {
+            result.unwrap(channel.receive(waiting))
+            result.unwrap(channel.send(decision, false))
+        }
+    }
+    let _ = take decision
+    match task.join(take worker) {
+        Error(Cancelled(_)) => assert(mode == Cancel),
+        Ok(()) => assert(mode != Cancel),
+        _ => fail("issue task failed"),
+    }
+    if mode == Late || mode == Interrupted {
+        result.unwrap(channel.send(settled, ()))
+    }
+    assert(channel.depth(waiting) == 0)
+    if mode == Withdraw {
+        let sibling = std.http_client.Fetch(
+            method: "POST",
+            url: "https://127.0.0.1/sibling",
+            headers: list.new(),
+            body: list.new(),
+        )
+        let allowed: scoped[view] fn() -> Option[()] waits = scoped fn() -> Option[()] waits {
+            Some(())
+        }
+        let r = result.unwrap(std.http_client.fetch_guarded(cl, sibling, 1000, allowed))
+        assert(std.http_client.status(std.http_client.fetch_head(r)) == 200)
+    }
+    let _ = take cl
+    let _ = take pool
+    if mode == Withdraw {
+        let reopened = result.unwrap(std.http_client.pool(n, c, tasks, System, cfg))
+        let req = issue_request(protected, false, false)
+        let offline: scoped[view] fn() -> Option[()] waits = scoped fn() -> Option[()] waits {
+            None
+        }
+        match std.http_client.fetch_guarded(std.http_client.handle(reopened), req, 1000, offline) {
+            Error(Http(Write(Denied))) => (),
+            _ => fail("withdrawal lost on reopen"),
+        }
+    }
+    let seen = result.unwrap(task.join(take peer))
+    assert(seen.warm == 1)
+    assert(
+        seen.connections
+            == (
+                if retry || mode == Withdraw {
+                    2u64
+                } else {
+                    1u64
+                }
+            ),
+    )
+    assert(
+        seen.sibling
+            == (
+                if mode == Withdraw {
+                    1u64
+                } else {
+                    0u64
+                }
+            ),
+    )
+    if mode == WrongName || mode == Cancel || mode == Expire || mode == Withdraw {
+        assert(seen.attempts == 0 && seen.bytes_seen == 0)
+    } else {
+        assert(seen.attempts == 1)
+        assert((seen.bytes_seen == 0) == (mode == Stale))
+    }
+}
+
+@test
+fn pooled_tls_refusal_before_issue(tasks: Tasks) -> Result[(), ()] waits {
+    pooled_issue(tasks, WrongName, true, false)
+    pooled_issue(tasks, WrongName, true, true)
+    Ok(())
+}
+
+@test
+fn pooled_tls_ambiguous_issue(tasks: Tasks) -> Result[(), ()] waits {
+    for upload in [false, true] {
+        pooled_issue(tasks, SinkDenied, true, upload)
+        pooled_issue(tasks, LostReply, false, upload)
+        pooled_issue(tasks, LostReply, true, upload)
+    }
+    Ok(())
+}
+
+@test
+fn pooled_tls_withdrawal(tasks: Tasks) -> Result[(), ()] waits {
+    for protected in [false, true] {
+        pooled_issue(tasks, Withdraw, protected, false)
+        pooled_issue(tasks, Withdraw, protected, true)
+    }
+    Ok(())
+}
+
+@test
+fn pooled_tls_retry_rechecks_issue(tasks: Tasks) -> Result[(), ()] waits {
+    pooled_issue(tasks, Stale, false, false)
+    pooled_issue(tasks, Stale, false, true)
+    pooled_issue(tasks, Expectation, false, true)
+    pooled_issue(tasks, Expectation, true, true)
+    Ok(())
+}
+
+@test
+fn pooled_tls_cancel_deadline(tasks: Tasks) -> Result[(), ()] waits {
+    for mode in [Expire, Cancel, Interrupted, Late] {
+        for protected in [false, true] {
+            pooled_issue(tasks, mode, protected, false)
+            pooled_issue(tasks, mode, protected, true)
+        }
+    }
+    Ok(())
+}

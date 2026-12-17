@@ -1379,22 +1379,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let field = self.runtime_field(at, &[Step::Field(i as u32)], child, n)?;
         Some((child, field))
     }
-    fn net_read_case(
-        &mut self,
-        ty: TyId,
-        at: AddressId,
-        case: u32,
-        field: u32,
-        n: NodeId,
-    ) -> Option<ValueId> {
-        let (child, addr) = self.net_case_field(ty, at, case, field, n)?;
-        match self.rep(child).ok()? {
-            Rep::Scalar(t) => Some(self.read_bits(addr, t, n)),
-            Rep::Place(_) => Some(self.pointer(addr, n)),
-            Rep::None => None,
-        }
-    }
-
     fn runtime_narrow(
         &mut self,
         net: ValueId,
@@ -2137,6 +2121,16 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             self.runtime_outputs::<8>(RtOp::Host(op), &args, n)?
         };
         let (value, error, code, written) = (values[0], values[1], values[2], values[3]);
+        if op == HostOp::SendSecret {
+            let address = self.address(
+                AddressBase::Value(vals[5]?),
+                &[],
+                PlaceTy::Value(Ty::Scalar(Scalar::Bool)),
+                n,
+            );
+            let value = self.runtime_nonzero(u, written, n)?;
+            self.inst(Inst::Store { address, value }, n);
+        }
         if op == HostOp::NetPermitsConnect {
             return self.runtime_nonzero(u, value, n);
         }
