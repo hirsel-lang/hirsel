@@ -100,6 +100,7 @@ BOUNDS = {
     "catchup": {
         "Vals": '{"a", "b", "c"}', "MaxWrites": "4", "MaxDemote": "2", "MaxCrash": "1",
     },
+    "sequence": {},
     "janitor": {"MaxBatch": "5"},
 }
 
@@ -149,6 +150,7 @@ INVARIANTS = {
     "StoreDirectPack": ["DirectReadable", "FollowerReadable"],
     "StoreCatchUp": ["NoFalseCorrupt", "InstallExact", "BackfillNoneEmpty", "HolderNoCorrupt",
                      "RecoveredPrefix", "SupersedePremise"],
+    "StoreSequence": ["CutSafe"],
     "StoreJanitor": ["HeadBatchesKept"],
     "StoreStreamPark": ["AckedDurable", "ClaimVisible", "HoldStands", "ParkedIdle", "NoStray"],
     "StoreInPlace": ["SnapshotStable", "StampFunctional", "CutComplete", "CutSnapshotStable",
@@ -176,6 +178,7 @@ BASELINES = [
     ("retention-inplace", "StoreRetention", "v2164", "retention_inplace", False),
     ("retention-inplace-tend", "StoreRetention", "tend", "retention_inplace_tend", False),
     ("catchup-v2161", "StoreCatchUp", "v2161", "catchup", False),
+    ("sequence", "StoreSequence", None, "sequence", False),
     ("janitor", "StoreJanitor", None, "janitor", False),
     ("stream", "StoreStreamPark", "lease_head", "stream", False),
     ("stream-park", "StoreStreamPark", "lease_head", "park", False),
@@ -210,14 +213,16 @@ HOLES = [
 
 # (witness invariant, bounds): each must be violated under the current rules, with
 # Track on, so every behaviour the v2.164 fold adds is reachable (not vacuous).
-COVER_MODULE = {"direct_replay": "StoreDirectReplay", "direct": "StoreDirectPack",
+COVER_MODULE = {"sequence": "StoreSequence",
+                "direct_replay": "StoreDirectReplay", "direct": "StoreDirectPack",
                 "follower_capture": "StoreFollowerCapture", "bucket_follower": "StoreBucketFollower",
                 "bucket_cycle": "StoreBucketResidency", "park": "StoreStreamPark", "horizon": "StoreHorizon",
                 "horizon_shorten": "StoreHorizon", "horizon_retire": "StoreHorizon"}
-UNRULED = ("direct_replay", "direct", "follower_capture", "bucket_follower", "horizon", "horizon_shorten", "horizon_retire")
+UNRULED = ("sequence", "direct_replay", "direct", "follower_capture", "bucket_follower", "horizon", "horizon_shorten", "horizon_retire")
 # The rules a witness runs under; v2164 for the rest.
 COVER_RULES = {"tend": "tend", "retention_inplace_tend": "tend", "park": "lease_head"}
 COVERS = [
+    ("NoSequenceRecovery", "sequence"),
     ("NoRetainedRead", "bucket_follower"), ("NoPresentReclaim", "bucket_follower"),
     ("NoLostReplyRace", "bucket_follower"), ("NoLateCAS", "bucket_follower"),
     ("NoResidencyCycle", "bucket_cycle"),
