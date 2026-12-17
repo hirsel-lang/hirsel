@@ -2,7 +2,9 @@
 import hashlib
 import json
 from pathlib import Path
-from subprocess import CompletedProcess
+import socket
+from subprocess import CompletedProcess, PIPE, Popen
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -116,6 +118,95 @@ class HolderTest(unittest.TestCase):
             self.assertEqual(result[name]['status'], 'OPEN')
             self.assertEqual(result[name]['sources'], [observers.SR])
 
+    def test_receipt_requires_wake_and_unchanged_reader(self):
+        reader = self.holder_store['state'] / 'fleet-receipt'
+        reader.write_bytes(b'reader')
+        key = ('1' * 16, '2' * 16, '3' * 32, '4' * 64)
+        self._receipt_inputs = reader, hashlib.sha256(b'reader').hexdigest(), self.digest, key
+        self._runtime_launch = (self.holder_store['kit'], ['client', 'primary', 'withdraw.test'], {})
+        self.observe('launch')
+        self.observe('collect')
+        self.assertEqual(self.records[-1]['kind'], 'open')
+        self._holder_identity = ('5' * 64, 'a' * 32)
+        store = self.exec
+
+        def execute(host, argv, timeout):
+            if argv[0] != reader:
+                return store(host, argv, timeout)
+            self.assertEqual((host, argv, timeout), ('hub-a', [reader, *key, 'withdraw.test', '5' * 64], 15))
+            return CompletedProcess(argv, code, output)
+
+        self.exec = execute
+        for code, output in [(1, 'absent\n'), (0, ''), (0, 'A' * 64 + '\n'), (0, '0' * 64 + '\nextra')]:
+            with self.assertRaisesRegex(RuntimeError, 'receipt'):
+                self.observe('collect')
+        reader.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'reader changed'):
+            self.observe('collect')
+        reader.unlink()
+        self.observe('collect')
+        self.assertEqual(self.records[-1]['kind'], 'open')
+
+    def check_native_receipt(self):
+        """Run test_holder.py --receipt-reader BUILD/fleet-receipt against a local Catalog peer."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'tools/tests/fixtures/fleet-receipt'))
+        import test_receipt as wire
+
+        hub = self.holder_store['state']
+        (hub / 'state').mkdir()
+        server = self.enterContext(socket.socket(socket.AF_UNIX))
+        server.bind(str(hub / 'state/operator.sock'))
+        server.listen()
+        server.settimeout(10)
+        pin = dict(catalog='00000000000000040000000000000005', request=wire.REQUEST.hex(),
+                   digest=wire.DIGEST.hex())
+        client = READER.with_name('fleet-client')
+        self._runtime_launch = (self.holder_store['kit'], [client, 'primary', wire.HOST.decode()], {})
+        self._holder_identity = (wire.RELEASE.hex(), 'a' * 32)
+        inventory = json.loads(READER.with_suffix('.json').read_bytes())['kit']
+        self._receipt_inputs = observers._receipt_inputs(dict(origin_receipt=pin), client, inventory)
+        self.enterContext(patch.object(holder, 'kit_identity', return_value=inventory))
+        inner = wire.u32(99) + wire.field(wire.REQUEST) + wire.DIGEST
+        ask = wire.field(wire.u32(11) + wire.CATALOG + wire.field(inner))
+        store = self.exec
+
+        def execute(host, argv, timeout):
+            if argv[0] != READER:
+                return store(host, argv, timeout)
+            self.assertEqual(host, 'hub-a')
+            with Popen(argv, cwd=hub, stdout=PIPE, text=True) as proc:
+                conn, _ = server.accept()
+                with conn, conn.makefile('rb') as stream:
+                    conn.settimeout(10)
+                    self.assertEqual(stream.read(len(ask)), ask)
+                    conn.sendall(wire.field(reply))
+                out, _ = proc.communicate(timeout=timeout)
+                return CompletedProcess(argv, proc.returncode, out)
+
+        self.exec = execute
+        self.observe('launch')
+        raw = wire.row()
+        oracle = hashlib.sha256(raw).hexdigest()
+        for reply, expected in [(wire.ANSWER + raw, 'PASS'), (wire.u32(71) + wire.u32(0), 'OPEN'),
+                                (wire.ANSWER + wire.row(place=2), 'FAIL')]:
+            with self.subTest(expected=expected):
+                self.records.clear()
+                self.record('collect', observers.COMPILER, observation='receipt_identity', kind='identity',
+                            detail=dict(kit=inventory, receipt=oracle))
+                self.observe('collect')
+                self.assertEqual(two_hub.evaluate(self.records)['receipt_identity']['status'], expected)
+                evidence = self.records[-1]
+                self.assertEqual(evidence['source'], observers.SR)
+                if expected == 'OPEN':
+                    self.assertEqual(evidence['kind'], 'open')
+                else:
+                    digest = hashlib.sha256(reply[len(wire.ANSWER):]).hexdigest()
+                    self.assertEqual(evidence['detail'], dict(kit=inventory, receipt=digest))
+        refusal = wire.u32(4) + wire.u32(1) + wire.field(b'denied')
+        for reply in [wire.ANSWER + raw[:-1], wire.ANSWER + wire.row(role=0), refusal]:
+            with self.assertRaisesRegex(RuntimeError, 'lookup failed'):
+                self.observe('collect')
+
     def test_failure_overrides_open(self):
         self.withdrawal()
         self.rows.append(dict(key='2', value=self.rows[0]['value']))
@@ -198,4 +289,7 @@ class HolderTest(unittest.TestCase):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--receipt-reader']:
+        READER = Path(sys.argv[2]).resolve()
+        sys.argv[1:3] = ['HolderTest.check_native_receipt']
     unittest.main(verbosity=2)

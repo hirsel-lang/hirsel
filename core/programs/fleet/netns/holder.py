@@ -157,6 +157,38 @@ def decision(answer, phase, withdrawn, restarted):
                 grant=answer['grant'], host=HOST, detail=detail)
 
 
+def receipt_identity(ctx, pins):
+    """Share the reviewed launch key only. Read the historical row again on hub-a."""
+    kit = ctx._holder_kit
+    if kit_identity(Path(ctx.holder_store['kit'])) != kit:
+        raise ValueError('holder kit changed')
+    inputs = getattr(ctx, '_receipt_inputs', None)
+    wake = getattr(ctx, '_holder_identity', None)
+    if inputs is None or wake is None:
+        return opened('receipt_identity', 'missing receipt inputs or holder wake', kit=kit)
+    reader, digest, inventory, key = inputs
+    release, store = wake
+    if (inventory != kit or ctx.holder_store['group'] != 'group:holder@1'
+            or any(pin['store'] != store for pin in pins)):
+        raise ValueError('receipt does not match the woken holder')
+    if not reader.is_file():
+        return opened('receipt_identity', 'missing receipt reader', kit=kit)
+    with reader.open('rb') as binary:
+        if hashlib.file_digest(binary, 'sha256').hexdigest() != digest:
+            raise ValueError('holder receipt reader changed')
+    _, client, _ = ctx._runtime_launch
+    primary = client[2]
+    result = ctx.exec(HOST, [reader, *key, primary, release], 15)
+    if result.returncode:
+        raise RuntimeError(f'holder Catalog receipt lookup failed (exit {result.returncode})')
+    if result.stdout == 'absent\n':
+        return opened('receipt_identity', 'Catalog has no matching receipt', kit=kit)
+    if not re.fullmatch(r'[0-9a-f]{64}\n', result.stdout):
+        raise RuntimeError('invalid holder receipt response')
+    return dict(observation='receipt_identity', kind='identity', outcome=None, attempt=None,
+                grant=None, host=HOST, detail=dict(receipt=result.stdout[:-1], kit=kit))
+
+
 def observe(ctx, phase):
     binding = getattr(ctx, 'holder_store', None)
     if hasattr(ctx, '_holder_binding') and binding != ctx._holder_binding:
@@ -194,7 +226,9 @@ def observe(ctx, phase):
                     grant=None, host=HOST, detail=pin) for pin in pins]
     if effects is None or decisions is None:
         records.extend(opened(name, 'Store changed during the read') for name in
-                       (*EFFECTS, 'reconnect_refused', 'receipt_identity'))
+                       (*EFFECTS, 'reconnect_refused'))
+        if phase == 'collect':
+            records.append(receipt_identity(ctx, pins))
         return records
     work, rows = work_rows(decisions[1], effects[1])
     if (rows[:len(previous)] != previous or (phase == 'session' and (rows or work))
@@ -248,9 +282,7 @@ def observe(ctx, phase):
         if not withdrawn or not restarted or {r['detail']['after_restart'] for r in seen
                              if r['observation'] == 'reconnect_refused'} != {False, True}:
             records.append(opened('reconnect_refused', 'missing restart or reconnect evidence'))
-        if kit_identity(Path(binding['kit'])) != ctx._holder_kit:
-            raise ValueError('holder kit changed')
-        records.append(opened('receipt_identity', 'receipt field pending', kit=ctx._holder_kit))
+        records.append(receipt_identity(ctx, pins))
     return records
 
 
