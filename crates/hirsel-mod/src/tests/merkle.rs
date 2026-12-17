@@ -279,3 +279,104 @@ fn tempfile() -> std::fs::File {
     let _ = std::fs::remove_file(&path);
     file
 }
+
+#[test]
+fn fresh_edit_finishes_at_the_table_and_clears_only_preexisting_padding() {
+    let mut img = sized(8);
+    let mut serving = Cursor::new(Vec::new());
+    let mut state = None;
+    img.write_and_digest_over_ref(&mut serving, &mut state, None)
+        .unwrap();
+    let layout = Module::parse(serving.get_ref()).unwrap().geometry().file();
+    let table_end = layout.front + layout.blocks * crate::geometry::DIGEST;
+    let payload = layout.sections[0].0;
+    img.text[BLOCK] = 0xcc;
+    let dirty = Dirty {
+        base_id: state.as_ref().unwrap().id(),
+        text: vec![BLOCK..BLOCK + 1],
+        ..Default::default()
+    };
+    let expected = img.encode_ref();
+    let mut fresh = super::Cut {
+        cut: layout.front as u64,
+        ..Default::default()
+    };
+    let written = img
+        .write_and_digest_over_ref(&mut fresh, &mut state.clone(), Some(&dirty))
+        .unwrap();
+    assert_eq!(fresh.file.get_ref(), &expected);
+    assert_eq!(written.digest, crate::digest(&expected));
+
+    for len in [table_end - 1, table_end, table_end + 1, payload, layout.len] {
+        let mut bytes = serving.get_ref().clone();
+        bytes[table_end..payload].fill(0xa5);
+        bytes.truncate(len);
+        let mut reused = Cursor::new(bytes);
+        let updated = img
+            .write_and_digest_over_ref(&mut reused, &mut state.clone(), Some(&dirty))
+            .unwrap();
+        assert_eq!(reused.get_ref(), &expected, "prior length {len}");
+        assert_eq!(updated.digest, written.digest);
+    }
+}
+
+#[test]
+fn fresh_output_ignores_stale_dirty_ranges_and_leaves_the_serving_file_untouched() {
+    use std::os::unix::fs::FileExt;
+    let mut img = sized(8);
+    let mut serving = tempfile();
+    let mut state = None;
+    img.write_and_digest_over_ref(&mut serving, &mut state, None)
+        .unwrap();
+    let original = img.encode_ref();
+    let stale = Dirty {
+        base_id: state.as_ref().unwrap().id() + 1,
+        ..Default::default()
+    };
+    img.text[2 * BLOCK..3 * BLOCK].fill(0);
+    let mut next = tempfile();
+    let written = img
+        .write_and_digest_over_ref(&mut next, &mut state, Some(&stale))
+        .unwrap();
+    let mut bytes = vec![0; original.len()];
+    next.read_exact_at(&mut bytes, 0).unwrap();
+    assert_eq!(bytes, img.encode_ref());
+    assert_eq!(written.digest, crate::digest(&bytes));
+    serving.read_exact_at(&mut bytes, 0).unwrap();
+    assert_eq!(bytes, original);
+}
+
+#[test]
+fn damaged_predecessor_cannot_supply_a_clean_block_to_fresh_output() {
+    use std::os::unix::fs::FileExt;
+    let mut img = sized(8);
+    let mut serving = tempfile();
+    let mut state = None;
+    let first = img
+        .write_and_digest_over_ref(&mut serving, &mut state, None)
+        .unwrap();
+    let mut bytes = img.encode_ref();
+    let text = Module::parse(&bytes).unwrap().geometry().file().sections[0].0;
+    serving
+        .write_all_at(&[0x01], (text + BLOCK) as u64)
+        .unwrap();
+    serving.read_exact_at(&mut bytes, 0).unwrap();
+    assert!(matches!(
+        crate::assemble(&bytes[..], first.digest, None),
+        Err(crate::Refused::Digest)
+    ));
+
+    img.text[5 * BLOCK] = 0xcc;
+    let dirty = Dirty {
+        base_id: state.as_ref().unwrap().id(),
+        text: vec![5 * BLOCK..5 * BLOCK + 1],
+        ..Default::default()
+    };
+    let mut next = tempfile();
+    let written = img
+        .write_and_digest_over_ref(&mut next, &mut state, Some(&dirty))
+        .unwrap();
+    next.read_exact_at(&mut bytes, 0).unwrap();
+    assert_eq!(bytes, img.encode_ref());
+    assert_eq!(written.digest, crate::digest(&bytes));
+}

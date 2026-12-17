@@ -799,6 +799,9 @@ impl<Text: TextBand> Image<Text> {
         let file = plan.file;
         let table_len = DIGEST * file.blocks;
         let held = out.seek(SeekFrom::End(0))?;
+        let table_pad = (file.sections[0].0 as u64)
+            .min(held)
+            .saturating_sub((file.front + table_len) as u64) as usize;
         let on_disk = if held == file.len as u64 {
             prior_front_and_table(out, &file)?
         } else {
@@ -849,7 +852,7 @@ impl<Text: TextBand> Image<Text> {
                 }
                 let (root, merkle_ops) = st.merkle.update(&changed_leaves, &st.table);
                 let digest = composed_root(&front, root);
-                write_front_and_table(out, &front, &st.table, &file)?;
+                write_front_and_table(out, &front, &st.table, table_pad)?;
                 st.id = next_write_id();
                 st.geometry = plan.geometry;
                 st.order = order;
@@ -917,7 +920,7 @@ impl<Text: TextBand> Image<Text> {
             }
         };
         let digest = composed_root(&front, root);
-        write_front_and_table(out, &front, &table, &file)?;
+        write_front_and_table(out, &front, &table, table_pad)?;
         *state = Some(WriteState {
             geometry: plan.geometry,
             order,
@@ -941,12 +944,11 @@ fn write_front_and_table(
     out: &mut impl ModuleFile,
     front: &[u8],
     table: &[u8],
-    file: &File,
+    mut table_pad: usize,
 ) -> io::Result<()> {
     out.seek(SeekFrom::Start(0))?;
     out.write_all(front)?;
     out.write_all(table)?;
-    let mut table_pad = file.sections[0].0 - (file.front + table.len());
     const ZERO: [u8; 4096] = [0; 4096];
     while table_pad > 0 {
         let chunk = table_pad.min(ZERO.len());
