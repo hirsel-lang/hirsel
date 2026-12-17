@@ -1,6 +1,7 @@
 """Exercise the ready-candidate controller with Git and scripted release services."""
 from concurrent.futures import ThreadPoolExecutor
 import base64
+import hashlib
 import io
 import json
 import os
@@ -689,6 +690,35 @@ class EvidenceTest(unittest.TestCase):
             part.write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "fragment .* has changed"):
                 pack(prefix, three, cache, "x86")
+
+    def test_host_archive_compresses_related_objects_without_changing_their_contents(self):
+        pack_release = runpy.run_path(str(HERE / "pack-release"))
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            prefix = root / "prefix"
+            bodies = prefix / "core-packages/prepared/objects/bodies"
+            bodies.mkdir(parents=True)
+            # Hash order separates each pair by more than DEFLATE's 32 KiB window.
+            expected = {"./hirsel": b"compiler"}
+            (prefix / "hirsel").write_bytes(expected["./hirsel"])
+            for index in range(32):
+                data = hashlib.shake_256(bytes([index])).digest(8192)
+                for variant in range(2):
+                    path = bodies / f"{variant * 32 + index:064x}"
+                    expected["./" + str(path.relative_to(prefix))] = data + bytes([variant])
+                    path.write_bytes(data + bytes([variant]))
+            for cache in (None, root / "cache"):
+                archive = root / "kit.tar.gz"
+                pack_release["pack_asset"](prefix, archive, pack_release["ASSET"],
+                                           "x86_64-unknown-linux-gnu", archive_cache=cache,
+                                           limit=320 << 10)
+                with tarfile.open(archive, "r|gz") as stream:
+                    actual = {}
+                    for member in stream:
+                        if member.isfile():
+                            self.assertNotIn(member.name, actual)
+                            actual[member.name] = stream.extractfile(member).read()
+                    self.assertEqual(actual, expected)
 
     def test_stream_requires_both_tar_end_blocks(self):
         for truncated in (END[:-1], b"x" + END[1:]):
