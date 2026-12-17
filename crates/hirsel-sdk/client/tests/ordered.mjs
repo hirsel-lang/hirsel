@@ -237,6 +237,27 @@ test('a numbered successor requests credit as soon as the last busy scan word re
   assert.deepEqual((await storage.read()).queue, {});
 });
 
+test('opening more than 64 queues alongside a refill keeps every ready head dispatchable', async t => {
+  const once = {...want, recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
+  const {client, storage, calls, emit} = await openOrdered(t, [once], 67);
+  const submit = n => client.call(once, bytes(n), raw => raw[0], {queue: String(n % 66)});
+  const reply = (version, group) => emit({tag: 'Batch', values: [version, {tag: 'Holder'}, 0n, [], [], [],
+    group.map(({handle, epoch, position, send_id, arg}) => ({handle, epoch, position, send_id,
+      result: {tag: 'OnceDecided', value: {tag: 'Returned', value: arg}}})), none, none]});
+  const first = submit(0);
+  await t.waitFor(() => assert.equal(calls.length, 1));
+  reply(1n, calls);
+  assert.deepEqual(await first, {tag: 'Returned', value: 0});
+  const pending = Array.from({length: 66}, (_, i) => submit(i + 1));
+  await t.waitFor(() => assert.equal(calls.length, 67));
+  const group = calls.slice(1);
+  assert.equal(new Set(group.map(row => row.handle)).size, 66);
+  assert.equal(group.find(row => row.arg[0] === 66).handle, calls[0].handle);
+  reply(2n, group);
+  assert.deepEqual(await Promise.all(pending), pending.map((_, i) => ({tag: 'Returned', value: i + 1})));
+  assert.deepEqual((await storage.read()).queue, {});
+});
+
 test('revoking a busy once queue retains the unknown outcome and sends only the successor', async t => {
   const once = {...want, identity: bytes(2), recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
   const {client, storage, calls, emit} = await openOrdered(t, [once], 2);

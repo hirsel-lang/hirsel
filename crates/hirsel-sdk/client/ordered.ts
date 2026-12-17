@@ -24,9 +24,10 @@ export class OrderedDispatch {
   private history?: StoreId; private branch = 0; private limits?: QueueLimits; private mayHaveCursors = false;
   private readonly claimList: Claim[] = []; private readonly sends = new OrderedSends();
   private claiming?: Claim; private opening = new Set<Queue>();
-  private readonly stagedItems: Item[] = []; private stagedCount = 0;
+  private stagedItems: Item[] = []; private stagedCount = 0;
   private mismatch?: Issued; private adjacentStamp = 0; private issueStamp = 0;
   private readonly scratchQueues: Queue[] = []; private readonly scratchDemand: Item[] = [];
+  private readonly scratchNeedsClaim: Queue[] = [];
   private readonly scratchBatchClaims: Claim[] = []; private readonly scratchBatchItems: Item[] = [];
   // Prices contain no references and only the priced prefix is read.
   private readonly scratchBatchPrices: number[] = [];
@@ -288,11 +289,20 @@ export class OrderedDispatch {
         }
       }
     }
-    const queues = this.scratchQueues; empty(queues);
-    const owed = this.host.queues.collectDispatch(queues);
-    if (owed) { empty(queues); return this.pumpOwed(owed, window); }
-    for (let i = 0; i < queues.length; i++) { const queue = queues[i]; if (queue.claim?.retired) { this.deleteOwner(queue); queue.stream = undefined; } }
-    if (!this.opening.size) for (let i = 0; i < queues.length; i++) { if (!queues[i].claim) this.opening.add(queues[i]); if (this.opening.size === 64) break; }
+    const queues = this.scratchQueues, needsClaim = this.scratchNeedsClaim;
+    empty(queues);
+    const owed = this.host.queues.collectDispatch(queues, needsClaim);
+    // Recover outstanding receipts before changing ownership. Retire every
+    // stale owner, even beyond the current opening window.
+    if (owed) { empty(queues); empty(needsClaim); return this.pumpOwed(owed, window); }
+    if (needsClaim.length) {
+      const startOpening = !this.opening.size;
+      for (const queue of needsClaim) {
+        if (queue.claim?.retired) { this.deleteOwner(queue); queue.stream = undefined; }
+        if (startOpening && this.opening.size < 64) this.opening.add(queue);
+      }
+      empty(needsClaim);
+    }
     if (!this.claiming && this.opening.size) {
       let next: Queue | undefined;
       for (const queue of this.opening) if (queues.includes(queue) && !queue.claim) { next = queue; break; }
@@ -930,7 +940,7 @@ export class OrderedDispatch {
     if (count === 0 && !this.mismatch) return publish();
     return this.receipt(this.stagedItems, count, publish);
   }
-  private receipt(items: readonly Item[], count: number, publish: () => boolean): boolean | Promise<boolean> {
+  private receipt(items: Item[], count: number, publish: () => boolean): boolean | Promise<boolean> {
     const acquired = this.host.acquireLedger();
     if (acquired !== undefined && acquired instanceof Promise) { if (items === this.stagedItems) empty(this.stagedItems); return acquired.then(() => false); }
     if (acquired) {
@@ -962,8 +972,12 @@ export class OrderedDispatch {
         this.host.pump(); return true;
       } finally { empty(slots); if (items === this.stagedItems) empty(this.stagedItems); if (!unlocked) this.host.releaseLedger(); }
     }
-    const savedItems = items.slice(0, count);
-    if (items === this.stagedItems) empty(this.stagedItems);
-    return receiptStored(this.storedAccess, savedItems, publish);
+    // Transfer this unit before publication can reenter. Recovered units
+    // already own their list, and later staging must never clear a pending receipt.
+    if (items === this.stagedItems) {
+      this.stagedItems = [];
+      if (items.length > count) items.length = count;
+    }
+    return receiptStored(this.storedAccess, items, publish);
   }
 }

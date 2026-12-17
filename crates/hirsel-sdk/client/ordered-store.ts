@@ -23,7 +23,7 @@ export function issueStored(access: StoredOrderedAccess, claims: readonly Claim[
   const save = host.rows(state => {
     const edits: Record<string, Stored> = {}, records: Record<string, Claim['record']> = {};
     const starts: CallStart[] = [], issued: Issued[] = [];
-    let positionInFrame = window.nextSend;
+    let positionInFrame = window.nextSend, direct = host.queues.directDispatch;
     for (let i = 0; i < count; i++) {
       const claim = claims[i], item = items[i], price = prices[i], name = claim.queue.stream!;
       if (!records[name]) {
@@ -37,6 +37,9 @@ export function issueStored(access: StoredOrderedAccess, claims: readonly Claim[
           !sameCaller(stored.caller, host.caller())) return;
       if (!once && r.position === undefined) ordered.allocated = position;
       edits[item.key] = once ? {...r, sent: true} : {...r, position};
+      // Deadline clocks and reducer taps may reenter. They must see the
+      // entire committed send set before any phase notification.
+      if (r.deadlineMs !== undefined) direct = false;
       const remaining = r.deadlineMs === undefined ? host.deadline() : Math.max(0, Math.min(host.deadline(), r.at + r.deadlineMs - host.clock()));
       starts.push({tag: once ? 'OnceStart' : 'NumberedStart', values: [r.args.length, {
         handle: claim.handle!, epoch: ordered.epoch, key: access.key(item), position, slot: item.call.binding?.slot ?? 0xffffffff,
@@ -49,8 +52,10 @@ export function issueStored(access: StoredOrderedAccess, claims: readonly Claim[
         claim.record = records[claim.queue.stream!];
         if (entry.once) access.setOnce(claim, item); else claim.dispatched = item;
         item.record = edits[item.key]; sends.add(entry);
+        if (direct) host.queues.dispatchedOne(item);
       }
-      host.queues.dispatched(items, count); return starts;
+      if (!direct) host.queues.dispatched(items, count);
+      return starts;
     };
     const committed = host.patch(records, edits);
     return committed === true ? commit() : committed.then(ok => ok ? commit() : undefined);

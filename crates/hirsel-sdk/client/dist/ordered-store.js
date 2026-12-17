@@ -46,7 +46,7 @@ export function issueStored(access, claims, items, prices, count, window) {
          * @type {Issued[]}
          */
         const issued = [];
-        let positionInFrame = window.nextSend;
+        let positionInFrame = window.nextSend, direct = host.queues.directDispatch;
         for (let i = 0; i < count; i++) {
             const claim = claims[i], item = items[i], price = prices[i], name = (/**
              * @type {string}
@@ -66,6 +66,10 @@ export function issueStored(access, claims, items, prices, count, window) {
             if (!once && r.position === undefined)
                 ordered.allocated = position;
             edits[item.key] = once ? { ...r, sent: true } : { ...r, position };
+            // Deadline clocks and reducer taps may reenter. They must see the
+            // entire committed send set before any phase notification.
+            if (r.deadlineMs !== undefined)
+                direct = false;
             const remaining = r.deadlineMs === undefined ? host.deadline() : Math.max(0, Math.min(host.deadline(), r.at + r.deadlineMs - host.clock()));
             starts.push({ tag: once ? 'OnceStart' : 'NumberedStart', values: [r.args.length, {
                         handle: (/**
@@ -89,8 +93,11 @@ export function issueStored(access, claims, items, prices, count, window) {
                     claim.dispatched = item;
                 item.record = edits[item.key];
                 sends.add(entry);
+                if (direct)
+                    host.queues.dispatchedOne(item);
             }
-            host.queues.dispatched(items, count);
+            if (!direct)
+                host.queues.dispatched(items, count);
             return starts;
         };
         const committed = host.patch(records, edits);

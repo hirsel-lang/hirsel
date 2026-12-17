@@ -17,13 +17,14 @@ export declare class OrderedDispatch {
     private readonly sends;
     private claiming?;
     private opening;
-    private readonly stagedItems;
+    private stagedItems;
     private stagedCount;
     private mismatch?;
     private adjacentStamp;
     private issueStamp;
     private readonly scratchQueues;
     private readonly scratchDemand;
+    private readonly scratchNeedsClaim;
     private readonly scratchBatchClaims;
     private readonly scratchBatchItems;
     private readonly scratchBatchPrices;

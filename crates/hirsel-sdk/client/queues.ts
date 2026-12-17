@@ -261,8 +261,7 @@ export class Queues {
   private active = 0;
   private defaultQueue?: Queue;
   private readonly byKey = new Map<string, Item>();
-  // Stored calls never enter the session's unstored-call FIFO. Use their
-  // slots for submission order, independent of the item's per-queue slot.
+  // Stored calls use their free FIFO slot for submission order across queues.
   private readonly intents = new Fifo<QueuedCall>();
   private readonly retained = new Map<bigint, Item>();
   private readonly scratchActive: Item[] = [];
@@ -312,8 +311,7 @@ export class Queues {
     }
   }
 
-  // One bit per held queue, in dispatch order. Only an outstanding once send
-  // excludes a queue unconditionally, even when more work arrives behind it.
+  // One bit per held queue in dispatch order. An outstanding once send blocks even new arrivals.
   updateScan(queue: Queue): void {
     const index = queue.heldIndex;
     if (index === undefined) return;
@@ -324,14 +322,17 @@ export class Queues {
     for (let i = 0; i < this.scan.length; i++) if (this.scan[i]) return false;
     return true;
   }
-  collectDispatch(queues: Queue[]): Item[] | undefined {
+  collectDispatch(queues: Queue[], needsClaim: Queue[]): Item[] | undefined {
     let owed: Item[] | undefined;
     const words = this.scan, owned = this.heldList;
     for (let w = 0; w < words.length; w++) {
       for (let bits = words[w]; bits; bits &= bits - 1) {
         const queue = owned[w * 32 + 31 - Math.clz32(bits & -bits)], claim = queue.claim;
         const first = queue.items.first;
-        if (first?.durable && !(claim && !claim.retired && idle(claim))) queues.push(queue);
+        if (first?.durable && !(claim && !claim.retired && idle(claim))) {
+          queues.push(queue);
+          if (!claim || claim.retired) needsClaim.push(queue);
+        }
         if (first?.record.delivery) { owed ??= []; for (const item of queue.items) { if (!item.record.delivery) break; owed.push(item); } }
       }
     }
@@ -339,8 +340,7 @@ export class Queues {
   }
   owned(): readonly Queue[] { return this.heldList; }
 
-  // A numbered queue can pipeline its durable submissions. A once-only head
-  // serializes the queue until its Fate is published.
+  // Numbered queues pipeline durable calls. A once-only head blocks successors until Fate publication.
   get width(): number { return this.active; }
 
   private tally(queue: Queue): void {

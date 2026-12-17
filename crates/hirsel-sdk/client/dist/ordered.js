@@ -110,6 +110,10 @@ export class OrderedDispatch {
      */
     scratchDemand = [];
     /**
+     * @type {Queue[]}
+     */
+    scratchNeedsClaim = [];
+    /**
      * @type {Claim[]}
      */
     scratchBatchClaims = [];
@@ -635,27 +639,28 @@ export class OrderedDispatch {
                 }
             }
         }
-        const queues = this.scratchQueues;
+        const queues = this.scratchQueues, needsClaim = this.scratchNeedsClaim;
         empty(queues);
-        const owed = this.host.queues.collectDispatch(queues);
+        const owed = this.host.queues.collectDispatch(queues, needsClaim);
+        // Recover outstanding receipts before changing ownership. Retire every
+        // stale owner, even beyond the current opening window.
         if (owed) {
             empty(queues);
+            empty(needsClaim);
             return this.pumpOwed(owed, window);
         }
-        for (let i = 0; i < queues.length; i++) {
-            const queue = queues[i];
-            if (queue.claim?.retired) {
-                this.deleteOwner(queue);
-                queue.stream = undefined;
+        if (needsClaim.length) {
+            const startOpening = !this.opening.size;
+            for (const queue of needsClaim) {
+                if (queue.claim?.retired) {
+                    this.deleteOwner(queue);
+                    queue.stream = undefined;
+                }
+                if (startOpening && this.opening.size < 64)
+                    this.opening.add(queue);
             }
+            empty(needsClaim);
         }
-        if (!this.opening.size)
-            for (let i = 0; i < queues.length; i++) {
-                if (!queues[i].claim)
-                    this.opening.add(queues[i]);
-                if (this.opening.size === 64)
-                    break;
-            }
         if (!this.claiming && this.opening.size) {
             /**
              * @type {Queue | undefined}
@@ -1871,7 +1876,7 @@ export class OrderedDispatch {
         return this.receipt(this.stagedItems, count, publish);
     }
     /**
-     * @param {readonly Item[]} items
+     * @param {Item[]} items
      * @param {number} count
      * @param {() => boolean} publish
      * @returns {boolean | Promise<boolean>}
@@ -1937,9 +1942,13 @@ export class OrderedDispatch {
                     this.host.releaseLedger();
             }
         }
-        const savedItems = items.slice(0, count);
-        if (items === this.stagedItems)
-            empty(this.stagedItems);
-        return receiptStored(this.storedAccess, savedItems, publish);
+        // Transfer this unit before publication can reenter. Recovered units
+        // already own their list, and later staging must never clear a pending receipt.
+        if (items === this.stagedItems) {
+            this.stagedItems = [];
+            if (items.length > count)
+                items.length = count;
+        }
+        return receiptStored(this.storedAccess, items, publish);
     }
 }
