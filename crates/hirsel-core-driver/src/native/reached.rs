@@ -1,6 +1,6 @@
 use super::*;
 use crate::program_exports::{ProgramExport, ProgramExportRole};
-use crate::reachability::Reachable;
+use crate::reachability::{ReachRecords, Reachable};
 use hirsel_core_ir::Identity;
 
 /// A build's reachable set with the native inputs its walk read.
@@ -54,7 +54,7 @@ pub trait ReachedProduct {
     /// The build's reachable set for `options`. A Cranelift development build
     /// reads its reach record: if every row it holds is live, the walk's result
     /// is the record's; otherwise unchanged instances expand from its table and
-    /// the rest walk their instance records, so a hit materialises nothing.
+    /// the rest walk their instance records. Modules keep bodies for callable descriptors.
     fn reachable_objects(
         &self,
         entry: &DefPath,
@@ -142,15 +142,24 @@ impl ReachedProduct for CheckProduct {
             // The request and library side share the same writable pack
             // directory. Both instance and cleanup misses are rebuildable.
             records.store.begin_derived_reads()?;
-            let Some(selection) = selection(self, records, entry, options)? else {
-                return self.reachable_inner(
-                    entry,
-                    lim,
-                    Some((records, None, damaged)),
-                    None,
-                    target,
-                    td,
-                );
+            let walk = ReachRecords {
+                records,
+                expand: crate::instances::Expand {
+                    prior: None,
+                    changed: &[],
+                    damaged,
+                },
+                constants: None,
+                materialize_hits: options.output_kind == OutputKind::Module,
+            };
+            // A reach table omits the IR that designates a module's local callables.
+            let selection = if walk.materialize_hits {
+                None
+            } else {
+                selection(self, records, entry, options)?
+            };
+            let Some(selection) = selection else {
+                return self.reachable_inner(entry, lim, Some(walk), None, target, td);
             };
             let loaded = crate::reach::load(&records.store, selection)?;
             let record_bytes = loaded.as_ref().map_or(0, |(_, n)| *n);
@@ -215,11 +224,15 @@ impl ReachedProduct for CheckProduct {
                     }),
                 });
             }
-            let prior_rec = Some((
-                records,
-                Some((prior.as_ref(), &changed[..], &constants[..])),
-                damaged,
-            ));
+            let prior_rec = Some(ReachRecords {
+                expand: crate::instances::Expand {
+                    prior: prior.as_ref(),
+                    changed: &changed,
+                    damaged,
+                },
+                constants: Some(&constants),
+                ..walk
+            });
             let mut reached = self.reachable_inner(entry, lim, prior_rec, None, target, td)?;
             reached.counters.record_bytes = record_bytes as u64;
             let complete = reached.accepted() && reached.first_stops.is_empty();

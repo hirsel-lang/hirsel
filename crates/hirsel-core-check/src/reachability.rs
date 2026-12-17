@@ -37,6 +37,14 @@ pub struct Reachable<'a> {
     pub reach: Option<crate::reach::Use>,
 }
 
+#[derive(Clone, Copy)]
+pub struct ReachRecords<'a> {
+    pub records: &'a crate::instances::Records,
+    pub expand: crate::instances::Expand<'a>,
+    pub constants: Option<&'a [DefPath]>,
+    pub materialize_hits: bool,
+}
+
 pub struct RecipeGraph {
     target: Option<hirsel_core_layout::Target>,
     instances: Vec<Identity>,
@@ -422,16 +430,11 @@ impl CheckProduct {
         }
         Ok((edges, false))
     }
-    #[allow(clippy::type_complexity)]
     pub fn reachable_inner(
         &self,
         entry: &DefPath,
         limit: InstanceLimit,
-        records: Option<(
-            &crate::instances::Records,
-            Option<(Option<&crate::reach::Reach>, &[bool], &[DefPath])>,
-            &BTreeSet<Identity>,
-        )>,
+        records: Option<ReachRecords<'_>>,
         mut recipe_record: Option<&mut Option<RecipeGraph>>,
         target: Option<hirsel_core_layout::Target>,
         store_teardown: bool,
@@ -450,13 +453,13 @@ impl CheckProduct {
             store_teardown,
         );
         let image_directory = self.image.as_ref().map(|i| i.directory()).transpose()?;
-        let constants = match records.and_then(|(_, p, _)| p) {
-            Some((_, _, constants)) => constants.to_vec(),
+        let constants = match records.and_then(|r| r.constants) {
+            Some(constants) => constants.to_vec(),
             None => self.own_constants()?,
         };
         let mut reuse = None;
-        if let (Some((Some(prior), changed, _)), Ok(reached)) =
-            (records.and_then(|(_, p, _)| p), &instances)
+        if let (Some(expand), Ok(reached)) = (records.map(|r| r.expand), &instances)
+            && let Some(prior) = expand.prior
             && prior.constants() == constants
         {
             let definitions: BTreeSet<&DefPath> = reached
@@ -468,7 +471,7 @@ impl CheckProduct {
                 let mut rows = crate::reach::WalkRows::new(self, target);
                 let mut same = true;
                 for node in prior.nodes() {
-                    if changed[node.row as usize] {
+                    if expand.changed[node.row as usize] {
                         let path = prior.row_path(node.row as usize);
                         let live = self.expand(
                             &mut rows,

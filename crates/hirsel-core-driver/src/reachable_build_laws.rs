@@ -152,3 +152,60 @@ fn body_edit_reuses_reached_sites_and_binds_them_to_current_lines() {
         assert_eq!(status.code(), Some(expected));
     }
 }
+
+#[test]
+fn module_reuses_objects_and_keeps_local_callables_in_one_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = DefPath::from_full("app@1/main/main").unwrap();
+    let mut options = crate::native::NativeOptions::module(
+        hirsel_compiler_id::IDENTITY,
+        crate::host::HOST_TARGET.triple().into(),
+        dir.path().join("cas"),
+    );
+    options.output = dir.path().join("program.mod");
+    let source = r#"
+fn increment(take n: u64) -> u64 { n + 1u64 }
+fn run(n: u64) -> u64 {
+    let call = code.bind(increment)
+    call(n)
+}
+pub fn main() -> Result[(), Exit] {
+    if run(41u64) == 42u64 { Ok(()) } else { Error(Exit(status: 1u8)) }
+}
+"#;
+    let mut previous = None;
+    for input in [source.to_owned(), source.replace("41u64", "40u64")] {
+        let mut req = request(&input, dir.path());
+        req.entry = Some(entry.clone());
+        req.inputs.packages[0]
+            .dependencies
+            .push(PackageId::v1("core"));
+        req.inputs
+            .packages
+            .push(PackageProduct::bundled_manifest(Path::new("core/core")));
+        let product = Driver::new(hirsel_compiler_id::IDENTITY)
+            .check(req, &mut Meter::new(false))
+            .unwrap();
+        assert!(product.accepted(), "{:?}", product.diagnostics);
+        meter::trace::begin();
+        let mut reached = product.reachable_objects(&entry, &options).unwrap();
+        let instances = reached.require().unwrap().len();
+        let built = product
+            .build_objects(&entry, &mut reached, &options)
+            .unwrap();
+        let steps = meter::trace::work("instance walk steps");
+        assert_eq!(steps, instances as u64);
+        let bytes = std::fs::read(&options.output).unwrap();
+        let module = hirsel_mod::Module::parse(&bytes).unwrap();
+        let callable = module
+            .entry_records()
+            .find(|row| row.role == hirsel_mod::EntryRole::LocalCallable)
+            .expect("the program binds increment");
+        if let Some((identity, address)) = previous {
+            assert_ne!(built.address, address);
+            assert_eq!(built.compiled, 1);
+            assert_eq!(callable.identity, identity);
+        }
+        previous = Some((callable.identity, built.address));
+    }
+}

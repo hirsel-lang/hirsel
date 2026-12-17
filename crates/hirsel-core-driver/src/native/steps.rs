@@ -99,7 +99,6 @@ impl NativeSteps for CheckProduct {
         if let Some(records) = &inputs.records {
             let prior = reach.and_then(|r| r.prior.as_ref());
             let mut table = reach
-                .filter(|_| options.output_kind != OutputKind::Module)
                 .and_then(|r| r.draft.as_ref())
                 .map(|_| Table::default());
             // A hit's instances are its record's, in order.
@@ -367,6 +366,29 @@ impl NativeSteps for CheckProduct {
         } else {
             Vec::new()
         };
+        let (module_exports, module_local_callables) = if options.output_kind == OutputKind::Module
+        {
+            let exports = options
+                .module_exports
+                .iter()
+                .map(|path| {
+                    self.pack_exports.get(path).ok_or_else(|| {
+                        NativeStop::Entry(format!("missing checked module export {path:?}"))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut local_callables = Vec::new();
+            for id in reached.require()? {
+                local_callables.extend(
+                    reached
+                        .transient_instance_ir(id)?
+                        .pack_callable_descriptors(),
+                );
+            }
+            (exports, local_callables)
+        } else {
+            (vec![], vec![])
+        };
         let revisions = reached.revisions();
         let foreign = std::mem::take(&mut reached.materialized.foreign);
         // Release materialized instance bodies, drafted reach tables and pending
@@ -499,52 +521,6 @@ impl NativeSteps for CheckProduct {
         .with_reach(self.reach(options)?.map(|sites| &**sites))
         .with_foreign(foreign_modules.values(), Some(&link_archives))
         .with_opaque_spawns(&opaque_spawns);
-        let (module_exports, module_local_callables): (
-            Vec<&crate::PackExportDecl>,
-            Vec<(ContentHash, String)>,
-        ) = if options.output_kind == OutputKind::Module {
-            let exports = options
-                .module_exports
-                .iter()
-                .map(|path| {
-                    self.pack_exports.get(path).ok_or_else(|| {
-                        NativeStop::Entry(format!("missing checked module export {path:?}"))
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut local_callables = Vec::new();
-            let mut missing_body = false;
-            for id in instances {
-                if let Some(body) = reached.materialized.get_opt(id) {
-                    local_callables.extend(body.transient_ir()?.pack_callable_descriptors());
-                } else {
-                    missing_body = true;
-                }
-            }
-            if missing_body {
-                let target = super::build_target(options)?;
-                let full = self.reachable_inner(
-                    entry,
-                    options.instances(),
-                    None,
-                    None,
-                    Some(target),
-                    options.store_teardown,
-                )?;
-                local_callables.clear();
-                for id in full.require()? {
-                    local_callables.extend(
-                        full.materialized
-                            .get(id)
-                            .transient_ir()?
-                            .pack_callable_descriptors(),
-                    );
-                }
-            }
-            (exports, local_callables)
-        } else {
-            (vec![], vec![])
-        };
         let link = source_link(&link_archives, inputs, options, entry_plan.engine())?;
         link_objects(
             &entry_plan,

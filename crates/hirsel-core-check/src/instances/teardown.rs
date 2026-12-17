@@ -6,11 +6,7 @@ impl CheckProduct {
         &self,
         entry: &DefPath,
         limit: InstanceLimit,
-        records: Option<(
-            &crate::instances::Records,
-            Option<(Option<&crate::reach::Reach>, &[bool], &[DefPath])>,
-            &std::collections::BTreeSet<hirsel_core_ir::Identity>,
-        )>,
+        records: Option<crate::reachability::ReachRecords<'_>>,
         recipe_prior: Option<&Arc<crate::instances::RecipeWalk>>,
         capture_recipe_walk: bool,
         target: Option<hirsel_core_layout::Target>,
@@ -21,28 +17,25 @@ impl CheckProduct {
         Option<Arc<crate::instances::RecipeWalk>>,
     ) {
         let mut materialized = crate::instances::InstanceSet::for_reach().for_target(target);
-        let records = records.map(|(records, prior, damaged)| {
-            (
-                records,
-                crate::instances::Expand {
-                    prior: prior.and_then(|(p, _, _)| p),
-                    changed: prior.map_or(&[], |(_, c, _)| c),
-                    damaged,
-                },
-            )
-        });
+        if records.is_some_and(|r| r.materialize_hits) {
+            materialized = materialized.materialize_hits();
+        }
         let _phase = crate::meter::trace::span("instance walk");
         let (instances, next_walk) = self.instances_observed_recipe(
             [Identity::plain(entry.clone())],
             limit,
             &mut materialized,
-            records,
+            records.map(|r| (r.records, r.expand)),
             recipe_prior,
             capture_recipe_walk,
             store_teardown,
             hirsel_guard::jobs(),
             &|_, _| {},
         );
+        #[cfg(any(test, feature = "native-test-fixtures"))]
+        if let Ok(reached) = &instances {
+            crate::meter::trace::count("instance walk steps", reached.len() as u64);
+        }
         if capture_recipe_walk {
             crate::meter::trace::count("recipe walk hits", materialized.recipe_table.len() as u64);
             crate::meter::trace::count("recipe walk misses", materialized.rows_len() as u64);
