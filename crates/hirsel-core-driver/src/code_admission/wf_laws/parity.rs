@@ -242,3 +242,57 @@ b0:
         (&wrong, "f0: b0: WorkSteps through another signature"),
     ]);
 }
+
+pub(super) fn frames() {
+    let source = r#"core v1
+sig g0 = () -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  slot s0 = u64
+  addr a0 = s0 : u64
+b0:
+  live s0
+  address a0
+  v0: u64 = const 8
+  v1: bool, v2: u64 = frame_admit a0 charge v0
+  branch v1, b1, b2
+b1:
+  frame_refund a0
+  return
+b2:
+  return
+}
+"#;
+    let replace = source.replace("b2", "b3").replace(
+        "  frame_refund a0",
+        "  v3: bool, v4: u64 = frame_admit a0 charge v0 replace\n  branch v3, b2, b2\nb2:\n  frame_refund a0",
+    );
+    parity_laws(&[
+        (source, ""),
+        (&replace, ""),
+        (
+            &source.replace("  frame_refund a0\n", ""),
+            "f0: b1: exit loses a live frame obligation",
+        ),
+        (
+            &source.replace("frame_refund a0", "frame_refund a0\n  frame_refund a0"),
+            "f0: b1: refund requires a live frame obligation",
+        ),
+        (
+            &source.replace("frame_refund a0", "step\n  frame_refund a0"),
+            "f0: b1: implicit failure loses a live frame obligation",
+        ),
+        (
+            &source.replace("charge v0", "charge v0 replace"),
+            "f0: b0: frame admission requires a live obligation",
+        ),
+        (
+            &replace.replace(" replace", ""),
+            "f0: b1: frame admission requires a vacant obligation",
+        ),
+        (
+            &source.replace("branch v1", "v3: u64 = const 1\n  branch v1"),
+            "f0: b0: frame admission or activity test must immediately branch on its result",
+        ),
+    ]);
+}

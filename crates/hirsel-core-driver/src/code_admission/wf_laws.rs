@@ -304,6 +304,7 @@ fn f1 = n1 g1 extern
 
 #[test]
 fn admission_rejects_double_drop_before_codegen() {
+    parity::frames();
     parity::owner_and_writer_modes();
     let valid_entry = r#"core v1
 type t0 = resource "app@1/main/R" drop f2 { id: u64 }
