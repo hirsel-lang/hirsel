@@ -46,8 +46,10 @@ class Evaluator:
     def __enter__(self):
         return self
 
-    def evaluate(self, manifest, entry, program_entry=False, instructions=None, sdk_out=None, sdk_describe=None, events=False, progress=None, meter=False, meter_limit=None, root_limit=None, compiler_worker=None):
+    def evaluate(self, manifest, entry, program_entry=False, instructions=None, sdk_out=None, sdk_describe=None, events=False, progress=None, meter=False, meter_limit=None, root_limit=None, compiler_worker=None, dir_fixture=None):
         request = dict(manifest=str(manifest), entry=entry, program_entry=program_entry)
+        if dir_fixture is not None:
+            request["dir_fixture"] = dir_fixture
         if compiler_worker is not None:
             request["compiler_worker"] = str(compiler_worker)
         if events:

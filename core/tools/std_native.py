@@ -122,7 +122,7 @@ def loopback_grants(case):
 def evaluator_exclusion(case):
     if case.native_only:
         return case.native_only
-    if case.call == 'byte_components(dir)':
+    if case.dir_fixture or case.call in ('byte_components(dir)', 'remove_all_tree(dir)', 'walk_skip_and_resume(dir)'):
         return None
     if not network_case(case):
         parameters, _ = host_parameter(case)
@@ -575,7 +575,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                 scratch.mkdir()
                 host = scratch / 'host'
                 host.mkdir()
-                contract_dir_fixture(case.name, host, scratch)
+                contract_dir_fixture(case, host, scratch)
                 adapted = scratch / case.file.name
                 original = (root / 'core' / case.package / (case.test_of + '.hirsel')).read_text() + '\n' if case.test_of else ''
                 source = original + fixture_source(case.file) + case.reviewed_source
@@ -675,7 +675,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                     law_started = time.monotonic()
                     result = resident.evaluate(inputs, entry, instructions=case.evaluator_instructions, progress=progress,
                                                root_limit=case.root_limit, compiler_worker=compiler_worker,
-                                               events=case.arc_releases_after_capacity is not None)
+                                               dir_fixture=case.dir_fixture, events=case.arc_releases_after_capacity is not None)
                     row['ran'], row['cause'] = evaluator_observation(case, result)
                     try:
                         report = json.loads(result.stdout)

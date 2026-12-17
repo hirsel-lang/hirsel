@@ -18,6 +18,7 @@ pub(super) struct World {
     pub(super) stderr: Vec<u8>,
     pub(super) clock: u64,
     pub(super) nodes: BTreeMap<DirKey, Node>,
+    pub(super) remove_tree_prefix: Option<Vec<u8>>,
     pub(super) dir_views: Vec<directory::View>,
     pub(super) dir_deliveries: u64,
     pub(super) directories: u64,
@@ -368,7 +369,18 @@ impl World {
             .take_while(move |((id, _), _)| *id == dir)
     }
 
-    pub(super) fn remove_children(&mut self, dir: u64) {
+    pub(super) fn remove_node(&mut self, key: DirKey, recursive: bool) -> Result<(), (u64, u64)> {
+        if let Some(&Node::Dir(dir)) = self.nodes.get(&key) {
+            if recursive {
+                self.remove_children(dir);
+            } else if self.children(dir).next().is_some() {
+                return Err((OTHER, 39));
+            }
+        }
+        self.nodes.remove(&key).map(|_| ()).ok_or((NOT_FOUND, 0))
+    }
+
+    fn remove_children(&mut self, dir: u64) {
         let mut directories = vec![dir];
         while let Some(dir) = directories.pop() {
             let names: Vec<_> = self.children(dir).map(|(key, _)| key.clone()).collect();

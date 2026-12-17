@@ -216,6 +216,13 @@ pub(super) fn run_world_module(
     work_tally::module(m);
     let mut mach = Machine::new(m, recipes, limit, &input);
     mach.host.world.dir_views = std::mem::take(&mut input.dir_views);
+    match input.dir_fixture.take() {
+        Some(DirFixture::Symlink { name, target }) => {
+            mach.host.world.nodes.insert((0, name), Node::Link(target));
+        }
+        Some(DirFixture::RemoveTreePrefix(name)) => mach.host.world.remove_tree_prefix = Some(name),
+        None => {}
+    }
     mach.host.world.random = RandomStream::Seeded(world::random_seed(m, f));
     if input.omit_cleanup_trace {
         mach.trace = None;
@@ -314,6 +321,12 @@ pub(super) fn run_world_module(
     });
     mach.host.sched.ready.push_back(0);
     let (mut mach, outcome, chain, timed_out) = drive(mach, input.process_entry);
+    if matches!(outcome, Outcome::Returned(_)) {
+        assert!(
+            mach.host.world.remove_tree_prefix.is_none(),
+            "remove_tree script did not fire"
+        );
+    }
     if let (Some((show, text)), Some(at), Outcome::Returned(_)) =
         (input.error_text.take(), destination, &outcome)
         && let Some(dest) = signature.dest

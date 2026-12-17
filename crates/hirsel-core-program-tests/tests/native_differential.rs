@@ -190,7 +190,7 @@ fn contract_agrees(contract: &mut ContractEval, generated: &differential::Progra
             None,
             None,
             None,
-            None,
+            Default::default(),
         );
         let outcome = match report.outcome {
             Outcome::Returned(values) => serde_json::json!({"kind":"returned", "values":

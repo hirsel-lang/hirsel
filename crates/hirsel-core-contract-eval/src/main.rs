@@ -16,6 +16,7 @@ hirsel_guard::install!();
 const INSTRUCTIONS: u64 = 1_000_000_000;
 
 struct Setting {
+    dir_fixture: Option<eval::DirFixture>,
     compiler_worker: Option<std::path::PathBuf>,
     compiler_settings: Option<std::path::PathBuf>,
     instructions: u64,
@@ -166,7 +167,10 @@ fn run(
         setting.launch.as_ref(),
         None,
         setting.meter,
-        compiler,
+        eval::EntryGrants {
+            compiler,
+            dir_fixture: setting.dir_fixture,
+        },
     );
     let outcome = match report.outcome {
         eval::Outcome::Returned(values) => {
@@ -245,6 +249,26 @@ fn request(driver: &mut Driver, store: &Path, input: &Value) -> Value {
                 }
             })
             .transpose()?;
+        let dir_fixture = match &input["dir_fixture"] {
+            Value::Null => None,
+            Value::String(script) => Some(
+                match script
+                    .split_ascii_whitespace()
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                {
+                    ["symlink", name, target] => eval::DirFixture::Symlink {
+                        name: name.as_bytes().to_vec(),
+                        target: target.as_bytes().to_vec(),
+                    },
+                    ["remove_tree_prefix", child] => {
+                        eval::DirFixture::RemoveTreePrefix(child.as_bytes().to_vec())
+                    }
+                    _ => return Err("invalid directory fixture".into()),
+                },
+            ),
+            _ => return Err("expected directory fixture".into()),
+        };
         let report = evaluate(
             driver,
             store,
@@ -252,6 +276,7 @@ fn request(driver: &mut Driver, store: &Path, input: &Value) -> Value {
             entry,
             input["program_entry"].as_bool().unwrap_or(false),
             Setting {
+                dir_fixture,
                 compiler_settings: input["compiler_settings"].as_str().map(Into::into),
                 compiler_worker: input["compiler_worker"].as_str().map(Into::into),
                 instructions: input["instructions"].as_u64().unwrap_or(INSTRUCTIONS),

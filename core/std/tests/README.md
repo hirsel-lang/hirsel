@@ -38,7 +38,9 @@ Other(5), written=1. Subsequent writes use the production provider. It tests
 arbitrary byte suffixes, including partial UTF-8 scalars, without timing races.
 "// host: first_write 2 file" similarly commits two file bytes before the error.
 "// host: remove_tree_prefix a" removes exactly child a, then fails; remaining
-children stay intact. These scripts exist only in the native test link.
+children stay intact. The native test link and the evaluator both run this
+one-shot removal script. Both also seed a root symlink named `link` pointing
+to `a` for `// host: symlink link a`. The write scripts require the native test link.
 
 A task law can run under scripted schedules:
 

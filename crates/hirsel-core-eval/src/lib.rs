@@ -32,8 +32,9 @@ mod memory;
 mod metering;
 mod writer_callback;
 pub use metering::{
-    CompilerGrant, EntryObservations, StepMeter, run_args, run_args_with_meter, run_entry,
-    run_entry_with_deadline, run_entry_with_grants, run_entry_with_meter, run_injected,
+    CompilerGrant, DirFixture, EntryGrants, EntryObservations, StepMeter, run_args,
+    run_args_with_meter, run_entry, run_entry_with_deadline, run_entry_with_grants,
+    run_entry_with_meter, run_injected,
 };
 mod flat;
 mod footprint;
@@ -678,6 +679,7 @@ pub fn run_launch(
 }
 #[derive(Default)]
 struct WorldInput<'a> {
+    dir_fixture: Option<DirFixture>,
     dir_views: Vec<directory::View>,
     dir_deliveries: Option<&'a mut u64>,
     startup: Option<(u64, u64, u64)>,

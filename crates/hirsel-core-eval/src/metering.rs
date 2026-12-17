@@ -127,8 +127,19 @@ pub fn run_entry_with_meter(
         launch,
         error_text,
         meter,
-        None,
+        EntryGrants::default(),
     )
+}
+
+#[derive(Default)]
+pub struct EntryGrants {
+    pub compiler: Option<CompilerGrant>,
+    pub dir_fixture: Option<DirFixture>,
+}
+
+pub enum DirFixture {
+    Symlink { name: Vec<u8>, target: Vec<u8> },
+    RemoveTreePrefix(Vec<u8>),
 }
 
 pub struct EntryObservations {
@@ -160,7 +171,7 @@ pub fn run_entry_with_grants(
     launch: Option<&hirsel_core_ids::launch::Metadata>,
     error_text: Option<ErrorText<'_>>,
     meter: Option<StepMeter>,
-    compiler: Option<CompilerGrant>,
+    grants: EntryGrants,
 ) -> (Report, Checked) {
     let observations = observations.into();
     scheduler::run_world_module(
@@ -169,7 +180,8 @@ pub fn run_entry_with_grants(
         args,
         limit,
         WorldInput {
-            compiler,
+            compiler: grants.compiler,
+            dir_fixture: grants.dir_fixture,
             core: Core {
                 nans,
                 instructions,

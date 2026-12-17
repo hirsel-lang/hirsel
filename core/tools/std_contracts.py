@@ -39,6 +39,7 @@ class Contract:
     argv: tuple[str, ...] | None = None
     arc_releases_after_capacity: str | None = None
 
+    dir_fixture: str | None = None
     reviewed_id: str | None = None
     reviewed_source: str = ""
 
@@ -164,6 +165,7 @@ def discover(root, filters):
         fixture = env_fixture(file, source)
         stdout = stderr = b""
         first_write, host_op = None, 0
+        dir_fixture = None
         engine_fact = None
         schedule = None
         root_limit = 64 << 20
@@ -215,6 +217,8 @@ def discover(root, filters):
                 words = text.removeprefix("// host: first_write ").split()
                 first_write = int(words[0])
                 host_op = 2 if words[1:] == ["file"] else 0
+            if text in ("// host: remove_tree_prefix a", "// host: symlink link a"):
+                dir_fixture = text.removeprefix("// host: ")
             if text == "// host: remove_tree_prefix a":
                 first_write, host_op = 0, 9
             if text == "// host: replace_faults":
@@ -250,7 +254,8 @@ def discover(root, filters):
             case = Contract(file, line, call, expected, bool(re.search(r'\bwaits\b', header[1])), stdout, stderr, first_write, test_of, host_op, package, reference_reason, engine_fact, schedule, root_limit, evaluator_instructions, run_env, fixture,
                             native_only=native_only, net_grants=';'.join(net_grants) or None,
                             argv=tuple(argv or ()) if takes_args else None,
-                            arc_releases_after_capacity=arc_releases_after_capacity)
+                            arc_releases_after_capacity=arc_releases_after_capacity, dir_fixture=dir_fixture)
+            dir_fixture = None
             argv = None
             arc_releases_after_capacity = None
             schedule = None
@@ -367,11 +372,12 @@ def native_meter(invoke, validate, environment, report_path, initial, reference)
     return check_metering(run, first=json.loads(initial), reference=reference)
 
 
-def contract_dir_fixture(case_name, host, scratch):
-    if case_name == 'dir:walkdir_preorder':
-        (host / 'link').symlink_to('a', target_is_directory=True)
+def contract_dir_fixture(case, host, scratch):
+    if case.dir_fixture and case.dir_fixture.startswith('symlink '):
+        _, name, target = case.dir_fixture.split()
+        (host / name).symlink_to(target, target_is_directory=True)
         return
-    if not case_name.startswith('containment:'):
+    if not case.name.startswith('containment:'):
         return
     (scratch / 'secret.txt').write_text('secret')
     (host / 'sub').mkdir()

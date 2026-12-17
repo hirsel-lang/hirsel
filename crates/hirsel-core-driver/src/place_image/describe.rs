@@ -774,7 +774,7 @@ fn evaluate_description(
         Some(launch),
         None,
         None,
-        None,
+        Default::default(),
     );
     if let (Outcome::Stopped("AbsentBody"), Some(absent)) = (&report.outcome, report.absent) {
         return Err(absent);

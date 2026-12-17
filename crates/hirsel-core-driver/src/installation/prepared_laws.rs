@@ -131,7 +131,10 @@ fn read(c: Compiler) -> u64 waits {{
             None,
             None,
             None,
-            Some(provider.clone()),
+            eval::EntryGrants {
+                compiler: Some(provider.clone()),
+                ..Default::default()
+            },
         );
         let eval::Outcome::Returned(values) = report.outcome else {
             panic!("{:?}", report.outcome)

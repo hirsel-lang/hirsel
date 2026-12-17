@@ -907,17 +907,21 @@ impl Machine<'_> {
                     Ok(key) => key,
                     Err(e) => return Ok(resolve(e)),
                 };
-                if let Some(Node::Dir(dir)) = self.host.world.nodes.get(&key) {
-                    let dir = *dir;
-                    if op == HostOp::RemoveTree {
-                        self.host.world.remove_children(dir);
-                    } else if self.host.world.children(dir).next().is_some() {
-                        return Ok(resolve((OTHER, 39)));
-                    }
+                let world = &mut self.host.world;
+                if op == HostOp::RemoveTree
+                    && let Some(child) = world.remove_tree_prefix.take()
+                {
+                    let Some(&Node::Dir(dir)) = world.nodes.get(&key) else {
+                        panic!("remove_tree script needs a directory")
+                    };
+                    world
+                        .remove_node((dir, child), false)
+                        .expect("remove_tree script could not remove child");
+                    return Ok(resolve((OTHER, 5)));
                 }
-                match self.host.world.nodes.remove(&key) {
-                    Some(_) => ok(0, 0),
-                    None => error(NOT_FOUND),
+                match world.remove_node(key, op == HostOp::RemoveTree) {
+                    Ok(()) => ok(0, 0),
+                    Err(e) => resolve(e),
                 }
             }
             HostOp::Mkdtemp | HostOp::Mkstemp => {
