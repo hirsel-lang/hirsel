@@ -690,7 +690,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
             exec_compatible_with = test_platform(name),
             pool = not (TESTS_ON_HOST or name in HOST_TEST_BINARIES),
             extra_env = shard_env,
-            **common
+            **without_dev_caches(common, ordinary = True)
         )
     isolated_common = {key: value for key, value in common.items() if key != "args"}
     if name == PACK_SUITE:

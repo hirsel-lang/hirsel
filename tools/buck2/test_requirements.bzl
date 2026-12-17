@@ -241,17 +241,35 @@ NATIVE_EXEC_TEST_CASES = [
     "native::tests::exec_child_records_its_own_replayable_output",
 ]
 
-# Dev builds launch a Place with a real Dir. The process must use openat2
-# even when the fixture's input and content stores come from the pool.
-DEV_TEST_CASES = ["native::tests::dev_laws::" + case for case in [
+DEV_FAULT_CASES = ["native::tests::dev_laws::" + case for case in [
+    "package_dev_releases_held_runs",
+    "package_dev_s1_recovers_after_store_install",
+    "package_dev_s1_recovers_before_state_publication_and_after_refused_edits",
+    "package_dev_s1_recovers_before_store_install",
+]]
+
+DEV_SEEDED_CASES = ["native::tests::dev_laws::" + case for case in [
     "epochs::package_dev_cold_index_upgrade",
-    "calls_law::dev_replay_runs_an_emitting_writer_on_its_pre_call_head_across_edits",
     "commit_law::dev_save_pack_commit_budget",
     "checkpoint_law::package_dev_checkpoint_restore_round_trip",
     "dedicated_first_build_skips_packed_publication",
     "diff_law::package_dev_store_diff_last_and_out_of_window_refusal",
     "loopback_law::exec_law::deployed_place_with_exec_grant_describes_serves_in_dev_and_generates_sdk_ts",
     "loopback_law::package_dev_loopback_serves_a_streamed_store",
+    "receipt_law::packed_dev_denies_effect_dependent_grants_without_running_startup",
+    "package_dev_public_identity_vectors",
+    "package_dev_s1_excludes_conflicting_store_supervisors",
+    "package_dev_s1_persistence_and_fencing",
+    "package_dev_s1_store_ownership",
+    "package_dev_takes_grants_from_program",
+    "package_dev_wait_reports_failed_edit_and_serving_predecessor",
+    "package_dev_watch_reports_progress_until_first_release_serves",
+]]
+
+# Dev builds launch a Place with a real Dir. The process must use openat2
+# even when the fixture's input and content stores come from the pool.
+DEV_TEST_CASES = DEV_FAULT_CASES + DEV_SEEDED_CASES + ["native::tests::dev_laws::" + case for case in [
+    "calls_law::dev_replay_runs_an_emitting_writer_on_its_pre_call_head_across_edits",
     "place_starter::app_secrets_provision_before_first_boot",
     "place_starter::dev_compiles_guest_after_dependency_edit",
     "place_starter::dev_place_assets_bind_only_the_declared_read_only_subtree",
@@ -260,35 +278,28 @@ DEV_TEST_CASES = ["native::tests::dev_laws::" + case for case in [
     "place_starter::nested_exec_dies_with_its_caller",
     "place_starter::packed_dev_keeps_the_selected_store_on_a_body_edit",
     "place_starter::workspace_serves_edits_and_restarts",
-    "receipt_law::packed_dev_denies_effect_dependent_grants_without_running_startup",
-    "package_dev_public_identity_vectors",
-    "package_dev_releases_held_runs",
-    "package_dev_s1_excludes_conflicting_store_supervisors",
-    "package_dev_s1_persistence_and_fencing",
-    "package_dev_s1_recovers_after_store_install",
-    "package_dev_s1_recovers_before_state_publication_and_after_refused_edits",
-    "package_dev_s1_recovers_before_store_install",
-    "package_dev_s1_store_ownership",
-    "package_dev_takes_grants_from_program",
-    "package_dev_wait_reports_failed_edit_and_serving_predecessor",
     "place_starter::public_relay_serves_sequential_writes",
     "place_starter::old_sdk_places_entries_after_contract_update",
-    "package_dev_watch_reports_progress_until_first_release_serves",
     "place_starter::public_proxy_recovers_a_slot_after_refusal",
     "zero_drop::dev_channel_css_error_overlay_loopback_token_and_no_reload",
     "zero_drop::dev_leaf_edit_and_signature_change_zero_drop_laws",
 ]]
 
-# The dev fixture caches are read only by native::tests::dev_laws
-# (dev_laws.rs Fixture). Seeding them is the slowest test input, so a leaf
-# that runs no dev law (an inventory, another dedicated case) does not wait
-# on them.
-DEV_CACHE_FILES = ["HIRSEL_DEV_TEST_CACHE", "HIRSEL_DEV_FAULT_CACHE"]
+# Fault cases have dedicated leaves. Ordinary CLI shards still run packed
+# and dedicated dev laws against the normal installation.
+DEV_FAULT_FILES = ["HIRSEL_PLACE_FAULT_INSTALL", "HIRSEL_DEV_FAULT_CACHE", "HIRSEL_DEV_FAULT_RUNTIME"]
 
-def without_dev_caches(common, case = None):
-    if case and case.startswith("native::tests::dev_laws::"):
+def without_dev_caches(common, case = None, ordinary = False):
+    files = common["files_env"]
+    if "HIRSEL_DEV_FAULT_CACHE" not in files and "HIRSEL_DEV_TEST_CACHE" not in files:
         return common
-    return dict(common, files_env = {key: value for key, value in common["files_env"].items() if key not in DEV_CACHE_FILES})
+    if case in DEV_FAULT_CASES:
+        omit = ["HIRSEL_DEV_TEST_CACHE"]
+    elif ordinary or case in DEV_SEEDED_CASES:
+        omit = DEV_FAULT_FILES
+    else:
+        omit = DEV_FAULT_FILES + ["HIRSEL_DEV_TEST_CACHE"]
+    return dict(common, files_env = {key: value for key, value in files.items() if key not in omit})
 
 def host_case_target(suite, requirement, case):
     """A host-routed case's leaf: `<suite>-<requirement>.<case path with :: as .>`.

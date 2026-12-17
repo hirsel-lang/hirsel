@@ -206,69 +206,45 @@ def hirsel_repro_install(name, hirsel, runtime, packages):
                   visibility = ["PUBLIC"])
 
 def _dev_fixture_cache_impl(ctx):
-    # The dev_laws fixture's compiler and code stores after the builds
-    # `hirsel dev` runs (dev_options.rs build_args and module_args) over the
-    # workspace dev_fixture.sh lays out, at each release and source variant the
-    # laws serve. The installed compiler runs them, as in the laws, so module
-    # builds publish the same prepared coverage. Objects are keyed by the
-    # compiler and the sources, never by paths, so the Fixture moves both stores
-    # into .hirsel-dev and the laws' builds hit them.
     libraries = ctx.actions.symlinked_dir("libraries", {
         src.short_path.removeprefix("core/"): src
         for src in ctx.attrs.libraries
     })
-    testdata = ctx.actions.symlinked_dir("testdata", {src.basename: src for src in ctx.attrs.testdata})
-    cache = ctx.actions.declare_output("cache", dir = True)
-    net = "Net=Listen 127.0.0.1/32 0-65535"
-    dedicated_net = net + ";UdpBind 127.0.0.1/32 32000-32000"
+    files = {src.basename: src for src in ctx.attrs.testdata}
+    base = ctx.actions.symlinked_dir("testdata", {name: src for name, src in files.items() if not name.startswith("dev_diff")})
     if ctx.attrs.dedicated:
-        net = dedicated_net
-    script = ctx.actions.write("seed.sh", [
-        "set -eu",
-        SCRATCH_SH,
-        'absolute() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }',
-        'compiler="$(cd "$1" && pwd)/hirsel"; libraries="$(cd "$2" && pwd)"; testdata="$(cd "$3" && pwd)"; runtime="$(absolute "$4")"',
-        'mkdir -p "$5"; cache="$(cd "$5" && pwd)"; work="$scratch"',
-        'export LLVM_SYS_231_PREFIX="$(cd "$6" && pwd)" TMPDIR="$work/tmp"; mkdir -p "$TMPDIR"',
-        '/bin/sh "$testdata/dev_fixture.sh" "$libraries" "$testdata" "$work/workspace"',
-        'dev="$work/workspace/runner/.hirsel-dev"; mkdir -p "$dev/stores/1/app" "$dev/code"; cd "$work/workspace"',
-        'place="$work/workspace/runner/dev_place.hirsel"',
-        'release() { sed "s/DEV_FIXTURE_RELEASE: u64 = 0u64/DEV_FIXTURE_RELEASE: u64 = $1u64/" "$testdata/dev_place.hirsel" > "$place"; }',
-        # build <backend> <Net grant> [flags]: the build `hirsel dev` gives its
-        # build child (dev_options.rs build_args), and with
-        # `--emit module --code-store` its packed module build (module_args).
-        'build() {',
-        '  backend="$1"; grant="$2"; shift 2',
-        '  XDG_CACHE_HOME="$cache" XDG_STATE_HOME="$cache/state" "$compiler" build "$work/workspace/runner" --store "$dev/compiler" --dir "$dev/stores/1/app"'
-        + ' --backend "$backend" --source-core --source-std --runtime "$runtime" --libraries "$work/workspace/libraries"'
-        + ' --set build.root_limit=1610612736 --set place.n_place=8388608'
-        + ' --grant Clock --grant Random --grant Telemetry --grant Tasks --grant Process --grant Stderr --grant "$grant"'
-        + ' "$@" --output "$work/place" > /dev/null',
-        '}',
-        'module() { build cranelift "$1" --emit module --code-store "$dev/code"; }',
-        # Each release the laws install (Fixture::release), and the release
-        # persistence_and_fencing reopens with --backend llvm.
-        'for r in {}; do release $r; build cranelift "{}"{}; done'.format(
-            "0 1 2 3 4" if ctx.attrs.dedicated else "0 1 2 3",
-            net,
-            "" if ctx.attrs.dedicated else '; module "{}"'.format(net),
-        ),
-        ': ' if ctx.attrs.dedicated else 'release 2; build llvm "{}"'.format(net),
-        # The diff laws' source (dev_diff_fixture.sh), served packed and,
-        # under Fixture::dedicated's grant, by the dedicated executor.
-        ': ' if ctx.attrs.dedicated else 'diff_source() {{ module "{0}"; module "{1}"; build cranelift "{1}"; }}; release 0; /bin/sh "$testdata/dev_diff_fixture.sh" "$testdata" "$place"; diff_source'.format(net, dedicated_net + ";Resolve localhost"),
-        # and after the calls laws' watch edit (dev_calls_law.rs).
-        ': ' if ctx.attrs.dedicated else 'awk \'!d && $0 == "    Ok(input.v)" { $0 = "    Ok(input.v + 1u64)"; d = 1 } 1\' "$place" > "$place.t"; mv "$place.t" "$place"; diff_source',
-        'mv "$dev/compiler" "$cache/compiler"; mv "$dev/code" "$cache/code"',
-    ])
-    llvm = ctx.attrs._llvm[DefaultInfo].default_outputs[0]
-    ctx.actions.run(
-        cmd_args("/bin/sh", script, ctx.attrs.install[DefaultInfo].default_outputs[0], libraries, testdata,
-                 ctx.attrs.runtime[DefaultInfo].default_outputs[0], cache.as_output(), llvm,
-                 hidden = ctx.attrs._llvm_libraries[DefaultInfo].default_outputs),
-        env = _product_env(ctx),
-        category = "dev_fixture_cache",
-    )
+        stages = [("fault-{}".format(r), base, str(r), ["fault"]) for r in range(5)]
+    else:
+        diff = ctx.actions.symlinked_dir("diff-testdata", files)
+        stages = [
+            ("release-0", base, "0", ["executable"]),
+            ("module-0", base, "0", ["module"]),
+        ] + [
+            ("release-{}".format(r), base, str(r), ["executable", "module"])
+            for r in range(1, 4)
+        ] + [
+            ("llvm-2", base, "2", ["llvm"]),
+            # UdpBind selects an executable before dev publishes a module.
+            ("diff", diff, "diff", ["module", "dedicated"]),
+            ("watch", diff, "watch", ["module", "dedicated"]),
+        ]
+
+    # Each action extends a private copy of the preceding compiler, code and
+    # XDG stores. The state directory holds the key for all of their packs.
+    cache = None
+    for index, (name, testdata, source, builds) in enumerate(stages):
+        previous = [cache] if cache != None else []
+        cache = ctx.actions.declare_output("cache" if index == len(stages) - 1 else "cache-" + name, dir = True)
+        ctx.actions.run(
+            cmd_args("/bin/sh", ctx.attrs._seed, ctx.attrs.install[DefaultInfo].default_outputs[0],
+                     libraries, testdata, ctx.attrs.runtime[DefaultInfo].default_outputs[0],
+                     cache.as_output(), ctx.attrs._llvm[DefaultInfo].default_outputs[0],
+                     source, previous, "--", builds,
+                     hidden = ctx.attrs._llvm_libraries[DefaultInfo].default_outputs),
+            env = _product_env(ctx),
+            category = "dev_fixture_cache",
+            identifier = name,
+        )
     return [DefaultInfo(default_output = cache)]
 
 _dev_fixture_cache = rule(
@@ -280,6 +256,7 @@ _dev_fixture_cache = rule(
         "dedicated": attrs.bool(default = False),
         "libraries": attrs.list(attrs.source()),
         "testdata": attrs.list(attrs.source()),
+        "_seed": attrs.source(default = "root//tools/buck2:dev_fixture_seed.sh"),
         "_llvm": attrs.dep(default = "root//tools/buck2/native-toolchain:llvm"),
         "_llvm_libraries": attrs.dep(default = "toolchains//:llvm-libraries"),
     },

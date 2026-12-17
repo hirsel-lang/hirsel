@@ -167,6 +167,53 @@ class ToolchainActions(unittest.TestCase):
                 self.assertCountEqual([Path(arg).name for arg in command.strip('[]').split(', ') if arg.endswith('.hpkg')],
                                       [f'{package}-1.hpkg' for package in archives])
 
+    def test_dev_fixture_stages_extend_one_store_per_installation(self):
+        normal = [('0', 'executable'), ('0', 'module')]
+        normal += [(str(r), 'executable', 'module') for r in range(1, 4)]
+        normal += [('2', 'llvm'), ('diff', 'module', 'dedicated'), ('watch', 'module', 'dedicated')]
+        fault = [(str(r), 'fault') for r in range(5)]
+        for target, install, runtime, expected in [
+                ('dev-fixture-cache', 'place-test-install', 'core-driver-runtime-pic', normal),
+                ('dev-fault-cache', 'place-fault-install', 'core-driver-fault-runtime-pic', fault)]:
+            with self.subTest(target=target):
+                actions = self.actions('checked', f'attrfilter(category, dev_fixture_cache, deps("//:{target}", 8))')
+                stages = {}
+                for row in actions.values():
+                    args = row['cmd'].strip('[]').split(', ')
+                    self.assertIn(f'__{install}__', args[2])
+                    self.assertIn(f'__{runtime}__', args[5])
+                    split = args.index('--')
+                    self.assertIn(split, (9, 10))
+                    previous = Path(args[9]).name if split == 10 else None
+                    self.assertNotIn(previous, stages)
+                    stages[previous] = (Path(args[6]).name, (args[8], *args[split + 1:]))
+                output = None
+                for build in expected:
+                    output, stage = stages.pop(output)
+                    self.assertEqual(stage, build)
+                self.assertEqual(output, "cache")
+                self.assertFalse(stages)
+
+    def test_dev_laws_only_depend_on_their_own_fixture(self):
+        dev = 'hirsel-cli-unittest-openat2.native.tests.dev_laws.'
+        normal = {'root//:dev-fixture-cache'}
+        fault = {'root//:dev-fault-cache'}
+        cases = {
+            'hirsel-cli-unittest-shard-1': normal,
+            'hirsel-cli-unittest-inventory': set(),
+            dev + 'commit_law.dev_save_pack_commit_budget': normal,
+            dev + 'package_dev_s1_recovers_before_store_install': fault,
+            dev + 'place_starter.workspace_serves_edits_and_restarts': set(),
+            dev + 'calls_law.dev_replay_runs_an_emitting_writer_on_its_pre_call_head_across_edits': set(),
+        }
+        targets = ['//:' + name for name in cases]
+        graph = json.loads(subprocess.check_output([
+            sync.ROOT / '.buck2/bin/buck2', 'uquery', 'set(' + ' '.join(targets) + ')',
+            '--json', '-a', r'^buck\.deps$'], cwd=sync.ROOT))
+        for name, expected in cases.items():
+            deps = set(graph['root//:' + name]['buck.deps'])
+            self.assertEqual(deps & (normal | fault), expected, name)
+
     def test_place_invalidation(self):
         from _support.place_install import target_hashes
 
