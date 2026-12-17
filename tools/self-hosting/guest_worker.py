@@ -1,6 +1,7 @@
 """Private compiler-worker inputs. The command stages the reference package for hirsel test."""
 
 from pathlib import Path
+import hashlib
 import re
 import shutil
 import sys
@@ -18,7 +19,7 @@ def worker_sources(compiler=bootstrap.PACKAGE):
     if selected != modules:
         raise bootstrap.Refused("guest archive input differs from the reader inventory")
     paths = [(reader / name, unit) for name, unit in selected]
-    for name in ("guest_worker.hirsel", "guest_overlay.hirsel", "guest_installed.hirsel"):
+    for name in ("guest_worker.hirsel", "guest_overlay.hirsel", "guest_installed.hirsel", "guest_resolve.hirsel"):
         paths.append((compiler / name, "guest_worker"))
     return tuple((path.relative_to(compiler.parent), unit, path.read_bytes()) for path, unit in paths)
 
@@ -39,6 +40,29 @@ def stage_reference(root, compiler=bootstrap.PACKAGE):
     for name in ("guest_inputs.hirsel", "guest_overlay_laws.hirsel"):
         shutil.copyfile(compiler / "tests" / name, package / name)
         rows.append(f'            ("{name}", "laws"),')
+    std = compiler.parents[1] / "core/std"
+    declared = bootstrap._list((std / "hirsel.hcfg").read_text(), "sources")
+    modules = {"codec", "codec_mismatch", "codec_sink", "codec_storage", "utf8", "int",
+               "key_sink", "sha256", "float", "crc64avro", "guest"}
+    inputs = []
+    found = set()
+    for path, module in re.findall(r'\("([^"]+)", "([^"]+)"\)', declared):
+        if module not in modules:
+            continue
+        found.add(module)
+        data = (std / path).read_bytes()
+        literal = "".join(f"\\x{b:02x}" for b in data)
+        digest = ", ".join(str(b) for b in hashlib.sha256(data).digest())
+        inputs.append(f'    guest_worker.StandardSource(path: "{path}", module: "{module}", '
+                      f'digest: [{digest}], text: b"{literal}"),')
+    if found != modules:
+        raise bootstrap.Refused(f"missing std inputs for guest laws: {sorted(modules - found)}")
+    identity = ", ".join(str(b) for b in producer.identity)
+    (package / "installation.hirsel").write_text(
+        'fn guest_library() -> List[guest_worker.StandardSource] {\n    [\n'
+        + "\n".join(inputs) + '\n    ]\n}\n'
+        + f'fn producer_identity() -> Inline[u8, 32] {{ [{identity}] }}\n')
+    rows.append('            ("installation.hirsel", "laws"),')
     text = (compiler / "hirsel.hcfg").read_text()
     deps = text[text.index("        dependencies: Some(["):text.index("    program: Some(")]
     header = producer.manifest.rstrip().removesuffix(")").rstrip()

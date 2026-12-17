@@ -194,3 +194,175 @@ fn guest_installed_supply_is_pinned_before_binding() -> Result[(), ()] {
     assert(denied == ("", "bad package name \"claim_rule\""))
     Ok(())
 }
+
+fn installation() -> guest_worker.Installation {
+    let mut env = worker_environment()
+    env.compiler = producer_identity()
+    guest_worker.Installation(
+        running: content.Release(major: 0, minor: 0, patch: 0),
+        environment: take env,
+        standard: guest_library(),
+        registrations: map.new(),
+        packages: map.new(),
+    )
+}
+
+fn packed_call(
+    app: guest_worker.Installation,
+    source: String,
+    steps: u64,
+    cap: u64,
+    accepted: Bytes,
+) -> Result[guest_worker.GuestCall, guest_worker.GuestIssue] {
+    let frame = worker_frame(source, word_guest_pin(), "tick", b"\x29\0\0\0\0\0\0\0", steps, cap)
+    framed_call(app, take frame, accepted)
+}
+
+fn framed_call(
+    app: guest_worker.Installation,
+    take frame: Bytes,
+    accepted: Bytes,
+) -> Result[guest_worker.GuestCall, guest_worker.GuestIssue] {
+    let mut data = take frame
+    list.append(mut data, packed_bot())
+    let Ok(take s) = guest_worker.read(take data, 1048576) else {
+        fail("read")
+    }
+    let Ok(take job) = guest_worker.prepare(s, app, 1048576) else {
+        fail("prepare")
+    }
+    guest_worker.evaluate_code(take job, accepted, 1048576)
+}
+
+@test
+fn guest_archive_executes_the_bound_export_and_recharges_hits() -> Result[(), ()] {
+    let mut app = installation()
+    let spin =
+        #|pub fn tick(n: u64) -> u64 {
+        #|    let mut i: u64 = 0
+        #|    while i < n {
+        #|        i += 1
+        #|    }
+        #|    i + 1
+        #|}
+        #|
+    let (take r, take record) = match packed_call(app, spin, 941, 3904, b"") {
+        Ok(
+            guest_worker.GuestCall(run: take r, hit: false, staged: Some(take record)),
+        ) => (take r, take record),
+        Error(Prepare(Check(e))) => fail(clone(e.message)),
+        Error(Prepare(Parse(_))) => fail("parse"),
+        Error(Prepare(Binding(Lower(Expression(_))))) => fail("expression"),
+        _ => fail("cold"),
+    }
+    let answer = b"\x2a\0\0\0\0\0\0\0"
+    assert(r.outcome == Ok(clone(answer)) && r.spent == 941 && r.peak == 3904)
+    check_reply(r, 0, answer)
+    for (
+        steps,
+        cap,
+        tag,
+        body,
+    ) in [
+        (941u64, 3904u64, 0u8, clone(answer)),
+        (940u64, 3904u64, 12u8, b""),
+        (941u64, 3903u64, 13u8, b""),
+    ] {
+        let Ok(
+            guest_worker.GuestCall(run: take warm, hit: true, staged: None),
+        ) = packed_call(app, spin, steps, cap, record) else {
+            fail("warm")
+        }
+        check_reply(warm, tag, body)
+        if tag != 13 {
+            assert(warm.spent == steps)
+        }
+    }
+    let forbidden = "pub fn tick(n: u64) -> u64 { let _ = unique.new()\n n }"
+    let Error(
+        Prepare(Binding(Lower(Admission(Code(why))))),
+    ) = packed_call(app, forbidden, 941, 3904, record) else {
+        fail("admitted")
+    }
+    assert(
+        why
+            == "it reaches unique.new, on the closed list, in foo.bar/bot@1/bot/tick called by foo.bar/bot@1/bot/tick$callable[fn(u64) -> u64] called by foo.bar/bot@1/hirsel_evaluate/run",
+    )
+    let s = submitted(packed_bot(), [("std.guest.hirsel", "")])
+    let Error(Scope(id)) = guest_worker.prepare(s, app, 1048576) else {
+        fail("package alias")
+    }
+    assert(id == "foo.bar/bot@1")
+    let path = clone(app.standard[0u64].path)
+    app.standard[0u64].text = b""
+    let Error(Service(issue)) = guest_worker.prepare(s, app, 1048576) else {
+        fail("stale std")
+    }
+    assert(issue == "installed std@1: source digest mismatch for \(path)")
+    Ok(())
+}
+
+@test
+fn guest_archive_unit_rechecks_selection_and_preserves_metered_failures() -> Result[(), ()] {
+    let mut app = installation()
+    let source = "pub fn tick(_input: ()) {}"
+    let pin = unit_guest_pin()
+    let frame = worker_frame(source, pin, "tick", b"", 363, 3328)
+    let Ok(
+        guest_worker.GuestCall(run: take r, hit: false, staged: Some(take record)),
+    ) = framed_call(app, clone(frame), b"") else {
+        fail("unit")
+    }
+    assert(r.outcome == Ok(b"") && r.spent == 363 && r.peak == 3328)
+    check_reply(r, 0, b"")
+    for (
+        steps,
+        cap,
+        code,
+    ) in [(363u64, 3328u64, 0u8), (362u64, 3328u64, 12u8), (363u64, 3327u64, 13u8)] {
+        let request = worker_frame(source, pin, "tick", b"", steps, cap)
+        let Ok(
+            guest_worker.GuestCall(run: take warm, hit: true, staged: None),
+        ) = framed_call(app, clone(request), record) else {
+            fail("hit")
+        }
+        check_reply(warm, code, b"")
+        if code != 13 {
+            assert(warm.spent == steps)
+        }
+        if code != 0 {
+            let Ok(take cold) = framed_call(app, clone(request), b"") else {
+                fail("miss")
+            }
+            assert(!cold.hit && cold.staged == Some(clone(record)))
+            assert(
+                cold.run.spent == warm.spent
+                    && cold.run.peak == warm.peak
+                    && cold.run.outcome == warm.outcome,
+            )
+        }
+    }
+    let malformed = worker_frame(source, pin, "tick", b"a", 10000, 10000)
+    let Ok(
+        guest_worker.GuestCall(run: take bad, hit: true, staged: None),
+    ) = framed_call(app, take malformed, record) else {
+        fail("bad input")
+    }
+    assert(bad.outcome == Error(Failed) && bad.causes == ["the evaluate input does not decode"])
+    check_reply(bad, 14, b"\x01\0\0\0\x22\0\0\0the evaluate input does not decode")
+    let wrong = worker_frame(source, word_guest_pin(), "tick", b"", 363, 3328)
+    let Error(
+        Prepare(Binding(Pin(site: Some(_), declared: Some(actual)))),
+    ) = framed_call(app, take wrong, record) else {
+        fail("wrong pin")
+    }
+    assert(actual == "fn(())->()")
+    app.environment.prices = [11u8; 32]
+    let Ok(
+        guest_worker.GuestCall(run: take changed, hit: false, staged: Some(take newer)),
+    ) = framed_call(app, take frame, record) else {
+        fail("prices")
+    }
+    assert(newer != record && changed.spent == 363 && changed.peak == 3328)
+    Ok(())
+}
