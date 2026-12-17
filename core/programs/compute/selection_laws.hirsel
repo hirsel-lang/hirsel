@@ -24,3 +24,213 @@ fn zero_observation_cannot_decay_a_peak_below_cold_cost() -> Result[(), ()] {
     assert(warm == 3000000)
     Ok(())
 }
+
+// Start from the worker's funding vector, independently of the desk's
+// counters. An absent, repeated or misaddressed ordinal cannot be hidden
+// by an equal aggregate. Replay each unit before comparing all buckets.
+fn conserved(funding: List[protocol.Credit[u64, u64]], rows: List[CreditEvent[u64, u64]]) -> bool {
+    let mut units: Map[protocol.Credit[u64, u64], pool.State] = map.new()
+    let mut refusals = 0u64
+    for i in 0 .. list.len(rows) {
+        match rows[i] {
+            PoolDelta(d) => {
+                let id = d.reservation_id
+                if d.pool.desk_session != 7 || d.units != 1 || !std.list.contains(funding, id) {
+                    return false
+                }
+                let previous = map.remove(mut units, id)
+                if d.cause == Funded {
+                    if previous != None || d.from_state != Available || d.to_state != Available {
+                        return false
+                    }
+                } else {
+                    if previous != Some(d.from_state) {
+                        return false
+                    }
+                    match (d.cause, d.from_state, d.to_state) {
+                        (SendRefused, Available, Available) => {
+                            refusals += 1
+                        },
+                        (ReserveAccepted, Available, Reserved)
+                            | (Settled, Reserved, Spent)
+                            | (Returned, Available, Spent)
+                            | (Returned, Stranded, Spent)
+                            | (Superseded, Available, Spent)
+                            | (Lost, Reserved, Stranded)
+                            | (Lost, Available, Stranded) => (),
+                        _ => return false,
+                    }
+                }
+                map.insert(mut units, id, d.to_state)
+            },
+            PoolReconciled(observed) => {
+                if i + 1 != list.len(rows) || map.len(units) != list.len(funding) || refusals != 1 {
+                    return false
+                }
+                let mut expected = pool.PoolReconciled(
+                    pool: WorkerCredits(desk_session: 7),
+                    funded: list.len(funding),
+                    available: 0,
+                    reserved: 0,
+                    spent: 0,
+                    stranded: 0,
+                )
+                for (_, state) in units {
+                    match state {
+                        Available => {
+                            expected.available += 1
+                        },
+                        Reserved => {
+                            expected.reserved += 1
+                        },
+                        Spent => {
+                            expected.spent += 1
+                        },
+                        Stranded => {
+                            expected.stranded += 1
+                        },
+                    }
+                }
+                return observed == expected
+            },
+        }
+    }
+    false
+}
+
+fn ordinal(host: u64, run: u64, slot: u64, serial: u64) -> protocol.Credit[u64, u64] {
+    protocol.Credit(host, run, slot, serial, owner_epoch: 1, desk_session: 7)
+}
+
+fn offered(c: protocol.Credit[u64, u64]) -> Event[u64, u64] {
+    Offer(protocol.Offer(credit: c, class_id: 0, principals: [1]), c.run)
+}
+
+fn ask_at(conn: u64) -> Event[u64, u64] {
+    Demand(Ask(connection: conn, class_id: 0, principal: 1, version: 1, count: 2))
+}
+
+@test
+fn worker_credit_reconciles_after_crash() -> Result[(), ()] {
+    let cfg = Config(
+        session: 7,
+        workers: 2,
+        slots_per_worker: 2,
+        initial_ns: [10],
+        connections: 2,
+        pending_per_connection: 4,
+        pending_per_principal: 4,
+        grants_per_connection: 4,
+        grants_per_principal: 4,
+        shares: [Share(principal: 1, weight: 1)],
+    )
+    let a = ordinal(1, 1, 0, 1)
+    let b = ordinal(1, 1, 0, 2)
+    let c = ordinal(1, 1, 0, 3)
+    let d = ordinal(1, 1, 0, 4)
+    let e = ordinal(1, 1, 0, 5)
+    let f = ordinal(1, 1, 1, 6)
+    let g = ordinal(2, 1, 0, 1)
+    let h = ordinal(2, 1, 1, 2)
+    let fresh = ordinal(1, 2, 0, 1)
+    let funding: List[protocol.Credit[u64, u64]] = [a, b, c, d, e, f, g, h, fresh]
+    let events: List[
+        Event[u64, u64],
+    ] = [
+        Attach(1, 1, 1),
+        Assume(1, 1, 1, 1),
+        Connect(1),
+        ask_at(1),
+        offered(a),
+        // Refuse the first send below, then retry the same ordinal.
+        Pop(0, 1, 0),
+        Settle(1, a),
+        Settle(1, a),
+        offered(b),
+        Withdraw(b, 1),
+        Withdraw(b, 1),
+        offered(b),
+        offered(c),
+        offered(d),
+        Pop(0, 1, 0),
+        Disconnect(1),
+        Withdraw(d, 1),
+        Connect(2),
+        ask_at(2),
+        offered(e),
+        Pop(0, 1, 0),
+        offered(f),
+        Attach(2, 1, 1),
+        Assume(2, 1, 1, 1),
+        offered(g),
+        // Lose the first worker with one grant and one ungranted offer.
+        WorkerDown(1, 1),
+        WorkerDown(1, 1),
+        Settle(2, e),
+        Pop(0, 1, 0),
+        offered(h),
+        Attach(1, 2, 2),
+        Assume(1, 2, 2, 1),
+        offered(fresh),
+        Withdraw(e, 1),
+    ]
+    let mut trace: Option[CreditTrace[u64, u64]] = Some(capture(32))
+    let mut desk: State[u64, u64] = init(take cfg)
+    let mut refused = false
+    for event in events {
+        if let Pop(..) = event {
+            if !refused {
+                let mut channel = ()
+                let result = try_pop_observed(
+                    mut desk,
+                    0,
+                    1,
+                    0,
+                    mut channel,
+                    fn(mut _channel, _ask, _token) {
+                        false
+                    },
+                    mut trace,
+                )
+                if let Some(_) = result {
+                    fail("refused send became a grant")
+                }
+                refused = true
+            }
+        }
+        let (next, _) = step_observed(take desk, clone(event), mut trace)
+        desk = take next
+    }
+    let mut log = option.unwrap(take trace)
+    reconcile(desk, mut log)
+    let mut tape: Option[
+        std.sim.trace.Tape[CreditEvent[u64, u64], Never, ()],
+    ] = Some(result.unwrap(std.sim.trace.start(7)))
+    result.unwrap(project(log, mut tape))
+    let mut text = string.new()
+    result.unwrap(std.sim.trace.ndjson(option.unwrap(take tape), mut text))
+    assert(string.contains(text, "PoolDelta") && string.contains(text, "PoolReconciled"))
+    assert(conserved(funding, log.rows))
+    // Nine offers, one refusal, four grants, four exhausted ordinals,
+    // three losses and one recovery. Check all rows reached the tape.
+    assert(list.len(log.rows) == 22 && string.contains(text, "\"index\":21,"))
+    let PoolReconciled(balance) = log.rows[list.len(log.rows) - 1] else {
+        fail("missing recovery balance")
+    }
+    // a..d exhausted, e and f uncertain, g reserved, h and fresh ready.
+    assert(
+        balance.funded == 9
+            && balance.available == 2
+            && balance.reserved == 1
+            && balance.spent == 4
+            && balance.stranded == 2,
+    )
+    // Drop each observation separately, including the final debit before
+    // loss. The trace must detect missing stutters and missing charges.
+    for i in 0 .. list.len(log.rows) {
+        let mut damaged = clone(log.rows)
+        let _ = list.remove(mut damaged, i)
+        assert(!conserved(funding, damaged))
+    }
+    Ok(())
+}

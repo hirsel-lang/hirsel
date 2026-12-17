@@ -315,6 +315,43 @@ and removes the granted credit from every eligible bucket. Refusal leaves
 all of them unchanged. Neither a timing report nor a sampled pair can
 create a right, deny an available credit or change a placement miss.
 
+### Observing worker-credit conservation
+
+The desk is the sole writer of the local `WorkerCredits(desk_session)` pool.
+One unit is one admitted worker-funded ordinal, identified by the exact
+`Credit(host, run, slot, serial, owner_epoch, desk_session)`. Configured
+slots, principal rights and duplicate offers contribute no funding.
+Start capture with the empty desk and retain it across worker and
+dispatcher restarts. A new desk session starts a different pool.
+
+The reducer emits ordered `PoolDelta(pool, reservation_id, from_state,
+to_state, units, cause)` observations through the simulation trace.
+Each carries one unit. The following transitions apply.
+
+| Cause | From | To |
+|---|---|---|
+| Funded | Available at first admission | Available |
+| SendRefused | Available | Available |
+| ReserveAccepted | Available | Reserved |
+| Settled | Reserved | Spent |
+| Returned | Available, Reserved or Stranded | Spent |
+| Superseded | Available or Reserved | Spent |
+| Lost | Available or Reserved | Stranded |
+
+Reservation and grant transport acceptance are atomic. A proven refusal
+leaves the ordinal available. Settlement, definitive withdrawal and
+supersession exhaust that ordinal's desk authority. None establishes a
+worker redemption or returns a principal right. After loss the desk
+keeps the unit charged, even when it sends Abandon. An exact live worker
+withdrawal can close a stranded ordinal. A new offer funds only its own
+ordinal. Repeated and stale notifications cause no transition.
+
+After recovery project one `PoolReconciled(pool, funded, available,
+reserved, spent, stranded)` for the whole session. Compare replay from
+independently witnessed offers with the recovered totals. The four
+balances partition funding. Local observations grant no authority and
+add no transport messages.
+
 ### Worker slot machine and retirement
 
 Worker transitions are serialized per worker and clock-free for safety; timers enter only as

@@ -70,7 +70,7 @@ type Entry[H: key + shareable, R: key + shareable]: codec {
     stream: u64,
     class_id: u64,
     positions: List[Position],
-    available: bool,
+    status: pool.State,
     granted: Option[GrantOwner]
 }
 
@@ -86,6 +86,9 @@ pub type State[H: key + shareable, R: key + shareable]: codec {
     pending: Map[u64, u64],
     waiting_count: u64,
     ready_count: List[u64],
+    funded: u64,
+    spent: u64,
+    stranded: u64,
     scale: u64,
     head_tags: Map[u64, Head],
     weights: Map[u64, u64],
@@ -214,6 +217,9 @@ pub fn init[H: key + shareable, R: key + shareable](take config: Config) -> Stat
         pending: map.new(),
         waiting_count: 0,
         ready_count: take ready_count,
+        funded: 0,
+        spent: 0,
+        stranded: 0,
         scale: scale,
         head_tags: map.new(),
         weights: take weights,
@@ -281,7 +287,20 @@ fn retire[H: key + shareable, R: key + shareable](
     mut s: State[H, R],
     id: u64,
     mut entry: Entry[H, R],
+    cause: Cause,
+    mut trace: Option[CreditTrace[H, R]],
 ) {
+    // A withdrawn ordinal can arrive before the offer. Its tombstone and
+    // repeated terminal notifications must not consume any more funding.
+    if entry.status == Spent || (entry.status == Stranded && cause != Returned) {
+        return
+    }
+    let next: pool.State = match cause {
+        ReserveAccepted => Reserved,
+        Lost => Stranded,
+        _ => Spent,
+    }
+    delta(mut trace, entry.credit, entry.status, next, cause)
     for position in entry.positions {
         let pid = position.principal
         let pos = position.index
@@ -303,10 +322,19 @@ fn retire[H: key + shareable, R: key + shareable](
         }
     }
     entry.positions = list.new()
-    if entry.available {
+    if entry.status == Available {
         s.ready_count[entry.class_id] -= 1
-        entry.available = false
     }
+    // Terminal totals belong to this session even after slot reuse.
+    if entry.status == Stranded {
+        s.stranded -= 1
+    }
+    if next == Stranded {
+        s.stranded += 1
+    } else if next == Spent {
+        s.spent += 1
+    }
+    entry.status = next
     if let Some(ask) = entry.granted {
         touch(mut s, ask.principal)
         if let Some(row) = map.remove(mut s.connections, ask.connection) {
@@ -365,6 +393,7 @@ fn update_offer[H: key + shareable, R: key + shareable](
     stream: u64,
     class_id: u64,
     principals: List[u64],
+    mut trace: Option[CreditTrace[H, R]],
 ) {
     if !same_stream(s, credit, stream) || class_id >= list.len(s.config.initial_ns) {
         return
@@ -379,7 +408,7 @@ fn update_offer[H: key + shareable, R: key + shareable](
     }
     if let Some(old) = list.set(mut s.entries, id, None) {
         let mut entry = take old
-        retire(mut s, id, mut entry)
+        retire(mut s, id, mut entry, Superseded, mut trace)
     }
     let mut positions: List[Position] = list.new()
     for principal in principals {
@@ -395,6 +424,8 @@ fn update_offer[H: key + shareable, R: key + shareable](
             touch(mut s, principal)
         }
     }
+    delta(mut trace, credit, Available, Available, Funded)
+    s.funded += 1
     s.ready_count[class_id] += 1
     s.entries[
         id
@@ -403,7 +434,7 @@ fn update_offer[H: key + shareable, R: key + shareable](
         stream: stream,
         class_id: class_id,
         positions: take positions,
-        available: true,
+        status: Available,
         granted: None,
     ))
 }
@@ -412,6 +443,8 @@ fn withdraw[H: key + shareable, R: key + shareable](
     mut s: State[H, R],
     credit: protocol.Credit[H, R],
     stream: u64,
+    cause: Cause,
+    mut trace: Option[CreditTrace[H, R]],
 ) {
     if !same_stream(s, credit, stream) {
         return
@@ -425,7 +458,12 @@ fn withdraw[H: key + shareable, R: key + shareable](
             s.entries[id] = Some(take entry)
             return
         }
-        retire(mut s, id, mut entry)
+        let reason = if entry.credit == credit {
+            cause
+        } else {
+            Superseded
+        }
+        retire(mut s, id, mut entry, reason, mut trace)
     }
     // Keep the ordinal even when withdrawal beat the offer to the desk.
     s.entries[
@@ -435,7 +473,7 @@ fn withdraw[H: key + shareable, R: key + shareable](
         stream: stream,
         class_id: 0,
         positions: list.new(),
-        available: false,
+        status: Spent,
         granted: None,
     ))
 }
@@ -444,6 +482,7 @@ fn detach[H: key + shareable, R: key + shareable](
     mut s: State[H, R],
     first_slot: u64,
     mut out: List[Action[H, R]],
+    mut trace: Option[CreditTrace[H, R]],
 ) {
     for id in first_slot .. first_slot + s.config.slots_per_worker {
         if let Some(old) = list.set(mut s.entries, id, None) {
@@ -451,7 +490,7 @@ fn detach[H: key + shareable, R: key + shareable](
             if let Some(_) = entry.granted {
                 list.push(mut out, Abandon(clone(entry.credit)))
             }
-            retire(mut s, id, mut entry)
+            retire(mut s, id, mut entry, Lost, mut trace)
             s.entries[id] = Some(take entry)
         }
     }
@@ -646,10 +685,15 @@ fn grant_slot[H: key + ordered + shareable, R: key + shareable](
     )
 }
 
-fn grant[H: key + shareable, R: key + shareable](mut s: State[H, R], ask: Ask, id: u64) {
+fn grant[H: key + shareable, R: key + shareable](
+    mut s: State[H, R],
+    ask: Ask,
+    id: u64,
+    mut trace: Option[CreditTrace[H, R]],
+) {
     let bucket = (ask.class_id, ask.principal)
     let mut entry = option.unwrap(list.set(mut s.entries, id, None))
-    retire(mut s, id, mut entry)
+    retire(mut s, id, mut entry, ReserveAccepted, mut trace)
     let mut conn = option.unwrap(map.remove(mut s.connections, ask.connection))
     let left = option.unwrap(map.get(conn.asks, bucket)).count - 1
     map.insert(mut conn.asks, bucket, Demand(version: ask.version, count: left))
@@ -736,13 +780,26 @@ pub fn try_pop[H: key + ordered + shareable, R: key + shareable, T](
     mut transport: T,
     send: fn(mut T, Ask, protocol.Credit[H, R]) -> bool,
 ) -> Option[Action[H, R]] {
+    let mut trace: Option[CreditTrace[H, R]] = None
+    try_pop_observed(mut s, class_id, principal, now_ns, mut transport, send, mut trace)
+}
+
+pub fn try_pop_observed[H: key + ordered + shareable, R: key + shareable, T](
+    mut s: State[H, R],
+    class_id: u64,
+    principal: u64,
+    now_ns: u64,
+    mut transport: T,
+    send: fn(mut T, Ask, protocol.Credit[H, R]) -> bool,
+    mut trace: Option[CreditTrace[H, R]],
+) -> Option[Action[H, R]] {
     if let Some((ask, tag)) = select_head(s) {
         let (id, seed) = grant_slot(s, ask, now_ns)
         let credit: protocol.Credit[H, R] = {
             let Some(entry) = s.entries[id] else {
                 fail("ready grant has no offer")
             }
-            if !entry.available
+            if entry.status != Available
                 || entry.class_id != ask.class_id
                 || !includes_principal(entry.positions, ask.principal)
                 || !same_stream(s, entry.credit, entry.stream) {
@@ -751,6 +808,7 @@ pub fn try_pop[H: key + ordered + shareable, R: key + shareable, T](
             clone(entry.credit)
         }
         if !send(mut transport, ask, credit) {
+            delta(mut trace, credit, Available, Available, SendRefused)
             return None
         }
         s.seed = seed
@@ -762,7 +820,7 @@ pub fn try_pop[H: key + ordered + shareable, R: key + shareable, T](
             }
             s.head_tags = take advanced
         }
-        grant(mut s, ask, id)
+        grant(mut s, ask, id, mut trace)
         update_tags(mut s)
         Some(Grant(ask, take credit))
     } else if class_id < list.len(s.ready_count)
@@ -777,6 +835,15 @@ pub fn try_pop[H: key + ordered + shareable, R: key + shareable, T](
 pub fn step[H: key + ordered + shareable, R: key + shareable](
     take state: State[H, R],
     take ev: Event[H, R],
+) -> (State[H, R], List[Action[H, R]]) {
+    let mut trace: Option[CreditTrace[H, R]] = None
+    step_observed(take state, take ev, mut trace)
+}
+
+pub fn step_observed[H: key + ordered + shareable, R: key + shareable](
+    take state: State[H, R],
+    take ev: Event[H, R],
+    mut trace: Option[CreditTrace[H, R]],
 ) -> (State[H, R], List[Action[H, R]]) {
     let mut s = take state
     let mut out: List[Action[H, R]] = list.new()
@@ -801,7 +868,7 @@ pub fn step[H: key + ordered + shareable, R: key + shareable](
                             list.push(mut s.entries, None)
                         }
                     } else {
-                        detach(mut s, first_slot, mut out)
+                        detach(mut s, first_slot, mut out, mut trace)
                     }
                     map.insert(
                         mut s.workers,
@@ -829,7 +896,7 @@ pub fn step[H: key + ordered + shareable, R: key + shareable](
                 None => None,
             }
             if let Some(first_slot) = changed {
-                detach(mut s, first_slot, mut out)
+                detach(mut s, first_slot, mut out, mut trace)
                 map.insert(
                     mut s.workers,
                     take host,
@@ -855,15 +922,22 @@ pub fn step[H: key + ordered + shareable, R: key + shareable](
             if let Some(take old) = take retiring {
                 let mut row = take old
                 row.live = false
-                detach(mut s, row.first_slot, mut out)
+                detach(mut s, row.first_slot, mut out, mut trace)
                 map.insert(mut s.workers, take host, take row)
             }
         },
         Offer(
             offer,
             stream,
-        ) => update_offer(mut s, clone(offer.credit), stream, offer.class_id, offer.principals),
-        Withdraw(credit, stream) => withdraw(mut s, credit, stream),
+        ) => update_offer(
+            mut s,
+            clone(offer.credit),
+            stream,
+            offer.class_id,
+            offer.principals,
+            mut trace,
+        ),
+        Withdraw(credit, stream) => withdraw(mut s, credit, stream, Returned, mut trace),
         Connect(conn) => {
             if conn > s.last_connection && map.len(s.connections) < s.config.connections {
                 map.insert(
@@ -884,7 +958,7 @@ pub fn step[H: key + ordered + shareable, R: key + shareable](
         Pop(class_id, principal, now_ns) => {
             let mut local = ()
             let action = option
-                .unwrap(try_pop(
+                .unwrap(try_pop_observed(
                 mut s,
                 class_id,
                 principal,
@@ -893,6 +967,7 @@ pub fn step[H: key + ordered + shareable, R: key + shareable](
                 fn(mut _local, _ask, _credit) {
                     true
                 },
+                mut trace,
             ))
             list.push(mut out, take action)
             return (take s, take out)
@@ -911,7 +986,7 @@ pub fn step[H: key + ordered + shareable, R: key + shareable](
                     None => None,
                 }
                 if let Some(session) = stream {
-                    withdraw(mut s, credit, session)
+                    withdraw(mut s, credit, session, Settled, mut trace)
                 }
             }
         },
@@ -929,7 +1004,7 @@ pub fn step[H: key + ordered + shareable, R: key + shareable](
                     let id: u64 = index
                     let mut entry = option.unwrap(list.set(mut s.entries, id, None))
                     list.push(mut out, Abandon(clone(entry.credit)))
-                    retire(mut s, id, mut entry)
+                    retire(mut s, id, mut entry, Lost, mut trace)
                     s.entries[id] = Some(take entry)
                 }
             }
