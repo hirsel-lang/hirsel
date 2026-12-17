@@ -881,7 +881,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         if consuming {
             self.end_owners(source_owners, None, false, n);
         }
-        self.unfreeze(freezes, |_| None);
+        let depth = self.depth;
+        self.unfreeze(freezes, |h| match h {
+            Hold::View(Extent::Block(d)) | Hold::Lent(d) if d <= depth => Some(h),
+            _ => None,
+        });
         (UNIT, None)
     }
     fn load_at_address(&mut self, address: AddressId, ty: TyId, n: NodeId) -> Option<ValueId> {
