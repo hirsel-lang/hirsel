@@ -1,6 +1,6 @@
 #[path = "../../core/front/support/cases.rs"]
 mod cases;
-#[path = "src/catalogue_source.rs"]
+#[path = "build/catalogue_source.rs"]
 mod source;
 use cases::DiagnosticExpectation;
 use std::{

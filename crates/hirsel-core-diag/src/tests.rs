@@ -1,5 +1,5 @@
 use super::*;
-#[path = "catalogue_source.rs"]
+#[path = "../build/catalogue_source.rs"]
 mod source;
 use std::{
     collections::BTreeSet,
@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use syn::visit::Visit;
-#[path = "production.rs"]
+#[path = "../tests/support/production.rs"]
 mod production;
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
