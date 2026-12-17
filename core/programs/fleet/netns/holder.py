@@ -37,27 +37,78 @@ def kit_identity(kit):
     return digest
 
 
-def snapshot(ctx, binding):
-    """One served Store pin. Do not combine pages from separate invocations."""
+def snapshot(ctx, binding, collection):
     kit, state = Path(binding['kit']), Path(binding['state'])
-    group, collection = binding['group'], binding['collection']
+    group = binding['group']
     if (not kit.is_absolute() or not state.is_absolute() or not re.fullmatch(r'group:[^@]+@[1-9][0-9]*', group)
-            or not collection or collection.startswith('-')):
-        raise ValueError('expected an absolute kit and state, pinned group and effect collection')
-    result = ctx.exec(HOST, [kit / 'hirsel', 'store', 'rows', group, collection, '--state', state, '--json'], 10)
-    if result.returncode:
-        raise RuntimeError(f'holder Store read failed (exit {result.returncode})')
-    page = json.loads(result.stdout)['result']
+            or binding['collection'] != 'effects'):
+        raise ValueError('expected an absolute kit and state, pinned group and effects collection')
+
+    def read(verb, *args):
+        argv = [kit / 'hirsel', 'store', verb, group, *args, '--state', state]
+        if verb == 'rows':
+            argv.append('--json')
+        result = ctx.exec(HOST, argv, 10)
+        if result.returncode:
+            raise RuntimeError(f'holder Store read failed (exit {result.returncode})')
+        return result.stdout
+
+    def head():
+        match = re.fullmatch(r'store ([0-9a-f]{32}) head ([0-9]+)', read('inspect').splitlines()[0])
+        if not match:
+            raise ValueError('missing holder Store identity')
+        return dict(store=match[1], revision=int(match[2]))
+
+    # Hosted rows pin latest but omit its revision. Only a stable head identifies the read.
+    pin = head()
+    page = json.loads(read('rows', collection))['result']
     if page.get('next') is not None or not isinstance(page['rows'], list):
         raise ValueError('incomplete holder Store snapshot')
-    rows = []
-    for row in page['rows']:
+    if pin != head():
+        return None
+    return dict(collection=collection, **pin), page['rows']
+
+
+def work_rows(decisions, effects):
+    work = {}
+    for row in decisions:
         key, value = row['key'], row['value']
-        if not re.fullmatch(r'0|[1-9][0-9]*', key) or (rows and int(key) <= rows[-1]['sequence']):
+        require_strings(row, 'key')
+        require_strings(value, 'attempt', 'work', 'outcome')
+        if key in work or value['outcome'] not in ('accepted', 'refused', 'no_effect'):
+            raise ValueError('invalid terminal holder decision')
+        work[key] = value
+    rows = []
+    for row in effects:
+        key, value = row['key'], row['value']
+        if not re.fullmatch(r'[1-9][0-9]*', key) or (rows and int(key) <= rows[-1]['sequence']):
             raise ValueError('holder effect sequence must be unique and increasing')
-        require_strings(value, *BINDING, 'effect', 'work')
-        rows.append(dict(sequence=int(key), **{k: value[k] for k in (*BINDING, 'effect', 'work')}))
-    return rows
+        require_strings(value, 'attempt', 'effect', 'work')
+        rows.append(dict(value, sequence=int(key)))
+    return work, rows
+
+
+def client_records(ctx):
+    path = ctx.log('client')
+    if not path.exists():
+        return
+    with path.open('rb') as stream:
+        for line in stream:
+            tag, _, payload = line.partition(b' ')
+            if tag not in (b'client-attempt', b'client-answer') or not line.endswith(b'\n'):
+                continue
+            value = json.loads(payload)
+            require_strings(value, 'attempt', 'work')
+            fields = {'operation', 'attempt', 'work'}
+            if tag == b'client-answer':
+                fields.add('outcome')
+                if value.get('outcome') not in ('accepted', 'refused', 'no_effect'):
+                    raise ValueError('invalid client outcome')
+            if set(value) != fields or value['operation'] != 'work':
+                raise ValueError('invalid client work record')
+            yield dict(observation='effects', kind='identity', host='client', grant=None,
+                       outcome=value.get('outcome'), attempt=value['attempt'],
+                       detail=dict(event=tag.decode(), work=value['work']))
 
 
 def answers(ctx, phase):
@@ -76,6 +127,8 @@ def answers(ctx, phase):
                 break
             answer = json.loads(line.removeprefix(b'holder-answer '))
             require_strings(answer, *BINDING, 'operation', 'outcome')
+            if answer['operation'] not in ('session', 'reconnect'):
+                raise ValueError('only the decisions table records work')
             events.append(answer)
     return events
 
@@ -90,10 +143,6 @@ def decision(answer, phase, withdrawn, restarted):
         # A session has no Store write obligation.
         name, kind = 'effects', 'identity'
         detail.update(effect='session')
-    elif operation == 'work':
-        require_strings(answer, 'work')
-        name = 'pre_withdrawal_once'
-        detail.update(work=answer['work'])
     elif operation == 'reconnect':
         if outcome != 'accepted':
             require_strings(answer, 'reason')
@@ -130,10 +179,26 @@ def observe(ctx, phase):
     restarted = any(r['source'] == 'harness' and r['host'] == HOST and r['phase'] == 'restart'
                     and r['kind'] == 'process' and r['outcome'] == 'stopped' for r in ctx.records)
     prior = [r for r in ctx.records if r['source'] == SR]
-    seen = [r for r in prior if r['kind'] in ('identity', 'decision')]
+    seen = [r for r in prior if r['detail'].get('effect') == 'session' or
+            (r['kind'] == 'decision' and r['observation'] == 'reconnect_refused')]
     previous = [r['detail']['row'] for r in prior if r['kind'] == 'delivery']
-    rows = snapshot(ctx, binding)
-    if rows[:len(previous)] != previous or (phase == 'session' and rows):
+    known = {r['attempt']: r['detail']['row'] for r in prior if r['kind'] == 'decision'
+             and r['observation'] == 'pre_withdrawal_once'}
+    effects = snapshot(ctx, binding, binding['collection'])
+    decisions = snapshot(ctx, binding, 'decisions')
+    pins = [read[0] for read in (effects, decisions) if read is not None]
+    stores = {r['detail']['store'] for r in prior if 'collection' in r['detail']}
+    if len(stores | {pin['store'] for pin in pins}) > 1:
+        raise ValueError('holder Store identity changed')
+    records = [dict(observation='effects', kind='identity', outcome=None, attempt=None,
+                    grant=None, host=HOST, detail=pin) for pin in pins]
+    if effects is None or decisions is None:
+        records.extend(opened(name, 'Store changed during the read') for name in
+                       (*EFFECTS, 'reconnect_refused', 'receipt_identity'))
+        return records
+    work, rows = work_rows(decisions[1], effects[1])
+    if (rows[:len(previous)] != previous or (phase == 'session' and (rows or work))
+            or any(work.get(key) != row for key, row in known.items())):
         raise ValueError('holder Store is not a fresh append-only history')
     terminal = answers(ctx, phase)
     if len(terminal) < len(seen) or any(
@@ -141,42 +206,43 @@ def observe(ctx, phase):
             != {k: r[k] for k in ('observation', 'kind', 'outcome', 'attempt', 'grant', 'host', 'detail')}
             for a, r in zip(terminal, seen)):
         raise ValueError('holder answer history changed')
-    by_attempt = {a['attempt']: a for a in terminal}
-    if len(by_attempt) != len(terminal):
+    if len({a['attempt'] for a in terminal} | work.keys()) != len(terminal) + len(work):
         raise ValueError('duplicate terminal holder answer')
-    records = [decision(a, phase, withdrawn, restarted) for a in terminal[len(seen):]]
-    for index, row in enumerate(rows):
-        answer = by_attempt.get(row['attempt'])
-        if answer and (any(row[k] != answer[k] for k in BINDING)
-                       or (answer['operation'] == 'work' and row['work'] != answer['work'])):
-            raise ValueError('holder answer and effect differ')
-        grant = grants.get(row['grant'])
-        if grant and grant['holder'] != row['holder']:
+    records.extend(decision(a, phase, withdrawn, restarted) for a in terminal[len(seen):])
+    for key, row in work.items():
+        if key not in known:
+            records.append(dict(observation='pre_withdrawal_once', kind='decision', outcome=row['outcome'],
+                                attempt=key, grant=row.get('grant'), host=HOST, detail=dict(work=row['work'], row=row)))
+    for row in rows[len(previous):]:
+        grant = grants.get(row.get('grant'))
+        if grant and grant['holder'] != row.get('holder'):
             raise ValueError('effect at a different holder')
-        if index < len(previous):
-            continue
-        detail = dict(holder=row['holder'], effect=row['effect'], row=row)
+        detail = dict(effect=row['effect'], row=row)
+        if 'holder' in row:
+            detail.update(holder=row['holder'])
         name = 'effects'
         if (withdrawn and grant and grant['sibling_of'] == withdrawn['grant']
                 and row['grant'] != withdrawn['grant']):
             name = 'surviving_sibling'
             detail.update(sibling=row['grant'])
         records.append(dict(observation=name, kind='delivery', outcome='delivered',
-                            attempt=row['attempt'], grant=row['grant'], host=HOST, detail=detail))
+                            attempt=row['attempt'], grant=row.get('grant'), host=HOST, detail=detail))
 
     if phase == 'collect':
+        records.extend(client_records(ctx))
         sessions = {(a['grant'], a['session']) for a in terminal
                     if a['operation'] == 'session' and a['outcome'] == 'accepted'}
         if not sessions or (withdrawn and (withdrawn['grant'], withdrawn['detail']['session']) not in sessions):
             records.extend(opened(name, 'missing holder session') for name in EFFECTS)
-        if not any(a['operation'] == 'work' for a in terminal) or any(row['attempt'] not in by_attempt for row in rows):
-            records.extend(opened(name, 'missing terminal holder answers') for name in EFFECTS)
-        if withdrawn and not any(a['operation'] == 'work' and a['grant'] == withdrawn['grant']
-                                 and a['session'] == withdrawn['detail']['session'] and a['outcome'] == 'accepted'
-                                 and r['seq'] < withdrawn['seq'] for a, r in zip(terminal, seen)):
+        if not work or not grants or any(row.get('grant') not in grants or not row.get('session')
+                                         or row.get('holder') != grants[row['grant']]['holder']
+                                         for row in [*work.values(), *rows]):
+            records.extend(opened(name, 'missing scoped work binding') for name in EFFECTS)
+        if withdrawn and not any(r['kind'] == 'decision' and r['observation'] == 'pre_withdrawal_once'
+                                 and r['grant'] == withdrawn['grant'] and r['outcome'] == 'accepted'
+                                 and r['detail']['row'].get('session') == withdrawn['detail']['session']
+                                 and r['seq'] < withdrawn['seq'] for r in prior):
             records.append(opened('pre_withdrawal_once', 'missing work on the withdrawn session'))
-        if not grants or any(row['grant'] not in grants for row in rows):
-            records.extend(opened(name, 'missing runtime grants') for name in EFFECTS)
         if not withdrawn or not any(g['sibling_of'] == withdrawn['grant'] for g in grants.values()):
             records.append(opened('surviving_sibling', 'missing sibling grant'))
         if not withdrawn or not restarted or {r['detail']['after_restart'] for r in seen
@@ -186,3 +252,54 @@ def observe(ctx, phase):
             raise ValueError('holder kit changed')
         records.append(opened('receipt_identity', 'receipt field pending', kit=ctx._holder_kit))
     return records
+
+
+def check_work(records):
+    """Compare final independent snapshots with the client's intents and terminal replies."""
+    pins = {r['detail']['collection']: r['detail']['revision'] for r in records
+            if r['source'] == SR and r.get('phase') == 'collect' and 'collection' in r['detail']}
+    failures, missing = set(), set()
+    if not {'effects', 'decisions'} <= pins.keys():
+        return failures, missing
+
+    requested, answered, decided, delivered = {}, {}, {}, {}
+    for r in records:
+        if r['source'] != SR or not r.get('attempt'):
+            continue
+        key, detail = r['attempt'], r['detail']
+        if r['host'] == 'client':
+            table = requested if detail['event'] == 'client-attempt' else answered
+            if key in table or (table is answered and key not in requested):
+                failures.add(key)
+            table[key] = r
+        elif r['kind'] == 'decision' and r['observation'] == 'pre_withdrawal_once':
+            decided[key] = detail['row']
+        elif r['kind'] == 'delivery':
+            if key in delivered:
+                failures.add(key)
+            delivered[key] = detail['row']
+
+    for key in requested.keys() | answered.keys() | decided.keys() | delivered.keys():
+        intent, reply, decision, effect = requested.get(key), answered.get(key), decided.get(key), delivered.get(key)
+        if not intent:
+            failures.add(key)
+        if not reply:
+            missing.add(RUNTIME)
+        if not decision:
+            if effect or reply:
+                failures.add(key)
+            else:
+                missing.add(SR)
+            continue
+        if (key != decision['attempt'] or (intent and intent['detail']['work'] != decision['work'])
+                or (reply and (reply['outcome'] != decision['outcome'] or reply['detail']['work'] != decision['work']))):
+            failures.add(key)
+        if effect:
+            if decision['outcome'] != 'accepted' or any(effect.get(k) != decision.get(k) for k in (*BINDING, 'work')):
+                failures.add(key)
+        elif decision['outcome'] == 'accepted':
+            if pins['effects'] < pins['decisions']:
+                missing.add(SR)
+            else:
+                failures.add(key)
+    return failures, missing

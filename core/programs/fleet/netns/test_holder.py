@@ -26,9 +26,11 @@ class HolderTest(unittest.TestCase):
         self.digest = hashlib.sha256(inventory).hexdigest()
         (base / 'kit.sha256').write_bytes(inventory)
         (base / 'receipt.json').write_text(json.dumps(dict(inventory_sha256=self.digest)))
-        self.holder_store = dict(kit=kit, state=base, group='group:holder@3', collection='effects')
+        self.holder_store = dict(kit=kit, state=base, group='group:holder@1', collection='effects')
         self.rows, self.records = [], []
         self.page = dict(rows=self.rows)
+        self.decisions = []
+        self.heads = iter(())
         self.exit_code = 0
 
     def log(self, host):
@@ -36,15 +38,29 @@ class HolderTest(unittest.TestCase):
 
     def exec(self, host, argv, timeout):
         self.assertEqual((host, timeout), ('hub-a', 10))
-        self.assertEqual(argv, [self.holder_store['kit'] / 'hirsel', 'store', 'rows', 'group:holder@3',
-                                'effects', '--state', self.holder_store['state'], '--json'])
-        return CompletedProcess(argv, self.exit_code, json.dumps(dict(result=self.page)))
+        prefix = [self.holder_store['kit'] / 'hirsel', 'store']
+        state = ['--state', self.holder_store['state']]
+        if argv[2] == 'inspect':
+            self.assertEqual(argv, [*prefix, 'inspect', 'group:holder@1', *state])
+            return CompletedProcess(argv, self.exit_code, f"store {'a' * 32} head {next(self.heads, 5)}\n")
+        collection = argv[4]
+        self.assertIn(collection, ('decisions', 'effects'))
+        self.assertEqual(argv, [*prefix, 'rows', 'group:holder@1', collection, *state, '--json'])
+        page = self.page if collection == 'effects' else dict(rows=self.decisions)
+        return CompletedProcess(argv, self.exit_code, json.dumps(dict(result=page)))
 
     def answer(self, attempt, operation='work', grant='a', outcome='accepted'):
         value = dict(attempt=attempt, grant=grant, holder='h', session='s', work='w')
-        with self.log('hub-a').open('a') as log:
-            print('holder-answer', json.dumps(dict(value, operation=operation, outcome=outcome, reason='closed')),
-                  file=log)
+        if operation == 'work':
+            self.decisions.insert(0, dict(key=attempt, value=dict(value, outcome=outcome)))
+            client = dict(operation='work', attempt=attempt, work='w')
+            with self.log('client').open('a') as log:
+                print('client-attempt', json.dumps(client), file=log)
+                print('client-answer', json.dumps(dict(client, outcome=outcome)), file=log)
+        else:
+            with self.log('hub-a').open('a') as log:
+                print('holder-answer', json.dumps(dict(value, operation=operation, outcome=outcome, reason='closed')),
+                      file=log)
         return dict(value, effect='applied')
 
     def record(self, phase, source, **fields):
@@ -135,10 +151,47 @@ class HolderTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unique'):
             self.observe('restart')
         self.rows[1] = dict(key='2', value=dict(self.answer('next'), grant='b'))
-        with self.assertRaisesRegex(ValueError, 'differ'):
-            self.observe('restart')
+        self.observe('collect')
+        self.assertEqual(two_hub.evaluate(self.records)['effects']['status'], 'FAIL')
 
     def test_changed_desk_is_refused_before_read(self):
         (self.holder_store['kit'] / 'libexec/hirsel/store_desk').write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError, 'sealed kit'):
             self.observe('launch')
+
+    def test_independent_pins_and_unstable_read(self):
+        self.heads = iter([1, 1, 2, 2])
+        self.observe('session')
+        self.assertEqual([(r['detail']['collection'], r['detail']['revision']) for r in self.records],
+                         [('effects', 1), ('decisions', 2)])
+        self.heads = iter([2, 3, 3, 3])
+        self.observe('work')
+        self.assertEqual(self.records[2]['detail']['collection'], 'decisions')
+        self.assertEqual(self.records[2]['detail']['revision'], 3)
+        self.assertTrue(all(r['kind'] == 'open' for r in self.records[3:]))
+        self.observe('collect')
+        self.assertEqual(two_hub.evaluate(self.records)['effects']['status'], 'OPEN')
+
+    def test_missing_client_answer_is_open(self):
+        self.withdrawal()
+        log = self.log('client')
+        log.write_text(log.read_text().splitlines()[0] + '\n')
+        self.observe('collect')
+        result = two_hub.evaluate(self.records)['effects']
+        self.assertEqual(result['status'], 'OPEN')
+        self.assertIn(observers.RUNTIME, result['sources'])
+
+    def test_unmatched_decision_or_disagreeing_reply_fails(self):
+        self.withdrawal()
+        log = self.log('client')
+        log.write_text(log.read_text().replace('accepted', 'refused'))
+        self.observe('collect')
+        self.assertEqual(two_hub.evaluate(self.records)['effects']['status'], 'FAIL')
+        unmatched = [r for r in self.records if r.get('host') != 'client']
+        self.assertEqual(two_hub.evaluate(unmatched)['effects']['status'], 'FAIL')
+
+    def test_decision_key_must_match_attempt(self):
+        self.rows.append(dict(key='1', value=self.answer('one')))
+        self.decisions[0]['value']['attempt'] = 'another'
+        self.observe('collect')
+        self.assertEqual(two_hub.evaluate(self.records)['effects']['status'], 'FAIL')

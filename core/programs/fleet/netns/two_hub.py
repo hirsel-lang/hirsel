@@ -27,6 +27,7 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import observers
+from holder import check_work
 from run import (ROOT, Interrupted, host_links, namespaces, on_signals, own_descendants, port_counters,
                  preflight, residue, stop, unprivileged)
 
@@ -147,7 +148,10 @@ def evaluate(records):
     verdict('packet_path', routed and carried and carried <= declared,
             f'ports carrying traffic {sorted(carried)}, route ports {sorted(declared)}',
             failed=bool(routed and carried - declared))
-    verdict('effects', any(r['kind'] == 'delivery' for r in by['effects']), 'holder effect delivered')
+    disagreements, incomplete = check_work(records)
+    missing['effects'].update(incomplete)
+    verdict('effects', any(r['kind'] == 'delivery' for r in by['effects']),
+            f'work disagreements {sorted(disagreements)}', failed=bool(disagreements))
     verdict('live_withdrawal', bool(withdrawn), 'withdrawal confirmed while the session was open',
             failed=any(r['detail'].get('confirmed') and not r['detail'].get('session_open')
                        for r in by['live_withdrawal']))
