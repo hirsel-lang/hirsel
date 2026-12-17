@@ -430,7 +430,9 @@ def python_gates(out, reads, root):
                                   "bench/awfy/sr_perf_fixture.py"] + perf_feed + check_jobs,
                             needs_llvm=False))
     out.append("\n" + call("hirsel_script_test", name="test-law-receipt", script="tools/tests/test_law_receipt.py",
-                            data=["core/tools/law_report.py"] + perf_feed + check_jobs, needs_llvm=False))
+                            data=["core/tools/law_report.py", "core/tools/law_board.py", "core/tools/external_pins.py",
+                                  "core/tools/sdk_package.py", "core/tools/scratch_owner.py"] + perf_feed + check_jobs,
+                            needs_llvm=False))
     out.append("\n" + call("hirsel_script_test", name="test-perf-board-ranking",
                            script="tools/tests/test_board_history.py", args=["PerfBoardRankingTest"],
                            data=perf_page, needs_llvm=False))

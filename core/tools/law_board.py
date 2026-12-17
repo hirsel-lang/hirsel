@@ -170,16 +170,23 @@ def run_package(args, member, env, compiler_scratch):
 
 def run_tests(label, command, env, logs):
     status, tests = run_test_report(command, env, logs / "tests.jsonl", logs / "stderr.log")
-    empty = status == 2 and tests == []
-    print(f"{label}: {'no tests' if empty else f'exit {status}'}", flush=True)
+    executed = sum(test.ran_body for test in tests or ())
     cached = sorted({test.definition for test in tests or () if test.source is Source.CACHED})
     if cached:
         test = cached[date.today().toordinal() % len(cached)]
         print(f"  repeat {test}", flush=True)
-        repeated, _ = run_test_report(command + ["--exact", test, "--rerun"], env,
+        repeated, replay = run_test_report(command + ["--exact", test, "--rerun"], env,
                                       logs / "repeat.jsonl", logs / "repeat.stderr")
         status = status or repeated
-    return 0 if empty else status
+        if not any(row.definition == test and row.ran_body for row in replay or ()):
+            print(f"{label}: missing repeated body for {test}", flush=True)
+            return status or 1
+        executed += 1
+    if not executed:
+        print(f"{label}: zero executed law bodies (exit {status})", flush=True)
+        return status or 1
+    print(f"{label}: {executed} executed law bodies (exit {status})", flush=True)
+    return status
 
 
 def run_pins(args, compiler_scratch, cohorts=external_pins.COHORTS, pinset=None):

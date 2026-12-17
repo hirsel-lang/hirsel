@@ -15,6 +15,17 @@ sys.path.insert(0, str(TOOLS.parent / "core/tools"))
 
 
 class LawReceiptTest(unittest.TestCase):
+    def test_nightly_driver_refuses_a_package_without_executed_bodies(self):
+        import law_board
+        from law_report import verdict
+
+        checked = verdict(dict(definition="pkg/check", source="checked", passed=True, refusal=True))
+        for status, rows in ((2, []), (0, []), (0, [checked])):
+            with self.subTest(status=status, rows=rows), patch.object(
+                    law_board, "run_test_report", return_value=(status, rows)), redirect_stdout(io.StringIO()) as log:
+                self.assertNotEqual(law_board.run_tests("pkg", [], {}, Path(".")), 0)
+                self.assertIn("pkg: zero executed law bodies", log.getvalue())
+
     def test_interrupted_law_reports_keep_only_complete_evidence(self):
         from perf_board.check_jobs import law_receipt
         from law_report import read_test_report
