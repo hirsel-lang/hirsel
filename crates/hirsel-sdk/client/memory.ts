@@ -1,7 +1,7 @@
 import {copyWant} from './bindings.js';
 import {admitImage, intact, matchesRecords, matchesScope, maxU64, memoryLedger, patchMemory, queueKey, readInstallationRows,
   RECOVERY_VERSION, runMemoryInstallation, sameCaller, tryMemoryLock, unlockMemoryLock, type Caller, type ImageIndex,
-  type Installation, type InstallationRows, type InstallationScope, type Lease, type MemoryIssueEntry, type MemoryLedger,
+  type Installation, type InstallationRows, type InstallationScope, type Lease, type MemoryLedger,
   type MemorySettleEntry, type MemorySlot, type OwedDelivery, type QueueEdits, type RetainedOutcome, type Storage, type Stored,
   type StreamEdits, type StreamRecord} from './persistence.js';
 
@@ -215,7 +215,6 @@ export class MemoryStorage implements Storage {
       },
       admit: (records, slots, shareRequest, count = records.length) => this.admitSlots(records, slots, shareRequest, count),
       admitOne: (record, shareRequest) => this.putSlot(record, shareRequest),
-      commitIssue: (entries, count = entries.length) => this.applyIssue(entries, count),
       commitIssueOne: (stream, slot, position, once, allocate) => this.applyIssueOne(stream, slot, position, once, allocate),
       commitSettle: (entries, settledStreams, settledPositions, shareRequest, retiring, entryCount = entries.length, settledCount = settledStreams.length) =>
         this.applySettle(entries, settledStreams, settledPositions, shareRequest, retiring, entryCount, settledCount),
@@ -571,20 +570,6 @@ export class MemoryStorage implements Storage {
     else {
       slot.position = position;
       if (allocate) owned.ordered!.allocated = position;
-    }
-  }
-
-  private applyIssue(entries: readonly MemoryIssueEntry[], count: number): void {
-    const streams = this.installation!.streams;
-    for (let i = 0; i < count; i++) {
-      const {stream, slot, position, once, allocate} = entries[i];
-      const owned = streams[stream]!;
-      owned.sent = true;
-      if (once) slot.sent = true;
-      else {
-        slot.position = position;
-        if (allocate) owned.ordered!.allocated = position;
-      }
     }
   }
 

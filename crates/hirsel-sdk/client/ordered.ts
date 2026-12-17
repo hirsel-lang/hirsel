@@ -245,6 +245,7 @@ export class OrderedDispatch {
         return this.retire(claim);
       }
     }
+    if (owned.length > 1 && !this.opening.size && !this.claiming && this.host.queues.allBusy) return;
     if (owned.length === 1 && this.opening.size === 0 && !this.claiming) {
       const queue = owned[0], first = queue.items.first;
       if (first === undefined || !first.durable) { if (!first?.record.delivery) return; }
@@ -455,7 +456,7 @@ export class OrderedDispatch {
       const defaultDeadline = this.host.deadline(); let nowClock: number | undefined;
       try {
         for (let i = 0; i < count; i++) {
-          const claim = claims[i], item = items[i], name = claim.queue.stream!;
+          const claim = claims[i], item = items[i];
           if (claim.issueStamp !== stamp) {
             if (!this.authorityMemory(ledger, claim)) { ok = false; break; }
             claim.issueStamp = stamp; claim.issueAllocated = claim.record.ordered.allocated;
@@ -474,28 +475,29 @@ export class OrderedDispatch {
           const deadline = r.deadlineMs === undefined ? defaultDeadline : Math.max(0, Math.min(defaultDeadline, r.at + r.deadlineMs - (nowClock ??= this.host.clock())));
           if (i < entries.length) {
             const e = entries[i];
-            e.sendId = sendId; e.stream = name; e.slot = slot; e.position = position; e.once = once; e.allocate = allocate;
+            e.sendId = sendId; e.position = position; e.once = once;
             e.key = key; e.handle = handle; e.epoch = epoch; e.binding = binding; e.arg = arg; e.deadline = deadline;
-          } else entries.push({sendId, stream: name, slot, position, once, allocate, key, handle, epoch, binding, arg, deadline});
+          } else entries.push({sendId, position, once, handle, epoch, key, binding, deadline, arg});
           physical += 52 + key.length + r.args.length;
         }
         if (ok) {
-          ledger.commitIssue(entries, count);
+          // A reducer tap or a deadline clock can reenter. Run those only after the entire batch commits.
+          const direct = nowClock === undefined && this.host.queues.directDispatch;
           for (let i = 0; i < count; i++) {
             const claim = claims[i], item = items[i], e = entries[i];
+            const allocate = !e.once && item.record.position === undefined;
+            ledger.commitIssueOne(claim.queue.stream!, item.memorySlot!, e.position, e.once, allocate);
             claim.record.sent = true;
-            if (e.allocate) claim.record.ordered.allocated = e.position;
+            if (allocate) claim.record.ordered.allocated = e.position;
             if (!e.once) { claim.dispatched = item; (item.record as {position?: bigint}).position = e.position; }
             else { this.setOnce(claim, item); (item.record as {sent?: true}).sent = true; }
             const issued = this.sends.take(e.sendId, claim, item, e.position, prices[i], e.once);
             this.sends.add(issued, i === 0 ? totalCost : 0);
+            if (direct) this.host.queues.dispatchedOne(item);
           }
-          this.host.queues.dispatched(items, count);
+          if (!direct) this.host.queues.dispatched(items, count);
         }
-      } finally {
-        for (let i = 0; i < count && i < entries.length; i++) entries[i].slot = undefined as unknown as MemorySlot;
-        this.host.releaseLedger();
-      }
+      } finally { this.host.releaseLedger(); }
       if (!this.host.current()) { fs.clearRefs(count); return false; }
       if (!ok) { fs.clearRefs(count); return this.host.fail().then(() => false); }
       if (this.host.sendOrdered && physical <= window.frameMax) {
@@ -617,25 +619,22 @@ export class OrderedDispatch {
       this.stagedCount = at - first;
       const published = publish(frames[group]);
       if (published === false) return false;
-      if (published instanceof Promise) return this.resumeDelivery(published, frames, publish, rows, count, group + 1, at);
+      if (published instanceof Promise) return published.then(ok =>
+        ok && this.deliverAdjacent(frames, publish, rows, count, group + 1, at));
     }
     return true;
   }
-  private resumeDelivery(done: Promise<boolean>, frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>,
-    rows: readonly ReplySettlement[], count: number, next: number, at: number): Promise<boolean> {
-    if (rows === this.scratchRows) {
-      rows = this.saveRows(rows, at, count);
-      at = 0;
+  private retireRows(rows: readonly AdjacentRow[], count: number): void {
+    if (!this.sends.retireRun(count, this.releaseSend)) {
+      for (let i = 0; i < count; i++) this.forgetSend(rows[i].send);
     }
-    return done.then(ok => ok && this.deliverAdjacent(frames, publish, rows, rows.length, next, at));
   }
-  private saveRows(rows: readonly ReplySettlement[], start: number, count: number): ReplySettlement[] {
-    const saved: ReplySettlement[] = [];
-    for (let i = start; i < count; i++) {
-      const {claim, item, outcome, version, group} = rows[i];
-      saved.push({claim, item, outcome, version, group});
-    }
-    return saved;
+  private deliverSettled(settled: boolean | Promise<boolean>, frames: readonly BatchFrame[],
+    publish: (frame: BatchFrame) => boolean | Promise<boolean>, rows: readonly AdjacentRow[], count: number): boolean | Promise<boolean> {
+    if (settled instanceof Promise) return settled.then(ok => this.deliverSettled(ok, frames, publish, rows, count));
+    if (!settled) return false;
+    this.retireRows(rows, count);
+    return this.deliverAdjacent(frames, publish, rows, count);
   }
   // Each wire unit keeps its version and receipt boundary. Only its first
   // durable write is shared with the adjacent, independently validated units.
@@ -694,9 +693,13 @@ export class OrderedDispatch {
         this.host.queues.publish(item, outcome, version);
         this.stagedItems[0] = item; this.stagedCount = 1; return publish(frame);
       }
+      const rows = [{claim, item, outcome, version: frame.values[0], group: 0, send}];
+      const through = new Map<Claim, bigint>();
+      if (!once) through.set(claim, position);
+      return this.deliverSettled(settleStored(this.storedAccess, rows, through, undefined, undefined), frames, publish, rows, 1);
     }
     const through = this.scratchThrough, rows = this.scratchRows, stamp = ++this.adjacentStamp;
-    let rowCount = 0;
+    let rowCount = 0, deferred = false;
     try {
       for (let group = 0; group < unitCount; group++) {
         const frame = frames[group], frameRows = frame.values[6];
@@ -729,11 +732,7 @@ export class OrderedDispatch {
       if (directBatch && !this.mismatch) {
         const direct = this.settleDirect(rows, through, rowCount);
         if (direct === true) {
-          if (this.sends.retireRun(rowCount)) {
-            for (let i = 0; i < rowCount; i++) this.releaseSend(rows[i].send);
-          } else {
-            for (let i = 0; i < rowCount; i++) this.forgetSend(rows[i].send);
-          }
+          this.retireRows(rows, rowCount);
           for (let i = 0; i < rowCount; i++) {
             const {claim, item} = rows[i];
             if (claim.dispatched === item) claim.dispatched = undefined;
@@ -745,33 +744,26 @@ export class OrderedDispatch {
         if (direct !== undefined) return direct;
       }
       const settled = this.settle(rows, through, undefined, undefined, rowCount);
-      if (settled === false) return false;
-      if (settled === true) {
-        if (this.sends.retireRun(rowCount)) {
-          for (let i = 0; i < rowCount; i++) this.releaseSend(rows[i].send);
-        } else {
-          for (let i = 0; i < rowCount; i++) this.forgetSend(rows[i].send);
-        }
-        return this.deliverAdjacent(frames, publish, rows, rowCount);
+      const delivered = this.deliverSettled(settled, frames, publish, rows, rowCount);
+      if (delivered instanceof Promise) {
+        // Session work stays serialized through the last receipt, including reentrant submissions.
+        deferred = true;
+        return this.clearAfterDelivery(delivered, rowCount);
       }
-      return this.waitForSettlement(settled, frames, publish, rowCount);
+      return delivered;
     } finally {
       empty(through);
-      for (let i = 0; i < rowCount; i++) {
-        const row: Partial<AdjacentRow & MemorySettleEntry> = rows[i];
-        row.slot = row.delivery = row.retained = row.claim = row.item = row.outcome = row.version = row.send = undefined;
-      }
+      if (!deferred) this.clearRows(rowCount);
     }
   }
-  private waitForSettlement(done: Promise<boolean>, frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>,
-    count: number): Promise<boolean> {
-    const saved = this.saveRows(this.scratchRows, 0, count), ids: bigint[] = [];
-    for (let i = 0; i < count; i++) ids.push(this.scratchRows[i].send.id);
-    return done.then(ok => {
-      if (!ok) return false;
-      for (const id of ids) this.forgetSend(this.sends.get(id)!);
-      return this.deliverAdjacent(frames, publish, saved, count);
-    });
+  private clearAfterDelivery(delivered: Promise<boolean>, count: number): Promise<boolean> {
+    return delivered.finally(() => this.clearRows(count));
+  }
+  private clearRows(count: number): void {
+    for (let i = 0; i < count; i++) {
+      const row: Partial<AdjacentRow & MemorySettleEntry> = this.scratchRows[i];
+      row.slot = row.delivery = row.retained = row.claim = row.item = row.outcome = row.version = row.send = undefined;
+    }
   }
   async answers(rows: readonly QueueReply[], version: bigint): Promise<boolean> {
     const through = new Map<Claim, bigint>(), retired = new Set<bigint>(), ambiguous = new Set<Claim>();
@@ -822,11 +814,11 @@ export class OrderedDispatch {
     this.sends.delete(issued);
     this.releaseSend(issued);
   }
-  private releaseSend(issued: Issued): void {
+  private readonly releaseSend = (issued: Issued): void => {
     if (issued.claim.onceInFlight === issued.item) this.setOnce(issued.claim, undefined);
     if (issued.item.inFlight === issued.id) issued.item.inFlight = undefined;
     if (issued !== this.mismatch) this.sends.recycle(issued);
-  }
+  };
 
   private settleDirect(rows: readonly (ReplySettlement & Partial<MemorySettleEntry>)[], through: readonly Claim[], count: number): boolean | undefined | Promise<boolean> {
     const acquired = this.host.acquireLedger();
@@ -916,10 +908,9 @@ export class OrderedDispatch {
         empty(settledStreams); empty(settledPositions); this.host.releaseLedger();
       }
     }
-    return settleStored(this.storedAccess,
-      rows === this.scratchRows ? this.saveRows(rows, 0, count) : rows,
+    return settleStored(this.storedAccess, rows,
       through instanceof Map ? through : new Map(through.map(claim => [claim, claim.replyThrough!])),
-      version, retiring);
+      version, retiring, count);
   }
   handoff(publish: () => boolean): boolean | Promise<boolean> {
     const count = this.stagedCount; this.stagedCount = 0;

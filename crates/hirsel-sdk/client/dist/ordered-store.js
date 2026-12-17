@@ -118,7 +118,7 @@ export function issueStored(access, claims, items, prices, count, window) {
  * @param {Claim | undefined} retiring
  * @returns {boolean | Promise<boolean>}
  */
-export function settleStored(access, rows, through, version, retiring) {
+export function settleStored(access, rows, through, version, retiring, count = rows.length) {
     const { host } = access;
     const write = host.rows(state => {
         /**
@@ -137,7 +137,7 @@ export function settleStored(access, rows, through, version, retiring) {
              */
             (retiring.queue.stream))] = { ...retiring.record, retired: true };
         }
-        const unit = state.nextDeliveryUnit(rows.at(-1)?.group ?? 0);
+        const unit = state.nextDeliveryUnit(rows[count - 1]?.group ?? 0);
         if (unit > maxU64)
             return false;
         let groupUnit = unit;
@@ -147,7 +147,8 @@ export function settleStored(access, rows, through, version, retiring) {
          * @type {Claim | undefined}
          */
         let checked;
-        for (const { claim, item, outcome, group = 0, version: frameVersion = version } of rows) {
+        for (let i = 0; i < count; i++) {
+            const { claim, item, outcome, group = 0, version: frameVersion = version } = rows[i];
             if (group !== lastGroup) {
                 groupUnit = unit + BigInt(group);
                 if (groupUnit > maxU64)
@@ -196,11 +197,13 @@ export function settleStored(access, rows, through, version, retiring) {
                 claim.cursor = settled;
                 access.markCursors();
             }
-            for (const { item } of rows)
+            for (let i = 0; i < count; i++) {
+                const { item } = rows[i];
                 item.record = (/**
                  * @type {Stored}
                  */
                 (edits[item.key]));
+            }
             return true;
         };
         const committed = host.patch(records, edits);

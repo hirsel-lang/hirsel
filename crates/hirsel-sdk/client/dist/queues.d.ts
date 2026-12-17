@@ -84,7 +84,7 @@ export declare class OrderedSends {
     get(id: bigint, offset?: number): Issued | undefined;
     take(id: bigint, claim: Claim, item: Item, position: bigint, bytes: number, once: boolean): Issued;
     recycle(issued: Issued): void;
-    retireRun(count: number): boolean;
+    retireRun(count: number, release?: (issued: Issued) => void): boolean;
     delete(issued: Issued): void;
 }
 export declare function idle(claim: Claim): boolean;
@@ -222,6 +222,7 @@ export declare class Queues {
     private watch;
     adopt(state: Installation, leased: ReadonlySet<string>): Promise<Adopted>;
     private pendingIntent;
+    get directDispatch(): boolean;
     dispatchedOne(item: Item): void;
     dispatched(items: readonly Item[], count?: number): void;
     attach(lane: Lane): boolean;

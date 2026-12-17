@@ -53,7 +53,6 @@ export declare class MemoryStorage implements Storage {
     private setRow;
     private admitSlots;
     private applyIssueOne;
-    private applyIssue;
     private applySettleOne;
     private storeDelivery;
     private applySettle;

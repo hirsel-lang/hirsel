@@ -123,13 +123,6 @@ export interface MemorySlot {
     readonly epoch: number;
     live: boolean;
 }
-export interface MemoryIssueEntry {
-    stream: string;
-    slot: MemorySlot;
-    position: bigint;
-    once: boolean;
-    allocate: boolean;
-}
 export interface MemorySettleEntry {
     slot: MemorySlot;
     delivery: OwedDelivery;
@@ -147,7 +140,6 @@ export interface MemoryLedger {
     slot(queue: bigint, order: bigint, cached?: MemorySlot): MemorySlot | undefined;
     admit(records: readonly Stored[], slots: (MemorySlot | undefined)[], shareRequest: boolean, count?: number): void;
     admitOne(record: Stored, shareRequest: boolean): MemorySlot;
-    commitIssue(entries: readonly MemoryIssueEntry[], count?: number): void;
     commitIssueOne(stream: string, slot: MemorySlot, position: bigint, once: boolean, allocate: boolean): void;
     commitSettle(entries: readonly MemorySettleEntry[], settledStreams: readonly string[], settledPositions: readonly bigint[], shareRequest: boolean, retiring?: string, entryCount?: number, settledCount?: number): void;
     commitSettleOne(slot: MemorySlot, delivery: OwedDelivery, retained: Stored['retained'] | undefined, stream: string, settled: bigint | undefined, shareRequest: boolean): void;

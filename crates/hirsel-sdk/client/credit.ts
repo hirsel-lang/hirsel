@@ -1,4 +1,3 @@
-import type {MemoryIssueEntry} from './persistence.js';
 import type {CallCredit, CallStart, Frame, SettledCursor, Want, WindowWant} from './protocol/frame.js';
 
 import {afterTurn, type Clock} from './browser.js';
@@ -41,11 +40,10 @@ export function startHeader(start: CallStart): number {
   }
 }
 
-// The memory ledger and the wire writer consume the same validated issue rows.
 // The byte count excludes cursors, which are selected after the ledger commits.
 export class OrderedFrameScratch {
-  readonly entries: (MemoryIssueEntry & {sendId: bigint; handle: bigint; epoch: bigint; key: Uint8Array;
-    binding: number; deadline: number; arg: Uint8Array})[] = [];
+  readonly entries: {sendId: bigint; position: bigint; once: boolean; handle: bigint; epoch: bigint;
+    key: Uint8Array; binding: number; deadline: number; arg: Uint8Array}[] = [];
   readonly cursors: SettledCursor[] = [];
   size = 0;
 

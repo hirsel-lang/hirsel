@@ -353,6 +353,48 @@ test('adjacent settlement publishes each unit before its own receipt, even when 
   assert.deepEqual((await storage.read()).queue, {});
 });
 
+test('a suspended settlement and receipt keep adjacent replies separate from reentrant work', async t => {
+  const {client, storage, calls, emit} = await openOrdered(t, [want], 8);
+  const submit = n => client.call(want, bytes(n), raw => raw[0]);
+  const pending = [1, 2, 3, 4].map(submit);
+  await t.waitFor(() => assert.equal(calls.length, 4));
+  const patch = storage.patch.bind(storage), writes = [], seen = [];
+  let release, extra;
+  storage.patch = async (scope, streams, edits) => {
+    writes.push(Object.values(edits).map(row => row?.delivery?.version ?? null));
+    if (writes.length <= 2) await new Promise(resolve => { release = resolve; });
+    return patch(scope, streams, edits);
+  };
+  const reply = (version, group) => {
+    const rows = group.map(({handle, epoch, position, send_id, arg}) =>
+      ({handle, epoch, position, send_id, result: {tag: 'Decided', value: {tag: 'Returned', value: arg}}}));
+    emit({tag: 'Batch', values: [version, {tag: 'Holder'}, 0n, [], [], [], rows, none, none]});
+  };
+  client.observe(unit => {
+    if (unit.tag !== 'Batch' || !unit.fates.length) return;
+    seen.push([unit.version, unit.fates.map(fate => fate.intent)]);
+    extra ??= submit(5);
+  });
+  reply(1n, calls.slice(0, 2));
+  reply(2n, calls.slice(2, 3));
+  await t.waitFor(() => assert.deepEqual(writes, [[1n, 1n, 2n]]));
+  reply(3n, calls.slice(3));
+  assert.deepEqual(seen, []);
+  assert.ok(Object.values((await storage.read()).queue).every(row => !row.delivery));
+  release();
+  await t.waitFor(() => assert.deepEqual(writes, [[1n, 1n, 2n], [null, null]]));
+  assert.deepEqual(seen, [[1n, [pending[0].intent, pending[1].intent]]]);
+  assert.equal(calls.length, 4);
+  release();
+  assert.deepEqual(await Promise.all(pending), [1, 2, 3, 4].map(value => ({tag: 'Returned', value})));
+  await t.waitFor(() => assert.equal(calls.length, 5));
+  reply(4n, calls.slice(4));
+  assert.deepEqual(await extra, {tag: 'Returned', value: 5});
+  assert.deepEqual(seen, [[1n, [pending[0].intent, pending[1].intent]], [2n, [pending[2].intent]],
+    [3n, [pending[3].intent]], [4n, [extra.intent]]]);
+  await t.waitFor(async () => assert.deepEqual((await storage.read()).queue, {}));
+});
+
 test('batch delivery units follow the largest committed unit through partial receipts and overflow', async () => {
   const storage = new sdk.MemoryStorage(), state = sdk.fresh();
   await storage.write(state);

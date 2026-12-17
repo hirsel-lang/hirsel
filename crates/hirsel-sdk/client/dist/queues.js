@@ -275,31 +275,32 @@ export class OrderedSends {
     // index. Retire only after the caller has committed all distinct replies.
     /**
      * @param {number} count
+     * @param {(issued: Issued) => void} [release]
      * @returns {boolean}
      */
-    retireRun(count) {
+    retireRun(count, release) {
         if (!count || count > this.count)
             return false;
         let head = this.head;
-        if (count === this.count) {
+        const partial = count < this.count;
+        if (!partial) {
             this.byteCount = 0;
             this.bigBytes = 0n;
         }
-        else {
-            for (let i = 0; i < count; i++) {
-                const row = (/**
-                 * @type {Issued}
-                 */
-                (this.run[(head + i) & callsMask]));
+        for (let i = 0; i < count; i++) {
+            const row = (/**
+             * @type {Issued}
+             */
+            (this.run[head]));
+            if (partial) {
                 if (row.bytesNum !== undefined)
                     this.byteCount -= row.bytesNum;
                 else
                     this.bigBytes -= row.bytes;
             }
-        }
-        for (let i = 0; i < count; i++) {
             this.run[head] = undefined;
             head = (head + 1) & callsMask;
+            release?.(row);
         }
         this.count -= count;
         this.head = this.count ? head : 0;
@@ -1098,6 +1099,10 @@ export class Queues {
         return { intent: intentBytes(record.intent), queue: intentBytes(record.queue), order: record.order, entry: record.want,
             arguments: record.args, phase };
     }
+    /**
+     * @returns {boolean}
+     */
+    get directDispatch() { return !!this.host.noteSent && !!this.host.notePreparing; }
     /**
      * @param {Item} item
      * @returns {void}

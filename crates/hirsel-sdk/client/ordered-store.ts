@@ -65,15 +65,16 @@ export function issueStored(access: StoredOrderedAccess, claims: readonly Claim[
 }
 
 export function settleStored(access: StoredOrderedAccess, rows: readonly ReplySettlement[], through: Map<Claim, bigint>,
-  version: bigint | undefined, retiring: Claim | undefined): boolean | Promise<boolean> {
+  version: bigint | undefined, retiring: Claim | undefined, count = rows.length): boolean | Promise<boolean> {
   const {host} = access;
   const write = host.rows(state => {
     const edits: Record<string, Stored | null> = {}, records: Record<string, StreamRecord> = {};
     if (retiring) { if (!access.authority(state, retiring, true)) return false; records[retiring.queue.stream!] = {...retiring.record, retired: true}; }
-    const unit = state.nextDeliveryUnit(rows.at(-1)?.group ?? 0);
+    const unit = state.nextDeliveryUnit(rows[count - 1]?.group ?? 0);
     if (unit > maxU64) return false;
     let groupUnit = unit, lastGroup = 0, index = 0, checked: Claim | undefined;
-    for (const {claim, item, outcome, group = 0, version: frameVersion = version} of rows) {
+    for (let i = 0; i < count; i++) {
+      const {claim, item, outcome, group = 0, version: frameVersion = version} = rows[i];
       if (group !== lastGroup) { groupUnit = unit + BigInt(group); if (groupUnit > maxU64) return false; index = 0; lastGroup = group; }
       if (claim !== checked) { if (!access.authority(state, claim, claim === retiring)) return false; checked = claim; }
       const stored = state.intent(item.key);
@@ -87,7 +88,10 @@ export function settleStored(access: StoredOrderedAccess, rows: readonly ReplySe
     const commit = () => {
       if (retiring) retiring.record = records[retiring.queue.stream!] as Claim['record'];
       for (const [claim, settled] of through) { claim.record = records[claim.queue.stream!] as Claim['record']; claim.cursor = settled; access.markCursors(); }
-      for (const {item} of rows) item.record = edits[item.key]!;
+      for (let i = 0; i < count; i++) {
+        const {item} = rows[i];
+        item.record = edits[item.key]!;
+      }
       return true;
     };
     const committed = host.patch(records, edits);

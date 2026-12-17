@@ -1,6 +1,6 @@
 import { copyWant } from './bindings.js';
 /**
- * @import {Caller, ImageIndex, Installation, InstallationRows, InstallationScope, Lease, MemoryIssueEntry, MemoryLedger, MemorySettleEntry, MemorySlot, OwedDelivery, QueueEdits, RetainedOutcome, Storage, Stored, StreamEdits, StreamRecord} from './persistence.js'
+ * @import {Caller, ImageIndex, Installation, InstallationRows, InstallationScope, Lease, MemoryLedger, MemorySettleEntry, MemorySlot, OwedDelivery, QueueEdits, RetainedOutcome, Storage, Stored, StreamEdits, StreamRecord} from './persistence.js'
  */
 import { admitImage, intact, matchesRecords, matchesScope, maxU64, memoryLedger, patchMemory, queueKey, readInstallationRows, RECOVERY_VERSION, runMemoryInstallation, sameCaller, tryMemoryLock, unlockMemoryLock } from './persistence.js';
 const released = Promise.resolve();
@@ -377,7 +377,6 @@ export class MemoryStorage {
             },
             admit: (records, slots, shareRequest, count = records.length) => this.admitSlots(records, slots, shareRequest, count),
             admitOne: (record, shareRequest) => this.putSlot(record, shareRequest),
-            commitIssue: (entries, count = entries.length) => this.applyIssue(entries, count),
             commitIssueOne: (stream, slot, position, once, allocate) => this.applyIssueOne(stream, slot, position, once, allocate),
             commitSettle: (entries, settledStreams, settledPositions, shareRequest, retiring, entryCount = entries.length, settledCount = settledStreams.length) => this.applySettle(entries, settledStreams, settledPositions, shareRequest, retiring, entryCount, settledCount),
             commitSettleOne: (slot, delivery, retained, stream, settled, shareRequest) => this.applySettleOne(slot, delivery, retained, stream, settled, shareRequest),
@@ -951,35 +950,6 @@ export class MemoryStorage {
                  * @type {import("./persistence.js").QueueHeader}
                  */
                 (owned.ordered)).allocated = position;
-        }
-    }
-    /**
-     * @param {readonly MemoryIssueEntry[]} entries
-     * @param {number} count
-     * @returns {void}
-     */
-    applyIssue(entries, count) {
-        const streams = (/**
-         * @type {Installation}
-         */
-        (this.installation)).streams;
-        for (let i = 0; i < count; i++) {
-            const { stream, slot, position, once, allocate } = entries[i];
-            const owned = (/**
-             * @type {StreamRecord}
-             */
-            (streams[stream]));
-            owned.sent = true;
-            if (once)
-                slot.sent = true;
-            else {
-                slot.position = position;
-                if (allocate)
-                    (/**
-                     * @type {import("./persistence.js").QueueHeader}
-                     */
-                    (owned.ordered)).allocated = position;
-            }
         }
     }
     /**

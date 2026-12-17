@@ -130,20 +130,20 @@ export class OrderedSends {
 
   // Successful offset lookups prove a prefix unless a mismatch built the
   // index. Retire only after the caller has committed all distinct replies.
-  retireRun(count: number): boolean {
+  retireRun(count: number, release?: (issued: Issued) => void): boolean {
     if (!count || count > this.count) return false;
     let head = this.head;
-    if (count === this.count) { this.byteCount = 0; this.bigBytes = 0n; }
-    else {
-      for (let i = 0; i < count; i++) {
-        const row = this.run[(head + i) & callsMask]!;
+    const partial = count < this.count;
+    if (!partial) { this.byteCount = 0; this.bigBytes = 0n; }
+    for (let i = 0; i < count; i++) {
+      const row = this.run[head]!;
+      if (partial) {
         if (row.bytesNum !== undefined) this.byteCount -= row.bytesNum;
         else this.bigBytes -= row.bytes;
       }
-    }
-    for (let i = 0; i < count; i++) {
       this.run[head] = undefined;
       head = (head + 1) & callsMask;
+      release?.(row);
     }
     this.count -= count;
     this.head = this.count ? head : 0;
@@ -648,6 +648,7 @@ export class Queues {
     return {intent: intentBytes(record.intent), queue: intentBytes(record.queue), order: record.order, entry: record.want,
       arguments: record.args, phase};
   }
+  get directDispatch(): boolean { return !!this.host.noteSent && !!this.host.notePreparing; }
   dispatchedOne(item: Item): void {
     const {noteSent, notePreparing} = this.host, {record} = item;
     if (noteSent && notePreparing && (record.position !== undefined || record.sent)) {

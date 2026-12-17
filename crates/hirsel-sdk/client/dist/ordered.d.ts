@@ -66,13 +66,14 @@ export declare class OrderedDispatch {
     control(frame: Incoming): Promise<void>;
     private retire;
     private deliverAdjacent;
-    private resumeDelivery;
-    private saveRows;
+    private retireRows;
+    private deliverSettled;
     adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>, directOne?: (frame: BatchFrame, item: Item, outcome: OwedDelivery['outcome']) => void, directBatch?: (frames: readonly BatchFrame[], rows: readonly ReplySettlement[], count: number) => void): boolean | undefined | Promise<boolean | undefined>;
-    private waitForSettlement;
+    private clearAfterDelivery;
+    private clearRows;
     answers(rows: readonly QueueReply[], version: bigint): Promise<boolean>;
     private forgetSend;
-    private releaseSend;
+    private readonly releaseSend;
     private settleDirect;
     private settle;
     handoff(publish: () => boolean): boolean | Promise<boolean>;
