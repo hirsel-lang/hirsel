@@ -353,6 +353,138 @@ fn json_indexed_elements_borrow_the_matched_document() -> Result[(), ()] {
 }
 
 @test
+fn json_object_indexes_require_a_projected_member_region() -> Result[(), ()] {
+    let source =
+        #|fn read(doc: std.json.Json) -> u64 {
+        #|    let Obj(ms) = doc else { return 0 }
+        #|    let x = std.json.index(ms)
+        #|    let Some((k, v)) = std.json.shown(x, 0) else { return 0 }
+        #|    let Some(other) = std.json.get(x, k) else { return 1 }
+        #|    string.byte_len(k)
+        #|}
+        #|fn main() -> i64 { 42 }
+        #|
+    let names: List[String] = ["std.float", "main"]
+    if let Error(why) = lowered(names, ["", clone(source)]) { fail(take why) }
+    let raw = "fn read(ms: IndexedSpan[std.json.Member]) { let x = std.json.index(ms) }\n"
+    let leak =
+        #|fn bad(doc: std.json.Json) -> std.json.ObjectIndex[in doc] {
+        #|    let Obj(ms) = doc else { fail("object") }
+        #|    std.json.index(ms)
+        #|}
+        #|
+    for (bad, why) in [
+        (raw, check.REGION_VALUE),
+        (clone(leak), check.REGION_VALUE),
+        (swap(leak, "[in doc]", ""), "expected one borrow per region"),
+        (swap(source, "Obj(ms)", "Arr(ms)"), "expected IndexedSpan[Member], found IndexedSpan[Json]"),
+        (swap(source, "index(ms)", "index(take ms)"), "cannot move out of a scoped reader"),
+        (swap(source, "std.json.index(ms)", "region r { std.json.index(ms) }"), check.REGION_VALUE),
+        (swap(source, "shown(x, 0)", "shown(x, false)"), "expected u64, found bool"),
+        (swap(source, "get(x, k)", "get(x, 1u32)"), "expected String, found u32"),
+        (swap(source, "let x =", "let x = std.json.ObjectIndex(members: ms, ordinals: [0u32])\n    let y ="), check.OPAQUE),
+        (swap(source, "let x =", "let mut x = std.json.index(ms)\n    x ="), "cannot replace a scoped borrow"),
+    ] {
+        let Error(got) = checked_program(names, ["", clone(bad)]) else { fail(clone(bad)) }
+        if got != why { fail(take got) }
+    }
+    let lib = "pub fn index(n: u64) -> u64 { n }\n"
+    let use_index = "fn read() -> u64 { std.json.index(7) }\n"
+    assert(lowered(["std.json", "main"], [lib, use_index]) == Ok(()))
+    Ok(())
+}
+
+@test
+fn json_index_keys_and_values_cannot_escape_their_index() -> Result[(), ()] {
+    let source =
+        #|fn read(doc: std.json.Json) -> u64 {
+        #|    let Obj(ms) = doc else { return 0 }
+        #|    let x = std.json.index(ms)
+        #|    let Some((k, v)) = std.json.shown(x, 0) else { return 0 }
+        #|    string.byte_len(k)
+        #|}
+        #|
+    let names: List[String] = ["std.float", "main"]
+    if let Error(why) = checked_program(names, ["", clone(source)]) { fail(take why) }
+    for (expr, why) in [
+        ("x.ordinals", check.OPAQUE),
+        ("x.members", check.OPAQUE),
+        ("clone(x)", "cannot clone a resource or scoped value"),
+        ("[x]", "a scoped value is not a collection element"),
+        ("take x", "`x` is viewed"),
+        ("take k", "cannot move out of a view"),
+        ("take v", "cannot move out of a scoped reader"),
+        ("[v]", "a scoped value is not a collection element"),
+    ] {
+        let bad = swap(source, "string.byte_len(k)", "let y = \(expr)\n    string.byte_len(k)")
+        let Error(got) = checked_program(names, ["", clone(bad)]) else { fail(clone(bad)) }
+        if got != why { fail(take got) }
+    }
+    let lookup =
+        #|fn read(doc: std.json.Json) -> Option[View[std.json.Json]] in doc {
+        #|    let Obj(ms) = doc else { return None }
+        #|    let x = std.json.index(ms)
+        #|    std.json.get(x, "a")
+        #|}
+        #|
+    let held =
+        #|fn read(doc: std.json.Json) -> u64 {
+        #|    let Obj(ms) = doc else { return 0 }
+        #|    let mut last: Option[View[String]] = None
+        #|    {
+        #|        let x = std.json.index(ms)
+        #|        if let Some((k, v)) = std.json.shown(x, 0) { last = Some(view k) }
+        #|    }
+        #|    match last { Some(s) => string.byte_len(s), None => 0 }
+        #|}
+        #|
+    let live = swap(held, "let x = std.json.index(ms)", "")
+    assert(checked_program(names, ["", swap(live, "let mut last", "let x = std.json.index(ms)\n    let mut last")]) == Ok(()))
+    let entry = swap(lookup, "std.json.get(x, \"a\")", "let Some((k,v)) = std.json.shown(x,0) else { return None }\n    Some(view v)")
+    let wrong = "returned view is not derived from its anchor"
+    for (bad, why) in [
+        (lookup, clone(wrong)),
+        (clone(entry), clone(wrong)),
+        (swap(swap(entry, "View[std.json.Json]", "View[String]"), "Some(view v)", "Some(view k)"), wrong),
+        (swap(source, "(k, v)", "(take k, v)"), "a pattern cannot take through a view"),
+        (swap(source, "(k, v)", "(k, take v)"), "a pattern cannot take through a view"),
+        (held, "`x` is viewed"),
+    ] {
+        let Error(got) = checked_program(names, ["", clone(bad)]) else { fail(clone(bad)) }
+        if got != why { fail(take got) }
+    }
+    Ok(())
+}
+
+@test
+fn compact_json_matches_borrow_tuple_parts_only_in_place() -> Result[(), ()] {
+    let source =
+        #|fn both(a: std.json.Json, b: std.json.Json) -> bool {
+        #|    match (a, b) {
+        #|        (Num(_), Str(_)) => true,
+        #|        (Obj(ms), Obj(ns)) => seq.len(ms) == seq.len(ns),
+        #|        _ => false,
+        #|    }
+        #|}
+        #|fn main() -> i64 { 42 }
+        #|
+    let names: List[String] = ["std.float", "main"]
+    if let Error(why) = lowered(names, ["", clone(source)]) { fail(take why) }
+    for (bad, why) in [
+        (swap(source, "Num(_)", "Num(n)"), check.REGION_VALUE),
+        (swap(source, "Str(_)", "Str(s)"), check.REGION_VALUE),
+        (swap(source, "Obj(ms)", "Obj(take ms)"), check.REGION_VALUE),
+        (swap(source, "Num(_)", "take n"), "a pattern cannot take through a view"),
+        (swap(source, "(a, b)", "(take a, b)"), "cannot move out of a scoped reader"),
+        (swap(source, "match (a, b)", "let p = (a, b)\n    match p"), "cannot move out of a scoped reader"),
+    ] {
+        let Error(got) = checked_program(names, ["", clone(bad)]) else { fail(clone(bad)) }
+        if got != why { fail(take got) }
+    }
+    Ok(())
+}
+
+@test
 fn compact_projections_respect_module_visibility_and_view_forwarding() -> Result[(), ()] {
     let names: List[String] = ["data", "main"]
     let lib =
