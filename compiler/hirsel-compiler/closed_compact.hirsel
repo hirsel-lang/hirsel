@@ -1,4 +1,4 @@
-// Compact CoreIR for closed, single-unit worker packages. Keep the guest
+// Compact CoreIR for checked worker graphs. Keep the guest
 // registry format and its artifact identity separate from the module wire.
 fn core_string(mut out: Bytes, s: String) {
     let b = string.as_bytes(s)
@@ -6,13 +6,36 @@ fn core_string(mut out: Bytes, s: String) {
     list.append(mut out, b)
 }
 
-fn worker_path(mut out: Bytes, m: source.syntax.Module, function: u32) {
-    let f = m.functions[int.widen(function)]
-    core_string(mut out, "hirsel.ai/guest_eval")
-    core_string(mut out, "1")
-    list.push(mut out, 1u8)
-    core_string(mut out, m.units[int.widen(f.unit)].name)
+fn worker_path(mut out: Bytes, m: source.syntax.Module, function: u32) -> Result[(), Issue] {
+    let f = view m.functions[int.widen(function)]
+    let u = view m.units[int.widen(f.unit)]
+    let id = view m.packages[int.widen(u.package)].id
+    if u.package <= check.STD_PACKAGE {
+        core_string(mut out, id)
+        core_string(mut out, "1")
+    } else {
+        let raw = string.as_bytes(id)
+        let mut at = 0u64
+        for i in 0u64 .. list.len(raw) {
+            if raw[i] == b'@' {
+                if at != 0 || i == 0 || i + 1 == list.len(raw) {
+                    return Error(Unbound(function))
+                }
+                at = i
+            }
+        }
+        if at == 0 {
+            return Error(Unbound(function))
+        }
+        core_string(mut out, string.slice(id, 0, at))
+        core_string(mut out, string.slice(id, at + 1, list.len(raw)))
+    }
+    compact_number(mut out, list.len(u.module))
+    for segment in u.module {
+        core_string(mut out, segment)
+    }
     core_string(mut out, check.token_text(m, f.name))
+    Ok(())
 }
 
 fn core_shape(
@@ -144,22 +167,43 @@ fn core_signature(
     Ok(())
 }
 
-fn core_imports(mut out: Bytes, ids: Indices) {
+type CoreSignatures {
+    rows: Map[Bytes, u32],
+    data: Bytes,
+    indices: List[u32],
+}
+
+fn core_intern(mut table: CoreSignatures, take row: Bytes) {
+    if let Some(id) = map.get(table.rows, row) {
+        list.push(mut table.indices, id)
+        return
+    }
+    let id: u32 = int.narrow(map.len(table.rows))
+    list.push(mut table.indices, id)
+    list.append(mut table.data, row)
+    map.insert(mut table.rows, take row, id)
+}
+
+fn core_imports(mut table: CoreSignatures, ids: Indices, strings: Map[u32, bool]) {
     if ids.release != check.NONE {
-        // ReleaseStaticBytes and ByteCapacity
-        list.append(mut out, [1u8, 0, 0, 9, 0, 0, 0, 0])
-        list.append(mut out, [1u8, 0, 0, 9, 1, 0, 0, 9, 0, 0, 0])
+        core_intern(mut table, [1u8, 0, 0, 9, 0, 0, 0, 0])
+        core_intern(mut table, [1u8, 0, 0, 9, 1, 0, 0, 9, 0, 0, 0])
     }
     if ids.work != check.NONE {
-        list.append(mut out, [3u8, 0, 0, 9, 0, 0, 9, 0, 0, 9, 0, 0, 0, 0])
+        core_intern(mut table, [3u8, 0, 0, 9, 0, 0, 9, 0, 0, 9, 0, 0, 0, 0])
     }
-    for raw in ids.raw_text {
-        // StaticString reads a typed static and returns a storage token and capacity.
-        list.append(mut out, [2u8, 0, 1])
-        compact_index(mut out, raw)
-        list.append(mut out, [0u8, 0, 9, 2, 0, 1])
-        compact_index(mut out, ids.storage)
-        list.append(mut out, [0u8, 0, 9, 0, 0, 0])
+    for i in 0u64 .. list.len(ids.raw_text) {
+        // Only a runtime call may name a static pointee in a signature.
+        if ids.lengths[i] == 0 || option.is_none(map.get(strings, int.narrow::[u64, u32](i))) {
+            list.push(mut table.indices, check.NONE)
+            continue
+        }
+        let mut row: Bytes = [2u8, 3]
+        compact_index(mut row, ids.raw_text[i])
+        list.append(mut row, [1u8, 0, 0, 9, 2, 1])
+        compact_index(mut row, ids.storage)
+        list.append(mut row, [0u8, 0, 9, 0, 0, 0])
+        core_intern(mut table, take row)
     }
 }
 
@@ -168,15 +212,14 @@ fn compact_worker(
     c: check.Checked,
     paths: List[String],
     entry: u32,
+    role: WorkerRole,
 ) -> Result[Bytes, Issue] {
     let graph = match pack_export.guest_graph(m, c, paths, entry) {
         Ok(take g) => take g,
         Error(e) => return Error(Admission(take e)),
     }
     let sig = view c.signatures[int.widen(entry)]
-    if list.len(sig.params) != 1
-        || !octets(c, sig.result)
-        || sig.params[0] != sig.result
+    if !worker_signature(c, sig, role)
         || !list.is_empty(graph.adapters)
         || !list.is_empty(graph.lifted)
         || !list.is_empty(graph.descriptors) {
@@ -190,42 +233,52 @@ fn compact_worker(
     compact_index(mut out, ids.functions[int.widen(entry)])
     list.append(mut out, [255u8, 73, 82, 84, 14, 0])
     compact_index(mut out, ids.direct)
+    let mut strings: Map[u32, bool] = map.new()
     for k in 0u64 .. list.len(graph.members) {
         let function = graph.members[k]
         let f = m.functions[int.widen(function)]
-        if f.unit != 0 || option.is_some(map.get(ids.templates, int.narrow::[u64, u32](k))) {
+        if option.is_some(map.get(ids.templates, int.narrow::[u64, u32](k))) {
             return Error(Unbound(function))
         }
         for j in graph.starts[k] .. int.widen::[u32, u64](f.body.index) + 1 {
+            if c.types[j] == types.STRING {
+                if let Some(index) = map.get(ids.strings, int.narrow::[u64, u32](j)) {
+                    map.insert(mut strings, index, true)
+                }
+            }
             if grows(c.kind[j])
                 || option.is_some(types.inline_parts(c.tys, c.types[j]))
                 || c.kind[j] == check.OF_BYTES
-                || c.kind[j] == check.SAME_WORDS
                 || option.is_some(map.get(c.formats, int.narrow::[u64, u32](j))) {
                 return Error(Expression(int.narrow(j)))
             }
         }
-        worker_path(mut out, m, function)
+        worker_path(mut out, m, function)?
     }
     let pointers = core_types(mut out, m, c, mut ids)?
     compact_number(mut out, list.len(ids.lengths))
     list.append(mut out, ids.statics)
-    compact_number(mut out, int.widen(ids.static_string) + list.len(ids.raw_text))
+    let mut table = CoreSignatures(rows: map.new(), data: [], indices: [])
     for function in graph.members {
-        core_signature(mut out, c, ids, c.signatures[int.widen(function)])?
+        let mut row: Bytes = []
+        core_signature(mut row, c, ids, c.signatures[int.widen(function)])?
+        core_intern(mut table, take row)
     }
-    core_imports(mut out, ids)
+    core_imports(mut table, ids, strings)
+    compact_number(mut out, map.len(table.rows))
+    list.append(mut out, table.data)
+    ids.compact_signatures = replace(mut table.indices, list.new())
     core_table(mut out, ids.rows, pointers)
     compact_index(mut out, ids.direct)
     for function in graph.members {
-        worker_path(mut out, m, function)
+        worker_path(mut out, m, function)?
         list.append(mut out, [0u8, 0]) // monomorphic, no dictionaries
     }
     compact_index(mut out, ids.direct)
     for function in graph.members {
         let n = ids.functions[int.widen(function)]
         compact_index(mut out, n)
-        compact_index(mut out, n)
+        compact_index(mut out, ids.compact_signatures[int.widen(n)])
         list.push(mut out, 1u8)
         let data = emit_body(m, c, ids, function)?
         list.append(mut out, data)
@@ -235,41 +288,158 @@ fn compact_worker(
     Ok(take out)
 }
 
+type WorkerRole = ByteWorker | DocumentReader | RuleReader
+
+fn worker_signature(c: check.Checked, sig: check.Signature, role: WorkerRole) -> bool {
+    let (buffers, words) = match role {
+        ByteWorker => (1u64, 0u64),
+        DocumentReader => (3u64, 13u64),
+        RuleReader => (3u64, 4u64),
+    }
+    if list.len(sig.params) != buffers + words {
+        return false
+    }
+    for i in 0u64 .. list.len(sig.params) {
+        if sig.modes[i] != source.syntax.PLAIN {
+            return false
+        }
+        if i < buffers {
+            if !octets(c, sig.params[i]) {
+                return false
+            }
+        } else if sig.params[i] != types.U64 {
+            return false
+        }
+    }
+    match role {
+        DocumentReader => sig.result == types.U8,
+        ByteWorker | RuleReader => octets(c, sig.result),
+    }
+}
+
+fn worker_entry(
+    m: source.syntax.Module,
+    paths: List[String],
+    root: String,
+    role: WorkerRole,
+) -> Result[u32, Issue] {
+    let raw = string.as_bytes(root)
+    let mut start = 0u64
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == b'/' {
+            start = i + 1
+        }
+    }
+    let name = string.slice(root, start, list.len(raw))
+    match role {
+        DocumentReader if name != "document" => return Error(Entry(check.NONE)),
+        RuleReader if name != "rule" => return Error(Entry(check.NONE)),
+        _ => {},
+    }
+    let Some(rows) = map.get(m.symbols, string.as_bytes(name)) else {
+        return Error(Entry(check.NONE))
+    }
+    let mut entry = check.NONE
+    for row in rows {
+        let u: u64 = int.widen(row.unit)
+        if row.kind == source.syntax.FUNCTION_NAME
+            && u < list.len(paths)
+            && "\(paths[u])/\(name)" == root {
+            if entry != check.NONE
+                || m.functions[int.widen(row.row)].visibility != source.syntax.PUBLIC {
+                return Error(Entry(row.row))
+            }
+            entry = row.row
+        }
+    }
+    if entry == check.NONE {
+        return Error(Entry(entry))
+    }
+    Ok(entry)
+}
+
+pub type WorkerRoots =
+    SingleWorker(root: String, domain: String)
+    | OrderedEvaluator(document: String, rule: String)
+
 pub fn worker_package(
-    name: String,
-    domain: String,
-    take raw: Bytes,
-) -> Result[(Bytes, Bytes), Issue] {
-    let n = list.len(raw)
-    let Ok(take m) = check.read_units(take raw, [clone(name)], [n], 16777216) else {
+    files: List[GuestSource],
+    take packages: List[source.syntax.Package],
+    roots: WorkerRoots,
+) -> Result[(Option[Bytes], Bytes), Issue] {
+    let mut text: Bytes = []
+    let mut names: List[String] = []
+    let mut paths: List[String] = []
+    let mut owners: List[source.syntax.Owner] = []
+    let mut ends: List[u64] = []
+    let mut signatures: List[bool] = []
+    if list.len(packages) < 2 || packages[0].id != "core" || packages[1].id != "std" {
+        return Error(Entry(check.NONE))
+    }
+    for f in files {
+        let p: u64 = int.widen(f.owner.package)
+        if p >= list.len(packages) || list.is_empty(f.owner.module) {
+            return Error(Entry(check.NONE))
+        }
+        let id = view packages[p].id
+        let mut module = string.new()
+        for segment in f.owner.module {
+            if !string.is_empty(module) {
+                string.push(mut module, "/")
+            }
+            string.push(mut module, segment)
+        }
+        let path = if f.owner.package <= check.STD_PACKAGE {
+            "\(id)@1/\(module)"
+        } else {
+            "\(id)/\(module)"
+        }
+        if f.path != path {
+            return Error(Entry(check.NONE))
+        }
+        list.push(
+            mut signatures,
+            f.owner.package == check.CORE_PACKAGE || f.owner.package == check.STD_PACKAGE,
+        )
+        list.push(mut names, clone(f.module))
+        list.push(mut owners, clone(f.owner))
+        list.push(mut paths, take path)
+        list.append(mut text, f.text)
+        list.push(mut ends, list.len(text))
+    }
+    let Ok(
+        take m,
+    ) = check.read_staged_graph(
+        take text,
+        names,
+        owners,
+        ends,
+        take packages,
+        16777216,
+        signatures,
+    ) else {
         return Error(Entry(check.NONE))
     }
     let mut module = take m
     let Ok(take c) = check.check(mut module) else {
         return Error(Entry(check.NONE))
     }
-    let Some(rows) = map.get(module.symbols, b"worker") else {
-        return Error(Entry(check.NONE))
+    match roots {
+        SingleWorker(root: root, domain: domain) => {
+            let entry = worker_entry(module, paths, root, ByteWorker)?
+            let code = compact_worker(module, c, paths, entry, ByteWorker)?
+            let mut framed: Bytes = []
+            part(mut framed, string.as_bytes(domain))
+            part(mut framed, code)
+            Ok((Some(standalone.sha256_bytes(framed)), take code))
+        },
+        OrderedEvaluator(document: document, rule: rule) => {
+            let first = worker_entry(module, paths, document, DocumentReader)?
+            let second = worker_entry(module, paths, rule, RuleReader)?
+            let mut code = compact_worker(module, c, paths, first, DocumentReader)?
+            let tail = compact_worker(module, c, paths, second, RuleReader)?
+            list.append(mut code, tail)
+            Ok((None, take code))
+        },
     }
-    let mut root = check.NONE
-    for row in rows {
-        if row.unit == 0 && row.kind == source.syntax.FUNCTION_NAME {
-            if root != check.NONE
-                || module.functions[int.widen(row.row)].visibility != source.syntax.PUBLIC {
-                return Error(Entry(row.row))
-            }
-            root = row.row
-        }
-    }
-    if root == check.NONE {
-        return Error(Entry(root))
-    }
-    let code = compact_worker(module, c, ["hirsel.ai/guest_eval@1/\(name)"], root)?
-    let mut framed: Bytes = []
-    let label = string.as_bytes(domain)
-    list.put_word_le(mut framed, list.len(label))
-    list.append(mut framed, label)
-    list.put_word_le(mut framed, list.len(code))
-    list.append(mut framed, code)
-    Ok((standalone.sha256_bytes(framed), take code))
 }
