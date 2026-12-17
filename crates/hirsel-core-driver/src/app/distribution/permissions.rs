@@ -170,13 +170,13 @@ impl Evaluator {
             }
             let entry = request.entry.clone();
             let mut proof = Proof {
-                package,
+                package: package.clone(),
                 entry,
                 published,
                 declared,
                 offers: None,
             };
-            self.check_offers(request, &mut proof)
+            self.check_member(request, &package, Some(&mut proof))
                 .map_err(|e| e.to_string())?;
             *rows = proof.offers.ok_or("permission check incomplete")?;
             let interfaces = plan
@@ -195,11 +195,12 @@ impl Evaluator {
         Ok(members)
     }
 
-    fn check_offers(
+    pub(super) fn check_member(
         &mut self,
         mut request: CheckRequest,
-        proof: &mut Proof,
-    ) -> std::io::Result<()> {
+        package: &PackageId,
+        proof: Option<&mut dyn crate::checked::ProductProof>,
+    ) -> std::io::Result<std::sync::Arc<crate::CheckProduct>> {
         let mut meter = Meter::new(false);
         request.use_image(self.image.clone())?;
         let shipped: Vec<_> =
@@ -210,7 +211,7 @@ impl Evaluator {
         crate::image::use_package_images(
             self.compiler,
             &mut request,
-            Some(&proof.package),
+            Some(package),
             &crate::image::ImageStores {
                 checked: &shipped,
                 produced: &self.store.join("images"),
@@ -226,7 +227,7 @@ impl Evaluator {
                     None,
                     crate::AuthorityReport::None,
                     &[],
-                    Some(proof),
+                    proof,
                     crate::checked::CheckReuse::Ordinary,
                 )?
                 .product()
@@ -237,7 +238,7 @@ impl Evaluator {
         if !checked.accepted() {
             return Err(std::io::Error::other("permission source rejected"));
         }
-        Ok(())
+        Ok(checked)
     }
 }
 

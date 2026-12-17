@@ -362,7 +362,7 @@ impl ReleaseRecipeForeignSteps for CheckProduct {
     }
 }
 
-fn bindings(
+pub(crate) fn bindings(
     entry: &DefPath,
     decl: &EntryDecl,
     options: &NativeOptions,

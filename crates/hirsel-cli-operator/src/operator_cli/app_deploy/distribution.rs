@@ -279,12 +279,19 @@ impl Install<'_> {
         if let Some(host) = &target {
             env.set_target(json!(host));
             let bounds = host.bounds(host.authority()?, None)?;
+            report["target"] = json!(bounds.target);
+            report["host_bounds"] = json!({
+                "recipe_bytes":bounds.recipe_bytes, "closure_objects":bounds.closure_objects,
+                "object_bytes":bounds.object_bytes, "decoded_bytes":bounds.decoded_bytes,
+                "members":bounds.members, "edges":bounds.edges, "source_bytes":bounds.source_bytes,
+                "manifest_bytes":bounds.manifest_bytes, "reply_bytes":bounds.reply_bytes,
+            });
             let mut verified = Vec::new();
             for (key, recipe) in &inputs.recipes {
                 let (_, upload, _, _) = inputs.attested_submission(recipe, &[], &bounds)?;
                 let upload = upload.ok_or_else(|| bad(format!("missing recipe for {key}")))?;
                 capture
-                    .check_app_recipe(&plan, key, &upload.recipe)
+                    .check_app_recipe(&mut evaluator, &plan, key, &upload.recipe)
                     .map_err(bad)?;
                 if upload.recipe.launch.target != bounds.target {
                     return Err(bad(format!("wrong recipe target for {key}")));
