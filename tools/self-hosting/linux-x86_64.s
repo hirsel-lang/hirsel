@@ -1168,3 +1168,31 @@
     mov [r8], rax
 .Lsignal_sent:
     finish
+
+# wait_until(deadline): an absolute CLOCK_MONOTONIC sleep, resumed after interruption.
+.section .text.wait_until,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 16
+    mov rax, rdi
+    xor edx, edx
+    mov ecx, 1000000000
+    div rcx
+    mov [rbp-16], rax
+    mov [rbp-8], rdx
+.Lsleep:
+    mov edi, 1
+    mov esi, 1
+    lea rdx, [rbp-16]
+    xor r10d, r10d
+    mov eax, 230
+    syscall
+    cmp rax, -4
+    je .Lsleep
+    leave
+    test rax, rax
+    jnz .Lsleep_error
+    finish
+.Lsleep_error:
+    mov edx, 5
+    ret
