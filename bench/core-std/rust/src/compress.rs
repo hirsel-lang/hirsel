@@ -24,6 +24,7 @@ pub fn zstd_decode(iters: u64, g: &mut Gate) -> Outcome {
     Outcome {
         bytes: iters * out.len() as u64,
         checksum: h,
+        dump: out,
         ..Default::default()
     }
 }
@@ -33,10 +34,17 @@ pub fn zstd_encode(iters: u64, g: &mut Gate) -> Outcome {
     let mut out = Vec::with_capacity(zstd_safe::compress_bound(src.len()));
     let mut h = FOLD_INIT;
     let t = g.start();
-    for _ in 0..iters {
+    for i in 0..iters {
         out.clear();
-        zstd_safe::compress(&mut out, &src, 3).unwrap();
-        fold(&mut h, src.len() as u64);
+        let mut c = zstd_safe::CCtx::create();
+        c.set_parameter(zstd_safe::CParameter::CompressionLevel(3))
+            .unwrap();
+        c.set_parameter(zstd_safe::CParameter::WindowLog(18))
+            .unwrap();
+        c.set_parameter(zstd_safe::CParameter::ChecksumFlag(true))
+            .unwrap();
+        c.compress2(&mut out, &src).unwrap();
+        decoded(&out, i, &mut h);
     }
     g.stop(t);
     Outcome {

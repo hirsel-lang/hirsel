@@ -12,6 +12,7 @@
 use std::io::{Read, Write};
 use std::time::Instant;
 
+mod benchzstd;
 mod bytes_codec;
 mod collections;
 mod compress;
@@ -93,6 +94,8 @@ pub struct Outcome {
 type Case = fn(u64, &mut Gate) -> Outcome;
 
 const CASES: &[(&str, Case)] = &[
+    ("zstd-bench-encode", benchzstd::encode),
+    ("zstd-bench-decode", benchzstd::decode),
     ("zstd-decode", compress::zstd_decode),
     ("zstd-encode-l3", compress::zstd_encode),
     ("gzip-inflate", compress::gzip_inflate),

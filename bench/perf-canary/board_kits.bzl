@@ -165,12 +165,20 @@ def perf_board_kits():
     }
     rustc = {"rustc": "toolchains//:perf-rustc", "peer-tools": ":board-peer-tools"}
     rust = rustc | {"cargo": ":board-cargo", "crates": "//:perf-board-crates"}
+    native.genrule(
+        name = "core-std-arms",
+        srcs = common | rust,
+        cmd = 'python3 "$SRCDIR/prepare.py" core-std-arms "$SRCDIR" "$OUT"',
+        out = "arms",
+        exec_compatible_with = [_kit_budget("core-std")],
+        remote = True,
+    )
     kits = {
         "awfy": rustc | {"goose": ":board-goose", "awfy": ":awfy-peer", "resid": ":board-resid", "strip": ":board-strip", "cmake": ":board-cmake"},
         "langarena": rust | {"goose": ":board-goose", "goose-source": ":board-goose-source", "langarena": ":arena-peer", "cmake": ":board-cmake"},
         "structures": rustc,
         "frames": rustc,
-        "core-std": rust,
+        "core-std": {"arms": ":core-std-arms"},
         "compile-main": rust | {
             "langarena": ":arena-peer",
             "probe-bundle": ":inputs-dev",

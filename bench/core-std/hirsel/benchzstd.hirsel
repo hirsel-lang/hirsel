@@ -1,0 +1,167 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+
+type Job {
+    profile: std.zstd.Profile,
+    encode: bool,
+    fresh: bool,
+    chunk: u64,
+    size: u64,
+    capacity: u64,
+}
+
+type Context = Compress(std.zstd.Encoder) | Decompress(std.zstd.Decoder)
+
+fn context(job: Job, wire: u64) -> Context {
+    if job.encode {
+        Compress(result.unwrap(std.zstd.try_encoder(job.profile, job.size)))
+    } else {
+        Decompress(result.unwrap(std.zstd.try_decoder(job.profile.window_log, job.size, wire)))
+    }
+}
+
+fn end(at: u64, n: u64, width: u64) -> u64 {
+    if n - at < width { n } else { at + width }
+}
+
+fn compress(
+    mut e: std.zstd.Encoder,
+    src: Bytes,
+    mut dst: Bytes,
+    job: Job,
+) {
+    if job.chunk == 0 {
+        let Fit() = std.zstd.encode_bounded(mut e, mut dst, src, job.capacity) else {
+            fail("frame exceeds compress bound")
+        }
+        return
+    }
+    std.zstd.reset_encoder(mut e, job.size)
+    let mut at = 0u64
+    while at < job.size {
+        let hi = end(at, job.size, job.chunk)
+        let step = std.zstd.encode_step(mut e, mut dst, src, at, hi)
+        assert(step.consumed == hi - at && step.stop == NeedInput)
+        at = hi
+    }
+    assert(std.zstd.finish_step(mut e, mut dst).stop == Done)
+}
+
+fn decompress(
+    mut d: std.zstd.Decoder,
+    src: Bytes,
+    mut dst: Bytes,
+    job: Job,
+) {
+    if job.chunk == 0 {
+        result.unwrap(std.zstd.decode_frame(mut d, mut dst, src))
+    } else {
+        std.zstd.reset_decoder(mut d, job.size)
+        let n = list.len(src)
+        let mut at = 0u64
+        while at < n {
+            let hi = end(at, n, job.chunk)
+            let step = result.unwrap(std.zstd.decode_step(mut d, mut dst, src, at, hi))
+            assert(step.consumed == hi - at)
+            assert(if hi == n { step.stop == Done } else { step.stop == NeedInput })
+            at = hi
+        }
+    }
+    assert(list.len(dst) == job.size)
+}
+
+fn frame(mut ctx: Context, src: Bytes, mut dst: Bytes, job: Job) {
+    list.clear(mut dst)
+    match ctx {
+        Compress(mut e) => compress(mut e, src, mut dst, job),
+        Decompress(mut d) => decompress(mut d, src, mut dst, job),
+    }
+}
+
+fn batch(
+    mut cached: Option[Context],
+    src: Bytes,
+    mut dst: Bytes,
+    job: Job,
+    loops: u64,
+) -> u64 {
+    let mut h = support.FOLD_INIT
+    for i in 0u64 .. loops {
+        if let Some(mut ctx) = cached {
+            frame(mut ctx, src, mut dst, job)
+        } else {
+            let mut ctx = context(job, list.len(src))
+            frame(mut ctx, src, mut dst, job)
+        }
+        let n = list.len(dst)
+        support.fold(mut h, n)
+        support.fold(mut h, int.widen(dst[(i * 4099) % n]))
+    }
+    h
+}
+
+fn prepare(mut dst: Bytes, capacity: u64) {
+    list.clear(mut dst)
+    list.fill(mut dst, capacity, 0xe5)
+}
+
+pub fn run(dir: Dir, encode: bool, iters: u64, mut g: support.Gate) -> support.Outcome waits {
+    let fields = support.lines(dir, "zstd.profile")
+    assert(list.len(fields) == 7)
+    let level: u8 = result.unwrap(int.parse(fields[0]))
+    let window: u8 = result.unwrap(int.parse(fields[1]))
+    let chunk: u64 = result.unwrap(int.parse(fields[4]))
+    let size: u64 = result.unwrap(int.parse(fields[5]))
+    let budget: u64 = result.unwrap(int.parse(fields[6]))
+    assert(window >= 10 && window <= 30 && size > 0)
+    assert(fields[2] == "1" || fields[2] == "0")
+    assert(fields[3] == "1" || fields[3] == "0")
+    let profile = std.zstd.Profile(
+        level: option.unwrap(std.zstd.checked_level(level)),
+        window_log: window,
+        checksum: fields[2] == "1",
+    )
+    let src = support.read(dir, "zstd.input")
+    if encode {
+        assert(list.len(src) == size)
+    } else {
+        let info = result.unwrap(std.zstd.frame_info(src))
+        assert(info.frame_len == list.len(src) && info.checksum == profile.checksum)
+        assert(option.unwrap(info.content_size) == size && option.is_none(info.dictionary_id))
+        assert(info.window <= 1u64 << int.widen(window))
+    }
+    let extra = if size < 131072 { (131072 - size) >> 11 } else { 0u64 }
+    let capacity = if encode { size + (size >> 8) + extra } else { size }
+    let job = Job(
+        profile: profile,
+        encode: encode,
+        fresh: fields[3] == "1",
+        chunk: chunk,
+        size: size,
+        capacity: capacity,
+    )
+    let mut dst: Bytes = list.with_capacity(capacity)
+    let mut cached: Option[Context] = None()
+    if !job.fresh {
+        cached = Some(context(job, list.len(src)))
+        let _ = batch(mut cached, src, mut dst, job, 1)
+    }
+    if budget > 0 {
+        let mut timer = benchfn.timer(budget, 1000)
+        while true {
+            prepare(mut dst, capacity)
+            let start = host.mono_ns(g.clock)
+            let _ = batch(mut cached, src, mut dst, job, timer.loops)
+            if benchfn.record(mut timer, host.mono_ns(g.clock) - start) {
+                break
+            }
+        }
+        result.unwrap(stdout.write(g.out, "BEST \(timer.best_ns) \(timer.best_loops)\n"))
+    }
+    prepare(mut dst, capacity)
+    let start = support.start(mut g)
+    let h = batch(mut cached, src, mut dst, job, iters)
+    support.stop(mut g, start)
+    let n = list.len(dst)
+    support.Outcome(size: size * iters, checksum: h, extra: n, dump: take dst)
+}

@@ -147,6 +147,11 @@ def build_kit(name, inputs, kit, work):
     elif name == "core-std":
         sys.path.insert(0, str(source / "bench/core-std"))
         from core_std_bench import prepare_kit
+        prepare_kit(kit, inputs / "arms")
+        return
+    elif name == "core-std-arms":
+        sys.path.insert(0, str(source / "bench/core-std"))
+        from core_std_bench import build_arms
 
         def cargo_build(project, target):
             vendor(project, inputs)
@@ -154,7 +159,7 @@ def build_kit(name, inputs, kit, work):
                            cwd=project, check=True)
             return target / "release/core-std-sota"
 
-        prepare_kit(source, identity, kit, work, cargo_build, clang / "hirsel-clang")
+        build_arms(source, identity, kit, work, cargo_build, clang / "hirsel-clang")
         return
     elif name == "frames":
         from pair_frames import prepare

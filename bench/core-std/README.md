@@ -39,3 +39,48 @@ To run locally against a built kit:
 
 Both take `--only ID...`; an empty, unknown or partly unknown list is refused. `check` and `measure`
 print the executed count and every invalid row, and exit nonzero when any row is invalid.
+
+## Focused Zstandard comparisons
+
+Build the release arms once. The nightly kit uses this same target.
+
+    .buck2/bin/buck2 build --target-platforms //tools/buck2:release //bench/perf-canary:core-std-arms --show-full-output
+    python3 bench/core-std/zstd_bench.py ARMS INPUT --profile package --mode warm stream --chunk 8192
+
+The input is one nonempty uncompressed block. Supply a corpus digest with
+`--sha256` and an optional original compressed frame with `--frame`.
+Use the frozen Store `core/programs/store/corpus/format-25/zstd1/p-11-72.raw`
+and its sibling `.zst` for a small Store control. For synthetic multi-block
+inputs use 131073 bytes from the shared Zstandard conformance generator
+at 0, 50, 95 and 100 percent matches, automatic literals and seed zero.
+The matching digests are in the conformance corpus's `reference.json`.
+Keep release and application inputs outside the checkout.
+
+| Profile | Level | Window log | Checksum |
+|---|---:|---:|---|
+| store | 1 | 17 | off |
+| publication | 1 | 17 | on |
+| instance | 1 | 19 | off |
+| compiler | 3 | 21 | off |
+| text | 3 | 18 | on |
+| stdlib | 9 | 22 | off |
+| package | 19 | 23 | off |
+| host | 19 | 27 | on |
+
+Each arm uses one thread, no dictionary, a pledged content size and the same
+destination capacity. The host preset refuses inputs above 64 MiB. At larger sizes libzstd can
+automatically enable long-distance matching, which the native arm lacks. `fresh` and `fresh-stream` build and
+drop a context per frame. `warm` and `stream` prime and reuse it.
+Streaming uses chunks of `--chunk` input bytes followed by a finish step.
+The destination is pre-touched outside the gate. The timed loop folds the
+length and a rotating output byte for every iteration.
+
+By default the command checks full output bytes only. Each decoder must read
+both encoders' frames and the optional original back to the exact input.
+`--calibrate-ms 3000` separately exercises the native adaptive timer with
+one-second batches. For paired measurements use `--samples N --iters I`
+with a fixed positive I for both arms. Add `--perf perf` for gated instructions
+and cycles. JSON lines retain every alternating pair, throughput, process peak
+RSS, exact Hirsel/Rust time fractions and a distribution-free median interval
+when at least six pairs are available. Compare the compressed sizes as well
+as time. A larger frame or an interval extending above one leaves parity open.

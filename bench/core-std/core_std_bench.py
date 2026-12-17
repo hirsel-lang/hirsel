@@ -120,6 +120,10 @@ def parity(kit, case, outputs):
                      {arm: t[1] for arm, t in timed.items()})
     except ValueError as error:
         return str(error)
+    if case['id'] == 'zstd-decode':
+        plain = (kit / 'text.bin').read_bytes()
+        if any(dump_of(out) != plain for out in outputs.values()):
+            return 'zstd decode differs from text.bin'
     if kind == 'checksum':
         return None if results['hirsel'][2] == results['sota'][2] else f'checksum differs {results}'
     dumps = {arm: dump_of(out) for arm, out in outputs.items()}
@@ -127,6 +131,8 @@ def parity(kit, case, outputs):
     if kind == 'zstd-roundtrip':
         with tempfile.TemporaryDirectory() as scratch:
             for arm, frame in dumps.items():
+                if not frame[4] & 4 or results[arm][3] != len(frame):
+                    return f'{arm} missing checksum or wrong frame length'
                 frame_path, plain = Path(scratch, f'{arm}.zst'), Path(scratch, arm)
                 frame_path.write_bytes(frame)
                 run([kit / ARMS['sota'], 'unzstd', frame_path, plain], capture_output=True, text=True)
@@ -157,7 +163,7 @@ def check(kit, cases=CASES):
     """Parity-check each of `cases` at CHECK_ITERS; return the list of (case, reason) mismatches."""
     bad = []
     for case in cases:
-        dump = case['parity'] != 'checksum'
+        dump = case['parity'] != 'checksum' or case['id'] == 'zstd-decode'
         try:
             outputs = {arm: run(child(kit, arm, case['id'], CHECK_ITERS, FILL, dump), cwd=kit,
                                 capture_output=True, text=True).stdout for arm in ARMS}
@@ -204,16 +210,20 @@ def kit_files(kit):
             if p.is_file() and p.name != 'kit.json'}
 
 
-def prepare_kit(source, identity, kit, work, cargo_build, cc):
-    """Board kit: build the SOTA arm with `cargo_build(rust_dir, target_dir)`, the Hirsel arm with the
-    pinned compiler, then corpora, parity and kit.json."""
-    from perf_board import wire
+def build_arms(source, identity, arms, work, cargo_build, cc):
+    arms.mkdir()
     rust_dir = work / 'core-std-rust'
     shutil.copytree(source / 'bench/core-std/rust', rust_dir)
     sota = cargo_build(rust_dir, work / 'core-std-target')
     hirsel = work / 'core-std-hirsel' / ARMS['hirsel']
     build_hirsel(identity['compiler'], identity['runtime'], cc, hirsel.parent, hirsel)
-    finish_kit(kit, sota, hirsel)
+    shutil.copy2(sota, arms / ARMS['sota'])
+    shutil.copy2(hirsel, arms / ARMS['hirsel'])
+
+
+def prepare_kit(kit, arms):
+    from perf_board import wire
+    finish_kit(kit, arms / ARMS['sota'], arms / ARMS['hirsel'])
     (kit / 'kit.json').write_bytes(wire.canonical(dict(suite='core-std', peers={}, files=kit_files(kit),
                                                        identities=METHOD)))
 
