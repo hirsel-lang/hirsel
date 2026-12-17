@@ -28,7 +28,8 @@ def worker_sources(compiler=bootstrap.PACKAGE):
     if selected != modules:
         raise bootstrap.Refused("guest archive input differs from the reader inventory")
     paths = [(reader / name, unit) for name, unit in selected]
-    for name in ("guest_worker.hirsel", "guest_overlay.hirsel", "guest_installed.hirsel", "guest_resolve.hirsel"):
+    for name in ("guest_worker.hirsel", "guest_overlay.hirsel", "guest_installed.hirsel", "guest_resolve.hirsel",
+                 "sizing.hirsel"):
         paths.append((compiler / name, "guest_worker"))
     paths.append((compiler / "guest_entry.hirsel", "main"))
     return tuple((path.relative_to(compiler.parent), unit, path.read_bytes()) for path, unit in paths)
@@ -118,7 +119,7 @@ def stage_reference(root, compiler=bootstrap.PACKAGE):
         with (package / path.name).open("xb") as dest:
             dest.write(data)
     tests = []
-    for name in ("guest_inputs.hirsel", "guest_overlay_laws.hirsel"):
+    for name in ("guest_inputs.hirsel", "guest_overlay_laws.hirsel", "sizing_laws.hirsel"):
         shutil.copyfile(compiler / "tests" / name, package / name)
         tests.append(f'            ("{name}", "laws"),')
     inputs = []
@@ -167,6 +168,9 @@ def stage_reference(root, compiler=bootstrap.PACKAGE):
 def run_laws(root, hirsel):
     """Run hirsel test against the projected worker and its actual provider inventory."""
     cases = (
+        "local/hirsel_compiler@0/laws/sizing_dispatch_binds_the_selected_section",
+        "local/hirsel_compiler@0/laws/sizing_preserves_the_native_triple_and_optional_root",
+        "local/hirsel_compiler@0/laws/sizing_admits_only_the_closed_adapter_and_preserves_its_envelope",
         "local/hirsel_compiler@0/laws/guest_archive_reports_the_whole_export_and_atomic_repairs",
         "local/hirsel_compiler@0/laws/guest_archive_ranks_visible_members_and_core_extensions",
         "local/hirsel_compiler@0/laws/guest_archive_calls_string_provider",
