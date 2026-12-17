@@ -1,45 +1,43 @@
+struct CaptureReporter(std::sync::Mutex<Vec<serde_json::Value>>);
+impl crate::test_run::session::Reporter for CaptureReporter {
+    fn coverage(&self, _: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        unreachable!("fixture does not request coverage")
+    }
+    fn outcome(
+        &self,
+        _: &crate::test_run::TestOutcome,
+        _: bool,
+        _: Option<f64>,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) {
+    }
+    fn stopped(&self, _: &str, _: &NativeStop, _: &str) {}
+    fn not_run(&self, _: &str) {}
+    fn finish(
+        &self,
+        _: bool,
+        _: i32,
+        _: &crate::test_run::session::Summary,
+        rows: &[serde_json::Value],
+        _: Option<&crate::coverage::Report>,
+        _: Option<&crate::test_run::Reach>,
+        _: Option<&crate::test_run::DirRebindings>,
+        _: Option<&hirsel_core_driver::remote::RemoteStatus>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        *self.0.lock().unwrap() = rows.to_vec();
+        Ok(())
+    }
+}
+
 #[test]
 fn llvm_dev_test_session_drops_check_product_before_assembly() {
-    use crate::test_run::{
-        Engine, Prepare, Repro, Runner, TestCache, TestOutcome, TestSession, session::Reporter,
-    };
+    use crate::test_run::{Engine, Prepare, Repro, Runner, TestCache, TestSession};
     use std::num::NonZeroUsize;
     use std::sync::{Arc, Mutex};
-
-    struct CaptureReporter(Mutex<Vec<serde_json::Value>>);
-    impl Reporter for CaptureReporter {
-        fn coverage(&self, _: Vec<u8>) -> std::io::Result<Vec<u8>> {
-            unreachable!("fixture does not request coverage")
-        }
-        fn outcome(
-            &self,
-            _: &TestOutcome,
-            _: bool,
-            _: Option<f64>,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: &str,
-        ) {
-        }
-        fn stopped(&self, _: &str, _: &NativeStop, _: &str) {}
-        fn not_run(&self, _: &str) {}
-        fn finish(
-            &self,
-            _: bool,
-            _: i32,
-            _: &crate::test_run::session::Summary,
-            rows: &[serde_json::Value],
-            _: Option<&crate::coverage::Report>,
-            _: Option<&crate::test_run::Reach>,
-            _: Option<&crate::test_run::DirRebindings>,
-            _: Option<&hirsel_core_driver::remote::RemoteStatus>,
-        ) -> Result<(), Box<dyn std::error::Error>> {
-            *self.0.lock().unwrap() = rows.to_vec();
-            Ok(())
-        }
-    }
 
     static REPORTER: std::sync::LazyLock<CaptureReporter> =
         std::sync::LazyLock::new(|| CaptureReporter(Mutex::new(Vec::new())));
@@ -561,6 +559,196 @@ fn writes(out: Stdout) -> Result[(), ()] waits {
         assert_eq!(row("tiny")["failure"]["kind"], "Capacity", "{report}");
         assert_eq!(row("writes")["stdout"], "granted", "{report}");
         assert_eq!(row("writes")["passed"], true, "{report}");
+    }
+
+    #[cfg(target_os = "linux")]
+    check_shared_exec_harness(&law);
+}
+
+#[cfg(target_os = "linux")]
+fn check_shared_exec_harness(law: &PackageLaw) {
+    use crate::test_run::{Engine, Prepare, Repro, Runner, TestSession};
+    use hirsel_pkg::{
+        package_content::archive_digest,
+        package_dir::{Grants, TestRuns},
+        package_manifest::Manifest,
+    };
+
+    let image = std::fs::canonicalize("/bin/true").unwrap();
+    let pin = hirsel_core_ids::hex::encode(&archive_digest(&std::fs::read(&image).unwrap()));
+    let work = law.dir.path();
+    let profile = format!(
+        r#"Profile(image: {image:?}, sha256: "{pin}", argv0: "true", args: [[]], env: [], dirs: [("work", {work:?})])"#
+    );
+    law.write(
+        "exec profiles.hcfg",
+        format!(r#"exec_v1.Policy(profiles: [("left", {profile}), ("right", {profile})])"#),
+    );
+    let policy = law.path("exec profiles.hcfg");
+    law.manifest(
+        "exec",
+        "local/exec",
+        "1.0.0",
+        &format!(
+            r#"sources: [("main.hirsel", "main")], dependencies: [],
+tests: Some(Tests(sources: [], root_limit: Some(1048576),
+    grants: [Stdout, Exec(policy: {policy:?}, profiles: ["left"])],
+    runs: [("local/exec@1/main/right", TestRun(grant_change: Some(ReplaceAll([
+        Stdout, Exec(policy: {policy:?}, profiles: ["right"])
+    ]))))])),"#
+        ),
+    );
+    let manifest = law.path("exec/hirsel.hcfg");
+    let config = Manifest::parse(&std::fs::read(&manifest).unwrap(), &manifest)
+        .unwrap()
+        .package
+        .unwrap()
+        .tests
+        .unwrap();
+    let runs = TestRuns::from_config(&config, &manifest).unwrap();
+    let mut request = prog4_request(
+        r#"
+fn launch(program: String) -> Launch {
+    Launch(program: clone(program), args: list.new(), env: list.new(), dir: "work", path: "",
+        io: Streams(stdin: Discard, stdout: Discard, stderr: Discard))
+}
+fn check(e: Exec, out: Stdout, own: String, other: String, marker: String) waits {
+    let Spawned(take proc, _, _, _) = result.unwrap(exec.spawn(e, launch(own)))
+    let mut child = take proc
+    match exec.wait(mut child, Never) {
+        Ok(Exited(0)) => (),
+        _ => fail("approved child failed"),
+    }
+    let _ = take child
+    match exec.spawn(e, launch(other)) {
+        Error(Denied) => (),
+        _ => fail("unexpected Exec grant"),
+    }
+    result.unwrap(stdout.write(out, marker))
+}
+@test
+fn left_a(e: Exec, out: Stdout) waits { check(e, out, "left", "right", "a") }
+@test
+fn left_b(e: Exec, out: Stdout) waits { check(e, out, "left", "right", "b") }
+@test
+fn right(e: Exec, out: Stdout) waits { check(e, out, "right", "left", "c") }
+"#,
+        work,
+    );
+    request.inputs.packages[0].package = hirsel_core_ids::PackageId::v1("local/exec");
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(request, &mut Meter::new(false))
+        .unwrap();
+    assert!(product.accepted(), "{:?}", product.diagnostics);
+    let names = ["left_a", "left_b", "right"];
+    let instances = names
+        .map(|name| {
+            (
+                DefPath::from_full(&format!("local/exec@1/main/{name}")).unwrap(),
+                None,
+            )
+        })
+        .into();
+    let mut approvals = Grants::default();
+    for profile in ["left", "right"] {
+        approvals
+            .grant(&format!("Exec={} {profile}", policy.display()))
+            .unwrap();
+    }
+    let mut options = native_options(Backend::Cranelift, work);
+    options.apply_grants(&approvals);
+    let output = Store::cas(&options.cas).unwrap().scratch().unwrap();
+    static REPORTER: std::sync::LazyLock<CaptureReporter> =
+        std::sync::LazyLock::new(|| CaptureReporter(std::sync::Mutex::new(Vec::new())));
+    let session = TestSession::prepare(Prepare {
+        reporter: &*REPORTER,
+        product,
+        options,
+        runs,
+        rebound: None,
+        compiler_args: Vec::new(),
+        instances,
+        engines: vec![Engine::Native(Backend::Cranelift)],
+        repro: Repro::default(),
+        fail_fast: false,
+        outputs: None,
+        failures: None,
+        refusals: Vec::new(),
+        owner: None,
+        narrowed: true,
+        explain: false,
+        corpus: None,
+        corpus_requested: false,
+        cache: None,
+        replay: false,
+        replay_tape: None,
+        laws: false,
+        debug: None,
+        member: None,
+        rerun: true,
+        coverage: None,
+        jobs: std::num::NonZeroUsize::new(1).unwrap(),
+        timeout: Some(std::time::Duration::from_secs(3)),
+        runner: Runner::Native,
+        plain_runtime: None,
+        expect_verdict: None,
+        doc_locations: None,
+        json: true,
+        meter: Meter::new(false),
+        metrics: None,
+        output: Some(output),
+    });
+    let units = session.units();
+    let [first, second, other] = [0, 1, 2].map(|i| units.step(i, None).unwrap());
+    assert_eq!(first.image, second.image);
+    assert_ne!(first.image, other.image);
+    let [.., selector, approval] = first.args.as_slice() else {
+        panic!("missing shared launch arguments: {:?}", first.args)
+    };
+    let [.., second_selector, second_approval] = second.args.as_slice() else {
+        panic!("missing shared launch arguments: {:?}", second.args)
+    };
+    assert_ne!(selector, second_selector);
+    assert_eq!(approval, second_approval);
+    let image = first.image.clone().unwrap();
+    let selector = selector.to_str().unwrap().to_owned();
+    let approval = approval.to_str().unwrap().to_owned();
+    let wrong_approval = other.args.last().unwrap().to_str().unwrap().to_owned();
+    for (index, launch) in [first, second, other].into_iter().enumerate() {
+        assert!(units.step(index, Some(Ok(launch.run().unwrap()))).is_none());
+    }
+    let code = session.finish().unwrap();
+    let rows = REPORTER.0.lock().unwrap();
+    assert_eq!(code, 0, "{rows:?}");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for (name, marker) in names.into_iter().zip(["a", "b", "c"]) {
+        let row = rows
+            .iter()
+            .find(|row| row["definition"] == format!("local/exec@1/main/{name}"))
+            .unwrap();
+        assert_eq!(row["source"], "executed", "{row}");
+        assert_eq!(row["stdout"], marker, "{row}");
+    }
+    let (selector, approval, wrong_approval) = (
+        selector.as_str(),
+        approval.as_str(),
+        wrong_approval.as_str(),
+    );
+    for args in [
+        vec![selector, approval, "extra"],
+        vec![selector, approval, wrong_approval],
+        vec!["00000002", approval],
+        vec![selector, wrong_approval],
+        vec![selector],
+    ] {
+        let run = Runner::Native
+            .test_command(&image)
+            .unwrap()
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(102), "{args:?} {run:?}");
+        assert!(run.stdout.is_empty() && run.stderr.is_empty(), "{run:?}");
     }
 }
 

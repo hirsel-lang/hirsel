@@ -234,6 +234,7 @@ NAMESPACE_TEST_CASES = {
 # These laws exercise native Exec child spawning, subreaping, and dumpability
 # checks on the host without bwrap loopback isolation.
 NATIVE_EXEC_TEST_CASES = [
+    "test_run::tests::shared_harness_keeps_test_grants_limits_and_verdicts_separate",
     "provider_tests::exec_supervisor_preserves_inputs_and_only_reaps_its_children",
     "provider_tests::exec_helper_releases_groups_on_caller_death",
     "provider_tests::exec_provider_tests::exec_provider_runs_in_place_and_uses_directional_pipes",
@@ -430,6 +431,7 @@ OPENAT2_TEST_CASES = {
         "host::host::linux::file_tests::device_reader_reports_support_and_reads_unaligned_eof",
     ] + [case for case in NATIVE_EXEC_TEST_CASES if case.startswith("provider_tests::")],
     "hirsel-test-runner-unittest": [
+        "test_run::tests::shared_harness_keeps_test_grants_limits_and_verdicts_separate",
         "test_run::tests::two_dir_grants_pass_relative_and_inherited_directories",
     ],
     "hirsel-cli-launcher-unittest": LAUNCHER_OPERATOR_ROOT_TEST_CASES + [

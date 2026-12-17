@@ -77,13 +77,17 @@ pub(super) fn emit(
         let addr = f.b.ins().func_addr(I64, func);
         f.void_call("hirsel_core_test_db_teardown_register", &[addr])?;
     }
-    let entry = select_entry(&mut f, entries, parameters[0], parameters[1])?;
-    let argc = if entries.len() == 1 {
-        f.b.ins().uextend(I64, parameters[0])
+    let entry = select_entry(&mut f, entries, plan, parameters[0], parameters[1])?;
+    let (n, process_argv) = if entries.len() == 1 {
+        let argc = f.b.ins().uextend(I64, parameters[0]);
+        (f.b.ins().iadd_imm_s(argc, -1), parameters[1])
     } else {
-        f.constant(1)
+        // Skip the selector. The runtime consumes the validated Exec approvals.
+        (
+            f.constant(plan.exec.len() as u64),
+            f.b.ins().iadd_imm_u(parameters[1], 8),
+        )
     };
-    let n = f.b.ins().iadd_imm_s(argc, -1);
     let one = f.constant(1);
     let size = f.constant(16);
     let count = f.b.ins().select(n, n, one);
@@ -109,7 +113,7 @@ pub(super) fn emit(
     f.value_call("fputs", I32, &[message, stderr])?;
     f.return_i32(102);
     f.b.switch_to_block(allocated);
-    argv(&mut f, parameters[1], args, n)?;
+    argv(&mut f, process_argv, args, n)?;
     let config = f.stack(abi::OS_CONFIG_BYTES, 3);
     let directories = f.address(data.directories);
     let requirements = f.address(data.parameters);
@@ -440,10 +444,10 @@ fn coverage_open(
     f.void_call("hirsel_core_coverage_open", &[start, length, entry])
 }
 
-// Consume the private selector before constructing the program's argument views.
 fn select_entry(
     f: &mut Code<'_, '_>,
     entries: &[FuncId],
+    plan: &Plan<'_>,
     argc: Value,
     argv: Value,
 ) -> Result<Value> {
@@ -454,7 +458,8 @@ fn select_entry(
     if let [entry] = entries {
         return Ok(address(f, *entry));
     }
-    let valid = f.b.ins().icmp_imm(IntCC::Equal, argc, 2);
+    let expected_argc = 2 + plan.exec.len() as i64;
+    let valid = f.b.ins().icmp_imm(IntCC::Equal, argc, expected_argc);
     let (read, refuse) = f.if_nonzero(valid);
     f.b.switch_to_block(refuse);
     f.return_i32(102);
@@ -481,7 +486,33 @@ fn select_entry(
     }
     f.b.ins().jump(refuse, &[]);
     f.b.switch_to_block(selected);
-    Ok(f.b.block_params(selected)[0])
+    let entry = f.b.block_params(selected)[0];
+    for (index, (request, _, _)) in plan.exec.iter().enumerate() {
+        let offset = i32::try_from((index + 2) * 8).map_err(error)?;
+        let actual = f.load(I64, argv, offset);
+        let approved = f.string(format!("--hirsel-exec={request}").as_bytes())?;
+        // The slab host has a fixed import set.
+        let compare = f.b.create_block();
+        f.b.append_block_param(compare, I64);
+        let matched = f.b.create_block();
+        let next = f.b.create_block();
+        let zero = f.constant(0);
+        f.b.ins().jump(compare, &[zero.into()]);
+        f.b.switch_to_block(compare);
+        let index = f.b.block_params(compare)[0];
+        let actual_ptr = f.b.ins().iadd(actual, index);
+        let approved_ptr = f.b.ins().iadd(approved, index);
+        let actual_byte = f.load(I8, actual_ptr, 0);
+        let approved_byte = f.load(I8, approved_ptr, 0);
+        let equal = f.b.ins().icmp(IntCC::Equal, actual_byte, approved_byte);
+        f.b.ins().brif(equal, matched, &[], refuse, &[]);
+        f.b.switch_to_block(matched);
+        let index = f.b.ins().iadd_imm_u(index, 1);
+        f.b.ins()
+            .brif(approved_byte, compare, &[index.into()], next, &[]);
+        f.b.switch_to_block(next);
+    }
+    Ok(entry)
 }
 
 fn argv(f: &mut Code<'_, '_>, argv: Value, args: Value, n: Value) -> Result<()> {
