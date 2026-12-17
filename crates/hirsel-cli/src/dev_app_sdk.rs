@@ -73,7 +73,7 @@ impl Inputs {
         let roots = grants
             .iter()
             .filter_map(|grant| match grant {
-                Grant::Dir(path) | Grant::ReadOnlyDir(path) => {
+                Grant::Dir(path) | Grant::ReadOnlyDir(path) | Grant::DirView { path, .. } => {
                     Some(super::super::directory::resolve(&cwd.join(path)))
                 }
                 _ => None,

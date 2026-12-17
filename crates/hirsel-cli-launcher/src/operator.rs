@@ -114,11 +114,23 @@ impl ClassLine {
 
 impl ClassCeiling {
     pub fn lines(&self) -> impl Iterator<Item = String> + '_ {
-        self.other.iter().map(CeilingBinding::text).chain(
-            self.cores
-                .iter()
-                .map(|cores| format!("Cores={}", cores.dedicated)),
-        )
+        let mut ordinal = 0;
+        self.other
+            .iter()
+            .map(move |binding| {
+                if binding.kind == hirsel_core_ids::launch::GrantKind::Dir {
+                    let index = ordinal;
+                    ordinal += binding.values.len();
+                    binding.dir_text(index)
+                } else {
+                    binding.text()
+                }
+            })
+            .chain(
+                self.cores
+                    .iter()
+                    .map(|cores| format!("Cores={}", cores.dedicated)),
+            )
     }
 }
 
@@ -131,6 +143,22 @@ impl CeilingBinding {
                 .any(|rule| self.kind.process_socket(rule))
     }
 
+    fn dir_text(&self, ordinal: usize) -> String {
+        use hirsel_core_ids::launch::{DirViewAudit, dir_display, read_only_grant_display};
+        self.values
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                if let Some(view) = DirViewAudit::from_slot(ordinal + i, slot) {
+                    return view.to_string();
+                }
+                read_only_grant_display(slot)
+                    .unwrap_or_else(|| format!("Dir={}", dir_display(slot)))
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
     pub fn text(&self) -> String {
         use hirsel_core_ids::launch::GrantKind::*;
         let kind = hirsel_pkg::grant::GRANT_NAMES[self.kind as usize];
@@ -140,18 +168,7 @@ impl CeilingBinding {
                 self.parameter.as_deref().unwrap_or_default(),
                 self.values.join(" ")
             ),
-            Dir => self
-                .values
-                .iter()
-                .map(|slot| {
-                    use hirsel_core_ids::launch::{dir_display, read_only_grant_display};
-                    match read_only_grant_display(slot) {
-                        Some(grant) => grant,
-                        None => format!("Dir={}", dir_display(slot)),
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(";"),
+            Dir => self.dir_text(0),
             Cores | Env | Exec | Foreign | Loader | Net => {
                 format!("{kind}={}", self.values.join(";"))
             }

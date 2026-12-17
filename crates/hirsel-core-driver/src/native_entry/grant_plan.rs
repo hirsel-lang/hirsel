@@ -12,6 +12,15 @@ pub fn launch_plan(
 ) -> std::result::Result<hirsel_core_net::LaunchPlan, NativeStop> {
     use hirsel_core_ids::launch::GrantKind;
     use hirsel_core_net::{LaunchBinding, LaunchParameter, MaskedGrant};
+    if options
+        .directories
+        .iter()
+        .any(|slot| slot.starts_with(hirsel_core_ids::launch::DIR_VIEW_PREFIX))
+    {
+        return Err(NativeStop::Entry(
+            "this launch transport cannot carry a DirView".into(),
+        ));
+    }
     crate::native::recipe_grants::refuse_unmatched_grants(identity, parameters, options)?;
     if !options.require_entry_grants {
         crate::native::recipe_grants::refuse_ungranted_foreign(parameters, options)?;

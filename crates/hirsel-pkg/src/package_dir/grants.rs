@@ -349,12 +349,29 @@ impl serde::Serialize for Grants {
     }
 }
 
+pub fn dir_right_name(right: &cfg::DirRight) -> &'static str {
+    match right {
+        cfg::DirRight::ReadLinkData => "read_link_data",
+        cfg::DirRight::ClassifyExecutable => "classify_executable",
+        cfg::DirRight::CreateExecutable => "create_executable",
+        cfg::DirRight::CreateLink => "create_link",
+    }
+}
+
 pub(super) fn directory(dir: D) -> Result<String, String> {
     match dir {
         D::Dir(path) if !path.is_empty() && !path.contains('\0') => Ok(path),
         D::Dir(_) => Err("Dir requires a nonempty path without NUL".into()),
         D::ReadOnlyDir(path) => {
             hirsel_core_ids::launch::read_only_dir_slot(&path).map_err(str::to_owned)
+        }
+        D::DirView {
+            path,
+            read_only,
+            rights,
+        } => {
+            let names = rights.iter().map(dir_right_name).collect::<Vec<_>>();
+            hirsel_core_ids::launch::dir_view_slot(&path, read_only, &names).map_err(str::to_owned)
         }
         D::InstalledDir(path) => hirsel_core_ids::launch::installed_dir_slot(&path),
         D::ScopedDir { kind, app } => {
@@ -569,6 +586,15 @@ pub fn decode(values: impl IntoIterator<Item = G>) -> Result<Grants, String> {
             G::Compiler => {
                 out.plain.insert(Kind::Compiler);
             }
+            G::DirView {
+                path,
+                read_only,
+                rights,
+            } => out.directories.push(directory(D::DirView {
+                path,
+                read_only,
+                rights,
+            })?),
             G::Dir(p) => out.directories.push(directory(D::Dir(p))?),
             G::ReadOnlyDir(p) => out.directories.push(directory(D::ReadOnlyDir(p))?),
             G::InstalledDir(p) => out.directories.push(directory(D::InstalledDir(p))?),
@@ -662,6 +688,96 @@ mod tests {
             ),
         );
 
+        use hirsel_core_ids::launch::{DirViewAudit, dir_view_slot_parts};
+        let parse = |names: &str, ro: bool, path: &str| -> Result<Grants, String> {
+            let text = format!(
+                r#"pkg_v1.Package(name: "local/test", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program(grants: Some([Dir("same"), DirView(path: "{path}", read_only: {ro}, rights: [{names}])]))))"#
+            );
+            let manifest = crate::package_manifest::Manifest::parse(
+                text.as_bytes(),
+                std::path::Path::new("hirsel.hcfg"),
+            )?;
+            decode(manifest.package.unwrap().program.unwrap().grants.unwrap())
+        };
+        let choices = [
+            ("ReadLinkData", "read_link_data"),
+            ("ClassifyExecutable", "classify_executable"),
+            ("CreateExecutable", "create_executable"),
+            ("CreateLink", "create_link"),
+        ];
+        let mut identities = BTreeSet::new();
+        for mask in 0u8..16 {
+            let selected: Vec<_> = choices
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| (mask & (1 << i) != 0).then_some(*item))
+                .collect();
+            let names = selected
+                .iter()
+                .map(|item| item.0)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ordered = selected
+                .iter()
+                .map(|item| item.1)
+                .collect::<Vec<_>>()
+                .join(",");
+            for ro in [false, true] {
+                let parsed = parse(&names, ro, "same");
+                if ro && mask & 12 != 0 {
+                    assert_eq!(
+                        parsed.err().unwrap(),
+                        "read-only DirView cannot grant creation"
+                    );
+                    continue;
+                }
+                let grants = parsed.unwrap();
+                assert_eq!(dir_view_slot_parts(&grants.directories[0]), Ok(None));
+                let slot = &grants.directories[1];
+                let (root, read_only, rights) = dir_view_slot_parts(slot).unwrap().unwrap();
+                assert_eq!((root, read_only, rights.bits()), ("same", ro, mask));
+                assert_eq!(
+                    DirViewAudit::from_slot(1, slot).unwrap().to_string(),
+                    format!(
+                        r#"Dir[1] DirView(path: "same", read_only: {ro}, rights: [{ordered}])"#
+                    )
+                );
+                for subset in 0u8..16 {
+                    let request =
+                        hirsel_core_ids::dir_rights::DirRights::from_bits(subset).unwrap();
+                    assert_eq!(
+                        rights.restrict(request).map(|r| r.bits()),
+                        (subset & !mask == 0).then_some(subset)
+                    );
+                    assert_eq!(
+                        rights.read_only().restrict(request).map(|r| r.bits()),
+                        (subset & !(mask & 3) == 0).then_some(subset)
+                    );
+                }
+                assert!(identities.insert(serde_json::to_vec(&grants).unwrap()));
+            }
+        }
+        let mut reversed = parse("ClassifyExecutable, ReadLinkData", false, "same").unwrap();
+        assert!(identities.insert(serde_json::to_vec(&reversed).unwrap()));
+        reversed.directories.swap(0, 1);
+        assert!(identities.insert(serde_json::to_vec(&reversed).unwrap()));
+        assert!(
+            identities.insert(
+                serde_json::to_vec(
+                    &parse("ReadLinkData, ClassifyExecutable", false, "other:root").unwrap()
+                )
+                .unwrap()
+            )
+        );
+        for (name, _) in choices {
+            assert_eq!(
+                parse(&format!("{name}, {name}"), false, "same")
+                    .err()
+                    .unwrap(),
+                "duplicate DirView right"
+            );
+        }
+        assert!(parse("Execute", false, "same").is_err());
         let mut roots = Grants::default();
         roots.unix_roots.insert("ctl".into(), ".".into());
         let mut env = Grants::default();

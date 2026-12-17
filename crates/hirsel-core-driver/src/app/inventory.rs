@@ -105,7 +105,7 @@ impl Package {
         for grant in class_grants(&self.grants) {
             match grant {
                 Grant::ReadOnlyDir(path) if path == surface => allowed = true,
-                Grant::Dir(path) | Grant::ReadOnlyDir(path)
+                Grant::Dir(path) | Grant::ReadOnlyDir(path) | Grant::DirView { path, .. }
                     if path.split('/').next() == Some(surface) =>
                 {
                     return Err(format!(
@@ -197,6 +197,7 @@ impl Package {
                         Grant::Dir(_)
                             | Grant::ReadOnlyDir(_)
                             | Grant::InstalledDir(_)
+                            | Grant::DirView { .. }
                             | Grant::ScopedDir { .. }
                     )
                 });

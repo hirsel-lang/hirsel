@@ -49,4 +49,17 @@ fn recording_plans_carry_each_call_slot_binding() {
             LaunchBinding::ChildCall(Some(("kids".into(), "wake".into()))),
         ]
     );
+    let mut parameters = parameters.to_vec();
+    parameters.push(EntryParameter {
+        ty: "core@1/core/Dir".into(),
+        name: "root".into(),
+        hub: None,
+    });
+    options.directories.push("same".into());
+    let ordinary = super::launch_plan("main", &parameters, &options).unwrap();
+    assert_eq!(ordinary.directories().collect::<Vec<_>>(), ["same"]);
+    options.directories[0] =
+        hirsel_core_ids::launch::dir_view_slot("same", false, &["create_link"]).unwrap();
+    assert!(matches!(super::launch_plan("main", &parameters, &options),
+        Err(crate::native::NativeStop::Entry(why)) if why == "this launch transport cannot carry a DirView"));
 }

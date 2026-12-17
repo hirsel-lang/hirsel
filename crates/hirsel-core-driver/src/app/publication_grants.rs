@@ -1,5 +1,5 @@
 use hirsel_config_schema::pkg_v1::{self as h, Grant as G, NetRule as N};
-fn grant(g: G) -> String {
+fn grant(g: G, ordinal: usize) -> String {
     match g {
         G::Hub { parameter, entry } => format!("Hub:{parameter}={entry}"),
         G::ChildCall {
@@ -8,6 +8,24 @@ fn grant(g: G) -> String {
             entry,
         } => format!("ChildCall:{parameter}={class}/{entry}"),
         G::Places { parameter, class } => format!("Places:{parameter}={class}"),
+        G::DirView {
+            path,
+            read_only,
+            rights,
+        } => {
+            let names = rights
+                .iter()
+                .map(hirsel_pkg::package_dir::grants::dir_right_name)
+                .collect::<Vec<_>>()
+                .join(",");
+            hirsel_core_ids::launch::DirViewAudit {
+                ordinal,
+                path: &path,
+                read_only,
+                names: &names,
+            }
+            .to_string()
+        }
         G::Dir(p) => format!("Dir={p}"),
         G::ReadOnlyDir(p) => format!("ReadOnlyDir={p}"),
         G::InstalledDir(p) => format!("InstalledDir={p}"),
@@ -100,9 +118,23 @@ fn grant(g: G) -> String {
 }
 
 pub fn publication_grants(grants: Vec<G>) -> Vec<String> {
+    let mut ordinal = 0;
     let (network, mut lines): (Vec<_>, Vec<_>) = grants
         .into_iter()
-        .map(grant)
+        .map(|g| {
+            let index = ordinal;
+            if matches!(
+                g,
+                G::Dir(_)
+                    | G::ReadOnlyDir(_)
+                    | G::ScopedDir { .. }
+                    | G::InstalledDir(_)
+                    | G::DirView { .. }
+            ) {
+                ordinal += 1;
+            }
+            grant(g, index)
+        })
         .partition(|line| line.starts_with("Net="));
     if !network.is_empty() {
         let rules = network

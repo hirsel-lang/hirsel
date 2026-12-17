@@ -41,6 +41,9 @@ fn content_bindings(content: &Content) -> Vec<(&str, &Id)> {
 }
 
 pub fn private_directory(path: &str) -> bool {
+    if path.starts_with(hirsel_core_ids::launch::DIR_VIEW_PREFIX) {
+        return false;
+    }
     let path = hirsel_core_ids::launch::read_only_dir_path(path).unwrap_or(path);
     Path::new(path)
         .components()
@@ -256,14 +259,21 @@ impl TestRuns {
                     }
                     grants::decode(grants).map_err(refuse)?
                 }
-                Some(cfg::GrantChange::Remove(removed)) => grants::decode(
-                    config
-                        .grants
-                        .iter()
-                        .filter(|grant| !removed.contains(grant))
-                        .cloned(),
-                )
-                .map_err(refuse)?,
+                Some(cfg::GrantChange::Remove(removed)) => {
+                    for grant in removed {
+                        if let cfg::Grant::DirView { .. } = grant {
+                            grants::decode([grant.clone()]).map_err(refuse)?;
+                        }
+                    }
+                    grants::decode(
+                        config
+                            .grants
+                            .iter()
+                            .filter(|grant| !removed.contains(grant))
+                            .cloned(),
+                    )
+                    .map_err(refuse)?
+                }
                 Some(cfg::GrantChange::ReplaceDirs(dirs)) => {
                     let mut next = package.grants.clone();
                     next.directories = dirs

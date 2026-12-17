@@ -135,6 +135,15 @@ create it. A grant whose XDG form has no base or whose path names a non-director
 also refuses startup. [Launch](launch.md#launcher-resolved-directories) specifies
 how the launcher resolves and creates directory grants.
 
+A typed `DirView` binds one path, its read-only state and its ordered rights to
+one directory parameter by position. The choices are `ReadLinkData`,
+`ClassifyExecutable`, `CreateExecutable` and `CreateLink`. An unknown or repeated
+choice fails checking. A read-only view rejects either create right. Other
+directory grants have no extra rights. Two views of the same path remain
+separate. No directory right allows starting a process. A launch transport
+that cannot carry the view refuses it before use. Recording and replay
+cannot accept a `DirView`.
+
 Native launches resolve relative directory grants and Secret source files against the
 program's working directory. When a startup refusal concerns a path the host could
 resolve, the diagnostic includes its absolute path.
