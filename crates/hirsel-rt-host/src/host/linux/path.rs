@@ -194,3 +194,42 @@ pub(crate) fn unlink_at(parent: RawFd, name: &CStr, flags: i32) -> io::Result<()
     // SAFETY: pinned parent and NUL-terminated leaf.
     checked(unsafe { libc::unlinkat(parent, name.as_ptr(), flags) }).map(drop)
 }
+
+pub(crate) fn reopen_regular(
+    pin: std::os::fd::BorrowedFd<'_>,
+    identity: (libc::dev_t, libc::ino_t),
+) -> io::Result<OwnedFd> {
+    use std::{ffi::CString, os::fd::AsFd};
+    // SAFETY: literal pathname. The O_PATH directory pins the procfs verified below.
+    let directory = checked(unsafe {
+        libc::open(
+            c"/proc/self/fd".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    })?;
+    // SAFETY: open returned a new descriptor.
+    let directory = unsafe { OwnedFd::from_raw_fd(directory) };
+    let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the pinned directory stays open and fstatfs initializes fs on success.
+    checked(unsafe { libc::fstatfs(directory.as_raw_fd(), fs.as_mut_ptr()) })?;
+    // SAFETY: fstatfs succeeded.
+    if unsafe { fs.assume_init() }.f_type != libc::PROC_SUPER_MAGIC {
+        return Err(io::Error::from_raw_os_error(libc::EACCES));
+    }
+    let name = CString::new(pin.as_raw_fd().to_string())?;
+    // SAFETY: procfs reaches the still-pinned regular descriptor, never the source name.
+    let raw = checked(unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    })?;
+    // SAFETY: openat returned a new descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let st = crate::os::metadata::file_stat(fd.as_fd())?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG || (st.st_dev, st.st_ino) != identity {
+        return Err(io::Error::from_raw_os_error(libc::EACCES));
+    }
+    Ok(fd)
+}

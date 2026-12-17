@@ -5,6 +5,7 @@
 pub mod compiler;
 #[cfg(target_vendor = "apple")]
 mod darwin;
+pub mod directory_view;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod exec_helper;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

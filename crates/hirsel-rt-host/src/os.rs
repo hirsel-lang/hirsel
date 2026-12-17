@@ -977,7 +977,7 @@ fn sync(fd: i32, directory: bool) -> io::Result<()> {
     crate::host::file::sync(fd, directory, hirsel_rt_kernel::units::uses_file_ring())
 }
 
-fn syscall(rc: isize) -> io::Result<isize> {
+pub(crate) fn syscall(rc: isize) -> io::Result<isize> {
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {

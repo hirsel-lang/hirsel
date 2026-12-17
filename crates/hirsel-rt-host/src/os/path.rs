@@ -9,13 +9,13 @@ use std::{
 
 // Validate user paths once, before any operation can touch the host. Internal
 // descriptor walks may still use "." to duplicate their already granted parent.
-pub(super) fn valid_path(path: &[u8]) -> io::Result<()> {
+pub(crate) fn valid_path(path: &[u8]) -> io::Result<()> {
     if !hirsel_core_net::valid_relative_path(path) {
         return Err(io::Error::from_raw_os_error(libc::EACCES));
     }
     Ok(())
 }
-pub(super) fn open_directory(fd: i32, path: &[u8]) -> io::Result<OwnedFd> {
+pub(crate) fn open_directory(fd: i32, path: &[u8]) -> io::Result<OwnedFd> {
     let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_RDONLY;
     beneath(fd, path, flags).map_err(|error| match error.raw_os_error() {
         Some(libc::ENOTDIR) => io::Error::from_raw_os_error(libc::EACCES),

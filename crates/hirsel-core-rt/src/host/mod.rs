@@ -53,6 +53,7 @@ mod media {
 }
 #[cfg(test)]
 mod os {
+    mod directory_view_tests;
     mod random {
         use hirsel_rt_host::os::random::*;
         mod tests;
