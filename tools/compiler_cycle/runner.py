@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import secrets
 import shutil
 import stat
-import subprocess
 import time
 
 from tools.lib.atomic import atomic_write_bytes, atomic_write_json, utc_now
@@ -22,7 +20,8 @@ from .cases import (
     verify_source_witness,
 )
 from .errors import Refused
-from .seed import build_candidate, compute_source_manifest, verify_seed_kit
+from .producer import compiler_units, establish_producer, layout, load_producer
+from .seed import compute_source_manifest, verify_seed_kit
 from .session import SessionV1Client
 
 BWRAP = Path("/usr/bin/bwrap")
@@ -58,7 +57,7 @@ def seal_launch_record(
     candidate_path: Path,
     candidate_sha256: str,
     source_manifest_sha256: str,
-    seed_info: dict,
+    producer_record: dict,
     subject_fixture: str,
     subject_sha256: str,
     namespace_dir: Path,
@@ -70,8 +69,9 @@ def seal_launch_record(
         "candidate_path": str(candidate_path),
         "candidate_sha256": candidate_sha256,
         "source_manifest_sha256": source_manifest_sha256,
-        "seed_sha256": seed_info["seed_sha256"],
-        "kit_manifest_sha256": seed_info["kit_manifest_sha256"],
+        "producer_sha256": producer_record["producer_sha256"],
+        "shell_sha256": producer_record["shell_sha256"],
+        "seed_sha256": producer_record["seed_sha256"],
         "subject_fixture": subject_fixture,
         "subject_sha256": subject_sha256,
         "namespace": str(namespace_dir),
@@ -128,7 +128,7 @@ def _build_bwrap_cmd(candidate_path: Path) -> list[str]:
 class SealedSession:
     """One private `session v1` process of the exact sealed candidate.
 
-    Every request recorded here is the candidate's own work; the seed's build of the
+    Every request recorded here is the candidate's own work; the producer's layout of the
     candidate is recorded separately by the cycle.
     """
 
@@ -233,30 +233,30 @@ def promote_last_good(state_dir: Path, staged_candidate: Path, record: dict) -> 
         "candidate_path": str(dst_bin),
         "candidate_sha256": actual_sha,
         "source_manifest_sha256": record["source_manifest_sha256"],
-        "seed_sha256": record["seed_sha256"],
+        "producer_sha256": record["producer_sha256"],
         "run_id": record["run_id"],
     }
     atomic_write_json(last_good_dir / "record.json", saved)
     return saved
 
 
+def _ms_since(started: int) -> float:
+    return round((time.monotonic_ns() - started) / 1_000_000.0, 3)
+
+
 def run_cycle(
     case: CaseSpec,
     *,
     compiler_root: Path,
-    seed_kit: Path,
     state_dir: Path,
-    seed_sha256: str | None = None,
-    seed_inventory: Path | None = None,
     runner_cmd: str | None = None,
     require_changed_from: str | None = None,
     expected_override: dict | None = None,
     promote_on_pass: bool = True,
     use_bwrap: bool = True,
     run_witness: bool = True,
-    extra_build_args: tuple[str, ...] = (),
 ) -> tuple[bool, dict]:
-    """Run one complete cycle: verify -> seed build -> seal -> private launch -> observe."""
+    """Run one cycle: the producer lays out the edited compiler, which answers over session v1."""
     total_started = time.monotonic_ns()
     state_dir = Path(state_dir).resolve()
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -270,35 +270,33 @@ def run_cycle(
         raise Refused(f"run namespace already exists: {run_dir}") from None
 
     t0 = time.monotonic_ns()
-    seed_info = verify_seed_kit(seed_kit, seed_sha256=seed_sha256, seed_inventory=seed_inventory)
+    producer = load_producer(state_dir)
+    record = producer["record"]
     source_manifest = compute_source_manifest(compiler_root)
+    units = compiler_units(compiler_root)
     subject_bytes, subject_sha = load_pinned_fixture(case.subject_fixture)
     witness_bytes: bytes | None = None
     witness_sha: str | None = None
     if run_witness and case.witness_fixture is not None:
         witness_bytes, witness_sha = load_pinned_fixture(case.witness_fixture)
     prior_last_good = read_last_good(state_dir)
-    verify_inputs_ms = (time.monotonic_ns() - t0) / 1_000_000.0
+    verify_inputs_ms = _ms_since(t0)
 
     staged_candidate = run_dir / "staged" / "candidate"
-    seed_tmpdir = run_dir / "seed_tmp"
-    build_result = build_candidate(
-        seed_info,
-        compiler_root,
-        staged_candidate,
-        seed_tmpdir,
-        runner_cmd=runner_cmd,
-        extra_build_args=extra_build_args,
-    )
-    shutil.rmtree(seed_tmpdir, ignore_errors=True)
+    built = layout(producer["path"], producer["kit"], units, staged_candidate, runner_cmd=runner_cmd)
 
     receipt: dict = {
-        "version": 1,
+        "version": 2,
         "run_id": run_id,
         "finished_at": None,
         "case": case.name,
         "status": "unknown",
-        "seed": seed_info,
+        "producer": {
+            "sha256": record["producer_sha256"],
+            "shell_sha256": record["shell_sha256"],
+            "seed_sha256": record["seed_sha256"],
+            "baseline_manifest_sha256": record["baseline_manifest_sha256"],
+        },
         "source_manifest": {
             "package": source_manifest["package"],
             "unit_count": source_manifest["unit_count"],
@@ -312,11 +310,11 @@ def run_cycle(
             "request_mode": case.session_mode,
         },
         "build": {
-            "rc": build_result["rc"],
-            "build_ms": build_result["build_ms"],
-            "candidate_sha256": build_result["candidate_sha256"],
-            "candidate_bytes": build_result["candidate_bytes"],
-            "stderr_tail": build_result["stderr"][-4000:],
+            "rc": built["rc"],
+            "build_ms": built["layout_ms"],
+            "candidate_sha256": built["candidate_sha256"],
+            "candidate_bytes": built["candidate_bytes"],
+            "stderr_tail": built["stderr"][-4000:],
         },
         "candidate_launched": False,
         "launch": None,
@@ -326,10 +324,9 @@ def run_cycle(
         "last_good_before": prior_last_good["candidate_sha256"] if prior_last_good else None,
         "last_good_after": prior_last_good["candidate_sha256"] if prior_last_good else None,
         "last_good_promoted": False,
-        "last_good_preserved": prior_last_good is not None,
         "intervals_ms": {
-            "verify_inputs_ms": round(verify_inputs_ms, 3),
-            "build_ms": build_result["build_ms"],
+            "verify_inputs_ms": verify_inputs_ms,
+            "build_ms": built["layout_ms"],
             "seal_ms": 0.0,
             "exec_ms": 0.0,
             "witness_ms": 0.0,
@@ -339,26 +336,28 @@ def run_cycle(
         "run_dir": str(run_dir),
     }
 
-    if build_result["rc"] != 0:
-        receipt["status"] = "admission_refused" if build_result["rc"] in (75, 125) else "build_failed"
-        receipt["finished_at"] = utc_now()
-        receipt["intervals_ms"]["total_ms"] = round((time.monotonic_ns() - total_started) / 1_000_000.0, 3)
-        # Never launch last_good on a failed build; verify it remains intact.
+    def finish(status: str, mismatches: list[str]) -> tuple[bool, dict]:
+        # Nothing was launched: last_good must still be the artifact it was before.
         after_lg = read_last_good(state_dir)
         receipt["last_good_after"] = after_lg["candidate_sha256"] if after_lg else None
+        receipt["status"] = status
+        receipt["mismatches"] = mismatches
+        receipt["finished_at"] = utc_now()
+        receipt["intervals_ms"]["total_ms"] = _ms_since(total_started)
         atomic_write_json(run_dir / "receipt.json", receipt)
         return False, receipt
 
-    candidate_sha = build_result["candidate_sha256"]
+    if built["rc"] != 0:
+        return finish("admission_refused" if built["rc"] in (75, 125) else "build_failed", [])
+
+    candidate_sha = built["candidate_sha256"]
+    if (source_manifest["manifest_sha256"] == record["baseline_manifest_sha256"]
+            and candidate_sha != record["producer_sha256"]):
+        return finish("baseline_not_reproduced", [
+            f"baseline sources laid out to {candidate_sha}, not the producer {record['producer_sha256']}"])
     if require_changed_from is not None and candidate_sha == require_changed_from:
-        receipt["status"] = "unchanged_candidate_refused"
-        receipt["mismatches"] = [
-            f"candidate executable digest did not change from {require_changed_from}"
-        ]
-        receipt["finished_at"] = utc_now()
-        receipt["intervals_ms"]["total_ms"] = round((time.monotonic_ns() - total_started) / 1_000_000.0, 3)
-        atomic_write_json(run_dir / "receipt.json", receipt)
-        return False, receipt
+        return finish("unchanged_candidate_refused",
+                      [f"candidate executable digest did not change from {require_changed_from}"])
 
     t_seal = time.monotonic_ns()
     launch_record_path = run_dir / "launch_record.json"
@@ -368,13 +367,12 @@ def run_cycle(
         candidate_path=staged_candidate,
         candidate_sha256=candidate_sha,
         source_manifest_sha256=source_manifest["manifest_sha256"],
-        seed_info=seed_info,
+        producer_record=record,
         subject_fixture=case.subject_fixture,
         subject_sha256=subject_sha,
         namespace_dir=run_dir / "candidate_env",
     )
-    seal_ms = (time.monotonic_ns() - t_seal) / 1_000_000.0
-    receipt["intervals_ms"]["seal_ms"] = round(seal_ms, 3)
+    receipt["intervals_ms"]["seal_ms"] = _ms_since(t_seal)
 
     # One private session of the exact candidate serves every request of this cycle.
     session = SealedSession(launch_record_path, run_dir / "candidate_env", use_bwrap=use_bwrap)
@@ -429,21 +427,18 @@ def run_cycle(
                 "case": case.name,
                 "candidate_sha256": candidate_sha,
                 "source_manifest_sha256": source_manifest["manifest_sha256"],
-                "seed_sha256": seed_info["seed_sha256"],
+                "producer_sha256": record["producer_sha256"],
                 "run_id": run_id,
             },
         )
         receipt["last_good_promoted"] = True
         receipt["last_good_after"] = promoted["candidate_sha256"]
-        receipt["status"] = "passed"
     else:
         after_lg = read_last_good(state_dir)
         receipt["last_good_after"] = after_lg["candidate_sha256"] if after_lg else None
-        receipt["status"] = "passed" if passed else "observation_mismatch"
-
-    observe_ms = (time.monotonic_ns() - t_obs) / 1_000_000.0
-    receipt["intervals_ms"]["observe_promote_ms"] = round(observe_ms, 3)
-    receipt["intervals_ms"]["total_ms"] = round((time.monotonic_ns() - total_started) / 1_000_000.0, 3)
+    receipt["status"] = "passed" if passed else "observation_mismatch"
+    receipt["intervals_ms"]["observe_promote_ms"] = _ms_since(t_obs)
+    receipt["intervals_ms"]["total_ms"] = _ms_since(total_started)
     receipt["finished_at"] = utc_now()
     atomic_write_json(run_dir / "receipt.json", receipt)
     return passed, receipt
@@ -459,19 +454,53 @@ def _apply_unique_replacement(path: Path, old: str, new: str) -> bytes:
     return original
 
 
+def _tamper_refusal(case: CaseSpec, base: dict, control_state: Path, producer_record: dict, use_bwrap: bool) -> dict:
+    """A launch record sealed for the baseline candidate must refuse a byte-flipped copy before exec."""
+    tamper_dir = control_state / "tamper-check"
+    tamper_dir.mkdir()
+    tampered_bin = tamper_dir / "candidate"
+    shutil.copyfile(Path(base["run_dir"]) / "staged" / "candidate", tampered_bin)
+    tamper_record = tamper_dir / "launch_record.json"
+    seal_launch_record(
+        tamper_record,
+        case_name=case.name,
+        candidate_path=tampered_bin,
+        candidate_sha256=base["build"]["candidate_sha256"],
+        source_manifest_sha256=base["source_manifest"]["manifest_sha256"],
+        producer_record=producer_record,
+        subject_fixture=case.subject_fixture,
+        subject_sha256=base["subject"]["sha256"],
+        namespace_dir=tamper_dir / "env",
+    )
+    tampered_bin.chmod(0o644)
+    with tampered_bin.open("r+b") as handle:
+        handle.seek(max(64, tampered_bin.stat().st_size // 2))
+        b0 = handle.read(1)
+        handle.seek(-1, 1)
+        handle.write(bytes([b0[0] ^ 1]))
+    tampered_bin.chmod(0o555)
+    try:
+        SealedSession(tamper_record, tamper_dir / "env", use_bwrap=use_bwrap).abort()
+    except Refused as exc:
+        if "stale or tampered candidate" not in str(exc):
+            raise Refused(f"tampered candidate refused for unexpected reason: {exc}") from None
+        return {"refused": True, "reason": str(exc)}
+    raise Refused("tampered candidate was not refused before launch")
+
+
 def run_control(
     case: CaseSpec,
     *,
     compiler_root: Path,
     seed_kit: Path,
+    kit: tuple[bytes, str],
     state_dir: Path,
     seed_sha256: str | None = None,
     seed_inventory: Path | None = None,
     runner_cmd: str | None = None,
     use_bwrap: bool = True,
-    extra_build_args: tuple[str, ...] = (),
 ) -> tuple[bool, dict]:
-    """Execute the full changed-work control on a private scratch copy of compiler/."""
+    """Establish a producer cold from a private copy of compiler/, then edit, break, recover and revert."""
     state_dir = Path(state_dir).resolve()
     state_dir.mkdir(parents=True, exist_ok=True)
     scratch_compiler = state_dir / f"scratch-compiler-{case.name}-{secrets.token_hex(4)}"
@@ -482,139 +511,78 @@ def run_control(
 
     steps: dict[str, dict] = {}
     ok = True
-    try:
-        # 1. Baseline build + execution + last_good promotion.
-        base_ok, base_receipt = run_cycle(
-            case,
-            compiler_root=scratch_compiler,
-            seed_kit=seed_kit,
-            state_dir=control_state,
-            seed_sha256=seed_sha256,
-            seed_inventory=seed_inventory,
-            runner_cmd=runner_cmd,
-            promote_on_pass=True,
-            use_bwrap=use_bwrap,
-            run_witness=True,
-            extra_build_args=extra_build_args,
-        )
-        steps["baseline"] = base_receipt
-        if not base_ok:
-            raise Refused(f"baseline step failed: {base_receipt['status']} {base_receipt['mismatches']}")
-        base_src_sha = base_receipt["source_manifest"]["manifest_sha256"]
-        base_bin_sha = base_receipt["build"]["candidate_sha256"]
 
-        # 2. Controlled single-body semantic mutation -> changed executable + predicted answer.
+    def cycle(**kwargs) -> tuple[bool, dict]:
+        return run_cycle(case, compiler_root=scratch_compiler, state_dir=control_state,
+                         runner_cmd=runner_cmd, use_bwrap=use_bwrap, **kwargs)
+
+    try:
+        # 0. Cold: the trusted seed builds the baseline compiler, which lays itself out to a fixpoint.
+        seed_info = verify_seed_kit(seed_kit, seed_sha256=seed_sha256, seed_inventory=seed_inventory)
+        producer = establish_producer(control_state, seed_info, scratch_compiler, kit, runner_cmd=runner_cmd)
+        steps["producer"] = producer
+
+        # 1. Baseline: the producer lays the unedited sources out to its own bytes, which answer.
+        base_ok, base = cycle(promote_on_pass=True, run_witness=True)
+        steps["baseline"] = base
+        if not base_ok:
+            raise Refused(f"baseline step failed: {base['status']} {base['mismatches']}")
+        base_src_sha = base["source_manifest"]["manifest_sha256"]
+        base_bin_sha = base["build"]["candidate_sha256"]
+        if base_bin_sha != producer["producer_sha256"]:
+            raise Refused("baseline candidate is not the producer")
+
+        # 2. Edit: one body changes, so must the executable and its answer, to the predicted one.
         target_file = scratch_compiler / case.mutation.relpath
         original_bytes = _apply_unique_replacement(target_file, case.mutation.old, case.mutation.new)
-        mut_ok, mut_receipt = run_cycle(
-            case,
-            compiler_root=scratch_compiler,
-            seed_kit=seed_kit,
-            state_dir=control_state,
-            seed_sha256=seed_sha256,
-            seed_inventory=seed_inventory,
-            runner_cmd=runner_cmd,
-            require_changed_from=base_bin_sha,
-            expected_override=case.mutated_expected,
-            promote_on_pass=False,
-            use_bwrap=use_bwrap,
-            run_witness=False,
-            extra_build_args=extra_build_args,
-        )
-        steps["mutated"] = mut_receipt
+        mut_ok, mut = cycle(require_changed_from=base_bin_sha, expected_override=case.mutated_expected,
+                            promote_on_pass=False, run_witness=False)
+        steps["mutated"] = mut
         if not mut_ok:
-            raise Refused(f"mutated step failed: {mut_receipt['status']} {mut_receipt['mismatches']}")
-        if mut_receipt["source_manifest"]["manifest_sha256"] == base_src_sha:
+            raise Refused(f"mutated step failed: {mut['status']} {mut['mismatches']}")
+        if mut["source_manifest"]["manifest_sha256"] == base_src_sha:
             raise Refused("mutated source manifest digest did not change")
-        if mut_receipt["build"]["candidate_sha256"] == base_bin_sha:
-            raise Refused("mutated candidate executable digest did not change")
-        if mut_receipt["observed"] == base_receipt["observed"]:
+        if mut["observed"] == base["observed"]:
             raise Refused("mutated candidate produced identical output to baseline")
-        if mut_receipt["last_good_after"] != base_bin_sha:
+        if mut["last_good_after"] != base_bin_sha:
             raise Refused("mutated step unexpectedly altered last_good")
 
-        # 3. Failed-build refusal: broken compiler source must fail build, never launch stale candidate,
-        #    and preserve last_good intact.
+        # 3. Invalid edit on top: the producer refuses it, nothing launches, last_good stays.
         broken_file = scratch_compiler / case.broken_relpath
-        broken_file.write_bytes(original_bytes + b"\nfn __compiler_cycle_broken_syntax( -> {\n")
-        fail_ok, fail_receipt = run_cycle(
-            case,
-            compiler_root=scratch_compiler,
-            seed_kit=seed_kit,
-            state_dir=control_state,
-            seed_sha256=seed_sha256,
-            seed_inventory=seed_inventory,
-            runner_cmd=runner_cmd,
-            promote_on_pass=False,
-            use_bwrap=use_bwrap,
-            run_witness=False,
-            extra_build_args=extra_build_args,
-        )
-        steps["failed_build"] = fail_receipt
-        if fail_ok or fail_receipt["status"] != "build_failed":
-            raise Refused(f"broken compiler build was not refused: status={fail_receipt['status']}")
-        if fail_receipt["candidate_launched"]:
+        before_break = broken_file.read_bytes()
+        broken_file.write_bytes(before_break + b"\nfn __compiler_cycle_broken_syntax( -> {\n")
+        fail_ok, fail = cycle(promote_on_pass=False, run_witness=False)
+        steps["failed_build"] = fail
+        if fail_ok or fail["status"] != "build_failed":
+            raise Refused(f"broken compiler edit was not refused: status={fail['status']}")
+        if fail["candidate_launched"]:
             raise Refused("failed build launched a candidate")
-        if fail_receipt["last_good_after"] != base_bin_sha:
+        if fail["last_good_after"] != base_bin_sha:
             raise Refused("failed build damaged or replaced last_good")
 
-        # 4. Tampered/stale candidate refusal before exec.
-        tamper_dir = control_state / "tamper-check"
-        tamper_dir.mkdir()
-        tampered_bin = tamper_dir / "candidate"
-        shutil.copyfile(Path(base_receipt["run_dir"]) / "staged" / "candidate", tampered_bin)
-        tampered_bin.chmod(0o555)
-        tamper_record = tamper_dir / "launch_record.json"
-        seal_launch_record(
-            tamper_record,
-            case_name=case.name,
-            candidate_path=tampered_bin,
-            candidate_sha256=base_bin_sha,
-            source_manifest_sha256=base_src_sha,
-            seed_info=base_receipt["seed"],
-            subject_fixture=case.subject_fixture,
-            subject_sha256=base_receipt["subject"]["sha256"],
-            namespace_dir=tamper_dir / "env",
-        )
-        tampered_bin.chmod(0o644)
-        with tampered_bin.open("r+b") as handle:
-            handle.seek(max(64, tampered_bin.stat().st_size // 2))
-            b0 = handle.read(1)
-            handle.seek(-1, 1)
-            handle.write(bytes([b0[0] ^ 1]))
-        tampered_bin.chmod(0o555)
-        try:
-            SealedSession(tamper_record, tamper_dir / "env", use_bwrap=use_bwrap).abort()
-        except Refused as exc:
-            if "stale or tampered candidate" not in str(exc):
-                raise Refused(f"tampered candidate refused for unexpected reason: {exc}") from None
-            steps["tampered_candidate_refusal"] = {"refused": True, "reason": str(exc)}
-        else:
-            raise Refused("tampered candidate was not refused before launch")
+        # 4. Recovery: undoing the invalid edit lays the edited compiler out to the same bytes again.
+        broken_file.write_bytes(before_break)
+        rec_ok, rec = cycle(expected_override=case.mutated_expected, promote_on_pass=False, run_witness=False)
+        steps["recovered"] = rec
+        if not rec_ok:
+            raise Refused(f"recovered step failed: {rec['status']} {rec['mismatches']}")
+        if rec["build"]["candidate_sha256"] != mut["build"]["candidate_sha256"]:
+            raise Refused("recovered edit did not lay out to the edited executable's bytes")
 
-        # 5. Restoration: restore exact baseline source bytes, rebuild and witness original answer.
+        # 5. A tampered copy of the sealed baseline candidate is refused before exec.
+        steps["tampered_candidate_refusal"] = _tamper_refusal(case, base, control_state, producer, use_bwrap)
+
+        # 6. Revert: the exact baseline bytes lay out to the baseline executable and its answer.
         target_file.write_bytes(original_bytes)
-        if broken_file != target_file:
-            shutil.copyfile(Path(compiler_root).resolve() / case.broken_relpath, broken_file)
-        rest_ok, rest_receipt = run_cycle(
-            case,
-            compiler_root=scratch_compiler,
-            seed_kit=seed_kit,
-            state_dir=control_state,
-            seed_sha256=seed_sha256,
-            seed_inventory=seed_inventory,
-            runner_cmd=runner_cmd,
-            promote_on_pass=True,
-            use_bwrap=use_bwrap,
-            run_witness=True,
-            extra_build_args=extra_build_args,
-        )
-        steps["restored"] = rest_receipt
+        rest_ok, rest = cycle(promote_on_pass=True, run_witness=True)
+        steps["restored"] = rest
         if not rest_ok:
-            raise Refused(f"restored step failed: {rest_receipt['status']} {rest_receipt['mismatches']}")
-        if rest_receipt["source_manifest"]["manifest_sha256"] != base_src_sha:
+            raise Refused(f"restored step failed: {rest['status']} {rest['mismatches']}")
+        if rest["source_manifest"]["manifest_sha256"] != base_src_sha:
             raise Refused("restored source manifest digest does not match baseline")
-        if rest_receipt["observed"] != base_receipt["observed"]:
+        if rest["build"]["candidate_sha256"] != base_bin_sha:
+            raise Refused("restored sources did not lay out to the baseline executable byte for byte")
+        if rest["observed"] != base["observed"]:
             raise Refused("restored candidate output does not match baseline")
     except Refused as exc:
         ok = False
@@ -623,7 +591,7 @@ def run_control(
         shutil.rmtree(scratch_compiler, ignore_errors=True)
 
     receipt = {
-        "version": 1,
+        "version": 2,
         "finished_at": utc_now(),
         "case": case.name,
         "mutation": {

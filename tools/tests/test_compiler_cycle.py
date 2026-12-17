@@ -4,13 +4,10 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import platform
 import shutil
-import stat
 import struct
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -19,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.compiler_cycle import cases, cli, runner, seed, session  # noqa: E402
+from tools.compiler_cycle import cases, producer, runner, seed, session  # noqa: E402
 from tools.compiler_cycle.errors import Refused  # noqa: E402
 from tools.lib.hashutil import sha256_bytes, sha256_file  # noqa: E402
 
@@ -243,127 +240,134 @@ class SeedAndManifestTest(unittest.TestCase):
             self.assertNotEqual(m1["manifest_sha256"], m3["manifest_sha256"])
 
 
+FAKE_SHELL = b"\x7fELF-registered-shell"
+FAKE_DESCRIPTOR = "ab" * 32
+PRODUCER_RECORD = {"producer_sha256": "1" * 64, "shell_sha256": "2" * 64, "seed_sha256": "4" * 64}
+
+
+def make_fake_producer(path: Path, edited: Path, drift: Path, suffix: str = "") -> bytes:
+    """A `standalone` stand-in: refuses `BROKEN`, lays the `{ 2 }` edit out to `edited`, else itself."""
+    script = f"""#!/usr/bin/env python3
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+data = sys.stdin.buffer.read()
+assert args[:2] == ["standalone", "--shell"] and args[3] == "--descriptor" and args[4] == {FAKE_DESCRIPTOR!r}
+shell = int(args[2])
+assert data[:shell] == {FAKE_SHELL!r}
+sources = data[shell:]
+if sum(int(spec.rsplit(":", 1)[1]) for spec in args[5:]) != len(sources):
+    sys.stderr.write("units must be `name:bytes` covering the input\\n")
+    sys.exit(64)
+if b"BROKEN" in sources:
+    sys.stderr.write("liveness:2:1: expected a name\\n")
+    sys.exit(65)
+if b"{{ 2 }}" in sources:
+    sys.stdout.buffer.write(Path({str(edited)!r}).read_bytes())
+elif Path({str(drift)!r}).exists():
+    sys.stdout.buffer.write(b"drifted")
+else:
+    sys.stdout.buffer.write(Path(__file__).read_bytes() + {suffix.encode()!r})
+"""
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o555)
+    return path.read_bytes()
+
+
+def seed_building(root: Path, producer_bytes: bytes) -> str:
+    """A fake seed whose `hirsel build ... -o OUT` publishes an ELF that lays out `producer_bytes`."""
+    seeded = root / "seeded.elf"
+    seeded.write_bytes(make_static_x86_64_elf(stdout=producer_bytes))
+    return (
+        "#!/usr/bin/env python3\nimport shutil, sys\n"
+        f"shutil.copyfile({str(seeded)!r}, sys.argv[sys.argv.index('-o') + 1])\n"
+    )
+
+
 @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64", "Linux x86-64 static ELF test")
-class CycleLifecycleTest(unittest.TestCase):
-    def test_cycle_promotion_failed_build_and_tamper_refusal(self):
+class ProducerCycleTest(unittest.TestCase):
+    def test_producer_must_reproduce_itself(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            comp = make_fake_compiler_root(root)
+            # Each layout appends a line, so the self-laid-out compiler never reaches a fixpoint.
+            growing = make_fake_producer(root / "growing", root / "none", root / "none", suffix="# again\n")
+            kit, inv, _ = make_fake_seed_kit(root, seed_building(root, growing))
+            info = seed.verify_seed_kit(kit, seed_inventory=inv)
+            with self.assertRaisesRegex(Refused, "no fixpoint"):
+                producer.establish_producer(root / "state", info, comp, (FAKE_SHELL, FAKE_DESCRIPTOR))
+            with self.assertRaisesRegex(Refused, "no baseline producer"):
+                producer.load_producer(root / "state")
+
+    def test_edit_refusal_admission_revert_and_tamper(self):
         e2 = cases.resolve_case("e2")
-        base_elf = make_session_candidate("check", 65, b"3:27: literal out of range for u8\n")
         mut_elf = make_session_candidate("check", 65, b"4:28: literal out of range for u8\n")
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             comp = make_fake_compiler_root(root)
-            (root / "base.elf").write_bytes(base_elf)
             (root / "mut.elf").write_bytes(mut_elf)
-            mode_file = root / "seed_mode"
-            mode_file.write_text("base")
-
-            # Fake seed script mimics `hirsel build hirsel-compiler ... -o OUT`.
-            seed_script = f"""#!/usr/bin/env python3
-import shutil, sys
-from pathlib import Path
-mode = Path({str(mode_file)!r}).read_text().strip()
-if mode == "fail":
-    sys.stderr.write("compile error: synthetic failure\\n")
-    sys.exit(1)
-if mode == "admit_fail":
-    sys.stderr.write("admission refused: load1=50.0\\n")
-    sys.exit(75)
-out = Path(sys.argv[sys.argv.index("-o") + 1])
-src = Path({str(root / "base.elf")!r}) if mode == "base" else Path({str(root / "mut.elf")!r})
-shutil.copyfile(src, out)
-"""
-            kit, inv, _ = make_fake_seed_kit(root, seed_script)
+            drift = root / "drift"
+            fake = make_fake_producer(root / "producer", root / "mut.elf", drift)
+            kit, inv, _ = make_fake_seed_kit(root, seed_building(root, fake))
             runner_log = root / "runner.log"
+            admit = root / "admit"
             runner_script = root / "runner.sh"
             runner_script.write_text(
-                f"#!/bin/sh\necho invoked >> {str(runner_log)!r}\nexec \"$@\"\n", encoding="utf-8"
+                f"#!/bin/sh\necho invoked >> {str(runner_log)!r}\n"
+                f"if [ -e {str(admit)!r} ]; then echo 'G-110 refused: load1=50' >&2; exit 75; fi\nexec \"$@\"\n",
+                encoding="utf-8",
             )
             runner_script.chmod(0o755)
-
             state = root / "state"
-            # 1. Baseline passes and promotes last_good.
-            ok, rec1 = runner.run_cycle(
-                e2,
-                compiler_root=comp,
-                seed_kit=kit,
-                state_dir=state,
-                seed_inventory=inv,
-                runner_cmd=str(runner_script),
-                use_bwrap=False,
-            )
+            info = seed.verify_seed_kit(kit, seed_inventory=inv)
+            record = producer.establish_producer(state, info, comp, (FAKE_SHELL, FAKE_DESCRIPTOR))
+            self.assertEqual(record["producer_sha256"], sha256_bytes(fake))
+            runner_log.unlink(missing_ok=True)
+
+            def cycle(**kwargs):
+                return runner.run_cycle(e2, compiler_root=comp, state_dir=state, use_bwrap=False, **kwargs)
+
+            # 1. An edit lays out to a new executable whose session answers the predicted refusal.
+            liveness = comp / "hirsel-compiler" / "liveness.hirsel"
+            liveness.write_text("pub fn f() -> u64 { 2 }\n")
+            ok, rec1 = cycle(expected_override=e2.mutated_expected, runner_cmd=str(runner_script))
             self.assertTrue(ok, rec1)
-            self.assertEqual(rec1["status"], "passed")
             self.assertTrue(rec1["candidate_launched"])
             self.assertTrue(rec1["last_good_promoted"])
-            self.assertEqual(rec1["launch"]["protocol"], "session v1")
             self.assertEqual([r["mode"] for r in rec1["launch"]["requests"]], ["check"])
-            base_sha = rec1["build"]["candidate_sha256"]
-            self.assertEqual(base_sha, sha256_bytes(base_elf))
+            edit_sha = rec1["build"]["candidate_sha256"]
+            self.assertEqual(edit_sha, sha256_bytes(mut_elf))
             self.assertEqual(runner_log.read_text().splitlines(), ["invoked"])
 
-            # 2. Unchanged candidate refused when require_changed_from matches.
-            ok_same, rec_same = runner.run_cycle(
-                e2,
-                compiler_root=comp,
-                seed_kit=kit,
-                state_dir=state,
-                seed_inventory=inv,
-                require_changed_from=base_sha,
-                use_bwrap=False,
-            )
-            self.assertFalse(ok_same)
-            self.assertEqual(rec_same["status"], "unchanged_candidate_refused")
-            self.assertFalse(rec_same["candidate_launched"])
+            ok_same, rec_same = cycle(require_changed_from=edit_sha)
+            self.assertEqual((ok_same, rec_same["status"], rec_same["candidate_launched"]),
+                             (False, "unchanged_candidate_refused", False))
 
-            # 3. Failed build never launches stale candidate and preserves last_good.
-            mode_file.write_text("fail")
-            ok_fail, rec_fail = runner.run_cycle(
-                e2,
-                compiler_root=comp,
-                seed_kit=kit,
-                state_dir=state,
-                seed_inventory=inv,
-                use_bwrap=False,
-            )
-            self.assertFalse(ok_fail)
-            self.assertEqual(rec_fail["status"], "build_failed")
-            self.assertFalse(rec_fail["candidate_launched"])
-            self.assertEqual(rec_fail["last_good_after"], base_sha)
+            # 2. An invalid edit is refused by the producer; nothing launches and last_good stays.
+            liveness.write_text("pub fn f() -> u64 { 2 }\nBROKEN\n")
+            ok_fail, rec_fail = cycle()
+            self.assertEqual((ok_fail, rec_fail["status"], rec_fail["candidate_launched"]),
+                             (False, "build_failed", False))
+            self.assertIn("expected a name", rec_fail["build"]["stderr_tail"])
+            self.assertEqual(rec_fail["last_good_after"], edit_sha)
 
-            # 3b. Runner admission refusal (exit 75) stays distinct from build_failed and preserves last_good.
-            mode_file.write_text("admit_fail")
-            ok_adm, rec_adm = runner.run_cycle(
-                e2,
-                compiler_root=comp,
-                seed_kit=kit,
-                state_dir=state,
-                seed_inventory=inv,
-                use_bwrap=False,
-            )
-            self.assertFalse(ok_adm)
-            self.assertEqual(rec_adm["status"], "admission_refused")
-            self.assertFalse(rec_adm["candidate_launched"])
-            self.assertEqual(rec_adm["last_good_after"], base_sha)
+            # 3. A runner admission refusal stays distinct from a refused edit.
+            admit.touch()
+            ok_adm, rec_adm = cycle(runner_cmd=str(runner_script))
+            self.assertEqual((ok_adm, rec_adm["status"], rec_adm["candidate_launched"]),
+                             (False, "admission_refused", False))
+            admit.unlink()
 
-            # 4. Mutated candidate builds new ELF, launches, and produces predicted mutated refusal.
-            mode_file.write_text("mut")
-            ok_mut, rec_mut = runner.run_cycle(
-                e2,
-                compiler_root=comp,
-                seed_kit=kit,
-                state_dir=state,
-                seed_inventory=inv,
-                require_changed_from=base_sha,
-                expected_override=e2.mutated_expected,
-                promote_on_pass=False,
-                use_bwrap=False,
-            )
-            self.assertTrue(ok_mut, rec_mut)
-            self.assertNotEqual(rec_mut["build"]["candidate_sha256"], base_sha)
-            self.assertEqual(rec_mut["last_good_after"], base_sha)
+            # 4. Reverted sources must lay out to the producer byte for byte, or nothing launches.
+            liveness.write_text("pub fn f() -> u64 { 1 }\n")
+            drift.touch()
+            ok_rev, rec_rev = cycle()
+            self.assertEqual((ok_rev, rec_rev["status"], rec_rev["candidate_launched"]),
+                             (False, "baseline_not_reproduced", False))
+            self.assertEqual(rec_rev["last_good_after"], edit_sha)
 
-            # 5. Tampered staged binary refused before launch.
+            # 5. A writable or byte-flipped sealed candidate is refused before launch.
             staged = Path(rec1["run_dir"]) / "staged" / "candidate"
             staged.chmod(0o644)
             with self.assertRaisesRegex(Refused, "refusing writable candidate"):
@@ -374,6 +378,14 @@ shutil.copyfile(src, out)
             staged.chmod(0o555)
             with self.assertRaisesRegex(Refused, "stale or tampered candidate"):
                 runner.SealedSession(Path(rec1["run_dir"]) / "launch_record.json", root / "env2", use_bwrap=False)
+
+            # 6. A changed producer is refused before it lays anything out.
+            kept = state / "producer" / "compiler"
+            kept.chmod(0o755)
+            kept.write_bytes(kept.read_bytes() + b"# changed\n")
+            kept.chmod(0o555)
+            with self.assertRaisesRegex(Refused, "no longer matches"):
+                cycle()
 
     def test_bwrap_session_isolates_candidate(self):
         elf = make_session_candidate("graph", 0, b"frame size 8\n")
@@ -389,7 +401,7 @@ shutil.copyfile(src, out)
                 candidate_path=cand,
                 candidate_sha256=sha256_bytes(elf),
                 source_manifest_sha256="0" * 64,
-                seed_info={"seed_sha256": "1" * 64, "kit_manifest_sha256": "2" * 64},
+                producer_record=PRODUCER_RECORD,
                 subject_fixture="e1_failure_edge.graph",
                 subject_sha256="3" * 64,
                 namespace_dir=root / "env",
@@ -417,7 +429,7 @@ shutil.copyfile(src, out)
                 candidate_path=cand,
                 candidate_sha256=sha256_bytes(elf),
                 source_manifest_sha256="0" * 64,
-                seed_info={"seed_sha256": "1" * 64, "kit_manifest_sha256": "2" * 64},
+                producer_record=PRODUCER_RECORD,
                 subject_fixture="e2_literal_refusal.hirsel",
                 subject_sha256="3" * 64,
                 namespace_dir=root / "env",

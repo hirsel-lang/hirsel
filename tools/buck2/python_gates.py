@@ -346,9 +346,10 @@ def python_gates(out, reads, root):
     # nest inside the launcher's loopback namespace; no step of the suite opens a socket.
     out.append("\n" + call("hirsel_script_test", name="test-compiler-cycle", script="tools/tests/test_compiler_cycle.py",
                            host=True, needs_llvm=False, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1"},
-                           data=["tools/self-hosting/bootstrap.py"]
+                           data=["tools/self-hosting/bootstrap.py", "tools/self-hosting/registered_shell.py"]
                                 + [f"tools/compiler_cycle/{name}" for name in (
-                                    "__init__.py", "cases.py", "cli.py", "errors.py", "runner.py", "seed.py", "session.py",
+                                    "__init__.py", "cases.py", "cli.py", "errors.py", "producer.py", "runner.py", "seed.py",
+                                    "session.py",
                                     "fixtures/MANIFEST.json", "fixtures/e1_failure_edge.graph",
                                     "fixtures/e1_source_witness.hirsel", "fixtures/e2_literal_refusal.hirsel",
                                     "fixtures/e2_loan_refusal.hirsel")]))

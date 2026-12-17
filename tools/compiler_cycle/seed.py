@@ -1,4 +1,4 @@
-"""External seed verification, closed source manifest hashing, and seed builds."""
+"""External seed verification, closed source manifest hashing, and the one baseline seed build."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ ELF_MAGIC = b"\x7fELF"
 DEFAULT_BUILD_ROOT_LIMIT = "268435456"
 
 
-def _load_bootstrap():
+def load_bootstrap():
     path = ROOT / "tools/self-hosting/bootstrap.py"
     spec = importlib.util.spec_from_file_location("_hirsel_self_hosting_bootstrap", path)
     if spec is None or spec.loader is None:
@@ -177,7 +177,7 @@ def compute_source_manifest(compiler_root: Path) -> dict:
     if not package_dir.is_dir():
         raise Refused(f"missing compiler package directory: {package_dir}")
 
-    bootstrap = _load_bootstrap()
+    bootstrap = load_bootstrap()
     try:
         units = bootstrap.package_units(package_dir)
     except Exception as exc:
@@ -238,7 +238,7 @@ def compute_source_manifest(compiler_root: Path) -> dict:
     }
 
 
-def build_candidate(
+def build_seed_compiler(
     seed_info: dict,
     compiler_root: Path,
     output_path: Path,
@@ -246,9 +246,8 @@ def build_candidate(
     *,
     runner_cmd: str | None = None,
     root_limit: str = DEFAULT_BUILD_ROOT_LIMIT,
-    extra_build_args: tuple[str, ...] = (),
 ) -> dict:
-    """Invoke the verified installed seed's ordinary dev build to build the candidate."""
+    """Build the baseline compiler once with the verified installed seed's ordinary dev build."""
     compiler_root = Path(compiler_root).resolve()
     seed_bin = Path(seed_info["seed_bin"])
     expected_seed_sha = seed_info["seed_sha256"]
@@ -270,7 +269,6 @@ def build_candidate(
         "--frozen",
         "--set",
         f"build.root_limit={root_limit}",
-        *extra_build_args,
         "-o",
         str(output_path),
     ]
@@ -311,7 +309,7 @@ def build_candidate(
         return result
 
     if not output_path.is_file() or output_path.is_symlink():
-        raise Refused(f"seed exited 0 without producing regular candidate file: {output_path}")
+        raise Refused(f"seed exited 0 without producing a regular compiler file: {output_path}")
     size = output_path.stat().st_size
     with output_path.open("rb") as handle:
         magic = handle.read(4)
