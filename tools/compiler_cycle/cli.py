@@ -13,7 +13,7 @@ from tools.lib.atomic import atomic_write_json
 
 from .cases import CASES, load_manifest, resolve_case
 from .errors import Refused
-from .producer import compose_registered_shell, establish_producer
+from .producer import compose_registered_shell, establish_producer, open_producer_session
 from .runner import run_control, run_cycle
 from .seed import verify_seed_kit
 
@@ -61,7 +61,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--runner",
         default=os.environ.get("HIRSEL_COMPILER_CYCLE_RUNNER"),
-        help="Optional wrapper command invoked once per seed build and per producer layout.",
+        help="Optional wrapper command invoked once per seed build, one-shot layout and resident producer session.",
     )
     parser.add_argument(
         "--receipt",
@@ -127,6 +127,14 @@ def _print_cycle_summary(receipt: dict) -> None:
         print(f"  mismatch:  {mismatch}", file=sys.stderr)
 
 
+def _work_text(work: dict | None) -> str:
+    if not work or work.get("compile") is None:
+        return ""
+    compile_, layout = work["compile"], work["layout"]
+    return (f" checked={work['checked']} compiled={compile_['compiled']} reused={compile_['reused']}"
+            f" relink={work['relink']} rewritten={layout['rewritten']} kept={layout['kept']}")
+
+
 def _print_control_summary(receipt: dict) -> None:
     verdict = "passed" if receipt["passed"] else "failed"
     print(f"compiler-cycle control {receipt['case']}: {verdict}")
@@ -140,8 +148,11 @@ def _print_control_summary(receipt: dict) -> None:
         print(
             f"  {step_name:12s} status={step['status']} candidate={step['build']['candidate_sha256']} "
             f"launched={step['candidate_launched']} layout={iv['build_ms']:.1f}ms exec={iv['exec_ms']:.1f}ms "
-            f"total={iv['total_ms']:.1f}ms"
+            f"total={iv['total_ms']:.1f}ms{_work_text(step['build'].get('work'))}"
         )
+    fresh = receipt["steps"].get("mutated_fresh_layout")
+    if fresh:
+        print(f"  fresh edit   candidate={fresh['candidate_sha256']} layout={fresh['layout_ms']:.1f}ms")
     tamper = receipt["steps"].get("tampered_candidate_refusal")
     if tamper:
         print(f"  tamper-check refused={tamper['refused']} ({tamper['reason']})")
@@ -220,15 +231,21 @@ def main(argv: list[str] | None = None) -> int:
 
         case = resolve_case(parsed.case)
         if mode == "cycle":
-            passed, receipt = run_cycle(
-                case,
-                compiler_root=parsed.compiler_root,
-                state_dir=state_dir,
-                runner_cmd=parsed.runner,
-                require_changed_from=parsed.require_changed_from,
-                use_bwrap=not parsed.no_bwrap,
-                run_witness=not parsed.skip_witness,
-            )
+            # One command is one cold resident session; `control` keeps one across its edits.
+            session = open_producer_session(state_dir, runner_cmd=parsed.runner)
+            try:
+                passed, receipt = run_cycle(
+                    case,
+                    compiler_root=parsed.compiler_root,
+                    state_dir=state_dir,
+                    producer_session=session,
+                    require_changed_from=parsed.require_changed_from,
+                    use_bwrap=not parsed.no_bwrap,
+                    run_witness=not parsed.skip_witness,
+                )
+                receipt["producer_session"] = session.close()
+            finally:
+                session.abort()
             _emit(parsed, receipt, _print_cycle_summary)
             return 0 if passed else 1
 

@@ -59,12 +59,14 @@ class SessionV1Client:
         assert self._proc.stdin is not None
         assert self._proc.stdout is not None
         assert self._proc.stderr is not None
-        try:
-            self._proc.stdin.write(SESSION_HEADER)
-            self._proc.stdin.flush()
-        except BrokenPipeError as exc:
-            stderr = self._abort_and_read_stderr()
-            raise Refused(f"session v1 handshake failed: {stderr.strip()!r}") from exc
+        # The handshake goes out with the first request, so a process that ends before it
+        # (a runner refusing admission) fails that request with its exit status readable.
+        self._handshake_sent = False
+
+    @property
+    def exit_code(self) -> int | None:
+        """The process's exit status once it has ended, else None."""
+        return self._proc.poll()
 
     def _expire(self) -> None:
         if self._proc.poll() is None:
@@ -100,6 +102,9 @@ class SessionV1Client:
         header = (" ".join(parts) + "\n").encode("utf-8")
         started = time.monotonic_ns()
         try:
+            if not self._handshake_sent:
+                self._handshake_sent = True
+                self._proc.stdin.write(SESSION_HEADER)
             self._proc.stdin.write(header)
             if payload:
                 self._proc.stdin.write(payload)
@@ -180,11 +185,17 @@ class SessionV1Client:
             raise Refused(f"session v1 process exited {rc} on EOF: {err_text.strip()!r}")
         return {"exit_rc": rc, "stderr": err_text}
 
+    def abort(self) -> str:
+        """Stop the process without waiting for a clean exit; return its stderr."""
+        if self._closed:
+            return ""
+        return self._abort_and_read_stderr()
+
     def __enter__(self) -> SessionV1Client:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
         if exc_type is not None:
-            self._abort_and_read_stderr()
+            self.abort()
         else:
             self.close()

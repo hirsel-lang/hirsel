@@ -222,6 +222,74 @@ fn is_source_mode(mode: String) -> bool {
         || mode == "compile"
         || mode == "native"
         || mode == "native-object"
+        || mode == "standalone"
+}
+
+// The verified target shell of a standalone request and the descriptor digest its kit
+// registered.
+type ShellInput {
+    bytes: Bytes,
+    descriptor: Bytes
+}
+
+// One parsed source request: the module text, its units and what the mode emits onto.
+type SourceRequest {
+    module: source.syntax.Module,
+    text: Bytes,
+    units: List[source.syntax.Unit],
+    grants: List[native.Grant],
+    shell: Option[ShellInput]
+}
+
+// Parse the arguments of `mode` and read the module from `raw`. A standalone request's
+// input starts with the shell bytes. Refusals carry the exit status of the request.
+fn source_request(
+    mode: String,
+    extra: List[String],
+    take raw: Bytes,
+) -> Result[SourceRequest, (u8, String)] {
+    if mode == "standalone" {
+        let (n, descriptor, grants, first) = match standalone_args(extra) {
+            Ok(take x) => x,
+            Error(why) => return Error((64, why)),
+        }
+        if n > list.len(raw) {
+            return Error((64, "input shorter than the shell"))
+        }
+        let shell = clone(list.slice(raw, 0, n))
+        let source = clone(list.slice(raw, n, list.len(raw)))
+        let Some((names, ends, units)) = split_units(extra, list.len(source), first) else {
+            return Error((64, "units must be `name:bytes` covering the input"))
+        }
+        let text = clone(source)
+        let m = match read_source(take source, text, names, ends, units) {
+            Ok(take m) => m,
+            Error(why) => return Error((65, why)),
+        }
+        return Ok(SourceRequest(
+            module: take m,
+            text: take text,
+            units: take units,
+            grants: take grants,
+            shell: Some(ShellInput(bytes: take shell, descriptor: take descriptor)),
+        ))
+    }
+    let (grants, names, ends, units) = match parse_source_args(mode, extra, list.len(raw)) {
+        Ok(take x) => x,
+        Error(why) => return Error((64, why)),
+    }
+    let text = clone(raw)
+    let m = match read_source(take raw, text, names, ends, units) {
+        Ok(take m) => m,
+        Error(why) => return Error((65, why)),
+    }
+    Ok(SourceRequest(
+        module: take m,
+        text: take text,
+        units: take units,
+        grants: take grants,
+        shell: None,
+    ))
 }
 
 fn parse_source_args(
@@ -231,7 +299,7 @@ fn parse_source_args(
 ) -> Result[(List[native.Grant], List[String], List[u64], List[source.syntax.Unit]), String] {
     if !is_source_mode(mode) {
         return Error(
-            "unknown mode `\(mode)`: expected check, lower, compile, native or native-object",
+            "unknown mode `\(mode)`: expected check, lower, compile, native, native-object or standalone",
         )
     }
     let mut first = 0u64
@@ -285,12 +353,31 @@ fn read_source(
 fn emit_source(
     mut code: native.Session,
     mode: String,
-    m: source.syntax.Module,
     c: check.Checked,
-    text: Bytes,
-    units: List[source.syntax.Unit],
-    grants: List[native.Grant],
+    req: SourceRequest,
 ) -> Result[Bytes, String] {
+    let m = view req.module
+    let text = view req.text
+    let units = view req.units
+    let grants = view req.grants
+    if mode == "standalone" {
+        let Some(shell) = view req.shell else {
+            return Error("missing shell")
+        }
+        let pin = standalone.Pin(
+            target: member.X86_64Linux,
+            shell_digest: Some(clone(shell.descriptor)),
+            image_digest: None,
+            abi_digest: None,
+            entry_origin: None,
+            output_limit: STANDALONE_OUTPUT_LIMIT,
+        )
+        return match standalone.compile_standalone(mut code, m, c, grants, shell.bytes, pin) {
+            Ok(take image) => Ok(take image),
+            Error(standalone.CompileFailed(reason: why)) => Error(placed(text, units, why)),
+            Error(f) => Error("standalone layout refused: \(standalone.fault_text(f))"),
+        }
+    }
     if mode == "check" {
         return Ok(string.into_bytes("accepted: \(list.len(m.functions)) functions\n"))
     }
@@ -437,7 +524,7 @@ fn source_ok_meta(
     json_key(mut out, "reused")
     string.push(mut out, "\(diag.reused),")
     json_key(mut out, "relink")
-    if mode == "native" || mode == "native-object" {
+    if mode == "native" || mode == "native-object" || mode == "standalone" {
         let w = code.work
         let count = list.len(code.inputs.rows)
         let reused = code.inputs.reused
@@ -598,22 +685,11 @@ fn handle_source(
     take raw: Bytes,
 ) -> Reply {
     let req_id = rs.requests
-    let (grants, names, ends, units) = match parse_source_args(mode, extra, list.len(raw)) {
-        Ok(take x) => x,
-        Error(why) => {
+    let mut req = match source_request(mode, extra, take raw) {
+        Ok(take r) => r,
+        Error((status, why)) => {
             return Reply(
-                status: 64,
-                meta: source_err_meta(mode, req_id, why, check.retained(rs.sem)),
-                body: string.into_bytes("\(why)\n"),
-            )
-        }
-    }
-    let text = clone(raw)
-    let mut m = match read_source(take raw, text, names, ends, units) {
-        Ok(take m) => m,
-        Error(why) => {
-            return Reply(
-                status: 65,
+                status: status,
                 meta: source_err_meta(mode, req_id, why, check.retained(rs.sem)),
                 body: string.into_bytes("\(why)\n"),
             )
@@ -624,10 +700,10 @@ fn handle_source(
     } else {
         Some(clone(rs.sem))
     }
-    let (c, diag) = match check.check_session(mut rs.sem, mut m) {
+    let (c, diag) = match check.check_session(mut rs.sem, mut req.module) {
         Ok(take x) => x,
         Error(r) => {
-            let at = position(m.source, m.units, int.widen(r.span.start))
+            let at = position(req.module.source, req.module.units, int.widen(r.span.start))
             let why = "\(at): \(r.message)"
             return Reply(
                 status: 65,
@@ -636,7 +712,7 @@ fn handle_source(
             )
         }
     }
-    let body = match emit_source(mut rs.code, mode, m, c, text, units, grants) {
+    let body = match emit_source(mut rs.code, mode, c, req) {
         Ok(take b) => b,
         Error(why) => {
             if let Some(take old) = take previous {
@@ -752,7 +828,7 @@ pub fn handle_request(mut rs: ResidentSession, header: String, take payload: Byt
             body: string.into_bytes(take out_text),
         )
     } else {
-        let why = "unknown mode `\(mode)`: expected check, lower, compile, native, native-object, bundle or graph"
+        let why = "unknown mode `\(mode)`: expected check, lower, compile, native, native-object, standalone, bundle or graph"
         Reply(
             status: 64,
             meta: plain_err_meta(mode, req_id, why),
@@ -888,38 +964,27 @@ fn serve_session(
 
 fn source_mode(take raw: Bytes, argv: Args, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
     let mode = clone(option.unwrap(args.get(argv, 0)))
-    if mode == "standalone" {
-        return standalone_mode(take raw, argv, out, err)
-    }
     let mut extra: List[String] = list.new()
     for i in 1u64 .. args.len(argv) {
         list.push(mut extra, clone(option.unwrap(args.get(argv, i))))
     }
-    let (grants, names, ends, units) = match parse_source_args(mode, extra, list.len(raw)) {
-        Ok(take x) => x,
-        Error(why) => {
+    let mut req = match source_request(mode, extra, take raw) {
+        Ok(take r) => r,
+        Error((status, why)) => {
             let _ = stderr.write(err, "\(why)\n")
-            return Error(Exit(status: 64))
+            return Error(Exit(status: status))
         }
     }
-    let text = clone(raw)
-    let mut m = match read_source(take raw, text, names, ends, units) {
-        Ok(take m) => m,
-        Error(why) => {
-            let _ = stderr.write(err, "\(why)\n")
-            return Error(Exit(status: 65))
-        }
-    }
-    let c = match check.check(mut m) {
+    let c = match check.check(mut req.module) {
         Ok(take c) => c,
         Error(r) => {
-            let at = position(m.source, m.units, int.widen(r.span.start))
+            let at = position(req.module.source, req.module.units, int.widen(r.span.start))
             let _ = stderr.write(err, "\(at): \(r.message)\n")
             return Error(Exit(status: 65))
         }
     }
     let mut code = native.session()
-    let body = match emit_source(mut code, mode, m, c, text, units, grants) {
+    let body = match emit_source(mut code, mode, c, req) {
         Ok(take b) => b,
         Error(why) => {
             let _ = stderr.write(err, "\(why)\n")
@@ -1009,8 +1074,10 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Ex
 //
 // The input holds the N bytes of the verified target shell, then the source units.
 // HEX is the shell descriptor digest the target kit registered. The reader recomputes
-// it from the shell bytes and refuses a mismatch before any member is placed. The
-// output is the complete laid-out executable, verified against the shell.
+// it from the shell bytes and refuses a mismatch before any member is compiled. The
+// output is the complete laid-out executable, verified against the shell. As a framed
+// request the same writer reuses the session's unchanged members and repairs its
+// previous link; as a command it starts from an empty session.
 
 const STANDALONE_OUTPUT_LIMIT: u64 = 67108864
 
@@ -1077,70 +1144,4 @@ fn standalone_args(extra: List[String]) -> Result[(u64, Bytes, List[native.Grant
         return Error("missing --descriptor")
     }
     Ok((n, take d, take grants, first))
-}
-
-fn standalone_mode(
-    take raw: Bytes,
-    argv: Args,
-    out: Stdout,
-    err: Stderr,
-) -> Result[(), Exit] waits {
-    let mut extra: List[String] = list.new()
-    for i in 1u64 .. args.len(argv) {
-        list.push(mut extra, clone(option.unwrap(args.get(argv, i))))
-    }
-    let (shell_len, descriptor, grants, first) = match standalone_args(extra) {
-        Ok(take x) => x,
-        Error(why) => {
-            let _ = stderr.write(err, "\(why)\n")
-            return Error(Exit(status: 64))
-        }
-    }
-    if shell_len > list.len(raw) {
-        let _ = stderr.write(err, "input shorter than the shell\n")
-        return Error(Exit(status: 64))
-    }
-    let shell = clone(list.slice(raw, 0, shell_len))
-    let source = clone(list.slice(raw, shell_len, list.len(raw)))
-    let Some((names, ends, units)) = split_units(extra, list.len(source), first) else {
-        let _ = stderr.write(err, "units must be `name:bytes` covering the input\n")
-        return Error(Exit(status: 64))
-    }
-    let text = clone(source)
-    let mut m = match read_source(take source, text, names, ends, units) {
-        Ok(take m) => m,
-        Error(why) => {
-            let _ = stderr.write(err, "\(why)\n")
-            return Error(Exit(status: 65))
-        }
-    }
-    let c = match check.check(mut m) {
-        Ok(take c) => c,
-        Error(r) => {
-            let at = position(m.source, m.units, int.widen(r.span.start))
-            let _ = stderr.write(err, "\(at): \(r.message)\n")
-            return Error(Exit(status: 65))
-        }
-    }
-    let pin = standalone.Pin(
-        target: member.X86_64Linux,
-        shell_digest: Some(take descriptor),
-        image_digest: None,
-        abi_digest: None,
-        entry_origin: None,
-        output_limit: STANDALONE_OUTPUT_LIMIT,
-    )
-    let image = match standalone.compile_standalone(m, c, grants, shell, pin) {
-        Ok(take image) => image,
-        Error(standalone.CompileFailed(reason: why)) => {
-            let _ = stderr.write(err, "\(placed(text, units, why))\n")
-            return Error(Exit(status: 70))
-        }
-        Error(f) => {
-            let _ = stderr.write(err, "standalone layout refused: \(standalone.fault_text(f))\n")
-            return Error(Exit(status: 70))
-        }
-    }
-    stdout.write_bytes(out, image) ?=> |_| Exit(status: 74)
-    Ok(())
 }

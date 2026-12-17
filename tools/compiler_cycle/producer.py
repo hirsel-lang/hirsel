@@ -2,7 +2,9 @@
 
 The trusted seed builds the baseline compiler once. That compiler lays itself out on the
 registered target shell, and the result must lay the same sources out to its own bytes.
-Every edit is then laid out by that producer alone: no seed, driver or Rust build runs.
+Every edit is then laid out by that producer alone, as `standalone` requests to one
+resident `session v1` process that reuses unchanged checked bodies, members and layout
+windows: no seed, driver or Rust build runs.
 """
 
 from __future__ import annotations
@@ -23,9 +25,14 @@ from tools.lib.hashutil import sha256_bytes, sha256_file
 
 from .errors import Refused
 from .seed import ROOT, build_seed_compiler, compute_source_manifest, load_bootstrap
+from .session import SessionV1Client
 
 # The self-laid-out compiler is about 10 MiB; the Direct source-shell gate allows 16 MiB.
 LAYOUT_LIMIT = 16 << 20
+# The bounded runner stops every local invocation at 300 s; end the session first.
+SESSION_LIMIT_S = 295
+# Exit statuses of a runner that refused or timed out the producer before it answered.
+RUNNER_REFUSALS = (75, 124, 125)
 DIRECT_ENV = (
     "HIRSEL_DIRECT_KIT",
     "HIRSEL_KIT_KERNEL",
@@ -65,22 +72,40 @@ def compiler_units(compiler_root: Path) -> list[tuple[str, bytes]]:
     return [(unit, path.read_bytes()) for path, unit in units]
 
 
-def layout(
-    producer: Path,
+def _standalone_args(kit: tuple[bytes, str], units: list[tuple[str, bytes]]) -> tuple[list[str], bytes]:
+    shell, descriptor = kit
+    args = ["--shell", str(len(shell)), "--descriptor", descriptor,
+            *(f"{name}:{len(text)}" for name, text in units)]
+    return args, shell + b"".join(text for _, text in units)
+
+
+def _publish(image: bytes, dest: Path) -> dict:
+    if not image:
+        raise Refused("layout answered with an empty executable")
+    if len(image) > LAYOUT_LIMIT:
+        raise Refused(f"layout output of {len(image)} bytes exceeds its {LAYOUT_LIMIT}-byte budget")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        raise Refused(f"staged output path already exists: {dest}")
+    atomic_write_bytes(dest, image, mode=0o555)
+    return {"candidate_sha256": sha256_bytes(image), "candidate_bytes": len(image)}
+
+
+def fresh_layout(
+    compiler: Path,
     kit: tuple[bytes, str],
     units: list[tuple[str, bytes]],
     dest: Path,
     *,
     runner_cmd: str | None = None,
 ) -> dict:
-    """Lay `units` out on the registered shell with `producer`; publish `dest` read-only on success."""
-    shell, descriptor = kit
-    cmd = [str(producer), "standalone", "--shell", str(len(shell)), "--descriptor", descriptor,
-           *(f"{name}:{len(text)}" for name, text in units)]
+    """Lay `units` out with a one-shot `compiler standalone`, which starts from no session state."""
+    args, stdin = _standalone_args(kit, units)
+    cmd = [str(compiler), "standalone", *args]
     if runner_cmd:
         cmd = [*shlex.split(runner_cmd), *cmd]
     started = time.monotonic_ns()
-    proc = subprocess.run(cmd, input=shell + b"".join(text for _, text in units), capture_output=True)
+    proc = subprocess.run(cmd, input=stdin, capture_output=True)
     result = {
         "rc": proc.returncode,
         "layout_ms": round((time.monotonic_ns() - started) / 1_000_000.0, 3),
@@ -90,17 +115,75 @@ def layout(
     }
     if proc.returncode != 0:
         return result
-    if proc.stderr or not proc.stdout:
-        raise Refused(f"layout exited 0 with {len(proc.stdout)} output bytes and stderr {proc.stderr[:200]!r}")
-    if len(proc.stdout) > LAYOUT_LIMIT:
-        raise Refused(f"layout output of {len(proc.stdout)} bytes exceeds its {LAYOUT_LIMIT}-byte budget")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
-        raise Refused(f"staged output path already exists: {dest}")
-    atomic_write_bytes(dest, proc.stdout, mode=0o555)
-    result["candidate_sha256"] = sha256_bytes(proc.stdout)
-    result["candidate_bytes"] = len(proc.stdout)
+    if proc.stderr:
+        raise Refused(f"layout exited 0 with stderr {proc.stderr[:200]!r}")
+    result.update(_publish(proc.stdout, dest))
     return result
+
+
+class ProducerSession:
+    """One resident `session v1` process of the verified producer, serving `standalone` layouts.
+
+    The process keeps the checked bodies, compiled members and link of its last answer and
+    reuses whatever an edit left unchanged. Every answer is still verified against the shell
+    by the producer and published only on success; a refusal leaves the last good candidate.
+    """
+
+    def __init__(self, compiler: Path, kit: tuple[bytes, str], expected_sha256: str, *,
+                 runner_cmd: str | None = None):
+        if compiler.is_symlink() or not compiler.is_file():
+            raise Refused(f"producer missing or symlinked: {compiler}")
+        if stat.S_IMODE(compiler.stat().st_mode) & 0o222:
+            raise Refused(f"refusing writable producer: {compiler}")
+        if sha256_file(compiler) != expected_sha256:
+            raise Refused(f"producer {compiler} does not match {expected_sha256} before launch")
+        self.compiler = compiler
+        self.sha256 = expected_sha256
+        self.kit = kit
+        self.requests = 0
+        cmd = [str(compiler)]
+        if runner_cmd:
+            cmd = [*shlex.split(runner_cmd), *cmd]
+        self._client = SessionV1Client(cmd, cwd=os.getcwd(), env=dict(os.environ), timeout_s=SESSION_LIMIT_S)
+        self.pid = self._client.pid
+
+    def lay_out(self, units: list[tuple[str, bytes]], dest: Path) -> dict:
+        """Lay `units` out on the registered shell; publish `dest` read-only on success."""
+        args, payload = _standalone_args(self.kit, units)
+        started = time.monotonic_ns()
+        try:
+            reply = self._client.request("standalone", payload, tuple(args))
+        except Refused as exc:
+            code = self._client.exit_code
+            if self.requests == 0 and code in RUNNER_REFUSALS:
+                return {"rc": code, "layout_ms": round((time.monotonic_ns() - started) / 1_000_000.0, 3),
+                        "stderr": str(exc), "candidate_sha256": None, "candidate_bytes": None, "work": None}
+            raise
+        self.requests += 1
+        meta = reply["meta"]
+        if meta.get("mode") != "standalone" or meta.get("request") != self.requests:
+            self._client.abort()
+            raise Refused(f"producer reply does not answer standalone request {self.requests}: {meta!r}")
+        result = {
+            "rc": reply["status"],
+            "layout_ms": reply["exec_ms"],
+            "stderr": "" if reply["status"] == 0 else reply["body"].decode("utf-8", errors="replace"),
+            "candidate_sha256": None,
+            "candidate_bytes": None,
+            "work": {key: meta.get(key) for key in ("checked", "reused", "relink", "compile", "layout", "retained")},
+        }
+        if reply["status"] == 0:
+            result.update(_publish(reply["body"], dest))
+        return result
+
+    def abort(self) -> None:
+        self._client.abort()
+
+    def close(self) -> dict:
+        exit_info = self._client.close()
+        if sha256_file(self.compiler) != self.sha256:
+            raise Refused(f"producer {self.compiler} changed while it served layouts")
+        return {"pid": self.pid, "requests": self.requests, "exit_rc": exit_info["exit_rc"]}
 
 
 def establish_producer(
@@ -126,11 +209,11 @@ def establish_producer(
         if seeded["rc"] != 0:
             raise Refused(f"trusted seed could not build the baseline compiler (rc {seeded['rc']}): "
                           f"{seeded['stderr'][-2000:]}")
-        first = layout(work / "seeded", kit, units, work / "first", runner_cmd=runner_cmd)
+        first = fresh_layout(work / "seeded", kit, units, work / "first", runner_cmd=runner_cmd)
         if first["rc"] != 0:
             raise Refused(f"seed-built compiler refused to lay out its own sources (rc {first['rc']}): "
                           f"{first['stderr'][-2000:]}")
-        again = layout(work / "first", kit, units, work / "again", runner_cmd=runner_cmd)
+        again = fresh_layout(work / "first", kit, units, work / "again", runner_cmd=runner_cmd)
         if again["rc"] != 0:
             raise Refused(f"self-laid-out compiler refused its own sources (rc {again['rc']}): "
                           f"{again['stderr'][-2000:]}")
@@ -189,3 +272,10 @@ def load_producer(state_dir: Path) -> dict:
     if sha256_bytes(shell_bytes) != record["shell_sha256"]:
         raise Refused(f"registered shell copy {shell} no longer matches {record['shell_sha256']}")
     return {"path": compiler, "kit": (shell_bytes, record["descriptor"]), "record": record}
+
+
+def open_producer_session(state_dir: Path, *, runner_cmd: str | None = None) -> ProducerSession:
+    """Start the established producer of `state_dir` as one resident layout session."""
+    producer = load_producer(state_dir)
+    return ProducerSession(producer["path"], producer["kit"], producer["record"]["producer_sha256"],
+                           runner_cmd=runner_cmd)

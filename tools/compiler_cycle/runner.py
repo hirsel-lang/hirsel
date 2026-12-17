@@ -20,7 +20,14 @@ from .cases import (
     verify_source_witness,
 )
 from .errors import Refused
-from .producer import compiler_units, establish_producer, layout, load_producer
+from .producer import (
+    ProducerSession,
+    compiler_units,
+    establish_producer,
+    fresh_layout,
+    load_producer,
+    open_producer_session,
+)
 from .seed import compute_source_manifest, verify_seed_kit
 from .session import SessionV1Client
 
@@ -249,14 +256,14 @@ def run_cycle(
     *,
     compiler_root: Path,
     state_dir: Path,
-    runner_cmd: str | None = None,
+    producer_session: ProducerSession,
     require_changed_from: str | None = None,
     expected_override: dict | None = None,
     promote_on_pass: bool = True,
     use_bwrap: bool = True,
     run_witness: bool = True,
 ) -> tuple[bool, dict]:
-    """Run one cycle: the producer lays out the edited compiler, which answers over session v1."""
+    """Run one cycle: the resident producer lays out the edited compiler, which answers over session v1."""
     total_started = time.monotonic_ns()
     state_dir = Path(state_dir).resolve()
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -279,11 +286,13 @@ def run_cycle(
     witness_sha: str | None = None
     if run_witness and case.witness_fixture is not None:
         witness_bytes, witness_sha = load_pinned_fixture(case.witness_fixture)
+    if producer_session.sha256 != record["producer_sha256"] or producer_session.kit != producer["kit"]:
+        raise Refused("producer session does not serve this state's producer and registered shell")
     prior_last_good = read_last_good(state_dir)
     verify_inputs_ms = _ms_since(t0)
 
     staged_candidate = run_dir / "staged" / "candidate"
-    built = layout(producer["path"], producer["kit"], units, staged_candidate, runner_cmd=runner_cmd)
+    built = producer_session.lay_out(units, staged_candidate)
 
     receipt: dict = {
         "version": 2,
@@ -314,6 +323,8 @@ def run_cycle(
             "build_ms": built["layout_ms"],
             "candidate_sha256": built["candidate_sha256"],
             "candidate_bytes": built["candidate_bytes"],
+            "producer_request": producer_session.requests,
+            "work": built["work"],
             "stderr_tail": built["stderr"][-4000:],
         },
         "candidate_launched": False,
@@ -512,15 +523,20 @@ def run_control(
     steps: dict[str, dict] = {}
     ok = True
 
+    session: ProducerSession | None = None
+
     def cycle(**kwargs) -> tuple[bool, dict]:
+        assert session is not None
         return run_cycle(case, compiler_root=scratch_compiler, state_dir=control_state,
-                         runner_cmd=runner_cmd, use_bwrap=use_bwrap, **kwargs)
+                         producer_session=session, use_bwrap=use_bwrap, **kwargs)
 
     try:
         # 0. Cold: the trusted seed builds the baseline compiler, which lays itself out to a fixpoint.
         seed_info = verify_seed_kit(seed_kit, seed_sha256=seed_sha256, seed_inventory=seed_inventory)
         producer = establish_producer(control_state, seed_info, scratch_compiler, kit, runner_cmd=runner_cmd)
         steps["producer"] = producer
+        # Every layout below is a request to this one resident producer.
+        session = open_producer_session(control_state, runner_cmd=runner_cmd)
 
         # 1. Baseline: the producer lays the unedited sources out to its own bytes, which answer.
         base_ok, base = cycle(promote_on_pass=True, run_witness=True)
@@ -546,6 +562,14 @@ def run_control(
             raise Refused("mutated candidate produced identical output to baseline")
         if mut["last_good_after"] != base_bin_sha:
             raise Refused("mutated step unexpectedly altered last_good")
+        # The resident answer must be the bytes a producer with no session state lays out.
+        fresh = fresh_layout(session.compiler, session.kit, compiler_units(scratch_compiler),
+                             control_state / f"fresh-{secrets.token_hex(4)}" / "candidate",
+                             runner_cmd=runner_cmd)
+        steps["mutated_fresh_layout"] = fresh
+        if fresh["rc"] != 0 or fresh["candidate_sha256"] != mut["build"]["candidate_sha256"]:
+            raise Refused(f"resident edit {mut['build']['candidate_sha256']} differs from the fresh layout "
+                          f"{fresh['candidate_sha256']} (rc {fresh['rc']})")
 
         # 3. Invalid edit on top: the producer refuses it, nothing launches, last_good stays.
         broken_file = scratch_compiler / case.broken_relpath
@@ -584,10 +608,13 @@ def run_control(
             raise Refused("restored sources did not lay out to the baseline executable byte for byte")
         if rest["observed"] != base["observed"]:
             raise Refused("restored candidate output does not match baseline")
+        steps["producer_session"] = session.close()
     except Refused as exc:
         ok = False
         steps["error"] = {"reason": str(exc)}
     finally:
+        if session is not None:
+            session.abort()
         shutil.rmtree(scratch_compiler, ignore_errors=True)
 
     receipt = {

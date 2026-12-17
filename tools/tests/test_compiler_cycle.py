@@ -246,28 +246,44 @@ PRODUCER_RECORD = {"producer_sha256": "1" * 64, "shell_sha256": "2" * 64, "seed_
 
 
 def make_fake_producer(path: Path, edited: Path, drift: Path, suffix: str = "") -> bytes:
-    """A `standalone` stand-in: refuses `BROKEN`, lays the `{ 2 }` edit out to `edited`, else itself."""
+    """A `standalone` stand-in, one-shot or resident (`session v1`): refuses `BROKEN`, lays
+    the `{ 2 }` edit out to `edited` and anything else out to itself."""
     script = f"""#!/usr/bin/env python3
-import sys
+import json, sys
 from pathlib import Path
+
+def lay_out(args, data):
+    assert args[0] == "--shell" and args[2] == "--descriptor" and args[3] == {FAKE_DESCRIPTOR!r}
+    shell = int(args[1])
+    assert data[:shell] == {FAKE_SHELL!r}
+    sources = data[shell:]
+    if sum(int(spec.rsplit(":", 1)[1]) for spec in args[4:]) != len(sources):
+        return 64, b"units must be `name:bytes` covering the input\\n"
+    if b"BROKEN" in sources:
+        return 65, b"liveness:2:1: expected a name\\n"
+    if b"{{ 2 }}" in sources:
+        return 0, Path({str(edited)!r}).read_bytes()
+    if Path({str(drift)!r}).exists():
+        return 0, b"drifted"
+    return 0, Path(__file__).read_bytes() + {suffix.encode()!r}
+
 args = sys.argv[1:]
-data = sys.stdin.buffer.read()
-assert args[:2] == ["standalone", "--shell"] and args[3] == "--descriptor" and args[4] == {FAKE_DESCRIPTOR!r}
-shell = int(args[2])
-assert data[:shell] == {FAKE_SHELL!r}
-sources = data[shell:]
-if sum(int(spec.rsplit(":", 1)[1]) for spec in args[5:]) != len(sources):
-    sys.stderr.write("units must be `name:bytes` covering the input\\n")
-    sys.exit(64)
-if b"BROKEN" in sources:
-    sys.stderr.write("liveness:2:1: expected a name\\n")
-    sys.exit(65)
-if b"{{ 2 }}" in sources:
-    sys.stdout.buffer.write(Path({str(edited)!r}).read_bytes())
-elif Path({str(drift)!r}).exists():
-    sys.stdout.buffer.write(b"drifted")
-else:
-    sys.stdout.buffer.write(Path(__file__).read_bytes() + {suffix.encode()!r})
+if args:
+    assert args[0] == "standalone"
+    status, out = lay_out(args[1:], sys.stdin.buffer.read())
+    (sys.stdout if status == 0 else sys.stderr).buffer.write(out)
+    sys.exit(status)
+inp, outp = sys.stdin.buffer, sys.stdout.buffer
+assert inp.readline() == b"session v1\\n"
+request = 0
+while line := inp.readline():
+    words = line.decode().split()
+    assert words[:2] == ["request", "standalone"]
+    request += 1
+    status, body = lay_out(words[3:], inp.read(int(words[2])))
+    meta = json.dumps({{"mode": "standalone", "request": request}}).encode()
+    outp.write(b"response %d %d %d\\n" % (status, len(meta), len(body)) + meta + body)
+    outp.flush()
 """
     path.write_text(script, encoding="utf-8")
     path.chmod(0o555)
@@ -324,21 +340,23 @@ class ProducerCycleTest(unittest.TestCase):
             record = producer.establish_producer(state, info, comp, (FAKE_SHELL, FAKE_DESCRIPTOR))
             self.assertEqual(record["producer_sha256"], sha256_bytes(fake))
             runner_log.unlink(missing_ok=True)
+            # Every layout below goes to this one resident producer, started once by the runner.
+            sess = producer.open_producer_session(state, runner_cmd=str(runner_script))
 
-            def cycle(**kwargs):
-                return runner.run_cycle(e2, compiler_root=comp, state_dir=state, use_bwrap=False, **kwargs)
+            def cycle(producer_session=sess, **kwargs):
+                return runner.run_cycle(e2, compiler_root=comp, state_dir=state, use_bwrap=False,
+                                        producer_session=producer_session, **kwargs)
 
             # 1. An edit lays out to a new executable whose session answers the predicted refusal.
             liveness = comp / "hirsel-compiler" / "liveness.hirsel"
             liveness.write_text("pub fn f() -> u64 { 2 }\n")
-            ok, rec1 = cycle(expected_override=e2.mutated_expected, runner_cmd=str(runner_script))
+            ok, rec1 = cycle(expected_override=e2.mutated_expected)
             self.assertTrue(ok, rec1)
             self.assertTrue(rec1["candidate_launched"])
             self.assertTrue(rec1["last_good_promoted"])
             self.assertEqual([r["mode"] for r in rec1["launch"]["requests"]], ["check"])
             edit_sha = rec1["build"]["candidate_sha256"]
             self.assertEqual(edit_sha, sha256_bytes(mut_elf))
-            self.assertEqual(runner_log.read_text().splitlines(), ["invoked"])
 
             ok_same, rec_same = cycle(require_changed_from=edit_sha)
             self.assertEqual((ok_same, rec_same["status"], rec_same["candidate_launched"]),
@@ -352,9 +370,11 @@ class ProducerCycleTest(unittest.TestCase):
             self.assertIn("expected a name", rec_fail["build"]["stderr_tail"])
             self.assertEqual(rec_fail["last_good_after"], edit_sha)
 
-            # 3. A runner admission refusal stays distinct from a refused edit.
+            # 3. A runner admission refusal of a new session stays distinct from a refused edit.
             admit.touch()
-            ok_adm, rec_adm = cycle(runner_cmd=str(runner_script))
+            refused = producer.open_producer_session(state, runner_cmd=str(runner_script))
+            ok_adm, rec_adm = cycle(producer_session=refused)
+            refused.abort()
             self.assertEqual((ok_adm, rec_adm["status"], rec_adm["candidate_launched"]),
                              (False, "admission_refused", False))
             admit.unlink()
@@ -379,13 +399,18 @@ class ProducerCycleTest(unittest.TestCase):
             with self.assertRaisesRegex(Refused, "stale or tampered candidate"):
                 runner.SealedSession(Path(rec1["run_dir"]) / "launch_record.json", root / "env2", use_bwrap=False)
 
-            # 6. A changed producer is refused before it lays anything out.
+            # The resident producer served every layout from one runner invocation.
+            self.assertEqual(runner_log.read_text().splitlines(), ["invoked", "invoked"])
+
+            # 6. A producer changed while it serves is refused at close, and before any new session.
             kept = state / "producer" / "compiler"
             kept.chmod(0o755)
             kept.write_bytes(kept.read_bytes() + b"# changed\n")
             kept.chmod(0o555)
+            with self.assertRaisesRegex(Refused, "changed while it served"):
+                sess.close()
             with self.assertRaisesRegex(Refused, "no longer matches"):
-                cycle()
+                producer.open_producer_session(state)
 
     def test_bwrap_session_isolates_candidate(self):
         elf = make_session_candidate("graph", 0, b"frame size 8\n")
