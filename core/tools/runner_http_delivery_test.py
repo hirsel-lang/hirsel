@@ -68,7 +68,7 @@ def runner_fixture_sources(work, compiler):
     dependencies = manifest.index("\n    dependencies: [", start)
     tests_start = manifest.index("\n    tests: Some(", dependencies)
     test_deps = ""
-    if test_packages:
+    if declared["tests"]["dependencies"]:
         deps_start = manifest.index("dependencies: Some([", tests_start) + len("dependencies: Some([")
         test_deps = manifest[deps_start:manifest.index("\n        ]),", deps_start)]
     main_deps = manifest[dependencies:tests_start]

@@ -428,7 +428,7 @@ fn c3() -> Result[(), ()] {
 #[test]
 fn refusal_cases_keep_their_corpus_rules() {
     let law = PackageLaw::new();
-    let libraries = library_tree(&law, &["claim_rule", "store", "explore", "runner"]);
+    let libraries = library_tree(&law, &["claim_rule", "store", "runner"]);
     let cases = [
         ("refusals/configure-grants.hirsel", "LANG-9", "3:5"),
         ("refusals/configure-triggers.hirsel", "LANG-9", "3:5"),

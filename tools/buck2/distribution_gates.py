@@ -453,7 +453,6 @@ def distribution_gates(out, call, Raw, reads, slots):
             if dep not in land_packages:
                 land_packages.add(dep)
                 pending.append(dep)
-    land_packages.add("explore")  # Runner's test-only workspace dependency.
     land_sources = ["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     land_sources += [f"core/programs/{package}/**/{pattern}" for package in sorted(land_packages)
                      for pattern in ("*.hirsel", "*.hcfg")]

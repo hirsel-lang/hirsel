@@ -77,7 +77,7 @@ def main(command_prefix):
         listener.listen(1)
         listener.settimeout(1)
         root = Path(work)
-        stage_libraries(ROOT / "core", root, ["claim_rule", "store", "explore", "runner"])
+        stage_libraries(ROOT / "core", root, ["claim_rule", "store", "runner"])
         runner = root / "programs/runner"
         fixture = Path(__file__).with_suffix(".hirsel.in").read_text()
         with (runner / "runner-front-origin-law.hirsel").open("a") as out:

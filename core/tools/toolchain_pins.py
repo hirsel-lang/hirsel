@@ -48,7 +48,9 @@ def pins(compiler, manifests):
     manifests = [*manifests, DOC_CANARY / "hirsel.hcfg", *PINNED_FIXTURES]
     packages = [(manifest, hcfg.read(manifest, "pkg_v1.Package", compiler)) for manifest in manifests]
     for manifest, package in packages:
-        for alias, binding in package["dependencies"]:
+        tests = hcfg.option(package["tests"])
+        test_dependencies = hcfg.option(tests["dependencies"]) if tests else None
+        for alias, binding in package["dependencies"] + (test_dependencies or []):
             if binding["case"] != "Published":
                 continue
             fields = binding["fields"]
