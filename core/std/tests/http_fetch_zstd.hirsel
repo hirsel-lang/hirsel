@@ -1,0 +1,207 @@
+// test-vectors
+// HTTP Content-Encoding zstd (HTTP-18) on frames from the upstream zstd CLI. The vectors,
+// their libzstd outcomes and their provenance are in vectors/http_fetch_zstd.
+type Vector {
+    name: String,
+    wire: Bytes,
+    outcome: u8,
+    length: u64,
+    sha256: Bytes,
+    asked: u64,
+    max: u64
+}
+
+type OnePeer: send {
+    listener: Listener,
+    clock: Clock,
+    deadline: u64,
+    response: Bytes
+}
+
+// The peer answers one GET that offers zstd, then closes. A refusing client may close first.
+fn serve_once(take job: OnePeer) -> bool waits {
+    let OnePeer(listener: take site, clock, deadline, response: take response) = take job
+    let until = At(clock, deadline)
+    let mut accepting = take site
+    let (sock, _) = result.unwrap(host.accept(mut accepting, until))
+    let (rx, tx) = net.split(take sock)
+    let mut input = take rx
+    let mut output = take tx
+    let mut wire: Bytes = list.with_capacity(2048)
+    let mut h = http1.head()
+    loop {
+        match http1.request(wire, mut h) {
+            Complete => break,
+            Partial => (),
+            _ => return false,
+        }
+        let room = 2048 - list.len(wire)
+        if room == 0 || result.unwrap(host.recv_bounded(mut input, mut wire, room, until)) == 0 {
+            return false
+        }
+    }
+    let mut offered = false
+    for i in 0 .. h.count {
+        let field = h.fields[i]
+        if http1.equal_ascii(
+            list.slice(wire, field.name.start, field.name.end),
+            b"accept-encoding",
+        ) {
+            offered = list.slice(wire, field.value.start, field.value.end)
+                == b"gzip, deflate, zstd"
+        }
+    }
+    match net.send_all(mut output, response, b"", until) {
+        Ok(()) => offered,
+        Error(net.SendError(cause: Network(Reset) | ShortWrite, ..)) => offered,
+        Error(_) => false,
+    }
+}
+
+fn outcome_of(e: http_client.FetchError, asked: u64) -> u8 {
+    match e {
+        Http(TooLarge) => 1,
+        Coding(Zstd(Truncated)) => 2,
+        Coding(Zstd(Checksum)) => 3,
+        Coding(Zstd(WindowTooLarge(window))) => if window == asked {
+            4
+        } else {
+            255
+        },
+        _ => 255,
+    }
+}
+
+// Fetches the vector through a loopback peer and checks the libzstd outcome: Ok gives the
+// reference length and SHA-256; TooLarge delivers only zero bytes and at most `max`.
+fn zstd_case(n: Net, c: Clock, tasks: Tasks, v: Vector) -> bool waits {
+    let (site, address) = result.unwrap(host.listen(n, net.localhost(0), 4))
+    let end = host.mono_ns(c) + 2000000000
+    let mut head = string.from("HTTP/1.1 200\r\nContent-Encoding: zstd\r\nContent-Length: ")
+    string.push(mut head, "\(list.len(v.wire))\r\n\r\n")
+    let mut response = string.into_bytes(take head)
+    list.append(mut response, v.wire)
+    let peer = task.spawn(
+        tasks,
+        bytes 65536,
+        OnePeer(listener: take site, clock: c, deadline: end, response: take response),
+        serve_once,
+    )
+    let p = result.unwrap(http_client.pool(n, c, tasks, System, http_client.limits(v.max)))
+    let cl = http_client.handle(p)
+    let mut url = string.from("http://127.0.0.1:")
+    string.push(mut url, "\((int.widen(address.port): u64))/v")
+    let request = http_client.Fetch(method: "GET", url: take url, headers: list.new(), body: list.new())
+    let mut observed: u8 = 0
+    let mut total: u64 = 0
+    let mut zeros = true
+    let mut digest = sha256.start()
+    let mut fetched = http_client.fetch(cl, request, end)
+    match fetched {
+        Error(e) => {
+            observed = outcome_of(e, v.asked)
+        },
+        Ok(mut response) => {
+            if http_client.fetch_coding(response) != Some(Zstd) {
+                return false
+            }
+            let mut chunk: Bytes = list.with_capacity(4096)
+            loop {
+                list.clear(mut chunk)
+                match http_client.fetch_read(mut response, mut chunk) {
+                    Ok(0) => break,
+                    Ok(got) => {
+                        if got != list.len(chunk) {
+                            return false
+                        }
+                        for byte in chunk {
+                            zeros = zeros && byte == 0
+                        }
+                        sha256.add(mut digest, chunk, 0, got)
+                        total += got
+                    },
+                    Error(e) => {
+                        observed = outcome_of(e, v.asked);
+                        break
+                    },
+                }
+            }
+        },
+    }
+    let served = result.unwrap(task.join(take peer))
+    let delivered = match v.outcome {
+        0u8 => {
+            let sum = sha256.finish(digest)
+            let mut same = total == v.length
+            for i in 0u64 .. 32 {
+                same = same && sum[i] == v.sha256[i]
+            }
+            same
+        },
+        1u8 => zeros && total <= v.max,
+        _ => true,
+    }
+    served && observed == v.outcome && delivered
+}
+
+fn run_rows(n: Net, c: Clock, tasks: Tasks, names: List[String]) -> bool waits {
+    let mut ran: u64 = 0
+    for v in zstd_vectors() {
+        let mut wanted = false
+        for name in names {
+            wanted = wanted || v.name == name
+        }
+        if wanted {
+            if !zstd_case(n, c, tasks, v) {
+                return false
+            }
+            ran += 1
+        }
+    }
+    ran == list.len(names)
+}
+
+fn names(a: String, b: String, c: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    list.push(mut out, string.from(a))
+    if b != "" {
+        list.push(mut out, string.from(b))
+    }
+    if c != "" {
+        list.push(mut out, string.from(c))
+    }
+    take out
+}
+
+// RFC 8878 3.1: frames from levels 1, 19 (content size declared), 22 and 3 without a
+// checksum decode as one payload; skippable frames before, between and after are skipped.
+// expect: run fetch_zstd_frames(network) = true
+fn fetch_zstd_frames(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    run_rows(n, c, tasks, names("multi_frame", "skippable_frames", ""))
+}
+
+// RFC 8878 3.1.1: a content checksum that disagrees is refused as Checksum.
+// expect: run fetch_zstd_checksum(network) = true
+fn fetch_zstd_checksum(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    run_rows(n, c, tasks, names("checksum_mismatch", "", ""))
+}
+
+// The default max_window is 8 MiB: an 8 MiB window decodes, and 16 MiB or one mantissa
+// step over (9 MiB) gives WindowTooLarge(asked). libzstd --memory=8MB agrees on each.
+// expect: run fetch_zstd_window_cap(network) = true
+fn fetch_zstd_window_cap(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    run_rows(n, c, tasks, names("window_at_cap", "window_over_cap", "window_step_over_cap"))
+}
+
+// A body ending inside the last block or inside the checksum is Truncated, not a short Ok.
+// expect: run fetch_zstd_truncated(network) = true
+fn fetch_zstd_truncated(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    run_rows(n, c, tasks, names("truncated_block", "truncated_checksum", ""))
+}
+
+// 2 KiB frames of 64 MiB of zeros, with and without a declared content size, stop at
+// body_max (32 KiB) with Http(TooLarge).
+// expect: run fetch_zstd_bomb(network) = true
+fn fetch_zstd_bomb(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    run_rows(n, c, tasks, names("bomb_streamed", "bomb_declared", ""))
+}
