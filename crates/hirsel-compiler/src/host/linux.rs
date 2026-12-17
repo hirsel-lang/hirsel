@@ -192,6 +192,7 @@ const WORKER_SYSCALLS: &[u32] = &[
     libc::SYS_readv as u32,
     libc::SYS_writev as u32,
     libc::SYS_pread64 as u32,
+    libc::SYS_preadv2 as u32,
     libc::SYS_pwrite64 as u32,
     libc::SYS_close as u32,
     libc::SYS_lseek as u32,
