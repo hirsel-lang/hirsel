@@ -124,7 +124,6 @@ const RECEIPT: u8 = 1;
 const GAP: u8 = 2;
 const LEASE: Duration = Duration::from_secs(60);
 const AGE: Duration = Duration::from_secs(600);
-const CATCH_UP: Duration = Duration::from_secs(5);
 const PINS_MAX: usize = 8;
 const READERS_MAX: usize = 8;
 const ARC_HEADER: usize = 2 * size_of::<usize>();
@@ -347,12 +346,10 @@ impl DevHistory {
         self.session
     }
 
-    pub(crate) fn catch_up(&self) {
+    pub(crate) fn catch_up(&self, timeout: Duration) -> bool {
+        let now = Instant::now();
         let budget = self.lock().budget.clone();
-        if let Some(budget) = budget {
-            let now = Instant::now();
-            budget.synced(now, now + CATCH_UP);
-        }
+        budget.is_some_and(|budget| budget.synced(now, now + timeout))
     }
 
     /// Admits one Runner-issued connection join, refusing any join seen before.

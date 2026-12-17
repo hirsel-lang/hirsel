@@ -81,6 +81,44 @@ fn request(route: &mut history::Route, activation: u64, op: u8) -> (u64, u64, u6
 }
 
 #[test]
+fn unfunded_packed_history_keeps_no_grant_or_pending_route() {
+    let timing = DevTiming {
+        desk_timeline_bytes: 2048,
+        ..timing()
+    };
+    let history = History::new(timing.desk_timeline_bytes, Arc::new(Observer::default())).unwrap();
+    let budget = history.budget();
+    let base = budget.used();
+    assert!(history.catalogued("g", &ready(), timing).is_none());
+    assert_eq!(budget.used(), base);
+    let now = Instant::now();
+    assert!(budget.synced(now, now));
+}
+
+#[test]
+fn history_sync_waits_for_the_sealed_prefix_and_a_fresh_status() {
+    let observer = Arc::new(Observer::default());
+    let history = History::new(8192, observer.clone()).unwrap();
+    let mut route = history.open("g", &ready(), timing()).unwrap();
+    let since = Instant::now();
+    let synced = || history.budget().synced(since, Instant::now());
+    let (ask, open, grant, _) = request(&mut route, 7, 0);
+    route.answer(ask, &response(open, grant, 3, &[]));
+    assert!(!synced());
+    let (ask, _, _, _) = request(&mut route, 7, 2);
+    route.answer(ask, &response(open, grant, 3, b"abc"));
+    assert_eq!(observer.received.lock().unwrap()[0].2, b"abc");
+    let (ask, _, _, _) = request(&mut route, 7, 3);
+    route.answer(ask, &response(open, grant, 0, &[]));
+    assert!(!synced());
+    let (ask, _, _, _) = request(&mut route, 7, 1);
+    route.answer(ask, &response(open, grant, 0, &[]));
+    assert!(synced());
+    let later = Instant::now() + Duration::from_secs(1);
+    assert!(!history.budget().synced(later, Instant::now()));
+}
+
+#[test]
 fn shared_cap_fences_draining_grants_until_proven_release() {
     let observer = Arc::new(Observer::default());
     let history = History::new(8192, observer.clone()).unwrap();

@@ -90,14 +90,14 @@ impl Budget {
         })
     }
 
-    pub fn synced(&self, since: Instant, deadline: Instant) {
+    pub fn synced(&self, since: Instant, deadline: Instant) -> bool {
         let mut routes = self.0.routes.lock().unwrap_or_else(|p| p.into_inner());
         while !routes
             .iter()
             .all(|(_, at)| at.is_some_and(|at| at >= since))
         {
             let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
-                return;
+                return false;
             };
             routes = self
                 .0
@@ -106,6 +106,7 @@ impl Budget {
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }
+        true
     }
 
     fn mark(&self, open: u64, at: Option<Instant>) {
@@ -206,11 +207,12 @@ impl History {
             .try_update(Relaxed, Relaxed, |n| n.checked_add(1))
             .ok()?;
         let available = account.limit - self.budget.used();
-        let chunk = MAX_CHUNK.min(available / 64);
         // One in-flight exchange. Include framing, old and grown connection buffers,
         // frame extraction and decode while the remote still owns the sealed bytes.
-        let transport = envelopes + size_of::<Route>() as u64 + 8 * (chunk + 96);
-        let grant = available.checked_sub(transport)? / 2;
+        let fixed = envelopes + size_of::<Route>() as u64 + 8 * 96;
+        let chunk = MAX_CHUNK.min(available.checked_sub(fixed)? / 64);
+        let transport = fixed + 8 * chunk;
+        let grant = (available - transport) / 2;
         if grant == 0 || chunk == 0 {
             return None;
         }

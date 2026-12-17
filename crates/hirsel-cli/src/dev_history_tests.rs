@@ -394,6 +394,37 @@ fn history_reader_refreshes_cannot_hold_a_state_past_its_age() {
 }
 
 #[test]
+fn desk_diff_last_pins_both_captured_states_on_the_first_frame() {
+    use super::control::{Server, State, desk_exchange};
+
+    let s = session(1 << 20);
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = State::new(None, serde_json::json!({}));
+    state.set_history(s.ledger.clone());
+    let _server = Server::start(dir.path(), state).unwrap();
+    let frame = encode(&DeskRequest::Get {
+        source: "t".into(),
+        keys: vec![b"k".to_vec()],
+    })
+    .unwrap();
+    let read = |pin, target| {
+        let (pin, reply) =
+            desk_exchange(dir.path().to_str().unwrap(), pin, target, &frame).unwrap();
+        (pin, decode::<DeskReply>(&reply).unwrap())
+    };
+    assert_eq!(read(0, DeskTarget::DiffLast), (0, refused("NoData")));
+    let row = |v| (v, 0, single(v, v * 1000, vec![(b"k", vec![v as u8])]));
+    s.deliver(&[row(1), row(2)]);
+    let (pin, head) = read(0, DeskTarget::DiffLast);
+    assert_ne!(pin, 0);
+    assert_eq!(head, got(&[Some(&[2])]));
+    s.deliver(&[row(3)]);
+    assert_eq!(read(pin, DeskTarget::DiffBase), (pin, got(&[Some(&[1])])));
+    assert_eq!(read(pin, DeskTarget::DiffLast), (pin, head));
+    assert_eq!(read(0, DeskTarget::DiffLast).1, got(&[Some(&[3])]));
+}
+
+#[test]
 fn history_gaps_fence_versions_and_times_between_neighbours() {
     let low = || (1, 0, single(2, 1_000, vec![(b"a", b"low".to_vec())]));
     let high = |serial| (serial, 0, single(6, 2_000, vec![(b"a", b"high".to_vec())]));

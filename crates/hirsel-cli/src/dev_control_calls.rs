@@ -307,7 +307,7 @@ fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
             return refused_reply(mode, Some(&record), None, old_outcome, why);
         }
         (true, Some(history)) => {
-            history.catch_up();
+            history.catch_up(Duration::from_secs(5));
             let leased = match mode {
                 ReplayMode::Exact => history.lease_call(&record, Instant::now()),
                 ReplayMode::Latest => history.lease_latest(Instant::now()),

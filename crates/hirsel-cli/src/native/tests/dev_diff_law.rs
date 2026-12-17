@@ -144,13 +144,47 @@ fn package_dev_store_diff_last_and_out_of_window_refusal() {
     );
     dev.stop();
 
+    // Capture, transport and retained images share the timeline. Observe the
+    // floor without pinning an image that would prevent its own eviction.
     let mut dev_small = fixture.dev(
         "diff-window",
-        &["--fresh", "--set", "host.dev.desk.timeline_bytes=2048"],
+        &["--fresh", "--set", "host.dev.desk.timeline_bytes=2097152"],
     );
     dev_small.wait_for(PUBLIC);
     let address2 = dev_public_address(&dev_small);
-    for k in 1u64..=12u64 {
+    let below_floor = |from: &str| {
+        let evicted = Command::new(&fixture.compiler)
+            .args([
+                "store",
+                "diff",
+                "dev:runner",
+                "--from",
+                from,
+                "--to",
+                "latest",
+                "dev_data",
+            ])
+            .current_dir(fixture.law.dir.path())
+            .env("XDG_RUNTIME_DIR", fixture.law.path("run"))
+            .output()
+            .unwrap();
+        assert_eq!(evicted.status.code(), Some(1), "{evicted:?}");
+        assert!(
+            evicted.stdout.is_empty(),
+            "out-of-window diff printed a partial diff: {}",
+            String::from_utf8_lossy(&evicted.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&evicted.stderr);
+        stderr
+            .trim_end()
+            .strip_prefix("hirsel store: refused: BelowFloor: oldest pinned version is ")
+            .and_then(|floor| floor.parse::<u64>().ok())
+            .unwrap_or_else(|| {
+                panic!("expected refusal naming oldest pinned version, got: {stderr}")
+            })
+    };
+    assert_eq!(below_floor("version:0"), 1);
+    for k in 1u64..=288 {
         let ks = k.to_string();
         let vs = (k * 10).to_string();
         dev_call_entry(
@@ -159,36 +193,10 @@ fn package_dev_store_diff_last_and_out_of_window_refusal() {
             "runner/dev_fixture_put_row",
             &["--k", &ks, "--v", &vs],
         );
+        if k % 12 == 0 && below_floor("version:0") > 1 {
+            break;
+        }
     }
-    let evicted = Command::new(&fixture.compiler)
-        .args([
-            "store",
-            "diff",
-            "dev:runner",
-            "--from",
-            "version:1",
-            "--to",
-            "latest",
-            "dev_data",
-        ])
-        .current_dir(fixture.law.dir.path())
-        .env("XDG_RUNTIME_DIR", fixture.law.path("run"))
-        .output()
-        .unwrap();
-    assert!(
-        !evicted.status.success(),
-        "out-of-window diff unexpectedly succeeded: {}",
-        String::from_utf8_lossy(&evicted.stdout)
-    );
-    assert!(
-        evicted.stdout.is_empty(),
-        "out-of-window diff printed a partial diff: {}",
-        String::from_utf8_lossy(&evicted.stdout)
-    );
-    let stderr = String::from_utf8_lossy(&evicted.stderr);
-    assert!(
-        stderr.contains("BelowFloor") && stderr.contains("oldest pinned version is "),
-        "expected refusal naming oldest pinned version, got: {stderr}"
-    );
+    assert!(below_floor("version:1") > 1);
     dev_small.stop();
 }

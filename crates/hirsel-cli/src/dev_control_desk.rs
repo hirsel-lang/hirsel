@@ -1,4 +1,5 @@
-use super::{DESK_HEADER_BYTES, IO_WAIT, State};
+use super::{CONTROL_POLL, DESK_HEADER_BYTES, IO_WAIT, State};
+use crate::eval::desk::{DeskReply, Refusal};
 use crate::launcher::session::{DeskBoundary, DeskTarget};
 use std::{
     io::{self, Write},
@@ -65,9 +66,14 @@ pub(super) fn serve(mut peer: UnixStream, state: &State, body: &[u8]) -> io::Res
     };
     if target != DeskTarget::Latest {
         let frame = &body[frame_offset..];
+        // A call can return while its snapshots are still in the Place outbox.
+        // Once pinned, both sides of the diff must stay on that same lease.
         let (answered, reply) = match state.history() {
+            Some(history) if pin == 0 && !history.catch_up(IO_WAIT - CONTROL_POLL) => {
+                (0, refused(Refusal::Busy))
+            }
             Some(history) => history.desk(pin, target, frame, std::time::Instant::now()),
-            None => (0, no_window()),
+            None => (0, refused(Refusal::Store("NoWindow".into()))),
         };
         peer.write_all(&[0u8])?;
         peer.write_all(&answered.to_be_bytes())?;
@@ -96,8 +102,6 @@ pub(super) fn serve(mut peer: UnixStream, state: &State, body: &[u8]) -> io::Res
     Ok(())
 }
 
-fn no_window() -> Vec<u8> {
-    use crate::eval::desk::{DeskReply, Refusal};
-    crate::eval::desk::encode(&DeskReply::Refused(Refusal::Store("NoWindow".into())))
-        .unwrap_or_default()
+fn refused(reason: Refusal) -> Vec<u8> {
+    crate::eval::desk::encode(&DeskReply::Refused(reason)).unwrap_or_default()
 }
