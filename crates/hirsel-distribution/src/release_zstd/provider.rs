@@ -1,4 +1,4 @@
-use std::alloc::{Layout, alloc, dealloc};
+use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::{self, NonNull};
 
 const CAPACITY: u8 = 28;
@@ -49,7 +49,7 @@ impl Ledger {
         let slot = self.blocks.iter_mut().find(|block| block.is_none())?;
         self.remaining = self.remaining.checked_sub(extent)?;
         // SAFETY: a nonzero checked layout, recorded until release or owner teardown.
-        let Some(base) = NonNull::new(unsafe { alloc(layout) }) else {
+        let Some(base) = NonNull::new(unsafe { alloc_zeroed(layout) }) else {
             self.remaining += extent;
             return None;
         };
@@ -58,6 +58,8 @@ impl Ledger {
     }
 }
 
+/// Every successful result is a fresh block whose `bytes` bytes are zero, even when it
+/// reuses a freed extent. The component relies on this guarantee.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn hirsel_release_zstd_alloc(
     owner: *mut Ledger,
@@ -99,6 +101,45 @@ unsafe extern "C" fn hirsel_release_zstd_free(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{self, Read};
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn provider_returns_zeroed_bytes_after_free() {
+        const BYTES: usize = 256;
+        const ALIGN: u64 = 8;
+
+        let (mut reader, writer) = io::pipe().unwrap();
+        let mut owner = Ledger::new(BYTES);
+        let mut base = ptr::null_mut();
+        // SAFETY: the owner and result slot are live, and each successful block spans BYTES.
+        unsafe {
+            assert_eq!(
+                hirsel_release_zstd_alloc(&mut owner, BYTES as u64, ALIGN, &mut base),
+                0
+            );
+            assert!(!base.is_null());
+            ptr::write_bytes(base, 0xA5, BYTES);
+            std::hint::black_box(base);
+            hirsel_release_zstd_free(&mut owner, base, BYTES as u64, ALIGN);
+            assert_eq!(
+                hirsel_release_zstd_alloc(&mut owner, BYTES as u64, ALIGN, &mut base),
+                0
+            );
+            assert!(!base.is_null());
+
+            // Let the kernel copy the bytes so a broken provider does not cause a Rust read
+            // of uninitialized memory.
+            assert_eq!(
+                libc::write(writer.as_raw_fd(), base.cast(), BYTES),
+                BYTES as isize
+            );
+        }
+        let mut bytes = [0; BYTES];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes.into_iter().find(|&byte| byte != 0), None);
+    }
+
     #[test]
     fn charge_padding_before_allocating_and_reject_a_one_byte_short_limit() {
         let mut owner = Ledger::new(15);
