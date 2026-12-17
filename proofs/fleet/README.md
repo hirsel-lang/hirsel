@@ -58,9 +58,10 @@ the election model and Veil proof with `python3 proofs/fleet/check_proofs.py`.
   controllers under crash. Safety rests on ETag fencing alone: delivering the old reply to
   the new process breaks no invariant. The law `fleet_control_election_laws.hirsel` drives
   the same election loop against the S3 simulator.
-- **`FleetMoveVeil.lean`**: Veil (Lean 4) all-`N`, unbounded-epoch inductive fencing proof over
-  uninterpreted `type node`. `#check_invariants` discharges seven safety properties and six
-  inductive invariants.
+- [`FleetMoveVeil.lean`](FleetMoveVeil.lean) proves fencing inductively for arbitrary
+  node sets and unbounded epochs in Veil (Lean 4). A successful Permit CAS sets
+  `writer` to the winning target. Continue preserves it. Settlement updates
+  `incumbent` only when the controller observes a winner.
 
 The Hirsel move models cap the open permit set at two. Veil checks fencing
 with an unbounded open permit set.
@@ -70,11 +71,16 @@ and compiles the extracted reducer. The world model mechanically links
 `step_with` to `reg_step` at its stated bounds. The link from `reg_step` to Veil
 still relies on review. The proposed `reg_step_refines` theorem would map each
 successful, enabled register step from a reachable state to a `next` step of
-`FleetMoveVeil.relationalTransitionSystem` under a state projection. After a
-Permit CAS wins and before settlement, `reg_actions` enables a Continue at the
-winning node while Veil's `spawnContinue` records it at the old incumbent.
-A projection that preserves the node of an in-flight Continue exposes this
-difference.
+`FleetMoveVeil.relationalTransitionSystem` under a state projection.
+
+Within Veil, `WriterIsAuthorizedTarget` ties the writer to the target of the
+last winning permit attempt, even when competitors share its predecessor.
+Every open permit is authorized, and `UnsettledWriter` proves that a writer
+different from the incumbent has an open winner satisfying the register's
+`settle_winner` conditions. This gives the two cases of `writer_node`.
+`CurrentContinueAtWriter` requires every in-flight Continue matching the
+current head pair to target that writer. A stale Continue can still name
+an earlier writer, but its CAS cannot win.
 
 ## Running
 

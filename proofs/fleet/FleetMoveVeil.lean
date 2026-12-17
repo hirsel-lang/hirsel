@@ -47,6 +47,7 @@ individual originClass : ClaimClass
 individual permitEpoch : epoch
 individual permitAttempt : attempt
 individual incumbent : node
+individual writer : node
 
 relation usedHolder : holder → Bool
 relation usedAttempt : attempt → Bool
@@ -73,6 +74,7 @@ after_init {
   originClass := ccAdopt
   permitEpoch := ep0
   permitAttempt := noAttempt
+  writer := incumbent
   usedHolder H := decide (H = h0)
   usedAttempt A := decide (A = noAttempt)
   epochWinner E H := decide (E = ep0 ∧ H = h0)
@@ -115,7 +117,7 @@ action spawnContinue (att : attempt) (h : holder) {
   require ¬ usedHolder h
   usedAttempt att := true
   usedHolder h := true
-  inflight att headEpoch headHolder ccContinue h incumbent := true
+  inflight att headEpoch headHolder ccContinue h writer := true
 }
 
 -- Concurrent head CAS succeeds when ClaimAuth.expect matches (headEpoch, headHolder).
@@ -133,6 +135,7 @@ action execCasWon (att : attempt) (expE : epoch) (expH : holder) (cls : ClaimCla
   if cls = ccPermit then
     permitEpoch := newEp
     permitAttempt := att
+    writer := target
   epochWinner newEp h := true
   consumedPred expE newEp := true
 }
@@ -194,6 +197,20 @@ safety [OriginLineagePreserved]
 safety [PredecessorConsumedAtMostOnce]
   ∀ e s1 s2, consumedPred e s1 ∧ consumedPred e s2 → s1 = s2
 
+-- OriginLineagePreserved supplies the authorization even after a Continue.
+safety [WriterIsAuthorizedTarget]
+  ∀ e h n, authorizedPermit permitAttempt e h n → n = writer
+
+-- The controller can lag the writer only while the winning permit awaits settlement.
+safety [UnsettledWriter]
+  writer ≠ incumbent →
+    ∃ e h, openPermit permitAttempt e h writer ∧
+      le e headEpoch ∧ e ≠ headEpoch ∧ le e permitEpoch ∧ e ≠ permitEpoch
+
+-- A stale Continue may still be in flight at an earlier writer.
+safety [CurrentContinueAtWriter]
+  ∀ a h n, inflight a headEpoch headHolder ccContinue h n → n = writer
+
 -- ---- Inductive Strengthening Invariants ----
 
 invariant [inv_head_is_winner]
@@ -218,6 +235,26 @@ invariant [inv_inflight_distinct_holders]
 
 invariant [inv_consumed_lt_head]
   ∀ e s, consumedPred e s → le e headEpoch ∧ e ≠ headEpoch ∧ succ e s
+
+invariant [inv_permit_attempt_used]
+  usedAttempt permitAttempt
+
+invariant [inv_authorized_used]
+  ∀ a e h n, authorizedPermit a e h n → usedAttempt a
+
+invariant [inv_authorized_target_unique]
+  ∀ a e h n e' h' n',
+    authorizedPermit a e h n ∧ authorizedPermit a e' h' n' → n = n'
+
+invariant [inv_open_authorized]
+  ∀ a e h n, openPermit a e h n → authorizedPermit a e h n ∧ epochWinner e h
+
+invariant [inv_inflight_expect_installed]
+  ∀ a e h c h2 n, inflight a e h c h2 n → epochWinner e h
+
+invariant [inv_current_permit_open]
+  ∀ a h n, inflight a headEpoch headHolder ccPermit h n →
+    openPermit a headEpoch headHolder n
 
 #gen_spec
 
