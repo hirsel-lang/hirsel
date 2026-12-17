@@ -263,7 +263,7 @@ fn held_decision_reopens_the_pinned_recipe_under_current_limits() {
         ],
     );
     let packages = host.root.join("packages");
-    crate::operator_cli::test_root::pin_library(&release, "hub", &packages);
+    hirsel_core_driver::test_fixtures::pin_library(&release, "hub", &packages);
     let inputs = Inputs {
         manifest: release,
         member: Some("hub".into()),
@@ -653,7 +653,7 @@ fn live_release_refuses_unresolved_and_stale_inputs_before_effects() {
 
 #[test]
 fn explicit_package_store_binds_review_and_staging_without_default_fallback() {
-    use crate::operator_cli::{app_fixture, asset_staging_law::isolated_store, submit, test_root};
+    use crate::operator_cli::{app_fixture, asset_staging_law::isolated_store, submit};
     use hirsel_pkg::package_store::PackageStore;
     use std::{fs, path::Path};
 
@@ -665,7 +665,7 @@ fn explicit_package_store_binds_review_and_staging_without_default_fallback() {
     let release = host.stack(&[("web".into(), recipe.clone())]);
     let first = host.root.join("first");
     let second = host.root.join("second");
-    let root = test_root::pin_library(&release.dir, "web", &first);
+    let root = hirsel_core_driver::test_fixtures::pin_library(&release.dir, "web", &first);
     let lock = release.dir.join("hirsel.lock");
     let frozen = fs::read(&lock).unwrap();
     let entry = Path::new(&hirsel_driver_fixtures::package_entry(

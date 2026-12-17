@@ -65,6 +65,18 @@ pub struct Diagnostic {
     pub sites: Vec<Span>,
 }
 
+impl Diagnostic {
+    pub fn store(message: impl Into<String>) -> Self {
+        Self {
+            category: "APP-STORE".into(),
+            message: message.into(),
+            key: String::new(),
+            slot: String::new(),
+            sites: Vec::new(),
+        }
+    }
+}
+
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for s in &self.sites {
@@ -313,7 +325,9 @@ pub mod distribution;
 mod inventory;
 pub use inventory::{class_grants, grant_text};
 mod plan;
-pub use discovery::{Capture, Discovery, discover, discover_with_sources};
+pub use discovery::{
+    Capture, Discovery, discover, discover_with_package_store, discover_with_sources,
+};
 mod eval;
 mod sink;
 pub use eval::Evaluator;

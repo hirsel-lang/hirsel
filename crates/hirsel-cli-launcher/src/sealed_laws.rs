@@ -781,7 +781,7 @@ fn secret_status_manifest_reconciliation() {
     assert!(!missing_settings.status.success());
 
     let packages = root.join("packages");
-    crate::operator_cli::test_root::pin_library(&stack_dir, "web", &packages);
+    hirsel_core_driver::test_fixtures::pin_library(&stack_dir, "web", &packages);
     let path = packages.to_str().unwrap();
     let status = |args: &[&str]| {
         let out = Command::new(&binary)

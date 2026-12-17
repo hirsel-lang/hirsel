@@ -65,6 +65,33 @@ fn lower(root: &Path, settings: &[&str]) -> Result<Declaration, String> {
     Declaration::from_plan(&plan, &capture, &settings).map_err(|e| e.to_string())
 }
 
+#[test]
+fn release_checks_the_selected_store_before_standalone_fallback() {
+    use hirsel_test_platform::process;
+    if std::env::var("HIRSEL_CACHE_DIR").as_deref() != Ok("relative-cache") {
+        let mut child = process::command();
+        child.env("HIRSEL_CACHE_DIR", "relative-cache");
+        process::run_exactly(child, std::thread::current().name().unwrap());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let open = |packages| {
+        open_release(hirsel_compiler_id::IDENTITY, root, root, true, packages)
+            .err()
+            .expect("invalid store or standalone --package-store")
+    };
+    assert_eq!(
+        open(None).to_string(),
+        "APP-STORE: HIRSEL_CACHE_DIR must be absolute"
+    );
+    assert_eq!(
+        open(Some(root)).to_string(),
+        "APP-STORE: --package-store requires an app.hirsel composition"
+    );
+}
+
 /// Two checkouts of one release at different paths lower to the same desired bytes, so a host
 /// path never reaches what an approval reviewed; a declared limit does.
 #[test]

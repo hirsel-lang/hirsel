@@ -289,7 +289,7 @@ fn front_add_cloudflare_idempotent_a_aaaa_upsert_and_refusals() {
 "#,
     );
     let packages = temp.path().join("packages");
-    hirsel_cli_launcher::operator_cli::test_root::pin_library(&manifest, "web", &packages);
+    hirsel_core_driver::test_fixtures::pin_library(&manifest, "web", &packages);
     let (res, _, _) = run_front(
         &[
             "front",

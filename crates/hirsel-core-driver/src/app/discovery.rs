@@ -77,6 +77,17 @@ pub fn discover(invocation: &Path, position: &Path) -> Result<Discovery, Diagnos
     discover_in(invocation, position, None)
 }
 
+/// Open the selected or default package store before inspecting the deploy target.
+pub fn discover_with_package_store(
+    invocation: &Path,
+    position: &Path,
+    package_store: Option<&Path>,
+) -> Result<Discovery, Diagnostic> {
+    let sources =
+        PackageSources::new(package_store.map(Path::to_owned)).map_err(Diagnostic::store)?;
+    discover_with_sources(invocation, position, sources)
+}
+
 /// Like [`discover`], but resolves workspace package dependencies against the caller's
 /// [`PackageSources`] (honoring `--package-store`, transport mode, and registry bindings).
 pub fn discover_with_sources(

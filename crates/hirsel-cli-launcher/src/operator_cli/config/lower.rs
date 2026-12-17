@@ -11,7 +11,6 @@ use hirsel_core_driver::app::{
     self, Capture, CheckedPlan, Command, Diagnostic, Discovery, Evaluator, Fact, Kind, Protocol,
     Selection,
 };
-use hirsel_pkg_registry::package_sources::PackageSources;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -24,15 +23,8 @@ pub fn open_release(
     offline: bool,
     package_store: Option<&Path>,
 ) -> Result<Option<(Evaluator, CheckedPlan)>, Diagnostic> {
-    let store_error = |message: &str| Diagnostic {
-        category: "APP-STORE".into(),
-        message: message.into(),
-        key: String::new(),
-        slot: String::new(),
-        sites: Vec::new(),
-    };
     let standalone = || match package_store {
-        Some(_) => Err(store_error(
+        Some(_) => Err(Diagnostic::store(
             "--package-store requires an app.hirsel composition",
         )),
         None => Ok(None),
@@ -45,13 +37,13 @@ pub fn open_release(
     } else {
         return standalone();
     };
-    let sources = PackageSources::new(package_store.map(Path::to_owned)).map_err(store_error)?;
     let Discovery::Composition(capture) =
-        app::discover_with_sources(invocation, position, sources)?
+        app::discover_with_package_store(invocation, position, package_store)?
     else {
         return standalone();
     };
-    let mut evaluator = Evaluator::new(compiler, store).map_err(|e| store_error(&e.to_string()))?;
+    let mut evaluator =
+        Evaluator::new(compiler, store).map_err(|e| Diagnostic::store(e.to_string()))?;
     let selection = Selection {
         command: Command::Deploy,
         offline,
