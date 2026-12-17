@@ -1442,7 +1442,10 @@ fn copy_lits_at(mut dst: Bytes, mut pos: u64, src: Bytes, lo: u64, hi: u64) noal
     pos += n
 }
 
-// Fast single-slot hash match finder for level 1 (clog == 0, lazy == 0, slen == 5).
+fn fast_hash(prefix: u64, shift: u32) -> u64 noalloc {
+    int.wrapping_shr(int.wrapping_mul(prefix, 227718039650203u64 << 16), shift)
+}
+
 fn scan_block_fast(
     src: Bytes,
     block_start: u64,
@@ -1475,25 +1478,19 @@ fn scan_block_fast(
     while at < limit {
         let cur = int.wrapping_add(min_cand, at)
         let prefix: u64 = list.word_le(src, at)
-        let h = int.wrapping_shr(int.wrapping_mul(prefix & 0xffffffffff, 889523592379u64), h_shift)
-            & h_mask
+        let h = fast_hash(prefix, h_shift) & h_mask
         let cand: u64 = int.widen(heads[h])
         heads[h] = int.truncate(cur)
-        let lit_len = int.wrapping_sub(at, anchor)
         let mut m_len: u64 = 0
         let mut m_dist: u64 = 0
-        // Try the repeat offset before the hash candidate (r0 <= win invariant holds).
-        if lit_len > 0 && r0 <= at + ring {
-            let r_idx = history_at(at, r0, ring)
-            let rw: u64 = list.word_le(src, r_idx)
-            let rdiff = rw ^ prefix
-            if (rdiff & 0xffffffff) == 0 {
+        if r0 <= at + 1 + ring {
+            let r_idx = history_at(at + 1, r0, ring)
+            let rw: u32 = list.word_le(src, r_idx)
+            let next: u32 = int.truncate(prefix >> 8)
+            if rw == next {
+                at += 1
                 m_dist = r0
-                m_len = if rdiff != 0 {
-                    int.widen(int.trailing_zeros(rdiff)) >> 3
-                } else {
-                    8 + shared(src, r_idx + 8, at + 8, end - (at + 8))
-                }
+                m_len = 4 + shared(src, r_idx + 4, at + 4, end - (at + 4))
             }
         }
         if m_len == 0 {
@@ -1514,11 +1511,32 @@ fn scan_block_fast(
             }
         }
         if m_len == 0 {
-            // libzstd-style skip acceleration: misses step further apart the
-            // longer the run of literals since the last match.
-            at += 1 + (lit_len >> 6)
+            let gap = at - anchor
+            if seq_count == 0 {
+                at += 1 + (gap >> 6)
+                continue
+            }
+            // The six-byte hashes at +1 and +2 fit in the word already loaded.
+            let skip = gap >> 7
+            if skip > 0 {
+                heads[fast_hash(prefix >> 8, h_shift) & h_mask] = int.truncate(cur + 1)
+                if skip > 1 {
+                    heads[fast_hash(prefix >> 16, h_shift) & h_mask] = int.truncate(cur + 2)
+                }
+            }
+            at += 1 + skip
             continue
         }
+        heads[fast_hash(prefix >> 8, h_shift) & h_mask] = int.truncate(cur + 1)
+        heads[fast_hash(prefix >> 16, h_shift) & h_mask] = int.truncate(cur + 2)
+        let match_end = at + m_len
+        while at > anchor
+            && at + ring > m_dist
+            && src[at - 1] == src[history_at(at - 1, m_dist, ring)] {
+            at -= 1
+        }
+        let lit_len = at - anchor
+        m_len = match_end - at
         if lit_len > 0 {
             copy_lits_at(mut block_lits, mut lits_len, src, anchor, at)
         }
@@ -1562,17 +1580,12 @@ fn scan_block_fast(
         }
         seqs[seq_count] = lit_len | (m_len << 18) | (off_val << 36)
         seq_count += 1
-        // Insert one interior position to keep hash table populated on long matches.
-        if at + 2 < limit {
-            let p_in: u64 = list.word_le(src, at + 2)
-            let h_in = int.wrapping_shr(
-                int.wrapping_mul(p_in & 0xffffffffff, 889523592379u64),
-                h_shift,
-            )
-                & h_mask
-            heads[h_in] = int.truncate(int.wrapping_add(cur, 2))
+        if match_end < limit {
+            let pos = match_end - 1
+            let word: u64 = list.word_le(src, pos)
+            heads[fast_hash(word, h_shift) & h_mask] = int.truncate(int.wrapping_add(min_cand, pos))
         }
-        at += m_len
+        at = match_end
         anchor = at
     }
     if seq_count > 0 && anchor < end {
