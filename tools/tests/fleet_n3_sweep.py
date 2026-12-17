@@ -32,6 +32,7 @@ REQUIRED_WITNESSES = (
     "crash before permit commit",
     "restart released committed permit",
     "undecided crash restart refused another primary",
+    "recovery crash before persist kept primary",
 )
 
 

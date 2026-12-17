@@ -35,7 +35,9 @@ the election model and Veil proof with `python3 proofs/fleet/check_proofs.py`.
   (wired into `//:core-fleet-n3-prefix-sweep` and nightly VOPR). Every restart checks
   exact durable `PlaceRow.kernel` and encoded `control_bytes` restoration, checks
   two-provider prefix replay across varied tail seeds, and follows every projected trace
-  through V1 covering all 14/14 witness labels. Deliberate V1 state-loss controls
+  through V1 covering all 14/14 witness labels. Point 0 crashes before a recovery permit
+  persists: the restarted controller keeps only the committed primary (same attempt and
+  outbox sequence, no recovery claim to replay), and the sweep requires that witness too. Deliberate V1 state-loss controls
   (forgetting an open permit across restart after `ClaimUndecided`) are rejected by both
   the durable restoration oracle (`restart:forgotten-open-permit`) and `std.model.follow`
   (`model_follow:action_disabled`) and grouped cleanly by `core/tools/vopr_failure_groups.py`.
