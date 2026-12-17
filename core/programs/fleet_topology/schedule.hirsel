@@ -28,6 +28,8 @@ pub type Packet: key + codec + send {
 
 pub type Report: codec + send {
     packets: List[Packet],
+    control_ns: List[u64],
+    shared_writer_gap_ns: u64,
     samples: List[Sample],
     turns: u64,
     exercised_links: u64,
@@ -199,7 +201,33 @@ fn tcp(take input: (Tasks, Net, Clock, Served[NetOp], std.sim.world.Plan)) waits
     let _ = std.sim.net.serve(tasks, n, network, mut decisions, clock, take port)
 }
 
-fn stalled(tasks: Tasks, s: std.sim.world.Script, base: Clock, a: Ip, b: Ip) waits {
+// Service on the independent reverse direction continues while the forward
+// writer is stuck. The blocked actor makes its own first observation only
+// after the timeout, providing a measured shared-writer negative control.
+fn control(take job: (Clock, u64, ReadHalf, WriteHalf)) -> List[u64] waits {
+    let (base, start, take rx, take tx) = take job
+    let mut r = take rx
+    let mut w = take tx
+    let mut times: List[u64] = list.new()
+    for i in 1u64 .. 5 {
+        let at = start + i * 1000000000
+        host.sleep_until(base, at)
+        let deadline = At(base, at + 1000000000)
+        assert(result.unwrap(host.send_pair(mut w, b"c", b"", deadline)) == 1)
+        let mut data: Bytes = list.with_capacity(1)
+        assert(result.unwrap(host.recv_bounded(mut r, mut data, 1, deadline)) == 1 && data == b"c")
+        list.push(mut times, host.mono_ns(base) - start)
+    }
+    take times
+}
+
+fn stalled(
+    tasks: Tasks,
+    s: std.sim.world.Script,
+    base: Clock,
+    a: Ip,
+    b: Ip,
+) -> (List[u64], u64) waits {
     let (n, port) = provide.net(bytes 65536)
     let server = task.spawn(
         tasks,
@@ -217,20 +245,23 @@ fn stalled(tasks: Tasks, s: std.sim.world.Script, base: Clock, a: Ip, b: Ip) wai
     let mut w = take tx
     let mut r = take reader
     result.unwrap(std.sim.net.cut(n, a, b, Stall))
-    let until = host.mono_ns(base) + 5000
+    let start = host.mono_ns(base)
+    let beats = task.spawn(tasks, bytes 262144, (base, start, take rx, take writer), control)
+    let until = start + 5000000000
     let Error(TimedOut) = host.send_pair(mut w, b"a", b"", At(base, until)) else {
         fail("missed stall")
     }
+    let gap = host.mono_ns(base) - start
     result.unwrap(std.sim.net.restore(n, a, b))
     assert(result.unwrap(host.send_pair(mut w, b"b", b"", Never)) == 1)
     let mut data: Bytes = list.with_capacity(1)
     assert(result.unwrap(host.recv_bounded(mut r, mut data, 1, Never)) == 1 && data == b"b")
-    let _ = take rx
-    let _ = take writer
+    let times = result.unwrap(task.join(take beats))
     let _ = take w
     let _ = take r
     let _ = take listener
     result.unwrap(task.join(take server))
+    (take times, gap)
 }
 
 fn crash(tasks: Tasks, s: std.sim.world.Script, mut observer: carrier.Observer) -> u64 waits {
@@ -313,13 +344,16 @@ pub fn run(tasks: Tasks, s: std.sim.world.Script, seed: u64) -> Report waits {
         }
         list.push(mut samples, sample)
     }
-    stalled(tasks, s, base, a, b)
+    let (take times, gap) = stalled(tasks, s, base, a, b)
+    assert(oracle.serviced(times, gap) && !oracle.serviced([], gap))
     let timer_fired_at = result.unwrap(task.join(take pending))
     let turns = result.unwrap(task.join(take driver))
     result.unwrap(task.join(take server))
     let disk_dropped = crash(tasks, s, mut power)
     Report(
         packets: take log,
+        control_ns: take times,
+        shared_writer_gap_ns: gap,
         samples: take samples,
         turns,
         exercised_links,
