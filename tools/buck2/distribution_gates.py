@@ -279,6 +279,9 @@ def distribution_gates(out, call, Raw, reads, slots):
     shell_files = {name: kit_files[name] for name in (
         "HIRSEL_KIT_KERNEL", "HIRSEL_KIT_PROVIDER", "HIRSEL_KIT_SUPERVISOR", "HIRSEL_KIT_LOADER",
         "HIRSEL_KIT_PROVIDER_X86_64", "HIRSEL_TARGET_SHELL_X86_64")}
+    out.append("\n" + call("hirsel_script_test", name="direct-dev-kit",
+                            script="tools/tests/direct_dev_kit.py", data=[], needs_llvm=False,
+                            files_env=dict(shell_files, HIRSEL_DIRECT_KIT="//:hirsel-cli-launcher-example-direct-kit")))
     shell_files.update(HIRSEL_PREPARED_INSTALL="//:hirsel-repro",
                        HIRSEL_SHELL_HARNESS="//:hirsel-cli-launcher-unittest-harness")
     out.append("\n" + call("hirsel_script_test", name="direct-source-shell",

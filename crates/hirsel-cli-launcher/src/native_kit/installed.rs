@@ -12,6 +12,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Read},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -116,9 +117,28 @@ fn stage(dir: &Path, side: Side, pin: &KitPin, source: KitSource<'_>) -> io::Res
     })
 }
 
-/// Stage into a private prefix. Publish the registration only after the
-/// staged bytes have passed the installed reader against the original edge.
-pub fn write(
+/// Publish a new, self-contained native prefix. Neither its files nor its
+/// registration may become visible until both reopen against the original edge.
+pub fn compose(
+    root: &Path,
+    request: KitRequest<'_>,
+    producer: KitSource<'_>,
+    target: Option<KitSource<'_>>,
+) -> io::Result<()> {
+    let parent = root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    Registration::default().write(stage.path())?;
+    write(stage.path(), request, producer, target)?;
+    read(stage.path(), request)?;
+    hirsel_durable_publish::durable_publish_new(stage.path(), root)
+}
+
+fn write(
     root: &Path,
     request: KitRequest<'_>,
     producer: KitSource<'_>,
