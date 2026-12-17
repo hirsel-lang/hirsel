@@ -1,0 +1,450 @@
+fn child_count(
+    mut tx: store.Tx,
+    rows: Law14Rows,
+    caller: runner.Caller,
+    take item: u64,
+) -> Result[u64, ()] {
+    if caller.issuer != 2u8 || list.len(caller.subject) != 32 {
+        return Error(())
+    }
+    let count = option.unwrap_or(store.fetch(tx, rows, item) ?=> |_| (), 0u64) + 1
+    store.put(mut tx, rows, item, count) ?=> |_| ()
+    Ok(count)
+}
+
+fn child_check(
+    context: runner.PermissionContext,
+    offer: runner.PermissionOffer,
+    args: Bytes,
+) -> bool {
+    offer.member == "child"
+        && offer.key == "count"
+        && offer.interface == "items"
+        && context.activation != 0
+        && list.len(context.grant) == 16
+        && list.len(args) == 8
+}
+
+fn child_register(mut reg: runner.Registry[(), Law14Rows]) -> Result[(), runner.RegisterError] {
+    runner.on_permission(mut reg, child_check)?
+    runner.transact_recovered(mut reg, child_count, 65536, runner.DEFAULT_STEPS)
+}
+
+fn child_description() -> runner.Describe {
+    let image = runner.ReleaseImage(digest: image_two(), revision: image(), target: "t")
+    result
+        .unwrap(runner
+        .decode_description(result
+        .unwrap(runner.describe_release(take image, 262144, child_register, law14_schema))))
+}
+
+fn child_opening(create: bool) -> store.Opening {
+    let mut sizes = store.default_settings()
+    sizes.create = Some(create)
+    sizes.group_bytes = Some(65536)
+    sizes.pack_bytes = Some(65536)
+    sizes.resident_limit = Some(25165824)
+    store.writer_opening(Directory, 67108864, sizes)
+}
+
+type PermissionLaunch: send {
+    dir: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    tel: Telemetry,
+    generation: u64,
+    stream: Socket,
+    queued: Sender[()],
+    release: Receiver[()],
+}
+
+fn child_run(take launch: PermissionLaunch) -> Result[(), runner.StartError] waits {
+    let PermissionLaunch(
+        dir,
+        tasks,
+        clock,
+        random,
+        tel,
+        generation,
+        stream: take stream,
+        queued: take queued,
+        release: take release,
+    ) = take launch
+    let db = store.open(tasks, dir, clock, random, child_opening(true))
+        ?=> |take e| Open(Store(take e))
+    runner.fixture_child(
+        take db,
+        child_register,
+        law14_schema,
+        child_description(),
+        generation,
+        take stream,
+        dir,
+        tasks,
+        clock,
+        runner.head_telemetry(tel, random, 0),
+        take queued,
+        take release,
+    )
+}
+
+type PermissionChild {
+    target: launcher.Child,
+    input: ReadHalf,
+    output: WriteHalf,
+    queued: Receiver[()],
+    release: Sender[()],
+    running: Task[Result[(), runner.StartError]],
+    until: Until,
+}
+
+fn child_send(mut child: PermissionChild, command: runner.HostCommand) waits {
+    assert(launcher.send_frame(mut child.output, plan_bytes(command), child.until))
+}
+
+fn child_start(
+    mut r: Rig,
+    name: String,
+    dir: Dir,
+    n: Net,
+    tasks: Tasks,
+    c: Clock,
+    rnd: Random,
+    tel: Telemetry,
+) -> PermissionChild waits {
+    let target = last(r, name)
+    let Serving(generation) = target.role else {
+        fail("missing serving child")
+    }
+    let (take stream, take peer) = law14_stream(n)
+    let (queued, held): (Sender[()], Receiver[()]) = channel.new(1)
+    let (go, release): (Sender[()], Receiver[()]) = channel.new(1)
+    let launch = PermissionLaunch(
+        dir,
+        tasks,
+        clock: c,
+        random: rnd,
+        tel,
+        generation,
+        stream: take stream,
+        queued: take queued,
+        release: take release,
+    )
+    let running = task.spawn(tasks, bytes 41943040u64, take launch, child_run)
+    let (take incoming, take output) = net.split(take peer)
+    let mut input = take incoming
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 10000))
+    let Some(opened) = launcher.read_frame(mut input, until) else {
+        drop(take output)
+        match task.join(take running) {
+            Ok(Error(why)) => fail(runner.start_text(why)),
+            _ => fail("missing child Store proof"),
+        }
+    }
+    let codec: std.codec.Codec[runner.HostReply] = std.codec.of()
+    let PlaceOpened(take ready) = result.unwrap(std.codec.decode(codec, opened)) else {
+        fail("expected Store proof")
+    }
+    let mut child = PermissionChild(
+        target: take target,
+        input: take input,
+        output: take output,
+        queued: take held,
+        release: take go,
+        running: take running,
+        until,
+    )
+    let start = list.len(r.asked)
+    let opened = launcher.place_reply(mut r.f, clone(child.target), PlaceOpened(take ready))
+    if let Placed(_, PlaceRefused(why)) = view opened {
+        fail("launcher refused the child Store proof: \(why)")
+    }
+    let commands = apply_from_launcher(mut r, Got(take opened))
+    pump(mut r, take commands)
+    for i in start .. list.len(r.asked) {
+        if let Command(to, cmd) = view r.asked[i] {
+            if let HostStoreAccepted = cmd {
+                assert(launcher.same_child(to, child.target))
+                child_send(mut child, cmd)
+                return take child
+            }
+        }
+    }
+    if let Some(take why) = failing_cause(r, name) {
+        fail(take why)
+    }
+    fail("Catalog did not accept the child Store")
+}
+
+fn child_stop(take child: PermissionChild) waits {
+    let PermissionChild(
+        running: take running,
+        output: take output,
+        input: take input,
+        ..,
+    ) = take child
+    drop(take output)
+    drop(take input)
+    if let Error(why) = result.unwrap(task.join(take running)) {
+        fail(runner.start_text(why))
+    }
+}
+
+type PermissionCall {
+    conn: u64,
+    ticket: runner.HubTicket,
+    stream: store.StreamKey,
+    intent: Bytes,
+}
+
+fn child_queue(
+    mut r: Rig,
+    mut child: PermissionChild,
+    grant: operator.AppGrant,
+    selection: operator.AppSelection,
+    item: u64,
+) -> PermissionCall waits {
+    let args = plan_bytes(item)
+    let request = consent_issued(mut r, grant, request_id(item), selection, args)
+    r.conns += 1
+    let conn = r.conns
+    let begin = list.len(r.asked)
+    send(mut r, conn, AppDispatchAsk(clone(grant), clone(selection), clone(request), clone(args)))
+    for i in begin .. list.len(r.asked) {
+        let Command(to, cmd) = view r.asked[i] else {
+            continue
+        }
+        let HostFrontDelivery(_, ticket, _, raw) = cmd else {
+            continue
+        }
+        assert(launcher.same_child(to, child.target))
+        let delivery: runner.FrontDelivery = result.unwrap(std.codec.decode(std.codec.of(), raw))
+        let InvokePermission(context, offer, sent) = view delivery.request else {
+            fail("untyped dispatch")
+        }
+        let intent = digest_of(plan_bytes((clone(grant), clone(selection), 1u64, clone(args))))
+        assert(context.request == request && context.intent == intent && sent == args)
+        assert(
+            context.grant == grant.grant
+                && context.session == grant.session
+                && context.caller == grant.caller
+                && context.issuer == grant.issuer,
+        )
+        assert(
+            context.birth == to.group.incarnation
+                && context.generation == selection.scope.generation
+                && context.activation == selection.scope.activation
+                && offer.key == selection.key,
+        )
+        child_send(mut child, cmd)
+        result.unwrap(channel.receive_until(child.queued, child.until))
+        let stream = store.StreamKey(
+            caller: clone(delivery.caller),
+            id: result.unwrap(std.codec.decode(std.codec.of(), request)),
+        )
+        return PermissionCall(conn, ticket, stream: take stream, intent: take intent)
+    }
+    fail("no delivery to the selected child")
+}
+
+fn child_complete(
+    mut r: Rig,
+    mut child: PermissionChild,
+    call: PermissionCall,
+    revoked: bool,
+) -> Bytes waits {
+    result.unwrap(channel.send(child.release, ()))
+    let frame = option.unwrap(launcher.read_frame(mut child.input, child.until))
+    let codec: std.codec.Codec[runner.HostReply] = std.codec.of()
+    let PlaceCallAnswer(ticket, take raw) = result.unwrap(std.codec.decode(codec, frame)) else {
+        fail("missing child reply")
+    }
+    assert(ticket == call.ticket)
+    feed(mut r, [Placed(clone(child.target), PlaceCallAnswer(ticket, clone(raw)))])
+    let answers = got_on(r, call.conn)
+    assert(list.len(answers) == 1)
+    if revoked {
+        assert(raw == b"\x04" && errored(r, call.conn, BusyClass))
+        return take raw
+    }
+    let AppResultAnswer(reply) = view answers[0] else {
+        fail("sibling lost its result")
+    }
+    assert(reply == raw && reply[0] == 0u8)
+    let result_codec: std.codec.Codec[runner.FrontResult] = std.codec.of()
+    let Answer(
+        Batch(_, Holder, _, _, done, local, _, _, _),
+    ) = result.unwrap(std.codec.decode_at(result_codec, reply, 1)) else {
+        fail("expected recovered reply")
+    }
+    assert(list.len(done) == 1 && list.len(local) == 0)
+    let row = view done[0]
+    assert(row.stream == call.stream.id && row.p == 0)
+    let Returned(body) = view row.outcome else {
+        fail("sibling transaction refused")
+    }
+    let value: Result[u64, ()] = result.unwrap(std.codec.decode(std.codec.of(), body))
+    assert(result.unwrap(value) == 1)
+    clone(body)
+}
+
+fn child_approve(mut r: Rig, selection: operator.AppSelection) -> operator.AppGrant waits {
+    let grant = consent_session(mut r)
+    r.conns += 1
+    let conn = r.conns
+    consent_choose(mut r, conn, grant, [clone(selection)])
+    assert(consent_revised(r, conn) == Some(1u64))
+    take grant
+}
+
+fn child_end(
+    mut r: Rig,
+    mut child: PermissionChild,
+    grant: operator.AppGrant,
+    first: PermissionCall,
+    second: PermissionCall,
+) waits {
+    let start = list.len(r.asked)
+    r.conns += 1
+    let conn = r.conns
+    send(mut r, conn, AppEndAsk(clone(grant)))
+    let answers = got_on(r, conn)
+    let AppAcceptedAnswer = view answers[0] else {
+        fail("grant withdrawal refused")
+    }
+    let mut cancelled: List[runner.HubTicket] = list.new()
+    for i in start .. list.len(r.asked) {
+        if let Command(to, cmd) = view r.asked[i] {
+            if let HostCallCancel(ticket) = cmd {
+                assert(launcher.same_child(to, child.target))
+                child_send(mut child, cmd)
+                list.push(mut cancelled, ticket)
+            }
+        }
+    }
+    assert(
+        list.len(cancelled) == 2
+            && list.contains(cancelled, first.ticket)
+            && list.contains(cancelled, second.ticket)
+            && first.ticket != second.ticket,
+    )
+}
+
+fn child_receipt(
+    db: store.Db,
+    call: PermissionCall,
+    committed: bool,
+) -> Result[(), store.Error] waits {
+    match store.stream_latest(db, call.stream)? {
+        Some((0, digest)) => assert(committed && store.request_digest_bytes(digest) == call.intent),
+        None => assert(!committed),
+        _ => fail("unexpected child stream position"),
+    }
+    Ok(())
+}
+
+@test
+fn child_whole_grant_withdrawal(
+    d: Dir,
+    n: Net,
+    tasks: Tasks,
+    c: Clock,
+    rnd: Random,
+    tel: Telemetry,
+) -> Result[(), store.Error] waits {
+    let mut r = rig(c, rnd, 8)
+    let desc = child_description()
+    let item = view desc.exported[0]
+    let offer = runner.PermissionOffer(
+        key: "count",
+        member: "child",
+        interface: "items",
+        identity: clone(item.described.identity),
+        kind: Transact,
+        recovery: Some(Recovered),
+        args_fp: item.args_fp,
+        result_fp: item.result_fp,
+        args_max: 8,
+        reply_max: item.described.reply_max,
+        review: "Count an item",
+    )
+    let (name, head) = published_child_birth(mut r, desc, offer)
+    op_wake(mut r, name)
+    let mut label = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(d, mut label))
+    let mut child = child_start(mut r, name, dir, n, tasks, c, rnd, tel)
+    r.now = Now(wall_ms: host.wall_ms(c), mono_ns: host.mono_ns(c))
+    r.h.calls.origin = runner.lifecycle_origin(c)
+    let (published, live, verified) = result.unwrap(install_published_child(r.h, head, "child"))
+    assert(
+        published.child.name == name
+            && published.child.incarnation == child.target.group.incarnation,
+    )
+    assert(live.activation == 1 && live.generation == serving_ready(r.h, name))
+    assert(
+        verified.member.executable == desc.digest && verified.offers[0].identity == offer.identity,
+    )
+    let Some(page) = consent_observe(mut r, "child") else {
+        fail("active published child missing from the permission catalog")
+    }
+    assert(
+        page.scope.revision == head
+            && page.scope.activation == live.activation
+            && Some(page.scope.generation) == live.generation
+            && page.scope.digest == verified.digest,
+    )
+    let selection = consent_selection(page, 0)
+    assert(launcher.same_child(
+        child.target,
+        child_of(name, selection.scope.birth, selection.scope.generation),
+    ))
+    let victim = child_approve(mut r, selection)
+    let sibling = child_approve(mut r, selection)
+    let before = child_queue(mut r, mut child, sibling, selection, 1)
+    let receipt = child_complete(mut r, mut child, before, false)
+    let first = child_queue(mut r, mut child, victim, selection, 2)
+    let pending = child_queue(mut r, mut child, sibling, selection, 3)
+    let second = child_queue(mut r, mut child, victim, selection, 4)
+    child_end(mut r, mut child, victim, first, second)
+    // The next preparation on the same socket fences both cancellation notices.
+    let after = child_queue(mut r, mut child, sibling, selection, 5)
+    let _ = child_complete(mut r, mut child, first, true)
+    let _ = child_complete(mut r, mut child, pending, false)
+    let _ = child_complete(mut r, mut child, second, true)
+    let _ = child_complete(mut r, mut child, after, false)
+    consent_attempt(mut r, victim, selection, false)
+    let mut r = stack_law_restart(take r)
+    r.h.calls.origin = runner.lifecycle_origin(c)
+    let current = option.unwrap(consent_observe(mut r, "child"))
+    assert(plan_bytes(current.scope) == plan_bytes(selection.scope))
+    let replay = child_queue(mut r, mut child, sibling, selection, 1)
+    assert(replay.stream.id == before.stream.id && replay.intent == before.intent)
+    assert(child_complete(mut r, mut child, replay, false) == receipt)
+    consent_attempt(mut r, victim, selection, false)
+    child_stop(take child)
+    unplug(mut r)
+    let mut db = store.open(tasks, dir, c, rnd, child_opening(false))?
+    let mut declaration = store.declare(db, Open)?
+    let rows = law14_schema(mut declaration)?
+    let _ = store.seal(mut db, take declaration)?
+    let reader = store.reader(db)?
+    let snap = store.snapshot(db)
+    assert(store.version(snap) == live.activation + 3)
+    for i in 1 .. 6u64 {
+        assert(
+            store.get(reader, snap, rows, i)?
+                == if i == 2 || i == 4 {
+                    None
+                } else {
+                    Some(1u64)
+                },
+        )
+    }
+    child_receipt(db, first, false)?
+    child_receipt(db, second, false)?
+    child_receipt(db, before, true)?
+    child_receipt(db, pending, true)?
+    child_receipt(db, after, true)?
+    store.close(take db)
+}

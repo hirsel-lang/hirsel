@@ -77,3 +77,216 @@ pub fn fixture_seed(mut db: store.Db, f: PlacesFixture, hub: String) -> Option[S
         _ => None,
     }
 }
+
+type FixtureGate: send {
+    controls: Receiver[HeadInput],
+    head: Sender[HeadInput],
+    orders: Latest[PlaceOrder],
+    held: Sender[()],
+    release: Receiver[()],
+    tasks: Tasks,
+}
+
+fn fixture_gate(take gate: FixtureGate) waits {
+    let FixtureGate(
+        controls: take controls,
+        head: take head,
+        orders: take orders,
+        held: take held,
+        release: take release,
+        tasks,
+    ) = take gate
+    let (to, pending): (Sender[Requests], Receiver[Requests]) = channel.new(32)
+    let worker = task.spawn(
+        tasks,
+        bytes 262144u64,
+        (take pending, take release, channel.sender(head)),
+        fn(take job: (Receiver[Requests], Receiver[()], Sender[HeadInput])) waits {
+            while let Ok(take batch) = channel.receive(job.0) {
+                result.unwrap(channel.receive(job.1))
+                result.unwrap(channel.send(job.2, RunRequests(take batch)))
+            }
+        },
+    )
+    while let Ok(take message) = channel.receive(controls) {
+        match take message {
+            RunRequests(take batch) => {
+                result.unwrap(channel.send(to, take batch))
+                result.unwrap(channel.send(held, ()))
+            },
+            take other => result.unwrap(channel.send(head, take other)),
+        }
+    }
+    drop(take to)
+    result.unwrap(task.join(take worker))
+    order_head(orders, head, false, true, true)
+}
+
+/// Let a lifecycle fixture release prepared batches in order while control traffic keeps flowing.
+pub fn fixture_child[H: shareable + inert + send](
+    take db: store.Db,
+    place: StaticFn[fn(mut Registry[(), H]) -> Result[(), RegisterError]],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    image: Describe,
+    generation: u64,
+    take control: Socket,
+    scratch: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    take tel: HeadTelemetry,
+    take held: Sender[()],
+    take release: Receiver[()],
+) -> Result[(), StartError] waits {
+    let mut activation = activate_place(place, image.n_place)
+    let result = fixture_serve_child(
+        take db,
+        activation_owners(mut activation),
+        schema,
+        image,
+        generation,
+        take control,
+        scratch,
+        tasks,
+        clock,
+        take tel,
+        take held,
+        take release,
+    )
+    release_activation(take activation)
+    take result
+}
+
+fn fixture_serve_child[H: shareable + inert + send](
+    take db: store.Db,
+    take owners: Result[ServingActivation[(), H], RegisterError],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    image: Describe,
+    generation: u64,
+    take control: Socket,
+    scratch: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    take tel: HeadTelemetry,
+    take held: Sender[()],
+    take release: Receiver[()],
+) -> Result[(), StartError] waits {
+    let ServingActivation(
+        registries: ServingRegistries(head: take registry, publisher: take publisher, ..),
+        ..,
+    ) = (take owners) ?=> |take why| Open(Place(take why))
+    let n_place = image.n_place
+    let mut fields = standalone_fields(launch_env())
+    fields.n_place = n_place
+    fields.n_place_explicit = true
+    fields.generation = generation
+    fields.revision = clone(image.revision)
+    fields.image_digests = clone(image.digest)
+    fields.target = clone(image.target)
+    let mut owned = take db
+    let mut migrated = false
+    let (
+        take reg,
+        take rows,
+        take contract,
+        _,
+    ) = head_prepare_for(
+        mut owned,
+        Reopen,
+        true,
+        Ok(take registry),
+        schema,
+        n_place,
+        tasks,
+        None,
+        fields,
+        None,
+        mut migrated,
+    )
+        ?=> Open
+    let (version, take record) = latest_release(owned) ?=> |take why| Open(Store(take why))
+    let (store_hi, store_lo) = store.identity_words(owned)
+    let read = capture_release_row(owned, version, record, 0) ?=> |take why| Open(Store(take why))
+    let (take describe, _) = opened_description(reg, clock, schema, n_place, fields, true) ?=> Open
+    let ready = PlaceReady(
+        version,
+        store_hi,
+        store_lo,
+        release: take contract,
+        ready_ns: 0,
+        ingress_sockets: 0,
+        read: take read,
+        describe: take describe,
+    )
+    let (to, controls): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(32)
+    let (events, life): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(32)
+    let startup = LifecycleStartup(
+        stream: take control,
+        scratch,
+        read_control: code.describe(read_control),
+    )
+    let attached = option.unwrap(
+        start_host_control(
+            Some(take startup),
+            tasks,
+            clock,
+            n_place,
+            n_place + 4 * charged_task(2097152u64),
+            to,
+            events,
+            None,
+            None,
+            false,
+        )?,
+    )
+    drop(take to)
+    result.unwrap(channel.send(attached.answer, Reply(PlaceOpened(take ready))))
+    let StoreAccepted(take ack, false) = result.unwrap(channel.receive(life)) else {
+        return Error(Missing("Store acceptance"))
+    }
+    let (head, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(32)
+    let orders = place_order()
+    let drain = HeadDrain(
+        events: take events,
+        window: latest.new(arc.new(None)),
+        clock,
+        tasks,
+        head_to: channel.sender(head),
+        n_place,
+        cut: cut_activity()?,
+        idle: None,
+        fields: take fields,
+    )
+    let proxy = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        FixtureGate(
+            controls: take controls,
+            head: take head,
+            orders: latest.handle(orders),
+            held: take held,
+            release: take release,
+            tasks,
+        ),
+        fixture_gate,
+    )
+    result.unwrap(channel.send(ack, ()))
+    let _ = run_head(
+        take owned,
+        take reg,
+        take rows,
+        take publisher,
+        operator.defaults(),
+        n_place,
+        take inbox,
+        orders,
+        result.unwrap(mailbox(8, RowsOnly)),
+        tasks,
+        1048576,
+        Some(take drain),
+        None,
+        take tel,
+    )
+        ?=> Open
+    result.unwrap(task.join(take proxy))
+    Ok(())
+}
