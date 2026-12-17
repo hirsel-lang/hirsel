@@ -1178,19 +1178,22 @@ RPCs into an empty queue. When a datagram's charge exceeds the remaining budget,
 grants zero streams. Callers own reply correlation and any retry appropriate to the operation;
 readers follow an `Advanced` hint by calling `fresh`.
 
-### Reliable Place-data links (`hirsel-place-data/1`)
+### Reliable Place-data links (`hirsel-place-data/2`)
 
 Ordered cross-host Front and Wire sessions (such as a remote reader write leg in
 RUNNER-SPEC §16.6) use a distinct mutually pinned QUIC data profile with ALPN
-`hirsel-place-data/1`, separate from `hirsel-fleet-5` and `hirsel-compute-1`.
+`hirsel-place-data/2`, separate from `hirsel-fleet-5` and `hirsel-compute-1`.
+Both the QUIC endpoint and the Front require this version. A previous profile
+cannot open a data link or register a route. Upgrade both hosts and the Front
+together before enabling remote legs. There is no protocol fallback.
 
-- **Shared identity, isolated connection and budgets.** `hirsel-place-data/1` shares the host's
+- **Shared identity, isolated connection and budgets.** `hirsel-place-data/2` shares the host's
   UDP socket, enrollment identity and roster SPKI pins, and closes whenever the peer's roster row
   changes incarnation, is revoked, or loses its verified `hirsel-fleet-5` session. It uses its
   own QUIC connection with zero datagram grants and explicit finite bidirectional stream count,
   per-stream window, per-link window and send-byte budgets; `hirsel-fleet-5` remains strictly
   zero-stream datagram-only and never shims streams over lossy datagrams.
-- **Reserved control stream and ordered session streams.** Each `hirsel-place-data/1` connection
+- **Reserved control stream and ordered session streams.** Each `hirsel-place-data/2` connection
   reserves one bidirectional control stream (`PlaceControlStream`) with dedicated send and read
   allowance for link health and tenure revocations. Every admitted logical session occupies one
   ordered bidirectional stream (`PlaceSessionStream`) drawn from the remaining finite stream
@@ -1241,7 +1244,7 @@ RUNNER-SPEC §16.6) use a distinct mutually pinned QUIC data profile with ALPN
 - **Helper and ingress.** The link helper and the ingress Front directory are joined by one
   launcher-provided stream, and possession of that stream is the helper's authority over the
   directory's remote routes. Over it the helper registers and withdraws the route of each
-  installed grant it dials, opens a `hirsel-place-data/1` session for each leg the ingress
+  installed grant it dials, opens a `hirsel-place-data/2` session for each leg the ingress
   offers, and asks the ingress to dial the local holder for each session a peer opens under a
   grant it serves. It rechecks the grant, tenure and session on every frame in both
   directions and ends the leg when any of them no longer holds. A helper without the stream
@@ -1259,7 +1262,7 @@ RUNNER-SPEC §16.6) use a distinct mutually pinned QUIC data profile with ALPN
   controller exits, which ends its launcher.
 - **Per-session loss and refusal.** A stream reset is ordinary per-session loss for that single
   session and never triggers transport replay or disturbs sibling streams. Until a reliable
-  `hirsel-place-data/1` data binding exists for a target, the Front directory advertises no
+  `hirsel-place-data/2` data binding exists for a target, the Front directory advertises no
   `RemoteRoute`: callers use an independently authorized public session where that was the
   original designation, or refuse. A `Denied` refusal is terminal and never falls back to
   another carrier.
