@@ -10,8 +10,10 @@ pub(super) fn result(
     if bytes == [4] {
         return Err("App permission denied".into());
     }
+    // The delivery status is one byte. FrontResult::Answer is a codec variant.
     let body = bytes
-        .strip_prefix(&[0, 1])
+        .strip_prefix(&[0])
+        .and_then(|reply| reply.strip_prefix(&1u32.to_le_bytes()))
         .ok_or("unknown App delivery outcome")?;
     let Frame::Batch(version, Server::Holder, 0, groups, done, local, queued, None, None) =
         hirsel_client::codec::decode::<Frame>(body).map_err(|_| "invalid App result frame")?

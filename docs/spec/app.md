@@ -354,8 +354,16 @@ hirsel mcp --tenant test --instance notes --member api --allow "$SELECTION"
 ```
 
 Choose the exact `selection` returned for the displayed entry. Listing
-does not grant consent. A changed installation, birth, activation or
-offer requires a fresh selection.
+does not grant consent. Consent covers one member, key, interface and
+callable identity. Another key for the same entry can have different
+application limits. Sharing a key across entries or members grants no
+additional access. MCP accepts at most one selection per entry.
+A changed installation, birth, activation or offer requires a fresh selection.
+
+For a recovered transaction, keep the same `--request-id` (32 hex digits)
+when retrying an interrupted call while the session is live. The original
+selection and arguments recover the same request. Changing either conflicts.
+Removing and later approving the selection again does not revive that request.
 
 ### Publication input
 

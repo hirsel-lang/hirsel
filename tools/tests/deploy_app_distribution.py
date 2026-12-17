@@ -175,12 +175,46 @@ fn check(_context: runner.PermissionContext, _offer: runner.PermissionOffer, _ar
         packed("refused", refusal)
 
 
-def stage_sources(checkout, version):
+def counter_bindings(registration, member):
+    """Offer one recovered callable under two limits and share bulk across members."""
+    start = registration.index("        runner.PermissionOffer(")
+    row = registration[start:registration.index("    ]", start)]
+    bulk = row.replace('key: "double"', 'key: "bulk"').replace('member: "api"', f'member: "{member}"')
+    if member == "api":
+        bump = (bulk.replace("describe(double)", "describe(bump)")
+                .replace("runner.Compute", "runner.Transact")
+                .replace("recovery: None", "recovery: Some(runner.Recovered)")
+                .replace("result_fp: 10214084778917392428", "result_fp: 4334356556634703463")
+                .replace("Double a number", "Increment by at most 32"))
+        write = bump.replace('key: "bulk"', 'key: "write"').replace("at most 32", "at most 4")
+        # The compute identity encodes shorter than the transaction identity.
+        bulk = bulk + bump + write + row
+    return registration[registration.index("fn app_permissions"):].replace(row, bulk) + """
+fn check(context: runner.PermissionContext, offer: runner.PermissionOffer, args: Bytes) -> bool {
+    let Ok(value) = std.codec.decode(std.codec.of_u64(), args) else {
+        return false
+    }
+    if list.len(context.caller) == 0 || list.len(context.grant) == 0
+        || list.len(context.request) != 16 || list.len(context.intent) != 32
+        || offer.interface != "numbers" {
+        return false
+    }
+    if offer.identity == code.identity(code.describe(bump)) {
+        return (offer.key == "write" && value <= 4) || (offer.key == "bulk" && value <= 32)
+    }
+    offer.identity == code.identity(code.describe(double))
+        && (offer.key == "bulk" || offer.key == "double")
+}
+"""
+
+
+def stage_sources(checkout, version, *, shared_keys=False):
     checkout.mkdir()
     (checkout / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["api", "worker"])')
     source = checkout / "app.hirsel"
     source.write_text((FIXTURE / "app.hirsel").read_text().replace(
         "app.host(b),", 'app.host(b),\n        http.publish(http.site(app.origin("web"), a)),'
+        + ('\n        app.expose(app.endpoint(b, "numbers", app.Runner)),' if shared_keys else '')
     ))
     for member in ("api", "worker"):
         directory = checkout / member
@@ -194,15 +228,17 @@ def stage_sources(checkout, version):
         body = (FIXTURE_ROOT / "sidecar/main.hirsel").read_text().replace(
             "sidecar-v1", f"sidecar-v{version}"
         )
-        if member == "api":
+        if member == "api" or shared_keys:
             registration = (FIXTURE / "api/main.hirsel").read_text()
             body = body.replace("    runner.query(mut reg, code.describe(total)", """
     runner.on_permission(mut reg, check)?
     runner.compute(mut reg, code.describe(double), 65536u64, runner.DEFAULT_STEPS)?
     runner.query(mut reg, code.describe(total)""")
             body += '\n' + registration[registration.index("fn double"):registration.index("fn register")]
-            body += registration[registration.index("fn app_permissions"):]
-            body += """
+            if shared_keys:
+                body += counter_bindings(registration, member)
+            else:
+                body += registration[registration.index("fn app_permissions"):] + """
 fn check(context: runner.PermissionContext, offer: runner.PermissionOffer, args: Bytes) -> bool {
     list.len(context.caller) > 0u64 && offer.key == "double" && list.len(args) == 8u64
 }
@@ -211,10 +247,32 @@ fn check(context: runner.PermissionContext, offer: runner.PermissionOffer, args:
     return source
 
 
+def check_counter_permissions(hirsel, work, env):
+    source = stage_sources(work / "counter", 1, shared_keys=True)
+    archive = work / "counter.hpkg"
+    packed = run_json(hirsel, env, "pack", source, "--offline", "-o", archive, "--json")["result"]
+    opened = run_json(hirsel, env, "inspect", archive, "--offline", "--json")["result"]
+    assert packed["root"] == opened["root"] and packed["declarations"] == opened["declarations"]
+    offers = opened["permissions"]
+    compute, bulk, write, original = offers["api"]
+    [worker] = offers["worker"]
+    assert [o["key"] for o in offers["api"]] == ["bulk", "bulk", "write", "double"]
+    assert worker["key"] == "bulk"
+    assert compute["identity"] == original["identity"] != worker["identity"]
+    assert bulk["identity"] == write["identity"] and b"bump" in bytes(bulk["identity"])
+    assert bulk["recovery"] == write["recovery"] == "Recovered"
+
+    member = source.parent / "api/main.hirsel"
+    member.write_text(member.read_text().replace("Some(runner.Recovered)", "Some(runner.Unrecovered)", 1))
+    refused = work / "wrong-recovery.hpkg"
+    report = run_json(hirsel, env, "pack", source, "--offline", "-o", refused, "--json", expected_code=2)
+    assert "permission contract differs from registration" in str(report) and not refused.exists(), report
+
+
 def stage_release(hirsel, work, env, name, key, version):
     """Build the same checked sources locally, then remove the checkout."""
     checkout = work / f"release-{version}"
-    source = stage_sources(checkout, version)
+    source = stage_sources(checkout, version, shared_keys=version == 1)
     recipes = {}
     for member in ("api", "worker"):
         directory = checkout / member
@@ -285,7 +343,9 @@ def lifecycle(hirsel, work, env, data, phase):
         assert review["reviewable"] and review["root"] == packed["root"], review
         assert review["declarations"] == packed["declarations"]
         assert review["bindings"] == [f"deploy.origin.web={alias}.example"]
-        assert review["permissions"]["api"][0]["key"] == "double"
+        assert [o["key"] for o in review["permissions"]["api"]] == (
+            ["bulk", "bulk", "write", "double"] if version == 1 else ["double"])
+        assert [o["key"] for o in review["permissions"]["worker"]] == (["bulk"] if version == 1 else [])
         assert review["recipes"] == recipes
         assert result["result"]["previous"] == previous
         physical = dict(zip(result["result"]["members"], review["physical_groups"], strict=True))
@@ -316,13 +376,23 @@ def lifecycle(hirsel, work, env, data, phase):
         url = f'ws://{addresses["work"][member]}/hirsel'
         assert ws_call(hirsel, env, module, url, "main/bump", str(value)) == total
 
-    def permission(alias, previous=None):
+    def permission(alias, version, previous=None):
         def target(member):
             return ["--tenant", "test", "--instance", alias, "--member", member]
 
-        assert run_json(hirsel, env, "call", *target("worker"), "--list")["offers"] == []
+        worker = run_json(hirsel, env, "call", *target("worker"), "--list")
         page = run_json(hirsel, env, "call", *target("api"), "--list")
-        [offer] = page["offers"]
+        if version == 1:
+            compute, bulk, write, offer = page["offers"]
+            [other] = worker["offers"]
+            assert bulk["key"] == compute["key"] == other["key"] == "bulk" and write["key"] == "write"
+            assert bulk["entry"] == write["entry"] == "main/bump"
+            assert bulk["identity"] == write["identity"] and bulk["recovery"] == write["recovery"] == "Recovered"
+            assert compute["entry"] == other["entry"] == "main/double"
+            assert compute["identity"] == offer["identity"] != other["identity"]
+        else:
+            [offer] = page["offers"]
+            assert worker["offers"] == []
         assert offer["key"] == "double" and offer["entry"] == "main/double"
         selection = offer["selection"]
         invoke = ["--", offer["entry"], "--arg", "7"]
@@ -341,7 +411,21 @@ def lifecycle(hirsel, work, env, data, phase):
         issued = json.loads((receipts / f"call-{authority}-{operation}.issued").read_text())
         assert isinstance(issued, list) and len(bytes(issued)) == 16
         if phase == "personal":
-            subprocess.run([consent, authority[:16], authority[16:], encoded], cwd=state, env=env, check=True)
+            selections = [o["selection"] for o in (write, bulk, compute, other)]
+            assert all(s.startswith(authority + "/") for s in selections)
+            assert len(set(selections + [selection])) == 5
+            subprocess.run([consent, authority[:16], authority[16:], encoded,
+                            *(s.split("/")[1] for s in selections)], cwd=state, env=env, check=True)
+            verify(alias, version, [17, 0])
+            # The CLI must dispatch the narrower binding, even with bulk listed first.
+            bump_args = ["call", *target("api"), "--allow", write["selection"], "--", write["entry"], "--arg"]
+            stdout, stderr = run_cli(hirsel, env, *bump_args, "17", expected_code=2)
+            assert not stdout and "App permission denied" in stderr
+            reply = run_json(hirsel, env, *bump_args, "4")
+            assert reply == {"tag": "Returned", "value": {"tag": "Ok", "value": 21}}, reply
+            stdout, stderr = run_cli(hirsel, env, "mcp", *target("api"), "--allow", bulk["selection"],
+                                     "--allow", write["selection"], expected_code=2, stdin="")
+            assert not stdout and "one exact binding per MCP entry" in stderr
         request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
         for approved in (False, True):
             allow = ["--allow", selection] if approved else []
@@ -374,20 +458,20 @@ def lifecycle(hirsel, work, env, data, phase):
             for row in first["roots"]:
                 approve_creation(hirsel, env, row)
             verify(phase, 1, [0, 0])
-            data["selection"] = permission(phase, data.get("selection"))
+            data["selection"] = permission(phase, 1, data.get("selection"))
             assert submit(saved, 0)["outcome"] == {"kind": "AlreadyAt", "effect": "none"}
             if phase == "work":
                 assert len(set(stores.values())) == 4
                 bump("api", 7, 7)
                 bump("worker", 3, 3)
-                verify("personal", 1, [0, 0])
+                verify("personal", 1, [21, 0])
                 data["previous"] = first["revision"]
         elif phase == "update":
             verify("work", 1, [7, 3])
             update = plan("work", 2, data["previous"])
             releases[2][0].unlink()
             data["revision"] = completed(update)
-            data["selection"] = permission("work", data["selection"])
+            data["selection"] = permission("work", 2, data["selection"])
         elif phase == "crash":
             verify("work", 2, [7, 3])
             bump("api", 4, 11)
@@ -401,8 +485,8 @@ def lifecycle(hirsel, work, env, data, phase):
             after = run("status", "--group", group)["result"]
             assert int(after["generation"]) > int(before["generation"])
             assert after["activation"] == before["activation"]
-            data["selection"] = permission("work", data["selection"])
-            verify("personal", 1, [0, 0])
+            data["selection"] = permission("work", 2, data["selection"])
+            verify("personal", 1, [21, 0])
         elif phase == "rollback":
             rollback = work / "rollback.json"
             review = run("rollback", "--revision", data["revision"], "--plan", "--plan-out", rollback)
@@ -410,9 +494,9 @@ def lifecycle(hirsel, work, env, data, phase):
             assert review["result"]["previous"] == data["revision"]
             assert review["result"]["install_id"] == json.loads((work / "work-1.json").read_text())["result"]["install_id"]
             assert completed(rollback) != data["revision"]
-            permission("work", data["selection"])
+            permission("work", 1, data["selection"])
             verify("work", 1, [11, 3])
-            verify("personal", 1, [0, 0])
+            verify("personal", 1, [21, 0])
         assert subprocess.check_output(["ps", "-o", "comm=", "-p", str(proc.pid)]).strip() == b"hirsel"
 
 
@@ -492,6 +576,7 @@ def main():
         return
     with tempfile.TemporaryDirectory() as work:
         check_permissions(args.hirsel.resolve(), Path(work), None)
+        check_counter_permissions(args.hirsel.resolve(), Path(work), None)
         check_publication(args.hirsel.resolve(), Path(work), None)
         from deploy_app_hub import check_inbox
         check_inbox(args.hirsel.resolve(), Path(work), None)

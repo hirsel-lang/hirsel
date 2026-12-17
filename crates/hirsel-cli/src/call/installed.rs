@@ -487,6 +487,24 @@ mod tests {
     }
 
     #[test]
+    fn same_entry_keeps_the_selected_permission_and_limit() {
+        let mut current = page();
+        let mut other = current.projection.offers[0].clone();
+        other.key = "bulk".into();
+        other.args_max = 32;
+        current.projection.offers.insert(0, other);
+        let list = describe(17, current.clone()).unwrap();
+        let offers = &list["offers"];
+        assert_eq!(offers[0]["entry"], offers[1]["entry"]);
+        let selected = offers[1]["selection"].as_str().unwrap();
+        let (_, offer) = approved(&current, 17, selected).unwrap();
+        assert_eq!(offer.key, "double");
+        assert_eq!(offer.args_max, 8);
+        current.projection.offers.pop();
+        assert!(approved(&current, 17, selected).is_err());
+    }
+
+    #[test]
     fn installed_query_checks_the_whole_wrapper_before_decoding_its_value() {
         let mut offer = page().projection.offers.remove(0);
         offer.kind = Kind::Query;
@@ -495,6 +513,9 @@ mod tests {
         let query = [6, 0, 0, 0, 3, 0, 0, 0, 0, 6, 0, 0, 0, 0];
         let (_, value) = codecs(&offer, &scalar, &query).unwrap();
         assert_eq!(value.root(), &json!([6]));
+        let mut wrong_args = scalar;
+        wrong_args[5] = 5;
+        assert!(codecs(&offer, &wrong_args, &query).is_err());
         assert!(codecs(&offer, &scalar, &scalar).is_err());
         let mut drift = query;
         drift[10] = 1;
@@ -529,7 +550,8 @@ mod tests {
                 None,
                 None,
             );
-            let mut raw = vec![0, 1];
+            let mut raw = vec![0];
+            raw.extend(1u32.to_le_bytes());
             raw.extend(hirsel_client::codec::encode(&frame).unwrap());
             raw
         };
@@ -558,6 +580,35 @@ mod tests {
         assert!(reply::result(&stored, &offer, [0; 16], &schema).is_err());
         assert!(reply::result(&single, &offer, request, &schema).is_err());
         assert!(reply::result(&stored, &offer, request, &schema).is_ok());
+    }
+
+    #[test]
+    fn recovered_answer_from_runner_codec() {
+        // std.codec.encode of runner.FrontResult.Answer with one Done at
+        // StreamId(1, 2), position zero and a returned Result[u64, Never].
+        let mut raw = hex::decode(concat!(
+            "00010000000600000003000000000000000000000000000000000000000000000001000000",
+            "010000000000000002000000000000000000000000000000000000000c000000",
+            "00000000110000000000000000000000000000000000000000000000"
+        ))
+        .unwrap();
+        let mut offer = page().projection.offers.remove(0);
+        offer.kind = Kind::Transact;
+        offer.recovery = Some(Recovery::Recovered);
+        let request = [1u64.to_le_bytes(), 2u64.to_le_bytes()]
+            .concat()
+            .try_into()
+            .unwrap();
+        let schema = Schema::value(json!([17, [6], [20]]), vec![]);
+        assert_eq!(
+            reply::result(&raw, &offer, request, &schema).unwrap(),
+            json!({"tag":"Returned", "value":{"tag":"Ok", "value":17}})
+        );
+        raw[1] = 0;
+        assert!(reply::result(&raw, &offer, request, &schema).is_err());
+        raw[1] = 1;
+        raw.drain(2..5);
+        assert!(reply::result(&raw, &offer, request, &schema).is_err());
     }
 
     #[test]
