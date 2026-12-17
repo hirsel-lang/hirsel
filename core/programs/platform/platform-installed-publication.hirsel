@@ -1,0 +1,312 @@
+fn publication_tree_id(raw: Bytes) -> Bytes {
+    let mut body: Bytes = list.new()
+    put_place_bytes(mut body, b"hirsel.app-publication.v1")
+    put_place_bytes(mut body, raw)
+    digest_of(body)
+}
+
+fn canonical_publication(tree: launcher.Tree) -> bool {
+    if tree.package != "." && !asset_plain_path(tree.package) {
+        return false
+    }
+    for i in 0 .. list.len(tree.grants) {
+        if i > 0 && tree.grants[i - 1] >= tree.grants[i] {
+            return false
+        }
+    }
+    for i in 0 .. list.len(tree.files) {
+        if !asset_plain_path(tree.files[i].path)
+            || i > 0 && tree.files[i - 1].path >= tree.files[i].path {
+            return false
+        }
+    }
+    true
+}
+
+fn publication_member(
+    tx: store.Tx,
+    t: Tables,
+    receipt: PublicationReceipt,
+    head: Bytes,
+) -> Result[operator.InstallPublication, Refused] {
+    let stack = st(store.fetch(tx, t.stack_revisions, head))?
+        ?=> |_| Missing("installation revision")
+    let Some(state) = view stack.installation else {
+        return Error(Missing("installation"))
+    }
+    let mut selected: Option[operator.InstallPublication] = None
+    for offer in state.plan.publications {
+        if "\(stack.name)-\(offer.hub)" == receipt.class.hub
+            && offer.param == receipt.class.param
+            && offer.tree == receipt.tree
+            && offer.assets == generation_assets(receipt.assets.generation) {
+            if option.is_some(selected) || list.contains(state.plan.members, offer.member_key) {
+                return Error(Denied("ambiguous publication member"))
+            }
+            selected = Some(clone(offer))
+        }
+    }
+    let Some(take row) = take selected else {
+        return Error(Denied("no approved publication member"))
+    }
+    Ok(take row)
+}
+
+type AdmittedPublication: codec + send {
+    selector: Bytes,
+    assembly: Bytes,
+    projection: runner.PermissionProjection,
+}
+
+fn approved_publication(
+    tx: store.Tx,
+    t: Tables,
+    receipt: PublicationReceipt,
+    held: HeldTemplate,
+) -> Result[Option[AdmittedPublication], Refused] {
+    let Some(head) = view receipt.revision else {
+        return Ok(None)
+    }
+    let row = publication_member(tx, t, receipt, head)?
+    let desc = runner.decode_description(held.describe)
+        ?=> |_| Invalid("invalid published Describe")
+    let member = runner.PermissionMember(
+        member: string.from(row.member_key),
+        n_place: held.n_place,
+        executable: clone(desc.digest),
+        revision: clone(desc.revision),
+        release: runner.described_release(desc) ?=> |_| Invalid("invalid published release"),
+    )
+    let projection = runner.describe_permissions(desc, member, row.permissions)
+        ?=> |_| Denied("publication differs from the approved permissions")
+    Ok(Some(AdmittedPublication(
+        selector: clone(held.selector),
+        assembly: clone(held.assembly),
+        projection: take projection,
+    )))
+}
+
+fn check_publications(
+    plan: operator.StackPlan,
+    install: operator.InstallPlan,
+) -> Result[(), StackError] {
+    let mut keys: Map[Bytes, ()] = map.new()
+    for offer in install.publications {
+        let mut hub = false
+        for i in 0 .. list.len(install.members) {
+            if offer.hub == install.members[i] && !plan.roots[i].job {
+                hub = true
+            }
+        }
+        if !hub
+            || offer.param == ""
+            || list.len(offer.tree) != 32
+            || list.contains(install.members, offer.member_key)
+            || result
+                .is_err(runner.check_permission_declarations(offer.member_key, offer.permissions)) {
+            return Error(StackInvalid("invalid reviewed publication"))
+        }
+        if let Some(assets) = view offer.assets {
+            if list.len(assets) != 32 || hash_is([0u8; 32], assets) {
+                return Error(StackInvalid("invalid reviewed asset generation"))
+            }
+        }
+        let key = plan_bytes((clone(offer.hub), clone(offer.param), clone(offer.tree)))
+        if map.contains(keys, key) {
+            return Error(StackConflict("ambiguous publication member"))
+        }
+        map.insert(mut keys, take key, ())
+    }
+    Ok(())
+}
+
+fn install_publication(
+    tx: store.Tx,
+    t: Tables,
+    class: ClassId,
+    line: ClassRow,
+    head: Bytes,
+    template: Bytes,
+    hub: GroupRow,
+) -> Result[(PublicationReceipt, AdmittedPublication), Refused] {
+    let index = held_template(line, template) ?=> |_| Denied("missing publication")
+    let held = view line.published[index]
+    let receipt = st(store.fetch(tx, t.publications, held.publication))?
+        ?=> |_| Missing("publication")
+    let link = clone(receipt.admitted) ?=> |_| Denied("unapproved publication")
+    if receipt.revision != Some(clone(head))
+        || !same_class(receipt.class, class)
+        || link.selector != template
+        || link.assembly != held.assembly
+        || receipt.tree != held.source
+        || held.generation != receipt.assets.generation
+        || receipt.issuer != held.issuer
+        || !delegated_commit(tx, t, class, line, receipt.issuer, Publish)? {
+        return Error(Denied("publication selection changed"))
+    }
+    publication_guard(tx, t, receipt, hub, line)?
+    Ok((take receipt, take link))
+}
+
+fn current_publication(
+    h: Host,
+    class: ClassId,
+    selector: Bytes,
+) -> Result[Option[AdmittedPublication], Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let t = view h.t
+    let read = st(store.look_scoped(
+        reader,
+        store.snapshot(h.db),
+        None,
+        scoped fn(tx: store.Tx) -> Result[Option[AdmittedPublication], Refused] {
+            let hub = st(store.fetch(tx, t.groups, class.hub))? ?=> |_| Unknown
+            let Some((head, _)) = install_hub(tx, t, class, hub)? else {
+                return Ok(None)
+            }
+            let line = st(store.fetch(tx, t.classes, class))? ?=> |_| Unknown
+            let (_, link) = install_publication(tx, t, class, line, head, selector, hub)?
+            Ok(Some(take link))
+        },
+    ))?
+    let Seen(take result) = take read else {
+        return Error(Busy(0))
+    }
+    let store.Seen(value: take found, ..) = take result
+    take found
+}
+
+fn record_child_activation(
+    mut tx: store.Tx,
+    t: Tables,
+    mut g: GroupRow,
+    version: u64,
+) -> Result[(), Refused] {
+    if let Some(take key) = replace(mut g.birth_receipt, None) {
+        let mut child = st(store.fetch(tx, t.install_children, key))?
+            ?=> |_| Missing("birth receipt")
+        if child.child.incarnation != g.incarnation || child.activation != 0 || version == 0 {
+            return Error(Denied("the published child birth changed"))
+        }
+        child.activation = version
+        st(store.put(mut tx, t.install_children, key, take child))?
+    }
+    g.activation = version
+    Ok(())
+}
+
+fn install_published_child(
+    h: Host,
+    revision: Bytes,
+    member: String,
+) -> Result[
+    (operator.StackChild, operator.StackSelection, runner.PermissionProjection),
+    StackError,
+] waits {
+    let stack = stack_current(h, revision)?
+    if option.is_none(stack.installation)
+        || !install_settled(h, stack)?
+        || !install_children_done(h, revision, true)? {
+        return Error(StackWait("unsettled installation"))
+    }
+    let mut after: Option[Bytes] = None
+    let mut selected: Option[
+        (operator.StackChild, operator.StackSelection, runner.PermissionProjection),
+    ] = None
+    while let Some(child) = install_children(h, revision, after)? {
+        after = Some(clone(child.request))
+        if child.member_key != member || option.is_none(child.publication) {
+            continue
+        }
+        let Some(g) = group_row(h, child.child.name) ?=> |e| StackStore(take e) else {
+            continue
+        }
+        let Some(owner) = view g.class else {
+            continue
+        }
+        if g.incarnation != child.child.incarnation
+            || g.class_key != child.key
+            || owner.hub != child.hub
+            || owner.param != child.param
+            || g.class_template != Some(clone(child.template))
+            || child.assets != g.assets
+            || option.is_some(g.retiring) {
+            continue
+        }
+        if let Some(phase) = install_child_phase(h, child)? {
+            let InstalledPhase(activation, assembly, _) = phase else {
+                continue
+            }
+            if activation != g.activation || assembly != g.assembly {
+                continue
+            }
+        } else if child.activation != g.activation {
+            continue
+        }
+        if option.is_some(g.recovery)
+            || option.is_some(stack_get(h, h.t.active, child.child.name)?) {
+            return Error(StackWait("the published child is moving"))
+        }
+        let line = stack_get(h, h.t.classes, owner)? ?=> |_| StackUnknown
+        let hub = stack_get(h, h.t.groups, owner.hub)? ?=> |_| StackUnknown
+        let id = clone(child.publication) ?=> |_| StackUnknown
+        let receipt = stack_get(h, h.t.publications, id)? ?=> |_| StackUnknown
+        let link = current_publication(h, owner, child.template) ?=> |e| StackStore(take e)
+        let Some(take actual) = take link else {
+            return Error(StackUnknown)
+        }
+        if child.revision != revision
+            || receipt.revision != Some(clone(revision))
+            || !same_class(receipt.class, owner)
+            || child.hub_birth != hub.incarnation
+            || child.hub_activation != hub.activation
+            || child.class_birth != line.incarnation
+            || receipt.hub_birth != hub.incarnation
+            || receipt.activation != hub.activation
+            || receipt.class_birth != line.incarnation
+            || receipt.retirement != line.retirement_revision
+            || child.ceiling != digest_of(plan_bytes(line.ceiling))
+            || actual.assembly != g.assembly
+            || actual.projection.member.member != member
+            || actual.projection.digest != child.offer_digest
+            || plan_bytes(receipt.admitted) != plan_bytes(Some(clone(actual))) {
+            return Error(StackConflict("published member changed"))
+        }
+        if let Some((prior, _, _)) = view selected {
+            if prior.child != child.child || prior.offer_digest != child.offer_digest {
+                return Error(StackConflict("ambiguous published member"))
+            }
+            if option.is_none(prior.fates) {
+                continue
+            }
+        }
+        let selection = stack_selection(h, child.child.name, g)?
+        selected = Some((take child, take selection, clone(actual.projection)))
+    }
+    let Some(take found) = take selected else {
+        return Error(StackUnknown)
+    }
+    Ok(take found)
+}
+
+fn bind_publication(
+    tx: store.Tx,
+    t: Tables,
+    class: ClassId,
+    line: ClassRow,
+    held: HeldTemplate,
+    mut g: GroupRow,
+) -> Result[(), Refused] {
+    let hub = st(store.fetch(tx, t.groups, class.hub))? ?=> |_| Unknown
+    let Some((head, _)) = install_hub(tx, t, class, hub)? else {
+        return Ok(())
+    }
+    let (_, admitted) = install_publication(tx, t, class, line, head, held.selector, hub)?
+    if list.len(admitted.projection.offers) != 0 {
+        let desc = runner.decode_description(held.describe) ?=> |_| Invalid("published Describe")
+        let mut binding = binding_of(desc) ?=> |_| Invalid("published binding")
+        binding.permissions = Some(clone(admitted.projection))
+        g.open_binding = Some(take binding)
+    }
+    Ok(())
+}

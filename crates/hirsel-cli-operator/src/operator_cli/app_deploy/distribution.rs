@@ -9,6 +9,21 @@ use hirsel_core_ids::{CompilerIdentity, hex};
 use serde_json::json;
 use std::path::Path;
 
+fn install_publications(
+    rows: &[hirsel_core_driver::app::distribution::Publication],
+) -> Vec<crate::operator::InstallPublication> {
+    rows.iter()
+        .map(|row| crate::operator::InstallPublication {
+            hub: row.hub.clone(),
+            param: row.param.clone(),
+            tree: row.tree.to_vec(),
+            assets: row.assets.map(|id| id.to_vec()),
+            member_key: row.member_key.clone(),
+            permissions: row.permissions.clone(),
+        })
+        .collect()
+}
+
 pub(in crate::operator_cli) struct Install<'a> {
     pub alias: &'a str,
     pub update: bool,
@@ -195,6 +210,7 @@ impl Install<'_> {
                     .collect(),
                 transfer: None,
                 rollback: None,
+                publications: install_publications(resolved.app.content.publications()),
                 decision: Vec::new(),
             };
             report["tenant"] = json!(install.tenant);

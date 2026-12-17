@@ -662,6 +662,14 @@ fn installation_review_binds_authority_and_complete_member_identity() {
         permissions: vec![],
         transfer: None,
         rollback: None,
+        publications: vec![InstallPublication {
+            hub: "db".into(),
+            param: "items".into(),
+            tree: vec![b't'; 32],
+            assets: None,
+            member_key: "item".into(),
+            permissions: vec![],
+        }],
         decision: vec![],
     };
     let mut other = install.clone();
@@ -692,11 +700,14 @@ fn installation_review_binds_authority_and_complete_member_identity() {
     let decision = plan.installation_decision(10, 20).unwrap();
     assert_eq!(
         decision,
-        hex("a5c698d65671f9737e910c9c6e1cf15a6eded48fa1ad55921039787f62b24e5b")
+        hex("1fd757668a74d442ce4976803ebbd96276dd7a4d0fe230c01a32e72a5d34f6cb")
     );
     plan.installation.as_mut().unwrap().decision = decision.clone();
     assert_eq!(plan.installation_decision(10, 20).unwrap(), decision);
     assert_ne!(plan.installation_decision(10, 21).unwrap(), decision);
+    plan.installation.as_mut().unwrap().publications[0].tree[0] += 1;
+    assert_ne!(plan.installation_decision(10, 20).unwrap(), decision);
+    plan.installation.as_mut().unwrap().publications[0].tree[0] -= 1;
     plan.roots[0].job = true;
     assert_ne!(plan.installation_decision(10, 20).unwrap(), decision);
 }

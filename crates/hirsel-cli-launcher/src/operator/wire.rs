@@ -139,6 +139,7 @@ bounded_list!(super::PlaceRight, 8);
 bounded_list!(LifecycleEvent, 64);
 bounded_list!(Workload, 64);
 bounded_list!(StackRoot, 64);
+bounded_list!(super::InstallPublication, 64 * 64);
 bounded_list!(
     hirsel_core_driver::app::distribution::PermissionOffer,
     64 * 64

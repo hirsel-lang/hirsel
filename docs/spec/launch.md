@@ -3900,6 +3900,17 @@ answer. A different Hub, issuer or birth cannot use the receipt. Replay the
 identical request to resume pending admission. A changed request conflicts.
 The template and successful reply commit together. A lost reply never requires
 a new ID. A terminal refusal records the answer without changing the templates.
+Installed publication also requires one reviewed member for the Hub, class,
+tree and staged generation. The tree payload starts at the package field and
+ends after the last file content. Counts and byte lengths are little-endian u64.
+Grant names and relative file paths each increase strictly in UTF-8 byte order.
+The digest is SHA-256 over two length-prefixed fields, the ASCII domain
+`hirsel.app-publication.v1` and that payload. The Catalog joins the member's
+reviewed operations to the admitted executable, registration allowance and
+Describe before committing. A child receipt names both request IDs and binds
+the resulting permission digest to the selected template, Hub and child births,
+class ceiling and installation revision. An ambiguous member supplies no authority.
+
 Each admission uses the following checks.
 
 1. **The tree.** `Tree` follows the rules of `launcher.Tree` and has no `--dir` binding.
