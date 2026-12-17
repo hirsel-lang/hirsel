@@ -104,6 +104,29 @@ const INGRESS_UPGRADE: u8 = 7u8
 
 const INGRESS_OUTPUT: u8 = 8u8
 
+const INGRESS_BROWSER: u8 = 9u8
+
+const INGRESS_CHECK_SITE: u8 = 10u8
+
+const INGRESS_SITE: u8 = 12u8
+
+fn ingress_site(e: Edge, authority: Bytes) -> bool {
+    let Some(host) = front_authority(authority) else {
+        return false
+    }
+    let routes = edge_routes_snapshot(e)
+    let BirthOrigin(_, _) = edge_birth_host(routes.items, host, None) else {
+        return false
+    }
+    for name in std.https.serving_names(e.certs) {
+        if std.http1.equal_ascii(string.as_bytes(name), string.as_bytes(host.name))
+            || std.https.wildcard_covers(name, host.name) {
+            return true
+        }
+    }
+    false
+}
+
 type IngressEvent: send =
     IngressOrder(Bytes)
     | IngressLost
@@ -897,6 +920,7 @@ fn supervise_ingress_loop(
     let mut edge_forwarding: Option[Task[()]] = None
     let mut edge_stops: List[Sender[u64]] = list.new()
     let mut running_edge: Option[Edge] = None
+    let tls_configured = option.is_some(https_listener)
     let mut pending_https: Option[Listener] = None
     let mut pending_plain_http: Option[Listener] = None
     let mut routes_serial = 0u64
@@ -926,7 +950,8 @@ fn supervise_ingress_loop(
         list.push(mut feed_tasks, take projecting)
     }
     if let Some(take http) = take http_listener {
-        let serving = front_edge(take certs)
+        let mut serving = front_edge(take certs)
+        serving.supervised = true
         let https = take https_listener
         if enable_feed && option.is_some(https) {
             rows_ready = false
@@ -1296,7 +1321,29 @@ fn supervise_ingress_loop(
                             continue
                         },
                     }
+                } else if wanted == INGRESS_CHECK_SITE {
+                    let available = match view running_edge {
+                        Some(
+                            e,
+                        ) if tls_configured
+                            && option.is_some(edge_h2)
+                            && list.len(order) - at
+                                <= 257u64 => ingress_site(
+                            e,
+                            list.slice(order, at, list.len(order)),
+                        ),
+                        _ => false,
+                    }
+                    let mut answer: Bytes = list.new()
+                    std.codec.put_u8(mut answer, INGRESS_SITE)
+                    std.codec.put_u64(mut answer, named)
+                    std.codec.put_bool(mut answer, available)
+                    if !send_frame(mut output, answer, INGRESS_FRAME, Never) {
+                        break
+                    }
+                    continue
                 } else if wanted == INGRESS_ABORT
+                    || wanted == INGRESS_BROWSER
                     || wanted == INGRESS_UPGRADE
                     || wanted == INGRESS_OUTPUT {
                     let Ok(serial) = std.codec.take_u64(order, mut at) else {
@@ -1305,17 +1352,22 @@ fn supervise_ingress_loop(
                     if let Some(mut h2) = edge_h2 {
                         if wanted == INGRESS_ABORT && at == list.len(order) {
                             h1_cut_protected(mut h2.group, named, serial)
-                        } else if wanted == INGRESS_OUTPUT {
+                        } else if wanted == INGRESS_OUTPUT || wanted == INGRESS_BROWSER {
                             let Ok(expires) = std.codec.take_u64(order, mut at) else {
                                 break
                             }
-                            h1_output_protected(
-                                mut h2.group,
-                                named,
-                                serial,
-                                expires,
-                                clone(list.slice(order, at, list.len(order))),
-                            )
+                            let reply = clone(list.slice(order, at, list.len(order)))
+                            if wanted == INGRESS_BROWSER {
+                                h1_browser_reply(mut h2.group, named, serial, expires, take reply)
+                            } else {
+                                h1_output_protected(
+                                    mut h2.group,
+                                    named,
+                                    serial,
+                                    expires,
+                                    take reply,
+                                )
+                            }
                         } else if wanted == INGRESS_UPGRADE {
                             h1_upgrade_protected(
                                 mut h2.group,

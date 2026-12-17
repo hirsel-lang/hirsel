@@ -60,6 +60,7 @@ type H1RelayedState {
 type H1Phase =
     H1Head(Box[H1HeadState])
     | H1Resolving(Box[H1ResolvingState])
+    | H1Browser(u64, u64, bool)
     | H1ProtectedHead(u64, u64)
     | H1ProtectedHello(u64, u64, Box[std.websocket.Decoder])
     | H1Direct(Box[H1DirectState])
@@ -112,7 +113,21 @@ fn h1_finish(mut group: FrontGroup, id: u64, out: Option[Sender[FrontIn]]) -> bo
     match out {
         Some(place) => finish_front_client(mut group, id, place),
         None => {
+            let browser = match map.get(group.h1_readers, id) {
+                Some(conn) => match view conn.phase {
+                    H1Browser(serial, ..) => Some(serial),
+                    _ => None,
+                },
+                None => None,
+            }
             let _ = stop_front_client(mut group, id)
+            if let Some(serial) = browser {
+                // try_send-drop-ok: a lost physical receipt leaves the owner pending.
+                let _ = channel.try_send(
+                    group.events,
+                    H1Protected(INGRESS_STOPPED, id, serial, list.new()),
+                )
+            }
             true
         },
     }
@@ -147,7 +162,7 @@ fn h1_answer_close(
     h1_set_credit(mut group, id, 0u64)
     conn.phase = H1Ending
     map.insert(mut group.h1_readers, id, take conn)
-    if !front_writer_order(mut group, id, AnswerClose(take reply)) {
+    if !front_writer_order(mut group, id, AnswerClose(take reply, None)) {
         return h1_finish(mut group, id, out)
     }
     true
@@ -374,15 +389,73 @@ fn h1_step_head(
                     if option.is_some(out)
                         || id <= INGRESS_H2_ID_BASE
                         || conn.legs != 0u64
-                        || head.end != list.len(conn.buffered)
                         || !front_writer_is_shared_stream(group, id) {
                         return h1_refuse(mut group, id, take conn, 403u16, true, out)
+                    }
+                    let Ok(
+                        (meta, framing),
+                    ) = std.http_connection_fields.request_policy(conn.buffered, view head) else {
+                        return h1_refuse(mut group, id, take conn, 400u16, true, out)
+                    }
+                    let browser = !meta.upgrade_requested
+                    if browser {
+                        let tls = match view conn.edge {
+                            Some(held) => match view held.1 {
+                                Some(b) => option.is_some(b.sni),
+                                None => false,
+                            },
+                            None => false,
+                        }
+                        if !tls {
+                            return h1_refuse(mut group, id, take conn, 403u16, true, out)
+                        }
+                    }
+                    let handoff = browser
+                        && list.slice(conn.buffered, head.target.start, head.target.end)
+                            == b"/hirsel/handoff"
+                        && list.slice(conn.buffered, head.method.start, head.method.end) == b"POST"
+                    let end = if handoff {
+                        head.end + 69u64
+                    } else {
+                        head.end
+                    }
+                    if list.len(conn.buffered) > end
+                        || meta.expect_continue
+                        || framing.encoding_fields != 0u64
+                        || handoff
+                            && (
+                                framing.lengths != 1u64
+                                    || list.slice(
+                                        conn.buffered,
+                                        framing.length.start,
+                                        framing.length.end,
+                                    )
+                                        != b"69"
+                            ) {
+                        return h1_refuse(mut group, id, take conn, 400u16, true, out)
+                    }
+                    if list.len(conn.buffered) < end {
+                        let remaining = end - list.len(conn.buffered)
+                        conn
+                            .phase = H1Head(box
+                            .new(H1HeadState(
+                            cursor: std.http1.cursor(),
+                            head: std.http1.head(),
+                            deadline,
+                        )))
+                        map.insert(mut group.h1_readers, id, take conn)
+                        h1_set_credit(mut group, id, remaining)
+                        return true
                     }
                     let mut data = clone(key)
                     list.append(mut data, conn.buffered)
                     conn.buffered = list.new()
                     conn.legs = 1u64
-                    conn.phase = H1ProtectedHead(1u64, deadline)
+                    conn.phase = if browser {
+                        H1Browser(1u64, deadline, false)
+                    } else {
+                        H1ProtectedHead(1u64, deadline)
+                    }
                     if let Error(
                         _,
                     ) = channel.try_send(
@@ -1610,7 +1683,9 @@ fn h1_deadlines(mut group: FrontGroup, out: Option[Sender[FrontIn]]) -> u64 wait
     for (id, conn) in group.h1_readers {
         let deadline = match view conn.phase {
             H1Head(h) => h.deadline,
-            H1ProtectedHead(_, expiry) | H1ProtectedHello(_, expiry, _) => expiry,
+            H1Browser(_, expiry, _)
+                | H1ProtectedHead(_, expiry)
+                | H1ProtectedHello(_, expiry, _) => expiry,
             H1Direct(d) if !d.ex.body_done => d.body_deadline,
             H1Relayed(r) if !r.reuse_asked && !r.ex.body_done => r.body_deadline,
             _ => H1_NEVER_NS,
@@ -1627,7 +1702,9 @@ fn h1_deadlines(mut group: FrontGroup, out: Option[Sender[FrontIn]]) -> u64 wait
         }
         let mut conn = take held
         match replace(mut conn.phase, H1Ending) {
-            H1ProtectedHead(serial, expiry) | H1ProtectedHello(serial, expiry, _) => {
+            H1Browser(serial, expiry, _)
+                | H1ProtectedHead(serial, expiry)
+                | H1ProtectedHello(serial, expiry, _) => {
                 conn.phase = H1ProtectedHead(serial, expiry)
                 map.insert(mut group.h1_readers, id, take conn)
                 h1_cut_protected(mut group, id, serial)
@@ -1677,7 +1754,7 @@ fn h1_remove_reader(mut group: FrontGroup, id: u64) waits {
 fn h1_cut_protected(mut group: FrontGroup, id: u64, serial: u64) waits {
     let owned = match map.get(group.h1_readers, id) {
         Some(conn) => match view conn.phase {
-            H1ProtectedHead(s, _) | H1ProtectedHello(s, _, _) => serial == s,
+            H1Browser(s, ..) | H1ProtectedHead(s, _) | H1ProtectedHello(s, _, _) => serial == s,
             _ => false,
         },
         None => false,
@@ -1770,5 +1847,39 @@ fn h1_output_protected(
         h1_set_credit(mut group, id, maximum)
     } else {
         let _ = h1_on_shared_piece(mut group, id, tail, false, None)
+    }
+}
+
+fn h1_browser_reply(
+    mut group: FrontGroup,
+    id: u64,
+    serial: u64,
+    expires: u64,
+    take data: Bytes,
+) waits {
+    let deadline = match map.get(group.h1_readers, id) {
+        Some(conn) => match view conn.phase {
+            H1Browser(s, end, false) if s == serial => end,
+            _ => return,
+        },
+        None => return,
+    }
+    if host.mono_ns(group.clock) >= deadline
+        || host.wall_ms(group.clock) >= expires
+        || list.len(data) == 0u64
+        || list.len(data) > INGRESS_MAX_FRAME
+        || !front_writer_order(mut group, id, AnswerClose(take data, Some(expires))) {
+        h1_cut_protected(mut group, id, serial)
+        return
+    }
+    if let Some(take held) = map.remove(mut group.h1_readers, id) {
+        let mut conn = take held
+        conn
+            .phase = H1Browser(
+            serial,
+            std.stream.release_deadline(group.clock, Some(expires), deadline),
+            true,
+        )
+        map.insert(mut group.h1_readers, id, take conn)
     }
 }

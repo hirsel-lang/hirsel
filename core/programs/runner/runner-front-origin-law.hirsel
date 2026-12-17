@@ -806,3 +806,183 @@ fn browser_birth_accepts_only_site_credentials() -> Result[(), ()] {
     assert(result.is_err(browser_redirect("//other.test/", code)))
     Ok(())
 }
+
+type BrowserRig {
+    address: Addr,
+    roots: Bytes,
+    certs: std.https.Server,
+    input: ReadHalf,
+    output: WriteHalf,
+    serving: Task[Result[(), StartError]],
+    directory: Task[()],
+}
+
+fn browser_law_start(n: Net, r: Random, tasks: Tasks, clock: Clock) -> BrowserRig waits {
+    let (take directory, take dir_task) = result.unwrap(front_directory(tasks, None))
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0u16), 4u16))
+    let mut l = take listener
+    let client = result.unwrap(host.connect(n, addr, Never))
+    let (take server, _) = result.unwrap(host.accept(mut l, Never))
+    let (take rx, take tx) = net.split(take client)
+    let (take https, address) = result.unwrap(host.listen(n, std.net.localhost(0u16), 8u16))
+    let (take http, _) = result.unwrap(host.listen(n, std.net.localhost(0u16), 8u16))
+    let (e, roots) = origin_law_tls_edge(r, clock, origin_law_names("wire.test"))
+    let (to, from): (Sender[IngressEvent], Receiver[IngressEvent]) = channel.new(64u64)
+    let ready = channel.sender(to)
+    let serving = task.spawn(
+        tasks,
+        bytes 33554432u64,
+        SupervisedEdgeLawJob(
+            session: take server,
+            directory: take directory,
+            to: take to,
+            from: take from,
+            https_listener: Some(take https),
+            http_listener: Some(take http),
+            quic_socket: None,
+            certs: edge_certificates(e),
+            limits: EdgeLimits(connections_max: 4u64, handshakes_max: 2u64),
+            planned: None,
+            tasks,
+            clock,
+            n,
+            r,
+        ),
+        run_supervised_edge_law,
+    )
+    result.unwrap(channel.send(ready, IngressRowsReady))
+    let table = EdgeRoutesTable(
+        catalog: store.StoreId(hi: 1u64, lo: 1u64),
+        position: 1u64,
+        rows: origin_law_routes("wire.test"),
+    )
+    let mut output = take tx
+    assert(send_frame(
+        mut output,
+        link_law_order(4u8, 1u64, None, option.unwrap(encode_edge_routes(table))),
+        INGRESS_ORDER_MAX,
+        Never,
+    ))
+    BrowserRig(
+        address,
+        roots: take roots,
+        certs: edge_certificates(e),
+        input: take rx,
+        output: take output,
+        serving: take serving,
+        directory: take dir_task,
+    )
+}
+
+fn browser_law_site(mut rig: BrowserRig, authority: String, expected: bool, until: Until) waits {
+    let order = link_law_order(10u8, 18u64, None, string.as_bytes(authority))
+    assert(send_frame(mut rig.output, order, INGRESS_ORDER_MAX, until))
+    let answer = option.unwrap(read_frame(mut rig.input, INGRESS_FRAME, until))
+    assert(
+        answer
+            == link_law_order(
+                12u8,
+                18u64,
+                None,
+                if expected {
+                    b"\x01"
+                } else {
+                    b"\x00"
+                },
+            ),
+    )
+}
+
+fn browser_law_reply(
+    mut rig: BrowserRig,
+    opening: Bytes,
+    expires: u64,
+    reply: Bytes,
+    until: Until,
+) waits {
+    let mut order: Bytes = b"\x09"
+    list.append(mut order, list.slice(opening, 1u64, 17u64))
+    std.codec.put_u64(mut order, expires)
+    list.append(mut order, reply)
+    assert(send_frame(mut rig.output, order, INGRESS_ORDER_MAX, until))
+    let stopped = option.unwrap(read_frame(mut rig.input, INGRESS_FRAME, until))
+    assert(
+        stopped[0u64] == 10u8
+            && list.slice(stopped, 1u64, list.len(stopped)) == list.slice(opening, 1u64, 17u64),
+    )
+}
+
+fn browser_law_stop(take rig: BrowserRig) waits {
+    let BrowserRig(serving: take serving, directory: take directory, ..) = take rig
+    let _ = task.cancel_join(take serving)
+    let _ = task.cancel_join(take directory)
+}
+
+@test
+fn browser_supervised_site_and_release(
+    n: Net,
+    clock: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut rig = browser_law_start(n, r, tasks, clock)
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 10000u64))
+    let name = "caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.apps.test"
+    browser_law_site(mut rig, name, true, until)
+    browser_law_site(mut rig, "\(name):444", false, until)
+    browser_law_site(mut rig, "cbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.apps.test", false, until)
+    let sample = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    for expired in [false, true] {
+        let socket = result.unwrap(host.connect(n, rig.address, until))
+        let (
+            take rx,
+            take tx,
+            _,
+        ) = result
+            .unwrap(tls.connect(
+            n,
+            take socket,
+            name,
+            Roots(clone(rig.roots)),
+            ["h2", "http/1.1"],
+            until,
+        ))
+        let mut reader = take rx
+        let mut writer = take tx
+        let head = "POST /hirsel/handoff HTTP/1.1\r\nHost: \(name)\r\nOrigin: https://wire.test\r\nContent-Length: 69\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n"
+        assert(edge_law_send_all(mut writer, string.as_bytes(head), until))
+        assert(edge_law_send_all(mut writer, string.as_bytes("code=\(sample)"), until))
+        let opening = option.unwrap(read_frame(mut rig.input, INGRESS_MAX_FRAME, until))
+        assert(opening[0u64] == 9u8 && list.slice(opening, 17u64, 58u64) == origin_law_key(b'a'))
+        let raw = list.slice(opening, 58u64, list.len(opening))
+        let (
+            carrier,
+            _,
+            _,
+            code,
+        ) = result.unwrap(browser_request(raw, name, "/", ["https://wire.test"]))
+        assert(carrier == BrowserHandoff && code == string.as_bytes(sample))
+        let reply = result.unwrap(browser_redirect("/", code))
+        let expires = if expired {
+            host.wall_ms(clock)
+        } else {
+            host.wall_ms(clock) + 5000u64
+        }
+        browser_law_reply(mut rig, opening, expires, reply, until)
+        let mut received: Bytes = list.new()
+        if expired {
+            if let Ok(count) = host.recv_bounded(mut reader, mut received, 4096u64, until) {
+                assert(count == 0u64)
+            }
+            assert(list.len(received) == 0u64)
+        } else {
+            assert(
+                read_exact(mut reader, mut received, list.len(reply), until) && received == reply,
+            )
+        }
+    }
+    std.https.remove(rig.certs, "*.apps.test")
+    browser_law_site(mut rig, name, false, until)
+    browser_law_stop(take rig)
+    Ok(())
+}
