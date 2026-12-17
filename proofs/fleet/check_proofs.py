@@ -2,7 +2,8 @@
 """Standalone runner for Fleet T1/T2 formal specs and proofs (opt-in, not pre-push).
 
 Checks, by module (--module, a proofs/cells.py cell; --list prints them):
-  1. TLC bounded FleetControl checks, with an Adopt witness and a pair-only claim control.
+  1. TLC bounded FleetControl checks, with an Adopt witness and a pair-only claim control, plus a
+     crash check and a witness that a dead leader's beat is decided after its successor's Adopt.
   2. Veil (Lean 4) all-N inductive fencing proof in proofs/fleet/FleetMoveVeil.lean.
 
 External toolchains live under ~/.local/opt/fleet-formal and /tmp/ref-veil (never in the repo),
@@ -30,10 +31,13 @@ def check_control():
     with tempfile.TemporaryDirectory(prefix="tlc-fleet-") as meta:
         model = HERE / f'{module}.tla'
         for suffix, expect in (('', Expect()), ('Witness', Expect(violation=witness, witness=True)),
-                               ('Negative', Expect(violation=negative, continue_after_violation=True))):
+                               ('Negative', Expect(violation=negative, continue_after_violation=True)),
+                               ('Crash', Expect()),
+                               ('CrashWitness', Expect(violation="NoDelayedBeatAfterTakeover", witness=True))):
             name = module + suffix
             result, outcome = run_tlc(model, HERE / f'{name}.cfg', Path(meta) / name, heap='1g',
-                                      workers=1 if suffix else os.environ.get('TLC_WORKERS', '4'), expect=expect)
+                                      workers=1 if expect.violation else os.environ.get('TLC_WORKERS', '2'),
+                                      expect=expect)
             if outcome is None:
                 print(result.stdout + result.stderr, file=sys.stderr)
                 raise SystemExit(f'{name}: TLC did not produce the expected verdict ({expect})')

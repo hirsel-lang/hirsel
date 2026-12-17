@@ -46,8 +46,18 @@ the election model and Veil proof with `python3 proofs/fleet/check_proofs.py`.
   successor's, and that every Adopt replaces exactly the head its window watched.
   **`FleetControlWitness.cfg`** must reach a successful Adopt. **`FleetControlNegative.cfg`**
   checks the pair alone (`expect_progress = None`) and must violate only
-  `AdoptReplacesWatchedHead`. The law `fleet_control_election_laws.hirsel` drives the
-  same election loop against the S3 simulator.
+  `AdoptReplacesWatchedHead`. **`FleetControlCrash.cfg`** adds one process crash in any
+  role at two controllers: a head PUT already sent stays in flight and is decided later, and
+  its reply reaches only the incarnation that sent it, never the restarted process. The
+  crash check keeps the original invariants and adds `CrashedWriteFenced`, which says that a
+  crashed process's PUT never applies after a successor's write.
+  **`FleetControlCrashWitness.cfg`** must reach a leader that crashes with a beat in flight
+  and restarts, a successor's applied Adopt, and only then the bucket's refusal of the old beat.
+  The model abstracts `elect_controller_checked` and Store open (If-Match on the head ETag).
+  It does not cover the S3 client or Store code, clock skew, more than one crash, or three
+  controllers under crash. Safety rests on ETag fencing alone: delivering the old reply to
+  the new process breaks no invariant. The law `fleet_control_election_laws.hirsel` drives
+  the same election loop against the S3 simulator.
 - **`FleetMoveVeil.lean`**: Veil (Lean 4) all-`N`, unbounded-epoch inductive fencing proof over
   uninterpreted `type node`. `#check_invariants` discharges seven safety properties and six
   inductive invariants.
