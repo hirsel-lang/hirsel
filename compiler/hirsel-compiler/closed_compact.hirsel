@@ -1,0 +1,275 @@
+// Compact CoreIR for closed, single-unit worker packages. Keep the guest
+// registry format and its artifact identity separate from the module wire.
+fn core_string(mut out: Bytes, s: String) {
+    let b = string.as_bytes(s)
+    compact_number(mut out, list.len(b))
+    list.append(mut out, b)
+}
+
+fn worker_path(mut out: Bytes, m: source.syntax.Module, function: u32) {
+    let f = m.functions[int.widen(function)]
+    core_string(mut out, "hirsel.ai/guest_eval")
+    core_string(mut out, "1")
+    list.push(mut out, 1u8)
+    core_string(mut out, m.units[int.widen(f.unit)].name)
+    core_string(mut out, check.token_text(m, f.name))
+}
+
+fn core_shape(
+    mut out: Bytes,
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+) -> Result[(), Issue] {
+    if t == types.STRING || t == check.NONE {
+        core_string(
+            mut out,
+            if t == types.STRING {
+                "String"
+            } else {
+                "Bytes"
+            },
+        )
+        list.push(
+            mut out,
+            if t == types.STRING {
+                1u8
+            } else {
+                0u8
+            },
+        )
+        list.append(mut out, [0u8, 0, 0, 0, 1]) // hints, own, address, record, one field
+        core_string(mut out, "")
+        list.append(mut out, [4u8, 0, 6]) // Seq(Scalar(U8))
+    } else {
+        let types.RecordOf(r) = c.tys[int.widen(t)] else {
+            return Error(Layout(t))
+        }
+        let rec = m.records[int.widen(r)]
+        core_string(mut out, check.token_text(m, rec.name))
+        list.append(mut out, [0u8, 0, 0, 0, 0])
+        compact_index(mut out, rec.fields.len)
+        for k in check.low(rec.fields) .. check.high(rec.fields) {
+            core_string(mut out, check.token_text(m, m.fields[k].name))
+            list.append(mut out, [0u8, tag(c.field_ty[k])?])
+        }
+    }
+    // Finalizer, clone, codecs, grant, send, held
+    list.append(mut out, [0u8, 0, 0, 0, 0, 1, 0])
+    Ok(())
+}
+
+fn core_types(
+    mut out: Bytes,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+) -> Result[Bytes, Issue] {
+    let mut tys: List[u32] = []
+    list.fill(mut tys, int.widen(ids.rows), check.NONE)
+    list.fill(mut ids.shapes, int.widen(ids.rows), check.NONE)
+    for i in 0u64 .. list.len(c.tys) {
+        let t: u32 = int.narrow(i)
+        if let Some(layout) = map.get(ids.fixed, t) {
+            tys[int.widen(layout.row)] = t
+        }
+    }
+    let mut shapes: Bytes = []
+    let mut pointers: Bytes = []
+    let mut count = 0u32
+    let mut raw = 0u64
+    for i in 0u64 .. list.len(tys) {
+        let row: u32 = int.narrow(i)
+        if row == 1 {
+            list.append(mut pointers, [0u8, 0, 0, 6]) // scalar u8 place
+        } else if row == ids.storage {
+            list.append(mut pointers, [3u8, 4, 0, 6]) // byte storage
+        } else if raw < list.len(ids.raw_text) && ids.raw_text[raw] == row {
+            list.push(mut pointers, 4u8)
+            compact_number(mut pointers, raw)
+            raw += 1
+        } else {
+            if row != 0 && tys[i] == check.NONE {
+                return Error(Layout(row))
+            }
+            core_shape(mut shapes, m, c, tys[i])?
+            ids.shapes[i] = count
+            list.append(mut pointers, [0u8, 1])
+            compact_index(mut pointers, count)
+            count += 1
+        }
+    }
+    core_table(mut out, count, shapes)
+    Ok(take pointers)
+}
+
+fn core_signature(
+    mut out: Bytes,
+    c: check.Checked,
+    ids: Indices,
+    sig: check.Signature,
+) -> Result[(), Issue] {
+    let mut count = 0u32
+    for t in sig.params {
+        if t != types.UNIT {
+            count += 1
+        }
+    }
+    compact_index(mut out, count)
+    for i in 0u64 .. list.len(sig.params) {
+        let t = sig.params[i]
+        if sig.modes[i] != source.syntax.PLAIN {
+            return Error(Mode(sig.modes[i]))
+        }
+        if t == types.UNIT {
+            continue
+        }
+        if let Some(layout) = declared(c, ids, t) {
+            list.append(mut out, [1u8, 1])
+            compact_index(mut out, ids.shapes[int.widen(layout.row)])
+            list.push(mut out, 1u8)
+        } else {
+            list.append(mut out, [0u8, 0, tag(t)?])
+        }
+    }
+    if let Some(layout) = declared(c, ids, sig.result) {
+        list.append(mut out, [0u8, 1])
+        compact_index(mut out, ids.shapes[int.widen(layout.row)])
+    } else if sig.result == types.UNIT {
+        list.append(mut out, [0u8, 0])
+    } else {
+        list.append(mut out, [1u8, 0, 0, tag(sig.result)?, 0])
+    }
+    list.append(mut out, [0u8, 0])
+    Ok(())
+}
+
+fn core_imports(mut out: Bytes, ids: Indices) {
+    if ids.release != check.NONE {
+        // ReleaseStaticBytes and ByteCapacity
+        list.append(mut out, [1u8, 0, 0, 9, 0, 0, 0, 0])
+        list.append(mut out, [1u8, 0, 0, 9, 1, 0, 0, 9, 0, 0, 0])
+    }
+    if ids.work != check.NONE {
+        list.append(mut out, [3u8, 0, 0, 9, 0, 0, 9, 0, 0, 9, 0, 0, 0, 0])
+    }
+    for raw in ids.raw_text {
+        // StaticString reads a typed static and returns a storage token and capacity.
+        list.append(mut out, [2u8, 0, 1])
+        compact_index(mut out, raw)
+        list.append(mut out, [0u8, 0, 9, 2, 0, 1])
+        compact_index(mut out, ids.storage)
+        list.append(mut out, [0u8, 0, 9, 0, 0, 0])
+    }
+}
+
+fn compact_worker(
+    m: source.syntax.Module,
+    c: check.Checked,
+    paths: List[String],
+    entry: u32,
+) -> Result[Bytes, Issue] {
+    let graph = match pack_export.guest_graph(m, c, paths, entry) {
+        Ok(take g) => take g,
+        Error(e) => return Error(Admission(take e)),
+    }
+    let sig = view c.signatures[int.widen(entry)]
+    if list.len(sig.params) != 1
+        || !octets(c, sig.result)
+        || sig.params[0] != sig.result
+        || !list.is_empty(graph.adapters)
+        || !list.is_empty(graph.lifted)
+        || !list.is_empty(graph.descriptors) {
+        return Error(Entry(entry))
+    }
+    let mut ids = indices(m, c, graph, paths, true)?
+    if list.len(ids.raw_text) != list.len(ids.lengths) {
+        return Error(Entry(entry))
+    }
+    let mut out: Bytes = []
+    compact_index(mut out, ids.functions[int.widen(entry)])
+    list.append(mut out, [255u8, 73, 82, 84, 14, 0])
+    compact_index(mut out, ids.direct)
+    for k in 0u64 .. list.len(graph.members) {
+        let function = graph.members[k]
+        let f = m.functions[int.widen(function)]
+        if f.unit != 0 || option.is_some(map.get(ids.templates, int.narrow::[u64, u32](k))) {
+            return Error(Unbound(function))
+        }
+        for j in graph.starts[k] .. int.widen::[u32, u64](f.body.index) + 1 {
+            if grows(c.kind[j])
+                || option.is_some(types.inline_parts(c.tys, c.types[j]))
+                || c.kind[j] == check.OF_BYTES
+                || c.kind[j] == check.SAME_WORDS
+                || option.is_some(map.get(c.formats, int.narrow::[u64, u32](j))) {
+                return Error(Expression(int.narrow(j)))
+            }
+        }
+        worker_path(mut out, m, function)
+    }
+    let pointers = core_types(mut out, m, c, mut ids)?
+    compact_number(mut out, list.len(ids.lengths))
+    list.append(mut out, ids.statics)
+    compact_number(mut out, int.widen(ids.static_string) + list.len(ids.raw_text))
+    for function in graph.members {
+        core_signature(mut out, c, ids, c.signatures[int.widen(function)])?
+    }
+    core_imports(mut out, ids)
+    core_table(mut out, ids.rows, pointers)
+    compact_index(mut out, ids.direct)
+    for function in graph.members {
+        worker_path(mut out, m, function)
+        list.append(mut out, [0u8, 0]) // monomorphic, no dictionaries
+    }
+    compact_index(mut out, ids.direct)
+    for function in graph.members {
+        let n = ids.functions[int.widen(function)]
+        compact_index(mut out, n)
+        compact_index(mut out, n)
+        list.push(mut out, 1u8)
+        let data = emit_body(m, c, ids, function)?
+        list.append(mut out, data)
+        list.append(mut out, [0u8, 0, 0])
+    }
+    list.append(mut out, [0u8, 0])
+    Ok(take out)
+}
+
+pub fn worker_package(
+    name: String,
+    domain: String,
+    take raw: Bytes,
+) -> Result[(Bytes, Bytes), Issue] {
+    let n = list.len(raw)
+    let Ok(take m) = check.read_units(take raw, [clone(name)], [n], 16777216) else {
+        return Error(Entry(check.NONE))
+    }
+    let mut module = take m
+    let Ok(take c) = check.check(mut module) else {
+        return Error(Entry(check.NONE))
+    }
+    let Some(rows) = map.get(module.symbols, b"worker") else {
+        return Error(Entry(check.NONE))
+    }
+    let mut root = check.NONE
+    for row in rows {
+        if row.unit == 0 && row.kind == source.syntax.FUNCTION_NAME {
+            if root != check.NONE
+                || module.functions[int.widen(row.row)].visibility != source.syntax.PUBLIC {
+                return Error(Entry(row.row))
+            }
+            root = row.row
+        }
+    }
+    if root == check.NONE {
+        return Error(Entry(root))
+    }
+    let code = compact_worker(module, c, ["hirsel.ai/guest_eval@1/\(name)"], root)?
+    let mut framed: Bytes = []
+    let label = string.as_bytes(domain)
+    list.put_word_le(mut framed, list.len(label))
+    list.append(mut framed, label)
+    list.put_word_le(mut framed, list.len(code))
+    list.append(mut framed, code)
+    Ok((standalone.sha256_bytes(framed), take code))
+}

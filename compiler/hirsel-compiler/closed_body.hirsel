@@ -1,6 +1,8 @@
-// Buffers are the v4 tables themselves. Allocate each value and place at its
-// checked type, so a frame price never depends on native register allocation.
+// Allocate each value and place at its checked type so a frame price never
+// depends on native register allocation.
 type Writer {
+    compact: bool,
+    core: CompactBody,
     values: Bytes,
     slots: Bytes,
     addresses: Bytes,
@@ -44,19 +46,33 @@ fn pointer(mut w: Writer, row: u32) -> u32 {
     let n = w.registers
     w.registers += 1
     list.push(mut w.values, 1u8)
-    list.put_word_le(mut w.values, row)
+    index_word(mut w.values, row, w.compact)
     n
 }
 
 fn block(mut w: Writer) -> u32 {
     let id: u32 = int.narrow(list.len(w.blocks))
     list.push(mut w.blocks, list.new())
+    if w.compact {
+        list.push(mut w.core.terms, list.new())
+        list.push(mut w.core.params, (0u32, 0u32))
+        list.push(mut w.core.counts, 0u32)
+    }
     id
 }
 
 fn start(mut w: Writer, id: u32, params: u32) {
     w.terminated = false
     w.here = int.widen(id)
+    if w.compact {
+        w.instructions = 0
+        let mut values: List[u32] = []
+        for k in 0u32 .. params {
+            list.push(mut values, k)
+        }
+        core_params(mut w, values)
+        return
+    }
     list.put_word_le(mut w.blocks[w.here], params)
     for k in 0u32 .. params {
         list.put_word_le(mut w.blocks[w.here], k)
@@ -83,19 +99,37 @@ fn step(mut w: Writer) {
 
 fn end(mut w: Writer, code: u8) {
     w.terminated = true
+    if w.compact {
+        w.core.counts[w.here] = w.instructions
+        list.push(mut w.core.terms[w.here], code - 64)
+        return
+    }
     list.set_word_le(mut w.blocks[w.here], w.count, w.instructions)
     list.push(mut w.blocks[w.here], code)
 }
 
 fn byte(mut w: Writer, b: u8) {
-    list.push(mut w.blocks[w.here], b)
+    if w.compact && w.terminated {
+        list.push(mut w.core.terms[w.here], b)
+    } else {
+        list.push(mut w.blocks[w.here], b)
+    }
 }
 
 fn id(mut w: Writer, n: u32) {
-    list.put_word_le(mut w.blocks[w.here], n)
+    if w.compact && w.terminated {
+        compact_index(mut w.core.terms[w.here], n)
+    } else {
+        index_word(mut w.blocks[w.here], n, w.compact)
+    }
 }
 
 fn edge(mut w: Writer, target: u32) {
+    if w.compact {
+        let n = core_edge(mut w, target, [])
+        id(mut w, n)
+        return
+    }
     id(mut w, target)
     id(mut w, 0)
 }
@@ -104,20 +138,29 @@ fn literal(mut w: Writer, ty: u32, bits: u64) -> Result[u32, Issue] {
     let dst = register(mut w, ty)?
     op(mut w, 0)
     id(mut w, dst)
-    list.put_word_le(mut w.blocks[w.here], bits)
+    operand_bits(mut w, bits)
     Ok(dst)
 }
 
 fn path(mut w: Writer, base: u8, root: u32, field: Option[u8]) -> u32 {
     let dst = w.paths
     w.paths += 1
-    list.push(mut w.addresses, base)
-    list.put_word_le(mut w.addresses, root)
-    if let Some(k) = field {
-        list.put_word_le(mut w.addresses, 1u32)
-        list.append(mut w.addresses, [6u8, k])
+    if w.compact {
+        if let Some(k) = field {
+            core_address(mut w, base, root, 1)
+            list.append(mut w.core.steps, [6u8, k])
+        } else {
+            core_address(mut w, base, root, 0)
+        }
     } else {
-        list.put_word_le(mut w.addresses, 0u32)
+        list.push(mut w.addresses, base)
+        list.put_word_le(mut w.addresses, root)
+        if let Some(k) = field {
+            list.put_word_le(mut w.addresses, 1u32)
+            list.append(mut w.addresses, [6u8, k])
+        } else {
+            list.put_word_le(mut w.addresses, 0u32)
+        }
     }
     op(mut w, 11)
     id(mut w, dst)
@@ -128,7 +171,15 @@ fn path(mut w: Writer, base: u8, root: u32, field: Option[u8]) -> u32 {
 fn declared_place(mut w: Writer, base: u8, root: u32, row: u32) -> u32 {
     let dst = path(mut w, base, root, None)
     list.push(mut w.addresses, 1u8)
-    list.put_word_le(mut w.addresses, row)
+    index_word(
+        mut w.addresses,
+        if w.compact {
+            w.core.shapes[int.widen(row)]
+        } else {
+            row
+        },
+        w.compact,
+    )
     dst
 }
 
@@ -142,7 +193,15 @@ fn declared_slot(mut w: Writer, row: u32, size: u64) -> u32 {
     let n = w.places
     w.places += 1
     list.push(mut w.slots, 1u8)
-    list.put_word_le(mut w.slots, row)
+    index_word(
+        mut w.slots,
+        if w.compact {
+            w.core.shapes[int.widen(row)]
+        } else {
+            row
+        },
+        w.compact,
+    )
     w.held += size
     op(mut w, 14)
     id(mut w, n)
@@ -227,6 +286,8 @@ fn binary(mut w: Writer, operator: u8, ty: u32, a: u32, b: u32) -> Result[u32, I
 
 fn writer(base: u32) -> Writer {
     Writer(
+        compact: false,
+        core: empty_core(),
         values: list.new(),
         slots: list.new(),
         addresses: list.new(),
@@ -297,6 +358,10 @@ fn body_at(
     lifted: Option[u32],
 ) -> Result[Bytes, Issue] {
     let mut w = writer(base)
+    if ids.compact {
+        w.compact = true
+        w.core.shapes = clone(ids.shapes)
+    }
     if lifted == None {
         w.function = number
         if let Some(template) = map.get(ids.templates, number) {
@@ -418,11 +483,21 @@ fn returned(mut w: Writer, v: u32) {
     // stack intact for any sibling branch that continues after this edge.
     drop_live_text(mut w, 0)
     end(mut w, 67)
+    if w.compact {
+        let at = w.core.value_count
+        id(mut w, at)
+        if v != check.NONE {
+            compact_index(mut w.core.values, v)
+            w.core.value_count += 1
+        }
+    }
     if v == check.NONE {
         id(mut w, 0)
     } else {
         id(mut w, 1)
-        id(mut w, v)
+        if !w.compact {
+            id(mut w, v)
+        }
     }
 }
 
@@ -535,7 +610,7 @@ fn apply_call(
         let null = pointer(mut w, ENV)
         op(mut w, 0)
         id(mut w, null)
-        list.put_word_le(mut w.blocks[w.here], 0u64)
+        operand_bits(mut w, 0u64)
         null
     } else {
         check.NONE
@@ -579,12 +654,12 @@ fn emit_call(
             result = declared_slot(mut w, layout.row, layout.size)
         }
         list.push(mut operands, 1u8)
-        list.put_word_le(mut operands, result)
+        index_word(mut operands, result, w.compact)
         n += 1
     }
     if env != check.NONE {
         list.push(mut operands, 0u8)
-        list.put_word_le(mut operands, env)
+        index_word(mut operands, env, w.compact)
         n += 1
     }
     for k in 0u64 .. list.len(sig.params) {
@@ -596,14 +671,14 @@ fn emit_call(
         if let Some(layout) = declared(c, ids, t) {
             let addr = declared_place(mut w, 1, v, layout.row)
             list.push(mut operands, 1u8)
-            list.put_word_le(mut operands, addr)
+            index_word(mut operands, addr, w.compact)
         } else if sig.modes[k] == source.syntax.MUT {
             let addr = place(mut w, 1, v, None, t)?
             list.push(mut operands, 1u8)
-            list.put_word_le(mut operands, addr)
+            index_word(mut operands, addr, w.compact)
         } else {
             list.push(mut operands, 0u8)
-            list.put_word_le(mut operands, v)
+            index_word(mut operands, v, w.compact)
         }
         n += 1
     }
@@ -633,6 +708,21 @@ fn invoke(
     ty: u32,
     dest: bool,
 ) -> Result[u32, Issue] {
+    if w.compact {
+        if kind != 0 {
+            return Error(Unbound(callee))
+        }
+        let mut target: Bytes = [0u8]
+        compact_index(mut target, callee)
+        let mut results: List[u32] = []
+        let mut value = check.NONE
+        if !dest && ty != types.UNIT {
+            value = register(mut w, ty)?
+            list.push(mut results, value)
+        }
+        core_call(mut w, target, signature, n, operands, results, true)
+        return Ok(value)
+    }
     op(mut w, 17)
     byte(mut w, kind)
     id(mut w, callee)
@@ -830,6 +920,17 @@ fn expression_to(
             Ok(v)
         },
         Literal(..) if t == types.STRING => static_value(ids, mut w, x),
+        Literal(..) if octets(c, t) => bytes_literal(ids, mut w, x, output),
+        Unary(op: operator, operand: v, ..) if operator == source.syntax.NOT && t == types.BOOL => {
+            let input = expression(m, c, ids, mut w, v)?
+            let dst = register(mut w, t)?
+            op(mut w, 4)
+            id(mut w, dst)
+            byte(mut w, 1)
+            id(mut w, input)
+            byte(mut w, 0)
+            Ok(dst)
+        },
         Call(args: args, ..) if c.kind[i] == check.CODE_CALLABLE => {
             let input = m.args[check.low(args)].value
             let desc = expression(m, c, ids, mut w, input)?
