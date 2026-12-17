@@ -249,6 +249,7 @@ impl HostOp {
             | Self::PacketMask
             | Self::MlKemShared
             | Self::PlaceLinkAccept
+            | Self::PlaceHosted
             | Self::PlaceLinkSend
             | Self::PlaceLinkRecv
             | Self::PlaceLinkClose

@@ -5,6 +5,7 @@ pub(super) const SEED: u8 = 4;
 pub(super) const PUBLISH: u8 = 5;
 pub(super) const STAGE_ASSETS: u8 = 14;
 pub(super) const INSPECT: u8 = 15;
+pub(super) const HOSTED: u8 = 21;
 pub(super) const INTENT_IN_DOUBT: u8 = 25;
 pub(super) const UPGRADE: u8 = 6;
 pub(super) const RESOLVE_CUT: u8 = 7;

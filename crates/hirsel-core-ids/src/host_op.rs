@@ -188,6 +188,8 @@ host_ops! {
     HUB_CALL = 223,
     CHILD_CALL = 224,
     PLACE_LINK_OPEN = 225,
+    /// One hosted application request on the serving run's own places stream.
+    PLACE_HOSTED = 168,
     PLACE_LINK_SEND = 226,
     PLACE_LINK_RECV = 227,
     PLACE_LINK_ACCEPT = 228,

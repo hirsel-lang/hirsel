@@ -3685,6 +3685,9 @@ closure. The launcher then passes it the `places` stream even without a `Places`
 `PLACE_LINK_ACCEPT`, `PLACE_LINK_CLOSE`) open a link, carry one protocol frame each,
 accept one and close one or both sides (mask `1` inbound, `2` outbound, `3` both).
 Closing never waits or allocates, and closing a closed side does nothing.
+Host operation 168 (`PLACE_HOSTED`) needs no grant. It takes the run's serving entry and
+exactly one kind-21 hosted application frame, sends it on the run's own `places` stream,
+and refuses every other frame without sending it.
 
 `Places(parameter: "sessions", class: "session_pool")` uses that same call path to
 the Hub's registry. The source template needs the reviewed binding and the target

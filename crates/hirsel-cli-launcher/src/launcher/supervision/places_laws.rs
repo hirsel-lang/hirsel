@@ -103,6 +103,54 @@ fn only_attributed_hub_grant_checks_reach_the_catalog() {
     }
 }
 
+#[test]
+fn only_the_exact_hosted_frame_is_forwarded_under_the_sending_child() {
+    use super::{Child, ChildNotice, Conn, Event, PlacesStream};
+    use crate::launcher::ready::Readiness;
+    use crate::launcher::session::{Group, Role};
+    use std::os::unix::net::UnixStream;
+
+    let poll = Readiness::new().unwrap();
+    let child = Child {
+        group: Group {
+            name: "caller".into(),
+            incarnation: 3,
+        },
+        role: Role::Serving(9),
+    };
+    let hosted = frame(&[&[21], &3u64.to_le_bytes(), b"ask"]);
+    let tailed = frame(&[&hosted, &3u64.to_le_bytes()]);
+    let short = hosted[..hosted.len() - 1].to_vec();
+    let unknown = frame(&[&[22], &3u64.to_le_bytes(), b"ask"]);
+    for (sent, forwarded) in [
+        (hosted, true),
+        (tailed, false),
+        (short, false),
+        (unknown, false),
+    ] {
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut relay = PlacesStream::new(
+            Conn::new(&poll, server).unwrap(),
+            hirsel_launch::PlacesService {
+                called: Vec::new(),
+                params: vec![(3, "books".into())],
+                seed: false,
+            },
+        );
+        let mut notices = Vec::new();
+        relay.take(&child, sent.clone(), None, &mut notices);
+        if forwarded {
+            assert!(matches!(notices.as_slice(),
+                [ChildNotice::Event(Event::PlacesAsked(c, 0, name, body))]
+                if c == &child && name.is_empty() && body == &sent));
+            assert!(relay.conn.output.is_empty());
+        } else {
+            assert!(notices.is_empty());
+            assert_eq!(relay.conn.output, [1, 0, 0, 0, 0, 0, 0, 0, 4]);
+        }
+    }
+}
+
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len())
         .step_by(2)

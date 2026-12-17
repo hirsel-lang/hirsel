@@ -11,6 +11,8 @@ const REQUEST_BYTES: usize = super::super::session::MAX_FRAME - (1 << 20);
 
 const SEED: u8 = 4;
 
+const HOSTED: u8 = 21;
+
 const DENIED: u8 = 4;
 
 const UNAVAILABLE: u8 = 5;
@@ -438,6 +440,15 @@ impl PlacesStream {
                 None => return self.reply(&[DENIED]),
             },
             Some(None) if body[0] == SEED && self.grants.seed => String::new(),
+            Some(None)
+                if body[0] == HOSTED
+                    && body.get(1..9).is_some_and(|len| {
+                        u64::from_le_bytes(len.try_into().expect("eight bytes"))
+                            == (body.len() - 9) as u64
+                    }) =>
+            {
+                String::new()
+            }
             Some(None) => return self.reply(&[DENIED]),
         };
         self.asked = Some(n);

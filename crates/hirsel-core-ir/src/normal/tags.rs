@@ -915,6 +915,7 @@ tags!(wide HostOp {
     256 => SharedHints,
     257 => SharedTakeSelected,
     258 => SharedAbortWriter,
+    259 => PlaceHosted,
 });
 
 tags!(RaiseCause {

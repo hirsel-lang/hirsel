@@ -174,6 +174,11 @@ HirselCoreHostOutcome hirsel_core_place_link_close(HirselCoreContext *, uint64_t
     uint64_t mask, uint64_t site);
 HirselCoreHostOutcome hirsel_core_places_call(HirselCoreContext *, uint64_t places,
     const HirselCoreView *input, HirselCoreBuffer *output, uint64_t site);
+/* One hosted application request on the serving run's own places stream: `entry` is the
+   run's serving entry and `input` exactly `[21] ++ LE64(len) ++ body`; any other frame is
+   Denied unsent. `value` is the answer's tag and `output` its payload. */
+HirselCoreHostOutcome hirsel_core_place_hosted(HirselCoreContext *, uint64_t entry,
+    const HirselCoreView *input, HirselCoreBuffer *output, uint64_t site);
 HirselCoreHostOutcome hirsel_core_places_narrow(HirselCoreContext *, uint64_t places,
     const HirselCoreView *prefix, uint64_t drop_remove, uint64_t site);
 HirselCoreHostOutcome hirsel_core_places_scope(HirselCoreContext *, uint64_t places, uint64_t part,

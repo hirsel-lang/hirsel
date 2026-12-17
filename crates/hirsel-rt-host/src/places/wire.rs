@@ -3,7 +3,10 @@
 //! decides scope and base, and the launcher mints the carrier. An accept takes the next
 //! `81` offer. Each link gets the run's next ordinal when its op retires; send and receive
 //! carry one frame per op on the link that ordinal names.
-use super::{Call, DENIED, Designation, OK, Outgoing, Partition, Slot, UNAVAILABLE, carrier, link};
+use super::{
+    Call, DENIED, Designation, HOSTED, OK, Outgoing, Partition, Slot, UNAVAILABLE, carrier, link,
+    take_field,
+};
 use crate::{
     entry,
     net::{Address, NetworkRequest, Rules},
@@ -520,6 +523,47 @@ pub unsafe extern "C" fn hirsel_core_place_link_recv(
             .as_ref()
             .map_or(&[][..], carrier::Frame::bytes);
         crate::host_ops::install_reply(context, frame, output, outcome)
+    }
+}
+
+/// Send one hosted application request, exactly `[21] ‖ LE64(len) ‖ body`, on the serving
+/// run's own places stream and install the answer's payload; the value is its tag. The
+/// launcher names the caller from the stream. `Denied` (4) for another operand, a reader
+/// or any other frame, none of which is sent, and `Unavailable` (5) without a stream,
+/// under recording, or when the answer is lost.
+///
+/// # Safety
+/// The task lends its serving entry, the request and an empty reply carrier.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_place_hosted(
+    context: *mut Context,
+    entry: u64,
+    input: *const View,
+    output: *mut Buffer,
+    site: u64,
+) -> Outcome {
+    unsafe {
+        let Some(startup) = crate::runner_bindings::serving_input(context, entry) else {
+            return status(DENIED as u8);
+        };
+        let exact = bytes(input).split_first().is_some_and(|(tag, mut rest)| {
+            *tag == HOSTED && take_field(&mut rest).is_some() && rest.is_empty()
+        });
+        if startup.reader() || !exact {
+            return status(DENIED as u8);
+        }
+        let Some((d, provider)) = service(context) else {
+            return status(UNAVAILABLE);
+        };
+        let mut call = Call::new(Outgoing::Management(bytes(input).to_vec()));
+        let outcome = issue(context, d, provider, &mut call, site);
+        if outcome.status != 0 {
+            return outcome;
+        }
+        if outcome.error != IoError::OK {
+            return status(UNAVAILABLE);
+        }
+        crate::host_ops::install_reply(context, &call.reply, output, outcome)
     }
 }
 

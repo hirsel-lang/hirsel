@@ -84,8 +84,8 @@ pub use tier0_accounting_check::{
 #[cfg(feature = "unit-check")]
 pub use tier0_close_check::check_tier0_bidirectional_close_progress_and_teardown;
 pub use wire::{
-    hirsel_core_place_link_accept, hirsel_core_place_link_close, hirsel_core_place_link_open,
-    hirsel_core_place_link_recv, hirsel_core_place_link_send,
+    hirsel_core_place_hosted, hirsel_core_place_link_accept, hirsel_core_place_link_close,
+    hirsel_core_place_link_open, hirsel_core_place_link_recv, hirsel_core_place_link_send,
 };
 #[cfg(feature = "unit-check")]
 pub use wire_check::check_link_ops_225_to_228;
@@ -152,6 +152,7 @@ fn valid_management_reply(request: Option<u8>, tag: u8, reply: &[u8]) -> bool {
         }
         Some(ENSURE_FROM) => fork::valid_fork_reply(tag, reply),
         Some(RESOLVE_CUT) => fork::valid_resolve_cut_reply(tag, reply),
+        Some(HOSTED) => tag == OK || (matches!(tag, 2 | 4 | 5) && reply.is_empty()),
         _ if tag == FULL => valid_full(reply),
         Some(ENSURE) if tag == 0x18 => reply.is_empty(),
         _ => tag <= LAST_TAG,

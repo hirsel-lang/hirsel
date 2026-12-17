@@ -280,6 +280,7 @@ macro_rules! native_imports {
             hirsel_core_packet_open_into Provider,
             hirsel_core_packet_seal Provider,
             hirsel_core_packet_seal_into Provider,
+            hirsel_core_place_hosted Provider,
             hirsel_core_place_link_accept Provider,
             hirsel_core_place_link_close Provider,
             hirsel_core_place_link_open Provider,

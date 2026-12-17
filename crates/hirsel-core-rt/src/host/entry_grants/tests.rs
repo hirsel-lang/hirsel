@@ -422,7 +422,10 @@ fn tier0_link_bidirectional_close_progress_and_teardown_law() -> std::io::Result
 #[test]
 fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io::Result<()> {
     use hirsel_core_ids::launch::exchange::{Carrier, Exchange, LinkKind, LinkSource, Message};
-    use hirsel_rt_host::places::{hirsel_core_place_link_accept, hirsel_core_place_link_send};
+    use hirsel_rt_host::places::{
+        hirsel_core_place_hosted, hirsel_core_place_link_accept, hirsel_core_place_link_send,
+    };
+    const HOSTED_ASK: &[u8] = &[21, 3, 0, 0, 0, 0, 0, 0, 0, b'a', b's', b'k'];
     use hirsel_rt_kernel::{
         Context,
         process::{Config, MainResult, View},
@@ -484,7 +487,19 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
     .encode()
     .unwrap();
     peer.write_all(&offer)?;
-    drop(peer);
+    let hosted_peer = std::thread::spawn(move || -> std::io::Result<()> {
+        use std::io::Read;
+        for answer in [&[2][..], &[0, b'o', b'k'][..]] {
+            let mut size = [0; 8];
+            peer.read_exact(&mut size)?;
+            let mut frame = vec![0; u64::from_le_bytes(size) as usize];
+            peer.read_exact(&mut frame)?;
+            assert_eq!(frame, HOSTED_ASK);
+            peer.write_all(&(answer.len() as u64).to_le_bytes())?;
+            peer.write_all(answer)?;
+        }
+        Ok(())
+    });
 
     unsafe extern "C" fn accept_only_entry(
         context: *mut Context,
@@ -540,6 +555,40 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
         let sent = unsafe { hirsel_core_place_link_send(context, ordinal, &raw const frame, 0) };
         assert_eq!((sent.status, sent.error, sent.value), (0, IoError::OK, 0));
 
+        // Only this run's entry sends, and only the exact hosted frame; the peer fails
+        // the run on any other frame it receives.
+        let hosted = |operand: u64, ask: &[u8]| {
+            let ask = View {
+                data: ask.as_ptr(),
+                len: ask.len(),
+            };
+            let mut reply = Buffer {
+                data: std::ptr::null_mut(),
+                len: 0,
+                capacity: 0,
+            };
+            let outcome = unsafe {
+                hirsel_core_place_hosted(context, operand, &raw const ask, &raw mut reply, 0)
+            };
+            assert_eq!((outcome.status, outcome.error), (0, IoError::OK));
+            let payload = if reply.len == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(reply.data, reply.len) }.to_vec()
+            };
+            (outcome.value, payload)
+        };
+        let mut tailed = HOSTED_ASK.to_vec();
+        tailed.push(0);
+        let mut other = HOSTED_ASK.to_vec();
+        other[0] = 22;
+        assert_eq!(hosted(args, HOSTED_ASK), (4, Vec::new()));
+        assert_eq!(hosted(entry, &tailed), (4, Vec::new()));
+        assert_eq!(hosted(entry, &other), (4, Vec::new()));
+        assert_eq!(hosted(entry, &HOSTED_ASK[..11]), (4, Vec::new()));
+        assert_eq!(hosted(entry, HOSTED_ASK), (2, Vec::new()));
+        assert_eq!(hosted(entry, HOSTED_ASK), (0, b"ok".to_vec()));
+
         // Peer closed after the offer -> next accept answers Gone (3).
         let mut eof = Buffer {
             data: std::ptr::null_mut(),
@@ -558,6 +607,7 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
         unsafe { run_contained_worker(&execution, &config_ok, accept_only_entry) },
         Ok(0)
     );
+    hosted_peer.join().expect("hosted peer")?;
 
     // 2. A run without `accepts_place_links` refuses the places stream at open, and
     //    without a stream refuses op 228 with Unavailable (5).
