@@ -10,6 +10,14 @@ import subprocess
 import bootstrap
 
 
+# Take every file in each supplied module, in manifest order. The codec
+# uses std.string, whose full implementation also needs list and char.
+GUEST_MODULES = frozenset({
+    "codec", "codec_mismatch", "codec_sink", "codec_storage", "utf8", "int",
+    "key_sink", "sha256", "float", "crc64avro", "guest", "string", "char", "list",
+})
+
+
 def worker_sources(compiler=bootstrap.PACKAGE):
     """The reader program itself requires Args and standard streams."""
     reader = compiler.parent / "hirsel-read-source"
@@ -64,6 +72,8 @@ def worker_identity(producer, sources, workspace, standard, core):
             if logical in seen:
                 raise bootstrap.Refused(f"duplicate worker input: {logical}")
             seen.add(logical)
+            if prefix == "core/std" and unit in GUEST_MODULES:
+                unit = f"guest:{unit}"
             for field in (logical.encode(), unit.encode(), data):
                 digest.update(len(field).to_bytes(8, "little"))
                 digest.update(hashlib.sha256(field).digest())
@@ -111,20 +121,18 @@ def stage_reference(root, compiler=bootstrap.PACKAGE):
     for name in ("guest_inputs.hirsel", "guest_overlay_laws.hirsel"):
         shutil.copyfile(compiler / "tests" / name, package / name)
         tests.append(f'            ("{name}", "laws"),')
-    modules = {"codec", "codec_mismatch", "codec_sink", "codec_storage", "utf8", "int",
-               "key_sink", "sha256", "float", "crc64avro", "guest"}
     inputs = []
     found = set()
     for path, module, data in standard:
-        if module not in modules:
+        if module not in GUEST_MODULES:
             continue
         found.add(module)
         literal = "".join(f"\\x{b:02x}" for b in data)
         digest = ", ".join(str(b) for b in hashlib.sha256(data).digest())
         inputs.append(f'    guest_worker.StandardSource(path: "{path}", module: "{module}", '
                       f'digest: [{digest}], text: b"{literal}"),')
-    if found != modules:
-        raise bootstrap.Refused(f"missing std inputs for guest laws: {sorted(modules - found)}")
+    if found != GUEST_MODULES:
+        raise bootstrap.Refused(f"missing std inputs for guest laws: {sorted(GUEST_MODULES - found)}")
     # This private projection has no host calls, extra authorities or
     # installed package registrations. Use the full common implementation
     # for policy, layout and charging until narrower closures are proved.
@@ -155,6 +163,8 @@ def stage_reference(root, compiler=bootstrap.PACKAGE):
 def run_laws(root, hirsel):
     """Run hirsel test against the projected worker and its actual provider inventory."""
     cases = (
+        "local/hirsel_compiler@0/laws/guest_archive_calls_string_provider",
+        "local/hirsel_compiler@0/laws/guest_archive_releases_borrowed_text_on_each_exit",
         "local/hirsel_compiler@0/laws/guest_archive_binds_sibling_roots_and_recharges_hits",
         "local/hirsel_compiler@0/laws/guest_archive_keeps_transitive_aliases_private",
         "local/hirsel_compiler@0/laws/guest_archive_selects_split_module_and_locates_the_declaring_file",
