@@ -130,41 +130,104 @@ pub enum ClassFront {
         wake: bool,
         admission: ClassAdmission,
     },
+    BrowserAssets {
+        surface: String,
+        path: String,
+        origins: Vec<String>,
+        wake: bool,
+        admission: ClassAdmission,
+    },
 }
 
 impl ClassFront {
+    pub fn with_access(&self, origins: Vec<String>, wake: bool) -> Self {
+        let mut policy = self.clone();
+        match &mut policy {
+            Self::WireOnly {
+                origins: allowed,
+                wake: cold,
+                ..
+            }
+            | Self::BrowserAssets {
+                origins: allowed,
+                wake: cold,
+                ..
+            } => {
+                *allowed = origins;
+                *cold = wake;
+            }
+        }
+        policy
+    }
+
+    fn policy(&self) -> (&str, &str, &[String], bool, &ClassAdmission) {
+        match self {
+            Self::WireOnly {
+                surface,
+                path,
+                origins,
+                wake,
+                admission,
+            }
+            | Self::BrowserAssets {
+                surface,
+                path,
+                origins,
+                wake,
+                admission,
+            } => (surface, path, origins, *wake, admission),
+        }
+    }
+
     /// Compare against a validated class ceiling. Origins are exact serialized
     /// HTTPS Origins. No normalization or prefix matching at assignment time.
     pub fn check_narrowing(&self, requested: &Self) -> Result<(), &'static str> {
-        let Self::WireOnly {
-            surface,
-            path,
-            origins,
-            wake,
-            admission,
-        } = self;
-        let Self::WireOnly {
-            surface: name,
-            path: route,
-            origins: peers,
-            wake: cold,
-            admission: authorizer,
-        } = requested;
+        if std::mem::discriminant(self) != std::mem::discriminant(requested) {
+            return Err("unapproved class surface kind");
+        }
+        let (surface, path, origins, wake, admission) = self.policy();
+        let (name, route, peers, cold, authorizer) = requested.policy();
+        if matches!(
+            requested,
+            Self::BrowserAssets {
+                admission: ClassAdmission::ChildManaged,
+                ..
+            }
+        ) {
+            return Err("browser assets require Hub admission");
+        }
         if name != surface {
-            return Err("unapproved WireOnly surface");
+            return Err(match self {
+                Self::WireOnly { .. } => "unapproved WireOnly surface",
+                Self::BrowserAssets { .. } => "unapproved BrowserAssets surface",
+            });
         }
         if route != path {
-            return Err("unapproved WireOnly path");
+            return Err(match self {
+                Self::WireOnly { .. } => "unapproved WireOnly path",
+                Self::BrowserAssets { .. } => "unapproved BrowserAssets path",
+            });
         }
-        if *cold && !wake {
-            return Err("unapproved WireOnly wake");
+        if cold && !wake {
+            return Err(match self {
+                Self::WireOnly { .. } => "unapproved WireOnly wake",
+                Self::BrowserAssets { .. } => "unapproved BrowserAssets wake",
+            });
         }
         if authorizer != admission {
-            return Err("unapproved WireOnly admission");
+            return Err(match self {
+                Self::WireOnly { .. } => "unapproved WireOnly admission",
+                Self::BrowserAssets { .. } => "unapproved BrowserAssets admission",
+            });
         }
         let mut allowed = origins.iter().collect::<std::collections::BTreeSet<_>>();
         if peers.is_empty() || peers.iter().any(|peer| !allowed.remove(peer)) {
-            return Err("missing, duplicate or unapproved WireOnly Origin");
+            return Err(match self {
+                Self::WireOnly { .. } => "missing, duplicate or unapproved WireOnly Origin",
+                Self::BrowserAssets { .. } => {
+                    "missing, duplicate or unapproved BrowserAssets Origin"
+                }
+            });
         }
         Ok(())
     }

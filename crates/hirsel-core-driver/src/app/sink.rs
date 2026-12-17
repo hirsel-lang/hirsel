@@ -218,18 +218,40 @@ impl<'a> Value<'a> {
             },
             self.index("origin")?,
             self.optional("class_front", |v| {
+                let ceiling = v.case()?;
+                let [part] = ceiling.parts.as_slice() else {
+                    return None;
+                };
+                let v = v.part(part);
                 let admission = v.field("admission")?;
                 let case = admission.case()?;
-                Some(ClassFront::WireOnly {
-                    surface: v.text("surface")?,
-                    path: v.text("path")?,
-                    origins: v.list("origins", Self::string)?,
-                    wake: v.boolean("wake")?,
-                    admission: match (case.name.as_str(), case.parts.as_slice()) {
-                        ("ByHub", [part]) => ClassAdmission::ByHub(admission.part(part).string()?),
-                        ("ChildManaged", []) => ClassAdmission::ChildManaged,
-                        _ => return None,
+                let admission = match (case.name.as_str(), case.parts.as_slice()) {
+                    ("ByHub", [part]) => ClassAdmission::ByHub(admission.part(part).string()?),
+                    ("ChildManaged", []) => ClassAdmission::ChildManaged,
+                    _ => return None,
+                };
+                let surface = v.text("surface")?;
+                let path = v.text("path")?;
+                let origins = v.list("origins", Self::string)?;
+                let wake = v.boolean("wake")?;
+                Some(match ceiling.name.as_str() {
+                    "WireCeiling" => ClassFront::WireOnly {
+                        surface,
+                        path,
+                        origins,
+                        wake,
+                        admission,
                     },
+                    "BrowserCeiling" if matches!(admission, ClassAdmission::ByHub(_)) => {
+                        ClassFront::BrowserAssets {
+                            surface,
+                            path,
+                            origins,
+                            wake,
+                            admission,
+                        }
+                    }
+                    _ => return None,
                 })
             })?,
         ))

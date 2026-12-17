@@ -190,15 +190,24 @@ fn declarations(
                 .get(&r.key)
                 .or_else(|| plan.own.class_fronts.get(&r.key))
                 .and_then(|m| m.get(&r.slot));
-            row.number(front.is_some() as u64);
             if let Some(front) = front {
-                let ClassFront::WireOnly {
-                    surface,
-                    path,
-                    origins,
-                    wake,
-                    admission,
-                } = &front.ceiling;
+                let (tag, surface, path, origins, wake, admission) = match &front.ceiling {
+                    ClassFront::WireOnly {
+                        surface,
+                        path,
+                        origins,
+                        wake,
+                        admission,
+                    } => (1, surface, path, origins, wake, admission),
+                    ClassFront::BrowserAssets {
+                        surface,
+                        path,
+                        origins,
+                        wake,
+                        admission,
+                    } => (2, surface, path, origins, wake, admission),
+                };
+                row.number(tag);
                 row.text(surface);
                 row.text(path);
                 row.sorted(origins.iter().map(|o| Output::string(o)));
@@ -210,6 +219,8 @@ fn declarations(
                     }
                     ClassAdmission::ChildManaged => row.number(1),
                 }
+            } else {
+                row.number(0)
             }
         }
         row.0

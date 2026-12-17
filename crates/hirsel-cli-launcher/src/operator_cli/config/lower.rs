@@ -250,28 +250,40 @@ fn class(plan: &CheckedPlan, fact: &Fact, package: h::Package) -> Result<Class, 
     let front = plan
         .approved_class_front(&fact.key, &fact.slot)?
         .cloned()
-        .map(
-            |ClassFront::WireOnly {
-                 surface,
-                 path,
-                 origins,
-                 wake,
-                 admission,
-             }| {
-                crate::operator::ClassFront::WireOnly(
+        .map(|policy| {
+            let admission = |a| match a {
+                ClassAdmission::ByHub(slot) => crate::operator::ClassAdmission::ByHub(slot),
+                ClassAdmission::ChildManaged => crate::operator::ClassAdmission::ChildManaged,
+            };
+            match policy {
+                ClassFront::WireOnly {
                     surface,
                     path,
                     origins,
                     wake,
-                    match admission {
-                        ClassAdmission::ByHub(slot) => crate::operator::ClassAdmission::ByHub(slot),
-                        ClassAdmission::ChildManaged => {
-                            crate::operator::ClassAdmission::ChildManaged
-                        }
-                    },
-                )
-            },
-        );
+                    admission: a,
+                } => crate::operator::ClassFront::WireOnly(
+                    surface,
+                    path,
+                    origins,
+                    wake,
+                    admission(a),
+                ),
+                ClassFront::BrowserAssets {
+                    surface,
+                    path,
+                    origins,
+                    wake,
+                    admission: a,
+                } => crate::operator::ClassFront::BrowserAssets(
+                    surface,
+                    path,
+                    origins,
+                    wake,
+                    admission(a),
+                ),
+            }
+        });
     Ok(Class {
         front,
         param: fact.slot.clone(),

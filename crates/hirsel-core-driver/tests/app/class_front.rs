@@ -145,3 +145,52 @@ fn app_class_front_requires_scoped_approval_before_narrowing() {
         assert!(project.plan(&bad, Command::Deploy).is_err());
     }
 }
+
+#[test]
+fn browser_class_requires_hub_approval_of_the_same_kind() {
+    use hirsel_core_ids::launch::{ClassAdmission, ClassFront};
+    let project = Project::new();
+    let source = r#"pub fn compose() -> app.App {
+        let host = app.place("manager", "services/sync")
+        let worker = app.template("worker", "other")
+        let policy = app.ClassPolicy(children: 8, memory: 2048, retire: app.Keep, room: app.Process, fork: false, origin: Some(app.Suffix("*.jobs.example")), asset_bytes: 4096, net_allowances: None, delegation: None)
+        app.new("demo", [
+            app.host(host),
+            http.publish(http.site("*.jobs.example", host)),
+            app.browser_class(host, "jobs", app.pinned(worker), policy,
+                app.BrowserAssets(surface: "site", path: "/app/", origins: ["https://a.example"], wake: false, admission: app.ByHub("admit"))),
+        ])
+    }"#;
+    let suffix = "*.jobs.example";
+    let mut plan = project.plan(source, Command::Deploy).unwrap();
+    let wire = ClassFront::WireOnly {
+        surface: "site".into(),
+        path: "/app/".into(),
+        origins: vec!["https://a.example".into()],
+        wake: false,
+        admission: ClassAdmission::ByHub("admit".into()),
+    };
+    assert_eq!(
+        plan.bind_class_front("manager", "jobs", suffix, Some(wire))
+            .unwrap_err(),
+        "unapproved class surface kind"
+    );
+    let approved = ClassFront::BrowserAssets {
+        surface: "site".into(),
+        path: "/app/".into(),
+        origins: vec!["https://a.example".into()],
+        wake: false,
+        admission: ClassAdmission::ByHub("admit".into()),
+    };
+    plan.bind_class_front("manager", "jobs", suffix, Some(approved.clone()))
+        .unwrap();
+    plan.check_class_front("manager", "jobs", suffix, &approved)
+        .unwrap();
+    for bad in [
+        source.replace(r#"ByHub("admit")"#, "ChildManaged"),
+        source.replace("/app/", "/app"),
+        source.replace("https://a.example", "http://a.example"),
+    ] {
+        assert!(project.plan(&bad, Command::Deploy).is_err());
+    }
+}

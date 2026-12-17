@@ -27,6 +27,12 @@ approve a subset of those Origins and disable wake. Approval cannot change
 the surface, path or issuer. A child-managed surface also requires a trusted
 manager and pinned code. A declaration alone never opens an ingress.
 
+Use `browser_class` with `BrowserAssets` for an immutable directory. Its
+surface is the exact approved directory slot, its path is a canonical site
+prefix ending in `/`, and admission requires `ByHub`. The two surface kinds
+cannot substitute for one another. A private site requires explicit exposure,
+a dedicated hostname and trusted HTTPS before browser access is available.
+
 A class names its manager, template, code policy, limits, room and fork
 policy. Any pinned use requires a template recipe. A template used only
 through `published` may provide a manifest with explicit grants and no
