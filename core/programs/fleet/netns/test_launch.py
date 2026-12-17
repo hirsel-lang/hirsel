@@ -40,7 +40,48 @@ class LaunchTest(unittest.TestCase):
         self.client.touch(mode=0o700)
         self.manifest = root / 'launch.json'
         self.inputs = dict(kit=str(self.kit), client=str(self.client), group='group:holder@1', collection='effects')
+        self.inputs['routes'] = dict(primary=dict(hub='hub-b', name='withdraw.test'),
+                                     sibling=dict(hub='hub-a', name='survive.test'))
         self.manifest.write_text(json.dumps(self.inputs))
+        (self.ctx.run / 'client').mkdir()
+        (self.ctx.run / 'client/roots.pem').write_bytes(b'test roots')
+        self.client.with_suffix('.json').write_text(json.dumps(dict(
+            kit=hashlib.sha256((self.kit.parent / 'kit.sha256').read_bytes()).hexdigest(),
+            sha256=hashlib.sha256(b'').hexdigest())))
+
+    def test_native_client_routes_and_build(self):
+        self.assertEqual(observers.client_argv(self.ctx), [
+            self.client, '10.77.0.2:8443', 'withdraw.test', '10.77.0.1:8443', 'survive.test'])
+        self.client.write_bytes(b'changed')
+        del self.ctx._runtime_launch
+        with self.assertRaisesRegex(ValueError, 'native client'):
+            observers.client_argv(self.ctx)
+
+    def test_wrong_sdk_kit_or_duplicate_route_refused(self):
+        build = self.client.with_suffix('.json')
+        initial = build.read_text()
+        build.write_text(json.dumps(dict(json.loads(initial), kit='1' * 64)))
+        with self.assertRaisesRegex(ValueError, 'native client'):
+            observers.hub_argv(self.ctx, 'hub-a')
+        build.write_text(initial)
+        self.inputs['routes']['sibling'] = self.inputs['routes']['primary']
+        self.manifest.write_text(json.dumps(self.inputs))
+        with self.assertRaisesRegex(ValueError, 'distinct routes'):
+            observers.client_argv(self.ctx)
+
+    def test_missing_client_inputs_keep_launch_open(self):
+        (self.ctx.run / 'client/roots.pem').unlink()
+        self.assertIsNone(observers.client_argv(self.ctx))
+        self.assertIsNone(observers.hub_argv(self.ctx, 'hub-a'))
+
+    def test_client_phase_requires_exact_barrier(self):
+        self.ctx.log = lambda host: self.ctx.run / host / 'output.log'
+        for data in [b'client-ready sibling\n', b'client-ready work', b'']:
+            proc = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(data))
+            self.ctx.procs = {'client': proc}
+            with self.assertRaisesRegex(RuntimeError, 'client'):
+                two_hub.client_phase(self.ctx, 'work')
+            self.assertEqual(proc.stdin.getvalue(), b'work\n')
 
     def test_isolated_launch_and_restart(self):
         first = observers.hub_argv(self.ctx, 'hub-a')
@@ -56,7 +97,8 @@ class LaunchTest(unittest.TestCase):
                 self.assertEqual(argv[argv.index(flag) + 1], value)
             self.assertIn(f'host.fleet.listen={addr}:7443', argv)
         self.manifest.unlink()
-        self.assertEqual(observers.client_argv(self.ctx), [self.client, '10.77.0.1:8443', '10.77.0.2:8443'])
+        self.assertEqual(observers.client_argv(self.ctx), [
+            self.client, '10.77.0.2:8443', 'withdraw.test', '10.77.0.1:8443', 'survive.test'])
         self.assertEqual(observers.hub_argv(self.ctx, 'hub-a'), first)
         self.assertEqual(self.ctx.holder_store, dict(kit=self.kit, state=self.ctx.run / 'hub-a/state',
                                                     group='group:holder@1', collection='effects'))
@@ -78,7 +120,25 @@ class LaunchTest(unittest.TestCase):
     def test_holder_wakes_before_client_and_on_restart(self):
         events = []
         self.ctx.procs = {'hub-a': object()}
-        self.ctx.spawn = lambda host, argv: events.append(host)
+        self.ctx.log = lambda host: self.ctx.run / host / 'output.log'
+        phases = ['session', 'work', 'sibling', 'reconnect_before', 'reconnect_after']
+        work = b'client-attempt {"operation":"work","attempt":"work-1","work":"blue"}\n'
+        data = b''.join((work if phase == 'work' else b'') + f'client-ready {phase}\n'.encode() for phase in phases)
+        proc = SimpleNamespace(stdin=Mock(), stdout=BytesIO(data), wait=lambda: 0)
+
+        def spawn(host, argv, *, phased=False):
+            events.append(host)
+            self.assertEqual(phased, host == 'client')
+            if phased:
+                self.ctx.procs[host] = proc
+
+        def observe(ctx, phase):
+            if phase in phases:
+                self.assertEqual(proc.stdin.write.call_args.args[0], f'{phase}\n'.encode())
+                self.assertEqual(work in ctx.log('client').read_bytes(), phase != 'session')
+                events.append(phase)
+
+        self.ctx.spawn = spawn
 
         def execute(host, argv, timeout):
             self.assertEqual(host, 'hub-a')
@@ -94,10 +154,12 @@ class LaunchTest(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout='store ' + 'b' * 32 + ' head 1\n')
 
         self.ctx.exec = execute
-        with patch.object(two_hub, 'observe'), patch.object(two_hub, 'stop', return_value=0):
+        with patch.object(two_hub, 'observe', observe), patch.object(two_hub, 'stop', return_value=0):
             self.ctx.counters = lambda phase: None
             two_hub.session(self.ctx)
-        self.assertEqual(events, ['hub-a', 'hub-b', 'wake', 'inspect', 'client', 'hub-a', 'wake', 'inspect'])
+        self.assertEqual(events, ['hub-a', 'hub-b', 'wake', 'inspect', 'client', 'session', 'work', 'sibling',
+                                  'reconnect_before', 'hub-a', 'wake', 'inspect', 'reconnect_after'])
+        self.assertEqual(self.ctx.log('client').read_bytes(), data)
 
     def test_wake_requires_recovered_holder_entry(self):
         def reply(value):

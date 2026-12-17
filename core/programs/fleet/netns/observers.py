@@ -9,8 +9,11 @@ two_hub.evaluate defines how decisions and deliveries are judged.
 Stage launch.json next to run/ with absolute kit and client paths, the pinned
 group:holder@1 and collection effects. Stage tools/tests/fixtures/fleet-holder
 with deploy.listen=127.0.0.1:8081 in run/hub-a/state before launch. Both Hubs
-reuse run/HOST/state. The native client takes hub-a and hub-b IP:port in order.
+reuse run/HOST/state. Stage the synthetic CA in run/client/roots.pem. The routes
+object selects primary and sibling, each with a hub and TLS name. See
+tools/tests/fixtures/fleet-client for the native executable and build record.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -55,9 +58,26 @@ def _launch_inputs(ctx):
     for path in (kit / 'hirsel', client):
         if not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError(f'missing executable: {path}')
-    kit_identity(kit)
+    inventory = kit_identity(kit)
+    roots = ctx.run / 'client/roots.pem'
+    build = client.with_suffix('.json')
+    if not inputs.get('routes') or not roots.is_file() or not build.is_file():
+        return None
+    with client.open('rb') as binary:
+        digest = hashlib.file_digest(binary, 'sha256').hexdigest()
+    if json.loads(build.read_bytes()) != dict(kit=inventory, sha256=digest):
+        raise ValueError('native client does not match the staged kit and executable')
+    routes = []
+    for role in ('primary', 'sibling'):
+        route = inputs['routes'][role]
+        hub, name = route['hub'], route['name']
+        if hub not in HUBS or not re.fullmatch(r'[a-z0-9][a-z0-9.-]*', name):
+            raise ValueError(f'invalid {role} route')
+        routes.append((f"{ctx.hosts[hub]['address']}:{HTTPS_PORT}", name))
+    if routes[0] == routes[1]:
+        raise ValueError('primary and sibling must be distinct routes')
     ctx.holder_store = dict(kit=kit, state=states['hub-a'], group=inputs['group'], collection=inputs['collection'])
-    return kit, client, states
+    return kit, [client, *routes[0], *routes[1]], states
 
 
 def _launch(ctx):
@@ -104,8 +124,8 @@ def client_argv(ctx):
     launch = _launch(ctx)
     if launch is None:
         return None
-    _, client, _ = launch
-    return [client, *(f"{ctx.hosts[hub]['address']}:{HTTPS_PORT}" for hub in HUBS)]
+    _, argv, _ = launch
+    return list(argv)
 
 
 @stub(NETWORK, ['packet_path'])

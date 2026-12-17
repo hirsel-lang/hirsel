@@ -1,0 +1,146 @@
+type Endpoint {
+    address: Addr,
+    name: String,
+}
+
+fn endpoint(argv: Args, start: u64) -> Result[Endpoint, Exit] {
+    let Some(address) = args.get(argv, start) else {
+        return Error(Exit(status: 64))
+    }
+    let Some(name) = args.get(argv, start + 1) else {
+        return Error(Exit(status: 64))
+    }
+    Ok(Endpoint(
+        address: std.net.parse_addr(address) ?=> |_| Exit(status: 64),
+        name: string.from(name),
+    ))
+}
+
+type Environment {
+    tasks: Tasks,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    roots: Bytes,
+}
+
+fn connect(
+    env: Environment,
+    target: Endpoint,
+    take resume: Option[runner.wire_client.Resume],
+) -> Result[place_sdk.place.Api, runner.client.CallError] waits {
+    let authority = "\(target.name):8443"
+    let route = runner.wire_client.TlsRoute(
+        net: env.net,
+        address: target.address,
+        server_name: string.from(target.name),
+        trust: Roots(clone(env.roots)),
+        authority: string.into_bytes(take authority),
+        target: "/hirsel",
+    )
+    place_sdk.place.open_route(
+        env.tasks,
+        runner.client.client_cost(Anonymous),
+        Tls(take route),
+        1u32,
+        env.clock,
+        env.random,
+        std.wsock.defaults(std.http_origin.native_origin()),
+        Anonymous,
+        take resume,
+        5000u64,
+    )
+}
+
+fn record(request: place_sdk.place.Work, outcome: Option[String]) -> String {
+    let mut line = if option.is_some(outcome) {
+        string.from("client-answer ")
+    } else {
+        string.from("client-attempt ")
+    }
+    string.push(mut line, "{\"operation\":\"work\",\"attempt\":")
+    std.json.push_quoted(mut line, request.attempt)
+    string.push(mut line, ",\"work\":")
+    std.json.push_quoted(mut line, request.work)
+    if let Some(value) = outcome {
+        string.push(mut line, ",\"outcome\":")
+        std.json.push_quoted(mut line, value)
+    }
+    string.push(mut line, "}\n")
+    take line
+}
+
+fn terminal(
+    reply: Result[runner.client.Replied[Result[String, String]], runner.client.CallError],
+) -> Option[String] {
+    match reply {
+        Ok(
+            runner.client.Replied(answer: Returned(Ok(value)), ..),
+        ) if value == "accepted"
+            || value == "refused"
+            || value == "no_effect" => Some(string.from(value)),
+        _ => None,
+    }
+}
+
+fn work(mut api: place_sdk.place.Api, out: Stdout, request: place_sdk.place.Work) waits {
+    result.unwrap(stdout.write(out, record(request, None)))
+    let reply = place_sdk.place.entry_main__apply_work__z(mut api, clone(request), 5000u32)
+    if let Some(take outcome) = terminal(reply) {
+        result.unwrap(stdout.write(out, record(request, Some(take outcome))))
+    }
+}
+
+fn phase(mut input: std.io.Lines, name: String) waits {
+    let mut command = string.new()
+    if !result.unwrap(std.io.read_line(mut input, mut command)) || command != name {
+        fail("missing or out-of-order client phase")
+    }
+}
+
+pub fn main(
+    argv: Args,
+    dir: Dir,
+    input: Stdin,
+    out: Stdout,
+    tasks: Tasks,
+    net: Net,
+    clock: Clock,
+    random: Random,
+) -> Result[(), Exit] waits {
+    let primary = endpoint(argv, 0)?
+    let sibling = endpoint(argv, 2)?
+    if option.is_some(args.get(argv, 4)) {
+        return Error(Exit(status: 64))
+    }
+    let mut roots: Bytes = list.new()
+    std.file.read(dir, mut roots, "roots.pem") ?=> |_| Exit(status: 66)
+    let env = Environment(tasks, net, clock, random, roots: take roots)
+    let mut commands = std.io.lines(Stdin(input), 64)
+    phase(mut commands, "session")
+    let mut api = connect(env, primary, None) ?=> |_| Exit(status: 69)
+    let mut other = connect(env, sibling, None) ?=> |_| Exit(status: 69)
+    result.unwrap(stdout.write(out, "client-ready session\n"))
+    phase(mut commands, "work")
+    work(mut api, out, place_sdk.place.Work(attempt: "work-1", work: "blue", expected: 0))
+    work(mut api, out, place_sdk.place.Work(attempt: "work-2", work: "green", expected: 0))
+    work(mut api, out, place_sdk.place.Work(attempt: "work-3", work: "blue", expected: 1))
+    let resume = place_sdk.place.resume_at(api)
+    result.unwrap(stdout.write(out, "client-ready work\n"))
+
+    // Leave both sessions open through withdrawal. Only the holder can attest to delivery.
+    phase(mut commands, "sibling")
+    work(mut other, out, place_sdk.place.Work(attempt: "work-4", work: "amber", expected: 1))
+    place_sdk.place.close(take other)
+    place_sdk.place.close(take api)
+    result.unwrap(stdout.write(out, "client-ready sibling\n"))
+    for name in ["reconnect_before", "reconnect_after"] {
+        phase(mut commands, name)
+        if let Ok(take reopened) = connect(env, primary, Some(clone(resume))) {
+            place_sdk.place.close(take reopened)
+        }
+        // A completed dial is not a holder decision.
+        result.unwrap(stdout.write(out, "client-ready \(name)\n"))
+    }
+    Ok(())
+}

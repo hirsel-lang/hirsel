@@ -78,12 +78,12 @@ class Fixture:
         self.stream.flush()
         return entry
 
-    def spawn(self, host, argv):
-        output = open(self.log(host), 'a')
-        proc = subprocess.Popen(unprivileged(self.hosts[host]['ns'], argv, self.timeout, self.memory),
-                                cwd=self.run / host, stdin=subprocess.DEVNULL, stdout=output,
-                                stderr=subprocess.STDOUT)
-        output.close()
+    def spawn(self, host, argv, *, phased=False):
+        with ExitStack() as launch:
+            output = subprocess.PIPE if phased else launch.enter_context(open(self.log(host), 'a'))
+            proc = subprocess.Popen(unprivileged(self.hosts[host]['ns'], argv, self.timeout, self.memory),
+                                    cwd=self.run / host, stdin=subprocess.PIPE if phased else subprocess.DEVNULL,
+                                    stdout=output, stderr=subprocess.STDOUT)
         self.launched.append(proc.pid)
         self.stack.callback(stop, proc)
         time.sleep(0.05)
@@ -179,6 +179,28 @@ def evaluate(records):
     return result
 
 
+def client_phase(fixture, phase):
+    """Advance the bounded client before the Store snapshot. A barrier carries no evidence."""
+    proc = fixture.procs['client']
+    proc.stdin.write(f'{phase}\n'.encode())
+    proc.stdin.flush()
+    with fixture.log('client').open('ab', buffering=0) as log:
+        for line in proc.stdout:
+            log.write(line)
+            if line.startswith(b'client-ready '):
+                if line != f'client-ready {phase}\n'.encode():
+                    raise RuntimeError(f'unexpected client barrier during {phase}')
+                break
+        else:
+            raise RuntimeError(f'client exited before completing {phase}')
+        if phase == 'reconnect_after':
+            proc.stdin.close()
+            for line in proc.stdout:
+                log.write(line)
+            if proc.wait():
+                raise RuntimeError('client failed after reconnect')
+
+
 def session(fixture):
     hub = {h: observers.hub_argv(fixture, h) for h in ('hub-a', 'hub-b')}
     client = observers.client_argv(fixture)
@@ -187,7 +209,9 @@ def session(fixture):
             for h, argv in hub.items():
                 fixture.spawn(h, argv)
             observers.wake_holder(fixture)
-            fixture.spawn('client', client)
+            fixture.spawn('client', client, phased=True)
+        if client and phase in ('session', 'work', 'sibling', 'reconnect_before', 'reconnect_after'):
+            client_phase(fixture, phase)
         if phase == 'restart' and hub['hub-a']:
             fixture.record(phase, 'harness', observation=None, kind='process', outcome='stopped', attempt=None,
                            grant=None, host='hub-a', detail=dict(exit=stop(fixture.procs['hub-a'])))
