@@ -10,7 +10,8 @@ use rustls::{DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
 use std::io;
 use std::sync::Arc;
 
-const ALPN: &[u8] = b"hirsel-operator/1";
+pub(crate) const PAIR: &[u8] = b"hirsel-operator-pair/3";
+pub(crate) const ALPN: &[u8] = b"hirsel-operator/1";
 const ED25519_SPKI: &[u8] = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00";
 
 pub struct Identity {
@@ -187,6 +188,7 @@ pub fn client(
     pin: [u8; 32],
     identity: &Identity,
     profile: OwnedKex,
+    alpn: &[u8],
 ) -> io::Result<quinn::ClientConfig> {
     let mut tls = rustls::ClientConfig::builder_with_provider(profile.provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -196,7 +198,7 @@ pub fn client(
         .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(
             identity.signer.clone(),
         )));
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
     tls.enable_early_data = false;
     tls.resumption = rustls::client::Resumption::disabled();
     let crypto = quinn::crypto::rustls::QuicClientConfig::with_initial(Arc::new(tls), initial())
@@ -218,7 +220,7 @@ pub fn server(identity: &Identity, profile: OwnedKex) -> io::Result<quinn::Serve
         .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(
             identity.signer.clone(),
         )));
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![ALPN.to_vec(), PAIR.to_vec()];
     tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     tls.max_early_data_size = 0;
     tls.send_tls13_tickets = 0;
@@ -248,7 +250,8 @@ pub fn peer(conn: &quinn::Connection, profile: OwnedKex) -> io::Result<PeerEvide
         })
         .ok_or_else(|| io::Error::other("missing verified operator handshake"))?;
     let group = handshake.negotiated_key_exchange_group;
-    if group != profile.named_group() || handshake.protocol.as_deref() != Some(ALPN) {
+    if group != profile.named_group() || !matches!(handshake.protocol.as_deref(), Some(ALPN | PAIR))
+    {
         return Err(io::Error::other(
             "operator handshake does not match the transport profile",
         ));

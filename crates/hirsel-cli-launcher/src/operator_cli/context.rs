@@ -241,6 +241,9 @@ fn save(dir: &Path, name: String, pin: Pin) -> Result<(), Failure> {
 
 pub fn login(req: hirsel_cli_args::Request<hirsel_cli_args::LoginOption>) -> Result<(), Failure> {
     use hirsel_cli_args::LoginOption::*;
+    if matches!(req.options.as_slice(), [Invitation(_)]) {
+        pairing::require_live().map_err(Failure::io)?;
+    }
     let target = req
         .positional
         .ok_or_else(|| Failure::input("host", "name the host or local state directory"))?;
@@ -292,6 +295,7 @@ pub fn login(req: hirsel_cli_args::Request<hirsel_cli_args::LoginOption>) -> Res
 }
 
 pub fn pair(req: hirsel_cli_args::Request<hirsel_cli_args::HostPairOption>) -> Result<(), Failure> {
+    pairing::require_live().map_err(Failure::io)?;
     let path = req
         .positional
         .ok_or_else(|| Failure::input("file", "host pair requires FILE"))?;

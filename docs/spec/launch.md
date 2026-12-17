@@ -2502,14 +2502,20 @@ relay and detaches the exchange. No operator frame supplies the principal.
 
 #### Operator pairing
 
-`host.operator_listen` binds QUIC on UDP and pairing on TCP at the
-same address and port. TLS uses RFC 7250 raw public keys with canonical
+`host.operator_listen` binds a single UDP endpoint. QUIC negotiates
+`hirsel-operator/1` for Asks or `hirsel-operator-pair/3` for one pairing
+exchange on one client-initiated bidirectional stream. Pairing accepts no
+Asks, early data, resumption, or TCP. The launcher admits up to 32 handshakes
+and separately limits each profile to 32 active connections. Recording or
+replay refuses pairing before opening sockets or creating keys.
+TLS uses RFC 7250 raw public keys with canonical
 RFC 8410 Ed25519 SPKI. The client verifies the pinned key and TLS verifies
 possession on both sides. The catalog checks enrollment separately.
 
 The founder issues invitations through its private pairing socket to the operator
 UID. Each file contains a format identifier, a random 128-bit slot, the expiry
-(Unix seconds), the founder's ML-DSA-65 public key and 256 random secret bits.
+(Unix seconds), the founder's ML-DSA-65 public key, its Ed25519 transport key,
+the issuing Catalog StoreId and 256 random secret bits.
 The issuer creates a new regular file with mode 0600. The workstation reads an
 owned regular file of that mode. Transfer the invitation over a confidential,
 authenticated out-of-band channel. Neither endpoint logs or echoes its contents.
@@ -2540,13 +2546,16 @@ sending an ML-DSA-65 signature and an HMAC-SHA-256 proof under the secret.
 The founder verifies the HMAC and both endpoint signatures and checks the deadline before offering the
 bound workstation transport key for enrollment.
 
-The file is the concatenation of ASCII `HOPAIR02`, the slot, the little-endian
-u64 expiry, the 1952-byte founder public key and the 32-byte secret. Each TCP
+The file is the concatenation of ASCII `HOPAIR03`, the slot, the little-endian
+u64 expiry, the 1952-byte founder public key, the 32-byte transport key, the
+little-endian u128 StoreId and the 32-byte secret. For an incompatible file,
+issue a fresh invitation with `hirsel host pair` on the updated host. Each stream
 frame has a little-endian u32 length and an exact-size payload. The workstation
 hello contains the slot, workstation nonce, workstation transport key and
 workstation pairing key, in order. The founder hello contains the founder nonce,
 founder transport key and little-endian u128 StoreId. The transcript is ASCII
-`hirsel-operator-pair/2`, one role byte, the file expiry, the founder pairing
+`hirsel-operator-pair-transcript/3`, one zero byte, ASCII
+`hirsel-operator-pair/3`, one role byte, the file expiry, the founder pairing
 key, the workstation hello and the founder hello, concatenated. The HMAC and
 every signature take the whole transcript as input. The founder uses its own
 slot record, key and catalog identity. The founder signs with ML-DSA-65 for
@@ -2555,7 +2564,10 @@ key for role `h`. The workstation computes its HMAC and ML-DSA-65 signature
 for role `C` and signs with its Ed25519 transport key for role `c`. Pure
 ML-DSA-65 (FIPS 204) uses an empty context string and fresh signing randomness.
 Pairing keys sign only these messages. Each peer validates the canonical,
-prime-order Ed25519 key in the hello and checks proof of possession under it.
+prime-order Ed25519 key in the hello against the authenticated TLS endpoint
+and checks proof of possession under it. The founder verifies its current
+StoreId against the claimed slot. The workstation verifies the transport pin
+during TLS and the StoreId before sending proofs.
 The founder sends its hello, its ML-DSA challenge and its Ed25519 signature
 in separate frames. The workstation sends its MAC, its ML-DSA signature and
 its Ed25519 signature in separate frames. The last frame carries the founder
@@ -2786,7 +2798,7 @@ updates Hirsel-managed unit files in place when options or binary paths change, 
 to overwrite foreign unit files or occupy an already-bound public port.
 
 Set `operator_listen: Some("IP:PORT")` in `/etc/hirsel/host.hcfg` to enable
-pairing over TCP and operator exchanges over QUIC. The listener is off by default.
+pairing and operator exchanges over QUIC. The listener is off by default.
 
 The client uses the active login context or the one named by `--context`.
 The remote client reads the host's limits with pinned `BoundsAsk` (tag 36).

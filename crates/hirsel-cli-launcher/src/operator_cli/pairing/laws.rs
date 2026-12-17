@@ -1,7 +1,7 @@
 use super::*;
+use hirsel_tls::OwnedKex;
 use ring::signature::Ed25519KeyPair;
 use std::os::unix::fs::PermissionsExt;
-use tokio::net::TcpListener;
 
 fn transport_key() -> tls::Identity {
     let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
@@ -13,7 +13,7 @@ fn identity() -> sign_key::Generated {
 }
 
 struct Endpoints {
-    listener: TcpListener,
+    listener: quinn::Endpoint,
     founder: sign_key::Generated,
     workstation: sign_key::Generated,
     host: tls::Identity,
@@ -24,11 +24,17 @@ struct Endpoints {
 
 impl Endpoints {
     async fn new() -> Self {
+        let host = transport_key();
+        let profile = OwnedKex::provisioned().unwrap();
         Self {
-            listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            listener: quinn::Endpoint::server(
+                tls::server(&host, profile).unwrap(),
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .unwrap(),
             founder: identity(),
             workstation: identity(),
-            host: transport_key(),
+            host,
             operator: transport_key(),
             pending: Mutex::default(),
             enrolled: Mutex::default(),
@@ -39,19 +45,30 @@ impl Endpoints {
         self.pending
             .lock()
             .unwrap()
-            .issue(&self.founder.public)
+            .issue(&self.founder.public, self.host.public_key, 42)
             .unwrap()
     }
 
-    async fn dial(&self) -> Socket {
-        Socket::connect(self.listener.local_addr().unwrap())
+    async fn incoming(&self) -> io::Result<(quinn::Connection, [u8; 32])> {
+        let conn = self
+            .listener
+            .accept()
             .await
             .unwrap()
+            .await
+            .map_err(io::Error::other)?;
+        let evidence = tls::peer(&conn, OwnedKex::provisioned()?)?;
+        assert_eq!(evidence.alpn.as_deref(), Some(tls::PAIR));
+        assert!(!evidence.resumed && !evidence.early_data);
+        let hirsel_tls::PeerAuth::PresentedEd25519(key) = evidence.auth else {
+            panic!()
+        };
+        Ok((conn, key))
     }
 
     async fn redeem(&self, invitation: &Invitation) -> io::Result<Paired> {
-        client(
-            &mut self.dial().await,
+        dial(
+            &self.listener.local_addr()?.to_string(),
             invitation,
             &self.workstation,
             &self.operator,
@@ -60,13 +77,18 @@ impl Endpoints {
     }
 
     async fn accept(&self) -> io::Result<()> {
-        let (socket, _) = self.listener.accept().await.unwrap();
+        self.accept_at(42).await
+    }
+
+    async fn accept_at(&self, catalog: u128) -> io::Result<()> {
+        let (conn, key) = self.incoming().await?;
         serve(
-            socket,
+            &conn,
+            key,
             &self.pending,
             &self.founder,
             &self.host,
-            async || Ok(42),
+            async || Ok(catalog),
             async |key| {
                 self.enrolled.lock().unwrap().push(key);
                 Ok(())
@@ -108,12 +130,22 @@ async fn pairing_refuses_expiry_before_sending_the_founder_challenge() {
         .unwrap()
         .issue_at(
             &endpoints.founder.public,
+            endpoints.host.public_key,
+            42,
             Instant::now(),
             now_seconds().unwrap() - 120,
         )
         .unwrap();
     let attempt = async {
-        let mut socket = endpoints.dial().await;
+        let (_endpoint, _conn, send, recv, _) = super::super::transport::open(
+            &endpoints.listener.local_addr().unwrap().to_string(),
+            expired.host_key,
+            &endpoints.operator,
+            tls::PAIR,
+        )
+        .await
+        .unwrap();
+        let mut socket = tokio::io::join(recv, send);
         let hello = [
             &expired.slot[..],
             &[1; 32],
@@ -135,7 +167,9 @@ async fn pairing_withholds_proofs_from_a_different_founder() {
     let invite = endpoints.invite();
     let wrong = identity();
     let challenge = async {
-        let (mut socket, _) = endpoints.listener.accept().await.unwrap();
+        let (conn, _) = endpoints.incoming().await.unwrap();
+        let (send, recv) = conn.accept_bi().await.unwrap();
+        let mut socket = tokio::io::join(recv, send);
         let hello = read(&mut socket, HELLO).await.unwrap();
         let host = [
             &[5u8; 32][..],
@@ -152,7 +186,11 @@ async fn pairing_withholds_proofs_from_a_different_founder() {
         let _ = write(&mut socket, &endpoints.host.sign_pairing(&ed).unwrap()).await;
         match socket.read(&mut [0u8]).await {
             Ok(0) => (),
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => (),
+            Err(e)
+                if conn.close_reason().is_some() || e.kind() == io::ErrorKind::ConnectionReset =>
+            {
+                ()
+            }
             result => panic!("expected closure before any workstation proof, got {result:?}"),
         }
     };
@@ -175,7 +213,15 @@ async fn pairing_refuses_modified_file_fields_and_protects_the_file() {
     let endpoints = Endpoints::new().await;
     let dir = crate::operator_cli::test_root::operator_test_root();
     let path = dir.path().join("invite");
-    for offset in [0, 8, 24, 32, 32 + mldsa65::KEY_LEN] {
+    for offset in [
+        0,
+        8,
+        24,
+        32,
+        32 + mldsa65::KEY_LEN,
+        64 + mldsa65::KEY_LEN,
+        80 + mldsa65::KEY_LEN,
+    ] {
         let invite = endpoints.invite();
         invite.save(&path).unwrap();
         assert!(invite.save(&path).is_err());
@@ -204,9 +250,10 @@ async fn pairing_requires_catalog_commit_and_a_distinct_signed_acknowledgment() 
     let endpoints = Endpoints::new().await;
     let invite = endpoints.invite();
     let catalog_refuses = async {
-        let (socket, _) = endpoints.listener.accept().await.unwrap();
+        let (conn, key) = endpoints.incoming().await.unwrap();
         serve(
-            socket,
+            &conn,
+            key,
             &endpoints.pending,
             &endpoints.founder,
             &endpoints.host,
@@ -220,7 +267,9 @@ async fn pairing_requires_catalog_commit_and_a_distinct_signed_acknowledgment() 
 
     let invite = endpoints.invite();
     let repeat_challenge = async {
-        let (mut socket, _) = endpoints.listener.accept().await.unwrap();
+        let (conn, _) = endpoints.incoming().await.unwrap();
+        let (send, recv) = conn.accept_bi().await.unwrap();
+        let mut socket = tokio::io::join(recv, send);
         let hello = read(&mut socket, HELLO).await.unwrap();
         let host = [
             &[5u8; 32][..],
@@ -240,6 +289,9 @@ async fn pairing_requires_catalog_commit_and_a_distinct_signed_acknowledgment() 
         read(&mut socket, mldsa65::SIG_LEN).await.unwrap();
         read(&mut socket, 64).await.unwrap();
         write(&mut socket, &challenge).await.unwrap();
+        let (_, mut send) = socket.into_inner();
+        send.finish().unwrap();
+        let _ = send.stopped().await;
     };
     let (client, _) = tokio::join!(endpoints.redeem(&invite), repeat_challenge);
     assert!(client.is_err());
@@ -278,4 +330,22 @@ async fn consumed_file_removal_preserves_a_replacement() {
     assert_eq!(observed.slot, replacement.slot);
     remove_consumed_file(&path, file).unwrap();
     assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn pairing_refuses_a_second_catalog_under_the_same_founder() {
+    let endpoints = Endpoints::new().await;
+    let invite = endpoints.invite();
+    let (client, host) = tokio::join!(endpoints.redeem(&invite), endpoints.accept_at(43));
+    assert!(endpoints.enrolled.lock().unwrap().is_empty());
+    assert!(client.is_err() && host.is_err());
+}
+
+#[tokio::test]
+async fn pairing_refuses_previous_invitation() {
+    let endpoints = Endpoints::new().await;
+    let mut old = endpoints.invite().encode();
+    old[..8].copy_from_slice(b"HOPAIR02");
+    old.truncate(32 + mldsa65::KEY_LEN + 32);
+    assert!(Invitation::read(&old[..]).is_err());
 }

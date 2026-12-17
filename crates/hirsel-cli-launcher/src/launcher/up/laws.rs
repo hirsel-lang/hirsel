@@ -401,7 +401,7 @@ fn invitation_reads_file_from_existing_pairing_socket_and_refuses_when_missing()
     let listener = UnixListener::bind(&sock_path).unwrap();
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
     let invitation = pairing::Invitations::default()
-        .issue(&vec![7; hirsel_core_net::mldsa65::KEY_LEN])
+        .issue(&vec![7; hirsel_core_net::mldsa65::KEY_LEN], [1; 32], 42)
         .unwrap();
     let bytes = invitation.encode();
     let server = std::thread::spawn(move || {
@@ -765,7 +765,7 @@ fn invitation_waits_for_the_pairing_listener() {
         .unwrap();
     let path = state.path().join(pairing::LOCAL_SOCKET);
     let invite = pairing::Invitations::default()
-        .issue(&vec![3; hirsel_core_net::mldsa65::KEY_LEN])
+        .issue(&vec![3; hirsel_core_net::mldsa65::KEY_LEN], [1; 32], 42)
         .unwrap();
     let bytes = invite.encode();
     drop(UnixListener::bind(&path).unwrap());

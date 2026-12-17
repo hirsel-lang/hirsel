@@ -39,6 +39,21 @@ pub fn run(
             Opt::WakePhases => wake_phases = true,
         }
     }
+    let mut file = settings_file
+        .as_deref()
+        .map(hirsel_config_schema::read_file::<hirsel_config_schema::host_v1::Host>)
+        .transpose()?;
+    let remote_operator = settings::merge(
+        settings::OPERATOR_LISTEN,
+        settings.take(settings::OPERATOR_LISTEN),
+        file.as_mut().and_then(|host| host.operator_listen.take()),
+    )?
+    .map(|address| address.parse::<std::net::SocketAddr>())
+    .transpose()
+    .map_err(|_| format!("{} expects IP:PORT", settings::OPERATOR_LISTEN))?;
+    if remote_operator.is_some() {
+        crate::operator_cli::pairing::require_live()?;
+    }
     hirsel_rt_kernel::wake_phases::enable_from_env();
     if wake_phases {
         hirsel_rt_kernel::wake_phases::enable(None);
@@ -54,10 +69,6 @@ pub fn run(
         operator = Some(state_arg.join(hirsel_bundled::OPERATOR_SOCKET));
     }
     let production = operator.is_some() || activated_operator.is_some();
-    let mut file = settings_file
-        .as_deref()
-        .map(hirsel_config_schema::read_file::<hirsel_config_schema::host_v1::Host>)
-        .transpose()?;
     let envelope = launcher_envelope(
         &mut settings,
         file.as_ref().and_then(|host| host.admission.as_ref()),
@@ -199,14 +210,6 @@ pub fn run(
         }
         None
     };
-    let remote_operator = settings::merge(
-        settings::OPERATOR_LISTEN,
-        settings.take(settings::OPERATOR_LISTEN),
-        file.as_mut().and_then(|host| host.operator_listen.take()),
-    )?
-    .map(|address| address.parse::<std::net::SocketAddr>())
-    .transpose()
-    .map_err(|_| format!("{} expects IP:PORT", settings::OPERATOR_LISTEN))?;
     if remote_operator.is_some() && !production {
         return Err(format!(
             "{} requires --operator-listen or LISTEN_FDS",

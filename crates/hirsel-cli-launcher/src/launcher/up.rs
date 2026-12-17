@@ -763,6 +763,9 @@ mod laws;
 
 pub fn install(options: &[hirsel_cli_args::UpOption]) -> Result<(), Error> {
     let config = UpConfig::parse(options)?;
+    if config.invitation.is_some() {
+        crate::operator_cli::pairing::require_live()?;
+    }
     if !Path::new("/run/systemd/system").is_dir() {
         return Err(
             "hirsel up requires a systemd system manager; boot Linux with systemd as PID 1".into(),

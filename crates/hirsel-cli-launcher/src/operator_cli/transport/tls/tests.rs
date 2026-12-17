@@ -45,7 +45,7 @@ async fn operator_observes_group_after_mutual_authentication() {
     for profile in [OwnedKex::Hybrid, OwnedKex::Level5] {
         let (dial, accept, _client, _server) = handshake(
             server(&host, profile).unwrap(),
-            client(host.public_key, &operator, profile).unwrap(),
+            client(host.public_key, &operator, profile, ALPN).unwrap(),
         )
         .await;
         for (conn, auth) in [
@@ -108,8 +108,33 @@ async fn operator_refuses_classical_only_server() {
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(classical).unwrap();
     let (dial, accept, _, _) = handshake(
         quinn::ServerConfig::with_crypto(Arc::new(crypto)),
-        client(host.public_key, &operator, OwnedKex::Hybrid).unwrap(),
+        client(host.public_key, &operator, OwnedKex::Hybrid, ALPN).unwrap(),
     )
     .await;
     assert_no_group(dial, accept);
+}
+
+#[tokio::test]
+async fn pairing_refuses_previous_profile_at_handshake() {
+    let host = identity();
+    let operator = identity();
+    let profile = OwnedKex::Hybrid;
+    let (dial, accept, _, _) = handshake(
+        server(&host, profile).unwrap(),
+        client(
+            host.public_key,
+            &operator,
+            profile,
+            b"hirsel-operator-pair/2",
+        )
+        .unwrap(),
+    )
+    .await;
+    assert!(dial.is_err());
+    let refused = accept.unwrap_err();
+    let quinn::ConnectionError::TransportError(error) = &refused else {
+        panic!("expected TLS alert, got {refused:?}");
+    };
+    const NO_APPLICATION_PROTOCOL: u64 = 0x100 + 120;
+    assert_eq!(u64::from(error.code), NO_APPLICATION_PROTOCOL, "{error:?}");
 }

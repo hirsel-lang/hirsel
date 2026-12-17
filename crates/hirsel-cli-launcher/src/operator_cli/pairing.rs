@@ -14,15 +14,14 @@ use ring::{
 };
 use std::{
     io,
-    net::TcpStream,
     sync::Mutex,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream as Socket;
+type Socket = tokio::io::Join<quinn::RecvStream, quinn::SendStream>;
 
 pub(crate) const LOCAL_SOCKET: &str = "launcher-pair.sock";
-const DOMAIN: &[u8] = b"hirsel-operator-pair/2";
+const DOMAIN: &[u8] = b"hirsel-operator-pair-transcript/3\0";
 const HELLO: usize = 16 + 32 + 32 + mldsa65::KEY_LEN;
 const HOST: usize = 32 + 32 + 16;
 const FAILURE: &[u8] = &[0];
@@ -63,6 +62,7 @@ async fn write(socket: &mut Socket, bytes: &[u8]) -> io::Result<()> {
 fn transcript(role: u8, expires: u64, founder: &[u8], hello: &[u8], host: &[u8]) -> Vec<u8> {
     [
         DOMAIN,
+        tls::PAIR,
         &[role],
         &expires.to_le_bytes(),
         founder,
@@ -107,28 +107,36 @@ pub fn connect(
     identity: &sign_key::Generated,
     key: &tls::Identity,
 ) -> io::Result<Paired> {
-    let mut last = io::ErrorKind::AddrNotAvailable.into();
-    for address in super::transport::address(addr)? {
-        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
-            Ok(socket) => {
-                socket.set_nonblocking(true)?;
-                return tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?
-                    .block_on(async {
-                        let mut socket = Socket::from_std(socket)?;
-                        tokio::time::timeout(
-                            CONNECT_TIMEOUT,
-                            client(&mut socket, &invitation, identity, key),
-                        )
-                        .await
-                        .map_err(|_| io::ErrorKind::TimedOut)?
-                    });
-            }
-            Err(e) => last = e,
-        }
+    require_live()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            tokio::time::timeout(CONNECT_TIMEOUT, dial(addr, &invitation, identity, key))
+                .await
+                .map_err(|_| io::ErrorKind::TimedOut)?
+        })
+}
+
+pub(crate) fn require_live() -> io::Result<()> {
+    if super::store_process::is_recording_or_replaying() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "operator pairing is unavailable during recording or replay",
+        ));
     }
-    Err(last)
+    Ok(())
+}
+
+async fn dial(
+    addr: &str,
+    invitation: &Invitation,
+    identity: &sign_key::Generated,
+    key: &tls::Identity,
+) -> io::Result<Paired> {
+    let (_endpoint, _connection, send, recv, _) =
+        super::transport::open(addr, invitation.host_key, key, tls::PAIR).await?;
+    client(&mut tokio::io::join(recv, send), invitation, identity, key).await
 }
 
 async fn client(
@@ -159,16 +167,16 @@ async fn confirm(
     hello: &[u8],
 ) -> io::Result<Paired> {
     let host = read(socket, HOST).await?;
+    let host_key = invitation.host_key;
+    if host[32..64] != host_key || host[64..] != invitation.catalog.to_le_bytes() {
+        return Err(refused());
+    }
     let message = |role| transcript(role, invitation.expires, &invitation.founder, hello, &host);
     verify(
         &invitation.founder,
         &message(b'H'),
         &read(socket, mldsa65::SIG_LEN).await?,
     )?;
-    let host_key = host[32..64].try_into().unwrap();
-    if !tls::point(host_key) {
-        return Err(refused());
-    }
     verify_transport(&host_key, &message(b'h'), &read(socket, 64).await?)?;
     let redeem = message(b'C');
     let proof = hmac::sign(&invitation.mac_key(), &redeem);
@@ -182,7 +190,7 @@ async fn confirm(
     )?;
     Ok(Paired {
         host_key,
-        catalog: u128::from_le_bytes(host[64..].try_into().unwrap()),
+        catalog: invitation.catalog,
     })
 }
 
@@ -208,13 +216,19 @@ impl Drop for ClaimReport<'_> {
 }
 
 pub async fn serve(
-    mut socket: Socket,
+    conn: &quinn::Connection,
+    peer_key: [u8; 32],
     invitations: &Mutex<Invitations>,
     founder: &sign_key::Generated,
     host_key: &tls::Identity,
     catalog: impl AsyncFnOnce() -> io::Result<u128>,
     enroll: impl AsyncFnOnce([u8; 32]) -> io::Result<()>,
 ) -> io::Result<()> {
+    let (send, recv) = tokio::time::timeout(CONNECT_TIMEOUT, conn.accept_bi())
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
+        .map_err(io::Error::other)?;
+    let mut socket = tokio::io::join(recv, send);
     let result = async {
         let hello = tokio::time::timeout(CONNECT_TIMEOUT, read(&mut socket, HELLO))
             .await
@@ -222,22 +236,24 @@ pub async fn serve(
         let slot: &[u8; 16] = hello[..16].try_into().unwrap();
         let mut report = ClaimReport {
             slot,
-            peer: socket.peer_addr()?,
+            peer: conn.remote_address(),
             outcome: "refused",
             fingerprint: None,
         };
+        if hello[48..80] != peer_key {
+            return Err(refused());
+        }
         let mut claim = invitations.lock().unwrap().claim(slot)?;
         let verifier = claim.take_verifier();
         let deadline = (Instant::now() + CONNECT_TIMEOUT).min(claim.deadline);
         tokio::time::timeout_at(deadline.into(), async {
-            let operator_key = hello[48..80].try_into().unwrap();
-            if !tls::point(operator_key) {
+            if catalog().await? != claim.catalog {
                 return Err(refused());
             }
             let host = [
                 &random::<32>()?[..],
                 &host_key.public_key,
-                &catalog().await?.to_le_bytes(),
+                &claim.catalog.to_le_bytes(),
             ]
             .concat();
             let message = |role| transcript(role, claim.expires, &founder.public, &hello, &host);
@@ -252,11 +268,11 @@ pub async fn serve(
                 &redeem,
                 &read(&mut socket, mldsa65::SIG_LEN).await?,
             )?;
-            verify_transport(&operator_key, &message(b'c'), &read(&mut socket, 64).await?)?;
+            verify_transport(&peer_key, &message(b'c'), &read(&mut socket, 64).await?)?;
             claim.check_live()?;
-            report.fingerprint = Some(super::operators::fingerprint(&operator_key));
+            report.fingerprint = Some(super::operators::fingerprint(&peer_key));
             report.outcome = "enrollment-unconfirmed";
-            enroll(operator_key).await?;
+            enroll(peer_key).await?;
             report.outcome = "enrolled";
             write(&mut socket, &sign(founder, &message(b'A'))?).await
         })
@@ -266,6 +282,10 @@ pub async fn serve(
     .await;
     if result.is_err() {
         let _ = tokio::time::timeout(CONNECT_TIMEOUT, write(&mut socket, FAILURE)).await;
+    }
+    let (_, mut send) = socket.into_inner();
+    if send.finish().is_ok() {
+        let _ = tokio::time::timeout(CONNECT_TIMEOUT, send.stopped()).await;
     }
     result
 }

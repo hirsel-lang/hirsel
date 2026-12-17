@@ -10,15 +10,17 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
-const MAGIC: &[u8; 8] = b"HOPAIR02";
+const MAGIC: &[u8; 8] = b"HOPAIR03";
 const TTL: Duration = Duration::from_secs(120);
 const SLOTS: usize = 32;
-const FILE_LEN: usize = MAGIC.len() + 16 + 8 + mldsa65::KEY_LEN + 32;
+const FILE_LEN: usize = MAGIC.len() + 16 + 8 + mldsa65::KEY_LEN + 32 + 16 + 32;
 
 pub(crate) struct Invitation {
     pub(super) slot: [u8; 16],
     pub(super) expires: u64,
     pub(super) founder: Vec<u8>,
+    pub(super) host_key: [u8; 32],
+    pub(super) catalog: u128,
     secret: Zeroizing<[u8; 32]>,
 }
 
@@ -33,6 +35,8 @@ impl Invitation {
         bytes.extend_from_slice(&self.slot);
         bytes.extend_from_slice(&self.expires.to_le_bytes());
         bytes.extend_from_slice(&self.founder);
+        bytes.extend_from_slice(&self.host_key);
+        bytes.extend_from_slice(&self.catalog.to_le_bytes());
         bytes.extend_from_slice(&self.secret[..]);
         bytes
     }
@@ -43,14 +47,23 @@ impl Invitation {
         if bytes.is_empty() {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if bytes.len() != FILE_LEN || !bytes.starts_with(MAGIC) {
+        if !bytes.starts_with(MAGIC) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported pairing invitation, issue a fresh invitation with hirsel host pair on the updated host",
+            ));
+        }
+        if bytes.len() != FILE_LEN {
             return Err(refused());
         }
         let (header, secret) = bytes.split_at(FILE_LEN - 32);
+        let (founder, endpoint) = header[32..].split_at(mldsa65::KEY_LEN);
         Ok(Self {
             slot: header[8..24].try_into().unwrap(),
             expires: u64::from_le_bytes(header[24..32].try_into().unwrap()),
-            founder: header[32..].into(),
+            founder: founder.into(),
+            host_key: endpoint[..32].try_into().unwrap(),
+            catalog: u128::from_le_bytes(endpoint[32..].try_into().unwrap()),
             secret: Zeroizing::new(secret.try_into().unwrap()),
         })
     }
@@ -111,6 +124,7 @@ pub(crate) fn remove_consumed_file(path: &Path, original: File) -> io::Result<()
 }
 
 pub(super) struct Claim {
+    pub(super) catalog: u128,
     pub(super) expires: u64,
     pub(super) deadline: Instant,
     secret: Box<Zeroizing<[u8; 32]>>,
@@ -129,13 +143,20 @@ impl Invitations {
         self.0.retain(|_, claim| claim.deadline > now);
     }
 
-    pub fn issue(&mut self, founder: &[u8]) -> io::Result<Invitation> {
-        self.issue_at(founder, Instant::now(), now_seconds()?)
+    pub fn issue(
+        &mut self,
+        founder: &[u8],
+        host_key: [u8; 32],
+        catalog: u128,
+    ) -> io::Result<Invitation> {
+        self.issue_at(founder, host_key, catalog, Instant::now(), now_seconds()?)
     }
 
     pub(super) fn issue_at(
         &mut self,
         founder: &[u8],
+        host_key: [u8; 32],
+        catalog: u128,
         now: Instant,
         unix_seconds: u64,
     ) -> io::Result<Invitation> {
@@ -153,11 +174,14 @@ impl Invitations {
             slot,
             expires: unix_seconds + TTL.as_secs(),
             founder: founder.to_vec(),
+            host_key,
+            catalog,
             secret: Zeroizing::new(random()?),
         };
         self.0.insert(
             slot,
             Claim {
+                catalog,
                 expires: invitation.expires,
                 deadline: now + TTL,
                 secret: Box::new(invitation.secret.clone()),

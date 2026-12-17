@@ -1,6 +1,5 @@
 use crate::operator;
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -30,10 +29,6 @@ impl Drop for ClientRelay {
     }
 }
 
-pub fn address(host: &str) -> io::Result<impl Iterator<Item = SocketAddr>> {
-    host.to_socket_addrs()
-}
-
 pub(super) fn connect(
     host: &str,
     pin: [u8; 32],
@@ -60,7 +55,7 @@ pub(super) fn connect(
             };
             runtime.block_on(async {
                 let result = tokio::select! {
-                    result = open(&host, pin, &identity) => result,
+                    result = open(&host, pin, &identity, tls::ALPN) => result,
                     _ = &mut stopped => return,
                 };
                 let (endpoint, conn, send, recv, evidence) = match result {
@@ -103,10 +98,11 @@ pub(super) fn connect(
     ))
 }
 
-async fn open(
+pub(super) async fn open(
     host: &str,
     pin: [u8; 32],
     identity: &tls::Identity,
+    alpn: &[u8],
 ) -> io::Result<(
     quinn::Endpoint,
     quinn::Connection,
@@ -116,7 +112,7 @@ async fn open(
 )> {
     let addresses = tokio::net::lookup_host(host).await?;
     let profile = hirsel_tls::OwnedKex::provisioned()?;
-    let config = tls::client(pin, identity, profile)?;
+    let config = tls::client(pin, identity, profile, alpn)?;
     let mut last = io::ErrorKind::AddrNotAvailable.into();
     for addr in addresses {
         let bind = if addr.is_ipv4() {
@@ -132,6 +128,9 @@ async fn open(
                 .await
                 .map_err(io::Error::other)?;
             let evidence = tls::peer(&conn, profile)?;
+            if evidence.alpn.as_deref() != Some(alpn) {
+                return Err(io::Error::other("unexpected operator protocol"));
+            }
             let (send, recv) = conn.open_bi().await.map_err(io::Error::other)?;
             Ok::<_, io::Error>((conn, send, recv, evidence))
         })
