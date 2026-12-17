@@ -2329,3 +2329,50 @@
 .Lpwrite_written:
     mov r11, r8
     finish
+
+# file_flock(file, op) applies one advisory flock; 1 once it holds, 0 when another holder
+# refuses a non-blocking request.
+.section .text.file_flock,"ax"
+    mov edi, edi
+    mov eax, 73
+    syscall
+    cmp rax, -11
+    je .Lflock_held
+    test rax, rax
+    js .Lflock_done
+    mov eax, 1
+.Lflock_done:
+    finish
+.Lflock_held:
+    xor eax, eax
+    finish
+
+# file_sync(file) issues one fdatasync on the file.
+.section .text.file_sync,"ax"
+    mov edi, edi
+    mov eax, 75
+    syscall
+    finish
+
+# dir_sync(dir) opens the granted directory itself for reading, fsyncs it once and closes it.
+.section .text.dir_sync,"ax"
+    mov edi, edi
+    mov rsi, rsp
+    sub rsi, 8
+    mov QWORD PTR [rsi], 0x2e
+    mov edx, 0x90000                 # O_RDONLY | O_DIRECTORY | O_CLOEXEC
+    mov eax, 257
+    syscall
+    test rax, rax
+    js .Ldsync_done
+    mov r8, rax
+    mov edi, eax
+    mov eax, 74
+    syscall
+    mov r9, rax
+    mov rdi, r8
+    mov eax, 3
+    syscall
+    mov rax, r9
+.Ldsync_done:
+    finish
