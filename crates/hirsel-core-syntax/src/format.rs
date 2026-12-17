@@ -8,7 +8,7 @@ use crate::*;
 use std::io;
 #[cfg(test)]
 pub(crate) use verify::same_ast;
-pub use verify::verify_format;
+pub use verify::{syntax_digest, verify_format};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FormatAnchor {

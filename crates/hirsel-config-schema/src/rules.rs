@@ -3,6 +3,10 @@
 // so the build and the generator join every schema source the same way.
 // hirsel-config-schema-sources embeds the same files in the same order.
 
+use hirsel_core_ids::{ContentHash, encoding};
+use hirsel_data::Descriptor;
+use std::{fs, io, path::Path};
+
 pub const MODULES: &[(&str, &[&str], bool)] = &[
     (
         "pkg_v1",
@@ -38,8 +42,6 @@ pub const MODULES: &[(&str, &[&str], bool)] = &[
     ("workloads_v1", &["Config"], true),
 ];
 
-pub const ARTIFACT: &str = "hirsel.builtin.rules.v2";
-
 pub const LOCK_SCHEMA: &str = "../../../core/std/lock-schema.hirsel";
 
 pub fn parts(module: &str, with_grants: bool) -> Vec<String> {
@@ -61,61 +63,106 @@ pub fn parts(module: &str, with_grants: bool) -> Vec<String> {
     parts
 }
 
-pub fn source_digest(source: &str) -> String {
-    use sha2::Digest;
-    sha2::Sha256::digest(source.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+#[derive(Clone)]
+pub struct Sources(pub Vec<(String, String)>);
+
+impl Sources {
+    pub fn read(base: &Path, module: &str, with_grants: bool) -> io::Result<Self> {
+        parts(module, with_grants)
+            .into_iter()
+            .map(|path| {
+                let text = fs::read_to_string(base.join(&path))?;
+                Ok((path, text))
+            })
+            .collect::<io::Result<_>>()
+            .map(Self)
+    }
+
+    pub fn joined(&self, include_lock: bool) -> String {
+        self.0
+            .iter()
+            .filter(|(path, _)| include_lock || path != LOCK_SCHEMA)
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn binding(
+        &self,
+        schema: &Descriptor,
+        syntax: fn(&str) -> io::Result<ContentHash>,
+    ) -> io::Result<ContentHash> {
+        let inputs = self
+            .0
+            .iter()
+            .map(|(path, text)| {
+                let digest = syntax(text).map_err(|e| io::Error::other(format!("{path}: {e}")))?;
+                Ok((path, digest))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        encoding::key("hirsel.builtin.schema.v1", &(schema.digest(), inputs))
+    }
 }
 
-pub fn artifact(source_digest: &str, witness: &[u8]) -> Vec<u8> {
+const VERSION: &str = "hirsel.builtin.rules.v3";
+
+fn seal(binding: ContentHash, witness: &[u8]) -> ContentHash {
+    ContentHash::of_parts(VERSION, [&binding.0[..], witness])
+}
+
+pub fn artifact(binding: ContentHash, witness: &[u8]) -> Vec<u8> {
     let mut out = format!(
-        "{ARTIFACT}\nsource {source_digest}\nwitness {}\n",
-        witness.len()
+        "{VERSION}\nschema {binding}\nseal {}\n",
+        seal(binding, witness)
     )
     .into_bytes();
     out.extend_from_slice(witness);
     out
 }
 
-pub fn open_artifact<'a>(bytes: &'a [u8], source_digest: &str) -> Result<&'a [u8], String> {
-    let mut rest = bytes;
-    let mut line = || -> Result<&str, String> {
-        let end = rest
-            .iter()
-            .position(|&b| b == b'\n')
-            .ok_or("truncated header")?;
-        let text = std::str::from_utf8(&rest[..end]).map_err(|_| "header is not UTF-8")?;
-        rest = &rest[end + 1..];
-        Ok(text)
-    };
-    if line()? != ARTIFACT {
-        return Err(format!("not a {ARTIFACT} artifact"));
+fn open_artifact<'a>(
+    bytes: &'a [u8],
+    schema: &Descriptor,
+    binding: ContentHash,
+) -> Result<&'a [u8], String> {
+    let mut lines = bytes.splitn(4, |&b| b == b'\n');
+    if lines.next() != Some(VERSION.as_bytes()) {
+        return Err(format!("expected {VERSION}"));
     }
-    let digest = line()?
-        .strip_prefix("source ")
-        .ok_or("no source line")?
-        .to_owned();
-    let len: usize = line()?
-        .strip_prefix("witness ")
-        .and_then(|n| n.parse().ok())
-        .ok_or("no witness line")?;
-    if digest != source_digest {
-        return Err(format!(
-            "built from source {digest}, but the schema source is now {source_digest}"
-        ));
+    if lines.next() != Some(format!("schema {binding}").as_bytes()) {
+        return Err("stale schema or validation rules".into());
     }
-    if len != rest.len() {
-        return Err("truncated witness".into());
+    let checksum = lines.next();
+    let witness = lines.next().ok_or("truncated witness")?;
+    if checksum != Some(format!("seal {}", seal(binding, witness)).as_bytes()) {
+        return Err("witness checksum mismatch".into());
     }
-    // A changed operation table makes the entire witness stale. Keep the
-    // generator buildable, with reads of this hooked schema refused until
-    // it has emitted a matching envelope.
-    let envelope = hirsel_data::guest::Envelope::open(rest)
+    let envelope = hirsel_data::guest::Envelope::open(witness)
         .map_err(|_| "invalid or stale compiler witness")?;
-    if envelope.ops.is_empty() {
-        return Err("missing validation operations".into());
+    let (actual, plan) = envelope
+        .construction()
+        .map_err(|_| "invalid construction plan")?;
+    if actual.digest() != schema.digest() || actual.bytes() != schema.bytes() {
+        return Err("witness describes a different schema".into());
     }
-    Ok(rest)
+    if !plan.hooks.iter().map(|h| h.nominal).eq(schema.hooks()) {
+        return Err("witness validation hooks differ from the schema".into());
+    }
+    Ok(witness)
+}
+
+impl Sources {
+    pub fn witness(
+        &self,
+        schema: &Descriptor,
+        path: &Path,
+        syntax: fn(&str) -> io::Result<ContentHash>,
+    ) -> Result<Vec<u8>, String> {
+        let read = || {
+            let bytes = fs::read(path).map_err(|e| e.to_string())?;
+            let binding = self.binding(schema, syntax).map_err(|e| e.to_string())?;
+            open_artifact(&bytes, schema, binding).map(<[u8]>::to_vec)
+        };
+        read().map_err(|e| format!("{}: {e}; run `hirsel builtin-rules`", path.display()))
+    }
 }

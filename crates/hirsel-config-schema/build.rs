@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, env, fmt::Write, fs, path::PathBuf};
 #[path = "src/rules.rs"]
 #[allow(dead_code)]
 mod rules;
-use rules::{MODULES, open_artifact, parts, source_digest};
+use rules::{MODULES, Sources};
 
 fn main() {
     println!("cargo:rerun-if-changed=schemas");
@@ -28,30 +28,45 @@ fn main() {
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     for &(module, roots, with_grants) in MODULES {
-        let files: Vec<PathBuf> = parts(module, with_grants)
-            .iter()
-            .map(|part| base.join(part))
-            .collect();
-        let source: String = files
-            .iter()
-            .map(|file| fs::read_to_string(file).unwrap())
-            .collect();
+        let files = Sources::read(&base, module, with_grants).unwrap();
+        let source = files.joined(true);
         writeln!(out, "pub mod {module} {{use super::*;").unwrap();
         if matches!(module, "host_v1" | "registry") {
-            for decl in source
-                .lines()
-                .filter_map(|line| line.strip_prefix("pub const "))
-            {
-                let (name, value) = decl.split_once(": u64 = ").expect("host setting default");
+            use hirsel_core_syntax::{NodeKind, ParseMode, Symbols, parse};
+            let parsed = parse(&source, ParseMode::Source, &mut Symbols::default());
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "{module}: {:?}",
+                parsed.diagnostics
+            );
+            assert!(
+                parsed.resource_refusal.is_none(),
+                "{module}: {:?}",
+                parsed.resource_refusal
+            );
+            for item in parsed.syntax.items() {
+                let tree = item.tree;
+                if tree.node(item.root).kind != NodeKind::Constant {
+                    continue;
+                }
+                let [visibility, ty, value] = tree.children(item.root) else {
+                    continue;
+                };
+                if tree.node(*visibility).kind != NodeKind::Public {
+                    continue;
+                }
+                let word = |id| tree.token_text(&source, tree.node(id).token.unwrap());
+                let name = word(item.root);
+                assert_eq!(word(*ty), "u64", "{module}.{name}");
+                assert_eq!(tree.node(*value).kind, NodeKind::Literal, "{module}.{name}");
                 writeln!(
                     out,
                     "pub const {name}: u64 = {};",
-                    value.parse::<u64>().unwrap()
+                    word(*value).parse::<u64>().unwrap()
                 )
                 .unwrap();
             }
         }
-        let source_digest = source_digest(&source);
         let mut seen = BTreeSet::new();
         for &name in roots {
             catalog.push(format!("<{module}::{name} as Config>::schema()"));
@@ -64,41 +79,19 @@ fn main() {
                 schema
             };
             let file = format!("{module}.{name}.json");
-            fs::write(dir.join(&file), schema.bytes()).unwrap();
-            let artifact = base.join(format!("../rules/{module}.{name}.witness"));
-            shipped.remove(&format!("{module}.{name}.witness"));
-            // A missing or stale artifact still builds: the root then carries
-            // its hook without a rule image, so every host read of it refuses.
-            // The generator needs this crate to build.
-            let hooked = match (schema.hooked(), fs::read(&artifact)) {
-                (None, _) => false,
-                (Some(_), Ok(bytes)) => match open_artifact(&bytes, &source_digest) {
-                    Ok(witness) => {
-                        fs::write(dir.join(format!("{file}.witness")), witness).unwrap();
-                        true
-                    }
-                    Err(e) => {
-                        println!(
-                            "cargo:warning={}: {e}; run `hirsel builtin-rules`",
-                            artifact.display()
-                        );
-                        false
-                    }
-                },
-                (Some(n), Err(_)) => {
-                    println!(
-                        "cargo:warning={module}.{name}: {} declares a validation hook but {} is missing; run `hirsel builtin-rules`",
-                        n.name,
-                        artifact.display()
-                    );
-                    false
-                }
-            };
-            let load = if hooked {
+            let load = if schema.hooked().is_some() {
+                let name = format!("{module}.{name}.witness");
+                let path = base.join("../rules").join(&name);
+                let witness = files
+                    .witness(&schema, &path, hirsel_core_syntax::syntax_digest)
+                    .unwrap_or_else(|e| panic!("{e}"));
+                shipped.remove(&name);
+                fs::write(dir.join(&name), witness).unwrap();
                 format!(
-                    "Descriptor::validated(include_bytes!(concat!(env!(\"OUT_DIR\"),\"/{file}.witness\")))"
+                    "Descriptor::validated(include_bytes!(concat!(env!(\"OUT_DIR\"),\"/{name}\")))"
                 )
             } else {
+                fs::write(dir.join(&file), schema.bytes()).unwrap();
                 format!(
                     "Descriptor::embedded(include_bytes!(concat!(env!(\"OUT_DIR\"),\"/{file}\")),{:?})",
                     schema.digest()
@@ -189,7 +182,9 @@ fn main() {
     )
     .unwrap();
     if let Some(orphan) = shipped.first() {
-        panic!("rules/{orphan} belongs to no hooked built-in root; delete it");
+        panic!(
+            "rules/{orphan} belongs to no hooked built-in root; delete it and run `hirsel builtin-rules`"
+        );
     }
     fs::write(dir.join("schemas.rs"), out).unwrap();
 }

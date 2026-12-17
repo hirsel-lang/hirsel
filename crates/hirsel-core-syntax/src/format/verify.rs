@@ -31,6 +31,45 @@ fn token_ranks(file: &SyntaxFile) -> Vec<usize> {
     ranks
 }
 
+/// Parsed source identity without trivia, byte positions or optional list commas.
+/// The tree distinguishes line-sensitive parses of the same significant tokens.
+pub fn syntax_digest(source: &str) -> io::Result<hirsel_core_ids::ContentHash> {
+    let parsed = parse(source, ParseMode::Source, &mut Symbols::default());
+    if let Some(reason) = parsed.resource_refusal {
+        return Err(io::Error::other(reason.to_string()));
+    }
+    if let Some(diagnostic) = parsed.diagnostics.first() {
+        return Err(io::Error::other(diagnostic.message.clone()));
+    }
+    let file = &parsed.syntax;
+    let mut ranks = token_ranks(file);
+    let mut spellings = Vec::new();
+    for (i, token) in file.tree.tokens.iter().enumerate() {
+        if ranks[i] != ranks[i + 1] && !token.kind.is_trivia() && token.kind != TokenKind::Eof {
+            spellings.push((
+                token.kind as u8,
+                file.tree.token_text(source, TokenId(i as u32)),
+            ));
+        }
+        ranks[i] = spellings.len();
+    }
+    let nodes: Vec<_> = file
+        .tree
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| {
+            (
+                node.kind,
+                node.token.map(|t| ranks[t.0 as usize]),
+                file.tree.children(NodeId(i as u32)),
+            )
+        })
+        .collect();
+    let roots: Vec<_> = file.items().map(|item| item.root).collect();
+    hirsel_core_ids::encoding::key("hirsel.syntax.v1", &(spellings, nodes, roots))
+}
+
 /// `mode` must match the mode used to parse the original input.
 pub fn verify_format(
     original: &ParseOutput,

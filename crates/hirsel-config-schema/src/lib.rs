@@ -65,45 +65,6 @@ impl pkg_v1::Compute {
 #[cfg(test)]
 mod tests;
 
-pub struct HookedRoot {
-    pub module: &'static str,
-    pub root: &'static str,
-    pub source: String,
-    pub source_digest: String,
-}
-
-pub fn hooked_roots(schemas: &std::path::Path) -> std::io::Result<Vec<HookedRoot>> {
-    let mut hooked = Vec::new();
-    for &(module, roots, with_grants) in rules::MODULES {
-        let mut source = String::new();
-        let mut builtin = String::new();
-        for part in rules::parts(module, with_grants) {
-            let text = std::fs::read_to_string(schemas.join(&part))?;
-            source.push_str(&text);
-            if part != rules::LOCK_SCHEMA {
-                builtin.push_str(&text);
-            }
-        }
-        for &root in roots {
-            let schema = Descriptor::lower(module, &source, root).map_err(|e| {
-                std::io::Error::other(format!(
-                    "{module}.{root}: {}",
-                    e.render(None, source.as_bytes())
-                ))
-            })?;
-            if schema.hooked().is_some() {
-                hooked.push(HookedRoot {
-                    module,
-                    root,
-                    source: builtin.clone(),
-                    source_digest: rules::source_digest(&source),
-                });
-            }
-        }
-    }
-    Ok(hooked)
-}
-
 pub fn read_bounded(input: impl std::io::Read) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
