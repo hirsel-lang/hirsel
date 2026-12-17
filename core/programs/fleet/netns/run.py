@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,26 +53,141 @@ def build(args):
     ], cwd=ROOT, check=True)
 
 
-def ip(*args):
-    subprocess.run(['sudo', '-n', 'ip', *args], check=True)
+def ip(*args, capture=False):
+    done = subprocess.run(['sudo', '-n', 'ip', *args], check=True, capture_output=capture, text=True)
+    return done.stdout
 
 
-def namespaces(stack, prefix):
+def preflight():
+    """Refuse before any setup unless noninteractive `sudo -n ip netns` is permitted."""
+    for argv in (['sudo', '-n', 'true'], ['sudo', '-n', 'ip', 'netns', 'list']):
+        done = subprocess.run(argv, capture_output=True, text=True)
+        if done.returncode:
+            raise SystemExit(f'netns preflight: `{" ".join(argv)}` exited {done.returncode}: '
+                             f'{done.stderr.strip()}. This fixture needs noninteractive sudo for `ip netns`; '
+                             'it never elevates another way.')
+
+
+def host_links():
+    return sorted(line.split(':')[1].strip().split('@')[0]
+                  for line in subprocess.run(['ip', '-o', 'link', 'show'], capture_output=True,
+                                             text=True, check=True).stdout.splitlines())
+
+
+def namespaces(stack, prefix, hosts):
+    """One namespace per host behind a bridge in `<prefix>-sw`; host n is 10.77.0.(n+1) on switch port pn.
+
+    Nothing touches host interfaces and no namespace gets a default route.
+    Returns {host: (namespace, address, port)}."""
     switch = prefix + '-sw'
-    nodes = [f'{prefix}-{n}' for n in range(3)]
-    for ns in [switch, *nodes]:
+    names = {host: f'{prefix}-{host}' for host in hosts}
+    for ns in [switch, *names.values()]:
         ip('netns', 'add', ns)
         stack.callback(ip, 'netns', 'delete', ns)
     ip('-n', switch, 'link', 'add', 'br0', 'type', 'bridge')
     ip('-n', switch, 'link', 'set', 'br0', 'up')
-    for n, node in enumerate(nodes):
-        port = f'p{n}'
+    placed = {}
+    for n, host in enumerate(hosts):
+        node, port = names[host], f'p{n}'
         ip('-n', switch, 'link', 'add', port, 'type', 'veth', 'peer', 'name', 'eth0', 'netns', node)
         ip('-n', switch, 'link', 'set', port, 'master', 'br0')
         ip('-n', switch, 'link', 'set', port, 'up')
         ip('-n', node, 'addr', 'add', f'10.77.0.{n + 1}/24', 'dev', 'eth0')
         ip('-n', node, 'link', 'set', 'eth0', 'up')
         ip('-n', node, 'link', 'set', 'lo', 'up')
+        placed[host] = (node, f'10.77.0.{n + 1}', port)
+    return placed
+
+
+def port_counters(prefix):
+    """Byte and packet counters of every switch port, as the switch namespace sees them."""
+    found = {}
+    for link in json.loads(ip('-n', prefix + '-sw', '-s', '-j', 'link', 'show', capture=True)):
+        if link['ifname'].startswith('p'):
+            stats = link['stats64']
+            found[link['ifname']] = dict(rx_bytes=stats['rx']['bytes'], rx_packets=stats['rx']['packets'],
+                                         tx_bytes=stats['tx']['bytes'], tx_packets=stats['tx']['packets'])
+    return found
+
+
+def unprivileged(ns, argv, timeout, memory='2G', jobs=1, pin=()):
+    """Run argv in namespace ns as the invoking user, under a hard deadline and Hirsel's memory guard.
+
+    sudo resets the environment, so the limits are set again after setpriv. The
+    caller's cgroup (tools/capped) still caps the whole tree: sudo here opens no
+    systemd session."""
+    return ['sudo', '-n', 'ip', 'netns', 'exec', ns,
+            'setpriv', f'--reuid={os.getuid()}', f'--regid={os.getgid()}', '--clear-groups',
+            'env', f'HIRSEL_MEMORY_LIMIT={memory}', f'HIRSEL_JOBS={jobs}',
+            *pin, 'timeout', '--kill-after=5', str(timeout), *map(str, argv)]
+
+
+def own_descendants(pid):
+    """Descendants of pid that run as the invoking user, deepest last."""
+    found, todo = [], [pid]
+    while todo:
+        parent = todo.pop()
+        for task in Path(f'/proc/{parent}/task').glob('*/children'):
+            try:
+                children = [int(c) for c in task.read_text().split()]
+            except OSError:
+                continue
+            for child in children:
+                try:
+                    if Path(f'/proc/{child}').stat().st_uid == os.getuid():
+                        found.append(child)
+                except OSError:
+                    continue
+                todo.append(child)
+    return found
+
+
+def stop(proc, grace=10):
+    """End a process launched through unprivileged(). sudo runs as root, so signal
+    its unprivileged `timeout` child, which forwards to the workload."""
+    if proc.poll() is None:
+        for pid in own_descendants(proc.pid):
+            try:
+                if Path(f'/proc/{pid}/comm').read_text().strip() == 'timeout':
+                    os.kill(pid, signal.SIGTERM)
+            except (OSError, ProcessLookupError):
+                pass
+        try:
+            proc.wait(grace)
+        except subprocess.TimeoutExpired:
+            for pid in own_descendants(proc.pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            proc.wait(grace)
+    for stream in (proc.stdout, proc.stderr, proc.stdin):
+        if stream:
+            stream.close()
+    return proc.returncode
+
+
+def residue(prefix, launched, links_before):
+    """What a finished fixture left behind: namespaces, live launched processes, changed host links."""
+    left = [line.split()[0] for line in ip('netns', 'list', capture=True).splitlines()
+            if line.split() and line.split()[0].startswith(prefix + '-')]
+    alive = [pid for pid in launched if Path(f'/proc/{pid}').exists()
+             and Path(f'/proc/{pid}/stat').read_text().split()[2] != 'Z']
+    return dict(namespaces=left, processes=alive, host_links=sorted(set(host_links()) ^ set(links_before)))
+
+
+class Interrupted(BaseException):
+    pass
+
+
+def on_signals():
+    """Turn SIGTERM, SIGINT and SIGHUP into an exception, so ExitStack cleanup runs; ignore repeats during cleanup."""
+    def handle(number, frame):
+        for each in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(each, signal.SIG_IGN)
+        raise Interrupted(signal.Signals(number).name)
+    for each in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(each, handle)
 
 
 def openssl(*args, data=None):
@@ -121,12 +237,10 @@ def drive(args):
     with ExitStack() as stack:
         def launch(n):
             pin = ['taskset', '-c', args.cpus.split('/')[n]] if args.cpus else []
-            proc = subprocess.Popen([
-                'sudo', '-n', 'ip', 'netns', 'exec', f'{args.prefix}-{n}',
-                'setpriv', f'--reuid={os.getuid()}', f'--regid={os.getgid()}', '--clear-groups',
-                *pin, 'timeout', str(args.timeout), binary, str(n), *extra,
-            ], cwd=args.run / str(n), stdout=subprocess.PIPE, text=True)
-            return stack.enter_context(proc)
+            proc = subprocess.Popen(unprivileged(f'{args.prefix}-{n}', [binary, n, *extra], args.timeout, pin=pin),
+                                    cwd=args.run / str(n), stdout=subprocess.PIPE, text=True)
+            stack.callback(stop, proc)
+            return proc
 
         controller = launch(0)
         seed = bytes.fromhex(controller.stdout.readline().strip())
@@ -199,7 +313,9 @@ def measure(args):
     with ExitStack() as stack:
         run = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=args.work)))
         prefix = 'fleet-' + uuid.uuid4().hex[:10]
-        namespaces(stack, prefix)
+        preflight()
+        on_signals()
+        namespaces(stack, prefix, range(3))
         credentials(run)
         command = [sys.executable, __file__, 'drive', str(args.work), str(run), prefix, *workload(args)]
         env = {**os.environ, 'HIRSEL_MEMORY_LIMIT': '2G', 'HIRSEL_JOBS': '1'}
