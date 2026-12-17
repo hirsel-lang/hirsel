@@ -9,7 +9,8 @@ pub(super) enum Inline {
     Default,
     Always,
     Never,
-    /// Definition only. The release goal is selected after Core lowering.
+    /// The release bridge resolves the goal and counts repeated calls
+    /// after Core lowering. Tiny leaves bypass this duplication limit.
     NeverForSize,
 }
 

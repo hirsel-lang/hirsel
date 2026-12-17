@@ -77,15 +77,43 @@ extern "C" LLVMBool hirsel_llvm_resume_deferred_unroll(LLVMValueRef function);
 
 namespace {
 
-// A cold refill does not make its caller cold. Size already sets minsize
-// on every definition. Resolve the separate duplication policy here, before
-// either release inliner, without disturbing hard noinline constraints.
+// A small scalar helper can itself be inlined into a hot loop. Only
+// bound repeated expansion of checked loops into straight-line callers.
+// Count calls per caller so an ABI adapter is not another expansion.
 void metered_inlining(Module &module, bool size) {
     constexpr StringLiteral noinlineForSize = "hirsel-noinline-for-size";
+    DenseMap<Function *, bool> straightLine;
+    SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 8> backedges;
+    auto hasLoop = [&](Function &f) {
+        backedges.clear();
+        FindFunctionBackedges(f, backedges);
+        return !backedges.empty();
+    };
     for (Function &function : module) {
-        if (function.hasFnAttribute(noinlineForSize)) {
-            function.removeFnAttr(noinlineForSize);
-            if (size) function.addFnAttr(Attribute::NoInline);
+        if (!function.hasFnAttribute(noinlineForSize)) continue;
+        function.removeFnAttr(noinlineForSize);
+        if (size) {
+            function.addFnAttr(Attribute::NoInline);
+            continue;
+        }
+        if (function.isDeclaration() || !function.hasNUsesOrMore(2) || !hasLoop(function))
+            continue;
+        DenseMap<Function *, SmallVector<CallBase *, 2>> calls;
+        for (Use &use : function.uses()) {
+            auto *call = dyn_cast<CallBase>(use.getUser());
+            if (call && call->isCallee(&use) && !call->hasFnAttr(Attribute::AlwaysInline))
+                calls[call->getCaller()].push_back(call);
+        }
+        for (auto &[caller, sites] : calls) {
+            if (sites.size() < 2) continue;
+            auto [entry, inserted] = straightLine.try_emplace(caller, false);
+            if (inserted)
+                entry->second = !hasLoop(*caller) && !any_of(caller->users(), [caller](User *user) {
+                    auto *call = dyn_cast<CallBase>(user);
+                    return call && call->getCaller() == caller;
+                });
+            if (entry->second)
+                for (CallBase *call : sites) call->addFnAttr(Attribute::NoInline);
         }
     }
 }

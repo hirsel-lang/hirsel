@@ -569,3 +569,71 @@ fn check_metered_loop(source: &str) {
         }
     }
 }
+
+#[test]
+fn repeated_checked_loops_share_a_body_but_scalar_leaves_still_inline() {
+    let scalar = r#"  step
+  step
+  v1: u64 = swap_bytes v0
+  step
+  step
+  return v1"#;
+    let counted = r#"  v1: u64 = const 0
+  v2: u64 = const 1
+  jump b1(v1, v1)
+b1(v3: u64, v4: u64):
+  v5: bool = lt v3, v0
+  branch v5, b2, b3
+b2:
+  step
+  v6: u64 = swap_bytes v3
+  v7: u64 = wrapping_add v4, v6
+  step
+  v8: u64 = wrapping_add v3, v2
+  jump b1(v8, v7)
+b3:
+  return v4"#;
+    for (helper, calls) in [(scalar, 0), (counted, 2)] {
+        let source = r#"core v1
+sig g0 = (u64) -> (u64)
+inst n0 = tests@0/meter/reverse [] []
+inst n1 = tests@0/meter/fanout [] []
+fn f0 = n0 g0 {
+b0(v0: u64):
+HELPER
+}
+fn f1 = n1 g0 {
+b0(v0: u64):
+  v1: u64 = call f0 g0 (v0)
+  v2: u64 = wrapping_add v0, v1
+  v3: u64 = call f0 g0 (v2)
+  v4: u64 = wrapping_add v2, v3
+  return v4
+}
+"#
+        .replace("HELPER", helper);
+        let module = text::parse(&source).unwrap();
+        wf::module(&module).unwrap();
+        let symbols = module.link_symbols();
+        let ir = emit_optimized_ir_for_test(&module, Target::X86_64Linux).unwrap();
+        let caller = ir
+            .split("\ndefine ")
+            .skip(1)
+            .find(|f| {
+                f.lines()
+                    .next()
+                    .unwrap()
+                    .contains(&format!("@{}(", symbols[1]))
+            })
+            .unwrap()
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert_eq!(caller.contains("@llvm.bswap.i64("), calls == 0, "{caller}");
+        // The helper's outlined cold refill can survive scalar inlining.
+        let callee = &symbols[0];
+        let direct = caller.matches(&format!("@{callee}(")).count()
+            + caller.matches(&format!("@{callee}.body(")).count();
+        assert_eq!(direct, calls, "{caller}");
+    }
+}
