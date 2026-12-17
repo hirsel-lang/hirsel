@@ -51,7 +51,7 @@ WORKER_GROUPS = {
         "request_fix", "tape_report", "test_selection", "test_session_row",
     ),
     "planning": (
-        "compiler_flags_plan", "compute_parity_plan", "fleet_cli",
+        "cache_cli", "compiler_flags_plan", "compute_parity_plan", "fleet_cli",
         "recipe_grants", "request_output_plan",
     ),
     "lean_emit": (
@@ -435,6 +435,23 @@ def exercise_workers(observe, compare):
 
     compare("fleet_cli", b"\0\1" + words(2) + b"\0" + fields(b"4") + b"\5" + fields(b""))
     observe(b"\0\0" + words(1) + b"\0" + fields(b"0"), b"\1--hosts must be positive", "fleet_cli")
+
+    info = fields(b"x86_64-linux", b"v1") + _tags(3) + fields(b"c") + b"\0" + words(0, 0, 0) + b"\0"
+    compare("cache_cli", b"\0" + info + words(2) + fields(b"x86_64-linux", b"wasm32-unknown-unknown") + b"\0\0\0")
+    observe(b"\0" + info + words(1) + fields(b"wasm32-unknown-unknown") + b"\1\0\0",
+            b"\1--release is unavailable for compute: omit for the default speed goal or use --opt-goal size", "cache_cli")
+    observe(b"\1" + fields(b"cache gc") + b"\0" + words(2) + b"\0" + fields(b"") + b"\2" + fields(b"5"),
+            b"\1--test-reports cannot be combined with --max-bytes or --capacity", "cache_cli")
+    observe(b"\1" + fields(b"cache gc") + b"\0" + words(3) + b"\0" + fields(b"") + b"\1" + fields(b"/c")
+            + b"\5" + fields(b""), b"\0\1\1" + fields(b"/c") + b"\1\0\0\0\0", "cache_cli")
+    observe(b"\2" + words(3, 120, 1, 40),
+            b"\0" + fields(b"3 test reports removed (120 bytes); 1 active reports skipped (40 bytes)\n"), "cache_cli")
+    observe(b"\3" + words(2, 10, 0, 0, 0, 0, 0, 7),
+            b"\0" + fields(b"2 dead store root entries removed (10 bytes)\n7 bytes freed\n"), "cache_cli")
+    observe(b"\3" + words(0, 0, 1, 2, 3, 4, 5, 6),
+            b"\0" + fields(b"1 stale test locks swept, 2 disputes expired, 3 held\n"
+                           b"4 protected test report bytes kept; 5 store bytes remain over capacity\n"
+                           b"6 bytes freed\n"), "cache_cli")
 
     inv = (words(1) + fields(b"entry") + words(2)
            + b"\0" + fields(b"alpha") + b"\0\1" + tags(0) + b"\0"
