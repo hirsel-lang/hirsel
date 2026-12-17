@@ -532,7 +532,13 @@ impl<I: Images> Launcher<I> {
                 let ev = self.supervisor.close(group);
                 self.emit(ev);
             }
-            Request::CheckSite(ticket, authority) => self.check_site(ticket, &authority),
+            Request::ReadFrontAsset(id, generation, root, path) => {
+                self.read_front_asset(id, &generation, &root, &path)
+            }
+            Request::BrowserReply(id, expires, body) => self.browser_reply(id, expires, &body),
+            Request::CheckSite(ticket, authority, check) => {
+                self.check_site(ticket, &authority, &check)
+            }
             Request::ReserveFront(id, group, publication, owner, generation) => {
                 let route = pack_host::front::Publication {
                     birth: group.name,

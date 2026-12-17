@@ -350,7 +350,9 @@ pub enum Request {
     AdmitFront(u64, Selection),
     ReleaseFront(u64),
     OutputFront(u64, u64, Vec<u8>),
-    CheckSite(u64, String),
+    CheckSite(u64, String, SiteCheck),
+    ReadFrontAsset(u64, Vec<u8>, String, String),
+    BrowserReply(u64, u64, Vec<u8>),
     Stop(Child),
     Kill(Child),
     Acknowledge(Child),
@@ -459,7 +461,8 @@ pub enum FrontEvent {
     FrontAdmitted(u64),
     FrontReleased(u64),
     FrontInput(u64, Vec<u8>),
-    SiteChecked(u64, bool),
+    SiteChecked(u64, SiteStatus),
+    FrontAsset(u64, Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -697,10 +700,22 @@ session_wire!(Request, "request tag", w, r;
         w.u64(*id);
         selected.put(w);
     } => Self::AdmitFront(r.u64()?, Selection::get(r)?),
-    64 => CheckSite(ticket, authority) {
+    65 => ReadFrontAsset(id, generation, root, path) {
+        w.u64(*id);
+        w.bytes(generation);
+        w.bytes(root.as_bytes());
+        w.bytes(path.as_bytes());
+    } => Self::ReadFrontAsset(r.u64()?, r.bytes()?, r.string()?, r.string()?),
+    66 => BrowserReply(id, expires, body) {
+        w.u64(*id);
+        w.u64(*expires);
+        w.bytes(body);
+    } => Self::BrowserReply(r.u64()?, r.u64()?, r.bytes()?),
+    64 => CheckSite(ticket, authority, check) {
         w.u64(*ticket);
         w.bytes(authority.as_bytes());
-    } => Self::CheckSite(r.u64()?, r.string()?),
+        check.put(w);
+    } => Self::CheckSite(r.u64()?, r.string()?, SiteCheck::get(r)?),
     63 => OutputFront(id, expires, body) {
         w.u64(*id);
         w.u64(*expires);
@@ -929,7 +944,8 @@ session_wire!(Request, "request tag", w, r;
 mod event_wire;
 pub use event_wire::{
     BucketFounderRequest, CleanupFailure, CutFounderRequest, EndpointBinding, EndpointProtocol,
-    EndpointValue, HandoverDecision, HandoverRefusal, ServiceArg, TailOutcome,
+    EndpointValue, HandoverDecision, HandoverRefusal, ServiceArg, SiteCheck, SiteStatus,
+    TailOutcome,
 };
 
 #[path = "session_room.rs"]

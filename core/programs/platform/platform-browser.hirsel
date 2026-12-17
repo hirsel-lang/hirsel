@@ -1,0 +1,320 @@
+// Handoff and cookie values are opaque, memory-only references. The only
+// authority is the existing caller's exact, still-consented App selection.
+type BrowserAccess: send {
+    principal: OperatorIdentity,
+    grant: operator.AppGrant,
+    selection: operator.AppSelection,
+    since: u64,
+    site: BrowserSite,
+    origin: String,
+}
+
+type BrowserCheck {
+    conn: u64,
+    access: BrowserAccess,
+    deadline: u64,
+}
+
+type BrowserToken {
+    access: BrowserAccess,
+    handoff: bool,
+    until_ms: u64,
+    deadline: u64,
+}
+
+fn browser_current(h: Host, access: BrowserAccess) -> bool waits {
+    let Key(key) = view access.principal else {
+        return false
+    }
+    let Ok(Some(true)) = stack_get(h, h.t.operator_keys, key) else {
+        return false
+    }
+    if h.routes_dirty || plan_bytes(access.principal) != access.site.owner
+        || !app_session_current(h, access.principal, access.grant)
+        || app_since(h, access.grant.grant, access.selection) != Some(access.since) {
+        return false
+    }
+    let Ok(site) = browser_site(h, access.site.class, access.site.birth.name) else {
+        return false
+    }
+    let scope = view access.selection.scope
+    scope.revision == site.revision
+        && scope.member == site.member && scope.birth == site.birth.incarnation
+        && scope.activation == site.activation && plan_bytes(site) == plan_bytes(access.site)
+}
+
+fn browser_begin(
+    mut h: Host,
+    conn: u64,
+    principal: OperatorIdentity,
+    grant: operator.AppGrant,
+    selection: operator.AppSelection,
+    publication: u64,
+    origin: String,
+    mut out: List[launcher.Request],
+) -> Result[(), StackError] waits {
+    let Key(_) = principal else {
+        return Error(app_denied())
+    }
+    if !app_session_current(h, principal, grant) {
+        return Error(app_denied())
+    }
+    let Some((_, _, birth)) = app_offer(h, selection)? else {
+        return Error(app_denied())
+    }
+    let group = stack_get(h, h.t.groups, birth)? ?=> |_| app_denied()
+    let class = clone(group.class) ?=> |_| app_denied()
+    let site = browser_site(h, class, birth)?
+    let row = stack_get(h, h.t.classes, class)? ?=> |_| app_denied()
+    let at = service_index(row, birth) ?=> |_| app_denied()
+    let BrowserAssets(_, _, _, origins) = view row.services[at].surface else {
+        return Error(app_denied())
+    }
+    if site.publication != publication || !list.contains(origins, origin) {
+        return Error(app_denied())
+    }
+    let since = app_since(h, grant.grant, selection) ?=> |_| app_denied()
+    let access = BrowserAccess(
+        principal: clone(principal),
+        grant: clone(grant),
+        selection: clone(selection),
+        since,
+        site: take site,
+        origin: clone(origin),
+    )
+    if !browser_current(h, access) {
+        return Error(app_denied())
+    }
+    if map.len(h.browser_checks) >= runner.WAKE_WAITERS {
+        return Error(StackWait("browser site capacity"))
+    }
+    let id = int.checked_add(h.next_site, 1u64) ?=> |_| app_denied()
+    h.next_site = id
+    let deadline = std.clock.deadline_after_ms(h.observed_mono_ns, h.policy.admission_ms)
+    probe_site(mut h, access.site, id, mut out)
+    map.insert(mut h.browser_checks, id, BrowserCheck(conn, access: take access, deadline))
+    Ok(())
+}
+
+fn browser_token(mut h: Host, access: BrowserAccess, handoff: bool) -> Result[Bytes, Refused] {
+    let Some(session) = map.get(h.sessions, access.grant.grant) else {
+        return Error(Unknown)
+    }
+    let end = order.min(access.grant.until_ms, access.site.review.until_ms)
+    if end <= h.observed_ms || map.len(h.browser_tokens) >= 4096 {
+        return Error(Unknown)
+    }
+    let ttl = if handoff { order.min(30000u64, end - h.observed_ms) } else { end - h.observed_ms }
+    let deadline = order.min(session.expires_ns, std.clock.deadline_after_ms(h.observed_mono_ns, ttl))
+    let mut random: Bytes = list.with_capacity(32)
+    host.random(h.random, mut random)
+    let token = clone(string.as_bytes("\(random:x)"))
+    let digest = digest_of(token)
+    if map.contains(h.browser_tokens, digest) {
+        return Error(Unknown)
+    }
+    map.insert(
+        mut h.browser_tokens,
+        take digest,
+        BrowserToken(access: clone(access), handoff, until_ms: h.observed_ms + ttl, deadline),
+    )
+    Ok(take token)
+}
+
+fn browser_checked(
+    mut h: Host,
+    take check: BrowserCheck,
+    status: launcher.SiteStatus,
+) waits {
+    let BrowserCheck(conn, access: take access, deadline) = take check
+    if deadline > h.observed_mono_ns
+        && site_served(access.site, status, h.observed_ms)
+        && browser_current(h, access) {
+        let url = "https://\(access.site.authority)/hirsel/handoff"
+        if let Ok(code) = browser_token(mut h, access, true) {
+            say(mut h, conn, AppHandoffAnswer(take url, take code), true)
+            return
+        }
+        stack_refuse(mut h, conn, app_denied())
+        return
+    }
+    stack_refuse(mut h, conn, app_denied())
+}
+
+fn browser_detach(mut h: Host, conn: u64) {
+    let mut lost: List[u64] = list.new()
+    for (id, check) in h.browser_checks {
+        if check.conn == conn {
+            list.push(mut lost, id)
+        }
+    }
+    for id in lost {
+        let _ = map.remove(mut h.browser_checks, id)
+    }
+}
+
+fn expire_browser(mut h: Host) {
+    let mut due: List[u64] = list.new()
+    for (id, check) in h.browser_checks {
+        if check.deadline <= h.observed_mono_ns {
+            list.push(mut due, id)
+        }
+    }
+    for id in due {
+        if let Some(check) = map.remove(mut h.browser_checks, id) {
+            stack_refuse(mut h, check.conn, app_denied())
+        }
+    }
+    let mut stale: List[Bytes] = list.new()
+    for (digest, token) in h.browser_tokens {
+        if token.deadline <= h.observed_mono_ns || token.until_ms <= h.observed_ms
+            || !map.contains(h.sessions, token.access.grant.grant) {
+            list.push(mut stale, clone(digest))
+        }
+    }
+    for digest in stale {
+        let _ = map.remove(mut h.browser_tokens, digest)
+    }
+}
+
+fn browser_authorize(
+    mut h: Host,
+    birth: String,
+    carrier: runner.WirePath,
+    origin: String,
+    secret: Bytes,
+) -> Result[BrowserAccess, Refused] waits {
+    let digest = digest_of(secret)
+    {
+        let Some(token) = map.get(h.browser_tokens, digest) else {
+            return Error(Unknown)
+        }
+        if token.until_ms <= h.observed_ms || token.deadline <= h.observed_mono_ns
+            || token.access.site.birth.name != birth
+            || !browser_current(h, token.access) {
+            return Error(Unknown)
+        }
+        match carrier {
+            BrowserHandoff if token.handoff && origin == token.access.origin => {},
+            BrowserAsset if !token.handoff => return Ok(clone(token.access)),
+            _ => return Error(Unknown),
+        }
+    }
+    let removed = map.remove(mut h.browser_tokens, digest) ?=> |_| Unknown
+    Ok(clone(removed.access))
+}
+
+// A probe installs an exact-host pin. Clear the old policy before a new
+// publication, even if both use the same issuer. Ticket zero has no waiter.
+fn probe_site(mut h: Host, site: BrowserSite, id: u64, mut out: List[launcher.Request]) {
+    if let Some(old) = map.get(h.browser_sites, site.authority) {
+        if plan_bytes(old) != plan_bytes(site) {
+            list.push(mut out, CheckSite(0, clone(site.authority), WithdrawSite))
+        }
+    }
+    map.insert(mut h.browser_sites, clone(site.authority), clone(site))
+    let check: launcher.SiteCheck = ProbeBrowser(clone(site.review.issuer), site.review.until_ms)
+    list.push(mut out, CheckSite(id, clone(site.authority), take check))
+}
+
+fn withdraw_sites(mut h: Host, mut out: List[launcher.Request]) waits {
+    let mut stale: List[String] = list.new()
+    for (name, site) in h.browser_sites {
+        let current = browser_site(h, site.class, site.birth.name)
+        if let Ok(found) = view current {
+            if plan_bytes(found) == plan_bytes(site) {
+                continue
+            }
+        }
+        list.push(mut stale, clone(name))
+    }
+    for name in stale {
+        let _ = map.remove(mut h.browser_sites, name)
+        list.push(mut out, CheckSite(0, clone(name), WithdrawSite))
+    }
+}
+
+type BrowserRead {
+    access: BrowserAccess,
+    prefix: String,
+    request: Bytes,
+}
+
+fn browser_audience(peer: runner.WirePeer, surface: places.Surface) -> bool {
+    let BrowserAssets(host, root, prefix, origins) = view surface else {
+        return false
+    }
+    if peer.authority != host || peer.surface != root
+        || peer.connection == 0 || list.len(peer.release) != 32 {
+        return false
+    }
+    match peer.carrier {
+        BrowserHandoff => peer.path == "/hirsel/handoff" && list.contains(origins, peer.origin),
+        BrowserAsset => string.starts_with(peer.path, prefix)
+            && (peer.origin == "" || list.contains(origins, peer.origin)),
+        _ => false,
+    }
+}
+
+fn browser_file(path: String, prefix: String) -> Option[(String, String)] {
+    let relative = string.strip_prefix(path, prefix)?
+    let name = if relative == "" { string.from("index.html") } else { string.from(relative) }
+    if !asset_plain_path(name) || string.contains(name, "?") || string.contains(name, "#") {
+        return None
+    }
+    for (suffix, media) in [
+        (".html", "text/html"), (".css", "text/css"), (".js", "text/javascript"),
+        (".mjs", "text/javascript"), (".json", "application/json"), (".wasm", "application/wasm"),
+        (".svg", "image/svg+xml"), (".png", "image/png"), (".ico", "image/x-icon"),
+        (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".webp", "image/webp"),
+        (".woff", "font/woff"), (".woff2", "font/woff2"),
+    ] {
+        if string.ends_with(name, suffix) {
+            return Some((take name, clone(media)))
+        }
+    }
+    Some((take name, "application/octet-stream"))
+}
+
+fn browser_output(
+    mut h: Host,
+    mut flight: FrontRelay,
+    id: u64,
+    body: Option[Bytes],
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let Some(read) = view flight.browser else {
+        return Error(Unknown)
+    }
+    let Some(proof) = view flight.open.proof else {
+        return Error(Unknown)
+    }
+    let _ = front_current(h, flight.open, h.observed_ms)?
+    let peer = view proof.challenge.peer
+    let access = view read.access
+    if peer.connection != id || proof.challenge.publication != access.site.publication
+        || proof.challenge.generation != access.selection.scope.generation
+        || !browser_current(h, access) {
+        return Error(Unknown)
+    }
+    let expires = order.min(proof.expires_ms, order.min(access.grant.until_ms, access.site.review.until_ms))
+    let response = match peer.carrier {
+        BrowserHandoff if option.is_none(body) => {
+            let cookie = browser_token(mut h, access, false)?
+            runner.browser_redirect(read.prefix, cookie) ?=> |_| Unknown
+        },
+        BrowserAsset => {
+            let (path, media) = browser_file(peer.path, read.prefix) ?=> |_| Unknown
+            let Some(contents) = view body else {
+                flight.stage = ReadingAsset
+                list.push(mut out, ReadFrontAsset(id, clone(access.site.assets), clone(peer.surface), take path))
+                return Ok(())
+            }
+            runner.browser_response(read.request, media, contents) ?=> |_| Unknown
+        },
+        _ => return Error(Unknown),
+    }
+    flight.stage = WritingAsset
+    list.push(mut out, BrowserReply(id, expires, take response))
+    Ok(())
+}

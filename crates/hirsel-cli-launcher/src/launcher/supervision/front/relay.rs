@@ -1,8 +1,8 @@
 use super::{Child, ChildNotice, Event, Fronts};
 use crate::launcher::pack_host::front::{Exchange, Origin, Publication};
-use crate::launcher::session::FrontEvent;
+use crate::launcher::session::{FrontEvent, SiteCheck, SiteStatus};
 use crate::launcher::session::{Launch, Selection};
-use crate::launcher::{Images, Launcher};
+use crate::launcher::{Images, Launcher, assets, ingress::Output};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -56,6 +56,7 @@ struct Pending {
     exchange: Option<Exchange>,
     classified: bool,
     upgraded: bool,
+    browser: bool,
     hello: bool,
 }
 
@@ -141,6 +142,7 @@ impl Fronts {
                     exchange: None,
                     classified: false,
                     upgraded: false,
+                    browser: false,
                     hello: false,
                 },
             );
@@ -165,7 +167,10 @@ impl Fronts {
                     id,
                 ))));
             }
-            11 if pending.reading && pending.writer.state.load(Ordering::Acquire) == OPEN => {
+            11 if !pending.browser
+                && pending.reading
+                && pending.writer.state.load(Ordering::Acquire) == OPEN =>
+            {
                 pending.reading = false;
                 out.push(ChildNotice::Event(Event::Front(FrontEvent::FrontInput(
                     id, data,
@@ -192,16 +197,24 @@ fn protected_sites_enabled() -> bool {
 }
 
 impl<I: Images> Launcher<I> {
-    pub(in crate::launcher) fn check_site(&mut self, ticket: u64, authority: &str) {
+    pub(in crate::launcher) fn check_site(
+        &mut self,
+        ticket: u64,
+        authority: &str,
+        check: &SiteCheck,
+    ) {
         if !protected_sites_enabled()
             || !self
                 .supervisor
                 .fronts
                 .ingress
                 .as_mut()
-                .is_some_and(|ingress| ingress.check_site(ticket, authority))
+                .is_some_and(|ingress| ingress.check_site(ticket, authority, check))
         {
-            self.emit(Event::Front(FrontEvent::SiteChecked(ticket, false)));
+            self.emit(Event::Front(FrontEvent::SiteChecked(
+                ticket,
+                SiteStatus::Unavailable,
+            )));
         }
     }
 
@@ -283,7 +296,7 @@ impl<I: Images> Launcher<I> {
         let Some(flight) = fronts.relay.flight(id) else {
             return;
         };
-        if !flight.classified || flight.upgraded {
+        if !flight.classified || flight.upgraded || flight.browser {
             return;
         }
         if let Some(ingress) = &mut fronts.ingress {
@@ -350,13 +363,62 @@ impl<I: Images> Launcher<I> {
             self.release_ingress(id);
             return;
         }
+        self.send_ingress_output(id, expires, Output::Wire);
+    }
+
+    fn browser_exchange(&mut self, id: u64) -> Option<Exchange> {
+        let flight = self.supervisor.fronts.relay.flight(id)?;
+        if !flight.classified || flight.upgraded || flight.reading {
+            return None;
+        }
+        flight.browser = true;
+        flight.exchange.clone()
+    }
+
+    pub(in crate::launcher) fn read_front_asset(
+        &mut self,
+        id: u64,
+        generation: &[u8],
+        root: &str,
+        path: &str,
+    ) {
+        let body = self
+            .browser_exchange(id)
+            .and_then(|key| self.browser_selection(&key).ok())
+            .filter(|selected| selected.generation == generation)
+            .and_then(|selected| {
+                assets::browser_file(
+                    &self.supervisor.protected.state,
+                    &selected.generation,
+                    root,
+                    path,
+                )
+            });
+        if let Some(bytes) = body {
+            self.emit(Event::Front(FrontEvent::FrontAsset(id, bytes)));
+        } else {
+            self.release_ingress(id);
+        }
+    }
+
+    pub(in crate::launcher) fn browser_reply(&mut self, id: u64, expires: u64, body: &[u8]) {
+        if let Some(key) = self.browser_exchange(id)
+            && self.browser_output(&key, body).is_ok()
+        {
+            self.send_ingress_output(id, expires, Output::Browser);
+        } else {
+            self.release_ingress(id);
+        }
+    }
+
+    fn send_ingress_output(&mut self, id: u64, expires: u64, kind: Output) {
         let fronts = &mut self.supervisor.fronts;
         let Some(flight) = fronts.relay.flight(id) else {
             return;
         };
         let output = flight.writer.output.lock().unwrap().take();
         if let (Some(ingress), Some(bytes)) = (&mut fronts.ingress, output)
-            && ingress.protected_output(flight.socket, expires, &bytes)
+            && ingress.protected_output(kind, flight.socket, expires, &bytes)
         {
             flight.reading = true;
         } else {

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 mod collect;
 mod generation;
+pub(super) use generation::browser_file;
 use generation::materialize;
 pub use generation::open_tree;
 
@@ -762,6 +763,8 @@ mod tests {
         assert_eq!(read(&sibling), b"sib");
         make_tree_writable(state);
     }
+
+    include!("assets/browser_law.rs");
 
     #[test]
     fn a_half_removed_or_linked_generation_is_rebuilt_not_served() {

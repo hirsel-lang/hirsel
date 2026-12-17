@@ -291,7 +291,7 @@ impl<I: Images> Launcher<I> {
         Ok((generation, accepting.transfer))
     }
 
-    pub fn admit_front(&mut self, exchange: &Exchange, expected: &Selection) -> io::Result<()> {
+    fn check_classified(&mut self, exchange: &Exchange, expected: &Selection) -> io::Result<()> {
         let (generation, transfer) = self.check_front(exchange, expected)?;
         let slot = self.supervisor.fronts.service.open(exchange)?;
         if slot
@@ -303,7 +303,30 @@ impl<I: Images> Launcher<I> {
         {
             return Err(denied());
         }
+        Ok(())
+    }
+
+    pub fn admit_front(&mut self, exchange: &Exchange, expected: &Selection) -> io::Result<()> {
+        self.check_classified(exchange, expected)?;
         self.supervisor.attach_exchange(exchange)
+    }
+
+    // Asset delivery shares the classified writer and its cut receipts.
+    // It must never acquire a guest holder or cross a selection change.
+    pub(super) fn browser_selection(&mut self, exchange: &Exchange) -> io::Result<Selection> {
+        let slot = self.supervisor.fronts.service.open(exchange)?;
+        let (expected, _) = slot.decision.clone().ok_or_else(denied)?;
+        self.check_classified(exchange, &expected)?;
+        Ok(expected)
+    }
+
+    pub(super) fn browser_output(&mut self, exchange: &Exchange, body: &[u8]) -> io::Result<()> {
+        self.browser_selection(exchange)?;
+        let slot = self.supervisor.fronts.service.open(exchange)?;
+        if slot.writer.try_release(body)? != body.len() {
+            return Err(denied());
+        }
+        Ok(())
     }
 
     pub(super) fn delivery_target(&mut self, exchange: &Exchange) -> io::Result<Child> {

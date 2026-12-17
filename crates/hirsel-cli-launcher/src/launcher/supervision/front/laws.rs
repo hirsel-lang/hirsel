@@ -2,7 +2,7 @@ use super::super::control::{Change, Effect, Open, Signal};
 use super::*;
 use crate::launcher::laws::{self, Scripts};
 use crate::launcher::pack_host::front::{Exchange, Origin, Publication};
-use crate::launcher::session::FrontEvent;
+use crate::launcher::session::{FrontEvent, SiteCheck, SiteStatus};
 use crate::launcher::session::{PlaceReady, Request, Selection};
 use crate::launcher::store_open::ServingOpen;
 use crate::launcher::{Launcher, Lifecycle};
@@ -514,10 +514,14 @@ fn ingress_stop_waits_for_the_reserved_socket_and_serial() {
     host.handle(Request::CheckSite(
         7,
         format!("{}.example.test", route.birth),
+        SiteCheck::Wire,
     ));
     assert!(
         host.take_events()
-            .contains(&Event::Front(FrontEvent::SiteChecked(7, false)))
+            .contains(&Event::Front(FrontEvent::SiteChecked(
+                7,
+                SiteStatus::Unavailable
+            )))
     );
     let mut received = Vec::new();
     let mut opening = route.birth.as_bytes().to_vec();

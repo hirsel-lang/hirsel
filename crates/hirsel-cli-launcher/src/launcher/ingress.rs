@@ -12,7 +12,7 @@ use super::control_session::Conn;
 use super::ready::{NONE, READ, Readiness, ReadyEvent, WRITE, Watch};
 use super::reaping::try_wait_pid;
 use super::secret_rights::SecretDelivery;
-use super::session::EdgeRefused;
+use super::session::{EdgeRefused, SiteCheck, SiteStatus};
 use super::spawn::layout::Ingress as IngressSlot;
 use super::telemetry::{self, Kind, Lease, Sinks};
 use super::{above_launch_slots, spawn, wait_pid};
@@ -25,7 +25,13 @@ use hirsel_core_net::ingress::{
 use hirsel_core_net::secret_rights;
 
 mod order;
+mod site;
 pub(super) use order::Route;
+
+pub(super) enum Output {
+    Wire = 8,
+    Browser = 9,
+}
 
 const WITHDRAW: u8 = 2;
 const FOUND: u8 = 3;
@@ -43,7 +49,7 @@ pub(super) enum Notice {
     Sought(u64, String),
     RowsRefused(Vec<EdgeRefused>),
     Linked(u64, Vec<u8>),
-    SiteChecked(u64, bool),
+    SiteChecked(u64, SiteStatus),
     Protected(u8, u64, u64, Vec<u8>),
 }
 
@@ -502,19 +508,20 @@ impl Ingress {
         }
     }
 
-    pub(super) fn check_site(&mut self, ticket: u64, authority: &str) -> bool {
+    pub(super) fn check_site(&mut self, ticket: u64, authority: &str, check: &SiteCheck) -> bool {
         let Some(running) = self.running.as_mut().filter(|r| r.confirmed) else {
             return false;
         };
-        let mut order = vec![10];
-        order.extend_from_slice(&ticket.to_le_bytes());
-        order.extend_from_slice(authority.as_bytes());
+        let Some(order) = site::order(ticket, authority, check) else {
+            return false;
+        };
         running.order(&order);
         !running.control.closed
     }
 
     pub(super) fn protected_output(
         &mut self,
+        kind: Output,
         (id, serial): (u64, u64),
         expires: u64,
         body: &[u8],
@@ -522,7 +529,7 @@ impl Ingress {
         let Some(running) = self.running.as_mut().filter(|r| r.confirmed) else {
             return false;
         };
-        let mut order = vec![8];
+        let mut order = vec![kind as u8];
         for word in [id, serial, expires] {
             order.extend_from_slice(&word.to_le_bytes());
         }
@@ -623,9 +630,10 @@ impl Ingress {
                         Ok(key) => notices.push(Notice::Sought(ticket, key.to_owned())),
                         Err(_) => set_lost("invalid UTF-8 in Sought frame from ingress".into()),
                     },
-                    (Some(12), Some(ticket), false) if matches!(rest, [0 | 1]) => {
-                        notices.push(Notice::SiteChecked(ticket, rest[0] == 1))
-                    }
+                    (Some(12), Some(ticket), false) => match site::status(rest) {
+                        Some(status) => notices.push(Notice::SiteChecked(ticket, status)),
+                        None => set_lost("invalid site notice from ingress".into()),
+                    },
                     (Some(&kind @ (9..=11)), Some(id), false) if rest.len() >= 8 => {
                         let serial = u64::from_le_bytes(rest[..8].try_into().unwrap());
                         notices.push(Notice::Protected(kind, id, serial, rest[8..].to_vec()))

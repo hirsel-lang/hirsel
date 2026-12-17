@@ -1,5 +1,40 @@
 use super::*;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SiteCheck {
+    Wire,
+    Browser(Vec<u8>, u64),
+    Withdraw,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SiteStatus {
+    Unavailable,
+    Wire,
+    Served(Vec<u8>, u64, u64, Vec<u8>, String),
+}
+
+session_wire!(SiteCheck, "site check", w, r;
+    0 => Wire => Self::Wire,
+    1 => Browser(issuer, until) {
+        w.bytes(issuer);
+        w.u64(*until);
+    } => Self::Browser(r.bytes()?, r.u64()?),
+    2 => Withdraw => Self::Withdraw,
+);
+
+session_wire!(SiteStatus, "site status", w, r;
+    0 => Unavailable => Self::Unavailable,
+    1 => Wire => Self::Wire,
+    2 => Served(issuer, expiry, version, chain, name) {
+        w.bytes(issuer);
+        w.u64(*expiry);
+        w.u64(*version);
+        w.bytes(chain);
+        w.bytes(name.as_bytes());
+    } => Self::Served(r.bytes()?, r.u64()?, r.u64()?, r.bytes()?, r.string()?),
+);
+
 impl Wire for Work {
     fn put(&self, w: &mut Writer) {
         w.u64(self.app_partitions_lowered);
@@ -380,10 +415,14 @@ session_wire!(FrontEvent, "front event tag", w, r;
     6 => FrontAdmitted(id) {
         w.u64(*id);
     } => Self::FrontAdmitted(r.u64()?),
+    10 => FrontAsset(id, body) {
+        w.u64(*id);
+        w.bytes(body);
+    } => Self::FrontAsset(r.u64()?, r.bytes()?),
     9 => SiteChecked(ticket, live) {
         w.u64(*ticket);
-        w.bool(*live);
-    } => Self::SiteChecked(r.u64()?, r.bool()?),
+        live.put(w);
+    } => Self::SiteChecked(r.u64()?, SiteStatus::get(r)?),
     8 => FrontInput(id, frame) {
         w.u64(*id);
         w.bytes(frame);

@@ -1222,12 +1222,105 @@ fn apply_service(
     }
 }
 
-fn site_transport_allowed(surface: places.Surface) -> bool {
-    match surface {
-        WireOnly(..) => true,
-        // A serving certificate cannot prove browser trust in the issuer for this suffix.
-        BrowserAssets(..) => false,
+type BrowserSite: codec + send {
+    class: ClassId,
+    review: operator.SiteReview,
+    owner: Bytes,
+    manager_revision: Bytes,
+    revision: Bytes,
+    member: String,
+    authority: String,
+    publication: u64,
+    birth: launcher.Group,
+    activation: u64,
+    assets: Bytes,
+}
+
+// Join the operator's installation review to the actual publication and its
+// currently selected child. A class suffix by itself never names an audience.
+fn browser_site(
+    h: Host,
+    class: ClassId,
+    birth: String,
+) -> Result[BrowserSite, StackError] waits {
+    let owner = stack_get(h, h.t.install_members, class.hub)? ?=> |_| StackUnknown
+    let name = "app-\(owner:x)"
+    let revision = stack_get(h, h.t.stack_heads, name)? ?=> |_| StackUnknown
+    let Some(hub) = string.strip_prefix(class.hub, "\(name)-") else {
+        return Error(app_denied())
     }
+    let review = reviewed_site(h, revision, hub, class.param)? ?=> |_| StackUnknown
+    let current = stack_current(h, revision)?
+    let Some(installation) = view current.installation else {
+        return Error(app_denied())
+    }
+    let row = stack_get(h, h.t.classes, class)? ?=> |_| StackUnknown
+    let at = service_index(row, birth) ?=> |_| StackUnknown
+    let service = view row.services[at]
+    let BrowserAssets(authority, ..) = view service.surface else {
+        return Error(app_denied())
+    }
+    if service.closed || option.is_some(row.pending) || option.is_some(row.ending)
+        || authority != "\(birth).\(review.suffix)"
+        || !service_allowed(row, birth, service.surface, service.admission) {
+        return Error(app_denied())
+    }
+    let group = stack_get(h, h.t.groups, birth)? ?=> |_| StackUnknown
+    let Some(template) = view group.class_template else {
+        return Error(app_denied())
+    }
+    // The site review belongs to the manager. An independently installed
+    // child has its own release and consent revision, selected by its exact key.
+    let key = attachment_key(class, group.class_key)
+    let child_revision = match stack_get(h, h.t.attachments, key)? {
+        None => clone(revision),
+        Some(held) => {
+            if held.retired || held.child != Some(group_of(birth, group.incarnation)) {
+                return Error(app_denied())
+            }
+            clone(held.revision)
+        },
+    }
+    let Some(link) = current_publication(h, class, template, Some(clone(group.class_key)))
+        ?=> |e| StackStore(take e) else {
+        return Error(app_denied())
+    }
+    let member = view link.projection.member.member
+    let (child, selected, _) = install_published_child(h, child_revision, member)?
+    let assets = clone(child.assets) ?=> |_| StackUnknown
+    if child.child.name != birth || child.child.incarnation != service.incarnation
+        || child.hub != service.issuer.name || child.hub_birth != service.issuer.incarnation
+        || child.param != class.param || selected.activation != service.activation
+        || list.len(assets) != 32 || option.is_some(cut_of(h, birth))
+        || option.is_some(group.readers) || list.len(group.moved) != 0 {
+        return Error(app_denied())
+    }
+    Ok(BrowserSite(
+        class: clone(class),
+        review: take review,
+        owner: clone(installation.owner),
+        manager_revision: take revision,
+        revision: take child_revision,
+        member: clone(member),
+        authority: clone(authority),
+        publication: service.publication,
+        birth: clone(child.child),
+        activation: selected.activation,
+        assets: take assets,
+    ))
+}
+
+fn site_served(
+    site: BrowserSite,
+    status: launcher.SiteStatus,
+    now: u64,
+) -> bool {
+    let SiteServed(issuer, expiry, version, chain, sni) = view status else {
+        return false
+    }
+    site_in_time(site.review, now) && now < expiry && version > 0
+        && issuer == site.review.issuer && list.len(chain) == 32
+        && sni == site.authority
 }
 
 type EndpointCheck {
@@ -1236,6 +1329,7 @@ type EndpointCheck {
     class: ClassId,
     birth: String,
     proof: places.Endpoint,
+    site: Option[BrowserSite],
     deadline: u64,
 }
 
@@ -1267,19 +1361,15 @@ fn endpoint_status(
         || service.issuer != caller.group {
         return Error(Denied("outside the managed birth"))
     }
-    if h.failed
-        || !h.binds_sent
-        || h.loopback_origins
-        || h.routes_dirty
-        || !site_transport_allowed(service.surface)
-        || option.is_some(h.unsynced)
-        || service.activation != group.activation
-        || option.is_some(row.pending)
-        || option.is_some(row.ending)
-        || option.is_some(group.retiring)
-        || option.is_some(group.readers)
-        || option.is_some(cut_of(h, birth))
-        || option.is_some(group.recovery)
+    let loopback = match view service.surface {
+        WireOnly(..) => h.loopback_origins,
+        BrowserAssets(..) => false,
+    }
+    if h.failed || !h.binds_sent || loopback || h.routes_dirty
+        || option.is_some(h.unsynced) || service.activation != group.activation
+        || option.is_some(row.pending) || option.is_some(row.ending)
+        || option.is_some(group.retiring) || option.is_some(group.readers)
+        || option.is_some(cut_of(h, birth)) || option.is_some(group.recovery)
         || !service_allowed(row, birth, service.surface, service.admission) {
         return Ok(Unavailable)
     }
@@ -1299,8 +1389,9 @@ fn endpoint_status(
             && selected.activation == group.activation
             && selected.generation == launch_generation(group.assets) => {},
         None => {
-            let Some(WireOnly(wake: true, ..)) = view row.ceiling.front else {
-                return Ok(Unavailable)
+            match view row.ceiling.front {
+                Some(WireOnly(wake: true, ..)) | Some(BrowserAssets(wake: true, ..)) => {},
+                _ => return Ok(Unavailable),
             }
         },
         _ => return Ok(Unavailable),
@@ -1325,9 +1416,24 @@ fn endpoint_answer(answer: Result[places.Endpoint, Refused]) -> Bytes {
     }
 }
 
-fn endpoint_done(mut h: Host, id: u64, live: bool, mut out: List[launcher.Request]) waits {
+fn endpoint_done(
+    mut h: Host,
+    id: u64,
+    status: launcher.SiteStatus,
+    mut out: List[launcher.Request],
+) waits {
     let Some(check) = map.remove(mut h.endpoint_checks, id) else {
         return
+    }
+    let live = match (view check.site, view status) {
+        (None, WireReady) => true,
+        (Some(site), SiteServed(..)) if site_served(site, status, h.observed_ms) => {
+            match browser_site(h, check.class, check.birth) {
+                Ok(current) => plan_bytes(current) == plan_bytes(site),
+                Error(_) => false,
+            }
+        },
+        _ => false,
     }
     let current = endpoint_status(h, check.caller, check.class, check.birth)
     let reply = match view current {
@@ -1354,8 +1460,14 @@ fn endpoint_asked(
     let Ok(Bound(_, _, _, surface)) = view checked else {
         return Some(endpoint_answer(checked))
     }
-    let authority = match view surface {
-        WireOnly(host, ..) | BrowserAssets(host, ..) => clone(host),
+    let (authority, site): (String, Option[BrowserSite]) = match view surface {
+        WireOnly(host, ..) => (clone(host), None),
+        BrowserAssets(host, ..) => {
+            let Ok(site) = browser_site(h, class, birth) else {
+                return Some(endpoint_answer(Ok(Unavailable)))
+            }
+            (clone(host), Some(take site))
+        },
     }
     let Some(ticket) = int.checked_add(h.next_site, 1u64) else {
         return Some(place_unavailable())
@@ -1368,6 +1480,11 @@ fn endpoint_asked(
     let Ok(proof) = view checked else {
         return Some(place_unavailable())
     }
+    if let Some(binding) = view site {
+        probe_site(mut h, binding, ticket, mut out)
+    } else {
+        list.push(mut out, CheckSite(ticket, take authority, ProbeWire))
+    }
     map.insert(
         mut h.endpoint_checks,
         ticket,
@@ -1377,10 +1494,10 @@ fn endpoint_asked(
             class: clone(class),
             birth: clone(birth),
             proof: clone(proof),
+            site: take site,
             deadline,
         ),
     )
-    list.push(mut out, CheckSite(ticket, take authority))
     None
 }
 

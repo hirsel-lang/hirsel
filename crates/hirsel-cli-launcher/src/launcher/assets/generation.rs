@@ -135,7 +135,10 @@ pub fn open_tree(state: &Path, assets: &[u8]) -> Result<OwnedFd, String> {
     open_whole(dir.as_fd(), &digest)
 }
 
-fn open_whole(generations: BorrowedFd<'_>, digest: &[u8; 32]) -> Result<OwnedFd, String> {
+fn open_manifest(
+    generations: BorrowedFd<'_>,
+    digest: &[u8; 32],
+) -> Result<(OwnedFd, GenerationManifest), String> {
     let name = hex::encode(digest);
     let generation = open_beneath(generations, &name)
         .map_err(|e| format!("asset generation {name} is not staged on this host: {e}"))?;
@@ -143,17 +146,31 @@ fn open_whole(generations: BorrowedFd<'_>, digest: &[u8; 32]) -> Result<OwnedFd,
     rustix::fs::openat(
         generation.as_fd(),
         "manifest",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(io::Error::from)
-    .and_then(|fd| File::from(fd).read_to_end(&mut manifest))
+    .and_then(|fd| {
+        let file = File::from(fd);
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > crate::launcher::session::MAX_FRAME as u64 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        file.take(meta.len() + 1).read_to_end(&mut manifest)
+    })
     .map_err(|e| format!("asset generation {name} has no manifest: {e}"))?;
-    let parsed = decode_manifest(&manifest)
-        .filter(|_| Sha256::digest(&manifest).as_slice() == digest)
+    let parsed = (Sha256::digest(&manifest).as_slice() == digest)
+        .then(|| decode_manifest(&manifest))
+        .flatten()
         .ok_or_else(|| format!("asset generation {name} does not match its digest"))?;
     let tree = open_beneath(generation.as_fd(), "tree")
         .map_err(|e| format!("open asset generation {name}: {e}"))?;
+    Ok((tree, parsed))
+}
+
+fn open_whole(generations: BorrowedFd<'_>, digest: &[u8; 32]) -> Result<OwnedFd, String> {
+    let name = hex::encode(digest);
+    let (tree, parsed) = open_manifest(generations, digest)?;
     let partial =
         |path: &str, why: String| format!("asset generation {name} is partial: `{path}` {why}");
     let mut directories = BTreeMap::from([("", 0usize)]);
@@ -228,6 +245,46 @@ fn open_whole(generations: BorrowedFd<'_>, digest: &[u8; 32]) -> Result<OwnedFd,
         }
     }
     Ok(tree)
+}
+
+// Only the selected manifest entry can supply response bytes. Hash the bytes
+// actually read from the pinned file, including a one-byte overrun check.
+pub(in crate::launcher) fn browser_file(
+    state: &Path,
+    generation: &[u8; 32],
+    root: &str,
+    relative: &str,
+) -> Option<Vec<u8>> {
+    if !super::plain_rel_path(root) || !super::plain_rel_path(relative) {
+        return None;
+    }
+    let dir = open_dir(&generations_dir(state)).ok()?;
+    let (tree, manifest) = open_manifest(dir.as_fd(), generation).ok()?;
+    if !manifest.roots.iter().any(|declared| declared == root) {
+        return None;
+    }
+    let name = format!("{root}/{relative}");
+    let (_, hash, len) = manifest.files.iter().find(|f| f.0 == name)?;
+    if *len > 262144 {
+        return None;
+    }
+    let (parent, leaf) = name.rsplit_once('/')?;
+    let parent = open_beneath(tree.as_fd(), parent).ok()?;
+    let fd = rustix::fs::openat(
+        parent,
+        leaf,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = File::from(fd);
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() != *len {
+        return None;
+    }
+    let mut body = Vec::with_capacity(*len as usize);
+    let observed = copy_hashed(&mut file.take(*len + 1), &mut body).ok()?;
+    (observed == (*len, *hash)).then_some(body)
 }
 
 pub(super) fn open_dir(path: &Path) -> io::Result<OwnedFd> {

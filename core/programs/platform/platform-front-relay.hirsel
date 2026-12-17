@@ -2,6 +2,8 @@ type FrontStage =
     ReservingFront
     | ConsultingFront(runner.HubTicket)
     | WakingFront
+    | ReadingAsset
+    | WritingAsset
     | ClassifyingFront
     | UpgradingFront
     | AttachingFront(runner.FrontRequest)
@@ -11,6 +13,7 @@ type FrontStage =
 
 type FrontRelay {
     open: FrontOpen,
+    browser: Option[BrowserRead],
     credential: Option[Bytes],
     stage: FrontStage,
     credit: runner.CallCredit,
@@ -22,6 +25,7 @@ type FrontStep =
     ReservedFront
     | ConsultedFront(launcher.Child, runner.HubTicket, Bytes)
     | WokeFront
+    | ReadAsset(Bytes)
     | ClassifiedFront
     | ReceivedHello(Bytes)
     | AdmittedFront
@@ -29,19 +33,16 @@ type FrontStep =
     | ExpiredFront
 
 fn observed_front(
-    h: Host,
+    mut h: Host,
     id: u64,
     birth: String,
     raw: Bytes,
-) -> Result[runner.WirePeer, Refused] waits {
+) -> Result[(runner.WirePeer, Option[BrowserRead]), Refused] waits {
     let tag = runner.place_key_tag(birth) ?=> |_| Unknown
     let reader = st(store.reader(h.db))?
     let class = st(store.get(reader, store.snapshot(h.db), h.t.class_tags, tag))? ?=> |_| Unknown
     let row = class_catalog_row(h, class)? ?=> |_| Unknown
     let at = service_index(row, birth) ?=> |_| Unknown
-    let WireOnly(authority, surface, path, _) = view row.services[at].surface else {
-        return Error(Unknown)
-    }
     let group = group_row(h, birth)? ?=> |_| Unknown
     let release = match view group.class_template {
         None => {
@@ -57,22 +58,41 @@ fn observed_front(
             clone(description.digest)
         },
     }
-    let mut head = std.http1.head()
-    if std.http1.request(raw, mut head) != Complete || head.end != list.len(raw) {
-        return Error(Unknown)
+    let (authority, surface, path, observed, carrier, browser): (
+        String, String, String, String, runner.WirePath, Option[BrowserRead],
+    ) = match view row.services[at].surface {
+        WireOnly(host, root, route, _) => {
+            let mut head = std.http1.head()
+            if std.http1.request(raw, mut head) != Complete || head.end != list.len(raw) {
+                return Error(Unknown)
+            }
+            let origin = std.http_origin.canonical_origin(raw, view head) ?=> |_| Unknown
+            let observed = string.from_utf8(clone(origin)) ?=> |_| Unknown
+            (clone(host), clone(root), clone(route), take observed, DirectWire, None)
+        },
+        BrowserAssets(host, root, prefix, origins) => {
+            let (kind, origin, target, secret) = runner.browser_request(raw, host, prefix, origins)
+                ?=> |_| Unknown
+            let access = browser_authorize(mut h, birth, kind, origin, secret)?
+            let read = BrowserRead(
+                access: take access,
+                prefix: clone(prefix),
+                request: if kind == BrowserAsset { clone(raw) } else { list.new() },
+            )
+            (clone(host), clone(root), take target, take origin, kind, Some(take read))
+        },
     }
-    let origin = std.http_origin.canonical_origin(raw, view head) ?=> |_| Unknown
-    let observed = string.from_utf8(clone(origin)) ?=> |_| Unknown
-    Ok(runner.WirePeer(
+    let peer = runner.WirePeer(
         birth: string.from(birth),
-        authority: clone(authority),
-        surface: clone(surface),
-        path: clone(path),
+        authority: take authority,
+        surface: take surface,
+        path: take path,
         origin: take observed,
-        carrier: DirectWire,
+        carrier,
         connection: id,
         release: take release,
-    ))
+    )
+    Ok((take peer, take browser))
 }
 
 fn relay_open(
@@ -88,9 +108,13 @@ fn relay_open(
         || map.len(h.front_relays) >= runner.WAKE_WAITERS {
         return Error(Busy(0u64))
     }
-    let peer = observed_front(h, id, birth, head)?
+    let (peer, browser) = observed_front(mut h, id, birth, head)?
     let deadline = int.checked_add(now.wall_ms, h.policy.admission_ms) ?=> |_| Unknown
-    let (take open, take credential) = front_open_wire(mut h, peer, head, now.wall_ms, deadline)?
+    let (take open, take credential): (FrontOpen, Option[Bytes]) = if option.is_some(browser) {
+        (front_reserve(mut h, peer, now.wall_ms, deadline)?, None)
+    } else {
+        front_open_wire(mut h, peer, head, now.wall_ms, deadline)?
+    }
     let (scope, owner) = front_owner(open)
     let (_, admission, challenge) = wire_challenge(open)
     if admission == ChildManaged {
@@ -112,6 +136,7 @@ fn relay_open(
         id,
         FrontRelay(
             open: take open,
+            browser: take browser,
             credential: take credential,
             stage: ReservingFront,
             credit: front_credit(0u64, 0u64),
@@ -219,6 +244,11 @@ fn relay_advance(
     now: Now,
     mut out: List[launcher.Request],
 ) -> Result[(), Refused] waits {
+    if let Some(read) = view flight.browser {
+        if !browser_current(h, read.access) {
+            return Error(Unknown)
+        }
+    }
     match (replace(mut flight.stage, ClosingFront), take step) {
         (ReservingFront, ReservedFront) => {
             let command = consult_front(mut h, mut flight, now)?
@@ -251,6 +281,9 @@ fn relay_advance(
                 flight.renew_at = now.wall_ms + (decision.expires_ms - now.wall_ms) / 2u64
                 return relay_input(mut h, mut flight, take frame, now, mut out)
             }
+            if option.is_some(flight.browser) && list.len(decision.permitted) != 0 {
+                return Error(Denied("asset admission cannot select guest operations"))
+            }
             let orders = front_decide(mut h, mut flight.open, source, slot, decision, now)?
             if challenge.generation == 0u64 {
                 flight.stage = WakingFront
@@ -278,6 +311,12 @@ fn relay_advance(
                 flight.stage = ClassifyingFront
                 list.push(mut out, ClassifyFront(id, decision.instance, take selected))
             }
+        },
+        (ReadingAsset, ReadAsset(body)) => {
+            browser_output(mut h, mut flight, id, Some(take body), mut out)?
+        },
+        (ClassifyingFront, ClassifiedFront) if option.is_some(flight.browser) => {
+            browser_output(mut h, mut flight, id, None, mut out)?
         },
         (ClassifyingFront, ClassifiedFront) => {
             let head = front_upgrade_response(h, mut flight.open, id, now.wall_ms)?
@@ -416,6 +455,12 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
         if let ClosingFront = view flight.stage {
             continue
         }
+        if let Some(read) = view flight.browser {
+            if !browser_current(h, read.access) {
+                list.push(mut due, (id, false))
+                continue
+            }
+        }
         let expires = match view flight.open.proof {
             Some(proof) => proof.expires_ms,
             None => flight.open.challenge.deadline_ms,
@@ -458,13 +503,20 @@ fn relay_event(
         FrontPolicyCommitted(group, publication, operation) => {
             receive_front_receipt(mut h, group, publication, operation, PolicyCommitted)
         },
-        SiteChecked(id, live) => endpoint_done(mut h, id, live, mut out),
+        SiteChecked(id, status) => {
+            if let Some(take check) = map.remove(mut h.browser_checks, id) {
+                browser_checked(mut h, take check, status)
+            } else {
+                endpoint_done(mut h, id, status, mut out)
+            }
+        },
         FrontOpening(id, birth, head) => {
             if let Error(_) = relay_open(mut h, id, birth, head, now, mut out) {
                 list.push(mut out, ReleaseFront(id))
             }
         },
         FrontReserved(id) => relay_step(mut h, id, ReservedFront, now, mut out),
+        FrontAsset(id, take body) => relay_step(mut h, id, ReadAsset(take body), now, mut out),
         FrontClassified(id) => relay_step(mut h, id, ClassifiedFront, now, mut out),
         FrontHello(
             id,
