@@ -389,3 +389,168 @@ fn closed_descriptors_resolve_checked_code_from_fields() -> Result[(), ()] {
     assert(short.outcome == Error(Failed) && short.causes == ["Overflow"])
     Ok(())
 }
+
+@test
+fn closed_byte_sequences_charge_fill_append_and_check_indexes() -> Result[(), ()] {
+    let code = compiled_guest(
+        #|pub fn run(b: Bytes) -> Bytes {
+        #|    let mut out: Bytes = list.new()
+        #|    list.append(mut out, b)
+        #|    list.fill(mut out, 0, 0u8)
+        #|    list.fill(mut out, 4, 1u8)
+        #|    let end = list.len(out)
+        #|    let mut bits: u32 = 0x01020304
+        #|    for i in end - 4 .. end {
+        #|        out[i] = int.truncate(bits)
+        #|        bits = bits >> 8
+        #|    }
+        #|    result.unwrap(suffix(mut out, list.len(b)))
+        #|    if list.len(b) == 1 { out[end + 3] = 4 }
+        #|    out
+        #|}
+        #|fn suffix(mut out: Bytes, n: u64) -> Result[(), u64] {
+        #|    if n == 2 { return Error(n) }
+        #|    let next = out[n]
+        #|    list.push(mut out, next)
+        #|    list.append(mut out, string.as_bytes("é"))
+        #|    Ok(())
+        #|}
+        #|
+        ,
+    )
+    let Ok(take image) = code else {
+        fail("emit")
+    }
+    let Ok(take g) = evaluator.hook_ops.guest(take image) else {
+        fail("verify")
+    }
+    for b in [b"", b"abc"] {
+        let r = evaluator.hook_ops.evaluate(g, clone(b), 10000, 16000)
+        let mut expected = clone(b)
+        list.append(mut expected, b"\x04\x03\x02\x01\x04\xc3\xa9")
+        assert(r.outcome == Ok(expected))
+        assert(evaluator.hook_ops.evaluate(g, clone(b), r.spent, r.peak).outcome == r.outcome)
+        assert(
+            evaluator.hook_ops.evaluate(g, clone(b), r.spent - 1, r.peak).outcome == Error(Steps),
+        )
+        assert(
+            evaluator.hook_ops.evaluate(g, clone(b), r.spent, r.peak - 1).outcome
+                == Error(Capacity),
+        )
+    }
+    let short = evaluator.hook_ops.evaluate(g, b"a", 10000, 16000)
+    assert(short.outcome == Error(Failed) && short.causes == ["Bounds"])
+    let bad = evaluator.hook_ops.evaluate(g, b"ab", 10000, 16000)
+    assert(bad.outcome == Error(Failed) && bad.causes == ["Unwrap"])
+    Ok(())
+}
+
+// The supplied entry is built by the worker's existing submission planner.
+// Keep adapt in sync with core/std/guest.hirsel, including both failure sites.
+fn worker_guest(bot: String, pin: String) -> Result[Bytes, closed.Issue] {
+    let mut request: Bytes = list.new()
+    list.put_word_le(mut request, 0u64)
+    for name in ["bot", "tick"] {
+        list.put_word_le(mut request, string.byte_len(name))
+        list.append(mut request, string.as_bytes(name))
+    }
+    list.put_word_le(mut request, 1u64)
+    list.put_word_le(mut request, 0u64)
+    list.put_word_le(mut request, 0u64)
+    list.put_word_le(mut request, 5u64)
+    list.append(mut request, b"std@1")
+    list.put_word_le(mut request, 1u64)
+    let reply = evaluator.submission.worker(request)
+    assert(
+        list.word_le::[u32](reply, 0) == 0 && list.word_le::[u64](reply, 4) == list.len(reply) - 12,
+    )
+    let Some(adapter) = string.view_utf8(list.slice(reply, 12, list.len(reply))) else {
+        fail("adapter")
+    }
+    let lib =
+        #|pub fn adapt[I: codec, O: codec](export: fn(I) -> O, input: Bytes) -> Bytes {
+        #|    let input_codec: codec.Codec[I] = codec.of()
+        #|    let Ok(argument) = codec.decode(input_codec, input) else {
+        #|        fail("the evaluate input does not decode")
+        #|    }
+        #|    let output_codec: codec.Codec[O] = codec.of()
+        #|    let mut out: Bytes = list.new()
+        #|    let Ok(()) = codec.encode(output_codec, mut out, export(argument)) else {
+        #|        fail("the evaluate result does not encode")
+        #|    }
+        #|    out
+        #|}
+        #|
+
+    let mut m = inc_read_units([
+        ("std.guest", lib),
+        ("bot", clone(bot)),
+        ("hirsel_evaluate", clone(adapter)),
+    ])
+    let Ok(take c) = check.check(mut m) else {
+        fail("check")
+    }
+    let Ok(Some(d)) = pack_export.select(m, c, 1, "tick") else {
+        fail("select")
+    }
+    let Some(w) = clone(d.callable) else {
+        fail("callable")
+    }
+    assert(d.visibility == source.syntax.PUBLIC && "\(w.signature:x)" == pin)
+    let paths: List[String] = ["std@1/guest", "app@1/bot", "app@1/hirsel_evaluate"]
+    closed.guest(m, c, paths, 2, [0u8; 32])
+}
+
+@test
+fn closed_worker_adapter_checks_real_codec_bodies_and_denials() -> Result[(), ()] {
+    let unit = "pub fn tick(_input: ()) {}"
+    let spin =
+        #|pub fn tick(n: u64) -> u64 {
+        #|    let mut i: u64 = 0
+        #|    while i < n {
+        #|        i += 1
+        #|    }
+        #|    i + 1
+        #|}
+        #|
+    let a = "d340bd8d9580e78bde686625edbd2aa57acc6f38e7e9a3e5adc2b92db317396d"
+    let b = "80929368fce192b8e28f7cc690d0cc30c891d0e2bdfc36cc31371bda2f6bf394"
+    let forbidden = "pub fn tick(n: u64) -> u64 { let _ = unique.new()\n n }"
+    let Error(Admission(Code(why))) = worker_guest(forbidden, b) else {
+        fail("admitted")
+    }
+    assert(
+        why
+            == "it reaches unique.new, on the closed list, in app@1/bot/tick called by app@1/bot/tick$callable[fn(u64) -> u64] called by app@1/hirsel_evaluate/run",
+    )
+    for (
+        bot,
+        pin,
+        input,
+        output,
+    ) in [
+        (unit, a, b"", b""),
+        (spin, b, b"\x29\x00\x00\x00\x00\x00\x00\x00", b"\x2a\x00\x00\x00\x00\x00\x00\x00"),
+    ] {
+        let Ok(take image) = worker_guest(bot, pin) else {
+            fail("emit")
+        }
+        let Ok(take g) = evaluator.hook_ops.guest(take image) else {
+            fail("open")
+        }
+        let r = evaluator.hook_ops.evaluate(g, clone(input), 10000, 10000)
+        assert(r.outcome == Ok(clone(output)))
+        let exact = evaluator.hook_ops.evaluate(g, clone(input), r.spent, r.peak)
+        assert(exact.outcome == r.outcome && exact.spent == r.spent && exact.peak == r.peak)
+        let short = evaluator.hook_ops.evaluate(g, clone(input), r.spent - 1, r.peak)
+        assert(short.outcome == Error(Steps) && short.spent == r.spent - 1)
+        let small = evaluator.hook_ops.evaluate(g, clone(input), r.spent, r.peak - 1)
+        assert(small.outcome == Error(Capacity))
+        let malformed = evaluator.hook_ops.evaluate(g, b"a", 10000, 10000)
+        assert(
+            malformed.outcome == Error(Failed)
+                && malformed.causes == ["the evaluate input does not decode"],
+        )
+    }
+    Ok(())
+}
