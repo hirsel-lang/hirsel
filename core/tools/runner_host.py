@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import struct
 import tempfile
@@ -254,16 +255,12 @@ def unpinned(tape, copy):
     return copy
 
 
-@contextmanager
-def bucket_processes(work, engine, compiler, runtime, cc, manifest_path, limit):
-    import queue
-    import subprocess
-    import threading
-
+def build_bucket_place(work, engine, compiler, runtime, cc, root, limit):
     executable = work / 'bucket-place'
     native = (['--runtime', str(runtime.resolve())] if runtime else []) + (['--cc', str(cc.resolve())] if cc else [])
-    package = place_fixture(work / 'fixture', json.loads(manifest_path.read_text()),
-                            'hirsel.ai/store_crash@1/runner_crash/bucket_main')
+    package = place_fixture(work / 'fixture', inputs(root, package='store-crash'),
+                            'hirsel.ai/store_crash@1/runner_crash/bucket_main',
+                            [('bucket', 'runner_crash', 'bucket_replay')])
     command = [compiler, 'build', *package, '--source-core', '--source-std',
                '--backend', engine, *native, '--store', str(work / 'publish-cache'),
                '--set', f'build.root_limit={limit}',
@@ -272,17 +269,27 @@ def bucket_processes(work, engine, compiler, runtime, cc, manifest_path, limit):
     for capability in ('Clock', 'Random', 'Telemetry', 'Tasks', 'Process', 'Stderr', 'Stdin', 'Stdout'):
         command += ['--grant', capability]
     checked(command, engine=engine, case='bucket-place:build')
-    # The root key lives only in the children's environment; nothing prints it.
+    return executable
+
+
+@contextmanager
+def bucket_processes(compiler, executable):
+    import queue
+    import subprocess
+    import threading
+
+    work = executable.parent
     env = dict(os.environ, HIRSEL_BUCKET_T1_KEY=os.urandom(32).hex())
     hosted = '--hirsel-n-place=1048576'
 
-    started = []
+    launch = [compiler, 'launcher', 'run', str(executable), '--']
+    started = {}
 
     def spawn(args):
-        process = subprocess.Popen([str(executable), *args], cwd=work, env=env, stdin=subprocess.PIPE,
+        process = subprocess.Popen([*launch, *args], cwd=work, env=env, stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
-        started.append(process)
         lines = queue.Queue()
+        started[lines] = process
         threading.Thread(target=lambda: [lines.put(line.rstrip('\n')) for line in process.stdout] + [lines.put(None)],
                          daemon=True).start()
         return process, lines
@@ -292,25 +299,33 @@ def bucket_processes(work, engine, compiler, runtime, cc, manifest_path, limit):
             got = lines.get(timeout=timeout)
         except queue.Empty:
             raise AssertionError(f'{case}: no line within {timeout}s')
-        assert got is not None, f'{case}: the process closed its output'
+        if got is None:
+            process = started[lines]
+            raise AssertionError(f'{case}: the process closed its output: {process.stderr.read()}')
         return got
 
     def once(args, case):
-        result = subprocess.run([str(executable), *args], cwd=work, env=env, capture_output=True, text=True,
+        result = subprocess.run([*launch, *args], cwd=work, env=env, capture_output=True, text=True,
                                 timeout=120)
         return result.returncode, result.stdout + result.stderr
 
     def crash(process):
         if process.poll() is None:
-            comm = subprocess.check_output(['ps', '-o', 'comm=', '-p', str(process.pid)], text=True).strip()
-            assert comm == executable.name[:15], comm
-            process.kill()
+            children = subprocess.check_output(['ps', '--ppid', str(process.pid), '-o', 'pid='], text=True)
+            pid, = map(int, children.split())
+            fd = os.pidfd_open(pid)
+            try:
+                comm = subprocess.check_output(['ps', '-o', 'comm=', '-p', str(pid)], text=True).strip()
+                assert comm == executable.name and executable.samefile(f'/proc/{pid}/exe'), comm
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            finally:
+                os.close(fd)
         return process.wait(timeout=15)
 
     try:
         yield spawn, line, once, crash, hosted
     finally:
-        for process in started:
+        for process in started.values():
             crash(process)
 
 
@@ -354,7 +369,7 @@ def bucket_relay(port, before=None, after=None):
             worker.join()
 
 
-def bucket_adopts_and_fences(work, engine, compiler, runtime, cc, manifest_path, limit):
+def bucket_adopts_and_fences(compiler, executable):
     stripped = []
 
     def strip_proof(method, path, body, answer):
@@ -366,7 +381,7 @@ def bucket_adopts_and_fences(work, engine, compiler, runtime, cc, manifest_path,
         stripped.append(len(fields) - len(kept))
         return b'\r\n'.join(kept) + b'\r\n\r\n' + data
 
-    with bucket_processes(work, engine, compiler, runtime, cc, manifest_path, limit) as fixture:
+    with bucket_processes(compiler, executable) as fixture:
         spawn, line, once, _, hosted = fixture
         sim, sim_lines = spawn(['--sim'])
         port = line(sim_lines, 'T1-bucket:sim')
@@ -374,7 +389,8 @@ def bucket_adopts_and_fences(work, engine, compiler, runtime, cc, manifest_path,
         bucket = f'--bucket=http://127.0.0.1:{port[5:]}'
         with bucket_relay(int(port[5:]), after=strip_proof) as unproven:
             code, text = once([hosted, '--hirsel-install', unproven], 'T1-bucket:unproven')
-        assert sum(stripped) and code != 0 and 'sim:proof' in text, f'an unproven answer qualified: {code} {text}'
+        refusal = "place: store: the loopback endpoint did not answer with the simulator's proof"
+        assert sum(stripped) and code == 1 and refusal in text.splitlines(), (code, text)
 
         for activation in range(1, 10):
             code, text = once([hosted, '--hirsel-install', bucket], f'T1-bucket:install-{activation}')
@@ -406,14 +422,14 @@ def bucket_adopts_and_fences(work, engine, compiler, runtime, cc, manifest_path,
         assert successor.wait(timeout=60) == 0, successor.stderr.read()
 
 
-def bucket_release_barrier(work, engine, compiler, runtime, cc, manifest_path, limit):
+def bucket_release_barrier(compiler, executable):
     import queue
     import threading
 
     held = queue.Queue()
     release = threading.Event()
     uploaded = set()
-    effect_version = 7
+    effect_version = 6
 
     def remember_entry(method, path, data, answer):
         if method == b'PUT' and path.startswith(b'/bucket-t1/e-') and answer.startswith(b'HTTP/1.1 200 '):
@@ -423,15 +439,26 @@ def bucket_release_barrier(work, engine, compiler, runtime, cc, manifest_path, l
                     uploaded.add(path)
         return answer
 
-    def hold_head(method, path, data):
+    def effect_head(method, path, data):
         if method != b'PUT' or path != b'/bucket-t1/head' or len(data) < 152:
-            return
+            return False
         seq, epoch, _, digest = struct.unpack_from('<QQQQ', data, 120)
-        if f'/bucket-t1/e-{seq:020d}-{epoch:020d}-{digest:016x}'.encode() in uploaded:
+        return f'/bucket-t1/e-{seq:020d}-{epoch:020d}-{digest:016x}'.encode() in uploaded
+
+    def hold_head(method, path, data):
+        if effect_head(method, path, data):
             held.put(effect_version)
             release.wait()
 
-    with bucket_processes(work, engine, compiler, runtime, cc, manifest_path, limit) as fixture:
+    def hold_applied_reply(method, path, data, answer):
+        remember_entry(method, path, data, answer)
+        if effect_head(method, path, data) and answer.startswith(b'HTTP/1.1 200 '):
+            held.put(effect_version)
+            release.wait()
+            return b''
+        return answer
+
+    with bucket_processes(compiler, executable) as fixture:
         spawn, line, once, crash, hosted = fixture
         _, listening = spawn(['--sim'])
         addr = line(listening, 'L56:sim')
@@ -449,32 +476,32 @@ def bucket_release_barrier(work, engine, compiler, runtime, cc, manifest_path, l
                 assert line(output, 'L61:initial') == 'SUBSCRIBED'
                 holder.stdin.write('write\n')
                 holder.stdin.flush()
-                assert line(held, 'L56:entry-complete') == 7
+                assert line(held, 'L56:entry-complete') == 6
                 code, text = once(['--follow', direct], 'L56:follower-before')
-                assert code == 0 and text.strip() == 'FOLLOW 6 0', text
+                assert code == 0 and text.strip() == 'FOLLOW 5 0', text
                 assert output.empty(), 'L61: a client got a group or outcome while the HEAD PUT was held'
                 release.set()
-                assert line(output, 'L61:group') == 'GROUP 7'
+                assert line(output, 'L61:group') == 'GROUP 6'
                 published = line(output, 'L56:reply')
-                assert published == 'BUMPED 7', published
-                assert crash(holder) < 0
+                assert published == 'BUMPED 6', published
+                assert crash(holder) == 128 + signal.SIGKILL
             finally:
                 release.set()
 
         code, text = once(['--follow', direct], 'L56:follower-after-crash')
-        assert code == 0 and text.strip() == 'FOLLOW 7 1', text
+        assert code == 0 and text.strip() == 'FOLLOW 6 1', text
         next_holder, output = spawn([hosted, '--hold', '--release-check', direct])
         ready = line(output, 'L56:successor-ready')
         assert ready == 'READY 5 1048576', ready
         assert line(output, 'L61:successor-initial') == 'SUBSCRIBED'
         next_holder.stdin.write('write\n')
         next_holder.stdin.flush()
-        assert line(output, 'L61:successor-group') == 'GROUP 9'
+        assert line(output, 'L61:successor-group') == 'GROUP 7'
         published = line(output, 'L56:successor-reply')
-        assert published == 'BUMPED 9', published
-        assert crash(next_holder) < 0
+        assert published == 'BUMPED 7', published
+        assert crash(next_holder) == 128 + signal.SIGKILL
 
-        effect_version = 11
+        effect_version = 8
         release.clear()
         with bucket_relay(port, before=hold_head, after=remember_entry) as delayed:
             try:
@@ -483,7 +510,7 @@ def bucket_release_barrier(work, engine, compiler, runtime, cc, manifest_path, l
                 assert line(output, 'L61:fenced-initial') == 'SUBSCRIBED'
                 fenced.stdin.write('write\n')
                 fenced.stdin.flush()
-                assert line(held, 'L61:fenced-entry-complete') == 11
+                assert line(held, 'L61:fenced-entry-complete') == 8
                 final_holder, final_lines = spawn([hosted, '--hold', direct])
                 assert line(final_lines, 'L61:claimant-ready') == 'READY 5 1048576'
                 release.set()
@@ -492,13 +519,30 @@ def bucket_release_barrier(work, engine, compiler, runtime, cc, manifest_path, l
                 assert fenced.wait(timeout=60) == 0, fenced.stderr.read()
                 assert output.get(timeout=5) is None, 'L61: a failed durable sent a group or outcome'
                 code, text = once(['--follow', direct], 'L61:follower-after-fence')
-                assert code == 0 and text.strip() == 'FOLLOW 10 2', text
-                assert crash(final_holder) < 0
+                assert code == 0 and text.strip() == 'FOLLOW 7 2', text
+                assert crash(final_holder) == 128 + signal.SIGKILL
             finally:
                 release.set()
 
+        uploaded.clear()
+        release.clear()
+        with bucket_relay(port, after=hold_applied_reply) as delayed:
+            try:
+                writer, output = spawn([hosted, '--hold', '--release-check', delayed])
+                assert line(output, 'L61:lost-reply-ready') == 'READY 5 1048576'
+                assert line(output, 'L61:lost-reply-initial') == 'SUBSCRIBED'
+                writer.stdin.write('write\n')
+                writer.stdin.flush()
+                assert line(held, 'L61:applied-head') == 8
+                assert crash(writer) == 128 + signal.SIGKILL
+                assert output.get(timeout=5) is None, 'a lost HEAD reply released a client result'
+            finally:
+                release.set()
+        code, text = once(['--follow', direct], 'L61:follower-after-lost-reply')
+        assert code == 0 and text.strip() == 'FOLLOW 8 3', text
 
-def bucket_claim_race(work, engine, compiler, runtime, cc, manifest_path, limit):
+
+def bucket_claim_race(compiler, executable):
     import queue
     import threading
 
@@ -521,10 +565,10 @@ def bucket_claim_race(work, engine, compiler, runtime, cc, manifest_path, limit)
 
     def record_replace(method, path, data, answer):
         if is_claim(method, path, data):
-            applied.put(answer.startswith(b'HTTP/1.1 200 '))
+            applied.put(data[96:112] if answer.startswith(b'HTTP/1.1 200 ') else b'')
         return answer
 
-    with bucket_processes(work, engine, compiler, runtime, cc, manifest_path, limit) as fixture:
+    with bucket_processes(compiler, executable) as fixture:
         spawn, line, once, crash, hosted = fixture
         _, listening = spawn(['--sim'])
         addr = line(listening, 'L52:sim')
@@ -542,22 +586,24 @@ def bucket_claim_race(work, engine, compiler, runtime, cc, manifest_path, limit)
                     pairs = {line(arrived, 'L52:claim-arrival') for _ in trials}
                     assert len(pairs) == count, pairs
                     release.set()
-                    assert sum(line(applied, 'L52:claim-verdict') for _ in trials) == 1
+                    results = [line(applied, 'L52:claim-verdict') for _ in trials]
+                    winner, = [pair for pair in results if pair]
+                    assert winner in pairs
                     winners = 0
                     for process, output in trials:
                         verdict = line(output, 'L52:open-verdict')
                         if verdict == 'READY 1 1048576':
                             winners += 1
-                            assert crash(process) < 0
+                            assert crash(process) == 128 + signal.SIGKILL
                         else:
-                            assert 'the bucket store writer claim was lost' in verdict, verdict
+                            assert verdict == f'ENDED Deposed {candidate_epoch} {winner.hex()}', verdict
                             assert process.wait(timeout=60) == 1
                     assert winners == 1, winners
                 finally:
                     release.set()
 
 
-def bucket_idle_fence(work, engine, compiler, runtime, cc, manifest_path, limit):
+def bucket_idle_fence(compiler, executable):
     import queue
     import threading
 
@@ -573,7 +619,7 @@ def bucket_idle_fence(work, engine, compiler, runtime, cc, manifest_path, limit)
         first_failure.put('FAILED POLL REQUEST')
         return b'HTTP/1.1 503 SlowDown\r\nContent-Length: 0\r\nConnection: close\r\n' + proof + b'\r\n\r\n'
 
-    with bucket_processes(work, engine, compiler, runtime, cc, manifest_path, limit) as fixture:
+    with bucket_processes(compiler, executable) as fixture:
         spawn, line, once, _, hosted = fixture
         _, listening = spawn(['--sim'])
         addr = line(listening, 'L53:sim')

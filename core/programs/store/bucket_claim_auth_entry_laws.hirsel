@@ -412,3 +412,124 @@ fn progress_cas_case(sim: s3.bucket.Bucket, tasks: Tasks, r: Random) -> Result[(
     let _ = take leader
     Ok(())
 }
+
+fn fence_swap(mut db: Db, value: u8) -> Result[Option[Bytes], Error] waits {
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let Committed(
+        take done,
+    ) = run(
+        mut db,
+        None,
+        (copy_env(rows), copy_env(value)),
+        fn(mut tx, args) -> Result[Option[Bytes], Error] {
+            let prior = fetch(tx, args.0, 0u64)?
+            let next: Bytes = [args.1]
+            put(mut tx, args.0, 0u64, next)?
+            Ok(take prior)
+        },
+    )? else {
+        fail("bucket fence: swap was refused")
+    }
+    durable(mut db, done.ticket)?
+    let Done(value: take previous, ..) = take done
+    Ok(take previous)
+}
+
+fn fence_permit(head: HeadView, tag: u8) -> OpenPlan {
+    let mut options = bucket_order_options(false)
+    options.expect = Some(head.store)
+    options
+        .claim_auth = Some(ClaimAuth(
+        expect: Some(clone(head.claim)),
+        expect_progress: None,
+        attempt: claim_law_attempt(tag),
+        class: Permit,
+    ))
+    take options
+}
+
+fn bucket_law_fence(r: Random, tasks: Tasks, s: s3.bucket.Bucket) -> Result[(), Error] waits {
+    let first = bucket_law_authority(s, tasks, "s3.test", 1)?
+    let mut a = open_authority_funded(tasks, take first, s.time, r, bucket_law_options(true))
+        ?=> |Refusal(error: take problem, ..)| take problem
+    bucket_law_round(mut a, 1)?
+    let node = Addr(ip: V4(127, 0, 0, 2), port: 8080)
+    result.unwrap(s3.sim_node.join(s.network, node))
+    let mut observer = bucket_law_client_with(s, tasks, "spare.test", 10, true)?
+    let initial = head_view(mut observer, None, BUCKET_LAW_OP_MS)?
+    let permit = fence_permit(initial, 0x31)
+    let second = bucket_law_authority(s, tasks, "spare.test", 2)?
+    let mut b = open_authority_funded(tasks, take second, s.time, r, permit)
+        ?=> |Refusal(error: take problem, ..)| take problem
+    match bucket_law_round(mut a, 4) {
+        Error(Fenced(1)) => {},
+        _ => fail("bucket fence: the old writer published past the new claim"),
+    }
+    if let Ok(_) = healthy(a) {
+        fail("bucket fence: the fenced writer stayed healthy")
+    }
+    let directions: Inline[Residency, 2] = [Memory, Tiered(compress: true)]
+    for desired in directions {
+        match set_residency(mut a, 4294967295, desired) {
+            Error(Fenced(1)) => (),
+            _ => fail("a terminal residency call lost the original fence error"),
+        }
+    }
+    let _ = close(take a)
+    bucket_law_round(mut b, 2)?
+    bucket_law_round(mut b, 3)?
+    let rows = bucket_law_rows_table(mut b)?
+    if get(reader(b)?, snapshot(b), rows, 4)? != None {
+        fail("bucket fence: the stale writer's row became visible")
+    }
+    assert(fence_swap(mut b, 175)? == None)
+    let acked = head_view(mut observer, Some(initial.store), BUCKET_LAW_OP_MS)?
+    assert(acked.claim == claim_of(b)? && acked.claim.epoch == 2)
+    assert(acked.claim.holder != initial.claim.holder && acked.progress > initial.progress)
+    let Some(moved) = view acked.origin else {
+        fail("bucket fence: the acknowledged head lost its permit")
+    }
+    assert(moved.class == Permit && moved.epoch == 2 && moved.attempt == claim_law_attempt(0x31))
+    result.unwrap(s3.sim_node.cut(s.network, node))
+    if let Error(Remote(_)) = head_view(mut observer, Some(initial.store), 1000) {} else {
+        fail("bucket fence: the partition did not isolate the writer")
+    }
+    let third = bucket_law_authority(s, tasks, "s3.test", 3)?
+    let mut c = open_authority_funded(tasks, take third, s.time, r, fence_permit(acked, 0x32))
+        ?=> |Refusal(error: take problem, ..)| take problem
+    assert(fence_swap(mut c, 176)? == Some([175u8]))
+    result.unwrap(s3.sim_node.restore(s.network, node))
+    let won = head_view(mut observer, Some(initial.store), BUCKET_LAW_OP_MS)?
+    assert(
+        won.claim == claim_of(c)? && won.claim.epoch == 3 && won.claim.holder != acked.claim.holder,
+    )
+    assert(won.progress > acked.progress)
+    let Some(origin) = view won.origin else {
+        fail("bucket fence: the successor lost its permit")
+    }
+    assert(
+        origin.class == Permit
+            && origin.epoch == 3
+            && origin.attempt == claim_law_attempt(0x32)
+            && origin.permit_epoch == 3
+            && origin.permit_attempt == origin.attempt,
+    )
+    claim_law_marker(s, tasks, 11, "before-replay")?
+    let replay = bucket_law_authority(s, tasks, "spare.test", 4)?
+    let refused = open_authority_funded(tasks, take replay, s.time, r, permit)
+    progress_check_refusal(progress_open_outcome(take refused), won)?
+    claim_law_marker(s, tasks, 12, "after-replay")?
+    if let Error(Fenced(2)) = fence_swap(mut b, 177) {} else {
+        fail("bucket fence: the reconnected writer escaped its fence")
+    }
+    let _ = close(take b)
+    close(take c)?
+    let mut recovered = bucket_order_open(tasks, r, s.time, s.endpoint, 5, false)?
+    let rows = table(mut recovered, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    assert(get(reader(recovered)?, snapshot(recovered), rows, 0)? == Some([176u8]))
+    if bucket_law_rows(mut recovered)? != 3 {
+        fail("bucket fence: recovery did not see the new writer's rounds")
+    }
+    close(take recovered)?
+    Ok(())
+}

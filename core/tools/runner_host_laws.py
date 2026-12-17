@@ -16,6 +16,7 @@ from case_progress import run_case
 from operator_fixture import check_deploy_plans, deploy_fixture, group_dir, listening, pin_host, submit_fixture
 from runner_host import (
     BUCKET_HOST_LAWS,
+    build_bucket_place,
     cold_wake_trigger,
     cutover_survives_host_loss,
     unpinned,
@@ -50,10 +51,11 @@ def unpinned_replay(name, engine, work, tape, replay):
 
 
 def host_law(args, root, work, engine, name):
-    manifest_path = manifest(root, work, name, crash=True)
     compiler = str(args.compiler.resolve())
     if name in BUCKET_HOST_LAWS:
-        return BUCKET_HOST_LAWS[name](work, engine, compiler, args.runtime, args.cc, manifest_path, 268435456)
+        executable = build_bucket_place(work, engine, compiler, args.runtime, args.cc, root, 268435456)
+        return BUCKET_HOST_LAWS[name](compiler, executable)
+    manifest_path = manifest(root, work, name, crash=True)
     publish_store = work / 'published'
     state = work / 'host-state'
     state.mkdir(mode=0o700)
