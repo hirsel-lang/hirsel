@@ -50,19 +50,55 @@ fn count(
     Ok(())
 }
 
+fn prepare_unit(unit: &mut Module, contracts: &extent::ViewContracts) -> extent::ViewImports {
+    let imports = contracts.imports(unit, &unit.link_symbols());
+    let recipes = hirsel_core_layout::compute(&unit.types).unwrap();
+    extent::specialize_view_unit(unit, &recipes, &imports, None);
+    for b in unit.functions.iter_mut().filter_map(|f| f.body.as_mut()) {
+        extent::share_slots(b, &unit.signatures);
+    }
+    imports
+}
+
+#[test]
+fn cloned_frozen_view_has_independent_writable_storage() {
+    let (program, names) = SourceProgram::lower(
+        r#"
+const SEED: FrozenBytes = b"abc"
+fn change() -> u64 {
+    let empty: FrozenBytes = b""
+    if list.len(bytebuf.as_bytes(empty)) != 0 { return 0 }
+    let frozen = clone(SEED)
+    let mut owned = clone(bytebuf.as_bytes(frozen))
+    owned[1] = string.as_bytes("x")[0]
+    let changed = bytebuf.freeze(take owned)
+    if bytebuf.as_bytes(changed)[1] != b'x' { return 1 }
+    int.widen(bytebuf.as_bytes(frozen)[1])
+}
+"#,
+        None,
+    );
+    let report = hirsel_core_eval::run(&program, names["change"], &[], 1_000_000);
+    assert_eq!(
+        report.outcome,
+        hirsel_core_eval::Outcome::Returned(vec![98])
+    );
+    assert_eq!(report.used, 0);
+    let contracts = extent::ViewContracts::resolve((*program).clone()).unwrap();
+    for mut unit in program.modules {
+        let imports = prepare_unit(&mut unit, &contracts);
+        wf::specialized_unit(&unit, &imports).unwrap();
+        residue::specialize_unit(&mut unit, &imports);
+    }
+}
+
 #[test]
 fn helper_proofs_matched() {
-    use extent::{ViewContracts, share_slots, specialize_view_unit};
     let (program, names) = SourceProgram::lower(spans::SOURCE, None);
-    let contracts = ViewContracts::resolve((*program).clone()).unwrap();
+    let contracts = extent::ViewContracts::resolve((*program).clone()).unwrap();
     let mut dev = BTreeMap::new();
     for mut unit in program.modules.clone() {
-        let imports = contracts.imports(&unit, &unit.link_symbols());
-        let recipes = hirsel_core_layout::compute(&unit.types).unwrap();
-        specialize_view_unit(&mut unit, &recipes, &imports, None);
-        for b in unit.functions.iter_mut().filter_map(|f| f.body.as_mut()) {
-            share_slots(b, &unit.signatures);
-        }
+        let imports = prepare_unit(&mut unit, &contracts);
         let all: Vec<_> = (0..unit.functions.len() as u32).map(FuncId).collect();
         residue::report(&unit, &all, |row| count(&unit, row, &mut dev)).unwrap();
         let size = unit.functions.len();

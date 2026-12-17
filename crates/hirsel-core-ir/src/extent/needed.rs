@@ -267,9 +267,15 @@ pub(super) fn preserve_fills(
                 mark_name(n + source.index(), escapes, &mut fill_slot);
                 mark_name(n + to.index(), escapes, &mut fill_slot);
             }
+            // A call destination must not inherit a prior carrier's read-only provenance.
             Inst::Carrier {
                 to,
-                kind: CarrierKind::Block { .. },
+                kind:
+                    CarrierKind::Block { .. }
+                    | CarrierKind::Static { .. }
+                    | CarrierKind::StaticComputed { .. }
+                    | CarrierKind::DescriptorIdentity { .. }
+                    | CarrierKind::DescriptorRevision { .. },
             } => {
                 mark_name(n + to.index(), escapes, &mut fill_slot);
             }
