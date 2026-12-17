@@ -299,22 +299,44 @@ impl<T: Write + AsRawFd> Write for Writer<'_, T> {
     }
 }
 
+/// Consume stdout incrementally under the caller's independent bounds.
+/// Completion runs only after EOF, child status and resource accounting.
+pub(crate) trait Capture {
+    fn append(&mut self, out: &mut Vec<u8>, chunk: &[u8]) -> Result<(), Refusal>;
+    fn complete(&mut self, _reply: &Reply) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+pub(crate) struct Bounded(pub usize);
+
+impl Capture for Bounded {
+    fn append(&mut self, out: &mut Vec<u8>, chunk: &[u8]) -> Result<(), Refusal> {
+        if chunk.len() > self.0 - out.len() {
+            return Err(Refusal::Limit(Limit::Output));
+        }
+        out.extend_from_slice(chunk);
+        Ok(())
+    }
+}
+
 struct Output<T> {
     pipe: Option<T>,
     bytes: Vec<u8>,
-    limit: usize,
 }
 
 impl<T: Read + AsRawFd> Output<T> {
-    fn new(pipe: Option<T>, limit: usize) -> io::Result<Self> {
+    fn new(pipe: Option<T>) -> io::Result<Self> {
         Ok(Self {
             pipe: pipe.map(nonblocking).transpose()?,
             bytes: Vec::new(),
-            limit,
         })
     }
 
-    fn read(&mut self, strict: bool) -> Result<bool, Refusal> {
+    fn read(
+        &mut self,
+        append: impl FnOnce(&mut Vec<u8>, &[u8]) -> Result<(), Refusal>,
+    ) -> Result<bool, Refusal> {
         let Some(pipe) = &mut self.pipe else {
             return Ok(false);
         };
@@ -325,12 +347,7 @@ impl<T: Read + AsRawFd> Output<T> {
                 Ok(true)
             }
             Ok(count) => {
-                let room = self.limit - self.bytes.len();
-                if strict && count > room {
-                    return Err(Refusal::Limit(Limit::Output));
-                }
-                // Continue draining diagnostics after their retained prefix fills.
-                self.bytes.extend_from_slice(&chunk[..count.min(room)]);
+                append(&mut self.bytes, &chunk[..count])?;
                 Ok(true)
             }
             Err(error)
@@ -359,7 +376,7 @@ pub(crate) fn run(
     seat: &Seat,
     stage: &'static str,
     caps: crate::Caps,
-    output_limit: usize,
+    capture: &mut dyn Capture,
     diagnostics_limit: usize,
     cancelled: &AtomicBool,
     write: impl FnOnce(&mut Input<'_>) -> io::Result<()> + Send,
@@ -389,9 +406,8 @@ pub(crate) fn run(
         .map(nonblocking)
         .transpose()
         .map_err(unavailable)?;
-    let mut output = Output::new(child.stdout.take(), output_limit).map_err(unavailable)?;
-    let mut diagnostics =
-        Output::new(child.stderr.take(), diagnostics_limit).map_err(unavailable)?;
+    let mut output = Output::new(child.stdout.take()).map_err(unavailable)?;
+    let mut diagnostics = Output::new(child.stderr.take()).map_err(unavailable)?;
     let abort = AtomicBool::new(false);
     let (status, cpu) = thread::scope(|scope| -> Result<_, Refusal> {
         let abort = &abort;
@@ -429,8 +445,13 @@ pub(crate) fn run(
                 if cancelled.load(Ordering::Acquire) {
                     return Err(unavailable("cancelled"));
                 }
-                let output_progress = output.read(true)?;
-                let diagnostics_progress = diagnostics.read(false)?;
+                let output_progress = output.read(|out, chunk| capture.append(out, chunk))?;
+                let diagnostics_progress = diagnostics.read(|out, chunk| {
+                    // Drain diagnostics even after their retained prefix fills.
+                    let room = diagnostics_limit - out.len();
+                    out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                    Ok(())
+                })?;
                 // Keep the leader unreaped while a descendant might still
                 // hold a pipe open. The leader pins the process group ID.
                 if output.pipe.is_none()

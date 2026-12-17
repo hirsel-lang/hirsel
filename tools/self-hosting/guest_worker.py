@@ -1,10 +1,11 @@
 """Private compiler-worker inputs. One staged package for the entry and its laws."""
 
 from pathlib import Path
+import argparse
 import hashlib
 import re
 import shutil
-import sys
+import subprocess
 
 import bootstrap
 
@@ -151,5 +152,28 @@ def stage_reference(root, compiler=bootstrap.PACKAGE):
     return identity
 
 
+def run_laws(root, hirsel):
+    """Run hirsel test against the projected worker and its actual provider inventory."""
+    cases = (
+        "local/hirsel_compiler@0/laws/guest_archive_rebuilds_the_canonical_head",
+        "local/hirsel_compiler@0/laws/guest_archive_rejects_bad_submissions_in_order",
+        "local/hirsel_compiler@0/laws/guest_archive_preserves_dependencies_modules_and_assets",
+        "local/hirsel_compiler@0/laws/guest_installed_supply_is_pinned_before_binding",
+        "local/hirsel_compiler@0/laws/guest_archive_executes_the_bound_export_and_recharges_hits",
+        "local/hirsel_compiler@0/laws/guest_archive_unit_rechecks_selection_and_preserves_metered_failures",
+        "local/hirsel_compiler@0/laws/guest_archive_reopens_integer_failure_at_both_limits",
+        "local/hirsel_compiler@0/laws/guest_service_distinguishes_metered_stops_from_unpublished_refusals",
+    )
+    subprocess.run([hirsel.absolute(), "test", "hirsel-compiler", "--offline", "--frozen",
+                    "--rerun", "-j", "2", "--test-timeout", "300",
+                    *(arg for case in cases for arg in ("--exact", case))], cwd=root, check=True)
+
+
 if __name__ == "__main__":
-    stage_reference(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--test", type=Path, metavar="HIRSEL", help="run the staged worker laws")
+    args = parser.parse_args()
+    stage_reference(args.root)
+    if args.test:
+        run_laws(args.root, args.test)

@@ -464,6 +464,7 @@ fn file_limit_guest_cache_preserves_worker_output_cap() {
         .count();
     assert_eq!(kept, 1);
     check_guest_promotion(dir.path(), bounds);
+    worker::guest::check_custody(bounds);
     std::fs::remove_dir_all(scratch.join("checked-guests")).unwrap();
     assert_scratch_empty(&scratch);
 

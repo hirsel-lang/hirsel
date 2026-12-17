@@ -446,7 +446,7 @@ impl Service {
             &seat,
             "compile-module",
             self.caps,
-            0,
+            &mut supervise::Bounded(0),
             self.caps.diagnostics_bytes,
             &AtomicBool::new(false),
             |_| Ok(()),

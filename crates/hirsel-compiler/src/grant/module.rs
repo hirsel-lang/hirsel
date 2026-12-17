@@ -60,6 +60,24 @@ pub(crate) fn validate_reply(bytes: &[u8], limits: EvaluateLimits) -> Result<(),
     input.finish().map_err(|_| invalid())
 }
 
+impl EvaluateLimits {
+    pub(crate) fn request(self, input: &[u8], raw_limit: u64) -> Result<Self, ()> {
+        let steps = input.get(..8).ok_or(())?;
+        let bytes = input.get(8..16).ok_or(())?;
+        let steps = u64::from_le_bytes(steps.try_into().unwrap());
+        let bytes = u64::from_le_bytes(bytes.try_into().unwrap());
+        if input.len() as u64 > raw_limit
+            || steps == 0
+            || bytes == 0
+            || steps > self.steps
+            || bytes > self.bytes
+        {
+            return Err(());
+        }
+        Ok(EvaluateLimits { steps, bytes })
+    }
+}
+
 impl Designation {
     /// Open the exact bytes admitted by this designation. The loader supplies its own pool.
     pub fn admitted_module(
@@ -99,19 +117,8 @@ impl Designation {
     }
 
     fn evaluate_limits(&self, input: &[u8]) -> Result<EvaluateLimits, ()> {
-        let steps = input.get(..8).ok_or(())?;
-        let bytes = input.get(8..16).ok_or(())?;
-        let steps = u64::from_le_bytes(steps.try_into().unwrap());
-        let bytes = u64::from_le_bytes(bytes.try_into().unwrap());
-        if input.len() as u64 > self.bounds.max_raw_content_bytes
-            || steps == 0
-            || bytes == 0
-            || steps > self.evaluate.steps
-            || bytes > self.evaluate.bytes
-        {
-            return Err(());
-        }
-        Ok(EvaluateLimits { steps, bytes })
+        self.evaluate
+            .request(input, self.bounds.max_raw_content_bytes)
     }
 
     /// Run one guest evaluation. A reply is the result tag and the steps it

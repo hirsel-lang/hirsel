@@ -10,6 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use supervise::Reply;
 
+// The private producer is exercised by the supervisor laws only. The
+// installed designation continues to select its existing worker.
+#[cfg(test)]
+pub(crate) mod guest;
+
 pub(crate) enum Invocation<'a> {
     Command(&'a str),
     Evaluate(crate::EvaluateLimits),
@@ -41,6 +46,7 @@ pub(crate) fn run(
         diagnostics_limit,
         cancelled,
         write,
+        &mut supervise::Bounded(caps.output_bytes as usize),
         true,
         0,
         images,
@@ -65,6 +71,7 @@ pub(crate) fn run_module<'a>(
         diagnostics_limit,
         cancelled,
         write,
+        &mut supervise::Bounded(caps.output_bytes as usize),
         false,
         input_bytes,
         false,
@@ -78,6 +85,7 @@ fn run_with(
     diagnostics_limit: usize,
     cancelled: &AtomicBool,
     write: impl FnOnce(&mut supervise::Input<'_>) -> std::io::Result<()> + Send,
+    capture: &mut dyn supervise::Capture,
     confine_registry: bool,
     input_bytes: u64,
     images: bool,
@@ -213,7 +221,7 @@ fn run_with(
         &seat,
         stage,
         caps,
-        caps.output_bytes as usize,
+        capture,
         diagnostics_limit,
         cancelled,
         write,
@@ -243,6 +251,7 @@ fn run_with(
     if cancelled.load(Ordering::Acquire) {
         return Err(unavailable("cancelled"));
     }
+    capture.complete(&reply)?;
     let keep = match invocation {
         Invocation::Evaluate(limits) if status.success() => {
             crate::grant::module::validate_reply(&reply.bytes, limits)?;
