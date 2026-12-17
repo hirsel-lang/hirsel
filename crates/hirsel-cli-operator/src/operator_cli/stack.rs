@@ -596,6 +596,7 @@ pub(super) fn rollback(
                 "root": hex::encode(&install.root),
                 "declarations": hex::encode(&install.declarations),
                 "bindings": hex::encode(&install.bindings),
+                "site_reviews": super::app_deploy::distribution::site::report(&install.sites),
             });
             if plan {
                 env.set_outcome("Planned", super::finite::Effect::None);

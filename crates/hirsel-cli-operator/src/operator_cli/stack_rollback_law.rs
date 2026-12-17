@@ -199,6 +199,15 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
     let api_recipe_s = api_recipe.clone();
     let hub_recipe_s = hub_recipe.clone();
 
+    let site_changes = [
+        ("hub", "other"),
+        ("param", "other"),
+        ("suffix", "other.example"),
+        ("environment", "dev"),
+        ("issuer_spki_sha256", &"2b".repeat(32)),
+        ("until_ms", "1"),
+    ];
+    let changed_reviews = site_changes.len() + 1;
     let server = thread::spawn(move || {
         let (mut s, req) = accept_pinned(&listener);
         assert_eq!(req, Ask::StackRollback(target_rev_s.clone()));
@@ -412,7 +421,14 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
             transfer: None,
             rollback: Some(target_rev_s.clone()),
             publications: vec![],
-            sites: vec![],
+            sites: vec![SiteReview {
+                hub: "api".into(),
+                param: "jobs".into(),
+                suffix: "jobs.example".into(),
+                environment: SiteEnvironment::Hosted,
+                issuer: vec![0x2a; 32],
+                until_ms: 1_950_000_000_000,
+            }],
             attachment: None,
             decision: vec![],
         };
@@ -435,8 +451,7 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
                 ),
             }],
         });
-        // Planning, direct approval, two altered digests, a narrower limit and the exact decision.
-        for _ in 0..6 {
+        for _ in 0..6 + changed_reviews {
             let (mut socket, ask) = accept_pinned(&listener);
             assert_eq!(ask, Ask::StackRollback(target_rev_s.clone()));
             write_ans(&mut socket, rollback.clone());
@@ -581,6 +596,22 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
         assert_eq!(changed["result"][digest].as_str().unwrap().len(), 64);
         changed["result"][digest] = serde_json::json!("00".repeat(32));
         assert_eq!(decide(&changed), 2);
+    }
+    assert_eq!(
+        original["result"]["site_reviews"],
+        serde_json::json!([{
+            "hub": "api", "param": "jobs", "suffix": "jobs.example",
+            "environment": "hosted", "issuer_spki_sha256": "2a".repeat(32),
+            "until_ms": "1950000000000"
+        }])
+    );
+    let mut missing = original.clone();
+    missing["result"]["site_reviews"] = serde_json::json!([]);
+    assert_eq!(decide(&missing), 2);
+    for (field, value) in site_changes {
+        let mut changed = original.clone();
+        changed["result"]["site_reviews"][0][field] = value.into();
+        assert_eq!(decide(&changed), 2, "{field}");
     }
     let mut narrowed = original.clone();
     narrowed["result"]["host_bounds"]["reply_bytes"] = serde_json::json!(1);

@@ -321,7 +321,10 @@ installation review. Use the suffix without the wildcard, the lowercase
 SHA-256 hex digest of the direct leaf issuer's SPKI and an expiry in Unix
 milliseconds. Choose `hosted` for public browser trust or `dev` for trust
 already present in the unmodified browser profile. Check the site, issuer
-and expiry in the plan before approval. An issuer change needs a new review.
+and expiry in the plan before approval. Deployment and update plans list
+these reviews in `result.distribution.site_reviews`. A rollback plan shows
+the retained revision's reviews in `result.site_reviews`. An issuer change
+needs a new review.
 No sites are selected by default. A site without a dedicated hostname and
 verified HTTPS remains unavailable.
 
