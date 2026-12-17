@@ -60,7 +60,7 @@ impl Session {
         }
         let selections = entries.values().map(|(s, _)| s.clone()).collect::<Vec<_>>();
         let journal = journal::Calls::open(authority)?;
-        let grant = open_session(&journal, random::<16>()?, &selections, |question| {
+        let grant = open_session(&journal, random::<16>()?, &selections, None, |question| {
             ask(&host, question)
         })?;
         let session = Self {

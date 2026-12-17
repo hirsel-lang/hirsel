@@ -516,6 +516,7 @@ pub enum CallOption {
     DevMember(String),
     Context(String),
     AppAllow(String),
+    HostedCaller(String),
     RequestId(String),
     CallList,
     Setting(String),

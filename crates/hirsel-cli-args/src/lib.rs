@@ -779,8 +779,8 @@ commands! {
             Release, DebugLines, Backend, Runtime, Cc, Target, Output, Entry, Libraries, Store;
     "sdk rust-protocol", "sdk rust-protocol -o DIR", "Generate the Rust kernel's protocol module.";
         Sdk(SdkOption), None: HELP, Output;
-    "call", "call [SERVER] --url URL [options] [--list | -- ENTRY [--FLAG VALUE...]] | call --instance NAME --tenant ID --member KEY [--context NAME] [--list | --allow SELECTION [--request-id HEX] -- ENTRY [--FLAG VALUE...]]", "List entries, call an entry, or read and follow a query.";
-        Call(CallOption), Tail: Instance as Once, AppTenant as Once, DevMember as Once, Context as Once, AppAllow as Once, RequestId as Once, Setting as Repeatable, Url, CallStream, CallEach, CallList, CredentialEnv, Follow, HELP;
+    "call", "call [SERVER] --url URL [options] [--list | -- ENTRY [--FLAG VALUE...]] | call --instance NAME --tenant ID --member KEY [--context NAME] [--list | --allow SELECTION [--request-id HEX] (--hosted-caller PLACE@BIRTH | -- ENTRY [--FLAG VALUE...])]", "List entries, approve a hosted caller, call an entry, or read and follow a query.";
+        Call(CallOption), Tail: Instance as Once, AppTenant as Once, DevMember as Once, Context as Once, AppAllow as Once, HostedCaller as Once, RequestId as Once, Setting as Repeatable, Url, CallStream, CallEach, CallList, CredentialEnv, Follow, HELP;
     "mcp", "mcp --url URL --credential-env VAR [--allow ENTRY...] [--set cli.call_timeout_ms=MS] | mcp --instance NAME --tenant ID --member KEY [--context NAME] [--allow SELECTION...]", "Serve a Place's entries to an agent as MCP tools and resources on stdio.";
         Mcp(McpOption), None: Instance as Once, AppTenant as Once, DevMember as Once, Context as Once, Setting as Repeatable, DriveAllow as Repeatable, Url, CredentialEnv, HELP;
 }

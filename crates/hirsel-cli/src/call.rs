@@ -59,6 +59,7 @@ impl Options {
                 | Opt::Instance(_)
                 | Opt::DevMember(_)
                 | Opt::AppAllow(_)
+                | Opt::HostedCaller(_)
                 | Opt::Context(_)
                 | Opt::RequestId(_) => return Err("installed App calls require --instance".into()),
                 Opt::Url(text) => url = Some(text),

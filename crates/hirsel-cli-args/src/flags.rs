@@ -8,6 +8,7 @@ flags! {
     Instance ["--instance"] "NAME" => "Select the named installation.";
     AppTenant ["--tenant"] "ID" => "Select the installation tenant in the pinned operator context.";
     AppAllow ["--allow"] "SELECTION" => "Approve only this exact installed permission selection from --list.";
+    HostedCaller ["--hosted-caller"] "PLACE@BIRTH" => "Grant the hosted Place five minutes of consent for --allow without invoking the entry.";
     PinUpdate ["--update"] => "Resolve the pin's saved request again.";
     ExpectCommit ["--expect-commit"] "OID" => "Check the local product's recorded source commit.";
     GcDryRun ["--dry-run"] => "Show generation collection candidates and retention reasons.";

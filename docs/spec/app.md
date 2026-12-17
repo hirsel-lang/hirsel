@@ -367,6 +367,19 @@ application limits. Sharing a key across entries or members grants no
 additional access. MCP accepts at most one selection per entry.
 A changed installation, birth, activation or offer requires a fresh selection.
 
+The installation owner can grant a hosted Place five minutes of consent
+for one selection. Supply the caller's physical Place name and current
+birth. The installation ID comes from the selected offer.
+
+```sh
+hirsel call --tenant test --instance notes --member api --allow "$SELECTION" --hosted-caller "$PLACE@$BIRTH"
+```
+
+The command reads back consent and prints the caller and expiry. It takes
+no entry arguments. Only the serving Place can issue and dispatch under
+this session. To recover a lost consent reply, repeat the same selection
+and caller with the original `--request-id`.
+
 For a recovered transaction, keep the same `--request-id` (32 hex digits)
 when retrying an interrupted call while the session is live. Before sending
 a consent edit, the CLI saves the grant, edit and set IDs, expected revision
