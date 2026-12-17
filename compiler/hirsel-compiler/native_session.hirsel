@@ -1,0 +1,132 @@
+pub type Definition: key =
+    Named(unit: String, name: String)
+    | Lifted(u64)
+    | Helper(action: u8, ty: u32)
+    | EntryWrapper
+
+pub type Input: key {
+    definition: Definition,
+    body: ir.Body
+}
+
+pub type Inputs {
+    object: bool,
+    rows: List[Input],
+    index: Map[u32, u64],
+    reused: u64
+}
+
+pub type Work: key {
+    full: bool,
+    rewritten: u64,
+    kept: u64
+}
+
+pub type Session {
+    inputs: Inputs,
+    link: Option[layout.Link],
+    work: Work
+}
+
+fn inputs(object: bool) -> Inputs {
+    Inputs(object: object, rows: list.new(), index: map.new(), reused: 0)
+}
+
+pub fn session() -> Session {
+    Session(
+        inputs: inputs(false),
+        link: None,
+        work: Work(full: false, rewritten: 0, kept: 0),
+    )
+}
+
+fn definition(m: source.syntax.Module, n: u64, p: lower.Program, i: u64) -> Definition {
+    if i >= n {
+        let (action, ty) = p.helpers[i - n]
+        return Helper(action: action, ty: ty)
+    }
+    if i >= list.len(m.functions) {
+        return Lifted(i - list.len(m.functions))
+    }
+    let f = m.functions[i]
+    Named(unit: clone(m.units[int.widen(f.unit)].name), name: check.token_text(m, f.name))
+}
+
+// The Direct ABI is fixed for this process. Lower again to discover helpers and
+// capture the actual call, constant, literal-address and layout operands.
+fn previous(s: Session, object: bool, id: u32, input: Input) -> Option[member.Member] {
+    if s.inputs.object != object {
+        return None
+    }
+    let slot = option.copied(map.get(s.inputs.index, id))?
+    if s.inputs.rows[slot] != input {
+        return None
+    }
+    match view s.link {
+        Some(link) => {
+            // The start member precedes the compiled rows. Runtime members follow them.
+            let item = view link.members[slot + 1]
+            if item.header.origin == member.Function(id)
+                && item.header.target == member.X86_64Linux
+                && item.header.backend == member.DIRECT
+                && item.header.schema == member.SCHEMA {
+                return Some(clone(item))
+            }
+            None
+        }
+        None => None,
+    }
+}
+
+fn emit_member(
+    s: Session,
+    mut next: Inputs,
+    id: u32,
+    take input: Input,
+) -> Result[member.Member, String] {
+    let item = match previous(s, next.object, id, input) {
+        Some(take hit) => {
+            next.reused += 1
+            take hit
+        }
+        None => compile(input.body, id)?,
+    }
+    map.insert(mut next.index, id, list.len(next.rows))
+    list.push(mut next.rows, take input)
+    Ok(take item)
+}
+
+fn publish(
+    mut s: Session,
+    take next: Inputs,
+    members: List[member.Member],
+) -> Result[(), String] {
+    let plan = layout.Plan(cell: 64, fill: 0xCC)
+    let full = Work(full: true, rewritten: list.len(members), kept: 0)
+    if s.inputs.object == next.object {
+        if let Some(take last) = replace(mut s.link, None) {
+            let mut live = take last
+            let result = layout.repair_in_place(mut live, plan, members)
+            s.link = Some(take live)
+            s.work = match result {
+                Ok(layout.RepairedWindow(rewritten: n, kept: k, ..)) => {
+                    Work(full: false, rewritten: n, kept: k)
+                }
+                Ok(layout.FullRelink(..)) => full,
+                Error(_) => return Error("link refused"),
+            }
+            s.inputs = take next
+            return Ok(())
+        }
+    }
+    let Ok(take link) = layout.link(plan, members) else {
+        return Error("link refused")
+    }
+    if link.starts[0] != 0 {
+        return Error("link refused")
+    }
+    s.link = Some(take link)
+    s.inputs = take next
+    s.work = full
+    Ok(())
+}

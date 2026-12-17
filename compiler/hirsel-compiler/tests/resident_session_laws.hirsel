@@ -358,7 +358,11 @@ fn resident_main_session_source_and_bundle_requests_parity_and_bounds() -> Resul
         assert(inc_json_bool(doc, "/causes/0/checked"))
         assert(inc_json_str(doc, "/causes/0/cause") == "body_changed")
         assert(!inc_json_bool(doc, "/causes/1/checked"))
-        assert(inc_json_str(doc, "/relink") == "full")
+        assert(inc_json_str(doc, "/relink") == "repaired")
+        assert(inc_json_u64(doc, "/compile/compiled") == 1)
+        assert(inc_json_u64(doc, "/compile/reused") == 2)
+        assert(inc_json_u64(doc, "/layout/rewritten") == 1)
+        assert(inc_json_u64(doc, "/layout/kept") == 3)
     }
     let mut cold_edit = main.resident_session()
     let c_edit = inc_call_source(mut cold_edit, "native", u_edit)
@@ -573,5 +577,185 @@ fn resident_main_session_source_and_bundle_requests_parity_and_bounds() -> Resul
         return Error(())
     }
     assert(total_reqs == 102)
+    Ok(())
+}
+
+fn native_revision(mut rs: main.ResidentSession, mode: String, src: String) -> main.Reply {
+    let reply = inc_call_source(mut rs, mode, [("main", clone(src))])
+    if reply.status != 0 {
+        fail("native revision refused: \(reply.meta)")
+    }
+    let mut m = inc_read_units([("main", clone(src))])
+    let Ok(take c) = check.check(mut m) else { fail("cold check refused") }
+    if mode == "native" {
+        let Ok(take image) = native.image(m, c) else { fail("cold link refused") }
+        assert(reply.body == native.elf(image, c.statics))
+    } else {
+        let Ok(take obj) = native.entry_object(m, c, []) else { fail("cold object refused") }
+        assert(reply.body == obj)
+    }
+    take reply
+}
+
+fn native_work(reply: main.Reply, compiled: u64, reused: u64, relink: String) {
+    region meta {
+        let Ok(doc) = std.json.parse(meta, reply.meta) else { fail("native metadata") }
+        assert(inc_json_u64(doc, "/compile/compiled") == compiled)
+        assert(inc_json_u64(doc, "/compile/reused") == reused)
+        assert(inc_json_str(doc, "/relink") == relink)
+        let generated = inc_json_u64(doc, "/compile/generated")
+        let rewritten = inc_json_u64(doc, "/layout/rewritten")
+        let kept = inc_json_u64(doc, "/layout/kept")
+        assert(rewritten + kept == compiled + reused + generated)
+        if relink == "full" {
+            assert(kept == 0)
+        }
+    }
+}
+
+@test
+fn native_reuse_compares_ordered_edges_and_rejects_replaced_definitions() -> Result[(), ()] {
+    let src =
+        #|fn value(x: i64) -> i64 { if x > 0 { x } else { 42 } }
+        #|fn main() -> i64 { value(1) }
+        #|
+    let mut rs = main.resident_session()
+    let cold = native_revision(mut rs, "native", src)
+    native_work(cold, 2, 0, "full")
+    let warm = native_revision(mut rs, "native", "// trivia\n\(src)")
+    native_work(warm, 0, 2, "repaired")
+    assert(rs.code.work.rewritten == 0)
+    let mut changed = clone(rs.code.inputs.rows[1].body)
+    let mut found = false
+    for i in 0u64 .. list.len(changed.blocks) {
+        if let ir.Branch(condition: x, yes: y, no: n) = changed.blocks[i].term {
+            list.swap(mut changed.edges, int.widen(y.id), int.widen(n.id))
+            changed.blocks[i].term = ir.Branch(condition: x, yes: n, no: y)
+            found = true
+            break
+        }
+    }
+    assert(found)
+    assert(graph.print(changed) == graph.print(rs.code.inputs.rows[1].body))
+    assert(changed != rs.code.inputs.rows[1].body)
+    rs.code.inputs.rows[1].body = take changed
+    let restored = native_revision(mut rs, "native", src)
+    native_work(restored, 1, 1, "repaired")
+    let renamed = swap(swap(src, "fn value", "fn other"), "value(1)", "other(1)")
+    let next = native_revision(mut rs, "native", renamed)
+    native_work(next, 1, 1, "repaired")
+    assert(next.body == cold.body)
+    Ok(())
+}
+
+@test
+fn native_reuse_tracks_callee_constants_moved_targets_and_mode() -> Result[(), ()] {
+    let src =
+        #|type Row { a: i64, b: i64, c: i64 }
+        #|fn make(x: i64) -> Row { Row(a: x, b: x, c: 18) }
+        #|fn add(x: i64) -> i64 { x + 3 }
+        #|fn main() -> i64 { make(2).c + add(4) }
+        #|
+    let mut rs = main.resident_session()
+    for mode in ["native", "native-object"] {
+        let cold = native_revision(mut rs, mode, src)
+        native_work(cold, 3, 0, "full")
+        let edit = swap(src, "c: 18", "c: 19")
+        let r = native_revision(mut rs, mode, edit)
+        assert(r.body != cold.body)
+        assert(rs.code.inputs.reused >= 1)
+        region meta {
+            let Ok(doc) = std.json.parse(meta, r.meta) else { fail("constant edit") }
+            assert(!inc_json_bool(doc, "/causes/2/checked"))
+        }
+        let grown = swap(edit, "a: x,", "a: (x * 99 + 1) * 55 + 3,")
+        let big = native_revision(mut rs, mode, grown)
+        assert(list.len(big.body) > list.len(r.body))
+        assert(rs.code.work.rewritten >= 3 && !rs.code.work.full)
+        let back = native_revision(mut rs, mode, src)
+        assert(back.body == cold.body)
+    }
+    Ok(())
+}
+
+fn granted_object(mut rs: main.ResidentSession, flags: String, src: String) -> main.Reply {
+    let (args, take payload) = inc_source_payload([("main", clone(src))])
+    let header = "request native-object \(list.len(payload)) \(flags)\(args)"
+    main.handle_request(mut rs, header, take payload)
+}
+
+@test
+fn native_reuse_keeps_grants_and_literals_current_and_rolls_back_refusals() -> Result[(), ()] {
+    let src = "fn main(e: Env) -> Result[(), Exit] { let _ = env.get(e, \"PATH\")\n Ok(()) }\n"
+    let mut rs = main.resident_session()
+    let a = granted_object(mut rs, "--grant Env=PATH", src)
+    assert(a.status == 0)
+    native_work(a, 2, 0, "full")
+    let revision = rs.sem.revision
+    let wrong = granted_object(mut rs, "--dir path", src)
+    assert(wrong.status == 70)
+    assert(wrong.body == string.as_bytes("entry capability requires a matching grant\n"))
+    assert(rs.sem.revision == revision)
+    let recovery = granted_object(mut rs, "--grant Env=PATH", src)
+    native_work(recovery, 0, 2, "repaired")
+    assert(recovery.body == a.body && rs.code.work.rewritten == 0)
+    let b = granted_object(mut rs, "--grant Env=HOME", src)
+    assert(b.status == 0 && b.body != a.body)
+    let mut fresh = main.resident_session()
+    let control = granted_object(mut fresh, "--grant Env=HOME", src)
+    assert(control.status == 0 && control.body == b.body)
+    let edited = swap(src, "PATH", "SHELL")
+    let c = granted_object(mut rs, "--grant Env=HOME", edited)
+    let mut clean = main.resident_session()
+    let expected = granted_object(mut clean, "--grant Env=HOME", edited)
+    assert(c.status == 0 && c.body != b.body && c.body == expected.body)
+    Ok(())
+}
+
+@test
+fn native_reuse_renumbers_helpers_and_releases_old_members() -> Result[(), ()] {
+    let owned =
+        #|fn count(xs: List[String]) -> i64 {
+        #|    let ys = clone(xs)
+        #|    int.narrow(list.len(ys))
+        #|}
+        #|fn main() -> i64 { count(["a", "b"]) }
+        #|
+    let mut rs = main.resident_session()
+    let a = native_revision(mut rs, "native-object", owned)
+    let n = list.len(rs.code.inputs.rows)
+    assert(n > 2)
+    let extra = "\(owned)fn unused() -> i64 { 1 }\n"
+    let b = native_revision(mut rs, "native-object", extra)
+    assert(rs.code.work.full && rs.code.inputs.reused < n)
+    let again = native_revision(mut rs, "native-object", extra)
+    native_work(again, 0, n, "repaired")
+    assert(again.body == b.body)
+    let back = native_revision(mut rs, "native-object", owned)
+    assert(a.body == back.body && rs.code.work.full)
+    let mut slots = 0u64
+    let mut image = 0u64
+    let mut insts = 0u64
+    for step in 0u64 .. 51 {
+        let code = "fn f(x: i64) -> i64 { x + \(step + 100) }\nfn main() -> i64 { f(3) }\n"
+        let r = native_revision(mut rs, "native-object", code)
+        let rows = view rs.code.inputs.rows
+        assert(list.len(rows) == 2 && map.len(rs.code.inputs.index) == 2)
+        let image_capacity = match view rs.code.link {
+            Some(l) => list.capacity(l.image),
+            None => fail("missing native link"),
+        }
+        if step == 0 {
+            native_work(r, 2, 0, "full")
+            slots = list.capacity(rows)
+            image = image_capacity
+            insts = list.capacity(rows[1].body.insts)
+        } else {
+            native_work(r, 1, 1, "repaired")
+            assert(rs.code.work.rewritten == 1)
+            assert(list.capacity(rows) == slots && image_capacity == image)
+            assert(list.capacity(rows[1].body.insts) == insts)
+        }
+    }
     Ok(())
 }
