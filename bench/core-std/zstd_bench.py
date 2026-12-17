@@ -51,13 +51,14 @@ def interval(ratios):
 
 
 def summarize(pairs):
-    ratios = [Fraction(p['hirsel']['op_ns'], p['sota']['op_ns']) for p in pairs]
+    first, second = pairs[0]
+    ratios = [Fraction(p[first]['op_ns'], p[second]['op_ns']) for p in pairs]
     bounds = interval(ratios)
     return dict(median=str(statistics.median(ratios)), worst=str(max(ratios)),
                 interval95=list(map(str, bounds)) if bounds else None,
                 arms={arm: dict(peak_kib=max(p[arm]['peak_kib'] for p in pairs),
                                 median_MB_s=statistics.median(p[arm]['result'][1] * 1000 / p[arm]['op_ns']
-                                                              for p in pairs)) for arm in core.ARMS})
+                                                              for p in pairs)) for arm in (first, second)})
 
 
 def prepare(work, settings, src):
@@ -94,17 +95,21 @@ def checked(work, op, settings, src, plain, budget):
     return outputs
 
 
-def time_pairs(args, work, settings, op, src, plain, outputs, label):
+def time_pairs(args, work, settings, op, src, plain, outputs, label, publication=False):
     prepare(work, settings, src)
     case = dict(id='zstd-bench-' + op)
+    variants = {arm: (arm, case['id']) for arm in core.ARMS}
+    if publication:
+        variants = {'reused': ('hirsel', case['id']), 'direct': ('hirsel', 'zstd-publication')}
     wanted = {arm: expected(data, len(plain), args.iters) for arm, data in outputs.items()}
     pairs = []
     for index in range(args.samples):
         pair = {}
-        order = list(core.ARMS)[::1 if index % 2 == 0 else -1]
+        order = list(variants)[::1 if index % 2 == 0 else -1]
         for arm in order:
             rss = work / 'peak'
-            cmd = core.child(work, arm, case['id'], args.iters, 'gate')
+            image, ident = variants[arm]
+            cmd = core.child(work, image, ident, args.iters, 'gate')
             row = core.structures_bench.gated(
                 work, ['/usr/bin/time', '-o', rss, '-f', '%M', *cmd], args.perf, work / arm,
                 count_cycles=bool(args.perf))
@@ -112,10 +117,13 @@ def time_pairs(args, work, settings, op, src, plain, outputs, label):
             if list(row['result']) != wanted[arm] or row['peak_kib'] <= 0:
                 raise ValueError(f'{arm} timed result differs from preflight or missing RSS')
             pair[arm] = row
-        core.require_pair(case, args.iters, *({a: r[key] for a, r in pair.items()}
-                                            for key in ('result', 'regions', 'op_ns')))
-        pairs.append(pair)
-        ratio = Fraction(pair['hirsel']['op_ns'], pair['sota']['op_ns'])
+        ordered = {arm: pair[arm] for arm in variants}
+        fields = [{arm: row[key] for arm, row in zip(core.ARMS, ordered.values(), strict=True)}
+                  for key in ('result', 'regions', 'op_ns')]
+        core.require_pair(case, args.iters, *fields)
+        pairs.append(ordered)
+        first, second = ordered.values()
+        ratio = Fraction(first['op_ns'], second['op_ns'])
         print(json.dumps(dict(row=label, pair=index, order=order, ratio=str(ratio), raw=pair)), flush=True)
     print(json.dumps(dict(row=label, **summarize(pairs))), flush=True)
 
@@ -134,7 +142,21 @@ def exercise(args, work, plain, mode):
     print(json.dumps(dict(profile=args.profile, mode=mode, settings=settings, input_sha256=sha(plain),
                           frames={k: dict(size=len(v), sha256=sha(v), ratio=len(plain) / len(v))
                                   for k, v in frames.items()})), flush=True)
-    if args.samples:
+    if args.compare_publication:
+        prepare(work, settings, plain)
+        cmd = core.child(work, 'hirsel', 'zstd-publication', 1, core.FILL, True)
+        out = core.run(cmd, cwd=work, capture_output=True, text=True).stdout
+        direct = core.dump_of(out)
+        regions, ns = core.done_regions(out)
+        if regions != 1 or ns <= 0:
+            raise ValueError('missing or invalid publication region')
+        if direct != encoded['hirsel'] or core.structures_bench.last(out, 'RESULT') != expected(direct, len(plain), 1):
+            raise ValueError('publication bytes differ between direct and reused encoders')
+        print(json.dumps(dict(publication_sha256=sha(direct), size=len(direct))), flush=True)
+        if args.samples:
+            time_pairs(args, work, settings, 'encode', plain, plain,
+                       dict(reused=encoded['hirsel'], direct=direct), 'publication/reused-over-direct', True)
+    elif args.samples:
         time_pairs(args, work, settings, 'encode', plain, plain, encoded, f'{mode}/encode')
         for name, frame in frames.items():
             time_pairs(args, work, settings, 'decode', frame, plain, decode[name], f'{mode}/decode/{name}')
@@ -146,6 +168,8 @@ def main():
     parser.add_argument('arms', type=Path)
     parser.add_argument('input', type=Path)
     parser.add_argument('--profile', required=True, choices=PROFILES)
+    parser.add_argument('--compare-publication', action='store_true',
+                        help='compare reused native encoder to the direct level 1 publication call')
     parser.add_argument('--sha256', help='refuse unverified input bytes when a corpus digest is available')
     parser.add_argument('--frame', type=Path, help='additional original frame for both decoders')
     parser.add_argument('--mode', choices=MODES, nargs='+', default=MODES)
@@ -157,6 +181,8 @@ def main():
     args = parser.parse_args()
     if args.chunk < 1 or args.iters < 1 or args.samples < 0 or args.calibrate_ms < 0:
         parser.error('positive chunk and iteration count, nonnegative samples and calibration required')
+    if args.compare_publication and (args.profile != 'publication' or args.mode != ['warm']):
+        parser.error('--compare-publication requires --profile publication --mode warm')
     plain = args.input.read_bytes()
     if args.sha256 and sha(plain) != args.sha256:
         parser.error('input SHA-256 mismatch')

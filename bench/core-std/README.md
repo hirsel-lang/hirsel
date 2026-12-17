@@ -84,3 +84,11 @@ and cycles. JSON lines retain every alternating pair, throughput, process peak
 RSS, exact Hirsel/Rust time fractions and a distribution-free median interval
 when at least six pairs are available. Compare the compressed sizes as well
 as time. A larger frame or an interval extending above one leaves parity open.
+
+For publication, add `--profile publication --mode warm --compare-publication`.
+This retains the cross-decoder checks and requires the complete frame to
+match a direct native `std.zstd.encode` at level 1. The measured pair is
+then reused/direct within the Hirsel binary. Each path gets one untimed
+warm-up and retains its output buffer. Only the reusable path keeps an
+encoder between frames. The ordinary `fresh` mode constructs a bounded
+encoder per frame and is a separate operation.
