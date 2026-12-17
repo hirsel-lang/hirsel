@@ -93,7 +93,9 @@ pub fn account(
                 return false
             }
         },
-        (Reserved(id), Free) | (Stranded(id), Free) => {
+        // The unit-only observation has no post-crash proof. Only a
+        // reconciled pool delta can release uncertain credit.
+        (Reserved(id), Free) => {
             if id != reservation {
                 return false
             }
@@ -226,4 +228,145 @@ pub fn independent(a: Option[List[u64]], b: Option[List[u64]]) -> bool {
         }
     }
     true
+}
+
+// Observe the last cancellable guard separately from later result delivery.
+// The actual generation comes from the test transport at I/O, never a reply.
+pub type WriteAdmitted: key + codec + send {
+    grant_epoch: u64,
+    purpose: u64,
+    transfer_id: u64,
+    session_id: u64,
+    path_gen: u64,
+    conn_gen: u64,
+    reservation_id: u64,
+    bytes: u64,
+    boot_time: u64
+}
+
+pub type ShutdownBegun: key + codec + send {
+    session_id: u64,
+    conn_gen: u64,
+    pending_admitted: u64
+}
+
+pub fn write_allowed(
+    f: Facts,
+    used: Generation,
+    guard: Option[WriteAdmitted],
+    prior_shutdown: Option[ShutdownBegun],
+    reservation: u64,
+    reserved_bytes: u64,
+    written: u64,
+) -> bool {
+    let Some(w) = guard else {
+        return false
+    }
+    if let Some(stop) = prior_shutdown {
+        if stop.session_id == used.session && stop.conn_gen == used.connection {
+            return false
+        }
+    }
+    authorized(f, used, false)
+        && w.boot_time == f.boot
+        && w.grant_epoch == used.grant
+        && w.purpose == used.purpose
+        && w.transfer_id == used.transfer
+        && w.session_id == used.session
+        && w.path_gen == used.path_generation
+        && w.conn_gen == used.connection
+        && w.reservation_id == reservation
+        && written <= w.bytes
+        && w.bytes <= reserved_bytes
+}
+
+// Weighted reservations retain their original amounts across a crash.
+// Cause is an opaque owner alias. Evidence of non-use is independent.
+pub type Bucket: codec + key = Available | Held | Charged | Uncertain
+
+pub type PoolDelta: codec + key {
+    pool: u64,
+    reservation_id: u64,
+    from_state: Bucket,
+    to_state: Bucket,
+    units: u64,
+    cause: u64
+}
+
+pub type PoolReconciled: codec + key {
+    pool: u64,
+    funded: u64,
+    available: u64,
+    reserved: u64,
+    spent: u64,
+    stranded: u64
+}
+
+pub opaque type Ledger {
+    pool: u64,
+    funded: u64,
+    remaining: u64,
+    reservations: Map[u64, (Bucket, u64)]
+}
+
+pub fn ledger(pool: u64, funded: u64) -> Ledger {
+    Ledger(pool, funded, remaining: funded, reservations: map.new())
+}
+
+pub fn delta(mut l: Ledger, d: PoolDelta, proven_unused: bool) -> bool {
+    if d.pool != l.pool || d.units == 0 {
+        return false
+    }
+    let old = match map.get(l.reservations, d.reservation_id) {
+        Some((state, units)) => Some((state, units)),
+        None => None
+    }
+    if d.from_state == Available {
+        if old != None || d.to_state != Held || d.units > l.remaining {
+            return false
+        }
+        l.remaining -= d.units
+    } else {
+        if old != Some((d.from_state, d.units)) {
+            return false
+        }
+        match (d.from_state, d.to_state) {
+            (Held, Charged) | (Held, Uncertain) | (Uncertain, Charged) => (),
+            (Held, Available) | (Uncertain, Available) => {
+                if !proven_unused {
+                    return false
+                }
+                l.remaining += d.units
+            },
+            _ => return false,
+        }
+    }
+    map.insert(mut l.reservations, d.reservation_id, (d.to_state, d.units))
+    true
+}
+
+pub fn reconciled(l: Ledger, recovered: PoolReconciled) -> bool {
+    let mut counted = PoolReconciled(
+        pool: l.pool,
+        funded: l.funded,
+        available: l.remaining,
+        reserved: 0,
+        spent: 0,
+        stranded: 0,
+    )
+    for (_, (bucket, n)) in l.reservations {
+        match bucket {
+            Available => (),
+            Held => {
+                counted.reserved += n
+            },
+            Charged => {
+                counted.spent += n
+            },
+            Uncertain => {
+                counted.stranded += n
+            },
+        }
+    }
+    recovered == counted
 }
