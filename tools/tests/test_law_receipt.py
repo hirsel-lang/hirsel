@@ -15,6 +15,36 @@ sys.path.insert(0, str(TOOLS.parent / "core/tools"))
 
 
 class LawReceiptTest(unittest.TestCase):
+    def test_durable_counts_distinguish_supplemental_refusals_from_exact_bodies(self):
+        import law_board
+        from contextlib import nullcontext
+        from subprocess import CompletedProcess
+
+        check = dict(definition="refusals/a.hirsel", source="checked", passed=True, refusal=True)
+        body = dict(definition="runner@1/runner/test_release_after_durable", source="executed",
+                    passed=True, wall_ms=1)
+
+        def produce(command, *, stdout, **kwargs):
+            rows = runner if "runner" in stdout.name else [
+                dict(body, definition="store@1/store/journal_test_streams"),
+                dict(body, definition="store@1/store/stream_quota_reopen_lost_response"), check]
+            json.dump({"result": {"tests": rows}}, stdout)
+            return CompletedProcess(command, 0)
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                law_board, "package_environment", return_value=nullcontext({})), patch.object(
+                law_board.subprocess, "run", side_effect=produce):
+            path = Path(directory)
+            for runner, valid in (([check, body], True), ([check], False), ([body, body], False),
+                                  ([body, dict(check, passed=False)], False),
+                                  ([body, dict(check, refusal=False)], False),
+                                  ([body, dict(check, definition=body["definition"])], False),
+                                  ([check, dict(body, source="cached")], False)):
+                with self.subTest(rows=runner):
+                    row = law_board.run_durable_counts("hirsel", path, path)
+                    self.assertEqual(row["status"], "ok" if valid else "incomplete")
+                    self.assertEqual(row["counts"]["executed_cases"], 3 if valid else 2)
+
     def test_nightly_driver_refuses_a_package_without_executed_bodies(self):
         import law_board
         from law_report import verdict

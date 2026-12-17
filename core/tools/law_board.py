@@ -261,6 +261,17 @@ def run_sdk_counts(compiler, logs, env, compiler_scratch, artifacts=None):
     return sdk_count_row(output.read_text() if output.is_file() else "", error)
 
 
+def durable_verdicts(result, expected, status):
+    # --exact selects bodies, but the package's compile-time refusals run alongside them.
+    tests = [test for test in verdicts(result)
+             if not (test.definition not in expected and test.source is Source.CHECKED
+                     and test.row.get("refusal") is True and test.terminal is Terminal.PASSED)]
+    if (status not in (0, 1) or sorted(test.definition for test in tests) != sorted(expected)
+            or status != int(any(test.terminal.fails_run for test in tests))):
+        raise ValueError(f"unexpected cases or exit {status}")
+    return tests
+
+
 def run_durable_counts(compiler, logs, compiler_scratch):
     cases = {}
     problems = []
@@ -276,10 +287,7 @@ def run_durable_counts(compiler, logs, compiler_scratch):
                     command += ["--exact", case]
                 with output.open("w") as stdout, output.with_suffix(".stderr").open("w") as stderr:
                     status = subprocess.run(command, cwd=ROOT, env=env, stdout=stdout, stderr=stderr).returncode
-            tests = verdicts(json.loads(output.read_text())["result"])
-            if (status not in (0, 1) or sorted(test.definition for test in tests) != sorted(expected)
-                    or status != int(any(test.terminal.fails_run for test in tests))):
-                raise ValueError(f"unexpected cases or exit {status}")
+            tests = durable_verdicts(json.loads(output.read_text())["result"], expected, status)
             for test in tests:
                 if not test.ran_body:
                     cases[test.definition] = "incomplete"
