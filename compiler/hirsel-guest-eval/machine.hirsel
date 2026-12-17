@@ -4,6 +4,8 @@ type Account {
     instructions: meter.Steps,
     work: meter.Steps,
     bytes: meter.Workspace,
+    guest: bool,
+    causes: List[String],
 }
 
 type Frame {
@@ -24,6 +26,16 @@ type Frame {
 }
 
 type Action = Next | Enter(target: u64, arguments: List[Cell]) | Return(List[Cell]) | Propagate
+
+fn account(steps: u64, cap: u64, guest: bool) -> Account {
+    Account(
+        instructions: meter.steps(steps),
+        work: meter.steps(steps),
+        bytes: meter.workspace(cap),
+        guest: guest,
+        causes: list.new(),
+    )
+}
 
 fn committed(a: Account) -> u64 {
     a.instructions.spent + order.min(a.work.spent, meter.left(a.instructions))
@@ -189,6 +201,7 @@ fn jump(
 fn terminate(
     mirror: scoped fn(u64),
     src: Bytes,
+    h: Heap,
     mut f: Frame,
     mut a: Account,
 ) -> Result[Action, Refusal] {
@@ -217,6 +230,10 @@ fn terminate(
             return Ok(Return(arguments(src, mut c, f.values)?))
         },
         69 => {
+            if a.guest {
+                let message = guest_cause(src, c, h, f)?
+                list.push(mut a.causes, take message)
+            }
             let Some(target) = raise_edge(src, mut c, f.code)? else {
                 return Ok(Propagate)
             }
@@ -967,7 +984,7 @@ fn dispatch(
     let mut f = enter(mirror, src, r, mut h, mut a, 0, 0, args)?
     loop {
         let action = if f.left == 0 {
-            terminate(mirror, src, mut f, mut a)?
+            terminate(mirror, src, h, mut f, mut a)?
         } else {
             instruction(mirror, mut a)?
             f.left -= 1
@@ -976,6 +993,10 @@ fn dispatch(
             let action = match execute(mirror, src, r, mut h, mut a, mut f, mut c) {
                 Ok(x) => x,
                 Error(Failed) => {
+                    if a.guest {
+                        let message = instruction_cause(src, f)?
+                        list.push(mut a.causes, take message)
+                    }
                     if let Some(target) = f.failure {
                         begin(mirror, src, mut f, mut a, target, list.new())?
                         continue
@@ -1138,11 +1159,7 @@ pub fn run(
         )
     }
     let limit = steps - canonical
-    let mut a = Account(
-        instructions: meter.steps(limit),
-        work: meter.steps(limit),
-        bytes: meter.workspace(cap),
-    )
+    let mut a = account(limit, cap, false)
     let _ = meter.reserve(mut a.bytes, canonical)
     let mut h = empty_heap()
     let mut sink = number(0)
@@ -1295,4 +1312,102 @@ fn intrinsic(
         },
         _ => Error(Malformed(int.widen(op))),
     }
+}
+
+pub opaque type Guest: send {
+    code: Bytes,
+    entry: Rule,
+}
+
+pub type GuestRun: send {
+    outcome: Result[Bytes, Refusal],
+    causes: List[String],
+    spent: u64,
+    peak: u64,
+}
+
+pub fn guest(take code: Bytes) -> Result[Guest, Refusal] {
+    let mut rules = sections(code, true)?
+    let Some(entry) = list.pop(mut rules) else {
+        return Error(Malformed(0))
+    }
+    Ok(Guest(code: take code, entry: take entry))
+}
+
+fn guest_cause(src: Bytes, cursor: Cursor, h: Heap, f: Frame) -> Result[String, Refusal] {
+    let mut c = cursor
+    match byte(src, mut c)? {
+        0 => Ok("Unwrap"),
+        1 => Ok("Bounds"),
+        2 | 3 => {
+            let at = read(f.addresses, id32(src, mut c)?)?
+            string_at(h, Part(at: at, node: c.at))
+        },
+        4 => Ok("Capacity"),
+        _ => Error(Malformed(c.at)),
+    }
+}
+
+fn instruction_cause(src: Bytes, f: Frame) -> Result[String, Refusal] {
+    let mut c = f.pc
+    match byte(src, mut c)? {
+        4 => Ok("Overflow"),
+        5 => {
+            let _ = id32(src, mut c)?
+            let kind = byte(src, mut c)?
+            let _ = id32(src, mut c)?
+            if (kind == 3 || kind == 4) && bits(src, mut c, f)? == 0 {
+                return Ok("Division")
+            }
+            Ok("Overflow")
+        },
+        11 => Ok("Bounds"),
+        _ => Error(Malformed(f.pc.at)),
+    }
+}
+
+fn guest_steps(_: u64) {}
+
+fn run_guest(g: Guest, mut a: Account, take input: Bytes) -> Result[Bytes, Refusal] {
+    let n = list.len(input)
+    let Some(charge) = meter.seq(n, 1) else {
+        return Error(Capacity)
+    }
+    if !meter.reserve(mut a.bytes, charge) {
+        return Error(Capacity)
+    }
+    let mut h = empty_heap()
+    install(g.code, g.entry, mut h)?
+    let dest = allocate(mut h, zeros(24)?, false, 0)?
+    let arg = allocate(mut h, zeros(24)?, false, 0)?
+    if n != 0 {
+        let data = allocate(mut h, take input, true, 0)?
+        store(mut h, arg, 8, data)?
+        store(mut h, plus(arg, 8)?, 8, number(n))?
+        store(mut h, plus(arg, 16)?, 8, number(n))?
+    }
+    dispatch(guest_steps, g.code, g.entry, mut h, mut a, [dest, arg])?
+    bytes_at(h, dest)
+}
+
+pub fn evaluate(g: Guest, take input: Bytes, steps: u64, cap: u64) -> GuestRun {
+    let mut a = account(steps, cap, true)
+    let mut outcome = run_guest(g, mut a, take input)
+    if a.work.spent > meter.left(a.instructions) {
+        outcome = Error(Steps)
+    }
+    let spent = committed(a)
+    if let Error(Failed) = outcome {
+        if list.len(a.causes) == 0 {
+            outcome = Error(Malformed(0))
+        }
+    } else {
+        list.clear(mut a.causes)
+    }
+    GuestRun(
+        outcome: take outcome,
+        causes: replace(mut a.causes, list.new()),
+        spent: spent,
+        peak: a.bytes.peak,
+    )
 }
