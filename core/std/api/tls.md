@@ -23,7 +23,7 @@ Use ordinary `host.recv_bounded` and `host.send_pair` on the returned halves.
 A receive of zero bytes means the peer closed TLS cleanly. Transport EOF
 without a TLS close notification gives `Tls(Truncated)`.
 
-`tls.send_secret_checked(w, wire, secrets, marks, until)` writes one message: the
+`tls.send_secret(w, wire, secrets, marks, until)` writes one message: the
 public `wire` bytes with insertions that `marks` places, in groups of four
 words `[at, kind, a, b]`. Kind 0 inserts `secrets[a]`, kind 1 inserts it
 form-urlencoded, and kinds 2 and 3 insert the decimal or hexadecimal length of
@@ -52,14 +52,14 @@ preference chose, if any. Dropping the `Hello` declines the connection with the
 The key never leaves the provider: it must be a P-256, Ed25519 or 2048 to 4096
 bit RSA PKCS#8 key matching the leaf, else `Tls(Key)`; a chain that is empty,
 longer than 8 entries, malformed, or over a 65,535-byte Certificate message
-gives `Tls(Chain)`. A server half has no verified name, so `send_secret_checked` and
+gives `Tls(Chain)`. A server half has no verified name, so `send_secret` and
 SCRAM on it give `Denied` ([server handshake](../../../docs/spec/tls.md#tls-9-server-handshake)).
 To require a client certificate, call `tls.accept_verified(n, h, chain, key,
 roots, identity, alpn, until)` with PEM `roots` and a `Net` granted a `TlsClient`
 rule for the listener's port and those roots. Use `SingleSan` for a leaf with
 exactly one concrete DNS or IP SAN, or `Expected(name)` to require one matching
 SAN on a leaf that may carry multiple names. The same rule must cover that name.
-`tls.verified_name(w)` returns the bound name and `send_secret_checked` checks its
+`tls.verified_name(w)` returns the bound name and `send_secret` checks its
 patterns against that name. A client that offers no certificate gets
 `Tls(Certificate(Absent))`.
 

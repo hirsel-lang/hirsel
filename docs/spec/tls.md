@@ -465,7 +465,7 @@ pub fn narrow(s: Secret, uses: String) -> Result[Secret, SecretError]
 pub fn share(s: Secret) -> Secret
 pub fn render(s: Secret) -> View[String] in s
 pub type SendFailure { cause: NetError, spent: bool }
-pub fn send_secret_checked(mut w: WriteHalf, wire: Bytes, secrets: List[Secret], marks: List[u64], until: Until) -> Result[(), SendFailure] waits
+pub fn send_secret(mut w: WriteHalf, wire: Bytes, secrets: List[Secret], marks: List[u64], until: Until) -> Result[(), SendFailure] waits
 pub type SecretError: codec + cross = Invalid | Capacity(Capacity)
 pub fn ticket_key(r: Random) -> Result[Secret, KeyError]
 pub fn ticket_seal(key: Secret, psk: Secret, scope: Bytes, metadata: Bytes, mut out: Bytes) -> Result[u64, KeyError]
@@ -488,7 +488,7 @@ most once:
 
 | Use | Permits |
 | --- | --- |
-| `tls_send(<patterns>)` | `tls.send_secret_checked` and `secret.scram_sha256` on a stream whose verified name one of the comma-separated TLS-3 patterns covers |
+| `tls_send(<patterns>)` | `tls.send_secret` and `secret.scram_sha256` on a stream whose verified name one of the comma-separated TLS-3 patterns covers |
 | `tls_ticket` | Protects TLS 1.3 tickets with one opaque 32-byte fleet key. This use is exclusive. |
 | `tls_psk(sha256)`, `tls_psk(sha384)` | TLS-8 PSK extraction with the named hash, as an exclusive use |
 | `tls_serve` | `tls.accept`, `tls.accept_verified`, and `secret.sign_tls_server_verify` with the secret as the server's private key ([TLS-9](#tls-9-server-handshake)) |
@@ -705,7 +705,7 @@ those bytes, and the run's public process metadata
 An authorized peer can return any bytes. Its replies enter program memory, and a
 recording keeps them exactly. [Credential recordings](../recording.md#credentials).
 
-**The sink.** `tls.send_secret_checked` sends one message built from `wire`, the plain bytes,
+**The sink.** `tls.send_secret` sends one message built from `wire`, the plain bytes,
 by inserting the secrets and the lengths that `marks` names. The runtime builds the message;
 the program never sees it. `marks` is a sequence of groups of four words `[at, kind, a, b]`.
 `at` is an offset into `wire`, and the message is `wire` with each group's insertion
@@ -768,12 +768,12 @@ memory or a buffer that the program can see.
 
 **Virtual streams.** A TLS half of a `Net` made by `provide.net` ([core](core.md#provide))
 was verified by its server, not by a trust rule the run was granted, so it never satisfies
-a granted secret: `send_secret_checked` on it gives `Denied` before issue when any element of
+a granted secret: `send_secret` on it gives `Denied` before issue when any element of
 `secrets` is opaque (see Key operations below), whatever its patterns, and the server sees nothing. A `Secret` made by
 `secret.seal` passes the two checks above as usual. Its server receives the operation as
 `SendSecret` with `wire` and `marks` as payload fields 1 and 2 and each element of `secrets`
 itself, narrowed to the stream's verified name, and never its bytes
-(`provide.secret(c, i)`). A server that forwards the call to a real `tls.send_secret_checked`, with
+(`provide.secret(c, i)`). A server that forwards the call to a real `tls.send_secret`, with
 the same `wire`, the same `marks` and the narrowed secrets in order, passes that real
 stream's checks again.
 
@@ -781,7 +781,7 @@ Failure after a partial send is different from `send_pair`. On `TimedOut`, `Abor
 a transport error after some bytes were committed, the half is **spent**: every later
 send on it gives `Reset`. The reason is that the caller cannot resume in the middle of
 bytes it cannot read. A failure proven to have committed zero bytes does not spend the half.
-On failure `send_secret_checked` returns the
+On failure `send_secret` returns the
 `NetError` cause together with `spent`. A pre-issue refusal gives `spent = false`.
 A served send that fails after issue gives `spent = true` because the provider
 may already have forwarded bytes. Neither path exposes a secret length or a
@@ -1024,7 +1024,7 @@ pub fn derive_base64(s: Secret, prefix: Bytes, suffix: Bytes, uses: String) -> R
 `derive_base64` keeps the padded Base64 ([RFC 4648 §4](https://www.rfc-editor.org/rfc/rfc4648#section-4))
 of `prefix ‖ bytes of s ‖ suffix` as a new sealed secret. With `prefix` a user name and a
 colon and `suffix` empty, the child is the credentials of HTTP Basic authentication
-([RFC 7617 §2](https://www.rfc-editor.org/rfc/rfc7617#section-2)), which `tls.send_secret_checked`
+([RFC 7617 §2](https://www.rfc-editor.org/rfc/rfc7617#section-2)), which `tls.send_secret`
 writes after `Authorization: Basic `. The child is the parent in another spelling, which
 whoever reads it decodes, so the derivation rule below does not govern it. The child
 goes where the parent may and no further. The results, in this order:
@@ -1223,7 +1223,7 @@ takes. No `Bytes` nonce parameter remains, and a caller with a public nonce pass
   `aead_open` with `<alg>`, and nothing else. It stands alone, as an import use does: a
   policy holding it holds no other use, a second `nonce` use included, and is otherwise
   `Invalid` wherever a policy is given. So a nonce is never a MAC key, a derivation parent,
-  an AEAD key or bytes for `tls.send_secret_checked`. The canonical text writes it after the `open`
+  an AEAD key or bytes for `tls.send_secret`. The canonical text writes it after the `open`
   uses and before `wrap`. `narrow` keeps it when both policies hold it for the same `<alg>`.
 - **Derivation.** `derive_hkdf_sha256` alone adds `nonce(<alg>)` to its child set. When
   `uses` is `nonce(<alg>)`, `len` must be exactly the algorithm's nonce length, 12 for all
@@ -1671,7 +1671,7 @@ granted secret's are, so the key's length never reaches the program, even throug
 refusal. Holders and release follow TLS-5. When the last designation of the key is
 released, the runtime zeroes the bytes. A fetched secret is treated as a granted one wherever
 this chapter tells the two apart: it never satisfies a TLS half of `provide.net`
-(`send_secret_checked` and `scram_sha256` give `Denied`).
+(`send_secret` and `scram_sha256` give `Denied`).
 
 There is no `provide.cred`, and the model world grants no `Cred`.
 
@@ -2806,7 +2806,7 @@ There is no erasure guarantee for library-owned parsed keys or stack temporaries
 CertificateVerify to the peer. TLS-5 governs rendering and diagnostics.
 
 **Server halves.** `accept` binds no verified name to its stream. On its
-write half `send_secret_checked`, `scram_sha256` and `scram_final_len` give `Denied` before
+write half `send_secret`, `scram_sha256` and `scram_final_len` give `Denied` before
 issue. `net.join` gives `Unjoined`. [NET-7](net.md#net-7-owned-connections).
 
 **Authority.** A server needs an accepted socket under its listener's authority

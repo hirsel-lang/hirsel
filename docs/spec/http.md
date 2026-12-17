@@ -730,7 +730,7 @@ reach the wire. A refused start or segmented write makes the connection unusable
 
 For `Segments`, the length is the sum of all encoded segment lengths. Without a secret the
 client writes it and sends from caller storage over any stream. With a secret, one
-`tls.send_secret_checked` covers head, protected headers and body. Its kind 2 mark covers the whole
+`tls.send_secret` covers head, protected headers and body. Its kind 2 mark covers the whole
 body, including a trailing secret. For chunked writes a kind 3 mark covers the chunk data. A
 chunk with no nonempty plain contribution gives `InvalidRequest` before sending: the secret
 may encode to zero bytes, which would end the body.

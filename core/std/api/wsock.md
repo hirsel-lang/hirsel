@@ -29,7 +29,7 @@ and requires the server to select one of them. A server on another wire revision
 selects hirsel and closes 4405, which the session's first read reports. Its `bearer` is a
 token the program holds, sent as the
 request's `Authorization: Bearer`. `client_sealed` takes a `Secret` instead and has
-`tls.send_secret_checked` place it, which is `Network(Denied)` before any byte on halves that
+`tls.send_secret` place it, which is `Network(Denied)` before any byte on halves that
 are not TLS under a name the secret covers. A 4xx or 5xx answer is `Http(status)`, a head over
 `http1.HEAD_MAX` is `Http(431)`, and any other refused opening is `Http(400)`.
 It keeps response read-ahead the same way. It returns `Connected` and a client encoder.
