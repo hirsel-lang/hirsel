@@ -518,3 +518,171 @@ fn reuse_from_start() -> bool {
     }
     true
 }
+
+fn fragment_stream(mut e: zstd.Encoder, source: Bytes, size: u64) -> (Bytes, Bytes) {
+    let mut random_input: u32 = 17
+    let mut random_output: u32 = 73
+    let mut plain: Bytes = list.with_capacity(size)
+    let mut wire: Bytes = list.with_capacity(size + 64)
+    zstd.reset_encoder(mut e, size)
+    while list.len(plain) < size {
+        let span = fuz_length(mut random_input, 14)
+        let left = size - list.len(plain)
+        let count = if span < left {
+            span
+        } else {
+            left
+        }
+        let start = fuz_rand(mut random_input) % (list.len(source) - count)
+        let end = start + count
+        let mut at = start
+        while at < end {
+            let room = fuz_length(mut random_output, 12)
+            let mut chunk: Bytes = list.with_capacity(room)
+            let step = zstd.encode_step(mut e, mut chunk, source, at, end)
+            assert(step.produced == list.len(chunk) && step.consumed + step.produced > 0)
+            assert(step.consumed <= end - at && step.produced <= room)
+            assert(
+                (step.stop == NeedInput && step.consumed == end - at)
+                    || (step.stop == NeedOutput && step.produced == room),
+            )
+            list.append(mut wire, chunk)
+            list.append(mut plain, list.slice(source, at, at + step.consumed))
+            at += step.consumed
+        }
+    }
+    while true {
+        let room = fuz_length(mut random_output, 12)
+        let mut chunk: Bytes = list.with_capacity(room)
+        let step = zstd.finish_step(mut e, mut chunk)
+        assert(step.produced == list.len(chunk) && step.produced <= room && step.consumed == 0)
+        list.append(mut wire, chunk)
+        if step.stop == Done {
+            break
+        }
+        assert(step.stop == NeedOutput && step.produced == room)
+    }
+    (take plain, take wire)
+}
+
+fn fragment_decode(wire: Bytes, plain: Bytes, mut seed: u32) -> bool {
+    let mut d = zstd.decoder(131072, list.len(plain), None())
+    let mut out: Bytes = list.with_capacity(list.len(plain))
+    let mut at: u64 = 0
+    while true {
+        let span = fuz_length(mut seed, 14)
+        let hi = if list.len(wire) - at > span {
+            at + span
+        } else {
+            list.len(wire)
+        }
+        let room = fuz_length(mut seed, 13)
+        let mut chunk: Bytes = list.with_capacity(room)
+        let step = result.unwrap(zstd.decode_step(mut d, mut chunk, wire, at, hi))
+        at += step.consumed
+        if at > hi || step.produced != list.len(chunk) || step.produced > room {
+            return false
+        }
+        list.append(mut out, chunk)
+        match step.stop {
+            Done => return at == list.len(wire) && out == plain,
+            NeedInput => if at != hi || at == list.len(wire) {
+                return false
+            },
+            NeedOutput => if step.produced != room {
+                return false
+            },
+        }
+    }
+    false
+}
+
+// expect: run scattered_stream() = true
+fn scattered_stream() -> bool {
+    let source = rdg_buffer(1000000, 50, 0, 17)
+    let mut e = reusable(1, 262145)
+    let mut none: Bytes = list.with_capacity(0)
+    zstd.reset_encoder(mut e, 1)
+    let first = zstd.encode_step(mut e, mut none, source, 0, 1)
+    let pending = zstd.finish_step(mut e, mut none)
+    if first.consumed != 1 || pending.stop != NeedOutput || pending.produced != 0 {
+        return false
+    }
+    let (plain, wire) = fragment_stream(mut e, source, 262145)
+    let info = result.unwrap(zstd.frame_info(wire))
+    let checksum: u32 = list.word_le(wire, list.len(wire) - 4)
+    if checksum != 0x502b68e7
+        || info.window != 131072
+        || option.unwrap(info.content_size) != 262145
+        || info.frame_len != list.len(wire)
+        || list.len(wire) >= list.len(plain) {
+        return false
+    }
+    let mut seed: u32 = 71
+    fragment_decode(wire, plain, mut seed)
+}
+
+// expect: run zero_room_epilogue() = true
+fn zero_room_epilogue() -> bool {
+    let mut e = reusable(1, 2)
+    let cases: Inline[Bytes, 2] = [b"", b"aa"]
+    for input in cases {
+        let n = list.len(input)
+        zstd.reset_encoder(mut e, n)
+        let mut none: Bytes = list.with_capacity(0)
+        let pushed = zstd.encode_step(mut e, mut none, input, 0, n)
+        let stalled = zstd.finish_step(mut e, mut none)
+        if pushed.consumed != n
+            || pushed.produced != 0
+            || stalled.stop != NeedOutput
+            || stalled.produced != 0
+            || list.len(none) != 0 {
+            return false
+        }
+        let mut frame: Bytes = list.with_capacity(32)
+        let step = zstd.finish_step(mut e, mut frame)
+        if step.stop != Done || step.produced != list.len(frame) {
+            return false
+        }
+        let mut d = zstd.decoder(2, n, None())
+        let dec = result.unwrap(zstd.decode_step(mut d, mut none, frame, 0, list.len(frame)))
+        if dec.produced != 0 || list.len(none) != 0 {
+            return false
+        }
+        if n == 0 {
+            if dec.stop != Done || dec.consumed != list.len(frame) {
+                return false
+            }
+        } else {
+            if dec.stop != NeedOutput {
+                return false
+            }
+            let mut out: Bytes = list.with_capacity(2)
+            let end = result
+                .unwrap(zstd.decode_step(mut d, mut out, frame, dec.consumed, list.len(frame)))
+            if end.stop != Done || end.consumed + dec.consumed != list.len(frame) || out != input {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// expect: run repeated_zero_blocks() = true
+fn repeated_zero_blocks() -> bool {
+    let mut zeros: Bytes = list.with_capacity(1000000)
+    list.fill(mut zeros, 1000000, 0)
+    let mut e = reusable(1, 1000000)
+    let mut seed: u32 = 0
+    let cases: Inline[(u64, u32), 2] = [(1000000, 0x39caaecc), (100, 0xc92c502f)]
+    for row in cases {
+        let (size, checksum) = row
+        let data = list.slice(zeros, 0, size)
+        let wire = checked_frame(mut e, data, checksum)
+        if list.len(wire) > 18 + 4 * ((size + 131071) / 131072)
+            || !fragment_decode(wire, data, mut seed) {
+            return false
+        }
+    }
+    true
+}
