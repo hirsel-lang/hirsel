@@ -508,7 +508,7 @@ pub(super) fn foreign_rows(recipe: &Recipe) {
     let mut fixture = Fixture::new("entry");
     fixture.recipe = recipe.clone();
     fixture.object(ObjectKind::ForeignArchive, b"abc".to_vec());
-    fixture_source(&fixture, "tests/foreign_rows", &archive_laws::cases());
+    fixture_source(&fixture, "tests/foreign_rows", &archive_laws::cases(recipe));
 }
 
 pub(super) fn packed_inline() {

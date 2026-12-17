@@ -1,0 +1,130 @@
+type NativeSymbol {
+    name: Bytes,
+    strong: bool,
+    common: bool,
+}
+
+type NativeImport {
+    name: Bytes,
+    kind: u8,
+}
+
+type NativeMember {
+    name: String,
+    symbols: List[NativeSymbol],
+    imports: List[NativeImport],
+    abi: List[Option[Bytes]],
+    feature: Option[String],
+}
+
+fn object_text(raw: Bytes) -> String {
+    let Ok(take text) = string.from_utf8(clone(raw)) else { return "�" }
+    take text
+}
+
+fn native_member(name: String) -> NativeMember {
+    NativeMember(name: string.from(name), symbols: list.new(), imports: list.new(), abi: list.new(), feature: None)
+}
+
+fn object16(raw: Bytes, at: u64) -> u64 {
+    let n: u16 = list.word_le(raw, at)
+    int.widen(n)
+}
+
+fn object32(raw: Bytes, at: u64) -> u64 {
+    let n: u32 = list.word_le(raw, at)
+    int.widen(n)
+}
+
+fn object_range(raw: Bytes, start: u64, size: u64) -> Option[Span] {
+    if start > list.len(raw) || size > list.len(raw)-start { return None }
+    Some(Span(start: start, end: start+size))
+}
+
+fn object_string(raw: Bytes, table: Span, offset: u64) -> Option[Span] {
+    if offset >= table.end-table.start { return None }
+    let start = table.start+offset
+    let mut end = start
+    while end < table.end && raw[end] != 0 { end += 1 }
+    if end == table.end { return None }
+    Some(Span(start: start, end: end))
+}
+
+fn object_symbol(mut obj: NativeMember, name: Bytes, strong: bool, common: bool, mut d: Debit) -> Result[(), AdmissionError] {
+    charge(mut d, list.len(name))?
+    row(mut d, list.len(obj.symbols), 32)?
+    list.push(mut obj.symbols, NativeSymbol(name: clone(name), strong: strong, common: common))
+    Ok(())
+}
+
+fn object_import(mut obj: NativeMember, name: Bytes, kind: u8, mut d: Debit) -> Result[(), AdmissionError] {
+    charge(mut d, list.len(name))?
+    row(mut d, list.len(obj.imports), 32)?
+    list.push(mut obj.imports, NativeImport(name: clone(name), kind: kind))
+    Ok(())
+}
+
+fn object_abi(mut obj: NativeMember, raw: Bytes, valid: bool, mut d: Debit) -> Result[(), AdmissionError] {
+    if valid { charge(mut d, list.len(raw))? }
+    row(mut d, list.len(obj.abi), 24)?
+    if valid { list.push(mut obj.abi, Some(clone(raw))) } else { list.push(mut obj.abi, None) }
+    Ok(())
+}
+
+fn check_definitions(leaf: ForeignLeaf, index: ArIndex, members: List[NativeMember], context: String, macho: bool, mut d: Debit) -> Result[(), AdmissionError] {
+    let n = list.len(index.offsets)
+    charge(mut d, n)?
+    let mut matches = filled(n, 0)
+    for i in 0u64 .. list.len(members) {
+        for symbol in members[i].symbols {
+            let Some(slot) = map.get(index.names, symbol.name) else { continue }
+            let valid = matches[slot] == 0 && symbol.strong && index.offsets[slot] == Some(index.members[i].offset)
+            matches[slot] = if valid { 1u8 } else { 2u8 }
+        }
+    }
+    let mangle = if macho { "_" } else { "" }
+    for function in leaf.functions {
+        let (id, _) = view function
+        let symbol = "\(leaf.symbols)\(foreign_name(id.definition)?)"
+        let key = "\(mangle)\(symbol)"
+        if let Some(slot) = map.get(index.names, string.as_bytes(key)) {
+            if matches[slot] == 1 { continue }
+        }
+        return Error(Refused("\(context) does not define \(symbol), declared at \(id.definition)"))
+    }
+    d.decoded -= n
+    for obj in members {
+        if let Some(why) = view obj.feature {
+            return Error(Refused("\(context): member \(obj.name) has \(why), which is not an admitted object feature"))
+        }
+    }
+    let prefix = "\(mangle)\(leaf.symbols)"
+    for obj in members {
+        for symbol in obj.symbols {
+            if std.list.starts_with(symbol.name, string.as_bytes(prefix)) { continue }
+            let hint = if symbol.common { "; recompile tentative C definitions with -fno-common before localizing symbols" } else { "" }
+            let start = if macho && std.list.starts_with(symbol.name, b"_") { 1u64 } else { 0u64 }
+            let name = object_text(list.slice(symbol.name, start, list.len(symbol.name)))
+            return Error(Refused("\(context): member \(obj.name) defines \(name), which does not start with the prefix \(leaf.symbols)\(hint)"))
+        }
+    }
+    Ok(())
+}
+
+fn native_objects(raw: Bytes, leaf: ForeignLeaf, target: String, pin: Inline[u8, 32], mut d: Debit) -> Result[List[NativeMember], AdmissionError] {
+    let context = archive_context(pin, leaf.module, target)
+    let index = archive_index(raw, context, mut d)?
+    let n = list.len(index.members)
+    charge(mut d, 120*n)?
+    let mut out: List[NativeMember] = list.with_capacity(n)
+    for entry in index.members {
+        let name = object_text(list.slice(raw, entry.name.start, entry.name.end))
+        let data = list.slice(raw, entry.data.start, entry.data.end)
+        let Some(take obj) = elf_member(data, name, target, mut d)? else {
+            return Error(Refused("\(context): member \(name) is not a relocatable object for \(target)"))
+        }
+        list.push(mut out, take obj)
+    }
+    check_definitions(leaf, index, out, context, false, mut d)?
+    Ok(take out)
+}
