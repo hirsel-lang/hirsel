@@ -159,6 +159,13 @@ impl ChildSupervisor {
             }
             Some(None) => {}
         }
+        if self
+            .destinations
+            .get(&child.group)
+            .is_some_and(|bound| bound.owners.contains(&child.role))
+        {
+            return StartCheck::Pending;
+        }
         if self.dev_members.is_some()
             && let Err(why) = spawn::check_program_arguments(&launch.args)
         {
@@ -268,6 +275,10 @@ impl ChildSupervisor {
             }
         }
         if matches!(launch.mode, Mode::StoreControl(..)) {
+            if !self.bind_destination(launch, None) {
+                self.release_claim(&child);
+                return StartCheck::Refused(Refusal::Held);
+            }
             return StartCheck::Ready(ChildProgram::StoreControl);
         }
         let assembly_bytes: [u8; 32] = launch.assembly.as_slice().try_into().unwrap();
@@ -296,6 +307,10 @@ impl ChildSupervisor {
                 {
                     self.release_claim(&child);
                     return StartCheck::Refused(Refusal::Image(why));
+                }
+                if !self.bind_destination(launch, Some(&image)) {
+                    self.release_claim(&child);
+                    return StartCheck::Refused(Refusal::Held);
                 }
                 StartCheck::Ready(ChildProgram::Application(image, false))
             }
@@ -394,6 +409,7 @@ impl ChildSupervisor {
     }
 
     pub(in crate::launcher) fn release_claim(&mut self, child: &Child) {
+        self.unbind_destination(child);
         self.control
             .dispatch(0, control::Input::ReleaseClaim(child));
     }

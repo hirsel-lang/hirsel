@@ -2,6 +2,23 @@ use super::{Child, ChildSupervisor, HostCommand, HostReply, Image, Launch, Mode,
 use crate::launcher::pack_host::Stage;
 
 impl ChildSupervisor {
+    pub(in crate::launcher::supervision) fn front_release_matches(
+        &self,
+        child: &Child,
+        expected: &crate::launcher::session::Selection,
+    ) -> bool {
+        self.packs().filter(|pack| pack.holds(child)).all(|pack| {
+            !pack.replaced.contains(child)
+                && !pack
+                    .relays
+                    .iter()
+                    .any(|r| &r.child == child && matches!(r.command, HostCommand::Published))
+                && pack.launches.get(child).is_some_and(|launch| {
+                    launch.assembly == expected.assembly && launch.generation == expected.generation
+                })
+        })
+    }
+
     pub(in crate::launcher::supervision) fn awaiting_dev_stage(&self, child: &Child) -> bool {
         self.dev_members.is_some() && self.packs().any(|pack| pack.answering.contains(child))
     }

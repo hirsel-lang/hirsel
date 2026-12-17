@@ -64,6 +64,10 @@ impl Running {
         }
         if let Err(error) = Self::flush_orders(&mut self.orders, &mut self.pending) {
             self.orders.closed = true;
+            // A watch failure can follow a complete Start. Retain its claim until reap.
+            if self.pending.is_empty() && matches!(order, Order::Start(_)) {
+                return Ok(());
+            }
             return Err(error);
         }
         Ok(())
@@ -117,7 +121,7 @@ pub(in crate::launcher) struct PackHost {
     room: crate::launcher::session::PoolId,
     running: Option<Running>,
     slot: bool,
-    unreaped: bool,
+    pub(super) unreaped: bool,
     pub(super) starting: FxHashMap<Child, PreparedChild>,
     pub(super) serving: FxHashSet<Child>,
     front_owners: std::collections::BTreeSet<Owner>,
@@ -265,13 +269,22 @@ impl PackHost {
         self.running.as_ref().map(|running| running.process.pid())
     }
 
-    fn reap(&mut self) {
-        if let Some(running) = self.running.take() {
+    fn reap(
+        &mut self,
+        wait: impl FnOnce(libc::pid_t) -> io::Result<std::process::ExitStatus>,
+    ) -> bool {
+        let Some(running) = self.running.as_mut() else {
+            return true;
+        };
+        running.orders.closed = true;
+        if !self.unreaped {
             let _ = running.process.signal(libc::SIGKILL);
-            if wait_pid(running.process.pid()).is_err() {
-                self.unreaped = true;
-            }
         }
+        self.unreaped = wait(running.process.pid()).is_err();
+        if !self.unreaped {
+            self.running = None;
+        }
+        !self.unreaped
     }
 
     fn release(&mut self, slots: &mut PackSlots) {
@@ -530,10 +543,7 @@ impl PackHost {
 
 impl Drop for PackHost {
     fn drop(&mut self) {
-        if let Some(running) = self.running.take() {
-            let _ = running.process.signal(libc::SIGKILL);
-            let _ = wait_pid(running.process.pid());
-        }
+        self.reap(wait_pid);
     }
 }
 
@@ -634,13 +644,16 @@ impl ChildSupervisor {
             );
             return None;
         }
-        let packs = launch.recording.is_none()
-            && image.place().is_some()
-            && !launch
-                .args
-                .first()
-                .is_some_and(|w| w.starts_with("--hirsel-"));
-        if !packs || self.pack_config.is_none() || self.pack_slots.limit == 0 {
+        let actual = self.packed_pool(&launch, &image);
+        if !self
+            .destinations
+            .get(&launch.group)
+            .is_some_and(|bound| bound.pool == actual && bound.owners.contains(&launch.mode.role()))
+        {
+            self.fail_active_start(&launch.child(), Refusal::Held, notices);
+            return None;
+        }
+        if actual.is_none() {
             if matches!(room, crate::launcher::session::ServingRoom::Required(_)) {
                 self.fail_active_start(
                     &launch.child(),
@@ -650,6 +663,14 @@ impl ChildSupervisor {
                 return None;
             }
             return Some((launch, image, journal, assets));
+        }
+        if self
+            .named_packs
+            .get(&pool)
+            .is_some_and(|pack| pack.unreaped)
+        {
+            self.fail_active_start(&launch.child(), Refusal::Held, notices);
+            return None;
         }
         let held = self.named_packs.get(&pool).is_some_and(|pack| pack.slot);
         if !held && !self.pack_slots.try_take() {
@@ -714,23 +735,6 @@ impl ChildSupervisor {
         None
     }
 
-    pub(super) fn front_release_matches(
-        &self,
-        child: &Child,
-        expected: &crate::launcher::session::Selection,
-    ) -> bool {
-        self.packs().filter(|pack| pack.holds(child)).all(|pack| {
-            !pack.replaced.contains(child)
-                && !pack
-                    .relays
-                    .iter()
-                    .any(|r| &r.child == child && matches!(r.command, HostCommand::Published))
-                && pack.launches.get(child).is_some_and(|launch| {
-                    launch.assembly == expected.assembly && launch.generation == expected.generation
-                })
-        })
-    }
-
     pub(super) fn front_order(
         &mut self,
         owner: &Owner,
@@ -792,12 +796,14 @@ impl ChildSupervisor {
         notices: &mut Vec<ChildNotice>,
     ) -> io::Result<()> {
         for room in self.named_packs.keys().cloned().collect::<Vec<_>>() {
-            self.turn_room(&room, events, notices)?;
-            if self.named_packs.get(&room).is_some_and(|pack| {
-                pack.starting.is_empty() && pack.serving.is_empty() && pack.front_owners.is_empty()
+            self.turn_room(&room, events, notices, wait_pid)?;
+            if self.named_packs.get_mut(&room).is_some_and(|pack| {
+                pack.starting.is_empty()
+                    && pack.serving.is_empty()
+                    && pack.front_owners.is_empty()
+                    && pack.reap(wait_pid)
             }) && let Some(mut pack) = self.named_packs.remove(&room)
             {
-                pack.reap();
                 pack.release(&mut self.pack_slots);
             }
         }
@@ -809,6 +815,7 @@ impl ChildSupervisor {
         room: &crate::launcher::session::PoolId,
         events: &[ReadyEvent],
         notices: &mut Vec<ChildNotice>,
+        wait: impl FnOnce(libc::pid_t) -> io::Result<std::process::ExitStatus>,
     ) -> io::Result<()> {
         let Some(pack) = self.named_packs.get_mut(room) else {
             return Ok(());
@@ -832,9 +839,9 @@ impl ChildSupervisor {
             }
         }
         let lost = running.orders.closed || running.exit.fired(events);
-        if lost {
+        let reaped = lost && pack.reap(wait);
+        if reaped {
             pack.front_owners.clear();
-            pack.reap();
             pack.release(&mut self.pack_slots);
             super::tail::stop_pack_tails(&mut pack.tailing, None, notices);
             eprintln!("hirsel launcher: the pack host was lost");
@@ -947,7 +954,7 @@ impl ChildSupervisor {
                 }
             }
         }
-        if lost {
+        if reaped {
             let pack = self.named_packs.get_mut(room).expect("checked above");
             let starting: Vec<_> = pack.starting.drain().collect();
             let serving: Vec<_> = pack.serving.drain().collect();

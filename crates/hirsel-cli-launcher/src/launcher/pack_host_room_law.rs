@@ -428,3 +428,126 @@ orders.sendall(Path("notices").read_bytes())
         assert!(!json.to_string().contains("private"));
     }
 }
+
+#[test]
+fn ambiguous_loss_holds_the_worker_and_claim_until_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = crate::launcher::private_dir(dir.path().join("state")).unwrap();
+    let launcher = Launcher::new(&state, Leader, || {
+        Ok(Modules(images(dir.path(), &["", ""])))
+    })
+    .unwrap();
+    let mut rig = Rig { dir, launcher };
+    rig.bind();
+    let work = rig.work();
+    let host = work.join("waiting-host");
+    fs::write(
+        &host,
+        r#"#!/usr/bin/env python3
+import socket, struct
+from pathlib import Path
+orders = socket.socket(fileno=3)
+header, rights, _, _ = socket.recv_fds(orders, 4, 8)
+orders.recv(struct.unpack("<I", header)[0], socket.MSG_WAITALL)
+orders.sendall(Path("started").read_bytes())
+orders.recv(1)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o755)).unwrap();
+    rig.launcher.supervise_pack_host(
+        host,
+        crate::launcher::pack_host::WorkspaceSettings::DEFAULT,
+        3,
+        work.clone(),
+    );
+    let launch_in = |image, generation, predecessor, room: &str| {
+        let mut serving = serve(0, predecessor);
+        serving.room = ServingRoom::OwnerPool(room.into());
+        let Request::Start(mut order) = launch(image, Mode::Serving(generation, serving)) else {
+            unreachable!("launch builds a Start")
+        };
+        order.memory = Some(268_435_456);
+        Request::Start(order)
+    };
+    let start = |rig: &mut Rig<Modules>, generation, room| {
+        let child = serving(generation);
+        let mut started = Vec::new();
+        write_frame(
+            &mut started,
+            &crate::launcher::pack_host::Notice::Started(child.clone()),
+        )
+        .unwrap();
+        fs::write(work.join("started"), started).unwrap();
+        rig.launcher.handle(launch_in(0, generation, None, room));
+        assert_eq!(
+            rig.launcher.wait_start_reply(&child),
+            Event::Launched(child, Phase::Started)
+        );
+    };
+    start(&mut rig, 1, "one");
+    let pid = rig.launcher.pack_host_pid().unwrap();
+    rig.launcher
+        .supervisor
+        .lose_pack_without_wait(&PoolId::Static("one".into()));
+    for (image, room) in [(0, "one"), (0, "two"), (1, "one")] {
+        rig.launcher.handle(launch_in(image, 2, Some(1), room));
+        assert_eq!(
+            rig.launcher.take_events(),
+            [Event::Refused(serving(2), Refusal::Held)]
+        );
+        assert_eq!(rig.launcher.pack_host_pid(), Some(pid));
+        assert!(rig.launcher.is_child_live(&serving(1)));
+    }
+    rig.until(|events| ended(events, &serving(1)));
+    assert!(!rig.launcher.is_child_live(&serving(1)));
+    start(&mut rig, 2, "two");
+}
+
+pub(super) fn check_bounded_control(
+    supervisor: &mut crate::launcher::supervision::ChildSupervisor,
+    images: &mut Modules,
+    mut candidate: Launch,
+) {
+    use crate::launcher::supervision::StartCheck;
+    let control = |generation| {
+        Mode::StoreControl(
+            generation,
+            StoreControl {
+                activation: 1,
+                store: (1, 2),
+                binding: [7; 32],
+                allowance: 32 << 20,
+                n_place: 1 << 16,
+                witness: None,
+                claim: Vec::new(),
+                horizon: Vec::new(),
+                recipe: None,
+                opening_recipe: None,
+                opening_generation: [0; 32],
+            },
+        )
+    };
+
+    let mut helper = candidate.clone();
+    helper.mode = control(5);
+    helper.args.clear();
+    assert!(matches!(
+        supervisor.check_start(&helper, images),
+        StartCheck::Ready(_)
+    ));
+    assert!(matches!(
+        supervisor.check_start(&candidate, images),
+        StartCheck::Refused(Refusal::Held)
+    ));
+    supervisor.release_claim(&helper.child());
+    let Mode::Serving(_, serve) = &mut candidate.mode else {
+        unreachable!()
+    };
+    serve.candidate = None;
+    assert!(matches!(
+        supervisor.check_start(&candidate, images),
+        StartCheck::Ready(_)
+    ));
+    supervisor.release_claim(&candidate.child());
+}

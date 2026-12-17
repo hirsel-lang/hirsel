@@ -903,3 +903,82 @@ include!("packed_seat_law.rs");
 
 #[path = "pack_host/front_process_law.rs"]
 mod front_process;
+
+#[test]
+fn pending_serving_claim_binds_the_execution_destination_until_release() {
+    use super::supervision::StartCheck;
+    let dir = tempfile::tempdir().unwrap();
+    let state = super::private_dir(dir.path().join("state")).unwrap();
+    let mut launcher = Launcher::new(&state, Leader, || {
+        Ok(Modules(images(dir.path(), &["", ""])))
+    })
+    .unwrap();
+    launcher.supervise_pack_host(
+        "/bin/false".into(),
+        super::pack_host::WorkspaceSettings::DEFAULT,
+        3,
+        state,
+    );
+    let mut rig = Rig { dir, launcher };
+    rig.bind();
+    let launcher = &mut rig.launcher;
+    let (supervisor, images) = (&mut launcher.supervisor, &mut launcher.objects.images);
+    let order = |image, generation, predecessor, room: &str| {
+        let mut serving = serve(0, predecessor);
+        serving.room = ServingRoom::OwnerPool(room.into());
+        let Request::Start(mut order) = launch(image, Mode::Serving(generation, serving)) else {
+            unreachable!("launch builds a Start")
+        };
+        order.memory = Some(268_435_456);
+        order
+    };
+    let old = order(0, 1, None, "one");
+    assert!(matches!(
+        supervisor.check_start(&old, images),
+        StartCheck::Ready(_)
+    ));
+    let same = order(0, 2, Some(1), "one");
+    let mut changed = same.clone();
+    changed.memory = None;
+    for denied in [
+        order(0, 2, Some(1), "two"),
+        order(1, 2, Some(1), "one"),
+        changed,
+    ] {
+        assert!(
+            matches!(
+                supervisor.check_start(&denied, images),
+                StartCheck::Refused(Refusal::Held)
+            ),
+            "{denied:?}"
+        );
+    }
+    assert!(matches!(
+        supervisor.check_start(&same, images),
+        StartCheck::Ready(_)
+    ));
+    supervisor.release_claim(&old.child());
+    assert!(matches!(
+        supervisor.check_start(&order(1, 3, Some(2), "one"), images),
+        StartCheck::Refused(Refusal::Held)
+    ));
+    supervisor.release_claim(&same.child());
+    let dedicated = order(1, 3, None, "two");
+    assert!(matches!(
+        supervisor.check_start(&dedicated, images),
+        StartCheck::Ready(_)
+    ));
+    for image in [0, 1] {
+        assert!(matches!(
+            supervisor.check_start(&order(image, 4, Some(3), "two"), images),
+            StartCheck::Refused(Refusal::Held)
+        ));
+    }
+    supervisor.release_claim(&dedicated.child());
+    assert!(matches!(
+        supervisor.check_start(&order(0, 4, None, "two"), images),
+        StartCheck::Ready(_)
+    ));
+    supervisor.release_claim(&serving(4));
+    pack_host_room_law::check_bounded_control(supervisor, images, order(0, 6, Some(5), "two"));
+}

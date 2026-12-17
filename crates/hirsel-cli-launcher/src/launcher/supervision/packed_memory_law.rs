@@ -130,3 +130,19 @@ fn serving_process_worker_caps_follow_the_launcher_mode() {
     dev::prepare_environment(&mut dev_explicit);
     assert_eq!(untied_workers(&dev_explicit), Some(12));
 }
+
+impl super::ChildSupervisor {
+    pub(in crate::launcher) fn lose_pack_without_wait(
+        &mut self,
+        pool: &crate::launcher::session::PoolId,
+    ) {
+        let pack = self.named_packs.get_mut(pool).unwrap();
+        pack.running.as_mut().unwrap().orders.closed = true;
+        let mut notices = Vec::new();
+        self.turn_room(pool, &[], &mut notices, |_| {
+            Err(std::io::ErrorKind::Other.into())
+        })
+        .unwrap();
+        assert!(notices.is_empty());
+    }
+}
