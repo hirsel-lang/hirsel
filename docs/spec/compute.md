@@ -276,6 +276,44 @@ without positive goodput or arithmetic saturation yields `u64::MAX`.
 That value cannot establish a saving. Sum consecutive legs with saturation
 and take the maximum across concurrent legs on the critical path.
 
+### Choosing an exclusive credit
+
+Only after selecting the exact fair head does the desk compare workers.
+Each (class, principal) bucket indexes distinct workers and the funded
+slots of each worker. A worker with multiple slots has one entry in the draw.
+Take a sole worker directly. Otherwise draw two distinct workers using the
+desk session as the first PCG seed word and zero as the second. Map two
+successive words by high multiplication into ranges of size N and N−1.
+If both indices agree, use the omitted last index for the second worker.
+This takes two draws even with a highly skewed slot distribution.
+
+Rank the pair by predicted dispatcher completion time, transit bytes, number
+of changes and stable worker ID, in ascending order. The dispatcher reports
+a summary for its intended path and class, without arguments or credentials.
+A measured exchange includes the observed service and waiting time. Keep
+one estimate per connected dispatcher, worker and class. Discard it on path
+invalidation or disconnect. A worker stream or ownership change invalidates
+earlier evidence. The report carries its age at receipt. Add elapsed desk
+time with saturation, never subtract clocks on different hosts. Ignore
+out-of-order samples. Treat missing evidence, clock rollback and samples at
+least 30 seconds old as cold. Use the class's finite positive initial cost
+while cold. A saturated measurement ranks last.
+
+A worse sample raises the estimate immediately. For better evidence retain
+a fraction of the excess over the measured baseline, rounding the retained
+nanoseconds up. The one-second decay uses a factor of 904837418 billionths
+per 100 ms, interpolated linearly within an interval. Apply the same decay
+toward the last measured baseline between observations. Idle time alone
+cannot turn an unmeasured worker into a free one.
+
+Recompute the draw from live offers at pop, including after a withdrawal
+or stream reset. Recheck the selected slot, class, right, stream, run and
+ownership before sending. No index survives across a transport attempt.
+Only acceptance advances the draw state and fair tags, consumes demand
+and removes the granted credit from every eligible bucket. Refusal leaves
+all of them unchanged. Neither a timing report nor a sampled pair can
+create a right, deny an available credit or change a placement miss.
+
 ### Worker slot machine and retirement
 
 Worker transitions are serialized per worker and clock-free for safety; timers enter only as
