@@ -1,27 +1,47 @@
-// The Linux CRT passes argc and argv in edi and rsi. Keep the kernel's
-// argc/argv block in r12 for Args. The static headers contain absolute
-// addresses, so request their range without MAP_FIXED and refuse a different
-// placement. Only the last page stays writable after the copy from rbx.
-fn shell_start(size: u64) -> Bytes {
-    let mut code = hex([
-        "4983EC084883EE08488B064839C70F8572000000BF",
-    ])
-    list.put_word_le(mut code, int.narrow::[u64, u32](check.STATIC))
+// r12 retains the kernel argument block. The list ABI needs absolute headers
+// below STATE, but their payloads remain in the shell's read-only mapping at rbx.
+fn shell_start(grant_bytes: u64) -> Bytes {
+    let mut code = hex(["4983EC084883EE08488B064839C70F850000000041BD"])
+    let bad_args = list.len(code) - 6
+    list.put_word_le(mut code, int.narrow::[u64, u32](STATE))
+    list.append(mut code, hex(["488B034929C54883C308"]))
+    if grant_bytes == 0 {
+        // Map only the header pages and STATE. Grants have their own fixed base.
+        list.append(mut code, hex(["4C89EF4881E700F0FFFF"]))
+    } else {
+        list.push(mut code, 0xBF)
+        list.put_word_le(mut code, int.narrow::[u64, u32](check.STATIC))
+    }
     list.push(mut code, 0xBE)
-    list.put_word_le(mut code, int.narrow::[u64, u32](BASE - check.STATIC))
+    list.put_word_le(mut code, int.narrow::[u64, u32](BASE))
     list.append(mut code, hex([
-        "BA0300000041BA2200000041B8FFFFFFFF4531C9B8090000000F054839F80F8544000000B9",
+        "4829FEBA0300000041BA2200000041B8FFFFFFFF4531C9B8090000000F054839F80F8500000000",
     ]))
-    list.put_word_le(mut code, int.narrow::[u64, u32](size))
+    let bad_map = list.len(code) - 4
+    list.append(mut code, hex(["4989F8BF"]))
+    list.put_word_le(mut code, int.narrow::[u64, u32](STATE))
+    // Descend by capacity, length and pointer. Advance rbx by the aligned record.
+    let loop_at = list.len(code)
+    list.append(mut code, hex(["4C39EF0F8400000000"]))
+    let done = list.len(code) - 4
     list.append(mut code, hex([
-        "4885C90F84170000004883E908488B134883C3084889174883C708E9E0FFFFFFBF",
+        "8B034883C3048B134883C3044883EF084889174883EF084889074883EF0848891F",
+        "4801C34883C3074883E3F8E9",
     ]))
-    list.put_word_le(mut code, int.narrow::[u64, u32](check.STATIC))
-    list.push(mut code, 0xBE)
-    list.put_word_le(mut code, int.narrow::[u64, u32](STATE - check.STATIC))
-    list.append(mut code, hex([
-        "BA01000000B80A0000000F054885C00F840C000000BF67000000B8E70000000F05",
-    ]))
+    let after_loop = list.len(code) + 4
+    list.put_word_le(mut code, -int.narrow::[u64, i32](after_loop - loop_at))
+    list.set_word_le(mut code, done, int.narrow::[u64, u32](after_loop - done - 4))
+    list.append(mut code, hex(["4C89C7"]))
+    if grant_bytes != 0 {
+        list.push(mut code, 0xB9)
+        list.put_word_le(mut code, int.narrow::[u64, u32](grant_bytes))
+        list.append(mut code, hex(["488B134883C3084889174883C7084883E9080F85E8FFFFFF4C89C7"]))
+    }
+    list.append(mut code, hex(["4881EE00100000BA01000000B80A0000000F054885C00F840C000000"]))
+    let refused = list.len(code)
+    list.set_word_le(mut code, bad_args, int.narrow::[u64, u32](refused - bad_args - 4))
+    list.set_word_le(mut code, bad_map, int.narrow::[u64, u32](refused - bad_map - 4))
+    list.append(mut code, hex(["BF67000000B8E70000000F05"]))
     code
 }
 
@@ -82,16 +102,17 @@ pub fn entry_object_session(
     c: check.Checked,
     grants: List[Grant],
 ) -> Result[Bytes, String] {
-    let mut pool = clone(c.statics)
-    let args = grant_data(mut pool, grants)?
+    let room = check.STATIC_ROOM - check.static_size(list.len(c.statics), c.static_count)
+    let mut pool: Bytes = list.new()
+    let args = grant_data(mut pool, grants, room)?
     linked(mut s, m, c, Some(list.len(pool)), args)?
     match view s.link {
-        Some(link) => Ok(write_object(link.image, pool)),
+        Some(link) => Ok(write_object(link.image, c, pool)),
         None => fail("missing native image"),
     }
 }
 
-fn write_object(code: Bytes, pool: Bytes) -> Bytes {
+fn write_object(code: Bytes, c: check.Checked, pool: Bytes) -> Bytes {
     let mut names: Bytes = [0]
     let text = add_name(mut names, ".text.main")
     let data = add_name(mut names, ".rodata")
@@ -103,7 +124,7 @@ fn write_object(code: Bytes, pool: Bytes) -> Bytes {
     let prefix = hex(["488D1D000000004883EC0889FF4989F4"])
     let text_size = list.len(prefix) + list.len(code)
     let data_at = (64 + text_size + 7) / 8 * 8
-    let data_size = list.len(pool) + 8
+    let data_size = 8 + list.len(c.statics) + list.len(pool)
     let rela_at = data_at + data_size
     let sym_at = rela_at + 24
     let strings_at = sym_at + 72
@@ -122,8 +143,9 @@ fn write_object(code: Bytes, pool: Bytes) -> Bytes {
     list.append(mut b, prefix)
     list.append(mut b, code)
     while list.len(b) < data_at { list.push(mut b, 0) }
+    list.put_word_le(mut b, c.static_count * 24)
+    list.append(mut b, c.statics)
     list.append(mut b, pool)
-    list.put_word_le(mut b, 0u64)
     list.put_word_le(mut b, 3u64)
     list.put_word_le(mut b, 0x100000002u64)
     list.put_word_le(mut b, -4i64)
