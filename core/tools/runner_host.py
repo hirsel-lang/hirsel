@@ -228,8 +228,8 @@ def native_install_variants(work, engine, compiler, platform_inputs, launch_stor
 
 def unpinned(tape, copy):
     recorded = tape.read_bytes()
-    length = int.from_bytes(recorded[12:16], 'little')
-    head, payload = recorded[:16], bytearray(recorded[16:16 + length])
+    length = int.from_bytes(recorded[16:20], 'little')
+    head, payload = recorded[:20], bytearray(recorded[20:20 + length])
     tape_id = os.urandom(16)
     payload[3:19] = tape_id
     xxh3 = ctypes.CDLL(ctypes.util.find_library('xxhash')).XXH3_64bits
