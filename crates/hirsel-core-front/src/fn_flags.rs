@@ -12,7 +12,7 @@ pub(crate) const FN_CORE_PUT: u32 = 1 << 3;
 pub(crate) const FN_CORE_CODE_CALLABLE: u32 = 1 << 4;
 pub(crate) const FN_CORE_CODE_BIND: u32 = 1 << 5;
 pub(crate) const FN_CORE_CODE_DESCRIBE: u32 = 1 << 6;
-pub(crate) const FN_STD_STORAGE_TO: u32 = 1 << 7;
+pub(crate) const FN_STD_STORAGE_HOOK: u32 = 1 << 7;
 pub(crate) const FN_STD_FORMAT_WRITE: u32 = 1 << 8;
 pub(crate) const FN_CORE_LIST_WORD: u32 = 1 << 9;
 pub(crate) const FN_CORE_LIST_PUSH: u32 = 1 << 10;
@@ -138,7 +138,7 @@ impl Program<'_> {
                 }
                 if pkg.version == "1" {
                     match (module.as_str(), name) {
-                        ("codec", "storage_to") => flags |= FN_STD_STORAGE_TO,
+                        ("codec", "storage_hook") => flags |= FN_STD_STORAGE_HOOK,
                         ("codec", "key_of") => flags |= FN_STD_KEY_CODEC_OF,
                         ("format", "write") => flags |= FN_STD_FORMAT_WRITE,
                         _ => {}

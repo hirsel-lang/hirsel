@@ -59,7 +59,7 @@ impl<const RECORD_LOCAL: bool> Resolver<'_, '_, RECORD_LOCAL> {
                     | "storage_via"
                     | "storage_via_was"
                     | "storage_via_body"
-                    | "storage_to"
+                    | "storage_hook"
                     | "storage_field_end"
             ),
             _ => false,

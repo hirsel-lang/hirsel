@@ -41,6 +41,7 @@ fn codec_derivable_types_compute_abi_parity() {
         ("rec".into(), "Rec".into()),
         ("sum".into(), "Sum".into()),
         ("via".into(), "Via".into()),
+        ("nested_via".into(), "Envelope".into()),
         ("simd_rec".into(), "SimdRec".into()),
     ];
     let mut simd_pairs: Vec<(String, String)> = Vec::new();
@@ -60,7 +61,16 @@ pub type Sum: codec = One | Two(u64, bool)
 pub opaque type Via: codec via u64(to: via_to, from: via_from) { n: u64 }
 fn via_to(x: Via) -> View[u64] in x { view x.n }
 fn via_from(take n: u64) -> Result[Via, ()] { Ok(Via(n: n)) }
+pub type Envelope: codec { token: Via }
 pub type SimdRec: codec { tag: u8, lanes: Simd[f32, 4] }
+pub fn startup() -> FrozenBytes {
+    let c: std.codec.Codec[Envelope] = std.codec.of()
+    let k: std.codec.Key[(u8, bool)] = std.codec.key_of()
+    let mut out: Bytes = list.new()
+    result.unwrap(std.codec.schema(c, mut out))
+    result.unwrap(std.codec.key_schema(k, mut out))
+    bytebuf.freeze(take out)
+}
 fn append_entry[T](mut out: Bytes, c: std.codec.Codec[T]) {
     let mut schema: Bytes = list.new()
     result.unwrap(std.codec.schema(c, mut schema))
@@ -223,6 +233,47 @@ fn append_entry[T](mut out: Bytes, c: std.codec.Codec[T]) {
         std_results.insert(name.clone(), (schema_bytes, fp));
     }
     assert_eq!(at, raw.len());
+    assert_eq!(
+        std_results["nested_via"].1,
+        [
+            0x56, 0x88, 0x52, 0xf5, 0xab, 0x76, 0xdd, 0x88, 0x24, 0x44, 0x4d, 0xe1, 0x96, 0xc4,
+            0x62, 0x8c, 0xdd, 0xea, 0xd3, 0x42, 0x91, 0x2e, 0x2d, 0xc7, 0xdf, 0xb2, 0x19, 0xa2,
+            0xd1, 0x68, 0xda, 0x5b,
+        ]
+    );
+    let startup = DefPath::from_full("local/app@1/main/startup").unwrap();
+    let (wire, entry) = checked
+        .evaluate_code(
+            &startup,
+            hirsel_core_layout::BuildTarget::Native(hirsel_core_driver::host::HOST_TARGET),
+        )
+        .unwrap();
+    for function in &wire.functions {
+        let Some(body) = &function.body else { continue };
+        for inst in &body.insts {
+            use hirsel_core_ir::{CarrierKind, Inst};
+            assert!(
+                !matches!(
+                    inst,
+                    Inst::Carrier {
+                        kind: CarrierKind::DescriptorRevision { .. },
+                        ..
+                    }
+                ) && !matches!(inst, Inst::BuiltinUse { definition } if definition.is_core("code.revision")),
+                "wire schema reaches code.revision in {}",
+                wire.instances[function.instance.index()].definition,
+            );
+        }
+    }
+    let frozen = hirsel_core_eval::run_pure(
+        &hirsel_core_eval::PureModule::new(&wire),
+        entry,
+        &[],
+        hirsel_core_eval::PureInput::constant(Default::default()),
+    );
+    let mut expected = std_results["nested_via"].0.clone();
+    expected.extend_from_slice(b"\x04\0\0\0\0\x12\x02\0\0\0\x03\x01");
+    assert_eq!(frozen.held_bytes, Some(expected), "{:?}", frozen.outcome);
     assert_eq!(vendor.argument, std_results["sum"].0);
     assert_eq!(vendor.result, std_results["rec"].0);
 

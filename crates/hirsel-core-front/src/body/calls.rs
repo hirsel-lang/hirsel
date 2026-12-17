@@ -263,9 +263,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
             return (ty, value);
         }
-        if flags & crate::FN_STD_STORAGE_TO != 0 {
+        if flags & crate::FN_STD_STORAGE_HOOK != 0 {
             let owner = (!types.is_empty()).then(|| self.partial(g.params[0].ty, &scratch.found));
-            return self.storage_to_descriptor(g.result, args[0], args[1], n, owner);
+            return self.storage_hook_descriptor(g.result, args[0], args[1], n, owner);
         }
         if flags & crate::FN_CORE_TEMPLATE_SINK != 0
             && let Some(result) = self.template_sink(f, args, n)

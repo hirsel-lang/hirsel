@@ -27,10 +27,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         want: Option<TyId>,
         n: NodeId,
     ) -> (TyId, Option<ValueId>) {
-        self.describe_item(result, argument, want, n, false)
+        self.describe_item(result, argument, want, n, None)
     }
 
-    pub(super) fn storage_to_descriptor(
+    pub(super) fn storage_hook_descriptor(
         &mut self,
         result: TyId,
         witness: NodeId,
@@ -42,13 +42,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let TyKind::Adt(_, arguments) = self.t.kind(self.bare(owner)).clone() else {
             return self.gap_ty(witness, "codec storage revision has no owner type");
         };
-        let expected = subst(&mut self.t, result, &arguments);
-        let TyKind::Adt(d, _) = *self.t.kind(expected) else {
-            return self.gap_ty(n, "codec storage revision has no descriptor type");
+        let [owner] = arguments.as_slice() else {
+            return self.gap_ty(witness, "codec storage revision needs one owner");
         };
-        let parameter = self.t.mk(TyKind::Param(0));
-        let carrier = self.t.mk(TyKind::Adt(d, vec![parameter]));
-        self.describe_item(carrier, argument, Some(expected), n, true)
+        self.describe_item(result, argument, Some(result), n, Some(*owner))
     }
 
     fn describe_item(
@@ -57,7 +54,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         argument: NodeId,
         want: Option<TyId>,
         n: NodeId,
-        revision_only: bool,
+        revision_owner: Option<TyId>,
     ) -> (TyId, Option<ValueId>) {
         let Some(item) = self.named_callee(argument) else {
             if matches!(self.call_target(argument), Some(Target::Missing)) {
@@ -72,7 +69,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return (ERROR, None);
         };
         let fd = &self.p.fns[item];
-        let callable = if revision_only {
+        let callable = if revision_owner.is_some() {
             fd.callable
         } else if let Some(callable) = self.checked_function_item(item, argument) {
             callable
@@ -93,16 +90,32 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         let generic = fd.generics.iter().any(|g| !g.region);
         let mut fits = true;
-        if generic && let Some(expected) = expected {
+        if let Some(owner) = revision_owner {
+            // The via declaration fixes every type argument through the owner:
+            // the input of `to` or the success type of `from`.
+            let [param] = fd.params.as_slice() else {
+                return self.gap_ty(argument, "expected a unary codec conversion");
+            };
+            let pattern = if param.mode == Mode::Take {
+                let TyKind::Adt(_, args) = self.t.kind(fd.result) else {
+                    return self.gap_ty(argument, "expected a codec conversion result");
+                };
+                let &[success, _] = args.as_slice() else {
+                    return self.gap_ty(argument, "expected a codec conversion result");
+                };
+                success
+            } else {
+                param.ty
+            };
+            fits = self.unify(pattern, owner, &mut found);
+        } else if generic && let Some(expected) = expected {
             match (self.t.kind(callable).clone(), self.t.kind(expected).clone()) {
                 (TyKind::Fn(ps, r, waits, _), TyKind::Fn(es, er, ew, _)) => {
                     fits = ps.len() == es.len() && waits.fits(ew);
                     for ((mode, ty), (em, et)) in ps.into_iter().zip(es) {
                         fits &= self.unify(ty, et, &mut found) && mode == em;
                     }
-                    if !revision_only {
-                        fits &= self.unify(r, er, &mut found);
-                    }
+                    fits &= self.unify(r, er, &mut found);
                 }
                 (_, TyKind::Hole) => {}
                 _ => fits = false,
@@ -152,8 +165,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             self.refuse_callable_fit(argument, ty, expected.unwrap());
             return (ERROR, None);
         }
-        let carried = if revision_only {
-            expected.expect("the generated codec fixes the owner type")
+        let carried = if revision_owner.is_some() {
+            expected.expect("the generated codec fixes the revision descriptor")
         } else if let Some(expected) = expected
             && let TyKind::Fn(_, _, outer, Callable::Plain) = *self.t.kind(expected)
             && let TyKind::Fn(params, result, inner, kind) = self.t.kind(ty).clone()
@@ -180,7 +193,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let Some(recipe) = self.code_identity_recipe(item, raw, &args) else {
             return self.gap_ty(argument, "StaticFn identity source is not built");
         };
-        let function = if revision_only {
+        let function = if revision_owner.is_some() {
             let Some(stub) = self.revision_stub(raw, carried, n, depends_on_enclosing) else {
                 return (result, None);
             };

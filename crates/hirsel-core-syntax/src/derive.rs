@@ -702,7 +702,7 @@ impl<'a> Gen<'a> {
             };
             let _ = writeln!(
                 s,
-                "    if {c}storage_mode(s$) {{\n{open}        return {c}{call}(mut s$, {r}, c$, {c}storage_to(c$, {to}), code.describe({from}))\n    }}"
+                "    if {c}storage_mode(s$) {{\n{open}        return {c}{call}(mut s$, {r}, {c}storage_hook(c$, {to}), {c}storage_hook(c$, {from}))\n    }}"
             );
             let _ = writeln!(
                 s,

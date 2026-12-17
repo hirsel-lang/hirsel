@@ -103,7 +103,7 @@ impl NameIndex {
                                 | "storage_via"
                                 | "storage_via_was"
                                 | "storage_via_body"
-                                | "storage_to"
+                                | "storage_hook"
                                 | "storage_field_end"
                         ))
                     || (Some(d.site.module) == core_log && self.symbols.text(d.name) == "samples")
