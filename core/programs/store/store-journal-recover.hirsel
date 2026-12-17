@@ -7,8 +7,117 @@ type DirectoryJournalPrefix {
     frames: u64
 }
 
-// LOCK excludes new writers. Each segment fence drains writes left by the old
-// writer before we freeze that segment's boundary and collect its introductions.
+// LOCK excludes new writers. The successor probe already drained and synced
+// the previous writer's file. Keep its header and fence only if it has a body.
+fn scan_directory_segment(
+    d: Dir,
+    id: StoreId,
+    first: u64,
+    seq: u64,
+    c: Clock,
+    poll_ns: u64,
+    mut retained: Option[(HostFile, format.DiskHeader)],
+    scan: scoped fn(
+        mut format.JournalInput,
+        String,
+        format.DiskHeader,
+        Option[u64],
+        bool,
+    ) -> Result[(u64, u64), Error] waits,
+) -> Result[Option[(u64, u64, bool)], Error] waits {
+    let path = failure_result_from_rep(manifest.journal_path(seq, ""))?
+    let (
+        take opened,
+        checked,
+    ): (Option[format.JournalInput], Option[format.DiskHeader]) = if seq == first {
+        let mut file = match host.open(d, path, Read) {
+            Ok(take handle) => take handle,
+            Error(NotFound) => return Error(failure_from_rep(format.disk_fault(path, 0, Header))),
+            Error(e) => return Error(Io(e)),
+        }
+        failure_result_from_rep(manifest.journal_wait_shared(mut file, c, poll_ns))?
+        (Some(failure_result_from_rep(journal.journal_input_fit(take file, true))?), None)
+    } else if let Some((take file, header)) = replace(mut retained, None) {
+        (Some(failure_result_from_rep(journal.journal_input_fit(take file, false))?), Some(header))
+    } else {
+        (None, None)
+    }
+    let mut input = take opened
+    let following = failure_result_from_rep(journal.journal_following_probe(
+        d,
+        store_key_to_rep(id),
+        seq,
+        Some((c, poll_ns)),
+        mut retained,
+    ))?
+    let boundary = match following {
+        Some(h) => Some(h.prev_end),
+        None => failure_result_from_rep(journal.disk_end_locked(d, store_key_to_rep(id), seq))?,
+    }
+    let final_item = option.is_none(following)
+    let mut incomplete = false
+    let scanned = if let Some(mut current) = input {
+        let header = match checked {
+            Some(h) => Ok(h),
+            None => directory_segment_header(mut current, path, id, seq),
+        }
+        match take header {
+            Ok(h) => scan(mut current, path, h, boundary, final_item),
+            Error(Corrupt(take fault)) => {
+                // A torn first HEADER is absent only without END or any successor,
+                // including a successor whose own HEADER was incomplete.
+                if final_item
+                    && option.is_none(boundary)
+                    && seq == first
+                    && !failure_result_from_rep(journal.disk_exists(
+                        d,
+                        failure_result_from_rep(manifest.journal_path(seq + 1, ""))?,
+                    ))? {
+                    if let Error(
+                        Corrupt(_),
+                    ) = failure_result_from_rep(manifest.journal_header(
+                        d,
+                        store_key_to_rep(id),
+                        seq,
+                        None,
+                    )) {
+                        incomplete = true
+                    }
+                }
+                Error(Corrupt(take fault))
+            },
+            Error(take problem) => Error(take problem),
+        }
+    } else if option.is_some(boundary) && boundary != Some(72u64) {
+        Error(failure_from_rep(format.disk_fault(path, 72, Truncated)))
+    } else {
+        Ok((72u64, 0u64))
+    }
+    let closed = close_recovery_input(take input)
+    if incomplete {
+        closed?
+        return Ok(None)
+    }
+    let (end, bytes_read) = scanned?
+    closed?
+    Ok(Some((end, bytes_read, final_item)))
+}
+
+fn directory_segment_header(
+    mut input: format.JournalInput,
+    path: String,
+    id: StoreId,
+    seq: u64,
+) -> Result[format.DiskHeader, Error] waits {
+    failure_result_from_rep(manifest.disk_read_header(
+        path,
+        failure_result_from_rep(manifest.journal_prefix(mut input, path, 0, 72))?,
+        2,
+        Some(seq),
+        optional_store_key_to_rep(Some(id)),
+    ))
+}
+
 fn select_directory_prefix(
     d: Dir,
     id: StoreId,
@@ -25,74 +134,34 @@ fn select_directory_prefix(
         uncovered: 0,
         frames: 0,
     )
+    let mut retained: Option[(HostFile, format.DiskHeader)] = None
     loop forever {
-        let path = failure_result_from_rep(manifest.journal_path(seq, ""))?
-        let mut file = match host.open(d, path, Read) {
-            Ok(take handle) => take handle,
-            Error(NotFound) => return Error(failure_from_rep(format.disk_fault(path, 0, Header))),
-            Error(e) => return Error(Io(e))
-        }
-        failure_result_from_rep(manifest.journal_wait_shared(mut file, c, poll_ns))?
-        let mut source = failure_result_from_rep(journal.journal_input_fit(take file, true))?
-        let following = failure_result_from_rep(journal.journal_following(
+        let Some(
+            (end, segment_bytes, final_item),
+        ) = scan_directory_segment(
             d,
-            store_key_to_rep(id),
-            seq,
-            Some((c, poll_ns)),
-        ))?
-        let boundary = match following {
-            Some(h) => Some(h.prev_end),
-            None => failure_result_from_rep(journal.disk_end_locked(d, store_key_to_rep(id), seq))?
-        }
-        let final_item = option.is_none(following)
-        let scanned = select_directory_segment(
-            mut source,
-            path,
             id,
+            first,
             seq,
-            boundary,
-            final_item,
-            mut prefix,
-        )
-        let consumed_file = format.take_journal_file(take source)
-        let mut consumed = take consumed_file
-        failure_result_from_rep(manifest.disk_io(host.unlock(mut consumed)))?
-        failure_result_from_rep(manifest.disk_io(host.close(take consumed)))?
-        let (end, segment_bytes) = match take scanned {
-            Ok(segment) => segment,
-            Error(Corrupt(take fault)) => {
-                // A bad last HEADER without a good END is an incomplete
-                // segment creation. Valid headers with bad frames follow d.
-                // Only one segment is ever dropped: with a file after it, the
-                // segment was complete when that file was created (§3.4 step 5).
-                let no_end = match boundary {
-                    None => true,
-                    Some(_) => false
-                }
-                let next_path = failure_result_from_rep(manifest.journal_path(seq + 1, ""))?
-                if final_item
-                    && no_end
-                    && seq == first
-                    && !failure_result_from_rep(journal.disk_exists(d, next_path))? {
-                    if let Error(
-                        Corrupt(_),
-                    ) = failure_result_from_rep(manifest.journal_header(
-                        d,
-                        store_key_to_rep(id),
-                        seq,
-                        None,
-                    )) {
-                        return Ok(take prefix)
-                    }
-                }
-                return Error(Corrupt(take fault))
+            c,
+            poll_ns,
+            mut retained,
+            scoped fn(
+                mut input: format.JournalInput,
+                path: String,
+                header: format.DiskHeader,
+                boundary: Option[u64],
+                last: bool,
+            ) -> Result[(u64, u64), Error] waits {
+                select_directory_segment(mut input, path, header, boundary, last, mut prefix)
             },
-            Error(take e) => return Error(take e)
+        )? else {
+            return Ok(take prefix)
         }
         failure_result_from_rep(types.capacity(list.try_reserve(mut prefix.ends, 1)))?
         list.push(mut prefix.ends, end)
         prefix.uncovered = int.saturating_add(prefix.uncovered, segment_bytes)
-        if let None = following {
+        if final_item {
             return Ok(take prefix)
         }
         seq += 1
@@ -365,6 +434,10 @@ fn recover_directory_prefix(
     } else {
         for boundary in prefix.ends {
             seq += 1
+            if boundary == 72 {
+                end = boundary
+                continue
+            }
             let path = failure_result_from_rep(manifest.journal_path(seq, ""))?
             let file = failure_result_from_rep(manifest.disk_io(host.open(d, path, Read)))?
             let mut input = failure_result_from_rep(journal.journal_input(take file, false))?
@@ -1184,7 +1257,7 @@ fn recover_directory_segment_lazy(
     id: StoreId,
     mut input: format.JournalInput,
     path: String,
-    seq: u64,
+    header: format.DiskHeader,
     boundary: Option[u64],
     final_item: bool,
     verify_checksum: bool,
@@ -1192,13 +1265,6 @@ fn recover_directory_segment_lazy(
     mut introduced: List[Arc[format.DirectBlob]],
     mut restart_two_pass: bool,
 ) -> Result[(u64, u64), Error] waits {
-    let header = failure_result_from_rep(manifest.disk_read_header(
-        path,
-        failure_result_from_rep(manifest.journal_prefix(mut input, path, 0, 72))?,
-        2,
-        Some(seq),
-        optional_store_key_to_rep(Some(id)),
-    ))?
     let durable_end = match boundary {
         Some(b) => b,
         None => 72u64,
@@ -1211,6 +1277,13 @@ fn recover_directory_segment_lazy(
         file_size
     } else {
         durable_end
+    }
+    if stop == 72 {
+        return Ok((72u64, 0u64))
+    }
+    if verify_checksum && state.frames == 0 {
+        let scratch = failure_result_from_rep(types.capacity(format.new_check_scratch()))?
+        let _ = cell.replace(state.binding_slot, Some(take scratch))
     }
     let mut at = 72u64
     let mut accepted = 0u64
@@ -1522,14 +1595,13 @@ fn recover_directory_single_pass_lazy(
     take source: manifest.CheckpointReader,
     take initial: pager.JournalReplay,
 ) -> Result[Option[(journal.JournalRecovered, Option[u64])], Error] waits {
-    let scratch = failure_result_from_rep(types.capacity(format.new_check_scratch()))?
     let mut acc = LazyRecoverAcc(
         replay: take initial,
         frames: 0u64,
         source: take source,
         loaded_pages: map.new(),
         roots_slot: cell.new(None),
-        binding_slot: cell.new(Some(take scratch)),
+        binding_slot: cell.new(None),
         zstd_slot: cell.new(None),
         missed: cell.new(None),
     )
@@ -1541,135 +1613,48 @@ fn recover_directory_single_pass_lazy(
     let mut segments_replayed = 0u64
     let mut restart_two_pass = false
     let mut scan_fault: Option[Error] = None
-    // The previous lookahead already fenced, synced and validated a 72-byte
-    // successor in full. Its own successor or END must still confirm the bound.
-    let mut header_only = false
+    let mut retained: Option[(HostFile, format.DiskHeader)] = None
     loop forever {
-        let path = match failure_result_from_rep(manifest.journal_path(seq, "")) {
-            Ok(take p) => take p,
-            Error(take problem) => {
-                scan_fault = Some(take problem)
-                break
-            },
-        }
-        let mut input = if header_only {
-            None
-        } else {
-            let mut file = match host.open(d, path, Read) {
-                Ok(take handle) => take handle,
-                Error(NotFound) => {
-                    scan_fault = Some(failure_from_rep(format.disk_fault(path, 0, Header)))
-                    break
-                },
-                Error(e) => {
-                    scan_fault = Some(Io(e))
-                    break
-                },
-            }
-            if let Error(
-                take problem,
-            ) = failure_result_from_rep(manifest.journal_wait_shared(mut file, c, poll_ns)) {
-                let _ = host.close(take file)
-                scan_fault = Some(take problem)
-                break
-            }
-            match failure_result_from_rep(journal.journal_input_fit(take file, true)) {
-                Ok(take inp) => Some(take inp),
-                Error(take problem) => {
-                    scan_fault = Some(take problem)
-                    break
-                },
-            }
-        }
-        let following = match failure_result_from_rep(journal.journal_following_probe(
+        let scanned = scan_directory_segment(
             d,
-            store_key_to_rep(id),
+            id,
+            first,
             seq,
-            Some((c, poll_ns)),
-            mut header_only,
-        )) {
-            Ok(f) => f,
-            Error(take problem) => {
-                let _ = close_recovery_input(take input)
-                scan_fault = Some(take problem)
-                break
+            c,
+            poll_ns,
+            mut retained,
+            scoped fn(
+                mut input: format.JournalInput,
+                path: String,
+                header: format.DiskHeader,
+                boundary: Option[u64],
+                last: bool,
+            ) -> Result[(u64, u64), Error] waits {
+                recover_directory_segment_lazy(
+                    d,
+                    id,
+                    mut input,
+                    path,
+                    header,
+                    boundary,
+                    last,
+                    true,
+                    mut acc,
+                    mut introduced,
+                    mut restart_two_pass,
+                )
             },
-        }
-        let boundary = match following {
-            Some(h) => Some(h.prev_end),
-            None => match failure_result_from_rep(journal.disk_end_locked(
-                d,
-                store_key_to_rep(id),
-                seq,
-            )) {
-                Ok(b) => b,
-                Error(take problem) => {
-                    let _ = close_recovery_input(take input)
-                    scan_fault = Some(take problem)
-                    break
-                },
-            },
-        }
-        let final_item = option.is_none(following)
-        let scanned = if let Some(mut current) = input {
-            recover_directory_segment_lazy(
-                d,
-                id,
-                mut current,
-                path,
-                seq,
-                boundary,
-                final_item,
-                true,
-                mut acc,
-                mut introduced,
-                mut restart_two_pass,
-            )
-        } else if option.is_some(boundary) && boundary != Some(72u64) {
-            Error(failure_from_rep(format.disk_fault(path, 72, Truncated)))
-        } else {
-            Ok((72u64, 0u64))
-        }
-        let closed_input = close_recovery_input(take input)
+        )
         if restart_two_pass {
             break
         }
-        let (seg_end, seg_bytes) = match take scanned {
-            Ok(pair) => pair,
-            Error(Corrupt(take fault)) => {
-                let no_end = option.is_none(boundary)
-                let next_ok = match failure_result_from_rep(manifest.journal_path(seq + 1, "")) {
-                    Ok(
-                        next_path,
-                    ) => match failure_result_from_rep(journal.disk_exists(d, next_path)) {
-                        Ok(exists) => !exists,
-                        Error(_) => false,
-                    },
-                    Error(_) => false,
-                }
-                if final_item && no_end && seq == first && next_ok {
-                    if let Error(
-                        Corrupt(_),
-                    ) = failure_result_from_rep(manifest.journal_header(
-                        d,
-                        store_key_to_rep(id),
-                        seq,
-                        None,
-                    )) {
-                        break
-                    }
-                }
-                scan_fault = Some(Corrupt(take fault))
-                break
-            },
+        let (seg_end, seg_bytes, final_item) = match take scanned {
+            Ok(Some(pair)) => pair,
+            Ok(None) => break,
             Error(take problem) => {
                 scan_fault = Some(take problem)
                 break
             },
-        }
-        if let Error(take problem) = take closed_input {
-            scan_fault = Some(take problem)
-            break
         }
         last_seq = seq
         end = seg_end
@@ -1784,6 +1769,10 @@ fn recover_directory_prefix_lazy(
     } else {
         for boundary in prefix.ends {
             seq += 1
+            if boundary == 72 {
+                end = boundary
+                continue
+            }
             let path = match failure_result_from_rep(manifest.journal_path(seq, "")) {
                 Ok(take p) => take p,
                 Error(take problem) => {
@@ -1805,19 +1794,24 @@ fn recover_directory_prefix_lazy(
                     break
                 },
             }
-            let scanned = recover_directory_segment_lazy(
-                d,
-                id,
-                mut input,
-                path,
-                seq,
-                Some(boundary),
-                false,
-                false,
-                mut acc,
-                mut unused_introduced,
-                mut unused_restart,
-            )
+            let scanned = match directory_segment_header(mut input, path, id, seq) {
+                Ok(
+                    header,
+                ) => recover_directory_segment_lazy(
+                    d,
+                    id,
+                    mut input,
+                    path,
+                    header,
+                    Some(boundary),
+                    false,
+                    false,
+                    mut acc,
+                    mut unused_introduced,
+                    mut unused_restart,
+                ),
+                Error(take problem) => Error(take problem),
+            }
             let closed_input = failure_result_from_rep(manifest
                 .disk_io(host.close(format.take_journal_file(take input))))
             if let Error(take problem) = take scanned {
