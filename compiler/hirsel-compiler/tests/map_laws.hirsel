@@ -396,7 +396,7 @@ fn map_memory_charging_and_noalloc_paths_match_contract() -> Result[(), ()] {
         #|        let _ = map.try_reserve(mut m, 0)
         #|        match map.try_reserve(mut m, 16) {
         #|            Ok(_) => 0i64,
-        #|            Error(cap) => if cap.available == 0 && cap.requested > 0 { 1 } else { 2 },
+        #|            Error(cap) => if cap.available == 0 && cap.requested == 512 { 1 } else { 2 },
         #|        }
         #|    }
         #|    let ok = match r {
@@ -409,7 +409,7 @@ fn map_memory_charging_and_noalloc_paths_match_contract() -> Result[(), ()] {
         #|        map.insert(mut m, 1, 41)
         #|        let _ = map.try_reserve(mut m, 4)
         #|        let dup = clone(m)
-        #|        if let Some(v) = map.get(dup, 1) { v } else { 0 }
+        #|        if let Some(v) = map.get(dup, 1) { clone(v) } else { 0 }
         #|    }
         #|    match r2 {
         #|        Ok(v) => ok + v,
@@ -427,7 +427,7 @@ fn map_memory_charging_and_noalloc_paths_match_contract() -> Result[(), ()] {
         fail("try_reserve lowering failed")
     }
     assert(has_const(bs_try[0], native.LIMIT))
-    assert(calls_runtime(bs_try[0], "list_reserve"))
+    assert(calls_runtime(bs_try[0], "map_alloc"))
     let Ok(bs_res) = lower_and_encode_all(
         "fn f(mut m: Map[u64, u64], n: u64) { map.reserve(mut m, n) }\n",
     ) else {
@@ -441,6 +441,7 @@ fn map_memory_charging_and_noalloc_paths_match_contract() -> Result[(), ()] {
         fail("remove lowering failed")
     }
     assert(calls_runtime(bs_rem[0], "move_bytes"))
+    assert(!calls_runtime(bs_rem[0], "map_alloc"))
     assert(!calls_runtime(bs_rem[0], "list_new"))
     assert(!calls_runtime(bs_rem[0], "list_reserve"))
     let Ok(bs_clone) = lower_and_encode_all(
@@ -450,7 +451,7 @@ fn map_memory_charging_and_noalloc_paths_match_contract() -> Result[(), ()] {
     }
     let mut saw_clone_alloc = false
     for i in 1u64 .. list.len(bs_clone) {
-        if calls_runtime(bs_clone[i], "list_new") && calls_runtime(bs_clone[i], "list_reserve") {
+        if calls_runtime(bs_clone[i], "map_alloc") {
             saw_clone_alloc = true
         }
     }
@@ -494,5 +495,178 @@ fn consuming_iterations_transfer_each_owner_and_clean_the_unvisited_tail() -> Re
         "fn f() { for n in 0u64 .. 3 {} }\n",
         "`for take` needs an owned list or map",
     ))
+    Ok(())
+}
+
+fn rn_map_allocate(mut vm: RnVm, args: List[u64]) -> Option[List[u64]] {
+    let used = rn_load(vm, native.LIMIT)
+    let charge = args[1]
+    if charge > RN_NONE - used { return None }
+    let at = rn_alloc(mut vm, args[0])
+    let epoch = rn_load(vm, native.EPOCH)
+    map.insert(mut vm.charges, at, (charge, epoch))
+    rn_store(mut vm, native.LIMIT, used + charge)
+    Some([at])
+}
+
+fn rn_refund(mut vm: RnVm, address: u64) {
+    let Some((charge, epoch)) = map.remove(mut vm.charges, address) else { return }
+    let mut payer = native.LIMIT
+    let mut frame = rn_load(vm, native.BOUND)
+    while frame != 0 && rn_load(vm, frame + 16) > epoch {
+        payer = frame
+        frame = rn_load(vm, frame + 8)
+    }
+    let used = rn_load(vm, payer)
+    rn_store(mut vm, payer, used - charge)
+}
+
+@test
+fn map_charges_logical_entries_before_refunding_the_old_storage() -> Result[(), ()] {
+    let code =
+        #|type Row { id: u64, name: String, delta: i64 }
+        #|fn main() -> i64 {
+        #|    let mut m: Map[u64, Row] = map.new()
+        #|    let r = bound bytes 512 {
+        #|        for i in 0u64 .. 4 {
+        #|            map.insert(mut m, i, Row(id: i, name: "ok", delta: -1))
+        #|        }
+        #|        map.try_reserve(mut m, 1)
+        #|    }
+        #|    let Ok(Error(c)) = r else { return 1 }
+        #|    if c.requested != 512 || c.available != 256 || map.len(m) != 4 { return 2 }
+        #|    let Some(row) = map.get(m, 3) else { return 3 }
+        #|    if row.name != "ok" || row.id != 3 { return 4 }
+        #|    42
+        #|}
+        #|
+    assert(rn_gave(code, 42, ""))
+    assert(image_status(code, true) == Ok(true))
+    let small =
+        #|fn main() -> i64 {
+        #|    let r = bound bytes 96 {
+        #|        let mut m: Map[u8, u8] = map.new()
+        #|        map.reserve(mut m, 5)
+        #|        map.insert(mut m, 1, 2)
+        #|        if let Error(c) = map.try_reserve(mut m, 5) {
+        #|            if c.requested != 184 || c.available != 0 { return 1 }
+        #|        } else { return 2 }
+        #|        map.try_reserve(mut m, int.U64_MAX)
+        #|    }
+        #|    let Ok(Error(c)) = r else { return 3 }
+        #|    if c.requested == int.U64_MAX && c.available == 0 { 42 } else { 4 }
+        #|}
+        #|
+    assert(rn_gave(small, 42, ""))
+    Ok(())
+}
+
+@test
+fn map_growth_and_destruction_refund_the_original_payer_across_bounds() -> Result[(), ()] {
+    let code =
+        #|fn main() -> i64 {
+        #|    let r = bound bytes 384 {
+        #|        let mut m: Map[u64, u64] = map.new()
+        #|        map.reserve(mut m, 4)
+        #|        let nested = bound bytes 256 {
+        #|            map.reserve(mut m, 5)
+        #|            map.try_reserve(mut m, 9)
+        #|        }
+        #|        let Ok(Error(first)) = nested else { return 1 }
+        #|        if first.requested != 512 || first.available != 0 { return 2 }
+        #|        let second = bound bytes 128 {
+        #|            drop(take m)
+        #|            let mut other: Map[u64, u64] = map.new()
+        #|            map.try_reserve(mut other, 5)
+        #|        }
+        #|        let Ok(Error(last)) = second else { return 3 }
+        #|        if last.requested != 160 || last.available != 128 { return 4 }
+        #|        bound bytes 384 { 42i64 }
+        #|    }
+        #|    match r { Ok(Ok(v)) => v, _ => 5 }
+        #|}
+        #|
+    assert(rn_gave(code, 42, ""))
+    assert(image_status(code, true) == Ok(true))
+    Ok(())
+}
+
+@test
+fn consumed_map_entries_move_in_order_and_drop_the_remainder() -> Result[(), ()] {
+    let body =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut m: Map[u64, Note] = map.new()
+        #|    map.insert(mut m, 20, note(out, "a"))
+        #|    map.insert(mut m, 10, note(out, "b"))
+        #|    for take (k, v) in m {
+        #|        drop(take v)
+        #|        if k == 20 { mark(out, "!") }
+        #|        break
+        #|    }
+        #|    42
+        #|}
+        #|
+    let code = "\(rn_note())\(body)"
+    assert(rn_gave(code, 42, "a!b"))
+    assert(twins(swap(code, "42\n}", "map.len(m)\n}"), code, "`m` was moved"))
+    Ok(())
+}
+
+@test
+fn removed_slots_count_until_at_least_half_the_map_can_be_reclaimed() -> Result[(), ()] {
+    let code =
+        #|fn main() -> i64 {
+        #|    let r = bound bytes 160 {
+        #|        let mut m: Map[u64, u64] = map.new()
+        #|        map.reserve(mut m, 5)
+        #|        for i in 0u64 .. 5 { map.insert(mut m, i, i) }
+        #|        let _ = map.remove(mut m, 0)
+        #|        let _ = map.remove(mut m, 1)
+        #|        let Error(c) = map.try_reserve(mut m, 1) else { return 1 }
+        #|        if c.requested != 320 || c.available != 0 { return 2 }
+        #|        let _ = map.remove(mut m, 2)
+        #|        let Ok(_) = map.try_reserve(mut m, 3) else { return 3 }
+        #|        map.insert(mut m, 5, 5)
+        #|        map.insert(mut m, 6, 6)
+        #|        map.insert(mut m, 7, 7)
+        #|        let mut sum = 0u64
+        #|        for (k, v) in m { sum += k + v }
+        #|        sum
+        #|    }
+        #|    match r { Ok(v) if v == 50 => 42, _ => 4 }
+        #|}
+        #|
+    assert(rn_gave(code, 42, ""))
+    Ok(())
+}
+
+@test
+fn map_limits_unwind_on_loop_exits_and_early_returns() -> Result[(), ()] {
+    let code =
+        #|fn early() -> u64 {
+        #|    let _ = bound bytes 128 {
+        #|        let mut m: Map[u64, u64] = map.new()
+        #|        map.reserve(mut m, 4)
+        #|        return 42
+        #|    }
+        #|    0
+        #|}
+        #|fn main() -> i64 {
+        #|    let r = bound bytes 128 {
+        #|        for i in 0u64 .. 3 {
+        #|            let _ = bound bytes 128 {
+        #|                let mut m: Map[u64, u64] = map.new()
+        #|                map.reserve(mut m, 4)
+        #|                if i == 0 { continue }
+        #|                break
+        #|            }
+        #|            return 1
+        #|        }
+        #|        early()
+        #|    }
+        #|    match r { Ok(v) if v == 42 => 42, _ => 2 }
+        #|}
+        #|
+    assert(rn_gave(code, 42, ""))
     Ok(())
 }

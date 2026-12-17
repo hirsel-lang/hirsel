@@ -319,7 +319,9 @@ fn map_hash_body(
 }
 
 // The packed prefix holds (key, value, hash) in insertion order. The last
-// two words per capacity slot are buckets, zero or a one-based entry index.
+// words are buckets, zero or a one-based entry index. Only the index rounds
+// its capacity to a power of two. Keep the removed slot count even though
+// the rows are packed: it determines when core.map compacts or grows.
 type MapBlock {
     data: ir.ValueId,
     stride: ir.ValueId,
@@ -333,7 +335,8 @@ fn map_block(mut l: Lower, ptr: ir.ValueId, size: u64) -> MapBlock {
     let stride = constant(mut l, size)
     let span = wrap(mut l, ir.Mul, capacity, stride)
     let buckets = wrap(mut l, ir.Add, data, span)
-    let count = wrap(mut l, ir.Add, capacity, capacity)
+    let indexed = read_word(mut l, ptr, 3)
+    let count = wrap(mut l, ir.Add, indexed, indexed)
     let unit = constant(mut l, 1)
     let mask = wrap(mut l, ir.Sub, count, unit)
     MapBlock(data: data, stride: stride, buckets: buckets, mask: mask)
@@ -475,29 +478,13 @@ fn map_rebuild(
     Ok(())
 }
 
-fn map_materialize(mut l: Lower, p: Place) -> ir.ValueId {
-    let a = spot(mut l, p, 0)
-    let table = load(mut l, a)
-    let empty = constant(mut l, native.EMPTY_MAP)
-    let fresh = compare(mut l, ir.Eq, types.U64, table, empty)
-    let create = block(mut l, 0)
-    let ready = block(mut l, 0)
-    branch(mut l, fresh, create, ready)
-    l.cur = Some(create)
-    let header = one(runtime(mut l, "list_new", list.new(), 1, true))
-    let dst = spot(mut l, p, 0)
-    emit(mut l, ir.Store(address: dst, value: header))
-    jump(mut l, ready, list.new())
-    l.cur = Some(ready)
-    let src = spot(mut l, p, 0)
-    load(mut l, src)
-}
-
 fn map_append(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
-    ptr: ir.ValueId,
+    p: Place,
+    k: u32,
+    v: u32,
     n: ir.ValueId,
     hash: ir.ValueId,
     key: List[ir.ValueId],
@@ -507,32 +494,30 @@ fn map_append(
     let v_width = list.len(item)
     let field: u32 = int.narrow(k_width + v_width)
     let size = (k_width + v_width + 1) * 8
-    let old_cap = read_word(mut l, ptr, 2)
-    let _ = reserve_one(mut l, ptr, size + 16)
+    let extra = constant(mut l, 1)
+    let mark = list.len(l.scope)
+    hold_temp(m, c, mut l, key, k)
+    hold_temp(m, c, mut l, item, v)
+    let _ = map_reserve_op(m, c, mut l, p, k, v, extra, false)?
+    let success = replace(mut l.cur, None)
+    close_to(m, c, mut l, mark)
+    l.cur = success
+    let a = spot(mut l, p, 0)
+    let ptr = load(mut l, a)
     let table = map_block(mut l, ptr, size)
-    let full = compare(mut l, ir.Eq, types.U64, n, old_cap)
-    let rebuild = block(mut l, 0)
-    let append_row = block(mut l, 0)
-    branch(mut l, full, rebuild, append_row)
-    l.cur = Some(rebuild)
-    map_rebuild(m, c, mut l, table, n, field)?
-    jump(mut l, append_row, list.new())
-    l.cur = Some(append_row)
     let dest = map_row(mut l, table, n)
     store_words(mut l, dest, 0, key)
     store_words(mut l, dest, k_width, item)
     store_word(mut l, dest, field, hash)
     let unit = constant(mut l, 1)
     let ordinal = wrap(mut l, ir.Add, n, unit)
+    store_word(mut l, ptr, 1, ordinal)
     map_install(m, c, mut l, table, hash, ordinal)?
     Ok(dest)
 }
 
-// Power-of-two capacity target >= max(needed, 8). Caller ensures needed <= 1 << 63.
-fn map_pow2_cap(mut l: Lower, cap: ir.ValueId, needed: ir.ValueId) -> ir.ValueId {
-    let eight = constant(mut l, 8)
-    let small = compare(mut l, ir.Lt, types.U64, cap, eight)
-    let start = select(mut l, small, eight, cap)
+fn map_index_cap(mut l: Lower, needed: ir.ValueId) -> ir.ValueId {
+    let start = constant(mut l, 4)
     let head = block(mut l, 1)
     let grow = block(mut l, 0)
     let done = block(mut l, 0)
@@ -548,6 +533,70 @@ fn map_pow2_cap(mut l: Lower, cap: ir.ValueId, needed: ir.ValueId) -> ir.ValueId
     cur
 }
 
+fn map_entry_charge(m: source.syntax.Module, c: check.Checked, k: u32, v: u32) -> Option[u64] {
+    let key = types.logical_size(m, c.tys, c.field_ty, k)?
+    let item = types.logical_size(m, c.tys, c.field_ty, v)?
+    int.checked_add(int.checked_add(key, item)?, 16)
+}
+
+fn map_storage(
+    mut l: Lower,
+    target: ir.ValueId,
+    size: u64,
+    logical: u64,
+    refused: u32,
+) -> ir.ValueId {
+    let max = constant(mut l, 18446744073709551615)
+    let used = limit_word(mut l)
+    let room = wrap(mut l, ir.BitXor, used, max)
+    let bound = constant(mut l, 18446744073709551608u64 / logical)
+    let over = compare(mut l, ir.Gt, types.U64, target, bound)
+    let width = constant(mut l, logical)
+    let raw = wrap(mut l, ir.Mul, target, width)
+    let seven = constant(mut l, 7)
+    let rounded = wrap(mut l, ir.Add, raw, seven)
+    let mask = constant(mut l, 18446744073709551608)
+    let charge = wrap(mut l, ir.BitAnd, rounded, mask)
+    let requested = select(mut l, over, max, charge)
+    let no_room = compare(mut l, ir.Gt, types.U64, requested, room)
+    let max_slots = constant(mut l, 18446744073709551560u64 / (size + 32))
+    let too_large = compare(mut l, ir.Gt, types.U64, target, max_slots)
+    let unusable = wrap(mut l, ir.BitOr, too_large, over)
+    let denied = wrap(mut l, ir.BitOr, unusable, no_room)
+    let bad = block(mut l, 0)
+    let allocate = block(mut l, 0)
+    branch(mut l, denied, bad, allocate)
+    l.cur = Some(bad)
+    jump(mut l, refused, [requested, room])
+    l.cur = Some(allocate)
+    let indexed = map_index_cap(mut l, target)
+    let stride = constant(mut l, size)
+    let rows = wrap(mut l, ir.Mul, target, stride)
+    let index_size = constant(mut l, 16)
+    let buckets = wrap(mut l, ir.Mul, indexed, index_size)
+    let data = wrap(mut l, ir.Add, rows, buckets)
+    let header = constant(mut l, 40)
+    let physical = wrap(mut l, ir.Add, data, header)
+    let outer = l.fail
+    l.fail = Some(ir.BlockId(id: bad))
+    let ptr = one(runtime(mut l, "map_alloc", [physical, charge], 1, true))
+    l.fail = outer
+    let base = wrap(mut l, ir.Add, ptr, header)
+    store_word(mut l, ptr, 0, base)
+    store_word(mut l, ptr, 2, target)
+    store_word(mut l, ptr, 3, indexed)
+    ptr
+}
+
+fn map_refusal(mut l: Lower, refused: u32) {
+    let here = l.cur
+    l.cur = Some(refused)
+    let rp = params_of(l, refused)
+    let cleanup = Some(fail_block(mut l))
+    close(mut l, ir.Raise(cause: ir.Capacity(requested: rp[0], available: rp[1]), cleanup: cleanup))
+    l.cur = here
+}
+
 fn map_reserve_op(
     m: source.syntax.Module,
     c: check.Checked,
@@ -558,103 +607,77 @@ fn map_reserve_op(
     additional: ir.ValueId,
     try_op: bool,
 ) -> Result[List[ir.ValueId], String] {
-    let k_width = words(m, c, k)
-    let v_width = words(m, c, v)
-    let field: u32 = int.narrow(k_width + v_width)
-    let size = (k_width + v_width + 1) * 8
-    let elem_size = size + 16
-    let max_u64 = constant(mut l, 18446744073709551615)
-    let zero = constant(mut l, 0)
-    let ok = block(mut l, 0)
-    let check_need = block(mut l, 0)
-    let need_grow = block(mut l, 0)
-    let check_charge = block(mut l, 0)
-    let check_round = block(mut l, 0)
-    let check_total = block(mut l, 0)
-    let allocate = block(mut l, 0)
-    let overflow = block(mut l, 0)
-    let refused = block(mut l, 2)
-    let done = block(mut l, if try_op { 3 } else { 0 })
-    let is_zero = compare(mut l, ir.Eq, types.U64, additional, zero)
-    branch(mut l, is_zero, ok, check_need)
-    l.cur = Some(check_need)
+    let Some(logical) = map_entry_charge(m, c, k, v) else {
+        return Error("map entry charge outside the native subset")
+    }
+    let field: u32 = int.narrow(words(m, c, k) + words(m, c, v))
+    let size = ((int.widen(field) : u64) + 1) * 8
     let sp = spot(mut l, p, 0)
     let ptr = load(mut l, sp)
     let n = read_word(mut l, ptr, 1)
     let cap = read_word(mut l, ptr, 2)
-    let headroom = wrap(mut l, ir.Sub, max_u64, n)
-    let add_over = compare(mut l, ir.Gt, types.U64, additional, headroom)
-    let check_fit = block(mut l, 0)
-    branch(mut l, add_over, overflow, check_fit)
-    l.cur = Some(check_fit)
-    let needed = wrap(mut l, ir.Add, n, additional)
-    let has_room = compare(mut l, ir.Le, types.U64, needed, cap)
-    branch(mut l, has_room, ok, need_grow)
-    l.cur = Some(need_grow)
-    let half_max = constant(mut l, 9223372036854775808)
-    let pow_over = compare(mut l, ir.Gt, types.U64, needed, half_max)
-    branch(mut l, pow_over, overflow, check_charge)
-    l.cur = Some(check_charge)
-    let target = map_pow2_cap(mut l, cap, needed)
-    let max_slots = constant(mut l, 18446744073709551615u64 / elem_size)
-    let mul_over = compare(mut l, ir.Gt, types.U64, target, max_slots)
-    branch(mut l, mul_over, overflow, check_round)
-    l.cur = Some(check_round)
-    let elem = constant(mut l, elem_size)
-    let raw_bytes = wrap(mut l, ir.Mul, target, elem)
-    let max_raw = constant(mut l, 18446744073709551600)
-    let round_over = compare(mut l, ir.Gt, types.U64, raw_bytes, max_raw)
-    branch(mut l, round_over, overflow, check_total)
-    l.cur = Some(check_total)
-    let fifteen = constant(mut l, 15)
-    let padded = wrap(mut l, ir.Add, raw_bytes, fifteen)
-    let data_charge = wrap(mut l, ir.BitAnd, padded, max_raw)
-    let empty_sentinel = constant(mut l, native.EMPTY_MAP)
-    let is_sentinel = compare(mut l, ir.Eq, types.U64, ptr, empty_sentinel)
-    let hdr_bytes = constant(mut l, 32)
-    let hdr_charge = select(mut l, is_sentinel, hdr_bytes, zero)
-    let max_data = wrap(mut l, ir.Sub, max_u64, hdr_charge)
-    let total_over = compare(mut l, ir.Gt, types.U64, data_charge, max_data)
-    let check_limit = block(mut l, 0)
-    branch(mut l, total_over, overflow, check_limit)
-    l.cur = Some(check_limit)
-    let total_charge = wrap(mut l, ir.Add, data_charge, hdr_charge)
-    let used = limit_word(mut l)
-    let room = wrap(mut l, ir.BitXor, used, max_u64)
-    let fits = compare(mut l, ir.Le, types.U64, total_charge, room)
-    let no_room = block(mut l, 0)
-    branch(mut l, fits, allocate, no_room)
-    l.cur = Some(no_room)
-    jump(mut l, refused, [total_charge, room])
-    l.cur = Some(overflow)
-    let used_ov = limit_word(mut l)
-    let room_ov = wrap(mut l, ir.BitXor, used_ov, max_u64)
-    jump(mut l, refused, [max_u64, room_ov])
+    let removed = read_word(mut l, ptr, 4)
+    let free = wrap(mut l, ir.Sub, cap, n)
+    let spare = wrap(mut l, ir.Sub, free, removed)
+    let fits = compare(mut l, ir.Le, types.U64, additional, spare)
+    let ok = block(mut l, 0)
+    let full = block(mut l, 0)
+    let compact = block(mut l, 0)
+    let grow = block(mut l, 0)
+    let refused = block(mut l, 2)
+    branch(mut l, fits, ok, full)
+    l.cur = Some(full)
+    let left = wrap(mut l, ir.Sub, cap, removed)
+    let half = compare(mut l, ir.Ge, types.U64, removed, left)
+    let enough = compare(mut l, ir.Le, types.U64, additional, free)
+    let reclaim = wrap(mut l, ir.BitAnd, half, enough)
+    branch(mut l, reclaim, compact, grow)
+    l.cur = Some(compact)
+    let cleared = constant(mut l, 0)
+    store_word(mut l, ptr, 4, cleared)
+    jump(mut l, ok, [])
+    l.cur = Some(grow)
+    let sum = wrap(mut l, ir.Add, n, additional)
+    let overflow = compare(mut l, ir.Lt, types.U64, sum, n)
+    let max = constant(mut l, 18446744073709551615)
+    let needed = select(mut l, overflow, max, sum)
+    let doubled = wrap(mut l, ir.Add, cap, cap)
+    let four = constant(mut l, 4)
+    let small = compare(mut l, ir.Lt, types.U64, doubled, four)
+    let base = select(mut l, small, four, doubled)
+    let more = compare(mut l, ir.Gt, types.U64, needed, base)
+    let target = select(mut l, more, needed, base)
+    let next = map_storage(mut l, target, size, logical, refused)
+    let zero = constant(mut l, 0)
+    let existing = compare(mut l, ir.Ne, types.U64, cap, zero)
+    let relocate = block(mut l, 0)
+    let install = block(mut l, 0)
+    branch(mut l, existing, relocate, install)
+    l.cur = Some(relocate)
+    let table = map_block(mut l, next, size)
+    let old = read_word(mut l, ptr, 0)
+    let count = wrap(mut l, ir.Mul, n, table.stride)
+    let _ = runtime(mut l, "move_bytes", [table.data, old, count], 0, false)
+    store_word(mut l, next, 1, n)
+    map_rebuild(m, c, mut l, table, n, field)?
+    let _ = runtime(mut l, "free", [ptr], 0, false)
+    jump(mut l, install, [])
+    l.cur = Some(install)
+    let dst = spot(mut l, p, 0)
+    emit(mut l, ir.Store(address: dst, value: next))
+    jump(mut l, ok, [])
+    l.cur = Some(ok)
+    if !try_op {
+        map_refusal(mut l, refused)
+        return Ok([])
+    }
+    let done = block(mut l, 3)
+    let success = constant(mut l, 0)
+    jump(mut l, done, [success, success, success])
     l.cur = Some(refused)
     let rp = params_of(l, refused)
-    if try_op {
-        let err_tag = constant(mut l, 1)
-        jump(mut l, done, [err_tag, rp[0], rp[1]])
-    } else {
-        let cleanup = Some(fail_block(mut l))
-        close(mut l, ir.Raise(cause: ir.Capacity(requested: rp[0], available: rp[1]), cleanup: cleanup))
-    }
-    l.cur = Some(allocate)
-    let live_ptr = map_materialize(mut l, p)
-    let delta = wrap(mut l, ir.Sub, target, n)
-    let _ = reserve(mut l, live_ptr, elem_size, delta)
-    store_word(mut l, live_ptr, 1, n)
-    let table = map_block(mut l, live_ptr, size)
-    map_rebuild(m, c, mut l, table, n, field)?
-    jump(mut l, ok, list.new())
-    l.cur = Some(ok)
-    if try_op {
-        let mut out: List[ir.ValueId] = list.new()
-        zeros(mut l, 3, mut out)
-        jump(mut l, done, out)
-    } else {
-        jump(mut l, done, list.new())
-    }
+    let err = constant(mut l, 1)
+    jump(mut l, done, [err, rp[0], rp[1]])
     l.cur = Some(done)
     Ok(params_of(l, done))
 }
@@ -697,6 +720,9 @@ fn map_remove_op(
     let unit = constant(mut l, 1)
     let last = wrap(mut l, ir.Sub, n, unit)
     store_word(mut l, ptr, 1, last)
+    let removed = read_word(mut l, ptr, 4)
+    let count = wrap(mut l, ir.Add, removed, unit)
+    store_word(mut l, ptr, 4, count)
     let tail = wrap(mut l, ir.Sub, last, idx)
     let has_tail = compare(mut l, ir.Ne, types.U64, tail, zero)
     let shift = block(mut l, 0)
@@ -853,7 +879,7 @@ fn map_update_or_insert_op(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
-    ptr: ir.ValueId,
+    p: Place,
     k: u32,
     v: u32,
     key: List[ir.ValueId],
@@ -862,6 +888,8 @@ fn map_update_or_insert_op(
     callee: List[ir.ValueId],
     res_ty: u32,
 ) -> Result[List[ir.ValueId], String] {
+    let a = spot(mut l, p, 0)
+    let ptr = load(mut l, a)
     let k_width = words(m, c, k)
     let v_width = words(m, c, v)
     let field: u32 = int.narrow(k_width + v_width)
@@ -879,7 +907,7 @@ fn map_update_or_insert_op(
     let table = map_block(mut l, ptr, size)
     let _ = map_probe(m, c, mut l, table, hash, Some((k, field)), key, miss, found)?
     l.cur = Some(miss)
-    let dest = map_append(m, c, mut l, ptr, n, hash, key, item)?
+    let dest = map_append(m, c, mut l, p, k, v, n, hash, key, item)?
     jump(mut l, invoke, [dest])
     l.cur = Some(found)
     let row = params_of(l, found)[0]
@@ -908,7 +936,7 @@ fn map_expr(
         let table = sub(m, c, mut l, receiver)?
         let key = sub(m, c, mut l, m.args[first + 1].value)?
         if l.cur == None { return Ok(None) }
-        return Ok(Some(map_access(m, c, mut l, k, v, table[0], key, list.new(), false)?))
+        return Ok(Some(map_access(m, c, mut l, k, v, table[0], key, list.new(), None)?))
     }
     let Some(root) = place_root(m, c, receiver) else {
         return refuse(m, e, "a native map needs a stable place")
@@ -947,12 +975,12 @@ fn map_expr(
         let f = m.args[first + 3].value
         let callee = sub(m, c, mut l, f)?
         if l.cur == None { return Ok(None) }
-        let ptr = map_materialize(mut l, p)
-        return Ok(Some(map_update_or_insert_op(m, c, mut l, ptr, k, v, key, item, f, callee, type_at(c, e))?))
+        return Ok(Some(map_update_or_insert_op(m, c, mut l, p, k, v, key, item, f, callee, type_at(c, e))?))
     }
     if l.cur == None { return Ok(None) }
-    let ptr = map_materialize(mut l, p)
-    Ok(Some(map_access(m, c, mut l, k, v, ptr, key, item, true)?))
+    let a = spot(mut l, p, 0)
+    let ptr = load(mut l, a)
+    Ok(Some(map_access(m, c, mut l, k, v, ptr, key, item, Some(p))?))
 }
 
 fn map_access(
@@ -964,8 +992,9 @@ fn map_access(
     ptr: ir.ValueId,
     key: List[ir.ValueId],
     item: List[ir.ValueId],
-    insert: bool,
+    destination: Option[Place],
 ) -> Result[List[ir.ValueId], String] {
+    let insert = match destination { Some(_) => true, None => false }
     let k_width = words(m, c, k)
     let v_width = words(m, c, v)
     let field: u32 = int.narrow(k_width + v_width)
@@ -983,8 +1012,8 @@ fn map_access(
     let table = map_block(mut l, ptr, size)
     let _ = map_probe(m, c, mut l, table, hash, Some((k, field)), key, miss, found)?
     l.cur = Some(miss)
-    if insert {
-        let _ = map_append(m, c, mut l, ptr, n, hash, key, item)?
+    if let Some(p) = destination {
+        let _ = map_append(m, c, mut l, p, k, v, n, hash, key, item)?
         jump(mut l, done, list.new())
     } else {
         let mut none: List[ir.ValueId] = list.new()
@@ -1035,10 +1064,9 @@ fn clone_map(
     l.cur = Some(ret_empty)
     jump(mut l, done, [empty_sentinel])
     l.cur = Some(copy_body)
-    let dst = one(runtime(mut l, "list_new", list.new(), 1, true))
-    let target = map_pow2_cap(mut l, zero, n)
-    let _ = reserve(mut l, dst, size + 16, target)
-    store_word(mut l, dst, 1, zero)
+    let refused = block(mut l, 2)
+    let dst = map_storage(mut l, n, size, map_entry_charge(m, c, k, v)?, refused)
+    map_refusal(mut l, refused)
     let src_table = map_block(mut l, ptr, size)
     let dst_table = map_block(mut l, dst, size)
     let idx = slots_for(mut l, 1)
@@ -1119,7 +1147,7 @@ fn drop_map(
         jump(mut l, head, [next])
         l.cur = Some(free)
     }
-    let _ = runtime(mut l, "free_list", [ptr], 0, false)
+    let _ = runtime(mut l, "free", [ptr], 0, false)
     jump(mut l, done, list.new())
     l.cur = Some(done)
 }
