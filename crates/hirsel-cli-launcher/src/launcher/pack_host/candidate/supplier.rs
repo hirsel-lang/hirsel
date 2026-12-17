@@ -1,11 +1,16 @@
+mod bind;
 mod hub;
 use super::super::{HeadCheckout, PackedImage};
 use super::*;
-use hirsel_core_driver::native::recipe_build::dev_config::{Startup, Supply};
+use bind::Bind;
+use hirsel_core_driver::native::recipe_build::dev_config::{
+    DevProvider, Startup, Supply, SupplyInput,
+};
 use hirsel_rt_host::runner_bindings::{candidate::Supplier, no_entry};
 use hirsel_rt_kernel::Context;
-use hub::{Grants, Input};
+use hub::Grants;
 use std::ffi::c_void;
+use std::io::Read;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,7 +40,35 @@ struct Prepared {
     supply: Supply,
     arm: u64,
     n_place: u64,
-    input: Arc<OnceLock<Option<u64>>>,
+    input: Arc<OnceLock<Funded>>,
+}
+
+pub(super) enum Input {
+    Unit,
+    Random,
+    Bind(Bind),
+}
+
+enum Funded {
+    Words(Option<u64>),
+    Bind(Bind),
+}
+
+impl Input {
+    fn acquire(self) -> std::io::Result<Funded> {
+        match self {
+            Self::Unit => Ok(Funded::Words(None)),
+            Self::Random => {
+                let mut bytes = [0; 8];
+                std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+                let seed = u64::from_le_bytes(bytes);
+                #[cfg(test)]
+                RANDOM_DRAWS.with_borrow_mut(|draws| draws.push(seed));
+                Ok(Funded::Words(Some(seed)))
+            }
+            Self::Bind(bind) => Ok(Funded::Bind(bind)),
+        }
+    }
 }
 
 // SAFETY: only candidate_owner can admit the constructor for take. Its Scope pins
@@ -62,15 +95,26 @@ unsafe impl Supplier for Issuer {
         else {
             return unsafe { no_entry(ctx) };
         };
-        let Some(seed) = input.get() else {
-            return unsafe { no_entry(ctx) };
+        let grants;
+        let inputs = match input.get() {
+            Some(Funded::Words(seed)) => seed.as_slice(),
+            Some(Funded::Bind(bind)) => {
+                // SAFETY: single take runs on the resident task with its pinned Config.
+                let Some(words) = (unsafe { (*ctx).run.as_ref().and_then(|run| bind.words(run)) })
+                else {
+                    return unsafe { no_entry(ctx) };
+                };
+                grants = words;
+                &grants[..]
+            }
+            None => return unsafe { no_entry(ctx) },
         };
         let Some(mut words) = supply.initialize(
             handle,
             *arm,
             *n_place,
             hirsel_core_ids::ComptimeEnvelope::default().steps,
-            *seed,
+            inputs,
         ) else {
             return unsafe { no_entry(ctx) };
         };
@@ -161,7 +205,16 @@ pub(in super::super) fn startup(
 pub(in super::super) struct Policy {
     arguments: Vec<String>,
     generation: [u8; 32],
-    hub: Option<Grants>,
+    profile: Profile,
+}
+
+#[derive(Clone)]
+enum Profile {
+    Hub(Option<Grants>),
+    Bind {
+        generation: u64,
+        binding: hirsel_mod::DevBinding,
+    },
 }
 
 impl Policy {
@@ -172,14 +225,31 @@ impl Policy {
         n_place: u64,
     ) -> Option<(u64, Input)> {
         let (arm, selected) = startup.plan.select(&self.arguments).ok()?;
-        let input = Grants::provider(self.hub.as_ref(), selected, plan)?;
-        startup.supply.initialize(
-            1,
-            arm,
-            n_place,
-            hirsel_core_ids::ComptimeEnvelope::default().steps,
-            (input == Input::Random).then_some(0),
-        )?;
+        if n_place == 0 {
+            return None;
+        }
+        let kinds = startup.supply.input_kinds();
+        let input = match &self.profile {
+            Profile::Bind {
+                generation,
+                binding,
+            } => {
+                let DevProvider::Bind(closed) = startup.plan.dev_provider()? else {
+                    return None;
+                };
+                if startup.binding != *binding {
+                    return None;
+                }
+                Input::Bind(Bind::check(*generation, plan, closed, kinds)?)
+            }
+            Profile::Hub(grants) => {
+                match (Grants::provider(grants.as_ref(), selected, plan)?, kinds) {
+                    (Input::Unit, []) => Input::Unit,
+                    (Input::Random, [SupplyInput::Word]) => Input::Random,
+                    _ => return None,
+                }
+            }
+        };
         Some((arm, input))
     }
 }
@@ -190,7 +260,7 @@ pub(in super::super) fn policy(
     plan: &LaunchPlan,
     n_place: u64,
 ) -> Result<Option<Policy>, Error> {
-    let crate::launcher::session::Mode::Serving(_, serve) = &launch.mode else {
+    let crate::launcher::session::Mode::Serving(generation, serve) = &launch.mode else {
         return Err("development control requires a serving launch".into());
     };
     let arguments = super::super::program_arguments(launch, serve.activation)
@@ -201,10 +271,19 @@ pub(in super::super) fn policy(
     let policy = Policy {
         arguments,
         generation: launch.generation,
-        hub: Grants::read(&launch.child(), serve),
+        profile: if matches!(startup.plan.dev_provider(), Some(DevProvider::Bind(_))) {
+            Profile::Bind {
+                generation: *generation,
+                binding: startup.binding,
+            }
+        } else {
+            Profile::Hub(Grants::read(&launch.child(), serve))
+        },
     };
     if policy.check(startup, plan, n_place).is_some() {
         Ok(Some(policy))
+    } else if matches!(policy.profile, Profile::Bind { .. }) {
+        Err("no authorized development Bind and HTTP fallback provider".into())
     } else if selected.hub.is_some() && selected.all_non_hub_siblings_absent() {
         Err("no authorized development Hub list and typed call provider".into())
     } else {
@@ -285,9 +364,9 @@ impl Source for Local {
             .policy
             .check(&startup, plan, n_place)
             .ok_or_else(denied)?;
-        let (_, selected) = startup
+        let selected = startup
             .plan
-            .select(&self.policy.arguments)
+            .resolve(&self.policy.arguments)
             .map_err(|_| denied())?;
         let (dev, address) = image.dev_constructor().ok_or_else(denied)?;
         if dev != startup.binding || address == 0 {
@@ -316,19 +395,20 @@ impl Source for Local {
         }
         // Fund only this admitted image. No entropy reads on Describe, during
         // policy checks, under the cut lock or on the guest stack.
-        let seed = provider
+        let bind = matches!(provider, Input::Bind(_));
+        let funded = provider
             .acquire()
             .map_err(|why| Unstaged::Failed(format!("development provider: {why}")))?;
-        input.set(seed).map_err(|_| denied())?;
+        input.set(funded).map_err(|_| denied())?;
         *self.authorized.lock().unwrap() = Some(request.clone());
         Ok(Admission {
             request: request.clone(),
             owner,
-            wire: selected.wire.is_none(),
-            http: selected.http.is_none(),
+            wire: bind == selected.wire.is_some(),
+            http: bind == selected.http.is_some(),
             trigger: selected.triggers.is_none(),
             attempt: selected.attempt.is_none(),
-            bind: selected.bind.is_none(),
+            bind: bind == selected.bind.is_some(),
             claim: selected.claim.is_none(),
             member: selected.members.is_none(),
         })
@@ -348,6 +428,9 @@ pub(super) fn unit_policy() -> Policy {
     Policy {
         arguments: vec![],
         generation: [0; 32],
-        hub: None,
+        profile: Profile::Hub(None),
     }
 }
+
+#[cfg(test)]
+mod laws;

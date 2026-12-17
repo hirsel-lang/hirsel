@@ -15,7 +15,7 @@ mod plan;
 pub use plan::*;
 #[path = "dev_config/supply.rs"]
 mod supply;
-pub use supply::Supply;
+pub use supply::{Supply, SupplyInput};
 #[cfg(test)]
 #[path = "dev_config/tests.rs"]
 mod tests;

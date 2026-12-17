@@ -7,6 +7,7 @@ type DevCandidateIssuer[G: send] {
     state_paused: Arc[DevIssuerState],
     state_revoked: Arc[DevIssuerState],
     running: Option[PlaceGrants[G]],
+    binding: Option[(Sender[DevBindWork], Task[()])],
 }
 
 type DevCandidateRefusal =
@@ -18,17 +19,30 @@ type DevCandidateRefusal =
 
 fn dev_candidate_bytes[G: send, H: shareable + inert + send, S: send](
     grants: Option[Grants[G, H, S]],
+    wire: Option[Wire[G]],
 ) -> Result[u64, Capacity] {
-    dev_incremental_charge(grants, place_grant_bytes(grants)?)
+    dev_incremental_charge(grants, place_grant_bytes(grants)?, wire)
 }
 
 fn dev_incremental_charge[G: send, H: shareable + inert + send, S: send](
     grants: Option[Grants[G, H, S]],
     worker: u64,
+    wire: Option[Wire[G]],
 ) -> Result[u64, Capacity] {
     let ack = option.unwrap(charge.channel(bytes[()], 1u64))
     let mode = option.unwrap(charge.counted(bytes[DevIssuerState]))
     let cells = 2u64 * option.unwrap(charge.latest()) + ack + 4u64 * mode
+    if let Some(Grants(bind: Some(m), ..)) = view grants {
+        let Some(w) = view wire else {
+            return Error(Capacity(requested: 1, available: 0))
+        }
+        let allowance = dev_bind_allowance(m.mint_bytes, w.bind_bytes)?
+        let Some(task_bytes) = charge.task(bytes[()], allowance) else {
+            return Error(Capacity(requested: allowance, available: 0))
+        }
+        let queue = option.unwrap(charge.channel(bytes[DevBindWork], 1))
+        return add_place_bytes(task_bytes, cells + queue)
+    }
     let Some(Grants(call: Some(_), ..)) = view grants else {
         return Ok(cells)
     }
@@ -76,9 +90,19 @@ fn arm_dev_issuer[G: send, H: shareable + inert + send, S: send](
     tasks: Tasks,
     take handles: H,
     take grants: Option[Grants[G, H, S]],
+    take wire: Option[Wire[G]],
     bytes_max: u64,
 ) -> Result[DevCandidateIssuer[G], DevCandidateRefusal] waits {
-    let needed = dev_candidate_bytes(grants) ?=> CandidateCapacity
+    match (view grants, view wire) {
+        (None, None)
+            | (Some(Grants(call: Some(_), attempt: None, bind: None, claim: None)), None) => (),
+        (
+            Some(Grants(call: None, attempt: None, bind: Some(_), claim: None)),
+            Some(Wire(bind: DeadlineOnly(_), ..)),
+        ) => (),
+        _ => return Error(CandidateUnproved),
+    }
+    let needed = dev_candidate_bytes(grants, wire) ?=> CandidateCapacity
     if needed > bytes_max {
         return Error(CandidateCapacity(Capacity(requested: needed, available: bytes_max)))
     }
@@ -91,7 +115,27 @@ fn arm_dev_issuer[G: send, H: shareable + inert + send, S: send](
         let state_paused = arc.new(IssuerPaused)
         let state_revoked = arc.new(IssuerRevoked)
         let state = latest.new(take armed)
+        let mut binding: Option[(Sender[DevBindWork], Task[()])] = None
         let running: Option[PlaceGrants[G]] = match take grants {
+            Some(Grants(bind: Some(take mint), ..)) => {
+                let w = option.unwrap(take wire)
+                let allowance = dev_bind_allowance(mint.mint_bytes, w.bind_bytes)
+                    ?=> CandidateCapacity
+                let (to, inbox): (Sender[DevBindWork], Receiver[DevBindWork]) = channel.new(1)
+                let worker = DevBindWorker(
+                    tasks,
+                    handles: take handles,
+                    mint: take mint,
+                    wire: take w,
+                    inbox: take inbox,
+                    state: latest.handle(state),
+                    started: take started,
+                )
+                let child = task.try_spawn(tasks, bytes allowance, take worker, serve_dev_bind)
+                    ?=> |(cap, _)| CandidateCapacity(cap)
+                binding = Some((take to, take child))
+                None
+            },
             Some(Grants(call: Some(CallMint(mint: take m, entries: take entries)), ..)) => {
                 let (
                     to,
@@ -130,11 +174,13 @@ fn arm_dev_issuer[G: send, H: shareable + inert + send, S: send](
             state_paused: take state_paused,
             state_revoked: take state_revoked,
             running: take running,
+            binding: take binding,
         )
     }
     let issuer = (take reserved) ?=> CandidateCapacity
 
-    if option.is_some(issuer.running) && result.is_err(channel.receive(ready)) {
+    if (option.is_some(issuer.running) || option.is_some(issuer.binding))
+        && result.is_err(channel.receive(ready)) {
         join_dev_candidate(take issuer)
         return Error(CandidateUnproved)
     }
@@ -158,6 +204,7 @@ type DevBootstrap[G: send, H: shareable + inert + send]: send {
     mint_bytes: u64,
     mint_steps: u64,
     mint: Option[DevMint[G, H]],
+    binding: Option[DevBindStartup[G, H]],
     bytes_max: u64,
 }
 
@@ -238,7 +285,7 @@ fn checked_dev_bootstrap[
     let made = Shaped(arc.share(reg.t), fold_rooms(reg))
     let needed = checked_grant_bytes(made, parts.grants, parts.triggers, parts.wire)
         ?=> |_| CandidateList
-    let charge = dev_incremental_charge(parts.grants, needed) ?=> CandidateCapacity
+    let charge = dev_incremental_charge(parts.grants, needed, parts.wire) ?=> CandidateCapacity
     if charge > bytes_max {
         return Error(CandidateCapacity(Capacity(requested: charge, available: bytes_max)))
     }
@@ -253,6 +300,7 @@ fn checked_dev_bootstrap[
             mint_bytes: 0,
             mint_steps: 0,
             mint: None,
+            binding: None,
             bytes_max,
         ))
     }
@@ -263,6 +311,7 @@ fn checked_dev_bootstrap[
         mint_bytes: m.mint_bytes,
         mint_steps: m.mint_steps,
         mint: Some(capture(take m)),
+        binding: None,
         bytes_max,
     ))
 }
@@ -355,6 +404,9 @@ fn pause_dev_until[G: send](
     if host.mono_ns(clock) >= deadline {
         return false
     }
+    if let Some((binding, _)) = view issuer.binding {
+        return settle_dev_bind(binding, clock, deadline, desired)
+    }
     let Some(PlaceGrants(calls: Some(CallGrant(to, ..)), ..)) = view issuer.running else {
         return true
     }
@@ -416,13 +468,17 @@ fn revoke_dev_candidate[G: send](issuer: DevCandidateIssuer[G]) {
 
 fn join_dev_candidate[G: send](take issuer: DevCandidateIssuer[G]) waits {
     revoke_dev_candidate(issuer)
-    let DevCandidateIssuer(running: take running, ..) = take issuer
+    let DevCandidateIssuer(running: take running, binding: take binding, ..) = take issuer
+    if let Some((_, take child)) = take binding {
+        let _ = task.cancel_join(take child)
+    }
     stop_grants(take running)
 }
 
 type DevAccess[G: send]: send {
     handle: u64,
     calls: Option[CallGrant[G]],
+    bind: Option[Sender[DevBindWork]],
     valid: Latest[DevIssuerState],
 }
 
@@ -431,14 +487,19 @@ fn dev_access[G: send](issuer: DevCandidateIssuer[G], handle: u64) -> DevAccess[
         Some(running) => grant_calls_of(running),
         None => None,
     }
-    DevAccess(handle, calls: take calls, valid: latest.handle(issuer.valid))
+    let bind = match issuer.binding {
+        Some((to, _)) => Some(channel.sender(to)),
+        None => None,
+    }
+    DevAccess(handle, calls: take calls, bind: take bind, valid: latest.handle(issuer.valid))
 }
 
 fn set_dev_access[G: send, H: shareable + inert + send](
     mut reg: Registry[G, H],
     take access: DevAccess[G],
 ) {
-    let DevAccess(handle, calls: take calls, valid: take valid) = take access
+    let DevAccess(handle, calls: take calls, bind: take bind, valid: take valid) = take access
+    reg.dev_bind = take bind
     reg.hub_mint = take calls
     reg.hub_authority = Some(ResidentAuthority(handle, take valid))
 }

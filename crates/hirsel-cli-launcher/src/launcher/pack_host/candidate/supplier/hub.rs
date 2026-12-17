@@ -1,12 +1,11 @@
 //! Catalog supplies CallTables on the serving launch. Only the Hub's own
 //! incoming calls are supported here. Never derive grants from B's declaration.
-use super::{Child, LaunchPlan};
+use super::{Child, Input, LaunchPlan};
 use crate::launcher::session::{Reader, Serve};
 use hirsel_core_driver::native::recipe_build::dev_config::{ClosedPlan, HostDirection};
 use hirsel_core_net::{LaunchBinding, MaskedGrant};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 
 #[derive(Clone, Default)]
 pub(super) struct Grants {
@@ -144,26 +143,5 @@ impl Grants {
             }
         }
         Some(Input::Random)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in super::super) enum Input {
-    Unit,
-    Random,
-}
-
-impl Input {
-    pub(super) fn acquire(self) -> std::io::Result<Option<u64>> {
-        match self {
-            Self::Unit => Ok(None),
-            Self::Random => {
-                let mut bytes = [0; 8];
-                std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-                #[cfg(test)]
-                super::RANDOM_DRAWS.with_borrow_mut(|draws| draws.push(u64::from_le_bytes(bytes)));
-                Ok(Some(u64::from_le_bytes(bytes)))
-            }
-        }
     }
 }

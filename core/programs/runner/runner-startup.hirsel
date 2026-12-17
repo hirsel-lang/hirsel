@@ -548,6 +548,7 @@ type ServingActivation[G: send, H: shareable + inert + send]: send {
     rooms: RoomPlan,
     registries: ServingRegistries[G, H],
     bootstrap: Option[DevBootstrap[G, H]],
+    dev_fallback: Option[(HttpFallback, Stderr)],
 }
 
 fn serving_shape[G: send, H: shareable + inert + send](a: ServingActivation[G, H]) -> Shape[G] {
@@ -577,15 +578,24 @@ fn installed_activation[G: send, H: shareable + inert + send](
     installed_bindings(designation, descriptor_word(transfer))
 }
 
-fn dev_stream(
+fn serving_plan(
     designation: places.ServingEntry,
-    plan: Closed,
-) -> Result[Option[Socket], StartError] {
+    a: Args,
+    configure: StaticFn[fn() -> FrozenBytes],
+) -> Result[(Closed, Option[Socket]), StartError] {
+    let frozen = decode_startup((code.callable(configure))())
+        ?=> |_| Missing("startup configuration")
+    let fixed = match view frozen {
+        Fixed(_) => true,
+        _ => false,
+    }
+    let arm = startup_arm(frozen, a)
+    let plan = checked_arm(take frozen, arm) ?=> |_| Missing("startup configuration")
     let stream = hub_places_session(designation, 2u64)
-    if option.is_some(stream) && !hub_only(plan) {
+    if option.is_some(stream) && !hub_only(plan) && !(fixed && dev_bind_plan(plan)) {
         return Error(InapplicableSetting("unproved dev provider"))
     }
-    Ok(take stream)
+    Ok((take plan, take stream))
 }
 
 pub fn serve_installed[G: send, H: shareable + inert + send, S: send, A: send, P: send](
@@ -599,14 +609,14 @@ pub fn serve_installed[G: send, H: shareable + inert + send, S: send, A: send, P
     status: Latest[Status],
     errors: Stderr,
 ) -> Result[Ended, StartError] waits {
-    let plan = selected_startup(a, configure) ?=> |_| Missing("startup configuration")
+    let (take plan, take dev) = serving_plan(designation, a, configure)?
     if !checked_member_limits(plan, base.session) {
         return Error(Missing("member limits"))
     }
     let parts = startup_parts(plan, construct, take inputs) ?=> |_| Missing("startup provider")
     let cfg = checked_installed_place(take base, plan, take parts)
     serve_registration(
-        dev_stream(designation, plan)?,
+        take dev,
         serving_entry(designation, a, read_control)?,
         take cfg,
         Some(InUnit(take stop)),
@@ -632,14 +642,14 @@ pub fn serve_installed_reattaching_front[
     status: Latest[Status],
     errors: Stderr,
 ) -> Result[Ended, StartError] waits {
-    let plan = selected_startup(a, configure) ?=> |_| Missing("startup configuration")
+    let (take plan, take dev) = serving_plan(designation, a, configure)?
     if !checked_member_limits(plan, base.session) {
         return Error(Missing("member limits"))
     }
     let parts = startup_parts(plan, construct, take inputs) ?=> |_| Missing("startup provider")
     let cfg = checked_installed_place(take base, plan, take parts)
     serve_registration(
-        dev_stream(designation, plan)?,
+        take dev,
         serving_entry(designation, a, read_reattach_control)?,
         take cfg,
         Some(InUnit(take stop)),
@@ -657,7 +667,7 @@ pub fn serve_checked[G: send, H: shareable + inert + send, S: send, A: send, P: 
     take inputs: P,
     telemetry: Option[Telemetry],
 ) -> Result[(), Exit] waits {
-    let plan = selected_startup(a, configure)?
+    let (take plan, take dev) = serving_plan(designation, a, configure) ?=> |_| Exit(status: 1u8)
     if !checked_member_limits(plan, base.session) {
         return Error(Exit(status: 1u8))
     }
@@ -680,7 +690,6 @@ pub fn serve_checked[G: send, H: shareable + inert + send, S: send, A: send, P: 
         Ok(take status) => take status,
         Error(cap) => return hosted_exit(Error(Start(hosting_shortage(cap))), errors),
     }
-    let dev = dev_stream(designation, plan) ?=> |_| Exit(status: 1u8)
     let ended = serve_registration(take dev, take entry, take cfg, None, status, errors)
     match take ended {
         Ok(take end) => hosted_exit(Ok(take end), errors),
@@ -918,7 +927,16 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
             if registries.handle == 0 {
                 return Error(Missing("dev registration"))
             }
-            let allowance = dev_supervisor_bytes(config.grants, n_place) ?=> hosting_shortage
+            if option.is_some(config.wire)
+                && (
+                    !dev_bind_fallback(config.http)
+                        || option.is_none(registries.sessions.fallback_http)
+                        || list.len(registries.head.t.host_entries) != 0
+                ) {
+                return Error(InapplicableSetting("unproved dev fallback"))
+            }
+            let allowance = dev_supervisor_bytes(config.grants, config.wire, n_place)
+                ?=> hosting_shortage
             let Some(total) = charge.task(bytes[()], allowance) else {
                 return Error(hosting_shortage(Capacity(requested: allowance, available: 0)))
             }
@@ -932,6 +950,10 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
                     config.schema,
                     registries.handle,
                     replace(mut config.grants, None),
+                    match config.wire {
+                        Some(w) => Some(copy_wire(w)),
+                        None => None,
+                    },
                     mut registries.head,
                 )?,
             )
@@ -1182,6 +1204,7 @@ fn bound_handoff[G: send, H: shareable + inert + send](
     table.registered = Transferred(take owners)
     ServingActivation(
         bootstrap: None,
+        dev_fallback: None,
         place: table.place,
         n_place: table.n_place,
         handle,

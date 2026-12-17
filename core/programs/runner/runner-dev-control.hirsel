@@ -295,6 +295,7 @@ type DevInitial[G: send, H: shareable + inert + send, S: send]: send {
     handle: u64,
     handles: H,
     grants: Option[Grants[G, H, S]],
+    wire: Option[Wire[G]],
     ready: Sender[DevAccess[G]],
     control: DevControl[G, H],
     allowance: u64,
@@ -328,11 +329,14 @@ fn run_initial_issuer[G: send, H: shareable + inert + send, S: send](
         handle,
         handles: take h,
         grants: take grants,
+        wire: take wire,
         ready: take ready,
         control: take control,
         allowance,
     ) = take job
-    let Ok(take owner) = arm_dev_issuer(control.tasks, take h, take grants, allowance) else {
+    let Ok(
+        take owner,
+    ) = arm_dev_issuer(control.tasks, take h, take grants, take wire, allowance) else {
         failed_dev_issuer(control, handle)
         return
     }
@@ -398,8 +402,22 @@ fn arm_next_issuer[G: send, H: shareable + inert + send](
         return
     }
     let limit = boot.bytes_max
-    let grants = bootstrap_grants(take boot)
-    let Ok(take owner) = arm_dev_issuer(control.tasks, take handles, take grants, limit) else {
+    let mut startup = take boot
+    let issued = match replace(mut startup.binding, None) {
+        Some(DevBindStartup(mint: take mint, wire: take wire, fallback: take fallback, err)) => {
+            activation.dev_fallback = Some((take fallback, err))
+            let grants = Grants(bind: Some(take mint), call: None, claim: None, attempt: None)
+            arm_dev_issuer(control.tasks, take handles, Some(take grants), Some(take wire), limit)
+        },
+        None => arm_dev_issuer(
+            control.tasks,
+            take handles,
+            bootstrap_grants(take startup),
+            None,
+            limit,
+        ),
+    }
+    let Ok(take owner) = take issued else {
         let _ = channel.send(reply, Error(PlaceInstallRefused(InstallCapacity)))
         failed_dev_issuer(control, handle)
         return
@@ -433,6 +451,7 @@ type DevSupervisor[G: send, H: shareable + inert + send, S: send]: send {
     n_place: u64,
     schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
     grants: Option[Grants[G, H, S]],
+    wire: Option[Wire[G]],
     handles: Receiver[(H, Sender[HeadInput])],
     ready: Sender[DevAccess[G]],
     events: Sender[DevEvent[G, H]],
@@ -458,6 +477,7 @@ fn dev_initial_slot[G: send, H: shareable + inert + send, S: send](
     h: H,
     head: Sender[HeadInput],
     take grants: Option[Grants[G, H, S]],
+    take wire: Option[Wire[G]],
     take ready: Sender[DevAccess[G]],
     events: Sender[DevEvent[G, H]],
 ) -> Option[DevSlot] {
@@ -470,7 +490,7 @@ fn dev_initial_slot[G: send, H: shareable + inert + send, S: send](
         events: channel.sender(events),
         inbox: take inbox,
     )
-    let Ok(allowance) = dev_candidate_bytes(grants) else {
+    let Ok(allowance) = dev_candidate_bytes(grants, wire) else {
         return None
     }
     let Ok(total) = add_place_bytes(allowance, DEV_ISSUER_PAD) else {
@@ -480,6 +500,7 @@ fn dev_initial_slot[G: send, H: shareable + inert + send, S: send](
         handle,
         handles: store.copy_env(h),
         grants: take grants,
+        wire: take wire,
         ready: take ready,
         control: take control,
         allowance,
@@ -633,9 +654,10 @@ const DEV_RELAY_BYTES: u64 = 16384
 
 fn dev_supervisor_bytes[G: send, H: shareable + inert + send, S: send](
     grants: Option[Grants[G, H, S]],
+    wire: Option[Wire[G]],
     n_place: u64,
 ) -> Result[u64, Capacity] {
-    let worker = dev_candidate_bytes(grants)?
+    let worker = dev_candidate_bytes(grants, wire)?
     let overlap = add_place_bytes(order.max(worker, n_place), DEV_ISSUER_PAD)?
     let Some(issuer) = charge.task(bytes[()], overlap) else {
         return Error(Capacity(requested: overlap, available: 0))
@@ -665,6 +687,7 @@ fn supervise_dev[G: send, H: shareable + inert + send, S: send](
         n_place,
         schema,
         grants: take grants,
+        wire: take wire,
         handles: take from_head,
         ready: take ready,
         events: take events,
@@ -701,7 +724,17 @@ fn supervise_dev[G: send, H: shareable + inert + send, S: send](
         let _ = task.cancel_join(take writing)
         return
     }
-    let mut first = dev_initial_slot(tasks, clock, handle, h, head, take grants, take ready, events)
+    let mut first = dev_initial_slot(
+        tasks,
+        clock,
+        handle,
+        h,
+        head,
+        take grants,
+        take wire,
+        take ready,
+        events,
+    )
     if option.is_none(first) {
         let _ = task.cancel_join(take reading)
         let _ = task.cancel_join(take writing)
@@ -795,15 +828,19 @@ fn start_dev_supervisor[G: send, H: shareable + inert + send, S: send](
     schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
     handle: u64,
     take grants: Option[Grants[G, H, S]],
+    take wire: Option[Wire[G]],
     mut reg: Registry[G, H],
 ) -> Result[Task[()], StartError] {
-    let allowance = dev_supervisor_bytes(grants, n_place) ?=> hosting_shortage
+    let allowance = dev_supervisor_bytes(grants, wire, n_place) ?=> hosting_shortage
     let (to, inbox): (Sender[DevEvent[G, H]], Receiver[DevEvent[G, H]]) = channel.new(8)
     let (
         handles,
         from_head,
     ): (Sender[(H, Sender[HeadInput])], Receiver[(H, Sender[HeadInput])]) = channel.new(1)
     let (ready, access): (Sender[DevAccess[G]], Receiver[DevAccess[G]]) = channel.new(1)
+    if option.is_some(wire) {
+        reg.dev_current = Some(latest.new(arc.new(handle)))
+    }
     let supervisor = DevSupervisor(
         tasks,
         clock,
@@ -812,6 +849,7 @@ fn start_dev_supervisor[G: send, H: shareable + inert + send, S: send](
         n_place,
         schema,
         grants: take grants,
+        wire: take wire,
         handles: take from_head,
         ready: take ready,
         events: channel.sender(to),

@@ -1,7 +1,7 @@
 use super::super::{
     AdmissionError, NativeStop, VerifiedRelease, activation, bind_module, runtime, wire,
 };
-use super::{StartupPlan, Supply, verify_config_digest};
+use super::{DevProvider, StartupPlan, Supply, verify_config_digest};
 use crate::code_admission::{BodySource, ExportClosure, limits};
 use hirsel_core_ids::{CompilerIdentity, ContentHash};
 use hirsel_core_ir::{Arg, Callee, FuncId, Identity, Inst, Module, Param, PlaceTy};
@@ -58,6 +58,8 @@ pub(in super::super) fn project(
     let configure = root.identity(root.functions[config.source.index()].instance);
     let literal = load(&configure)?;
     let (plan, digest) = frozen_plan(&literal, None)?;
+    let dev_provider = plan.dev_provider();
+    let bind = matches!(dev_provider, Some(DevProvider::Bind(_)));
     let mut provider = None;
     let mut constructor = None;
     let mut supply = None;
@@ -76,7 +78,7 @@ pub(in super::super) fn project(
             if matches!(plan, StartupPlan::NoService) {
                 return Err(invalid("NoService reaches a serving function"));
             }
-        } else if !runner("checked_dev_bootstrap") {
+        } else if !runner("checked_dev_bootstrap") && !runner("checked_dev_bind_bootstrap") {
             continue;
         }
         startup_targets.insert(address);
@@ -103,7 +105,7 @@ pub(in super::super) fn project(
                 if constructor.replace(dev).is_some() {
                     return Err(invalid("duplicate dev constructor"));
                 }
-                supply = Some(checked_supply(&module, dev)?);
+                supply = Some(checked_supply(&module, dev, &plan)?);
             }
         }
         for (caller, body, call) in module
@@ -161,60 +163,74 @@ pub(in super::super) fn project(
                     ));
                 }
             } else if caller == 0
-                && callee("checked_dev_bootstrap")
+                && (callee("checked_dev_bootstrap") || callee("checked_dev_bind_bootstrap"))
                 && crate::placement::runner_member(
                     &id.definition,
                     "dev_provider",
                     toolchain(&id.definition.0.package),
                 )
             {
-                let [.., declare, cfg, provide, Arg::Value(capture)] = args else {
+                if bind != callee("checked_dev_bind_bootstrap") {
+                    return Err(invalid("development bootstrap differs from startup plan"));
+                }
+                let descriptors = if bind {
+                    args
+                } else {
+                    let [rest @ .., Arg::Value(capture)] = args else {
+                        return Err(invalid("invalid development bootstrap"));
+                    };
+                    let capture_ok = body.insts.iter().any(|inst| {
+                        let Inst::FunctionRef { result, function } = inst else {
+                            return false;
+                        };
+                        if result != capture {
+                            return false;
+                        }
+                        let row = &module.functions[function.index()];
+                        let path = &module.instances[row.instance.index()].definition;
+                        if crate::placement::runner_member(
+                            path,
+                            "capture_dev_mint",
+                            toolchain(&path.0.package),
+                        ) {
+                            return true;
+                        }
+                        if !crate::placement::runner_member(
+                            path,
+                            "capture_dev_mint$callable[dev]",
+                            toolchain(&path.0.package),
+                        ) {
+                            return false;
+                        }
+                        let Some(adapter) = &row.body else {
+                            return false;
+                        };
+                        let [call] = adapter.calls.as_slice() else {
+                            return false;
+                        };
+                        let Callee::Direct(raw) = call.callee else {
+                            return false;
+                        };
+                        let target = &module.instances
+                            [module.functions[raw.index()].instance.index()]
+                        .definition;
+                        crate::placement::runner_member(
+                            target,
+                            "capture_dev_mint",
+                            toolchain(&target.0.package),
+                        )
+                    });
+                    if !capture_ok {
+                        return Err(invalid("development bootstrap differs from startup"));
+                    }
+                    rest
+                };
+                let [.., declare, cfg, provide] = descriptors else {
                     return Err(invalid("invalid development bootstrap"));
                 };
                 let (selected, name) = descriptor(cfg)?;
                 let (declared, declaration) = descriptor(declare)?;
-                let capture_ok = body.insts.iter().any(|inst| {
-                    let Inst::FunctionRef { result, function } = inst else {
-                        return false;
-                    };
-                    if result != capture {
-                        return false;
-                    }
-                    let row = &module.functions[function.index()];
-                    let path = &module.instances[row.instance.index()].definition;
-                    if crate::placement::runner_member(
-                        path,
-                        "capture_dev_mint",
-                        toolchain(&path.0.package),
-                    ) {
-                        return true;
-                    }
-                    if !crate::placement::runner_member(
-                        path,
-                        "capture_dev_mint$callable[dev]",
-                        toolchain(&path.0.package),
-                    ) {
-                        return false;
-                    }
-                    let Some(adapter) = &row.body else {
-                        return false;
-                    };
-                    let [call] = adapter.calls.as_slice() else {
-                        return false;
-                    };
-                    let Callee::Direct(raw) = call.callee else {
-                        return false;
-                    };
-                    let target = &module.instances[module.functions[raw.index()].instance.index()]
-                        .definition;
-                    crate::placement::runner_member(
-                        target,
-                        "capture_dev_mint",
-                        toolchain(&target.0.package),
-                    )
-                });
-                if !capture_ok
-                    || selected != configure
+                if selected != configure
                     || name != config.name
                     || declared != place.schema.identity
                     || declaration != schema.name
@@ -234,9 +250,10 @@ pub(in super::super) fn project(
     if provider.is_none() {
         return Err(invalid("missing checked startup provider"));
     }
-    let Some(dev) = constructor else {
+    if dev_provider.is_none() {
         return Ok(None);
-    };
+    }
+    let dev = constructor.ok_or_else(|| invalid("missing bound development constructor"))?;
     if provider != specialized {
         return Err(invalid("unproved development provider specialization"));
     }
@@ -306,7 +323,11 @@ fn frozen_plan(
     Ok((plan, digest))
 }
 
-fn checked_supply(module: &Module, dev: activation::DevConstructor) -> Result<Supply, NativeStop> {
+fn checked_supply(
+    module: &Module,
+    dev: activation::DevConstructor,
+    plan: &StartupPlan,
+) -> Result<Supply, NativeStop> {
     let (_, f) = module
         .functions
         .iter()
@@ -325,7 +346,7 @@ fn checked_supply(module: &Module, dev: activation::DevConstructor) -> Result<Su
     else {
         return Err(invalid("missing dev supply"));
     };
-    Supply::checked(module, *row).ok_or_else(|| invalid("unsupported dev supply layout"))
+    Supply::checked(module, *row, plan).ok_or_else(|| invalid("unsupported dev supply layout"))
 }
 
 impl Startup {
@@ -416,7 +437,7 @@ impl Startup {
         if binding != expected || dev.table != active.body.module.closure(table).hash {
             return Err("image and admitted development constructor differ".into());
         }
-        let supply = checked_supply(module, dev).map_err(|e| e.to_string())?;
+        let supply = checked_supply(module, dev, &plan).map_err(|e| e.to_string())?;
         Ok(Self {
             binding,
             plan,

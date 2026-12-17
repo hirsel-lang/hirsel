@@ -1,6 +1,7 @@
 use super::*;
 use crate::dev_config::frozen::{address, finish};
-use hirsel_core_front::{Local, UNIT, scalar};
+use crate::dev_config::{DevProvider, Supply, SupplyInput};
+use hirsel_core_front::{Local, TyId, UNIT, has_bounds};
 use hirsel_core_ir::{
     AddressBase, Arg, Body, CallId, CallSite, Callee, FuncId, Identity, Inst, Module, Param,
     PlaceTy, Pointee, PoolRange, Scalar, Static, StaticId, Ty, ValueId,
@@ -24,6 +25,54 @@ fn generated(product: &mut CheckProduct, decl: &PackExportDecl, module: Module, 
     generated.normal = Arc::default();
     generated.module = Arc::new(module);
     product.startup_bodies.insert(identity, generated);
+}
+
+fn input_kinds(program: &Program, ty: TyId) -> io::Result<Vec<SupplyInput>> {
+    use hirsel_core_front::{DeclBody, Role, TyRead, subst};
+    let mut types = Local::new(&program.types);
+    let mut leaves = Vec::new();
+    let mut pending = vec![ty];
+    let mut remaining = hirsel_core_front::TYPE_NODES;
+    while let Some(next) = pending.pop() {
+        remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| unsupported(program, ty))?;
+        match types.kind(next).clone() {
+            TyKind::Unit => {}
+            TyKind::Tuple(items) => pending.extend(items.into_iter().rev()),
+            TyKind::Scalar(Scalar::U64) => leaves.push(SupplyInput::Word),
+            TyKind::Adt(d, args) => {
+                let decl = &program.decls[d.index()];
+                if decl.role == Some(Role::Capability) {
+                    let kind = hirsel_pkg::grant::kind_of_type(&decl.path.to_string())
+                        .and_then(hirsel_core_ids::launch::GrantKind::from_tag)
+                        .ok_or_else(|| unsupported(program, ty))?;
+                    leaves.push(SupplyInput::Grant(kind));
+                } else if let DeclBody::Record(fields) = &decl.body
+                    && decl.role.is_none()
+                    && decl.finalizer.is_none()
+                    && !decl.summary.cycle
+                {
+                    for field in fields.iter().rev() {
+                        pending.push(subst(&mut types, field.ty, &args));
+                    }
+                } else {
+                    return Err(unsupported(program, ty));
+                }
+            }
+            _ => return Err(unsupported(program, ty)),
+        }
+    }
+    Ok(leaves)
+}
+
+fn unsupported(program: &Program, ty: TyId) -> io::Error {
+    io::Error::other(format!(
+        "unsupported development startup type {}",
+        program
+            .closed_type_text(ty)
+            .unwrap_or_else(|| format!("{ty:?}"))
+    ))
 }
 
 pub(super) fn prepare(product: &mut CheckProduct, program: &Program) -> io::Result<()> {
@@ -70,11 +119,18 @@ pub(super) fn prepare(product: &mut CheckProduct, program: &Program) -> io::Resu
     if matches!(plan, StartupPlan::NoService) {
         return Err(io::Error::other("NoService cannot supply a serving root"));
     }
+    let Some(dev) = plan.dev_provider() else {
+        // Only the serving factory can construct this plan's external resources.
+        return Ok(());
+    };
     let Some(function) = program.function(&provider.definition) else {
         return Err(invalid());
     };
     if !function.generics.is_empty() || !place.schema.arguments.is_empty() {
-        return Ok(());
+        return Err(io::Error::other(format!(
+            "unsupported generic startup provider {} or schema {}",
+            provider.definition, place.schema.definition
+        )));
     }
     let [_, input] = function.params.as_slice() else {
         return Err(invalid());
@@ -89,9 +145,36 @@ pub(super) fn prepare(product: &mut CheckProduct, program: &Program) -> io::Resu
         return Err(invalid());
     };
     let p = input.ty;
-    let plain = |t| t == UNIT || t == scalar(Scalar::U64);
-    if !plain(s) || !plain(a) || !plain(p) {
-        return Ok(());
+    let inputs = input_kinds(program, p)?;
+    if let DevProvider::Bind(closed) = dev {
+        if s != g || a != UNIT {
+            return Err(unsupported(program, if s != g { s } else { a }));
+        }
+        let Some((_, Ok(header))) = &product.native_entry else {
+            return Err(invalid());
+        };
+        let factory = program
+            .function(&place.factory.definition)
+            .ok_or_else(invalid)?;
+        if inputs.len() != closed.needs.len() {
+            return Err(unsupported(program, p));
+        }
+        for (input, need) in inputs.iter().zip(&closed.needs) {
+            let at = need.slot as usize;
+            let name = hirsel_pkg::grant::kind(&need.kind).ok_or_else(invalid)?;
+            let slot = header.parameters.get(at).ok_or_else(invalid)?;
+            let param = factory.params.get(at).ok_or_else(invalid)?;
+            if hirsel_pkg::grant::kind_of_type(&slot.ty) != Some(name)
+                || program.closed_type_text(param.ty).as_ref() != Some(&slot.ty)
+                || !matches!(input, SupplyInput::Grant(k) if *k as u8 == name)
+            {
+                return Err(io::Error::other(format!(
+                    "startup input {} differs from {} at slot {at}",
+                    program.closed_type_text(p).ok_or_else(invalid)?,
+                    need.kind
+                )));
+            }
+        }
     }
     if program.decls[live.index()].path != path("StartupLive")
         || !program
@@ -115,16 +198,31 @@ pub(super) fn prepare(product: &mut CheckProduct, program: &Program) -> io::Resu
         .ok_or_else(invalid)?;
     let handoff = emitter
         .emit_in_process_root(program, handoff_item, &[g, h, p])
-        .ok_or_else(invalid)?;
+        .ok_or_else(|| unsupported(program, p))?;
     let mut local = Local::new(&program.types);
-    let mut closed = |path: &DefPath, types: &[_]| {
+    let mut closed = |path: &DefPath, types: &[TyId]| {
+        let function = program.function(path).ok_or_else(invalid)?;
+        for (&ty, param) in types.iter().zip(&function.generics) {
+            if has_bounds(&program.decls, &program.types, ty, &[]) & param.bounds != param.bounds {
+                return Err(unsupported(program, ty));
+            }
+        }
         emitter
             .closed_function(program, &mut local, path, types)
             .map_err(io::Error::other)
     };
     let wrapper = closed(&path("dev_provider"), &[g, h, p])?;
-    let bootstrap = closed(&path("checked_dev_bootstrap"), &[g, h, s, a, p])?;
-    let capture = closed(&path("capture_dev_mint"), &[g, h, s])?;
+    let (bootstrap, capture) = if matches!(dev, DevProvider::Bind(_)) {
+        (
+            closed(&path("checked_dev_bind_bootstrap"), &[g, h, p])?,
+            None,
+        )
+    } else {
+        (
+            closed(&path("checked_dev_bootstrap"), &[g, h, s, a, p])?,
+            Some(closed(&path("capture_dev_mint"), &[g, h, s])?),
+        )
+    };
     let mut descriptors = Vec::new();
     for selection in [&place.schema, &place.configure, &provider] {
         let function = closed(&selection.definition, &[])?;
@@ -137,6 +235,17 @@ pub(super) fn prepare(product: &mut CheckProduct, program: &Program) -> io::Resu
     let mut module = emitter.module;
     specialize(&mut module, wrapper, bootstrap, capture, descriptors)?;
     let signature = module.functions[handoff.adapter.index()].signature;
+    let Some(Param::Address {
+        place: PlaceTy::Declared(row),
+        ..
+    }) = module.signatures[signature.index()].params.last()
+    else {
+        return Err(invalid());
+    };
+    let supply = Supply::checked(&module, *row, &plan).ok_or_else(|| unsupported(program, p))?;
+    if supply.input_kinds() != inputs {
+        return Err(unsupported(program, p));
+    }
     let ty = Ty::Ptr(module.intern_pointee(Pointee::Function(signature)));
     let body = module.functions[meta.adapter.index()]
         .body
@@ -365,7 +474,7 @@ fn specialize(
     module: &mut Module,
     wrapper: FuncId,
     bootstrap: FuncId,
-    capture: FuncId,
+    capture: Option<FuncId>,
     descriptors: Vec<(FuncId, Vec<u8>)>,
 ) -> io::Result<()> {
     let mut body = Body::default();
@@ -376,7 +485,7 @@ fn specialize(
         || sig.dest != target.dest
         || !sig.results.is_empty()
         || !target.results.is_empty()
-        || target.params.len() != sig.params.len() + 4
+        || target.params.len() != sig.params.len() + 3 + usize::from(capture.is_some())
         || !target.params.starts_with(&sig.params)
         || descriptors.len() != 3
     {
@@ -401,17 +510,19 @@ fn specialize(
         });
         args.push(Arg::Value(result));
     }
-    let capture = callable(module, capture, target.params[args.len() - 1], false)?;
-    let result = ValueId(body.values.len() as u32);
-    body.values
-        .push(Ty::Ptr(module.intern_pointee(Pointee::Function(
-            module.functions[capture.index()].signature,
-        ))));
-    body.insts.push(Inst::FunctionRef {
-        result,
-        function: capture,
-    });
-    args.push(Arg::Value(result));
+    if let Some(capture) = capture {
+        let capture = callable(module, capture, target.params[args.len() - 1], false)?;
+        let result = ValueId(body.values.len() as u32);
+        body.values
+            .push(Ty::Ptr(module.intern_pointee(Pointee::Function(
+                module.functions[capture.index()].signature,
+            ))));
+        body.insts.push(Inst::FunctionRef {
+            result,
+            function: capture,
+        });
+        args.push(Arg::Value(result));
+    }
     body.calls.push(CallSite {
         callee: Callee::Direct(bootstrap),
         signature,
@@ -448,7 +559,7 @@ fn materializes_bound_handoff_with_checked_runner_descriptors() {
     runner.sources.push(ModuleSource {
         package_path: None, foreign: None,
         captured: Some(CapturedSource { bytes: br#"
-fn place(mut r: runner.Registry[(), ()]) -> Result[(), runner.RegisterError] {
+fn place(mut r: runner.Registry[Grant, ()]) -> Result[(), runner.RegisterError] {
     Ok(())
 }
 fn schema(mut d: store.Declare) -> Result[(), store.Error] {
@@ -457,11 +568,63 @@ fn schema(mut d: store.Declare) -> Result[(), store.Error] {
 fn startup() -> FrozenBytes {
     runner.freeze_startup(runner.Fixed(runner.empty_startup(65536u64, 4u64, None)))
 }
-fn provide(plan: runner.Closed, take inputs: ()) -> Result[runner.StartupLive[(), (), (), ()], Exit] {
+fn provide(plan: runner.Closed, take inputs: ()) -> Result[runner.StartupLive[Grant, (), (), ()], Exit] {
     runner.empty_live(plan, take inputs)
 }
-fn serve(entry: places.ServingEntry, a: Args, take base: runner.HostedBase[(), ()]) -> Result[(), Exit] waits {
+fn serve(entry: places.ServingEntry, a: Args, take base: runner.HostedBase[Grant, ()]) -> Result[(), Exit] waits {
     runner.serve_checked(entry, a, take base, code.describe(startup), code.describe(provide), (), None)
+}
+type Grant: send { key: Latest[u8] }
+type Inputs: send { web: Dir, clock: Clock, errors: Stderr }
+fn bind_startup() -> FrozenBytes {
+    let mut plan = runner.empty_startup(65536u64, 4u64, None)
+    plan.needs = [
+        runner.ProviderNeed(slot: 1u32, kind: "Dir", purpose: "http_fallback", operations: ["read"]),
+        runner.ProviderNeed(slot: 3u32, kind: "Clock", purpose: "bind_verifier", operations: ["wall_ms"]),
+        runner.ProviderNeed(slot: 8u32, kind: "Stderr", purpose: "http_errors", operations: ["write"]),
+    ]
+    plan.wire = Some(runner.GroupFact(
+        mode: "DeadlineOnly", identities: [b"verify"], entries: list.new(), routes: list.new(),
+        slots: list.new(), limits: [("bind_bytes", 262144u64), ("bind_steps", 1048576u64)],
+    ))
+    plan.http = Some(runner.fallback_http_fact(list.new(), [1u32, 8u32]))
+    plan.bind = Some(runner.MintFact(
+        identity: b"mint", mint_bytes: 65536u64, mint_steps: 1048576u64, slots: [3u32],
+    ))
+    runner.freeze_startup(runner.Fixed(take plan))
+}
+fn record_provider(plan: runner.Closed, take inputs: Inputs) -> Result[runner.StartupLive[Grant, (), Grant, ()], Exit] {
+    runner.empty_live(plan, ())
+}
+fn header(d: Dir, web: Dir, n: Net, c: Clock, r: Random, t: Tasks, a: Args, p: Process, err: Stderr) -> Result[(), Exit] {
+    Ok(())
+}
+fn record_serve(d: Dir, web: Dir, n: Net, c: Clock, r: Random, t: Tasks, a: Args, p: Process, err: Stderr,
+    entry: places.ServingEntry, take base: runner.HostedBase[Grant, ()]) -> Result[(), Exit] waits {
+    runner.serve_checked(entry, a, take base, code.describe(bind_startup), code.describe(record_provider),
+        Inputs(web: web, clock: c, errors: err), None)
+}
+type Unsupported: send { data: Bytes }
+fn unsupported_provider(plan: runner.Closed, take inputs: Unsupported) -> Result[runner.StartupLive[Grant, (), (), ()], Exit] {
+    runner.empty_live(plan, ())
+}
+fn unsupported_serve(entry: places.ServingEntry, a: Args, take base: runner.HostedBase[Grant, ()]) -> Result[(), Exit] waits {
+    runner.serve_checked(entry, a, take base, code.describe(startup), code.describe(unsupported_provider), Unsupported(data: list.new()), None)
+}
+fn cold_startup() -> FrozenBytes {
+    let mut plan = runner.empty_startup(65536u64, 4u64, None)
+    plan.needs = [runner.ProviderNeed(slot: 0u32, kind: "Net", purpose: "attempt", operations: ["connect"])]
+    plan.triggers = Some(runner.GroupFact(
+        mode: "Triggers", identities: list.new(), entries: list.new(), routes: list.new(),
+        slots: list.new(), limits: list.new(),
+    ))
+    plan.attempt = Some(runner.MintFact(
+        identity: b"issue", mint_bytes: 65536u64, mint_steps: 1048576u64, slots: [0u32],
+    ))
+    runner.freeze_startup(runner.Fixed(take plan))
+}
+fn cold_serve(entry: places.ServingEntry, a: Args, take base: runner.HostedBase[Grant, ()]) -> Result[(), Exit] waits {
+    runner.serve_checked(entry, a, take base, code.describe(cold_startup), code.describe(unsupported_provider), Unsupported(data: list.new()), None)
 }
 "#.to_vec().into(), name: None, on_disk: false, test: true }),
         file: dir.path().join("startup_fixture.hirsel"),
@@ -505,7 +668,142 @@ fn serve(entry: places.ServingEntry, a: Args, take base: runner.HostedBase[(), (
             syntax: output.syntax.into(),
         })
         .collect::<Vec<_>>();
-    let program = Program::declare(&index, &modules);
+    let mut program = Program::declare(&index, &modules);
+    let bind = PlaceSelection {
+        registration: place.registration.clone(),
+        schema: selected("schema"),
+        configure: selected("bind_startup"),
+        factory: selected("record_serve"),
+    };
+    let header =
+        crate::entry_binding::bind_entry(&mut program, &selected("header").definition, false);
+    let mut cold = (*product).clone();
+    cold.serving_selection = Some(PlaceSelection {
+        factory: selected("cold_serve"),
+        configure: selected("cold_startup"),
+        ..place.clone()
+    });
+    prepare(&mut cold, &program).unwrap();
+    assert!(
+        cold.startup_bodies
+            .contains_key(&Identity::plain(selected("cold_startup").definition))
+    );
+    assert!(
+        !cold
+            .startup_bodies
+            .values()
+            .any(|f| f.path == path("bound_dev_handoff$pack_export"))
+    );
+    drop(cold);
+    let mut candidate = (*product).clone();
+    candidate.serving_selection = Some(PlaceSelection {
+        factory: selected("unsupported_serve"),
+        ..place.clone()
+    });
+    let refusal = prepare(&mut candidate, &program).unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        "unsupported development startup type runner@1/startup_fixture/Unsupported"
+    );
+    let mut candidate = (*product).clone();
+    candidate.serving_selection = Some(bind.clone());
+    let mut wrong = header.clone();
+    wrong.1.as_mut().unwrap().parameters.swap(1, 3);
+    candidate.native_entry = Some(wrong);
+    let refusal = prepare(&mut candidate, &program).unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        "startup input runner@1/startup_fixture/Inputs differs from Dir at slot 1"
+    );
+    candidate.native_entry = Some(header);
+    prepare(&mut candidate, &program).unwrap();
+    let wrapper = candidate
+        .startup_bodies
+        .values()
+        .find(|f| f.path == path("dev_provider"))
+        .unwrap();
+    let m = &wrapper.module;
+    let body = m.functions[wrapper.adapter.index()].body.as_ref().unwrap();
+    assert!(
+        matches!(body.calls.as_slice(), [call] if matches!(call.callee, Callee::Direct(id) if m.instances[m.functions[id.index()].instance.index()].definition == path("checked_dev_bind_bootstrap")))
+    );
+    assert!(
+        !body
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::FunctionRef { .. }))
+    );
+    let adapter = candidate
+        .startup_bodies
+        .values()
+        .find(|f| f.path == path("bound_dev_handoff$pack_export"))
+        .unwrap();
+    let m = &adapter.module;
+    let function = &m.functions[adapter.adapter.index()];
+    assert!(function.pack_export);
+    let sig = &m.signatures[function.signature.index()];
+    let Some(Param::Address {
+        place: PlaceTy::Declared(row),
+        ..
+    }) = sig.params.last()
+    else {
+        panic!("{sig:?}")
+    };
+    let config = &candidate.startup_bodies[&Identity::plain(bind.configure.definition)];
+    let (_, frozen) = hirsel_core_ir::normal::retain(&config.module, config.adapter);
+    let checked =
+        crate::dev_config::evaluate_startup_frozen_bytes(&frozen, FuncId(0), Default::default())
+            .unwrap();
+    let plan = crate::dev_config::StartupPlan::decode(&checked.bytes).unwrap();
+    let mut closed = plan.resolve(&[]).unwrap().clone();
+    assert!(closed.is_bind_fallback());
+    closed.needs.swap(0, 1);
+    assert!(!closed.is_bind_fallback());
+    closed.needs.swap(0, 1);
+    closed.needs[0].operations[0] = "write".into();
+    assert!(!closed.is_bind_fallback());
+    let supply = Supply::checked(m, *row, &plan).unwrap();
+    use SupplyInput::Grant;
+    use hirsel_core_ids::launch::GrantKind::{Clock, Dir, Stderr};
+    assert_eq!(
+        supply.input_kinds(),
+        &[Grant(Dir), Grant(Clock), Grant(Stderr)]
+    );
+    assert!(supply.initialize(5, 0, 65536, 23, &[11, 22]).is_none());
+    assert!(supply.initialize(5, 0, 65536, 23, &[11, 0, 33]).is_none());
+    let words = supply.initialize(5, 0, 65536, 23, &[11, 22, 33]).unwrap();
+    let bytes = words
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect::<Vec<_>>();
+    let recipes = hirsel_core_layout::compute(&m.types).unwrap();
+    let value = hirsel_core_ir::static_data::read_value(
+        &hirsel_core_layout::FieldTy::Inline(hirsel_core_layout::TypeRef(row.0)),
+        &bytes,
+        &m.types,
+        &recipes,
+    );
+    use hirsel_core_ir::StaticValue::{Bits, Fields};
+    assert_eq!(
+        value,
+        Fields {
+            case: None,
+            fields: vec![
+                Bits(5),
+                Bits(0),
+                Bits(65536),
+                Bits(23),
+                Fields {
+                    case: Some(1),
+                    fields: vec![Fields {
+                        case: None,
+                        fields: vec![Bits(11), Bits(22), Bits(33)]
+                    }]
+                }
+            ]
+        }
+    );
+    drop(candidate);
     let mut product = (*product).clone();
     product.serving_selection = Some(place.clone());
     prepare(&mut product, &program).unwrap();
@@ -547,16 +845,16 @@ fn serve(entry: places.ServingEntry, a: Args, take base: runner.HostedBase[(), (
     else {
         panic!("invalid handoff signature {sig:?}");
     };
-    let layout = crate::dev_config::Supply::checked(&module, *supply)
-        .unwrap_or_else(|| panic!("unexpected supply shape {:?}", module.types[supply.index()]));
-    assert!(layout.initialize(42, 0, 65536, 1000, None).is_some());
-    assert!(layout.initialize(42, 0, 65536, 1000, Some(42)).is_none());
     let config = &product.startup_bodies[&Identity::plain(place.configure.definition)];
     let (encoded, mut frozen) = hirsel_core_ir::normal::retain(&config.module, config.adapter);
     let checked =
         crate::dev_config::evaluate_startup_frozen_bytes(&frozen, FuncId(0), Default::default())
             .unwrap();
     let plan = crate::dev_config::StartupPlan::decode(&checked.bytes).unwrap();
+    let layout = crate::dev_config::Supply::checked(&module, *supply, &plan)
+        .unwrap_or_else(|| panic!("unexpected supply shape {:?}", module.types[supply.index()]));
+    assert!(layout.initialize(42, 0, 65536, 1000, &[]).is_some());
+    assert!(layout.initialize(42, 0, 65536, 1000, &[42]).is_none());
     let closed = plan.resolve(&[]).unwrap();
     assert_eq!((closed.n_place, closed.max_sessions), (65536, 4));
     crate::dev_config::frozen::install(&mut frozen, FuncId(0), checked.bytes);

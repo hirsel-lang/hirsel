@@ -18,7 +18,7 @@ fn child() -> Child {
     }
 }
 
-fn plan() -> LaunchPlan {
+pub(super) fn plan() -> LaunchPlan {
     LaunchPlan {
         parameters: vec![],
         net_rules: vec![],
@@ -732,9 +732,10 @@ type t2 = own "DevSupply[()]" send { handle: u64, arm: u64, bytes_max: u64, step
     bytes[0] = 1;
     bytes[4..12].copy_from_slice(&4096u64.to_le_bytes());
     bytes[12] = 4;
+    let startup_plan = StartupPlan::decode(&bytes).unwrap();
     let mut startup = Startup {
-        supply: Supply::checked(&module, hirsel_core_ir::TypeId(2)).unwrap(),
-        plan: StartupPlan::decode(&bytes).unwrap(),
+        supply: Supply::checked(&module, hirsel_core_ir::TypeId(2), &startup_plan).unwrap(),
+        plan: startup_plan,
         binding: hirsel_mod::DevBinding {
             config: A,
             constructor: B,

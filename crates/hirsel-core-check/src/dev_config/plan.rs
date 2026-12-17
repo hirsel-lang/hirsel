@@ -209,6 +209,46 @@ impl ClosedPlan {
         Ok(())
     }
 
+    pub fn is_bind_fallback(&self) -> bool {
+        let (Some(wire), Some(http), Some(bind)) = (&self.wire, &self.http, &self.bind) else {
+            return false;
+        };
+        let expected = [
+            (1, "Dir", "http_fallback", "read"),
+            (3, "Clock", "bind_verifier", "wall_ms"),
+            (8, "Stderr", "http_errors", "write"),
+        ];
+        self.needs.len() == expected.len()
+            && self
+                .needs
+                .iter()
+                .zip(expected)
+                .all(|(need, (slot, kind, purpose, op))| {
+                    need.slot == slot
+                        && need.kind == kind
+                        && need.purpose == purpose
+                        && need.operations == [op]
+                })
+            && wire.mode == "DeadlineOnly"
+            && wire.identities.len() == 1
+            && wire.slots.is_empty()
+            && wire.routes.is_empty()
+            && wire.entries.is_empty()
+            && matches!(wire.limits.as_slice(), [(bytes, _), (steps, _)] if bytes == "bind_bytes" && steps == "bind_steps")
+            && http.mode == "HTTP"
+            && http.slots == [1, 8]
+            && http.identities.is_empty()
+            && http.routes.is_empty()
+            && http.entries.is_empty()
+            && bind.slots == [3]
+            && self.hub.is_none()
+            && self.call.is_none()
+            && self.triggers.is_none()
+            && self.attempt.is_none()
+            && self.claim.is_none()
+            && self.members.is_none()
+    }
+
     pub fn all_non_hub_siblings_absent(&self) -> bool {
         self.wire.is_none()
             && self.http.is_none()
@@ -220,7 +260,25 @@ impl ClosedPlan {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DevProvider<'a> {
+    Standard,
+    Bind(&'a ClosedPlan),
+}
+
 impl StartupPlan {
+    pub fn dev_provider(&self) -> Option<DevProvider<'_>> {
+        let standard = |p: &ClosedPlan| p.needs.is_empty() || p.all_non_hub_siblings_absent();
+        match self {
+            Self::NoService => None,
+            Self::Fixed(p) if p.is_bind_fallback() => Some(DevProvider::Bind(p)),
+            Self::Fixed(p) => standard(p).then_some(DevProvider::Standard),
+            Self::FirstValue { yes, no, .. } | Self::HasArg { yes, no, .. } => {
+                (standard(yes) || standard(no)).then_some(DevProvider::Standard)
+            }
+        }
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, DevConfigRefusal> {
         let mut r = PlanReader { bytes, at: 0 };
         let plan = r.startup_plan()?;
