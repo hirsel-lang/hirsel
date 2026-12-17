@@ -542,10 +542,12 @@ fn a_tampered_block_table_fails_the_composed_digest() {
     assert!(streamed(&body).is_err());
 }
 
+#[derive(Default)]
 struct Cut {
     file: Cursor<Vec<u8>>,
     cut: u64,
     reached: bool,
+    redundant_seeks: usize,
 }
 
 impl Read for Cut {
@@ -555,6 +557,9 @@ impl Read for Cut {
 }
 impl Seek for Cut {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        if to == SeekFrom::Start(self.file.position()) {
+            self.redundant_seeks += 1;
+        }
         self.file.seek(to)
     }
 }
@@ -603,7 +608,7 @@ fn a_write_over_a_module_stores_only_the_changed_blocks() {
     let mut cut = Cut {
         file: Cursor::new(sample()),
         cut: TEXT as u64,
-        reached: false,
+        ..Cut::default()
     };
     assert!(edited.write_and_digest(&mut cut).is_err());
     let mut file = cut.file;

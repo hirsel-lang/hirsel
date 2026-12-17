@@ -159,6 +159,57 @@ fn tampered_or_cut_short_file_falls_back_soundly() {
 }
 
 #[test]
+fn fresh_edit_streams_contiguous_text_and_permuted_fixups_across_blocks() {
+    let mut img = sized(5);
+    img.text[2 * BLOCK..3 * BLOCK].fill(0);
+    let prototype = img.text_fixups[0];
+    let mut expected = (0..6000)
+        .map(|i| crate::Fixup {
+            site: 8 * i + 1,
+            ..prototype
+        })
+        .collect::<Vec<_>>();
+    expected.push(crate::Fixup {
+        site: 4 * BLOCK as u32 + 1,
+        ..prototype
+    });
+    img.text_fixups = expected.iter().rev().copied().collect();
+    let mut state = None;
+    let mut file = Cursor::new(Vec::new());
+    img.write_and_digest_over_ref(&mut file, &mut state, None)
+        .unwrap();
+    let original = file.get_ref().clone();
+    for change in [4, 0] {
+        let dirty = Dirty {
+            base_id: state.as_ref().unwrap().id(),
+            text_fixups_parts: vec![0],
+            ..Default::default()
+        };
+        expected[4096].addend = prototype.addend + change;
+        img.text_fixups = expected.iter().rev().copied().collect();
+        let mut fresh = super::Cut {
+            cut: u64::MAX,
+            ..Default::default()
+        };
+        let written = img
+            .write_and_digest_over_ref(&mut fresh, &mut state.clone(), Some(&dirty))
+            .unwrap();
+        assert_eq!(fresh.redundant_seeks, 0);
+        let bytes = fresh.file.into_inner();
+        let module = Module::parse(&bytes).unwrap();
+        assert_eq!(module.text(), img.text);
+        assert!(module.text_fixups().eq(expected.iter().copied()));
+        assert_eq!(written.digest, crate::digest(&bytes));
+        assert_eq!(original == bytes, change == 0);
+        let updated = img
+            .write_and_digest_over_ref(&mut file, &mut state, Some(&dirty))
+            .unwrap();
+        assert_eq!(updated.digest, written.digest);
+        assert_eq!(file.get_ref(), &bytes);
+    }
+}
+
+#[test]
 fn fixup_order_tracks_moved_sites_and_current_values_across_writes() {
     let mut img = sized(3);
     let mut file = Cursor::new(Vec::new());

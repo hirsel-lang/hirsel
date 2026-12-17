@@ -15,7 +15,12 @@ mod order;
 
 const SPARSE_PAGE: usize = 4096;
 
-fn write_sparse_block(out: &mut impl ModuleFile, offset: u64, buf: &[u8]) -> io::Result<()> {
+fn write_sparse_block(
+    out: &mut impl ModuleFile,
+    position: &mut Option<u64>,
+    offset: u64,
+    buf: &[u8],
+) -> io::Result<()> {
     let mut at = 0usize;
     while at < buf.len() {
         let page_end = (at + SPARSE_PAGE).min(buf.len());
@@ -32,8 +37,12 @@ fn write_sparse_block(out: &mut impl ModuleFile, offset: u64, buf: &[u8]) -> io:
             }
             at = next_end;
         }
-        out.seek(SeekFrom::Start(offset + run_start as u64))?;
+        let start = offset + run_start as u64;
+        if *position != Some(start) {
+            out.seek(SeekFrom::Start(start))?;
+        }
         out.write_all(&buf[run_start..at])?;
+        *position = Some(offset + at as u64);
     }
     Ok(())
 }
@@ -155,9 +164,9 @@ struct Plan<'a> {
     file: File,
     imports: Cow<'a, [u32]>,
     entries: Cow<'a, [crate::Entry]>,
-    text_fixups: Cow<'a, [Fixup]>,
+    text_fixups: order::Rows<'a>,
     text_fixups_parts: Vec<Range<usize>>,
-    data_fixups: Cow<'a, [Fixup]>,
+    data_fixups: order::Rows<'a>,
     data_fixups_parts: Vec<Range<usize>>,
     spans: SpanOrder<'a>,
     spans_parts: Vec<Range<usize>>,
@@ -196,6 +205,7 @@ struct Sink<'a, F: ModuleFile> {
     prior: Option<Vec<u8>>,
     reuse: Option<(&'a [u8], &'a [bool])>,
     sparse: bool,
+    position: Option<u64>,
     blocks: Vec<(SectionId, u32, u64, u32)>,
     next: usize,
     buf: Vec<u8>,
@@ -206,7 +216,33 @@ struct Sink<'a, F: ModuleFile> {
 }
 
 impl<F: ModuleFile> Sink<'_, F> {
+    fn fixups(&mut self, rows: &order::Rows<'_>, mut range: Range<usize>) -> io::Result<()> {
+        while !range.is_empty() {
+            let len = self.blocks[self.next].3 as usize;
+            let count = ((len - self.buf.len()) / FIXUP).min(range.len());
+            if count == 0 {
+                return Err(io::Error::other("misaligned fixup section"));
+            }
+            for i in range.start..range.start + count {
+                self.buf.extend_from_slice(&fixup_bytes(&rows[i]));
+            }
+            range.start += count;
+            if self.buf.len() == len {
+                self.flush_block()?;
+            }
+        }
+        Ok(())
+    }
+
     fn flush_block(&mut self) -> io::Result<()> {
+        let mut buf = std::mem::take(&mut self.buf);
+        self.block(&buf)?;
+        buf.clear();
+        self.buf = buf;
+        Ok(())
+    }
+
+    fn block(&mut self, bytes: &[u8]) -> io::Result<()> {
         let idx = self.next;
         let (id, index, offset, _) = self.blocks[idx];
         let at = DIGEST * idx;
@@ -215,7 +251,7 @@ impl<F: ModuleFile> Sink<'_, F> {
                 ContentHash(cached[at..at + DIGEST].try_into().unwrap())
             }
             reuse => {
-                let d = block_digest(id, index, offset, &self.buf);
+                let d = block_digest(id, index, offset, bytes);
                 self.hashed += 1;
                 if let Some((cached, _)) = reuse
                     && cached[at..at + DIGEST] != d.0
@@ -231,15 +267,14 @@ impl<F: ModuleFile> Sink<'_, F> {
             .is_none_or(|prior| prior[at..at + DIGEST] != digest.0)
         {
             if self.sparse {
-                write_sparse_block(self.out, offset, &self.buf)?;
+                write_sparse_block(self.out, &mut self.position, offset, bytes)?;
             } else {
                 self.out.seek(SeekFrom::Start(offset))?;
-                self.out.write_all(&self.buf)?;
+                self.out.write_all(bytes)?;
             }
             self.stored += 1;
         }
         self.table.extend_from_slice(&digest.0);
-        self.buf.clear();
         self.next += 1;
         Ok(())
     }
@@ -276,6 +311,12 @@ impl<F: ModuleFile> Write for Sink<'_, F> {
             let Some(&(_, _, _, len)) = self.blocks.get(self.next) else {
                 return Err(io::Error::other("a section overran the module geometry"));
             };
+            if self.buf.is_empty() && bytes.len() >= len as usize {
+                let (block, rest) = bytes.split_at(len as usize);
+                self.block(block)?;
+                bytes = rest;
+                continue;
+            }
             let take = (len as usize - self.buf.len()).min(bytes.len());
             self.buf.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
@@ -383,7 +424,7 @@ fn dirty_block_mask(
 }
 
 impl<Text: TextBand> Image<Text> {
-    fn plan(&self, order: &mut order::FixupOrder) -> io::Result<Plan<'_>> {
+    fn plan<'a>(&'a self, order: &'a mut order::FixupOrder) -> io::Result<Plan<'a>> {
         let invalid = |e: &str| io::Error::new(io::ErrorKind::InvalidInput, e.to_owned());
         if !self.header.backend.admits_density(self.header.density) {
             return Err(invalid("module backend and density do not match"));
@@ -508,19 +549,20 @@ impl<Text: TextBand> Image<Text> {
             }
             SectionId::TextFixups | SectionId::DataFixups => {
                 let (fixups, parts) = if id == SectionId::TextFixups {
-                    (plan.text_fixups.as_ref(), &plan.text_fixups_parts)
+                    (&plan.text_fixups, &plan.text_fixups_parts)
                 } else {
-                    (plan.data_fixups.as_ref(), &plan.data_fixups_parts)
+                    (&plan.data_fixups, &plan.data_fixups_parts)
                 };
                 for (p, &(off, slot)) in layouts.get(id).parts.iter().enumerate() {
                     if off + slot <= b_start || off >= b_end {
                         continue;
                     }
-                    let records = &fixups[parts[p].clone()];
+                    let records = &parts[p];
                     let first = b_start.saturating_sub(off) / FIXUP;
                     let last = b_end.saturating_sub(off).div_ceil(FIXUP).min(records.len());
-                    for (r, fixup) in records[first..last].iter().enumerate() {
-                        let rec_start = off + (first + r) * FIXUP;
+                    for r in first..last {
+                        let fixup = &fixups[records.start + r];
+                        let rec_start = off + r * FIXUP;
                         copy_overlap(dst, b_start, b_end, rec_start, &fixup_bytes(fixup));
                     }
                 }
@@ -608,12 +650,12 @@ impl<Text: TextBand> Image<Text> {
 
         for (fixups, parts, id) in [
             (
-                plan.text_fixups.as_ref(),
+                &plan.text_fixups,
                 &plan.text_fixups_parts,
                 SectionId::TextFixups,
             ),
             (
-                plan.data_fixups.as_ref(),
+                &plan.data_fixups,
                 &plan.data_fixups_parts,
                 SectionId::DataFixups,
             ),
@@ -629,10 +671,8 @@ impl<Text: TextBand> Image<Text> {
             let mut cursor = 0usize;
             for (off, slot, p) in order {
                 sink.zeros(off - cursor)?;
-                let records = &fixups[parts[p].clone()];
-                for fixup in records {
-                    sink.write_all(&fixup_bytes(fixup))?;
-                }
+                let records = &parts[p];
+                sink.fixups(fixups, records.clone())?;
                 sink.zeros(slot - FIXUP * records.len())?;
                 cursor = off + slot;
             }
@@ -811,8 +851,8 @@ impl<Text: TextBand> Image<Text> {
                 let digest = composed_root(&front, root);
                 write_front_and_table(out, &front, &st.table, &file)?;
                 st.id = next_write_id();
-                st.order = order;
                 st.geometry = plan.geometry;
+                st.order = order;
                 st.digest = digest;
                 *state = Some(st);
                 return Ok(Written {
@@ -843,6 +883,7 @@ impl<Text: TextBand> Image<Text> {
                 .as_ref()
                 .map(|(st, mask)| (st.table.as_slice(), mask.as_slice())),
             sparse,
+            position: None,
             blocks: file.blocks().collect(),
             next: 0,
             buf: Vec::with_capacity(BLOCK),
@@ -878,10 +919,10 @@ impl<Text: TextBand> Image<Text> {
         let digest = composed_root(&front, root);
         write_front_and_table(out, &front, &table, &file)?;
         *state = Some(WriteState {
+            geometry: plan.geometry,
             order,
             id: next_write_id(),
             file,
-            geometry: plan.geometry,
             table,
             merkle,
             digest,
