@@ -323,11 +323,43 @@ def check_task_session(compiler, units, x86, arm, x86_image, arm_image):
         raise SystemExit("extra task session response")
 
 
+def std_sources(driver):
+    manifest = json.loads((driver.parent / "hirsel-core-toolchain.json").read_text())
+    return driver.parent / manifest["products"]["std"] / "sources/std"
+
+
+def check_zstd(compiler, kit, std, work):
+    """Run a complete checksummed frame and its one-bit corruption in Direct."""
+    units = []
+    for path in sorted(std.glob("*.hirsel")):
+        module = path.stem.partition("-")[0]
+        if module in ("crc32", "flate", "zstd", "zstd_encode"):
+            units.append(("std." + module, path.read_bytes()))
+    units.append(("main", rb"""pub fn main() -> i64 {
+    let frame = b"\x28\xb5\x2f\xfd\x24\x05\x29\x00\x00hello\xa3\x6d\x9f\x88"
+    let mut d = std.zstd.decoder(5, 5, None())
+    let mut out: Bytes = list.with_capacity(5)
+    let Ok(step) = std.zstd.decode_step(mut d, mut out, frame, 0, list.len(frame)) else {
+        fail("decode")
+    }
+    assert(step.stop == Done && step.consumed == 18 && step.produced == 5)
+    assert(out == b"hello")
+    let bad_sum = b"\x28\xb5\x2f\xfd\x24\x05\x29\x00\x00hello\xa3\x6d\x9f\x89"
+    let mut bad = std.zstd.decoder(5, 5, None())
+    let mut sink: Bytes = list.with_capacity(5)
+    let Error(Checksum()) = std.zstd.decode_step(mut bad, mut sink, bad_sum, 0, list.len(bad_sum)) else {
+        fail("expected checksum error")
+    }
+    42
+}
+"""))
+    program = standalone(compiler, kit, units, [], work / "zstd-direct")
+    expect(subprocess.run([program], capture_output=True), 42, b"")
+
+
 def check_task_graphs(driver, compiler, kit, work, *, arm=None, arm_runner=()):
     """Check the whole module and compare live, isolated Tasks roots."""
-    manifest = json.loads((driver.parent / "hirsel-core-toolchain.json").read_text())
-    std = driver.parent / manifest["products"]["std"] / "sources/std"
-    library = (std / "exec.hirsel").read_bytes()
+    library = (std_sources(driver) / "exec.hirsel").read_bytes()
 
     def direct(mode, source):
         return subprocess.run([compiler, mode, f"std.exec:{len(library)}", f"main:{len(source)}"],
@@ -651,7 +683,9 @@ pub fn main(t: Tasks, e: Exec, c: Clock) -> Result[(), Exit] waits {
 
 
 def check_process(compiler, kit, work):
-    check_task_graphs(Path(os.environ["HIRSEL_PREPARED_INSTALL"]).resolve() / "hirsel", compiler, kit, work)
+    driver = Path(os.environ["HIRSEL_PREPARED_INSTALL"]).resolve() / "hirsel"
+    check_zstd(compiler, kit, std_sources(driver), work)
+    check_task_graphs(driver, compiler, kit, work)
     tool = standalone(compiler, kit, [("main", Path("tools/target-shell/child.hirsel").read_bytes())],
                       ["--dir", ".", "--grant", "Env=INPUT,FIXED"], work / "tool")
     pin = hashlib.sha256(tool.read_bytes()).hexdigest().upper()
