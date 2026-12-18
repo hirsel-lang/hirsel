@@ -1,5 +1,5 @@
-"""Measure serial calls from a Hub Place to its class child over a Tier 0 link, a Tier 1
-link and the public route."""
+"""Measure serial calls from a Hub Place to its class child over a Tier 0 link and a Tier 1
+link, and to a separately hosted Place over ordinary Wire."""
 
 import argparse
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -36,14 +36,17 @@ BUILD_LIMIT = 2147483648
 NETWORK = "Net=Listen 127.0.0.0/8 0-65535;Connect 127.0.0.0/8 1024-65535"
 SOURCES = ("hirsel.hcfg", "place.hirsel", "probe.hirsel", "workload.hirsel", "link_laws.hirsel")
 # The carrier each arm's launcher must mint for the caller's one link; the public arm mints none.
+# The hosted callee shares the caller's tenant pool, so no arm adds a process for it.
 MINTED = {"tier0": "Tier 0", "tier1": "Tier 1", "public": None}
 MINT = re.compile(r"^hirsel host: link to registration (\d+): (Tier [01])$")
 METHOD = {
-    "version": 3, "warmup": WARMUP, "samples": SAMPLES,
+    "version": 4, "warmup": WARMUP, "samples": SAMPLES,
     "near_memory": BUILD_LIMIT, "apart_memory": BUILD_LIMIT,
     "publication": "kit sources and locked recipe hashes, published in the deployment's compiler cache",
-    "placement": "Hub caller; callee a class child, packed beside it (tier0, public) or in its own process (tier1)",
-    "transport": "serial warm Wire over a places.wire link (tier0, tier1) or the public loopback route (public)",
+    "placement": "Hub caller; callee a class child, packed beside it (tier0) or in its own process (tier1), "
+                 "or a separately hosted Place packed beside it (public)",
+    "transport": "serial warm Wire over a places.wire link (tier0, tier1) "
+                 "or TCP to the hosted callee's own loopback listener (public)",
     "disk": "Directory", "place_backend": "cranelift",
     "value": "seeded u64 cell", "probe_poll_ms": 10,
     "durability": "durable caller step, recovered callee write, durable caller fold",
@@ -60,7 +63,7 @@ def write_json(path, value):
 
 
 def publish(hirsel, work, env, *, laws=False):
-    """Check the Place sources staged in `work` and publish both recipes into its code store.
+    """Check the Place sources staged in `work` and publish the three recipes into its code store.
 
     A recipe that uses core work cursors assembles only against the compiler cache that
     checked its sources, so the launcher must run under this same `env`."""
@@ -77,6 +80,8 @@ def publish(hirsel, work, env, *, laws=False):
         "caller": [*place, "--entry", "local/cross_place@1/place/caller", "--grant", NETWORK,
                    "--grant", "Telemetry", "--grant", "Process", "--grant", "Stderr"],
         "callee": [*place, "--entry", f"local/cross_place@1/place/{callee}", *law_grants],
+        "control": [*place, "--entry", "local/cross_place@1/place/control", "--grant", NETWORK,
+                    "--grant", "Telemetry", "--grant", "Process", "--grant", "Stderr"],
     }
     for name, command in recipes.items():
         recipes[name] = subprocess.check_output(command, cwd=work, env=env, text=True).strip()
@@ -85,7 +90,7 @@ def publish(hirsel, work, env, *, laws=False):
 
 
 def prepare(toolchain, kit, *, laws=False):
-    """Build the release probe and lock both recipes with the staged release toolchain."""
+    """Build the release probe and lock the three recipes with the staged release toolchain."""
     kit.mkdir()
     prefix = kit / "toolchain"
     shutil.copytree(toolchain, prefix, symlinks=True)
@@ -118,27 +123,29 @@ def inputs(kit, locked):
     wire.require(locked["suite"] == "cross-place" and locked["peers"] == {}, "foreign cross-Place kit")
     for image in ("toolchain/hirsel", "probe"):
         wire.require(os.access(kit / image, os.X_OK) and image in locked["files"], f"missing {image}")
-    recipes = wire.decode((kit / "recipes.json").read_bytes())
-    wire.object_fields(recipes, {"caller", "callee"})
-    for name, recipe in recipes.items():
-        wire.digest(recipe, f"{name} recipe")
     if locked["identities"] != METHOD:
         raise nightly.IncompatibleMethod("foreign cross-Place method")
     if not {"recipes.json", *(f"source/{name}" for name in SOURCES)} <= locked["files"].keys():
         raise nightly.IncompatibleMethod("recipes or their sources are not locked")
+    recipes = wire.decode((kit / "recipes.json").read_bytes())
+    wire.object_fields(recipes, {"caller", "callee", "control"})
+    for name, recipe in recipes.items():
+        wire.digest(recipe, f"{name} recipe")
     return {row: (digest((row, METHOD)), None) for row in ROWS}
 
 
 def render_app():
-    """The Hub caller and the callee Template its two classes pin: `near` births share the
-    caller's tenant pool, `apart` births run in their own process."""
+    """The Hub caller, the callee Template its two classes pin, and the hosted callee: `near`
+    births share the caller's tenant pool, `apart` births run in their own process."""
     return (
         'pub fn compose() -> app.App {\n'
         '    let caller = app.place("caller", "caller")\n'
         '    let callee = app.template("callee", "callee")\n'
+        '    let control = app.place("control", "control")\n'
         '\n'
         '    app.new("cross-place", [\n'
         '        app.host(caller),\n'
+        '        app.host(control),\n'
         f'        app.class(caller, "near", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: {METHOD["near_memory"]}u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),\n'
         f'        app.class(caller, "apart", app.pinned(callee), app.ClassPolicy(children: 1u64, memory: {METHOD["apart_memory"]}u64, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),\n'
         '    ])\n'
@@ -157,11 +164,12 @@ def stage_app(directory, *, laws=False):
     if laws:
         grants += ', Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)), Process, Stderr, Telemetry'
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["caller", "callee"])\n')
+    (directory / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["caller", "callee", "control"])\n')
     (directory / "app.hirsel").write_text(render_app())
     for member, pkg_name, program in (
         ("caller", "local/cross_place_caller", "Program()"),
         ("callee", "local/cross_place_callee", f"Program(grants: Some([{grants}]))"),
+        ("control", "local/cross_place_control", "Program()"),
     ):
         member_dir = directory / member
         member_dir.mkdir(exist_ok=True)
@@ -173,7 +181,7 @@ def stage_app(directory, *, laws=False):
 
 
 def deploy(hirsel, state, work, env, recipes, code, *, laws=False):
-    """Deploy the App and wait for the caller to serve; returns its Wire port."""
+    """Deploy the App and wait for both hosted Places to serve; returns their Wire ports."""
     from operator_fixture import pin_host
     from tools.tests.fleet_deploy_delivery import address, until
 
@@ -181,20 +189,24 @@ def deploy(hirsel, state, work, env, recipes, code, *, laws=False):
     pin_host(state, pin)
     app_dir = work / "app"
     stage_app(app_dir, laws=laws)
-    addr = address()
+    addr, control = address(), address()
     command = [
         hirsel, "deploy", app_dir,
         "--recipe", f'caller={recipes["caller"]}',
         "--recipe", f'callee={recipes["callee"]}',
+        "--recipe", f'control={recipes["control"]}',
         "--code-store", code, "--context", pin,
         "--set", f"deploy.tenant.caller={TENANT}",
         "--set", "deploy.trusted.caller=true",
         "--set", f"deploy.listen.caller={addr}",
+        "--set", f"deploy.tenant.control={TENANT}",
+        "--set", "deploy.trusted.control=true",
+        "--set", f"deploy.listen.control={control}",
         "--wait", "--json",
     ]
     done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)
     wire.require(done.returncode in (0, 75), f"the App deploy failed: {done.stdout} {done.stderr}")
-    # The caller's creation, then its first admission, wait on the operator's approval.
+    # Each creation, then the caller's first admission, waits on the operator's approval.
     for row in json.loads(done.stdout)["result"]["roots"]:
         while row["outcome"]["kind"] == "AwaitDecision":
             stage = row["result"]["facts"]["stage"]
@@ -205,15 +217,16 @@ def deploy(hirsel, state, work, env, recipes, code, *, laws=False):
                                      input=doc, env=env, capture_output=True, text=True, timeout=1800)
             wire.require(decided.returncode in (0, 75), f"the {stage} decision failed: {decided.stdout} {decided.stderr}")
             row = json.loads(decided.stdout)
-        wire.require(row["outcome"]["kind"] == "Completed", f"the caller did not install: {row}")
+        wire.require(row["outcome"]["kind"] == "Completed", f"a hosted Place did not install: {row}")
 
-    def serving():
-        got = subprocess.check_output([hirsel, "status", "--group", "caller", "--context", pin, "--json"],
+    def serving(group):
+        got = subprocess.check_output([hirsel, "status", "--group", group, "--context", pin, "--json"],
                                       env=env, timeout=15)
         return json.loads(got)["result"]["health"] == "Serving"
 
-    until("the caller did not reach Serving", serving)
-    return int(addr.rsplit(":", 1)[1])
+    for group in ("caller", "control"):
+        until(f"the {group} did not reach Serving", lambda: serving(group))
+    return tuple(int(each.rsplit(":", 1)[1]) for each in (addr, control))
 
 
 def placement(host, arm):
@@ -266,15 +279,16 @@ def deployment(kit, output, env, disk_root, place_cpu=None, *, gate_writes=False
         if place_cpu is not None:
             command = ["taskset", "-c", str(place_cpu), *command]
         host = stack.enter_context(process(command, env, state / "operator.sock", stderr=log))
-        port = deploy(hirsel, state, work, env, recipes, work / "code", laws=laws)
-        yield host, port, work, env, gate
+        port, control = deploy(hirsel, state, work, env, recipes, work / "code", laws=laws)
+        yield host, port, control, work, env, gate
 
 
 def session(kit, output, arm, warmup, samples, env, disk_root, place_cpu, activity):
-    with deployment(kit, output, env, disk_root, place_cpu) as (host, port, work, env, _gate):
+    with deployment(kit, output, env, disk_root, place_cpu) as (host, port, control, work, env, _gate):
         with (output / "stdout").open("wb") as out, (output / "stderr").open("wb") as err:
             with activity(arm) if activity else nullcontext():
-                subprocess.run([kit / "probe", str(port), arm, str(warmup), str(samples)], cwd=work, env=env,
+                subprocess.run([kit / "probe", str(port), arm, str(warmup), str(samples), str(control)],
+                               cwd=work, env=env,
                                stdout=out, stderr=err, timeout=120, check=True)
         packed, own = placement(host, arm)
         carriers = minted((output / "launcher.log").read_text(errors="replace"))
@@ -413,7 +427,7 @@ def in_flight(kit, host, port, work, env, case, gate):
 def check_deployed_links(kit, output, cases, disk_root, *, gate_writes):
     errors = []
     with deployment(kit, output, os.environ.copy(), disk_root, laws=True,
-                    gate_writes=gate_writes) as (host, port, work, env, gate):
+                    gate_writes=gate_writes) as (host, port, _control, work, env, gate):
         log = output / "launcher.log"
         for case in cases:
             before = len(opens(log.read_text()))

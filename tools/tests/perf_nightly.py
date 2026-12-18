@@ -118,7 +118,7 @@ def cross_place_kit(kit, commit):
     for image in images:
         executable(image, commit)
     recipes = kit / "recipes.json"
-    recipes.write_text(json.dumps({"caller": "4" * 64, "callee": "5" * 64}))
+    recipes.write_text(json.dumps({"caller": "4" * 64, "callee": "5" * 64, "control": "6" * 64}))
     manifest = {"suite": "cross-place", "peers": {}, "identities": cross_place_bench.METHOD,
                 "files": {p.relative_to(kit).as_posix(): digest_file(p) for p in [*images, recipes]}}
     (kit / "kit.json").write_text(json.dumps(manifest))

@@ -420,7 +420,11 @@ class KitAgreementTest(unittest.TestCase):
         def change_method(manifest):
             manifest["identities"]["version"] = 0
 
-        self.change_manifest(self.base["cross-place"], change_method)
+        # The parent's kit predates the hosted callee: it locks an earlier method and two recipes.
+        recipes = self.plans / self.base["cross-place"]["path"] / "recipes.json"
+        recipes.write_text(json.dumps({"caller": "4" * 64, "callee": "5" * 64}))
+        self.change_manifest(self.base["cross-place"],
+                             lambda m: (change_method(m), m["files"].update({"recipes.json": digest_file(recipes)})))
         self.change_manifest(self.base["frames"], lambda m: m["identities"]["frames"].update(timing="different"))
         plan = write_plan(self.plans, self.base, self.head)
         result = perf_pair.acquire(plan, None, preflight=True)

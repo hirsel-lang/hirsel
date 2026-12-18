@@ -2,13 +2,17 @@
 
 The nightly board runs two workloads over three carriers. The caller is a Hub
 Place that holds two classes of the callee Template: `near` children share the
-caller's pack host, and `apart` children run in their own process. The probe
-drives the caller over ordinary Wire through its loopback listener, which the
-deploy binds on a concrete port. The caller then calls its callee:
+caller's pack host, and `apart` children run in their own process. The App also
+hosts the same callee as a Place of its own, packed in the caller's tenant pool
+with its own loopback listener. The probe drives the caller over ordinary Wire
+through its loopback listener, which the deploy binds on a concrete port. The
+caller then calls its callee:
 
 - `tier0` opens a `places.wire` link to the `near` child (a Tier 0 carrier).
 - `tier1` opens a `places.wire` link to the `apart` child (a Tier 1 carrier).
-- `public` dials the `near` child's `Reach.base` with `route()`, the control.
+- `public` dials the hosted callee's listener with `route()`, the control.
+
+A class child has no public route, so the control cannot be the `near` child.
 
 Each Place keeps a Directory Store. The Place recipes use Cranelift from the
 release toolchain to reduce cold assembly time before each measured window.
@@ -39,14 +43,14 @@ the extra durable path, including the callee's mutation work. The probe keeps
 per-call timestamps in addition to the p50 and p99 metrics.
 
 Build the pinned kit with `root//bench/perf-canary:board-cross-place` on
-`//tools/buck2:release`. The kit locks the Place sources and both recipe
+`//tools/buck2:release`. The kit locks the Place sources and the three recipe
 hashes, and carries no code store: a recipe that uses core work cursors
 assembles only against the compiler cache that checked its sources. Each
 deployment checks the kit's sources with the kit's toolchain, requires the
-two locked hashes, and gives the launcher that same cache.
+three locked hashes, and gives the launcher that same cache.
 
-The row contracts hash the method: its version, both class memory allowances
-and the publication mode. A kit locked under another method is refused. For a private local integration smoke, run
+The row contracts hash the method: its version, both class memory allowances,
+the publication mode, and each arm's placement and transport. A kit locked under another method is refused. For a private local integration smoke, run
 `python3 bench/cross-place/cross_place_bench.py smoke KIT OUTPUT`. It runs
 two warmup and three measured calls per workload and arm. The smoke needs
 local loopback sockets and a disk-backed temporary directory.
