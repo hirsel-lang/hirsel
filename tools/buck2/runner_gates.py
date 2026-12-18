@@ -57,8 +57,8 @@ RUNNER_R0_SPLITS = (
         for eng in ("cranelift", "llvm")
     ),
     *(
-        (f"core-runner-r0-crash-{sub}-{eng}", f"r0-crash-{sub}", (eng,), True, True, False,
-         {"HIRSEL_STORE_CRASH_RUNTIME": "//:core-store-crash-runtime"}, ())
+        (f"core-runner-r0-crash-{sub}-{eng}", f"r0-crash-{sub}", (eng,), True, False, False,
+         RUNNER_PLACES_ENV, ())
         for sub in ("cross", "order")
         for eng in ("cranelift", "llvm")
     ),

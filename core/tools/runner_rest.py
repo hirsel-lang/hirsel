@@ -304,6 +304,15 @@ def front_selection(root, part, cases, engine):
     return selected
 
 
+def executed_tests(result):
+    try:
+        envelope = json.loads(result.stdout)
+        body = envelope.get('result') if isinstance(envelope, dict) and envelope.get('v') == 2 else envelope
+        return {t['definition']: t for t in (body or {}).get('tests', [])}
+    except ValueError:
+        return {}
+
+
 def front_part(args, part):
     root = args.root.resolve()
     engines = args.backend or FRONT_ENGINES
@@ -321,12 +330,7 @@ def front_part(args, part):
             for _, law in selected:
                 command += ['--exact', f'runner@1/runner/{law}']
             result = run_case(f'front {part}', engine, command, capture_output=True, text=True)
-            try:
-                envelope = json.loads(result.stdout)
-                body = envelope.get('result') if isinstance(envelope, dict) and envelope.get('v') == 2 else envelope
-                tests = {t['definition']: t for t in (body or {}).get('tests', [])}
-            except ValueError:
-                tests = {}
+            tests = executed_tests(result)
             for name, law in selected:
                 test = tests.get(f'runner@1/runner/{law}')
                 passed = test is not None and test.get('source') == 'executed' and test.get('passed') is True

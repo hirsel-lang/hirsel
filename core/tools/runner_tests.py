@@ -17,10 +17,10 @@ from runner_host import runner_idle_stop
 from runner_host_laws import HOST_LAWS, host_law, install_child_law
 from runner_rest import (
     ADMISSION_PART_GROUPS, ALL_PARTS, CALLS, EVAL_CALL_PARTS, EVAL_ONLY_PARTS, NATIVE_ENGINES, R1_CRASH_LAWS,
-    build_partitions, c_compiler, case_refusal, counting_cc, crash_part, front_part, no_jwt_at_rest, no_secret_at_rest, split_subs,
+    build_partitions, c_compiler, case_refusal, counting_cc, crash_part, executed_tests, front_part, no_jwt_at_rest, no_secret_at_rest,
+    split_subs,
 )
 from std_native import ROOT, simulation_support
-from store_crash_tests import checked, run_crashes
 from store_tests import crash_inputs, place_fixture, runner_inputs, runner_manifest as manifest, split_entry
 
 
@@ -300,24 +300,30 @@ def l10_holds(values):
     return None not in (bi, br, ei, er) and 0 not in (bi, br, ei, er) and bi == ei and br != er
 
 
-CRASHES = ('runner-cross', 'runner-order')
-POISON = 'poison-segment'
+CRASHES = {'runner-cross': 'runner_cross_cuts', 'runner-order': 'runner_order_cuts'}
+POISON = 'runner_poison_segment'
 STOP_CASES = ('runner-deadline', 'runner-stop-early', 'runner-stop-twice')
 
 
-def crashes(args, root, work, engine, name, scenarios=CRASHES, include_poison=True):
-    inputs_path = manifest(root, work, 'crash_' + name, crash=True)
-    env = dict(os.environ)
-    env['LD_LIBRARY_PATH'] = ':'.join([str(root / 'tools/buck2/toolchains/llvm-files/lib'),
-                                       env.get('LD_LIBRARY_PATH', '')])
-    build = work / f'crash_{name}'
-    build.mkdir()
-    rows = run_crashes(root, args.compiler, args.crash_runtime, args.cc, inputs_path, build, engine,
-                       entry='hirsel.ai/store_crash@1/runner_crash/main', scenarios=scenarios, environment=env,
-                       adapter='runner_crash.c')
-    if include_poison:
-        for scenario in (POISON, 'provider-concurrent'):
-            checked([str(build / (engine + '-crash') / 'store'), scenario, 'count'], env, engine=engine, fixture=True)
+def crashes(args, root, engine, scenarios=CRASHES, include_poison=True):
+    laws = [CRASHES[s] for s in scenarios] + ([POISON] if include_poison else [])
+    definitions = [f'hirsel.ai/store_crash@1/runner_crash/{law}' for law in laws]
+    with tempfile.TemporaryDirectory(prefix='hirsel-runner-crash-', dir=os.environ.get('HIRSEL_OPERATOR_TEST_ROOT')) as tmp:
+        command = [str(args.compiler.resolve()), 'test', str(root / 'core/programs/store-crash'),
+                   '--libraries', str(root / 'core'), '--source-core', '--source-std', '--backend', engine,
+                   '--store', tmp, '--json', '--test-timeout', '600']
+        if args.runtime:
+            command += ['--runtime', str(args.runtime.resolve())]
+        for definition in definitions:
+            command += ['--exact', definition]
+        result = run_case('runner crash laws', engine, command, capture_output=True, text=True)
+    tests = executed_tests(result)
+    rows = []
+    for law, definition in zip(laws, definitions):
+        test = tests.get(definition)
+        if test is None or test.get('source') != 'executed' or test.get('passed') is not True:
+            raise RuntimeError(f'{law}: {test or (result.stdout[-2000:] + result.stderr[-2000:])}')
+        rows.append(dict(law=law, passed=True))
     return rows
 
 def drain_deadline(args, root, work, engine, name, runner=None, part='deadline'):
@@ -744,7 +750,7 @@ def main():
                     if not r['passed']:
                         print('FAIL', json.dumps(r)[:4000])
                 return int(not rows or any(not result['passed'] for result in rows))
-        if natives and (active_crashes or do_r0_crash) and not (args.compiler and args.crash_runtime):
+        if natives and active_crashes and not (args.compiler and args.crash_runtime):
             p.error('crash laws require --compiler and --crash-runtime')
         for crash_part_name, law in active_crashes.items():
             for engine in natives:
@@ -919,7 +925,7 @@ def main():
                     scenarios = tuple(s for s, on in (('runner-cross', do_r0_crash_cross), ('runner-order', do_r0_crash_order)) if on)
                     try:
                         row(engine=engine, law='l1_crash', passed=True,
-                            result=crashes(args, root, work, engine, engine, scenarios=scenarios, include_poison=do_r0_crash_cross))
+                            result=crashes(args, root, engine, scenarios=scenarios, include_poison=do_r0_crash_cross))
                     except RuntimeError as error:
                         row(engine=engine, law='l1_crash', passed=False, result=str(error)[-2000:])
     if args.report:
