@@ -158,6 +158,7 @@ def exercise(state):
         assert invoke("test", "app", "--list", "--filter", "pass") == (0, b"local/app@1/laws/pass_answer\n", b"")
         status, out, err = invoke("test", "app", "--list", "--filter", "absent")
         assert status == 1 and out == b"" and b"absent" in err, (status, out, err)
+        assert invoke("test", "app", "--filter", "absent") == (status, out, err)
         for op in ("run", "test"):
             status, out, err = invoke(op, "app")
             assert status == 70 and out == b"", (op, status, err)

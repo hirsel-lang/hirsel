@@ -14,7 +14,17 @@ type Planned {
     standard: bool
 }
 
-type Goal = Check | Build(String) | Workspace | Listing(List[String])
+type Goal = Check | Build(String) | Workspace | Listing(List[String]) | Suite(List[String]) | Main(List[String])
+
+pub type Launched = Entry(List[String]) | Selected(List[String])
+
+pub type Handoff {
+    member: String,
+    capture: Bytes,
+    launched: Launched
+}
+
+pub type Served = Shown(render.Output) | Handed(Handoff)
 
 const CHUNK: u64 = 65536
 
@@ -212,12 +222,16 @@ fn member(request: parse.Request) -> Option[String] {
 
 fn goal(commands: List[table.Command], request: parse.Request) -> Option[Goal] {
     let name = view commands[request.command].name
-    if !list.is_empty(request.arguments) { return None }
     if name == "check" && list.is_empty(request.options) { return Some(Check) }
     if name == "check" && list.len(request.options) == 1
         && commands[request.command].options[request.options[0].option].names[0] == "--workspace" {
         return Some(Workspace)
     }
+    if name == "run" {
+        if !list.is_empty(request.options) { return None }
+        return Some(Main(clone(request.arguments)))
+    }
+    if !list.is_empty(request.arguments) { return None }
     if name == "test" { return listing(commands, request) }
     if name != "build" { return None }
     let mut output = "program"
@@ -243,28 +257,44 @@ fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal
         list.push(mut words, clone(flag))
         list.push(mut words, clone(value))
     }
-    if !listed { return None }
+    if !listed { return Some(Suite(take words)) }
     Some(Listing(take words))
 }
 
-fn compile(d: Dir, t: Dir, e: Exec, name: String, goal: Goal) -> render.Output waits {
+fn names(raw: Bytes) -> List[String] {
+    let shown = text(clone(raw))
+    let mut out: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == b'\n' {
+            if i > start { list.push(mut out, clone(string.slice(shown, start, i))) }
+            start = i + 1
+        }
+    }
+    out
+}
+
+fn compile(d: Dir, t: Dir, e: Exec, name: String, goal: Goal) -> Served waits {
     let tests = match goal {
-        Listing(_) => true,
+        Listing(_) | Suite(_) => true,
         _ => false,
     }
     let planned = match plan(d, e, name, tests) {
         Ok(take p) => take p,
-        Error(take o) => return take o,
+        Error(take o) => return Shown(take o),
+    }
+    if let Main(arguments) = goal {
+        return Handed(Handoff(member: clone(name), capture: clone(planned.capture), launched: Entry(clone(arguments))))
     }
     let library = match standard(t, planned.standard) {
         Ok(take s) => take s,
-        Error(take o) => return take o,
+        Error(take o) => return Shown(take o),
     }
     let mut words: List[String] = list.new()
     let mut data: Bytes = list.new()
     let mode = match goal {
         Build(_) => "standalone",
-        Listing(_) => "test",
+        Listing(_) | Suite(_) => "test",
         _ => "check",
     }
     list.push(mut words, mode)
@@ -276,18 +306,21 @@ fn compile(d: Dir, t: Dir, e: Exec, name: String, goal: Goal) -> render.Output w
         list.push(mut words, "\(list.len(s.data))")
         list.push(mut words, clone(s.pin))
     }
-    if let Listing(selection) = goal {
-        list.push(mut words, "--list")
-        for w in selection { list.push(mut words, clone(w)) }
+    match goal {
+        Listing(selection) | Suite(selection) => {
+            list.push(mut words, "--list")
+            for w in selection { list.push(mut words, clone(w)) }
+        },
+        _ => (),
     }
     if let Build(_) = goal {
         let shell = match toolchain(t, "shell") {
             Ok(take b) => take b,
-            Error(take o) => return take o,
+            Error(take o) => return Shown(take o),
         }
         let descriptor = match digest(t, "descriptor") {
             Ok(take s) => take s,
-            Error(take o) => return take o,
+            Error(take o) => return Shown(take o),
         }
         list.push(mut words, "--shell")
         list.push(mut words, "\(list.len(shell))")
@@ -299,19 +332,24 @@ fn compile(d: Dir, t: Dir, e: Exec, name: String, goal: Goal) -> render.Output w
     list.append(mut data, planned.capture)
     let answer = match call(e, words, data) {
         Ok(take a) => take a,
-        Error(take o) => return take o,
+        Error(take o) => return Shown(take o),
     }
-    if answer.status != 0 { return refused(take answer) }
+    if answer.status != 0 { return Shown(refused(take answer)) }
     let Answer(status: _, out: take out, err: take err) = take answer
     match goal {
         Build(path) => {
-            if list.is_empty(out) { return failed("the development driver built no executable") }
+            if list.is_empty(out) { return Shown(failed("the development driver built no executable")) }
             if let Error(_) = std.file.write(d, clone(path), out) {
-                return render.Output(status: 1, out: "", err: "hirsel: cannot write \(path)\n")
+                return Shown(render.Output(status: 1, out: "", err: "hirsel: cannot write \(path)\n"))
             }
-            render.Output(status: 0, out: "", err: text(take err))
+            Shown(render.Output(status: 0, out: "", err: text(take err)))
         },
-        _ => render.Output(status: 0, out: text(take out), err: text(take err)),
+        Suite(_) => {
+            let selected = names(out)
+            if list.is_empty(selected) { return Shown(render.Output(status: 1, out: "", err: "hirsel: \(name) has no tests\n")) }
+            Handed(Handoff(member: clone(name), capture: clone(planned.capture), launched: Selected(take selected)))
+        },
+        _ => Shown(render.Output(status: 0, out: text(take out), err: text(take err))),
     }
 }
 
@@ -347,7 +385,10 @@ fn workspace(d: Dir, t: Dir, e: Exec) -> render.Output waits {
     let mut err = string.new()
     for name in names {
         string.push(mut out, "== \(name)\n")
-        let one = compile(d, t, e, clone(name), Check)
+        let one = match compile(d, t, e, clone(name), Check) {
+            Shown(take o) => take o,
+            Handed(_) => failed("checking \(name) handed off a launch"),
+        }
         string.push(mut out, one.out)
         string.push(mut err, one.err)
         if one.status > status { status = one.status }
@@ -355,9 +396,9 @@ fn workspace(d: Dir, t: Dir, e: Exec) -> render.Output waits {
     render.Output(status: status, out: take out, err: take err)
 }
 
-pub fn serve(d: Dir, t: Dir, e: Exec, commands: List[table.Command], request: parse.Request) -> render.Output waits {
+pub fn serve(d: Dir, t: Dir, e: Exec, commands: List[table.Command], request: parse.Request) -> Served waits {
     let name = clone(commands[request.command].name)
-    let Some(chosen) = goal(commands, request) else { return render.unserved(name) }
+    let Some(chosen) = goal(commands, request) else { return Shown(render.unserved(name)) }
     let whole = match chosen {
         Workspace => true,
         Check => request.positional == None,
@@ -365,10 +406,10 @@ pub fn serve(d: Dir, t: Dir, e: Exec, commands: List[table.Command], request: pa
     }
     if whole {
         if let Some(given) = request.positional {
-            if given != "." && given != "./" { return render.unserved(name) }
+            if given != "." && given != "./" { return Shown(render.unserved(name)) }
         }
-        return workspace(d, t, e)
+        return Shown(workspace(d, t, e))
     }
-    let Some(selected) = member(request) else { return render.unserved(name) }
+    let Some(selected) = member(request) else { return Shown(render.unserved(name)) }
     compile(d, t, e, selected, chosen)
 }
