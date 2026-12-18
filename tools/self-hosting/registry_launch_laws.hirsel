@@ -1,0 +1,156 @@
+fn registry_program() -> AdmittedProgram {
+    AdmittedProgram(root: admitted_root(), entry: entry(), grants: [9, 1, 2, 3])
+}
+
+fn registry_route() -> client_scope.Route {
+    client_scope.Route(target: Registry("https://127.0.0.1"), proxy: None, trust: System)
+}
+
+fn registry_selection() -> RegistrySelection {
+    RegistrySelection(
+        root: admitted_root(),
+        entry: entry(),
+        scope: Live,
+        route: registry_route(),
+        policy: NoProxy,
+        connects: [loopback_rule()],
+        ceiling: None,
+    )
+}
+
+fn refused_registry(
+    program: AdmittedProgram,
+    take selected: RegistrySelection,
+    requested: client_scope.Route,
+) -> Result[(), ()] {
+    let mut issuer = launch_issuer()?
+    let mut floor = fresh_floor()
+    let Error(Invalid()) = activate_registry(
+        program, take selected, requested, mut issuer, mut floor,
+    ) else {
+        return Error(())
+    }
+    assert(issuer.next_run == 1 && issuer.next_unit == 1 && floor == fresh_floor())
+    Ok(())
+}
+
+@test
+fn registry_refuses_substitution_before_issuance() -> Result[(), ()] {
+    let program = registry_program()
+    let mut wrong = registry_program()
+    wrong.entry.body[31] = 4
+    refused_registry(wrong, registry_selection(), registry_route())?
+    wrong = registry_program()
+    wrong.root[0] = 9
+    refused_registry(wrong, registry_selection(), registry_route())?
+    wrong = registry_program()
+    wrong.grants = [9, 1]
+    refused_registry(wrong, registry_selection(), registry_route())?
+    let mut selected = registry_selection()
+    selected.scope = Isolated
+    refused_registry(program, take selected, registry_route())?
+    let mut route = registry_route()
+    route.target = Registry("https://127.0.0.1:444")
+    refused_registry(program, registry_selection(), route)?
+    route = registry_route()
+    route.trust = Roots(b"other")
+    refused_registry(program, registry_selection(), route)?
+    route = registry_route()
+    route.proxy = Some(client.Endpoint(name: "proxy.test", port: 3128, secure: false))
+    refused_registry(program, registry_selection(), route)?
+    let targets: List[client.Route] = [
+        Git("https://127.0.0.1"),
+        Registry("https://127.0.0.1/"),
+        Registry("http://127.0.0.1"),
+    ]
+    for target in targets {
+        let mut bad = registry_selection()
+        bad.route.target = clone(target)
+        let request = clone(bad.route)
+        refused_registry(program, take bad, request)?
+    }
+    let invalid: List[Rule] = [
+        Rule(dir: Connect, prefix: V4(127, 0, 0, 0), bits: 8, ports: (443, 443), reach: Any),
+        Rule(dir: Connect, prefix: V4(127, 0, 0, 2), bits: 32, ports: (443, 443), reach: Any),
+        Rule(dir: Connect, prefix: V4(127, 0, 0, 1), bits: 32, ports: (443, 444), reach: Any),
+        Rule(dir: Listen, prefix: V4(127, 0, 0, 1), bits: 32, ports: (443, 443), reach: Any),
+        Resolve(names: "*"),
+    ]
+    for row in invalid {
+        let mut bad = registry_selection()
+        bad.connects = [clone(row)]
+        refused_registry(program, take bad, registry_route())?
+    }
+    let mut extra = registry_selection()
+    extra.ceiling = Some(loopback_rule())
+    refused_registry(program, take extra, registry_route())?
+    Ok(())
+}
+
+@test
+fn registry_shares_the_issuer_and_keeps_the_connected_port() -> Result[(), ()] {
+    let mut issuer = launch_issuer()?
+    let mut floor = fresh_floor()
+    let previous = issued_unit(mut issuer)?
+    let old = root_grant(previous)
+    let program = registry_program()
+    let Ok(take direct) = activate_registry(
+        program, registry_selection(), registry_route(), mut issuer, mut floor,
+    ) else {
+        return Error(())
+    }
+    let root = root_grant(direct.unit)
+    let peer = Addr(ip: V4(127, 0, 0, 1), port: 443)
+    assert(root.run == 2 && root.unit == 2 && !permits_connect(direct.unit, old, peer))
+    assert(permits_connect(direct.unit, root, peer))
+    let rows = view direct.unit.grants[0].rules
+    assert(list.len(rows) == 2)
+    let Tls(names: "127.0.0.1", ports: (443, 443), trust: SystemPin) = rows[1] else {
+        return Error(())
+    }
+    let mut selected = registry_selection()
+    selected.route.target = Registry("https://origin.test:8443")
+    selected.route.trust = Roots(b"abc")
+    selected.route.proxy = Some(client.Endpoint(name: "proxy.test", port: 3128, secure: false))
+    selected.connects = [
+        Rule(dir: Connect, prefix: V6(0, 0, 0, 0, 0, 0, 0, 1), bits: 128, ports: (3128, 3128), reach: Any),
+    ]
+    selected.ceiling = Some(SocketCeiling(
+        max_recv_bytes: 4096,
+        max_send_bytes: 8192,
+        max_busy_poll_us: 0,
+        allow_tcp_tuning: false,
+        allow_sw_stamps: false,
+        allow_hw_stamps: false,
+        allowed_dscp: 0,
+    ))
+    let requested = clone(selected.route)
+    refused_registry(program, clone(selected), requested)?
+    selected.policy = std.http_client.registry_test_policy("origin.test:8443")
+    refused_registry(program, clone(selected), requested)?
+    selected.policy = std.http_client.registry_test_policy("elsewhere.test")
+    let Ok(take via) = activate_registry(
+        program, take selected, requested, mut issuer, mut floor,
+    ) else {
+        return Error(())
+    }
+    let grant = root_grant(via.unit)
+    assert(grant.run == 3 && grant.unit == 3 && floor == SchedulerFloor(run: 3, unit: 3))
+    assert(!permits_connect(via.unit, grant, peer))
+    let address: Ip = V6(0, 0, 0, 0, 0, 0, 0, 1)
+    assert(permits_connect(via.unit, grant, Addr(ip: address, port: 3128)))
+    assert(!permits_connect(via.unit, grant, Addr(ip: address, port: 8443)))
+    let rules = view via.unit.grants[0].rules
+    assert(list.len(rules) == 4)
+    let Some(limit) = ceiling(via.unit.grants[0]) else { return Error(()) }
+    assert(limit.recv == 4096 && limit.send == 8192 && !limit.tuning)
+    let Resolve(names: "proxy.test") = rules[0] else { return Error(()) }
+    let Tls(names: "origin.test", ports: (3128, 3128), trust: Sha256(digest)) = rules[2] else {
+        return Error(())
+    }
+    // FIPS 180-4, SHA-256("abc").
+    assert(digest == b"\xba\x78\x16\xbf\x8f\x01\xcf\xea\x41\x41\x40\xde\x5d\xae\x22\x23\xb0\x03\x61\xa3\x96\x17\x7a\x9c\xb4\x10\xff\x61\xf2\x00\x15\xad")
+    let via_proxy = client.resolve_proxy(via.policy, via.route.target) ?=> |_| ()
+    assert(via_proxy == requested.proxy && std.http_client.registry_test_header(via.policy))
+    Ok(())
+}
