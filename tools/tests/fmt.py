@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools/buck2'), str(ROOT / 'tools')]
 import ci_gates
 import fmt
+import format_cases
 import lint
 from gate_paths import Changes
 
@@ -130,7 +131,7 @@ sys.exit(index.read_text() != 'current')
         self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         patches = ExitStack()
         self.addCleanup(patches.close)
-        for module in (fmt, lint, ci_gates):
+        for module in (fmt, lint, ci_gates, format_cases):
             patches.enter_context(patch.object(module, 'ROOT', self.root))
         patches.enter_context(patch.object(ci_gates, 'BUCK2', buck))
         patches.enter_context(patch.dict(sys.modules, {'settings_reference': SimpleNamespace(
@@ -686,16 +687,23 @@ class CorpusInventory(Fixture):
             binary.write_bytes(data)
             binary.chmod(0o555)
 
-        def mutate(oracle, paths, blobs, program):
+        def mutate(oracle, paths, blobs, program, project):
             self.assertNotEqual(program, binary)
             publish(b'\x7fELFother')
             self.assertEqual(program.read_bytes(), original)
             return []
 
+        projections = self.write('projections.json', '{}')
+        digest = hashlib.sha256(b'{}').hexdigest()
         argv = ['fmt_corpus.py', 'HEAD', '--formatter', str(self.root / '.buck2/bin/case-formatter'),
-                '--printer', str(binary), '--printer-pin', pin, '--output', str(report)]
+                '--printer', str(binary), '--printer-pin', pin, '--output', str(report),
+                '--config-projections', str(projections), '--config-projections-sha256', digest]
         with patch.object(sys, 'argv', argv), patch.object(fmt_corpus, 'audit_rows', side_effect=mutate) as audit, \
                 patch.object(format_printer, 'printer_inputs', return_value=([], inputs)) as capture:
+            publish(original)
+            with patch.object(sys, 'argv', argv[:-1] + ['0' * 64]), self.assertRaisesRegex(ValueError, 'differ from pin'):
+                fmt_corpus.main()
+            binary.unlink()
             with self.assertRaises(FileNotFoundError):
                 fmt_corpus.main()
             publish(b'\x7fELFother')
@@ -748,8 +756,8 @@ sys.stdout.buffer.write(data.replace(b'( ', b'('))
         }
         paths = {name: b'blob' for name in blobs}
         oracle = self.root / '.buck2/bin/case-formatter'
-        with patch.object(fmt_corpus.ci_gates, 'declared_foreign_sources', return_value={'native.hirsel'}):
-            rows = fmt_corpus.audit_rows(oracle, paths, blobs, printer)
+        with patch.object(format_cases, 'declared_foreign_sources', return_value={'native.hirsel'}):
+            rows = fmt_corpus.audit_rows(oracle, paths, blobs, printer, None)
         self.assertEqual({r['path']: r['outcome'] for r in rows}, {
             'clean.hcfg': 'canonical-drift', 'changed.hcfg': 'oracle-mismatch',
             'refuse.hcfg': 'formatter-refusal', 'unstable.hcfg': 'non-idempotent',
@@ -780,14 +788,43 @@ sys.stdout.buffer.write(data.replace(b'( ', b'('))
         source.write_text('worktree bytes')
         self.write('untracked.hirsel', 'untracked bytes')
 
-        with patch.object(fmt_corpus, 'ci_gates', ci_gates):
-            sha, paths = fmt_corpus.tracked_corpus(candidate)
-            self.assertEqual(sha, candidate)
-            self.assertEqual(set(paths), {
-                'config.hcfg', 'core/front/cases/case.hirsel', 'core/front/cases/deleted.hirsel',
-                'core/front/cases/legacy.hirsel', unusual,
+        sha, paths = fmt_corpus.tracked_corpus(candidate)
+        self.assertEqual(sha, candidate)
+        self.assertEqual(set(paths), {
+            'config.hcfg', 'core/front/cases/case.hirsel', 'core/front/cases/deleted.hirsel',
+            'core/front/cases/legacy.hirsel', unusual,
+        })
+        self.assertEqual(fmt_corpus.committed_bytes(paths)[unusual], original)
+
+    def test_modes_come_only_from_the_pinned_projection_of_the_exact_manifest_bytes(self):
+        manifest = self.write('core/programs/ffi_laws/hirsel.hcfg', 'pkg_v1.Package(foreign: Some(native))\n')
+        projection = {'version': 1, 'root': 'pkg_v1.Package', 'value': {
+            'sources': [('native.hirsel', 'native')],
+            'foreign': {'case': 'Some', 'fields': [[('native', {})]]},
+        }}
+        key = format_cases.hcfg.projection_key('--auto', manifest.read_bytes())
+        raw = json.dumps({key: {'status': 0, 'stdout': json.dumps(projection), 'stderr': ''}}).encode()
+        pinned = self.root / 'pinned.json'
+        pinned.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        # A prepared Buck projection that disagrees must never be consulted.
+        self.write(format_cases.hcfg.PROJECTIONS, '{}')
+        paths = ['core/programs/ffi_laws/hirsel.hcfg', 'core/programs/ffi_laws/native.hirsel',
+                 'core/core/int.hirsel', 'core/front/cases/bad.hirsel']
+        data = {paths[0]: manifest.read_bytes(), paths[1]: b'pub fn f()\n', paths[2]: b'pub fn g()\n',
+                paths[3]: b'// expect: refuse LANG-5 at 1:1\nfn f(\n'}
+        with format_cases.declared_projection(pinned, digest) as project:
+            self.assertEqual(format_cases.corpus(paths, data.__getitem__, project), {
+                paths[0]: ('data', None), paths[1]: ('foreign', None), paths[2]: ('signatures', None),
+                paths[3]: ('source', ('refuse', '// expect: refuse LANG-5 at 1:1')),
             })
-            self.assertEqual(fmt_corpus.committed_bytes(paths)[unusual], original)
+            manifest.write_text('pkg_v1.Package(foreign: None)\n')
+            with self.assertRaisesRegex(ValueError, 'stale config projections'):
+                format_cases.corpus(paths, lambda path: (self.root / path).read_bytes(), project)
+        with self.assertRaisesRegex(ValueError, 'differ from pin'):
+            format_cases.declared_projection(pinned, '0' * 64).__enter__()
+        with self.assertRaises(FileNotFoundError):
+            format_cases.declared_projection(self.root / 'absent.json', digest).__enter__()
 
 
 if __name__ == '__main__':

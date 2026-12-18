@@ -6,7 +6,6 @@ from functools import cache
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -15,11 +14,10 @@ from gate_paths import Changes, ROOT, under, workspace_paths
 
 sys.path.insert(0, str(ROOT / 'tools'))
 from check_ci_reach import check as check_ci_reach
+import format_cases
 from lib import hcfg
 
 
-SOURCE_ROOTS = ('core/core', 'core/std', 'core/front/cases', 'core/programs', 'core/langarena')
-FIXTURE_EXPECTATION = re.compile(r'^\s*//\s*expect:\s*(?:refuse|gap|resource)\b', re.MULTILINE)
 DARWIN_IMPORT_LAW = 'root//:hirsel-core-rt-archives-darwin-import-law'
 
 
@@ -46,56 +44,15 @@ CI_REACH_ROOTS = ('.github', 'tools/ci', 'tools/tests', 'proofs', 'tools/toolcha
 BUCK2 = ROOT / '.buck2/bin/buck2'
 
 
-def is_refusal_fixture(path):
-    """Coordinate-bearing refusal/gap fixtures are input bytes, not formatting targets."""
-    return bool(FIXTURE_EXPECTATION.search((ROOT / path).read_text(errors='replace')))
-
-
 def config_projection(path, schema='--auto'):
     return hcfg.projected(ROOT / path, schema, projections=hcfg.projection_path(ROOT))
 
 
-def declared_foreign_sources(manifests, project):
-    """Every source file its package manifest declares as a foreign module."""
-    foreign = set()
-    for manifest in manifests:
-        projection = project(manifest)
-        document = projection['value']
-        if projection['root'] == 'pkg_v1.Workspace':
-            document = hcfg.option(document['root_package'])
-        if not document:
-            continue
-        for module, _ in hcfg.option(document['foreign']) or []:
-            matches = [source for source, declared in document['sources'] if declared == module]
-            if len(matches) == 1:
-                foreign.add(str(Path(manifest).parent / matches[0]))
-    return foreign
-
-
-def case_mode(path, foreign):
-    file = Path(path)
-    if file.suffix == '.hcfg':
-        return 'data'
-    if path in foreign:
-        return 'foreign'
-    if under(path, 'core/core') and not under(path, 'core/core/tests'):
-        return 'signatures'
-    return 'source'
-
-
 def case_modes(paths):
     """Select changed cases or the full tracked case set, with modes resolved before checking."""
-    candidates = [p for p in paths if p.endswith(('.hirsel', '.hcfg')) and (ROOT / p).is_file()]
-    if not candidates:
-        return {}
-    manifests = [path for path in workspace_paths(ROOT)
-                 if Path(path).name == 'hirsel.hcfg' and (ROOT / path).is_file()]
-    foreign = declared_foreign_sources(manifests, config_projection)
-    return {path: case_mode(path, foreign) for path in candidates
-            if (Path(path).suffix == '.hcfg' or under(path, *SOURCE_ROOTS) or path in foreign)
-            and 'reports' not in Path(path).parts
-            and not (ROOT / path).is_symlink()
-            and not is_refusal_fixture(path)}
+    present = [p for p in paths if (ROOT / p).is_file() and not (ROOT / p).is_symlink()]
+    return format_cases.checked(present, lambda path: (ROOT / path).read_bytes(), config_projection,
+                                [p for p in workspace_paths(ROOT) if (ROOT / p).is_file()])
 
 
 def build_executable(target):

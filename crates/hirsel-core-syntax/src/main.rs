@@ -10,7 +10,7 @@ mod format_audit;
 mod format_oracle;
 
 enum Action {
-    Format(FormatAction),
+    Check,
     Audit(Audit),
 }
 
@@ -18,7 +18,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut paths = vec![];
     let mut action = None;
     let mut mode = None;
-    const USAGE: &str = "usage: hirsel-core-syntax [--check|--write|--audit-original|--audit-rendered] [--foreign|--signatures|--source|--data] FILE...";
+    const USAGE: &str = "usage: hirsel-core-syntax [--check|--audit-original|--audit-rendered] [--foreign|--signatures|--source|--data] FILE...";
 
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
@@ -36,10 +36,9 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     return Err("choose one parse mode".into());
                 }
             }
-            "--check" | "--write" | "--audit-original" | "--audit-rendered" => {
+            "--check" | "--audit-original" | "--audit-rendered" => {
                 let selected = match arg.as_str() {
-                    "--check" => Action::Format(FormatAction::Check),
-                    "--write" => Action::Format(FormatAction::Write),
+                    "--check" => Action::Check,
                     "--audit-original" => Action::Audit(Audit::Original),
                     _ => Action::Audit(Audit::Rendered),
                 };
@@ -59,10 +58,10 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         format_audit::audit(mode, &paths, audit)?;
         return Ok(ExitCode::SUCCESS);
     }
-    if let Some(Action::Format(action)) = action {
+    if let Some(Action::Check) = action {
         let report = format_paths(
             &paths.into_iter().map(|p| (p, mode)).collect::<Vec<_>>(),
-            action,
+            FormatAction::Check,
         )?;
         for path in &report.differing {
             println!("{}", path.display());
@@ -86,9 +85,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
         }
         return Ok(
-            if !report.refused.is_empty()
-                || action == FormatAction::Check && !report.differing.is_empty()
-            {
+            if !report.refused.is_empty() || !report.differing.is_empty() {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS

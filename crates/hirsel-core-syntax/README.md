@@ -49,9 +49,9 @@ optional resource refusal. Check never writes. Write prepares every input first 
 writes nothing when any source refuses, an equivalence check fails or a read fails. A write-time I/O failure is
 returned as an error and may leave earlier files formatted.
 
-The internal binary accepts `--check FILE...` or `--write FILE...` with any one
-parse mode. Check prints differing paths and fails on differences or refusals.
-Write fails on refusals. The public CLI calls the library directly.
+The internal binary accepts `--check FILE...` with any one parse mode. It prints
+differing paths and fails on differences or refusals. The public CLI calls the
+library directly to write.
 
 `tools/buck2/ci_gates.py --cases` checks changed cases in the covered source roots and package
 Foreign modules, plus HCFG files. Full mode also checks unchanged tracked cases.
@@ -64,13 +64,18 @@ recorded compiler and shell hashes. Keep the printed pin separately for the audi
 It covers the executable, the ordered source units, the entry and both manifests.
 
 ```sh
+python3 tools/self-hosting/config_export.py corpus --binding BINDING --binding-sha256 BINDING_SHA --output PROJECTIONS
 python3 tools/self-hosting/format_laws.py COMPILER SHELL DESCRIPTOR ORACLE EDIT.hcfg \
-    --compiler-sha256 COMPILER_SHA --shell-sha256 SHELL_SHA --output PRINTER
-python3 tools/fmt_corpus.py REVISION --formatter ORACLE --printer PRINTER --printer-pin PIN --output REPORT.json
+    --compiler-sha256 COMPILER_SHA --shell-sha256 SHELL_SHA --output PRINTER \
+    --config-projections PROJECTIONS --config-projections-sha256 PROJECTIONS_SHA
+python3 tools/fmt_corpus.py REVISION --formatter ORACLE --printer PRINTER --printer-pin PIN --output REPORT.json \
+    --config-projections PROJECTIONS --config-projections-sha256 PROJECTIONS_SHA
 ```
 
-This audit reads regular `.hirsel` and `.hcfg` blobs from the named commit and uses
-the prepared config projections for those same manifest bytes. The Direct printer
+`tools/format_cases.py` selects every formatter case and its parse mode. The differential and
+audit read manifest projections only from the pinned corpus projection, never from `.buck2`,
+and refuse a missing, changed or stale one before printing. This audit reads regular `.hirsel`
+and `.hcfg` blobs from the named commit and the projections of those same manifest bytes. The Direct printer
 reads both passes on stdin in the mode selected by the manifest and source root.
 The oracle checks the original and both outputs independently. The audit records
 per-file parser mode, refusals, contract failures and canonical drift. Every admitted

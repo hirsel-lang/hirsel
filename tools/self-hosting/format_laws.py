@@ -10,8 +10,8 @@ import tempfile
 
 from registered_shell import expect
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "buck2"))
-import ci_gates
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import format_cases
 from format_printer import printer_inputs, printer_pin, read_printer, verified_printer
 from tools.compiler_cycle.producer import fresh_layout, Refused
 
@@ -37,20 +37,15 @@ def compare(program, oracle, path, mode, invalid=False):
     expect(invoke(first.stdout), 0, reference.stdout)
 
 
-def source_files():
+def source_files(project):
     files = subprocess.check_output(["git", "ls-files", "-z", "*.hirsel", "*.hcfg"]).decode().split("\0")[:-1]
-    manifests = [name for name in files if Path(name).name == "hirsel.hcfg"]
-    foreign = ci_gates.declared_foreign_sources(manifests, ci_gates.config_projection)
-    for name in files:
-        path = Path(name)
-        if path.suffix != ".hirsel" or path.is_symlink():
-            continue
-        fixture = ci_gates.FIXTURE_EXPECTATION.search(path.read_text(errors="replace"))
-        if not fixture or fixture.group().endswith("resource"):
-            yield path, ci_gates.case_mode(name, foreign)
+    regular = [name for name in files if not Path(name).is_symlink()]
+    for name, (mode, fixture) in format_cases.corpus(regular, lambda p: Path(p).read_bytes(), project).items():
+        if name.endswith(".hirsel") and (not fixture or fixture[0] == "resource"):
+            yield Path(name), mode
 
 
-def source_check(program, oracle, sample):
+def source_check(program, oracle, sample, sources):
     cases = [
         b"fn f(){}\n/// doc\nfn g(){}",
         b"fn f(){} // hi\nfn g(){}",
@@ -99,7 +94,7 @@ def source_check(program, oracle, sample):
         compare(program, oracle, sample, mode, True)
     checked = Counter()
     altered = 0
-    for path, mode in source_files():
+    for path, mode in sources:
         compare(program, oracle, path, mode)
         checked[mode] += 1
         raw = path.read_bytes()
@@ -118,7 +113,7 @@ def unindent(raw):
     return b"\n".join(line.lstrip(b" \t") for line in raw.split(b"\n"))
 
 
-def check(program, oracle, work, edits):
+def check(program, oracle, work, edits, sources):
     manifests = subprocess.check_output(["git", "ls-files", "-z", "*.hcfg"]).decode().split("\0")[:-1]
     if not manifests or not edits:
         raise SystemExit("expected tracked manifests and package-edit outputs")
@@ -147,7 +142,7 @@ def check(program, oracle, work, edits):
         compare(program, oracle, sample, "data", data in bad)
     print(f"Direct format: {len(manifests)} manifests, {len(edits)} edits, {altered} reindented, {len(cases)} layouts, "
           f"{len(bad)} refusals, {program.stat().st_size} bytes")
-    source_check(program, oracle, work / "sample.hirsel")
+    source_check(program, oracle, work / "sample.hirsel", sources)
 
 
 if __name__ == "__main__":
@@ -159,13 +154,21 @@ if __name__ == "__main__":
     parser.add_argument("descriptor")
     parser.add_argument("oracle")
     parser.add_argument("edits", nargs="+", type=Path)
+    parser.add_argument("--config-projections", type=Path, required=True,
+                        help="Corpus projections from tools/self-hosting/config_export.py corpus")
+    parser.add_argument("--config-projections-sha256", required=True)
     parser.add_argument("--output", type=Path, help="Keep the verified Direct printer at a new path")
     args = parser.parse_args()
+    try:
+        with format_cases.declared_projection(args.config_projections, args.config_projections_sha256) as project:
+            sources = list(source_files(project))
+    except (OSError, ValueError) as error:
+        sys.exit(f"format_laws: {error}")
     with tempfile.TemporaryDirectory(dir=args.output.parent if args.output else None) as directory:
         shell = args.shell.read_bytes()
         if hashlib.sha256(shell).hexdigest() != args.shell_sha256:
             sys.exit("registered shell digest mismatch")
-        units, inputs = printer_inputs(ci_gates.ROOT)
+        units, inputs = printer_inputs(format_cases.ROOT)
         program = Path(directory) / "format"
         try:
             result = fresh_layout(args.compiler.absolute(), (shell, args.descriptor), units,
@@ -176,8 +179,8 @@ if __name__ == "__main__":
             if hashlib.sha256(image).hexdigest() != result["candidate_sha256"]:
                 sys.exit("formatter changed after layout")
             pin = printer_pin(inputs, image)
-            with verified_printer(ci_gates.ROOT, program, pin) as printer:
-                check(printer, args.oracle, Path(directory), args.edits)
+            with verified_printer(format_cases.ROOT, program, pin) as printer:
+                check(printer, args.oracle, Path(directory), args.edits, sources)
             if args.output:
                 os.link(program, args.output)
                 print(f"Printer pin {pin}")

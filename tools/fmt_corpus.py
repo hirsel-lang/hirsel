@@ -10,12 +10,10 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().with_name('buck2')))
-import ci_gates
+import format_cases
 from format_printer import audit_batch, audit_printed, verified_printer
 
 
-SUFFIXES = ('.hirsel', '.hcfg')
 MODES = ('source', 'signatures', 'foreign', 'data')
 GENERATED = {
     'core/langarena/layout/graph_inputs.hirsel': 'core/langarena/layout/generate.py',
@@ -28,7 +26,7 @@ GENERATED = {
 
 
 def git(*args, data=None):
-    return subprocess.check_output(['git', '--no-replace-objects', *args], cwd=ci_gates.ROOT, input=data)
+    return subprocess.check_output(['git', '--no-replace-objects', *args], cwd=format_cases.ROOT, input=data)
 
 
 def tracked_corpus(revision):
@@ -38,7 +36,7 @@ def tracked_corpus(revision):
         fields, raw_path = entry.split(b'\t', 1)
         mode, kind, oid = fields.split()
         path = os.fsdecode(raw_path)
-        if mode in (b'100644', b'100755') and kind == b'blob' and path.endswith(SUFFIXES):
+        if mode in (b'100644', b'100755') and kind == b'blob' and path.endswith(format_cases.SUFFIXES):
             if path in paths:
                 raise ValueError(f'{sha}: duplicate tree path {path!r}')
             paths[path] = oid
@@ -65,23 +63,15 @@ def committed_bytes(paths):
     return {path: blobs[oid] for path, oid in paths.items()}
 
 
-def original_byte_reason(path, data):
-    if match := ci_gates.FIXTURE_EXPECTATION.search(data.decode(errors='replace')):
-        return match.string[match.start():].strip().splitlines()[0]
-    return None
-
-
-def audit_rows(formatter, paths, blobs, printer):
-    manifests = [path for path in paths if Path(path).name == 'hirsel.hcfg']
-    foreign = ci_gates.declared_foreign_sources(manifests, lambda path: ci_gates.hcfg.projected(
-        ci_gates.ROOT / path, projections=ci_gates.hcfg.projection_path(ci_gates.ROOT), input_bytes=blobs[path]))
+def audit_rows(formatter, paths, blobs, printer, project):
+    cases = format_cases.corpus(paths, blobs.__getitem__, lambda path: project(path, blobs[path]))
     rows = {}
     batches = defaultdict(dict)
     with tempfile.TemporaryDirectory(prefix='hirsel-format-corpus-') as scratch:
         for index, (path, oid) in enumerate(sorted(paths.items())):
             data = blobs[path]
-            original = original_byte_reason(path, data)
-            mode = ci_gates.case_mode(path, foreign)
+            mode, fixture = cases[path]
+            original = fixture and fixture[1]
             rows[path] = {'path': path, 'mode': mode, 'blob': oid.decode()}
             if original:
                 rows[path]['original_byte_reason'] = original
@@ -110,11 +100,15 @@ def main():
     parser.add_argument('--printer', type=Path, required=True, help='Direct printer from format_laws.py')
     parser.add_argument('--printer-pin', required=True, help='Independent printer and source pin from format_laws.py')
     parser.add_argument('--output', type=Path, required=True, help='Per-path JSON outcome report')
+    parser.add_argument('--config-projections', type=Path, required=True,
+                        help='Corpus projections from tools/self-hosting/config_export.py corpus')
+    parser.add_argument('--config-projections-sha256', required=True)
     args = parser.parse_args()
     sha, paths = tracked_corpus(args.revision)
     formatter = args.formatter.resolve(strict=True)
-    with verified_printer(ci_gates.ROOT, args.printer, args.printer_pin) as printer:
-        rows = audit_rows(formatter, paths, committed_bytes(paths), printer)
+    with format_cases.declared_projection(args.config_projections, args.config_projections_sha256) as project, \
+            verified_printer(format_cases.ROOT, args.printer, args.printer_pin) as printer:
+        rows = audit_rows(formatter, paths, committed_bytes(paths), printer, project)
     counts = Counter(Path(path).suffix for path in paths)
     outcomes = Counter(row['outcome'] for row in rows)
     cohorts = Counter(row['mode'] for row in rows if row['outcome'] in ('stable', 'canonical-drift'))
