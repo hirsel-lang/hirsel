@@ -16,7 +16,9 @@ fn internal_route_lease_and_dispatch_agree() {
     assert_eq!(plan(&args(&[publish])), (true, Publish));
     let app = hirsel_compiler::grant::app::WORKER_ARG;
     assert_eq!(plan(&args(&[app])), (true, CheckApp));
-    for name in [compiler::WORKER, compile, publish, app] {
+    let dependencies = hirsel_compiler::grant::dependencies::WORKER_ARG;
+    assert_eq!(plan(&args(&[dependencies])), (true, PlanDependencies));
+    for name in [compiler::WORKER, compile, publish, app, dependencies] {
         assert_eq!(plan(&args(&[name, "extra"])), (false, Pass));
     }
     for name in ["check", "build", "--build-app-image", "toolchain-docs"] {

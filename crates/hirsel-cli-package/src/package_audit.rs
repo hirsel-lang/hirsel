@@ -124,9 +124,16 @@ pub(crate) fn check_with_libraries(
     include_tests: bool,
 ) -> Result<Checked, Failure> {
     let mut checked = Checked::default();
-    let mut driver = Driver::for_package_check(compiler).with_diagnostic_paths(
-        hirsel_core_driver::diagnostics::DiagnosticPaths::from_env(false)?,
-    );
+    let mut driver = Driver::for_package_check(compiler);
+    let cache = if resolved.store.content().is_none() {
+        driver = driver.with_diagnostic_paths(
+            hirsel_core_driver::diagnostics::DiagnosticPaths::from_env(false)?,
+        );
+        let store = hirsel_config_schema::user_config::compiler_store()?;
+        Some((hirsel_core_driver::Store::cas(&store)?, store))
+    } else {
+        None
+    };
     let verified = resolved
         .published
         .iter()
@@ -135,21 +142,31 @@ pub(crate) fn check_with_libraries(
         })
         .map(|(id, root)| (id.compiler_id(), *root))
         .collect();
-    let store = hirsel_config_schema::user_config::compiler_store()?;
-    let cache = hirsel_core_driver::Store::cas(&store)?;
     for (id, member) in &resolved.workspace.members {
         if member.supplied() || selected.is_some_and(|selected| selected != id) {
             continue;
         }
-        let app = resolved.package_dir(
-            id,
-            include_tests,
-            hirsel_core_driver::installation::installed_packages,
+        let app = resolved.package_dir(id, include_tests, || {
+            if cache.is_some() {
+                hirsel_core_driver::installation::installed_packages()
+            } else {
+                Ok(None)
+            }
+        })?;
+        let mut request = CheckRequest::from_app(
+            app,
+            libraries,
+            cache
+                .as_ref()
+                .map_or(Path::new(""), |(_, path)| path.as_path()),
         )?;
-        let mut request = CheckRequest::from_app(app, libraries, &store)?;
         request.inputs.normalise(request.manifest.as_deref());
-        let key = check_key(compiler, &request, &verified)?;
-        if let Some(key) = key
+        let key = if let Some((cache, _)) = &cache {
+            check_key(compiler, &request, &verified)?.map(|key| (cache, key))
+        } else {
+            None
+        };
+        if let Some((cache, key)) = key
             && let Some(bytes) = cache.get(key)?
             && let Some(authority) = hirsel_core_driver::decode::<Authority>(&bytes)
         {
@@ -190,7 +207,7 @@ pub(crate) fn check_with_libraries(
                 diagnostics,
             }));
         }
-        if let Some(key) = key {
+        if let Some((cache, key)) = key {
             cache.put_keyed(
                 key,
                 &hirsel_core_driver::encode(&(

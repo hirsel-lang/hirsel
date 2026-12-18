@@ -112,7 +112,7 @@ pub(crate) mod consent {
         Ok((serde_json::from_str(&json)?, text))
     }
 
-    fn needs_allow(id: &Id, reach: u32, allow: u32) -> Option<EditFailure> {
+    pub(crate) fn needs_allow(id: &Id, reach: u32, allow: u32) -> Option<EditFailure> {
         if reach & !allow == 0 {
             return None;
         }
@@ -639,7 +639,7 @@ pub(crate) fn current_scope_for(
         Workspace::discover_for(cwd, false)?
     }
     .ok_or_else(|| format!("the workspace changed while hirsel {command} ran"))?;
-    if identity(&workspace.root)? != identity(scope)? {
+    if identity(workspace.handle()?)? != identity(scope)? {
         return Err(format!("the workspace changed while hirsel {command} ran").into());
     }
     Ok(workspace)

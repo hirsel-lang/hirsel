@@ -11,7 +11,7 @@ impl Workspace {
     }
 
     pub fn root_manifest(&self) -> std::io::Result<&[u8]> {
-        self.captured_manifest(&self.root)?
+        self.captured_manifest(self.handle()?)?
             .map(|captured| captured.bytes.as_ref())
             .ok_or_else(|| std::io::Error::other("frozen workspace has no captured root manifest"))
     }
@@ -242,99 +242,30 @@ pub(super) fn capture_member(
     inputs: &mut BTreeSet<FileId>,
     budget: &mut CaptureBudget,
 ) -> Result<(Content, BTreeMap<String, Source>, Vec<RefusalCase>), String> {
-    let id = &package.id;
     let header = matches!(budget, CaptureBudget::ForeignHeader);
-    let mut capture =
-        |opened: Result<crate::package_files::Walked, WalkError>, file: &str, field: &str| {
-            let result = opened.and_then(|file| file.read(budget.limit()));
-            if hirsel_core_ids::input_watch::active() {
-                let path = manifest_path.with_file_name(file);
-                match &result {
-                    Ok(captured) if !matches!(field, "sources:" | "tests.sources:") => {
-                        hirsel_core_ids::input_watch::file(&path, Some(&captured.bytes));
-                    }
-                    Err(WalkError::Missing) => hirsel_core_ids::input_watch::file(&path, None),
-                    Err(_) => watch_unreadable(&path),
-                    Ok(_) => {}
+    let mut read = |file: &str, field: &str, optional: bool| {
+        let opened = walk(dir, Path::new(file));
+        if optional && header && matches!(opened, Err(WalkError::Missing)) {
+            return Ok(None);
+        }
+        let result = opened.and_then(|file| file.read(budget.limit()));
+        if hirsel_core_ids::input_watch::active() {
+            let path = manifest_path.with_file_name(file);
+            match &result {
+                Ok(captured) if !matches!(field, "sources:" | "tests.sources:") => {
+                    hirsel_core_ids::input_watch::file(&path, Some(&captured.bytes));
                 }
+                Err(WalkError::Missing) => hirsel_core_ids::input_watch::file(&path, None),
+                Err(_) => watch_unreadable(&path),
+                Ok(_) => {}
             }
-            let result = result.map_err(|error| file_error(manifest_path, field, file, &error))?;
-            budget.debit(result.bytes.len())?;
-            inputs.insert(result.identity);
-            Ok::<_, String>(result.bytes)
-        };
-    let mut read = |file: &str, field: &str| capture(walk(dir, Path::new(file)), file, field);
-    let mut sources = |listed: &BTreeMap<String, Vec<String>>, field| {
-        listed
-            .iter()
-            .map(|(file, module)| {
-                Ok((
-                    file.clone(),
-                    Source {
-                        module: module.clone(),
-                        bytes: bytes::Bytes::from_owner(read(file, field)?),
-                    },
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>, String>>()
+        }
+        let result = result.map_err(|error| file_error(manifest_path, field, file, &error))?;
+        budget.debit(result.bytes.len())?;
+        inputs.insert(result.identity);
+        Ok::<_, String>(Some(result.bytes))
     };
-    let files = sources(&package.sources, "sources:")?;
-    let tests = sources(&package.test_sources, "tests.sources:")?;
-    let refusal_cases = package
-        .refusal_cases
-        .iter()
-        .map(|path| {
-            Ok(RefusalCase {
-                path: path.clone(),
-                bytes: bytes::Bytes::from_owner(read(path, "tests.refusals:")?),
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let mut foreign = BTreeMap::new();
-    for (module, spec) in &package.foreign {
-        let field = format!("foreign.{}", module.join("."));
-        let mut row = |row: &crate::package_manifest::Archive, what: &str, opened| {
-            Ok::<_, String>(ArchiveRow {
-                path: row.file.clone(),
-                pin: row.pin,
-                system: row.system.clone(),
-                bytes: capture(opened, &row.file, &format!("{field}: {what}"))?,
-            })
-        };
-        let code = match &spec.code {
-            crate::package_manifest::Code::Native { thread, archives } => {
-                let mut captured = BTreeMap::new();
-                for (target, archive) in archives {
-                    let opened = walk(dir, Path::new(&archive.file));
-                    if header && matches!(opened, Err(WalkError::Missing)) {
-                        continue;
-                    }
-                    captured.insert(target.clone(), row(archive, "archive", opened)?);
-                }
-                ForeignCode::Native {
-                    thread: *thread,
-                    archives: captured,
-                }
-            }
-            crate::package_manifest::Code::Wasm {
-                module,
-                imports,
-                binding,
-            } => ForeignCode::Wasm {
-                binding: binding.clone(),
-                module: row(module, "module", walk(dir, Path::new(&module.file)))?,
-                imports: imports.clone(),
-            },
-        };
-        foreign.insert(
-            module.clone(),
-            ForeignModule {
-                symbols: spec.symbols.clone(),
-                code,
-            },
-        );
-    }
-    let mut assets = BTreeMap::new();
+    let (mut content, tests, refusals) = member_content(package, &mut read)?;
     let mut remaining = crate::package_content::ASSET_BYTES;
     for path in &package.assets {
         let error = |e| file_error(manifest_path, "assets:", path, &e);
@@ -350,12 +281,89 @@ pub(super) fn capture_member(
         budget.debit(bytes.len())?;
         inputs.insert(identity);
         hirsel_core_ids::input_watch::file(&manifest_path.with_file_name(path), Some(&bytes));
-        assets.insert(path.clone(), bytes.into());
+        content.assets.insert(path.clone(), bytes.into());
+    }
+    Ok((content, tests, refusals))
+}
+
+pub(super) fn member_content(
+    package: &Package,
+    mut read: impl FnMut(&str, &str, bool) -> Result<Option<std::sync::Arc<[u8]>>, String>,
+) -> Result<(Content, BTreeMap<String, Source>, Vec<RefusalCase>), String> {
+    let mut sources = |listed: &BTreeMap<String, Vec<String>>, field| {
+        listed
+            .iter()
+            .map(|(file, module)| {
+                Ok((
+                    file.clone(),
+                    Source {
+                        module: module.clone(),
+                        bytes: bytes::Bytes::from_owner(read(file, field, false)?.unwrap()),
+                    },
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, String>>()
+    };
+    let files = sources(&package.sources, "sources:")?;
+    let tests = sources(&package.test_sources, "tests.sources:")?;
+    let refusal_cases = package
+        .refusal_cases
+        .iter()
+        .map(|path| {
+            Ok(RefusalCase {
+                path: path.clone(),
+                bytes: bytes::Bytes::from_owner(read(path, "tests.refusals:", false)?.unwrap()),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut foreign = BTreeMap::new();
+    for (module, spec) in &package.foreign {
+        let field = format!("foreign.{}", module.join("."));
+        let mut row = |row: &crate::package_manifest::Archive, what: &str, optional| {
+            Ok::<_, String>(
+                read(&row.file, &format!("{field}: {what}"), optional)?.map(|bytes| ArchiveRow {
+                    path: row.file.clone(),
+                    pin: row.pin,
+                    system: row.system.clone(),
+                    bytes,
+                }),
+            )
+        };
+        let code = match &spec.code {
+            crate::package_manifest::Code::Native { thread, archives } => {
+                let mut captured = BTreeMap::new();
+                for (target, archive) in archives {
+                    if let Some(value) = row(archive, "archive", true)? {
+                        captured.insert(target.clone(), value);
+                    }
+                }
+                ForeignCode::Native {
+                    thread: *thread,
+                    archives: captured,
+                }
+            }
+            crate::package_manifest::Code::Wasm {
+                module,
+                imports,
+                binding,
+            } => ForeignCode::Wasm {
+                binding: binding.clone(),
+                module: row(module, "module", false)?.unwrap(),
+                imports: imports.clone(),
+            },
+        };
+        foreign.insert(
+            module.clone(),
+            ForeignModule {
+                symbols: spec.symbols.clone(),
+                code,
+            },
+        );
     }
     let content = Content {
-        assets,
+        assets: Default::default(),
         comptime: package.comptime,
-        id: id.clone(),
+        id: package.id.clone(),
         version: package.version.clone(),
         min_hirsel: package
             .min_hirsel

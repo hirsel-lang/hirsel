@@ -25,6 +25,7 @@ pub(super) enum Action {
     Docs,
     InstallHelper,
     CheckApp,
+    PlanDependencies,
 }
 
 fn plan(args: &[String]) -> (bool, Action) {
@@ -45,6 +46,7 @@ fn plan(args: &[String]) -> (bool, Action) {
         hirsel_compiler::grant::module::WORKER,
         hirsel_compiler::PUBLICATION_WORKER,
         hirsel_compiler::grant::app::WORKER_ARG,
+        hirsel_compiler::grant::dependencies::WORKER_ARG,
     );
     let input =
         encode_fixed(&(names, args.len(), &args[..args.len().min(6)])).expect("internal arguments");
@@ -64,6 +66,18 @@ impl Action {
     pub(super) fn compiler_worker(&self, compiler: CompilerIdentity) -> Option<i32> {
         Some(match self {
             Self::Dev => compiler::run_worker(compiler),
+            Self::PlanDependencies => hirsel_compiler_worker::workspace::serve_bounded(
+                |caps| caps.total,
+                |_, caps, bytes| {
+                    hirsel_cli_package::dependencies::plan(
+                        compiler,
+                        caps.raw,
+                        caps.packages,
+                        caps.output,
+                        bytes,
+                    )
+                },
+            ),
             Self::CheckApp => check_app::serve(compiler),
             Self::Compile => crate::request::module::compile_source(compiler),
             Self::Publish => {

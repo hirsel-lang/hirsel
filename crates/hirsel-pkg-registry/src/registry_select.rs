@@ -1,4 +1,5 @@
 mod minimum_selection;
+mod supplied;
 use crate::origin::Origin;
 use crate::package_content::{Binding, Id, Library, Root};
 use crate::package_manifest::{SourceLocation, name::Version};
@@ -212,6 +213,7 @@ pub struct Registry {
     names: BTreeMap<String, BTreeMap<Version, Candidate>>,
     denied: BTreeSet<Root>,
     proved: Pins,
+    objects: BTreeMap<Origin, BTreeMap<String, Vec<u8>>>,
 }
 
 #[derive(Default, Clone)]
@@ -308,7 +310,12 @@ impl Registry {
 
     pub fn new(store: &PackageSources) -> Result<Self, Failure> {
         let now = crate::registry_fetch::now().map_err(boxed)?;
-        Ok(Self {
+        Ok(Self::at(store, now))
+    }
+
+    fn at(store: &PackageSources, now: u64) -> Self {
+        Self {
+            objects: Default::default(),
             held: BTreeMap::new(),
             store: store.clone(),
             now,
@@ -316,7 +323,7 @@ impl Registry {
             names: BTreeMap::new(),
             denied: BTreeSet::new(),
             proved: Pins::new(),
-        })
+        }
     }
 
     pub fn heads(&self) -> impl Iterator<Item = (&Origin, &Checkpoint, Option<&Checkpoint>)> {
@@ -337,6 +344,12 @@ impl Registry {
     ) -> Result<Origin, Failure> {
         let client = self.store.registry().package(name, pin)?;
         let origin = client.route().origin().clone();
+        if self.store.content().is_some() && (selecting || !self.logs.contains_key(&origin)) {
+            return Err(format!(
+                "{name}: required registry policy evidence unavailable for {origin}"
+            )
+            .into());
+        }
         if !self.logs.contains_key(&origin) {
             let accepted = std::sync::OnceLock::new();
             let load = || accepted.get_or_init(|| client.release_head(self.now, selecting));
@@ -554,7 +567,27 @@ impl Registry {
             {
                 continue;
             }
-            if let Some(versions) = self.names.get(name) {
+            if self.store.content().is_some() {
+                let objects = self.objects.get(origin).ok_or("missing registry proof")?;
+                for (version, root) in required {
+                    let release = self.logs[origin]
+                        .release
+                        .release_by_root(*root, |path| supplied::read(objects, "log", path))?;
+                    if release.time() > self.now {
+                        return Err("registry publication is in the future".into());
+                    }
+                    if release.id().name != *name
+                        || release.version() != version
+                        || self
+                            .store
+                            .content()
+                            .and_then(|pins| pins.get(root))
+                            .is_none_or(|pin| pin.content.min_hirsel != release.min_hirsel())
+                    {
+                        return Err(crate::registry_verify::Error::ReleaseClaim.into());
+                    }
+                }
+            } else if let Some(versions) = self.names.get(name) {
                 if required.iter().any(|(version, root)| {
                     versions.get(version).is_none_or(|c| c.leaf.root() != *root)
                 }) {
@@ -717,6 +750,13 @@ impl Registry {
                 continue;
             }
             if let Some(member) = res.workspace.members.get(&id) {
+                if self.store.content().is_some()
+                    && let Some(driver) = &member.package.driver
+                    && let crate::package_manifest::DriverTarget::Published(child, _, locator) =
+                        &driver.target
+                {
+                    work.push((child.clone(), source(child, locator.as_ref()), true));
+                }
                 for (_, child) in res
                     .workspace
                     .linked_aliases(member, test_roots.contains(&id))

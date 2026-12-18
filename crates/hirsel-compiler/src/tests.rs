@@ -965,6 +965,7 @@ sys.stderr.write('MEMORY_CAP_BYPASSED\\n'); sys.exit(1)";
 
 mod c_v7_fixtures;
 mod check_library_reply;
+mod dependencies;
 mod worker_result_tests;
 
 mod pinned_worker;

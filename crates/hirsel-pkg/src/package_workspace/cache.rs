@@ -189,7 +189,7 @@ impl WorkspaceCache {
                 );
             }
             return Ok(Some(Workspace {
-                root: dirs.remove(&layout.root).unwrap(),
+                root: dirs.remove(&layout.root),
                 directory: layout.directory.clone(),
                 member: layout.selected.clone(),
                 members,

@@ -217,18 +217,19 @@ impl Files {
         ws: &Workspace,
         fixtures: &BTreeMap<String, &Path>,
     ) -> Result<String, Error> {
+        let root = ws.handle()?;
         let manifest = ws
-            .captured_manifest(&ws.root)?
+            .captured_manifest(root)?
             .ok_or("remote test workspace has no root manifest")?;
         self.read(
-            &ws.root,
+            root,
             Path::new(MANIFEST),
             format!("workspace/{MANIFEST}"),
             Some(&manifest.bytes),
         )?;
         let lock = hirsel_pkg_registry::package_lock::Lock::workspace_name(ws, true);
-        if !matches!(walk(&ws.root, Path::new(lock)), Err(WalkError::Missing)) {
-            self.read(&ws.root, Path::new(lock), format!("workspace/{lock}"), None)?;
+        if !matches!(walk(root, Path::new(lock)), Err(WalkError::Missing)) {
+            self.read(root, Path::new(lock), format!("workspace/{lock}"), None)?;
         }
         for member in ws.members.values() {
             if let Some(tests) = &member.package.tests {
@@ -244,26 +245,21 @@ impl Files {
                     "remote tests require workspace members without directory aliases".into(),
                 );
             }
-            let dir = walk(&ws.root, declared)
+            let dir = walk(root, declared)
                 .and_then(|e| e.directory())
                 .map_err(|e| e.explain("workspace", "a member directory"))?;
             let manifest = ws
                 .captured_manifest(&dir)?
                 .ok_or("workspace member changed during snapshot capture")?;
             self.read(
-                &ws.root,
+                root,
                 path,
                 format!("workspace/{}", text(path)?),
                 Some(&manifest.bytes),
             )?;
             let mut add = |name: &str, bytes: &[u8]| {
                 let p = declared.join(name);
-                self.read(
-                    &ws.root,
-                    &p,
-                    format!("workspace/{}", text(&p)?),
-                    Some(bytes),
-                )
+                self.read(root, &p, format!("workspace/{}", text(&p)?), Some(bytes))
             };
             for (name, source) in member.content.files.iter().chain(&member.tests) {
                 add(name, &source.bytes)?;
@@ -296,7 +292,7 @@ impl Files {
             }))
             .collect();
         for path in archives {
-            self.read(&ws.root, Path::new(path), format!("workspace/{path}"), None)?;
+            self.read(root, Path::new(path), format!("workspace/{path}"), None)?;
         }
         Ok(text(&ws.members[ws.selected()?].directory)?.to_owned())
     }

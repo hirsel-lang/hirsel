@@ -129,8 +129,24 @@ fn child(parent: &File, name: &std::ffi::OsStr) -> Result<(File, CString), WalkE
     Ok((hirsel_host_tools::open_child(parent, &name)?, name))
 }
 
-pub fn walk(root: &File, path: &Path) -> Result<Walked, WalkError> {
-    walk_with_links(root, path, true)
+pub trait Directory {
+    fn handle(&self) -> Option<&File>;
+}
+
+impl Directory for File {
+    fn handle(&self) -> Option<&File> {
+        Some(self)
+    }
+}
+
+impl Directory for Option<File> {
+    fn handle(&self) -> Option<&File> {
+        self.as_ref()
+    }
+}
+
+pub fn walk(root: &impl Directory, path: &Path) -> Result<Walked, WalkError> {
+    walk_with_links(root.handle().ok_or(WalkError::Unsupported)?, path, true)
 }
 
 pub(crate) fn walk_with_links(root: &File, path: &Path, follow: bool) -> Result<Walked, WalkError> {

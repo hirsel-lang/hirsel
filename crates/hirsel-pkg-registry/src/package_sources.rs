@@ -24,10 +24,36 @@ pub struct PackageSources {
     pub transport: Transport,
     pub session: crate::package_git::Session,
     registry: RegistryState,
+    pub(crate) supplied: Option<Arc<Libraries>>,
     git_auth: Arc<OnceLock<Result<GitAuth, String>>>,
 }
 
 impl PackageSources {
+    pub fn from_content(libraries: Libraries, routes: crate::registry_route::Routes) -> Self {
+        Self {
+            cache: PackageStore::new(Some(PathBuf::new())).expect("explicit package store"),
+            transport: Transport::offline(),
+            session: Default::default(),
+            registry: RegistryState::supplied(routes),
+            supplied: Some(Arc::new(libraries)),
+            git_auth: Default::default(),
+        }
+    }
+
+    pub fn content(&self) -> Option<&Libraries> {
+        self.supplied.as_deref()
+    }
+
+    pub fn read(&self, root: Root) -> std::io::Result<Entry> {
+        match self.content() {
+            Some(libraries) => Ok(libraries
+                .get(&root)
+                .cloned()
+                .map_or(Entry::Missing, Entry::Present)),
+            None => self.cache.read(root),
+        }
+    }
+
     pub fn new(path: Option<PathBuf>) -> Result<Self, &'static str> {
         Self::with_transport(path, Transport::online())
     }
@@ -41,6 +67,7 @@ impl PackageSources {
             transport,
             session: crate::package_git::Session::default(),
             registry: RegistryState::default(),
+            supplied: None,
             git_auth: Arc::new(OnceLock::new()),
         })
     }

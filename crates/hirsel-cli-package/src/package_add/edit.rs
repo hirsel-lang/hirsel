@@ -522,13 +522,13 @@ pub(crate) fn selections(
     editor.finish(false)
 }
 
-pub(super) fn check_source(
+pub(crate) fn check_source(
     workspace: &super::Workspace,
     source: &SourceLocation,
     fetched: Root,
     selected_id: &hirsel_pkg::package_content::Id,
 ) -> Result<(), super::Failure> {
-    use super::{Dependency, Edge, MANIFEST, Manifest, git, root_relative};
+    use super::{Dependency, Edge, git, root_relative};
     let check = |alias: &str, root: Root, locator: &SourceLocation| -> Result<(), super::Failure> {
         if let (SourceLocation::Git(bound), SourceLocation::Git(new)) = (locator, source) {
             return git::check_moved(alias, bound, root, new, fetched);
@@ -553,22 +553,12 @@ pub(super) fn check_source(
             }
         }
     }
-    if let Some(root) = workspace.captured_manifest(&workspace.root)? {
-        let path = workspace.directory.join(MANIFEST);
-        let manifest = if workspace.incomplete {
-            Manifest::parse_tolerant(&root.bytes, &path)?
-        } else {
-            Manifest::parse(&root.bytes, &path)?
-        };
-        if let Some(shared) = manifest.workspace {
-            for (alias, dependency) in &shared.dependencies {
-                if let Dependency::Published(id, root, Some(locator), _) = dependency
-                    && (!matches!(locator, SourceLocation::Registry(_)) || id == selected_id)
-                    && let Some(locator) = root_relative(locator)
-                {
-                    check(alias, *root, &locator)?;
-                }
-            }
+    for (alias, dependency) in &workspace.workspace_dependencies {
+        if let Dependency::Published(id, root, Some(locator), _) = dependency
+            && (!matches!(locator, SourceLocation::Registry(_)) || id == selected_id)
+            && let Some(locator) = root_relative(locator)
+        {
+            check(alias, *root, &locator)?;
         }
     }
     Ok(())

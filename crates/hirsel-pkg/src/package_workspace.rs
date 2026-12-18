@@ -50,7 +50,7 @@ pub struct RefusalCase {
 }
 
 pub struct Workspace {
-    pub root: File,
+    pub root: Option<File>,
     pub directory: PathBuf,
     pub member: Option<Id>,
     pub members: BTreeMap<Id, Member>,
@@ -65,6 +65,7 @@ pub struct Workspace {
 }
 
 mod edges;
+mod supplied;
 use edges::{EdgeInputs, is_removed_toolchain};
 pub use edges::{check_charge, resolve_dependency};
 #[cfg(test)]
@@ -208,6 +209,12 @@ fn discover(
 }
 
 impl Workspace {
+    pub fn handle(&self) -> io::Result<&File> {
+        self.root
+            .as_ref()
+            .ok_or_else(|| io::Error::other("supplied workspace has no directory"))
+    }
+
     pub fn with_library_root(mut self, root: Option<&Path>) -> Self {
         let held: BTreeSet<_> = root
             .and_then(|root| std::fs::read_dir(root.join("programs")).ok())
@@ -337,7 +344,7 @@ impl Workspace {
         let inputs = BTreeMap::from([(key, Some(proposed))]);
         let workspace =
             Self::discover_with(dir, true, false, inputs, None)?.ok_or("missing staged package")?;
-        if identity(&workspace.root)? != key || workspace.members.len() != 1 {
+        if identity(workspace.handle()?)? != key || workspace.members.len() != 1 {
             return Err("the staged package must be outside a workspace".into());
         }
         Ok(workspace)
@@ -718,10 +725,9 @@ impl Workspace {
             let mut aliases = BTreeMap::new();
             let mut ceilings = BTreeMap::new();
             EdgeInputs {
-                root: &root.dir,
-                root_id,
+                disk: Some((&root.dir, root_id, &opened)),
+                logical: None,
                 root_manifest: &root_manifest,
-                opened: &opened,
                 inherited: workspace.as_ref().map(|config| &config.dependencies),
                 tolerant,
             }
@@ -821,7 +827,7 @@ impl Workspace {
             ));
         }
         Ok(Some(Self {
-            root: root.dir,
+            root: Some(root.dir),
             directory: root.path,
             member,
             members,

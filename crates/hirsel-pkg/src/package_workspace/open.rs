@@ -307,8 +307,11 @@ impl Workspace {
             .ok_or_else(|| format!("--closed-example {shown}: no package manifest"))?;
         let held = identity(&open_directory(example).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-        let standalone =
-            found.members.len() == 1 && identity(&found.root).is_ok_and(|root| root == held);
+        let standalone = found.members.len() == 1
+            && found
+                .handle()
+                .and_then(identity)
+                .is_ok_and(|root| root == held);
         let Some((id, mut member)) = found.members.pop_first().filter(|_| standalone) else {
             return Err(format!(
                 "--closed-example {shown}: the example is one standalone package, outside a workspace"
@@ -377,6 +380,8 @@ impl Workspace {
                     &driver_dir,
                     target.directory_id,
                 )
+            } else if self.root.is_none() {
+                supplied::relative(&member.directory, path).as_ref() == Some(&target.directory)
             } else {
                 let from = member
                     .directory

@@ -1,0 +1,299 @@
+use super::{
+    ContentHash, GrantSettings, TestBinding, encode_c_v7,
+    grant::{Designation, dependencies::MAGIC},
+    real_worker_path,
+};
+use crate::workspace::Reader;
+use serde_json::Value;
+use std::fs;
+
+const MANIFEST: &str = r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [])"#;
+const MAIN: &str = "pub fn main() -> Result[(), Exit] { Ok(()) }";
+
+fn component(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn request(
+    files: &[(&str, &[u8])],
+    pins: &[(ContentHash, &[u8])],
+    edits: &[(u8, &str, ContentHash, &str)],
+) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    out.push(0);
+    component(&mut out, b".");
+    out.extend_from_slice(&(files.len() as u64).to_le_bytes());
+    for (name, bytes) in files {
+        component(&mut out, name.as_bytes());
+        component(&mut out, bytes);
+    }
+    out.extend_from_slice(&(pins.len() as u64).to_le_bytes());
+    for (root, bytes) in pins {
+        component(&mut out, root.to_string().as_bytes());
+        component(&mut out, bytes);
+    }
+    out.extend_from_slice(&(edits.len() as u64).to_le_bytes());
+    for (tag, alias, root, origin) in edits {
+        out.push(*tag);
+        component(&mut out, alias.as_bytes());
+        component(&mut out, root.to_string().as_bytes());
+        if *tag < 2 {
+            component(&mut out, origin.as_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+        }
+    }
+    out.push(0);
+    out
+}
+
+fn read_lock<'a>(fields: &mut Reader<'a>, name: &str) -> (&'a [u8], Value) {
+    assert_eq!(fields.text().unwrap(), name);
+    let lock = fields.bytes().unwrap();
+    for _ in 0..fields.count().unwrap() {
+        for _ in 0..5 {
+            fields.text().unwrap();
+        }
+    }
+    for _ in 0..fields.count().unwrap() {
+        fields.text().unwrap();
+        fields.text().unwrap();
+        for _ in 0..2 {
+            for _ in 0..fields.count().unwrap() {
+                fields.text().unwrap();
+            }
+        }
+    }
+    fields.byte().unwrap();
+    (lock, serde_json::from_str(fields.text().unwrap()).unwrap())
+}
+
+#[test]
+fn offline_plan_matches_add_and_rejects_missing_warm_pin() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let store = dir.join("packages");
+    let (leaf, child) = encode_c_v7(
+        "fixture.test/leaf",
+        (1, 0, 0),
+        "",
+        &[],
+        &[("leaf.hirsel", &["leaf"], b"pub fn one() -> u64 { 1u64 }")],
+    );
+    let (root, head) = encode_c_v7(
+        "fixture.test/head",
+        (1, 1, 0),
+        "",
+        &[("leaf", "fixture.test/leaf", 1, TestBinding::Exact(leaf))],
+        &[(
+            "head.hirsel",
+            &["head"],
+            b"pub fn value() -> u64 { leaf.one() }",
+        )],
+    );
+    let pins = [(root, head.as_slice()), (leaf, child.as_slice())];
+    let (ticks, clock) = encode_c_v7(
+        "fixture.test/ticks",
+        (1, 0, 0),
+        "",
+        &[],
+        &[(
+            "ticks.hirsel",
+            &["ticks"],
+            b"pub fn now(c: Clock) -> u64 { host.mono_ns(c) }\n",
+        )],
+    );
+    for (pin, data) in pins.into_iter().chain([(ticks, clock.as_slice())]) {
+        let hex = pin.to_string();
+        let shard = store.join(&hex[..2]);
+        fs::create_dir_all(&shard).unwrap();
+        fs::write(shard.join(&hex[2..]), data).unwrap();
+    }
+    let files = [
+        ("hirsel.hcfg", MANIFEST.as_bytes()),
+        ("main.hirsel", MAIN.as_bytes()),
+    ];
+    for (path, data) in files {
+        fs::write(dir.join(path), data).unwrap();
+    }
+    let cli = |root: ContentHash, apply: bool, exit| {
+        let mut command = std::process::Command::new(real_worker_path());
+        command
+            .current_dir(dir)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("HIRSEL_CACHE_DIR", dir.join("cache"))
+            .args([
+                "add",
+                &format!("sha256:{root}"),
+                "--as",
+                "head",
+                "--offline",
+                "--json",
+                "--package-store",
+            ])
+            .arg(&store);
+        if !apply {
+            command.arg("--plan");
+        }
+        let result = command.output().unwrap();
+        assert!(
+            result.status.code() == Some(exit),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let preview = cli(root, false, 0);
+    let settings = GrantSettings::read(None, &[], 2 << 30).unwrap();
+    let service = Designation::new(real_worker_path(), settings.clone());
+    let refused = cli(ticks, false, 4);
+    let (tag, diagnostics) = service.check(&request(
+        &files,
+        &[(ticks, &clock)],
+        &[(0, "head", ticks, "")],
+    ));
+    assert_eq!(tag, 0, "{}", String::from_utf8_lossy(&diagnostics));
+    let mut fields = Reader(&diagnostics);
+    assert_eq!(fields.byte().unwrap(), 1);
+    assert_eq!(fields.text().unwrap(), refused["error"]["code"]);
+    assert_eq!(fields.text().unwrap(), refused["error"]["message"]);
+    assert_eq!(fields.count().unwrap(), 1);
+    assert_eq!(fields.text().unwrap(), "Clock");
+    let actual: Value = serde_json::from_str(fields.text().unwrap()).unwrap();
+    fields.finish().unwrap();
+    let logical = refused["diagnostics"]
+        .to_string()
+        .replace(&format!("{}/", dir.display()), "");
+    assert_eq!(
+        actual,
+        serde_json::from_str::<Value>(&logical).unwrap(),
+        "{refused}"
+    );
+    let edits = [(0, "head", root, "")];
+    let input = request(&files, &pins, &edits);
+    let (tag, answer) = service.check(&input);
+    assert_eq!(tag, 0, "{}", String::from_utf8_lossy(&answer));
+    let mut fields = Reader(&answer);
+    assert_eq!(
+        fields.byte().unwrap(),
+        0,
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    assert_eq!(fields.count().unwrap(), 1);
+    assert_eq!(fields.text().unwrap(), "hirsel.hcfg");
+    let proposed = fields.bytes().unwrap();
+    assert_eq!(fields.count().unwrap(), 1);
+    let (lock, plan) = read_lock(&mut fields, "hirsel.lock");
+    fields.finish().unwrap();
+    for field in [
+        "files",
+        "bindings",
+        "selections",
+        "locks",
+        "graph_delta",
+        "exports",
+        "authority",
+        "held",
+        "registry",
+        "member",
+    ] {
+        assert_eq!(plan[field], preview["result"]["plan"][field], "{field}");
+    }
+    let (tag, why) = service.check(&request(&files, &pins[..1], &edits));
+    assert_eq!(tag, 1);
+    let why = String::from_utf8(why).unwrap();
+    assert!(
+        why.contains(&leaf.to_string()) && why.contains("--offline does not fetch"),
+        "{why}"
+    );
+    let (tag, why) = service.check(&request(
+        &files,
+        &pins,
+        &[(0, "head", root, "https://pkg.example")],
+    ));
+    assert_eq!(tag, 1);
+    assert!(
+        String::from_utf8_lossy(&why).contains("registry"),
+        "{}",
+        String::from_utf8_lossy(&why)
+    );
+    assert_eq!(
+        service.check(&request(&files, &[(root, &child)], &edits)).0,
+        1
+    );
+    for (kind, tag) in [(0, 3), (1, 3), (2, 3), (3, 7)] {
+        let mut settings = settings.clone();
+        match kind {
+            0 => settings.check.max_packages = 2,
+            1 => settings.check.max_raw_content_bytes = 16,
+            2 => settings.check.max_total_content_bytes = (input.len() - MAGIC.len() - 1) as u64,
+            _ => settings.check.output_bytes = 32,
+        }
+        assert_eq!(
+            Designation::new(real_worker_path(), settings).check(&input),
+            (tag, vec![])
+        );
+    }
+    assert_eq!(
+        fs::read(dir.join("hirsel.hcfg")).unwrap(),
+        MANIFEST.as_bytes()
+    );
+    assert!(!dir.join("hirsel.lock").exists());
+    cli(root, true, 0);
+    assert_eq!(fs::read(dir.join("hirsel.hcfg")).unwrap(), proposed);
+    assert_eq!(fs::read(dir.join("hirsel.lock")).unwrap(), lock);
+    let (next, bytes) = encode_c_v7(
+        "fixture.test/head",
+        (1, 2, 0),
+        "",
+        &[],
+        &[("head.hirsel", &["head"], b"pub fn value() -> u64 { 2u64 }")],
+    );
+    let (tag, reason) = service.check(&request(
+        &[
+            ("hirsel.hcfg", proposed),
+            ("hirsel.lock", b"not a lock"),
+            files[1],
+        ],
+        &pins,
+        &[],
+    ));
+    assert_eq!(tag, 1);
+    assert!(String::from_utf8_lossy(&reason).contains("hirsel.lock"));
+    let updated = request(
+        &[("hirsel.hcfg", proposed), ("hirsel.lock", lock), files[1]],
+        &[(next, &bytes), pins[0], pins[1]],
+        &[(2, "head", next, ""), (1, "helper", leaf, "")],
+    );
+    let (tag, answer) = service.check(&updated);
+    assert_eq!(tag, 0, "{}", String::from_utf8_lossy(&answer));
+    let mut fields = Reader(&answer);
+    assert_eq!(
+        fields.byte().unwrap(),
+        0,
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    assert_eq!(fields.count().unwrap(), 1);
+    fields.text().unwrap();
+    fields.bytes().unwrap();
+    assert_eq!(fields.count().unwrap(), 2);
+    let (production, changes) = read_lock(&mut fields, "hirsel.lock");
+    let (tests, _) = read_lock(&mut fields, "hirsel.test.lock");
+    fields.finish().unwrap();
+    let change = &changes["locks"][0];
+    assert_eq!(change["before"]["root"], format!("sha256:{root}"));
+    assert_eq!(change["after"]["root"], format!("sha256:{next}"));
+    assert!(
+        !std::str::from_utf8(production)
+            .unwrap()
+            .contains(&leaf.to_string())
+    );
+    assert!(
+        std::str::from_utf8(tests)
+            .unwrap()
+            .contains(&leaf.to_string())
+    );
+}

@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 pub mod app;
+pub mod dependencies;
 pub mod module;
 mod prepared;
 pub mod workspace;
@@ -132,6 +133,9 @@ impl Designation {
         if input.starts_with(app::SOURCES) {
             return app::admit_sources(input, self.bounds).map_err(refusal);
         }
+        if let Some(frame) = input.strip_prefix(dependencies::MAGIC) {
+            return dependencies::admit(frame, self.bounds).map_err(refusal);
+        }
         if let Some(frame) = input.strip_prefix(workspace::MAGIC) {
             return workspace::admit(frame, input.len(), self.bounds).map_err(refusal);
         }
@@ -220,6 +224,9 @@ impl Designation {
         }
         if input.starts_with(app::SOURCES) {
             return app::run_sources(self, input, cancelled);
+        }
+        if let Some(frame) = input.strip_prefix(dependencies::MAGIC) {
+            return dependencies::run(self, frame, cancelled);
         }
         if let Some(frame) = input.strip_prefix(workspace::MAGIC) {
             return workspace::run(self, frame, input, cancelled);

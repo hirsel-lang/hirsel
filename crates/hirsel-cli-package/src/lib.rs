@@ -6,6 +6,7 @@ hirsel_guard::install!();
 
 pub mod apps;
 pub mod assets;
+pub mod dependencies;
 pub mod package_add;
 pub mod package_audit;
 pub mod package_update;

@@ -16,6 +16,13 @@ pub(crate) struct RegistryState {
 }
 
 impl RegistryState {
+    pub(crate) fn supplied(routes: Routes) -> Self {
+        Self {
+            routes: Arc::new(OnceLock::from(Ok(routes))),
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn bind(
         &mut self,
         cli: hirsel_config_schema::launch::Assignments,

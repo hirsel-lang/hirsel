@@ -724,6 +724,13 @@ fn guest_evaluate_worker_seals_before_reading_a_request() {
 }
 
 #[test]
+fn dependency_worker_seals_before_reading_a_request() {
+    if super::host::seccomp_filters(std::process::id()).is_some() {
+        worker_seals_before_reading_a_request(&real_worker_path(), grant::dependencies::WORKER_ARG);
+    }
+}
+
+#[test]
 fn check_app_worker_seals_before_reading_a_request() {
     if super::host::seccomp_filters(std::process::id()).is_some() {
         worker_seals_before_reading_a_request(&real_worker_path(), grant::app::WORKER_ARG);
@@ -888,5 +895,28 @@ sys.stdout.buffer.write(b"\0" + f"{cpu} {os.environ['HIRSEL_MEMORY_LIMIT']}".enc
     assert_eq!(
         bind(&["host.registry.check.wall_ms=100"]).check(request),
         (5, vec![])
+    );
+}
+
+#[test]
+fn dependency_proposal_from_hirsel() {
+    let (pin, content) = super::encode_c_v7(
+        "fixture.test/ticks",
+        (1, 0, 0),
+        "",
+        &[],
+        &[(
+            "ticks.hirsel",
+            &["ticks"],
+            b"pub fn now(c: Clock) -> u64 { host.mono_ns(c) }\n",
+        )],
+    );
+    let bytes: String = content.iter().map(|b| format!("\\x{b:02x}")).collect();
+    let source = include_str!("dependencies.hirsel")
+        .replace("PIN_ROOT", &pin.to_string())
+        .replace("PIN_BYTES", &bytes);
+    run_workspace_program(
+        &source,
+        r#"[("std", Toolchain(package: "std", major: 1, authority: []))]"#,
     );
 }

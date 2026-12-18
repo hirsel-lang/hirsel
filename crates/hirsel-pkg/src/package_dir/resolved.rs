@@ -159,7 +159,9 @@ impl ResolvedDirectory<'_> {
             let mut package =
                 PackageDir::manifest_from_content(content, Some(selected), root, bindings, tests);
             package.toolchain = supplied;
-            if let Some(member) = self.workspace.members.get(&id) {
+            if self.workspace.root.is_some()
+                && let Some(member) = self.workspace.members.get(&id)
+            {
                 let directory = self.workspace.directory.join(&member.directory);
                 for source in &mut package.sources {
                     let capture = source.captured.as_mut().unwrap();
@@ -198,7 +200,7 @@ impl ResolvedDirectory<'_> {
             }
         }
         served.bind(main.as_mut())?;
-        let tests = if include_tests {
+        let tests = if include_tests && self.workspace.root.is_some() {
             selected_member
                 .and_then(|member| {
                     member
@@ -244,10 +246,12 @@ impl ResolvedDirectory<'_> {
                     |member| member.package.entry.clone(),
                 )),
             },
-            manifest: Some(selected_member.map_or_else(
-                || self.workspace.directory.clone(),
-                |member| member.manifest_path.parent().unwrap().to_owned(),
-            )),
+            manifest: self.workspace.root.as_ref().map(|_| {
+                selected_member.map_or_else(
+                    || self.workspace.directory.clone(),
+                    |member| member.manifest_path.parent().unwrap().to_owned(),
+                )
+            }),
             tests,
             refusal_cases: selected_member
                 .filter(|_| include_tests)

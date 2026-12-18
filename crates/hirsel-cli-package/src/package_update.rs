@@ -343,7 +343,7 @@ fn combine_refusals(mut refusals: Vec<Failure>) -> Failure {
 
 fn directory(workspace: &Workspace, relative: &Path) -> Result<File, Failure> {
     if relative.as_os_str().is_empty() {
-        return Ok(workspace.root.try_clone()?);
+        return Ok(workspace.handle()?.try_clone()?);
     }
     let dir = walk(&workspace.root, relative)
         .and_then(|item| item.directory())

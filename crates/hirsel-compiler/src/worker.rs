@@ -186,7 +186,10 @@ fn run_with(
         || guest
         || matches!(
             arg,
-            MODULE_WORKER | crate::grant::workspace::WORKER_ARG | crate::grant::app::WORKER_ARG
+            MODULE_WORKER
+                | crate::grant::dependencies::WORKER_ARG
+                | crate::grant::workspace::WORKER_ARG
+                | crate::grant::app::WORKER_ARG
         )
     {
         use crate::check_library::wire::{STORE_ENV, TOOLCHAIN_ENV};
@@ -208,6 +211,7 @@ fn run_with(
     }
 
     let stage = match arg {
+        crate::grant::dependencies::WORKER_ARG => "plan-dependencies",
         crate::grant::app::WORKER_ARG => "check-app",
         crate::grant::workspace::WORKER_ARG => "workspace",
         crate::read_source::WORKER_ARG => "read-source",

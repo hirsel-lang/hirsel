@@ -33,7 +33,6 @@ pub fn select(
         };
         let paths = best_paths(&graph, &libraries);
         let bounds = MinimumBounds::from_graph(&graph, &libraries);
-        let running = MinimumBound::running()?;
         let mut next = Selections::new();
         let mut young = direct_trials.clone();
         let logged = logged_floors(&graph, &libraries, &declared, &paths);
@@ -55,6 +54,7 @@ pub fn select(
             {
                 let prior = workspace.selections.get(&id);
                 if named(&id) {
+                    let running = MinimumBound::running()?;
                     let origin = match registry.open(&id.name, None) {
                         Ok(origin) => origin,
                         Err(error) => {

@@ -195,19 +195,25 @@ impl ClientPolicy {
     fn resolve(
         cli: &mut Assignments,
         file: Option<&user_v1::RegistryClient>,
+        fetching: bool,
     ) -> Result<Self, String> {
         let mut number = |field: Number, file| {
             let value = settings::merge(field.key, cli.number(field)?, file)?;
             field.check(value.or(field.default).unwrap())
         };
-        let workers = number(settings::FETCH_WORKERS, file.and_then(|s| s.fetch_workers))?;
-        let frame = crate::package_content::frame_reader_bytes();
-        let memory = hirsel_guard::limit().unwrap_or(hirsel_guard::DEFAULT_LIMIT);
-        if workers > memory / frame {
-            return Err(format!(
-                "host.registry.fetch_workers: {workers} frame buffers of {frame} bytes exceed the inherited {memory} bytes"
-            ));
-        }
+        let workers = if fetching {
+            let workers = number(settings::FETCH_WORKERS, file.and_then(|s| s.fetch_workers))?;
+            let frame = crate::package_content::frame_reader_bytes();
+            let memory = hirsel_guard::limit().unwrap_or(hirsel_guard::DEFAULT_LIMIT);
+            if workers > memory / frame {
+                return Err(format!(
+                    "host.registry.fetch_workers: {workers} frame buffers of {frame} bytes exceed the inherited {memory} bytes"
+                ));
+            }
+            workers
+        } else {
+            1
+        };
         Ok(Self {
             age: number(settings::MIN_AGE, file.and_then(|s| s.min_age_s))?,
             freshness: number(
@@ -236,15 +242,24 @@ impl Routes {
         self.policy
     }
 
-    pub fn from_config(
+    pub fn from_config(config: Option<user_v1::Config>, cli: Assignments) -> Result<Self, String> {
+        Self::configured(config, cli, true)
+    }
+
+    pub fn from_supplied(config: Option<user_v1::Config>) -> Result<Self, String> {
+        Self::configured(config, Assignments::default(), false)
+    }
+
+    fn configured(
         config: Option<user_v1::Config>,
         mut cli: Assignments,
+        fetching: bool,
     ) -> Result<Self, String> {
         let file = config
             .as_ref()
             .and_then(|c| c.host.as_ref())
             .and_then(|h| h.registry.as_ref());
-        let policy = ClientPolicy::resolve(&mut cli, file)?;
+        let policy = ClientPolicy::resolve(&mut cli, file, fetching)?;
         cli.finish()?;
         let rows = config.map(|c| c.routes).unwrap_or_default();
         let mut pins = Vec::with_capacity(rows.len() + 1);

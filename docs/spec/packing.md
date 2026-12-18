@@ -396,6 +396,58 @@ including tests. An unchecked member fails the command before any names
 are printed. The language server returns a request failure for incomplete
 reference scope and refuses semantic renames without complete coverage.
 
+### Offline dependency proposals
+
+`compiler.plan_dependencies(c, request)` waits on the designated Compiler.
+Supply a `compiler.DependencyRequest` with these fields.
+
+- `files` contains workspace-relative `WorkspaceFile` bytes for the root
+  and member manifests, their sources, tests, assets and foreign inputs,
+  and any prior `hirsel.lock` and `hirsel.test.lock`. Use the same path
+  components as Compiler workspaces. Set `member` to the edited package's
+  directory, or `"."` for the root package.
+- `pins` contains canonical `LibraryEntry` bytes and bare lowercase hex
+  roots for both graphs, including transitive dependencies. The planner
+  verifies each digest. Missing pins refuse even on a machine that has them.
+- `edits` lists exact `BindDependency(alias, root, registry, allow, tests)`
+  or `UpdateDependency(alias, root, tests)` requests. `tests` selects the
+  test table. A bind proposes an explicit ceiling such as `["Clock"]`.
+  An update preserves the existing package identity, locator and ceiling.
+  An empty list checks the supplied graph and derives its locks.
+- `policy` can be `None` for direct content pins. Registry pins need
+  `DependencyPolicy` with credential-free `user_v1.Config` bytes, Unix
+  time in seconds and a `RegistryProof` per origin. Its `package` selects
+  the route. Supply the signed `log/checkpoint` and `status/checkpoint`,
+  prior notes when available as `log/previous` and `status/previous`,
+  the required `log/tile/…` and `status/tile/…` objects and any required
+  `evidence/<hex digest>` bytes. Routing, inclusion, freshness and status
+  checks use those inputs. Discovery, preview registries and Git provenance
+  are unavailable.
+
+Success returns changed manifest bytes and a canonical production lock,
+plus a test lock when test dependencies are declared. Each lock carries
+package changes (empty fields for an absent version or root), per-export
+authority changes, an expansion flag and the offline plan JSON without
+filesystem identity. `DependencyDiagnostics` includes the diagnostic JSON
+and the requested kinds for `needs_allow`. `DependencyRefusal` reports
+invalid inputs, unavailable evidence and Compiler limits. File and pin
+bytes are individually bounded by the raw limit. The framed request,
+package and manifest count, and reply use the Compiler total, package
+and output limits. The call grants no consent, writes no files and
+fetches no missing input. The caller decides whether to apply a proposal.
+Lock inspection remains available through `std.lock` without Compiler.
+
+For a frozen read, call `compiler.effective_lock(c, request, include_tests)`
+with no edits. It resolves the supplied graph and applies the
+[workspace lock rule](packages.md#8-hirsellock). If tests are included
+and any member declares test dependencies, it requires `hirsel.test.lock`.
+Otherwise it requires `hirsel.lock` and ignores any leftover test lock.
+A missing or stale required lock or missing selected pin refuses the read.
+The result gives the selected path, byte-exact lock content and bare hex
+published roots in package order. Use `std.lock.inventory` on those bytes
+for the local directories and pin identities. Planning intentional edits
+does not require a matching prior lock.
+
 ### Guest source
 
 A program runs guest source through one of two operations. Each has one engine and

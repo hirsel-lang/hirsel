@@ -1,4 +1,5 @@
 mod minimum_laws;
+mod supplied;
 mod workspace_pins;
 use crate::registry_laws::{Server, auth, bundle, compress, frame_path, hex, merkle, note, route};
 use hirsel_native_fixtures::process::{request_command_at, tape_request_output};

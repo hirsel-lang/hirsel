@@ -34,10 +34,9 @@ impl Workspace {
 }
 
 pub(super) struct EdgeInputs<'a> {
-    pub(super) root: &'a File,
-    pub(super) root_id: FileId,
+    pub(super) disk: Option<(&'a File, FileId, &'a BTreeMap<FileId, Id>)>,
+    pub(super) logical: Option<&'a BTreeMap<PathBuf, Id>>,
     pub(super) root_manifest: &'a Path,
-    pub(super) opened: &'a BTreeMap<FileId, Id>,
     pub(super) inherited: Option<&'a BTreeMap<String, Dependency>>,
     pub(super) tolerant: bool,
 }
@@ -134,14 +133,16 @@ impl EdgeInputs<'_> {
                     ceilings.insert(name.clone(), *ceiling);
                     let found = if Path::new(path).is_absolute() {
                         None
-                    } else {
+                    } else if let Some((root, root_id, opened)) = self.disk {
                         let path = from.join(path);
-                        walk(self.root, &path).ok().and_then(|entry| {
+                        walk(root, &path).ok().and_then(|entry| {
                             let relative = entry.path.clone();
                             let id = identity(&entry.directory().ok()?).ok()?;
-                            trace.directory(self.root_id, &path, &relative, id);
-                            self.opened.get(&id)
+                            trace.directory(root_id, &path, &relative, id);
+                            opened.get(&id)
                         })
+                    } else {
+                        supplied::relative(from, path).and_then(|p| self.logical?.get(&p))
                     };
                     let found = found.ok_or_else(|| {
                         format!(
@@ -205,11 +206,20 @@ impl Workspace {
             .filter_map(|(id, member)| member.directory_id.map(|dir| (dir, id.clone())))
             .collect();
         let manifest = self.directory.join(MANIFEST);
+        let logical = self.root.is_none().then(|| {
+            self.members
+                .iter()
+                .map(|(id, member)| (member.directory.clone(), id.clone()))
+                .collect()
+        });
         let inputs = EdgeInputs {
-            root: &self.root,
-            root_id: identity(&self.root)?,
+            disk: self
+                .root
+                .as_ref()
+                .map(|root| identity(root).map(|id| (root, id, &opened)))
+                .transpose()?,
+            logical: logical.as_ref(),
             root_manifest: &manifest,
-            opened: &opened,
             inherited: Some(&self.workspace_dependencies),
             tolerant: false,
         };

@@ -132,7 +132,7 @@ pub fn scaffold(directory: &Path) -> std::io::Result<()> {
             .map_err(std::io::Error::other)?;
     let resolved = Resolution::resolve(workspace, store, true)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    let root = hirsel_host_tools::fd_path(&resolved.workspace.root)?;
+    let root = hirsel_host_tools::fd_path(resolved.workspace.handle()?)?;
     Ok(atomic_write(
         &root.join(NAME),
         encode(&make_rows(&resolved)).as_bytes(),
@@ -257,6 +257,28 @@ impl Lock {
         captured: Option<&Captured>,
         name: &'static str,
     ) -> Result<Self, String> {
+        Self::compare_bytes(
+            resolution,
+            mode,
+            captured.map(|file| file.bytes.as_ref()),
+            name,
+            captured.map(|file| file.identity),
+        )
+    }
+
+    pub fn require_frozen(resolution: &Resolution, supplied: Option<&[u8]>) -> Result<(), String> {
+        let workspace = &resolution.workspace;
+        let name = Self::workspace_name(workspace, workspace.includes_test_dependencies());
+        Self::compare_bytes(resolution, Mode::FROZEN, supplied, name, None).map(|_| ())
+    }
+
+    fn compare_bytes(
+        resolution: &Resolution,
+        mode: Mode,
+        captured: Option<&[u8]>,
+        name: &'static str,
+        identity: Option<FileId>,
+    ) -> Result<Self, String> {
         let refresh = if name == NAME {
             "hirsel lock ."
         } else {
@@ -264,14 +286,13 @@ impl Lock {
         };
         let rows = make_rows(resolution);
         let derived = encode_named(&rows, name);
-        let identity = captured.map(|lock| lock.identity);
         let pending = match captured {
-            Some(prior) if prior.bytes.as_ref() == derived.as_bytes() => None,
-            Some(prior) if is_legacy_toml(&prior.bytes) => {
+            Some(prior) if prior == derived.as_bytes() => None,
+            Some(prior) if is_legacy_toml(prior) => {
                 return Err(LEGACY_TOML_REFUSAL.to_owned());
             }
             Some(prior) => {
-                let changes = differences(&prior.bytes, &rows).join("\n");
+                let changes = differences(prior, &rows).join("\n");
                 if let Some(flag) = mode.flag() {
                     return Err(format!(
                         "{name} is stale under {flag}:\n{changes}\n  \
@@ -303,7 +324,7 @@ impl Lock {
 
     pub fn commit(self, workspace: &Workspace) -> std::io::Result<()> {
         if let Some((text, message)) = self.pending {
-            let directory = hirsel_host_tools::fd_path(&workspace.root)?;
+            let directory = hirsel_host_tools::fd_path(workspace.handle()?)?;
             use hirsel_core_ids::input_watch;
             if input_watch::active() {
                 input_watch::publishing(&workspace.directory.join(self.name), text.as_bytes());
@@ -341,8 +362,8 @@ impl Lock {
         (self.identity.is_some() && self.identity == identity)
             || (name == self.name
                 && workspace
-                    .root
-                    .metadata()
+                    .handle()
+                    .and_then(std::fs::File::metadata)
                     .is_ok_and(|root| FileId::of(&root) == parent))
     }
 }

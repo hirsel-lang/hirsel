@@ -317,7 +317,11 @@ fn acquire(
                     _ => None,
                 })
                 .collect();
-            let mut entries = store.cache.read_batch(&roots);
+            let mut entries = if store.content().is_none() {
+                store.cache.read_batch(&roots)
+            } else {
+                BTreeMap::new()
+            };
             for node in nodes.iter().cloned() {
                 let Node::Published(id, root) = node else {
                     continue;
@@ -336,6 +340,12 @@ fn acquire(
                     .or_else(|| carried.get(&root))
                     .map(|(_, source)| source);
                 let entry = match cached.remove(&root) {
+                    _ if store.content().is_some() => {
+                        if matches!(source, Some(SourceLocation::Git(_))) {
+                            return Err(format!("{id}: git provenance unavailable for {root}").into());
+                        }
+                        store.read(root)?
+                    }
                     Some(_) if !store.cache.supplies(source, root)? => Entry::Missing,
                     Some(library) => Entry::Present(library),
                     None => match crate::package_content::vendored(root) {
@@ -387,7 +397,7 @@ fn acquire(
                 }
             }
         }
-        if offline {
+        if offline || store.content().is_some() {
             if let Some((id, root, status)) = pending.first() {
                 return Err(format!("{id} {root} {status} the package store, and --offline does not fetch (source {})",
                     source(&declared, &libraries, &toolchain, *root)).into());
