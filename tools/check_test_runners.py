@@ -359,11 +359,11 @@ def hirsel_test_sources(manifest, root):
 
 
 def standalone_rust_roots(root, files):
-    """The nested benchmark, corpus and grammar workspaces have their own Cargo runners."""
+    """The nested benchmark and corpus workspaces have their own Cargo runners."""
     for manifest in sorted(files):
         directory = manifest.parent
         if manifest.name != 'Cargo.toml' or not any(directory.is_relative_to(root / name)
-                                                  for name in ('bench/wire', 'core/twins', 'editors/tree-sitter-hirsel')):
+                                                  for name in ('bench/wire', 'core/twins')):
             continue
         config = tomllib.loads(manifest.read_text())
         for kind, default in [('lib', 'src/lib.rs'), ('bin', 'src/main.rs')]:

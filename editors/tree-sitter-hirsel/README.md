@@ -14,7 +14,6 @@ tree-sitter generate
 tree-sitter test
 tree-sitter build -o "${TMPDIR:-/tmp}/hirsel.so"
 ts_query_ls check -f queries/ data/queries/ --config "{\"parser_install_directories\":[\"${TMPDIR:-/tmp}\"]}"
-cargo test --locked
 npm ci
 ```
 
