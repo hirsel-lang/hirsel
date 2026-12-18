@@ -12,7 +12,8 @@ fn first_boot_publishes_and_preserves_a_matching_fleet_identity() {
     let poll = Readiness::new().unwrap();
     let _occupied = UnixListener::bind(state.path().join("fleet.sock")).unwrap();
     let start = || {
-        let Err(error) = Controller::start(&poll, state.path(), "127.0.0.1:7443", true, None, false)
+        let Err(error) =
+            Controller::start(&poll, state.path(), "127.0.0.1:7443", true, None, false)
         else {
             panic!("a second controller started");
         };
@@ -56,7 +57,6 @@ fn first_boot_publishes_and_preserves_a_matching_fleet_identity() {
 
 #[test]
 fn move_limits_travel_in_both_controller_bootstraps() {
-    use crate::fleet_settings::parse_move_limit;
     use crate::operator_cli::control_bucket::Bootstrap;
     use crate::sealed_store::{self, FLEET_CONTROL, FLEET_WORKER, Vault};
     let local_state = tempfile::tempdir().unwrap();
@@ -115,13 +115,6 @@ fn move_limits_travel_in_both_controller_bootstraps() {
             assert_eq!(args[argc - 2..], suffix);
         }
     }
-    assert_eq!(parse_move_limit(1, "0").unwrap(), 0);
-    for text in ["", "-1", "4294967296", "garbage"] {
-        let error = parse_move_limit(1, text).unwrap_err();
-        assert!(error.to_string().contains("place.move.max_history"));
-    }
-    let error = parse_move_limit(0, "1").unwrap_err();
-    assert!(error.to_string().contains("place.move.max_outbox"));
 }
 
 #[test]

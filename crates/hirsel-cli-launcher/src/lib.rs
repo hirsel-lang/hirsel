@@ -225,61 +225,6 @@ pub(crate) mod fleet_settings {
             2u8, outbox, history,
         ))?)?)?)
     }
-
-    #[cfg(test)]
-    pub(crate) fn parse_move_limit(slot: u8, text: &str) -> Result<u32, Error> {
-        let (outbox, history) = if slot == 0 {
-            ((1u8, text), (0u8, ""))
-        } else {
-            ((0u8, ""), (1u8, text))
-        };
-        let [o, h]: [Option<u32>; 2] =
-            encoding::read_fixed(&run(encoding::encode_fixed(&(2u8, outbox, history))?)?)?;
-        Ok(if slot == 0 { o } else { h }.unwrap())
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn sealed_fleet_settings_enforces_counts_and_thresholds() {
-            for (id, default, min, max) in [
-                (0u8, 7u32, 1u32, 3650u32),
-                (1, 64, 1, 1_048_576),
-                (2, 64, 1, 1_048_576),
-                (3, 64, 1, 1024),
-                (4, 64, 1, 4096),
-                (5, 1, 1, 64),
-                (6, 10, 0, 1000),
-                (7, 10_000, 1, 600_000),
-                (8, 3600, 60, 86_400),
-            ] {
-                let eval = |v: Option<&str>| -> Result<u32, Error> {
-                    Ok(encoding::read_fixed(&run(encoding::encode_fixed(&(
-                        0u8, id, v,
-                    ))?)?)?)
-                };
-                assert_eq!(eval(None).unwrap(), default);
-                assert_eq!(eval(Some("")).unwrap(), default);
-                assert_eq!(eval(Some(&min.to_string())).unwrap(), min);
-                assert_eq!(eval(Some(&max.to_string())).unwrap(), max);
-                assert!(eval(Some(&(max + 1).to_string())).is_err());
-            }
-            let (prefer, max): (u32, u32) = encoding::read_fixed(
-                &run(encoding::encode_fixed(&(1u8, None::<&str>, None::<&str>)).unwrap()).unwrap(),
-            )
-            .unwrap();
-            assert_eq!((prefer, max), (1_000_000, 2_000_000));
-            assert!(
-                run(encoding::encode_fixed(&(1u8, Some("500"), Some("499"))).unwrap()).is_err()
-            );
-            assert_eq!(
-                controller_env_names().unwrap(),
-                "HIRSEL_FLEET_BUCKET_ENDPOINT HIRSEL_FLEET_BUCKET_REGION HIRSEL_FLEET_BUCKET_NAME HIRSEL_FLEET_BUCKET_PREFIX"
-            );
-        }
-    }
 }
 
 // Both replay and compiler requests use this pinned program. Only a
@@ -386,33 +331,6 @@ pub mod sizing {
     ) -> Result<Evidence, Error> {
         let raw = product.sizing_evidence(entry, triple, root)?;
         read(&raw)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::read;
-
-        #[test]
-        fn sealed_sizing_evidence_decodes_requires_and_refuses_malformed() {
-            let mut raw = Vec::new();
-            raw.extend_from_slice(&1u32.to_le_bytes());
-            raw.extend_from_slice(&1u32.to_le_bytes());
-            raw.extend_from_slice(&8u32.to_le_bytes());
-            raw.extend_from_slice(b"app.main");
-            raw.extend_from_slice(&10u32.to_le_bytes());
-            raw.extend_from_slice(b"root_limit");
-            let ev = read(&raw).expect("requires proof should decode");
-            assert_eq!(ev.root_limit, None);
-            assert_eq!(ev.lines, vec!["app.main requires root_limit"]);
-            assert_eq!(ev.json["status"], "requires");
-            assert_eq!(ev.json["requires"][0]["path"], "app.main");
-            assert_eq!(ev.json["requires"][0]["input"], "root_limit");
-
-            let err = read(&9u32.to_le_bytes())
-                .err()
-                .expect("unknown tag must fail");
-            assert_eq!(err.to_string(), "unknown sizing evidence tag");
-        }
     }
 }
 

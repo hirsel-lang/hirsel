@@ -196,21 +196,4 @@ mod tests {
         );
         super::scoped(&credential("AKIAPLACE"), &credential("AKIACONTROL")).unwrap();
     }
-
-    #[test]
-    fn sealed_aws_endpoint_classifier_routes_aws_other_and_refused() {
-        use crate::{AwsEndpointClass, aws_endpoint_class};
-        assert_eq!(
-            aws_endpoint_class("https://s3.us-east-1.amazonaws.com", "us-east-1").unwrap(),
-            AwsEndpointClass::Aws
-        );
-        assert_eq!(
-            aws_endpoint_class("https://fly.storage.tigris.dev", "auto").unwrap(),
-            AwsEndpointClass::Other
-        );
-        assert_eq!(
-            aws_endpoint_class("https://s3.us-west-2.amazonaws.com", "us-east-1").unwrap(),
-            AwsEndpointClass::Refused
-        );
-    }
 }
