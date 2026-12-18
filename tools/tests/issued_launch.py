@@ -12,10 +12,11 @@ NET = ROOT / "core/hosts/net"
 OWNER = ROOT / "tools/self-hosting"
 
 
-def stage(dest):
-    def source(path):
-        shutil.copyfile(path, dest / path.name)
-        return f'("{path.name}", "net_host")'
+def stage(dest, *, depot=False):
+    def source(path, module="net_host"):
+        name = path.name if module == "net_host" else "worker_" + path.name
+        shutil.copyfile(path, dest / name)
+        return f'("{name}", "{module}")'
 
     production = [source(path) for path in sorted(NET.glob("*.hirsel"))
                   if not path.name.startswith("tls_") and not path.name.endswith("laws.hirsel")]
@@ -23,11 +24,25 @@ def stage(dest):
     production.append(source(OWNER / "u18_launch_producer.hirsel"))
     tests = [source(NET / "laws.hirsel"), source(NET / "launch_laws.hirsel"),
              source(NET / "producer_laws.hirsel"), source(OWNER / "issued_launch_laws.hirsel")]
+    limits = "grants: []"
+    if depot:
+        client = ROOT / "core/net_client"
+        production.extend([
+            source(client / "client.hirsel", "client"),
+            source(client / "client_scope.hirsel", "client_scope"),
+            source(OWNER / "registry_route.hirsel", "client_scope"),
+            source(OWNER / "registry_launch.hirsel"),
+            source(OWNER / "depot_scope.hirsel"),
+        ])
+        tests.append(source(OWNER / "depot_install_laws.hirsel"))
+        limits = """root_limit: Some(33554432), grants: [Tasks, Net(Listen(
+            cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+            Net(Connect(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)), Clock, Random]"""
     (dest / "hirsel.hcfg").write_text(f'''pkg_v1.Package(
     name: "local/net_host", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
     sources: [{", ".join(production)}],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
-    tests: Some(Tests(sources: [{", ".join(tests)}], grants: [], runs: [])),
+    tests: Some(Tests(sources: [{", ".join(tests)}], {limits}, runs: [])),
 )
 ''')
 
@@ -136,6 +151,13 @@ if __name__ == "__main__":
         run_direct()
         sys.exit(0)
     with tempfile.TemporaryDirectory() as tmp:
+        if sys.argv[1] == "--depot":
+            stage(Path(tmp), depot=True)
+            subprocess.run([sys.argv[2], "test", tmp, *sys.argv[3:], "--rerun",
+                            "--exact", "local/net_host@1/net_host/paid_depot_uses_installed_grant",
+                            "--exact", "local/net_host@1/net_host/depot_install_never_recovers_a_denied_peer",
+                            "--exact", "local/net_host@1/net_host/depot_slot_rejects_a_different_run"], check=True)
+            sys.exit(0)
         stage(Path(tmp))
         subprocess.run([sys.argv[1], "test", tmp, *sys.argv[2:], "--rerun",
                         "--exact", "local/net_host@1/net_host/issue_only_selected_launch",
