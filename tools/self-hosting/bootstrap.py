@@ -23,7 +23,8 @@ once C2 has run. C3 is then laid out a second time by C3 itself in another fresh
 outputs are compared byte for byte, never by build key: C2 and C3 must be identical, and so must
 C3 and its rebuild. C1 may differ from C2 when the seed's code generation differs from the
 sources it compiles. C3 then lays out one good program, which must run and return 42 in its own
-sandbox, and refuses one bad program at its source position.
+sandbox, and one whose standard output is a pipe with no reader, which must report the write
+Closed and return 3, and refuses one bad program at its source position.
 The receipt, `DIR/receipt.json`, names the shell, the bytes each stage ran and produced, its wall
 time and its cgroup's peak memory.
 """
@@ -48,12 +49,19 @@ BWRAP = '/usr/bin/bwrap'
 SYSTEMD_RUN = '/usr/bin/systemd-run'
 ELF_MAGIC = b'\x7fELF'
 # Runs in the stage's scope: the sandboxed program on the frozen input, then the scope's peak.
+# An empty output path leaves the program the scope's own standard output.
 STAGE_SHELL = (
-    '"${@:4}" < "$1" > "$2"; rc=$?; '
+    'if [ -n "$2" ]; then exec > "$2"; fi; "${@:4}" < "$1"; rc=$?; '
     'read -r group < /proc/self/cgroup; read -r peak < "/sys/fs/cgroup${group##*:}/memory.peak"; '
     'echo "$peak" > "$3"; exit $rc')
 GOOD = ('good', b'fn twice(x: i64) -> i64 { x + x }\nfn main() -> i64 { twice(21) }\n', 42)
 BAD = ('bad', b'fn f() -> u8 { 256u8 }\n', 'exit 65: main:1:16: literal out of range for u8')
+# Writes to a standard output whose reader has gone: the write reports Closed, and the run goes on.
+PIPE = ('pipe', b'fn main(out: Stdout) -> Result[(), Exit] waits {\n'
+        b'    match stdout.write_bytes(out, string.into_bytes(string.from("abcd"))) {\n'
+        b'        Ok(()) => Ok(()),\n'
+        b'        Error(e) => match e.error { Closed => Error(Exit(status: 3)), _ => Error(Exit(status: 4)) },\n'
+        b'    }\n}\n', 3)
 
 
 class Refused(Exception):
@@ -224,8 +232,9 @@ def program_input(kit, source, path, runtime):
     return dict(freeze_layout(kit.shell, [f'main:{len(source)}'], source, path), producer=runtime, target=runtime)
 
 
-def _sandboxed(store, name, program, inputs, memory_max, runtime_max):
-    """Run the store's `program` alone on `inputs`; returns (rc, record)."""
+def _sandboxed(store, name, program, inputs, memory_max, runtime_max, stdout=None):
+    """Run the store's `program` alone on `inputs`, writing to `store/out` or to descriptor `stdout`;
+    returns (rc, record)."""
     from bootstrap_kit import check_abi
 
     producer, target = inputs['producer'], inputs.get('target')
@@ -249,12 +258,12 @@ def _sandboxed(store, name, program, inputs, memory_max, runtime_max):
                '-p', f'MemoryMax={memory_max}', '-p', 'MemorySwapMax=0', '-p', 'TasksMax=128',
                '-p', f'RuntimeMaxSec={runtime_max}',
                '--', '/usr/bin/env', '-i', '/bin/bash', '-c', STAGE_SHELL, 'stage',
-               inputs['stdin'], str(out), str(peak),
+               inputs['stdin'], '' if stdout is not None else str(out), str(peak),
                BWRAP, '--unshare-all', '--clearenv', '--die-with-parent', '--new-session', *binds,
                '--ro-bind', str(program), '/program', '--', '/program', *inputs['args']]
     started = time.monotonic()
     with open(err, 'wb') as stderr:
-        rc = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=stderr).returncode
+        rc = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr).returncode
     wall = time.monotonic() - started
     return rc, {'stage': name, 'producer': producer['pin'], 'target': target['pin'] if target else None,
                 'rc': rc, 'wall_s': round(wall, 2),
@@ -329,6 +338,23 @@ def programs(work, compiler, expected, kit, runtime, memory_max, runtime_max, lo
         raise Refused(f'program {name}: exit {rc}, expected {code} and no output')
     records[name] = dict(layout, run=run)
     log(f'program {name}: laid out {layout["produced"]} ({layout["bytes"]} bytes), returned {rc}')
+    name, source, code = PIPE
+    layout = run_stage(work, name, compiler, expected, program_input(kit, source, work / 'input' / name, runtime),
+                       memory_max, runtime_max)
+    store, program, _ = _store(work, f'{name}-run', layout['output'], layout['produced'])
+    gone, pipe = os.pipe()
+    os.close(gone)
+    try:
+        rc, run = _sandboxed(store, f'{name}-run', program, {'stdin': str(empty), 'sha256': sha256(empty),
+                                                             'args': [], 'producer': runtime}, memory_max, runtime_max,
+                             stdout=pipe)
+    finally:
+        os.close(pipe)
+        program.unlink()
+    if rc != code or (store / 'stderr').stat().st_size:
+        raise Refused(f'program {name}: exit {rc} on a closed standard output, expected {code} and no diagnostic')
+    records[name] = dict(layout, run=run)
+    log(f'program {name}: laid out {layout["produced"]} ({layout["bytes"]} bytes), returned {rc} on a closed pipe')
     name, source, refusal = BAD
     try:
         run_stage(work, name, compiler, expected, program_input(kit, source, work / 'input' / name, runtime),
