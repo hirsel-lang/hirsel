@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 from allocations import clang_driver, go_link_flags, link_flags
+from controls import stage
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -108,12 +109,13 @@ def native(tools, paths, output, entry, document, service=False, cc=PINNED_CC):
     return output
 
 
-def build_b1(paths):
+def build_b1(paths, control):
     fixtures = MICRO / "hirsel.hirsel"
     source = paths / "http.hirsel"
     source.write_text((ROOT / "core/std/http.hirsel").read_text() + "\n" + fixtures.read_text())
+    workspace = stage(control, "b1", paths / "rust-b1")
     tools = buck("profiling", (COMPILER, RUNTIME))
-    compare = cargo(MICRO, ("http-b1-tokio", "http-b1-hyper"), frame_pointers=True)
+    compare = cargo(workspace, ("http-b1-tokio", "http-b1-hyper"), frame_pointers=True)
     binaries = {key.removeprefix("http-b1-"): path for key, path in compare.items()}
     binaries["hirsel"] = native(tools, paths, paths / "hirsel-b1", "std@1/http/b1_main",
                                 manifest_for(fixtures, source))

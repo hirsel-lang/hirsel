@@ -4,8 +4,17 @@ Run from a prepared Hirsel checkout on Linux with perf user-instruction access,
 Valgrind, Cargo, Go 1.22 or later, a C compiler, and llvm-symbolizer on PATH.
 
 ```sh
-python3 bench/http/run.py --output /path/to/http-results
+control=$(mktemp -d)
+rev=1163d25ed7fd1151459fc48aa21dac0392a6eb7f
+git archive "$rev" bench/micro/http | tar -x -C "$control"
+python3 bench/http/run.py --output /path/to/http-results --rust-control "$control"
 ```
+
+The Rust B1 peers are the original sources at that revision of
+https://github.com/hirsel-lang/hirsel.git. Extract them offline from a full
+clone into a new directory outside the checkout, keeping repository paths.
+`controls.py` checks the SHA-256 of every pinned file before staging only
+those bytes for Cargo, and B1 refuses to run without `--rust-control`.
 
 The command builds locked release references, profiles B1 and runs the service
 sweeps and continuous soaks. Use `--stage b1` for attribution or
