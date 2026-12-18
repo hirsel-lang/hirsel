@@ -16,6 +16,7 @@ import zlib
 sys.path.insert(0, str(Path(__file__).absolute().parent))
 import bootstrap
 import cli_args_differential
+from codec_derivation import check_codec_derivation
 from discovery_frames import exercise_discovery
 from registered_shell import (
     check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
@@ -980,6 +981,7 @@ def run():
         check_list_get(driver, compiler, kit, work)
         check_box(driver, compiler, kit, work)
         check_utf8_tail(driver, compiler, kit, work)
+        check_codec_derivation(driver, compiler, kit, work)
         check_process(compiler, kit, work)
         c2 = check_self_compiled(compiler, kit, work)
         check_else_if(c2, kit, work)

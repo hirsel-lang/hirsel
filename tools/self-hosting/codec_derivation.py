@@ -1,0 +1,54 @@
+"""A derived codec run through Direct, with its bytes taken from the codec format by hand."""
+
+import subprocess
+
+from registered_shell import expect, standalone, std_sources
+
+
+def check_codec_derivation(driver, compiler, kit, work):
+    """Derive a record and a sum codec against the installed std.codec.
+
+    The bytes follow std/api/codec.md's format by hand: integers little-endian at their width,
+    String and Bytes as a u32 count then their bytes, a sum as its u32 declared index then its
+    payload, a record as its fields in order."""
+    std = std_sources(driver)
+    modules = {"crc64avro", "hex", "int", "key_sink", "list", "map", "result", "sha256", "string",
+               "utf8"}
+    units = [("std." + path.stem.partition("-")[0], path.read_bytes())
+             for path in sorted(std.glob("*.hirsel"))
+             if path.stem.partition("-")[0] in modules or path.stem.startswith("codec")]
+    units.append(("main", rb"""type Point: codec {
+    x: u64,
+    label: String,
+    tags: Bytes,
+}
+
+type Shape: codec = Dot | Circle(u32) | Box(Point)
+
+fn bytes_of(c: std.codec.Codec[Shape], s: Shape) -> Bytes {
+    let mut out: Bytes = list.new()
+    let Ok(()) = std.codec.encode(c, mut out, s) else { fail("encode") }
+    out
+}
+
+pub fn main() -> Result[(), Exit] {
+    let points: std.codec.Codec[Point] = std.codec.of()
+    let shapes: std.codec.Codec[Shape] = std.codec.of()
+    let point = b"\x07\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00ab\x02\x00\x00\x00\x01\x02"
+    let mut out: Bytes = list.new()
+    let Ok(()) = std.codec.encode(points, mut out, Point(x: 7, label: "ab", tags: b"\x01\x02")) else { fail("point") }
+    assert(out == point)
+    let Ok(back) = std.codec.decode(points, point) else { fail("decode point") }
+    assert(back.x == 7 && back.label == "ab" && back.tags == b"\x01\x02")
+    assert(bytes_of(shapes, Dot) == b"\x00\x00\x00\x00")
+    assert(bytes_of(shapes, Circle(9)) == b"\x01\x00\x00\x00\x09\x00\x00\x00")
+    let mut boxed: Bytes = b"\x02\x00\x00\x00"
+    list.append(mut boxed, point)
+    let Ok(shape) = std.codec.decode(shapes, boxed) else { fail("decode box") }
+    assert(bytes_of(shapes, shape) == boxed)
+    let Error(Invalid(0)) = std.codec.decode(shapes, b"\x03\x00\x00\x00") else { fail("tag") }
+    Error(Exit(status: 42))
+}
+"""))
+    program = standalone(compiler, kit, units, [], work / "codec-derivation")
+    expect(subprocess.run([program], capture_output=True), 42, b"")
