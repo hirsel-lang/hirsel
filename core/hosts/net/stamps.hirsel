@@ -1,0 +1,251 @@
+type Sample: key {
+    sw_sec: i64,
+    sw_nsec: i64,
+    hw_sec: i64,
+    hw_nsec: i64,
+    seq: u32,
+    stage: u32,
+}
+
+fn empty_sample() -> Sample noalloc {
+    Sample(sw_sec: 0, sw_nsec: 0, hw_sec: 0, hw_nsec: 0, seq: 0, stage: 0xffffffff)
+}
+
+fn tx_flags(mask: TimestampMask) -> u32 noalloc {
+    let mut flags = 0u32
+    if mask.tx_hw {
+        flags = flags | 1
+    }
+    if mask.tx_sw {
+        flags = flags | 2
+    }
+    if mask.tx_sched {
+        flags = flags | 256
+    }
+    if mask.tx_ack {
+        flags = flags | 512
+    }
+    flags
+}
+
+fn stamp_mode(config: TimestampConfig, established: bool) -> u32 noalloc {
+    let mut flags = 16u32
+    if config.domain == Hardware {
+        flags = flags | 64
+    }
+    if config.mask.rx {
+        flags = flags
+            | (
+                if config.domain == Hardware {
+                    4u32
+                } else {
+                    8u32
+                }
+            )
+    }
+    if tx_flags(config.mask) != 0 {
+        flags = flags | 2048
+        if established {
+            flags = flags | 128
+        }
+    }
+    flags
+}
+
+fn apply_stamps[O](
+    owner: O,
+    stamps: Stamps,
+    established: bool,
+    mode: scoped fn(O, u32) -> i64,
+) -> Result[(), NetError] {
+    let config = TimestampConfig(domain: stamps.domain, mask: stamps.mask)
+    let flags = stamp_mode(config, established)
+    let mut rc = mode(owner, flags)
+    while rc == -4 {
+        rc = mode(owner, flags)
+    }
+    if rc == -92 || rc == -95 {
+        return Error(Other(net.OPTION_UNSUPPORTED))
+    }
+    if rc < 0 {
+        return Error(linux_error(-rc))
+    }
+    Ok(())
+}
+
+fn nanoseconds(seconds: i64, nanos: i64) -> u64 noalloc {
+    if seconds < 0 || nanos < 0 || nanos >= 1000000000 {
+        return 0
+    }
+    let sub: u64 = int.narrow(nanos)
+    let whole: u64 = int.narrow(seconds)
+    if whole > (0xffffffffffffffffu64 - sub) / 1000000000 {
+        return 0
+    }
+    whole * 1000000000 + sub
+}
+
+fn rx_stamp(sample: Sample, domain: TimestampDomain, packet: bool) -> RxStamp noalloc {
+    let ns = match domain {
+        Software => nanoseconds(sample.sw_sec, sample.sw_nsec),
+        Hardware => nanoseconds(sample.hw_sec, sample.hw_nsec),
+    }
+    let quality: StampQuality = if ns == 0 {
+        Unavailable
+    } else if packet {
+        Exact
+    } else {
+        Coalesced
+    }
+    RxStamp(domain, quality, ns)
+}
+
+fn completion(config: TimestampConfig, key: u64, sample: Sample) -> Option[TxStamp] noalloc {
+    let sw = nanoseconds(sample.sw_sec, sample.sw_nsec)
+    let hw = nanoseconds(sample.hw_sec, sample.hw_nsec)
+    let mut stage: TxStage = Software
+    let mut domain: TimestampDomain = Software
+    let mut ns = sw
+    if sample.stage == 1 && config.mask.tx_sched {
+        stage = Sched
+    } else if sample.stage == 2 && config.mask.tx_ack {
+        stage = Ack
+    } else if sample.stage == 0 {
+        if config.domain == Hardware && config.mask.tx_hw && hw != 0 {
+            stage = Hardware
+            domain = Hardware
+            ns = hw
+        } else if !config.mask.tx_sw {
+            return None
+        }
+    } else {
+        return None
+    }
+    if ns == 0 {
+        return None
+    }
+    Some(TxStamp(key, seq: sample.seq, stage, domain, ns))
+}
+
+fn tx_advance(mut cursor: u32, count: u64) -> u32 noalloc {
+    if count == 0 {
+        return cursor
+    }
+    cursor = int.wrapping_add(cursor, int.narrow(count & 0xffffffff))
+    int.wrapping_sub(cursor, 1)
+}
+
+type StampQueue {
+    events: Deque[TxStamp],
+    dropped: u64,
+}
+
+fn stamp_queue(capacity: u64) -> StampQueue {
+    StampQueue(events: deque.with_capacity(capacity), dropped: 0)
+}
+
+fn discard_stamps(mut queue: StampQueue, key: u64) noalloc {
+    let n = deque.len(queue.events)
+    for _ in 0u64 .. n {
+        let Some(event) = deque.pop_front(mut queue.events) else {
+            return
+        }
+        if event.key != key {
+            let _ = deque.push_back_within(mut queue.events, event)
+        }
+    }
+}
+
+// None means the scheduler owes another drain turn. SO_ERROR consumes the
+// pending error and may only be read once this queue has actually emptied.
+fn drain_stamps[O](
+    mut queue: StampQueue,
+    owner: O,
+    key: u64,
+    config: TimestampConfig,
+    batch: u64,
+    receive: scoped fn(O, mut Sample) -> i64,
+    pending: scoped fn(O) -> i64,
+) -> Result[Option[u32], NetError] {
+    let mut count = 0u64
+    while count < std.order.max(batch, 1u64) {
+        let mut sample = empty_sample()
+        let rc = receive(owner, mut sample)
+        if rc == -4 {
+            continue
+        }
+        if rc == -11 {
+            let mut status = pending(owner)
+            while status == -4 {
+                status = pending(owner)
+            }
+            if status < 0 {
+                return Error(linux_error(-status))
+            }
+            return Ok(Some(int.narrow(status)))
+        }
+        if rc < 0 {
+            return Error(linux_error(-rc))
+        }
+        count += 1
+        if let Some(event) = completion(config, key, sample) {
+            if let Error(_) = deque.push_back_within(mut queue.events, event) {
+                if queue.dropped < 0xffffffffffffffff {
+                    queue.dropped += 1
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn recv_stamped[O](
+    live: Registered[O],
+    config: Option[TimestampConfig],
+    recording: bool,
+    mut buffer: Bytes,
+    max_receive: u64,
+    deadline: u64,
+    receive: scoped fn(O, mut Bytes, u64, mut Sample) -> i64,
+    arm: scoped fn(u64, u8) -> u64,
+    park: scoped fn(u64, u64) -> u8 waits,
+    disarm: scoped fn(u64),
+) -> Result[(u64, Option[RxStamp]), NetError] waits {
+    if recording {
+        return Error(Other(net.RECORDING_UNSUPPORTED))
+    }
+    let Some(c) = config else {
+        return Error(Other(22))
+    }
+    if !c.mask.rx {
+        return Error(Other(22))
+    }
+    let used = list.len(buffer)
+    let room = std.order.min(max_receive, list.capacity(buffer) - used)
+    if room == 0 {
+        return Error(NoSpace)
+    }
+    let mut sample = empty_sample()
+    let read: scoped fn(
+        mut Bytes,
+        mut Sample,
+    ) -> i64 = fn(mut out: Bytes, mut time: Sample) -> i64 {
+        receive(live.owner, mut out, room, mut time)
+    }
+    let count = transfer_with(
+        mut buffer,
+        mut sample,
+        live.tag,
+        1,
+        deadline,
+        read,
+        arm,
+        park,
+        disarm,
+    )?
+    assert(count <= room && list.len(buffer) == used + count)
+    if count == 0 {
+        return Ok((0, None))
+    }
+    Ok((count, Some(rx_stamp(sample, c.domain, false))))
+}

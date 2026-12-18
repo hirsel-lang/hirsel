@@ -1,0 +1,148 @@
+fn hardware_config() -> TimestampConfig {
+    TimestampConfig(
+        domain: Hardware,
+        mask: TimestampMask(rx: true, tx_sched: true, tx_sw: false, tx_hw: true, tx_ack: true),
+    )
+}
+
+@test
+fn hardware_time_never_borrows_a_software_sample() -> Result[(), ()] {
+    let hw = hardware_config()
+    assert(stamp_mode(hw, false) == 0x854 && stamp_mode(hw, true) == 0x8d4)
+    assert(tx_flags(hw.mask) == 0x301)
+    let mut sample = Sample(sw_sec: 1, sw_nsec: 3, hw_sec: 0, hw_nsec: 0, seq: 44, stage: 0)
+    assert(
+        rx_stamp(sample, Hardware, false) == RxStamp(domain: Hardware, quality: Unavailable, ns: 0),
+    )
+    assert(
+        rx_stamp(sample, Software, false)
+            == RxStamp(domain: Software, quality: Coalesced, ns: 1000000003),
+    )
+    assert(completion(hw, 91, sample) == None)
+    sample.hw_sec = 2
+    sample.hw_nsec = 7
+    assert(
+        completion(hw, 91, sample)
+            == Some(TxStamp(key: 91, seq: 44, stage: Hardware, domain: Hardware, ns: 2000000007)),
+    )
+    sample.stage = 1
+    assert(
+        completion(hw, 91, sample)
+            == Some(TxStamp(key: 91, seq: 44, stage: Sched, domain: Software, ns: 1000000003)),
+    )
+    sample.stage = 2
+    assert(
+        completion(hw, 91, sample)
+            == Some(TxStamp(key: 91, seq: 44, stage: Ack, domain: Software, ns: 1000000003)),
+    )
+    assert(nanoseconds(18446744073, 709551615) == 0xffffffffffffffff)
+    assert(nanoseconds(18446744073, 709551616) == 0)
+    assert(nanoseconds(-1, 0) == 0 && nanoseconds(1, 1000000000) == 0)
+    let mut cursor = 0xfffffffeu32
+    assert(tx_advance(mut cursor, 2) == 0xffffffff && cursor == 0)
+    assert(tx_advance(mut cursor, 3) == 2 && cursor == 3)
+    Ok(())
+}
+
+@test
+fn error_queue_drains_before_consuming_the_socket_error() -> Result[(), ()] {
+    let mut queue = stamp_queue(2)
+    let calls = cell.new(0u32)
+    let errors = cell.new(0u32)
+    let receive: scoped fn(u64, mut Sample) -> i64 = fn(fd: u64, mut sample: Sample) -> i64 {
+        assert(fd == 0 && cell.get(errors) == 0)
+        let n = cell.get(calls) + 1
+        cell.set(calls, n)
+        if n == 1 {
+            return -4
+        }
+        if n == 6 {
+            return -11
+        }
+        sample.seq = n
+        sample.stage = if n == 2 {
+            99
+        } else {
+            1
+        }
+        sample.sw_sec = 10
+        0
+    }
+    let pending: scoped fn(u64) -> i64 = fn(fd: u64) -> i64 {
+        assert(fd == 0 && cell.get(calls) == 6)
+        cell.set(errors, cell.get(errors) + 1)
+        104
+    }
+    let hw = hardware_config()
+    let Ok(None) = drain_stamps(mut queue, 0u64, 12, hw, 2, receive, pending) else {
+        return Error(())
+    }
+    assert(cell.get(errors) == 0 && deque.len(queue.events) == 1)
+    let Ok(Some(104)) = drain_stamps(mut queue, 0u64, 13, hw, 5, receive, pending) else {
+        return Error(())
+    }
+    assert(cell.get(errors) == 1 && queue.dropped == 1)
+    discard_stamps(mut queue, 12)
+    let Some(event) = deque.pop_front(mut queue.events) else {
+        return Error(())
+    }
+    assert(
+        event.key == 13
+            && event.seq == 4
+            && event.ns == 10000000000
+            && deque.is_empty(queue.events),
+    )
+    Ok(())
+}
+
+@test
+fn stamped_read_ignores_stale_control_on_eof_and_denial() -> Result[(), ()] waits {
+    let calls = cell.new(0u64)
+    let live = Registered(owner: 3u64, tag: 0x1000000)
+    let mut buffer: Bytes = list.with_capacity(8)
+    let read: scoped fn(
+        u64,
+        mut Bytes,
+        u64,
+        mut Sample,
+    ) -> i64 = fn(fd: u64, mut out: Bytes, room: u64, mut event: Sample) -> i64 {
+        assert(fd == 3 && room == 1)
+        cell.set(calls, cell.get(calls) + 1)
+        event.hw_sec = 2
+        if cell.get(calls) == 1 {
+            list.push(mut out, 77)
+            return 1
+        }
+        0
+    }
+    let config = Some(hardware_config())
+    let Error(
+        Other(22),
+    ) = recv_stamped(live, None, false, mut buffer, 1, 0, read, no_arm, no_park, no_disarm) else {
+        return Error(())
+    }
+    let Error(
+        Other(0x40000003),
+    ) = recv_stamped(live, config, true, mut buffer, 1, 0, read, no_arm, no_park, no_disarm) else {
+        return Error(())
+    }
+    let Error(
+        NoSpace,
+    ) = recv_stamped(live, config, false, mut buffer, 0, 0, read, no_arm, no_park, no_disarm) else {
+        return Error(())
+    }
+    assert(cell.get(calls) == 0)
+    let Ok(
+        (1, Some(stamp)),
+    ) = recv_stamped(live, config, false, mut buffer, 1, 0, read, no_arm, no_park, no_disarm) else {
+        return Error(())
+    }
+    assert(stamp.domain == Hardware && stamp.quality == Coalesced && stamp.ns == 2000000000)
+    let Ok(
+        (0, None),
+    ) = recv_stamped(live, config, false, mut buffer, 1, 0, read, no_arm, no_park, no_disarm) else {
+        return Error(())
+    }
+    assert(buffer == b"M" && cell.get(calls) == 2)
+    Ok(())
+}

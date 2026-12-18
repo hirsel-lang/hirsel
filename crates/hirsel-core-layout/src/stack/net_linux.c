@@ -17,6 +17,8 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <linux/errqueue.h>
+#include <linux/net_tstamp.h>
 #include <unistd.h>
 
 _Static_assert(sizeof(struct epoll_event) == 12 && offsetof(struct epoll_event, data) == 4,
@@ -175,6 +177,78 @@ int64_t hs_net_peer_address(int fd, struct hs_net_address *out) {
     socklen_t len = sizeof addr;
     if (getpeername(fd, &addr.any, &len)) return -errno;
     return decode(&addr, len, out);
+}
+
+_Static_assert(sizeof(struct hs_net_stamp) == 40 && offsetof(struct hs_net_stamp, seq) == 32,
+               "unexpected timestamp layout");
+
+int64_t hs_net_stamp_mode(int fd, uint32_t flags) {
+    const uint32_t valid = SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_RAW_HARDWARE |
+                           SOF_TIMESTAMPING_RX_SOFTWARE | SOF_TIMESTAMPING_RX_HARDWARE |
+                           SOF_TIMESTAMPING_OPT_ID | SOF_TIMESTAMPING_OPT_TSONLY;
+    if (flags & ~valid) return -EINVAL;
+    return result(setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPING, &flags, sizeof flags));
+}
+
+int64_t hs_net_send_stamped(int fd, const void *a, uint64_t an, const void *b, uint64_t bn,
+                            uint32_t flags) {
+    const uint32_t valid = SOF_TIMESTAMPING_TX_SCHED | SOF_TIMESTAMPING_TX_ACK |
+                           SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_TX_HARDWARE;
+    if (!flags || flags & ~valid || an > SSIZE_MAX || bn > SSIZE_MAX - an) return -EINVAL;
+    struct iovec spans[] = {{(void *)a, an}, {(void *)b, bn}};
+    _Alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(sizeof flags)] = {0};
+    struct msghdr msg = {.msg_iov = spans, .msg_iovlen = 2,
+                         .msg_control = control, .msg_controllen = sizeof control};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SO_TIMESTAMPING;
+    c->cmsg_len = CMSG_LEN(sizeof flags);
+    memcpy(CMSG_DATA(c), &flags, sizeof flags);
+    return result(sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL));
+}
+
+static int64_t recv_time(int fd, void *out, size_t room, int queue, struct hs_net_stamp *stamp) {
+    struct iovec span = {out, room};
+    _Alignas(struct cmsghdr) unsigned char control[512];
+    struct msghdr msg = {.msg_iov = &span, .msg_iovlen = queue ? 0 : 1,
+                         .msg_control = control, .msg_controllen = sizeof control};
+    ssize_t n = recvmsg(fd, &msg, MSG_DONTWAIT | (queue ? MSG_ERRQUEUE : 0));
+    if (n < 0) return -errno;
+    struct hs_net_stamp event = {.stage = UINT32_MAX};
+    if (!(msg.msg_flags & MSG_CTRUNC)) {
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPING &&
+                c->cmsg_len >= CMSG_LEN(sizeof(struct scm_timestamping))) {
+                struct scm_timestamping times;
+                memcpy(&times, CMSG_DATA(c), sizeof times);
+                event.sw_sec = times.ts[0].tv_sec;
+                event.sw_nsec = times.ts[0].tv_nsec;
+                event.hw_sec = times.ts[2].tv_sec;
+                event.hw_nsec = times.ts[2].tv_nsec;
+            }
+            if (queue && ((c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVERR) ||
+                          (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_RECVERR)) &&
+                c->cmsg_len >= CMSG_LEN(sizeof(struct sock_extended_err))) {
+                struct sock_extended_err err;
+                memcpy(&err, CMSG_DATA(c), sizeof err);
+                if (err.ee_origin == SO_EE_ORIGIN_TIMESTAMPING) {
+                    event.seq = err.ee_data;
+                    event.stage = err.ee_info;
+                }
+            }
+        }
+    }
+    *stamp = event;
+    return n;
+}
+
+int64_t hs_net_recv_stamped(int fd, void *out, uint64_t room, struct hs_net_stamp *stamp) {
+    if (!room || room > SSIZE_MAX) return -EINVAL;
+    return recv_time(fd, out, room, 0, stamp);
+}
+
+int64_t hs_net_tx_event(int fd, struct hs_net_stamp *stamp) {
+    return recv_time(fd, NULL, 0, 1, stamp);
 }
 
 int64_t hs_net_unix_stream(void) {

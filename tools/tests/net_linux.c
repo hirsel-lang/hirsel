@@ -6,6 +6,8 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <linux/net_tstamp.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,6 +84,38 @@ static void loopback(int family) {
     close(ep);
 }
 
+static void stamped(int peer, int accepted) {
+    const unsigned mode = SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_RX_SOFTWARE |
+                          SOF_TIMESTAMPING_OPT_ID | SOF_TIMESTAMPING_OPT_TSONLY;
+    const unsigned tx = SOF_TIMESTAMPING_TX_SCHED | SOF_TIMESTAMPING_TX_SOFTWARE |
+                        SOF_TIMESTAMPING_TX_ACK;
+    assert(hs_net_stamp_mode(accepted, mode | tx) == -EINVAL);
+    assert(!hs_net_stamp_mode(accepted, mode));
+    struct hs_net_stamp event = {.stage = 37};
+    char data[8] = {0};
+    assert(hs_net_recv_stamped(accepted, data, 8, &event) == -EAGAIN && event.stage == 37);
+    assert(send(peer, "rx", 2, 0) == 2);
+    assert(hs_net_recv_stamped(accepted, data, 8, &event) == 2 && !memcmp(data, "rx", 2));
+    assert(event.sw_sec > 0 && event.sw_nsec >= 0 && event.sw_nsec < 1000000000);
+    assert(!event.hw_sec && !event.hw_nsec);
+    assert(hs_net_send_pair(accepted, "ab", 2, NULL, 0) == 2);
+    assert(recv(peer, data, 2, MSG_WAITALL) == 2 && !memcmp(data, "ab", 2));
+    assert(hs_net_tx_event(accepted, &event) == -EAGAIN);
+    assert(hs_net_send_stamped(accepted, "c", 1, "de", 2, mode) == -EINVAL);
+    assert(hs_net_send_stamped(accepted, "c", 1, "de", 2, tx) == 3);
+    assert(recv(peer, data, 3, MSG_WAITALL) == 3 && !memcmp(data, "cde", 3));
+    unsigned seen = 0;
+    for (int i = 0; i < 3; ++i) {
+        struct pollfd item = {.fd = accepted, .events = POLLERR};
+        assert(poll(&item, 1, 2000) == 1 && (item.revents & POLLERR));
+        assert(hs_net_tx_event(accepted, &event) == 0);
+        assert(event.seq == 4 && event.stage <= 2 && event.sw_sec > 0 && !event.hw_sec);
+        seen |= 1u << event.stage;
+    }
+    assert(seen == 7 && hs_net_tx_event(accepted, &event) == -EAGAIN);
+    assert(!hs_net_pending_error(accepted));
+}
+
 static void bound_endpoints(int v6) {
     int listener = v6 ? hs_net_tcp6() : hs_net_tcp4();
     int udp = v6 ? hs_net_udp6() : hs_net_udp4();
@@ -120,6 +154,7 @@ static void bound_endpoints(int v6) {
     assert(client.port == ntohs(v6 ? addr6.sin6_port : v4.sin_port));
     assert(!hs_net_local_address(accepted, &readback));
     assert(!memcmp(&readback, &server, sizeof server));
+    stamped(peer, accepted);
     close(accepted);
     close(peer);
     close(udp);

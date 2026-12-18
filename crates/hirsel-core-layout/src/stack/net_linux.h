@@ -39,6 +39,17 @@ int64_t hs_net_accept(int fd, struct hs_net_address *out);
 int64_t hs_net_local_address(int fd, struct hs_net_address *out);
 int64_t hs_net_peer_address(int fd, struct hs_net_address *out);
 
+struct hs_net_stamp {
+    int64_t sw_sec, sw_nsec, hw_sec, hw_nsec;
+    uint32_t seq, stage;
+};
+
+int64_t hs_net_stamp_mode(int fd, uint32_t flags);
+int64_t hs_net_recv_stamped(int fd, void *out, uint64_t room, struct hs_net_stamp *stamp);
+int64_t hs_net_send_stamped(int fd, const void *a, uint64_t an, const void *b, uint64_t bn,
+                            uint32_t flags);
+int64_t hs_net_tx_event(int fd, struct hs_net_stamp *stamp);
+
 int64_t hs_net_unix_stream(void);
 int64_t hs_net_unix_datagram(void);
 int64_t hs_net_unix_parent(int root, const void *path, uint64_t len);
