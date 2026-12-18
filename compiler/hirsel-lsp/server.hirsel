@@ -1,0 +1,685 @@
+pub const PHASE_BEFORE_INIT: u8 = 0
+
+pub const PHASE_RUNNING: u8 = 1
+
+pub const PHASE_SHUTDOWN: u8 = 2
+
+const MAX_FILE_BYTES: u64 = 16777216
+
+const MAX_ROWS: u64 = 1000
+
+const MAX_FILES: u64 = 4096
+
+pub type State {
+    phase: u8,
+    encoding: u8,
+    root_path: String,
+    related_info: bool,
+    docs: List[text.Document],
+    published: List[String],
+    members: List[String]
+}
+
+pub fn initial() -> State {
+    State(
+        phase: PHASE_BEFORE_INIT,
+        encoding: text.ENC_UTF16,
+        root_path: "",
+        related_info: false,
+        docs: list.new(),
+        published: list.new(),
+        members: list.new(),
+    )
+}
+
+fn jfield(x: std.json.Json, name: String) -> Option[View[std.json.Json]] in x {
+    let Obj(ms) = x else {
+        return None
+    }
+    std.json.find(ms, name)
+}
+
+fn jstr(x: std.json.Json) -> Option[String] {
+    let Some(s) = std.json.as_text(x) else {
+        return None
+    }
+    Some(clone(s))
+}
+
+fn jraw_id(x: std.json.Json) -> Option[String] {
+    match x {
+        Null => Some("null"),
+        Str(_) => {
+            let Some(s) = std.json.as_text(x) else {
+                return None
+            }
+            let mut out = string.new()
+            std.json.push_quoted(mut out, clone(s))
+            Some(take out)
+        },
+        Num(_) => {
+            if let Some(u) = std.json.as_u64(x) {
+                Some("\(u)")
+            } else if let Some(i) = std.json.as_i64(x) {
+                Some("\(i)")
+            } else {
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
+fn strip_prefix(path: String, prefix: String) -> Option[String] {
+    if string.is_empty(prefix) {
+        return None
+    }
+    let pb = string.as_bytes(path)
+    let xb = string.as_bytes(prefix)
+    let plen = list.len(pb)
+    let xlen = list.len(xb)
+    if plen < xlen {
+        return None
+    }
+    for i in 0u64 .. xlen {
+        if pb[i] != xb[i] {
+            return None
+        }
+    }
+    if plen == xlen {
+        return Some("")
+    }
+    if xb[xlen - 1] == b'/' {
+        return Some(clone(string.slice(path, xlen, plen)))
+    }
+    if pb[xlen] == b'/' {
+        return Some(clone(string.slice(path, xlen + 1, plen)))
+    }
+    None
+}
+
+fn ends_with(s: String, suffix: String) -> bool {
+    let sb = string.as_bytes(s)
+    let xb = string.as_bytes(suffix)
+    let slen = list.len(sb)
+    let xlen = list.len(xb)
+    if slen < xlen {
+        return false
+    }
+    for i in 0u64 .. xlen {
+        if sb[slen - xlen + i] != xb[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn has_string(items: List[String], target: String) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+fn find_doc(docs: List[text.Document], path: String) -> Option[u64] {
+    for i in 0u64 .. list.len(docs) {
+        if docs[i].path == path {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn find_doc_by_uri(docs: List[text.Document], uri: String) -> Option[u64] {
+    for i in 0u64 .. list.len(docs) {
+        if docs[i].uri == uri {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn should_skip_dir(name: String) -> bool {
+    name == ".git" || name == "target" || name == "buck-out" || name == ".buck2" || name == "node_modules"
+}
+
+fn collect_member_files(
+    root: Dir,
+    member_dir: String,
+    sub: String,
+    root_path: String,
+    docs: List[text.Document],
+    mut out: List[compiler.WorkspaceFile],
+) waits {
+    if list.len(out) >= MAX_FILES {
+        return
+    }
+    let dir_rel = if member_dir == "." {
+        clone(sub)
+    } else if string.is_empty(sub) {
+        clone(member_dir)
+    } else {
+        diagnostics.join_path(member_dir, sub)
+    }
+    let at: Option[String] = if string.is_empty(dir_rel) || dir_rel == "." {
+        None
+    } else {
+        Some(clone(dir_rel))
+    }
+    let mut entries: List[std.dir.Entry] = list.new()
+    if let Error(_) = std.dir.list(root, mut entries, at) {
+        return
+    }
+    for entry in entries {
+        if list.len(out) >= MAX_FILES {
+            return
+        }
+        let child_sub = if string.is_empty(sub) {
+            clone(entry.name)
+        } else {
+            diagnostics.join_path(sub, entry.name)
+        }
+        match entry.kind {
+            Directory => {
+                if !should_skip_dir(entry.name) {
+                    collect_member_files(root, member_dir, child_sub, root_path, docs, mut out)
+                }
+            },
+            File => {
+                if entry.name == "hirsel.hcfg" || entry.name == "hirsel.lock" || ends_with(entry.name, ".hirsel") {
+                    let disk_rel = if member_dir == "." {
+                        clone(child_sub)
+                    } else {
+                        diagnostics.join_path(member_dir, child_sub)
+                    }
+                    let abs = diagnostics.join_path(root_path, disk_rel)
+                    let content = match find_doc(docs, abs) {
+                        Some(idx) => clone(docs[idx].text),
+                        None => {
+                            let mut buf: Bytes = list.new()
+                            match std.file.read_bounded(root, mut buf, disk_rel, MAX_FILE_BYTES) {
+                                Ok(()) => take buf,
+                                Error(_) => continue,
+                            }
+                        },
+                    }
+                    list.push(mut out, compiler.WorkspaceFile(path: child_sub, content: take content))
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn contains_bytes(hay: Bytes, needle: Bytes) -> bool {
+    let hlen = list.len(hay)
+    let nlen = list.len(needle)
+    if nlen == 0 || hlen < nlen {
+        return false
+    }
+    for i in 0u64 .. (hlen - nlen + 1) {
+        let mut ok = true
+        for j in 0u64 .. nlen {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+fn discover_members(root: Dir) -> List[String] waits {
+    let mut found: List[String] = list.new()
+    let mut manifest: Bytes = list.new()
+    if let Ok(()) = std.file.read_bounded(root, mut manifest, "hirsel.hcfg", 1048576) {
+        if contains_bytes(manifest, b"pkg_v1.Package") {
+            list.push(mut found, ".")
+            return take found
+        }
+    }
+    let mut entries: List[std.dir.Entry] = list.new()
+    if let Ok(()) = std.dir.list(root, mut entries, None) {
+        for entry in entries {
+            match entry.kind {
+                Directory => {
+                    if !should_skip_dir(entry.name) {
+                        let sub_manifest = diagnostics.join_path(entry.name, "hirsel.hcfg")
+                        let mut probe: Bytes = list.new()
+                        if let Ok(()) = std.file.read_bounded(root, mut probe, sub_manifest, 65536) {
+                            list.push(mut found, clone(entry.name))
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    take found
+}
+
+fn member_for_path(st: State, abs_path: String) -> Option[(String, String)] {
+    let Some(rel) = strip_prefix(abs_path, st.root_path) else {
+        return None
+    }
+    if has_string(st.members, ".") {
+        return Some((".", rel))
+    }
+    for m in st.members {
+        if let Some(inner) = strip_prefix(rel, m) {
+            return Some((clone(m), inner))
+        }
+    }
+    None
+}
+
+fn wire_dir(m: String) -> String {
+    if m == "." {
+        clone(diagnostics.ROOT_MEMBER)
+    } else {
+        clone(m)
+    }
+}
+
+fn build_workspace(root: Dir, st: State) -> compiler.Workspace waits {
+    let mut members: List[compiler.WorkspaceMember] = list.new()
+    for m in st.members {
+        let mut files: List[compiler.WorkspaceFile] = list.new()
+        collect_member_files(root, m, "", st.root_path, st.docs, mut files)
+        for doc in st.docs {
+            if let Some((dm, inner)) = member_for_path(st, doc.path) {
+                if dm == m {
+                    let mut exists = false
+                    for f in files {
+                        if f.path == inner {
+                            exists = true
+                            break
+                        }
+                    }
+                    if !exists {
+                        list.push(mut files, compiler.WorkspaceFile(path: inner, content: clone(doc.text)))
+                    }
+                }
+            }
+        }
+        if !list.is_empty(files) {
+            list.push(mut members, compiler.WorkspaceMember(directory: wire_dir(m), files: take files))
+        }
+    }
+    compiler.Workspace(members: take members, pins: list.new(), target: "host", include_tests: true)
+}
+
+fn ws_error_text(e: compiler.WorkspaceError) -> String {
+    match e {
+        Cancelled => "cancelled",
+        Evicted => "evicted",
+        WorkspaceRefusal(Unavailable(s)) => "unavailable: \(s)",
+        WorkspaceRefusal(Internal(s)) => "internal: \(s)",
+        WorkspaceRefusal(Rejected(s)) => "rejected: \(s)",
+        WorkspaceRefusal(_) => "refusal",
+    }
+}
+
+fn publish_from_snapshot(
+    out: Stdout,
+    err: Stderr,
+    mut st: State,
+    snap: compiler.Snapshot,
+) -> Result[(), WriteError] waits {
+    let answer = match compiler.query_workspace(snap, WorkspaceDiagnostics, MAX_ROWS) {
+        Ok(take a) => a,
+        Error(e) => {
+            let _ = stderr.write_line(err, "hirsel-lsp: query_workspace failed: \(ws_error_text(e))")
+            return Ok(())
+        },
+    }
+    let groups = diagnostics.project_answer(answer, st.root_path, st.docs, st.encoding, st.related_info)
+    let mut next_published: List[String] = list.new()
+    for g in groups {
+        let ver = match find_doc_by_uri(st.docs, g.uri) {
+            Some(idx) => Some(st.docs[idx].version),
+            None => None,
+        }
+        let params = diagnostics.publish_params(g.uri, ver, g.items)
+        protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
+        list.push(mut next_published, clone(g.uri))
+    }
+    for old_uri in st.published {
+        if !has_string(next_published, old_uri) {
+            let ver = match find_doc_by_uri(st.docs, old_uri) {
+                Some(idx) => Some(st.docs[idx].version),
+                None => None,
+            }
+            let params = diagnostics.publish_params(old_uri, ver, list.new())
+            protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
+        }
+    }
+    for doc in st.docs {
+        if !has_string(next_published, doc.uri) && !has_string(st.published, doc.uri) {
+            let params = diagnostics.publish_params(doc.uri, Some(doc.version), list.new())
+            protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
+            list.push(mut next_published, clone(doc.uri))
+        }
+    }
+    st.published = take next_published
+    Ok(())
+}
+
+fn refresh_open(
+    root: Dir,
+    comp: Compiler,
+    out: Stdout,
+    err: Stderr,
+    mut st: State,
+    take snap: Option[compiler.Snapshot],
+    changed_path: String,
+    take changed_bytes: Bytes,
+) -> Result[Option[compiler.Snapshot], WriteError] waits {
+    let updated = match take snap {
+        Some(take base) => match member_for_path(st, changed_path) {
+            Some((dir, inner)) => {
+                let mut edits: List[compiler.WorkspaceEdit] = list.new()
+                list.push(mut edits, Put(directory: wire_dir(dir), file: compiler.WorkspaceFile(path: inner, content: take changed_bytes)))
+                match compiler.edit_workspace(base, edits) {
+                    Ok(take next) => Some(take next),
+                    Error(e) => {
+                        let _ = stderr.write_line(err, "hirsel-lsp: edit_workspace failed: \(ws_error_text(e))")
+                        match compiler.open_workspace(comp, build_workspace(root, st)) {
+                            Ok(take fresh) => Some(take fresh),
+                            Error(e2) => {
+                                let _ = stderr.write_line(err, "hirsel-lsp: reopen failed: \(ws_error_text(e2))")
+                                Some(take base)
+                            },
+                        }
+                    },
+                }
+            },
+            None => Some(take base),
+        },
+        None => {
+            st.members = discover_members(root)
+            match compiler.open_workspace(comp, build_workspace(root, st)) {
+                Ok(take fresh) => Some(take fresh),
+                Error(e) => {
+                    let _ = stderr.write_line(err, "hirsel-lsp: open_workspace failed: \(ws_error_text(e))")
+                    None
+                },
+            }
+        },
+    }
+    if let Some(s) = updated {
+        publish_from_snapshot(out, err, mut st, s)?
+    }
+    Ok(take updated)
+}
+
+fn parse_changes(params: std.json.Json) -> Option[List[text.Change]] {
+    let Some(arr_v) = jfield(params, "contentChanges") else {
+        return None
+    }
+    let Arr(xs) = arr_v else {
+        return None
+    }
+    let mut out: List[text.Change] = list.new()
+    let mut i = 0u64
+    loop {
+        let Some(item) = indexed.get(xs, i) else {
+            break
+        }
+        i += 1
+        let Some(txt) = jfield(item, "text") else {
+            return None
+        }
+        let Some(rep) = jstr(txt) else {
+            return None
+        }
+        match jfield(item, "range") {
+            Some(rv) => {
+                let Some(sv) = jfield(rv, "start") else { return None }
+                let Some(ev) = jfield(rv, "end") else { return None }
+                let Some(slv) = jfield(sv, "line") else { return None }
+                let Some(scv) = jfield(sv, "character") else { return None }
+                let Some(elv) = jfield(ev, "line") else { return None }
+                let Some(ecv) = jfield(ev, "character") else { return None }
+                let Some(sl) = std.json.as_u64(slv) else { return None }
+                let Some(sc) = std.json.as_u64(scv) else { return None }
+                let Some(el) = std.json.as_u64(elv) else { return None }
+                let Some(ec) = std.json.as_u64(ecv) else { return None }
+                list.push(mut out, text.Change(
+                    has_range: true,
+                    start_line: sl,
+                    start_char: sc,
+                    end_line: el,
+                    end_char: ec,
+                    replacement: string.into_bytes(take rep),
+                ))
+            },
+            None => {
+                list.push(mut out, text.Change(
+                    has_range: false,
+                    start_line: 0,
+                    start_char: 0,
+                    end_line: 0,
+                    end_char: 0,
+                    replacement: string.into_bytes(take rep),
+                ))
+            },
+        }
+    }
+    Some(take out)
+}
+
+fn init_result(enc: u8) -> String {
+    let name = text.encoding_name(enc)
+    "{\"capabilities\":{\"positionEncoding\":\"\(name)\",\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":true}},\"serverInfo\":{\"name\":\"Hirsel\",\"version\":\"0.6.0\"}}"
+}
+
+fn handle_initialize(mut st: State, params: std.json.Json) -> bool {
+    let Obj(_) = params else {
+        return false
+    }
+    let mut enc_names: List[String] = list.new()
+    if let Some(caps) = jfield(params, "capabilities") {
+        if let Some(gen) = jfield(caps, "general") {
+            if let Some(pe) = jfield(gen, "positionEncodings") {
+                if let Arr(xs) = pe {
+                    let mut i = 0u64
+                    loop {
+                        let Some(v) = indexed.get(xs, i) else {
+                            break
+                        }
+                        i += 1
+                        if let Some(s) = jstr(v) {
+                            list.push(mut enc_names, take s)
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(td) = jfield(caps, "textDocument") {
+            if let Some(pd) = jfield(td, "publishDiagnostics") {
+                if let Some(ri) = jfield(pd, "relatedInformation") {
+                    if let True = ri {
+                        st.related_info = true
+                    }
+                }
+            }
+        }
+    }
+    st.encoding = text.negotiate_encoding(take enc_names)
+    if let Some(ru) = jfield(params, "rootUri") {
+        if let Some(uri) = jstr(ru) {
+            if let Some(p) = text.file_path(uri) {
+                st.root_path = take p
+            }
+        }
+    }
+    if string.is_empty(st.root_path) {
+        if let Some(rp) = jfield(params, "rootPath") {
+            if let Some(p) = jstr(rp) {
+                st.root_path = take p
+            }
+        }
+    }
+    st.phase = PHASE_RUNNING
+    true
+}
+
+pub fn run(input: Stdin, out: Stdout, err: Stderr, root: Dir, comp: Compiler) -> Result[u8, String] waits {
+    let mut r = protocol.reader()
+    let mut st = initial()
+    let mut snap: Option[compiler.Snapshot] = None
+    loop {
+        let frame = match protocol.read_frame(input, mut r)? {
+            None => return Ok(0u8),
+            Some(take b) => b,
+        }
+        let body_text = match string.from_utf8(take frame) {
+            Ok(take s) => s,
+            Error(_) => {
+                protocol.write_frame(out, protocol.json_error("null", -32700, "Parse error")) ?=> |_| "stdout write failed"
+                continue
+            },
+        }
+        region reg {
+            let Ok(msg) = std.json.parse(reg, body_text) else {
+                protocol.write_frame(out, protocol.json_error("null", -32700, "Parse error")) ?=> |_| "stdout write failed"
+                continue
+            }
+            let has_valid_ver = match jfield(msg, "jsonrpc") {
+                Some(v) => match jstr(v) {
+                    Some(s) => s == "2.0",
+                    None => false,
+                },
+                None => false,
+            }
+            let id_opt: Option[String] = match jfield(msg, "id") {
+                Some(iv) => match jraw_id(iv) {
+                    Some(take s) => Some(s),
+                    None => {
+                        protocol.write_frame(out, protocol.json_error("null", -32600, "Invalid request")) ?=> |_| "stdout write failed"
+                        continue
+                    },
+                },
+                None => None,
+            }
+            if !has_valid_ver {
+                protocol.write_frame(out, protocol.json_error("null", -32600, "Invalid request")) ?=> |_| "stdout write failed"
+                continue
+            }
+            let method = match jfield(msg, "method") {
+                Some(mv) => match jstr(mv) {
+                    Some(take s) => s,
+                    None => {
+                        let id_s = match id_opt { Some(take s) => s, None => "null" }
+                        protocol.write_frame(out, protocol.json_error(id_s, -32600, "Invalid request")) ?=> |_| "stdout write failed"
+                        continue
+                    },
+                },
+                None => {
+                    let id_s = match id_opt { Some(take s) => s, None => "null" }
+                    protocol.write_frame(out, protocol.json_error(id_s, -32600, "Invalid request")) ?=> |_| "stdout write failed"
+                    continue
+                },
+            }
+            if let Some(id_raw) = id_opt {
+                if st.phase == PHASE_BEFORE_INIT {
+                    if method == "initialize" {
+                        let ok = match jfield(msg, "params") {
+                            Some(pv) => handle_initialize(mut st, pv),
+                            None => false,
+                        }
+                        if ok {
+                            protocol.write_frame(out, protocol.json_result(id_raw, init_result(st.encoding))) ?=> |_| "stdout write failed"
+                        } else {
+                            protocol.write_frame(out, protocol.json_error(id_raw, -32602, "Invalid params")) ?=> |_| "stdout write failed"
+                        }
+                    } else {
+                        protocol.write_frame(out, protocol.json_error(id_raw, -32002, "Server not initialized")) ?=> |_| "stdout write failed"
+                    }
+                } else if st.phase == PHASE_RUNNING {
+                    if method == "shutdown" {
+                        st.phase = PHASE_SHUTDOWN
+                        protocol.write_frame(out, protocol.json_result(id_raw, "null")) ?=> |_| "stdout write failed"
+                    } else if method == "initialize" {
+                        protocol.write_frame(out, protocol.json_error(id_raw, -32600, "Invalid request")) ?=> |_| "stdout write failed"
+                    } else {
+                        protocol.write_frame(out, protocol.json_error(id_raw, -32601, "Method not found")) ?=> |_| "stdout write failed"
+                    }
+                } else {
+                    protocol.write_frame(out, protocol.json_error(id_raw, -32600, "Invalid request")) ?=> |_| "stdout write failed"
+                }
+            } else if method == "exit" {
+                let code = if st.phase == PHASE_SHUTDOWN { 0u8 } else { 1u8 }
+                return Ok(code)
+            } else if st.phase == PHASE_RUNNING {
+                if method == "textDocument/didOpen" {
+                    if let Some(pv) = jfield(msg, "params") {
+                        if let Some(td) = jfield(pv, "textDocument") {
+                            if let (Some(uv), Some(vv), Some(tv)) = (jfield(td, "uri"), jfield(td, "version"), jfield(td, "text")) {
+                                if let (Some(uri), Some(ver), Some(txt)) = (jstr(uv), std.json.as_i64(vv), jstr(tv)) {
+                                    if let Some(path) = text.file_path(uri) {
+                                        let raw = string.into_bytes(take txt)
+                                        let doc = text.open_document(clone(uri), clone(path), ver, clone(raw))
+                                        match find_doc(st.docs, path) {
+                                            Some(idx) => { st.docs[idx] = take doc },
+                                            None => { list.push(mut st.docs, take doc) },
+                                        }
+                                        let next_snap = refresh_open(root, comp, out, err, mut st, take snap, path, take raw) ?=> |_| "stdout write failed"
+                                        snap = take next_snap
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if method == "textDocument/didChange" {
+                    if let Some(pv) = jfield(msg, "params") {
+                        if let Some(td) = jfield(pv, "textDocument") {
+                            if let (Some(uv), Some(vv), Some(changes)) = (jfield(td, "uri"), jfield(td, "version"), parse_changes(pv)) {
+                                if let (Some(uri), Some(ver)) = (jstr(uv), std.json.as_i64(vv)) {
+                                    if let Some(path) = text.file_path(uri) {
+                                        if let Some(idx) = find_doc(st.docs, path) {
+                                            if let Some((take updated_bytes, take updated_lines)) = text.apply_changes(st.docs[idx], ver, changes, st.encoding) {
+                                                st.docs[idx].version = ver
+                                                st.docs[idx].text = clone(updated_bytes)
+                                                st.docs[idx].lines = take updated_lines
+                                                let next_snap = refresh_open(root, comp, out, err, mut st, take snap, path, take updated_bytes) ?=> |_| "stdout write failed"
+                                                snap = take next_snap
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if method == "textDocument/didClose" {
+                    if let Some(pv) = jfield(msg, "params") {
+                        if let Some(td) = jfield(pv, "textDocument") {
+                            if let Some(uv) = jfield(td, "uri") {
+                                if let Some(uri) = jstr(uv) {
+                                    if let Some(path) = text.file_path(uri) {
+                                        let mut kept: List[text.Document] = list.new()
+                                        let old_docs = replace(mut st.docs, list.new())
+                                        for i in 0u64 .. list.len(old_docs) {
+                                            if old_docs[i].path != path {
+                                                list.push(mut kept, clone(old_docs[i]))
+                                            }
+                                        }
+                                        st.docs = take kept
+                                        let params = diagnostics.publish_params(uri, None, list.new())
+                                        protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params)) ?=> |_| "stdout write failed"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
