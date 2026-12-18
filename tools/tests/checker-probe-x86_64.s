@@ -13,6 +13,7 @@ checker_main:
     push rbx
     sub rsp, 80
     mov ebx, edi
+    mov [rsp + 72], rsi
     mov esi, 1                  # F_GETFD
     mov eax, 72
     syscall
@@ -23,28 +24,37 @@ checker_main:
     call checker_stat
     test rax, rax
     jnz .Lbad
+    mov rsi, [rsp + 72]
+    mov rdi, rsp
+    mov ecx, 2
+    repe cmpsq
+    jne .Lbad
+    mov rdi, rsp
+    mov ecx, 6
+    repe cmpsq
+    jne .Lbad
     xor ebx, ebx
 .Lread:
     lea rdi, [rsp + rbx + 48]
-    mov esi, request_len
+    mov esi, offset request_len
     sub rsi, rbx
     call checker_read
     test rax, rax
     jle .Lbad
     add rbx, rax
-    cmp rbx, request_len
+    cmp rbx, offset request_len
     jb .Lread
     lea rsi, [rip + request]
     lea rdi, [rsp + 48]
-    mov ecx, request_len
+    mov ecx, offset request_len
     repe cmpsb
     jne .Lbad
     mov eax, 1
     mov edi, 1
     lea rsi, [rip + reply]
-    mov edx, reply_len
+    mov edx, offset reply_len
     syscall
-    cmp rax, reply_len
+    cmp rax, offset reply_len
     jne .Lbad
     mov eax, 1
     mov rsi, rsp                # checker_stat's dev and ino

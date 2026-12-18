@@ -380,11 +380,25 @@ def python_gates(out, reads, root):
                                    "//tools/lib:__init__.py", "//tools/lib:hcfg.py",
                                    "//tools/toolchain-dist:release_record.py", "//tools/toolchain-dist:product.py",
                                    "//tools/toolchain-dist:hcfg.py"]))
-    # The sealed-session law launches its candidate in its own bubblewrap namespace, which cannot
-    # nest inside the launcher's loopback namespace; no step of the suite opens a socket.
+    for target, sources, flags in (
+        ("checker-entry-law", ["tools/self-hosting/checker-x86_64.s", "tools/tests/checker-probe-x86_64.s"],
+         "-nostdlib -static"),
+        ("checker-files-law", ["tools/self-hosting/checker-files-x86_64.s", "tools/tests/checker-files.c"],
+         "-Wall -Werror -O2"),
+    ):
+        out.append("\n" + call(
+            "genrule", name=target, srcs=[*sources, "tools/self-hosting/checker-stat-x86_64.s"],
+            remote=True, out="probe", executable=True,
+            cmd="$(location //tools/buck2/native-toolchain:llvm)/bin/clang -fuse-ld=lld "
+                + flags + " -Wl,-z,noexecstack $SRCS -o $OUT",
+        ))
+    # The private AF_UNIX handoff runs inside its own bubblewrap namespace.
     out.append("\n" + call("hirsel_script_test", name="test-compiler-cycle", script="tools/tests/test_compiler_cycle.py",
                            host=True, needs_llvm=False, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1"},
-                           data=["tools/self-hosting/bootstrap.py", "tools/self-hosting/registered_shell.py"]
+                           files_env={"HIRSEL_CHECKER_ENTRY": "//:checker-entry-law",
+                                      "HIRSEL_CHECKER_FILES": "//:checker-files-law"},
+                           data=["tools/self-hosting/bootstrap.py", "tools/self-hosting/registered_shell.py",
+                                 "tools/tests/checker_custody.py"]
                                 + [f"tools/compiler_cycle/{name}" for name in (
                                     "__init__.py", "cases.py", "cli.py", "errors.py", "producer.py", "runner.py", "seed.py",
                                     "construction.py", "declared.py", "fixtures/e1_construction.graph",

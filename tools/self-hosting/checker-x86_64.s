@@ -1,5 +1,5 @@
 # Private Linux x86-64 checker entry. No link from the ordinary Direct runtime.
-# Only this entry owns the root. checker_main borrows it until return and must
+# Only this entry owns the root. checker_main borrows it and the identity frame until return and must
 # consume session stdin through checker_read. No descriptor argument at launch.
 .intel_syntax noprefix
 .section .text.checker_entry,"ax",@progbits
@@ -85,12 +85,13 @@ _start:
     cmp [rsp + 56], rax
     jne .Ldrop
 
-    mov byte ptr [rsp], 'A'
-    mov rsi, rsp
+    mov byte ptr [rsp + 64], 'A'
+    lea rsi, [rsp + 64]
     call .Lsignal
     cmp rax, 1
     jne .Ldrop
     mov edi, ebx
+    mov rsi, rsp                  # expected dev/ino followed by six held descriptor facts
     call checker_main
     mov ebp, eax
     jmp .Lclose

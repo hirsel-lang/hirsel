@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +24,7 @@ if str(ROOT) not in sys.path:
 
 from tools.compiler_cycle import cases, cli, construction, declared, minimum, producer, runner, scoped, seed, session  # noqa: E402
 from tools.compiler_cycle.errors import Refused  # noqa: E402
+from tools.tests import checker_custody  # noqa: E402
 from tools.lib.hashutil import sha256_bytes, sha256_file  # noqa: E402
 
 
@@ -773,6 +777,90 @@ class ProducerCycleTest(unittest.TestCase):
                 sess.close()
             with self.assertRaisesRegex(Refused, "no longer matches"):
                 producer.open_producer_session(state)
+
+    def test_private_checker_refuses_invalid_delivery(self):
+        checker_custody.refusals(self)
+
+    def test_private_checker_static_entry_retains_only_the_held_root(self):
+        entry = checker_custody.entry()
+        pin = sha256_file(entry)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(session, "_CHECKER_IMAGE_SHA256", pin):
+            area = Path(tmp)
+            with session._CheckerRoot(area) as held:
+                original, = area.iterdir()
+                expected = original.stat()
+                observer = os.open(original, os.O_RDONLY | os.O_DIRECTORY)
+                self.addCleanup(os.close, observer)
+                for turn in range(2):
+                    with session._CheckerSession(entry.read_bytes(), held) as client:
+                        reply = client.request("check", b"")
+                        self.assertEqual(reply["body"], struct.pack("<QQ", expected.st_dev, expected.st_ino))
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if turn == 0:
+                        original.rename(area / "moved")
+                        original.mkdir(mode=0o700)
+                        with self.assertRaisesRegex(Refused, "pin"):
+                            session._CheckerSession(entry.read_bytes() + b"x", held)
+                with self.assertRaisesRegex(Refused, "closed without response"):
+                    with session._CheckerSession(entry.read_bytes(), held) as client:
+                        client.request("wrong", b"")
+                self.assertEqual(list(original.iterdir()), [])
+            fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_private_checker_files_refuse_aliases_and_replacement(self):
+        image = Path(os.environ["HIRSEL_CHECKER_FILES"]).resolve(strict=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "mounted").mkdir(mode=0o700)
+            source = root / "same-device"
+            source.mkdir(mode=0o700)
+            command = [*session._isolation(), "--bind", root, "/fixture",
+                       "--bind", source, "/fixture/mounted", "--ro-bind", image,
+                       "/probe", "--", "/probe"]
+            subprocess.run(command, env={}, check=True, timeout=10)
+            self.assertEqual(list(source.iterdir()), [])
+
+    def test_private_checker_root_holds_the_same_lock_through_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            area = Path(tmp)
+            with session._CheckerRoot(area) as held:
+                original, = area.iterdir()
+                observer = os.open(original, os.O_RDONLY | os.O_DIRECTORY)
+                self.addCleanup(os.close, observer)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fd = held._checked()
+                self.assertFalse(os.get_inheritable(fd))
+                other = area / "other"
+                other.mkdir(mode=0o700)
+                replacement = os.open(other, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.dup2(replacement, fd, inheritable=False)
+                    with self.assertRaisesRegex(Refused, "invalid private checker root"):
+                        held._checked()
+                finally:
+                    os.close(replacement)
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+            fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_private_checker_image_is_sealed_before_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp, session._CheckerRoot(Path(tmp)) as held:
+            image = make_static_x86_64_elf()
+            def inspect(*args, pass_fds, **kwargs):
+                fd, = pass_fds
+                self.assertNotEqual(fd, held._checked())
+                self.assertEqual(os.pread(fd, len(image), 0), image)
+                with self.assertRaises(PermissionError):
+                    os.pwrite(fd, b"x", 0)
+                raise Refused("observed sealed image")
+
+            with patch.object(session, "_CHECKER_IMAGE_SHA256", sha256_bytes(image)), \
+                    patch.object(session, "_isolation", return_value=[]), \
+                    patch.object(session.subprocess, "Popen", side_effect=inspect), \
+                    self.assertRaisesRegex(Refused, "observed sealed image"):
+                session._CheckerSession(image, held)
 
     def test_private_checker_handoff_is_bound_and_closes_on_exec(self):
         # The synthetic entry checks the real namespace, ancillary data and

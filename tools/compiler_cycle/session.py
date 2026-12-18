@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -270,10 +271,11 @@ class _CheckerRoot:
     def __init__(self, run_area: Path):
         self._lock = threading.Lock()
         path = tempfile.mkdtemp(dir=run_area)
-        self._identity = os.stat(path, follow_symlinks=False)
         self._fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
+            self._identity = os.fstat(self._fd)
             self._checked()
+            fcntl.flock(self._fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BaseException:
             os.close(self._fd)
             raise
@@ -303,7 +305,8 @@ class _CheckerRoot:
     def __exit__(self, exc_type, exc, tb) -> None:
         with self._lock:
             fd, self._fd = self._fd, -1
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
 
 
 class _CheckerSession(SessionV1Client):
@@ -323,10 +326,15 @@ class _CheckerSession(SessionV1Client):
         # Bubblewrap receives only the verified executable bytes. The root
         # stays in the controller until the static entry signals readiness.
         parent, child = socket.socketpair()
-        with parent, child, os.fdopen(os.memfd_create("checker"), "wb") as executable:
+        flags = os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+        with parent, child, os.fdopen(os.memfd_create("checker", flags), "wb") as executable:
             executable.write(image)
             executable.seek(0)
             image_fd = executable.fileno()
+            fcntl.fcntl(image_fd, fcntl.F_ADD_SEALS,
+                        fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+            if os.pread(image_fd, len(image) + 1, 0) != image:
+                raise Refused("sealed private checker differs from its pin")
             cmd = [*_isolation(), "--perms", "0555", "--ro-bind-data", str(image_fd),
                    "/candidate", "--", "/candidate"]
             proc = subprocess.Popen(cmd, cwd="/", env={}, stdin=child, stdout=subprocess.PIPE,

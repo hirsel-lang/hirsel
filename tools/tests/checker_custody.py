@@ -11,23 +11,14 @@ import tempfile
 from tools.compiler_cycle import session
 
 
-def link(directory: Path) -> Path:
-    leaves = Path(__file__).resolve().parents[1] / "self-hosting"
-    objects = []
-    for source in (leaves / "checker-x86_64.s", leaves / "checker-stat-x86_64.s",
-                   Path(__file__).with_name("checker-probe-x86_64.s")):
-        obj = directory / (source.stem + ".o")
-        subprocess.run(["as", "--64", "-o", obj, source], check=True)
-        objects.append(obj)
-    image = directory / "entry"
-    subprocess.run(["ld", "-static", "-z", "noexecstack", "-o", image, *objects], check=True)
-    return image
+def entry() -> Path:
+    return Path(os.environ["HIRSEL_CHECKER_ENTRY"]).resolve(strict=True)
 
 
 def refusals(test):
     with tempfile.TemporaryDirectory() as tmp:
         area = Path(tmp)
-        image = link(area)
+        image = entry()
         root = area / "root"
         root.mkdir(mode=0o700)
         st = root.stat()
