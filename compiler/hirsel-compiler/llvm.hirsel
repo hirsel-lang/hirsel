@@ -35,7 +35,9 @@ pub type Request: key {
 pub type Fault: key = Binding | Limit | Source | Unsupported
 
 pub type Op: key =
-    IntegerType(u32)
+    ContextNew(u8)
+    | UnitNew(context: u64, name: String)
+    | IntegerType(u32)
     | StructType(first: u64, second: u64)
     | Integer(ty: u64, bits: u64)
     | Zero(u64)
@@ -115,6 +117,8 @@ pub fn construct(take text: Bytes, request: Request) -> Result[Batch, Fault] {
         return Error(Unsupported)
     }
     let mut batch = Batch(binding: clone(request), ops: list.new())
+    let context = emit(mut batch, ContextNew(0))?
+    let _ = emit(mut batch, UnitNew(context: context, name: "unit"))?
     let word = emit(mut batch, IntegerType(64))?
     let pair = emit(mut batch, StructType(first: word, second: word))?
     let zero = emit(mut batch, Zero(word))?
@@ -320,4 +324,106 @@ fn instruction(
         }
         _ => Error(Unsupported),
     }
+}
+
+// The private builder accepts one complete unit. Each row has an opcode and
+// four little-endian words. Short names occupy one word and a byte count.
+fn symbol(name: String) -> u64 {
+    let raw = string.as_bytes(name)
+    assert(list.len(raw) <= 8)
+    let mut bits = 0u64
+    for i in 0u64 .. list.len(raw) {
+        bits = bits | (int.widen::[u8, u64](raw[i]) << (8 * i))
+    }
+    bits
+}
+
+fn fields(op: Op) -> (u64, u64, u64, u64, u64) {
+    match op {
+        ContextNew(flag) => (21, int.widen(flag), 0, 0, 0),
+        UnitNew(
+            context: c,
+            name: name,
+        ) => (22, c, symbol(name), list.len(string.as_bytes(name)), 0),
+        IntegerType(n) => (1, int.widen(n), 0, 0, 0),
+        StructType(first: a, second: b) => (2, a, b, 0, 0),
+        Integer(ty: t, bits: x) => (3, t, x, 0, 0),
+        Zero(t) => (4, t, 0, 0, 0),
+        Function(name: name, result: r, argument: t) => {
+            let raw = string.as_bytes(name)
+            (5, r, t, symbol(name), list.len(raw))
+        }
+        BeginBody(f) => (6, f, 0, 0, 0),
+        Parameter(function: f, index: i) => (7, f, int.widen(i), 0, 0),
+        Block => (8, 0, 0, 0, 0),
+        BeginBlock(b) => (9, b, 0, 0, 0),
+        Binary(op: o, left: a, right: b) => (10, int.widen(o), a, b, 0),
+        Compare(predicate: p, left: a, right: b) => (11, int.widen(p), a, b, 0),
+        Cast(op: o, value: v, ty: t) => (12, int.widen(o), v, t, 0),
+        Call(result: r, argument: t, function: f, value: v) => (13, r, t, f, v),
+        Extract(pair: p, index: i) => (14, p, int.widen(i), 0, 0),
+        Insert(pair: p, value: v, index: i) => (15, p, v, int.widen(i), 0),
+        Branch(b) => (16, b, 0, 0, 0),
+        Conditional(condition: c, yes: a, no: b) => (17, c, a, b, 0),
+        ReturnValue(v) => (18, v, 0, 0, 0),
+        Unreachable => (19, 0, 0, 0, 0),
+        EndBody => (20, 0, 0, 0, 0),
+    }
+}
+
+fn put_text(mut out: Bytes, value: String) {
+    list.put_word_le(mut out, list.len(string.as_bytes(value)))
+    list.append(mut out, string.as_bytes(value))
+}
+
+pub fn packet(take batch: Batch, expected: Request) -> Result[Bytes, Fault] {
+    let rows = operations(take batch, expected)?
+    let mut out: Bytes = b"HLLVM001"
+    list.put_word_le(mut out, expected.request)
+    list.put_word_le(mut out, expected.sequence)
+    list.put_word_le(mut out, expected.max_ops)
+    list.put_word_le(mut out, expected.max_object)
+    list.append(mut out, expected.provider)
+    list.append(mut out, expected.input)
+    let settings = view expected.settings
+    list.put_word_le(mut out, settings.builder)
+    list.put_word_le(mut out, settings.program)
+    list.push(mut out, settings.profile)
+    list.put_word_le(mut out, settings.frame_limit)
+    put_text(mut out, settings.target)
+    put_text(mut out, settings.cpu)
+    put_text(mut out, settings.features)
+    list.put_word_le(mut out, list.len(rows))
+    for i in 0u64 .. list.len(rows) {
+        let (op, a, b, c, d) = fields(rows[i])
+        list.put_word_le(mut out, op)
+        list.put_word_le(mut out, a)
+        list.put_word_le(mut out, b)
+        list.put_word_le(mut out, c)
+        list.put_word_le(mut out, d)
+    }
+    Ok(take out)
+}
+
+pub fn object(sent: Bytes, reply: Bytes) -> Result[Bytes, Fault] {
+    if list.len(sent) < 104
+        || list.len(sent) > 65536 * 40 + 256
+        || list.slice(sent, 0, 8) != b"HLLVM001"
+        || list.len(reply) < 72 + 64
+        || list.slice(reply, 0, 32) != standalone.sha256_bytes(sent) {
+        return Error(Binding)
+    }
+    let size = list.len(reply) - 72
+    if size > list.word_le::[u64](sent, 32) || size > 16777216 {
+        return Error(Limit)
+    }
+    let data = list.slice(reply, 72, list.len(reply))
+    if list.word_le::[u64](reply, 32) != size
+        || list.slice(data, 0, 7) != b"\x7fELF\x02\x01\x01"
+        || list.word_le::[u16](data, 16) != 1
+        || list.word_le::[u16](data, 18) != 62
+        || list.slice(reply, 40, 72) != standalone.sha256_bytes(data) {
+        return Error(Binding)
+    }
+    Ok(clone(data))
 }

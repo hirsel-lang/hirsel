@@ -13,23 +13,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "core_passes.h"
+#include "program.h"
 
-typedef struct { uint8_t *data; size_t len; uint8_t failed; } HirselLlvmOutput;
-typedef struct { const uint8_t *data; size_t len; LLVMModuleRef module; } HirselLlvmUnit;
 extern void *hirsel_llvm_composer(LLVMModuleRef module);
 extern int hirsel_llvm_compose(void *composer, LLVMModuleRef unit);
 extern void hirsel_llvm_composer_free(void *composer);
 extern void hirsel_llvm_merge_glue(LLVMModuleRef module);
-typedef int (*HirselLlvmReuse)(void *, const char *, size_t, const char *, size_t, const uint8_t *, size_t);
-typedef void (*HirselLlvmDeliver)(void *, const uint8_t *, size_t);
 typedef int (*HirselLlvmReadCode)(const void *, size_t, uint8_t *, size_t);
-typedef int (*HirselLlvmFindTail)(void *, const char *, size_t, const uint8_t *, size_t, const uint8_t **, size_t *);
-typedef void (*HirselLlvmKeepTail)(void *, const char *, size_t, const uint8_t *, size_t, const uint8_t *, size_t,
-                                   const uint8_t *, size_t);
 extern void hirsel_llvm_release_tails(LLVMModuleRef module, LLVMTargetMachineRef machine, unsigned jobs,
     HirselLlvmFindTail find, HirselLlvmKeepTail keep, void *context);
-typedef void (*HirselLlvmCode)(void *, const char *, size_t, int, const uint8_t *, size_t);
 extern int hirsel_llvm_emit_parts(LLVMModuleRef module, LLVMTargetMachineRef machine, unsigned jobs,
     const char *spool_directory,
     HirselLlvmReuse reuse, HirselLlvmDeliver deliver, void *context, size_t lend_limit,
@@ -704,9 +696,8 @@ void hirsel_llvm_compile_v4(const uint8_t *ir, size_t len, uint8_t profile, uint
                  NULL, NULL, 0, 0, NULL, NULL, NULL, out);
 }
 
-extern const void *hirsel_llvm_no_folder_api(void);
 __attribute__((visibility("default")))
-const void *hirsel_llvm_builder_v2(void) { return hirsel_llvm_no_folder_api(); }
+const HirselLlvmBuilderApi *hirsel_llvm_builder_v2(void) { return hirsel_llvm_no_folder_api(); }
 
 // Compile the Wasm32 compute module `unit` (its D forms and closing unit,
 // consumed) to one relocatable object under the caller's pipeline: the pass
