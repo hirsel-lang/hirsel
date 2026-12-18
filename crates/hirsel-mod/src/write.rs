@@ -424,7 +424,11 @@ fn dirty_block_mask(
 }
 
 impl<Text: TextBand> Image<Text> {
-    fn plan<'a>(&'a self, order: &'a mut order::FixupOrder) -> io::Result<Plan<'a>> {
+    fn plan<'a>(
+        &'a self,
+        order: &'a mut order::FixupOrder,
+        previous: Option<&Geometry>,
+    ) -> io::Result<Plan<'a>> {
         let invalid = |e: &str| io::Error::new(io::ErrorKind::InvalidInput, e.to_owned());
         if !self.header.backend.admits_density(self.header.density) {
             return Err(invalid("module backend and density do not match"));
@@ -461,14 +465,21 @@ impl<Text: TextBand> Image<Text> {
         let text = self.text.byte_len();
         let data = SLOTS + self.data.len();
         let (pt, pd) = (blocks_of(text), blocks_of(data));
+        let prior = |id| previous.map_or(&[][..], |g| g.parts(id));
         let text_fixups_parts =
-            partition_ranges(text_fixups.len(), pt, |i| text_fixups[i].site as usize)
-                .map_err(invalid)?;
-        let data_fixups_parts =
-            partition_ranges(data_fixups.len(), pd, |i| data_fixups[i].site as usize)
-                .map_err(invalid)?;
-        let spans_parts = partition_ranges(spans.len(), pt, |i| spans.get(i).0.start as usize)
+            partition_ranges(text_fixups.len(), pt, prior(SectionId::TextFixups), |i| {
+                text_fixups[i].site as usize
+            })
             .map_err(invalid)?;
+        let data_fixups_parts =
+            partition_ranges(data_fixups.len(), pd, prior(SectionId::DataFixups), |i| {
+                data_fixups[i].site as usize
+            })
+            .map_err(invalid)?;
+        let spans_parts = partition_ranges(spans.len(), pt, prior(SectionId::Spans), |i| {
+            spans.get(i).0.start as usize
+        })
+        .map_err(invalid)?;
         let counts = Counts {
             imports: imports.len(),
             entries: entries.len(),
@@ -793,7 +804,7 @@ impl<Text: TextBand> Image<Text> {
             .as_mut()
             .map(|st| std::mem::take(&mut st.order))
             .unwrap_or_default();
-        let plan = self.plan(&mut order)?;
+        let plan = self.plan(&mut order, state.as_ref().map(|st| &st.geometry))?;
         let layouts = PartLayouts::of(&plan.geometry);
         let front = self.front(&plan.geometry, &plan.file);
         let file = plan.file;

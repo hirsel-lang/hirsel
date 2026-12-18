@@ -46,9 +46,12 @@ pub(crate) fn copy_overlap(
     dst[lo - b_start..hi - b_start].copy_from_slice(&rec[lo - rec_start..hi - rec_start]);
 }
 
+/// Partition records already sorted by the current site. Old counts are
+/// hints only, even when the writer has a different layout or dirty base.
 pub(crate) fn partition_ranges(
     len: usize,
     parts: usize,
+    previous: &[Part],
     at: impl Fn(usize) -> usize,
 ) -> Result<Vec<std::ops::Range<usize>>, &'static str> {
     let mut out = Vec::with_capacity(parts);
@@ -56,6 +59,14 @@ pub(crate) fn partition_ranges(
     for p in 0..parts {
         let start = cur;
         let limit = (p + 1) * BLOCK;
+        // The last site proves the entire sorted prefix belongs here. Always
+        // test the next site too, so growing a partition cannot lose rows.
+        if let Some(part) = previous.get(p) {
+            let count = part.count as usize;
+            if count > 0 && count <= len - cur && at(cur + count - 1) < limit {
+                cur += count;
+            }
+        }
         while cur < len && at(cur) < limit {
             cur += 1;
         }

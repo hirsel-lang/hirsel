@@ -159,6 +159,37 @@ fn tampered_or_cut_short_file_falls_back_soundly() {
 }
 
 #[test]
+fn retained_partition_counts_skip_dense_rows_but_cannot_move_a_boundary() {
+    use crate::geometry::{Part, partition_ranges};
+    use std::cell::Cell;
+
+    let part = |count| Part { count, cap: 8192 };
+    let prior = [part(6000), part(0), part(2)];
+    let mut sites: Vec<_> = (0..6000).map(|i| i * 8).collect();
+    sites.extend([2 * BLOCK, 2 * BLOCK]);
+    let probes = Cell::new(0);
+    let ranges = partition_ranges(sites.len(), 3, &prior, |i| {
+        probes.set(probes.get() + 1);
+        sites[i]
+    })
+    .unwrap();
+    assert_eq!(ranges, [0..6000, 6000..6000, 6000..6002]);
+    assert_eq!(probes.get(), 4);
+
+    // Both sides of the old boundary can move. A smaller band must still
+    // reject the final record even if the old count covered it.
+    for (first, second) in [(5999, 1), (6001, 0), (0, 1), (0, 0)] {
+        let mut sites = vec![BLOCK - 1; first];
+        sites.extend(std::iter::repeat_n(BLOCK, second));
+        sites.push(2 * BLOCK);
+        let split =
+            |parts, hints: &[Part]| partition_ranges(sites.len(), parts, hints, |i| sites[i]);
+        assert_eq!(split(4, &prior), split(4, &[]));
+        assert_eq!(split(2, &prior), Err("a record lies outside its band"));
+    }
+}
+
+#[test]
 fn fresh_edit_streams_contiguous_text_and_permuted_fixups_across_blocks() {
     let mut img = sized(5);
     img.text[2 * BLOCK..3 * BLOCK].fill(0);
