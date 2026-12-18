@@ -5,13 +5,19 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import sys
+import tempfile
 
 import bootstrap
 import bootstrap_kit as kit
 
 
 ROOT = bootstrap.ROOT
+HOST = 'crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg'
+HOST_ROOT = 'product_v1.HostInventoryV1'
+HEX64 = re.compile('[0-9a-f]{64}')
 EXPORT = 'tools/self-hosting/config-export'
 BASE = 'crates/hirsel-config-schema/schemas'
 READER = [('source.lex', 'compiler/hirsel-source/lex.hirsel'),
@@ -164,6 +170,124 @@ def build(args):
     return result
 
 
+def emit(exporter, request):
+    command = [exporter] if isinstance(exporter, (str, os.PathLike)) else list(exporter)
+    records = {}
+    for key, contents in request.items():
+        expected, _ = key.split('/', 1)
+        result = subprocess.run([*command, expected, '/dev/stdin'], input=bytes.fromhex(contents),
+                                capture_output=True, env={})
+        records[key] = {'status': result.returncode, 'stdout': result.stdout.decode(),
+                        'stderr': result.stderr.decode()}
+    return records
+
+
+def corpus_inputs(root=ROOT):
+    tools = str(ROOT / 'tools')
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    from check_boundaries import package_manifests
+    from check_file_lengths import git_paths, snapshot
+
+    paths = git_paths(root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '*.hcfg')
+    files = snapshot(root, None, set(paths))
+    staged = package_manifests(root, staged=True)
+    return {kit.hcfg.projection_key('--auto', data): data.hex()
+            for data in (*files.values(), *staged.values())}
+
+
+def _regular_file(path, label):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise bootstrap.Refused(f'missing or redirected {label}: {path}')
+    return path
+
+
+def _canonical(records):
+    return (json.dumps(records, sort_keys=True, allow_nan=False) + '\n').encode()
+
+
+def _host_bytes(binding, binding_sha256, inventory):
+    source = _regular_file(inventory, 'host inventory').read_bytes()
+    key = kit.hcfg.projection_key(HOST_ROOT, source)
+    with tempfile.TemporaryDirectory() as scratch:
+        command = bootstrap.projection_command(Path(scratch), Path(binding), binding_sha256)
+        row = emit(command, {key: source.hex()})[key]
+    if row['status'] or row['stderr']:
+        raise bootstrap.Refused(f'{inventory}: host projection failed: {row["stderr"].strip()}')
+    kit.hcfg.validate(inventory, HOST_ROOT, json.loads(row['stdout']))
+    return _canonical({key: row})
+
+
+def project_host(binding, binding_sha256, output, *, inventory=None):
+    raw = _host_bytes(binding, binding_sha256, ROOT / HOST if inventory is None else inventory)
+    output = Path(output)
+    with output.open('xb') as handle:
+        handle.write(raw)
+    output.chmod(0o444)
+    return sha(raw)
+
+
+def check_host_projection(path, expected_sha256, *, inventory=None, binding=None, binding_sha256=None):
+    path = Path(path)
+    if not path.is_absolute() or path.is_symlink() or not path.is_file() or path.resolve() != path:
+        raise bootstrap.Refused(f'missing or redirected host projection: {path}')
+    if not isinstance(expected_sha256, str) or not HEX64.fullmatch(expected_sha256):
+        raise bootstrap.Refused('invalid host projection digest')
+    raw = path.read_bytes()
+    if sha(raw) != expected_sha256:
+        raise bootstrap.Refused('host projection differs from pin')
+    try:
+        records = json.loads(raw)
+    except ValueError as exc:
+        raise bootstrap.Refused('invalid host projection') from exc
+    inventory = _regular_file(ROOT / HOST if inventory is None else inventory, 'host inventory')
+    key = kit.hcfg.projection_key(HOST_ROOT, inventory.read_bytes())
+    try:
+        canonical = isinstance(records, dict) and raw == _canonical(records)
+    except (TypeError, ValueError):
+        canonical = False
+    if not canonical:
+        raise bootstrap.Refused('invalid host projection')
+    if set(records) != {key}:
+        raise bootstrap.Refused(f'host projection does not match {inventory}')
+    row = records[key]
+    if (not isinstance(row, dict) or set(row) != {'status', 'stdout', 'stderr'}
+            or type(row['status']) is not int or row['status'] != 0
+            or not isinstance(row['stdout'], str) or row['stderr'] != ''):
+        raise bootstrap.Refused('invalid host projection record')
+    try:
+        document = kit.hcfg.validate(inventory, HOST_ROOT, json.loads(row['stdout']))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise bootstrap.Refused('invalid host projection document') from exc
+    if not isinstance(document.get('schema_digest'), str) or not HEX64.fullmatch(document['schema_digest']):
+        raise bootstrap.Refused('invalid host projection schema digest')
+    if binding is not None or binding_sha256 is not None:
+        if not binding or not binding_sha256:
+            raise bootstrap.Refused('missing package projection binding for host verification')
+        if _host_bytes(binding, binding_sha256, inventory) != raw:
+            raise bootstrap.Refused('host projection differs from verified exporter')
+    return document
+
+
+def project_corpus(binding, binding_sha256, output, *, root=ROOT):
+    request = corpus_inputs(root)
+    with tempfile.TemporaryDirectory() as scratch:
+        command = bootstrap.projection_command(Path(scratch), Path(binding), binding_sha256)
+        records = emit(command, request)
+    raw = _canonical(records)
+    output = Path(output)
+    with output.open('xb') as handle:
+        handle.write(raw)
+    output.chmod(0o444)
+    return sha(raw), len(records)
+
+
+def _add_binding(parser):
+    parser.add_argument('--binding', required=True, type=Path, help='package projection binding.json')
+    parser.add_argument('--binding-sha256', required=True, help='expected SHA-256 of binding.json')
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     for name, description in (
@@ -178,8 +302,40 @@ def arguments():
     return parser
 
 
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ['host']:
+        parser = argparse.ArgumentParser(description='Emit the canonical host inventory projection.')
+        _add_binding(parser)
+        parser.add_argument('--output', required=True, type=Path, help='new host projection path')
+        parser.add_argument('--inventory', type=Path, default=None, help='host-inventory-v1.hcfg path')
+        args = parser.parse_args(argv[1:])
+        print(project_host(args.binding, args.binding_sha256, args.output, inventory=args.inventory))
+    elif argv[:1] == ['verify-host']:
+        parser = argparse.ArgumentParser(description='Verify a host inventory projection.')
+        parser.add_argument('--projection', required=True, type=Path, help='host projection JSON path')
+        parser.add_argument('--projection-sha256', required=True, help='expected SHA-256 of the host projection')
+        parser.add_argument('--inventory', type=Path, default=None, help='host-inventory-v1.hcfg path')
+        parser.add_argument('--binding', type=Path, default=None, help='package projection binding.json')
+        parser.add_argument('--binding-sha256', default=None, help='expected SHA-256 of binding.json')
+        args = parser.parse_args(argv[1:])
+        check_host_projection(args.projection, args.projection_sha256, inventory=args.inventory,
+                              binding=args.binding, binding_sha256=args.binding_sha256)
+        print(args.projection_sha256)
+    elif argv[:1] == ['corpus']:
+        parser = argparse.ArgumentParser(description='Emit projections for the repository config corpus.')
+        _add_binding(parser)
+        parser.add_argument('--output', required=True, type=Path, help='new config projections path')
+        parser.add_argument('--root', type=Path, default=ROOT, help='checkout root')
+        args = parser.parse_args(argv[1:])
+        digest, count = project_corpus(args.binding, args.binding_sha256, args.output, root=args.root)
+        print(count, digest)
+    else:
+        print(build(arguments().parse_args(argv))['exporter']['output'])
+
+
 if __name__ == '__main__':
     try:
-        print(build(arguments().parse_args())['exporter']['output'])
+        main()
     except (OSError, ValueError, bootstrap.Refused) as error:
         sys.exit(f'config export: {error}')

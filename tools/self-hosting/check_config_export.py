@@ -13,10 +13,10 @@ import config_export as export
 
 
 ROOT = export.ROOT
-HOST = 'crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg'
+HOST = export.HOST
 DRIVER = ('tools/self-hosting/config_export.py', 'tools/self-hosting/bootstrap.py',
           'tools/self-hosting/bootstrap_kit.py', 'tools/buck2/native-toolchain/deb_unpack.py',
-          'tools/lib/hcfg.py', 'tools/native-toolchain/native.lock.json')
+          'tools/lib/__init__.py', 'tools/lib/hcfg.py', 'tools/native-toolchain/native.lock.json')
 
 
 def checked(path, expected):
@@ -77,6 +77,9 @@ def cold(args):
         if not export.bootstrap.identical(*outputs):
             raise ValueError(f'{stage} differs on repeat')
 
+    if (work / 'first/binding.json').read_bytes() != (work / 'repeat/binding.json').read_bytes():
+        raise ValueError('binding.json differs on repeat')
+
     artifact = first['exporter']
     altered = work / 'altered'
     shutil.copyfile(artifact['output'], altered)
@@ -106,25 +109,150 @@ def cold(args):
         else:
             raise ValueError(f'unverified exporter accepted: {path}')
 
-    sys.path.insert(0, str(ROOT / 'tools/buck2'))
-    import project_config
+    def stage_binding(build_dir, dest):
+        for name in ['binding.json', *export.bootstrap.PROJECTION_FILES]:
+            target = dest / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(build_dir / name, target)
+        return dest / 'binding.json'
 
-    records = {}
-    for i, (key, contents) in enumerate(project_config.inputs(ROOT).items()):
-        root = key.split('/', 1)[0]
-        records[key] = project(f'auto-{i}', artifact['output'], root, bytes.fromhex(contents))
-    output = work / 'config-projections.json'
-    output.write_text(json.dumps(records, sort_keys=True) + '\n')
-    host_root = 'product_v1.HostInventoryV1'
-    projected = project_config.hcfg.projected(ROOT / HOST, host_root, projections=output)
-    data = (ROOT / HOST).read_bytes()
-    explicit = project('explicit', artifact['output'], host_root, data)
-    if explicit != records[project_config.hcfg.projection_key('--auto', data)]:
-        raise ValueError('host projections differ')
+    portable = stage_binding(work / 'first', work / 'inputs/package-projection')
+    repeat_portable = stage_binding(work / 'repeat', work / 'repeat-inputs/package-projection')
+    binding_digest = export.bootstrap.sha256(portable)
+
+    cold_inventory = work / 'host-inventory-v1.hcfg'
+    shutil.copyfile(ROOT / HOST, cold_inventory)
+    cold_inventory.chmod(0o444)
+    poisoned_env = {
+        'PATH': '/nonexistent',
+        'HIRSEL_CONFIG_EXPORTER': '/nonexistent',
+        'HIRSEL_CONFIG_PROJECTIONS': '/nonexistent',
+    }
+
+    def run_cli(*cli_args):
+        return subprocess.run([sys.executable, '-B', source / DRIVER[0], *cli_args],
+                              cwd=source, capture_output=True, text=True, env=poisoned_env)
+
+    host_output = work / 'host-projection.json'
+    repeat_host = work / 'host-projection-repeat.json'
+    res = run_cli('host', '--binding', str(portable), '--binding-sha256', binding_digest,
+                  '--inventory', str(cold_inventory), '--output', str(host_output))
+    if res.returncode or res.stderr:
+        raise ValueError(f'cold host projection failed: {res}')
+    host_digest = res.stdout.strip()
+    if host_digest != export.bootstrap.sha256(host_output):
+        raise ValueError('printed host projection digest differs from file')
+
+    res2 = run_cli('host', '--binding', str(repeat_portable), '--binding-sha256', binding_digest,
+                   '--inventory', str(cold_inventory), '--output', str(repeat_host))
+    if res2.returncode or host_output.read_bytes() != repeat_host.read_bytes():
+        raise ValueError('host projection differs on repeat')
+
+    verify = run_cli('verify-host', '--projection', str(host_output), '--projection-sha256', host_digest,
+                     '--inventory', str(cold_inventory), '--binding', str(portable),
+                     '--binding-sha256', binding_digest)
+    if verify.returncode or verify.stdout.strip() != host_digest or verify.stderr:
+        raise ValueError(f'cold host projection verification failed: {verify}')
+
+    projected = export.kit.hcfg.projected(cold_inventory, export.HOST_ROOT, projections=host_output)
     floor, = dict(projected['value']['hosts'])[export.kit.TRIPLE]['fields']
     if floor['interpreter'] != export.kit.LOADER or floor['glibc'] != '2.28':
         raise ValueError('wrong projected host ABI')
-    print(len(records), 'offline projections', export.bootstrap.sha256(output))
+
+    def refuse_host(name, reason, *cli_args):
+        out = run_cli(*cli_args)
+        if out.returncode != 1 or reason not in out.stderr or out.stdout:
+            raise ValueError(f'{name}: expected {reason!r}, got {out}')
+        print(name, out.stderr.strip())
+
+    refuse_host('host-exists', 'File exists', 'host', '--binding', str(portable),
+                '--binding-sha256', binding_digest, '--inventory', str(cold_inventory),
+                '--output', str(host_output))
+    refuse_host('host-missing-binding', 'missing bootstrap projection binding', 'host',
+                '--binding', str(missing), '--binding-sha256', binding_digest,
+                '--inventory', str(cold_inventory), '--output', str(work / 'out-mb.json'))
+    refuse_host('host-wrong-binding', 'binding differs', 'host', '--binding', str(portable),
+                '--binding-sha256', '0' * 64, '--inventory', str(cold_inventory),
+                '--output', str(work / 'out-wb.json'))
+    refuse_host('host-missing-inventory', 'missing or redirected host inventory', 'host',
+                '--binding', str(portable), '--binding-sha256', binding_digest,
+                '--inventory', str(missing), '--output', str(work / 'out-mi.json'))
+    inv_link = work / 'inv-link.hcfg'
+    inv_link.symlink_to(cold_inventory)
+    refuse_host('host-symlink-inventory', 'missing or redirected host inventory', 'host',
+                '--binding', str(portable), '--binding-sha256', binding_digest,
+                '--inventory', str(inv_link), '--output', str(work / 'out-si.json'))
+    bad_inv = work / 'bad-inventory.hcfg'
+    bad_inv.write_bytes(cold_inventory.read_bytes().replace(b'hosts:', b'unrelated:', 1))
+    refuse_host('host-invalid-inventory', 'host projection failed', 'host', '--binding', str(portable),
+                '--binding-sha256', binding_digest, '--inventory', str(bad_inv),
+                '--output', str(work / 'out-bi.json'))
+
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        tamper = Path(tmp) / 'package-projection'
+        t_binding = stage_binding(work / 'first', tamper)
+        for name in export.bootstrap.PROJECTION_FILES:
+            victim = tamper / name
+            saved = victim.read_bytes()
+            victim.unlink()
+            refuse_host(f'host-missing-{name}', 'missing bootstrap projection input', 'host',
+                        '--binding', str(t_binding), '--binding-sha256', binding_digest,
+                        '--inventory', str(cold_inventory), '--output', str(Path(tmp) / 'o1'))
+            victim.write_bytes(saved[:-1])
+            refuse_host(f'host-changed-{name}', 'changed bootstrap projection input', 'host',
+                        '--binding', str(t_binding), '--binding-sha256', binding_digest,
+                        '--inventory', str(cold_inventory), '--output', str(Path(tmp) / 'o2'))
+            victim.write_bytes(saved)
+
+    proj_link = work / 'proj-link.json'
+    proj_link.symlink_to(host_output)
+    refuse_host('verify-missing', 'missing or redirected host projection', 'verify-host',
+                '--projection', str(missing), '--projection-sha256', host_digest,
+                '--inventory', str(cold_inventory))
+    refuse_host('verify-relative', 'missing or redirected host projection', 'verify-host',
+                '--projection', 'host-projection.json', '--projection-sha256', host_digest,
+                '--inventory', str(cold_inventory))
+    refuse_host('verify-symlink', 'missing or redirected host projection', 'verify-host',
+                '--projection', str(proj_link), '--projection-sha256', host_digest,
+                '--inventory', str(cold_inventory))
+    refuse_host('verify-wrong-digest', 'differs from pin', 'verify-host',
+                '--projection', str(host_output), '--projection-sha256', '0' * 64,
+                '--inventory', str(cold_inventory))
+    refuse_host('verify-changed-inventory', 'does not match', 'verify-host',
+                '--projection', str(host_output), '--projection-sha256', host_digest,
+                '--inventory', str(bad_inv))
+    refuse_host('verify-half-binding', 'missing package projection binding', 'verify-host',
+                '--projection', str(host_output), '--projection-sha256', host_digest,
+                '--inventory', str(cold_inventory), '--binding', str(portable))
+
+    orig_records = json.loads(host_output.read_bytes())
+    orig_key = next(iter(orig_records))
+    for label, raw, reason, with_binding in [
+        ('verify-noncanonical', host_output.read_bytes() + b' ', 'invalid host projection', False),
+        ('verify-extra-key', (json.dumps({**orig_records, '--auto/x': orig_records[orig_key]},
+                                         sort_keys=True) + '\n').encode(), 'does not match', False),
+        ('verify-nonzero', (json.dumps({orig_key: {**orig_records[orig_key], 'status': 1}},
+                                       sort_keys=True) + '\n').encode(), 'invalid host projection record', False),
+        ('verify-forged', (json.dumps({orig_key: {
+            **orig_records[orig_key],
+            'stdout': orig_records[orig_key]['stdout'].replace('"2.28"', '"2.99"', 1),
+        }}, sort_keys=True) + '\n').encode(), 'differs from verified exporter', True),
+    ]:
+        bad_proj = work / f'{label}.json'
+        bad_proj.write_bytes(raw)
+        extra = ['--binding', str(portable), '--binding-sha256', binding_digest] if with_binding else []
+        refuse_host(label, reason, 'verify-host', '--projection', str(bad_proj),
+                    '--projection-sha256', export.sha(raw), '--inventory', str(cold_inventory), *extra)
+
+    output = work / 'config-projections.json'
+    corpus_digest, corpus_count = export.project_corpus(portable, binding_digest, output, root=ROOT)
+    corpus_records = json.loads(output.read_bytes())
+    data = (ROOT / HOST).read_bytes()
+    auto_key = export.kit.hcfg.projection_key('--auto', data)
+    if orig_records[orig_key] != corpus_records[auto_key]:
+        raise ValueError('host projection differs from corpus --auto record')
+    print('host projection', host_digest)
+    print(corpus_count, 'offline projections', corpus_digest)
 
 
 def check_packages(work, reference):
@@ -185,10 +313,6 @@ def check_packages(work, reference):
 
 
 def compare(args):
-    sys.path.insert(0, str(ROOT / 'tools/buck2'))
-    import project_config
-    from preparation.action import emit
-
     receipt = json.loads((args.work / 'first/receipt.json').read_bytes())
     binary = checked(args.work.resolve() / 'first/exporter/out', receipt['exporter']['produced'])
     reference = args.reference.resolve()
@@ -198,20 +322,25 @@ def compare(args):
     check_packages(args.work, reference)
 
     def check(request):
-        expected = emit(reference, request)
-        actual = emit(binary, request)
+        expected = export.emit(reference, request)
+        actual = export.emit(binary, request)
         if not expected or actual != expected:
             raise ValueError(f'projection mismatch: {[k for k in request if actual[k] != expected[k]]}')
         return actual
 
-    request = project_config.inputs(ROOT)
+    request = export.corpus_inputs(ROOT)
     auto = check(request)
     explicit = {json.loads(row['stdout'])['root'] + '/' + key.split('/')[1]: request[key]
                 for key, row in auto.items() if not row['status']}
     check(explicit)
     output = args.work / 'config-projections.json'
     if output.read_bytes() != (json.dumps(auto, sort_keys=True) + '\n').encode():
-        raise ValueError('offline corpus differs from the preparation action')
+        raise ValueError('offline corpus differs from emitter')
+    host_data = (ROOT / HOST).read_bytes()
+    host_key = export.kit.hcfg.projection_key(export.HOST_ROOT, host_data)
+    host_expected = (json.dumps(check({host_key: host_data.hex()}), sort_keys=True) + '\n').encode()
+    if (args.work / 'host-projection.json').read_bytes() != host_expected:
+        raise ValueError('offline host projection differs from reference')
     print(len(auto), 'auto,', len(explicit), 'explicit, reference', export.bootstrap.sha256(reference))
 
     package = (b'pkg_v1.Package(name:"local/demo",version:"1.0.0",description:Some(""),'
@@ -236,7 +365,7 @@ def compare(args):
     for n in (63, 127, 128):
         cases.append(('--auto', b'pkg_v1.Workspace(members: ' + b'(' * n + b'[]' + b')' * n + b')', 1))
     for mode, data, status in cases:
-        key = project_config.hcfg.projection_key(mode, data)
+        key = export.kit.hcfg.projection_key(mode, data)
         row = check({key: data.hex()})[key]
         if row['status'] != status or bool(row['stdout']) == bool(status) or bool(row['stderr']) != bool(status):
             raise ValueError(f'{key}: unexpected outcome {row}')
