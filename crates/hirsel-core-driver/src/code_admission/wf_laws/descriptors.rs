@@ -497,3 +497,96 @@ b0(v0: u64):
         .collect();
     parity_laws(&inputs);
 }
+
+pub(super) fn competing_rows() {
+    // All three type rows are reachable. The middle row is both a
+    // duplicate and the predecessor named by the third row.
+    let rows = r#"core v1
+type t0 = own "Cell" { a: u8 }
+type t1 = own "Cell" { b: u16 }
+type t2 = own "Cell" { c: u32 }
+sig g0 = () -> ()
+inst n0 = app@1/main/check [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  slot s1 = t1
+  slot s2 = t2
+b0:
+  live s0
+  live s1
+  live s2
+  dead s2
+  dead s1
+  dead s0
+  return
+}
+"#;
+    let ordinary = r#"core v1
+static d0 = align 1 hex 01
+pointee p0 = static d0
+sig g0 = (borrow view p0) -> ()
+inst n0 = app@1/main/check [] []
+fn f0 = n0 g0 {
+b0(v0: ptr p0):
+  return
+}
+"#;
+    let runtime = r#"core v1
+static d0 = align 1 hex 01
+sig g0 = () -> ()
+sig g1 = (borrow view(static d0), u64) -> (own(storage seq u8), u64)
+inst n0 = app@1/main/check [] []
+fn f0 = n0 g0 {
+b0:
+  v0: ptr(static d0) = static d0
+  v1: u64 = const 1
+  v2: ptr(storage seq u8), v3: u64 = call rt.static_string g1 (v0, v1)
+  return
+}
+"#;
+    let mixed = runtime
+        .replace("fn f0", "inst n1 = app@1/main/other [] []\nfn f0")
+        .replace(
+            "  return",
+            "  v4: ptr(storage seq u8), v5: u64 = call f1 g1 (v0, v1)\n  return",
+        )
+        + "fn f1 = n1 g1 extern\n";
+    let static_error = "g0: static pointee p0 is not allowed in a signature";
+    let conflict = ordinary
+        .replace("sig g0", "pointee p1 = writer indexed text\nsig g0")
+        .replace("view p0)", "view p0, own p1)");
+    let duplicates = "duplicate closed type rows: t0/t1 Cell; t1/t2 Cell";
+    parity_laws(&[
+        (rows, duplicates),
+        (&rows.replace("Cell", "Cell$0"), ""),
+        (
+            &rows.replace("Cell\" { b", "Other\" { b"),
+            "duplicate closed type rows: t0/t2 Cell",
+        ),
+        (&rows.replace("() -> ()", "(u64) -> ()"), duplicates),
+        (ordinary, static_error),
+        (
+            &ordinary.replace("borrow view p0", "&mut ptr p0"),
+            static_error,
+        ),
+        (&ordinary.replace("borrow view p0", "own p0"), static_error),
+        (
+            &ordinary.replace("(borrow view p0) -> ()", "() -> (borrow p0)"),
+            static_error,
+        ),
+        (
+            &ordinary.replace("(borrow view p0) -> ()", "() -> (own p0)"),
+            static_error,
+        ),
+        (&conflict, static_error),
+        (
+            &conflict.replace("view p0, own p1", "view p1, own p0"),
+            "g0: writer parameter 0 requires exactly one region witness",
+        ),
+        (runtime, ""),
+        (
+            &mixed,
+            "g1: static pointee p0 is not allowed in a signature",
+        ),
+    ]);
+}

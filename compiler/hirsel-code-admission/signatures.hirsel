@@ -19,15 +19,48 @@ fn region_param(raw: Bytes, m: Module, p: Formal) -> Result[bool, AdmissionError
     Ok(raw[start] == 10 && raw[start+1] == 0)
 }
 
-fn check_signature(raw: Bytes, m: Module, sig: TableRow, g: u64) -> Result[(), AdmissionError] {
-    writer_signature(raw, m, sig, g)?
-    for p in sig.params {
-        if p.mode == 0 && raw[p.at] == 1 { return Error(InvalidCoreIr("g\(g): a pointer parameter states no mode")) }
+// A static pointee can appear in a signature only when all uses
+// are runtime calls. A function, type or pointee also counts as a use.
+fn signature_uses(raw: Bytes, m: Module) -> Bytes {
+    let mut uses = filled(list.len(m.tables.signatures), 0)
+    for f in m.functions {
+        uses[int.widen(f.signature)] = 2
+        let Some(b) = view f.body else { continue }
+        for c in b.calls {
+            let g: u64 = int.widen(c.row.refs[c.args-1].id)
+            let kind = if raw[c.row.start] == 2 { 1u8 } else { 2u8 }
+            uses[g] = uses[g] | kind
+        }
+    }
+    for row in m.tables.shapes {
+        for r in row.refs { if r.kind == SignatureRef { uses[int.widen(r.id)] = 2 } }
+    }
+    for row in m.tables.pointees {
+        for r in row.refs { if r.kind == SignatureRef { uses[int.widen(r.id)] = 2 } }
+    }
+    take uses
+}
+
+fn check_signature(raw: Bytes, m: Module, sig: TableRow, g: u64, runtime_only: bool) -> Result[(), AdmissionError] {
+    for k in 0u64 .. list.len(sig.params) {
+        let p = view sig.params[k]
+        let ty = if p.mode == 1 { storage_type(raw, p.at)? } else { formal_word(raw, p)? }
+        let Pointer(id) = ty else { continue }
+        let tag = raw[m.tables.pointees[int.widen(id)].start]
+        if tag == 11 { writer_parameter(sig, g, k)? }
+        if p.mode == 0 { return Error(InvalidCoreIr("g\(g): a pointer parameter states no mode")) }
+        if tag == 4 && !runtime_only {
+            return Error(InvalidCoreIr("g\(g): static pointee p\(id) is not allowed in a signature"))
+        }
     }
     for p in sig.returns {
         if p.mode == 0 && raw[p.at] == 1 { return Error(InvalidCoreIr("g\(g): a pointer result states no mode")) }
         if let Pointer(id) = formal_word(raw, p)? {
-            if raw[m.tables.pointees[int.widen(id)].start] == 11 {
+            let tag = raw[m.tables.pointees[int.widen(id)].start]
+            if tag == 4 && !runtime_only {
+                return Error(InvalidCoreIr("g\(g): static pointee p\(id) is not allowed in a signature"))
+            }
+            if tag == 11 {
                 return Error(InvalidCoreIr("g\(g): a writer cannot leave its invocation"))
             }
         }
@@ -71,19 +104,15 @@ fn check_signature(raw: Bytes, m: Module, sig: TableRow, g: u64) -> Result[(), A
     Ok(())
 }
 
-fn unique_types(raw: Bytes, rows: List[TableRow], sig: bool) -> Result[(), AdmissionError] {
-    let mut seen: Map[Inline[u8, 32], u64] = map.new()
-    for i in 0u64 .. list.len(rows) {
-        let item = view rows[i]
-        let mut h = std.sha256.start()
-        std.sha256.add(mut h, raw, item.start, item.end)
-        let key = std.sha256.finish(h)
-        if let Some(first) = map.get(seen, key) {
-            if sig { return Error(InvalidCoreIr("duplicate signature rows: g\(first)/g\(i)")) }
-            return Error(InvalidCoreIr("duplicate pointee rows: p\(first)/p\(i)"))
-        }
-        map.insert(mut seen, key, i)
+fn unique_row(raw: Bytes, item: TableRow, i: u64, sig: bool, mut seen: Map[Inline[u8, 32], u64]) -> Result[(), AdmissionError] {
+    let mut h = std.sha256.start()
+    std.sha256.add(mut h, raw, item.start, item.end)
+    let key = std.sha256.finish(h)
+    if let Some(first) = map.get(seen, key) {
+        if sig { return Error(InvalidCoreIr("duplicate signature rows: g\(first)/g\(i)")) }
+        return Error(InvalidCoreIr("duplicate pointee rows: p\(first)/p\(i)"))
     }
+    map.insert(mut seen, key, i)
     Ok(())
 }
 
@@ -91,17 +120,23 @@ fn signature_types(raw: Bytes, m: Module, mut d: Debit) -> Result[(), AdmissionE
     let ns = list.len(m.tables.signatures)
     let n = ns + list.len(m.tables.pointees)
     charge(mut d, (n-ns)*32)?
-    unique_types(raw, m.tables.pointees, false)?
+    let mut points: Map[Inline[u8, 32], u64] = map.new()
     for i in 0u64 .. list.len(m.tables.pointees) {
         let pt = view m.tables.pointees[i]
+        unique_row(raw, pt, i, false, mut points)?
         if raw[pt.start] == 0 && writer_type(raw, m, storage_type(raw, pt.place_at)?) {
             return Error(InvalidCoreIr("p\(i): a pointer to a writer slot cannot escape"))
         }
     }
     charge(mut d, ns)?
+    let uses = signature_uses(raw, m)
     charge(mut d, ns*32)?
-    unique_types(raw, m.tables.signatures, true)?
-    for i in 0u64 .. ns { check_signature(raw, m, m.tables.signatures[i], i)? }
+    let mut signatures: Map[Inline[u8, 32], u64] = map.new()
+    for i in 0u64 .. ns {
+        let sig = view m.tables.signatures[i]
+        unique_row(raw, sig, i, true, mut signatures)?
+        check_signature(raw, m, sig, i, uses[i] == 1)?
+    }
     charge(mut d, n)?
     let mut color = filled(n, 0)
     let mut stack: List[(u64, bool)] = list.new()
