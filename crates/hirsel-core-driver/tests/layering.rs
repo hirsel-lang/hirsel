@@ -166,7 +166,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-compiler"
                         | "hirsel-compiler-worker"
                         | "hirsel-config-schema"
-                        | "hirsel-config-schema-sources"
                         | "hirsel-core-contained"
                         | "hirsel-core-diag"
                         | "hirsel-core-driver"

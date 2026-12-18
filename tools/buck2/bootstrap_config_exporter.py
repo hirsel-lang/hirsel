@@ -21,6 +21,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 EXPORTER = 'hirsel-config-export'
 GENERATOR = 'schema-generator'
+SOURCES = 'schema-sources.json'
 HEX64 = re.compile('[a-f0-9]{64}')
 
 
@@ -32,10 +33,11 @@ def driver(*arguments):
     return result.stdout.strip()
 
 
-def checked(binary, expected, kind='exporter'):
+def checked(binary, expected, kind='exporter', *, executable=True):
     binary = Path(binary)
-    if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
-        raise ValueError(f'{binary}: missing executable {kind}')
+    if binary.is_symlink() or not binary.is_file() or (executable and not os.access(binary, os.X_OK)):
+        prefix = 'missing executable' if executable else 'missing'
+        raise ValueError(f'{binary}: {prefix} {kind}')
     with binary.open('rb') as source:
         if hashlib.file_digest(source, 'sha256').hexdigest() != expected:
             raise ValueError(f'{binary}: {kind} differs from build receipt')
@@ -51,20 +53,22 @@ def _parse_entry(raw):
         raise ValueError('invalid exporter cache record')
     pin = info.get('pin')
     if (not isinstance(pin, dict)
-            or not {'inputs', 'key', 'sha256', 'generator'}.issubset(pin)
+            or not {'inputs', 'key', 'sha256', 'generator', 'sources'}.issubset(pin)
             or not all(isinstance(pin[k], str) and HEX64.fullmatch(pin[k])
-                       for k in ('inputs', 'key', 'sha256', 'generator'))
-            or not isinstance(info.get('exporter'), str) or not isinstance(info.get('generator'), str)):
+                       for k in ('inputs', 'key', 'sha256', 'generator', 'sources'))
+            or not isinstance(info.get('exporter'), str)
+            or not isinstance(info.get('generator'), str)
+            or not isinstance(info.get('sources'), str)):
         raise ValueError('invalid exporter build pin')
     canonical_pin = {k: pin[k] for k in ('inputs', 'key', 'sha256', 'generator')}
-    return Path(info['exporter']), Path(info['generator']), canonical_pin
+    return Path(info['exporter']), Path(info['generator']), Path(info['sources']), pin['sources'], canonical_pin
 
 
-def _stage_copy(source, dest, expected, kind):
-    checked(source, expected, kind)
+def _stage_copy(source, dest, expected, kind, *, executable=True, mode=0o555):
+    checked(source, expected, kind, executable=executable)
     if dest.is_symlink():
         raise ValueError(f'{dest}: symlinked {kind}')
-    if dest.is_file() and os.access(dest, os.X_OK):
+    if dest.is_file() and (not executable or os.access(dest, os.X_OK)):
         with dest.open('rb') as handle:
             if hashlib.file_digest(handle, 'sha256').hexdigest() == expected:
                 return dest
@@ -73,18 +77,18 @@ def _stage_copy(source, dest, expected, kind):
     try:
         os.close(fd)
         shutil.copyfile(source, tmp)
-        tmp.chmod(0o555)
-        checked(tmp, expected, kind)
+        tmp.chmod(mode)
+        checked(tmp, expected, kind, executable=executable)
         os.replace(tmp, dest)
     except BaseException:
         if tmp.exists():
             tmp.unlink()
         raise
-    return checked(dest, expected, kind)
+    return checked(dest, expected, kind, executable=executable)
 
 
 def prepare_exporter():
-    source_exporter, source_generator, pin = _parse_entry(driver('--json'))
+    source_exporter, source_generator, source_sources, sources_sha256, pin = _parse_entry(driver('--json'))
     directory = ROOT / '.buck2' / EXPORTER
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink():
@@ -95,8 +99,44 @@ def prepare_exporter():
         if legacy_pin.exists() or legacy_pin.is_symlink():
             legacy_pin.unlink()
         _stage_copy(source_generator, directory / GENERATOR, pin['generator'], 'generator')
+        _stage_copy(source_sources, directory / SOURCES, sources_sha256, 'schema sources',
+                    executable=False, mode=0o444)
         binary = _stage_copy(source_exporter, directory / EXPORTER, pin['sha256'], 'exporter')
         return binary, pin
+
+
+def stage_sources():
+    dest = ROOT / '.buck2' / EXPORTER / SOURCES
+    if dest.is_symlink():
+        raise ValueError(f'{dest}: symlinked schema sources')
+    root_text = str(ROOT)
+    if root_text not in sys.path:
+        sys.path.insert(0, root_text)
+    tools_dir = str(ROOT / 'tools/self-hosting')
+    sys.path.insert(0, tools_dir)
+    try:
+        import config_export
+
+        expected = config_export.schema_sources_bytes(ROOT)
+    finally:
+        sys.path.pop(0)
+    if dest.is_file() and dest.read_bytes() == expected:
+        return dest
+    from tools.compiler_cycle import development
+    from tools.compiler_cycle.errors import Refused as CycleRefused
+
+    try:
+        ready = development.state_path().is_dir()
+    except CycleRefused:
+        ready = False
+    if not ready:
+        if dest.exists():
+            raise ValueError(f'{dest}: stale schema sources; run python3 tools/buck2/prepare.py')
+        return None
+    prepare_exporter()
+    if not dest.is_file() or dest.read_bytes() != expected:
+        raise ValueError(f'{dest}: schema sources changed during staging')
+    return dest
 
 
 def bootstrap_exporter():

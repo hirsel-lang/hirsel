@@ -249,7 +249,8 @@ def python_gates(out, reads, root):
                                  "tools/compiler_cycle/cache.py", "tools/compiler_cycle/errors.py",
                                  "tools/self-hosting/diag_catalogue.py",
                                  "tools/self-hosting/source_tools.py",
-                                 "//tools/buck2:bootstrap_client.py", "//tools/buck2:bootstrap_store.py", "//tools/buck2:bootstrap_llvm.py",
+                                 "//tools/buck2:bootstrap_client.py", "//tools/buck2:bootstrap_config_exporter.py",
+                                 "//tools/buck2:bootstrap_store.py", "//tools/buck2:bootstrap_llvm.py",
                                  "//tools/buck2:client.py", "//tools/buck2:generated.py", "//tools/buck2:merging.py",
                                  "//tools/buck2:llvm-cxx-headers-lock.json", "tools/native-toolchain/native.lock.json",
                                  "//tools/buck2:pins.json", "tools/native-toolchain/llvm-23.lock", "tools/native-toolchain/llvm_lock.py", *product]))

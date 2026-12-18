@@ -401,6 +401,13 @@ def main():
                 sys.exit(f'buck2: {error}')
             finally:
                 sys.path.pop(0)
+        if (ROOT / 'crates/hirsel-config-schema/schemas').is_dir() and (ROOT / 'tools/self-hosting/config_export.py').is_file():
+            try:
+                import bootstrap_config_exporter
+
+                bootstrap_config_exporter.stage_sources()
+            except (OSError, Refused, ValueError, SystemExit) as error:
+                sys.exit(f'buck2: {error}')
         generated.for_build(ROOT, sys.argv[1:])
         offline = generated.offline(sys.argv[1:])
         try:

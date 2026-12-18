@@ -65,7 +65,6 @@ pub(super) const CRATES: &[(&str, Class)] = &[
     ("hirsel-intern", Class::Data),
     ("hirsel-data", Class::Data),
     ("hirsel-config-schema", Class::Data),
-    ("hirsel-config-schema-sources", Class::Data),
     ("hirsel-core-ids", Class::Data),
     ("hirsel-envelope", Class::Data),
     ("hirsel-core-diag", Class::Data),

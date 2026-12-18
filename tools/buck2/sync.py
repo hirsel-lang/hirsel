@@ -482,6 +482,8 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                                             "-fdata-sections"], preferred_linkage="static"))
     out.append("\n" + call("export_file", name="config-exporter", mode="reference", visibility=["PUBLIC"],
                             src=".buck2/hirsel-config-export/hirsel-config-export"))
+    out.append("\n" + call("export_file", name="schema-sources", mode="reference", visibility=["PUBLIC"],
+                            src=".buck2/hirsel-config-export/schema-sources.json"))
     out.append("\n" + call("export_file", name="reviewed-http1-bundle", src="core/tests/decoder-corpus/http1.json", visibility=["PUBLIC"]))
     out.append("\n" + call("hirsel_core_image", name="hirsel-core-image", srcs=Raw('glob(["core/core/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"], exclude = ["core/std/tests/**"])')))
     python_gates(out, READS, ROOT)

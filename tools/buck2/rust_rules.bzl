@@ -284,8 +284,8 @@ _EXTRA_MAPPED_SRCS = {
     "crates/hirsel-core-driver/src/lib.rs": {"toolchains//:baseline-fma": "crates/hirsel-core-driver/baseline-fma.o"},
     "crates/hirsel-core-diag/src/lib.rs": {"toolchains//:core-diag-catalogue": "crates/hirsel-core-diag/catalogue.dat"},
     "crates/hirsel-cli-launcher/src/lib.rs": {"//:operator-wire[source]": "crates/hirsel-cli-launcher/operator_wire.rs"},
+    "crates/hirsel-cli/src/lib.rs": {"//:schema-sources": "crates/hirsel-cli/schema-sources.json"},
 }
-
 GENERATED_MAPPED_SRCS = {
     root.split("/src/")[0] + "/" + program + extension: "//:" + program + "-package" + suffix
     for root, programs in _PACKAGE_PROGRAMS.items()

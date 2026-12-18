@@ -42,12 +42,14 @@ try:
     entry = parent / key
     exp = entry / 'exporter' / 'out'
     gen = entry / 'generator' / 'out'
+    srcs = entry / 'schema-sources.json'
     pin_file = entry / 'pin.json'
     if entry.exists() or entry.is_symlink():
         if entry.is_symlink() or not entry.is_dir():
             sys.exit('config export: missing or symlinked cached exporter directory')
         pin = json.loads(pin_file.read_bytes())
-        for path, expected, kind in ((exp, pin['sha256'], 'exporter'), (gen, pin['generator'], 'generator')):
+        for path, expected, kind in ((exp, pin['sha256'], 'exporter'), (gen, pin['generator'], 'generator'),
+                                     (srcs, pin['sources'], 'schema sources')):
             if path.is_symlink() or not path.is_file():
                 sys.exit(f'config export: missing cached {kind}')
             if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
@@ -60,10 +62,13 @@ try:
         exp.chmod(0o555)
         gen.write_text('#!/bin/sh\\necho gen:' + value + '\\n')
         gen.chmod(0o555)
+        srcs.write_text(json.dumps({'host_v1': [['host-settings.hirsel', value]]}, sort_keys=True) + '\\n')
+        srcs.chmod(0o444)
         pin = dict(inputs=key, key=key, sha256=hashlib.sha256(exp.read_bytes()).hexdigest(),
-                   generator=hashlib.sha256(gen.read_bytes()).hexdigest())
+                   generator=hashlib.sha256(gen.read_bytes()).hexdigest(),
+                   sources=hashlib.sha256(srcs.read_bytes()).hexdigest())
         pin_file.write_text(json.dumps(pin, sort_keys=True))
-    info = dict(dir=str(entry), exporter=str(exp), generator=str(gen), pin=pin)
+    info = dict(dir=str(entry), exporter=str(exp), generator=str(gen), sources=str(srcs), pin=pin)
     print(json.dumps(info, sort_keys=True) if args.json else str(exp))
 finally:
     os.close(guard)
@@ -103,6 +108,8 @@ class ConfigExporterCache(unittest.TestCase):
         self.assertEqual(subprocess.check_output([binary], text=True), value + '\n')
         self.assertEqual(subprocess.check_output([binary.with_name('schema-generator')], text=True),
                          f'gen:{value}\n')
+        self.assertEqual(binary.with_name('schema-sources.json').read_text(),
+                         f'{{"host_v1": [["host-settings.hirsel", "{value}"]]}}\n')
         self.assertFalse((binary.parent / 'pin.json').exists())
         self.assertFalse(self.store.exists())
         return binary
@@ -149,6 +156,13 @@ class ConfigExporterCache(unittest.TestCase):
         self.assertIn('cached generator differs from build receipt', self.prepare(root, NO_BUILD='1').stderr)
         cached_gen.write_bytes(saved_gen)
         cached_gen.chmod(0o555)
+        cached_srcs = entries[0] / 'schema-sources.json'
+        saved_srcs = cached_srcs.read_bytes()
+        cached_srcs.chmod(0o600)
+        cached_srcs.write_text('broken')
+        self.assertIn('cached schema sources differs from build receipt', self.prepare(root, NO_BUILD='1').stderr)
+        cached_srcs.write_bytes(saved_srcs)
+        cached_srcs.chmod(0o444)
         self.verify(self.prepare(root, NO_BUILD='1'), 'old')
 
     def test_staged_copies_refuse_symlinks_and_recover_missing_or_altered_files(self):
@@ -164,6 +178,14 @@ class ConfigExporterCache(unittest.TestCase):
         self.verify(self.prepare(root, NO_BUILD='1'), 'old')
         binary.chmod(0o700)
         binary.write_text('stale')
+        self.verify(self.prepare(root, NO_BUILD='1'), 'old')
+        srcs = binary.with_name('schema-sources.json')
+        srcs.unlink()
+        srcs.symlink_to(binary)
+        refused = self.prepare(root, NO_BUILD='1')
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn('symlinked schema sources', refused.stderr)
+        srcs.unlink()
         self.verify(self.prepare(root, NO_BUILD='1'), 'old')
 
 

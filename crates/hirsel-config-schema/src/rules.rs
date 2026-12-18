@@ -1,7 +1,7 @@
 // Built-in schema sources and their rule artifacts. `build.rs` includes this
 // file; the library exports it for the generator (`hirsel builtin-rules`),
 // so the build and the generator join every schema source the same way.
-// hirsel-config-schema-sources embeds the same files in the same order.
+// tools/self-hosting/config_export.py (SCHEMAS) exports the same files in the same order.
 
 use hirsel_core_ids::{ContentHash, encoding};
 use hirsel_data::Descriptor;

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Carry a data-document span into the syntax span that diagnostics share.
 pub(crate) fn syntax_span(span: hirsel_data::Span) -> Span {
@@ -422,18 +423,26 @@ struct Declaration {
     members: BTreeMap<(Option<String>, Option<String>), Site>,
 }
 
+fn built_in_schema_sources() -> &'static BTreeMap<String, Vec<(String, String)>> {
+    static SOURCES: OnceLock<BTreeMap<String, Vec<(String, String)>>> = OnceLock::new();
+    SOURCES.get_or_init(|| {
+        serde_json::from_str(include_str!(concat!("../schema-sources.", "json")))
+            .expect("verified schema-sources.json")
+    })
+}
+
 impl Sites {
     pub(crate) fn built_in(
         module: &str,
         directory: &Path,
     ) -> Option<(Self, Vec<(PathBuf, &'static str)>)> {
-        let files = hirsel_config_schema_sources::schema_sources(module)?;
+        let files = built_in_schema_sources().get(module)?;
         let mut sites = Self::default();
         let mut placed = Vec::new();
         for (name, text) in files {
             let path = directory.join(module).join(name);
-            sites.add(path.clone(), text, &[module.to_owned()]);
-            placed.push((path, *text));
+            sites.add(path.clone(), text.as_str(), &[module.to_owned()]);
+            placed.push((path, text.as_str()));
         }
         Some((sites, placed))
     }

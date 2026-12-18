@@ -227,6 +227,19 @@ def _canonical(records):
     return (json.dumps(records, sort_keys=True, allow_nan=False) + '\n').encode()
 
 
+def schema_sources_payload(files):
+    return _canonical({
+        module: [[Path(path).name, files[path].decode('utf-8')] for path in paths]
+        for module, (_, paths) in SCHEMAS.items()
+    })
+
+
+def schema_sources_bytes(root=ROOT):
+    root = Path(root)
+    files = {path: (root / path).read_bytes() for _, paths in SCHEMAS.values() for path in paths}
+    return schema_sources_payload(files)
+
+
 def _check_empty_abi(data, role):
     try:
         kit.check_abi(data, 'empty', role)
@@ -321,15 +334,19 @@ def build_development(work):
             if work.exists():
                 shutil.rmtree(work)
             raise
+    sources_bytes = schema_sources_payload(files)
+    sources_sha256 = sha(sources_bytes)
     digest = loaded['record']['producer_sha256']
     identity = dict(protocol='standalone.config-export.v2', abi=ZERO_IMPORT_ABI,
                     producer_pin=development.PIN, shell=sha(shell), descriptor=descriptor, seed=digest,
                     sources=[(p, sha(b)) for p, b in files.items()], plans=[(p, sha(b)) for p, b in plans.items()],
                     stages=[(s['stage'], s['flags'], s['produced']) for s in (generator, exporter)])
-    result = dict(identity=identity, key=sha(_canonical(identity)), generator=generator, exporter=exporter)
+    result = dict(identity=identity, key=sha(_canonical(identity)), generator=generator, exporter=exporter,
+                  sources_sha256=sources_sha256)
     manifest = dict(version=2, abi=ZERO_IMPORT_ABI, producer_sha256=result['key'],
                     files={'exporter/out': exporter['produced']})
     (work / 'binding.json').write_bytes(_canonical(manifest))
+    (work / 'schema-sources.json').write_bytes(sources_bytes)
     (work / 'receipt.json').write_text(json.dumps(result, indent=2) + '\n')
     return result
 
@@ -353,7 +370,7 @@ def _verify_cached_development(entry, identity):
         pin = json.loads(pin_bytes)
     except ValueError as exc:
         raise bootstrap.Refused('invalid cached exporter pin') from exc
-    if (not isinstance(pin, dict) or set(pin) != {'binding', 'generator', 'inputs', 'key', 'sha256'}
+    if (not isinstance(pin, dict) or set(pin) != {'binding', 'generator', 'inputs', 'key', 'sha256', 'sources'}
             or any(not isinstance(v, str) or not HEX64.fullmatch(v) for v in pin.values())
             or pin['inputs'] != identity or pin_bytes != _canonical(pin)):
         raise bootstrap.Refused('invalid cached exporter pin')
@@ -379,19 +396,23 @@ def _verify_cached_development(entry, identity):
         if sha(image) != pin[key]:
             raise bootstrap.Refused(f'cached {role} differs from build receipt')
         _check_empty_abi(image, role)
+    sources_path = _immutable_file(entry / 'schema-sources.json', 'cached schema sources')
+    if sha(sources_path.read_bytes()) != pin['sources']:
+        raise bootstrap.Refused('cached schema sources differ from build receipt')
     receipt_path = _immutable_file(entry / 'receipt.json', 'cached exporter receipt')
     try:
         receipt = json.loads(receipt_path.read_bytes())
     except ValueError as exc:
         raise bootstrap.Refused('invalid cached exporter receipt') from exc
     if (not isinstance(receipt, dict) or receipt.get('key') != pin['key']
+            or receipt.get('sources_sha256') != pin['sources']
             or not isinstance(receipt.get('exporter'), dict)
             or receipt['exporter'].get('produced') != pin['sha256']
             or not isinstance(receipt.get('generator'), dict)
             or receipt['generator'].get('produced') != pin['generator']):
         raise bootstrap.Refused('invalid cached exporter receipt')
     return dict(dir=str(entry), exporter=str(entry / 'exporter/out'), generator=str(entry / 'generator/out'),
-                binding=str(binding_path), binding_sha256=pin['binding'], pin=pin)
+                sources=str(sources_path), binding=str(binding_path), binding_sha256=pin['binding'], pin=pin)
 
 
 def development_cache_dir():
@@ -423,10 +444,12 @@ def ensure_development():
                 raise bootstrap.Refused('exporter inputs changed during the build')
             pin = dict(inputs=identity, key=result['key'], sha256=result['exporter']['produced'],
                        generator=result['generator']['produced'],
-                       binding=bootstrap.sha256(stage / 'binding.json'))
+                       binding=bootstrap.sha256(stage / 'binding.json'),
+                       sources=result['sources_sha256'])
             (stage / 'pin.json').write_bytes(_canonical(pin))
             for rel, mode in (('exporter/out', 0o555), ('generator/out', 0o555),
-                              ('binding.json', 0o444), ('receipt.json', 0o444), ('pin.json', 0o444)):
+                              ('binding.json', 0o444), ('schema-sources.json', 0o444),
+                              ('receipt.json', 0o444), ('pin.json', 0o444)):
                 (stage / rel).chmod(mode)
             _verify_cached_development(stage, identity)
             stage.rename(entry)
@@ -577,6 +600,7 @@ def main(argv=None):
         mode.add_argument('--fingerprint', action='store_true', help='verify producer and print input fingerprint')
         mode.add_argument('--json', action='store_true', help='print canonical cached entry metadata as JSON')
         mode.add_argument('--generator', action='store_true', help='print the cached schema-generator executable path')
+        mode.add_argument('--sources', action='store_true', help='print the cached schema-sources.json path')
         mode.add_argument('--binding', action='store_true', help='print the cached binding.json path and SHA-256')
         mode.add_argument('--projections', type=Path, help='emit repository corpus projections to PATH atomically')
         parser.add_argument('--root', type=Path, default=ROOT, help='checkout root for --projections')
@@ -591,6 +615,8 @@ def main(argv=None):
                 print(json.dumps(info, sort_keys=True))
             elif args.generator:
                 print(info['generator'])
+            elif args.sources:
+                print(info['sources'])
             elif args.binding:
                 print(info['binding'], info['binding_sha256'])
             elif args.projections is not None:

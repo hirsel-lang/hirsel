@@ -471,6 +471,10 @@ def development(args):
             raise ValueError(f'{stage}: zero-import binary accepted under full ABI')
     if (work / 'first/binding.json').read_bytes() != (work / 'repeat/binding.json').read_bytes():
         raise ValueError('binding.json differs on repeat')
+    if (work / 'first/schema-sources.json').read_bytes() != (work / 'repeat/schema-sources.json').read_bytes():
+        raise ValueError('schema-sources.json differs on repeat')
+    if (work / 'first/schema-sources.json').read_bytes() != export.schema_sources_bytes(source):
+        raise ValueError('schema-sources.json differs from inventory payload')
 
     files = ('exporter/out',)
     def stage_binding(build_dir, dest):
@@ -527,19 +531,24 @@ def development(args):
         raise ValueError(f'unexpected cache entry path: {entry_dir}')
     if (cached['pin']['sha256'] != first['exporter']['produced']
             or cached['pin']['generator'] != first['generator']['produced']
+            or cached['pin']['sources'] != first['sources_sha256']
             or cached['binding_sha256'] != binding_digest):
         raise ValueError('canonical cache artifacts differ from cold build')
     exp_ino = Path(cached['exporter']).stat().st_ino
     gen_ino = Path(cached['generator']).stat().st_ino
+    src_ino = Path(cached['sources']).stat().st_ino
 
     warm_exp = run_dev(env=dev_env)
     warm_gen = run_dev('--generator', env=dev_env)
+    warm_src = run_dev('--sources', env=dev_env)
     warm_bind = run_dev('--binding', env=dev_env)
     if (warm_exp.returncode or warm_exp.stdout.strip() != cached['exporter']
             or warm_gen.returncode or warm_gen.stdout.strip() != cached['generator']
+            or warm_src.returncode or warm_src.stdout.strip() != cached['sources']
             or warm_bind.returncode or warm_bind.stdout.strip() != f"{cached['binding']} {binding_digest}"
             or Path(cached['exporter']).stat().st_ino != exp_ino
             or Path(cached['generator']).stat().st_ino != gen_ino
+            or Path(cached['sources']).stat().st_ino != src_ino
             or (source / '.buck2').exists()):
         raise ValueError('warm canonical cache reuse failed')
     cached_proj = work / 'cached-projections.json'
@@ -556,6 +565,7 @@ def development(args):
         ('cache-writable-exporter', 'exporter/out', 0o555, lambda p: p.chmod(0o755), 'writable cached exporter'),
         ('cache-altered-exporter', 'exporter/out', 0o555, lambda p: (p.chmod(0o700), p.write_bytes(p.read_bytes()[:-1]), p.chmod(0o555)), 'cached exporter differs'),
         ('cache-altered-generator', 'generator/out', 0o555, lambda p: (p.chmod(0o700), p.write_bytes(p.read_bytes()[:-1]), p.chmod(0o555)), 'cached generator differs'),
+        ('cache-altered-sources', 'schema-sources.json', 0o444, lambda p: (p.chmod(0o600), p.write_bytes(p.read_bytes() + b' '), p.chmod(0o444)), 'cached schema sources differ'),
         ('cache-altered-binding', 'binding.json', 0o444, lambda p: (p.chmod(0o600), p.write_bytes(p.read_bytes() + b' '), p.chmod(0o444)), 'binding differs from pin'),
         ('cache-altered-pin', 'pin.json', 0o444, lambda p: (p.chmod(0o600), p.write_bytes(b'{}\n'), p.chmod(0o444)), 'invalid cached exporter pin'),
         ('cache-altered-receipt', 'receipt.json', 0o444, lambda p: (p.chmod(0o600), p.write_bytes(b'{}\n'), p.chmod(0o444)), 'invalid cached exporter receipt'),

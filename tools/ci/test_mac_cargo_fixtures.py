@@ -68,6 +68,7 @@ class CargoFixturesTest(unittest.TestCase):
             ("crates/hirsel-core-driver/baseline-fma.o", "toolchains//:baseline-fma"),
             ("crates/hirsel-core-diag/catalogue.dat", "toolchains//:core-diag-catalogue"),
             ("crates/hirsel-cli-launcher/operator_wire.rs", "root//:operator-wire[source]"),
+            ("crates/hirsel-cli/schema-sources.json", "root//:schema-sources"),
             ("crates/hirsel-core-driver/module-plan.ir", "root//:module-plan-package"),
             ("crates/hirsel-cli-package/package-report.ir", "root//:package-report-package"),
             ("crates/hirsel-cli-launcher/aws-endpoint.ir", "root//:aws-endpoint-package"),
