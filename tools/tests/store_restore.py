@@ -41,6 +41,33 @@ def init_custody(hirsel, custody, env):
     )
 
 
+def custody_envelopes(hirsel, custody, env, run):
+    """custody-init and custody-recipient --json: a written record commits, a second init and
+    a recipient epoch that is not newer refuse as conflicts, and rotation keeps the signer."""
+    custody.mkdir(mode=0o700)
+    recipient = subprocess.check_output(
+        [hirsel, "secret", "recovery-public"], input=os.urandom(32), env=env,
+    ).decode().strip()
+    subprocess.run(
+        [hirsel, "secret", "init", "--state", custody, "--recovery-recipient", recipient],
+        stdout=subprocess.DEVNULL, env=env, check=True,
+    )
+    ids = ("--deployment", "example", "--tenant", "owner")
+
+    def custody_json(verb, *options, code):
+        reply = run("store", verb, "--custody", custody, "--json", *options, code=code)
+        assert (reply["command"], reply["contract"]) == (f"store {verb}", "execute"), reply
+        return reply
+
+    created = custody_json("custody-init", *ids, code=0)
+    assert created["result"]["epoch"] == 1 and created["outcome"]["effect"] == "committed", created
+    assert custody_json("custody-init", *ids, code=1)["error"]["code"] == "conflict"
+    assert custody_json("custody-recipient", "--epoch", "1", code=1)["error"]["code"] == "conflict"
+    rotated = custody_json("custody-recipient", code=0)
+    assert rotated["result"]["epoch"] == 2, rotated
+    assert rotated["result"]["signer"] == created["result"]["signer"], rotated
+
+
 def host_restore(hirsel, work, state, env, run, source):
     operator = state / "operator.sock"
     pin = work / "host.hcfg"
@@ -102,6 +129,7 @@ def drill(hirsel, work):
     def run(*args, code=0, stdin=None, fault=None):
         return run_hirsel_json(hirsel, *args, cwd=work, env=env, stdin=stdin, code=code, fault=fault)
 
+    custody_envelopes(hirsel, work / "custody-envelopes", env, run)
     source = work / "source"
     export = work / "backup"
     dest = work / "child"

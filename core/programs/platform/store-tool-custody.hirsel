@@ -1,0 +1,849 @@
+// Backup custody for `hirsel store` (docs/spec/cli.md): under CUSTODY/backup, the
+// custody record custody.json, one anchor per store in anchors/, the open ledger in
+// ledger/, and anchors.lock, which orders every writer. The launcher keeps the host vault
+// and process launch: it opens CUSTODY, generates keys on request, and hands the seal or
+// opener key over the rights pipe. Every rule about these files is here.
+
+const MAX_SCOPE_ID_BYTES: u64 = 255
+const MAX_RECIPIENTS: u64 = 64
+const RECIPIENT_BYTES: u64 = 1568
+const LOCK_RETRY_NS: u64 = 10000000
+
+pub type CustodyRecord {
+    deployment: String,
+    tenant: String,
+    signer: String,
+    epoch: u64,
+    recipients: List[String]
+}
+
+type Anchor {
+    store: String,
+    sequence: u64,
+    epoch: u64,
+    manifest: String
+}
+
+// Absent: custody.json does not exist. Fault(cause): it could not be read, or it is not a
+// valid record; cause is the launcher's wording.
+type CustodyFault = Absent | Fault(String)
+
+type RecordFields {
+    schema: Option[u64],
+    deployment: Option[String],
+    tenant: Option[String],
+    signer: Option[String],
+    epoch: Option[u64],
+    recipients: Option[List[String]]
+}
+
+type AnchorFields {
+    store: Option[String],
+    sequence: Option[u64],
+    epoch: Option[u64],
+    manifest: Option[String]
+}
+
+type AnchorStep = Same | Advance(Anchor) | Refuse(String)
+
+// The host's wording for an io error, as the launcher printed it.
+fn io_text(e: IoError) -> String {
+    match e {
+        NotFound => "No such file or directory (os error 2)",
+        Denied => "Permission denied (os error 13)",
+        Exists => "File exists (os error 17)",
+        Closed => "Bad file descriptor (os error 9)",
+        NoSpace => "No space left on device (os error 28)",
+        Other(n) => "os error \(n)",
+    }
+}
+
+fn say_err(err: Stderr, text: String, status: u8) -> Exit waits {
+    let _ = stderr.write(err, text)
+    Exit(status: status)
+}
+
+// An error the launcher let escape to the CLI's top level, which prints `hirsel: CAUSE`
+// and exits 2.
+fn escaped(err: Stderr, cause: String) -> Exit waits {
+    let mut line = string.from("hirsel: ")
+    string.push(mut line, cause)
+    string.push(mut line, "\n")
+    say_err(err, line, 2u8)
+}
+
+fn custody_fault_text(display: String, fault: CustodyFault) -> String {
+    let mut line = string.from("hirsel store: custody ")
+    string.push(mut line, display)
+    string.push(mut line, ": ")
+    match fault {
+        Absent => string.push(mut line, io_text(NotFound)),
+        Fault(cause) => string.push(mut line, cause),
+    }
+    take line
+}
+
+fn is_hex(b: u8, upper: bool) -> bool {
+    (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (upper && b >= b'A' && b <= b'F')
+}
+
+// `chars` lowercase hex digits, exactly.
+fn is_hex_len(text: String, chars: u64) -> bool {
+    let raw = string.as_bytes(text)
+    if list.len(raw) != chars {
+        return false
+    }
+    for b in raw {
+        if !is_hex(b, false) {
+            return false
+        }
+    }
+    true
+}
+
+// Hex of either case that decodes to exactly `len` bytes.
+fn is_hex_bytes(text: String, len: u64) -> bool {
+    let raw = string.as_bytes(text)
+    if list.len(raw) != len * 2 {
+        return false
+    }
+    for b in raw {
+        if !is_hex(b, true) {
+            return false
+        }
+    }
+    true
+}
+
+fn json_text(s: String, mut c: std.json.Cursor) -> Result[String, std.json.Error] {
+    let mut out = string.new()
+    std.json.read_string(mut out, s, mut c)?
+    Ok(take out)
+}
+
+fn record_fields(text: String) -> Result[RecordFields, std.json.Error] {
+    std.json.decode(
+        text,
+        scoped fn(doc: String, mut root: std.json.Cursor) -> Result[RecordFields, std.json.Error] {
+            std.json.record_of(
+                doc,
+                mut root,
+                RecordFields(
+                    schema: None,
+                    deployment: None,
+                    tenant: None,
+                    signer: None,
+                    epoch: None,
+                    recipients: None,
+                ),
+                scoped fn(
+                    name: String,
+                    s: String,
+                    mut c: std.json.Cursor,
+                    mut f: RecordFields,
+                ) -> Result[(), std.json.Error] {
+                    let at = std.json.cursor_offset(c)
+                    if name == "schema_version" && option.is_none(f.schema) {
+                        f.schema = Some(std.json.read_u64(s, mut c)?)
+                    } else if name == "deployment" && option.is_none(f.deployment) {
+                        f.deployment = Some(json_text(s, mut c)?)
+                    } else if name == "tenant" && option.is_none(f.tenant) {
+                        f.tenant = Some(json_text(s, mut c)?)
+                    } else if name == "signer" && option.is_none(f.signer) {
+                        f.signer = Some(json_text(s, mut c)?)
+                    } else if name == "epoch" && option.is_none(f.epoch) {
+                        f.epoch = Some(std.json.read_u64(s, mut c)?)
+                    } else if name == "recipients" && option.is_none(f.recipients) {
+                        let mut found: List[String] = list.new()
+                        std.json.list_of(mut found, s, mut c, json_text)?
+                        f.recipients = Some(take found)
+                    } else {
+                        return Error(WrongKind(at))
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )
+}
+
+fn scope_ok(id: String) -> bool {
+    string.byte_len(id) > 0 && string.byte_len(id) <= MAX_SCOPE_ID_BYTES
+}
+
+fn invalid_record() -> CustodyFault {
+    Fault(string.from("invalid backup custody record"))
+}
+
+// Parses and checks custody.json: schema 1, deployment and tenant of 1..=255 bytes, a
+// positive epoch, a 32-byte signer and 1..=64 recipients of 1568 bytes each.
+fn parse_record(text: String) -> Result[CustodyRecord, CustodyFault] {
+    let Ok(take fields) = record_fields(text) else {
+        return Error(invalid_record())
+    }
+    let RecordFields(
+        schema: Some(schema),
+        deployment: Some(take deployment),
+        tenant: Some(take tenant),
+        signer: Some(take signer),
+        epoch: Some(epoch),
+        recipients: Some(take recipients),
+    ) = take fields else {
+        return Error(invalid_record())
+    }
+    if schema != 1
+        || !scope_ok(deployment)
+        || !scope_ok(tenant)
+        || epoch == 0
+        || !is_hex_bytes(signer, 32)
+        || list.len(recipients) == 0
+        || list.len(recipients) > MAX_RECIPIENTS {
+        return Error(invalid_record())
+    }
+    for r in recipients {
+        if !is_hex_bytes(r, RECIPIENT_BYTES) {
+            return Error(invalid_record())
+        }
+    }
+    Ok(CustodyRecord(
+        deployment: take deployment,
+        tenant: take tenant,
+        signer: take signer,
+        epoch,
+        recipients: take recipients,
+    ))
+}
+
+fn read_record(custody: Dir) -> Result[CustodyRecord, CustodyFault] waits {
+    let mut text = string.new()
+    match std.file.read_string(custody, mut text, "backup/custody.json") {
+        Ok(()) => parse_record(text),
+        Error(Io(NotFound)) => Error(Absent),
+        Error(Io(e)) => Error(Fault(io_text(e))),
+        Error(NotUtf8) => Error(invalid_record()),
+    }
+}
+
+fn anchor_fields(text: String) -> Result[AnchorFields, std.json.Error] {
+    std.json.decode(
+        text,
+        scoped fn(doc: String, mut root: std.json.Cursor) -> Result[AnchorFields, std.json.Error] {
+            std.json.record_of(
+                doc,
+                mut root,
+                AnchorFields(store: None, sequence: None, epoch: None, manifest: None),
+                scoped fn(
+                    name: String,
+                    s: String,
+                    mut c: std.json.Cursor,
+                    mut f: AnchorFields,
+                ) -> Result[(), std.json.Error] {
+                    let at = std.json.cursor_offset(c)
+                    if name == "store" && option.is_none(f.store) {
+                        f.store = Some(json_text(s, mut c)?)
+                    } else if name == "sequence" && option.is_none(f.sequence) {
+                        f.sequence = Some(std.json.read_u64(s, mut c)?)
+                    } else if name == "epoch" && option.is_none(f.epoch) {
+                        f.epoch = Some(std.json.read_u64(s, mut c)?)
+                    } else if name == "manifest" && option.is_none(f.manifest) {
+                        f.manifest = Some(json_text(s, mut c)?)
+                    } else {
+                        return Error(WrongKind(at))
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )
+}
+
+fn anchor_name(store_id: String) -> String {
+    let mut name = string.from(store_id)
+    string.push(mut name, ".json")
+    take name
+}
+
+// The anchor for store_id, None when it has none. Error(cause) when the identity or the
+// anchor file is not valid.
+fn read_anchor(custody: Dir, store_id: String) -> Result[Option[Anchor], String] waits {
+    if !is_hex_len(store_id, 32) {
+        return Error(string.from("invalid store identity"))
+    }
+    let mut path = string.from("backup/anchors/")
+    string.push(mut path, anchor_name(store_id))
+    let mut text = string.new()
+    match std.file.read_string(custody, mut text, path) {
+        Ok(()) => {},
+        Error(Io(NotFound)) => return Ok(None),
+        Error(Io(e)) => return Error(io_text(e)),
+        Error(NotUtf8) => return Error(string.from("invalid backup anchor record")),
+    }
+    let Ok(take fields) = anchor_fields(text) else {
+        return Error(string.from("invalid backup anchor record"))
+    }
+    let AnchorFields(
+        store: Some(take store),
+        sequence: Some(sequence),
+        epoch: Some(epoch),
+        manifest: Some(take manifest),
+    ) = take fields else {
+        return Error(string.from("invalid backup anchor record"))
+    }
+    if store != store_id || sequence == 0 || epoch == 0 || !is_hex_len(manifest, 96) {
+        return Error(string.from("invalid backup anchor record"))
+    }
+    Ok(Some(Anchor(store: take store, sequence, epoch, manifest: take manifest)))
+}
+
+fn record_json(r: CustodyRecord) -> String {
+    let mut out = string.new()
+    std.json.write(
+        mut out,
+        false,
+        scoped fn(w: std.json.Writer, mut o: String) {
+            std.json.object(
+                w,
+                mut o,
+                0,
+                scoped fn(obj: std.json.Writer, mut oo: String, mut items: std.json.Items) {
+                    std.json.field_u64(obj, mut oo, mut items, "schema_version", 1)
+                    std.json.field_string(obj, mut oo, mut items, "deployment", r.deployment)
+                    std.json.field_string(obj, mut oo, mut items, "tenant", r.tenant)
+                    std.json.field_string(obj, mut oo, mut items, "signer", r.signer)
+                    std.json.field_u64(obj, mut oo, mut items, "epoch", r.epoch)
+                    std.json.write_member(obj, mut oo, mut items, "recipients")
+                    std.json.array(
+                        obj,
+                        mut oo,
+                        items.depth,
+                        scoped fn(a: std.json.Writer, mut ao: String, mut els: std.json.Items) {
+                            for one in r.recipients {
+                                std.json.element(a, mut ao, mut els)
+                                std.json.write_string_value(a, mut ao, one)
+                            }
+                        },
+                    )
+                },
+            )
+        },
+    )
+    string.push(mut out, "\n")
+    take out
+}
+
+fn anchor_json(a: Anchor) -> String {
+    let mut out = string.new()
+    std.json.write(
+        mut out,
+        false,
+        scoped fn(w: std.json.Writer, mut o: String) {
+            std.json.object(
+                w,
+                mut o,
+                0,
+                scoped fn(obj: std.json.Writer, mut oo: String, mut items: std.json.Items) {
+                    std.json.field_string(obj, mut oo, mut items, "store", a.store)
+                    std.json.field_u64(obj, mut oo, mut items, "sequence", a.sequence)
+                    std.json.field_u64(obj, mut oo, mut items, "epoch", a.epoch)
+                    std.json.field_string(obj, mut oo, mut items, "manifest", a.manifest)
+                },
+            )
+        },
+    )
+    string.push(mut out, "\n")
+    take out
+}
+
+fn replace_text(d: Dir, name: String, text: String) -> Result[(), IoError] waits {
+    match std.file.replace(d, name, string.as_bytes(text)) {
+        Ok(()) => Ok(()),
+        Error(NotReplaced(e)) => Error(e),
+        Error(Unsynced(e)) => Error(e),
+    }
+}
+
+// Durably replaces backup/<name> (or backup/anchors/<name>) and creates the directory.
+fn write_custody(custody: Dir, dir: String, name: String, text: String) -> Result[(), IoError] waits {
+    let parent = std.dir.create_dir_all(custody, dir)?
+    replace_text(parent, name, text)
+}
+
+// Takes anchors.lock, waiting while another writer holds it. Creates CUSTODY/backup.
+fn lock_custody(custody: Dir, c: Clock) -> Result[std.file.Lock, IoError] waits {
+    let _ = std.dir.create_dir_all(custody, "backup")?
+    loop {
+        let f = std.file.open(custody, "backup/anchors.lock", ReadWrite)?
+        match std.file.try_lock(take f) {
+            Ok(take held) => return Ok(take held),
+            Error(Held(_)) => std.clock.sleep_ns(c, LOCK_RETRY_NS),
+            Error(Io(e, _)) => return Error(e),
+            Error(Capacity(_, _)) => return Error(Other(12u32)),
+        }
+    }
+}
+
+// The anchor a manifest moves to: Same when it is the anchored manifest, Advance when it
+// is the next one in the chain (sequence + 1, chained to the anchored digest, no older
+// epoch; or sequence 1 from the zero digest when nothing is anchored), Refuse otherwise.
+fn anchor_step(current: Option[Anchor], m: store.format.BackupManifest) -> AnchorStep {
+    let store_hex = id_hex(m.store_hi, m.store_lo)
+    let digest = inline48_hex(store.format.backup_pointer(m).manifest)
+    let previous = inline48_hex(m.previous)
+    match current {
+        Some(a) => {
+            if a.store == store_hex && a.sequence == m.sequence && a.manifest == digest {
+                return Same
+            }
+            if a.store != store_hex
+                || previous != a.manifest
+                || m.sequence <= a.sequence
+                || m.sequence - a.sequence != 1 {
+                return Refuse(string.from("Backup(Moved)"))
+            }
+            if m.epoch < a.epoch {
+                return Refuse(string.from("Backup(Epoch)"))
+            }
+        },
+        None => {
+            let zero: Inline[u8, 48] = [0u8; 48]
+            if m.sequence != 1 || previous != inline48_hex(zero) {
+                return Refuse(string.from("Backup(Moved)"))
+            }
+        },
+    }
+    Advance(Anchor(store: take store_hex, sequence: m.sequence, epoch: m.epoch, manifest: take digest))
+}
+
+fn backed_up(out: Stdout, m: store.format.BackupManifest) -> Result[(), Exit] waits {
+    let mut line = string.from("backup ")
+    string.push(mut line, id_hex(m.store_hi, m.store_lo))
+    string.push(mut line, " head \(m.head) pointer ")
+    string.push(mut line, store.format.format_backup_pointer(store.format.backup_pointer(m)))
+    string.push(mut line, "\n")
+    say(out, line)
+}
+
+// Under the lock: records the manifest's anchor step and reports the backup.
+fn settle_anchor(
+    custody: Dir,
+    current: Option[Anchor],
+    m: store.format.BackupManifest,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    match anchor_step(current, m) {
+        Refuse(name) => refused(err, name),
+        Same => backed_up(out, m),
+        Advance(next) => {
+            if let Error(e) = write_custody(custody, "backup/anchors", anchor_name(next.store), anchor_json(next)) {
+                return Error(escaped(err, io_text(e)))
+            }
+            backed_up(out, m)
+        },
+    }
+}
+
+fn record_bytes(text: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    let _ = std.hex.decode(mut out, string.as_bytes(text))
+    take out
+}
+
+fn scope_bytes(text: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, string.as_bytes(text))
+    take out
+}
+
+fn manifest_of(source: Dir, r: CustodyRecord) -> Result[store.format.BackupManifest, store.DeployError] waits {
+    store.read_backup_manifest(source, record_bytes(r.signer), scope_bytes(r.deployment), scope_bytes(r.tenant))
+}
+
+/// `store_tool repeat-backup DISPLAY`, target at fd 8 and CUSTODY at fd 9: a target that
+/// already holds a sealed backup reports it again and records its anchor if it is the next.
+fn repeat_backup(
+    target: Dir,
+    custody: Dir,
+    c: Clock,
+    out: Stdout,
+    err: Stderr,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    let display = operand(argv, 1)?
+    let record = match read_record(custody) {
+        Ok(take found) => take found,
+        Error(fault) => {
+            let mut line = custody_fault_text(display, fault)
+            string.push(mut line, "\n")
+            return Error(say_err(err, line, 1u8))
+        },
+    }
+    let Ok(m) = manifest_of(target, record) else {
+        return refused(err, "Exists")
+    }
+    let held = lock_custody(custody, c) ?=> |e| escaped(err, io_text(e))
+    let current = read_anchor(custody, id_hex(m.store_hi, m.store_lo)) ?=> |cause| escaped(err, cause)
+    let settled = settle_anchor(custody, current, m, out, err)
+    let _ = take held
+    settled
+}
+
+type Sealing {
+    held: std.file.Lock,
+    record: CustodyRecord,
+    current: Option[Anchor]
+}
+
+// What sealing reads under the custody lock before it needs the key: the record (exit 1
+// naming DISPLAY when absent or invalid) and the store's anchor.
+fn sealing_custody(
+    custody: Dir,
+    display: String,
+    store_id: String,
+    c: Clock,
+    err: Stderr,
+) -> Result[Sealing, Exit] waits {
+    let held = lock_custody(custody, c) ?=> |e| escaped(err, io_text(e))
+    let record = match read_record(custody) {
+        Ok(take found) => take found,
+        Error(fault) => {
+            let mut line = custody_fault_text(display, fault)
+            string.push(mut line, "\n")
+            return Error(say_err(err, line, 1u8))
+        },
+    }
+    let current = read_anchor(custody, store_id) ?=> |cause| escaped(err, cause)
+    Ok(Sealing(held: take held, record: take record, current))
+}
+
+/// `store_tool custody-check STORE DISPLAY`, CUSTODY at fd 8: makes sealing's checks
+/// without the key, for a launcher that cannot hand the key over to report what sealing
+/// would have refused first. Exit 0 when sealing would have gone on to use the key.
+fn custody_check(custody: Dir, c: Clock, err: Stderr, argv: Args) -> Result[(), Exit] waits {
+    let store_id = operand(argv, 1)?
+    let display = operand(argv, 2)?
+    let _ = sealing_custody(custody, display, store_id, c, err)?
+    Ok(())
+}
+
+/// Seals capture into target under the custody lock and records the anchor step.
+pub fn seal_into(
+    capture: Dir,
+    target: Dir,
+    custody: Dir,
+    display: String,
+    store_id: String,
+    c: Clock,
+    r: Random,
+    out: Stdout,
+    err: Stderr,
+    key: Secret[Bytes],
+) -> Result[(), Exit] waits {
+    let Sealing(held: take held, record: take record, current) = sealing_custody(
+        custody,
+        display,
+        store_id,
+        c,
+        err,
+    )?
+    let mut sealed_anchor: Option[store.format.BackupAnchor] = None
+    if let Some(a) = current {
+        let id = store_id_arg(a.store)?
+        sealed_anchor = Some(store.format.BackupAnchor(
+            store_hi: id.hi,
+            store_lo: id.lo,
+            sequence: a.sequence,
+            epoch: a.epoch,
+            manifest: hex_inline48(a.manifest)?,
+        ))
+    }
+    let mut recipients: List[Bytes] = list.with_capacity(list.len(record.recipients))
+    for one in record.recipients {
+        list.push(mut recipients, record_bytes(one))
+    }
+    let grant = store.backup_seal(
+        scope_bytes(record.deployment),
+        scope_bytes(record.tenant),
+        record_bytes(record.signer),
+        take recipients,
+        record.epoch,
+        secret.share(key),
+        tool_backup_sign,
+    )
+    let settled = match store.seal_backup(capture, target, grant, sealed_anchor, r) {
+        Ok(signed) => settle_anchor(custody, current, signed.manifest, out, err),
+        Error(e) => refused(err, deploy_refusal(e)),
+    }
+    let _ = take held
+    settled
+}
+
+// `SEQUENCE:DIGEST`: a positive decimal sequence and 96 lowercase hex digits.
+fn valid_pointer(text: String) -> bool {
+    let Some(colon) = string.find(text, 0, ":") else {
+        return false
+    }
+    let seq = string.slice(text, 0, colon)
+    let digest = string.slice(text, colon + 1, string.byte_len(text))
+    if string.byte_len(seq) == 0 {
+        return false
+    }
+    for b in string.as_bytes(seq) {
+        if b < b'0' || b > b'9' {
+            return false
+        }
+    }
+    match int.parse_uint(seq, 10u32) {
+        Ok(n) => n > 0 && is_hex_len(digest, 96),
+        Error(_) => false,
+    }
+}
+
+/// `store_tool resolve-open DISPLAY [POINTER]`, sealed backup at fd 8 and CUSTODY at fd 9:
+/// checks the backup against the custody record and the pointer (explicit, or else the
+/// store's anchor), then prints the epoch whose opener the launcher must hand over, and
+/// the four lines the opening helper reads on stdin.
+fn resolve_open(
+    source: Dir,
+    custody: Dir,
+    out: Stdout,
+    err: Stderr,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    let display = operand(argv, 1)?
+    let explicit = args.get(argv, 2u64)
+    if let Some(ptr) = explicit {
+        if !valid_pointer(ptr) {
+            return Error(say_err(err, "expected --pointer SEQUENCE:DIGEST", 2u8))
+        }
+    }
+    let record = match read_record(custody) {
+        Ok(take found) => take found,
+        Error(fault) => return Error(say_err(err, custody_fault_text(display, fault), 1u8)),
+    }
+    let m = match manifest_of(source, record) {
+        Ok(found) => found,
+        Error(e) => return refused(err, deploy_refusal(e)),
+    }
+    let pointer = store.format.format_backup_pointer(store.format.backup_pointer(m))
+    match explicit {
+        Some(ptr) => {
+            if ptr != pointer {
+                return refused(err, backup_refusal(Stale))
+            }
+        },
+        None => {
+            let anchor = match read_anchor(custody, id_hex(m.store_hi, m.store_lo)) {
+                Ok(Some(found)) => found,
+                Ok(None) => return refused(err, backup_refusal(Stale)),
+                Error(cause) => return Error(say_err(err, custody_fault_text(display, Fault(cause)), 1u8)),
+            }
+            let mut anchored = string.new()
+            string.push(mut anchored, "\(anchor.sequence):")
+            string.push(mut anchored, anchor.manifest)
+            if anchored != pointer {
+                return refused(err, backup_refusal(Stale))
+            }
+        },
+    }
+    let mut lines = string.new()
+    string.push(mut lines, "\(m.epoch)\n")
+    let deployment_raw = scope_bytes(record.deployment)
+    let tenant_raw = scope_bytes(record.tenant)
+    string.push(mut lines, "\(deployment_raw:x)\n")
+    string.push(mut lines, "\(tenant_raw:x)\n")
+    string.push(mut lines, record.signer)
+    string.push(mut lines, "\n")
+    string.push(mut lines, pointer)
+    string.push(mut lines, "\n")
+    say(out, lines)
+}
+
+/// The open ledger, CUSTODY/backup/ledger, created when absent.
+pub fn custody_ledger(custody: Dir, err: Stderr) -> Result[Dir, Exit] waits {
+    match std.dir.create_dir_all(custody, "backup/ledger") {
+        Ok(take ledger) => Ok(take ledger),
+        Error(e) => {
+            let mut line = string.from("hirsel store: refused: Io: ")
+            string.push(mut line, io_text(e))
+            Error(say_err(err, line, 1u8))
+        },
+    }
+}
+
+// A refusal for the launcher to render: `refuse FIELD MESSAGE` for bad input, with
+// FIELD `-` for a conflict with the custody on disk.
+fn custody_refuse(out: Stdout, field: String, message: String) -> Result[(), Exit] waits {
+    let mut line = string.from("refuse ")
+    string.push(mut line, field)
+    string.push(mut line, " ")
+    string.push(mut line, message)
+    string.push(mut line, "\n")
+    say(out, line)?
+    Error(Exit(status: 1u8))
+}
+
+// Why a lowercased recipient is refused, if it is.
+fn recipient_problem(lower: String) -> Option[String] {
+    let digits = string.as_bytes(lower)
+    let mut hex = list.len(digits) % 2 == 0
+    for b in digits {
+        hex = hex && is_hex(b, false)
+    }
+    if !hex {
+        return Some(string.from("recipient must be hexadecimal"))
+    }
+    if list.len(digits) != RECIPIENT_BYTES * 2 {
+        return Some(string.from("recipient must be 1568 bytes (3136 hex characters)"))
+    }
+    None
+}
+
+// Lowercased and trimmed extra recipients, or why they are refused.
+fn extra_recipients(argv: Args, from: u64) -> Result[List[String], String] {
+    let mut out: List[String] = list.new()
+    let mut i = from
+    while let Some(raw) = args.get(argv, i) {
+        let mut lower = string.from(std.string.trim(raw))
+        string.make_ascii_lower(mut lower)
+        if let Some(why) = recipient_problem(lower) {
+            return Error(why)
+        }
+        list.push(mut out, take lower)
+        i += 1
+    }
+    if 1 + list.len(out) > MAX_RECIPIENTS {
+        return Error(string.from("at most 64 recipients are permitted"))
+    }
+    Ok(take out)
+}
+
+// Asks the launcher for the keys the record needs (`keys checkpoint EPOCH` for a new
+// signer and opener, `keys opener EPOCH` for an opener) and reads its public halves.
+fn request_keys(input: Stdin, out: Stdout, kind: String, epoch: u64) -> Result[List[String], Exit] waits {
+    let mut line = string.from("keys ")
+    string.push(mut line, kind)
+    string.push(mut line, " \(epoch)\n")
+    say(out, line)?
+    let lines = read_stdin_lines(input)?
+    Ok(take lines)
+}
+
+fn with_recipients(primary: String, extras: List[String]) -> List[String] {
+    let mut all: List[String] = list.with_capacity(1 + list.len(extras))
+    list.push(mut all, clone(primary))
+    for one in extras {
+        if !list.contains(all, one) {
+            list.push(mut all, clone(one))
+        }
+    }
+    take all
+}
+
+fn publish_record(custody: Dir, record: CustodyRecord, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let text = record_json(record)
+    if let Error(e) = write_custody(custody, "backup", "custody.json", text) {
+        return Error(escaped(err, io_text(e)))
+    }
+    let mut line = string.from("written ")
+    string.push(mut line, text)
+    say(out, line)
+}
+
+/// `store_tool custody-init DEPLOYMENT TENANT [RECIPIENT]...`, CUSTODY at fd 8.
+fn custody_init(
+    custody: Dir,
+    c: Clock,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    let deployment = operand(argv, 1)?
+    let tenant = operand(argv, 2)?
+    if !scope_ok(deployment) {
+        return custody_refuse(out, "deployment", "--deployment must be 1..=255 bytes")
+    }
+    if !scope_ok(tenant) {
+        return custody_refuse(out, "tenant", "--tenant must be 1..=255 bytes")
+    }
+    let extras = match extra_recipients(argv, 3u64) {
+        Ok(take found) => take found,
+        Error(why) => return custody_refuse(out, "recipient", why),
+    }
+    let held = lock_custody(custody, c) ?=> |e| escaped(err, io_text(e))
+    if let Ok(_) = std.dir.stat(custody, "backup/custody.json") {
+        return custody_refuse(out, "-", "refused: Exists")
+    }
+    for dir in ["backup/anchors", "backup/ledger"] {
+        let _ = std.dir.create_dir_all(custody, dir) ?=> |e| escaped(err, io_text(e))
+    }
+    let keys = request_keys(input, out, "checkpoint", 1)?
+    if list.len(keys) != 2 {
+        return Error(Exit(status: 2u8))
+    }
+    let record = CustodyRecord(
+        deployment: clone(deployment),
+        tenant: clone(tenant),
+        signer: clone(keys[0u64]),
+        epoch: 1,
+        recipients: with_recipients(keys[1u64], extras),
+    )
+    let published = publish_record(custody, record, out, err)
+    let _ = take held
+    published
+}
+
+/// `store_tool custody-recipient (EPOCH | -) [RECIPIENT]...`, CUSTODY at fd 8: a new
+/// opener epoch, newer than the record's, becomes the primary recipient.
+fn custody_recipient(
+    custody: Dir,
+    c: Clock,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    let requested = operand(argv, 1)?
+    let extras = match extra_recipients(argv, 2u64) {
+        Ok(take found) => take found,
+        Error(why) => return custody_refuse(out, "recipient", why),
+    }
+    let held = lock_custody(custody, c) ?=> |e| escaped(err, io_text(e))
+    let record = match read_record(custody) {
+        Ok(take found) => take found,
+        Error(Absent) => return Error(escaped(err, io_text(NotFound))),
+        Error(Fault(cause)) => return Error(escaped(err, cause)),
+    }
+    let next = if requested == "-" {
+        if record.epoch == 18446744073709551615u64 {
+            return Error(escaped(err, "backup custody epoch overflow"))
+        }
+        record.epoch + 1
+    } else {
+        let epoch = int.parse_uint(requested, 10u32) ?=> |_| usage()
+        if epoch <= record.epoch {
+            return custody_refuse(out, "-", "refused: Backup(Epoch)")
+        }
+        epoch
+    }
+    let keys = request_keys(input, out, "opener", next)?
+    if list.len(keys) != 1 {
+        return Error(Exit(status: 2u8))
+    }
+    let CustodyRecord(deployment: take deployment, tenant: take tenant, signer: take signer, ..) = take record
+    let published = publish_record(
+        custody,
+        CustodyRecord(
+            deployment: take deployment,
+            tenant: take tenant,
+            signer: take signer,
+            epoch: next,
+            recipients: with_recipients(keys[0u64], extras),
+        ),
+        out,
+        err,
+    )
+    let _ = take held
+    published
+}

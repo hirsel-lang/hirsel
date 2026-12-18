@@ -38,8 +38,7 @@ fn fork_dispatch_unsupported_before_any_offer() {
     let vault = crate::sealed_store::Vault::at(&state);
     vault.init([7u8; 32]).unwrap();
     if case != "missing" {
-        crate::operator_cli::store_custody::custody_init(&state, "deploy-a", "acme", &[], false)
-            .unwrap();
+        crate::launcher::seat::test_custody(&state, "deploy-a", "acme").unwrap();
     }
     let mut launcher = Launcher::new(&state, Leader, || Ok(images(&root, &[SLEEP]))).unwrap();
     launcher.supervisor.bucket = Some(super::seat::Credentials::Sealed("fleet_bucket".into()));

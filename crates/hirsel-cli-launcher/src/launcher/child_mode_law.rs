@@ -603,10 +603,7 @@ def check_unnamed_stream(fd):
     let streamed_state = super::private_dir(streamed_work.join("state")).unwrap();
     let init_checkpoint = |state: &Path| {
         use sha2::{Digest, Sha256};
-        let published =
-            crate::operator_cli::store_custody::custody_init(state, "deploy-a", "acme", &[], false)
-                .unwrap();
-        assert_eq!(published, 0);
+        crate::launcher::seat::test_custody(state, "deploy-a", "acme").unwrap();
         let vault = crate::sealed_store::Vault::at(state);
         let key = vault
             .resolve(crate::sealed_store::STORE_BACKUP_CHECKPOINT)

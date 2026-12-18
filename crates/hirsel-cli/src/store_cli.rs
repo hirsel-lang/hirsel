@@ -3,7 +3,7 @@ use crate::host::wsl_storage;
 use crate::launcher::session::Group;
 use crate::operator::{self, Answer, Ask, Class};
 use hirsel_cli_args::{Request, StoreOption as Opt};
-use hirsel_cli_launcher::operator_cli::store_custody;
+use hirsel_cli_launcher::operator_cli::store_process;
 use hirsel_core_ids::hex;
 use rustix::fs::Dir;
 use std::{
@@ -138,13 +138,9 @@ pub(in crate::request) fn online_snapshot(
 fn capture_and_seal_offline(source: File, target: File, custody: &Path) -> Result<i32, Error> {
     let scratch = tempfile::tempdir()?;
     let capture_dir = open_dir(scratch.path())?;
-    let output = hirsel_cli_launcher::operator_cli::store_process::command(
-        "store_tool",
-        &source,
-        &capture_dir,
-    )?
-    .arg("backup")
-    .output()?;
+    let output = store_process::command("store_tool", &source, &capture_dir)?
+        .arg("backup")
+        .output()?;
     drop(source);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -164,7 +160,7 @@ fn capture_and_seal_offline(source: File, target: File, custody: &Path) -> Resul
     else {
         return Err(format!("unexpected store_tool backup output: {stdout:?}").into());
     };
-    let status = store_custody::seal_capture(&capture_dir, &target, store_id, custody)?;
+    let status = store_process::seal(&capture_dir, &target, store_id, custody)?;
     drop((capture_dir, target, scratch));
     Ok(status)
 }
@@ -172,7 +168,7 @@ fn capture_and_seal_offline(source: File, target: File, custody: &Path) -> Resul
 fn online_backup(state: &Path, group_name: &str, to: &Path, custody: &Path) -> Result<i32, Error> {
     let target = backup_target(to)?;
     if !dir_is_empty(&target)? {
-        return store_custody::repeat_backup(&target, custody);
+        return store_process::repeat_backup(&target, custody);
     }
     let answer = match ask_host(state, &Ask::Backup(group_name.to_owned()))? {
         Ok(answer) => answer,
@@ -187,7 +183,7 @@ fn online_backup(state: &Path, group_name: &str, to: &Path, custody: &Path) -> R
             let src_path = scratch_dir_for(state, &group, &export_name);
             let capture = open_dir(&src_path)?;
             let store_id = format!("{store_hi:016x}{store_lo:016x}");
-            let status = store_custody::seal_capture(&capture, &target, &store_id, custody)?;
+            let status = store_process::seal(&capture, &target, &store_id, custody)?;
             drop((capture, target));
             let _ = fs::remove_dir_all(&src_path);
             Ok(status)
@@ -226,7 +222,7 @@ fn run_custody_init(invocation: Request<Opt>) -> Result<i32, Error> {
     let (Some(deployment), Some(tenant)) = (deployment, tenant) else {
         return Err(usage.into());
     };
-    store_custody::custody_init(&root, &deployment, &tenant, &recipients, json_out)
+    store_process::custody_init(&root, &deployment, &tenant, &recipients, json_out)
 }
 
 fn run_custody_recipient(invocation: Request<Opt>) -> Result<i32, Error> {
@@ -257,7 +253,7 @@ fn run_custody_recipient(invocation: Request<Opt>) -> Result<i32, Error> {
         (Some(c), None) | (None, Some(c)) => c,
         _ => return Err(usage.into()),
     };
-    store_custody::custody_recipient(&root, epoch, &recipients, json_out)
+    store_process::custody_recipient(&root, epoch, &recipients, json_out)
 }
 
 pub(in crate::request) fn run(invocation: Request<Opt>) -> Result<i32, Error> {
@@ -326,7 +322,7 @@ pub(in crate::request) fn run(invocation: Request<Opt>) -> Result<i32, Error> {
         };
         let target = backup_target(Path::new(to))?;
         if !dir_is_empty(&target)? {
-            return store_custody::repeat_backup(&target, &custody);
+            return store_process::repeat_backup(&target, &custody);
         }
         let source = open_dir(from)?;
         return capture_and_seal_offline(source, target, &custody);
@@ -354,7 +350,7 @@ pub(in crate::request) fn run(invocation: Request<Opt>) -> Result<i32, Error> {
         let target = open_dir(store)?;
         wsl_storage::reject_opened(Path::new(store), "Store repair target", &target)?;
         let source = open_dir(&image)?;
-        return match store_custody::run_store_open(
+        return match store_process::run_store_open(
             &source,
             &target,
             &custody,
@@ -399,10 +395,9 @@ pub(in crate::request) fn run(invocation: Request<Opt>) -> Result<i32, Error> {
 }
 
 fn store_tool(verb: &str, source: File, target: File) -> Result<i32, Error> {
-    let status =
-        hirsel_cli_launcher::operator_cli::store_process::command("store_tool", &source, &target)?
-            .arg(verb)
-            .status()?;
+    let status = store_process::command("store_tool", &source, &target)?
+        .arg(verb)
+        .status()?;
     drop((source, target));
     Ok(status.code().unwrap_or(1))
 }

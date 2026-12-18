@@ -197,3 +197,223 @@ fn test_la9_adoption_checks_restore_origin(
     let _ = runner.verified_restored_child(reopened, take genuine)?
     store.close(take reopened)
 }
+
+fn custody_manifest(
+    store_lo: u64,
+    sequence: u64,
+    epoch: u64,
+    previous: Inline[u8, 48],
+) -> store.format.BackupManifest {
+    store.format.BackupManifest(
+        signer: list.new(),
+        deployment: list.new(),
+        tenant: list.new(),
+        purpose: 0u8,
+        store_hi: 0u64,
+        store_lo,
+        attempt: [0u8; 16],
+        head: 1u64,
+        activation: 0u64,
+        release: [0u8; 32],
+        opened: 0u64,
+        terminal: 0u64,
+        end: 0u64,
+        suite: 0u8,
+        epoch,
+        sequence,
+        previous,
+        objects: 0u32,
+        rows: [0u8; 48],
+    )
+}
+
+fn custody_digest(m: store.format.BackupManifest) -> Inline[u8, 48] {
+    store.format.backup_pointer(m).manifest
+}
+
+fn custody_anchor(m: store.format.BackupManifest) -> Anchor {
+    Anchor(
+        store: id_hex(m.store_hi, m.store_lo),
+        sequence: m.sequence,
+        epoch: m.epoch,
+        manifest: inline48_hex(custody_digest(m)),
+    )
+}
+
+fn custody_step_name(step: AnchorStep) -> String {
+    match step {
+        Same => "Same",
+        Advance(_) => "Advance",
+        Refuse(name) => clone(name),
+    }
+}
+
+// docs/spec/cli.md `hirsel store backup`: a store's sealed backups form one chain per
+// custody. The first starts at sequence 1 from the zero digest; each next one is the
+// anchored sequence + 1, names the anchored manifest's digest as previous, and is sealed at
+// no older opener epoch. Re-presenting the anchored backup changes nothing.
+@test
+fn custody_anchor_chain() -> Result[(), ()] {
+    let zero: Inline[u8, 48] = [0u8; 48]
+    let first = custody_manifest(7u64, 1u64, 2u64, zero)
+    let Advance(started) = anchor_step(None, first) else {
+        fail("the first backup did not start the chain")
+    }
+    assert(started.sequence == 1u64 && started.epoch == 2u64)
+    assert(started.manifest == inline48_hex(custody_digest(first)))
+    assert(custody_step_name(anchor_step(None, custody_manifest(7u64, 2u64, 2u64, zero))) == "Backup(Moved)")
+    let mut stray = zero
+    stray[0u64] = 1u8
+    assert(custody_step_name(anchor_step(None, custody_manifest(7u64, 1u64, 2u64, stray))) == "Backup(Moved)")
+    assert(custody_step_name(anchor_step(Some(custody_anchor(first)), first)) == "Same")
+    let second = custody_manifest(7u64, 2u64, 3u64, custody_digest(first))
+    let Advance(next) = anchor_step(Some(custody_anchor(first)), second) else {
+        fail("the next backup in the chain did not advance it")
+    }
+    assert(next.sequence == 2u64 && next.epoch == 3u64)
+    assert(next.manifest == inline48_hex(custody_digest(second)))
+    for refused in [
+        custody_manifest(7u64, 3u64, 2u64, custody_digest(first)),
+        custody_manifest(7u64, 2u64, 2u64, zero),
+        custody_manifest(8u64, 2u64, 2u64, custody_digest(first)),
+        custody_manifest(7u64, 1u64, 2u64, custody_digest(first)),
+    ] {
+        assert(custody_step_name(anchor_step(Some(custody_anchor(first)), refused)) == "Backup(Moved)")
+    }
+    let older = custody_manifest(7u64, 2u64, 1u64, custody_digest(first))
+    assert(custody_step_name(anchor_step(Some(custody_anchor(first)), older)) == "Backup(Epoch)")
+    Ok(())
+}
+
+fn custody_record_text(
+    schema: String,
+    deployment: String,
+    signer: String,
+    epoch: String,
+    recipients: String,
+    extra: String,
+) -> String {
+    let mut text = string.from("{\"schema_version\":")
+    string.push(mut text, schema)
+    string.push(mut text, ",\"deployment\":\"")
+    string.push(mut text, deployment)
+    string.push(mut text, "\",\"tenant\":\"t\",\"signer\":\"")
+    string.push(mut text, signer)
+    string.push(mut text, "\",\"epoch\":")
+    string.push(mut text, epoch)
+    string.push(mut text, ",\"recipients\":[")
+    string.push(mut text, recipients)
+    string.push(mut text, "]")
+    string.push(mut text, extra)
+    string.push(mut text, "}")
+    take text
+}
+
+fn hex_run(digit: String, width: u64) -> String {
+    let mut out = string.new()
+    std.string.push_repeat(mut out, digit, width)
+    take out
+}
+
+fn quoted_runs(digit: String, width: u64, count: u64) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. count {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\"")
+        string.push(mut out, hex_run(digit, width))
+        string.push(mut out, "\"")
+    }
+    take out
+}
+
+// The custody record the launcher wrote (schema 1): deployment and tenant of 1..=255
+// bytes, a positive epoch, a 32-byte signer and 1..=64 recipients of 1568 bytes, hex of
+// either case, and no other or repeated field. Anything else is refused as invalid.
+@test
+fn custody_record_rules() -> Result[(), ()] {
+    let signer = hex_run("ab", 32)
+    let one = quoted_runs("cd", 1568, 1)
+    let valid = custody_record_text("1", "d", signer, "1", one, "")
+    let Ok(record) = parse_record(valid) else {
+        fail("a valid custody record was refused")
+    }
+    assert(record.deployment == "d" && record.tenant == "t" && record.epoch == 1u64)
+    assert(list.len(record.recipients) == 1u64)
+    assert(is_ok(parse_record(custody_record_text("1", "d", hex_run("AB", 32), "1", quoted_runs("CD", 1568, 64), ""))))
+    let mut long = string.new()
+    std.string.push_repeat(mut long, "x", 256)
+    let mut longest = string.new()
+    std.string.push_repeat(mut longest, "x", 255)
+    assert(is_ok(parse_record(custody_record_text("1", longest, signer, "1", one, ""))))
+    for invalid in [
+        custody_record_text("2", "d", signer, "1", one, ""),
+        custody_record_text("1", "", signer, "1", one, ""),
+        custody_record_text("1", long, signer, "1", one, ""),
+        custody_record_text("1", "d", signer, "0", one, ""),
+        custody_record_text("1", "d", hex_run("ab", 31), "1", one, ""),
+        custody_record_text("1", "d", "zz", "1", one, ""),
+        custody_record_text("1", "d", signer, "1", "", ""),
+        custody_record_text("1", "d", signer, "1", quoted_runs("cd", 1568, 65), ""),
+        custody_record_text("1", "d", signer, "1", quoted_runs("cd", 1567, 1), ""),
+        custody_record_text("1", "d", signer, "1", one, ",\"note\":\"x\""),
+        custody_record_text("1", "d", signer, "1", one, ",\"epoch\":2"),
+        string.from("{\"schema_version\":1}"),
+    ] {
+        match parse_record(invalid) {
+            Error(Fault(cause)) => assert(cause == "invalid backup custody record"),
+            _ => fail("an invalid custody record was accepted"),
+        }
+    }
+    Ok(())
+}
+
+fn is_ok(r: Result[CustodyRecord, CustodyFault]) -> bool {
+    match r {
+        Ok(_) => true,
+        Error(_) => false,
+    }
+}
+
+// The record's bytes are what the launcher's serde reader reads (launcher/seat.rs): the
+// fields in declaration order, compact, JSON string escapes for quotes, backslashes and
+// controls, other text kept as is, then one newline.
+@test
+fn custody_record_bytes() -> Result[(), ()] {
+    let mut recipients: List[String] = list.new()
+    list.push(mut recipients, string.from("01"))
+    list.push(mut recipients, string.from("02"))
+    let record = CustodyRecord(
+        deployment: string.from("dep/\"x\"\\é"),
+        tenant: string.from("t\n\t"),
+        signer: string.from("aa"),
+        epoch: 3u64,
+        recipients: take recipients,
+    )
+    assert(record_json(record)
+        == "{\"schema_version\":1,\"deployment\":\"dep/\\\"x\\\"\\\\é\",\"tenant\":\"t\\n\\t\",\"signer\":\"aa\",\"epoch\":3,\"recipients\":[\"01\",\"02\"]}\n")
+    Ok(())
+}
+
+// `--pointer SEQUENCE:DIGEST`: a positive decimal sequence and the 96 lowercase hex
+// digits of a manifest digest.
+@test
+fn custody_pointer_syntax() -> Result[(), ()] {
+    let digest = hex_run("0a", 48)
+    let mut good = string.from("12:")
+    string.push(mut good, digest)
+    assert(valid_pointer(good))
+    for bad in ["0:", "-1:", ":", "1", "x1:", "18446744073709551616:"] {
+        let mut text = string.from(bad)
+        string.push(mut text, digest)
+        assert(!valid_pointer(text))
+    }
+    let mut short = string.from("1:")
+    string.push(mut short, hex_run("0a", 47))
+    assert(!valid_pointer(short))
+    let mut upper = string.from("1:")
+    string.push(mut upper, hex_run("0A", 48))
+    assert(!valid_pointer(upper))
+    Ok(())
+}

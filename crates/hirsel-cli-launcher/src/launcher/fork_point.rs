@@ -270,7 +270,7 @@ fn remove_founder_scratch(forks: &File, attempt: &Attempt) -> io::Result<()> {
 
 impl DirectoryForks {
     fn lacks_custody(&self, tenant: &str) -> bool {
-        match crate::operator_cli::store_custody::read_custody_record(&self.state) {
+        match crate::launcher::seat::read_custody_record(&self.state) {
             Ok(custody) => custody.tenant != tenant,
             Err(error) => error.kind() == io::ErrorKind::NotFound,
         }
@@ -326,7 +326,7 @@ impl DirectoryForks {
         links: &[UnixStream],
         job: &FounderTask,
     ) -> io::Result<()> {
-        let custody = crate::operator_cli::store_custody::read_custody_record(&self.state)?;
+        let custody = crate::launcher::seat::read_custody_record(&self.state)?;
         if custody.tenant != job.tenant {
             return Err(malformed("fork founder custody tenant"));
         }
@@ -423,7 +423,7 @@ impl DirectoryForks {
         links: &[UnixStream],
         job: &ForkPointRequest,
     ) -> io::Result<()> {
-        let custody = crate::operator_cli::store_custody::read_custody_record(&self.state)?;
+        let custody = crate::launcher::seat::read_custody_record(&self.state)?;
         if custody.tenant != job.tenant {
             return Err(malformed("fork source custody tenant"));
         }

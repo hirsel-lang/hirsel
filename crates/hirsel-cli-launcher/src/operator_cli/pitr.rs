@@ -1,7 +1,7 @@
 use super::{
     finite::{Envelope, Failure},
     pitr_decision::StorePlan,
-    store_custody, store_process,
+    store_process,
 };
 use crate::{host::wsl_storage, operator::Ask};
 use hirsel_cli_args::{Request, StoreOption as O};
@@ -224,7 +224,7 @@ fn plan_at(
 ) -> Result<Point, Failure> {
     let scratch = tempfile::tempdir().map_err(Failure::io)?;
     let dir = directory(scratch.path()).map_err(Failure::io)?;
-    let bytes = store_custody::run_store_open(source, &dir, custody, pointer, "plan-backup", args)
+    let bytes = store_process::run_store_open(source, &dir, custody, pointer, "plan-backup", args)
         .map_err(|e| e.into_pitr_failure(false))?;
     serde_json::from_slice(&bytes).map_err(Failure::damaged)
 }
@@ -402,7 +402,7 @@ pub fn plan_paths(
         .map_err(Failure::io)?;
     let pointer = pointer.map(str::to_owned);
     if let Some(ptr) = pointer.as_deref()
-        && !store_custody::valid_pointer(ptr)
+        && !valid_pointer(ptr)
     {
         return Err(Failure::input("pointer", "expected SEQUENCE:DIGEST"));
     }
@@ -475,6 +475,20 @@ fn save_plan(plan: StorePlan, explicit: bool, env: &mut Envelope) -> Result<(), 
         env.outcome.kind = "AwaitDecision".into();
     }
     Ok(())
+}
+
+/// `SEQUENCE:DIGEST`: a positive decimal sequence and a 96-digit lowercase hex digest.
+fn valid_pointer(pointer: &str) -> bool {
+    let Some((seq, digest)) = pointer.split_once(':') else {
+        return false;
+    };
+    !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
+        && seq.parse::<u64>().is_ok_and(|n| n > 0)
+        && digest.len() == 96
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub fn restore(req: Request<O>) -> i32 {
@@ -624,7 +638,7 @@ impl RestorePlan {
                     .ok_or_else(|| Failure::damaged("missing destination"))?;
                 super::pitr_decision::once(path, &DirectoryId::read(&to)?)?;
                 args.push(self.attempt.clone());
-                store_custody::run_store_open(
+                store_process::run_store_open(
                     &from,
                     &to,
                     custody,

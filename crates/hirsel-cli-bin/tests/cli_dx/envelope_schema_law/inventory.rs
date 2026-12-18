@@ -1,6 +1,5 @@
-use super::{assert_envelope_law, assert_stream_law, hirsel_bin, run_isolated, stdout};
+use super::{assert_envelope_law, assert_stream_law, run_isolated};
 use hirsel_envelope::SCHEMA_VERSION;
-use std::{fs, process::Command};
 
 #[test]
 fn s6_live_inventory_envelope_schema_law() {
@@ -100,7 +99,7 @@ fn s6_live_inventory_envelope_schema_law() {
 }
 
 #[test]
-fn s6_cache_verdict_and_custody_envelope_schema_law() {
+fn s6_cache_verdict_envelope_schema_law() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let key = "01".repeat(32);
@@ -139,50 +138,4 @@ fn s6_cache_verdict_and_custody_envelope_schema_law() {
     assert_eq!(hit["contract"], "read");
     assert_eq!(hit["result"]["hit"], true);
     assert_eq!(hit["result"]["outcome"], put["result"]["outcome"]);
-
-    let key_file = root.join("recovery-key");
-    fs::write(&key_file, [1; 32]).unwrap();
-    let public = Command::new(hirsel_bin())
-        .current_dir(root)
-        .args(["secret", "recovery-public"])
-        .stdin(fs::File::open(key_file).unwrap())
-        .output()
-        .unwrap();
-    assert!(public.status.success(), "{public:?}");
-    let init = run_isolated(
-        root,
-        &[
-            "secret",
-            "init",
-            "--state",
-            "custody",
-            "--recovery-recipient",
-            stdout(&public).trim(),
-        ],
-    );
-    assert!(init.status.success(), "{init:?}");
-    let custody = |verb, options: &[&str], exit| {
-        let mut args = vec!["store", verb, "--custody", "custody", "--json"];
-        args.extend_from_slice(options);
-        let out = run_isolated(root, &args);
-        assert!(out.stderr.is_empty(), "{out:?}");
-        let reply = assert_envelope_law(&out, exit, &format!("store {verb}"));
-        assert_eq!(reply["contract"], "execute");
-        reply
-    };
-    let ids = ["--deployment", "example", "--tenant", "owner"];
-    let created = custody("custody-init", &ids, 0);
-    assert_eq!(created["result"]["epoch"], 1);
-    assert_eq!(created["outcome"]["effect"], "committed");
-    assert_eq!(
-        custody("custody-init", &ids, 1)["error"]["code"],
-        "conflict"
-    );
-    assert_eq!(
-        custody("custody-recipient", &["--epoch", "1"], 1)["error"]["code"],
-        "conflict"
-    );
-    let rotated = custody("custody-recipient", &[], 0);
-    assert_eq!(rotated["result"]["epoch"], 2);
-    assert_eq!(rotated["result"]["signer"], created["result"]["signer"]);
 }

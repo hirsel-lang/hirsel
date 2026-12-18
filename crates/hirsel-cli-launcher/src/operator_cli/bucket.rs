@@ -1,7 +1,7 @@
 use super::{
     finite::{Envelope, Failure},
     pitr::{self, DirectoryId, Point, RestoreInput},
-    store_custody, store_process,
+    store_process,
 };
 use hirsel_core_ids::hex;
 use hirsel_core_net::secret_rights::{self, BUCKET_READER, BUCKET_WRITER, SecretRight};
@@ -488,7 +488,7 @@ impl Destination {
     ) -> Result<Vec<u8>, Failure> {
         let tmp = tempfile::tempdir().map_err(Failure::io)?;
         let scratch = File::open(tmp.path()).map_err(Failure::io)?;
-        store_custody::run_bucket_open(
+        store_process::run_bucket_open(
             source,
             &scratch,
             custody,
