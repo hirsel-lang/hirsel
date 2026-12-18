@@ -222,10 +222,8 @@ TEST_DATA = {
     "hirsel-sdk-unittest": ["crates/hirsel-sdk/client/protocol/**"],
     "hirsel-core-ir-unittest": ["proofs/core-ir/OwnSoundness/ProgFixture.lean"],
     "hirsel-core-syntax-unittest": [
-        "core/core/**", "core/std/**", "core/front/cases/**", "core/front/fixtures/**",
-        "core/programs/m1/**", "core/programs/m2b/**", "core/corpus/m2b/**",
-        "core/programs/runner/**/*.hirsel", "core/programs/store/**/*.hirsel", "core/programs/claim_rule/*.hirsel",
-        "core/langarena/**/*.hirsel", "core/twins/**/*.hirsel",
+        "core/front/cases/**",
+        "core/programs/runner/**/*.hirsel", "core/programs/store/**/*.hirsel",
     ],
     "hirsel-core-diag-unittest": ["docs/spec/**", "crates/hirsel-core-syntax/src/**", "crates/hirsel-core-resolve/src/**", "crates/hirsel-core-front/src/**"],
     "hirsel-core-resolve-unittest": ["core/core/**", "core/std/**"],

@@ -37,6 +37,8 @@ REFUSED = (("source", b"\xff\n"), ("source", b"// ok\r\n\xff"),
            ("source", "// header\r\nfn bad() { \"  é→😀  \" # }\r\n".encode()),
            ("source", b"fn main( {\n"), ("source", b"fn f() {}\x00\n"),
            ("signatures", b"fn f() {\n"), ("data", b""), ("data", b"\n"), ("data", b"a: [1,2\n"), ("data", b"pkg_v1.Package(\n"),
+           ("data", b"p.P("), ("data", b"// ok\r\n\xff"),
+           ("data", "// header\r\np.P(a: \"  é→😀  \" # )\r\n".encode()),
            ("data", b"p.P(a: " + b"[" * 64 + b"1" + b"]" * 64 + b")\n"))
 FMT_PATHS = ("x", "a.hcfg", "a.hcfg/", "x.hcfg/.", ".hcfg", "dir/.", "a..hcfg")
 TREE = {"a.hcfg": b"p.P(a:1)", "ok.hcfg": b"p.P(\n    a: 1,\n)\n", "bad.hcfg": b"p.P(", "s.hirsel": b"pub fn f(x:u64)->u64",
@@ -58,8 +60,9 @@ FILES = ((("a.hcfg", "ok.hcfg", "sub/b.hcfg"), True), (("./a.hcfg", "a.hcfg", "s
          (("--signatures", "sub/c.hirsel", "./s.hirsel", "s.hirsel"), True), (("--data", "ok.hcfg"), True),
          (("--data", "sub"), True), (("--data", "a.hcfg", "sub/"), True), (("--data", "./sub/d"), True), (("--data", ".//."), True),
          (("--stdin", "--data", "sub"), True), (("--stdin", "a.hcfg"), True), (("--signatures", "s.hirsel", "a.hcfg"), True),
-         (("a.hcfg", "bad.hcfg", "sub/b.hcfg"), None), (("--signatures", "s.hirsel", "sub/bad.hirsel"), True),
-         (("--data", "ok.hcfg", "t.hirsel"), None), (("missing.hcfg",), True), (("a.hcfg", "missing.hcfg"), True),
+         (("a.hcfg", "bad.hcfg", "sub/b.hcfg"), "refuse"), (("sub/b.hcfg", "bad.hcfg", "a.hcfg"), "refuse"),
+         (("bad.hcfg", "a.hcfg", "sub/b.hcfg"), "refuse"), (("--signatures", "s.hirsel", "sub/bad.hirsel"), True),
+         (("--data", "ok.hcfg", "t.hirsel"), "refuse"), (("--data", "t.hirsel", "ok.hcfg"), "refuse"), (("missing.hcfg",), True), (("a.hcfg", "missing.hcfg"), True),
          (("--data", "a.hcfg/"), True), (("t.hirsel",), True), (("sub",), True), (("--data",), False),
          (("--data", "../a.hcfg"), False), (("sub/../a.hcfg",), False), (("--signatures", "sig"), True),
          (("--signatures", "sig/", "sig/a.hirsel", "./sig"), True), (("--signatures", "./sig//", "sig/n"), True), (("empty",), True),
@@ -381,20 +384,17 @@ def plan(commands):
             unserved[argv, b"", False] = name
     for argv, data, refused in supplied():
         compared.pop((argv, data, False), None)
-        if refused and "--data" in argv:
-            unserved[argv, data, False] = "fmt"
-        else:
-            compared[argv, data, False] = None
+        compared[argv, data, False] = None
         if refused:
             refusals.add((argv, data, False))
     for words, match in FILES:
         for check in ((), ("--check",)):
             key = (("fmt", *check, *words), b"", True)
-            if match:
-                compared[key] = None
-            else:
+            if match is False:
                 unserved[key] = "fmt"
-            if match is None:
+            else:
+                compared[key] = None
+            if match == "refuse":
                 refusals.add(key)
     if both := compared.keys() & unserved.keys():
         raise SystemExit(f"requests both compared and unserved: {sorted(both)[:5]}")
@@ -458,9 +458,12 @@ def controls(rows):
                    if name is None and len(key[0]) == 2 and key[0][1] == "--zz" and mine[0] != UNSERVED)
     other = next(key for key, name, *_ in rows if name not in (None, "--version"))
     loose = next(key for key, name, mine, _ in rows if name is None and key[1] and mine[1] != key[1])
-    rejected = next(key for key, name, _, actual in rows if name == "fmt" and actual is not None and not key[2])
+    rejected = next(key for key, name, _, actual in rows
+                    if name is None and not key[2] and "--data" in key[0] and actual is not None and actual[0] in (1, 2))
+    data_refused = next(key for key, name, _, actual in rows
+                        if name is None and key[2] and "bad.hcfg" in key[0] and actual is not None)
     wrote = next(key for key, name, _, actual in rows if name is None and key[2] and actual[3] != snapshot_of(fixture()))
-    planned = next(key for key, name, _, actual in rows if name == "fmt" and key[2] and actual is not None)
+    planned = next(key for key, name, _, _ in rows if name == "fmt" and key[2])
     stray = snapshot_of({**fixture(), "a.hcfg": b"p.P(\n    a: 1,\n)\n"})
     blank = (UNSERVED, b"", marker("fmt"), None)
 
@@ -483,12 +486,15 @@ def controls(rows):
              (plain(("lock", "inspect")), unserved("lock inspect")),
              (plain(("lock", "inspect", SUPPLIED)), unserved("lock inspect")),
              (loose, (0, loose[1], b"", None)),
-             (rejected, rows[index[rejected]][3]),
+             (rejected, unserved("fmt")),
+             (rejected, (0, b"", b"", None)),
+             (data_refused, (*blank[:3], snapshot_of(fixture()))),
+             (data_refused, (*rows[index[data_refused]][3][:3], stray)),
              (plain(("fmt", "--data", "a.hcfg")), (2, b"", b"hirsel: data formatting requires files or --stdin\n", None)),
              (wrote, (*rows[index[wrote]][3][:3], snapshot_of(fixture()))),
              (planned, blank),
              (planned, (*blank[:3], stray)),
-             (planned, rows[index[planned]][3]),
+             (planned, (1, b"", b"wrong\n", snapshot_of(fixture()))),
              (setup, (2, rows[index[setup]][3][1].replace(b'"contract":"read"', b'"contract":"submit"'), b"", None))]
     for key, mine in swaps:
         row = rows[index[key]]
@@ -510,7 +516,7 @@ def require_bwrap():
 
 
 def check_fmt_contracts(candidate, oracle, base_env=None):
-    """Preserve the four retired command/format.rs checks across the Direct CLI and live installed hirsel."""
+    """Preserve the retired command/format.rs and data-mode fmt contracts across the Direct CLI and live hirsel."""
     def invoke(program, cwd, argv, data=b""):
         env = dict(base_env) if base_env is not None else {
             "PATH": "/usr/bin:/bin", "HOME": str(cwd), "TMPDIR": str(cwd),
@@ -533,6 +539,25 @@ def check_fmt_contracts(candidate, oracle, base_env=None):
                 1, b"", b"<stdin>:2:1-2: LANG-1: source is not UTF-8\n")
             rc, out, err = invoke(program, cwd, ["fmt", "--stdin"], bad_scalar)
             assert (rc, out) == (1, b"") and b"<stdin>:2:22-23: LANG-1: " in err, (program, rc, out, err)
+            for check_flag in ([], ["--check"]):
+                assert invoke(program, cwd, ["fmt", "--data", "--stdin", *check_flag], b"p.P(") == (
+                    1, b"", b"<stdin>:1:5: LANG-5: expected `)` to close `(`\n")
+                deep = b"p.P(a: " + b"[" * 64 + b"1" + b"]" * 64 + b")\n"
+                assert invoke(program, cwd, ["fmt", "--data", "--stdin", *check_flag], deep) == (
+                    2, b"", b"<stdin>:1:72-73: resource: parser nesting limit of 128 active productions reached at bytes 71..72\n")
+
+        a_raw, bad_raw, b_raw = b"p.P(a:1)", b"p.P(", b"p.P(b:2)"
+        (cwd / "a.hcfg").write_bytes(a_raw)
+        (cwd / "bad.hcfg").write_bytes(bad_raw)
+        (cwd / "b.hcfg").write_bytes(b_raw)
+        for program in (candidate, oracle):
+            for perm in (["a.hcfg", "bad.hcfg", "b.hcfg"], ["b.hcfg", "bad.hcfg", "a.hcfg"]):
+                for check_flag in ([], ["--check"]):
+                    assert invoke(program, cwd, ["fmt", *check_flag, *perm]) == (
+                        1, b"a.hcfg\nb.hcfg\n", b"bad.hcfg:1:5: LANG-5: expected `)` to close `(`\n")
+                    assert (cwd / "a.hcfg").read_bytes() == a_raw
+                    assert (cwd / "bad.hcfg").read_bytes() == bad_raw
+                    assert (cwd / "b.hcfg").read_bytes() == b_raw
 
     # 2. Directory preparation, no partial writes, and matching check --inputs sites on the live caller.
     with tempfile.TemporaryDirectory() as tmp:

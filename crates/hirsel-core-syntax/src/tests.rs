@@ -1,7 +1,5 @@
 include!("tests/diagnostics.rs");
 
-mod format_corpus;
-
 mod formatter;
 
 use super::*;

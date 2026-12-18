@@ -534,6 +534,36 @@ def main():
         bad_source = "// header\r\nfn bad() { \"  é→😀  \" # }\r\n".encode()
         bad_stdin = fmt("fmt", "--stdin", data=bad_source)
         assert bad_stdin[:2] == (1, b"") and b"<stdin>:2:22-23: LANG-1: " in bad_stdin[2], bad_stdin
+        for check_flag in ((), ("--check",)):
+            assert fmt("fmt", "--data", "--stdin", *check_flag, data=b"p.P(") == (
+                1, b"", b"<stdin>:1:5: LANG-5: expected `)` to close `(`\n")
+            deep_data = b"p.P(a: " + b"[" * 64 + b"1" + b"]" * 64 + b")\n"
+            assert fmt("fmt", "--data", "--stdin", *check_flag, data=deep_data) == (
+                2, b"", b"<stdin>:1:72-73: resource: parser nesting limit of 128 active productions reached at bytes 71..72\n")
+        assert fmt("fmt", "--data", "--stdin", data="// header\r\np.P(a: \"  é→😀  \" # )\r\n".encode()) == (
+            1, b"", b"<stdin>:2:18-19: LANG-1: invalid source character\n")
+
+        hcfg_a = fmt_root / "a.hcfg"
+        hcfg_bad = fmt_root / "bad.hcfg"
+        hcfg_b = fmt_root / "b.hcfg"
+        hcfg_a_raw, hcfg_bad_raw, hcfg_b_raw = b"p.P(a:1)", b"p.P(", b"p.P(b:2)"
+        hcfg_a.write_bytes(hcfg_a_raw)
+        hcfg_bad.write_bytes(hcfg_bad_raw)
+        hcfg_b.write_bytes(hcfg_b_raw)
+        for perm in (("a.hcfg", "bad.hcfg", "b.hcfg"), ("b.hcfg", "bad.hcfg", "a.hcfg")):
+            for check_flag in ((), ("--check",)):
+                assert fmt("fmt", *check_flag, *perm) == (
+                    1, b"a.hcfg\nb.hcfg\n", b"bad.hcfg:1:5: LANG-5: expected `)` to close `(`\n")
+                assert hcfg_a.read_bytes() == hcfg_a_raw
+                assert hcfg_bad.read_bytes() == hcfg_bad_raw
+                assert hcfg_b.read_bytes() == hcfg_b_raw
+        hcfg_bad.unlink()
+        assert fmt("fmt", "--check", "a.hcfg", "b.hcfg") == (1, b"a.hcfg\nb.hcfg\n", b"")
+        assert fmt("fmt", "a.hcfg", "b.hcfg") == (0, b"a.hcfg\nb.hcfg\n", b"")
+        assert hcfg_a.read_bytes() == b"p.P(\n    a: 1,\n)\n"
+        assert hcfg_b.read_bytes() == b"p.P(\n    b: 2,\n)\n"
+        hcfg_a.unlink()
+        hcfg_b.unlink()
 
         good = fmt_root / "a.hirsel"
         good_raw = b"fn a(){1}"

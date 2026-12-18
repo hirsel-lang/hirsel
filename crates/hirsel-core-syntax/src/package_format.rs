@@ -23,13 +23,6 @@ pub struct FormatReport {
     pub refused: Vec<FormatRefusal>,
 }
 
-pub fn format_paths(
-    paths: &[(PathBuf, ParseMode)],
-    action: FormatAction,
-) -> io::Result<FormatReport> {
-    format_sources(source_inputs(paths)?, action)
-}
-
 /// Skips `.git` directories and directory symlinks; errors if a path is given two different modes.
 pub fn source_inputs(paths: &[(PathBuf, ParseMode)]) -> io::Result<Vec<(PathBuf, ParseMode)>> {
     fn discover(
@@ -108,124 +101,22 @@ pub fn format_sources(
     Ok(report)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    struct Directory(tempfile::TempDir);
-    impl Directory {
-        fn new() -> Self {
-            let root = tempfile::tempdir().unwrap();
-            fs::create_dir(root.path().join("nested")).unwrap();
-            Self(root)
-        }
-        fn format(&self, mode: ParseMode, action: FormatAction) -> io::Result<FormatReport> {
-            format_paths(&[(self.0.path().to_owned(), mode)], action)
-        }
-        fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
-            let path = self.0.path().join(name);
-            fs::write(&path, bytes).unwrap();
-            path
-        }
-    }
-    #[test]
-    fn package_check_lists_differences_and_write_is_canonical() {
-        let dir = Directory::new();
-        let a = dir.write("a.hirsel", b"fn a(){1}");
-        let b = dir.write("nested/b.hirsel", b"fn b(){}\n");
-        dir.write("ignored.txt", b"not source");
-        let report = dir.format(ParseMode::Source, FormatAction::Check).unwrap();
-        assert_eq!(report.files, [a.clone(), b.clone()]);
-        assert_eq!(report.differing, [a.clone(), b.clone()]);
-        assert!(report.refused.is_empty());
-        assert_eq!(fs::read(&a).unwrap(), b"fn a(){1}");
-        let written = dir.format(ParseMode::Source, FormatAction::Write).unwrap();
-        assert_eq!(written.differing, report.differing);
-        assert_eq!(fs::read_to_string(a).unwrap(), "fn a() {\n    1\n}\n");
-        let clean = dir.format(ParseMode::Source, FormatAction::Check).unwrap();
-        assert!(clean.differing.is_empty());
-        assert!(clean.refused.is_empty());
-    }
-    #[test]
-    fn refused_source_and_invalid_utf8_leave_every_input_unchanged() {
-        for bad in [b"fn broken(".as_slice(), b"\xff".as_slice()] {
-            let dir = Directory::new();
-            let a = dir.write("a.hirsel", b"fn a(){1}");
-            let b = dir.write("nested/b.hirsel", bad);
-            let report = dir.format(ParseMode::Source, FormatAction::Write).unwrap();
-            assert_eq!(report.differing, [a.clone()]);
-            assert_eq!(report.refused.len(), 1);
-            assert_eq!(report.refused[0].path, b);
-            assert!(!report.refused[0].diagnostics.is_empty());
-            assert_eq!(fs::read(a).unwrap(), b"fn a(){1}");
-            assert_eq!(fs::read(b).unwrap(), bad);
-        }
-    }
 
-    #[test]
-    fn package_format_skips_git_metadata_at_every_level() {
-        let dir = Directory::new();
-        fs::create_dir(dir.0.path().join(".git")).unwrap();
-        fs::create_dir(dir.0.path().join("nested/.git")).unwrap();
-        let broken = b"fn broken(";
-        let git = dir.write(".git/toolchain.hirsel", broken);
-        let nested_git = dir.write("nested/.git/toolchain.hirsel", broken);
-        let source = dir.write("nested/checked.hirsel", b"fn f(){1}");
-
-        let report = dir.format(ParseMode::Source, FormatAction::Write).unwrap();
-        assert!(report.refused.is_empty());
-        assert_eq!(report.files, [source.clone()]);
-        assert_eq!(fs::read_to_string(source).unwrap(), "fn f() {\n    1\n}\n");
-        assert_eq!(fs::read(git).unwrap(), broken);
-        assert_eq!(fs::read(nested_git).unwrap(), broken);
-    }
-    #[test]
-    fn core_signature_mode_and_io_errors_are_explicit() {
-        let dir = Directory::new();
-        let a = dir.write("a.hirsel", b"pub fn f(x:u64)->u64");
-        assert_eq!(
-            dir.format(ParseMode::Source, FormatAction::Write)
-                .unwrap()
-                .refused
-                .len(),
-            1
-        );
-        assert!(
-            dir.format(ParseMode::Signatures, FormatAction::Write)
-                .unwrap()
-                .refused
-                .is_empty()
-        );
-        assert_eq!(fs::read_to_string(&a).unwrap(), "pub fn f(x: u64) -> u64\n");
-        assert!(
-            format_paths(
-                &[(a.clone(), ParseMode::Source), (a, ParseMode::Signatures)],
-                FormatAction::Write
-            )
-            .is_err()
-        );
-        let a = dir.write("a.hirsel", b"fn a(){1}");
-        assert!(
-            format_paths(
-                &[
-                    (a.clone(), ParseMode::Source),
-                    (dir.0.path().join("z.hirsel"), ParseMode::Source)
-                ],
-                FormatAction::Write
-            )
-            .is_err()
-        );
-        assert_eq!(fs::read(a).unwrap(), b"fn a(){1}");
-    }
-    #[cfg(unix)]
     #[test]
     fn directory_symlinks_are_not_traversed_and_file_symlinks_are_sources() {
         use std::os::unix::fs::symlink;
-        let dir = Directory::new();
-        let file = dir.write("a.hirsel", b"fn a(){1}");
-        symlink(dir.0.path(), dir.0.path().join("nested/cycle")).unwrap();
-        let link = dir.0.path().join("b.hirsel");
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("nested")).unwrap();
+        let file = root.path().join("a.hirsel");
+        fs::write(&file, b"fn a(){1}").unwrap();
+        symlink(root.path(), root.path().join("nested/cycle")).unwrap();
+        let link = root.path().join("b.hirsel");
         symlink(&file, &link).unwrap();
-        let report = dir.format(ParseMode::Source, FormatAction::Check).unwrap();
+        let inputs = source_inputs(&[(root.path().to_owned(), ParseMode::Source)]).unwrap();
+        let report = format_sources(inputs, FormatAction::Check).unwrap();
         assert_eq!(report.files, [file, link]);
     }
 }

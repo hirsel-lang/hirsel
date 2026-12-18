@@ -28,7 +28,7 @@ pub use literals::{
 pub use module_docs::{DocExample, ModuleDoc};
 #[cfg(feature = "formatter")]
 pub use package_format::{
-    FormatAction, FormatRefusal, FormatReport, format_paths, format_sources, source_inputs,
+    FormatAction, FormatRefusal, FormatReport, format_sources, source_inputs,
 };
 pub use parser::{
     DataParseError, DataSyntax, PARSER_NESTING_LIMIT, ParseMode, ParseOutput, ResourceRefusal,
