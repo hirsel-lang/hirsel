@@ -1,0 +1,329 @@
+// H1 journal-cancel laws over std.sim.fs: cancels the journal owner at every
+// filesystem DirOp wait (155+ IO waits) and explicitly at the close-time
+// log-unit task.join wait, then verifies post-power-cut prefix recovery.
+
+type S3CancelGate: send {
+    events: core.Client[bool],
+    resume: Receiver[()],
+    target: Option[u64],
+    count: u64,
+    floor: u64,
+    fired: bool
+}
+
+fn s3_cancel_receive(
+    mut s: core.Served[DirOp],
+    mut files: Map[u64, HostFile],
+    next_id: u64,
+    mut gate: S3CancelGate,
+) -> Option[Call[DirOp]] waits {
+    let _ = next_id
+    loop forever {
+        let Some(take call) = provide.next(mut s) else {
+            return None
+        }
+        let op = provide.dir_op(call)
+        if let Released(..) = op {
+            return Some(take call)
+        }
+        if let Open(dir: 0u64, path: plen, ..) = op {
+            let mut raw: Bytes = list.with_capacity(plen)
+            provide.payload(call, 1, mut raw)
+            let path = result.unwrap(string.from_utf8(take raw))
+            if let Some(msg) = string.strip_prefix(path, S3_MARKER_PREFIX) {
+                if let Some(rest) = string.strip_prefix(msg, "ACK ") {
+                    let version: u64 = result.unwrap(int.parse(rest))
+                    assert(version >= gate.floor)
+                    gate.floor = version
+                }
+                fd_proxy_reply(mut s, take call, Failed(NotFound))
+                continue
+            }
+        }
+        let n = gate.count
+        gate.count += 1u64
+        if gate.target == Some(n) {
+            gate.fired = true
+            let _ = conn.send(gate.events, true)
+            let _ = channel.receive(gate.resume)
+            s3_fail_op(mut s, take call, 0u64)
+            continue
+        }
+        return Some(take call)
+    }
+}
+
+fn s3_cancel_proxy(take input: (FdCountProxy, S3CancelGate)) -> (u64, u64, bool) waits {
+    let (take proxy, take state) = take input
+    let mut gate = take state
+    serve_fd_proxy_observed(
+        take proxy,
+        false,
+        mut gate,
+        s3_cancel_receive,
+        scoped fn(mut ignored: S3CancelGate) waits {},
+    )
+    (gate.count, gate.floor, gate.fired)
+}
+
+type S3CancelOwnerJob: send {
+    input: JournalCancelInput,
+    events: core.Client[bool]
+}
+
+fn s3_cancel_owner_run(take job: S3CancelOwnerJob) -> Result[(), Error] waits {
+    let S3CancelOwnerJob(input: take input, events: take events) = take job
+    let ran = journal_cancel_owner(take input)
+    let _ = conn.send(events, false)
+    take ran
+}
+
+type S3CancelOneJob: send {
+    tasks: Tasks,
+    initial: std.sim.fs.Fs,
+    target: Option[u64]
+}
+
+fn s3_cancel_one(take job: S3CancelOneJob) -> Result[u64, String] waits {
+    let S3CancelOneJob(tasks, initial: take initial, target) = take job
+    let (c, hand) = provide.clock(0, 1)
+    let (backing, disk) = w2_mount(tasks, c, take initial, std.sim.world.plan(42), 8388608u64, None)
+    let (d, port) = provide.dir(bytes SIM_DISK_PORT_BYTES)
+    let proxy_cfg = FdCountProxy(
+        backing,
+        port: take port,
+        counts: latest.new(arc.new((0u64, 0u64))),
+    )
+    let (events, inbox): (core.Client[bool], Inbox[bool]) = result.unwrap(conn.new(2, bytes 0))
+    let (resume, waiting): (Sender[()], Receiver[()]) = channel.new(1)
+    let gate = S3CancelGate(
+        events: conn.client(events),
+        resume: take waiting,
+        target,
+        count: 0u64,
+        floor: 0u64,
+        fired: false,
+    )
+    let serving = task.spawn(tasks, bytes 2097152, (take proxy_cfg, take gate), s3_cancel_proxy)
+    let (out, sport) = provide.stdout(bytes 256, None)
+    let markers = task.spawn(tasks, bytes 16384, (d, take sport), s3_markers)
+    let r = provide.random(W2_SEED)
+    let owner_job = S3CancelOwnerJob(
+        input: JournalCancelInput(d, c, r, tasks, out),
+        events: conn.client(events),
+    )
+    let mut owner = task.spawn(tasks, bytes 33554432, take owner_job, s3_cancel_owner_run)
+    let fired = result.unwrap(conn.receive(inbox))
+    if fired {
+        task.cancel(mut owner)
+        let _ = channel.send(resume, ())
+    }
+    let joined = task.join(take owner)
+    drop(take out)
+    let _ = task.join(take markers)
+    drop(take d)
+    let (count, floor, proxy_fired) = result.unwrap(task.join(take serving))
+    let image = sim_disk_unmount(take backing, take disk)
+    drop(take hand)
+    match target {
+        Some(k) => {
+            if !fired || !proxy_fired {
+                return Error("S3 journal-cancel: IO wait \(k) did not trigger (count=\(count))")
+            }
+            match take joined {
+                Error(Cancelled(_)) => (),
+                Ok(Error(Io(_))) | Ok(Error(Poisoned(_))) => (),
+                Ok(Ok(())) => return Error("S3 journal-cancel: owner finished uncut at wait \(k)"),
+                _ => return Error("S3 journal-cancel: unexpected owner outcome at wait \(k)"),
+            }
+        },
+        None => {
+            if fired || proxy_fired {
+                return Error("S3 journal-cancel: uncut run fired cancellation")
+            }
+            match take joined {
+                Ok(Ok(())) => (),
+                Ok(Error(e)) => return Error(s3_text("journal-cancel", "uncut write", e)),
+                _ => return Error("S3 journal-cancel: uncut owner failed to join"),
+            }
+        },
+    }
+    s3_read_phase(tasks, csim_persist(image, false), "journal-cancel", floor)
+        ?=> |e| match target {
+            Some(k) => "\(e) after IO cancel \(k)",
+            None => "\(e) on uncut run",
+        }
+    Ok(count)
+}
+
+@test
+fn test_s3_journal_cancel(tasks: Tasks) -> Result[(), String] waits {
+    let initial = s3_init(tasks, "journal-cancel")?
+    let uncut = task.spawn(
+        tasks,
+        bytes 67108864,
+        S3CancelOneJob(tasks, initial: clone(initial), target: None),
+        s3_cancel_one,
+    )
+    let total = result.unwrap(task.join(take uncut))?
+    if total < 155u64 {
+        return Error("S3 journal-cancel: expected >= 155 IO waits, got \(total)")
+    }
+    for k in 0u64 .. total {
+        let step = task.spawn(
+            tasks,
+            bytes 67108864,
+            S3CancelOneJob(tasks, initial: clone(initial), target: Some(k)),
+            s3_cancel_one,
+        )
+        let _ = result.unwrap(task.join(take step))?
+    }
+    Ok(())
+}
+
+type S3JoinWatch: send {
+    tasks: Tasks,
+    grant: u64,
+    start: journal.LogUnitStart,
+    at_join: Sender[()],
+    release: Receiver[()]
+}
+
+fn s3_join_watch(take job: S3JoinWatch) -> Result[(), types.Failure] waits {
+    let S3JoinWatch(
+        tasks,
+        grant,
+        start: take start,
+        at_join: take at_join,
+        release: take release,
+    ) = take job
+    let unit = result
+        .unwrap(task.spawn_unit(tasks, bytes grant, take start, journal.log_unit_worker))
+    let ran = task.join(take unit)
+    let _ = channel.try_send(at_join, ())
+    let _ = channel.receive(release)
+    match take ran {
+        Ok(take res) => take res,
+        Error(_) => fail("log unit failed before join hold"),
+    }
+}
+
+type S3JoinOwnerJob: send {
+    tasks: Tasks,
+    d: Dir,
+    c: Clock,
+    r: Random,
+    at_join: Sender[()],
+    release: Receiver[()],
+    floor: Latest[u64]
+}
+
+fn s3_cancel_join_owner(take job: S3JoinOwnerJob) -> Result[(), Error] waits {
+    let S3JoinOwnerJob(
+        tasks,
+        d,
+        c,
+        r,
+        at_join: take at_join,
+        release: take release,
+        floor: take floor,
+    ) = take job
+    let options = journal_crash_options()
+    let session = disk_session(d, c, r, options, list.new(), None, true)?
+    let mut held_release: Option[Receiver[()]] = Some(take release)
+    let mut db = open_started(
+        tasks,
+        d,
+        c,
+        r,
+        options,
+        JOURNAL_IMMEDIATE_CADENCE,
+        take session,
+        list.new(),
+        None,
+        None,
+        scoped fn(
+            t: Tasks,
+            grant: u64,
+            take start: journal.LogUnitStart,
+        ) -> Result[Task[Result[(), types.Failure]], (Capacity, journal.LogUnitStart)] {
+            let watch = S3JoinWatch(
+                tasks: t,
+                grant,
+                start: take start,
+                at_join: channel.sender(at_join),
+                release: option.unwrap(replace(mut held_release, None)),
+            )
+            Ok(task.spawn(t, bytes grant + 65536, take watch, s3_join_watch))
+        },
+    )?
+    let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    for k in 0u64 .. 6u64 {
+        let ticket = journal_put_ticket(mut db, t, k)?
+        durable(mut db, ticket)?
+        latest.publish(floor, arc.new(pages.holder_heads(db.holders)[0u64].head))
+        if k == 2u64 {
+            let cut = checkpoint(mut db)?
+            durable(mut db, cut)?
+            latest.publish(floor, arc.new(pages.holder_heads(db.holders)[0u64].head))
+        }
+    }
+    if option.is_some(observe_teardown_poison(mut db)) {
+        allow_unverified_teardown(mut db)
+    }
+    close(take db)
+}
+
+@test
+fn test_s3_journal_cancel_join(tasks: Tasks) -> Result[(), String] waits {
+    let initial = s3_init(tasks, "journal-cancel")?
+    let (c, hand0) = provide.clock(0, 1)
+    let mut hand = take hand0
+    let mut sleeper = task.spawn(
+        tasks,
+        bytes 0,
+        (c, 1000000000u64),
+        fn(take wait_for: (Clock, u64)) waits {
+            host.sleep_until(wait_for.0, wait_for.1)
+        },
+    )
+    let (d, disk) = w2_mount(tasks, c, take initial, std.sim.world.plan(42), 8388608u64, None)
+    let (at_join_tx, at_join_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (release_tx, release_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let floor = latest.new(arc.new(0u64))
+    let r = provide.random(W2_SEED)
+    let owner_job = S3JoinOwnerJob(
+        tasks,
+        d,
+        c,
+        r,
+        at_join: take at_join_tx,
+        release: take release_rx,
+        floor: latest.handle(floor),
+    )
+    let mut owner = task.spawn(tasks, bytes 33554432, take owner_job, s3_cancel_join_owner)
+    result.unwrap(channel.receive(at_join_rx))
+    let _ = clock.idle(mut hand)
+    task.cancel(mut owner)
+    let _ = channel.try_send(release_tx, ())
+    let joined = task.join(take owner)
+    task.cancel(mut sleeper)
+    let _ = task.join(take sleeper)
+    drop(take hand)
+    let image = sim_disk_unmount(take d, take disk)
+    match take joined {
+        Error(Cancelled(_)) => (),
+        Ok(Ok(())) => return Error("S3 journal-cancel-join: owner completed close without cancel"),
+        Ok(Error(e)) => return Error(s3_text("journal-cancel-join", "close", e)),
+        _ => return Error("S3 journal-cancel-join: unexpected owner join error"),
+    }
+    let acked_floor: u64 = latest.read(floor)
+    if acked_floor != 7u64 {
+        return Error(
+            "S3 journal-cancel-join: expected floor 7 before close join, got \(acked_floor)",
+        )
+    }
+    s3_read_phase(tasks, csim_persist(image, false), "journal-cancel", acked_floor)
+        ?=> |e| "\(e) after join cancel"
+    Ok(())
+}
