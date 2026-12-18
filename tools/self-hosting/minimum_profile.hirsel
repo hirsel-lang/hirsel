@@ -1,0 +1,133 @@
+// Private worker unit. Only tagged_compiler can supply the managed lock,
+// signed release and authenticated inventory row together.
+pub opaque resource type Minimum {
+    tagged: TaggedCompiler,
+    image: HostFile,
+    parent: Dir,
+    name: String,
+    launch: Launch,
+}
+
+fn minimum_image(
+    tagged: TaggedCompiler,
+    platform: generation.Platform,
+    prefix: Bytes,
+) -> Result[HostFile, ExecError] waits {
+    let rel = view tagged.release
+    let selected = installer.Selection(
+        tag: clone(rel.tag.canonical),
+        target: clone(rel.host),
+        sha256: rel.archive,
+        size: rel.size,
+    )
+    if rel.host != "x86_64-unknown-linux-gnu"
+        || installer.executable(take selected, clone(prefix)) != tagged.executable {
+        return Error(Denied)
+    }
+    // A generation may have been replaced between selection and preparation.
+    // Re-open its history under the held lock and require the very same row.
+    if !generation.held(tagged.lease) {
+        return Error(Denied)
+    }
+    let current = inventory_image(platform, prefix, clone(rel)) ?=> |_| Denied
+    if current != tagged.image {
+        return Error(Denied)
+    }
+    let home = (platform.home)(prefix) ?=> |_| Denied
+    let root = host.open_dir(
+        home, "toolchains/\(rel.tag.canonical)/\(rel.host)/\(catalog.hex32(rel.archive))",
+    )
+        ?=> |_| Denied
+    let mut image = (platform.open)(root, "hirsel") ?=> |_| Denied
+    let meta = (platform.file)(mut image) ?=> |_| Denied
+    if !meta.effective_owner || (meta.mode & 0x12u32) != 0 || (meta.mode & 0x49u32) == 0 {
+        return Error(Denied)
+    }
+    let stat = host.stat_file(mut image) ?=> |_| Denied
+    let File = stat.kind else {
+        return Error(Denied)
+    }
+    let mut state = std.sha256.start()
+    let mut buf: Bytes = list.with_capacity(65536)
+    let mut at = 0u64
+    while at < stat.size {
+        list.clear(mut buf)
+        let n = host.read_at(mut image, at, mut buf) ?=> |_| Denied
+        if n == 0 || n > stat.size - at {
+            return Error(Denied)
+        }
+        std.sha256.add(mut state, buf, 0, n)
+        at += n
+    }
+    if at == 0 || std.sha256.finish(state) != tagged.image {
+        return Error(Denied)
+    }
+    Ok(take image)
+}
+
+pub fn prepare_minimum(
+    take tagged: TaggedCompiler,
+    parent: Dir,
+    name: String,
+    platform: generation.Platform,
+    prefix: Bytes,
+) -> Result[Minimum, ExecError] waits {
+    let _ = host.component(clone(string.as_bytes(name))) ?=> |_| Denied
+    let _ = host.open_dir(parent, name) ?=> |_| Denied
+    let image = minimum_image(tagged, platform, prefix)?
+    let launch = minimum.launch(name, tagged.release.record)
+    Ok(
+        Minimum(
+            tagged: take tagged,
+            image: take image,
+            parent,
+            name: clone(name),
+            launch: take launch,
+        )
+            ?=> |_| Other(12),
+    )
+}
+
+fn minimum_matches(p: Minimum) -> bool {
+    let expected = minimum.launch(p.name, p.tagged.release.record)
+    let row = view p.launch
+    let Streams(stdin: Discard, stdout: Discard, stderr: Piped) = row.io else {
+        return false
+    }
+    generation.held(p.tagged.lease)
+        && row.program == expected.program
+        && row.args == expected.args
+        && row.env == expected.env
+        && row.dir == expected.dir
+        && row.path == expected.path
+}
+
+pub fn run_minimum[T](
+    e: Exec,
+    take prepared: Minimum,
+    consume: scoped fn(take Spawned) -> T waits,
+) -> Result[T, ExecError] waits {
+    if !minimum_matches(prepared) {
+        return Error(Denied)
+    }
+    let Minimum(
+        tagged: take tagged,
+        image: take image,
+        parent,
+        launch: take launch,
+        ..,
+    ) = take prepared
+    let result = match spawn_minimum(
+        e,
+        parent,
+        image,
+        tagged.release.record,
+        tagged.image,
+        launch,
+    ) {
+        Ok(take child) => Ok(consume(take child)),
+        Error(why) => Error(why),
+    }
+    finish_tagged(take tagged)
+    take result
+}
