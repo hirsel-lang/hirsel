@@ -3,6 +3,7 @@ import TriggersProofs
 import OMapProofs
 import RegisterProofs
 import SequenceProofs
+import EvolutionProofs
 
 /-!
 The statements of the headline theorems `README.md` presents. Each `example` restates a
@@ -125,6 +126,29 @@ example (source current : Line) (prior : List Rewrite) (r : Rewrite) (rest : Lis
   refused source current prior r rest reached invalid
 
 end Sequence
+
+section Evolution
+open EvolutionProofs
+variable {P K V W : Type} [DecidableEq K]
+
+example (after : K → Option W) (rows : Map K W) (keys : List K) (k : K) :
+    (replay after rows keys).get k = if k ∈ keys then after k else rows.get k :=
+  read_replay after rows keys k
+
+example [DecidableEq P] [DecidableEq W]
+    (source : P → Option K) (readers : P → List K) (changes : List P)
+    (before final : Map P V) (view : Map P V → K → Option W)
+    (rows : Map K W) (after : K → Option W) (keys : List K)
+    (initial : ∀ k, rows.get k = view before k)
+    (complete : ∀ p, before.get p ≠ final.get p → p ∈ changes)
+    (reads : ∀ k, (∀ p, source p = some k ∨ k ∈ readers p → before.get p = final.get p) →
+      view before k = view final k)
+    (covered : ∀ k, k ∈ changes.flatMap (fun p => (source p).toList ++ readers p) → k ∈ keys) :
+    keys.all (fun k => decide (after k = view final k)) = true ↔
+      ∀ k, (replay after rows keys).get k = view final k :=
+  recheck_iff source readers changes before final view rows after keys initial complete reads covered
+
+end Evolution
 
 /-! Axiom audit: every theorem this project declares, in any of its modules, may rest only on
 propext, Classical.choice and Quot.sound. `check.py` records the audited set. -/

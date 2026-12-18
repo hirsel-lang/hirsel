@@ -67,3 +67,19 @@ extractor and its prelude against Hirsel:
   line and its one distinct allocator ID. A refused step prevents publication of
   the whole chain, including any later suffix. Catalog matching, exclusive
   ownership across lines, Cell contents and installation are outside this model.
+
+## Same-key evolution
+
+`EvolutionProofs.recheck_iff` proves when checking only replayed keys gives the
+same verdict as comparing every key of the final table to a fixed logical view.
+It uses the finite map in `Hirsel.lean`. A changed source invalidates its own
+key and every point read invalidates its recorded readers, including readers of
+absent values. Replay may reorder, deduplicate or include extra keys. Deletion
+means absence. A conversion error must abort the round.
+
+This is a model of one successful round of `collect_dirty` and `replay_built_rows`
+in `core/programs/store/store-catchup.hirsel`. The caller must establish initial
+agreement, complete changes, sufficient read dependencies and coverage of the
+dirty keys. Only replay may change the staged table. The theorem does not
+establish those premises for Store or cover activation and recovery. The
+examples include a missed reader that lets a stale row pass a source-only check.
