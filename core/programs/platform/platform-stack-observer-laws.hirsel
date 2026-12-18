@@ -1,0 +1,133 @@
+fn trace_alias(mut ids: Map[Bytes, u64], take key: Bytes) -> u64 {
+    if let Some(id) = map.get(ids, key) {
+        return id
+    }
+    let id = map.len(ids) + 1
+    map.insert(mut ids, take key, id)
+    id
+}
+
+fn trace_begin(
+    mut ids: Map[Bytes, u64],
+    catalog: store.StoreId,
+    begin: Bytes,
+    job: bool,
+) -> topology.oracle.Child {
+    let Some(BeginAsk(request, subject, input, ..)) = operator.decode_ask(begin) else {
+        fail("expected a saved Begin")
+    }
+    expect(list.len(request) == 16, "incomplete child request")
+    topology.oracle.Child(
+        catalog: trace_alias(mut ids, plan_bytes(catalog)),
+        request: trace_alias(mut ids, clone(request)),
+        operation: trace_alias(mut ids, b"begin"),
+        role: trace_alias(
+            mut ids,
+            if job {
+                b"job"
+            } else {
+                b"root"
+            },
+        ),
+        predecessor: trace_alias(mut ids, plan_bytes(subject)),
+        input_digest: trace_alias(mut ids, digest_of(plan_bytes(input))),
+    )
+}
+
+type StackQuery {
+    correlation: u64,
+    catalog: u64,
+    request: u64,
+}
+
+fn trace_recovered_begin(
+    mut r: Rig,
+    mut ids: Map[Bytes, u64],
+    catalog: store.StoreId,
+    digest: Bytes,
+    request: Bytes,
+) -> (StackQuery, topology.oracle.AdmissionRow) waits {
+    let status: operator.Ask = StackStatusAsk(clone(digest))
+    let pinned: operator.Ask = PinnedAsk(catalog.hi, catalog.lo, operator.ask_bytes(status))
+    r.conns += 1
+    let query = StackQuery(
+        correlation: r.conns,
+        catalog: trace_alias(mut ids, plan_bytes(catalog)),
+        request: trace_alias(mut ids, clone(request)),
+    )
+    let before = store.version(store.snapshot(r.h.db))
+    send(mut r, query.correlation, pinned)
+    let answers = got_on(r, query.correlation)
+    expect(list.len(answers) == 1, "wrong query reply count")
+    let StackStatusAnswer(actual, true, rows) = view answers[0] else {
+        fail("missing pinned stack answer")
+    }
+    expect(actual == digest && store.identity(r.h.db) == catalog, "wrong status issuer or plan")
+    let member = result.unwrap(stack_member(r.h, request))
+    let Some(row) = result.unwrap(stack_request(r.h, request)) else {
+        fail("missing durable child")
+    }
+    let Done(phase) = view row.status else {
+        fail("the child was not terminal")
+    }
+    expect(before == store.version(store.snapshot(r.h.db)), "query crossed revisions")
+    expect(member.begin == row.begin && option.is_none(r.h.unsynced), "wrong or pending child")
+    for result in rows {
+        if result.request == request {
+            expect(
+                result.name == member.name
+                    && result.intent_digest == digest_of(row.begin)
+                    && is_installed(result.phase)
+                    && plan_bytes(result.phase) == plan_bytes(Some(clone(phase))),
+                "status did not match the durable receipt",
+            )
+            let child = trace_begin(mut ids, catalog, row.begin, member.job)
+            let receipt = trace_alias(
+                mut ids,
+                plan_bytes((catalog, clone(request), plan_bytes(row))),
+            )
+            expect(
+                child.catalog == query.catalog && child.request == query.request,
+                "child substitution",
+            )
+            return (
+                query,
+                Reconciled(
+                    before,
+                    topology.oracle.ChildResult(child, verdict: Committed, receipt: Some(receipt)),
+                ),
+            )
+        }
+    }
+    fail("status omitted the submitted child")
+}
+
+fn trace_delayed_begin(
+    r: Rig,
+    mut ids: Map[Bytes, u64],
+    conn: u64,
+) -> topology.oracle.ChildResult waits {
+    for reply in got_on(r, conn) {
+        if let StateAnswer(request, _, _, _, InstalledPhase(..)) = reply {
+            let catalog = store.identity(r.h.db)
+            let Some(row) = result.unwrap(stack_request(r.h, request)) else {
+                fail("reply without a durable request")
+            }
+            let member = result.unwrap(stack_member(r.h, request))
+            let Done(phase) = view row.status else {
+                fail("reply before completion")
+            }
+            expect(
+                plan_bytes(reply) == plan_bytes(state_answer(request, row, phase)),
+                "wrong original result",
+            )
+            let child = trace_begin(mut ids, catalog, row.begin, member.job)
+            let receipt = trace_alias(
+                mut ids,
+                plan_bytes((catalog, clone(request), plan_bytes(row))),
+            )
+            return topology.oracle.ChildResult(child, verdict: Committed, receipt: Some(receipt))
+        }
+    }
+    fail("no original result")
+}

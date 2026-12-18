@@ -161,7 +161,12 @@ fn fleet_lost_child_reconciles_before_another_submission() {
     let app =
         host.stack(&["alpha", "beta"].map(|name| (name.into(), host.recipe(name, 0).to_string())));
     let request = hex::encode(&crate::operator_cli::request_id(None).unwrap());
-    let deploy = || host.deploy_and_wake(&app, &["--request-id", &request]);
+    let (published, publications) = std::sync::mpsc::channel();
+    let deploy = || {
+        crate::operator_cli::receipt::fleet::PERSISTED
+            .with(|observer| observer.set(published.clone()).unwrap());
+        host.deploy_and_wake(&app, &["--request-id", &request])
+    };
     std::thread::scope(|scope| {
         let client = scope.spawn(deploy);
         host.existing("alpha");
@@ -174,13 +179,29 @@ fn fleet_lost_child_reconciles_before_another_submission() {
             .unwrap()
             .join(format!("stack-{request}.json"));
         let original = std::fs::read(&path).expect("durable map precedes first StackSave");
-        assert!(path.with_extension("issued").is_file());
+        let issued = std::fs::read(path.with_extension("issued")).expect("missing issued marker");
+        assert_eq!(
+            serde_json::from_slice::<String>(&issued).unwrap(),
+            hex::encode(&Sha256::digest(original.strip_suffix(b"\n").unwrap()))
+        );
         let mut persisted: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        let publication = publications
+            .try_recv()
+            .expect("StackSave before publication");
+        assert_eq!(publication, persisted);
         // A second independent Catalog can serve the same group names. Its
         // pin, predecessor, capabilities and role are still review inputs.
         let state = host.root.join("state");
         let (limits, policy) = crate::launcher::admit::read_envelope(&state).unwrap();
         let bounds = crate::operator_cli::bounds::to_wire(&limits, policy, &state).unwrap();
+        let mut reviewed =
+            crate::operator_cli::receipt::fleet::Review::new(&hex::decode(&request).unwrap());
+        let issuer = (u128::from(host.hi) << 64) | u128::from(host.lo);
+        reviewed.stack(issuer, &bounds, &plan).unwrap();
+        assert_eq!(
+            publication,
+            serde_json::to_value(reviewed.finish()).unwrap()
+        );
         let mut a = plan.clone();
         let mut b = plan.clone();
         a.roots.truncate(1);
@@ -342,6 +363,18 @@ fn fleet_lost_child_reconciles_before_another_submission() {
         assert_eq!(env.exit, 75);
         assert_eq!(env.result_ref()["roots"][0]["outcome"]["kind"], "Installed");
         assert_eq!(env.result_ref()["roots"][1]["blocked"][0], "alpha");
+        assert!(
+            publications.try_recv().is_err(),
+            "resume republished the map"
+        );
+        assert_eq!(
+            std::fs::read(path.with_extension("issued")).unwrap(),
+            issued
+        );
+        assert_eq!(
+            &publication["children"],
+            &env.operation.as_ref().unwrap()["children"]
+        );
         assert_eq!(
             env.outcome.effect,
             crate::operator_cli::finite::Effect::Partial

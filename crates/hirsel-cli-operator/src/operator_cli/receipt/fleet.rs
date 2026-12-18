@@ -93,6 +93,12 @@ pub(crate) struct Parent {
     children: Vec<Child>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PERSISTED: std::cell::OnceCell<std::sync::mpsc::Sender<Value>> =
+        const { std::cell::OnceCell::new() };
+}
+
 impl Parent {
     pub fn children(&self) -> &[Child] {
         &self.children
@@ -149,7 +155,14 @@ impl Parent {
     pub fn record(&self, preview: bool) -> Result<bool, Failure> {
         let path = Self::path(&self.request)?;
         match persist(&path, self) {
-            Ok(()) => (),
+            Ok(()) => {
+                #[cfg(test)]
+                PERSISTED.with(|observer| {
+                    if let Some(tx) = observer.get() {
+                        tx.send(serde_json::to_value(self).unwrap()).unwrap();
+                    }
+                });
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 let key = hex::decode(&self.request).ok_or_else(unresolved)?;
                 if Self::load(&key)?.as_ref() != Some(self) {
