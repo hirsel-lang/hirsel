@@ -53,7 +53,7 @@ import tomllib
 
 from action_sizes_from_log import CPU_CLASSES
 import apple_records
-import bootstrap
+import bootstrap_client as bootstrap
 import bootstrap_store
 import compiler_source
 import generated

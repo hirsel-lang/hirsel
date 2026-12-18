@@ -32,7 +32,7 @@ import re
 import subprocess
 import sys
 
-import bootstrap
+import bootstrap_client as bootstrap
 import bootstrap_config_exporter
 import bootstrap_store
 import generated

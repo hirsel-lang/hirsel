@@ -24,7 +24,7 @@ import sys
 import tarfile
 import tomllib
 
-import bootstrap
+import bootstrap_client as bootstrap
 import bootstrap_config_exporter
 from compiler_source import LISTS
 import generated

@@ -63,7 +63,7 @@ class FreshWorktree(unittest.TestCase):
         self.assertFalse(any((self.tree / path).exists() for path in generated.BUILD_INPUTS))
         # A daemon started before prepare.py writes `.buckconfig.local` (a query
         # run first) must not keep a remote-execution client with no engine.
-        self.must_run('bootstrap.py', '--client-only')
+        self.must_run('bootstrap_client.py', '--client-only')
         self.buck2('uquery', TARGET)
         projections = self.tree / '.buck2/config-projections.json'
         self.assertFalse(projections.exists())

@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'buck2'
 sys.path.insert(0, str(SCRIPTS))
-import bootstrap
+import bootstrap_client as bootstrap
 import generated
 from llvm_projection_fixture import install as setUpModule
 

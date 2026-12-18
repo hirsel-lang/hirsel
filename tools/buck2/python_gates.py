@@ -61,7 +61,7 @@ def python_gates(out, reads, root):
         "action_sizes_from_log.py", "test_sizes_from_usage.py", "supply_chain.py", "bootstrap_store.py",
         "bootstrap_llvm.py", "runner_gates.py", "test_inputs.py", "core_gates.py", "distribution_gates.py",
         "python_gates.py", "apple_records.py", "build_script_inputs.py", "compiler_source.py",
-        "bootstrap.py", "bootstrap_config_exporter.py", "merging.py", "project_config.py", "remote_prepare.py",
+        "bootstrap_client.py", "bootstrap_config_exporter.py", "merging.py", "project_config.py", "remote_prepare.py",
         "pins.json",
     )] + product + ["tools/native-toolchain/llvm_lock.py", "tools/check_boundaries.py", "tools/check_file_lengths.py"]
     out.append("\n" + call("hirsel_script_test", name="test-buck2-preparation", script="tools/tests/buck2_preparation.py",
@@ -249,7 +249,7 @@ def python_gates(out, reads, root):
                                  "tools/compiler_cycle/cache.py", "tools/compiler_cycle/errors.py",
                                  "tools/self-hosting/diag_catalogue.py",
                                  "tools/self-hosting/source_tools.py",
-                                 "//tools/buck2:bootstrap.py", "//tools/buck2:bootstrap_store.py", "//tools/buck2:bootstrap_llvm.py",
+                                 "//tools/buck2:bootstrap_client.py", "//tools/buck2:bootstrap_store.py", "//tools/buck2:bootstrap_llvm.py",
                                  "//tools/buck2:client.py", "//tools/buck2:generated.py", "//tools/buck2:merging.py",
                                  "//tools/buck2:llvm-cxx-headers-lock.json", "tools/native-toolchain/native.lock.json",
                                  "//tools/buck2:pins.json", "tools/native-toolchain/llvm-23.lock", "tools/native-toolchain/llvm_lock.py", *product]))

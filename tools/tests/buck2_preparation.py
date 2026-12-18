@@ -214,6 +214,14 @@ class Preparation(unittest.TestCase):
         with tarfile.open(scratch / 'sync/source.tar') as archive:
             self.assertEqual(set(archive.getnames()), set(FILES))
 
+    def test_buck2_imports_do_not_shadow_self_hosting_bootstrap(self):
+        import importlib.util
+        import prepare
+
+        self.assertNotIn('bootstrap', sys.modules)
+        self.assertIsNone(importlib.util.find_spec('bootstrap'))
+        self.assertTrue(callable(prepare.bootstrap.preparation_lock))
+
 
 if __name__ == '__main__':
     unittest.main()
