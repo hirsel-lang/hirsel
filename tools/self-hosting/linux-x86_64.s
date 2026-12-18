@@ -2828,3 +2828,42 @@
     mov edi, 101
     mov eax, 231
     syscall
+
+# Private test entry only. The launcher installs its held directory at 8.
+# Restore close-on-exec before any test code can run, then check the pin.
+.section .text.fixture_dir,"ax"
+    mov r8, rdi
+    mov r9, rsi
+    mov edi, 8
+    mov esi, 2                     # F_SETFD
+    mov edx, 1                     # FD_CLOEXEC
+    mov eax, 72
+    syscall
+    test rax, rax
+    jnz .Lfixture_refuse
+    push rbp
+    mov rbp, rsp
+    sub rsp, 144
+    mov rsi, rsp
+    mov eax, 5                     # fstat
+    syscall
+    test rax, rax
+    jnz .Lfixture_refuse
+    cmp [rbp-144], r8
+    jne .Lfixture_refuse
+    cmp [rbp-136], r9
+    jne .Lfixture_refuse
+    mov rax, [rbp-128]             # st_nlink
+    test rax, rax
+    jz .Lfixture_refuse
+    mov edx, [rbp-120]             # st_mode
+    and edx, 0xf000
+    cmp edx, 0x4000
+    jne .Lfixture_refuse
+    leave
+    mov eax, 8
+    finish
+.Lfixture_refuse:
+    mov edi, 103
+    mov eax, 231
+    syscall
