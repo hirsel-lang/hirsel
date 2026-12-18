@@ -92,10 +92,14 @@ class ResolverCacheTest(unittest.TestCase):
             print("delivery compiler", compiler.digest, flush=True)
             laws = work / "resolver_delivery_laws.hirsel"
             shutil.copyfile(tools / laws.name, laws, follow_symlinks=False)
-            spec = ComponentSpec("resolver-host.delivery.v1", (
+            binding = work / "resolver_worker_laws.hirsel"
+            shutil.copyfile(tools / binding.name, binding, follow_symlinks=False)
+            spec = ComponentSpec("resolver-host.delivery.v2", (
                 ("worker", CORE / "hosts/resolver/worker.hirsel"),
                 ("completion", CORE / "hosts/resolver_startup/completion.hirsel"),
                 ("delivery", tools / "resolver_delivery.hirsel"),
+                ("entry", tools / "resolver_worker.hirsel"),
+                ("binding", binding),
                 ("laws", laws),
             ), deps=(("compiler", compiler.digest),))
 
@@ -110,6 +114,8 @@ class ResolverCacheTest(unittest.TestCase):
                 self.assertEqual(sha256_bytes(image), result["candidate_sha256"])
                 return image
 
+            trace = (b"released\nsettled\npublished\nreleased\nsettled\ndiscarded\n"
+                     b"settled\npublished\nunpin\nresolver delivery passed\n")
             builder = Mock(wraps=build)
             for label, hit in (("cold", False), ("reopen", True)):
                 path = work / label
@@ -119,11 +125,30 @@ class ResolverCacheTest(unittest.TestCase):
                 self.assertEqual(builder.call_count, 1)
                 answer = subprocess.run(isolated_command(path), input=b"", capture_output=True, env={})
                 self.assertEqual((answer.returncode, answer.stdout, answer.stderr),
-                                 (0, b"resolver delivery passed\n", b""))
+                                 (0, trace, b""))
                 print(label, "delivery", result.hit, result.digest, flush=True)
             self.assertEqual((work / "cold").read_bytes(), (work / "reopen").read_bytes())
 
             with NativeBuildCache.open(work / "cache", create=False) as cache:
+                # Resume a managed fault at the binding return. No partial answer
+                # may reach publication, and both detached owners must clean up.
+                source = binding.read_bytes()
+                release = b'        result.unwrap(stdout.write(meter.out, "released\\n"))'
+                self.assertEqual(source.count(release), 1)
+                fault = b'            fail("row failure")'
+                binding.write_bytes(source.replace(
+                    release, release + b'\n        if name == "Relative." {\n' + fault + b'\n        }'))
+                trap = work / "row-fault"
+                broken = cache.build_component(spec, builder=builder, materialize=trap)
+                self.assertFalse(broken.hit)
+                self.assertNotEqual(broken.digest, result.digest)
+                failed = subprocess.run(isolated_command(trap), input=b"", capture_output=True, env={})
+                lines = b"\n".join(src.read_bytes() for _, src in spec.units).splitlines()
+                line = lines.index(fault) + 1
+                self.assertEqual((failed.returncode, failed.stdout, failed.stderr),
+                                 (101, b"released\nsettled\nfaulted\n",
+                                  f"Fail at resolver_host.hirsel:{line}:13\n".encode()))
+                binding.write_bytes(source)
                 # Change the issuer's token, leaving the receiving assertion intact.
                 original = laws.read_bytes()
                 self.assertEqual(original.count(b"begin_outside(owner, 77,"), 1)
@@ -141,6 +166,20 @@ class ResolverCacheTest(unittest.TestCase):
                 restored = cache.build_component(spec, builder=builder)
                 self.assertTrue(restored.hit)
                 self.assertEqual(restored.data, result.data)
+                lookup = cache.lookup
+
+                def change_binding(scope, key):
+                    hit = lookup(scope, key)
+                    self.assertIsNotNone(hit)
+                    binding.write_bytes(source + b"\n")
+                    return hit
+
+                dest = work / "changed"
+                with patch.object(cache, "lookup", side_effect=change_binding):
+                    with self.assertRaisesRegex(Refused, "sources changed during lookup"):
+                        cache.build_component(spec, builder=builder, materialize=dest)
+                self.assertFalse(dest.exists())
+                binding.write_bytes(source)
                 laws.unlink()
                 dest = work / "missing"
                 with self.assertRaisesRegex(Refused, laws.name):
