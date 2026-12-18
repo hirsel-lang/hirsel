@@ -228,29 +228,6 @@ impl Corpus {
             code_lines: self.sources.iter().map(|s| code_lines(&s.text)).sum(),
         }
     }
-    pub fn without_comments(mut self) -> Self {
-        for source in &mut self.sources {
-            let mut out = String::new();
-            let mut end = 0;
-            for token in lex(&source.text, &mut Symbols::default()).tokens {
-                if token.kind.is_trivia() || token.kind == TokenKind::Eof {
-                    continue;
-                }
-                let start = token.span.start as usize;
-                if !out.is_empty() {
-                    out.push(if source.text[end..start].contains('\n') {
-                        '\n'
-                    } else {
-                        ' '
-                    });
-                }
-                out.push_str(&source.text[start..token.span.end as usize]);
-                end = token.span.end as usize;
-            }
-            source.text = out;
-        }
-        self
-    }
     pub fn cleaned(mut self) -> Self {
         loop {
             let parsed = self.parse();

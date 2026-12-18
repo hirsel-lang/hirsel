@@ -30,14 +30,6 @@ be redeclared. Numeric bounds are contextual and legal only on type parameters o
 core declarations. Loop/label targets obey LANG-15 and cannot cross a closure.
 Ownership, type fitting, constructor selection and lowering belong to core-front.
 
-The tool accepts a JSON `CorpusManifest`, with explicit source/module mappings and package
-dependencies. `--json FILE` writes located refusals and counts; compact module IDs in sites
-index the report's `modules` table. `--strip-comments` preserves statement newlines and
-literal bytes; `--clean` removes refused definitions and their refused dependents for
-measurement input preparation. It retains valid members in partly refused modules.
-`--phase parse|resolve --iterations N` repeats one phase, including destruction.
-Parse includes corpus header indexing; resolve reuses one index. Startup is amortized.
-
-```sh
-.buck2/bin/buck2 run //:hirsel-core-resolve-bin-hirsel-core-resolve -- inputs.json --json results.json
-```
+`CorpusManifest` loads explicit source/module mappings and package dependencies for
+library callers and tests, and `Corpus::cleaned` drops refused definitions and their
+refused dependents while retaining valid members in partly refused modules.
