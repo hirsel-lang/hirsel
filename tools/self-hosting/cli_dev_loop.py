@@ -1,0 +1,185 @@
+"""Drive the pinned command line through a two-package workspace that uses the
+frozen std@1: check, build, test listing, a dependency edit, a broken edit and
+its repair. Usage: cli_dev_loop.py STATE_DIR (run from the checkout root).
+"""
+
+from hashlib import sha256
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools/self-hosting"))
+import cli_args_differential
+import config_export
+from package_capture import capture, standard_library
+from package_shell_laws import FILES
+from registered_shell import standalone
+from tools.compiler_cycle import development, producer
+from tools.compiler_cycle.seed import read_sources
+from tools.compiler_cycle.session import isolated_command
+
+LIB = "lib/lib.hirsel"
+STD_ROW = b'''        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),
+    ],
+)
+'''
+TESTS = b'''@test
+fn pass_answer() -> Result[(), ()] {
+    assert(answer.code(same.make()) > 40u8)
+    Ok(())
+}
+@test
+fn fail_answer() -> Result[(), ()] {
+    assert(answer.code(same.make()) == 0u8)
+    Ok(())
+}
+'''
+
+
+def workspace():
+    files = dict(FILES)
+    files["hirsel.lock"] = files["hirsel.lock"].replace(
+        b'dir: "lib",\n            ),\n            edges: []', b'dir: "lib",\n            ),\n            edges: ["std@1"]',
+    ).replace(b"    ],\n)\n", STD_ROW)
+    files["lib/hirsel.hcfg"] = files["lib/hirsel.hcfg"].replace(
+        b"dependencies: []", b'dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))]')
+    files[LIB] = files[LIB].replace(
+        b"pub fn code(x: Number) -> u8 { x.n }",
+        b"pub fn code(x: Number) -> u8 { if std.sha256.hash(b\"abc\")[0] == 186u8 { x.n } else { 0 } }")
+    files["app/hirsel.hcfg"] = files["app/hirsel.hcfg"].replace(
+        b"    program:", b'    tests: Some(Tests(sources: [("tests/laws.hirsel", "laws")], grants: [], runs: [])),\n    program:')
+    files["app/tests/laws.hirsel"] = TESTS
+    return files
+
+
+def driver(state):
+    manifest, _ = read_sources(ROOT / "compiler")
+    try:
+        record = producer.load_producer(state)
+        if record["record"]["baseline_manifest_sha256"] == manifest["manifest_sha256"]:
+            return record
+    except producer.Refused:
+        pass
+    with tempfile.TemporaryDirectory() as tmp:
+        seed = development.open_development(Path(tmp))
+        producer.establish_producer(state, seed["path"], ROOT / "compiler", seed["kit"],
+                                    seed_sha256=development.SEED, shell_sha256=development.SHELL)
+    return producer.load_producer(state)
+
+
+def toolchain(work, kit):
+    config_export.build_development(work / "export")
+    binding = work / "export/binding.json"
+    lib = standard_library(ROOT / "core/std", binding, sha256(binding.read_bytes()).hexdigest())
+    raw = capture(lib)
+    tools = work / "toolchain"
+    tools.mkdir()
+    (tools / "shell").write_bytes(kit[0])
+    (tools / "descriptor").write_text(kit[1])
+    (tools / "std@1.capture").write_bytes(raw)
+    (tools / "std@1.sha256").write_text(sha256(raw).hexdigest())
+    return tools
+
+
+def command_line(seed, kit, pin, dest):
+    units = cli_args_differential.units()
+    units = [u for u in units if u[0] != "pinned"] + [u for u in units if u[0] == "pinned"]
+    grants = ["--dir", ".", "--grant", "ReadOnlyDir=/kit", "--grant", f"Exec=driver:{pin.upper()}"]
+    return standalone(seed, kit, units, grants, dest, 8 << 20)
+
+
+def launcher(cli, compiled, tools, src):
+    base = isolated_command(cli)
+    at = base.index("--chdir")
+    del base[at:at + 2]
+    assert base[-2:] == ["--", "/candidate"]
+    binds = ["--ro-bind", "/usr/bin/dash", "/setup", "--ro-bind", str(compiled), "/driver",
+             "--ro-bind", str(tools), "/kit", "--bind", str(src), "/src", "--chdir", "/src"]
+    setup = 'exec 3</driver 4</tmp; exec /candidate "$@"'
+
+    def invoke(*args):
+        r = subprocess.run([*base[:-2], *binds, "--", "/setup", "-c", setup, "hirsel", *args],
+                           input=b"", capture_output=True, env={}, timeout=240)
+        print(args, r.returncode, r.stdout[:160], r.stderr[:240], flush=True)
+        return r.returncode, r.stdout, r.stderr
+    return invoke
+
+
+def exit_of(image, work):
+    copy = work / "image"
+    shutil.copyfile(image, copy)
+    copy.chmod(0o700)
+    status = subprocess.run(isolated_command(copy), capture_output=True, env={}, timeout=60).returncode
+    copy.unlink()
+    return status
+
+
+def write(src, files):
+    for path, data in files.items():
+        (src / path).parent.mkdir(parents=True, exist_ok=True)
+        (src / path).write_bytes(data)
+
+
+def exercise(state):
+    built = driver(state)
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        seed = development.open_development(work)
+        tools = toolchain(work, seed["kit"])
+        cli = command_line(seed["path"], seed["kit"], built["record"]["producer_sha256"], work / "hirsel")
+        files = workspace()
+        src = work / "src"
+        write(src, files)
+        invoke = launcher(cli, built["path"], tools, src)
+
+        checked = invoke("check", "app")
+        assert checked[0] == 0 and checked[1].startswith(b"accepted: ") and checked[2] == b"", checked
+        assert invoke("check", "./app/") == checked
+        assert invoke("build", "app", "-o", "cold") == (0, b"", b"")
+        assert invoke("build", "app", "-o", "unchanged") == (0, b"", b"")
+        cold = (src / "cold").read_bytes()
+        assert (src / "unchanged").read_bytes() == cold and exit_of(src / "cold", work) == 41
+        if not os.access(src / "cold", os.X_OK):
+            print("missing: build output is not executable until a DirView(CreateExecutable) grant", flush=True)
+
+        listed = b"local/app@1/laws/fail_answer\nlocal/app@1/laws/pass_answer\n"
+        assert invoke("test", "app", "--list") == (0, listed, b"")
+        assert invoke("test", "app", "--list", "--filter", "pass") == (0, b"local/app@1/laws/pass_answer\n", b"")
+        status, out, err = invoke("test", "app", "--list", "--filter", "absent")
+        assert status == 1 and out == b"" and b"absent" in err, (status, out, err)
+        for op in ("run", "test"):
+            status, out, err = invoke(op, "app")
+            assert status == 70 and out == b"", (op, status, err)
+            print(f"missing: {op} waits on the trusted launcher preparation", flush=True)
+
+        write(src, {LIB: files[LIB].replace(b"Number(n: 41)", b"Number(n: 42)")})
+        assert invoke("check", "app") == checked
+        assert invoke("build", "app", "-o", "edit") == (0, b"", b"")
+        edit = (src / "edit").read_bytes()
+        assert edit != cold and exit_of(src / "edit", work) == 42
+
+        broken = files[LIB].replace(b"Number(n: 41)", b"Number(n: false)")
+        write(src, {LIB: broken})
+        line = broken[:broken.index(b"false")].count(b"\n") + 1
+        column = broken.index(b"false") - broken.rfind(b"\n", 0, broken.index(b"false"))
+        refused = invoke("check", "app")
+        assert refused[:2] == (1, b"") and refused[2].startswith(f"{LIB}:{line}:{column}".encode()), refused
+        assert b"bool" in refused[2] and invoke("build", "app", "-o", "broken") == refused
+        assert not (src / "broken").exists()
+
+        write(src, {LIB: files[LIB].replace(b"Number(n: 41)", b"Number(n: 42)")})
+        assert invoke("check", "app") == checked
+        assert invoke("build", "app", "-o", "repair") == (0, b"", b"")
+        assert (src / "repair").read_bytes() == edit
+
+
+if __name__ == "__main__":
+    exercise(Path(sys.argv[1]).resolve())
