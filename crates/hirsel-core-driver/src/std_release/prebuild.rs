@@ -2,29 +2,19 @@
 //! optimised and, for a prebuilt side, generated for every variant.
 use super::*;
 
-/// How many modules [`PrebuiltStd::lower`] generates before it puts and
-/// commits them: a constant, so the store's packs do not depend on the width.
-const MODULE_RUN: usize = 32;
-
 impl PrebuiltStd {
     /// Lower the side for each variant a release build takes, generate every
     /// part's object, and publish them. Each module is specialised once, then
     /// lowered, optimised and generated for every variant on one of
-    /// [`std_module_workers`] workers, [`MODULE_RUN`] modules at a time. The
+    /// [`std_module_workers`] workers in fixed batches. The
     /// calling thread puts each run's parts and commits them in module order
     /// before the next run, so the store's packs are the same at every width.
     ///
     /// [`std_module_workers`]: crate::native::release::std_module_workers
     pub fn lower(self, consumer_llvm: Option<&Path>) -> Result<(), NativeStop> {
         let llvm = crate::tool_inputs::release_std_llvm(consumer_llvm)?;
-        use hirsel_core_ids::CodegenProfile::{Size, Speed};
-        // A Place tracks pack owners and uses the module ABI. A standalone
-        // executable needs its own objects even when it uses the same roots.
-        let variants: &[_] = if self.units.dependencies.is_some() {
-            &[(Speed, true), (Speed, false)]
-        } else {
-            &[(Speed, false), (Size, false), (Speed, true)]
-        };
+        let (run_size, variants) =
+            crate::native::release::std_module_plan(self.units.dependencies.is_some());
         let generators = variants.iter().map(|&(codegen, pack)| Generator {
             codegen,
             compiler: self.compiler,
@@ -96,7 +86,7 @@ impl PrebuiltStd {
             // objects, and each run's width reads the memory then left. The
             // run is a constant, so the puts and commits keep module order.
             while modules.peek().is_some() {
-                let run: Vec<_> = modules.by_ref().take(MODULE_RUN).collect();
+                let run: Vec<_> = modules.by_ref().take(run_size.get()).collect();
                 let width = crate::native::release::std_module_workers();
                 let _context = hirsel_guard::process_memory_context(format_args!(
                     "prebuilding release code for {total} modules on {width} workers",
@@ -735,19 +725,14 @@ fn emit_module(
     let target =
         hirsel_core_layout::Target::from_triple(options.target).expect("supported native target");
     let facts = hirsel_core_ir::roles::Facts::program(&[&module], &[]);
-    let lowered = if lends {
-        hirsel_llvm_lazy::lower_std(module, &facts[0], target, options.observe_charge, || {
-            tempfile::tempfile_in(store.root())
-        })
-    } else {
-        hirsel_llvm_lazy::lower_std_partition(
-            module,
-            &facts[0],
-            target,
-            options.observe_charge,
-            || tempfile::tempfile_in(store.root()),
-        )
-    }
+    let lowered = hirsel_llvm_lazy::lower_std(
+        module,
+        &facts[0],
+        target,
+        options.observe_charge,
+        lends,
+        || tempfile::tempfile_in(store.root()),
+    )
     .map_err(emit)?;
     drop(facts);
     let mut deferred = deferred::Deferred {

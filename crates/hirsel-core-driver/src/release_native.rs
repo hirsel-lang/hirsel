@@ -26,7 +26,7 @@ use parts::{Generation, Held, Joined, Parts, load_parts, partition_bound, progra
 pub use parts::{
     PARTITION_PEAK, RELEASE_BUDGET, RELEASE_JOBS, RELEASE_LOWERED, RELEASE_PARTITION, RELEASE_PEAK,
 };
-pub(crate) use parts::{compute_partition_workers, std_module_workers};
+pub(crate) use parts::{compute_partition_workers, std_module_plan, std_module_workers};
 use serde::{Deserialize, Serialize};
 
 fn unit_key(

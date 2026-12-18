@@ -337,12 +337,14 @@ pub fn lower_compute<R: Send>(
     core::compute::emit_compute_unit(input, bound, workers, each)
 }
 
-/// Lower one whole std unit from its prepared body file.
+/// Lower a prepared library module. Only non-lending modules use the
+/// partition inlining bound, matching their deferred release pipeline.
 pub fn lower_std(
     module: hirsel_core_ir::Module,
     facts: &hirsel_core_ir::roles::Facts,
     target: hirsel_core_layout::Target,
     observe_charge: bool,
+    lends: bool,
     scratch: impl Fn() -> std::io::Result<std::fs::File> + Sync,
 ) -> Result<Lowered, String> {
     let neutral = core::step_neutral_program(&[&module]);
@@ -351,33 +353,7 @@ pub fn lower_std(
         facts,
         target,
         observe_charge,
-        false,
-        &neutral,
-        scratch,
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(Lowered {
-        units: vec![loader::ProgramUnit::Native(module)],
-        target,
-    })
-}
-
-/// Lower one deferred non-lending library partition with partition-bounded
-/// `always_inline` limits, matching partitioned release compilation.
-pub fn lower_std_partition(
-    module: hirsel_core_ir::Module,
-    facts: &hirsel_core_ir::roles::Facts,
-    target: hirsel_core_layout::Target,
-    observe_charge: bool,
-    scratch: impl Fn() -> std::io::Result<std::fs::File> + Sync,
-) -> Result<Lowered, String> {
-    let neutral = core::step_neutral_program(&[&module]);
-    let module = core::emit_std_unit(
-        module,
-        facts,
-        target,
-        observe_charge,
-        true,
+        !lends,
         &neutral,
         scratch,
     )

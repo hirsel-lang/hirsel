@@ -507,6 +507,15 @@ pub(crate) fn std_module_workers() -> usize {
     run_release_partition::<u64>(&(2u8, jobs as u64, left)) as usize
 }
 
+pub(crate) fn std_module_plan(
+    packed: bool,
+) -> (
+    std::num::NonZeroUsize,
+    Vec<(hirsel_core_ids::CodegenProfile, bool)>,
+) {
+    run_release_partition(&(4u8, packed))
+}
+
 pub(super) fn partition_bound(packed: bool) -> usize {
     #[cfg(any(test, feature = "native-test-fixtures"))]
     if let Some(bound) = RELEASE_PARTITION.get() {
