@@ -1,7 +1,7 @@
-"""Private, offline Direct laws for the registry launch boundary.
+"""Private, offline Direct laws for registry and depot launches.
 
-Only the actual URL and policy selectors are reached. These tests grant no
-network access and supply an already parsed policy in its owning module.
+Execute the selectors and refused scheduler installation with a parsed policy.
+The full paid entry is checked up to the live Direct publication refusal.
 """
 from contextlib import closing
 from pathlib import Path
@@ -42,8 +42,7 @@ def selectors():
         section("net_client/client", b"fn address(", b"fn proxy_policy_from_endpoint("),
     ))
     yield "client_scope", b"\n".join((
-        section("net_client/client_scope", b"pub type Route:", b"pub type Scope:"),
-        section("net_client/client_scope", b"fn valid(", b"fn narrow("),
+        (ROOT / "core/net_client/client_scope.hirsel").read_bytes(),
         (OWNER / "registry_route.hirsel").read_bytes(),
     ))
 
@@ -52,6 +51,8 @@ PROBE = b"""
 pub fn test_registry() -> i64 {
     let Ok(()) = registry_refuses_substitution_before_issuance() else { return 11 }
     let Ok(()) = registry_shares_the_issuer_and_keeps_the_connected_port() else { return 12 }
+    let Ok(()) = depot_launch_keeps_its_paid_scope_separate() else { return 13 }
+    let Ok(()) = refused_depot_install() else { return 14 }
     exercise()
 }
 """
@@ -67,10 +68,12 @@ def verify(cache, work):
     units = [(n, p.read_bytes()) for n, p in args if n.startswith("std.")] + list(selectors())
     owner = (OWNER / "registry_launch.hirsel").read_bytes()
     laws = (OWNER / "registry_launch_laws.hirsel").read_bytes().replace(b"@test\n", b"")
+    paid = (OWNER / "depot_scope.hirsel").read_bytes()
+    paid_laws = (OWNER / "depot_scope_laws.hirsel").read_bytes()
     with closing(ProducerSession(driver, auth["kit"], pin.digest)) as session:
         def execute(label, binding, expected=42):
             dest = work / label
-            source = b"\n".join((bundle, binding, laws, PROBE))
+            source = b"\n".join((bundle, binding, laws, paid, paid_laws, PROBE))
             entry = b"fn main() -> i64 { net_host.test_registry() }\n"
             result = session.lay_out([*units, ("net_host", source), ("main", entry)], dest)
             if expected is None:
@@ -94,7 +97,17 @@ def verify(cache, work):
         assert edit["work"]["compile"]["compiled"] == 1
         execute("missing", b"", None)
         execute("changed", owner.replace(b"fn activate_registry(", b"fn changed_registry("), None)
-        print(f"registry preflight passed driver={pin.digest} image={cold['candidate_sha256']} "
+        execute("changed_depot", owner.replace(b"fn activate_depot(", b"fn changed_depot("), None)
+        # Reach the real paid dispatch with a scheduler that refuses installation.
+        # This checks the capability tuple and Job layout without issuing a grant.
+        typed = b"\n".join((bundle, owner, laws, paid, paid_laws))
+        entry = (b"pub fn main(t: Tasks, n: Net, c: Clock, r: Random) -> Result[(), Exit] waits { "
+                 b"net_host.depot_check() }\n")
+        dest = work / "paid"
+        result = session.lay_out([*units, ("net_host", typed), ("main", entry)], dest)
+        assert result["rc"] == 70 and not dest.exists(), result
+        assert "Direct client requires authenticated net_rules" in result["stderr"], result
+        print(f"registry and depot preflight passed driver={pin.digest} image={cold['candidate_sha256']} "
               f"warm={warm['work']['compile']} edit={edit['work']['compile']}")
 
 
