@@ -1,10 +1,11 @@
+use super::case_runs::case_request;
 use crate::support::{native_options, source_request};
 use hirsel_core_driver::prelude::*;
 use hirsel_core_driver::{Driver, Meter, native::Backend, native::NativeOptions, package};
 use hirsel_core_ids::DefPath;
 use hirsel_core_resolve::PackageManifest;
 use hirsel_driver_fixtures::run_clean;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(super) fn core_ops_options(backend: Backend, dir: &Path) -> NativeOptions {
@@ -13,132 +14,63 @@ pub(super) fn core_ops_options(backend: Backend, dir: &Path) -> NativeOptions {
     options
 }
 
-fn core_operations(backend: Backend) {
+fn runtime_source(name: &str) -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let cases = [
-        (
-            "channel FIFO and sender clone",
-            "fn end(take tx: Sender[u64]) {}\nfn run() -> u64 waits { let (tx,rx): (Sender[u64], Receiver[u64]) = channel.new(2); let other = channel.sender(tx); result.unwrap(channel.send(tx,7u64)); result.unwrap(channel.send(other,11u64)); let a = result.unwrap(channel.receive(rx)); let b = result.unwrap(channel.receive(rx)); end(take tx); end(take other); match channel.receive(rx) { Ok(_) => 0u64, Error(Closed(())) => a*100u64+b } }\npub fn main() -> Result[(), Exit] { task.check_cancel(); if run()==711u64 { Ok(()) } else { Error(Exit(status:1)) } }",
-            (1_048_576, 0),
-            0,
-        ),
-        (
-            "channel Full and Closed keep input",
-            "fn end(take rx: Receiver[u64]) {}\nfn run() -> u64 waits { let (tx,rx): (Sender[u64], Receiver[u64]) = channel.new(1); result.unwrap(channel.try_send(tx,7u64)); let a = match channel.try_send(tx,11u64) { Ok(()) => 0u64, Error(Full(x)) => x, Error(Closed(_)) => 1u64 }; end(take rx); let b = match channel.try_send(tx,13u64) { Ok(()) => 0u64, Error(Full(_)) => 1u64, Error(Closed(x)) => x }; let z = match channel.send(tx,17u64) { Ok(()) => 0u64, Error(Closed(x)) => x }; a*10000u64+b*100u64+z }\npub fn main() -> Result[(), Exit] { if run()==111317u64 { Ok(()) } else { Error(Exit(status:1)) } }",
-            (1_048_576, 0),
-            0,
-        ),
-        (
-            "channel Capacity",
-            "pub fn main() -> Result[(), Exit] { let attempt = isolate(fn() { let (tx,rx): (Sender[u64], Receiver[u64]) = channel.new(2); let _ = take tx; let _ = take rx; }); let Ok(Error(take causes)) = take attempt else { return Error(Exit(status:1)) }; for c in causes { return match c.kind { Capacity(k) => if k.requested==80u64 && k.available==60u64 { Ok(()) } else { Error(Exit(status:2)) }, _ => Error(Exit(status:3)) } }; Error(Exit(status:4)) }",
-            (380, 0),
-            0,
-        ),
-        (
-            "channel zero Bounds",
-            "pub fn main() -> Result[(), Exit] { let (tx,rx): (Sender[u64], Receiver[u64]) = channel.new(0); let _ = take tx; let _ = take rx; Ok(()) }",
-            (1_048_576, 0),
-            101,
-        ),
-        (
-            "spawn scalar ABI",
-            "fn child(take x:u64) -> u64 { x+1u64 }\npub fn main(tasks:Tasks) -> Result[(), Exit] { let h = task.spawn(tasks,bytes 64,41u64,child); if result.unwrap(task.join(take h))==42u64 { Ok(()) } else { Error(Exit(status:1)) } }",
-            (1_048_576, 1 << 9),
-            0,
-        ),
-        (
-            "spawn unit ABI",
-            "fn child(take x:()) {}\npub fn main(tasks:Tasks) -> Result[(), Exit] { let h = task.spawn(tasks,bytes 0,(),child); result.unwrap(task.join(take h)); Ok(()) }",
-            (1_048_576, 1 << 9),
-            0,
-        ),
-        (
-            "spawn aggregate ABI",
-            "type Pair: send { a:u64,b:u64 }\nfn child(take x:Pair) -> Pair { Pair(a:x.b,b:x.a) }\npub fn main(tasks:Tasks) -> Result[(), Exit] { let h = task.spawn(tasks,bytes 64,Pair(a:7u64,b:11u64),child); let p = result.unwrap(task.join(take h)); if p.a==11u64 && p.b==7u64 { Ok(()) } else { Error(Exit(status:1)) } }",
-            (1_048_576, 1 << 9),
-            0,
-        ),
-        (
-            "spawn Capacity returns X",
-            "fn child(take x:u64) -> u64 { x }\npub fn main(tasks:Tasks) -> Result[(), Exit] { let c = task.try_spawn(tasks,bytes 64,41u64,child); match take c { Ok(_) => Error(Exit(status:1)), Error((e,x)) => if e.requested==360u64 && e.available==359u64 && x==41u64 { Ok(()) } else { Error(Exit(status:2)) } } }",
-            (647, 1 << 9),
-            0,
-        ),
-        (
-            "join Failed owns causes",
-            "fn child(take x:u64) -> u64 { x+1u64 }\npub fn main(tasks:Tasks) -> Result[(), Exit] { let h = task.spawn(tasks,bytes 64,18446744073709551615u64,child); match task.join(take h) { Ok(_) => Error(Exit(status:1)), Error(Failed(take causes)) => { let _ = take causes; Ok(()) }, Error(Cancelled(_)) => Error(Exit(status:2)) } }",
-            (1_048_576, 1 << 9),
-            0,
-        ),
-        (
-            "cancel observed at explicit check",
-            "fn child(take x:u64) -> u64 { task.check_cancel(); x }\npub fn main(tasks:Tasks) -> Result[(), Exit] { let mut h = task.spawn(tasks,bytes 64,41u64,child); task.cancel(mut h); match task.join(take h) { Ok(_) => Error(Exit(status:1)), Error(Cancelled(take causes)) => { let _ = take causes; Ok(()) }, Error(Failed(_)) => Error(Exit(status:2)) } }",
-            (1_048_576, 1 << 9),
-            0,
-        ),
-        (
-            "helper unit root provide cells refund on exit",
-            "fn inner(take n:u64) -> u64 { let (_c, take hand) = provide.clock(0u64, 0u64); drop(take hand); n + 1u64 }\nfn outer(take tasks:Tasks) -> u64 waits { let (_net, take served) = provide.net(bytes 65536); let h = result.unwrap(task.spawn_unit(tasks, bytes 65536, 7u64, inner)); let got = result.unwrap(task.join(take h)); drop(take served); got }\nfn room() -> u64 { let attempt = isolate(fn() { let (tx,rx): (Sender[u64], Receiver[u64]) = channel.new(18446744073709551615u64); let _ = take tx; let _ = take rx; }); let Ok(Error(take causes)) = take attempt else { return 0u64 }; for c in causes { return match c.kind { Capacity(k) => k.available, _ => 0u64 } }; 0u64 }\npub fn main(tasks:Tasks) -> Result[(), Exit] waits { let h0 = result.unwrap(task.spawn_unit(tasks, bytes 262144, tasks, outer)); if result.unwrap(task.join(take h0)) != 8u64 { return Error(Exit(status:1)) }; let before = room(); let mut i: u64 = 0u64; while i < 4u64 { let h = result.unwrap(task.spawn_unit(tasks, bytes 262144, tasks, outer)); if result.unwrap(task.join(take h)) != 8u64 { return Error(Exit(status:2)) }; i = i + 1u64 }; if room() == before { Ok(()) } else { Error(Exit(status:3)) } }",
-            (1_048_576, 1 << 9),
-            0,
-        ),
-    ];
-    let mut cases: Vec<_> = cases
-        .into_iter()
-        .map(|(name, source, limit, exit)| (name, source.to_owned(), limit, exit))
-        .collect();
-    for (name, share, expected) in [
-        (
-            "Arc share folds a pending refund",
-            "let other = arc.share(a); ",
-            0,
-        ),
-        ("refund pending until the next owner event", "", 64),
+    std::fs::read_to_string(root.join(format!("core/front/runtime/{name}.hirsel"))).unwrap()
+}
+
+fn build(
+    backend: Backend,
+    dir: &Path,
+    source: &str,
+    configure: impl FnOnce(&mut NativeOptions),
+) -> PathBuf {
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(case_request(source, dir), &mut Meter::new(false))
+        .unwrap();
+    let mut options = native_options(backend, dir);
+    configure(&mut options);
+    product
+        .build(&DefPath::from_full("app@1/main/main").unwrap(), &options)
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .executable
+}
+
+fn core_runtime(backend: Backend, name: &str, root_limit: u64, grants: u64, exit: i32) {
+    let dir = tempfile::tempdir().unwrap();
+    let executable = build(backend, dir.path(), &runtime_source(name), |o| {
+        o.instance_limit = 64;
+        o.root_limit = root_limit;
+        o.grant_mask = grants;
+    });
+    let output = Command::new(executable).output().unwrap();
+    assert_eq!(output.status.code(), Some(exit), "{name}: {output:?}");
+    assert!(output.stdout.is_empty(), "{name}: {output:?}");
+    if exit == 101 {
+        assert!(output.stderr.starts_with(b"Bounds"), "{name}: {output:?}");
+    } else {
+        assert!(output.stderr.is_empty(), "{name}: {output:?}");
+    }
+}
+
+fn core_operations(backend: Backend) {
+    for (name, root_limit, grants, exit) in [
+        ("core-channel-fifo", 1_048_576, 0, 0),
+        ("core-channel-full-closed", 1_048_576, 0, 0),
+        ("core-channel-capacity", 380, 0, 0),
+        ("core-channel-zero-bounds", 1_048_576, 0, 101),
+        ("core-spawn-scalar", 1_048_576, 1 << 9, 0),
+        ("core-spawn-unit", 1_048_576, 1 << 9, 0),
+        ("core-spawn-aggregate", 1_048_576, 1 << 9, 0),
+        ("core-spawn-capacity", 647, 1 << 9, 0),
+        ("core-join-failed", 1_048_576, 1 << 9, 0),
+        ("core-cancel-check", 1_048_576, 1 << 9, 0),
+        ("core-helper-root-refund", 1_048_576, 1 << 9, 0),
+        ("core-arc-share-refund", 1_048_576, 1 << 9, 0),
+        ("core-arc-pending-refund", 1_048_576, 1 << 9, 0),
     ] {
-        let polls = "task.check_cancel(); ".repeat(64);
-        cases.push((
-            name,
-            format!("fn child(take x:u64) -> u64 {{ x }}\nfn room() -> u64 {{ let attempt = isolate(fn() {{ let (tx,rx): (Sender[u64], Receiver[u64]) = channel.new(18446744073709551615u64); let _ = take tx; let _ = take rx; }}); let Ok(Error(take causes)) = take attempt else {{ return 0u64 }}; for c in causes {{ return match c.kind {{ Capacity(k) => k.available, _ => 0u64 }} }}; 0u64 }}\npub fn main(tasks:Tasks) -> Result[(), Exit] {{ let a = arc.new(7u64); let h = task.spawn(tasks,bytes 64,41u64,child); {polls}{share}let first = room(); let second = room(); let _ = result.unwrap(task.join(take h)); if second - first == {expected}u64 {{ Ok(()) }} else {{ Error(Exit(status:1)) }} }}"),
-            (1_048_576, 1 << 9),
-            0,
-        ));
+        core_runtime(backend, name, root_limit, grants, exit);
     }
-    let mut failures = vec![];
-    for (name, source, (limit, grant_mask), exit) in cases {
-        let source = source.as_str();
-        let dir = tempfile::tempdir().unwrap();
-        let mut request = source_request(source, dir.path());
-        request.inputs.packages[1] =
-            PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-        let product = Driver::new(hirsel_compiler_id::IDENTITY)
-            .check(request, &mut Meter::new(false))
-            .unwrap();
-        let entry = DefPath::from_full("app@1/main/main").unwrap();
-        let mut options = core_ops_options(backend, dir.path());
-        options.root_limit = limit;
-        options.grant_mask = grant_mask;
-        let built = match product.build(&entry, &options) {
-            Ok(built) => built,
-            Err(e) => {
-                failures.push(format!("{name}: {e}"));
-                continue;
-            }
-        };
-        let outcome = Command::new(&built.executable).output().unwrap();
-        if outcome.status.code() != Some(exit)
-            || !outcome.stdout.is_empty()
-            || (exit == 0 && !outcome.stderr.is_empty())
-            || (exit == 101 && !outcome.stderr.starts_with(b"Bounds"))
-        {
-            failures.push(format!(
-                "{name}: expected exit {exit}, got {:?}, stdout {:?}, stderr {:?}",
-                outcome.status.code(),
-                outcome.stdout,
-                String::from_utf8_lossy(&outcome.stderr)
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -153,85 +85,22 @@ fn core_operations_llvm() {
 }
 
 fn counted_operations(backend: Backend) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    const SEEN: &str = "fn seen(take attempt: Result[Result[u64, Causes], Capacity]) -> u64 { let Ok(Error(take causes)) = take attempt else { return 0u64 }; for c in causes { return match c.kind { Capacity(k) => k.requested*10000u64+k.available*100u64, _ => 1u64 } }; 2u64 }\n";
-    let mut vectors = vec![
-        (
-            "fn run() -> u64 { box.unbox(box.new(7u64)) }".to_owned(),
-            8,
-            7,
-        ),
-        (
-            "fn run() -> u64 { box.unbox(box.new(())); 7u64 }".to_owned(),
-            0,
-            7,
-        ),
-        (
-            format!(
-                "{SEEN}fn run() -> u64 {{ seen(isolate(fn() -> u64 {{ box.unbox(box.new(7u64)) }})) }}"
-            ),
-            7 + 32,
-            80700,
-        ),
-        (
-            format!(
-                "{SEEN}fn run() -> u64 {{ seen(isolate(fn() -> u64 {{ match (bound bytes 0 {{ box.unbox(box.new(7u64)) }}) {{ Ok(v) => v, Error(_) => 3u64 }} }})) }}"
-            ),
-            1000,
-            80000,
-        ),
-        (
-            format!(
-                "resource type R:send {{ a:u64,b:u64 }}\n{SEEN}fn run() -> u64 {{ seen(isolate(fn() -> u64 {{ let (tx,rx): (Sender[R], Receiver[R]) = channel.new(1); let _ = take tx; let _ = take rx; 0u64 }})) }}"
-            ),
-            71 + 32,
-            727100,
-        ),
-        (
-            format!(
-                "resource type R:send {{ a:u64,b:u64 }}\n{SEEN}fn run() -> u64 {{ seen(isolate(fn() -> u64 {{ let r = result.unwrap(R(a:7u64,b:11u64)); let b = box.new(take r); let R(a:x,b:y) = box.unbox(take b); x+y }})) }}"
-            ),
-            55 + 32,
-            80700,
-        ),
-    ];
-    for (module, ty) in [("rc", "Rc"), ("arc", "Arc")] {
-        vectors.push((format!("fn end(take h:{ty}[u64]) {{}}\nfn run() -> u64 {{ let h = {module}.new(7u64); let other = {module}.share(h); let last = match {module}.try_unwrap(take h) {{ Ok(_) => return 0u64, Error(take back) => back }}; end(take other); result.unwrap({module}.try_unwrap(take last)) }}"),16,7));
-        vectors.push((format!("type Data:shareable+send {{ a:u8,b:Box[u64] }}\n{SEEN}fn run() -> u64 {{ seen(isolate(fn() -> u64 {{ let b = box.new(41u64); let data = Data(a:7u8,b:take b); let h = {module}.new(take data); let _ = take h; 0u64 }})) }}"),31 + 32,242300));
-        vectors.push((format!("fn run() -> u64 {{ let b = box.new(41u64); let h = {module}.new(take b); let first = result.unwrap({module}.try_unwrap(take h)); box.unbox(take first) }}"),24,41));
+    for (name, room) in [
+        ("counted-box-u64", 8),
+        ("counted-box-unit", 0),
+        ("counted-box-refusal", 7 + 32),
+        ("counted-box-bound-zero", 1000),
+        ("counted-channel-resource-refusal", 71 + 32),
+        ("counted-box-resource-refusal", 55 + 32),
+        ("counted-rc-unwrap", 16),
+        ("counted-rc-boxed-refusal", 31 + 32),
+        ("counted-rc-box", 24),
+        ("counted-arc-unwrap", 16),
+        ("counted-arc-boxed-refusal", 31 + 32),
+        ("counted-arc-box", 24),
+    ] {
+        core_runtime(backend, name, 288 + room, 0, 0);
     }
-    let mut failures = vec![];
-    for (source, room, expected) in vectors {
-        let source = format!(
-            "{source}\npub fn main() -> Result[(),Exit] {{ if run()=={expected}u64 {{ Ok(()) }} else {{ Error(Exit(status:1)) }} }}\n"
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let mut request = source_request(&source, dir.path());
-        request.inputs.packages[1] =
-            PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-        let product = Driver::new(hirsel_compiler_id::IDENTITY)
-            .check(request, &mut Meter::new(false))
-            .unwrap();
-        let entry = DefPath::from_full("app@1/main/main").unwrap();
-        let mut options = core_ops_options(backend, dir.path());
-        options.root_limit = 288 + room;
-        let built = match product.build(&entry, &options) {
-            Ok(built) => built,
-            Err(e) => {
-                failures.push(format!("{source}: {e}"));
-                continue;
-            }
-        };
-        let output = Command::new(&built.executable).output().unwrap();
-        if !output.status.success() || !output.stdout.is_empty() || !output.stderr.is_empty() {
-            failures.push(format!(
-                "{source}: exit {:?}, stderr {:?}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -246,7 +115,6 @@ fn counted_operations_llvm() {
 }
 
 fn args_operations(backend: Backend, len_only: bool) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for (name, argv) in [
         ("args-len", vec![]),
         ("args-empty", vec![]),
@@ -256,19 +124,10 @@ fn args_operations(backend: Backend, len_only: bool) {
             continue;
         }
         let dir = tempfile::tempdir().unwrap();
-        let source =
-            std::fs::read_to_string(root.join(format!("core/front/runtime/{name}.hirsel")))
-                .unwrap();
-        let mut request = source_request(&source, dir.path());
-        request.inputs.packages[1] =
-            PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-        let product = Driver::new(hirsel_compiler_id::IDENTITY)
-            .check(request, &mut Meter::new(false))
-            .unwrap();
-        let entry = DefPath::from_full("app@1/main/main").unwrap();
-        let options = core_ops_options(backend, dir.path());
-        let built = product.build(&entry, &options).unwrap();
-        let result = Command::new(built.executable).args(argv).output().unwrap();
+        let executable = build(backend, dir.path(), &runtime_source(name), |o| {
+            o.instance_limit = 64
+        });
+        let result = Command::new(executable).args(argv).output().unwrap();
         assert_eq!(
             result.status.code(),
             Some(0),
@@ -306,7 +165,6 @@ fn args_values_llvm() {
 fn stream_operations(backend: Backend) {
     use std::os::{fd::OwnedFd, unix::net::UnixStream};
     use std::process::Stdio;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for (name, argv, stdout, stderr, closed, mask) in [
         ("streams", vec![], "out", "err", 0, (1 << 4) | (1 << 5)),
         (
@@ -325,20 +183,11 @@ fn stream_operations(backend: Backend) {
         ("stderr-cancel", vec![], "", "", 0, (1 << 5) | (1 << 9)),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let source =
-            std::fs::read_to_string(root.join(format!("core/front/runtime/{name}.hirsel")))
-                .unwrap();
-        let mut request = source_request(&source, dir.path());
-        request.inputs.packages[1] =
-            PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-        let product = Driver::new(hirsel_compiler_id::IDENTITY)
-            .check(request, &mut Meter::new(false))
-            .unwrap();
-        let entry = DefPath::from_full("app@1/main/main").unwrap();
-        let mut options = core_ops_options(backend, dir.path());
-        options.grant_mask = mask;
-        let built = product.build(&entry, &options).unwrap();
-        let mut command = Command::new(built.executable);
+        let executable = build(backend, dir.path(), &runtime_source(name), |o| {
+            o.instance_limit = 64;
+            o.grant_mask = mask;
+        });
+        let mut command = Command::new(executable);
         command.args(argv);
         if closed != 0 {
             let (writer, reader) = UnixStream::pair().unwrap();
@@ -373,22 +222,18 @@ fn stream_operations_llvm() {
 }
 
 fn stdout_line_alloc(backend: Backend) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempfile::tempdir().unwrap();
-    let source =
-        std::fs::read_to_string(root.join("core/front/runtime/stdout-line-alloc.hirsel")).unwrap();
-    let mut request = source_request(&source, dir.path());
-    request.inputs.packages[1] =
-        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(request, &mut Meter::new(false))
-        .unwrap();
-    let entry = DefPath::from_full("app@1/main/main").unwrap();
-    let mut options = core_ops_options(backend, dir.path());
-    options.root_limit = 288 + 296 + 32 + 16;
-    options.grant_mask = (1 << 4) | (1 << 9);
-    let built = product.build(&entry, &options).unwrap();
-    let output = Command::new(built.executable).output().unwrap();
+    let executable = build(
+        backend,
+        dir.path(),
+        &runtime_source("stdout-line-alloc"),
+        |o| {
+            o.instance_limit = 64;
+            o.root_limit = 288 + 296 + 32 + 16;
+            o.grant_mask = (1 << 4) | (1 << 9);
+        },
+    );
+    let output = Command::new(executable).output().unwrap();
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -410,21 +255,17 @@ fn stdout_line_alloc_llvm() {
 }
 
 fn stdout_line_tasks(backend: Backend) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempfile::tempdir().unwrap();
-    let source =
-        std::fs::read_to_string(root.join("core/front/runtime/stdout-line-tasks.hirsel")).unwrap();
-    let mut request = source_request(&source, dir.path());
-    request.inputs.packages[1] =
-        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(request, &mut Meter::new(false))
-        .unwrap();
-    let entry = DefPath::from_full("app@1/main/main").unwrap();
-    let mut options = core_ops_options(backend, dir.path());
-    options.grant_mask = (1 << 4) | (1 << 9);
-    let built = product.build(&entry, &options).unwrap();
-    let output = Command::new(built.executable).output().unwrap();
+    let executable = build(
+        backend,
+        dir.path(),
+        &runtime_source("stdout-line-tasks"),
+        |o| {
+            o.instance_limit = 64;
+            o.grant_mask = (1 << 4) | (1 << 9);
+        },
+    );
+    let output = Command::new(executable).output().unwrap();
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -457,24 +298,22 @@ fn stdout_line_tasks_llvm() {
 }
 
 fn finalizer_cancel(backend: Backend, optimize: bool) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempfile::tempdir().unwrap();
-    let mut request = source_request(include_str!("finalizer_cancel.hirsel"), dir.path());
-    request.inputs.packages[1] =
-        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(request, &mut Meter::new(false))
-        .unwrap();
-    let entry = DefPath::from_full("app@1/main/main").unwrap();
-    let mut options = core_ops_options(backend, dir.path());
-    options.codegen = hirsel_core_ids::CodegenProfile::native_default(optimize);
-    options.grant_mask = ["Clock", "Stdout", "Tasks"]
-        .into_iter()
-        .fold(0, |mask, kind| {
-            mask | 1 << hirsel_pkg::grant::kind(kind).unwrap()
-        });
-    let built = product.build(&entry, &options).unwrap();
-    let output = Command::new(built.executable).output().unwrap();
+    let executable = build(
+        backend,
+        dir.path(),
+        include_str!("finalizer_cancel.hirsel"),
+        |o| {
+            o.instance_limit = 64;
+            o.codegen = hirsel_core_ids::CodegenProfile::native_default(optimize);
+            o.grant_mask = ["Clock", "Stdout", "Tasks"]
+                .into_iter()
+                .fold(0, |mask, kind| {
+                    mask | 1 << hirsel_pkg::grant::kind(kind).unwrap()
+                });
+        },
+    );
+    let output = Command::new(executable).output().unwrap();
     assert_eq!(
         (output.status.code(), output.stdout.as_slice()),
         (Some(0), b"BDJ".as_slice()),
@@ -661,54 +500,46 @@ fn bodied_core_operations_cranelift() {
 fn bodied_core_operations_llvm() {
     bodied_core_operations(Backend::Llvm);
 }
-fn causes_iteration_kind(backend: Backend) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+fn body_case(backend: Backend, source: &str, grants: u64) {
     let dir = tempfile::tempdir().unwrap();
-    let source = include_str!("../../../../core/front/cases/body/causes-kind.hirsel");
-    let mut request = source_request(source, dir.path());
-    request.inputs.packages[1] =
-        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(request, &mut Meter::new(false))
-        .unwrap();
-    let mut options = native_options(backend, dir.path());
-    options.grant_mask = 1 << 9;
-    let entry = DefPath::from_full("app@1/main/main").unwrap();
-    let built = product.build(&entry, &options).unwrap();
-    run_clean(&built.executable, 0);
+    run_clean(
+        &build(backend, dir.path(), source, |o| o.grant_mask = grants),
+        0,
+    );
 }
+
 #[test]
 #[ignore = "explicit native integration target"]
 fn causes_iteration_kind_cranelift() {
-    causes_iteration_kind(Backend::Cranelift);
+    body_case(
+        Backend::Cranelift,
+        include_str!("../../../../core/front/cases/body/causes-kind.hirsel"),
+        1 << 9,
+    );
 }
 #[test]
 #[ignore = "explicit native integration target"]
 fn causes_iteration_kind_llvm() {
-    causes_iteration_kind(Backend::Llvm);
+    body_case(
+        Backend::Llvm,
+        include_str!("../../../../core/front/cases/body/causes-kind.hirsel"),
+        1 << 9,
+    );
 }
 
 fn stream_partial_progress(backend: Backend) {
     use std::io::Read;
     use std::os::{fd::OwnedFd, unix::net::UnixStream};
     use std::process::Stdio;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempfile::tempdir().unwrap();
     let payload = "x".repeat(1_048_576);
     let source = format!(
         "pub fn main(out:Stdout) -> Result[(),Exit] {{ match stdout.write(out,\"{payload}\") {{ Ok(()) => Error(Exit(status:1)), Error(e) => if e.written==0u64 || e.written>=1048576u64 {{ Error(Exit(status:2)) }} else {{ match e.error {{ Closed => Ok(()), _ => Error(Exit(status:3)) }} }} }} }}"
     );
-    let mut request = source_request(&source, dir.path());
-    request.inputs.packages[1] =
-        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(request, &mut Meter::new(false))
-        .unwrap();
-    let entry = DefPath::from_full("app@1/main/main").unwrap();
-    let mut options = native_options(backend, dir.path());
-    options.grant_mask = 1 << 4;
-    options.root_limit = 288;
-    let built = product.build(&entry, &options).unwrap();
+    let executable = build(backend, dir.path(), &source, |o| {
+        o.grant_mask = 1 << 4;
+        o.root_limit = 288;
+    });
     let (writer, mut reader) = UnixStream::pair().unwrap();
     let reading = std::thread::spawn(move || {
         let mut byte = [0];
@@ -716,7 +547,7 @@ fn stream_partial_progress(backend: Backend) {
         assert_eq!(byte, [b'x']);
     });
     let fd: OwnedFd = writer.into();
-    let output = Command::new(built.executable)
+    let output = Command::new(executable)
         .stdout(Stdio::from(fd))
         .output()
         .unwrap();
@@ -739,109 +570,75 @@ fn stream_partial_progress_cranelift() {
 fn stream_partial_progress_llvm() {
     stream_partial_progress(Backend::Llvm);
 }
-fn aggregate_constants(backend: Backend) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = tempfile::tempdir().unwrap();
-    let source = include_str!("../../../../core/front/cases/body/constant-aggregates.hirsel");
-    let mut request = source_request(source, dir.path());
-    request.inputs.packages[1] =
-        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(request, &mut Meter::new(false))
-        .unwrap();
-    let options = native_options(backend, dir.path());
-    let entry = DefPath::from_full("app@1/main/main").unwrap();
-    let built = product.build(&entry, &options).unwrap();
-    run_clean(&built.executable, 0);
-}
 #[test]
 #[ignore = "explicit native integration target"]
 fn aggregate_constants_cranelift() {
-    aggregate_constants(Backend::Cranelift);
+    body_case(
+        Backend::Cranelift,
+        include_str!("../../../../core/front/cases/body/constant-aggregates.hirsel"),
+        0,
+    );
 }
 #[test]
 #[ignore = "explicit native integration target"]
 fn aggregate_constants_llvm() {
-    aggregate_constants(Backend::Llvm);
-}
-
-fn packed_private_arrays(backend: Backend) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = tempfile::tempdir().unwrap();
-    let source = include_str!("../../../../core/front/cases/body/span-private-array.hirsel");
-    let mut request = source_request(source, dir.path());
-    request.inputs.packages[1] =
-        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(request, &mut Meter::new(false))
-        .unwrap();
-    let entry = DefPath::from_full("app@1/main/main").unwrap();
-    let built = product
-        .build(&entry, &native_options(backend, dir.path()))
-        .unwrap();
-    run_clean(&built.executable, 0);
+    body_case(
+        Backend::Llvm,
+        include_str!("../../../../core/front/cases/body/constant-aggregates.hirsel"),
+        0,
+    );
 }
 #[test]
 #[ignore = "explicit native integration target"]
 fn packed_private_arrays_cranelift() {
-    packed_private_arrays(Backend::Cranelift);
+    body_case(
+        Backend::Cranelift,
+        include_str!("../../../../core/front/cases/body/span-private-array.hirsel"),
+        0,
+    );
 }
 #[test]
 #[ignore = "explicit native integration target"]
 fn packed_private_arrays_llvm() {
-    packed_private_arrays(Backend::Llvm);
-}
-
-fn packed_escaping(backend: Backend) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = tempfile::tempdir().unwrap();
-    let source = include_str!("../../../../core/front/cases/body/packed-escaping.hirsel");
-    let mut request = source_request(source, dir.path());
-    request.inputs.packages[1] =
-        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(request, &mut Meter::new(false))
-        .unwrap();
-    let entry = DefPath::from_full("app@1/main/main").unwrap();
-    let built = product
-        .build(&entry, &native_options(backend, dir.path()))
-        .unwrap();
-    run_clean(&built.executable, 0);
+    body_case(
+        Backend::Llvm,
+        include_str!("../../../../core/front/cases/body/span-private-array.hirsel"),
+        0,
+    );
 }
 #[test]
 #[ignore = "explicit native integration target"]
 fn packed_escaping_cranelift() {
-    packed_escaping(Backend::Cranelift);
+    body_case(
+        Backend::Cranelift,
+        include_str!("../../../../core/front/cases/body/packed-escaping.hirsel"),
+        0,
+    );
 }
 #[test]
 #[ignore = "explicit native integration target"]
 fn packed_escaping_llvm() {
-    packed_escaping(Backend::Llvm);
-}
-
-fn packed_private_variants(backend: Backend) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = tempfile::tempdir().unwrap();
-    let source = include_str!("../../../../core/front/cases/body/span-private-variant.hirsel");
-    let mut request = source_request(source, dir.path());
-    request.inputs.packages[1] =
-        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(request, &mut Meter::new(false))
-        .unwrap();
-    let entry = DefPath::from_full("app@1/main/main").unwrap();
-    let built = product
-        .build(&entry, &native_options(backend, dir.path()))
-        .unwrap();
-    run_clean(&built.executable, 0);
+    body_case(
+        Backend::Llvm,
+        include_str!("../../../../core/front/cases/body/packed-escaping.hirsel"),
+        0,
+    );
 }
 #[test]
 #[ignore = "explicit native integration target"]
 fn packed_private_variants_cranelift() {
-    packed_private_variants(Backend::Cranelift);
+    body_case(
+        Backend::Cranelift,
+        include_str!("../../../../core/front/cases/body/span-private-variant.hirsel"),
+        0,
+    );
 }
 #[test]
 #[ignore = "explicit native integration target"]
 fn packed_private_variants_llvm() {
-    packed_private_variants(Backend::Llvm);
+    body_case(
+        Backend::Llvm,
+        include_str!("../../../../core/front/cases/body/span-private-variant.hirsel"),
+        0,
+    );
 }
