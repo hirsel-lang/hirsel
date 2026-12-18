@@ -296,6 +296,42 @@ def _build_binder(
     return data
 
 
+def _stage_generated_units(root: Path, cache) -> dict[Path, str]:
+    """Ensure the three generated compiler units exist and are verified before fingerprinting."""
+    _ensure_paths()
+    import diag_catalogue
+    import lock_witness
+    from tools.compiler_cycle.errors import Refused
+
+    witness_src = root / lock_witness.WITNESS_REL
+    if witness_src.is_symlink() or not witness_src.is_file():
+        raise Refused(f"missing or non-regular lock witness input: {witness_src}")
+    for rel, label in (
+        (diag_catalogue.UNIT_STAGED_REL, "diagnostic unit"),
+        (diag_catalogue.LINKS_STAGED_REL, "rule links unit"),
+        (lock_witness.UNIT_STAGED_REL, "lock witness unit"),
+    ):
+        dest = root / rel
+        if dest.is_symlink():
+            raise Refused(f"symlinked {label}: {dest}")
+        if dest.exists() and not dest.is_file():
+            raise Refused(f"expected a regular {label} file: {dest}")
+    try:
+        diag_sha, links_sha = diag_catalogue.stage_units(root, cache=cache)
+        witness_dest, witness_sha = lock_witness.stage_unit(root)
+    except (OSError, ValueError, SystemExit) as exc:
+        raise Refused(str(exc)) from exc
+    staged = {
+        root / diag_catalogue.UNIT_STAGED_REL: diag_sha,
+        root / diag_catalogue.LINKS_STAGED_REL: links_sha,
+        witness_dest: witness_sha,
+    }
+    for path, expected in staged.items():
+        if _sha256_bytes(_read_regular_nofollow(path)) != expected:
+            raise Refused(f"generated compiler unit changed after staging: {path}")
+    return staged
+
+
 def build_all(root: Path = ROOT, *, cache_root: Path | None = None) -> dict[str, tuple[bytes, str, str, bool]]:
     """Return {tool: (binary_bytes, binary_sha256, inputs_sha256, cache_hit)} via NativeBuildCache."""
     _ensure_paths()
@@ -304,11 +340,13 @@ def build_all(root: Path = ROOT, *, cache_root: Path | None = None) -> dict[str,
     from tools.compiler_cycle.errors import Refused
     from tools.compiler_cycle.seed import read_sources
 
-    compiler_manifest, _ = read_sources(root / "compiler")
-    compiler_hex = compiler_manifest["manifest_sha256"]
-    expected_inputs = {name: inputs_fingerprint(root, name) for name in TOOLS}
-
-    with NativeBuildCache.open(cache_root) as cache, tempfile.TemporaryDirectory(prefix="hirsel-source-tools-") as tmp:
+    with NativeBuildCache.open(cache_root, repo=root) as cache, tempfile.TemporaryDirectory(
+        prefix="hirsel-source-tools-"
+    ) as tmp:
+        generated = _stage_generated_units(root, cache)
+        compiler_manifest, _ = read_sources(root / "compiler")
+        compiler_hex = compiler_manifest["manifest_sha256"]
+        expected_inputs = {name: inputs_fingerprint(root, name) for name in TOOLS}
         work = Path(tmp)
         os.chmod(work, 0o700)
         dev_work = work / "dev"
@@ -362,6 +400,9 @@ def build_all(root: Path = ROOT, *, cache_root: Path | None = None) -> dict[str,
                 tool_spec(name, expected_inputs[name]), producer=loaded, builder=build_fixture(name, pkg_rel)
             )
 
+    for path, expected in generated.items():
+        if _sha256_bytes(_read_regular_nofollow(path)) != expected:
+            raise Refused(f"generated compiler unit changed during build or lookup: {path}")
     for role in TOOLS:
         res = results[role]
         if inputs_fingerprint(root, role) != expected_inputs[role]:

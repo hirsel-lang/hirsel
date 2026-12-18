@@ -371,13 +371,17 @@ def stage_units(root: Path = ROOT, *, cache=None) -> tuple[str, str]:
     dest = root / UNIT_STAGED_REL
     if dest.is_symlink():
         raise Refused(f"symlinked diagnostic unit: {dest}")
+    if dest.exists() and not dest.is_file():
+        raise Refused(f"expected a regular diagnostic unit file: {dest}")
     links = root / LINKS_STAGED_REL
     if links.is_symlink():
         raise Refused(f"symlinked rule links: {links}")
+    if links.exists() and not links.is_file():
+        raise Refused(f"expected a regular rule links file: {links}")
     if cache is not None:
         data = explain_data_cached(cache, root)
     else:
-        with NativeBuildCache.open() as build_cache:
+        with NativeBuildCache.open(repo=root) as build_cache:
             data = explain_data_cached(build_cache, root)
     digest = sha256_bytes(data)
     linked = rule_links_unit(data)

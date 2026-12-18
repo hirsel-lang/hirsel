@@ -1,7 +1,10 @@
 """Verify and emit the checked Hirsel unit carrying the pinned pkg_v1.Lock witness envelope."""
 import hashlib
+import os
 from pathlib import Path
+import stat
 import struct
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 WITNESS_REL = Path("crates/hirsel-config-schema/rules/pkg_v1.Lock.witness")
@@ -22,7 +25,19 @@ def _of_parts(domain: bytes, *parts: bytes) -> str:
 def open_envelope(root: Path = ROOT) -> bytes:
     """Read, seal-verify, and return the raw witness envelope from pkg_v1.Lock.witness."""
     path = root / WITNESS_REL
-    raw = path.read_bytes()
+    if path.is_symlink():
+        raise ValueError(f"{path}: symlinked witness input")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise ValueError(f"{path}: cannot open witness input: {exc}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path}: expected a regular witness file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read()
+    finally:
+        os.close(fd)
     parts = raw.split(b"\n", 3)
     if len(parts) != 4 or parts[0] != VERSION:
         raise ValueError(f"{path}: expected {VERSION.decode()} header")
@@ -63,18 +78,27 @@ def unit_bytes(root: Path = ROOT) -> bytes:
 
 def stage_unit(root: Path = ROOT) -> tuple[Path, str]:
     """Ensure compiler/hirsel-cli-args/lock_witness_data.hirsel holds the verified unit."""
+    dest = root / UNIT_STAGED_REL
+    if dest.is_symlink():
+        raise ValueError(f"{dest}: symlinked lock witness unit")
+    if dest.exists() and not dest.is_file():
+        raise ValueError(f"{dest}: expected a regular lock witness unit file")
     data = unit_bytes(root)
     digest = hashlib.sha256(data).hexdigest()
-    dest = root / UNIT_STAGED_REL
     if dest.is_file() and not dest.is_symlink() and dest.read_bytes() == data:
         return dest, digest
-    tmp = dest.with_suffix(".hirsel.tmp")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp.write_bytes(data)
-    tmp.chmod(0o444)
-    if dest.exists() or dest.is_symlink():
-        dest.chmod(0o644) if not dest.is_symlink() else None
-    tmp.replace(dest)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=dest.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o444)
+            os.fsync(stream.fileno())
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
     return dest, digest
 
 
