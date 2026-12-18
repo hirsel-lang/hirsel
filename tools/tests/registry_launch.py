@@ -55,6 +55,7 @@ CASES = (
     "net_host/depot_launch_keeps_its_paid_scope_separate",
     "net_host/release_binds_each_hop_before_issuance",
     "net_host/catalog_requires_owned_profile_system_and_no_proxy",
+    "net_host/package_hops_require_the_selected_kind_and_exact_url",
 )
 
 
@@ -65,8 +66,8 @@ def registry_probe(laws):
     calls = "".join(f"    let Ok(()) = {name}() else {{ return {code} }}\n"
                     for code, name in enumerate(names, 11))
     return (b"\npub fn test_registry() -> i64 {\n" + calls.encode()
-            + b"    let Ok(()) = refused_depot_install() else { return 16 }\n"
-            + b"    let Ok(()) = refused_unpaid_install() else { return 17 }\n    exercise()\n}\n")
+            + b"    let Ok(()) = refused_depot_install() else { return 17 }\n"
+            + b"    let Ok(()) = refused_unpaid_install() else { return 18 }\n    exercise()\n}\n")
 
 
 def client_sources():
@@ -143,6 +144,8 @@ def verify(cache, work):
         assert edit["work"]["compile"]["compiled"] == 1
         execute("missing", b"", None)
         execute("changed", owner.replace(b"fn activate_registry(", b"fn changed_registry("), None)
+        execute("changed_archive", owner.replace(b"fn activate_archive(", b"fn changed_archive("), None)
+        execute("changed_git", owner.replace(b"fn activate_git(", b"fn changed_git("), None)
         execute("changed_depot", owner.replace(b"fn activate_depot(", b"fn changed_depot("), None)
         execute("changed_release", owner.replace(b"fn activate_release(", b"fn changed_release("), None)
         execute("changed_place", owner.replace(b"fn activate_place(", b"fn changed_place("), None)
@@ -155,6 +158,7 @@ def verify(cache, work):
         for label, probe_name, binding in (
             ("absent", "paid_registry_probe", b""),
             ("registry", "paid_registry_probe", dispatch),
+            ("stream", "paid_stream_probe", dispatch),
             ("catalog", "paid_catalog_probe", dispatch),
         ):
             entry = (
