@@ -44,21 +44,6 @@ fn lazy_failure_expressions() {
 }
 
 #[test]
-fn guarded_pattern_selection() {
-    let dir = hirsel_core_program_tests::repo().join("core/front/cases/patterns");
-    check_run_cases(
-        [
-            "if-let-guard",
-            "or-pattern",
-            "or-pattern-product",
-            "or-pattern-slots",
-        ]
-        .map(|case| dir.join(format!("{case}.hirsel")))
-        .into(),
-    );
-}
-
-#[test]
 fn failure_sites_in_dev_and_speed() {
     check_failure_sites();
 }
@@ -368,11 +353,4 @@ int main(void) {{ assert(hirsel_core_run(wire_config(),entry)==0); return 0; }}
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-#[test]
-fn record_move_update() {
-    check_run_cases(vec![
-        hirsel_core_program_tests::repo().join("core/front/cases/own/record-move-update.hirsel"),
-    ]);
 }

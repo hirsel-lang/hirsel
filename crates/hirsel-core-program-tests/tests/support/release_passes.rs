@@ -110,19 +110,6 @@ fn check_result_case_reachability(
 }
 
 #[test]
-fn inline_list() {
-    let source = include_str!("../../../../core/front/cases/body/inline-list.hirsel");
-    let (program, names) = hirsel_core_program_tests::SourceProgram::lower(source, None);
-    let cases: Vec<_> = source
-        .lines()
-        .filter_map(|line| line.strip_prefix("// expect: run "))
-        .map(|run| front_case(&program, &names, run))
-        .collect();
-    assert_eq!(cases.len(), 14);
-    agree_cases(&program, &cases, false);
-}
-
-#[test]
 fn every_front_run_case_survives_the_release_passes() {
     use hirsel_core_ir::{returnable, step_contexts};
     let (mut count, mut executable, mut native, mut open) = (0, 0, 0, 0);
@@ -412,19 +399,6 @@ fn compare_loop_prefixes(inputs: &[(u32, u64, u64)]) {
             assert_eq!(native.sites, sites, "{:?}", case.args);
         }
     }
-}
-
-#[test]
-fn spawned_unit_round_trip_matches_evaluator() {
-    let source =
-        include_str!("../../../../core/front/cases/body/unit-connection-round-trip.hirsel");
-    let (module, names) = hirsel_core_program_tests::SourceProgram::lower(source, Some("main"));
-    let run = source
-        .lines()
-        .find_map(|line| line.strip_prefix("// expect: run "))
-        .unwrap();
-    let case = front_case(&module, &names, run);
-    agree_cases(&module, &[case], false);
 }
 
 #[test]

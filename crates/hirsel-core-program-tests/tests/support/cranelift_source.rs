@@ -13,23 +13,6 @@ impl NativeInput for hirsel_core_program_tests::SourceProgram {
         self.sites.clone()
     }
 }
-#[test]
-fn spawned_unit_round_trip_matches_evaluator() {
-    let source =
-        include_str!("../../../../core/front/cases/body/unit-connection-round-trip.hirsel");
-    let (module, names) = hirsel_core_program_tests::SourceProgram::lower(source, None);
-    let runs = front_runs(&module, &names, source);
-    assert_eq!(runs.len(), 1);
-    execute_reports_checked(
-        &module,
-        &runs,
-        false,
-        1_000_000,
-        None,
-        None,
-        NativeCheck::Source,
-    );
-}
 fn check_front_end_run_cases() {
     check_run_cases(front_run_paths());
 }
