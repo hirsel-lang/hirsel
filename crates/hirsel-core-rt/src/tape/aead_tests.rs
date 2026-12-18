@@ -228,7 +228,7 @@ fn aead_grant_uses_and_refusals_record_and_replay() {
                 SEALED_NONCE,
                 nonce_hex.as_bytes(),
             ] {
-                assert!(!store.file().windows(key.len()).any(|window| window == key));
+                assert_secret_absent(store.file(), key);
             }
             let delivery: Vec<_> = tape_frames(store.file())
                 .into_iter()

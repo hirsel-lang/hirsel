@@ -145,7 +145,7 @@ fn fleet_ticket_keys_and_psks_stay_off_tape() {
         });
         if mode == Mode::Record {
             for (i, bytes) in materials.iter().enumerate() {
-                assert!(!store.file().windows(bytes.len()).any(|part| part == bytes));
+                assert_secret_absent(store.file(), bytes);
                 std::fs::remove_file(dir.path().join(i.to_string())).unwrap();
             }
             let payloads = tape_frames(store.file())
@@ -293,12 +293,7 @@ fn unwrap_provenance_replays_without_laundering() {
             files.secret_mac_tape = None;
         });
         if mode == Mode::Record {
-            assert!(
-                !store
-                    .file()
-                    .windows(host_bytes.len())
-                    .any(|p| p == host_bytes)
-            );
+            assert_secret_absent(store.file(), &host_bytes);
             std::fs::remove_file(&path).unwrap();
         }
     }

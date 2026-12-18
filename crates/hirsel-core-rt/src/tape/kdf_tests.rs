@@ -281,12 +281,7 @@ fn kdf_grants_charge_before_issue_and_replay_without_keys() {
                 ),
             ] {
                 for absent in [raw, hex.as_bytes(), b64.as_bytes()] {
-                    assert!(
-                        !store
-                            .file()
-                            .windows(absent.len())
-                            .any(|window| window == absent)
-                    );
+                    assert_secret_absent(store.file(), absent);
                 }
             }
         }
@@ -471,7 +466,7 @@ fn no_key_in_recording() {
                 (SHA256_HEX, "P7hdAQ3FuNqrfBhwJxQ43g985oC7mX47eMTm3GgHBAw="),
             ] {
                 for absent in [&unhex(hex), hex.as_bytes(), base64.as_bytes()] {
-                    assert!(!tape.windows(absent.len()).any(|window| window == absent));
+                    assert_secret_absent(tape, absent);
                 }
             }
         }

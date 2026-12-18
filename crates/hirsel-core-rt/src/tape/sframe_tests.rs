@@ -155,7 +155,7 @@ fn sframe_send_import_replays_without_its_key() {
         unhex(KID5_KEY),
         unhex(KID5_SALT),
     ] {
-        assert!(!file.windows(secret.len()).any(|w| w == secret));
+        assert_secret_absent(file, &secret);
     }
     assert!(super::test_frames::tape_frames(file).iter().any(|frame| {
         matches!(frame, Frame::Op { op: MEDIA_CAPTURE, out, .. } if out.status == Status::Error { tag: 4, code: 1 })

@@ -32,6 +32,13 @@ pub(super) const HAND: &[u8] = include_bytes!("testdata/hand-tape.bin");
 pub(super) const MODEL: &[u8] = include_bytes!("testdata/model-f4-tape.bin");
 pub(super) const XXH3: &[u8] = include_bytes!("testdata/xxh3.bin");
 
+pub(super) fn assert_secret_absent(tape: &[u8], marker: &[u8]) {
+    let contains = |data: &[u8]| data.windows(marker.len()).any(|part| part == marker);
+    assert!(!contains(tape), "secret material leaked onto tape");
+    let planted = [tape, marker, b"end"].concat();
+    assert!(contains(&planted), "missed planted secret material");
+}
+
 pub(in crate::tape) fn tape_frames(mut bytes: &[u8]) -> Vec<Frame> {
     let (mut blocks, _) = Blocks::open(|buf| bytes.read(buf)).unwrap();
     let mut decoder = Decoder::default();

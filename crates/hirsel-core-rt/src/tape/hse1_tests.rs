@@ -214,7 +214,7 @@ fn hse1_seal_and_open_record_and_replay_without_keys() {
             files.secret_mac_tape = None;
         });
         if mode == Mode::Record {
-            assert!(!store.file().windows(seed.len()).any(|w| w == seed));
+            assert_secret_absent(store.file(), &seed);
             std::fs::remove_file(&seed_path).unwrap();
         }
     }

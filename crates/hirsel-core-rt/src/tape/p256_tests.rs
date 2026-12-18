@@ -190,7 +190,7 @@ fn dark_key_sign_replays() {
         .collect();
     assert_eq!(generated, &[host_point.as_slice()]);
     let scalar = hex(P256_SCALAR);
-    assert!(!store.file().windows(scalar.len()).any(|s| s == scalar));
+    assert_secret_absent(store.file(), &scalar);
 }
 
 #[test]
