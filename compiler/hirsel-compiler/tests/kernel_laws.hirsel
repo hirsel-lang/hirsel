@@ -487,3 +487,71 @@ fn profile_arm_compare_abi_agrees_on_both_argument_pairs() -> Result[(), ()] {
     let Ok(_) = kernel_arm_plan(value) else { return Error(()) }
     Ok(())
 }
+
+// A sibling jump forwards the incoming C arguments and returns a raw signed
+// int. It must never acquire the comparison leaf's symbol or call relocation.
+@test
+fn profile_child_tail_cannot_be_serialized_as_compare() -> Result[(), ()] {
+    for (arch, code, field) in [
+        (member.X86_64Linux, b"\xe9\x00\x00\x00\x00", 1u64),
+        (member.Aarch64Linux, b"\x00\x00\x00\x14", 0u64),
+    ] {
+        let Error(_) = kernel_elf(code, field, arch, CompareImport) else { fail("child jump bound to memcmp") }
+    }
+    let link = ChildImportEdge(SignalChild)
+    assert(kernel_elf(b"\xe9\x01\x00\x00\x00", 1, member.X86_64Linux, link)
+        == Error("invalid child jump"))
+    assert(kernel_elf(b"\x00\x00\x00\x94", 0, member.Aarch64Linux, link)
+        == Error("invalid child jump"))
+    Ok(())
+}
+
+@test
+fn profile_child_tail_keeps_the_hidden_linux_abi_and_owner() -> Result[(), ()] {
+    let helper = "@private_kernel\nfn pidfd_open(p: UnreapedHelper) -> i32 noalloc { hs_pidfd_open(p) }\n"
+    let candidate = "@private_kernel\nfn pidfd_open(p: IsolatedCandidate) -> i32 noalloc { hs_pidfd_open(p) }\n"
+    let signal = pidfd_source("child: OwnedPidFd, sig: Signal", "hs_pidfd_send_signal(child, sig)")
+    let cases = [
+        (clone(helper), OpenHelper, b"hirsel_kernel_helper_open\x00", b"hs_pidfd_open\x00"),
+        (clone(candidate), OpenCandidate, b"hirsel_kernel_candidate_open\x00", b"hs_pidfd_open\x00"),
+        (signal, SignalChild, b"hirsel_kernel_child_signal\x00", b"hs_pidfd_send_signal\x00"),
+    ]
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let Ok(owner) = pidfd_check(helper, triple, OpenHelper, false) else { return Error(()) }
+        assert(pidfd_elf(candidate, triple, OpenCandidate, false, owner) == Error("stale child import"))
+        assert(pidfd_elf("\(helper)\n", triple, OpenHelper, false, owner) == Error("stale child import"))
+        assert(pidfd_elf(helper, triple, OpenHelper, true, owner) == Error("import outside signal policy"))
+        for (text, edge, entry, callee) in cases {
+            let Ok(key) = pidfd_check(text, triple, edge, false) else { return Error(()) }
+            let Ok(obj) = pidfd_elf(text, triple, edge, false, key) else { return Error(()) }
+            let table: u64 = list.word_le(obj, 40)
+            let code: u64 = list.word_le(obj, table + 64 + 24)
+            let size: u64 = list.word_le(obj, table + 64 + 32)
+            let rela: u64 = list.word_le(obj, table + 128 + 24)
+            let sym: u64 = list.word_le(obj, table + 192 + 24)
+            let names: u64 = list.word_le(obj, table + 256 + 24)
+            let def = names + int.widen::[u32, u64](list.word_le(obj, sym + 24))
+            let ext = names + int.widen::[u32, u64](list.word_le(obj, sym + 48))
+            assert(list.slice(obj, def, def + list.len(entry)) == entry)
+            assert(list.slice(obj, ext, ext + list.len(callee)) == callee)
+            assert(obj[sym + 29] == 2 && obj[sym + 53] == 2)
+            assert(list.word_le::[u16](obj, sym + 30) == 1)
+            assert(list.word_le::[u16](obj, sym + 54) == 0)
+            assert(list.word_le::[u64](obj, table + 128 + 32) == 24)
+            if triple == "x86_64-unknown-linux-gnu" {
+                // R_X86_64_PC32. Bias from the displacement to the end of JMP.
+                assert(list.slice(obj, code, code + size) == b"\xe9\x00\x00\x00\x00")
+                assert(list.word_le::[u64](obj, rela) == 1)
+                assert(list.word_le::[u64](obj, rela + 8) == (2u64 << 32) + 2)
+                assert(list.word_le::[i64](obj, rela + 16) == -4)
+            } else {
+                // R_AARCH64_JUMP26 preserves the original link register.
+                assert(list.slice(obj, code, code + size) == b"\x00\x00\x00\x14")
+                assert(list.word_le::[u64](obj, rela) == 0)
+                assert(list.word_le::[u64](obj, rela + 8) == (2u64 << 32) + 282)
+                assert(list.word_le::[i64](obj, rela + 16) == 0)
+            }
+        }
+    }
+    Ok(())
+}

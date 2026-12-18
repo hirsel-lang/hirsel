@@ -48,14 +48,13 @@ fn arm_member_elf(m: member.Member) -> Result[Bytes, String] {
         let pc = i * 4
         let word: u32 = list.word_le(m.bytes, pc)
         if e.insns[i] != pc
-            || (pc == at && word != 0x94000000)
             || (pc != at && word & 0xfc000000 == 0x94000000)
             || word & 0xfffffc1f == 0xd63f0000
             || (word == 0xd65f03c0) != (pc == e.returns[0]) {
             return Error("invalid kernel imports")
         }
     }
-    kernel_elf(m.bytes, at, member.Aarch64Linux)
+    kernel_elf(m.bytes, at, member.Aarch64Linux, CompareImport)
 }
 
 fn elf_section(
@@ -89,20 +88,84 @@ fn elf_name(mut names: Bytes, name: String) -> u32 {
     index
 }
 
-fn kernel_elf(code: Bytes, field: u64, target: member.Target) -> Result[Bytes, String] {
-    let (arch, kind, addend): (u16, u64, i64) = match target {
-        member.X86_64Linux => (62, 9, -4), // R_X86_64_GOTPCREL
-        member.Aarch64Linux => (183, 283, 0), // R_AARCH64_CALL26
+type KernelImport: key = CompareImport | ChildImportEdge(ChildEdge)
+
+// Same C argument registers and signed int result as the two hidden Linux
+// mechanisms. A sibling jump preserves the caller's return address and
+// forwards -errno unchanged. It never consults the thread's libc errno.
+fn pidfd_elf(
+    text: String,
+    triple: String,
+    edge: ChildEdge,
+    fault: bool,
+    admitted: ChildImport,
+) -> Result[Bytes, String] {
+    if pidfd_check(text, triple, edge, fault)? != admitted {
+        return Error("stale child import")
+    }
+    let link = ChildImportEdge(edge)
+    match admitted.target {
+        member.X86_64Linux => kernel_elf(b"\xe9\x00\x00\x00\x00", 1, admitted.target, link),
+        member.Aarch64Linux => {
+            let insn = aarch64.encode(aarch64.Branch(offset: 0)) ?=> |_| "invalid child jump"
+            let mut code: Bytes = list.new()
+            list.put_word_le(mut code, insn)
+            kernel_elf(code, 0, admitted.target, link)
+        }
+    }
+}
+
+fn kernel_elf(
+    code: Bytes,
+    field: u64,
+    target: member.Target,
+    leaf: KernelImport,
+) -> Result[Bytes, String] {
+    let (name, callee, hidden): (String, String, u8) = match leaf {
+        CompareImport => ("hirsel_core_compare_bytes", "memcmp", 0),
+        ChildImportEdge(OpenHelper) => ("hirsel_kernel_helper_open", "hs_pidfd_open", 2),
+        ChildImportEdge(OpenCandidate) => ("hirsel_kernel_candidate_open", "hs_pidfd_open", 2),
+        ChildImportEdge(SignalChild) => ("hirsel_kernel_child_signal", "hs_pidfd_send_signal", 2),
+    }
+    let size = list.len(code)
+    if field > size || size - field < 4 {
+        return Error("invalid kernel relocation")
+    }
+    let (arch, kind, addend): (u16, u64, i64) = match (target, leaf) {
+        (member.X86_64Linux, CompareImport) => {
+            if field < 2 || code[field - 2] != 0xff || code[field - 1] != 0x15
+                || list.word_le::[u32](code, field) != 0 {
+                return Error("invalid x86 kernel call")
+            }
+            (62, 9, -4) // R_X86_64_GOTPCREL
+        }
+        (member.X86_64Linux, ChildImportEdge(_)) => {
+            if field != 1 || code != b"\xe9\x00\x00\x00\x00" {
+                return Error("invalid child jump")
+            }
+            (62, 2, -4) // R_X86_64_PC32
+        }
+        (member.Aarch64Linux, CompareImport) => {
+            if field % 4 != 0 || list.word_le::[u32](code, field) != 0x94000000 {
+                return Error("invalid kernel imports")
+            }
+            (183, 283, 0) // R_AARCH64_CALL26
+        }
+        (member.Aarch64Linux, ChildImportEdge(_)) => {
+            if field != 0 || size != 4 || list.word_le::[u32](code, 0) != 0x14000000 {
+                return Error("invalid child jump")
+            }
+            (183, 282, 0) // R_AARCH64_JUMP26
+        }
     }
     let mut names: Bytes = [0]
-    let text = elf_name(mut names, ".text.hirsel_core_compare_bytes")
-    let rela = elf_name(mut names, ".rela.text.hirsel_core_compare_bytes")
+    let text = elf_name(mut names, ".text.\(name)")
+    let rela = elf_name(mut names, ".rela.text.\(name)")
     let sym = elf_name(mut names, ".symtab")
     let strings = elf_name(mut names, ".strtab")
     let stack = elf_name(mut names, ".note.GNU-stack")
-    let export = elf_name(mut names, "hirsel_core_compare_bytes")
-    let import = elf_name(mut names, "memcmp")
-    let size = list.len(code)
+    let export = elf_name(mut names, name)
+    let import = elf_name(mut names, callee)
     let relocations = (64 + size + 7) / 8 * 8
     let symbols = relocations + 24
     let table = symbols + 72
@@ -134,7 +197,8 @@ fn kernel_elf(code: Bytes, field: u64, target: member.Target) -> Result[Bytes, S
     list.put_word_le(mut b, size)
     list.put_word_le(mut b, import)
     list.push(mut b, 0x10)
-    list.fill(mut b, 19, 0)
+    list.push(mut b, hidden)
+    list.fill(mut b, 18, 0)
     list.append(mut b, names)
     list.fill(mut b, headers - list.len(b), 0)
     elf_section(mut b, 0, 0, 0, 0, 0, 0, 0, 0, 0)
