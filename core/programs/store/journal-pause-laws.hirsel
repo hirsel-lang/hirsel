@@ -1,0 +1,317 @@
+type JournalPause: key = CutReaderFence | RestartCreate | FailGroup | RestartGroup | FailChild
+
+type JournalInterlock {
+    kind: JournalPause,
+    segment: u64,
+    armed: bool,
+    waiting: Option[Call[DirOp]],
+    held: Option[Call[DirOp]],
+    deferred: Option[Call[DirOp]],
+    fenced: bool,
+    locked: bool,
+    released: bool,
+    observing: bool,
+    groups: u64,
+    failed: bool,
+    forked: bool,
+    returned: bool
+}
+
+fn journal_signal(mut gate: JournalInterlock, mut s: core.Served[DirOp]) {
+    if let Some(take wait) = replace(mut gate.waiting, None) {
+        result.unwrap(provide.reply(mut s, take wait, provide.dir_reply(Failed(NotFound))))
+    }
+}
+
+fn journal_marker(
+    mut gate: JournalInterlock,
+    mut s: core.Served[DirOp],
+    take call: Call[DirOp],
+    name: String,
+) {
+    if name == "law-WAIT" {
+        gate.waiting = Some(take call)
+        if gate.armed {
+            journal_signal(mut gate, mut s)
+        }
+        return
+    }
+    if name == "law-RELEASE" {
+        assert(gate.armed && !gate.released)
+        gate.released = true
+        if gate.kind == CutReaderFence {
+            assert(gate.fenced && option.is_none(gate.deferred))
+            let fence = option.unwrap(replace(mut gate.held, None))
+            result.unwrap(provide.reply(mut s, take fence, provide.dir_reply(Locked(gate.locked))))
+        } else {
+            assert(gate.kind == RestartCreate && !gate.observing)
+            gate.deferred = replace(mut gate.held, None)
+        }
+    } else if name == "law-SYNCS" {
+        assert(gate.armed && !gate.released && !gate.observing)
+        gate.observing = true
+    } else if name == "law-SYNCS 0 0" {
+        assert(gate.observing)
+        gate.observing = false
+    } else if name == "law-ARM" {
+        assert(!gate.armed)
+        gate.armed = true
+    } else if name == "law-CHILD RETURNED" {
+        assert(gate.forked && !gate.failed)
+        gate.returned = true
+        gate.deferred = replace(mut gate.held, None)
+    } else if name == "law-ACK 3" {
+        assert(gate.forked)
+    } else {
+        assert(name == "law-ACK 2")
+    }
+    fd_proxy_reply(mut s, take call, Failed(NotFound))
+}
+
+fn journal_pause_write(
+    mut gate: JournalInterlock,
+    call: Call[DirOp],
+    len: u64,
+) -> Option[IoError] {
+    if (gate.kind == FailGroup || gate.kind == RestartGroup) && gate.armed {
+        let mut frames: Bytes = list.with_capacity(len)
+        provide.payload(call, 2, mut frames)
+        assert(format.read_le(frames, 0, 2) == 17)
+        assert(16 + format.read_le(frames, 4, 4) == len && !gate.failed)
+        gate.groups += 1
+        if gate.groups == 64 {
+            gate.failed = true
+            return Some(Other(28))
+        }
+    }
+    if gate.kind == FailChild {
+        let mut frame: Bytes = list.with_capacity(len)
+        provide.payload(call, 2, mut frame)
+        let tag = format.read_le(frame, 0, 2)
+        if tag == 19 {
+            assert(!gate.forked && format.read_le(frame, 2, 2) == 1)
+            assert(format.read_le(frame, 4, 4) == 30)
+            assert(format.read_le(frame, 16, 8) == 1 && format.read_le(frame, 24, 8) == 2)
+            assert(format.read_le(frame, 32, 2) == 4 && list.slice(frame, 34, 38) == b"beta")
+            assert(format.read_le(frame, 38, 8) == 18)
+            gate.forked = true
+        } else if tag == 17 && format.read_le(frame, 16, 4) == 1 {
+            assert(gate.forked && gate.returned && !gate.failed)
+            gate.failed = true
+            return Some(Other(125))
+        }
+    }
+    None
+}
+
+fn journal_next_call(
+    mut s: core.Served[DirOp],
+    mut files: Map[u64, HostFile],
+    next_id: u64,
+    mut gate: JournalInterlock,
+) -> Option[Call[DirOp]] waits {
+    loop forever {
+        let next = match replace(mut gate.deferred, None) {
+            Some(take prior) => Some(take prior),
+            None => provide.next(mut s),
+        }
+        let Some(take call) = take next else {
+            return None
+        }
+        match provide.dir_op(call) {
+            Open(path: n, mode, ..) => {
+                let mut raw: Bytes = list.with_capacity(n)
+                provide.payload(call, 1, mut raw)
+                let name = result.unwrap(string.from_utf8(take raw))
+                if string.starts_with(name, "law-") {
+                    journal_marker(mut gate, mut s, take call, name)
+                    continue
+                }
+                if name == "BL7" {
+                    assert(gate.kind == CutReaderFence && !gate.armed)
+                    gate.armed = true
+                    gate.held = Some(take call)
+                    journal_signal(mut gate, mut s)
+                    continue
+                }
+                if let Durable = mode {
+                    if csim_journal_segment(name) {
+                        if gate.kind == RestartCreate && !gate.released {
+                            assert(!gate.armed)
+                            gate.armed = true
+                            gate.held = Some(take call)
+                            journal_signal(mut gate, mut s)
+                            continue
+                        }
+                        if gate.kind == CutReaderFence && gate.armed && !gate.fenced {
+                            let reader = option.unwrap(replace(mut gate.held, None))
+                            fd_proxy_reply(mut s, take reader, Failed(NotFound))
+                        }
+                        gate.segment = next_id
+                    }
+                }
+            },
+            TryLock(file: id) => {
+                if gate.kind == CutReaderFence && gate.armed && id == gate.segment {
+                    if !gate.fenced {
+                        gate.held = Some(take call)
+                        continue
+                    }
+                    let mut file = option.unwrap(map.remove(mut files, id))
+                    assert(result.unwrap(host.try_lock(mut file)))
+                    map.insert(mut files, id, take file)
+                    fd_proxy_reply(mut s, take call, Locked(true))
+                    continue
+                }
+            },
+            TryLockShared(file: id) => {
+                if gate.kind == CutReaderFence && gate.armed && !gate.fenced {
+                    let mut file = option.unwrap(map.remove(mut files, id))
+                    gate.locked = result.unwrap(host.try_lock_shared(mut file))
+                    map.insert(mut files, id, take file)
+                    gate.fenced = true
+                    gate.deferred = replace(mut gate.held, Some(take call))
+                    continue
+                }
+            },
+            WriteAt(file: id, at: at, len: n) => {
+                if id == gate.segment && at != 0 {
+                    if gate.kind == FailChild && gate.forked && !gate.returned {
+                        gate.held = Some(take call)
+                        continue
+                    }
+                    if let Some(e) = journal_pause_write(mut gate, call, n) {
+                        fd_proxy_reply(mut s, take call, WriteFailed(WriteError(written: 0, error: e)))
+                        continue
+                    }
+                }
+            },
+            Sync(..) | SyncDir(..) => assert(!gate.observing),
+            _ => (),
+        }
+        return Some(take call)
+    }
+}
+
+fn journal_proxy_run(take job: (FdCountProxy, JournalPause)) waits {
+    let (take proxy, kind) = take job
+    let mut gate = JournalInterlock(
+        kind, segment: 0, armed: false, waiting: None, held: None, deferred: None,
+        fenced: false, locked: false, released: false, observing: false, groups: 0, failed: false,
+        forked: false, returned: false,
+    )
+    serve_fd_proxy_with(take proxy, false, mut gate, journal_next_call)
+    assert(option.is_none(gate.held) && option.is_none(gate.waiting))
+    match kind {
+        FailGroup | RestartGroup => assert(gate.groups == 64 && gate.failed),
+        FailChild => assert(gate.returned && gate.failed),
+        CutReaderFence => assert(gate.released && gate.fenced),
+        RestartCreate => assert(gate.released),
+    }
+}
+
+fn journal_markers(take job: (Dir, core.Served[StreamOp], ClockHand)) waits {
+    let (d, take port, take control) = take job
+    let mut time = take control
+    let mut stream = take port
+    while let Some(take call) = provide.next(mut stream) forever {
+        let Write(len: n) = provide.stream_op(call)
+        let mut raw: Bytes = list.with_capacity(n)
+        provide.payload(call, 0, mut raw)
+        let message = result.unwrap(string.from_utf8(take raw))
+        if message == "BL9 advance to END" {
+            clock.advance_to(mut time, 10000000)
+        } else {
+            let Error(NotFound) = host.open(d, "law-\(message)", Read) else {
+                fail("journal gate lost a marker")
+            }
+        }
+        result.unwrap(provide.reply(mut stream, take call, provide.stream_reply(Done)))
+    }
+}
+
+fn journal_pause_phase(
+    tasks: Tasks,
+    backing: Dir,
+    kind: JournalPause,
+) -> Result[u64, Error] waits {
+    let (d, port) = provide.dir(bytes 262144)
+    let proxy = FdCountProxy(backing, port: take port, counts: latest.new(arc.new((0u64, 0u64))))
+    let gate = task.spawn(tasks, bytes 2097152, (take proxy, kind), journal_proxy_run)
+    let (c, hand) = provide.clock(0, if kind == RestartCreate { 2u64 } else { 1u64 })
+    let (out, stream) = provide.stdout(bytes 256, None)
+    let events = task.spawn(tasks, bytes 16384, (d, take stream, take hand), journal_markers)
+    let r = provide.random(7)
+    let floor = match kind {
+        FailChild => {
+            journal_crash_write(
+                d, c, r, tasks, out, "journal-fork-child-unwritten", JOURNAL_IMMEDIATE_CADENCE, false,
+            )?
+            3u64
+        },
+        CutReaderFence => disk_crash_follower_cut(d, c, r, tasks, out)?,
+        RestartCreate => {
+            disk_crash_restart_read(d, c, r, tasks, out)?
+            0u64
+        },
+        RestartGroup => disk_crash_restart_write(d, c, r, tasks, out)?,
+        FailGroup => disk_crash_follower_poison(d, c, r, tasks, out)?,
+    }
+    drop(take d)
+    drop(take out)
+    result.unwrap(task.join(take events))
+    result.unwrap(task.join(take gate))
+    Ok(floor)
+}
+
+fn journal_pause_case(tasks: Tasks, kind: JournalPause) -> Result[(), Error] waits {
+    let (c, take hand) = provide.clock(0, 0)
+    let mut time = take hand
+    let r = provide.random(7)
+    let (d, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 8388608)
+    if kind == FailChild {
+        let mut db = open_funded(tasks, d, c, r, journal_crash_options())?
+        let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+        close(take db)?
+    } else {
+        disk_crash_init(d, c, r, tasks, "checkpoint")?
+    }
+    let floor = journal_pause_phase(tasks, d, kind)?
+    drop(take d)
+    let image = result.unwrap(std.sim.fs.power_cut(take disk, l66_cut(0)))
+    clock.set_wall(mut time, 2)
+    let room = if kind == RestartGroup { 2097152u64 } else { 8388608u64 }
+    let (after, reopened) = std.sim.fs.mount(tasks, c, take image, 262144, bytes room)
+    if kind == FailChild {
+        assert(journal_crash_read(after, c, r, tasks, floor, "journal-fork-child-unwritten")?)
+    } else if kind == RestartGroup {
+        let _ = journal_pause_phase(tasks, after, RestartCreate)?
+    } else {
+        let mut db = open_funded(tasks, after, c, r, disk_crash_options("checkpoint"))?
+        trust_store(mut db)?
+        assert(version(snapshot(db)) >= floor)
+        close(take db)?
+    }
+    let _ = sim_disk_unmount(take after, take reopened)
+    Ok(())
+}
+
+@test
+fn journal_failed_child_after_return(tasks: Tasks) -> Result[(), Error] waits {
+    journal_pause_case(tasks, FailChild)
+}
+
+@test
+fn journal_follower_poison(tasks: Tasks) -> Result[(), Error] waits {
+    journal_pause_case(tasks, FailGroup)
+}
+
+@test
+fn journal_follower_cut(tasks: Tasks) -> Result[(), Error] waits {
+    journal_pause_case(tasks, CutReaderFence)
+}
+
+@test
+fn journal_follower_restart(tasks: Tasks) -> Result[(), Error] waits {
+    journal_pause_case(tasks, RestartGroup)
+}
