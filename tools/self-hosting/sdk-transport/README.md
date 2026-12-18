@@ -12,9 +12,10 @@ or an unsupported transport field produces no customer output.
 
 The corpus check exercises deterministic generation, stale input refusal,
 a changed input with a fresh module, and a signed field the projection cannot
-represent. Only this external check compiles the emitted Rust. It covers
-transport declarations alone. It does not register a worker or change either
-SDK command.
+represent. It also compiles an in-progress upgrade holding the endpoint and
+the WebSocket offer, including its incremental HTTP response scanner.
+Only this external check compiles the emitted Rust. It covers transport
+declarations alone. It does not register a worker or change either SDK command.
 
 Run from the repository root with the declared producer state, the independent
 lock digest, the matching compiler source directory and the validation job’s

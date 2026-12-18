@@ -104,13 +104,18 @@ def check_transport_projection(state, pin, compiler_root, rustc):
         checked = projection.project(files)
         if not checked or projection.project(files) != checked:
             raise SystemExit('transport projection refused or changed across identical inputs')
-        output = projection.render(files, checked, work / 'current')
-        if not output:
-            raise SystemExit('checked transport declarations refused')
-        source = work / 'transport.rs'
-        source.write_bytes(output)
-        subprocess.run([rustc, *RUSTC_FLAGS, '--crate-type=rlib', '--out-dir', work, source],
-                       check=True, cwd=work)
+
+        def compile_transport(inputs, declarations, name):
+            output = projection.render(inputs, declarations, work / name)
+            if not output:
+                raise SystemExit(f'transport emitter refused {name} declarations')
+            source = work / f'{name}.rs'
+            source.write_bytes(output)
+            subprocess.run([rustc, *RUSTC_FLAGS, '--crate-type=rlib', '--out-dir', work, source],
+                           check=True, cwd=work)
+            return output
+
+        output = compile_transport(files, checked, 'current')
 
         # A change to a value, leaving every field and variant untouched,
         # must invalidate the old unit even though its declarations still fit.
@@ -124,6 +129,14 @@ def check_transport_projection(state, pin, compiler_root, rustc):
             raise SystemExit('transport emitter admitted stale checked declarations')
         if projection.render(changed, fresh, work / 'refreshed') != output:
             raise SystemExit('refreshed transport refused or changed unrelated declarations')
+        # A connection must retain its parsed endpoint and incremental response
+        # scanner across socket reads. Exercise both opaque and public std types.
+        opening = b'pub opaque type Opening { peer: std.websocket.Endpoint, offer: std.websocket.Offer }\n'
+        pending = (*files[:-1], (path, module, opening.ljust(len(data))))
+        state = projection.project(pending)
+        if not state:
+            raise SystemExit('transport projection refused an in-progress WebSocket upgrade')
+        compile_transport(pending, state, 'opening')
         # These are both valid client declarations. The transport projection
         # only represents unsigned close codes. Keep the same input boundaries.
         signed = b'pub type Reply = Closed(i32)\n'.ljust(len(data))
@@ -132,7 +145,7 @@ def check_transport_projection(state, pin, compiler_root, rustc):
             raise SystemExit('transport projection refused an unsigned close code')
         if projection.project((*files[:-1], (path, module, signed))) is not None:
             raise SystemExit('transport projection silently changed a signed close code')
-        print(f'PASS {len(files)} transport units, {len(output)} external Rust bytes, '
+        print(f'PASS {len(files)} transport units, WebSocket upgrade state, {len(output)} external Rust bytes, '
               f'{(work / "current").stat().st_size} emitter bytes, deterministic regeneration, '
               'stale and unsupported type refusals')
 
