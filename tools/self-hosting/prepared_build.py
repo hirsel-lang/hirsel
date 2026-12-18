@@ -41,7 +41,8 @@ def owner_units(compiler, pin, standard, cli):
         *(("driver_call", data) for name, data in compiler if name == "main"),
         ("driver_call", (HERE / "prepared_call.hirsel").read_bytes()),
         ("driver_call", pins),
-        *(u for u in cli if u not in compiler and u[0] not in ("pinned", "driver_call")),
+        *(u for u in cli if u not in compiler),
+        ("driver", (ROOT / "compiler/hirsel-cli-args/driver.hirsel").read_bytes()),
         ("evaluator.test_report", (ROOT / "compiler/hirsel-guest-eval/test_report.hirsel").read_bytes()),
         ("pinned", (HERE / "prepared_cli.hirsel").read_bytes()),
     ]

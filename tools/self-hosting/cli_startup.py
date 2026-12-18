@@ -36,7 +36,7 @@ def startup_spec(startup):
 def version_spec(data):
     # The request laws call cli.arrange directly, without the installed driver entry.
     units = [("cli" if name == "main" else name, data)
-             for name, data in cli_args_differential.units(data) if name != "pinned"]
+             for name, data in cli_args_differential.units(data)]
     units.extend(("main", HERE / f"cli_{name}.hirsel")
                  for name in ("version", "version_request", "version_request_laws", "version_laws"))
     return ComponentSpec("cli-version-laws", tuple(units))
