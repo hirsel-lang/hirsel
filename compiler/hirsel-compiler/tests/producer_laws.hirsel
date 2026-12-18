@@ -504,3 +504,129 @@ fn compact_worker_preserves_source_refusals_and_requested_root() -> Result[(), (
     assert(error == Error(Admission(Code("check at 57 len 6: unknown name"))))
     Ok(())
 }
+
+@test
+fn staged_guest_writes_bytes_with_the_requested_capacity() -> Result[(), ()] {
+    let app =
+        #|pub fn run(b: Bytes) -> Bytes {
+        #|    let mut out: Bytes = list.with_capacity(5)
+        #|    if list.capacity(out) != 5 { fail("capacity") }
+        #|    list.push(mut out, 0x7fu8)
+        #|    list.append(mut out, b)
+        #|    list.put_word_le(mut out, 0x0201u16)
+        #|    if string.byte_len("aé") != 3 { fail("UTF-8") }
+        #|    take out
+        #|}
+        #|
+    let lists =
+        #|pub fn with_capacity[T](n: u64) -> List[T]
+        #|pub fn capacity[T](xs: List[T]) -> u64 noalloc
+        #|pub fn push[T](mut xs: List[T], take x: T)
+        #|pub fn append[T: plain](mut xs: List[T], ys: List[T])
+        #|pub fn put_word_le[T: integer](mut b: Bytes, x: T)
+        #|
+    let invalid = "fn merge(mut xs: List[String], ys: List[String]) { list.append(mut xs, ys) }\n"
+    let message = "`core@1/core/String` is not plain"
+    let valid = "fn merge(mut xs: List[u8], ys: List[u8]) { list.append(mut xs, ys) }\n"
+    assert(twins(invalid, valid, message))
+    assert(staged_module("list", clone(lists), take invalid, true) == message)
+    let Ok(take parsed) = staged_read(
+        [scope_package("x/app", "", [])],
+        ["app", "core.list", "core.string"],
+        [
+            (2u32, ["app"], take app),
+            (check.CORE_PACKAGE, ["list"], take lists),
+            (check.CORE_PACKAGE, ["string"], "pub fn byte_len(s: String) -> u64 noalloc\n"),
+        ],
+        [false, true, true],
+    ) else { fail("read") }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(e) => fail("guest check \(e.message)"),
+    }
+    let code = match closed.guest(m, c, ["x/app/app", "core@1/list", "core@1/string"], 0, [0u8; 32]) {
+        Ok(take image) => take image,
+        Error(Admission(MissingBody(f))) => fail("missing body \(f)"),
+        Error(_) => fail("lower"),
+    }
+    let Ok(g) = evaluator.hook_ops.guest(take code) else { fail("open") }
+    for (input, expected) in [(b"ab", b"\x7fab\x01\x02"), (b"abc", b"\x7fabc\x01\x02")] {
+        let r = evaluator.hook_ops.evaluate(g, clone(input), 10000, 10000)
+        assert(r.outcome == Ok(clone(expected)))
+        assert(evaluator.hook_ops.evaluate(g, clone(input), r.spent, r.peak - 1).outcome == Error(Capacity))
+    }
+    Ok(())
+}
+
+@test
+fn staged_guest_defaults_only_unsized_words_and_keeps_explicit_map_types() -> Result[(), ()] {
+    let read = "fn main() -> u64 { let v = list.word_le(b\"12345678\", 0)\n v }\n"
+    assert(program_twins(
+        ["std.list", "main"],
+        ["pub fn word_le(b: Bytes, i: u64) -> u64 { 0 }\n", clone(read)],
+        ["pub fn other(b: Bytes, i: u64) -> u64 { 0 }\n", take read],
+        "extension redeclares a core member",
+    ))
+    let source_text =
+        #|pub fn run(b: Bytes) -> Bytes {
+        #|    let v = list.word_le(b, 0)
+        #|    if v == 0x0807060504030201u64 && list.word_le::[u16](b, 0) == 513 {
+        #|        b"ok"
+        #|    } else { b"no" }
+        #|}
+        #|pub fn fresh() -> Map[u64, u8] {
+        #|    let m = map.new::[u64, u8]()
+        #|    take m
+        #|}
+        #|
+    let maps = "pub fn new[K: key, V]() -> Map[K, V] noalloc\n"
+    let wrong = "fn f() { let m = map.new::[u64]() }\n"
+    assert(staged_module("map", clone(maps), take wrong, true) == "wrong number of map type arguments")
+    let Ok(take parsed) = staged_read(
+        [scope_package("x/app", "", [])],
+        ["app", "core.list", "core.map"],
+        [
+            (2u32, ["app"], take source_text),
+            (check.CORE_PACKAGE, ["list"], "pub fn word_le[T: integer](b: Bytes, at: u64) -> T noalloc\n"),
+            (check.CORE_PACKAGE, ["map"], take maps),
+        ],
+        [false, true, true],
+    ) else { fail("read") }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(e) => fail("guest check \(e.message)"),
+    }
+    let paths: List[String] = ["x/app/app", "core@1/list", "core@1/map"]
+    let Ok(graph) = pack_export.guest_graph(m, c, paths, 1) else { fail("map graph") }
+    assert(graph.members == [1u32])
+    let Ok(take code) = closed.guest(m, c, paths, 0, [0u8; 32]) else { fail("lower") }
+    let Ok(g) = evaluator.hook_ops.guest(take code) else { fail("open") }
+    let exact = evaluator.hook_ops.evaluate(g, b"\x01\x02\x03\x04\x05\x06\x07\x08", 10000, 10000)
+    assert(exact.outcome == Ok(b"ok"))
+    let short = evaluator.hook_ops.evaluate(g, b"\x01\x02\x03\x04\x05\x06\x07", 10000, 10000)
+    assert(short.outcome == Error(Failed) && short.causes == ["Bounds"])
+    Ok(())
+}
+
+@test
+fn append_requires_plain_elements_at_the_mutable_argument() -> Result[(), ()] {
+    let bad =
+        #|fn merge(mut dst: List[String], children: List[String]) {
+        #|    list.append(mut dst, children)
+        #|}
+        #|
+    let at = scope_span(bad, "mut dst, children", 0)
+    let site = source.lex.Span(start: at.start, len: 7)
+    let Some(r) = scope_refusal(
+        [scope_package("x/app", "", [])], ["app"], [(2u32, ["app"], take bad)],
+    ) else { fail("accepted a non-plain append") }
+    assert(r.span == site)
+    assert(r.finding == Some(check.Finding(
+        rule: "LANG-12", at: site, message: "`core@1/core/String` is not plain",
+        declared: Some("core@1/core/String"), required: Some("plain"),
+        definition: None, qualifier: None,
+    )))
+    Ok(())
+}
