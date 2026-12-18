@@ -343,3 +343,145 @@ fn client_wanted_keys_and_missing_entries(
     let _ = fixture.end(take f, 5000u64)
     Ok(())
 }
+
+fn run_bump_head(
+    take db: store.Db,
+    stream: store.StreamKey,
+    take item: runner.CallItem,
+    tasks: Tasks,
+    random: Random,
+    trace_sink: Telemetry,
+) -> runner.Outcome waits {
+    let (head, inbox) = calls_inbox()
+    let (to, replies): (Sender[runner.WireEvent], Receiver[runner.WireEvent]) = channel.new(1)
+    let runner.CallItem(p, arg: take raw, ..) = take item
+    let key = client.entry_key(client.transact_entry(bump))
+    let request = runner.head_request(
+        clone(stream.caller),
+        stream.id,
+        p,
+        take key,
+        take raw,
+        runner.wire_port(take to),
+    )
+    result.unwrap(channel.send(head, RunRequests(take request)))
+    drop(take head)
+    result
+        .unwrap(runner.place_head_selected(
+        take db,
+        Reopen,
+        settle_place,
+        N_PLACE,
+        schema,
+        take inbox,
+        runner.place_order(),
+        result.unwrap(runner.mailbox(4, RowsOnly)),
+        tasks,
+        1048576,
+        runner.head_telemetry(trace_sink, random, 1000000),
+    ))
+    let done = option.unwrap(runner.head_outcome(result.unwrap(channel.receive(replies))))
+    assert(done.stream == result.unwrap(store.stream_key_bytes(stream)) && done.p == p)
+    assert(ok_value(done.outcome) == Some(1u64))
+    let runner.KeyedDone(outcome: take outcome, ..) = take done
+    take outcome
+}
+
+fn check_single_bump(
+    mut db: store.Db,
+    original: store.StreamKey,
+    committed: runner.Outcome,
+) -> u64 waits {
+    let rows = result.unwrap(open_data(mut db))
+    let snap = store.snapshot(db)
+    let reader = result.unwrap(store.reader(db))
+    assert(result.unwrap(store.count_at(reader, snap, rows.t, Unbounded, Unbounded)) == 1)
+    assert(result.unwrap(store.get(reader, snap, rows.t, 0u64)) == Some(1u64))
+    let entry = client.transact_entry(bump)
+    let arg = result.unwrap(client.callee_argument(entry, ()))
+    let digest = store.request_digest(client.entry_key(entry), arg)
+    assert(result.unwrap(store.stream_latest(db, original)) == Some((0u64, digest)))
+    let changed = store.request_digest(client.entry_key(client.transact_entry(bump_seen)), arg)
+    let RequestMismatch = result.unwrap(store.admit(mut db, original, 0, changed)) else {
+        fail("a different entry recovered the original outcome")
+    }
+    let Duplicate(saved) = result.unwrap(store.admit(mut db, original, 0, digest)) else {
+        fail("missing durable increment receipt")
+    }
+    assert(saved.reply == outcome_bytes(committed))
+    assert(store.version(store.snapshot(db)) == store.version(snap))
+    store.version(snap)
+}
+
+@test
+fn settle_one_committed_call_after_reply_loss(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let mut options = disk_options()
+    let first = result.unwrap(store.open(tasks, dir, clock, random, options))
+    options.settings.create = Some(false)
+    options.expect = Some(store.identity(first))
+    let (take socket, address) = result.unwrap(host.listen(net, std.net.localhost(0), 2))
+    let mut listener = take socket
+    let key = client.entry_key(client.transact_entry(bump))
+    let caller = task.spawn(
+        tasks,
+        bytes 8388608,
+        (tasks, net, clock, random, address, client.transact_entry(bump)),
+        client.lost_bump_client,
+    )
+
+    // Lose the response only after the Head released the committed return.
+    let (original, committed) = {
+        let (
+            take r,
+            take w,
+            take out,
+            take stream,
+            take item,
+        ) = client.bump_lane(mut listener, clock, store.keyed_time(first), key)
+        let answer = run_bump_head(take first, stream, take item, tasks, random, trace_sink)
+        drop(take out)
+        drop(take w)
+        drop(take r)
+        (take stream, take answer)
+    }
+    let mut prior = result.unwrap(store.open(tasks, dir, clock, random, options))
+    let version = check_single_bump(mut prior, original, committed)
+    let (
+        _reader,
+        take writer,
+        take output,
+        retry,
+        take item,
+    ) = client.bump_lane(mut listener, clock, store.keyed_time(prior), key)
+    assert(retry == original)
+    let replayed = run_bump_head(take prior, retry, take item, tasks, random, trace_sink)
+    assert(is(replayed, committed))
+    let mut settled = result.unwrap(store.open(tasks, dir, clock, random, options))
+    assert(check_single_bump(mut settled, original, committed) == version)
+    let mut w = take writer
+    let mut out = take output
+    let done = runner.Done(stream: retry.id, p: 0, outcome: take replayed)
+    client.event_client_send(
+        mut w,
+        mut out,
+        clock,
+        Batch(version, Holder, 0, list.new(), [take done], list.new(), list.new(), None, None),
+    )
+    let (sent, rotated, fresh, at) = result.unwrap(task.join(take caller))
+    assert(sent == original && at == version)
+    for id in [rotated, fresh] {
+        let unused = store.StreamKey(caller: clone(original.caller), id)
+        assert(result.unwrap(store.stream_latest(settled, unused)) == None)
+    }
+    result.unwrap(store.close(take settled))
+    result.unwrap(std.dir.remove_all(parent, name))
+}

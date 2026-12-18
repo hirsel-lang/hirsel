@@ -14,7 +14,7 @@ fn event_client_receive(
     }
 }
 
-fn event_client_send(
+pkg fn event_client_send(
     mut writer: std.wsock.Writer,
     mut output: std.wsock.Outbound,
     clock: Clock,
@@ -50,6 +50,19 @@ fn lane_connection(
     mut listener: Listener,
     clock: Clock,
 ) -> (std.wsock.Reader, std.wsock.Writer, std.wsock.Outbound) waits {
+    lane_welcome(mut listener, clock, 1, None)
+}
+
+fn lane_caller() -> store.Caller {
+    store.Caller(issuer: 2u8, subject: b"lanes")
+}
+
+fn lane_welcome(
+    mut listener: Listener,
+    clock: Clock,
+    keyed_ms: u64,
+    expected: Option[Bytes],
+) -> (std.wsock.Reader, std.wsock.Writer, std.wsock.Outbound) waits {
     let config = std.wsock.defaults(std.http_origin.native_origin())
     let pool = result.unwrap(std.wsock.pending(config))
     let pending = option.unwrap(result.unwrap(std.wsock.acquire(pool)))
@@ -71,8 +84,16 @@ fn lane_connection(
     let mut r = take reader
     let mut w = take writer
     let mut out = result.unwrap(std.wsock.outbound(Server, config, None))
-    let Hello(..) = result.unwrap(wire_client.receive(mut r, mut w, mut out, clock, Never)) else {
+    let Hello(
+        wanted,
+        ..,
+    ) = result.unwrap(wire_client.receive(mut r, mut w, mut out, clock, Never)) else {
         fail("expected one Hello")
+    }
+    if let Some(key) = expected {
+        assert(list.len(wanted) == 1)
+        let w = view wanted[0]
+        assert(runner.entry_key(view w.identity, w.args_fp, w.result_fp, w.recovery) == key)
     }
     std.wsock.hello_accepted(take opening)
     event_client_send(
@@ -80,7 +101,7 @@ fn lane_connection(
         mut out,
         clock,
         Welcome(
-            store.Caller(issuer: 2u8, subject: b"lanes"),
+            lane_caller(),
             1u64,
             runner.CallCredit(calls: 0u64, byte_count: 0u64, share_calls: 0u32, share_bytes: 0u64),
             65536u32,
@@ -88,7 +109,7 @@ fn lane_connection(
             b"",
             "lanes",
             1048576u64,
-            1u64,
+            keyed_ms,
             10000u64,
             store.StoreId(hi: 0u64, lo: 0u64),
             0u32,
@@ -759,4 +780,89 @@ fn tracked_retry_survives_preflight(clock: Clock, random: Random, tasks: Tasks, 
     assert(list.len(pending_list(book)) == 0u64)
     close(take c)
     result.unwrap(task.join(take peer))
+}
+
+// Keep the socket open until the caller has the real Head outcome.
+pkg fn bump_lane(
+    mut listener: Listener,
+    clock: Clock,
+    keyed_ms: u64,
+    key: Bytes,
+) -> (
+    std.wsock.Reader,
+    std.wsock.Writer,
+    std.wsock.Outbound,
+    store.StreamKey,
+    runner.CallItem,
+) waits {
+    let (
+        take reader,
+        take writer,
+        take output,
+    ) = lane_welcome(mut listener, clock, keyed_ms, Some(clone(key)))
+    let mut r = take reader
+    let mut w = take writer
+    let mut out = take output
+    let StreamStart(
+        0,
+        take item,
+    ) = grant_lane_call(mut r, mut w, mut out, clock, runner.CALL_ITEM_HEADER_BYTES) else {
+        fail("expected one recovered unit call")
+    }
+    assert(item.slot == 0 && item.p == 0 && list.len(item.arg) == 0)
+    let stream = store.StreamKey(caller: lane_caller(), id: item.stream)
+    (take r, take w, take out, take stream, take item)
+}
+
+pkg fn lost_bump_client(
+    take job: (Tasks, Net, Clock, Random, Addr, Callee[(), Result[u64, u32]]),
+) -> (store.StreamKey, store.StreamId, store.StreamId, u64) waits {
+    let (tasks, net, clock, random, address, take entry) = take job
+    let keys: List[Bytes] = [entry_key(entry)]
+    let mut c = result.unwrap(lane_client(tasks, net, clock, random, address, keys, 1))
+    let original = resume_at(c)
+    assert(client_connected(c) && original.next == 0 && option.is_none(finished(mut c)))
+    let (notify_to, wakeups): (Sender[u64], Receiver[u64]) = channel.new(1)
+    assert(notify(mut c, notify_to, 1))
+    result.unwrap(start(mut c, 0, entry, (), 5000, 1))
+    let until = option.unwrap(due(c))
+    let done = loop {
+        if let Some(take done) = finished(mut c) {
+            break take done
+        }
+        let _ = result.unwrap(channel.receive_until(wakeups, At(clock, until)))
+    }
+    let Error(Unsettled(take pending)) = outcome_of(entry, take done) else {
+        fail("a possible send without a reply must stay unsettled")
+    }
+    assert(pending.caller == original.caller && pending.stream == original.stream)
+    assert(
+        pending.p == original.next
+            && pending.key == entry.key
+            && pending.arg == result.unwrap(callee_argument(entry, ())),
+    )
+    let rotated = resume_at(c)
+    assert(rotated.stream != original.stream && rotated.next == 0)
+    close(take c)
+
+    let mut fresh = result.unwrap(lane_client(tasks, net, clock, random, address, keys, 1))
+    let before = resume_at(fresh)
+    assert(before.caller == original.caller && before.stream != original.stream && before.next == 0)
+    let Error(Unsettled(take retained)) = settle(mut fresh, entry, take pending, 0) else {
+        fail("expired reconciliation discarded uncertainty")
+    }
+    let Ok(
+        Replied(answer: Returned(Ok(1u64)), version),
+    ) = settle(mut fresh, entry, take retained, 5000) else {
+        fail("the original receipt was not recovered")
+    }
+    let after = resume_at(fresh)
+    assert(after.stream == before.stream && after.next == before.next)
+    close(take fresh)
+    (
+        store.StreamKey(caller: clone(original.caller), id: original.stream),
+        rotated.stream,
+        before.stream,
+        version,
+    )
 }
