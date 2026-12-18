@@ -154,7 +154,11 @@ fn spawn(mut l: Lower, vs: List[ir.ValueId]) -> List[ir.ValueId] {
 }
 
 fn process_call(mut l: Lower, vs: List[ir.ValueId], op: u32, count: u64) -> List[ir.ValueId] {
-    if op == check.MONO_NS { return runtime(mut l, "mono_ns", [], 1, true) }
+    if op == check.MONO_NS {
+        if l.program.clock_root == None { return runtime(mut l, "mono_ns", [], 1, true) }
+        let cell = clock_cell(mut l, vs[0])
+        return [read_word(mut l, cell, 2)]
+    }
     if op == check.STOPPED { return runtime(mut l, "process_stopped", [vs[0]], 0, false) }
     if op == check.WAIT_UNTIL {
         let _ = runtime(mut l, "wait_until", [vs[1]], 0, true)
@@ -384,4 +388,132 @@ fn spawn_minimum_call(
     jump(mut l, exit, [])
     l.cur = Some(exit)
     Ok(Some(params_of(l, join)))
+}
+
+// A provided Clock is a designation within a single run. Until the scheduler
+// owns dispatch, never mix these designations with a granted OS clock.
+fn provided_clock_root(c: check.Checked) -> Option[u32] {
+    let Some(entry) = c.entry else { return None }
+    for t in c.signatures[int.widen(entry)].params {
+        if t == types.CLOCK || t == types.TASKS { return None }
+    }
+    for i in 0u64 .. list.len(c.kind) {
+        if c.kind[i] == check.LIBRARY_CALL && c.target[i] == types.CLOCK { return Some(entry) }
+    }
+    None
+}
+
+// Cells live to the end of their byte limit, even after dropping the hand.
+// Only the outermost invocation of the selected entry owns the root limit.
+fn enter_clocks(mut l: Lower, root: bool) {
+    let state = state_address(mut l, native.CLOCKS)
+    let head = read_word(mut l, state, 0)
+    let active = if root {
+        let prior = read_word(mut l, state, 2)
+        let yes = constant(mut l, 1)
+        store_word(mut l, state, 2, yes)
+        Some(prior)
+    } else { None }
+    list.push(mut l.scope, ClockScope(head: head, active: active))
+}
+
+fn leave_clocks(mut l: Lower, head: ir.ValueId, active: Option[ir.ValueId]) {
+    let state = state_address(mut l, native.CLOCKS)
+    let scan = block(mut l, 0)
+    let release = block(mut l, 0)
+    let done = block(mut l, 0)
+    if let Some(prior) = active {
+        store_word(mut l, state, 2, prior)
+        branch(mut l, prior, done, scan)
+    } else {
+        jump(mut l, scan, [])
+    }
+    l.cur = Some(scan)
+    let cell = read_word(mut l, state, 0)
+    let more = compare(mut l, ir.Ne, types.U64, cell, head)
+    branch(mut l, more, release, done)
+    l.cur = Some(release)
+    let prev = read_word(mut l, cell, 0)
+    store_word(mut l, state, 0, prev)
+    let _ = runtime(mut l, "free", [cell], 0, false)
+    jump(mut l, scan, [])
+    l.cur = Some(done)
+}
+
+// A caught failure rolls back the frame's other allocations. An isolate
+// does not open a byte limit, so cells it issued still belong to the caller.
+fn restore_clock_charges(mut l: Lower, head: ir.ValueId, saved: ir.ValueId) {
+    let state = state_address(mut l, native.CLOCKS)
+    let top = read_word(mut l, state, 0)
+    let scan = block(mut l, 2)
+    let step = block(mut l, 0)
+    let done = block(mut l, 0)
+    jump(mut l, scan, [top, saved])
+    l.cur = Some(scan)
+    let p = params_of(l, scan)
+    let more = compare(mut l, ir.Ne, types.U64, p[0], head)
+    branch(mut l, more, step, done)
+    l.cur = Some(step)
+    let prev = read_word(mut l, p[0], 0)
+    let size = constant(mut l, 32)
+    let charged = wrap(mut l, ir.Add, p[1], size)
+    jump(mut l, scan, [prev, charged])
+    l.cur = Some(done)
+    set_limit(mut l, p[1])
+}
+
+// Use never-recycled identities so an escaped handle fails with Bounds
+// after withdrawal even when a later allocation reuses the same address.
+fn clock_cell(mut l: Lower, id: ir.ValueId) -> ir.ValueId {
+    let state = state_address(mut l, native.CLOCKS)
+    let head = read_word(mut l, state, 0)
+    let scan = block(mut l, 1)
+    let next = block(mut l, 0)
+    let found = block(mut l, 0)
+    jump(mut l, scan, [head])
+    l.cur = Some(scan)
+    let cell = one(params_of(l, scan))
+    inline_bounds(mut l, cell)
+    let key = read_word(mut l, cell, 1)
+    let match_id = compare(mut l, ir.Eq, types.U64, key, id)
+    branch(mut l, match_id, found, next)
+    l.cur = Some(next)
+    let prev = read_word(mut l, cell, 0)
+    jump(mut l, scan, [prev])
+    l.cur = Some(found)
+    cell
+}
+
+fn provided_clock(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    args: source.syntax.Range,
+    kind: u8,
+) -> Result[Values, String] {
+    let first = check.low(args)
+    let x = one(sub(m, c, mut l, m.args[first].value)?)
+    if l.cur == None { return Ok(None) }
+    if kind == check.WALL_MS {
+        let cell = clock_cell(mut l, x)
+        return Ok(Some([read_word(mut l, cell, 3)]))
+    }
+    let wall = one(sub(m, c, mut l, m.args[first + 1].value)?)
+    if l.cur == None { return Ok(None) }
+    if kind == check.SET_WALL {
+        let cell = clock_cell(mut l, x)
+        store_word(mut l, cell, 3, wall)
+        return Ok(Some([]))
+    }
+    let state = state_address(mut l, native.CLOCKS)
+    let head = read_word(mut l, state, 0)
+    let last = read_word(mut l, state, 1)
+    let step = constant(mut l, 1)
+    let id = binary_op(mut l, ir.Add, types.U64, last, step)
+    let size = constant(mut l, 32)
+    let cell = one(runtime(mut l, "map_alloc", [size, size], 1, true))
+    store_words(mut l, cell, 0, [head, id, x, wall])
+    store_word(mut l, state, 0, cell)
+    store_word(mut l, state, 1, id)
+    Ok(Some([id, id]))
 }
