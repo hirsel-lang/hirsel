@@ -7,6 +7,7 @@ and tab-expanded Unicode source excerpts.
 """
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +15,10 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import cli_dev_loop
+
 HIRSEL = ROOT / "tools/hirsel"
 
 ENVELOPE_KEYS = frozenset((
@@ -249,9 +254,129 @@ def verify_acceptance_cases() -> None:
             assert doc["next"] == [{"kind": "explain", "rule": "LANG-11", "argv": ["hirsel", "explain", "LANG-11"]}], doc["next"]
 
 
+def verify_test_fixtures() -> None:
+    # Real compiler/hirsel-code-admission refuses missing fixture at wasm_box.hirsel:148,
+    # and fails closed on external named roots outside the workspace (not exit 70 unserved).
+    compiler = ROOT / "compiler"
+    rc, out, err = _run(["test", "hirsel-code-admission", "--list", "--json"], compiler)
+    assert rc == 1 and err == "", (rc, out, err)
+    assert "wasm_box.hirsel:148" in json.loads(out)["error"]["message"], out
+    for ext in (f"wasm_laws={ROOT / 'core/programs/wasm_laws'}", "wasm_laws=../core/programs/wasm_laws"):
+        rc, out, err = _run(["test", "hirsel-code-admission", "--list", "--json", "--fixture", ext], compiler)
+        assert rc == 1 and err == "", (ext, rc, out, err)
+        doc = json.loads(out)
+        assert_envelope(doc, command="test", contract="read", exit_code=1)
+        assert doc["error"]["code"] == "invalid_input" and doc["error"]["field"] == "fixture", doc
+
+    with tempfile.TemporaryDirectory(prefix="fixture-laws-") as tmp:
+        ws = Path(tmp)
+        files = dict(cli_dev_loop.workspace())
+        files["app/hirsel.hcfg"] = files["app/hirsel.hcfg"].replace(b"grants: [],", b"grants: [Tasks],")
+        base_laws = (
+            b'@test\n'
+            b'fn pure() -> Result[(), ()] {\n'
+            b'    assert(1u8 + 1u8 == 2u8)\n'
+            b'    Ok(())\n'
+            b'}\n'
+            b'@test\n'
+            b'fn pinned(wasm_laws: Dir, tasks: Tasks) -> Result[(), ()] waits {\n'
+            b'    let _ = host.open(wasm_laws, "box.wasm", Read)\n'
+            b'    let _ = tasks\n'
+            b'    Ok(())\n'
+            b'}\n'
+        )
+        files["app/tests/laws.hirsel"] = base_laws
+        cli_dev_loop.write(ws, files)
+        (ws / "fixtures/wasm_laws").mkdir(parents=True)
+        (ws / "fixtures/wasm_laws/box.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+        (ws / "not_a_dir").write_text("file")
+        os.symlink(ws / "fixtures/wasm_laws", ws / "leaf_link")
+        os.symlink(ws / "fixtures", ws / "mid_link")
+
+        # Missing fixture refused.
+        rc, out, err = _run(["test", "app", "--list", "--json"], ws)
+        assert rc == 1 and "test parameters exceed declared test stream grants" in json.loads(out)["error"]["message"]
+
+        # Valid local fixture list in both --json positions and normalized relative forms.
+        for fx_path in ("fixtures/wasm_laws", "./fixtures/wasm_laws", "fixtures/wasm_laws/"):
+            for args in (["test", "app", "--list", "--json", "--fixture", f"wasm_laws={fx_path}"],
+                         ["--json", "test", "app", "--list", "--fixture", f"wasm_laws={fx_path}"]):
+                rc, out, err = _run(args, ws)
+                assert rc == 0 and err == "", (args, rc, out, err)
+                doc = json.loads(out)
+                assert_envelope(doc, command="test", contract="read", exit_code=0)
+                names = [r["definition"] for r in doc["result"]["tests"]]
+                assert names == ["local/app@1/laws/pinned", "local/app@1/laws/pure"], names
+
+        # Pure test executes and passes under --fixture; Dir+Tasks test fails closed at exit 70.
+        rc, out, err = _run(["test", "app", "--exact", "local/app@1/laws/pure", "--json",
+                             "--fixture", "wasm_laws=fixtures/wasm_laws"], ws)
+        assert rc == 0 and err == "", (rc, out, err)
+        doc = json.loads(out)
+        assert_envelope(doc, command="test", contract="execute", exit_code=0)
+        assert doc["result"]["passed"] is True and doc["result"]["tests"][0]["definition"] == "local/app@1/laws/pure"
+
+        rc, out, err = _run(["test", "app", "--exact", "local/app@1/laws/pinned", "--json",
+                             "--fixture", "wasm_laws=fixtures/wasm_laws"], ws)
+        assert rc == 70 and err == "", (rc, out, err)
+        msg = json.loads(out)["error"]["message"]
+        assert "unsupported" in msg and "capability" in msg, msg
+
+        # Syntax, bad name, and repeated fixture name refusals -> exit 2 invalid_input.
+        for bad_arg, needle in (
+            ("wasm_laws", "--fixture requires NAME=DIR"),
+            ("=fixtures/wasm_laws", "one path component"),
+            ("wasm_laws=", "--fixture requires NAME=DIR"),
+            ("a/b=fixtures/wasm_laws", "one path component"),
+            (".=fixtures/wasm_laws", "one path component"),
+            ("..=fixtures/wasm_laws", "one path component"),
+        ):
+            rc, out, err = _run(["test", "app", "--list", "--json", "--fixture", bad_arg], ws)
+            assert rc == 2 and err == "", (bad_arg, rc, out, err)
+            doc = json.loads(out)
+            assert_envelope(doc, command="test", contract="read", exit_code=2)
+            assert doc["error"]["code"] == "invalid_input" and needle in doc["error"]["message"], doc
+            rc2, out2, err2 = _run(["test", "app", "--list", "--fixture", bad_arg], ws)
+            assert rc2 == 2 and out2 == "" and needle in err2, (bad_arg, rc2, out2, err2)
+
+        rc, out, err = _run(["test", "app", "--list", "--json",
+                             "--fixture", "wasm_laws=fixtures/wasm_laws",
+                             "--fixture", "wasm_laws=fixtures/wasm_laws"], ws)
+        assert rc == 2 and err == "", (rc, out, err)
+        doc = json.loads(out)
+        assert_envelope(doc, command="test", contract="read", exit_code=2)
+        assert "duplicate test fixture wasm_laws" in doc["error"]["message"], doc
+
+        # Missing dir, file, leaf symlink, intermediate symlink, escape/external -> exit 1 invalid_input.
+        for bad_dir in ("missing_dir", "not_a_dir", "leaf_link", "mid_link/wasm_laws",
+                        "../escape", "/tmp", "fixtures//wasm_laws"):
+            rc, out, err = _run(["test", "app", "--list", "--json", "--fixture", f"wasm_laws={bad_dir}"], ws)
+            assert rc == 1 and err == "", (bad_dir, rc, out, err)
+            doc = json.loads(out)
+            assert_envelope(doc, command="test", contract="read", exit_code=1)
+            assert doc["error"]["code"] == "invalid_input" and doc["error"]["field"] == "fixture", doc
+
+        # Unused / mismatched fixture -> exit 1.
+        for fx_args in (("--fixture", "wrong=fixtures/wasm_laws"),
+                        ("--fixture", "wasm_laws=fixtures/wasm_laws", "--fixture", "extra=fixtures/wasm_laws")):
+            rc, out, err = _run(["test", "app", "--list", "--json", *fx_args], ws)
+            assert rc == 1 and "unused test fixture" in json.loads(out)["error"]["message"], (fx_args, rc, out, err)
+
+        # Overscoped non-matching test and overscoped dependency -> exit 1.
+        (ws / "app/tests/laws.hirsel").write_bytes(
+            base_laws + b"\n@test\nfn sneaky() { let opt: Option[Dir] = None; if let Some(d) = opt { let _ = d } }\n")
+        rc, out, err = _run(["test", "app", "--list", "--json", "--fixture", "wasm_laws=fixtures/wasm_laws"], ws)
+        assert rc == 1 and "member capability unsupported" in json.loads(out)["error"]["message"]
+        (ws / "app/tests/laws.hirsel").write_bytes(base_laws)
+        (ws / "lib/lib.hirsel").write_bytes(files["lib/lib.hirsel"] + b"\npub fn dep_dir(d: Dir) { let _ = d }\n")
+        rc, out, err = _run(["test", "app", "--list", "--json", "--fixture", "wasm_laws=fixtures/wasm_laws"], ws)
+        assert rc == 1 and "member capability unsupported" in json.loads(out)["error"]["message"]
+
+
 def verify_all(workspace_member: str = "hirsel-source") -> None:
     verify_compiler_workspace(workspace_member)
     verify_acceptance_cases()
+    verify_test_fixtures()
 
 
 if __name__ == "__main__":

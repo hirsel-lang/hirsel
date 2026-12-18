@@ -8,9 +8,21 @@ type Planned {
     standard: bool
 }
 
-type Goal = Check(bool) | Build(String, bool) | Workspace(bool) | Listing(List[String], bool) | Tested(List[String], bool) | Main(List[String])
+type Fixture {
+    name: String,
+    path: String
+}
 
-pub type Launched = Entry(List[String]) | Selected(List[String], bool)
+type Goal =
+    Check(bool)
+    | Build(String, bool)
+    | Workspace(bool)
+    | Listing(List[String], List[Fixture], bool)
+    | Tested(List[String], List[Fixture], bool)
+    | InvalidTest(String, bool, bool)
+    | Main(List[String])
+
+pub type Launched = Entry(List[String]) | Selected(List[String], List[String], bool)
 
 pub type Handoff {
     member: String,
@@ -231,10 +243,43 @@ fn goal(commands: List[table.Command], request: parse.Request) -> Option[Goal] {
     Some(Build(take output, json))
 }
 
+fn valid_fixture_name(name: String) -> bool {
+    let raw = string.as_bytes(name)
+    let n = list.len(raw)
+    if n == 0u64 || name == "." || name == ".." { return false }
+    for b in raw {
+        if b == b'/' || b == b'\\' || b == 0u8 { return false }
+    }
+    true
+}
+
+fn split_fixture(raw: String) -> Option[Fixture] {
+    let b = string.as_bytes(raw)
+    let n = list.len(b)
+    for i in 0u64 .. n {
+        if b[i] == b'=' {
+            return Some(Fixture(
+                name: clone(string.slice(raw, 0, i)),
+                path: clone(string.slice(raw, i + 1, n)),
+            ))
+        }
+    }
+    None
+}
+
+fn has_fixture_name(fixtures: List[Fixture], name: String) -> bool {
+    for fx in fixtures {
+        if fx.name == name { return true }
+    }
+    false
+}
+
 fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal] {
     let mut listed = false
     let mut json = false
     let mut words: List[String] = list.new()
+    let mut fixtures: List[Fixture] = list.new()
+    let mut invalid: Option[String] = None
     for option in request.options {
         let flag = view commands[request.command].options[option.option].names[0]
         if flag == "--list" {
@@ -245,13 +290,36 @@ fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal
             json = true
             continue
         }
+        if flag == "--fixture" {
+            let Some(value) = option.value else { return None }
+            if invalid == None {
+                match split_fixture(value) {
+                    None => { invalid = Some("--fixture requires NAME=DIR") },
+                    Some(take fx) => {
+                        if !valid_fixture_name(fx.name) {
+                            invalid = Some("test fixture name must be one path component")
+                        } else if string.is_empty(fx.path) {
+                            invalid = Some("--fixture requires NAME=DIR")
+                        } else if has_fixture_name(fixtures, fx.name) {
+                            invalid = Some("duplicate test fixture \(fx.name)")
+                        } else {
+                            list.push(mut fixtures, take fx)
+                        }
+                    },
+                }
+            }
+            continue
+        }
         if flag != "--filter" && flag != "--exact" { return None }
         let Some(value) = option.value else { return None }
         list.push(mut words, clone(flag))
         list.push(mut words, clone(value))
     }
-    if !listed { return Some(Tested(take words, json)) }
-    Some(Listing(take words, json))
+    if let Some(msg) = view invalid {
+        return Some(InvalidTest(clone(msg), listed, json))
+    }
+    if !listed { return Some(Tested(take words, take fixtures, json)) }
+    Some(Listing(take words, take fixtures, json))
 }
 
 fn json_quoted(value: String) -> String {
@@ -529,11 +597,11 @@ fn names(raw: Bytes) -> List[String] {
 
 fn compile(d: Dir, t: Dir, e: driver_call.Backend, name: String, goal: Goal) -> Served waits {
     let tests = match goal {
-        Listing(_, _) | Tested(_, _) => true,
+        Listing(_, _, _) | Tested(_, _, _) => true,
         _ => false,
     }
     let test_json = match goal {
-        Listing(_, json) | Tested(_, json) => json,
+        Listing(_, _, json) | Tested(_, _, json) => json,
         _ => false,
     }
     let pkg_json = match goal {
@@ -549,8 +617,32 @@ fn compile(d: Dir, t: Dir, e: driver_call.Backend, name: String, goal: Goal) -> 
         _ => "read",
     }
     let test_contract = match goal {
-        Listing(_, _) => "read",
+        Listing(_, _, _) => "read",
         _ => "execute",
+    }
+    match view goal {
+        Listing(_, fixtures, json) | Tested(_, fixtures, json) => {
+            for fx in fixtures {
+                if let Error(why) = driver_call.validate_fixture_dir(fx.name, fx.path) {
+                    if json {
+                        return Shown(json_simple_refusal(
+                            "test",
+                            test_contract,
+                            1,
+                            "negative",
+                            "Refused",
+                            "invalid_input",
+                            "input",
+                            "null",
+                            Some("fixture"),
+                            why,
+                        ))
+                    }
+                    return Shown(render.Output(status: 1, out: "", err: "hirsel: \(why)\n"))
+                }
+            }
+        },
+        _ => (),
     }
     let planned = match plan(d, e, name, tests) {
         Ok(take p) => take p,
@@ -579,7 +671,7 @@ fn compile(d: Dir, t: Dir, e: driver_call.Backend, name: String, goal: Goal) -> 
     let mut data: Bytes = list.new()
     let mode = match goal {
         Build(_, _) => "standalone",
-        Listing(_, _) | Tested(_, _) => "test",
+        Listing(_, _, _) | Tested(_, _, _) => "test",
         _ => "check",
     }
     list.push(mut words, mode)
@@ -591,10 +683,14 @@ fn compile(d: Dir, t: Dir, e: driver_call.Backend, name: String, goal: Goal) -> 
         list.push(mut words, "\(list.len(s.data))")
         list.push(mut words, clone(s.pin))
     }
-    match goal {
-        Listing(selection, _) | Tested(selection, _) => {
+    match view goal {
+        Listing(selection, fixtures, _) | Tested(selection, fixtures, _) => {
             list.push(mut words, "--list")
             for w in selection { list.push(mut words, clone(w)) }
+            for fx in fixtures {
+                list.push(mut words, "--fixture")
+                list.push(mut words, clone(fx.name))
+            }
         },
         _ => (),
     }
@@ -644,7 +740,7 @@ fn compile(d: Dir, t: Dir, e: driver_call.Backend, name: String, goal: Goal) -> 
         let shown = text(take err)
         if test_json {
             let empty_result = match goal {
-                Tested(_, _) => "{\"passed\":false,\"tests\":[],\"summary\":{\"passed\":0,\"failed\":0,\"timed_out\":0,\"cached\":0,\"not_run\":0}}",
+                Tested(_, _, _) => "{\"passed\":false,\"tests\":[],\"summary\":{\"passed\":0,\"failed\":0,\"timed_out\":0,\"cached\":0,\"not_run\":0}}",
                 _ => "null",
             }
             return Shown(json_test_refusal(2, test_contract, "invalid", "Invalid", "no_tests", "input", empty_result, clone(string.trim(shown))))
@@ -656,13 +752,13 @@ fn compile(d: Dir, t: Dir, e: driver_call.Backend, name: String, goal: Goal) -> 
         return Shown(if test_json { json_test_from_output(take out, test_contract) } else { take out })
     }
     let driver_call.Answer(status: _, out: take out, err: take err) = take answer
-    match goal {
+    match view goal {
         Build(path, _) => {
             if list.is_empty(out) { return Shown(failed("the development driver built no executable")) }
             Emitted(Emission(path: clone(path), image: take out, notes: text(take err), json: false, counts: None))
         },
-        Listing(_, true) => Shown(json_test_list(names(out))),
-        Tested(_, json) => {
+        Listing(_, _, true) => Shown(json_test_list(names(out))),
+        Tested(_, fixtures, json) => {
             let selected = names(out)
             if list.is_empty(selected) {
                 if json {
@@ -679,7 +775,9 @@ fn compile(d: Dir, t: Dir, e: driver_call.Backend, name: String, goal: Goal) -> 
                 }
                 return Shown(render.Output(status: 2, out: "", err: "hirsel: \(name) has no tests\n"))
             }
-            Handed(Handoff(member: clone(name), capture: clone(planned.capture), launched: Selected(take selected, json)))
+            let mut fixture_names: List[String] = list.new()
+            for fx in fixtures { list.push(mut fixture_names, clone(fx.name)) }
+            Handed(Handoff(member: clone(name), capture: clone(planned.capture), launched: Selected(take selected, take fixture_names, json)))
         },
         _ => Shown(render.Output(status: 0, out: text(take out), err: text(take err))),
     }
@@ -752,14 +850,21 @@ pub fn save(d: Dir, take emission: Emission) -> render.Output waits {
 pub fn serve(d: Dir, t: Dir, e: driver_call.Backend, commands: List[table.Command], request: parse.Request) -> Served waits {
     let name = clone(commands[request.command].name)
     let Some(chosen) = goal(commands, request) else { return Shown(render.unserved(name)) }
+    if let InvalidTest(msg, listed, json) = view chosen {
+        if json {
+            let contract = if listed { "read" } else { "execute" }
+            return Shown(json_simple_refusal("test", contract, 2, "invalid", "Invalid", "invalid_input", "input", "null", Some("arguments"), clone(msg)))
+        }
+        return Shown(render.Output(status: 2, out: "", err: "hirsel: \(msg)\n"))
+    }
     if let Some(given) = request.positional {
         if escapes(given) {
             let message = "package path \(given) escapes the workspace"
             match chosen {
                 Check(true) | Workspace(true) => return Shown(json_simple_refusal("check", "read", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
                 Build(_, true) => return Shown(json_simple_refusal("build", "execute", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
-                Listing(_, true) => return Shown(json_test_refusal(1, "read", "negative", "Refused", "invalid_input", "input", "null", message)),
-                Tested(_, true) => return Shown(json_test_refusal(1, "execute", "negative", "Refused", "invalid_input", "input", "null", message)),
+                Listing(_, _, true) => return Shown(json_test_refusal(1, "read", "negative", "Refused", "invalid_input", "input", "null", message)),
+                Tested(_, _, true) => return Shown(json_test_refusal(1, "execute", "negative", "Refused", "invalid_input", "input", "null", message)),
                 _ => return Shown(render.Output(status: 1, out: "", err: "hirsel: \(message)\n")),
             }
         }
