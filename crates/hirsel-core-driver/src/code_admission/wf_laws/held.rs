@@ -337,3 +337,69 @@ b2:
         ),
     ]);
 }
+
+pub(super) fn region_result() {
+    // Both region parameters have the same type. The installed storage
+    // must depend on the exact parameter the result declaration names.
+    let src = r#"core v1
+type t0 = scoped "Buffer" { data: mut seq u8 }
+type t1 = scoped "View" { data: view seq u8 }
+pointee p0 = token region
+sig g0 = (borrow view p0, borrow view p0) -> () dest RESULT KEEP
+inst n0 = app@1/main/publish [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  addr a0 = s0 : t0
+  addr a1 = v0 : RESULT
+b0(v0: ptr(place RESULT), v1: ptr(token region), v2: ptr(token region)):
+  live s0
+  address a0
+  address a1
+  v3: u64 = const 8
+  v4: ptr(storage seq u8), v5: u64, v6: u64 = alloc region v3 align 8 charge v3 in v1
+  v7: ptr(storage seq u8) = const 0x0
+  v8: bool = ne v4, v7
+  branch v8, b1, b2
+b1:
+  INSTALL
+  dead s0
+  return
+b2:
+  carrier a1 empty
+  dead s0
+  return
+}
+"#;
+    let direct = src
+        .replace("RESULT", "t0")
+        .replace("INSTALL", "carrier a1 block v4, v3, v3");
+    let moved = src.replace("RESULT", "t1").replace(
+        "INSTALL",
+        "carrier a0 block v4, v3, v3\n  copy a1, a0, whole move",
+    );
+    let ok = "keep (result from region 0)";
+    let other = "keep (result from region 1)";
+    let err = "f0: b1: leaves a borrow in a caller's place without a permitted origin";
+    parity_laws(&[
+        (&direct.replace("KEEP", ok), ""),
+        (&direct.replace("KEEP", ""), err),
+        (&direct.replace("KEEP", other), err),
+        (&direct.replace("KEEP", other).replace("in v1", "in v2"), ""),
+        (&moved.replace("KEEP", ok), ""),
+        (&moved.replace("KEEP", ""), err),
+        (&moved.replace("KEEP", other), err),
+        (&moved.replace("KEEP", other).replace("in v1", "in v2"), ""),
+        (
+            &direct
+                .replace("KEEP", "")
+                .replace("block v4, v3, v3", "block v4, v3, v3\n  carrier a1 empty"),
+            "",
+        ),
+        (
+            &moved
+                .replace("KEEP", "")
+                .replace("copy a1", "carrier a0 empty\n  copy a1"),
+            "",
+        ),
+    ]);
+}
