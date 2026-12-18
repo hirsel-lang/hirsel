@@ -1,0 +1,144 @@
+type SplitOp: key = InitKey | ClaimTail | RangePayer | DropOwner
+type SplitField: key = TailPayer | OwnerBits | KeyBack | KeyBytes | TailBack | TailBytes
+
+// Slot coordinates include the prefix. Neither range lends its payload
+// to the header operations. The two back words alone are range-relative.
+fn split_field(field: SplitField) -> (u64, u64) {
+    match field {
+        TailPayer => (0, 8),
+        OwnerBits => (8, 1),
+        KeyBack => (16, 8),
+        KeyBytes => (24, 16),
+        TailBack => (40, 8),
+        TailBytes => (48, 160),
+    }
+}
+
+fn split_displacement(base: SplitField, field: SplitField) -> Result[u8, String] {
+    if base != KeyBytes && !(base == TailBytes && (field == TailPayer || field == TailBack)) {
+        return Error("invalid split base")
+    }
+    let (start, _) = split_field(base)
+    let (at, width) = split_field(field)
+    if at + width > 208 || at + 128 < start || at >= start + 128 {
+        return Error("outside split slot")
+    }
+    if at >= start { return Ok(int.narrow(at - start)) }
+    Ok(int.narrow(256 - (start - at)))
+}
+
+fn split_entry(op: SplitOp) -> (String, String, String, u8) {
+    match op {
+        InitKey => ("split_key", "FreshSplit", "SplitKey", source.syntax.TAKE),
+        ClaimTail => ("split_tail", "SplitKey", "OptionalTail", source.syntax.MUT),
+        RangePayer => ("split_payer", "LiveSplit", "OptionalPayer", source.syntax.PLAIN),
+        DropOwner => ("split_free", "SettledSplit", "OptionalBase", source.syntax.TAKE),
+    }
+}
+
+fn split_check(text: String, op: SplitOp) -> Result[(), String] {
+    let (entry, input, output, mode) = split_entry(op)
+    let m = kernel_unit(text, entry)?
+    let f = m.functions[0]
+    let Some(result) = f.result else { return Error("split result required") }
+    let count = if op == ClaimTail { 2u32 } else { 1u32 }
+    if f.params.len != count || !scalar(m, result, output) { return Error("split ABI mismatch") }
+    let source.syntax.Block(stmts: stmts, tail: Some(tail), ..) = source.syntax.expr(m, f.body) else {
+        return Error("split result required")
+    }
+    let source.syntax.Call(callee: callee, args: args, ..) = source.syntax.expr(m, tail) else {
+        return Error("expected split operation")
+    }
+    let source.syntax.Name(token: name) = source.syntax.expr(m, callee) else {
+        return Error("expected split operation")
+    }
+    let intrinsic = match op {
+        InitKey => "init_ranges",
+        ClaimTail => "claim_tail_release",
+        RangePayer => "read_tail_payer",
+        DropOwner => "clear_owner_acq_rel",
+    }
+    if stmts.len != 0 || !check.spelled(m, name, intrinsic) || args.len != count {
+        return Error("expected split operation")
+    }
+    for i in 0u64 .. int.widen::[u32, u64](count) {
+        let p = m.params[check.low(f.params) + i]
+        let a = m.args[check.low(args) + i]
+        let expected = if i == 0 { mode } else { source.syntax.PLAIN }
+        let ty = if i == 0 { clone(input) } else { "BorrowPayer" }
+        if p.mode != expected || !scalar(m, p.ty, ty) || check.same_name(m, p.name, name)
+            || (i != 0 && check.same_name(m, p.name, m.params[check.low(f.params)].name)) {
+            return Error("split ABI mismatch")
+        }
+        let source.syntax.Name(token: used) = source.syntax.expr(m, a.value) else {
+            return Error("expected split operand")
+        }
+        if a.mode != expected || a.label != source.syntax.NO_TOKEN || !check.same_name(m, used, p.name) {
+            return Error("expected split operand")
+        }
+    }
+    Ok(())
+}
+
+fn split_object(
+    text: String, triple: String, op: SplitOp, prefix: u64, extent: u64,
+) -> Result[Bytes, String] {
+    if triple != "x86_64-unknown-linux-gnu" { return Error("unsupported split target") }
+    let (key, _) = split_field(KeyBytes)
+    let (tail, size) = split_field(TailBytes)
+    if prefix != key || extent != tail + size - key { return Error("incompatible split slot") }
+    split_check(text, op)?
+    let (entry, _, _, _) = split_entry(op)
+    let bits = split_displacement(KeyBytes, OwnerBits)?
+    let back = split_displacement(KeyBytes, KeyBack)?
+    if back != split_displacement(TailBytes, TailBack)? {
+        return Error("incompatible range headers")
+    }
+    let gap = split_displacement(KeyBytes, TailBytes)?
+    let mut b: Bytes = []
+    match op {
+        InitKey => {
+            list.append(mut b, [0xc6u8, 0x47, bits, 1])
+            list.append(mut b, [0x48u8, 0xc7, 0x47, back, 0, 0, 0, 0])
+            let disp = split_displacement(KeyBytes, TailBack)?
+            list.append(mut b, [0x48u8, 0xc7, 0x47, disp, gap, 0, 0, 0])
+            list.append(mut b, b"\x48\x89\xf8\xc3")
+        }
+        ClaimTail => {
+            // The exclusive key loan excludes a competing claim or key drop.
+            // Publish the payer before TAIL|CLAIMED. CLAIMED survives a tail drop.
+            let payer = split_displacement(KeyBytes, TailPayer)?
+            list.append(mut b, [0x31u8, 0xc0, 0x48, 0x83, 0x7f, back, 0, 0x75, 0x13])
+            list.append(mut b, [0x80u8, 0x7f, bits, 1, 0x75, 0x0d])
+            list.append(mut b, [0x48u8, 0x89, 0x77, payer])
+            list.append(mut b, [0xf0u8, 0x80, 0x4f, bits, 6])
+            list.append(mut b, [0x48u8, 0x8d, 0x47, gap, 0xc3])
+        }
+        RangePayer => {
+            // A null result delegates only the key's payer to Page::funding.
+            let payer = split_displacement(TailBytes, TailPayer)?
+            list.append(mut b, [0x31u8, 0xc0, 0x48, 0x83, 0x7f, back, gap, 0x75, 4])
+            list.append(mut b, [0x48u8, 0x8b, 0x47, payer, 0xc3])
+        }
+        DropOwner => {
+            // dl = !KEY or !TAIL. The successful byte cmpxchg returns the
+            // old owners in al. No load is legal after surrendering our bit.
+            list.append(mut b, [0x48u8, 0x8b, 0x4f, back, 0xb2, 0xfe])
+            list.append(mut b, b"\x48\x85\xc9\x74\x0b\x48\x83\xf9")
+            list.append(mut b, [gap, 0x75, 0x20, 0x48, 0x29, 0xcf, 0xb2, 0xfd])
+            list.append(mut b, [0x8au8, 0x47, bits, 0x88, 0xc1, 0x20, 0xd1])
+            list.append(mut b, [0xf0u8, 0x0f, 0xb0, 0x4f, bits, 0x75, 0xf5])
+            list.append(mut b, b"\xa8\x03\x74\x09\xf6\xc1\x03\x75\x04\x48\x89\xf8\xc3\x31\xc0\xc3")
+        }
+    }
+    kernel_relocations(b, "hirsel_kernel_\(entry)", 62, 2, -4, 2, [])
+}
+
+fn split_source(op: SplitOp) -> String {
+    match op {
+        InitKey => "@private_kernel\nfn split_key(take slot: FreshSplit) -> SplitKey noalloc { init_ranges(take slot) }\n",
+        ClaimTail => "@private_kernel\nfn split_tail(mut key: SplitKey, payer: BorrowPayer) -> OptionalTail noalloc { claim_tail_release(mut key, payer) }\n",
+        RangePayer => "@private_kernel\nfn split_payer(range: LiveSplit) -> OptionalPayer noalloc { read_tail_payer(range) }\n",
+        DropOwner => "@private_kernel\nfn split_free(take range: SettledSplit) -> OptionalBase noalloc { clear_owner_acq_rel(take range) }\n",
+    }
+}
