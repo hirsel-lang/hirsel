@@ -1,0 +1,1210 @@
+// DWARF v2-v5 .debug_info, .debug_abbrev, .debug_str, .debug_str_offsets,
+// .debug_ranges, .debug_rnglists, and .debug_addr reader for subprogram and
+// inlined subroutine frame resolution (mirrors addr2line + image.rs).
+
+pub type DwarfSections {
+    debug_info: Bytes,
+    debug_abbrev: Bytes,
+    debug_str: Bytes,
+    debug_str_offsets: Bytes,
+    debug_line: Bytes,
+    debug_line_str: Bytes,
+    debug_ranges: Bytes,
+    debug_rnglists: Bytes,
+    debug_addr: Bytes,
+}
+
+type AbbrevAttr {
+    name: u64,
+    form: u64,
+    implicit_const: i64,
+}
+
+type Abbrev {
+    code: u64,
+    tag: u64,
+    has_children: bool,
+    attrs: List[AbbrevAttr],
+}
+
+type CuHeader {
+    unit_offset: u64,
+    die_start: u64,
+    unit_end: u64,
+    version: u64,
+    is_dwarf64: bool,
+    addr_size: u64,
+    abbrev_offset: u64,
+    base_addr: u64,
+    stmt_list: Option[u64],
+    comp_dir: String,
+    hirsel_unit: bool,
+    str_offsets_base: u64,
+    addr_base: u64,
+    rnglists_base: u64,
+    ranges: List[(u64, u64)],
+}
+
+type DieRef = UnitRel(u64) | SectionAbs(u64)
+
+type DieAttrs {
+    name: Option[String],
+    linkage_name: Option[String],
+    low_pc: Option[u64],
+    high_pc_addr: Option[u64],
+    high_pc_offset: Option[u64],
+    ranges_offset: Option[u64],
+    ranges_index: Option[u64],
+    abstract_origin: Option[DieRef],
+    specification: Option[DieRef],
+    call_file: Option[u64],
+    call_line: Option[u64],
+    call_col: Option[u64],
+    decl_file: Option[u64],
+    decl_line: Option[u64],
+    decl_col: Option[u64],
+    producer: Option[String],
+    comp_dir: Option[String],
+    stmt_list: Option[u64],
+    str_offsets_base: Option[u64],
+    addr_base: Option[u64],
+    rnglists_base: Option[u64],
+}
+
+pub type ResolvedFrame {
+    raw_name: Option[String],
+    def_name: Option[String],
+    file: Option[String],
+    line: Option[u64],
+    col: Option[u64],
+    inlined: bool,
+    hirsel_unit: bool,
+}
+
+fn empty_attrs() -> DieAttrs {
+    DieAttrs(
+        name: None,
+        linkage_name: None,
+        low_pc: None,
+        high_pc_addr: None,
+        high_pc_offset: None,
+        ranges_offset: None,
+        ranges_index: None,
+        abstract_origin: None,
+        specification: None,
+        call_file: None,
+        call_line: None,
+        call_col: None,
+        decl_file: None,
+        decl_line: None,
+        decl_col: None,
+        producer: None,
+        comp_dir: None,
+        stmt_list: None,
+        str_offsets_base: None,
+        addr_base: None,
+        rnglists_base: None,
+    )
+}
+
+fn parse_abbrev_table(debug_abbrev: Bytes, offset: u64) -> Map[u64, Abbrev] {
+    let mut table: Map[u64, Abbrev] = map.new()
+    let n = list.len(debug_abbrev)
+    let mut pos = offset
+    while pos < n {
+        let Some((code, p1)) = bytes_io.read_uleb128(debug_abbrev, pos) else { break }
+        pos = p1
+        if code == 0 {
+            break
+        }
+        let Some((tag, p2)) = bytes_io.read_uleb128(debug_abbrev, pos) else { break }
+        pos = p2
+        if pos >= n {
+            break
+        }
+        let has_children = debug_abbrev[pos] != 0
+        pos += 1
+        let mut attrs: List[AbbrevAttr] = list.new()
+        while pos < n {
+            let Some((aname, q1)) = bytes_io.read_uleb128(debug_abbrev, pos) else { break }
+            let Some((aform, q2)) = bytes_io.read_uleb128(debug_abbrev, q1) else { break }
+            pos = q2
+            if aname == 0 && aform == 0 {
+                break
+            }
+            let mut ic = 0i64
+            if aform == 0x21 {
+                // DW_FORM_implicit_const
+                let Some((val, q3)) = bytes_io.read_sleb128(debug_abbrev, pos) else { break }
+                ic = val
+                pos = q3
+            }
+            list.push(mut attrs, AbbrevAttr(name: aname, form: aform, implicit_const: ic))
+        }
+        map.insert(mut table, code, Abbrev(code: code, tag: tag, has_children: has_children, attrs: take attrs))
+    }
+    take table
+}
+
+fn read_indexed_addr(secs: DwarfSections, addr_base: u64, addr_size: u64, idx: u64) -> Option[u64] noalloc {
+    let off = int.checked_add(addr_base, int.checked_mul(idx, addr_size)?)?
+    if addr_size == 8 {
+        bytes_io.u64_le(secs.debug_addr, off)
+    } else if addr_size == 4 {
+        bytes_io.u32_le(secs.debug_addr, off)
+    } else {
+        None
+    }
+}
+
+fn read_indexed_str(secs: DwarfSections, str_offsets_base: u64, is_dwarf64: bool, idx: u64) -> Option[String] {
+    let w = if is_dwarf64 { 8u64 } else { 4u64 }
+    let off_pos = int.checked_add(str_offsets_base, int.checked_mul(idx, w)?)?
+    let str_off = if is_dwarf64 {
+        bytes_io.u64_le(secs.debug_str_offsets, off_pos)?
+    } else {
+        bytes_io.u32_le(secs.debug_str_offsets, off_pos)?
+    }
+    let (s, _) = bytes_io.read_cstr(secs.debug_str, str_off, list.len(secs.debug_str))?
+    Some(s)
+}
+
+type AttrVal =
+    VNone
+    | VAddr(u64)
+    | VUdata(u64)
+    | VStr(String)
+    | VRef(DieRef)
+
+fn read_form(
+    secs: DwarfSections,
+    start_pos: u64,
+    limit: u64,
+    form: u64,
+    implicit_const: i64,
+    version: u64,
+    is_dwarf64: bool,
+    addr_size: u64,
+    str_offsets_base: u64,
+    addr_base: u64,
+) -> Option[(AttrVal, u64)] {
+    let mut pos = start_pos
+    let b = view secs.debug_info
+    let off_size = if is_dwarf64 { 8u64 } else { 4u64 }
+    // DW_FORM_indirect (0x16)
+    let mut active_form = form
+    while active_form == 0x16 {
+        let (next_form, p1) = bytes_io.read_uleb128(b, pos)?
+        pos = p1
+        active_form = next_form
+    }
+    match active_form {
+        // DW_FORM_addr
+        0x01 => {
+            if addr_size == 8 {
+                let v = bytes_io.u64_le(b, pos)?
+                Some((VAddr(v), pos + 8))
+            } else if addr_size == 4 {
+                let v = bytes_io.u32_le(b, pos)?
+                Some((VAddr(v), pos + 4))
+            } else {
+                None
+            }
+        },
+        // DW_FORM_block2
+        0x03 => {
+            let n = bytes_io.u16_le(b, pos)?
+            let end = int.checked_add(pos + 2, n)?
+            if end > limit { None } else { Some((VNone, end)) }
+        },
+        // DW_FORM_block4
+        0x04 => {
+            let n = bytes_io.u32_le(b, pos)?
+            let end = int.checked_add(pos + 4, n)?
+            if end > limit { None } else { Some((VNone, end)) }
+        },
+        // DW_FORM_data2
+        0x05 => {
+            let v = bytes_io.u16_le(b, pos)?
+            Some((VUdata(v), pos + 2))
+        },
+        // DW_FORM_data4
+        0x06 => {
+            let v = bytes_io.u32_le(b, pos)?
+            Some((VUdata(v), pos + 4))
+        },
+        // DW_FORM_data8
+        0x07 => {
+            let v = bytes_io.u64_le(b, pos)?
+            Some((VUdata(v), pos + 8))
+        },
+        // DW_FORM_string
+        0x08 => {
+            let (s, next) = bytes_io.read_cstr(b, pos, limit)?
+            Some((VStr(take s), next))
+        },
+        // DW_FORM_block
+        0x09 => {
+            let (n, p1) = bytes_io.read_uleb128(b, pos)?
+            let end = int.checked_add(p1, n)?
+            if end > limit { None } else { Some((VNone, end)) }
+        },
+        // DW_FORM_block1
+        0x0a => {
+            if pos >= limit { return None }
+            let n: u64 = int.widen(b[pos])
+            let end = int.checked_add(pos + 1, n)?
+            if end > limit { None } else { Some((VNone, end)) }
+        },
+        // DW_FORM_data1
+        0x0b => {
+            if pos >= limit { return None }
+            Some((VUdata(int.widen(b[pos])), pos + 1))
+        },
+        // DW_FORM_flag
+        0x0c => {
+            if pos >= limit { return None }
+            Some((VUdata(int.widen(b[pos])), pos + 1))
+        },
+        // DW_FORM_sdata
+        0x0d => {
+            let (v, next) = bytes_io.read_sleb128(b, pos)?
+            Some((VUdata(int.truncate(v)), next))
+        },
+        // DW_FORM_strp
+        0x0e => {
+            let off = if is_dwarf64 { bytes_io.u64_le(b, pos)? } else { bytes_io.u32_le(b, pos)? }
+            let s = match bytes_io.read_cstr(secs.debug_str, off, list.len(secs.debug_str)) {
+                Some((st, _)) => st,
+                None => "",
+            }
+            Some((VStr(take s), pos + off_size))
+        },
+        // DW_FORM_udata
+        0x0f => {
+            let (v, next) = bytes_io.read_uleb128(b, pos)?
+            Some((VUdata(v), next))
+        },
+        // DW_FORM_ref_addr
+        0x10 => {
+            let w = if version == 2 { addr_size } else { off_size }
+            let off = if w == 8 { bytes_io.u64_le(b, pos)? } else { bytes_io.u32_le(b, pos)? }
+            Some((VRef(SectionAbs(off)), pos + w))
+        },
+        // DW_FORM_ref1
+        0x11 => {
+            if pos >= limit { return None }
+            Some((VRef(UnitRel(int.widen(b[pos]))), pos + 1))
+        },
+        // DW_FORM_ref2
+        0x12 => {
+            let v = bytes_io.u16_le(b, pos)?
+            Some((VRef(UnitRel(v)), pos + 2))
+        },
+        // DW_FORM_ref4
+        0x13 => {
+            let v = bytes_io.u32_le(b, pos)?
+            Some((VRef(UnitRel(v)), pos + 4))
+        },
+        // DW_FORM_ref8
+        0x14 => {
+            let v = bytes_io.u64_le(b, pos)?
+            Some((VRef(UnitRel(v)), pos + 8))
+        },
+        // DW_FORM_ref_udata
+        0x15 => {
+            let (v, next) = bytes_io.read_uleb128(b, pos)?
+            Some((VRef(UnitRel(v)), next))
+        },
+        // DW_FORM_sec_offset
+        0x17 => {
+            let off = if is_dwarf64 { bytes_io.u64_le(b, pos)? } else { bytes_io.u32_le(b, pos)? }
+            Some((VUdata(off), pos + off_size))
+        },
+        // DW_FORM_exprloc
+        0x18 => {
+            let (n, p1) = bytes_io.read_uleb128(b, pos)?
+            let end = int.checked_add(p1, n)?
+            if end > limit { None } else { Some((VNone, end)) }
+        },
+        // DW_FORM_flag_present
+        0x19 => Some((VUdata(1), pos)),
+        // DW_FORM_strx
+        0x1a => {
+            let (idx, next) = bytes_io.read_uleb128(b, pos)?
+            let s = match read_indexed_str(secs, str_offsets_base, is_dwarf64, idx) {
+                Some(st) => st,
+                None => "",
+            }
+            Some((VStr(take s), next))
+        },
+        // DW_FORM_addrx
+        0x1b => {
+            let (idx, next) = bytes_io.read_uleb128(b, pos)?
+            let a = match read_indexed_addr(secs, addr_base, addr_size, idx) {
+                Some(v) => v,
+                None => 0,
+            }
+            Some((VAddr(a), next))
+        },
+        // DW_FORM_ref_sup4
+        0x1c => if pos + 4 <= limit { Some((VNone, pos + 4)) } else { None },
+        // DW_FORM_strp_sup
+        0x1d => if pos + off_size <= limit { Some((VNone, pos + off_size)) } else { None },
+        // DW_FORM_data16
+        0x1e => if pos + 16 <= limit { Some((VNone, pos + 16)) } else { None },
+        // DW_FORM_line_strp
+        0x1f => {
+            let off = if is_dwarf64 { bytes_io.u64_le(b, pos)? } else { bytes_io.u32_le(b, pos)? }
+            let s = match bytes_io.read_cstr(secs.debug_line_str, off, list.len(secs.debug_line_str)) {
+                Some((st, _)) => st,
+                None => "",
+            }
+            Some((VStr(take s), pos + off_size))
+        },
+        // DW_FORM_ref_sig8
+        0x20 => if pos + 8 <= limit { Some((VNone, pos + 8)) } else { None },
+        // DW_FORM_implicit_const
+        0x21 => Some((VUdata(int.truncate(implicit_const)), pos)),
+        // DW_FORM_loclistx / DW_FORM_rnglistx
+        0x22 | 0x23 => {
+            let (idx, next) = bytes_io.read_uleb128(b, pos)?
+            Some((VUdata(idx), next))
+        },
+        // DW_FORM_ref_sup8
+        0x24 => if pos + 8 <= limit { Some((VNone, pos + 8)) } else { None },
+        // DW_FORM_strx1..4
+        0x25 => {
+            if pos >= limit { return None }
+            let s = match read_indexed_str(secs, str_offsets_base, is_dwarf64, int.widen(b[pos])) {
+                Some(st) => st,
+                None => "",
+            }
+            Some((VStr(take s), pos + 1))
+        },
+        0x26 => {
+            let idx = bytes_io.u16_le(b, pos)?
+            let s = match read_indexed_str(secs, str_offsets_base, is_dwarf64, idx) {
+                Some(st) => st,
+                None => "",
+            }
+            Some((VStr(take s), pos + 2))
+        },
+        0x27 => {
+            if pos + 3 > limit { return None }
+            let idx: u64 = int.widen(b[pos]) | (int.widen(b[pos + 1]) << 8) | (int.widen(b[pos + 2]) << 16)
+            let s = match read_indexed_str(secs, str_offsets_base, is_dwarf64, idx) {
+                Some(st) => st,
+                None => "",
+            }
+            Some((VStr(take s), pos + 3))
+        },
+        0x28 => {
+            let idx = bytes_io.u32_le(b, pos)?
+            let s = match read_indexed_str(secs, str_offsets_base, is_dwarf64, idx) {
+                Some(st) => st,
+                None => "",
+            }
+            Some((VStr(take s), pos + 4))
+        },
+        // DW_FORM_addrx1..4
+        0x29 => {
+            if pos >= limit { return None }
+            let a = match read_indexed_addr(secs, addr_base, addr_size, int.widen(b[pos])) {
+                Some(v) => v,
+                None => 0,
+            }
+            Some((VAddr(a), pos + 1))
+        },
+        0x2a => {
+            let idx = bytes_io.u16_le(b, pos)?
+            let a = match read_indexed_addr(secs, addr_base, addr_size, idx) {
+                Some(v) => v,
+                None => 0,
+            }
+            Some((VAddr(a), pos + 2))
+        },
+        0x2b => {
+            if pos + 3 > limit { return None }
+            let idx: u64 = int.widen(b[pos]) | (int.widen(b[pos + 1]) << 8) | (int.widen(b[pos + 2]) << 16)
+            let a = match read_indexed_addr(secs, addr_base, addr_size, idx) {
+                Some(v) => v,
+                None => 0,
+            }
+            Some((VAddr(a), pos + 3))
+        },
+        0x2c => {
+            let idx = bytes_io.u32_le(b, pos)?
+            let a = match read_indexed_addr(secs, addr_base, addr_size, idx) {
+                Some(v) => v,
+                None => 0,
+            }
+            Some((VAddr(a), pos + 4))
+        },
+        _ => None,
+    }
+}
+
+fn read_die_attrs(
+    secs: DwarfSections,
+    abbrev: Abbrev,
+    start_pos: u64,
+    limit: u64,
+    version: u64,
+    is_dwarf64: bool,
+    addr_size: u64,
+    str_offsets_base: u64,
+    addr_base: u64,
+) -> Option[(DieAttrs, u64)] {
+    let mut pos = start_pos
+    let mut out = empty_attrs()
+    for a in abbrev.attrs {
+        let (val, next) = read_form(
+            secs, pos, limit, a.form, a.implicit_const, version, is_dwarf64, addr_size, str_offsets_base, addr_base,
+        )?
+        pos = next
+        // DW_AT_name (0x03)
+        if a.name == 0x03 {
+            if let VStr(s) = val { out.name = Some(clone(s)) }
+        } else if a.name == 0x6e || a.name == 0x2007 {
+            // DW_AT_linkage_name (0x6e) or DW_AT_MIPS_linkage_name (0x2007)
+            if let VStr(s) = val {
+                if option.is_none(out.linkage_name) {
+                    out.linkage_name = Some(clone(s))
+                }
+            }
+        } else if a.name == 0x11 {
+            // DW_AT_low_pc
+            if let VAddr(v) = val { out.low_pc = Some(v) }
+        } else if a.name == 0x12 {
+            // DW_AT_high_pc
+            match val {
+                VAddr(v) => { out.high_pc_addr = Some(v) },
+                VUdata(v) => { out.high_pc_offset = Some(v) },
+                _ => {},
+            }
+        } else if a.name == 0x55 {
+            // DW_AT_ranges
+            if a.form == 0x23 {
+                if let VUdata(idx) = val { out.ranges_index = Some(idx) }
+            } else {
+                if let VUdata(off) = val { out.ranges_offset = Some(off) }
+            }
+        } else if a.name == 0x31 {
+            // DW_AT_abstract_origin
+            if let VRef(r) = val { out.abstract_origin = Some(r) }
+        } else if a.name == 0x47 {
+            // DW_AT_specification
+            if let VRef(r) = val { out.specification = Some(r) }
+        } else if a.name == 0x58 {
+            // DW_AT_call_file
+            if let VUdata(v) = val { out.call_file = Some(v) }
+        } else if a.name == 0x59 {
+            // DW_AT_call_line
+            if let VUdata(v) = val { out.call_line = Some(v) }
+        } else if a.name == 0x57 {
+            // DW_AT_call_column
+            if let VUdata(v) = val { out.call_col = Some(v) }
+        } else if a.name == 0x3a {
+            // DW_AT_decl_file
+            if let VUdata(v) = val { out.decl_file = Some(v) }
+        } else if a.name == 0x3b {
+            // DW_AT_decl_line
+            if let VUdata(v) = val { out.decl_line = Some(v) }
+        } else if a.name == 0x3c {
+            // DW_AT_decl_column
+            if let VUdata(v) = val { out.decl_col = Some(v) }
+        } else if a.name == 0x25 {
+            // DW_AT_producer
+            if let VStr(s) = val { out.producer = Some(clone(s)) }
+        } else if a.name == 0x1b {
+            // DW_AT_comp_dir
+            if let VStr(s) = val { out.comp_dir = Some(clone(s)) }
+        } else if a.name == 0x10 {
+            // DW_AT_stmt_list
+            if let VUdata(v) = val { out.stmt_list = Some(v) }
+        } else if a.name == 0x72 {
+            // DW_AT_str_offsets_base
+            if let VUdata(v) = val { out.str_offsets_base = Some(v) }
+        } else if a.name == 0x73 {
+            // DW_AT_addr_base
+            if let VUdata(v) = val { out.addr_base = Some(v) }
+        } else if a.name == 0x74 {
+            // DW_AT_rnglists_base
+            if let VUdata(v) = val { out.rnglists_base = Some(v) }
+        }
+    }
+    Some((take out, pos))
+}
+
+fn read_ranges_v4(debug_ranges: Bytes, offset: u64, start_base: u64, addr_size: u64) -> List[(u64, u64)] {
+    let mut base = start_base
+    let mut out: List[(u64, u64)] = list.new()
+    let n = list.len(debug_ranges)
+    let mut pos = offset
+    let max_addr = if addr_size == 8 { int.U64_MAX } else { 0xffffffffu64 }
+    while pos + addr_size * 2 <= n {
+        let (a, b) = if addr_size == 8 {
+            let Some(x) = bytes_io.u64_le(debug_ranges, pos) else { break }
+            let Some(y) = bytes_io.u64_le(debug_ranges, pos + 8) else { break }
+            pos += 16
+            (x, y)
+        } else {
+            let Some(x) = bytes_io.u32_le(debug_ranges, pos) else { break }
+            let Some(y) = bytes_io.u32_le(debug_ranges, pos + 4) else { break }
+            pos += 8
+            (x, y)
+        }
+        if a == 0 && b == 0 {
+            break
+        }
+        if a == max_addr {
+            base = b
+            continue
+        }
+        if b > a {
+            list.push(mut out, (int.wrapping_add(base, a), int.wrapping_add(base, b)))
+        }
+    }
+    take out
+}
+
+fn read_rnglists_v5(
+    secs: DwarfSections,
+    offset: u64,
+    start_base: u64,
+    addr_size: u64,
+    addr_base: u64,
+) -> List[(u64, u64)] {
+    let mut base = start_base
+    let mut out: List[(u64, u64)] = list.new()
+    let b = view secs.debug_rnglists
+    let n = list.len(b)
+    let mut pos = offset
+    while pos < n {
+        let kind: u64 = int.widen(b[pos])
+        pos += 1
+        if kind == 0 {
+            // DW_RLE_end_of_list
+            break
+        } else if kind == 1 {
+            // DW_RLE_base_addressx
+            let Some((idx, next)) = bytes_io.read_uleb128(b, pos) else { break }
+            pos = next
+            if let Some(a) = read_indexed_addr(secs, addr_base, addr_size, idx) {
+                base = a
+            }
+        } else if kind == 2 {
+            // DW_RLE_startx_endx
+            let Some((i1, p1)) = bytes_io.read_uleb128(b, pos) else { break }
+            let Some((i2, p2)) = bytes_io.read_uleb128(b, p1) else { break }
+            pos = p2
+            if let (Some(lo), Some(hi)) = (
+                read_indexed_addr(secs, addr_base, addr_size, i1),
+                read_indexed_addr(secs, addr_base, addr_size, i2),
+            ) {
+                if hi > lo { list.push(mut out, (lo, hi)) }
+            }
+        } else if kind == 3 {
+            // DW_RLE_startx_length
+            let Some((i1, p1)) = bytes_io.read_uleb128(b, pos) else { break }
+            let Some((len, p2)) = bytes_io.read_uleb128(b, p1) else { break }
+            pos = p2
+            if let Some(lo) = read_indexed_addr(secs, addr_base, addr_size, i1) {
+                if len > 0 { list.push(mut out, (lo, int.wrapping_add(lo, len))) }
+            }
+        } else if kind == 4 {
+            // DW_RLE_offset_pair
+            let Some((lo, p1)) = bytes_io.read_uleb128(b, pos) else { break }
+            let Some((hi, p2)) = bytes_io.read_uleb128(b, p1) else { break }
+            pos = p2
+            if hi > lo {
+                list.push(mut out, (int.wrapping_add(base, lo), int.wrapping_add(base, hi)))
+            }
+        } else if kind == 5 {
+            // DW_RLE_base_address
+            if addr_size == 8 {
+                let Some(a) = bytes_io.u64_le(b, pos) else { break }
+                base = a
+                pos += 8
+            } else {
+                let Some(a) = bytes_io.u32_le(b, pos) else { break }
+                base = a
+                pos += 4
+            }
+        } else if kind == 6 {
+            // DW_RLE_start_end
+            if addr_size == 8 {
+                let Some(lo) = bytes_io.u64_le(b, pos) else { break }
+                let Some(hi) = bytes_io.u64_le(b, pos + 8) else { break }
+                pos += 16
+                if hi > lo { list.push(mut out, (lo, hi)) }
+            } else {
+                let Some(lo) = bytes_io.u32_le(b, pos) else { break }
+                let Some(hi) = bytes_io.u32_le(b, pos + 4) else { break }
+                pos += 8
+                if hi > lo { list.push(mut out, (lo, hi)) }
+            }
+        } else if kind == 7 {
+            // DW_RLE_start_length
+            let lo = if addr_size == 8 {
+                let Some(v) = bytes_io.u64_le(b, pos) else { break }
+                pos += 8
+                v
+            } else {
+                let Some(v) = bytes_io.u32_le(b, pos) else { break }
+                pos += 4
+                v
+            }
+            let Some((len, next)) = bytes_io.read_uleb128(b, pos) else { break }
+            pos = next
+            if len > 0 { list.push(mut out, (lo, int.wrapping_add(lo, len))) }
+        } else {
+            break
+        }
+    }
+    take out
+}
+
+fn die_ranges(secs: DwarfSections, cu: CuHeader, attrs: DieAttrs) -> List[(u64, u64)] {
+    if let Some(off) = attrs.ranges_offset {
+        if cu.version >= 5 {
+            return read_rnglists_v5(secs, off, cu.base_addr, cu.addr_size, cu.addr_base)
+        }
+        return read_ranges_v4(secs.debug_ranges, off, cu.base_addr, cu.addr_size)
+    }
+    if let Some(idx) = attrs.ranges_index {
+        let w = if cu.is_dwarf64 { 8u64 } else { 4u64 }
+        if let Some(entry_at) = int.checked_add(cu.rnglists_base, idx * w) {
+            let rel = if cu.is_dwarf64 {
+                bytes_io.u64_le(secs.debug_rnglists, entry_at)
+            } else {
+                bytes_io.u32_le(secs.debug_rnglists, entry_at)
+            }
+            if let Some(r) = rel {
+                if let Some(off) = int.checked_add(cu.rnglists_base, r) {
+                    return read_rnglists_v5(secs, off, cu.base_addr, cu.addr_size, cu.addr_base)
+                }
+            }
+        }
+    }
+    if let Some(low) = attrs.low_pc {
+        if let Some(high) = attrs.high_pc_addr {
+            if high > low {
+                return [(low, high)]
+            }
+        } else if let Some(len) = attrs.high_pc_offset {
+            if len > 0 {
+                return [(low, int.wrapping_add(low, len))]
+            }
+        }
+    }
+    []
+}
+
+fn ranges_contain(ranges: List[(u64, u64)], pc: u64) -> bool noalloc {
+    for (lo, hi) in ranges {
+        if pc >= lo && pc < hi {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_cu_headers(secs: DwarfSections) -> List[CuHeader] {
+    let mut units: List[CuHeader] = list.new()
+    let b = view secs.debug_info
+    let n = list.len(b)
+    let mut pos = 0u64
+    while pos + 4 <= n {
+        let unit_offset = pos
+        let Some(first_len) = bytes_io.u32_le(b, pos) else { break }
+        pos += 4
+        let is_dwarf64 = first_len == 0xffffffffu64
+        let unit_len = if is_dwarf64 {
+            let Some(v) = bytes_io.u64_le(b, pos) else { break }
+            pos += 8
+            v
+        } else {
+            first_len
+        }
+        let Some(unit_end) = int.checked_add(pos, unit_len) else { break }
+        if unit_end > n {
+            break
+        }
+        let Some(version) = bytes_io.u16_le(b, pos) else { break }
+        pos += 2
+        if version < 2 || version > 5 {
+            pos = unit_end
+            continue
+        }
+        let (abbrev_offset, addr_size) = if version >= 5 {
+            if pos + 2 > unit_end { pos = unit_end; continue }
+            let utype = b[pos]
+            let asz: u64 = int.widen(b[pos + 1])
+            pos += 2
+            let aoff = if is_dwarf64 {
+                let Some(v) = bytes_io.u64_le(b, pos) else { break }
+                pos += 8
+                v
+            } else {
+                let Some(v) = bytes_io.u32_le(b, pos) else { break }
+                pos += 4
+                v
+            }
+            // Skip unit-type-specific header fields (e.g. skeleton/split dwo_id or type signature)
+            if utype == 4 || utype == 5 {
+                pos += 8
+            } else if utype == 2 || utype == 6 {
+                pos += 8 + (if is_dwarf64 { 8u64 } else { 4u64 })
+            }
+            (aoff, asz)
+        } else {
+            let aoff = if is_dwarf64 {
+                let Some(v) = bytes_io.u64_le(b, pos) else { break }
+                pos += 8
+                v
+            } else {
+                let Some(v) = bytes_io.u32_le(b, pos) else { break }
+                pos += 4
+                v
+            }
+            if pos >= unit_end { pos = unit_end; continue }
+            let asz: u64 = int.widen(b[pos])
+            pos += 1
+            (aoff, asz)
+        }
+        let die_start = pos
+        let abbrevs = parse_abbrev_table(secs.debug_abbrev, abbrev_offset)
+        let mut base_addr = 0u64
+        let mut stmt_list: Option[u64] = None
+        let mut comp_dir = ""
+        let mut hirsel_unit = false
+        let mut str_offsets_base = 0u64
+        let mut addr_base = 0u64
+        let mut rnglists_base = 0u64
+        let mut cu_ranges: List[(u64, u64)] = list.new()
+
+        if let Some((code, p1)) = bytes_io.read_uleb128(b, die_start) {
+            if code != 0 {
+                if let Some(ab) = map.get(abbrevs, code) {
+                    // First pass to capture base offsets (str_offsets_base, addr_base, rnglists_base)
+                    if let Some((ra1, _)) = read_die_attrs(
+                        secs, ab, p1, unit_end, version, is_dwarf64, addr_size, 0, 0,
+                    ) {
+                        str_offsets_base = match ra1.str_offsets_base { Some(v) => v, None => 0 }
+                        addr_base = match ra1.addr_base { Some(v) => v, None => 0 }
+                        rnglists_base = match ra1.rnglists_base { Some(v) => v, None => 0 }
+                        // Second pass with bases populated for strx/addrx/rnglistx attributes
+                        let ra = if str_offsets_base != 0 || addr_base != 0 {
+                            match read_die_attrs(
+                                secs, ab, p1, unit_end, version, is_dwarf64, addr_size, str_offsets_base, addr_base,
+                            ) {
+                                Some((r2, _)) => r2,
+                                None => ra1,
+                            }
+                        } else {
+                            ra1
+                        }
+                        base_addr = match ra.low_pc { Some(v) => v, None => 0 }
+                        stmt_list = ra.stmt_list
+                        comp_dir = match ra.comp_dir { Some(s) => clone(s), None => "" }
+                        hirsel_unit = match ra.producer { Some(s) => s == "Hirsel", None => false }
+                        let tmp_cu = CuHeader(
+                            unit_offset: unit_offset,
+                            die_start: die_start,
+                            unit_end: unit_end,
+                            version: version,
+                            is_dwarf64: is_dwarf64,
+                            addr_size: addr_size,
+                            abbrev_offset: abbrev_offset,
+                            base_addr: base_addr,
+                            stmt_list: stmt_list,
+                            comp_dir: clone(comp_dir),
+                            hirsel_unit: hirsel_unit,
+                            str_offsets_base: str_offsets_base,
+                            addr_base: addr_base,
+                            rnglists_base: rnglists_base,
+                            ranges: [],
+                        )
+                        cu_ranges = die_ranges(secs, tmp_cu, ra)
+                    }
+                }
+            }
+        }
+        list.push(
+            mut units,
+            CuHeader(
+                unit_offset: unit_offset,
+                die_start: die_start,
+                unit_end: unit_end,
+                version: version,
+                is_dwarf64: is_dwarf64,
+                addr_size: addr_size,
+                abbrev_offset: abbrev_offset,
+                base_addr: base_addr,
+                stmt_list: stmt_list,
+                comp_dir: take comp_dir,
+                hirsel_unit: hirsel_unit,
+                str_offsets_base: str_offsets_base,
+                addr_base: addr_base,
+                rnglists_base: rnglists_base,
+                ranges: take cu_ranges,
+            ),
+        )
+        pos = unit_end
+    }
+    take units
+}
+
+fn find_unit_for_abs_offset(units: List[CuHeader], abs_off: u64) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(units) {
+        if abs_off >= units[i].die_start && abs_off < units[i].unit_end {
+            return Some(i)
+        }
+    }
+    None
+}
+
+type OriginFacts {
+    name: Option[String],
+    linkage_name: Option[String],
+    decl_file: Option[u64],
+    decl_line: Option[u64],
+    decl_col: Option[u64],
+    decl_unit_idx: Option[u64],
+}
+
+fn resolve_origin_facts(
+    secs: DwarfSections,
+    units: List[CuHeader],
+    start_unit_idx: u64,
+    start_abs_offset: u64,
+    initial_attrs: DieAttrs,
+) -> Result[OriginFacts, String] {
+    let mut name: Option[String] = match initial_attrs.name {
+        Some(s) => if !string.is_empty(s) { Some(clone(s)) } else { None },
+        None => None,
+    }
+    let mut linkage_name: Option[String] = match initial_attrs.linkage_name {
+        Some(s) => if !string.is_empty(s) { Some(clone(s)) } else { None },
+        None => None,
+    }
+    let mut decl_file = initial_attrs.decl_file
+    let mut decl_line = match initial_attrs.decl_line {
+        Some(l) => if l != 0 { Some(l) } else { None },
+        None => None,
+    }
+    let mut decl_col = match initial_attrs.decl_col {
+        Some(c) => if c != 0 { Some(c) } else { None },
+        None => None,
+    }
+    let mut decl_unit_idx: Option[u64] = if option.is_some(decl_file) && option.is_some(decl_line) {
+        Some(start_unit_idx)
+    } else {
+        None
+    }
+    let mut next_ref = match initial_attrs.abstract_origin {
+        Some(r) => Some(r),
+        None => initial_attrs.specification,
+    }
+    let mut visited: List[u64] = [start_abs_offset]
+    let mut cur_unit_idx = start_unit_idx
+    let mut steps = 0u64
+    while let Some(r) = next_ref {
+        if steps >= 64 {
+            return Error("DWARF definition origin contains a cycle")
+        }
+        steps += 1
+        let (target_unit_idx, target_abs) = match r {
+            UnitRel(rel) => {
+                let Some(abs) = int.checked_add(units[cur_unit_idx].unit_offset, rel) else { break }
+                (cur_unit_idx, abs)
+            },
+            SectionAbs(abs) => {
+                let Some(uidx) = find_unit_for_abs_offset(units, abs) else { break }
+                (uidx, abs)
+            },
+        }
+        for seen in visited {
+            if seen == target_abs {
+                return Error("DWARF definition origin contains a cycle")
+            }
+        }
+        list.push(mut visited, target_abs)
+        let cu = view units[target_unit_idx]
+        if target_abs < cu.die_start || target_abs >= cu.unit_end {
+            break
+        }
+        let abbrevs = parse_abbrev_table(secs.debug_abbrev, cu.abbrev_offset)
+        let Some((code, p1)) = bytes_io.read_uleb128(secs.debug_info, target_abs) else { break }
+        if code == 0 { break }
+        let Some(ab) = map.get(abbrevs, code) else { break }
+        let Some((attrs, _)) = read_die_attrs(
+            secs, ab, p1, cu.unit_end, cu.version, cu.is_dwarf64, cu.addr_size, cu.str_offsets_base, cu.addr_base,
+        ) else { break }
+        if option.is_none(name) {
+            if let Some(s) = attrs.name {
+                if !string.is_empty(s) { name = Some(clone(s)) }
+            }
+        }
+        if option.is_none(linkage_name) {
+            if let Some(s) = attrs.linkage_name {
+                if !string.is_empty(s) { linkage_name = Some(clone(s)) }
+            }
+        }
+        if option.is_none(decl_unit_idx) {
+            if let (Some(df), Some(dl)) = (attrs.decl_file, attrs.decl_line) {
+                if dl != 0 {
+                    decl_file = Some(df)
+                    decl_line = Some(dl)
+                    decl_col = match attrs.decl_col {
+                        Some(c) => if c == 0 { None } else { Some(c) },
+                        None => None,
+                    }
+                    decl_unit_idx = Some(target_unit_idx)
+                }
+            }
+        }
+        cur_unit_idx = target_unit_idx
+        next_ref = match attrs.abstract_origin {
+            Some(nr) => Some(nr),
+            None => attrs.specification,
+        }
+    }
+    Ok(OriginFacts(
+        name: take name,
+        linkage_name: take linkage_name,
+        decl_file: decl_file,
+        decl_line: decl_line,
+        decl_col: decl_col,
+        decl_unit_idx: decl_unit_idx,
+    ))
+}
+
+type MatchedDie {
+    depth: u64,
+    abs_offset: u64,
+    tag: u64,
+    attrs: DieAttrs,
+}
+
+pub fn find_frames(secs: DwarfSections, pc: u64) -> Result[Option[List[ResolvedFrame]], String] {
+    if list.is_empty(secs.debug_info) {
+        return Ok(None)
+    }
+    let units = parse_cu_headers(secs)
+    let mut found_idx: Option[u64] = None
+    let mut found_line: Option[dwarf_line.LineProgram] = None
+
+    // Find the compilation unit covering pc (via CU ranges or its line program)
+    for i in 0u64 .. list.len(units) {
+        let cu = view units[i]
+        if ranges_contain(cu.ranges, pc) {
+            found_idx = Some(i)
+            break
+        }
+    }
+    if option.is_none(found_idx) {
+        for i in 0u64 .. list.len(units) {
+            let cu = view units[i]
+            if let Some(sl) = cu.stmt_list {
+                if let Some(lp) = dwarf_line.parse_unit(
+                    secs.debug_line, sl, cu.addr_size, cu.comp_dir, secs.debug_str, secs.debug_line_str,
+                ) {
+                    if option.is_some(dwarf_line.lookup(lp, pc)) {
+                        found_idx = Some(i)
+                        found_line = Some(clone(lp))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let Some(uidx) = found_idx else {
+        return Ok(None)
+    }
+    let cu = view units[uidx]
+    let line_prog = match found_line {
+        Some(lp) => Some(clone(lp)),
+        None => match cu.stmt_list {
+            Some(sl) => dwarf_line.parse_unit(
+                secs.debug_line, sl, cu.addr_size, cu.comp_dir, secs.debug_str, secs.debug_line_str,
+            ),
+            None => None,
+        },
+    }
+
+    // Walk the CU's DIE tree to collect the active ancestor stack of
+    // DW_TAG_subprogram (0x2e) and DW_TAG_inlined_subroutine (0x1d) covering pc.
+    let abbrevs = parse_abbrev_table(secs.debug_abbrev, cu.abbrev_offset)
+    let mut pos = cu.die_start
+    let mut depth = 0u64
+    let mut stack: List[MatchedDie] = list.new()
+    let mut best: List[MatchedDie] = list.new()
+
+    while pos < cu.unit_end {
+        let die_off = pos
+        let Some((code, p1)) = bytes_io.read_uleb128(secs.debug_info, pos) else { break }
+        pos = p1
+        if code == 0 {
+            if depth == 0 {
+                break
+            }
+            depth -= 1
+            while !list.is_empty(stack) && stack[list.len(stack) - 1].depth >= depth {
+                let _ = list.pop(mut stack)
+            }
+            continue
+        }
+        let Some(ab) = map.get(abbrevs, code) else { break }
+        let Some((attrs, next_pos)) = read_die_attrs(
+            secs, ab, pos, cu.unit_end, cu.version, cu.is_dwarf64, cu.addr_size, cu.str_offsets_base, cu.addr_base,
+        ) else { break }
+        pos = next_pos
+        let is_func_die = ab.tag == 0x2e || ab.tag == 0x1d
+        if is_func_die {
+            let rs = die_ranges(secs, cu, attrs)
+            if ranges_contain(rs, pc) {
+                let matched = MatchedDie(depth: depth, abs_offset: die_off, tag: ab.tag, attrs: clone(attrs))
+                list.push(mut stack, clone(matched))
+                if list.len(stack) >= list.len(best) {
+                    best = clone(stack)
+                }
+                if !ab.has_children {
+                    let _ = list.pop(mut stack)
+                }
+            }
+        }
+        if ab.has_children {
+            depth += 1
+        }
+    }
+
+    let pc_loc = match line_prog {
+        Some(lp) => dwarf_line.lookup(lp, pc),
+        None => None,
+    }
+
+    // Build frames innermost-first (reversed best stack)
+    let mut frames: List[ResolvedFrame] = list.new()
+    let bcount = list.len(best)
+    if bcount == 0 {
+        if let Some(loc) = pc_loc {
+            let keep = !cu.hirsel_unit || option.is_some(loc.line)
+            if keep {
+                let file = if string.is_empty(loc.file) { None } else { Some(clone(loc.file)) }
+                list.push(
+                    mut frames,
+                    ResolvedFrame(
+                        raw_name: None,
+                        def_name: None,
+                        file: take file,
+                        line: loc.line,
+                        col: loc.col,
+                        inlined: false,
+                        hirsel_unit: cu.hirsel_unit,
+                    ),
+                )
+            }
+        }
+        return Ok(Some(take frames))
+    }
+
+    // For index k from bcount-1 down to 0:
+    //   innermost (k == bcount-1) gets pc_loc from line table;
+    //   outer frame k gets call_file/call_line/call_col from child k+1 (the inlined_subroutine).
+    let mut idx = bcount
+    while idx > 0 {
+        idx -= 1
+        let m = view best[idx]
+        let facts = resolve_origin_facts(secs, units, uidx, m.abs_offset, clone(m.attrs))?
+        let raw_name = match facts.linkage_name {
+            Some(s) => Some(clone(s)),
+            None => match facts.name {
+                Some(s) => Some(clone(s)),
+                None => None,
+            },
+        }
+        let def_name = match facts.name {
+            Some(s) => Some(clone(s)),
+            None => None,
+        }
+        let (init_file, init_line, init_col): (Option[String], Option[u64], Option[u64]) =
+            if idx == bcount - 1 {
+                match pc_loc {
+                    Some(loc) => {
+                        if cu.hirsel_unit && option.is_none(loc.line) {
+                            (None, None, None)
+                        } else {
+                            let f = if string.is_empty(loc.file) { None } else { Some(clone(loc.file)) }
+                            (take f, loc.line, loc.col)
+                        }
+                    },
+                    None => (None, None, None),
+                }
+            } else {
+                let child = view best[idx + 1]
+                let cf = match child.attrs.call_file {
+                    Some(fi) => match line_prog {
+                        Some(lp) => dwarf_line.file_path(lp, fi),
+                        None => None,
+                    },
+                    None => None,
+                }
+                let cl = match child.attrs.call_line {
+                    Some(l) => if l == 0 { None } else { Some(l) },
+                    None => None,
+                }
+                let cc = match child.attrs.call_col {
+                    Some(c) => if c == 0 { None } else { Some(c) },
+                    None => None,
+                }
+                if cu.hirsel_unit && option.is_none(cl) {
+                    (None, None, None)
+                } else {
+                    (take cf, cl, cc)
+                }
+            }
+        let mut loc_file = take init_file
+        let mut loc_line = init_line
+        let mut loc_col = init_col
+        // Hirsel ABI forwarding call without a line row falls back to DIE declaration.
+        if cu.hirsel_unit && option.is_none(loc_line) {
+            if let (Some(df), Some(dl), Some(du)) = (facts.decl_file, facts.decl_line, facts.decl_unit_idx) {
+                if dl != 0 {
+                    let decl_lp = if du == uidx {
+                        clone(line_prog)
+                    } else {
+                        match units[du].stmt_list {
+                            Some(sl) => dwarf_line.parse_unit(
+                                secs.debug_line, sl, units[du].addr_size, units[du].comp_dir, secs.debug_str, secs.debug_line_str,
+                            ),
+                            None => None,
+                        }
+                    }
+                    if let Some(lp) = decl_lp {
+                        if let Some(path) = dwarf_line.file_path(lp, df) {
+                            loc_file = Some(clone(path))
+                            loc_line = Some(dl)
+                            loc_col = facts.decl_col
+                        }
+                    }
+                }
+            }
+        }
+        list.push(
+            mut frames,
+            ResolvedFrame(
+                raw_name: take raw_name,
+                def_name: take def_name,
+                file: take loc_file,
+                line: loc_line,
+                col: loc_col,
+                inlined: idx != 0,
+                hirsel_unit: cu.hirsel_unit,
+            ),
+        )
+    }
+    Ok(Some(take frames))
+}

@@ -1,0 +1,254 @@
+// Saved native panic trace parser and formatter (exact port of
+// crates/hirsel-prof/src/panic_trace.rs).
+
+pub type PanicFrame {
+    index: u64,
+    pc: u64,
+    locations: List[image.Symbolized],
+}
+
+pub fn format_frame(frame: PanicFrame) -> String {
+    let mut out = string.new()
+    if list.len(frame.locations) == 0 {
+        string.push(mut out, bytes_io.format_u64_width4(frame.index))
+        string.push(mut out, ": ")
+        string.push(mut out, bytes_io.format_hex_padded16(frame.pc))
+        string.push(mut out, " [outside executable]")
+        return out
+    }
+    for i in 0u64 .. list.len(frame.locations) {
+        if i != 0 {
+            string.push_char(mut out, '\n')
+        }
+        let loc = view frame.locations[i]
+        string.push(mut out, bytes_io.format_u64_width4(frame.index))
+        string.push(mut out, ": ")
+        string.push(mut out, bytes_io.format_hex_padded16(frame.pc))
+        if loc.inlined {
+            string.push(mut out, " [inlined]")
+        }
+        string.push_char(mut out, ' ')
+        match loc.function {
+            Some(f) => string.push(mut out, f.name),
+            None => string.push_char(mut out, '?'),
+        }
+        string.push(mut out, " at ")
+        match loc.file {
+            Some(fp) => string.push(mut out, fp),
+            None => string.push_char(mut out, '?'),
+        }
+        string.push_char(mut out, ':')
+        match loc.line {
+            Some(line) => string.push(mut out, bytes_io.format_u64_dec(line)),
+            None => string.push_char(mut out, '?'),
+        }
+    }
+    out
+}
+
+fn split_lines_trimmed(trace: String) -> List[String] {
+    let b = string.as_bytes(trace)
+    let n = list.len(b)
+    let mut lines: List[String] = list.new()
+    let mut start: u64 = 0
+    for i in 0u64 .. n {
+        if b[i] == 10 {
+            let mut end = i
+            if end > start && b[end - 1] == 13 {
+                end -= 1
+            }
+            list.push(mut lines, bytes_io.trim_ascii(clone(string.slice(trace, start, end))))
+            start = i + 1
+        }
+    }
+    if start < n {
+        list.push(mut lines, bytes_io.trim_ascii(clone(string.slice(trace, start, n))))
+    }
+    lines
+}
+
+fn find_substr(hay: String, needle: String) -> Option[u64] noalloc {
+    let hb = string.as_bytes(hay)
+    let nb = string.as_bytes(needle)
+    let hn = list.len(hb)
+    let nn = list.len(nb)
+    if nn == 0 {
+        return Some(0)
+    }
+    if nn > hn {
+        return None
+    }
+    let limit = hn - nn + 1
+    for i in 0u64 .. limit {
+        let mut ok = true
+        for j in 0u64 .. nn {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn find_byte(s: String, target: u8) -> Option[u64] noalloc {
+    let b = string.as_bytes(s)
+    for i in 0u64 .. list.len(b) {
+        if b[i] == target {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn parse_trace_frame(line: String) -> Option[(u64, Result[u64, String])] {
+    let Some(colon) = find_byte(line, 58) else {
+        return None
+    }
+    let idx_str = clone(string.slice(line, 0, colon))
+    let Some(index) = bytes_io.parse_u64_dec(idx_str) else {
+        return None
+    }
+    let pc_str = bytes_io.trim_ascii(clone(string.slice(line, colon + 1, string.byte_len(line))))
+    match bytes_io.parse_hex_u64(pc_str) {
+        Some(pc) => Some((index, Ok(pc))),
+        None => {
+            let mut msg = clone("invalid return PC for panic frame ")
+            string.push(mut msg, bytes_io.format_u64_dec(index))
+            Some((index, Error(take msg)))
+        },
+    }
+}
+
+fn probe_address(pc: u64, bias_raw: u64, macho: bool) -> Option[u64] noalloc {
+    // Compute u64::try_from(i128::from(pc) - bias - 1) exactly.
+    if !macho {
+        // Unsigned bias: pc >= bias + 1 (avoiding overflow on bias + 1).
+        if pc <= bias_raw {
+            return None
+        }
+        return Some(pc - bias_raw - 1)
+    }
+    // Mach-O: bias_raw is two's complement signed 64-bit slide.
+    let sign_bit: u64 = 1u64 << 63
+    if (bias_raw & sign_bit) == 0 {
+        // Positive or zero slide.
+        if pc <= bias_raw {
+            return None
+        }
+        Some(pc - bias_raw - 1)
+    } else {
+        // Negative slide: subtracting negative slide adds mag = (!bias_raw) + 1.
+        // pc + mag - 1 = pc + (!bias_raw).
+        let mag_minus_1: u64 = bias_raw ^ 0xffffffffffffffffu64
+        int.checked_add(pc, mag_minus_1)
+    }
+}
+
+pub fn symbolize_panic(
+    trace: String,
+    raw_bytes: Bytes,
+    source: image.SymbolSource,
+) -> Result[List[PanicFrame], String] {
+    let obj = object.parse(raw_bytes)?
+    let valid_format = obj.format == object.Elf || obj.format == object.MachO
+    let valid_kind = obj.kind == object.Executable || obj.kind == object.Dynamic
+    let valid_arch = obj.arch == object.X86_64 || obj.arch == object.Aarch64
+    if !valid_format || !valid_kind || !valid_arch {
+        return Error("prof symbolize requires a little-endian x86-64 or AArch64 ELF or Mach-O executable")
+    }
+    let macho = obj.format == object.MachO
+    let prefix = if macho { "executable uuid: " } else { "executable build-id: " }
+    let tag = if macho { "UUID" } else { "build ID" }
+    let id = match obj.build_id {
+        Some(b) => if list.len(b) > 0 {
+            bytes_io.hex_encode(b)
+        } else {
+            let mut msg = clone("executable has no ")
+            string.push(mut msg, tag)
+            return Error(take msg)
+        },
+        None => {
+            let mut msg = clone("executable has no ")
+            string.push(mut msg, tag)
+            return Error(take msg)
+        },
+    }
+
+    let lines = split_lines_trimmed(trace)
+    let n = list.len(lines)
+    let mut raw: List[(u64, u64, u64)] = list.new()
+    let mut i: u64 = 0
+    while i < n {
+        if lines[i] != "stack backtrace:" {
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= n {
+            let mut msg = clone("panic backtrace is missing executable ")
+            string.push(mut msg, tag)
+            string.push(mut msg, " or load bias")
+            return Error(take msg)
+        }
+        let header_line = clone(lines[i])
+        i += 1
+        let Some(after_prefix) = bytes_io.strip_prefix(header_line, prefix) else {
+            let mut msg = clone("panic backtrace is missing executable ")
+            string.push(mut msg, tag)
+            string.push(mut msg, " or load bias")
+            return Error(take msg)
+        }
+        let Some(sep) = find_substr(after_prefix, " load bias: ") else {
+            let mut msg = clone("panic backtrace is missing executable ")
+            string.push(mut msg, tag)
+            string.push(mut msg, " or load bias")
+            return Error(take msg)
+        }
+        let actual = clone(string.slice(after_prefix, 0, sep))
+        let bias_str = clone(string.slice(after_prefix, sep + 12, string.byte_len(after_prefix)))
+        if !bytes_io.eq_ignore_ascii_case(actual, id) {
+            let mut msg = clone("panic ")
+            string.push(mut msg, tag)
+            string.push(mut msg, " does not match the executable")
+            return Error(take msg)
+        }
+        let Some(bias) = bytes_io.parse_hex_u64(bias_str) else {
+            return Error("invalid panic executable load bias")
+        }
+        let start = list.len(raw)
+        while i < n {
+            let Some((idx, pc_res)) = parse_trace_frame(lines[i]) else {
+                break
+            }
+            i += 1
+            let pc = pc_res?
+            list.push(mut raw, (idx, pc, bias))
+        }
+        if list.len(raw) == start {
+            return Error("panic backtrace has no raw frames")
+        }
+    }
+    if list.len(raw) == 0 {
+        return Error("log has no native panic backtrace; capture with RUST_BACKTRACE=full")
+    }
+
+    let img = image.from_object(obj, raw_bytes, source, true)?
+    let mut out: List[PanicFrame] = list.new()
+    for k in 0u64 .. list.len(raw) {
+        let (index, pc, bias) = raw[k]
+        let locs = match probe_address(pc, bias, macho) {
+            Some(addr) => if image.contains_code(img, addr) {
+                image.frames(img, addr)?
+            } else {
+                list.new()
+            },
+            None => list.new(),
+        }
+        list.push(mut out, PanicFrame(index, pc, locations: take locs))
+    }
+    Ok(take out)
+}

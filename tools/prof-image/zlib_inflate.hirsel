@@ -1,0 +1,344 @@
+// Self-contained RFC 1950 (zlib) + RFC 1951 (deflate) inflater for ELF
+// SHF_COMPRESSED (ELFCOMPRESS_ZLIB) and .zdebug_* sections. Pure checked Hirsel
+// with no crc32 intrinsic dependency so Direct lowers it natively.
+
+const FIXED_LIT_LENS_END: u64 = 288
+
+type HuffTable {
+    counts: List[u64],
+    symbols: List[u64],
+    max_bits: u64,
+}
+
+fn build_huffman(lengths: List[u64], count: u64) -> Result[HuffTable, String] {
+    let mut counts: List[u64] = list.with_capacity(16)
+    for _ in 0u64 .. 16 {
+        list.push(mut counts, 0u64)
+    }
+    let mut max_bits = 0u64
+    for i in 0u64 .. count {
+        let l = lengths[i]
+        if l > 15 {
+            return Error("deflate code length > 15")
+        }
+        if l > 0 {
+            counts[l] = counts[l] + 1
+            if l > max_bits {
+                max_bits = l
+            }
+        }
+    }
+    let mut left: i64 = 1
+    for bits in 1u64 .. 16 {
+        left = (left << 1) - int.truncate(counts[bits])
+        if left < 0 {
+            return Error("oversubscribed deflate huffman table")
+        }
+    }
+    let mut offsets: List[u64] = list.with_capacity(16)
+    for _ in 0u64 .. 16 {
+        list.push(mut offsets, 0u64)
+    }
+    let mut total = 0u64
+    for bits in 1u64 .. 16 {
+        offsets[bits] = total
+        total += counts[bits]
+    }
+    let mut symbols: List[u64] = list.with_capacity(total)
+    for _ in 0u64 .. total {
+        list.push(mut symbols, 0u64)
+    }
+    for sym in 0u64 .. count {
+        let l = lengths[sym]
+        if l > 0 {
+            let idx = offsets[l]
+            symbols[idx] = sym
+            offsets[l] = idx + 1
+        }
+    }
+    Ok(HuffTable(counts: take counts, symbols: take symbols, max_bits: max_bits))
+}
+
+type BitReader {
+    byte_pos: u64,
+    bit_buf: u64,
+    bit_cnt: u64,
+}
+
+fn read_bits(src: Bytes, mut br: BitReader, n: u64) -> Result[u64, String] noalloc {
+    let src_len = list.len(src)
+    while br.bit_cnt < n {
+        if br.byte_pos >= src_len {
+            return Error("truncated deflate bitstream")
+        }
+        let b: u64 = int.widen(src[br.byte_pos])
+        br.byte_pos += 1
+        br.bit_buf = br.bit_buf | (b << br.bit_cnt)
+        br.bit_cnt += 8
+    }
+    let mask = if n == 0 { 0u64 } else { (1u64 << n) - 1 }
+    let val = br.bit_buf & mask
+    br.bit_buf = br.bit_buf >> n
+    br.bit_cnt -= n
+    Ok(val)
+}
+
+fn align_byte(mut br: BitReader) noalloc {
+    let drop = br.bit_cnt & 7
+    br.bit_buf = br.bit_buf >> drop
+    br.bit_cnt -= drop
+}
+
+fn decode_sym(src: Bytes, mut br: BitReader, tbl: HuffTable) -> Result[u64, String] noalloc {
+    let mut code = 0u64
+    let mut first = 0u64
+    let mut index = 0u64
+    for len in 1u64 .. (tbl.max_bits + 1) {
+        let bit = read_bits(src, mut br, 1)?
+        code = (code << 1) | bit
+        let cnt = tbl.counts[len]
+        if code >= first && (code - first) < cnt {
+            return Ok(tbl.symbols[index + (code - first)])
+        }
+        index += cnt
+        first = (first + cnt) << 1
+    }
+    Error("invalid deflate huffman code")
+}
+
+fn fixed_lit_table() -> Result[HuffTable, String] {
+    let mut lens: List[u64] = list.with_capacity(288)
+    for i in 0u64 .. 288 {
+        if i < 144 {
+            list.push(mut lens, 8u64)
+        } else if i < 256 {
+            list.push(mut lens, 9u64)
+        } else if i < 280 {
+            list.push(mut lens, 7u64)
+        } else {
+            list.push(mut lens, 8u64)
+        }
+    }
+    build_huffman(lens, 288)
+}
+
+fn fixed_dist_table() -> Result[HuffTable, String] {
+    let mut lens: List[u64] = list.with_capacity(32)
+    for _ in 0u64 .. 32 {
+        list.push(mut lens, 5u64)
+    }
+    build_huffman(lens, 32)
+}
+
+fn len_base_and_extra(sym: u64) -> Option[(u64, u64)] noalloc {
+    match sym {
+        257 => Some((3, 0)), 258 => Some((4, 0)), 259 => Some((5, 0)), 260 => Some((6, 0)),
+        261 => Some((7, 0)), 262 => Some((8, 0)), 263 => Some((9, 0)), 264 => Some((10, 0)),
+        265 => Some((11, 1)), 266 => Some((13, 1)), 267 => Some((15, 1)), 268 => Some((17, 1)),
+        269 => Some((19, 2)), 270 => Some((23, 2)), 271 => Some((27, 2)), 272 => Some((31, 2)),
+        273 => Some((35, 3)), 274 => Some((43, 3)), 275 => Some((51, 3)), 276 => Some((59, 3)),
+        277 => Some((67, 4)), 278 => Some((83, 4)), 279 => Some((99, 4)), 280 => Some((115, 4)),
+        281 => Some((131, 5)), 282 => Some((163, 5)), 283 => Some((195, 5)), 284 => Some((227, 5)),
+        285 => Some((258, 0)),
+        _ => None,
+    }
+}
+
+fn dist_base_and_extra(sym: u64) -> Option[(u64, u64)] noalloc {
+    match sym {
+        0 => Some((1, 0)), 1 => Some((2, 0)), 2 => Some((3, 0)), 3 => Some((4, 0)),
+        4 => Some((5, 1)), 5 => Some((7, 1)), 6 => Some((9, 2)), 7 => Some((13, 2)),
+        8 => Some((17, 3)), 9 => Some((25, 3)), 10 => Some((33, 4)), 11 => Some((49, 4)),
+        12 => Some((65, 5)), 13 => Some((97, 5)), 14 => Some((129, 6)), 15 => Some((193, 6)),
+        16 => Some((257, 7)), 17 => Some((385, 7)), 18 => Some((513, 8)), 19 => Some((769, 8)),
+        20 => Some((1025, 9)), 21 => Some((1537, 9)), 22 => Some((2049, 10)), 23 => Some((3073, 10)),
+        24 => Some((4097, 11)), 25 => Some((6145, 11)), 26 => Some((8193, 12)), 27 => Some((12289, 12)),
+        28 => Some((16385, 13)), 29 => Some((24577, 13)),
+        _ => None,
+    }
+}
+
+fn decode_dynamic_tables(src: Bytes, mut br: BitReader) -> Result[(HuffTable, HuffTable), String] {
+    let hlit = read_bits(src, mut br, 5)? + 257
+    let hdist = read_bits(src, mut br, 5)? + 1
+    let hclen = read_bits(src, mut br, 4)? + 4
+    if hlit > 286 || hdist > 30 {
+        return Error("invalid dynamic deflate header counts")
+    }
+    let order: List[u64] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let mut cl_lens: List[u64] = list.with_capacity(19)
+    for _ in 0u64 .. 19 {
+        list.push(mut cl_lens, 0u64)
+    }
+    for i in 0u64 .. hclen {
+        cl_lens[order[i]] = read_bits(src, mut br, 3)?
+    }
+    let cl_tbl = build_huffman(cl_lens, 19)?
+    let total = hlit + hdist
+    let mut lens: List[u64] = list.with_capacity(total)
+    while list.len(lens) < total {
+        let sym = decode_sym(src, mut br, cl_tbl)?
+        if sym < 16 {
+            list.push(mut lens, sym)
+        } else if sym == 16 {
+            if list.len(lens) == 0 {
+                return Error("deflate repeat with no previous length")
+            }
+            let prev = lens[list.len(lens) - 1]
+            let rep = read_bits(src, mut br, 2)? + 3
+            for _ in 0u64 .. rep {
+                if list.len(lens) >= total { return Error("deflate code lengths overflow") }
+                list.push(mut lens, prev)
+            }
+        } else if sym == 17 {
+            let rep = read_bits(src, mut br, 3)? + 3
+            for _ in 0u64 .. rep {
+                if list.len(lens) >= total { return Error("deflate code lengths overflow") }
+                list.push(mut lens, 0u64)
+            }
+        } else if sym == 18 {
+            let rep = read_bits(src, mut br, 7)? + 11
+            for _ in 0u64 .. rep {
+                if list.len(lens) >= total { return Error("deflate code lengths overflow") }
+                list.push(mut lens, 0u64)
+            }
+        } else {
+            return Error("invalid deflate code length symbol")
+        }
+    }
+    let mut lit_lens: List[u64] = list.with_capacity(hlit)
+    for i in 0u64 .. hlit {
+        list.push(mut lit_lens, lens[i])
+    }
+    let mut dist_lens: List[u64] = list.with_capacity(hdist)
+    for i in 0u64 .. hdist {
+        list.push(mut dist_lens, lens[hlit + i])
+    }
+    let lit_tbl = build_huffman(lit_lens, hlit)?
+    let dist_tbl = build_huffman(dist_lens, hdist)?
+    Ok((take lit_tbl, take dist_tbl))
+}
+
+fn adler32(data: Bytes) -> u64 noalloc {
+    let mut s1 = 1u64
+    let mut s2 = 0u64
+    for i in 0u64 .. list.len(data) {
+        let b: u64 = int.widen(data[i])
+        s1 = (s1 + b) % 65521
+        s2 = (s2 + s1) % 65521
+    }
+    (s2 << 16) | s1
+}
+
+pub fn decode(mut out: Bytes, src: Bytes, max_output: u64) -> Result[(), String] {
+    let n = list.len(src)
+    if n < 6 {
+        return Error("truncated zlib stream")
+    }
+    let cmf: u64 = int.widen(src[0])
+    let flg: u64 = int.widen(src[1])
+    if (cmf & 0x0f) != 8 || (cmf >> 4) > 7 {
+        return Error("unsupported zlib compression method")
+    }
+    if ((cmf * 256 + flg) % 31) != 0 {
+        return Error("invalid zlib header check")
+    }
+    if (flg & 0x20) != 0 {
+        return Error("zlib preset dictionary unsupported")
+    }
+    let start_len = list.len(out)
+    let mut br = BitReader(byte_pos: 2, bit_buf: 0, bit_cnt: 0)
+    let mut done = false
+    while !done {
+        let bfinal = read_bits(src, mut br, 1)?
+        let btype = read_bits(src, mut br, 2)?
+        if bfinal == 1 {
+            done = true
+        }
+        if btype == 0 {
+            align_byte(mut br)
+            if br.bit_cnt != 0 {
+                // Rewind buffered whole bytes back to byte_pos
+                let whole = br.bit_cnt >> 3
+                br.byte_pos -= whole
+                br.bit_cnt = 0
+                br.bit_buf = 0
+            }
+            if br.byte_pos + 4 > n {
+                return Error("truncated stored deflate block")
+            }
+            let len: u64 = int.widen(src[br.byte_pos]) | (int.widen(src[br.byte_pos + 1]) << 8)
+            let nlen: u64 = int.widen(src[br.byte_pos + 2]) | (int.widen(src[br.byte_pos + 3]) << 8)
+            br.byte_pos += 4
+            if ((len ^ nlen) & 0xffff) != 0xffff {
+                return Error("corrupt stored deflate block length")
+            }
+            if br.byte_pos + len > n {
+                return Error("truncated stored deflate payload")
+            }
+            if (list.len(out) - start_len) + len > max_output {
+                return Error("zlib output exceeds expected size")
+            }
+            for i in 0u64 .. len {
+                list.push(mut out, src[br.byte_pos + i])
+            }
+            br.byte_pos += len
+        } else if btype == 1 || btype == 2 {
+            let (lit_tbl, dist_tbl) = if btype == 1 {
+                (fixed_lit_table()?, fixed_dist_table()?)
+            } else {
+                decode_dynamic_tables(src, mut br)?
+            }
+            loop {
+                let sym = decode_sym(src, mut br, lit_tbl)?
+                if sym < 256 {
+                    if (list.len(out) - start_len) >= max_output {
+                        return Error("zlib output exceeds expected size")
+                    }
+                    let b: u8 = int.truncate(sym)
+                    list.push(mut out, b)
+                } else if sym == 256 {
+                    break
+                } else {
+                    let Some((lbase, lextra)) = len_base_and_extra(sym) else {
+                        return Error("invalid deflate length symbol")
+                    }
+                    let length = lbase + read_bits(src, mut br, lextra)?
+                    let dsym = decode_sym(src, mut br, dist_tbl)?
+                    let Some((dbase, dextra)) = dist_base_and_extra(dsym) else {
+                        return Error("invalid deflate distance symbol")
+                    }
+                    let dist = dbase + read_bits(src, mut br, dextra)?
+                    let produced = list.len(out) - start_len
+                    if dist == 0 || dist > produced {
+                        return Error("deflate distance out of range")
+                    }
+                    if produced + length > max_output {
+                        return Error("zlib output exceeds expected size")
+                    }
+                    for _ in 0u64 .. length {
+                        let copy_idx = list.len(out) - dist
+                        list.push(mut out, out[copy_idx])
+                    }
+                }
+            }
+        } else {
+            return Error("reserved deflate block type")
+        }
+    }
+    align_byte(mut br)
+    let whole = br.bit_cnt >> 3
+    br.byte_pos -= whole
+    if br.byte_pos + 4 > n {
+        return Error("truncated zlib Adler-32 trailer")
+    }
+    let want: u64 = (int.widen(src[br.byte_pos]) << 24)
+        | (int.widen(src[br.byte_pos + 1]) << 16)
+        | (int.widen(src[br.byte_pos + 2]) << 8)
+        | int.widen(src[br.byte_pos + 3])
+    let got = adler32(out)
+    if got != want {
+        return Error("zlib Adler-32 checksum mismatch")
+    }
+    Ok(())
+}

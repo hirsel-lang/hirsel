@@ -1,0 +1,937 @@
+// .eh_frame / .eh_frame.hirsel / .debug_frame DWARF CFI interpreter and
+// Mach-O arm64 __unwind_info compact unwind (mirrors unwind.rs + compact.rs).
+
+pub type Registers {
+    pc: u64,
+    sp: u64,
+    fp: Option[u64],
+    link: Option[u64],
+    probe: Option[u64],
+}
+
+pub type Step =
+    FrameRecord
+    | Caller(Registers)
+    | Root
+    | Truncated
+    | MissingCfi
+    | FramePointerFallback(Registers)
+    | EvalError
+
+type RegRule =
+    Undefined
+    | SameValue
+    | Offset(i64)
+    | ValOffset(i64)
+    | Reg(u64)
+    | Unsupported
+
+type CfaRule =
+    CfaRegOffset(u64, i64)
+    | CfaUnsupported
+
+type Cie {
+    offset: u64,
+    code_align: u64,
+    data_align: i64,
+    ra_reg: u64,
+    fde_enc: u8,
+    has_aug_data: bool,
+    init_start: u64,
+    init_end: u64,
+}
+
+type Fde {
+    cie_offset: u64,
+    initial_pc: u64,
+    range_len: u64,
+    inst_start: u64,
+    inst_end: u64,
+}
+
+type FrameTable {
+    is_eh: bool,
+    section_addr: u64,
+    text_addr: u64,
+    got_addr: u64,
+    raw: Bytes,
+    cies: Map[u64, Cie],
+    fdes: List[Fde],
+}
+
+pub type CompactUnwind {
+    base: u64,
+    section: Bytes,
+}
+
+pub type UnwindInfo {
+    arch: object.Arch,
+    eh: List[FrameTable],
+    debug: Option[FrameTable],
+    compact: Option[CompactUnwind],
+    malformed: bool,
+}
+
+fn arch_regs(arch: object.Arch) -> (u64, u64, u64, u64, Option[u64]) noalloc {
+    // (FP, SP, RA, PROBE, RA_SIGN_STATE)
+    match arch {
+        object.Aarch64 => (29, 31, 30, 9, Some(34)),
+        _ => (6, 7, 16, 11, None),
+    }
+}
+
+fn get_reg(arch: object.Arch, regs: Registers, reg: u64) -> Option[u64] noalloc {
+    let (fp_r, sp_r, ra_r, probe_r, _) = arch_regs(arch)
+    if reg == sp_r { return Some(regs.sp) }
+    if reg == fp_r { return regs.fp }
+    if reg == ra_r { return regs.link }
+    if reg == probe_r { return regs.probe }
+    None
+}
+
+fn stack_word(base: u64, stack: Bytes, addr: u64) -> Option[u64] noalloc {
+    let off = int.checked_sub(addr, base)?
+    bytes_io.u64_le(stack, off)
+}
+
+// --- DW_EH_PE pointer decoding ---
+
+fn read_encoded_ptr(
+    b: Bytes,
+    pos: u64,
+    limit: u64,
+    enc: u8,
+    section_addr: u64,
+    text_addr: u64,
+    got_addr: u64,
+    pcrel_base: u64,
+) -> Option[(u64, u64)] noalloc {
+    if enc == 0xff {
+        return Some((0, pos))
+    }
+    let fmt = enc & 0x0f
+    let app = enc & 0x70
+    let (raw_val, is_signed, next): (u64, bool, u64) = match fmt {
+        0x00 | 0x04 => {
+            if pos + 8 > limit { return None }
+            (bytes_io.u64_le(b, pos)?, false, pos + 8)
+        },
+        0x01 => {
+            let (v, n) = bytes_io.read_uleb128(b, pos)?
+            (v, false, n)
+        },
+        0x02 => {
+            if pos + 2 > limit { return None }
+            (bytes_io.u16_le(b, pos)?, false, pos + 2)
+        },
+        0x03 => {
+            if pos + 4 > limit { return None }
+            (bytes_io.u32_le(b, pos)?, false, pos + 4)
+        },
+        0x09 => {
+            let (v, n) = bytes_io.read_sleb128(b, pos)?
+            (int.truncate(v), true, n)
+        },
+        0x0a => {
+            if pos + 2 > limit { return None }
+            let v = bytes_io.i16_le(b, pos)?
+            (int.truncate(v), true, pos + 2)
+        },
+        0x0b => {
+            if pos + 4 > limit { return None }
+            let v = bytes_io.i32_le(b, pos)?
+            (int.truncate(v), true, pos + 4)
+        },
+        0x0c => {
+            if pos + 8 > limit { return None }
+            (bytes_io.u64_le(b, pos)?, true, pos + 8)
+        },
+        _ => return None,
+    }
+    let base: u64 = match app {
+        0x00 => 0,
+        0x10 => int.wrapping_add(section_addr, pcrel_base),
+        0x20 => text_addr,
+        0x30 => got_addr,
+        _ => return None,
+    }
+    let resolved = if is_signed {
+        int.wrapping_add(base, raw_val)
+    } else {
+        int.wrapping_add(base, raw_val)
+    }
+    Some((resolved, next))
+}
+
+fn sort_fdes(mut fdes: List[Fde]) {
+    let n = list.len(fdes)
+    if n < 2 { return }
+    let mut width = 1u64
+    while width < n {
+        let mut next: List[Fde] = list.with_capacity(n)
+        let mut lo = 0u64
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + width * 2 < n { lo + width * 2 } else { n }
+            let mut i = lo
+            let mut j = mid
+            while i < mid && j < hi {
+                if fdes[i].initial_pc <= fdes[j].initial_pc {
+                    list.push(mut next, clone(fdes[i]))
+                    i += 1
+                } else {
+                    list.push(mut next, clone(fdes[j]))
+                    j += 1
+                }
+            }
+            while i < mid { list.push(mut next, clone(fdes[i])); i += 1 }
+            while j < hi { list.push(mut next, clone(fdes[j])); j += 1 }
+            lo = hi
+        }
+        fdes = take next
+        width *= 2
+    }
+}
+
+fn parse_frame_table(
+    raw: Bytes,
+    is_eh: bool,
+    section_addr: u64,
+    text_addr: u64,
+    got_addr: u64,
+) -> Result[FrameTable, String] {
+    let n = list.len(raw)
+    let mut cies: Map[u64, Cie] = map.new()
+    let mut fdes: List[Fde] = list.new()
+    let mut pos = 0u64
+    while pos + 4 <= n {
+        let entry_start = pos
+        let Some(first_len) = bytes_io.u32_le(raw, pos) else { return Error("truncated CFI entry") }
+        pos += 4
+        if first_len == 0 {
+            if is_eh { break } else { continue }
+        }
+        let is_64 = first_len == 0xffffffffu64
+        let len = if is_64 {
+            let Some(v) = bytes_io.u64_le(raw, pos) else { return Error("truncated CFI 64-bit length") }
+            pos += 8
+            v
+        } else {
+            first_len
+        }
+        let Some(entry_end) = int.checked_add(pos, len) else { return Error("CFI entry overflow") }
+        if entry_end > n {
+            return Error("truncated CFI entry body")
+        }
+        let id_pos = pos
+        let id_size = if is_eh { 4u64 } else if is_64 { 8u64 } else { 4u64 }
+        let Some(cie_id) = (if id_size == 8 { bytes_io.u64_le(raw, pos) } else { bytes_io.u32_le(raw, pos) }) else {
+            return Error("truncated CFI CIE ID")
+        }
+        pos += id_size
+        let is_cie = if is_eh {
+            cie_id == 0
+        } else if is_64 {
+            cie_id == int.U64_MAX
+        } else {
+            cie_id == 0xffffffffu64
+        }
+        if is_cie {
+            if pos >= entry_end { return Error("truncated CIE version") }
+            let version: u64 = int.widen(raw[pos])
+            pos += 1
+            let Some((aug, p_aug)) = bytes_io.read_cstr(raw, pos, entry_end) else {
+                return Error("unterminated CIE augmentation")
+            }
+            pos = p_aug
+            if !is_eh && version >= 4 {
+                if pos + 2 > entry_end { return Error("truncated v4 CIE") }
+                pos += 2 // address_size, segment_size
+            }
+            let Some((code_align, p_ca)) = bytes_io.read_uleb128(raw, pos) else { return Error("bad CIE code align") }
+            let Some((data_align, p_da)) = bytes_io.read_sleb128(raw, p_ca) else { return Error("bad CIE data align") }
+            pos = p_da
+            let ra_reg = if version == 1 {
+                if pos >= entry_end { return Error("truncated CIE ra_reg") }
+                let r: u64 = int.widen(raw[pos])
+                pos += 1
+                r
+            } else {
+                let Some((r, p_ra)) = bytes_io.read_uleb128(raw, pos) else { return Error("bad CIE ra_reg") }
+                pos = p_ra
+                r
+            }
+            let mut fde_enc = 0x00u8
+            let aug_bytes = string.as_bytes(aug)
+            let has_aug_data = list.len(aug_bytes) > 0 && aug_bytes[0] == b'z'
+            if has_aug_data {
+                let Some((aug_len, p_al)) = bytes_io.read_uleb128(raw, pos) else { return Error("bad CIE aug len") }
+                let Some(aug_end) = int.checked_add(p_al, aug_len) else { return Error("CIE aug overflow") }
+                if aug_end > entry_end { return Error("truncated CIE aug data") }
+                let mut ap = p_al
+                for k in 1u64 .. list.len(aug_bytes) {
+                    let ch = aug_bytes[k]
+                    if ch == b'R' {
+                        if ap >= aug_end { return Error("truncated R aug") }
+                        fde_enc = raw[ap]
+                        ap += 1
+                    } else if ch == b'L' {
+                        if ap >= aug_end { return Error("truncated L aug") }
+                        ap += 1
+                    } else if ch == b'P' {
+                        if ap >= aug_end { return Error("truncated P aug") }
+                        let penc = raw[ap]
+                        ap += 1
+                        let Some((_, next_ap)) = read_encoded_ptr(raw, ap, aug_end, penc, section_addr, text_addr, got_addr, ap) else {
+                            return Error("bad P aug pointer")
+                        }
+                        ap = next_ap
+                    } else if ch == b'S' {
+                        // signal frame marker, no payload
+                    }
+                }
+                pos = aug_end
+            }
+            map.insert(
+                mut cies,
+                entry_start,
+                Cie(
+                    offset: entry_start,
+                    code_align: code_align,
+                    data_align: data_align,
+                    ra_reg: ra_reg,
+                    fde_enc: fde_enc,
+                    has_aug_data: has_aug_data,
+                    init_start: pos,
+                    init_end: entry_end,
+                ),
+            )
+        } else {
+            let cie_off = if is_eh {
+                let Some(o) = int.checked_sub(id_pos, cie_id) else { return Error("invalid FDE CIE pointer") }
+                o
+            } else {
+                cie_id
+            }
+            let Some(cie) = map.get(cies, cie_off) else { return Error("FDE references missing CIE") }
+            let Some((init_pc, p1)) = read_encoded_ptr(
+                raw, pos, entry_end, cie.fde_enc, section_addr, text_addr, got_addr, pos,
+            ) else { return Error("bad FDE initial_location") }
+            let range_enc = cie.fde_enc & 0x0f
+            let Some((range_len, p2)) = read_encoded_ptr(
+                raw, p1, entry_end, range_enc, section_addr, text_addr, got_addr, p1,
+            ) else { return Error("bad FDE address_range") }
+            pos = p2
+            if cie.has_aug_data {
+                let Some((aug_len, p3)) = bytes_io.read_uleb128(raw, pos) else { return Error("bad FDE aug len") }
+                let Some(next_p) = int.checked_add(p3, aug_len) else { return Error("FDE aug overflow") }
+                if next_p > entry_end { return Error("truncated FDE aug") }
+                pos = next_p
+            }
+            if range_len != 0 {
+                list.push(
+                    mut fdes,
+                    Fde(
+                        cie_offset: cie_off,
+                        initial_pc: init_pc,
+                        range_len: range_len,
+                        inst_start: pos,
+                        inst_end: entry_end,
+                    ),
+                )
+            }
+        }
+        pos = entry_end
+    }
+    sort_fdes(mut fdes)
+    Ok(FrameTable(
+        is_eh: is_eh,
+        section_addr: section_addr,
+        text_addr: text_addr,
+        got_addr: got_addr,
+        raw: clone(raw),
+        cies: take cies,
+        fdes: take fdes,
+    ))
+}
+
+type CfiRow {
+    row_start: u64,
+    cfa: CfaRule,
+    rules: Map[u64, RegRule],
+    ra_sign_bad: bool,
+}
+
+fn clone_row(r: CfiRow) -> CfiRow {
+    CfiRow(row_start: r.row_start, cfa: clone(r.cfa), rules: clone(r.rules), ra_sign_bad: r.ra_sign_bad)
+}
+
+fn exec_cfi(
+    b: Bytes,
+    start_pos: u64,
+    end: u64,
+    cie: Cie,
+    target_pc: u64,
+    start_loc: u64,
+    take init_row: CfiRow,
+    init_rules: Map[u64, RegRule],
+    stop_at_target: bool,
+    ra_sign_reg: Option[u64],
+) -> Option[(u64, CfiRow)] {
+    let mut pos = start_pos
+    let mut loc = start_loc
+    let mut row = take init_row
+    let mut state_stack: List[CfiRow] = list.new()
+    while pos < end {
+        if stop_at_target && loc > target_pc {
+            break
+        }
+        let op = b[pos]
+        pos += 1
+        let hi2 = op >> 6
+        let lo6: u64 = int.widen(op & 0x3f)
+        if hi2 == 1 {
+            // DW_CFA_advance_loc
+            let next_loc = int.wrapping_add(loc, lo6 * cie.code_align)
+            if stop_at_target && next_loc > target_pc {
+                break
+            }
+            loc = next_loc
+            row.row_start = loc
+        } else if hi2 == 2 {
+            // DW_CFA_offset
+            let (fact, next) = bytes_io.read_uleb128(b, pos)?
+            pos = next
+            let off = int.wrapping_mul(int.truncate(fact), cie.data_align)
+            map.insert(mut row.rules, lo6, Offset(off))
+        } else if hi2 == 3 {
+            // DW_CFA_restore
+            match map.get(init_rules, lo6) {
+                Some(r) => map.insert(mut row.rules, lo6, clone(r)),
+                None => { let _ = map.remove(mut row.rules, lo6) },
+            }
+        } else if lo6 == 0x00 {
+            // DW_CFA_nop
+        } else if lo6 == 0x01 {
+            // DW_CFA_set_loc
+            let next_loc = bytes_io.u64_le(b, pos)?
+            pos += 8
+            if stop_at_target && next_loc > target_pc {
+                break
+            }
+            loc = next_loc
+            row.row_start = loc
+        } else if lo6 == 0x02 {
+            // DW_CFA_advance_loc1
+            if pos >= end { return None }
+            let d: u64 = int.widen(b[pos])
+            pos += 1
+            let next_loc = int.wrapping_add(loc, d * cie.code_align)
+            if stop_at_target && next_loc > target_pc { break }
+            loc = next_loc
+            row.row_start = loc
+        } else if lo6 == 0x03 {
+            // DW_CFA_advance_loc2
+            let d = bytes_io.u16_le(b, pos)?
+            pos += 2
+            let next_loc = int.wrapping_add(loc, d * cie.code_align)
+            if stop_at_target && next_loc > target_pc { break }
+            loc = next_loc
+            row.row_start = loc
+        } else if lo6 == 0x04 {
+            // DW_CFA_advance_loc4
+            let d = bytes_io.u32_le(b, pos)?
+            pos += 4
+            let next_loc = int.wrapping_add(loc, d * cie.code_align)
+            if stop_at_target && next_loc > target_pc { break }
+            loc = next_loc
+            row.row_start = loc
+        } else if lo6 == 0x05 {
+            // DW_CFA_offset_extended
+            let (reg, p1) = bytes_io.read_uleb128(b, pos)?
+            let (fact, p2) = bytes_io.read_uleb128(b, p1)?
+            pos = p2
+            map.insert(mut row.rules, reg, Offset(int.wrapping_mul(int.truncate(fact), cie.data_align)))
+        } else if lo6 == 0x06 {
+            // DW_CFA_restore_extended
+            let (reg, next) = bytes_io.read_uleb128(b, pos)?
+            pos = next
+            match map.get(init_rules, reg) {
+                Some(r) => map.insert(mut row.rules, reg, clone(r)),
+                None => { let _ = map.remove(mut row.rules, reg) },
+            }
+        } else if lo6 == 0x07 {
+            // DW_CFA_undefined
+            let (reg, next) = bytes_io.read_uleb128(b, pos)?
+            pos = next
+            map.insert(mut row.rules, reg, Undefined)
+        } else if lo6 == 0x08 {
+            // DW_CFA_same_value
+            let (reg, next) = bytes_io.read_uleb128(b, pos)?
+            pos = next
+            map.insert(mut row.rules, reg, SameValue)
+        } else if lo6 == 0x09 {
+            // DW_CFA_register
+            let (reg, p1) = bytes_io.read_uleb128(b, pos)?
+            let (src, p2) = bytes_io.read_uleb128(b, p1)?
+            pos = p2
+            map.insert(mut row.rules, reg, Reg(src))
+        } else if lo6 == 0x0a {
+            // DW_CFA_remember_state
+            list.push(mut state_stack, clone_row(row))
+        } else if lo6 == 0x0b {
+            // DW_CFA_restore_state
+            let Some(saved) = list.pop(mut state_stack) else { return None }
+            let cur_start = row.row_start
+            row = take saved
+            row.row_start = cur_start
+        } else if lo6 == 0x0c {
+            // DW_CFA_def_cfa
+            let (reg, p1) = bytes_io.read_uleb128(b, pos)?
+            let (off, p2) = bytes_io.read_uleb128(b, p1)?
+            pos = p2
+            row.cfa = CfaRegOffset(reg, int.truncate(off))
+        } else if lo6 == 0x0d {
+            // DW_CFA_def_cfa_register
+            let (reg, next) = bytes_io.read_uleb128(b, pos)?
+            pos = next
+            match row.cfa {
+                CfaRegOffset(_, off) => { row.cfa = CfaRegOffset(reg, off) },
+                CfaUnsupported => { row.cfa = CfaUnsupported },
+            }
+        } else if lo6 == 0x0e {
+            // DW_CFA_def_cfa_offset
+            let (off, next) = bytes_io.read_uleb128(b, pos)?
+            pos = next
+            match row.cfa {
+                CfaRegOffset(reg, _) => { row.cfa = CfaRegOffset(reg, int.truncate(off)) },
+                CfaUnsupported => { row.cfa = CfaUnsupported },
+            }
+        } else if lo6 == 0x0f {
+            // DW_CFA_def_cfa_expression
+            let (elen, next) = bytes_io.read_uleb128(b, pos)?
+            if next + elen > end { return None }
+            pos = next + elen
+            row.cfa = CfaUnsupported
+        } else if lo6 == 0x10 {
+            // DW_CFA_expression
+            let (reg, p1) = bytes_io.read_uleb128(b, pos)?
+            let (elen, p2) = bytes_io.read_uleb128(b, p1)?
+            if p2 + elen > end { return None }
+            pos = p2 + elen
+            if ra_sign_reg == Some(reg) {
+                row.ra_sign_bad = true
+            } else {
+                map.insert(mut row.rules, reg, Unsupported)
+            }
+        } else if lo6 == 0x11 {
+            // DW_CFA_offset_extended_sf
+            let (reg, p1) = bytes_io.read_uleb128(b, pos)?
+            let (fact, p2) = bytes_io.read_sleb128(b, p1)?
+            pos = p2
+            map.insert(mut row.rules, reg, Offset(int.wrapping_mul(fact, cie.data_align)))
+        } else if lo6 == 0x12 {
+            // DW_CFA_def_cfa_sf
+            let (reg, p1) = bytes_io.read_uleb128(b, pos)?
+            let (fact, p2) = bytes_io.read_sleb128(b, p1)?
+            pos = p2
+            row.cfa = CfaRegOffset(reg, int.wrapping_mul(fact, cie.data_align))
+        } else if lo6 == 0x13 {
+            // DW_CFA_def_cfa_offset_sf
+            let (fact, next) = bytes_io.read_sleb128(b, pos)?
+            pos = next
+            match row.cfa {
+                CfaRegOffset(reg, _) => { row.cfa = CfaRegOffset(reg, int.wrapping_mul(fact, cie.data_align)) },
+                CfaUnsupported => { row.cfa = CfaUnsupported },
+            }
+        } else if lo6 == 0x14 {
+            // DW_CFA_val_offset
+            let (reg, p1) = bytes_io.read_uleb128(b, pos)?
+            let (fact, p2) = bytes_io.read_uleb128(b, p1)?
+            pos = p2
+            map.insert(mut row.rules, reg, ValOffset(int.wrapping_mul(int.truncate(fact), cie.data_align)))
+        } else if lo6 == 0x15 {
+            // DW_CFA_val_offset_sf
+            let (reg, p1) = bytes_io.read_uleb128(b, pos)?
+            let (fact, p2) = bytes_io.read_sleb128(b, p1)?
+            pos = p2
+            map.insert(mut row.rules, reg, ValOffset(int.wrapping_mul(fact, cie.data_align)))
+        } else if lo6 == 0x16 {
+            // DW_CFA_val_expression
+            let (reg, p1) = bytes_io.read_uleb128(b, pos)?
+            let (elen, p2) = bytes_io.read_uleb128(b, p1)?
+            if p2 + elen > end { return None }
+            if ra_sign_reg == Some(reg) {
+                // Only DW_OP_lit0 (0x30) is accepted as unsigned RA_SIGN_STATE.
+                if !(elen == 1 && b[p2] == 0x30) {
+                    row.ra_sign_bad = true
+                }
+            } else {
+                map.insert(mut row.rules, reg, Unsupported)
+            }
+            pos = p2 + elen
+        } else if lo6 == 0x2d {
+            // DW_CFA_AARCH64_negate_ra_state
+            row.ra_sign_bad = true
+        } else if lo6 == 0x2e {
+            // DW_CFA_GNU_args_size
+            let (_, next) = bytes_io.read_uleb128(b, pos)?
+            pos = next
+        } else {
+            return None
+        }
+    }
+    Some((loc, take row))
+}
+
+fn eval_row_at(table: FrameTable, fde: Fde, cie: Cie, pc: u64, ra_sign_reg: Option[u64]) -> Option[CfiRow] {
+    let empty: Map[u64, RegRule] = map.new()
+    let init = CfiRow(row_start: fde.initial_pc, cfa: CfaUnsupported, rules: map.new(), ra_sign_bad: false)
+    let (_, after_cie) = exec_cfi(
+        table.raw, cie.init_start, cie.init_end, cie, pc, fde.initial_pc, take init, empty, false, ra_sign_reg,
+    )?
+    let init_rules = clone(after_cie.rules)
+    let (_, final_row) = exec_cfi(
+        table.raw, fde.inst_start, fde.inst_end, cie, pc, fde.initial_pc, take after_cie, init_rules, true, ra_sign_reg,
+    )?
+    Some(take final_row)
+}
+
+fn eval_reg_rule(
+    arch: object.Arch,
+    target: u64,
+    rule: RegRule,
+    regs: Registers,
+    stack_base: u64,
+    stack: Bytes,
+    cfa: u64,
+) -> Result[Option[u64], Step] noalloc {
+    match rule {
+        Undefined => Ok(None),
+        SameValue => Ok(get_reg(arch, regs, target)),
+        Reg(src) => match get_reg(arch, regs, src) {
+            Some(v) => Ok(Some(v)),
+            None => Error(EvalError),
+        },
+        ValOffset(off) => match bytes_io.add_signed(cfa, off) {
+            Some(v) => Ok(Some(v)),
+            None => Error(EvalError),
+        },
+        Offset(off) => {
+            let Some(addr) = bytes_io.add_signed(cfa, off) else { return Error(EvalError) }
+            match stack_word(stack_base, stack, addr) {
+                Some(w) => Ok(Some(w)),
+                None => Error(Truncated),
+            }
+        },
+        Unsupported => Error(EvalError),
+    }
+}
+
+fn step_table(
+    table: FrameTable,
+    arch: object.Arch,
+    pc: u64,
+    regs_opt: Option[Registers],
+    stack_base: u64,
+    stack: Bytes,
+    popped_fp: bool,
+) -> Option[Step] {
+    // Binary search for last FDE with initial_pc <= pc, then walk backwards for containing range.
+    let n = list.len(table.fdes)
+    let mut lo = 0u64
+    let mut hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if table.fdes[mid].initial_pc <= pc {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let mut fde_idx: Option[u64] = None
+    let mut i = lo
+    while i > 0 {
+        i -= 1
+        let f = view table.fdes[i]
+        if pc >= f.initial_pc && pc - f.initial_pc < f.range_len {
+            fde_idx = Some(i)
+            break
+        }
+    }
+    let idx = fde_idx?
+    let fde = view table.fdes[idx]
+    let Some(cie) = map.get(table.cies, fde.cie_offset) else { return Some(EvalError) }
+    let (fp_r, sp_r, ra_r, _, ra_sign_reg) = arch_regs(arch)
+    let Some(row) = eval_row_at(table, fde, cie, pc, ra_sign_reg) else { return Some(EvalError) }
+    if row.ra_sign_bad {
+        return Some(EvalError)
+    }
+    let default_ra = match arch {
+        object.Aarch64 => SameValue,
+        _ => Undefined,
+    }
+    let ra_rule = match map.get(row.rules, cie.ra_reg) {
+        Some(r) => clone(r),
+        None => default_ra,
+    }
+    let mut bp_rule = match map.get(row.rules, fp_r) {
+        Some(r) => clone(r),
+        None => SameValue,
+    }
+    match ra_rule {
+        Unsupported => return Some(EvalError),
+        _ => {},
+    }
+    match bp_rule {
+        Unsupported => return Some(EvalError),
+        _ => {},
+    }
+    let CfaRegOffset(cfa_reg, cfa_off) = row.cfa else {
+        return Some(EvalError)
+    }
+    let Some(regs) = regs_opt else {
+        match ra_rule {
+            Undefined => return Some(Root),
+            Offset(ra_off) => {
+                if cfa_reg == fp_r && cfa_off + ra_off == 8 {
+                    if let Offset(bp_off) = bp_rule {
+                        if cfa_off + bp_off == 0 {
+                            return Some(FrameRecord)
+                        }
+                    }
+                }
+                return Some(Truncated)
+            },
+            _ => return Some(Truncated),
+        }
+    }
+    let Some(cfa_base) = get_reg(arch, regs, cfa_reg) else { return Some(EvalError) }
+    let Some(cfa) = bytes_io.add_signed(cfa_base, cfa_off) else { return Some(EvalError) }
+    if let Undefined = ra_rule {
+        return Some(Root)
+    }
+    // Popped-FP epilogue fixup (mirrors unwind.rs:113-138)
+    if popped_fp && row.row_start == pc && cfa_reg == sp_r && cfa_off == 8 && cie.ra_reg == ra_r {
+        if let (Offset(-8), Offset(-16)) = (ra_rule, bp_rule) {
+            if let Some(pop_pc) = int.checked_sub(pc, 1) {
+                if let Some(prev) = eval_row_at(table, fde, cie, pop_pc, ra_sign_reg) {
+                    if let CfaRegOffset(pr, 16) = prev.cfa {
+                        if (pr == fp_r || pr == sp_r) {
+                            if let Some(Offset(-16)) = map.get(prev.rules, fp_r) {
+                                bp_rule = SameValue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let caller_pc = match eval_reg_rule(arch, cie.ra_reg, ra_rule, regs, stack_base, stack, cfa) {
+        Ok(Some(p)) => if p != 0 { p } else { return Some(EvalError) },
+        Ok(None) => return Some(EvalError),
+        Error(st) => return Some(st),
+    }
+    let fp_val = match eval_reg_rule(arch, fp_r, bp_rule, regs, stack_base, stack, cfa) {
+        Ok(v) => v,
+        Error(st) => return Some(st),
+    }
+    if cfa < regs.sp || (cfa == regs.sp && caller_pc == regs.pc) {
+        return Some(EvalError)
+    }
+    Some(Caller(Registers(
+        pc: caller_pc,
+        sp: cfa,
+        fp: fp_val,
+        link: Some(caller_pc),
+        probe: None,
+    )))
+}
+
+// --- Mach-O arm64 __unwind_info compact unwind (mirrors compact.rs) ---
+
+fn compact_encoding(cu: CompactUnwind, address: u64) -> Result[Option[u64], ()] noalloc {
+    let Some(target) = int.checked_sub(address, cu.base) else { return Ok(None) }
+    if target > 0xffffffffu64 { return Ok(None) }
+    let b = view cu.section
+    let Some(ver) = bytes_io.u32_le(b, 0) else { return Error(()) }
+    if ver != 1 { return Error(()) }
+    let Some(common) = bytes_io.u32_le(b, 4) else { return Error(()) }
+    let Some(common_count) = bytes_io.u32_le(b, 8) else { return Error(()) }
+    let Some(index) = bytes_io.u32_le(b, 20) else { return Error(()) }
+    let Some(index_count) = bytes_io.u32_le(b, 24) else { return Error(()) }
+    let Some(pages) = int.checked_sub(index_count, 1) else { return Error(()) }
+    if pages == 0 { return Ok(None) }
+    let Some(first0) = bytes_io.u32_le(b, index) else { return Error(()) }
+    let Some(last_sent) = bytes_io.u32_le(b, index + 12 * pages) else { return Error(()) }
+    if target < first0 || target >= last_sent { return Ok(None) }
+    let mut lo = 0u64
+    let mut hi = pages
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        let Some(mf) = bytes_io.u32_le(b, index + 12 * mid) else { return Error(()) }
+        if mf <= target { lo = mid } else { hi = mid }
+    }
+    let Some(first) = bytes_io.u32_le(b, index + 12 * lo) else { return Error(()) }
+    let Some(page) = bytes_io.u32_le(b, index + 12 * lo + 4) else { return Error(()) }
+    let Some(kind) = bytes_io.u32_le(b, page) else { return Error(()) }
+    let Some(eoff) = bytes_io.u16_le(b, page + 4) else { return Error(()) }
+    let Some(count) = bytes_io.u16_le(b, page + 6) else { return Error(()) }
+    let entries = page + eoff
+    if kind == 2 {
+        // REGULAR_PAGE
+        let mut elo = 0u64
+        let mut ehi = count
+        while elo < ehi {
+            let mid = (elo + ehi) / 2
+            let Some(o) = bytes_io.u32_le(b, entries + 8 * mid) else { return Error(()) }
+            if o <= target { elo = mid + 1 } else { ehi = mid }
+        }
+        if elo == 0 { return Ok(None) }
+        let Some(enc) = bytes_io.u32_le(b, entries + 8 * (elo - 1) + 4) else { return Error(()) }
+        return Ok(Some(enc))
+    }
+    if kind == 3 {
+        // COMPRESSED_PAGE
+        let mut elo = 0u64
+        let mut ehi = count
+        while elo < ehi {
+            let mid = (elo + ehi) / 2
+            let Some(w) = bytes_io.u32_le(b, entries + 4 * mid) else { return Error(()) }
+            if first + (w & 0x00ffffffu64) <= target { elo = mid + 1 } else { ehi = mid }
+        }
+        if elo == 0 { return Ok(None) }
+        let Some(w) = bytes_io.u32_le(b, entries + 4 * (elo - 1)) else { return Error(()) }
+        let slot = w >> 24
+        if slot < common_count {
+            let Some(enc) = bytes_io.u32_le(b, common + 4 * slot) else { return Error(()) }
+            return Ok(Some(enc))
+        }
+        let Some(loff) = bytes_io.u16_le(b, page + 8) else { return Error(()) }
+        let Some(lcount) = bytes_io.u16_le(b, page + 10) else { return Error(()) }
+        let lslot = slot - common_count
+        if lslot >= lcount { return Error(()) }
+        let Some(enc) = bytes_io.u32_le(b, page + loff + 4 * lslot) else { return Error(()) }
+        return Ok(Some(enc))
+    }
+    Error(())
+}
+
+fn step_compact(cu: CompactUnwind, address: u64, regs: Registers, stack_base: u64, stack: Bytes) -> Option[Step] noalloc {
+    let enc = match compact_encoding(cu, address) {
+        Ok(Some(e)) => e,
+        Ok(None) => return None,
+        Error(()) => return Some(EvalError),
+    }
+    let addr_mask = (1u64 << 47) - 1
+    let mode = enc & 0x0f000000u64
+    if mode == 0 { return None }
+    if mode == 0x04000000u64 {
+        // FRAME
+        let Some(fp) = regs.fp else { return Some(EvalError) }
+        if fp < regs.sp || (fp % 8) != 0 { return Some(EvalError) }
+        let (Some(prev), Some(pc)) = (stack_word(stack_base, stack, fp), stack_word(stack_base, stack, fp + 8)) else {
+            return Some(Truncated)
+        }
+        let masked_pc = pc & addr_mask
+        if masked_pc == 0 {
+            return Some(Root)
+        }
+        return Some(Caller(Registers(pc: masked_pc, sp: fp + 16, fp: Some(prev & addr_mask), link: None, probe: None)))
+    }
+    if mode == 0x02000000u64 {
+        // FRAMELESS
+        let size = ((enc & 0x00fff000u64) >> 12) * 16
+        match (regs.link, int.checked_add(regs.sp, size)) {
+            (Some(pc), Some(sp)) => {
+                let mpc = pc & addr_mask
+                if mpc == 0 { return Some(EvalError) }
+                return Some(Caller(Registers(pc: mpc, sp: sp, fp: regs.fp, link: None, probe: None)))
+            },
+            _ => return Some(EvalError),
+        }
+    }
+    Some(EvalError)
+}
+
+fn frame_pointer_fallback(regs: Registers, stack_base: u64, stack: Bytes) -> Option[Registers] noalloc {
+    let fp = regs.fp?
+    if fp < regs.sp || fp == 0 || (fp % 8) != 0 { return None }
+    let prev = stack_word(stack_base, stack, fp)?
+    let pc = stack_word(stack_base, stack, int.checked_add(fp, 8)?)?
+    if (prev != 0 && prev <= fp) || pc == 0 { return None }
+    let sp = int.checked_add(fp, 16)?
+    Some(Registers(pc: pc, sp: sp, fp: Some(prev), link: Some(pc), probe: None))
+}
+
+pub fn build_unwind_info(
+    arch: object.Arch,
+    eh_sections: List[(u64, Bytes)],
+    debug_frame: Option[Bytes],
+    compact: Option[CompactUnwind],
+    text_addr: u64,
+    got_addr: u64,
+) -> UnwindInfo {
+    let mut tables: List[FrameTable] = list.new()
+    let mut malformed = false
+    for (addr, data) in eh_sections {
+        match parse_frame_table(data, true, addr, text_addr, got_addr) {
+            Ok(t) => { list.push(mut tables, take t) },
+            Error(_) => { malformed = true },
+        }
+    }
+    let mut debug_tbl: Option[FrameTable] = None
+    if let Some(df) = debug_frame {
+        match parse_frame_table(df, false, 0, text_addr, got_addr) {
+            Ok(t) => { debug_tbl = Some(take t) },
+            Error(_) => { malformed = true },
+        }
+    }
+    UnwindInfo(arch: arch, eh: take tables, debug: take debug_tbl, compact: clone(compact), malformed: malformed)
+}
+
+pub fn step(
+    info: UnwindInfo,
+    pc: u64,
+    regs: Registers,
+    stack_base: u64,
+    stack: Bytes,
+    popped_fp: bool,
+) -> Step {
+    for t in info.eh {
+        if let Some(st) = step_table(t, info.arch, pc, Some(regs), stack_base, stack, popped_fp) {
+            return st
+        }
+    }
+    if let Some(t) = view info.debug {
+        if let Some(st) = step_table(t, info.arch, pc, Some(regs), stack_base, stack, popped_fp) {
+            return st
+        }
+    }
+    if let Some(cu) = view info.compact {
+        if let Some(st) = step_compact(cu, pc, regs, stack_base, stack) {
+            return st
+        }
+    }
+    if info.malformed {
+        return EvalError
+    }
+    match frame_pointer_fallback(regs, stack_base, stack) {
+        Some(next) => FramePointerFallback(next),
+        None => MissingCfi,
+    }
+}
+
+pub fn frame_record_step(info: UnwindInfo, pc: u64) -> Step {
+    for t in info.eh {
+        if let Some(st) = step_table(t, info.arch, pc, None, 0, b"", false) {
+            return st
+        }
+    }
+    if let Some(t) = view info.debug {
+        if let Some(st) = step_table(t, info.arch, pc, None, 0, b"", false) {
+            return st
+        }
+    }
+    Truncated
+}

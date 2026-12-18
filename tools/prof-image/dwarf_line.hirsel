@@ -1,0 +1,571 @@
+// DWARF v2-v5 .debug_line (and .debug_line_str) state machine and address lookup.
+
+pub type LineFile {
+    dir_index: u64,
+    name: String,
+}
+
+pub type LineRow {
+    addr: u64,
+    file: u64,
+    line: u64,
+    col: u64,
+}
+
+pub type LineSequence {
+    low_pc: u64,
+    high_pc: u64,
+    rows: List[LineRow],
+}
+
+pub type LineProgram {
+    version: u64,
+    comp_dir: String,
+    dirs: List[String],
+    files: List[LineFile],
+    sequences: List[LineSequence],
+}
+
+pub type Location {
+    file: String,
+    line: Option[u64],
+    col: Option[u64],
+}
+
+fn join_path(base: String, rel: String) -> String {
+    if string.is_empty(rel) {
+        return clone(base)
+    }
+    let rb = string.as_bytes(rel)
+    if rb[0] == b'/' || string.is_empty(base) {
+        return clone(rel)
+    }
+    let bb = string.as_bytes(base)
+    if bb[list.len(bb) - 1] == b'/' {
+        let mut joined = clone(base)
+        string.push(mut joined, rel)
+        joined
+    } else {
+        let mut joined = clone(base)
+        string.push_char(mut joined, '/')
+        string.push(mut joined, rel)
+        joined
+    }
+}
+
+pub fn file_path(prog: LineProgram, index: u64) -> Option[String] {
+    // DWARF v2-v4 uses 1-based file indices; DWARF v5 uses 0-based file indices.
+    let slot = if prog.version >= 5 {
+        index
+    } else {
+        if index == 0 {
+            return None
+        }
+        index - 1
+    }
+    if slot >= list.len(prog.files) {
+        return None
+    }
+    let f = view prog.files[slot]
+    let dir = if prog.version >= 5 {
+        if f.dir_index < list.len(prog.dirs) {
+            clone(prog.dirs[f.dir_index])
+        } else {
+            ""
+        }
+    } else {
+        if f.dir_index == 0 {
+            clone(prog.comp_dir)
+        } else if f.dir_index - 1 < list.len(prog.dirs) {
+            join_path(prog.comp_dir, prog.dirs[f.dir_index - 1])
+        } else {
+            clone(prog.comp_dir)
+        }
+    }
+    if prog.version >= 5 && !string.is_empty(dir) {
+        Some(join_path(join_path(prog.comp_dir, dir), f.name))
+    } else {
+        Some(join_path(dir, f.name))
+    }
+}
+
+fn read_v5_form_string(
+    raw: Bytes,
+    start_pos: u64,
+    limit: u64,
+    form: u64,
+    is_dwarf64: bool,
+    debug_str: Bytes,
+    debug_line_str: Bytes,
+) -> Option[(String, u64)] {
+    let mut pos = start_pos
+    if form == 8 {
+        // DW_FORM_string
+        return bytes_io.read_cstr(raw, pos, limit)
+    }
+    if form == 14 || form == 31 {
+        // DW_FORM_strp (14) or DW_FORM_line_strp (31)
+        let off = if is_dwarf64 {
+            let v = bytes_io.u64_le(raw, pos)?
+            pos += 8
+            v
+        } else {
+            let v = bytes_io.u32_le(raw, pos)?
+            pos += 4
+            v
+        }
+        let table = if form == 31 { debug_line_str } else { debug_str }
+        let (s, _) = bytes_io.read_cstr(table, off, list.len(table))?
+        return Some((s, pos))
+    }
+    None
+}
+
+fn read_v5_form_u64(raw: Bytes, pos: u64, limit: u64, form: u64) -> Option[(u64, u64)] noalloc {
+    if form == 11 {
+        // DW_FORM_data1
+        if pos >= limit { return None }
+        return Some((int.widen(raw[pos]), pos + 1))
+    }
+    if form == 5 {
+        // DW_FORM_data2
+        if pos > limit || limit - pos < 2 { return None }
+        let v = bytes_io.u16_le(raw, pos)?
+        return Some((v, pos + 2))
+    }
+    if form == 6 {
+        // DW_FORM_data4
+        if pos > limit || limit - pos < 4 { return None }
+        let v = bytes_io.u32_le(raw, pos)?
+        return Some((v, pos + 4))
+    }
+    if form == 7 {
+        // DW_FORM_data8
+        if pos > limit || limit - pos < 8 { return None }
+        let v = bytes_io.u64_le(raw, pos)?
+        return Some((v, pos + 8))
+    }
+    if form == 15 {
+        // DW_FORM_udata
+        return bytes_io.read_uleb128(raw, pos)
+    }
+    None
+}
+
+fn skip_v5_form(raw: Bytes, start_pos: u64, limit: u64, form: u64, is_dwarf64: bool) -> Option[u64] noalloc {
+    let mut pos = start_pos
+    if form == 11 { return if pos < limit { Some(pos + 1) } else { None } }
+    if form == 5 { return if pos <= limit && limit - pos >= 2 { Some(pos + 2) } else { None } }
+    if form == 6 { return if pos <= limit && limit - pos >= 4 { Some(pos + 4) } else { None } }
+    if form == 7 { return if pos <= limit && limit - pos >= 8 { Some(pos + 8) } else { None } }
+    if form == 30 { return if pos <= limit && limit - pos >= 16 { Some(pos + 16) } else { None } } // DW_FORM_data16 (MD5)
+    if form == 15 {
+        let (_, next) = bytes_io.read_uleb128(raw, pos)?
+        return Some(next)
+    }
+    if form == 13 {
+        let (_, next) = bytes_io.read_sleb128(raw, pos)?
+        return Some(next)
+    }
+    if form == 8 {
+        let (_, end) = bytes_io.read_cstr_span(raw, pos, limit)?
+        return Some(end + 1)
+    }
+    if form == 14 || form == 31 {
+        let w = if is_dwarf64 { 8u64 } else { 4u64 }
+        return if pos <= limit && limit - pos >= w { Some(pos + w) } else { None }
+    }
+    if form == 9 {
+        let (len, next) = bytes_io.read_uleb128(raw, pos)?
+        pos = next
+        return if pos <= limit && limit - pos >= len { Some(pos + len) } else { None }
+    }
+    if form == 10 {
+        if pos >= limit { return None }
+        let len: u64 = int.widen(raw[pos])
+        pos += 1
+        return if pos <= limit && limit - pos >= len { Some(pos + len) } else { None }
+    }
+    if form == 3 {
+        let len = bytes_io.u16_le(raw, pos)?
+        pos += 2
+        return if pos <= limit && limit - pos >= len { Some(pos + len) } else { None }
+    }
+    if form == 4 {
+        let len = bytes_io.u32_le(raw, pos)?
+        pos += 4
+        return if pos <= limit && limit - pos >= len { Some(pos + len) } else { None }
+    }
+    None
+}
+
+pub fn parse_unit(
+    debug_line: Bytes,
+    offset: u64,
+    default_addr_size: u64,
+    comp_dir: String,
+    debug_str: Bytes,
+    debug_line_str: Bytes,
+) -> Option[LineProgram] {
+    let total = list.len(debug_line)
+    if offset > total || total - offset < 4 {
+        return None
+    }
+    let mut pos = offset
+    let first_len = bytes_io.u32_le(debug_line, pos)?
+    pos += 4
+    let is_dwarf64 = first_len == 0xffffffffu64
+    let unit_len = if is_dwarf64 {
+        let v = bytes_io.u64_le(debug_line, pos)?
+        pos += 8
+        v
+    } else {
+        first_len
+    }
+    let unit_end = int.checked_add(pos, unit_len)?
+    if unit_end > total {
+        return None
+    }
+    let version = bytes_io.u16_le(debug_line, pos)?
+    pos += 2
+    if version < 2 || version > 5 {
+        return None
+    }
+    let mut addr_size = default_addr_size
+    if version >= 5 {
+        if pos + 2 > unit_end { return None }
+        addr_size = int.widen(debug_line[pos])
+        // segment_selector_size = debug_line[pos + 1]
+        pos += 2
+    }
+    let header_len = if is_dwarf64 {
+        let v = bytes_io.u64_le(debug_line, pos)?
+        pos += 8
+        v
+    } else {
+        let v = bytes_io.u32_le(debug_line, pos)?
+        pos += 4
+        v
+    }
+    let prog_start = int.checked_add(pos, header_len)?
+    if prog_start > unit_end {
+        return None
+    }
+    if pos + 5 > prog_start {
+        return None
+    }
+    let min_inst_len: u64 = int.widen(debug_line[pos])
+    pos += 1
+    let max_ops_per_inst: u64 = if version >= 4 {
+        let v: u64 = int.widen(debug_line[pos])
+        pos += 1
+        if v == 0 { 1 } else { v }
+    } else {
+        1
+    }
+    if pos + 4 > prog_start {
+        return None
+    }
+    let default_is_stmt = debug_line[pos] != 0
+    let lb_u8 = debug_line[pos + 1]
+    let line_base: i64 = if lb_u8 >= 128 {
+        int.truncate(int.widen(lb_u8) | 0xffffffffffffff00u64)
+    } else {
+        int.widen(lb_u8)
+    }
+    let line_range: u64 = int.widen(debug_line[pos + 2])
+    let opcode_base: u64 = int.widen(debug_line[pos + 3])
+    pos += 4
+
+    let mut std_lengths: List[u64] = list.new()
+    if opcode_base > 1 {
+        if pos + (opcode_base - 1) > prog_start {
+            return None
+        }
+        for _ in 1u64 .. opcode_base {
+            list.push(mut std_lengths, int.widen(debug_line[pos]))
+            pos += 1
+        }
+    }
+
+    let mut dirs: List[String] = list.new()
+    let mut files: List[LineFile] = list.new()
+
+    if version < 5 {
+        // Include directories (NUL-terminated strings ended by empty string)
+        while pos < prog_start && debug_line[pos] != 0 {
+            let (d, next) = bytes_io.read_cstr(debug_line, pos, prog_start)?
+            list.push(mut dirs, take d)
+            pos = next
+        }
+        if pos < prog_start { pos += 1 }
+        // File names: name, dir_index, mtime, length
+        while pos < prog_start && debug_line[pos] != 0 {
+            let (fname, p1) = bytes_io.read_cstr(debug_line, pos, prog_start)?
+            let (didx, p2) = bytes_io.read_uleb128(debug_line, p1)?
+            let (_, p3) = bytes_io.read_uleb128(debug_line, p2)?
+            let (_, p4) = bytes_io.read_uleb128(debug_line, p3)?
+            list.push(mut files, LineFile(dir_index: didx, name: take fname))
+            pos = p4
+        }
+    } else {
+        // DWARF v5 directory_entry_format_count + formats + directories_count + entries
+        if pos >= prog_start { return None }
+        let dir_fmt_count: u64 = int.widen(debug_line[pos])
+        pos += 1
+        let mut dir_fmts: List[(u64, u64)] = list.new()
+        for _ in 0u64 .. dir_fmt_count {
+            let (ct, p1) = bytes_io.read_uleb128(debug_line, pos)?
+            let (fm, p2) = bytes_io.read_uleb128(debug_line, p1)?
+            list.push(mut dir_fmts, (ct, fm))
+            pos = p2
+        }
+        let (dir_count, p_dc) = bytes_io.read_uleb128(debug_line, pos)?
+        pos = p_dc
+        for _ in 0u64 .. dir_count {
+            let mut path = ""
+            for (ct, fm) in dir_fmts {
+                if ct == 1 {
+                    let (s, next) = read_v5_form_string(debug_line, pos, prog_start, fm, is_dwarf64, debug_str, debug_line_str)?
+                    path = take s
+                    pos = next
+                } else {
+                    pos = skip_v5_form(debug_line, pos, prog_start, fm, is_dwarf64)?
+                }
+            }
+            list.push(mut dirs, take path)
+        }
+        // DWARF v5 file_name_entry_format_count + formats + file_names_count + entries
+        if pos >= prog_start { return None }
+        let file_fmt_count: u64 = int.widen(debug_line[pos])
+        pos += 1
+        let mut file_fmts: List[(u64, u64)] = list.new()
+        for _ in 0u64 .. file_fmt_count {
+            let (ct, p1) = bytes_io.read_uleb128(debug_line, pos)?
+            let (fm, p2) = bytes_io.read_uleb128(debug_line, p1)?
+            list.push(mut file_fmts, (ct, fm))
+            pos = p2
+        }
+        let (file_count, p_fc) = bytes_io.read_uleb128(debug_line, pos)?
+        pos = p_fc
+        for _ in 0u64 .. file_count {
+            let mut name = ""
+            let mut didx = 0u64
+            for (ct, fm) in file_fmts {
+                if ct == 1 {
+                    let (s, next) = read_v5_form_string(debug_line, pos, prog_start, fm, is_dwarf64, debug_str, debug_line_str)?
+                    name = take s
+                    pos = next
+                } else if ct == 2 {
+                    let (v, next) = read_v5_form_u64(debug_line, pos, prog_start, fm)?
+                    didx = v
+                    pos = next
+                } else {
+                    pos = skip_v5_form(debug_line, pos, prog_start, fm, is_dwarf64)?
+                }
+            }
+            list.push(mut files, LineFile(dir_index: didx, name: take name))
+        }
+    }
+
+    // Run line number program state machine
+    let mut sequences: List[LineSequence] = list.new()
+    let mut cur_rows: List[LineRow] = list.new()
+    let mut addr = 0u64
+    let mut op_idx = 0u64
+    let mut file_reg = 1u64
+    let mut line_reg = 1u64
+    let mut col_reg = 0u64
+    let mut _is_stmt = default_is_stmt
+    let mut seq_low = 0u64
+    let mut in_seq = false
+
+    pos = prog_start
+    while pos < unit_end {
+        let op: u64 = int.widen(debug_line[pos])
+        pos += 1
+        if op == 0 {
+            // Extended opcode
+            let (ext_len, p1) = bytes_io.read_uleb128(debug_line, pos)?
+            let ext_end = int.checked_add(p1, ext_len)?
+            if ext_end > unit_end || ext_len == 0 {
+                break
+            }
+            let sub_op: u64 = int.widen(debug_line[p1])
+            let arg_pos = p1 + 1
+            if sub_op == 1 {
+                // DW_LNE_end_sequence
+                if in_seq && !list.is_empty(cur_rows) && addr >= seq_low {
+                    list.push(mut sequences, LineSequence(low_pc: seq_low, high_pc: addr, rows: take cur_rows))
+                }
+                cur_rows = list.new()
+                addr = 0
+                op_idx = 0
+                file_reg = 1
+                line_reg = 1
+                col_reg = 0
+                _is_stmt = default_is_stmt
+                in_seq = false
+            } else if sub_op == 2 {
+                // DW_LNE_set_address
+                if addr_size == 8 {
+                    if let Some(a) = bytes_io.u64_le(debug_line, arg_pos) {
+                        addr = a
+                        op_idx = 0
+                    }
+                } else if addr_size == 4 {
+                    if let Some(a) = bytes_io.u32_le(debug_line, arg_pos) {
+                        addr = a
+                        op_idx = 0
+                    }
+                }
+            } else if sub_op == 3 {
+                // DW_LNE_define_file
+                if let Some((fname, q1)) = bytes_io.read_cstr(debug_line, arg_pos, ext_end) {
+                    if let Some((didx, _)) = bytes_io.read_uleb128(debug_line, q1) {
+                        list.push(mut files, LineFile(dir_index: didx, name: take fname))
+                    }
+                }
+            }
+            pos = ext_end
+        } else if op < opcode_base {
+            // Standard opcode
+            if op == 1 {
+                // DW_LNS_copy
+                if !in_seq {
+                    seq_low = addr
+                    in_seq = true
+                }
+                list.push(mut cur_rows, LineRow(addr: addr, file: file_reg, line: line_reg, col: col_reg))
+            } else if op == 2 {
+                // DW_LNS_advance_pc
+                let (adv, next) = bytes_io.read_uleb128(debug_line, pos)?
+                pos = next
+                let total_ops = op_idx + adv
+                addr = int.wrapping_add(addr, min_inst_len * (total_ops / max_ops_per_inst))
+                op_idx = total_ops % max_ops_per_inst
+            } else if op == 3 {
+                // DW_LNS_advance_line
+                let (delta, next) = bytes_io.read_sleb128(debug_line, pos)?
+                pos = next
+                if let Some(nl) = bytes_io.add_signed(line_reg, delta) {
+                    line_reg = nl
+                } else {
+                    line_reg = 0
+                }
+            } else if op == 4 {
+                // DW_LNS_set_file
+                let (f, next) = bytes_io.read_uleb128(debug_line, pos)?
+                pos = next
+                file_reg = f
+            } else if op == 5 {
+                // DW_LNS_set_column
+                let (c, next) = bytes_io.read_uleb128(debug_line, pos)?
+                pos = next
+                col_reg = c
+            } else if op == 6 {
+                // DW_LNS_negate_stmt
+                _is_stmt = !_is_stmt
+            } else if op == 7 {
+                // DW_LNS_set_basic_block
+            } else if op == 8 {
+                // DW_LNS_const_add_pc
+                if line_range > 0 {
+                    let adv = (255 - opcode_base) / line_range
+                    let total_ops = op_idx + adv
+                    addr = int.wrapping_add(addr, min_inst_len * (total_ops / max_ops_per_inst))
+                    op_idx = total_ops % max_ops_per_inst
+                }
+            } else if op == 9 {
+                // DW_LNS_fixed_advance_pc
+                let adv = bytes_io.u16_le(debug_line, pos)?
+                pos += 2
+                addr = int.wrapping_add(addr, adv)
+                op_idx = 0
+            } else if op == 10 {
+                // DW_LNS_set_prologue_end
+            } else if op == 11 {
+                // DW_LNS_set_epilogue_begin
+            } else if op == 12 {
+                // DW_LNS_set_isa
+                let (_, next) = bytes_io.read_uleb128(debug_line, pos)?
+                pos = next
+            } else {
+                // Unknown standard opcode: skip operand count from std_lengths
+                if op - 1 < list.len(std_lengths) {
+                    let argc = std_lengths[op - 1]
+                    for _ in 0u64 .. argc {
+                        let (_, next) = bytes_io.read_uleb128(debug_line, pos)?
+                        pos = next
+                    }
+                }
+            }
+        } else {
+            // Special opcode
+            if line_range == 0 {
+                break
+            }
+            let adjusted = op - opcode_base
+            let op_adv = adjusted / line_range
+            let total_ops = op_idx + op_adv
+            addr = int.wrapping_add(addr, min_inst_len * (total_ops / max_ops_per_inst))
+            op_idx = total_ops % max_ops_per_inst
+            let line_rem: i64 = int.truncate(adjusted % line_range)
+            let delta = line_base + line_rem
+            if let Some(nl) = bytes_io.add_signed(line_reg, delta) {
+                line_reg = nl
+            } else {
+                line_reg = 0
+            }
+            if !in_seq {
+                seq_low = addr
+                in_seq = true
+            }
+            list.push(mut cur_rows, LineRow(addr: addr, file: file_reg, line: line_reg, col: col_reg))
+        }
+    }
+
+    Some(LineProgram(
+        version: version,
+        comp_dir: clone(comp_dir),
+        dirs: take dirs,
+        files: take files,
+        sequences: take sequences,
+    ))
+}
+
+pub fn lookup(prog: LineProgram, pc: u64) -> Option[Location] {
+    // Find the sequence containing pc in [low_pc, high_pc)
+    for seq in prog.sequences {
+        if pc < seq.low_pc || pc >= seq.high_pc {
+            continue
+        }
+        let n = list.len(seq.rows)
+        if n == 0 {
+            continue
+        }
+        // Binary search for last row with row.addr <= pc
+        let mut lo = 0u64
+        let mut hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if seq.rows[mid].addr <= pc {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo == 0 {
+            continue
+        }
+        let row = view seq.rows[lo - 1]
+        let file = match file_path(prog, row.file) {
+            Some(p) => p,
+            None => "",
+        }
+        let line = if row.line == 0 { None } else { Some(row.line) }
+        let col = if row.col == 0 { None } else { Some(row.col) }
+        return Some(Location(file: take file, line: line, col: col))
+    }
+    None
+}

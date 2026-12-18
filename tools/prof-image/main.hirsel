@@ -1,0 +1,443 @@
+// Standalone checked Hirsel native image & debug reader CLI.
+//
+// Commands:
+//   symbolize <panic-log> <executable> [--debug <sidecar>]
+//   frames <executable> [--debug <sidecar>] <hex-pc>...
+//   unwind <executable> <pc> <sp> <fp> <link> <sampled:0|1> <stack-hex>
+//   self-test <testdata-dir>
+
+fn collect_args(argv: Args) -> List[String] {
+    let mut out: List[String] = list.new()
+    for i in 0u64 .. args.len(argv) {
+        let Some(w) = args.get(argv, i) else { break }
+        list.push(mut out, clone(w))
+    }
+    out
+}
+
+fn read_file_bytes(d: Dir, p: String) -> Result[Bytes, String] waits {
+    let mut buf: Bytes = list.new()
+    match std.file.read(d, mut buf, p) {
+        Ok(()) => Ok(take buf),
+        Error(_) => {
+            let mut msg = clone("could not read file: ")
+            string.push(mut msg, p)
+            Error(take msg)
+        },
+    }
+}
+
+fn read_file_string(d: Dir, p: String) -> Result[String, String] waits {
+    let mut buf = string.new()
+    match std.file.read_string(d, mut buf, p) {
+        Ok(()) => Ok(take buf),
+        Error(_) => {
+            let mut msg = clone("could not read text file: ")
+            string.push(mut msg, p)
+            Error(take msg)
+        },
+    }
+}
+
+fn parent_dir(path: String) -> String {
+    let b = string.as_bytes(path)
+    let mut slash: Option[u64] = None
+    for i in 0u64 .. list.len(b) {
+        if b[i] == 47 {
+            slash = Some(i)
+        }
+    }
+    match slash {
+        Some(pos) => if pos == 0 { clone("/") } else { clone(string.slice(path, 0, pos)) },
+        None => clone(""),
+    }
+}
+
+fn join_rel(dir: String, rel: String) -> String {
+    if string.byte_len(dir) == 0 {
+        return clone(rel)
+    }
+    let mut out = clone(dir)
+    if string.as_bytes(dir)[string.byte_len(dir) - 1] != 47 {
+        string.push_char(mut out, '/')
+    }
+    string.push(mut out, rel)
+    out
+}
+
+fn resolve_symbols_in_dir(
+    d: Dir,
+    image_path: String,
+    img_bytes: Bytes,
+    explicit_debug: Option[String],
+) -> Result[image.SymbolSource, String] waits {
+    let obj = object.parse(img_bytes)?
+    let embedded = image.has_dwarf(obj)
+    if embedded && image.has_symbol_table(obj) {
+        return Ok(image.EmbeddedDwarf)
+    }
+    let mut candidates: List[String] = list.new()
+    if let Some(dbg_path) = explicit_debug {
+        list.push(mut candidates, clone(dbg_path))
+    } else {
+        let dir = parent_dir(image_path)
+        if obj.format == object.Elf {
+            if let Some(bid) = obj.build_id {
+                if list.len(bid) > 1 {
+                    let hex = bytes_io.hex_encode(bid)
+                    let mut rel = clone(".build-id/")
+                    string.push(mut rel, clone(string.slice(hex, 0, 2)))
+                    string.push_char(mut rel, '/')
+                    string.push(mut rel, clone(string.slice(hex, 2, string.byte_len(hex))))
+                    string.push(mut rel, ".debug")
+                    list.push(mut candidates, join_rel(dir, take rel))
+                }
+            }
+        }
+        let digest = bytes_io.hex_encode(image.detached_image_digest(img_bytes))
+        let mut hrel = clone(".hirsel-debug/")
+        string.push(mut hrel, digest)
+        string.push(mut hrel, ".debug")
+        list.push(mut candidates, join_rel(dir, take hrel))
+    }
+    for i in 0u64 .. list.len(candidates) {
+        let mut buf: Bytes = list.new()
+        if let Ok(()) = std.file.read(d, mut buf, candidates[i]) {
+            if image.verify_detached_debug(obj, img_bytes, buf)? {
+                return Ok(image.DetachedDwarf(take buf))
+            }
+        }
+    }
+    if embedded {
+        return Ok(image.EmbeddedDwarf)
+    }
+    let syms = object.text_symbols(img_bytes, obj, false)
+    if list.len(syms) > 0 {
+        Ok(image.SymtabOnly)
+    } else {
+        Ok(image.OffsetsOnly)
+    }
+}
+
+fn run_symbolize(d: Dir, argv: List[String]) -> Result[String, String] waits {
+    if list.len(argv) < 3 {
+        return Error("usage: prof-image symbolize <panic-log> <executable> [--debug <sidecar>]")
+    }
+    let trace_path = clone(argv[1])
+    let exec_path = clone(argv[2])
+    let mut dbg_path: Option[String] = None
+    if list.len(argv) >= 5 && argv[3] == "--debug" {
+        dbg_path = Some(clone(argv[4]))
+    }
+    let trace = read_file_string(d, trace_path)?
+    let img_bytes = read_file_bytes(d, exec_path)?
+    let source = resolve_symbols_in_dir(d, exec_path, img_bytes, dbg_path)?
+    let frames = panic_trace.symbolize_panic(trace, img_bytes, source)?
+    let mut out = string.new()
+    for i in 0u64 .. list.len(frames) {
+        string.push(mut out, panic_trace.format_frame(frames[i]))
+        string.push_char(mut out, '\n')
+    }
+    Ok(take out)
+}
+
+fn run_frames(d: Dir, argv: List[String]) -> Result[String, String] waits {
+    if list.len(argv) < 3 {
+        return Error("usage: prof-image frames <executable> [--debug <sidecar>] <hex-pc>...")
+    }
+    let exec_path = clone(argv[1])
+    let mut dbg_path: Option[String] = None
+    let mut start_idx: u64 = 2
+    if list.len(argv) >= 4 && argv[2] == "--debug" {
+        dbg_path = Some(clone(argv[3]))
+        start_idx = 4
+    }
+    let img_bytes = read_file_bytes(d, exec_path)?
+    let source = resolve_symbols_in_dir(d, exec_path, img_bytes, dbg_path)?
+    let img = image.parse(img_bytes, source, true, None)?
+    let mut out = string.new()
+    for i in start_idx .. list.len(argv) {
+        let Some(pc) = bytes_io.parse_hex_u64(argv[i]) else {
+            return Error("invalid hex pc")
+        }
+        let fs = image.frames(img, pc)?
+        for j in 0u64 .. list.len(fs) {
+            let f = view fs[j]
+            string.push(mut out, bytes_io.format_hex_padded16(pc))
+            string.push_char(mut out, '\t')
+            if f.inlined {
+                string.push(mut out, "inlined")
+            } else {
+                string.push(mut out, "frame")
+            }
+            string.push_char(mut out, '\t')
+            match f.function {
+                Some(func) => {
+                    string.push(mut out, func.kind)
+                    string.push_char(mut out, '\t')
+                    string.push(mut out, func.name)
+                    string.push_char(mut out, '\t')
+                    string.push(mut out, func.instance)
+                },
+                None => string.push(mut out, "?\t?\t?"),
+            }
+            string.push_char(mut out, '\t')
+            match f.file {
+                Some(fp) => string.push(mut out, fp),
+                None => string.push_char(mut out, '?'),
+            }
+            string.push_char(mut out, ':')
+            match f.line {
+                Some(ln) => string.push(mut out, bytes_io.format_u64_dec(ln)),
+                None => string.push_char(mut out, '?'),
+            }
+            string.push_char(mut out, '\n')
+        }
+    }
+    Ok(take out)
+}
+
+fn parse_hex_bytes(hex: String) -> Result[Bytes, String] {
+    let b = string.as_bytes(hex)
+    let n = list.len(b)
+    if (n & 1) != 0 {
+        return Error("odd hex length")
+    }
+    let mut out: Bytes = list.with_capacity(n >> 1)
+    let mut i: u64 = 0
+    while i < n {
+        let Some(hi) = hex_digit(b[i]) else { return Error("invalid hex digit") }
+        let Some(lo) = hex_digit(b[i + 1]) else { return Error("invalid hex digit") }
+        let byte: u8 = int.truncate((hi << 4) | lo)
+        list.push(mut out, byte)
+        i += 2
+    }
+    Ok(take out)
+}
+
+fn hex_digit(c: u8) -> Option[u64] noalloc {
+    if c >= 48 && c <= 57 { return Some(int.widen(c - 48)) }
+    if c >= 97 && c <= 102 { return Some(int.widen(c - 97) + 10) }
+    if c >= 65 && c <= 70 { return Some(int.widen(c - 65) + 10) }
+    None
+}
+
+fn format_step(st: cfi.Step) -> String {
+    match st {
+        cfi.FrameRecord => clone("FrameRecord"),
+        cfi.Root => clone("Root"),
+        cfi.Truncated => clone("Truncated"),
+        cfi.MissingCfi => clone("MissingCfi"),
+        cfi.EvalError => clone("EvalError"),
+        cfi.Caller(r) => {
+            let mut s = clone("Caller ")
+            string.push(mut s, bytes_io.format_hex_padded16(r.pc))
+            string.push_char(mut s, ' ')
+            string.push(mut s, bytes_io.format_hex_padded16(r.sp))
+            string.push_char(mut s, ' ')
+            match r.fp {
+                Some(fp) => string.push(mut s, bytes_io.format_hex_padded16(fp)),
+                None => string.push(mut s, "none"),
+            }
+            s
+        },
+        cfi.FramePointerFallback(r) => {
+            let mut s = clone("FramePointerFallback ")
+            string.push(mut s, bytes_io.format_hex_padded16(r.pc))
+            string.push_char(mut s, ' ')
+            string.push(mut s, bytes_io.format_hex_padded16(r.sp))
+            s
+        },
+    }
+}
+
+fn run_unwind(d: Dir, argv: List[String]) -> Result[String, String] waits {
+    if list.len(argv) < 8 {
+        return Error("usage: prof-image unwind <executable> <pc> <sp> <fp> <link> <sampled:0|1> <stack-hex>")
+    }
+    let img_bytes = read_file_bytes(d, clone(argv[1]))?
+    let Some(pc) = bytes_io.parse_hex_u64(argv[2]) else { return Error("bad pc") }
+    let Some(sp) = bytes_io.parse_hex_u64(argv[3]) else { return Error("bad sp") }
+    let Some(fp) = bytes_io.parse_hex_u64(argv[4]) else { return Error("bad fp") }
+    let Some(link) = bytes_io.parse_hex_u64(argv[5]) else { return Error("bad link") }
+    let sampled = argv[6] == "1"
+    let stack = parse_hex_bytes(argv[7])?
+    let img = image.parse(img_bytes, image.SymtabOnly, true, None)?
+    let regs = cfi.Registers(pc, sp, fp: Some(fp), link: Some(link), probe: None)
+    let st = image.unwind_step(img, pc, regs, sp, stack, sampled)
+    let mut out = format_step(st)
+    string.push_char(mut out, '\n')
+    Ok(take out)
+}
+
+fn expect_eq(label: String, got: String, want: String) -> Result[(), String] {
+    if got == want {
+        return Ok(())
+    }
+    let mut msg = clone("FAIL ")
+    string.push(mut msg, label)
+    string.push(mut msg, ": got=")
+    string.push(mut msg, got)
+    string.push(mut msg, " want=")
+    string.push(mut msg, want)
+    Error(take msg)
+}
+
+fn run_self_test(d: Dir, argv: List[String]) -> Result[String, String] waits {
+    let dir = if list.len(argv) >= 2 { clone(argv[1]) } else { clone("crates/hirsel-prof/testdata") }
+
+    // 1. llvm-inline.debug: inlined Hirsel frames with abstract_origin + def_path + instance.
+    let inline_bytes = read_file_bytes(d, join_rel(dir, "llvm-inline.debug"))?
+    let inline_img = image.parse(inline_bytes, image.EmbeddedDwarf, true, Some(object.X86_64))?
+    let f_hot = image.frames(inline_img, 0xe8460)?
+    if list.len(f_hot) == 0 || !f_hot[0].inlined {
+        return Error("FAIL llvm-inline hot not inlined")
+    }
+    let Some(hot_fn) = f_hot[0].function else { return Error("FAIL llvm-inline hot no function") }
+    expect_eq("llvm-inline hot name", hot_fn.name, "local/profile_fixture@1/main/hot")?
+    expect_eq("llvm-inline hot instance", hot_fn.instance, "h07301edc14ac8801a90e79a09a70a42597e6ecfbd426bf05c48d66cbe0b1db54")?
+    expect_eq("llvm-inline hot kind", hot_fn.kind, "hirsel")?
+
+    let f_cold = image.frames(inline_img, 0xe8504)?
+    if list.len(f_cold) == 0 || !f_cold[0].inlined {
+        return Error("FAIL llvm-inline cold not inlined")
+    }
+    let Some(cold_fn) = f_cold[0].function else { return Error("FAIL llvm-inline cold no function") }
+    expect_eq("llvm-inline cold name", cold_fn.name, "local/profile_fixture@1/main/cold")?
+    expect_eq("llvm-inline cold instance", cold_fn.instance, "heee59e3450756e1cb1ae2599e6df172589f23f3ee0703d71894c20e849376ff6")?
+
+    // 2. host-guest.elf (stripped) + host-guest.debug (detached): host C + guest Hirsel + popped-FP epilogue.
+    let hg_elf = read_file_bytes(d, join_rel(dir, "host-guest.elf"))?
+    let hg_dbg = read_file_bytes(d, join_rel(dir, "host-guest.debug"))?
+    let hg_img = image.parse(hg_elf, image.DetachedDwarf(clone(hg_dbg)), true, Some(object.X86_64))?
+    let f_host = image.frames(hg_img, 0x401000)?
+    let Some(host_fn) = f_host[0].function else { return Error("FAIL host-guest host no fn") }
+    expect_eq("host-guest host name", host_fn.name, "fixture_host")?
+    let f_guest = image.frames(hg_img, 0x401010)?
+    let Some(guest_fn) = f_guest[0].function else { return Error("FAIL host-guest guest no fn") }
+    expect_eq("host-guest guest name", guest_fn.name, "fixture_guest")?
+
+    // Popped-FP epilogue at 0x40100a.
+    let mut stack8: Bytes = list.new()
+    let ret_addr: u64 = 0x40101a
+    for sh in 0u64 .. 8 {
+        let b: u8 = int.truncate((ret_addr >> (sh * 8)) & 0xff)
+        list.push(mut stack8, b)
+    }
+    let regs = cfi.Registers(pc: 0x40100a, sp: 0x8000, fp: Some(0x9000), link: Some(0x40100a), probe: None)
+    let st_sampled = image.unwind_step(hg_img, 0x40100a, regs, 0x8000, stack8, true)
+    expect_eq("popped-fp sampled", format_step(st_sampled), "Caller 0x000000000040101a 0x0000000000008008 0x0000000000009000")?
+    let st_unsampled = image.unwind_step(hg_img, 0x40100a, regs, 0x8000, stack8, false)
+    expect_eq("popped-fp unsampled", format_step(st_unsampled), "Truncated")?
+
+    // 3. iplt.elf: static IFUNC jump names resolver & unwinds to call.
+    let iplt_bytes = read_file_bytes(d, join_rel(dir, "iplt.elf"))?
+    let iplt_img = image.parse(iplt_bytes, image.SymtabOnly, true, Some(object.X86_64))?
+    let f_iplt = image.frames(iplt_img, 0x12e0)?
+    let Some(iplt_fn) = f_iplt[0].function else { return Error("FAIL iplt no fn") }
+    expect_eq("iplt name", iplt_fn.name, "pick@iplt")?
+    let mut stack_iplt: Bytes = list.new()
+    let caller_iplt: u64 = 0x12c5
+    for sh in 0u64 .. 8 {
+        let b: u8 = int.truncate((caller_iplt >> (sh * 8)) & 0xff)
+        list.push(mut stack_iplt, b)
+    }
+    let regs_iplt = cfi.Registers(pc: 0x12e0, sp: 0x8000, fp: Some(0x9000), link: Some(0x12e0), probe: None)
+    let st_iplt = image.unwind_step(iplt_img, 0x12e0, regs_iplt, 0x8000, stack_iplt, true)
+    expect_eq("iplt unwind", format_step(st_iplt), "Caller 0x00000000000012c5 0x0000000000008008 0x0000000000009000")?
+    let st_iplt_miss = image.unwind_step(iplt_img, 0x12e6, regs_iplt, 0x8000, stack_iplt, true)
+    expect_eq("iplt miss", format_step(st_iplt_miss), "MissingCfi")?
+
+    // 4. plt.elf: lazy-binding instructions do not use jump rule.
+    let plt_bytes = read_file_bytes(d, join_rel(dir, "plt.elf"))?
+    let plt_img = image.parse(plt_bytes, image.SymtabOnly, true, Some(object.X86_64))?
+    let plt_pcs: List[u64] = [0x13c0, 0x13c6, 0x13d6, 0x13db]
+    for i in 0u64 .. list.len(plt_pcs) {
+        let p = plt_pcs[i]
+        let rp = cfi.Registers(pc: p, sp: 0x8000, fp: Some(0), link: Some(p), probe: None)
+        let stp = image.unwind_step(plt_img, p, rp, 0x8000, stack_iplt, true)
+        expect_eq("plt lazy", format_step(stp), "MissingCfi")?
+    }
+
+    // 5. worker.elf: 4-level inline stack with runtime classification (idle_search -> worker_launch).
+    let worker_bytes = read_file_bytes(d, join_rel(dir, "worker.elf"))?
+    let worker_img = image.parse(worker_bytes, image.EmbeddedDwarf, true, Some(object.X86_64))?
+    let f_worker = image.frames(worker_img, 0x2012c0)?
+    let wlen = list.len(f_worker)
+    if wlen < 2 {
+        return Error("FAIL worker.elf expected >= 2 frames")
+    }
+    let Some(w_outer) = f_worker[wlen - 1].function else { return Error("FAIL worker outer no fn") }
+    expect_eq("worker outer name", w_outer.name, "worker_launch")?
+    expect_eq("worker outer kind", w_outer.kind, "runtime")?
+    let Some(w_idle) = f_worker[wlen - 2].function else { return Error("FAIL worker idle no fn") }
+    expect_eq("worker idle name", w_idle.name, "idle_search")?
+    expect_eq("worker idle kind", w_idle.kind, "runtime")?
+    if !f_worker[wlen - 2].inlined || f_worker[wlen - 1].inlined {
+        return Error("FAIL worker inline flags")
+    }
+
+    // 6. split-frames.elf: .eh_frame.hirsel PC-relative CFI unwinds guest -> host -> Root.
+    let sf_bytes = read_file_bytes(d, join_rel(dir, "split-frames.elf"))?
+    let sf_img = image.parse(sf_bytes, image.OffsetsOnly, true, Some(object.X86_64))?
+    let mut sf_stack: Bytes = list.with_capacity(32)
+    for _ in 0u64 .. 24 { list.push(mut sf_stack, 0u8) }
+    let sf_ret: u64 = 0x40007d
+    for sh in 0u64 .. 8 {
+        let b: u8 = int.truncate((sf_ret >> (sh * 8)) & 0xff)
+        list.push(mut sf_stack, b)
+    }
+    let sf_regs = cfi.Registers(pc: 0x400083, sp: 0x8000, fp: Some(0), link: Some(0), probe: None)
+    let st_sf1 = image.unwind_step(sf_img, 0x400083, sf_regs, 0x8000, sf_stack, true)
+    expect_eq("split-frames guest->host", format_step(st_sf1), "Caller 0x000000000040007d 0x0000000000008020 0x0000000000000000")?
+    let sf_host = cfi.Registers(pc: 0x40007d, sp: 0x8020, fp: Some(0), link: Some(0), probe: None)
+    let st_sf2 = image.unwind_step(sf_img, 0x40007c, sf_host, 0x8000, sf_stack, false)
+    expect_eq("split-frames host->root", format_step(st_sf2), "Root")?
+
+    // 7. Stripped binary (worker.stripped.elf) without debug -> OffsetsOnly fallback, no crash.
+    let stripped_bytes = read_file_bytes(d, join_rel(dir, "worker.stripped.elf"))?
+    let stripped_img = image.parse(stripped_bytes, image.local_symbols(stripped_bytes), true, Some(object.X86_64))?
+    let _ = image.frames(stripped_img, 0x1000)?
+
+    // 8. Runtime classification and v0 demangling parity.
+    if !demangle.is_runtime("_RNvMs_NtNtCs1mv9RgaWlfk_17hirsel_rt_reactor7reactor5uringNtB4_5Uring4wait") {
+        return Error("FAIL v0 runtime demangle classification")
+    }
+    if demangle.is_runtime("foreign::hirsel_rt_reactor::poll") {
+        return Error("FAIL foreign crate misclassified as runtime")
+    }
+
+    Ok("PASS all prof-image self-tests (llvm-inline, host-guest, popped-fp, iplt, plt, worker, split-frames, stripped, demangle)\n")
+}
+
+pub fn main(argv: Args, _input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Result[(), Exit] waits {
+    let words = collect_args(argv)
+    let res = if list.len(words) == 0 {
+        Error("usage: prof-image <symbolize|frames|unwind|self-test> ...")
+    } else if words[0] == "symbolize" {
+        run_symbolize(d, words)
+    } else if words[0] == "frames" {
+        run_frames(d, words)
+    } else if words[0] == "unwind" {
+        run_unwind(d, words)
+    } else if words[0] == "self-test" {
+        run_self_test(d, words)
+    } else {
+        Error("unknown prof-image subcommand")
+    }
+    match res {
+        Ok(text) => {
+            if !string.is_empty(text) {
+                stdout.write(out, text) ?=> |_| Exit(status: 74)
+            }
+            Ok(())
+        },
+        Error(msg) => {
+            let mut line = clone("hirsel: ")
+            string.push(mut line, msg)
+            string.push_char(mut line, '\n')
+            stderr.write(err, line) ?=> |_| Exit(status: 74)
+            Error(Exit(status: 2))
+        },
+    }
+}
