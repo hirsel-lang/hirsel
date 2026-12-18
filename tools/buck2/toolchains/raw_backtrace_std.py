@@ -49,11 +49,25 @@ def main():
 }
 
 ''' + next_item + after)
+        personality = library / "std/src/sys/personality/mod.rs"
+        personality_src = personality.read_text()
+        if "mod dwarf;\n" not in personality_src or "        mod gcc;\n" not in personality_src:
+            raise SystemExit("Rust's personality module changed. Recheck the panic=abort stub.")
+        personality.write_text(
+            personality_src.replace("mod dwarf;\n", "", 1).replace(
+                "        mod gcc;\n",
+                '        #[lang = "eh_personality"]\n'
+                "        fn rust_eh_personality() {\n"
+                "            core::intrinsics::abort()\n"
+                "        }\n",
+                1,
+            )
+        )
         subprocess.run([
             rustc, library / "std/src/lib.rs", "--crate-name", "std", "--edition=2024",
             "--crate-type=rlib", "--target", target, "--sysroot", sysroot,
             f"--remap-path-prefix={library}=/rustc/{commit}/library",
-            "-Zforce-unstable-if-unmarked", "-Copt-level=3", "-Ccodegen-units=1",
+            "-Zforce-unstable-if-unmarked", "-Copt-level=3", "-Cforce-frame-pointers=yes", "-Ccodegen-units=1",
             # The shipping runtime aborts, while the raw panic formatter and
             # profilers still need the DWARF call-frame information.
             "-Cpanic=abort", "-Cforce-unwind-tables=yes",

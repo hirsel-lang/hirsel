@@ -295,6 +295,7 @@ def main():
     parser.add_argument("--archive", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--keep-dwarf", action="store_true")
+    parser.add_argument("--strip-eh-frame", action="store_true")
     parser.add_argument("--role", required=True, choices=ROLES)
     parser.add_argument("--builtins")
     parser.add_argument("--component", type=Path)
@@ -309,10 +310,44 @@ def main():
     for output in filter(None, [args.output, args.builtins]):
         Path(output).parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="hirsel-runtime-bundle-") as scratch:
-        source = args.archive
+        rust_archive = args.archive
+        if args.strip_eh_frame:
+            members = subprocess.check_output(
+                [tool("llvm-ar"), "t", rust_archive], text=True, env=environment,
+            ).splitlines()
+            rust_members = [m for m in members if m.endswith(".rcgu.o")]
+            if rust_members:
+                work = Path(scratch) / "eh"
+                work.mkdir()
+                stripped = Path(scratch) / "rust-noeh.a"
+                bundle(tool("llvm-ar"), stripped, [rust_archive], [], environment)
+                subprocess.run(
+                    [tool("llvm-ar"), "x", str(stripped), *rust_members],
+                    check=True, cwd=work, env=environment,
+                )
+                for member in rust_members:
+                    subprocess.run(
+                        [tool("llvm-objcopy"),
+                         "--remove-section=.eh_frame",
+                         "--remove-section=.rela.eh_frame",
+                         "--remove-section=.gcc_except_table",
+                         "--remove-section=.rela.gcc_except_table",
+                         str(work / member)],
+                        check=True, env=environment,
+                    )
+                subprocess.run(
+                    [tool("llvm-ar"), "d", str(stripped), *rust_members],
+                    check=True, env=environment,
+                )
+                subprocess.run(
+                    [tool("llvm-ar"), "rcsD", str(stripped), *rust_members],
+                    check=True, cwd=work, env=environment,
+                )
+                rust_archive = stripped
+        source = rust_archive
         if args.native_archive or args.native_object:
             source = Path(scratch) / "runtime.a"
-            bundle(tool("llvm-ar"), source, [args.archive, *args.native_archive],
+            bundle(tool("llvm-ar"), source, [rust_archive, *args.native_archive],
                    args.native_object, environment)
         # Wasmtime's raw libcalls use #[used] to survive Rust LTO. Once Rust has
         # emitted native objects, the VM's builtin table supplies their live

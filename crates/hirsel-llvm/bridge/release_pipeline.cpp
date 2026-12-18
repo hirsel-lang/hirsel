@@ -77,6 +77,25 @@ extern "C" LLVMBool hirsel_llvm_resume_deferred_unroll(LLVMValueRef function);
 
 namespace {
 
+void compact_cold_bodies(Module &module) {
+    for (Function &f : module) {
+        if (f.isDeclaration() || !f.hasFnAttribute(Attribute::Cold) ||
+            f.hasFnAttribute(Attribute::OptimizeNone))
+            continue;
+        f.removeFnAttr(Attribute::InlineHint);
+        f.addFnAttr(Attribute::OptimizeForSize);
+        f.addFnAttr(Attribute::MinSize);
+    }
+}
+
+class CompactColdPass : public PassInfoMixin<CompactColdPass> {
+public:
+    PreservedAnalyses run(Module &m, ModuleAnalysisManager &) {
+        compact_cold_bodies(m);
+        return PreservedAnalyses::all();
+    }
+};
+
 // A small scalar helper can itself be inlined into a hot loop. Only
 // bound repeated expansion of checked loops into straight-line callers.
 // Count calls per caller so an ABI adapter is not another expansion.
@@ -1246,9 +1265,13 @@ extern "C" void hirsel_llvm_configure_codegen(LLVMModuleRef module, LLVMBool fra
             f.addFnAttr(Attribute::MinSize);
         }
         // A fixed CFA avoids one unwind rule per transient stack adjustment
-        // on the many checked return paths in a metered body.
+        // on the many checked return paths in a metered body. Non-leaf Linux
+        // frames also preserve the frame pointer for runtime panic backtraces.
         if (frame_pointers || (x86 && f.hasMinSize() && f.size() >= 16))
             f.addFnAttr("frame-pointer", "all");
+        else if (m.getTargetTriple().isOSLinux() &&
+                 (x86 || m.getTargetTriple().getArch() == Triple::aarch64))
+            f.addFnAttr("frame-pointer", "non-leaf");
         f.addFnAttr("hirsel-native-frame-limit", std::to_string(frame_limit));
         f.addFnAttr("probe-stack", "inline-asm");
         f.addFnAttr("stack-probe-size", probe);
@@ -1555,6 +1578,7 @@ extern "C" LLVMErrorRef hirsel_llvm_optimize_release_partition(
     LLVMBool prepay_steps, CounterRangeReport report, hirsel_llvm::SourceRemark source,
     void *receiver) {
     using namespace hirsel_llvm;
+    compact_cold_bodies(*unwrap(raw_module));
     metered_inlining(*unwrap(raw_module), size);
     limit_recursive_entry_inlining(*unwrap(raw_module));
     ReleasePipeline release(raw_module, raw_machine);
@@ -1618,6 +1642,7 @@ extern "C" LLVMErrorRef hirsel_llvm_optimize_release(
     LLVMModuleRef raw_module, LLVMTargetMachineRef raw_machine, LLVMBool size, LLVMBool prune,
     LLVMBool prepay_steps, CounterRangeReport report, hirsel_llvm::SourceRemark source, void *receiver, const uint8_t *lent,
     size_t lent_len) {
+    compact_cold_bodies(*unwrap(raw_module));
     metered_inlining(*unwrap(raw_module), size);
     limit_recursive_entry_inlining(*unwrap(raw_module));
     ReleasePipeline release(raw_module, raw_machine);
@@ -1632,8 +1657,11 @@ extern "C" LLVMErrorRef hirsel_llvm_optimize_release(
     if (prune) pipeline.addPass(GlobalDCEPass());
     pipeline.addPass(createModuleToFunctionPassAdaptor(SROAPass(SROAOptions::ModifyCFG)));
     if (prepay_steps) pipeline.addPass(PrepayStepTreesPass());
+    if (auto error = builder.parsePassPipeline(pipeline, "hotcoldsplit"))
+        return wrap(std::move(error));
+    pipeline.addPass(CompactColdPass());
     if (auto error = builder.parsePassPipeline(pipeline,
-        "hotcoldsplit,inferattrs,function<eager-inv>(simplifycfg,sroa<modify-cfg>,early-cse),"
+        "inferattrs,function<eager-inv>(simplifycfg,sroa<modify-cfg>,early-cse),"
         "ipsccp,globalopt,"
         "function<eager-inv>(mem2reg,instcombine<no-verify-fixpoint>,simplifycfg<switch-range-to-icmp>)"))
         return wrap(std::move(error));
@@ -1662,7 +1690,11 @@ extern "C" LLVMErrorRef hirsel_llvm_optimize_release(
     pipeline.addPass(std::move(inliner));
 
     if (auto error = builder.parsePassPipeline(pipeline,
-        "deadargelim,globalopt,globaldce,rpo-function-attrs,recompute-globalsaa,"
+        "deadargelim,globalopt,globaldce,rpo-function-attrs"))
+        return wrap(std::move(error));
+    pipeline.addPass(CompactColdPass());
+    if (auto error = builder.parsePassPipeline(pipeline,
+        "recompute-globalsaa,"
         "function<eager-inv>(" + releaseLateFunctionPasses(size,true) + "),"
         "globaldce,constmerge,mergefunc,rel-lookup-table-converter"))
         return wrap(std::move(error));
@@ -1854,6 +1886,7 @@ extern "C" LLVMErrorRef hirsel_llvm_growth_arms_back(LLVMModuleRef module,
 extern "C" LLVMErrorRef hirsel_llvm_specialize_release(LLVMModuleRef module,
                                                       LLVMTargetMachineRef machine,
                                                       LLVMBool has_lent) {
+    compact_cold_bodies(*unwrap(module));
     ReleasePipeline release(module, machine);
     ModulePassManager pipeline;
     if (has_lent) release.skip_lent();

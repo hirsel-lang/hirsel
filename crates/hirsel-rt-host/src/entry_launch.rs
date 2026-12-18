@@ -756,15 +756,21 @@ impl LaunchOptions<'_> {
     }
 }
 
+#[inline(never)]
 #[cfg_attr(hirsel_runtime_size, optimize(size))]
-pub fn prepare_hex<const N: usize>(text: &[u8]) -> io::Result<[u8; N]> {
-    if text.len() != 2 * N {
+fn prepare_hex_into(text: &[u8], out: &mut [u8]) -> io::Result<()> {
+    if text.len() != 2 * out.len() {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
-    let mut out = [0u8; N];
     for (slot, byte) in out.iter_mut().zip(hex_pairs(text)?) {
         *slot = byte?;
     }
+    Ok(())
+}
+
+pub fn prepare_hex<const N: usize>(text: &[u8]) -> io::Result<[u8; N]> {
+    let mut out = [0u8; N];
+    prepare_hex_into(text, &mut out)?;
     Ok(out)
 }
 

@@ -1,6 +1,48 @@
-use crate::backtrace_rs::{self, PrintFmt};
+#[cfg(any(hirsel_prof, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+use crate::backtrace_rs;
+use crate::backtrace_rs::PrintFmt;
 use crate::sync::atomic::{AtomicU8, AtomicUsize, Ordering::*};
 use crate::{fmt, ptr::with_exposed_provenance, slice};
+
+#[cfg(any(hirsel_prof, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+unsafe fn trace_frames(mut on_frame: impl FnMut(*mut crate::ffi::c_void) -> bool) {
+    // SAFETY: the caller holds std's backtrace lock.
+    unsafe {
+        backtrace_rs::trace_unsynchronized(|frame| on_frame(frame.ip()));
+    }
+}
+
+#[cfg(all(not(hirsel_prof), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[optimize(size)]
+#[inline(never)]
+unsafe fn trace_frames(mut on_frame: impl FnMut(*mut crate::ffi::c_void) -> bool) {
+    const MAX_FRAMES: usize = 256;
+    const MAX_STEP: usize = 16 * 1024 * 1024;
+    let mut fp: usize;
+    // SAFETY: reading the current frame pointer register has no side effects.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        crate::arch::asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack, preserves_flags));
+        #[cfg(target_arch = "aarch64")]
+        crate::arch::asm!("mov {}, x29", out(reg) fp, options(nomem, nostack, preserves_flags));
+    }
+    for _ in 0..MAX_FRAMES {
+        if fp == 0 || fp & (size_of::<usize>() - 1) != 0 {
+            break;
+        }
+        // SAFETY: the ordinary Linux runtime compiles with -Cforce-frame-pointers=yes,
+        // so each aligned frame record holds (saved_fp, return_pc).
+        let record = with_exposed_provenance::<usize>(fp);
+        let (next, pc) = unsafe { (record.read(), record.add(1).read()) };
+        if pc == 0 || !on_frame(crate::ptr::with_exposed_provenance_mut(pc)) {
+            break;
+        }
+        if next <= fp || next - fp > MAX_STEP {
+            break;
+        }
+        fp = next;
+    }
+}
 
 #[optimize(size)]
 pub(super) unsafe fn write(out: &mut fmt::Formatter<'_>, format: PrintFmt) -> fmt::Result {
@@ -11,11 +53,10 @@ pub(super) unsafe fn write(out: &mut fmt::Formatter<'_>, format: PrintFmt) -> fm
     let mut result = Ok(());
     // SAFETY: the caller holds std's backtrace lock.
     unsafe {
-        backtrace_rs::trace_unsynchronized(|frame| {
+        trace_frames(|pc| {
             if short && index > super::MAX_NB_FRAMES {
                 return false;
             }
-            let pc = frame.ip();
             result = writeln!(out, "{index:4}: {pc:18?}");
             index += 1;
             result.is_ok()

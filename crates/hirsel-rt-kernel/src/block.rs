@@ -128,6 +128,7 @@ pub unsafe fn dead(payload: NonNull<u8>) -> *mut Dead {
     unsafe { (*frame(payload)).dead.as_mut_ptr() }
 }
 #[inline]
+#[cfg_attr(hirsel_runtime_size, optimize(speed))]
 #[expect(clippy::unwrap_used, reason = "admission refuses an unpriced charge")]
 pub fn allocate(
     context: &Context,
@@ -159,6 +160,7 @@ pub fn admit_storage(payer: Payer, charge: Option<u64>) -> Result<(), Capacity> 
 
 /// Physical storage for `charge`, already admitted against `payer`.
 #[inline]
+#[cfg_attr(hirsel_runtime_size, optimize(speed))]
 pub fn allocate_admitted(
     context: &Context,
     payer: Payer,

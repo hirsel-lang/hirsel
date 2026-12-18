@@ -327,6 +327,7 @@ pub unsafe extern "C" fn hirsel_core_context_free(context: *mut Context) {
 /// Overflow denotes an exact logical charge greater than u64::MAX. The caller
 /// owns a successful pointer and must free it once after cleaning its payload.
 #[unsafe(no_mangle)]
+#[cfg_attr(hirsel_runtime_size, optimize(speed))]
 pub unsafe extern "C" fn hirsel_core_alloc(
     context: *const Context,
     _reserved: *mut u8,
@@ -364,6 +365,7 @@ pub unsafe extern "C" fn hirsel_core_alloc(
 /// `pointer` is uniquely owned with cleaned payload; charge is its remaining charge.
 /// Bytes, alignment and native kind match its original physical allocation.
 #[unsafe(no_mangle)]
+#[cfg_attr(hirsel_runtime_size, optimize(speed))]
 pub unsafe extern "C" fn hirsel_core_free(pointer: NonNull<u8>, charge: u64) {
     // SAFETY: caller transfers the cleaned native block and exact retained charge.
     unsafe {
@@ -539,6 +541,7 @@ pub unsafe extern "C" fn hirsel_core_task_bind(context: *const Context) {
 
 /// Allocate physical backing after a positive charge was admitted inline.
 #[unsafe(no_mangle)]
+#[cfg_attr(hirsel_runtime_size, optimize(speed))]
 /// # Safety
 /// Live task context and payer with the block's outstanding charge. Size,
 /// alignment and kind are the trusted native operands.
@@ -674,6 +677,7 @@ pub unsafe extern "C" fn hirsel_core_raise_assert_message(
 /// The block is exclusively owned, all fields have moved or been cleaned, and a
 /// resource has not begun finalization. Charge is its remaining logical charge.
 #[unsafe(no_mangle)]
+#[cfg_attr(hirsel_runtime_size, optimize(speed))]
 pub unsafe extern "C" fn hirsel_core_free_value(
     context: *const Context,
     pointer: NonNull<u8>,
@@ -810,6 +814,7 @@ pub unsafe extern "C" fn hirsel_core_release(
 /// The block is exclusively owned, its fields are cleaned, and `charge` is its
 /// exact box charge.
 #[unsafe(no_mangle)]
+#[cfg_attr(hirsel_runtime_size, optimize(speed))]
 pub unsafe extern "C" fn hirsel_core_free_box(
     context: *const Context,
     node: NonNull<u8>,

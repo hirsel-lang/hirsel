@@ -282,9 +282,12 @@ The copied runtime archives accounted for about 8.16 GiB and toolchain bundles
 ## Distribution compiler
 
 Native runtime archives use a separate `profile_runtime` on both target
-architectures: fat LTO, `opt-level=3` for the runtime and its live-operation
-dependencies, and `opt-level=s` for run-config, run-schema and the Serde codecs.
-The allowlist and flags live in `profile.bzl`; generated programs keep the
+architectures: fat LTO, frame pointers, `opt-level=s` for runtime dependencies,
+`opt-level=z` for `hirsel_core_rt`, `hirsel_rt_host` and `hirsel_rt_kernel`,
+and `#[optimize(speed)]` on hot allocation/free entry points. Ordinary Linux
+program archives omit Rust `.eh_frame` tables and walk frame pointers on panic
+and profiler fallback; `-prof` and Apple archives retain full DWARF/compact
+unwind tables. The flags live in `profile.bzl`; generated programs keep the
 native compiler's speed optimization. Compiler dev/release/dist profiles and
 host build scripts are independent of this archive profile.
 

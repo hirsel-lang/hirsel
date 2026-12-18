@@ -33,7 +33,7 @@ def _companion(ctx, target):
     key = runtime_target_key(target)
     return ctx.attrs._decode[DefaultInfo].sub_targets[key][DefaultInfo].default_outputs[0]
 
-def bundle_runtime(ctx, library, path, role, keep_dwarf = False, fixture = None, companion = None):
+def bundle_runtime(ctx, library, path, role, keep_dwarf = False, strip_eh_frame = False, fixture = None, companion = None):
     """`role` is `runtime_parts.py`'s: "program" for an archive the program link
     kit links into Hirsel images, "host" for a standalone host tool's main."""
     archive = ctx.actions.declare_output(path)
@@ -46,6 +46,8 @@ def bundle_runtime(ctx, library, path, role, keep_dwarf = False, fixture = None,
         command.add("--component", companion, "--table", ctx.attrs._table, "--adapter", ctx.attrs._adapter)
     if keep_dwarf:
         command.add("--keep-dwarf")
+    if strip_eh_frame:
+        command.add("--strip-eh-frame")
     # Buck separates native link dependencies from rustc's bundled staticlib.
     # Include their PIC objects so this archive links outside Buck, as Cargo's
     # staticlib does.
@@ -176,15 +178,16 @@ def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = Tr
         if provider != None:
             native.configured_alias(name = configured + "-provider", actual = provider, platform = platform)
             fixtures[triple] = ":" + configured + "-provider"
+    strip_eh_frame = role == "program" and not profiling
     _core_runtime_archives(name = name, archives = archives, archive_name = archive_name, role = role,
-                           linux_dwarf = linux_dwarf, fixtures = fixtures, visibility = ["PUBLIC"])
+                           linux_dwarf = linux_dwarf, strip_eh_frame = strip_eh_frame, fixtures = fixtures, visibility = ["PUBLIC"])
     if host_bundle:
         # Selecting a subtarget of the full archive set still configures every runtime.
         _core_runtime_archives(name = name + "-host", archives = {BUCK_HOST: archives[BUCK_HOST]},
-                               archive_name = archive_name, role = role, linux_dwarf = linux_dwarf)
+                               archive_name = archive_name, role = role, linux_dwarf = linux_dwarf, strip_eh_frame = strip_eh_frame)
         _core_runtime_archives(name = name + "-linux", archives = {
             triple: archive for triple, archive in archives.items() if triple.endswith("-unknown-linux-gnu")
-        }, archive_name = archive_name, role = role, linux_dwarf = linux_dwarf)
+        }, archive_name = archive_name, role = role, linux_dwarf = linux_dwarf, strip_eh_frame = strip_eh_frame)
 
     darwin = [triple for triple in platforms if triple.endswith("-apple-darwin")]
     if darwin:
@@ -253,8 +256,10 @@ def _core_runtime_archives_impl(ctx):
         if ctx.attrs.role == "program":
             companion = _companion(ctx, triple)
             entries[triple + "/" + _COMPONENT] = companion
+        is_linux = triple.endswith("-unknown-linux-gnu")
         archive = bundle_runtime(ctx, dep, triple + "/" + ctx.attrs.archive_name, ctx.attrs.role,
-                                 ctx.attrs.linux_dwarf and triple.endswith("-unknown-linux-gnu"),
+                                 ctx.attrs.linux_dwarf and is_linux,
+                                 strip_eh_frame = ctx.attrs.strip_eh_frame and is_linux,
                                  fixture = ctx.attrs.fixtures.get(triple), companion = companion)
         entries[triple + "/" + ctx.attrs.archive_name] = archive
         views[runtime_target_key(triple)] = [DefaultInfo(default_output = archive)]
@@ -268,6 +273,7 @@ _core_runtime_archives = rule(
         "archive_name": attrs.string(),
         "role": attrs.enum(["program", "host"]),
         "linux_dwarf": attrs.bool(default = False),
+        "strip_eh_frame": attrs.bool(default = False),
         "_parts": attrs.source(default = "//tools/buck2:runtime_parts.py"),
         "_llvm": attrs.dep(default = "toolchains//:clang"),
     },

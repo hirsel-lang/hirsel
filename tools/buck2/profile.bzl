@@ -33,30 +33,28 @@ if DIST_LTO not in ["fat", "thin"]:
     fail("hirsel.dist_lto must be fat or thin")
 DIST_FLAGS = RELEASE_FLAGS + ["-Cembed-bitcode=yes", "-Clto=" + DIST_LTO, "-Ccodegen-units=1"] + PGO_FLAGS[DIST_PGO]
 
-# Keep hot runtime operations at O3; only launch/configuration codecs use Os.
-RUNTIME_FLAGS = RELEASE_FLAGS + ["-Cembed-bitcode=yes", "-Clto=fat", "-Ccodegen-units=1"]
-
-COLD_RUNTIME_CRATES = [
-    "hirsel_core_ids",
-    "hirsel_core_layout",
-    "serde",
-    "serde_core",
-    "serde_json",
-    "serde_path_to_error",
-]
+# Default runtime dependencies to Os and the three core runtime crates to Oz,
+# with frame pointers for compact x86-64 unwind tables. Hot runtime paths opt
+# back into O3 with #[optimize(speed)].
+RUNTIME_FLAGS = RELEASE_FLAGS + ["-Copt-level=s", "-Cforce-frame-pointers=yes", "-Cembed-bitcode=yes", "-Clto=fat", "-Ccodegen-units=1"]
+# Ordinary Linux runtime archives unwind panics and samples through frame
+# pointers instead of carrying DWARF .eh_frame tables; -prof archives keep them.
+RUNTIME_LINUX_ORDINARY_FLAGS = RUNTIME_FLAGS + ["-Cforce-unwind-tables=no"]
 
 def runtime_profile_flags(crate):
     if crate in ("hirsel_core_rt", "hirsel_rt_host", "hirsel_rt_kernel"):
-        runtime_flags = ["--cfg=hirsel_runtime_size", "-Zcrate-attr=feature(optimize_attribute)"]
+        runtime_flags = ["-Copt-level=z", "--cfg=hirsel_runtime_size", "-Zcrate-attr=feature(optimize_attribute)"]
         return ["--check-cfg=cfg(hirsel_runtime_size)"] + select({
             "root//tools/buck2:profile_runtime_linux": runtime_flags + (["-Cdebuginfo=line-tables-only"] if crate == "hirsel_rt_kernel" else []),
             "root//tools/buck2:profile_runtime": runtime_flags,
             "DEFAULT": [],
         })
-    return select({
-        "root//tools/buck2:profile_runtime": ["-Copt-level=s"] if crate in COLD_RUNTIME_CRATES else [],
-        "DEFAULT": [],
-    })
+    if crate == "hirsel_native_host":
+        return select({
+            "root//tools/buck2:profile_runtime": ["-Zmerge-functions=trampolines"],
+            "DEFAULT": [],
+        })
+    return []
 
 # Native runtime platforms add LTO and cold-crate size overrides to Cargo's
 # panic-abort release settings. Ordinary compiler profiles stay independent.
@@ -78,6 +76,8 @@ CHECKED_FLAGS = RELEASE_FLAGS + ["-Copt-level=1", "-Cdebug-assertions=yes", "-Co
 def workspace_profile_flags(host_code = False):
     return select({
         "root//tools/buck2:profile_release": RELEASE_FLAGS,
+        "root//tools/buck2:profile_runtime_linux_prof": RUNTIME_FLAGS,
+        "root//tools/buck2:profile_runtime_linux": RUNTIME_LINUX_ORDINARY_FLAGS,
         "root//tools/buck2:profile_runtime": RUNTIME_FLAGS,
         "root//tools/buck2:profile_dist": DIST_FLAGS,
         "root//tools/buck2:profile_profiling": RELEASE_FLAGS + ["-Cdebuginfo=line-tables-only", "-Cforce-frame-pointers=yes"],
@@ -89,6 +89,8 @@ def workspace_profile_flags(host_code = False):
 def third_party_profile_flags(host_code = False):
     return select({
         "root//tools/buck2:profile_release": RELEASE_FLAGS,
+        "root//tools/buck2:profile_runtime_linux_prof": RUNTIME_FLAGS,
+        "root//tools/buck2:profile_runtime_linux": RUNTIME_LINUX_ORDINARY_FLAGS,
         "root//tools/buck2:profile_runtime": RUNTIME_FLAGS,
         "root//tools/buck2:profile_dist": DIST_FLAGS,
         "root//tools/buck2:profile_profiling": RELEASE_FLAGS + ["-Cdebuginfo=line-tables-only", "-Cforce-frame-pointers=yes"],
