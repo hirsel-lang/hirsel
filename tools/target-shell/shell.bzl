@@ -80,10 +80,19 @@ _TASK_FUNCTIONS = {
     "work_steps": "u8(ctx,u64,u64,u64,u64)",
 }
 
-def _task_startup(ctx, triple, source):
-    functions = sorted(_TASK_FUNCTIONS)
+_ARC_FUNCTIONS = {
+    "arc_decrement_for_replay": "bool(ptr)",
+    "counted_init": "void(ptr,bool)",
+    "share": "void(ptr,bool)",
+}
+
+def _import_startup(ctx, triple, source):
+    arc = ctx.attrs.variant == "arc"
+    signatures = _ARC_FUNCTIONS if arc else _TASK_FUNCTIONS
+    layout = ["hirsel-direct-arc-v1 linux-lp64 unobserved"] if arc else _TASK_LAYOUT
+    functions = sorted(signatures)
     names = ["hirsel_core_" + name for name in functions]
-    abi = _TASK_LAYOUT + [name + " " + _TASK_FUNCTIONS[name] for name in functions]
+    abi = layout + [name + " " + signatures[name] for name in functions]
     # Generate both tables from the same ordering. The signature section
     # stays outside the load image but inside the kit's image digest.
     lines = [
@@ -120,7 +129,7 @@ def _target_shells_impl(ctx):
     views = {}
     for triple, source in ctx.attrs.startup.items():
         if ctx.attrs.variant != "base":
-            source = _task_startup(ctx, triple, source)
+            source = _import_startup(ctx, triple, source)
         startup = ctx.actions.declare_output(triple + "/startup.o")
         ctx.actions.run(
             cmd_args(cmd_args(llvm, "/bin/clang", delimiter = ""), "--target=" + triple,
@@ -146,7 +155,7 @@ def _target_shells_impl(ctx):
 hirsel_target_shells = rule(
     impl = _target_shells_impl,
     attrs = {
-        "variant": attrs.enum(["base", "live", "exec"]),
+        "variant": attrs.enum(["base", "live", "exec", "arc"]),
         "startup": attrs.dict(attrs.string(), attrs.source()),
         "runtimes": attrs.dict(attrs.string(), attrs.dep()),
         "layout": attrs.source(),
