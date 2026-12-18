@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the session server on units and the Rust tools in a private measurement directory.
-# Usage: taskset -c 8-11 build_scale.sh --rust-control ROOT SCRATCH DRIVER RUNTIME [SIDE [hardware|software|hirsel]]
+# Build the session server on units and its helpers in a private measurement directory.
+# Usage: taskset -c 8-11 build_scale.sh --rust-control ROOT SCRATCH DRIVER RUNTIME [SIDE [hardware|software|toolsrv|hirsel]]
 # session_u lands in SCRATCH/bin (scale.py's untied sides) and in SCRATCH/SIDE
 # (default `lang`).
 set -euo pipefail
@@ -13,7 +13,7 @@ control=$(realpath "$2")
 shift 2
 stage=${5:-all}
 if [[ $stage == all ]]; then
-    for step in hardware software hirsel; do
+    for step in hardware software toolsrv hirsel; do
         "$0" --rust-control "$control" "$1" "$2" "$3" "${4:-lang}" "$step"
     done
     exit
@@ -25,8 +25,10 @@ if [[ ${UNITS_BUILD_UNDER_CAP:-0} != 1 ]]; then
 fi
 
 scratch=$(realpath -m "$1")
-driver=$(realpath "$2")
-runtime=$(realpath "$3")
+if [[ $stage == hirsel ]]; then
+    driver=$(realpath "$2")
+    runtime=$(realpath "$3")
+fi
 side=${4:-lang}
 cd "$(dirname "$0")/../.."
 case "$(taskset -pc $$ | awk '{print $NF}')" in
@@ -40,13 +42,16 @@ fi
 mkdir -p "$scratch"/{bin,build,store,software,"$side"}
 case "$stage" in
     hardware)
-        cp "$cargo_target/release/"{loadgen,toolsrv,twin} "$scratch/bin/"
+        cp "$cargo_target/release/"{loadgen,twin} "$scratch/bin/"
         for variant in drain detail churn; do
             ln -sf loadgen "$scratch/bin/loadgen_$variant"
         done
         ;;
     software)
         cp "$cargo_target/release/twin" "$scratch/software/"
+        ;;
+    toolsrv)
+        python3 bench/units/build.py --toolsrv "$scratch/bin/toolsrv" "$control"
         ;;
     hirsel)
         # The partitions' log directory is the program's directory grant.

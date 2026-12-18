@@ -1,0 +1,162 @@
+fn data() -> Bytes {
+    let mut buffer: Bytes = list.with_capacity(131072)
+    let mut x = 0x2545F4914F6CDD1Du64
+    for _ in 0u64 .. 131072 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        list.push(mut buffer, int.truncate(x >> 24))
+    }
+    buffer
+}
+
+type Message: cross = Accept(Socket) | Finished(u64)
+
+type Connection: send {
+    socket: Socket,
+    clock: Clock,
+    delay: u64,
+    precise: bool,
+    data: Shared[Bytes],
+    id: u64,
+    done: Client[Message],
+}
+
+fn serve(take c: Connection) waits {
+    let Connection(
+        socket: take socket,
+        clock: clock,
+        delay: delay,
+        precise: precise,
+        data: buffer,
+        id: id,
+        done: done,
+    ) = take c
+    let (take reader, take writer) = net.split(take socket)
+    let mut r = take reader
+    let mut w = take writer
+    let mut request: Bytes = list.with_capacity(16)
+    let mut header: Bytes = list.with_capacity(8)
+    loop {
+        list.clear(mut request)
+        let Ok(true) = std.net.read_exact(mut r, mut request, 16, Never) else {
+            break
+        }
+        let size: u64 = list.word_le(request, 0)
+        if size != 1024 && size != 8192 && size != 65536 {
+            break
+        }
+        let seed: u64 = list.word_le(request, 8)
+        let start = host.mono_ns(clock)
+        let until = start + delay
+        if precise {
+            if delay > 0 {
+                host.sleep_until(clock, until)
+            }
+        } else {
+            host.sleep_until(clock, ((until + 999999) / 1000000) * 1000000)
+        }
+        let at = (seed & 4095) * 16
+        list.clear(mut header)
+        list.put_word_le(mut header, host.mono_ns(clock) - start)
+        let body = list.slice(buffer, at, at + size)
+        let Ok(()) = std.net.send_all(mut w, header, body, Never) else {
+            break
+        }
+    }
+    result.unwrap(conn.send(done, Finished(id)))
+}
+
+type Worker: cross {
+    tasks: Tasks,
+    clock: Clock,
+    delay: u64,
+    precise: bool,
+    data: Shared[Bytes],
+    ready: Client[Client[Message]],
+}
+
+fn worker(take job: Worker) waits {
+    let (tx, inbox): (Client[Message], Inbox[Message]) = result.unwrap(conn.new(256, bytes 0))
+    result.unwrap(conn.send(job.ready, conn.client(tx)))
+    let mut active: Map[u64, Task[()]] = map.new()
+    let mut id = 0u64
+    loop {
+        match result.unwrap(conn.receive(inbox)) {
+            Finished(done) => {
+                let h = option.unwrap(map.remove(mut active, done))
+                result.unwrap(task.join(take h))
+            },
+            Accept(take socket) => {
+                let c = Connection(
+                    socket: take socket,
+                    clock: job.clock,
+                    delay: job.delay,
+                    precise: job.precise,
+                    data: shared.share(job.data),
+                    id: id,
+                    done: conn.client(tx),
+                )
+                map.insert(mut active, id, task.spawn(job.tasks, bytes 4096, take c, serve))
+                id += 1
+            },
+        }
+    }
+}
+
+pub fn main(
+    tasks: Tasks,
+    nw: Net,
+    clock: Clock,
+    err: Stderr,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    let Some(p) = args.get(argv, 0) else {
+        fail("missing port")
+    }
+    let Some(d) = args.get(argv, 1) else {
+        fail("missing delay")
+    }
+    let Some(t) = args.get(argv, 2) else {
+        fail("missing workers")
+    }
+    let port: u16 = result.unwrap(int.parse(p))
+    let delay: u64 = result.unwrap(int.parse(d))
+    let count: u64 = result.unwrap(int.parse(t))
+    assert(count > 0)
+    let precise = args.get(argv, 3) == Some("1")
+    let buffer = shared.new(data())
+    let (
+        ready,
+        workers,
+    ): (Client[Client[Message]], Inbox[Client[Message]]) = result.unwrap(conn.new(1, bytes 0))
+    let mut handles: List[Task[()]] = list.new()
+    let mut clients: List[Client[Message]] = list.new()
+    for _ in 0 .. count {
+        let w = Worker(
+            tasks,
+            clock,
+            delay: delay * 1000,
+            precise,
+            data: shared.share(buffer),
+            ready: conn.client(ready),
+        )
+        list.push(
+            mut handles,
+            result.unwrap(task.spawn_unit(tasks, bytes 960 * 1024 * 1024 / count, take w, worker)),
+        )
+        list.push(mut clients, result.unwrap(conn.receive(workers)))
+    }
+    let (take l, _) = result.unwrap(host.listen(nw, std.net.localhost(port), 4096))
+    let mut listener = take l
+    result.unwrap(stderr.write(err, "toolsrv ready port=\(port)\n"))
+    let mut next = 0u64
+    loop {
+        let (take socket, _) = result.unwrap(host.accept(mut listener, Never))
+        let Some(client) = list.get(clients, next) else {
+            fail("missing worker")
+        }
+        result.unwrap(conn.send(client, Accept(take socket)))
+        next = (next + 1) % count
+    }
+}

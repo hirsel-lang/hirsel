@@ -1,14 +1,37 @@
 #!/usr/bin/env python3
-"""Build one mc-units-proto hirsel program (throwaway prototype)."""
-import json, os, subprocess, sys
+"""Build a Units program or the shared tool server."""
+import hashlib, json, os, subprocess, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-sys.path.insert(0, str(ROOT / "bench/multicore"))
-import build as mc  # noqa: E402
+
+
+def tool_inputs():
+    if not os.environ.get("UNITS_HIRSEL") or not os.environ.get("UNITS_HIRSEL_SHA256"):
+        raise ValueError("A1 requires UNITS_HIRSEL and UNITS_HIRSEL_SHA256")
+    compiler = Path(os.environ["UNITS_HIRSEL"]).resolve(strict=True)
+    with compiler.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != os.environ["UNITS_HIRSEL_SHA256"]:
+        raise ValueError("tool server producer SHA-256 mismatch")
+    files = [HERE / "toolsrv" / name for name in ("hirsel.hcfg", "hirsel.lock", "main.hirsel")]
+    files.append(compiler.parent / "hirsel-core-toolchain.json")
+    return compiler, {"compiler": digest, **{p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}}
+
 
 def main():
+    if sys.argv[1] == "--toolsrv":
+        from rust.control import verified
+        verified(Path(sys.argv[3]))
+        compiler, _ = tool_inputs()
+        subprocess.run([compiler, "build", HERE / "toolsrv", "--release", "--frozen", "--grant", "Tasks",
+                        "--grant", "Clock", "--grant", "Net=Listen 127.0.0.1/32 0-65535", "--grant", "Stderr",
+                        "--set", "build.root_limit=1073741824", "--json", "--no-debug-bundle", "-o", sys.argv[2]],
+                       check=True)
+        return
+    sys.path.insert(0, str(ROOT / "bench/multicore"))
+    import build as mc
     src, out, compiler, runtime = map(Path, sys.argv[1:5])
     grants = sys.argv[5:]
     out.mkdir(parents=True, exist_ok=True)
@@ -48,4 +71,5 @@ def main():
     print(r.stdout[-6000:]); print(r.stderr[-6000:])
     sys.exit(r.returncode)
 
-main()
+if __name__ == "__main__":
+    main()

@@ -3,7 +3,13 @@
 Run from a clean checkout on the benchmark host. Supply an offline clone of
 `https://github.com/hirsel-lang/hirsel.git` in `$upstream`. For A1 the runner
 checks every input below before building or accepting a cached executable.
-It stages the original crate with the local load generator and tool server.
+It stages the original crate with the local load generator. The original tool
+server is a frozen control only. Both arms use the same Hirsel tool server.
+Set `UNITS_HIRSEL` to the installed producer and `UNITS_HIRSEL_SHA256` to its
+independently pinned SHA-256, including for weekly runs. The tool builds
+offline with the native cache. Its worker count follows the helper CPU mask.
+Each connection waits until its deadline in precise mode. The wheel control
+rounds deadlines up to the next millisecond from the process clock origin.
 The cache and fair report record the source revision and hashes. Regimes use
 the [multicore peer](../multicore/README.md) and Checkbox uses the
 [frozen wire peer](../wire/README.md). Extract the selected families into one root.
@@ -13,7 +19,7 @@ set -e
 control=$(mktemp -d)
 rev=1163d25ed7fd1151459fc48aa21dac0392a6eb7f
 git -C "$upstream" archive "$rev" bench/units/rust/Cargo.toml bench/units/rust/Cargo.lock \
-  bench/units/rust/rust-toolchain.toml bench/units/rust/src/lib.rs bench/units/rust/src/bin/twin.rs | tar -x -C "$control"
+  bench/units/rust/rust-toolchain.toml bench/units/rust/src/lib.rs bench/units/rust/src/bin/twin.rs bench/units/rust/src/bin/toolsrv.rs | tar -x -C "$control"
 git -C "$upstream" archive "$rev" bench/wire bench/multicore/rust \
   core/langarena/rust-matched/matmul.rs core/langarena/rust-matched/support.rs | tar -x -C "$control"
 taskset -c 26-27 bench/units/fair.py --rust-control "$control" --cells a1,regimes --quick --out "$results/quick-1"
@@ -21,7 +27,7 @@ taskset -c 26-27 bench/units/fair.py --rust-control "$control" --cells a1,regime
 taskset -c 26-27 bench/units/fair.py --rust-control "$control" --cells a1,regimes --full --out "$results/full"
 ```
 
-The runner builds the current commit with Buck2 and the capped benchmark
+The runner builds the measured arms from the current commit with the capped benchmark
 recipes on CPUs 8–11 at four jobs. Builds take neither measurement lock.
 The runner verifies cached executable hashes before use.
 `--cache` defaults to `fair-bin-cache` beside the output directory. Use
@@ -115,6 +121,7 @@ diagnostics. Its latency percentiles describe this stream only.
 
 | Source | Git blob | SHA-256 |
 | --- | --- | --- |
+| `bench/units/rust/src/bin/toolsrv.rs` | `d909c5c36a9329f6643379648be52d628c76f098` | `73ba2993e3ff143401a6d52ca8bf5eb330404de126baae2605a15385ae8d4cd2` |
 | `bench/units/rust/src/bin/twin.rs` | `122df63da219a5a8421abe13fe675c4ab97c8a27` | `c39f9913bd7d89a04bde2d73f25320349e49cf892df55d765f0fcb0113ddef35` |
 | `bench/units/rust/src/lib.rs` | `f130291aea4d2600ad9f82723906b2ac2144e0db` | `8632eebc72a7dffdb5354a3836f4c6fb8c5d7364c471054b8531b4f1ef5acfa3` |
 | `bench/units/rust/Cargo.toml` | `aaeb0a7ee1e2b3d5731ec532cc98dbc017b5c981` | `faf31e580c879f6c5491e033d59c54951d1938038d78950b080a597eed000d8b` |
