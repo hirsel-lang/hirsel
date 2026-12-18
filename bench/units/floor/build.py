@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 
+from floor_control import PINS, REVISION, control
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / 'bench/multicore'))
@@ -76,10 +78,17 @@ def instrument(directory):
     return graph
 
 
-def diagnostics():
+def diagnostics(sources):
     # Resolve the feature labels from the same manifest as the reactor.
     with tempfile.TemporaryDirectory(dir=HERE) as tmp:
         graph = instrument(Path(tmp))
+        peer = Path(tmp) / 'peer'
+        peer.mkdir()
+        for name, data in sources.items():
+            (peer / name).write_bytes(data)
+        for name in ('generator.rs', 'trace.rs'):
+            shutil.copyfile(HERE / name, peer / name)
+        crate = peer.relative_to(ROOT).as_posix()
         deps = [re.search(f'"(//third-party:{name}-[0-9.]+-features-[a-f0-9]+)"', graph)[1]
                 for name in ('libc', 'io-uring')]
         alt = ROOT / (Path(tmp).name + '.BUCK')
@@ -88,8 +97,8 @@ def diagnostics():
             out.write(f'''
 hirsel_binary(
     name = "floor", bin_name = "floor", crate = "floor",
-    crate_root = "bench/units/floor/main.rs", srcs = glob(["bench/units/floor/*.rs"]),
-    features = [], deps = {deps!r}, manifest_dir = "bench/units/floor",
+    crate_root = "{crate}/main.rs", srcs = glob(["{crate}/*.rs"]),
+    features = [], deps = {deps!r}, manifest_dir = "{crate}",
     package_name = "floor", version = "0.1.0", edition = "2024",
 )
 ''')
@@ -119,20 +128,26 @@ def manifest(out):
     files = ('live/echo', 'tape/echo', 'trace-live/echo', 'trace-tape/echo', 'floor')
     hashes = {p: hashlib.sha256((out / p).read_bytes()).hexdigest() for p in files}
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    (out / 'build.json').write_text(json.dumps(dict(revision=revision, sha256=hashes)))
+    (out / 'build.json').write_text(json.dumps(dict(
+        revision=revision, sha256=hashes, rust_revision=REVISION, rust_sha256=PINS)))
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('out', type=Path)
     parser.add_argument('--listen', default='127.0.0.1')
+    parser.add_argument('--rust-control', type=Path, required=True, help='offline source root for the echo peer')
     args = parser.parse_args()
+    try:
+        sources = control(args.rust_control)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     base = buck([CLI, *ARCHIVES])
     # Both builds materialize archives at the same paths. Link live images first.
     for prefix in ('', 'trace-'):
-        paths = diagnostics() if prefix else base
+        paths = diagnostics(sources) if prefix else base
         for tape, name in enumerate(ARCHIVES):
             compile_echo(out / (prefix + ('tape' if tape else 'live')), base[CLI],
                          paths[name], tape, args.listen)

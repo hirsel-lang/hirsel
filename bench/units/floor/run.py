@@ -15,6 +15,8 @@ import sys
 import tempfile
 import time
 
+from floor_control import PINS, REVISION
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / 'core/tools'))
@@ -174,7 +176,6 @@ def main():
     args = parser.parse_args()
     bins = args.bins.resolve()
     dst = args.out / args.load
-    dst.mkdir(parents=True)
     smoke = args.load == 'smoke'
     calibrate = args.load == 'calibrate'
     rate = 0 if calibrate else 9000
@@ -186,6 +187,8 @@ def main():
     hashes = {p: hashlib.sha256((bins / p).read_bytes()).hexdigest()
               for p in ('live/echo', 'tape/echo', 'trace-live/echo', 'trace-tape/echo', 'floor')}
     build = json.loads((bins / 'build.json').read_text())
+    if build.get('rust_revision') != REVISION or build.get('rust_sha256') != PINS:
+        raise RuntimeError('missing or changed floor comparison inputs')
     if hashes != build['sha256']:
         raise RuntimeError('floor executable changed since build')
     revision = build['revision']
@@ -194,6 +197,7 @@ def main():
         raise RuntimeError('check default spin and A/A pair')
     if platform.machine() != 'x86_64' or not timing_shield.local_host():
         raise RuntimeError('requires x86_64 Linux timing shield')
+    dst.mkdir(parents=True)
     capacity = []
     with (dst / 'rows.jsonl').open('x') as out:
         for index in range(rounds + int(not calibrate)):

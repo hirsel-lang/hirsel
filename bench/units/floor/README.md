@@ -1,7 +1,12 @@
 # Single-stream echo floor
 
 Use a prepared x86-64 Linux timing host. Run from the repository root with
-a fresh external directory. The controller requires a configured timing
+a fresh external directory. Supply the original Rust peer from an offline
+clone of `https://github.com/hirsel-lang/hirsel.git` in `$upstream`. The builder
+checks both source hashes before building. Only the comparison target sees
+the temporary source files. Keep the revision and hashes in `build.json`.
+
+The controller requires a configured timing
 shield, perf hardware counters, a kernel supporting multishot receive and
 the host's fixed CPU layout. Run each load once. Allow about 40 minutes
 for the five loads at a saturation rate of 140,000 echoes/s.
@@ -11,8 +16,14 @@ set -e
 export TMPDIR=/dev/shm/hirsel-floor
 mkdir -p "$TMPDIR"
 out=$(mktemp -d "$HOME/.cache/hirsel-scratch/floor.XXXXXXXX")
+control=$(mktemp -d)
+rev=1163d25ed7fd1151459fc48aa21dac0392a6eb7f
+mkdir -p "$control/bench/units/floor"
+for path in bench/units/floor/main.rs bench/units/floor/uring.rs; do
+    git -C "$upstream" show "$rev:$path" > "$control/$path"
+done
 python3 tools/buck2/prepare.py
-taskset -c 8-11 python3 bench/units/floor/build.py "$out/bin"
+taskset -c 8-11 python3 bench/units/floor/build.py "$out/bin" --rust-control "$control"
 python3 bench/units/floor/run.py "$out/bin" "$out" smoke
 python3 bench/units/floor/analyze.py "$out" smoke
 python3 bench/units/floor/run.py "$out/bin" "$out" calibrate
@@ -136,3 +147,10 @@ writes, elapsed ns, unavailable CPU, unavailable idle CPU, idle interval ns,
 and three RTT percentiles in ns. Capture host metadata on both machines,
 pin to disjoint idle cores, recalibrate with rate zero over that link and
 repeat the rotating protocol. Only RTT has a common clock across these hosts.
+
+## Frozen peer identities
+
+| Source | Git blob | SHA-256 |
+| --- | --- | --- |
+| `bench/units/floor/main.rs` | `db5fc62a33cc6574f951406a80e8f68110c09f60` | `058947fab381b8df9df6206477009802cf15d7cf3e7080684f56f569cc066dd3` |
+| `bench/units/floor/uring.rs` | `20a1871d7077158a61b18cd8f5ff1129b1230003` | `39f01efa90206eaa8736260c8c3c69d4d31af8460353e4eb8e73d562032c1e60` |
