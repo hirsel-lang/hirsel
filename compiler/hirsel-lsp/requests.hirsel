@@ -71,11 +71,167 @@ pub fn capabilities_json(enc_name: String) -> String {
     "{\"positionEncoding\":\"\(enc_name)\",\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"inlayHintProvider\":true,\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"renameProvider\":{\"prepareProvider\":true},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"function\",\"type\",\"variable\",\"number\",\"string\",\"comment\",\"operator\",\"capability\",\"property\"],\"tokenModifiers\":[\"readonly\"]},\"full\":true}}"
 }
 
-fn utf16_len_of_slice(raw: Bytes, start: u64, end: u64) -> u64 {
-    let lines = text.compute_lines(raw)
-    let (_, c0) = text.byte_to_position(raw, lines, start, text.ENC_UTF16)
-    let (_, c1) = text.byte_to_position(raw, lines, end, text.ENC_UTF16)
-    if c1 >= c0 { c1 - c0 } else { 0u64 }
+fn is_utf8_cont(b: u8) -> bool noalloc {
+    b >= 128u8 && b <= 191u8
+}
+
+fn valid_utf8_second(b0: u8, b1: u8) -> bool noalloc {
+    if !is_utf8_cont(b1) {
+        return false
+    }
+    if b0 == 224u8 && b1 < 160u8 { return false }
+    if b0 == 237u8 && b1 > 159u8 { return false }
+    if b0 == 240u8 && b1 < 144u8 { return false }
+    if b0 == 244u8 && b1 > 143u8 { return false }
+    true
+}
+
+// Count UTF-8 bytes or lossy UTF-16 code units across raw[lo..hi], matching
+// evaluator.lsp_format's utf16_count_lossy without allocating or re-scanning.
+fn advance_units(raw: Bytes, lo: u64, hi: u64, enc: u8) -> u64 noalloc {
+    if hi <= lo {
+        return 0u64
+    }
+    if enc == text.ENC_UTF8 {
+        return hi - lo
+    }
+    let mut at = lo
+    let mut units = 0u64
+    while at < hi {
+        let b0 = raw[at]
+        if b0 < 128u8 {
+            units += 1u64
+            at += 1u64
+        } else if b0 >= 194u8 && b0 <= 223u8 && at + 1u64 < hi && is_utf8_cont(raw[at + 1u64]) {
+            units += 1u64
+            at += 2u64
+        } else if b0 >= 224u8 && b0 <= 239u8 && at + 2u64 < hi
+            && valid_utf8_second(b0, raw[at + 1u64]) && is_utf8_cont(raw[at + 2u64])
+        {
+            units += 1u64
+            at += 3u64
+        } else if b0 >= 240u8 && b0 <= 244u8 && at + 3u64 < hi
+            && valid_utf8_second(b0, raw[at + 1u64]) && is_utf8_cont(raw[at + 2u64])
+            && is_utf8_cont(raw[at + 3u64])
+        {
+            units += 2u64
+            at += 4u64
+        } else {
+            let mut skip = 1u64
+            if b0 >= 224u8 && b0 <= 239u8 && at + 1u64 < hi && valid_utf8_second(b0, raw[at + 1u64]) {
+                skip = 2u64
+            } else if b0 >= 240u8 && b0 <= 244u8 && at + 1u64 < hi && valid_utf8_second(b0, raw[at + 1u64]) {
+                skip = if at + 2u64 < hi && is_utf8_cont(raw[at + 2u64]) { 3u64 } else { 2u64 }
+            }
+            units += 1u64
+            at += skip
+        }
+    }
+    units
+}
+
+fn compare_token(a: facts.SemanticTokenFact, b: facts.SemanticTokenFact) -> Order noalloc {
+    if a.start < b.start {
+        Less
+    } else if a.start > b.start {
+        Greater
+    } else if a.end < b.end {
+        Less
+    } else if a.end > b.end {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+pub fn encode_semantic_tokens(
+    raw: Bytes,
+    lines: List[text.LineSpan],
+    toks: List[facts.SemanticTokenFact],
+    enc: u8,
+) -> String {
+    let raw_len = list.len(raw)
+    let line_count = list.len(lines)
+    if line_count == 0 || list.is_empty(toks) {
+        return "{\"data\":[]}"
+    }
+    let mut valid: List[facts.SemanticTokenFact] = list.with_capacity(list.len(toks))
+    for tok in toks {
+        let end = if tok.end > raw_len { raw_len } else { tok.end }
+        if tok.start < end {
+            list.push(mut valid, facts.SemanticTokenFact(start: tok.start, end: end, kind: tok.kind, modifiers: tok.modifiers))
+        }
+    }
+    if list.is_empty(valid) {
+        return "{\"data\":[]}"
+    }
+    list.sort(mut valid, compare_token)
+    let mut out = "{\"data\":["
+    let mut first = true
+    let mut prev_end = 0u64
+    let mut cur_line = 0u64
+    let mut cur_off = lines[0].start
+    let mut cur_col = 0u64
+    let mut last_line = 0u64
+    let mut last_col = 0u64
+    for tok in valid {
+        if tok.start < prev_end {
+            continue
+        }
+        while cur_line < line_count && lines[cur_line].end <= tok.start {
+            cur_line += 1u64
+            if cur_line < line_count {
+                cur_off = lines[cur_line].start
+                cur_col = 0u64
+            }
+        }
+        if cur_line >= line_count {
+            break
+        }
+        let mut emitted = false
+        while cur_line < line_count {
+            let ls = lines[cur_line].start
+            let le = lines[cur_line].end
+            if ls >= tok.end {
+                break
+            }
+            let seg_start = if tok.start > ls { tok.start } else { ls }
+            let seg_end = if tok.end < le { tok.end } else { le }
+            if seg_start < seg_end {
+                if seg_start > cur_off {
+                    cur_col += advance_units(raw, cur_off, seg_start, enc)
+                    cur_off = seg_start
+                }
+                let col = cur_col
+                let len = advance_units(raw, cur_off, seg_end, enc)
+                cur_col += len
+                cur_off = seg_end
+                if len > 0u64 {
+                    let dl = cur_line - last_line
+                    let dc = if dl == 0u64 { col - last_col } else { col }
+                    if !first { string.push(mut out, ",") }
+                    string.push(mut out, "\(dl),\(dc),\(len),\(tok.kind),\(tok.modifiers)")
+                    first = false
+                    last_line = cur_line
+                    last_col = col
+                    emitted = true
+                }
+            }
+            if tok.end <= le {
+                break
+            }
+            cur_line += 1u64
+            if cur_line < line_count {
+                cur_off = lines[cur_line].start
+                cur_col = 0u64
+            }
+        }
+        if emitted {
+            prev_end = tok.end
+        }
+    }
+    string.push(mut out, "]}")
+    take out
 }
 
 pub fn handle_request(
@@ -303,28 +459,7 @@ pub fn handle_request_with(
         let Some(path) = text_doc_path(params) else { return Some(Ok("{\"data\":[]}")) }
         let Some((raw, lines)) = doc_bytes_lines(docs, clone(path)) else { return Some(Ok("{\"data\":[]}")) }
         let toks = workspace.semantic_tokens_in(prov, root_path, clone(path), clone(raw))
-        let mut last_line = 0u64
-        let mut last_col = 0u64
-        let mut out = "{\"data\":["
-        let mut first = true
-        for tok in toks {
-            let (l, c) = text.byte_to_position(raw, lines, tok.start, enc)
-            let len = if enc == text.ENC_UTF8 {
-                if tok.end >= tok.start { tok.end - tok.start } else { 0u64 }
-            } else {
-                utf16_len_of_slice(raw, tok.start, tok.end)
-            }
-            if len == 0 { continue }
-            let dl = if l >= last_line { l - last_line } else { 0u64 }
-            let dc = if dl == 0 { if c >= last_col { c - last_col } else { 0u64 } } else { c }
-            if !first { string.push(mut out, ",") }
-            string.push(mut out, "\(dl),\(dc),\(len),\(tok.kind),\(tok.modifiers)")
-            first = false
-            last_line = l
-            last_col = c
-        }
-        string.push(mut out, "]}")
-        return Some(Ok(take out))
+        return Some(Ok(encode_semantic_tokens(raw, lines, toks, enc)))
     }
     if method == "hirsel/workspaceAdvice" {
         let target = text_doc_path(params)

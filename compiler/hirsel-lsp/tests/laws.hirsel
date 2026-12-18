@@ -312,3 +312,86 @@ fn buffered_frames_are_the_complete_ones_after_the_read_position() -> Result[(),
     assert(protocol.buffered(exact) == [b"5"])
     Ok(())
 }
+
+@test
+fn semantic_tokens_full_splits_multiline_non_bmp_crlf_and_drops_overlaps() -> Result[(), ()] {
+    // 1. Direct encoder: multiline non-BMP CRLF token across a blank middle line + trailing token.
+    //    Line 0: bytes 0..6   = `"a🚲`  (1 + 1 + 4 = 6 bytes, 1 + 1 + 2 = 4 UTF-16 units)
+    //    CRLF:   bytes 6..8   = `\r\n`
+    //    Line 1: bytes 8..8   = ``     (empty, must be skipped)
+    //    CRLF:   bytes 8..10  = `\r\n`
+    //    Line 2: bytes 10..18 = `next" 12` (next" = 5 bytes / 5 UTF-16; 12 at col 6..8)
+    let raw = b"\"a\xf0\x9f\x9a\xb2\r\n\r\nnext\" 12"
+    let doc_ml = text.open_document("file:///ml.hirsel", "/ml.hirsel", 1, clone(raw))
+    let toks: List[facts.SemanticTokenFact] = [
+        facts.SemanticTokenFact(start: 16, end: 18, kind: facts.TOK_NUMBER, modifiers: 0), // out-of-order valid
+        facts.SemanticTokenFact(start: 0, end: 15, kind: facts.TOK_STRING, modifiers: 0),  // multiline non-BMP
+        facts.SemanticTokenFact(start: 0, end: 15, kind: facts.TOK_KEYWORD, modifiers: 0), // exact duplicate -> drop
+        facts.SemanticTokenFact(start: 2, end: 6, kind: facts.TOK_VARIABLE, modifiers: 0), // overlapping inside -> drop
+        facts.SemanticTokenFact(start: 14, end: 17, kind: facts.TOK_OPERATOR, modifiers: 0), // overlapping tail -> drop
+        facts.SemanticTokenFact(start: 5, end: 2, kind: facts.TOK_TYPE, modifiers: 0),     // backwards -> drop
+        facts.SemanticTokenFact(start: 15, end: 15, kind: facts.TOK_COMMENT, modifiers: 0), // empty -> drop
+        facts.SemanticTokenFact(start: 16, end: 999, kind: facts.TOK_PROPERTY, modifiers: 0), // dup after clamp -> drop
+    ]
+    let got16 = requests.encode_semantic_tokens(doc_ml.text, doc_ml.lines, toks, text.ENC_UTF16)
+    let want16 = "{\"data\":[0,0,4,5,0,2,0,5,5,0,0,6,2,4,0]}"
+    if got16 != want16 {
+        fail("utf16 mismatch: got \(got16), want \(want16)")
+    }
+    let got8 = requests.encode_semantic_tokens(doc_ml.text, doc_ml.lines, toks, text.ENC_UTF8)
+    let want8 = "{\"data\":[0,0,6,5,0,2,0,5,5,0,0,6,2,4,0]}"
+    if got8 != want8 {
+        fail("utf8 mismatch: got \(got8), want \(want8)")
+    }
+    // Same-line non-BMP token followed by another token verifies incremental cursor delta.
+    let same_raw = b"let a = \"\xf0\x9f\x9a\xb2\" // \xf0\x9f\x9a\xb2ok\r\n"
+    let doc_same = text.open_document("file:///same.hirsel", "/same.hirsel", 1, clone(same_raw))
+    // `let`=0..3, `"🚲"`=8..14 (6B, 4 UTF-16), `// 🚲ok`=15..24 (9B, 7 UTF-16; col 15B / 13 UTF-16)
+    let same_toks: List[facts.SemanticTokenFact] = [
+        facts.SemanticTokenFact(start: 0, end: 3, kind: facts.TOK_KEYWORD, modifiers: 0),
+        facts.SemanticTokenFact(start: 8, end: 14, kind: facts.TOK_STRING, modifiers: 0),
+        facts.SemanticTokenFact(start: 15, end: 24, kind: facts.TOK_COMMENT, modifiers: 0),
+    ]
+    assert(requests.encode_semantic_tokens(doc_same.text, doc_same.lines, same_toks, text.ENC_UTF16) == "{\"data\":[0,0,3,0,0,0,8,4,5,0,0,5,7,6,0]}")
+    assert(requests.encode_semantic_tokens(doc_same.text, doc_same.lines, same_toks, text.ENC_UTF8) == "{\"data\":[0,0,3,0,0,0,8,6,5,0,0,7,9,6,0]}")
+
+    // 2. Actual textDocument/semanticTokens/full request on CRLF source with non-BMP literal and valid tokens.
+    let manifest = b"pkg_v1.Package(name: \"local/sem\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n"
+    let src = b"pub fn f() -> u64 {\r\n    let s = \"\xf0\x9f\x9a\xb2\" // ok\r\n    1u64\r\n}\r\n"
+    let mut files: List[compiler.WorkspaceFile] = list.new()
+    list.push(mut files, compiler.WorkspaceFile(path: "hirsel.hcfg", content: clone(manifest)))
+    list.push(mut files, compiler.WorkspaceFile(path: "main.hirsel", content: clone(src)))
+    let ws = compiler.Workspace(
+        members: [compiler.WorkspaceMember(directory: clone(diagnostics.ROOT_MEMBER), files: take files)],
+        pins: list.new(),
+        target: "host",
+        include_tests: true,
+    )
+    let mut prov = workspace.new()
+    workspace.open(mut prov, take ws, None, None)
+    let uri = text.file_uri("/ws/main.hirsel")
+    let doc = text.open_document(clone(uri), "/ws/main.hirsel", 1, clone(src))
+    let docs: List[text.Document] = [take doc]
+    let params_json = "{\"textDocument\":{\"uri\":\"\(uri)\"}}"
+    region reg {
+        let Ok(params) = std.json.parse(reg, params_json) else { fail("parse params") }
+        let Some(Ok(r16)) = requests.handle_request("textDocument/semanticTokens/full", params, prov, "/ws", docs, text.ENC_UTF16) else {
+            fail("semanticTokens/full utf16 failed")
+        }
+        let Some(Ok(r8)) = requests.handle_request("textDocument/semanticTokens/full", params, prov, "/ws", docs, text.ENC_UTF8) else {
+            fail("semanticTokens/full utf8 failed")
+        }
+        // Line 0: pub(0..3), fn(4..6), f(7..8), ->(11..13) [operator]
+        // Line 1: let(4..7), s(8..9), =(10..11), "🚲"(12..18: 4 utf16 / 6 utf8), // ok(19..24: dc 5 utf16 / 7 utf8, len 5)
+        // Line 2: 1u64(4..8)
+        let w16 = "{\"data\":[0,0,3,0,0,0,4,2,0,0,0,3,1,1,0,0,4,2,7,0,1,4,3,0,0,0,4,1,3,0,0,2,1,7,0,0,2,4,5,0,0,5,5,6,0,1,4,4,4,0]}"
+        let w8 = "{\"data\":[0,0,3,0,0,0,4,2,0,0,0,3,1,1,0,0,4,2,7,0,1,4,3,0,0,0,4,1,3,0,0,2,1,7,0,0,2,6,5,0,0,7,5,6,0,1,4,4,4,0]}"
+        if r16 != w16 {
+            fail("full utf16 mismatch: got \(r16), want \(w16)")
+        }
+        if r8 != w8 {
+            fail("full utf8 mismatch: got \(r8), want \(w8)")
+        }
+    }
+    Ok(())
+}
