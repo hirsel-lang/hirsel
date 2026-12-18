@@ -551,7 +551,7 @@ def distribution_gates(out, call, Raw, reads, slots):
               "tools/perf_board/nightly.py", "tools/perf_board/output.py", "tools/perf_board/wire.py",
               "core/tools/case_progress.py", "core/tools/contract_exec.py", "core/tools/operator_fixture.py",
               "core/tools/sdk_recovery.py", "core/tools/std_contracts.py", "core/tools/std_native.py",
-              "core/tools/store_crash_tests.py", "core/tools/store_tests.py", "tools/check_repo_hygiene.py",
+              "core/tools/store_tests.py", "tools/check_repo_hygiene.py",
               "tools/loopback_peer.py", "tools/perf_producer.py", "tools/tests/app_acceptance_fixtures.py",
               "tools/tests/app_acceptance_workspaces.py", "tools/tests/deploy_e2e_golden_manifest.py",
               "tools/tests/fleet_code_prefix_law.py", "tools/tests/fleet_deploy_delivery.py",

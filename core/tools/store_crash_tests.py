@@ -9,7 +9,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
-from fault_fixture import checked, fixture_compiler, qualify_fixture_image, run_fixture
+from fault_fixture import checked, run_fixture
 
 SCENARIOS = ('checkpoint', 'gap', 'oversize', 'schema', 'refusal', 'genesis', 'branches', 'migrate', 'install', 'read-only', 'index-build', 'catch-up',
              'publication-retain', 'publication-release')

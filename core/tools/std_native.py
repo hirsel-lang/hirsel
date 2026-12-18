@@ -782,7 +782,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                     fault = [str(seeds), str(most if most is not None else (1 << 64) - 1)]
                     fault_runtime = schedule_runtime or os.environ.get('HIRSEL_STD_SCHEDULE_RUNTIME')
                 if fault is not None:
-                    from store_crash_tests import fixture_compiler
+                    from fault_fixture import fixture_compiler
 
                     if operation != 'test' or not fault_runtime:
                         raise ValueError(f'{case.call}: requires its private test compiler and runtime')
@@ -807,7 +807,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                 def execute(env, on_start=None):
                     if fault is None:
                         return progress.run(command, cwd=host, capture_output=True, env=env, on_start=on_start)
-                    from store_crash_tests import qualify_fixture_image, run_fixture
+                    from fault_fixture import qualify_fixture_image, run_fixture
 
                     result = run_fixture([command[0], *fault], test=command[1:], launch=progress.run,
                                          cwd=host, capture_output=True, env=env)
