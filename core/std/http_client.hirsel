@@ -38,6 +38,7 @@ pub type Error: shareable + codec + cross =
     | FieldsTooLarge
     | Deadline
     | Cancelled
+    | PrematureEof
 
 /// Adds an explicit Idempotency-Key as a quoted lower-case hexadecimal string.
 /// Refuses an empty key or a second Idempotency-Key field.
@@ -187,6 +188,7 @@ pub fn render_error(mut out: Bytes, error: Error, req: Request) -> Result[(), Er
         FieldsTooLarge => "FieldsTooLarge",
         Deadline => "Deadline",
         Cancelled => "Cancelled",
+        PrematureEof => "PrematureEof",
     }
     http_request.text(mut out, label)?
     http_request.text(mut out, "\n")?
@@ -251,6 +253,7 @@ pub opaque type Reader: send {
     input: Bytes,
     at: u64,
     eof: bool,
+    truncated: bool,
     head: ResponseHead,
     pending: http1.Head,
     cursor: http1.Cursor,
@@ -272,6 +275,7 @@ fn reader_with_input(input_bytes: u64) -> Reader {
         input: take input,
         at: 0,
         eof: false,
+        truncated: false,
         head: ResponseHead(
             raw: take raw,
             parsed: http1.head(),
@@ -415,6 +419,7 @@ fn next_head(
         let _ = list.append(mut r.head.raw, list.slice(wire, 0, h.end))
         r.at += h.end
         r.body = Some(http.decoder(frame, h, body_max, http1.HEAD_MAX))
+        r.truncated = false
         r.trailers = if frame == Chunked {
             Pending
         } else {
@@ -433,6 +438,9 @@ fn read_staged(
     mut into: Bytes,
     room: u64,
 ) -> Result[BodyRead, Error] {
+    if r.truncated {
+        return Error(PrematureEof)
+    }
     loop {
         let stop = r.at + order.min(room, list.len(r.input) - r.at)
         let input = list.slice(r.input, r.at, stop)
@@ -452,7 +460,10 @@ fn read_staged(
                 if r.eof {
                     return match http.body_eof(mut decoder) {
                         Ok(()) => Ok(End),
-                        Error(e) => Error(framing_error(e)),
+                        Error(_) => {
+                            r.truncated = true
+                            Error(PrematureEof)
+                        },
                     }
                 }
                 return Ok(NeedInput)
@@ -528,6 +539,7 @@ pub opaque type Connection: send {
     authority: String,
     clock: Clock,
     deadline: u64,
+    silence_ns: Option[u64],
     phase: Phase,
     head_committed: bool,
     response_committed: bool,
@@ -841,6 +853,7 @@ fn idle_connection(
         authority: take stored,
         clock,
         deadline: deadline_ns,
+        silence_ns: None,
         phase: Idle,
         head_committed: false,
         response_committed: false,
@@ -1215,7 +1228,7 @@ fn receive_into(
 }
 
 fn receive_staged(mut c: Connection, allowance: u64) -> Result[(), Error] waits {
-    receive_until(mut c, allowance, c.deadline)
+    receive_until(mut c, allowance, read_deadline(c))
 }
 
 // Receives into staging until `until`, which is at most the connection's deadline.
@@ -1410,7 +1423,7 @@ pub fn read(mut c: Connection, mut into: Bytes) -> Result[u64, Error] waits {
                         mut into,
                         order.min(window, room),
                         c.clock,
-                        c.deadline,
+                        read_deadline(c),
                     )
                     let n = match received {
                         Ok(n) => n,
@@ -1691,7 +1704,7 @@ pub type PoolSettings {
     continue_ns: Option[u64],
 }
 
-pub type LimitError: key = BodyMax | Window | Connections
+pub type LimitError: key = BodyMax | Window | Connections | Timeout
 
 pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64)
 
@@ -1733,6 +1746,8 @@ pub fn bind_limits(author: Limits, cfg: PoolSettings) -> Result[Limits, LimitErr
         idle_ns: setting(cfg.idle_ns, author.idle_ns),
         decode: setting(cfg.decode, author.decode),
         continue_ns: setting(cfg.continue_ns, author.continue_ns),
+        connect_ns: author.connect_ns,
+        silence_ns: author.silence_ns,
     )
     check_limits(resolved)?
     Ok(resolved)
@@ -1746,7 +1761,9 @@ pub type Limits: send {
     waiters_max: u16,
     idle_ns: u64,
     decode: bool,
-    continue_ns: u64
+    continue_ns: u64,
+    connect_ns: Option[u64],
+    silence_ns: Option[u64]
 }
 
 pub fn limits(body_max: u64) -> Limits noalloc {
@@ -1759,6 +1776,8 @@ pub fn limits(body_max: u64) -> Limits noalloc {
         idle_ns: 90000000000,
         decode: true,
         continue_ns: 1000000000,
+        connect_ns: None,
+        silence_ns: None,
     )
 }
 
@@ -1768,6 +1787,9 @@ pub fn check_limits(cfg: Limits) -> Result[(), LimitError] noalloc {
     }
     if cfg.conns_max == 0 {
         return Error(Connections)
+    }
+    if cfg.connect_ns == Some(0) || cfg.silence_ns == Some(0) {
+        return Error(Timeout)
     }
     Ok(())
 }
@@ -1951,38 +1973,4 @@ pub fn upload_write(mut u: Upload, data: Bytes) -> Result[(), FetchError] waits 
 /// Ends the body and returns the response, which is never a followed redirect.
 pub fn upload_finish(take u: Upload) -> Result[Response, FetchError] waits {
     http_fetch.upload_finish(take u)
-}
-
-pub fn fetch_all(
-    cl: Client,
-    mut out: Bytes,
-    req: Fetch,
-    deadline_ns: u64,
-) -> Result[ResponseHead, FetchError] waits {
-    http_fetch.fetch_all(cl, mut out, req, deadline_ns)
-}
-
-pub fn get(
-    cl: Client,
-    mut out: Bytes,
-    url: String,
-    deadline_ns: u64,
-) -> Result[u16, FetchError] waits {
-    http_fetch.get(cl, mut out, url, deadline_ns)
-}
-
-pub fn fetch_head(r: Response) -> View[ResponseHead] in r noalloc {
-    http_fetch.head(r)
-}
-
-pub fn fetch_url(r: Response) -> View[String] in r noalloc {
-    http_fetch.response_url(r)
-}
-
-pub fn fetch_coding(r: Response) -> Option[ContentCoding] noalloc {
-    http_fetch.response_coding(r)
-}
-
-pub fn fetch_read(mut r: Response, mut into: Bytes) -> Result[u64, FetchError] waits {
-    http_fetch.read(mut r, mut into)
 }

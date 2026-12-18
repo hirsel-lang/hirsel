@@ -342,6 +342,146 @@ pub fn content_range(size: u64, span: Option[(u64, u64)]) -> Bytes {
     take field
 }
 
+fn exact_decimal(b: Bytes, start: u64, end: u64) -> Option[u64] noalloc {
+    if start >= end {
+        return None
+    }
+    let mut v = 0u64
+    for i in start .. end {
+        let Some(d) = int.ascii_digit(b[i], 10) else {
+            return None
+        }
+        let mul = int.checked_mul(v, 10)?
+        v = int.checked_add(mul, int.widen(d))?
+    }
+    Some(v)
+}
+
+/// A parsed RFC 9110 §14.4 `Content-Range` header value.
+/// `BytesRange(first, end, total)` uses a half-open byte span `[first, end)`.
+pub type ContentRange: key + send =
+    BytesRange(u64, u64, Option[u64])
+    | Unsatisfied(u64)
+
+/// Parses a single `bytes` `Content-Range` field value (`bytes first-last/size`,
+/// `bytes first-last/*`, or `bytes */size`). Rejects overflow, reversed bounds,
+/// out-of-range ends, extra spaces, and non-`bytes` units.
+pub fn parse_content_range(value: Bytes) -> Option[ContentRange] noalloc {
+    let n = list.len(value)
+    if n < 9 || !http1.equal_ascii(list.slice(value, 0, 6), string.as_bytes("bytes ")) {
+        return None
+    }
+    let slash = list.find_byte(value, 6, n, b'/')?
+    if slash == 6 || slash + 1 == n {
+        return None
+    }
+    if slash == 7 && value[6] == b'*' {
+        let total = exact_decimal(value, slash + 1, n)?
+        return Some(Unsatisfied(total))
+    }
+    let dash = list.find_byte(value, 6, slash, b'-')?
+    let first = exact_decimal(value, 6, dash)?
+    let last = exact_decimal(value, dash + 1, slash)?
+    if last < first || last == 0xffffffffffffffff {
+        return None
+    }
+    let end = last + 1
+    if slash + 2 == n && value[slash + 1] == b'*' {
+        return Some(BytesRange(first, end, None))
+    }
+    let total = exact_decimal(value, slash + 1, n)?
+    if end > total {
+        return None
+    }
+    Some(BytesRange(first, end, Some(total)))
+}
+
+/// Validated resume outcome for a download response: `Restart` (HTTP 200 without
+/// `Content-Range`) starts at offset 0; `Resume(offset)` (HTTP 206 matching the
+/// requested span) continues at `offset`.
+pub type Resume: key + send = Restart | Resume(u64)
+
+pub type ResumeError: key + send =
+    UnexpectedStatus(u16)
+    | UnexpectedContentRange
+    | InvalidPartial
+    | UnexpectedEncoding
+
+/// Validates a response head for a whole or ranged resume transfer.
+/// `expected` is `Some((first, end, total))` for a requested half-open byte span
+/// `[first, end)` out of `total` bytes, or `None` when no `Range` was sent.
+/// HTTP 200 with no `Content-Range` returns `Restart`. HTTP 206 requires an
+/// exact single `Content-Range` matching `expected`, one matching decimal
+/// `Content-Length`, no `Transfer-Encoding` and no `multipart/byteranges`.
+/// Non-`identity` `Content-Encoding` and all other statuses are refused.
+pub fn check_resume(
+    head: http_client.ResponseHead,
+    expected: Option[(u64, u64, u64)],
+) -> Result[Resume, ResumeError] {
+    let status = http_client.status(head)
+    if status != 200 && status != 206 {
+        return Error(UnexpectedStatus(status))
+    }
+    let mut ranges = 0u64
+    let mut lengths = 0u64
+    for i in 0u64 .. http_client.field_count(head) {
+        let (key, value) = option.unwrap(http_client.field_at(head, i))
+        if http1.equal_ascii(key, b"content-encoding") && !http1.equal_ascii(value, b"identity") {
+            return Error(UnexpectedEncoding)
+        }
+        if http1.equal_ascii(key, b"content-range") {
+            if status == 200 {
+                return Error(UnexpectedContentRange)
+            }
+            let Some((first, end, total)) = expected else {
+                return Error(InvalidPartial)
+            }
+            if first >= end
+                || end > total
+                || value != content_range(total, Some((first, end))) {
+                return Error(InvalidPartial)
+            }
+            ranges += 1
+        }
+        if status != 206 {
+            continue
+        }
+        if http1.equal_ascii(key, b"content-length") {
+            let Some((first, end, total)) = expected else {
+                return Error(InvalidPartial)
+            }
+            if first >= end || end > total || value != string.as_bytes("\(end - first)") {
+                return Error(InvalidPartial)
+            }
+            lengths += 1
+        }
+        if http1.equal_ascii(key, b"transfer-encoding") {
+            return Error(InvalidPartial)
+        }
+        if http1.equal_ascii(key, b"content-type") {
+            let stop = option.unwrap_or(list.find_byte(value, 0, list.len(value), b';'), list.len(value))
+            for byte in value {
+                if byte > 126 || byte < 32 && byte != 9 {
+                    return Error(InvalidPartial)
+                }
+            }
+            if http1.equal_ascii(http1.trim_ows(list.slice(value, 0, stop)), b"multipart/byteranges") {
+                return Error(InvalidPartial)
+            }
+        }
+    }
+    if status == 200 {
+        return Ok(Restart)
+    }
+    let Some((first, _, _)) = expected else {
+        return Error(InvalidPartial)
+    }
+    if ranges != 1 || lengths != 1 {
+        return Error(InvalidPartial)
+    }
+    Ok(Resume(first))
+}
+
 fn part_header(boundary: Bytes, size: u64, span: (u64, u64), first: bool) -> Bytes {
     let mut out: Bytes = list.with_capacity(160)
     if !first {

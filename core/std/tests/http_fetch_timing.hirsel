@@ -1,0 +1,390 @@
+// Separate connect and per-read silence timeouts alongside the absolute deadline,
+// PrematureEof vs BodyFraming vs TooLarge, and cancellation releasing a pooled slot.
+
+fn drain_request(mut input: ReadHalf, until: Until) -> Bytes waits {
+    let mut wire: Bytes = list.with_capacity(2048)
+    let mut h = http1.head()
+    loop {
+        match http1.request(wire, mut h) {
+            Complete => break,
+            Partial => (),
+            _ => fail("bad request"),
+        }
+        let room = 2048 - list.len(wire)
+        assert(room > 0 && result.unwrap(host.recv_bounded(mut input, mut wire, room, until)) > 0)
+    }
+    clone(list.slice(wire, h.target.start, h.target.end))
+}
+
+fn timing_req(port: u16, path: String) -> http_client.Fetch {
+    http_client.Fetch(
+        method: "GET",
+        url: "http://127.0.0.1:\((int.widen(port): u64))\(path)",
+        headers: list.new(),
+        body: list.new(),
+    )
+}
+
+fn stalled_connect_worker(take args: (Net, Clock, Tasks)) -> Result[http_client.Response, http_client.FetchError] waits {
+    let (n, c, tasks) = take args
+    let mut cfg = http_client.limits(1024)
+    cfg.conns_max = 1
+    cfg.waiters_max = 0
+    cfg.connect_ns = Some(50000000)
+    let p = result.unwrap(http_client.pool(n, c, tasks, System, PublicWeb1, cfg))
+    let cl = http_client.handle(p)
+    let req = http_client.Fetch(
+        method: "GET",
+        url: "http://127.0.0.1:4444/connect",
+        headers: list.new(),
+        body: list.new(),
+    )
+    http_client.fetch(cl, req, host.mono_ns(c) + 5000000000)
+}
+
+// Connect timeout fires well before the longer absolute request deadline.
+// expect: run fetch_connect_timeout(network) = true
+fn fetch_connect_timeout(_n: Net, _c: Clock, tasks: Tasks) -> bool waits {
+    let (c, take h) = provide.clock(1000, 0)
+    let mut hand = take h
+    let (n, take port) = provide.net(bytes 65536)
+    let mut peer = take port
+    let child = task.spawn(tasks, bytes 8388608, (n, c, tasks), stalled_connect_worker)
+    let Some(take next) = provide.next(mut peer) else {
+        return false
+    }
+    let call = take next
+    let Connect(..) = provide.net_op(call) else {
+        return false
+    }
+    // Advance virtual time to the exact 50 ms connect cap (request deadline is 5 s).
+    let next_wake = clock.idle(mut hand)
+    assert(next_wake == Some(1000 + 50000000))
+    clock.advance_to(mut hand, 1000 + 50000000)
+    let Error(Http(Deadline)) = result.unwrap(task.join(take child)) else {
+        return false
+    }
+    let Error(Withdrawn()) = provide.reply(mut peer, take call, provide.net_reply(Failed(Reset))) else {
+        return false
+    }
+    host.mono_ns(c) == 1000 + 50000000
+}
+
+type ReadPeer: send {
+    listener: Listener,
+    clock: Clock,
+    deadline: u64,
+    mode: u8
+}
+
+fn read_peer(take job: ReadPeer) -> bool waits {
+    let ReadPeer(listener: take site, clock: c, deadline, mode) = take job
+    let mut accepting = take site
+    let until = At(c, deadline)
+    let (take sock, _) = result.unwrap(host.accept(mut accepting, until))
+    let (take rx, take tx) = net.split(take sock)
+    let mut input = take rx
+    let mut output = take tx
+    let _ = drain_request(mut input, until)
+    if mode == 0 {
+        // Stalled read: send prefix, then stay silent past silence_ns (50ms) while absolute deadline is 5s.
+        result
+            .unwrap(net.send_all(
+            mut output,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nab",
+            b"",
+            until,
+        ))
+        host.sleep_until(c, host.mono_ns(c) + 500000000)
+        return true
+    }
+    if mode == 1 {
+        // Slow-but-progressing read: 6 bytes spaced 30ms apart (total 180ms > 80ms silence_ns, < 5s deadline).
+        result
+            .unwrap(net.send_all(
+            mut output,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n",
+            b"",
+            until,
+        ))
+        let payload = b"abcdef"
+        for i in 0u64 .. 6 {
+            host.sleep_until(c, host.mono_ns(c) + 30000000)
+            result
+                .unwrap(net.send_all(mut output, list.slice(payload, i, i + 1), b"", until))
+        }
+        // Serve a second request on the same pooled connection to prove reuse.
+        let path2 = drain_request(mut input, until)
+        assert(path2 == b"/reuse")
+        result
+            .unwrap(net.send_all(
+            mut output,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            b"",
+            until,
+        ))
+        return true
+    }
+    if mode == 2 {
+        // Truncated body: send 2 of 6 bytes then close.
+        result
+            .unwrap(net.send_all(
+            mut output,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nab",
+            b"",
+            until,
+        ))
+        return true
+    }
+    if mode == 3 {
+        // Malformed chunked body.
+        result
+            .unwrap(net.send_all(
+            mut output,
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n",
+            b"",
+            until,
+        ))
+        return true
+    }
+    // Oversized body (10 bytes > limit 4). Client may close right after the head.
+    let _ = net.send_all(
+        mut output,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789",
+        b"",
+        until,
+    )
+    true
+}
+
+// Per-read silence timeout fires on a stalled read well before the absolute deadline.
+// expect: run fetch_stalled_read_timeout(network) = true
+fn fetch_stalled_read_timeout(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let (take site, addr) = result.unwrap(host.listen(n, net.localhost(0), 4))
+    let start = host.mono_ns(c)
+    let end = start + 5000000000
+    let server = task.spawn(
+        tasks,
+        bytes 65536,
+        ReadPeer(listener: take site, clock: c, deadline: end, mode: 0),
+        read_peer,
+    )
+    let mut cfg = http_client.limits(1024)
+    cfg.decode = false
+    let p = result.unwrap(http_client.pool(n, c, tasks, System, PublicWeb1, cfg))
+    let cl = http_client.handle(p)
+    let timing = http_client.timing(end, Some(1000000000), Some(50000000))
+    let mut r = result.unwrap(http_client.fetch_timed(cl, timing_req(addr.port, "/stall"), timing))
+    let mut buf: Bytes = list.with_capacity(8)
+    assert(result.unwrap(http_client.fetch_read(mut r, mut buf)) == 2 && buf == b"ab")
+    let Error(Http(Deadline)) = http_client.fetch_read(mut r, mut buf) else {
+        return false
+    }
+    let elapsed = host.mono_ns(c) - start
+    assert(elapsed >= 50000000 && elapsed < 400000000)
+    result.unwrap(task.join(take server))
+}
+
+// Slow-but-progressing body exceeds silence_ns overall without tripping it, then reuses the pool.
+// expect: run fetch_slow_progressing_read(network) = true
+fn fetch_slow_progressing_read(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let (take site, addr) = result.unwrap(host.listen(n, net.localhost(0), 4))
+    let start = host.mono_ns(c)
+    let end = start + 5000000000
+    let server = task.spawn(
+        tasks,
+        bytes 65536,
+        ReadPeer(listener: take site, clock: c, deadline: end, mode: 1),
+        read_peer,
+    )
+    let mut cfg = http_client.limits(1024)
+    cfg.conns_max = 1
+    cfg.decode = false
+    let p = result.unwrap(http_client.pool(n, c, tasks, System, PublicWeb1, cfg))
+    let cl = http_client.handle(p)
+    let timing = http_client.timing(end, Some(1000000000), Some(80000000))
+    let mut r = result.unwrap(http_client.fetch_timed(cl, timing_req(addr.port, "/slow"), timing))
+    let mut body: Bytes = list.with_capacity(16)
+    loop {
+        let n_read = result.unwrap(http_client.fetch_read(mut r, mut body))
+        if n_read == 0 {
+            break
+        }
+    }
+    assert(body == b"abcdef")
+    let elapsed = host.mono_ns(c) - start
+    assert(elapsed >= 180000000)
+    let mut r2 = result.unwrap(http_client.fetch_timed(cl, timing_req(addr.port, "/reuse"), timing))
+    let mut body2: Bytes = list.with_capacity(8)
+    assert(result.unwrap(http_client.fetch_read(mut r2, mut body2)) == 2 && body2 == b"ok")
+    assert(result.unwrap(http_client.fetch_read(mut r2, mut body2)) == 0)
+    result.unwrap(task.join(take server))
+}
+
+// Truncated body reports PrematureEof, distinct from BodyFraming and TooLarge.
+// expect: run fetch_truncated_body_distinct_from_limit(network) = true
+fn fetch_truncated_body_distinct_from_limit(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let end = host.mono_ns(c) + 5000000000
+    let mut cfg = http_client.limits(4)
+    cfg.decode = false
+    let p = result.unwrap(http_client.pool(n, c, tasks, System, PublicWeb1, cfg))
+    let cl = http_client.handle(p)
+    let mut big_cfg = http_client.limits(64)
+    big_cfg.decode = false
+    let bp = result.unwrap(http_client.pool(n, c, tasks, System, PublicWeb1, big_cfg))
+    let bcl = http_client.handle(bp)
+    let mut buf: Bytes = list.with_capacity(8)
+    // Mode 2: truncated Content-Length -> PrematureEof (after partial read)
+    let (take sa, aa) = result.unwrap(host.listen(n, net.localhost(0), 4))
+    let ta = task.spawn(
+        tasks,
+        bytes 65536,
+        ReadPeer(listener: take sa, clock: c, deadline: end, mode: 2),
+        read_peer,
+    )
+    let mut ra = result.unwrap(http_client.fetch(bcl, timing_req(aa.port, "/short"), end))
+    list.clear(mut buf)
+    assert(result.unwrap(http_client.fetch_read(mut ra, mut buf)) == 2 && buf == b"ab")
+    let Error(Http(PrematureEof)) = http_client.fetch_read(mut ra, mut buf) else {
+        return false
+    }
+    assert(result.unwrap(task.join(take ta)))
+
+    // Mode 3: malformed chunked -> BodyFraming
+    let (take sb, ab) = result.unwrap(host.listen(n, net.localhost(0), 4))
+    let tb = task.spawn(
+        tasks,
+        bytes 65536,
+        ReadPeer(listener: take sb, clock: c, deadline: end, mode: 3),
+        read_peer,
+    )
+    let mut rb = result.unwrap(http_client.fetch(bcl, timing_req(ab.port, "/bad"), end))
+    list.clear(mut buf)
+    let Error(Http(BodyFraming)) = http_client.fetch_read(mut rb, mut buf) else {
+        return false
+    }
+    assert(result.unwrap(task.join(take tb)))
+
+    // Mode 4: body > limit 4 -> TooLarge
+    let (take sc, ac) = result.unwrap(host.listen(n, net.localhost(0), 4))
+    let tc = task.spawn(
+        tasks,
+        bytes 65536,
+        ReadPeer(listener: take sc, clock: c, deadline: end, mode: 4),
+        read_peer,
+    )
+    let Error(Http(TooLarge)) = http_client.fetch(cl, timing_req(ac.port, "/big"), end) else {
+        return false
+    }
+    assert(result.unwrap(task.join(take tc)))
+    true
+}
+
+type CancelServer: send {
+    listener: Listener,
+    clock: Clock,
+    deadline: u64,
+    stalled: Sender[()]
+}
+
+fn cancel_server(take job: CancelServer) -> bool waits {
+    let CancelServer(listener: take site, clock: c, deadline, stalled: take stalled) = take job
+    let mut accepting = take site
+    let until = At(c, deadline)
+    // Connection 1: send 1 byte then wait for client disconnect on cancel.
+    let (take s1, _) = result.unwrap(host.accept(mut accepting, until))
+    let (take r1, take w1) = net.split(take s1)
+    let mut in1 = take r1
+    let mut out1 = take w1
+    assert(drain_request(mut in1, until) == b"/stall")
+    result
+        .unwrap(net.send_all(
+        mut out1,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\na",
+        b"",
+        until,
+    ))
+    let _ = channel.send(stalled, ())
+    let mut eof_buf: Bytes = list.with_capacity(1)
+    let eof = match host.recv_bounded(mut in1, mut eof_buf, 1, until) {
+        Ok(0) | Error(Reset) => true,
+        _ => false,
+    }
+    assert(eof)
+    // Connection 2: queued request must immediately obtain the freed pool slot and reuse it.
+    let (take s2, _) = result.unwrap(host.accept(mut accepting, until))
+    let (take r2, take w2) = net.split(take s2)
+    let mut in2 = take r2
+    let mut out2 = take w2
+    assert(drain_request(mut in2, until) == b"/second")
+    result
+        .unwrap(net.send_all(mut out2, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", b"", until))
+    assert(drain_request(mut in2, until) == b"/third")
+    result
+        .unwrap(net.send_all(mut out2, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nre", b"", until))
+    true
+}
+
+fn stalled_reader_task(
+    take args: (http_client.Client, u16, u64, Sender[()]),
+) -> Result[(), http_client.FetchError] waits {
+    let (cl, port, end, take reading) = take args
+    let mut r = http_client.fetch(cl, timing_req(port, "/stall"), end)?
+    let mut buf: Bytes = list.with_capacity(8)
+    assert(http_client.fetch_read(mut r, mut buf)? == 1 && buf == b"a")
+    let _ = channel.send(reading, ())
+    let _ = http_client.fetch_read(mut r, mut buf)?
+    Ok(())
+}
+
+fn queued_reader_task(
+    take args: (http_client.Client, u16, u64),
+) -> Result[Bytes, http_client.FetchError] waits {
+    let (cl, port, end) = take args
+    let mut out: Bytes = list.with_capacity(8)
+    let _ = http_client.fetch_all(cl, mut out, timing_req(port, "/second"), end)?
+    Ok(take out)
+}
+
+// Cancelling a stalled read closes its socket and frees its slot on a 1-connection pool.
+// expect: run fetch_cancel_stalled_read_releases_pool(network) = true
+fn fetch_cancel_stalled_read_releases_pool(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let (take site, addr) = result.unwrap(host.listen(n, net.localhost(0), 4))
+    let end = host.mono_ns(c) + 5000000000
+    let (stalled_tx, stalled_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (reading_tx, reading_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 65536,
+        CancelServer(listener: take site, clock: c, deadline: end, stalled: take stalled_tx),
+        cancel_server,
+    )
+    let mut cfg = http_client.limits(1024)
+    cfg.conns_max = 1
+    cfg.waiters_max = 2
+    cfg.decode = false
+    let p = result.unwrap(http_client.pool(n, c, tasks, System, PublicWeb1, cfg))
+    let cl1 = http_client.handle(p)
+    let cl2 = http_client.share(cl1)
+    let cl3 = http_client.share(cl1)
+    let first = task.spawn(
+        tasks,
+        bytes 262144,
+        (take cl1, addr.port, end, take reading_tx),
+        stalled_reader_task,
+    )
+    result.unwrap(channel.receive(stalled_rx))
+    result.unwrap(channel.receive(reading_rx))
+    let second = task.spawn(tasks, bytes 262144, (take cl2, addr.port, end), queued_reader_task)
+    host.sleep_until(c, host.mono_ns(c) + 5000000)
+    match task.cancel_join(take first) {
+        Error(Cancelled(_)) | Ok(Error(Http(Cancelled))) => {},
+        _ => return false,
+    }
+    let body2 = result.unwrap(result.unwrap(task.join(take second)))
+    assert(body2 == b"ok")
+    let mut body3: Bytes = list.with_capacity(8)
+    let _ = result.unwrap(http_client.fetch_all(cl3, mut body3, timing_req(addr.port, "/third"), end))
+    assert(body3 == b"re")
+    result.unwrap(task.join(take server))
+}

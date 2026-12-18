@@ -187,8 +187,17 @@ pub type Limits: send {
     waiters_max: u16,         // fetches that may wait for a connection
     idle_ns: u64,             // how long an idle connection may be reused
     decode: bool,             // offer and remove gzip, deflate and zstd
-    continue_ns: u64          // how long upload_continue waits for 100 (Continue)
+    continue_ns: u64,         // how long upload_continue waits for 100 (Continue)
+    connect_ns: Option[u64],  // optional connect/slot-wait timeout alongside the absolute deadline
+    silence_ns: Option[u64]   // optional per-read silence timeout alongside the absolute deadline
 }
+pub type Timing: key + send {
+    deadline_ns: u64,
+    connect_ns: Option[u64],
+    silence_ns: Option[u64]
+}
+pub fn timing(deadline_ns: u64, connect_ns: Option[u64], silence_ns: Option[u64]) -> Timing noalloc
+pub fn set_silence(mut c: Connection, silence_ns: Option[u64]) noalloc
 pub fn limits(body_max: u64) -> Limits
 pub opaque type Pool
 pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64)
@@ -208,6 +217,7 @@ pub type CodingError: send = Unsupported | Flate(flate.FlateError) | Zstd(zstd.Z
 pub type FetchError: send = Http(Error) | Uncertain(Error) | Url(uri.Error) | Scheme | UserInfo | Resolve(NetError) | NoAddress | Location | TooManyRedirects | CrossOriginSecret | CrossOrigin | Coding(CodingError) | Busy | Gone
 pub opaque type Response: send
 pub fn fetch(cl: Client, req: Fetch, deadline_ns: u64) -> Result[Response, FetchError] waits
+pub fn fetch_timed(cl: Client, req: Fetch, timing: Timing) -> Result[Response, FetchError] waits
 pub fn fetch_guarded[G](cl: Client, req: Fetch, deadline_ns: u64, acquire: scoped[view] fn() -> Option[G] waits) -> Result[Response, FetchError] waits
 pub fn call(e: Endpoint, req: Call, deadline_ns: u64) -> Result[Response, FetchError] waits
 pub fn fetch_all(cl: Client, mut out: Bytes, req: Fetch, deadline_ns: u64) -> Result[ResponseHead, FetchError] waits

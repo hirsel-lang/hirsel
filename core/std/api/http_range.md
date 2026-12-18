@@ -10,6 +10,11 @@ pub type Want: key + send = Whole | From(u64) | Span(u64, u64) | Last(u64)
 pub fn range_span(want: Want, size: u64) -> Option[(u64, u64)]
 pub fn parse_range(value: Bytes) -> Option[Want]
 pub fn content_range(size: u64, span: Option[(u64, u64)]) -> Bytes
+pub type ContentRange: key + send = BytesRange(u64, u64, Option[u64]) | Unsatisfied(u64)
+pub fn parse_content_range(value: Bytes) -> Option[ContentRange] noalloc
+pub type Resume: key + send = Restart | Resume(u64)
+pub type ResumeError: key + send = UnexpectedStatus(u16) | UnexpectedContentRange | InvalidPartial | UnexpectedEncoding
+pub fn check_resume(head: http_client.ResponseHead, expected: Option[(u64, u64, u64)]) -> Result[Resume, ResumeError]
 ```
 
 `Want` is RFC 9110 §14.1.2's byte range.

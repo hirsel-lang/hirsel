@@ -893,14 +893,30 @@ fn park(take lease: Lease) {
     }
     let Lease(
         site: take site,
-        conn: take conn,
+        conn: take held,
         reused: _,
         back: take back,
         wake: take wake,
     ) = take lease
+    let mut conn = take held
+    http_client.set_silence(mut conn, None)
     if let Ok(()) = channel.try_send(back, Park(take site, take conn)) {
         // wake-only: a pending wake already wakes the receiver
         let _ = channel.try_send(wake, Wake)
+    }
+}
+
+fn connect_deadline(clock: Clock, deadline: u64, connect_ns: Option[u64]) -> u64 noalloc {
+    match connect_ns {
+        Some(ns) => order.min(deadline, int.saturating_add(host.mono_ns(clock), ns)),
+        None => deadline,
+    }
+}
+
+fn effective_timeout(override_ns: Option[u64], fallback_ns: Option[u64]) -> Option[u64] noalloc {
+    match override_ns {
+        Some(ns) => Some(ns),
+        None => fallback_ns,
     }
 }
 
@@ -952,8 +968,10 @@ fn exchange[G](
     headers: List[http_client.Header],
     segments: List[http_client.Segment],
     deadline: u64,
+    silence_ns: Option[u64],
     acquire: scoped[view] fn() -> Option[G] waits,
 ) -> Result[(), http_client.Error] waits {
+    http_client.set_silence(mut conn, silence_ns)
     http_client.start_fetch_guarded(
         mut conn,
         u.site.authority,
@@ -977,13 +995,15 @@ fn hop[G](
     headers: List[http_client.Header],
     segments: List[http_client.Segment],
     deadline: u64,
+    connect_ns: Option[u64],
+    silence_ns: Option[u64],
     acquire: scoped[view] fn() -> Option[G] waits,
 ) -> Result[Lease, http_client.FetchError] waits {
     let mut lease = match take kept {
         Some(take held) => take held,
-        None => checkout(cl, u.site, false, deadline)?,
+        None => checkout(cl, u.site, false, connect_deadline(cl.clock, deadline, connect_ns))?,
     }
-    match exchange(mut lease.conn, u, method, headers, segments, deadline, acquire) {
+    match exchange(mut lease.conn, u, method, headers, segments, deadline, silence_ns, acquire) {
         Ok(()) => {
             lease.reused = true
             return Ok(take lease)
@@ -999,10 +1019,10 @@ fn hop[G](
     {
         let stale = take lease
     }
-    let mut fresh = checkout(cl, u.site, true, deadline)?
+    let mut fresh = checkout(cl, u.site, true, connect_deadline(cl.clock, deadline, connect_ns))?
     if let Error(
         take e,
-    ) = exchange(mut fresh.conn, u, method, headers, segments, deadline, acquire) {
+    ) = exchange(mut fresh.conn, u, method, headers, segments, deadline, silence_ns, acquire) {
         let f = outcome_of(take e, fresh.conn)
         park(take fresh)
         return Error(take f)
@@ -1212,6 +1232,8 @@ fn run(
     request_body: List[http_client.Segment],
     confined: bool,
     deadline_ns: u64,
+    connect_ns: Option[u64],
+    silence_ns: Option[u64],
 ) -> Result[Response, http_client.FetchError] waits {
     let mut current = take first
     let mut kept: Option[Lease] = None
@@ -1242,6 +1264,8 @@ fn run(
             headers,
             segments,
             deadline_ns,
+            connect_ns,
+            silence_ns,
             http_client.unguarded,
         )?
         kept = None
@@ -1294,7 +1318,36 @@ pub fn fetch(
     deadline_ns: u64,
 ) -> Result[Response, http_client.FetchError] waits {
     let first = parse_url(string.from(req.url))?
-    run(cl, take first, req.method, req.headers, req.body, false, deadline_ns)
+    run(
+        cl,
+        take first,
+        req.method,
+        req.headers,
+        req.body,
+        false,
+        deadline_ns,
+        cl.limits.connect_ns,
+        cl.limits.silence_ns,
+    )
+}
+
+pub fn fetch_timed(
+    cl: Client,
+    req: http_client.Fetch,
+    timing: http_client.Timing,
+) -> Result[Response, http_client.FetchError] waits {
+    let first = parse_url(string.from(req.url))?
+    run(
+        cl,
+        take first,
+        req.method,
+        req.headers,
+        req.body,
+        false,
+        timing.deadline_ns,
+        effective_timeout(timing.connect_ns, cl.limits.connect_ns),
+        effective_timeout(timing.silence_ns, cl.limits.silence_ns),
+    )
 }
 
 pkg fn fetch_guarded[G](
@@ -1306,7 +1359,18 @@ pkg fn fetch_guarded[G](
     let first = parse_url(string.from(req.url))?
     let offer = automatic(cl, req.method, req.headers, false)
     let headers = hop_headers(req.headers, false, false, offer)
-    let lease = hop(cl, first, None, req.method, headers, req.body, deadline_ns, acquire)?
+    let lease = hop(
+        cl,
+        first,
+        None,
+        req.method,
+        headers,
+        req.body,
+        deadline_ns,
+        cl.limits.connect_ns,
+        cl.limits.silence_ns,
+        acquire,
+    )?
     response(cl, take lease, take first, offer, deadline_ns)
 }
 
@@ -1362,7 +1426,13 @@ fn upload_head[G](
 ) -> Result[Lease, http_client.FetchError] waits {
     let mut force_dial = fresh
     loop {
-        let mut lease = checkout(cl, site, force_dial, deadline)?
+        let mut lease = checkout(
+            cl,
+            site,
+            force_dial,
+            connect_deadline(cl.clock, deadline, cl.limits.connect_ns),
+        )?
+        http_client.set_silence(mut lease.conn, cl.limits.silence_ns)
         match http_client.start_guarded(mut lease.conn, req, expect, deadline, acquire) {
             Ok(()) => return Ok(take lease),
             Error(take e) => {
@@ -1539,7 +1609,17 @@ pub fn call(
         site: arc.share(e.site),
         target: string.from(req.target),
     )
-    run(e.client, take first, req.method, req.headers, req.body, true, deadline_ns)
+    run(
+        e.client,
+        take first,
+        req.method,
+        req.headers,
+        req.body,
+        true,
+        deadline_ns,
+        e.client.limits.connect_ns,
+        e.client.limits.silence_ns,
+    )
 }
 
 // Reads a whole body into `into`, growing it up to the body bound, and returns its head.
@@ -1591,7 +1671,17 @@ pub fn get(
     let first = parse_url(string.from(url))?
     let headers: List[http_client.Header] = list.new()
     let body: List[http_client.Segment] = list.new()
-    let r = run(cl, take first, "GET", headers, body, false, deadline_ns)?
+    let r = run(
+        cl,
+        take first,
+        "GET",
+        headers,
+        body,
+        false,
+        deadline_ns,
+        cl.limits.connect_ns,
+        cl.limits.silence_ns,
+    )?
     let h = read_all(take r, mut out, cl.limits.body_max)?
     Ok(http_client.status(h))
 }

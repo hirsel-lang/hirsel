@@ -178,84 +178,23 @@ pub fn asset_url(base: Base, tag: String, name: String) -> Result[String, Refusa
     Ok(take url)
 }
 
-fn partial_error() -> Refusal {
-    Integrity("invalid partial response")
-}
-
 fn response_offset(
     head: std.http_client.ResponseHead,
     range: Option[(u64, u64)],
 ) -> Result[u64, Refusal] {
-    let status = std.http_client.status(head)
-    if status == 404 {
-        return Error(ReleaseMissing)
+    let expected: Option[(u64, u64, u64)] = match range {
+        Some((first, total)) => Some((first, total, total)),
+        None => None,
     }
-    if status != 200 && status != 206 {
-        return Error(Unavailable("HTTP \(status)"))
+    match std.http_range.check_resume(head, expected) {
+        Ok(Restart) => Ok(0),
+        Ok(Resume(start)) => Ok(start),
+        Error(UnexpectedStatus(404)) => Error(ReleaseMissing),
+        Error(UnexpectedStatus(status)) => Error(Unavailable("HTTP \(status)")),
+        Error(UnexpectedContentRange) => Error(Integrity("unexpected Content-Range")),
+        Error(InvalidPartial) => Error(Integrity("invalid partial response")),
+        Error(UnexpectedEncoding) => Error(Integrity("unexpected content encoding")),
     }
-    let mut ranges = 0u64
-    let mut lengths = 0u64
-    for i in 0u64 .. std.http_client.field_count(head) {
-        let (key, value) = option.unwrap(std.http_client.field_at(head, i))
-        if std.http1.equal_ascii(key, b"content-encoding")
-            && !std.http1.equal_ascii(value, b"identity") {
-            return Error(Integrity("unexpected content encoding"))
-        }
-        if std.http1.equal_ascii(key, b"content-range") {
-            if status == 200 {
-                return Error(Integrity("unexpected Content-Range"))
-            }
-            let Some((first, total)) = range else {
-                return Error(partial_error())
-            }
-            if first >= total || value != std.http_range.content_range(total, range) {
-                return Error(partial_error())
-            }
-            ranges += 1
-        }
-        if status != 206 {
-            continue
-        }
-        if std.http1.equal_ascii(key, b"content-length") {
-            let Some((first, total)) = range else {
-                return Error(partial_error())
-            }
-            if value != string.as_bytes("\(total - first)") {
-                return Error(partial_error())
-            }
-            lengths += 1
-        }
-        if std.http1.equal_ascii(key, b"transfer-encoding") {
-            return Error(partial_error())
-        }
-        if std.http1.equal_ascii(key, b"content-type") {
-            let end = option.unwrap_or(
-                list.find_byte(value, 0, list.len(value), b';'),
-                list.len(value),
-            )
-            for byte in value {
-                if byte > 126 || byte < 32 && byte != 9 {
-                    return Error(partial_error())
-                }
-            }
-            if std.http1.equal_ascii(
-                std.http1.trim_ows(list.slice(value, 0, end)),
-                b"multipart/byteranges",
-            ) {
-                return Error(partial_error())
-            }
-        }
-    }
-    if status == 200 {
-        return Ok(0)
-    }
-    let Some((start, _)) = range else {
-        return Error(partial_error())
-    }
-    if lengths != 1 || ranges != 1 {
-        return Error(partial_error())
-    }
-    Ok(start)
 }
 
 fn request_failure(take error: client.Error) -> Refusal {
@@ -277,7 +216,8 @@ fn request_failure(take error: client.Error) -> Refusal {
         Resolve(_) => Unavailable("could not resolve release host"),
         NoAddress => Unavailable("could not resolve release host"),
         Http(TooLarge) => Integrity("body exceeds limit"),
-        Http(BodyFraming) => Integrity("truncated or invalid body"),
+        Http(PrematureEof) => Integrity("truncated body"),
+        Http(BodyFraming) => Integrity("invalid body framing"),
         Http(MalformedHead) => Integrity("invalid response head"),
         _ => Unavailable("release request failed"),
     }
@@ -329,11 +269,23 @@ fn issue(take job: client_scope.Job[Input]) -> Result[client.Response, Refusal] 
         )
     }
     let req = std.http_client.Fetch(method: "GET", url: take url, headers: take headers, body: [])
-    let until = order.min(deadline, int.saturating_add(host.mono_ns(clock), 60000000000))
     Ok(
         match take hop {
-            First(_) => client.release(session, req, until),
-            Redirect(take previous) => client.release_redirect(session, take previous, req, until),
+            First(_) => client.release(
+                session,
+                req,
+                deadline,
+                client.DEFAULT_CONNECT_NS,
+                client.DEFAULT_SILENCE_NS,
+            ),
+            Redirect(take previous) => client.release_redirect(
+                session,
+                take previous,
+                req,
+                deadline,
+                client.DEFAULT_CONNECT_NS,
+                client.DEFAULT_SILENCE_NS,
+            ),
         }
             ?=> request_failure,
     )
@@ -461,8 +413,8 @@ fn read_chunk(
         Local(mut file) => Ok(host.read(mut file, mut buffer) ?=> Filesystem),
         Remote(mut response) => match client.read(mut response, mut buffer) {
             Ok(n) => Ok(n),
-            Error(Transport(Http(TooLarge))) => Error(Integrity("body exceeds limit")),
-            Error(Limit) => Error(Integrity("body exceeds limit")),
+            Error(Transport(Http(TooLarge))) | Error(Limit) => Error(Integrity("body exceeds limit")),
+            Error(Transport(Http(BodyFraming))) => Error(Integrity("invalid body framing")),
             Error(take e) => {
                 interrupted = true
                 Error(request_failure(take e))
