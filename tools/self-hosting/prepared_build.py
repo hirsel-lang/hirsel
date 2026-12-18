@@ -75,6 +75,7 @@ def bind(work, obj, sources, *, publication=False, compiler_id=None):
         objects = ("prepared_entry", "prepared-run-x86_64", "checker-stat-x86_64",
                    "dir-view-x86_64", "generation-x86_64", "checker-files-x86_64")
         targets = (".Lseal", ".Lissue", ".Ltest", "prepared_time", ".Loutput",
+                   ".Lopen_fixture", ".Ltest_fixture",
                    ".Lcreate", ".Lrestrict", ".Ldescend", ".Lreplace",
                    ".Lgen_image", ".Lgen_named", ".Lgen_slot", ".Lgen_compiler",
                    ".Lgen_home", ".Lgen_open", ".Lgen_dir_meta", ".Lgen_file_meta", ".Lgen_inherit")
@@ -121,7 +122,7 @@ def launcher(cache, work):
     owner = owner_units(compiler[1], built.digest, standard, cli)
     # The assembly wrappers below implement exactly these three ordered signatures.
     if (sha256(owner[0][1]).hexdigest(), sha256(owner[1][1]).hexdigest(), sha256(owner[2][1]).hexdigest()) != (
-        "245c8accaf78b3ecfa7d0d06600217d395c9cfab9e40f7ca9e178d2344a385c7",
+        "133e7f1667de641b2faffe6ed4d164b6e2738d2883f420e2a58deed760287896",
         "f44364bab39479c8b0eb9e4c7d669eebbc751de19d7ac03427d8797d971ac441",
         "26544751dcf0968982c5f1e30bdb63680fac0ade341a4095e63f4d1e2ea97eba",
     ):

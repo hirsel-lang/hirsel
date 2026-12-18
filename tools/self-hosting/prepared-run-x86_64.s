@@ -122,6 +122,132 @@ prepared_seal_run:
     finish
 .size prepared_seal_run, .-prepared_seal_run
 
+# Open an explicitly supplied read-only test fixture directory once without following symlinks
+# or magic links, and return its owned O_PATH fd with (dev, ino) verified as S_IFDIR.
+.globl prepared_open_fixture
+.hidden prepared_open_fixture
+.type prepared_open_fixture,@function
+prepared_open_fixture:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 4192
+    mov r12, rsi
+    mov r13, [rdi]
+    mov r14, [rdi + 8]
+    test r14, r14
+    jz .Lof_denied
+    cmp r14, 4096
+    jae .Lof_nametoolong
+    xor ecx, ecx
+.Lof_copy:
+    movzx eax, byte ptr [r13 + rcx]
+    test eax, eax
+    jz .Lof_denied
+    mov byte ptr [rsp + rcx], al
+    inc rcx
+    cmp rcx, r14
+    jb .Lof_copy
+    mov byte ptr [rsp + r14], 0
+    lea rdx, [rsp + 4096]
+    mov qword ptr [rdx], 0x2b0000     # O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    mov qword ptr [rdx + 8], 0
+    mov qword ptr [rdx + 16], 0x06    # RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS
+    mov rdi, -100                     # AT_FDCWD
+    mov rsi, rsp
+    mov r10d, 24
+    mov eax, 437                      # openat2
+    syscall
+    test rax, rax
+    js .Lof_err
+    mov rbx, rax
+    cmp rax, 3
+    jb .Lof_close_denied
+    mov edi, ebx
+    lea rsi, [rsp + 4120]
+    call checker_stat
+    test rax, rax
+    jnz .Lof_close_denied
+    mov eax, dword ptr [rsp + 4120 + 24]
+    and eax, 0xf000
+    cmp eax, 0x4000                   # S_IFDIR
+    jne .Lof_close_notdir
+    mov qword ptr [r12], 0
+    mov [r12 + 8], rbx
+    mov rax, [rsp + 4120]
+    mov [r12 + 16], rax
+    mov rax, [rsp + 4120 + 8]
+    mov [r12 + 24], rax
+    jmp .Lof_done
+.Lof_close_notdir:
+    mov edi, ebx
+    mov eax, 3
+    syscall
+    mov rax, -20
+    jmp .Lof_err
+.Lof_close_denied:
+    mov edi, ebx
+    mov eax, 3
+    syscall
+.Lof_denied:
+    mov rax, -13
+    jmp .Lof_err
+.Lof_nametoolong:
+    mov rax, -36
+.Lof_err:
+    neg rax
+    mov qword ptr [r12], 1
+    mov qword ptr [r12 + 16], 0
+    mov qword ptr [r12 + 24], 0
+    cmp rax, 2
+    je .Lof_not_found
+    cmp rax, 1
+    je .Lof_err_denied
+    cmp rax, 13
+    je .Lof_err_denied
+    cmp rax, 18
+    je .Lof_err_denied
+    cmp rax, 20
+    je .Lof_err_denied
+    cmp rax, 40
+    je .Lof_err_denied
+    cmp rax, 17
+    je .Lof_err_exists
+    cmp rax, 9
+    je .Lof_err_closed
+    cmp rax, 32
+    je .Lof_err_closed
+    cmp rax, 28
+    je .Lof_err_nospace
+    mov qword ptr [r12 + 8], 4
+    mov [r12 + 16], rax
+    jmp .Lof_done
+.Lof_not_found:
+    mov qword ptr [r12 + 8], 0
+    jmp .Lof_done
+.Lof_err_denied:
+    mov qword ptr [r12 + 8], 1
+    jmp .Lof_done
+.Lof_err_exists:
+    mov qword ptr [r12 + 8], 2
+    jmp .Lof_done
+.Lof_err_closed:
+    mov qword ptr [r12 + 8], 3
+    jmp .Lof_done
+.Lof_err_nospace:
+    mov qword ptr [r12 + 8], 5
+.Lof_done:
+    add rsp, 4192
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    finish
+.size prepared_open_fixture, .-prepared_open_fixture
+
 # Take the file. The directory and terminated argument vector are borrowed
 # from the same Prepared. Nothing in the environment is forwarded.
 .globl prepared_issue_run
@@ -134,19 +260,25 @@ prepared_issue_run:
 .hidden prepared_issue_test
 prepared_issue_test:
     mov edx, 1
+    jmp .Lissue
+.globl prepared_issue_test_fixture
+.hidden prepared_issue_test_fixture
+prepared_issue_test_fixture:
+    mov edx, 2
 .Lissue:
     push rbx
     push r12
     push r13
     push r14
     push r15
-    sub rsp, 160
+    sub rsp, 192
     mov r15, rdx
     mov r12, rdi
     mov r13, rsi
     mov qword ptr [r13], 1
     mov qword ptr [r13 + 8], 0
     mov qword ptr [r13 + 16], 0
+    mov qword ptr [r13 + 24], 0
     mov r14, [r12]
     cmp r14, 3
     jb .Lissue_done
@@ -175,48 +307,74 @@ prepared_issue_test:
     and eax, 0x2f
     cmp eax, 0x2f
     jne .Lissue_close
+    xor ebx, ebx
+    cmp r15, 2
+    jne .Lissue_spawn
+    mov rbx, [r12 + 40]
+    cmp rbx, 3
+    jb .Lissue_close
+    mov edi, ebx
+    mov rsi, rsp
+    call checker_stat
+    test rax, rax
+    jnz .Lissue_close
+    mov rax, [rsp]
+    cmp rax, [r12 + 48]
+    jne .Lissue_close
+    mov rax, [rsp + 8]
+    cmp rax, [r12 + 56]
+    jne .Lissue_close
+    mov eax, dword ptr [rsp + 24]
+    and eax, 0xf000
+    cmp eax, 0x4000                # S_IFDIR
+    jne .Lissue_close
+.Lissue_spawn:
     mov rdi, rsp
     xor eax, eax
-    mov ecx, 20
+    mov ecx, 24
     rep stosq
-    mov [rsp + 40], r15
-    mov [rsp + 48], r15
+    test r15, r15
+    setne al
+    movzx eax, al
+    mov [rsp + 40], rax
+    mov [rsp + 48], rax
     mov [rsp], r14
     mov eax, [r12 + 24]
     mov [rsp + 8], rax
     mov rax, [r12 + 32]
     mov [rsp + 16], rax
-    lea rax, [rsp + 56]
+    lea rax, [rsp + 64]
     mov [rsp + 24], rax
+    mov [rsp + 56], rbx
     mov rdi, rsp
-    lea rsi, [rsp + 80]
+    lea rsi, [rsp + 96]
     call .text.exec_spawn
-    cmp qword ptr [rsp + 80], 0
+    cmp qword ptr [rsp + 96], 0
     jne .Lissue_error
     mov qword ptr [r13], 0
-    mov rax, [rsp + 96]
+    mov rax, [rsp + 112]
     mov [r13 + 8], rax
     cmp qword ptr [rsp + 48], 0
     je .Lissue_close
     mov rcx, 0x100000000
-    mov rax, [rsp + 128]
+    mov rax, [rsp + 144]
     or rax, rcx
     mov [r13 + 16], rax
-    mov rax, [rsp + 144]
+    mov rax, [rsp + 160]
     or rax, rcx
     mov [r13 + 24], rax
     jmp .Lissue_close
 .Lissue_error:
-    mov rax, [rsp + 88]
+    mov rax, [rsp + 104]
     mov [r13 + 8], rax
-    mov rax, [rsp + 96]
+    mov rax, [rsp + 112]
     mov [r13 + 16], rax
 .Lissue_close:
     mov edi, r14d
     mov eax, 3
     syscall
 .Lissue_done:
-    add rsp, 160
+    add rsp, 192
     pop r15
     pop r14
     pop r13

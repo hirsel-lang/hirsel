@@ -673,6 +673,10 @@
     sub rsp, 256
     mov [rbp-8], rsi
     mov [rbp-16], rdi
+.ifdef PREPARED_RUN
+    mov rax, [rdi + 56]
+    mov [rbp-176], rax
+.endif
     mov rax, [rdi]
     mov [rbp-152], rax
     add rdi, 8
@@ -865,6 +869,50 @@
     syscall
     test rax, rax
     js .Lchild_failure
+.ifdef PREPARED_RUN
+    mov rax, [rbp-176]
+    test rax, rax
+    jz .Lno_fixture
+    cmp dword ptr [rbp-152], 8
+    jne .Lfx_check_err
+    mov edi, 8
+    mov esi, 1030
+    mov edx, 9
+    mov eax, 72
+    syscall
+    test rax, rax
+    js .Lchild_failure
+    mov [rbp-152], rax
+.Lfx_check_err:
+    cmp dword ptr [rbp-68], 8
+    jne .Lfx_install
+    mov edi, 8
+    mov esi, 1030
+    mov edx, 9
+    mov eax, 72
+    syscall
+    test rax, rax
+    js .Lchild_failure
+    mov [rbp-68], rax
+.Lfx_install:
+    mov edi, [rbp-176]
+    cmp edi, 8
+    je .Lfx_uncloexec
+    mov esi, 8
+    mov eax, 33
+    syscall
+    cmp rax, 8
+    jne .Lchild_failure
+.Lfx_uncloexec:
+    mov edi, 8
+    mov esi, 2
+    xor edx, edx
+    mov eax, 72
+    syscall
+    test rax, rax
+    js .Lchild_failure
+.Lno_fixture:
+.endif
     xor eax, eax
     mov [rbp-256], rax
     mov [rbp-248], rax

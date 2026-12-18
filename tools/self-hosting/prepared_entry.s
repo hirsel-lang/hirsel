@@ -68,6 +68,60 @@ _start:
     add rsp, 40
     ret
 
+.Lopen_fixture:
+    xchg rdi, rsi
+    jmp prepared_open_fixture
+
+.Ltest_fixture:
+    cmp qword ptr [r9 + 8], 4
+    jne .Ltf_denied
+    push rbx
+    sub rsp, 64
+    mov rbx, rdi
+    mov r10, [r9]
+    mov rax, [r10]
+    mov [rsp + 8], rax
+    mov rax, [r10 + 8]
+    mov [rsp + 16], rax
+    mov [rsp + 24], rdx
+    mov [rsp + 32], rcx
+    mov [rsp + 40], r8
+    mov rax, [r10 + 16]
+    mov [rsp + 48], rax
+    mov rax, [r10 + 24]
+    mov [rsp + 56], rax
+    mov rdi, rsi
+    mov esi, 1030
+    mov edx, 3
+    mov eax, 72
+    syscall
+    test rax, rax
+    js .Ltf_dup_err
+    mov [rsp], rax
+    mov rdi, rsp
+    mov rsi, rbx
+    call prepared_issue_test_fixture
+    add rsp, 64
+    pop rbx
+    ret
+.Ltf_dup_err:
+    neg rax
+    mov qword ptr [rbx], 1
+    mov qword ptr [rbx + 8], 3
+    mov [rbx + 16], rax
+    mov qword ptr [rbx + 24], 0
+    xor edx, edx
+    add rsp, 64
+    pop rbx
+    ret
+.Ltf_denied:
+    mov qword ptr [rdi], 1
+    mov qword ptr [rdi + 8], 0
+    mov qword ptr [rdi + 16], 0
+    mov qword ptr [rdi + 24], 0
+    xor edx, edx
+    ret
+
 .section .note.GNU-stack,"",@progbits
 
 .section .rodata,"a",@progbits

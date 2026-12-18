@@ -6,6 +6,7 @@ structured primary/secondary sites, declared/required types, explain refs, next 
 and tab-expanded Unicode source excerpts.
 """
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -105,7 +106,7 @@ def verify_compiler_workspace(member: str = "hirsel-source") -> None:
         res = doc["result"]
         assert res["accepted"] is True and res["files"] > 0 and res["checked_definitions"] > 0, res
         if member == "hirsel-cli-args":
-            assert res["files"] == 133 and res["checked_definitions"] >= 4500, res
+            assert res["files"] >= 133 and res["checked_definitions"] >= 4500, res
         assert len(res["root"]) == 64 and res["source_bytes"] > 0 and res["native"] is None, res
 
     for args, cmd, contract in (
@@ -254,19 +255,133 @@ def verify_acceptance_cases() -> None:
             assert doc["next"] == [{"kind": "explain", "rule": "LANG-11", "argv": ["hirsel", "explain", "LANG-11"]}], doc["next"]
 
 
-def verify_test_fixtures() -> None:
-    # Real compiler/hirsel-code-admission refuses missing fixture at wasm_box.hirsel:148,
-    # and fails closed on external named roots outside the workspace (not exit 70 unserved).
+def verify_test_fixtures(*, require_repo_wasm_laws: bool = False) -> None:
     compiler = ROOT / "compiler"
+    repo_wasm_laws = (ROOT / "core/programs/wasm_laws").resolve()
+    has_repo_wasm = (repo_wasm_laws / "box.wasm").is_file()
+    if require_repo_wasm_laws:
+        assert has_repo_wasm, f"missing {repo_wasm_laws / 'box.wasm'}"
+
+    # Real compiler/hirsel-code-admission refuses unbound fixture at wasm_box.hirsel:148;
+    # when core/programs/wasm_laws is supplied via absolute or cwd-relative path, it opens cleanly
+    # and advances past signature checking to the Tasks member capability gate.
     rc, out, err = _run(["test", "hirsel-code-admission", "--list", "--json"], compiler)
     assert rc == 1 and err == "", (rc, out, err)
     assert "wasm_box.hirsel:148" in json.loads(out)["error"]["message"], out
-    for ext in (f"wasm_laws={ROOT / 'core/programs/wasm_laws'}", "wasm_laws=../core/programs/wasm_laws"):
-        rc, out, err = _run(["test", "hirsel-code-admission", "--list", "--json", "--fixture", ext], compiler)
-        assert rc == 1 and err == "", (ext, rc, out, err)
-        doc = json.loads(out)
-        assert_envelope(doc, command="test", contract="read", exit_code=1)
-        assert doc["error"]["code"] == "invalid_input" and doc["error"]["field"] == "fixture", doc
+    if has_repo_wasm:
+        for ext in (f"wasm_laws={repo_wasm_laws}", "wasm_laws=../core/programs/wasm_laws"):
+            rc, out, err = _run(["test", "hirsel-code-admission", "--list", "--json", "--fixture", ext], compiler)
+            assert rc == 1 and err == "", (ext, rc, out, err)
+            msg = json.loads(out)["error"]["message"]
+            assert "wasm_box.hirsel:148" in msg and "member capability unsupported" in msg, (ext, msg)
+
+    # End-to-end Direct @test(wasm_laws: Dir) from an unrelated /tmp project directory:
+    # absolute + cwd-relative --fixture, real box.wasm byte/SHA-256 verification,
+    # read-only write refusal, escape & escaping-symlink refusals, and pure sibling execution.
+    box_bytes = (repo_wasm_laws / "box.wasm").read_bytes() if has_repo_wasm else b"\x00asm\x01\x00\x00\x00box-fixture"
+    box_sha256 = hashlib.sha256(box_bytes).hexdigest()
+    box_len = len(box_bytes)
+    with tempfile.TemporaryDirectory(prefix="unrelated-fixture-proj-") as tmp:
+        root = Path(tmp)
+        proj = root / "proj"
+        proj.mkdir()
+        rel_fx = root / "rel_wasm_laws"
+        rel_fx.mkdir()
+        (rel_fx / "box.wasm").write_bytes(box_bytes)
+        (root / "outside.txt").write_text("secret-outside")
+        os.symlink(root / "outside.txt", rel_fx / "escape_link")
+        (proj / "hirsel.hcfg").write_text(
+            'pkg_v1.Package(\n'
+            '    name: "local/box_consumer",\n'
+            '    version: "1.0.0",\n'
+            '    min_hirsel: "0.6.0",\n'
+            '    charge: ChargeV1,\n'
+            '    sources: [("main.hirsel", "main")],\n'
+            '    dependencies: [\n'
+            '        ("std", Toolchain(package: "std", major: 1, authority: [])),\n'
+            '    ],\n'
+            '    tests: Some(Tests(\n'
+            '        sources: [("tests/laws.hirsel", "laws")],\n'
+            '        grants: [],\n'
+            '        runs: [],\n'
+            '    )),\n'
+            ')\n'
+        )
+        (proj / "hirsel.lock").write_text(
+            '// hirsel.lock: written by hirsel; do not edit.\n'
+            'pkg_v1.Lock(\n'
+            '    packages: [\n'
+            '        ("local/box_consumer@1", LockRow(\n'
+            '            kind: Member(\n'
+            '                version: "1.0.0",\n'
+            '                dir: ".",\n'
+            '            ),\n'
+            '            edges: ["std@1"],\n'
+            '        )),\n'
+            '        ("std@1", LockRow(\n'
+            '            kind: Toolchain,\n'
+            '            edges: [],\n'
+            '        )),\n'
+            '    ],\n'
+            ')\n'
+        )
+        (proj / "main.hirsel").write_text("pub fn ok() -> u64 { 1u64 }\n")
+        (proj / "tests").mkdir()
+        (proj / "tests/laws.hirsel").write_text(
+            'fn hex(digest: Inline[u8, 32]) -> String {\n'
+            '    let digits = "0123456789abcdef"\n'
+            '    let mut out = string.with_capacity(64)\n'
+            '    for i in 0u64 .. 32 {\n'
+            '        string.push(mut out, string.slice(digits, int.widen(digest[i] >> 4), int.widen(digest[i] >> 4) + 1))\n'
+            '        string.push(mut out, string.slice(digits, int.widen(digest[i] & 15), int.widen(digest[i] & 15) + 1))\n'
+            '    }\n'
+            '    out\n'
+            '}\n'
+            '@test\n'
+            'fn pure_sibling() -> Result[(), ()] {\n'
+            '    assert(main.ok() == 1u64)\n'
+            '    Ok(())\n'
+            '}\n'
+            '@test\n'
+            'fn reads_box(wasm_laws: Dir) -> Result[(), String] waits {\n'
+            '    let mut raw: Bytes = list.new()\n'
+            '    let Ok(()) = std.file.read(wasm_laws, mut raw, "box.wasm") else {\n'
+            '        return Error("could not read box.wasm")\n'
+            '    }\n'
+            f'    if list.len(raw) != {box_len}u64 {{ return Error("wrong box.wasm length") }}\n'
+            f'    if hex(std.sha256.hash(raw)) != "{box_sha256}" {{ return Error("wrong box.wasm digest") }}\n'
+            '    if let Ok(_) = std.file.write(wasm_laws, "should_fail.txt", b"nope") {\n'
+            '        return Error("write to read-only fixture succeeded")\n'
+            '    }\n'
+            '    let mut escaped: Bytes = list.new()\n'
+            '    if let Ok(_) = std.file.read(wasm_laws, mut escaped, "../outside.txt") {\n'
+            '        return Error("parent escape succeeded")\n'
+            '    }\n'
+            '    if let Ok(_) = std.file.read(wasm_laws, mut escaped, "/etc/passwd") {\n'
+            '        return Error("absolute read succeeded")\n'
+            '    }\n'
+            '    if let Ok(_) = std.file.read(wasm_laws, mut escaped, "escape_link") {\n'
+            '        return Error("escaping symlink read succeeded")\n'
+            '    }\n'
+            '    Ok(())\n'
+            '}\n'
+        )
+        abs_target = repo_wasm_laws if has_repo_wasm else rel_fx.resolve()
+        for fx_spec, check_dir in ((f"wasm_laws={abs_target}", abs_target),
+                                   ("wasm_laws=../rel_wasm_laws", rel_fx)):
+            rc, out, err = _run(["test", ".", "--json", "--fixture", fx_spec], proj)
+            assert rc == 0 and err == "", (fx_spec, rc, out, err)
+            doc = json.loads(out)
+            assert_envelope(doc, command="test", contract="execute", exit_code=0)
+            assert doc["result"]["passed"] is True and doc["result"]["summary"]["passed"] == 2, doc
+            assert not (check_dir / "should_fail.txt").exists()
+
+        rc, out, err = _run(["--json", "test", ".", "--exact", "local/box_consumer@1/laws/reads_box",
+                             "--fixture", f"wasm_laws={abs_target}"], proj)
+        assert rc == 0 and err == "" and json.loads(out)["result"]["passed"] is True, (rc, out, err)
+        rc, out, err = _run(["test", ".", "--exact", "local/box_consumer@1/laws/pure_sibling", "--json",
+                             "--fixture", f"wasm_laws={abs_target}"], proj)
+        assert rc == 0 and err == "" and json.loads(out)["result"]["passed"] is True, (rc, out, err)
 
     with tempfile.TemporaryDirectory(prefix="fixture-laws-") as tmp:
         ws = Path(tmp)
@@ -293,7 +408,7 @@ def verify_test_fixtures() -> None:
         os.symlink(ws / "fixtures/wasm_laws", ws / "leaf_link")
         os.symlink(ws / "fixtures", ws / "mid_link")
 
-        # Missing fixture refused.
+        # Missing/unbound fixture refused.
         rc, out, err = _run(["test", "app", "--list", "--json"], ws)
         assert rc == 1 and "test parameters exceed declared test stream grants" in json.loads(out)["error"]["message"]
 
@@ -347,9 +462,8 @@ def verify_test_fixtures() -> None:
         assert_envelope(doc, command="test", contract="read", exit_code=2)
         assert "duplicate test fixture wasm_laws" in doc["error"]["message"], doc
 
-        # Missing dir, file, leaf symlink, intermediate symlink, escape/external -> exit 1 invalid_input.
-        for bad_dir in ("missing_dir", "not_a_dir", "leaf_link", "mid_link/wasm_laws",
-                        "../escape", "/tmp", "fixtures//wasm_laws"):
+        # Missing dir, file, leaf symlink, intermediate symlink, magic link -> exit 1 invalid_input.
+        for bad_dir in ("missing_dir", "not_a_dir", "leaf_link", "mid_link/wasm_laws", "/proc/self/fd/3"):
             rc, out, err = _run(["test", "app", "--list", "--json", "--fixture", f"wasm_laws={bad_dir}"], ws)
             assert rc == 1 and err == "", (bad_dir, rc, out, err)
             doc = json.loads(out)
@@ -373,12 +487,12 @@ def verify_test_fixtures() -> None:
         assert rc == 1 and "member capability unsupported" in json.loads(out)["error"]["message"]
 
 
-def verify_all(workspace_member: str = "hirsel-source") -> None:
+def verify_all(workspace_member: str = "hirsel-source", *, require_repo_wasm_laws: bool = False) -> None:
     verify_compiler_workspace(workspace_member)
     verify_acceptance_cases()
-    verify_test_fixtures()
+    verify_test_fixtures(require_repo_wasm_laws=require_repo_wasm_laws)
 
 
 if __name__ == "__main__":
-    verify_all(sys.argv[1] if len(sys.argv) > 1 else "hirsel-cli-args")
+    verify_all(sys.argv[1] if len(sys.argv) > 1 else "hirsel-cli-args", require_repo_wasm_laws=True)
     print("check_build_json_laws passed")

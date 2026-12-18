@@ -703,7 +703,7 @@ def main():
         rule_links.chmod(0o444)
     assert checkout("test", "hirsel-lsp", "--list", "--json") == lsp_listed
     assert checkout("explain", "index") == (0, (ROOT / "docs/index.md").read_bytes(), b"")
-    check_build_json_laws.verify_all("hirsel-cli-args")
+    check_build_json_laws.verify_all("hirsel-cli-args", require_repo_wasm_laws=True)
 
     # End-to-end lock inspect --stdin [--json] laws directly through tools/hirsel.
     cli_args_differential.check_lock_inspect_contracts(str(ROOT / "tools/hirsel"), base_env=iso)
