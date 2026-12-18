@@ -139,7 +139,7 @@ enum Kind {
 /// the comparisons lower to.
 fn short(name: &str) -> Option<&str> {
     name.strip_prefix(RUNTIME)
-        .or((name == "memcmp").then_some(name))
+        .or(matches!(name, "memcmp" | "hs_ct_barrier").then_some(name))
 }
 
 fn kind(name: &str) -> Option<Kind> {
@@ -151,7 +151,7 @@ fn kind(name: &str) -> Option<Kind> {
         "zero_bytes" => Kind::Zero,
         "work_steps" => Kind::Steps,
         "memcmp" => Kind::Compare,
-        "ct_barrier" => Kind::CtBarrier,
+        "hs_ct_barrier" => Kind::CtBarrier,
         "stack_out" | "raise" | "raise_capacity" | "raise_string" | "raise_unwrap"
         | "null_walk" => Kind::Fault,
         _ => return None,

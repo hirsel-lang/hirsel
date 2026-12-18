@@ -87,5 +87,12 @@ entry hs_fp_reset, 0
 end hs_fp_reset
 
 #ifndef __APPLE__
+.section .text.hs_ct_barrier,"ax",%progbits
+#endif
+entry hs_ct_barrier, 0
+    ret
+end hs_ct_barrier
+
+#ifndef __APPLE__
 .section .note.GNU-stack,"",%progbits
 #endif

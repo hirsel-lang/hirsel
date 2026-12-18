@@ -69,4 +69,10 @@ end hs_fp_reset
 .Lmxcsr:
     .long 0x1f80
 
+.section .text.hs_ct_barrier,"ax",@progbits
+entry hs_ct_barrier, 0
+    mov rax, rdi
+    ret
+end hs_ct_barrier
+
 .section .note.GNU-stack,"",@progbits

@@ -22,7 +22,6 @@ mod functions {
     pub(super) use hirsel_rt_host::crc32c::*;
     pub(super) use hirsel_rt_host::cred::*;
     pub(super) use hirsel_rt_host::crypto_packet::*;
-    pub(super) use hirsel_rt_host::ct::*;
     pub(super) use hirsel_rt_host::entry::hirsel_core_launch_word;
     pub(super) use hirsel_rt_host::env::*;
     pub(super) use hirsel_rt_host::exec::narrow::*;
@@ -96,8 +95,9 @@ mod functions {
     pub(super) use libc::memcmp as bcmp;
     pub(super) use libc::{memcmp, memcpy, memmove, memset};
 
-    #[expect(unsafe_code, reason = "libc declarations for the native linker")]
+    #[expect(unsafe_code, reason = "native linker declarations")]
     unsafe extern "C" {
+        pub(super) fn hs_ct_barrier(value: u64) -> u64;
         pub(super) fn bzero(dest: *mut libc::c_void, len: libc::size_t);
         pub(super) fn round(value: f64) -> f64;
         pub(super) fn roundf(value: f32) -> f32;

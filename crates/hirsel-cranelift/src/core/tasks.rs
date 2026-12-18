@@ -559,7 +559,7 @@ impl Function<'_, '_, '_> {
                 1
             }
             RtOp::CtBarrier => {
-                outputs[0] = self.c_call(hirsel_core_ct_barrier, &[U], &[U], &args[..1])?[0];
+                outputs[0] = self.c_call(hs_ct_barrier, &[U], &[U], &args[..1])?[0];
                 1
             }
             RtOp::Crc64Nvme => {

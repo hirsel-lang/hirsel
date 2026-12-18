@@ -518,7 +518,7 @@ impl FunctionEmitter<'_> {
                 &[B],
                 &[p(&args[0]), u(&args[1]), u(&args[2])],
             ),
-            RtOp::CtBarrier => self.native_call(hirsel_core_ct_barrier, &[U], &[u(&args[0])]),
+            RtOp::CtBarrier => self.native_call(hs_ct_barrier, &[U], &[u(&args[0])]),
             RtOp::Crc64Nvme => self.native_call(
                 hirsel_core_crc64nvme,
                 &[U],

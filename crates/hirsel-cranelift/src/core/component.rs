@@ -126,7 +126,7 @@ fn row(name: &str, zstd: bool) -> Option<(&'static [Ty], &'static [Ty])> {
         work::ROOM if zstd => (&[P, U], &[B]),
         work::PAID if zstd => (&[P, U], &[]),
         "hirsel_core_raise_assert_message" if zstd => (&[P, U, P, P, P, P, U, U], &[]),
-        "hirsel_core_ct_barrier" => (&[U], &[U]),
+        "hs_ct_barrier" => (&[U], &[U]),
         "hirsel_core_alloc" => (&[P, P, U, U, U, B, K], &[P, U, U]),
         "hirsel_core_free_value" => (&[P, P, U], &[]),
         "hirsel_core_compare_bytes" => (&[P, U, P, U], &[I]),
@@ -223,7 +223,7 @@ pub(super) fn define(
         match name {
             // Cranelift compiles each function separately. The caller cannot
             // see through this local call's argument and result registers.
-            "hirsel_core_ct_barrier" => s.ret(&[s.args[0]]),
+            "hs_ct_barrier" => s.ret(&[s.args[0]]),
             limits::ENTER => s.enter(),
             "hirsel_core_limit_exit" => s.exit(),
             work::STEP => s.debit(true),
