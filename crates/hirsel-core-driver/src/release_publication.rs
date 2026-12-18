@@ -708,29 +708,24 @@ impl ReleasePublicationSteps for CheckProduct {
                 packed::read(store, ObjectKind::Annex, annex)?.into(),
             ))
         };
-        let to_pack = bodies
-            .values()
-            .map(|pair| (pair.body, pair.annex, raw_bodies.remove(&pair.body.hash)))
-            .collect();
+        let mut bodies: Vec<_> = bodies.into_values().collect();
         drop(pack_phase);
-        let (packs, body_to_pack) = packed::pack_bodies_with(
+        let packs = packed::pack_bodies_with(
             store,
-            to_pack,
+            &mut bodies,
+            raw_bodies,
             prepared_source
                 .as_ref()
                 .map(|source| (source, &covered_by_prepared)),
             load_missing,
         )?;
-        for (hash, pair) in &mut bodies {
-            pair.pack = Some(body_to_pack[hash]);
-        }
         let opacity = reached.unit_opacity(self, &entry.definition)?;
         let recipe = Recipe {
             exports,
             groups: groups.into_values().collect(),
             inline_groups: inline_groups.into_values().collect(),
             packs,
-            bodies: bodies.into_values().collect(),
+            bodies,
             sources: files
                 .into_iter()
                 .map(|(path, digest)| wire::SourceRow { path, digest })

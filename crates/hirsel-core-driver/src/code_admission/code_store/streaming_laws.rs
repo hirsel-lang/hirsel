@@ -281,34 +281,7 @@ fn streaming_verify_bounds_live_decoded_bytes_and_formats_rich_limit_context() {
 
 #[test]
 fn an_edited_member_reencodes_only_its_pack_chunk() {
-    use crate::code_admission::packed::{PackItem, pack_body_bytes};
-    let items = |edited: usize| -> Vec<PackItem> {
-        (0..64)
-            .map(|i| {
-                let src = format!(
-                    "core v1\nsig g0 = () -> ()\ninst n0 = app@1/main/f{i} [] []\nfn f0 = n0 g0 {{\nb0:\n  return\n}}\n"
-                );
-                let module = hirsel_core_ir::text::parse(&src).unwrap();
-                let sources = hirsel_core_ir::source::SourceMap::default();
-                let (encoded, _) = hirsel_core_ir::normal::encode_with_annex(
-                    &module,
-                    FuncId(0),
-                    &sources.positions(),
-                );
-                // Equal lengths keep the edited member's own cut decision.
-                let annex = vec![u8::from(i == edited); 48 << 10];
-                let body = ObjectRef {
-                    hash: ObjectKind::Body.hash(&encoded.bytes),
-                    len: encoded.bytes.len() as u64,
-                };
-                let annex_ref = ObjectRef {
-                    hash: ObjectKind::Annex.hash(&annex),
-                    len: annex.len() as u64,
-                };
-                (body, annex_ref, Arc::from(encoded.bytes), annex.into())
-            })
-            .collect()
-    };
+    use crate::code_admission::packed::{edit_items as items, pack_body_bytes};
     let dir = tempfile::tempdir().unwrap();
     let store = CodeStore::new(dir.path());
     let original = items(usize::MAX);
@@ -317,11 +290,8 @@ fn an_edited_member_reencodes_only_its_pack_chunk() {
     let edited = original
         .iter()
         .position(|(body, ..)| {
-            initial
-                .values()
-                .filter(|&&pack| pack == initial[&body.hash])
-                .count()
-                > 1
+            let pack = initial.iter().find(|pair| pair.body == *body).unwrap().pack;
+            initial.iter().filter(|pair| pair.pack == pack).count() > 1
         })
         .expect("a shared chunk");
     let (after, assignment) = pack_body_bytes(&store, items(edited)).unwrap();
@@ -341,22 +311,32 @@ fn an_edited_member_reencodes_only_its_pack_chunk() {
         let request = crate::working_sets::DevRequest::begin();
         crate::meter::trace::begin();
         let current = items(edited);
-        let deferred = current
-            .iter()
-            .map(|(body, annex, ..)| (*body, *annex, None))
-            .collect();
+        let mut warm_assignment = assignment.clone();
+        for pair in &mut warm_assignment {
+            pair.pack = Some(u32::MAX);
+        }
         let mut rebuilt = Vec::new();
-        let (warm, warm_assignment) =
-            packed::pack_bodies_with(&resident, deferred, None, |body, annex| {
+        let warm = packed::pack_bodies_with(
+            &resident,
+            &mut warm_assignment,
+            Default::default(),
+            None,
+            |body, annex| {
                 let (expected, sites, code, bytes) = &current[edited];
                 assert_eq!((body, annex), (*expected, *sites));
                 rebuilt.push(body);
                 Ok((code.clone().into(), bytes.clone()))
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         assert_eq!(rebuilt, [current[edited].0]);
         assert!(crate::meter::trace::work("recipe neighbours unpacked") > 0);
         let encoded = crate::meter::trace::work("recipe packs encoded");
+        let probes = crate::meter::trace::work("recipe pack payload probes");
+        let neighbours = crate::meter::trace::work("recipe neighbours unpacked");
+        assert_eq!(probes, neighbours + 1);
+        assert!(probes < current.len() as u64);
+        crate::meter::trace::finish();
         drop(request);
         assert_eq!((&warm, &warm_assignment, encoded), (&after, &assignment, 1));
     }
@@ -836,7 +816,7 @@ fn packed_closure_and_inline_groups_collapse_objects_and_bytes_with_exact_refusa
 
     let store_dir = tempfile::tempdir().unwrap();
     let store = CodeStore::new(store_dir.path());
-    let (packs, body_to_pack) =
+    let (packs, assigned) =
         crate::code_admission::packed::pack_body_bytes(&store, to_pack.clone()).unwrap();
     assert!(
         !packs.is_empty() && packs.len() <= 4,
@@ -845,8 +825,10 @@ fn packed_closure_and_inline_groups_collapse_objects_and_bytes_with_exact_refusa
     );
     assert!(recipe.groups.is_empty(), "all 1-member groups are inline");
     assert_eq!(recipe.inline_groups.len(), count);
-    for pair in &mut recipe.bodies {
-        pair.pack = Some(body_to_pack[&pair.body.hash]);
+    assert_eq!(assigned.len(), recipe.bodies.len());
+    for (pair, assignment) in recipe.bodies.iter_mut().zip(assigned) {
+        assert_eq!((pair.body, pair.annex), (assignment.body, assignment.annex));
+        pair.pack = assignment.pack;
     }
     recipe.packs = packs;
     let recipe_bytes = recipe.encode();
@@ -937,8 +919,10 @@ fn packed_closure_and_inline_groups_collapse_objects_and_bytes_with_exact_refusa
     ));
 
     let mut extra_builder = PackedClosureBuilder::default();
-    for (body_ref, _, body, annex) in &to_pack {
-        if body_to_pack[&body_ref.hash] == 0 {
+    to_pack.sort_unstable_by_key(|row| row.0.hash);
+    for ((body_ref, _, body, annex), pair) in to_pack.iter().zip(&recipe.bodies) {
+        assert_eq!(pair.body, *body_ref);
+        if pair.pack == Some(0) {
             extra_builder.add_body(body_ref.hash, body, annex).unwrap();
         }
     }

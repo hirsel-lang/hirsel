@@ -9,9 +9,9 @@ pub(crate) use hirsel_code_admission::packed::decode_pack;
 pub(crate) use hirsel_code_admission::packed::decompress_pack;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::normal::PackedClosureBuilder;
-use hirsel_core_ir::release_recipe::ObjectRef;
-use rustc_hash::{FxHashMap, FxHashSet};
-use std::{borrow::Cow, collections::BTreeMap, io, io::Read, sync::Arc};
+use hirsel_core_ir::release_recipe::{BodyRef, ObjectRef};
+use rustc_hash::FxHashSet;
+use std::{collections::BTreeMap, io, io::Read, sync::Arc};
 
 /// Zstd compression level for release closure pack chunks: fast to publish
 /// (~15-30x reduction on pooled HIR closures) and fast to decompress on admission.
@@ -41,7 +41,6 @@ pub(crate) fn compress_pack(raw: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 pub(crate) type Payload = (BodyCode, Arc<[u8]>);
-pub(crate) type PackInput = (ObjectRef, ObjectRef, Option<Payload>);
 
 pub(crate) fn read(store: &CodeStore, kind: ObjectKind, object: ObjectRef) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -56,26 +55,19 @@ pub(crate) type PackItem = (ObjectRef, ObjectRef, Arc<[u8]>, Arc<[u8]>);
 pub(crate) fn pack_body_bytes(
     store: &CodeStore,
     items: Vec<PackItem>,
-) -> io::Result<(Vec<ObjectRef>, FxHashMap<ContentHash, u32>)> {
-    pack_bodies(
-        store,
-        items
-            .into_iter()
-            .map(|(body, annex, code, sites)| (body, annex, Some((code.into(), sites))))
-            .collect(),
-    )
-}
-
-pub(crate) fn pack_bodies(
-    store: &CodeStore,
-    items: Vec<PackInput>,
-) -> io::Result<(Vec<ObjectRef>, FxHashMap<ContentHash, u32>)> {
-    pack_bodies_with(store, items, None, |body, annex| {
-        Ok((
-            Arc::<[u8]>::from(read(store, ObjectKind::Body, body)?).into(),
-            read(store, ObjectKind::Annex, annex)?.into(),
-        ))
-    })
+) -> io::Result<(Vec<ObjectRef>, Vec<BodyRef>)> {
+    let (mut pairs, payloads): (Vec<_>, BTreeMap<_, _>) = items
+        .into_iter()
+        .map(|(body, annex, code, sites)| {
+            (
+                BodyRef::loose(body, annex),
+                (body.hash, (code.into(), sites)),
+            )
+        })
+        .unzip();
+    pairs.sort_unstable_by_key(|pair| pair.body.hash);
+    let packs = pack_bodies_with(store, &mut pairs, payloads, None, |_, _| unreachable!())?;
+    Ok((packs, pairs))
 }
 
 /// Chunks are contiguous in body-hash order. When one member changes,
@@ -116,13 +108,14 @@ impl ChunkRanges {
 
 pub(crate) fn pack_bodies_with(
     store: &CodeStore,
-    mut items: Vec<PackInput>,
+    items: &mut [BodyRef],
+    mut payloads: BTreeMap<ContentHash, Payload>,
     prepared: Option<(&BodySource, &FxHashSet<ContentHash>)>,
     mut load_missing: impl FnMut(ObjectRef, ObjectRef) -> io::Result<Payload>,
-) -> io::Result<(Vec<ObjectRef>, FxHashMap<ContentHash, u32>)> {
+) -> io::Result<Vec<ObjectRef>> {
     let _phase = crate::meter::trace::span("recipe pack encode and store");
     if items.is_empty() {
-        return Ok((Vec::new(), FxHashMap::default()));
+        return Ok(Vec::new());
     }
     let ranges = crate::working_sets::retaining().then(|| CHUNK_RANGES.previous_or_default());
     let keep_frames = ranges.is_some() && store.is_cache();
@@ -136,6 +129,11 @@ pub(crate) fn pack_bodies_with(
         (prior, source)
     });
     let mut load_missing = |body: ObjectRef, annex: ObjectRef| {
+        #[cfg(test)]
+        crate::meter::trace::count("recipe pack payload probes", 1);
+        if let Some(payload) = payloads.remove(&body.hash) {
+            return Ok(payload);
+        }
         // Only a changed chunk reaches here. For an exact supplier-covered
         // pair the installation already holds the canonical wire bytes.
         if let Some((source, covered)) = prepared
@@ -157,7 +155,11 @@ pub(crate) fn pack_bodies_with(
         }
         load_missing(body, annex)
     };
-    items.sort_unstable_by_key(|(body, ..)| body.hash);
+    debug_assert!(
+        items
+            .windows(2)
+            .all(|pair| pair[0].body.hash < pair[1].body.hash)
+    );
     // Build the chunk boundaries before taking the store lock. The key
     // names the ordered body and annex references, never just the endpoints.
     let mut pending = Vec::new();
@@ -165,7 +167,7 @@ pub(crate) fn pack_bodies_with(
     let mut refs = Vec::new();
     let mut finish = |range: std::ops::Range<usize>| {
         refs.clear();
-        for (body, annex, ..) in &items[range.clone()] {
+        for BodyRef { body, annex, .. } in &items[range.clone()] {
             for object in [body, annex] {
                 refs.extend_from_slice(&object.hash.0);
                 refs.extend_from_slice(&object.len.to_le_bytes());
@@ -182,7 +184,7 @@ pub(crate) fn pack_bodies_with(
     };
     let mut start = 0;
     let mut chunk_raw = 0usize;
-    for (idx, (body, annex, ..)) in items.iter().enumerate() {
+    for (idx, BodyRef { body, annex, .. }) in items.iter().enumerate() {
         let raw = (body.len as usize).saturating_add(annex.len as usize);
         if start < idx && chunk_raw.saturating_add(raw) > PACK_CHUNK_RAW_CAP {
             finish(start..idx);
@@ -233,7 +235,7 @@ pub(crate) fn pack_bodies_with(
     if let Some(slot) = ranges {
         let (ends, packs) = chunks
             .iter()
-            .map(|(pack, range)| (items[range.end - 1].0.hash, *pack))
+            .map(|(pack, range)| (items[range.end - 1].body.hash, *pack))
             .unzip();
         *slot.lock().unwrap() = ChunkRanges {
             ends,
@@ -243,35 +245,27 @@ pub(crate) fn pack_bodies_with(
     }
     chunks.sort_unstable_by_key(|(object, _)| object.hash);
     let mut packs = Vec::with_capacity(chunks.len());
-    let mut body_to_pack = FxHashMap::with_capacity_and_hasher(items.len(), Default::default());
     for (pack_idx, (object, range)) in chunks.into_iter().enumerate() {
         let pack_idx = u32::try_from(pack_idx).map_err(|_| io::Error::other("too many packs"))?;
         packs.push(object);
-        for (body, ..) in &items[range] {
-            body_to_pack.insert(body.hash, pack_idx);
+        for pair in &mut items[range] {
+            pair.pack = Some(pack_idx);
         }
     }
-    Ok((packs, body_to_pack))
+    Ok(packs)
 }
 
 fn pack_chunk(
     store: &CodeStore,
-    items: &[PackInput],
+    items: &[BodyRef],
     load_missing: &mut impl FnMut(ObjectRef, ObjectRef) -> io::Result<Payload>,
 ) -> io::Result<(ObjectRef, Vec<u8>)> {
     let mut builder = PackedClosureBuilder::default();
     let mut raw = 0u64;
-    for (body, annex, payload) in items {
-        let loaded;
-        let (body_bytes, annex_bytes) = match payload {
-            Some((code, sites)) => (code.bytes(), Cow::Borrowed(sites.as_ref())),
-            None => {
-                loaded = load_missing(*body, *annex)?;
-                (loaded.0.bytes(), Cow::Borrowed(loaded.1.as_ref()))
-            }
-        };
+    for &BodyRef { body, annex, .. } in items {
+        let (code, sites) = load_missing(body, annex)?;
         builder
-            .add_body(body.hash, &body_bytes, &annex_bytes)
+            .add_body(body.hash, &code.bytes(), &sites)
             .map_err(|e| io::Error::other(format!("pack body {}: {e}", body.hash)))?;
         raw += body.len + annex.len;
     }
@@ -313,9 +307,10 @@ fn prepared_neighbour_matches_cold_pack_and_refuses_stale_or_invalid_bytes() {
         let store = CodeStore::new(warm.path());
         let source = BodySource::bundle([(body, bytes), (annex, positions)].into(), &[]);
         let covered = [pair.body.hash].into_iter().collect();
-        let (actual, _) = pack_bodies_with(
+        let actual = pack_bodies_with(
             &store,
-            vec![(pair.body, pair.annex, None)],
+            &mut [pair],
+            BTreeMap::new(),
             Some((&source, &covered)),
             |_, _| panic!("must not rematerialize a covered pair"),
         )?;
@@ -407,4 +402,33 @@ fn batch_reuse_refreshes_only_present_packs_and_rebuilds_an_eviction() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(publish(sites), (a, 1, 0));
     assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+#[cfg(test)]
+pub(crate) fn edit_items(edited: usize) -> Vec<PackItem> {
+    (0..64)
+        .map(|i| {
+            let src = format!(
+                "core v1\nsig g0 = () -> ()\ninst n0 = app@1/main/f{i} [] []\nfn f0 = n0 g0 {{\nb0:\n  return\n}}\n"
+            );
+            let module = hirsel_core_ir::text::parse(&src).unwrap();
+            let sources = hirsel_core_ir::source::SourceMap::default();
+            let (encoded, _) = hirsel_core_ir::normal::encode_with_annex(
+                &module,
+                hirsel_core_ir::FuncId(0),
+                &sources.positions(),
+            );
+            // Equal lengths keep the edited member's own cut decision.
+            let annex = vec![u8::from(i == edited); 48 << 10];
+            let body = ObjectRef {
+                hash: ObjectKind::Body.hash(&encoded.bytes),
+                len: encoded.bytes.len() as u64,
+            };
+            let annex_ref = ObjectRef {
+                hash: ObjectKind::Annex.hash(&annex),
+                len: annex.len() as u64,
+            };
+            (body, annex_ref, Arc::from(encoded.bytes), annex.into())
+        })
+        .collect()
 }
