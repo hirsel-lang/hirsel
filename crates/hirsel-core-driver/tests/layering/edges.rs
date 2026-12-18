@@ -3,13 +3,12 @@
 use serde_json::Value;
 use std::process::Command;
 
-pub(super) const TEST_FEATURE_EDGES: [(&str, &str, &str); 3] = [
+pub(super) const TEST_FEATURE_EDGES: [(&str, &str, &str); 2] = [
     (
         "hirsel-core-check",
         "hirsel-driver-fixtures",
         "test-fixtures",
     ),
-    ("hirsel-core-rt", "hirsel-rt-crash-model", "testing"),
     ("hirsel-core-rt", "hirsel-rt-sim", "sim-world"),
 ];
 

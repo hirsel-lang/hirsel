@@ -61,8 +61,6 @@ pub mod tape;
 mod task_heap;
 #[cfg(test)]
 mod tasks;
-#[cfg(feature = "testing")]
-extern crate hirsel_rt_crash_model as _;
 pub mod test_teardown;
 #[cfg(test)]
 mod units;
