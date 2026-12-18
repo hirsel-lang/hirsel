@@ -38,6 +38,8 @@ const SHT_PROGBITS: u32 = 1
 
 const SHT_SYMTAB: u32 = 2
 
+const SHT_STRTAB: u32 = 3
+
 const SHT_RELA: u32 = 4
 
 const SHT_DYNAMIC: u32 = 6
@@ -54,11 +56,17 @@ const SHF_EXECINSTR: u64 = 4
 
 const DT_NULL: u64 = 0
 
+const DT_NEEDED: u64 = 1
+
+const DT_STRTAB: u64 = 5
+
 const DT_RELA: u64 = 7
 
 const DT_RELASZ: u64 = 8
 
 const DT_RELAENT: u64 = 9
+
+const DT_STRSZ: u64 = 10
 
 const DT_REL: u64 = 17
 
@@ -739,6 +747,7 @@ fn has_section(names: List[Bytes], name: String) -> bool {
 }
 
 fn check_inventory(
+    target: member.Target,
     raw: Bytes,
     names: List[Bytes],
     sections: List[SectionHeader],
@@ -762,6 +771,21 @@ fn check_inventory(
     let mut inventory = clone(list.slice(raw, surface.offset, surface.offset + surface.size))
     list.push(mut inventory, 0u8)
     list.append(mut inventory, list.slice(raw, abi.offset, abi.offset + abi.size))
+    let got = sha256_bytes(inventory)
+    if list.is_empty(exports) {
+        if target != member.X86_64Linux || exec {
+            return Error(ShellSection(what: TASK_ABI))
+        }
+        // SHA-256 of empty .hirsel_host_names, NUL and "hirsel-direct-empty-v1 linux-lp64 empty\n".
+        let empty: Bytes = [
+            0x3f, 0x0c, 0xaa, 0x79, 0x39, 0x70, 0x08, 0x29, 0xa6, 0x88, 0x50, 0xe7, 0x33, 0x70, 0x8a, 0x62,
+            0xde, 0xe0, 0x97, 0x1a, 0xf8, 0x65, 0xd6, 0x33, 0xdd, 0x7b, 0xae, 0x09, 0x65, 0x2a, 0x65, 0x45,
+        ]
+        if got != empty {
+            return Error(ShellSection(what: TASK_ABI))
+        }
+        return Ok(())
+    }
     // Runtime LIVE_TASKS_V1. A pin alone cannot admit a partial task surface.
     let live: Bytes = [
         0x2f,
@@ -797,8 +821,56 @@ fn check_inventory(
         0xf8,
         0x13,
     ]
-    if sha256_bytes(inventory) != live {
+    if got != live {
         return Error(ShellSection(what: TASK_ABI))
+    }
+    Ok(())
+}
+
+fn check_empty_needed(
+    raw: Bytes,
+    loads: List[ProgramHeader],
+    names: List[Bytes],
+    sections: List[SectionHeader],
+) -> Result[(), Fault] {
+    let dyn_index = find_unique_section(names, ".dynamic")?
+    let dyn_sec = sections[dyn_index]
+    let mut strtab: Option[u64] = None
+    let mut strsz: Option[u64] = None
+    let mut needed: List[u64] = list.new()
+    for i in 0u64 .. dyn_sec.size / 16 {
+        let at = dyn_sec.offset + i * 16
+        let tag = u64_le(raw, at)
+        let val = u64_le(raw, at + 8)
+        if tag == DT_STRTAB {
+            if strtab != None { return Error(ShellSection(what: ".dynamic")) }
+            strtab = Some(val)
+        } else if tag == DT_STRSZ {
+            if strsz != None { return Error(ShellSection(what: ".dynamic")) }
+            strsz = Some(val)
+        } else if tag == DT_NEEDED {
+            list.push(mut needed, val)
+        } else if tag == DT_NULL {
+            break
+        }
+    }
+    let Some(str_addr) = strtab else { return Error(ShellSection(what: ".dynamic")) }
+    let Some(str_len) = strsz else { return Error(ShellSection(what: ".dynamic")) }
+    let str_index = find_unique_section(names, ".dynstr")?
+    let str_sec = sections[str_index]
+    if str_sec.kind != SHT_STRTAB
+        || !mapped_section(loads, str_sec)
+        || str_sec.address != str_addr
+        || str_sec.size != str_len
+        || list.len(needed) != 1 {
+        return Error(ShellSection(what: ".dynamic"))
+    }
+    let dynstr = clone(list.slice(raw, str_sec.offset, str_sec.offset + str_sec.size))
+    let Some(take lib) = cstring_at(dynstr, needed[0]) else {
+        return Error(ShellSection(what: ".dynamic"))
+    }
+    if !bytes_eq_str(lib, "libc.so.6") {
+        return Error(ShellSection(what: ".dynamic"))
     }
     Ok(())
 }
@@ -1237,28 +1309,30 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
     let mut prev_name: Option[String] = None
     let mut pos = names_sec.offset
     let names_end = names_sec.offset + names_sec.size
-    loop {
-        let mut stop = pos
-        while stop < names_end && raw[stop] != 0 {
-            stop += 1
-        }
-        let Ok(take nm) = string.from_utf8(clone(list.slice(raw, pos, stop))) else {
-            return Error(ShellNames)
-        }
-        if string.byte_len(nm) == 0 {
-            return Error(ShellNames)
-        }
-        if let Some(prev) = prev_name {
-            if str_le_or_eq(nm, prev) {
+    if names_sec.size > 0 {
+        loop {
+            let mut stop = pos
+            while stop < names_end && raw[stop] != 0 {
+                stop += 1
+            }
+            let Ok(take nm) = string.from_utf8(clone(list.slice(raw, pos, stop))) else {
                 return Error(ShellNames)
             }
+            if string.byte_len(nm) == 0 {
+                return Error(ShellNames)
+            }
+            if let Some(prev) = prev_name {
+                if str_le_or_eq(nm, prev) {
+                    return Error(ShellNames)
+                }
+            }
+            prev_name = Some(clone(nm))
+            list.push(mut export_names, take nm)
+            if stop == names_end {
+                break
+            }
+            pos = stop + 1
         }
-        prev_name = Some(clone(nm))
-        list.push(mut export_names, take nm)
-        if stop == names_end {
-            break
-        }
-        pos = stop + 1
     }
 
     let mut symtab_opt: Option[u64] = None
@@ -1296,12 +1370,17 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
 
     let mut slot_at: Option[u64] = None
     let mut object_at: Option[u64] = None
+    let mut has_core_sym = false
     let sym_count = sym_sec.size / SYM_SIZE
     for i in 0u64 .. sym_count {
         let at = sym_sec.offset + i * SYM_SIZE
         let name_off: u64 = int.widen(u32_le(raw, at))
         let Some(sym_name) = cstring_at(str_bytes, name_off) else {
             return Error(ShellTruncated)
+        }
+        if list.len(sym_name) >= 12
+            && bytes_eq_at(sym_name, 0, string.as_bytes("hirsel_core_"), 0, 12) {
+            has_core_sym = true
         }
         let info = raw[at + 4]
         let shndx = u16_le(raw, at + 6)
@@ -1546,7 +1625,13 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
         binding,
         ByteRange(start: entry_sec.address, len: entry_sec.size),
     )?
-    check_inventory(raw, section_names, sections, names_sec, export_names, has_exec)?
+    check_inventory(target, raw, section_names, sections, names_sec, export_names, has_exec)?
+    if list.is_empty(export_names) {
+        if has_core_sym {
+            return Error(ShellNames)
+        }
+        check_empty_needed(raw, loads, section_names, sections)?
+    }
     let image_digest = sha256_bytes(raw)
     let abi_digest = variant_abi_digest(target, export_names, binding)
     let window = ByteRange(start: window_start, len: reach - window_start)
