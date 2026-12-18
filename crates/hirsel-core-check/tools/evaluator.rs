@@ -169,6 +169,18 @@ fn main() -> io::Result<()> {
             Some("hirsel.edge-policy.v1"),
             &["runner@1/runner/encode_edge_policies"],
         )
+    } else if program == "dev_front" {
+        packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
+        packages.insert(
+            0,
+            modules(
+                &sources.join("core/programs/runner"),
+                "runner",
+                &[("dev-front", "runner")],
+                &["core", "std"],
+            ),
+        );
+        (Some("hirsel.dev-front.v1"), &["runner@1/runner/dev_front"])
     } else if program == "evaluator" {
         packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
         packages.insert(

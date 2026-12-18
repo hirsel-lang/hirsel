@@ -410,3 +410,182 @@ fn the_origin_admits_a_bounded_number_and_closes_blocked_tunnels_when_it_stops()
     assert_eq!(blocked.read(&mut [0u8; 16]).unwrap_or(0), 0);
     tool.exit();
 }
+
+#[test]
+fn head_size_and_header_count_limits_preserve_64k_and_128_headers() {
+    let mut gate = ReadyGate::new("12".repeat(16), "127.0.0.1:1".into());
+    let front = front(&[]);
+    let origin = serve(&front);
+    let tool = Tool::start("gen1");
+    gate.start(INPUT);
+    announce(&mut gate, 1, &tool);
+    front.sync(&gate);
+
+    let mut req_129 = format!("GET /ui HTTP/1.1\r\nHost: {HOST}\r\n");
+    for i in 0..128 {
+        req_129.push_str(&format!("X-H-{i}: v\r\n"));
+    }
+    req_129.push_str("\r\n");
+    assert_eq!(exchange(&origin, &req_129).0, 400);
+
+    let mut req_66k = format!("GET /ui HTTP/1.1\r\nHost: {HOST}\r\nX-Pad: ");
+    req_66k.push_str(&"a".repeat(66 * 1024));
+    req_66k.push_str("\r\n\r\n");
+    assert_eq!(exchange(&origin, &req_66k).0, 431);
+    assert!(
+        tool.hits().is_empty(),
+        "oversized or >128-header request reached tool"
+    );
+
+    let mut req_128 = format!("GET /ui/h128 HTTP/1.1\r\nHost: {HOST}\r\n");
+    for i in 0..127 {
+        req_128.push_str(&format!("X-H-{i}: v\r\n"));
+    }
+    req_128.push_str("\r\n");
+    assert_eq!(exchange(&origin, &req_128).0, 200);
+
+    let mut req_40k = format!("GET /ui/big HTTP/1.1\r\nHost: {HOST}\r\nX-Pad: ");
+    req_40k.push_str(&"b".repeat(40 * 1024));
+    req_40k.push_str("\r\n\r\n");
+    assert_eq!(exchange(&origin, &req_40k).0, 200);
+    assert_eq!(tool.hits().len(), 2);
+    tool.exit();
+}
+
+#[test]
+fn host_path_framing_longest_prefix_and_readiness_negatives() {
+    use super::super::ready;
+
+    let mut gate = ReadyGate::new("34".repeat(16), "127.0.0.1:1".into());
+    let front = Front::new(
+        vec![
+            Route {
+                host: HOST.into(),
+                prefix: "/ui".into(),
+                input: INPUT.into(),
+            },
+            Route {
+                host: HOST.into(),
+                prefix: "/ui/sub".into(),
+                input: "route:demo.example/ui/sub".into(),
+            },
+            Route {
+                host: "::1".into(),
+                prefix: "/v6".into(),
+                input: "route:[::1]/v6".into(),
+            },
+        ],
+        vec![(HOST.into(), "/ui/sub/private".into())],
+    );
+    let origin = serve(&front);
+    let ui_tool = Tool::start("ui");
+    let sub_tool = Tool::start("sub");
+    gate.start(INPUT);
+    gate.start("route:demo.example/ui/sub");
+    gate.start("route:[::1]/v6");
+    announce(&mut gate, 1, &ui_tool);
+    gate.accept(&Announcement {
+        channel: CHANNEL.into(),
+        session: gate.session().into(),
+        generation: 1,
+        input: "route:demo.example/ui/sub".into(),
+        endpoint: sub_tool.endpoint(),
+    })
+    .unwrap();
+    gate.accept(&Announcement {
+        channel: CHANNEL.into(),
+        session: gate.session().into(),
+        generation: 1,
+        input: "route:[::1]/v6".into(),
+        endpoint: ui_tool.endpoint(),
+    })
+    .unwrap();
+    front.sync(&gate);
+
+    for raw in [
+        "GET /ui HTTP/1.1\r\nHost: \r\n\r\n",
+        "GET /ui HTTP/1.1\r\nHost: .\r\n\r\n",
+        "GET /ui HTTP/1.1\r\nHost: demo.example,demo.example\r\n\r\n",
+        "GET /ui HTTP/1.1\r\nHost: demo.example:99999\r\n\r\n",
+        "GET /ui HTTP/1.1\r\nHost: [::1]junk\r\n\r\n",
+        "GET /ui/a#frag HTTP/1.1\r\nHost: demo.example\r\n\r\n",
+        "GET /ui/a?q=1#frag HTTP/1.1\r\nHost: demo.example\r\n\r\n",
+        "POST /ui HTTP/1.1\r\nHost: demo.example\r\nTransfer-Encoding: gzip\r\n\r\n",
+        "POST /ui HTTP/1.1\r\nHost: demo.example\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na",
+        "POST /ui HTTP/1.1\r\nHost: demo.example\r\nContent-Length: \r\n\r\n",
+        "POST /ui HTTP/1.1\r\nHost: demo.example\r\nContent-Length: +5\r\n\r\nhello",
+    ] {
+        assert_eq!(exchange(&origin, raw).0, 400, "{raw:?}");
+    }
+    assert_eq!(get(&origin, HOST, "/ui/sub/private/x").0, 404);
+    assert!(ui_tool.hits().is_empty() && sub_tool.hits().is_empty());
+
+    // Longest prefix selects /ui/sub over /ui, and [::1]:8080 normalizes to ::1.
+    assert_eq!(
+        get(&origin, HOST, "/ui/sub/page"),
+        (200, "sub GET /ui/sub/page HTTP/1.1 ".into())
+    );
+    assert_eq!(
+        get(&origin, HOST, "/ui/other"),
+        (200, "ui GET /ui/other HTTP/1.1 ".into())
+    );
+    assert_eq!(
+        get(&origin, "[::1]:8080", "/v6/ok"),
+        (200, "ui GET /v6/ok HTTP/1.1 ".into())
+    );
+    // Chunked with extension passes and does not leak pipelined request.
+    let chunked_ext = "POST /ui/ext HTTP/1.1\r\nHost: demo.example\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=1\r\nhi\r\n0\r\n\r\nGET /admin HTTP/1.1\r\nHost: demo.example\r\n\r\n";
+    assert_eq!(exchange(&origin, chunked_ext).0, 200);
+    // Malformed chunk-size line stops before forwarding bad chunk or pipelined request.
+    let bad_chunk = "POST /ui/badchunk HTTP/1.1\r\nHost: demo.example\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nGET /admin HTTP/1.1\r\nHost: demo.example\r\n\r\n";
+    let _ = exchange(&origin, bad_chunk);
+    assert!(
+        ui_tool
+            .hits()
+            .iter()
+            .all(|h| !h.contains("/admin") && !h.contains("zz\r\n")),
+        "malformed chunk or pipelined request leaked: {:?}",
+        ui_tool.hits()
+    );
+
+    // Response status check handles extended (>64) headers up to 128 and rejects >128.
+    let mut ok_101 = b"HTTP/1.1 101 Switching Protocols\r\n".to_vec();
+    for i in 0..80 {
+        ok_101.extend_from_slice(format!("X-R-{i}: v\r\n").as_bytes());
+    }
+    ok_101.extend_from_slice(b"\r\n");
+    assert_eq!(super::response_status(&ok_101), Some(101));
+    let mut bad_129 = b"HTTP/1.1 101 Switching Protocols\r\n".to_vec();
+    for i in 0..129 {
+        bad_129.extend_from_slice(format!("X-R-{i}: v\r\n").as_bytes());
+    }
+    bad_129.extend_from_slice(b"\r\n");
+    assert_eq!(super::response_status(&bad_129), None);
+
+    // Readiness parser accepts IPv6 loopback tcp:// and refuses malformed/extra/non-loopback frames.
+    let ok_v6 = "{\"channel\":\"hirsel.dev.ready.v1\",\"session\":\"aa\",\"generation\":3,\"input\":\"route:a/b\",\"endpoint\":\"tcp://[::1]:5000\"}\n";
+    let parsed = ready::parse(ok_v6.as_bytes()).unwrap();
+    assert_eq!(parsed.generation, 3);
+    assert_eq!(parsed.endpoint, "tcp://[::1]:5000");
+
+    for bad in [
+        "{\"channel\":\"hirsel.dev.ready.v1\",\"session\":\"aa\",\"generation\":1,\"input\":\"x\",\"endpoint\":\"http://127.0.0.1:1\"}",
+        "{\"channel\":\"hirsel.dev.ready.v1\",\"session\":\"aa\",\"generation\":1,\"input\":\"x\",\"endpoint\":\"http://127.0.0.1:1\",\"extra\":1}\n",
+        "{\"channel\":\"hirsel.dev.ready.v1\",\"session\":\"aa\",\"generation\":1,\"input\":\"x\",\"input\":\"y\",\"endpoint\":\"http://127.0.0.1:1\"}\n",
+        "{\"channel\":\"wrong\",\"session\":\"aa\",\"generation\":1,\"input\":\"x\",\"endpoint\":\"http://127.0.0.1:1\"}\n",
+        "{\"channel\":\"hirsel.dev.ready.v1\",\"session\":\"aa\",\"generation\":1,\"input\":\"x\",\"endpoint\":\"127.0.0.1:1\"}\n",
+        "{\"channel\":\"hirsel.dev.ready.v1\",\"session\":\"aa\",\"generation\":1,\"input\":\"x\",\"endpoint\":\"udp://127.0.0.1:1\"}\n",
+        "{\"channel\":\"hirsel.dev.ready.v1\",\"session\":\"aa\",\"generation\":1,\"input\":\"x\",\"endpoint\":\"http://127.0.0.1:0\"}\n",
+        "{\"channel\":\"hirsel.dev.ready.v1\",\"session\":\"aa\",\"generation\":1,\"input\":\"x\",\"endpoint\":\"http://192.0.2.1:80\"}\n",
+    ] {
+        assert!(ready::parse(bad.as_bytes()).is_err(), "{bad}");
+    }
+    let too_long = format!(
+        "{{\"channel\":\"hirsel.dev.ready.v1\",\"session\":\"{}\",\"generation\":1,\"input\":\"x\",\"endpoint\":\"http://127.0.0.1:1\"}}\n",
+        "a".repeat(4100)
+    );
+    assert!(ready::parse(too_long.as_bytes()).is_err());
+
+    ui_tool.exit();
+    sub_tool.exit();
+}

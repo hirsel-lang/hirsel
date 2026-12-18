@@ -13,7 +13,7 @@
 //! session is accepted; a restart removes the dead generation until its replacement is ready.
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::TcpStream;
 
 pub const CHANNEL: &str = "hirsel.dev.ready.v1";
 pub use hirsel_core_net::{
@@ -22,8 +22,7 @@ pub use hirsel_core_net::{
 };
 const MAX_FRAME: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Announcement {
     pub channel: String,
     pub session: String,
@@ -33,24 +32,7 @@ pub struct Announcement {
 }
 
 pub fn parse(line: &[u8]) -> Result<Announcement, String> {
-    let line = line.strip_suffix(b"\n").ok_or("unterminated frame")?;
-    if line.len() > MAX_FRAME {
-        return Err("frame too long".into());
-    }
-    let a: Announcement =
-        serde_json::from_slice(line).map_err(|e| format!("malformed frame: {e}"))?;
-    if a.channel != CHANNEL {
-        return Err(format!("unknown channel {}", a.channel));
-    }
-    let (scheme, address) = a
-        .endpoint
-        .split_once("://")
-        .ok_or("endpoint has no scheme")?;
-    let address: SocketAddr = address.parse().map_err(|_| "endpoint is not ip:port")?;
-    if !matches!(scheme, "http" | "tcp") || !address.ip().is_loopback() || address.port() == 0 {
-        return Err("endpoint must be a loopback http:// or tcp:// listener".into());
-    }
-    Ok(a)
+    super::proxy::parse_ready_announcement(line)
 }
 
 /// Session-owned readiness state for declared tool inputs.

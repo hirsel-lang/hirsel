@@ -1,39 +1,44 @@
 //! APP-6/APP-7 dev Front for `app.route_tool`: one stable loopback origin that serves each
 //! route-tool site path from its tool's current ready upstream, across tool restarts.
 //!
-//! Every request is checked before any upstream is touched, with the public Front's route
-//! policy (HTTP "Public Front route policy", LAUNCH reserved `/place`): a missing, repeated or
-//! malformed Host is 400, an unknown host 421, a noncanonical target 400, `/place` and a private
-//! path 404, and a path outside every route-tool prefix 404. A prefix ends at a segment
-//! boundary, so `/ui` serves `/ui` and `/ui/...` but never `/uiextra`. A routed request goes to
-//! the upstream the [`ReadyGate`] holds for its input now; while the tool is starting or
-//! restarting the answer is 503.
-//!
-//! One client connection carries one checked request, so no unchecked request reaches a tool:
-//! a plain request is sent with `Connection: close` and nothing more is read from the client,
-//! and a WebSocket upgrade becomes a byte tunnel only when the upstream answers 101.
-//!
-//! The origin admits at most [`MAX_LIVE`] connections and answers 503 beyond that. It owns
-//! every connection it admits: when it stops it closes each one's sockets, blocked tunnels
-//! included, and joins its thread.
-use super::ready::ReadyGate;
+//! Request parsing, authority normalization, canonical path checks, reserved `/place` and
+//! private-path refusals, longest-prefix routing, framing, forwarded head rewriting,
+//! response 101 status checks and chunk-size validation run in the sealed Hirsel
+//! `hirsel.dev-front.v1` program. Rust retains only OS socket/thread custody and byte relay.
+use super::ready::{Announcement, ReadyGate};
 use hirsel_core_driver::app::{CheckedPlan, Kind, Protocol};
 use hirsel_rt_kernel::Joined as _;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Live client connections one origin serves at once.
 pub const MAX_LIVE: usize = 64;
 const MAX_HEAD: usize = 64 * 1024;
-const MAX_HEADERS: usize = 128;
 const CLIENT_READ: Duration = Duration::from_secs(30);
 const CONNECT: Duration = Duration::from_secs(2);
-/// Headers that describe the client's connection, replaced by `Connection: close`.
-const HOP: [&str; 3] = ["connection", "keep-alive", "proxy-connection"];
+
+const OP_ROUTE: u8 = 0;
+const OP_REQUEST: u8 = 1;
+const OP_RESPONSE_STATUS: u8 = 2;
+const OP_CHUNK_SIZE: u8 = 3;
+const OP_READY_PARSE: u8 = 4;
+
+type FrontProgram = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
+
+static DEV_FRONT: LazyLock<Box<FrontProgram>> = LazyLock::new(|| {
+    Box::new(
+        hirsel_core_eval::validate::prepare_program(
+            "hirsel.dev-front.v1",
+            include_bytes!(concat!("../../dev-front.", "ir")),
+            include_bytes!(concat!("../../dev-front.", "digest")),
+        )
+        .expect("sealed dev front program"),
+    )
+});
 
 /// One `app.route_tool` site path and the ready input its tool announces on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,8 +51,7 @@ pub struct Route {
 
 struct Table {
     routes: Vec<Route>,
-    /// `(host, path)` declared with `http.private_path`.
-    private: Vec<(String, String)>,
+    table_wire: Vec<u8>,
     upstreams: Mutex<BTreeMap<String, SocketAddr>>,
 }
 
@@ -59,10 +63,21 @@ pub struct Front {
 
 impl Front {
     pub fn new(routes: Vec<Route>, private: Vec<(String, String)>) -> Self {
+        let mut table_wire = Vec::new();
+        put_u64(&mut table_wire, routes.len() as u64);
+        for r in &routes {
+            put_bytes(&mut table_wire, r.host.as_bytes());
+            put_bytes(&mut table_wire, r.prefix.as_bytes());
+        }
+        put_u64(&mut table_wire, private.len() as u64);
+        for (host, path) in &private {
+            put_bytes(&mut table_wire, host.as_bytes());
+            put_bytes(&mut table_wire, path.as_bytes());
+        }
         Self {
             table: Arc::new(Table {
                 routes,
-                private,
+                table_wire,
                 upstreams: Mutex::new(BTreeMap::new()),
             }),
         }
@@ -126,6 +141,7 @@ impl Front {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     stream.set_nonblocking(false)?;
+                    live.reap();
                     if live.0.len() >= max {
                         // Read what the client already sent so the close carries the answer.
                         stream.set_nonblocking(true)?;
@@ -160,26 +176,23 @@ impl Front {
 
     /// The route for one request, or the status that refuses it.
     pub(super) fn route(&self, host: &str, target: &str) -> Result<&Route, u16> {
-        let host = authority_host(host).ok_or(400u16)?;
-        if !self.table.routes.iter().any(|r| r.host == host) {
-            return Err(421);
-        }
-        let path = canonical_path(target).ok_or(400u16)?;
-        if under(path, "/place")
-            || self
-                .table
-                .private
-                .iter()
-                .any(|(h, p)| *h == host && under(path, p))
-        {
-            return Err(404);
-        }
-        self.table
-            .routes
-            .iter()
-            .filter(|r| r.host == host && under(path, &r.prefix))
-            .max_by_key(|r| r.prefix.len())
-            .ok_or(404)
+        let mut input =
+            Vec::with_capacity(1 + self.table.table_wire.len() + 16 + host.len() + target.len());
+        input.push(OP_ROUTE);
+        input.extend_from_slice(&self.table.table_wire);
+        put_bytes(&mut input, host.as_bytes());
+        put_bytes(&mut input, target.as_bytes());
+        let reply = DEV_FRONT(input).map_err(|_| 503u16)?;
+        decode_route_reply(&reply).and_then(|idx| self.table.routes.get(idx).ok_or(503u16))
+    }
+
+    fn decide_request(&self, head: &[u8]) -> Result<RequestDecision, u16> {
+        let mut input = Vec::with_capacity(1 + self.table.table_wire.len() + 8 + head.len());
+        input.push(OP_REQUEST);
+        input.extend_from_slice(&self.table.table_wire);
+        put_bytes(&mut input, head);
+        let reply = DEV_FRONT(input).map_err(|_| 503u16)?;
+        decode_request_reply(&reply)
     }
 
     fn exchange(&self, mut client: TcpStream, held: &Held) -> io::Result<()> {
@@ -189,57 +202,26 @@ impl Front {
             Head::TooLarge => return refuse(&mut client, 431),
             Head::Closed => return Ok(()),
         };
-        let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
-        let mut request = httparse::Request::new(&mut headers);
-        if !matches!(
-            request.parse(&buf[..head]),
-            Ok(httparse::Status::Complete(_))
-        ) {
-            return refuse(&mut client, 400);
-        }
-        let (Some(method), Some(target), Some(version)) =
-            (request.method, request.path, request.version)
-        else {
-            return refuse(&mut client, 400);
-        };
-        let values = |name: &'static str| {
-            request
-                .headers
-                .iter()
-                .filter(move |h| h.name.eq_ignore_ascii_case(name))
-                .map(|h| h.value)
-        };
-        let hosts: Vec<&[u8]> = values("host").collect();
-        let [host] = hosts[..] else {
-            return refuse(&mut client, 400);
-        };
-        let Ok(host) = std::str::from_utf8(host) else {
-            return refuse(&mut client, 400);
-        };
-        let input = match self.route(host, target) {
-            Ok(route) => route.input.clone(),
+        let decision = match self.decide_request(&buf[..head]) {
+            Ok(decision) => decision,
             Err(code) => return refuse(&mut client, code),
         };
-        let upgrade = values("upgrade").next().is_some()
-            && values("connection").any(|v| tokens(v).any(|t| t.eq_ignore_ascii_case("upgrade")));
-        let lengths: Vec<&[u8]> = values("content-length").collect();
-        let encodings: Vec<&[u8]> = values("transfer-encoding").collect();
-        let framing = match (&lengths[..], &encodings[..]) {
-            ([], []) => Framing::Length(0),
-            ([n], []) => match std::str::from_utf8(n).ok().and_then(|n| n.parse().ok()) {
-                Some(n) => Framing::Length(n),
-                None => return refuse(&mut client, 400),
-            },
-            ([], [te]) if te.eq_ignore_ascii_case(b"chunked") => Framing::Chunked,
-            _ => return refuse(&mut client, 400),
+        let Some(route) = self.table.routes.get(decision.route_index) else {
+            return refuse(&mut client, 503);
         };
-        let upstream = self.table.upstreams.lock().unwrap().get(&input).copied();
+        let upstream = self
+            .table
+            .upstreams
+            .lock()
+            .unwrap()
+            .get(&route.input)
+            .copied();
         let Some(mut up) = upstream.and_then(|a| TcpStream::connect_timeout(&a, CONNECT).ok())
         else {
             return refuse(&mut client, 503);
         };
         held.hold(&up)?;
-        if upgrade {
+        if decision.upgrade {
             client.set_read_timeout(None)?;
             // Only the checked head goes ahead of the answer: bytes the client sent after it
             // are tunnel data after a 101 and are never sent at all otherwise.
@@ -249,26 +231,14 @@ impl Front {
                 _ => return refuse(&mut client, 503),
             };
             client.write_all(&answer)?;
-            if status(&answer[..at]) == Some(101) {
+            if response_status(&answer[..at]) == Some(101) {
                 up.write_all(&buf[head..])?;
                 return splice(client, up);
             }
         } else {
-            let mut sent = format!("{method} {target} HTTP/1.{version}\r\n").into_bytes();
-            for h in request
-                .headers
-                .iter()
-                .filter(|h| !HOP.iter().any(|n| h.name.eq_ignore_ascii_case(n)))
-            {
-                sent.extend_from_slice(h.name.as_bytes());
-                sent.extend_from_slice(b": ");
-                sent.extend_from_slice(h.value);
-                sent.extend_from_slice(b"\r\n");
-            }
-            sent.extend_from_slice(b"Connection: close\r\n\r\n");
-            up.write_all(&sent)?;
+            up.write_all(&decision.sent_head)?;
             let mut body = BufReader::new(io::Cursor::new(&buf[head..]).chain(client.try_clone()?));
-            match framing {
+            match decision.framing {
                 Framing::Length(n) => {
                     if io::copy(&mut (&mut body).take(n), &mut up)? != n {
                         return Ok(());
@@ -283,6 +253,21 @@ impl Front {
         let _ = client.shutdown(Shutdown::Both);
         Ok(())
     }
+}
+
+pub(super) fn parse_ready_announcement(line: &[u8]) -> Result<Announcement, String> {
+    let mut input = Vec::with_capacity(9 + line.len());
+    input.push(OP_READY_PARSE);
+    put_bytes(&mut input, line);
+    let reply = DEV_FRONT(input).map_err(|e| format!("ready parser failed: {e}"))?;
+    decode_ready_reply(&reply).unwrap_or_else(|| Err("malformed ready parser reply".into()))
+}
+
+struct RequestDecision {
+    route_index: usize,
+    upgrade: bool,
+    framing: Framing,
+    sent_head: Vec<u8>,
 }
 
 /// The sockets of one admitted connection, closed when the origin stops.
@@ -364,7 +349,11 @@ fn read_head(stream: &mut TcpStream) -> io::Result<Head> {
     let mut chunk = [0u8; 8192];
     loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            return Ok(Head::Complete(buf, i + 4));
+            let head = i + 4;
+            if head > MAX_HEAD {
+                return Ok(Head::TooLarge);
+            }
+            return Ok(Head::Complete(buf, head));
         }
         if buf.len() > MAX_HEAD {
             return Ok(Head::TooLarge);
@@ -378,20 +367,28 @@ fn read_head(stream: &mut TcpStream) -> io::Result<Head> {
     }
 }
 
-fn status(head: &[u8]) -> Option<u16> {
-    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
-    let mut response = httparse::Response::new(&mut headers);
-    match response.parse(head) {
-        Ok(httparse::Status::Complete(_)) => response.code,
+fn response_status(head: &[u8]) -> Option<u16> {
+    let mut input = Vec::with_capacity(9 + head.len());
+    input.push(OP_RESPONSE_STATUS);
+    put_bytes(&mut input, head);
+    let reply = DEV_FRONT(input).ok()?;
+    match reply.as_slice() {
+        [0] => None,
+        [1, lo, hi] => Some(u16::from_le_bytes([*lo, *hi])),
         _ => None,
     }
 }
 
-fn tokens(value: &[u8]) -> impl Iterator<Item = &str> {
-    std::str::from_utf8(value)
-        .unwrap_or("")
-        .split(',')
-        .map(str::trim)
+fn parse_chunk_size(line: &[u8]) -> Option<u64> {
+    let mut input = Vec::with_capacity(9 + line.len());
+    input.push(OP_CHUNK_SIZE);
+    put_bytes(&mut input, line);
+    let reply = DEV_FRONT(input).ok()?;
+    if reply.len() == 9 && reply[0] == 0 {
+        Some(u64::from_le_bytes(reply[1..9].try_into().ok()?))
+    } else {
+        None
+    }
 }
 
 /// Copy one chunked body, chunk sizes and trailers included, and nothing after it.
@@ -401,15 +398,8 @@ fn relay_chunked(body: &mut impl BufRead, up: &mut impl Write) -> io::Result<()>
     loop {
         line.clear();
         body.by_ref().take(1024).read_until(b'\n', &mut line)?;
-        if !line.ends_with(b"\n") {
-            return Err(bad());
-        }
+        let size = parse_chunk_size(&line).ok_or_else(bad)?;
         up.write_all(&line)?;
-        let size = std::str::from_utf8(&line)
-            .ok()
-            .and_then(|l| l.split([';', '\r', '\n']).next())
-            .and_then(|s| u64::from_str_radix(s.trim(), 16).ok())
-            .ok_or_else(bad)?;
         if size == 0 {
             loop {
                 line.clear();
@@ -423,10 +413,15 @@ fn relay_chunked(body: &mut impl BufRead, up: &mut impl Write) -> io::Result<()>
                 }
             }
         }
-        let want = size.checked_add(2).ok_or_else(bad)?;
-        if io::copy(&mut body.by_ref().take(want), up)? != want {
+        if io::copy(&mut body.by_ref().take(size), up)? != size {
             return Err(bad());
         }
+        let mut crlf = [0u8; 2];
+        body.read_exact(&mut crlf).map_err(|_| bad())?;
+        if crlf != *b"\r\n" {
+            return Err(bad());
+        }
+        up.write_all(&crlf)?;
     }
 }
 
@@ -475,78 +470,128 @@ fn endpoint_address(endpoint: &str) -> Option<SocketAddr> {
     endpoint.split_once("://")?.1.parse().ok()
 }
 
-/// The lowercase host of a Host field value, without its port and one trailing dot.
-fn authority_host(value: &str) -> Option<String> {
-    let value = value.trim_matches([' ', '\t']);
-    if value.is_empty()
-        || value
-            .bytes()
-            .any(|b| b <= b' ' || b == b',' || b == b'/' || b == b'@')
-    {
-        return None;
-    }
-    let (host, port) = match value.strip_prefix('[') {
-        Some(rest) => {
-            let (host, after) = rest.split_once(']')?;
-            (host, after.strip_prefix(':'))
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_u64(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn take_u8(data: &[u8], at: &mut usize) -> Option<u8> {
+    let v = *data.get(*at)?;
+    *at += 1;
+    Some(v)
+}
+
+fn take_u16(data: &[u8], at: &mut usize) -> Option<u16> {
+    let bytes: [u8; 2] = data.get(*at..*at + 2)?.try_into().ok()?;
+    *at += 2;
+    Some(u16::from_le_bytes(bytes))
+}
+
+fn take_u64(data: &[u8], at: &mut usize) -> Option<u64> {
+    let bytes: [u8; 8] = data.get(*at..*at + 8)?.try_into().ok()?;
+    *at += 8;
+    Some(u64::from_le_bytes(bytes))
+}
+
+fn take_bytes<'a>(data: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
+    let len = usize::try_from(take_u64(data, at)?).ok()?;
+    let slice = data.get(*at..*at + len)?;
+    *at += len;
+    Some(slice)
+}
+
+fn take_string(data: &[u8], at: &mut usize) -> Option<String> {
+    std::str::from_utf8(take_bytes(data, at)?)
+        .ok()
+        .map(str::to_owned)
+}
+
+fn decode_route_reply(reply: &[u8]) -> Result<usize, u16> {
+    let mut at = 0;
+    match take_u8(reply, &mut at) {
+        Some(0) => {
+            let idx = take_u64(reply, &mut at).and_then(|v| usize::try_from(v).ok());
+            match idx {
+                Some(idx) if at == reply.len() => Ok(idx),
+                _ => Err(503),
+            }
         }
-        None => match value.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (value, None),
+        Some(1) => match take_u16(reply, &mut at) {
+            Some(code) if at == reply.len() => Err(code),
+            _ => Err(503),
         },
-    };
-    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
-        return None;
+        _ => Err(503),
     }
-    let host = host.strip_suffix('.').unwrap_or(host);
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
-/// The path of an origin-form target in canonical form, or `None` when the Front refuses it:
-/// empty interior segments, dot segments, backslashes, fragments, encoded separators, escaped
-/// unreserved characters and noncanonical percent escapes.
-fn canonical_path(target: &str) -> Option<&str> {
-    let path = target.split_once('?').map_or(target, |(p, _)| p);
-    if !path.starts_with('/') || path.contains(['#', '\\']) {
-        return None;
-    }
-    let segments: Vec<&str> = path[1..].split('/').collect();
-    let last = segments.len() - 1;
-    for (i, s) in segments.iter().enumerate() {
-        if (s.is_empty() && i != last) || *s == "." || *s == ".." {
-            return None;
-        }
-    }
-    let bytes = path.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = bytes.get(i + 1..i + 3)?;
-            if !hex
-                .iter()
-                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(b))
-            {
-                return None;
+fn decode_request_reply(reply: &[u8]) -> Result<RequestDecision, u16> {
+    let mut at = 0;
+    match take_u8(reply, &mut at) {
+        Some(0) => {
+            let Some(route_index) = take_u64(reply, &mut at).and_then(|v| usize::try_from(v).ok())
+            else {
+                return Err(503);
+            };
+            let upgrade = match take_u8(reply, &mut at) {
+                Some(0) => false,
+                Some(1) => true,
+                _ => return Err(503),
+            };
+            let framing_tag = take_u8(reply, &mut at);
+            let length = take_u64(reply, &mut at);
+            let framing = match (framing_tag, length) {
+                (Some(0), Some(n)) => Framing::Length(n),
+                (Some(1), Some(0)) => Framing::Chunked,
+                _ => return Err(503),
+            };
+            let Some(sent_head) = take_bytes(reply, &mut at) else {
+                return Err(503);
+            };
+            if at != reply.len() {
+                return Err(503);
             }
-            let decoded = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
-            if decoded.is_ascii_alphanumeric() || b"-._~/\\".contains(&decoded) {
-                return None;
-            }
-            i += 3;
-        } else {
-            i += 1;
+            Ok(RequestDecision {
+                route_index,
+                upgrade,
+                framing,
+                sent_head: sent_head.to_vec(),
+            })
         }
+        Some(1) => match take_u16(reply, &mut at) {
+            Some(code) if at == reply.len() => Err(code),
+            _ => Err(503),
+        },
+        _ => Err(503),
     }
-    Some(path)
 }
 
-/// `path` is `prefix` or below it; a prefix ends at a segment boundary.
-fn under(path: &str, prefix: &str) -> bool {
-    let prefix = prefix.trim_end_matches('/');
-    prefix.is_empty()
-        || path
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+fn decode_ready_reply(reply: &[u8]) -> Option<Result<Announcement, String>> {
+    let mut at = 0;
+    match take_u8(reply, &mut at)? {
+        0 => {
+            let channel = take_string(reply, &mut at)?;
+            let session = take_string(reply, &mut at)?;
+            let generation = take_u64(reply, &mut at)?;
+            let input = take_string(reply, &mut at)?;
+            let endpoint = take_string(reply, &mut at)?;
+            (at == reply.len()).then_some(Ok(Announcement {
+                channel,
+                session,
+                generation,
+                input,
+                endpoint,
+            }))
+        }
+        1 => {
+            let msg = take_string(reply, &mut at)?;
+            (at == reply.len()).then_some(Err(msg))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

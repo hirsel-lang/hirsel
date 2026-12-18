@@ -1,0 +1,811 @@
+const MAX_HEAD: u64 = 65536u64
+
+const MAX_HEADERS: u64 = 128u64
+
+const MAX_CHUNK_LINE: u64 = 1024u64
+
+const MAX_READY_FRAME: u64 = 4096u64
+
+const MAX_CHUNK_SIZE: u64 = 18446744073709551613u64
+
+const OP_ROUTE: u8 = 0u8
+
+const OP_REQUEST: u8 = 1u8
+
+const OP_RESPONSE_STATUS: u8 = 2u8
+
+const OP_CHUNK_SIZE: u8 = 3u8
+
+const OP_READY_PARSE: u8 = 4u8
+
+const FRAMING_LENGTH: u8 = 0u8
+
+const FRAMING_CHUNKED: u8 = 1u8
+
+const READY_CHANNEL: String = "hirsel.dev.ready.v1"
+
+type RouteEntry {
+    host: String,
+    prefix: String,
+}
+
+type PrivateEntry {
+    host: String,
+    path: String,
+}
+
+type ParsedRequest {
+    method: std.http1.Span,
+    target: std.http1.Span,
+    version: u8,
+    headers: List[std.http1.Header],
+}
+
+fn read_u8(mut c: std.cursor.Cursor) -> u8 {
+    let Ok(v) = std.cursor.take_le::[u8](mut c) else {
+        fail("truncated dev front input")
+    }
+    v
+}
+
+fn read_u64(mut c: std.cursor.Cursor) -> u64 {
+    let Ok(v) = std.cursor.take_le::[u64](mut c) else {
+        fail("truncated dev front word")
+    }
+    v
+}
+
+fn read_bytes(mut c: std.cursor.Cursor) -> Bytes {
+    let n = read_u64(mut c)
+    let Ok(raw) = std.cursor.take_bytes(mut c, n) else {
+        fail("truncated dev front bytes")
+    }
+    clone(raw)
+}
+
+fn read_string(mut c: std.cursor.Cursor) -> String {
+    let n = read_u64(mut c)
+    let Ok(raw) = std.cursor.take_bytes(mut c, n) else {
+        fail("truncated dev front string")
+    }
+    let Some(text) = string.view_utf8(raw) else {
+        fail("non-utf8 dev front string")
+    }
+    clone(text)
+}
+
+fn finish_cursor(c: std.cursor.Cursor) {
+    if std.cursor.remaining(c) != 0u64 {
+        fail("trailing dev front input")
+    }
+}
+
+fn put_bytes(mut out: Bytes, b: Bytes) {
+    list.put_word_le(mut out, list.len(b))
+    list.append(mut out, b)
+}
+
+fn put_string(mut out: Bytes, s: String) {
+    put_bytes(mut out, string.as_bytes(s))
+}
+
+fn reply_status(code: u16) -> Bytes {
+    let mut out: Bytes = [1u8]
+    list.put_word_le(mut out, code)
+    take out
+}
+
+fn read_routes(mut c: std.cursor.Cursor) -> List[RouteEntry] {
+    let count = read_u64(mut c)
+    let mut out: List[RouteEntry] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let host = read_string(mut c)
+        let prefix = read_string(mut c)
+        list.push(mut out, RouteEntry(host: take host, prefix: take prefix))
+    }
+    take out
+}
+
+fn read_privates(mut c: std.cursor.Cursor) -> List[PrivateEntry] {
+    let count = read_u64(mut c)
+    let mut out: List[PrivateEntry] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let host = read_string(mut c)
+        let path = read_string(mut c)
+        list.push(mut out, PrivateEntry(host: take host, path: take path))
+    }
+    take out
+}
+
+fn part(raw: Bytes, span: std.http1.Span) -> View[Bytes] in raw noalloc {
+    list.slice(raw, span.start, span.end)
+}
+
+fn normalize_host(raw: Bytes) -> Option[String] {
+    let trimmed = std.http1.trim_ows(raw)
+    let n = list.len(trimmed)
+    if n == 0u64 || option.is_some(list.find_byte(trimmed, 0u64, n, b',')) {
+        return None
+    }
+    if !std.http_connection_fields.valid_authority(trimmed) {
+        return None
+    }
+    let colon = match std.http_connection_fields.authority_port(trimmed) {
+        Some((at, _)) => at,
+        None => n,
+    }
+    let (start, end) = if colon >= 2u64 && trimmed[0u64] == b'[' && trimmed[colon - 1u64] == b']' {
+        (1u64, colon - 1u64)
+    } else if colon > 0u64 && trimmed[colon - 1u64] == b'.' {
+        (0u64, colon - 1u64)
+    } else {
+        (0u64, colon)
+    }
+    if start >= end {
+        return None
+    }
+    let Some(text) = string.view_utf8(list.slice(trimmed, start, end)) else {
+        return None
+    }
+    let mut lower = clone(text)
+    string.make_ascii_lower(mut lower)
+    Some(take lower)
+}
+
+fn normalize_prefix(prefix: String) -> String {
+    let raw = string.as_bytes(prefix)
+    let mut end = list.len(raw)
+    while end > 0u64 && raw[end - 1u64] == b'/' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        clone("/")
+    } else {
+        clone(string.slice(prefix, 0u64, end))
+    }
+}
+
+fn under(path: String, prefix: String) -> bool {
+    std.edge_claim.contains_path(normalize_prefix(prefix), path)
+}
+
+fn route_select(
+    routes: List[RouteEntry],
+    privates: List[PrivateEntry],
+    host_raw: Bytes,
+    target_raw: Bytes,
+) -> Result[u64, u16] {
+    let Some(host) = normalize_host(host_raw) else {
+        return Error(400u16)
+    }
+    let host_bytes = string.as_bytes(host)
+    let mut known_host = false
+    for r in routes {
+        if std.http1.equal_ascii(string.as_bytes(r.host), host_bytes) {
+            known_host = true
+            break
+        }
+    }
+    if !known_host {
+        return Error(421u16)
+    }
+    let target_len = list.len(target_raw)
+    let path_end = match list.find_byte(target_raw, 0u64, target_len, b'?') {
+        Some(at) => at,
+        None => target_len,
+    }
+    if option.is_some(list.find_byte(target_raw, path_end, target_len, b'#')) {
+        return Error(400u16)
+    }
+    let path_bytes = list.slice(target_raw, 0u64, path_end)
+    if !std.edge_claim.canonical_path(path_bytes) {
+        return Error(400u16)
+    }
+    let Some(path_view) = string.view_utf8(path_bytes) else {
+        return Error(400u16)
+    }
+    let path = clone(path_view)
+    if under(path, "/place") {
+        return Error(404u16)
+    }
+    for p in privates {
+        if std.http1.equal_ascii(string.as_bytes(p.host), host_bytes) && under(path, p.path) {
+            return Error(404u16)
+        }
+    }
+    let mut selected: Option[u64] = None
+    let mut best_len = 0u64
+    for i in 0u64 .. list.len(routes) {
+        let r = routes[i]
+        if std.http1.equal_ascii(string.as_bytes(r.host), host_bytes) && under(path, r.prefix) {
+            let plen = string.byte_len(r.prefix)
+            if option.is_none(selected) || plen >= best_len {
+                selected = Some(i)
+                best_len = plen
+            }
+        }
+    }
+    match selected {
+        Some(idx) => Ok(idx),
+        None => Error(404u16),
+    }
+}
+
+fn next_line(raw: Bytes, start: u64) -> Option[(u64, u64)] noalloc {
+    let n = list.len(raw)
+    let lf = list.find_byte(raw, start, n, 10u8)?
+    let content_end = if lf > start && raw[lf - 1u64] == 13u8 {
+        lf - 1u64
+    } else {
+        lf
+    }
+    if option.is_some(list.find_byte(raw, start, content_end, 13u8)) {
+        return None
+    }
+    Some((content_end, lf + 1u64))
+}
+
+fn skip_empty_lines(raw: Bytes) -> Option[u64] noalloc {
+    let n = list.len(raw)
+    let mut at = 0u64
+    while at < n {
+        let c = raw[at]
+        if c == 10u8 {
+            at += 1u64
+        } else if c == 13u8 {
+            if at + 1u64 >= n || raw[at + 1u64] != 10u8 {
+                return None
+            }
+            at += 2u64
+        } else {
+            return Some(at)
+        }
+    }
+    None
+}
+
+fn parse_extended_headers(raw: Bytes, from: u64) -> Option[List[std.http1.Header]] {
+    let n = list.len(raw)
+    let mut at = from
+    let mut headers: List[std.http1.Header] = list.new()
+    loop {
+        let Some((line_end, next_at)) = next_line(raw, at) else {
+            return None
+        }
+        if line_end == at {
+            if next_at != n {
+                return None
+            }
+            return Some(take headers)
+        }
+        if list.len(headers) >= MAX_HEADERS {
+            return None
+        }
+        let Some(colon) = list.find_byte(raw, at, line_end, b':') else {
+            return None
+        }
+        let name = list.slice(raw, at, colon)
+        let raw_value = list.slice(raw, colon + 1u64, line_end)
+        if !std.http1.valid_field(name, raw_value) {
+            return None
+        }
+        let mut val_start = colon + 1u64
+        let mut val_end = line_end
+        while val_start < val_end && std.http_connection_fields.whitespace(raw[val_start]) {
+            val_start += 1u64
+        }
+        while val_end > val_start && std.http_connection_fields.whitespace(raw[val_end - 1u64]) {
+            val_end -= 1u64
+        }
+        list.push(
+            mut headers,
+            std.http1.Header(
+                name: std.http1.Span(start: at, end: colon),
+                value: std.http1.Span(start: val_start, end: val_end),
+            ),
+        )
+        at = next_at
+    }
+}
+
+fn valid_target_bytes(raw: Bytes, start: u64, end: u64) -> bool noalloc {
+    if start >= end {
+        return false
+    }
+    let slice = list.slice(raw, start, end)
+    if option.is_none(string.view_utf8(slice)) {
+        return false
+    }
+    for i in start .. end {
+        let c = raw[i]
+        if c <= 32u8 || c == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_extended_request(raw: Bytes) -> Result[ParsedRequest, u16] {
+    if list.len(raw) > MAX_HEAD {
+        return Error(431u16)
+    }
+    let Some(line_start) = skip_empty_lines(raw) else {
+        return Error(400u16)
+    }
+    let Some((line_end, headers_at)) = next_line(raw, line_start) else {
+        return Error(400u16)
+    }
+    let line_len = line_end - line_start
+    let (method, target, version) = if line_len + 4u64 <= std.http1.HEAD_MAX {
+        let mut probe: Bytes = list.with_capacity(line_len + 4u64)
+        list.append(mut probe, list.slice(raw, line_start, line_end))
+        list.append(mut probe, b"\r\n\r\n")
+        let mut h = std.http1.head()
+        if std.http1.request(probe, mut h) != Complete {
+            return Error(400u16)
+        }
+        (
+            std.http1.Span(start: line_start + h.method.start, end: line_start + h.method.end),
+            std.http1.Span(start: line_start + h.target.start, end: line_start + h.target.end),
+            h.version,
+        )
+    } else {
+        let Some(sp1) = list.find_byte(raw, line_start, line_end, b' ') else {
+            return Error(400u16)
+        }
+        if sp1 == line_start {
+            return Error(400u16)
+        }
+        for i in line_start .. sp1 {
+            if !std.http1.token(raw[i]) {
+                return Error(400u16)
+            }
+        }
+        let target_start = sp1 + 1u64
+        let Some(sp2) = list.find_byte(raw, target_start, line_end, b' ') else {
+            return Error(400u16)
+        }
+        if !valid_target_bytes(raw, target_start, sp2) {
+            return Error(400u16)
+        }
+        let ver_start = sp2 + 1u64
+        if line_end - ver_start != 8u64 {
+            return Error(400u16)
+        }
+        let ver_bytes = list.slice(raw, ver_start, line_end)
+        let ver = if ver_bytes == b"HTTP/1.1" {
+            1u8
+        } else if ver_bytes == b"HTTP/1.0" {
+            0u8
+        } else {
+            return Error(400u16)
+        }
+        (
+            std.http1.Span(start: line_start, end: sp1),
+            std.http1.Span(start: target_start, end: sp2),
+            ver,
+        )
+    }
+    let Some(take headers) = parse_extended_headers(raw, headers_at) else {
+        return Error(400u16)
+    }
+    Ok(ParsedRequest(method, target, version, headers: take headers))
+}
+
+fn parse_request(raw: Bytes) -> Result[ParsedRequest, u16] {
+    if list.len(raw) > MAX_HEAD {
+        return Error(431u16)
+    }
+    let mut h = std.http1.head()
+    match std.http1.request(raw, mut h) {
+        Complete => {
+            if h.end != list.len(raw) {
+                return Error(400u16)
+            }
+            let mut headers: List[std.http1.Header] = list.with_capacity(h.count)
+            for i in 0u64 .. h.count {
+                list.push(mut headers, h.fields[i])
+            }
+            Ok(ParsedRequest(
+                method: h.method,
+                target: h.target,
+                version: h.version,
+                headers: take headers,
+            ))
+        },
+        TooLarge => parse_extended_request(raw),
+        Bad | Partial => Error(400u16),
+    }
+}
+
+fn parse_response_status(raw: Bytes) -> Option[u16] {
+    if list.len(raw) > MAX_HEAD {
+        return None
+    }
+    let mut h = std.http1.head()
+    match std.http1.response(raw, mut h) {
+        Complete => if h.end == list.len(raw) {
+            Some(h.status)
+        } else {
+            None
+        },
+        Bad | Partial => None,
+        TooLarge => {
+            let line_start = skip_empty_lines(raw)?
+            let (line_end, headers_at) = next_line(raw, line_start)?
+            let line_len = line_end - line_start
+            let code = if line_len + 4u64 <= std.http1.HEAD_MAX {
+                let mut probe: Bytes = list.with_capacity(line_len + 4u64)
+                list.append(mut probe, list.slice(raw, line_start, line_end))
+                list.append(mut probe, b"\r\n\r\n")
+                let mut sh = std.http1.head()
+                if std.http1.response(probe, mut sh) != Complete {
+                    return None
+                }
+                sh.status
+            } else {
+                if line_len < 12u64 {
+                    return None
+                }
+                let prefix = list.slice(raw, line_start, line_start + 8u64)
+                if prefix != b"HTTP/1.1" && prefix != b"HTTP/1.0" {
+                    return None
+                }
+                if raw[line_start + 8u64] != b' ' {
+                    return None
+                }
+                let Ok(
+                    status_u64,
+                ) = std.int.parse_decimal_span(
+                    raw,
+                    line_start + 9u64,
+                    line_start + 12u64,
+                    999u64,
+                ) else {
+                    return None
+                }
+                if line_len > 12u64 {
+                    if raw[line_start + 12u64] != b' ' {
+                        return None
+                    }
+                    let reason = list.slice(raw, line_start + 13u64, line_end)
+                    if !std.http1.valid_field(b"x", reason) {
+                        return None
+                    }
+                }
+                int.narrow(status_u64)
+            }
+            let _ = parse_extended_headers(raw, headers_at)?
+            Some(code)
+        },
+    }
+}
+
+fn is_dev_hop_header(name: Bytes) -> bool noalloc {
+    std.http1.equal_ascii(name, string.as_bytes("connection"))
+        || std.http1.equal_ascii(name, string.as_bytes("keep-alive"))
+        || std.http1.equal_ascii(name, string.as_bytes("proxy-connection"))
+}
+
+fn handle_route(mut c: std.cursor.Cursor) -> Bytes {
+    let routes = read_routes(mut c)
+    let privates = read_privates(mut c)
+    let host_raw = read_bytes(mut c)
+    let target_raw = read_bytes(mut c)
+    finish_cursor(c)
+    match route_select(routes, privates, host_raw, target_raw) {
+        Ok(idx) => {
+            let mut out: Bytes = [0u8]
+            list.put_word_le(mut out, idx)
+            take out
+        },
+        Error(code) => reply_status(code),
+    }
+}
+
+fn handle_request(mut c: std.cursor.Cursor) -> Bytes {
+    let routes = read_routes(mut c)
+    let privates = read_privates(mut c)
+    let raw = read_bytes(mut c)
+    finish_cursor(c)
+    let parsed = match parse_request(raw) {
+        Ok(take p) => take p,
+        Error(code) => return reply_status(code),
+    }
+    let mut host_count = 0u64
+    let mut host_span = std.http1.Span(start: 0u64, end: 0u64)
+    let mut has_upgrade = false
+    let mut conn_upgrade = false
+    let mut cl_count = 0u64
+    let mut cl_span = std.http1.Span(start: 0u64, end: 0u64)
+    let mut te_count = 0u64
+    let mut te_span = std.http1.Span(start: 0u64, end: 0u64)
+    for h in parsed.headers {
+        let name = part(raw, h.name)
+        if std.http1.equal_ascii(name, b"host") {
+            host_count += 1u64
+            host_span = h.value
+        } else if std.http1.equal_ascii(name, b"upgrade") {
+            has_upgrade = true
+        } else if std.http1.equal_ascii(name, b"connection") {
+            if std.http1.contains(part(raw, h.value), b"upgrade") {
+                conn_upgrade = true
+            }
+        } else if std.http1.equal_ascii(name, b"content-length") {
+            cl_count += 1u64
+            cl_span = h.value
+        } else if std.http1.equal_ascii(name, b"transfer-encoding") {
+            te_count += 1u64
+            te_span = h.value
+        }
+    }
+    if host_count != 1u64 {
+        return reply_status(400u16)
+    }
+    let host_bytes = part(raw, host_span)
+    if option.is_none(string.view_utf8(host_bytes)) {
+        return reply_status(400u16)
+    }
+    let route_idx = match route_select(routes, privates, host_bytes, part(raw, parsed.target)) {
+        Ok(idx) => idx,
+        Error(code) => return reply_status(code),
+    }
+    let upgrade = has_upgrade && conn_upgrade
+    let (framing, length): (u8, u64) = if cl_count == 0u64 && te_count == 0u64 {
+        (FRAMING_LENGTH, 0u64)
+    } else if cl_count == 1u64 && te_count == 0u64 {
+        if cl_span.start == cl_span.end {
+            return reply_status(400u16)
+        }
+        let Ok(
+            n,
+        ) = std.int.parse_decimal_span(
+            raw,
+            cl_span.start,
+            cl_span.end,
+            18446744073709551615u64,
+        ) else {
+            return reply_status(400u16)
+        }
+        (FRAMING_LENGTH, n)
+    } else if cl_count == 0u64 && te_count == 1u64 {
+        if !std.http1.equal_ascii(part(raw, te_span), b"chunked") {
+            return reply_status(400u16)
+        }
+        (FRAMING_CHUNKED, 0u64)
+    } else {
+        return reply_status(400u16)
+    }
+    let mut sent: Bytes = list.new()
+    if !upgrade {
+        list.append(mut sent, part(raw, parsed.method))
+        list.push(mut sent, b' ')
+        list.append(mut sent, part(raw, parsed.target))
+        list.append(
+            mut sent,
+            if parsed.version == 0u8 {
+                b" HTTP/1.0\r\n"
+            } else {
+                b" HTTP/1.1\r\n"
+            },
+        )
+        for h in parsed.headers {
+            let name = part(raw, h.name)
+            if is_dev_hop_header(name) {
+                continue
+            }
+            list.append(mut sent, name)
+            list.append(mut sent, b": ")
+            list.append(mut sent, part(raw, h.value))
+            list.append(mut sent, b"\r\n")
+        }
+        list.append(mut sent, b"Connection: close\r\n\r\n")
+    }
+    let mut out: Bytes = [0u8]
+    list.put_word_le(mut out, route_idx)
+    list.push(
+        mut out,
+        if upgrade {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    list.push(mut out, framing)
+    list.put_word_le(mut out, length)
+    put_bytes(mut out, sent)
+    take out
+}
+
+fn handle_response_status(mut c: std.cursor.Cursor) -> Bytes {
+    let raw = read_bytes(mut c)
+    finish_cursor(c)
+    match parse_response_status(raw) {
+        Some(code) => {
+            let mut out: Bytes = [1u8]
+            list.put_word_le(mut out, code)
+            take out
+        },
+        None => [0u8],
+    }
+}
+
+fn handle_chunk_size(mut c: std.cursor.Cursor) -> Bytes {
+    let raw = read_bytes(mut c)
+    finish_cursor(c)
+    let n = list.len(raw)
+    if n == 0u64 || n > MAX_CHUNK_LINE || raw[n - 1u64] != 10u8 {
+        return [1u8]
+    }
+    let mut d = std.http.decoder(Chunked, std.http1.head(), 18446744073709551615u64, MAX_CHUNK_LINE)
+    match std.http1.decode_body(mut d, raw) {
+        More if d.used == n => {
+            if d.state == TrailerStart {
+                let mut out: Bytes = [0u8]
+                list.put_word_le(mut out, 0u64)
+                take out
+            } else if d.state == ChunkData && d.remaining <= MAX_CHUNK_SIZE {
+                let mut out: Bytes = [0u8]
+                list.put_word_le(mut out, d.remaining)
+                take out
+            } else {
+                [1u8]
+            }
+        },
+        _ => [1u8],
+    }
+}
+
+fn is_loopback(ip: Ip) -> bool noalloc {
+    match ip {
+        V4(127u8, _, _, _) => true,
+        _ => ip == std.net.LOCALHOST_V6,
+    }
+}
+
+fn ready_err(msg: String) -> Bytes {
+    let mut out: Bytes = [1u8]
+    put_string(mut out, msg)
+    take out
+}
+
+fn handle_ready_parse(mut c: std.cursor.Cursor) -> Bytes {
+    let raw = read_bytes(mut c)
+    finish_cursor(c)
+    let n = list.len(raw)
+    if n == 0u64 || raw[n - 1u64] != 10u8 {
+        return ready_err("unterminated frame")
+    }
+    let payload_len = n - 1u64
+    if payload_len > MAX_READY_FRAME {
+        return ready_err("frame too long")
+    }
+    let Some(text_view) = string.view_utf8(list.slice(raw, 0u64, payload_len)) else {
+        return ready_err("malformed frame: invalid UTF-8")
+    }
+    let body = clone(text_view)
+    let mut channel: Option[String] = None
+    let mut session: Option[String] = None
+    let mut generation: Option[u64] = None
+    let mut input_name: Option[String] = None
+    let mut endpoint: Option[String] = None
+    let mut bad = false
+    region r {
+        match std.json.parse(r, take body) {
+            Ok(Obj(ms)) => {
+                for m in ms {
+                    let key = text.as_string(m.key)
+                    if key == "channel" {
+                        let Some(s) = std.json.as_text(m.value) else {
+                            bad = true
+                            break
+                        }
+                        if option.is_some(channel) {
+                            bad = true
+                            break
+                        }
+                        channel = Some(clone(s))
+                    } else if key == "session" {
+                        let Some(s) = std.json.as_text(m.value) else {
+                            bad = true
+                            break
+                        }
+                        if option.is_some(session) {
+                            bad = true
+                            break
+                        }
+                        session = Some(clone(s))
+                    } else if key == "generation" {
+                        let Some(g) = std.json.as_u64(m.value) else {
+                            bad = true
+                            break
+                        }
+                        if option.is_some(generation) {
+                            bad = true
+                            break
+                        }
+                        generation = Some(g)
+                    } else if key == "input" {
+                        let Some(s) = std.json.as_text(m.value) else {
+                            bad = true
+                            break
+                        }
+                        if option.is_some(input_name) {
+                            bad = true
+                            break
+                        }
+                        input_name = Some(clone(s))
+                    } else if key == "endpoint" {
+                        let Some(s) = std.json.as_text(m.value) else {
+                            bad = true
+                            break
+                        }
+                        if option.is_some(endpoint) {
+                            bad = true
+                            break
+                        }
+                        endpoint = Some(clone(s))
+                    } else {
+                        bad = true
+                        break
+                    }
+                }
+            },
+            _ => {
+                bad = true
+            },
+        }
+    }
+    if bad {
+        return ready_err("malformed frame")
+    }
+    let (
+        Some(take ch),
+        Some(take sess),
+        Some(gen),
+        Some(take inp),
+        Some(take ep),
+    ) = (take channel, take session, generation, take input_name, take endpoint) else {
+        return ready_err("malformed frame: missing field")
+    }
+    if ch != READY_CHANNEL {
+        let mut msg = clone("unknown channel ")
+        string.push(mut msg, ch)
+        return ready_err(take msg)
+    }
+    let (scheme, address) = match string.split_once(ep, "://") {
+        Some((s, a)) => (clone(s), clone(a)),
+        None => return ready_err("endpoint has no scheme"),
+    }
+    let Ok(addr) = std.net.parse_addr(address) else {
+        return ready_err("endpoint is not ip:port")
+    }
+    if !(scheme == "http" || scheme == "tcp") || !is_loopback(addr.ip) || addr.port == 0u16 {
+        return ready_err("endpoint must be a loopback http:// or tcp:// listener")
+    }
+    let mut out: Bytes = [0u8]
+    put_string(mut out, take ch)
+    put_string(mut out, take sess)
+    list.put_word_le(mut out, gen)
+    put_string(mut out, take inp)
+    put_string(mut out, take ep)
+    take out
+}
+
+pub fn dev_front(input: Bytes) -> Bytes {
+    let mut c = std.cursor.new(input)
+    let op = read_u8(mut c)
+    if op == OP_ROUTE {
+        handle_route(mut c)
+    } else if op == OP_REQUEST {
+        handle_request(mut c)
+    } else if op == OP_RESPONSE_STATUS {
+        handle_response_status(mut c)
+    } else if op == OP_CHUNK_SIZE {
+        handle_chunk_size(mut c)
+    } else if op == OP_READY_PARSE {
+        handle_ready_parse(mut c)
+    } else {
+        fail("unknown dev front operation")
+    }
+}
