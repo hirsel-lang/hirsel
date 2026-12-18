@@ -10,6 +10,9 @@ from registered_shell import standalone
 
 UNSERVED = 70
 HEX = "0123456789abcdef" * 2
+WELL_FORMED = ("store/" + HEX, "@r", f"host/{HEX}/{HEX.upper()}")
+MALFORMED = ("store/" + HEX.upper(), "store/1", "@", f"host/{HEX}/{HEX[:-1]}", f"x/{HEX}/{HEX}")
+BARE = ("one", "one_or_pair", "many", "guest_tail")
 PACKAGE = Path("compiler/hirsel-cli-args")
 STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
        "float", "float-ieee", "float-math", "cursor")
@@ -48,6 +51,21 @@ def misspellings(word):
         yield word[1] + word[0] + word[2:]
 
 
+def typos(words, known):
+    for typo in misspellings(words[-1]):
+        if typo and " ".join([*words[:-1], typo]) not in known:
+            yield [*words[:-1], typo]
+
+
+def declared(command):
+    return {name for option in command["options"] for name in option["names"]}
+
+
+def takes(command, tail):
+    """Whether `command WORD *tail` parses as a request by the command's declared operands and options."""
+    return command is not None and command["operands"] in BARE and set(tail) <= declared(command)
+
+
 def value_forms(option):
     """Spellings that consume this option and leave the parser expecting more."""
     name = option["names"][0]
@@ -64,18 +82,18 @@ def value_forms(option):
 def accepted_operand(command):
     """The shortest operand list the command accepts, so option checks are reached."""
     if command["operands"].startswith("host/"):
-        return [f"host/{HEX[:32]}/{HEX[:32]}"]
+        return [f"host/{HEX}/{HEX}"]
     if command["operands"] == "one_or_pair":
         return ["a"]
     return []
 
 
 def cases(commands):
-    names = {command["name"] for command in commands}
+    """Requests whose stdout, stderr and status must equal the installed `hirsel`."""
+    known = {command["name"]: command for command in commands}
     yield []
     yield ["--help"]
     yield ["-h"]
-    yield ["--version"]
     yield ["--version", "x"]
     yield ["--version", "--json"]
     yield ["help", "--json", "nowhere"]
@@ -90,29 +108,32 @@ def cases(commands):
         yield ["--json", "help", *words]
         yield [*words, "--help", "--json"]
         yield ["help", *words[:-1], "zz" + words[-1]]
-        for refusal in (["--zz"], ["--zz", "--json"], ["--", "--zz"], ["-"], ["--mem", "--help"],
+        for refusal in (["--zz"], ["--zz", "--json"], ["-"], ["--mem", "--help"],
                         ["--mem=exact", "--help"], ["--mem=bad"], ["--seed", "--help"],
                         ["--seed=1"], ["--wait=5x"], ["--wait=", "--zz"], ["--wait=99999999999999999999s"]):
             yield [*words, *refusal]
+        if command["operands"] != "guest_tail":
+            yield [*words, "--", "--zz"]
         yield ["--json", *words, "--zz"]
         yield ["-C", "dir", *words, "--zz"]
         for count in range(1, 4):
             yield [*words, *["a"] * count, "--help"]
             yield [*words, *["a"] * count, "--zz", "--json"]
-        for typo in misspellings(words[-1]):
-            written = " ".join([*words[:-1], typo])
-            if written not in names and typo:
-                yield [*words[:-1], typo]
-                yield [*words[:-1], typo, "--json"]
+        parent = known.get(" ".join(words[:-1]))
+        for typo in typos(words, known):
+            for tail in ([], ["--json"]):
+                if not takes(parent, tail):
+                    yield [*typo, *tail]
         if command["operands"] == "namespace":
             yield [*words, "nowhere"]
             yield [*words, "nowhere", "--json"]
         if command["operands"].startswith("host/"):
-            hexa = HEX[:32]
-            for operand in ("store/" + hexa, "store/" + hexa.upper(), "store/1", "@r", "@",
-                            f"host/{hexa}/{hexa.upper()}", f"host/{hexa}/{hexa[:-1]}", f"x/{hexa}/{hexa}"):
+            for operand in MALFORMED:
                 yield [*words, operand]
                 yield [*words, operand, "--json"]
+            if "--json" not in declared(command):
+                for operand in WELL_FORMED:
+                    yield [*words, operand, "--json"]
         words = [*words, *accepted_operand(command)]
         once = [option for option in command["options"] if option["multiplicity"] == "once"]
         for first, second in zip(once, once[1:]):
@@ -140,30 +161,90 @@ def cases(commands):
                         yield [*words, short + "=v", "--zz"]
 
 
+def invocations(commands):
+    """Well-formed requests that reach a command this command line does not dispatch yet."""
+    known = {command["name"]: command for command in commands}
+    yield ("--version",), "--version"
+    for command in commands:
+        words = command["name"].split(" ")
+        if command["operands"] == "guest_tail":
+            yield (*words, "--", "--zz"), command["name"]
+        if command["operands"].startswith("host/"):
+            for operand in WELL_FORMED:
+                yield (*words, operand), command["name"]
+                if "--json" in declared(command):
+                    yield (*words, operand, "--json"), command["name"]
+        parent = known.get(" ".join(words[:-1]))
+        for typo in typos(words, known):
+            for tail in ([], ["--json"]):
+                if takes(parent, tail):
+                    yield (*typo, *tail), parent["name"]
+
+
+def plan(commands):
+    """Map each request to the command it must report unserved, or None when it must match."""
+    compared = dict.fromkeys(tuple(case) for case in cases(commands))
+    unserved = dict(invocations(commands))
+    if both := compared.keys() & unserved.keys():
+        raise SystemExit(f"requests both compared and unserved: {sorted(both)[:5]}")
+    return {**compared, **unserved}
+
+
+def marker(name):
+    return f"hirsel: {name} is not served by the Hirsel command line yet\n".encode()
+
+
+def faults(rows):
+    """Rows the gate rejects: a planned request without its exact marker, or any other row unequal to hirsel."""
+    for argv, name, mine, actual in rows:
+        if name is not None:
+            if mine != (UNSERVED, b"", marker(name)):
+                yield argv, name, mine, actual
+        elif mine[0] == UNSERVED or mine != actual:
+            yield argv, name, mine, actual
+
+
 def compare(candidate, oracle, workers=8):
-    commands = declarations(oracle)
-    unique = list(dict.fromkeys(tuple(case) for case in cases(commands)))
+    planned = plan(declarations(oracle))
     with ThreadPoolExecutor(workers) as pool:
-        ours = list(pool.map(lambda argv: run(candidate, argv), unique))
-        compared = [(argv, mine) for argv, mine in zip(unique, ours) if mine[0] != UNSERVED]
-        theirs = list(pool.map(lambda pair: run(oracle, pair[0]), compared))
-    failures = [(argv, mine, actual) for (argv, mine), actual in zip(compared, theirs) if mine != actual]
-    unserved = {}
-    for argv, (code, _, err) in zip(unique, ours):
-        if code == UNSERVED:
-            name = re.fullmatch(rb"hirsel: (.+) is not served by the Hirsel command line yet\n", err)
-            unserved.setdefault(name.group(1).decode() if name else repr(err), []).append(argv)
-    return len(unique), len(compared), failures, unserved
+        ours = dict(zip(planned, pool.map(lambda argv: run(candidate, argv), planned)))
+        asked = [argv for argv, name in planned.items() if name is None and ours[argv][0] != UNSERVED]
+        theirs = dict(zip(asked, pool.map(lambda argv: run(oracle, argv), asked)))
+    return [(argv, name, ours[argv], theirs.get(argv)) for argv, name in planned.items()]
+
+
+def controls(rows):
+    """Require the gate to reject an unserved claim on each request that must match or name another command."""
+    index = {argv: position for position, (argv, *_) in enumerate(rows)}
+    refused = next(argv for argv, name, mine, _ in rows
+                   if name is None and len(argv) == 2 and argv[1] == "--zz" and mine[0] != UNSERVED)
+    other = next(argv for argv, name, *_ in rows if name not in (None, "--version"))
+    swaps = [(("help", "--json"), (UNSERVED, b"", marker("help --json"))),
+             (("--json", "--help"), (UNSERVED, b"", marker("help"))),
+             (("--version", "x"), (UNSERVED, b"", marker("--version"))),
+             (refused, (UNSERVED, b"", marker(refused[0]))),
+             (("--version",), (UNSERVED, b"", marker("foo"))),
+             (("--version",), (UNSERVED, b"", repr(b"unknown exit 70\n").encode())),
+             (("--version",), (UNSERVED, b"hirsel\n", marker("--version"))),
+             (("--version",), (2, b"", b"hirsel: --version failed\n")),
+             (other, (UNSERVED, b"", marker("help")))]
+    for argv, mine in swaps:
+        row = rows[index[argv]]
+        changed = [*rows[:index[argv]], (argv, row[1], mine, row[3]), *rows[index[argv] + 1:]]
+        if [fault[0] for fault in faults(changed)] != [argv]:
+            raise SystemExit(f"gate accepts {mine!r} for {list(argv)}")
+    return len(swaps)
 
 
 def check(compiler, kit, work, oracle):
     """Require the Direct command line to answer every help and refusal case as `oracle` does."""
-    total, compared, failures, unserved = compare(layout(compiler, kit, work), oracle)
-    for argv, mine, actual in failures[:20]:
-        print("argv", list(argv), "\n  hirsel:", actual, "\n  direct:", mine)
-    if failures or compared < total // 2:
-        raise SystemExit(f"command line differs: {compared} of {total} cases compared, {len(failures)} differ")
-    if "help" in unserved or any(name.startswith("'") or name.startswith('"') for name in unserved):
-        raise SystemExit(f"help or an unnamed request is unserved: {sorted(unserved)[:5]}")
-    rows = sum(map(len, unserved.values()))
-    print(f"command line: {compared} of {total} cases match hirsel; {rows} unserved over {len(unserved)} requests")
+    rows = compare(layout(compiler, kit, work), oracle)
+    failed = list(faults(rows))
+    for argv, name, mine, actual in failed[:20]:
+        print("argv", list(argv), "\n  hirsel:", name or actual, "\n  direct:", mine)
+    if failed:
+        raise SystemExit(f"command line differs on {len(failed)} of {len(rows)} cases")
+    rejected = controls(rows)
+    unserved = [name for _, name, _, _ in rows if name is not None]
+    print(f"command line: {len(rows) - len(unserved)} of {len(rows)} cases match hirsel; "
+          f"{len(unserved)} unserved over {len(set(unserved))} commands; {rejected} controls rejected")
