@@ -1,0 +1,316 @@
+pub type Route: key + send =
+    Git(String)
+    | Registry(String)
+    | Archive(String)
+    | Depot(String)
+    | Release(String)
+    | Place(String, tls.TlsProfile)
+
+pub type Error: send =
+    Denied
+    | Transport(std.http_client.FetchError)
+    | ProxyOrAuth
+    | Limit
+    | Protocol(String)
+
+pub type Endpoint: key + send {
+    name: String,
+    port: u16,
+    secure: bool
+}
+
+pub opaque type Session {
+    route: Route,
+    pool: std.http_client.Pool,
+}
+
+pub opaque type Response: send {
+    inner: std.http_client.Response,
+    route: Route,
+    hops: u64,
+}
+
+fn address(route: Route) -> View[String] in route {
+    match route {
+        Git(url)
+            | Registry(url)
+            | Archive(url)
+            | Depot(url)
+            | Release(url)
+            | Place(url, _) => view url,
+    }
+}
+
+pub fn endpoint(route: Route) -> Result[Endpoint, Error] {
+    let url = address(route)
+    let u = std.uri.parse(url) ?=> |_| Denied
+    let Some(s) = u.scheme else {
+        return Error(Denied)
+    }
+    let Some(h) = u.host else {
+        return Error(Denied)
+    }
+    let span = match h {
+        Name(v) | Ip6(v) => v
+    }
+    let scheme = string.as_bytes(string.slice(url, s.start, s.end))
+    let secure = std.http1.equal_ascii(scheme, b"https")
+    if !secure {
+        let Depot(_) = route else {
+            return Error(Denied)
+        }
+        if !std.http1.equal_ascii(scheme, b"http") {
+            return Error(Denied)
+        }
+    }
+    let mut name = clone(string.slice(url, span.start, span.end))
+    if name == "" || std.string.contains(name, "%") || u.userinfo != None || u.fragment != None {
+        return Error(Denied)
+    }
+    match route {
+        Registry(_) => if u.path.start != u.path.end || u.query != None {
+            return Error(Denied)
+        },
+        Git(_) | Depot(_) => if u.query != None {
+            return Error(Denied)
+        },
+        Place(_, PublicWeb1) => return Error(Denied),
+        _ => {},
+    }
+    string.make_ascii_lower(mut name)
+    let port: u16 = match u.port {
+        None => if secure {
+            443
+        } else {
+            80
+        },
+        Some(_) => match std.uri.port_number(url, u) {
+            None | Some(0) => return Error(Denied),
+            Some(value) => value,
+        },
+    }
+    Ok(Endpoint(name: take name, port, secure))
+}
+
+pub fn open(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    take trust: Trust,
+    take route: Route,
+    connections: u16,
+) -> Result[Session, std.http_client.PoolError] {
+    open_bounded(n, c, tasks, take trust, take route, connections, 0xffffffffffffffff)
+}
+
+pub fn open_bounded(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    take trust: Trust,
+    take route: Route,
+    connections: u16,
+    limit: u64,
+) -> Result[Session, std.http_client.PoolError] {
+    let mut cfg = std.http_client.limits(limit)
+    cfg.conns_max = connections
+    cfg.decode = false
+    cfg.redirects = Return
+    let pool = std.http_client.pool(n, c, tasks, take trust, cfg)?
+    Ok(Session(route: take route, pool: take pool))
+}
+
+pkg fn authority(s: Session) -> View[Route] in s {
+    view s.route
+}
+
+pub fn head(r: Response) -> View[std.http_client.ResponseHead] in r {
+    std.http_client.fetch_head(r.inner)
+}
+
+pub fn url(r: Response) -> View[String] in r {
+    std.http_client.fetch_url(r.inner)
+}
+
+fn failure(take e: std.http_client.FetchError) -> Error {
+    match e {
+        Http(TooLarge) => Limit,
+        take other => Transport(take other),
+    }
+}
+
+pub fn read(mut r: Response, mut into: Bytes) -> Result[u64, Error] waits {
+    Ok(std.http_client.fetch_read(mut r.inner, mut into) ?=> failure)
+}
+
+fn issue(
+    s: Session,
+    req: std.http_client.Fetch,
+    hops: u64,
+    deadline_ns: u64,
+) -> Result[Response, Error] waits {
+    let _ = endpoint(s.route)?
+    let inner = std.http_client.fetch(std.http_client.handle(s.pool), req, deadline_ns) ?=> failure
+    Ok(Response(inner: take inner, route: clone(s.route), hops))
+}
+
+pub fn location(r: Response) -> Result[String, Error] {
+    let h = head(r)
+    let mut found: Option[String] = None
+    for i in 0 .. std.http_client.field_count(h) {
+        let (key, value) = option.unwrap(std.http_client.field_at(h, i))
+        if std.http1.equal_ascii(key, b"location") {
+            if found != None || list.is_empty(value) {
+                return Error(Transport(Location))
+            }
+            found = Some(string.from_utf8(clone(value)) ?=> |_| Transport(Location))
+        }
+    }
+    let Some(take target) = take found else {
+        return Error(Transport(Location))
+    }
+    let base = url(r)
+    let parsed = std.uri.parse(base) ?=> |_| Transport(Location)
+    let to = std.uri.parse(target) ?=> |_| Transport(Location)
+    let mut out = string.new()
+    let _ = std.uri.resolve(base, parsed, target, to, mut out) ?=> |_| Transport(Location)
+    Ok(take out)
+}
+
+fn release_headers(req: std.http_client.Fetch, first: bool) -> bool {
+    if req.method != "GET" || !list.is_empty(req.body) {
+        return false
+    }
+    let mut identity = false
+    let mut auth = false
+    let mut range = false
+    for h in req.headers {
+        let key = string.as_bytes(h.name)
+        match h.value {
+            Protected(prefix, _) => {
+                if !first
+                    || auth
+                    || prefix != b"Bearer "
+                    || !std.http1.equal_ascii(key, b"authorization") {
+                    return false
+                }
+                auth = true
+            },
+            Public(value) => {
+                if !identity
+                    && std.http1.equal_ascii(key, b"accept-encoding")
+                    && value == b"identity" {
+                    identity = true
+                } else if !range && std.http1.equal_ascii(key, b"range") {
+                    range = true
+                } else {
+                    return false
+                }
+            },
+        }
+    }
+    identity
+}
+
+pub fn release(
+    s: Session,
+    req: std.http_client.Fetch,
+    deadline_ns: u64,
+) -> Result[Response, Error] waits {
+    let Release(initial) = s.route else {
+        return Error(Denied)
+    }
+    if initial != req.url || !release_headers(req, true) {
+        return Error(Denied)
+    }
+    issue(s, req, 0, deadline_ns)
+}
+
+fn redirected(s: Session, previous: Response, req: std.http_client.Fetch) -> Result[(), Error] {
+    let Release(_) = previous.route else {
+        return Error(Denied)
+    }
+    let Release(bound) = s.route else {
+        return Error(Denied)
+    }
+    match std.http_client.status(head(previous)) {
+        301 | 302 | 303 | 307 | 308 => {},
+        _ => return Error(Denied),
+    }
+    if previous.hops >= 5 {
+        return Error(Transport(TooManyRedirects))
+    }
+    if !release_headers(req, false) || location(previous)? != req.url {
+        return Error(Denied)
+    }
+    let dest = endpoint(Release(clone(req.url)))?
+    if bound != req.url && (s.route != previous.route || dest != endpoint(s.route)?) {
+        return Error(Denied)
+    }
+    Ok(())
+}
+
+pub fn release_redirect(
+    s: Session,
+    take previous: Response,
+    req: std.http_client.Fetch,
+    deadline_ns: u64,
+) -> Result[Response, Error] waits {
+    redirected(s, previous, req)?
+    let hops = previous.hops + 1
+    let _ = take previous
+    issue(s, req, hops, deadline_ns)
+}
+
+fn loopback(name: String) -> bool {
+    if name == "localhost" {
+        return true
+    }
+    match std.net.parse_ip(name) {
+        Ok(V4(127, _, _, _)) | Ok(V6(0, 0, 0, 0, 0, 0, 0, 1)) => true,
+        _ => false,
+    }
+}
+
+pub fn depot(
+    s: Session,
+    req: std.http_client.Fetch,
+    deadline_ns: u64,
+) -> Result[Response, Error] waits {
+    let Depot(base) = s.route else {
+        return Error(Denied)
+    }
+    let target = endpoint(Depot(clone(req.url)))?
+    let prefix = if std.string.ends_with(base, "/") {
+        clone(base)
+    } else {
+        "\(base)/"
+    }
+    if target != endpoint(s.route)?
+        || !std.string.starts_with(req.url, prefix)
+        || (req.method != "GET" && req.method != "PUT") {
+        return Error(Denied)
+    }
+    let path = string.slice(req.url, string.byte_len(prefix), string.byte_len(req.url))
+    if std.string.contains(path, "%")
+        || std.string.contains(path, "//")
+        || std.string.contains("/\(path)/", "/../")
+        || std.string.contains("/\(path)/", "/./") {
+        return Error(Denied)
+    }
+    for h in req.headers {
+        let key = string.as_bytes(h.name)
+        if std.http1.equal_ascii(key, b"authorization") {
+            let Protected(prefix, _) = h.value else {
+                return Error(Denied)
+            }
+            if prefix != b"Bearer " || (!target.secure && !loopback(target.name)) {
+                return Error(Denied)
+            }
+        } else if std.http1.equal_ascii(key, b"proxy-authorization")
+            || std.http1.equal_ascii(key, b"cookie") {
+            return Error(Denied)
+        }
+    }
+    issue(s, req, 0, deadline_ns)
+}
