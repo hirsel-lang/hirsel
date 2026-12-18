@@ -9,7 +9,6 @@ pub(super) mod precedence_laws;
 mod shortcut_laws;
 
 use super::*;
-use hirsel_pkg::publication_closure::{Key, write_bundle_prefix, write_member_prefix};
 
 fn bytes_literal(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -156,7 +155,7 @@ fn check_export(harness: &Harness, fixture: &Fixture, law: &str, expected: &str)
 }
 
 fn evaluate(source: &str, law: &str, grant: Option<hirsel_core_eval::CompilerGrant>) {
-    let (module, function) = law_module(source, &[law]);
+    let (module, function) = law_module(source, &["tests/fixture", law]);
     let report = if let Some(grant) = grant {
         hirsel_core_eval::run_entry_with_grants(
             std::borrow::Cow::Borrowed(&module),
@@ -188,16 +187,6 @@ fn evaluate(source: &str, law: &str, grant: Option<hirsel_core_eval::CompilerGra
     );
 }
 
-fn bundle(root: Key, rows: &[(Key, &[u8])]) -> String {
-    let mut out = Vec::new();
-    write_bundle_prefix(&mut out, root, rows.len()).unwrap();
-    for (key, data) in rows {
-        write_member_prefix(&mut out, *key, data.len()).unwrap();
-        out.extend_from_slice(data);
-    }
-    bytes_literal(&out)
-}
-
 fn fixture_source(fixture: &Fixture, law: &str, extra: &str) {
     fixture_with_grant(fixture, law, extra, None);
 }
@@ -213,37 +202,25 @@ fn fixture_with_grant(
 
 fn fixture_code(fixture: &Fixture, extra: &str) -> String {
     let recipe = fixture.recipe.encode();
-    let root = Key {
-        kind: 3,
-        digest: Recipe::hash(&recipe).0,
-    };
-    let mut rows: Vec<_> = fixture
-        .objects
-        .iter()
-        .map(|(key, data)| {
-            (
-                Key {
-                    kind: key.kind.code(),
-                    digest: key.hash.0,
-                },
-                data.as_slice(),
-            )
-        })
-        .collect();
-    rows.push((root, &recipe));
-    rows.sort_by_key(|row| row.0);
-    let complete = bundle(root, &rows);
-    let expected = root.digest;
-    let n = recipe.len();
+    let expected = Recipe::hash(&recipe).0;
+    let raw = bytes_literal(&recipe);
+    let mut objects = String::new();
+    for (key, data) in &fixture.objects {
+        use std::fmt::Write;
+        write!(
+            objects,
+            "({}, {:?}, {}),",
+            key.kind.code(),
+            key.hash.0,
+            bytes_literal(data)
+        )
+        .unwrap();
+    }
     format!(
         r#"
-fn complete() -> Bytes {{ {complete} }}
-fn recipe_size() -> u64 {{ {n} }}
+fn fixture_recipe() -> Bytes {{ {raw} }}
+fn fixture_objects() -> List[(u8, Inline[u8, 32], Bytes)] {{ [{objects}] }}
 fn root() -> Inline[u8, 32] {{ {expected:?} }}
-fn limits() -> Limits {{
-    Limits(recipe_bytes: 4096, closure_objects: 8, object_bytes: 4096,
-           decoded_bytes: 65536, members: 8, edges: 8, nesting: 8)
-}}
 {extra}
 "#
     )
@@ -303,7 +280,10 @@ fn body_pair(fixture: &Fixture, law: &str, extra: &str) {
     use hirsel_core_ir::{FuncId, normal, text};
 
     let source = fixture_code(fixture, extra);
-    let (module, entry) = law_module(&source, &["tests/body", "tests/canonical_pair", law]);
+    let (module, entry) = law_module(
+        &source,
+        &["tests/fixture", "tests/body", "tests/canonical_pair", law],
+    );
     let source = run_law(&module, entry, law, &[1, 0, 0], &[]);
     let program = text::parse(std::str::from_utf8(&source).unwrap()).unwrap();
     let raw = normal::encode(&program, FuncId(0)).bytes;

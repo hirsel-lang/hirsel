@@ -42,7 +42,7 @@ pub(super) fn cases(fixture: &Fixture) {
     }
     let law = "tests/foreign_rows";
     let source = fixture_code(fixture, &members);
-    let output = law_output(&source, &[law, "tests/archive_examples"]);
+    let output = law_output(&source, &["tests/fixture", law, "tests/archive_examples"]);
     let mut input = output.as_slice();
     let leaf = &fixture.recipe.foreign_modules[0];
     for (headers, count, refused) in [(false, 13, 9), (true, 14, 12)] {
