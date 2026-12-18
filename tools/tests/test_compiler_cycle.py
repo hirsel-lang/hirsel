@@ -778,6 +778,20 @@ class ProducerCycleTest(unittest.TestCase):
             with self.assertRaisesRegex(Refused, "no longer matches"):
                 producer.open_producer_session(state)
 
+    def test_generation_platform_inherits_only_the_held_lease(self):
+        image = Path(os.environ["HIRSEL_GENERATION_PLATFORM"]).resolve(strict=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "lease").touch(mode=0o644)
+            (home / "receipt").touch(mode=0o644)
+            (home / "link").symlink_to("lease")
+            os.mkfifo(home / "fifo")
+            executable = "/manager/toolchains/v1.0.0/x86_64-unknown-linux-gnu/archive/hirsel"
+            command = [*session._isolation(), "--proc", "/proc", "--bind", home, "/manager",
+                       "--ro-bind", image, executable, "--symlink", executable, "/alias",
+                       "--", "/alias"]
+            subprocess.run(command, env={}, check=True, timeout=10)
+
     def test_private_checker_refuses_invalid_delivery(self):
         checker_custody.refusals(self)
 

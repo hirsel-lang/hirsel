@@ -385,6 +385,9 @@ def python_gates(out, reads, root):
          "-nostdlib -static"),
         ("checker-files-law", ["tools/self-hosting/checker-files-x86_64.s", "tools/tests/checker-files.c"],
          "-Wall -Werror -O2"),
+        ("generation-platform-law", ["tools/self-hosting/checker-files-x86_64.s",
+                                     "tools/self-hosting/generation-x86_64.s", "tools/tests/generation-platform.c"],
+         "-Wall -Werror -O2"),
     ):
         out.append("\n" + call(
             "genrule", name=target, srcs=[*sources, "tools/self-hosting/checker-stat-x86_64.s"],
@@ -396,7 +399,8 @@ def python_gates(out, reads, root):
     out.append("\n" + call("hirsel_script_test", name="test-compiler-cycle", script="tools/tests/test_compiler_cycle.py",
                            host=True, needs_llvm=False, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1"},
                            files_env={"HIRSEL_CHECKER_ENTRY": "//:checker-entry-law",
-                                      "HIRSEL_CHECKER_FILES": "//:checker-files-law"},
+                                      "HIRSEL_CHECKER_FILES": "//:checker-files-law",
+                                      "HIRSEL_GENERATION_PLATFORM": "//:generation-platform-law"},
                            data=["tools/self-hosting/bootstrap.py", "tools/self-hosting/registered_shell.py",
                                  "tools/tests/checker_custody.py"]
                                 + [f"tools/compiler_cycle/{name}" for name in (

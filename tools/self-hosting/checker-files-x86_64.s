@@ -49,6 +49,52 @@ lookup checker_directory, 0xb0800, 0
 lookup checker_mkdir,     0xb0800, 0700
 lookup checker_open,      0xa0800, 0
 lookup checker_create,    0xa08c2, 0600
+
+# Startup reads share the same component, resolution and regular-file checks.
+# Admission applies its own ownership and mode policy to the held descriptor.
+.globl generation_open
+.hidden generation_open
+.type generation_open,@function
+generation_open:
+    mov rax, rdi
+    shr rax, 32
+    cmp eax, 1
+    jne .Ldeny
+    mov rcx, [rsi + 8]
+    cmp rcx, 255
+    ja .Ldeny
+    push rbx
+    push r12
+    push r13
+    sub rsp, 80
+    sub rsp, 256
+    mov ebx, edi
+    mov rdi, rsp
+    mov rsi, [rsi]
+    rep movsb
+    mov byte ptr [rdi], 0
+    mov r13, rsp
+    mov rsi, r13
+    call .Lcomponent
+    test rax, rax
+    jnz .Lstartup_return
+    add rcx, rsp
+    cmp rcx, rdi                    # embedded NUL
+    jne .Lstartup_invalid
+    mov edi, ebx
+    xor r12d, r12d
+    lea rdx, [rsp + 256]
+    mov qword ptr [rdx], 0xa0800
+    mov qword ptr [rdx + 8], 0
+    mov qword ptr [rdx + 16], 13
+    jmp .Lresolve
+.Lstartup_invalid:
+    mov rax, -13
+.Lstartup_return:
+    add rsp, 256
+    jmp .Lreturn
+.size generation_open, .-generation_open
+
 .Llookup:
     push rbx
     push r12
@@ -92,9 +138,11 @@ lookup checker_create,    0xa08c2, 0600
     mov qword ptr [rsp + 8], 0
 .Lopen:
     mov rdx, rsp
+.Lresolve:
     mov r10d, 24
     mov eax, 437                   # openat2
     syscall
+    mov rsp, rdx
     test rax, rax
     js .Lreturn
     mov ebx, eax
@@ -103,6 +151,8 @@ lookup checker_create,    0xa08c2, 0600
     call checker_stat
     test rax, rax
     jnz .Lclose
+    test r12, r12
+    jz .Lstartup_file
     mov rax, [r12 + 8]
     cmp [rsp + 24], rax
     jne .Lclose
@@ -121,8 +171,15 @@ lookup checker_create,    0xa08c2, 0600
     jne .Lclose
     cmp qword ptr [rsp + 40], 1
     jne .Lclose
+    jmp .Lsuccess
+.Lstartup_file:
+    mov eax, [rsp + 48]
+    and eax, 0xf000
+    cmp eax, 0x8000
+    jne .Lclose
+    bts rbx, 32
 .Lsuccess:
-    mov eax, ebx
+    mov rax, rbx
     jmp .Lreturn
 .Lclose:
     mov edi, ebx
