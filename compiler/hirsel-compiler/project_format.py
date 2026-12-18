@@ -8,6 +8,8 @@ from project_codec import HERE, STD, constant, declarations, emit
 def main():
     core = HERE.parents[1] / "core/core"
     groups = [
+        ("ADDRESS_CLASS", [(core, "core", "AddressClass")]),
+        ("NET_CLASS", [(core, "net", "class V4_CLASSES class_v4")]),
         ("STRING_TYPES", [(core, "string", "IntegerField Utf8Error")]),
         ("UTF8_TAIL", [(core, "string", "utf8_tail")]),
         ("FORMAT_STRING", [(core, "string", """
