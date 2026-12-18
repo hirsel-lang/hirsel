@@ -18,6 +18,9 @@ fn main() {
             ],
         );
     }
+    if cfg!(feature = "native-fault") {
+        compile("fault", "src/stack/fault.c", &["-std=c11", "-Oz"]);
+    }
     if cfg!(feature = "native-prof") {
         compile("prof", "src/stack/prof.S", &[]);
     }
@@ -44,7 +47,9 @@ fn main() {
 
 fn compile(name: &str, source: &str, flags: &[&str]) {
     println!("cargo:rerun-if-changed={source}");
-    let target = env::var("TARGET").expect("Cargo target triple");
+    let target = env::var("TARGET")
+        .expect("Cargo target triple")
+        .replace("-ios-sim", "-ios-simulator");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     let llvm = env::var_os("LLVM_SYS_231_PREFIX").map(PathBuf::from);
     let tool = |name: &str| {

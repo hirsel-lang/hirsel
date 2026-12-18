@@ -7,27 +7,6 @@ pub(crate) const MAX_SIGNAL: libc::c_int = 31;
 /// The other signals a fault or a trap in loaded code raises (PACK-9).
 pub(crate) const CODE_SIGNALS: [libc::c_int; 3] = [libc::SIGILL, libc::SIGTRAP, libc::SIGFPE];
 
-/// The address of the instruction that raised a signal, from a Darwin `ucontext_t`.
-///
-/// # Safety
-/// `context` is the live `ucontext_t` passed by the kernel.
-pub(crate) unsafe fn fault_pc(_signal: libc::c_int, context: *mut libc::c_void) -> Option<usize> {
-    if context.is_null() {
-        return None;
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: Darwin aarch64 ucontext_t / mcontext64 layout.
-    unsafe {
-        let uc = &*context.cast::<libc::ucontext_t>();
-        if uc.uc_mcontext.is_null() {
-            return None;
-        }
-        Some((*uc.uc_mcontext).__ss.__pc as usize)
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    None
-}
-
 /// Distinguish synchronous kernel faults from software-raised signals on Darwin.
 pub(crate) fn is_hardware_fault(signal: libc::c_int, info: *const libc::siginfo_t) -> bool {
     if info.is_null() {
@@ -48,36 +27,5 @@ pub(crate) fn is_hardware_fault(signal: libc::c_int, info: *const libc::siginfo_
         // The kernel gives each of these a positive code; a raised one has zero.
         libc::SIGILL | libc::SIGTRAP | libc::SIGFPE => code > 0,
         _ => false,
-    }
-}
-
-/// Rewrite Darwin `ucontext_t` to resume at `(resume_sp, resume_pc)`.
-///
-/// # Safety
-/// `context` is the live `ucontext_t` passed by the kernel, and `resume_sp`
-/// points at a live frame saved by `hs_switch`.
-pub(crate) unsafe fn rewrite_ucontext(
-    context: *mut libc::c_void,
-    resume_sp: usize,
-    resume_pc: usize,
-) -> bool {
-    if context.is_null() || resume_sp == 0 {
-        return false;
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: Darwin aarch64 ucontext_t / mcontext64 layout.
-    unsafe {
-        let uc = &mut *context.cast::<libc::ucontext_t>();
-        if uc.uc_mcontext.is_null() {
-            return false;
-        }
-        (*uc.uc_mcontext).__ss.__sp = resume_sp as u64;
-        (*uc.uc_mcontext).__ss.__pc = resume_pc as u64;
-        true
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let _ = resume_pc;
-        false
     }
 }

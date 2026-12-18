@@ -34,6 +34,16 @@ const FAULTS: [libc::c_int; FAULT_COUNT] = {
     all
 };
 
+unsafe extern "C" {
+    fn hs_fault_entry(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void);
+    fn hs_fault_arm(
+        signal: u32,
+        policy: unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void),
+    ) -> i32;
+    static mut hs_fault_replaced: libc::sigaction;
+    fn hs_ucontext_redirect(context: *mut libc::c_void, sp: usize, pc: usize);
+}
+
 const _: () = assert!(libc::SIG_DFL == 0);
 
 struct ActionSlot(UnsafeCell<libc::sigaction>);
@@ -114,7 +124,7 @@ fn is_armed_handler(index: usize, action: &libc::sigaction) -> bool {
     if (action.sa_flags & libc::SA_SIGINFO) == 0 {
         return false;
     }
-    if action.sa_sigaction == fault as *const () as usize {
+    if action.sa_sigaction == hs_fault_entry as *const () as usize {
         return true;
     }
     let chained = CHAINED_HANDLER[index].load(Ordering::Acquire);
@@ -197,11 +207,6 @@ fn arm_through(count: usize) -> Result<(), ArmError> {
 
     // SAFETY: initialized sigaction structures and a signal-compatible handler.
     unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-        action.sa_sigaction = fault as *const () as usize;
-        libc::sigemptyset(&mut action.sa_mask);
-
         for (i, &signal) in FAULTS.iter().enumerate().take(count).skip(armed) {
             let mut current: libc::sigaction = std::mem::zeroed();
             if libc::sigaction(signal, ptr::null(), &mut current) != 0 {
@@ -213,11 +218,12 @@ fn arm_through(count: usize) -> Result<(), ArmError> {
             SAVED_INITIAL[i].0.get().write(current);
             PREVIOUS_SLOT[i].store(SAVED_INITIAL[i].0.get(), Ordering::Release);
 
-            let mut replaced: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(signal, &action, &mut replaced) != 0 {
+            if hs_fault_arm(signal as u32, fault) != 0 {
                 PREVIOUS_SLOT[i].store(ptr::null_mut(), Ordering::Release);
                 return Err(ArmError::SignalStack);
             }
+            // ARM_LOCK excludes another installer until the copy is published.
+            let replaced = hs_fault_replaced;
             if !sigactions_equal(&current, &replaced) {
                 SAVED_REPLACED[i].0.get().write(replaced);
                 PREVIOUS_SLOT[i].store(SAVED_REPLACED[i].0.get(), Ordering::Release);
@@ -335,18 +341,6 @@ fn is_hardware_fault(signal: libc::c_int, info: *const libc::siginfo_t) -> bool 
     crate::host::fault::is_hardware_fault(signal, info)
 }
 
-/// Rewrite the interrupted `ucontext` so returning from the signal handler
-/// resumes at `hs_resume_saved` on the worker's own host stack.
-///
-/// # Safety
-/// `context` is the live `ucontext_t` passed by the kernel, and `resume_sp`
-/// points at a live frame saved by `hs_switch`.
-unsafe fn rewrite_ucontext(context: *mut libc::c_void, resume_sp: usize) -> bool {
-    let resume_pc = super::hs_resume_saved as *const () as usize;
-    // SAFETY: delegated to the host-seam ucontext helper.
-    unsafe { crate::host::fault::rewrite_ucontext(context, resume_sp, resume_pc) }
-}
-
 /// Redirect a recoverable fiber fault to the worker's stop entry via `ucontext`
 /// rewrite, or fall back to standalone uncontained stop if no worker stop entry
 /// is active.
@@ -363,7 +357,12 @@ unsafe fn redirect_recoverable_stop(
         // SAFETY: ExecutionScope pins `generation` and `dispatch_serial` pins `idle_ptr`.
         unsafe {
             let resume_sp = (*idle_ptr).addr();
-            if resume_sp != 0 && rewrite_ucontext(context, resume_sp) {
+            if resume_sp != 0 && crate::host::valid_context(context) {
+                hs_ucontext_redirect(
+                    context,
+                    resume_sp,
+                    super::hs_resume_saved as *const () as usize,
+                );
                 (*generation).record_stop_bytes(name);
                 // SAFETY: the current worker is clearing its own stack registration.
                 unsafe { slot.clear_guard() };
@@ -533,7 +532,7 @@ pub unsafe extern "C" fn fault(
         }
         // A fault whose PC is in the code band is a fault in loaded code (PACK-9).
         // SAFETY: `context` is the kernel's live ucontext for this fault.
-        if let Some(pc) = unsafe { crate::host::fault::fault_pc(signal, context) }
+        if let Some(pc) = unsafe { crate::host::fault_pc(signal, context) }
             && let Some(band) = crate::code::text(pc)
         {
             if band.serving {
