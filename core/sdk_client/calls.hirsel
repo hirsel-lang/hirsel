@@ -1,0 +1,286 @@
+type Intent {
+    id: Bytes,
+    order: u64,
+    entry: u64,
+    arg: Bytes,
+    deadline: u32,
+    position: Option[wire.Position],
+    sent: bool,
+    retrying: bool,
+    settling: bool,
+}
+
+type Lane {
+    stream: wire.StreamId,
+    position: u64,
+    occupied: bool,
+    named: bool,
+}
+
+pub fn name_stream(mut s: ClientState, stream: wire.StreamId, position: u64) {
+    if list.len(s.lanes) == 0 {
+        list.push(mut s.lanes, Lane(stream, position, occupied: false, named: true))
+        s.next_lane += 1
+    }
+}
+
+pub fn pending(s: ClientState) -> List[wire.PendingIntent] {
+    let mut rows: List[wire.PendingIntent] = list.new()
+    for item in s.intents {
+        let phase: wire.IntentPhase = match item.position {
+            None => Queued,
+            Some(pos) => if item.sent {
+                Sent(pos.p)
+            } else {
+                Persisted(pos.p)
+            },
+        }
+        list.push(
+            mut rows,
+            wire.PendingIntent(
+                intent: clone(item.id),
+                queue: list.new(),
+                order: item.order,
+                entry: clone(s.place.entries[item.entry].want),
+                arguments: clone(item.arg),
+                phase,
+            ),
+        )
+    }
+    take rows
+}
+
+fn submit(
+    mut s: ClientState,
+    mut out: wire.StepOutput,
+    id: Bytes,
+    want: wire.Want,
+    arg: Bytes,
+    limit: Option[u32],
+    queue: Bytes,
+) {
+    out.refusal = Some(Malformed)
+    let Some(entry) = entry_index(s.place, want) else {
+        return
+    }
+    let Some(deadline) = limit else {
+        return
+    }
+    if deadline == 0 || !accepts_call(s.place.entries[entry].role) || list.len(queue) != 0 {
+        return
+    }
+    let mut width = list.len(id) + list.len(arg)
+    for item in s.intents {
+        if item.id == id {
+            return
+        }
+        width += list.len(item.arg) + list.len(item.id)
+    }
+    if list.len(s.intents) >= s.hard.work - s.room.work || width > s.room.bytes {
+        out.refusal = Some(capacity(s, budget(width, list.len(s.intents) + 1)))
+        return
+    }
+    out.refusal = None
+    let check = s.place.entries[entry].arguments
+    if !check(arg) {
+        end(mut s, mut out, Malformed)
+        return
+    }
+    list.push(
+        mut s.intents,
+        Intent(
+            id: clone(id),
+            order: s.next_order,
+            entry,
+            arg: clone(arg),
+            deadline,
+            position: None,
+            sent: false,
+            retrying: false,
+            settling: false,
+        ),
+    )
+    s.next_order += 1
+    activate(mut s, mut out)
+}
+
+fn detach(mut s: ClientState, mut out: wire.StepOutput, id: Bytes) {
+    for i in 0 .. list.len(s.intents) {
+        if s.intents[i].id == id
+            && !s.intents[i].settling
+            && !s.intents[i].sent
+            && s.intents[i].position == None {
+            let fate = refuse(mut s, i, "Cancelled")
+            local_batch(mut s, mut out, [take fate])
+            return
+        }
+    }
+}
+
+fn expired(s: ClientState, lane: Lane, now: u64) -> bool {
+    !lane.named && now >= s.ttl && lane.stream.t <= now - s.ttl
+}
+
+fn lease(mut s: ClientState, now: u64) -> wire.Position {
+    let mut i = 0u64
+    while i < list.len(s.lanes) {
+        if !s.lanes[i].occupied {
+            if expired(s, s.lanes[i], now) {
+                let _ = std.list.remove(mut s.lanes, i)
+                continue
+            }
+            s.lanes[i].occupied = true
+            return wire.Position(stream: s.lanes[i].stream, p: s.lanes[i].position)
+        }
+        i += 1
+    }
+    let stream = wire.StreamId(t: now, n: int.wrapping_add(s.nonce, s.next_lane))
+    s.next_lane += 1
+    list.push(mut s.lanes, Lane(stream, position: 0, occupied: true, named: false))
+    wire.Position(stream, p: 0)
+}
+
+fn ask_time(mut s: ClientState, mut out: wire.StepOutput) {
+    for op in s.flight {
+        if op.kind == NeedTime {
+            return
+        }
+    }
+    emit(mut s, mut out, Clock)
+}
+
+fn refused_window(mut s: ClientState, mut out: wire.StepOutput, epoch: u64, head: u32) {
+    let Some(demand) = s.window else {
+        return
+    }
+    if epoch != s.epoch || demand.head_bytes != head {
+        return
+    }
+    s.window = None
+    for i in 0 .. list.len(s.intents) {
+        if !s.intents[i].sent && !s.intents[i].settling {
+            let fate = refuse(mut s, i, "WindowRefused")
+            local_batch(mut s, mut out, [take fate])
+            return
+        }
+    }
+}
+
+fn window(mut s: ClientState, mut out: wire.StepOutput, cost: u64) {
+    let demand = wire.WindowWant(calls: 1, byte_count: cost, head_bytes: int.narrow(cost))
+    if s.window != Some(demand) {
+        s.window = Some(demand)
+        let frame: wire.Frame = Window(s.epoch, demand, s.spent.work, s.spent.bytes, list.new())
+        emit(mut s, mut out, Send(take frame))
+    }
+}
+
+fn send_call(
+    mut s: ClientState,
+    mut out: wire.StepOutput,
+    i: u64,
+    slot: u32,
+    cost: u64,
+    initial: u64,
+) {
+    let length = list.len(s.intents[i].arg)
+    let deadline_ms = s.intents[i].deadline
+    let arg = clone(list.slice(s.intents[i].arg, 0, initial))
+    let start: wire.CallStart = match s.intents[i].position {
+        Some(
+            pos,
+        ) => StreamStart(
+            int.narrow(length),
+            wire.CallItem(
+                stream: pos.stream,
+                p: pos.p,
+                slot,
+                deadline_ms,
+                arg: take arg,
+                trace: None,
+            ),
+        ),
+        None => LocalStart(
+            int.narrow(length),
+            wire.LocalItem(id: s.intents[i].order, slot, deadline_ms, arg: take arg, trace: None),
+        ),
+    }
+    let transfer = s.spent.work
+    s.intents[i].sent = true
+    s.spent.work += 1
+    s.spent.bytes += cost
+    emit(mut s, mut out, Send(Call([take start], list.new())))
+    let mut at = initial
+    while at < length {
+        let stop = order.min(length, at + s.frame_limit - 20)
+        let data = clone(list.slice(s.intents[i].arg, at, stop))
+        emit(mut s, mut out, Send(CallPiece(transfer, int.narrow(at), take data)))
+        at = stop
+    }
+}
+
+fn dispatch(mut s: ClientState, mut out: wire.StepOutput, now: Option[u64]) {
+    let mut fates: List[wire.Fate] = list.new()
+    for i in 0 .. list.len(s.intents) {
+        if s.intents[i].sent || s.intents[i].settling {
+            continue
+        }
+        let entry = s.intents[i].entry
+        let recovery = s.place.entries[entry].want.recovery
+        let stream = recovery == None || recovery == Some(Recovered)
+        let slot = match s.entries[entry] {
+            Ready(slot) => slot,
+            Resolve(
+                slot,
+                _,
+            ) if recovery == Some(Recovered) && s.intents[i].position != None => slot,
+            _ => {
+                list.push(mut fates, refuse(mut s, i, "NoEntry"))
+                continue
+            },
+        }
+        let header = if stream {
+            48u64
+        } else {
+            32u64
+        }
+        if s.frame_limit < 12 + header {
+            list.push(mut fates, refuse(mut s, i, "FrameTooLarge"))
+            continue
+        }
+        let length = list.len(s.intents[i].arg)
+        let initial = order.min(length, s.frame_limit - 12 - header)
+        let width = s.frame_limit - 20
+        let cost = header + length + ((length - initial + width - 1) / width) * 20
+        if length > s.argument_limit || cost > s.item_limit {
+            list.push(mut fates, refuse(mut s, i, "WindowRefused"))
+            continue
+        }
+        if s.spent.work >= s.credit.calls || cost > s.credit.byte_count - s.spent.bytes {
+            window(mut s, mut out, cost)
+            break
+        }
+        if stream {
+            if let Some(pos) = s.intents[i].position {
+                let Some(at) = lane_index(s, pos.stream) else {
+                    return
+                }
+                if expired(s, s.lanes[at], s.sample) {
+                    list.push(mut fates, refuse(mut s, i, "HistoryUnavailable"))
+                    continue
+                }
+            } else {
+                let Some(time) = now else {
+                    ask_time(mut s, mut out)
+                    break
+                }
+                let pos = lease(mut s, time)
+                s.intents[i].position = Some(pos)
+            }
+        }
+        send_call(mut s, mut out, i, slot, cost, initial)
+    }
+    if list.len(fates) > 0 {
+        local_batch(mut s, mut out, take fates)
+    }
+}

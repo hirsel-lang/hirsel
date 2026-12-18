@@ -1,0 +1,221 @@
+fn route(index: u8) -> wire.Want {
+    let recovery: Option[wire.Recovery] = match index {
+        3 => Some(Recovered),
+        5 => Some(Unrecovered),
+        6 => Some(Participating),
+        _ => None,
+    }
+    wire.Want(identity: [index], args_fp: 1, result_fp: 2, recovery)
+}
+
+fn routes() -> ClientState {
+    let mut entries: List[EntryValidation] = list.new()
+    for i in 0 .. 8u64 {
+        let role: EntryRole = if i == 1 || i == 2 || i == 7 {
+            Granted
+        } else {
+            Compute
+        }
+        list.push(
+            mut entries,
+            EntryValidation(
+                want: route(int.narrow(i)),
+                role: take role,
+                slots: list.new(),
+                arguments: any_value,
+                result: any_value,
+            ),
+        )
+    }
+    let mut s = new(
+        PlaceConfiguration(
+            digest: b"\x25\x63",
+            target: "corpus",
+            allowance: 1048576,
+            entries: take entries,
+        ),
+        13,
+    )
+    dial(mut s)
+    let _ = apply(mut s, Completed(2, Done))
+    let _ = ready(mut s, 2)
+    take s
+}
+
+fn ready(mut s: ClientState, attempt: u64) -> wire.StepOutput {
+    let out = apply(mut s, Received(attempt, welcome_frame(262144)))
+    assert(list.len(out.effects) == 1 && out.effects[0].request == Clock)
+    assert(apply(mut s, Completed(out.effects[0].operation, Time(123))) == quiet())
+    for i in 0 .. 7u64 {
+        assert(apply(mut s, Received(attempt, Placed(Ready(int.narrow(i))))) == quiet())
+    }
+    apply(mut s, Received(attempt, Placed(Ready(7))))
+}
+
+fn call_input(index: u8) -> wire.StepInput {
+    Host(Call([index], route(index), [index], Some(1000), b""))
+}
+
+fn send_intent(mut s: ClientState, index: u8) -> wire.Frame {
+    let mut out = apply(mut s, call_input(index))
+    assert(out.refusal == None && list.len(out.effects) == 1)
+    if out.effects[0].request == Clock {
+        out = apply(mut s, Completed(out.effects[0].operation, Time(123)))
+    }
+    assert(list.len(out.effects) == 1)
+    let Send(frame) = out.effects[0].request else {
+        fail("missing call")
+    }
+    clone(frame)
+}
+
+fn sent_call(index: u8, p: u64) -> wire.Frame {
+    let stream = wire.StreamId(t: 1369353600000, n: 13)
+    let slot: u32 = int.widen(index)
+    let item = wire.CallItem(stream, p, slot, deadline_ms: 1000, arg: [index], trace: None)
+    Call([StreamStart(1, take item)], list.new())
+}
+
+fn answer(index: u8, p: u64, take outcome: wire.Outcome) -> wire.Frame {
+    let mut stored: List[wire.Done] = list.new()
+    let mut local: List[wire.LocalDone] = list.new()
+    if index == 5 || index == 6 {
+        list.push(
+            mut local,
+            wire.LocalDone(id: (int.widen(index) : u64) + 1, outcome: take outcome),
+        )
+    } else {
+        list.push(
+            mut stored,
+            wire.Done(stream: wire.StreamId(t: 1369353600000, n: 13), p, outcome: take outcome),
+        )
+    }
+    Batch(1, Holder, 0, list.new(), take stored, take local, list.new(), None, None)
+}
+
+@test
+fn call_routes_and_positions() -> Result[(), ()] {
+    let mut s = routes()
+    let mut attempt = 2u64
+    for i in 0 .. 8u64 {
+        let index: u8 = int.narrow(i)
+        let p = if i < 4 {
+            0u64
+        } else {
+            1u64
+        }
+        let frame = send_intent(mut s, index)
+        if i == 5 || i == 6 {
+            let item = wire.LocalItem(
+                id: i + 1,
+                slot: int.narrow(i),
+                deadline_ms: 1000,
+                arg: [index],
+                trace: None,
+            )
+            assert(frame == Call([LocalStart(1, take item)], list.new()))
+        } else {
+            assert(frame == sent_call(index, p))
+        }
+        if i < 2 {
+            assert(apply(mut s, Lost(attempt, 1006)) == quiet())
+            let gap = next_unit(mut s)
+            let auth = apply(mut s, Host(Reconnect))
+            let dialed = apply(mut s, Completed(auth.effects[0].operation, Credential(None)))
+            attempt = dialed.effects[0].operation
+            let _ = apply(mut s, Completed(attempt, Done))
+            let opened = ready(mut s, attempt)
+            if i == 1 {
+                let fate = wire.Fate(intent: [1], outcome: LocallyUnknown)
+                assert(
+                    gap
+                        == Gap(wire.PublishedGap(
+                            after: Some(1),
+                            handles: list.new(),
+                            fates: [take fate],
+                        )),
+                )
+                assert(opened == quiet())
+                continue
+            }
+            assert(
+                gap == Gap(wire.PublishedGap(after: None, handles: list.new(), fates: list.new())),
+            )
+            assert(list.len(opened.effects) == 1 && opened.effects[0].request == Send(clone(frame)))
+        }
+        if i == 7 {
+            let out = apply(mut s, Received(attempt, answer(index, p, InDoubt)))
+            assert(list.len(out.effects) == 1 && out.effects[0].request == Hangup)
+            let unknown = wire.Fate(intent: [7], outcome: LocallyUnknown)
+            assert(
+                next_unit(mut s)
+                    == Ended(wire.PublishedEnd(reason: Malformed, fates: [take unknown])),
+            )
+        } else {
+            assert(apply(mut s, Received(attempt, answer(index, p, Returned([index])))) == quiet())
+            assert(list.len(pending(s)) == 1)
+            let fate = wire.Fate(intent: [index], outcome: Runner(Returned([index]), 1))
+            assert(
+                next_unit(mut s)
+                    == Batch(wire.PublishedBatch(
+                        version: Some(1),
+                        groups: list.new(),
+                        fates: [take fate],
+                    )),
+            )
+        }
+        assert(list.len(pending(s)) == 0)
+    }
+    Ok(())
+}
+
+@test
+fn reply_validation_precedes_commit() -> Result[(), ()] {
+    let mut s = routes()
+    let _ = send_intent(mut s, 3)
+    let done = wire.Done(
+        stream: wire.StreamId(t: 1369353600000, n: 13),
+        p: 0,
+        outcome: Returned(b"x"),
+    )
+    let mixed: wire.Frame = Batch(
+        11,
+        Holder,
+        0,
+        [image_group(1)],
+        [take done],
+        list.new(),
+        list.new(),
+        None,
+        None,
+    )
+    let out = apply(mut s, Received(2, take mixed))
+    assert(list.len(out.effects) == 1 && out.effects[0].request == Hangup)
+    assert(bookmark(s) == None && list.len(pending(s)) == 1)
+    let fate = wire.Fate(intent: [3], outcome: LocallyUnknown)
+    assert(next_unit(mut s) == Ended(wire.PublishedEnd(reason: Malformed, fates: [take fate])))
+    assert(list.len(pending(s)) == 0)
+    assert(apply(mut s, Host(Pull(config().hard))).pull == Some(Empty))
+    Ok(())
+}
+
+@test
+fn offline_detach_and_duplicate_identity() -> Result[(), ()] {
+    let mut s = routes()
+    assert(apply(mut s, Lost(2, 1006)) == quiet())
+    let _ = next_unit(mut s)
+    assert(apply(mut s, call_input(3)) == quiet())
+    assert(apply(mut s, call_input(3)).refusal == Some(Malformed))
+    assert(apply(mut s, Host(Detach([3]))) == quiet())
+    assert(apply(mut s, Host(Detach([3]))) == quiet())
+    assert(apply(mut s, Host(Pull(budget(1, 0)))).pull == Some(NeedBudget(budget(0, 1))))
+    assert(list.len(pending(s)) == 1)
+    let fate = wire.Fate(intent: [3], outcome: LocalRefusal("Cancelled"))
+    assert(
+        next_unit(mut s)
+            == Batch(wire.PublishedBatch(version: None, groups: list.new(), fates: [take fate])),
+    )
+    assert(list.len(pending(s)) == 0)
+    assert(apply(mut s, Host(Pull(config().hard))).pull == Some(Empty))
+    Ok(())
+}

@@ -1,0 +1,205 @@
+fn lane_index(s: ClientState, stream: wire.StreamId) -> Option[u64] {
+    for i in 0 .. list.len(s.lanes) {
+        if s.lanes[i].stream == stream {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn refuse(mut s: ClientState, i: u64, message: String) -> wire.Fate {
+    s.intents[i].settling = true
+    let mut outcome: wire.FateOutcome = LocalRefusal(clone(message))
+    if let Some(pos) = s.intents[i].position {
+        if let Some(at) = lane_index(s, pos.stream) {
+            let _ = std.list.remove(mut s.lanes, at)
+        }
+        outcome = LocallyUnknown
+    }
+    wire.Fate(intent: clone(s.intents[i].id), outcome: take outcome)
+}
+
+fn abandon(mut s: ClientState, all: bool, include_waiting: bool) -> List[wire.Fate] {
+    let mut fates: List[wire.Fate] = list.new()
+    for i in 0 .. list.len(s.intents) {
+        if s.intents[i].settling {
+            continue
+        }
+        if !include_waiting && !s.intents[i].sent && s.intents[i].position == None {
+            continue
+        }
+        if !all {
+            if let Some(pos) = s.intents[i].position {
+                if let Granted = s.place.entries[s.intents[i].entry].role {
+                    if let Some(at) = lane_index(s, pos.stream) {
+                        s.lanes[at].occupied = false
+                    }
+                } else {
+                    s.intents[i].retrying = true
+                    s.intents[i].sent = false
+                    continue
+                }
+            } else if !s.intents[i].sent {
+                continue
+            }
+        }
+        let outcome: wire.FateOutcome = if s.intents[i].sent || s.intents[i].position != None {
+            LocallyUnknown
+        } else {
+            LocalRefusal("Closed")
+        }
+        s.intents[i].settling = true
+        list.push(mut fates, wire.Fate(intent: clone(s.intents[i].id), outcome: take outcome))
+    }
+    take fates
+}
+
+fn local_batch(mut s: ClientState, mut out: wire.StepOutput, take fates: List[wire.Fate]) {
+    let cost = budget(0, list.len(fates))
+    if cost.work > s.hard.work - s.used.work {
+        end(mut s, mut out, Malformed)
+        return
+    }
+    push(
+        mut s,
+        Batch(wire.PublishedBatch(version: None, groups: list.new(), fates: take fates)),
+        cost,
+    )
+}
+
+fn append_reply(
+    s: ClientState,
+    mut fates: List[wire.Fate],
+    position: Option[wire.Position],
+    order: u64,
+    outcome: wire.Outcome,
+    version: u64,
+) -> bool {
+    for item in s.intents {
+        if !item.sent
+            || item.settling
+            || item.position != position
+            || (position == None && item.order != order) {
+            continue
+        }
+        for fate in fates {
+            if fate.intent == item.id {
+                return false
+            }
+        }
+        if let Returned(value) = outcome {
+            let check = s.place.entries[item.entry].result
+            if !check(value) {
+                return false
+            }
+        }
+        if position != None && outcome == InDoubt {
+            return false
+        }
+        let result: wire.FateOutcome = if item.retrying && outcome == Refused(HistoryUnavailable) {
+            LocallyUnknown
+        } else {
+            Runner(clone(outcome), version)
+        }
+        list.push(mut fates, wire.Fate(intent: clone(item.id), outcome: take result))
+        return true
+    }
+    false
+}
+
+fn replies(
+    s: ClientState,
+    version: u64,
+    stored: List[wire.Done],
+    local: List[wire.LocalDone],
+    queued: List[wire.QueueReply],
+) -> Option[List[wire.Fate]] {
+    if let Some(old) = s.version {
+        if version < old {
+            return None
+        }
+    }
+    if list.len(queued) != 0 {
+        return None
+    }
+    let mut fates: List[wire.Fate] = list.new()
+    for item in stored {
+        let pos = wire.Position(stream: item.stream, p: item.p)
+        if !append_reply(s, mut fates, Some(pos), 0, item.outcome, version) {
+            return None
+        }
+    }
+    for item in local {
+        if !append_reply(s, mut fates, None, item.id, item.outcome, version) {
+            return None
+        }
+    }
+    Some(take fates)
+}
+
+fn settle_lane(mut s: ClientState, pos: wire.Position, recorded: bool, result: wire.FateOutcome) {
+    let Some(at) = lane_index(s, pos.stream) else {
+        return
+    }
+    s.lanes[at].occupied = false
+    if let Runner(outcome, _) = result {
+        if let Refused(reason) = outcome {
+            if reason != HistoryUnavailable && reason != RequestMismatch {
+                return
+            }
+        } else {
+            if !recorded {
+                return
+            }
+            if pos.p != 18446744073709551615 {
+                s.lanes[at].position = pos.p + 1
+                return
+            }
+        }
+    }
+    let _ = std.list.remove(mut s.lanes, at)
+}
+
+fn commit_replies(mut s: ClientState, fates: List[wire.Fate]) {
+    for fate in fates {
+        for i in 0 .. list.len(s.intents) {
+            if s.intents[i].id != fate.intent || s.intents[i].settling {
+                continue
+            }
+            if let Some(pos) = s.intents[i].position {
+                let recorded = s.place.entries[s.intents[i].entry].want.recovery == Some(Recovered)
+                settle_lane(mut s, pos, recorded, fate.outcome)
+            }
+            s.intents[i].settling = true
+            break
+        }
+    }
+}
+
+fn commit_fates(mut s: ClientState, publication: wire.Publication) {
+    match publication {
+        Batch(unit) => commit_replies(mut s, unit.fates),
+        Gap(unit) => commit_replies(mut s, unit.fates),
+        _ => {},
+    }
+}
+
+fn remove_published(mut s: ClientState, fates: List[wire.Fate]) {
+    for fate in fates {
+        for i in 0 .. list.len(s.intents) {
+            if s.intents[i].id == fate.intent {
+                let _ = std.list.remove(mut s.intents, i)
+                break
+            }
+        }
+    }
+}
+
+fn published(mut s: ClientState, publication: wire.Publication) {
+    match publication {
+        Batch(unit) => remove_published(mut s, unit.fates),
+        Gap(unit) => remove_published(mut s, unit.fates),
+        Ended(unit) => remove_published(mut s, unit.fates),
+        _ => {},
+    }
+}
