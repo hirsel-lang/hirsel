@@ -80,19 +80,128 @@ pub fn store_text(m: source.syntax.Module, mut c: Ctx, t: u32, data: Bytes) -> R
 }
 
 fn store_buffer(m: source.syntax.Module, mut c: Ctx, t: u32, data: Bytes, capacity: u64) -> Result[u64, Refusal] {
-    let cursor = static_cursor(c)
-    let used = static_size(list.len(c.statics), c.static_count)
+    let cursor = append_buffer(m, mut c.statics, c.static_count, t, data, capacity)?
+    c.static_count += 1
+    Ok(cursor)
+}
+
+fn append_buffer(
+    m: source.syntax.Module, mut statics: Bytes, count: u64, t: u32, data: Bytes, capacity: u64,
+) -> Result[u64, Refusal] {
+    let cursor = (count << 32) | list.len(statics)
+    let used = static_size(list.len(statics), count)
     if used + 32 + list.len(data) > STATIC_ROOM {
         return Error(refuse(m, t, "static text over its segment"))
     }
-    list.put_word_le(mut c.statics, int.narrow::[u64, u32](list.len(data)))
-    list.put_word_le(mut c.statics, int.narrow::[u64, u32](capacity))
-    list.append(mut c.statics, data)
-    while list.len(c.statics) % 8 != 0 {
-        list.push(mut c.statics, 0)
+    list.put_word_le(mut statics, int.narrow::[u64, u32](list.len(data)))
+    list.put_word_le(mut statics, int.narrow::[u64, u32](capacity))
+    list.append(mut statics, data)
+    while list.len(statics) % 8 != 0 {
+        list.push(mut statics, 0)
     }
-    c.static_count += 1
     Ok(cursor)
+}
+
+// PROG-9 escapes each component independently. A slash inside a package
+// name is data, unlike the slash between two module components.
+fn identity_part(mut out: Bytes, part: String) {
+    let hex = b"0123456789ABCDEF"
+    for b in string.as_bytes(part) {
+        if b == b'_' || b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' {
+            list.push(mut out, b)
+        } else {
+            list.push(mut out, b'%')
+            list.push(mut out, hex[int.widen(b >> 4)])
+            list.push(mut out, hex[int.widen(b & 15)])
+        }
+    }
+}
+
+fn type_definition(m: source.syntax.Module, unit: u32, name: u32, mut out: Bytes) {
+    let u = view m.units[int.widen(unit)]
+    let id = view m.packages[int.widen(u.package)].id
+    let package = package_of(m, unit)
+    identity_part(mut out, package)
+    let end = string.byte_len(package)
+    if end == string.byte_len(id) {
+        // The toolchain and flat unit graph use unversioned v1 package ids.
+        list.append(mut out, b"@1")
+    } else {
+        list.append(mut out, list.slice(string.as_bytes(id), end, string.byte_len(id)))
+    }
+    for part in u.module {
+        list.push(mut out, b'/')
+        identity_part(mut out, part)
+    }
+    list.push(mut out, b'/')
+    identity_part(mut out, token_text(m, name))
+}
+
+// Only the closed type is written, without the descriptor's version byte.
+// Follow type arguments, never the fields of a (possibly recursive) nominal.
+fn codec_type_text(m: source.syntax.Module, c: Checked, t: u32, mut out: Bytes, depth: u64) -> Option[()] {
+    if depth > 64 || list.len(out) > STATIC_ROOM { return None }
+    if t == types.UNIT || t == types.BOOL || t == types.CHAR || types.is_integer(t) || types.is_float(t) {
+        list.append(mut out, string.as_bytes(types.type_text(m, c.tys, t)))
+        return Some(())
+    }
+    if t == types.STRING || t == types.NEVER {
+        list.append(mut out, if t == types.STRING { b"core@1/core/String" } else { b"core@1/core/Never" })
+        return Some(())
+    }
+    let tuple = match c.tys[int.widen(t)] { types.TupleOf(..) => true, _ => false }
+    let args: List[u32] = match c.tys[int.widen(t)] {
+        types.RecordOf(r) => {
+            let item = m.records[int.widen(r)]
+            type_definition(m, item.unit, item.name, mut out)
+            if let Some(a) = map.get(c.record_args, r) { clone(a) } else { [] }
+        },
+        types.SumOf(r) => {
+            let item = m.sums[int.widen(r)]
+            type_definition(m, item.unit, item.name, mut out)
+            if let Some(a) = map.get(c.sum_args, r) { clone(a) } else { [] }
+        },
+        types.TupleOf(..) => types.items(c.tys, t),
+        types.ListOf(x) => { list.append(mut out, b"core@1/core/List"); [x] },
+        types.OptionOf(x) => { list.append(mut out, b"core@1/core/Option"); [x] },
+        types.ResultOf(ok: x, err: y) => { list.append(mut out, b"core@1/core/Result"); [x, y] },
+        types.MapOf(k: x, v: y) => { list.append(mut out, b"core@1/core/Map"); [x, y] },
+        types.InlineOf(element: x, count: n) => {
+            list.append(mut out, b"Inline[")
+            codec_type_text(m, c, x, mut out, depth + 1)?
+            list.append(mut out, string.as_bytes(",\(n)]"))
+            return Some(())
+        },
+        _ => return None,
+    }
+    if !list.is_empty(args) {
+        list.push(mut out, if tuple { b'(' } else { b'[' })
+        for i in 0u64 .. list.len(args) {
+            if i != 0 { list.push(mut out, b',') }
+            codec_type_text(m, c, args[i], mut out, depth + 1)?
+        }
+        list.push(mut out, if tuple { b')' } else { b']' })
+    }
+    Some(())
+}
+
+// Called after monomorphization and body replay, when the argument tables
+// are complete. No static address from a previous check is reused.
+pub fn lay_out_type_text(m: source.syntax.Module, mut c: Checked) -> Result[(), Refusal] {
+    for i in 0u64 .. list.len(c.kind) {
+        if c.kind[i] != CODE_TYPE_TEXT { continue }
+        let e = source.syntax.ExprId(index: int.narrow(i))
+        let Call(args: args, token: n, ..) = source.syntax.expr(m, e) else { fail("missing type_text call") }
+        let t = c.types[int.widen(m.args[low(args)].value.index)]
+        let mut data: Bytes = list.new()
+        if codec_type_text(m, c, t, mut data, 0) == None {
+            return Error(refuse(m, n, "type outside the codec type text subset"))
+        }
+        let cursor = append_buffer(m, mut c.statics, c.static_count, n, data, 0)?
+        c.static_count += 1
+        c.bits[i] = cursor
+    }
+    Ok(())
 }
 
 fn format_spec(m: source.syntax.Module, t: u32) -> Option[(u8, u64)] {
