@@ -4,7 +4,8 @@ fn compute_body_key(
     mut idx: RevIndex,
     i: u64,
     entry: Option[u32],
-) -> (BodyKey, BodyNodes) {
+    prior: Option[BodyNodes],
+) -> BodyKey {
     let f = m.functions[i]
     let name = clone(idx.fn_names[i])
     let mut env_buf: Bytes = list.new()
@@ -37,10 +38,44 @@ fn compute_body_key(
     put_str(mut sig_buf, canonical_type_key(m, c, idx.owners, sig.result, 0))
     let self_sig_hash = digest_bytes(sig_buf)
 
-    let mut body_buf: Bytes = list.new()
-    hash_expr_structure(mut body_buf, m, f.body)
-    let body_hash = digest_bytes(body_buf)
+    let body_hash = if let Some(nodes) = view prior {
+        nodes.structure
+    } else {
+        let mut body_buf: Bytes = list.new()
+        hash_expr_structure(mut body_buf, m, f.body)
+        digest_bytes(body_buf)
+    }
 
+    // Structural equality permits trivia changes. Skipping lookup also
+    // needs exact path grouping and the signature's transitive types.
+    let span = source.syntax.expr_span(m, f.body)
+    let mut lookup: Bytes = list.new()
+    put_digest(mut lookup, ext_fn_sig_hash(m, c, mut idx, int.narrow(i)))
+    list.append(mut lookup, list.slice(m.source, int.widen(span.start), source.lex.end(span)))
+    BodyKey(
+        name: name,
+        env_hash: env_hash,
+        self_sig_hash: self_sig_hash,
+        body_hash: body_hash,
+        lookup_hash: digest_bytes(lookup),
+        lookups: list.new(),
+        deps: list.new(),
+    )
+}
+
+fn body_nodes(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    i: u64,
+    mut key: BodyKey,
+    resolve: bool,
+    take prior: Option[BodyNodes],
+) -> BodyNodes {
+    if !resolve {
+        if let Some(take nodes) = take prior { return take nodes }
+    }
+    let f = m.functions[i]
     // Visibility and shadowing depend on the caller's unit. Keep only the
     // current unit's resolutions, never carrying them to another header round.
     if idx.lookup_unit != f.unit {
@@ -49,21 +84,24 @@ fn compute_body_key(
         list.clear(mut idx.lookups)
     }
     let mut dc = DepCollector(
+        resolve: resolve,
         unit: f.unit,
         body: i,
         lookups: list.new(),
         dep_seen: map.new(),
         deps: list.new(),
     )
-    let mut seen_rec: List[u32] = list.new()
-    let mut seen_sum: List[u32] = list.new()
-    for k in 0u64 .. list.len(sig.params) {
-        collect_type_deps(m, c, mut idx, mut dc, sig.params[k], mut seen_rec, mut seen_sum)
+    if resolve {
+        let sig = view c.signatures[i]
+        let mut seen_rec: List[u32] = list.new()
+        let mut seen_sum: List[u32] = list.new()
+        for k in 0u64 .. list.len(sig.params) {
+            collect_type_deps(m, c, mut idx, mut dc, sig.params[k], mut seen_rec, mut seen_sum)
+        }
+        collect_type_deps(m, c, mut idx, mut dc, sig.result, mut seen_rec, mut seen_sum)
     }
-    collect_type_deps(m, c, mut idx, mut dc, sig.result, mut seen_rec, mut seen_sum)
-
     let mut nodes = BodyNodes(
-        structure: body_hash,
+        structure: key.body_hash,
         first_token: token_of(m, f.body),
         exprs: list.new(),
         stmts: list.new(),
@@ -73,15 +111,9 @@ fn compute_body_key(
     )
     walk_expr(m, c, mut idx, mut dc, mut nodes, f.body)
     let DepCollector(lookups: take lookups, deps: take deps, ..) = take dc
-    let key = BodyKey(
-        name: name,
-        env_hash: env_hash,
-        self_sig_hash: self_sig_hash,
-        body_hash: body_hash,
-        lookups: take lookups,
-        deps: take deps,
-    )
-    (key, nodes)
+    key.lookups = take lookups
+    key.deps = take deps
+    nodes
 }
 
 // A signature or earlier lookup can already have contributed a dependency
@@ -154,8 +186,9 @@ fn dependency_cause(
         record_canonical_name(m, c, labels, r, 0)
     } else if let Some(x) = option.copied(map.get(idx.sum_by_name, dep)) {
         sum_canonical_name(m, c, labels, x, 0)
-    } else if let Some(alias) = map.get(idx.alias_labels, dep) {
-        clone(alias)
+    } else if let Some(a) = option.copied(map.get(idx.alias_by_name, dep)) {
+        let row = m.aliases[int.widen(a)]
+        qualified_name(m, labels, row.unit, row.name)
     } else {
         // A dependency removed from the previous revision has no current label.
         return EnvironmentChanged
@@ -163,14 +196,7 @@ fn dependency_cause(
     DependencyChanged(dep: label)
 }
 
-fn diagnose_body(
-    s: Session,
-    key: BodyKey,
-    m: source.syntax.Module,
-    c: Ctx,
-    idx: RevIndex,
-    labels: List[String],
-) -> (Option[u64], BodyCause) {
+fn diagnose_body(s: Session, key: BodyKey) -> (Option[u64], BodyCause) {
     let Some(slot) = option.copied(map.get(s.index, key.name)) else {
         return (None, NewBody)
     }
@@ -184,13 +210,24 @@ fn diagnose_body(
     if prev.body_hash != key.body_hash {
         return (Some(slot), BodyChanged)
     }
+    (Some(slot), Unchanged)
+}
+
+fn diagnose_dependencies(
+    prev: BodyKey,
+    key: BodyKey,
+    m: source.syntax.Module,
+    c: Ctx,
+    idx: RevIndex,
+    labels: List[String],
+) -> BodyCause {
     if let Some(name) = first_pair_diff(prev.lookups, key.lookups) {
-        return (Some(slot), LookupChanged(name: name))
+        return LookupChanged(name: name)
     }
     if let Some(dep) = first_pair_diff(prev.deps, key.deps) {
-        return (Some(slot), dependency_cause(m, c, idx, labels, dep))
+        return dependency_cause(m, c, idx, labels, dep)
     }
-    (Some(slot), Unchanged)
+    Unchanged
 }
 
 type TypeSaver {
@@ -950,6 +987,8 @@ fn commit_session(
     idx: RevIndex,
     live_names: List[String],
     captures: List[PendingCapture],
+    bindings: Digest,
+    refreshed: List[(u64, Digest)],
 ) {
     let mut captured_map: Map[String, u64] = map.new()
     let mut built: List[CachedBody] = list.new()
@@ -958,6 +997,12 @@ fn commit_session(
             map.insert(mut captured_map, clone(entry.key.name), list.len(built))
             list.push(mut built, take entry)
         }
+    }
+    // A body that could not be captured may leave an older entry in its
+    // slot. Such a session has no common proof for the next round.
+    s.lookup_context = if list.len(built) == list.len(captures) { Some(bindings) } else { None }
+    for i in 0u64 .. list.len(refreshed) {
+        s.entries[refreshed[i].0].key.lookup_hash = refreshed[i].1
     }
     if same_body_set(s, live_names) {
         for i in 0u64 .. list.len(built) {
@@ -1001,16 +1046,117 @@ fn commit_session(
     s.revision += 1
 }
 
+// A previously absent name can start resolving. Bind the whole search
+// space once per request. Generic copies are not entered in m.symbols.
+fn lookup_context(m: source.syntax.Module, c: Ctx, idx: RevIndex) -> Digest {
+    let mut buf: Bytes = list.new()
+    put_u64(mut buf, list.len(m.packages))
+    for p in m.packages {
+        put_str(mut buf, p.id)
+        put_str(mut buf, p.root)
+        put_u64(mut buf, list.len(p.aliases))
+        for a in p.aliases {
+            put_str(mut buf, a.alias)
+            put_u32(mut buf, a.package)
+        }
+    }
+    put_u64(mut buf, list.len(m.units))
+    for i in 0u64 .. list.len(m.units) {
+        put_u32(mut buf, m.units[i].package)
+        put_str(mut buf, m.units[i].name)
+        put_str(mut buf, idx.owners[i])
+        put_bool(mut buf, staged_core_unit(m, i))
+    }
+    put_u64(mut buf, c.generic.functions)
+    for i in 0u64 .. c.generic.functions {
+        let f = m.functions[i]
+        put_u32(mut buf, f.unit)
+        put_tok(mut buf, m, f.name)
+        put_u8(mut buf, f.visibility)
+    }
+    put_u64(mut buf, list.len(m.constants))
+    for k in m.constants {
+        put_u32(mut buf, k.unit)
+        put_tok(mut buf, m, k.name)
+        put_u8(mut buf, k.visibility)
+    }
+    put_u64(mut buf, c.generic.records)
+    for i in 0u64 .. c.generic.records {
+        let r = m.records[i]
+        put_u32(mut buf, r.unit)
+        put_tok(mut buf, m, r.name)
+        put_u8(mut buf, r.visibility)
+    }
+    put_u64(mut buf, c.generic.sums)
+    for i in 0u64 .. c.generic.sums {
+        let x = m.sums[i]
+        put_u32(mut buf, x.unit)
+        put_tok(mut buf, m, x.name)
+        put_u8(mut buf, x.visibility)
+        put_u32(mut buf, x.variants.len)
+        for v in low(x.variants) .. high(x.variants) {
+            put_tok(mut buf, m, m.variants[v].name)
+        }
+    }
+    put_u64(mut buf, list.len(m.aliases))
+    for a in m.aliases {
+        put_u32(mut buf, a.unit)
+        put_tok(mut buf, m, a.name)
+        put_u8(mut buf, a.visibility)
+    }
+    digest_bytes(buf)
+}
+
+fn dependencies_match(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, prev: BodyKey) -> bool {
+    let mut records: List[u32] = list.new()
+    let mut sums: List[u32] = list.new()
+    for i in 0u64 .. list.len(prev.deps) {
+        let name = view prev.deps[i].0
+        let current = if let Some(f) = option.copied(map.get(idx.fn_by_name, name)) {
+            ext_fn_sig_hash(m, c, mut idx, f)
+        } else if let Some(k) = option.copied(map.get(idx.const_by_name, name)) {
+            const_dep_hash(m, c, mut idx, k)
+        } else if let Some(r) = option.copied(map.get(idx.rec_by_name, name)) {
+            record_decl_hash(m, c, mut idx, r, mut records, mut sums)
+        } else if let Some(x) = option.copied(map.get(idx.sum_by_name, name)) {
+            sum_decl_hash(m, c, mut idx, x, mut records, mut sums)
+        } else if let Some(a) = option.copied(map.get(idx.alias_by_name, name)) {
+            alias_decl_hash(m, c, mut idx, a)
+        } else {
+            return false
+        }
+        if current != prev.deps[i].1 { return false }
+    }
+    true
+}
+
+type LookupWork {
+    bindings: Option[Digest],
+    rounds: u64,
+    resolved: u64
+}
+
 fn round_with_session(
     m: source.syntax.Module,
     mut c: Ctx,
     schemas: List[source.syntax.Range],
     mut s: Session,
     mut bodies: List[Option[BodyNodes]],
+    mut work: LookupWork,
 ) -> Result[(Option[u32], List[u32], RevisionDiagnosis), Refusal] {
     let (entry, constant_end) = round_headers(m, mut c, schemas)?
+    work.rounds += 1
     let labels = display_prefixes(m)
-    let mut rev_idx = build_rev_index(m, c, labels)
+    let mut rev_idx = build_rev_index(m, c)
+    let bindings = if let Some(d) = work.bindings {
+        d
+    } else {
+        let d = lookup_context(m, c, rev_idx)
+        work.bindings = Some(d)
+        d
+    }
+    let same_bindings = s.lookup_context == Some(bindings)
+    let mut refreshed: List[(u64, Digest)] = list.new()
     let mut local_base: List[u32] = list.new()
     let mut reused_flags: List[bool] = list.new()
     let mut body_diags: List[BodyDiagnosis] = list.new()
@@ -1020,21 +1166,39 @@ fn round_with_session(
     let mut reused_count = 0u64
     for i in 0u64 .. list.len(m.functions) {
         let f = m.functions[i]
-        list.push(mut bodies, None)
+        if i == list.len(bodies) { list.push(mut bodies, None) }
         let base = list.len(c.local_ty)
         list.push(mut local_base, int.narrow(base))
         if f.generics.len > 0 && !f.codec_value {
             list.push(mut reused_flags, false)
             continue
         }
-        let (key, nodes) = compute_body_key(m, c, mut rev_idx, i, entry)
+        let prior = replace(mut bodies[i], None)
+        let mut key = compute_body_key(m, c, mut rev_idx, i, entry, prior)
         list.push(mut live_names, clone(key.name))
-        let (slot_opt, cause) = diagnose_body(s, key, m, c, rev_idx, labels)
+        let (slot_opt, initial) = diagnose_body(s, key)
+        let mut cause = initial
+        let resolve = if let Some(slot) = slot_opt {
+            let prev = view s.entries[slot].key
+            !same_bindings || cause != Unchanged || prev.lookup_hash != key.lookup_hash
+                || !dependencies_match(m, c, mut rev_idx, prev)
+        } else {
+            true
+        }
+        let nodes = body_nodes(m, c, mut rev_idx, i, mut key, resolve, take prior)
+        if resolve { work.resolved += 1 }
         let mut did_reuse = false
-        if cause == Unchanged {
-            if let Some(slot) = slot_opt {
-                if replay_body(m, mut c, rev_idx, nodes, s.entries[slot], base)? {
-                    did_reuse = true
+        if let Some(slot) = slot_opt {
+            if cause == Unchanged && resolve {
+                cause = diagnose_dependencies(s.entries[slot].key, key, m, c, rev_idx, labels)
+            }
+            if cause == Unchanged {
+                did_reuse = replay_body(m, mut c, rev_idx, nodes, s.entries[slot], base)?
+                if did_reuse && s.entries[slot].key.lookup_hash != key.lookup_hash {
+                    list.push(mut refreshed, (slot, key.lookup_hash))
+                }
+                if !did_reuse && !resolve {
+                    key = clone(s.entries[slot].key)
                 }
             }
         }
@@ -1101,15 +1265,17 @@ fn round_with_session(
         }
         round_tail(m, mut c, local_base, constant_end)?
         if !requested(c) {
-            commit_session(mut s, m, c, rev_idx, live_names, captures)
-            while let Some(take cap) = list.pop(mut captures) {
-                let PendingCapture(fn_index: i, nodes: take nodes, ..) = take cap
-                bodies[i] = Some(take nodes)
-            }
+            commit_session(mut s, m, c, rev_idx, live_names, captures, bindings, refreshed)
         }
+    }
+    while let Some(take cap) = list.pop(mut captures) {
+        let PendingCapture(fn_index: i, nodes: take nodes, ..) = take cap
+        bodies[i] = Some(take nodes)
     }
     let diag = RevisionDiagnosis(
         checked: checked_count,
+        rounds: work.rounds,
+        bodies_resolved: work.resolved,
         reused: reused_count,
         bodies: take body_diags,
         retained: retained(s),
@@ -1131,6 +1297,10 @@ pub fn check_session(
     let mut tys: List[types.TypeRow] = list.new()
     list.fill(mut tys, types.FIRST_COMPOSITE, types.Fixed)
     let mut generic = no_instances()
+    let mut work = LookupWork(bindings: None, rounds: 0, resolved: 0)
+    // Instantiation only appends syntax. Node IDs survive these rounds,
+    // but never another read, even when every body replays.
+    let mut bodies: List[Option[BodyNodes]] = list.new()
     loop {
         let mut c = context(
             m,
@@ -1138,8 +1308,7 @@ pub fn check_session(
             replace(mut generic, no_instances()),
             own,
         )
-        let mut bodies: List[Option[BodyNodes]] = list.new()
-        let outcome = round_with_session(m, mut c, schemas, mut s, mut bodies)
+        let outcome = round_with_session(m, mut c, schemas, mut s, mut bodies, mut work)
         if !requested(c) {
             let (entry, local_base, diag) = outcome?
             let mut checked = finish(take c, entry, take local_base)
