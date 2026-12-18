@@ -82,3 +82,264 @@ fn settle_wire_lanes_after_reopen(
     result.unwrap(std.dir.remove_all(parent, name))
     Ok(())
 }
+
+fn want_unrecovered_write(
+    mut tx: store.Tx,
+    h: Hd,
+    _author: runner.Caller,
+    take k: u64,
+) -> Result[u64, u32] {
+    match store.put(mut tx, h.t, k, k + 10u64) {
+        Ok(()) => Ok(k + 10u64),
+        Error(_) => Error(1u32),
+    }
+}
+
+fn want_unregistered_unrecovered(
+    mut tx: store.Tx,
+    _h: Hd,
+    _author: runner.Caller,
+    take k: u64,
+) -> Result[u64, u32] {
+    Ok(k)
+}
+
+fn want_query(tx: store.Tx, h: Hd, take from: u64) -> Result[runner.Answer[()], Capacity] {
+    runner.table_answer("data", h.t, Included(from), Included(1000u64))
+}
+
+fn want_omitted_query(tx: store.Tx, h: Hd, take from: u64) -> Result[runner.Answer[()], Capacity] {
+    runner.table_answer("data", h.t, Included(from), Included(1000u64))
+}
+
+fn want_unregistered_query(
+    tx: store.Tx,
+    h: Hd,
+    take from: u64,
+) -> Result[runner.Answer[()], Capacity] {
+    runner.table_answer("data", h.t, Included(from), Included(1000u64))
+}
+
+fn wanted_keys_place(mut r: Calls) -> Result[(), runner.RegisterError] {
+    runner.transact_recovered(mut r, write, 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, want_unrecovered_write, 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, named, 65536u64, runner.DEFAULT_STEPS)?
+    runner.compute(mut r, answer, 65536u64, runner.DEFAULT_STEPS)?
+    runner.query(mut r, want_query, query_slots()?, 65536u64, runner.DEFAULT_STEPS)?
+    runner.query(mut r, want_omitted_query, query_slots()?, 65536u64, runner.DEFAULT_STEPS)
+}
+
+@test
+fn client_wanted_keys_and_missing_entries(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let put = client.transact_entry(write)
+    let put_local = client.unrecovered_entry(want_unrecovered_write)
+    let omitted_tx = client.transact_entry(named)
+    let echo = client.compute_entry(answer)
+    let view_ok = client.query_entry(want_query, result.unwrap(query_slots()))
+    let view_omitted = client.query_entry(want_omitted_query, result.unwrap(query_slots()))
+    let unreg_recovered = client.transact_entry(refuse)
+    let unreg_local = client.unrecovered_entry(want_unregistered_unrecovered)
+    let unreg_view = client.query_entry(want_unregistered_query, result.unwrap(query_slots()))
+
+    let mut settings = fixture_settings(clock, random, tasks, net, false, false, trace_sink)
+    settings.place = code.describe(wanted_keys_place)
+    let socket: std.wsock.Config = clone(settings.session.socket)
+    let f = result.unwrap(fixture.start(take settings, 5000u64))
+    let Some(address) = fixture.status(f).addr else {
+        fail("wanted_keys: place has no address")
+    }
+    let route: wire_client.Route = Tcp(net, address, b"127.0.0.1", "/hirsel")
+
+    let keys: List[
+        Bytes,
+    ] = [
+        client.entry_key(put),
+        client.entry_key(put_local),
+        client.entry_key(echo),
+        client.view_entry_key(view_ok),
+        client.entry_key(unreg_recovered),
+        client.entry_key(unreg_local),
+        client.view_entry_key(unreg_view),
+    ]
+    let mut c = result
+        .unwrap(client.open(
+        tasks,
+        client.worker_cost(SocketWorkers),
+        wire_client.copy_route(route),
+        2u32,
+        clock,
+        random,
+        keys,
+        clone(socket),
+        Anonymous,
+        None,
+        5000u64,
+    ))
+    let initial_caller = client.bound_caller(c)
+
+    let Ok(
+        client.Replied(answer: Returned(Ok(_)), ..),
+    ) = client.call(mut c, put, 1u64, 2000u32) else {
+        fail("wanted_keys: recovered call failed")
+    }
+    let Ok(
+        client.Replied(answer: Returned(Ok(12u64)), ..),
+    ) = client.call(mut c, put_local, 2u64, 2000u32) else {
+        fail("wanted_keys: unrecovered call failed")
+    }
+    let Ok(
+        client.Replied(answer: Returned(9u64), ..),
+    ) = client.call(mut c, echo, 9u64, 2000u32) else {
+        fail("wanted_keys: compute call failed")
+    }
+    let (nudge, woken): (Sender[u64], Receiver[u64]) = channel.new(4u64)
+    want(client.notify(mut c, nudge, 1u64), "wanted_keys: notify failed")
+    result.unwrap(client.start(mut c, 0u64, put, 3u64, 2000u32, 10u64))
+    result.unwrap(client.start(mut c, 1u64, put_local, 4u64, 2000u32, 11u64))
+    let mut started_done = 0u64
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
+    while started_done < 2u64 {
+        while let Some(take done) = client.finished(mut c) {
+            let tag = client.finished_tag(done)
+            if tag == 10u64 {
+                let Ok(
+                    client.Replied(answer: Returned(Ok(_)), ..),
+                ) = client.outcome_of(put, take done) else {
+                    fail("wanted_keys: started recovered call failed")
+                }
+            } else {
+                want(tag == 11u64, "wanted_keys: unexpected started tag")
+                let Ok(
+                    client.Replied(answer: Returned(Ok(14u64)), ..),
+                ) = client.outcome_of(put_local, take done) else {
+                    fail("wanted_keys: started unrecovered call failed")
+                }
+            }
+            started_done += 1u64
+        }
+        if started_done < 2u64 {
+            let _ = result.unwrap(channel.receive_until(woken, At(clock, until)))
+        }
+    }
+    let seen = result.unwrap(client.fence(mut c, view_ok, 1u64, tasks, 2000u64))
+    want(
+        list.len(seen.rows) == 4u64,
+        "wanted_keys: query did not observe all four rows on the same connection",
+    )
+
+    let Ok(
+        client.Replied(answer: Refused(NoEntry), ..),
+    ) = client.call(mut c, omitted_tx, "skip", 2000u32) else {
+        fail("wanted_keys: omitted call was not Refused(NoEntry)")
+    }
+    result.unwrap(client.start(mut c, 0u64, omitted_tx, "skip", 2000u32, 12u64))
+    let Some(take omitted_done) = client.finished(mut c) else {
+        fail("wanted_keys: omitted started call did not resolve locally")
+    }
+    let Ok(
+        client.Replied(answer: Refused(NoEntry), ..),
+    ) = client.outcome_of(omitted_tx, take omitted_done) else {
+        fail("wanted_keys: omitted started call was not Refused(NoEntry)")
+    }
+    let Error(
+        Protocol("entry not in the place"),
+    ) = client.subscribe(mut c, view_omitted, 1u64, 2000u64) else {
+        fail("wanted_keys: omitted subscribe did not fail locally")
+    }
+    let Error(
+        Protocol("entry not in the place"),
+    ) = client.fence(mut c, view_omitted, 1u64, tasks, 2000u64) else {
+        fail("wanted_keys: omitted fence did not fail locally")
+    }
+
+    let Ok(
+        client.Replied(answer: Refused(NoEntry), ..),
+    ) = client.call(mut c, unreg_recovered, 5u64, 2000u32) else {
+        fail("wanted_keys: unregistered wanted recovered call was not Refused(NoEntry)")
+    }
+    let Ok(
+        client.Replied(answer: Refused(NoEntry), ..),
+    ) = client.call(mut c, unreg_local, 6u64, 2000u32) else {
+        fail("wanted_keys: unregistered wanted unrecovered call was not Refused(NoEntry)")
+    }
+    let Error(
+        SubscriptionEnded(Refused(NoEntry)),
+    ) = client.subscribe(mut c, unreg_view, 1u64, 2000u64) else {
+        fail(
+            "wanted_keys: unregistered wanted subscribe was not SubscriptionEnded(Refused(NoEntry))",
+        )
+    }
+
+    let Ok(
+        client.Replied(answer: Returned(Ok(_)), ..),
+    ) = client.call(mut c, put, 5u64, 2000u32) else {
+        fail("wanted_keys: connection did not stay usable after missing-key refusals")
+    }
+    want(
+        client.bound_caller(c) == initial_caller,
+        "wanted_keys: multi-key session reconnected instead of staying on one live connection",
+    )
+    client.close(take c)
+
+    let mut deferred: Option[client.Client] = None
+    let late_key = client.entry_key(omitted_tx)
+    let mut late = match take deferred {
+        Some(take existing) => take existing,
+        None => result
+            .unwrap(client.open(
+            tasks,
+            client.worker_cost(SocketWorkers),
+            wire_client.copy_route(route),
+            1u32,
+            clock,
+            random,
+            [take late_key],
+            clone(socket),
+            Anonymous,
+            None,
+            5000u64,
+        )),
+    }
+    let late_caller = client.bound_caller(late)
+    let Ok(
+        client.Replied(answer: Returned(Ok(5u64)), ..),
+    ) = client.call(mut late, omitted_tx, "hello", 2000u32) else {
+        fail("wanted_keys: deferred first-selection call failed")
+    }
+    want(
+        client.bound_caller(late) == late_caller,
+        "wanted_keys: deferred first-selection session reconnected",
+    )
+    client.close(take late)
+
+    let mut too_many: List[Bytes] = list.with_capacity(65u64)
+    for _ in 0u64 .. 65u64 {
+        list.push(mut too_many, client.entry_key(put))
+    }
+    let Error(
+        Unbound(Some(1008u16)),
+    ) = client.open(
+        tasks,
+        client.worker_cost(SocketWorkers),
+        take route,
+        1u32,
+        clock,
+        random,
+        too_many,
+        socket,
+        Anonymous,
+        None,
+        5000u64,
+    ) else {
+        fail("wanted_keys: >64 wants did not fail with Close 1008 before Welcome")
+    }
+
+    let _ = fixture.end(take f, 5000u64)
+    Ok(())
+}

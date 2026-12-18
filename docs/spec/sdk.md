@@ -1073,6 +1073,24 @@ under a bound Caller, or `LocallyUnknown` under an anonymous Caller. Unsent
 calls end `Closed`. `finished` never reconnects. `client.reopen` connects again.
 See RUNNER-SPEC §3 "Started calls".
 
+Each Wire session fixes its wanted entry list once in `Hello` (at most 64 keys),
+and neither generation renewal nor credential renewal adds keys to an open
+connection. Pass all known entry keys upfront in `keys` (`client.entry_keys`
+for Places with at most 64 entries, or an explicit list from `client.entry_key`,
+`client.view_entry_key`, `client.event_entry_key` and `client.remote_entry_key`)
+to share one live connection across entries and lanes. When the first key is not
+known at setup, hold the `wire_client.Route`, socket config and credential (or a
+shared `credential.source` handle) and defer `client.open` / `wire_client.connect`
+until the first key is selected instead of dialing with `[]` and redialing. Calling
+a key omitted from `Client`'s list returns `Refused(NoEntry)` locally (`subscribe`
+and `fence` return `Protocol("entry not in the place")`); an unregistered key
+included in `Hello` still opens (`Placed(Gone)`) and answers item-level
+`Refused(NoEntry)` (or `Failed(Gone)` if retired) without closing the session.
+Reaching a key omitted from `Hello` requires opening a new session with the
+expanded `keys` list (up to 64, optionally passing `Some(client.resume_at(c))`
+under a bound Caller) or a separate session sharing `credential.source`. See
+RUNNER-SPEC §3 "Wanted entry keys (`Hello` slot map)".
+
 A binding that cannot decide answers Close 1013 before Welcome or HTTP 503 at
 bind (RUNNER-SPEC §15.6, J2). It is not a credential failure (J5). The client
 reconnects with jittered backoff and asks the source for the next Hello. The
