@@ -22,6 +22,7 @@ FIXTURE_ASSET = 'hirsel-fixtures-{tag}-{target}.tar.gz'
 WORKER_ASSET = 'hirsel-install-{target}'
 LAUNCHER_ASSET = 'hirsel-launcher-{target}'
 HOST_INVENTORY = 'hirsel-host.json'
+DIRECT_HOST_PAYLOAD = ('libexec/hirsel/dev-control',)
 DOCS_PREFIX = 'share/hirsel/docs'
 DOCS_MANIFEST = f'{DOCS_PREFIX}/manifest.v1'
 DOCS_MAX_ENTRY_BYTES = 16 * 1024 * 1024
@@ -103,6 +104,11 @@ def host_inventory(product, target, files, registration, recipe):
     packages = set(product['certificate_packages'])
     if packages.intersection(files):
         roles['certificates'].update(packages)
+    for path in DIRECT_HOST_PAYLOAD:
+        if path in files:
+            if 'linux_floor' not in host:
+                raise ValueError(f'{target}: direct helper {path} is not supported on this host')
+            roles['assembly'].add(path)
     pack, = roles['serving-pack']
     rows = [row for row in registration['runtimes'] if row['target'] == target]
     runtimes = {row_flavour(row): row['path'] for row in rows}

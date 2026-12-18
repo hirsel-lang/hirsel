@@ -1,14 +1,24 @@
 """Pack toolchain packages and build the installed host helpers."""
 
+import argparse
 import fnmatch
+import hashlib
+import json
+import os
 from pathlib import Path
 import platform
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 
 import hcfg
+
+DIRECT_HELPER_MODE = 0o555
+_HEX64 = re.compile(r'^[0-9a-f]{64}$')
+_DARWIN_TARGET = 'aarch64-apple-darwin'
 
 
 def place(compiler, source, destination, libraries=None, closed_example=None, left_out=None):
@@ -252,6 +262,185 @@ def helper(product, root, source, work, name, output, target=None, *, install_el
             len(left) == 2 and all(fnmatch.fnmatchcase(*pair) for pair in zip(left, built(name, '[0-9a-f]' * 64)))):
         raise ValueError(f'toolchain_programs.built does not name what the {name} build left: {left}')
 
+def _check_hex64(label, value):
+    if not isinstance(value, str) or not _HEX64.fullmatch(value):
+        raise ValueError(f'{label} must be 64 lowercase hex digits')
+
+
+def _read_pinned_file(path, expected_sha256, label, *, executable=False):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f'{label} missing or symlinked: {path}')
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o222:
+        raise ValueError(f'refusing writable {label}: {path}')
+    if executable and not os.access(path, os.X_OK):
+        raise ValueError(f'{label} is not executable: {path}')
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ValueError(f'{label} digest mismatch at {path}, expected {expected_sha256}')
+    return data
+
+
+def _write_atomic(path, data, mode):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
+    tmp = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _record_inventory_member(inventory_path, member, generation_path=None):
+    inventory_path = Path(inventory_path)
+    if inventory_path.is_symlink():
+        raise ValueError(f'inventory path must not be a symlink: {inventory_path}')
+    rows = json.loads(inventory_path.read_bytes()) if inventory_path.exists() else []
+    if not isinstance(rows, list):
+        raise ValueError(f'inventory at {inventory_path} must be a JSON array')
+    updated = [row for row in rows if row.get('path') != member['path']]
+    updated.append(member)
+    updated.sort(key=lambda row: row['path'])
+    encoded = json.dumps(updated, separators=(',', ':')).encode('utf-8')
+    _write_atomic(inventory_path, encoded, 0o600)
+    if generation_path is not None:
+        generation_path = Path(generation_path)
+        if generation_path.is_symlink() or not generation_path.is_file():
+            raise ValueError(f'generation record missing or symlinked: {generation_path}')
+        record = json.loads(generation_path.read_bytes())
+        record['inventory'] = hashlib.sha256(encoded).hexdigest()
+        _write_atomic(generation_path, (json.dumps(record, separators=(',', ':')) + '\n').encode('utf-8'), 0o600)
+
+
+def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, shell, shell_sha256,
+                        descriptor, inventory=None, generation=None):
+    """Build and stage a Direct empty-shell helper directly from the release toolchain's
+    pinned Direct driver and empty shell.
+
+    Never reads dev NativeBuildCache or HIRSEL_CACHE_DIR, creates no second cache, and
+    requires no Buck rule. Refuses aarch64-apple-darwin until Compiler's 1e10e58a lands.
+    """
+    if name != 'dev-control':
+        raise ValueError(f'unknown direct helper: {name}')
+    if target == _DARWIN_TARGET:
+        raise ValueError(f'direct helper {name} refuses {target}: waiting on Compiler 1e10e58a')
+    repo = str(Path(root).resolve())
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
+    from tools.compiler_cycle import dev_control, session
+
+    if target not in dev_control.TARGETS:
+        raise ValueError(f'unsupported direct helper target for {name}: {target}')
+    _check_hex64('driver_sha256', driver_sha256)
+    _check_hex64('shell_sha256', shell_sha256)
+    _check_hex64('descriptor', descriptor)
+    output = Path(output)
+    if output.is_symlink() or output.is_dir():
+        raise ValueError(f'direct helper output must be a file path, not symlink or directory: {output}')
+    driver = Path(driver)
+    _read_pinned_file(driver, driver_sha256, 'Direct driver', executable=True)
+    shell_bytes = _read_pinned_file(shell, shell_sha256, 'empty shell')
+
+    root_path = Path(root)
+    resolved = []
+    unit_digests = []
+    for module, rel in dev_control.DEV_CONTROL_UNITS:
+        unit_path = root_path / rel
+        if unit_path.is_symlink() or not unit_path.is_file():
+            raise ValueError(f'direct helper source missing or symlinked: {unit_path}')
+        data = unit_path.read_bytes()
+        resolved.append((module, data))
+        unit_digests.append((unit_path, hashlib.sha256(data).hexdigest()))
+
+    flags = dev_control.grant_flags(target)
+    args = [
+        'standalone',
+        '--shell', str(len(shell_bytes)),
+        '--descriptor', descriptor,
+        *flags,
+        *(f'{module}:{len(data)}' for module, data in resolved),
+    ]
+    proc = subprocess.run(
+        [*session.isolated_command(driver), *args],
+        input=shell_bytes + b''.join(data for _, data in resolved),
+        capture_output=True,
+    )
+    _read_pinned_file(driver, driver_sha256, 'Direct driver (post-layout)', executable=True)
+    for unit_path, expected in unit_digests:
+        if unit_path.is_symlink() or not unit_path.is_file() or hashlib.sha256(unit_path.read_bytes()).hexdigest() != expected:
+            raise ValueError(f'direct helper source changed during layout: {unit_path}')
+    if proc.returncode != 0 or proc.stderr or not proc.stdout:
+        detail = proc.stderr.decode('utf-8', errors='replace').strip()
+        raise ValueError(f'direct helper {name} layout failed ({proc.returncode}): {detail}')
+    image = proc.stdout
+    dev_control.verify_elf(image, target)
+    digest = hashlib.sha256(image).hexdigest()
+    _write_atomic(output, image, DIRECT_HELPER_MODE)
+    member = {
+        'path': f'libexec/hirsel/{name}',
+        'kind': 'file',
+        'executable': DIRECT_HELPER_MODE & 0o111,
+        'sha256': digest,
+    }
+    if inventory is not None:
+        _record_inventory_member(inventory, member, generation)
+    return {
+        'name': name,
+        'target': target,
+        'path': member['path'],
+        'output': str(output),
+        'sha256': digest,
+        'bytes': len(image),
+        'driver_sha256': driver_sha256,
+        'shell_sha256': shell_sha256,
+        'descriptor': descriptor,
+        'grants': list(flags),
+        'member': member,
+    }
+
+
+def _direct_helper_cli(args):
+    parser = argparse.ArgumentParser(prog='toolchain_programs.py direct-helper')
+    parser.add_argument('name')
+    parser.add_argument('target')
+    parser.add_argument('root', type=Path)
+    dest = parser.add_mutually_exclusive_group(required=True)
+    dest.add_argument('--output', type=Path)
+    dest.add_argument('--prefix', type=Path)
+    parser.add_argument('--driver', type=Path, required=True)
+    parser.add_argument('--driver-sha256', required=True)
+    parser.add_argument('--shell', type=Path, required=True)
+    parser.add_argument('--shell-sha256', required=True)
+    parser.add_argument('--descriptor', required=True)
+    parser.add_argument('--inventory', type=Path)
+    parser.add_argument('--generation', type=Path)
+    parser.add_argument('--json', action='store_true')
+    parsed = parser.parse_args(args)
+    if parsed.generation is not None and parsed.inventory is None:
+        parser.error('--generation requires --inventory')
+    output = parsed.output if parsed.output is not None else parsed.prefix / 'libexec/hirsel' / parsed.name
+    try:
+        record = stage_direct_helper(
+            parsed.name, parsed.target, parsed.root, output,
+            driver=parsed.driver, driver_sha256=parsed.driver_sha256,
+            shell=parsed.shell, shell_sha256=parsed.shell_sha256,
+            descriptor=parsed.descriptor,
+            inventory=parsed.inventory, generation=parsed.generation,
+        )
+    except (OSError, ValueError) as exc:
+        sys.exit(f'toolchain_programs.py: {exc}')
+    if parsed.json:
+        print(json.dumps(record, sort_keys=True))
+
+
 if __name__ == '__main__':
     command, *args = sys.argv[1:]
     if command == 'pack':
@@ -272,5 +461,7 @@ if __name__ == '__main__':
     elif command == 'helper':
         install_elf = args[6:7] == ['--install-elf']
         helper(*map(Path, args[:4]), args[4], Path(args[5]), *args[7 if install_elf else 6:], install_elf=install_elf)
+    elif command == 'direct-helper':
+        _direct_helper_cli(args)
     else:
         sys.exit(f'toolchain_programs.py: unknown command {command}')
