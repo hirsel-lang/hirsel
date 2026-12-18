@@ -309,15 +309,16 @@ def distribution_gates(out, call, Raw, reads, slots):
                             script="tools/self-hosting/source-shell.py", needs_llvm=False, files_env=shell_files,
                             # The cli_args step sandboxes in bwrap: the pool image has none, and bwrap cannot nest
                             # in the launcher's loopback namespace. CI runners install bubblewrap.
-                            host=True, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1"},
+                            host=True, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1", "HIRSEL_TEST_DEV_CACHE": "1"},
                             data=Raw('glob(["compiler/hirsel*.hcfg", "compiler/*.lock", "compiler/*/hirsel.hcfg", '
                                      '"compiler/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg", "core/core/**/*.hirsel", '
-                                     '"core/front/cases/**", "docs/*.md", "docs/spec/**"]) + '
-                                     '["//tools/target-shell:identifiers.hirsel", '
+                                     '"core/front/cases/**", "docs/*.md", "docs/spec/**", '
+                                     '"tools/compiler_cycle/*.py", "tools/compiler_cycle/hirsel-build-cache/*.hirsel"]) + '
+                                     '["//tools/target-shell:identifiers.hirsel", "//tools/lib:deb_unpack.py", '
                                      '"crates/hirsel-rt-kernel/src/size_class/small_classes.bin", '
                                      '"tools/self-hosting/format_laws.hirsel", '
                                      '"tools/self-hosting/worker-shell/package.hcfg", "tools/self-hosting/worker-shell/main.hirsel", '
-                                     '"tools/self-hosting/bootstrap.py", "tools/self-hosting/registered_shell.py", '
+                                     '"tools/self-hosting/bootstrap.py", "tools/self-hosting/bootstrap_kit.py", "tools/self-hosting/source_shell_producer.py", "tools/self-hosting/registered_shell.py", '
                                      '"tools/self-hosting/discovery_frames.py", "tools/self-hosting/cli_args_differential.py", "tools/self-hosting/diag_catalogue.py", "tools/self-hosting/codec_derivation.py", "//tools/target-shell:child.hirsel", '
                                      '"//tools/target-shell:process.hirsel", "//tools/target-shell:capabilities.hirsel"]')))
     out.append("\n" + call("hirsel_core_driver_native_test", name="installed-native-kits",

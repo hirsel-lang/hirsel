@@ -966,14 +966,13 @@ def check_reader_protocol(reader):
 
 
 def run():
+    from source_shell_producer import build_compiler
+
     cli_args_differential.require_bwrap()
     with tempfile.TemporaryDirectory() as work:
         work = Path(work).resolve()
-        compiler = work / "compiler"
+        compiler = build_compiler(work)
         driver = Path(os.environ["HIRSEL_PREPARED_INSTALL"]).resolve() / "hirsel"
-        subprocess.run([driver, "build", "compiler/hirsel-compiler",
-                        "--set", "build.root_limit=268435456", "-o", compiler],
-                       env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
         worker_reference(driver, work)
         workers = worker_units(work, Path.cwd())
         kit = registered_shell(work)
