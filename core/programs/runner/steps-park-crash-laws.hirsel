@@ -19,3 +19,386 @@ fn journal_test_steps_park(r: Random, tasks: Tasks) -> Result[(), ()] waits {
     assert(result.unwrap(task.join(take receipts)) == b"DONE")
     Ok(())
 }
+
+const STEPS_MARKER_PREFIX: String = "steps-law-marker-"
+
+type StepsProxyFile {
+    file: HostFile,
+    name: String,
+    durable: bool
+}
+
+type StepsPoisonJob: send {
+    base: Dir,
+    port: core.Served[DirOp]
+}
+
+fn steps_is_segment(name: String) -> bool {
+    string.starts_with(name, "j-") && !string.ends_with(name, ".end")
+}
+
+fn steps_is_durable(mode: OpenMode) -> bool {
+    match mode {
+        Durable | Direct => true,
+        _ => false,
+    }
+}
+
+fn steps_markers(take job: (Dir, core.Served[StreamOp])) waits {
+    let (d, take port) = take job
+    let mut stream = take port
+    while let Some(take call) = provide.next(mut stream) forever {
+        let Write(len: n) = provide.stream_op(call)
+        let mut raw: Bytes = list.with_capacity(n)
+        provide.payload(call, 0, mut raw)
+        let message = result.unwrap(string.from_utf8(take raw))
+        let Error(NotFound) = host.open(d, "\(STEPS_MARKER_PREFIX)\(message)", Read) else {
+            fail("steps marker lost")
+        }
+        result.unwrap(provide.reply(mut stream, take call, provide.stream_reply(Done)))
+    }
+}
+
+fn steps_poison_serve(take job: StepsPoisonJob) -> (u64, bool) waits {
+    let StepsPoisonJob(base, port: take port) = take job
+    let mut server = take port
+    let mut armed = false
+    let mut done = false
+    let mut failed_syncs = 0u64
+    let mut files: Map[u64, StepsProxyFile] = map.new()
+    let mut listings: Map[u64, HostEntries] = map.new()
+    let mut next_id = 1u64
+    while let Some(take submitted) = provide.next(mut server) forever {
+        let mut req = take submitted
+        let reply: DirReply = match provide.dir_op(req) {
+            Open(path: width, mode: mode, ..) => {
+                let mut raw: Bytes = list.with_capacity(width)
+                provide.payload(req, 1, mut raw)
+                let name = result.unwrap(string.from_utf8(take raw))
+                if let Some(msg) = string.strip_prefix(name, STEPS_MARKER_PREFIX) {
+                    if msg == "ARM" {
+                        armed = true
+                    } else if msg == "DONE" {
+                        done = true
+                    }
+                    Failed(NotFound)
+                } else {
+                    let durable = steps_is_durable(mode)
+                    match host.open(base, name, mode) {
+                        Ok(take opened) => {
+                            let id = next_id
+                            next_id += 1u64
+                            map.insert(
+                                mut files,
+                                id,
+                                StepsProxyFile(file: take opened, name: take name, durable),
+                            )
+                            File(id)
+                        },
+                        Error(e) => Failed(e),
+                    }
+                }
+            },
+            Stat(path: width, ..) => {
+                let mut raw: Bytes = list.with_capacity(width)
+                provide.payload(req, 1, mut raw)
+                let name = result.unwrap(string.from_utf8(take raw))
+                match host.stat(base, name) {
+                    Ok(take s) => Stat(take s),
+                    Error(e) => Failed(e),
+                }
+            },
+            Remove(path: width, ..) => {
+                let mut raw: Bytes = list.with_capacity(width)
+                provide.payload(req, 1, mut raw)
+                let name = result.unwrap(string.from_utf8(take raw))
+                match host.remove(base, name) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+            },
+            Rename(from: from_w, to: to_w, ..) => {
+                let mut from_b: Bytes = list.with_capacity(from_w)
+                provide.payload(req, 1, mut from_b)
+                let mut to_b: Bytes = list.with_capacity(to_w)
+                provide.payload(req, 2, mut to_b)
+                let from_name = result.unwrap(string.from_utf8(take from_b))
+                let to_name = result.unwrap(string.from_utf8(take to_b))
+                match host.rename(base, from_name, to_name) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+            },
+            SyncDir(..) => match host.sync_dir(base) {
+                Ok(()) => Done,
+                Error(e) => Failed(e),
+            },
+            Entries(path: width, ..) => {
+                let target: Option[String] = if width == 0 {
+                    None
+                } else {
+                    let mut raw: Bytes = list.with_capacity(width)
+                    provide.payload(req, 1, mut raw)
+                    Some(result.unwrap(string.from_utf8(take raw)))
+                }
+                match host.entries(base, target) {
+                    Ok(take found) => {
+                        let id = next_id
+                        next_id += 1u64
+                        map.insert(mut listings, id, take found)
+                        Entries(id)
+                    },
+                    Error(e) => Failed(e),
+                }
+            },
+            NextEntries(entries: id, room: limit) => {
+                let mut listing = option.unwrap(map.remove(mut listings, id))
+                let mut buf: Bytes = list.with_capacity(order.min(limit, 65536u64))
+                let out: DirReply = match host.next_entries(mut listing, mut buf) {
+                    Ok(n) => {
+                        let _ = provide.fill(mut server, mut req, buf)
+                        Count(n)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut listings, id, take listing)
+                out
+            },
+            Read(file: id, room: limit) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let mut buf: Bytes = list.with_capacity(order.min(limit, 1048576u64))
+                let out: DirReply = match host.read(mut entry.file, mut buf) {
+                    Ok(n) => Count(
+                        if n == 0 {
+                            0u64
+                        } else {
+                            provide.fill(mut server, mut req, list.slice(buf, 0u64, n))
+                        },
+                    ),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            ReadAt(file: id, at: at, room: limit) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let mut buf: Bytes = list.with_capacity(order.min(limit, 1048576u64))
+                let out: DirReply = match host.read_at(mut entry.file, at, mut buf) {
+                    Ok(n) => Count(
+                        if n == 0 {
+                            0u64
+                        } else {
+                            provide.fill(mut server, mut req, list.slice(buf, 0u64, n))
+                        },
+                    ),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            Write(file: id, len: len) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let mut data: Bytes = list.with_capacity_aligned(order.max(len, 1u64), 4096u64)
+                provide.payload(req, 1, mut data)
+                let out: DirReply = if armed && entry.durable && steps_is_segment(entry.name) {
+                    failed_syncs += 1u64
+                    assert(failed_syncs == 1u64)
+                    WriteFailed(WriteError(written: 0u64, error: Other(125)))
+                } else {
+                    match host.write(mut entry.file, data) {
+                        Ok(()) => Done,
+                        Error(e) => WriteFailed(e),
+                    }
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            WriteAt(file: id, at: at, len: len) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let mut data: Bytes = list.with_capacity_aligned(order.max(len, 1u64), 4096u64)
+                provide.payload(req, 2, mut data)
+                let out: DirReply = if armed && entry.durable && steps_is_segment(entry.name) {
+                    failed_syncs += 1u64
+                    assert(failed_syncs == 1u64)
+                    WriteFailed(WriteError(written: 0u64, error: Other(125)))
+                } else {
+                    match host.write_at(mut entry.file, at, data) {
+                        Ok(()) => Done,
+                        Error(e) => WriteFailed(e),
+                    }
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            StatFile(file: id) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let out: DirReply = match host.stat_file(mut entry.file) {
+                    Ok(take s) => Stat(take s),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            Sync(file: id) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let out: DirReply = if armed && steps_is_segment(entry.name) {
+                    failed_syncs += 1u64
+                    assert(failed_syncs == 1u64)
+                    Failed(Other(125))
+                } else {
+                    match host.sync(mut entry.file) {
+                        Ok(()) => Done,
+                        Error(e) => Failed(e),
+                    }
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            TryLock(file: id) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let out: DirReply = match host.try_lock(mut entry.file) {
+                    Ok(held) => Locked(held),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            TryLockShared(file: id) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let out: DirReply = match host.try_lock_shared(mut entry.file) {
+                    Ok(held) => Locked(held),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            Unlock(file: id) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let out: DirReply = match host.unlock(mut entry.file) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            Close(file: id) => {
+                let StepsProxyFile(file: take opened, ..) = option.unwrap(map.remove(mut files, id))
+                match host.close(take opened) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+            },
+            DirWindowsBacked(..) => match host.dir_windows_backed(base) {
+                Ok(yes) => WindowsBacked(yes),
+                Error(e) => Failed(e),
+            },
+            ZeroExtension(..) => match host.zero_extension(base) {
+                Ok(yes) => ZeroExtensionSupported(yes),
+                Error(e) => Failed(e),
+            },
+            ZeroAt(file: id, at: at, len: len) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let out: DirReply = match host.zero_at(mut entry.file, at, len) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            Released(id: id) => {
+                let _ = map.remove(mut files, id)
+                let _ = map.remove(mut listings, id)
+                continue
+            },
+            _ => fail("steps poison proxy: unexpected filesystem operation"),
+        }
+        let _ = provide.reply(mut server, take req, provide.dir_reply(reply))
+    }
+    (failed_syncs, done)
+}
+
+fn steps_power_cut_plan() -> std.sim.world.Plan {
+    std.sim.world.plan_from(std.sim.world.Script(tail: None, streams: [[0u64]]), 0)
+}
+
+type StepsWriteJob: send {
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+    trace_sink: Telemetry
+}
+
+fn steps_run_write(take job: StepsWriteJob) -> bool waits {
+    let StepsWriteJob(d, c, r, tasks, out, trace_sink) = take job
+    law_barrier_cut(d, c, r, tasks, "write", out, trace_sink)
+}
+
+@test
+fn journal_test_steps_poison_segment(
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let (c, take hand) = provide.clock(0, 1000)
+    let _hand = take hand
+    let (init_d, init_disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 65536, bytes 8388608)
+    let (init_out, init_rx) = std.sim.io.start_capture(tasks, bytes 4096, 64, None)
+    if !law_barrier_cut(init_d, c, r, tasks, "init", init_out, trace_sink) {
+        return Error("steps poison-segment: init phase failed")
+    }
+    drop(take init_d)
+    drop(take init_out)
+    let _ = result.unwrap(task.join(take init_rx))
+    let initial = result.unwrap(std.sim.fs.power_cut(take init_disk, steps_power_cut_plan()))
+    let (backing, disk) = std.sim.fs.mount(tasks, c, take initial, 65536, bytes 8388608)
+    let (proxy_d, port) = provide.dir(bytes 262144u64)
+    let proxy = task.spawn(
+        tasks,
+        bytes 8388608u64,
+        StepsPoisonJob(base: backing, port: take port),
+        steps_poison_serve,
+    )
+    let (out, sport) = provide.stdout(bytes 256, None)
+    let markers = task.spawn(tasks, bytes 16384, (proxy_d, take sport), steps_markers)
+    let writer = task.spawn(
+        tasks,
+        bytes 25165824u64,
+        StepsWriteJob(d: proxy_d, c, r, tasks, out, trace_sink),
+        steps_run_write,
+    )
+    let write_ok = match task.join(take writer) {
+        Ok(ok) => ok,
+        Error(
+            Failed(causes),
+        ) => return Error("steps poison-segment: writer failed: \(std.task.causes_text(causes))"),
+        Error(Cancelled(_)) => return Error("steps poison-segment: writer cancelled"),
+    }
+    drop(take out)
+    let _ = task.join(take markers)
+    drop(take proxy_d)
+    let (failed_syncs, done) = result.unwrap(task.join(take proxy))
+    drop(take backing)
+    let after_img = result.unwrap(std.sim.fs.power_cut(take disk, steps_power_cut_plan()))
+    if !write_ok {
+        return Error("steps poison-segment: write phase did not observe Poisoned(Other(125))")
+    }
+    if failed_syncs != 1u64 {
+        return Error("steps poison-segment: expected 1 failed segment sync, got \(failed_syncs)")
+    }
+    if !done {
+        return Error("steps poison-segment: write phase did not emit DONE")
+    }
+    let (read_d, read_disk) = std.sim.fs.mount(tasks, c, take after_img, 65536, bytes 16777216)
+    let (read_out, read_rx) = std.sim.io.start_capture(tasks, bytes 4096, 64, None)
+    let read_ok = law_barrier_cut(read_d, c, r, tasks, "read", read_out, trace_sink)
+    drop(take read_d)
+    drop(take read_out)
+    let _ = result.unwrap(task.join(take read_rx))
+    let _ = result.unwrap(task.join(take read_disk))
+    if !read_ok {
+        return Error("steps poison-segment: read/replay phase failed after poison")
+    }
+    Ok(())
+}

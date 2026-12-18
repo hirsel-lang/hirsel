@@ -1,0 +1,560 @@
+// Platform turn crash-cut and poison-segment laws over std.sim.fs.
+
+const PLAT_MARKER_PREFIX: String = "plat-law-marker-"
+
+type PlatProxyMode: key = PlatPoisonSegment | PlatCut(Option[u64])
+
+type PlatProxyFile {
+    file: HostFile,
+    name: String,
+    durable: bool
+}
+
+type PlatProxyJob: send {
+    base: Dir,
+    port: core.Served[DirOp],
+    mode: PlatProxyMode
+}
+
+type PlatProxyResult: send {
+    events: u64,
+    failed_syncs: u64,
+    done: bool,
+    crashed: bool
+}
+
+fn plat_is_segment(name: String) -> bool {
+    string.starts_with(name, "j-") && !string.ends_with(name, ".end")
+}
+
+fn plat_is_durable(mode: OpenMode) -> bool {
+    match mode {
+        Durable | Direct => true,
+        _ => false,
+    }
+}
+
+fn plat_is_mutating(op: DirOp) -> bool {
+    match op {
+        Write(..)
+            | WriteAt(..)
+            | ZeroAt(..)
+            | Sync(..)
+            | SyncDir(..)
+            | Rename(..)
+            | RenameDir(..)
+            | Remove(..)
+            | RemoveTree(..) => true,
+        Open(mode: CreateNew, ..) | Mkstemp(..) | Mkdir(..) => true,
+        _ => false,
+    }
+}
+
+fn plat_markers(take job: (Dir, core.Served[StreamOp])) waits {
+    let (d, take port) = take job
+    let mut stream = take port
+    while let Some(take call) = provide.next(mut stream) forever {
+        let Write(len: n) = provide.stream_op(call)
+        let mut raw: Bytes = list.with_capacity(n)
+        provide.payload(call, 0, mut raw)
+        let message = result.unwrap(string.from_utf8(take raw))
+        let Error(NotFound) = host.open(d, "\(PLAT_MARKER_PREFIX)\(message)", Read) else {
+            fail("platform marker lost")
+        }
+        result.unwrap(provide.reply(mut stream, take call, provide.stream_reply(Done)))
+    }
+}
+
+fn plat_closed_reply(op: DirOp) -> DirReply {
+    match op {
+        Write(..) | WriteAt(..) => WriteFailed(WriteError(written: 0u64, error: Closed)),
+        _ => Failed(Closed),
+    }
+}
+
+fn plat_proxy_serve(take job: PlatProxyJob) -> PlatProxyResult waits {
+    let PlatProxyJob(base, port: take port, mode) = take job
+    let mut server = take port
+    let mut armed = false
+    let mut done = false
+    let mut crashed = false
+    let mut events = 0u64
+    let mut failed_syncs = 0u64
+    let mut files: Map[u64, PlatProxyFile] = map.new()
+    let mut listings: Map[u64, HostEntries] = map.new()
+    let mut next_id = 1u64
+    while let Some(take submitted) = provide.next(mut server) forever {
+        let mut req = take submitted
+        let op = provide.dir_op(req)
+        if let Released(id: id) = op {
+            let _ = map.remove(mut files, id)
+            let _ = map.remove(mut listings, id)
+            continue
+        }
+        if let Open(dir: 0u64, path: width, ..) = op {
+            let mut raw: Bytes = list.with_capacity(width)
+            provide.payload(req, 1, mut raw)
+            let name = result.unwrap(string.from_utf8(take raw))
+            if let Some(msg) = string.strip_prefix(name, PLAT_MARKER_PREFIX) {
+                if msg == "ARM" && !crashed {
+                    armed = true
+                } else if msg == "DONE" {
+                    done = true
+                }
+                let _ = provide.reply(mut server, take req, provide.dir_reply(Failed(NotFound)))
+                continue
+            }
+        }
+        if crashed {
+            let _ = provide.reply(mut server, take req, provide.dir_reply(plat_closed_reply(op)))
+            continue
+        }
+        if let PlatCut(target) = mode {
+            if plat_is_mutating(op) {
+                let n = events
+                events += 1u64
+                if target == Some(n) {
+                    crashed = true
+                    let _ = provide.reply(
+                        mut server,
+                        take req,
+                        provide.dir_reply(plat_closed_reply(op)),
+                    )
+                    continue
+                }
+            }
+        }
+        let reply: DirReply = match op {
+            Open(path: width, mode: open_mode, ..) => {
+                let mut raw: Bytes = list.with_capacity(width)
+                provide.payload(req, 1, mut raw)
+                let name = result.unwrap(string.from_utf8(take raw))
+                let durable = plat_is_durable(open_mode)
+                match host.open(base, name, open_mode) {
+                    Ok(take opened) => {
+                        let id = next_id
+                        next_id += 1u64
+                        map.insert(
+                            mut files,
+                            id,
+                            PlatProxyFile(file: take opened, name: take name, durable),
+                        )
+                        File(id)
+                    },
+                    Error(e) => Failed(e),
+                }
+            },
+            Stat(path: width, ..) => {
+                let mut raw: Bytes = list.with_capacity(width)
+                provide.payload(req, 1, mut raw)
+                let name = result.unwrap(string.from_utf8(take raw))
+                match host.stat(base, name) {
+                    Ok(take s) => Stat(take s),
+                    Error(e) => Failed(e),
+                }
+            },
+            Remove(path: width, ..) => {
+                let mut raw: Bytes = list.with_capacity(width)
+                provide.payload(req, 1, mut raw)
+                let name = result.unwrap(string.from_utf8(take raw))
+                match host.remove(base, name) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+            },
+            Rename(from: from_w, to: to_w, ..) => {
+                let mut from_b: Bytes = list.with_capacity(from_w)
+                provide.payload(req, 1, mut from_b)
+                let mut to_b: Bytes = list.with_capacity(to_w)
+                provide.payload(req, 2, mut to_b)
+                let from_name = result.unwrap(string.from_utf8(take from_b))
+                let to_name = result.unwrap(string.from_utf8(take to_b))
+                match host.rename(base, from_name, to_name) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+            },
+            SyncDir(..) => match host.sync_dir(base) {
+                Ok(()) => Done,
+                Error(e) => Failed(e),
+            },
+            Entries(path: width, ..) => {
+                let target: Option[String] = if width == 0 {
+                    None
+                } else {
+                    let mut raw: Bytes = list.with_capacity(width)
+                    provide.payload(req, 1, mut raw)
+                    Some(result.unwrap(string.from_utf8(take raw)))
+                }
+                match host.entries(base, target) {
+                    Ok(take found) => {
+                        let id = next_id
+                        next_id += 1u64
+                        map.insert(mut listings, id, take found)
+                        Entries(id)
+                    },
+                    Error(e) => Failed(e),
+                }
+            },
+            NextEntries(entries: id, room: limit) => {
+                let mut listing = option.unwrap(map.remove(mut listings, id))
+                let mut buf: Bytes = list.with_capacity(order.min(limit, 65536u64))
+                let out: DirReply = match host.next_entries(mut listing, mut buf) {
+                    Ok(n) => {
+                        let _ = provide.fill(mut server, mut req, buf)
+                        Count(n)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut listings, id, take listing)
+                out
+            },
+            Read(file: id, room: limit) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let mut buf: Bytes = list.with_capacity(order.min(limit, 1048576u64))
+                let out: DirReply = match host.read(mut entry.file, mut buf) {
+                    Ok(n) => Count(
+                        if n == 0 {
+                            0u64
+                        } else {
+                            provide.fill(mut server, mut req, list.slice(buf, 0u64, n))
+                        },
+                    ),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            ReadAt(file: id, at: at, room: limit) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let mut buf: Bytes = list.with_capacity(order.min(limit, 1048576u64))
+                let out: DirReply = match host.read_at(mut entry.file, at, mut buf) {
+                    Ok(n) => Count(
+                        if n == 0 {
+                            0u64
+                        } else {
+                            provide.fill(mut server, mut req, list.slice(buf, 0u64, n))
+                        },
+                    ),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            Write(file: id, len: len) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let mut data: Bytes = list.with_capacity_aligned(order.max(len, 1u64), 4096u64)
+                provide.payload(req, 1, mut data)
+                let out: DirReply = if mode == PlatPoisonSegment
+                    && armed
+                    && entry.durable
+                    && plat_is_segment(entry.name) {
+                    failed_syncs += 1u64
+                    assert(failed_syncs == 1u64)
+                    WriteFailed(WriteError(written: 0u64, error: Other(125)))
+                } else {
+                    match host.write(mut entry.file, data) {
+                        Ok(()) => Done,
+                        Error(e) => WriteFailed(e),
+                    }
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            WriteAt(file: id, at: at, len: len) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let mut data: Bytes = list.with_capacity_aligned(order.max(len, 1u64), 4096u64)
+                provide.payload(req, 2, mut data)
+                let out: DirReply = if mode == PlatPoisonSegment
+                    && armed
+                    && entry.durable
+                    && plat_is_segment(entry.name) {
+                    failed_syncs += 1u64
+                    assert(failed_syncs == 1u64)
+                    WriteFailed(WriteError(written: 0u64, error: Other(125)))
+                } else {
+                    match host.write_at(mut entry.file, at, data) {
+                        Ok(()) => Done,
+                        Error(e) => WriteFailed(e),
+                    }
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            StatFile(file: id) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let out: DirReply = match host.stat_file(mut entry.file) {
+                    Ok(take s) => Stat(take s),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            Sync(file: id) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let out: DirReply = if mode == PlatPoisonSegment
+                    && armed
+                    && plat_is_segment(entry.name) {
+                    failed_syncs += 1u64
+                    assert(failed_syncs == 1u64)
+                    Failed(Other(125))
+                } else {
+                    match host.sync(mut entry.file) {
+                        Ok(()) => Done,
+                        Error(e) => Failed(e),
+                    }
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            TryLock(file: id) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let out: DirReply = match host.try_lock(mut entry.file) {
+                    Ok(held) => Locked(held),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            TryLockShared(file: id) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let out: DirReply = match host.try_lock_shared(mut entry.file) {
+                    Ok(held) => Locked(held),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            Unlock(file: id) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let out: DirReply = match host.unlock(mut entry.file) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            Close(file: id) => {
+                let PlatProxyFile(file: take opened, ..) = option.unwrap(map.remove(mut files, id))
+                match host.close(take opened) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+            },
+            DirWindowsBacked(..) => match host.dir_windows_backed(base) {
+                Ok(yes) => WindowsBacked(yes),
+                Error(e) => Failed(e),
+            },
+            ZeroExtension(..) => match host.zero_extension(base) {
+                Ok(yes) => ZeroExtensionSupported(yes),
+                Error(e) => Failed(e),
+            },
+            ZeroAt(file: id, at: at, len: len) => {
+                let mut entry = option.unwrap(map.remove(mut files, id))
+                let out: DirReply = match host.zero_at(mut entry.file, at, len) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, id, take entry)
+                out
+            },
+            _ => fail("platform crash proxy: unexpected filesystem operation"),
+        }
+        let _ = provide.reply(mut server, take req, provide.dir_reply(reply))
+    }
+    PlatProxyResult(events, failed_syncs, done, crashed)
+}
+
+fn plat_power_cut_plan() -> std.sim.world.Plan {
+    std.sim.world.plan_from(std.sim.world.Script(tail: None, streams: [[0u64]]), 0)
+}
+
+fn plat_init(tasks: Tasks) -> std.sim.fs.Fs waits {
+    let (c, hand) = provide.clock(0, 1000)
+    let r = provide.random(1u64)
+    let (d, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 65536, bytes 16777216)
+    let db = result.unwrap(store.open(tasks, d, c, r, crash_options()))
+    let (take opened, _) = must(platform.open(take db, r, config()), "init open")
+    let mut h = take opened
+    let _ = must(platform.add_group(mut h, group("a")), "init group")
+    result.unwrap(store.close(platform.close(take h)))
+    drop(take d)
+    drop(take hand)
+    result.unwrap(std.sim.fs.power_cut(take disk, plat_power_cut_plan()))
+}
+
+type PlatWriteJob: send {
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+    poisoned: bool,
+    cut_run: bool
+}
+
+fn plat_run_write(take job: PlatWriteJob) waits {
+    let PlatWriteJob(d, c, r, tasks, out, poisoned, cut_run) = take job
+    crash_write_mode(d, c, r, tasks, out, poisoned, cut_run)
+}
+
+type PlatOneJob: send {
+    tasks: Tasks,
+    initial: std.sim.fs.Fs,
+    mode: PlatProxyMode
+}
+
+fn plat_run_one(take job: PlatOneJob) -> Result[u64, String] waits {
+    let PlatOneJob(tasks, initial: take initial, mode) = take job
+    let poisoned = mode == PlatPoisonSegment
+    let (c, hand) = provide.clock(0, 1000)
+    let r = provide.random(2u64)
+    let (backing, disk) = std.sim.fs.mount(tasks, c, take initial, 65536, bytes 16777216)
+    let (proxy_d, port) = provide.dir(bytes 1048576u64)
+    let proxy = task.spawn(
+        tasks,
+        bytes 16777216u64,
+        PlatProxyJob(base: backing, port: take port, mode),
+        plat_proxy_serve,
+    )
+    let (out, sport) = provide.stdout(bytes 256, None)
+    let markers = task.spawn(tasks, bytes 16384, (proxy_d, take sport), plat_markers)
+    let cut_run = match mode {
+        PlatCut(Some(_)) => true,
+        _ => false,
+    }
+    let writer = task.spawn(
+        tasks,
+        bytes 33554432u64,
+        PlatWriteJob(d: proxy_d, c, r, tasks, out, poisoned, cut_run),
+        plat_run_write,
+    )
+    let writer_outcome = task.join(take writer)
+    drop(take out)
+    let _ = task.join(take markers)
+    drop(take proxy_d)
+    let res = match task.join(take proxy) {
+        Ok(take r) => take r,
+        Error(Failed(causes)) => {
+            drop(take hand)
+            return Error("platform proxy failed: \(std.task.causes_text(causes))")
+        },
+        Error(Cancelled(_)) => {
+            drop(take hand)
+            return Error("platform proxy cancelled")
+        },
+    }
+    match take writer_outcome {
+        Ok(()) => (),
+        Error(Failed(causes)) => {
+            let text = std.task.causes_text(causes)
+            drop(take hand)
+            return Error(
+                "platform writer failed (crashed=\(res.crashed), events=\(res.events), done=\(res.done)): \(text)",
+            )
+        },
+        Error(Cancelled(_)) => if !res.crashed {
+            drop(take hand)
+            return Error("platform writer cancelled without cut")
+        },
+    }
+    drop(take backing)
+    let after_img = result.unwrap(std.sim.fs.power_cut(take disk, plat_power_cut_plan()))
+    match mode {
+        PlatPoisonSegment => {
+            if res.failed_syncs != 1u64 {
+                drop(take hand)
+                return Error(
+                    "platform poison-segment: expected 1 failed sync, got \(res.failed_syncs)",
+                )
+            }
+            if !res.done {
+                drop(take hand)
+                return Error("platform poison-segment: write did not emit DONE")
+            }
+        },
+        PlatCut(Some(k)) => if !res.crashed {
+            drop(take hand)
+            return Error("platform-turn: cut \(k) did not trigger (events=\(res.events))")
+        },
+        PlatCut(None) => if res.crashed || !res.done || res.events == 0u64 {
+            drop(take hand)
+            return Error(
+                "platform-turn: uncut run invalid (crashed=\(res.crashed), done=\(res.done), events=\(res.events))",
+            )
+        },
+    }
+    let (read_d, read_disk) = std.sim.fs.mount(tasks, c, take after_img, 65536, bytes 16777216)
+    let mut options = crash_options()
+    options.settings.create = Some(false)
+    let db = result.unwrap(store.open(tasks, read_d, c, r, options))
+    let (take h, _) = must(platform.open(take db, r, config()), "restart open")
+    let has_a = has(h, "a")
+    let has_b = has(h, "b")
+    result.unwrap(store.close(platform.close(take h)))
+    drop(take read_d)
+    let _ = result.unwrap(task.join(take read_disk))
+    drop(take hand)
+    if !has_a {
+        return Error("platform crash: init turn group a was lost")
+    }
+    if poisoned && has_b {
+        return Error("platform poison-segment: failed turn left group b")
+    }
+    if !poisoned && res.done && !has_b {
+        return Error("platform-turn: answered turn lost group b after power cut")
+    }
+    Ok(res.events)
+}
+
+@test
+fn platform_test_turn_cuts(tasks: Tasks) -> Result[(), String] waits {
+    let initial = plat_init(tasks)
+    let uncut = task.spawn(
+        tasks,
+        bytes 134217728u64,
+        PlatOneJob(tasks, initial: clone(initial), mode: PlatCut(None)),
+        plat_run_one,
+    )
+    let total = result.unwrap(task.join(take uncut))?
+    for k in 0u64 .. total {
+        let step = task.spawn(
+            tasks,
+            bytes 134217728u64,
+            PlatOneJob(tasks, initial: clone(initial), mode: PlatCut(Some(k))),
+            plat_run_one,
+        )
+        match task.join(take step) {
+            Ok(Ok(_)) => (),
+            Ok(Error(e)) => return Error("platform-turn cut \(k)/\(total): \(e)"),
+            Error(
+                Failed(causes),
+            ) => return Error(
+                "platform-turn cut \(k)/\(total) panicked: \(std.task.causes_text(causes))",
+            ),
+            Error(Cancelled(_)) => return Error("platform-turn cut \(k)/\(total) cancelled"),
+        }
+    }
+    Ok(())
+}
+
+@test
+fn platform_test_poison_segment(tasks: Tasks) -> Result[(), String] waits {
+    let initial = plat_init(tasks)
+    let step = task.spawn(
+        tasks,
+        bytes 134217728u64,
+        PlatOneJob(tasks, initial: take initial, mode: PlatPoisonSegment),
+        plat_run_one,
+    )
+    match task.join(take step) {
+        Ok(take r) => {
+            let _ = (take r)?
+            Ok(())
+        },
+        Error(
+            Failed(causes),
+        ) => Error("platform poison-segment panicked: \(std.task.causes_text(causes))"),
+        Error(Cancelled(_)) => Error("platform poison-segment cancelled"),
+    }
+}
