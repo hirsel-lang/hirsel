@@ -1,0 +1,527 @@
+fn put_field(mut out: Bytes, value: Bytes) {
+    publication_bytes.append_uleb(mut out, list.len(value))
+    list.append(mut out, value)
+}
+
+fn put_name(mut out: Bytes, value: String) {
+    put_field(mut out, string.as_bytes(value))
+}
+
+fn put_version(mut out: Bytes, major: u32, minor: u32, patch: u32, pre: String) {
+    publication_bytes.append_uleb(mut out, int.widen(major))
+    publication_bytes.append_uleb(mut out, int.widen(minor))
+    publication_bytes.append_uleb(mut out, int.widen(patch))
+    put_name(mut out, pre)
+}
+
+fn make_c(
+    name: String,
+    major: u32,
+    minor: u32,
+    patch: u32,
+    pre: String,
+    edges: List[(String, String, u32, u8, Inline[u8, 32], u32, u32)],
+) -> (Inline[u8, 32], Bytes) {
+    let mut out: Bytes = [7u8, 0u8, 6u8, 0u8]
+    put_name(mut out, name)
+    put_version(mut out, major, minor, patch, pre)
+    put_name(mut out, "charge-v1")
+    // Default MEM-34 limits (16M, 64M, 4096, 32M).
+    list.append(mut out, b"\x80\x80\x80\x08\x80\x80\x80\x20\x80\x20\x80\x80\x80\x10")
+    publication_bytes.append_uleb(mut out, list.len(edges))
+    for edge in edges {
+        put_name(mut out, edge.0)
+        put_name(mut out, edge.1)
+        publication_bytes.append_uleb(mut out, int.widen(edge.2))
+        list.push(mut out, edge.3)
+        if edge.3 != 0 {
+            for i in 0u64 .. 32 {
+                list.push(mut out, edge.4[i])
+            }
+            if edge.3 == 2 {
+                publication_bytes.append_uleb(mut out, int.widen(edge.5))
+                publication_bytes.append_uleb(mut out, int.widen(edge.6))
+            }
+        }
+    }
+    // One minimal source file: lib.hirsel in module m.
+    publication_bytes.append_uleb(mut out, 1)
+    put_name(mut out, "lib.hirsel")
+    publication_bytes.append_uleb(mut out, 1)
+    put_name(mut out, "m")
+    put_field(mut out, b"pub fn ok() -> u8 { 1u8 }\n")
+    list.append(mut out, b"\0\0")
+    let root = result.unwrap(publish_driver.digest_from_bytes(package_archive.root(out)))
+    (root, take out)
+}
+
+fn has_substr(haystack: String, needle: String) -> bool {
+    let h = string.as_bytes(haystack)
+    let n = string.as_bytes(needle)
+    if list.len(n) > list.len(h) {
+        return false
+    }
+    for i in 0u64 .. list.len(h) - list.len(n) + 1 {
+        let mut ok = true
+        for j in 0u64 .. list.len(n) {
+            if h[i + j] != n[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+fn check_err(
+    err: Stderr,
+    res: Result[publish_driver.ResolvedClosure, String],
+    needle: String,
+) waits {
+    match res {
+        Ok(_) => {
+            let _ = stderr.write(err, "expected refusal: \(needle)\n")
+            fail("expected")
+        },
+        Error(why) => {
+            if !has_substr(why, needle) {
+                let _ = stderr.write(err, "got: \(why) | expected: \(needle)\n")
+                fail("mismatch")
+            }
+        },
+    }
+}
+
+pub fn main(err: Stderr) -> Result[(), Exit] waits {
+    let policy = content.policy(content.Release(major: 0, minor: 0, patch: 0))
+    let route_a = publish_driver.VerifiedRoute(
+        origin: "https://pkg.a.example",
+        trust_digest: [1u8; 32],
+    )
+    let route_b = publish_driver.VerifiedRoute(
+        origin: "https://pkg.a.example",
+        trust_digest: [2u8; 32],
+    )
+    let cp_a = publish_driver.Checkpoint(size: 42, digest: [9u8; 32])
+    let cp_other = publish_driver.Checkpoint(size: 43, digest: [9u8; 32])
+
+    // 1. Opaque history invariants.
+    let mut history = publish_driver.empty_history()
+    assert(result
+        .is_err(publish_driver.admit_checkpoint(
+        mut history,
+        publish_driver.VerifiedRoute(origin: "", trust_digest: [1u8; 32]),
+        cp_a,
+    )))
+    assert(result
+        .is_err(publish_driver.admit_release(
+        mut history,
+        route_a,
+        publish_driver.LoggedRelease(
+            id: "fixture.test/dep@1",
+            version: "1.0.0",
+            root: [5u8; 32],
+            evidence: b"ev",
+        ),
+    )))
+    let Ok(()) = publish_driver.admit_checkpoint(mut history, route_a, cp_a) else {
+        fail("admit_checkpoint failed")
+    }
+    assert(result.is_err(publish_driver.admit_checkpoint(mut history, route_a, cp_other)))
+    assert(publish_driver.checkpoint_of(history, route_a) == Some(cp_a))
+    assert(publish_driver.checkpoint_of(history, route_b) == None)
+    assert(result
+        .is_err(publish_driver.admit_release(
+        mut history,
+        route_a,
+        publish_driver.LoggedRelease(
+            id: "fixture.test/dep@1",
+            version: "1.0.0",
+            root: [5u8; 32],
+            evidence: b"",
+        ),
+    )))
+
+    // Build leaf (published, registry=true), mid (local path dep), and head (local).
+    let (leaf_root, take leaf_c) = make_c("fixture.test/leaf", 1, 2, 0, "", [])
+    let (leaf_alt_root, take leaf_alt_c) = make_c("fixture.test/leaf", 1, 3, 0, "", [])
+    let (
+        mid_root,
+        take mid_c,
+    ) = make_c(
+        "fixture.test/mid",
+        1,
+        0,
+        0,
+        "",
+        [("leaf", "fixture.test/leaf", 1, 1, leaf_root, 0, 0)],
+    )
+    let (
+        head_root,
+        take head_c,
+    ) = make_c("fixture.test/app", 1, 0, 0, "", [("mid", "fixture.test/mid", 1, 1, mid_root, 0, 0)])
+
+    let leaf_m = publish_driver.CapturedMember(
+        id: "fixture.test/leaf@1",
+        root: leaf_root,
+        bytes: clone(leaf_c),
+    )
+    let leaf_alt_m = publish_driver.CapturedMember(
+        id: "fixture.test/leaf@1",
+        root: leaf_alt_root,
+        bytes: clone(leaf_alt_c),
+    )
+    let mid_m = publish_driver.CapturedMember(
+        id: "fixture.test/mid@1",
+        root: mid_root,
+        bytes: clone(mid_c),
+    )
+    let head_m = publish_driver.CapturedMember(
+        id: "fixture.test/app@1",
+        root: head_root,
+        bytes: clone(head_c),
+    )
+
+    let leaf_bind = publish_driver.PublishedBinding(
+        id: "fixture.test/leaf@1",
+        tested: leaf_root,
+        selected: leaf_root,
+        registry: true,
+    )
+    let routes: List[
+        publish_driver.PackageRoute,
+    ] = [
+        publish_driver.PackageRoute(id: "fixture.test/leaf@1", route: clone(route_a)),
+        publish_driver.PackageRoute(id: "fixture.test/mid@1", route: clone(route_a)),
+    ]
+
+    // Admit leaf release, but NOT mid yet.
+    let Ok(
+        (),
+    ) = publish_driver.admit_release(
+        mut history,
+        route_a,
+        publish_driver.LoggedRelease(
+            id: "fixture.test/leaf@1",
+            version: "1.2.0",
+            root: leaf_root,
+            evidence: b"proof-leaf",
+        ),
+    ) else {
+        fail("admit leaf")
+    }
+    // Conflicting version for same root is refused.
+    assert(result
+        .is_err(publish_driver.admit_release(
+        mut history,
+        route_a,
+        publish_driver.LoggedRelease(
+            id: "fixture.test/leaf@1",
+            version: "1.2.1",
+            root: leaf_root,
+            evidence: b"proof-leaf",
+        ),
+    )))
+
+    // 2. Tampered canonical C bytes refused against root.
+    let mut bad_leaf = clone(leaf_m)
+    bad_leaf.bytes[0] = 8
+    check_err(
+        err,
+        publish_driver.resolve_closure(
+            "fixture.test/app@1",
+            head_root,
+            route_a,
+            true,
+            policy,
+            [clone(head_m), clone(mid_m)],
+            [take bad_leaf],
+            [clone(leaf_bind)],
+            routes,
+            [(clone(route_a), mid_root)],
+            history,
+        ),
+        "content does not match root",
+    )
+
+    // 3. Missing transitive published member refused.
+    check_err(
+        err,
+        publish_driver.resolve_closure(
+            "fixture.test/app@1",
+            head_root,
+            route_a,
+            true,
+            policy,
+            [clone(head_m), clone(mid_m)],
+            [],
+            [clone(leaf_bind)],
+            routes,
+            [(clone(route_a), mid_root)],
+            history,
+        ),
+        "absent from the checked closure",
+    )
+
+    // 4. Workspace selection mismatch refused.
+    let wrong_sel = publish_driver.PublishedBinding(
+        id: "fixture.test/leaf@1",
+        tested: leaf_root,
+        selected: leaf_alt_root,
+        registry: true,
+    )
+    check_err(
+        err,
+        publish_driver.resolve_closure(
+            "fixture.test/app@1",
+            head_root,
+            route_a,
+            true,
+            policy,
+            [clone(head_m), clone(mid_m)],
+            [clone(leaf_m)],
+            [wrong_sel],
+            routes,
+            [(clone(route_a), mid_root)],
+            history,
+        ),
+        "checked workspace selection",
+    )
+
+    // 5. Route trust mismatch refused.
+    let bad_routes: List[
+        publish_driver.PackageRoute,
+    ] = [
+        publish_driver.PackageRoute(id: "fixture.test/leaf@1", route: clone(route_b)),
+        publish_driver.PackageRoute(id: "fixture.test/mid@1", route: clone(route_a)),
+    ]
+    check_err(
+        err,
+        publish_driver.resolve_closure(
+            "fixture.test/app@1",
+            head_root,
+            route_a,
+            true,
+            policy,
+            [clone(head_m), clone(mid_m)],
+            [clone(leaf_m)],
+            [clone(leaf_bind)],
+            bad_routes,
+            [(clone(route_a), mid_root)],
+            history,
+        ),
+        "different log trust",
+    )
+
+    // 6. Single-member publish MUST prove even local path dependency logged (ignores earlier_jobs).
+    check_err(
+        err,
+        publish_driver.resolve_closure(
+            "fixture.test/app@1",
+            head_root,
+            route_a,
+            false,
+            policy,
+            [clone(head_m), clone(mid_m)],
+            [clone(leaf_m)],
+            [clone(leaf_bind)],
+            routes,
+            [(clone(route_a), mid_root)],
+            history,
+        ),
+        "fixture.test/mid@1 1.0.0 has no authenticated release locator",
+    )
+
+    // 7. Workspace --all publish accepts earlier_jobs for local path dep mid, proves leaf from opaque history.
+    let Ok(
+        take resolved_all,
+    ) = publish_driver.resolve_closure(
+        "fixture.test/app@1",
+        head_root,
+        route_a,
+        true,
+        policy,
+        [clone(head_m), clone(mid_m)],
+        [clone(leaf_m)],
+        [clone(leaf_bind)],
+        routes,
+        [(clone(route_a), mid_root)],
+        history,
+    ) else {
+        fail("expected --all resolve to pass")
+    }
+    assert(list.len(resolved_all.members) == 3)
+    assert(list.len(resolved_all.dependencies) == 2)
+    assert(resolved_all.checkpoint == Some(cp_a))
+    for dep in resolved_all.dependencies {
+        if dep.id == "fixture.test/mid@1" {
+            let Planned() = view dep.proof else {
+                fail("expected mid Planned")
+            }
+            assert(!dep.stage_frame)
+        } else {
+            let Verified(rel) = view dep.proof else {
+                fail("expected leaf Verified")
+            }
+            assert(rel.evidence == b"proof-leaf" && !dep.stage_frame)
+        }
+    }
+
+    // 8. Single-member publish succeeds once local path dep mid is admitted to opaque history.
+    let Ok(
+        (),
+    ) = publish_driver.admit_release(
+        mut history,
+        route_a,
+        publish_driver.LoggedRelease(
+            id: "fixture.test/mid@1",
+            version: "1.0.0",
+            root: mid_root,
+            evidence: b"proof-mid",
+        ),
+    ) else {
+        fail("admit mid")
+    }
+    let Ok(
+        take resolved_single,
+    ) = publish_driver.resolve_closure(
+        "fixture.test/app@1",
+        head_root,
+        route_a,
+        false,
+        policy,
+        [clone(head_m), clone(mid_m)],
+        [clone(leaf_m)],
+        [clone(leaf_bind)],
+        routes,
+        [],
+        history,
+    ) else {
+        fail("expected single resolve to pass")
+    }
+    assert(list.len(resolved_single.dependencies) == 2)
+    for dep in resolved_single.dependencies {
+        let Verified(_) = view dep.proof else {
+            fail("expected Verified for single")
+        }
+        if dep.id == "fixture.test/mid@1" {
+            assert(dep.stage_frame)
+        }
+    }
+
+    // 9. Floor binding version mismatch and prerelease refused.
+    let (
+        bad_floor_root,
+        take bad_floor_c,
+    ) = make_c(
+        "fixture.test/app",
+        1,
+        0,
+        0,
+        "",
+        [("leaf", "fixture.test/leaf", 1, 2, leaf_root, 9, 0)],
+    )
+    let bad_floor_m = publish_driver.CapturedMember(
+        id: "fixture.test/app@1",
+        root: bad_floor_root,
+        bytes: take bad_floor_c,
+    )
+    check_err(
+        err,
+        publish_driver.resolve_closure(
+            "fixture.test/app@1",
+            bad_floor_root,
+            route_a,
+            false,
+            policy,
+            [take bad_floor_m],
+            [clone(leaf_m)],
+            [clone(leaf_bind)],
+            routes,
+            [],
+            history,
+        ),
+        "floor version differs",
+    )
+    let (pre_root, take pre_c) = make_c("fixture.test/pre", 1, 0, 0, "rc.1", [])
+    let pre_m = publish_driver.CapturedMember(
+        id: "fixture.test/pre@1",
+        root: pre_root,
+        bytes: take pre_c,
+    )
+    let (
+        pre_head_root,
+        take pre_head_c,
+    ) = make_c("fixture.test/app", 1, 0, 0, "", [("pre", "fixture.test/pre", 1, 2, pre_root, 0, 0)])
+    let pre_head_m = publish_driver.CapturedMember(
+        id: "fixture.test/app@1",
+        root: pre_head_root,
+        bytes: take pre_head_c,
+    )
+    let pre_bind = publish_driver.PublishedBinding(
+        id: "fixture.test/pre@1",
+        tested: pre_root,
+        selected: pre_root,
+        registry: true,
+    )
+    check_err(
+        err,
+        publish_driver.resolve_closure(
+            "fixture.test/app@1",
+            pre_head_root,
+            route_a,
+            false,
+            policy,
+            [take pre_head_m],
+            [take pre_m],
+            [pre_bind],
+            routes,
+            [],
+            history,
+        ),
+        "floor version differs",
+    )
+
+    // 10. Diamond conflict (same id at two roots) refused.
+    let (
+        diamond_root,
+        take diamond_c,
+    ) = make_c(
+        "fixture.test/app",
+        1,
+        0,
+        0,
+        "",
+        [
+            ("a", "fixture.test/leaf", 1, 1, leaf_alt_root, 0, 0),
+            ("b", "fixture.test/mid", 1, 1, mid_root, 0, 0),
+        ],
+    )
+    let diamond_m = publish_driver.CapturedMember(
+        id: "fixture.test/app@1",
+        root: diamond_root,
+        bytes: take diamond_c,
+    )
+    check_err(
+        err,
+        publish_driver.resolve_closure(
+            "fixture.test/app@1",
+            diamond_root,
+            route_a,
+            false,
+            policy,
+            [take diamond_m, take mid_m, take leaf_alt_m],
+            [take leaf_m],
+            [clone(leaf_bind)],
+            routes,
+            [],
+            history,
+        ),
+        "two roots in the publication closure",
+    )
+
+    Ok(())
+}

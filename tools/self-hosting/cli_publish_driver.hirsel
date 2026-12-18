@@ -1,0 +1,511 @@
+// Driver half of the checked offline publication plan.
+//
+// Supplies and verifies the resolved transitive closure (canonical package_content
+// C bytes per member, NOT capture bundles) and the receiving registry's verified
+// route and opaque checkpointed log history per root. No live publication,
+// network I/O, registry writes, or pin changes.
+
+pub const ARCHIVE_LIMIT: u64 = 536870912
+
+/// One member's canonical package_content C bytes (packages §1).
+pub type CapturedMember {
+    id: String,
+    root: Inline[u8, 32],
+    bytes: Bytes,
+}
+
+/// Workspace-selected and tested Published binding matching
+/// `BindingSource.Published(tested, selected, registry)`.
+pub type PublishedBinding: key {
+    id: String,
+    tested: Inline[u8, 32],
+    selected: Inline[u8, 32],
+    registry: bool,
+}
+
+pub type VerifiedRoute: key {
+    origin: String,
+    trust_digest: Inline[u8, 32],
+}
+
+pub type PackageRoute: key {
+    id: String,
+    route: VerifiedRoute,
+}
+
+pub type Checkpoint: key {
+    size: u64,
+    digest: Inline[u8, 32],
+}
+
+/// One authenticated release row from a receiving registry log.
+/// `evidence` holds non-empty inclusion/locator proof bytes for dependent publish.
+pub type LoggedRelease {
+    id: String,
+    version: String,
+    root: Inline[u8, 32],
+    evidence: Bytes,
+}
+
+type VerifiedLog {
+    route: VerifiedRoute,
+    checkpoint: Checkpoint,
+    releases: List[LoggedRelease],
+}
+
+/// Opaque receiving-registry history holding verified entries only.
+/// Callers cannot construct unverified rows or toggle a verification flag.
+pub opaque type RegistryHistory {
+    logs: List[VerifiedLog],
+}
+
+pub type ChildProof = Verified(LoggedRelease) | Planned()
+
+pub type ResolvedDependency {
+    id: String,
+    root: Inline[u8, 32],
+    version: String,
+    proof: ChildProof,
+    stage_frame: bool,
+}
+
+pub type ResolvedClosure {
+    head: Inline[u8, 32],
+    route: VerifiedRoute,
+    checkpoint: Option[Checkpoint],
+    members: List[CapturedMember],
+    dependencies: List[ResolvedDependency],
+}
+
+type IndexedMember {
+    member: CapturedMember,
+    archive: content.Archive,
+    version: String,
+    is_local: bool,
+}
+
+pub fn digest_from_bytes(raw: Bytes) -> Result[Inline[u8, 32], String] {
+    if list.len(raw) != 32 {
+        return Error("expected a 32-byte digest")
+    }
+    let mut out: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32 {
+        out[i] = raw[i]
+    }
+    Ok(out)
+}
+
+pub fn format_version(major: u32, minor: u32, patch: u32, pre: String) -> String {
+    if string.is_empty(pre) {
+        return "\(major).\(minor).\(patch)"
+    }
+    "\(major).\(minor).\(patch)-\(pre)"
+}
+
+fn compare_digest(a: Inline[u8, 32], b: Inline[u8, 32]) -> Order {
+    for i in 0u64 .. 32 {
+        if a[i] < b[i] {
+            return Less
+        }
+        if a[i] > b[i] {
+            return Greater
+        }
+    }
+    Equal
+}
+
+pub fn empty_history() -> RegistryHistory {
+    RegistryHistory(logs: list.new())
+}
+
+fn find_log(logs: List[VerifiedLog], route: VerifiedRoute) -> Option[u64] {
+    for i in 0u64 .. list.len(logs) {
+        if logs[i].route == route {
+            return Some(i)
+        }
+    }
+    None
+}
+
+pub fn admit_checkpoint(
+    mut history: RegistryHistory,
+    route: VerifiedRoute,
+    checkpoint: Checkpoint,
+) -> Result[(), String] {
+    if string.is_empty(route.origin) {
+        return Error("receiving registry route has empty origin")
+    }
+    if let Some(at) = find_log(history.logs, route) {
+        if history.logs[at].checkpoint != checkpoint {
+            return Error("conflicting checkpoint for receiving registry \(route.origin)")
+        }
+        return Ok(())
+    }
+    list.push(mut history.logs, VerifiedLog(route: clone(route), checkpoint, releases: list.new()))
+    Ok(())
+}
+
+pub fn admit_release(
+    mut history: RegistryHistory,
+    route: VerifiedRoute,
+    take release: LoggedRelease,
+) -> Result[(), String] {
+    if string.is_empty(route.origin) {
+        return Error("receiving registry route has empty origin")
+    }
+    if string.is_empty(release.id) || string.is_empty(release.version) {
+        return Error("logged release requires non-empty id and version")
+    }
+    if list.is_empty(release.evidence) {
+        return Error("logged release \(release.id) \(release.version) is missing proof evidence")
+    }
+    let Some(at) = find_log(history.logs, route) else {
+        return Error("missing checkpoint for receiving registry \(route.origin)")
+    }
+    for existing in history.logs[at].releases {
+        if existing.id != release.id {
+            continue
+        }
+        if existing.version == release.version && existing.root == release.root {
+            if existing.evidence != release.evidence {
+                return Error("conflicting proof evidence for \(release.id) \(release.version)")
+            }
+            return Ok(())
+        }
+        if existing.version == release.version || existing.root == release.root {
+            return Error("conflicting logged release for \(release.id)")
+        }
+    }
+    list.push(mut history.logs[at].releases, take release)
+    Ok(())
+}
+
+pub fn checkpoint_of(history: RegistryHistory, route: VerifiedRoute) -> Option[Checkpoint] {
+    let Some(at) = find_log(history.logs, route) else {
+        return None
+    }
+    Some(history.logs[at].checkpoint)
+}
+
+pub fn prove_release(
+    history: RegistryHistory,
+    route: VerifiedRoute,
+    id: String,
+    version: String,
+    root: Inline[u8, 32],
+) -> Option[LoggedRelease] {
+    let Some(at) = find_log(history.logs, route) else {
+        return None
+    }
+    for row in history.logs[at].releases {
+        if row.id == id && row.version == version && row.root == root {
+            return Some(clone(row))
+        }
+    }
+    None
+}
+
+pub fn verify_member(
+    member: CapturedMember,
+    policy: content.Policy,
+) -> Result[content.Archive, String] {
+    if list.len(member.bytes) > content.LIMIT {
+        return Error("\(member.id): canonical content exceeds 64 MiB")
+    }
+    let computed = digest_from_bytes(package_archive.root(member.bytes))?
+    if computed != member.root {
+        return Error("\(member.id): content does not match root")
+    }
+    let archive = content.decode_verified(member.bytes, policy, member.id)?
+    let decoded_id = "\(archive.name)@\(archive.major)"
+    if decoded_id != member.id {
+        return Error("\(member.id): canonical content declares \(decoded_id)")
+    }
+    Ok(take archive)
+}
+
+fn find_root(entries: List[IndexedMember], root: Inline[u8, 32]) -> Option[u64] {
+    for i in 0u64 .. list.len(entries) {
+        if entries[i].member.root == root {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn contains_u64(items: List[u64], wanted: u64) -> bool {
+    for item in items {
+        if item == wanted {
+            return true
+        }
+    }
+    false
+}
+
+fn contains_root(items: List[Inline[u8, 32]], wanted: Inline[u8, 32]) -> bool {
+    for item in items {
+        if item == wanted {
+            return true
+        }
+    }
+    false
+}
+
+fn find_binding(bindings: List[PublishedBinding], id: String) -> Option[u64] {
+    for i in 0u64 .. list.len(bindings) {
+        if bindings[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn find_route(routes: List[PackageRoute], id: String) -> Option[u64] {
+    for i in 0u64 .. list.len(routes) {
+        if routes[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn has_earlier(
+    earlier: List[(VerifiedRoute, Inline[u8, 32])],
+    target: VerifiedRoute,
+    root: Inline[u8, 32],
+) -> bool {
+    for item in earlier {
+        if item.0 == target && item.1 == root {
+            return true
+        }
+    }
+    false
+}
+
+fn insert_entry(
+    mut entries: List[IndexedMember],
+    member: CapturedMember,
+    policy: content.Policy,
+    is_local: bool,
+) -> Result[(), String] {
+    let archive = verify_member(member, policy)?
+    let version = format_version(archive.major, archive.minor, archive.patch, archive.pre)
+    if let Some(at) = find_root(entries, member.root) {
+        if entries[at].member.id != member.id || entries[at].member.bytes != member.bytes {
+            return Error("\(member.id): conflicting captured member for the same root")
+        }
+        if is_local {
+            entries[at].is_local = true
+        }
+        return Ok(())
+    }
+    list.push(
+        mut entries,
+        IndexedMember(
+            member: clone(member),
+            archive: take archive,
+            version: take version,
+            is_local,
+        ),
+    )
+    Ok(())
+}
+
+/// Resolve and verify the transitive publication closure for `head_id` / `head_root`
+/// against `target`, workspace `bindings`, per-package `routes`, and opaque `history`.
+///
+/// When `all` is false (single-member publish), `earlier_jobs` does not exempt any
+/// dependency—even local path dependencies must be proven logged on `target`.
+pub fn resolve_closure(
+    head_id: String,
+    head_root: Inline[u8, 32],
+    target: VerifiedRoute,
+    all: bool,
+    policy: content.Policy,
+    local: List[CapturedMember],
+    published: List[CapturedMember],
+    bindings: List[PublishedBinding],
+    routes: List[PackageRoute],
+    earlier_jobs: List[(VerifiedRoute, Inline[u8, 32])],
+    history: RegistryHistory,
+) -> Result[ResolvedClosure, String] {
+    if string.is_empty(target.origin) {
+        return Error("receiving registry route has empty origin")
+    }
+    for i in 0u64 .. list.len(bindings) {
+        for j in i + 1 .. list.len(bindings) {
+            if bindings[i].id == bindings[j].id && bindings[i] != bindings[j] {
+                return Error("\(bindings[i].id): conflicting published binding")
+            }
+        }
+    }
+    for i in 0u64 .. list.len(routes) {
+        for j in i + 1 .. list.len(routes) {
+            if routes[i].id == routes[j].id && routes[i].route != routes[j].route {
+                return Error("\(routes[i].id): conflicting registry route")
+            }
+        }
+    }
+    let mut entries: List[IndexedMember] = list.with_capacity(list.len(local) + list.len(published))
+    for item in local {
+        insert_entry(mut entries, item, policy, true)?
+    }
+    for item in published {
+        insert_entry(mut entries, item, policy, false)?
+    }
+    let Some(head_idx) = find_root(entries, head_root) else {
+        return Error("\(head_id): head member is absent from local closure")
+    }
+    if !entries[head_idx].is_local || entries[head_idx].member.id != head_id {
+        return Error("\(head_id): head root does not match local member")
+    }
+
+    let mut pending: List[u64] = [head_idx]
+    let mut visited: List[u64] = list.new()
+    let mut history_required: List[Inline[u8, 32]] = list.new()
+    let mut seen_ids: List[(String, Inline[u8, 32])] = list.new()
+    let mut expanded = 0u64
+
+    while let Some(idx) = list.pop(mut pending) {
+        if contains_u64(visited, idx) {
+            continue
+        }
+        list.push(mut visited, idx)
+        let current_id = clone(entries[idx].member.id)
+        let current_root = entries[idx].member.root
+        for pair in seen_ids {
+            if pair.0 == current_id && pair.1 != current_root {
+                return Error(
+                    "\(head_id): \(current_id) appears at two roots in the publication closure",
+                )
+            }
+        }
+        list.push(mut seen_ids, (clone(current_id), current_root))
+        expanded += list.len(entries[idx].member.bytes)
+        if expanded > ARCHIVE_LIMIT || list.len(visited) > package_archive.PACKAGE_LIMIT {
+            return Error("\(head_id): closure exceeds the registry check limit")
+        }
+        let edge_count = list.len(entries[idx].archive.bindings)
+        for k in 0u64 .. edge_count {
+            let bound = view entries[idx].archive.bindings[k]
+            if bound.tag == 0 {
+                continue
+            }
+            let dep_id = "\(bound.name)@\(bound.major)"
+            let raw_pin = list.slice(entries[idx].member.bytes, bound.pin, bound.pin + 32)
+            let child_root = digest_from_bytes(raw_pin)?
+            let Some(child_idx) = find_root(entries, child_root) else {
+                return Error(
+                    "\(current_id) binds \(dep_id), but its tested content is absent from the checked closure",
+                )
+            }
+            if entries[child_idx].member.id != dep_id {
+                return Error(
+                    "\(current_id) binds \(dep_id), but content declares \(entries[child_idx].member.id)",
+                )
+            }
+            if !entries[child_idx].is_local {
+                let Some(b_idx) = find_binding(bindings, dep_id) else {
+                    return Error(
+                        "\(current_id) binds \(dep_id), which differs from the checked workspace selection",
+                    )
+                }
+                let sel = view bindings[b_idx]
+                if sel.selected != child_root {
+                    return Error(
+                        "\(current_id) binds \(dep_id), which differs from the checked workspace selection",
+                    )
+                }
+                if sel.tested != child_root {
+                    return Error(
+                        "\(current_id) binds \(dep_id), which differs from the tested root",
+                    )
+                }
+            }
+            if bound.tag == 2 {
+                let child_arch = view entries[child_idx].archive
+                if !string.is_empty(child_arch.pre)
+                    || child_arch.minor != bound.minor
+                    || child_arch.patch != bound.patch {
+                    return Error("\(dep_id): floor version differs from tested content")
+                }
+                if !contains_root(history_required, child_root) {
+                    list.push(mut history_required, child_root)
+                }
+            }
+            if !contains_u64(visited, child_idx) {
+                list.push(mut pending, child_idx)
+            }
+        }
+    }
+
+    list.sort_stable(
+        mut visited,
+        scoped fn(a: u64, b: u64) -> Order {
+            compare_digest(entries[a].member.root, entries[b].member.root)
+        },
+    )
+    let mut members: List[CapturedMember] = list.with_capacity(list.len(visited))
+    let mut dependencies: List[ResolvedDependency] = list.new()
+    for idx in visited {
+        let entry = view entries[idx]
+        list.push(mut members, clone(entry.member))
+        if entry.member.root == head_root {
+            continue
+        }
+        let Some(r_idx) = find_route(routes, entry.member.id) else {
+            return Error("dependency \(entry.member.id) \(entry.version): missing registry route")
+        }
+        let dep_route = view routes[r_idx].route
+        if dep_route != target {
+            return Error(
+                "dependency \(entry.member.id) \(entry.version): its registry route selects \(dep_route.origin) with different log trust from \(target.origin)",
+            )
+        }
+        if all && has_earlier(earlier_jobs, target, entry.member.root) {
+            list.push(
+                mut dependencies,
+                ResolvedDependency(
+                    id: clone(entry.member.id),
+                    root: entry.member.root,
+                    version: clone(entry.version),
+                    proof: Planned(),
+                    stage_frame: false,
+                ),
+            )
+            continue
+        }
+        let Some(
+            take release,
+        ) = prove_release(history, target, entry.member.id, entry.version, entry.member.root) else {
+            return Error(
+                "dependency \(entry.member.id) \(entry.version) has no authenticated release locator at \(target.origin)",
+            )
+        }
+        let mut is_registry = false
+        if !entry.is_local {
+            if let Some(b_idx) = find_binding(bindings, entry.member.id) {
+                is_registry = bindings[b_idx].registry
+            }
+        }
+        let must_use_log = is_registry || contains_root(history_required, entry.member.root)
+        list.push(
+            mut dependencies,
+            ResolvedDependency(
+                id: clone(entry.member.id),
+                root: entry.member.root,
+                version: clone(entry.version),
+                proof: Verified(take release),
+                stage_frame: !must_use_log,
+            ),
+        )
+    }
+
+    Ok(ResolvedClosure(
+        head: head_root,
+        route: clone(target),
+        checkpoint: checkpoint_of(history, target),
+        members: take members,
+        dependencies: take dependencies,
+    ))
+}

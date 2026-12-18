@@ -496,6 +496,28 @@ def publication_units(repo):
             ("check", repo / "tools/self-hosting/cli_publish_plan.hirsel")]
 
 
+def publication_driver_law():
+    from cli_dev_loop import component
+    from tools.compiler_cycle.build_cache import NativeBuildCache
+
+    repo = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(repo / "compiler/hirsel-compiler"))
+    from project_codec import declarations
+    uleb = declarations("bytebuf", "encode_uleb append_uleb", repo / "core/core")
+    units = [
+        ("source.lex", repo / "compiler/hirsel-source/lex.hirsel"),
+        *archive_units(repo),
+        ("publication_bytes", "\n".join(uleb).replace("view_inline(", "bytebuf.view_inline(").encode()),
+        ("publish_driver", repo / "tools/self-hosting/cli_publish_driver.hirsel"),
+        ("main", repo / "tools/self-hosting/cli_publish_driver_laws.hirsel"),
+    ]
+    with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
+        program = component(cache, "publication-driver", units, (), 8 << 20, Path(tmp) / "driver")
+        result = subprocess.run(isolated_command(program), env={}, capture_output=True)
+        assert result.returncode == 0 and not result.stdout and not result.stderr, result
+        print("checked publication driver closure, opaque history, route trust, single-member path proof and floor/diamond refusals")
+
+
 def publication_entry(repo, standard, issuer):
     from prepared_build import constant
     from project_codec import declarations
@@ -736,6 +758,9 @@ if __name__ == "__main__":
         sys.exit(0)
     if sys.argv[1:] == ["--publish-leased"]:
         leased_law()
+        sys.exit(0)
+    if sys.argv[1:] == ["--publish-driver"]:
+        publication_driver_law()
         sys.exit(0)
     if sys.argv[1:2] == ["--minimum"]:
         minimum_law(*sys.argv[2:])
