@@ -110,8 +110,7 @@ def source_lines(path):
     return sum(code)
 
 
-def sources(name, layout):
-    base = ROOT/'twins'
+def sources(base, name, layout):
     if layout == 'matched':
         modules = {'json': ['matched_json.rs', 'matched_float.rs', 'matched_sort.rs'],
                    'pipeline': ['matched_sort.rs']}
@@ -218,11 +217,28 @@ def sample(command, directory, compiler_only=False, env=None, *, cycles=False, c
 
 
 def main():
+    import tempfile
+    sys.path.insert(0, str(ROOT))
+    from twins import control
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True, help='new evidence directory outside the repo')
     parser.add_argument('--table', type=Path, default=ROOT/'BASELINE.tsv')
-    parser.add_argument('--only', nargs='+')
+    parser.add_argument('--rust-src', type=Path, required=True, help='frozen core directory with twins and JSON inputs')
+    workloads = sorted(p.name for p in (ROOT / 'corpus/m1').iterdir() if p.is_dir())
+    parser.add_argument('--only', nargs='+', choices=workloads)
     args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as temp:
+        workspace = Path(temp) / 'control'
+        identity = control.stage(args.rust_src, workspace)
+        workspace = workspace / 'twins'
+        members = sorted(path.parent.name for path in workspace.glob('*/idiomatic.rs'))
+        if workloads != members:
+            parser.error('M1 corpus differs from the frozen twin inventory')
+        return measure(args, parser, workspace, identity, workloads)
+
+
+def measure(args, parser, workspace, control_identity, workloads):
     out = args.out.resolve()
     if out.exists():
         parser.error('--out must be new; never overwrite an earlier sample')
@@ -236,14 +252,14 @@ def main():
     out.mkdir(parents=True)
     rustc = subprocess.check_output(['rustup', 'which', '--toolchain', TOOLCHAIN, 'rustc'], text=True).strip()
     identity = subprocess.check_output([rustc, '-vV'], text=True)
-    metadata = dict(toolchain=identity, target=TARGET, cpu=16, uname=dict(system=os.uname().sysname, release=os.uname().release, machine=os.uname().machine), measured_base=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip(), source_state='working tree; final source committed with table', flags=['edition=2024', 'target-cpu=x86-64', 'overflow-checks=on', 'codegen-units=1', 'incremental=off'], sample_policy='one per configuration; no timeout; no system page-cache flush', cpu_model=subprocess.check_output(['lscpu'], text=True))
+    metadata = dict(toolchain=identity, target=TARGET, cpu=16, uname=dict(system=os.uname().sysname, release=os.uname().release, machine=os.uname().machine), measured_base=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip(), source_state='verified frozen workspace', rust_control=control_identity, flags=['edition=2024', 'target-cpu=x86-64', 'overflow-checks=on', 'codegen-units=1', 'incremental=off'], sample_policy='one per configuration; no timeout; no system page-cache flush', cpu_model=subprocess.check_output(['lscpu'], text=True))
     (out/'environment.json').write_text(json.dumps(metadata, indent=2)+'\n')
     rows = []
-    for name in sorted(p.name for p in (ROOT/'twins').iterdir() if (p/'Cargo.toml').exists()):
+    for name in workloads:
         if args.only and name not in args.only:
             continue
         for layout in ('idiomatic', 'matched'):
-            line_count = sum(source_lines(p) for p in sources(name, layout))
+            line_count = sum(source_lines(p) for p in sources(workspace, name, layout))
             for profile, opt in [('dev', '0'), ('release', '3')]:
                 binaries = {}
                 for operation in ('check', 'build', 'run'):
@@ -255,7 +271,7 @@ def main():
                             command = [binaries.get('warm', binaries.get('cold', '')), fixture/'inputs/normal.txt', 'normal']
                         else:
                             artifact = out/(tag+'.artifact')
-                            command = [rustc, str(sources(name, layout)[0]), '--crate-name', 'm1_'+name.replace('-', '_'), '--edition=2024', '--target', TARGET, '-C', 'target-cpu=x86-64', '-C', 'overflow-checks=on', '-C', 'codegen-units=1', '-C', f'opt-level={opt}', '-C', 'debug-assertions='+('yes' if profile == 'dev' else 'no'), '-C', 'debuginfo=0', '--emit='+('metadata' if operation == 'check' else 'link'), '-o', str(artifact)]
+                            command = [rustc, str(sources(workspace, name, layout)[0]), '--crate-name', 'm1_'+name.replace('-', '_'), '--edition=2024', '--target', TARGET, '-C', 'target-cpu=x86-64', '-C', 'overflow-checks=on', '-C', 'codegen-units=1', '-C', f'opt-level={opt}', '-C', 'debug-assertions='+('yes' if profile == 'dev' else 'no'), '-C', 'debuginfo=0', '--emit='+('metadata' if operation == 'check' else 'link'), '-o', str(artifact)]
                         if operation == 'run' and not command[0]:
                             record = dict(status='missing-build', instructions='', seconds='', max_rss_kib='', tree_peak_mib='', wrapper_seconds='')
                         else:

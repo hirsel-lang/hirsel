@@ -1,23 +1,32 @@
 #!/usr/bin/env python3
 """Measure codec encode against its Rust twin in LLVM release mode."""
-import argparse, fcntl, json, os, statistics, subprocess, sys, time
+import argparse, fcntl, json, os, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 
 from std_native import library_sources
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'core'))
+from twins import control
+
 CEILING = {'rows': 2.80, 'strings': 2.20}
 WORKS = {'rows': 0, 'strings': 2}
 p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 p.add_argument('--builder', type=Path, required=True, help='the hirsel compiler')
 p.add_argument('--runtime', type=Path, required=True, help='the runtime archive without recording')
 p.add_argument('--out', type=Path, required=True)
+p.add_argument('--rust-src', type=Path, required=True, help='frozen core directory with twins and JSON inputs')
 p.add_argument('--cpu', default=os.environ.get('HIRSEL_MEASURE_CPU', '16'))
 p.add_argument('--samples', type=int, default=5)
 p.add_argument('--check', action='store_true', help='fail when a ratio exceeds its row ceiling')
 a = p.parse_args()
 out = a.out.resolve()
+workspace_dir = tempfile.TemporaryDirectory()
+workspace = Path(workspace_dir.name) / 'control'
+control_identity = control.stage(a.rust_src, workspace)
+workspace = workspace / 'twins'
 out.mkdir(parents=True, exist_ok=True)
+(out / 'rust-control.json').write_text(json.dumps(control_identity, indent=2) + '\n')
 T = ROOT / 'tools/buck2/toolchains/llvm-files'
 env = dict(os.environ, HIRSEL_MEMORY_LIMIT='2G', HIRSEL_JOBS='1', LD_LIBRARY_PATH=str(T / 'lib'), LLVM_SYS_231_PREFIX=str(T),
            XDG_CACHE_HOME=str(out / 'cache'), XDG_DATA_HOME=str(out / 'data'))
@@ -43,8 +52,9 @@ r = subprocess.run([str(a.builder.resolve()), 'build', '--inputs', str(manifest)
 if r.returncode:
     sys.exit('hirsel build failed:\n' + r.stdout[-2000:] + r.stderr[-2000:])
 wait_load()
-r = subprocess.run(['cargo', 'build', '--release', '--quiet', '-p', 'codec', '--target-dir', str(out / 'cargo')],
-                   cwd=ROOT / 'core/twins', capture_output=True, text=True, timeout=900)
+r = subprocess.run(['cargo', 'build', '--locked', '--offline', '--release', '--quiet', '-p', 'codec', '--target-dir', str(out / 'cargo')],
+                   cwd=workspace, capture_output=True, text=True, timeout=900)
+workspace_dir.cleanup()
 if r.returncode:
     sys.exit('twin build failed:\n' + r.stderr[-2000:])
 twin = out / 'cargo/release/codec'

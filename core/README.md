@@ -28,7 +28,8 @@ known-answer checks, not collision-resistant integrity checks. Small cases also 
 full values, paths or pretty output. Arithmetic is checked in both Rust profiles;
 only the matched map's private hash uses explicit wrapping arithmetic.
 
-The Rust workspace is `twins/`. Every workload has an idiomatic and a matched binary.
+The M1 comparison uses the frozen Rust workspace described in
+[twins/README.md](twins/README.md). Every workload has an idiomatic and a matched binary.
 Shared `program.rs` supplies the same parsing, control flow and instrumentation;
 layout-specific files supply the storage implementation. `files` deliberately has
 identical twins, since three OS handles have no alternative payload layout. The
@@ -37,13 +38,14 @@ other idiomatic payloads. A named Capacity injection occurs before the named all
 or commit. It models portable admission, not a host allocator OOM or a guess at future
 canonical byte charges. Ordinary Rust allocation exhaustion remains environmental.
 
-Build locally with the Cargo shim on PATH, using the pinned toolchain:
+[Stage the verified workspace](twins/README.md) first. Use its absolute path
+in `TWINS` and the pinned toolchain for both profiles.
 
 ```sh
-cargo +1.99.0 build --manifest-path core/twins/Cargo.toml --locked --offline --workspace --all-targets --target x86_64-unknown-linux-gnu --target-dir /tmp/core-twins
+cargo +1.99.0 build --manifest-path "$TWINS/Cargo.toml" --locked --offline --workspace --all-targets --target x86_64-unknown-linux-gnu --target-dir /tmp/core-twins
 python3 core/tools/reference.py
 python3 core/tools/verify.py --target-dir /tmp/core-twins
-cargo +1.99.0 build --manifest-path core/twins/Cargo.toml --locked --offline --workspace --all-targets --release --target x86_64-unknown-linux-gnu --target-dir /tmp/core-twins
+cargo +1.99.0 build --manifest-path "$TWINS/Cargo.toml" --locked --offline --workspace --all-targets --release --target x86_64-unknown-linux-gnu --target-dir /tmp/core-twins
 python3 core/tools/verify.py --target-dir /tmp/core-twins --profile release
 ```
 

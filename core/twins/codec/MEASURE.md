@@ -42,7 +42,8 @@ visible; no gate ceiling is raised. Before this change the encode gate's ceiling
 were rows 2.80 and strings 2.20; this sample exceeds both.
 
 `core/tools/codec_encode.py --builder <hirsel> --runtime <release archive>
---out <dir> --check` gates the LLVM row and string encode ratios at 2.80 and 2.20.
+--rust-src "$TWIN_INPUT" --out <dir> --check` uses the [verified workspace](../README.md)
+and gates the LLVM row and string encode ratios at 2.80 and 2.20.
 The script defaults to five samples; this lane follows the host's one-sample rule
 and reports the already measured ratios against these unchanged ceilings.
 

@@ -52,6 +52,27 @@ def request(text, variant):
     return failure([f'requests={len(replies)} bytes={sum(map(len, replies))} sum={sum(map(sum, replies))}', *trace], error)
 
 
+class JsonNumber(str):
+    """Keep the original numeric lexeme through indexed selection."""
+
+
+def indexed_json(value, depth=0):
+    if isinstance(value, JsonNumber):
+        return str(value)
+    if not isinstance(value, (dict, list)) or not value:
+        return json.dumps(value, ensure_ascii=False)
+    indent = '  ' * depth
+    if isinstance(value, dict):
+        opening, closing = '{', '}'
+        parts = (json.dumps(key, ensure_ascii=False) + ': ' + indexed_json(item, depth + 1)
+                 for key, item in value.items())
+    else:
+        opening, closing = '[', ']'
+        parts = (indexed_json(item, depth + 1) for item in value)
+    lines = (indent + '  ' + part for part in parts)
+    return opening + '\n' + ',\n'.join(lines) + '\n' + indent + closing
+
+
 def json_ref(text, variant):
     lines = text.splitlines()
     path = lines[0].split('/')[1:]
@@ -63,7 +84,8 @@ def json_ref(text, variant):
             error = f'Capacity@document{i}.node3'
         else:
             try:
-                doc = json.loads(line)
+                # Indexed lookup retains the first position and the last value of a repeated key.
+                doc = json.loads(line, parse_int=JsonNumber, parse_float=JsonNumber)
                 if '1e999' in line:
                     error = f'InvalidNumber@document{i}'
                 elif variant == f'capacity:document{i}.blob':
@@ -77,8 +99,8 @@ def json_ref(text, variant):
                             p = p[int(key)]
                         else:
                             raise TypeError
-                    rendered = json.dumps(doc, ensure_ascii=False, indent=2)
-                    query = json.dumps(p, ensure_ascii=False, indent=2)
+                    rendered = indexed_json(doc)
+                    query = indexed_json(p)
                     out.append(f'query{i}={query}')
                     pretty.append(rendered.encode())
                     if variant == 'print':
@@ -316,6 +338,7 @@ def datasets():
     small_requests = 'GET /alpha\nX-Id: 1\nContent: abc\n\nGET /beta\nX-Id: 2\nContent: xy\n\n'
     requests = ''.join(f'GET /{"alpha" if i%2==0 else "beta"}\nX-Id: {i}\nContent: {"payload-"*16}{i}\n\n' for i in range(2048))
     small_json = '/items/1/name\n{"items":[{"name":"a"},{"name":"b\\n\\u03bb","x":null,"x":true}],"n":-2.5}\n'
+    indexed = '/other/0\n' + r'{"x":1.00,"other":[{"y":-0,"z":0,"\u0079":2e+0}],"\u0078":3}' + '\n'
     documents = '/items/1/name\n' + '\n'.join(json.dumps({'id': i, 'items': [{'name': f'item-{i}-{j}', 'enabled': j%2==0, 'values': [j, j+1, None]} for j in range(32)], 'meta': {'title': 'λ document', 'valid': True}}, ensure_ascii=False, separators=(',', ':')) for i in range(128)) + '\n'
     small_lru = 'P a one\nP b two\nG a\nP c three\nG absent\n'
     lru_ops = ''.join(f'P k{(i*17)%257} value-{i}-{"x"*(i%32)}\nG k{((i-1)*17)%257}\n' for i in range(10000))
@@ -336,7 +359,8 @@ def datasets():
         return [('small', small, 'normal'), ('normal', large, 'normal'), *extra]
     return {
         'request-scratch': cases(small_requests, requests, [('error', small_requests, 'error'), ('malformed', small_requests.replace('Content: abc', 'broken'), 'normal'), ('capacity', small_requests, 'capacity:request2.header2'), ('capacity-reply', small_requests, 'capacity:request2.reply')]),
-        'json': cases(small_json, documents, [('pretty', small_json, 'print'), ('error', small_json + '{"items":[1,]}\n', 'normal'), ('missing', '/missing\n{}\n', 'normal'), ('wrong-kind', '/x\n1\n', 'normal'), ('invalid-number', '/x\n{"x":1e999}\n', 'normal'), ('malformed-number', '/x\n{"x":1e999+2}\n', 'normal'), ('capacity', small_json+small_json.split('\n')[1]+'\n', 'capacity:document2.node3', ['idiomatic']), ('capacity-blob', small_json+small_json.split('\n')[1]+'\n', 'capacity:document2.blob', ['matched'])]),
+        'json': cases(small_json, documents, [('pretty', small_json, 'print'),
+                   ('indexed-subobject', indexed, 'print', ['matched']), ('error', small_json + '{"items":[1,]}\n', 'normal'), ('missing', '/missing\n{}\n', 'normal'), ('wrong-kind', '/x\n1\n', 'normal'), ('invalid-number', '/x\n{"x":1e999}\n', 'normal'), ('malformed-number', '/x\n{"x":1e999+2}\n', 'normal'), ('capacity', small_json+small_json.split('\n')[1]+'\n', 'capacity:document2.node3', ['idiomatic']), ('capacity-blob', small_json+small_json.split('\n')[1]+'\n', 'capacity:document2.blob', ['matched'])]),
         'lru': cases(small_lru, lru_ops, [('error', lru_ops+'S\n', 'normal'), ('capacity', small_lru, 'capacity:put2.payload')]),
         'bfs': cases(graph_small, graph, [('error', '3 0 2\n0 1\n', 'normal'), ('invalid', '3 0 2\n0 3\n', 'normal'), *[(f'capacity-{i}', graph_small, 'capacity:'+site) for i, site in enumerate(['search.parent', 'search.queue', 'result.path'])]]),
         'pipeline': cases(small_rows, rows, [('error', small_rows, 'error'), ('capacity', small_rows, 'capacity:batch2.output'), ('cancel', small_rows, 'cancel'), ('cancel-receive', small_rows, 'cancel-receive'), ('cancel-send', small_rows, 'cancel-send')]),

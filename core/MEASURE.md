@@ -137,8 +137,10 @@ and RSS measurements.
 
 ## Reproduction and reporting
 
+[Stage the frozen workspace](twins/README.md) to set `TWIN_INPUT`.
+
 ```sh
-python3 core/tools/measure.py --out ../measurement-new
+python3 core/tools/measure.py --rust-src "$TWIN_INPUT" --out ../measurement-new
 ```
 
 The evidence directory must be new and outside the repo. The script writes the table
