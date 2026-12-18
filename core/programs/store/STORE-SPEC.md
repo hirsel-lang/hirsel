@@ -3049,7 +3049,7 @@ The payloads below follow AP3, AP8, AP14 and AP19. Frame checks use §2.1’s bi
 
 ### 11.15 Page, accounting and checkpoint laws
 
-The harnesses are §5's. **S1** is the store's law functions (`law_*`, `disk_law_*`). **S2** is `disk_crash_main` (`core/tools/store_crash_tests.py` SCENARIOS). **S3** is `journal_crash_main` (`core/tools/store_journal_tests.py`). **C** is the checker-refusal programs beside `look_put_refused.hirsel`. Each case goes into the named existing law or program set, not into a new suite. Every expected value is hand-derived here, from M, or from a published vector, never from the store under test.
+The harnesses are §5's. **S1** is the store's law functions (`law_*`, `disk_law_*`). **S2** is `disk_crash_main` (`core/tools/store_crash_tests.py` SCENARIOS). **S3** is the journal crash laws built on `journal_crash_write` and `journal_crash_read` (`journal-ack-crash-laws.hirsel`, `journal-pause-laws.hirsel`). **C** is the checker-refusal programs beside `look_put_refused.hirsel`. Each case goes into the named existing law or program set, not into a new suite. Every expected value is hand-derived here, from M, or from a published vector, never from the store under test.
 
 **Hand-derived constants used below.** A u64 row of collection 1 has a 12-byte logical key, and a value schema 0 ‖ u32 is 6 bytes, so entry(12, 6) = 62 + 16 + 8 = **86**. A 1,000-byte stored value gives entry(12, 1000) = 62 + 16 + 1000 = **1,078**. C0 is the hand sum of a case's catalog rows' entries plus 126 per collection.
 
