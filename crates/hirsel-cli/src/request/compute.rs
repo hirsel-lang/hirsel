@@ -36,18 +36,6 @@ pub(super) enum Product {
     Compute,
 }
 
-impl std::str::FromStr for Product {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, String> {
-        match value {
-            "place" => Ok(Self::Place),
-            "compute" => Ok(Self::Compute),
-            _ => Err(format!("--product expects place or compute, not {value}")),
-        }
-    }
-}
-
 /// Takes `--product` out of a build request and selects its product. Without
 /// it, a wasm32 target or wasm output still selects Compute, the only product
 /// either can be; anything else is the Place build.
@@ -58,18 +46,13 @@ pub(super) fn build_product(options: &mut Vec<Opt>) -> Result<Product, Error> {
             Opt::Product(value) => Some(value),
             _ => None,
         })
-        .last()
-        .map(|value| value.parse::<Product>())
-        .transpose()?;
-    match (written, requested(options)) {
-        (Some(Product::Place), true) => Err(
-            "--product place builds native code; a wasm32 target or --emit wasm builds --product compute"
-                .into(),
-        ),
-        (Some(product), _) => Ok(product),
-        (None, true) => Ok(Product::Compute),
-        (None, false) => Ok(Product::Place),
-    }
+        .last();
+    let compute = super::output::compute_product(false, written.as_deref(), requested(options))?;
+    Ok(if compute {
+        Product::Compute
+    } else {
+        Product::Place
+    })
 }
 
 /// Takes `--product` out of an `sdk swift` request. A Place SDK keeps its
@@ -78,22 +61,16 @@ pub(super) fn swift_product(
     options: &mut Vec<hirsel_cli_args::SdkOption>,
 ) -> Result<Product, Error> {
     use hirsel_cli_args::SdkOption as S;
-    let product = options
-        .iter()
-        .rev()
-        .find_map(|opt| match opt {
-            S::Product(value) => Some(value.parse::<Product>()),
-            _ => None,
-        })
-        .transpose()?
-        .unwrap_or(Product::Place);
-    if product == Product::Place {
-        options.retain(|opt| !matches!(opt, S::Product(_)));
-        if options.iter().any(|opt| matches!(opt, S::ComputeState(_))) {
-            return Err("sdk swift --state requires --product compute".into());
-        }
+    let written = options.iter().rev().find_map(|opt| match opt {
+        S::Product(value) => Some(value.as_str()),
+        _ => None,
+    });
+    let has_state = options.iter().any(|opt| matches!(opt, S::ComputeState(_)));
+    if super::output::compute_product(true, written, has_state)? {
+        return Ok(Product::Compute);
     }
-    Ok(product)
+    options.retain(|opt| !matches!(opt, S::Product(_)));
+    Ok(Product::Place)
 }
 
 /// What a compute build writes: the Wasm module, or one target's native
@@ -104,30 +81,33 @@ enum Emit {
     StaticLibrary(Target),
 }
 
-fn emit(kind: Option<&str>, target: Option<&str>) -> Result<Emit, String> {
+fn emit(
+    kind: Option<&str>,
+    target: Option<&str>,
+    sdk: bool,
+    has_cc: bool,
+) -> Result<(Emit, PathBuf), String> {
     let target = target
         .map(|written| {
             BuildTarget::from_cli(written).ok_or_else(|| format!("unknown --target {written}"))
         })
         .transpose()?;
-    match (kind, target) {
-        (None | Some("wasm"), None | Some(BuildTarget::Wasm32)) => Ok(Emit::Wasm),
-        (Some("staticlib"), Some(BuildTarget::Native(target))) => {
-            target.admits(OutputKind::StaticLibrary)?;
-            Ok(Emit::StaticLibrary(target))
+    let (target_kind, triple) = match target {
+        None => (0, None),
+        Some(BuildTarget::Wasm32) => (1, None),
+        Some(BuildTarget::Native(t)) => (2, Some(t.triple())),
+    };
+    let (staticlib, default) = super::output::compute_emit(kind, target_kind, triple, sdk, has_cc)?;
+    let emit = match (staticlib, target) {
+        (false, _) => Emit::Wasm,
+        (true, Some(BuildTarget::Native(t))) => {
+            t.admits(OutputKind::StaticLibrary)?;
+            Emit::StaticLibrary(t)
         }
-        (Some("staticlib"), None) => Ok(Emit::StaticLibrary(HOST_TARGET)),
-        (Some("staticlib"), Some(BuildTarget::Wasm32)) => {
-            Err("--emit staticlib is native code; a wasm32 compute build emits wasm".into())
-        }
-        (None | Some("wasm"), Some(BuildTarget::Native(target))) => Err(format!(
-            "compute for {} is a native static library: add --emit staticlib",
-            target.triple()
-        )),
-        (Some(other), _) => Err(format!(
-            "--product compute emits wasm or staticlib, not {other}"
-        )),
-    }
+        (true, None) => Emit::StaticLibrary(HOST_TARGET),
+        (true, Some(BuildTarget::Wasm32)) => unreachable!(),
+    };
+    Ok((emit, default.into()))
 }
 
 pub(super) fn sdk(
@@ -442,19 +422,8 @@ fn build_selected(
             other => return Err(format!("unsupported compute build option {other:?}").into()),
         }
     }
-    let emit = emit(kind.as_deref(), target.as_deref())?;
-    if sdk && emit != Emit::Wasm {
-        return Err("sdk ts builds compute for wasm32 only".into());
-    }
-    if cc.is_some() && emit == Emit::Wasm {
-        return Err("--cc applies only to a native compute static library".into());
-    }
-    let output = match (output, emit) {
-        (Some(path), _) => path,
-        (None, _) if sdk => "sdk/compute".into(),
-        (None, Emit::Wasm) => "program.wasm".into(),
-        (None, Emit::StaticLibrary(_)) => "compute".into(),
-    };
+    let (emit, default_output) = emit(kind.as_deref(), target.as_deref(), sdk, cc.is_some())?;
+    let output = output.unwrap_or(default_output);
     let selected = selection.select(directory.as_deref())?;
     let mut driver = Driver::new(compiler).with_diagnostic_paths(diagnostic_paths);
     let mut meter = Meter::new(false);

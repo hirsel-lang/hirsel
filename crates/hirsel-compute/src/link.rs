@@ -189,28 +189,15 @@ impl ComputeKit {
     }
 }
 
-/// The machine stack wasm-ld places first, below static data. The contained
-/// check holds the linked stack pointer to the same number.
-macro_rules! c_stack_bytes {
-    () => {
-        65536
-    };
-}
-const C_STACK_BYTES: u32 = c_stack_bytes!();
-const _: () = assert!(C_STACK_BYTES == hirsel_core_contained::compile::C_STACK_BYTES);
+const C_STACK_BYTES: u32 = hirsel_core_contained::compile::C_STACK_BYTES;
 
-/// The link of every compute module. Partition objects are compiled already,
-/// so the link runs no LTO.
-pub const LINK_PROFILE: &[&str] = &[
-    "--no-entry",
-    "--gc-sections",
-    "--strip-all",
-    "--compress-relocations",
-    "--export-memory",
-    "--stack-first",
-    "-z",
-    concat!("stack-size=", c_stack_bytes!()),
-];
+pub fn link_args(memory_bytes: u64, packet_grants: bool) -> io::Result<Vec<String>> {
+    let exports: Vec<_> = hirsel_core_layout::compute_rt::EXPORTS
+        .iter()
+        .map(|f| f.name)
+        .collect();
+    run_map((4u8, C_STACK_BYTES, memory_bytes, packet_grants, &exports))
+}
 
 #[derive(Clone, Copy, serde::Serialize)]
 pub struct ComputeProfile {
@@ -524,16 +511,7 @@ pub fn link(
     let linker = kit.linker(tools.linker)?;
     let mut command = (tools.command)(&linker);
     command
-        .args(["-flavor", "wasm"])
-        .args(LINK_PROFILE)
-        .args(
-            hirsel_core_layout::compute_rt::EXPORTS
-                .iter()
-                .filter(|f| packet_grants || f.name != "hc_fixture_grants")
-                .map(|f| format!("--export={}", f.name)),
-        )
-        .arg(format!("--initial-memory={bytes}"))
-        .arg(format!("--max-memory={bytes}"))
+        .args(link_args(bytes, packet_grants)?)
         .args(objects.iter().map(|(path, _, _)| path))
         .arg(kit.input("compute-rt.a")?)
         .arg("-o")

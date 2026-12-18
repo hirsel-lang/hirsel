@@ -685,3 +685,21 @@ pub(super) fn recipe_backend(
     let tag = call::<Result<u8, String>>((11u8, recipe_tag, flag_tag))?;
     Ok([Backend::Cranelift, Backend::Llvm][tag as usize])
 }
+
+pub(super) fn compute_product(
+    swift: bool,
+    written: Option<&str>,
+    flag: bool,
+) -> Result<bool, String> {
+    call((12u8, swift, written, flag))
+}
+
+pub(super) fn compute_emit(
+    kind: Option<&str>,
+    target_kind: u8,
+    triple: Option<&str>,
+    sdk: bool,
+    has_cc: bool,
+) -> Result<(bool, String), String> {
+    call((13u8, kind, target_kind, triple, sdk, has_cc))
+}

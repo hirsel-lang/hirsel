@@ -516,7 +516,7 @@ impl ComputeSteps for Driver {
                     crate::installation::INSTALLED_LINKER_LIBRARY,
                     |path| crate::tool_inputs::recipe_file(path).map(|file| file.content),
                 )?,
-                hirsel_compute::LINK_PROFILE,
+                hirsel_compute::link_args(u64::from(profile.memory_pages) * 65536, packet_grants)?,
                 pipeline.identity(),
                 (self.compiler.0, crate::tool_inputs::llvm_library()?),
                 &section,

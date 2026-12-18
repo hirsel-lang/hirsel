@@ -393,21 +393,13 @@ def exercise_workers(observe, compare):
     compare("test_report", b"\0" + b"".join(failure(i, str(i % 23).encode()) for i in range(60)))
     compare("lean_bindings", b"runner@1/triggers")
     compare("compute_frame", bytes(17) + fields(b"// base\n"))
-    compare(
-        "compute_map",
-        b"\0" + fields(b"    Addr      Off     Size Out     In      Symbol\n")
-        + words(80) + b"\0\0" + words(0) + fields(b"trace", b"trace_count") + words(0),
-    )
-    compare("compute_map", b"\1" + struct.pack("<IIIBIII", 4, 4096, 0, 1, 1024, 65536, 1 << 30))
-    compare(
-        "compute_map",
-        b"\2\0" + words(70000, 1, 1) + struct.pack("<I", 0) + words(70000)
-        + struct.pack("<I", 65536) + words(93184, 1) + fields(b"f0") + b"\1" + fields(b"a@1/m/f"),
-    )
-    compare(
-        "compute_map",
-        b"\3" + fields(b"ld: initial memory too small, 999 bytes\n") + struct.pack("<I", 1) + words(65536),
-    )
+    for frame in (
+        b"\0" + fields(b"    Addr      Off     Size Out     In      Symbol\n") + words(80) + b"\0\0" + words(0) + fields(b"trace", b"trace_count") + words(0),
+        b"\1" + struct.pack("<IIIBIII", 4, 4096, 0, 1, 1024, 65536, 1 << 30), b"\3" + fields(b"ld: initial memory too small, 999 bytes\n") + struct.pack("<I", 1) + words(65536),
+        b"\2\0" + words(70000, 1, 1) + struct.pack("<I", 0) + words(70000) + struct.pack("<I", 65536) + words(93184, 1) + fields(b"f0") + b"\1" + fields(b"a@1/m/f"),
+        *(b"\4" + struct.pack("<IQB", 65536, 131072, g) + _str_list(b"hc_run", b"hc_fixture_grants") for g in (0, 1)),
+    ):
+        compare("compute_map", frame)
     foreign = (b"\x01" + fields(b"any") + words(1) + fields(b"api_call") + b"\x01" + words(2)
                + fields(b"src") + b"\x01" + fields(b"i16") + b"\x00"
                + fields(b"dst") + b"\x01" + fields(b"f32") + b"\x01\x02")
@@ -587,13 +579,15 @@ def exercise_workers(observe, compare):
             fields(b"fixed LANG-10 in a.hirsel (round 1)\nnot fixed LANG-12 in d.hirsel: needs --maybe or --placeholder\n"),
             "request_fix")
 
-    observe(b"\0" + fields(b"build") + tags(115), b"\1", "request_output_plan")
-    observe(b"\0" + fields(b"image") + tags(115), b"\0", "request_output_plan")
-    observe(b"\1\1\1\0", tags(1) + fields(b"--profile-front needs the front-observer release compiler"),
-            "request_output_plan")
-    observe(b"\3" + fields(b"build") + _opt_field(b"module"), tags(0) + b"\2", "request_output_plan")
-    observe(b"\3" + fields(b"sdk swift") + _opt_field(b"exe"),
-            tags(1) + fields(b"sdk swift refuses --emit"), "request_output_plan")
+    for inp, out in (
+        (b"\0" + fields(b"build") + tags(115), b"\1"), (b"\0" + fields(b"image") + tags(115), b"\0"),
+        (b"\1\1\1\0", tags(1) + fields(b"--profile-front needs the front-observer release compiler")),
+        (b"\3" + fields(b"build") + _opt_field(b"module"), tags(0) + b"\2"), (b"\x0d\0\1\0\1\0", tags(0) + b"\0" + fields(b"sdk/compute")),
+        (b"\3" + fields(b"sdk swift") + _opt_field(b"exe"), tags(1) + fields(b"sdk swift refuses --emit")), (b"\x0c\1\0\1", tags(1) + fields(b"sdk swift --state requires --product compute")),
+        (b"\x0c\0" + _opt_field(b"place") + b"\1", tags(1) + fields(b"--product place builds native code; a wasm32 target or --emit wasm builds --product compute")),
+        (b"\x0d" + _opt_field(b"staticlib") + b"\2" + _opt_field(b"x86_64-unknown-linux-gnu") + b"\0\1", tags(0) + b"\1" + fields(b"compute")),
+    ):
+        observe(inp, out, "request_output_plan")
 
     sim_kinds = (b"Clock", b"Random", b"Telemetry", b"Net", b"Dir", b"Env", b"Tasks")
     sim_params = b"".join(fields(k) + words(1 << i) + fields(f"p{i}".encode()) + b"\0"
