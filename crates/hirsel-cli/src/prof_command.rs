@@ -379,8 +379,13 @@ fn profiler(job: &Job) -> Result<Command> {
     #[cfg(test)]
     let path = PathBuf::from(std::env::var_os("HIRSEL_PROF_HELPER").expect("the profiler helper"));
     #[cfg(not(test))]
-    let path = crate::toolchain::installed_input(
-        hirsel_cli_launcher::operator_cli::installed("prof")?,
+    let path = crate::installed_helper(
+        &crate::toolchain::require_installation(
+            &hirsel_host_tools::compiler_executable()?,
+            "prof",
+            "",
+        )?,
+        "prof",
         "profiler",
     )?;
     let mut command = helper_command(path);
