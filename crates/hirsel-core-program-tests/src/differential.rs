@@ -16,37 +16,11 @@ pub enum Expected {
     Fails(String),
 }
 
-macro_rules! source_laws {
-    ($($file:literal),*) => {
-        [$(($file, include_str!(concat!("../../../compiler/hirsel-source-laws/", $file)))),*]
-    };
-}
-
-const SOURCE_LAWS: [(&str, &str); 10] = source_laws!(
-    "hirsel.hcfg",
-    "floats.hirsel",
-    "choices.hirsel",
-    "draws.hirsel",
-    "expect.hirsel",
-    "rows.hirsel",
-    "render.hirsel",
-    "judge.hirsel",
-    "source_row.hirsel",
-    "program.hirsel"
-);
-
 /// The programs of `seeds`, drawn by the checked source-law package in one
 /// evaluator run.
 pub fn generate(seeds: std::ops::Range<u64>) -> Vec<Program> {
-    let files = tempfile::tempdir().unwrap();
-    for (file, text) in SOURCE_LAWS {
-        std::fs::write(files.path().join(file), text).unwrap();
-    }
-    let driver = format!(
-        "// fixture: package source_laws {}\nfn programs(first: u64, count: u64, out: Stdout) -> u64 waits {{\n    source_laws.program.send(first, count, out)\n}}\n",
-        files.path().display()
-    );
-    let (module, names) = crate::SourceProgram::lower(&driver, None);
+    let driver = "// fixture: package source_laws ../compiler/hirsel-source-laws\nfn programs(first: u64, count: u64, out: Stdout) -> u64 waits {\n    source_laws.program.send(first, count, out)\n}\n";
+    let (module, names) = crate::SourceProgram::lower(driver, None);
     let count = seeds.end - seeds.start;
     let report = hirsel_core_eval::run(
         &module,
