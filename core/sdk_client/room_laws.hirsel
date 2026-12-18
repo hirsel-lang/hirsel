@@ -1,0 +1,170 @@
+fn room_want() -> wire.Want {
+    wire.Want(identity: [1], args_fp: 1, result_fp: 2, recovery: None)
+}
+
+fn first_tick(data: Bytes) -> Option[u32] {
+    if list.len(data) == 0 {
+        return None
+    }
+    Some(int.widen(data[0]))
+}
+
+fn update() -> wire.RoomUpdate {
+    wire.RoomUpdate(
+        incarnation: (1, 0),
+        revision: 1,
+        snapshot: true,
+        joined: list.new(),
+        states: list.new(),
+        msgs: list.new(),
+        left: list.new(),
+        gap: 0,
+        lost: 0,
+    )
+}
+
+fn room(rate: u32, floor: u32) -> ClientState {
+    let entry = EntryValidation(
+        want: room_want(),
+        arguments: any_value,
+        result: any_value,
+        slots: list.new(),
+        role: RoomEntry(any_value, any_value),
+    )
+    let mut s = new(
+        PlaceConfiguration(
+            digest: b"\x25\x63",
+            target: "corpus",
+            allowance: 1048576,
+            entries: [take entry],
+        ),
+        1,
+    )
+    dial(mut s)
+    let _ = apply(mut s, Completed(2, Done))
+    assert(apply(mut s, Received(2, welcome_frame(262144))) == effect(4, Clock))
+    assert(apply(mut s, Received(2, Placed(Ready(0)))) == quiet())
+    assert(
+        apply(mut s, Host(Subscribe(90, room_want(), b"")))
+            == effect(5, Send(Subscribe(1, 0, b"", None, None, None))),
+    )
+    assert(playout(mut s, 90, room_want(), rate, floor, 7, first_tick))
+    let mut initial = update()
+    initial.joined = [(1, wire.Caller(issuer: 2, subject: [1]))]
+    assert(apply(mut s, Received(2, Live([Complete(1, Some(1), clone(initial))]))) == quiet())
+    assert(next_unit(mut s) == Room([Complete(90, Some(1), take initial)]))
+    take s
+}
+
+fn state_bytes(t: u8) -> Bytes {
+    [t, 255 - t]
+}
+
+fn arrive(mut s: ClientState, tick: u8, arrival: u64) {
+    let mut delta = update()
+    delta.states = [(1, Some(state_bytes(tick)))]
+    let frame: wire.Frame = Live([Delta(1, clone(delta))])
+    assert(
+        step(mut s, Received(2, clone(frame)), arrival, list.len(encoded(frame)), true) == quiet(),
+    )
+    assert(next_unit(mut s) == Room([Delta(90, take delta)]))
+}
+
+fn expect_sample(
+    mut s: ClientState,
+    now: u64,
+    before: u8,
+    after: u8,
+    fraction: f64,
+    past: u64,
+    stale: bool,
+) {
+    let sample = option.unwrap(room_sample(mut s, 90, 7, 1, now))
+    assert(sample.before == state_bytes(before) && sample.after == state_bytes(after))
+    assert(
+        float.to_bits64(sample.fraction) == float.to_bits64(fraction)
+            && sample.past_us == past
+            && sample.stale == stale,
+    )
+}
+
+@test
+fn playout_jitter_regression_and_expiry() -> Result[(), ()] {
+    let mut s = room(1000, 0)
+    arrive(mut s, 0, 100000)
+    arrive(mut s, 10, 114000)
+    arrive(mut s, 20, 120000)
+    expect_sample(mut s, 120000, 0, 10, 0.5, 0, false)
+    expect_sample(mut s, 125000, 10, 10, 0.0, 0, false)
+    let mut dry = room(1000, 0)
+    arrive(mut dry, 5, 100000)
+    arrive(mut dry, 7, 102000)
+    expect_sample(mut dry, 145000, 7, 7, 0.0, 40000, false)
+    expect_sample(mut dry, 355000, 7, 7, 0.0, 250000, false)
+    expect_sample(mut dry, 355001, 7, 7, 0.0, 250001, true)
+    let mut restart = room(1000, 0)
+    arrive(mut restart, 50, 100000)
+    arrive(mut restart, 60, 110000)
+    arrive(mut restart, 2, 112000)
+    arrive(mut restart, 4, 114000)
+    expect_sample(mut restart, 116000, 2, 4, 0.5, 0, false)
+    Ok(())
+}
+
+@test
+fn room_credit_revocation_and_late_invalid_part() -> Result[(), ()] {
+    let mut s = room(1000, 0)
+    let refused = apply(mut s, Host(Send(90, None, b"msg")))
+    let reason: wire.EndReason = Capacity(wire.CapacityEnd(
+        required: budget(3, 1),
+        hard: config().hard,
+        owed: list.new(),
+    ))
+    assert(refused.refusal == Some(take reason) && list.len(refused.effects) == 0)
+    assert(apply(mut s, Received(2, SendCredit(1))) == quiet())
+    assert(apply(mut s, Host(Send(90, None, b"msg"))) == effect(6, Send(Send(1, None, b"msg"))))
+    assert(apply(mut s, Host(Send(90, None, b"msg"))) == refused)
+    arrive(mut s, 4, 1000)
+    let revoked: wire.Group = Complete(1, b"\x00\x00\x00\x00", list.new(), list.new())
+    assert(apply(mut s, Received(2, batch(1, [take revoked]))) == quiet())
+    let _ = next_unit(mut s)
+    assert(room_roster(s, 90) == None && option.is_none(room_sample(mut s, 90, 7, 1, 1000)))
+    assert(apply(mut s, Host(Set(90, Some(b"x")))).refusal == Some(Malformed))
+    let mut invalid = update()
+    invalid.states = [(99, Some([1]))]
+    let frame: wire.Frame = Live([Complete(1, None, update()), Delta(1, take invalid)])
+    assert(apply(mut s, Received(2, take frame)) == effect(7, Hangup))
+    malformed(mut s)
+    Ok(())
+}
+
+@test
+fn playout_quantile_slew_and_leave() -> Result[(), ()] {
+    let mut s = room(1000, 0)
+    for i in 0 .. 20u64 {
+        let jitter = if i == 10 {
+            4000u64
+        } else {
+            0u64
+        }
+        arrive(mut s, int.narrow(i * 10), 100000 + i * 10000 + jitter)
+    }
+    expect_sample(mut s, 290500, 170, 180, 0.95, 0, false)
+    let mut leave = update()
+    leave.left = [1]
+    assert(apply(mut s, Received(2, Live([Delta(1, take leave)]))) == quiet())
+    assert(option.is_none(room_sample(mut s, 90, 7, 1, 0)))
+    let mut late = room(1000, 0)
+    arrive(mut late, 0, 100000)
+    arrive(mut late, 10, 110000)
+    arrive(mut late, 8, 110500)
+    expect_sample(mut late, 120000, 8, 10, 0.5, 0, false)
+    let mut slew = room(30, 120000)
+    arrive(mut slew, 0, 100000)
+    arrive(mut slew, 3, 200000)
+    arrive(mut slew, 6, 300000)
+    expect_sample(mut slew, 353333, 3, 6, 0.33333, 0, false)
+    arrive(mut slew, 9, 370000)
+    expect_sample(mut slew, 370000, 3, 6, 0.51666, 0, false)
+    Ok(())
+}

@@ -1,0 +1,216 @@
+pub type Roster: key {
+    incarnation: (u64, u64),
+    revision: u64,
+    snapshot_revision: Option[u64],
+    seat: Option[u32],
+    members: List[u32],
+}
+
+pub fn room_roster(s: ClientState, handle: u32) -> Option[Roster] {
+    for sub in s.subs {
+        if sub.handle == handle {
+            return clone(sub.roster)
+        }
+    }
+    None
+}
+
+fn clear_room(mut sub: Interest) {
+    sub.roster = None
+    if let Some(mut active) = sub.playback {
+        active.tracks = list.new()
+    }
+}
+
+fn admission(mut s: ClientState, mut denied: List[u64], at: u64, value: Bytes) {
+    if let RoomEntry(_, _) = s.place.entries[s.subs[at].entry].role {
+        let revoke = value == b"\x00\x00\x00\x00"
+        if revoke && !s.subs[at].denied {
+            list.push(mut denied, at)
+        }
+        s.subs[at].denied = revoke
+    }
+}
+
+fn room_command(mut s: ClientState, mut out: wire.StepOutput, handle: u32, cmd: wire.HostCommand) {
+    out.refusal = Some(Malformed)
+    for i in 0 .. list.len(s.subs) {
+        if s.subs[i].handle != handle {
+            continue
+        }
+        let Some(id) = s.subs[i].instance else {
+            return
+        }
+        let seated = match s.subs[i].roster {
+            Some(r) => r.seat != None,
+            None => false,
+        }
+        if !seated {
+            return
+        }
+        let RoomEntry(state_check, message_check) = s.place.entries[s.subs[i].entry].role else {
+            return
+        }
+        out.refusal = None
+        match cmd {
+            Set(_, value) => {
+                if let Some(data) = value {
+                    if !state_check(data) {
+                        end(mut s, mut out, Malformed)
+                        return
+                    }
+                }
+                emit(mut s, mut out, Send(Set(id, clone(value))))
+            },
+            Send(_, peer, message) => {
+                if !message_check(message) {
+                    end(mut s, mut out, Malformed)
+                    return
+                }
+                if s.sends >= s.send_credit {
+                    out.refusal = Some(capacity(s, budget(list.len(message), 1)))
+                    return
+                }
+                s.sends += 1
+                emit(mut s, mut out, Send(Send(id, peer, clone(message))))
+            },
+            _ => {},
+        }
+        return
+    }
+}
+
+fn part_id(part: wire.Part) -> u32 {
+    match part {
+        Waiting(id, _) => id,
+        Complete(id, _, _) => id,
+        Delta(id, _) => id,
+    }
+}
+
+fn room_parts(mut s: ClientState, parts: List[wire.Part], arrival: u64) -> Option[List[wire.Part]] {
+    let mut mapped: List[wire.Part] = list.new()
+    for part in parts {
+        let id = part_id(part)
+        if !issued(s, id) {
+            return None
+        }
+        let Some(at) = instance(s, id) else {
+            continue
+        }
+        let handle = s.subs[at].handle
+        let entry = s.subs[at].entry
+        let RoomEntry(state_check, message_check) = s.place.entries[entry].role else {
+            return None
+        }
+        match part {
+            Waiting(_, reason) => {
+                clear_room(mut s.subs[at])
+                list.push(mut mapped, Waiting(handle, reason))
+            },
+            Complete(_, seat, update) => {
+                let renewed = match s.subs[at].roster {
+                    Some(old) => old.incarnation != update.incarnation,
+                    None => false,
+                }
+                if renewed {
+                    clear_room(mut s.subs[at])
+                }
+                s.subs[at]
+                    .roster = Some(Roster(
+                    incarnation: update.incarnation,
+                    revision: update.revision,
+                    snapshot_revision: None,
+                    seat,
+                    members: list.new(),
+                ))
+                if !update_room(mut s.subs[at], update, state_check, message_check, arrival) {
+                    return None
+                }
+                list.push(mut mapped, Complete(handle, seat, clone(update)))
+            },
+            Delta(_, update) => {
+                if !update_room(mut s.subs[at], update, state_check, message_check, arrival) {
+                    return None
+                }
+                list.push(mut mapped, Delta(handle, clone(update)))
+            },
+        }
+    }
+    Some(take mapped)
+}
+
+fn update_room(
+    mut sub: Interest,
+    update: wire.RoomUpdate,
+    state_check: Validation,
+    message_check: Validation,
+    arrival: u64,
+) -> bool {
+    let Some(take current) = replace(mut sub.roster, None) else {
+        return false
+    }
+    let mut roster = take current
+    if roster.incarnation != update.incarnation || roster.revision > update.revision {
+        return false
+    }
+    for (peer, caller) in update.joined {
+        if list.len(caller.subject) > 64 || std.list.contains(roster.members, peer) {
+            return false
+        }
+        drop_track(mut sub.playback, peer)
+        list.push(mut roster.members, peer)
+    }
+    for (peer, value) in update.states {
+        if !std.list.contains(roster.members, peer) {
+            return false
+        }
+        if let Some(data) = value {
+            if !state_check(data) {
+                return false
+            }
+            if let Some(mut p) = sub.playback {
+                let tick = p.tick
+                let Some(t) = tick(data) else {
+                    return false
+                }
+                observe(mut p, peer, t, data, arrival)
+            }
+        } else {
+            drop_track(mut sub.playback, peer)
+        }
+    }
+    for (_, _, data) in update.msgs {
+        if !message_check(data) {
+            return false
+        }
+    }
+    for peer in update.left {
+        drop_track(mut sub.playback, peer)
+        if roster.seat == Some(peer) {
+            roster.seat = None
+        }
+        for i in 0 .. list.len(roster.members) {
+            if roster.members[i] == peer {
+                let _ = std.list.remove(mut roster.members, i)
+                break
+            }
+        }
+    }
+    roster.revision = update.revision
+    if update.snapshot {
+        roster.snapshot_revision = Some(update.revision)
+        if let Some(mut p) = sub.playback {
+            let mut i = 0u64
+            while i < list.len(p.tracks) {
+                if std.list.contains(roster.members, p.tracks[i].peer) {
+                    i += 1
+                } else {
+                    let _ = std.list.swap_remove(mut p.tracks, i)
+                }
+            }
+        }
+    }
+    sub.roster = Some(take roster)
+    true
+}

@@ -1,0 +1,197 @@
+pub type Tick = fn(Bytes) -> Option[u32]
+
+pub type RoomSample {
+    before: Bytes,
+    after: Bytes,
+    fraction: f64,
+    past_us: u64,
+    stale: bool,
+}
+
+type Point {
+    time: i64,
+    data: Bytes,
+}
+
+type Track {
+    peer: u32,
+    states: List[Point],
+    transits: List[i64],
+    origin: i64,
+    cursor: Option[(u64, i64)],
+}
+
+type Playback {
+    id: u64,
+    rate: u64,
+    floor: i64,
+    tick: Tick,
+    tracks: List[Track],
+}
+
+pub fn playout(
+    mut s: ClientState,
+    handle: u32,
+    want: wire.Want,
+    rate: u32,
+    floor_us: u32,
+    id: u64,
+    tick: Tick,
+) -> bool {
+    if rate == 0 || rate > 1000000 || floor_us > 250000 {
+        return false
+    }
+    for i in 0 .. list.len(s.subs) {
+        if s.subs[i].handle == handle {
+            let entry = s.subs[i].entry
+            if s.place.entries[entry].want != want {
+                return false
+            }
+            if let RoomEntry(_, _) = s.place.entries[entry].role {
+                s.subs[i]
+                    .playback = Some(Playback(
+                    id,
+                    rate: int.widen(rate),
+                    floor: int.widen(floor_us),
+                    tick,
+                    tracks: list.new(),
+                ))
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn drop_track(mut playback: Option[Playback], peer: u32) {
+    if let Some(mut p) = playback {
+        for i in 0 .. list.len(p.tracks) {
+            if p.tracks[i].peer == peer {
+                let _ = std.list.swap_remove(mut p.tracks, i)
+                return
+            }
+        }
+    }
+}
+
+fn origin(track: Track, floor: i64) -> i64 {
+    let mut delays = clone(track.transits)
+    list.sort_ordered(mut delays)
+    let n = list.len(delays)
+    let jitter = delays[n - 1 - n / 20] - delays[0]
+    let mut gaps: List[i64] = list.new()
+    for i in 1 .. list.len(track.states) {
+        list.push(mut gaps, track.states[i].time - track.states[i - 1].time)
+    }
+    list.sort_ordered(mut gaps)
+    let interval = if list.len(gaps) == 0 {
+        0i64
+    } else {
+        gaps[(list.len(gaps) - 1) / 2]
+    }
+    delays[0] + order.clamp((jitter / 1000 + 1) * 1000 + interval, floor, 250000)
+}
+
+fn observe(mut p: Playback, peer: u32, tick: u32, data: Bytes, arrival: u64) {
+    let time: i64 = int.narrow((int.widen(tick) : u64) * 1000000 / p.rate)
+    let mut at = 0u64
+    while at < list.len(p.tracks) && p.tracks[at].peer != peer {
+        at += 1
+    }
+    if at == list.len(p.tracks) {
+        list.push(
+            mut p.tracks,
+            Track(peer, states: list.new(), transits: list.new(), origin: 0, cursor: None),
+        )
+    }
+    if list.len(p.tracks[at].states) > 0 && p.tracks[at].states[0].time > time {
+        p.tracks[
+            at
+        ] = Track(peer, states: list.new(), transits: list.new(), origin: 0, cursor: None)
+    }
+    let mut i = 0u64
+    while i < list.len(p.tracks[at].states) && p.tracks[at].states[i].time < time {
+        i += 1
+    }
+    let newest = i == list.len(p.tracks[at].states)
+    let point = Point(time, data: clone(data))
+    if !newest && p.tracks[at].states[i].time == time {
+        p.tracks[at].states[i] = take point
+        return
+    }
+    std.list.insert(mut p.tracks[at].states, i, take point)
+    if list.len(p.tracks[at].states) > 64 {
+        let _ = std.list.remove(mut p.tracks[at].states, 0)
+    }
+    if newest {
+        list.push(mut p.tracks[at].transits, (int.narrow(arrival) : i64) - time)
+        if list.len(p.tracks[at].transits) > 64 {
+            let _ = std.list.remove(mut p.tracks[at].transits, 0)
+        }
+        p.tracks[at].origin = origin(p.tracks[at], p.floor)
+    }
+}
+
+fn sample_track(mut track: Track, now_us: u64) -> RoomSample {
+    let mut now = now_us
+    if let Some((previous, _)) = track.cursor {
+        now = order.max(previous, now)
+    }
+    let mut at = (int.narrow(now) : i64) - track.origin
+    if let Some((previous, media)) = track.cursor {
+        let elapsed: i64 = int.narrow(now - previous)
+        let slew = elapsed / 10
+        at = order.clamp(at, media + elapsed - slew, media + elapsed + slew)
+    }
+    track.cursor = Some((now, at))
+    let mut i = 0u64
+    while i + 1 < list.len(track.states) && track.states[i + 1].time <= at {
+        i += 1
+    }
+    let lo = track.states[i].time
+    let mut j = i
+    let mut fraction = 0.0f64
+    let mut past_us = 0u64
+    if at > lo {
+        if i + 1 < list.len(track.states) {
+            j += 1
+            let elapsed: f64 = float.from_int(at - lo)
+            let span: f64 = float.from_int(track.states[j].time - lo)
+            fraction = elapsed / span
+        } else {
+            past_us = int.narrow(at - lo)
+        }
+    }
+    RoomSample(
+        before: clone(track.states[i].data),
+        after: clone(track.states[j].data),
+        fraction,
+        past_us,
+        stale: past_us > 250000,
+    )
+}
+
+pub fn room_sample(
+    mut s: ClientState,
+    handle: u32,
+    id: u64,
+    peer: u32,
+    now_us: u64,
+) -> Option[RoomSample] {
+    for i in 0 .. list.len(s.subs) {
+        if s.subs[i].handle != handle {
+            continue
+        }
+        if let Some(mut p) = s.subs[i].playback {
+            if p.id != id {
+                return None
+            }
+            for j in 0 .. list.len(p.tracks) {
+                if p.tracks[j].peer == peer {
+                    return Some(sample_track(mut p.tracks[j], now_us))
+                }
+            }
+        }
+    }
+    None
+}
