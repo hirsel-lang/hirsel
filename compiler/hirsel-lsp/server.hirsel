@@ -401,6 +401,105 @@ fn workspace_dir(root: Dir, root_path: String) -> Dir waits {
     root
 }
 
+fn publish_problem(out: Stdout, mut st: State, message: String) -> Result[(), WriteError] waits {
+    let mut item = "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"severity\":1,\"source\":\"hirsel\",\"message\":"
+    std.json.push_quoted(mut item, message)
+    string.push(mut item, "}")
+    let mut next_published: List[String] = list.new()
+    for doc in st.docs {
+        if let Some(_) = strip_prefix(doc.path, st.root_path) {
+            let params = diagnostics.publish_params(doc.uri, Some(doc.version), [clone(item)])
+            protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
+            list.push(mut next_published, clone(doc.uri))
+        }
+    }
+    for old_uri in st.published {
+        if !has_string(next_published, old_uri) {
+            let params = diagnostics.publish_params(old_uri, None, list.new())
+            protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
+        }
+    }
+    st.published = take next_published
+    st.diag_items = list.new()
+    Ok(())
+}
+
+fn parent_dir(p: String) -> Option[String] {
+    let pb = string.as_bytes(p)
+    let mut i = list.len(pb)
+    while i > 1 {
+        i -= 1
+        if pb[i] == b'/' {
+            return Some(clone(string.slice(p, 0, i)))
+        }
+    }
+    None
+}
+
+fn exists(root: Dir, rel: String) -> bool waits {
+    if let Ok(_) = std.dir.stat(root, rel) {
+        true
+    } else {
+        false
+    }
+}
+
+// Without a client root, the workspace is the nearest directory above the document
+// holding a manifest that Dir(".") reaches.
+fn infer_root(root: Dir, doc: String) -> String waits {
+    let Some(dir) = parent_dir(doc) else {
+        return clone(doc)
+    }
+    let mut cwd: Option[String] = None
+    let mut at = clone(dir)
+    loop {
+        if let Some(rel) = strip_prefix(doc, at) {
+            if exists(root, rel) {
+                cwd = Some(clone(at))
+                break
+            }
+        }
+        let Some(up) = parent_dir(at) else {
+            break
+        }
+        at = up
+    }
+    let mut d = clone(dir)
+    loop {
+        if let Some(c) = view cwd {
+            let Some(rel) = strip_prefix(d, c) else {
+                break
+            }
+            let manifest = if string.is_empty(rel) {
+                "hirsel.hcfg"
+            } else {
+                diagnostics.join_path(rel, "hirsel.hcfg")
+            }
+            if exists(root, manifest) {
+                return d
+            }
+        } else {
+            let pb = string.as_bytes(d)
+            let n = list.len(pb)
+            let mut i = n
+            while i > 0 {
+                i -= 1
+                if pb[i] == b'/' && i + 1 < n {
+                    let rel = clone(string.slice(d, i + 1, n))
+                    if exists(root, diagnostics.join_path(rel, "hirsel.hcfg")) {
+                        return clone(d)
+                    }
+                }
+            }
+        }
+        let Some(up) = parent_dir(d) else {
+            break
+        }
+        d = up
+    }
+    dir
+}
+
 fn refresh_open(
     root: Dir,
     out: Stdout,
@@ -419,6 +518,10 @@ fn refresh_open(
             read_optional_file(root, "hirsel.hcfg")
         }
         let root_lock = read_optional_file(root, "hirsel.lock")
+        if option.is_none(root_lock) && !list.is_empty(st.members) {
+            let message = "hirsel.lock is missing. Run hirsel lock . in \(st.root_path) to refresh package analysis."
+            return publish_problem(out, mut st, message)
+        }
         workspace.open(mut prov, build_workspace(root, st), take root_manifest, take root_lock)
         opened = true
     } else if let Some((dir, inner)) = member_for_path(st, changed_path) {
@@ -571,6 +674,35 @@ fn handle_initialize(mut st: State, params: std.json.Json) -> bool {
     true
 }
 
+fn cancel_pending(r: protocol.StreamReader, id_raw: String) -> bool {
+    for take body in protocol.buffered(r) {
+        let Ok(text) = string.from_utf8(take body) else {
+            continue
+        }
+        region reg {
+            let Ok(msg) = std.json.parse(reg, text) else {
+                continue
+            }
+            let Some(m) = jfield(msg, "method") else {
+                continue
+            }
+            if jstr(m) != Some("$/cancelRequest") {
+                continue
+            }
+            let Some(pv) = jfield(msg, "params") else {
+                continue
+            }
+            let Some(iv) = jfield(pv, "id") else {
+                continue
+            }
+            if jraw_id(iv) == Some(clone(id_raw)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir) -> Result[u8, String] waits {
     let mut r = protocol.reader()
     let mut st = initial()
@@ -658,6 +790,8 @@ pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir) -> Result[u8, Str
                         protocol.write_frame(out, protocol.json_result(id_raw, "null")) ?=> |_| "stdout write failed"
                     } else if method == "initialize" {
                         protocol.write_frame(out, protocol.json_error(id_raw, -32600, "Invalid request")) ?=> |_| "stdout write failed"
+                    } else if cancel_pending(r, id_raw) {
+                        protocol.write_frame(out, protocol.json_error(id_raw, -32800, "Request cancelled")) ?=> |_| "stdout write failed"
                     } else if let Some(pv) = jfield(msg, "params") {
                         let answer = if method == "textDocument/codeAction" {
                             Some(editor.code_actions(pv, prov, st.root_path, st.docs, st.diag_items, st.encoding, st.caps, st.generation))
@@ -713,6 +847,9 @@ pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir) -> Result[u8, Str
                                         match find_doc(st.docs, path) {
                                             Some(idx) => { st.docs[idx] = take doc },
                                             None => { list.push(mut st.docs, take doc) },
+                                        }
+                                        if string.is_empty(st.root_path) {
+                                            st.root_path = infer_root(root, path)
                                         }
                                         refresh_open(root, out, mut st, mut prov, mut opened, path, take raw) ?=> |_| "stdout write failed"
                                     }
