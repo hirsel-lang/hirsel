@@ -277,9 +277,14 @@ def directory(driver, root, client):
     print("export & admit local: non-clobber export, checksum guard, store reuse and supplied export", flush=True)
 
 
-def loopback(root):
+def tls_peer(root):
     peer = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     peer.set_alpn_protocols(["http/1.1"])
+    peer.load_cert_chain(root / "peer.pem", root / "peer.key")
+    return peer
+
+
+def make_certificate(root):
     key, cert = root / "peer.key", root / "peer.pem"
     subprocess.run(["openssl", "req", "-new", "-x509", "-nodes", "-days", "1",
                     "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -287,8 +292,12 @@ def loopback(root):
                     "-addext", "basicConstraints=critical,CA:FALSE",
                     "-addext", "extendedKeyUsage=serverAuth",
                     "-keyout", key, "-out", cert], check=True, capture_output=True)
-    peer.load_cert_chain(cert, key)
-    return peer, cert.read_bytes()
+    return cert.read_bytes()
+
+
+def loopback(root):
+    roots = make_certificate(root)
+    return tls_peer(root), roots
 
 
 def reply(status, body=b"", *headers, length=True):
@@ -361,7 +370,7 @@ def exchange(binary, work, peer, listeners, args, script, expected):
 
 
 def online(driver, root, client, test):
-    peer, roots = loopback(root)
+    roots = make_certificate(root)
     binary = download_binary(driver, root, client, roots)
     work = root / "isolated"
     work.mkdir()
@@ -370,14 +379,38 @@ def online(driver, root, client, test):
         result = offline(binary, work, "published", url, str(len(BODY)), SHA)
         assert (result.returncode, result.stdout, result.stderr) == (0, b"published\n", b""), result
         print("published: exact GitHub archive and redirect query, no network or child exec", flush=True)
+    if test is mirror:
+        (root / "stranger").mkdir()
+        make_certificate(root / "stranger")
     (work / "ca.pem").write_bytes(roots)
+    # Keep both the TLS listeners and the socket ownership table private to this
+    # fixture. No other host job can race the expected child on either port.
+    cmd = ["bwrap", "--unshare-net", "--die-with-parent", "--clearenv", "--proc", "/proc",
+           "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", "/usr", "/usr",
+           "--ro-bind", __file__, "/tools/tests/installer_download.py",
+           "--ro-bind", ROOT / "tools/loopback_peer.py", "/tools/loopback_peer.py",
+           "--ro-bind", root, "/case", "--bind", work, "/case/isolated", "--chdir", "/tools/tests"]
+    for path in ("/lib", "/lib64", "/etc/ld.so.cache"):
+        if Path(path).exists():
+            cmd.extend(["--ro-bind", path, path])
+    subprocess.run([*cmd, "--", "/usr/bin/python3", "-B", "-c",
+                    "import installer_download as f, sys\nf.run_peers(sys.argv[1])", test.__name__],
+                   check=True)
+
+
+def run_peers(case):
+    test = {"mirror": mirror, "redirects": redirects}[case]
+    root = Path("/case")
+    binary, work = root / "install-consumer", root / "isolated"
+    peer, roots = tls_peer(root), (work / "ca.pem").read_bytes()
     with socket.create_server(("127.0.0.1", 0)) as first, socket.create_server(("127.0.0.1", 0)) as other:
         def run(args, script, expected):
             exchange(binary, work, peer, (first, other), args, script, expected)
 
         partial = work / "partial"
         if test is mirror:
-            stranger, ungranted = loopback(root)
+            stranger = tls_peer(root / "stranger")
+            ungranted = (root / "stranger/peer.pem").read_bytes()
             partial.write_bytes(PREFIX)
             args = ["mirror", origin(first), str(len(BODY)), SHA, f"{origin(first)}/{TAG}/{NAME}"]
             (work / "ca.pem").write_bytes(ungranted)
