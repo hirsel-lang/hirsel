@@ -8,11 +8,16 @@ with retained Buck event logs to check fresh ignored-body evidence for HEAD.
 import argparse
 import ast
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 
@@ -51,10 +56,14 @@ def workspace_files(root):
             if (root / name).is_file()}
 
 
-def buck_rules(path):
-    for node in ast.parse(path.read_text(), filename=str(path)).body:
+def buck_rules_text(text, filename='<BUCK>'):
+    for node in ast.parse(text, filename=filename).body:
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
             yield node.value.func.id, {item.arg: item.value for item in node.value.keywords}
+
+
+def buck_rules(path):
+    yield from buck_rules_text(path.read_text(), filename=str(path))
 
 
 def literal(attrs, name, default=None):
@@ -345,7 +354,10 @@ def hirsel_problems(root, files):
 
 
 def hirsel_test_sources(manifest, root):
-    data = hcfg.projected(manifest, projections=hcfg.projection_path(root))
+    if os.environ.get('HIRSEL_CONFIG_EXPORTER') and not hcfg.projection_path(root).is_file():
+        data = hcfg.project(manifest)
+    else:
+        data = hcfg.projected(manifest, projections=hcfg.projection_path(root))
     value = data['value']
     if data['root'] == 'pkg_v1.VectorTests':
         tests = value['tests']
@@ -492,19 +504,156 @@ def spawns(source, quoted_name):
             and re.search(r'\b(?:Command::new|hirsel_test_platform::process::command)\s*\(', blank_rust(source)))
 
 
+def cargo_hirsel_tests(root):
+    """Synthesize Cargo workspace `hirsel_test` targets directly from Cargo.toml without Buck."""
+    manifest = root / 'Cargo.toml'
+    if not manifest.is_file():
+        return []
+    workspace = tomllib.loads(manifest.read_text()).get('workspace')
+    if not isinstance(workspace, dict) or not workspace.get('members'):
+        return []
+    excludes = {path.resolve() for pat in workspace.get('exclude', ()) for path in root.glob(pat)}
+    members = sorted({path.resolve() for pat in workspace['members'] for path in root.glob(pat)
+                      if (path / 'Cargo.toml').is_file() and path.resolve() not in excludes})
+    rules = []
+
+    def add(name, src):
+        rules.append(('hirsel_test', {'name': ast.Constant(name),
+                                      'crate_root': ast.Constant(src.relative_to(root).as_posix())}))
+
+    for pkg_dir in members:
+        data = tomllib.loads((pkg_dir / 'Cargo.toml').read_text())
+        pkg = data.get('package')
+        if not isinstance(pkg, dict) or 'name' not in pkg:
+            continue
+        name = pkg['name']
+        prefix = 'hirsel-cli' if name == 'hirsel-cli-bin' else name
+        lib = data.get('lib')
+        if lib is None and pkg.get('autolib', True) and (pkg_dir / 'src/lib.rs').is_file():
+            lib = {'path': 'src/lib.rs'}
+        if isinstance(lib, dict) and lib.get('test', True):
+            src = pkg_dir / lib.get('path', 'src/lib.rs')
+            if src.is_file():
+                add('hirsel-intern-id-salt' if name == 'hirsel-intern' else f'{name}-unittest', src)
+        bins = list(data.get('bin', ()))
+        seen_bins = {(pkg_dir / b['path']).resolve() for b in bins if 'path' in b}
+        if pkg.get('autobins', True):
+            main_rs = pkg_dir / 'src/main.rs'
+            if main_rs.is_file() and main_rs.resolve() not in seen_bins:
+                bins.append({'name': name, 'path': 'src/main.rs'})
+            if (pkg_dir / 'src/bin').is_dir():
+                for path in sorted((pkg_dir / 'src/bin').iterdir()):
+                    if path.is_file() and path.suffix == '.rs' and path.resolve() not in seen_bins:
+                        bins.append({'name': path.stem, 'path': path.relative_to(pkg_dir).as_posix()})
+                    elif path.is_dir() and (path / 'main.rs').is_file() and (path / 'main.rs').resolve() not in seen_bins:
+                        bins.append({'name': path.name, 'path': (path / 'main.rs').relative_to(pkg_dir).as_posix()})
+        for entry in bins:
+            if entry.get('test', True):
+                src = pkg_dir / entry.get('path', f"src/bin/{entry['name']}.rs")
+                if src.is_file():
+                    add(f"{prefix}-bin-{entry['name']}-unittest", src)
+        tests = list(data.get('test', ()))
+        seen_tests = {(pkg_dir / t['path']).resolve() for t in tests if 'path' in t}
+        if pkg.get('autotests', True) and (pkg_dir / 'tests').is_dir():
+            for path in sorted((pkg_dir / 'tests').iterdir()):
+                if path.is_file() and path.suffix == '.rs' and path.resolve() not in seen_tests:
+                    tests.append({'name': path.stem, 'path': path.relative_to(pkg_dir).as_posix()})
+                elif path.is_dir() and (path / 'main.rs').is_file() and (path / 'main.rs').resolve() not in seen_tests:
+                    tests.append({'name': path.name, 'path': (path / 'main.rs').relative_to(pkg_dir).as_posix()})
+        for entry in tests:
+            if entry.get('test', True):
+                src = pkg_dir / entry.get('path', f"tests/{entry['name']}.rs")
+                if src.is_file():
+                    add(f"{prefix}-test-{entry['name']}", src)
+    return rules
+
+
+def generator_root_rules(root):
+    """Render pure-Python Buck gate targets in memory when root BUCK has not been generated."""
+    if root.resolve() != ROOT.resolve() or not (root / 'tools/buck2/starlark_emit.py').is_file():
+        return []
+    import core_gates
+    import distribution_gates
+    import generated
+    import python_gates
+    import runner_gates
+    import starlark_emit
+
+    reads = generated.Reads(root)
+    slots = distribution_gates.archive_slots(reads)
+    out = []
+    python_gates.python_gates(out, reads, root)
+    core_gates.core_gates(
+        out, starlark_emit.call, starlark_emit.Raw, reads, lambda *a, **kw: [],
+        json.loads(reads.text(root / 'tools/buck2/test-sizes.json')),
+        json.loads(reads.text(root / 'tools/buck2/action-sizes.json'))['special_requests'],
+    )
+    starlark_emit.emit_native_driver_and_llvm_gates(out, '')
+    starlark_emit.emit_core_and_tool_script_gates(
+        out, '',
+        lambda: distribution_gates.distribution_gates(out, starlark_emit.call, starlark_emit.Raw, reads, slots),
+        lambda: runner_gates.runner_gates(out),
+    )
+    return list(buck_rules_text('\n'.join(out), filename='<generated-root-BUCK>'))
+
+
+@contextmanager
+def ensure_projections(root):
+    """Use existing projections or HIRSEL_CONFIG_EXPORTER; fall back to the zero-import Direct exporter."""
+    if os.environ.get('HIRSEL_CONFIG_EXPORTER') or hcfg.projection_path(root).is_file():
+        yield
+        return
+    if root.resolve() != ROOT.resolve() or not (root / 'tools/self-hosting/config_export.py').is_file():
+        yield
+        return
+    self_hosting = str(root / 'tools/self-hosting')
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    if self_hosting not in sys.path:
+        sys.path.insert(0, self_hosting)
+    from tools.compiler_cycle import development
+    from tools.compiler_cycle.errors import Refused
+    try:
+        if not development.state_path().is_dir():
+            yield
+            return
+    except Refused:
+        yield
+        return
+    import config_export
+    previous = os.environ.get('HIRSEL_CONFIG_PROJECTIONS')
+    with tempfile.TemporaryDirectory(prefix='hirsel-test-runners-proj-') as tmp:
+        work = Path(tmp)
+        config_export.build_development(work / 'dev')
+        binding = work / 'dev/binding.json'
+        binding_sha = hashlib.sha256(binding.read_bytes()).hexdigest()
+        projections = work / 'projections.json'
+        config_export.project_corpus(binding, binding_sha, projections, root=root)
+        os.environ['HIRSEL_CONFIG_PROJECTIONS'] = str(projections)
+        try:
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop('HIRSEL_CONFIG_PROJECTIONS', None)
+            else:
+                os.environ['HIRSEL_CONFIG_PROJECTIONS'] = previous
+
+
 def problems(root, registrations=None):
     files = workspace_files(root)
-    if not (root / 'BUCK').is_file():
-        return ['BUCK is missing. Run python3 tools/buck2/sync.py --if-stale.']
-    rules = list(buck_rules(root / 'BUCK'))
-    for path in sorted(files):
-        if path.name == 'BUCK' and path != root / 'BUCK':
-            rules.extend(buck_rules(path))
-    runners = python_runners(root, rules)
-    findings = [f'{path.relative_to(root)} (Python tests without a runner)'
-                for path in sorted(files - runners) if path.suffix == '.py' and python_tests(path)]
-    findings.extend(rust_problems(root, files, rules, registrations))
-    findings.extend(hirsel_problems(root, files))
+    with ensure_projections(root):
+        if (root / 'BUCK').is_file():
+            rules = list(buck_rules(root / 'BUCK'))
+        else:
+            rules = cargo_hirsel_tests(root) + generator_root_rules(root)
+        for path in sorted(files):
+            if path.name == 'BUCK' and path != root / 'BUCK':
+                rules.extend(buck_rules(path))
+        runners = python_runners(root, rules)
+        findings = [f'{path.relative_to(root)} (Python tests without a runner)'
+                    for path in sorted(files - runners) if path.suffix == '.py' and python_tests(path)]
+        findings.extend(rust_problems(root, files, rules, registrations))
+        findings.extend(hirsel_problems(root, files))
     return sorted(findings)
 
 

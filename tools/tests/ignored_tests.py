@@ -189,6 +189,27 @@ subprocess.run([harness, '--exact', 'installed', '--ignored'], check=True)
             buck.write('hirsel_script_test(script="//tools/fuzz:test_cases.py", data=[])\n')
         self.assertEqual(runners.problems(self.root), [])
 
+    def test_buck_free_checkout_checks_cargo_python_and_hirsel_tests(self):
+        (self.root / 'BUCK').unlink()
+        self.write('Cargo.toml', '[workspace]\nmembers = ["crates/*"]\n')
+        self.write('crates/example/Cargo.toml', '[package]\nname = "example"\nversion = "0.1.0"\n')
+        self.write('crates/example/src/lib.rs', '#[test]\nfn unit() {}\n')
+        self.write('crates/example/tests/it.rs', '#[test]\n#[ignore]\nfn ignored_it() {}\n')
+        self.write('crates/unlisted/src/orphan.rs', '#[test]\nfn orphan() {}\n')
+        self.write('tools/test_unwired.py', 'def test_unwired(): pass\n')
+        self.write('orphan.hirsel', '@test\nfn stray() {}\n')
+        self.assertEqual(runners.problems(self.root), [
+            'crates/example/tests/it.rs::ignored_it (ignored, no runner passes --ignored)',
+            'crates/unlisted/src/orphan.rs (#[test] file no harness compiles)',
+            'orphan.hirsel (@test outside [tests.sources])',
+            'tools/test_unwired.py (Python tests without a runner)',
+        ])
+        self.write('.github/workflows/ci.yml', 'jobs:\n  t:\n    steps:\n      - run: python3 tools/test_unwired.py\n')
+        self.write('crates/example/tests/it.rs', '#[test]\nfn ok_it() {}\n')
+        (self.root / 'crates/unlisted/src/orphan.rs').unlink()
+        (self.root / 'orphan.hirsel').unlink()
+        self.assertEqual(runners.problems(self.root), [])
+
 
 if __name__ == '__main__':
     unittest.main()

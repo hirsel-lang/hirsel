@@ -9,6 +9,16 @@ from starlark_emit import Raw, call, starlark
 
 
 def python_gates(out, reads, root):
+    out.append("\n" + call("hirsel_script_test", name="test-filter", script="tools/tests/test_filter.py",
+                           data=["tools/test-filter", "tools/consumers", "//tools/buck2:event_logs.py",
+                                 "//tools/buck2:stall_watch.py", "//tools/buck2:generated.py"]))
+    out.append("\n" + call("hirsel_script_test", name="test-consumers", script="tools/tests/consumers.py",
+                           args=["-v"],
+                           data=Raw('["tools/consumers", "tools/capped", '
+                                    '"//tools/buck2:sync.py", "//tools/buck2:starlark_emit.py", "//tools/buck2:host_test_timing.py", "//tools/buck2:runner_gates.py", "//tools/buck2:test_inputs.py", '
+                                    '"//tools/buck2:core_gates.py", "//tools/buck2:distribution_gates.py", "//tools/buck2:python_gates.py", '
+                                    '"//tools/buck2:generated.py", "//tools/buck2:action_sizes_from_log.py", '
+                                    '"//tools/buck2:test_sizes_from_usage.py", "//tools/buck2:test_requirements.bzl"]')))
     out.append("\n" + call("hirsel_script_test", name="test-source-updates", script="tools/tests/source_updates.py",
                             data=[], host=True, needs_llvm=False, files_env={"HIRSEL_PREPARED_INSTALL": "//:hirsel-repro"}))
     out.append("\n" + call("hirsel_script_test", name="test-runner-subscriptions",

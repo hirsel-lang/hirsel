@@ -478,17 +478,6 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                             src=".buck2/hirsel-config-export/hirsel-config-export"))
     out.append("\n" + call("export_file", name="reviewed-http1-bundle", src="core/tests/decoder-corpus/http1.json", visibility=["PUBLIC"]))
     out.append("\n" + call("hirsel_core_image", name="hirsel-core-image", srcs=Raw('glob(["core/core/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"], exclude = ["core/std/tests/**"])')))
-    out.append("\n" + call("hirsel_script_test", name="test-filter", script="tools/tests/test_filter.py",
-                           data=["tools/test-filter", "tools/consumers", "//tools/buck2:event_logs.py",
-                                 "//tools/buck2:stall_watch.py", "//tools/buck2:generated.py"]))
-    out.append("\n" + call("hirsel_script_test", name="test-consumers", script="tools/tests/consumers.py",
-                           args=["-v"],
-                           data=Raw('["tools/consumers", "tools/capped", '
-                                    '"//tools/buck2:sync.py", "//tools/buck2:starlark_emit.py", "//tools/buck2:host_test_timing.py", "//tools/buck2:runner_gates.py", "//tools/buck2:test_inputs.py", '
-                                    '"//tools/buck2:core_gates.py", "//tools/buck2:distribution_gates.py", "//tools/buck2:python_gates.py", '
-                                    '"//tools/buck2:generated.py", "//tools/buck2:action_sizes_from_log.py", '
-                                    '"//tools/buck2:test_sizes_from_usage.py", "//tools/buck2:test_requirements.bzl"]')))
-
     python_gates(out, READS, ROOT)
 
     def label(package_id: str) -> str:
