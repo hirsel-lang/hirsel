@@ -6,11 +6,10 @@ use crate::editor_cache::{Callable, Check, FieldTypes};
 use hirsel_core_ids::DefPath;
 use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
 use hirsel_core_resolve::{
-    BinderKind, DefinitionId, DefinitionKind, ModuleId, NameIndex, Namespace, Resolution,
-    ResolutionScratch, Target,
+    BinderKind, DefinitionId, DefinitionKind, ModuleId, NameIndex, Namespace, Resolution, Target,
 };
-use hirsel_core_syntax::{Item, NodeId, NodeKind, Span, Symbol, Token, TokenKind, parse_bytes};
-use std::collections::{BTreeMap, BTreeSet};
+use hirsel_core_syntax::{Item, NodeId, NodeKind, Span, Symbol, Token, TokenKind};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Runs the closed `hirsel.lsp-format.v1` program, returning its payload after the status byte.
@@ -127,28 +126,51 @@ pub fn complete(
     let index = graph.index;
     let file = graph.files.get(file_id)?;
     let source = std::str::from_utf8(source).ok()?;
-    let tokens = &file.syntax.tree.tokens;
-    let split = tokens.partition_point(|token| token.span.start < offset);
-    // Keep the receiver, dot and partial name, plus any preceding path.
-    let first = tokens[..split.saturating_sub(3)]
+    let all = &file.syntax.tree.tokens;
+    let split = all.partition_point(|token| token.span.start < offset);
+    let anchor = all[..split].iter().rposition(|t| !t.kind.is_trivia());
+    // Keep the previous token, receiver, dot and partial name, plus any preceding path.
+    let first = all[..anchor.unwrap_or(0).min(split.saturating_sub(3))]
         .iter()
         .rposition(|t| !matches!(t.kind, TokenKind::Ident | TokenKind::Dot))
         .map_or(0, |i| i + 1);
-    let tokens = &tokens[first..tokens.len().min(split + 1)];
-    type Cursor = (usize, usize, Option<(usize, usize)>);
-    let (start, end, receiver): Cursor =
-        project(format, (7u8, offset as usize, cursor_tokens(tokens)))?;
+    let tokens = &all[first..all.len().min(split + 1)];
+    let low = tokens.first().map_or(offset, |t| t.span.start.min(offset));
+    let owner = file
+        .syntax
+        .items()
+        .enumerate()
+        .find(|(_, item)| item.file_offset <= offset && offset <= item.range.end);
+    let named = |kind: &dyn std::fmt::Debug, lo: u32, hi: u32| {
+        (format!("{kind:?}"), lo as usize, hi as usize)
+    };
+    let nodes: Vec<_> = owner
+        .iter()
+        .flat_map(|&(_, item)| {
+            item.range.nodes.clone().map(NodeId).filter_map(move |id| {
+                let node = item.tree.node(id);
+                let span = absolute(item, node.origin.span);
+                (span.start <= offset && low <= span.end)
+                    .then(|| named(&node.kind, span.start, span.end))
+            })
+        })
+        .collect();
+    let lexemes: Vec<_> = tokens
+        .iter()
+        .map(|t| named(&t.kind, t.span.start, t.span.end))
+        .collect();
+    let text = source.get(low as usize..offset as usize)?;
+    type Cursor = (usize, usize, Option<(usize, usize)>, u8);
+    let (start, end, receiver, slot): Cursor = project(
+        format,
+        (7u8, offset as usize, lexemes, nodes, low as usize, text),
+    )?;
     let prefix = source.get(start..offset as usize)?;
     let span = Span {
         start: start.try_into().ok()?,
         end: end.try_into().ok()?,
     };
-    let owner = file
-        .syntax
-        .items()
-        .enumerate()
-        .find(|(_, item)| item.file_offset <= span.start && span.start <= item.range.end);
-    let scope = owner.and_then(|(i, item)| lexical_scope(graph, file_id, i, item, span));
+    let scope = owner.and_then(|(i, item)| visible_scope(graph, file_id, i, item, span, slot));
     let namespace = scope.as_ref().map_or(Namespace::Value, |s| s.namespace);
     let mut query = Query {
         graph,
@@ -414,94 +436,52 @@ struct Scope {
     binders: Vec<(String, (u32, u32))>,
 }
 
-// A synthetic path makes the parser recover an incomplete cursor token. A
-// second probe resolves the item's candidate binders at that exact use site,
-// so lexical scopes remain owned by the normal resolver.
-fn lexical_scope(
+// The op 7 slot picks the namespace; the resolver's exported scopes give the binders reached there.
+fn visible_scope(
     graph: &Graph<'_>,
     file: usize,
     ordinal: usize,
     item: Item<'_>,
     cursor: Span,
+    slot: u8,
 ) -> Option<Scope> {
-    let file = &graph.files[file];
-    let mut probe = item.source_text().to_owned();
-    let relative = cursor.start.checked_sub(item.file_offset)?;
-    let end = cursor.end.checked_sub(item.file_offset)?;
-    probe.get(relative as usize..end as usize)?;
-    probe.replace_range(relative as usize..end as usize, "hirsel_editor_cursor");
-    let mut index = graph.index.clone();
-    let mode = if index.module_is_foreign(file.module) {
-        hirsel_core_syntax::ParseMode::Foreign
-    } else {
-        hirsel_core_syntax::ParseMode::Source
+    let namespace = match slot {
+        1 => Namespace::Value,
+        2 => Namespace::Type,
+        _ => return None,
     };
-    let parsed = parse_bytes(probe.as_bytes(), mode, Arc::make_mut(&mut index.symbols));
-    let patched = parsed.syntax.items().next()?;
-    let (span, namespace) = patched
-        .range
-        .nodes
-        .clone()
-        .map(NodeId)
-        .filter_map(|id| {
-            let node = patched.tree.node(id);
-            let namespace = match node.kind {
-                NodeKind::Path => Namespace::Value,
-                NodeKind::TypePath => Namespace::Type,
-                _ => return None,
-            };
-            let span = node.origin.span;
-            (span.start <= relative && relative < span.end).then_some((span, namespace))
-        })
-        .min_by_key(|(span, _)| span.end - span.start)?;
-    let mut scratch = ResolutionScratch::default();
-    let resolution = scratch.resolve(&index, file.module, file.file, ordinal as u32, patched);
-    let candidates = resolution
+    let relative = Span {
+        start: cursor.start.checked_sub(item.file_offset)?,
+        end: cursor.end.checked_sub(item.file_offset)?,
+    };
+    let resolution = graph.resolutions.get(file)?.get(ordinal)?;
+    let mut reached = BTreeMap::new();
+    if !resolution
         .binders
         .iter()
-        .filter(|binder| match namespace {
-            Namespace::Type => binder.kind == BinderKind::TypeParameter,
-            Namespace::Value => matches!(binder.kind, BinderKind::Local | BinderKind::Parameter),
-        })
-        .map(|binder| index.symbols.text(binder.name))
-        .collect::<BTreeSet<_>>();
-    if candidates.is_empty() {
-        return Some(Scope {
-            namespace,
-            binders: Vec::new(),
-        });
+        .any(|binder| binder.site.span == relative)
+    {
+        for entry in &resolution.visible {
+            if entry.namespace == namespace
+                && entry.span.start <= relative.start
+                && relative.start < entry.span.end
+            {
+                reached.insert(graph.index.symbols.text(entry.name), entry.binder);
+            }
+        }
     }
-    let candidates = format!(
-        "({},)",
-        candidates.into_iter().collect::<Vec<_>>().join(", ")
-    );
-    let start = span.start + patched.file_offset;
-    let stop = span.end + patched.file_offset;
-    probe.replace_range(start as usize..stop as usize, &candidates);
-    let verified = parse_bytes(probe.as_bytes(), mode, Arc::make_mut(&mut index.symbols));
-    let verified = verified.syntax.items().next()?;
-    let actual = scratch.resolve(&index, file.module, file.file, ordinal as u32, verified);
-    let binders = actual
-        .names
-        .iter()
-        .filter_map(|usage| {
-            let at = verified.tree.node(usage.node).origin.span.start + verified.file_offset;
-            if at <= start || at as usize >= start as usize + candidates.len() {
-                return None;
-            }
-            let Target::Binder(id) = usage.target else {
-                return None;
+    let binders = reached
+        .into_iter()
+        .filter_map(|(name, binder)| {
+            let binder = resolution.binders.get(binder? as usize)?;
+            let local = match namespace {
+                Namespace::Type => binder.kind == BinderKind::TypeParameter,
+                Namespace::Value => {
+                    matches!(binder.kind, BinderKind::Local | BinderKind::Parameter)
+                }
             };
-            let binder = actual.binders.get(id as usize)?;
-            let original = resolution.binders.get(id as usize)?;
-            if binder.name != original.name || binder.kind != original.kind {
-                return None;
-            }
-            let span = absolute(item, original.site.span);
-            Some((
-                index.symbols.text(binder.name).to_owned(),
-                (span.start, span.end),
-            ))
+            let span = absolute(item, binder.site.span);
+            local.then(|| (name.to_owned(), (span.start, span.end)))
         })
         .collect();
     Some(Scope { namespace, binders })

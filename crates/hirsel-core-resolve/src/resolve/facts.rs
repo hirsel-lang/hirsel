@@ -61,10 +61,21 @@ pub struct ResolvedUse {
     pub target: Target,
     pub projections: Span,
 }
+/// Where one installed name is in scope, as an item-relative half-open range. A later
+/// entry whose range holds a position shadows an earlier one. `binder` is `None` for a
+/// refused binding, which hides outer bindings of its name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Visible {
+    pub name: Symbol,
+    pub namespace: Namespace,
+    pub binder: Option<u32>,
+    pub span: Span,
+}
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Resolution {
     pub names: Vec<ResolvedUse>,
     pub binders: Vec<Binder>,
+    pub visible: Vec<Visible>,
     pub reads: Vec<Lookup>,
     pub diagnostics: Vec<Refusal>,
     pub resource_refusal: Option<(Site, u32)>,

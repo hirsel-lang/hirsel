@@ -622,7 +622,7 @@ fn complete_at(
     offset: u64,
     work: &mut Vec<String>,
 ) -> (Vec<u8>, Vec<Row>) {
-    let (tag, members, rows) = complete_within(state, path, offset, 100, work);
+    let (tag, members, rows) = complete_within(state, path, offset, 1 << 16, work);
     assert_eq!(tag, 0);
     (members, rows)
 }
@@ -785,22 +785,24 @@ fn workspace_completion_matches_editor_at_same_offset() {
     let app_path = root.join("app/main.hirsel");
     let lib_path = root.join("lib/main.hirsel");
     let mut lib_text = library.to_owned();
-    for (generation, (source, cursor, library_edit, coverage, expected)) in [
+    for (generation, (source, cursor, library_edit, coverage, expected, absent)) in [
         (
             "fn read(n: u64) -> u64 { dep.val }",
             "dep.val",
             None,
             1,
             &["value"][..],
+            &[][..],
         ),
-        ("fn read(n: u64) -> u64 { n }", "n", None, 0, &["n"][..]),
-        ("fn read(n: u64) -> bool { n }", "n", None, 1, &["n"][..]),
+        ("fn read(n: u64) -> u64 { n }", "n", None, 0, &["n"][..], &[][..]),
+        ("fn read(n: u64) -> bool { n }", "n", None, 1, &["n"][..], &[][..]),
         (
             "type Point { x: u64, y: u64 }\nfn read(point: Point) -> u64 { point. }",
             "point.",
             None,
             1,
             &["x", "y"][..],
+            &[][..],
         ),
         (
             "fn read(n: u64) -> u64 { dep.val }",
@@ -808,6 +810,43 @@ fn workspace_completion_matches_editor_at_same_offset() {
             Some("pub fn other() -> u64 { 2u64 }"),
             1,
             &[][..],
+            &[][..],
+        ),
+        (
+            "fn read(n: u64) -> u64 {\n    let m = n\n\n    m\n}",
+            "= n\n",
+            None,
+            0,
+            &["n", "m"][..],
+            &[][..],
+        ),
+        ("fn read(n: u64) -> u64 {\n    n\n}", "{\n", None, 0, &["n"][..], &[][..]),
+        (
+            "fn read(n: u64) -> u64 {\n    if n > 1u64 {\n        let inner = n\n    }\n\n    n\n}",
+            "}\n",
+            None,
+            0,
+            &["n"][..],
+            &["inner"][..],
+        ),
+        ("fn read(n: u64) -> u64 {\n    return n\n}", "return", None, 0, &[][..], &["n"][..]),
+        ("fn read(n: u64) -> u64 { 1u64 }", "{ ", None, 0, &[][..], &["n"][..]),
+        ("fn read[T](n: T, m: T) -> u64 { 1u64 }", "m: ", None, 0, &["T"][..], &["n"][..]),
+        (
+            "type Shape = Dot(u64) | Line(u64)\nfn read(n: Shape) -> u64 {\n    match n {\n        Dot(v) => v,\n        Line(w) => w,\n    }\n}",
+            "v,\n        ",
+            None,
+            0,
+            &[][..],
+            &["n", "v"][..],
+        ),
+        (
+            "type Shape = Dot(u64) | Line(u64)\nfn read(n: Shape) -> u64 {\n    match n {\n        Dot(v) => v,\n        Line(w) => w,\n    }\n}",
+            "Dot(v) => ",
+            None,
+            0,
+            &["v", "n"][..],
+            &["w"][..],
         ),
     ]
     .into_iter()
@@ -827,6 +866,9 @@ fn workspace_completion_matches_editor_at_same_offset() {
         let labels: Vec<_> = rows.iter().map(|row| row.0.as_str()).collect();
         for label in expected {
             assert!(labels.contains(label), "{source}: {labels:?}");
+        }
+        for label in absent {
+            assert!(!labels.contains(label), "{source}: {labels:?}");
         }
         if library_edit.is_some() {
             assert!(!labels.contains(&"value"), "{labels:?}");

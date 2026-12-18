@@ -225,6 +225,7 @@ impl ResolutionScratch {
             ),
             lost: false,
             header_start: 0,
+            visible_from: 0,
             scope_id: 0,
             next_scope: 1,
             depth: 0,

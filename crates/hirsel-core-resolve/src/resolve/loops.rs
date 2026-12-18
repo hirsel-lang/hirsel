@@ -14,7 +14,7 @@ impl<const RECORD_LOCAL: bool> Resolver<'_, '_, RECORD_LOCAL> {
             r.scratch.loops.pop();
         };
         match condition {
-            Some(condition) => self.scope(|r| {
+            Some(condition) => self.scope(self.span(body).end, |r| {
                 r.condition(condition);
                 enter(r);
             }),

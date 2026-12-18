@@ -46,6 +46,7 @@ struct Binding {
     symbol: Symbol,
     namespace: Namespace,
     previous: u32,
+    entry: u32,
 }
 pub fn resolve(
     index: &NameIndex,
@@ -74,6 +75,8 @@ struct Resolver<'a, 's, const RECORD_LOCAL: bool> {
     /// Set after a parse-failed statement in an enclosing block so bare unbound names poison instead of cascading.
     lost: bool,
     header_start: u32,
+    /// Where the bindings being installed become visible.
+    visible_from: u32,
     scope_id: u32,
     next_scope: u32,
     depth: u32,
@@ -209,7 +212,11 @@ impl<'a, const RECORD_LOCAL: bool> Resolver<'a, '_, RECORD_LOCAL> {
             target.map_or(LookupResult::Missing, LookupResult::Found),
         );
     }
-    fn scope(&mut self, f: impl FnOnce(&mut Self)) {
+    fn span(&self, n: NodeId) -> Span {
+        self.item.tree.node(n).origin.span
+    }
+    /// Bindings installed by `f` stay visible until `end`.
+    fn scope(&mut self, end: u32, f: impl FnOnce(&mut Self)) {
         let mark = self.scratch.bindings.len();
         let enclosing_header = self.header_start;
         let old = self.scope_id;
@@ -218,6 +225,7 @@ impl<'a, const RECORD_LOCAL: bool> Resolver<'a, '_, RECORD_LOCAL> {
         f(self);
         for b in self.scratch.bindings.drain(mark..).rev() {
             self.scratch.slots[Self::slot(b.symbol, b.namespace)] = b.previous;
+            self.out.visible[b.entry as usize].span.end = end;
         }
         self.header_start = enclosing_header;
         self.scope_id = old;
@@ -294,10 +302,21 @@ impl<'a, const RECORD_LOCAL: bool> Resolver<'a, '_, RECORD_LOCAL> {
     }
     fn install(&mut self, name: Symbol, ns: Namespace, id: u32) {
         let slot = Self::slot(name, ns);
+        let entry = self.out.visible.len() as u32;
+        self.out.visible.push(Visible {
+            name,
+            namespace: ns,
+            binder: (id & POISON == 0).then_some(id),
+            span: Span {
+                start: self.visible_from,
+                end: self.visible_from,
+            },
+        });
         self.scratch.bindings.push(Binding {
             symbol: name,
             namespace: ns,
             previous: self.scratch.slots[slot],
+            entry,
         });
         self.scratch.slots[slot] = id;
         self.scope_id = self.next_scope;
@@ -568,7 +587,8 @@ impl<'a, const RECORD_LOCAL: bool> Resolver<'a, '_, RECORD_LOCAL> {
         let old_loop = self.loop_base;
         self.label_base = self.scratch.labels.len();
         self.loop_base = self.scratch.loops.len();
-        self.scope(|r| {
+        let span = self.span(n);
+        self.scope(span.end, |r| {
             r.header_start = r.out.binders.len() as u32;
             let children = r.children(n);
             for &c in children {
@@ -578,6 +598,7 @@ impl<'a, const RECORD_LOCAL: bool> Resolver<'a, '_, RECORD_LOCAL> {
             }
             for &c in children {
                 if r.item.tree.node(c).kind == NodeKind::Parameters {
+                    r.visible_from = r.span(c).start;
                     for &p in r.children(c) {
                         if let Some(t) = r.item.tree.node(p).token {
                             r.bind(p, t, BinderKind::Parameter);
@@ -598,6 +619,7 @@ impl<'a, const RECORD_LOCAL: bool> Resolver<'a, '_, RECORD_LOCAL> {
         if self.item.tree.node(n).kind == NodeKind::ConditionLet {
             let c = self.children(n);
             self.visit(c[1]);
+            self.visible_from = self.span(c[1]).end;
             self.pattern(c[0]);
             if let Some(&guard) = c.get(2) {
                 self.visit(guard);
@@ -643,13 +665,13 @@ impl<'a, const RECORD_LOCAL: bool> Resolver<'a, '_, RECORD_LOCAL> {
                 | NodeKind::ScopedCallableType
                 | NodeKind::OwnCallableType => self.function(n),
                 NodeKind::TypeDecl | NodeKind::ResourceType | NodeKind::ScopedType => {
-                    self.scope(|r| {
+                    self.scope(node.origin.span.end, |r| {
                         for &child in c {
                             r.visit(child)
                         }
                     })
                 }
-                NodeKind::Block => self.scope(|r| {
+                NodeKind::Block => self.scope(node.origin.span.end, |r| {
                     let lost = r.lost;
                     for &child in c {
                         r.visit(child);
@@ -658,6 +680,7 @@ impl<'a, const RECORD_LOCAL: bool> Resolver<'a, '_, RECORD_LOCAL> {
                     r.lost = lost;
                 }),
                 NodeKind::Generic | NodeKind::RegionGeneric => {
+                    self.visible_from = node.origin.span.start;
                     self.bind(
                         n,
                         token.unwrap(),
@@ -680,11 +703,13 @@ impl<'a, const RECORD_LOCAL: bool> Resolver<'a, '_, RECORD_LOCAL> {
                     for &child in &c[1..] {
                         self.visit(child);
                     }
+                    self.visible_from = node.origin.span.end;
                     self.pattern(c[0]);
                 }
                 NodeKind::For | NodeKind::ForTake => {
                     self.visit(c[1]);
-                    self.scope(|r| {
+                    self.scope(node.origin.span.end, |r| {
+                        r.visible_from = r.span(c[2]).start;
                         r.pattern(c[0]);
                         r.scratch.loops.push(kind);
                         r.visit(c[2]);
@@ -692,7 +717,7 @@ impl<'a, const RECORD_LOCAL: bool> Resolver<'a, '_, RECORD_LOCAL> {
                     });
                 }
                 NodeKind::If => {
-                    self.scope(|r| {
+                    self.scope(self.span(c[1]).end, |r| {
                         r.condition(c[0]);
                         r.visit(c[1]);
                     });
@@ -701,14 +726,16 @@ impl<'a, const RECORD_LOCAL: bool> Resolver<'a, '_, RECORD_LOCAL> {
                     }
                 }
                 NodeKind::While | NodeKind::Loop => self.looped(kind, c),
-                NodeKind::Arm => self.scope(|r| {
+                NodeKind::Arm => self.scope(node.origin.span.end, |r| {
+                    r.visible_from = r.span(c[0]).end;
                     r.pattern(c[0]);
                     for &child in &c[1..] {
                         r.visit(child);
                     }
                 }),
-                NodeKind::Region | NodeKind::Drop => self.scope(|r| {
+                NodeKind::Region | NodeKind::Drop => self.scope(node.origin.span.end, |r| {
                     r.header_start = r.out.binders.len() as u32;
+                    r.visible_from = node.origin.span.start;
                     r.bind(
                         n,
                         token.unwrap(),
