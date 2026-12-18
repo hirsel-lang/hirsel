@@ -72,6 +72,7 @@ fn exchange(req: Request<O>, env: &mut Envelope) -> Result<(), Failure> {
         resend.extend(["--context".into(), name.clone()]);
     }
     // The catalog replaces the room, affinity, scope and allowances with the group's own.
+    // This names no reviewed seat, so the controlling catalog refuses a new placement.
     let ask = Ask::Placement(Placement {
         request: id.clone(),
         group: group.clone(),
@@ -83,6 +84,7 @@ fn exchange(req: Request<O>, env: &mut Envelope) -> Result<(), Failure> {
         scope: Vec::new(),
         net_allowances: None,
         core_allowances: None,
+        review: None,
     });
     let mut conn = target.open(authority, None)?;
     env.outcome.effect = Effect::Possible;

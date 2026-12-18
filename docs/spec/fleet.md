@@ -879,6 +879,24 @@ can request local founder placement, which also verifies its Catalog attestation
   operator ingress, which `hirsel fleet place` sends. A root group the catalog
   admitted reports `awaiting_store` until an operator Placement assigns its Place. The separate Fleet link listener denies this request. The host
   forwards it to `placement.sock` below its private state directory.
+  A new assignment is forwarded only as a reviewed seat. First the operator sends a pinned
+  `ReviewPlacementAsk(Review)`. Its children, seats and origins are each strictly ordered
+  and capped at 1,024, and the encoding is at most 1 MiB. The controlling catalog checks
+  the review and durably records it under its 16-byte parent. It answers
+  `ReviewPlacementAnswer(P0)`, where P0 is the SHA-256 of the review's canonical encoding.
+  An exact replay by the same principal returns the same P0. A different map under that
+  parent, or a child or seat that already belongs to another review, is a conflict.
+  The catalog records a First child's immutable registration admission in the same
+  transaction as that child's Store wait. This happens only when the approved request
+  matches the review exactly: same begin bytes, same principal, and the same group and
+  incarnation as its seat. Otherwise the transaction aborts. When the admitted group first
+  opens its Store, the catalog checks the Describe, release, group and assembly against the
+  admission. A mismatch aborts the open.
+  The new `PlacementAsk` must be pinned and come from the approving principal. It carries
+  `review = Some(control, parent, P0)`, exactly the catalog's stamps and `allowed = [node]`.
+  The SHA-256 of its canonical encoding, taken with `review = None`, must equal the seat's
+  command digest. Every child must be admitted, and a remote child or target is refused
+  until admission attestations exist. Moves carry no review.
   The controller commits a verdict for the 16-byte request ID. Repeating the same
   command returns that verdict, including a refusal. Reusing the ID with different
   fields returns a conflict. The Placements the controller reads in one turn commit in

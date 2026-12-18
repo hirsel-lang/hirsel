@@ -1999,7 +1999,9 @@ appears as `null` in the member's status row. The JSON mint reply also supplies 
 `invitation_id` for `hirsel fleet revoke INVITATION_ID --state DIR` before redemption. The controller allocates the node when a
 host redeems the token. Placement plans use the controlling catalog's
 `PlacementAsk` with a 16-byte request ID, a group, a Place number, an optional set of
-eligible nodes and the assignment or move action. The returned verdict identifies
+eligible nodes, the assignment or move action and an optional reviewed seat. The
+controlling catalog refuses a new assignment that names no reviewed seat (see the
+Fleet specification's operator placement). The returned verdict identifies
 the original request and the chosen node and incarnation, or the cause of refusal.
 
 `hirsel status --group NAME[@INCARNATION] [--ready] [--json]` reads one host snapshot.

@@ -29,6 +29,7 @@ def operator_wire():
             "core/programs/runner/edge-policy-schema.hirsel",
             "core/programs/platform/operator.hirsel",
             "core/programs/platform/operator-cut-pin.hirsel",
+            "core/programs/platform/operator-placement-review.hirsel",
             "core/core/places.hirsel",
             "core/programs/store/restore-plan.hirsel",
             "core/programs/store/restore-cut-output.hirsel",

@@ -195,6 +195,9 @@ bounded_list!(super::AppHostedOffer, 256);
 bounded_list!(super::RouteParticipant, (super::MAX_FRAME / 57) as u32);
 bounded_list!(super::RouteMark, (super::MAX_FRAME / 61) as u32);
 bounded_list!(super::EdgeFeedName, 1);
+bounded_list!(super::ReviewChild, 1024);
+bounded_list!(super::ReviewSeat, 1024);
+bounded_list!(super::ReviewOrigin, 1024);
 bounded_list!(
     (super::FleetOrigin, Vec<u8>, u64),
     (super::MAX_FRAME / 109) as u32

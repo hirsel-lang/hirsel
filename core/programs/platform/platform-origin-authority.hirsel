@@ -1,0 +1,578 @@
+// Reviewed first placement. The controlling Catalog durably records an operator-approved
+// review map before any of its children is submitted. An approved fresh registration that
+// the map gates First records its registration admission in the same transaction as its
+// Store wait. A new placement is forwarded only for a reviewed seat whose children are
+// all admitted, by the approving operator, with exactly the reviewed stamped command.
+
+pub type PlacementReviewRow: codec + send {
+    digest: Inline[u8, 32],
+    review: operator.Review,
+    principal: OperatorIdentity
+}
+
+pub type RegistrationAdmission: codec + send {
+    parent: Bytes,
+    digest: Inline[u8, 32],
+    group: launcher.Group,
+    assembly: Bytes,
+    release: (Bytes, Bytes)
+}
+
+const REVIEW_LIST_MAX: u64 = 1024u64
+
+const REVIEW_BYTES_MAX: u64 = 1048576u64
+
+type BeginFacts {
+    request: Bytes,
+    name: String,
+    registers: bool,
+    origins: Option[(operator.OriginRole, List[(operator.FleetOrigin, Bytes, u64)])]
+}
+
+fn begin_facts(begin: Bytes) -> Option[BeginFacts] {
+    let Some(ask) = operator.decode_ask(begin) else {
+        return None
+    }
+    match ask {
+        BeginAsk(id, target, ..) => Some(BeginFacts(
+            request: clone(id),
+            name: clone(target.name),
+            registers: false,
+            origins: None,
+        )),
+        RegisterAsk(id, _, _, _, _, target, _) => Some(BeginFacts(
+            request: clone(id),
+            name: clone(target.name),
+            registers: true,
+            origins: None,
+        )),
+        OriginBeginAsk(id, target, _, _, _, _, _, role, origins) => Some(BeginFacts(
+            request: clone(id),
+            name: clone(target.name),
+            registers: false,
+            origins: Some((role, clone(origins))),
+        )),
+        OriginRegisterAsk(id, _, _, _, _, target, _, role, origins) => Some(BeginFacts(
+            request: clone(id),
+            name: clone(target.name),
+            registers: true,
+            origins: Some((role, clone(origins))),
+        )),
+        _ => None,
+    }
+}
+
+fn same_store(a: operator.CatalogStore, b: operator.CatalogStore) -> bool {
+    a.hi == b.hi && a.lo == b.lo
+}
+
+fn store_of(id: store.StoreId) -> operator.CatalogStore {
+    operator.CatalogStore(hi: id.hi, lo: id.lo)
+}
+
+fn same_child_key(a: operator.ChildKey, b: operator.ChildKey) -> bool {
+    same_store(a.issuer, b.issuer) && a.request == b.request
+}
+
+fn child_before(a: operator.ChildKey, b: operator.ChildKey) -> bool {
+    if a.issuer.hi != b.issuer.hi {
+        return a.issuer.hi < b.issuer.hi
+    }
+    if a.issuer.lo != b.issuer.lo {
+        return a.issuer.lo < b.issuer.lo
+    }
+    order.compare(a.request, b.request) == Less
+}
+
+fn reviewed_child(review: operator.Review, key: operator.ChildKey) -> Option[operator.ReviewChild] {
+    for child in review.children {
+        if same_child_key(child.key, key) {
+            return Some(clone(child))
+        }
+    }
+    None
+}
+
+fn reviewed_seat(review: operator.Review, request: Bytes) -> Option[operator.ReviewSeat] {
+    for seat in review.seats {
+        if seat.placement_request == request {
+            return Some(clone(seat))
+        }
+    }
+    None
+}
+
+fn check_children(review: operator.Review) -> Result[(), String] {
+    let n = list.len(review.children)
+    if n == 0 || n > REVIEW_LIST_MAX {
+        return Error("a review names 1 to 1024 children")
+    }
+    for i in 0 .. n {
+        let child = view review.children[i]
+        if list.len(child.key.request) != 16 || child.node == 0 {
+            return Error("a child needs a 16-byte request and a node")
+        }
+        if i > 0 && !child_before(review.children[i - 1].key, child.key) {
+            return Error("children are not strictly ordered")
+        }
+        let Some(facts) = begin_facts(child.begin) else {
+            return Error("a child begin is not one deployment request")
+        }
+        if facts.request != child.key.request {
+            return Error("a child begin names another request")
+        }
+        if let FirstGate = child.gate {
+            if !facts.registers {
+                return Error("only a registration passes a First gate")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_seats(review: operator.Review) -> Result[(), String] {
+    let n = list.len(review.seats)
+    if n > REVIEW_LIST_MAX {
+        return Error("a review names at most 1024 seats")
+    }
+    for i in 0 .. n {
+        let seat = view review.seats[i]
+        let target = view seat.target
+        if list.len(seat.placement_request) != 16 || seat.place == 0 || target.node == 0 {
+            return Error("a seat needs a 16-byte request, a Place and a node")
+        }
+        if i > 0
+            && order.compare(review.seats[i - 1].placement_request, seat.placement_request)
+                != Less {
+            return Error("seats are not strictly ordered")
+        }
+        let name_bytes = string.byte_len(target.group.name)
+        if name_bytes == 0 || name_bytes > 128 || target.group.incarnation == 0 {
+            return Error("a seat target needs a group name and incarnation")
+        }
+        if list.len(target.release.0) != 32 || list.len(target.release.1) != 32 {
+            return Error("a seat release is two 32-byte digests")
+        }
+        if !same_store(seat.scope.owner, review.control) {
+            return Error("the controlling Catalog owns every reviewed scope")
+        }
+        let expected = operator.encode_horizon_scope(
+            HorizonGroupScope(string.from(target.group.name), target.group.incarnation),
+        )
+        if seat.scope.raw != expected {
+            return Error("a seat scope differs from its target group")
+        }
+        if !same_store(target.catalog, seat.admission.issuer) {
+            return Error("a seat target lives at its admission child's Catalog")
+        }
+        if option.is_some(seat.existing) {
+            return Error("a retained winner cannot be reviewed before the assignment cut")
+        }
+        let Some(admission) = reviewed_child(review, seat.admission) else {
+            return Error("a seat admission names no reviewed child")
+        }
+        let Some(facts) = begin_facts(admission.begin) else {
+            return Error("a seat admission is not one deployment request")
+        }
+        if facts.name != target.group.name {
+            return Error("a seat admission deploys another group")
+        }
+    }
+    Ok(())
+}
+
+fn origin_covered(
+    review: operator.Review,
+    child: operator.ChildKey,
+    role: operator.OriginRole,
+    digest: Inline[u8, 32],
+) -> bool {
+    for origin in review.origins {
+        if plan_bytes(origin.digest) == plan_bytes(digest) {
+            return match role {
+                OriginFront => same_child_key(origin.front, child),
+                OriginBirth => same_child_key(origin.birth, child),
+            }
+        }
+    }
+    false
+}
+
+fn origin_child_has(
+    review: operator.Review,
+    key: operator.ChildKey,
+    role: operator.OriginRole,
+    origin: operator.ReviewOrigin,
+    seat: operator.ReviewSeat,
+) -> bool {
+    let Some(child) = reviewed_child(review, key) else {
+        return false
+    }
+    let Some(facts) = begin_facts(child.begin) else {
+        return false
+    }
+    let Some((found, set)) = view facts.origins else {
+        return false
+    }
+    if plan_bytes(found) != plan_bytes(role) {
+        return false
+    }
+    for (o, scope, place) in set {
+        if plan_bytes(operator.origin_digest(o)) == plan_bytes(origin.digest) {
+            return scope == seat.scope.raw && place == seat.place
+        }
+    }
+    false
+}
+
+fn check_review_origins(review: operator.Review) -> Result[(), String] {
+    let n = list.len(review.origins)
+    if n > REVIEW_LIST_MAX {
+        return Error("a review names at most 1024 origins")
+    }
+    for i in 0 .. n {
+        let origin = view review.origins[i]
+        if i > 0
+            && order.compare(plan_bytes(review.origins[i - 1].digest), plan_bytes(origin.digest))
+                != Less {
+            return Error("origins are not strictly ordered")
+        }
+        if list.len(origin.key) == 0 || list.len(origin.key) > 128 {
+            return Error("an origin directory key is 1 to 128 bytes")
+        }
+        let Some(seat) = reviewed_seat(review, origin.seat_request) else {
+            return Error("an origin names no reviewed seat")
+        }
+        if !origin_child_has(review, origin.front, OriginFront, origin, seat)
+            || !origin_child_has(review, origin.birth, OriginBirth, origin, seat) {
+            return Error("an origin's Front and birth children do not carry it")
+        }
+    }
+    for child in review.children {
+        let Some(facts) = begin_facts(child.begin) else {
+            return Error("a child begin is not one deployment request")
+        }
+        if let Some((role, set)) = view facts.origins {
+            for (o, _, _) in set {
+                if !origin_covered(review, child.key, role, operator.origin_digest(o)) {
+                    return Error("a child carries an origin outside the review")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_review(review: operator.Review, catalog: store.StoreId) -> Result[(), String] {
+    if list.len(plan_bytes(review)) > REVIEW_BYTES_MAX {
+        return Error("a review is at most 1 MiB")
+    }
+    if list.len(review.fleet) != 32 || list.len(review.parent) != 16 {
+        return Error("a review needs a 32-byte Fleet key and a 16-byte parent")
+    }
+    if !same_store(review.control, store_of(catalog)) {
+        return Error("the review names another controlling Catalog")
+    }
+    check_children(review)?
+    check_seats(review)?
+    check_review_origins(review)
+}
+
+fn review_read[K, V](h: Host, table: store.Table[K, V], key: K) -> Result[Option[V], Refused] waits {
+    st(store.get(st(store.reader(h.db))?, store.snapshot(h.db), table, key))
+}
+
+fn store_refusal(e: Refused) -> (operator.Class, String) {
+    (class_of(e), refused_text(e))
+}
+
+fn record_review(
+    mut h: Host,
+    principal: OperatorIdentity,
+    review: operator.Review,
+) -> Result[Inline[u8, 32], (operator.Class, String)] waits {
+    if let Error(why) = check_review(review, store.identity(h.db)) {
+        return Error((InvalidClass, why))
+    }
+    let digest = operator.review_digest(review)
+    match review_read(h, h.t.placement_reviews, review.parent) {
+        Ok(Some(row)) => {
+            if plan_bytes(row.digest) == plan_bytes(digest)
+                && plan_bytes(row.principal) == plan_bytes(principal) {
+                return Ok(digest)
+            }
+            return Error((ConflictClass, "the parent was reviewed with another map"))
+        },
+        Ok(None) => (),
+        Error(e) => return Error(store_refusal(e)),
+    }
+    for child in review.children {
+        match review_read(h, h.t.review_children, plan_bytes(child.key)) {
+            Ok(None) => (),
+            Ok(Some(_)) => return Error((ConflictClass, "a child belongs to another review")),
+            Error(e) => return Error(store_refusal(e)),
+        }
+    }
+    for seat in review.seats {
+        match review_read(h, h.t.review_seats, seat.placement_request) {
+            Ok(None) => (),
+            Ok(Some(_)) => return Error((ConflictClass, "a seat belongs to another review")),
+            Error(e) => return Error(store_refusal(e)),
+        }
+    }
+    let row = PlacementReviewRow(digest, review: clone(review), principal: clone(principal))
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(t), store.copy_env(row)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                let parent = view e.1.review.parent
+                if option.is_some(st(store.fetch(tx, e.0.placement_reviews, parent))?) {
+                    return Error(Exists)
+                }
+                for child in e.1.review.children {
+                    let key = plan_bytes(child.key)
+                    if option.is_some(st(store.fetch(tx, e.0.review_children, key))?) {
+                        return Error(Exists)
+                    }
+                    st(store.put(mut tx, e.0.review_children, key, clone(parent)))?
+                }
+                for seat in e.1.review.seats {
+                    let key = view seat.placement_request
+                    if option.is_some(st(store.fetch(tx, e.0.review_seats, key))?) {
+                        return Error(Exists)
+                    }
+                    st(store.put(mut tx, e.0.review_seats, key, clone(parent)))?
+                }
+                st(store.put(mut tx, e.0.placement_reviews, parent, e.1))
+            },
+        )
+    }
+    match decided(mut h, take made) {
+        Ok(()) => Ok(digest),
+        Error(Exists) => Error((ConflictClass, "the review overlaps another review")),
+        Error(e) => Error(store_refusal(e)),
+    }
+}
+
+fn review_placement(
+    mut h: Host,
+    conn: u64,
+    principal: OperatorIdentity,
+    review: operator.Review,
+) waits {
+    match record_review(mut h, principal, review) {
+        Ok(digest) => say(mut h, conn, ReviewPlacementAnswer(digest), true),
+        Error((class, why)) => refuse(mut h, conn, class, why),
+    }
+}
+
+// Runs inside the Store-wait transaction of an approved fresh registration. A reviewed
+// First child records its registration admission there; any difference from the review
+// aborts the whole transaction.
+fn admit_first(
+    mut tx: store.Tx,
+    t: Tables,
+    request: Bytes,
+    name: String,
+    g: GroupRow,
+    restored: bool,
+) -> Result[(), Refused] {
+    let (catalog, _) = store.table_identity(t.meta)
+    let key = operator.ChildKey(issuer: store_of(catalog), request: clone(request))
+    let Some(parent) = st(store.fetch(tx, t.review_children, plan_bytes(key)))? else {
+        return Ok(())
+    }
+    let Some(reviewed) = st(store.fetch(tx, t.placement_reviews, parent))? else {
+        return Error(Missing("the placement review"))
+    }
+    let Some(child) = reviewed_child(reviewed.review, key) else {
+        return Error(Missing("the reviewed child"))
+    }
+    if let InstalledGate = child.gate {
+        return Ok(())
+    }
+    if restored {
+        return Error(Denied("a reviewed first registration cannot adopt a restored Store"))
+    }
+    let Some(row) = st(store.fetch(tx, t.requests, request))? else {
+        return Error(Unknown)
+    }
+    if row.begin != child.begin {
+        return Error(Denied("the approved registration differs from its review"))
+    }
+    if plan_bytes(row.principal) != plan_bytes(OperatorPrincipal(clone(reviewed.principal))) {
+        return Error(Denied("another operator submitted the reviewed registration"))
+    }
+    let mut release: Option[(Bytes, Bytes)] = None
+    for seat in reviewed.review.seats {
+        if same_child_key(seat.admission, key) {
+            if seat.target.group.name != name || seat.target.group.incarnation != g.incarnation {
+                return Error(Denied("the registered group differs from its reviewed seat"))
+            }
+            if let Some(other) = view release {
+                if plan_bytes(other) != plan_bytes(seat.target.release) {
+                    return Error(Denied("the reviewed seats disagree on the release"))
+                }
+            }
+            release = Some(clone(seat.target.release))
+        }
+    }
+    let Some(target_release) = release else {
+        return Error(Denied("the reviewed registration has no seat"))
+    }
+    let admission = RegistrationAdmission(
+        parent: clone(parent),
+        digest: reviewed.digest,
+        group: launcher.Group(name: string.from(name), incarnation: g.incarnation),
+        assembly: clone(g.assembly),
+        release: target_release,
+    )
+    st(store.put(mut tx, t.registration_admissions, request, admission))
+}
+
+// Runs inside the first authoritative open. An admitted registration opens only with the
+// release, group and assembly its admission recorded.
+fn check_admitted_open(
+    tx: store.Tx,
+    t: Tables,
+    request: Bytes,
+    name: String,
+    g: GroupRow,
+    ready: runner.PlaceReady,
+) -> Result[(), Refused] {
+    let Some(admitted) = st(store.fetch(tx, t.registration_admissions, request))? else {
+        return Ok(())
+    }
+    if admitted.group.name != name
+        || admitted.group.incarnation != g.incarnation
+        || admitted.assembly != g.assembly {
+        return Error(Denied("the opened group differs from its registration admission"))
+    }
+    let description = runner.decode_description(ready.describe)
+        ?=> |_| Denied("the opened Store has no checked description")
+    let identity = runner.identity_digest(description) ?=> |_| Denied("invalid opened identity")
+    let assets = match g.assets {
+        Some(hash) => clone(hash),
+        None => list.new(),
+    }
+    if list.len(description.digest) != 32
+        || ready.release != runner.deployment_digest(description.digest, assets)
+        || admitted.release.0 != identity
+        || admitted.release.1 != ready.release {
+        return Error(Denied("the opened release differs from its registration admission"))
+    }
+    Ok(())
+}
+
+fn child_admitted(
+    h: Host,
+    parent: Bytes,
+    digest: Inline[u8, 32],
+    catalog: operator.CatalogStore,
+    child: operator.ReviewChild,
+) -> Result[(), (operator.Class, String)] waits {
+    if !same_store(child.key.issuer, catalog) {
+        return Error((DeniedClass, "a remote child needs an admission attestation"))
+    }
+    match child.gate {
+        FirstGate => {
+            let found = review_read(h, h.t.registration_admissions, child.key.request)
+                ?=> |e| store_refusal(e)
+            let Some(admitted) = found else {
+                return Error((DeniedClass, "a reviewed registration is not admitted"))
+            }
+            if admitted.parent != parent || plan_bytes(admitted.digest) != plan_bytes(digest) {
+                return Error((ConflictClass, "the admission belongs to another review"))
+            }
+            match group_row(h, admitted.group.name) {
+                Ok(Some(g)) if g.incarnation == admitted.group.incarnation => Ok(()),
+                Ok(_) => Error((DeniedClass, "the admitted registration is no longer current")),
+                Error(e) => Error(store_refusal(e)),
+            }
+        },
+        InstalledGate => {
+            let found = request_row(h, child.key.request) ?=> |e| store_refusal(e)
+            let Some(row) = found else {
+                return Error((DeniedClass, "a reviewed child is not installed"))
+            }
+            if row.begin != child.begin {
+                return Error((ConflictClass, "a reviewed child ran another request"))
+            }
+            match row.status {
+                Done(InstalledPhase(_, _, report)) => match report.pause {
+                    StartFailed(_) => Error((DeniedClass, "a reviewed child failed to start")),
+                    _ => Ok(()),
+                },
+                _ => Error((DeniedClass, "a reviewed child is not installed")),
+            }
+        },
+    }
+}
+
+fn reviewed_placement(
+    mut h: Host,
+    principal: OperatorIdentity,
+    command: operator.Placement,
+) -> Result[operator.Placement, (operator.Class, String)] waits {
+    let Some(named) = view command.review else {
+        return Error((DeniedClass, "a new placement needs a reviewed seat"))
+    }
+    synced(mut h) ?=> |e| store_refusal(e)
+    let catalog = store_of(store.identity(h.db))
+    if !same_store(named.control, catalog) {
+        return Error((DeniedClass, "the review belongs to another controlling Catalog"))
+    }
+    let found = review_read(h, h.t.placement_reviews, named.parent) ?=> |e| store_refusal(e)
+    let Some(row) = found else {
+        return Error((DeniedClass, "no reviewed placement map"))
+    }
+    if plan_bytes(row.digest) != plan_bytes(named.digest) {
+        return Error((ConflictClass, "the reviewed map differs"))
+    }
+    if plan_bytes(row.principal) != plan_bytes(principal) {
+        return Error((DeniedClass, "another operator approved this review"))
+    }
+    let Some(seat) = reviewed_seat(row.review, command.request) else {
+        return Error((DeniedClass, "the request is not a reviewed seat"))
+    }
+    if !same_store(seat.target.catalog, catalog) {
+        return Error((DeniedClass, "a remote target needs an admission attestation"))
+    }
+    if seat.place != command.place
+        || seat.target.group.name != command.group
+        || command.allowed != Some([seat.target.node]) {
+        return Error((DeniedClass, "the placement differs from its reviewed seat"))
+    }
+    for child in row.review.children {
+        child_admitted(h, named.parent, row.digest, catalog, child)?
+    }
+    let stamped = stamped_placement(h, command)?
+    if stamped.scope != seat.scope.raw || plan_bytes(stamped) != plan_bytes(command) {
+        return Error((DeniedClass, "the placement differs from the Catalog's stamps"))
+    }
+    if plan_bytes(operator.placement_digest(command)) != plan_bytes(seat.command_digest) {
+        return Error((DeniedClass, "the placement differs from its reviewed command"))
+    }
+    Ok(stamped)
+}
+
+fn place_reviewed(
+    mut h: Host,
+    conn: u64,
+    principal: OperatorIdentity,
+    command: operator.Placement,
+) waits {
+    if command.move_existing {
+        if option.is_some(command.review) {
+            return refuse(mut h, conn, InvalidClass, "a move names no review")
+        }
+        return forward_placement(mut h, conn, command)
+    }
+    match reviewed_placement(mut h, principal, command) {
+        Ok(take stamped) => queue_placement(mut h, conn, take stamped),
+        Error((class, why)) => refuse(mut h, conn, class, why),
+    }
+}

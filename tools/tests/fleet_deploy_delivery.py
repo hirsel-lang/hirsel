@@ -219,10 +219,11 @@ def place_host(control, catalog, group, place, expected="taken", *, target=2):
     def request():
         request_id = uuid4().bytes
         # The Catalog replaces this placeholder room (Process = 1), affinity (None = 0),
-        # and empty horizon scope with the group's own. Request no network or core allowances.
+        # and empty horizon scope with the group's own. Request no network or core allowances
+        # and name no reviewed seat (None = 0).
         body = (struct.pack("<I", 32) + field(request_id) + field(group.encode())
                 + struct.pack("<QIIQ?II", place, 1, 1, target, False, 1, 0) + field(b"")
-                + struct.pack("<II", 0, 0))
+                + struct.pack("<III", 0, 0, 0))
         pinned = struct.pack("<I", 11) + catalog + field(body)
         for unauthorized in (body, pinned):
             denied = exchange(control / "fleet-link.sock", unauthorized)
