@@ -383,7 +383,7 @@ impl Driver {
             }
             modules.push(output.syntax);
         }
-        meter.finish_parse::<MEASURE>(trace_work, sources.len(), &parsed_files, &modules);
+        parse_cache::finish::<MEASURE>(meter, trace_work, sources.len(), &parsed_files, &modules);
         drop(parse);
         let _check = meter::trace::span("check");
         meter::trace::count("driver checks", 1);

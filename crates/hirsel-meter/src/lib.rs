@@ -340,34 +340,6 @@ pub struct Meter {
     pub result: Measurements,
 }
 impl Meter {
-    pub fn finish_parse<const MEASURE: bool>(
-        &mut self,
-        trace_work: bool,
-        files: usize,
-        parsed_files: &[(usize, usize)],
-        modules: &[std::sync::Arc<hirsel_core_syntax::SyntaxFile>],
-    ) {
-        self.finish("parse");
-        if trace_work {
-            let parsed_bytes: usize = parsed_files.iter().map(|&(_, bytes)| bytes).sum();
-            trace::parse_work(parsed_bytes, parsed_files.len(), files - parsed_files.len());
-        }
-        if MEASURE {
-            for &(file, bytes) in parsed_files {
-                self.result.source_bytes += bytes as u64;
-                self.result.tokens += modules[file]
-                    .tree
-                    .tokens
-                    .iter()
-                    .filter(|token| {
-                        !token.kind.is_trivia() && token.kind != hirsel_core_syntax::TokenKind::Eof
-                    })
-                    .count() as u64;
-            }
-            self.finish("front/input counts");
-        }
-    }
-
     pub fn new(count: bool) -> Self {
         let mut result = Measurements::default();
         let counter = if count {

@@ -350,6 +350,38 @@ impl Source<'_> {
     }
 }
 
+pub(super) fn finish<const MEASURE: bool>(
+    meter: &mut crate::Meter,
+    trace_work: bool,
+    files: usize,
+    parsed_files: &[(usize, usize)],
+    modules: &[Arc<SyntaxFile>],
+) {
+    meter.finish("parse");
+    if trace_work {
+        let parsed_bytes = parsed_files.iter().map(|&(_, bytes)| bytes).sum();
+        crate::meter::trace::parse_work(
+            parsed_bytes,
+            parsed_files.len(),
+            files - parsed_files.len(),
+        );
+    }
+    if MEASURE {
+        for &(file, bytes) in parsed_files {
+            meter.result.source_bytes += bytes as u64;
+            meter.result.tokens += modules[file]
+                .tree
+                .tokens
+                .iter()
+                .filter(|token| {
+                    !token.kind.is_trivia() && token.kind != hirsel_core_syntax::TokenKind::Eof
+                })
+                .count() as u64;
+        }
+        meter.finish("front/input counts");
+    }
+}
+
 /// Parse misses with file-local symbols, then attach every file in source
 /// order. The ordered attachment owns cache aging, eviction and symbol IDs.
 pub(super) fn parse_sources(
