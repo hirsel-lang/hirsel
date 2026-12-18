@@ -56,13 +56,23 @@ STAGE_SHELL = (
     'echo "$peak" > "$3"; exit $rc')
 GOOD = ('good', b'fn twice(x: i64) -> i64 { x + x }\nfn main() -> i64 { twice(21) }\n', 42)
 BAD = ('bad', b'fn f() -> u8 { 256u8 }\n', 'exit 65: main:1:16: literal out of range for u8')
-# Writes to a standard output whose reader has gone: the write reports an error, and the run goes
-# on to exit 3 rather than die of SIGPIPE. The frozen compiler's WriteError has no fields to read.
+# Writes to a standard output whose reader has gone: the write reports Closed, and the run goes on
+# to exit 3 rather than die of SIGPIPE; any other write error exits 4.
 PIPE = ('pipe', b'fn main(out: Stdout) -> Result[(), Exit] waits {\n'
         b'    match stdout.write_bytes(out, string.into_bytes(string.from("abcd"))) {\n'
         b'        Ok(()) => Ok(()),\n'
-        b'        Error(_) => Error(Exit(status: 3)),\n'
+        b'        Error(e) => match e.error { Closed => Error(Exit(status: 3)), _ => Error(Exit(status: 4)) },\n'
         b'    }\n}\n', 3)
+# A compiler whose WriteError is a primitive without fields refuses PIPE with exactly this; it can
+# only run LEGACY_PIPE, which cannot tell Closed from other errors, so its pipe stage is unqualified.
+PRIMITIVE_WRITE_ERROR = 'stage pipe: exit 65: main:4:29: field access needs a record, found WriteError'
+LEGACY_PIPE = ('pipe-legacy', b'fn main(out: Stdout) -> Result[(), Exit] waits {\n'
+                      b'    match stdout.write_bytes(out, string.into_bytes(string.from("abcd"))) {\n'
+                      b'        Ok(()) => Ok(()),\n'
+                      b'        Error(_) => Error(Exit(status: 3)),\n'
+                      b'    }\n}\n', 3)
+# Exits as a program whose write reported an error other than Closed; the pipe verdict must refuse it.
+WRONG_ERROR = ('wrong-error', b'fn main() -> Result[(), Exit] { Error(Exit(status: 4)) }\n', 4)
 
 
 class Refused(Exception):
@@ -320,8 +330,36 @@ def identical(a, b):
                 return True
 
 
+def closed_pipe(work, spec, compiler, expected, kit, runtime, empty, memory_max, runtime_max):
+    """Lay out `spec` and run it with a standard output whose reader has gone; returns
+    (layout, rc, run, stderr bytes)."""
+    name, source, _ = spec
+    layout = run_stage(work, name, compiler, expected, program_input(kit, source, work / 'input' / name, runtime),
+                       memory_max, runtime_max)
+    store, program, _ = _store(work, f'{name}-run', layout['output'], layout['produced'])
+    gone, pipe = os.pipe()
+    os.close(gone)
+    try:
+        rc, run = _sandboxed(store, f'{name}-run', program, {'stdin': str(empty), 'sha256': sha256(empty),
+                                                             'args': [], 'producer': runtime}, memory_max, runtime_max,
+                             stdout=pipe)
+    finally:
+        os.close(pipe)
+        program.unlink()
+    return layout, rc, run, (store / 'stderr').stat().st_size
+
+
+def pipe_verdict(name, rc, said):
+    """A closed standard output must report Closed: exit 3 and no diagnostic."""
+    if rc == 4:
+        raise Refused(f'program {name}: a write error other than Closed on a closed standard output (exit 4)')
+    if rc != 3 or said:
+        raise Refused(f'program {name}: exit {rc} on a closed standard output, expected 3 and no diagnostic')
+
+
 def programs(work, compiler, expected, kit, runtime, memory_max, runtime_max, log):
-    """`compiler` lays out the good program, which must return its code, and refuses the bad one."""
+    """`compiler` lays out the good program, which must return its code, the pipe probe, which must report
+    Closed, and the wrong-error program, which the pipe verdict must refuse; and it refuses the bad one."""
     work = Path(work)
     records = {}
     name, source, code = GOOD
@@ -339,23 +377,34 @@ def programs(work, compiler, expected, kit, runtime, memory_max, runtime_max, lo
         raise Refused(f'program {name}: exit {rc}, expected {code} and no output')
     records[name] = dict(layout, run=run)
     log(f'program {name}: laid out {layout["produced"]} ({layout["bytes"]} bytes), returned {rc}')
-    name, source, code = PIPE
-    layout = run_stage(work, name, compiler, expected, program_input(kit, source, work / 'input' / name, runtime),
-                       memory_max, runtime_max)
-    store, program, _ = _store(work, f'{name}-run', layout['output'], layout['produced'])
-    gone, pipe = os.pipe()
-    os.close(gone)
+
+    def closed(spec):
+        return closed_pipe(work, spec, compiler, expected, kit, runtime, empty, memory_max, runtime_max)
+
     try:
-        rc, run = _sandboxed(store, f'{name}-run', program, {'stdin': str(empty), 'sha256': sha256(empty),
-                                                             'args': [], 'producer': runtime}, memory_max, runtime_max,
-                             stdout=pipe)
-    finally:
-        os.close(pipe)
-        program.unlink()
-    if rc != code or (store / 'stderr').stat().st_size:
-        raise Refused(f'program {name}: exit {rc} on a closed standard output, expected {code} and no diagnostic')
-    records[name] = dict(layout, run=run)
-    log(f'program {name}: laid out {layout["produced"]} ({layout["bytes"]} bytes), returned {rc} on a closed pipe')
+        layout, rc, run, said = closed(PIPE)
+        pipe_verdict('pipe', rc, said)
+        records['pipe'] = dict(layout, run=run, qualified=True)
+        log(f'program pipe: laid out {layout["produced"]} ({layout["bytes"]} bytes), returned {rc} on a closed pipe')
+    except Refused as refused:
+        if str(refused) != PRIMITIVE_WRITE_ERROR:
+            raise
+        layout, rc, run, said = closed(LEGACY_PIPE)
+        records['pipe'] = dict(layout, run=run, exit=rc, stderr_bytes=said, qualified=False,
+                               unqualified=f'legacy: {refused}')
+        log(f'program pipe: UNQUALIFIED (legacy): {refused}; the legacy probe {layout["produced"]} '
+            f'returned {rc} on a closed pipe')
+    name = WRONG_ERROR[0]
+    layout, rc, run, said = closed(WRONG_ERROR)
+    try:
+        pipe_verdict(name, rc, said)
+    except Refused as refused:
+        if 'a write error other than Closed' not in str(refused):
+            raise Refused(f'program {name}: refused for another reason: {refused}') from None
+        records[name] = dict(layout, run=run, refused=str(refused))
+        log(f'program {name}: {refused}')
+    else:
+        raise Refused(f'program {name}: passed the pipe verdict')
     name, source, refusal = BAD
     try:
         run_stage(work, name, compiler, expected, program_input(kit, source, work / 'input' / name, runtime),
@@ -412,6 +461,7 @@ def bootstrap(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', ru
         (work / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
         raise Refused('no fixed point: ' + ', '.join(p for p, same in receipt['compared'].items() if not same))
     receipt['programs'] = programs(work, *outputs['c3'], kit, inputs['target'], memory_max, runtime_max, log)
+    receipt['qualified'] = receipt['programs']['pipe']['qualified']
     (work / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
     return receipt
 
@@ -590,8 +640,11 @@ def main(argv=None):
         if args.command == 'controls':
             controls(args, kit)
         else:
-            bootstrap(args.seed.resolve(), args.seed_sha256, args.work.resolve(), kit, args.package.resolve(),
-                      args.memory_max, args.runtime_max)
+            receipt = bootstrap(args.seed.resolve(), args.seed_sha256, args.work.resolve(), kit,
+                                args.package.resolve(), args.memory_max, args.runtime_max)
+            if not receipt['qualified']:
+                print(f'bootstrap: UNQUALIFIED: {receipt["programs"]["pipe"]["unqualified"]}', file=sys.stderr)
+                return 2
     except (Refused, OSError, ValueError) as refusal:
         print(f'bootstrap: {refusal}', file=sys.stderr)
         return 1
