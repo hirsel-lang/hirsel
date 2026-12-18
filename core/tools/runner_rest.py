@@ -10,7 +10,7 @@ import tempfile
 import time
 
 from case_progress import run_case
-from store_crash_tests import CRASH_LIMIT, checked, run_crashes
+from fault_fixture import checked
 from store_tests import place_fixture
 
 
@@ -111,6 +111,7 @@ def no_secret_at_rest(args, work, engine, selection, row):
 
 
 def crash_part(args, root, work, engine, name, inputs_path, stop_cases, part):
+    from store_crash_tests import CRASH_LIMIT, run_crashes
     build = work / name
     build.mkdir()
     cases = {

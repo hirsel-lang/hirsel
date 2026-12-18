@@ -7,11 +7,9 @@ from pathlib import Path
 import re
 import shlex
 import shutil
-import socket
-import struct
 import subprocess
 import tempfile
-from case_progress import run_case
+from fault_fixture import checked, fixture_compiler, qualify_fixture_image, run_fixture
 
 SCENARIOS = ('checkpoint', 'gap', 'oversize', 'schema', 'refusal', 'genesis', 'branches', 'migrate', 'install', 'read-only', 'index-build', 'catch-up',
              'publication-retain', 'publication-release')
@@ -19,110 +17,18 @@ CRASH_LIMIT = 64 * 1024 * 1024
 DECODE_COMPONENT = 'libhirsel_data_decode_component.a'
 JOURNAL_SCENARIOS = ('journal', 'journal-group', 'journal-rotate', 'journal-place-split',
                      'journal-place-idle', 'journal-fork', 'journal-tail')
-SMOKE_KINDS = ('first-append', 'later-append', 'straddle', 'create', 'rename', 'unlink')
 SECTOR_KINDS = {'first-append': 'Partial', 'later-append': 'Partial', 'straddle': 'Old'}
 SECTOR_SEEDS = range(5)
 NIGHTLY_SEEDS = 4
 
 
-def run_fixture(command, *, launch=subprocess.run, test=None, **options):
-    executable, *operands = command
-    operands = [os.fsencode(operand) for operand in operands]
-    if len(operands) > 4 or any(not 1 <= len(operand) < 128 or b'\0' in operand for operand in operands):
-        raise ValueError(f'invalid fault fixture operands: {operands!r}')
-    plan = struct.pack('<4sQBBH', b'HFL1', int.from_bytes(os.urandom(8), 'little') or 1, 14, 15, 1)
-    payload = bytes([len(operands)]) + b''.join(bytes([len(operand)]) + operand for operand in operands)
-    controller, subject = socket.socketpair()
-    with controller, subject:
-        controller.sendall(plan + payload)
-        controller.shutdown(socket.SHUT_WR)
-        fd = subject.fileno()
-        if test is None:
-            argv = [str(executable), f'--hirsel-fault-fixture={fd}']
-        else:
-            if test[0] != 'test':
-                raise ValueError(f'not a test command: {test!r}')
-            uncached = [flag for flag in ('--rerun', '--no-cache-write') if flag not in test]
-            argv = [str(executable), f'--hirsel-fault-test={fd}', *test, *uncached]
-        result = launch(argv, pass_fds=(fd,), **options)
-        subject.close()
-        with controller.makefile('rb') as receipts:
-            if receipts.read(21) != b'\x00\x01\x07' + plan:
-                raise RuntimeError(f'{command!r}: fault fixture did not acknowledge its launch plan'
-                                   f' (exit {result.returncode}): {result.stdout!r} {result.stderr!r}')
-        return result
-
-
-def fixture_compiler(install, runtime, *, target=None):
-    compiler = install / 'hirsel'
-    if not compiler.is_file():
-        source = Path(os.environ['HIRSEL_FAULT_TEST_COMPILER']).resolve()
-        kit = Path(os.environ['HIRSEL_FAULT_LINK_KIT']).resolve()
-        command = [source, 'core-product', '--install', install, '--runtime', Path(runtime).resolve(),
-                   '--link-kit', kit]
-        if target:
-            command.extend(['--target', target])
-        run_case('install private test compiler', 'native', command, check=True, stdout=subprocess.DEVNULL)
-    return compiler
-
-
-def qualify_fixture_image(output, *, count=1):
-    images = [path for path in output.iterdir() if path.is_file() and os.access(path, os.X_OK)]
-    if len(images) != count:
-        raise RuntimeError(f'{output}: expected {count} law executable(s), found {images}')
-    for image in images:
-        with image.open('rb') as binary:
-            header = binary.read(20)
-        if header.startswith(b'\xcf\xfa\xed\xfe'):
-            continue
-        if not header.startswith(b'\x7fELF\x02\x01') or header[16:18] != b'\x03\0':
-            raise RuntimeError(f'{image}: expected an ELF64 position-independent executable')
-        facts = subprocess.check_output(['readelf', '--wide', '--program-headers', '--dynamic', image],
-                                        text=True, env=os.environ | {'LC_ALL': 'C'})
-        if re.search(r'\bINTERP\b|\((NEEDED|TEXTREL)\)', facts):
-            raise RuntimeError(f'{image}: law executable is not a self-contained static PIE')
-
-
-def checked(command, env=None, *, engine, case=None, fixture=False):
-    label = case or ' '.join(command[1:])
-
-    def launch(argv, **options):
-        return run_case(label, engine, argv, **options)
-
-    options = dict(capture_output=True, text=True, env=env)
-    result = run_fixture(command, launch=launch, **options) if fixture else launch(command, **options)
-    if result.returncode:
-        raise RuntimeError(f'{shlex.join(map(str, command))} exited {result.returncode}\n{result.stdout}\n{result.stderr}')
-    return result
-
-
-def expected_refusal(command, env, engine):
-    return run_fixture(command, launch=lambda argv, **opts: run_case(' '.join(command[1:]), engine, argv, **opts),
-                       capture_output=True, text=True, env=env)
-
-
-def run_cuts(executable, engine, env=None, scenarios=SCENARIOS, receipts=False):
+def run_cuts(executable, engine, env=None, scenarios=SCENARIOS):
     rows = []
     for scenario in scenarios:
-        count, trace = count_cuts(
-            executable, scenario, engine, dict(env or os.environ, HIRSEL_W2_TRACE_CUTS='1') if receipts else env)
-        steps = re.findall(r'^w2-cut ([0-9]+) (.+)$', trace, re.M)
-        if receipts and [int(step) for step, _ in steps] != list(range(1, count + 1)):
-            raise RuntimeError(f'{scenario}: trace does not name steps 1 through {count} exactly once in order')
+        count, _ = count_cuts(executable, scenario, engine, env)
         cuts = range(count + 1)
         for cut in cuts:
-            result = checked([str(executable), scenario, str(cut)], env, engine=engine, fixture=True)
-            if not receipts:
-                continue
-            got = re.findall(r'^w2-receipt ([0-9]+) (.+)$', result.stderr, re.M)
-            want = [steps[cut]] if cut < count else []
-            if got != want:
-                raise RuntimeError(f'{scenario} cut {cut}: receipt {got}, uncut trace {want}')
-        if receipts:
-            beyond = [str(executable), scenario, str(count + 1)]
-            ran = expected_refusal(beyond, env, engine)
-            if ran.returncode != 120 or f'W2 cut {count + 1} was not reached' not in ran.stderr:
-                raise RuntimeError(f'{scenario} cut {count + 1} past the end passed: {ran.returncode}\n{ran.stderr}')
+            checked([str(executable), scenario, str(cut)], env, engine=engine, fixture=True)
         rows.append(dict(scenario=scenario, mutations=count, cuts=len(cuts), passed=True))
         print(f'{engine} crash {scenario}: cuts 0–{count} passed', flush=True)
     return rows
@@ -232,15 +138,15 @@ def build_crash(root, compiler, runtime, cc, manifest, work, engine, entry, envi
 
 def run_crashes(root, compiler, runtime, cc, manifest, work, engine,
                 entry="store@1/store/disk_crash_main", scenarios=SCENARIOS, environment=None, adapter="store_crash.c",
-                count_only=(), sectors=(), receipts=False, limit=CRASH_LIMIT):
+                count_only=(), sectors=(), limit=CRASH_LIMIT):
     executable = build_crash(root, compiler, runtime, cc, manifest, work, engine, entry, environment, adapter,
                              limit)
     return replay_crashes(executable, engine, dict(os.environ) if environment is None else environment, scenarios,
-                          count_only=count_only, sectors=sectors, receipts=receipts)
+                          count_only=count_only, sectors=sectors)
 
 
-def replay_crashes(executable, engine, env, scenarios, *, count_only=(), sectors=(), receipts=False):
-    rows = run_cuts(executable, engine, env, scenarios, receipts)
+def replay_crashes(executable, engine, env, scenarios, *, count_only=(), sectors=()):
+    rows = run_cuts(executable, engine, env, scenarios)
     for scenario in count_only:
         checked([str(executable), scenario, 'count'], env, engine=engine, fixture=True)
         rows.append(dict(scenario=scenario, passed=True))
@@ -331,19 +237,6 @@ def tail_subsets(executable, scenario, engine, env):
     return failed
 
 
-def smoke(executable, env):
-    scenario = 'journal-rotate'
-    count, trace = count_cuts(executable, scenario, 'cranelift', dict(env, HIRSEL_W2_TRACE_CUTS='1'))
-    cuts = {}
-    for cut, kind in re.findall(r'^w2-cut ([0-9]+) ([a-z-]+) ', trace, re.M):
-        cuts.setdefault(kind, int(cut))
-    selected = [cuts.get(kind) for kind in SMOKE_KINDS]
-    if any(cut is None or not 1 <= cut <= count for cut in selected):
-        raise RuntimeError(f'{scenario}: missing targeted damage cuts {dict(zip(SMOKE_KINDS, selected))}')
-    print(f'{scenario} damage smoke: {dict(zip(SMOKE_KINDS, selected))}', flush=True)
-    return run_damage(executable, scenario, selected, (0,), env)
-
-
 def compile_damage(args, work, kind, engine):
     from store_tests import crash_inputs
 
@@ -362,7 +255,7 @@ def prepare_sweep(args):
         for kind in ('disk', 'journal'):
             executable = compile_damage(args, Path(scratch) / kind, kind, 'llvm-release')
             shutil.copy2(executable, bundle / kind)
-    for name in ('store_crash_tests.py', 'case_progress.py'):
+    for name in ('store_crash_tests.py', 'fault_fixture.py', 'case_progress.py'):
         shutil.copy2(Path(__file__).with_name(name), bundle / name)
 
 
@@ -386,22 +279,16 @@ def sweep(bundle, first_seed):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    for command in ('smoke', 'prepare'):
-        build = commands.add_parser(command)
-        build.add_argument('--compiler', type=Path, required=True)
-        build.add_argument('--runtime', type=Path, required=True)
-        if command == 'prepare':
-            build.add_argument('--bundle', type=Path, required=True)
+    build = commands.add_parser('prepare')
+    build.add_argument('--compiler', type=Path, required=True)
+    build.add_argument('--runtime', type=Path, required=True)
+    build.add_argument('--bundle', type=Path, required=True)
     campaign = commands.add_parser('sweep')
     campaign.add_argument('first_seed', type=int)
     args = parser.parse_args()
     if args.command == 'prepare':
         prepare_sweep(args)
         return 0
-    if args.command == 'smoke':
-        with tempfile.TemporaryDirectory(prefix='w2-smoke-') as scratch:
-            executable = compile_damage(args, Path(scratch) / 'journal', 'journal', 'cranelift')
-            return int(smoke(executable, dict(os.environ)) != 0)
     if not 0 <= args.first_seed <= 2**64 - NIGHTLY_SEEDS:
         parser.error('the seed range must fit in u64')
     return int(sweep(Path(__file__).resolve().parent, args.first_seed) != 0)

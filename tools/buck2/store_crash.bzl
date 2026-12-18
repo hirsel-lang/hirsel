@@ -54,7 +54,7 @@ def hirsel_store_crash(name, backend, entry, limit, data, corpus = "disk"):
         entry = entry,
         limit = limit,
         data = data + native.glob(["core/vendor/**", "core/std/**", "core/core/**", "crates/hirsel-core-rt/include/**"]) + [
-            "core/tools/store_crash.c", "core/tools/fault_fixture.h", crash_tests, case_progress,
+            "core/tools/store_crash.c", "core/tools/fault_fixture.h", "core/tools/fault_fixture.py", crash_tests, case_progress,
             "core/tools/store_tests.py", "core/tools/std_native.py", "core/tools/contract_exec.py",
             "core/tools/std_contracts.py", "tools/loopback_peer.py", "//tools/lib:hcfg.py", "//tools/lib:__init__.py",
             "//tools/toolchain-dist:hcfg.py",

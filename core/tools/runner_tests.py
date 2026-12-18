@@ -550,7 +550,7 @@ def native_run(args, engine, inputs_path, store, prefix, cc=None, runtime=None, 
     if fault is None:
         result = launch(command, env=env, capture_output=True, text=True)
     else:
-        from store_crash_tests import fixture_compiler, qualify_fixture_image, run_fixture
+        from fault_fixture import fixture_compiler, qualify_fixture_image, run_fixture
 
         compiler = fixture_compiler(store.parent / 'fault-install', args.runtime)
         libexec = compiler.parent / 'libexec/hirsel'

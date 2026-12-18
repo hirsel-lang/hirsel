@@ -23,7 +23,7 @@ from runner_host import (
     wait_ready,
     welcome_n_place,
 )
-from store_crash_tests import checked
+from fault_fixture import checked
 from store_r6 import manifest_exists, select_manifest
 from store_tests import place_fixture, runner_manifest as manifest
 

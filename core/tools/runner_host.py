@@ -16,7 +16,7 @@ from urllib.request import urlopen
 
 from case_progress import run_case
 from store_tests import inputs, place_fixture
-from store_crash_tests import checked
+from fault_fixture import checked
 
 
 def t1_release_identity(raw, expected_allowance):

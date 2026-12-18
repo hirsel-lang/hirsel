@@ -535,7 +535,7 @@ def main():
                     print(f'{engine}: {sum(bool(t.get("passed")) for t in tests)}/{len(tests)} passed', flush=True)
                 if args.native_shard or args.smoke:
                     continue
-                from store_crash_tests import fixture_compiler, qualify_fixture_image, run_fixture
+                from fault_fixture import fixture_compiler, qualify_fixture_image, run_fixture
 
                 park = 'runner@1/steps/journal_test_steps_park'
                 runner = [*package[:2], str(args.root.resolve() / 'core/programs/runner'), *package[3:],
