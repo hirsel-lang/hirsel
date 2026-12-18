@@ -16,7 +16,7 @@ MALFORMED = ("store/" + HEX.upper(), "store/1", "@", f"host/{HEX}/{HEX[:-1]}", f
 BARE = ("one", "one_or_pair", "many", "guest_tail")
 SERVED = ("help", "toolchain", "lock inspect")
 SUPPLIED = "--stdin"
-READ_LIMIT = 1 << 20
+CONFIG_BYTES = 1 << 20
 MODES = {"source": (), "signatures": ("--signatures",), "data": ("--data",)}
 CORPUS = (("source", "compiler/hirsel-cli-args/render.hirsel"), ("source", "compiler/hirsel-format/program.hirsel"),
           ("source", "compiler/hirsel-source/syntax.hirsel"), ("source", "core/std/lock-schema.hirsel"),
@@ -24,11 +24,12 @@ CORPUS = (("source", "compiler/hirsel-cli-args/render.hirsel"), ("source", "comp
           ("signatures", "core/core/char.hirsel"), ("data", "compiler/hirsel-cli-args/hirsel.hcfg"),
           ("data", "compiler/hirsel.hcfg"), ("data", "compiler/hirsel.lock"))
 REFUSED = (("source", b"\xff\n"), ("source", b"fn main( {\n"), ("source", b"fn f() {}\x00\n"),
-           ("signatures", b"fn f() {\n"), ("data", b""), ("data", b"\n"), ("data", b"a: [1,2\n"), ("data", b"pkg_v1.Package(\n"))
+           ("signatures", b"fn f() {\n"), ("data", b""), ("data", b"\n"), ("data", b"a: [1,2\n"), ("data", b"pkg_v1.Package(\n"),
+           ("data", b"p.P(a: " + b"[" * 64 + b"1" + b"]" * 64 + b")\n"))
 FMT_PATHS = ("x", "a.hcfg", "a.hcfg/", "x.hcfg/.", ".hcfg", "dir/.", "a..hcfg")
 PACKAGE = Path("compiler/hirsel-cli-args")
 STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
-       "float", "float-ieee", "float-math", "cursor")
+       "float", "float-ieee", "float-math", "cursor", "path_pattern", "path", "file", "io")
 
 
 def units():
@@ -211,7 +212,7 @@ def fmt_requests():
 
 
 def supplied():
-    """fmt input per mode: tracked files as written and unindented, the other mode's files, refused bytes, and input past the read bound."""
+    """fmt input per mode: tracked files as written and unindented, the other mode's files, refused bytes, and documents around and past the configuration byte budget."""
     for mode, path in CORPUS:
         text = Path(path).read_bytes()
         loose = b"\n".join(line.lstrip() for line in text.split(b"\n"))
@@ -222,7 +223,21 @@ def supplied():
     for mode, data in REFUSED:
         for check in ((), ("--check",)):
             yield ("fmt", SUPPLIED, *MODES[mode], *check), data, True
-    yield ("fmt", SUPPLIED), b"fn f() {}\n" * 120000, False
+    for mode, flags in MODES.items():
+        yield ("fmt", SUPPLIED, *flags), b"p.P(a: " + b"[" * 63 + b"1" + b"]" * 63 + b")\n", mode != "data"
+        for size in (CONFIG_BYTES - (1 << 15), CONFIG_BYTES, CONFIG_BYTES + 1, 3 * CONFIG_BYTES):
+            for check in ((), ("--check",)):
+                yield ("fmt", SUPPLIED, *flags, *check), sized(mode, size), False
+
+
+def sized(mode, size):
+    """A `size`-byte document of many short items, which formatting lengthens; data input exceeds the configuration node budget."""
+    if mode == "data":
+        body = b"p.P(a: [\n" + b"1,\n" * ((size - 64) // 3) + b"])\n"
+    else:
+        item = b"pub fn f() -> u64\n" if mode == "signatures" else b"fn f() {}\n"
+        body = item * ((size - 64) // len(item))
+    return b"//" + b"x" * (size - len(body) - 3) + b"\n" + body
 
 
 def invocations(commands):
@@ -269,7 +284,7 @@ def plan(commands):
             unserved[argv, b""] = name
     for argv, data, refused in supplied():
         compared.pop((argv, data), None)
-        if refused or len(data) > READ_LIMIT:
+        if refused:
             unserved[argv, data] = "fmt"
         else:
             compared[argv, data] = None
@@ -301,7 +316,11 @@ def compare(candidate, oracle, workers=8):
         asked = [key for key, name in planned.items()
                  if key in refusals or name is None and ours[key][0] != UNSERVED]
         theirs = dict(zip(asked, pool.map(lambda key: run(oracle, *key), asked)))
-    accepted = [key for key in refusals if theirs[key][0] != 1 or theirs[key][1] or not theirs[key][2]]
+    accepted = [key for key in refusals if theirs[key][0] not in (1, 2) or theirs[key][1] or not theirs[key][2]]
+    small = [key for key, name in planned.items() if len(key[1]) == CONFIG_BYTES - (1 << 15)
+             and "--check" not in key[0] and key in theirs and len(theirs[key][1]) <= CONFIG_BYTES]
+    if small:
+        raise SystemExit(f"formatting does not grow {list(small[0][0])} past {CONFIG_BYTES} bytes")
     if accepted:
         raise SystemExit(f"hirsel does not refuse {len(accepted)} planned refusals, first {accepted[0][0]}")
     return [(key, name, ours[key], theirs.get(key)) for key, name in planned.items()]
