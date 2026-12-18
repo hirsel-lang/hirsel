@@ -872,6 +872,19 @@ pub(super) fn scratch_boundaries(source: &str) {
         total += charge;
         short(&decoded.module, total);
     }
+    // Growing the signature stack releases its old allocation. The
+    // next peaks are the address walk, disagreement, hops and path.
+    total -= 16;
+    total += size_of::<u32>() + size_of::<bool>();
+    for charge in [
+        120,
+        size_of::<Option<String>>(),
+        size_of::<usize>(),
+        size_of::<usize>(),
+    ] {
+        total += charge;
+        short(&decoded.module, total);
+    }
     // Make graph storage dominate the structural peak. The extra rows
     // are extern declarations and have no blocks or work of their own.
     let mut graph = decoded.module;

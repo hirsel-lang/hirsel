@@ -717,6 +717,7 @@ fn f2 = n2 g2 extern
             ("app@1/main/drop_r", HELPER_DROP),
         ],
     );
+    bounds::pointer_chains();
     parity::scratch_boundaries(valid_entry);
     let mut tight = limits();
     tight.decoded_bytes = 64;
