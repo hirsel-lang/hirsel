@@ -405,6 +405,27 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                             headers={"trust_roots.h": "crates/hirsel-core-layout/src/stack/trust_roots.h"}))
     out.append("\n" + call("hirsel_script_test", name="test-trust-roots", script=":trust-roots-law",
                             data=[], needs_llvm=False))
+    out.append("\n" + call("cxx_library", name="native-trust-apple", preferred_linkage="static",
+                            srcs=["crates/hirsel-core-layout/src/stack/trust_apple.c"],
+                            headers={"trust_apple.h": "crates/hirsel-core-layout/src/stack/trust_apple.h"},
+                            header_namespace="", compiler_flags=["-std=c11", "-Oz", "-fno-stack-protector", "-fvisibility=hidden"]))
+    trust_apple_archives = {}
+    for platform in ("darwin", "ios", "ios-sim"):
+        name = "native-trust-apple-" + platform
+        out.append("\n" + call("configured_alias", name=name, actual=":native-trust-apple",
+                                platform="//tools/buck2:runtime-" + platform))
+        trust_apple_archives["TRUST_APPLE_" + platform.upper().replace("-", "_")] = "//:" + name + "[static-pic]"
+    out.append("\n" + call("hirsel_script_test", name="test-trust-apple-imports", script="tools/tests/trust_apple_imports.py",
+                            data=["tools/native-toolchain/ios/Security.symbols",
+                                  "tools/native-toolchain/ios/CoreFoundation.symbols",
+                                  "tools/native-toolchain/darwin/Security.symbols"],
+                            files_env=trust_apple_archives))
+    out.append("\n" + call("cxx_binary", name="trust-apple-law",
+                            srcs=["crates/hirsel-core-layout/src/stack/trust_apple.c", "tools/tests/trust_apple.c"],
+                            headers={"trust_apple.h": "crates/hirsel-core-layout/src/stack/trust_apple.h"},
+                            header_namespace="", compiler_flags=["-std=c11", "-DHIRSEL_TRUST_APPLE_HOST_TEST", "-Wall", "-Wextra", "-Werror"]))
+    out.append("\n" + call("hirsel_script_test", name="test-trust-apple", script=":trust-apple-law",
+                            data=[], needs_llvm=False))
     stack = "crates/hirsel-core-layout/src/stack/"
     out.append("\n" + call("cxx_library", name="native-net-linux", preferred_linkage="static",
                             target_compatible_with=["prelude//os:linux", "prelude//cpu:x86_64"],
