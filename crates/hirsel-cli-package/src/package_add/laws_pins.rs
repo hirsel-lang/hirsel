@@ -5,14 +5,14 @@ fn package_l57_vendored_copy_hashes_to_its_pin() {
     let entry = format!("vendor/{}/{}", &hex[..2], &hex[2..]);
     let mut bytes = wfloor();
     law.write(&entry, &bytes);
-    let read = hirsel_bundled::vendor::read(&law.path("vendor")).unwrap();
+    let read = super::vendor::read(&law.path("vendor")).unwrap();
     let (root, content) = read.entries.iter().next().unwrap();
-    assert_eq!(hirsel_bundled::vendor::spelling(root), WFLOOR_ROOT);
+    assert_eq!(super::vendor::spelling(root), WFLOOR_ROOT);
     assert_eq!(*content, bytes);
 
     *bytes.last_mut().unwrap() ^= 1;
     law.write(&entry, &bytes);
-    let refused = hirsel_bundled::vendor::read(&law.path("vendor")).unwrap_err();
+    let refused = super::vendor::read(&law.path("vendor")).unwrap_err();
     assert!(
         refused.contains(&format!(
             "the vendored copy of {WFLOOR_ROOT} does not hash to its pin"

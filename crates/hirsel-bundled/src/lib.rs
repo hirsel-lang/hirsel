@@ -6,7 +6,6 @@ include!(concat!(env!("OUT_DIR"), "/core_sources.rs"));
 hirsel_guard::install!();
 #[cfg(test)]
 mod installed;
-pub mod vendor;
 
 pub const CHECKER_DIGEST: [u8; 32] = COMMON_DIGEST;
 

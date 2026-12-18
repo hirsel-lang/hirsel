@@ -9,7 +9,7 @@ use std::{
 
 #[path = "src/installed.rs"]
 mod installed;
-#[path = "src/vendor.rs"]
+#[path = "build/vendor.rs"]
 mod vendor;
 
 fn core_sources(root: &Path, dir: &Path, paths: &mut Vec<(String, String)>) {

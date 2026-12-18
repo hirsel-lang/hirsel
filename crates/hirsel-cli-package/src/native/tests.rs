@@ -5,6 +5,10 @@ use hirsel_driver_fixtures::{
 use hirsel_native_fixtures::PackageLaw;
 use hirsel_test_platform::process::{peak_kib, peak_rss};
 
+#[allow(dead_code)]
+#[path = "../../../hirsel-bundled/build/vendor.rs"]
+mod vendor;
+
 mod package_add_laws {
     include!("../package_add/laws.rs");
     include!("../package_add/laws_selection.rs");
