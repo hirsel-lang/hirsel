@@ -190,7 +190,7 @@ def worker_units(work):
         if "dns_providers" in members:
             units.extend([*hmac, "std.net net"])
         if "docs_library" in members:
-            units.append("std.net net")
+            units.extend(unit for unit in floats if unit not in units)
         units.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module in selected)
         (work / f"{group}.units").write_text("\n".join(units) + "\n")
         main = arm.sub(lambda match: match[0] if match[1] in members else "", shell)
@@ -330,6 +330,10 @@ def exercise_workers(observe, compare):
     compare("release_manifest", b"\0" + words(257) + fields(b"x" * 32) + words(1) + fields(b"Net")
             + words(2) + fields(b"b") + b"\0" + fields(b"a") + b"\0")
     compare("docs_library", b"\0\0" + words(1, 0, 1) + fields(b"Network"))
+    observe(b"\x10" + fields(b"HTTP://127.0.0.1:8080/"), b"\1" + fields(b"http://127.0.0.1:8080"), "docs_library")
+    observe(b"\x10" + fields(b"http://[::ffff:127.0.0.1]:8080"), b"\0", "docs_library")
+    observe(b"\x11" + words(422) + fields(b'"bad \\"q\\""'), b"\2" + fields(b'bad "q"'), "docs_library")
+    observe(b"\x11" + words(503) + fields(b""), b"\3" + fields(b"registry returned HTTP 503"), "docs_library")
     compare("git_source", b"\x01" + fields(b"./local/repo@" + b"0123456789abcdef" * 2 + b"01234567"))
     compare("git_source", b"\0" + fields(b"git+https://example.com/org/repo.git?dir=pkg/sub#v1.0"))
 
@@ -668,6 +672,17 @@ def exercise_workers(observe, compare):
             b"\1Cloudflare POST dns_records refused with HTTP 401: 9109 (Invalid access token); 1000", "dns_providers")
     compare("dns_providers", b"\3" + fields(b"https://route53.amazonaws.com", b"/hostedzone/Z123456",
             b"AKIAEXAMPLE", b"secret-key", b"*.app.example", b"A", b"203.0.113.5") + tags(300) + words(1709210096))
+    observe(b"\6" + words(2) + fields(b" App.Example.org. ", b"app.example.org") + b"\1"
+            + fields(b"2001:DB8::1, 203.0.113.10") + b"\1" + fields(b"+60"),
+            b"\0" + words(1) + fields(b"app.example.org") + words(2)
+            + fields(b"A", b"203.0.113.10", b"AAAA", b"2001:db8::1") + b"\1" + tags(60), "dns_providers")
+    observe(b"\6" + words(1) + fields(b"203.0.113.1") + b"\1" + fields(b"203.0.113.1") + b"\0",
+            b'\1front DNS name "203.0.113.1" must be a hostname, not an IP address', "dns_providers")
+    zones = words(2) + fields(b"example.org") + b"\0" + fields(b"app.example.org.") + b"\1"
+    observe(b"\7" + fields(b"svc.app.example.org") + b"\0" + zones + b"\0" + b"\0",
+            b"\0" + words(1) + tags(60) + b"\0", "dns_providers")
+    observe(b"\7" + fields(b"svc.app.example.org") + b"\0" + zones + b"\0" + b"\1",
+            b"\1Route 53 does not support --proxied", "dns_providers")
 
 
 def check_workers(work, workers):
