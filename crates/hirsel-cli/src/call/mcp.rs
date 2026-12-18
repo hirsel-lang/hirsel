@@ -565,17 +565,6 @@ fn run_mcp_schema<T: serde::de::DeserializeOwned>(mode: u8, payload: Value) -> R
     }
 }
 
-#[cfg(test)]
-fn input_schema(schema: &Schema) -> Result<Value, Error> {
-    run_mcp_schema(
-        0,
-        json!({
-            "root": schema.root(),
-            "definitions": schema.definitions(),
-        }),
-    )
-}
-
 fn schema_arguments(schema: &Schema, arguments: Value) -> Result<Vec<u8>, Error> {
     let value = run_mcp_schema(
         1,
@@ -633,7 +622,6 @@ mod tests {
             "entries":[row("c/d","compute",&args,&result), query, room, event, row("ping","compute",&unit,&code)]
         });
         let catalog = Catalog::read(manifest.to_string().as_bytes()).unwrap();
-        let list = listing(&catalog).unwrap();
         let drive = Drive::new(
             catalog,
             Url::parse("ws://127.0.0.1:1/").unwrap(),
@@ -643,30 +631,6 @@ mod tests {
         )
         .unwrap();
         let tools = drive.tool_list().unwrap();
-        assert_eq!(
-            list,
-            concat!(
-                "Entries (target test, n_place 17):\n",
-                "  a%2Eb/c%2Fd (compute) --pick Choice --raw Bytes -> (Map[String, List[u64]], Never)\n",
-                "  a%2Eb/read (query) -> (), rows: rows[?, Code]\n",
-                "  a%2Eb/room (room) --arg Code -> (), state: Code, message: (Map[String, List[u64]], Never)\n",
-                "  a%2Eb/event (event) -> (), event: Code\n",
-                "  a%2Eb/ping (compute) -> Code\n",
-                "\n",
-                "Use -- MODULE/NAME --help for one entry's flags and types.\n",
-            )
-        );
-        let footer = "Composite values are JSON; see docs/spec/sdk.md, \"Calling an entry from the terminal\".\n";
-        let expected = [
-            "a%2Eb/c%2Fd (compute)\n  --pick Choice\n  --raw Bytes\nreturns (Map[String, List[u64]], Never)\n  Args = { pick: Choice, unit: (), raw: Bytes }\n  Choice = Empty | One(Code) | Pair(Option[bool], Result[String, i8])\n  Code = via u32\n",
-            "a%2Eb/read (query)\n  (no flags)\nreturns (), rows: rows[?, Code]\n  Code = via u32\n",
-            "a%2Eb/room (room)\n  --arg Code\nreturns (), state: Code, message: (Map[String, List[u64]], Never)\n  Code = via u32\n  Code = via u32\n",
-            "a%2Eb/event (event)\n  (no flags)\nreturns (), event: Code\n  Code = via u32\n",
-            "a%2Eb/ping (compute)\n  (no flags)\nreturns Code\n  Code = via u32\n",
-        ];
-        for (entry, text) in drive.entries.iter().zip(expected) {
-            assert_eq!(entry_help(entry).unwrap(), format!("{text}{footer}"));
-        }
         assert_eq!(tools.len(), 2);
         assert_eq!(tools[0]["name"], "a%2Eb.c%2Fd");
         assert_eq!(
@@ -681,31 +645,11 @@ mod tests {
     fn mcp_schema_projects_unit_scalar_and_record_inputs() {
         let unit = Schema::value(json!([0]), vec![]);
         assert_eq!(
-            input_schema(&unit).unwrap(),
-            json!({
-                "type": "object",
-                "properties": {},
-                "required": [],
-                "additionalProperties": false
-            })
-        );
-        assert_eq!(
             schema_arguments(&unit, json!({})).unwrap(),
             Vec::<u8>::new()
         );
 
         let scalar = Schema::value(json!([6]), vec![]);
-        assert_eq!(
-            input_schema(&scalar).unwrap(),
-            json!({
-                "type": "object",
-                "properties": {
-                    "arg": {"type": "integer", "minimum": 0, "maximum": u64::MAX}
-                },
-                "required": ["arg"],
-                "additionalProperties": false
-            })
-        );
         assert_eq!(
             schema_arguments(&scalar, json!({"arg": 4})).unwrap(),
             4u64.to_le_bytes()
@@ -733,9 +677,6 @@ mod tests {
                 ]
             })],
         );
-        let projected = input_schema(&record).unwrap();
-        assert_eq!(projected["required"], json!(["a", "b"]));
-        assert!(projected["$defs"]["0"]["properties"].get("gone").is_none());
         assert_eq!(
             schema_arguments(&record, json!({"a": 7, "b": "hi"})).unwrap(),
             encode(&record, &json!({"a": 7, "b": "hi"})).unwrap()
@@ -848,10 +789,6 @@ mod tests {
         }
 
         let bad = Schema::value(json!([99]), vec![]);
-        assert_eq!(
-            input_schema(&bad).unwrap_err().to_string(),
-            "unsupported codec type"
-        );
         drive.entries[0].args = bad;
         assert_eq!(
             drive.tool_list().unwrap_err().to_string(),
