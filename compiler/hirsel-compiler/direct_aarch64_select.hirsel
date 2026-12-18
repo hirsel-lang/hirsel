@@ -140,6 +140,27 @@ fn load_expect(mut ops: List[Op], s: Sel, reg: u8, name: u64) {
     list.push(mut ops, Expect(loc: machine.Reg(reg), name: name))
 }
 
+// Address and data operands can use their allocated registers directly.
+// Only a spill needs its own temporary. The pool excludes T0 and T1.
+fn operand(mut ops: List[Op], s: Sel, scratch: u8, name: u64) -> u8 {
+    let reg = match home(s, name) {
+        machine.Reg(r) => r,
+        machine.Slot(off) => {
+            access(mut ops, aarch64.Load, scratch, sp_offset(s.homes.frame, off))
+            scratch
+        }
+    }
+    list.push(mut ops, Expect(loc: machine.Reg(reg), name: name))
+    reg
+}
+
+fn destination(s: Sel, name: u64) -> u8 {
+    match home(s, name) {
+        machine.Reg(r) => r,
+        machine.Slot(_) => T0,
+    }
+}
+
 fn store_to(mut ops: List[Op], s: Sel, name: u64, reg: u8) {
     match home(s, name) {
         machine.Reg(r) => if r != reg {
@@ -869,78 +890,72 @@ fn inst_ops(
             result_to(mut ops, s, ir.value_name(r), T0)
         }
         ir.Compare(op: op, ty: ty, result: r, left: l, right: x) => {
-            load(mut ops, s, T0, ir.value_name(l))
-            load(mut ops, s, T1, ir.value_name(x))
-            list.push(mut ops, Expect(loc: machine.Reg(T0), name: ir.value_name(l)))
-            list.push(mut ops, Expect(loc: machine.Reg(T1), name: ir.value_name(x)))
-            emit(mut ops, reg3(aarch64.Subs, aarch64.ZR, T0, T1))
-            emit(mut ops, cset(T0, compare_cond(op, direct.signed(ty))))
-            result_to(mut ops, s, ir.value_name(r), T0)
+            let lhs = operand(mut ops, s, T0, ir.value_name(l))
+            let rhs = operand(mut ops, s, T1, ir.value_name(x))
+            let dst = destination(s, ir.value_name(r))
+            emit(mut ops, reg3(aarch64.Subs, aarch64.ZR, lhs, rhs))
+            emit(mut ops, cset(dst, compare_cond(op, direct.signed(ty))))
+            result_to(mut ops, s, ir.value_name(r), dst)
         }
         ir.Place(address: a, ..) => {
             let row = b.addresses[int.widen(a.id)]
+            let name = ir.address_name(b, a)
+            let dst = destination(s, name)
             match row.base {
                 ir.SlotBase(slot) => {
                     if row.steps.len != 0 {
                         return Error(unsupported)
                     }
                     let off = sp_offset(s.homes.frame, s.homes.slots[int.widen(slot.id)])
-                    adjust(mut ops, false, T0, aarch64.SP, off)
+                    adjust(mut ops, false, dst, aarch64.SP, off)
                 }
                 ir.ValueBase(v) => {
                     if row.steps.len != 1 {
                         return Error(unsupported)
                     }
-                    load_expect(mut ops, s, T0, ir.value_name(v))
+                    let base = operand(mut ops, s, T0, ir.value_name(v))
                     match b.steps[int.widen(row.steps.start)] {
                         ir.Field(n) => {
-                            let words: u64 = int.widen(n)
-                            value(mut ops, mut pool, T1, words * 8)?
+                            let off = int.widen::[u32, u64](n) * 8
+                            // Even offset zero defines a fresh address in the plan.
+                            if off < 4096 || off < FRAME_LIMIT && off % PAGE == 0 {
+                                emit(mut ops, aarch64.ArithImm(
+                                    op: aarch64.Add, width: aarch64.X64, rd: dst, rn: base, imm: off,
+                                ))
+                            } else {
+                                value(mut ops, mut pool, T1, off)?
+                                emit(mut ops, reg3(aarch64.Add, dst, base, T1))
+                            }
                         }
-                        ir.Byte(x) => load_expect(mut ops, s, T1, ir.value_name(x)),
+                        ir.Byte(x) => {
+                            let index = operand(mut ops, s, T1, ir.value_name(x))
+                            emit(mut ops, reg3(aarch64.Add, dst, base, index))
+                        }
                         _ => return Error(unsupported),
                     }
-                    emit(mut ops, reg3(aarch64.Add, T0, T0, T1))
                 }
                 _ => return Error(unsupported),
             }
-            result_to(mut ops, s, ir.address_name(b, a), T0)
+            result_to(mut ops, s, name, dst)
         }
         ir.Read(result: r, address: a) => {
-            load_expect(mut ops, s, T1, ir.address_name(b, a))
-            let size = if direct.byte_address(b, a) {
-                aarch64.Byte
-            } else {
-                aarch64.Double
-            }
-            emit(
-                mut ops,
-                aarch64.Scaled(access: aarch64.Load, size: size, rt: T0, rn: T1, offset: 0),
-            )
-            result_to(mut ops, s, ir.value_name(r), T0)
+            let base = operand(mut ops, s, T1, ir.address_name(b, a))
+            let dst = destination(s, ir.value_name(r))
+            let size = if direct.byte_address(b, a) { aarch64.Byte } else { aarch64.Double }
+            emit(mut ops, aarch64.Scaled(access: aarch64.Load, size: size, rt: dst, rn: base, offset: 0))
+            result_to(mut ops, s, ir.value_name(r), dst)
         }
         ir.Locate(result: r, address: a) => {
-            load_expect(mut ops, s, T0, ir.address_name(b, a))
-            emit(
-                mut ops,
-                aarch64.ArithImm(op: aarch64.Add, width: aarch64.X64, rd: T0, rn: T0, imm: 0),
-            )
-            result_to(mut ops, s, ir.value_name(r), T0)
+            let base = operand(mut ops, s, T0, ir.address_name(b, a))
+            let dst = destination(s, ir.value_name(r))
+            emit(mut ops, aarch64.ArithImm(op: aarch64.Add, width: aarch64.X64, rd: dst, rn: base, imm: 0))
+            result_to(mut ops, s, ir.value_name(r), dst)
         }
         ir.Store(address: a, value: v) => {
-            load(mut ops, s, T1, ir.address_name(b, a))
-            load(mut ops, s, T0, ir.value_name(v))
-            list.push(mut ops, Expect(loc: machine.Reg(T1), name: ir.address_name(b, a)))
-            list.push(mut ops, Expect(loc: machine.Reg(T0), name: ir.value_name(v)))
-            let size = if direct.byte_address(b, a) {
-                aarch64.Byte
-            } else {
-                aarch64.Double
-            }
-            emit(
-                mut ops,
-                aarch64.Scaled(access: aarch64.Store, size: size, rt: T0, rn: T1, offset: 0),
-            )
+            let base = operand(mut ops, s, T1, ir.address_name(b, a))
+            let data = operand(mut ops, s, T0, ir.value_name(v))
+            let size = if direct.byte_address(b, a) { aarch64.Byte } else { aarch64.Double }
+            emit(mut ops, aarch64.Scaled(access: aarch64.Store, size: size, rt: data, rn: base, offset: 0))
         }
         ir.Drop(address: a, fail: f) => {
             load_expect(mut ops, s, arg_reg(0), ir.address_name(b, a))
@@ -1074,8 +1089,8 @@ fn term_ops(
     match b.blocks[t].term {
         ir.Jump(e) => list.push(mut ops, jump(edge_target(b, s, e))),
         ir.Branch(condition: c, yes: y, no: n) => {
-            load_expect(mut ops, s, T0, ir.value_name(c))
-            list.push(mut ops, if_nonzero(T0, edge_target(b, s, y)))
+            let test = operand(mut ops, s, T0, ir.value_name(c))
+            list.push(mut ops, if_nonzero(test, edge_target(b, s, y)))
             list.push(mut ops, jump(edge_target(b, s, n)))
         }
         ir.Return(r) => {
