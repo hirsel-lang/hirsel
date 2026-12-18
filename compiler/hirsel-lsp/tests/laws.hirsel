@@ -395,3 +395,194 @@ fn semantic_tokens_full_splits_multiline_non_bmp_crlf_and_drops_overlaps() -> Re
     }
     Ok(())
 }
+
+@test
+fn parity_references_rename_scope_completion_and_generated_refusal() -> Result[(), ()] {
+    let root_manifest = b"pkg_v1.Workspace(members: [\"app\", \"lib\"])\n"
+    let lib_manifest = b"pkg_v1.Package(name: \"local/lib\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"lib\")], dependencies: [])\n"
+    let app_manifest = b"pkg_v1.Package(name: \"local/app\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"dep\", Path(package: \"local/lib\", major: 0, path: \"../lib\", authority: []))])\n"
+    let lib_src = b"/// The result.\npub fn value() -> u64 { helper() }\nfn helper() -> u64 { 42u64 }\n"
+    let app_src = b"type Point { x: u64, y: u64 }\nfn use_dep() -> u64 { dep.value() }\nfn siblings() -> u64 { let _ = { let n = false; n }; { let n = 1u64; n } }\nfn draw(point: Point) -> u64 { point.x }\n"
+    let mut app_files: List[compiler.WorkspaceFile] = list.new()
+    list.push(mut app_files, compiler.WorkspaceFile(path: "hirsel.hcfg", content: clone(app_manifest)))
+    list.push(mut app_files, compiler.WorkspaceFile(path: "main.hirsel", content: clone(app_src)))
+    let mut lib_files: List[compiler.WorkspaceFile] = list.new()
+    list.push(mut lib_files, compiler.WorkspaceFile(path: "hirsel.hcfg", content: clone(lib_manifest)))
+    list.push(mut lib_files, compiler.WorkspaceFile(path: "main.hirsel", content: clone(lib_src)))
+    let ws = compiler.Workspace(
+        members: [
+            compiler.WorkspaceMember(directory: "app", files: take app_files),
+            compiler.WorkspaceMember(directory: "lib", files: take lib_files),
+        ],
+        pins: list.new(),
+        target: "host",
+        include_tests: true,
+    )
+    let mut prov = workspace.new()
+    workspace.open(mut prov, take ws, Some(clone(root_manifest)), None)
+    assert(workspace.incomplete_member(prov, "/ws") == None)
+
+    // Item 4: references sorted by path (`app/main.hirsel` before `lib/main.hirsel`).
+    // `value` in lib is at bytes 23..28.
+    assert(list.slice(lib_src, 23, 28) == b"value")
+    let Some(refs) = workspace.references_at(prov, "/ws", "/ws/lib/main.hirsel", 24, true) else {
+        fail("expected refs for value")
+    }
+    assert(list.len(refs) == 2)
+    assert(refs[0].path == "/ws/app/main.hirsel")
+    assert(refs[1].path == "/ws/lib/main.hirsel")
+
+    // Item 5: sibling block shadowing — `n` inside `{ let n = 1u64; n }` must have detail `u64`, not `bool`.
+    // In `app_src`, final `n` before ` }` is at byte 135.
+    assert(list.slice(app_src, 135, 138) == b"n }")
+    let comps = workspace.completions_at(prov, "/ws", "/ws/app/main.hirsel", 135)
+    let mut saw_n_u64 = false
+    for c in comps {
+        if c.label == "n" {
+            assert(c.detail == Some("u64"))
+            saw_n_u64 = true
+        }
+    }
+    assert(saw_n_u64)
+
+    // Item 3: incomplete member reports failing path.
+    let broken_app = b"fn broken("
+    workspace.edit(mut prov, [Put(directory: "app", file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(broken_app)))])
+    let Some(bad) = workspace.incomplete_member(prov, "/ws") else {
+        fail("expected incomplete member on syntax error")
+    }
+    assert(bad == "/ws/app/main.hirsel")
+
+    // Item 5b: incomplete `point.` still completes `x`, `y` via last checked state.
+    let dot_app = b"type Point { x: u64, y: u64 }\nfn use_dep() -> u64 { dep.value() }\nfn siblings() -> u64 { let _ = { let n = false; n }; { let n = 1u64; n } }\nfn draw(point: Point) -> u64 { point. }\n"
+    workspace.edit(mut prov, [Put(directory: "app", file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(dot_app)))])
+    assert(list.slice(dot_app, 172, 179) == b"point. ")
+    let dot_comps = workspace.completions_at(prov, "/ws", "/ws/app/main.hirsel", 178)
+    let mut saw_x = false
+    let mut saw_y = false
+    for c in dot_comps {
+        if c.label == "x" { saw_x = true }
+        if c.label == "y" { saw_y = true }
+    }
+    assert(saw_x && saw_y)
+
+    // Item 2: codec type marks app/main.hirsel as having generated declarations;
+    // renaming `value` (referenced in app) refuses, while renaming `helper` (lib only) succeeds.
+    let codec_app = b"type Wire: codec { count: u64 }\nfn use_dep() -> u64 { dep.value() }\n"
+    workspace.edit(mut prov, [Put(directory: "app", file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(codec_app)))])
+    assert(workspace.incomplete_member(prov, "/ws") == None)
+    assert(workspace.prepare_rename_at(prov, "/ws", "/ws/lib/main.hirsel", 24) == None)
+    let Error(gen_msg) = workspace.rename_sites_checked(prov, "/ws", "/ws/lib/main.hirsel", 24, "quantity") else {
+        fail("expected generated declarations refusal")
+    }
+    assert(gen_msg == "Rename is not supported in files with generated declarations")
+    // `helper` at byte 54..60 in lib is unaffected.
+    assert(list.slice(lib_src, 54, 60) == b"helper")
+    assert(option.is_some(workspace.prepare_rename_at(prov, "/ws", "/ws/lib/main.hirsel", 55)))
+    assert(result.is_ok(workspace.rename_sites_checked(prov, "/ws", "/ws/lib/main.hirsel", 55, "compute")))
+    Ok(())
+}
+
+@test
+fn parity_own7_diagnostics_partial_shadow_advice_and_watch_hints() -> Result[(), ()] {
+    let manifest = b"pkg_v1.Package(name: \"local/watch\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n"
+    // Item 6: OWN-7 diagnostic + safe Insert "mut " fix + closed .hirsel suppression.
+    let mut_src = b"pub fn edit(mut xs: List[u64]) { list.clear(xs) }\n"
+    let ws1 = compiler.Workspace(
+        members: [
+            compiler.WorkspaceMember(
+                directory: clone(diagnostics.ROOT_MEMBER),
+                files: [
+                    compiler.WorkspaceFile(path: "hirsel.hcfg", content: clone(manifest)),
+                    compiler.WorkspaceFile(path: "main.hirsel", content: clone(mut_src)),
+                ],
+            ),
+        ],
+        pins: list.new(),
+        target: "host",
+        include_tests: true,
+    )
+    let mut prov = workspace.new()
+    workspace.open(mut prov, take ws1, None, None)
+    let ans = workspace.diagnostics(prov)
+    assert(list.len(ans.members[0].diagnostics.rows) == 1)
+    assert(ans.members[0].diagnostics.rows[0].rule == "OWN-7")
+    // Closed .hirsel file must NOT publish diagnostics.
+    let closed_pub = diagnostics.project_answer(clone(ans), "/ws", list.new(), text.ENC_UTF16, true)
+    assert(list.is_empty(closed_pub))
+    // Open .hirsel file publishes located OWN-7 diagnostic.
+    let open_doc = text.open_document("file:///ws/main.hirsel", "/ws/main.hirsel", 1, clone(mut_src))
+    let open_pub = diagnostics.project_answer(ans, "/ws", [open_doc], text.ENC_UTF16, true)
+    assert(list.len(open_pub) == 1 && list.len(open_pub[0].items) == 1)
+    let fixes = workspace.fixes_in(prov, "/ws", "/ws/main.hirsel")
+    assert(list.len(fixes) == 1 && fixes[0].code == "OWN-7" && fixes[0].safe && fixes[0].edits[0].new_text == "mut ")
+
+    // Item 7: partially-refused file still emits shadowed-arm advice for clean functions
+    // while keeping poisoned & non-exhaustive functions silent, and maps non-exhaustive to LANG-17.
+    let partial_src = b"type Light = Red | Amber | Green(u64)\nfn twice(l: Light) -> u64 { match l { Green(n) => n, Red => 1u64, Green(m) => m, Amber => 2u64 } }\nfn late(l: Light) -> u64 { match l { Red => 1u64, _ => 2u64, Amber => 3u64 } }\nfn never(r: Result[u64, Never]) -> u64 { match r { Ok(n) => n, _ => 0u64, Error(_) => 1u64 } }\nfn poisoned(l: Light) -> u64 { match l { Missing => 1u64, Red => 2u64, _ => 0u64 } }\nfn missing(l: Light) -> u64 { match l { Red => 1u64, Red => 2u64 } }\n"
+    workspace.edit(mut prov, [Put(directory: clone(diagnostics.ROOT_MEMBER), file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(partial_src)))])
+    let partial_ans = workspace.diagnostics(prov)
+    let mut saw_lang17 = false
+    for row in partial_ans.members[0].diagnostics.rows {
+        if row.rule == "LANG-17" {
+            saw_lang17 = true
+        }
+    }
+    assert(saw_lang17)
+    let arms = workspace.advice(prov, "/ws", None)
+    assert(list.len(arms) == 2)
+    assert(list.slice(partial_src, arms[0].later_start, arms[0].later_end) == b"Green(m)")
+    assert(list.slice(partial_src, arms[1].later_start, arms[1].later_end) == b"Amber")
+
+    // Item 8: `//>` watch comments produce inline eval hints and track edits.
+    let watch_src = b"pub fn double(n: u64) -> u64 { n + n }\n//> 1u64 + 2u64\n//> main.double(4u64)\n"
+    workspace.edit(mut prov, [Put(directory: clone(diagnostics.ROOT_MEMBER), file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(watch_src)))])
+    let wh1 = workspace.inlay_hints_in(prov, "/ws", "/ws/main.hirsel", 0, list.len(watch_src))
+    let mut saw_3 = false
+    let mut saw_8 = false
+    for h in wh1 {
+        if h.label == " => 3" { saw_3 = true }
+        if h.label == " => 8" { saw_8 = true }
+    }
+    assert(saw_3 && saw_8)
+
+    let watch_src2 = b"pub fn double(n: u64) -> u64 { n + n + n }\n//> 1u64 + 2u64\n//> main.double(4u64)\n"
+    workspace.edit(mut prov, [Put(directory: clone(diagnostics.ROOT_MEMBER), file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(watch_src2)))])
+    let wh2 = workspace.inlay_hints_in(prov, "/ws", "/ws/main.hirsel", 0, list.len(watch_src2))
+    let mut saw_12 = false
+    for h in wh2 {
+        if h.label == " => 12" { saw_12 = true }
+    }
+    assert(saw_12)
+
+    // Signature help fallback works on an unfinished call (syntax error).
+    let unfinished = b"pub fn double(n: u64) -> u64 { n + n }\nfn call() { double(4u64"
+    workspace.edit(mut prov, [Put(directory: clone(diagnostics.ROOT_MEMBER), file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(unfinished)))])
+    let Some(sig) = workspace.signature_help_at(prov, "/ws", "/ws/main.hirsel", list.len(unfinished)) else {
+        fail("expected signature help on unfinished call")
+    }
+    assert(sig.active_param == 0 && list.len(sig.params) == 1)
+
+    // Stale lock detection refuses stale package name in hirsel.lock.
+    let stale_lock = b"pkg_v1.Lock(packages: [(\"local/other@0\", LockRow(kind: Member(version: \"0.1.0\", dir: \".\"), edges: []))])\n"
+    let ws_stale = compiler.Workspace(
+        members: [
+            compiler.WorkspaceMember(
+                directory: clone(diagnostics.ROOT_MEMBER),
+                files: [
+                    compiler.WorkspaceFile(path: "hirsel.hcfg", content: clone(manifest)),
+                    compiler.WorkspaceFile(path: "main.hirsel", content: b"fn broken() -> u64 { true }\n"),
+                ],
+            ),
+        ],
+        pins: list.new(),
+        target: "host",
+        include_tests: true,
+    )
+    let mut stale_prov = workspace.new()
+    workspace.open(mut stale_prov, take ws_stale, None, Some(clone(stale_lock)))
+    let stale_ans = workspace.diagnostics(stale_prov)
+    assert(!list.is_empty(stale_ans.members[0].diagnostics.rows))
+    assert(stale_ans.members[0].diagnostics.rows[0].rule == "")
+    Ok(())
+}

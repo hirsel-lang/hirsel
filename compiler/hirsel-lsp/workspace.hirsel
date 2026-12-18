@@ -8,6 +8,9 @@ pub type CachedMember {
     result: compiler.MemberResult,
     module: Option[source.syntax.Module],
     checked: Option[hcompiler.check.Checked],
+    emits: List[bool],
+    last_module: Option[source.syntax.Module],
+    last_checked: Option[hcompiler.check.Checked],
     is_single_root: bool
 }
 
@@ -66,14 +69,67 @@ pub fn diagnostics(p: Provider) -> compiler.WorkspaceAnswer {
 pub fn advice(p: Provider, root_path: String, abs_path: Option[String]) -> List[facts.ShadowedArm] {
     let mut out: List[facts.ShadowedArm] = list.new()
     for item in p.cached {
-        if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
-            let found = facts.shadowed_arms(m, chk, item.is_single_root, clone(root_path), clone(abs_path))
-            for arm in found {
-                list.push(mut out, clone(arm))
+        let found = if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
+            facts.shadowed_arms(m, chk, item.is_single_root, clone(root_path), clone(abs_path))
+        } else if let Some(m) = view item.module {
+            facts.shadowed_arms_partial(m, item.emits, item.is_single_root, clone(root_path), clone(abs_path))
+        } else {
+            list.new()
+        }
+        for arm in found {
+            let mut dup = false
+            for prev in out {
+                if prev.later_path == arm.later_path
+                    && prev.later_start == arm.later_start
+                    && prev.later_end == arm.later_end {
+                    dup = true
+                    break
+                }
             }
+            if !dup { list.push(mut out, clone(arm)) }
         }
     }
     take out
+}
+
+pub fn source_bytes(p: Provider, root_path: String, abs_path: String) -> Option[Bytes] {
+    let (dir, inner) = abs_to_member_rel(p, root_path, abs_path)?
+    for m in p.workspace.members {
+        if m.directory == dir { return find_member_file(m.files, inner) }
+    }
+    None
+}
+
+pub fn incomplete_member(p: Provider, root_path: String) -> Option[String] {
+    for item in p.cached {
+        if option.is_none(view item.checked) || !list.is_empty(item.result.diagnostics.rows) {
+            if !list.is_empty(item.result.facts) {
+                if let Some(orig) = view item.result.facts[0].primary {
+                    return Some(resolve_abs_origin(root_path, item.directory, item.is_single_root, orig.path))
+                }
+            }
+            let rel = if item.is_single_root {
+                "hirsel.hcfg"
+            } else {
+                "\(item.directory)/hirsel.hcfg"
+            }
+            return Some(diagnostics.join_path(root_path, rel))
+        }
+    }
+    None
+}
+
+pub fn has_generated_in_sites(p: Provider, root_path: String, sites: List[facts.SiteFact]) -> bool {
+    for s in sites {
+        for item in p.cached {
+            if let Some(m) = view item.module {
+                if facts.path_has_generated_declarations(m, item.is_single_root, clone(root_path), clone(s.path)) {
+                    return true
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn hover_at(p: Provider, root_path: String, abs_path: String, byte_offset: u64) -> Option[facts.HoverFact] {
@@ -99,32 +155,289 @@ pub fn definition_at(p: Provider, root_path: String, abs_path: String, byte_offs
 }
 
 pub fn references_at(p: Provider, root_path: String, abs_path: String, byte_offset: u64, include_declaration: bool) -> Option[List[facts.SiteFact]] {
+    let mut out: List[facts.SiteFact] = list.new()
+    let mut found_any = false
     for item in p.cached {
         if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
             if let Some(sites) = facts.references(m, chk, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), byte_offset, include_declaration) {
-                return Some(sites)
+                found_any = true
+                for s in sites {
+                    let mut dup = false
+                    for i in 0u64 .. list.len(out) {
+                        if out[i].path == s.path
+                            && out[i].selection_start == s.selection_start
+                            && out[i].selection_end == s.selection_end {
+                            if s.declaration { out[i].declaration = true }
+                            dup = true
+                            break
+                        }
+                    }
+                    if !dup { list.push(mut out, clone(s)) }
+                }
+            }
+        }
+    }
+    if !found_any { return None }
+    facts.sort_sites(mut out)
+    Some(take out)
+}
+
+fn splice_watch_manifest(raw: Bytes) -> Option[Bytes] {
+    let n = list.len(raw)
+    let needle = b"sources"
+    let nlen = list.len(needle)
+    let mut pos = 0u64
+    let mut found_sources: Option[u64] = None
+    while pos + nlen <= n {
+        let mut ok = true
+        for j in 0u64 .. nlen {
+            if raw[pos + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            let mut k = pos + nlen
+            while k < n && (raw[k] == b' ' || raw[k] == b'\t' || raw[k] == b'\r' || raw[k] == b'\n') {
+                k += 1
+            }
+            if k < n && raw[k] == b':' {
+                found_sources = Some(k + 1)
+                break
+            }
+        }
+        pos += 1
+    }
+    let start = found_sources?
+    let mut lb = start
+    while lb < n && raw[lb] != b'[' { lb += 1 }
+    if lb >= n { return None }
+    let mut depth = 0u64
+    let mut rb = lb
+    let mut in_str = false
+    while rb < n {
+        let c = raw[rb]
+        if in_str {
+            if c == b'\\' && rb + 1 < n {
+                rb += 2
+                continue
+            }
+            if c == b'"' { in_str = false }
+        } else {
+            if c == b'"' {
+                in_str = true
+            } else if c == b'[' {
+                depth += 1
+            } else if c == b']' {
+                if depth <= 1 { break }
+                depth -= 1
+            }
+        }
+        rb += 1
+    }
+    if rb >= n { return None }
+    // Check if there is already a trailing comma before `]`.
+    let mut prev = rb
+    while prev > lb + 1 && (raw[prev - 1] == b' ' || raw[prev - 1] == b'\t' || raw[prev - 1] == b'\r' || raw[prev - 1] == b'\n') {
+        prev -= 1
+    }
+    let insert_bytes = if prev == lb + 1 || raw[prev - 1] == b',' {
+        b"(\"hirsel_lsp_watch_eval.hirsel\", \"hirsel_lsp_watch_eval\"), "
+    } else {
+        b", (\"hirsel_lsp_watch_eval.hirsel\", \"hirsel_lsp_watch_eval\")"
+    }
+    let mut out: Bytes = list.with_capacity(n + list.len(insert_bytes))
+    list.append(mut out, list.slice(raw, 0, rb))
+    list.append(mut out, insert_bytes)
+    list.append(mut out, list.slice(raw, rb, n))
+    Some(take out)
+}
+
+fn format_scalar_bits(ty: u32, bits: u64) -> String {
+    if ty == hcompiler.types.BOOL {
+        if bits != 0 { "true" } else { "false" }
+    } else if ty == hcompiler.types.UNIT {
+        "()"
+    } else if ty == hcompiler.types.I8 {
+        let signed: i64 = if (bits & 0x80u64) != 0 {
+            let mag = (0x100u64 - (bits & 0xffu64))
+            return "-\(mag)"
+        } else {
+            return "\(bits & 0xffu64)"
+        }
+        "\(signed)"
+    } else if ty == hcompiler.types.I16 {
+        if (bits & 0x8000u64) != 0 {
+            let mag = 0x10000u64 - (bits & 0xffffu64)
+            "-\(mag)"
+        } else {
+            "\(bits & 0xffffu64)"
+        }
+    } else if ty == hcompiler.types.I32 {
+        if (bits & 0x80000000u64) != 0 {
+            let mag = 0x100000000u64 - (bits & 0xffffffffu64)
+            "-\(mag)"
+        } else {
+            "\(bits & 0xffffffffu64)"
+        }
+    } else if ty == hcompiler.types.I64 {
+        if (bits & 0x8000000000000000u64) != 0 {
+            let mag = (0u64 - bits)
+            "-\(mag)"
+        } else {
+            "\(bits)"
+        }
+    } else {
+        "\(bits)"
+    }
+}
+
+fn check_watch_trial(
+    p: Provider,
+    member_dir: String,
+    manifest_bytes: Bytes,
+    watch_src: Bytes,
+) -> Option[(source.syntax.Module, hcompiler.check.Checked)] {
+    let mut trial = new()
+    trial.workspace = clone(p.workspace)
+    trial.root_manifest = clone(p.root_manifest)
+    trial.root_lock = clone(p.root_lock)
+    trial.std_capture = clone(p.std_capture)
+    edit(
+        mut trial,
+        [
+            Put(directory: clone(member_dir), file: compiler.WorkspaceFile(path: "hirsel.hcfg", content: clone(manifest_bytes))),
+            Put(directory: clone(member_dir), file: compiler.WorkspaceFile(path: "hirsel_lsp_watch_eval.hirsel", content: clone(watch_src))),
+        ],
+    )
+    for item in trial.cached {
+        if item.directory == member_dir {
+            if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
+                return Some((clone(m), clone(chk)))
             }
         }
     }
     None
 }
 
+fn find_watch_fn_index(m: source.syntax.Module) -> Option[u64] {
+    for i in 0u64 .. list.len(m.functions) {
+        let sp = source.syntax.token(m, m.functions[i].name).span
+        let s: u64 = int.widen(sp.start)
+        let e = s + int.widen(sp.len)
+        if e <= list.len(m.source) && list.slice(m.source, s, e) == b"hirsel_lsp_watch_eval_fn" {
+            return Some(i)
+        }
+    }
+    None
+}
+
+pub fn eval_scalar_expr(p: Provider, root_path: String, abs_path: String, expr: String) -> Option[(String, String)] {
+    let (member_dir, _) = abs_to_member_rel(p, root_path, abs_path)?
+    let mut manifest_opt: Option[Bytes] = None
+    for m in p.workspace.members {
+        if m.directory == member_dir {
+            manifest_opt = find_member_file(m.files, "hirsel.hcfg")
+            break
+        }
+    }
+    let orig_manifest = manifest_opt?
+    let spliced_manifest = splice_watch_manifest(orig_manifest)?
+    let probe_src = string.into_bytes("pub fn hirsel_lsp_watch_eval_fn() { let _ = (\(expr)); }\n")
+    let (m1, chk1) = check_watch_trial(p, clone(member_dir), clone(spliced_manifest), probe_src)?
+    let fi1 = find_watch_fn_index(m1)?
+    let body = m1.functions[fi1].body
+    let Block(stmts: stmts, ..) = source.syntax.expr(m1, body) else { return None }
+    if stmts.len == 0 { return None }
+    let Let(value: val_eid, ..) = m1.stmts[int.widen(stmts.start)] else { return None }
+    let vidx: u64 = int.widen(val_eid.index)
+    if vidx >= list.len(chk1.types) || chk1.types[vidx] == hcompiler.types.NO_TYPE { return None }
+    let ty1 = chk1.types[vidx]
+    let ty_str = hcompiler.types.type_text(m1, chk1.tys, ty1)
+    let eval_src = string.into_bytes("pub fn hirsel_lsp_watch_eval_fn() -> \(ty_str) { \(expr) }\n")
+    let (m2, chk2) = check_watch_trial(p, member_dir, spliced_manifest, eval_src)?
+    let fi2 = find_watch_fn_index(m2)?
+    let entry: u32 = int.narrow(fi2)
+    let mut paths: List[String] = list.new()
+    for u in m2.units {
+        let mut pstr = clone(m2.packages[int.widen(u.package)].id)
+        for seg in u.module {
+            string.push(mut pstr, "/\(seg)")
+        }
+        list.push(mut paths, take pstr)
+    }
+    let limit = hcompiler.driver.InstanceLimit(count: 256, setting: None)
+    let artifact: Inline[u8, 32] = [0u8; 32]
+    let Ok((take asm, take units)) = hcompiler.closed.materialize(m2, chk2, paths, entry, artifact, limit) else {
+        return None
+    }
+    let eu = view m2.units[int.widen(m2.functions[fi2].unit)]
+    let entry_id = hcompiler.driver.Identity(
+        definition: hcompiler.driver.Definition(
+            package: clone(m2.packages[int.widen(eu.package)].id),
+            module: clone(eu.module),
+            name: "hirsel_lsp_watch_eval_fn",
+        ),
+        dictionaries: list.new(),
+        closures: list.new(),
+    )
+    let Ok(take code) = hcompiler.closed.join_units(asm, units, entry_id) else { return None }
+    let run = evaluator.hook_ops.evaluate_scalar(code, 5000000, 16777216)
+    let Ok(bits) = run.outcome else { return None }
+    let res_ty = chk2.signatures[fi2].result
+    let val = format_scalar_bits(res_ty, bits)
+    let json_val = if res_ty == hcompiler.types.UNIT { "null" } else { clone(val) }
+    Some((take val, take json_val))
+}
+
+pub fn eval_watch_expr(p: Provider, root_path: String, abs_path: String, expr: String) -> Option[String] {
+    let (val, _) = eval_scalar_expr(p, root_path, abs_path, expr)?
+    Some(" => \(val)")
+}
+
 pub fn inlay_hints_in(p: Provider, root_path: String, abs_path: String, start_offset: u64, end_offset: u64) -> List[facts.InlayHintFact] {
+    let mut out: List[facts.InlayHintFact] = list.new()
     for item in p.cached {
         if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
             let hints = facts.inlay_hints(m, chk, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), start_offset, end_offset)
             if !list.is_empty(hints) {
-                return hints
+                out = take hints
+                break
             }
         }
     }
-    list.new()
+    if let Some(raw) = source_bytes(p, clone(root_path), clone(abs_path)) {
+        let watches = facts.parse_watches(raw)
+        for w in watches {
+            if w.end_offset >= start_offset && w.end_offset <= end_offset {
+                if let Some(take label) = eval_watch_expr(p, clone(root_path), clone(abs_path), clone(w.expr)) {
+                    list.push(mut out, facts.InlayHintFact(offset: w.end_offset, kind: 1u8, label: take label))
+                }
+            }
+        }
+    }
+    take out
 }
 
 pub fn signature_help_at(p: Provider, root_path: String, abs_path: String, byte_offset: u64) -> Option[facts.SignatureFact] {
     for item in p.cached {
         if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
             if let Some(sig) = facts.signature_help(m, chk, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), byte_offset) {
+                return Some(sig)
+            }
+        }
+    }
+    let raw = source_bytes(p, clone(root_path), clone(abs_path))?
+    for item in p.cached {
+        if let Some(m) = view item.module {
+            if let Some(sig) = facts.signature_help_source(m, clone(raw), item.is_single_root, clone(root_path), clone(abs_path), byte_offset) {
+                return Some(sig)
+            }
+        }
+    }
+    for item in p.cached {
+        if let Some(m) = view item.last_module {
+            if let Some(sig) = facts.signature_help_source(m, clone(raw), item.is_single_root, clone(root_path), clone(abs_path), byte_offset) {
                 return Some(sig)
             }
         }
@@ -136,9 +449,7 @@ pub fn document_symbols_in(p: Provider, root_path: String, abs_path: String) -> 
     for item in p.cached {
         if let Some(m) = view item.module {
             let syms = facts.document_symbols(m, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path))
-            if !list.is_empty(syms) {
-                return syms
-            }
+            if !list.is_empty(syms) { return syms }
         }
     }
     list.new()
@@ -176,23 +487,75 @@ pub fn semantic_tokens_in(p: Provider, root_path: String, abs_path: String, raw_
 }
 
 pub fn prepare_rename_at(p: Provider, root_path: String, abs_path: String, byte_offset: u64) -> Option[(u64, u64, String)] {
+    if option.is_some(incomplete_member(p, clone(root_path))) { return None }
+    let mut hit: Option[(u64, u64, String)] = None
     for item in p.cached {
         if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
             if let Some(res) = facts.prepare_rename(m, chk, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), byte_offset) {
-                return Some(res)
+                hit = Some(res)
+                break
             }
         }
     }
-    None
+    let res = hit?
+    let sites = references_at(p, clone(root_path), clone(abs_path), byte_offset, true)?
+    if list.is_empty(sites) || has_generated_in_sites(p, clone(root_path), clone(sites)) { return None }
+    for s in sites {
+        if option.is_none(abs_to_member_rel(p, clone(root_path), clone(s.path))) { return None }
+    }
+    Some(res)
+}
+
+pub fn rename_sites_checked(
+    p: Provider,
+    root_path: String,
+    abs_path: String,
+    byte_offset: u64,
+    new_name: String,
+) -> Result[List[facts.SiteFact], String] {
+    let unsupported = "Rename requires a writable, unambiguous binding and complete scope"
+    if !facts.is_valid_identifier(new_name) { return Error("The new name must be a Hirsel identifier") }
+    if option.is_some(incomplete_member(p, clone(root_path))) { return Error(unsupported) }
+    let mut hit = false
+    for item in p.cached {
+        if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
+            if option.is_some(facts.prepare_rename(m, chk, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), byte_offset)) {
+                hit = true
+                break
+            }
+        }
+    }
+    if !hit { return Error(unsupported) }
+    let Some(sites) = references_at(p, clone(root_path), clone(abs_path), byte_offset, true) else {
+        return Error(unsupported)
+    }
+    if list.is_empty(sites) { return Error(unsupported) }
+    if has_generated_in_sites(p, clone(root_path), clone(sites)) {
+        return Error("Rename is not supported in files with generated declarations")
+    }
+    for s in sites {
+        if option.is_none(abs_to_member_rel(p, clone(root_path), clone(s.path))) {
+            return Error(unsupported)
+        }
+    }
+    if !validates_rename(p, root_path, clone(sites), new_name) {
+        return Error("Rename would change name resolution or shadow an active binding")
+    }
+    Ok(take sites)
 }
 
 pub fn completions_at(p: Provider, root_path: String, abs_path: String, byte_offset: u64) -> List[facts.Completion] {
+    let raw_live = source_bytes(p, clone(root_path), clone(abs_path))
     for item in p.cached {
         if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
-            let items = facts.completions(m, chk, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), byte_offset)
-            if !list.is_empty(items) {
-                return items
-            }
+            let items = facts.completions_with_live(m, chk, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), byte_offset, clone(raw_live))
+            if !list.is_empty(items) { return items }
+        }
+    }
+    for item in p.cached {
+        if let (Some(m), Some(chk)) = (view item.last_module, view item.last_checked) {
+            let items = facts.completions_with_live(m, chk, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), byte_offset, clone(raw_live))
+            if !list.is_empty(items) { return items }
         }
     }
     list.new()
@@ -217,9 +580,7 @@ fn abs_to_member_rel(p: Provider, root_path: String, abs_path: String) -> Option
         return Some((clone(diagnostics.ROOT_MEMBER), rel))
     }
     for m in p.workspace.members {
-        if let Some(inner) = strip_prefix_dir(rel, m.directory) {
-            return Some((clone(m.directory), inner))
-        }
+        if let Some(inner) = strip_prefix_dir(rel, m.directory) { return Some((clone(m.directory), inner)) }
     }
     None
 }
@@ -243,9 +604,7 @@ fn apply_byte_edits(raw: Bytes, edits: List[(u64, u64, Bytes)]) -> Option[Bytes]
     let mut out = clone(raw)
     let mut prev_start = 0xffffffffffffffffu64
     for e in sorted {
-        if e.0 > e.1 || e.1 > list.len(out) || e.1 > prev_start {
-            return None
-        }
+        if e.0 > e.1 || e.1 > list.len(out) || e.1 > prev_start { return None }
         let mut next: Bytes = list.with_capacity(list.len(out) - (e.1 - e.0) + list.len(e.2))
         list.append(mut next, list.slice(out, 0, e.0))
         list.append(mut next, e.2)
@@ -262,9 +621,7 @@ pub fn validates_rename(
     sites: List[facts.SiteFact],
     new_name: String,
 ) -> bool {
-    if list.is_empty(sites) || !facts.is_valid_identifier(new_name) {
-        return false
-    }
+    if list.is_empty(sites) || !facts.is_valid_identifier(new_name) { return false }
     let mut by_path: Map[String, List[(u64, u64, Bytes)]] = map.new()
     let rep = string.as_bytes(new_name)
     for s in sites {
@@ -283,13 +640,9 @@ pub fn validates_rename(
     let mut ws_edits: List[compiler.WorkspaceEdit] = list.new()
     let mut seen_paths: Map[String, bool] = map.new()
     for s in sites {
-        if option.is_some(map.get(seen_paths, s.path)) {
-            continue
-        }
+        if option.is_some(map.get(seen_paths, s.path)) { continue }
         map.insert(mut seen_paths, clone(s.path), true)
-        let Some((dir, inner)) = abs_to_member_rel(p, root_path, clone(s.path)) else {
-            return false
-        }
+        let Some((dir, inner)) = abs_to_member_rel(p, root_path, clone(s.path)) else { return false }
         let mut orig_opt: Option[Bytes] = None
         for m in p.workspace.members {
             if m.directory == dir {
@@ -297,15 +650,9 @@ pub fn validates_rename(
                 break
             }
         }
-        let Some(orig) = orig_opt else {
-            return false
-        }
-        let Some(file_edits) = map.get(by_path, s.path) else {
-            return false
-        }
-        let Some(take updated) = apply_byte_edits(orig, clone(file_edits)) else {
-            return false
-        }
+        let Some(orig) = orig_opt else { return false }
+        let Some(file_edits) = map.get(by_path, s.path) else { return false }
+        let Some(take updated) = apply_byte_edits(orig, clone(file_edits)) else { return false }
         list.push(
             mut ws_edits,
             Put(directory: dir, file: compiler.WorkspaceFile(path: inner, content: take updated)),
@@ -313,9 +660,7 @@ pub fn validates_rename(
     }
     edit(mut trial, ws_edits)
     for item in trial.cached {
-        if !list.is_empty(item.result.diagnostics.rows) {
-            return false
-        }
+        if !list.is_empty(item.result.diagnostics.rows) { return false }
     }
     true
 }
@@ -333,9 +678,7 @@ fn read_member_file_bytes(p: Provider, member_dir: String, is_single_root: bool,
         }
     }
     for m in p.workspace.members {
-        if m.directory == member_dir {
-            return find_member_file(m.files, rel)
-        }
+        if m.directory == member_dir { return find_member_file(m.files, rel) }
     }
     None
 }
@@ -347,30 +690,20 @@ pub fn fixes_in(p: Provider, root_path: String, abs_path: String) -> List[facts.
         let rfacts = view item.result.facts
         let count = list.len(rows)
         for i in 0u64 .. count {
-            if i >= list.len(rfacts) {
-                continue
-            }
+            if i >= list.len(rfacts) { continue }
             let row = view rows[i]
             let rf = view rfacts[i]
-            let Some(orig) = view rf.primary else {
-                continue
-            }
+            let Some(orig) = view rf.primary else { continue }
             let target_abs = resolve_abs_origin(root_path, item.directory, item.is_single_root, orig.path)
-            if target_abs != abs_path {
-                continue
-            }
+            if target_abs != abs_path { continue }
             // Existing structured fixes (b31f6bfe shape).
             for j in 0u64 .. list.len(row.fixes) {
                 let fx = view row.fixes[j]
-                if j >= list.len(rf.fixes) {
-                    continue
-                }
+                if j >= list.len(rf.fixes) { continue }
                 let ff = view rf.fixes[j]
                 let mut edits: List[facts.FixEdit] = list.new()
                 for k in 0u64 .. list.len(fx.edits) {
-                    if k >= list.len(ff.edits) {
-                        continue
-                    }
+                    if k >= list.len(ff.edits) { continue }
                     let eo = view ff.edits[k]
                     let ep = resolve_abs_origin(root_path, item.directory, item.is_single_root, eo.path)
                     list.push(
@@ -378,9 +711,7 @@ pub fn fixes_in(p: Provider, root_path: String, abs_path: String) -> List[facts.
                         facts.FixEdit(path: ep, start: eo.start, end: eo.end, new_text: clone(fx.edits[k].text)),
                     )
                 }
-                if list.is_empty(edits) {
-                    continue
-                }
+                if list.is_empty(edits) { continue }
                 let is_safe = match fx.applicability {
                     Safe => true,
                     _ => false,
@@ -407,8 +738,46 @@ pub fn fixes_in(p: Provider, root_path: String, abs_path: String) -> List[facts.
                     ),
                 )
             }
+            // Synthesize OWN-7 missing `mut ` argument fix when no explicit fix exists.
+            if row.rule == "OWN-7" && row.message == "expected a `mut` argument" && list.is_empty(row.fixes) {
+                let mut dup = false
+                for prev in out {
+                    if prev.code == "OWN-7" && prev.start == orig.start && prev.end == orig.end {
+                        dup = true
+                        break
+                    }
+                }
+                if !dup {
+                    let mut edits: List[facts.FixEdit] = list.new()
+                    list.push(
+                        mut edits,
+                        facts.FixEdit(path: clone(abs_path), start: orig.start, end: orig.start, new_text: "mut "),
+                    )
+                    list.push(
+                        mut out,
+                        facts.Fix(
+                            start: orig.start,
+                            end: orig.end,
+                            title: "Insert \"mut \" (OWN-7)",
+                            code: "OWN-7",
+                            safe: true,
+                            edits: take edits,
+                            preferred: true,
+                            verified: None,
+                        ),
+                    )
+                }
+            }
             // Synthesize LANG-7 typo-replacement fixes when no explicit fix exists.
             if row.rule == "LANG-7" && list.is_empty(row.fixes) {
+                let mut already_lang7 = false
+                for prev in out {
+                    if prev.code == "LANG-7" && prev.start == orig.start && prev.end == orig.end {
+                        already_lang7 = true
+                        break
+                    }
+                }
+                if already_lang7 { continue }
                 if let (Some(m), Some(file_bytes)) = (
                     view item.module,
                     read_member_file_bytes(p, item.directory, item.is_single_root, orig.path),
@@ -422,9 +791,7 @@ pub fn fixes_in(p: Provider, root_path: String, abs_path: String) -> List[facts.
                                 continue
                             }
                             for ci in 0u64 .. list.len(cands) {
-                                if ci >= 4u64 {
-                                    break
-                                }
+                                if ci >= 4u64 { break }
                                 let cand = view cands[ci]
                                 let mut is_clean = false
                                 if let Some(take updated) = apply_byte_edits(file_bytes, [(orig.start, orig.end, clone(string.as_bytes(cand)))]) {
@@ -442,9 +809,7 @@ pub fn fixes_in(p: Provider, root_path: String, abs_path: String) -> List[facts.
                                         }
                                     }
                                 }
-                                if is_clean {
-                                    list.push(mut clean_indices, base_len + ci)
-                                }
+                                if is_clean { list.push(mut clean_indices, base_len + ci) }
                                 let mut edits: List[facts.FixEdit] = list.new()
                                 list.push(mut edits, facts.FixEdit(path: clone(abs_path), start: orig.start, end: orig.end, new_text: clone(cand)))
                                 list.push(
@@ -461,9 +826,7 @@ pub fn fixes_in(p: Provider, root_path: String, abs_path: String) -> List[facts.
                                     ),
                                 )
                             }
-                            if list.len(clean_indices) == 1 {
-                                out[clean_indices[0]].preferred = true
-                            }
+                            if list.len(clean_indices) == 1 { out[clean_indices[0]].preferred = true }
                         }
                     }
                 }
@@ -500,12 +863,8 @@ fn record_file(mut out: Bytes, path: String, data: Bytes) {
 
 fn compute_revision(ws: compiler.Workspace, root_manifest: Option[Bytes], root_lock: Option[Bytes]) -> String {
     let mut buf: Bytes = list.new()
-    if let Some(m) = view root_manifest {
-        record_file(mut buf, "hirsel.hcfg", m)
-    }
-    if let Some(l) = view root_lock {
-        record_file(mut buf, "hirsel.lock", l)
-    }
+    if let Some(m) = view root_manifest { record_file(mut buf, "hirsel.hcfg", m) }
+    if let Some(l) = view root_lock { record_file(mut buf, "hirsel.lock", l) }
     let mut dirs: List[String] = list.new()
     for m in ws.members {
         list.push(mut dirs, clone(m.directory))
@@ -513,9 +872,7 @@ fn compute_revision(ws: compiler.Workspace, root_manifest: Option[Bytes], root_l
     list.sort_ordered(mut dirs)
     for dir in dirs {
         for m in ws.members {
-            if m.directory != dir {
-                continue
-            }
+            if m.directory != dir { continue }
             let mut paths: List[String] = list.new()
             for f in m.files {
                 list.push(mut paths, clone(f.path))
@@ -544,9 +901,7 @@ fn split_lines_text(raw: String) -> List[String] {
             start = i + 1
         }
     }
-    if start < list.len(b) {
-        list.push(mut out, clone(string.slice(raw, start, list.len(b))))
-    }
+    if start < list.len(b) { list.push(mut out, clone(string.slice(raw, start, list.len(b)))) }
     take out
 }
 
@@ -555,22 +910,16 @@ fn strip_prefix_dir(path: String, prefix: String) -> Option[String] {
     let xb = string.as_bytes(prefix)
     let plen = list.len(pb)
     let xlen = list.len(xb)
-    if plen <= xlen || pb[xlen] != b'/' {
-        return None
-    }
+    if plen <= xlen || pb[xlen] != b'/' { return None }
     for i in 0u64 .. xlen {
-        if pb[i] != xb[i] {
-            return None
-        }
+        if pb[i] != xb[i] { return None }
     }
     Some(clone(string.slice(path, xlen + 1, plen)))
 }
 
 fn find_member_file(files: List[compiler.WorkspaceFile], path: String) -> Option[Bytes] {
     for f in files {
-        if f.path == path {
-            return Some(clone(f.content))
-        }
+        if f.path == path { return Some(clone(f.content)) }
     }
     None
 }
@@ -582,17 +931,13 @@ fn cfg_is(doc: source.hcfg.Document, id: source.hcfg.NodeId, kind: u8, name: Str
 
 fn cfg_text(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Result[String, String] {
     let n = source.hcfg.node(doc, id)
-    if n.kind != source.hcfg.LITERAL {
-        return Error("expected string")
-    }
+    if n.kind != source.hcfg.LITERAL { return Error("expected string") }
     let token = source.hcfg.token(doc, n.token)
     let mut data: Bytes = list.new()
     if token.kind != source.lex.STRING || !source.lex.decode(doc.source, token, mut data, 1024) {
         return Error("invalid manifest string")
     }
-    let Ok(take value) = string.from_utf8(take data) else {
-        return Error("invalid manifest text")
-    }
+    let Ok(take value) = string.from_utf8(take data) else { return Error("invalid manifest text") }
     Ok(take value)
 }
 
@@ -600,9 +945,7 @@ fn version_major(version: String) -> Result[String, String] {
     let b = string.as_bytes(version)
     for i in 0u64 .. list.len(b) {
         if b[i] == b'.' {
-            if i == 0 {
-                return Error("invalid version")
-            }
+            if i == 0 { return Error("invalid version") }
             return Ok(clone(string.slice(version, 0, i)))
         }
     }
@@ -678,9 +1021,7 @@ fn synthesize_lock(metas: List[ParsedPkgMeta]) -> Bytes {
         let mut targets: List[String] = list.new()
         let mut by_name: Map[String, String] = map.new()
         for (dep_name, dep_id, is_std) in row.edges {
-            if is_std {
-                needs_std = true
-            }
+            if is_std { needs_std = true }
             if !option.is_some(map.get(by_name, dep_name)) {
                 list.push(mut targets, clone(dep_name))
                 map.insert(mut by_name, clone(dep_name), clone(dep_id))
@@ -691,12 +1032,8 @@ fn synthesize_lock(metas: List[ParsedPkgMeta]) -> Bytes {
         string.push(mut line, "                version: \"\(row.version)\",\n                dir: \"\(row.dir)\",\n")
         string.push(mut line, "            ),\n            edges: [")
         for k in 0u64 .. list.len(targets) {
-            if k > 0 {
-                string.push(mut line, ", ")
-            }
-            if let Some(id) = map.get(by_name, targets[k]) {
-                string.push(mut line, "\"\(id)\"")
-            }
+            if k > 0 { string.push(mut line, ", ") }
+            if let Some(id) = map.get(by_name, targets[k]) { string.push(mut line, "\"\(id)\"") }
         }
         string.push(mut line, "],\n        )),\n")
         list.push(mut names, clone(row.name))
@@ -713,9 +1050,7 @@ fn synthesize_lock(metas: List[ParsedPkgMeta]) -> Bytes {
     list.sort_ordered(mut names)
     let mut text = "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n"
     for name in names {
-        if let Some(line) = map.get(encoded, name) {
-            string.push(mut text, line)
-        }
+        if let Some(line) = map.get(encoded, name) { string.push(mut text, line) }
     }
     string.push(mut text, "    ],\n)\n")
     string.into_bytes(take text)
@@ -740,16 +1075,10 @@ fn extract_line_text(src: Bytes, at: u64) -> String {
     let n = list.len(src)
     let pos = if at > n { n } else { at }
     let mut start = pos
-    while start > 0 && src[start - 1] != b'\n' {
-        start -= 1
-    }
+    while start > 0 && src[start - 1] != b'\n' { start -= 1 }
     let mut end = pos
-    while end < n && src[end] != b'\n' {
-        end += 1
-    }
-    if end > start && src[end - 1] == b'\r' {
-        end -= 1
-    }
+    while end < n && src[end] != b'\n' { end += 1 }
+    if end > start && src[end - 1] == b'\r' { end -= 1 }
     match string.from_utf8(clone(list.slice(src, start, end))) {
         Ok(take s) => s,
         Error(_) => "",
@@ -760,14 +1089,10 @@ fn find_unit_index(units: List[source.syntax.Unit], byte_offset: u64) -> Option[
     for i in 0u64 .. list.len(units) {
         let u = view units[i]
         if byte_offset >= u.start && byte_offset <= u.start + u.len {
-            if byte_offset < u.start + u.len || u.len == 0 || i + 1 == list.len(units) {
-                return Some(i)
-            }
+            if byte_offset < u.start + u.len || u.len == 0 || i + 1 == list.len(units) { return Some(i) }
         }
     }
-    if !list.is_empty(units) {
-        return Some(list.len(units) - 1)
-    }
+    if !list.is_empty(units) { return Some(list.len(units) - 1) }
     None
 }
 
@@ -961,6 +1286,34 @@ fn project_refusal(
             None,
         )
     }
+    if r.message == "expected a `mut` argument"
+        || r.message == "a `mut` argument must be a local, its field or element"
+        || r.message == "a `mut` argument must be a mutable local" {
+        return project_span_diag(
+            m.source,
+            m.units,
+            is_single_root,
+            "OWN-7",
+            r.span,
+            r.message,
+            None,
+            None,
+            None,
+        )
+    }
+    if r.message == "match does not cover every value" {
+        return project_span_diag(
+            m.source,
+            m.units,
+            is_single_root,
+            "LANG-17",
+            r.span,
+            "match is missing cases (does not cover every value)",
+            None,
+            None,
+            None,
+        )
+    }
     project_span_diag(
         m.source,
         m.units,
@@ -1022,17 +1375,13 @@ fn split_manifest_error(directory: String, message: String) -> (String, String) 
                 c2 = Some(i)
                 break
             }
-            if b[i] < b'0' || b[i] > b'9' {
-                break
-            }
+            if b[i] < b'0' || b[i] > b'9' { break }
         }
         if let Some(end_line) = c2 {
             let head = clone(string.slice(message, 0, c1))
             if end_line > c1 + 1 && (std.string.ends_with(head, ".hcfg") || std.string.ends_with(head, ".lock")) {
                 let mut rest_start = end_line + 1
-                if rest_start < list.len(b) && b[rest_start] == b' ' {
-                    rest_start += 1
-                }
+                if rest_start < list.len(b) && b[rest_start] == b' ' { rest_start += 1 }
                 let path = if directory == diagnostics.ROOT_MEMBER {
                     match strip_prefix_dir(head, VIRTUAL_ROOT) {
                         Some(inner) => "\(diagnostics.ROOT_MEMBER)/\(inner)",
@@ -1084,8 +1433,44 @@ fn manifest_error_member(directory: String, message: String) -> CachedMember {
         ),
         module: None,
         checked: None,
+        emits: list.new(),
+        last_module: None,
+        last_checked: None,
         is_single_root: directory == diagnostics.ROOT_MEMBER,
     )
+}
+
+fn build_member_sources(
+    src: Bytes,
+    units: List[source.syntax.Unit],
+    is_single_root: bool,
+) -> List[compiler.SourceText] {
+    let mut out: List[compiler.SourceText] = list.new()
+    for u in units {
+        if u.start + u.len <= list.len(src) {
+            list.push(
+                mut out,
+                compiler.SourceText(
+                    path: snapshot_unit_path(u.name, is_single_root),
+                    package: "",
+                    digest: "",
+                    text: clone(list.slice(src, u.start, u.start + u.len)),
+                ),
+            )
+        }
+    }
+    take out
+}
+
+fn minimal_std_capture() -> Bytes {
+    let mut out: Bytes = list.new()
+    record_file(
+        mut out,
+        "hirsel.hcfg",
+        b"pkg_v1.Package(name: \"std\", version: \"1.0.0\", charge: ChargeV1, sources: [(\"empty.hirsel\", \"empty\")], dependencies: [])\n",
+    )
+    record_file(mut out, "empty.hirsel", b"")
+    take out
 }
 
 fn check_single_member(
@@ -1174,7 +1559,7 @@ fn check_single_member(
     let std_bytes = if needs_std {
         match view p.std_capture {
             Some(s) => clone(s),
-            None => list.new(),
+            None => minimal_std_capture(),
         }
     } else {
         list.new()
@@ -1193,6 +1578,7 @@ fn check_single_member(
             parsed
         },
         Error(fault) => {
+            let sources = build_member_sources(input_text, input_units, is_single_root)
             let (take diag, take fact) = project_fault(input_text, input_units, is_single_root, fault)
             let mut rows: List[compiler.Diagnostic] = list.new()
             list.push(mut rows, take diag)
@@ -1207,14 +1593,18 @@ fn check_single_member(
                     coverage: Complete,
                     diagnostics: compiler.Report(rows: take rows, dropped: 0),
                     facts: take facts,
-                    sources: list.new(),
+                    sources: take sources,
                 ),
                 module: None,
                 checked: None,
+                emits: list.new(),
+                last_module: None,
+                last_checked: None,
                 is_single_root: is_single_root,
             )
         },
     }
+    let sources = build_member_sources(m.source, m.units, is_single_root)
     let mut session = match map.remove(mut p.sessions, member_dir) {
         Some(take s) => s,
         None => hcompiler.check.session(),
@@ -1224,8 +1614,10 @@ fn check_single_member(
     let mut facts: List[compiler.RowFacts] = list.new()
     let mut cached_checked: Option[hcompiler.check.Checked] = None
     let mut cached_mod: Option[source.syntax.Module] = None
+    let mut emits: List[bool] = list.new()
     match hcompiler.driver.inspect(mut session, mut m_inspect) {
         Ok(obs) => {
+            emits = clone(obs.emits)
             if list.is_empty(obs.refusals) {
                 let mut m_sem = clone(m)
                 if let Ok((take chk, _)) = hcompiler.check.check_session(mut session, mut m_sem) {
@@ -1260,21 +1652,132 @@ fn check_single_member(
             coverage: Complete,
             diagnostics: compiler.Report(rows: take rows, dropped: 0),
             facts: take facts,
-            sources: list.new(),
+            sources: take sources,
         ),
         module: take cached_mod,
         checked: take cached_checked,
+        emits: take emits,
+        last_module: None,
+        last_checked: None,
         is_single_root: is_single_root,
+    )
+}
+
+fn carry_last_checked(prev: List[CachedMember], mut next: List[CachedMember]) {
+    for i in 0u64 .. list.len(next) {
+        if option.is_some(view next[i].checked) && option.is_some(view next[i].module) {
+            next[i].last_module = clone(next[i].module)
+            next[i].last_checked = clone(next[i].checked)
+        } else {
+            for old in prev {
+                if old.directory == next[i].directory {
+                    next[i].last_module = clone(old.last_module)
+                    next[i].last_checked = clone(old.last_checked)
+                    break
+                }
+            }
+        }
+    }
+}
+
+fn lock_matches_metas(lock_bytes: Bytes, metas: List[ParsedPkgMeta], is_single_root: bool) -> bool {
+    let Ok(take doc) = source.hcfg.read(clone(lock_bytes), source.hcfg.limits()) else { return false }
+    let root = source.hcfg.root()
+    let Ok(Some(pkgs_node)) = source.hcfg.field(doc, root, "packages") else { return false }
+    let pn = source.hcfg.node(doc, pkgs_node)
+    if pn.kind != source.hcfg.LIST { return false }
+    let mut lock_members: List[(String, String, String)] = list.new()
+    for i in 0u32 .. pn.count {
+        let pair = source.hcfg.child(doc, pkgs_node, i)
+        let pair_n = source.hcfg.node(doc, pair)
+        if pair_n.kind != source.hcfg.TUPLE || pair_n.count != 2 { continue }
+        let Ok(take pkg_id) = cfg_text(doc, source.hcfg.child(doc, pair, 0)) else { return false }
+        let row_node = source.hcfg.child(doc, pair, 1)
+        let Ok(Some(kind_node)) = source.hcfg.field(doc, row_node, "kind") else { continue }
+        if cfg_is(doc, kind_node, source.hcfg.CALL, "Member") {
+            let Ok(Some(ver_node)) = source.hcfg.field(doc, kind_node, "version") else { return false }
+            let Ok(Some(dir_node)) = source.hcfg.field(doc, kind_node, "dir") else { return false }
+            let Ok(take ver) = cfg_text(doc, ver_node) else { return false }
+            let Ok(take dir) = cfg_text(doc, dir_node) else { return false }
+            list.push(mut lock_members, (take pkg_id, take ver, take dir))
+        }
+    }
+    if list.len(lock_members) != list.len(metas) { return false }
+    for meta in metas {
+        let want_dir = if is_single_root { "." } else { clone(meta.dir) }
+        let mut matched = false
+        for (lid, lver, ldir) in lock_members {
+            if lid == meta.id && lver == meta.version && ldir == want_dir {
+                matched = true
+                break
+            }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+fn stale_lock_member(m: compiler.WorkspaceMember) -> CachedMember {
+    let message = "hirsel.lock is out of date. Run hirsel lock . to refresh package analysis."
+    let mut rows: List[compiler.Diagnostic] = list.new()
+    let mut facts: List[compiler.RowFacts] = list.new()
+    for f in m.files {
+        if std.string.ends_with(f.path, ".hirsel") || f.path == "hirsel.hcfg" {
+            let path = "\(m.directory)/\(f.path)"
+            list.push(
+                mut rows,
+                compiler.Diagnostic(
+                    rule: "",
+                    at: compiler.Span(file: clone(path), line: 1, column: 1, end_line: 1, end_column: 1),
+                    message: clone(message),
+                    declared: None,
+                    required: None,
+                    related: list.new(),
+                    fixes: list.new(),
+                ),
+            )
+            list.push(
+                mut facts,
+                compiler.RowFacts(
+                    kind: CheckRefusal,
+                    primary: Some(compiler.Origin(path: take path, start: 0, end: 0)),
+                    causes: list.new(),
+                    data: None,
+                    fixes: list.new(),
+                    preferred: None,
+                ),
+            )
+        }
+    }
+    CachedMember(
+        directory: clone(m.directory),
+        package_id: "",
+        result: compiler.MemberResult(
+            directory: clone(m.directory),
+            identity: "",
+            coverage: UnavailableMember(clone(message)),
+            diagnostics: compiler.Report(rows: take rows, dropped: 0),
+            facts: take facts,
+            sources: list.new(),
+        ),
+        module: None,
+        checked: None,
+        emits: list.new(),
+        last_module: None,
+        last_checked: None,
+        is_single_root: m.directory == diagnostics.ROOT_MEMBER,
     )
 }
 
 fn check_all(mut p: Provider) {
     let ws = clone(p.workspace)
+    let prev_cached = replace(mut p.cached, list.new())
     p.revision = compute_revision(ws, p.root_manifest, p.root_lock)
     let mut next_cached: List[CachedMember] = list.new()
     if list.len(ws.members) == 1 && ws.members[0].directory == diagnostics.ROOT_MEMBER {
         let Some(pkg_bytes) = find_member_file(ws.members[0].files, "hirsel.hcfg") else {
             list.push(mut next_cached, manifest_error_member(clone(diagnostics.ROOT_MEMBER), "missing hirsel.hcfg"))
+            carry_last_checked(prev_cached, mut next_cached)
             p.cached = take next_cached
             return
         }
@@ -1282,9 +1785,18 @@ fn check_all(mut p: Provider) {
             Ok(take meta) => meta,
             Error(why) => {
                 list.push(mut next_cached, manifest_error_member(clone(diagnostics.ROOT_MEMBER), why))
+                carry_last_checked(prev_cached, mut next_cached)
                 p.cached = take next_cached
                 return
             },
+        }
+        if let Some(lock_bytes) = view p.root_lock {
+            if !lock_matches_metas(lock_bytes, [clone(meta)], true) {
+                list.push(mut next_cached, stale_lock_member(clone(ws.members[0])))
+                carry_last_checked(prev_cached, mut next_cached)
+                p.cached = take next_cached
+                return
+            }
         }
         let synth_root = string.into_bytes("pkg_v1.Workspace(members: [\"\(VIRTUAL_ROOT)\"])\n")
         let synth_lock = synthesize_lock([take meta])
@@ -1298,6 +1810,7 @@ fn check_all(mut p: Provider) {
             synth_lock,
         )
         list.push(mut next_cached, take res)
+        carry_last_checked(prev_cached, mut next_cached)
         p.cached = take next_cached
         return
     }
@@ -1306,28 +1819,41 @@ fn check_all(mut p: Provider) {
         None => {
             let mut txt = "pkg_v1.Workspace(members: ["
             for i in 0u64 .. list.len(ws.members) {
-                if i > 0 {
-                    string.push(mut txt, ", ")
-                }
+                if i > 0 { string.push(mut txt, ", ") }
                 std.json.push_quoted(mut txt, ws.members[i].directory)
             }
             string.push(mut txt, "])\n")
             string.into_bytes(take txt)
         },
     }
+    let mut parsed_metas: List[ParsedPkgMeta] = list.new()
+    let mut all_metas_ok = true
+    for m in ws.members {
+        if let Some(pkg_bytes) = find_member_file(m.files, "hirsel.hcfg") {
+            if let Ok(take meta) = parse_pkg_meta(clone(m.directory), take pkg_bytes) {
+                list.push(mut parsed_metas, take meta)
+            } else {
+                all_metas_ok = false
+            }
+        } else {
+            all_metas_ok = false
+        }
+    }
+    if all_metas_ok {
+        if let Some(lock_bytes) = view p.root_lock {
+            if !lock_matches_metas(lock_bytes, parsed_metas, false) {
+                for m in ws.members {
+                    list.push(mut next_cached, stale_lock_member(clone(m)))
+                }
+                carry_last_checked(prev_cached, mut next_cached)
+                p.cached = take next_cached
+                return
+            }
+        }
+    }
     let lock_bytes = match view p.root_lock {
         Some(b) => clone(b),
-        None => {
-            let mut metas: List[ParsedPkgMeta] = list.new()
-            for m in ws.members {
-                if let Some(pkg_bytes) = find_member_file(m.files, "hirsel.hcfg") {
-                    if let Ok(take meta) = parse_pkg_meta(clone(m.directory), take pkg_bytes) {
-                        list.push(mut metas, take meta)
-                    }
-                }
-            }
-            synthesize_lock(take metas)
-        },
+        None => synthesize_lock(take parsed_metas),
     }
     for m in ws.members {
         let res = check_single_member(
@@ -1341,6 +1867,7 @@ fn check_all(mut p: Provider) {
         )
         list.push(mut next_cached, take res)
     }
+    carry_last_checked(prev_cached, mut next_cached)
     p.cached = take next_cached
 }
 
@@ -1399,9 +1926,7 @@ pub fn edit(mut p: Provider, edits: List[compiler.WorkspaceEdit]) {
                         let old = replace(mut p.workspace.members[i].files, list.new())
                         let mut kept: List[compiler.WorkspaceFile] = list.new()
                         for f in old {
-                            if f.path != target_path {
-                                list.push(mut kept, clone(f))
-                            }
+                            if f.path != target_path { list.push(mut kept, clone(f)) }
                         }
                         p.workspace.members[i].files = take kept
                         break
