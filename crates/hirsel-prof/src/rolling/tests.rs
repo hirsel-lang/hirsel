@@ -352,7 +352,7 @@ fn live_incident(out: &Path, raw: &Path) {
         );
         thread::sleep(Duration::from_millis(10));
     }
-    let mut selection = hirsel_core_ids::prof_job::Selection {
+    let mut selection = crate::Selection {
         start_ns: None,
         end_ns: None,
         limit: 128,
@@ -511,7 +511,7 @@ fn full_run_producer_alignment() {
     assert!(status.success());
     let report = crate::timeline(
         &out,
-        &hirsel_core_ids::prof_job::Selection {
+        &crate::Selection {
             start_ns: None,
             end_ns: None,
             limit: 128,

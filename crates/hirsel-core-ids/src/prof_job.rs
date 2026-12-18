@@ -24,11 +24,6 @@ pub enum Job {
         debug: Option<OsString>,
         sources: Sources,
     },
-    Timeline {
-        profile: OsString,
-        selection: Selection,
-        html: Option<OsString>,
-    },
 }
 
 /// How a launched program is observed.
@@ -144,12 +139,4 @@ pub enum EventRequest {
         presented_ns: Option<u64>,
         callback_ns: u64,
     },
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Selection {
-    pub start_ns: Option<u64>,
-    pub end_ns: Option<u64>,
-    pub incident: Option<String>,
-    pub limit: usize,
 }

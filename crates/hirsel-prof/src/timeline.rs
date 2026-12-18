@@ -1,10 +1,16 @@
 //! Bounded offline selection. Absolute clock values and IDs are decimal strings
 //! throughout, including values too large for SQLite INTEGER or JS Number.
 use crate::profile::{Profile, Result, Timestamp, Unsigned};
-use hirsel_core_ids::prof_job::Selection;
 use rusqlite::{Connection, OptionalExtension, types::ValueRef};
 use serde_json::{Value, json};
 use std::path::Path;
+
+pub(crate) struct Selection {
+    pub(crate) start_ns: Option<u64>,
+    pub(crate) end_ns: Option<u64>,
+    pub(crate) incident: Option<String>,
+    pub(crate) limit: usize,
+}
 
 const MAX_ROWS: usize = 4096;
 const MAX_DEPTH: usize = 64;

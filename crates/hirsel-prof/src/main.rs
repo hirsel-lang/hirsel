@@ -20,7 +20,6 @@ macro_rules! eprintln {
     };
 }
 
-use std::io::Write as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -96,36 +95,6 @@ fn run(job: Job) -> Result<()> {
             })?;
             report_capture(&saved)?;
             println!("{}", saved.display());
-            Ok(())
-        }
-        Job::Timeline {
-            profile,
-            selection,
-            html,
-        } => {
-            let report = hirsel_prof::timeline(Path::new(&profile), &selection)?;
-            let json = serde_json::to_string(&report)?;
-            if let Some(out) = html {
-                let template = include_str!("viewer.html");
-                let placeholder = "__HIRSEL_TIMELINE_JSON__";
-                assert_eq!(template.matches(placeholder).count(), 1);
-                let escaped = json
-                    .replace('&', r"\u0026")
-                    .replace('<', r"\u003c")
-                    .replace('>', r"\u003e")
-                    .replace('\u{2028}', r"\u2028")
-                    .replace('\u{2029}', r"\u2029");
-                let path = Path::new(&out);
-                let parent = path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."));
-                let mut file = tempfile::NamedTempFile::new_in(parent)?;
-                file.write_all(template.replacen(placeholder, &escaped, 1).as_bytes())?;
-                hirsel_durable_publish::durable_publish_new(&file.into_temp_path(), path)?;
-            } else {
-                println!("{json}");
-            }
             Ok(())
         }
     }

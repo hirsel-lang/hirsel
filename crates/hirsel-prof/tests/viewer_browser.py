@@ -24,10 +24,10 @@ THIN = " "
 
 
 def asset_path():
-    for candidate in (Path("crates/hirsel-prof/src/viewer.html"), Path(__file__).resolve().parents[1] / "src/viewer.html"):
+    for candidate in (Path("core/hosts/prof_image/viewer.html"), Path(__file__).resolve().parents[3] / "core/hosts/prof_image/viewer.html"):
         if candidate.is_file():
             return candidate
-    sys.exit("viewer_browser: crates/hirsel-prof/src/viewer.html not found")
+    sys.exit("viewer_browser: core/hosts/prof_image/viewer.html not found")
 
 
 def embed(asset, text):

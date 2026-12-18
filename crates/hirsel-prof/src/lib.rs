@@ -17,8 +17,10 @@ use host::rolling_cpu;
 mod runtime_names;
 pub use rolling::{run_rolling, snapshot};
 mod tail;
+#[cfg(test)]
 mod timeline;
-pub use timeline::timeline;
+#[cfg(test)]
+pub(crate) use timeline::{Selection, timeline};
 mod unwind;
 
 pub use profile::{CaptureMode, Profile, ProfileWriter, RunMeta};

@@ -538,7 +538,10 @@ pub(crate) fn query(invocation: Request<ProfileQueryOption>) -> Result<()> {
         "prof timeline" | "prof view" => 1024,
         _ => 20,
     };
-    let (mut start_ns, mut end_ns, mut incident, mut html) = (None, None, None, None);
+    let mut start_ns: Option<u64> = None;
+    let mut end_ns: Option<u64> = None;
+    let mut incident: Option<String> = None;
+    let mut html: Option<OsString> = None;
     let mut depth: u32 = 5;
     let mut min_delta_pct: f64 = 1.0;
     let mut json = false;
@@ -574,16 +577,64 @@ pub(crate) fn query(invocation: Request<ProfileQueryOption>) -> Result<()> {
         if command == "prof view" && html.is_none() {
             return Err("prof view requires -o FILE.html".into());
         }
-        return hand_off(&Job::Timeline {
-            profile: path.into(),
-            selection: prof_job::Selection {
-                start_ns,
-                end_ns,
-                incident,
-                limit,
-            },
-            html,
-        });
+        let input_path = Path::new(path);
+        let input_name = input_path
+            .file_name()
+            .ok_or("prof timeline input must be a file path")?;
+        let input_dir = raw_observation_dir(input_path);
+        let sub = if command == "prof view" {
+            "view"
+        } else {
+            "timeline"
+        };
+        let mut owned_args: Vec<OsString> = Vec::new();
+        owned_args.push(OsString::from(sub));
+        owned_args.push(input_name.to_os_string());
+        owned_args.push(OsString::from("--limit"));
+        owned_args.push(OsString::from(limit.to_string()));
+        if let Some(v) = start_ns {
+            owned_args.push(OsString::from("--start-ns"));
+            owned_args.push(OsString::from(v.to_string()));
+        }
+        if let Some(v) = end_ns {
+            owned_args.push(OsString::from("--end-ns"));
+            owned_args.push(OsString::from(v.to_string()));
+        }
+        if let Some(inc) = incident {
+            owned_args.push(OsString::from("--incident"));
+            owned_args.push(OsString::from(inc));
+        }
+        let arg_refs: Vec<&OsStr> = owned_args.iter().map(OsString::as_os_str).collect();
+        let (_helper_fd, mut cmd) = prof_image(command, &arg_refs)?;
+        cmd.current_dir(&input_dir);
+        let output = cmd.output().map_err(|error| {
+            format!("failed to start the installed prof-image executable: {error}")
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let msg = stderr
+                .trim()
+                .strip_prefix("hirsel: ")
+                .unwrap_or_else(|| stderr.trim());
+            let detail = if msg.is_empty() {
+                format!("prof-image exited with {}", output.status)
+            } else {
+                msg.to_owned()
+            };
+            return Err(detail.into());
+        }
+        if let Some(out) = html {
+            let out_path = Path::new(&out);
+            let parent = raw_observation_dir(out_path);
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            file.write_all(&output.stdout)?;
+            hirsel_durable_publish::durable_publish_new(&file.into_temp_path(), out_path)?;
+        } else {
+            let text = String::from_utf8(output.stdout)
+                .map_err(|_| "prof-image emitted invalid UTF-8 timeline JSON")?;
+            print!("{text}");
+        }
+        return Ok(());
     }
     let subcommand = command
         .strip_prefix("prof ")
