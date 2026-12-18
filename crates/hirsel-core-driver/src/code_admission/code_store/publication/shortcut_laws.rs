@@ -5,12 +5,10 @@ use hirsel_core_ir::normal::MemberAbi;
 use hirsel_pkg::installed::registration::{PreparedSelection, Registration};
 
 pub(super) fn check() {
-    for (requirement, expected, missing) in [
-        (1283, "", false),
-        (1537, "startup getter requires the toolchain Runner", false),
-        (1540, "prepared engine requirement", false),
-        (1537, "", true),
-    ] {
+    for [requirement, missing, expected] in examples::<4, 3>("tests/shortcut_examples", 3) {
+        let missing: bool = missing.parse().unwrap();
+        assert_eq!(missing, expected == "Missing");
+        let expected = if missing { "" } else { expected.as_str() };
         let mut fixture = Fixture::new("entry");
         let leaf = fixture.body("leaf", "()", "", "return");
         let target = fixture.group(&[(leaf, vec![])], 0);
@@ -42,7 +40,7 @@ pub(super) fn check() {
             drops: vec![],
             sources: vec![],
             sites: signature,
-            requirements: vec![requirement],
+            requirements: vec![requirement.parse().unwrap()],
             metering: signature,
             debits: index::Debits {
                 members: 2,

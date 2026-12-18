@@ -6,35 +6,16 @@ use hirsel_core_ir::release_recipe::{
     MemberBinding,
 };
 
-fn candidate(loan: &str, token: &str, nested: bool) -> Fixture {
+fn candidate(source: &str, helper: &str) -> Fixture {
     let mut fixture = Fixture::new("entry");
-    let (code, externs, slots) = if nested {
-        let helper = fixture.body("helper", "()", "", "call rt.check_cancel g0 ()\nreturn");
-        let address = fixture.group(&[(helper, vec![])], 0);
-        (
-            "call f1 g1 ()",
-            "sig g1 = () -> ()\ninst n1 = app@1/main/helper [] []\nfn f1 = n1 g1 extern",
-            vec![Binding::External(address)],
-        )
-    } else {
-        ("", "", vec![])
-    };
-    let source = format!(
-        r#"core v1
-type t0 = scoped "core@1/foreign/GuestMemory" {{ token: {token} }}
-sig g0 = (&{loan} t0) -> ()
-inst n0 = app@1/main/callback [] []
-fn f0 = n0 g0 {{
-b0(v0: ptr(place t0)):
-  {code}
-  return
-}}
-{externs}
-"#
-    );
+    let mut slots = Vec::new();
+    if !helper.is_empty() {
+        let body = fixture.body("helper", "()", "", helper);
+        slots.push(Binding::External(fixture.group(&[(body, vec![])], 0)));
+    }
     let callback = fixture.module_body(
         "callback",
-        hirsel_core_ir::text::parse(&source).unwrap(),
+        hirsel_core_ir::text::parse(source).unwrap(),
         vec![],
     );
     let target = MemberBinding {
@@ -86,24 +67,8 @@ b0(v0: ptr(place t0)):
 }
 
 pub(in crate::code_admission::code_store) fn check() {
-    let signature = "an import target's signature differs from its lanes";
-    let forbidden = "an import target reaches a forbidden operation";
-    for (loan, token, nested, expected) in [
-        ("view", "u64", false, signature),
-        ("mut", "u32", false, signature),
-        ("mut", "u64", true, forbidden),
-    ] {
-        let fixture = candidate(loan, token, nested);
-        let harness = Harness::new(LARGE);
-        let error = failure(harness.admit(&fixture));
-        assert!(
-            matches!(&error, AdmissionError::Binding(why) if *why == expected),
-            "{error:?}"
-        );
-        fixture_source(
-            &fixture,
-            "tests/callback",
-            &format!("fn expected() -> String {{ {expected:?} }}"),
-        );
+    for [source, helper, expected] in examples::<3, 3>("tests/callback_examples", 3) {
+        let fixture = candidate(&source, &helper);
+        check_export(&Harness::new(LARGE), &fixture, "tests/callback", &expected);
     }
 }

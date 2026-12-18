@@ -100,6 +100,46 @@ pub(in crate::code_admission) fn law_module(
     units.joined(&entry).unwrap()
 }
 
+// Hirsel supplies the fixture inputs and exact expected result in the last
+// column. Freeze both dimensions and the refusal count on the oracle side.
+fn examples<const N: usize, const M: usize>(law: &str, refused: usize) -> [[String; M]; N] {
+    let (module, entry) = law_module("", &["tests/body", "tests/publication_examples", law]);
+    let report = hirsel_core_eval::run_stdio(&module, entry, &[0], 32 << 20, &[], None);
+    assert!(
+        matches!(&report.outcome, hirsel_core_eval::Outcome::Returned(v) if v.as_slice() == [0]),
+        "{law}: {:?}",
+        report.outcome
+    );
+    let text = String::from_utf8(report.stdout).unwrap();
+    let mut fields = text.split_terminator('\0');
+    let cases: [[String; M]; N] =
+        std::array::from_fn(|_| std::array::from_fn(|_| fields.next().unwrap().to_owned()));
+    assert_eq!(fields.next(), None);
+    assert_eq!(
+        cases.iter().filter(|row| !row[M - 1].is_empty()).count(),
+        refused
+    );
+    cases
+}
+
+fn check_export(harness: &Harness, fixture: &Fixture, law: &str, expected: &str) {
+    match (law, harness.admit(fixture).err()) {
+        (_, None) => assert_eq!(expected, ""),
+        ("tests/builtin", Some(AdmissionError::Unsupported(why))) => assert_eq!(why, expected),
+        ("tests/unmasked", Some(AdmissionError::InvalidCoreIr(why))) => assert_eq!(why, expected),
+        (
+            "tests/binding" | "tests/adapter" | "tests/callback",
+            Some(AdmissionError::Binding(why)),
+        ) => assert_eq!(why, expected),
+        (_, error) => panic!("{law}: unexpected refusal {error:?}"),
+    }
+    fixture_source(
+        fixture,
+        law,
+        &format!("fn expected() -> String {{ {expected:?} }}"),
+    );
+}
+
 fn evaluate(source: &str, law: &str, grant: Option<hirsel_core_eval::CompilerGrant>) {
     let (module, function) = law_module(source, &[law]);
     let report = if let Some(grant) = grant {
