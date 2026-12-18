@@ -99,6 +99,7 @@ fn app_mint(
 }
 
 fn app_operations_expire(mut h: Host) -> Result[(), Refused] waits {
+    let mut finished: List[Bytes] = list.new()
     let mut stale: List[(Bytes, Bytes)] = list.new()
     {
         let rd = st(store.reader(h.db))?
@@ -109,28 +110,53 @@ fn app_operations_expire(mut h: Host) -> Result[(), Refused] waits {
                 list.push(mut stale, (clone(id), clone(row.request)))
             }
         }
+        let mut writes = st(store.scan(rd, snap, h.t.app_writes, Unbounded, Unbounded))?
+        while let Some((id, row)) = st(store.next(rd, mut writes))? {
+            if h.observed_ms >= row.grant.until_ms {
+                if let PendingWrite = row.spend {
+                    if !app_writer_released(h, id) {
+                        continue
+                    }
+                }
+                list.push(mut finished, clone(id))
+            }
+        }
     }
-    if list.len(stale) == 0 {
+    if list.len(stale) == 0 && list.len(finished) == 0 {
         return Ok(())
     }
     let written = {
         let requests = view h.t.app_requests
         let operations = view h.t.app_operations
+        let writes = view h.t.app_writes
         store.run(
             mut h.db,
             None,
-            (store.copy_env(requests), store.copy_env(operations), store.copy_env(stale)),
+            (
+                store.copy_env(requests),
+                store.copy_env(operations),
+                store.copy_env(stale),
+                store.copy_env(writes),
+                store.copy_env(finished),
+            ),
             fn(mut tx, e) -> Result[(), Refused] {
                 for (id, request) in e.2 {
                     let _ = st(store.delete(mut tx, e.1, id))?
                     let _ = st(store.delete(mut tx, e.0, request))?
+                }
+                for id in e.4 {
+                    let _ = st(store.delete(mut tx, e.3, id))?
                 }
                 Ok(())
             },
         )
     }
     decided(mut h, take written)?
-    synced(mut h)
+    synced(mut h)?
+    for id in finished {
+        let _ = map.remove(mut h.writers, id)
+    }
+    Ok(())
 }
 
 fn app_bound_request(
@@ -406,6 +432,7 @@ type AppWrite: codec + send {
     manager: Bytes,
     grant: operator.AppGrant,
     spend: AppSpend,
+    selection: Option[(Bytes, u64)],
 }
 
 type AppSpend: codec + send = PendingWrite | PossibleSpend | NoSpend
@@ -427,21 +454,25 @@ fn app_record_write(mut h: Host, row: AppWrite) -> Result[(), StackError] waits 
     Ok(())
 }
 
+fn app_writer_released(h: Host, id: Bytes) -> bool {
+    match map.get(h.writers, id) {
+        Some(receiver) => match channel.try_receive(receiver) {
+            Error(Closed) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
 fn app_write_status(mut h: Host, id: Bytes) -> Result[Option[AppWrite], StackError] waits {
     let Some(take saved) = stack_get(h, h.t.app_writes, id)? else {
         return Ok(None)
     }
     let mut row = take saved
     if let PendingWrite = row.spend {
-        let released = match map.get(h.writers, id) {
-            Some(receiver) => match channel.try_receive(receiver) {
-                Error(Closed) => true,
-                _ => false,
-            },
-            None => false,
-        }
-        if released {
+        if app_writer_released(h, id) {
             row.spend = PossibleSpend
+            row.selection = None
             app_record_write(mut h, row)?
             let _ = map.remove(mut h.writers, id)
         }
@@ -462,6 +493,22 @@ fn app_spend(mut h: Host, id: Bytes) -> Result[AppSpend, StackError] waits {
     }
 }
 
+fn app_withdrawing(h: Host, row: AppWrite) -> bool {
+    let PendingWrite = row.spend else {
+        return false
+    }
+    let Some((id, since)) = view row.selection else {
+        return true
+    }
+    let Some(session) = map.get(h.sessions, row.grant.grant) else {
+        return true
+    }
+    match map.get(session.selections, id) {
+        Some(choice) => choice.since != since,
+        None => true,
+    }
+}
+
 fn app_end_answer(mut h: Host, conn: u64, id: Bytes) waits {
     match app_spend(mut h, id) {
         Error(take why) => stack_refuse(mut h, conn, take why),
@@ -471,7 +518,12 @@ fn app_end_answer(mut h: Host, conn: u64, id: Bytes) waits {
 }
 
 fn app_end_grant(mut h: Host, session: AppSession) -> Result[(), Refused] waits {
-    let row = AppWrite(manager: clone(session.manager), grant: clone(session.grant), spend: NoSpend)
+    let row = AppWrite(
+        manager: clone(session.manager),
+        grant: clone(session.grant),
+        spend: NoSpend,
+        selection: None,
+    )
     let written = {
         let grants = view h.t.app_grants
         let writes = view h.t.app_writes
@@ -528,7 +580,12 @@ fn app_hold_write(
                 return Ok(false)
             }
         }
-        AppWrite(manager: clone(session.manager), grant: clone(session.grant), spend: PendingWrite)
+        AppWrite(
+            manager: clone(session.manager),
+            grant: clone(session.grant),
+            spend: PendingWrite,
+            selection: Some((clone(bound.selection), bound.since)),
+        )
     }
     if let Some(previous) = app_write_status(mut h, id)? {
         if let PendingWrite = previous.spend {
