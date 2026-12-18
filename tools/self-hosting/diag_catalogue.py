@@ -294,16 +294,24 @@ def stage(root: Path = ROOT) -> Path | None:
     return dest
 
 
-def run_laws(compiler: str, kit: tuple[bytes, str], work: Path) -> dict:
-    """Compile and run compiler/hirsel-core-diag/laws.hirsel under Direct."""
-    from registered_shell import standalone
+def run_laws(root: Path = ROOT) -> dict:
+    """Run compiler/hirsel-core-diag package laws through the staged development CLI."""
+    import dev_entry
 
-    units = std_units() + diag_units() + [("main", (DIAG_DIR / "laws.hirsel").read_bytes())]
-    prog = standalone(compiler, kit, units, [], work / "diag-laws", GENERATOR_LIMIT)
-    res = subprocess.run([str(prog)], capture_output=True, env={}, timeout=30)
-    if res.returncode != 0 or res.stdout != b"PASS core-diag laws\n" or res.stderr:
-        raise SystemExit(f"diag laws failed: rc={res.returncode} out={res.stdout!r} err={res.stderr!r}")
-    return {"bytes": prog.stat().st_size, "sha256": sha256_bytes(prog.read_bytes())}
+    dev_entry.stage()
+    res = subprocess.run(
+        [str(root / "tools/hirsel"), "test", "hirsel-core-diag"],
+        cwd=root / "compiler",
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if res.returncode != 0 or res.stderr:
+        raise SystemExit(f"diag package laws failed: rc={res.returncode} out={res.stdout!r} err={res.stderr!r}")
+    passed = [line for line in res.stdout.splitlines() if line.startswith("pass executed ")]
+    if not passed:
+        raise SystemExit(f"diag package laws executed 0 tests: out={res.stdout!r}")
+    return {"passed": len(passed)}
 
 
 def invoke_cli(program: Path, argv: list[str], work: Path) -> tuple[int, bytes, bytes]:
@@ -451,7 +459,7 @@ def main() -> None:
         prod = open_prod(tmp)
         compiler = str(prod["path"])
         kit = prod["kit"]
-        laws_info = run_laws(compiler, kit, work)
+        laws_info = run_laws(ROOT)
         gen = build_generator(compiler, kit, work / "diag-generator")
         data1 = run_generator(gen)
         data2 = run_generator(gen)
