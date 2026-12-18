@@ -87,34 +87,34 @@ pub(super) fn save(
     match persist(&path, &frozen) {
         Ok(()) => (),
         Err(e)
-            if e.kind() == io::ErrorKind::AlreadyExists && load(&path)?.result == frozen.result =>
-        {
-            ()
+            if e.kind() == io::ErrorKind::AlreadyExists && load(&path)?.result == frozen.result => {
         }
         Err(e) => return Err(Failure::io(e)),
     }
     if frozen.registry.is_none() {
-        let archive = path.with_extension("hpkg");
-        let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(Failure::io)?;
-        f.write_all(resolved.archive()).map_err(Failure::io)?;
-        f.as_file().sync_all().map_err(Failure::io)?;
-        match f.persist_noclobber(&archive) {
-            Ok(_) => (),
-            Err(e)
-                if e.error.kind() == io::ErrorKind::AlreadyExists
-                    && hirsel_cli_package::apps::file(&archive)
-                        .is_ok_and(|bytes| bytes == resolved.archive()) =>
-            {
-                ()
-            }
-            Err(e) => return Err(Failure::io(e.error)),
-        }
-        std::fs::File::open(path.parent().unwrap())
-            .and_then(|d| d.sync_all())
-            .map_err(Failure::io)?;
+        publish_archive(&path.with_extension("hpkg"), resolved.archive())?;
     }
     env.operation_mut()["id"] = format!("app/{authority:032x}/{}", hex::encode(id)).into();
     Ok(())
+}
+
+/// Publish the reviewed archive once. A replay with the same bytes is accepted; different
+/// bytes under the same name are refused and the existing archive stays as it was.
+fn publish_archive(archive: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    let dir = archive.parent().ok_or_else(stale)?;
+    let mut f = tempfile::NamedTempFile::new_in(dir).map_err(Failure::io)?;
+    f.write_all(bytes).map_err(Failure::io)?;
+    let (_, staged) = f.into_parts();
+    match hirsel_durable_publish::durable_publish_new(&staged, archive) {
+        Ok(()) => staged.keep().map(drop).map_err(|e| Failure::io(e.error)),
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && hirsel_cli_package::apps::file(archive).is_ok_and(|old| old == bytes) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(Failure::io(e)),
+    }
 }
 
 pub(in crate::operator_cli) fn decide(
@@ -416,4 +416,36 @@ fn resumed_member_refuses_permissions_outside_the_checked_declarations() {
         .err()
         .expect("unreviewed offer accepted");
     assert_eq!(failure.to_string(), stale().to_string());
+}
+
+/// An approval names one archive. Saving the same review again must not fail, but no later
+/// save may replace the bytes the operator approved, and a failed publish must not look saved.
+#[test]
+fn approved_archive_replays_identically_and_never_changes() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("app-01-02.hpkg");
+    let approved = b"approved archive bytes".as_slice();
+    publish_archive(&archive, approved).unwrap();
+    assert_eq!(fs::read(&archive).unwrap(), approved);
+
+    publish_archive(&archive, approved).expect("identical replay refused");
+    assert_eq!(fs::read(&archive).unwrap(), approved);
+
+    publish_archive(&archive, b"substituted archive bytes").expect_err("changed archive accepted");
+    assert_eq!(fs::read(&archive).unwrap(), approved);
+    let names: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        names,
+        [archive.file_name().unwrap()],
+        "staged copy left behind"
+    );
+
+    let missing = dir.path().join("gone/app-01-02.hpkg");
+    publish_archive(&missing, approved).expect_err("failed publish reported as saved");
+    assert!(!missing.exists());
 }
