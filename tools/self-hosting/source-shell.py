@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path("tools/self-hosting").resolve()))
 import bootstrap
 from registered_shell import (
     check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
-    check_source_reader, check_uncaught, expect, paired_program, publish_workers, registered_shell, std_sources,
+    check_source_reader, check_uncaught, expect, paired_program, publish_workers, registered_shell, standalone, std_sources,
 )
 
 
@@ -840,6 +840,15 @@ def check_workers(work, workers):
     print(f"registered Direct: {len(workers)} guest workers, evaluator, SHAKE and verifier, {comparisons} matches")
 
 
+def check_else_if(compiler, kit, work):
+    # Exercise a late arm and the default through a self-compiled producer.
+    chain = b"".join(f"if n == {i} {{ {i} }} else ".encode() for i in range(100))
+    program = (b"fn classify(n: i64) -> i64 { " + chain + b"{ 1 } }\n"
+               b"fn main() -> i64 { classify(99) - classify(100) - classify(56) }\n")
+    image = standalone(compiler, kit, [("main", program)], [], work / "else-if")
+    expect(subprocess.run([image], capture_output=True), 42, b"")
+
+
 def check_list_get(driver, compiler, kit, work):
     paired_program(driver, compiler, kit, work, "list_lookup", b"""type Row { name: String, data: Bytes }
 fn at(rows: List[Row], i: u64) -> Option[View[Row]] in rows noalloc {
@@ -972,6 +981,7 @@ def run():
         check_utf8_tail(driver, compiler, kit, work)
         check_process(compiler, kit, work)
         c2 = check_self_compiled(compiler, kit, work)
+        check_else_if(c2, kit, work)
         check_source_pin(c2, kit, work, check_source_reader(c2, kit, work))
         publish_workers(c2, kit, work)
         check_workers(work, workers)
