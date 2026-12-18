@@ -740,14 +740,7 @@ impl StreamLaw {
 
     fn run(&self, generate: bool, input: &[u8]) -> Vec<u8> {
         let args = [self.kind as u64, generate.into(), 0, 0];
-        let report =
-            hirsel_core_eval::run_stdio(&self.module, self.entry, &args, 32 << 20, input, None);
-        assert!(
-            matches!(&report.outcome, hirsel_core_eval::Outcome::Returned(v) if v.as_slice() == [0]),
-            "streaming_chain: {:?}, observations: {input:?}",
-            report.outcome
-        );
-        report.stdout
+        publication::run_law(&self.module, self.entry, "streaming_chain", &args, input)
     }
 
     fn check(&self, observations: &[u8]) {

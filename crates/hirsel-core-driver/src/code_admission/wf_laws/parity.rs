@@ -1,4 +1,4 @@
-use super::super::code_store::publication::law_module;
+use super::super::code_store::publication::{law_module, run_law};
 use super::*;
 
 // Fix expected refusals independently. Both verifiers see the same
@@ -64,24 +64,8 @@ fn compare(
     (count, refusals): (usize, usize),
     (releases, invalid): (usize, usize),
 ) {
-    use hirsel_core_eval::{Outcome, run_stdio};
-    let run = |generate: bool, input: &[u8]| {
-        let report = run_stdio(
-            module,
-            *entry,
-            &[generate.into(), 0, 0],
-            32 << 20,
-            input,
-            None,
-        );
-        assert!(
-            matches!(&report.outcome, Outcome::Returned(v) if v.as_slice() == [0]),
-            "{law}: {:?}",
-            report.outcome
-        );
-        String::from_utf8(report.stdout).unwrap()
-    };
-    let cases = run(true, &bodies);
+    let cases = run_law(module, *entry, law, &[1, 0, 0], &bodies);
+    let cases = std::str::from_utf8(&cases).unwrap();
     let mut fields = cases.split_terminator('\0');
     let mut rejected = 0;
     for _ in 0..count {
@@ -99,7 +83,7 @@ fn compare(
         invalid
     );
     assert_eq!(fields.next(), None);
-    assert!(run(false, &bodies).is_empty());
+    assert!(run_law(module, *entry, law, &[0, 0, 0], &bodies).is_empty());
 }
 
 fn scratch_boundaries(module: hirsel_core_ir::Module) {
