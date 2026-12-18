@@ -430,14 +430,8 @@ fn write_peer_input(path: &Path, bytes: &[u8]) {
                 .map(|byte| u8::try_from(byte.as_u64().unwrap()).unwrap()),
         );
         for field in ["args_fp", "result_fp"] {
-            data.extend(
-                entry[field]
-                    .as_str()
-                    .unwrap()
-                    .parse::<u64>()
-                    .unwrap()
-                    .to_le_bytes(),
-            );
+            let fingerprint = entry[field].as_str().unwrap().parse::<u64>().unwrap();
+            data.extend(fingerprint.to_le_bytes());
         }
         if let Some(mode) = entry["recovery"].as_str() {
             data.extend(1u32.to_le_bytes());
@@ -452,6 +446,7 @@ fn write_peer_input(path: &Path, bytes: &[u8]) {
     }
     data.extend([0u8; 16]);
     data.extend(0u32.to_le_bytes());
+    data.extend(65_536u32.to_le_bytes()); // Receive buffer in pipe_peer.h.
     fs::write(path, data).unwrap();
 }
 
