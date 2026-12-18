@@ -21,7 +21,10 @@ fn bytes_literal(bytes: &[u8]) -> String {
     out
 }
 
-fn evaluate(source: &str, law: &str, grant: Option<hirsel_core_eval::CompilerGrant>) {
+pub(in crate::code_admission) fn law_module(
+    source: &str,
+    laws: &[&str],
+) -> (hirsel_core_ir::Module, hirsel_core_ir::FuncId) {
     use crate::{CheckRequest, Driver, Meter, package};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempfile::tempdir().unwrap();
@@ -68,7 +71,7 @@ fn evaluate(source: &str, law: &str, grant: Option<hirsel_core_eval::CompilerGra
         .filter(|file| file.extension().is_some_and(|s| s == "hirsel"))
         .collect();
     files.sort();
-    files.push(path.join(format!("{law}.hirsel")));
+    files.extend(laws.iter().map(|law| path.join(format!("{law}.hirsel"))));
     for file in files {
         app.sources.push(hirsel_core_resolve::ModuleSource::disk(
             file,
@@ -94,8 +97,11 @@ fn evaluate(source: &str, law: &str, grant: Option<hirsel_core_eval::CompilerGra
     })
     .unwrap();
     drop(product);
-    let (module, function) = units.joined(&entry).unwrap();
-    drop(units);
+    units.joined(&entry).unwrap()
+}
+
+fn evaluate(source: &str, law: &str, grant: Option<hirsel_core_eval::CompilerGrant>) {
+    let (module, function) = law_module(source, &[law]);
     let report = if let Some(grant) = grant {
         hirsel_core_eval::run_entry_with_grants(
             std::borrow::Cow::Borrowed(&module),

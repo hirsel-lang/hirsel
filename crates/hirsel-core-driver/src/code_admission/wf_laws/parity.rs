@@ -2,22 +2,65 @@ use super::*;
 
 // Fix expected refusals independently. Both verifiers see the same
 // canonical body, including its writer-assigned local numbers.
-pub(super) fn parity_laws(cases: &[(&str, &str)]) {
+fn oracle(source: &str, expected: &str) -> Vec<u8> {
     use hirsel_core_ir::{decode::DecodeBudget, text, wf};
+    let module = text::parse(source).unwrap_or_else(|e| panic!("{}: {}", e.line, e.message));
+    let positions = hirsel_core_ir::source::SourceMap::default();
+    let (body, _) = normal::encode_with_annex(&module, FuncId(0), &positions.positions());
+    let budget = DecodeBudget::fixture();
+    let decoded = normal::decode(&body.bytes, &budget.debit()).unwrap();
+    let result = wf::metering_with_budget(&decoded.module, &budget.debit());
+    if expected.is_empty() {
+        result.unwrap();
+    } else {
+        assert_eq!(result.unwrap_err().to_string(), expected, "{source}");
+    }
+    body.bytes
+}
+
+pub(super) fn parity_laws(cases: &[(&str, &str)]) {
     for &(source, expected) in cases {
-        let module = text::parse(source).unwrap_or_else(|e| panic!("{}: {}", e.line, e.message));
-        let positions = hirsel_core_ir::source::SourceMap::default();
-        let (body, _) = normal::encode_with_annex(&module, FuncId(0), &positions.positions());
-        let budget = DecodeBudget::fixture();
-        let decoded = normal::decode(&body.bytes, &budget.debit()).unwrap();
-        let result = wf::metering_with_budget(&decoded.module, &budget.debit());
-        if expected.is_empty() {
-            result.unwrap();
-        } else {
-            assert_eq!(result.unwrap_err().to_string(), expected, "{source}");
-        }
+        oracle(source, expected);
     }
     body_laws(cases, false);
+}
+
+pub(super) fn differential(law: &str, count: usize, refusals: usize) {
+    use super::super::code_store::publication::law_module;
+    use hirsel_core_eval::{Outcome, run_stdio};
+    let (module, entry) = law_module("", &["tests/body", "tests/differential", law]);
+    let run = |generate: bool, input: &[u8]| {
+        let report = run_stdio(
+            &module,
+            entry,
+            &[generate.into(), 0, 0],
+            32 << 20,
+            input,
+            None,
+        );
+        assert!(
+            matches!(&report.outcome, Outcome::Returned(v) if v.as_slice() == [0]),
+            "{law}: {:?}",
+            report.outcome
+        );
+        String::from_utf8(report.stdout).unwrap()
+    };
+    let cases = run(true, &[]);
+    let mut fields = cases.split_terminator('\0');
+    let mut bodies = Vec::new();
+    let mut rejected = 0;
+    for _ in 0..count {
+        let source = fields.next().unwrap();
+        let reason = fields.next().unwrap();
+        let raw = oracle(source, reason);
+        rejected += usize::from(!reason.is_empty());
+        bodies.extend(ObjectKind::Body.hash(&raw).0);
+        bodies.extend((raw.len() as u64).to_le_bytes());
+        bodies.extend(raw);
+    }
+    assert_eq!(fields.next(), None);
+    assert_eq!(rejected, refusals);
+    assert!(run(false, &bodies).is_empty());
 }
 
 fn stale_borrows() {
@@ -456,60 +499,6 @@ b0:
         ),
         (&work, ""),
         (&wrong, "f0: b0: WorkSteps through another signature"),
-    ]);
-}
-
-pub(super) fn frames() {
-    let source = r#"core v1
-sig g0 = () -> ()
-inst n0 = app@1/main/f [] []
-fn f0 = n0 g0 {
-  slot s0 = u64
-  addr a0 = s0 : u64
-b0:
-  live s0
-  address a0
-  v0: u64 = const 8
-  v1: bool, v2: u64 = frame_admit a0 charge v0
-  branch v1, b1, b2
-b1:
-  frame_refund a0
-  return
-b2:
-  return
-}
-"#;
-    let replace = source.replace("b2", "b3").replace(
-        "  frame_refund a0",
-        "  v3: bool, v4: u64 = frame_admit a0 charge v0 replace\n  branch v3, b2, b2\nb2:\n  frame_refund a0",
-    );
-    parity_laws(&[
-        (source, ""),
-        (&replace, ""),
-        (
-            &source.replace("  frame_refund a0\n", ""),
-            "f0: b1: exit loses a live frame obligation",
-        ),
-        (
-            &source.replace("frame_refund a0", "frame_refund a0\n  frame_refund a0"),
-            "f0: b1: refund requires a live frame obligation",
-        ),
-        (
-            &source.replace("frame_refund a0", "step\n  frame_refund a0"),
-            "f0: b1: implicit failure loses a live frame obligation",
-        ),
-        (
-            &source.replace("charge v0", "charge v0 replace"),
-            "f0: b0: frame admission requires a live obligation",
-        ),
-        (
-            &replace.replace(" replace", ""),
-            "f0: b1: frame admission requires a vacant obligation",
-        ),
-        (
-            &source.replace("branch v1", "v3: u64 = const 1\n  branch v1"),
-            "f0: b0: frame admission or activity test must immediately branch on its result",
-        ),
     ]);
 }
 

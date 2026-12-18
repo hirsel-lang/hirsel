@@ -1,5 +1,4 @@
 mod aliases;
-mod bounds;
 mod descriptors;
 mod held;
 mod host;
@@ -311,7 +310,7 @@ fn f1 = n1 g1 extern
 
 #[test]
 fn admission_rejects_double_drop_before_codegen() {
-    parity::frames();
+    parity::differential("tests/frame_obligations", 8, 6);
     writer::writer_words();
     parity::owner_and_writer_modes();
     held::payload_authority();
@@ -502,8 +501,7 @@ fn f3 = n3 g3 extern
 #[test]
 fn admission_rejects_escaping_borrow_and_dangling_view_before_codegen() {
     parity::allocations();
-    bounds::inline_arrays();
-    bounds::byte_windows();
+    parity::differential("tests/bounds", 37, 24);
     held::copied_carrier();
     held::region_result();
     regions::call_results();
@@ -722,7 +720,7 @@ fn f2 = n2 g2 extern
             ("app@1/main/drop_r", HELPER_DROP),
         ],
     );
-    bounds::pointer_chains();
+    parity::differential("tests/pointer_chains", 2, 1);
     parity::scratch_boundaries(valid_entry);
     let mut tight = limits();
     tight.decoded_bytes = 64;
