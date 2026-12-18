@@ -298,23 +298,29 @@
 
 .section .text.list_reserve,"ax"
     mov x19, x0
-    ldp x3, x4, [x0, #8]
-    adds x20, x3, x2
+    ldp x5, x6, [x0, #8]
+    adds x20, x5, x2
     b.cs 9f
-    mul x21, x3, x1
-    cmp x20, x4
+    mul x21, x5, x1
+    cmp x20, x6
     b.ls 3f
-    adds x22, x4, x4
+    adds x22, x6, x6
     b.cs 9f
     cmp x22, x20
     csel x22, x20, x22, lo
-    mov x5, #8
-    cmp x22, #8
-    csel x22, x5, x22, lo
+    cmp x22, x4
+    csel x22, x4, x22, lo
+    // Allocate by stride. Charge round8(capacity * logical width).
     umulh x5, x22, x1
     cbnz x5, 9f
     mul x0, x22, x1
-    allocate 9f
+    umulh x5, x22, x3
+    cbnz x5, 9f
+    mul x5, x22, x3
+    adds x5, x5, #7
+    b.cs 9f
+    and x5, x5, #-8
+    allocate 9f, x5
     mov x23, x0
     ldr x0, [x19]
     mov x1, #0

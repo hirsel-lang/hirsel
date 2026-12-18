@@ -154,29 +154,38 @@
     mov r15, rdi
     mov rbx, rdx
     mov r12, rsi
-    mov rcx, [r15 + 8]
+    mov r10, [r15 + 8]
     mov rdx, [r15 + 16]
-    mov r8, rcx
-    add r8, rbx
+    mov r9, r10
+    add r9, rbx
     jc .Ldenied
-    cmp r8, rdx
+    cmp r9, rdx
     jbe .Lroom
     mov r13, rdx
     add r13, r13
     jc .Ldenied
+    cmp r13, r9
+    cmovb r13, r9
     cmp r13, r8
     cmovb r13, r8
-    mov eax, 8
-    cmp r13, rax
-    cmovb r13, rax
+    # Allocate by stride. Charge round8(capacity * logical width).
     mov rax, r13
     mul r12
     jo .Ldenied
     mov rsi, rax
-    mov rax, rcx
+    mov rax, r10
     mul r12
     mov r12, rax
-    allocate rsi, .Ldenied
+    mov rax, r13
+    mul rcx
+    jo .Ldenied
+    add rax, 7
+    jc .Ldenied
+    and rax, -8
+    push rbx
+    mov rbx, rax
+    allocate rbx, .Lrestore_denied
+    pop rbx
     mov r9, rax
     mov rdi, rax
     mov rsi, [r15]
@@ -206,8 +215,11 @@
     mov [r15], r9
     mov [r15 + 16], r13
     jmp .Lextend
+.Lrestore_denied:
+    pop rbx
+    jmp .Ldenied
 .Lroom:
-    mov rax, rcx
+    mov rax, r10
     mul r12
     mov r12, rax
 .Lextend:

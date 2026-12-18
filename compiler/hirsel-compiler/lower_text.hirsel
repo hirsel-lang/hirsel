@@ -14,34 +14,55 @@ fn list_element(c: check.Checked, t: u32) -> Option[u32] {
     }
 }
 
+// Direct stores most elements in whole words. MEM-24 prices the logical
+// element instead, then rounds the entire backing block to eight bytes.
+type ListLayout { stride: u64, logical: u64 }
+
+fn packed_list(size: u64) -> ListLayout {
+    ListLayout(stride: size, logical: size)
+}
+
+fn list_layout(m: source.syntax.Module, c: check.Checked, el: u32) -> Result[ListLayout, String] {
+    let Some(n) = types.logical_size(m, c.tys, c.field_ty, el) else {
+        return Error("list element charge outside the native subset")
+    }
+    Ok(ListLayout(stride: element_size(m, c, el), logical: n))
+}
+
+const LIST_MIN: u64 = 4
+
 // The address of the first of `count` new last elements of the list at `ptr`.
-fn reserve(mut l: Lower, ptr: ir.ValueId, size: u64, count: ir.ValueId) -> ir.ValueId {
-    let s = constant(mut l, size)
-    one(runtime(mut l, "list_reserve", [ptr, s, count], 1, true))
+fn extend_list(mut l: Lower, ptr: ir.ValueId, layout: ListLayout, count: ir.ValueId, minimum: u64) -> ir.ValueId {
+    let stride = constant(mut l, layout.stride)
+    let logical = if layout.logical == layout.stride { stride } else { constant(mut l, layout.logical) }
+    let floor = constant(mut l, minimum)
+    one(runtime(mut l, "list_reserve", [ptr, stride, count, logical, floor], 1, true))
+}
+
+fn reserve(mut l: Lower, ptr: ir.ValueId, layout: ListLayout, count: ir.ValueId) -> ir.ValueId {
+    extend_list(mut l, ptr, layout, count, LIST_MIN)
 }
 
 // Growth extends the length. Restore it without visiting the uninitialized tail.
-fn reserve_room(mut l: Lower, ptr: ir.ValueId, size: u64, count: ir.ValueId) -> ir.ValueId {
+fn reserve_room(mut l: Lower, ptr: ir.ValueId, layout: ListLayout, count: ir.ValueId) -> ir.ValueId {
     let n = read_word(mut l, ptr, 1)
-    let _ = reserve(mut l, ptr, size, count)
+    let _ = reserve(mut l, ptr, layout, count)
     store_word(mut l, ptr, 1, n)
     n
 }
 
 // list_reserve only fails with Capacity, before changing the list.
-fn try_reserve(mut l: Lower, ptr: ir.ValueId, size: u64, count: ir.ValueId) -> List[ir.ValueId] {
+fn try_reserve(mut l: Lower, ptr: ir.ValueId, layout: ListLayout, count: ir.ValueId) -> List[ir.ValueId] {
     let refused = block(mut l, 0)
     let done = block(mut l, 3)
     let outer = l.fail
     l.fail = Some(ir.BlockId(id: refused))
-    let n = reserve_room(mut l, ptr, size, count)
+    let n = reserve_room(mut l, ptr, layout, count)
     l.fail = outer
     let zero = constant(mut l, 0)
     jump(mut l, done, [zero, zero, zero])
     l.cur = Some(refused)
-    // Recover the native growth charge only on refusal. The runtime
-    // doubles capacity, with a minimum of eight elements, and rounds
-    // the block to 16 bytes. An unrepresentable request saturates.
+    // Only reconstruct the charge on refusal. Unrepresentable requests saturate.
     let max = constant(mut l, 18446744073709551615)
     let used = limit_word(mut l)
     let room = wrap(mut l, ir.BitXor, used, max)
@@ -50,20 +71,21 @@ fn try_reserve(mut l: Lower, ptr: ir.ValueId, size: u64, count: ir.ValueId) -> L
     let doubled = wrap(mut l, ir.Add, cap, cap)
     let larger = compare(mut l, ir.Gt, types.U64, needed, doubled)
     let growth = select(mut l, larger, needed, doubled)
-    let eight = constant(mut l, 8)
-    let small = compare(mut l, ir.Lt, types.U64, growth, eight)
-    let target = select(mut l, small, eight, growth)
+    let floor = constant(mut l, LIST_MIN)
+    let small = compare(mut l, ir.Lt, types.U64, growth, floor)
+    let target = select(mut l, small, floor, growth)
+    let size = layout.logical
     let width = constant(mut l, size)
     let raw = wrap(mut l, ir.Mul, target, width)
-    let pad = constant(mut l, 15)
+    let pad = constant(mut l, 7)
     let padded = wrap(mut l, ir.Add, raw, pad)
-    let mask = constant(mut l, 18446744073709551600)
+    let mask = constant(mut l, 18446744073709551608)
     let charge = wrap(mut l, ir.BitAnd, padded, mask)
     let add_over = compare(mut l, ir.Lt, types.U64, needed, n)
     let grow_over = compare(mut l, ir.Lt, types.U64, doubled, cap)
     let mut over = wrap(mut l, ir.BitOr, add_over, grow_over)
     if size != 0 {
-        let limit = constant(mut l, 18446744073709551600u64 / size)
+        let limit = constant(mut l, 18446744073709551608u64 / size)
         let mul_over = compare(mut l, ir.Gt, types.U64, target, limit)
         over = wrap(mut l, ir.BitOr, over, mul_over)
     }
@@ -74,9 +96,9 @@ fn try_reserve(mut l: Lower, ptr: ir.ValueId, size: u64, count: ir.ValueId) -> L
     params_of(l, done)
 }
 
-fn reserve_one(mut l: Lower, ptr: ir.ValueId, size: u64) -> ir.ValueId {
+fn reserve_one(mut l: Lower, ptr: ir.ValueId, layout: ListLayout) -> ir.ValueId {
     let n = constant(mut l, 1)
-    reserve(mut l, ptr, size, n)
+    reserve(mut l, ptr, layout, n)
 }
 
 // A value computed at 64 bits that wraps instead of failing.
@@ -121,7 +143,7 @@ fn release_buffer(mut l: Lower, h: ir.ValueId) {
 
 // A moved heap string already owns a byte list. A literal needs a
 // writable header and buffer, including when its length is zero.
-fn into_bytes(m: source.syntax.Module, c: check.Checked, mut l: Lower, h: ir.ValueId) -> ir.ValueId {
+fn into_bytes(mut l: Lower, h: ir.ValueId) -> ir.ValueId {
     let fixed = fixed_buffer(mut l, h)
     let shared = block(mut l, 0)
     let owned = block(mut l, 0)
@@ -129,8 +151,8 @@ fn into_bytes(m: source.syntax.Module, c: check.Checked, mut l: Lower, h: ir.Val
     branch(mut l, fixed, shared, owned)
     l.cur = Some(shared)
     let n = read_word(mut l, h, 1)
-    let ptr = with_capacity(mut l, 1, n)
-    append(m, c, mut l, ptr, h, types.U8)
+    let ptr = with_capacity(mut l, packed_list(1), n)
+    append(mut l, ptr, h, packed_list(1))
     jump(mut l, done, [ptr])
     l.cur = Some(owned)
     jump(mut l, done, [h])
@@ -232,11 +254,11 @@ fn grow_text(
     }
     let own = writable_text(m, c, mut l, p)?
     if room {
-        let _ = reserve_room(mut l, own, 1, from[0])
+        let _ = reserve_room(mut l, own, packed_list(1), from[0])
     } else if type_at(c, m.args[check.low(args) + 1].value) == types.CHAR {
         push_scalar(mut l, own, from[0])
     } else {
-        append(m, c, mut l, own, from[0], types.U8)
+        append(mut l, own, from[0], packed_list(1))
     }
     if room {
         jump(mut l, finish, list.new())
@@ -294,7 +316,7 @@ fn push_scalar(mut l: Lower, ptr: ir.ValueId, v: ir.ValueId) {
         word = binary_op(mut l, ir.BitOr, types.U64, word, placed)
     }
     let eight = constant(mut l, 8)
-    let addr = reserve(mut l, ptr, 1, eight)
+    let addr = reserve(mut l, ptr, packed_list(1), eight)
     store_word(mut l, addr, 0, word)
     let len = read_word(mut l, ptr, 1)
     let spare = binary_op(mut l, ir.Sub, types.U64, eight, n)
@@ -305,7 +327,7 @@ fn push_scalar(mut l: Lower, ptr: ir.ValueId, v: ir.ValueId) {
 fn literal_list(mut l: Lower, data: List[u8]) -> ir.ValueId {
     let ptr = one(runtime(mut l, "list_new", list.new(), 1, true))
     let n = constant(mut l, list.len(data))
-    let dst = reserve(mut l, ptr, 1, n)
+    let dst = reserve(mut l, ptr, packed_list(1), n)
     write_literal(mut l, dst, data)
     ptr
 }
@@ -433,7 +455,7 @@ fn format_expr(
     // Reserve only after every field succeeded. A failing writer may leave
     // spare bytes changed, but the old logical length stays published.
     let (out, first, end) = if let ByteBuffer(ptr) = sink {
-        let start = reserve_room(mut l, ptr, 1, total)
+        let start = reserve_room(mut l, ptr, packed_list(1), total)
         let data = read_word(mut l, ptr, 0)
         let first = wrap(mut l, ir.Add, data, start)
         (ptr, first, wrap(mut l, ir.Add, start, total))
@@ -547,19 +569,11 @@ fn write_field(mut l: Lower, dst: ir.ValueId, n: ir.ValueId, f: u32, args: List[
 
 // Append the elements of the list at `from`, its length read before growth and its data
 // after, to the list at `ptr`.
-fn append(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut l: Lower,
-    ptr: ir.ValueId,
-    from: ir.ValueId,
-    el: u32,
-) {
-    let size = element_size(m, c, el)
+fn append(mut l: Lower, ptr: ir.ValueId, from: ir.ValueId, layout: ListLayout) {
     let count = read_word(mut l, from, 1)
-    let dst = reserve(mut l, ptr, size, count)
+    let dst = reserve(mut l, ptr, layout, count)
     let data = read_word(mut l, from, 0)
-    let s = constant(mut l, size)
+    let s = constant(mut l, layout.stride)
     let span = binary_op(mut l, ir.Mul, types.U64, count, s)
     let _ = runtime(mut l, "move_bytes", [dst, data, span], 0, false)
 }
@@ -1189,11 +1203,11 @@ fn copy_parts(
         return Some(params_of(l, join))
     }
     let el = list_element(c, t)?
-    let size = element_size(m, c, el)
+    let Ok(layout) = list_layout(m, c, el) else { return None }
     let count = read_word(mut l, v[0], 1)
-    let ptr = with_capacity(mut l, size, count)
+    let ptr = with_capacity(mut l, layout, count)
     if types.plain(m, c.tys, c.field_ty, el) {
-        append(m, c, mut l, ptr, v[0], el)
+        append(mut l, ptr, v[0], layout)
         return Some([ptr])
     }
     let s = l.slots
@@ -1211,11 +1225,11 @@ fn copy_parts(
     let more = compare(mut l, ir.Lt, types.U64, i, count)
     branch(mut l, more, body, exit)
     l.cur = Some(body)
-    let sz = constant(mut l, size)
+    let sz = constant(mut l, layout.stride)
     let src = one(runtime(mut l, "list_at", [v[0], i, sz], 1, true))
     let x = element(m, c, mut l, el, src)
     let y = clone_value(m, c, mut l, el, x)?
-    let dst = reserve_one(mut l, ptr, size)
+    let dst = reserve_one(mut l, ptr, layout)
     for w in 0u64 .. list.len(y) {
         store_word(mut l, dst, int.narrow(w), y[w])
     }
@@ -1335,7 +1349,7 @@ fn write_word(
         let data = read_word(mut l, values[0], 0)
         wrapping(mut l, ir.Add, data, values[1])
     } else {
-        reserve(mut l, values[0], 1, count)
+        reserve(mut l, values[0], packed_list(1), count)
     }
     for k in 0u64 .. n {
         let shift = constant(mut l, (if big { n - 1 - k } else { k }) * 8)
@@ -1346,14 +1360,12 @@ fn write_word(
     }
 }
 
-// A list of `size`-byte elements whose capacity is exactly `n`. Growth may allocate more
-// room than that; the header keeps the logical capacity.
-fn with_capacity(mut l: Lower, size: u64, n: ir.ValueId) -> ir.ValueId {
+// A fresh list with an exact capacity has no minimum growth charge.
+fn with_capacity(mut l: Lower, layout: ListLayout, n: ir.ValueId) -> ir.ValueId {
     let ptr = one(runtime(mut l, "list_new", list.new(), 1, true))
-    let _ = reserve(mut l, ptr, size, n)
+    let _ = extend_list(mut l, ptr, layout, n, 0)
     let zero = constant(mut l, 0)
     store_word(mut l, ptr, 1, zero)
-    store_word(mut l, ptr, 2, n)
     ptr
 }
 
