@@ -1,0 +1,365 @@
+// Sole accepted root claim format version for the native cache.
+pub const FORMAT_VERSION: u64 = 3
+
+pub const FORMAT_BOUND: u64 = 65
+
+pub const CACHE_VERSION: u32 = 54
+
+pub const PACK_CAPACITY: u64 = 10737418240
+
+pub const DEFAULT_CAPACITY: u64 = 21474836480
+
+pub const IMAGE_CAPACITY: u64 = 10737418240
+
+pub const BATCH_HOLD: u64 = 67108864
+
+pub const MERGE_WIDTH: u64 = 4
+
+pub const REV_BYTES: u64 = 16
+
+pub const BARE_BYTES: u64 = 40
+
+pub const KIND_RECORD: u8 = 1
+
+pub const KIND_HEAD: u8 = 2
+
+pub const KIND_IR: u8 = 3
+
+pub const KIND_SELECTION: u8 = 4
+
+pub const KIND_BLOB: u8 = 5
+
+pub const KIND_DEPOT: u8 = 6
+
+pub const KIND_CODE: u8 = 7
+
+pub const KIND_FRAME: u8 = 13
+
+const TIER_BASE: u64 = 1048576
+
+const TIER_RATIO: u64 = 4
+
+const PACK_HEAD: u64 = 24
+
+const PACK_ROW: u64 = 64
+
+const PACK_AUTH: u64 = 88
+
+const PACK_TAIL: u64 = 72
+
+pub type FormatState = Current(u64) | Older(u64) | Newer(u64) | Malformed
+
+fn parse_decimal(data: Bytes, start: u64, end: u64) -> Option[u64] noalloc {
+    if start >= end {
+        return None
+    }
+    if end - start > 1 && data[start] == b'0' {
+        return None
+    }
+    let mut value = 0u64
+    for i in start .. end {
+        let ch = data[i]
+        if ch < b'0' || ch > b'9' {
+            return None
+        }
+        let digit: u64 = int.widen(ch - b'0')
+        if value > (int.U64_MAX - digit) / 10 {
+            return None
+        }
+        value = value * 10 + digit
+    }
+    Some(value)
+}
+
+fn has_prefix(data: Bytes, at: u64, prefix: Bytes) -> bool noalloc {
+    let n = list.len(prefix)
+    if n > list.len(data) - at {
+        return false
+    }
+    list.compare_bytes(list.slice(data, at, at + n), prefix) == Equal
+}
+
+pub fn parse_format(held: Bytes) -> FormatState noalloc {
+    let n = list.len(held)
+    if n > FORMAT_BOUND {
+        return Malformed
+    }
+    let family = string.as_bytes("hirsel store ")
+    if !has_prefix(held, 0, family) {
+        return Malformed
+    }
+    let ver_start = list.len(family)
+    let mut nl = ver_start
+    while nl < n && held[nl] != b'\n' {
+        nl += 1
+    }
+    if nl == n {
+        return Malformed
+    }
+    let Some(version) = parse_decimal(held, ver_start, nl) else {
+        return Malformed
+    }
+    if version < FORMAT_VERSION {
+        return Older(version)
+    }
+    if version > FORMAT_VERSION {
+        return Newer(version)
+    }
+    let cap_prefix = string.as_bytes("capacity ")
+    let rest = nl + 1
+    if !has_prefix(held, rest, cap_prefix) || held[n - 1] != b'\n' {
+        return Malformed
+    }
+    let Some(capacity) = parse_decimal(held, rest + list.len(cap_prefix), n - 1) else {
+        return Malformed
+    }
+    Current(capacity)
+}
+
+fn append_decimal(mut out: Bytes, value: u64) {
+    if value == 0 {
+        list.push(mut out, b'0')
+        return
+    }
+    let mut digits: Inline[u8, 20] = [0; 20]
+    let mut count = 0u64
+    let mut v = value
+    while v > 0 {
+        digits[count] = b'0' + int.truncate(v % 10)
+        v /= 10
+        count += 1
+    }
+    while count > 0 {
+        count -= 1
+        list.push(mut out, digits[count])
+    }
+}
+
+pub fn format_bytes(capacity: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(48)
+    list.append(mut out, b"hirsel store ")
+    append_decimal(mut out, FORMAT_VERSION)
+    list.push(mut out, b'\n')
+    list.append(mut out, b"capacity ")
+    append_decimal(mut out, capacity)
+    list.push(mut out, b'\n')
+    take out
+}
+
+pub fn recognized_entry(name: String) -> bool noalloc {
+    name == "FORMAT"
+        || name == "bytes"
+        || name == "packs"
+        || name == "tmp"
+        || name == "links"
+        || name == "slab"
+        || name == "support"
+        || name == "code-store"
+        || name == "products"
+        || name == "images"
+        || name == "locks"
+        || name == "disputes"
+        || name == "tapes"
+        || name == "test-reports"
+}
+
+pub fn preserved_on_reclaim(name: String) -> bool noalloc {
+    name == "tmp" || name == "test-reports" || name == "v1"
+}
+
+pub fn is_bootstrap_cache(name: String) -> bool noalloc {
+    name == "v1"
+}
+
+pub fn decode_revision(raw: Bytes) -> Option[u64] noalloc {
+    if list.len(raw) != REV_BYTES {
+        return None
+    }
+    let rev: u64 = list.word_le(raw, 0)
+    let check: u64 = list.word_le(raw, 8)
+    if rev == 0 || std.check.xxh3(raw, 0, 8) != check {
+        return None
+    }
+    Some(rev)
+}
+
+pub fn encode_revision(rev: u64) -> Option[Bytes] {
+    if rev == 0 {
+        return None
+    }
+    let mut out: Bytes = list.new()
+    list.fill(mut out, REV_BYTES, 0)
+    list.set_word_le(mut out, 0, rev)
+    let check = std.check.xxh3(out, 0, 8)
+    list.set_word_le(mut out, 8, check)
+    Some(take out)
+}
+
+pub fn next_revision(raw: Bytes, visible_max: u64) -> Option[u64] noalloc {
+    let base = if let Some(stored) = decode_revision(raw) {
+        if stored > visible_max {
+            stored
+        } else {
+            visible_max
+        }
+    } else {
+        visible_max
+    }
+    if base == int.U64_MAX {
+        return None
+    }
+    Some(base + 1)
+}
+
+fn fano_bits(rows: u64) -> u64 noalloc {
+    let mut bits = 0u64
+    while bits < 16 && (8u64 << bits) <= rows {
+        bits += 1
+    }
+    bits
+}
+
+fn pack_base_bytes(rows: u64) -> u64 noalloc {
+    PACK_HEAD + PACK_TAIL + PACK_AUTH + 32 + (4u64 << fano_bits(rows))
+}
+
+fn sat_add(a: u64, b: u64) -> u64 noalloc {
+    if b > int.U64_MAX - a {
+        int.U64_MAX
+    } else {
+        a + b
+    }
+}
+
+pub fn merge_size_bound(lengths: List[u64], start: u64, end: u64) -> u64 noalloc {
+    let base0 = pack_base_bytes(0)
+    let mut data = 0u64
+    for i in start .. end {
+        let len = lengths[i]
+        let part = if len > base0 {
+            len - base0
+        } else {
+            0u64
+        }
+        data = sat_add(data, part)
+    }
+    sat_add(data, pack_base_bytes(data / PACK_ROW))
+}
+
+pub fn pack_tier(len: u64) -> u32 noalloc {
+    let mut tier = 0u32
+    let mut top = TIER_BASE
+    while len >= top {
+        tier += 1
+        if top > int.U64_MAX / TIER_RATIO {
+            break
+        }
+        top *= TIER_RATIO
+    }
+    tier
+}
+
+pub fn pick_merge_run(
+    lengths: List[u64],
+    capacity: u64,
+    max_pack_bytes: u64,
+) -> Option[u64] noalloc {
+    let n = list.len(lengths)
+    if n < MERGE_WIDTH {
+        return None
+    }
+    let full = capacity / 16
+    let mut end = n
+    loop {
+        let start = end - MERGE_WIDTH
+        let first = lengths[start]
+        if first < full {
+            let want = pack_tier(first)
+            let mut same = true
+            for i in start + 1 .. end {
+                let len = lengths[i]
+                if len >= full || pack_tier(len) != want {
+                    same = false
+                    break
+                }
+            }
+            if same
+                && (
+                    max_pack_bytes == int.U64_MAX
+                        || merge_size_bound(lengths, start, end) <= max_pack_bytes
+                ) {
+                return Some(start)
+            }
+        }
+        if end == MERGE_WIDTH {
+            return None
+        }
+        end -= 1
+    }
+}
+
+pub fn trim_target(capacity: u64) -> u64 noalloc {
+    capacity / 10 * 9 + (capacity % 10) * 9 / 10
+}
+
+pub fn plan_evictions(
+    sizes: List[u64],
+    pinned: List[bool],
+    current_bytes: u64,
+    target_bytes: u64,
+) -> List[u64] {
+    let mut drop_ids: List[u64] = list.new()
+    let n = list.len(sizes)
+    if n != list.len(pinned) || current_bytes <= target_bytes {
+        return take drop_ids
+    }
+    let mut remaining = current_bytes
+    for i in 0u64 .. n {
+        if remaining <= target_bytes {
+            break
+        }
+        if pinned[i] {
+            continue
+        }
+        list.push(mut drop_ids, i)
+        if sizes[i] >= remaining {
+            remaining = 0
+        } else {
+            remaining -= sizes[i]
+        }
+    }
+    take drop_ids
+}
+
+pub type Bare {
+    address: Inline[u8, 32],
+    check: u64,
+}
+
+pub fn bare_of(data: Bytes) -> Bare noalloc {
+    let mut sha = std.sha256.start()
+    std.sha256.add(mut sha, data, 0, list.len(data))
+    Bare(address: std.sha256.finish(sha), check: std.check.xxh3(data, 0, list.len(data)))
+}
+
+pub fn encode_bare(bare: Bare) -> Inline[u8, 40] noalloc {
+    let mut out: Inline[u8, 40] = [0; 40]
+    for i in 0u64 .. 32 {
+        out[i] = bare.address[i]
+    }
+    for i in 0u64 .. 8 {
+        out[32 + i] = int.truncate(bare.check >> (8 * i))
+    }
+    out
+}
+
+pub fn decode_bare(raw: Bytes) -> Option[Bare] noalloc {
+    if list.len(raw) != BARE_BYTES {
+        return None
+    }
+    let mut address: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        address[i] = raw[i]
+    }
+    Some(Bare(address: address, check: list.word_le(raw, 32)))
+}

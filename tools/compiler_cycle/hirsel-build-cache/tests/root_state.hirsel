@@ -1,0 +1,153 @@
+fn copy_inline40(src: Inline[u8, 40]) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.fill(mut b, 40, 0)
+    for i in 0u64 .. 40 {
+        b[i] = src[i]
+    }
+    take b
+}
+
+@test
+fn format_claim_parses_only_exact_version_three() -> Result[(), ()] {
+    assert(list.compare_bytes(format_bytes(0), b"hirsel store 3\ncapacity 0\n") == Equal)
+    assert(
+        list.compare_bytes(
+            format_bytes(DEFAULT_CAPACITY),
+            b"hirsel store 3\ncapacity 21474836480\n",
+        )
+            == Equal,
+    )
+    assert(
+        list.compare_bytes(
+            format_bytes(int.U64_MAX),
+            b"hirsel store 3\ncapacity 18446744073709551615\n",
+        )
+            == Equal,
+    )
+    let Current(0) = parse_format(b"hirsel store 3\ncapacity 0\n") else {
+        fail("zero capacity")
+    }
+    let Current(cap) = parse_format(b"hirsel store 3\ncapacity 18446744073709551615\n") else {
+        fail("max u64 capacity")
+    }
+    assert(cap == int.U64_MAX)
+    let Older(2) = parse_format(b"hirsel store 2\ncapacity 100\n") else {
+        fail("older version 2")
+    }
+    let Older(0) = parse_format(b"hirsel store 0\n") else {
+        fail("older version 0")
+    }
+    let Newer(4) = parse_format(b"hirsel store 4\ncapacity 100\n") else {
+        fail("newer version 4")
+    }
+    let bad_inputs: List[
+        Bytes,
+    ] = [
+        b"",
+        b"hirsel store 3",
+        b"hirsel store 03\ncapacity 1\n",
+        b"hirsel store 3\ncapacity 01\n",
+        b"hirsel store 3\ncapacity \n",
+        b"hirsel store 3\ncapacity 1",
+        b"hirsel store 3\ncapacity 1\n ",
+        b"hirsel store 3\ncapacity 18446744073709551616\n",
+        b"hirsel store 18446744073709551616\ncapacity 1\n",
+        b"hirsel store 3\r\ncapacity 1\n",
+        b"hirsel store 3\nlimit 1\n",
+    ]
+    for raw in bad_inputs {
+        let Malformed = parse_format(raw) else {
+            fail("malformed format accepted")
+        }
+    }
+    let mut oversize: Bytes = list.new()
+    list.fill(mut oversize, FORMAT_BOUND + 1, b'0')
+    let Malformed = parse_format(take oversize) else {
+        fail("oversize format accepted")
+    }
+    assert(recognized_entry("FORMAT"))
+    assert(recognized_entry("packs"))
+    assert(recognized_entry("test-reports"))
+    assert(!recognized_entry("v1"))
+    assert(!recognized_entry("store.key"))
+    assert(!recognized_entry("unrelated"))
+    assert(preserved_on_reclaim("tmp"))
+    assert(preserved_on_reclaim("test-reports"))
+    assert(preserved_on_reclaim("v1"))
+    assert(!preserved_on_reclaim("packs"))
+    assert(is_bootstrap_cache("v1"))
+    assert(!is_bootstrap_cache("v2"))
+    Ok(())
+}
+
+@test
+fn revision_counter_recovers_torn_and_stale_state() -> Result[(), ()] {
+    assert(option.is_none(encode_revision(0)))
+    let raw = option.unwrap(encode_revision(42))
+    assert(decode_revision(raw) == Some(42))
+    // Flip any byte -> torn counter refuses.
+    for i in 0u64 .. 16 {
+        let mut bad = clone(raw)
+        bad[i] = bad[i] ^ 1
+        assert(option.is_none(decode_revision(take bad)))
+    }
+    assert(option.is_none(decode_revision(list.slice(raw, 0, 15))))
+    let mut zero_rev: Bytes = list.new()
+    list.fill(mut zero_rev, 16, 0)
+    list.set_word_le(mut zero_rev, 8, std.check.xxh3(zero_rev, 0, 8))
+    assert(option.is_none(decode_revision(take zero_rev)))
+    // Reconcile stored vs visible_max and detect overflow.
+    assert(next_revision(raw, 0) == Some(43))
+    assert(next_revision(raw, 99) == Some(100))
+    assert(next_revision(b"torn", 7) == Some(8))
+    assert(next_revision(b"", 0) == Some(1))
+    assert(option.is_none(next_revision(raw, int.U64_MAX)))
+    let max_raw = option.unwrap(encode_revision(int.U64_MAX))
+    assert(option.is_none(next_revision(max_raw, 0)))
+    Ok(())
+}
+
+@test
+fn tiers_merge_runs_eviction_and_bare_refs_match_contract() -> Result[(), ()] {
+    assert(pack_tier(0) == 0)
+    assert(pack_tier(1048575) == 0)
+    assert(pack_tier(1048576) == 1)
+    assert(pack_tier(4194303) == 1)
+    assert(pack_tier(4194304) == 2)
+    // Rightmost 4-pack run in same tier below capacity/16.
+    let lengths: List[u64] = [1000, 1000, 1000, 1000, 2000000, 1000, 1000, 1000]
+    assert(pick_merge_run(lengths, PACK_CAPACITY, int.U64_MAX) == Some(0))
+    let two_runs: List[u64] = [1000, 1000, 1000, 1000, 1000, 1000]
+    assert(pick_merge_run(two_runs, PACK_CAPACITY, int.U64_MAX) == Some(2))
+    assert(option.is_none(pick_merge_run([1000, 1000, 1000], PACK_CAPACITY, int.U64_MAX)))
+    // Respect max_pack_bytes and capacity/16 ceiling.
+    assert(option.is_none(pick_merge_run(two_runs, PACK_CAPACITY, 500)))
+    assert(option.is_none(pick_merge_run([1000, 1000, 1000, 1000], 16000, int.U64_MAX)))
+    // Trim target is floor(capacity * 0.9) without overflow.
+    assert(trim_target(0) == 0)
+    assert(trim_target(100) == 90)
+    assert(trim_target(19) == 17)
+    assert(trim_target(int.U64_MAX) == 16602069666338596453)
+    // Eviction skips pinned entries and stops once <= target.
+    let evict = plan_evictions([50, 40, 30, 20], [true, false, false, false], 140, 80)
+    assert(list.len(evict) == 2)
+    assert(evict[0] == 1)
+    assert(evict[1] == 2)
+    let none_needed = plan_evictions([50, 40], [false, false], 80, 80)
+    assert(list.is_empty(none_needed))
+    // Bare blob reference against independent SHA-256 of "abc".
+    let bare = bare_of(b"abc")
+    let raw = copy_inline40(encode_bare(bare))
+    let decoded = option.unwrap(decode_bare(raw))
+    assert(decoded.check == std.check.xxh3(b"abc", 0, 3))
+    let mut expected_sha: Bytes = list.new()
+    assert(std.hex.decode(
+        mut expected_sha,
+        b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    ))
+    for i in 0u64 .. 32 {
+        assert(decoded.address[i] == expected_sha[i])
+    }
+    assert(option.is_none(decode_bare(list.slice(raw, 0, 39))))
+    Ok(())
+}
