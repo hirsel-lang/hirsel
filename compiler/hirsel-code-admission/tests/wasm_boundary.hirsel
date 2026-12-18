@@ -1,0 +1,309 @@
+fn boundary_box_rows() -> List[WasmImportRow] {
+    [
+        WasmImportRow(namespace: "wasi_snapshot_preview1", field: "proc_exit", params: b"\x02", result: 0, requesting: true),
+        WasmImportRow(namespace: "wasi_snapshot_preview1", field: "clock_time_get", params: b"\x01\x04\x02", result: 1, requesting: false),
+    ]
+}
+
+fn boundary_exec(mut w: WasmMachine, m: WasmModule, rows: List[WasmImportRow], mut slot: WasmGuestSlot,
+                 name: String, args: List[u64], fuel: u64, mut clock_checked: bool) -> Result[u64, WasmBoundaryStop] {
+    let Some((0, func)) = map.get(m.exports, name) else { return Error(BoundaryFail("missing export \(name)")) }
+    wasm_set_fuel(mut w, fuel)
+    let mut ev = wasm_call(mut w, func, args)
+    loop {
+        match ev {
+            WasmReturned(vs) => return Ok(if list.is_empty(vs) { 0u64 } else { vs[0] }),
+            WasmTrapped(t) => return Error(wasm_trap_word(t)),
+            WasmCheckpoint(left) => { ev = wasm_grant(mut w, left) },
+            WasmAdmit(_) => { ev = wasm_admit(mut w, false) },
+            WasmHostMemory => return Error(BoundaryFail("host memory")),
+            WasmCalled(f, take raw_args) => {
+                if f >= list.len(rows) { return Error(BoundaryFail("contained trap: host import")) }
+                let row = view rows[f]
+                let Ok(cargs) = wasm_cross_args(row, raw_args) else { return Error(BoundaryFail("contained import args")) }
+                let Ok(tok) = wasm_guest_open(mut slot) else { return Error(BoundaryFail("invalid contained guest memory")) }
+                let mut status = 0u8
+                let mut word = 0u64
+                if f == 0 {
+                    status = 2
+                    word = wasm_exit_word(int.truncate(cargs[0]))
+                } else if f == 1 {
+                    let at = cargs[2]
+                    let Ok(sz) = wasm_guest_size(mut slot, tok, w.memory) else { return Error(BoundaryFail("guest size")) }
+                    let Ok((saved, _)) = wasm_guest_read(mut slot, tok, w.memory, at, 8) else { return Error(BoundaryFail("guest read")) }
+                    let mut overlay = b"\x00\x00\x00\x00"
+                    list.set_word_le(mut overlay, 0, 0x12345678u32)
+                    let Ok(_) = wasm_guest_write(mut slot, tok, mut w.memory, at+1, overlay) else { return Error(BoundaryFail("guest write")) }
+                    let Ok((got, _)) = wasm_guest_read(mut slot, tok, w.memory, at+1, 4) else { return Error(BoundaryFail("guest reread")) }
+                    let got_w: u32 = list.word_le(got, 0)
+                    let Ok(_) = wasm_guest_write(mut slot, tok, mut w.memory, at, saved) else { return Error(BoundaryFail("guest restore")) }
+                    // Wrong token must be refused while active.
+                    let wrong = match wasm_guest_size(mut slot, tok+99, w.memory) { Error(GuestInvalid) => true, _ => false }
+                    clock_checked = sz >= 131072 && got_w == 0x12345678 && wrong
+                    word = 52
+                }
+                let hit_bounds = wasm_guest_close(mut slot)
+                // Revoked token must fail after close.
+                if let Ok(_) = wasm_guest_size(mut slot, tok, w.memory) { return Error(BoundaryFail("revoked token accepted")) }
+                if hit_bounds { return Error(BoundaryGuest(1)) }
+                match wasm_finish_import(row, status, word) {
+                    Ok(reply) => { ev = wasm_reply(mut w, reply, wasm_fuel(w)) },
+                    Error(stop) => return Error(stop),
+                }
+            },
+        }
+    }
+}
+
+fn boundary_loan_call(mut w: WasmMachine, m: WasmModule, rows: List[WasmImportRow], mut slot: WasmGuestSlot,
+                      name: String, take loans0: List[WasmLoanBuf], extra: List[u64]) -> Result[(u64, List[WasmLoanBuf], u64), String] {
+    let mut loans = take loans0
+    let layout = wasm_loan_layout(loans)?
+    let mut area = 0u64
+    let mut dummy = false
+    if layout.has_last {
+        area = match boundary_exec(mut w, m, rows, mut slot, "hwl_loan_area", [layout.total], 1000000, mut dummy) {
+            Ok(v) => v & 0xffffffff,
+            Error(BoundaryGuest(code)) => return Error("loan_area trap \(code)"),
+            Error(BoundaryFail(why)) => return Error(why),
+        }
+        wasm_check_loan_area(area, layout, list.len(w.memory))?
+        wasm_loans_copy_in(mut w.memory, area, loans)
+    }
+    let pairs = wasm_loan_pairs(area, loans)
+    let mut args: List[u64] = list.new()
+    for p in pairs {
+        let (ptr, cnt) = p
+        list.push(mut args, ptr)
+        list.push(mut args, cnt)
+    }
+    for x in extra { list.push(mut args, x) }
+    match boundary_exec(mut w, m, rows, mut slot, name, take args, 1000000, mut dummy) {
+        Ok(bits) => {
+            if layout.has_last { wasm_loans_copy_back(w.memory, area, mut loans) }
+            Ok((bits, take loans, layout.steps))
+        },
+        Error(BoundaryGuest(code)) => Error("guest \(code)"),
+        Error(BoundaryFail(why)) => Error(why),
+    }
+}
+
+fn boundary_imports(raw: Bytes, m: WasmModule) -> Result[(), String] {
+    let rows = boundary_box_rows()
+    wasm_bind_imports(m, rows)?
+    let mut bad = clone(rows)
+    bad[0].field = "wrong"
+    if let Ok(_) = wasm_bind_imports(m, bad) { return Error("bound wrong import name") }
+    let mut bad_sig = clone(rows)
+    bad_sig[1].result = 0
+    if let Ok(_) = wasm_bind_imports(m, bad_sig) { return Error("bound wrong import signature") }
+    // Non-requesting row cannot return status 2; requesting row rejects bad tags/mid bits.
+    if let Ok(_) = wasm_finish_import(rows[1], 2, wasm_exit_word(1)) { return Error("non-requesting exit accepted") }
+    match wasm_finish_import(rows[0], 2, wasm_exit_word(7)) {
+        Error(BoundaryGuest(w)) => if w != (9u64 | (7u64 << 32)) { return Error("bad exit word") },
+        _ => return Error("requesting exit rejected"),
+    }
+    match wasm_finish_import(rows[0], 2, 10) {
+        Error(BoundaryGuest(10)) => {},
+        _ => return Error("requesting trap rejected"),
+    }
+    match wasm_finish_import(rows[0], 2, 10 | (1u64 << 32)) {
+        Error(BoundaryFail(_)) => {},
+        _ => return Error("nonzero trap code accepted"),
+    }
+    // Import lane NaN canonicalization.
+    let f_row = WasmImportRow(namespace: "h", field: "f", params: b"\x05\x06", result: 5, requesting: false)
+    let cargs = wasm_cross_args(f_row, [0x7fa00001, 0x7ff8dead00000001])?
+    if cargs[0] != 0x7fc00000 || cargs[1] != 0x7ff8000000000000 { return Error("import arg NaN not canonicalized") }
+    let Ok(cret) = wasm_finish_import(f_row, 0, 0xffa00005) else { return Error("import reply failed") }
+    if cret[0] != 0x7fc00000 { return Error("import reply NaN not canonicalized") }
+    // Real box.wasm clock_time_get and proc_exit(7) plus out-of-bounds guest access.
+    let mut d = box_debit()
+    let mut w = match wasm_machine(raw, m, 1048576, mut d) { Ok(w) => w, Error(_) => return Error("import machine") }
+    let mut slot = wasm_guest_slot_new()
+    let mut checked = false
+    let Ok(rc) = boundary_exec(mut w, m, rows, mut slot, "hwl_clock", list.new(), 1000000, mut checked) else { return Error("hwl_clock failed") }
+    if rc != 52 || !checked { return Error("FW3 clock rc \(rc) checked \(checked)") }
+    match boundary_exec(mut w, m, rows, mut slot, "hwl_trap", [10], 1000000, mut checked) {
+        Error(BoundaryGuest(word)) => if word != wasm_exit_word(7) { return Error("FW12 proc_exit word") },
+        _ => return Error("FW12 proc_exit not RequestedExit(7)"),
+    }
+    // Out-of-bounds guest read sets bounds latch and reports MemoryOutOfBounds on close.
+    let Ok(tok) = wasm_guest_open(mut slot) else { return Error("open slot") }
+    let oob = match wasm_guest_read(mut slot, tok, w.memory, list.len(w.memory)-4, 8) { Error(GuestBounds) => true, _ => false }
+    if !oob || !wasm_guest_close(mut slot) { return Error("guest oob not latched") }
+    Ok(())
+}
+
+fn boundary_loans(raw: Bytes, m: WasmModule) -> Result[(), String] {
+    let rows = boundary_box_rows()
+    let mut d = box_debit()
+    let mut w = match wasm_machine(raw, m, 1048576, mut d) { Ok(w) => w, Error(_) => return Error("loan machine") }
+    let mut slot = wasm_guest_slot_new()
+    let mut dummy = false
+    // FW11: boundary canonicalization of nan32.
+    let Ok(nan_raw) = boundary_exec(mut w, m, rows, mut slot, "hwl_nan32", list.new(), 1000000, mut dummy) else { return Error("nan32") }
+    if wasm_unpack_result(3, nan_raw) != 0x7fc00000 { return Error("FW11 boundary nan32") }
+    // FW5: byte loans copy by length (not capacity), and slice sum.
+    let mut buf: Bytes = list.with_capacity(16)
+    list.fill(mut buf, 4, 0)
+    let (res, out_loans, steps) = boundary_loan_call(mut w, m, rows, mut slot, "hwl_fill",
+        [WasmLoanBuf(mutable: true, element: 1, count: 4, data: take buf)], list.new())?
+    if res != 4 || steps != 2 || list.len(out_loans[0].data) != 4 || out_loans[0].data[0] != 0xab || out_loans[0].data[3] != 0xab {
+        return Error("FW5 fill")
+    }
+    let (sres, _, ssteps) = boundary_loan_call(mut w, m, rows, mut slot, "hwl_sum",
+        [WasmLoanBuf(mutable: false, element: 1, count: 4, data: b"\x04\x05\x06\x07")], list.new())?
+    if sres != 22 || ssteps != 1 { return Error("FW5 sum") }
+    // FW5: empty loan gives 0 and 0 steps.
+    let (eres, _, esteps) = boundary_loan_call(mut w, m, rows, mut slot, "hwl_fill",
+        [WasmLoanBuf(mutable: true, element: 1, count: 0, data: list.new())], list.new())?
+    if eres != 0 || esteps != 0 { return Error("FW5 empty") }
+    // FW5: trap does not copy back exclusive loan.
+    let trap_loans: List[WasmLoanBuf] = [WasmLoanBuf(mutable: true, element: 1, count: 4, data: b"\x00\x00\x00\x00")]
+    let layout = wasm_loan_layout(trap_loans)?
+    let Ok(area) = boundary_exec(mut w, m, rows, mut slot, "hwl_loan_area", [layout.total], 1000000, mut dummy) else { return Error("trap area") }
+    wasm_loans_copy_in(mut w.memory, area, trap_loans)
+    match boundary_exec(mut w, m, rows, mut slot, "hwl_fill_trap", [area, 4], 1000000, mut dummy) {
+        Error(BoundaryGuest(0)) => {},
+        _ => return Error("FW5 fill_trap did not trap"),
+    }
+    if trap_loans[0].data != b"\x00\x00\x00\x00" { return Error("FW5 trap mutated loan") }
+    // FW5: typed loans (3-byte prefix, 3 u32 view, 3 u32 mut, 0 u64 view).
+    if let Error(_) = wasm_reset(mut w, raw, m, mut d) { return Error("reset typed") }
+    let mut src_u32 = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    list.set_word_le(mut src_u32, 0, 10001u32)
+    list.set_word_le(mut src_u32, 4, 20002u32)
+    list.set_word_le(mut src_u32, 8, 30003u32)
+    let mut dst_u32 = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    list.set_word_le(mut dst_u32, 0, 1000000u32)
+    list.set_word_le(mut dst_u32, 4, 1000000u32)
+    list.set_word_le(mut dst_u32, 8, 1000000u32)
+    let (tres, tout, _) = boundary_loan_call(mut w, m, rows, mut slot, "hwl_typed_words", [
+        WasmLoanBuf(mutable: false, element: 1, count: 3, data: b"\x01\x02\x00"),
+        WasmLoanBuf(mutable: false, element: 3, count: 3, data: take src_u32),
+        WasmLoanBuf(mutable: true, element: 3, count: 3, data: take dst_u32),
+        WasmLoanBuf(mutable: false, element: 7, count: 0, data: list.new()),
+    ], list.new())?
+    let s0: u32 = list.word_le(tout[1].data, 0)
+    let d0: u32 = list.word_le(tout[2].data, 0)
+    let d1: u32 = list.word_le(tout[2].data, 4)
+    let d2: u32 = list.word_le(tout[2].data, 8)
+    if tres != 60006 || s0 != 10001 || d0 != 1010001 || d1 != 1020002 || d2 != 1030003 {
+        return Error("FW5 typed_words tres=\(tres) s0=\(s0) d0=\(d0)")
+    }
+    // FW5: float loans canonicalize NaNs on copy-back.
+    let (_, fout0, _) = boundary_loan_call(mut w, m, rows, mut slot, "hwl_write_float_loans", [
+        WasmLoanBuf(mutable: true, element: 8, count: 2, data: b"\x00\x00\x00\x00\x00\x00\x00\x00"),
+        WasmLoanBuf(mutable: true, element: 9, count: 2, data: b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
+    ], list.new())?
+    let mut fout = take fout0
+    fout[0].mutable = false
+    fout[1].mutable = false
+    let expected = [0x7fc00000u64, 0x80000000u64, 0x7ff8000000000000u64, 0x4022000000000000u64]
+    for pick in 0u64 .. 4 {
+        let (bits, _, _) = boundary_loan_call(mut w, m, rows, mut slot, "hwl_read_float_loans", clone(fout), [pick])?
+        if bits != expected[pick] { return Error("FW5 float loan pick \(pick) got 0x\(bits:x)") }
+    }
+    // FW6: loan area out of bounds leaves stateless instance intact (count = 2).
+    if let Error(_) = wasm_reset(mut w, raw, m, mut d) { return Error("reset fw6") }
+    let Ok(_) = boundary_exec(mut w, m, rows, mut slot, "hwl_set_area", [1], 1000000, mut dummy) else { return Error("set_area") }
+    let mut sixteen: Bytes = list.new()
+    list.fill(mut sixteen, 16, 1)
+    match boundary_loan_call(mut w, m, rows, mut slot, "hwl_sum",
+        [WasmLoanBuf(mutable: false, element: 1, count: 16, data: take sixteen)], list.new()) {
+        Error(why) => if why != "contained loan area out of bounds" { return Error("FW6 wrong error \(why)") },
+        Ok(_) => return Error("FW6 out of bounds succeeded"),
+    }
+    let Ok(cnt) = boundary_exec(mut w, m, rows, mut slot, "hwl_count", list.new(), 1000000, mut dummy) else { return Error("fw6 count") }
+    if cnt != 2 { return Error("FW6 count \(cnt), expected 2") }
+    // Byte-result staging.
+    let (staged, bsteps) = match wasm_stage_bytes(WasmByteResult(cap: 16, offset: 0, length: 32), b"abcdef", 2 | (3u64 << 32)) {
+        Ok(v) => v,
+        Error(_) => return Error("stage bytes ok"),
+    }
+    if staged != b"cde" || bsteps != 1 { return Error("stage bytes mismatch") }
+    match wasm_stage_bytes(WasmByteResult(cap: 2, offset: 0, length: 32), b"abcdef", 2 | (3u64 << 32)) {
+        Error(BoundaryGuest(1)) => {},
+        _ => return Error("stage bytes cap"),
+    }
+    Ok(())
+}
+
+fn boundary_handles(raw: Bytes, m: WasmModule) -> Result[(), String] {
+    let rows = boundary_box_rows()
+    let mut d = box_debit()
+    let mut h = wasm_handles_new()
+    let k1 = WasmInstanceKey(id: 1, generation: 1)
+    let k2 = WasmInstanceKey(id: 2, generation: 1)
+    let k3 = WasmInstanceKey(id: 3, generation: 1)
+    let mut w1 = match wasm_machine(raw, m, 1048576, mut d) { Ok(w) => w, Error(_) => return Error("h w1") }
+    let mut w2 = match wasm_machine(raw, m, 1048576, mut d) { Ok(w) => w, Error(_) => return Error("h w2") }
+    let mut slot = wasm_guest_slot_new()
+    let mut dummy = false
+    // FW14 & FW25: separate instances share the same pool address without colliding.
+    let Ok(p1_raw) = boundary_exec(mut w1, m, rows, mut slot, "hwl_make", list.new(), 1000000, mut dummy) else { return Error("make 1") }
+    let Ok(p2_raw) = boundary_exec(mut w2, m, rows, mut slot, "hwl_make", list.new(), 1000000, mut dummy) else { return Error("make 2") }
+    if p1_raw == 0 || p1_raw != p2_raw { return Error("FW25 pool addresses differ") }
+    let p1 = wasm_handle_deliver(mut h, list.new(), k1, false, Some(1), p1_raw)?
+    let p2 = wasm_handle_deliver(mut h, list.new(), k2, false, Some(1), p2_raw)?
+    // FW14: independent counters.
+    let Ok(c2) = boundary_exec(mut w2, m, rows, mut slot, "hwl_count", list.new(), 1000000, mut dummy) else { return Error("c2") }
+    if c2 != 2 { return Error("FW14 w2 count \(c2)") }
+    // FW32: single publication — fill_cell(b, 0) collides with p1, so b stays 1,2,3,4.
+    let mut b32: List[WasmLoanBuf] = [WasmLoanBuf(mutable: true, element: 1, count: 4, data: b"\x01\x02\x03\x04")]
+    let l32 = wasm_loan_layout(b32)?
+    let Ok(a32) = boundary_exec(mut w1, m, rows, mut slot, "hwl_loan_area", [l32.total], 1000000, mut dummy) else { return Error("a32") }
+    wasm_loans_copy_in(mut w1.memory, a32, b32)
+    let Ok(dup_raw) = boundary_exec(mut w1, m, rows, mut slot, "hwl_fill_cell", [a32, 4, 0], 1000000, mut dummy) else { return Error("fill_cell 0") }
+    match wasm_handle_deliver(mut h, list.new(), k1, false, Some(1), dup_raw) {
+        Error(why) => if why != "foreign pointer already held" { return Error("FW32 wrong error \(why)") },
+        Ok(_) => return Error("FW32 duplicate pointer accepted"),
+    }
+    if b32[0].data != b"\x01\x02\x03\x04" { return Error("FW32 copied back on AlreadyHeld") }
+    // fill_cell(b, 1) succeeds and publishes 0xAB.
+    let Ok(q_raw) = boundary_exec(mut w1, m, rows, mut slot, "hwl_fill_cell", [a32, 4, 1], 1000000, mut dummy) else { return Error("fill_cell 1") }
+    let q = wasm_handle_deliver(mut h, list.new(), k1, false, Some(1), q_raw)?
+    wasm_loans_copy_back(w1.memory, a32, mut b32)
+    if b32[0].data != b"\xab\xab\xab\xab" { return Error("FW32 did not copy back on success") }
+    let res_q = wasm_handle_prepare(mut h, [q], [1], k1, true)?
+    wasm_handle_issue(mut h, [q], k1, true)
+    let Ok(fr) = boundary_exec(mut w1, m, rows, mut slot, "hwl_free", res_q, 1000000, mut dummy) else { return Error("free q") }
+    let _ = wasm_handle_deliver(mut h, [q], k1, true, None, fr)?
+    // FW13, FW24, FW26: discard k1, orphan p1; make p3 in fresh k3 at same address.
+    wasm_handle_orphan(mut h, k1)
+    if let Error(_) = wasm_reset(mut w1, raw, m, mut d) { return Error("reset k3") }
+    let Ok(p3_raw) = boundary_exec(mut w1, m, rows, mut slot, "hwl_make", list.new(), 1000000, mut dummy) else { return Error("make 3") }
+    let _ = wasm_handle_deliver(mut h, list.new(), k3, false, Some(1), p3_raw)?
+    match wasm_handle_prepare(mut h, [p1], [1], k3, true) {
+        Error(why) => if why != "foreign instance discarded" { return Error("FW13 first \(why)") },
+        Ok(_) => return Error("FW13 orphaned handle accepted"),
+    }
+    match wasm_handle_prepare(mut h, [p1], [1], k3, true) {
+        Error(why) => if why != "foreign handle released" { return Error("FW13 second \(why)") },
+        Ok(_) => return Error("FW13 second release accepted"),
+    }
+    let Ok(live3) = boundary_exec(mut w1, m, rows, mut slot, "hwl_live", list.new(), 1000000, mut dummy) else { return Error("live 3") }
+    if live3 != 1 { return Error("FW26 p3 released by p1") }
+    // FW15 / FFI-13: mechanical release skips orphaned handle without cause; drop consumes k2.
+    wasm_handle_orphan(mut h, k2)
+    if !wasm_handle_consume_orphan(mut h, p2) || wasm_handle_consume_orphan(mut h, p2) { return Error("FW15 consume orphan") }
+    wasm_handle_consume_instance(mut h, k3)
+    Ok(())
+}
+
+fn boundary_laws(raw: Bytes, m: WasmModule) -> Result[(), String] {
+    boundary_imports(raw, m)?
+    boundary_loans(raw, m)?
+    boundary_handles(raw, m)?
+    Ok(())
+}
+
+@test
+fn contained_boundary(wasm_laws: Dir) -> Result[(), String] waits {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.file.read(wasm_laws, mut raw, "box.wasm"))
+    let mut d = box_debit()
+    let m = match wasm_module(raw, mut d) { Ok(m) => m, Error(_) => return Error("box.wasm decode") }
+    boundary_laws(raw, m)
+}

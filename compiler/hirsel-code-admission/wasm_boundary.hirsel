@@ -1,0 +1,431 @@
+type WasmLoanBuf {
+    mutable: bool,
+    element: u8,
+    count: u64,
+    data: Bytes,
+}
+
+type WasmLoanLayout: plain {
+    total: u64,
+    steps: u64,
+    has_last: bool,
+    last_offset: u64,
+}
+
+type WasmInstanceKey: key {
+    id: u64,
+    generation: u64,
+}
+
+type WasmPtrKey: key {
+    id: u64,
+    generation: u64,
+    pointer: u64,
+}
+
+type WasmHandleEntry: plain {
+    pointer: u64,
+    kind: u64,
+    inst_id: u64,
+    inst_gen: u64,
+    orphaned: bool,
+    in_flight: bool,
+}
+
+type WasmHandles {
+    entries: Map[u64, WasmHandleEntry],
+    pointers: Map[WasmPtrKey, u64],
+    owned: Map[WasmInstanceKey, List[u64]],
+    next_ordinal: u64,
+}
+
+type WasmImportRow {
+    namespace: String,
+    field: String,
+    params: Bytes,
+    result: u8,
+    requesting: bool,
+}
+
+type WasmBoundaryStop = BoundaryGuest(u64) | BoundaryFail(String)
+
+type WasmGuestSlot: plain {
+    next_token: u64,
+    token: u64,
+    active: bool,
+    bounds: bool,
+}
+
+type WasmGuestError = GuestInvalid | GuestBounds
+
+type WasmByteResult: plain {
+    cap: u32,
+    offset: u8,
+    length: u8,
+}
+
+fn wasm_round8(n: u64) -> u64 { ((n+7)/8)*8 }
+
+fn wasm_ceil_div(n: u64, d: u64) -> u64 { if n == 0 { 0 } else { (n-1)/d+1 } }
+
+fn wasm_canon_f32(bits: u64) -> u64 {
+    let v = bits & 0xffffffff
+    if (v & 0x7fffffff) > 0x7f800000 { 0x7fc00000 } else { v }
+}
+
+fn wasm_canon_f64(bits: u64) -> u64 {
+    if (bits & 0x7fffffffffffffff) > 0x7ff0000000000000 { 0x7ff8000000000000 } else { bits }
+}
+
+fn wasm_pack_scalar(ty: u8, word: u64) -> u64 {
+    match ty {
+        1 | 2 | 3 | 6 => word & 0xffffffff,
+        4 => wasm_unsigned(wasm_signed(word, 8), 32),
+        5 => wasm_unsigned(wasm_signed(word, 16), 32),
+        7 => word,
+        8 => wasm_canon_f32(word),
+        9 => wasm_canon_f64(word),
+        _ => 0,
+    }
+}
+
+fn wasm_unpack_result(tag: u8, bits: u64) -> u64 {
+    match tag {
+        0 => 0,
+        1 | 5 => bits & 0xffffffff,
+        2 | 6 => bits,
+        3 => wasm_canon_f32(bits),
+        4 => wasm_canon_f64(bits),
+        _ => 0,
+    }
+}
+
+fn wasm_element_width(element: u8) -> u64 {
+    match element {
+        1 | 4 => 1,
+        2 | 5 => 2,
+        3 | 6 | 8 => 4,
+        7 | 9 => 8,
+        _ => 0,
+    }
+}
+
+fn wasm_loan_layout(loans: List[WasmLoanBuf]) -> Result[WasmLoanLayout, String] {
+    let limit = 0xfffffff8u64
+    let mut total = 0u64
+    let mut steps = 0u64
+    let mut has_last = false
+    let mut last_offset = 0u64
+    for i in 0u64 .. list.len(loans) {
+        let loan = view loans[i]
+        let w = wasm_element_width(loan.element)
+        if w == 0 || loan.count > (limit-total)/w { return Error("contained loans exceed linear memory") }
+        let nbytes = loan.count*w
+        if list.len(loan.data) != nbytes { return Error("contained loan buffer length mismatch") }
+        has_last = true
+        last_offset = total
+        total += wasm_round8(nbytes)
+        let copies = if loan.mutable { 2u64 } else { 1u64 }
+        steps += wasm_ceil_div(nbytes, 16384)*copies
+    }
+    Ok(WasmLoanLayout(total: total, steps: steps, has_last: has_last, last_offset: last_offset))
+}
+
+fn wasm_check_loan_area(area: u64, layout: WasmLoanLayout, mem_len: u64) -> Result[(), String] {
+    if !layout.has_last { return Ok(()) }
+    if area == 0 || area % 8 != 0 || area > 0xffffffff || area+layout.total > mem_len || area+layout.last_offset > 0xffffffff {
+        return Error("contained loan area out of bounds")
+    }
+    Ok(())
+}
+
+fn wasm_loan_pairs(area: u64, loans: List[WasmLoanBuf]) -> List[(u64, u64)] {
+    let mut out: List[(u64, u64)] = list.new()
+    let mut at = area
+    for i in 0u64 .. list.len(loans) {
+        let loan = view loans[i]
+        list.push(mut out, (at, loan.count))
+        at += wasm_round8(loan.count*wasm_element_width(loan.element))
+    }
+    take out
+}
+
+fn wasm_loans_copy_in(mut memory: Bytes, area: u64, loans: List[WasmLoanBuf]) {
+    let mut at = area
+    for i in 0u64 .. list.len(loans) {
+        let loan = view loans[i]
+        let nbytes = loan.count*wasm_element_width(loan.element)
+        if nbytes != 0 { list.copy_from_slice(mut memory, at, loan.data) }
+        at += wasm_round8(nbytes)
+    }
+}
+
+fn wasm_loans_copy_back(memory: Bytes, area: u64, mut loans: List[WasmLoanBuf]) {
+    let mut at = area
+    for i in 0u64 .. list.len(loans) {
+        let mutable = loans[i].mutable
+        let element = loans[i].element
+        let nbytes = loans[i].count*wasm_element_width(element)
+        if mutable && nbytes != 0 {
+            if element == 8 {
+                let mut off = 0u64
+                while off < nbytes {
+                    let raw: u32 = list.word_le(memory, at+off)
+                    let canon: u32 = int.truncate(wasm_canon_f32(int.widen(raw)))
+                    list.set_word_le(mut loans[i].data, off, canon)
+                    off += 4
+                }
+            } else if element == 9 {
+                let mut off = 0u64
+                while off < nbytes {
+                    let raw: u64 = list.word_le(memory, at+off)
+                    list.set_word_le(mut loans[i].data, off, wasm_canon_f64(raw))
+                    off += 8
+                }
+            } else {
+                list.copy_from_slice(mut loans[i].data, 0, list.slice(memory, at, at+nbytes))
+            }
+        }
+        at += wasm_round8(nbytes)
+    }
+}
+
+fn wasm_handles_new() -> WasmHandles {
+    WasmHandles(entries: map.new(), pointers: map.new(), owned: map.new(), next_ordinal: 1)
+}
+
+fn wasm_ptr_key(instance: WasmInstanceKey, pointer: u64) -> WasmPtrKey {
+    WasmPtrKey(id: instance.id, generation: instance.generation, pointer: pointer)
+}
+
+fn wasm_handle_prepare(mut h: WasmHandles, ordinals: List[u64], kinds: List[u64],
+                       instance: WasmInstanceKey, release: bool) -> Result[List[u64], String] {
+    if list.len(ordinals) != list.len(kinds) { return Error("foreign handle argument mismatch") }
+    let mut resolved: List[u64] = list.new()
+    for i in 0u64 .. list.len(ordinals) {
+        let ord = ordinals[i]
+        let (ptr, kind, inst_id, inst_gen, orphaned, in_flight) = {
+            let Some(entry) = map.get(h.entries, ord) else { return Error("foreign handle released") }
+            (entry.pointer, entry.kind, entry.inst_id, entry.inst_gen, entry.orphaned, entry.in_flight)
+        }
+        if orphaned {
+            if release { let _ = map.remove(mut h.entries, ord) }
+            return Error("foreign instance discarded")
+        }
+        if in_flight { return Error("foreign handle in use") }
+        if kind != kinds[i] { return Error("foreign handle wrong kind") }
+        if inst_id != instance.id || inst_gen != instance.generation { return Error("foreign instance discarded") }
+        list.push(mut resolved, ptr)
+    }
+    for i in 0u64 .. list.len(ordinals) {
+        let ord = ordinals[i]
+        let _ = map.update(mut h.entries, ord, fn(mut e: WasmHandleEntry) { e.in_flight = true })
+    }
+    Ok(take resolved)
+}
+
+fn wasm_handle_rollback(mut h: WasmHandles, ordinals: List[u64]) {
+    for i in 0u64 .. list.len(ordinals) {
+        let _ = map.update(mut h.entries, ordinals[i], fn(mut e: WasmHandleEntry) { e.in_flight = false })
+    }
+}
+
+fn wasm_handle_issue(mut h: WasmHandles, ordinals: List[u64], instance: WasmInstanceKey, release: bool) {
+    if release && !list.is_empty(ordinals) {
+        if let Some(entry) = map.get(h.entries, ordinals[0]) {
+            let _ = map.remove(mut h.pointers, wasm_ptr_key(instance, entry.pointer))
+        }
+    }
+}
+
+fn wasm_handle_deliver(mut h: WasmHandles, ordinals: List[u64], instance: WasmInstanceKey,
+                       release: bool, new_kind: Option[u64], bits: u64) -> Result[u64, String] {
+    if release && !list.is_empty(ordinals) {
+        let _ = map.remove(mut h.entries, ordinals[0])
+    } else {
+        wasm_handle_rollback(mut h, ordinals)
+    }
+    let Some(kind) = new_kind else { return Ok(bits) }
+    if bits == 0 { return Ok(0) }
+    let pk = wasm_ptr_key(instance, bits)
+    if option.is_some(map.get(h.pointers, pk)) { return Error("foreign pointer already held") }
+    let ord = h.next_ordinal
+    h.next_ordinal += 1
+    map.insert(mut h.entries, ord, WasmHandleEntry(pointer: bits, kind: kind, inst_id: instance.id, inst_gen: instance.generation, orphaned: false, in_flight: false))
+    map.insert(mut h.pointers, take pk, ord)
+    let updated = map.update(mut h.owned, instance, fn(mut ids: List[u64]) { list.push(mut ids, ord) })
+    if !option.is_some(updated) { map.insert(mut h.owned, clone(instance), [ord]) }
+    Ok(ord)
+}
+
+fn wasm_handle_orphan(mut h: WasmHandles, instance: WasmInstanceKey) {
+    let Some(ids) = map.remove(mut h.owned, instance) else { return }
+    for i in 0u64 .. list.len(ids) {
+        let ord = ids[i]
+        let ptr = {
+            let Some(entry) = map.get(h.entries, ord) else { continue }
+            entry.pointer
+        }
+        let _ = map.remove(mut h.pointers, wasm_ptr_key(instance, ptr))
+        let _ = map.update(mut h.entries, ord, fn(mut e: WasmHandleEntry) {
+            e.orphaned = true
+            e.in_flight = false
+        })
+    }
+}
+
+fn wasm_handle_consume_instance(mut h: WasmHandles, instance: WasmInstanceKey) {
+    let Some(ids) = map.remove(mut h.owned, instance) else { return }
+    for i in 0u64 .. list.len(ids) {
+        if let Some(entry) = map.remove(mut h.entries, ids[i]) {
+            let _ = map.remove(mut h.pointers, wasm_ptr_key(instance, entry.pointer))
+        }
+    }
+}
+
+fn wasm_handle_consume_orphan(mut h: WasmHandles, ord: u64) -> bool {
+    let orphaned = {
+        let Some(entry) = map.get(h.entries, ord) else { return false }
+        entry.orphaned
+    }
+    if !orphaned { return false }
+    let _ = map.remove(mut h.entries, ord)
+    true
+}
+
+fn wasm_bind_imports(m: WasmModule, rows: List[WasmImportRow]) -> Result[(), String] {
+    if list.len(rows) != list.len(m.imports) { return Error("contained import count mismatch") }
+    for i in 0u64 .. list.len(rows) {
+        let row = view rows[i]
+        let imp = view m.imports[i]
+        if row.namespace != imp.namespace || row.field != imp.field {
+            return Error("contained import name mismatch at slot \(i)")
+        }
+        let sig = view m.types[imp.signature]
+        if list.len(row.params) != list.len(sig.params) {
+            return Error("contained import arity mismatch at slot \(i)")
+        }
+        for j in 0u64 .. list.len(row.params) {
+            let lane = core_lane(row.params[j])
+            if lane == 0 || lane != sig.params[j] { return Error("contained import param mismatch at slot \(i)") }
+        }
+        if row.result == 0 {
+            if !list.is_empty(sig.results) { return Error("contained import result mismatch at slot \(i)") }
+        } else {
+            let lane = core_lane(row.result)
+            if lane == 0 || list.len(sig.results) != 1 || sig.results[0] != lane {
+                return Error("contained import result mismatch at slot \(i)")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn wasm_cross_lane(tag: u8, word: u64) -> Result[u64, String] {
+    match tag {
+        1 | 2 => Ok(word & 0xffffffff),
+        3 | 4 => Ok(word),
+        5 => Ok(wasm_canon_f32(word)),
+        6 => Ok(wasm_canon_f64(word)),
+        _ => Error("contained import lane"),
+    }
+}
+
+fn wasm_cross_args(row: WasmImportRow, args: List[u64]) -> Result[List[u64], String] {
+    if list.len(args) != list.len(row.params) { return Error("contained import argument count mismatch") }
+    let mut out: List[u64] = list.new()
+    for i in 0u64 .. list.len(args) {
+        list.push(mut out, wasm_cross_lane(row.params[i], args[i])?)
+    }
+    Ok(take out)
+}
+
+fn wasm_finish_import(row: WasmImportRow, status: u8, word: u64) -> Result[List[u64], WasmBoundaryStop] {
+    if status == 0 {
+        if row.result == 0 { return Ok(list.new()) }
+        let Ok(v) = wasm_cross_lane(row.result, word) else { return Error(BoundaryFail("contained import lane")) }
+        return Ok([v])
+    }
+    if status == 2 && row.requesting {
+        let tag = word & 0xff
+        let mid = (word >> 8) & 0xffffff
+        let code = word >> 32
+        if mid == 0 && (tag == 9 || (tag == 10 && code == 0)) { return Error(BoundaryGuest(word)) }
+        return Error(BoundaryFail("invalid contained import request"))
+    }
+    Error(BoundaryFail("contained trap: host import failed"))
+}
+
+fn wasm_trap_word(t: WasmTrap) -> WasmBoundaryStop {
+    match t {
+        TrapUnreachable => BoundaryGuest(0),
+        TrapMemory => BoundaryGuest(1),
+        TrapTable => BoundaryGuest(2),
+        TrapNull => BoundaryGuest(3),
+        TrapSignature => BoundaryGuest(4),
+        TrapOverflow => BoundaryGuest(5),
+        TrapDivision => BoundaryGuest(6),
+        TrapConversion => BoundaryGuest(7),
+        TrapStack => BoundaryGuest(8),
+        TrapFuel => BoundaryFail("contained trap: out of fuel"),
+    }
+}
+
+fn wasm_exit_word(code: u32) -> u64 { 9u64 | (int.widen(code) << 32) }
+
+fn wasm_guest_slot_new() -> WasmGuestSlot { WasmGuestSlot(next_token: 1, token: 0, active: false, bounds: false) }
+
+fn wasm_guest_open(mut slot: WasmGuestSlot) -> Result[u64, WasmGuestError] {
+    if slot.active { return Error(GuestInvalid) }
+    let tok = slot.next_token
+    slot.next_token += 1
+    slot.token = tok
+    slot.active = true
+    slot.bounds = false
+    Ok(tok)
+}
+
+fn wasm_guest_close(mut slot: WasmGuestSlot) -> bool {
+    let hit = slot.bounds
+    slot.active = false
+    slot.token = 0
+    slot.bounds = false
+    hit
+}
+
+fn wasm_guest_check(mut slot: WasmGuestSlot, token: u64, mem_len: u64, at: u64, n: u64) -> Result[u64, WasmGuestError] {
+    if !slot.active || slot.token != token || slot.bounds { return Error(GuestInvalid) }
+    if at > mem_len || n > mem_len-at || n > 0xffffffff {
+        slot.bounds = true
+        return Error(GuestBounds)
+    }
+    Ok(wasm_ceil_div(n, 16384))
+}
+
+fn wasm_guest_size(mut slot: WasmGuestSlot, token: u64, memory: Bytes) -> Result[u64, WasmGuestError] {
+    let _ = wasm_guest_check(mut slot, token, list.len(memory), 0, 0)?
+    Ok(list.len(memory))
+}
+
+fn wasm_guest_read(mut slot: WasmGuestSlot, token: u64, memory: Bytes, at: u64, n: u64) -> Result[(Bytes, u64), WasmGuestError] {
+    let steps = wasm_guest_check(mut slot, token, list.len(memory), at, n)?
+    Ok((clone(list.slice(memory, at, at+n)), steps))
+}
+
+fn wasm_guest_write(mut slot: WasmGuestSlot, token: u64, mut memory: Bytes, at: u64, src: Bytes) -> Result[u64, WasmGuestError] {
+    let n = list.len(src)
+    let steps = wasm_guest_check(mut slot, token, list.len(memory), at, n)?
+    if n != 0 { list.copy_from_slice(mut memory, at, src) }
+    Ok(steps)
+}
+
+fn wasm_stage_bytes(spec: WasmByteResult, memory: Bytes, bits: u64) -> Result[(Bytes, u64), WasmBoundaryStop] {
+    if !((spec.offset == 0 && spec.length == 32) || (spec.offset == 32 && spec.length == 0)) {
+        return Error(BoundaryFail("invalid contained byte result"))
+    }
+    let at = (bits >> int.widen(spec.offset)) & 0xffffffff
+    let n = (bits >> int.widen(spec.length)) & 0xffffffff
+    let size = list.len(memory)
+    if n > int.widen(spec.cap) || at > size || n > size-at { return Error(BoundaryGuest(1)) }
+    Ok((clone(list.slice(memory, at, at+n)), wasm_ceil_div(n, 16384)))
+}
