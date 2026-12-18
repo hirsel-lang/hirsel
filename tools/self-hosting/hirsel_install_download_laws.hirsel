@@ -1,0 +1,144 @@
+fn describe(why: client.release_download.Refusal) -> String {
+    match why {
+        InvalidInput => "invalid",
+        UnsupportedHost => "unsupported",
+        ReleaseMissing => "missing",
+        Integrity(detail) => "integrity \(detail)",
+        Unavailable(detail) => "unavailable \(detail)",
+        Interrupted => "interrupted",
+        Filesystem(_) => "filesystem",
+    }
+}
+
+fn restart(dir: Dir, mut partial: HostFile) -> Result[(), IoError] waits {
+    let mut next = host.open(dir, "replacement", CreateNew)?
+    if !host.try_lock(mut next)? {
+        return Error(Denied)
+    }
+    host.rename(dir, "replacement", "partial")?
+    drop(replace(mut partial, take next))
+    Ok(())
+}
+
+fn selection(argv: Args) -> installer.Selection {
+    let size = option.unwrap(args.get(argv, 2))
+    let expected = option.unwrap(args.get(argv, 3))
+    let mut raw: Bytes = list.new()
+    assert(std.hex.decode(mut raw, string.as_bytes(expected)) && list.len(raw) == 32)
+    let mut hash: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 { hash[i] = raw[i] }
+    installer.Selection(
+        tag: "v1.2.3",
+        target: "x86_64-unknown-linux-gnu",
+        sha256: hash,
+        size: result.unwrap(int.parse(size)),
+    )
+}
+
+fn archive(
+    dir: Dir,
+    source: client.release_download.Source,
+    argv: Args,
+    mut interrupted: bool,
+) -> Result[String, client.release_download.Refusal] waits {
+    let selected = selection(argv)
+    let mut file = result.unwrap(host.open(dir, "partial", ReadWrite))
+    assert(result.unwrap(host.try_lock(mut file)))
+    let downloaded = installer.download(
+        selected,
+        source,
+        mut file,
+        mut interrupted,
+        scoped fn(mut f: HostFile) -> Result[(), IoError] waits { restart(dir, mut f) },
+    )
+    let mut collector = result.unwrap(host.open(dir, "partial", Read))
+    assert(!result.unwrap(host.try_lock(mut collector)))
+    let actual = host.stat_file(mut file) ?=> Filesystem
+    let named = host.stat_file(mut collector) ?=> Filesystem
+    assert(actual.inode == named.inode)
+    downloaded?
+    assert(actual.size == selected.size)
+    assert(!interrupted)
+    Ok("accepted")
+}
+
+fn local(
+    dir: Dir,
+    argv: Args,
+    mut interrupted: bool,
+) -> Result[String, client.release_download.Refusal] waits {
+    let action = option.unwrap(args.get(argv, 0))
+    let url = option.unwrap(args.get(argv, 1))
+    if action == "supplied" {
+        let mut staging = host.open(dir, "staging", CreateNew) ?=> Filesystem
+        installer.supplied(selection(argv), dir, url, mut staging)?
+        return Ok("accepted")
+    }
+    assert(action == "directory")
+    let Physical(path) = client.release_download.mirror(url)? else { return Error(InvalidInput) }
+    let source = client.release_download.pinned_directory(dir, path)?
+    archive(dir, source, argv, mut interrupted)
+}
+
+fn run(
+    dir: Dir,
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    argv: Args,
+    mut interrupted: bool,
+) -> Result[String, client.release_download.Refusal] waits {
+    let action = option.unwrap(args.get(argv, 0))
+    let url = option.unwrap(args.get(argv, 1))
+    let mut roots: Bytes = list.new()
+    result.unwrap(std.file.read(dir, mut roots, "ca.pem"))
+    let network = client.release_download.Network(
+        net: net,
+        clock: clock,
+        tasks: tasks,
+        trust: Roots(take roots),
+        base: if action == "mirror" { Mirror(clone(url)) } else { Tagged },
+    )
+    if action == "request" {
+        let token = result.unwrap(secret.seal(b"pencil", "tls_send(127.0.0.1)"))
+        let body = client.release_download.request(network, url, Some(take token), 1024)?
+        return Ok(result.unwrap(string.from_utf8(take body)))
+    }
+    assert(action == "mirror")
+    archive(dir, Online(take network), argv, mut interrupted)
+}
+
+fn report(
+    out: Stdout,
+    result_text: Result[String, client.release_download.Refusal],
+    interrupted: bool,
+) -> Result[(), Exit] waits {
+    match result_text {
+        Ok(text) => result.unwrap(stdout.write(out, "\(text)\n")),
+        Error(why) => {
+            let status = if interrupted { "interrupted " } else { "" }
+            result.unwrap(stdout.write(out, "\(status)\(describe(why))\n"))
+            return Error(Exit(status: 1))
+        },
+    }
+    Ok(())
+}
+
+pub fn offline(dir: Dir, out: Stdout, argv: Args) -> Result[(), Exit] waits {
+    let mut interrupted = false
+    let response = local(dir, argv, mut interrupted)
+    report(out, response, interrupted)
+}
+
+pub fn main(
+    dir: Dir,
+    out: Stdout,
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    let mut interrupted = false
+    let response = run(dir, net, clock, tasks, argv, mut interrupted)
+    report(out, response, interrupted)
+}
