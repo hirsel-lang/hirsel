@@ -140,19 +140,23 @@ def metrics(out, steps):
 
 
 class WeeklyRun:
-    def __init__(self, out, peers, go, env, scratch):
+    def __init__(self, out, peers, go, env, scratch, *, rust_control):
         self.out = out
         self.out.mkdir()
         self.peers = peers
+        self.rust_control = rust_control.resolve()
         self.scripts = commands(out, peers, go, scratch)
         self.env = env | {"PATH": f"{go.parent}:{env['PATH']}", "GOTOOLCHAIN": "local"}
         self.build_env = self.env | {"HIRSEL_MEMORY_LIMIT": "8G", "HIRSEL_JOBS": "4"}
 
     def objstore(self, log):
+        from bench.http.controls import stage
+
         directory = self.out / "objstore"
         directory.mkdir()
+        crate = stage(self.rust_control, "objstore", directory / "rust")
         cargo = subprocess.run([TOOLS / "capped", "cargo", "build", "--manifest-path",
-                                ROOT / "bench/objstore/Cargo.toml", "--workspace", "--all-targets",
+                                crate / "Cargo.toml", "--offline", "--workspace", "--all-targets",
                                 "--release", "--locked", "--message-format=json"],
                                cwd=ROOT, env=self.build_env, stdout=subprocess.PIPE, stderr=log,
                                text=True, check=True)

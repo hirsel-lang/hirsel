@@ -6,12 +6,21 @@ object for GETs. There is no disk I/O. The client and server run on
 separate physical cores. All TLS clients use the same TLS 1.3
 AES-128-GCM server.
 
+The Rust peer is the original crate at
+1163d25ed7fd1151459fc48aa21dac0392a6eb7f, kept outside the tree as a frozen
+offline control. `bench/http/controls.py` pins each of its files by SHA-256,
+refuses a missing or altered file, and stages only the checked bytes. The
+staged crate still uses this checkout's `crates/hirsel-test-platform`.
+
 On x86-64 Linux, prepare Buck2 as usual, then build the standalone
 Rust binary and the Hirsel client. Use a new output directory for each run.
 
 ```sh
 out=$(mktemp -d)
-bin=$(taskset -c 8-11 cargo build --manifest-path bench/objstore/Cargo.toml \
+control=$(mktemp -d)
+git archive 1163d25ed7fd1151459fc48aa21dac0392a6eb7f bench/objstore | tar -x -C "$control"
+crate=$(python3 bench/http/controls.py objstore "$control" "$out/rust")
+bin=$(taskset -c 8-11 cargo build --manifest-path "$crate/Cargo.toml" \
     --locked --release --message-format=json |
     jq -r 'select(.reason == "compiler-artifact" and .executable != null) | .executable')
 "$bin" cert "$out/cert"
@@ -35,7 +44,8 @@ allocation counts, build the linked Rust measurement executable and select
 the instrumented Hirsel client.
 
 ```sh
-counted=$(taskset -c 8-11 python3 bench/http/allocations.py "$out/counted")
+counted=$(taskset -c 8-11 python3 bench/http/allocations.py "$out/counted" \
+    --rust-control "$control")
 systemd-run --user --scope --quiet -p MemoryMax=2G -p MemorySwapMax=0 \
     taskset -c 8-11 python3 bench/objstore/run.py allocations \
     --rust "$counted" --cert "$out/cert" --hirsel "$out/client/hirsel-allocations" \

@@ -42,13 +42,17 @@ def read_count(path):
 def main():
     parser = argparse.ArgumentParser(description="Build the Rust object transfer allocation executable")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--rust-control", type=Path, required=True,
+                        help="offline extraction of the frozen Rust peers (see README.md)")
     args = parser.parse_args()
     from build import cargo
+    from controls import stage
 
     directory = args.output.resolve()
     directory.mkdir(parents=True, exist_ok=True)
     binary = "objstore-ceiling"
-    result = cargo(HERE.parent / "objstore", (binary,), link=link_flags(directory))
+    crate = stage(args.rust_control.resolve(), "objstore", directory / "rust")
+    result = cargo(crate, (binary,), link=link_flags(directory))
     destination = directory / binary
     shutil.copy2(result[binary], destination)
     print(destination)
