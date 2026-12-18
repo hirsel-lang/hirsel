@@ -1,7 +1,8 @@
 //! The developer's class approval: an approval covers exactly the reviewed lines, and nothing
 //! a source declares widens it.
 use super::Error;
-use super::classes::{Answer, Record, Review, settle, widened};
+use super::classes::{Answer, Record, Review, decode_widened, settle, widened, widened_input};
+use crate::launcher::session::Wire;
 use crate::operator::{
     CeilingBinding, ClassCeiling, ClassLine, ClassOrigin, ClassRoom, Code, CoreAllowances,
     Disposal, NetAllowances,
@@ -312,4 +313,145 @@ fn preparation_selects_exactly_one_pinned_class_of_one_hub() {
         assert!(prepare_target(target, lines.into_iter()).is_err());
     }
     assert!(prepare_target("api/worker", [lines[1], lines[1]].into_iter()).is_err());
+}
+
+#[test]
+fn wire_framing_preserves_bytes_and_refuses_corrupt_replies() {
+    use hirsel_core_ids::encoding::encode_fixed;
+
+    fn put_u64(out: &mut Vec<u8>, v: u64) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+        put_u64(out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+
+    let checked = line("items");
+    let mut approved = line("items");
+    approved.children = 2;
+
+    let mut want_none = vec![0u8];
+    put_bytes(&mut want_none, &checked.encode());
+    want_none.push(0);
+    assert_eq!(widened_input(&checked, None), want_none);
+
+    let mut want_some = vec![0u8];
+    put_bytes(&mut want_some, &checked.encode());
+    want_some.push(1);
+    put_bytes(&mut want_some, &approved.encode());
+    assert_eq!(widened_input(&checked, Some(&approved)), want_some);
+
+    let mut record = Held::default();
+    record.lines.insert("kept".into(), vec![approved.clone()]);
+    let mut multi = line("rooms");
+    multi.ceiling.other.push(CeilingBinding {
+        kind: GrantKind::Clock,
+        parameter: None,
+        values: vec!["utc".into()],
+    });
+    let reqs: Vec<(String, Vec<ClassLine>)> = vec![
+        ("kept".into(), vec![checked.clone()]),
+        ("hub".into(), vec![multi.clone()]),
+    ];
+    let mut want_review = vec![1u8];
+    put_u64(&mut want_review, reqs.len() as u64);
+    for (member, lines) in &reqs {
+        put_bytes(&mut want_review, member.as_bytes());
+        put_u64(&mut want_review, lines.len() as u64);
+        for l in lines {
+            put_bytes(&mut want_review, &l.encode());
+            put_bytes(
+                &mut want_review,
+                l.ceiling.lines().collect::<Vec<_>>().join(", ").as_bytes(),
+            );
+        }
+        let held = record.approved(member).unwrap();
+        put_u64(&mut want_review, held.len() as u64);
+        for l in &held {
+            put_bytes(&mut want_review, &l.encode());
+        }
+    }
+    assert_eq!(Review::encode(&record, &reqs).unwrap(), want_review);
+
+    let mut ok_widened = vec![0u8];
+    ok_widened.extend(encode_fixed(&vec![0u8, 13u8]).unwrap());
+    assert_eq!(
+        decode_widened(&ok_widened).unwrap(),
+        ["class", "net_allowances"]
+    );
+    for len in 0..ok_widened.len() {
+        assert!(decode_widened(&ok_widened[..len]).is_err(), "len={len}");
+    }
+    let mut trailing_widened = ok_widened.clone();
+    trailing_widened.push(0);
+    assert!(decode_widened(&trailing_widened).is_err());
+    for bad in [
+        vec![1, 0, 0, 0, 0, 0, 0, 0, 0],
+        vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 14],
+        vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 255],
+        vec![0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+    ] {
+        assert!(decode_widened(&bad).is_err(), "{bad:?}");
+    }
+
+    let ok_review_body = (
+        true,
+        "ab".repeat(32),
+        vec![1u64],
+        vec![(1u64, "rooms".to_owned(), 5u8)],
+        vec!["hub/rooms".to_owned()],
+    );
+    let mut ok_review = vec![0u8];
+    ok_review.extend(encode_fixed(&ok_review_body).unwrap());
+    let decoded = Review::decode(&reqs, &ok_review).unwrap();
+    assert_eq!(decoded.digest, "ab".repeat(32));
+    assert!(!decoded.is_clear());
+    assert_eq!(decoded.widened.len(), 1);
+    assert_eq!(decoded.widened[0].field, "children");
+
+    for len in 0..ok_review.len() {
+        assert!(
+            Review::decode(&reqs, &ok_review[..len]).is_err(),
+            "len={len}"
+        );
+    }
+    let mut bad_tag = ok_review.clone();
+    bad_tag[0] = 1;
+    assert!(Review::decode(&reqs, &bad_tag).is_err());
+    let mut bad_bool = ok_review.clone();
+    bad_bool[1] = 2;
+    assert!(Review::decode(&reqs, &bad_bool).is_err());
+    let mut trailing_review = ok_review.clone();
+    trailing_review.push(0);
+    assert!(Review::decode(&reqs, &trailing_review).is_err());
+    let mut bad_utf8 = ok_review.clone();
+    bad_utf8[10] = 0xff;
+    assert!(Review::decode(&reqs, &bad_utf8).is_err());
+
+    let reply_with = |pending: Vec<u64>, widened: Vec<(u64, String, u8)>| {
+        let mut out = vec![0u8];
+        out.extend(
+            encode_fixed(&(
+                false,
+                "cd".repeat(32),
+                pending,
+                widened,
+                Vec::<String>::new(),
+            ))
+            .unwrap(),
+        );
+        out
+    };
+    for bad in [
+        reply_with(vec![reqs.len() as u64], vec![]),
+        reply_with(vec![u64::MAX], vec![]),
+        reply_with(vec![], vec![(reqs.len() as u64, "x".into(), 0)]),
+        reply_with(vec![], vec![(u64::MAX, "x".into(), 0)]),
+        reply_with(vec![], vec![(0, "x".into(), 14)]),
+        reply_with(vec![], vec![(0, "x".into(), 255)]),
+        vec![0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+    ] {
+        assert!(Review::decode(&reqs, &bad).is_err(), "{bad:?}");
+    }
 }

@@ -430,6 +430,7 @@ pub(super) mod classes {
     use super::super::Error;
     use crate::launcher::session::Wire;
     use crate::operator::ClassLine;
+    use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
     use std::io::{BufRead, Write};
     use std::path::PathBuf;
 
@@ -485,55 +486,46 @@ pub(super) mod classes {
         }
     }
 
+    type ReviewReply = (bool, String, Vec<u64>, Vec<(u64, String, u8)>, Vec<String>);
+
     fn run_worker(input: Vec<u8>) -> Result<Vec<u8>, Error> {
-        let reply = hirsel_core_eval::validate::run_program(
+        Ok(hirsel_core_eval::validate::run_program(
             "hirsel.dev-classes.v1",
             include_bytes!(concat!("../dev-classes.", "ir")),
             include_bytes!(concat!("../dev-classes.", "digest")),
             input,
-        )?;
-        (reply.first() == Some(&0))
-            .then_some(reply)
-            .ok_or_else(|| "malformed dev-classes reply".into())
+        )?)
     }
 
-    fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(bytes);
+    fn decode_reply<T: serde::de::DeserializeOwned>(reply: &[u8]) -> Result<T, Error> {
+        match reply.split_first() {
+            Some((0, payload)) => Ok(read_fixed(payload)?),
+            _ => Err("malformed dev-classes reply".into()),
+        }
     }
 
-    fn take_u64(reply: &[u8], at: &mut usize) -> Result<u64, Error> {
-        let raw = reply
-            .get(*at..*at + 8)
-            .ok_or("truncated dev-classes word")?;
-        *at += 8;
-        Ok(u64::from_le_bytes(raw.try_into().unwrap()))
+    #[cfg(test)]
+    pub(crate) fn widened_input(checked: &ClassLine, approved: Option<&ClassLine>) -> Vec<u8> {
+        encode_fixed(&(0u8, checked.encode(), approved.map(Wire::encode))).expect("widened input")
     }
 
-    fn take_str(reply: &[u8], at: &mut usize) -> Result<String, Error> {
-        let len = usize::try_from(take_u64(reply, at)?)?;
-        let raw = reply
-            .get(*at..*at + len)
-            .ok_or("truncated dev-classes string")?;
-        *at += len;
-        Ok(std::str::from_utf8(raw)?.to_owned())
+    #[cfg(test)]
+    pub(crate) fn decode_widened(reply: &[u8]) -> Result<Vec<&'static str>, Error> {
+        decode_reply::<Vec<u8>>(reply)?
+            .into_iter()
+            .map(|id| {
+                FIELDS
+                    .get(usize::from(id))
+                    .copied()
+                    .ok_or_else(|| Error::from("invalid field id"))
+            })
+            .collect()
     }
 
     #[cfg(test)]
     pub(crate) fn widened(checked: &ClassLine, approved: Option<&ClassLine>) -> Vec<&'static str> {
-        let mut input = vec![0u8];
-        push_bytes(&mut input, &checked.encode());
-        input.push(u8::from(approved.is_some()));
-        if let Some(line) = approved {
-            push_bytes(&mut input, &line.encode());
-        }
-        let reply = run_worker(input).expect("dev-classes worker");
-        let mut at = 1;
-        let count = take_u64(&reply, &mut at).expect("widened count") as usize;
-        reply[at..at + count]
-            .iter()
-            .map(|&id| FIELDS[usize::from(id)])
-            .collect()
+        decode_widened(&run_worker(widened_input(checked, approved)).expect("dev-classes worker"))
+            .expect("widened reply")
     }
 
     #[derive(Debug)]
@@ -550,57 +542,51 @@ pub(super) mod classes {
             record: &impl Record,
             requests: &[(String, Vec<ClassLine>)],
         ) -> Result<Self, Error> {
-            let mut input = vec![1u8];
-            input.extend_from_slice(&(requests.len() as u64).to_le_bytes());
+            Self::decode(requests, &run_worker(Self::encode(record, requests)?)?)
+        }
+
+        pub(crate) fn encode(
+            record: &impl Record,
+            requests: &[(String, Vec<ClassLine>)],
+        ) -> Result<Vec<u8>, Error> {
+            let mut members = Vec::with_capacity(requests.len());
             for (member, lines) in requests {
-                push_bytes(&mut input, member.as_bytes());
-                input.extend_from_slice(&(lines.len() as u64).to_le_bytes());
-                for line in lines {
-                    push_bytes(&mut input, &line.encode());
-                    push_bytes(
-                        &mut input,
-                        line.ceiling
-                            .lines()
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                            .as_bytes(),
-                    );
-                }
-                let approved = record.approved(member)?;
-                input.extend_from_slice(&(approved.len() as u64).to_le_bytes());
-                for line in &approved {
-                    push_bytes(&mut input, &line.encode());
-                }
+                let asked: Vec<_> = lines
+                    .iter()
+                    .map(|l| (l.encode(), l.ceiling.lines().collect::<Vec<_>>().join(", ")))
+                    .collect();
+                let approved: Vec<_> = record.approved(member)?.iter().map(Wire::encode).collect();
+                members.push((member.as_str(), asked, approved));
             }
-            let reply = run_worker(input)?;
-            let mut at = 1;
-            let has_pinned = *reply.get(at).ok_or("truncated dev-classes flag")? == 1;
-            at += 1;
-            let digest = take_str(&reply, &mut at)?;
-            let mut pending = Vec::new();
-            for _ in 0..take_u64(&reply, &mut at)? {
-                let idx = usize::try_from(take_u64(&reply, &mut at)?)?;
-                pending.push(requests.get(idx).ok_or("invalid pending member")?.clone());
+            Ok(encode_fixed(&(1u8, members))?)
+        }
+
+        pub(crate) fn decode(
+            requests: &[(String, Vec<ClassLine>)],
+            reply: &[u8],
+        ) -> Result<Self, Error> {
+            let (has_pinned, digest, pending_ids, widened_raw, lines): ReviewReply =
+                decode_reply(reply)?;
+            let mut pending = Vec::with_capacity(pending_ids.len());
+            for idx in pending_ids {
+                let member = requests
+                    .get(usize::try_from(idx)?)
+                    .ok_or("invalid pending member")?;
+                pending.push(member.clone());
             }
-            let mut widened = Vec::new();
-            for _ in 0..take_u64(&reply, &mut at)? {
-                let idx = usize::try_from(take_u64(&reply, &mut at)?)?;
-                let member = requests.get(idx).ok_or("invalid widened member")?.0.clone();
-                let class = take_str(&reply, &mut at)?;
-                let id = usize::from(*reply.get(at).ok_or("truncated field id")?);
-                at += 1;
+            let mut widened = Vec::with_capacity(widened_raw.len());
+            for (idx, class, id) in widened_raw {
+                let member = requests
+                    .get(usize::try_from(idx)?)
+                    .ok_or("invalid widened member")?
+                    .0
+                    .clone();
+                let field = *FIELDS.get(usize::from(id)).ok_or("invalid field id")?;
                 widened.push(Widening {
                     member,
                     class,
-                    field: *FIELDS.get(id).ok_or("invalid field id")?,
+                    field,
                 });
-            }
-            let mut lines = Vec::new();
-            for _ in 0..take_u64(&reply, &mut at)? {
-                lines.push(take_str(&reply, &mut at)?);
-            }
-            if at != reply.len() {
-                return Err("trailing dev-classes reply bytes".into());
             }
             Ok(Self {
                 pending,
