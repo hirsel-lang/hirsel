@@ -1,0 +1,780 @@
+// Sealed page-run decisions for the Hirsel Linux serving loader (PACK-4 step 6).
+//
+// A serving Place reserves text and data at the same band offset whenever free
+// runs allow, fixing D - T to one band length so relocated text depends only on
+// the module and that displacement. An edit maps its live predecessor's sealed
+// runs for every unchanged 64 KiB interval and rebuilds only changed intervals,
+// joined across any x86-64 fixup whose field or ModRM byte crosses a boundary.
+const BLOCK_BYTES: u64 = 65536
+
+// An image maps at most this many runs; exceeding it rebuilds the whole text.
+const MOST_RUNS: u64 = 256
+
+// Linux memfd seal bits required on every immutable executable run object.
+const SEAL_SEAL: u32 = 1
+
+const SEAL_SHRINK: u32 = 2
+
+const SEAL_GROW: u32 = 4
+
+const SEAL_WRITE: u32 = 8
+
+const REQUIRED_SEALS: u32 = SEAL_SEAL | SEAL_SHRINK | SEAL_GROW | SEAL_WRITE
+
+// Permission masks matching shared RX and loader-only RW band mappings.
+const PERM_RW_SHARED: u8 = 3
+
+const PERM_RX_SHARED: u8 = 5
+
+const X86_64_TRAP: u8 = 0xcc
+
+const AARCH64_TRAP: u8 = 0x00
+
+const MAX_I32_POS: u64 = 0x7fffffff
+
+const MAX_I32_NEG: u64 = 0x80000000
+
+const U32_MOD: u64 = 0x100000000
+
+const MAX_U64: u64 = 0xffffffffffffffff
+
+type Arch: key = X86_64 | Aarch64
+
+type TargetOs: key = Linux | Other
+
+type SealChoice: key = Unsealed | SealedCold | SealedReuse
+
+type FreeRun: key {
+    start: u64,
+    len: u64,
+}
+
+type RunBacking: key = Old(u64, u64) | New(u64)
+
+type Run: key {
+    start: u64,
+    len: u64,
+    backing: RunBacking,
+}
+
+type ObjectSize: key {
+    id: u64,
+    len: u64,
+}
+
+type Window: key {
+    low: u64,
+    high: u64,
+}
+
+type Plan: key {
+    windows: List[Window],
+    runs: List[Run],
+    fresh_bytes: u64,
+    retained_bytes: u64,
+    reused: bool,
+}
+
+type PartSlot: key {
+    offset: u64,
+    slot: u64,
+}
+
+type SectionKind: key = TextSection | TextFixupsSection | OtherSection
+
+type DeltaBlock: key {
+    section: SectionKind,
+    block: u64,
+}
+
+type Footprint: key {
+    start: u64,
+    end: u64,
+}
+
+type BoundarySites: key {
+    has_last: bool,
+    last_site: u32,
+    has_first: bool,
+    first_site: u32,
+}
+
+type TextFixupEntry: key {
+    index: u32,
+    site: u32,
+    bias: u8,
+    prev_byte: u8,
+    target_addr: u64,
+}
+
+type DeadEntry: key {
+    at: u64,
+    len: u64,
+    remap: bool,
+}
+
+type BackingId: key {
+    major: u32,
+    minor: u32,
+    inode: u64,
+}
+
+type Overlay: key {
+    at: u64,
+    len: u64,
+    offset: u64,
+    identity: BackingId,
+}
+
+type MapEntry: key {
+    start: u64,
+    end: u64,
+    perm: u8,
+    offset: u64,
+    identity: BackingId,
+}
+
+fn min_u64(a: u64, b: u64) -> u64 noalloc {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 noalloc {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn div_ceil_u64(n: u64, d: u64) -> u64 noalloc {
+    if n == 0 || d == 0 {
+        0
+    } else {
+        (n - 1) / d + 1
+    }
+}
+
+fn trap_byte(arch: Arch) -> u8 noalloc {
+    match arch {
+        X86_64 => X86_64_TRAP,
+        Aarch64 => AARCH64_TRAP,
+    }
+}
+
+// Verify all four seals were applied before exposing a run object.
+fn required_seals_present(seals: u32) -> bool noalloc {
+    (seals & REQUIRED_SEALS) == REQUIRED_SEALS
+}
+
+// Choose whether a serving install stays unsealed, builds fresh sealed runs, or
+// reuses unchanged intervals from its live predecessor.
+fn choose_seal_mode(
+    os: TargetOs,
+    is_serving_place: bool,
+    has_predecessor: bool,
+    quarantined: bool,
+    old_displacement: u64,
+    new_displacement: u64,
+    old_len: u64,
+    new_len: u64,
+    page_bytes: u64,
+) -> SealChoice noalloc {
+    if os != Linux || !is_serving_place {
+        return Unsealed
+    }
+    if !has_predecessor
+        || quarantined
+        || old_displacement != new_displacement
+        || old_len != new_len
+        || page_bytes == 0
+        || page_bytes > BLOCK_BYTES {
+        return SealedCold
+    }
+    SealedReuse
+}
+
+// Lowest start at which `text_runs` has `text_len` free bytes and `data_runs` has
+// `data_len` free bytes. Input lists must be sorted ascending and non-overlapping.
+fn common_offset(
+    text_runs: List[FreeRun],
+    data_runs: List[FreeRun],
+    text_len: u64,
+    data_len: u64,
+) -> Option[u64] noalloc {
+    let need_text = max_u64(text_len, 1)
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(text_runs) && j < list.len(data_runs) {
+        let a = text_runs[i]
+        let b = data_runs[j]
+        if a.len < need_text {
+            i += 1
+            continue
+        }
+        if b.len < data_len {
+            j += 1
+            continue
+        }
+        let a_hi = a.start + (a.len - need_text)
+        let b_hi = b.start + (b.len - data_len)
+        let low = max_u64(a.start, b.start)
+        let high = min_u64(a_hi, b_hi)
+        if low <= high {
+            return Some(low)
+        }
+        if a_hi < b_hi {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    None
+}
+
+// Remove exactly `[start, start + len)` from sorted non-overlapping `runs`,
+// keeping both left and right residuals. Returns `None` if not fully free.
+fn take_at(runs: List[FreeRun], start: u64, len: u64) -> Option[List[FreeRun]] {
+    if len > MAX_U64 - start {
+        return None
+    }
+    let end = start + len
+    let mut out: List[FreeRun] = list.new()
+    if len == 0 {
+        for i in 0u64 .. list.len(runs) {
+            list.push(mut out, runs[i])
+        }
+        return Some(take out)
+    }
+    let mut taken = false
+    for i in 0u64 .. list.len(runs) {
+        let r = runs[i]
+        let r_end = r.start + r.len
+        if !taken && r.start <= start && end <= r_end {
+            if r.start < start {
+                list.push(mut out, FreeRun(start: r.start, len: start - r.start))
+            }
+            if end < r_end {
+                list.push(mut out, FreeRun(start: end, len: r_end - end))
+            }
+            taken = true
+        } else {
+            list.push(mut out, r)
+        }
+    }
+    if taken {
+        Some(take out)
+    } else {
+        None
+    }
+}
+
+fn sort_dedup_u64(items: List[u64]) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for i in 0u64 .. list.len(items) {
+        let v = items[i]
+        let mut inserted = false
+        let mut next: List[u64] = list.new()
+        for j in 0u64 .. list.len(out) {
+            let cur = out[j]
+            if !inserted && v < cur {
+                list.push(mut next, v)
+                inserted = true
+            } else if !inserted && v == cur {
+                inserted = true
+            }
+            list.push(mut next, cur)
+        }
+        if !inserted {
+            list.push(mut next, v)
+        }
+        out = take next
+    }
+    take out
+}
+
+// 64 KiB text intervals whose raw bytes or text fixups may have changed, ascending.
+fn changed_text_intervals(blocks: List[DeltaBlock], fixup_parts: List[PartSlot]) -> List[u64] {
+    let mut raw: List[u64] = list.new()
+    for i in 0u64 .. list.len(blocks) {
+        let entry = blocks[i]
+        match entry.section {
+            TextSection => {
+                list.push(mut raw, entry.block)
+            },
+            TextFixupsSection => {
+                let low = entry.block * BLOCK_BYTES
+                let high = (entry.block + 1) * BLOCK_BYTES
+                for part in 0u64 .. list.len(fixup_parts) {
+                    let p = fixup_parts[part]
+                    if p.offset < high && low < p.offset + p.slot {
+                        list.push(mut raw, part)
+                    }
+                }
+            },
+            OtherSection => {},
+        }
+    }
+    sort_dedup_u64(take raw)
+}
+
+// Bytes a text fixup at `site` reads or writes. x86-64 checks the ModRM byte
+// immediately preceding its 4-byte displacement field.
+fn text_footprint(arch: Arch, site: u32) -> Footprint noalloc {
+    let s: u64 = int.widen(site)
+    let before = match arch {
+        X86_64 => 1u64,
+        Aarch64 => 0u64,
+    }
+    Footprint(start: int.saturating_sub(s, before), end: s + 4)
+}
+
+fn crosses_boundary(arch: Arch, boundary: u64, site: u32) -> bool noalloc {
+    let fp = text_footprint(arch, site)
+    fp.start < boundary && boundary < fp.end
+}
+
+// Entry `k` is true when a fixup crosses interval boundary `k * BLOCK_BYTES`.
+// `boundaries` holds `intervals + 1` entries (index `k` describes the boundary
+// between intervals `k - 1` and `k`).
+fn compute_joined(arch: Arch, intervals: u64, boundaries: List[BoundarySites]) -> List[bool] {
+    let mut out: List[bool] = list.new()
+    for k in 0u64 .. intervals + 1 {
+        if arch == Aarch64 || k == 0 || k >= intervals || k >= list.len(boundaries) {
+            list.push(mut out, false)
+        } else {
+            let boundary = k * BLOCK_BYTES
+            let b = boundaries[k]
+            let left = b.has_last && crosses_boundary(arch, boundary, b.last_site)
+            let right = b.has_first && crosses_boundary(arch, boundary, b.first_site)
+            list.push(mut out, left || right)
+        }
+    }
+    take out
+}
+
+fn boundary_joined(old_joined: List[bool], new_joined: List[bool], k: u64) -> bool noalloc {
+    let old_j = if k < list.len(old_joined) {
+        old_joined[k]
+    } else {
+        false
+    }
+    let new_j = if k < list.len(new_joined) {
+        new_joined[k]
+    } else {
+        false
+    }
+    old_j || new_j
+}
+
+// Merged `[low, high)` interval windows covering `changed` without cutting any
+// boundary joined in either the predecessor or successor module.
+fn merge_windows(
+    changed: List[u64],
+    intervals: u64,
+    old_joined: List[bool],
+    new_joined: List[bool],
+) -> List[Window] {
+    let sorted = sort_dedup_u64(changed)
+    let mut out: List[Window] = list.new()
+    for i in 0u64 .. list.len(sorted) {
+        let seed = sorted[i]
+        if seed >= intervals {
+            continue
+        }
+        let mut low = seed
+        let mut high = seed + 1
+        while low > 0 && boundary_joined(old_joined, new_joined, low) {
+            low -= 1
+        }
+        while high < intervals && boundary_joined(old_joined, new_joined, high) {
+            high += 1
+        }
+        let n = list.len(out)
+        if n > 0 && low <= out[n - 1].high {
+            let prev = out[n - 1]
+            out[n - 1] = Window(low: prev.low, high: max_u64(prev.high, high))
+        } else {
+            list.push(mut out, Window(low: low, high: high))
+        }
+    }
+    take out
+}
+
+fn interval_span(low: u64, high: u64, len: u64) -> u64 noalloc {
+    min_u64(high * BLOCK_BYTES, len) - low * BLOCK_BYTES
+}
+
+fn push_run(mut runs: List[Run], start: u64, length: u64, backing: RunBacking) {
+    if length == 0 {
+        return
+    }
+    let n = list.len(runs)
+    if n > 0 {
+        let last = runs[n - 1]
+        match last.backing {
+            Old(last_id, last_off) => {
+                match backing {
+                    Old(next_id, next_off) => {
+                        if last_id == next_id
+                            && last_off + last.len == next_off
+                            && last.start + last.len == start {
+                            runs[
+                                n - 1
+                            ] = Run(
+                                start: last.start,
+                                len: last.len + length,
+                                backing: Old(last_id, last_off),
+                            )
+                            return
+                        }
+                    },
+                    New(_) => {},
+                }
+            },
+            New(_) => {},
+        }
+    }
+    list.push(mut runs, Run(start: start, len: length, backing: backing))
+}
+
+fn take_old_runs(old_runs: List[Run], from: u64, to: u64, mut out: List[Run]) {
+    if from >= to {
+        return
+    }
+    for i in 0u64 .. list.len(old_runs) {
+        let r = old_runs[i]
+        let low = max_u64(r.start, from)
+        let high = min_u64(r.start + r.len, to)
+        if low < high {
+            match r.backing {
+                Old(obj_id, obj_off) => {
+                    push_run(mut out, low, high - low, Old(obj_id, obj_off + (low - r.start)))
+                },
+                New(_) => {},
+            }
+        }
+    }
+}
+
+fn lookup_object_size(sizes: List[ObjectSize], id: u64) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(sizes) {
+        if sizes[i].id == id {
+            return Some(sizes[i].len)
+        }
+    }
+    None
+}
+
+fn contains_u64(items: List[u64], needle: u64) -> bool noalloc {
+    for i in 0u64 .. list.len(items) {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn full_rebuild_plan(len: u64) -> Plan {
+    let mut windows: List[Window] = list.new()
+    let mut runs: List[Run] = list.new()
+    if len > 0 {
+        list.push(mut windows, Window(low: 0, high: div_ceil_u64(len, BLOCK_BYTES)))
+        list.push(mut runs, Run(start: 0, len: len, backing: New(0)))
+    }
+    Plan(windows: take windows, runs: take runs, fresh_bytes: len, retained_bytes: 0, reused: false)
+}
+
+// Build gap-free runs reusing `old_runs` outside `windows` and placing `windows`
+// back to back in one fresh object. Rebuilds the whole text when the run count
+// exceeds `MOST_RUNS` or total retained + fresh backing exceeds `len + len / 4`.
+fn plan_runs(
+    old_runs: List[Run],
+    object_sizes: List[ObjectSize],
+    windows: List[Window],
+    len: u64,
+) -> Plan {
+    if len == 0 {
+        return Plan(
+            windows: list.new(),
+            runs: list.new(),
+            fresh_bytes: 0,
+            retained_bytes: 0,
+            reused: true,
+        )
+    }
+    let mut runs: List[Run] = list.new()
+    let mut cursor = 0u64
+    let mut fresh = 0u64
+    for i in 0u64 .. list.len(windows) {
+        let w = windows[i]
+        let start = w.low * BLOCK_BYTES
+        let length = interval_span(w.low, w.high, len)
+        take_old_runs(old_runs, cursor, start, mut runs)
+        push_run(mut runs, start, length, New(fresh))
+        fresh += length
+        cursor = start + length
+    }
+    take_old_runs(old_runs, cursor, len, mut runs)
+    if list.len(runs) > MOST_RUNS {
+        return full_rebuild_plan(len)
+    }
+    let mut seen: List[u64] = list.new()
+    let mut held = 0u64
+    for i in 0u64 .. list.len(runs) {
+        match runs[i].backing {
+            Old(obj_id, _) => {
+                if !contains_u64(seen, obj_id) {
+                    let Some(sz) = lookup_object_size(object_sizes, obj_id) else {
+                        return full_rebuild_plan(len)
+                    }
+                    list.push(mut seen, obj_id)
+                    held = int.saturating_add(held, sz)
+                }
+            },
+            New(_) => {},
+        }
+    }
+    let cap = int.saturating_add(len, len / 4)
+    if int.saturating_add(held, fresh) > cap {
+        return full_rebuild_plan(len)
+    }
+    Plan(
+        windows: clone(windows),
+        runs: take runs,
+        fresh_bytes: fresh,
+        retained_bytes: held,
+        reused: true,
+    )
+}
+
+// Validate one x86-64 `Rel32Data` fixup inside a window and return its unsigned
+// 32-bit two's-complement displacement when valid.
+fn check_rel32_data(
+    origin: u64,
+    window_len: u64,
+    logical_len: u64,
+    text_base: u64,
+    site: u32,
+    bias: u8,
+    prev_byte: u8,
+    target_addr: u64,
+) -> Option[u64] noalloc {
+    let s: u64 = int.widen(site)
+    let b: u64 = int.widen(bias)
+    if s < origin {
+        return None
+    }
+    let local = s - origin
+    if local == 0 || local + 4 > window_len {
+        return None
+    }
+    if b < 4 || b > 8 || s + b > logical_len {
+        return None
+    }
+    // ModRM byte must name `[rip + disp32]`.
+    if (prev_byte & 0xc7) != 0x05 {
+        return None
+    }
+    if s > MAX_U64 - text_base {
+        return None
+    }
+    let pc = text_base + s
+    if b > MAX_U64 - pc {
+        return None
+    }
+    let base = pc + b
+    if target_addr >= base {
+        let diff = target_addr - base
+        if diff > MAX_I32_POS {
+            None
+        } else {
+            Some(diff)
+        }
+    } else {
+        let neg = base - target_addr
+        if neg > MAX_I32_NEG {
+            None
+        } else {
+            Some((U32_MOD - neg) & 0xffffffff)
+        }
+    }
+}
+
+// Return the text-table ordinal of the first refused x86-64 `Rel32Data` fixup.
+fn first_refused_rel32(
+    origin: u64,
+    window_len: u64,
+    logical_len: u64,
+    text_base: u64,
+    entries: List[TextFixupEntry],
+) -> Option[u32] noalloc {
+    for i in 0u64 .. list.len(entries) {
+        let e = entries[i]
+        let ok = check_rel32_data(
+            origin,
+            window_len,
+            logical_len,
+            text_base,
+            e.site,
+            e.bias,
+            e.prev_byte,
+            e.target_addr,
+        )
+        if !option.is_some(ok) {
+            return Some(e.index)
+        }
+    }
+    None
+}
+
+// Record an unrevoked dead range when retirement fails to remap or synchronize.
+// Sealed runs cover whole pages (`sealed_len`), which all become traps again.
+fn retire_dead_entry(
+    at: u64,
+    owned: u64,
+    sealed_len: Option[u64],
+    remap_ok: bool,
+    sync_ok: bool,
+) -> Option[DeadEntry] noalloc {
+    let is_sealed = option.is_some(sealed_len)
+    let len = match sealed_len {
+        Some(n) => n,
+        None => owned,
+    }
+    let remap = is_sealed && !remap_ok
+    if remap || !sync_ok {
+        Some(DeadEntry(at: at, len: len, remap: remap))
+    } else {
+        None
+    }
+}
+
+// Advance one withheld dead entry during reclaim. A failed remap blocks syncing
+// until a later reclaim restores the band file mapping.
+fn step_reclaim(entry: DeadEntry, remap_ok: bool, sync_ok: bool) -> Option[DeadEntry] noalloc {
+    let mut current = entry
+    if current.remap {
+        if !remap_ok {
+            return Some(current)
+        }
+        current.remap = false
+    }
+    if !sync_ok {
+        Some(current)
+    } else {
+        None
+    }
+}
+
+fn same_backing(a_runs: List[Run], b_runs: List[Run], at: u64) -> bool noalloc {
+    let mut a_found = false
+    let mut a_id = 0u64
+    let mut a_off = 0u64
+    for i in 0u64 .. list.len(a_runs) {
+        let r = a_runs[i]
+        if r.start <= at && at < r.start + r.len {
+            match r.backing {
+                Old(id, off) => {
+                    a_found = true
+                    a_id = id
+                    a_off = off + (at - r.start)
+                },
+                New(_) => {},
+            }
+            break
+        }
+    }
+    if !a_found {
+        return false
+    }
+    for i in 0u64 .. list.len(b_runs) {
+        let r = b_runs[i]
+        if r.start <= at && at < r.start + r.len {
+            match r.backing {
+                Old(id, off) => {
+                    return id == a_id && off + (at - r.start) == a_off
+                },
+                New(_) => {
+                    return false
+                },
+            }
+        }
+    }
+    false
+}
+
+fn find_overlay(overlays: List[Overlay], start: u64) -> Option[Overlay] noalloc {
+    for i in 0u64 .. list.len(overlays) {
+        let ov = overlays[i]
+        if ov.at <= start && start < ov.at + ov.len {
+            return Some(ov)
+        }
+    }
+    None
+}
+
+// Verify PACK-4 step 6 mapping inventory: every byte of RX is either the band
+// file at its own offset or one recorded overlay, and RW is the band file alone.
+// Returns the count of matched sealed overlay mappings on success.
+fn verify_overlay_mapping(
+    band_rx: u64,
+    band_rw: u64,
+    band_len: u64,
+    band_id: BackingId,
+    overlays: List[Overlay],
+    entries: List[MapEntry],
+) -> Option[u64] noalloc {
+    if band_len == 0 {
+        return Some(0)
+    }
+    if band_id.inode == 0 {
+        return None
+    }
+    let mut rx_seen = 0u64
+    let mut rw_seen = 0u64
+    let mut sealed_count = 0u64
+    for i in 0u64 .. list.len(entries) {
+        let e = entries[i]
+        if e.start < band_rx + band_len && e.end > band_rx {
+            if e.start != band_rx + rx_seen
+                || e.end > band_rx + band_len
+                || e.perm != PERM_RX_SHARED {
+                return None
+            }
+            match find_overlay(overlays, e.start) {
+                Some(ov) => {
+                    if e.identity != ov.identity
+                        || e.end > ov.at + ov.len
+                        || e.offset != ov.offset + (e.start - ov.at) {
+                        return None
+                    }
+                    sealed_count += 1
+                },
+                None => {
+                    if e.identity != band_id || e.offset != e.start - band_rx {
+                        return None
+                    }
+                },
+            }
+            rx_seen += e.end - e.start
+        } else if e.start < band_rw + band_len && e.end > band_rw {
+            if e.start != band_rw + rw_seen
+                || e.end > band_rw + band_len
+                || e.perm != PERM_RW_SHARED
+                || e.identity != band_id
+                || e.offset != e.start - band_rw {
+                return None
+            }
+            rw_seen += e.end - e.start
+        }
+    }
+    if rx_seen == band_len && rw_seen == band_len {
+        Some(sealed_count)
+    } else {
+        None
+    }
+}

@@ -1,14 +1,12 @@
 //! What the loader does with dead code (PACK-4 step 5): retiring a dead image and
 //! recycling a dead cohort.
 
-use super::{
-    CauseDataHandle, ContentHash, Dead, Image, Refusal, Shared, Slab, State, TARGET, host,
-};
+use super::{CauseDataHandle, ContentHash, Image, Refusal, Shared, Slab, State, TARGET, host};
 use hirsel_core_layout::Arch;
-use host::{Access, SealedText};
+use host::Access;
 use std::ptr::null_mut;
+use std::sync::Weak;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
 
 #[cfg(test)]
 #[path = "tests/retire.rs"]
@@ -27,8 +25,6 @@ pub(super) struct Retire {
     pub(super) bytes: u64,
     pub(super) retired: bool,
     pub(super) cause_data: Option<CauseDataHandle>,
-    /// The sealed runs mapped over `text`. Dropped by reclaim, never by the last handle.
-    pub(super) sealed: Option<Arc<SealedText>>,
 }
 
 // SAFETY: `next` is read only by the thread that took the whole pending list.
@@ -160,10 +156,8 @@ impl Shared {
             length <= record.owned,
             "retiring text exceeds its owned range"
         );
-        // Sealed runs cover whole pages, which all become traps again.
-        let sealed = record.sealed.as_ref().map(|text| text.len());
         let end = at
-            .checked_add(sealed.unwrap_or(record.owned))
+            .checked_add(record.owned)
             .expect("retiring text range overflow");
         let trap = self.trap_range(at, end);
 
@@ -209,14 +203,8 @@ impl Shared {
             // SAFETY: the range was checked before editing the tables. The last call
             // has returned, and the slab lock holds the extent until the write finishes.
             unsafe { write_traps(writer, trap_bytes) };
-            let remap =
-                sealed.is_some() && !host::revoke(&mut slab.overlays, self.base, at, trap_bytes);
-            if remap || self.synchronize(at, end).is_err() {
-                cohort.unsynchronized.push(Dead {
-                    at,
-                    len: trap_bytes,
-                    remap,
-                });
+            if self.synchronize(at, end).is_err() {
+                cohort.unsynchronized.push((at, trap_bytes));
                 self.unrevoked
                     .fetch_add(trap_bytes as u64, Ordering::Relaxed);
             }
@@ -234,17 +222,10 @@ impl Shared {
             let Some(cohort) = slab.cohorts.get_mut(&id) else {
                 continue;
             };
-            while let Some(dead) = cohort.unsynchronized.last_mut() {
-                if dead.remap {
-                    if !host::revoke(&mut slab.overlays, self.base, dead.at, dead.len) {
-                        return;
-                    }
-                    dead.remap = false;
-                }
-                if self.synchronize(dead.at, dead.at + dead.len).is_err() {
+            while let Some(&(at, length)) = cohort.unsynchronized.last() {
+                if self.synchronize(at, at + length).is_err() {
                     return;
                 }
-                let length = dead.len;
                 cohort.unsynchronized.pop();
                 self.unrevoked.fetch_sub(length as u64, Ordering::Relaxed);
             }

@@ -3,46 +3,12 @@
 
 use super::Access;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Mutex;
-
-mod sealed;
-mod text_pages;
-pub(crate) use sealed::{Overlay, Sealed, restore};
-pub(crate) use text_pages::*;
 
 /// Live `(writer_base, band_bytes)` views so `publish` can drop all writer PTEs
 /// (including pre-trapped window tails) with `MADV_DONTNEED`.
 static WRITERS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-
-/// Live `(rx_base, band_bytes, file)` text bands. The loader keeps the band's
-/// sealed-size, future-write-sealed file so it can map it back over a sealed run.
-static BANDS: Mutex<Vec<(usize, usize, OwnedFd)>> = Mutex::new(Vec::new());
-
-fn band_fd(rx: usize) -> Option<RawFd> {
-    let bands = BANDS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let band = bands.iter().find(|band| band.0 == rx)?;
-    Some(band.2.as_raw_fd())
-}
-
-/// A close-on-exec, sealable memfd that may be mapped executable.
-fn exec_memfd(name: &std::ffi::CStr) -> io::Result<OwnedFd> {
-    const MFD_EXEC: libc::c_uint = 0x10;
-    let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
-    // SAFETY: the name is terminated and a successful descriptor is adopted once.
-    unsafe {
-        let mut fd = libc::memfd_create(name.as_ptr(), flags | MFD_EXEC);
-        if fd < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
-            fd = libc::memfd_create(name.as_ptr(), flags);
-        }
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(OwnedFd::from_raw_fd(fd))
-    }
-}
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) const HOST_TARGET: hirsel_core_layout::Target = hirsel_core_layout::Target::X86_64Linux;
@@ -99,8 +65,20 @@ fn reserve_bands(bytes: usize) -> io::Result<usize> {
 /// Map the fixed-size file beside data for execution and at an independent VA for writes.
 /// Both views exclude fork children before either can write or execute.
 pub(crate) fn reserve(bytes: usize) -> io::Result<(usize, usize)> {
-    let band = exec_memfd(c"hirsel-text")?;
-    let fd = band.as_raw_fd();
+    const MFD_EXEC: libc::c_uint = 0x10;
+    let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+    // SAFETY: the name is terminated and successful descriptors are adopted exactly once.
+    let fd = unsafe {
+        let mut fd = libc::memfd_create(c"hirsel-text".as_ptr(), flags | MFD_EXEC);
+        if fd < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+            fd = libc::memfd_create(c"hirsel-text".as_ptr(), flags);
+        }
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        OwnedFd::from_raw_fd(fd)
+    };
+    let fd = fd.as_raw_fd();
     // SAFETY: the fd is owned and the length fits off_t.
     unsafe {
         done(libc::ftruncate(fd, bytes as libc::off_t).into())?;
@@ -159,7 +137,7 @@ pub(crate) fn reserve(bytes: usize) -> io::Result<(usize, usize)> {
             )
             .into(),
         )?;
-        if mappings(base, writer as usize, bytes, &Overlays::new()) != Some((2, 0)) {
+        if mappings(base, writer as usize, bytes) != Some((2, 0)) {
             return Err(io::ErrorKind::Unsupported.into());
         }
         #[cfg(target_arch = "aarch64")]
@@ -171,10 +149,6 @@ pub(crate) fn reserve(bytes: usize) -> io::Result<(usize, usize)> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push((writer_base, bytes));
-        BANDS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push((base, bytes, band));
     } else {
         release(base, 2 * bytes);
         if !writer.is_null() && writer != libc::MAP_FAILED {
@@ -185,10 +159,6 @@ pub(crate) fn reserve(bytes: usize) -> io::Result<(usize, usize)> {
 }
 
 pub(crate) fn release(at: usize, bytes: usize) {
-    BANDS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .retain(|band| !(band.0 == at && 2 * band.1 == bytes));
     {
         let mut writers = WRITERS
             .lock()
@@ -246,26 +216,6 @@ pub(crate) fn write(work: &mut dyn FnMut()) {
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn synchronize(_writer: usize, _rx: usize, _bytes: usize) {}
-
-/// Clean new code written through `at` to the point of unification before its
-/// writable view goes away.
-#[cfg(target_arch = "x86_64")]
-fn clean(_at: usize, _bytes: usize) {}
-
-#[cfg(target_arch = "aarch64")]
-fn clean(at: usize, bytes: usize) {
-    use std::arch::asm;
-    let control = cache_type();
-    // SAFETY: `[at, at + bytes)` is the caller's readable writer view.
-    unsafe {
-        if control & (1 << 28) == 0 {
-            for line in lines(at, bytes, 4 << ((control >> 16) & 15)) {
-                asm!("dc cvau, {}", in(reg) line);
-            }
-        }
-        asm!("dsb ish");
-    }
-}
 
 #[cfg(target_arch = "aarch64")]
 fn cache_type() -> usize {
@@ -442,23 +392,13 @@ pub(crate) fn publish(writer: usize, rx: usize, bytes: usize) -> io::Result<()> 
 }
 
 /// Read actual file identity, offsets, permissions and extents of both code views.
-/// Every part of the RX view is either the band file at its own offset or exactly
-/// one of `overlays`, a sealed run. Counts every mapping of the band file and every
-/// sealed run mapping.
-pub(crate) fn mappings(
-    rx: usize,
-    rw: usize,
-    bytes: usize,
-    overlays: &Overlays,
-) -> Option<(usize, usize)> {
+pub(crate) fn mappings(rx: usize, rw: usize, bytes: usize) -> Option<(usize, usize)> {
     if bytes == 0 {
         return Some((0, 0));
     }
-    let overlays: Vec<Overlay> = overlays.values().flatten().copied().collect();
     let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
     let mut views = [0; 2];
     let mut identity = None;
-    let mut sealed = 0;
     for line in maps.lines() {
         let mut fields = line.split_whitespace();
         let (start, end) = fields.next()?.split_once('-')?;
@@ -468,38 +408,18 @@ pub(crate) fn mappings(
             if start >= base + bytes || end <= base {
                 continue;
             }
-            let perm = fields.next()?;
-            let offset = usize::from_str_radix(fields.next()?, 16).ok()?;
-            let backing = (fields.next()?, fields.next()?);
-            if start != base + views[i] || end > base + bytes || perm != perms {
+            if start != base + views[i]
+                || end > base + bytes
+                || fields.next()? != perms
+                || usize::from_str_radix(fields.next()?, 16).ok()? != start - base
+            {
                 return None;
             }
-            let run = overlays
-                .iter()
-                .find(|run| i == 0 && run.at <= start && start < run.at + run.len);
-            if let Some(run) = run {
-                let (major, minor) = backing.0.split_once(':')?;
-                let named = sealed::Identity(
-                    u32::from_str_radix(major, 16).ok()?,
-                    u32::from_str_radix(minor, 16).ok()?,
-                    backing.1.parse().ok()?,
-                );
-                if named != run.identity
-                    || end > run.at + run.len
-                    || offset != run.offset + (start - run.at)
-                {
-                    return None;
-                }
-                sealed += 1;
-            } else {
-                if offset != start - base
-                    || backing.1 == "0"
-                    || identity.is_some_and(|id| id != backing)
-                {
-                    return None;
-                }
-                identity = Some(backing);
+            let backing = (fields.next()?, fields.next()?);
+            if backing.1 == "0" || identity.is_some_and(|id| id != backing) {
+                return None;
             }
+            identity = Some(backing);
             views[i] += end - start;
             break;
         }
@@ -514,7 +434,7 @@ pub(crate) fn mappings(
             f.next().zip(f.next()) == identity
         })
         .count();
-    Some((count + sealed, 0))
+    Some((count, 0))
 }
 
 fn map_permissions(at: usize) -> io::Result<String> {

@@ -782,9 +782,9 @@ descriptor can write live code.
    loader then returns its text run to the slab with the trap bytes in place, maps its
    data run `PROT_NONE`, returns the data pages (`MADV_DONTNEED`), and returns both
    ranges. The range may later open as a new cohort.
-6. **Sealed text of a serving Place.** A Place a serving pool installs from a module
-   file (`install_place`) takes its own page-aligned text and data at the same offset in
-   their bands, so its data lies exactly one band length above its text. Every relocated
+6. **Sealed text of a serving Place.** In the Hirsel Linux serving loader, a Place a
+   serving pool installs from a module file (`install_place`) takes its own page-aligned
+   text and data at the same offset in their bands, so its data lies exactly one band length above its text. Every relocated
    text byte then depends only on the module and that distance, never on where the
    image lands. Its text is not written through the writer view. It is a list of
    **runs**, each a range of one sealed object: a `memfd` written once through a private

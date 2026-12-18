@@ -1,14 +1,13 @@
-//! Copying one module into the open cohort (PACK-4 steps 2 to 4.1). A Linux serving
-//! Place instead gets a cohort of its own and maps sealed text runs over it.
+//! Copying one module into the open cohort (PACK-4 steps 2 to 4.1).
 
 use super::retire::Retire;
 use super::table::{DataRow, Owner};
 use super::{
-    Cohort, ContentHash, Dead, Image, ImageEntries, Loader, Refusal, Shared, Slab, State, TARGET,
-    WINDOW, Window, fixup, host,
+    Cohort, ContentHash, Image, ImageEntries, Loader, Refusal, Shared, Slab, State, TARGET, WINDOW,
+    Window, fixup, host,
 };
 use hirsel_mod::Module;
-use host::{Access, SealedText};
+use host::Access;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -22,8 +21,6 @@ struct Room<'a> {
     cohort: u64,
     leads: bool,
     kept: bool,
-    /// The page-rounded text length sealed runs may map from `written.0`.
-    sealed: Option<usize>,
 }
 
 impl Drop for Room<'_> {
@@ -32,7 +29,7 @@ impl Drop for Room<'_> {
             return;
         }
         if let Some((at, owned, words, data_len)) = self.written {
-            self.shared.trap(at, at + self.sealed.unwrap_or(owned));
+            self.shared.trap(at, at + owned);
             if data_len > 0 {
                 let d = self.shared.data(words);
                 // SAFETY: `place` gave this install exclusive access to `[d, d + data_len)`
@@ -40,13 +37,6 @@ impl Drop for Room<'_> {
                 host::write(&mut || unsafe {
                     std::ptr::write_bytes(d as *mut u8, 0, data_len);
                 });
-            }
-        }
-        if let (Some(len), Some((at, _, words, data_len))) = (self.sealed, self.written) {
-            let rx = self.shared.base;
-            if !host::revoke(&mut self.slab.overlays, rx, at, len) {
-                self.withhold(at, len, words, data_len);
-                return;
             }
         }
         let start = if self.leads {
@@ -62,43 +52,13 @@ impl Drop for Room<'_> {
     }
 }
 
-impl Room<'_> {
-    /// Sealed runs that could not be replaced by traps keep their range: the
-    /// failed cohort owns it until a reclaim replaces them and recycles it.
-    fn withhold(&mut self, at: usize, len: usize, words: usize, data_len: usize) {
-        let words_end = words + self.shared.pages(data_len);
-        self.slab.open = None;
-        if let Some(window) = &mut self.slab.window {
-            (window.text.0, window.data.0) = (at + len, words_end);
-        }
-        if let Some(cohort) = self.slab.cohorts.get_mut(&self.cohort) {
-            cohort.state = State::Failed;
-            (cohort.text, cohort.data) = ((at, at + len), (words, words_end));
-            cohort.unsynchronized.push(Dead {
-                at,
-                len,
-                remap: true,
-            });
-            let unrevoked = &self.shared.unrevoked;
-            unrevoked.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-}
-
 impl Shared {
-    /// Place `text` and `data` `(length, alignment)` in the open window. A
-    /// `dedicated` image closes it and gets a window of exactly its pages, at equal
-    /// offsets in both bands where the free runs allow.
     fn place(
         &self,
         slab: &mut Slab,
         text: (usize, usize),
         data: (usize, usize),
-        dedicated: bool,
     ) -> Option<(usize, usize, u64)> {
-        if dedicated {
-            self.close(slab);
-        }
         for _ in 0..2 {
             if let Some((free, ends)) = slab
                 .window
@@ -143,18 +103,8 @@ impl Shared {
                 self.close(slab);
             }
             let (code, words) = (self.pages(text.0), self.pages(data.0));
-            let paired = dedicated.then(|| slab.text.common(&slab.data, code, words));
-            let (code, words) = match paired.flatten() {
-                Some(at) => (
-                    slab.text.take_at(at, code),
-                    Some(slab.data.take_at(at, words)),
-                ),
-                None if dedicated => (slab.text.take(code, code)?, slab.data.take(words, words)),
-                None => (
-                    slab.text.take(code, code.max(WINDOW))?,
-                    slab.data.take(words, words.max(WINDOW)),
-                ),
-            };
+            let code = slab.text.take(code, code.max(WINDOW))?;
+            let words = slab.data.take(words, words.max(WINDOW));
             let words = words.filter(|words| {
                 // A refused run is still closed, so it goes back with the text run.
                 let open = host::protect(self.data(words.0), words.1, Access::Write).is_ok();
@@ -188,7 +138,6 @@ impl Loader {
         module: &Module<'_>,
         digest: ContentHash,
         private_runner_row: Option<u32>,
-        sealed: Option<host::Request>,
     ) -> Result<Arc<Image>, Refusal> {
         let shared = &*self.0;
         let config = &shared.config;
@@ -229,16 +178,8 @@ impl Loader {
             .as_ref()
             .map(|window| (window.text.0, window.data.0));
         let opened = slab.open;
-        // The predecessor text an edit may reuse, if it is still unquarantined.
-        let sealed =
-            sealed.map(|request| request.unless(|digest| slab.quarantined.contains(digest)));
         let (at, words, cohort) = shared
-            .place(
-                slab,
-                (owned, aligns.0),
-                (data_len, aligns.1),
-                sealed.is_some(),
-            )
+            .place(slab, (owned, aligns.0), (data_len, aligns.1))
             .ok_or(Refusal::Capacity)?;
         let mut room = Room {
             shared,
@@ -247,67 +188,42 @@ impl Loader {
             cohort,
             leads: slab.open != opened,
             kept: false,
-            sealed: None,
             slab,
         };
         let (t, d) = (shared.text(at), shared.data(words));
         let writer_text = (shared.writer + at) as *mut u8;
         let data_ptr = d as *mut u8;
         room.written = Some((at, owned, words, data_len));
-        let sealed: Option<Arc<SealedText>> = match sealed {
-            Some(request) => {
-                let len = shared.pages(owned);
-                let text = SealedText::build(module, request, (t, d), len)?;
-                room.sealed = Some(len);
-                let overlays = &mut room.slab.overlays;
-                text.map(t, at, overlays).map_err(|_| Refusal::Capacity)?;
-                Some(Arc::new(text))
-            }
-            None => None,
-        };
         // SAFETY: `place` gave this install exclusive writable ranges in the text writer
         // window and the Access::Write data window, disjoint from `module` and each other.
         let mut fixup_result = Ok(());
         host::write(&mut || unsafe {
-            if sealed.is_none() {
-                // Copy each batch while the pages populated through the writer are still hot.
-                let mut dst = writer_text;
-                for batch in src_text.chunks(2 << 20) {
-                    host::populate_writer(dst as usize, batch.len());
-                    std::ptr::copy_nonoverlapping(batch.as_ptr(), dst, batch.len());
-                    dst = dst.add(batch.len());
-                }
-                if owned > logical {
-                    std::ptr::write_bytes(writer_text.add(logical), 0, owned - logical);
-                }
+            // Copy each batch while the pages populated through the writer are still hot.
+            let mut dst = writer_text;
+            for batch in src_text.chunks(2 << 20) {
+                host::populate_writer(dst as usize, batch.len());
+                std::ptr::copy_nonoverlapping(batch.as_ptr(), dst, batch.len());
+                dst = dst.add(batch.len());
+            }
+            if owned > logical {
+                std::ptr::write_bytes(writer_text.add(logical), 0, owned - logical);
             }
             if data_len > 0 {
                 std::ptr::copy_nonoverlapping(src_data.as_ptr(), data_ptr, data_len);
             }
+            let text_dst = std::slice::from_raw_parts_mut(writer_text, logical);
             let data_dst = std::slice::from_raw_parts_mut(data_ptr, data_len);
             for &(row, address) in &slots {
                 let slot_off = 8 * row as usize;
                 data_dst[slot_off..slot_off + 8].copy_from_slice(&(address as u64).to_le_bytes());
             }
-            fixup_result = match sealed {
-                // The sealed runs hold the text, its fixups checked and applied.
-                Some(_) => fixup::apply_data(
-                    (data_dst, d as u64),
-                    (t as u64, logical),
-                    module.data_fixups(),
-                    module.text_fixups().len() as u32,
-                ),
-                None => fixup::apply(
-                    TARGET.arch(),
-                    (
-                        std::slice::from_raw_parts_mut(writer_text, logical),
-                        t as u64,
-                    ),
-                    (data_dst, d as u64),
-                    module.text_fixups(),
-                    module.data_fixups(),
-                ),
-            };
+            fixup_result = fixup::apply(
+                TARGET.arch(),
+                (text_dst, t as u64),
+                (data_dst, d as u64),
+                module.text_fixups(),
+                module.data_fixups(),
+            );
         });
         fixup_result.map_err(Refusal::Fixup)?;
         // The data owner exists before any entry is published (PACK-9.7): an image
@@ -369,7 +285,6 @@ impl Loader {
                 bytes,
                 retired: false,
                 cause_data,
-                sealed,
             })),
         });
         let record = room

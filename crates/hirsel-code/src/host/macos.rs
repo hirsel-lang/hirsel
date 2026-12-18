@@ -113,12 +113,7 @@ pub(crate) fn discard(at: usize, bytes: usize) {
     unsafe { libc::madvise(at as *mut libc::c_void, bytes, libc::MADV_FREE) };
 }
 
-pub(crate) fn mappings(
-    _rx: usize,
-    _rw: usize,
-    _bytes: usize,
-    _overlays: &super::Overlays,
-) -> Option<(usize, usize)> {
+pub(crate) fn mappings(_rx: usize, _rw: usize, _bytes: usize) -> Option<(usize, usize)> {
     None
 }
 

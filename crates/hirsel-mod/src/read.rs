@@ -669,50 +669,6 @@ impl<'a> Module<'a> {
     pub fn text_fixups(&self) -> impl ExactSizeIterator<Item = Fixup> + 'a {
         self.parted(SectionId::TextFixups).map(fixup)
     }
-    /// The text fixups grouped by the 64 KiB text interval their sites lie in.
-    pub fn text_intervals(&self) -> TextIntervals<'a> {
-        let geometry = self.geometry();
-        let layout = geometry.part_layout(SectionId::TextFixups);
-        let mut first = 0u32;
-        let parts = layout
-            .parts
-            .into_iter()
-            .zip(geometry.parts(SectionId::TextFixups))
-            .map(|((off, _), part)| {
-                let at = (off, first, part.count);
-                first += part.count;
-                at
-            })
-            .collect();
-        TextIntervals {
-            bytes: self.sections[SectionId::TextFixups as usize],
-            parts,
-        }
-    }
-
-    /// The 64 KiB text intervals whose raw bytes or text fixup records `delta` may
-    /// have changed, ascending. Every other interval is byte-identical, with
-    /// identical fixups, to the validated module `delta` was assembled from.
-    pub fn changed_text_intervals(&self, delta: &crate::assemble::VerifiedDelta) -> Vec<usize> {
-        let layout = self.geometry().part_layout(SectionId::TextFixups);
-        let mut out = Vec::new();
-        for &(id, block) in &delta.changed_blocks {
-            match id {
-                SectionId::Text => out.push(block as usize),
-                SectionId::TextFixups => {
-                    let (low, high) = (block as usize * BLOCK, (block as usize + 1) * BLOCK);
-                    let touched = layout.parts.iter().enumerate();
-                    let touched =
-                        touched.filter(|&(_, &(off, slot))| off < high && low < off + slot);
-                    out.extend(touched.map(|(part, _)| part));
-                }
-                _ => {}
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        out
-    }
     pub fn data_fixups(&self) -> impl ExactSizeIterator<Item = Fixup> + 'a {
         self.parted(SectionId::DataFixups).map(fixup)
     }
@@ -873,54 +829,6 @@ impl<'a> Iterator for Parted<'a> {
 }
 
 impl ExactSizeIterator for Parted<'_> {}
-
-/// A module's text fixups by text interval: interval `k` holds the sites in
-/// `[k * BLOCK, (k + 1) * BLOCK)`, in table order.
-pub struct TextIntervals<'a> {
-    bytes: &'a [u8],
-    /// Each interval's record offset, first table index and count.
-    parts: Vec<(usize, u32, u32)>,
-}
-
-impl<'a> TextIntervals<'a> {
-    /// How many intervals have a partition. Later intervals have no fixups.
-    pub fn len(&self) -> usize {
-        self.parts.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.parts.is_empty()
-    }
-
-    fn records(&self, interval: usize) -> &'a [u8] {
-        let Some(&(off, _, count)) = self.parts.get(interval) else {
-            return &[];
-        };
-        &self.bytes[off..off + count as usize * FIXUP]
-    }
-
-    pub fn first(&self, interval: usize) -> Option<Fixup> {
-        self.records(interval).chunks_exact(FIXUP).next().map(fixup)
-    }
-
-    pub fn last(&self, interval: usize) -> Option<Fixup> {
-        self.records(interval).chunks_exact(FIXUP).last().map(fixup)
-    }
-
-    /// The fixups of `intervals` with their text table indices, in table order.
-    pub fn fixups(
-        &self,
-        intervals: std::ops::Range<usize>,
-    ) -> impl Iterator<Item = (u32, Fixup)> + '_ {
-        let intervals = intervals.start.min(self.len())..intervals.end.min(self.len());
-        self.parts[intervals]
-            .iter()
-            .flat_map(|&(off, first, count)| {
-                let records = &self.bytes[off..off + count as usize * FIXUP];
-                (first..).zip(records.chunks_exact(FIXUP).map(fixup))
-            })
-    }
-}
 
 #[inline]
 fn fixup(record: &[u8]) -> Fixup {

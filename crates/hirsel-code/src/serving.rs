@@ -126,7 +126,7 @@ impl ServingInstaller {
     ) -> Result<Installed, Refusal> {
         Self::check_digest(bytes, assembly_digest)?;
         let module = Module::parse(bytes).map_err(Refusal::Malformed)?;
-        self.install_module(&module, assembly_digest, None)
+        self.install_module(&module, assembly_digest)
     }
 
     fn check_digest(bytes: &[u8], assembly_digest: ContentHash) -> Result<(), Refusal> {
@@ -140,10 +140,9 @@ impl ServingInstaller {
         &self,
         module: &Module<'_>,
         assembly_digest: ContentHash,
-        sealed: Option<super::host::Request>,
     ) -> Result<Installed, Refusal> {
         self.loader
-            .load_module(module, assembly_digest, None, true, Some(self), sealed)
+            .load_module(module, assembly_digest, None, true, Some(self))
             .map(Installed)
     }
 
@@ -176,7 +175,7 @@ impl ServingInstaller {
             return Err(Refusal::Mismatch("Prepare descriptor"));
         }
         Self::check_digest(bytes, assembly_digest)?;
-        let installed = self.install_module(&module, assembly_digest, None)?;
+        let installed = self.install_module(&module, assembly_digest)?;
         let bindings = installed.directory(&module)?.ok_or(Refusal::NoEntry)?;
         Ok(PrepareInstallation {
             prepare: installed.0.text + entry.text as usize,
@@ -233,8 +232,6 @@ impl ServingInstaller {
     /// head and table must compose to that digest. Only matching blocks of a live,
     /// unquarantined image can be reused. If a replacement retires first, the
     /// predecessor still owns their shared blocks in the pool's one backing file.
-    /// On Linux the text is sealed runs: an edit maps its live predecessor's runs
-    /// for every unchanged interval and relocates only the changed ones.
     pub fn install_place(
         &self,
         recipe: &ServingRecipe,
@@ -263,29 +260,22 @@ impl ServingInstaller {
                 let assembly =
                     hirsel_mod::assemble(source, assembly_digest, None).map_err(map_refused)?;
                 drop(pin);
-                let bytes = assembly.module.bytes();
-                let mut parsed_ok = false;
-                return self.place_checked(recipe, bytes, assembly_digest, None, &mut parsed_ok);
+                return self.place(recipe, assembly.module.bytes(), assembly_digest, None);
             }
             Err(refused) => return Err(map_refused(refused)),
         };
         let previous = pin.as_ref().map(|image| image.digest);
-        // The runs stay mapped and their objects open while this holds them.
-        let predecessor = pin
-            .as_ref()
-            .and_then(|image| Some((image.digest, image.sealed_text()?)));
         drop(pin);
         let mapped = backing::MappedFile::map(assembly.module.file(), assembly.module.len())
             .map_err(|err| Refusal::Read(err.kind()))?;
         let edit = hirsel_mod::Header::read(mapped.as_bytes())
             .is_ok_and(|header| header.density == hirsel_mod::Density::Edit);
         let mut parsed_ok = false;
-        let delta = assembly.delta.as_ref();
         let installation = self.place_checked(
             recipe,
             mapped.as_bytes(),
             assembly_digest,
-            delta.map(|delta| (delta, predecessor)),
+            assembly.delta.as_ref(),
             &mut parsed_ok,
         );
         drop(mapped);
@@ -334,18 +324,27 @@ impl ServingInstaller {
             })
     }
 
-    /// Check and install a Place. `delta` names the blocks that changed since the
-    /// validated base, and the text of the live image that base was installed as.
+    fn place(
+        &self,
+        recipe: &ServingRecipe,
+        bytes: &[u8],
+        assembly_digest: ContentHash,
+        delta: Option<&hirsel_mod::VerifiedDelta>,
+    ) -> Result<ServingInstallation, Refusal> {
+        let mut parsed_ok = false;
+        self.place_checked(recipe, bytes, assembly_digest, delta, &mut parsed_ok)
+    }
+
     fn place_checked(
         &self,
         recipe: &ServingRecipe,
         bytes: &[u8],
         assembly_digest: ContentHash,
-        delta: Option<super::host::Edit<'_>>,
+        delta: Option<&hirsel_mod::VerifiedDelta>,
         parsed_ok: &mut bool,
     ) -> Result<ServingInstallation, Refusal> {
         let module = match delta {
-            Some((delta, _)) => Module::parse_incremental(bytes, delta),
+            Some(delta) => Module::parse_incremental(bytes, delta),
             None => Module::parse(bytes),
         }
         .map_err(Refusal::Malformed)?;
@@ -384,11 +383,7 @@ impl ServingInstaller {
         {
             return Err(Refusal::Mismatch("class Install descriptor"));
         }
-        let installed = self.install_module(
-            &module,
-            assembly_digest,
-            super::host::sealed_request(&module, delta),
-        )?;
+        let installed = self.install_module(&module, assembly_digest)?;
         let mut slab = self.loader.0.slab.lock().unwrap();
         if slab.quarantined.contains(&assembly_digest) {
             return Err(Refusal::Quarantined);
