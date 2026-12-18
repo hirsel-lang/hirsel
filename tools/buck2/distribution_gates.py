@@ -319,7 +319,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                      '"core/std/data.hirsel", "core/std/net.hirsel", "core/std/int.hirsel", "core/std/lock-schema.hirsel", '
                                      '"core/std/path_pattern.hirsel", "core/std/path.hirsel", "core/std/file.hirsel", '
                                      '"core/std/dir.hirsel", "core/std/tests/dir.hirsel", '
-                                     '"core/core/sha3.hirsel", "compiler/hirsel-pin-source/hirsel.lock", '
+                                     '"core/core/sha3.hirsel", '
                                      '"tools/self-hosting/worker-shell/package.hcfg", "tools/self-hosting/worker-shell/main.hirsel", '
                                      '"tools/self-hosting/bootstrap.py", "tools/self-hosting/registered_shell.py", "//tools/target-shell:child.hirsel", '
                                      '"//tools/target-shell:process.hirsel", "//tools/target-shell:capabilities.hirsel"]')))

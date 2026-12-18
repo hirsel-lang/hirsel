@@ -977,13 +977,6 @@ def run():
         reference = work / "reference-reader"
         subprocess.run([driver, "build", "compiler/hirsel-read-source", "-o", reference],
                        env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
-        # The pin tool is a standalone package outside the compiler workspace membership.
-        pin = work / "hirsel-pin-source"
-        pin.mkdir()
-        for name in ("hirsel.hcfg", "hirsel.lock", "main.hirsel"):
-            shutil.copyfile(Path("compiler/hirsel-pin-source") / name, pin / name)
-        subprocess.run([driver, "build", pin, "-o", work / "reference-pin"],
-                       env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
         worker_reference(driver, work)
         workers = worker_units(work)
         kit = registered_shell(work)

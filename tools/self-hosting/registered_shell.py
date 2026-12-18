@@ -953,7 +953,6 @@ def check_source_reader(compiler, kit, work):
 
 
 def check_source_pin(compiler, kit, work, reader):
-    reference = work / "reference-pin"
     pin = standalone(compiler, kit, [("std.sha256", Path("core/std/sha256.hirsel").read_bytes()),
                                      ("main", Path("compiler/hirsel-pin-source/main.hirsel").read_bytes())],
                      [], work / "source-pin")
@@ -961,26 +960,32 @@ def check_source_pin(compiler, kit, work, reader):
     empty = marker + bytes(32)
 
     def observe(worker, binary, size, code, stdout, stderr):
-        for program in (reference, pin):
-            result = subprocess.run([program, str(len(worker)), str(size)], input=worker + binary,
-                                    capture_output=True)
-            expect(result, code, stdout, stderr)
+        result = subprocess.run([pin, str(len(worker)), str(size)], input=worker + binary,
+                                capture_output=True)
+        expect(result, code, stdout, stderr)
 
-    # Frame length is 32 bytes. Cross both padding and block boundaries,
-    # then bind the actual registered source reader, spanning stdin reads.
+    def worker_digest(worker):
+        return hashlib.sha256(words(16) + b"hirsel.worker.v1" + words(len(worker)) + worker).digest()
+
+    def image(slot):
+        return b"\x7fELFH" + marker + slot + b"\xff" + marker + slot
+
+    # Cross the SHA-256 padding and block boundaries, then bind the real
+    # source reader and a same-length copy with one bit changed.
     actual = reader.read_bytes()
-    for worker in (actual[:23], actual[:24], actual[:32], empty, actual):
-        digest = hashlib.sha256(words(16) + b"hirsel.worker.v1" + words(len(worker)) + worker).digest()
-
-        def image(slot):
-            return b"\x7fELFH" + marker + slot + b"\xff" + marker + slot
-
-        binary = image(bytes(32))
+    changed = actual[:-1] + bytes([actual[-1] ^ 1])
+    binary = image(bytes(32))
+    for worker in (actual[:23], actual[:24], actual[:32], empty, actual, changed):
+        digest = worker_digest(worker)
+        expect(subprocess.run([pin, str(len(worker))], input=worker, capture_output=True), 0, digest)
         observe(worker, binary, len(binary), 0, image(digest), b"")
+
     diagnostic = b"expected source worker pins, all empty\n"
     dirty = empty[:-1] + b"\x01"
     for bad in (b"none", empty[:-1], empty + dirty):
         observe(b"x", bad, len(bad), 65, b"", diagnostic)
+    stale = image(worker_digest(actual))
+    observe(changed, stale, len(stale), 65, b"", diagnostic)
     for size in (len(empty) - 1, len(empty) + 1):
         observe(b"x", empty, size, 65, b"", b"")
     observe(b"", b"", 1, 64, b"", b"")
