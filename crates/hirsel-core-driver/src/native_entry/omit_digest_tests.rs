@@ -453,3 +453,73 @@ fn only_live_loader_grants_reference_the_pool_opener() {
         );
     }
 }
+
+/// The Place launch word is 1 with no linked allowance and allowance + 1 with one
+/// (launch.md, a standalone image uses its linked allowance if present), so an
+/// omitted `place.n_place` must not link the default as if it were supplied.
+#[test]
+fn place_launch_word_links_only_a_supplied_allowance() {
+    use hirsel_config_schema::launch::PLACE_DEFAULT_BYTES;
+    let dir = tempfile::tempdir().unwrap();
+    let target = crate::host::HOST_TARGET.triple();
+    let binding = empty_binding();
+    let sources = SourceMap::default();
+    let linked = |allowance: Option<u64>, place_root: Option<u64>| {
+        let mut options = NativeOptions::development(
+            CompilerIdentity::new(ContentHash([0; 32])),
+            target.to_owned(),
+            std::path::PathBuf::new(),
+            crate::native::Link::Driver(std::path::PathBuf::new()),
+            dir.path().join("entry.o"),
+            dir.path().join("cas"),
+        );
+        options.place_allowance = allowance;
+        options.default_place_root = place_root;
+        let launch = launch_plan("main", &[], &options).unwrap();
+        let plan = Plan::new(
+            "h_entry".into(),
+            "app@1/main/main".into(),
+            &binding,
+            None,
+            true,
+            &launch,
+            &options,
+        )
+        .unwrap()
+        .with_place((true, None), &options)?;
+        let bytes = plan
+            .emit(
+                target,
+                &sources,
+                ContentHash([0; 32]),
+                &[0; 32],
+                &[0; 32],
+                &[],
+                (false, RuntimeUses::default(), (&[], &[])),
+            )
+            .unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let section = file
+            .sections()
+            .find(|s| s.name().is_ok_and(|n| n.ends_with("hirsel_launch")))
+            .unwrap();
+        let word = section.data().unwrap()[..8].try_into().unwrap();
+        Ok::<u64, NativeStop>(u64::from_le_bytes(word))
+    };
+    assert_eq!(linked(None, None).unwrap(), 1);
+    assert_eq!(
+        linked(Some(PLACE_DEFAULT_BYTES), None).unwrap(),
+        16 * 1024 * 1024 + 1
+    );
+    assert_eq!(linked(Some(4096), None).unwrap(), 4097);
+    for (allowance, root) in [
+        (None, Some(16 * 1024 * 1024 - 1)),
+        (Some(4097), Some(4096)),
+        (Some(0), None),
+    ] {
+        assert!(
+            matches!(linked(allowance, root), Err(NativeStop::Entry(m)) if m.contains("place.n_place")),
+            "{allowance:?} within {root:?} was linked"
+        );
+    }
+}

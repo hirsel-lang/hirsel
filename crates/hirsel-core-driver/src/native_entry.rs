@@ -526,17 +526,15 @@ impl<'a> Plan<'a> {
                 "build.workers is unavailable for Places".into(),
             ));
         }
+        use hirsel_config_schema::launch::{
+            BUILD_ROOT, PLACE_BYTES, PLACE_DEFAULT_BYTES, check_bounds,
+        };
         if is_place {
-            use hirsel_config_schema::launch::{
-                BUILD_ROOT, PLACE_BYTES, PLACE_DEFAULT_BYTES, check_bounds,
-            };
             let bytes = options.place_allowance.unwrap_or(PLACE_DEFAULT_BYTES);
             PLACE_BYTES.check(bytes).map_err(NativeStop::Entry)?;
             check_bounds(&[(PLACE_BYTES, bytes), (BUILD_ROOT, self.root_limit)])
                 .map_err(NativeStop::Entry)?;
-            self.place_allowance = Some(bytes);
         } else if let Some(bytes) = options.place_allowance {
-            use hirsel_config_schema::launch::{BUILD_ROOT, PLACE_BYTES, check_bounds};
             check_bounds(&[(PLACE_BYTES, bytes), (BUILD_ROOT, self.root_limit)])
                 .map_err(NativeStop::Entry)?;
         }
