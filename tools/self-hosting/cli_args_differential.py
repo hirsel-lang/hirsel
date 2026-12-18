@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tempfile
+import threading
 
 from bootstrap import BWRAP, package_units
 from diag_catalogue import build_generator, diag_units, run_generator
@@ -19,6 +20,10 @@ BARE = ("one", "one_or_pair", "many", "guest_tail")
 SERVED = ("help", "toolchain", "lock inspect", "explain")
 SUPPLIED = "--stdin"
 CONFIG_BYTES = 1 << 20
+# A run on a CONFIG_BYTES-sized input peaks near 1 GiB RSS (measured 1,057,692 KiB Direct, 991,320 KiB hirsel);
+# every other run stays under 36 MiB. At most HEAVY_WORKERS such runs overlap, so the gate fits a 4 GiB unit.
+HEAVY_INPUT = 1 << 16
+HEAVY_WORKERS = 2
 MODES = {"source": (), "signatures": ("--signatures",), "data": ("--data",)}
 CORPUS = (("source", "compiler/hirsel-cli-args/render.hirsel"), ("source", "compiler/hirsel-format/program.hirsel"),
           ("source", "compiler/hirsel-source/syntax.hirsel"), ("source", "core/std/lock-schema.hirsel"),
@@ -382,13 +387,20 @@ def snapshot_of(tree):
     return tuple(sorted(tree.items()))
 
 
-def compare(candidate, oracle, workers=8):
+def compare(candidate, oracle, workers=8, heavy_workers=HEAVY_WORKERS):
     planned, refusals = plan(declarations(oracle))
+    heavy = threading.BoundedSemaphore(heavy_workers)
+
+    def bounded(program, key):
+        if len(key[1]) < HEAVY_INPUT:
+            return run(program, *key)
+        with heavy:
+            return run(program, *key)
     with ThreadPoolExecutor(workers) as pool:
-        ours = dict(zip(planned, pool.map(lambda key: run(candidate, *key), planned)))
+        ours = dict(zip(planned, pool.map(lambda key: bounded(candidate, key), planned)))
         asked = [key for key, name in planned.items()
                  if key in refusals or name is None and ours[key][0] != UNSERVED]
-        theirs = dict(zip(asked, pool.map(lambda key: run(oracle, *key), asked)))
+        theirs = dict(zip(asked, pool.map(lambda key: bounded(oracle, key), asked)))
     untouched = snapshot_of(fixture())
     accepted = [key for key in refusals if theirs[key][0] not in (1, 2) or not theirs[key][2]
                 or (theirs[key][1] if not key[2] else theirs[key][3] != untouched)]
