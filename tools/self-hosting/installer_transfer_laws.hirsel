@@ -1,4 +1,10 @@
-type TransferCase: key + send = ChangedAddress | DirectResume | RefuseTunnel | TunnelResume
+type TransferCase: key + send =
+    ChangedAddress
+    | DirectResume
+    | WrongProxyIp
+    | RefuseTunnel
+    | WrongAssetIp
+    | TunnelResume
 
 fn check_wire(call: Call[NetOp], name: String, first: bool, tunnel: bool) -> u64 {
     let path = if tunnel {
@@ -54,7 +60,7 @@ fn check_wire(call: Call[NetOp], name: String, first: bool, tunnel: bool) -> u64
 }
 
 fn via_proxy(mode: TransferCase) -> bool {
-    mode == RefuseTunnel || mode == TunnelResume
+    mode != ChangedAddress && mode != DirectResume
 }
 
 fn serve_transfer(take job: (Served[NetOp], TransferCase)) waits {
@@ -89,10 +95,14 @@ fn serve_transfer(take job: (Served[NetOp], TransferCase)) waits {
                 }
                 assert(raw == string.as_bytes(peer_name) && lookups / 2 == received && lookups < 4)
                 lookups += 1
-                // The old address is permitted by the parent but outside the second hop.
-                let last: u8 = if proxied {
+                // Cross the two approved address sets at the first lookup of
+                // the affected hop. Neither peer may use the other's port.
+                let last: u8 = if mode == WrongProxyIp {
+                    2
+                } else if proxied || mode == WrongAssetIp {
                     3
                 } else if first || (changed && lookups == 4) {
+                    // This address is permitted by the direct parent but outside hop two.
                     1
                 } else {
                     2
@@ -102,7 +112,7 @@ fn serve_transfer(take job: (Served[NetOp], TransferCase)) waits {
                 Count(1)
             },
             Connect(addr, ..) => {
-                assert(first || !changed)
+                assert(mode != WrongProxyIp && (first || (!changed && mode != WrongAssetIp)))
                 assert(lookups == 2 * (sockets + 1) && sockets == received)
                 let expected: u8 = if proxied {
                     3
@@ -122,7 +132,7 @@ fn serve_transfer(take job: (Served[NetOp], TransferCase)) waits {
             },
             Handshake(socket, system: true, ..) => {
                 provide.payload(call, 1, mut raw)
-                assert(!proxied || (tunneled && mode == TunnelResume))
+                assert(!proxied || (tunneled && mode != RefuseTunnel))
                 assert(socket == sockets && secured + 1 == sockets && raw == string.as_bytes(name))
                 assert(provide.tls_profile(call) == Some(PublicWeb1))
                 let receipt = b"\x00\x01\x04\x03\x1d\x00\x02\x13\x01\x00"
@@ -171,10 +181,18 @@ fn serve_transfer(take job: (Served[NetOp], TransferCase)) waits {
         }
         result.unwrap(provide.reply(mut peer, take call, provide.net_reply(answer)))
     }
+    if mode == WrongProxyIp {
+        assert(lookups == 1 && sockets == 0 && !connecting && !tunneled && closed == 0)
+        return
+    }
     assert(!connecting && tunneled == via_proxy(mode))
     if mode == RefuseTunnel {
         assert(lookups == 2 && sockets == 1 && secured == 0 && sent == 0 && received == 0)
         assert(closed == 2)
+        return
+    }
+    if mode == WrongAssetIp {
+        assert(lookups == 3 && sockets == 1 && received == 1 && closed == 2)
         return
     }
     let expected: u64 = if changed {
@@ -211,8 +229,8 @@ pub fn main(
         }
         let mut file = result.unwrap(host.open(dir, path, ReadWrite))
         assert(result.unwrap(host.try_lock(mut file)))
-        let cases: Inline[TransferCase, 2] = if proxied {
-            [RefuseTunnel, TunnelResume]
+        let cases: List[TransferCase] = if proxied {
+            [WrongProxyIp, RefuseTunnel, WrongAssetIp, TunnelResume]
         } else {
             [ChangedAddress, DirectResume]
         }
@@ -229,16 +247,14 @@ pub fn main(
         for mode in cases {
             let (ceiling, take port) = provide.net(bytes 65536)
             let server = task.spawn(tasks, bytes 1048576, (take port, mode), serve_transfer)
-            let allowed: List[Ip] = [V4(192, 0, 2, 1), V4(192, 0, 2, 2)]
-            // The proxy cases exercise the downloader against the served Net.
-            // Direct cases also check the standalone installer issuer.
-            let parent = if proxied {
-                ceiling
-            } else {
-                option
-                    .unwrap(result
-                    .unwrap(installer_parent(OnlineInstaller(ceiling, Tagged, take allowed))))
+            let asset = V4(192, 0, 2, 2)
+            let entry = match policy {
+                NoProxy => OnlineInstaller(ceiling, Tagged, [V4(192, 0, 2, 1), asset]),
+                Route(
+                    proxy,
+                ) => ProxiedInstaller(ceiling, Tagged, [asset], clone(proxy), [V4(192, 0, 2, 3)]),
             }
+            let parent = option.unwrap(result.unwrap(installer_parent(entry)))
             let scope = client.client_scope.Scope(
                 network: parent,
                 clock,
@@ -247,7 +263,24 @@ pub fn main(
                 budget: 16777216,
                 deadline: host.mono_ns(clock) + 60000000000,
             )
-            let source = result.unwrap(installer.published(scope, selected, Tagged))
+            let Online(
+                take issued,
+            ) = result.unwrap(installer.published(scope, selected, Tagged)) else {
+                fail("expected online source")
+            }
+            let mut network = take issued
+            network
+                .authority
+                .proxy = result
+                .unwrap(client.client.resolve_proxy(clone(policy), network.authority.target))
+            let first = if proxied {
+                "proxy.test"
+            } else {
+                "github.com"
+            }
+            let query = result.unwrap(installer_query(network, policy, None, first, 64))
+            assert(query.name == first)
+            let source: client.release_download.Source = Online(take network)
             let mut interrupted = false
             let answer = if proxied {
                 installer.download_with_proxy(
@@ -270,7 +303,7 @@ pub fn main(
                     fail("proxy refusal ignored")
                 }
                 assert(reason == "release proxy or authentication failed" && stored == b"a")
-            } else if mode == ChangedAddress {
+            } else if mode == ChangedAddress || mode == WrongProxyIp || mode == WrongAssetIp {
                 let Error(Unavailable(reason)) = answer else {
                     fail("changed address accepted")
                 }
