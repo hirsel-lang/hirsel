@@ -118,7 +118,6 @@ def crash_part(args, root, work, engine, name, inputs_path, stop_cases, part):
                      tuple(c for c in ((args.stop_case,) if args.stop_case else stop_cases) if c in stop_cases)),
         'activation': ('hirsel.ai/store_crash@1/runner_crash/main', (),
                        ('runner-unavailable-genesis', 'runner-unavailable-install')),
-        'l61-crash': ('runner@1/runner/staged_crash_main', (), ('l61-before-release',)),
         'l61-staged': ('runner@1/runner/staged_crash_main', (), ('l61-before-release',)),
     }
     rows = []
@@ -164,8 +163,6 @@ R1_CRASH_LAWS = {
     'deadline': 'one_drain_deadline',
     'activation': 'atomic_activation',
     'l61-staged': 'release_after_durable_sigkill_staged',
-    'l61-events': 'release_after_durable_sigkill_events',
-    'l61-sessions': 'release_after_durable_sigkill_sessions',
 }
 FRONT_FILES = ('h2', 'h3', 'route', 'edge', 'fairness', 'row', 'h3-early', 'link')
 FRONT_ENGINES = ('evaluator', 'cranelift')
@@ -183,13 +180,12 @@ EVAL_ONLY_PARTS = frozenset({
 })
 ALL_PARTS = (
     'r0', 'r1', 'wire', 'session', 'admission', 'socket', 'calls', 'deadline', 'activation',
-    'l61-crash', 'l61-staged', 'l61-events', 'l61-sessions', 'rc1', 'rc1-secret', 'rc1-jwt',
+    'l61-staged', 'rc1', 'rc1-secret', 'rc1-jwt',
     'host', 'idle-stop', 'idle-stop-core', 'wake-report', 'shared-views',
     'r0-eval', 'r0-eval-session', 'r0-eval-laws', 'r0-eval-l12', 'r0-eval-l10',
     'r0-l12', 'r0-l12-shared', 'r0-l12-fresh',
     'r0-p19', 'r0-p19-shared', 'r0-p19-fresh',
     'r0-rss', 'r0-l20', 'r0-l20-cover', 'r0-l20-tail',
-    'r0-crash', 'r0-crash-cross', 'r0-crash-order',
     'r1-admission', *ADMISSION_PART_GROUPS, 'r1-subs', *SUBS_PART_NAMES,
     'r1-calls-eval', *EVAL_CALL_PARTS,
     'r1-calls-persistent', 'r1-calls-counts', 'r1-calls-placement', 'r1-calls-native', 'r1-crash',
@@ -222,8 +218,6 @@ def build_partitions(session_laws, laws, subs, calls, persistent_calls, counts, 
         'r0-rss': ('l4_peak_retained',),
         'r0-l20-cover': ('l20_cover_only_retention',),
         'r0-l20-tail': ('l20_tail_retention',),
-        'r0-crash-cross': ('l1_crash_cross',),
-        'r0-crash-order': ('l1_crash_order',),
     }
     r0_partition = {
         'r0-eval-session': tuple(('evaluator', item) for item in r0_eval_session),

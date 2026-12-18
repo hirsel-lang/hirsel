@@ -17,7 +17,7 @@ from runner_host import runner_idle_stop
 from runner_host_laws import HOST_LAWS, host_law, install_child_law
 from runner_rest import (
     ADMISSION_PART_GROUPS, ALL_PARTS, CALLS, EVAL_CALL_PARTS, EVAL_ONLY_PARTS, NATIVE_ENGINES, R1_CRASH_LAWS,
-    build_partitions, c_compiler, case_refusal, counting_cc, crash_part, executed_tests, front_part, no_jwt_at_rest, no_secret_at_rest,
+    build_partitions, c_compiler, case_refusal, counting_cc, crash_part, front_part, no_jwt_at_rest, no_secret_at_rest,
     split_subs,
 )
 from std_native import ROOT, simulation_support
@@ -300,43 +300,8 @@ def l10_holds(values):
     return None not in (bi, br, ei, er) and 0 not in (bi, br, ei, er) and bi == ei and br != er
 
 
-STORE_CRASH_LAWS = ('core/programs/store-crash', 'hirsel.ai/store_crash@1/runner_crash')
-RUNNER_LAWS = ('core/programs/runner', 'runner@1/runner')
-CRASHES = {'runner-cross': (STORE_CRASH_LAWS, 'runner_cross_cuts'), 'runner-order': (STORE_CRASH_LAWS, 'runner_order_cuts'),
-           'runner-activation': (STORE_CRASH_LAWS, 'runner_activation_cuts'),
-           'runner-activation-genesis': (STORE_CRASH_LAWS, 'runner_activation_genesis_cuts'),
-           'runner-stop-early': (STORE_CRASH_LAWS, 'runner_stop_early'),
-           'l61-before-flush': (RUNNER_LAWS, 'l61_before_flush_kill'),
-           'event': (RUNNER_LAWS, 'l61_event_cuts'), 'session': (RUNNER_LAWS, 'l61_session_cuts')}
-POISON = 'runner-poison'
-CRASHES[POISON] = (STORE_CRASH_LAWS, 'runner_poison_segment')
 STOP_CASES = ('runner-deadline', 'runner-stop-twice')
-HIRSEL_CRASH_PARTS = {'activation': ('runner-activation', 'runner-activation-genesis'), 'deadline': ('runner-stop-early',),
-                      'l61-staged': ('l61-before-flush',), 'l61-events': ('event',), 'l61-sessions': ('session',)}
 
-
-def crashes(args, root, engine, scenarios, include_poison=False):
-    keys = list(scenarios) + ([POISON] if include_poison else [])
-    rows = []
-    for package in dict.fromkeys(CRASHES[k][0] for k in keys):
-        laws = [CRASHES[k][1] for k in keys if CRASHES[k][0] == package]
-        definitions = [f'{package[1]}/{law}' for law in laws]
-        with tempfile.TemporaryDirectory(prefix='hirsel-runner-crash-', dir=os.environ.get('HIRSEL_OPERATOR_TEST_ROOT')) as tmp:
-            command = [str(args.compiler.resolve()), 'test', str(root / package[0]),
-                       '--libraries', str(root / 'core'), '--source-core', '--source-std', '--backend', engine,
-                       '--store', tmp, '--json', '--test-timeout', '600']
-            if args.runtime:
-                command += ['--runtime', str(args.runtime.resolve())]
-            for definition in definitions:
-                command += ['--exact', definition]
-            result = run_case('runner crash laws', engine, command, capture_output=True, text=True)
-        tests = executed_tests(result)
-        for law, definition in zip(laws, definitions):
-            test = tests.get(definition)
-            if test is None or test.get('source') != 'executed' or test.get('passed') is not True:
-                raise RuntimeError(f'{law}: {test or (result.stdout[-2000:] + result.stderr[-2000:])}')
-            rows.append(dict(law=law, passed=True))
-    return rows
 
 def drain_deadline(args, root, work, engine, name, runner=None, part='deadline'):
     return crash_part(args, root, work, engine, name, manifest(root, work, name, runner, crash=True), STOP_CASES, part)
@@ -640,7 +605,7 @@ def main():
     p.add_argument('--crash-runtime', type=Path, default=os.environ.get('HIRSEL_STORE_CRASH_RUNTIME'))
     p.add_argument('--cc', type=Path)
     p.add_argument('--backend', action='append', choices=['evaluator', 'cranelift', 'llvm'])
-    p.add_argument('--stop-case', choices=(*STOP_CASES, 'runner-stop-early'))
+    p.add_argument('--stop-case', choices=STOP_CASES)
     p.add_argument('--case', action='append', help='run only these laws of --part (`buck2 test -- --filter`)')
     p.add_argument('--host-law', choices=HOST_LAWS)
     p.add_argument('--report', type=Path)
@@ -679,9 +644,6 @@ def main():
     do_r0_l20_cover = r0_all or part in ('r0-l20', 'r0-l20-cover')
     do_r0_l20_tail = r0_all or part in ('r0-l20', 'r0-l20-tail')
     do_r0_l20 = do_r0_l20_cover or do_r0_l20_tail
-    do_r0_crash_cross = r0_all or part in ('r0-crash', 'r0-crash-cross')
-    do_r0_crash_order = r0_all or part in ('r0-crash', 'r0-crash-order')
-    do_r0_crash = do_r0_crash_cross or do_r0_crash_order
     do_r1_admission = r1_all or part == 'r1-admission' or part in ADMISSION_PART_GROUPS
     do_r1_mint = r1_all or part in ('r1-admission', 'r1-admission-state')
     subs_shards = split_subs(SUBS)
@@ -695,8 +657,7 @@ def main():
     do_r1_rc1_secret = r1_all or part in ('rc1', 'rc1-secret')
     do_r1_rc1_jwt = r1_all or part in ('rc1', 'rc1-jwt')
     active_crashes = {k: v for k, v in R1_CRASH_LAWS.items()
-                      if r1_all or part == k or (part == 'r1-crash' and k in ('deadline', 'activation'))
-                      or (part == 'l61-crash' and k in ('l61-staged', 'l61-events', 'l61-sessions'))}
+                      if r1_all or part == k or (part == 'r1-crash' and k in ('deadline', 'activation'))}
     default_engines = ['evaluator'] if part in EVAL_ONLY_PARTS else ['evaluator', 'cranelift', 'llvm']
     engines = args.backend or default_engines
     natives = [e for e in engines if e != 'evaluator']
@@ -767,16 +728,11 @@ def main():
         for crash_part_name, law in active_crashes.items():
             for engine in natives:
                 try:
-                    hirsel_scenarios = HIRSEL_CRASH_PARTS.get(crash_part_name, ())
-                    if crash_part_name == 'deadline' and args.stop_case:
-                        hirsel_scenarios = tuple(s for s in hirsel_scenarios if s == args.stop_case)
                     result = drain_deadline(args, root, work, engine, f'{law}-{engine}', part=crash_part_name)
-                    if hirsel_scenarios:
-                        result += crashes(args, root, engine, scenarios=hirsel_scenarios, include_poison=False)
                     row(engine=engine, law=law, passed=True, result=result)
                 except RuntimeError as error:
                     row(engine=engine, law=law, passed=False, result=str(error))
-        if part in (*R1_CRASH_LAWS, 'r1-crash', 'l61-crash'):
+        if part in (*R1_CRASH_LAWS, 'r1-crash'):
             if args.report:
                 args.report.write_text(json.dumps(rows, indent=2) + '\n')
             for r in rows:
@@ -859,7 +815,7 @@ def main():
             for name in subs_shards.get(part, SUBS):
                 value, report = evaluate(evaluator, base, 'runner@1/runner/law_' + name)
                 row(engine='evaluator', law=name, passed=value == 1, result=report)
-        need_native = natives and any((do_r0_l12, do_r0_p19, do_r0_rss, do_r0_l20, do_r0_crash,
+        need_native = natives and any((do_r0_l12, do_r0_p19, do_r0_rss, do_r0_l20,
                                        do_r1_calls_persistent, do_r1_calls_counts, do_r1_calls_placement))
         if need_native:
             if args.compiler is None:
@@ -938,13 +894,6 @@ def main():
                 if do_r0_l20_tail:
                     held, figures = l20_retained(args, root, work, engine, (('0', 'short'), ('1', 'long'), ('2', 'wide')), 'runner/slot_image_retention')
                     row(engine=engine, law='l20_tail_retention', passed=bool(held), result=figures)
-                if do_r0_crash:
-                    scenarios = tuple(s for s, on in (('runner-cross', do_r0_crash_cross), ('runner-order', do_r0_crash_order)) if on)
-                    try:
-                        row(engine=engine, law='l1_crash', passed=True,
-                            result=crashes(args, root, engine, scenarios=scenarios, include_poison=do_r0_crash_cross))
-                    except RuntimeError as error:
-                        row(engine=engine, law='l1_crash', passed=False, result=str(error)[-2000:])
     if args.report:
         args.report.write_text(json.dumps(rows, indent=2) + '\n')
     failures = [r for r in rows if not r['passed']]

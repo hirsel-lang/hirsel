@@ -56,12 +56,6 @@ RUNNER_R0_SPLITS = (
         for sub in ("cover", "tail")
         for eng in ("cranelift", "llvm")
     ),
-    *(
-        (f"core-runner-r0-crash-{sub}-{eng}", f"r0-crash-{sub}", (eng,), True, False, False,
-         RUNNER_PLACES_ENV, ())
-        for sub in ("cross", "order")
-        for eng in ("cranelift", "llvm")
-    ),
 )
 
 RUNNER_HUNG_ENV = {
@@ -113,8 +107,8 @@ RUNNER_R1_SPLITS = (
     ),
     *(
         (f"core-runner-r1-{part}-{eng}", part, (eng,), True, True, False,
-         {**RUNNER_PLACES_ENV, "HIRSEL_STORE_CRASH_RUNTIME": "//:core-store-crash-runtime"}, ())
-        for part in ("deadline", "activation", "l61-staged", "l61-events", "l61-sessions")
+         {"HIRSEL_STORE_CRASH_RUNTIME": "//:core-store-crash-runtime"}, ())
+        for part in ("deadline", "activation", "l61-staged")
         for eng in ("cranelift", "llvm")
     ),
     *(

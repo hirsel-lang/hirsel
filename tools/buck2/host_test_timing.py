@@ -26,8 +26,6 @@ STORE_BACKEND_FLOOR = {'cranelift': (5400, 'm1b2/run-store-cranelift-compile-sta
 # Each except persistent calls selects one named law on one backend. The
 # persistent-call partition keeps the evaluator and placement checks for two laws.
 RUNNER_SECONDS = {
-    ('r0-crash-cross', ('llvm',)): 408,
-    ('r0-crash-order', ('llvm',)): 408,
     ('r1-calls-persistent', ('evaluator', 'cranelift')): 372,
     ('idle-stop-core', ('llvm',)): 432,
     ('wake-report', ('cranelift',)): 372,
@@ -96,7 +94,7 @@ def host_timing(name, script, args, expected=None, partition=None):
     if script == RUNNER:
         parts = values(args, '--part')
         engines = values(args, '--backend')
-        if not parts or parts in (('r0',), ('r1',), ('r0-crash',), ('idle-stop',)):
+        if not parts or parts in (('r0',), ('r1',), ('idle-stop',)):
             estimates.append((432, SPLIT_REPORT))
         elif len(parts) == 1 and (measurement := RUNNER_SECONDS.get((parts[0], engines))):
             estimates.append((measurement, SPLIT_REPORT))

@@ -579,12 +579,11 @@ def law_queue():
         "lease_directory",  # Fleet directory laws
         "replay",  # property laws live in hirsel-lang/realtime (replay_receive_laws)
         "registry_policy",  # schema only; core/tools/settings_reference.py reads it
-        "runner/fixtures",  # core-runner-r0-crash-order-cranelift
+        "runner/fixtures",  # no laws; store-crash laws run it
         "runner/fixtures/sized_ingress",  # sizing fixtures read by package/runner laws
         "runner/fixtures/sized_room",
         "runner/fixtures/sized_stack",
         "store-bucket-tool",  # no laws; the Fleet bucket scripts run bucket_tool
-        "store-crash",  # core-runner-r0-crash-order-cranelift
         "wasm_numbers",  # Installed Compute release gate
         "wire",  # Wire process fixtures
     }
