@@ -386,6 +386,15 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                             srcs=["crates/hirsel-core-layout/src/stack/spawn.c", "crates/hirsel-core-layout/src/stack/child.S"],
                             compiler_flags=["-Oz", "-ffreestanding", "-fno-stack-protector"]))
     stack = "crates/hirsel-core-layout/src/stack/"
+    out.append("\n" + call("cxx_library", name="native-net-linux", preferred_linkage="static",
+                            target_compatible_with=["prelude//os:linux", "prelude//cpu:x86_64"],
+                            srcs=[stack + "net_linux.c"], headers={"net_linux.h": stack + "net_linux.h"},
+                            header_namespace="", compiler_flags=["-Oz", "-fvisibility=hidden"]))
+    out.append("\n" + call("cxx_binary", name="net-linux-law", deps=[":native-net-linux"],
+                            srcs=["tools/tests/net_linux.c"], header_namespace="",
+                            headers={"net_linux.h": stack + "net_linux.h"}))
+    out.append("\n" + call("hirsel_script_test", name="test-net-linux", script=":net-linux-law",
+                            data=[], needs_llvm=False))
     out.append("\n" + call("cxx_library", name="native-resolver-stream", preferred_linkage="static",
                             target_compatible_with=["prelude//os:linux"],
                             srcs=[stack + "resolver_stream.c", stack + "resolver_right.S"],
