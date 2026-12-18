@@ -223,34 +223,15 @@ impl ComputeProfile {
     /// Refuse declared extents that cannot fit the declared memory. Each message
     /// starts with the package manifest field to change.
     pub fn admit(self, wire: Option<u32>) -> io::Result<()> {
-        let pages = self.memory_pages;
-        if !(1..=65536).contains(&pages) {
-            return Err(io::Error::other(format!(
-                "compute.memory_pages: {pages} is outside 1 through 65536"
-            )));
-        }
-        let wire = match wire {
-            Some(wire) => {
-                if !(1..=crate::MAX_WIRE_BYTES).contains(&wire) {
-                    return Err(io::Error::other(format!(
-                        "compute.wire_bytes: {wire} is outside 1 through {}",
-                        crate::MAX_WIRE_BYTES
-                    )));
-                }
-                wire
-            }
-            None => 0,
-        };
-        let (stack, cleanup) = (self.stack_bytes, self.cleanup_bytes);
-        let needed =
-            u64::from(C_STACK_BYTES) + u64::from(stack) + u64::from(cleanup) + u64::from(wire);
-        let bytes = u64::from(pages) * 65536;
-        if needed > bytes {
-            return Err(io::Error::other(format!(
-                "compute.memory_pages: {pages} pages hold {bytes} bytes, fewer than the {C_STACK_BYTES}-byte machine stack + compute.stack_bytes {stack} + compute.cleanup_bytes {cleanup} + compute.wire_bytes {wire} need"
-            )));
-        }
-        Ok(())
+        run_map((
+            1u8,
+            self.memory_pages,
+            self.stack_bytes,
+            self.cleanup_bytes,
+            wire,
+            C_STACK_BYTES,
+            crate::MAX_WIRE_BYTES,
+        ))
     }
 }
 
@@ -559,47 +540,27 @@ pub fn link(
         .arg(&binary)
         .arg("--Map")
         .arg(&map);
-    execute_link(&linker, &mut command, tools.failure)
-    // The linker places static data, so it is the one that knows the bytes needed.
-    .map_err(|error| {
-        match error.to_string().split_once("initial memory too small, ") {
-            Some((_, needed)) => io::Error::other(format!(
-                "compute.memory_pages: {} pages hold {bytes} bytes, fewer than the machine stack, activation stack, wire buffer and static data need: {}",
-                profile.memory_pages,
-                needed.trim()
-            )),
-            None => error,
+    execute_link(&linker, &mut command, tools.failure).map_err(|error| {
+        match run_map::<String>((3u8, error.to_string(), profile.memory_pages, bytes)) {
+            Ok(message) => io::Error::other(message),
+            Err(err) => err,
         }
     })?;
     let wasm = std::fs::read(binary)?;
     let graph = validate_abi(&wasm, profile.memory_pages, packet_grants)?;
     let map = std::fs::read_to_string(map)?;
-    let parsed = parse_compute_map(&map, module, wasm.len() as u64, symbols.is_some())?;
-    if packet_grants
-        && !parsed
-            .code_functions
-            .iter()
-            .any(|entry| entry.name == "hirsel_runtime_stage_packet_open")
-    {
-        return Err(io::Error::other(
-            "compute kit lacks the browser packet-open runtime",
-        ));
-    }
-    if parsed.code_functions.len() != graph.functions() {
-        return Err(io::Error::other(
-            "compute linker map differs from the linked code",
-        ));
-    }
-    let data: BTreeMap<String, u32> = parsed.data_addresses.into_iter().collect();
-    let at = |name: &str| {
-        data.get(name)
-            .copied()
-            .ok_or_else(|| io::Error::other(format!("compute linker map has no {name}")))
-    };
+    let parsed = parse_compute_map(
+        &map,
+        module,
+        wasm.len() as u64,
+        symbols.is_some(),
+        packet_grants,
+        graph.functions() as u64,
+    )?;
     let observe = Observe {
-        root_bytes: at("root_bytes")?,
-        result_bytes: at("result_bytes")?,
-        trace: at(compute::TRACE).ok().zip(at(compute::TRACE_COUNT).ok()),
+        root_bytes: parsed.root_bytes,
+        result_bytes: parsed.result_bytes,
+        trace: parsed.trace,
         trace_cap: compute::TRACE_CAP,
     };
     let refused = |refusal| io::Error::other(stack_refusal(refusal, &parsed.code_functions));
@@ -660,13 +621,27 @@ struct CodeFunction {
     name: String,
     function: Option<u32>,
     definition: Option<String>,
+    abort: bool,
 }
 
 #[derive(Debug, Eq, PartialEq, serde::Deserialize)]
 struct ParsedMap {
     code_functions: Vec<CodeFunction>,
-    data_addresses: Vec<(String, u32)>,
+    root_bytes: u32,
+    result_bytes: u32,
+    trace: Option<(u32, u32)>,
     symbols: Vec<RetainedSymbol>,
+}
+
+fn run_map<T: serde::de::DeserializeOwned>(input: impl serde::Serialize) -> io::Result<T> {
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.compute-map.v1",
+        include_bytes!(concat!("../compute-map.", "ir")),
+        include_bytes!(concat!("../compute-map.", "digest")),
+        encoding::encode_fixed(&input)?,
+    )
+    .map_err(io::Error::other)?;
+    encoding::read_fixed::<Result<T, String>>(&bytes)?.map_err(io::Error::other)
 }
 
 fn parse_compute_map(
@@ -674,6 +649,8 @@ fn parse_compute_map(
     module: &Module,
     wasm_bytes: u64,
     want_symbols: bool,
+    packet_grants: bool,
+    expected_functions: u64,
 ) -> io::Result<ParsedMap> {
     let link_symbols: Vec<(String, String)> = hirsel_core_ir::capture::link_symbols(module)
         .into_iter()
@@ -685,42 +662,26 @@ fn parse_compute_map(
             (symbol, definition)
         })
         .collect();
-    parse_map_facts(map, wasm_bytes, want_symbols, &link_symbols)
+    run_map((
+        0u8,
+        map,
+        wasm_bytes,
+        want_symbols,
+        packet_grants,
+        expected_functions,
+        compute::TRACE,
+        compute::TRACE_COUNT,
+        &link_symbols,
+    ))
 }
 
-fn parse_map_facts(
-    map: &str,
-    wasm_bytes: u64,
-    want_symbols: bool,
-    link_symbols: &[(String, String)],
-) -> io::Result<ParsedMap> {
-    let facts = encoding::encode_fixed(&(map, wasm_bytes, want_symbols, link_symbols))?;
-    let bytes = hirsel_core_eval::validate::run_program(
-        "hirsel.compute-map.v1",
-        include_bytes!(concat!("../compute-map.", "ir")),
-        include_bytes!(concat!("../compute-map.", "digest")),
-        facts,
-    )
-    .map_err(io::Error::other)?;
-    encoding::read_fixed::<Result<ParsedMap, String>>(&bytes)?.map_err(io::Error::other)
-}
-
-/// Activations of the runtime abort renderer's recursion: `HIRSEL_ABORT_DEPTH`
-/// levels below the call at depth 0.
 const ABORT_DEPTH: u32 = 6;
 
-/// The one recursion a compute module may hold: the runtime abort renderer,
-/// which stops at [`ABORT_DEPTH`] levels. No D function recurses.
 fn abort(names: &[CodeFunction]) -> impl Fn(&[u32]) -> Option<u32> + '_ {
     |members: &[u32]| {
         members
             .iter()
-            .all(|&f| {
-                matches!(
-                    names[f as usize].name.as_str(),
-                    "abort_value" | "abort_parts"
-                )
-            })
+            .all(|&f| names[f as usize].abort)
             .then_some(ABORT_DEPTH + 1)
     }
 }
@@ -730,39 +691,35 @@ fn stack_refusal(
     names: &[CodeFunction],
 ) -> String {
     use hirsel_core_contained::compile::{ENGINE_STACK_BUDGET, StackRefusal};
-    let name = |f: u32| {
-        let entry = &names[f as usize];
-        match &entry.definition {
-            Some(definition) => definition.clone(),
-            None if entry.name == "hirsel_drop_dispatch" => "the drop glue".into(),
-            None => format!("runtime {}", entry.name),
-        }
-    };
-    let names = |functions: &[u32]| {
-        functions
-            .iter()
-            .map(|&f| name(f))
-            .collect::<Vec<_>>()
-            .join(" and ")
-    };
-    let steps = |path: &[hirsel_core_contained::compile::StackStep]| {
-        path.iter()
-            .map(|step| format!("{} ({} bytes)", names(&step.functions), step.bytes))
-            .collect::<Vec<_>>()
-            .join(" -> ")
-    };
-    match refusal {
-        StackRefusal::Deep { bytes, path } => format!(
-            "compute needs {bytes} bytes of Wasm32 machine stack, more than its fixed {C_STACK_BYTES}: {}",
-            steps(&path)
+    let (kind, bytes, steps): (u8, u64, Vec<(&[u32], u64)>) = match &refusal {
+        StackRefusal::Deep { bytes, path } => (
+            0,
+            *bytes,
+            path.iter()
+                .map(|s| (s.functions.as_slice(), s.bytes))
+                .collect(),
         ),
-        StackRefusal::Cycle(members) => format!(
-            "compute recursion has no stack bound: {} call each other",
-            names(&members)
+        StackRefusal::Cycle(members) => (1, 0, vec![(members.as_slice(), 0)]),
+        StackRefusal::Engine { bytes, path } => (
+            2,
+            *bytes,
+            path.iter()
+                .map(|s| (s.functions.as_slice(), s.bytes))
+                .collect(),
         ),
-        StackRefusal::Engine { bytes, path } => format!(
-            "compute.engine_stack: compute needs {bytes} bytes of engine stack, more than its {ENGINE_STACK_BUDGET}: {}",
-            steps(&path)
-        ),
-    }
+    };
+    let labels: Vec<(&str, Option<&str>)> = names
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.definition.as_deref()))
+        .collect();
+    run_map((
+        2u8,
+        kind,
+        bytes,
+        steps,
+        C_STACK_BYTES,
+        ENGINE_STACK_BUDGET,
+        labels,
+    ))
+    .expect("sealed compute-map stack refusal")
 }

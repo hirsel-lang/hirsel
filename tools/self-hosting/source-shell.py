@@ -427,7 +427,21 @@ def exercise_workers(observe, compare):
     compare("test_report", b"\0" + b"".join(failure(i, str(i % 23).encode()) for i in range(60)))
     compare("lean_bindings", b"runner@1/triggers")
     compare("compute_frame", bytes(17) + fields(b"// base\n"))
-    compare("compute_map", fields(b"    Addr      Off     Size Out     In      Symbol\n") + words(80) + bytes(9))
+    compare(
+        "compute_map",
+        b"\0" + fields(b"    Addr      Off     Size Out     In      Symbol\n")
+        + words(80) + b"\0\0" + words(0) + fields(b"trace", b"trace_count") + words(0),
+    )
+    compare("compute_map", b"\1" + struct.pack("<IIIBIII", 4, 4096, 0, 1, 1024, 65536, 1 << 30))
+    compare(
+        "compute_map",
+        b"\2\0" + words(70000, 1, 1) + struct.pack("<I", 0) + words(70000)
+        + struct.pack("<I", 65536) + words(93184, 1) + fields(b"f0") + b"\1" + fields(b"a@1/m/f"),
+    )
+    compare(
+        "compute_map",
+        b"\3" + fields(b"ld: initial memory too small, 999 bytes\n") + struct.pack("<I", 1) + words(65536),
+    )
     foreign = (b"\x01" + fields(b"any") + words(1) + fields(b"api_call") + b"\x01" + words(2)
                + fields(b"src") + b"\x01" + fields(b"i16") + b"\x00"
                + fields(b"dst") + b"\x01" + fields(b"f32") + b"\x01\x02")
