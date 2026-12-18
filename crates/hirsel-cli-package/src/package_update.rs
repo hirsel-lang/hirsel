@@ -709,7 +709,7 @@ pub(crate) fn execute(
             .map(|old| old.cards.clone())
             .unwrap_or_default(),
         &checked.cards,
-    );
+    )?;
     let lock = Lock::compare_captured(&trial, Mode::UPDATE, before_lock.as_ref())?;
     let mut plan = plan::Plan::new(
         &workspace,
@@ -723,7 +723,7 @@ pub(crate) fn execute(
     )?;
     plan.registry = plan::registry_heads(&refresh.registry);
     plan.held = refresh.registry.held(&trial);
-    let expansion = plan.authority(prior.as_ref().map(|old| &old.cards), &checked.cards);
+    let expansion = plan.authority(prior.as_ref().map(|old| &old.cards), &checked.cards)?;
     let change = if plan.files.is_empty() {
         "unchanged"
     } else {

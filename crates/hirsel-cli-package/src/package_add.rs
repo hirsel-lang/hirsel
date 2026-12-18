@@ -33,7 +33,7 @@ pub(crate) mod consent {
     use hirsel_pkg_registry::registry_verify::Role;
     use std::path::Path;
 
-    pub(super) fn run<T: serde::de::DeserializeOwned>(
+    pub(crate) fn run<T: serde::de::DeserializeOwned>(
         input: impl serde::Serialize,
     ) -> Result<T, String> {
         let bytes = hirsel_core_eval::validate::run_program(
@@ -915,7 +915,7 @@ fn add(
         let prior = baseline
             .as_ref()
             .and_then(|old| crate::package_audit::check(compiler, old, None).ok());
-        plan.authority(prior.as_ref().map(|old| &old.cards), &checked.cards);
+        plan.authority(prior.as_ref().map(|old| &old.cards), &checked.cards)?;
         if !checked.authority.is_empty() {
             denial = Some(consent::refusal(
                 &checked,

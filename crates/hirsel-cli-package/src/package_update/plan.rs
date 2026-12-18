@@ -1,6 +1,6 @@
 mod proposal;
 use hirsel_core_driver::reachability::authority::card::{
-    Card, Cards, Verdict, carried_names, names,
+    Card, Cards, Export, Verdict, carried_names, names,
 };
 use hirsel_core_resolve::DefinitionKind;
 use hirsel_core_syntax::{NodeKind, ParseMode, Symbols, parse_bytes};
@@ -127,9 +127,9 @@ impl From<&Row> for LockRow {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct ExportChange {
-    change: &'static str,
+    change: String,
     before: Option<String>,
     after: Option<String>,
 }
@@ -158,6 +158,7 @@ impl Plan {
         Self::from_bytes(
             before,
             trial,
+            &make_rows(trial),
             edits
                 .into_iter()
                 .map(|(path, old, new)| (path, old.bytes.as_ref(), new.bytes.as_ref())),
@@ -167,7 +168,11 @@ impl Plan {
         )
     }
 
-    pub(crate) fn authority(&mut self, prior: Option<&Cards>, checked: &Cards) -> bool {
+    pub(crate) fn authority(
+        &mut self,
+        prior: Option<&Cards>,
+        checked: &Cards,
+    ) -> Result<bool, String> {
         let mut expanded = false;
         for (id, after) in checked {
             let name = format!("{}@{}", id.name, id.version);
@@ -175,11 +180,11 @@ impl Plan {
                 continue;
             }
             let before = prior.and_then(|cards| cards.get(id));
-            let diff = Diff::between(before, after);
+            let diff = Diff::between(before, after)?;
             expanded |= after.reached.kinds & !before.map_or(0, |card| card.reached.kinds) != 0;
             self.authority.insert(name, diff);
         }
-        expanded
+        Ok(expanded)
     }
 
     pub(crate) fn terminal(&self) -> Result<String, String> {
@@ -244,35 +249,15 @@ fn interface(content: &Content) -> BTreeMap<String, String> {
     exports
 }
 
-fn export_changes(
-    old: BTreeMap<String, String>,
-    new: BTreeMap<String, String>,
-    unavailable: bool,
-) -> BTreeMap<String, ExportChange> {
+fn paired<'a, K: Ord, V>(
+    old: &'a BTreeMap<K, V>,
+    new: &'a BTreeMap<K, V>,
+) -> impl Iterator<Item = (&'a K, Option<&'a V>, Option<&'a V>)> {
     old.keys()
         .chain(new.keys())
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .filter_map(|name| {
-            let before = old.get(name);
-            let after = new.get(name);
-            let change = match (before, after) {
-                _ if unavailable => "previous_unavailable",
-                (None, Some(_)) => "added",
-                (Some(_), None) => "removed",
-                _ if before != after => "changed",
-                _ => return None,
-            };
-            Some((
-                name.clone(),
-                ExportChange {
-                    change,
-                    before: before.cloned(),
-                    after: after.cloned(),
-                },
-            ))
-        })
-        .collect()
+        .map(|key| (key, old.get(key), new.get(key)))
 }
 
 pub(crate) fn registry_heads(
@@ -319,120 +304,72 @@ pub(crate) struct Diff {
     exports: BTreeMap<String, ExportDiff>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Serialize, Deserialize)]
 struct ExportDiff {
-    change: Option<&'static str>,
+    change: Option<String>,
     reached: Delta,
-    witness: BTreeMap<&'static str, String>,
+    witness: BTreeMap<String, String>,
     takes: Delta,
     returns: Delta,
     provided: Delta,
-    contained: Delta<String>,
+    contained: Delta,
     unresolved: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     noalloc: Option<NoallocChange>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct NoallocChange {
     before: bool,
     after: bool,
     breaking: bool,
 }
 
-#[derive(Default, Serialize)]
-struct Delta<T = &'static str> {
-    added: Vec<T>,
-    removed: Vec<T>,
-}
-
-impl Delta {
-    fn carried(before: u32, after: u32) -> Self {
-        Self {
-            added: carried_names(after & !before),
-            removed: carried_names(before & !after),
-        }
-    }
-
-    fn of(before: u32, after: u32) -> Self {
-        Self {
-            added: names(after & !before),
-            removed: names(before & !after),
-        }
-    }
+#[derive(Serialize, Deserialize)]
+struct Delta {
+    added: Vec<String>,
+    removed: Vec<String>,
 }
 
 impl Diff {
-    pub(crate) fn between(before: Option<&Card>, after: &Card) -> Self {
-        let mut diff = Self {
+    pub(crate) fn between(before: Option<&Card>, after: &Card) -> Result<Self, String> {
+        fn facts(e: &Export) -> impl Serialize + '_ {
+            let r = &e.reached;
+            (
+                e.carried,
+                r.kinds,
+                r.provided,
+                &r.contained,
+                &r.unresolved,
+                &r.witnesses,
+                e.noalloc,
+            )
+        }
+        let empty = Card::default();
+        let pairs = paired(&before.unwrap_or(&empty).exports, &after.exports)
+            .filter(|(_, l, r)| match (l, r) {
+                (Some(l), Some(r)) => {
+                    l.carried != r.carried
+                        || !l.reached.same_authority(&r.reached)
+                        || l.noalloc != r.noalloc
+                }
+                _ => true,
+            })
+            .map(|(name, l, r)| (name, l.map(facts), r.map(facts)))
+            .collect::<Vec<_>>();
+        let labels = (0..32)
+            .map(|bit| carried_names(1 << bit).first().copied().unwrap_or_default())
+            .collect::<Vec<_>>();
+        Ok(Self {
             before: before.map(Card::verdict),
             after: Some(after.verdict()),
-            exports: BTreeMap::new(),
-        };
-        let empty = Card::default();
-        let old = &before.unwrap_or(&empty).exports;
-        let new = &after.exports;
-        for name in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
-            let left = old.get(name);
-            let right = new.get(name);
-            if let (Some(left), Some(right)) = (left, right)
-                && left.carried == right.carried
-                && left.reached.same_authority(&right.reached)
-                && left.noalloc == right.noalloc
-            {
-                continue;
-            }
-            let change = match (left, right) {
-                (None, Some(_)) => Some("added"),
-                (Some(_), None) => Some("removed"),
-                _ => None,
-            };
-            let empty = Default::default();
-            let left = left.unwrap_or(&empty);
-            let right = right.unwrap_or(&empty);
-            let noalloc = left.noalloc.zip(right.noalloc).and_then(|(before, after)| {
-                (before != after).then_some(NoallocChange {
-                    before,
-                    after,
-                    breaking: before,
-                })
-            });
-            let reached = Delta::of(left.reached.kinds, right.reached.kinds);
-            let witness = right
-                .reached
-                .witnesses()
-                .filter(|(kind, _)| reached.added.contains(kind))
-                .map(|(kind, path)| (kind, path.to_owned()))
-                .collect();
-            diff.exports.insert(
-                name.to_owned(),
-                ExportDiff {
-                    change,
-                    reached,
-                    witness,
-                    takes: Delta::carried(left.carried.takes, right.carried.takes),
-                    returns: Delta::carried(left.carried.returns, right.carried.returns),
-                    provided: Delta::of(left.reached.provided, right.reached.provided),
-                    contained: Delta {
-                        added: right
-                            .reached
-                            .contained
-                            .difference(&left.reached.contained)
-                            .cloned()
-                            .collect(),
-                        removed: left
-                            .reached
-                            .contained
-                            .difference(&right.reached.contained)
-                            .cloned()
-                            .collect(),
-                    },
-                    unresolved: right.reached.unresolved.clone(),
-                    noalloc,
-                },
-            );
-        }
-        diff
+            exports: crate::package_add::consent::run((
+                3u8,
+                hirsel_core_ids::launch::GRANT_NAMES.as_slice(),
+                labels,
+                pairs,
+            ))?,
+        })
     }
 
     pub(crate) fn widens(&self) -> bool {
@@ -464,7 +401,7 @@ impl Diff {
             .map(|(name, d)| {
                 (
                     name,
-                    d.change,
+                    &d.change,
                     d.noalloc.as_ref().map(|n| n.breaking),
                     &d.reached,
                     &d.takes,
@@ -602,13 +539,14 @@ impl UpdateEvidence {
         })
     }
 
-    pub(super) fn set_diffs(&mut self, before: &Cards, after: &Cards) {
+    pub(super) fn set_diffs(&mut self, before: &Cards, after: &Cards) -> Result<(), String> {
         for (id, change) in &mut self.changes {
             let key = id.compiler_id();
             if let Some(card) = after.get(&key) {
-                change.diff = Diff::between(before.get(&key), card);
+                change.diff = Diff::between(before.get(&key), card)?;
             }
         }
+        Ok(())
     }
 
     pub(super) fn evidence(&self) -> serde_json::Value {

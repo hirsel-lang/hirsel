@@ -140,7 +140,7 @@ pub(super) fn add(
         let prior = baseline
             .as_ref()
             .and_then(|old| crate::package_audit::check(compiler, old, None).ok());
-        plan.authority(prior.as_ref().map(|old| &old.cards), &checked.cards);
+        plan.authority(prior.as_ref().map(|old| &old.cards), &checked.cards)?;
         if !checked.authority.is_empty() {
             let binding = &bindings[0].1;
             return Err(consent::refusal(

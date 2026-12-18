@@ -5,7 +5,7 @@ use hirsel_compiler::{Limit, Refusal, grant::Reply};
 use hirsel_core_ids::CompilerIdentity;
 use hirsel_pkg::package_content::Root;
 use hirsel_pkg::package_dir::MANIFEST;
-use hirsel_pkg::package_lock::{NAME, TEST_NAME, encode_named, parse_rows};
+use hirsel_pkg::package_lock::{RowKind, encode_named, parse_rows};
 use hirsel_pkg::package_manifest::{Dependency, SourceLocation, name};
 use hirsel_pkg::package_workspace::Workspace;
 use hirsel_pkg_registry::package_lock::{Lock, make_rows};
@@ -25,7 +25,7 @@ struct Edit {
     alias: String,
     root: Root,
     binding: Option<(Option<SourceLocation>, u32)>,
-    tests: bool,
+    table: edit::Table,
 }
 
 struct Request {
@@ -48,19 +48,14 @@ impl Request {
         Workspace::from_files(files, &self.member, self.packages)
     }
 
-    fn apply(&mut self) -> Result<Files, Failure> {
-        let before = self.workspace(&self.files)?;
+    fn apply(&mut self, before: &Workspace) -> Result<Files, Failure> {
         let member = &before.members[before.selected()?];
         let path = &member.manifest_path;
         let mut files = self.files.clone();
         let store = self.registry.store().clone();
         let libraries = store.content().unwrap();
         for change in &self.edits {
-            let table = if change.tests {
-                edit::Table::Tests
-            } else {
-                edit::Table::Package
-            };
+            let table = change.table;
             let alias = &change.alias;
             let root = change.root;
             let library = libraries
@@ -76,7 +71,7 @@ impl Request {
             let (source, ceiling) = match (&change.binding, previous) {
                 (Some((source, allow)), None) => {
                     if let Some(source) = source {
-                        edit::check_source(&before, source, root, id)?;
+                        edit::check_source(before, source, root, id)?;
                     }
                     (source.as_ref(), Some(*allow))
                 }
@@ -126,7 +121,7 @@ impl Request {
         if self
             .edits
             .iter()
-            .any(|change| change.binding.is_none() && !change.tests)
+            .any(|change| change.binding.is_none() && change.table == edit::Table::Package)
         {
             let rebound = self.workspace(&files)?;
             let (selected, _, _) = select(
@@ -154,12 +149,7 @@ impl Request {
         }
         let workspace = self.workspace(&self.files)?;
         let name = Lock::workspace_name(&workspace, tests);
-        let store = self.registry.store().clone();
-        let resolved = if tests {
-            Resolution::resolve_tests(workspace, store, true)?
-        } else {
-            Resolution::resolve(workspace, store, true)?
-        };
+        let resolved = self.resolve(workspace, tests)?;
         let supplied = self.files.get(Path::new(name)).map(AsRef::as_ref);
         Lock::require_frozen(&resolved, supplied)?;
         require_active(&self.registry.graph(&resolved, None)?)?;
@@ -172,48 +162,47 @@ impl Request {
         Ok((name, supplied.unwrap(), roots))
     }
 
+    fn resolve(&self, workspace: Workspace, tests: bool) -> Result<Resolution, Failure> {
+        let store = self.registry.store().clone();
+        if tests {
+            Resolution::resolve_tests(workspace, store, true)
+        } else {
+            Resolution::resolve(workspace, store, true)
+        }
+    }
+
     fn propose(
         &mut self,
         compiler: CompilerIdentity,
         files: &Files,
+        before: Workspace,
+        after: Workspace,
         tests: bool,
     ) -> Result<Proposal, Failure> {
-        let path = if tests { TEST_NAME } else { NAME };
-        let store = self.registry.store().clone();
-        let resolve = |workspace| {
-            if tests {
-                Resolution::resolve_tests(workspace, store.clone(), true)
-            } else {
-                Resolution::resolve(workspace, store.clone(), true)
-            }
-        };
-        let baseline = resolve(self.workspace(&self.files)?)?;
+        let path = Lock::workspace_name(&after, tests);
+        let baseline = self.resolve(before, tests)?;
         self.registry.graph(&baseline, None)?;
-        let trial = resolve(self.workspace(files)?)?;
-        let findings = self.registry.graph(&trial, None)?;
-        require_active(&findings)?;
+        let trial = self.resolve(after, tests)?;
+        require_active(&self.registry.graph(&trial, None)?)?;
+        let libraries = trial.store.content().unwrap();
         let prior = self.files.get(Path::new(path)).map(AsRef::as_ref);
         let rows = prior.map(parse_rows).transpose()?;
-        if let Some(rows) = &rows {
-            for (id, row) in rows {
-                if let hirsel_pkg::package_lock::RowKind::Published { root, version, .. } =
-                    &row.kind
-                {
-                    let library = store
-                        .content()
-                        .unwrap()
-                        .get(root)
-                        .ok_or_else(|| format!("{path}: missing prior root {root}"))?;
-                    if &library.content.id != id || &library.content.version != version {
-                        return Err(format!("{path}: {root} is not {id} {version}").into());
-                    }
+        for (id, row) in rows.iter().flatten() {
+            if let RowKind::Published { root, version, .. } = &row.kind {
+                let library = libraries
+                    .get(root)
+                    .ok_or_else(|| format!("{path}: missing prior root {root}"))?;
+                if &library.content.id != id || &library.content.version != version {
+                    return Err(format!("{path}: {root} is not {id} {version}").into());
                 }
             }
         }
-        let lock = encode_named(&make_rows(&trial), path);
+        let proposed = make_rows(&trial);
+        let lock = encode_named(&proposed, path);
         let mut plan = Plan::from_bytes(
             &baseline.workspace,
             &trial,
+            &proposed,
             files
                 .iter()
                 .filter(|(p, _)| p.ends_with(MANIFEST))
@@ -232,10 +221,10 @@ impl Request {
             let bindings = self
                 .edits
                 .iter()
-                .filter(|e| tests || !e.tests)
+                .filter(|e| tests || e.table == edit::Table::Package)
                 .filter_map(|e| {
                     let (_, allow) = e.binding.as_ref()?;
-                    Some((&store.content().unwrap()[&e.root].content.id, *allow))
+                    Some((&libraries[&e.root].content.id, *allow))
                 });
             return Err(consent::refusal(&checked, bindings, None));
         }
@@ -244,7 +233,7 @@ impl Request {
             Err(error) if error.is::<PackageCheckError>() => None,
             Err(error) => return Err(error),
         };
-        let expanded = plan.authority(old.as_ref().map(|audit| &audit.cards), &checked.cards);
+        let expanded = plan.authority(old.as_ref().map(|audit| &audit.cards), &checked.cards)?;
         Ok(Proposal {
             path,
             lock,
@@ -254,10 +243,19 @@ impl Request {
     }
 
     fn proposals(&mut self, compiler: CompilerIdentity) -> Result<(Files, Vec<Proposal>), Failure> {
-        let mut files = self.apply()?;
-        let mut locks = vec![self.propose(compiler, &files, false)?];
-        if self.workspace(&files)?.declares_test_dependencies() {
-            locks.push(self.propose(compiler, &files, true)?);
+        let before = self.workspace(&self.files)?;
+        let mut files = self.apply(&before)?;
+        let after = self.workspace(&files)?;
+        let tests = after.declares_test_dependencies();
+        let mut locks = vec![self.propose(compiler, &files, before, after, false)?];
+        if tests {
+            locks.push(self.propose(
+                compiler,
+                &files,
+                self.workspace(&self.files)?,
+                self.workspace(&files)?,
+                true,
+            )?);
         }
         files.retain(|p, bytes| self.files[p] != *bytes);
         Ok((files, locks))

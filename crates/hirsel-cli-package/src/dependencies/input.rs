@@ -127,7 +127,11 @@ pub(super) fn read(bytes: &[u8], raw: u64, packages: u64) -> Result<Request, Ref
             alias,
             root,
             binding,
-            tests: tag & 1 != 0,
+            table: if tag & 1 != 0 {
+                edit::Table::Tests
+            } else {
+                edit::Table::Package
+            },
         });
     }
     let mut proofs = BTreeMap::new();

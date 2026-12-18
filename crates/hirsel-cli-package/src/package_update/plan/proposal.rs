@@ -1,9 +1,38 @@
 use super::*;
 
+fn tables(config: &Manifest) -> [(&'static str, Option<&BTreeMap<String, Dependency>>); 3] {
+    let package = config.package.as_ref();
+    [
+        ("tests.dependencies", package.map(|p| &p.test_dependencies)),
+        ("dependencies", package.map(|p| &p.dependencies)),
+        (
+            "workspace.dependencies",
+            config.workspace.as_ref().map(|w| &w.dependencies),
+        ),
+    ]
+}
+
+impl Selection {
+    fn new(
+        root: Root,
+        source: Option<&hirsel_pkg::package_manifest::SourceLocation>,
+        resolution: Option<&Resolution>,
+    ) -> Self {
+        Self {
+            root: Some(root.to_string()),
+            version: resolution
+                .and_then(|res| res.libraries.get(&root))
+                .map(|lib| lib.content.version.to_string()),
+            source: source.map(ToString::to_string),
+        }
+    }
+}
+
 impl Plan {
     pub(crate) fn from_bytes<'a>(
         before: &Workspace,
         trial: &Resolution,
+        new_rows: &Rows,
         edits: impl IntoIterator<Item = (PathBuf, &'a [u8], &'a [u8])>,
         prior_lock: Option<(&[u8], &Rows)>,
         pending: Option<(&str, &str)>,
@@ -16,39 +45,23 @@ impl Plan {
                 continue;
             }
             let at = before.directory.join(&path);
-            let old_config = if before.incomplete {
-                Manifest::parse_tolerant(old, &at)?
-            } else {
-                Manifest::parse(old, &at)?
+            let parse = |bytes: &[u8], workspace: &Workspace| {
+                if workspace.incomplete {
+                    Manifest::parse_tolerant(bytes, &at)
+                } else {
+                    Manifest::parse(bytes, &at)
+                }
             };
-            let new_config = if trial.workspace.incomplete {
-                Manifest::parse_tolerant(new, &at)?
-            } else {
-                Manifest::parse(new, &at)?
-            };
+            let old_config = parse(old, before)?;
+            let new_config = parse(new, &trial.workspace)?;
             let empty = BTreeMap::new();
-            for (table, old, new) in [
-                (
-                    "tests.dependencies",
-                    old_config.package.as_ref().map(|p| &p.test_dependencies),
-                    new_config.package.as_ref().map(|p| &p.test_dependencies),
-                ),
-                (
-                    "dependencies",
-                    old_config.package.as_ref().map(|p| &p.dependencies),
-                    new_config.package.as_ref().map(|p| &p.dependencies),
-                ),
-                (
-                    "workspace.dependencies",
-                    old_config.workspace.as_ref().map(|w| &w.dependencies),
-                    new_config.workspace.as_ref().map(|w| &w.dependencies),
-                ),
-            ] {
+            for ((table, old), (_, new)) in tables(&old_config).into_iter().zip(tables(&new_config))
+            {
                 let old = old.unwrap_or(&empty);
                 let new = new.unwrap_or(&empty);
-                for alias in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
-                    let left = old.get(alias).map(Binding::from);
-                    let right = new.get(alias).map(Binding::from);
+                for (alias, left, right) in paired(old, new) {
+                    let left = left.map(Binding::from);
+                    let right = right.map(Binding::from);
                     if left != right {
                         bindings.push(BindingChange {
                             manifest: path.clone(),
@@ -64,25 +77,17 @@ impl Plan {
         }
         let empty = Rows::new();
         let old_rows = prior_lock.map_or(&empty, |(_, rows)| rows);
-        let new_rows = make_rows(trial);
         let graph_delta = before
             .member
             .as_ref()
-            .map(|member| GraphDelta::new(member, before, baseline, trial, old_rows, &new_rows))
+            .map(|member| GraphDelta::new(member, before, baseline, trial, old_rows, new_rows))
             .transpose()?;
-        let locks = old_rows
-            .keys()
-            .chain(new_rows.keys())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter_map(|id| {
-                let old = old_rows.get(id);
-                let new = new_rows.get(id);
-                (old != new).then(|| Change {
-                    id: id.to_string(),
-                    before: old.map(LockRow::from),
-                    after: new.map(LockRow::from),
-                })
+        let locks = paired(old_rows, new_rows)
+            .filter(|(_, l, r)| l != r)
+            .map(|(id, old, new)| Change {
+                id: id.to_string(),
+                before: old.map(LockRow::from),
+                after: new.map(LockRow::from),
             })
             .collect();
         if let Some((name, bytes)) = pending {
@@ -94,32 +99,13 @@ impl Plan {
         }
 
         let proposed = &trial.workspace.selections;
-        let selections = before
-            .selections
-            .keys()
-            .chain(proposed.keys())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter_map(|id| {
-                let old = before.selections.get(id);
-                let new = proposed.get(id);
-                let selected =
-                    |(root, source): &(
-                        Root,
-                        Option<hirsel_pkg::package_manifest::SourceLocation>,
-                    ),
-                     resolution: Option<&Resolution>| Selection {
-                        root: Some(root.to_string()),
-                        version: resolution
-                            .and_then(|res| res.libraries.get(root))
-                            .map(|lib| lib.content.version.to_string()),
-                        source: source.as_ref().map(ToString::to_string),
-                    };
-                (old != new).then(|| Change {
-                    id: id.to_string(),
-                    before: old.map(|row| selected(row, baseline)),
-                    after: new.map(|row| selected(row, Some(trial))),
-                })
+        let selections = paired(&before.selections, proposed)
+            .filter(|(_, l, r)| l != r)
+            .map(|(id, old, new)| Change {
+                id: id.to_string(),
+                before: old.map(|(root, source)| Selection::new(*root, source.as_ref(), baseline)),
+                after: new
+                    .map(|(root, source)| Selection::new(*root, source.as_ref(), Some(trial))),
             })
             .collect();
 
@@ -166,14 +152,15 @@ impl Plan {
                             interface(&library.content)
                         });
                 let unavailable = old.is_some() && old_interface.is_none();
-                let delta = export_changes(
-                    old_interface.unwrap_or_default(),
-                    new_interface.unwrap_or_default(),
-                    unavailable,
-                );
-                Some((id.to_string(), delta))
+                let left = old_interface.unwrap_or_default();
+                let right = new_interface.unwrap_or_default();
+                let changes = paired(&left, &right)
+                    .map(|(name, old, new)| (name.clone(), old.cloned(), new.cloned()))
+                    .collect::<Vec<_>>();
+                Some((id.to_string(), unavailable, changes))
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let exports = crate::package_add::consent::run((4u8, exports))?;
 
         use std::os::unix::fs::MetadataExt;
         let meta = before
@@ -207,16 +194,12 @@ impl Plan {
         for change in &self.locks {
             out.text(&change.id)?;
             for row in [&change.before, &change.after] {
-                let selection = row.as_ref().map(|row| &row.selection);
+                let selection = row.as_ref().map(|r| &r.selection);
+                let version = selection.and_then(|s| s.version.as_deref());
+                let root = selection.and_then(|s| s.root.as_deref());
+                out.text(version.unwrap_or_default())?;
                 out.text(
-                    selection
-                        .and_then(|s| s.version.as_deref())
-                        .unwrap_or_default(),
-                )?;
-                out.text(
-                    selection
-                        .and_then(|s| s.root.as_deref())
-                        .and_then(|r| r.strip_prefix("sha256:"))
+                    root.and_then(|r| r.strip_prefix("sha256:"))
                         .unwrap_or_default(),
                 )?;
             }

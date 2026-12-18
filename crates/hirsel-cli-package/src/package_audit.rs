@@ -428,7 +428,7 @@ fn since(
     let mut reasons = Vec::new();
     for id in head.keys().chain(base.keys()).collect::<BTreeSet<_>>() {
         let after = head.get(id).unwrap_or(&gone);
-        let diff = crate::package_update::plan::Diff::between(base.get(id), after);
+        let diff = crate::package_update::plan::Diff::between(base.get(id), after)?;
         if diff.widens() {
             reasons.push(format!("{id}: authority widened since {revision}"));
         }

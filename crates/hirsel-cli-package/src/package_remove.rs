@@ -224,7 +224,7 @@ pub(crate) fn execute(
     let prior = old
         .as_ref()
         .and_then(|old| crate::package_audit::check(compiler, old, None).ok());
-    let expansion = plan.authority(prior.as_ref().map(|old| &old.cards), &checked.cards);
+    let expansion = plan.authority(prior.as_ref().map(|old| &old.cards), &checked.cards)?;
 
     let next = make_rows(&trial);
     let report = Report {

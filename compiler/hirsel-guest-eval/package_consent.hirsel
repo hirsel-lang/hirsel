@@ -349,7 +349,7 @@ fn run_consent(mut c: std.cursor.Cursor) -> Result[Bytes, String] {
 fn grant_names(names: List[String], mask: u64) -> List[String] {
     let mut selected: List[String] = list.new()
     for i in 0u64 .. list.len(names) {
-        if (mask & (1u64 << i)) != 0 {
+        if (mask & (1u64 << i)) != 0 && names[i] != "" {
             list.push(mut selected, clone(names[i]))
         }
     }
@@ -451,6 +451,213 @@ fn binding_literal(mut c: std.cursor.Cursor) -> Result[Bytes, String] {
     Ok(take out)
 }
 
+fn put_option(mut out: Bytes, value: Option[String]) {
+    match value {
+        Some(s) => {
+            list.push(mut out, 1u8)
+            put_str(mut out, s)
+        },
+        None => list.push(mut out, 0u8),
+    }
+}
+
+fn put_names(mut out: Bytes, names: List[String]) {
+    list.put_word_le(mut out, list.len(names))
+    for name in names {
+        put_str(mut out, name)
+    }
+}
+
+fn signatures(mut c: std.cursor.Cursor) -> Result[Bytes, String] {
+    let count = read_u64(mut c)?
+    let mut out: Bytes = [0u8]
+    list.put_word_le(mut out, count)
+    for _ in 0u64 .. count {
+        put_str(mut out, read_str(mut c)?)
+        let unavailable = read_bool(mut c)?
+        let n = read_u64(mut c)?
+        let at = list.len(out)
+        let mut changed = 0u64
+        list.put_word_le(mut out, changed)
+        for _ in 0u64 .. n {
+            let name = read_str(mut c)?
+            let old = read_opt_str(mut c)?
+            let new = read_opt_str(mut c)?
+            if !unavailable && old == new {
+                continue
+            }
+            let change = if unavailable {
+                "previous_unavailable"
+            } else if old == None {
+                "added"
+            } else if new == None {
+                "removed"
+            } else {
+                "changed"
+            }
+            put_str(mut out, name)
+            put_str(mut out, change)
+            put_option(mut out, old)
+            put_option(mut out, new)
+            changed += 1
+        }
+        list.set_word_le(mut out, at, changed)
+    }
+    if let Error(_) = std.cursor.end(c) {
+        return Error("trailing bytes in export signatures")
+    }
+    Ok(take out)
+}
+
+type Reach {
+    present: bool,
+    takes: u64,
+    returns: u64,
+    kinds: u64,
+    provided: u64,
+    contained: List[String],
+    unresolved: Option[String],
+    witnesses: List[(u64, String)],
+    promise: Option[bool],
+}
+
+fn mask(mut c: std.cursor.Cursor) -> Result[u64, String] {
+    let bits = std.cursor.take_le::[u32](mut c) ?=> |_| "truncated authority mask"
+    Ok(int.widen(bits))
+}
+
+fn reach(mut c: std.cursor.Cursor) -> Result[Reach, String] {
+    if !read_bool(mut c)? {
+        return Ok(Reach(
+            present: false,
+            takes: 0,
+            returns: 0,
+            kinds: 0,
+            provided: 0,
+            contained: [],
+            unresolved: None,
+            witnesses: [],
+            promise: None,
+        ))
+    }
+    let takes = mask(mut c)?
+    let returns = mask(mut c)?
+    let kinds = mask(mut c)?
+    let provided = mask(mut c)?
+    let contained = read_str_list(mut c)?
+    let unresolved = read_opt_str(mut c)?
+    let mut witnesses: List[(u64, String)] = list.new()
+    let count = read_u64(mut c)?
+    for _ in 0u64 .. count {
+        let bit: u64 = int.widen(read_u8(mut c)?)
+        if bit >= 32 {
+            return Error("invalid grant ordinal")
+        }
+        list.push(mut witnesses, (bit, read_str(mut c)?))
+    }
+    let promise = if read_bool(mut c)? {
+        Some(read_bool(mut c)?)
+    } else {
+        None
+    }
+    Ok(Reach(
+        present: true,
+        takes: takes,
+        returns: returns,
+        kinds: kinds,
+        provided: provided,
+        contained: take contained,
+        unresolved: take unresolved,
+        witnesses: take witnesses,
+        promise: promise,
+    ))
+}
+
+fn difference(a: List[String], b: List[String]) -> List[String] {
+    let mut delta: List[String] = list.new()
+    let mut j = 0u64
+    for name in a {
+        while j < list.len(b) && b[j] < name {
+            j += 1
+        }
+        if j == list.len(b) || b[j] != name {
+            list.push(mut delta, clone(name))
+        }
+    }
+    take delta
+}
+
+fn put_delta(mut out: Bytes, labels: List[String], old: u64, new: u64) {
+    put_names(mut out, grant_names(labels, new & ~old))
+    put_names(mut out, grant_names(labels, old & ~new))
+}
+
+fn authority(mut c: std.cursor.Cursor) -> Result[Bytes, String] {
+    let grants = read_str_list(mut c)?
+    let labels = read_str_list(mut c)?
+    if list.len(labels) != 32 || list.len(grants) > 32 {
+        return Error("invalid authority labels")
+    }
+    let count = read_u64(mut c)?
+    let mut out: Bytes = [0u8]
+    list.put_word_le(mut out, count)
+    for _ in 0u64 .. count {
+        put_str(mut out, read_str(mut c)?)
+        let old = reach(mut c)?
+        let new = reach(mut c)?
+        if !old.present {
+            put_option(mut out, Some("added"))
+        } else if !new.present {
+            put_option(mut out, Some("removed"))
+        } else {
+            put_option(mut out, None)
+        }
+        put_delta(mut out, grants, old.kinds, new.kinds)
+        let at = list.len(out)
+        let mut included = 0u64
+        list.put_word_le(mut out, included)
+        for witness in new.witnesses {
+            let (bit, path) = witness
+            if (new.kinds & ~old.kinds & (1u64 << bit)) != 0 {
+                if bit >= list.len(grants) {
+                    return Error("invalid grant witness")
+                }
+                put_str(mut out, grants[bit])
+                put_str(mut out, path)
+                included += 1
+            }
+        }
+        list.set_word_le(mut out, at, included)
+        put_delta(mut out, labels, old.takes, new.takes)
+        put_delta(mut out, labels, old.returns, new.returns)
+        put_delta(mut out, grants, old.provided, new.provided)
+        put_names(mut out, difference(new.contained, old.contained))
+        put_names(mut out, difference(old.contained, new.contained))
+        put_option(mut out, new.unresolved)
+        if let (Some(before), Some(after)) = (old.promise, new.promise) {
+            if before != after {
+                list.push(mut out, 1u8)
+                for flag in [before, after, before] {
+                    list.push(
+                        mut out,
+                        if flag {
+                            1u8
+                        } else {
+                            0u8
+                        },
+                    )
+                }
+                continue
+            }
+        }
+        list.push(mut out, 0u8)
+    }
+    if let Error(_) = std.cursor.end(c) {
+        return Error("trailing bytes in authority comparison")
+    }
+    Ok(take out)
+}
+
 pub fn worker(data: Bytes) -> Bytes {
     let mut c = std.cursor.new(data)
     let op = match read_u8(mut c) {
@@ -461,6 +668,8 @@ pub fn worker(data: Bytes) -> Bytes {
         0u8 => run_consent(mut c),
         1u8 => run_needs_allow(mut c),
         2u8 => binding_literal(mut c),
+        3u8 => authority(mut c),
+        4u8 => signatures(mut c),
         _ => return err_msg("unknown package consent operation"),
     }
     match take result {
