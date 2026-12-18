@@ -203,18 +203,20 @@ pub(super) fn check_bindings(
                     {
                         budget.check()?;
                         if let Binding::Builtin(version) = target {
-                            record_identity(
+                            let distinct = record_identity(
                                 &mut identities,
                                 (slot_id, &slot.identity),
                                 BoundIdentity::Builtin(*version),
                                 &mut conflict,
                                 budget,
                             )?;
-                            if !semantics.supports_builtin(
-                                recipe.launch.backend,
-                                &slot.identity,
-                                *version,
-                            ) {
+                            if distinct
+                                && !semantics.supports_builtin(
+                                    recipe.launch.backend,
+                                    &slot.identity,
+                                    *version,
+                                )
+                            {
                                 unsupported.get_or_insert("builtin identity and version");
                             }
                         }
@@ -400,7 +402,7 @@ pub(super) fn check_bindings(
                     }
                     Binding::Builtin(version) => {
                         if let Some((slot, slot_id)) = slot {
-                            record_identity(
+                            let distinct = record_identity(
                                 &mut identities,
                                 (slot_id, &slot.identity),
                                 BoundIdentity::Builtin(version),
@@ -409,11 +411,13 @@ pub(super) fn check_bindings(
                             )?;
                             if slot.signature.is_some() {
                                 binding.get_or_insert("callable slot must bind to a member");
-                            } else if !semantics.supports_builtin(
-                                recipe.launch.backend,
-                                &slot.identity,
-                                version,
-                            ) {
+                            } else if distinct
+                                && !semantics.supports_builtin(
+                                    recipe.launch.backend,
+                                    &slot.identity,
+                                    version,
+                                )
+                            {
                                 unsupported.get_or_insert("builtin identity and version");
                             }
                         }
@@ -745,23 +749,24 @@ fn index(
 }
 
 /// Identities are keyed by their exact ids (`identity_ids`): equal ids are
-/// equal identities. Each row keeps the first identity seen for reporting.
+/// equal identities. Return whether this admission has a new target to check.
 fn record_identity<'a>(
     identities: &mut FxHashMap<IdentityId, (BoundIdentity, &'a Identity)>,
     (id, identity): (IdentityId, &'a Identity),
     target: BoundIdentity,
     conflict: &mut Option<&'a Identity>,
     budget: &Debit<'_>,
-) -> Result<(), AdmissionError> {
+) -> Result<bool, AdmissionError> {
     if !matches!(target, BoundIdentity::Member(_)) {
         charge_map::<&Identity, BoundIdentity>(budget, 1)?;
     }
-    if let Some((previous, _)) = identities.insert(id, (target, identity))
-        && previous != target
-    {
+    if let Some((previous, _)) = identities.insert(id, (target, identity)) {
+        if previous == target {
+            return Ok(false);
+        }
         conflict.get_or_insert(identity);
     }
-    Ok(())
+    Ok(true)
 }
 
 fn check_member<'a>(

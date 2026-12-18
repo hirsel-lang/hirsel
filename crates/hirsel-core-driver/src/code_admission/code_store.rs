@@ -413,6 +413,61 @@ impl BackendSemantics for TestSemantics {
 }
 
 #[test]
+fn repeated_builtin_bindings_check_the_current_backend_once_per_version() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct BackendTable(AtomicUsize, u32);
+    impl BackendSemantics for BackendTable {
+        fn supports_target(&self, backend: Backend, target: &str) -> bool {
+            NativeSemantics.supports_target(backend, target)
+        }
+
+        fn supports_builtin(&self, _: Backend, id: &Identity, version: u32) -> bool {
+            assert_eq!(id, &Identity::plain(DefPath::core("float.widen")));
+            self.0.fetch_add(1, Ordering::Relaxed);
+            version == self.1
+        }
+
+        fn supports_tag(&self, backend: Backend, tag: EngineTag) -> bool {
+            NativeSemantics.supports_tag(backend, tag)
+        }
+    }
+
+    let harness = Harness::new(LARGE);
+    let release = |version| {
+        let mut fixture = Fixture::new("entry");
+        let mut bindings = Vec::new();
+        for (name, number) in [("a", 1), ("b", version)] {
+            let code = fixture.body(name, "()", "", "builtin_use core@1/float/widen\nreturn");
+            bindings.push(Binding::External(
+                fixture.group(&[(code, vec![Binding::Builtin(number)])], 0),
+            ));
+        }
+        let entry = fixture.body("entry", "()",
+            "inst n1 = app@1/main/a [] []\nfn f1 = n1 g0 extern\ninst n2 = app@1/main/b [] []\nfn f2 = n2 g0 extern",
+            "call f1 g0 ()\ncall f2 g0 ()\nreturn");
+        fixture.recipe.exports[0].address = fixture.group(&[(entry, bindings)], 0);
+        fixture
+    };
+    let admit = |fixture: &Fixture, version, expected| {
+        let table = BackendTable(AtomicUsize::new(0), version);
+        let result = harness.run(limits(), &table, |peer| fixture.send(peer));
+        assert_eq!(table.0.load(Ordering::Relaxed), expected);
+        result.map(|release| release.release().recipe_bytes().to_vec())
+    };
+    let base = release(1);
+    assert_eq!(admit(&base, 1, 1).unwrap(), base.recipe.encode());
+    assert!(matches!(
+        admit(&base, 2, 1),
+        Err(AdmissionError::Unsupported("builtin identity and version"))
+    ));
+    assert!(matches!(
+        admit(&release(2), 1, 2),
+        Err(AdmissionError::Conflict(_))
+    ));
+    assert_eq!(admit(&base, 1, 1).unwrap(), base.recipe.encode());
+}
+
+#[test]
 fn m7_requires_exact_backend_semantics() {
     let harness = Harness::new(LARGE);
     publication::builtin_laws::check(&harness);
