@@ -80,10 +80,15 @@ fn compare(
         bodies.extend(raw);
     }
     assert_eq!(rejected, refusals);
-    assert_eq!(
-        (0..releases).filter(|_| check_release(&mut fields)).count(),
-        invalid
-    );
+    let mut replies = Vec::new();
+    let refused = (0..releases)
+        .filter(|_| check_release(&mut fields, &mut replies))
+        .count();
+    assert_eq!(refused, invalid);
+    if releases != 0 {
+        replies.append(&mut bodies);
+        bodies = replies;
+    }
     assert_eq!(fields.next(), None);
     assert!(run_law(module, *entry, law, &[0, 0, 0], &bodies).is_empty());
 }
