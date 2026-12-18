@@ -1,0 +1,433 @@
+fn frame_test_body() -> ir.Body {
+    load(
+        #|graph v1
+        #|values 6
+        #|b0(v0, v1, v2, v3, v4, v5):
+        #|  return v0
+        #|
+        ,
+    )
+}
+
+fn frame_plan(frame: u64, status: u64) -> machine.Plan {
+    machine.Plan(
+        sites: [],
+        blocks: [
+            machine.MBlock(
+                kind: machine.Entry,
+                ops: [
+                    machine.Enter(bytes: frame),
+                    machine.Status(code: 0),
+                    machine.Jump(to: 1),
+                ],
+            ),
+            machine.MBlock(
+                kind: machine.Body(block: 0),
+                ops: [
+                    machine.Term,
+                    machine.Expect(loc: machine.Reg(machine.RDI), name: 0),
+                    machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDI)),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Ret,
+                ],
+            ),
+        ],
+        body: [1u64],
+        params: [ir.Range(start: 0, len: 6)],
+        homes: [
+            machine.Reg(machine.RDI),
+            machine.Reg(machine.RSI),
+            machine.Reg(machine.RDX),
+            machine.Reg(machine.RCX),
+            machine.Reg(machine.R8),
+            machine.Reg(machine.R9),
+        ],
+        frame: frame,
+        status: status,
+    )
+}
+
+fn x86_prologue_len(frame: u64) -> (u64, u64) {
+    if frame < x86_64.PAGE {
+        return (3, 11)
+    }
+    let pages = frame / x86_64.PAGE
+    let has_rem = frame % x86_64.PAGE != 0
+    if pages <= x86_64.UNROLLED {
+        let insns = 2 + pages * 2 + (if has_rem { 1u64 } else { 0u64 })
+        let size = 4 + pages * 15 + (if has_rem { 7u64 } else { 0u64 })
+        return (insns, size)
+    }
+    if has_rem { (8, 42) } else { (7, 35) }
+}
+
+type X86PrologueRun {
+    regs: List[u64],
+    saved_rbp: u64,
+    ret_pc: u64,
+    probes: List[u64]
+}
+
+// Execute real decoded prologue bytes up to `stop`, enforcing that rsp never drops
+// more than one 4 KiB page below the lowest written stack word.
+fn run_x86_prologue(code: Bytes, stop: u64) -> X86PrologueRun {
+    // At x86-64 function entry, `call` leaves rsp congruent to 8 mod 16.
+    let top = 0x100000008u64
+    let mut regs: List[u64] = list.new()
+    for r in 0u64 .. 16 {
+        list.push(mut regs, 0x1111000000000000u64 + r * 0x101)
+    }
+    regs[int.widen(machine.RSP)] = top
+    let mut low = top
+    let mut saved_rbp = 0u64
+    let ret_pc = 0xCAFEBABE12345678u64
+    let mut zf = false
+    let mut probes: List[u64] = list.new()
+    let mut pc = 0u64
+    let mut steps = 0u64
+    while pc < stop {
+        steps += 1
+        if steps > 1000000 {
+            fail("prologue loop exceeded step cap")
+        }
+        if code[pc] == 0x55 {
+            let sp = regs[int.widen(machine.RSP)] - 8
+            if sp < low && low - sp > x86_64.PAGE {
+                fail("push rbp skipped guard page")
+            }
+            regs[int.widen(machine.RSP)] = sp
+            saved_rbp = regs[int.widen(machine.RBP)]
+            if sp < low { low = sp }
+            pc += 1
+        } else if pc + 3 <= stop && list.slice(code, pc, pc + 3) == b"\x48\x89\xe5" {
+            regs[int.widen(machine.RBP)] = regs[int.widen(machine.RSP)]
+            pc += 3
+        } else if pc + 7 <= stop && list.slice(code, pc, pc + 3) == b"\x48\x81\xec" {
+            let imm: i64 = int.widen(list.word_le::[i32](code, pc + 3))
+            assert(imm >= 0)
+            let by: u64 = int.narrow(imm)
+            let sp = regs[int.widen(machine.RSP)] - by
+            if sp < low && low - sp > x86_64.PAGE {
+                fail("sub rsp skipped guard page by \(low - sp) bytes")
+            }
+            regs[int.widen(machine.RSP)] = sp
+            pc += 7
+        } else if pc + 8 <= stop && list.slice(code, pc, pc + 8) == b"\x48\xc7\x04\x24\x00\x00\x00\x00" {
+            let sp = regs[int.widen(machine.RSP)]
+            list.push(mut probes, sp)
+            if sp < low { low = sp }
+            pc += 8
+        } else if pc + 6 <= stop && list.slice(code, pc, pc + 2) == b"\x41\xbb" {
+            let pages: u64 = int.widen(list.word_le::[u32](code, pc + 2))
+            regs[int.widen(machine.R11)] = pages
+            pc += 6
+        } else if pc + 4 <= stop && list.slice(code, pc, pc + 4) == b"\x49\x83\xeb\x01" {
+            let v = regs[int.widen(machine.R11)] - 1
+            regs[int.widen(machine.R11)] = v
+            zf = v == 0
+            pc += 4
+        } else if pc + 6 <= stop && list.slice(code, pc, pc + 2) == b"\x0f\x85" {
+            let rel: i64 = int.widen(list.word_le::[i32](code, pc + 2))
+            let next: i64 = int.narrow(pc + 6)
+            pc = if !zf { int.narrow(next + rel) } else { pc + 6 }
+        } else {
+            fail("unexpected prologue byte at \(pc)")
+        }
+    }
+    assert(pc == stop)
+    X86PrologueRun(regs: take regs, saved_rbp: saved_rbp, ret_pc: ret_pc, probes: take probes)
+}
+
+@test
+fn x86_frame_prologues_preserve_small_frames_and_probe_every_page_with_remainders() -> Result[(), ()] {
+    let b = frame_test_body()
+    let sizes: List[u64] = [
+        16u64,
+        32,
+        4080,
+        4096,
+        4112,
+        8176,
+        8192,
+        16384,
+        16400,
+        20480,
+        20496,
+        65536,
+        65552,
+        1052688,
+        x86_64.FRAME_LIMIT,
+    ]
+    for frame in sizes {
+        let p = frame_plan(frame, frame - 8)
+        assert(direct_check.plan(b, p) == Ok(()))
+        let m = encoded(p, 0, 0)
+        assert(m.exec.frame == frame && m.exec.status == frame - 8)
+        assert(direct_check.references([clone(m)], 0) == Ok(()))
+        let Ok(insns) = direct_check.decode(m.bytes) else {
+            fail("decode failed for frame \(frame)")
+        }
+        assert(list.len(insns) == list.len(m.exec.insns))
+        for k in 0u64 .. list.len(insns) {
+            assert(insns[k].at == m.exec.insns[k])
+        }
+        assert(list.len(m.exec.returns) == 1)
+        let ret_at = m.exec.returns[0]
+        assert(m.bytes[ret_at] == 0xC3 && m.bytes[ret_at - 1] == 0xC9)
+
+        let (want_insns, want_bytes) = x86_prologue_len(frame)
+        assert(m.exec.insns[want_insns] == want_bytes)
+        if frame < x86_64.PAGE {
+            assert(m.exec.insns[0] == 0 && m.exec.insns[1] == 1 && m.exec.insns[2] == 4)
+            assert(list.slice(m.bytes, 0, 7) == b"\x55\x48\x89\xe5\x48\x81\xec")
+            assert(int.widen::[u32, u64](list.word_le::[u32](m.bytes, 7)) == frame)
+        }
+        if frame <= 1052688 {
+            let run = run_x86_prologue(m.bytes, want_bytes)
+            let top = 0x100000008u64
+            let rbp = top - 8
+            assert(run.regs[int.widen(machine.RBP)] == rbp)
+            assert(run.regs[int.widen(machine.RSP)] == rbp - frame)
+            assert(run.regs[int.widen(machine.RSP)] % 16 == 0)
+            assert(run.saved_rbp == 0x1111000000000000u64 + int.widen(machine.RBP) * 0x101)
+            assert(run.ret_pc == 0xCAFEBABE12345678u64)
+            let pages = frame / x86_64.PAGE
+            assert(list.len(run.probes) == pages)
+            for k in 0u64 .. pages {
+                assert(run.probes[k] == rbp - (k + 1) * x86_64.PAGE)
+            }
+            for r in 0u64 .. 16 {
+                if r == int.widen(machine.RSP) || r == int.widen(machine.RBP) {
+                    continue
+                }
+                if r == int.widen(machine.R11) && pages > x86_64.UNROLLED {
+                    assert(run.regs[r] == 0)
+                    continue
+                }
+                assert(run.regs[r] == 0x1111000000000000u64 + r * 0x101)
+            }
+        } else {
+            assert(list.slice(m.bytes, 4, 6) == b"\x41\xbb")
+            assert(int.widen::[u32, u64](list.word_le::[u32](m.bytes, 6)) == frame / x86_64.PAGE)
+            assert(list.slice(m.bytes, 35, 38) == b"\x48\x81\xec")
+            assert(int.widen::[u32, u64](list.word_le::[u32](m.bytes, 38)) == frame % x86_64.PAGE)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn x86_large_lowered_functions_compile_probe_and_preserve_maps() -> Result[(), ()] {
+    let source =
+        #|fn unrolled_frame(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+        #|    let mut xs: Inline[i64, 400] = [0; 400]
+        #|    xs[0] = a + b
+        #|    xs[200] = c + d
+        #|    xs[399] = e + f
+        #|    xs[0] + xs[200] + xs[399]
+        #|}
+        #|fn looped_frame(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+        #|    let mut xs: Inline[i64, 1500] = [0; 1500]
+        #|    xs[0] = a + b
+        #|    xs[750] = c + d
+        #|    xs[1499] = e + f
+        #|    xs[0] + xs[750] + xs[1499]
+        #|}
+        #|fn main() -> i64 {
+        #|    unrolled_frame(1, 2, 3, 4, 5, 6) + looped_frame(10, 20, 30, 40, 50, 60)
+        #|}
+        #|
+    let Ok(take parsed) = check.read(clone(string.as_bytes(source)), 65536) else {
+        fail("parse refused")
+    }
+    let mut m = take parsed
+    let Ok(take c) = check.check(mut m) else {
+        fail("check refused")
+    }
+    let mut sx = native.session()
+    if let Error(why) = native.executable_session(mut sx, m, c) {
+        fail("x86 link refused: \(why)")
+    }
+    let Some(link) = native.checked_link(sx) else {
+        fail("missing x86 link")
+    }
+    assert(direct_check.references(link.members, 0) == Ok(()))
+    let mut saw_unrolled = false
+    let mut saw_looped = false
+    for mem in view link.members {
+        if mem.header.origin == member.Function(0) {
+            let pages = mem.exec.frame / x86_64.PAGE
+            assert(pages >= 1 && pages <= x86_64.UNROLLED)
+            assert(list.slice(mem.bytes, 4, 7) == b"\x48\x81\xec")
+            let (_, stop) = x86_prologue_len(mem.exec.frame)
+            let run = run_x86_prologue(mem.bytes, stop)
+            assert(list.len(run.probes) == pages)
+            saw_unrolled = true
+        }
+        if mem.header.origin == member.Function(1) {
+            let pages = mem.exec.frame / x86_64.PAGE
+            assert(pages > x86_64.UNROLLED)
+            assert(list.slice(mem.bytes, 4, 6) == b"\x41\xbb")
+            let (_, stop) = x86_prologue_len(mem.exec.frame)
+            let run = run_x86_prologue(mem.bytes, stop)
+            assert(list.len(run.probes) == pages)
+            saw_looped = true
+        }
+    }
+    assert(saw_unrolled && saw_looped)
+    assert(rn_gave(source, 231, ""))
+
+    // Direct IR body whose frame exceeds 1 MiB (s140000) selects, checks sparsely,
+    // encodes with a probe loop, and passes member reference/prologue verification.
+    let deep_body = load(deep())
+    let dp = plan_of(deep_body)
+    assert(dp.frame > 1048576)
+    assert(direct_check.plan(deep_body, dp) == Ok(()))
+    let dm = encoded(dp, 0, 0)
+    assert(direct_check.references([clone(dm)], 0) == Ok(()))
+    assert(list.slice(dm.bytes, 4, 6) == b"\x41\xbb")
+    let (_, dstop) = x86_prologue_len(dp.frame)
+    let drun = run_x86_prologue(dm.bytes, dstop)
+    assert(list.len(drun.probes) == dp.frame / x86_64.PAGE)
+    Ok(())
+}
+
+fn replace_prologue(orig: member.Member, old_len: u64, fake: Bytes) -> member.Member {
+    let mut m = clone(orig)
+    let tail = list.slice(orig.bytes, old_len, list.len(orig.bytes))
+    let mut code = clone(fake)
+    list.append(mut code, tail)
+    let Ok(decoded) = direct_check.decode(code) else {
+        fail("tampered fixture must decode")
+    }
+    let mut insns: List[u64] = list.new()
+    let mut returns: List[u64] = list.new()
+    for i in decoded {
+        list.push(mut insns, i.at)
+        if i.opcode == 0xC3 {
+            list.push(mut returns, i.at)
+        }
+    }
+    m.bytes = take code
+    m.sections[0].len = list.len(m.bytes)
+    m.defs[0].extent = list.len(m.bytes)
+    m.exec.insns = take insns
+    m.exec.returns = take returns
+    m
+}
+
+@test
+fn x86_frame_checks_refuse_invalid_plans_overflows_and_unprobed_prologues() -> Result[(), ()] {
+    let b = frame_test_body()
+
+    // Invalid plan controls: zero, misaligned, above i32 range, bad status, missing/extra Enter.
+    assert(direct_check.plan(b, frame_plan(0, 0)) == Error(direct_check.Shape(block: 0, op: 0)))
+    assert(direct_check.plan(b, frame_plan(24, 0)) == Error(direct_check.Shape(block: 0, op: 0)))
+    assert(
+        direct_check.plan(b, frame_plan(x86_64.FRAME_LIMIT + 16, 0))
+            == Error(direct_check.Shape(block: 0, op: 0)),
+    )
+    assert(
+        direct_check.plan(b, frame_plan(18446744073709551600u64, 0))
+            == Error(direct_check.Shape(block: 0, op: 0)),
+    )
+    assert(direct_check.plan(b, frame_plan(32, 32)) == Error(direct_check.Shape(block: 0, op: 0)))
+    assert(
+        direct_check.plan(b, frame_plan(32, 18446744073709551608u64))
+            == Error(direct_check.Shape(block: 0, op: 0)),
+    )
+
+    let mut missing_enter = frame_plan(32, 0)
+    missing_enter.blocks[0].ops = without(missing_enter.blocks[0].ops, 0)
+    assert(direct_check.plan(b, missing_enter) == Error(direct_check.Shape(block: 0, op: 0)))
+
+    let mut empty_entry = frame_plan(32, 0)
+    empty_entry.blocks[0].ops = []
+    assert(direct_check.plan(b, empty_entry) == Error(direct_check.Shape(block: 0, op: 0)))
+
+    let mut wrong_enter = frame_plan(4096, 0)
+    wrong_enter.blocks[0].ops[0] = machine.Enter(bytes: 32)
+    assert(direct_check.plan(b, wrong_enter) == Error(direct_check.Shape(block: 0, op: 0)))
+
+    let mut dup_enter = frame_plan(32, 0)
+    list.insert(mut dup_enter.blocks[0].ops, 1, machine.Enter(bytes: 32))
+    assert(direct_check.plan(b, dup_enter) == Error(direct_check.Shape(block: 0, op: 1)))
+
+    // Out-of-frame slot access refused on both dense (<= 65536) and sparse (> 65536) plans.
+    for size in [64u64, 131072u64] {
+        let mut oob = frame_plan(size, 0)
+        list.insert(mut oob.blocks[0].ops, 1, machine.Lea(dst: machine.R10, slot: size))
+        assert(direct_check.plan(b, oob) == Error(direct_check.Shape(block: 0, op: 1)))
+    }
+
+    // Encoder refusal semantics preserved: out-of-i32 frame -> FrameRange, misaligned -> Shape.
+    assert(
+        x86_64.encode(frame_plan(x86_64.FRAME_LIMIT + 16, 0), 0, 0)
+            == Error(x86_64.FrameRange(block: 0, op: 0)),
+    )
+    assert(
+        x86_64.encode(frame_plan(4100, 0), 0, 0) == Error(x86_64.Shape(block: 0, op: 0)),
+    )
+
+    // Tampered member bytes: raw unprobed jump, missing probe store, split unprobed subs, bad loop.
+    let m4k = encoded(frame_plan(4096, 0), 0, 0)
+    let (_, len4k) = x86_prologue_len(4096)
+    let no_probe_4k = replace_prologue(m4k, len4k, b"\x55\x48\x89\xe5\x48\x81\xec\x00\x10\x00\x00")
+    assert(
+        direct_check.references([no_probe_4k], 0)
+            == Error((0, direct_check.Metadata(at: 11))),
+    )
+    let split_4k = replace_prologue(
+        m4k,
+        len4k,
+        b"\x55\x48\x89\xe5\x48\x81\xec\x00\x08\x00\x00\x48\x81\xec\x00\x08\x00\x00",
+    )
+    assert(
+        direct_check.references([split_4k], 0)
+            == Error((0, direct_check.Metadata(at: 18))),
+    )
+
+    let m8k = encoded(frame_plan(8192, 0), 0, 0)
+    let (_, len8k) = x86_prologue_len(8192)
+    let raw_8k = replace_prologue(m8k, len8k, b"\x55\x48\x89\xe5\x48\x81\xec\x00\x20\x00\x00")
+    assert(
+        direct_check.references([raw_8k], 0)
+            == Error((0, direct_check.Metadata(at: 4))),
+    )
+
+    let m20k = encoded(frame_plan(20480, 0), 0, 0)
+    let (_, len20k) = x86_prologue_len(20480)
+    let mut zero_pages = clone(m20k)
+    zero_pages.bytes[6] = 0
+    assert(
+        direct_check.references([zero_pages], 0)
+            == Error((0, direct_check.Metadata(at: 4))),
+    )
+    let mut over_pages = clone(m20k)
+    over_pages.bytes[6] = 6
+    assert(
+        direct_check.references([over_pages], 0)
+            == Error((0, direct_check.Metadata(at: 4))),
+    )
+    let mut bad_back = clone(m20k)
+    bad_back.bytes[31] = 0xEE
+    assert(
+        direct_check.references([bad_back], 0)
+            == Error((0, direct_check.Metadata(at: 4))),
+    )
+    let loop_no_probe = replace_prologue(
+        m20k,
+        len20k,
+        b"\x55\x48\x89\xe5\x41\xbb\x05\x00\x00\x00\x48\x81\xec\x00\x10\x00\x00\x49\x83\xeb\x01\x0f\x85\xef\xff\xff\xff",
+    )
+    assert(
+        direct_check.references([loop_no_probe], 0)
+            == Error((0, direct_check.Metadata(at: 4))),
+    )
+    let bad_head = replace_prologue(m4k, len4k, b"\x55\x55\x48\x81\xec\x00\x10\x00\x00")
+    assert(
+        direct_check.references([bad_head], 0)
+            == Error((0, direct_check.Metadata(at: 0))),
+    )
+    Ok(())
+}

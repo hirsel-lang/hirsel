@@ -1,0 +1,157 @@
+const SPARSE_FRAME: u64 = 65536
+
+fn check_entry_frame(p: machine.Plan) -> Result[(), CheckFault] {
+    if p.frame == 0 || p.frame % 16 != 0 || p.frame > x86_64.FRAME_LIMIT
+        || p.status % 8 != 0 || p.status >= p.frame {
+        return Error(Shape(block: 0, op: 0))
+    }
+    if list.len(p.blocks[0].ops) == 0 {
+        return Error(Shape(block: 0, op: 0))
+    }
+    match p.blocks[0].ops[0] {
+        machine.Enter(bytes: size) if size == p.frame => Ok(()),
+        _ => Error(Shape(block: 0, op: 0)),
+    }
+}
+
+fn add_slot(mut slots: Map[u64, u64], next: u64, frame: u64, at: machine.Loc) -> u64 {
+    let machine.Slot(off) = at else {
+        return next
+    }
+    if off % 8 != 0 || off >= frame {
+        return next
+    }
+    if map.get(slots, off) == None {
+        map.insert(mut slots, off, next)
+        return next + 1
+    }
+    next
+}
+
+fn frame_slots(p: machine.Plan) -> (u64, u64, Map[u64, u64]) {
+    if p.frame <= SPARSE_FRAME {
+        return (REGS + p.frame / 8, REGS + p.status / 8, map.new())
+    }
+    let mut slots: Map[u64, u64] = map.new()
+    let mut next = REGS
+    next = add_slot(mut slots, next, p.frame, machine.Slot(p.status))
+    for h in view p.homes {
+        next = add_slot(mut slots, next, p.frame, h)
+    }
+    for blk in view p.blocks {
+        for op in view blk.ops {
+            match op {
+                machine.Move(dst: d, src: x) => {
+                    next = add_slot(mut slots, next, p.frame, d)
+                    next = add_slot(mut slots, next, p.frame, x)
+                }
+                machine.Lea(slot: off, ..) => {
+                    next = add_slot(mut slots, next, p.frame, machine.Slot(off))
+                }
+                machine.Expect(loc: at, ..) | machine.Define(loc: at, ..) => {
+                    next = add_slot(mut slots, next, p.frame, at)
+                }
+                _ => {}
+            }
+        }
+    }
+    (next, REGS, take slots)
+}
+
+fn slot_index(c: Ctx, off: u64) -> Option[u64] {
+    if off % 8 != 0 || off >= c.frame {
+        return None
+    }
+    if c.frame <= SPARSE_FRAME {
+        return Some(REGS + off / 8)
+    }
+    option.copied(map.get(c.slots, off))
+}
+
+fn bytes_match(code: Bytes, at: u64, want: Bytes) -> bool {
+    let n = list.len(want)
+    if n > list.len(code) || at > list.len(code) - n {
+        return false
+    }
+    for i in 0u64 .. n {
+        if code[at + i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn x86_member_prologue(m: member.Member, lengths: List[u64]) -> Result[(), RefFault] {
+    if m.exec.frame == 0 {
+        return Ok(())
+    }
+    let Some(c) = member.code_section(m) else {
+        return Error(Member(member.SectionCount))
+    }
+    let s = m.sections[c]
+    let entry = m.exec.entry
+    if length_at(lengths, entry) == 0 {
+        return Error(Metadata(at: entry))
+    }
+    x86_prologue(list.slice(m.bytes, s.start, s.start + s.len), entry, m.exec.frame)
+}
+
+fn x86_prologue(code: Bytes, entry: u64, frame: u64) -> Result[(), RefFault] {
+    if frame % 16 != 0 || frame > x86_64.FRAME_LIMIT {
+        return Error(Metadata(at: entry))
+    }
+    if !bytes_match(code, entry, b"\x55\x48\x89\xe5") {
+        return Error(Metadata(at: entry))
+    }
+    let mut pc = entry + 4
+    let mut opened = 0u64
+    let mut unprobed = 0u64
+    while opened < frame {
+        if unprobed == 0
+            && bytes_match(code, pc, b"\x41\xbb")
+            && bytes_match(
+                code,
+                pc + 6,
+                b"\x48\x81\xec\x00\x10\x00\x00\x48\xc7\x04\x24\x00\x00\x00\x00\x49\x83\xeb\x01\x0f\x85\xe7\xff\xff\xff",
+            ) {
+            let pages: u64 = int.widen(list.word_le::[u32](code, pc + 2))
+            if pages == 0 {
+                return Error(Metadata(at: pc))
+            }
+            let Some(by) = int.checked_mul(pages, x86_64.PAGE) else {
+                return Error(Metadata(at: pc))
+            }
+            if by > frame - opened {
+                return Error(Metadata(at: pc))
+            }
+            opened += by
+            pc += 31
+            continue
+        }
+        if !bytes_match(code, pc, b"\x48\x81\xec") || pc + 7 > list.len(code) {
+            return Error(Metadata(at: pc))
+        }
+        let raw = read32(code, pc + 3)
+        if raw <= 0 {
+            return Error(Metadata(at: pc))
+        }
+        let by: u64 = int.narrow(raw)
+        if by > frame - opened {
+            return Error(Metadata(at: pc))
+        }
+        unprobed += by
+        if unprobed > x86_64.PAGE {
+            return Error(Metadata(at: pc))
+        }
+        opened += by
+        pc += 7
+        if unprobed == x86_64.PAGE {
+            if !bytes_match(code, pc, b"\x48\xc7\x04\x24\x00\x00\x00\x00") {
+                return Error(Metadata(at: pc))
+            }
+            unprobed = 0
+            pc += 8
+        }
+    }
+    Ok(())
+}
