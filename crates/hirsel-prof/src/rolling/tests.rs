@@ -144,14 +144,12 @@ fn live(path: PathBuf, automatic: bool, producer: bool) {
         assert!(!numbered(&out, 2).exists());
     }
     let next = snapshot(&out).unwrap();
-    let latest = query(
+    let latest = crate::query::test_select(
         &next,
-        Query::Sql {
-            statement: "SELECT entity_id,duration_ns IS NULL FROM stage_interval WHERE stage='request' ORDER BY entity_id",
-            timeout: Duration::from_secs(2),
-        },
+        "SELECT entity_id,duration_ns IS NULL FROM stage_interval WHERE stage='request' ORDER BY entity_id",
         10,
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(
         latest.result["rows"],
         serde_json::json!([[41, 1], [42, 0], [43, 0]])

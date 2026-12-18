@@ -285,7 +285,7 @@ fn released_command_schema_covers_parser() {
             }
             "none" => [true, false, false, false],
             "one" | "guest_tail" => [true, true, false, false],
-            "pair" | "sql" => [true, true, true, false],
+            "pair" => [true, true, true, false],
             "one_or_pair" => [false, true, true, false],
             "many" => [true; 4],
             other => panic!("unknown operand form {other}"),

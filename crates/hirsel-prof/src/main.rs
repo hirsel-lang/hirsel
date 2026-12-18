@@ -96,7 +96,6 @@ fn query_command_name(query: &prof_job::Query) -> &'static str {
         Job::Callers { .. } => "prof callers",
         Job::Callees { .. } => "prof callees",
         Job::Diff { .. } => "prof diff",
-        Job::Sql { .. } => "prof sql",
     }
 }
 
@@ -358,10 +357,6 @@ fn query(profile: &Path, query: &prof_job::Query, limit: usize, json: bool) -> R
             by: *by,
             group: *group,
             min_delta_pct: *min_delta_pct,
-        },
-        Job::Sql { statement, timeout } => Query::Sql {
-            statement,
-            timeout: *timeout,
         },
     };
     let command = query_command_name(query);

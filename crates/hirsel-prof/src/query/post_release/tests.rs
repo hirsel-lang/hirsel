@@ -243,12 +243,9 @@ fn one_to_one_request_through_final_sent_preserves_request_definition_and_disjoi
     assert_eq!(stages.result["request_latency"]["p99_ns"], 200);
     assert_eq!(stages.result["post_release"], report.to_json());
 
-    let spans = query(
+    let spans = crate::query::test_select(
         &path,
-        Query::Sql {
-            statement: "SELECT stage, duration_ns FROM request_stage_span ORDER BY start_ns",
-            timeout: std::time::Duration::from_secs(5),
-        },
+        "SELECT stage, duration_ns FROM request_stage_span ORDER BY start_ns",
         20,
     )
     .unwrap();
@@ -387,12 +384,9 @@ fn batched_replies_and_front_coalesced_partial_writes_keep_exact_accounting() {
     let report = post_release(&path, None, 20).unwrap();
     assert_disjoint_invariants(&report);
 
-    let req1_spans = query(
+    let req1_spans = crate::query::test_select(
         &path,
-        Query::Sql {
-            statement: "SELECT stage, duration_ns FROM request_stage_span WHERE request_id = 1 ORDER BY start_ns",
-            timeout: std::time::Duration::from_secs(5),
-        },
+        "SELECT stage, duration_ns FROM request_stage_span WHERE request_id = 1 ORDER BY start_ns",
         20,
     )
     .unwrap();

@@ -553,7 +553,7 @@ would miss everything the process allocated before it.
 
 ## Query results
 
-`--limit` sets the row limit. It defaults to 20 rows, or 500 for SQL.
+`--limit` sets the row limit. It defaults to 20 rows (or 1024 per timeline track).
 Except for the standalone timeline, every JSON query includes `quality` and `result`. `quality` contains the
 `run_meta` fields, an `unresolved_pct`, a `host_stack_share` between zero
 and one, a `verdict` and `warnings`. A host-root stack is a successful

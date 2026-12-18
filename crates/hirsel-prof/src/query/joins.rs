@@ -245,8 +245,6 @@ pub(super) fn losses(db: &Connection, limit: usize) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use hirsel_observation_format::{Counter, Edge, Entity, Kind, MarkReason, Stage};
     use hirsel_rt_kernel::prof::testing::Stream;
     use serde_json::{Value, json};
@@ -424,16 +422,9 @@ mod tests {
         );
 
         let sql = |path: &std::path::Path, statement: &str| {
-            query(
-                path,
-                Query::Sql {
-                    statement,
-                    timeout: Duration::from_secs(5),
-                },
-                50,
-            )
-            .unwrap()
-            .result["rows"]
+            crate::query::test_select(path, statement, 50)
+                .unwrap()
+                .result["rows"]
                 .clone()
         };
         assert_eq!(

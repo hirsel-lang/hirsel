@@ -745,12 +745,9 @@ fn prof_units_and_unit_state_summary_surface_coalesced_unit_time() {
         serde_json::json!([[11, 8, 200, 90, 15, 95, 35, 40, 20, 1]])
     );
 
-    let sql = crate::query(
+    let sql = crate::query::test_select(
         &healthy_profile,
-        crate::Query::Sql {
-            statement: "SELECT unit_id, entries, total_ns, running_ns, runnable_ns, blocked_ns, blocked_wake_ns, blocked_timer_ns, blocked_vacate_ns, ended FROM unit_state_summary",
-            timeout: std::time::Duration::from_secs(5),
-        },
+        "SELECT unit_id, entries, total_ns, running_ns, runnable_ns, blocked_ns, blocked_wake_ns, blocked_timer_ns, blocked_vacate_ns, ended FROM unit_state_summary",
         20,
     )
     .unwrap();

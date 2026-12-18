@@ -314,10 +314,6 @@ impl Profile {
     pub fn quality(&self) -> Result<serde_json::Value> {
         crate::query::quality(&self.db)
     }
-
-    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
-        &mut self.db
-    }
 }
 
 #[cfg(test)]

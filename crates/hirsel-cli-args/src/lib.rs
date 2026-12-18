@@ -649,8 +649,6 @@ commands! {
         [ProfQuery] ProfileQuery(ProfileQueryOption), Pair: HELP, ProfRows, ProfDepth, Json;
     "prof diff", "prof diff <BASE.hprof> <HEAD.hprof> [--by self|inclusive] [--group def_path|instance] [--min-delta-pct 1.0] [--json]", "Compare compatible captures and report changed and unmatched functions.";
         [ProfQuery] ProfileQuery(ProfileQueryOption), Pair: HELP, ProfBy, ProfGroup, ProfRows, ProfMinDeltaPct, Json;
-    "prof sql", "prof sql <FILE.hprof> \"<SQL>\" [--limit 500] [--timeout-ms 5000] [--json]", "Query the profile with one read-only SQL statement.";
-        [ProfQuery] ProfileQuery(ProfileQueryOption), Sql: HELP, ProfRows, ProfTimeout, Json;
     "prof export", "prof export <FILE.hprof> --format pprof --out <PATH>", "Export a pprof profile.";
         ProfileExport(ProfileExportOption), One: HELP, ProfOut, ProfFormat;
     "coverage", "coverage <merge|diff>", "Merge, report and diff saved coverage profiles without running anything.";

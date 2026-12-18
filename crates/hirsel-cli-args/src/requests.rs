@@ -294,7 +294,6 @@ pub enum ProfileQueryOption {
     ProfGroup(String),
     ProfMinDeltaPct(String),
     ProfRows(String),
-    ProfTimeout(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

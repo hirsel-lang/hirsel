@@ -141,10 +141,6 @@ pub enum Query {
         group: Group,
         min_delta_pct: f64,
     },
-    Sql {
-        statement: String,
-        timeout: Duration,
-    },
 }
 
 #[derive(Serialize, Deserialize)]

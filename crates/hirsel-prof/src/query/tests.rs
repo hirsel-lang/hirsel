@@ -193,21 +193,16 @@ fn fixture(path: &Path) {
 }
 
 #[test]
-fn sql_is_read_only_and_json_keeps_large_unsigned_values_exact() {
+fn json_keeps_large_unsigned_values_exact() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("query.hprof");
     fixture(&profile);
-    let sql = |statement| {
-        query(
-            &profile,
-            Query::Sql {
-                statement,
-                timeout: Duration::from_secs(5),
-            },
-            1,
-        )
-    };
-    let rows = sql("SELECT period FROM cpu_sample UNION ALL SELECT 2").unwrap();
+    let rows = super::test_select(
+        &profile,
+        "SELECT period FROM cpu_sample UNION ALL SELECT 2",
+        1,
+    )
+    .unwrap();
     assert_eq!(rows.quality["samples_total"], 1);
     assert_eq!(rows.quality["duration_ns"], "18446744073709551615");
     assert_eq!(
@@ -216,31 +211,6 @@ fn sql_is_read_only_and_json_keeps_large_unsigned_values_exact() {
             "columns": ["period"], "rows": [["9007199254740993"]],
             "limit": 1, "returned_rows": 1, "truncated": true,
         })
-    );
-    for command in [
-        "UPDATE run_meta SET value=1",
-        "ATTACH DATABASE ':memory:' AS second",
-        "CREATE TEMP TABLE second(a)",
-        "SELECT 1; ATTACH DATABASE ':memory:' AS second",
-    ] {
-        let error = sql(command).err().expect("write or ATTACH must fail");
-        assert!(
-            error.to_string().contains("not authoriz"),
-            "{command} => {error}"
-        );
-    }
-    let slow = query(
-        &profile,
-        Query::Sql {
-            statement: "WITH RECURSIVE big(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM big) SELECT sum(x) FROM big",
-            timeout: Duration::from_millis(5),
-        },
-        1,
-    );
-    assert!(slow.err().unwrap().to_string().contains("timeout"));
-    assert_eq!(
-        sql("SELECT count(*) FROM cpu_sample").unwrap().result["rows"],
-        json!([[1]])
     );
 }
 

@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::{Duration, Instant};
 
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row};
 use serde_json::{Map, Value, json};
@@ -80,17 +78,13 @@ pub enum Query<'a> {
         group: Group,
         min_delta_pct: f64,
     },
-    Sql {
-        statement: &'a str,
-        timeout: Duration,
-    },
 }
 
 pub fn query(path: &Path, query: Query<'_>, limit: usize) -> Result<QueryResult> {
     if limit == 0 {
         return Err("--limit must be positive".into());
     }
-    let mut profile = Profile::open(path)?;
+    let profile = Profile::open(path)?;
     let db = profile.connection();
     let quality = profile.quality()?;
     let primary = quality["primary_event"]
@@ -136,9 +130,6 @@ pub fn query(path: &Path, query: Query<'_>, limit: usize) -> Result<QueryResult>
             group,
             min_delta_pct,
         } => diff(&profile, &quality, head, by, group, min_delta_pct, limit)?,
-        Query::Sql { statement, timeout } => {
-            sql(profile.connection_mut(), statement, timeout, limit)?
-        }
     };
     Ok(QueryResult { quality, result })
 }
@@ -777,37 +768,13 @@ fn diff(
     )
 }
 
-fn authorize(context: AuthContext<'_>) -> Authorization {
-    use AuthAction::*;
-    match context.action {
-        Select | Recursive => Authorization::Allow,
-        // SQLite reports unqualified table reads without a database name when
-        // no columns are read, for example SELECT count(*) FROM cpu_sample.
-        Read { .. } if context.database_name.is_none_or(|name| name == "main") => {
-            Authorization::Allow
-        }
-        Function { function_name }
-            if !matches!(function_name, "load_extension" | "readfile" | "writefile") =>
-        {
-            Authorization::Allow
-        }
-        _ => Authorization::Deny,
-    }
-}
-
-fn sql(db: &mut Connection, sql: &str, timeout: Duration, limit: usize) -> Result<Value> {
-    if timeout.is_zero() {
-        return Err("--timeout-ms must be positive".into());
-    }
-    let start = Instant::now();
-    db.busy_timeout(timeout.min(Duration::from_millis(i32::MAX as u64)))?;
-    db.authorizer(Some(authorize))?;
-    db.progress_handler(1000, Some(move || start.elapsed() >= timeout))?;
-    let result = select_result(db, sql, [], limit);
-    if start.elapsed() >= timeout {
-        return Err(format!("SQL query exceeded the {} ms timeout", timeout.as_millis()).into());
-    }
-    result
+#[cfg(test)]
+pub(crate) fn test_select(path: &Path, statement: &str, limit: usize) -> Result<QueryResult> {
+    let profile = Profile::open(path)?;
+    register_totals(profile.connection())?;
+    let quality = profile.quality()?;
+    let result = select_result(profile.connection(), statement, [], limit)?;
+    Ok(QueryResult { quality, result })
 }
 
 fn bounded_limit(limit: usize) -> Result<i64> {
@@ -824,7 +791,7 @@ fn select_result(
 ) -> Result<Value> {
     let mut statement = db.prepare(sql)?;
     if !statement.readonly() || statement.column_count() == 0 {
-        return Err("prof sql accepts one read-only statement that returns rows".into());
+        return Err("expected a read-only statement that returns rows".into());
     }
     let columns = statement
         .column_names()

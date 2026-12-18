@@ -448,14 +448,12 @@ pub(crate) fn query(invocation: Request<ProfileQueryOption>) -> Result<()> {
     let mut event = None;
     let mut filter = None;
     let mut limit = match command {
-        "prof sql" => 500,
         "prof timeline" | "prof view" => 1024,
         _ => 20,
     };
     let (mut start_ns, mut end_ns, mut incident, mut html) = (None, None, None, None);
     let mut depth = 5;
     let mut min_delta_pct = 1.0;
-    let mut timeout = Duration::from_millis(5000);
     let mut json = false;
     for option in invocation.options {
         match option {
@@ -483,9 +481,6 @@ pub(crate) fn query(invocation: Request<ProfileQueryOption>) -> Result<()> {
             ProfileQueryOption::ProfRows(value) => limit = value.as_str().parse()?,
             ProfileQueryOption::ProfDepth(value) => depth = value.as_str().parse()?,
             ProfileQueryOption::ProfMinDeltaPct(value) => min_delta_pct = value.as_str().parse()?,
-            ProfileQueryOption::ProfTimeout(value) => {
-                timeout = Duration::from_millis(value.as_str().parse()?)
-            }
         }
     }
     if matches!(command, "prof timeline" | "prof view") {
@@ -531,10 +526,6 @@ pub(crate) fn query(invocation: Request<ProfileQueryOption>) -> Result<()> {
             by,
             group,
             min_delta_pct,
-        },
-        "prof sql" => Query::Sql {
-            statement: operand()?,
-            timeout,
         },
         _ => unreachable!("profile command catalog"),
     };

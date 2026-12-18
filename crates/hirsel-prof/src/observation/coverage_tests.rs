@@ -36,17 +36,7 @@ fn profile(dir: &tempfile::TempDir, name: &str, bytes: Option<Vec<u8>>) -> std::
 }
 
 fn rows(path: &Path, sql: &str) -> serde_json::Value {
-    query(
-        path,
-        Query::Sql {
-            statement: sql,
-            timeout: std::time::Duration::from_secs(2),
-        },
-        20,
-    )
-    .unwrap()
-    .result["rows"]
-        .clone()
+    crate::query::test_select(path, sql, 20).unwrap().result["rows"].clone()
 }
 
 #[test]

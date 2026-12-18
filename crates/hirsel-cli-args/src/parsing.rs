@@ -34,12 +34,7 @@ impl<T: Clone + std::fmt::Debug + Sync> CommandSchema for Schema<T> {
                 request.arguments.extend(arguments);
                 break;
             }
-            let sql_comment = matches!(self.positionals, Positionals::Sql)
-                && argument.starts_with("--")
-                && argument.chars().any(char::is_whitespace)
-                && request.positional.is_some()
-                && request.arguments.is_empty();
-            if argument.starts_with('-') && !sql_comment {
+            if argument.starts_with('-') {
                 let mut attached = None;
                 let option = self
                     .options
@@ -148,10 +143,7 @@ impl<T: Clone + std::fmt::Debug + Sync> CommandSchema for Schema<T> {
                 request.positional = Some(argument);
             } else if matches!(self.positionals, Positionals::Many)
                 || request.arguments.is_empty()
-                    && matches!(
-                        self.positionals,
-                        Positionals::Pair | Positionals::OneOrPair | Positionals::Sql
-                    )
+                    && matches!(self.positionals, Positionals::Pair | Positionals::OneOrPair)
             {
                 request.arguments.push(argument);
             } else {
@@ -201,7 +193,6 @@ impl<T: Clone + std::fmt::Debug + Sync> CommandSchema for Schema<T> {
             Positionals::Pair => "pair",
             Positionals::OneOrPair => "one_or_pair",
             Positionals::Many => "many",
-            Positionals::Sql => "sql",
             Positionals::Tail => "guest_tail",
         };
         json!({"options": describe_options(self.options), "operands": operands})

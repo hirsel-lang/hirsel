@@ -302,7 +302,6 @@ pub(super) enum Positionals {
     Many,
     Operation,
     Tail,
-    Sql,
 }
 
 pub(super) trait CommandSchema: std::fmt::Debug + Sync {

@@ -133,16 +133,9 @@ fn linked_waits_keep_all_latest_ends_and_charge_shared_work_once() {
         assert_eq!(report.quality["runtime_memory_lost"], 1);
         assert_eq!(report.quality["runtime_joins_lost"], 1);
         let sql = |statement| {
-            query(
-                &path,
-                Query::Sql {
-                    statement,
-                    timeout: std::time::Duration::from_secs(5),
-                },
-                50,
-            )
-            .unwrap()
-            .result
+            crate::query::test_select(&path, statement, 50)
+                .unwrap()
+                .result
         };
         let waits = sql(include_str!("linked_waits.sql"));
         assert_eq!(report.result["linked_waits"], waits);

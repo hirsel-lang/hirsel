@@ -99,8 +99,6 @@ mod tests {
 
     #[test]
     fn task_wait_chain_round_trips_exact_timestamps() {
-        use std::time::Duration;
-
         use crate::profile::{Profile, ProfileWriter, RunMeta, Timestamp};
         use crate::query::{Query, query};
 
@@ -261,16 +259,9 @@ mod tests {
                 }
             );
             let sql = |statement| {
-                query(
-                    &path,
-                    Query::Sql {
-                        statement,
-                        timeout: Duration::from_secs(5),
-                    },
-                    20,
-                )
-                .unwrap()
-                .result
+                crate::query::test_select(&path, statement, 20)
+                    .unwrap()
+                    .result
             };
             let report = sql(
                 "SELECT start_ns,end_ns,depth,task_id,state,boundary,u64_elapsed(end_ns,start_ns)
