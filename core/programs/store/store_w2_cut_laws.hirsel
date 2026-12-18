@@ -1,0 +1,1078 @@
+// W2 cut sweep over the simulated disk. A scenario's init phase builds its
+// store on a fresh disk. An uncut run of its write phase records the trace of
+// writes and barriers it serves. The write phase then runs once per cut k:
+// the mount refuses the k-th write or barrier and every operation after it,
+// and a power cut keeps only what was synced. The read phase reopens that
+// image and requires the new state when the write acknowledged, and the old
+// state or a prefix of the new one otherwise. The sweep ends at the first k
+// past the write's last operation, and that uncut run must acknowledge.
+//
+// Trace equivalence. The journal writer batches commits on its own task, so
+// how many raw writes carry one journal append varies from run to run. Each
+// trace is folded: a run of consecutive writes to one journal file `j-N`
+// becomes one step holding its total bytes and its byte range. Every run's
+// folded trace must equal the uncut folded trace step for step up to its
+// cut, every other op exact with its path and byte range, and the cut op
+// must be the next step or the next write of a journal step the run has only
+// partly written. A cut past the end of the folded trace fails the law. The
+// one relaxation is that the raw number of journal writes is not pinned. The
+// removes that close issues concurrently after its last barrier are compared
+// as a multiset. Every raw k is cut until a run comes back uncut, and a step
+// that a run with fewer journal writes skipped is cut again at its raw index
+// in that run. At the last barrier after the last journal step, the journal
+// files must hold the same bytes in two independently batched runs.
+
+// Each phase run gets a fresh generator, so the runs make the same choices.
+const W2_SEED: u64 = 7
+
+const W2_ROOM: u64 = 33554432
+
+// The refusal scenario commits a 1 MiB row.
+const W2_REFUSAL_ROOM: u64 = 67108864
+
+const W2_TIERED_ROOM: u64 = 268435456
+
+const W2_WIDE_PORT: u64 = 2097152
+
+// A step a run skipped is retaken at most this many times in one sweep.
+const W2_RETAKES: u64 = 64
+
+// One step of a folded write trace; `first` is the raw index of its first op.
+type W2Step: send {
+    op: String,
+    path: String,
+    journal: bool,
+    from: u64,
+    to: u64,
+    size: u64,
+    first: u64
+}
+
+// One write run under a gate: the ops it served, where it was cut, whether it
+// acknowledged, and the image it stopped with.
+type W2Run {
+    served: List[std.sim.fs.ServedOp],
+    at: Option[std.sim.fs.GateStop],
+    acked: bool,
+    image: std.sim.fs.Fs
+}
+
+type W2Gate {
+    root: Dir,
+    server: Task[std.sim.fs.Fs],
+    arm: Sender[std.sim.fs.ServeGate],
+    counts: Latest[std.sim.fs.GateCounts]
+}
+
+// A cut fails the write phase and poisons its handle, so the handle skips the
+// teardown check; the read phase verifies the store that recovers.
+fn w2_unverified[T](mut db: Db, take ran: Result[T, Error]) -> Result[T, Error] {
+    if result.is_err(ran) {
+        allow_unverified_teardown(mut db)
+    }
+    take ran
+}
+
+fn w2_text(scenario: String, what: String, e: Error) -> String {
+    "W2 \(scenario) \(what) returned \(csim_error_name(e))"
+}
+
+// A mount whose port carries a whole-file read of the largest file the
+// scenario writes: the refusal scenario's 1 MiB row.
+fn w2_mount(
+    tasks: Tasks,
+    c: Clock,
+    take image: std.sim.fs.Fs,
+    take plan: std.sim.world.Plan,
+    room: u64,
+    take tap: Option[SimDiskTap],
+) -> (Dir, Task[std.sim.fs.Fs]) waits {
+    let port = if room > W2_ROOM { W2_WIDE_PORT } else { SIM_DISK_PORT_BYTES }
+    sim_disk_mount_port(tasks, c, take image, take plan, port, room, take tap)
+}
+
+fn w2_room(scenario: String) -> u64 {
+    if scenario == "hot-index-build" {
+        W2_TIERED_ROOM
+    } else if scenario == "refusal" {
+        W2_REFUSAL_ROOM
+    } else {
+        W2_ROOM
+    }
+}
+
+fn w2_publication_open(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    create: bool,
+) -> Result[Db, Error] waits {
+    let mut options = csim_publication_options()
+    options.create = create
+    open_funded(tasks, d, c, r, options)
+}
+
+fn w2_publication_init(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    releasing: bool,
+) -> Result[u64, String] waits {
+    let what = "publication init"
+    let mut db = w2_publication_open(d, c, r, tasks, true) ?=> |e| w2_text(what, "open", e)
+    let sid = identity(db)
+    let shared = b"shared object in both closures"
+    let held = csim_publication_retain(mut db, b"first", shared) ?=> |e| w2_text(what, "retain", e)
+    if held != PublicationHold(store: sid, version: 1) {
+        return Error("W2 publication init: the first retain held another version")
+    }
+    let mut account = 0u64
+    if releasing {
+        let also = csim_publication_retain(mut db, b"second", shared)
+            ?=> |e| w2_text(what, "second retain", e)
+        if also != PublicationHold(store: sid, version: 2) {
+            return Error("W2 publication init: the second retain held another version")
+        }
+    } else {
+        account = accounts(db).logical
+    }
+    close(take db) ?=> |e| w2_text(what, "close", e)
+    Ok(account)
+}
+
+fn w2_publication_write(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    releasing: bool,
+) -> Result[bool, String] waits {
+    let what = "publication write"
+    let mut db = match w2_publication_open(d, c, r, tasks, false) {
+        Ok(take opened) => take opened,
+        Error(Io(_)) | Error(Poisoned(_)) => return Ok(false),
+        Error(e) => return Error(w2_text(what, "open", e)),
+    }
+    let sid = identity(db)
+    if releasing {
+        match release_publication(mut db, PublicationHold(store: sid, version: 1)) {
+            Ok(()) => (),
+            Error(Store(Io(_))) | Error(Store(Poisoned(_))) => {
+                allow_unverified_teardown(mut db)
+                return Ok(false)
+            },
+            Error(_) => return Error("W2 publication write: release refused"),
+        }
+    } else {
+        let held = match csim_publication_retain(mut db, b"second", b"shared object in both closures") {
+            Ok(accepted) => accepted,
+            Error(Io(_)) | Error(Poisoned(_)) => {
+                allow_unverified_teardown(mut db)
+                return Ok(false)
+            },
+            Error(e) => return Error(w2_text(what, "retain", e)),
+        }
+        if held != PublicationHold(store: sid, version: 2) {
+            return Error("W2 publication write: the retain held another version")
+        }
+    }
+    // The operation returned, so it is acknowledged whatever close reports.
+    match close(take db) {
+        Ok(()) | Error(Io(_)) | Error(Poisoned(_)) => Ok(true),
+        Error(e) => Error(w2_text(what, "close", e)),
+    }
+}
+
+fn w2_publication_read(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    releasing: bool,
+    required_new: bool,
+    account: u64,
+) -> Result[(), String] waits {
+    let what = "publication read"
+    let db = w2_publication_open(d, c, r, tasks, false) ?=> |e| w2_text(what, "open", e)
+    let sid = identity(db)
+    let first = PublicationHold(store: sid, version: 1)
+    let second = PublicationHold(store: sid, version: 2)
+    let shared = b"shared object in both closures"
+    let held = if releasing {
+        let removed = match export_publication(db, first) {
+            Error(RevisionUnknown) => true,
+            _ => false,
+        }
+        csim_publication_read(db, second, b"second", shared)
+            && (removed || (!required_new && csim_publication_read(db, first, b"first", shared)))
+    } else {
+        let absent = match export_publication(db, second) {
+            Error(RevisionUnknown) => true,
+            _ => false,
+        }
+        let settled = accounts(db).logical
+        let correct = if required_new {
+            csim_publication_read(db, second, b"second", shared) && settled > account
+        } else {
+            absent && settled == account
+        }
+        csim_publication_read(db, first, b"first", shared) && correct
+    }
+    if !held {
+        return Error("W2 publication read: the reopened store holds neither required publication state")
+    }
+    close(take db) ?=> |e| w2_text(what, "close", e)
+    Ok(())
+}
+
+// Returns the publication account the read phase compares against, zero for
+// every other scenario.
+fn w2_init(d: Dir, c: Clock, r: Random, tasks: Tasks, scenario: String) -> Result[u64, String] waits {
+    if scenario == "publication-retain" || scenario == "publication-release" {
+        return w2_publication_init(d, c, r, tasks, scenario == "publication-release")
+    }
+    let ran = if scenario == "genesis" {
+        Ok(())
+    } else if scenario == "install" {
+        crash_install_init(d, c, r, tasks)
+    } else if scenario == "catch-up" {
+        lcu_crash_init(d, c, r, tasks)
+    } else if scenario == "hot-index-build" {
+        l102_crash_init(d, c, r, tasks)
+    } else if scenario == "index-build" {
+        index_build_init(d, c, r, tasks)
+    } else if scenario == "read-only" {
+        disk_crash_init(d, c, r, tasks, "checkpoint")
+    } else {
+        disk_crash_init(d, c, r, tasks, scenario)
+    }
+    match take ran {
+        Ok(()) => Ok(0),
+        Error(e) => Error(w2_text(scenario, "init", e)),
+    }
+}
+
+// True when the write phase acknowledged.
+fn w2_write(d: Dir, c: Clock, r: Random, tasks: Tasks, scenario: String) -> Result[bool, String] waits {
+    if scenario == "publication-retain" || scenario == "publication-release" {
+        return w2_publication_write(d, c, r, tasks, scenario == "publication-release")
+    }
+    if scenario == "install" {
+        return Ok(result.is_ok(crash_install_write(d, c, r, tasks)))
+    }
+    let ran = if scenario == "catch-up" {
+        lcu_crash_write(d, c, r, tasks)
+    } else if scenario == "hot-index-build" {
+        l102_index_crash_write(d, c, r, tasks)
+    } else if scenario == "index-build" {
+        index_build_write(d, c, r, tasks)
+    } else if scenario == "read-only" {
+        match disk_crash_torn_manifest(d) {
+            Error(Poisoned(_)) => return Error("W2 read-only write: the torn MANIFEST publish poisoned"),
+            other => other,
+        }
+    } else {
+        disk_crash_write(d, c, r, tasks, scenario)
+    }
+    match take ran {
+        Ok(()) => Ok(true),
+        Error(Io(_)) | Error(Poisoned(_)) => Ok(false),
+        Error(e) => Error(w2_text(scenario, "write", e)),
+    }
+}
+
+fn w2_read(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    scenario: String,
+    required_new: bool,
+    account: u64,
+) -> Result[(), String] waits {
+    if scenario == "publication-retain" || scenario == "publication-release" {
+        return w2_publication_read(
+            d,
+            c,
+            r,
+            tasks,
+            scenario == "publication-release",
+            required_new,
+            account,
+        )
+    }
+    if scenario == "read-only" {
+        disk_crash_read_only(d, c, required_new) ?=> |e| w2_text(scenario, "read", e)
+        return Ok(())
+    }
+    let held = if scenario == "install" {
+        crash_install_read(d, c, r, tasks, required_new)
+    } else if scenario == "catch-up" {
+        lcu_crash_read(d, c, r, tasks, required_new)
+    } else if scenario == "hot-index-build" {
+        l102_index_crash_read(d, c, r, tasks, required_new)
+    } else if scenario == "index-build" {
+        index_build_read(d, c, r, tasks, required_new)
+    } else {
+        disk_crash_read(d, c, r, tasks, scenario, required_new)
+    }
+    match take held {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let wanted = if required_new {
+                "the new state"
+            } else {
+                "the old state or a prefix of the new one"
+            }
+            Error("W2 \(scenario) read: the reopened store does not hold \(wanted)")
+        },
+        Error(e) => Error(w2_text(scenario, "read", e)),
+    }
+}
+
+fn w2_gate(tasks: Tasks, c: Clock, take image: std.sim.fs.Fs, room: u64) -> W2Gate waits {
+    let (tx, rx): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(1)
+    let (
+        arm,
+        commands,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(2)
+    let counts = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let (
+        root,
+        server,
+    ) = w2_mount(
+        tasks,
+        c,
+        take image,
+        std.sim.world.plan(42),
+        room,
+        Some(FaultsGated(take tx, take commands, latest.handle(counts))),
+    )
+    drop(take rx)
+    W2Gate(root: take root, server: take server, arm: take arm, counts: take counts)
+}
+
+fn w2_arm(arm: Sender[std.sim.fs.ServeGate], k: u64, scope: std.sim.fs.GateScope) -> Receiver[bool] {
+    let (fired, hit): (Sender[bool], Receiver[bool]) = channel.new(1)
+    assert(result.is_ok(channel.try_send(arm, ArmStop(after: k, scope, fired: take fired))))
+    take hit
+}
+
+// The two MANIFEST slots of an image, None for a slot that does not exist.
+fn w2_manifests(
+    tasks: Tasks,
+    c: Clock,
+    image: std.sim.fs.Fs,
+    room: u64,
+) -> (Option[Bytes], Option[Bytes]) waits {
+    let (d, server) = w2_mount(tasks, c, clone(image), std.sim.world.plan(1), room, None)
+    let a = result.ok(manifest.disk_read_file(d, "MANIFEST.a", room))
+    let b = result.ok(manifest.disk_read_file(d, "MANIFEST.b", room))
+    let _ = sim_disk_unmount(take d, take server)
+    (take a, take b)
+}
+
+// Runs the read phase on `image`. A read-only open must not change a file or
+// a name; directory and file barriers are allowed.
+fn w2_check(
+    tasks: Tasks,
+    c: Clock,
+    image: std.sim.fs.Fs,
+    scenario: String,
+    required_new: bool,
+    account: u64,
+) -> Result[(), String] waits {
+    let (sent, trace): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel
+        .new(1)
+    let (
+        d,
+        server,
+    ) = w2_mount(
+        tasks,
+        c,
+        clone(image),
+        std.sim.world.plan(2),
+        w2_room(scenario),
+        Some(IoOrder(take sent)),
+    )
+    let read = w2_read(d, c, provide.random(W2_SEED), tasks, scenario, required_new, account)
+    let _ = sim_disk_unmount(take d, take server)
+    read?
+    if scenario == "read-only" {
+        for event in result.unwrap(channel.receive(trace)) {
+            match event {
+                FileChanged(_) | Renamed(..) => return Error("W2 read-only read: the read-only open changed the disk"),
+                _ => (),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn w2_is_journal(op: String, path: String) -> bool {
+    op == "write" && string.starts_with(path, "/j-") && !string.ends_with(path, ".end")
+}
+
+fn w2_is_barrier(op: String) -> bool {
+    op == "sync" || op == "sync_dir" || op == "rename"
+}
+
+// Folds each run of consecutive writes to one journal file into one step.
+fn w2_fold(ops: List[std.sim.fs.ServedOp]) -> List[W2Step] {
+    let mut steps: List[W2Step] = list.new()
+    let n = list.len(ops)
+    let mut i = 0u64
+    loop forever {
+        if i >= n {
+            break
+        }
+        let journal = w2_is_journal(ops[i].stop.op, ops[i].stop.path)
+        let mut from = ops[i].at
+        let mut to = ops[i].at + ops[i].len
+        let mut size = ops[i].len
+        let mut j = i + 1
+        if journal {
+            loop forever {
+                if j >= n || ops[j].stop.path != ops[i].stop.path || !w2_is_journal(ops[j].stop.op, ops[j].stop.path) {
+                    break
+                }
+                from = order.min(from, ops[j].at)
+                to = order.max(to, ops[j].at + ops[j].len)
+                size += ops[j].len
+                j += 1
+            }
+        }
+        list.push(
+            mut steps,
+            W2Step(
+                op: clone(ops[i].stop.op),
+                path: clone(ops[i].stop.path),
+                journal,
+                from,
+                to,
+                size,
+                first: i,
+            ),
+        )
+        i = j
+    }
+    take steps
+}
+
+fn w2_same(a: W2Step, b: W2Step) -> bool {
+    a.journal == b.journal && a.op == b.op && a.path == b.path && a.from == b.from && a.to == b.to && a.size == b.size
+}
+
+fn w2_show(s: W2Step) -> String {
+    "\(s.op) \(s.path) [\(s.from), \(s.to)) \(s.size) bytes"
+}
+
+// The index of the first of the removes that end the trace.
+fn w2_tail(steps: List[W2Step]) -> u64 {
+    let mut t = list.len(steps)
+    loop forever {
+        if t == 0 || steps[t - 1].op != "remove" {
+            break
+        }
+        t -= 1
+    }
+    t
+}
+
+// Marks and returns the first unmarked closing remove of `path`.
+fn w2_take_tail(reference: List[W2Step], tail: u64, mut used: List[bool], op: String, path: String) -> Option[u64] {
+    for i in tail .. list.len(reference) {
+        if !used[i - tail] && reference[i].op == op && reference[i].path == path {
+            used[i - tail] = true
+            return Some(i)
+        }
+    }
+    None
+}
+
+// One write run from `initial`. The mount records every write and barrier it
+// serves and, when `scope` is set, refuses the k-th op in that scope and every
+// op after it.
+fn w2_run(
+    tasks: Tasks,
+    c: Clock,
+    initial: std.sim.fs.Fs,
+    scenario: String,
+    k: u64,
+    scope: Option[std.sim.fs.GateScope],
+) -> Result[W2Run, String] waits {
+    let W2Gate(
+        root: take root,
+        server: take server,
+        arm: take arm,
+        counts: _,
+    ) = w2_gate(tasks, c, clone(initial), w2_room(scenario))
+    assert(result.is_ok(channel.try_send(arm, Record(scope: WriteOrBarrier))))
+    let hit = match scope {
+        Some(s) => Some(w2_arm(arm, k, s)),
+        None => None,
+    }
+    let acked = w2_write(root, c, provide.random(W2_SEED), tasks, scenario)?
+    let image = sim_disk_unmount(take root, take server)
+    let at = match hit {
+        Some(take h) => csim_stopped(image, h, k),
+        None => {
+            assert(option.is_none(std.sim.fs.stopped_at(image)))
+            None
+        },
+    }
+    Ok(W2Run(served: std.sim.fs.served_ops(image), at: take at, acked, image: take image))
+}
+
+// Checks a run's folded trace against the uncut one and returns the step the
+// run was cut at, None when the run was not cut, with the run's own steps.
+// With `raw` set, the run must have served exactly that many writes and
+// barriers before its cut.
+fn w2_place(
+    reference: List[W2Step],
+    tail: u64,
+    run: W2Run,
+    label: String,
+    raw: Option[u64],
+) -> Result[(Option[u64], List[W2Step]), String] {
+    if let Some(k) = raw {
+        if option.is_some(run.at) && list.len(run.served) != k {
+            return Error("\(label): \(list.len(run.served)) writes and barriers served before the cut")
+        }
+    }
+    let steps = w2_fold(run.served)
+    let n = list.len(steps)
+    let mut used: List[bool] = list.new()
+    for _ in tail .. list.len(reference) {
+        list.push(mut used, false)
+    }
+    // A cut at a journal write that continues the run's last journal step.
+    let continues = match run.at {
+        Some(stop) => n > 0 && w2_is_journal(stop.op, stop.path) && steps[n - 1].journal && steps[n - 1].path == stop.path,
+        None => false,
+    }
+    for i in 0u64 .. n {
+        if i >= tail {
+            if option.is_none(w2_take_tail(reference, tail, mut used, steps[i].op, steps[i].path)) {
+                return Error("\(label): step \(i) \(w2_show(steps[i])) is not one of the closing removes")
+            }
+        } else if continues && i + 1 == n {
+            let r = reference[i]
+            let short = r.journal && r.path == steps[i].path && r.from == steps[i].from && steps[i].to <= r.to && steps[i].size < r.size
+            if !short {
+                return Error("\(label): partial step \(i) \(w2_show(steps[i])), uncut \(w2_show(r))")
+            }
+        } else if !w2_same(steps[i], reference[i]) {
+            return Error("\(label): step \(i) is \(w2_show(steps[i])), uncut \(w2_show(reference[i]))")
+        }
+    }
+    let Some(stop) = view run.at else {
+        if n != list.len(reference) {
+            return Error("\(label): the uncut run folds to \(n) steps, the first uncut run to \(list.len(reference))")
+        }
+        return Ok((None, take steps))
+    }
+    if continues {
+        return Ok((Some(n - 1), take steps))
+    }
+    if n >= list.len(reference) {
+        return Error("\(label): cut at \(stop.op) \(stop.path) past the end of the uncut trace")
+    }
+    if n >= tail {
+        let Some(at) = w2_take_tail(reference, tail, mut used, stop.op, stop.path) else {
+            return Error("\(label): cut at \(stop.op) \(stop.path), not one of the closing removes")
+        }
+        return Ok((Some(at), take steps))
+    }
+    if reference[n].op != stop.op || reference[n].path != stop.path {
+        return Error("\(label): cut at \(stop.op) \(stop.path), uncut step \(n) is \(w2_show(reference[n]))")
+    }
+    Ok((Some(n), take steps))
+}
+
+// The raw index in a run of the reference step `q`.
+fn w2_raw(reference: List[W2Step], tail: u64, steps: List[W2Step], q: u64) -> u64 {
+    if q < tail {
+        return steps[q].first
+    }
+    for i in tail .. list.len(steps) {
+        if steps[i].op == reference[q].op && steps[i].path == reference[q].path {
+            return steps[i].first
+        }
+    }
+    fail("closing remove missing from a run that passed it")
+}
+
+// The whole file `name`, None when it does not open. Reads go in chunks that
+// fit the mount's port.
+fn w2_file(d: Dir, name: String) -> Option[Bytes] waits {
+    let mut file = match host.open(d, name, Read) {
+        Ok(take f) => take f,
+        Error(_) => return None,
+    }
+    let mut all: Bytes = list.new()
+    loop forever {
+        let mut chunk: Bytes = list.with_capacity(131072)
+        let n = result.unwrap(host.read_at(mut file, list.len(all), mut chunk))
+        if n == 0 {
+            break
+        }
+        list.append(mut all, chunk)
+    }
+    let _ = host.close(take file)
+    Some(take all)
+}
+
+// The bytes of every journal file in the folded trace, as the image holds
+// them after a power cut that keeps every landed write.
+fn w2_journals(
+    tasks: Tasks,
+    c: Clock,
+    image: std.sim.fs.Fs,
+    reference: List[W2Step],
+    room: u64,
+) -> List[Option[Bytes]] waits {
+    let kept = csim_persist(image, true)
+    let (d, server) = w2_mount(tasks, c, take kept, std.sim.world.plan(1), room, None)
+    let mut files: List[Option[Bytes]] = list.new()
+    for i in 0u64 .. list.len(reference) {
+        if reference[i].journal {
+            let Some(name) = string.strip_prefix(reference[i].path, "/") else {
+                fail("journal path without a leading slash")
+            }
+            list.push(mut files, w2_file(d, name))
+        }
+    }
+    let _ = sim_disk_unmount(take d, take server)
+    take files
+}
+
+// Sweeps shard `shard` of `shards`: the cuts that land on the steps of the
+// folded uncut trace from `steps * shard / shards` to just before
+// `steps * (shard + 1) / shards`. The last shard ends with the uncut run.
+// Returns the number of steps in the folded uncut trace.
+fn w2_sweep(tasks: Tasks, scenario: String, shard: u64, shards: u64) -> Result[u64, String] waits {
+    let (c, _) = provide.clock(0, 0)
+    let room = w2_room(scenario)
+    let (d, server) = w2_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), room, None)
+    let initiated = w2_init(d, c, provide.random(W2_SEED), tasks, scenario)
+    let initial = sim_disk_unmount(take d, take server)
+    let account = initiated?
+    let uncut = w2_run(tasks, c, initial, scenario, 0, None)?
+    if !uncut.acked {
+        return Error("W2 \(scenario): the uncut write did not acknowledge")
+    }
+    let reference = w2_fold(uncut.served)
+    let tail = w2_tail(reference)
+    let steps = list.len(reference)
+    let low = steps * shard / shards
+    let high = steps * (shard + 1) / shards
+    let last = shard + 1 == shards
+    // The last barrier after the last journal step, and its index among
+    // barriers and renames, which journal batching does not move.
+    let mut last_journal: Option[u64] = None
+    for i in 0u64 .. tail {
+        if reference[i].journal {
+            last_journal = Some(i)
+        }
+    }
+    let mut seal: Option[(u64, u64)] = None
+    if let Some(j) = last_journal {
+        let mut barriers = 0u64
+        for i in 0u64 .. tail {
+            if w2_is_barrier(reference[i].op) {
+                if i > j {
+                    seal = Some((i, barriers))
+                }
+                barriers += 1
+            }
+        }
+        if option.is_none(seal) {
+            return Error("W2 \(scenario): no barrier follows the last journal write")
+        }
+    }
+    let sealed = match seal {
+        Some((at, barrier)) if at >= low && at < high => {
+            let run = w2_run(tasks, c, initial, scenario, barrier, Some(BarriersAndRenames))?
+            let (placed, _) = w2_place(reference, tail, run, "W2 \(scenario) seal run", None)?
+            if placed != Some(at) {
+                return Error("W2 \(scenario): the seal run stopped away from step \(at)")
+            }
+            Some(w2_journals(tasks, c, run.image, reference, room))
+        },
+        _ => None,
+    }
+    let watched = scenario == "read-only" || scenario == "publication-retain"
+    let before = if watched {
+        Some(w2_manifests(tasks, c, initial, room))
+    } else {
+        None
+    }
+    let mut covered: List[bool] = list.new()
+    for _ in 0u64 .. steps {
+        list.push(mut covered, false)
+    }
+    let mut sealed_checked = option.is_none(sealed)
+    let mut retakes = 0u64
+    let mut k = if low < steps { w2_raw(reference, tail, reference, low) } else { 0 }
+    loop forever {
+        let run = w2_run(tasks, c, initial, scenario, k, Some(WriteOrBarrier))?
+        let label = "W2 \(scenario) cut \(k)"
+        let (placed, run_steps) = w2_place(reference, tail, run, label, Some(k))?
+        let crashed = csim_persist(run.image, false)
+        let mut required_new = run.acked
+        if let Some((a, b)) = view before {
+            let (after_a, after_b) = w2_manifests(tasks, c, crashed, room)
+            let replaced = (if after_a != a { 1u64 } else { 0 }) + (if after_b != b { 1u64 } else { 0 })
+            if scenario == "read-only" {
+                required_new = run.acked || replaced == 2
+            } else {
+                if run.acked && replaced == 0 {
+                    return Error("\(label): acknowledged before its MANIFEST was durable")
+                }
+                required_new = replaced != 0
+            }
+        }
+        w2_check(tasks, c, crashed, scenario, required_new, account)
+            ?=> |e| "\(e) after cut \(k)"
+        let reached = match placed {
+            Some(p) => {
+                covered[p] = true
+                if let Some((at, _)) = seal {
+                    if p == at && !sealed_checked {
+                        let files = w2_journals(tasks, c, run.image, reference, room)
+                        if Some(files) != sealed {
+                            return Error("\(label): the journal files at the last barrier differ from another run's")
+                        }
+                        sealed_checked = true
+                    }
+                }
+                p
+            },
+            None => {
+                if !run.acked {
+                    return Error("W2 \(scenario): the uncut write did not acknowledge")
+                }
+                steps
+            },
+        }
+        // A run with fewer journal writes than the run before it can land
+        // past a step no cut has taken; retake that step at its raw index.
+        let mut skipped: Option[u64] = None
+        for q in low .. order.min(reached, high) {
+            if !covered[q] && option.is_none(skipped) {
+                skipped = Some(q)
+            }
+        }
+        if let Some(q) = skipped {
+            retakes += 1
+            if retakes > W2_RETAKES {
+                return Error("W2 \(scenario): step \(q) \(w2_show(reference[q])) was skipped \(W2_RETAKES) times")
+            }
+            k = w2_raw(reference, tail, run_steps, q)
+            continue
+        }
+        if option.is_none(placed) || (!last && reached >= high) {
+            if !sealed_checked {
+                return Error("W2 \(scenario): no cut compared the journal files at the last barrier")
+            }
+            return Ok(steps)
+        }
+        k += 1
+    }
+}
+
+// Injects one EIO at every write and barrier of the checkpoint write phase,
+// and at the first open of each MANIFEST slot when the store reopens. The run
+// that took the EIO must not acknowledge, the EIO must be delivered exactly
+// once, and the reopened store holds the old state or a prefix of the new
+// one. The write phase must publish a MANIFEST slot by rename and remove a
+// file after it, or the cases miss the publish window.
+fn w2_eio(tasks: Tasks) -> Result[u64, String] waits {
+    let scenario = "checkpoint"
+    let (c, _) = provide.clock(0, 0)
+    let (d, server) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), W2_ROOM)
+    let initiated = w2_init(d, c, provide.random(W2_SEED), tasks, scenario)
+    let initial = sim_disk_unmount(take d, take server)
+    initiated?
+    // Gating at `arm` serves sites 0 .. arm - 1 and reports site `arm`, so a
+    // site mutates when the next run served one more write or barrier.
+    let mut sites: List[(u64, std.sim.fs.GateStop)] = list.new()
+    let mut writes_before = 0u64
+    let mut prev: Option[std.sim.fs.GateStop] = None
+    let mut arm = 0u64
+    loop forever {
+        let W2Gate(
+            root: take root,
+            server: take server,
+            arm: take gate,
+            counts: take counts,
+        ) = w2_gate(tasks, c, clone(initial), W2_ROOM)
+        let hit = w2_arm(gate, arm, AllOps)
+        let _ = w2_write(root, c, provide.random(W2_SEED), tasks, scenario)?
+        let stopped = sim_disk_unmount(take root, take server)
+        let writes = latest.read(counts).writes
+        let at = std.sim.fs.stopped_at(stopped)
+        let _ = channel.try_receive(hit)
+        if writes > writes_before {
+            let Some(op) = replace(mut prev, None) else {
+                return Error("W2 checkpoint: a write was served before the first site")
+            }
+            list.push(mut sites, (arm - 1, take op))
+        }
+        writes_before = writes
+        let Some(stop) = take at else {
+            break
+        }
+        prev = Some(take stop)
+        arm += 1
+    }
+    let mut renamed = false
+    let mut removed = false
+    for (_, op) in view sites {
+        if op.op == "rename"
+            && (string.ends_with(op.path, "/MANIFEST.a") || string.ends_with(op.path, "/MANIFEST.b")) {
+            renamed = true
+        } else if renamed && op.op == "remove" {
+            removed = true
+        }
+    }
+    if !removed {
+        return Error("W2 checkpoint: no MANIFEST rename and removal after it among the write sites")
+    }
+    for (site, _) in view sites {
+        w2_eio_case(tasks, c, initial, site)?
+    }
+    Ok(list.len(sites) + w2_eio_reopen(tasks, c, initial)?)
+}
+
+fn w2_drain(rx: Receiver[std.sim.world.Receipt]) -> u64 {
+    let mut n = 0u64
+    loop forever {
+        let Ok(receipt) = channel.try_receive(rx) else {
+            break
+        }
+        if let Some(Eio) = receipt.fault {
+            n += 1
+        }
+    }
+    n
+}
+
+fn w2_eio_case(
+    tasks: Tasks,
+    c: Clock,
+    initial: std.sim.fs.Fs,
+    site: u64,
+) -> Result[(), String] waits {
+    let mut plan = std.sim.world.plan(3)
+    std.sim.world.script(mut plan, site, Eio)
+    let (tx, rx): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(4096)
+    let (d, server) = sim_disk_mount_tapped(tasks, c, clone(initial), take plan, W2_ROOM, Some(take tx))
+    let acked = w2_write(d, c, provide.random(W2_SEED), tasks, "checkpoint")?
+    let image = sim_disk_unmount(take d, take server)
+    let delivered = w2_drain(rx)
+    if delivered != 1 {
+        return Error("W2 checkpoint EIO at site \(site): delivered \(delivered) times")
+    }
+    if acked {
+        return Error("W2 checkpoint EIO at site \(site): the write acknowledged after its injected EIO")
+    }
+    w2_check(tasks, c, csim_persist(image, false), "checkpoint", false, 0)
+        ?=> |e| "\(e) after EIO at site \(site)"
+    Ok(())
+}
+
+fn w2_eio_reopen(tasks: Tasks, c: Clock, initial: std.sim.fs.Fs) -> Result[u64, String] waits {
+    let (d, server) = sim_disk_mount(tasks, c, clone(initial), std.sim.world.plan(4), W2_ROOM)
+    let acked = w2_write(d, c, provide.random(W2_SEED), tasks, "checkpoint")?
+    let written = csim_persist(sim_disk_unmount(take d, take server), false)
+    if !acked {
+        return Error("W2 checkpoint: the uncut write did not acknowledge")
+    }
+    let mut cases = 0u64
+    let mut seen_a = false
+    let mut seen_b = false
+    let mut site = 0u64
+    loop forever {
+        let W2Gate(
+            root: take root,
+            server: take server,
+            arm: take arm,
+            counts: _,
+        ) = w2_gate(tasks, c, clone(written), W2_ROOM)
+        let hit = w2_arm(arm, site, AllOps)
+        let _ = open_funded(tasks, root, c, provide.random(W2_SEED), disk_crash_options("checkpoint"))
+        let stopped = sim_disk_unmount(take root, take server)
+        let _ = channel.try_receive(hit)
+        let Some(stop) = std.sim.fs.stopped_at(stopped) else {
+            break
+        }
+        let slot_a = stop.op == "open" && string.ends_with(stop.path, "/MANIFEST.a") && !seen_a
+        let slot_b = stop.op == "open" && string.ends_with(stop.path, "/MANIFEST.b") && !seen_b
+        if slot_a || slot_b {
+            seen_a = seen_a || slot_a
+            seen_b = seen_b || slot_b
+            let mut plan = std.sim.world.plan(5)
+            std.sim.world.script(mut plan, site, Eio)
+            let (tx, rx): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel
+                .new(4096)
+            let (
+                faulted,
+                reboot,
+            ) = sim_disk_mount_tapped(tasks, c, clone(written), take plan, W2_ROOM, Some(take tx))
+            let opened = open_funded(tasks, faulted, c, provide.random(W2_SEED), disk_crash_options("checkpoint"))
+            let refused = match take opened {
+                Error(Io(_)) => true,
+                _ => false,
+            }
+            let after = csim_persist(sim_disk_unmount(take faulted, take reboot), false)
+            if !refused || w2_drain(rx) != 1 {
+                return Error("W2 checkpoint reopen: an EIO opening \(stop.path) did not refuse the open")
+            }
+            w2_check(tasks, c, after, "checkpoint", true, 0)
+                ?=> |e| "\(e) after a reopen EIO at site \(site)"
+            cases += 1
+        }
+        site += 1
+    }
+    if !seen_a || !seen_b {
+        return Error("W2 checkpoint reopen did not open both MANIFEST slots")
+    }
+    Ok(cases)
+}
+
+fn w2_law(tasks: Tasks, scenario: String) -> Result[(), String] waits {
+    w2_shard(tasks, scenario, 0, 1)
+}
+
+// The tiered scenario's sweep runs in bands that each fit the test timeout.
+fn w2_shard(tasks: Tasks, scenario: String, shard: u64, shards: u64) -> Result[(), String] waits {
+    let steps = w2_sweep(tasks, scenario, shard, shards)?
+    if steps == 0 {
+        return Error("W2 \(scenario): the write phase served no write or barrier")
+    }
+    Ok(())
+}
+
+@test
+fn test_w2_cuts_checkpoint(tasks: Tasks) -> Result[(), String] waits {
+    w2_law(tasks, "checkpoint")
+}
+
+@test
+fn test_w2_cuts_gap(tasks: Tasks) -> Result[(), String] waits {
+    w2_law(tasks, "gap")
+}
+
+@test
+fn test_w2_cuts_oversize(tasks: Tasks) -> Result[(), String] waits {
+    w2_law(tasks, "oversize")
+}
+
+@test
+fn test_w2_cuts_schema(tasks: Tasks) -> Result[(), String] waits {
+    w2_law(tasks, "schema")
+}
+
+@test
+fn test_w2_cuts_refusal(tasks: Tasks) -> Result[(), String] waits {
+    w2_law(tasks, "refusal")
+}
+
+@test
+fn test_w2_cuts_genesis(tasks: Tasks) -> Result[(), String] waits {
+    w2_law(tasks, "genesis")
+}
+
+@test
+fn test_w2_cuts_branches(tasks: Tasks) -> Result[(), String] waits {
+    w2_law(tasks, "branches")
+}
+
+@test
+fn test_w2_cuts_migrate(tasks: Tasks) -> Result[(), String] waits {
+    w2_law(tasks, "migrate")
+}
+
+@test
+fn test_w2_cuts_install(tasks: Tasks) -> Result[(), String] waits {
+    w2_law(tasks, "install")
+}
+
+@test
+fn test_w2_cuts_read_only(tasks: Tasks) -> Result[(), String] waits {
+    w2_law(tasks, "read-only")
+}
+
+@test
+fn test_w2_cuts_index_build(tasks: Tasks) -> Result[(), String] waits {
+    w2_law(tasks, "index-build")
+}
+
+@test
+fn test_w2_cuts_catch_up(tasks: Tasks) -> Result[(), String] waits {
+    w2_law(tasks, "catch-up")
+}
+
+@test
+fn test_w2_cuts_publication_retain(tasks: Tasks) -> Result[(), String] waits {
+    w2_law(tasks, "publication-retain")
+}
+
+@test
+fn test_w2_cuts_publication_release(tasks: Tasks) -> Result[(), String] waits {
+    w2_law(tasks, "publication-release")
+}
+
+@test
+fn test_w2_cuts_hot_index_build_1(tasks: Tasks) -> Result[(), String] waits {
+    w2_shard(tasks, "hot-index-build", 0, 8)
+}
+
+@test
+fn test_w2_cuts_hot_index_build_2(tasks: Tasks) -> Result[(), String] waits {
+    w2_shard(tasks, "hot-index-build", 1, 8)
+}
+
+@test
+fn test_w2_cuts_hot_index_build_3(tasks: Tasks) -> Result[(), String] waits {
+    w2_shard(tasks, "hot-index-build", 2, 8)
+}
+
+@test
+fn test_w2_cuts_hot_index_build_4(tasks: Tasks) -> Result[(), String] waits {
+    w2_shard(tasks, "hot-index-build", 3, 8)
+}
+
+@test
+fn test_w2_cuts_hot_index_build_5(tasks: Tasks) -> Result[(), String] waits {
+    w2_shard(tasks, "hot-index-build", 4, 8)
+}
+
+@test
+fn test_w2_cuts_hot_index_build_6(tasks: Tasks) -> Result[(), String] waits {
+    w2_shard(tasks, "hot-index-build", 5, 8)
+}
+
+@test
+fn test_w2_cuts_hot_index_build_7(tasks: Tasks) -> Result[(), String] waits {
+    w2_shard(tasks, "hot-index-build", 6, 8)
+}
+
+@test
+fn test_w2_cuts_hot_index_build_8(tasks: Tasks) -> Result[(), String] waits {
+    w2_shard(tasks, "hot-index-build", 7, 8)
+}
+
+@test
+fn test_w2_eio_checkpoint(tasks: Tasks) -> Result[(), String] waits {
+    let cases = w2_eio(tasks)?
+    if cases == 0 {
+        return Error("W2 checkpoint: no EIO case was injected")
+    }
+    Ok(())
+}
