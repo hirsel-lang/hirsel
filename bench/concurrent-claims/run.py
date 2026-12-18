@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+"""Concurrent first-claim benchmark: build, verify, measure, and profile."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import statistics
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT / "core/tools"))
+from std_native import library_sources
+from timing_shield import BOARD, REGIMES, hold, in_timing_slice, local_host, scoped_command
+
+DEFAULT_CALLERS = (1, 2, 4, 8, 16, 32)
+DEFAULT_OPS_BY_CALLERS = {1: 20000, 2: 20000, 4: 24000, 8: 48000, 16: 48000, 32: 48000}
+MASK64 = 0xFFFFFFFFFFFFFFFF
+SHIELD_CPUS = "16,17,18,19"
+SHIELD_CPU_COUNT = 4
+MEMORY_LIMIT_BYTES = 2 << 30
+
+
+def mix64(x: int) -> int:
+    z = (x + 0x9E3779B97F4A7C15) & MASK64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & MASK64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & MASK64
+    return (z ^ (z >> 31)) & MASK64
+
+
+def fnv1a(data: bytes, seed: int) -> int:
+    h = seed
+    for b in data:
+        h = ((h ^ b) * 0x100000001B3) & MASK64
+    return h
+
+
+def key_hash1(data: bytes) -> int:
+    return fnv1a(data, 0xCBF29CE484222325)
+
+
+def key_hash2(data: bytes) -> int:
+    return fnv1a(data, 0x84222325CBF29CE4)
+
+
+def rotl64(x: int, k: int) -> int:
+    return ((x << k) | (x >> (64 - k))) & MASK64
+
+
+def make_key(domain: int, epoch_salt: int, a: int, b: int) -> bytes:
+    w0 = mix64(domain ^ epoch_salt ^ 0x6B65792F76310001)
+    w1 = mix64(a ^ w0)
+    w2 = mix64(b ^ w1)
+    w3 = mix64(w1 ^ rotl64(w2, 13))
+    w4 = mix64(w2 ^ w3 ^ 0x55AA55AA55AA55AA)
+    w5 = mix64(w3 ^ w4)
+    klen = 24 + (w0 % 25)
+    raw = b"".join(w.to_bytes(8, "little") for w in (w1, w2, w3, w4, w5))
+    return b"claim/k/" + raw[: klen - 8]
+
+
+def make_collision_keys(count: int) -> list[bytes]:
+    prefix = b"claim/collide/shared-pfx"
+    out = []
+    for i in range(count):
+        group = i // 4
+        variant = i % 4
+        gb = group.to_bytes(8, "little")
+        if variant == 0:
+            out.append(prefix + gb)
+        elif variant == 1:
+            mut = bytearray(gb)
+            mut[7] ^= 0x01
+            out.append(prefix + bytes(mut))
+        elif variant == 2:
+            out.append(prefix + gb + b"A")
+        else:
+            out.append(prefix + gb + b"/tail-ext")
+    return out
+
+
+def make_skew_pool(count: int, epoch_salt: int) -> list[bytes]:
+    pool: list[bytes] = []
+    nonce = 0
+    while len(pool) < count:
+        k = make_key(5, epoch_salt, len(pool), nonce)
+        h1 = key_hash1(k)
+        if (h1 & 15) == 0 and (mix64(h1) & 15) == 0:
+            pool.append(k)
+        nonce += 1
+    return pool
+
+
+def pool_checksum(keys: list[bytes]) -> tuple[int, int]:
+    wx = 0
+    ws = 0
+    for k in keys:
+        wx ^= key_hash1(k)
+        ws = (ws + key_hash2(k)) & MASK64
+    return wx, ws
+
+
+def oracle_keys(mode: str, callers: int, ops: int, seed: int) -> set[bytes]:
+    epoch_salt = mix64(seed ^ 0x2222222222222222)
+    distinct: set[bytes] = set()
+    if mode == "mixed":
+        wave_width = max(4, callers)
+        for c in range(callers):
+            c_mix = ((c + 1) * 0x9E3779B185EBCA87) & MASK64
+            c_slot = (c * 0xBF58476D1CE4E5B9) & MASK64
+            c_hot = (c * 1315423911) & MASK64
+            for i in range(ops):
+                r = mix64(seed ^ c_mix ^ ((i * 0xC2B2AE3D27D4EB4F) & MASK64)) % 100
+                if r < 35:
+                    wave = i // 16
+                    slot = (
+                        mix64(seed ^ ((wave * 0x94D049BB133111EB) & MASK64) ^ c_slot ^ i)
+                        % wave_width
+                    )
+                    distinct.add(make_key(1, epoch_salt, wave, slot))
+                elif r < 65:
+                    u = mix64(seed ^ c_hot ^ ((i * 2654435761) & MASK64)) % 100
+                    slot = (u % 8) if u < 60 else (8 + (u % 56))
+                    distinct.add(make_key(2, epoch_salt, 0, slot))
+                else:
+                    distinct.add(make_key(3, epoch_salt, c, i))
+    elif mode == "collision":
+        pool = make_collision_keys(256)
+        for c in range(callers):
+            for i in range(ops):
+                distinct.add(pool[(c * 31 + i) % 256])
+    elif mode == "pressure":
+        for c in range(callers):
+            for i in range(ops):
+                if i % 3 == 0:
+                    distinct.add(make_key(2, epoch_salt, 0, (i // 3) % 64))
+                else:
+                    distinct.add(make_key(3, epoch_salt, c, i))
+    elif mode == "storm":
+        for c in range(callers):
+            for i in range(ops):
+                slot = mix64(seed ^ ((c * 17) & MASK64) ^ i) % 64
+                distinct.add(make_key(1, epoch_salt, 0, slot))
+    elif mode == "reset":
+        for c in range(callers):
+            for i in range(ops):
+                distinct.add(make_key(4, epoch_salt, 0, (c * 64 + i) % 512))
+    else:
+        raise ValueError(f"unknown mode {mode}")
+    return distinct
+
+
+def oracle_summary(mode: str, callers: int, ops: int, seed: int) -> dict:
+    keys = oracle_keys(mode, callers, ops, seed)
+    win_xor = 0
+    win_sum = 0
+    for k in keys:
+        win_xor ^= key_hash1(k)
+        win_sum = (win_sum + key_hash2(k)) & MASK64
+    return {
+        "total_ops": callers * ops,
+        "distinct_keys": len(keys),
+        "win_xor": win_xor,
+        "win_sum": win_sum,
+    }
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def write_hirsel_manifest(hirsel_src: Path, out: Path) -> Path:
+    core = {"name": "core", "version": "1"}
+    std = {"name": "std", "version": "1"}
+    app = {"name": "concurrent_claims", "version": "1"}
+    manifest = {
+        "core": core,
+        "packages": [
+            {"package": core, "dependencies": [], "sources": library_sources(ROOT / "core/core", True)},
+            {"package": std, "dependencies": [core], "sources": library_sources(ROOT / "core/std", True)},
+            {
+                "package": app,
+                "dependencies": [core, std],
+                "sources": [{"file": str(hirsel_src.resolve()), "modules": ["main"], "signatures": False}],
+            },
+        ],
+    }
+    path = out / "inputs.json"
+    path.write_text(json.dumps(manifest, indent=2) + "\n")
+    return path
+
+
+def run_checked(cmd, **kwargs):
+    res = subprocess.run([str(x) for x in cmd], text=True, capture_output=True, **kwargs)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"exit {res.returncode}: {shlex.join(map(str, cmd))}\nSTDOUT:\n{res.stdout[-3000:]}\nSTDERR:\n{res.stderr[-3000:]}"
+        )
+    return res
+
+
+def build_binaries(out: Path, hirsel_bin: Path, hirsel_src: Path, rust_src: Path, store: Path,
+                   runtime: Path | None, cc: Path | None, label: str):
+    out.mkdir(parents=True, exist_ok=True)
+    rust_out = out / "rust-claims"
+    run_checked(["rustc", "--edition=2021", "-C", "opt-level=3", "-C", "codegen-units=1", rust_src, "-o", rust_out])
+
+    manifest = write_hirsel_manifest(hirsel_src, out)
+    env = os.environ | {"HIRSEL_CACHE_DIR": str(store.parent)}
+    llvm_lib = ROOT / "tools/buck2/toolchains/llvm-files/lib"
+    if llvm_lib.is_dir():
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [str(llvm_lib), env.get("LD_LIBRARY_PATH")]))
+
+    def build_one(name: str, cores_grant: str, extra: list[str]):
+        target = out / name
+        cmd = [
+            hirsel_bin, "build", "--inputs", manifest, "--entry", "concurrent_claims@1/main/main",
+            "--backend", "llvm", "--release", "--opt-goal", "speed",
+            "--grant", "Stdout", "--grant", "Stderr", "--grant", "Tasks", "--grant", "Clock",
+            "--grant", cores_grant, "--set", "build.root_limit=1610612736",
+            "--store", store, "-o", target, *extra,
+        ]
+        if runtime is not None:
+            cmd += ["--runtime", runtime]
+        if cc is not None:
+            cmd += ["--cc", cc]
+        run_checked(cmd, env=env)
+        return target
+
+    h_shared = build_one(f"{label}-shared", "Cores=0", [])
+    h_ded = build_one(f"{label}-dedicated", "Cores=1", ["--set", "build.workers=3"])
+
+    meta = {
+        "label": label,
+        "git_head": subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip(),
+        "hirsel_bin": str(hirsel_bin.resolve()),
+        "hirsel_src": str(hirsel_src.resolve()),
+        "rust_src": str(rust_src.resolve()),
+        "binaries": {
+            "rust": {"path": str(rust_out), "sha256": sha256_file(rust_out)},
+            "hirsel_shared": {"path": str(h_shared), "sha256": sha256_file(h_shared)},
+            "hirsel_dedicated": {"path": str(h_ded), "sha256": sha256_file(h_ded)},
+        },
+    }
+    (out / f"{label}-manifest.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(json.dumps(meta, indent=2))
+    return meta
+
+
+def parse_result_line(stdout: str) -> dict:
+    for line in stdout.splitlines():
+        if line.startswith("RESULT "):
+            row = {}
+            for tok in line.split()[1:]:
+                k, v = tok.split("=", 1)
+                row[k] = int(v) if re.fullmatch(r"-?\d+", v) else v
+            return row
+    raise RuntimeError(f"missing RESULT line in stdout:\n{stdout[-2000:]}")
+
+
+def parse_prefixed_stderr(stderr: str, prefix: str) -> list[dict]:
+    rows = []
+    for line in stderr.splitlines():
+        if line.startswith(prefix):
+            row = {}
+            for tok in line.split()[1:]:
+                k, v = tok.split("=", 1)
+                row[k] = int(v)
+            rows.append(row)
+    return rows
+
+
+def check_skew_oracle(row: dict, callers: int, seed: int, max_keys: int, refuse_at: int,
+                      stderr: str) -> tuple[bool, str]:
+    epoch_salt = mix64(seed ^ 0x2222222222222222)
+    pool = make_skew_pool(max_keys * 3, epoch_salt)
+    g0_xor, g0_sum = pool_checksum(pool[0:max_keys])
+    g1_xor, g1_sum = pool_checksum(pool[max_keys : 2 * max_keys])
+    g2_xor, g2_sum = pool_checksum(pool[2 * max_keys : 3 * max_keys])
+
+    skew_rows = parse_prefixed_stderr(stderr, "SKEW_CALLER ")
+    if len(skew_rows) != callers * 7:
+        return False, f"skew rows {len(skew_rows)} != {callers * 7}"
+
+    by_wave: dict[int, list[dict]] = {}
+    for r in skew_rows:
+        by_wave.setdefault(r["wave"], []).append(r)
+
+    if refuse_at == 0:
+        expected_rotations = 3
+        expected = [
+            (max_keys, (callers - 1) * max_keys, 0, g0_xor, g0_sum),
+            (0, callers * max_keys, 0, 0, 0),
+            (max_keys, (callers - 1) * max_keys, 0, g1_xor, g1_sum),
+            (0, callers * 2 * max_keys, 0, 0, 0),
+            (max_keys, (callers - 1) * max_keys, 0, g2_xor, g2_sum),
+            (0, callers * 2 * max_keys, 0, 0, 0),
+            (max_keys, (callers - 1) * max_keys, 0, g0_xor, g0_sum),
+        ]
+    elif refuse_at == max_keys:
+        expected_rotations = 0
+        expected = [
+            (max_keys, (callers - 1) * max_keys, 0, g0_xor, g0_sum),
+            (0, callers * max_keys, 0, 0, 0),
+            (0, 0, callers * max_keys, 0, 0),
+            (0, callers * max_keys, callers * max_keys, 0, 0),
+            (0, 0, callers * max_keys, 0, 0),
+            (0, 0, callers * 2 * max_keys, 0, 0),
+            (0, callers * max_keys, 0, 0, 0),
+        ]
+    else:
+        return False, f"unsupported skew refuse_at={refuse_at} for max_keys={max_keys}"
+
+    for wave, (ef, er, eref, ex, es) in enumerate(expected):
+        wrows = by_wave.get(wave, [])
+        if len(wrows) != callers:
+            return False, f"wave {wave} rows {len(wrows)} != {callers}"
+        wf = sum(r["first"] for r in wrows)
+        wr = sum(r["rep"] for r in wrows)
+        wref = sum(r["ref"] for r in wrows)
+        wx = 0
+        ws = 0
+        for r in wrows:
+            wx ^= r["xor"]
+            ws = (ws + r["sum"]) & MASK64
+        if (wf, wr, wref, wx, ws) != (ef, er, eref, ex, es):
+            return (
+                False,
+                f"wave {wave} got=({wf},{wr},{wref},{wx},{ws}) exp=({ef},{er},{eref},{ex},{es})",
+            )
+
+    if row.get("rotations") != expected_rotations:
+        return False, f"rotations {row.get('rotations')} != {expected_rotations}"
+    expected_total = callers * 9 * max_keys
+    if row["total_ops"] != expected_total:
+        return False, f"skew total_ops {row['total_ops']} != {expected_total}"
+    return True, "ok"
+
+
+def check_oracle(row: dict, mode: str, callers: int, ops: int, seed: int, max_keys: int,
+                 refuse_at: int = 0, stderr: str = "") -> tuple[bool, str]:
+    if row["errors"] != 0:
+        return False, f"errors={row['errors']}"
+    if mode == "skew":
+        return check_skew_oracle(row, callers, seed, max_keys, refuse_at, stderr)
+
+    exp = oracle_summary(mode, callers, ops, seed)
+    if row["total_ops"] != exp["total_ops"]:
+        return False, f"total_ops {row['total_ops']} != {exp['total_ops']}"
+    if mode == "pressure":
+        eff_refuse = refuse_at if refuse_at > 0 else max_keys
+        if row["refused"] <= 0:
+            return False, f"expected refused > 0, got {row['refused']}"
+        if row["repeats"] <= 0:
+            return False, f"expected repeats > 0 under pressure, got {row['repeats']}"
+        if row["first_wins"] != eff_refuse:
+            return False, f"first_wins {row['first_wins']} != refuse_at {eff_refuse}"
+        if eff_refuse <= max_keys and row.get("rotations", 0) != 0:
+            return False, f"refusal before rollover rotated: rotations={row.get('rotations')}"
+        if row["first_wins"] + row["repeats"] + row["refused"] != exp["total_ops"]:
+            return False, "conservation mismatch under pressure"
+        return True, "ok"
+
+    if row["refused"] != 0:
+        return False, f"unexpected refused={row['refused']}"
+    if exp["distinct_keys"] > max_keys and refuse_at == 0:
+        if row["first_wins"] < exp["distinct_keys"]:
+            return False, f"rotating first_wins {row['first_wins']} < distinct {exp['distinct_keys']}"
+        if row["first_wins"] + row["repeats"] != exp["total_ops"]:
+            return False, "rotating conservation mismatch"
+        if row.get("rotations", 0) < 1:
+            return False, f"expected rotations >= 1, got {row.get('rotations')}"
+        return True, "ok"
+
+    if row.get("rotations", 0) != 0:
+        return False, f"unexpected rotations={row.get('rotations')}"
+    if row["first_wins"] != exp["distinct_keys"]:
+        return False, f"first_wins {row['first_wins']} != distinct {exp['distinct_keys']}"
+    if row["repeats"] != exp["total_ops"] - exp["distinct_keys"]:
+        return False, f"repeats {row['repeats']} != expected {exp['total_ops'] - exp['distinct_keys']}"
+    if row["win_xor"] != exp["win_xor"] or row["win_sum"] != exp["win_sum"]:
+        return False, f"winner checksum mismatch got=({row['win_xor']},{row['win_sum']}) exp=({exp['win_xor']},{exp['win_sum']})"
+
+    if mode == "reset":
+        reset_rows = parse_prefixed_stderr(stderr, "RESET_CALLER ")
+        if len(reset_rows) != callers:
+            return False, f"reset stderr rows {len(reset_rows)} != callers {callers}"
+        ep2_first = sum(r["ep2_first"] for r in reset_rows)
+        ep2_rep = sum(r["ep2_rep"] for r in reset_rows)
+        ep2_xor = 0
+        ep2_sum = 0
+        for r in reset_rows:
+            ep2_xor ^= r["ep2_xor"]
+            ep2_sum = (ep2_sum + r["ep2_sum"]) & MASK64
+        w2_first = sum(r["ep2_wave2_first"] for r in reset_rows)
+        w2_rep = sum(r["ep2_wave2_rep"] for r in reset_rows)
+        if ep2_first != exp["distinct_keys"] or ep2_rep != exp["total_ops"] - exp["distinct_keys"]:
+            return False, f"epoch2 mismatch first={ep2_first} rep={ep2_rep}"
+        if ep2_xor != exp["win_xor"] or ep2_sum != exp["win_sum"]:
+            return False, "epoch2 winner checksum mismatch"
+        if w2_first != 0 or w2_rep != exp["total_ops"]:
+            return False, f"epoch2 wave2 mismatch first={w2_first} rep={w2_rep}"
+    return True, "ok"
+
+
+def arm_command(bins: Path, arm: str, *, mode: str, callers: int, ops: int, warmup: int,
+                seed: int, max_keys: int, refuse_at: int, dedicated: bool,
+                owner_policy: str, caller_policy: str, hirsel_label: str) -> list[str]:
+    common = [
+        "--mode", mode, "--callers", str(callers), "--ops", str(ops), "--warmup", str(warmup),
+        "--seed", str(seed), "--max-keys", str(max_keys), "--refuse-at", str(refuse_at),
+        "--owner-policy", owner_policy, "--caller-policy", caller_policy,
+    ]
+    if arm.startswith("rust-"):
+        sub = arm.removeprefix("rust-")
+        cmd = [str(bins / "rust-claims"), "--arm", sub, "--shards", "1",
+               "--dedicated-owner", "1" if dedicated else "0", *common]
+        if dedicated:
+            cmd += ["--owner-cpu", "16", "--caller-cpus", "17,18,19"]
+        return cmd
+    binary = bins / (f"{hirsel_label}-dedicated" if dedicated else f"{hirsel_label}-shared")
+    return [str(binary), "--dedicated-owner", "1" if dedicated else "0", *common]
+
+
+def run_verify(bins: Path, hirsel_label: str, seed: int, only_hirsel: bool = False) -> int:
+    suite = [
+        ("mixed", 8, 1000, 100, 131072, 0),
+        ("mixed", 8, 1000, 100, 512, 0),
+        ("collision", 8, 512, 64, 131072, 0),
+        ("pressure", 8, 600, 64, 512, 512),
+        ("storm", 32, 200, 32, 131072, 0),
+        ("reset", 8, 256, 32, 131072, 0),
+        ("skew", 1, 256, 32, 16, 0),
+        ("skew", 8, 256, 32, 16, 0),
+        ("skew", 8, 256, 32, 16, 16),
+    ]
+    configs = [
+        ("rust-atomic", False, "parked", "parked"),
+        ("rust-owner", False, "parked", "parked"),
+        ("rust-owner", True, "parked", "parked"),
+        ("rust-owner", False, "fixed-poll", "adaptive-poll"),
+        ("hirsel", False, "parked", "parked"),
+        ("hirsel", True, "parked", "parked"),
+        ("hirsel", False, "fixed-poll", "adaptive-poll"),
+    ]
+    if only_hirsel:
+        configs = [c for c in configs if c[0] == "hirsel"]
+    failures = 0
+    for arm, dedicated, opol, cpol in configs:
+        for mode, callers, ops, warmup, max_keys, refuse_at in suite:
+            cmd = arm_command(
+                bins, arm, mode=mode, callers=callers, ops=ops, warmup=warmup, seed=seed,
+                max_keys=max_keys, refuse_at=refuse_at, dedicated=dedicated,
+                owner_policy=opol, caller_policy=cpol, hirsel_label=hirsel_label,
+            )
+            full_cmd = ["taskset", "-c", SHIELD_CPUS, *cmd] if dedicated else cmd
+            res = run_checked(full_cmd)
+            row = parse_result_line(res.stdout)
+            ok, msg = check_oracle(
+                row, mode, callers, ops, seed, max_keys, refuse_at=refuse_at, stderr=res.stderr,
+            )
+            tag = "PASS" if ok else "FAIL"
+            print(
+                f"{tag} arm={arm} ded={int(dedicated)} {opol}/{cpol} "
+                f"mode={mode} C={callers} W={max_keys} ref_at={refuse_at} "
+                f"wins={row['first_wins']} rep={row['repeats']} ref={row['refused']} "
+                f"rot={row.get('rotations', 0)} ov={row['overlap_ok']} ({msg})",
+                flush=True,
+            )
+            if not ok:
+                failures += 1
+    print(f"verify: {failures} failures")
+    return 1 if failures else 0
+
+
+def parse_perf_csv(path: Path) -> dict:
+    out = {}
+    for line in path.read_text().splitlines():
+        parts = line.split(";")
+        if len(parts) >= 3 and parts[0].strip().isdigit():
+            out[parts[2].strip()] = int(parts[0].strip())
+    return out
+
+
+def measure_one(cmd: list[str], work: Path) -> tuple[dict, str]:
+    work.mkdir(parents=True, exist_ok=True)
+    perf_csv = work / "perf.csv"
+    time_txt = work / "time.txt"
+    wrapped = [
+        "perf", "stat", "-x", ";", "-e", "instructions:u,cycles:u,duration_time", "-o", str(perf_csv),
+        "--", "/usr/bin/time", "-f", "%U %S %M", "-o", str(time_txt),
+        "taskset", "-c", SHIELD_CPUS, *cmd,
+    ]
+    if local_host() and in_timing_slice():
+        launch = scoped_command(wrapped, memory_bytes=MEMORY_LIMIT_BYTES, runtime_seconds=120)
+    else:
+        launch = [str(ROOT / "tools/capped"), *wrapped]
+    env = os.environ | {"HIRSEL_MEMORY_LIMIT": "2G", "LC_ALL": "C"}
+    res = run_checked(launch, env=env)
+    row = parse_result_line(res.stdout)
+    perf = parse_perf_csv(perf_csv)
+    t_parts = time_txt.read_text().strip().splitlines()[-1].split()
+    user_s, sys_s, rss_kib = float(t_parts[0]), float(t_parts[1]), int(t_parts[2])
+    cpu_total_s = user_s + sys_s
+    span_s = row["span_ns"] / 1e9 if row["span_ns"] > 0 else 0.0
+    row.update(
+        cpus=SHIELD_CPUS,
+        cpu_count=SHIELD_CPU_COUNT,
+        oversubscribed=(row["callers"] + row["owners"] > SHIELD_CPU_COUNT),
+        overlap_ratio=(row["overlap_ns"] / row["span_ns"]) if row["span_ns"] > 0 else 0.0,
+        throughput_ops_s=(row["total_ops"] / span_s) if span_s > 0 else 0.0,
+        wins_per_s=(row["first_wins"] / span_s) if span_s > 0 else 0.0,
+        cpu_user_s=user_s,
+        cpu_sys_s=sys_s,
+        cpu_total_s=cpu_total_s,
+        cpu_us_per_op=(cpu_total_s * 1e6 / row["total_ops"]) if row["total_ops"] > 0 else 0.0,
+        cpu_us_per_win=(cpu_total_s * 1e6 / row["first_wins"]) if row["first_wins"] > 0 else 0.0,
+        instructions_u=perf.get("instructions:u", 0),
+        cycles_u=perf.get("cycles:u", 0),
+        duration_ns=perf.get("duration_time", 0),
+        max_rss_kib=rss_kib,
+    )
+    return row, res.stderr
+
+
+def summarize_group(samples: list[dict]) -> dict:
+    def med(key):
+        vals = [s[key] for s in samples]
+        return statistics.median(vals)
+
+    def cv(key):
+        vals = [float(s[key]) for s in samples]
+        if len(vals) < 2:
+            return 0.0
+        m = statistics.mean(vals)
+        return (statistics.stdev(vals) / m * 100.0) if m > 0 else 0.0
+
+    first = samples[0]
+    return {
+        "arm": first["arm"],
+        "label": first.get("arm_label", first["arm"]),
+        "regime": first["regime"],
+        "callers": first["callers"],
+        "ops": first["ops"],
+        "shards": first["shards"],
+        "owners": first["owners"],
+        "dedicated": first["dedicated"],
+        "owner_policy": first["owner_policy"],
+        "caller_policy": first["caller_policy"],
+        "cpus": first["cpus"],
+        "cpu_count": first["cpu_count"],
+        "oversubscribed": first["oversubscribed"],
+        "repeats_n": len(samples),
+        "oracle_all_ok": all(s["oracle_ok"] for s in samples),
+        "overlap_all_ok": all(s["overlap_ok"] == 1 for s in samples),
+        "overlap_ratio_med": round(med("overlap_ratio"), 4),
+        "first_wins": int(med("first_wins")),
+        "repeats": int(med("repeats")),
+        "refused": int(med("refused")),
+        "errors": sum(s["errors"] for s in samples),
+        "throughput_ops_s": round(med("throughput_ops_s"), 1),
+        "throughput_cv_pct": round(cv("throughput_ops_s"), 2),
+        "wins_per_s": round(med("wins_per_s"), 1),
+        "first_p50_ns": int(med("first_p50_ns")),
+        "first_p99_ns": int(med("first_p99_ns")),
+        "first_p999_ns": int(med("first_p999_ns")),
+        "first_max_ns": int(med("first_max_ns")),
+        "repeat_p50_ns": int(med("repeat_p50_ns")),
+        "repeat_p99_ns": int(med("repeat_p99_ns")),
+        "repeat_p999_ns": int(med("repeat_p999_ns")),
+        "repeat_max_ns": int(med("repeat_max_ns")),
+        "cpu_us_per_op": round(med("cpu_us_per_op"), 3),
+        "cpu_us_per_win": round(med("cpu_us_per_win"), 3),
+        "instructions_u": int(med("instructions_u")),
+        "cycles_u": int(med("cycles_u")),
+        "max_rss_kib": int(med("max_rss_kib")),
+    }
+
+
+def run_measure(args) -> int:
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    callers_list = args.callers or list(DEFAULT_CALLERS)
+    raw_rows = []
+
+    if args.regime == "shared":
+        arm_specs = [
+            ("rust-atomic", "rust-atomic", False, "parked", "parked"),
+            ("rust-owner", "rust-owner", False, args.owner_policy, args.caller_policy),
+            ("hirsel", args.hirsel_label, False, args.owner_policy, args.caller_policy),
+        ]
+    elif args.regime == "dedicated":
+        arm_specs = [
+            ("rust-atomic", "rust-atomic", False, "parked", "parked"),
+            ("rust-owner", "rust-owner-ded", True, args.owner_policy, args.caller_policy),
+            ("hirsel", f"{args.hirsel_label}-ded", True, args.owner_policy, args.caller_policy),
+        ]
+    elif args.regime == "policies":
+        arm_specs = [
+            ("hirsel", f"{args.hirsel_label}-parked/parked", args.dedicated, "parked", "parked"),
+            ("hirsel", f"{args.hirsel_label}-fixed/parked", args.dedicated, "fixed-poll", "parked"),
+            ("hirsel", f"{args.hirsel_label}-parked/fixed", args.dedicated, "parked", "fixed-poll"),
+            ("hirsel", f"{args.hirsel_label}-fixed/fixed", args.dedicated, "fixed-poll", "fixed-poll"),
+            ("hirsel", f"{args.hirsel_label}-adapt/adapt", args.dedicated, "adaptive-poll", "adaptive-poll"),
+        ]
+    elif args.regime == "compare":
+        arm_specs = [
+            ("hirsel-a", args.label_a, args.dedicated, args.owner_policy, args.caller_policy),
+            ("hirsel-b", args.label_b, args.dedicated, args.owner_policy, args.caller_policy),
+        ]
+    else:
+        raise ValueError(f"unknown regime {args.regime}")
+
+    if args.only_arms:
+        wanted = set(args.only_arms)
+        arm_specs = [s for s in arm_specs if s[0] in wanted or s[1] in wanted]
+
+    with hold(REGIMES, BOARD):
+        for callers in callers_list:
+            ops = args.ops or DEFAULT_OPS_BY_CALLERS.get(callers, 4000)
+            for rep in range(1, args.repeats + 1):
+                order = list(arm_specs)
+                if rep % 2 == 0:
+                    order.reverse()
+                for arm_kind, arm_label, dedicated, opol, cpol in order:
+                    actual_arm = "hirsel" if arm_kind.startswith("hirsel") else arm_kind
+                    h_label = arm_label if arm_kind in ("hirsel-a", "hirsel-b") else args.hirsel_label
+                    cmd = arm_command(
+                        args.bins.resolve(), actual_arm, mode=args.mode, callers=callers, ops=ops,
+                        warmup=args.warmup, seed=args.seed, max_keys=args.max_keys,
+                        refuse_at=args.refuse_at, dedicated=dedicated, owner_policy=opol,
+                        caller_policy=cpol, hirsel_label=h_label,
+                    )
+                    work = out / f"{arm_label}-c{callers}-r{rep}"
+                    row, stderr = measure_one(cmd, work)
+                    ok, msg = check_oracle(
+                        row, args.mode, callers, ops, args.seed, args.max_keys,
+                        refuse_at=args.refuse_at, stderr=stderr,
+                    )
+                    row.update(
+                        arm_label=arm_label,
+                        regime=args.regime,
+                        repeat=rep,
+                        oracle_ok=ok,
+                        oracle_msg=msg,
+                    )
+                    raw_rows.append(row)
+                    print(
+                        f"[{args.regime}] {arm_label} C={callers} r={rep}: "
+                        f"{row['throughput_ops_s']:,.0f} ops/s | "
+                        f"1st p50/p99/p999={row['first_p50_ns']}/{row['first_p99_ns']}/{row['first_p999_ns']}ns | "
+                        f"rep p50/p99={row['repeat_p50_ns']}/{row['repeat_p99_ns']}ns | "
+                        f"cpu/win={row['cpu_us_per_win']:.2f}us | ov={row['overlap_ok']}({row['overlap_ratio']:.2f}) | "
+                        f"oracle={msg}",
+                        flush=True,
+                    )
+                    (out / "raw.json").write_text(json.dumps(raw_rows, indent=2) + "\n")
+
+    grouped: dict[tuple, list[dict]] = {}
+    for r in raw_rows:
+        key = (r["arm_label"], r["callers"], r["owner_policy"], r["caller_policy"], r["dedicated"], r["shards"])
+        grouped.setdefault(key, []).append(r)
+    summaries = [summarize_group(v) for v in grouped.values()]
+    (out / "summary.json").write_text(json.dumps(summaries, indent=2) + "\n")
+
+    print("\n| Arm | C | Over | OvOK | OvRatio | Ops/s | CV% | 1st p50/p99/p999/max (ns) | Rep p50/p99/p999/max (ns) | CPU us/win | Insns | Cycles |")
+    print("|---|---:|:---:|:---:|---:|---:|---:|---|---|---:|---:|---:|")
+    for s in summaries:
+        print(
+            f"| {s['label']} | {s['callers']} | {'Y' if s['oversubscribed'] else 'N'} | "
+            f"{'Y' if s['overlap_all_ok'] else 'N'} | {s['overlap_ratio_med']:.3f} | "
+            f"{s['throughput_ops_s']:,.0f} | {s['throughput_cv_pct']:.1f} | "
+            f"{s['first_p50_ns']}/{s['first_p99_ns']}/{s['first_p999_ns']}/{s['first_max_ns']} | "
+            f"{s['repeat_p50_ns']}/{s['repeat_p99_ns']}/{s['repeat_p999_ns']}/{s['repeat_max_ns']} | "
+            f"{s['cpu_us_per_win']:.2f} | {s['instructions_u']:,} | {s['cycles_u']:,} |"
+        )
+    return 0 if all(r["oracle_ok"] for r in raw_rows) else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_build = sub.add_parser("build")
+    p_build.add_argument("--out", type=Path, required=True)
+    p_build.add_argument("--hirsel", type=Path, required=True)
+    p_build.add_argument("--hirsel-src", type=Path, default=HERE / "hirsel/main.hirsel")
+    p_build.add_argument("--rust-src", type=Path, default=HERE / "rust/concurrent_claims.rs")
+    p_build.add_argument("--store", type=Path, default=Path.home() / ".cache/hirsel/store")
+    p_build.add_argument("--runtime", type=Path)
+    p_build.add_argument("--cc", type=Path)
+    p_build.add_argument("--label", default="hirsel-base")
+
+    p_ver = sub.add_parser("verify")
+    p_ver.add_argument("--bins", type=Path, required=True)
+    p_ver.add_argument("--hirsel-label", default="hirsel-base")
+    p_ver.add_argument("--seed", type=int, default=101)
+    p_ver.add_argument("--only-hirsel", action="store_true")
+
+    p_meas = sub.add_parser("measure")
+    p_meas.add_argument("--bins", type=Path, required=True)
+    p_meas.add_argument("--out", type=Path, required=True)
+    p_meas.add_argument("--regime", choices=["shared", "dedicated", "policies", "compare"], default="shared")
+    p_meas.add_argument("--mode", default="mixed", choices=["mixed", "collision", "pressure", "storm", "reset", "skew"])
+    p_meas.add_argument("--callers", nargs="+", type=int)
+    p_meas.add_argument("--ops", type=int)
+    p_meas.add_argument("--warmup", type=int, default=500)
+    p_meas.add_argument("--seed", type=int, default=42)
+    p_meas.add_argument("--max-keys", type=int, default=1048576)
+    p_meas.add_argument("--refuse-at", type=int, default=0)
+    p_meas.add_argument("--repeats", type=int, default=3)
+    p_meas.add_argument("--hirsel-label", default="hirsel-base")
+    p_meas.add_argument("--owner-policy", default="parked", choices=["parked", "fixed-poll", "adaptive-poll"])
+    p_meas.add_argument("--caller-policy", default="parked", choices=["parked", "fixed-poll", "adaptive-poll"])
+    p_meas.add_argument("--dedicated", action="store_true")
+    p_meas.add_argument("--only-arms", nargs="+")
+    p_meas.add_argument("--label-a", default="hirsel-base")
+    p_meas.add_argument("--label-b", default="hirsel-cand")
+
+    args = parser.parse_args()
+    if args.cmd == "build":
+        build_binaries(
+            args.out.resolve(), args.hirsel, args.hirsel_src, args.rust_src,
+            args.store, args.runtime, args.cc, args.label,
+        )
+        return 0
+    if args.cmd == "verify":
+        return run_verify(args.bins.resolve(), args.hirsel_label, args.seed, args.only_hirsel)
+    return run_measure(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

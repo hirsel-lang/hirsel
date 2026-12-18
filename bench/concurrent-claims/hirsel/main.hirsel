@@ -1,0 +1,927 @@
+const POLL_FIXED_ITERS: u64 = 64
+
+const POLL_ADAPT_INIT: u64 = 16
+
+const POLL_ADAPT_MAX: u64 = 256
+
+const POLICY_PARKED: u64 = 0
+
+const POLICY_FIXED: u64 = 1
+
+const POLICY_ADAPTIVE: u64 = 2
+
+const MODE_MIXED: u64 = 0
+
+const MODE_COLLISION: u64 = 1
+
+const MODE_PRESSURE: u64 = 2
+
+const MODE_STORM: u64 = 3
+
+const MODE_RESET: u64 = 4
+
+const MODE_SKEW: u64 = 5
+
+type ClaimReply: cross = Registered | FirstWin | Repeat | Refused | ResetAck
+
+type ClaimReq: cross =
+    Register(caller: u64, reply: Client[ClaimReply])
+    | Claim(caller: u64, key: Bytes)
+    | Reset(ack: Client[ClaimReply])
+    | Stop
+
+type OwnerSetup: cross {
+    ready: Client[Client[ClaimReq]],
+    callers: u64,
+    max_keys: u64,
+    refuse_at: u64,
+    owner_policy: u64
+}
+
+type CallerJob: cross {
+    id: u64,
+    mode: u64,
+    callers: u64,
+    ops: u64,
+    warmup: u64,
+    seed: u64,
+    max_keys: u64,
+    epoch_salt: u64,
+    origin_ns: u64,
+    caller_policy: u64,
+    clock: Clock,
+    err: Stderr,
+    owner: Client[ClaimReq],
+    barrier_ready: Client[(u64, Client[u64])],
+    barrier_done: Client[u64]
+}
+
+type CallerReport: cross {
+    first_start_ns: u64,
+    finish_ns: u64,
+    first_wins: u64,
+    repeats: u64,
+    refused: u64,
+    errors: u64,
+    win_xor: u64,
+    win_sum: u64,
+    first_lat_ns: List[u64],
+    repeat_lat_ns: List[u64]
+}
+
+fn mix64(x: u64) -> u64 noalloc {
+    let mut z = int.wrapping_add(x, 0x9e3779b97f4a7c15u64)
+    z = int.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111ebu64)
+    z ^ (z >> 31)
+}
+
+fn fnv1a(b: Bytes, seed: u64) -> u64 noalloc {
+    let mut h = seed
+    let n = list.len(b)
+    for i in 0u64 .. n {
+        let byte: u64 = int.widen(b[i])
+        h = int.wrapping_mul(h ^ byte, 0x100000001b3u64)
+    }
+    h
+}
+
+fn key_hash1(b: Bytes) -> u64 noalloc {
+    fnv1a(b, 0xcbf29ce484222325u64)
+}
+
+fn key_hash2(b: Bytes) -> u64 noalloc {
+    fnv1a(b, 0x84222325cbf29ce4u64)
+}
+
+fn rotl64(x: u64, k: u64) -> u64 noalloc {
+    (x << k) | (x >> (64 - k))
+}
+
+fn push_word_bytes(mut out: Bytes, word: u64, count: u64) {
+    for i in 0u64 .. count {
+        list.push(mut out, int.truncate(word >> (i * 8)))
+    }
+}
+
+fn make_key(domain: u64, epoch_salt: u64, a: u64, b: u64) -> Bytes {
+    let w0 = mix64(domain ^ epoch_salt ^ 0x6b65792f76310001u64)
+    let w1 = mix64(a ^ w0)
+    let w2 = mix64(b ^ w1)
+    let w3 = mix64(w1 ^ rotl64(w2, 13))
+    let w4 = mix64(w2 ^ w3 ^ 0x55aa55aa55aa55aau64)
+    let w5 = mix64(w3 ^ w4)
+    let klen = 24 + (w0 % 25)
+    let mut out: Bytes = list.with_capacity(klen)
+    list.append(mut out, b"claim/k/")
+    let mut rem = klen - 8
+    let c1 = if rem < 8 { rem } else { 8u64 }
+    push_word_bytes(mut out, w1, c1)
+    rem -= c1
+    if rem > 0 {
+        let c2 = if rem < 8 { rem } else { 8u64 }
+        push_word_bytes(mut out, w2, c2)
+        rem -= c2
+    }
+    if rem > 0 {
+        let c3 = if rem < 8 { rem } else { 8u64 }
+        push_word_bytes(mut out, w3, c3)
+        rem -= c3
+    }
+    if rem > 0 {
+        let c4 = if rem < 8 { rem } else { 8u64 }
+        push_word_bytes(mut out, w4, c4)
+        rem -= c4
+    }
+    if rem > 0 {
+        push_word_bytes(mut out, w5, rem)
+    }
+    take out
+}
+
+fn make_collision_pool(count: u64) -> List[Bytes] {
+    let mut pool: List[Bytes] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let mut k: Bytes = list.with_capacity(42)
+        list.append(mut k, b"claim/collide/shared-pfx")
+        let group = i / 4
+        let variant = i % 4
+        if variant == 0 {
+            push_word_bytes(mut k, group, 8)
+        } else if variant == 1 {
+            push_word_bytes(mut k, group ^ 0x0100000000000000u64, 8)
+        } else if variant == 2 {
+            push_word_bytes(mut k, group, 8)
+            list.push(mut k, 0x41u8)
+        } else {
+            push_word_bytes(mut k, group, 8)
+            list.append(mut k, b"/tail-ext")
+        }
+        list.push(mut pool, take k)
+    }
+    take pool
+}
+
+fn make_skew_pool(count: u64, epoch_salt: u64) -> List[Bytes] {
+    let mut pool: List[Bytes] = list.with_capacity(count)
+    let mut nonce: u64 = 0
+    while list.len(pool) < count {
+        let k = make_key(5u64, epoch_salt, list.len(pool), nonce)
+        let h1 = key_hash1(k)
+        if (h1 & 15u64) == 0 && (mix64(h1) & 15u64) == 0 {
+            list.push(mut pool, take k)
+        }
+        nonce += 1
+    }
+    take pool
+}
+
+fn clone_bytes(src: Bytes) -> Bytes {
+    let mut dup: Bytes = list.with_capacity(list.len(src))
+    list.append(mut dup, src)
+    take dup
+}
+
+fn skew_wave_indices(wave: u64, w: u64, caller: u64) -> List[u64] {
+    let mut idxs: List[u64] = list.with_capacity(2 * w)
+    if wave == 0 || wave == 1 || wave == 6 {
+        for j in 0u64 .. w {
+            list.push(mut idxs, (j + caller) % w)
+        }
+    } else if wave == 2 {
+        for j in 0u64 .. w {
+            list.push(mut idxs, w + ((j + caller) % w))
+        }
+    } else if wave == 3 {
+        let span = 2 * w
+        for j in 0u64 .. span {
+            list.push(mut idxs, (j + caller) % span)
+        }
+    } else if wave == 4 {
+        for j in 0u64 .. w {
+            list.push(mut idxs, 2 * w + ((j + caller) % w))
+        }
+    } else {
+        let span = 2 * w
+        for j in 0u64 .. span {
+            list.push(mut idxs, w + ((j + caller) % span))
+        }
+    }
+    take idxs
+}
+
+fn generate_mixed_keys(
+    caller: u64,
+    callers: u64,
+    ops: u64,
+    seed: u64,
+    epoch_salt: u64,
+) -> List[Bytes] {
+    let mut keys: List[Bytes] = list.with_capacity(ops)
+    let wave_width = if callers > 4 { callers } else { 4u64 }
+    for i in 0u64 .. ops {
+        let r = mix64(
+            seed
+                ^ int.wrapping_mul(caller + 1, 0x9e3779b185ebca87u64)
+                ^ int.wrapping_mul(i, 0xc2b2ae3d27d4eb4fu64),
+        ) % 100
+        let key: Bytes = if r < 35 {
+            let wave = i / 16
+            let slot = mix64(
+                seed
+                    ^ int.wrapping_mul(wave, 0x94d049bb133111ebu64)
+                    ^ int.wrapping_mul(caller, 0xbf58476d1ce4e5b9u64)
+                    ^ i,
+            ) % wave_width
+            make_key(1u64, epoch_salt, wave, slot)
+        } else if r < 65 {
+            let u = mix64(
+                seed
+                    ^ int.wrapping_mul(caller, 1315423911u64)
+                    ^ int.wrapping_mul(i, 2654435761u64),
+            ) % 100
+            let slot = if u < 60 { u % 8 } else { 8 + (u % 56) }
+            make_key(2u64, epoch_salt, 0u64, slot)
+        } else {
+            make_key(3u64, epoch_salt, caller, i)
+        }
+        list.push(mut keys, take key)
+    }
+    take keys
+}
+
+fn generate_mode_keys(
+    mode: u64,
+    caller: u64,
+    callers: u64,
+    ops: u64,
+    seed: u64,
+    epoch_salt: u64,
+) -> List[Bytes] {
+    if mode == MODE_MIXED {
+        return generate_mixed_keys(caller, callers, ops, seed, epoch_salt)
+    }
+    if mode == MODE_COLLISION {
+        let pool = make_collision_pool(256)
+        let mut keys: List[Bytes] = list.with_capacity(ops)
+        for i in 0u64 .. ops {
+            let idx = (caller * 31 + i) % 256
+            list.push(mut keys, clone_bytes(pool[idx]))
+        }
+        return take keys
+    }
+    if mode == MODE_PRESSURE {
+        let mut keys: List[Bytes] = list.with_capacity(ops)
+        for i in 0u64 .. ops {
+            let key: Bytes = if i % 3 == 0 {
+                make_key(2u64, epoch_salt, 0u64, (i / 3) % 64)
+            } else {
+                make_key(3u64, epoch_salt, caller, i)
+            }
+            list.push(mut keys, take key)
+        }
+        return take keys
+    }
+    if mode == MODE_STORM {
+        let mut keys: List[Bytes] = list.with_capacity(ops)
+        for i in 0u64 .. ops {
+            let slot = mix64(seed ^ int.wrapping_mul(caller, 17u64) ^ i) % 64
+            list.push(mut keys, make_key(1u64, epoch_salt, 0u64, slot))
+        }
+        return take keys
+    }
+    if mode == MODE_SKEW {
+        return list.new()
+    }
+    let mut keys: List[Bytes] = list.with_capacity(ops)
+    for i in 0u64 .. ops {
+        let slot = (caller * 64 + i) % 512
+        list.push(mut keys, make_key(4u64, epoch_salt, 0u64, slot))
+    }
+    take keys
+}
+
+fn recv_req(inbox: Inbox[ClaimReq], policy: u64, budget: u64) -> (Option[ClaimReq], u64) waits {
+    if policy == POLICY_PARKED {
+        return match conn.receive(inbox) {
+            Ok(take req) => (Some(take req), budget),
+            Error(Closed) => (None, budget),
+            Error(Capacity(_)) => fail("owner inbox capacity"),
+        }
+    }
+    let limit = if policy == POLICY_FIXED { POLL_FIXED_ITERS } else { budget }
+    for _ in 0u64 .. limit {
+        match conn.try_receive(inbox) {
+            Ok(take req) => {
+                let next_budget = if policy == POLICY_ADAPTIVE {
+                    let doubled = if budget == 0 { 2u64 } else { budget * 2 }
+                    if doubled > POLL_ADAPT_MAX { POLL_ADAPT_MAX } else { doubled }
+                } else {
+                    budget
+                }
+                return (Some(take req), next_budget)
+            },
+            Error(Empty) => {},
+            Error(Closed) => return (None, budget),
+            Error(Capacity(_)) => fail("owner inbox capacity"),
+        }
+    }
+    let next_budget = if policy == POLICY_ADAPTIVE { budget / 2 } else { budget }
+    match conn.receive(inbox) {
+        Ok(take req) => (Some(take req), next_budget),
+        Error(Closed) => (None, next_budget),
+        Error(Capacity(_)) => fail("owner inbox capacity"),
+    }
+}
+
+fn recv_reply(
+    inbox: Inbox[ClaimReply],
+    policy: u64,
+    budget: u64,
+) -> (Option[ClaimReply], u64) waits {
+    if policy == POLICY_PARKED {
+        return match conn.receive(inbox) {
+            Ok(rep) => (Some(rep), budget),
+            Error(Closed) => (None, budget),
+            Error(Capacity(_)) => fail("caller reply capacity"),
+        }
+    }
+    let limit = if policy == POLICY_FIXED { POLL_FIXED_ITERS } else { budget }
+    for _ in 0u64 .. limit {
+        match conn.try_receive(inbox) {
+            Ok(rep) => {
+                let next_budget = if policy == POLICY_ADAPTIVE {
+                    let doubled = if budget == 0 { 2u64 } else { budget * 2 }
+                    if doubled > POLL_ADAPT_MAX { POLL_ADAPT_MAX } else { doubled }
+                } else {
+                    budget
+                }
+                return (Some(rep), next_budget)
+            },
+            Error(Empty) => {},
+            Error(Closed) => return (None, budget),
+            Error(Capacity(_)) => fail("caller reply capacity"),
+        }
+    }
+    let next_budget = if policy == POLICY_ADAPTIVE { budget / 2 } else { budget }
+    match conn.receive(inbox) {
+        Ok(rep) => (Some(rep), next_budget),
+        Error(Closed) => (None, next_budget),
+        Error(Capacity(_)) => fail("caller reply capacity"),
+    }
+}
+
+fn owner_unit(take setup: OwnerSetup) -> u64 waits {
+    let OwnerSetup(ready: take ready, callers, max_keys, refuse_at, owner_policy) = take setup
+    let (take client, take inbox): (Client[ClaimReq], Inbox[ClaimReq]) = result.unwrap(
+        conn.new(256, bytes 65536),
+    )
+    result.unwrap(conn.send(ready, take client))
+    let mut replies: List[Option[Client[ClaimReply]]] = list.with_capacity(callers)
+    for _ in 0u64 .. callers {
+        list.push(mut replies, None)
+    }
+    let mut current: Map[Bytes, u64] = map.new()
+    let mut previous: Map[Bytes, u64] = map.new()
+    let mut admitted: u64 = 0
+    let mut rotations: u64 = 0
+    let mut budget: u64 = POLL_ADAPT_INIT
+    loop {
+        let (take msg, next_b) = recv_req(inbox, owner_policy, budget)
+        budget = next_b
+        match take msg {
+            Some(Register(caller, reply: take reply)) => {
+                result.unwrap(conn.send(reply, Registered))
+                replies[caller] = Some(take reply)
+            },
+            Some(Claim(caller, key: take key)) => {
+                let reply: ClaimReply = if map.contains(current, key)
+                    || (map.len(previous) > 0 && map.contains(previous, key)) {
+                    Repeat
+                } else if refuse_at > 0 && admitted >= refuse_at {
+                    Refused
+                } else {
+                    if map.len(current) >= max_keys {
+                        previous = take current
+                        current = map.new()
+                        rotations += 1
+                    }
+                    map.insert(mut current, take key, 1u64)
+                    admitted += 1
+                    FirstWin
+                }
+                if let Some(tx) = view replies[caller] {
+                    result.unwrap(conn.send(tx, reply))
+                } else {
+                    fail("unregistered caller")
+                }
+            },
+            Some(Reset(ack: take ack)) => {
+                current = map.new()
+                previous = map.new()
+                admitted = 0
+                rotations = 0
+                result.unwrap(conn.send(ack, ResetAck))
+            },
+            Some(Stop) => break,
+            None => break,
+        }
+    }
+    rotations
+}
+
+fn caller_unit(take job: CallerJob) -> CallerReport waits {
+    let CallerJob(
+        id,
+        mode,
+        callers,
+        ops,
+        warmup,
+        seed,
+        max_keys,
+        epoch_salt,
+        origin_ns,
+        caller_policy,
+        clock,
+        err,
+        owner: take owner,
+        barrier_ready: take barrier_ready,
+        barrier_done: take barrier_done,
+    ) = take job
+    let (take reply_tx, take reply_in): (Client[ClaimReply], Inbox[ClaimReply]) = result.unwrap(
+        conn.new(2, bytes 0),
+    )
+    let (take go_tx, take go_in): (Client[u64], Inbox[u64]) = result.unwrap(
+        conn.new(2, bytes 0),
+    )
+    result.unwrap(conn.send(owner, Register(caller: id, reply: take reply_tx)))
+    let _ = result.unwrap(conn.receive(reply_in))
+
+    let warm_salt = mix64(seed ^ 0x1111111111111111u64)
+    let warm_keys = generate_mixed_keys(id, callers, warmup, seed, warm_salt)
+    let timed_keys = generate_mode_keys(mode, id, callers, ops, seed, epoch_salt)
+    let skew_pool = if mode == MODE_SKEW {
+        make_skew_pool(max_keys * 3, epoch_salt)
+    } else {
+        list.new()
+    }
+
+    let mut budget: u64 = POLL_ADAPT_INIT
+    for take wk in take warm_keys {
+        result.unwrap(conn.send(owner, Claim(caller: id, key: take wk)))
+        let (_, nb) = recv_reply(reply_in, caller_policy, budget)
+        budget = nb
+    }
+
+    result.unwrap(conn.send(barrier_ready, (id, take go_tx)))
+    let _ = result.unwrap(conn.receive(go_in))
+
+    let mut first_lat_ns: List[u64] = list.with_capacity(ops)
+    let mut repeat_lat_ns: List[u64] = list.with_capacity(ops)
+    let mut first_wins: u64 = 0
+    let mut repeats: u64 = 0
+    let mut refused: u64 = 0
+    let mut errors: u64 = 0
+    let mut win_xor: u64 = 0
+    let mut win_sum: u64 = 0
+
+    let first_start_ns = host.mono_ns(clock) - origin_ns
+    if mode == MODE_SKEW {
+        for wave in 0u64 .. 7u64 {
+            let idxs = skew_wave_indices(wave, max_keys, id)
+            let mut wf: u64 = 0
+            let mut wr: u64 = 0
+            let mut wref: u64 = 0
+            let mut wxor: u64 = 0
+            let mut wsum: u64 = 0
+            for idx in idxs {
+                let key = clone_bytes(skew_pool[idx])
+                let h1 = key_hash1(key)
+                let h2 = key_hash2(key)
+                let t0 = host.mono_ns(clock)
+                match conn.send(owner, Claim(caller: id, key: take key)) {
+                    Ok(()) => {
+                        let (rep_opt, nb) = recv_reply(reply_in, caller_policy, budget)
+                        budget = nb
+                        let dt = host.mono_ns(clock) - t0
+                        match rep_opt {
+                            Some(FirstWin) => {
+                                wf += 1
+                                first_wins += 1
+                                wxor = wxor ^ h1
+                                wsum = int.wrapping_add(wsum, h2)
+                                win_xor = win_xor ^ h1
+                                win_sum = int.wrapping_add(win_sum, h2)
+                                list.push(mut first_lat_ns, dt)
+                            },
+                            Some(Repeat) => {
+                                wr += 1
+                                repeats += 1
+                                list.push(mut repeat_lat_ns, dt)
+                            },
+                            Some(Refused) => {
+                                wref += 1
+                                refused += 1
+                            },
+                            _ => {
+                                errors += 1
+                            },
+                        }
+                    },
+                    Error(_) => {
+                        errors += 1
+                    },
+                }
+            }
+            let msg = "SKEW_CALLER id=\(id) wave=\(wave) first=\(wf) rep=\(wr) ref=\(wref) xor=\(wxor) sum=\(wsum)\n"
+            result.unwrap(stderr.write(err, msg))
+            result.unwrap(conn.send(barrier_done, id))
+            let _ = result.unwrap(conn.receive(go_in))
+        }
+    } else {
+        for take key in take timed_keys {
+            let h1 = key_hash1(key)
+            let h2 = key_hash2(key)
+            let t0 = host.mono_ns(clock)
+            match conn.send(owner, Claim(caller: id, key: take key)) {
+                Ok(()) => {
+                    let (rep_opt, nb) = recv_reply(reply_in, caller_policy, budget)
+                    budget = nb
+                    let dt = host.mono_ns(clock) - t0
+                    match rep_opt {
+                        Some(FirstWin) => {
+                            first_wins += 1
+                            win_xor = win_xor ^ h1
+                            win_sum = int.wrapping_add(win_sum, h2)
+                            list.push(mut first_lat_ns, dt)
+                        },
+                        Some(Repeat) => {
+                            repeats += 1
+                            list.push(mut repeat_lat_ns, dt)
+                        },
+                        Some(Refused) => {
+                            refused += 1
+                        },
+                        _ => {
+                            errors += 1
+                        },
+                    }
+                },
+                Error(_) => {
+                    errors += 1
+                },
+            }
+        }
+    }
+    let finish_ns = host.mono_ns(clock) - origin_ns
+
+    if mode == MODE_RESET {
+        result.unwrap(conn.send(barrier_done, id))
+        let _ = result.unwrap(conn.receive(go_in))
+        let ep2_keys_a = generate_mode_keys(mode, id, callers, ops, seed, epoch_salt)
+        let ep2_keys_b = generate_mode_keys(mode, id, callers, ops, seed, epoch_salt)
+        let mut ep2_first: u64 = 0
+        let mut ep2_rep: u64 = 0
+        let mut ep2_xor: u64 = 0
+        let mut ep2_sum: u64 = 0
+        for take key in take ep2_keys_a {
+            let h1 = key_hash1(key)
+            let h2 = key_hash2(key)
+            result.unwrap(conn.send(owner, Claim(caller: id, key: take key)))
+            let (rep_opt, nb) = recv_reply(reply_in, caller_policy, budget)
+            budget = nb
+            match rep_opt {
+                Some(FirstWin) => {
+                    ep2_first += 1
+                    ep2_xor = ep2_xor ^ h1
+                    ep2_sum = int.wrapping_add(ep2_sum, h2)
+                },
+                Some(Repeat) => {
+                    ep2_rep += 1
+                },
+                _ => {
+                    refused += 1
+                },
+            }
+        }
+        let mut ep2_w2_first: u64 = 0
+        let mut ep2_w2_rep: u64 = 0
+        for take key in take ep2_keys_b {
+            result.unwrap(conn.send(owner, Claim(caller: id, key: take key)))
+            let (rep_opt, nb) = recv_reply(reply_in, caller_policy, budget)
+            budget = nb
+            match rep_opt {
+                Some(FirstWin) => {
+                    ep2_w2_first += 1
+                },
+                Some(Repeat) => {
+                    ep2_w2_rep += 1
+                },
+                _ => {
+                    refused += 1
+                },
+            }
+        }
+        let msg = "RESET_CALLER id=\(id) ep1_first=\(first_wins) ep2_first=\(ep2_first) ep2_rep=\(ep2_rep) ep2_xor=\(ep2_xor) ep2_sum=\(ep2_sum) ep2_wave2_first=\(ep2_w2_first) ep2_wave2_rep=\(ep2_w2_rep)\n"
+        result.unwrap(stderr.write(err, msg))
+    }
+
+    CallerReport(
+        first_start_ns: first_start_ns,
+        finish_ns: finish_ns,
+        first_wins: first_wins,
+        repeats: repeats,
+        refused: refused,
+        errors: errors,
+        win_xor: win_xor,
+        win_sum: win_sum,
+        first_lat_ns: take first_lat_ns,
+        repeat_lat_ns: take repeat_lat_ns,
+    )
+}
+
+fn parse_policy(s: View[String]) -> u64 {
+    if s == "parked" {
+        POLICY_PARKED
+    } else if s == "fixed-poll" {
+        POLICY_FIXED
+    } else if s == "adaptive-poll" {
+        POLICY_ADAPTIVE
+    } else {
+        fail("unknown policy")
+    }
+}
+
+fn policy_name(p: u64) -> String {
+    if p == POLICY_PARKED {
+        string.from("parked")
+    } else if p == POLICY_FIXED {
+        string.from("fixed-poll")
+    } else {
+        string.from("adaptive-poll")
+    }
+}
+
+fn parse_mode(s: View[String]) -> u64 {
+    if s == "mixed" {
+        MODE_MIXED
+    } else if s == "collision" {
+        MODE_COLLISION
+    } else if s == "pressure" {
+        MODE_PRESSURE
+    } else if s == "storm" {
+        MODE_STORM
+    } else if s == "reset" {
+        MODE_RESET
+    } else if s == "skew" {
+        MODE_SKEW
+    } else {
+        fail("unknown mode")
+    }
+}
+
+fn mode_name(m: u64) -> String {
+    if m == MODE_MIXED {
+        string.from("mixed")
+    } else if m == MODE_COLLISION {
+        string.from("collision")
+    } else if m == MODE_PRESSURE {
+        string.from("pressure")
+    } else if m == MODE_STORM {
+        string.from("storm")
+    } else if m == MODE_SKEW {
+        string.from("skew")
+    } else {
+        string.from("reset")
+    }
+}
+
+fn percentile(sorted: List[u64], num: u64, den: u64) -> u64 noalloc {
+    let n = list.len(sorted)
+    if n == 0 {
+        return 0
+    }
+    let rank = (n * num + den - 1) / den
+    let idx = if rank == 0 {
+        0u64
+    } else if rank - 1 >= n {
+        n - 1
+    } else {
+        rank - 1
+    }
+    sorted[idx]
+}
+
+pub fn main(
+    tasks: Tasks,
+    c: Cores,
+    clock: Clock,
+    out: Stdout,
+    err: Stderr,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    let mut mode: u64 = MODE_MIXED
+    let mut callers: u64 = 4
+    let mut ops: u64 = 4000
+    let mut warmup: u64 = 500
+    let mut seed: u64 = 1
+    let mut max_keys: u64 = 131072
+    let mut refuse_at: u64 = 0
+    let mut dedicated: u64 = 0
+    let mut owner_policy: u64 = POLICY_PARKED
+    let mut caller_policy: u64 = POLICY_PARKED
+
+    let mut idx: u64 = 0
+    while let Some(flag) = args.get(argv, idx) {
+        let val = option.unwrap(args.get(argv, idx + 1))
+        if flag == "--mode" {
+            mode = parse_mode(val)
+        } else if flag == "--callers" {
+            callers = result.unwrap(int.parse(val))
+        } else if flag == "--ops" {
+            ops = result.unwrap(int.parse(val))
+        } else if flag == "--warmup" {
+            warmup = result.unwrap(int.parse(val))
+        } else if flag == "--seed" {
+            seed = result.unwrap(int.parse(val))
+        } else if flag == "--max-keys" {
+            max_keys = result.unwrap(int.parse(val))
+        } else if flag == "--refuse-at" {
+            refuse_at = result.unwrap(int.parse(val))
+        } else if flag == "--dedicated-owner" {
+            dedicated = result.unwrap(int.parse(val))
+        } else if flag == "--owner-policy" {
+            owner_policy = parse_policy(val)
+        } else if flag == "--caller-policy" {
+            caller_policy = parse_policy(val)
+        } else {
+            fail("unknown flag")
+        }
+        idx += 2
+    }
+
+    if mode == MODE_PRESSURE && refuse_at == 0 {
+        refuse_at = max_keys
+    }
+
+    let origin_ns = host.mono_ns(clock)
+    let epoch_salt = mix64(seed ^ 0x2222222222222222u64)
+
+    let (take ready_tx, take ready_in): (
+        Client[Client[ClaimReq]],
+        Inbox[Client[ClaimReq]],
+    ) = result.unwrap(conn.new(1, bytes 0))
+    let (take ack_tx, take ack_in): (Client[ClaimReply], Inbox[ClaimReply]) = result.unwrap(
+        conn.new(2, bytes 0),
+    )
+    let (take bready_tx, take bready_in): (
+        Client[(u64, Client[u64])],
+        Inbox[(u64, Client[u64])],
+    ) = result.unwrap(conn.new(callers + 1, bytes 0))
+    let (take bdone_tx, take bdone_in): (Client[u64], Inbox[u64]) = result.unwrap(
+        conn.new(callers + 1, bytes 0),
+    )
+
+    let owner_setup = OwnerSetup(
+        ready: take ready_tx,
+        callers: callers,
+        max_keys: max_keys,
+        refuse_at: refuse_at,
+        owner_policy: owner_policy,
+    )
+    let owner_h: Task[u64] = if dedicated != 0 {
+        result.unwrap(task.spawn_unit_on(tasks, c, bytes 268435456, take owner_setup, owner_unit))
+    } else {
+        result.unwrap(task.spawn_unit(tasks, bytes 268435456, take owner_setup, owner_unit))
+    }
+    let owner_tx = result.unwrap(conn.receive(ready_in))
+
+    let mut handles: List[Task[CallerReport]] = list.with_capacity(callers)
+    for id in 0u64 .. callers {
+        let h = result.unwrap(
+            task.spawn_unit(
+                tasks,
+                bytes 16777216,
+                CallerJob(
+                    id: id,
+                    mode: mode,
+                    callers: callers,
+                    ops: ops,
+                    warmup: warmup,
+                    seed: seed,
+                    max_keys: max_keys,
+                    epoch_salt: epoch_salt,
+                    origin_ns: origin_ns,
+                    caller_policy: caller_policy,
+                    clock: clock,
+                    err: err,
+                    owner: conn.client(owner_tx),
+                    barrier_ready: conn.client(bready_tx),
+                    barrier_done: conn.client(bdone_tx),
+                ),
+                caller_unit,
+            ),
+        )
+        list.push(mut handles, take h)
+    }
+
+    let mut go_clients: List[Client[u64]] = list.with_capacity(callers)
+    for _ in 0u64 .. callers {
+        let (_, take gtx) = result.unwrap(conn.receive(bready_in))
+        list.push(mut go_clients, take gtx)
+    }
+    result.unwrap(conn.send(owner_tx, Reset(ack: conn.client(ack_tx))))
+    let _ = result.unwrap(conn.receive(ack_in))
+    for i in 0u64 .. callers {
+        result.unwrap(conn.send(go_clients[i], 1u64))
+    }
+
+    if mode == MODE_SKEW {
+        for wave in 0u64 .. 7u64 {
+            for _ in 0u64 .. callers {
+                let _ = result.unwrap(conn.receive(bdone_in))
+            }
+            for i in 0u64 .. callers {
+                result.unwrap(conn.send(go_clients[i], wave + 2))
+            }
+        }
+    }
+
+    if mode == MODE_RESET {
+        for _ in 0u64 .. callers {
+            let _ = result.unwrap(conn.receive(bdone_in))
+        }
+        result.unwrap(conn.send(owner_tx, Reset(ack: conn.client(ack_tx))))
+        let _ = result.unwrap(conn.receive(ack_in))
+        for i in 0u64 .. callers {
+            result.unwrap(conn.send(go_clients[i], 2u64))
+        }
+    }
+
+    let mut min_start: u64 = 18446744073709551615u64
+    let mut max_start: u64 = 0
+    let mut min_end: u64 = 18446744073709551615u64
+    let mut max_end: u64 = 0
+    let mut first_wins: u64 = 0
+    let mut repeats: u64 = 0
+    let mut refused: u64 = 0
+    let mut errors: u64 = 0
+    let mut win_xor: u64 = 0
+    let mut win_sum: u64 = 0
+    let mut first_all: List[u64] = list.with_capacity(callers * ops)
+    let mut repeat_all: List[u64] = list.with_capacity(callers * ops)
+
+    while let Some(take h) = list.pop(mut handles) {
+        let rep = result.unwrap(task.join(take h))
+        if rep.first_start_ns < min_start {
+            min_start = rep.first_start_ns
+        }
+        if rep.first_start_ns > max_start {
+            max_start = rep.first_start_ns
+        }
+        if rep.finish_ns < min_end {
+            min_end = rep.finish_ns
+        }
+        if rep.finish_ns > max_end {
+            max_end = rep.finish_ns
+        }
+        first_wins += rep.first_wins
+        repeats += rep.repeats
+        refused += rep.refused
+        errors += rep.errors
+        win_xor = win_xor ^ rep.win_xor
+        win_sum = int.wrapping_add(win_sum, rep.win_sum)
+        list.append(mut first_all, rep.first_lat_ns)
+        list.append(mut repeat_all, rep.repeat_lat_ns)
+    }
+
+    result.unwrap(conn.send(owner_tx, Stop))
+    let rotations = result.unwrap(task.join(take owner_h))
+
+    list.sort_ordered(mut first_all)
+    list.sort_ordered(mut repeat_all)
+
+    let total_ops = first_wins + repeats + refused + errors
+    let span_ns = int.saturating_sub(max_end, min_start)
+    let overlap_ok: u64 = if max_start < min_end { 1u64 } else { 0u64 }
+    let overlap_ns = int.saturating_sub(min_end, max_start)
+
+    let first_p50 = percentile(first_all, 50, 100)
+    let first_p95 = percentile(first_all, 95, 100)
+    let first_p99 = percentile(first_all, 99, 100)
+    let first_p999 = percentile(first_all, 999, 1000)
+    let first_max = percentile(first_all, 100, 100)
+
+    let repeat_p50 = percentile(repeat_all, 50, 100)
+    let repeat_p95 = percentile(repeat_all, 95, 100)
+    let repeat_p99 = percentile(repeat_all, 99, 100)
+    let repeat_p999 = percentile(repeat_all, 999, 1000)
+    let repeat_max = percentile(repeat_all, 100, 100)
+
+    let mname = mode_name(mode)
+    let opname = policy_name(owner_policy)
+    let cpname = policy_name(caller_policy)
+    let line = "RESULT arm=hirsel mode=\(mname) callers=\(callers) ops=\(ops) warmup=\(warmup) seed=\(seed) max_keys=\(max_keys) refuse_at=\(refuse_at) rotations=\(rotations) shards=1 owners=1 dedicated=\(dedicated) owner_policy=\(opname) caller_policy=\(cpname) total_ops=\(total_ops) first_wins=\(first_wins) repeats=\(repeats) refused=\(refused) errors=\(errors) win_xor=\(win_xor) win_sum=\(win_sum) min_start_ns=\(min_start) max_start_ns=\(max_start) min_end_ns=\(min_end) max_end_ns=\(max_end) span_ns=\(span_ns) overlap_ok=\(overlap_ok) overlap_ns=\(overlap_ns) first_p50_ns=\(first_p50) first_p95_ns=\(first_p95) first_p99_ns=\(first_p99) first_p999_ns=\(first_p999) first_max_ns=\(first_max) repeat_p50_ns=\(repeat_p50) repeat_p95_ns=\(repeat_p95) repeat_p99_ns=\(repeat_p99) repeat_p999_ns=\(repeat_p999) repeat_max_ns=\(repeat_max)\n"
+    result.unwrap(stdout.write(out, line))
+    Ok(())
+}
