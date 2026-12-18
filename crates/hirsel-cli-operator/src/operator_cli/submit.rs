@@ -603,6 +603,11 @@ fn submit(
             }
             inputs.manifest = directory;
             let live = if offline {
+                if let Some(text) = request {
+                    let id = super::request_id(Some(text))
+                        .map_err(|e| Failure::input("request-id", e))?;
+                    super::offline::recorded(&id, env)?;
+                }
                 None
             } else {
                 let request = super::receipt::fleet::approved_request(approve.as_ref(), request)?;
@@ -694,6 +699,12 @@ fn submit(
         ));
     }
     if offline {
+        if request.is_some() {
+            return Err(Failure::input(
+                "request-id",
+                "--request-id with --offline reads the parent operation this machine recorded for an app.hirsel release; a standalone package has none",
+            ));
+        }
         super::offline::offline_plan(compiler, inputs, declaration, name.as_deref(), env)?;
         if let Some(path) = &plan_out {
             write_plan_out(path, env)?;

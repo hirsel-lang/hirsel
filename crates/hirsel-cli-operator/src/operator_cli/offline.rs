@@ -12,6 +12,27 @@ use hirsel_core_ids::hex;
 use serde_json::{Value, json};
 use std::path::Path;
 
+/// The parent operation this machine recorded for `request`, read from its private
+/// operations directory without any Catalog. A dispatch marker without its parent map is
+/// an unresolved operation, never a fresh start.
+pub(super) fn recorded(request: &[u8], env: &mut Envelope) -> Result<(), Failure> {
+    let id = hex::encode(request);
+    let Some(parent) = super::receipt::fleet::Parent::load(request)? else {
+        env.set_operation(json!({"kind": "stack", "request_id": id, "recorded": false}));
+        return Ok(());
+    };
+    let dispatch = if parent.issued()? { "possible" } else { "none" };
+    env.set_operation(json!({
+        "kind": "stack",
+        "request_id": id,
+        "recorded": true,
+        "review_digest": parent.review_digest,
+        "children": parent.children(),
+        "dispatch": dispatch,
+    }));
+    Ok(())
+}
+
 fn registration_json(g: &Registration, spread: Option<&[String]>) -> Value {
     json!({
         "name": g.name,

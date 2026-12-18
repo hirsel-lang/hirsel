@@ -79,3 +79,149 @@ fn offline_preview_succeeds_without_network_and_verifies_no_runtime_fact() {
         assert!(missing.iter().any(|m| m == fact), "{fact}: {web}");
     }
 }
+
+/// The synthetic one-Place release of the laws above, in `root/app`.
+fn release(root: &Path) {
+    let app = root.join("app");
+    write(&app, "hirsel.hcfg", r#"pkg_v1.Workspace(members: ["web"])"#);
+    write(
+        &app,
+        "web/hirsel.hcfg",
+        r#"pkg_v1.Package(name: "local/web", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program(grants: Some([]))))"#,
+    );
+    write(
+        &app,
+        "web/main.hirsel",
+        "pub fn main() -> Result[(), ()] { Ok(()) }",
+    );
+    write(
+        &app,
+        "app.hirsel",
+        "pub fn compose() -> app.App {\n    let web = app.place(\"web\", \"web\")\n    app.new(\"release\", [app.host(web)])\n}\n",
+    );
+}
+
+/// An offline plan of `target`; the release binds its one slot by key, a package by hash.
+fn offline(root: &Path, target: &str, args: &[&str]) -> std::process::Output {
+    let hash = "a".repeat(64);
+    let recipe = if target == "app" {
+        format!("web={hash}")
+    } else {
+        hash
+    };
+    hirsel_test_platform::offline::offline_editor(&hirsel_bin())
+        .current_dir(root)
+        .env("HOME", root.join("home"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_RUNTIME_DIR", root.join("run"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .args(["deploy", target, "--plan", "--offline", "--recipe", &recipe])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// Write a private file the way the operator's durable receipts are kept.
+fn private(path: &Path, bytes: &[u8]) {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path.parent().unwrap())
+        .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+/// Resume reads the durable parent map, offline too: the preview
+/// shows exactly the recorded children by role, Catalog and request; a parent that may have
+/// reached its Catalogs is unresolved until resumed with its own request ID; and a dispatch
+/// marker without its map is an unresolved operation, never a fresh start.
+#[test]
+fn offline_preview_reads_the_recorded_parent_and_never_restarts_an_unresolved_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    release(root);
+    let request = "0123456789abcdef0123456789abcdef";
+    let catalog = "3333444455556666777788889999aaaa";
+    let children = serde_json::json!([{
+        "catalog": catalog,
+        "request": "fedcba9876543210fedcba9876543210",
+        "group": "web",
+        "role": "root",
+        "operation": "register",
+        "predecessor": "00",
+        "input_digest": "11".repeat(32),
+        "intent_digest": "22".repeat(32),
+    }]);
+    let parent = serde_json::json!({
+        "request": request,
+        "review_digest": "33".repeat(32),
+        "children": children,
+    });
+    let operations = root.join("state/hirsel/operations");
+    let map = operations.join(format!("stack-{request}.json"));
+    private(&map, &serde_json::to_vec(&parent).unwrap());
+
+    let json = |output: &std::process::Output| -> Value {
+        serde_json::from_str(&stdout(output)).unwrap_or_else(|e| {
+            panic!(
+                "{e}\nstdout:\n{}\nstderr:\n{}",
+                stdout(output),
+                stderr(output)
+            )
+        })
+    };
+    // Reviewed but never sent: the preview reports the map and sends nothing.
+    let reviewed = offline(root, "app", &["--request-id", request, "--json"]);
+    assert_eq!(reviewed.status.code(), Some(0), "{}", stderr(&reviewed));
+    let doc = json(&reviewed);
+    assert_eq!(doc["outcome"]["effect"], "none");
+    let operation = &doc["operation"];
+    assert_eq!(operation["request_id"], request, "{operation}");
+    assert_eq!(operation["review_digest"], parent["review_digest"]);
+    assert_eq!(operation["children"], children);
+    assert_eq!(operation["dispatch"], "none");
+    assert!(
+        !map.with_extension("issued").exists(),
+        "a preview marked dispatch"
+    );
+
+    // Possibly sent: the first blocker is the unknown outcome at its Catalog and request.
+    private(&map.with_extension("issued"), b"\"marker\"");
+    let sent = offline(root, "app", &["--request-id", request]);
+    assert_eq!(sent.status.code(), Some(0), "{}", stderr(&sent));
+    let text = stdout(&sent);
+    let first = text
+        .lines()
+        .find(|line| line.starts_with("blocker "))
+        .unwrap_or_else(|| panic!("no blocker line:\n{text}"));
+    assert!(first.starts_with("blocker OutcomeUnknown: "), "{first}");
+    assert!(first.contains(&format!("catalog/{catalog}")), "{first}");
+    assert!(
+        first.contains(&format!("--request-id {request}")),
+        "{first}"
+    );
+
+    // The map is gone but dispatch may have happened: refuse, and name the recovery identity.
+    fs::remove_file(&map).unwrap();
+    let lost = offline(root, "app", &["--request-id", request, "--json"]);
+    assert_ne!(lost.status.code(), Some(0), "{}", stdout(&lost));
+    let doc = json(&lost);
+    let message = doc["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("OutcomeUnknown: "), "{doc}");
+    assert!(!map.exists(), "an offline preview recreated a parent map");
+
+    // A standalone package records no parent; its request ID is refused, not ignored.
+    let standalone = offline(root, "app/web", &["--request-id", request, "--json"]);
+    assert_ne!(standalone.status.code(), Some(0), "{}", stdout(&standalone));
+    assert_eq!(json(&standalone)["error"]["field"], "request-id");
+}

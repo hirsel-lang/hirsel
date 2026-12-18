@@ -115,15 +115,45 @@ impl Fact {
     }
 }
 
-/// A refusal that names a typed reason gets that reason's next action as the first text line,
-/// so the default text gives the first actionable blocker. The refusal and exit stay unchanged.
+/// Where the operation stands: its qualified Catalogs and the request ID that recovers it.
+/// The children name their Catalogs; without them the selected target names its one Catalog.
+fn boundary(env: &Envelope) -> Option<String> {
+    let operation = env.operation.as_ref();
+    let mut catalogs: Vec<&str> = operation
+        .and_then(|op| op["children"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|child| child["catalog"].as_str())
+        .collect();
+    catalogs.dedup();
+    if catalogs.is_empty()
+        && let Some(authority) = env.target.as_ref().and_then(|t| t["authority"].as_str())
+    {
+        catalogs.push(authority);
+    }
+    let mut parts: Vec<String> = catalogs.iter().map(|c| format!("catalog/{c}")).collect();
+    if let Some(request) = operation.and_then(|op| op["request_id"].as_str()) {
+        parts.push(format!("--request-id {request}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+fn blocker(reason: Reason, env: &Envelope) -> String {
+    match boundary(env) {
+        Some(at) => format!("blocker {}: {} ({at})", reason.code(), reason.next()),
+        None => format!("blocker {}: {}", reason.code(), reason.next()),
+    }
+}
+
+/// A refusal that names a typed reason gets that reason's repair as the first text line,
+/// with the Catalogs and request ID it applies to. The refusal and exit stay unchanged.
 pub(crate) fn explain(env: &mut Envelope) {
     let Some(error) = env.error.as_ref() else {
         return;
     };
     if let Some(reason) = Reason::of(&error.message) {
-        env.text
-            .insert(0, format!("blocker {}: {}", reason.code(), reason.next()));
+        let line = blocker(reason, env);
+        env.text.insert(0, line);
     }
 }
 
@@ -210,9 +240,22 @@ pub(crate) fn offline_root(
 
 /// The offline `topology` section and the first actionable blocker for the text output.
 pub(crate) fn offline(roots: Vec<Value>, blocker: Option<String>, env: &mut Envelope) {
-    let first = blocker.unwrap_or_else(|| {
-        "no local blocker; plan with --context NAME to read the Catalog snapshot".to_owned()
-    });
+    // A recorded parent that may have reached a Catalog must resume with its own request ID
+    // before any new plan; that outranks every local fix.
+    let possible = env
+        .operation
+        .as_ref()
+        .is_some_and(|op| op["dispatch"] == "possible");
+    let line = if possible {
+        self::blocker(Reason::OutcomeUnknown, env)
+    } else {
+        format!(
+            "blocker {}",
+            blocker.unwrap_or_else(|| {
+                "no local blocker; plan with --context NAME to read the Catalog snapshot".to_owned()
+            })
+        )
+    };
     env.result_mut()["topology"] = json!({
         "policy_digest": null,
         "snapshot_revision": null,
@@ -221,5 +264,5 @@ pub(crate) fn offline(roots: Vec<Value>, blocker: Option<String>, env: &mut Enve
         "reasons": [],
         "failure_scenarios": [],
     });
-    env.text.insert(0, format!("blocker {first}"));
+    env.text.insert(0, line);
 }
