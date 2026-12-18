@@ -10,7 +10,7 @@ use std::time::Duration;
 use hirsel_cli_args::{
     AttachOption, CompilerOption, ProfileExportOption, ProfileQueryOption, Request,
 };
-use hirsel_core_ids::prof_job::{self, By, Group, Job, Outcome, Query};
+use hirsel_core_ids::prof_job::{self, Job, Outcome};
 use hirsel_core_ids::prof_settings::{self as prof, MemMode};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -530,8 +530,8 @@ pub(crate) fn query(invocation: Request<ProfileQueryOption>) -> Result<()> {
             .cloned()
             .ok_or("prof query is missing its second argument")
     };
-    let mut by = By::SelfCost;
-    let mut group = Group::DefPath;
+    let mut by = "self";
+    let mut group = "def_path";
     let mut event = None;
     let mut filter = None;
     let mut limit = match command {
@@ -539,8 +539,8 @@ pub(crate) fn query(invocation: Request<ProfileQueryOption>) -> Result<()> {
         _ => 20,
     };
     let (mut start_ns, mut end_ns, mut incident, mut html) = (None, None, None, None);
-    let mut depth = 5;
-    let mut min_delta_pct = 1.0;
+    let mut depth: u32 = 5;
+    let mut min_delta_pct: f64 = 1.0;
     let mut json = false;
     for option in invocation.options {
         match option {
@@ -551,15 +551,15 @@ pub(crate) fn query(invocation: Request<ProfileQueryOption>) -> Result<()> {
             ProfileQueryOption::Json => json = true,
             ProfileQueryOption::ProfBy(value) => {
                 by = match value.as_str() {
-                    "self" => By::SelfCost,
-                    "inclusive" => By::Inclusive,
+                    "self" => "self",
+                    "inclusive" => "inclusive",
                     _ => return Err("--by requires self or inclusive".into()),
                 }
             }
             ProfileQueryOption::ProfGroup(value) => {
                 group = match value.as_str() {
-                    "def_path" => Group::DefPath,
-                    "instance" => Group::Instance,
+                    "def_path" => "def_path",
+                    "instance" => "instance",
                     _ => return Err("--group requires def_path or instance".into()),
                 }
             }
@@ -585,43 +585,129 @@ pub(crate) fn query(invocation: Request<ProfileQueryOption>) -> Result<()> {
             html,
         });
     }
-    let request = match command {
-        "prof summary" => Query::Summary,
-        "prof tail" => Query::Tail,
-        "prof schema" => Query::Schema,
-        "prof top" => Query::Top {
-            by,
-            event,
-            group,
-            filter,
-        },
-        "prof annotate" => Query::Annotate { target: operand()? },
-        "prof peak-mem" => Query::PeakMem,
-        "prof stages" => Query::Stages,
-        "prof units" => Query::Units,
-        "prof losses" => Query::Losses,
-        "prof callers" => Query::Callers {
-            target: operand()?,
-            depth,
-        },
-        "prof callees" => Query::Callees {
-            target: operand()?,
-            depth,
-        },
-        "prof diff" => Query::Diff {
-            head: operand()?.into(),
-            by,
-            group,
-            min_delta_pct,
-        },
+    let subcommand = command
+        .strip_prefix("prof ")
+        .ok_or("unexpected profile query command")?;
+    let input_path = Path::new(path);
+    let input_name = input_path
+        .file_name()
+        .ok_or("prof query input must be a file path")?;
+    let input_dir = raw_observation_dir(input_path);
+    let mut staged_diff: Option<tempfile::TempDir> = None;
+    let mut base_arg: OsString = input_name.to_os_string();
+    let mut owned_args: Vec<OsString> = Vec::new();
+    let limit_str = limit.to_string();
+    owned_args.push(OsString::from("--limit"));
+    owned_args.push(OsString::from(limit_str));
+    match command {
+        "prof summary" | "prof tail" | "prof schema" | "prof peak-mem" | "prof stages"
+        | "prof units" | "prof losses" => {}
+        "prof top" => {
+            owned_args.push(OsString::from("--by"));
+            owned_args.push(OsString::from(by));
+            owned_args.push(OsString::from("--group"));
+            owned_args.push(OsString::from(group));
+            if let Some(ev) = event {
+                owned_args.push(OsString::from("--event"));
+                owned_args.push(OsString::from(ev));
+            }
+            if let Some(flt) = filter {
+                owned_args.push(OsString::from("--filter"));
+                owned_args.push(OsString::from(flt));
+            }
+        }
+        "prof annotate" => {
+            owned_args.push(OsString::from("--"));
+            owned_args.push(OsString::from(operand()?));
+        }
+        "prof callers" | "prof callees" => {
+            owned_args.push(OsString::from("--depth"));
+            owned_args.push(OsString::from(depth.to_string()));
+            owned_args.push(OsString::from("--"));
+            owned_args.push(OsString::from(operand()?));
+        }
+        "prof diff" => {
+            if !min_delta_pct.is_finite() || min_delta_pct < 0.0 {
+                return Err("--min-delta-pct must be non-negative".into());
+            }
+            let head_raw = operand()?;
+            let head_path = Path::new(&head_raw);
+            let head_name = head_path
+                .file_name()
+                .ok_or("prof diff head must be a file path")?;
+            let head_arg = if raw_observation_dir(head_path) == input_dir && head_name != input_name
+            {
+                head_name.to_os_string()
+            } else {
+                let scratch = tempfile::tempdir()?;
+                std::fs::copy(input_path, scratch.path().join("base.hprof"))?;
+                std::fs::copy(head_path, scratch.path().join("head.hprof"))?;
+                base_arg = OsString::from("base.hprof");
+                staged_diff = Some(scratch);
+                OsString::from("head.hprof")
+            };
+            owned_args.push(OsString::from("--by"));
+            owned_args.push(OsString::from(by));
+            owned_args.push(OsString::from("--group"));
+            owned_args.push(OsString::from(group));
+            owned_args.push(OsString::from("--min-delta-pct"));
+            owned_args.push(OsString::from(format!("{min_delta_pct:.2}")));
+            owned_args.push(OsString::from("--"));
+            owned_args.push(head_arg);
+        }
         _ => unreachable!("profile command catalog"),
-    };
-    hand_off(&Job::Query {
-        profile: path.into(),
-        query: request,
-        limit,
-        json,
-    })
+    }
+    let work_dir = staged_diff
+        .as_ref()
+        .map_or(input_dir, tempfile::TempDir::path);
+    let mut argv: Vec<&OsStr> = Vec::with_capacity(3 + owned_args.len());
+    argv.push(OsStr::new("query"));
+    argv.push(OsStr::new(subcommand));
+    argv.push(base_arg.as_os_str());
+    for arg in &owned_args {
+        argv.push(arg.as_os_str());
+    }
+    let (_helper_fd, mut command_proc) = prof_image(command, &argv)?;
+    command_proc.current_dir(work_dir);
+    let output = command_proc.output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let detail = detail.strip_prefix("hirsel: ").unwrap_or(detail);
+        if detail.is_empty() {
+            return Err(format!(
+                "{command} failed ({})",
+                hirsel_launch::outcome_text(output.status)
+            )
+            .into());
+        }
+        return Err(detail.to_owned().into());
+    }
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    if json {
+        let mut env = hirsel_envelope::Envelope::ok(
+            command,
+            hirsel_envelope::ContractMode::Read,
+            Some(report),
+        );
+        env.outcome = hirsel_envelope::Outcome::observed();
+        env.normalize();
+        println!("{}", serde_json::to_string(&env)?);
+    } else {
+        let quality = report
+            .get("quality")
+            .and_then(serde_json::Value::as_object)
+            .ok_or("profile query output is missing quality object")?;
+        let result = report
+            .get("result")
+            .ok_or("profile query output is missing result value")?;
+        for (key, value) in quality {
+            println!("{key} = {value}");
+        }
+        println!();
+        println!("{result:#}");
+    }
+    Ok(())
 }
 
 pub(crate) fn export(invocation: Request<ProfileExportOption>) -> Result<()> {
@@ -677,285 +763,5 @@ fn raw_observation_file(out: &Path) -> std::io::Result<tempfile::NamedTempFile> 
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use hirsel_cli_args::{Action, Invocation, ProfileQueryOption, parse};
-    use hirsel_core_ids::prof_job::Mode;
-
-    use super::{
-        MAX_PANIC_LOG_BYTES, Run, attach, raw_observation_dir, raw_observation_file,
-        read_bounded_panic_log, stage_bounded_panic_log,
-    };
-
-    fn invoke(args: &[&str]) -> Invocation {
-        let Action::Invoke(invocation) = parse(args.iter().map(|arg| (*arg).to_owned()))
-            .unwrap_or_else(|error| panic!("parse {args:?}: {error}"))
-        else {
-            panic!("expected an invocation for {args:?}");
-        };
-        invocation
-    }
-
-    fn read_run(args: &[&str]) -> Result<Run, String> {
-        let Invocation::Compiler(mut request) = invoke(args) else {
-            panic!("expected a compiler request for {args:?}");
-        };
-        Run::read(&mut request).map_err(|error| error.to_string())
-    }
-
-    #[test]
-    fn rolling_capture_refuses_everything_it_cannot_record() {
-        const ROLLING: &str = "host.prof.recorder_bytes=1048576";
-        for (args, expected) in [
-            (&["prof", "run", "--set", ROLLING][..], "requires --tasks"),
-            (
-                &[
-                    "prof",
-                    "run",
-                    "--tasks",
-                    "--set",
-                    "host.prof.snapshot_after_ns=5",
-                ],
-                "host.prof.snapshot_after_ns requires host.prof.recorder_bytes",
-            ),
-            (
-                &[
-                    "prof",
-                    "run",
-                    "--tasks",
-                    "--set",
-                    "host.prof.recorder_bytes=1048575",
-                ],
-                "expected 1048576 through",
-            ),
-            (
-                &[
-                    "prof",
-                    "run",
-                    "--tasks",
-                    "--set",
-                    "host.prof.recorder_bytes=9223372036854775808",
-                ],
-                "expected 1048576 through 9223372036854775807",
-            ),
-            (
-                &[
-                    "prof",
-                    "run",
-                    "--tasks",
-                    "--set",
-                    ROLLING,
-                    "--set",
-                    "host.prof.snapshot_after_ns=0",
-                ],
-                "expected 1 through",
-            ),
-            (
-                &["prof", "run", "--tasks", "--mem", "--set", ROLLING],
-                "--mem",
-            ),
-            (
-                &["prof", "run", "--tasks", "--kernel", "--set", ROLLING],
-                "--kernel",
-            ),
-            (
-                &[
-                    "prof", "run", "--tasks", "--pmu", "cycles", "--set", ROLLING,
-                ],
-                "--pmu",
-            ),
-            (
-                &[
-                    "prof",
-                    "run",
-                    "--tasks",
-                    "--set",
-                    ROLLING,
-                    "--set",
-                    "host.prof.stack_bytes=4096",
-                ],
-                "host.prof.stack_bytes is unavailable",
-            ),
-            (
-                &[
-                    "prof", "replay", "--tape", "t.htape", "--tasks", "--set", ROLLING,
-                ],
-                "prof replay",
-            ),
-        ] {
-            let error = read_run(args)
-                .err()
-                .unwrap_or_else(|| panic!("accepted {args:?}"));
-            assert!(error.contains(expected), "{args:?}: {error}");
-        }
-        let Invocation::Attach(request) = invoke(&["prof", "attach", "1", "--set", ROLLING]) else {
-            panic!("expected an attach request");
-        };
-        let error = attach(request).unwrap_err().to_string();
-        assert!(error.contains("prof attach"), "{error}");
-
-        let run = read_run(&[
-            "prof",
-            "run",
-            "--tasks",
-            "--set",
-            ROLLING,
-            "--set",
-            "host.prof.snapshot_after_ns=250000000",
-        ])
-        .unwrap();
-        let Mode::Rolling(rolling) = run.mode() else {
-            panic!("expected a rolling capture");
-        };
-        assert_eq!(run.sampling.job().freq, 0);
-        let sampled = read_run(&[
-            "prof",
-            "run",
-            "--tasks",
-            "--set",
-            ROLLING,
-            "--set",
-            "host.prof.cpu_hz=99",
-        ])
-        .unwrap();
-        assert_eq!(sampled.sampling.job().freq, 99);
-        assert_eq!(rolling.recorder_bytes, 1_048_576);
-        assert_eq!(rolling.snapshot_after_ns, Some(250_000_000));
-        assert!(matches!(
-            read_run(&["prof", "run", "--tasks"]).unwrap().mode(),
-            Mode::Run
-        ));
-    }
-
-    #[test]
-    fn prof_query_subcommands_parse_limit_and_json() {
-        for subcommand in ["stages", "units", "losses", "timeline"] {
-            let args = vec![
-                "prof".to_owned(),
-                subcommand.to_owned(),
-                "run.hprof".to_owned(),
-                "--limit".to_owned(),
-                "42".to_owned(),
-                "--json".to_owned(),
-            ];
-            let Action::Invoke(Invocation::ProfileQuery(req)) =
-                parse(args).expect("parse prof subcommand")
-            else {
-                panic!("expected ProfileQuery for prof {subcommand}");
-            };
-            assert_eq!(req.command.name, format!("prof {subcommand}"));
-            assert_eq!(req.positional.as_deref(), Some("run.hprof"));
-            assert!(req.options.contains(&ProfileQueryOption::Json));
-            assert!(
-                req.options
-                    .contains(&ProfileQueryOption::ProfRows("42".to_owned()))
-            );
-        }
-    }
-
-    #[test]
-    fn raw_observation_dir_uses_output_parent_instead_of_system_temp() {
-        assert_eq!(
-            raw_observation_dir(Path::new("profile.hprof")),
-            Path::new(".")
-        );
-        assert_eq!(
-            raw_observation_dir(Path::new("captures/profile.hprof")),
-            Path::new("captures")
-        );
-        assert_eq!(
-            raw_observation_dir(Path::new("/var/data/captures/profile.hprof")),
-            Path::new("/var/data/captures")
-        );
-    }
-
-    #[test]
-    fn raw_observation_file_stages_in_output_dir_and_cleans_up_on_drop() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let output_dir = root.path().join("captures");
-        std::fs::create_dir(&output_dir).expect("create output dir");
-        let output_path = output_dir.join("profile.hprof");
-
-        let raw = raw_observation_file(&output_path).expect("stage raw observation file");
-        let staged_path = raw.path().to_path_buf();
-        assert_eq!(staged_path.parent(), Some(output_dir.as_path()));
-        assert_ne!(staged_path.parent(), Some(std::env::temp_dir().as_path()));
-        assert!(staged_path.exists());
-
-        drop(raw);
-        assert!(!staged_path.exists());
-    }
-
-    #[test]
-    fn prof_export_requires_pprof_format_and_output_path() {
-        for (args, expected) in [
-            (
-                &["prof", "export", "run.hprof", "--out", "out.pb"][..],
-                "prof export requires --format pprof",
-            ),
-            (
-                &[
-                    "prof",
-                    "export",
-                    "run.hprof",
-                    "--format",
-                    "json",
-                    "--out",
-                    "out.pb",
-                ],
-                "prof export requires --format pprof",
-            ),
-            (
-                &["prof", "export", "run.hprof", "--format", "pprof"],
-                "prof export requires --out PATH",
-            ),
-        ] {
-            let Invocation::ProfileExport(request) = invoke(args) else {
-                panic!("expected ProfileExport for {args:?}");
-            };
-            let error = super::export(request).unwrap_err().to_string();
-            assert!(error.contains(expected), "{args:?}: {error}");
-        }
-    }
-
-    #[test]
-    fn panic_log_reader_enforces_size_utf8_and_nul_bounds() {
-        let dir = tempfile::tempdir().expect("tempdir");
-
-        let exact = dir.path().join("exact.log");
-        let exact_bytes = vec![b'a'; MAX_PANIC_LOG_BYTES as usize];
-        std::fs::write(&exact, &exact_bytes).expect("write exact log");
-        assert_eq!(
-            read_bounded_panic_log(&exact)
-                .expect("64 KiB log fits")
-                .len(),
-            MAX_PANIC_LOG_BYTES as usize
-        );
-        let mut staged = stage_bounded_panic_log(&exact).expect("stage 64 KiB log");
-        let mut rewound = Vec::new();
-        std::io::Read::read_to_end(&mut staged, &mut rewound).expect("read rewound snapshot");
-        assert_eq!(rewound, exact_bytes);
-
-        let too_big = dir.path().join("oversized.log");
-        std::fs::write(&too_big, vec![b'a'; MAX_PANIC_LOG_BYTES as usize + 1])
-            .expect("write oversized log");
-        let err = read_bounded_panic_log(&too_big).expect_err("oversized log refused");
-        assert!(
-            err.to_string().contains(&format!(
-                "exceeds {MAX_PANIC_LOG_BYTES} bytes (65537 bytes)"
-            )),
-            "{err}"
-        );
-
-        let nul = dir.path().join("nul.log");
-        std::fs::write(&nul, b"stack backtrace:\0").expect("write nul log");
-        let err = read_bounded_panic_log(&nul).expect_err("NUL log refused");
-        assert!(err.to_string().contains("NUL byte"), "{err}");
-
-        let bad_utf8 = dir.path().join("bad-utf8.log");
-        std::fs::write(&bad_utf8, [0xff, 0xfe]).expect("write invalid utf8");
-        let err = read_bounded_panic_log(&bad_utf8).expect_err("invalid UTF-8 refused");
-        assert!(err.to_string().contains("valid UTF-8"), "{err}");
-    }
-}
+#[path = "prof_command_tests.rs"]
+mod tests;

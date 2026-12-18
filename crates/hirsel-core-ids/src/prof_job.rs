@@ -24,12 +24,6 @@ pub enum Job {
         debug: Option<OsString>,
         sources: Sources,
     },
-    Query {
-        profile: OsString,
-        query: Query,
-        limit: usize,
-        json: bool,
-    },
     Timeline {
         profile: OsString,
         selection: Selection,
@@ -97,40 +91,6 @@ pub enum By {
 pub enum Group {
     DefPath,
     Instance,
-}
-
-#[derive(Serialize, Deserialize)]
-pub enum Query {
-    Summary,
-    Tail,
-    Schema,
-    PeakMem,
-    Stages,
-    Units,
-    Losses,
-    Top {
-        by: By,
-        event: Option<String>,
-        group: Group,
-        filter: Option<String>,
-    },
-    Annotate {
-        target: String,
-    },
-    Callers {
-        target: String,
-        depth: u32,
-    },
-    Callees {
-        target: String,
-        depth: u32,
-    },
-    Diff {
-        head: OsString,
-        by: By,
-        group: Group,
-        min_delta_pct: f64,
-    },
 }
 
 #[derive(Serialize, Deserialize)]

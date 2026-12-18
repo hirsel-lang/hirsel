@@ -27,9 +27,7 @@ use std::process::ExitCode;
 
 use hirsel_core_ids::prof_job::{self, Job, Outcome};
 use hirsel_native_link::native_debug::resolve_symbols;
-use hirsel_prof::{
-    CaptureMode, CaptureOptions, Launch, ObservationOptions, Profile, Query, SourceRoots,
-};
+use hirsel_prof::{CaptureMode, CaptureOptions, Launch, ObservationOptions, Profile, SourceRoots};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -45,57 +43,12 @@ fn main() -> ExitCode {
         .and_then(|job| {
             serde_json::from_str::<Job>(job).map_err(Box::<dyn std::error::Error>::from)
         });
-    let json_query_cmd = match &job {
-        Ok(Job::Query {
-            query, json: true, ..
-        }) => Some(query_command_name(query)),
-        _ => None,
-    };
     match job.and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            if let Some(command) = json_query_cmd {
-                use hirsel_envelope::{
-                    ContractMode, DiagnosticKind, Envelope, ExitClass, RefusalCode, RetryPolicy,
-                };
-                let mut env: Envelope<serde_json::Value> =
-                    Envelope::ok(command, ContractMode::Read, None);
-                env.fail_simple(
-                    RefusalCode::InvalidInput,
-                    ExitClass::Invalid,
-                    DiagnosticKind::Input,
-                    error.to_string(),
-                    RetryPolicy::None,
-                    None,
-                );
-                env.normalize();
-                println!(
-                    "{}",
-                    serde_json::to_string(&env).expect("profiler envelope serializes")
-                );
-            } else {
-                eprintln!("hirsel: {error}");
-            }
+            eprintln!("hirsel: {error}");
             ExitCode::from(2)
         }
-    }
-}
-
-fn query_command_name(query: &prof_job::Query) -> &'static str {
-    use prof_job::Query as Job;
-    match query {
-        Job::Summary => "prof summary",
-        Job::Tail => "prof tail",
-        Job::Schema => "prof schema",
-        Job::PeakMem => "prof peak-mem",
-        Job::Stages => "prof stages",
-        Job::Units => "prof units",
-        Job::Losses => "prof losses",
-        Job::Top { .. } => "prof top",
-        Job::Annotate { .. } => "prof annotate",
-        Job::Callers { .. } => "prof callers",
-        Job::Callees { .. } => "prof callees",
-        Job::Diff { .. } => "prof diff",
     }
 }
 
@@ -145,12 +98,6 @@ fn run(job: Job) -> Result<()> {
             println!("{}", saved.display());
             Ok(())
         }
-        Job::Query {
-            profile,
-            query,
-            limit,
-            json,
-        } => self::query(Path::new(&profile), &query, limit, json),
         Job::Timeline {
             profile,
             selection,
@@ -299,67 +246,4 @@ fn source_roots(sources: prof_job::Sources) -> SourceRoots {
         std: hirsel_bundled::STD_SOURCES,
         foreign: sources.foreign.map(PathBuf::from),
     }
-}
-
-fn query(profile: &Path, query: &prof_job::Query, limit: usize, json: bool) -> Result<()> {
-    use prof_job::Query as Job;
-    let request = match query {
-        Job::Summary => Query::Summary,
-        Job::Tail => Query::Tail,
-        Job::Schema => Query::Schema,
-        Job::PeakMem => Query::PeakMem,
-        Job::Stages => Query::Stages,
-        Job::Units => Query::Units,
-        Job::Losses => Query::Losses,
-        Job::Top {
-            by,
-            event,
-            group,
-            filter,
-        } => Query::Top {
-            by: *by,
-            event: event.as_deref(),
-            group: *group,
-            filter: filter.as_deref(),
-        },
-        Job::Annotate { target } => Query::Annotate { target },
-        Job::Callers { target, depth } => Query::Callers {
-            target,
-            depth: *depth,
-        },
-        Job::Callees { target, depth } => Query::Callees {
-            target,
-            depth: *depth,
-        },
-        Job::Diff {
-            head,
-            by,
-            group,
-            min_delta_pct,
-        } => Query::Diff {
-            head: Path::new(head),
-            by: *by,
-            group: *group,
-            min_delta_pct: *min_delta_pct,
-        },
-    };
-    let command = query_command_name(query);
-    let report = hirsel_prof::query(profile, request, limit)?;
-    if json {
-        let mut env = hirsel_envelope::Envelope::ok(
-            command,
-            hirsel_envelope::ContractMode::Read,
-            Some(serde_json::json!({"quality": report.quality, "result": report.result})),
-        );
-        env.outcome = hirsel_envelope::Outcome::observed();
-        env.normalize();
-        println!("{}", serde_json::to_string(&env)?);
-    } else {
-        for (key, value) in report.quality.as_object().expect("quality object") {
-            println!("{key} = {value}");
-        }
-        println!();
-        println!("{:#}", report.result);
-    }
-    Ok(())
 }
