@@ -5,6 +5,7 @@ The full paid entry is checked up to the live Direct publication refusal.
 """
 from contextlib import closing
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -47,15 +48,22 @@ def selectors():
     ))
 
 
-PROBE = b"""
-pub fn test_registry() -> i64 {
-    let Ok(()) = registry_refuses_substitution_before_issuance() else { return 11 }
-    let Ok(()) = registry_shares_the_issuer_and_keeps_the_connected_port() else { return 12 }
-    let Ok(()) = depot_launch_keeps_its_paid_scope_separate() else { return 13 }
-    let Ok(()) = refused_depot_install() else { return 14 }
-    exercise()
-}
-"""
+# The Direct probe calls each test in order and reports its own failure code.
+CASES = (
+    "net_host/registry_refuses_substitution_before_issuance",
+    "net_host/registry_shares_the_issuer_and_keeps_the_connected_port",
+    "net_host/depot_launch_keeps_its_paid_scope_separate",
+)
+
+
+def registry_probe(laws):
+    names = re.findall(r"^@test\s+fn\s+(\w+)\(", laws.decode(), re.M)
+    if tuple("net_host/" + name for name in names) != CASES:
+        raise Refused("registry test selectors differ from the checked source")
+    calls = "".join(f"    let Ok(()) = {name}() else {{ return {code} }}\n"
+                    for code, name in enumerate(names, 11))
+    return (b"\npub fn test_registry() -> i64 {\n" + calls.encode()
+            + b"    let Ok(()) = refused_depot_install() else { return 14 }\n    exercise()\n}\n")
 
 
 def verify(cache, work):
@@ -67,13 +75,15 @@ def verify(cache, work):
     args, bundle, _ = direct_inputs(src)
     units = [(n, p.read_bytes()) for n, p in args if n.startswith("std.")] + list(selectors())
     owner = (OWNER / "registry_launch.hirsel").read_bytes()
-    laws = (OWNER / "registry_launch_laws.hirsel").read_bytes().replace(b"@test\n", b"")
+    laws = (OWNER / "registry_launch_laws.hirsel").read_bytes()
+    probe = registry_probe(laws)
+    laws = laws.replace(b"@test\n", b"")
     paid = (OWNER / "depot_scope.hirsel").read_bytes()
     paid_laws = (OWNER / "depot_scope_laws.hirsel").read_bytes()
     with closing(ProducerSession(driver, auth["kit"], pin.digest)) as session:
         def execute(label, binding, expected=42):
             dest = work / label
-            source = b"\n".join((bundle, binding, laws, paid, paid_laws, PROBE))
+            source = b"\n".join((bundle, binding, laws, paid, paid_laws, probe))
             entry = b"fn main() -> i64 { net_host.test_registry() }\n"
             result = session.lay_out([*units, ("net_host", source), ("main", entry)], dest)
             if expected is None:
