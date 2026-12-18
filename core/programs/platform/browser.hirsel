@@ -1,0 +1,390 @@
+/// Typed operator-client operations for bounded owner browser handoff sessions.
+/// The caller supplies its existing typed `platform.operator` exchange channel.
+
+pub type Error: send =
+    Invalid
+    | SessionClosed
+    | Expired
+    | OriginMismatch
+    | Refused(operator.Class, String)
+    | Uncertain
+
+pub type SessionState: key + send = SessionActive | SessionUncertain | SessionEnded
+
+pub type CloseOutcome: send = CloseConfirmed | CloseRefused(operator.Class, String) | CloseUncertain
+
+pub opaque type Session: send {
+    grant: operator.AppGrant,
+    state: SessionState,
+}
+
+pub opaque type BoundSite: send {
+    issuer: Bytes,
+    session: Bytes,
+    grant: Bytes,
+    selection: operator.AppSelection,
+    publication: u64,
+    origins: List[String],
+}
+
+pub type Site: send = SitePrivate | SiteUnavailable | SiteBound(BoundSite)
+
+pub type Handoff: send {
+    url: String,
+    code: Bytes,
+}
+
+pub fn session_state(session: Session) -> SessionState noalloc {
+    session.state
+}
+
+pub fn session_until_ms(session: Session) -> u64 noalloc {
+    session.grant.until_ms
+}
+
+pub fn session_issuer(session: Session) -> Bytes {
+    clone(session.grant.issuer)
+}
+
+pub fn session_expired(session: Session, now_ms: u64) -> bool noalloc {
+    now_ms >= session.grant.until_ms
+}
+
+pub fn site_publication(site: BoundSite) -> u64 noalloc {
+    site.publication
+}
+
+pub fn site_origins(site: BoundSite) -> List[String] {
+    clone(site.origins)
+}
+
+pub fn site_selection(site: BoundSite) -> operator.AppSelection {
+    clone(site.selection)
+}
+
+pub fn site_allows_origin(site: BoundSite, origin: String) -> bool {
+    canonical_origin_bytes(string.as_bytes(origin)) && list.contains(site.origins, origin)
+}
+
+pub fn same_selection(left: operator.AppSelection, right: operator.AppSelection) -> bool {
+    let Ok(a) = encoded(left) else {
+        return false
+    }
+    let Ok(b) = encoded(right) else {
+        return false
+    }
+    a == b
+}
+
+fn encoded[T: codec](value: T) -> Result[Bytes, Error] {
+    let mut body: Bytes = list.new()
+    std.codec.encode(std.codec.of(), mut body, value) ?=> |_| Invalid
+    Ok(take body)
+}
+
+fn canonical_origin_bytes(origin: View[Bytes]) -> bool noalloc {
+    std.http_origin.origin_allowed(std.http_origin.granted_origin(), Some(origin))
+}
+
+fn valid_handoff_url(url: String) -> bool noalloc {
+    let Some(base) = string.strip_suffix(url, "/hirsel/handoff") else {
+        return false
+    }
+    canonical_origin_bytes(string.as_bytes(base))
+}
+
+fn valid_handoff_code(value: Bytes) -> bool noalloc {
+    if list.len(value) != 64u64 {
+        return false
+    }
+    for byte in value {
+        if std.hex.digit(byte) == 255u8 || byte >= b'A' && byte <= b'F' {
+            return false
+        }
+    }
+    true
+}
+
+fn is_delegated_caller(caller: Bytes) -> bool {
+    let Ok(hosted) = encoded("hirsel.app-hosted.v1") else {
+        return true
+    }
+    let Ok(paired) = encoded("hirsel.app-pair.v1") else {
+        return true
+    }
+    list.starts_with(caller, hosted) || list.starts_with(caller, paired)
+}
+
+fn valid_selection(selection: operator.AppSelection) -> bool {
+    let scope = view selection.scope
+    scope.tenant != ""
+        && scope.alias != ""
+        && scope.member != ""
+        && list.len(scope.install_id) == 16u64
+        && list.len(scope.revision) == 32u64
+        && list.len(scope.root) == 32u64
+        && list.len(scope.digest) == 32u64
+        && selection.key != ""
+        && selection.interface != ""
+        && list.len(selection.identity) > 0u64
+}
+
+fn valid_consent(consent: operator.AppConsent) -> bool {
+    let mut sets: List[Bytes] = list.new()
+    let mut choices: List[Bytes] = list.new()
+    for row in consent.sets {
+        if list.len(row.set) != 16u64
+            || list.len(row.selections) == 0u64
+            || list.contains(sets, row.set) {
+            return false
+        }
+        for choice in row.selections {
+            if !valid_selection(choice) {
+                return false
+            }
+            let Ok(raw) = encoded(choice) else {
+                return false
+            }
+            if list.contains(choices, raw) {
+                return false
+            }
+            list.push(mut choices, take raw)
+        }
+        list.push(mut sets, clone(row.set))
+    }
+    true
+}
+
+fn require_live(session: Session, now_ms: u64) -> Result[(), Error] {
+    if session.state != SessionActive {
+        return Error(SessionClosed)
+    }
+    if now_ms >= session.grant.until_ms {
+        return Error(Expired)
+    }
+    Ok(())
+}
+
+fn ask(
+    take request: operator.Ask,
+    exchange: scoped fn(take operator.Ask) -> Option[operator.Answer] waits,
+) -> Result[operator.Answer, Error] waits {
+    let Some(take reply) = exchange(take request) else {
+        return Error(Uncertain)
+    }
+    if let ErrorAnswer(class, detail) = view reply {
+        return Error(Refused(class, clone(detail)))
+    }
+    Ok(take reply)
+}
+
+pub fn start(
+    until_ms: u64,
+    now_ms: u64,
+    exchange: scoped fn(take operator.Ask) -> Option[operator.Answer] waits,
+) -> Result[Session, Error] waits {
+    if until_ms <= now_ms {
+        return Error(Expired)
+    }
+    let AppGrantAnswer(take grant) = ask(AppSessionAsk(until_ms), exchange)? else {
+        return Error(Uncertain)
+    }
+    if grant.until_ms != until_ms
+        || list.len(grant.issuer) != 16u64
+        || list.len(grant.session) != 16u64
+        || list.len(grant.grant) != 16u64
+        || list.len(grant.caller) == 0u64
+        || is_delegated_caller(grant.caller) {
+        return Error(Uncertain)
+    }
+    Ok(Session(grant: take grant, state: SessionActive))
+}
+
+pub fn read_consent(
+    session: Session,
+    now_ms: u64,
+    exchange: scoped fn(take operator.Ask) -> Option[operator.Answer] waits,
+) -> Result[operator.AppConsent, Error] waits {
+    require_live(session, now_ms)?
+    let AppConsentAnswer(take consent) = ask(AppConsentAsk(clone(session.grant)), exchange)? else {
+        return Error(Uncertain)
+    }
+    if !valid_consent(consent) {
+        return Error(Uncertain)
+    }
+    Ok(take consent)
+}
+
+pub fn confirm_consent(
+    session: Session,
+    edit: operator.AppConsentEdit,
+    now_ms: u64,
+    exchange: scoped fn(take operator.Ask) -> Option[operator.Answer] waits,
+) -> Result[operator.AppConsent, Error] waits {
+    require_live(session, now_ms)?
+    if list.len(edit.edit) != 16u64
+        || list.len(edit.set) != 16u64
+        || list.len(edit.selections) > 64u64 {
+        return Error(Invalid)
+    }
+    let expected_next = int.checked_add(edit.expected, 1u64) ?=> |_| Invalid
+    let mut wanted: List[Bytes] = list.new()
+    for choice in edit.selections {
+        if !valid_selection(choice) {
+            return Error(Invalid)
+        }
+        let raw = encoded(choice)?
+        if list.contains(wanted, raw) {
+            return Error(Invalid)
+        }
+        list.push(mut wanted, take raw)
+    }
+    let AppConsentEditedAnswer(
+        revision,
+    ) = ask(AppConsentEditAsk(clone(session.grant), clone(edit)), exchange)? else {
+        return Error(Uncertain)
+    }
+    if revision != expected_next {
+        return Error(Uncertain)
+    }
+    let AppConsentAnswer(take consent) = ask(AppConsentAsk(clone(session.grant)), exchange)? else {
+        return Error(Uncertain)
+    }
+    if !valid_consent(consent) || consent.revision != expected_next {
+        return Error(Uncertain)
+    }
+    if edit.expected == 0u64 {
+        let expected_sets = if list.len(wanted) == 0u64 {
+            0u64
+        } else {
+            1u64
+        }
+        if list.len(consent.sets) != expected_sets {
+            return Error(Uncertain)
+        }
+    }
+    let mut found: Option[List[Bytes]] = None
+    for row in consent.sets {
+        if row.set == edit.set {
+            let mut actual: List[Bytes] = list.new()
+            for choice in row.selections {
+                let raw = encoded(choice) ?=> |_| Uncertain
+                list.push(mut actual, take raw)
+            }
+            found = Some(take actual)
+        }
+    }
+    if list.len(wanted) == 0u64 {
+        if option.is_some(found) {
+            return Error(Uncertain)
+        }
+        return Ok(take consent)
+    }
+    let Some(actual) = view found else {
+        return Error(Uncertain)
+    }
+    if list.len(actual) != list.len(wanted) {
+        return Error(Uncertain)
+    }
+    for raw in wanted {
+        if !list.contains(actual, raw) {
+            return Error(Uncertain)
+        }
+    }
+    Ok(take consent)
+}
+
+pub fn lookup_site(
+    session: Session,
+    selection: operator.AppSelection,
+    now_ms: u64,
+    exchange: scoped fn(take operator.Ask) -> Option[operator.Answer] waits,
+) -> Result[Site, Error] waits {
+    require_live(session, now_ms)?
+    if !valid_selection(selection) {
+        return Error(Invalid)
+    }
+    let AppSiteAnswer(
+        take site,
+    ) = ask(AppSiteAsk(clone(session.grant), clone(selection)), exchange)? else {
+        return Error(Uncertain)
+    }
+    match take site {
+        Private => Ok(SitePrivate),
+        Unavailable => Ok(SiteUnavailable),
+        Bound(publication, origins: take origins) => {
+            if publication == 0u64 || list.len(origins) == 0u64 {
+                return Error(Uncertain)
+            }
+            let mut seen: List[String] = list.new()
+            for origin in origins {
+                if !canonical_origin_bytes(string.as_bytes(origin)) || list.contains(seen, origin) {
+                    return Error(Uncertain)
+                }
+                list.push(mut seen, clone(origin))
+            }
+            Ok(SiteBound(BoundSite(
+                issuer: clone(session.grant.issuer),
+                session: clone(session.grant.session),
+                grant: clone(session.grant.grant),
+                selection: clone(selection),
+                publication,
+                origins: take origins,
+            )))
+        },
+    }
+}
+
+pub fn request_handoff(
+    session: Session,
+    site: BoundSite,
+    origin: String,
+    now_ms: u64,
+    exchange: scoped fn(take operator.Ask) -> Option[operator.Answer] waits,
+) -> Result[Handoff, Error] waits {
+    require_live(session, now_ms)?
+    if site.issuer != session.grant.issuer
+        || site.session != session.grant.session
+        || site.grant != session.grant.grant {
+        return Error(Invalid)
+    }
+    if !site_allows_origin(site, origin) {
+        return Error(OriginMismatch)
+    }
+    let AppHandoffAnswer(
+        take url,
+        take code,
+    ) = ask(
+        AppHandoffAsk(clone(session.grant), clone(site.selection), site.publication, clone(origin)),
+        exchange,
+    )? else {
+        return Error(Uncertain)
+    }
+    if !valid_handoff_url(url) || !valid_handoff_code(code) {
+        return Error(Uncertain)
+    }
+    Ok(Handoff(url: take url, code: take code))
+}
+
+/// Transitions to `SessionUncertain` before sending so lost close replies
+/// leave the local handle unusable until a retry receives `AppAcceptedAnswer`.
+pub fn end(
+    mut session: Session,
+    exchange: scoped fn(take operator.Ask) -> Option[operator.Answer] waits,
+) -> CloseOutcome waits {
+    if session.state == SessionEnded {
+        return CloseConfirmed
+    }
+    session.state = SessionUncertain
+    let Some(take reply) = exchange(AppEndAsk(clone(session.grant))) else {
+        return CloseUncertain
+    }
+    match take reply {
+        AppAcceptedAnswer => {
+            session.state = SessionEnded
+            CloseConfirmed
+        },
+        ErrorAnswer(class, take detail) => CloseRefused(class, take detail),
+        _ => CloseUncertain,
+    }
+}
