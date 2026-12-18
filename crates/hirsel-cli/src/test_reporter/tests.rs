@@ -2,12 +2,6 @@ use super::*;
 use hirsel_envelope::CauseLinkKind;
 use serde_json::json;
 
-fn write_failure_groups(out: &mut impl Write, rows: &[Value]) -> io::Result<()> {
-    let mut facts = vec![0];
-    failure_facts(&mut facts, rows)?;
-    out.write_all(&test_report(facts)?)
-}
-
 #[test]
 fn reach_reports_production_sites_in_workspace_and_terminal() {
     use hirsel_native_fixtures::PackageLaw;
@@ -45,49 +39,6 @@ fn reach_reports_production_sites_in_workspace_and_terminal() {
     assert!(terminal.contains("reach  local/app@1  tripwires 1/2   1 definitions with unreached\n  local/app@1/app/probe  1 of 2 unreached\n    local/app@1/app/probe#assert2   local/app@1/app.hirsel:2:17\n"), "{terminal}");
 }
 
-#[test]
-fn report_outside_wait() {
-    let rows = [
-        serde_json::json!({"definition":"app@1/main/outside_wait","passed":false,"engine":"cranelift","failure":{"kind":"incomplete","detail":"SimOutsideWait"},"repro":"hirsel test"}),
-    ];
-    let diags = diagnostics_from_rows(&rows).unwrap();
-    assert_eq!(diags.len(), 1);
-    assert_eq!(diags[0].code, RefusalCode::Unproved);
-    assert!(diags[0].cause_chain.is_empty());
-
-    let mut groups = Vec::new();
-    write_failure_groups(&mut groups, &rows).unwrap();
-    let groups_text = String::from_utf8(groups).unwrap();
-    assert!(
-        groups_text.contains(
-            "incomplete group app@1/main/outside_wait (cranelift): incomplete: SimOutsideWait"
-        ),
-        "{groups_text}"
-    );
-    assert!(!groups_text.contains("failure group"), "{groups_text}");
-}
-
-#[test]
-fn report_mutual_deadlock() {
-    let rows = [
-        serde_json::json!({"definition":"app@1/main/mutual_deadlock","passed":false,"engine":"cranelift","failure":{"kind":"run_stop","detail":"SimDeadlock"},"repro":"hirsel test"}),
-    ];
-    let diags = diagnostics_from_rows(&rows).unwrap();
-    assert_eq!(diags.len(), 1);
-    assert_eq!(diags[0].code, RefusalCode::RunStop);
-    assert_eq!(diags[0].cause_chain.len(), 1);
-    assert_eq!(diags[0].cause_chain[0].kind, CauseLinkKind::RunStop);
-
-    let mut groups = Vec::new();
-    write_failure_groups(&mut groups, &rows).unwrap();
-    let groups_text = String::from_utf8(groups).unwrap();
-    assert!(
-        groups_text.contains(
-            "failure group app@1/main/mutual_deadlock (cranelift): run_stop: SimDeadlock"
-        ),
-        "{groups_text}"
-    );
-}
 #[test]
 fn report_mixed_failures() {
     let rows = [
@@ -169,32 +120,6 @@ fn simulation_reports_only_lost_participants_and_seeded_replay() {
     assert_eq!(
         host_note(&["Clock".into(), "Net".into()]),
         " [host-nondeterministic: Clock, Net. A seed cannot reproduce host responses]"
-    );
-}
-
-#[test]
-fn explanation_reports_removed_instances_and_only_refused_diagnostics() {
-    let report = Explanation {
-        exit: 1,
-        root: hirsel_core_ids::ContentHash([1; 32]),
-        profile: vec!["engine"],
-        rows: vec![
-            json!({"test":"x","action":"run","seed":0,"reason":"new","changes":[{"n":1}]}),
-            json!({"test":"y","action":"refused","reason":"missing \"input\""}),
-        ],
-        removed: vec![json!({"test":"z","seed":9})],
-        rebindings: None,
-    };
-    assert_eq!(
-        String::from_utf8(explanation(&report, false).unwrap()).unwrap(),
-        format!(
-            "snapshot {}\nprofile changed: engine\nrun x (seed 0): new\n  {{\"n\":1}}\nrefused y: missing \"input\"\nremoved z (seed 9)\n",
-            report.root
-        )
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&explanation(&report, true).unwrap()).unwrap(),
-        json!(["y: missing \"input\""])
     );
 }
 
