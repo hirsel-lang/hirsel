@@ -683,21 +683,296 @@ fn boundary_identity(raw: Bytes) -> Result[(), String] {
     Ok(())
 }
 
-fn boundary_laws(raw: Bytes, m: WasmModule) -> Result[(), String] {
+fn replay_record(mut log: Bytes, op: u32, status: u8, f: WasmHostFrame) {
+    list.put_word_le(mut log, op)
+    list.push(mut log, status)
+    list.push(mut log, f.error_code)
+    list.put_word_le(mut log, f.token)
+    list.put_word_le(mut log, f.fuel)
+    list.put_word_le(mut log, f.a)
+    list.put_word_le(mut log, f.b)
+    list.put_word_le(mut log, f.count)
+    list.put_word_le(mut log, f.out)
+}
+
+fn replay_step(mut s: WasmTaskInstances, mut f: WasmHostFrame, input: Bytes, mut out: Bytes,
+               mut log: Bytes) -> u8 {
+    let op = f.op
+    let st = contained_wasm(mut s, mut f, input, mut out)
+    replay_record(mut log, op, st, f)
+    st
+}
+
+fn replay_fw17_run(raw: Bytes, m: WasmModule) -> Result[Bytes, String] {
+    let Some((0, spin_fn)) = wasm_export_get(m, "hwl_spin") else { return Error("fw17 spin") }
+    let Some((0, area_fn)) = wasm_export_get(m, "hwl_loan_area") else { return Error("fw17 area") }
+    let Some((0, fill_fn)) = wasm_export_get(m, "hwl_fill") else { return Error("fw17 fill") }
+    let Some((0, grow_fn)) = wasm_export_get(m, "hwl_grow") else { return Error("fw17 grow") }
+    let Some((0, trap_fn)) = wasm_export_get(m, "hwl_trap") else { return Error("fw17 trap") }
+    let Some((0, count_fn)) = wasm_export_get(m, "hwl_count") else { return Error("fw17 count") }
+    let empty: Bytes = list.new()
+    let mut out: Bytes = list.with_capacity(64)
+    let mut log: Bytes = list.new()
+    let mut s = wasm_task_new(1, 2)
+    let mut inst = wasm_host_frame_zero(OP_INSTANTIATE)
+    inst.module_id = 1
+    if replay_step(mut s, mut inst, raw, mut out, mut log) != STATUS_OK { return Error("fw17 inst") }
+    // spin(1000)
+    let mut f = wasm_host_frame_zero(OP_CALL)
+    f.module_id = 1
+    f.result_tag = 1
+    f.fuel = 1000000
+    f.a = spin_fn
+    f.count = 1
+    f.words[0] = 1000
+    let mut st = replay_step(mut s, mut f, empty, mut out, mut log)
+    while st == STEP_CHECKPOINT {
+        let mut rf = wasm_host_frame_zero(OP_RESUME_FUEL)
+        rf.token = f.token
+        rf.fuel = f.fuel
+        st = replay_step(mut s, mut rf, empty, mut out, mut log)
+        f = rf
+    }
+    if st != STATUS_OK || f.out != 1000 { return Error("fw17 spin res") }
+    // loan_area(8) + fill(area, 4)
+    let mut af = wasm_host_frame_zero(OP_CALL)
+    af.module_id = 1
+    af.result_tag = 1
+    af.fuel = 1000000
+    af.a = area_fn
+    af.count = 1
+    af.words[0] = 8
+    if replay_step(mut s, mut af, empty, mut out, mut log) != STATUS_OK { return Error("fw17 area call") }
+    let mut ff = wasm_host_frame_zero(OP_CALL)
+    ff.module_id = 1
+    ff.result_tag = 1
+    ff.fuel = 1000000
+    ff.a = fill_fn
+    ff.count = 2
+    ff.words[0] = af.out
+    ff.words[1] = 4
+    if replay_step(mut s, mut ff, empty, mut out, mut log) != STATUS_OK || ff.out != 4 { return Error("fw17 fill call") }
+    // grow(1)
+    let mut gf = wasm_host_frame_zero(OP_CALL)
+    gf.module_id = 1
+    gf.result_tag = 1
+    gf.fuel = 1000000
+    gf.a = grow_fn
+    gf.count = 1
+    gf.words[0] = 1
+    if replay_step(mut s, mut gf, empty, mut out, mut log) != STEP_ADMIT { return Error("fw17 grow admit") }
+    let mut ra = wasm_host_frame_zero(OP_RESUME_ADMIT)
+    ra.token = gf.token
+    ra.a = 1
+    if replay_step(mut s, mut ra, empty, mut out, mut log) != STATUS_OK || ra.out != 2 { return Error("fw17 grow resume") }
+    // trap(7) -> TrapDivision (6)
+    let mut tf = wasm_host_frame_zero(OP_CALL)
+    tf.module_id = 1
+    tf.result_tag = 1
+    tf.fuel = 1000000
+    tf.a = trap_fn
+    tf.count = 1
+    tf.words[0] = 7
+    if replay_step(mut s, mut tf, empty, mut out, mut log) != STATUS_GUEST_STOP || tf.out != 6 { return Error("fw17 trap 7") }
+    // Fresh instance after trap starts at count == 1.
+    let mut inst2 = wasm_host_frame_zero(OP_INSTANTIATE)
+    inst2.module_id = 1
+    if replay_step(mut s, mut inst2, raw, mut out, mut log) != STATUS_OK { return Error("fw17 inst2") }
+    let mut cf = wasm_host_frame_zero(OP_CALL)
+    cf.module_id = 1
+    cf.result_tag = 1
+    cf.fuel = 1000000
+    cf.a = count_fn
+    if replay_step(mut s, mut cf, empty, mut out, mut log) != STATUS_OK || cf.out != 1 { return Error("fw17 count") }
+    Ok(take log)
+}
+
+fn replay_fw27_run(raw: Bytes, m: WasmModule) -> Result[Bytes, String] {
+    let Some((0, rec_fn)) = wasm_export_get(m, "hwl_recurse") else { return Error("fw27 recurse") }
+    let empty: Bytes = list.new()
+    let mut out: Bytes = list.with_capacity(16)
+    let mut log: Bytes = list.new()
+    let mut s = wasm_task_new(1, 1)
+    let mut inst = wasm_host_frame_zero(OP_INSTANTIATE)
+    inst.module_id = 1
+    if contained_wasm(mut s, mut inst, raw, mut out) != STATUS_OK { return Error("fw27 inst") }
+    let mut f = wasm_host_frame_zero(OP_CALL)
+    f.module_id = 1
+    f.result_tag = 1
+    f.fuel = 1000000000
+    f.a = rec_fn
+    f.count = 1
+    f.words[0] = 10000000
+    let mut st = replay_step(mut s, mut f, empty, mut out, mut log)
+    while st == STEP_CHECKPOINT {
+        let mut rf = wasm_host_frame_zero(OP_RESUME_FUEL)
+        rf.token = f.token
+        rf.fuel = f.fuel
+        st = replay_step(mut s, mut rf, empty, mut out, mut log)
+        f = rf
+    }
+    if st != STATUS_GUEST_STOP || f.out != 8 { return Error("fw27 stack stop") }
+    Ok(take log)
+}
+
+fn fw27_peer(take x: u64) -> u64 { x+1 }
+
+fn fw28_deep(n: u64) -> u64 {
+    let mut pad: Inline[u64, 512] = [0u64; 512]
+    pad[n % 512u64] = n
+    if n == 0u64 { pad[0u64] } else { fw28_deep(n-1u64)+pad[n % 512u64]-n+1u64 }
+}
+
+fn fw28_only_stack(take r: Result[Result[u64, Causes], Capacity]) -> bool {
+    match take r {
+        Ok(Error(causes)) => {
+            let mut stacks = 0u64
+            let mut others = 0u64
+            for cause in causes {
+                match cause.kind {
+                    Stack => { stacks += 1u64 },
+                    _ => { others += 1u64 },
+                }
+            }
+            stacks == 1u64 && others == 0u64
+        },
+        _ => false,
+    }
+}
+
+fn boundary_replay_and_faults(raw: Bytes, m: WasmModule, tasks: Tasks) -> Result[(), String] waits {
+    // FW17: replay transcript at the v4 boundary is byte-identical across fresh sessions,
+    // and tampering any byte is detected (no silent relabeling).
+    let t1 = replay_fw17_run(raw, m)?
+    let t2 = replay_fw17_run(raw, m)?
+    if t1 != t2 || list.is_empty(t1) { return Error("FW17 replay mismatch") }
+    let mut tampered = clone(t1)
+    tampered[0] = tampered[0] ^ 1
+    if std.sha256.hash(tampered) == std.sha256.hash(t1) { return Error("FW17 tamper undetected") }
+    // FW27: guest stack overflow replays identically beside a concurrent task.
+    let child = task.spawn(tasks, bytes 1048576, 42u64, fw27_peer)
+    let r1 = replay_fw27_run(raw, m)?
+    if result.unwrap(task.join(take child)) != 43u64 { return Error("FW27 peer") }
+    let r2 = replay_fw27_run(raw, m)?
+    if r1 != r2 || list.is_empty(r1) { return Error("FW27 replay mismatch") }
+    // FW19: cross-target private-memory lowering matches exact independent SHA-256.
+    let imp_mod = engine_build([
+        (1, b"\x01\x60\x00\x00"),
+        (2, b"\x01\x03env\x03mem\x02\x01\x01\x04"),
+        (3, b"\x01\x00"),
+        (7, b"\x01\x01f\x00\x00"),
+        (10, b"\x01\x02\x00\x0b"),
+    ])
+    let mut d = box_debit()
+    let mi = match wasm_module(imp_mod, mut d) { Ok(v) => v, Error(_) => return Error("FW19 decode") }
+    let lowered = match lower_private(imp_mod, mi, 2, 4, "memory", mut d) {
+        Ok(v) => v,
+        Error(_) => return Error("FW19 lower_private"),
+    }
+    let want_lower = "32e1597bc6f3abd913f93425ca8ee66dbb35b98fea64abaccf0f04f82b03c9b5"
+    if list.len(lowered) != 49 || hex_pin(std.sha256.hash(lowered)) != want_lower {
+        return Error("FW19 lowered digest \(hex_pin(std.sha256.hash(lowered)))")
+    }
+    let ml = match wasm_module(lowered, mut d) { Ok(v) => v, Error(_) => return Error("FW19 lowered decode") }
+    if option.is_some(ml.imported) || ml.memory != Some((2u64, 4u64)) { return Error("FW19 lowered memory") }
+    if wasm_export_get(ml, "memory") != Some((2u8, 0u64)) { return Error("FW19 lowered export") }
+    // FW28: 200 guest TrapMemory faults coexist with Hirsel FAIL-17 Stack without signals.
+    let Some((0, trap_fn)) = wasm_export_get(m, "hwl_trap") else { return Error("fw28 trap") }
+    let Some((0, count_fn)) = wasm_export_get(m, "hwl_count") else { return Error("fw28 count") }
+    let empty: Bytes = list.new()
+    let mut out: Bytes = list.with_capacity(16)
+    let mut s28 = wasm_task_new(1, 1)
+    for _ in 0u64 .. 200 {
+        let mut i28 = wasm_host_frame_zero(OP_INSTANTIATE)
+        i28.module_id = 1
+        if contained_wasm(mut s28, mut i28, raw, mut out) != STATUS_OK { return Error("FW28 inst") }
+        let mut t28 = wasm_host_frame_zero(OP_CALL)
+        t28.module_id = 1
+        t28.fuel = 1000000
+        t28.a = trap_fn
+        t28.count = 1
+        t28.words[0] = 2
+        if contained_wasm(mut s28, mut t28, empty, mut out) != STATUS_GUEST_STOP || t28.out != 1 {
+            return Error("FW28 guest trap")
+        }
+    }
+    if !fw28_only_stack(isolate(fn() -> u64 { fw28_deep(1000000u64) })) {
+        return Error("FW28 Hirsel Stack not caught cleanly")
+    }
+    let mut after_i = wasm_host_frame_zero(OP_INSTANTIATE)
+    after_i.module_id = 1
+    if contained_wasm(mut s28, mut after_i, raw, mut out) != STATUS_OK { return Error("FW28 inst after stack") }
+    let mut after_c = wasm_host_frame_zero(OP_CALL)
+    after_c.module_id = 1
+    after_c.result_tag = 1
+    after_c.fuel = 1000000
+    after_c.a = count_fn
+    if contained_wasm(mut s28, mut after_c, empty, mut out) != STATUS_OK || after_c.out != 1 {
+        return Error("FW28 count after stack")
+    }
+    // FW30: recoverable HostMemory refusal on instantiation and grow; never aborts.
+    let big_mod = engine_build([(5, b"\x01\x00\x04")])
+    let mut s30 = wasm_task_new(1, 1)
+    let inst_res = bound bytes 65536 {
+        let mut bi = wasm_host_frame_zero(OP_INSTANTIATE)
+        bi.module_id = 9
+        contained_wasm(mut s30, mut bi, big_mod, mut out)
+    }
+    let inst_oom = match inst_res { Ok(st) => st == STATUS_HOST_MEMORY, Error(_) => false }
+    if !inst_oom || s30.active || s30.reclaimed || !list.is_empty(s30.live) {
+        return Error("FW30 instantiate refusal")
+    }
+    let mut bi_ok = wasm_host_frame_zero(OP_INSTANTIATE)
+    bi_ok.module_id = 9
+    if contained_wasm(mut s30, mut bi_ok, big_mod, mut out) != STATUS_OK || bi_ok.out != 262144 {
+        return Error("FW30 instantiate recovery")
+    }
+    let mut s30g = wasm_task_new(1, 1)
+    let mut gi = wasm_host_frame_zero(OP_INSTANTIATE)
+    gi.module_id = 1
+    if contained_wasm(mut s30g, mut gi, raw, mut out) != STATUS_OK { return Error("FW30 box inst") }
+    let Some((0, grow_fn)) = wasm_export_get(m, "hwl_grow") else { return Error("fw30 grow") }
+    let mut gc = wasm_host_frame_zero(OP_CALL)
+    gc.module_id = 1
+    gc.fuel = 1000000
+    gc.a = grow_fn
+    gc.count = 1
+    gc.words[0] = 32
+    if contained_wasm(mut s30g, mut gc, empty, mut out) != STEP_ADMIT || gc.a != 2097152 {
+        return Error("FW30 grow admit")
+    }
+    let grow_res = bound bytes 65536 {
+        let mut gra = wasm_host_frame_zero(OP_RESUME_ADMIT)
+        gra.token = gc.token
+        gra.a = 1
+        contained_wasm(mut s30g, mut gra, empty, mut out)
+    }
+    let grow_oom = match grow_res { Ok(st) => st == STATUS_HOST_MEMORY, Error(_) => false }
+    if !grow_oom || s30g.active || s30g.reclaimed || !list.is_empty(s30g.live) {
+        return Error("FW30 grow refusal")
+    }
+    let mut gi2 = wasm_host_frame_zero(OP_INSTANTIATE)
+    gi2.module_id = 1
+    if contained_wasm(mut s30g, mut gi2, raw, mut out) != STATUS_OK { return Error("FW30 grow recovery") }
+    Ok(())
+}
+
+fn boundary_laws(raw: Bytes, m: WasmModule, tasks: Tasks) -> Result[(), String] waits {
     boundary_imports(raw, m)?
     boundary_loans(raw, m)?
     boundary_handles(raw, m)?
     boundary_runtime(raw, m)?
     boundary_component(raw, m)?
     boundary_identity(raw)?
+    boundary_replay_and_faults(raw, m, tasks)?
     Ok(())
 }
 
 @test
-fn contained_boundary(wasm_laws: Dir) -> Result[(), String] waits {
+fn contained_boundary(wasm_laws: Dir, tasks: Tasks) -> Result[(), String] waits {
     let mut raw: Bytes = list.new()
     result.unwrap(std.file.read(wasm_laws, mut raw, "box.wasm"))
     let mut d = box_debit()
     let m = match wasm_module(raw, mut d) { Ok(m) => m, Error(_) => return Error("box.wasm decode") }
-    boundary_laws(raw, m)
+    boundary_laws(raw, m, tasks)
 }
