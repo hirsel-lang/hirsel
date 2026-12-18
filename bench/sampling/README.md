@@ -60,6 +60,6 @@ at launch. Each read obtains current process ticks and calls
 `sysconf(_SC_CLK_TCK)`. Divide each sample independently before subtraction.
 
 Build `wire_probe.hirsel` and `floor_probe.hirsel` as above, then run
-`python3 -B bench/sampling/check.py "$wire/probe" "$floor/probe"` on a host
+`tools/nightly-sampling.sh --private-samples "$wire/probe" "$floor/probe"` on a host
 with the floor CPU and hardware counter permissions. The probes do not
 report or qualify timings.
