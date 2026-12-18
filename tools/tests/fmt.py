@@ -671,6 +671,44 @@ class CursorSourcePins(Fixture):
 
 
 class CorpusInventory(Fixture):
+    @unittest.skipUnless('HIRSEL_TEST_CASE_FORMATTER' in os.environ, 'requires the Buck syntax oracle')
+    def test_data_printer_uses_stdin_twice_and_never_falls_back_to_oracle_printing(self):
+        import fmt_corpus
+
+        printer = self.write('.buck2/bin/data', """#!/usr/bin/env python3
+import sys
+assert len(sys.argv) == 1
+data = sys.stdin.buffer.read()
+if b'refuse' in data:
+    sys.exit(65)
+if b'changed' in data:
+    data = data.replace(b'changed', b'other')
+if b'unstable' in data:
+    data += b' '
+sys.stdout.buffer.write(data.replace(b'( ', b'('))
+""")
+        printer.chmod(0o755)
+        blobs = {
+            'clean.hcfg': b'a.B( 1)\n',
+            'changed.hcfg': b'a.B("changed")\n',
+            'refuse.hcfg': b'a.B("refuse")\n',
+            'unstable.hcfg': b'a.B("unstable")\n',
+            'original.hcfg': b'// expect: refuse\na.B("refuse")\n',
+        }
+        paths = {name: b'blob' for name in blobs}
+        oracle = self.root / '.buck2/bin/case-formatter'
+        rows = fmt_corpus.audit_rows(oracle, paths, blobs, printer, printer=oracle)
+        self.assertEqual({r['path']: r['outcome'] for r in rows}, {
+            'clean.hcfg': 'canonical-drift', 'changed.hcfg': 'oracle-mismatch',
+            'refuse.hcfg': 'formatter-refusal', 'unstable.hcfg': 'non-idempotent',
+            'original.hcfg': 'original-only',
+        })
+        calls = self.formatter_invocations()
+        self.assertEqual([args[:2] for args in calls], [
+            ['--audit-original', '--data'], ['--audit-rendered', '--data'], ['--audit-original', '--data'],
+        ])
+        self.assertEqual(len(calls[1][2:]), 3 * 3)
+
     def test_inventory_reads_one_exact_git_tree_and_its_original_blobs(self):
         import fmt_corpus
 

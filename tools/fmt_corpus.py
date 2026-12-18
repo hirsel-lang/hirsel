@@ -95,7 +95,10 @@ def audit_printed(formatter, printer, mode, files):
         first = original.with_suffix('.first')
         second = original.with_suffix('.second')
         for source, target in [(original, first), (first, second)]:
-            run = subprocess.run([printer, f'--{mode}', source], capture_output=True)
+            if mode == 'data':
+                run = subprocess.run([printer], input=source.read_bytes(), capture_output=True)
+            else:
+                run = subprocess.run([printer, f'--{mode}', source], capture_output=True)
             if run.returncode:
                 row.update(outcome='formatter-refusal' if source == original else 'non-idempotent',
                            reason=run.stderr.decode(errors='replace').strip() or f'exit {run.returncode}')
@@ -109,7 +112,7 @@ def audit_printed(formatter, printer, mode, files):
     return outcomes
 
 
-def audit_rows(formatter, paths, blobs, printer=None):
+def audit_rows(formatter, paths, blobs, data_printer, printer=None):
     manifests = [path for path in paths if Path(path).name == 'hirsel.hcfg']
     foreign = ci_gates.declared_foreign_sources(manifests, lambda path: ci_gates.hcfg.projected(
         ci_gates.ROOT / path, projections=ci_gates.hcfg.projection_path(ci_gates.ROOT), input_bytes=blobs[path]))
@@ -130,11 +133,14 @@ def audit_rows(formatter, paths, blobs, printer=None):
             batches[mode, bool(original)][name] = path
 
         for (mode, original_only), files in batches.items():
-            if printer and not original_only:
+            if original_only:
+                outcomes = audit_batch(formatter, mode, '--audit-original', files, files)
+            elif mode == 'data':
+                outcomes = audit_printed(formatter, data_printer, mode, files)
+            elif printer:
                 outcomes = audit_printed(formatter, printer, mode, files)
             else:
-                action = '--audit-original' if original_only else '--audit'
-                outcomes = audit_batch(formatter, mode, action, files, files)
+                outcomes = audit_batch(formatter, mode, '--audit', files, files)
             for name, result in outcomes.items():
                 rows[files[name]].update(result)
     if rows.keys() != paths.keys() or any('outcome' not in row for row in rows.values()):
@@ -146,18 +152,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('revision', help='Commit whose tree and blobs form the corpus')
     parser.add_argument('--formatter', type=Path, required=True, help='Built hirsel-core-syntax executable with the audit entry points')
-    parser.add_argument('--printer', type=Path, help='Use a separate candidate hirsel-core-syntax binary')
+    parser.add_argument('--data-printer', type=Path, required=True, help='Direct HCFG printer from format_laws.py')
+    parser.add_argument('--printer', type=Path, help='Separate candidate hirsel-core-syntax for .hirsel files')
     parser.add_argument('--output', type=Path, required=True, help='Per-path JSON outcome report')
     args = parser.parse_args()
     sha, paths = tracked_corpus(args.revision)
     formatter = args.formatter.resolve(strict=True)
+    data_printer = args.data_printer.resolve(strict=True)
     printer = args.printer.resolve(strict=True) if args.printer else None
-    rows = audit_rows(formatter, paths, committed_bytes(paths), printer)
+    rows = audit_rows(formatter, paths, committed_bytes(paths), data_printer, printer)
     counts = Counter(Path(path).suffix for path in paths)
     outcomes = Counter(row['outcome'] for row in rows)
     cohorts = Counter(row['mode'] for row in rows if row['outcome'] in ('stable', 'canonical-drift'))
     args.output.write_text(json.dumps({
-        'sha': sha, 'printer': str(printer or formatter), 'oracle': str(formatter),
+        'sha': sha, 'printer': str(printer or formatter), 'data_printer': str(data_printer), 'oracle': str(formatter),
         'counts': counts, 'outcomes': outcomes, 'verified_by_mode': cohorts, 'rows': rows,
     }, indent=2, ensure_ascii=True) + '\n')
     print(f'{sha}: {dict(counts)}; {dict(outcomes)}; verified by mode {dict(cohorts)}')

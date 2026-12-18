@@ -1,8 +1,9 @@
 """Differential for a self-produced compiler, verified shell, format oracle and edited manifests."""
+import argparse
+import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
 
 import bootstrap
@@ -123,9 +124,20 @@ def check(compiler, kit, oracle, work, edits):
     print(f"Direct format: {len(manifests)} manifests, {len(edits)} edits, {altered} reindented, {len(cases)} layouts, "
           f"{len(bad)} refusals, {program.stat().st_size} bytes")
     source_check(program, oracle, work / "sample.hirsel")
+    return program
 
 
 if __name__ == "__main__":
-    compiler, shell, descriptor, oracle, *edits = sys.argv[1:]
-    with tempfile.TemporaryDirectory() as directory:
-        check(compiler, (Path(shell).read_bytes(), descriptor), oracle, Path(directory), edits)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler")
+    parser.add_argument("shell", type=Path)
+    parser.add_argument("descriptor")
+    parser.add_argument("oracle")
+    parser.add_argument("edits", nargs="+", type=Path)
+    parser.add_argument("--output", type=Path, help="Keep the verified Direct printer at a new path")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(dir=args.output.parent if args.output else None) as directory:
+        program = check(args.compiler, (args.shell.read_bytes(), args.descriptor), args.oracle,
+                        Path(directory), args.edits)
+        if args.output:
+            os.link(program, args.output)

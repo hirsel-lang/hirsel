@@ -57,11 +57,19 @@ Write fails on refusals. The public CLI calls the library directly.
 Foreign modules, plus HCFG files. Full mode also checks unchanged tracked cases.
 Refusal, gap and resource fixtures retain their original bytes for coordinate checks.
 
-Build `//:hirsel-core-syntax-bin-hirsel-core-syntax` with Buck2 and pass its
-executable to `python3 tools/fmt_corpus.py REVISION --formatter FILE --output REPORT.json`.
+Build `//:hirsel-core-syntax-bin-hirsel-core-syntax` with Buck2 for the syntax oracle.
+Supply the self-produced compiler, verified shell and package-edit outputs to
+the formatter differential to retain its Direct HCFG printer.
+
+```sh
+python3 tools/self-hosting/format_laws.py COMPILER SHELL DESCRIPTOR ORACLE EDIT.hcfg --output PRINTER
+python3 tools/fmt_corpus.py REVISION --formatter ORACLE --data-printer PRINTER --output REPORT.json
+```
+
 This audit reads regular `.hirsel` and `.hcfg` blobs from the named commit and uses
-the prepared config projections for those same manifest bytes. Use `--printer FILE`
-to test a separate candidate binary against the same oracle. The audit records
+the prepared config projections for those same manifest bytes. The Direct printer
+reads HCFG on stdin for both passes. The oracle checks the original and both outputs.
+Use `--printer FILE` to test a separate candidate for `.hirsel` files. The audit records
 per-file parser mode, refusals, contract failures and canonical drift. Every admitted
 file must preserve the syntax, comments and documentation and produce exact bytes
 on the second pass. Generator and original-byte contracts stay with their owners.
