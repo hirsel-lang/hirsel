@@ -30,8 +30,11 @@ def main():
     _, flag, sysroot, executable = sys.argv
     if flag != '-L':
         raise ValueError('expected -L SYSROOT IMAGE')
+    return run(sysroot, executable, Path(os.environ['HIRSEL_ARM_WORKER']))
+
+
+def run(sysroot, executable, worker, *, client=None):
     vm = Path(os.environ['HIRSEL_ARM_VM'])
-    worker = Path(os.environ['HIRSEL_ARM_WORKER'])
     kernel, = (vm / 'boot').glob('vmlinuz-*')
     args = []
     if 'HIRSEL_LAUNCH_COMPILER' in os.environ:
@@ -61,6 +64,10 @@ def main():
         (root / 'test').symlink_to(Path(executable).resolve())
         for name in ['lib/ld-linux-aarch64.so.1', 'lib64/libc.so.6', 'lib64/libm.so.6', 'usr/lib64/libgcc_s.so.1']:
             (root / name.removeprefix('usr/')).symlink_to(Path(sysroot) / name)
+        if client is not None:
+            (root / 'client').symlink_to(Path(client).resolve(strict=True))
+            # The guest has no ld.so.cache. Keep the client's environment empty.
+            (root / 'lib/libc.so.6').symlink_to(Path(sysroot) / 'lib64/libc.so.6')
         names = [str(p.relative_to(root)) for p in root.rglob('*')]
         archive = root / 'initrd'
         with archive.open('wb') as output:
