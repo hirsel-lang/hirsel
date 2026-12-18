@@ -469,9 +469,6 @@ OPENAT2_TEST_CASES = {
     ] + DEV_TEST_CASES + ["native::tests::exec_child_records_its_own_replayable_output"],
     "core-driver-native": [
         "native::tests::rl9_narrowed_exec_crosses",
-        "native::tests::xdg_directory_is_resolved_created_and_granted",
-        "native::tests::xdg_shaped_relative_path_is_a_path",
-        "native::tests::xdg_directory_follows_symlinks_and_refuses_a_dangling_one",
         "native::tests::each_plan_input_builds_a_fresh_stores_executable",
         "native::tests::place_words_are_plain_arguments_to_a_program",
         "native::tests::run_tape_replays_granted_terminal_bits",

@@ -44,6 +44,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -516,15 +517,28 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                 elif op == 'assert-empty-dir':
                                     d = scratch / step['name']
                                     assert not list(d.iterdir()), f'{d} is not empty: {list(d.iterdir())}'
+                                elif op == 'assert-file':
+                                    p = scratch / step['name']
+                                    got = p.read_bytes()
+                                    want = step['bytes'].encode()
+                                    assert got == want, f'assert-file {p}: {got!r} != {want!r}'
+                                elif op == 'assert-mode':
+                                    p = scratch / step['name']
+                                    got = stat.S_IMODE(p.stat().st_mode)
+                                    want = int(step['mode'], 8)
+                                    assert got == want, f'assert-mode {p}: {oct(got)} != {oct(want)}'
+                                elif op == 'assert-absent':
+                                    p = scratch / step['name']
+                                    assert not p.exists() and not p.is_symlink(), f'assert-absent {p}: exists'
                                 elif op == 'run-exe':
                                     exe = scratch / step['exe'] if 'exe' in step else binary
                                     argv = [bytes.fromhex(h) for h in step['argv_hex']] if 'argv_hex' in step else step.get('argv', [])
                                     cmd = (([str(emulator), '-L', str(sysroot)] if emulator else []) + [str(exe), *argv])
-                                    env = os.environ.copy()
+                                    env = {} if step.get('env_clear') else os.environ.copy()
                                     for k in step.get('env_remove', []):
                                         env.pop(k, None)
                                     for k, v in step.get('env', {}).items():
-                                        env[k] = v
+                                        env[k] = v.replace('{SCRATCH}', str(scratch))
                                     cwd = scratch if 'cwd' not in step else ('/' if step['cwd'] == '/' else scratch / step['cwd'])
                                     res = progress.run(cmd, cwd=cwd, env=env, capture_output=True)
                                     assert res.returncode == step['exit'], f'step run-exe: exit {res.returncode}, err={res.stderr!r}'
@@ -536,6 +550,9 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                     elif 'stderr_prefix' in step:
                                         want_p = step['stderr_prefix'].encode()
                                         assert res.stderr.startswith(want_p), f'step run-exe: stderr {res.stderr!r}'
+                                    elif 'stderr_contains' in step:
+                                        want_c = step['stderr_contains'].encode()
+                                        assert want_c in res.stderr, f'step run-exe: stderr {res.stderr!r} missing {want_c!r}'
                                     elif not step.get('stderr_any'):
                                         assert res.stderr == b'', f'step run-exe: stderr {res.stderr!r}'
                                 elif op == 'run-unix-framed':
@@ -597,18 +614,31 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                         continue
                                     if 'source' in step:
                                         program.write_text(step['source'])
-                                    s_dirs = [str(scratch / d) for d in step.get('dirs', [])]
+                                    s_dirs = [str(scratch / d) for d in step.get('dirs', [])] + list(step.get('raw_dirs', []))
+                                    env = os.environ.copy()
+                                    for k, v in step.get('env', {}).items():
+                                        env[k] = v.replace('{SCRATCH}', str(scratch))
                                     res = progress.run(run_cli_cmd(step.get('grants', []), step.get('net_rules', []), s_dirs),
-                                                       cwd=root, capture_output=True)
+                                                       cwd=root, env=env, capture_output=True)
                                     want_code = step['exit']
                                     want_e = step['stderr'].encode() + f'hirsel: main did not start, exit status {want_code}\n'.encode()
                                     assert res.returncode == want_code and not res.stdout and res.stderr == want_e, (
                                         f'step run-refuse: exit {res.returncode}, out={res.stdout!r}, err={res.stderr!r}')
+                                elif op == 'build-refuse':
+                                    out_p = scratch / step.get('out', 'refused-program')
+                                    s_dirs = [str(scratch / d) for d in step.get('dirs', [])] + list(step.get('raw_dirs', []))
+                                    b_res = progress.run(build_cmd(step.get('grants', []), step.get('net_rules', []), out_p, s_dirs),
+                                                         cwd=root, capture_output=True)
+                                    combined = (b_res.stdout + b_res.stderr).decode(errors='replace')
+                                    assert b_res.returncode == step['exit'], f'build-refuse exit {b_res.returncode}: {combined!r}'
+                                    assert not out_p.exists(), f'build-refuse created {out_p}'
+                                    assert step['error_contains'] in combined, (
+                                        f'build-refuse output {combined!r} missing {step["error_contains"]!r}')
                                 elif op == 'build':
                                     if 'source' in step:
                                         program.write_text(step['source'])
                                     out_p = scratch / step['out'] if 'out' in step else binary
-                                    s_dirs = [str(scratch / d) for d in step.get('dirs', [])]
+                                    s_dirs = [str(scratch / d) for d in step.get('dirs', [])] + list(step.get('raw_dirs', []))
                                     is_rel = release or (step.get('release_on') == backend)
                                     b_res = progress.run(build_cmd(step.get('grants', []), step.get('net_rules', []), out_p, s_dirs, is_rel),
                                                          cwd=root, capture_output=True)
