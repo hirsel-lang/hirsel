@@ -815,7 +815,7 @@ Crossing either byte limit gives `Http(TooLarge)`. The Zstd history is bounded b
 buffer. It writes into the caller's spare capacity and refunds both at drop. Undecoded
 bodies follow HTTP-16.
 
-**Pool authority and admission.** `pool(n, c, tasks, trust, cfg)` holds the Net and Trust.
+**Pool authority and admission.** `pool(n, c, tasks, trust, profile, cfg)` holds the Net, Trust and TLS profile. Every HTTPS dial uses the selected profile, including redirects, retries and dials with a client certificate.
 The pool cannot be sent. Its sendable `Client` carries a coordinator handle, Clock and
 Limits. `share(cl)` adds a handle to that same coordinator without allocating. The pool
 owner controls its lifetime, and all client handles use the same slot and waiter limits.
@@ -912,7 +912,7 @@ error is `Http(e)`.
 
 ```hirsel signatures std/http_client
 pub type Identity { names: String, chain: List[Bytes], key: Secret }
-pub fn pool_presenting(n: Net, c: Clock, tasks: Tasks, take trust: Trust, take identities: List[Identity], cfg: Limits) -> Result[Pool, PoolError]
+pub fn pool_presenting(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, take identities: List[Identity], cfg: Limits) -> Result[Pool, PoolError]
 pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64)
 ```
 
@@ -936,7 +936,7 @@ belongs to the pool, as its Net and Trust do. `Fetch`, `Call`, `upload`, `Client
   pattern that covers its host, with the host normalised as TLS-1's verification name. An
   exact name comes before a wildcard, and a longer wildcard before a shorter one. The port
   takes no part: the `Tls` and `Connect` rules of `n` bound the ports. With an entry the
-  dial is `tls.connect_presenting_profiled` with its chain and key. With none it is `tls.connect_profiled`. Both pool dials select `PublicWeb1`.
+  dial is `tls.connect_presenting_profiled` with its chain and key. With none it is `tls.connect_profiled`. Both use the profile supplied when the pool was opened.
   An `http` origin has no handshake and no identity.
 - **Authority.** Selection grants nothing. Every presenting dial passes TLS-1's checks
   before issue, including the `Tls` rule and the key's `mtls_client_id` pattern for the

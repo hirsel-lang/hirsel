@@ -193,9 +193,9 @@ pub fn limits(body_max: u64) -> Limits
 pub opaque type Pool
 pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64)
 pub fn pool_bytes(trust: Trust, cfg: Limits) -> Result[u64, PoolError] noalloc
-pub fn pool(n: Net, c: Clock, tasks: Tasks, take trust: Trust, cfg: Limits) -> Result[Pool, PoolError]
+pub fn pool(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, cfg: Limits) -> Result[Pool, PoolError]
 pub type Identity { names: String, chain: List[Bytes], key: Secret }
-pub fn pool_presenting(n: Net, c: Clock, tasks: Tasks, take trust: Trust, take identities: List[Identity], cfg: Limits) -> Result[Pool, PoolError]
+pub fn pool_presenting(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, take identities: List[Identity], cfg: Limits) -> Result[Pool, PoolError]
 pub opaque type Client: send
 pub fn handle(p: Pool) -> Client noalloc
 pub fn share(cl: Client) -> Client noalloc
@@ -227,7 +227,7 @@ pub fn upload_finish(take u: Upload) -> Result[Response, FetchError] waits
 ```
 
 ```hirsel
-let p = result.unwrap(std.http_client.pool(n, c, tasks, System, std.http_client.limits(1 << 20)))
+let p = result.unwrap(std.http_client.pool(n, c, tasks, System, PublicWeb1, std.http_client.limits(1 << 20)))
 let cl = std.http_client.handle(p)
 let mut headers: List[std.http_client.Header] = list.new()
 list.push(mut headers, std.http_client.Header(name: "Authorization", value: Protected(string.into_bytes("Bearer "), secret.share(token))))
@@ -423,7 +423,7 @@ specification](../../../docs/spec/http.md#http-18-client-fetch-redirects-decodin
 let cfg = std.http_client.limits(1 << 20)
 let need = result.unwrap(std.http_client.pool_bytes(System, cfg))
 let opened = bound bytes need {
-    std.http_client.pool(n, c, tasks, System, cfg)
+    std.http_client.pool(n, c, tasks, System, PublicWeb1, cfg)
 }
 let p = result.unwrap(result.unwrap(take opened))
 ```
