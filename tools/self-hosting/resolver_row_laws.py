@@ -50,10 +50,13 @@ def program(cache, work):
     tool = row.builder(cache, work, [
         ("native", HERE / "resolver_row_laws.hirsel"),
         ("native", f'fn law_pin() -> Bytes {{ b"{pin}" }}\n'.encode()),
-        ("kernel", b"pub fn launcher_object(take raw: Bytes) -> Result[Bytes,String] { native.resolver_law(take raw) }\n"),
+        ("kernel", b"pub fn launcher_object(take raw: Bytes) -> Result[Bytes,String] { native.resolver_law(take raw, []) }\n"),
         ("main", HERE / "resolver_row_builder.hirsel"),
     ], "resolver-law")
-    image = row.emit(work / tool.name, tool.digest, source)
+    write_entry(work, row.emit(work / tool.name, tool.digest, source))
+
+
+def write_entry(work, image):
     first, end, size = struct.unpack_from("<3Q", image)
     if not (0 < first < end < size < len(image) - 24 and
             image[24 + first:24 + end] == b"\x0f\x0b" + b"\xcc" * 62):
