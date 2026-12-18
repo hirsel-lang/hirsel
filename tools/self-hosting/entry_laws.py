@@ -93,6 +93,32 @@ fn main() -> i64 {
 
 def check_cleanup(paired):
     paired("empty_lists", Path(__file__).with_name("empty_lists.hirsel").read_bytes(), "", [], [([], b"", 0, b"", b"")])
+    paired("lent_bytes", br"""fn inspect(data: Bytes) -> u64 noalloc {
+    list.capacity(data) * 1000 + list.len(data) * 100 + int.widen(data[2])
+}
+
+fn generic[T: integer](data: Bytes, n: T) -> u64 noalloc {
+    inspect(data)
+}
+
+fn change(take data: Bytes) -> u64 {
+    let Error(refused) = (bound bytes 1 { () }) else { fail("missing literal charge") }
+    assert(refused.requested == 1 && refused.available == 0)
+    data[2] = b'Z'
+    int.widen(data[2])
+}
+
+pub fn main() -> Result[(), Exit] {
+    let read: fn(Bytes) -> u64 = inspect
+    let Ok(a) = (bound bytes 0 { inspect(br#"a"z"#) }) else { return Error(Exit(status: 1)) }
+    let Ok(b) = (bound bytes 0 { generic(b"x\x00z", 1u8) }) else { return Error(Exit(status: 2)) }
+    let Ok(c) = (bound bytes 0 { read((b"xyz" : Bytes)) }) else { return Error(Exit(status: 3)) }
+    assert(a == 3422 && b == 3422 && c == 3422)
+    let Ok(changed) = (bound bytes 8 { change(b"xyz") }) else { return Error(Exit(status: 4)) }
+    assert(changed == 90 && inspect(b"xyz") == 3422)
+    Ok(())
+}
+""", "", [], [([], b"", 0, b"", b"")])
     paired("generic_cleanup", b"""resource type Held[T] {
     item: T,
     check_item: fn(T) noalloc,
