@@ -1,75 +1,190 @@
 #!/usr/bin/env python3
-"""Run the @test laws of compiler/ workspace members with the dev compiler.
+"""Run the @test laws of compiler/ workspace members.
 
-    compiler_laws.py COMPILER MEMBER...
+    compiler_laws.py [MEMBER...]
+    compiler_laws.py --compiler COMPILER [MEMBER...]
 
-Each member's laws run from source (core/ as the libraries, HIRSEL_CORE_RT_ARCHIVE
-as the runtime) in a private store and cache. The gate fails unless every @test
-its test sources declare was executed and passed.
+On Linux x86-64 (default, no --compiler), runs each member through the checkout's
+checked `tools/hirsel test MEMBER --json` entry and reads package manifests via
+the verified config exporter or projections, with no Rust CLI, runtime archive, or
+Buck build dependency. On other hosts, --compiler preserves the dev-compiler path.
+
+The gate fails unless every @test its test sources declare was executed once and
+passed, refusing missing, duplicate, unexpected, not-executed, or failed laws.
 """
 import argparse
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'core/tools'))
+ROOT = Path(__file__).resolve().parents[2]
+WORKSPACE = ROOT / 'compiler'
+DEFAULT_MEMBERS = ('hirsel-source', 'hirsel-source-laws', 'hirsel-read-source', 'hirsel-format')
+
+for _entry in (str(ROOT), str(ROOT / 'core/tools'), str(ROOT / 'tools/self-hosting')):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
 from scratch_xdg import scratch_xdg  # noqa: E402
 from tools.lib import hcfg  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[2]
-WORKSPACE = ROOT / 'compiler'
+
+def _read_manifest_native(path):
+    """Read a package manifest via HIRSEL_CONFIG_EXPORTER, HIRSEL_CONFIG_PROJECTIONS,
+    or the verified zero-import development config exporter."""
+    if os.environ.get('HIRSEL_CONFIG_EXPORTER') or os.environ.get('HIRSEL_CONFIG_PROJECTIONS'):
+        return hcfg.read(path, 'pkg_v1.Package')
+    import config_export
+
+    info = config_export.ensure_development()
+    raw = path.read_bytes()
+    key = hcfg.projection_key('pkg_v1.Package', raw)
+    with tempfile.TemporaryDirectory(prefix='compiler-laws-export-') as scratch:
+        command = config_export._exporter_command(Path(scratch), Path(info['binding']), info['binding_sha256'])
+        row = config_export.emit(command, {key: raw.hex()})[key]
+    if row['status'] or row['stderr']:
+        raise ValueError(f'{path}: config export failed: {row["stderr"].strip()}')
+    return hcfg.validate(path, 'pkg_v1.Package', json.loads(row['stdout']))['value']
 
 
-def declared(compiler, member):
-    """The definitions of the @test laws in the member's test sources."""
-    manifest = hcfg.read(WORKSPACE / member / 'hirsel.hcfg', 'pkg_v1.Package', compiler)
+def declared(member, *, compiler=None):
+    """The definitions of the @test laws in the member's test sources, plus any duplicates."""
+    manifest_path = WORKSPACE / member / 'hirsel.hcfg'
+    manifest = (hcfg.read(manifest_path, 'pkg_v1.Package', compiler)
+                if compiler is not None else _read_manifest_native(manifest_path))
     identity = f"{manifest['name']}@{manifest['version'].split('.')[0]}"
     tests = hcfg.option(manifest['tests'])
     names = set()
+    duplicates = []
     for file, module in tests['sources'] if tests else []:
         text = (WORKSPACE / member / file).read_text()
-        names.update(f'{identity}/{module}/{name}' for name in re.findall(r'^@test\s+fn\s+(\w+)', text, re.M))
-    return names
+        for name in re.findall(r'^@test\s+fn\s+(\w+)', text, re.M):
+            definition = f'{identity}/{module}/{name}'
+            if definition in names:
+                duplicates.append(definition)
+            names.add(definition)
+    return names, sorted(set(duplicates))
 
 
-def run(compiler, runtime, member, scratch):
-    expected = declared(compiler, member)
+def check_report(member, expected, stdout, returncode, stderr=''):
+    """Validate one member's `hirsel test --json` output against declared @test names."""
+    try:
+        doc = json.loads(stdout)
+        if not isinstance(doc, dict) or doc.get('v') != 2 or doc.get('command') != 'test':
+            raise ValueError('not a v2 test envelope')
+        result = doc['result']
+        if not isinstance(result, dict):
+            raise ValueError('missing test result object')
+        rows = result['tests']
+        if not isinstance(rows, list):
+            raise ValueError('tests is not a list')
+    except (ValueError, KeyError, TypeError):
+        detail = f': {stderr.strip()}' if stderr.strip() else ''
+        return [f'{member}: exit {returncode} without a test report{detail}'], 0
+
+    problems = []
+    seen = set()
+    passed = 0
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get('definition'), str):
+            problems.append(f'{member}: malformed test row {row!r}')
+            continue
+        name = row['definition']
+        if name in seen:
+            problems.append(f'{member}: duplicate test result for {name}')
+            continue
+        seen.add(name)
+        source = row.get('source')
+        ok = row.get('passed') is True
+        not_run = row.get('not_run') is True
+        if source != 'executed' or not_run or not ok:
+            problems.append(f'{member}: {name} {source} passed={row.get("passed")}')
+        else:
+            passed += 1
+
+    missing = expected - seen
+    problems += [f'{member}: {name} did not run' for name in sorted(missing)]
+    unexpected = seen - expected
+    problems += [f'{member}: unexpected test result {name}' for name in sorted(unexpected)]
+    if result.get('passed') is not True and not problems:
+        problems.append(f'{member}: report marked passed={result.get("passed")!r}')
+    if returncode and not problems:
+        problems.append(f'{member}: exit {returncode}')
+    return problems, passed
+
+
+def ensure_native_entry():
+    """Ensure the checkout's verified development launcher is staged and fresh."""
+    import dev_entry
+    from tools.compiler_cycle.errors import Refused
+
+    try:
+        dev_entry.launcher_image(dev_entry.staged_dir())
+    except Refused:
+        dev_entry.stage()
+
+
+def run_native(member):
+    expected, dup_declared = declared(member)
+    if dup_declared:
+        return [f'{member}: duplicate @test declaration {name}' for name in dup_declared]
+    if not expected:
+        return [f'{member}: its test sources declare no @test']
+    command = [str(ROOT / 'tools/hirsel'), 'test', member, '--json']
+    result = subprocess.run(command, cwd=WORKSPACE, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    problems, passed = check_report(member, expected, result.stdout, result.returncode, result.stderr)
+    if not problems:
+        print(f'{member}: {passed} laws passed')
+    return problems
+
+
+def run_compiler(compiler, runtime, member, scratch):
+    expected, dup_declared = declared(member, compiler=compiler)
+    if dup_declared:
+        return [f'{member}: duplicate @test declaration {name}' for name in dup_declared]
     if not expected:
         return [f'{member}: its test sources declare no @test']
     command = [compiler, 'test', str(WORKSPACE / member), '--runtime', runtime,
                '--libraries', str(ROOT / 'core'), '--store', str(scratch / 'store'),
                '--test-cache', str(scratch / 'test-cache'), '--test-timeout', '300', '--json']
     env = os.environ | scratch_xdg(scratch / 'cache', scratch / 'state')
-    result = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
-    try:
-        rows = json.loads(result.stdout)['result']['tests']
-    except (ValueError, KeyError, TypeError):
-        return [f'{member}: exit {result.returncode} without a test report']
-    problems = [f"{member}: {row['definition']} {row['source']} passed={row.get('passed')}"
-                for row in rows if row['source'] != 'executed' or row.get('passed') is not True]
-    missing = expected - {row['definition'] for row in rows}
-    problems += [f'{member}: {name} did not run' for name in sorted(missing)]
-    print(f'{member}: {sum(row["source"] == "executed" and row.get("passed") is True for row in rows)} laws passed')
-    if result.returncode and not problems:
-        problems.append(f'{member}: exit {result.returncode}')
+    result = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    problems, passed = check_report(member, expected, result.stdout, result.returncode, result.stderr)
+    if not problems:
+        print(f'{member}: {passed} laws passed')
     return problems
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('compiler', type=Path)
-    parser.add_argument('members', nargs='+')
-    args = parser.parse_args()
-    runtime = str(Path(os.environ['HIRSEL_CORE_RT_ARCHIVE']).resolve())
+    parser.add_argument('--compiler', type=Path, default=None,
+                        help='Explicit compiler binary for platforms without the native checkout entry.')
+    parser.add_argument('--no-stage', action='store_true',
+                        help='Require an already-staged development launcher without restaging.')
+    parser.add_argument('members', nargs='*', default=list(DEFAULT_MEMBERS))
+    args = parser.parse_args(argv)
     problems = []
-    with tempfile.TemporaryDirectory(prefix='compiler-laws-') as scratch:
+    if args.compiler is not None:
+        runtime = str(Path(os.environ['HIRSEL_CORE_RT_ARCHIVE']).resolve())
+        compiler = str(args.compiler.resolve())
+        with tempfile.TemporaryDirectory(prefix='compiler-laws-') as scratch:
+            for member in args.members:
+                problems += run_compiler(compiler, runtime, member, Path(scratch) / member)
+    else:
+        if sys.platform != 'linux' or platform.machine() != 'x86_64':
+            print('compiler_laws: native checkout entry requires Linux x86-64; pass --compiler on other hosts',
+                  file=sys.stderr)
+            return 2
+        if not args.no_stage:
+            ensure_native_entry()
         for member in args.members:
-            problems += run(str(args.compiler.resolve()), runtime, member, Path(scratch) / member)
+            problems += run_native(member)
     for problem in problems:
         print(problem, file=sys.stderr)
     return 1 if problems else 0

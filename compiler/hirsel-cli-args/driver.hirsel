@@ -8,9 +8,9 @@ type Planned {
     standard: bool
 }
 
-type Goal = Check | Build(String) | Workspace | Listing(List[String]) | Tested(List[String]) | Main(List[String])
+type Goal = Check | Build(String) | Workspace | Listing(List[String], bool) | Tested(List[String], bool) | Main(List[String])
 
-pub type Launched = Entry(List[String]) | Selected(List[String])
+pub type Launched = Entry(List[String]) | Selected(List[String], bool)
 
 pub type Handoff {
     member: String,
@@ -194,6 +194,7 @@ fn goal(commands: List[table.Command], request: parse.Request) -> Option[Goal] {
 
 fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal] {
     let mut listed = false
+    let mut json = false
     let mut words: List[String] = list.new()
     for option in request.options {
         let flag = view commands[request.command].options[option.option].names[0]
@@ -201,13 +202,58 @@ fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal
             listed = true
             continue
         }
+        if flag == "--json" {
+            json = true
+            continue
+        }
         if flag != "--filter" && flag != "--exact" { return None }
         let Some(value) = option.value else { return None }
         list.push(mut words, clone(flag))
         list.push(mut words, clone(value))
     }
-    if !listed { return Some(Tested(take words)) }
-    Some(Listing(take words))
+    if !listed { return Some(Tested(take words, json)) }
+    Some(Listing(take words, json))
+}
+
+fn json_quoted(value: String) -> String {
+    let mut out = string.new()
+    schema.quote(mut out, value)
+    take out
+}
+
+fn json_test_list(selected: List[String]) -> render.Output {
+    let mut out = "{\"v\":2,\"command\":\"test\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Listed\",\"effect\":\"none\"},\"result\":{\"mode\":\"list\",\"tests\":["
+    for i in 0u64 .. list.len(selected) {
+        if i > 0 { string.push(mut out, ",") }
+        string.push(mut out, "{\"definition\":")
+        schema.quote(mut out, selected[i])
+        string.push(mut out, ",\"seed\":null}")
+    }
+    string.push(mut out, "]},\"diagnostics\":[],\"error\":null,\"next\":[]}\n")
+    render.Output(status: 0, out: take out, err: "")
+}
+
+fn json_test_refusal(
+    status: u8,
+    contract: String,
+    exit_class: String,
+    outcome_kind: String,
+    code: String,
+    diag_kind: String,
+    result_json: String,
+    message: String,
+) -> render.Output {
+    let msg = json_quoted(if string.is_empty(message) { "test failed" } else { clone(message) })
+    let out = "{\"v\":2,\"command\":\"test\",\"contract\":\"\(contract)\",\"exit\":\(status),\"exit_class\":\"\(exit_class)\",\"outcome\":{\"kind\":\"\(outcome_kind)\",\"effect\":\"none\"},\"result\":\(result_json),\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"\(diag_kind)\",\"code\":\"\(code)\",\"message\":\(msg)}],\"error\":{\"code\":\"\(code)\",\"exit_class\":\"\(exit_class)\",\"message\":\(msg),\"retry\":\"none\"},\"next\":[]}\n"
+    render.Output(status: status, out: take out, err: "")
+}
+
+fn json_test_from_output(output: render.Output, contract: String) -> render.Output {
+    let message = clone(string.trim(output.err))
+    if output.status == 1 {
+        return json_test_refusal(1, contract, "negative", "Refused", "check_refused", "compiler", "null", message)
+    }
+    json_test_refusal(output.status, contract, "forwarded", "Refused", "failed", "internal", "null", message)
 }
 
 fn names(raw: Bytes) -> List[String] {
@@ -225,25 +271,33 @@ fn names(raw: Bytes) -> List[String] {
 
 fn compile(d: Dir, t: Dir, e: driver_call.Backend, name: String, goal: Goal) -> Served waits {
     let tests = match goal {
-        Listing(_) | Tested(_) => true,
+        Listing(_, _) | Tested(_, _) => true,
         _ => false,
+    }
+    let test_json = match goal {
+        Listing(_, json) | Tested(_, json) => json,
+        _ => false,
+    }
+    let test_contract = match goal {
+        Listing(_, _) => "read",
+        _ => "execute",
     }
     let planned = match plan(d, e, name, tests) {
         Ok(take p) => take p,
-        Error(take o) => return Shown(take o),
+        Error(take o) => return Shown(if test_json { json_test_from_output(take o, test_contract) } else { take o }),
     }
     if let Main(arguments) = goal {
         return Handed(Handoff(member: clone(name), capture: clone(planned.capture), launched: Entry(clone(arguments))))
     }
     let library = match standard(t, planned.standard) {
         Ok(take s) => take s,
-        Error(take o) => return Shown(take o),
+        Error(take o) => return Shown(if test_json { json_test_from_output(take o, test_contract) } else { take o }),
     }
     let mut words: List[String] = list.new()
     let mut data: Bytes = list.new()
     let mode = match goal {
         Build(_) => "standalone",
-        Listing(_) | Tested(_) => "test",
+        Listing(_, _) | Tested(_, _) => "test",
         _ => "check",
     }
     list.push(mut words, mode)
@@ -256,7 +310,7 @@ fn compile(d: Dir, t: Dir, e: driver_call.Backend, name: String, goal: Goal) -> 
         list.push(mut words, clone(s.pin))
     }
     match goal {
-        Listing(selection) | Tested(selection) => {
+        Listing(selection, _) | Tested(selection, _) => {
             list.push(mut words, "--list")
             for w in selection { list.push(mut words, clone(w)) }
         },
@@ -281,23 +335,49 @@ fn compile(d: Dir, t: Dir, e: driver_call.Backend, name: String, goal: Goal) -> 
     list.append(mut data, planned.capture)
     let answer = match driver_call.call(e, words, data) {
         Ok(take a) => take a,
-        Error(take o) => return Shown(take o),
+        Error(take o) => return Shown(if test_json { json_test_from_output(take o, test_contract) } else { take o }),
     }
     if answer.status == 2 && tests {
         let driver_call.Answer(status: _, out: _, err: take err) = take answer
-        return Shown(render.Output(status: 2, out: "", err: text(take err)))
+        let shown = text(take err)
+        if test_json {
+            let empty_result = match goal {
+                Tested(_, _) => "{\"passed\":false,\"tests\":[],\"summary\":{\"passed\":0,\"failed\":0,\"timed_out\":0,\"cached\":0,\"not_run\":0}}",
+                _ => "null",
+            }
+            return Shown(json_test_refusal(2, test_contract, "invalid", "Invalid", "no_tests", "input", empty_result, clone(string.trim(shown))))
+        }
+        return Shown(render.Output(status: 2, out: "", err: take shown))
     }
-    if answer.status != 0 { return Shown(refused(take answer)) }
+    if answer.status != 0 {
+        let out = refused(take answer)
+        return Shown(if test_json { json_test_from_output(take out, test_contract) } else { take out })
+    }
     let driver_call.Answer(status: _, out: take out, err: take err) = take answer
     match goal {
         Build(path) => {
             if list.is_empty(out) { return Shown(failed("the development driver built no executable")) }
             Emitted(Emission(path: clone(path), image: take out, notes: text(take err)))
         },
-        Tested(_) => {
+        Listing(_, true) => Shown(json_test_list(names(out))),
+        Tested(_, json) => {
             let selected = names(out)
-            if list.is_empty(selected) { return Shown(render.Output(status: 2, out: "", err: "hirsel: \(name) has no tests\n")) }
-            Handed(Handoff(member: clone(name), capture: clone(planned.capture), launched: Selected(take selected)))
+            if list.is_empty(selected) {
+                if json {
+                    return Shown(json_test_refusal(
+                        2,
+                        "execute",
+                        "invalid",
+                        "Invalid",
+                        "no_tests",
+                        "input",
+                        "{\"passed\":false,\"tests\":[],\"summary\":{\"passed\":0,\"failed\":0,\"timed_out\":0,\"cached\":0,\"not_run\":0}}",
+                        "\(name) has no tests",
+                    ))
+                }
+                return Shown(render.Output(status: 2, out: "", err: "hirsel: \(name) has no tests\n"))
+            }
+            Handed(Handoff(member: clone(name), capture: clone(planned.capture), launched: Selected(take selected, json)))
         },
         _ => Shown(render.Output(status: 0, out: text(take out), err: text(take err))),
     }

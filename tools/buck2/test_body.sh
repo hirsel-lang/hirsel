@@ -162,6 +162,13 @@ if [ -n "${HOME:-}" ]; then
   [ -n "${CARGO_HOME:-}" ] || [ ! -d "$HOME/.cargo" ] || export CARGO_HOME="$HOME/.cargo"
   [ -n "${RUSTUP_HOME:-}" ] || [ ! -d "$HOME/.rustup" ] || export RUSTUP_HOME="$HOME/.rustup"
 fi
+if [ "${HIRSEL_TEST_DEV_CACHE:-}" = 1 ] && [ -z "${HIRSEL_CACHE_DIR:-}" ]; then
+  if [ -n "${XDG_CACHE_HOME:-}" ]; then
+    export HIRSEL_CACHE_DIR="$XDG_CACHE_HOME/hirsel"
+  elif [ -n "${HOME:-}" ]; then
+    export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
+  fi
+fi
 # A dev workspace copies its multi-GiB compiler and code stores under TMPDIR.
 # The pool charges every tmpfs page to the same cgroup as the compiler.
 if [ -n "${HIRSEL_TEST_POOL:-}" ] && [ -n "${HIRSEL_DEV_TEST_CACHE:-}${HIRSEL_DEV_FAULT_CACHE:-}" ]; then

@@ -72,8 +72,31 @@ def main():
         assert invoke("run", "app") == (41, b"", b"")
         listed = b"local/app@1/laws/fail_answer\nlocal/app@1/laws/pass_answer\n"
         assert invoke("test", "app", "--list") == (0, listed, b"")
+        status, out, err = invoke("test", "app", "--list", "--json")
+        assert status == 0 and err == b"", (status, out, err)
+        listed_doc = json.loads(out)
+        assert listed_doc["v"] == 2 and listed_doc["command"] == "test" and listed_doc["contract"] == "read"
+        assert [row["definition"] for row in listed_doc["result"]["tests"]] == [
+            "local/app@1/laws/fail_answer",
+            "local/app@1/laws/pass_answer",
+        ]
         status, out, err = invoke("test", "app")
         assert status == 1 and err == b"" and b"1 passed, 1 failed" in out, (status, out, err)
+        status, out, err = invoke("test", "app", "--json")
+        assert status == 1 and err == b"", (status, out, err)
+        fail_doc = json.loads(out)
+        assert fail_doc["v"] == 2 and fail_doc["exit"] == 1 and fail_doc["error"]["code"] == "test_failed"
+        assert fail_doc["result"]["passed"] is False and fail_doc["result"]["summary"]["passed"] == 1
+        assert fail_doc["result"]["summary"]["failed"] == 1 and len(fail_doc["diagnostics"]) == 1
+        status, out, err = invoke("test", "app", "--exact", "local/app@1/laws/pass_answer", "--json")
+        assert status == 0 and err == b"", (status, out, err)
+        pass_doc = json.loads(out)
+        assert pass_doc["v"] == 2 and pass_doc["exit"] == 0 and pass_doc["error"] is None
+        assert pass_doc["result"]["passed"] is True and pass_doc["result"]["tests"][0]["source"] == "executed"
+        status, out, err = invoke("test", "lib", "--json")
+        assert status == 2 and err == b"", (status, out, err)
+        empty_doc = json.loads(out)
+        assert empty_doc["v"] == 2 and empty_doc["exit"] == 2 and empty_doc["error"]["code"] == "no_tests"
         shell = staged / "toolchain/shell"
         saved = shell.read_bytes()
         shell.chmod(0o600)

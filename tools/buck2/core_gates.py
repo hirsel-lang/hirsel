@@ -2,7 +2,7 @@
 
 import json
 
-from distribution_gates import release_product
+from distribution_gates import buck_host_triple, release_product
 from test_inputs import TEST_FILES_ENV
 
 
@@ -200,13 +200,27 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                             bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**"]) + ["core/tools/contract_exec.py", "core/tools/case_progress.py"]')))
-    # The source reader and the source worker's laws, from source with the dev compiler.
-    compiler_members = ["hirsel-source", "hirsel-source-laws", "hirsel-read-source"]
-    out.append("\n" + call("hirsel_script_test", name="compiler-source-laws", script="tools/tests/compiler_laws.py",
-                            args=["buck-out/tmp/cargo-bin-exe/compiler-source-laws/hirsel", *compiler_members],
-                            bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
-                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
-                            data=Raw('glob(["core/core/**", "core/std/**", "compiler/**/*.hirsel", "compiler/**/*.hcfg", "compiler/*.lock"])')))
+    # The compiler workspace laws (source, source-laws, read-source, format).
+    compiler_members = ["hirsel-source", "hirsel-source-laws", "hirsel-read-source", "hirsel-format"]
+    if buck_host_triple(reads) == "x86_64-unknown-linux-gnu":
+        out.append("\n" + call("hirsel_script_test", name="compiler-source-laws", script="tools/tests/compiler_laws.py",
+                                host=True, needs_llvm=False,
+                                args=compiler_members,
+                                files_env={"HIRSEL_CONFIG_EXPORTER": "//:config-exporter"},
+                                extra_env={"HIRSEL_TEST_OWNS_NETNS": "1", "HIRSEL_TEST_DEV_CACHE": "1"},
+                                data=Raw('glob(["core/core/**", "core/std/**", "core/front/cases/**", '
+                                         '"compiler/**/*.hirsel", "compiler/**/*.hcfg", "compiler/*.lock", '
+                                         '"docs/*.md", "docs/spec/**", "tools/self-hosting/*.py", '
+                                         '"tools/self-hosting/*.hirsel", "tools/self-hosting/*.s", '
+                                         '"tools/self-hosting/config-export/*.hirsel", "tools/compiler_cycle/*.py"]) + '
+                                         '["tools/hirsel", "//tools/lib:deb_unpack.py", '
+                                         '"crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg"]')))
+    else:
+        out.append("\n" + call("hirsel_script_test", name="compiler-source-laws", script="tools/tests/compiler_laws.py",
+                                args=["--compiler", "buck-out/tmp/cargo-bin-exe/compiler-source-laws/hirsel", *compiler_members],
+                                bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+                                files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
+                                data=Raw('glob(["core/core/**", "core/std/**", "compiler/**/*.hirsel", "compiler/**/*.hcfg", "compiler/*.lock"])')))
     # Two seeded executions of the Store crash law with observed transitions.
     out.append("\n" + call("hirsel_script_test", name="core-store-crash-sim", script="tools/tests/store_crash_sim_gate.py",
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-store-crash-sim/hirsel"],
