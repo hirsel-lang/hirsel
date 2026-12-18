@@ -1,6 +1,6 @@
 use super::*;
 
-fn identity() -> Identity {
+pub(super) fn identity() -> Identity {
     let key =
         ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
     Identity::from_pkcs8(key.as_ref().to_vec()).unwrap()
