@@ -70,6 +70,41 @@ def change(path, before, after):
     return capture({**FILES, path: FILES[path].replace(before, after)})
 
 
+def plan(cmd, files, *, pin=None, error=None):
+    data = capture(files)
+    result = subprocess.run([*cmd, "capture-paths", "--package", "app", pin or sha256(data).hexdigest()],
+                            input=data, capture_output=True)
+    if error is not None:
+        assert (result.returncode, result.stdout, result.stderr) == (65, b"", error + b"\n"), result
+    else:
+        assert result.returncode == 0 and not result.stderr, result
+        return result.stdout
+
+
+def planning(cmd):
+    root = {"hirsel.hcfg": FILES["hirsel.hcfg"]}
+    manifests = plan(cmd, root)
+    assert manifests == b"manifests\nhirsel.lock\napp/hirsel.hcfg\nlib/hirsel.hcfg\n"
+    files = dict(root)
+    for path in manifests.decode().splitlines()[1:]:
+        files[path] = FILES[path]
+    sources = plan(cmd, files)
+    assert sources == b"sources\napp/entry.hirsel\napp/main.hirsel\napp/other.hirsel\nlib/lib.hirsel\n"
+    plan(cmd, root, pin="0" * 64, error=b"capture digest mismatch")
+    plan(cmd, {"hirsel.hcfg": b'pkg_v1.Workspace(members: ["app", "../lib"])'},
+         error=b"hirsel.hcfg:1: expected direct member directory")
+    plan(cmd, {"hirsel.hcfg": b'pkg_v1.Workspace(members: ["app", "app"])'},
+         error=b"hirsel.hcfg:1: duplicate member directory")
+    plan(cmd, {**files, "hirsel.lock": b""}, error=b"hirsel.lock:1: frozen member lock mismatch")
+    plan(cmd, {**files, "lib/hirsel.hcfg": files["lib/hirsel.hcfg"].replace(b"lib.hirsel", b"../lib.hirsel")},
+         error=b"lib/hirsel.hcfg:1: expected a direct member source file")
+    plan(cmd, {**files, "unlisted": b""}, error=b"unclaimed captured file")
+    for path in sources.decode().splitlines()[1:]:
+        files[path] = FILES[path]
+    assert files == FILES
+    return capture(files)
+
+
 def exercise(compiler, kit, standard=None):
     shell, descriptor = kit
     cmd = isolated_command(compiler)
@@ -107,7 +142,7 @@ def exercise(compiler, kit, standard=None):
         return reply
 
     try:
-        base = capture(FILES)
+        base = planning(cmd)
         edit = change("lib/lib.hirsel", b"41", b"42")
         first = execute("cold", base, 41)
         assert execute("unchanged", base, 41)["meta"]["checked"] == 0
@@ -260,6 +295,8 @@ def exercise(compiler, kit, standard=None):
     ],
 )
 ''')
+        paths = b"app/entry.hirsel\napp/main.hirsel\napp/other.hirsel\nlib/lib.hirsel\nmore-tools/util.hirsel\n"
+        assert plan(cmd, {p: b for p, b in wide.items() if not p.endswith(".hirsel")}) == b"sources\n" + paths
         assert execute("separate toolchain member", capture(wide), 41)["body"] == first["body"]
         request("test-only alias", capture({
             **wide, "app/entry.hirsel": wide["app/entry.hirsel"].replace(b"value()", b"util.value()"),
@@ -278,6 +315,7 @@ def exercise(compiler, kit, standard=None):
     Error(Exit(status: digest[0]))
 }
 """
+        assert plan(cmd, {p: b for p, b in active.items() if not p.endswith(".hirsel")}) == b"sources std@1\n" + paths
         data = capture(active)
         request("missing std", data, refuse=b"missing frozen std@1")
         request("wrong std digest", data, library=(b"x", "0" * 64), refuse=b"std capture digest")

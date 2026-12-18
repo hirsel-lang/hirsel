@@ -331,20 +331,30 @@ fn local_member(dir: String, take data: Bytes) -> Result[LocalMember, String] {
     ))
 }
 
-// One major per local name. Sort by name, not by the spelling of name@major.
-// Two aliases of a member create two bindings but only one lock edge.
-fn workspace_members(mut files: Map[String, Bytes]) -> Result[List[LocalMember], String] {
-    let doc = cfg_document(captured_file(mut files, "hirsel.hcfg")?, "Workspace", ["members"])?
+fn workspace_dirs(take data: Bytes) -> Result[List[String], String] {
+    let doc = cfg_document(take data, "Workspace", ["members"])?
     let dirs = cfg_get(doc, source.hcfg.root(), "members")?
     let n = source.hcfg.node(doc, dirs)
     if n.kind != source.hcfg.LIST { return Error("expected workspace members") }
-    let mut rows: List[LocalMember] = list.new()
-    let mut by_name: Map[String, bool] = map.new()
+    let mut names: List[String] = list.new()
+    let mut seen: Map[String, bool] = map.new()
     for i in 0u32 .. n.count {
         let dir = cfg_text(doc, source.hcfg.child(doc, dirs, i))?
         if !local_word(dir) && !member_label(dir) { return Error("expected direct member directory") }
-        let row = local_member(dir, captured_file(mut files, "\(dir)/hirsel.hcfg")?)?
-        if option.is_some(map.get(by_name, row.name)) { return Error("duplicate package name") }
+        if option.is_some(map.get(seen, dir)) { return Error("duplicate member directory") }
+        map.insert(mut seen, clone(dir), true)
+        list.push(mut names, take dir)
+    }
+    Ok(take names)
+}
+
+fn workspace_members(dirs: List[String], mut files: Map[String, Bytes]) -> Result[List[LocalMember], String] {
+    let mut rows: List[LocalMember] = list.new()
+    let mut by_name: Map[String, bool] = map.new()
+    for dir in dirs {
+        let path = "\(dir)/hirsel.hcfg"
+        let row = local_member(dir, captured_file(mut files, path)?) ?=> |why| "\(path):1: \(why)"
+        if option.is_some(map.get(by_name, row.name)) { return Error("\(path):1: duplicate package name") }
         map.insert(mut by_name, clone(row.name), true)
         list.push(mut rows, take row)
     }
@@ -447,28 +457,72 @@ pub type MemberInput {
     comptime: List[Comptime]
 }
 
-pub fn member_input(raw: Bytes, dir: String, standard: Bytes) -> Result[MemberInput, String] {
-    let mut files = capture_files(raw)?
-    let rows = workspace_members(mut files)?
-    let packages = frozen_members(rows, captured_file(mut files, "hirsel.lock")?)?
+type MemberPlan {
+    rows: List[LocalMember],
+    packages: List[source.syntax.Package],
+    order: List[u64],
+    head: u64,
+    needs_std: bool
+}
+
+fn member_dirs(mut files: Map[String, Bytes]) -> Result[List[String], String] {
+    Ok(workspace_dirs(captured_file(mut files, "hirsel.hcfg")?) ?=> |why| "hirsel.hcfg:1: \(why)")
+}
+
+fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String) -> Result[MemberPlan, String] {
+    let rows = workspace_members(dirs, mut files)?
+    let packages = frozen_members(rows, captured_file(mut files, "hirsel.lock")?) ?=> |why| "hirsel.lock:1: \(why)"
     let mut selected: Option[u64] = None
     for i in 0u64 .. list.len(rows) {
         if rows[i].dir == dir { selected = Some(i) }
     }
-    let Some(head) = selected else { return Error("missing selected member") }
+    let Some(head) = selected else { return Error("hirsel.hcfg:1: missing selected member") }
+    let order = member_order(packages, head + 2)?
+    let mut needs_std = false
+    for p in order {
+        let row = view rows[p - 2]
+        if row.restricted { return Error("\(row.dir)/hirsel.hcfg:1: nonempty Path authority in closure") }
+        for edge in row.edges {
+            if string.is_empty(edge.2) { needs_std = true }
+        }
+        if p == head + 2 { break }
+    }
+    Ok(MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std))
+}
+
+/// Plan the next capture from the workspace alone or from all manifests and the lock.
+pub fn capture_paths(raw: Bytes, dir: String, test_mode: bool) -> Result[String, String] {
+    if test_mode { return Error("test capture is unavailable") }
+    let mut files = capture_files(raw)?
+    let dirs = member_dirs(mut files)?
+    let mut paths: List[String] = list.new()
+    let mut out = "manifests\nhirsel.lock\n"
+    if map.len(files) == 0 {
+        for name in dirs { list.push(mut paths, "\(name)/hirsel.hcfg") }
+    } else {
+        let plan = member_plan(dirs, mut files, dir)?
+        if map.len(files) != 0 { return Error("unclaimed captured file") }
+        out = if plan.needs_std { "sources std@1\n" } else { "sources\n" }
+        for row in plan.rows {
+            for (path, _) in row.sources { list.push(mut paths, "\(row.dir)/\(path)") }
+        }
+    }
+    list.sort_ordered(mut paths)
+    for path in paths { string.push(mut out, "\(path)\n") }
+    Ok(take out)
+}
+
+pub fn member_input(raw: Bytes, dir: String, standard: Bytes) -> Result[MemberInput, String] {
+    let mut files = capture_files(raw)?
+    let dirs = member_dirs(mut files)?
+    let MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std) =
+        member_plan(dirs, mut files, dir)?
     let Some((module, function, streams)) = view rows[head].program else { return Error("missing member program") }
     let mut text: Bytes = list.new()
     let mut units: List[source.syntax.Unit] = list.new()
     let mut active = true
-    let mut needs_std = false
-    for p in member_order(packages, head + 2)? {
+    for p in order {
         let row = view rows[p - 2]
-        if active {
-            if row.restricted { return Error("nonempty Path authority in closure") }
-            for edge in row.edges {
-                if string.is_empty(edge.2) { needs_std = true }
-            }
-        }
         for (path, parts) in row.sources {
             let name = "\(row.dir)/\(path)"
             let data = captured_file(mut files, name)?
