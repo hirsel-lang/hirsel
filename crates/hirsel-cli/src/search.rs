@@ -1,5 +1,5 @@
 use crate::discovery_http::{RegistryOrigin, Reply};
-use crate::docs::cli::{attach_overlay_warnings, rank_local};
+use crate::docs::cli::{attach_overlay_warnings, rank_local, render_discovery};
 use crate::docs::library::{Authority, LocalLibraries, LocalModule, Verdict};
 use crate::docs::store::{DocsError, VerifiedSidecar};
 use crate::docs::truncate_chars;
@@ -10,12 +10,10 @@ use hirsel_cli_output::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_LIMIT: usize = 10;
 const MAX_LIMIT: usize = 100;
-const LOCAL_HEADER: &str = "LOCAL (core / std / locked):";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -424,16 +422,9 @@ fn local_hits<'a>(query: &Query<'_>, modules: &'a [LocalModule<'a>]) -> Vec<Loca
     let filters = (scope, pure, kind, allow);
     rank_local(query.text, symbols, query.limit, filters, modules)
         .into_iter()
-        .map(|(index, symbol, verdict, kinds)| {
+        .map(|(index, symbol, verdict, kinds, top_exports)| {
             let module = &modules[index];
             if !symbols {
-                let top_exports = module
-                    .symbols
-                    .iter()
-                    .filter_map(|record| record.signature.as_deref())
-                    .take(3)
-                    .map(compact_signature)
-                    .collect();
                 return LocalHit::Package(PackageHit {
                     origin: module.origin(),
                     package: module.identity,
@@ -542,134 +533,104 @@ fn followup(result: &ResultCard<'_>) -> Vec<NextAction> {
     next
 }
 
+#[derive(Serialize)]
+enum Row<'a> {
+    Local(
+        &'a str,
+        &'a str,
+        bool,
+        u8,
+        &'a [String],
+        &'a str,
+        usize,
+        &'a [String],
+        &'a str,
+        &'a str,
+    ),
+    LocalSymbol(&'a str, u8, &'a [String], &'a str, &'a str),
+    Package(
+        &'a str,
+        &'a str,
+        bool,
+        u8,
+        &'a [String],
+        &'a str,
+        u64,
+        &'a [String],
+        &'a str,
+    ),
+    Symbol(&'a str, u8, &'a [String], &'a str, &'a str),
+    Code(&'a str, &'a str, u64, u64, Option<&'a str>),
+}
+
 fn format_search(result: &ResultCard<'_>, origin: &RegistryOrigin) -> String {
-    let mut out = format!("{LOCAL_HEADER}\n");
-    if result.local.is_empty() {
-        out.push_str("  (none)\n");
-    }
-    for hit in &result.local {
-        match hit {
-            LocalHit::Package(hit) => {
-                let provenance = if hit.origin == "locked" {
-                    "locked"
-                } else {
-                    "built-in"
-                };
-                writeln!(
-                    out,
-                    "  {}/{}  [{provenance}, {}]  {}",
-                    hit.package,
-                    hit.module,
-                    hit.authority.label(),
-                    line(hit.summary)
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "    exports ({}): {}",
-                    hit.exports_count,
-                    hit.top_exports.join(", ")
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "    use: import/call {}.*  (hirsel docs show {})",
-                    hit.use_hint, hit.doc_id
-                )
-                .unwrap();
-            }
-            LocalHit::Symbol(hit) => {
-                writeln!(
-                    out,
-                    "  {}  [{}]  {}",
-                    line(&hit.definition),
-                    hit.authority.label(),
-                    compact_signature(hit.signature)
-                )
-                .unwrap();
-                writeln!(out, "    docs: hirsel docs show {}", hit.doc_id).unwrap();
-            }
-        }
-    }
-    out.push_str("\nREGISTRY (");
-    out.push_str(origin.authority());
-    if let Some(head) = &result.sources.registry.release_head {
-        write!(
-            out,
-            " @ head {}",
-            line(head.split_whitespace().next().unwrap_or(head))
-        )
-        .unwrap();
-    } else if result.sources.registry.status != "ok" {
-        write!(out, " {})", result.sources.registry.status).unwrap();
-        out.push_str(":\n  (none)\n");
-        return out;
-    }
-    out.push_str("):\n");
-    if result.registry.is_empty() {
-        out.push_str("  (none)\n");
-    }
-    for hit in &result.registry {
-        match hit {
-            RegistryHit::Package(hit) => {
-                let provenance = if hit.official {
-                    "official"
-                } else {
-                    "community"
-                };
-                writeln!(
-                    out,
-                    "  {}  {}  [{provenance}, {}]  {}",
-                    line(&hit.identity),
-                    line(&hit.version),
-                    line(&hit.authority.summary.label()),
-                    line(&hit.description)
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "    exports ({}): {}",
-                    hit.exports_count,
-                    hit.top_exports
-                        .iter()
-                        .take(3)
-                        .map(|s| compact_signature(s))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-                .unwrap();
-                writeln!(out, "    install: {}", line(&hit.install)).unwrap();
-            }
-            RegistryHit::Symbol(hit) => {
-                writeln!(
-                    out,
-                    "  {}  [{}]  {}",
-                    line(&hit.definition),
-                    line(&hit.authority.summary.label()),
-                    compact_signature(&hit.signature)
-                )
-                .unwrap();
-                writeln!(out, "    API: {}", line(&hit.api_url)).unwrap();
-            }
-            RegistryHit::Code(hit) => {
-                writeln!(
-                    out,
-                    "  {}  {}:{}:{}",
-                    line(&hit.identity),
-                    line(&hit.path),
-                    hit.line,
-                    hit.column
-                )
-                .unwrap();
-                if let Some(context) = hit.context.iter().find(|row| row["line"] == hit.line)
-                    && let Some(text) = context["text"].as_str()
-                {
-                    writeln!(out, "    {}", line(text)).unwrap();
-                }
-            }
-        }
-    }
-    out
+    let local: Vec<_> = result
+        .local
+        .iter()
+        .map(|hit| match hit {
+            LocalHit::Package(hit) => Row::Local(
+                hit.package,
+                hit.module,
+                hit.origin == "locked",
+                hit.authority.verdict as u8,
+                &hit.authority.kinds,
+                hit.summary,
+                hit.exports_count,
+                &hit.top_exports,
+                &hit.use_hint,
+                hit.doc_id,
+            ),
+            LocalHit::Symbol(hit) => Row::LocalSymbol(
+                &hit.definition,
+                hit.authority.verdict as u8,
+                &hit.authority.kinds,
+                hit.signature,
+                hit.doc_id,
+            ),
+        })
+        .collect();
+    let registry: Vec<_> = result
+        .registry
+        .iter()
+        .map(|hit| match hit {
+            RegistryHit::Package(hit) => Row::Package(
+                &hit.identity,
+                &hit.version,
+                hit.official,
+                hit.authority.summary.verdict as u8,
+                &hit.authority.summary.kinds,
+                &hit.description,
+                hit.exports_count,
+                &hit.top_exports,
+                &hit.install,
+            ),
+            RegistryHit::Symbol(hit) => Row::Symbol(
+                &hit.definition,
+                hit.authority.summary.verdict as u8,
+                &hit.authority.summary.kinds,
+                &hit.signature,
+                &hit.api_url,
+            ),
+            RegistryHit::Code(hit) => Row::Code(
+                &hit.identity,
+                &hit.path,
+                hit.line,
+                hit.column,
+                hit.context
+                    .iter()
+                    .find(|row| row["line"] == hit.line)
+                    .and_then(|row| row["text"].as_str()),
+            ),
+        })
+        .collect();
+    let sources = &result.sources.registry;
+    render_discovery((
+        local,
+        origin.authority(),
+        sources.release_head.as_deref(),
+        sources.status,
+        registry,
+    ))
 }
 
 pub(crate) fn compact_signature(signature: &str) -> String {

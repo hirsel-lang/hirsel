@@ -15,6 +15,7 @@ import zlib
 
 sys.path.insert(0, str(Path(__file__).absolute().parent))
 import bootstrap
+from discovery_frames import exercise_discovery
 from registered_shell import (
     check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
     check_source_reader, check_uncaught, expect, paired_program, publish_workers, registered_shell, standalone, std_sources,
@@ -213,35 +214,6 @@ def worker_reference(driver, work):
 # request/internal_route.rs encodes these six names before argc and argv[..min(argc, 6)].
 ROUTE_NAMES = (b"__build-module", b"--dev-build-worker", b"__compile-source-module",
                b"__restore-publication-module", b"--hirsel-check-app", b"--hirsel-plan-dependencies")
-
-
-def exercise_discovery(observe):
-    # docs/commands.rs rank_local sends every module and its symbols in one op 11.
-    grants = _str_list(*b"Dir Net Clock Random Stdout Stderr Stdin Env Process Tasks Args Secret Foreign "
-                       b"Exec Cred Compiler Loader Places Seed Telemetry TelemetrySource Hub ChildCall Cores Handover".split())
-
-    def record(identity, title, signature=None):
-        return (_fields(identity, b"library", title, b"") + _opt_field(signature)
-                + _words(0, 0))  # keywords, headings
-
-    pure = b"\0" + _words(0)
-    net = b"\1" + _str_list(b"Net")
-    one = (record(b"std/first", b"first") + _fields(b"std@1", b"first") + b"\1" + _words(2)
-           + record(b"std/first/open", b"open", b"fn open()") + b"\1" + net
-           + record(b"std/first/close", b"close", b"fn close()") + b"\1" + pure)
-    two = (record(b"std/open", b"open") + _fields(b"std@1", b"open") + b"\1" + _words(1)
-           + record(b"std/open/read", b"read", b"fn read()") + b"\1" + pure)
-    modules = _words(3) + one + two + one
-
-    def rank(query, symbols, limit, filters, expected):
-        frame = b"\x0b" + _fields(query) + bytes([symbols]) + _words(limit) + grants + filters + modules
-        observe(frame, expected, "docs_library")
-
-    # Exact module before discounted symbol, duplicate suppressed, authority combined.
-    rank(b"open", False, 3, bytes(4), _words(2, 1, 0) + pure + _words(0, 0) + net)
-    rank(b"open", False, 1, bytes(4), _words(1, 1, 0) + pure)
-    rank(b"close", True, 3, b"\1" + _fields(b"std") + b"\1\0\0", _words(1, 0, 1) + pure)
-    rank(b"open", True, 3, b"\0\0\1" + _fields(b"Net") + b"\1" + _str_list(b"Dir"), _words(0))
 
 
 def exercise_workers(observe, compare):

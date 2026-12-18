@@ -99,6 +99,10 @@ fn library_discovery_signed_local_locked_and_offline() {
         registry_card("hirsel.ai/postgres@1", "1.0.1"),
     ];
     fake_cards[1].as_object_mut().unwrap().remove("topics");
+    let hostile = "PostgreSQL\u{1b}[2J wire\u{2003}\u{2003}client";
+    let long_export = format!("pub fn {}", "é".repeat(170));
+    fake_cards[1]["description"] = json!(hostile);
+    fake_cards[1]["top_exports"][2] = json!(long_export);
     let (origin, server) = serve(move |route, arguments| {
         assert_eq!(route, "/v1/discovery/search");
         assert_eq!(arguments, json!({"query": "postgres", "limit": 10}));
@@ -116,10 +120,13 @@ fn library_discovery_signed_local_locked_and_offline() {
     assert_eq!(output["result"]["local"][0]["use_hint"], "pg.postgres");
     let mut expected = registry_card("hirsel.ai/postgres@1", "1.0.2");
     expected["topics"] = json!([]);
+    expected["description"] = json!(hostile);
+    expected["top_exports"][2] = json!(long_export);
     assert_eq!(output["result"]["registry"], json!([expected]));
     let expected_registry = format!(
-        "REGISTRY ({} @ head 184):\n  hirsel.ai/postgres@1  1.0.2  [official, Net+Clock]  PostgreSQL wire client and pooled queries\n    exports (34): type Client, fn connect(net: Net, cfg: Config) -> Result[Client, Error] waits, fn query(...)\n    install: hirsel add hirsel.ai/postgres@1 --allow Net,Clock\n",
+        "REGISTRY ({} @ head 184):\n  hirsel.ai/postgres@1  1.0.2  [official, Net+Clock]  PostgreSQL\\u{{1b}}[2J wire client\n    exports (34): type Client, fn connect(net: Net, cfg: Config) -> Result[Client, Error] waits, fn {}...\n    install: hirsel add hirsel.ai/postgres@1 --allow Net,Clock\n",
         origin.strip_prefix("http://").unwrap(),
+        "é".repeat(157),
     );
     assert!(text.ends_with(&expected_registry), "{text}");
     assert_eq!(

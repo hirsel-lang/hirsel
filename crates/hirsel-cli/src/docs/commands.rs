@@ -279,7 +279,7 @@ pub(crate) fn rank_local(
     limit: usize,
     filters: impl Serialize,
     modules: &[LocalModule<'_>],
-) -> Vec<(usize, usize, u8, Vec<String>)> {
+) -> Vec<(usize, usize, u8, Vec<String>, Vec<String>)> {
     let modules: Vec<_> = modules
         .iter()
         .map(|module| {
@@ -584,6 +584,10 @@ fn human_search(output: &SearchOutput) -> String {
         })
         .collect();
     project((15u8, 0u8, output.query.as_str(), rows))
+}
+
+pub(crate) fn render_discovery(input: impl Serialize) -> String {
+    project((15u8, 3u8, input))
 }
 
 fn human_show(output: &ShowOutput) -> String {
