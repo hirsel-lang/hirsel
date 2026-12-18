@@ -21,12 +21,13 @@ import urllib.request
 TOOLS = Path(os.environ.get("FORMAL_TOOLS", Path.home() / ".local" / "opt" / "fleet-formal"))
 VEIL_DIR = Path(os.environ.get("VEIL_DIR", "/tmp/ref-veil"))
 
-# tlaplus/tlaplus release v1.8.0 (5073dc59fc5b1e90558b178f034f910a0d1aab2d), its tla2tools.jar asset.
+# tla2tools.jar built from tlaplus/tlaplus 5073dc59fc5b1e90558b178f034f910a0d1aab2d. Upstream re-publishes
+# its v1.8.0 asset in place, so the jar comes from a hirsel-lang/hirsel release that holds these bytes.
 TLC = ("tla2tools-1.8.0.jar", "05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e")
 # tlaplus/CommunityModules release 202611191749, its CommunityModules-deps.jar asset.
 COMMUNITY = ("CommunityModules-deps.jar", "5ca48222f7d137accbbae1e632ccfee14d786a2ad16ee31fe27fc540ee2dd8ba")
 SOURCES = {
-    TLC: "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar",
+    TLC: "https://github.com/hirsel-lang/hirsel/releases/download/tla2tools-5073dc5/tla2tools.jar",
     COMMUNITY: "https://github.com/tlaplus/CommunityModules/releases/download/202611191749/CommunityModules-deps.jar",
 }
 VEIL = "b1128cc5e0df337443b268e3c78dd2aaabf2706e"

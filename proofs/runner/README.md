@@ -8,7 +8,7 @@ call-credit controller (§3.1 "Call credit"). They are opt-in, not part of pre-p
 python3 proofs/runner/check_proofs.py   # about 8 minutes on 8 workers
 ```
 
-TLC is the TLA+ v1.8.0 `tla2tools.jar` plus `CommunityModules-deps.jar` under `~/.local/opt/fleet-formal`
+TLC is the TLA+ `tla2tools.jar` built from tlaplus 5073dc59 plus `CommunityModules-deps.jar` under `~/.local/opt/fleet-formal`
 (or `$FORMAL_TOOLS`), as for `proofs/store`; nothing is vendored here. `proofs/formal_tools.py` pins
 both by sha256 (`--fetch` downloads them). `--module RunnerGate` or `--module RunnerCredit` runs one
 module's checks. Set `HIRSEL_VERDICT_CLI` to reuse trusted verdicts for identical TLC

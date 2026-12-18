@@ -11,7 +11,7 @@ python3 proofs/store/check_proofs.py --skip-python  # TLC only
 python3 proofs/store/check_proofs.py --trace-only   # retention traces alone
 ```
 
-TLC is the TLA+ v1.8.0 `tla2tools.jar` plus `CommunityModules-deps.jar` under `~/.local/opt/fleet-formal`
+TLC is the TLA+ `tla2tools.jar` built from tlaplus 5073dc59 plus `CommunityModules-deps.jar` under `~/.local/opt/fleet-formal`
 (or `$FORMAL_TOOLS`), as for `proofs/fleet`; nothing is vendored here. `proofs/formal_tools.py` pins
 both by sha256 and the runner refuses any other jar; `python3 proofs/formal_tools.py --fetch`
 downloads them from their releases. `--module M` runs one module's checks and `--list` names them
