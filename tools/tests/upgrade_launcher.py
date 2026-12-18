@@ -795,11 +795,8 @@ def generation_law(driver):
             sources.append(f'("{path.name}", "{module}")')
 
         unit(repo / "tools/self-hosting/cli_generation.hirsel", "generation")
-        unit(repo / "tools/self-hosting/cli_generation_laws.hirsel", "main")
-        unit(repo / "tools/self-hosting/cli_startup.hirsel", "main")
-        unit(repo / "tools/self-hosting/cli_registration.hirsel", "main")
-        unit(repo / "tools/self-hosting/cli_version.hirsel", "main")
-        unit(repo / "tools/self-hosting/cli_version_request.hirsel", "main")
+        for stem in ("generation_laws", "startup", "version_dispatch", "registration", "version", "version_request"):
+            unit(repo / f"tools/self-hosting/cli_{stem}.hirsel", "main")
         for stem in ("types", "commands", "flags", "tool_flags", "operate_commands", "profile_commands"):
             unit(cli / f"{stem}.hirsel", "table")
         for stem in ("parse", "render"):
@@ -852,14 +849,14 @@ def generation_law(driver):
             stat = path.lstat()
             return [int(stat.st_uid == os.geteuid()), stat.st_mode, stat.st_nlink]
 
-        def launch(path, foreign=None, inherit=True, stamp=tag[1:], named=True):
+        def launch(path, foreign=None, inherit=True, stamp=tag[1:], named=True, words=("--version",)):
             args = [path, target, home, lease.stat().st_ino if inherit and lease.exists() else 0,
                     *facts(home), *(facts(state) if state.exists() else [0, 0, 0])]
             for entry in files:
                 if entry.exists():
                     match, mode, links = facts(entry)
                     args.extend([entry.lstat().st_ino, 0 if entry == foreign else match, mode, links])
-            args.extend([stamp, int(named)])
+            args.extend([*words, len(words), stamp, int(named)])
             return subprocess.Popen([program, *map(str, args)], cwd=root, env=environment,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
@@ -874,8 +871,8 @@ def generation_law(driver):
                 else:
                     assert not held
 
-        def admitted(path, managed):
-            with launch(path) as child:
+        def admitted(path, managed, words=("--version",), bad_stamp=False):
+            with launch(path, words=words, stamp="bad" if bad_stamp else tag[1:]) as child:
                 def step(expected, held):
                     line = child.stdout.readline()
                     assert line == expected + "\n", (line, expected)
@@ -886,10 +883,12 @@ def generation_law(driver):
 
                 if managed:
                     step("leased", True)
-                step("ShowVersion", managed)
-                assert [child.stdout.readline() for _ in range(4)] == [
-                    f"hirsel {tag[1:]}\n", "compiler " + "ab" * 32 + "\n", "docs https://hirsel.ai\n",
-                    f"runtime {target} {bytes(range(32)).hex()}\n"]
+                if words == ("--version",):
+                    step("ShowVersion", managed)
+                    expected = ["hirsel: invalid embedded Hirsel release version\n"] if bad_stamp else [
+                        f"hirsel {tag[1:]}\n", "compiler " + "ab" * 32 + "\n", "docs https://hirsel.ai\n",
+                        f"runtime {target} {bytes(range(32)).hex()}\n"]
+                    assert [child.stdout.readline() for _ in expected] == expected
                 step("dispatch", managed)
                 step("finished", False)
                 assert child.communicate() == ("", "") and child.returncode == 0
@@ -916,6 +915,12 @@ def generation_law(driver):
         lease.touch(mode=0o400)
         admitted(root / "dev" / "hirsel", False)
         admitted(executable, True)
+        admitted(executable, True, bad_stamp=True)
+        controls = [("--version", "x"), ("--json", "--version"), ("--version", "--json"),
+                    ("help",), ("version",), ("version", "--json")]
+        for words in controls:
+            admitted(executable, True, words)
+        print(f"leased dispatch passed, bad stamp and {len(controls)} commands without version discovery")
         registration = (folder / "hirsel-core-toolchain.json").rename(root / "held")
         with lease.open("rb") as collector:
             fcntl.flock(collector, fcntl.LOCK_EX)
