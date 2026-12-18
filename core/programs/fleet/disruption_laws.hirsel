@@ -21,6 +21,12 @@ fn observer_peer_since(
     )
 }
 
+fn separate_paths(mut o: disruption.Observer, asks: List[disruption.Probe]) {
+    for p in asks {
+        disruption.observe_transit(mut o, p, Some([AccessPath(p.witness.node)]), Some([]))
+    }
+}
+
 fn timeout_all(asks: List[disruption.Probe]) -> List[disruption.Answer] {
     let mut out: List[disruption.Answer] = list.new()
     for probe in asks {
@@ -36,6 +42,7 @@ fn confirm_silence(
     peers: List[disruption.Peer],
 ) -> disruption.Status {
     let asks = disruption.sample(mut o, now, revision, peers, [], true)
+    separate_paths(mut o, asks)
     let answers = timeout_all(asks)
     let _ = disruption.sample(mut o, now, revision, peers, answers, false)
     disruption.status(o)
@@ -56,6 +63,7 @@ fn disruption_witness_identity_and_freshness() -> Result[(), ()] {
     let mut o = disruption.start(9, now, 1, None)
     let asks = disruption.sample(mut o, now, 1, peers, [], true)
     assert(list.len(asks) == 2 && asks[0].witness.node == 3 && asks[1].witness.node == 5)
+    separate_paths(mut o, asks)
     let a = disruption.Answer(probe: asks[0], verdict: TimedOut)
     let b = disruption.Answer(probe: asks[1], verdict: TimedOut)
     let mut stale = b
@@ -358,7 +366,7 @@ fn disruption_lag_freshness_and_window_boundaries() -> Result[(), ()] {
         [],
         true,
     )
-    assert(!disruption.status(ins2).insufficient)
+    assert(disruption.status(ins2).insufficient)
     let mut intr_ok = disruption.start(8, 0, 1, Some(ObserverLag))
     for sec in 1u64 .. 7 {
         let t = sec * disruption.TICK
@@ -499,9 +507,6 @@ fn ref_select_pair(
                 second = Some(p.slot)
                 break
             }
-            if second == None {
-                second = Some(p.slot)
-            }
         } else {
             first = Some(p)
         }
@@ -572,10 +577,12 @@ fn ref_step_sample(
         if let Some(existing) = ref_find_pair(m.pairs, p.target.node) {
             let mut pair = existing
             if pair.target == p.target {
-                if pair.first.witness == p.witness && pair.first.reply == None {
+                if pair.first.witness == p.witness
+                    && (pair.first.reply == None || ans.verdict == Reached) {
                     pair.first.reply = Some(ans.verdict)
                 }
-                if pair.second.witness == p.witness && pair.second.reply == None {
+                if pair.second.witness == p.witness
+                    && (pair.second.reply == None || ans.verdict == Reached) {
                     pair.second.reply = Some(ans.verdict)
                 }
                 ref_put_pair(mut m.pairs, pair)
@@ -611,12 +618,6 @@ fn ref_step_sample(
             }
         }
     }
-    let mut fresh_total = 0u64
-    for p in peers {
-        if ref_fresh(p, now) {
-            fresh_total += 1
-        }
-    }
     let mut seen_domains: List[fleet_kernel.roster.Domain] = list.new()
     for p in peers {
         let mut seen = false
@@ -641,15 +642,17 @@ fn ref_step_sample(
         let mut eligible = 0u64
         let mut suspect = 0u64
         let mut unknown = 0u64
-        let mut fresh_in_dom = 0u64
+        let mut external: List[fleet_kernel.roster.Domain] = list.new()
         let mut interrupted = false
         for p in peers {
             if p.domain != dom {
+                if ref_fresh(p, now) && !list.contains(external, p.domain) {
+                    list.push(mut external, p.domain)
+                }
                 continue
             }
             eligible += 1
             if ref_fresh(p, now) {
-                fresh_in_dom += 1
                 if p.fresh_since > m.last_sample {
                     interrupted = true
                 }
@@ -678,7 +681,7 @@ fn ref_step_sample(
                 }
             }
         }
-        let insufficient = eligible > 1 && fresh_total - fresh_in_dom < 2
+        let insufficient = eligible > 1 && list.len(external) < 2
         let mut priority = 1u64
         if eligible > 1 {
             priority = 2
@@ -883,6 +886,7 @@ fn ref_check_sequence(ops: List[RefOp]) -> Result[(), String] {
             k += 1
         }
         let obs_reqs = disruption.sample(mut o, now, rev, peers, answers, op.tick)
+        separate_paths(mut o, obs_reqs)
         let (exp_reqs, exp_status) = ref_step_sample(mut m, now, rev, peers, answers, op.tick)
         if list.len(obs_reqs) != list.len(exp_reqs) {
             return Error("probe count mismatch at step \(step)")
@@ -918,4 +922,135 @@ fn disruption_observer_matches_reference_model() -> Result[(), ()] {
     cfg.cases = 120
     let gen = std.prop.list_of(ref_op_gen(), 1, 24)
     std.prop.check(cfg, take gen, ref_check_sequence)
+}
+
+@test
+fn disruption_unproved_timeouts() -> Result[(), ()] {
+    let now = disruption.WINDOW
+    let peers: List[
+        disruption.Peer,
+    ] = [
+        observer_peer(1, "west", Some(0)),
+        observer_peer(2, "west", Some(0)),
+        observer_peer(3, "north", Some(now)),
+        observer_peer(4, "east", Some(now)),
+    ]
+    let mut observer = disruption.start(1, now, 1, None)
+    let probes = disruption.sample(mut observer, now, 1, peers, [], true)
+    assert(list.len(probes) == 4)
+    let mut replies: List[disruption.Answer] = list.new()
+    for probe in probes {
+        list.push(mut replies, disruption.Answer(probe, verdict: TimedOut))
+    }
+    let _ = disruption.sample(mut observer, now, 1, peers, replies, false)
+    let s = disruption.status(observer)
+    if s.suspect != 0 || s.unknown != 2 || s.trip != None {
+        fail("unproved transit produced \(s.suspect) suspects and \(s.unknown) unknown")
+    }
+    Ok(())
+}
+
+@test
+fn disruption_shared_domain_cannot_supply_a_pair() -> Result[(), ()] {
+    let now = disruption.WINDOW
+    let mut observer = disruption.start(1, now, 1, None)
+    let st = confirm_silence(
+        mut observer,
+        now,
+        1,
+        [
+            observer_peer(1, "west", Some(0)),
+            observer_peer(2, "west", Some(0)),
+            observer_peer(3, "north", Some(now)),
+            observer_peer(4, "north", Some(now)),
+        ],
+    )
+    if st.trip != None || st.suspect != 0 || st.unknown != 2 || !st.insufficient {
+        fail("one witness domain produced \(st.suspect) suspects")
+    }
+    Ok(())
+}
+
+// A deliberately unsafe counter treats two timeouts as two independent paths.
+fn timeout_suspects(replies: List[disruption.Answer]) -> u64 {
+    let mut counts: Map[disruption.Slot, u64] = map.new()
+    let mut suspects = 0u64
+    for a in replies {
+        if a.verdict == TimedOut {
+            let n = map.get_or(counts, a.probe.target, 0u64) + 1
+            if n == 2 {
+                suspects += 1
+            }
+            map.insert(mut counts, a.probe.target, n)
+        }
+    }
+    suspects
+}
+
+@test
+fn disruption_transit_history(out: Stdout) -> Result[(), ()] waits {
+    let now = disruption.WINDOW
+    let peers: List[
+        disruption.Peer,
+    ] = [
+        observer_peer(1, "west", Some(0)),
+        observer_peer(2, "west", Some(0)),
+        observer_peer(3, "north", Some(now)),
+        observer_peer(4, "east", Some(now)),
+    ]
+    for scenario in ["shared", "reroute", "gap", "independent"] {
+        let mut o = disruption.start(9, now, 1, None)
+        let probes = disruption.sample(mut o, now, 1, peers, [], true)
+        assert(list.len(probes) == 4)
+        for p in probes {
+            let mut first = string.new()
+            let mut second = string.new()
+            if p.witness.node == 3 {
+                disruption.observe_transit(mut o, p, Some([Relay(7)]), Some([]))
+                string.push(mut first, "Relay(7)")
+                if scenario == "reroute" {
+                    disruption.observe_transit(mut o, p, Some([Relay(8)]), Some([]))
+                    string.push(mut first, "+Relay(8)")
+                }
+            } else if scenario == "shared" || scenario == "reroute" {
+                disruption.observe_transit(mut o, p, Some([]), Some([Relay(7)]))
+                string.push(mut second, "Relay(7)")
+            } else {
+                if scenario == "gap" {
+                    disruption.observe_transit(mut o, p, Some([]), None)
+                    string.push(mut second, "unknown+")
+                }
+                disruption.observe_transit(mut o, p, Some([]), Some([Overlay(7)]))
+                string.push(mut second, "Overlay(7)")
+            }
+            result
+                .unwrap(stdout.write(
+                out, "\(scenario) ProbeResult \(p.epoch) \(p.window) \(p.target.node)/\(p.target.incarnation) \(p.witness.node)/\(p.witness.incarnation) TimedOut [\(first)] [\(second)]\n",
+            ))
+        }
+        let replies = timeout_all(probes)
+        let unsafe_count = timeout_suspects(replies)
+        let _ = disruption.sample(mut o, now, 1, peers, replies, false)
+        let s = disruption.status(o)
+        result
+            .unwrap(stdout.write(
+            out, "\(scenario) eligible=\(s.eligible) suspect=\(s.suspect) unknown=\(s.unknown) unsafe=\(unsafe_count)\n",
+        ))
+        assert(s.eligible == 2 && unsafe_count == 2)
+        if scenario != "independent" {
+            assert(s.suspect == 0 && s.unknown == 2 && s.trip == None)
+            continue
+        }
+        assert(s.suspect == 2 && s.unknown == 0 && s.trip == Some(ZoneMajority(peers[0].domain)))
+        let reached = disruption.Answer(probe: probes[0], verdict: Reached)
+        let _ = disruption.sample(mut o, now, 1, peers, [reached], false)
+        let _ = disruption.sample(mut o, now, 1, peers, replies, false)
+        let cleared = disruption.status(o)
+        assert(cleared.suspect == 1 && cleared.unknown == 0 && cleared.trip == s.trip)
+        result
+            .unwrap(stdout.write(
+            out, "fresh-positive suspect=\(cleared.suspect) healthy_windows=\(cleared.healthy_windows) latched=true\n",
+        ))
+    }
+    Ok(())
 }

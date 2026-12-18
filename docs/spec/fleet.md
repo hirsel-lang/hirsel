@@ -596,7 +596,10 @@ can request local founder placement, which also verifies its Catalog attestation
   a gap discovered at admission. Six-second windows begin at controller startup. Each labelled,
   serving or draining node contributes once to its domain. Direct silence after a previous
   authenticated observation requires two independent timeouts from fresh enrolled witnesses
-  outside that domain. Each witness probes the current target incarnation on a pinned link.
+  in distinct domains outside that domain. The controller-to-witness and witness-to-target
+  paths must have known, disjoint failure dependencies across the entire probe, including
+  reroutes and excluding only the target itself. Shared or unknown transit gives unknown
+  evidence. Each witness probes the current target incarnation on a pinned link.
   Replies name both incarnations, the controller epoch and window. A fresh positive observation
   cancels suspicion. A missing reply or a never-heard member counts as unknown.
   A strict majority of suspects in a domain of at least two members freezes new discretionary

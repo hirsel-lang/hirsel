@@ -54,13 +54,18 @@ type Pair {
     second: Vote
 }
 
+type Transit {
+    complete: bool,
+    dependencies: Map[fleet_kernel.survival.Dependency, bool]
+}
+
 type Counts {
     eligible: u64,
     suspect: u64,
     unknown: u64,
     insufficient: bool,
     interrupted: bool,
-    fresh: u64
+    fresh: bool
 }
 
 pub opaque type Observer {
@@ -72,6 +77,7 @@ pub opaque type Observer {
     revision: u64,
     clean: bool,
     pairs: Map[u64, Pair],
+    paths: Map[Probe, Transit],
     status: Status
 }
 
@@ -85,6 +91,7 @@ pub fn start(epoch: u64, now: u64, revision: u64, latch: Option[Cause]) -> Obser
         revision,
         clean: true,
         pairs: map.new(),
+        paths: map.new(),
         status: Status(
             trip: latch,
             domain: None,
@@ -118,16 +125,13 @@ fn select_pair(target: Peer, peers: List[Peer], now: u64) -> Option[Pair] {
     let mut first: Option[Peer] = None
     let mut second: Option[Slot] = None
     for p in peers {
-        if p.domain == target.domain || !fresh(p, now) {
+        if p.slot.node == target.slot.node || p.domain == target.domain || !fresh(p, now) {
             continue
         }
         if let Some(a) = first {
-            if a.domain != p.domain {
+            if a.domain != p.domain && a.slot.node != p.slot.node {
                 second = Some(p.slot)
                 break
-            }
-            if second == None {
-                second = Some(p.slot)
             }
         } else {
             first = Some(p)
@@ -142,6 +146,74 @@ fn select_pair(target: Peer, peers: List[Peer], now: u64) -> Option[Pair] {
     ))
 }
 
+// The path owner reports both legs for each interval of an outstanding
+// probe, excluding only the tested target. A known direct leg can be empty.
+// Missing coverage, even for one interval, cannot be repaired by a reroute.
+pub fn observe_transit(
+    mut o: Observer,
+    p: Probe,
+    controller_to_witness: Option[List[fleet_kernel.survival.Dependency]],
+    witness_to_target: Option[List[fleet_kernel.survival.Dependency]],
+) {
+    if p.epoch != o.status.controller_incarnation || p.window != o.window {
+        return
+    }
+    let Some(pair) = map.get(o.pairs, p.target.node) else {
+        return
+    }
+    if pair.target != p.target
+        || !(
+            (pair.first.witness == p.witness && pair.first.reply == None)
+                || (pair.second.witness == p.witness && pair.second.reply == None)
+        ) {
+        return
+    }
+    let mut path = match map.remove(mut o.paths, p) {
+        Some(take old) => take old,
+        None => Transit(complete: true, dependencies: map.new()),
+    }
+    if let Some(leg) = view controller_to_witness {
+        for d in leg {
+            map.insert(mut path.dependencies, d, true)
+        }
+    } else {
+        path.complete = false
+    }
+    if let Some(leg) = view witness_to_target {
+        for d in leg {
+            map.insert(mut path.dependencies, d, true)
+        }
+    } else {
+        path.complete = false
+    }
+    map.insert(mut o.paths, p, take path)
+}
+
+fn independent(o: Observer, pair: Pair) -> bool {
+    let a = Probe(
+        epoch: o.status.controller_incarnation,
+        window: o.window,
+        target: pair.target,
+        witness: pair.first.witness,
+    )
+    let b = Probe(epoch: a.epoch, window: a.window, target: a.target, witness: pair.second.witness)
+    let Some(first) = map.get(o.paths, a) else {
+        return false
+    }
+    let Some(second) = map.get(o.paths, b) else {
+        return false
+    }
+    if !first.complete || !second.complete {
+        return false
+    }
+    for (d, _) in first.dependencies {
+        if map.contains(second.dependencies, d) {
+            return false
+        }
+    }
+    true
+}
+
 fn accept(mut o: Observer, answer: Answer) {
     let p = answer.probe
     if p.epoch != o.status.controller_incarnation || p.window != o.window {
@@ -154,10 +226,11 @@ fn accept(mut o: Observer, answer: Answer) {
     if pair.target != p.target || p.target.node == p.witness.node {
         return
     }
-    if pair.first.witness == p.witness && pair.first.reply == None {
+    if pair.first.witness == p.witness && (pair.first.reply == None || answer.verdict == Reached) {
         pair.first.reply = Some(answer.verdict)
     }
-    if pair.second.witness == p.witness && pair.second.reply == None {
+    if pair.second.witness == p.witness
+        && (pair.second.reply == None || answer.verdict == Reached) {
         pair.second.reply = Some(answer.verdict)
     }
     map.insert(mut o.pairs, p.target.node, pair)
@@ -197,6 +270,7 @@ pub fn sample(
     }
     if crossed || lag {
         o.pairs = map.new()
+        o.paths = map.new()
         o.window = window
     }
     o.revision = revision
@@ -207,13 +281,14 @@ pub fn sample(
         accept(mut o, a)
     }
     let mut domains: Map[fleet_kernel.roster.Domain, Counts] = map.new()
+    let mut fresh_domains: Map[fleet_kernel.roster.Domain, bool] = map.new()
     let mut positive: Map[Slot, bool] = map.new()
     for p in peers {
         if fresh(p, now) {
             map.insert(mut positive, p.slot, true)
+            map.insert(mut fresh_domains, p.domain, true)
         }
     }
-    let fresh_total = map.len(positive)
     for p in peers {
         let mut count = map.get_or(
             domains,
@@ -224,12 +299,12 @@ pub fn sample(
                 unknown: 0,
                 insufficient: false,
                 interrupted: false,
-                fresh: 0,
+                fresh: false,
             ),
         )
         count.eligible += 1
         if fresh(p, now) {
-            count.fresh += 1
+            count.fresh = true
             if p.fresh_since > o.last_sample {
                 count.interrupted = true
             }
@@ -263,7 +338,8 @@ pub fn sample(
                         if first
                             && second
                             && pair.first.reply == Some(TimedOut)
-                            && pair.second.reply == Some(TimedOut) {
+                            && pair.second.reply == Some(TimedOut)
+                            && independent(o, pair) {
                             count.suspect += 1
                             map.insert(mut domains, p.domain, count)
                             continue
@@ -287,7 +363,15 @@ pub fn sample(
             continue
         }
         let mut count = value
-        count.insufficient = count.eligible > 1 && fresh_total - count.fresh < 2
+        count.insufficient = count.eligible > 1
+            && map.len(fresh_domains)
+                < (
+                    if count.fresh {
+                        3u64
+                    } else {
+                        2u64
+                    }
+                )
         let mut priority = 1u64
         if count.eligible > 1 {
             priority = 2
