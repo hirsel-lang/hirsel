@@ -29,7 +29,7 @@ def python(script, *options):
     return [sys.executable, ROOT / "bench" / script, *options]
 
 
-def commands(out, peers, go, scratch):
+def commands(out, peers, go, scratch, *, rust_control):
     tools = out / "toolchain.json"
     objstore = out / "objstore"
     aa_options = ("--pairs", "7", "--rows", ",".join(AA_ROWS), "--artifacts", tools,
@@ -52,7 +52,7 @@ def commands(out, peers, go, scratch):
                        "--bins", out / "game-bins", "--out", out / "game"),
         "fair": ["taskset", "-c", "26-27", *python("units/fair.py", "--weekly", "--cells",
                  "a1,regimes", "--regimes", ",".join(WEEKLY_REGIMES), "--repeats", "3", "--out", out / "fair",
-                 "--cargo-scratch", scratch / "fair")],
+                 "--rust-control", rust_control, "--cargo-scratch", scratch / "fair")],
         "game-build": python("multicore/build.py", "--out", out / "game-bins",
                              "--cargo-target", scratch / "game",
                              "--game", peers / "benchmarks-game", "--go", go,
@@ -145,7 +145,7 @@ class WeeklyRun:
         self.out.mkdir()
         self.peers = peers
         self.rust_control = rust_control.resolve()
-        self.scripts = commands(out, peers, go, scratch)
+        self.scripts = commands(out, peers, go, scratch, rust_control=self.rust_control)
         self.env = env | {"PATH": f"{go.parent}:{env['PATH']}", "GOTOOLCHAIN": "local"}
         self.build_env = self.env | {"HIRSEL_MEMORY_LIMIT": "8G", "HIRSEL_JOBS": "4"}
 

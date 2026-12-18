@@ -1,11 +1,20 @@
 # Fair Hirsel and Tokio benchmark
 
-Run from a clean checkout on the benchmark host.
+Run from a clean checkout on the benchmark host. Supply an offline clone of
+`https://github.com/hirsel-lang/hirsel.git` in `$upstream`. For A1 the runner
+checks every input below before building or accepting a cached executable.
+It stages the original crate with the local load generator and tool server.
+The cache and fair report record the source revision and hashes.
 
 ```sh
-taskset -c 26-27 bench/units/fair.py --cells a1,regimes --quick --out "$results/quick-1"
-taskset -c 26-27 bench/units/fair.py --cells a1,regimes --quick --out "$results/quick-2" --reverse
-taskset -c 26-27 bench/units/fair.py --cells a1,regimes --full --out "$results/full"
+set -e
+control=$(mktemp -d)
+rev=1163d25ed7fd1151459fc48aa21dac0392a6eb7f
+git -C "$upstream" archive "$rev" bench/units/rust/Cargo.toml bench/units/rust/Cargo.lock \
+  bench/units/rust/rust-toolchain.toml bench/units/rust/src/lib.rs bench/units/rust/src/bin/twin.rs | tar -x -C "$control"
+taskset -c 26-27 bench/units/fair.py --rust-control "$control" --cells a1,regimes --quick --out "$results/quick-1"
+taskset -c 26-27 bench/units/fair.py --rust-control "$control" --cells a1,regimes --quick --out "$results/quick-2" --reverse
+taskset -c 26-27 bench/units/fair.py --rust-control "$control" --cells a1,regimes --full --out "$results/full"
 ```
 
 The runner builds the current commit with Buck2 and the capped benchmark
@@ -97,3 +106,13 @@ The [floor cell](floor/README.md) compares one dedicated Cores Unit with
 single-threaded epoll and io_uring references on a synthetic 64-byte TCP stream.
 It has its own pinned Poisson generator, load calibration and separate clock
 diagnostics. Its latency percentiles describe this stream only.
+
+## Frozen A1 inputs
+
+| Source | Git blob | SHA-256 |
+| --- | --- | --- |
+| `bench/units/rust/src/bin/twin.rs` | `122df63da219a5a8421abe13fe675c4ab97c8a27` | `c39f9913bd7d89a04bde2d73f25320349e49cf892df55d765f0fcb0113ddef35` |
+| `bench/units/rust/src/lib.rs` | `f130291aea4d2600ad9f82723906b2ac2144e0db` | `8632eebc72a7dffdb5354a3836f4c6fb8c5d7364c471054b8531b4f1ef5acfa3` |
+| `bench/units/rust/Cargo.toml` | `aaeb0a7ee1e2b3d5731ec532cc98dbc017b5c981` | `faf31e580c879f6c5491e033d59c54951d1938038d78950b080a597eed000d8b` |
+| `bench/units/rust/Cargo.lock` | `75604cca7859c3cc5d99d9ca73910afe7e957d17` | `1c9e003b82fdb03a7748fda4130408910b032971f613f431496b7daedd5259ee` |
+| `bench/units/rust/rust-toolchain.toml` | `2b03d5c1b935128c84b541afbc62df45e52ffc2e` | `da74f15d4ea22066934e0bfe22c80c56f370325f9cbec579de66f080046cca1c` |

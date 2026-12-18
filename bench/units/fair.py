@@ -134,7 +134,17 @@ def verify_sha(cache):
             raise ValueError(f"{name} has the wrong SHA-256 backend")
 
 
-def prepare(cache, commit, suites, cases, cargo_scratch=None):
+def checked_peers(suites, cases, control):
+    peers = {}
+    if "a1" in suites:
+        from bench.units.rust import control as a1
+        a1.verified(control)
+        peers["a1"] = {"revision": a1.REVISION, "sha256": a1.PINS}
+    return peers
+
+
+def prepare(cache, commit, suites, cases, cargo_scratch=None, *, control=None):
+    peers = checked_peers(suites, cases, control)
     path = cache / "binaries.json"
     manifest = read(path) if path.is_file() else {"commit": commit, "binary_sha256": {}}
     if manifest["commit"] != commit:
@@ -154,6 +164,8 @@ def prepare(cache, commit, suites, cases, cargo_scratch=None):
 
     for family, names in need.items():
         if available(names):
+            if family in peers and manifest.get("rust_controls", {}).get(family) != peers[family]:
+                raise ValueError(f"{family} cached control identity mismatch")
             if hashes(cache, names) != {name: recorded[name] for name in names}:
                 raise ValueError(f"{family} cached binaries have changed")
             continue
@@ -161,7 +173,7 @@ def prepare(cache, commit, suites, cases, cargo_scratch=None):
         compiler, runtime = (Path(artifacts[key]) for key in ("compiler", "runtime"))
         if family == "a1":
             for stage in ("hardware", "software", "hirsel"):
-                build_command([ROOT / "bench/units/build_scale.sh", cache / "a1",
+                build_command([ROOT / "bench/units/build_scale.sh", "--rust-control", control, cache / "a1",
                                compiler, runtime, "lang", stage], local=True,
                               env={"UNITS_CARGO_TARGET": str((cargo_scratch or cache.parent) / "cargo-a1")})
         else:
@@ -180,6 +192,8 @@ def prepare(cache, commit, suites, cases, cargo_scratch=None):
                                "out, cc, rt = map(Path, sys.argv[1:4]); "
                                f"scratch = Path(sys.argv[4]) if sys.argv[4] else None; {entry}",
                                bins, compiler, runtime, str(cargo_scratch) if cargo_scratch else ""], local=True)
+        if family in peers:
+            manifest.setdefault("rust_controls", {})[family] = peers[family]
         recorded.update(hashes(cache, names))
         write(path, manifest)
     if "a1" in need:
@@ -555,6 +569,7 @@ def main():
     parser.add_argument("--regimes", help="comma-separated workloads from the multicore suite")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--cache", type=Path)
+    parser.add_argument("--rust-control", type=lambda path: Path(path).resolve(), help="offline peer root")
     parser.add_argument("--cargo-scratch", type=lambda path: Path(path).resolve())
     for role, default in CPU_DEFAULTS.items():
         parser.add_argument(f"--{role}-cpus", type=cpu_list, default=default,
@@ -585,6 +600,10 @@ def main():
             offer = f", {WEEKLY_A1_OFFER} turns/s" if args.weekly and goal == "A1" else ""
             print(f"{goal} {label} ({count} repeat{'s' if count != 1 else ''}{offer})")
         return 0
+    try:
+        peers = checked_peers(suites, cases, args.rust_control)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     cpu_sets = {role: getattr(args, f"{role}_cpus") for role in CPU_DEFAULTS}
     if not valid_topology(cpu_sets):
         parser.error("use CPUs 0-3, 16-19 or 24-27, with eight server CPUs and disjoint server and load roles")
@@ -608,7 +627,9 @@ def main():
         signal.signal(signal.SIGTERM, scale.stop_at_deadline)
     try:
         with measurement_slot(cache / "run.lock"):
-            report.data["binary_sha256"] = prepare(cache, commit, suites, cases, args.cargo_scratch)
+            report.data["rust_controls"] = peers
+            report.data["binary_sha256"] = prepare(cache, commit, suites, cases, args.cargo_scratch,
+                                                   control=args.rust_control)
             report.data["toolchain"] = read(cache / "toolchain.json")
             report.save()
             signal.signal(signal.SIGALRM, scale.stop_at_deadline)

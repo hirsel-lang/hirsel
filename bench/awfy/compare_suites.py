@@ -463,7 +463,8 @@ def collect_units(evidence, out, args):
         require_comparison_window()
         destination = out / "units"
         command = ["taskset", "-c", "26-27", sys.executable, producer, "--full", "--cells", "a1,regimes",
-                   "--out", destination, "--deadline-seconds", str(args.units_deadline_seconds)]
+                   "--rust-control", args.rust_control, "--out", destination,
+                   "--deadline-seconds", str(args.units_deadline_seconds)]
         with (out / "units.log").open("wb") as log:
             result = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
         evidence["units"] = {
@@ -611,6 +612,7 @@ def main():
     for name, pin in PINS.items():
         parser.add_argument(f"--{name}", type=lambda path: Path(path).resolve(), help=f"clean checkout at {pin}")
     parser.add_argument("--family", dest="comparison_family", action="append", choices=comparison.FAMILIES)
+    parser.add_argument("--rust-control", type=lambda path: Path(path).resolve(), help="offline peer source root")
     parser.add_argument("--units-receipt", type=lambda path: Path(path).resolve())
     parser.add_argument("--weekly-units", action="store_true")
     parser.add_argument("--units-deadline-seconds", type=int)
@@ -626,6 +628,8 @@ def main():
         parser.error("select each family once")
     if (args.units_receipt or args.units_deadline_seconds is not None) and "units" not in families:
         parser.error("units options require the units family")
+    if "units" in families and not args.units_receipt and not args.rust_control:
+        parser.error("--rust-control is required to run units")
     if args.weekly_units and (not args.units_receipt or families != ["units"]):
         parser.error("--weekly-units requires --family units and --units-receipt")
     if args.units_deadline_seconds is not None and args.units_deadline_seconds < 1:
