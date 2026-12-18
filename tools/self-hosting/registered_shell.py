@@ -279,7 +279,7 @@ pub fn main(d: Dir) -> Result[(), Exit] waits {
 
 
 def check_entry_targets(driver, compiler, x86, arm, work, arm_runner):
-    from entry_laws import check_direct_entries
+    from entry_laws import check_cleanup, check_direct_entries
 
     def paired(name, source, authority, grants, cases, wrapper=b""):
         reference = task_program(driver, work, name, source + wrapper, authority,
@@ -302,7 +302,7 @@ pub fn run() -> Result[(), Exit] {
     if main() == 0 { Ok(()) } else { Error(Exit(status: 1)) }
 }
 """)
-    paired("empty_lists", Path(__file__).with_name("empty_lists.hirsel").read_bytes(), "", [], [([], b"", 0, b"", b"")])
+    check_cleanup(paired)
     paired("entry_site", b"""fn quotient(x: i64) -> i64 { 42 / x }
 pub fn main() -> Result[(), Exit] {
     let _ = quotient(0)

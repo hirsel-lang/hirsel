@@ -89,3 +89,60 @@ fn main() -> i64 {
     refused = subprocess.run([compiler, "standalone", "--shell", str(len(shell)), "--descriptor", pin,
                               "--grant", "Clock", f"main:{len(source)}"], input=shell + source, capture_output=True)
     expect(refused, 70, b"", b"unsupported AArch64 entry capability\n")
+
+
+def check_cleanup(paired):
+    paired("empty_lists", Path(__file__).with_name("empty_lists.hirsel").read_bytes(), "", [], [([], b"", 0, b"", b"")])
+    paired("generic_cleanup", b"""resource type Held[T] {
+    item: T,
+    check_item: fn(T) noalloc,
+} drop(h) noalloc {
+    (h.check_item)(h.item)
+}
+
+fn number(n: u64) noalloc { assert(n == 52) }
+fn pair(p: (u64, u64)) noalloc { assert(p == (41, 77)) }
+
+pub fn main() -> Result[(), Exit] {
+    let Ok(take a) = Held(item: 52u64, check_item: number) else { fail("number") }
+    let Ok(take b) = Held(item: (41u64, 77u64), check_item: pair) else { fail("pair") }
+    let Ok(()) = (bound bytes 0 { drop(take b) }) else { fail("drop") }
+    drop(take a)
+    Ok(())
+}
+""", "", [], [([], b"", 0, b"", b"")])
+    paired("callback_cleanup", b"""resource type Trace {
+    out: Stdout,
+    tag: String,
+} drop(t) {
+    let _ = stdout.write(t.out, t.tag)
+}
+
+fn trace(out: Stdout, tag: String) -> Trace {
+    let Ok(take t) = Trace(out: out, tag: clone(tag)) else { fail("trace") }
+    take t
+}
+
+fn wake(take pin: Trace, token: u64) {
+    assert(token == 77)
+}
+
+fn post(out: Stdout, ready: scoped fn(take Trace, u64)) {
+    let pin = trace(out, "a")
+    ready(take pin, 77)
+    let extra = trace(out, "b")
+}
+
+fn early(out: Stdout, ready: scoped fn(take Trace, u64), stop: bool) {
+    let pin = trace(out, "e")
+    ready(take pin, if stop { return } else { 77 })
+}
+
+pub fn main(out: Stdout) -> Result[(), Exit] waits {
+    post(out, wake)
+    post(out, scoped fn(take pin: Trace, token: u64) { assert(token == 77) })
+    wake(trace(out, "d"), 77)
+    early(out, wake, true)
+    Ok(())
+}
+""", "Stdout", [], [([], b"", 0, b"ababde", b"")])
