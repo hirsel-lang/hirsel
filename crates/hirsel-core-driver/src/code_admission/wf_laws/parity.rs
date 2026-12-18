@@ -406,7 +406,103 @@ b2:
     ]);
 }
 
+fn frame_storage() {
+    let lent = r#"core v1
+type t0 = own "app@1/main/Frame" { words: array 19 u64 }
+pointee p0 = storage seq u64
+sig g0 = () -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  addr a0 = s0 : t0
+b0:
+  live s0
+  address a0
+  v0: u64 = const 16
+  v1: u64 = const 128
+  v2: ptr p0, v3: u64 = alloc for seq u64 capacity v0 align 8 charge v1 lent_frame a0
+  dead s0
+  return
+}
+"#;
+    let carrier = r#"core v1
+type t0 = own "app@1/main/Frame" { words: array 16 u64 }
+type t1 = scoped "app@1/main/Buf" { items: seq u64 }
+sig g0 = () -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  slot s1 = t1
+  addr a0 = s0 : t0
+  addr a1 = s1 : t1
+b0:
+  live s0
+  live s1
+  address a0
+  v0: u64 = const 128
+  v1: bool, v2: u64 = frame_admit a0 charge v0
+  branch v1, b1, b2
+b1:
+  v3: u64 = const 16
+  v4: u64 = const 16
+  address a1
+  carrier a1 frame a0, v3, v4
+  frame_refund a0
+  dead s1
+  dead s0
+  return
+b2:
+  dead s1
+  dead s0
+  return
+}
+"#;
+    parity_laws(&[
+        (lent, ""),
+        (
+            &lent.replace("array 19", "array 18"),
+            "f0: a0: frame storage slot size 144 is smaller than 152 bytes",
+        ),
+        (
+            &lent.replace("array 19 u64", "seq u64"),
+            "f0: a0: frame storage slot must have a plain type",
+        ),
+        (
+            &lent.replace("seq u64", "seq seq u64"),
+            "f0: lent frame storage requires a plain element type",
+        ),
+        (
+            &lent.replace("const 16", "const 17"),
+            "f0: b0: lent frame capacity v0 exceeds frame capacity 16",
+        ),
+        (
+            &lent
+                .replace("seq u64", "seq u32")
+                .replace("const 16", "const 32"),
+            "",
+        ),
+        (carrier, ""),
+        (
+            &carrier.replace("array 16", "array 15"),
+            "f0: a0: frame storage slot size 120 is smaller than 128 bytes",
+        ),
+        (
+            &carrier.replace("items: seq u64", "items: seq seq u64"),
+            "f0: a1: carrier frame requires a plain element type",
+        ),
+        (
+            &carrier.replace("v3: u64 = const 16", "v3: u64 = const 17"),
+            "f0: b1: a1: carrier frame len v3 not proven <= capacity v4",
+        ),
+        (
+            &carrier.replace("v4: u64 = const 16", "v4: u64 = const 17"),
+            "f0: b1: a1: carrier frame capacity v4 exceeds frame capacity 16",
+        ),
+    ]);
+}
+
 pub(super) fn allocations() {
+    frame_storage();
     let source = r#"core v1
 type t0 = own "app@1/main/Leaf" { a: u8, b: u64, c: u8 }
 pointee p0 = node box t0

@@ -1,0 +1,136 @@
+// A frame carrier uses the payload. A lent allocation additionally
+// needs the link stored after those 128 bytes.
+fn lent_storage(raw: Bytes, inst: Instruction) -> bool {
+    inst.opcode == 19 && raw[inst.operands.place_at] == 4
+}
+
+fn sequence_element(raw: Bytes, m: Module, addr: TableRow) -> Result[Option[Span], AdmissionError] {
+    let Declared(root) = storage_type(raw, addr.place_at)? else { return Ok(None) }
+    let mut id = root
+    for _ in 0u64 .. list.len(m.tables.shapes) {
+        let row = view m.tables.shapes[int.widen(id)]
+        let repr = row_repr(raw, row)?
+        if (repr != 0 && repr != 4) || row.is_variant || list.len(row.field_ranges) != 1 { return Ok(None) }
+        let field = view row.field_ranges[0]
+        let mut at = field.start
+        if raw[at] == 11 || raw[at] == 30 { at += 1 }
+        if raw[at] == 3 { return Ok(Some(Span(start: at+1, end: field.end))) }
+        if raw[at] != 1 { return Ok(None) }
+        at += 1
+        id = index(raw, mut at)?
+    }
+    Ok(None)
+}
+
+fn plain_element(raw: Bytes, m: Module, field: Span, mut d: Debit) -> Result[bool, AdmissionError] {
+    let mut at = field.start
+    while raw[at] == 7 { at += 1 }
+    let level = at-field.start
+    if level > 32 { return Ok(false) }
+    if raw[at] != 1 { return Ok(raw[at] == 0 || raw[at] == 23) }
+    at += 1
+    plain_storage_row(raw, m, index(raw, mut at)?, level+1, mut d)
+}
+
+fn frame_element(raw: Bytes, m: Module, b: LocalBody, inst: Instruction, f: u64) -> Result[Span, AdmissionError] {
+    if lent_storage(raw, inst) {
+        return Ok(Span(start: alloc_kind_at(inst)+2, end: inst.operands.place_at))
+    }
+    let to = inst.operands.refs[0].id
+    let Some(elem) = sequence_element(raw, m, b.addresses[int.widen(to)])? else {
+        return Error(InvalidCoreIr("f\(f): a\(to): carrier frame requires a sequence place"))
+    }
+    Ok(elem)
+}
+
+fn frame_layout(raw: Bytes, m: Module, b: LocalBody, layouts: List[Option[SizeAlign]], inst: Instruction, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    let lent = lent_storage(raw, inst)
+    let r = view inst.operands.refs
+    // A sequence element may itself contain references in the edge.
+    let mut storage = r[1].id
+    if lent {
+        for ref_item in r { if ref_item.kind == AddressRef { storage = ref_item.id } }
+    }
+    let addr = view b.addresses[int.widen(storage)]
+    if addr.refs[0].kind != SlotRef {
+        return Error(InvalidCoreIr("f\(f): a\(storage): frame storage must name a local slot"))
+    }
+    let Some(slot) = frame_slot(raw, addr) else {
+        return Error(InvalidCoreIr("f\(f): a\(storage): frame storage must name a whole slot"))
+    }
+    let ty = storage_type(raw, b.slots[slot].place_at)?
+    let mut size = 0u64
+    let mut plain = false
+    if let Word(t) = ty {
+        plain = true
+        size = word_bytes(t)
+    } else if let Declared(id) = ty {
+        plain = plain_storage_row(raw, m, id, 0, mut d)?
+        if plain {
+            let Some(layout) = layouts[int.widen(id)] else {
+                return Error(InvalidCoreIr("f\(f): a\(storage): frame storage slot must have fixed layout"))
+            }
+            size = layout.size
+        }
+    }
+    if !plain { return Error(InvalidCoreIr("f\(f): a\(storage): frame storage slot must have a plain type")) }
+    let needed = if lent { 152u64 } else { 128u64 }
+    if size < needed {
+        return Error(InvalidCoreIr("f\(f): a\(storage): frame storage slot size \(size) is smaller than \(needed) bytes"))
+    }
+    if !plain_element(raw, m, frame_element(raw, m, b, inst, f)?, mut d)? {
+        if lent { return Error(InvalidCoreIr("f\(f): lent frame storage requires a plain element type")) }
+        return Error(InvalidCoreIr("f\(f): a\(r[0].id): carrier frame requires a plain element type"))
+    }
+    Ok(())
+}
+
+fn frame_bounds(raw: Bytes, m: Module, b: LocalBody, layouts: List[Option[SizeAlign]], f: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    let mut needed = false
+    for inst in b.instructions {
+        if lent_storage(raw, inst) || frame_carrier(raw, inst) { needed = true }
+    }
+    if !needed { return Ok(()) }
+    let held = d.decoded
+    charge(mut d, list.len(b.values)*16)?
+    let mut constants = absent_ids(list.len(b.values))
+    for inst in b.instructions {
+        let r = view inst.operands.refs
+        if inst.opcode == 0 { constants[int.widen(r[0].id)] = Some(const_bits(raw, inst)) }
+        if inst.opcode == 39 && raw[r[0].end] == 3 {
+            constants[int.widen(r[0].id)] = layout_value(raw, m, layouts, inst)?
+        }
+    }
+    for bi in 0u64 .. list.len(b.blocks) {
+        let block = view b.blocks[bi]
+        for i in block.insts.start .. block.insts.end {
+            let inst = view b.instructions[i]
+            let lent = lent_storage(raw, inst)
+            if !lent && !frame_carrier(raw, inst) { continue }
+            let r = view inst.operands.refs
+            let cap = r[list.len(r)-1].id
+            let capacity = constants[int.widen(cap)]
+            if !lent {
+                let v = r[2].id
+                let length = constants[int.widen(v)]
+                let mut proven = v == cap || length == Some(0u64)
+                if let Some(n) = length {
+                    if let Some(c) = capacity { proven = n <= c }
+                }
+                if !proven {
+                    return Error(invalid_block(f, bi, "a\(r[0].id): carrier frame len v\(v) not proven <= capacity v\(cap)"))
+                }
+            }
+            let elem = frame_element(raw, m, b, inst, f)?
+            let Some(item) = field_layout(raw, m, layouts, elem)? else {
+                return Error(InvalidCoreIr("f\(f): frame element requires a fixed layout"))
+            }
+            let limit = if item.size == 0 { 0xffffffffffffffffu64 } else { 128u64/item.size }
+            if let Some(c) = capacity { if c <= limit { continue } }
+            let name = if lent { "lent" } else { "a\(r[0].id): carrier" }
+            return Error(invalid_block(f, bi, "\(name) frame capacity v\(cap) exceeds frame capacity \(limit)"))
+        }
+    }
+    d.decoded = held
+    Ok(())
+}
