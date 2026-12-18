@@ -16,11 +16,12 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools/self-hosting"))
 import cli_args_differential
 import config_export
+import diag_catalogue
 from package_capture import capture, standard_library
 from package_shell_laws import FILES
 from registered_shell import standalone
 from tools.compiler_cycle import development, producer
-from tools.compiler_cycle.build_cache import NativeBuildCache
+from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.session import isolated_command
 
 LIB = "lib/lib.hirsel"
@@ -80,11 +81,22 @@ def toolchain(work, kit):
     return tools
 
 
-def command_line(seed, kit, pin, dest):
-    units = cli_args_differential.units(cli_args_differential.explain_data(seed, kit, dest.parent))
+def component(cache, name, units, grants, limit, dest, deps=()):
+    def build(seed, resolved, work):
+        return standalone(seed["path"], seed["kit"], resolved, list(grants), work / name, limit).read_bytes()
+    built = cache.build_component(ComponentSpec(name, tuple(units), flags=tuple(grants), deps=deps),
+                                  materialize=dest, mode=0o500, builder=build)
+    print(name, "hit" if built.hit else "built", built.digest, len(built.data), flush=True)
+    return dest
+
+
+def command_line(cache, pin, dest):
+    generator = component(cache, "diag-generator", diag_catalogue.generator_units(), ("--dir", "."),
+                          diag_catalogue.GENERATOR_LIMIT, dest.parent / "diag-generator")
+    units = cli_args_differential.units(diag_catalogue.run_generator(generator))
     units = [u for u in units if u[0] != "pinned"] + [u for u in units if u[0] == "pinned"]
-    grants = ["--dir", ".", "--grant", "ReadOnlyDir=/kit", "--grant", f"Exec=driver:{pin.upper()}"]
-    return standalone(seed, kit, units, grants, dest, 8 << 20)
+    grants = ("--dir", ".", "--grant", "ReadOnlyDir=/kit", "--grant", f"Exec=driver:{pin.upper()}")
+    return component(cache, "hirsel-cli-pinned", units, grants, 8 << 20, dest, deps=(("driver", pin),))
 
 
 def launcher(cli, compiled, tools, src):
@@ -125,7 +137,7 @@ def exercise(state):
         built = driver(cache, work / "driver")
         seed = development.open_development(work)
         tools = toolchain(work, seed["kit"])
-        cli = command_line(seed["path"], seed["kit"], built.digest, work / "hirsel")
+        cli = command_line(cache, built.digest, work / "hirsel")
         files = workspace()
         src = work / "src"
         write(src, files)

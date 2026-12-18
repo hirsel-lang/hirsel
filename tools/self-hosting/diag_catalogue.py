@@ -44,12 +44,15 @@ def std_units() -> list[tuple[str, bytes]]:
     ]
 
 
+def generator_units() -> list[tuple[str, bytes]]:
+    return std_units() + diag_units() + [("main", (DIAG_DIR / "generator.hirsel").read_bytes())]
+
+
 def build_generator(compiler: str, kit: tuple[bytes, str], out: Path) -> Path:
     """Compile the standalone Hirsel diagnostic catalogue generator under Direct."""
     from registered_shell import standalone
 
-    units = std_units() + diag_units() + [("main", (DIAG_DIR / "generator.hirsel").read_bytes())]
-    return standalone(compiler, kit, units, ["--dir", "."], out, GENERATOR_LIMIT)
+    return standalone(compiler, kit, generator_units(), ["--dir", "."], out, GENERATOR_LIMIT)
 
 
 def run_generator(generator: Path, repo: Path = ROOT, timeout: int = 60) -> bytes:
