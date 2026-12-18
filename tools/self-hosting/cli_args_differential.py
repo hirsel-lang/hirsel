@@ -11,6 +11,8 @@ import threading
 from bootstrap import BWRAP, package_units
 from diag_catalogue import build_generator, diag_units, run_generator
 import lock_witness
+import place_starter
+import place_starter_laws
 from registered_shell import standalone
 
 UNSERVED = 70
@@ -889,6 +891,8 @@ def check(compiler, kit, work, oracle):
     check_fmt_contracts(candidate, oracle)
     check_lock_inspect_contracts(candidate, oracle)
     check_new_contracts(candidate, oracle)
+    starter = place_starter.layout(compiler, kit, work)
+    place_starter_laws.check_all(starter, oracle, candidate)
     rejected = controls(rows)
     unserved = [name for _, name, _, _ in rows if name is not None]
     print(f"command line: {len(rows) - len(unserved)} of {len(rows)} cases match hirsel; "

@@ -23,6 +23,7 @@ ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT)]
 import diag_catalogue
 import lock_witness
+import place_starter
 import prepared_build
 from tools.compiler_cycle.build_cache import NativeBuildCache
 from tools.compiler_cycle.cache import cache_root
@@ -42,6 +43,9 @@ INPUTS = (
     "docs/spec/**/*.md", "docs/index.md", "docs/PRIMER.md", "docs/FIRST-DAY.md", "docs/COOKBOOK.md",
     "tools/self-hosting/*", "tools/compiler_cycle/**/*.py", "tools/lib/*.py",
     "crates/hirsel-config-schema/rules/pkg_v1.Lock.witness",
+    "crates/hirsel-cli/src/place_starter/*.hirsel",
+    "crates/hirsel-cli/src/place_starter/hirsel.hcfg",
+    "crates/hirsel-cli/src/place_starter/web/*",
 )
 
 
@@ -70,6 +74,7 @@ def stage(dest: Path | None = None) -> dict:
     with NativeBuildCache.open() as cache, tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         work = Path(tmp)
         built, _ = prepared_build.launcher(cache, work / "build")
+        starter = place_starter.build(cache, work / "place-build")
         diag_data_sha, rule_links_sha = diag_catalogue.stage_units(ROOT, cache=cache)
         _, lock_witness_sha = lock_witness.stage_unit(ROOT)
         if launcher_inputs() != inputs:
@@ -81,9 +86,14 @@ def stage(dest: Path | None = None) -> dict:
             (new / "toolchain" / item.name).chmod(0o400)
         (new / "hirsel").write_bytes(built.data)
         (new / "hirsel").chmod(0o500)
+        (new / "place-starter").write_bytes(starter.data)
+        (new / "place-starter").chmod(0o500)
         record = {
             "inputs": inputs, "scope": built.scope, "key": built.key, "digest": built.digest,
-            "hit": built.hit, "diag_data_sha256": diag_data_sha, "rule_links_sha256": rule_links_sha,
+            "hit": built.hit,
+            "place_starter_scope": starter.scope, "place_starter_key": starter.key,
+            "place_starter_digest": starter.digest, "place_starter_hit": starter.hit,
+            "diag_data_sha256": diag_data_sha, "rule_links_sha256": rule_links_sha,
             "lock_witness_sha256": lock_witness_sha,
         }
         (new / "record.json").write_text(json.dumps(record, sort_keys=True))
@@ -131,8 +141,22 @@ def launcher_image(dest: Path) -> bytes:
     return found[0]
 
 
-def verified_executable(dest: Path, image: bytes) -> int:
-    fd = os.open(dest / "hirsel", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+def starter_image(dest: Path) -> bytes:
+    try:
+        record = json.loads((dest / "record.json").read_text())
+    except FileNotFoundError:
+        raise Refused(f"no staged development launcher; run {STAGE}") from None
+    if launcher_inputs() != record["inputs"]:
+        raise Refused(f"the staged development launcher is stale; run {STAGE}")
+    with NativeBuildCache.open(create=False) as cache:
+        found = cache.lookup(bytes.fromhex(record["place_starter_scope"]), bytes.fromhex(record["place_starter_key"]))
+    if found is None or sha256(found[0]).hexdigest() != record["place_starter_digest"]:
+        raise Refused(f"the staged place starter is not in the authenticated cache; run {STAGE}")
+    return found[0]
+
+
+def verified_executable(dest: Path, image: bytes, name: str = "hirsel") -> int:
+    fd = os.open(dest / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
@@ -156,6 +180,14 @@ def verified_executable(dest: Path, image: bytes) -> int:
 
 def serve(args: list[str], dest: Path | None = None) -> None:
     dest = staged_dir() if dest is None else dest
+    if place_starter.select_place_starter(args):
+        try:
+            image = starter_image(dest)
+            executable = verified_executable(dest, image, "place-starter")
+        except (Refused, OSError, ValueError, KeyError) as error:
+            sys.stderr.write(f"hirsel: {error}\n")
+            sys.exit(UNAVAILABLE)
+        os.execve(executable, ["hirsel", *args], {})
     try:
         image = launcher_image(dest)
         toolchain = os.open(dest / "toolchain", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
