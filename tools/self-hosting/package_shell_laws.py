@@ -471,16 +471,29 @@ def exercise(compiler, kit, standard=None):
             **FILES,
             "app/entry.hirsel": b"pub fn run(c: Causes) -> Result[(), Exit] { let _ = view c; Error(Exit(status: 41)) }\n",
         }), mode="check", refuse=b"unsupported or repeated entry capability")
-        # Pure memory handles (arc/box/shared) are not host capabilities; task/env handle calls stay refused.
+        # Pure memory handles (arc/box/shared/channel and nonblocking conn) are not host capabilities;
+        # blocking conn.send/conn.receive and Tasks stay refused.
         arc_checked = {
             **FILES,
             "lib/lib.hirsel": FILES["lib/lib.hirsel"] + b"\npub fn keep(n: u64) -> u64 { let a = arc.new(n); let b = arc.share(a); drop(take a); drop(take b); n }\n",
             "app/entry.hirsel": b"pub fn run() -> Result[(), Exit] { let _ = answer.keep(41); Error(Exit(status: 41)) }\n",
         }
         request("check arc handles need no host grant", capture(arc_checked), mode="check")
-        request("check non-memory handle call still refused", capture({
+        request("check channel handles need no host grant", capture({
             **FILES,
-            "app/entry.hirsel": b"pub fn run() -> Result[(), Exit] { let _ = channel.new::[u64](1); Error(Exit(status: 41)) }\n",
+            "app/entry.hirsel": b"pub fn run() -> Result[(), Exit] { let (take tx, take rx): (Sender[u64], Receiver[u64]) = channel.new(1); let tx2 = channel.sender(tx); let _ = channel.try_send(tx, 1u64); let _ = channel.try_receive(rx); drop(take tx2); Error(Exit(status: 41)) }\n",
+        }), mode="check")
+        request("check conn nonblocking handles need no host grant", capture({
+            **FILES,
+            "app/entry.hirsel": b"pub fn run() -> Result[(), Exit] { let Ok((take tx, take rx)): Result[(Client[u32], Inbox[u32]), Capacity] = conn.new(1, bytes 64) else { return Error(Exit(status: 1)) }; let _ = conn.try_send(tx, 1u32); let _ = conn.try_receive(rx); Error(Exit(status: 41)) }\n",
+        }), mode="check")
+        request("check blocking conn.send still refused", capture({
+            **FILES,
+            "app/entry.hirsel": b"pub fn run() -> Result[(), Exit] waits { let Ok((take tx, take rx)): Result[(Client[u32], Inbox[u32]), Capacity] = conn.new(1, bytes 64) else { return Error(Exit(status: 1)) }; let _ = conn.send(tx, 1u32); drop(take rx); Error(Exit(status: 41)) }\n",
+        }), mode="check", refuse=b"member capability unsupported")
+        request("check blocking conn.receive still refused", capture({
+            **FILES,
+            "app/entry.hirsel": b"pub fn run() -> Result[(), Exit] waits { let Ok((take tx, take rx)): Result[(Client[u32], Inbox[u32]), Capacity] = conn.new(1, bytes 64) else { return Error(Exit(status: 1)) }; let _ = conn.receive(rx); drop(take tx); Error(Exit(status: 41)) }\n",
         }), mode="check", refuse=b"member capability unsupported")
         request("check Tasks parameter in dep still refused", capture({
             **FILES,
