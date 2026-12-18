@@ -8,7 +8,7 @@ import subprocess
 import tarfile
 
 
-IROH = '77a59a4fe34577ec09ed3b8b4c064bd55314091c'
+IROH = '13a04e9d68a0035e8e04b0ef47cbf86ec788a1ad'
 MEMBERS = ('iroh', 'libs/multipath', 'libs/paths', 'libs/nat_traversal', 'libs/path_driver')
 
 
