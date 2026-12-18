@@ -616,3 +616,95 @@ fn std_capture_is_accepted_only_under_its_sha256() -> Result[(), ()] {
     let Error(_) = server.pinned_standard(clone(capture), b"") else { fail("accepted an empty digest") }
     Ok(())
 }
+
+@test
+fn partial_module_facts_capture_rename_unfinished_sig_and_work_stats() -> Result[(), ()] {
+    let manifest = b"pkg_v1.Package(name: \"local/app\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n"
+    let partial_src = b"fn collect() -> u64 { let count = 1u64; count }\nfn broken() -> u64 { true }\n"
+    let ws1 = compiler.Workspace(
+        members: [
+            compiler.WorkspaceMember(
+                directory: clone(diagnostics.ROOT_MEMBER),
+                files: [
+                    compiler.WorkspaceFile(path: "hirsel.hcfg", content: clone(manifest)),
+                    compiler.WorkspaceFile(path: "main.hirsel", content: clone(partial_src)),
+                ],
+            ),
+        ],
+        pins: list.new(),
+        target: "host",
+        include_tests: true,
+    )
+    let mut prov = workspace.new()
+    workspace.open(mut prov, take ws1, None, None)
+    let ans = workspace.diagnostics(prov)
+    assert(list.len(ans.members[0].diagnostics.rows) == 1 && ans.members[0].diagnostics.rows[0].rule == "LANG-11")
+    // Hover, completion, and local rename work on clean fn collect() despite refused fn broken().
+    let Some(hov) = workspace.hover_at(prov, "/ws", "/ws/main.hirsel", 42) else {
+        fail("expected hover on count in partially refused module")
+    }
+    assert(hov.ty == Some("u64"))
+    let comps = workspace.completions_at(prov, "/ws", "/ws/main.hirsel", 42)
+    let mut has_count = false
+    for c in comps {
+        if c.label == "count" { has_count = true }
+    }
+    assert(has_count)
+    let Ok(ren_sites) = workspace.rename_sites_checked(prov, "/ws", "/ws/main.hirsel", 42, "length") else {
+        fail("expected local rename in clean function to succeed")
+    }
+    assert(list.len(ren_sites) == 2)
+
+    // Unfinished-call signature help falls back to last_parsed even when the previous revision had a refusal.
+    let with_fn = b"fn combine(first: u64, second: u64) -> u64 { first + second }\nfn broken() -> u64 { true }\n"
+    workspace.edit(mut prov, [Put(directory: clone(diagnostics.ROOT_MEMBER), file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(with_fn)))])
+    let unfinished = b"fn combine(first: u64, second: u64) -> u64 { first + second }\nfn broken() -> u64 { true }\nfn unfinished() { combine(1u64,"
+    workspace.edit(mut prov, [Put(directory: clone(diagnostics.ROOT_MEMBER), file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(unfinished)))])
+    let Some(sig) = workspace.signature_help_at(prov, "/ws", "/ws/main.hirsel", list.len(unfinished)) else {
+        fail("expected unfinished-call signature help after partial revision")
+    }
+    assert(sig.active_param == 1 && list.len(sig.params) == 2)
+
+    // Rename capture conflict: fn capture allows item -> answer, fn capture_outer refuses item -> answer.
+    let cap_src = b"fn capture() -> u64 { let answer = 3u64; let item = answer; item }\nfn capture_outer() -> u64 { let answer = 3u64; let item = answer; item + answer }\n"
+    workspace.edit(mut prov, [Put(directory: clone(diagnostics.ROOT_MEMBER), file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(cap_src)))])
+    assert(result.is_ok(workspace.rename_sites_checked(prov, "/ws", "/ws/main.hirsel", 61, "answer")))
+    assert(result.is_err(workspace.rename_sites_checked(prov, "/ws", "/ws/main.hirsel", 134, "answer")))
+
+    // Incremental body_checks / body_hits counters across edits (dx_tests sequence).
+    let mut stat_prov = workspace.new()
+    let step1 = b"fn pick(amount: u64) -> u64 { amount }\nfn caller() -> u64 { pick(5u64) }\nfn untouched() -> u64 { 9u64 }\n"
+    let ws2 = compiler.Workspace(
+        members: [
+            compiler.WorkspaceMember(
+                directory: clone(diagnostics.ROOT_MEMBER),
+                files: [
+                    compiler.WorkspaceFile(path: "hirsel.hcfg", content: clone(manifest)),
+                    compiler.WorkspaceFile(path: "main.hirsel", content: clone(step1)),
+                ],
+            ),
+        ],
+        pins: list.new(),
+        target: "host",
+        include_tests: true,
+    )
+    workspace.open(mut stat_prov, take ws2, None, None)
+    assert(workspace.last_work_stats(stat_prov) == (3u64, 0u64))
+    let step2 = b"fn pick(size: u64) -> u64 { size }\nfn caller() -> u64 { pick(5u64) }\nfn untouched() -> u64 { 9u64 }\n"
+    workspace.edit(mut stat_prov, [Put(directory: clone(diagnostics.ROOT_MEMBER), file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(step2)))])
+    assert(workspace.last_work_stats(stat_prov) == (1u64, 2u64))
+    workspace.edit(mut stat_prov, [Put(directory: clone(diagnostics.ROOT_MEMBER), file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(step2)))])
+    assert(workspace.last_work_stats(stat_prov) == (0u64, 3u64))
+    let step4 = b"fn pick(size: u64) -> u64 { true }\nfn caller() -> u64 { pick(5u64) }\nfn untouched() -> u64 { 9u64 }\n"
+    workspace.edit(mut stat_prov, [Put(directory: clone(diagnostics.ROOT_MEMBER), file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(step4)))])
+    assert(workspace.last_work_stats(stat_prov) == (1u64, 2u64))
+    let step5 = b"fn pick(size: u64) -> u64 { missing }\nfn caller() -> u64 { pick(5u64) }\nfn untouched() -> u64 { 9u64 }\n"
+    workspace.edit(mut stat_prov, [Put(directory: clone(diagnostics.ROOT_MEMBER), file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(step5)))])
+    assert(workspace.last_work_stats(stat_prov) == (1u64, 2u64))
+    workspace.edit(mut stat_prov, [Put(directory: clone(diagnostics.ROOT_MEMBER), file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(step2)))])
+    assert(workspace.last_work_stats(stat_prov) == (0u64, 3u64))
+    workspace.edit(mut stat_prov, [Put(directory: clone(diagnostics.ROOT_MEMBER), file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(step1)))])
+    let step7 = workspace.last_work_stats(stat_prov)
+    assert(step7.0 + step7.1 == 3u64 && step7.1 >= 2u64)
+    Ok(())
+}

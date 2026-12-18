@@ -11,6 +11,7 @@ pub type CachedMember {
     emits: List[bool],
     last_module: Option[source.syntax.Module],
     last_checked: Option[hcompiler.check.Checked],
+    last_parsed: Option[source.syntax.Module],
     is_single_root: bool
 }
 
@@ -22,25 +23,28 @@ pub type Provider {
     sources: hcompiler.check.SourceReads,
     sessions: Map[String, hcompiler.check.Session],
     revision: String,
+    last_body_checks: u64,
+    last_body_hits: u64,
     cached: List[CachedMember]
 }
 
 pub fn new() -> Provider {
     Provider(
-        workspace: compiler.Workspace(
-            members: list.new(),
-            pins: list.new(),
-            target: "host",
-            include_tests: true,
-        ),
+        workspace: compiler.Workspace(members: list.new(), pins: list.new(), target: "host", include_tests: true),
         root_manifest: None,
         root_lock: None,
         std_capture: Error("the toolchain's std@1 capture was not supplied"),
         sources: hcompiler.check.source_reads(true),
         sessions: map.new(),
         revision: "",
+        last_body_checks: 0,
+        last_body_hits: 0,
         cached: list.new(),
     )
+}
+
+pub fn last_work_stats(p: Provider) -> (u64, u64) {
+    (p.last_body_checks, p.last_body_hits)
 }
 
 pub fn set_std(mut p: Provider, take standard: Result[Bytes, String]) {
@@ -93,26 +97,43 @@ pub fn advice(p: Provider, root_path: String, abs_path: Option[String]) -> List[
 }
 
 pub fn source_bytes(p: Provider, root_path: String, abs_path: String) -> Option[Bytes] {
-    let (dir, inner) = abs_to_member_rel(p, root_path, abs_path)?
-    for m in p.workspace.members {
-        if m.directory == dir { return find_member_file(m.files, inner) }
+    if let Some((dir, inner)) = abs_to_member_rel(p, clone(root_path), clone(abs_path)) {
+        for m in p.workspace.members {
+            if m.directory == dir {
+                if let Some(take b) = find_member_file(m.files, inner) { return Some(take b) }
+            }
+        }
+    }
+    for item in p.cached {
+        if let Some(m) = view item.module {
+            for u in m.units {
+                let snap = snapshot_unit_path(u.name, item.is_single_root)
+                let resolved = resolve_abs_origin(clone(root_path), item.directory, item.is_single_root, snap)
+                if resolved == abs_path {
+                    return Some(clone(list.slice(m.source, u.start, u.start + u.len)))
+                }
+            }
+        }
     }
     None
 }
 
+fn has_incomplete_diag(rows: List[compiler.Diagnostic]) -> bool {
+    for row in rows {
+        if string.is_empty(row.rule) || row.rule == "LANG-7" { return true }
+    }
+    false
+}
+
 pub fn incomplete_member(p: Provider, root_path: String) -> Option[String] {
     for item in p.cached {
-        if option.is_none(view item.checked) || !list.is_empty(item.result.diagnostics.rows) {
+        if option.is_none(view item.checked) || has_incomplete_diag(item.result.diagnostics.rows) {
             if !list.is_empty(item.result.facts) {
                 if let Some(orig) = view item.result.facts[0].primary {
                     return Some(resolve_abs_origin(root_path, item.directory, item.is_single_root, orig.path))
                 }
             }
-            let rel = if item.is_single_root {
-                "hirsel.hcfg"
-            } else {
-                "\(item.directory)/hirsel.hcfg"
-            }
+            let rel = if item.is_single_root { "hirsel.hcfg" } else { "\(item.directory)/hirsel.hcfg" }
             return Some(diagnostics.join_path(root_path, rel))
         }
     }
@@ -435,7 +456,7 @@ pub fn signature_help_at(p: Provider, root_path: String, abs_path: String, byte_
         }
     }
     for item in p.cached {
-        if let Some(m) = view item.last_module {
+        if let Some(m) = view item.last_parsed {
             if let Some(sig) = facts.signature_help_source(m, clone(raw), item.is_single_root, clone(root_path), clone(abs_path), byte_offset) {
                 return Some(sig)
             }
@@ -658,8 +679,32 @@ pub fn validates_rename(
         )
     }
     edit(mut trial, ws_edits)
-    for item in trial.cached {
-        if !list.is_empty(item.result.diagnostics.rows) { return false }
+    if list.len(trial.cached) != list.len(p.cached) { return false }
+    for i in 0u64 .. list.len(trial.cached) {
+        let before = view p.cached[i]
+        let after = view trial.cached[i]
+        let Some(mb) = view before.module else { return false }
+        let Some(ma) = view after.module else { return false }
+        let Some(cb) = view before.checked else { return false }
+        let Some(ca) = view after.checked else { return false }
+        if after.emits != before.emits { return false }
+        let rb = view before.result.diagnostics.rows
+        let ra = view after.result.diagnostics.rows
+        if list.len(ra) != list.len(rb) { return false }
+        for k in 0u64 .. list.len(ra) {
+            if ra[k].rule != rb[k].rule || ra[k].message != rb[k].message { return false }
+        }
+        if list.len(ma.functions) != list.len(mb.functions)
+            || list.len(ma.constants) != list.len(mb.constants)
+            || list.len(ma.records) != list.len(mb.records)
+            || list.len(ma.sums) != list.len(mb.sums)
+            || list.len(ma.aliases) != list.len(mb.aliases) {
+            return false
+        }
+        if ca.kind != cb.kind || ca.target != cb.target || ca.binds != cb.binds
+            || ca.pat_kind != cb.pat_kind || ca.pat_target != cb.pat_target {
+            return false
+        }
     }
     true
 }
@@ -1244,23 +1289,9 @@ fn project_span_diag(
     (take diag, take facts)
 }
 
-fn project_refusal(
-    m: source.syntax.Module,
-    is_single_root: bool,
-    r: hcompiler.check.Refusal,
-) -> (compiler.Diagnostic, compiler.RowFacts) {
+fn project_refusal(m: source.syntax.Module, is_single_root: bool, r: hcompiler.check.Refusal) -> (compiler.Diagnostic, compiler.RowFacts) {
     if let Some(f) = view r.finding {
-        return project_span_diag(
-            m.source,
-            m.units,
-            is_single_root,
-            f.rule,
-            f.at,
-            f.message,
-            f.declared,
-            f.required,
-            f.definition,
-        )
+        return project_span_diag(m.source, m.units, is_single_root, f.rule, f.at, f.message, f.declared, f.required, f.definition)
     }
     if r.message == "unknown name" {
         let start: u64 = int.widen(r.span.start)
@@ -1270,65 +1301,22 @@ fn project_refusal(
                 Ok(take s) => s,
                 Error(_) => "",
             }
-        } else {
-            ""
-        }
-        let msg = if string.is_empty(ident) {
-            "unknown name"
-        } else {
-            "name `\(ident)` was not found"
-        }
-        return project_span_diag(
-            m.source,
-            m.units,
-            is_single_root,
-            "LANG-7",
-            r.span,
-            msg,
-            None,
-            None,
-            None,
-        )
+        } else { "" }
+        let msg = if string.is_empty(ident) { "unknown name" } else { "name `\(ident)` was not found" }
+        return project_span_diag(m.source, m.units, is_single_root, "LANG-7", r.span, msg, None, None, None)
     }
     if r.message == "expected a `mut` argument"
         || r.message == "a `mut` argument must be a local, its field or element"
         || r.message == "a `mut` argument must be a mutable local" {
-        return project_span_diag(
-            m.source,
-            m.units,
-            is_single_root,
-            "OWN-7",
-            r.span,
-            r.message,
-            None,
-            None,
-            None,
-        )
+        return project_span_diag(m.source, m.units, is_single_root, "OWN-7", r.span, r.message, None, None, None)
     }
     if r.message == "match does not cover every value" {
         return project_span_diag(
-            m.source,
-            m.units,
-            is_single_root,
-            "LANG-17",
-            r.span,
-            "match is missing cases (does not cover every value)",
-            None,
-            None,
-            None,
+            m.source, m.units, is_single_root, "LANG-17", r.span,
+            "match is missing cases (does not cover every value)", None, None, None,
         )
     }
-    project_span_diag(
-        m.source,
-        m.units,
-        is_single_root,
-        "",
-        r.span,
-        r.message,
-        None,
-        None,
-        None,
-    )
+    project_span_diag(m.source, m.units, is_single_root, "", r.span, r.message, None, None, None)
 }
 
 fn project_fault(
@@ -1425,21 +1413,13 @@ fn manifest_error_member(directory: String, message: String) -> CachedMember {
     let mut facts: List[compiler.RowFacts] = list.new()
     list.push(mut facts, take fact)
     CachedMember(
-        directory: clone(directory),
-        package_id: "",
+        directory: clone(directory), package_id: "",
         result: compiler.MemberResult(
-            directory: clone(directory),
-            identity: "",
-            coverage: UnavailableMember(clone(message)),
-            diagnostics: compiler.Report(rows: take rows, dropped: 0),
-            facts: take facts,
-            sources: list.new(),
+            directory: clone(directory), identity: "", coverage: UnavailableMember(clone(message)),
+            diagnostics: compiler.Report(rows: take rows, dropped: 0), facts: take facts, sources: list.new(),
         ),
-        module: None,
-        checked: None,
-        emits: list.new(),
-        last_module: None,
-        last_checked: None,
+        module: None, checked: None, emits: list.new(),
+        last_module: None, last_checked: None, last_parsed: None,
         is_single_root: directory == diagnostics.ROOT_MEMBER,
     )
 }
@@ -1464,6 +1444,73 @@ fn build_member_sources(
         }
     }
     take out
+}
+
+fn stub_fn_body(mut m: source.syntax.Module, fi: u64) {
+    let tok = m.functions[fi].name
+    let sp = source.lex.Span(start: source.syntax.token(m, tok).span.start, len: 0)
+    let empty_r = source.syntax.Range(start: 0, len: 0)
+    let blk = source.syntax.add_expr(mut m.exprs, source.syntax.Block(stmts: empty_r, tail: None, token: tok), sp)
+    let lp = source.syntax.add_expr(mut m.exprs, source.syntax.Loop(body: blk, limit: None, token: tok), sp)
+    m.functions[fi].body = lp
+}
+
+fn fn_containing_span(m: source.syntax.Module, sp: source.lex.Span) -> Option[u64] {
+    let s: u64 = int.widen(sp.start)
+    let e: u64 = s + int.widen(sp.len)
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if f.body.index == source.syntax.NO_BODY { continue }
+        let bsp = source.syntax.expr_span(m, f.body)
+        let bs: u64 = int.widen(bsp.start)
+        let be: u64 = bs + int.widen(bsp.len)
+        if bs <= s && e <= be { return Some(i) }
+    }
+    None
+}
+
+fn recover_partial_checked(
+    m: source.syntax.Module,
+    mut refused_fns: List[bool],
+    initial_err: Option[source.lex.Span],
+) -> Option[(source.syntax.Module, hcompiler.check.Checked, List[bool])] {
+    let n = list.len(m.functions)
+    let mut m_partial = clone(m)
+    let mut any_stubbed = false
+    for fi in 0u64 .. n {
+        if fi < list.len(refused_fns) && refused_fns[fi] {
+            stub_fn_body(mut m_partial, fi)
+            any_stubbed = true
+        }
+    }
+    if let Some(sp) = initial_err {
+        if let Some(fi) = fn_containing_span(m_partial, sp) {
+            if !refused_fns[fi] {
+                refused_fns[fi] = true
+                stub_fn_body(mut m_partial, fi)
+                any_stubbed = true
+            }
+        }
+    }
+    if !any_stubbed { return None }
+    for _ in 0u64 .. 16u64 {
+        let mut scratch = hcompiler.check.session()
+        let mut trial = clone(m_partial)
+        match hcompiler.check.check_session(mut scratch, mut trial) {
+            Ok((take chk, _)) => {
+                let mut out_emits: List[bool] = list.new()
+                for fi in 0u64 .. n { list.push(mut out_emits, !refused_fns[fi]) }
+                return Some((take trial, take chk, take out_emits))
+            },
+            Error(r) => {
+                let Some(fi) = fn_containing_span(m_partial, r.span) else { return None }
+                if refused_fns[fi] { return None }
+                refused_fns[fi] = true
+                stub_fn_body(mut m_partial, fi)
+            },
+        }
+    }
+    None
 }
 
 fn check_single_member(
@@ -1578,21 +1625,13 @@ fn check_single_member(
             let mut facts: List[compiler.RowFacts] = list.new()
             list.push(mut facts, take fact)
             return CachedMember(
-                directory: clone(member_dir),
-                package_id: clone(pkg_id),
+                directory: clone(member_dir), package_id: clone(pkg_id),
                 result: compiler.MemberResult(
-                    directory: clone(member_dir),
-                    identity: take pkg_id,
-                    coverage: Complete,
-                    diagnostics: compiler.Report(rows: take rows, dropped: 0),
-                    facts: take facts,
-                    sources: take sources,
+                    directory: clone(member_dir), identity: take pkg_id, coverage: Complete,
+                    diagnostics: compiler.Report(rows: take rows, dropped: 0), facts: take facts, sources: take sources,
                 ),
-                module: None,
-                checked: None,
-                emits: list.new(),
-                last_module: None,
-                last_checked: None,
+                module: None, checked: None, emits: list.new(),
+                last_module: None, last_checked: None, last_parsed: None,
                 is_single_root: is_single_root,
             )
         },
@@ -1611,6 +1650,11 @@ fn check_single_member(
     match hcompiler.driver.inspect(mut session, mut m_inspect) {
         Ok(obs) => {
             emits = clone(obs.emits)
+            for bd in obs.diagnosis.bodies {
+                if option.is_some(strip_prefix_dir(bd.name, capture_dir)) {
+                    if bd.checked { p.last_body_checks += 1 } else { p.last_body_hits += 1 }
+                }
+            }
             if list.is_empty(obs.refusals) {
                 let mut m_sem = clone(m)
                 if let Ok((take chk, _)) = hcompiler.check.check_session(mut session, mut m_sem) {
@@ -1620,55 +1664,73 @@ fn check_single_member(
                     cached_mod = Some(take m_inspect)
                 }
             } else {
-                for (_, r) in obs.refusals {
+                let mut refused_fns: List[bool] = list.new()
+                for _ in 0u64 .. list.len(m.functions) { list.push(mut refused_fns, false) }
+                for (ri, r) in obs.refusals {
+                    if let hcompiler.check.FunctionItem(fi) = ri {
+                        if fi < list.len(refused_fns) { refused_fns[fi] = true }
+                    }
                     let (take d, take f) = project_refusal(m_inspect, is_single_root, r)
                     list.push(mut rows, take d)
                     list.push(mut facts, take f)
                 }
-                cached_mod = Some(take m_inspect)
+                if let Some((take mp, take chk, _)) = recover_partial_checked(m, mut refused_fns, None) {
+                    cached_checked = Some(take chk)
+                    cached_mod = Some(take mp)
+                } else {
+                    cached_mod = Some(take m_inspect)
+                }
             }
         },
         Error(r) => {
+            let err_span = r.span
             let (take d, take f) = project_refusal(m_inspect, is_single_root, r)
             list.push(mut rows, take d)
             list.push(mut facts, take f)
-            cached_mod = Some(take m_inspect)
+            let mut refused_fns: List[bool] = list.new()
+            for _ in 0u64 .. list.len(m.functions) { list.push(mut refused_fns, false) }
+            if let Some((take mp, take chk, take rec_emits)) = recover_partial_checked(m, mut refused_fns, Some(err_span)) {
+                cached_checked = Some(take chk)
+                cached_mod = Some(take mp)
+                emits = take rec_emits
+            } else {
+                cached_mod = Some(take m_inspect)
+            }
         },
     }
     map.insert(mut p.sessions, clone(member_dir), take session)
     CachedMember(
-        directory: clone(member_dir),
-        package_id: clone(pkg_id),
+        directory: clone(member_dir), package_id: clone(pkg_id),
         result: compiler.MemberResult(
-            directory: clone(member_dir),
-            identity: take pkg_id,
-            coverage: Complete,
-            diagnostics: compiler.Report(rows: take rows, dropped: 0),
-            facts: take facts,
-            sources: take sources,
+            directory: clone(member_dir), identity: take pkg_id, coverage: Complete,
+            diagnostics: compiler.Report(rows: take rows, dropped: 0), facts: take facts, sources: take sources,
         ),
-        module: take cached_mod,
-        checked: take cached_checked,
-        emits: take emits,
-        last_module: None,
-        last_checked: None,
+        module: take cached_mod, checked: take cached_checked, emits: take emits,
+        last_module: None, last_checked: None, last_parsed: None,
         is_single_root: is_single_root,
     )
 }
 
 fn carry_last_checked(prev: List[CachedMember], mut next: List[CachedMember]) {
     for i in 0u64 .. list.len(next) {
+        let mut prev_mod: Option[source.syntax.Module] = None
+        let mut prev_chk: Option[hcompiler.check.Checked] = None
+        let mut prev_parsed: Option[source.syntax.Module] = None
+        for old in prev {
+            if old.directory == next[i].directory {
+                prev_mod = clone(old.last_module)
+                prev_chk = clone(old.last_checked)
+                prev_parsed = clone(old.last_parsed)
+                break
+            }
+        }
+        next[i].last_parsed = if option.is_some(view next[i].module) { clone(next[i].module) } else { take prev_parsed }
         if option.is_some(view next[i].checked) && option.is_some(view next[i].module) {
             next[i].last_module = clone(next[i].module)
             next[i].last_checked = clone(next[i].checked)
         } else {
-            for old in prev {
-                if old.directory == next[i].directory {
-                    next[i].last_module = clone(old.last_module)
-                    next[i].last_checked = clone(old.last_checked)
-                    break
-                }
-            }
+            next[i].last_module = take prev_mod
+            next[i].last_checked = take prev_chk
         }
     }
 }
@@ -1743,21 +1805,13 @@ fn stale_lock_member(m: compiler.WorkspaceMember) -> CachedMember {
         }
     }
     CachedMember(
-        directory: clone(m.directory),
-        package_id: "",
+        directory: clone(m.directory), package_id: "",
         result: compiler.MemberResult(
-            directory: clone(m.directory),
-            identity: "",
-            coverage: UnavailableMember(clone(message)),
-            diagnostics: compiler.Report(rows: take rows, dropped: 0),
-            facts: take facts,
-            sources: list.new(),
+            directory: clone(m.directory), identity: "", coverage: UnavailableMember(clone(message)),
+            diagnostics: compiler.Report(rows: take rows, dropped: 0), facts: take facts, sources: list.new(),
         ),
-        module: None,
-        checked: None,
-        emits: list.new(),
-        last_module: None,
-        last_checked: None,
+        module: None, checked: None, emits: list.new(),
+        last_module: None, last_checked: None, last_parsed: None,
         is_single_root: m.directory == diagnostics.ROOT_MEMBER,
     )
 }
@@ -1766,6 +1820,8 @@ fn check_all(mut p: Provider) {
     let ws = clone(p.workspace)
     let prev_cached = replace(mut p.cached, list.new())
     p.revision = compute_revision(ws, p.root_manifest, p.root_lock)
+    p.last_body_checks = 0
+    p.last_body_hits = 0
     let mut next_cached: List[CachedMember] = list.new()
     if list.len(ws.members) == 1 && ws.members[0].directory == diagnostics.ROOT_MEMBER {
         let Some(pkg_bytes) = find_member_file(ws.members[0].files, "hirsel.hcfg") else {
