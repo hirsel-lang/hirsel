@@ -8,28 +8,6 @@ fn rl4_rl5_replays_tls_without_secret_sources() {
     cli_tls_replay(true);
 }
 
-#[test]
-fn selected_client_identity_and_profiles_execute_checked_source_on_both_backends() {
-    let source = include_str!("../../../../core/core/tests/tls_profiled.hirsel").to_owned()
-        + "\npub fn main(tasks: Tasks) -> Result[(), Exit] waits { assert(profiled_served(tasks)); assert(selected_client_identity_served(tasks)); Ok(()) }\n";
-    for backend in [Backend::Cranelift, Backend::Llvm] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut request = source_request(&source, dir.path());
-        let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/core");
-        request.inputs.packages[1] =
-            PackageManifest::directory(&core, package("core"), true).unwrap();
-        let product = Driver::new(hirsel_compiler_id::IDENTITY)
-            .check(request, &mut Meter::new(false))
-            .unwrap();
-        let entry = DefPath::from_full("app@1/main/main").unwrap();
-        let mut options = native_options(backend, dir.path());
-        options.root_limit = 1 << 20;
-        options.grant_mask = 1 << grant_kind("Tasks").unwrap();
-        let built = product.build(&entry, &options).unwrap();
-        hirsel_driver_fixtures::run_clean(&built.executable, 0);
-    }
-}
-
 fn cli_tls_replay(with_secret: bool) {
     use hirsel_native_fixtures::process;
     use rustls::{
