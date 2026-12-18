@@ -1576,3 +1576,178 @@ fn wrapping_neg_and_zero_mask_lower_without_conditional_branches() -> Result[(),
     assert(rn_gave(check_ir, 7, ""))
     Ok(())
 }
+
+@test
+fn ct_barriers_and_eq_fixed_lower_without_secret_branches() -> Result[(), ()] {
+    let source =
+        #|fn pass_opaque(x: u64) -> u64 noalloc { ct.opaque_word(x) }
+        #|fn pass_barrier(x: u64) -> u64 noalloc { ct.barrier_u64(x) }
+        #|fn const_barrier() -> u64 noalloc { ct.barrier_u64(0x123456789ABCDEF0u64) }
+        #|fn eq_sel(a: Bytes, b: Bytes) -> u32 noalloc {
+        #|    ct.select_u32(ct.eq_fixed(a, b), 0x11223344u32, 0x55667788u32)
+        #|}
+        #|fn mask_sel(x: u64, t: u32, f: u32) -> u32 noalloc {
+        #|    ct.select_u32(ct.zero_mask(x), t, f)
+        #|}
+        #|fn main() -> i64 {
+        #|    let mut ok = 0i64
+        #|    if pass_opaque(0xCAFEBABE12345678u64) == 0xCAFEBABE12345678u64 { ok += 1 }
+        #|    if pass_barrier(0x0102030405060708u64) == 0x0102030405060708u64 { ok += 2 }
+        #|    if const_barrier() == 0x123456789ABCDEF0u64 { ok += 4 }
+        #|    let eq_a: Bytes = [1u8, 2, 3, 4]
+        #|    let eq_b: Bytes = [1u8, 2, 3, 4]
+        #|    let diff_first: Bytes = [9u8, 2, 3, 4]
+        #|    let diff_last: Bytes = [1u8, 2, 3, 9]
+        #|    let empty_a: Bytes = []
+        #|    let empty_b: Bytes = []
+        #|    if eq_sel(eq_a, eq_b) == 0x11223344u32 { ok += 8 }
+        #|    if eq_sel(eq_a, diff_first) == 0x55667788u32 { ok += 16 }
+        #|    if eq_sel(eq_a, diff_last) == 0x55667788u32 { ok += 32 }
+        #|    if eq_sel(empty_a, empty_b) == 0x11223344u32 { ok += 64 }
+        #|    if mask_sel(0u64, 7u32, 9u32) == 7u32 && mask_sel(1u64, 7u32, 9u32) == 9u32
+        #|        && mask_sel(0x8000000000000000u64, 7u32, 9u32) == 9u32 { ok += 128 }
+        #|    ok
+        #|}
+        #|
+    let Ok(take parsed) = check.read(clone(string.as_bytes(source)), 65536) else {
+        fail("parse refused")
+    }
+    let mut m = take parsed
+    let Ok(take c) = check.check(mut m) else {
+        fail("check refused")
+    }
+    let Ok(bs) = native.bodies(m, c) else {
+        fail("lower refused")
+    }
+    for id in 0u64 .. 4 {
+        let b = view bs[id]
+        for blk in b.blocks {
+            if let ir.Branch(..) = blk.term {
+                fail("conditional IR branch in ct body \(id)")
+            }
+        }
+        let mut saw_barrier = false
+        let mut saw_eq = false
+        for call in b.calls {
+            if let ir.Runtime(r) = call.callee {
+                if ir.spelled(b, r, "ct_barrier") { saw_barrier = true }
+                if ir.spelled(b, r, "ct_eq_fixed") { saw_eq = true }
+            }
+        }
+        assert(saw_barrier)
+        if id == 3 { assert(saw_eq) }
+    }
+    let mut sx = native.session()
+    assert(native.executable_session(mut sx, m, c) != Error(""))
+    let Some(xlink) = native.checked_link(sx) else { fail("missing x86 link") }
+    let mut found_x_barrier = false
+    let mut found_x_eq = false
+    let mut x_caller_barriers = 0u64
+    let rnames = direct.runtime_names()
+    let mut bar_id = 0u32
+    let mut eq_id = 0u32
+    for i in 0u64 .. list.len(rnames) {
+        if rnames[i] == "ct_barrier" { bar_id = direct.FIRST_RUNTIME + int.narrow(i) }
+        if rnames[i] == "ct_eq_fixed" { eq_id = direct.FIRST_RUNTIME + int.narrow(i) }
+    }
+    assert(bar_id != 0 && eq_id != 0)
+    for mem in xlink.members {
+        if mem.header.origin == member.Function(0)
+            || mem.header.origin == member.Function(1)
+            || mem.header.origin == member.Function(2) {
+            for r in mem.refs {
+                if r.target == member.Runtime(bar_id) { x_caller_barriers += 1 }
+            }
+        }
+        if mem.header.origin == member.Runtime(bar_id) {
+            found_x_barrier = true
+            let Ok(xinsns) = direct_check.decode(mem.bytes) else { fail("decode ct_barrier") }
+            for insn in xinsns {
+                let is_jcc = (insn.opcode >= 0x70 && insn.opcode <= 0x7F)
+                    || (insn.opcode >= 0x0F80 && insn.opcode <= 0x0F8F)
+                if is_jcc { fail("x86 branch in ct_barrier") }
+            }
+        }
+        if mem.header.origin == member.Runtime(eq_id) {
+            found_x_eq = true
+            let Ok(xinsns) = direct_check.decode(mem.bytes) else { fail("decode ct_eq_fixed") }
+            let mut jcc = 0u64
+            for insn in xinsns {
+                let is_jcc = (insn.opcode >= 0x70 && insn.opcode <= 0x7F)
+                    || (insn.opcode >= 0x0F80 && insn.opcode <= 0x0F8F)
+                if is_jcc { jcc += 1 }
+            }
+            // Only the public length check (jne) and public loop termination (jz).
+            assert(jcc == 2)
+        }
+    }
+    assert(found_x_barrier && found_x_eq && x_caller_barriers == 3)
+    // AArch64 emitted code and execution of pass_opaque, pass_barrier, const_barrier, eq_sel.
+    let mut sa = native.session()
+    let Ok(_) = native.standalone_target(mut sa, m, c, [], member.Aarch64Linux) else {
+        fail("aarch64 link refused")
+    }
+    let Some(alink) = native.checked_link(sa) else { fail("missing aarch64 link") }
+    let mut found_a_barrier = false
+    let mut found_a_eq = false
+    let mut a_pass_opaque = 0u64
+    let mut a_pass_barrier = 0u64
+    let mut a_const_barrier = 0u64
+    let mut a_eq_sel = 0u64
+    let mut a_mask_sel = 0u64
+    for i in 0u64 .. list.len(alink.members) {
+        let mem = view alink.members[i]
+        if mem.header.origin == member.Function(0) { a_pass_opaque = alink.starts[i] }
+        if mem.header.origin == member.Function(1) { a_pass_barrier = alink.starts[i] }
+        if mem.header.origin == member.Function(2) { a_const_barrier = alink.starts[i] }
+        if mem.header.origin == member.Function(3) { a_eq_sel = alink.starts[i] }
+        if mem.header.origin == member.Function(4) { a_mask_sel = alink.starts[i] }
+        if mem.header.origin == member.Runtime(bar_id) {
+            found_a_barrier = true
+            for pc in mem.exec.insns {
+                let w: u32 = list.word_le(mem.bytes, pc)
+                let is_br = (w & 0xFF000010) == 0x54000000
+                    || (w & 0x7E000000) == 0x34000000
+                    || (w & 0x7E000000) == 0x36000000
+                if is_br { fail("aarch64 branch in ct_barrier") }
+            }
+        }
+        if mem.header.origin == member.Runtime(eq_id) {
+            found_a_eq = true
+            let mut br = 0u64
+            for pc in mem.exec.insns {
+                let w: u32 = list.word_le(mem.bytes, pc)
+                let is_br = (w & 0xFF000010) == 0x54000000
+                    || (w & 0x7E000000) == 0x34000000
+                    || (w & 0x7E000000) == 0x36000000
+                if is_br { br += 1 }
+            }
+            assert(br == 2)
+        }
+    }
+    assert(found_a_barrier && found_a_eq)
+    assert(returned(execute(alink.image, a_pass_opaque, [0xCAFEBABE12345678u64], 100))[0] == 0xCAFEBABE12345678u64)
+    assert(returned(execute(alink.image, a_pass_barrier, [0x0102030405060708u64], 100))[0] == 0x0102030405060708u64)
+    assert(returned(execute(alink.image, a_const_barrier, [], 100))[0] == 0x123456789ABCDEF0u64)
+    assert(returned(execute(alink.image, a_mask_sel, [0u64, 7u64, 9u64], 100))[0] == 7u64)
+    assert(returned(execute(alink.image, a_mask_sel, [1u64, 7u64, 9u64], 100))[0] == 9u64)
+    assert(returned(execute(alink.image, a_mask_sel, [0x8000000000000000u64, 7u64, 9u64], 100))[0] == 9u64)
+    let mut img = clone(alink.image)
+    let data = list.len(img)
+    list.append(mut img, [1u8, 2, 3, 4, 9, 2, 3, 4, 1, 2, 3, 9])
+    let heap: List[u64] = [
+        data + 0, 4, 4,
+        data + 0, 4, 4,
+        data + 4, 4, 4,
+        data + 8, 4, 4,
+        data + 0, 0, 0,
+        data + 0, 3, 4,
+    ]
+    assert(returned(execute_with(img, heap, a_eq_sel, [HEAP + 0, HEAP + 24], 500))[0] == 0x11223344u64)
+    assert(returned(execute_with(img, heap, a_eq_sel, [HEAP + 0, HEAP + 48], 500))[0] == 0x55667788u64)
+    assert(returned(execute_with(img, heap, a_eq_sel, [HEAP + 0, HEAP + 72], 500))[0] == 0x55667788u64)
+    assert(returned(execute_with(img, heap, a_eq_sel, [HEAP + 96, HEAP + 96], 500))[0] == 0x11223344u64)
+    let bad = returned(execute_with(img, heap, a_eq_sel, [HEAP + 0, HEAP + 120], 500))
+    assert((bad[1] & 255) == 3)
+    Ok(())
+}

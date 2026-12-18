@@ -818,3 +818,36 @@
     capacity
 .Linitial:
     .word 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
+
+.section .text.ct_barrier,"ax"
+    finish
+
+.section .text.ct_eq_fixed,"ax"
+    ldr x8, [x0, #8]
+    ldr x9, [x1, #8]
+    cmp x8, x9
+    b.ne .Lct_eq_bounds
+    ldr x0, [x0]
+    ldr x1, [x1]
+    mov x9, #0
+.Lct_eq_loop:
+    cbz x8, .Lct_eq_done
+    ldrb w10, [x0]
+    ldrb w11, [x1]
+    eor w10, w10, w11
+    orr x9, x9, x10
+    add x0, x0, #1
+    add x1, x1, #1
+    sub x8, x8, #1
+    b .Lct_eq_loop
+.Lct_eq_done:
+    neg x10, x9
+    orr x0, x9, x10
+    mov x10, #63
+    lsr x0, x0, x10
+    sub x0, x0, #1
+    finish
+.Lct_eq_bounds:
+    mov x0, #0
+    mov x1, #3
+    ret
