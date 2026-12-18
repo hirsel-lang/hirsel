@@ -589,6 +589,66 @@ b2:
 }
 "#;
     let limit = "f0: b1: lent frame capacity v0 exceeds frame capacity 16";
+    let compound = |cmp, op, arms| {
+        guarded
+            .replace("v5", "v7")
+            .replace("v4", "v6")
+            .replace("v3", "v5")
+            .replace("le v0", &format!("{cmp} v0"))
+            .replace(
+                "branch v2, b1, b2",
+                &format!("v3: bool = ne v0, v1\n  v4: bool = {op} v2, v3\n  branch v4, {arms}"),
+            )
+    };
+    let negations = |depth: usize| {
+        let mut chain = String::new();
+        for v in 2..2 + depth {
+            chain.push_str(&format!("v{}: bool = not v{v}\n  ", v + 1));
+        }
+        let arms = if depth % 2 == 0 { "b1, b2" } else { "b2, b1" };
+        guarded
+            .replace("v5", &format!("v{}", 5 + depth))
+            .replace("v4", &format!("v{}", 4 + depth))
+            .replace("v3", &format!("v{}", 3 + depth))
+            .replace(
+                "branch v2, b1, b2",
+                &format!("{chain}branch v{}, {arms}", 2 + depth),
+            )
+    };
+    let arithmetic = |op: &str, cap| {
+        guarded
+            .replace("const 16", &format!("const {cap}"))
+            .replace(
+                "v2: bool = le v0, v1\n  branch v2, b1, b2\nb1:",
+                &format!("v2: u64 = {op}"),
+            )
+            .replace("capacity v0", "capacity v2")
+            .replace("b2:\n  dead s0\n  return\n", "")
+    };
+    let computed = "f0: b0: lent frame capacity v2 exceeds frame capacity 16";
+    parity_laws(&[
+        (&compound("le", "bitand", "b1, b2"), ""),
+        (&compound("le", "bitor", "b1, b2"), limit),
+        (&compound("gt", "bitor", "b2, b1"), ""),
+        (
+            &compound("gt", "bitand", "b2, b1"),
+            "f0: b2: lent frame capacity v0 exceeds frame capacity 16",
+        ),
+        (&negations(1), ""),
+        (&negations(7), ""),
+        (&negations(8), limit),
+        (&arithmetic("min v0, v1", 16), ""),
+        (&arithmetic("min v1, v0", 17), computed),
+        (&arithmetic("max v1, v0", 16), computed),
+        (&arithmetic("bitand v1, v0", 16), ""),
+        (&arithmetic("bitor v1, v0", 16), computed),
+        (&arithmetic("rem v0, v1", 17), ""),
+        (&arithmetic("rem v0, v1", 18), computed),
+        (&arithmetic("sub v1, v0", 16), ""),
+        (&arithmetic("wrapping_sub v1, v0", 16), computed),
+        (&arithmetic("shr v1, v0", 16), ""),
+        (&arithmetic("shl v1, v0", 16), computed),
+    ]);
     let strict = guarded
         .replace("le v0", "lt v0")
         .replace("const 16", "const 17");

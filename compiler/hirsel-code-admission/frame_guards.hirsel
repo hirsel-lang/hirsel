@@ -1,37 +1,70 @@
-// Track which outcomes of each local u64 comparison can reach a
-// frame operation. The same union as for frame obligations preserves
-// both alternatives at a join. Only a singleton can prove a bound.
+// A comparison holds on the corresponding branch. An arithmetic
+// relation holds only on successful completion of the instruction.
+// Joining alternatives by union leaves only singleton states usable.
 type FrameGuards {
     tests: List[u64],
     states: List[Bytes],
 }
 
-fn frame_guards(b: LocalBody, mut d: Debit) -> Result[FrameGuards, AdmissionError] {
-    let n = list.len(b.blocks)
-    let mut tests: List[u64] = list.new()
-    for block in b.blocks {
-        if block.term.opcode != 1 { continue }
-        let condition = block.term.row.refs[0].id
-        for i in block.insts.start .. block.insts.end {
-            let inst = view b.instructions[i]
-            if inst.opcode != 6 { continue }
-            let r = view inst.operands.refs
-            if r[0].id != condition || value_type(b, r[1].id) != Word(9) { continue }
-            row(mut d, list.len(tests), 8)?
-            list.push(mut tests, i)
-        }
+type GuardSource: key = NoGuard | GuardFact(u64) | GuardNot(u32) | GuardAnd(u32, u32) | GuardOr(u32, u32)
+
+// Match the depth budget of the CoreIR branch analysis, including
+// the comparison itself. Neither arm of a disjunction is forced true.
+fn frame_condition(sources: List[GuardSource], v: u32, truth: bool, depth: u64, mut states: Bytes) {
+    if depth == 0 { return }
+    match sources[int.widen(v)] {
+        NoGuard => {},
+        GuardFact(k) => { states[k] = if truth { 1u8 } else { 2u8 } },
+        GuardNot(a) => frame_condition(sources, a, !truth, depth-1, mut states),
+        GuardAnd(a, z) => {
+            if truth {
+                frame_condition(sources, a, true, depth-1, mut states)
+                frame_condition(sources, z, true, depth-1, mut states)
+            }
+        },
+        GuardOr(a, z) => {
+            if !truth {
+                frame_condition(sources, a, false, depth-1, mut states)
+                frame_condition(sources, z, false, depth-1, mut states)
+            }
+        },
     }
-    let count = list.len(tests)
-    if count == 0 { return Ok(FrameGuards(tests: take tests, states: list.new())) }
-    charge(mut d, n*33 + count*2 + list.len(b.values)*8)?
-    let mut defined = zeros(list.len(b.values))
+}
+
+fn frame_guards(raw: Bytes, b: LocalBody, mut d: Debit) -> Result[FrameGuards, AdmissionError] {
+    let n = list.len(b.blocks)
+    let values = list.len(b.values)
+    charge(mut d, values*24)?
+    let mut defined = zeros(values)
+    let mut sources: List[GuardSource] = list.with_capacity(values)
+    for _ in 0u64 .. values { list.push(mut sources, NoGuard) }
+    let mut tests: List[u64] = list.new()
     for bi in 0u64 .. n {
         let block = view b.blocks[bi]
         for arg in block.params.refs { defined[int.widen(arg.id)] = bi }
         for i in block.insts.start .. block.insts.end {
             for arg in result_refs(b, i) { defined[int.widen(arg.id)] = bi }
+            let inst = view b.instructions[i]
+            let t = inst.opcode
+            if t < 4 || t > 6 { continue }
+            let r = view inst.operands.refs
+            let v: u64 = int.widen(r[0].id)
+            let op = raw[r[0].end]
+            if t == 4 && op == 1 { sources[v] = GuardNot(r[1].id) }
+            if t == 5 && value_type(b, r[0].id) == Word(0) {
+                if op == 7 { sources[v] = GuardAnd(r[1].id, r[2].id) }
+                if op == 8 { sources[v] = GuardOr(r[1].id, r[2].id) }
+            }
+            if t == 4 || value_type(b, r[1].id) != Word(9) { continue }
+            if t == 5 && op != 0 && op != 1 && op != 4 && op != 6 && op != 7 && op != 10 && op != 11 { continue }
+            row(mut d, list.len(tests), 8)?
+            sources[v] = GuardFact(list.len(tests))
+            list.push(mut tests, i)
         }
     }
+    let count = list.len(tests)
+    if count == 0 { return Ok(FrameGuards(tests: take tests, states: list.new())) }
+    charge(mut d, n*33 + count*3)?
     let mut work = FrameWork(incoming: list.with_capacity(n), pending: list.with_capacity(n), queued: filled(n, 0))
     for _ in 0u64 .. n { list.push(mut work.incoming, b"") }
     work.incoming[0] = filled(count, 3)
@@ -39,40 +72,73 @@ fn frame_guards(b: LocalBody, mut d: Debit) -> Result[FrameGuards, AdmissionErro
     while let Some(bi) = list.pop(mut work.pending) {
         work.queued[bi] = 0
         let block = view b.blocks[bi]
-        let mut split: Option[u64] = None
         for k in 0u64 .. count {
-            let i = tests[k]
-            let r = view b.instructions[i].operands.refs
+            let inst = view b.instructions[tests[k]]
+            let r = view inst.operands.refs
             // A loop may bind either operand again. A proof about
             // the old iteration gives no bound on its replacement.
-            if defined[int.widen(r[1].id)] == bi || defined[int.widen(r[2].id)] == bi {
+            if defined[int.widen(r[1].id)] == bi || defined[int.widen(r[2].id)] == bi ||
+                (inst.opcode == 5 && defined[int.widen(r[0].id)] == bi) {
                 work.incoming[bi][k] = 3
             }
-            if i >= block.insts.start && i < block.insts.end { split = Some(k) }
         }
         let mut now = clone(work.incoming[bi])
         for i in block.insts.start .. block.insts.end {
-            if let Some(target) = fail_target(b, b.instructions[i]) { send_frames(mut work, target, now, mut d)? }
+            let inst = view b.instructions[i]
+            if let Some(target) = fail_target(b, inst) { send_frames(mut work, target, now, mut d)? }
+            if inst.opcode == 5 {
+                if let GuardFact(k) = sources[int.widen(inst.operands.refs[0].id)] { now[k] = 1 }
+            }
         }
         let refs = view block.term.row.refs
         for j in 0u64 .. list.len(refs) {
             let r = view refs[j]
             if r.kind != EdgeRef && r.kind != BlockRef { continue }
-            if let Some(k) = split { now[k] = if j == 1 { 1u8 } else { 2u8 } }
-            send_frames(mut work, successor(b, r), now, mut d)?
+            let target = successor(b, r)
+            if block.term.opcode == 1 {
+                let mut arm = clone(now)
+                frame_condition(sources, refs[0].id, j == 1, 8, mut arm)
+                send_frames(mut work, target, arm, mut d)?
+            } else {
+                send_frames(mut work, target, now, mut d)?
+            }
         }
     }
     Ok(FrameGuards(tests: take tests, states: replace(mut work.incoming, list.new())))
 }
 
+fn frame_upper(constants: List[Option[u64]], z: u32, strict: bool, rhs: Option[u32], bound: Option[u64]) -> bool {
+    if rhs == Some(z) { return true }
+    let Some(cap) = bound else { return false }
+    let Some(upper) = constants[int.widen(z)] else { return false }
+    if strict { return upper > 0 && upper-1 <= cap }
+    upper <= cap
+}
+
 fn guarded_frame_le(raw: Bytes, b: LocalBody, g: FrameGuards, constants: List[Option[u64]],
-                    bi: u64, lhs: u32, rhs: Option[u32], bound: Option[u64]) -> bool {
+                    bi: u64, site: u64, lhs: u32, rhs: Option[u32], bound: Option[u64]) -> bool {
     if list.is_empty(g.states) || list.is_empty(g.states[bi]) { return false }
     for k in 0u64 .. list.len(g.tests) {
         let state = g.states[bi][k]
-        if state != 1 && state != 2 { continue }
-        let r = view b.instructions[g.tests[k]].operands.refs
+        let i = g.tests[k]
+        let inst = view b.instructions[i]
+        let r = view inst.operands.refs
         let op = raw[r[0].end]
+        if inst.opcode == 5 {
+            if state != 1 && (i < b.blocks[bi].insts.start || i >= site) { continue }
+            let result = r[0].id
+            let left = r[1].id
+            let right = r[2].id
+            if op == 0 || op == 11 {
+                if (lhs == left || lhs == right) && frame_upper(constants, result, false, rhs, bound) { return true }
+            } else {
+                if lhs != result && !(op == 1 && lhs == right) { continue }
+                if op != 4 && frame_upper(constants, left, false, rhs, bound) { return true }
+                if (op == 4 || op == 7 || op == 10) && frame_upper(constants, right, op == 4, rhs, bound) { return true }
+            }
+            continue
+        }
+        if state != 1 && state != 2 { continue }
         let test = if state == 1 { op } else {
             match op { 0 => 1u8, 1 => 0u8, 2 => 5u8, 3 => 4u8, 4 => 3u8, _ => 2u8 }
         }
@@ -80,11 +146,7 @@ fn guarded_frame_le(raw: Bytes, b: LocalBody, g: FrameGuards, constants: List[Op
         let swap = test >= 4 || (test == 0 && r[2].id == lhs)
         let a = if swap { r[2].id } else { r[1].id }
         let z = if swap { r[1].id } else { r[2].id }
-        if a != lhs { continue }
-        if rhs == Some(z) { return true }
-        let Some(cap) = bound else { continue }
-        let Some(upper) = constants[int.widen(z)] else { continue }
-        if upper <= cap || ((test == 2 || test == 4) && upper > 0 && upper-1 <= cap) { return true }
+        if a == lhs && frame_upper(constants, z, test == 2 || test == 4, rhs, bound) { return true }
     }
     false
 }
