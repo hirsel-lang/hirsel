@@ -85,9 +85,18 @@ fn startup_projection_checks_the_scoped_installed_provider() {
     let mut release = scoped_release(dir.path(), false);
     let mut export = release.serving(true, None, |_| ());
     let source = release.source();
+    crate::meter::trace::begin();
     let startup = dev_config::project(release.recipe(), &export, &source)
         .unwrap()
         .unwrap();
+    let lookups = crate::meter::trace::work("startup target package lookups");
+    assert!(lookups > 0 && lookups < export.addresses.len() as u64);
+    class_install::roles(&export, &release.recipe().toolchain, &source, None).unwrap();
+    assert_eq!(crate::meter::trace::work("class role package lookups"), 2);
+    assert!(matches!(
+        class_install::roles(&export, &[], &source, None),
+        Err(NativeStop::Entry(reason)) if reason == "Place requires one checked Runner `class_install_projection`"
+    ));
     assert!(matches!(
         startup.plan.dev_provider(),
         Some(DevProvider::Wire)
@@ -690,9 +699,11 @@ fn runtime_place_projection_reads_each_selected_pack_once() {
     )
     .unwrap();
     let loads = warm.source().pack_loads();
-    let mut order = vec![bodies[2], ContentHash::default(), bodies[0]];
+    let mut order = vec![bodies[2], ContentHash::default(), bodies[0], bodies[2]];
     let mut rows = crate::code_admission::ProjectionRows::default();
+    crate::meter::trace::begin();
     let mut export = warm.serving(true, Some((&mut order, &mut rows)), |module| module);
+    assert_eq!(crate::meter::trace::work("projection ordered members"), 2);
     assert_eq!(
         order,
         serving

@@ -85,13 +85,18 @@ pub(in super::super) fn project(
     let mut startup_targets = rustc_hash::FxHashSet::default();
     for (id, &address) in export.addresses.iter() {
         let path = &id.definition;
-        let runner = |name| crate::placement::runner_member(path, name, toolchain(&path.0.package));
-        if SERVING.into_iter().any(runner) || runner(STORE_HOSTED) {
-            if matches!(plan, StartupPlan::NoService) {
-                return Err(invalid("NoService reaches a serving function"));
-            }
-        } else if !BOOTSTRAPS.into_iter().any(runner) {
+        let name = path.0.name.as_str();
+        let serves = name == STORE_HOSTED || SERVING.contains(&name);
+        if !serves && !BOOTSTRAPS.contains(&name) {
             continue;
+        }
+        #[cfg(test)]
+        crate::meter::trace::count("startup target package lookups", 1);
+        if !crate::placement::runner_member(path, name, toolchain(&path.0.package)) {
+            continue;
+        }
+        if serves && matches!(plan, StartupPlan::NoService) {
+            return Err(invalid("NoService reaches a serving function"));
         }
         startup_targets.insert(address);
     }
@@ -132,8 +137,10 @@ pub(in super::super) fn project(
             };
             let target =
                 &module.instances[module.functions[target.index()].instance.index()].definition;
-            let callee =
-                |name| crate::placement::runner_member(target, name, toolchain(&target.0.package));
+            let callee = |name: &str| {
+                target.0.name == name
+                    && crate::placement::runner_member(target, name, toolchain(&target.0.package))
+            };
             let args = call
                 .args
                 .get(&body.pools.args)

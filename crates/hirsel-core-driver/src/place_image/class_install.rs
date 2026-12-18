@@ -181,19 +181,34 @@ pub(super) fn roles(
     source: &BodySource,
     memo: Option<&mut PreflightMemo>,
 ) -> Result<Roles, NativeStop> {
-    let checked = |id: &Identity| toolchain.binary_search(&id.definition.0.package).is_ok();
-    let one = |name: &str| {
-        let mut found = (serving.units.keys())
-            .filter(|id| crate::placement::runner_member(&id.definition, name, checked(id)));
-        match (found.next(), found.next()) {
-            (Some(id), None) => Ok(id.clone()),
-            _ => Err(NativeStop::Entry(format!(
-                "Place requires one checked Runner `{name}`"
-            ))),
+    let mut install = (None, false);
+    let mut prepare = (None, false);
+    for id in serving.units.keys() {
+        let path = &id.definition;
+        let name = path.0.name.as_str();
+        let (found, duplicate) = match name {
+            "class_install_projection" => &mut install,
+            "prepare_projection" => &mut prepare,
+            _ => continue,
+        };
+        #[cfg(test)]
+        crate::meter::trace::count("class role package lookups", 1);
+        if crate::placement::runner_member(
+            path,
+            name,
+            toolchain.binary_search(&path.0.package).is_ok(),
+        ) {
+            *duplicate |= found.replace(id).is_some();
         }
+    }
+    let one = |candidate, name| match candidate {
+        (Some(id), false) => Ok(Identity::clone(id)),
+        _ => Err(NativeStop::Entry(format!(
+            "Place requires one checked Runner `{name}`"
+        ))),
     };
-    let install = one("class_install_projection")?;
-    let prepare = one("prepare_projection")?;
+    let install = one(install, "class_install_projection")?;
+    let prepare = one(prepare, "prepare_projection")?;
     let refuse =
         |what: &str| NativeStop::Entry(format!("invalid Runner Prepare preflight: {what}"));
     let code = &serving.units[&prepare].code;

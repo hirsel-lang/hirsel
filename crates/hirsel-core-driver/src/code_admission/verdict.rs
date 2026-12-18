@@ -303,7 +303,6 @@ impl VerifiedRelease {
             held.reserve(&mut bodies, members.len())?;
             bodies.extend(members.iter().map(|member| member.body));
         }
-        bodies.sort_unstable();
         Ok(Some(bodies))
     }
 
@@ -313,9 +312,10 @@ impl VerifiedRelease {
     }
 
     fn runtime_place(&self, held: &Debit<'_>) -> Result<Option<RuntimePlace>, AdmissionError> {
-        let Some(bodies) = self.place_bodies_with(held)? else {
+        let Some(mut bodies) = self.place_bodies_with(held)? else {
             return Ok(None);
         };
+        bodies.sort_unstable();
         let recipe = self
             .serving_recipe_with_budget(held)?
             .expect("verified Place projection belongs to a Place");
@@ -395,7 +395,7 @@ impl VerifiedRelease {
         mut retained: Option<&mut ProjectionRows>,
     ) -> ExportClosure<M> {
         let serve_id = self.recipe.serve().map(|e| e.identity.clone());
-        let mut bodies: rustc_hash::FxHashMap<_, _> = self
+        let bodies: rustc_hash::FxHashMap<_, _> = self
             .recipe
             .bodies
             .iter()
@@ -403,15 +403,26 @@ impl VerifiedRelease {
             .map(|(i, code)| (code.body.hash, i))
             .collect();
         let mut members = Vec::with_capacity(bodies.len());
+        let mut positions = match &projection {
+            Projection::LazyServe(Some(order)) if !order.is_empty() => vec![None; bodies.len()],
+            _ => Vec::new(),
+        };
         let prior = retained.as_deref_mut().map(std::mem::take);
         let mut next = ProjectionRows::default();
+        if retained.is_some() {
+            next.0.reserve(groups.len());
+        }
         let mut rows: Vec<Option<Arc<[ProjectedMember]>>> = vec![None; self.groups.len()];
         let mut ordinals = Vec::new();
         for index in groups {
             ordinals.clear();
             for (i, member) in self.groups[index].members.iter().enumerate() {
-                let ordinal = bodies.remove(&member.body).expect("admitted member");
-                members.push((index, i, ordinal));
+                let ordinal = bodies[&member.body];
+                if positions.is_empty() {
+                    members.push((index, i, ordinal));
+                } else {
+                    positions[ordinal] = Some((index, i));
+                }
                 ordinals.push(ordinal);
             }
             let hash = self.group_hashes[index];
@@ -424,7 +435,7 @@ impl VerifiedRelease {
             }
             rows[index] = Some(row);
         }
-        drop((bodies, prior));
+        drop(prior);
         if let Some(retained) = retained {
             *retained = next;
         }
@@ -435,16 +446,21 @@ impl VerifiedRelease {
         // Other projections can do I/O in the callback even with lazy annexes.
         if let Projection::LazyServe(order) = projection {
             if let Some(order) = order {
-                if !order.is_empty() {
-                    let mut current = rustc_hash::FxHashMap::with_capacity_and_hasher(
-                        members.len(),
-                        Default::default(),
-                    );
-                    for row in members.drain(..) {
-                        current.insert(self.recipe.bodies[row.2].body.hash, row);
+                if !positions.is_empty() {
+                    for hash in order.iter() {
+                        if let Some(&ordinal) = bodies.get(hash)
+                            && let Some((index, i)) = positions[ordinal].take()
+                        {
+                            members.push((index, i, ordinal));
+                        }
                     }
-                    members.extend(order.iter().filter_map(|hash| current.remove(hash)));
-                    members.extend(current.into_values());
+                    crate::meter::trace::count("projection ordered members", members.len() as u64);
+                    members.extend(
+                        positions
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(ordinal, row)| row.map(|(index, i)| (index, i, ordinal))),
+                    );
                 }
                 members.sort_by(|a, b| self.bodies[a.2].identity.cmp(&self.bodies[b.2].identity));
                 order.clear();
@@ -461,6 +477,7 @@ impl VerifiedRelease {
         } else {
             members.sort_by_key(|&(_, _, ordinal)| self.recipe.bodies[ordinal].pack);
         }
+        drop(bodies);
         let mut bodies: Vec<_> = std::mem::take(&mut self.bodies)
             .into_iter()
             .map(Some)
