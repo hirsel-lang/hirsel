@@ -9,6 +9,10 @@ def main():
     core = HERE.parents[1] / "core/core"
     groups = [
         ("ADDRESS_CLASS", [(core, "core", "AddressClass")]),
+        ("DEQUE_RING", [(core, "deque", """
+            Deque new with_capacity vacant len is_empty capacity push_back push_back_within
+            get slot ring_slot pop_front grow relocate
+        """)]),
         ("NET_READBACK", [(core, "core", "TcpEffectiveOptions TxStage TxStamp")]),
         ("NET_ERRORS", [(core, "net", "OPTION_UNSUPPORTED RECORDING_UNSUPPORTED")]),
         ("NET_JOIN", [(core, "net", "Unjoined")]),

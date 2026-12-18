@@ -25,8 +25,8 @@ def emit(target, text, script):
 def declarations(module, names, root=STD):
     text = (root / f"{module}.hirsel").read_text()
     items = {}
-    for item in re.split(r"(?m)(?=^(?:pub |pkg |type |fn |const |//))", text):
-        match = re.match(r"(?:(?:pub|pkg|opaque|scoped) )*(?:type|fn|const) (\w+)", item)
+    for item in re.split(r"(?m)(?=^(?:pub |pkg |cold |type |fn |const |//))", text):
+        match = re.match(r"(?:(?:pub|pkg|cold|opaque|scoped) )*(?:type|fn|const) (\w+)", item)
         if match:
             name = match[1]
             if name in items:
