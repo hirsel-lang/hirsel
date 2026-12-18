@@ -71,9 +71,9 @@ def change(path, before, after):
     return capture({**FILES, path: FILES[path].replace(before, after)})
 
 
-def plan(cmd, files, *, pin=None, error=None):
+def plan(cmd, files, *, member="app", pin=None, error=None):
     data = capture(files)
-    result = subprocess.run([*cmd, "capture-paths", "--package", "app", pin or sha256(data).hexdigest()],
+    result = subprocess.run([*cmd, "capture-paths", "--package", member, pin or sha256(data).hexdigest()],
                             input=data, capture_output=True)
     if error is not None:
         assert (result.returncode, result.stdout, result.stderr) == (65, b"", error + b"\n"), result
@@ -103,6 +103,37 @@ def planning(cmd):
     for path in sources.decode().splitlines()[1:]:
         files[path] = FILES[path]
     assert files == FILES
+    # Genuine pkg_v1.Package at the supplied root with member ".".
+    plan(cmd, {k: v for k, v in files.items() if k.endswith((".hcfg", ".lock"))},
+         member=".", error=b"hirsel.hcfg:1: missing selected member")
+    plan(cmd, {"hirsel.hcfg": b'pkg_v1.Workspace(members: ["."])'},
+         error=b"hirsel.hcfg:1: expected direct member directory")
+    pkg_cfg = FILES["lib/hirsel.hcfg"].replace(b'lib.hirsel', b'main.hirsel')
+    pkg_lock = b'''// hirsel.lock: written by hirsel; do not edit.
+pkg_v1.Lock(
+    packages: [
+        ("local/math@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: ".",
+            ),
+            edges: [],
+        )),
+    ],
+)
+'''
+    assert plan(cmd, {"hirsel.hcfg": pkg_cfg}, member=".") == b"manifests\nhirsel.lock\n"
+    assert plan(cmd, {"hirsel.hcfg": pkg_cfg, "hirsel.lock": pkg_lock}, member=".") == b"sources\nmain.hirsel\n"
+    plan(cmd, {"hirsel.hcfg": pkg_cfg, "hirsel.lock": pkg_lock, "./hirsel.hcfg": pkg_cfg},
+         member=".", error=b"unclaimed captured file")
+    plan(cmd, {"hirsel.hcfg": pkg_cfg, "hirsel.lock": pkg_lock},
+         member="other", error=b"hirsel.hcfg:1: missing selected member")
+    plan(cmd, {"hirsel.hcfg": pkg_cfg, "hirsel.lock": b""},
+         member=".", error=b"hirsel.lock:1: frozen member lock mismatch")
+    plan(cmd, {
+        "hirsel.hcfg": pkg_cfg.replace(b"dependencies: []", b'dependencies: [("x", Path(package: "local/x", major: 1, path: "../x", authority: []))]'),
+        "hirsel.lock": pkg_lock,
+    }, member=".", error=b"hirsel.lock:1: missing frozen dependency local/x@1")
     return capture(files)
 
 

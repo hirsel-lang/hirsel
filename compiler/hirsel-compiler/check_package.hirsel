@@ -993,14 +993,45 @@ type MemberPlan {
     authority: List[u32]
 }
 
-fn member_dirs(mut files: Map[String, Bytes]) -> Result[List[String], String] {
-    Ok(workspace_dirs(captured_file(mut files, "hirsel.hcfg")?) ?=> |why| "hirsel.hcfg:1: \(why)")
+fn is_pkg_v1_kind(data: Bytes, kind: String) -> bool {
+    let Ok(take doc) = source.hcfg.read(clone(data), source.hcfg.limits()) else { return false }
+    let root = source.hcfg.root()
+    if !cfg_is(doc, root, source.hcfg.ROOT, "pkg_v1") { return false }
+    let mut left = 2u32
+    let mut i: u64 = int.widen(source.hcfg.node(doc, root).token.index)
+    while left > 0 {
+        i += 1
+        if i >= list.len(doc.tokens) { return false }
+        let t = doc.tokens[i]
+        if t.kind != source.lex.COMMENT && t.kind != source.lex.DOC { left -= 1 }
+    }
+    source.lex.spelled(doc.source, doc.tokens[i].span, kind)
 }
 
-// The selected closure of the workspace. In `test_mode` a member's test edges need
-// `hirsel.test.lock`, checked here when `test_lock` holds, and only `dir`'s tests bind them.
-fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String, test_mode: bool, test_lock: bool, check_only: bool) -> Result[MemberPlan, String] {
-    let rows = workspace_members(dirs, mut files, dir, test_mode, check_only)?
+fn member_file(dir: String, path: String) -> String {
+    if dir == "." { clone(path) } else { "\(dir)/\(path)" }
+}
+
+type RootManifest = WorkspaceRoot(List[String]) | PackageRoot(Bytes)
+
+fn read_root_manifest(mut files: Map[String, Bytes]) -> Result[RootManifest, String] {
+    let data = captured_file(mut files, "hirsel.hcfg")?
+    if is_pkg_v1_kind(data, "Package") {
+        return Ok(PackageRoot(take data))
+    }
+    Ok(WorkspaceRoot(workspace_dirs(take data) ?=> |why| "hirsel.hcfg:1: \(why)"))
+}
+
+// The selected closure of the workspace (or single root pkg_v1.Package at `.`).
+// In `test_mode` a member's test edges need `hirsel.test.lock`, checked here when
+// `test_lock` holds, and only `dir`'s tests bind them.
+fn member_plan(take root: RootManifest, mut files: Map[String, Bytes], dir: String, test_mode: bool, test_lock: bool, check_only: bool) -> Result[MemberPlan, String] {
+    let rows = match take root {
+        WorkspaceRoot(take dirs) => workspace_members(dirs, mut files, dir, test_mode, check_only)?,
+        PackageRoot(take data) => [
+            local_member(".", take data, dir == ".", test_mode, check_only) ?=> |why| "hirsel.hcfg:1: \(why)",
+        ],
+    }
     let mut by_id: Map[String, u64] = map.new()
     for i in 0u64 .. list.len(rows) { map.insert(mut by_id, clone(rows[i].id), i) }
     frozen_lock(rows, by_id, mut files, "hirsel.lock", false)?
@@ -1025,14 +1056,15 @@ fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String, t
     let mut needs_std = false
     for p in order {
         let row = view rows[p - 2]
-        if !check_only && row.restricted { return Error("\(row.dir)/hirsel.hcfg:1: nonempty Path authority in closure") }
+        let cfg = member_file(row.dir, "hirsel.hcfg")
+        if !check_only && row.restricted { return Error("\(cfg):1: nonempty Path authority in closure") }
         for edge in row.edges {
-            if edge.kind == EDGE_PUBLISHED { return Error("\(row.dir)/hirsel.hcfg:1: expected Path or Toolchain binding") }
+            if edge.kind == EDGE_PUBLISHED { return Error("\(cfg):1: expected Path or Toolchain binding") }
             if edge.kind == EDGE_TOOLCHAIN {
-                if edge.id != "std@1" { return Error("\(row.dir)/hirsel.hcfg:1: unsupported toolchain binding") }
+                if edge.id != "std@1" { return Error("\(cfg):1: unsupported toolchain binding") }
                 needs_std = true
             } else {
-                if edge.unsupported_auth { return Error("\(row.dir)/hirsel.hcfg:1: unsupported member capability") }
+                if edge.unsupported_auth { return Error("\(cfg):1: unsupported member capability") }
                 if check_only {
                     if let Some(j) = map.get(by_id, edge.id) {
                         let k = j + 2
@@ -1045,12 +1077,12 @@ fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String, t
         if p == head + 2 {
             if test_mode {
                 for edge in row.test_edges {
-                    if edge.kind == EDGE_PUBLISHED { return Error("\(row.dir)/hirsel.hcfg:1: expected Path or Toolchain binding") }
+                    if edge.kind == EDGE_PUBLISHED { return Error("\(cfg):1: expected Path or Toolchain binding") }
                     if edge.kind == EDGE_TOOLCHAIN {
-                        if edge.id != "std@1" { return Error("\(row.dir)/hirsel.hcfg:1: unsupported toolchain binding") }
+                        if edge.id != "std@1" { return Error("\(cfg):1: unsupported toolchain binding") }
                         needs_std = true
                     } else {
-                        if edge.unsupported_auth { return Error("\(row.dir)/hirsel.hcfg:1: unsupported member capability") }
+                        if edge.unsupported_auth { return Error("\(cfg):1: unsupported member capability") }
                         if check_only {
                             if let Some(j) = map.get(by_id, edge.id) {
                                 let k = j + 2
@@ -1067,25 +1099,32 @@ fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String, t
     Ok(MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, tested: tested, authority: take authority))
 }
 
-/// Plan the next capture from the workspace alone or from all manifests and the lock.
+/// Plan the next capture from the root manifest alone or from all manifests and the lock.
 pub fn capture_paths(raw: Bytes, dir: String, test_mode: bool) -> Result[String, String] {
     let mut files = capture_files(raw)?
-    let dirs = member_dirs(mut files)?
+    let root = read_root_manifest(mut files)?
     let mut paths: List[String] = list.new()
     let mut out = "manifests\nhirsel.lock\n"
     if map.len(files) == 0 {
-        for name in dirs { list.push(mut paths, "\(name)/hirsel.hcfg") }
+        match take root {
+            WorkspaceRoot(take dirs) => {
+                for name in dirs { list.push(mut paths, "\(name)/hirsel.hcfg") }
+            }
+            PackageRoot(take data) => {
+                let _ = local_member(".", take data, true, test_mode, true) ?=> |why| "hirsel.hcfg:1: \(why)"
+            }
+        }
     } else {
-        let plan = member_plan(dirs, mut files, dir, test_mode, false, true)?
+        let plan = member_plan(take root, mut files, dir, test_mode, false, true)?
         if map.len(files) != 0 { return Error("unclaimed captured file") }
         out = if plan.needs_std { "sources std@1\n" } else { "sources\n" }
         if test_mode && plan.tested { list.push(mut paths, "hirsel.test.lock") }
         for row in plan.rows {
-            for (path, _) in row.sources { list.push(mut paths, "\(row.dir)/\(path)") }
+            for (path, _) in row.sources { list.push(mut paths, member_file(row.dir, path)) }
         }
         if test_mode {
             let head_row = view plan.rows[plan.head]
-            for (path, _) in head_row.test_sources { list.push(mut paths, "\(head_row.dir)/\(path)") }
+            for (path, _) in head_row.test_sources { list.push(mut paths, member_file(head_row.dir, path)) }
         }
     }
     list.sort_ordered(mut paths)
@@ -1111,9 +1150,9 @@ pub fn member_test_list_input(raw: Bytes, dir: String, standard: Bytes) -> Resul
 
 fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool, check_only: bool) -> Result[MemberInput, String] {
     let mut files = capture_files(raw)?
-    let dirs = member_dirs(mut files)?
+    let root = read_root_manifest(mut files)?
     let MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, authority: take authority, ..) =
-        member_plan(dirs, mut files, dir, test_mode, test_mode, check_only)?
+        member_plan(take root, mut files, dir, test_mode, test_mode, check_only)?
     let (module, function, streams, root_limit) = if test_mode {
         let empty: List[String] = list.new()
         (take empty, string.new(), rows[head].test_streams, rows[head].test_root_limit)
@@ -1129,7 +1168,7 @@ fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool, 
     for p in order {
         let row = view rows[p - 2]
         for (path, parts) in row.sources {
-            let name = "\(row.dir)/\(path)"
+            let name = member_file(row.dir, path)
             let data = captured_file(mut files, name)?
             if !active { continue }
             list.push(mut units, source.syntax.Unit(
@@ -1139,7 +1178,7 @@ fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool, 
         }
         if test_mode && p == head + 2 {
             for (path, parts) in row.test_sources {
-                let name = "\(row.dir)/\(path)"
+                let name = member_file(row.dir, path)
                 let data = captured_file(mut files, name)?
                 list.push(mut units, source.syntax.Unit(
                     name: take name, package: int.narrow(p), module: clone(parts), start: list.len(text), len: list.len(data),
