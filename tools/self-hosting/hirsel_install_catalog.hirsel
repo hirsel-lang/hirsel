@@ -1,0 +1,561 @@
+pub type Lookup =
+    Authorization
+    | TagKey(String)
+    | RecordKey(Inline[u8, 32])
+    | PointerKey(String)
+
+pub fn published_path(key: Lookup) -> (String, Option[String]) {
+    match key {
+        PointerKey(name) if name == "pre" || name == "stable" || name == "latest" =>
+            ("channels", Some(clone(name))),
+        Authorization => ("keys", None),
+        RecordKey(d) => ("records/\(hex32(d))", None),
+        TagKey(t) => ("tags/\(t)", None),
+        PointerKey(name) if name == "canary" || name == "nightly" => ("rolling/\(name)", None),
+        PointerKey(name) => match std.string.strip_prefix(name, "commit:") {
+            Some(oid) => ("commits/\(oid)", None),
+            None => ("series/\(name)", None),
+        },
+    }
+}
+
+pub fn statement_limit(slot: Option[String]) -> u64 {
+    match slot {
+        Some(_) => 3 * ENVELOPE_LIMIT + 1024,
+        None => ENVELOPE_LIMIT,
+    }
+}
+
+fn encode_plus(text: String) -> String {
+    let mut out = string.new()
+    string.push_replaced(mut out, text, "+", "%2B")
+    take out
+}
+
+pub fn catalog_url(
+    base: String,
+    key: Lookup,
+) -> Result[(String, Option[String]), client.release_download.Refusal] {
+    let Https(origin) = client.release_download.mirror(base)? else {
+        return Error(InvalidInput)
+    }
+    let (path, slot) = published_path(key)
+    Ok(("\(origin)/\(encode_plus(path)).json", take slot))
+}
+
+fn extract_statement(
+    take raw: Bytes,
+    slot: Option[String],
+) -> Result[Option[Bytes], client.release_download.Refusal] {
+    match slot {
+        Some(name) => channel_envelope(raw, name),
+        None => Ok(Some(take raw)),
+    }
+}
+
+/// Fetch one catalog statement over HTTPS using the checked release client.
+/// Never sends credentials; 404 returns `Ok(None)`.
+pub fn fetch_statement(
+    scope: client.client_scope.Scope,
+    base: String,
+    trust: Trust,
+    key: Lookup,
+    authorize: fn(client.client.Route, String) -> Option[client.client.Route],
+) -> Result[Option[Bytes], client.release_download.Refusal] waits {
+    let (url, slot) = catalog_url(base, key)?
+    let limit = statement_limit(clone(slot))
+    let net = client.release_download.Network(
+        scope,
+        base: Mirror(clone(base)),
+        authority: client.client_scope.Route(
+            target: Release(clone(url)),
+            proxy: None,
+            trust: clone(trust),
+        ),
+        authorize,
+    )
+    let raw = match client.release_download.request(net, url, None, limit) {
+        Ok(take data) => take data,
+        Error(ReleaseMissing) => return Ok(None),
+        Error(take e) => return Error(take e),
+    }
+    extract_statement(take raw, take slot)
+}
+
+fn open_relative_regular(
+    root: Dir,
+    rel: String,
+) -> Result[Option[HostFile], client.release_download.Refusal] waits {
+    let raw = string.as_bytes(rel)
+    let mut dir = root
+    let mut start = 0u64
+    loop {
+        match list.find_byte(raw, start, list.len(raw), b'/') {
+            Some(slash) => {
+                let part = clone(string.slice(rel, start, slash))
+                let comp = host.component(string.into_bytes(take part)) ?=> |_| InvalidInput
+                dir = match host.narrow_component(dir, comp) {
+                    Ok(d) => d,
+                    Error(NotFound) => return Ok(None),
+                    Error(e) => return Error(Filesystem(e)),
+                }
+                start = slash + 1
+            },
+            None => {
+                let leaf = clone(string.slice(rel, start, list.len(raw)))
+                let comp = host.component(string.into_bytes(take leaf)) ?=> |_| InvalidInput
+                return match host.open_regular(dir, comp) {
+                    Ok(take f) => Ok(Some(take f)),
+                    Error(NotFound) => Ok(None),
+                    Error(e) => Error(Filesystem(e)),
+                }
+            },
+        }
+    }
+}
+
+fn read_bounded(
+    mut file: HostFile,
+    limit: u64,
+) -> Result[Bytes, client.release_download.Refusal] waits {
+    let stat = host.stat_file(mut file) ?=> Filesystem
+    let File = stat.kind else {
+        return Error(Integrity("expected regular file"))
+    }
+    if stat.size > limit {
+        return Error(Integrity("statement exceeds its size limit"))
+    }
+    let mut out: Bytes = list.with_capacity(stat.size + 1)
+    while (host.read(mut file, mut out) ?=> Filesystem) != 0 {
+        if list.len(out) > limit {
+            return Error(Integrity("statement exceeds its size limit"))
+        }
+    }
+    Ok(take out)
+}
+
+/// Offline directory catalog mirror (`Mirror` in catalog.rs). Refuses symlinks and oversize files.
+pub fn mirror_statement(
+    root: Dir,
+    key: Lookup,
+) -> Result[Option[Bytes], client.release_download.Refusal] waits {
+    let (path, slot) = published_path(key)
+    let limit = statement_limit(clone(slot))
+    let Some(take f) = open_relative_regular(root, "\(path).json")? else {
+        return Ok(None)
+    }
+    let mut file = take f
+    let raw = read_bounded(mut file, limit)?
+    extract_statement(take raw, take slot)
+}
+
+pub type Selector =
+    ExactSel(Tag)
+    | SeriesSel(u64, u64)
+    | StableSel
+    | PreSel
+    | CanarySel
+    | NightlySel
+    | LatestSel
+    | CommitSel(String)
+
+pub fn parse_selector(text: String) -> Result[Selector, client.release_download.Refusal] {
+    if text == "stable" { return Ok(StableSel) }
+    if text == "pre" { return Ok(PreSel) }
+    if text == "canary" { return Ok(CanarySel) }
+    if text == "nightly" { return Ok(NightlySel) }
+    if text == "latest" { return Ok(LatestSel) }
+    if let Some(oid) = std.string.strip_prefix(text, "commit:") {
+        if is_hex(clone(oid), 40, true) {
+            return Ok(CommitSel(clone(oid)))
+        }
+        return Error(InvalidInput)
+    }
+    if let Some(tag) = parse_tag(text) {
+        return Ok(ExactSel(take tag))
+    }
+    let raw = string.as_bytes(text)
+    if let Some(dot) = list.find_byte(raw, 0, list.len(raw), b'.') {
+        if !option.is_some(list.find_byte(raw, dot + 1, list.len(raw), b'.')) {
+            if let (Some(a), Some(b)) = (
+                parse_u64_strict(clone(string.slice(text, 0, dot))),
+                parse_u64_strict(clone(string.slice(text, dot + 1, list.len(raw)))),
+            ) {
+                return Ok(SeriesSel(a, b))
+            }
+        }
+    }
+    Error(InvalidInput)
+}
+
+pub fn selector_name(sel: Selector) -> String {
+    match sel {
+        ExactSel(tag) => clone(tag.canonical),
+        SeriesSel(a, b) => "\(a).\(b)",
+        StableSel => "stable",
+        PreSel => "pre",
+        CanarySel => "canary",
+        NightlySel => "nightly",
+        LatestSel => "latest",
+        CommitSel(oid) => "commit:\(oid)",
+    }
+}
+
+pub fn selector_matches(sel: Selector, tag: Tag, commit: String) -> bool {
+    let c = class_of_tag(tag)
+    match sel {
+        ExactSel(w) => w.canonical == tag.canonical,
+        SeriesSel(maj, min) => class_name(c) == "stable" && tag.major == maj && tag.minor == min,
+        StableSel => class_name(c) == "stable",
+        PreSel => class_name(c) == "pre",
+        CanarySel => class_name(c) == "canary" && valid_tag(tag),
+        NightlySel => class_name(c) == "nightly" && valid_tag(tag),
+        LatestSel => !is_rolling(c),
+        CommitSel(oid) => oid == commit,
+    }
+}
+
+pub type Channel = DefaultCh | LatestCh | CanaryCh | NightlyCh | ExactCh(Tag)
+
+pub fn select_channel(
+    take version: Option[String],
+    take channel: Option[String],
+) -> Result[Channel, client.release_download.Refusal] {
+    match (take version, take channel) {
+        (Some(_), Some(_)) => Error(InvalidInput),
+        (Some(v), None) => match parse_tag(v) {
+            Some(tag) => Ok(ExactCh(take tag)),
+            None => Error(InvalidInput),
+        },
+        (None, None) => Ok(DefaultCh),
+        (None, Some(name)) => {
+            if name == "latest" { Ok(LatestCh) }
+            else if name == "canary" { Ok(CanaryCh) }
+            else if name == "nightly" { Ok(NightlyCh) }
+            else { Error(InvalidInput) }
+        },
+    }
+}
+
+pub fn channel_name(ch: Channel) -> String {
+    match ch {
+        DefaultCh => "default",
+        LatestCh => "latest",
+        CanaryCh => "canary",
+        NightlyCh => "nightly",
+        ExactCh(_) => "exact",
+    }
+}
+
+pub type Checkpoint {
+    sequence: u64,
+    expires: u64,
+    envelope: Inline[u8, 32],
+}
+
+pub type Release {
+    tag: Tag,
+    commit: String,
+    record: Inline[u8, 32],
+    archive: Inline[u8, 32],
+    size: u64,
+    host: String,
+    targets: List[String],
+    launcher_asset: Option[(String, Inline[u8, 32])],
+    envelope: Bytes,
+}
+
+pub fn host_release(
+    record: Record,
+    digest: Inline[u8, 32],
+    host_name: String,
+    required_targets: List[String],
+    envelope: Bytes,
+) -> Result[Release, client.release_download.Refusal] {
+    let mut found: Option[HostEntry] = None
+    for h in record.hosts {
+        if h.host == host_name {
+            found = Some(clone(h))
+        }
+    }
+    let Some(row) = take found else {
+        return Error(UnsupportedHost)
+    }
+    for req in required_targets {
+        let mut present = false
+        for t in row.targets {
+            if t == req { present = true }
+        }
+        if !present {
+            return Error(InvalidInput)
+        }
+    }
+    let mut launcher: Option[(String, Inline[u8, 32])] = None
+    for a in row.assets {
+        if let LauncherAsset = a.role {
+            launcher = Some((clone(a.name), a.sha256))
+        }
+    }
+    Ok(Release(
+        tag: clone(record.tag),
+        commit: clone(record.commit),
+        record: digest,
+        archive: row.sha256,
+        size: row.size,
+        host: clone(row.host),
+        targets: clone(row.targets),
+        launcher_asset: take launcher,
+        envelope: clone(envelope),
+    ))
+}
+
+fn read_state_file(
+    state: Dir,
+    name: String,
+) -> Result[Option[Bytes], client.release_download.Refusal] waits {
+    let comp = host.component(string.into_bytes(clone(name))) ?=> |_| InvalidInput
+    match host.open_regular(state, comp) {
+        Ok(take f) => {
+            let mut file = take f
+            Ok(Some(read_bounded(mut file, ENVELOPE_LIMIT)?))
+        },
+        Error(NotFound) => Ok(None),
+        Error(e) => Error(Filesystem(e)),
+    }
+}
+
+/// True when `candidate` and the cached `prior_digest` represent the same
+/// release (identical record digest, or schema 3 host-append in either order).
+pub fn same_release(
+    state: Dir,
+    candidate: Release,
+    prior_digest: Inline[u8, 32],
+) -> Result[bool, client.release_download.Refusal] waits {
+    if candidate.record == prior_digest {
+        return Ok(true)
+    }
+    let prior_hex = hex32(prior_digest)
+    let Some(tag_bytes) = read_state_file(state, "record-\(prior_hex).tag")? else {
+        return Ok(false)
+    }
+    let Ok(tag_json) = string.from_utf8(take tag_bytes) else {
+        return Error(Integrity("invalid cached release tag"))
+    }
+    let tag_fmt: std.json.Format[String] = result.unwrap(std.json.interop(RejectUnknown))
+    let prior_tag = std.json.from_string_in_scope(tag_fmt, tag_json)
+        ?=> |_| Integrity("invalid cached release tag")
+    if prior_tag != candidate.tag.canonical {
+        return Ok(false)
+    }
+    let Some(before_bytes) = read_state_file(state, "record-\(prior_hex).json")? else {
+        return Error(Integrity("missing cached release record"))
+    }
+    let before = record_cached(before_bytes, candidate.tag, prior_digest)?
+    let cand = record_cached(candidate.envelope, candidate.tag, candidate.record)?
+    Ok(record_appends(cand, before) || record_appends(before, cand))
+}
+
+/// Resolve an exact tag (optionally pinned to `digest` and `selector`) from
+/// cache first, then remote if `!offline`.
+pub fn resolve_exact(
+    trust: ReleaseTrust,
+    host_name: String,
+    targets: List[String],
+    tag: Tag,
+    expected: Option[Inline[u8, 32]],
+    selector: Option[Selector],
+    offline: bool,
+    read_cached: scoped fn(Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits,
+    read_remote: scoped fn(Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits,
+) -> Result[Release, client.release_download.Refusal] waits {
+    let key = match expected {
+        Some(d) => RecordKey(d),
+        None => TagKey(clone(tag.canonical)),
+    }
+    let raw = match read_cached(clone(key))? {
+        Some(take b) => take b,
+        None => {
+            if offline {
+                return Error(ReleaseMissing)
+            }
+            match read_remote(key)? {
+                Some(take b) => take b,
+                None => return Error(ReleaseMissing),
+            }
+        },
+    }
+    let (rec, digest) = open_record(trust, clone(raw), tag, expected)?
+    if let Some(sel) = selector {
+        if !selector_matches(sel, rec.tag, rec.commit) {
+            return Error(Integrity("release record differs from the pinned request"))
+        }
+    }
+    host_release(take rec, digest, host_name, targets, raw)
+}
+
+/// Resolve a named pointer with checkpoint replay and monotonic sequence enforcement.
+pub fn resolve_pointer(
+    trust: ReleaseTrust,
+    host_name: String,
+    targets: List[String],
+    name: String,
+    now: u64,
+    offline: bool,
+    previous: Option[Checkpoint],
+    read_cached: scoped fn(Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits,
+    read_remote: scoped fn(Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits,
+    advance: scoped fn(Checkpoint, Bytes, Release) -> Result[(), client.release_download.Refusal] waits,
+) -> Result[Option[Release], client.release_download.Refusal] waits {
+    let use_cached = offline || match previous {
+        Some(p) => now < p.expires,
+        None => false,
+    }
+    let raw_opt = if use_cached {
+        read_cached(PointerKey(clone(name)))?
+    } else {
+        read_remote(PointerKey(clone(name)))?
+    }
+    let Some(raw) = take raw_opt else {
+        return Ok(None)
+    }
+    let env_digest = std.sha256.hash(raw)
+    let prior_seq = match previous {
+        None => 0u64,
+        Some(p) => if use_cached && p.envelope == env_digest {
+            if p.sequence > 0 { p.sequence - 1 } else { 0u64 }
+        } else {
+            p.sequence
+        },
+    }
+    let ptr = open_pointer(trust, clone(raw), name, now, prior_seq)?
+    let next_cp = Checkpoint(sequence: ptr.sequence, expires: ptr.expires, envelope: env_digest)
+    let same_cp = match previous {
+        Some(p) => p.sequence == next_cp.sequence
+            && p.expires == next_cp.expires
+            && p.envelope == next_cp.envelope,
+        None => false,
+    }
+    if use_cached && !same_cp {
+        return Error(Integrity("cached pointer differs from local checkpoint"))
+    }
+    let rel = resolve_exact(
+        trust,
+        host_name,
+        targets,
+        ptr.tag,
+        Some(ptr.record_sha256),
+        None,
+        offline,
+        read_cached,
+        read_remote,
+    )?
+    if let Some(oid) = std.string.strip_prefix(name, "commit:") {
+        if oid != rel.commit {
+            return Error(Integrity("pointer commit mismatch"))
+        }
+    }
+    if !same_cp {
+        advance(next_cp, raw, clone(rel))?
+    }
+    Ok(Some(take rel))
+}
+
+/// Resolve a bootstrap Channel (`default` tries `stable`, then `latest`).
+pub fn resolve_bootstrap(
+    trust: ReleaseTrust,
+    host_name: String,
+    targets: List[String],
+    channel: Channel,
+    now: u64,
+    offline: bool,
+    get_checkpoint: scoped fn(String) -> Result[Option[Checkpoint], client.release_download.Refusal] waits,
+    read_cached: scoped fn(Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits,
+    read_remote: scoped fn(Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits,
+    advance: scoped fn(String, Checkpoint, Bytes, Release) -> Result[(), client.release_download.Refusal] waits,
+) -> Result[Release, client.release_download.Refusal] waits {
+    match channel {
+        ExactCh(tag) => resolve_exact(
+            trust,
+            host_name,
+            targets,
+            tag,
+            None,
+            None,
+            offline,
+            read_cached,
+            read_remote,
+        ),
+        CanaryCh => resolve_channel_pointer(
+            trust, host_name, targets, "canary", now, offline,
+            get_checkpoint, read_cached, read_remote, advance,
+        ),
+        NightlyCh => resolve_channel_pointer(
+            trust, host_name, targets, "nightly", now, offline,
+            get_checkpoint, read_cached, read_remote, advance,
+        ),
+        LatestCh => resolve_channel_pointer(
+            trust, host_name, targets, "latest", now, offline,
+            get_checkpoint, read_cached, read_remote, advance,
+        ),
+        DefaultCh => {
+            let prev = get_checkpoint("stable")?
+            let stable = resolve_pointer(
+                trust,
+                host_name,
+                targets,
+                "stable",
+                now,
+                offline,
+                prev,
+                read_cached,
+                read_remote,
+                scoped fn(cp: Checkpoint, b: Bytes, r: Release) -> Result[(), client.release_download.Refusal] waits {
+                    advance("stable", cp, b, r)
+                },
+            )?
+            if let Some(take rel) = take stable {
+                return Ok(take rel)
+            }
+            if option.is_some(prev) {
+                return Error(ReleaseMissing)
+            }
+            resolve_channel_pointer(
+                trust, host_name, targets, "latest", now, offline,
+                get_checkpoint, read_cached, read_remote, advance,
+            )
+        },
+    }
+}
+
+fn resolve_channel_pointer(
+    trust: ReleaseTrust,
+    host_name: String,
+    targets: List[String],
+    name: String,
+    now: u64,
+    offline: bool,
+    get_checkpoint: scoped fn(String) -> Result[Option[Checkpoint], client.release_download.Refusal] waits,
+    read_cached: scoped fn(Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits,
+    read_remote: scoped fn(Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits,
+    advance: scoped fn(String, Checkpoint, Bytes, Release) -> Result[(), client.release_download.Refusal] waits,
+) -> Result[Release, client.release_download.Refusal] waits {
+    let prev = get_checkpoint(name)?
+    let found = resolve_pointer(
+        trust,
+        host_name,
+        targets,
+        name,
+        now,
+        offline,
+        prev,
+        read_cached,
+        read_remote,
+        scoped fn(cp: Checkpoint, b: Bytes, r: Release) -> Result[(), client.release_download.Refusal] waits {
+            advance(name, cp, b, r)
+        },
+    )?
+    match take found {
+        Some(take rel) => Ok(take rel),
+        None => Error(ReleaseMissing),
+    }
+}

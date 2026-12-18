@@ -1,0 +1,242 @@
+fn describe(why: client.release_download.Refusal) -> String {
+    match why {
+        InvalidInput => "invalid",
+        UnsupportedHost => "unsupported",
+        ReleaseMissing => "missing",
+        Integrity(detail) => "integrity \(detail)",
+        Unavailable(detail) => "unavailable \(detail)",
+        Interrupted => "interrupted",
+        Filesystem(_) => "filesystem",
+    }
+}
+
+fn refuse_redirect(_initial: client.client.Route, _url: String) -> Option[client.client.Route] {
+    None
+}
+
+fn read_root(dir: Dir) -> Inline[u8, 32] waits {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.file.read(dir, mut raw, "root.pub"))
+    assert(list.len(raw) == 32)
+    let mut key: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 { key[i] = raw[i] }
+    key
+}
+
+fn check_unit() {
+    let rc2 = option.unwrap(catalog.parse_tag("1.1.0-rc.2"))
+    let rc10 = option.unwrap(catalog.parse_tag("1.1.0-rc.10"))
+    let rel = option.unwrap(catalog.parse_tag("1.1.0"))
+    let b2 = option.unwrap(catalog.parse_tag("1.1.0-rc.10+2"))
+    let b10 = option.unwrap(catalog.parse_tag("1.1.0-rc.10+10"))
+    assert(catalog.cmp_precedence(rc10, rc2) > 0)
+    assert(catalog.cmp_precedence(rel, rc10) > 0)
+    assert(catalog.cmp_precedence(b2, b10) == 0)
+    let floor = option.unwrap(catalog.parse_tag("v0.5.0"))
+    let old = option.unwrap(catalog.parse_tag("v0.4.9"))
+    let Error(Integrity(_)) = catalog.check_pin_floor(old, floor) else { fail("floor accepted") }
+    assert(result.is_ok(catalog.check_pin_floor(floor, floor)))
+    let Error(InvalidInput) = catalog.select_channel(Some("v1.0.0"), Some("latest")) else {
+        fail("mutex failed")
+    }
+    let Error(InvalidInput) = catalog.select_channel(None, Some("bogus")) else {
+        fail("bogus channel accepted")
+    }
+    let Ok(series) = catalog.parse_selector("1.2") else { fail("series") }
+    let t123 = option.unwrap(catalog.parse_tag("v1.2.3"))
+    let t123pre = option.unwrap(catalog.parse_tag("v1.2.3-rc.1"))
+    assert(catalog.selector_matches(series, t123, "a"))
+    assert(!catalog.selector_matches(series, t123pre, "a"))
+}
+
+fn report(out: Stdout, result_text: Result[String, client.release_download.Refusal]) -> Result[(), Exit] waits {
+    match result_text {
+        Ok(text) => result.unwrap(stdout.write(out, "\(text)\n")),
+        Error(why) => {
+            result.unwrap(stdout.write(out, "\(describe(why))\n"))
+            return Error(Exit(status: 1))
+        },
+    }
+    Ok(())
+}
+
+fn run_offline(dir: Dir, argv: Args) -> Result[String, client.release_download.Refusal] waits {
+    let action = option.unwrap(args.get(argv, 0))
+    if action == "unit" {
+        check_unit()
+        return Ok("unit ok")
+    }
+    let root_key = read_root(dir)
+    let cat_dir = host.open_dir(dir, "catalog") ?=> Filesystem
+    if action == "trust" {
+        let prev_arg = option.unwrap(args.get(argv, 1))
+        let prev: u64 = result.unwrap(int.parse(prev_arg))
+        let Some(raw) = catalog.mirror_statement(cat_dir, Authorization)? else {
+            return Error(ReleaseMissing)
+        }
+        let trust = catalog.trust_update(root_key, raw, prev)?
+        return Ok("seq \(trust.sequence)")
+    }
+    let Some(keys_raw) = catalog.mirror_statement(cat_dir, Authorization)? else {
+        return Error(ReleaseMissing)
+    }
+    let trust = catalog.trust_update(root_key, keys_raw, 0)?
+    if action == "mirror-bootstrap" {
+        let ch_name = option.unwrap(args.get(argv, 1))
+        let now_arg = option.unwrap(args.get(argv, 2))
+        let prev_arg = option.unwrap(args.get(argv, 3))
+        let now: u64 = result.unwrap(int.parse(now_arg))
+        let prev_seq: u64 = result.unwrap(int.parse(prev_arg))
+        let ch = if ch_name == "default" {
+            catalog.DefaultCh
+        } else {
+            catalog.select_channel(None, Some(clone(ch_name)))?
+        }
+        let prev_cp = if prev_seq == 0 {
+            None
+        } else {
+            Some(catalog.Checkpoint(sequence: prev_seq, expires: now - 1, envelope: [0; 32]))
+        }
+        let mut advanced = 0u64
+        let rel = catalog.resolve_bootstrap(
+            trust,
+            "x86_64-unknown-linux-gnu",
+            [],
+            ch,
+            now,
+            false,
+            scoped fn(_name: String) -> Result[Option[catalog.Checkpoint], client.release_download.Refusal] waits {
+                Ok(prev_cp)
+            },
+            scoped fn(_k: catalog.Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits {
+                Ok(None)
+            },
+            scoped fn(k: catalog.Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits {
+                catalog.mirror_statement(cat_dir, k)
+            },
+            scoped fn(
+                _name: String,
+                cp: catalog.Checkpoint,
+                _raw: Bytes,
+                _r: catalog.Release,
+            ) -> Result[(), client.release_download.Refusal] waits {
+                advanced = cp.sequence
+                Ok(())
+            },
+        )?
+        let has_launcher = option.is_some(rel.launcher_asset)
+        return Ok("\(rel.tag.canonical) \(advanced) \(has_launcher)")
+    }
+    assert(action == "same-release")
+    let tag_arg = option.unwrap(args.get(argv, 1))
+    let tag = option.unwrap(catalog.parse_tag(tag_arg))
+    let prior_hex = option.unwrap(args.get(argv, 2))
+    let prior_digest = option.unwrap(catalog.parse_hex32(prior_hex))
+    let rel = catalog.resolve_exact(
+        trust,
+        "x86_64-unknown-linux-gnu",
+        [],
+        tag,
+        None,
+        None,
+        false,
+        scoped fn(_k: catalog.Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits {
+            Ok(None)
+        },
+        scoped fn(k: catalog.Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits {
+            catalog.mirror_statement(cat_dir, k)
+        },
+    )?
+    let state = host.open_dir(dir, "state") ?=> Filesystem
+    let same = catalog.same_release(state, rel, prior_digest)?
+    Ok(if same { "same" } else { "different" })
+}
+
+pub fn offline(dir: Dir, out: Stdout, argv: Args) -> Result[(), Exit] waits {
+    report(out, run_offline(dir, argv))
+}
+
+pub fn main(
+    dir: Dir,
+    out: Stdout,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    let base = option.unwrap(args.get(argv, 0))
+    let action = option.unwrap(args.get(argv, 1))
+    let mut roots: Bytes = list.new()
+    result.unwrap(std.file.read(dir, mut roots, "ca.pem"))
+    let scope = client.client_scope.Scope(
+        network: net,
+        clock,
+        random,
+        tasks,
+        budget: 16777216,
+        deadline: host.mono_ns(clock) + 60000000000,
+    )
+    let tls_trust = Roots(take roots)
+    let res = if action == "tag" {
+        let tag_text = option.unwrap(args.get(argv, 2))
+        match catalog.fetch_statement(
+            scope,
+            base,
+            tls_trust,
+            catalog.TagKey(clone(tag_text)),
+            refuse_redirect,
+        ) {
+            Ok(None) => Ok("none"),
+            Ok(Some(raw)) => Ok("bytes \(list.len(raw))"),
+            Error(take e) => Error(take e),
+        }
+    } else {
+        let root_key = read_root(dir)
+        let now_arg = option.unwrap(args.get(argv, 2))
+        let now: u64 = result.unwrap(int.parse(now_arg))
+        let fetched_keys = catalog.fetch_statement(
+            scope,
+            clone(base),
+            clone(tls_trust),
+            catalog.Authorization,
+            refuse_redirect,
+        )
+        match fetched_keys {
+            Error(take e) => Error(take e),
+            Ok(None) => Error(ReleaseMissing),
+            Ok(Some(keys_raw)) => match catalog.trust_update(root_key, keys_raw, 0) {
+                Error(take e) => Error(take e),
+                Ok(trust) => match catalog.resolve_bootstrap(
+                    trust,
+                    "x86_64-unknown-linux-gnu",
+                    [],
+                    catalog.DefaultCh,
+                    now,
+                    false,
+                    scoped fn(_n: String) -> Result[Option[catalog.Checkpoint], client.release_download.Refusal] waits {
+                        Ok(None)
+                    },
+                    scoped fn(_k: catalog.Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits {
+                        Ok(None)
+                    },
+                    scoped fn(k: catalog.Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits {
+                        catalog.fetch_statement(scope, clone(base), clone(tls_trust), k, refuse_redirect)
+                    },
+                    scoped fn(
+                        _n: String,
+                        _cp: catalog.Checkpoint,
+                        _b: Bytes,
+                        _r: catalog.Release,
+                    ) -> Result[(), client.release_download.Refusal] waits {
+                        Ok(())
+                    },
+                ) {
+                    Ok(rel) => Ok("\(rel.tag.canonical) \(catalog.hex32(rel.archive))"),
+                    Error(take e) => Error(take e),
+                },
+            },
+        }
+    }
+    report(out, res)
+}

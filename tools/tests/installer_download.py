@@ -677,7 +677,7 @@ def provenance(driver, root, client):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("driver", type=Path)
-    parser.add_argument("case", choices=["retained", "directory", "redirects", "mirror", "provenance"])
+    parser.add_argument("case", choices=["retained", "directory", "redirects", "mirror", "provenance", "catalog"])
     parser.add_argument("--runtime", type=Path, help="LLVM diagnostic runtime for source core and std")
     parser.add_argument("--network-client", type=Path, default=ROOT / "core/net_client")
     args = parser.parse_args()
@@ -693,5 +693,8 @@ if __name__ == "__main__":
             directory(driver, Path(tmp), args.network_client)
         elif args.case == "provenance":
             provenance(driver, Path(tmp), args.network_client)
+        elif args.case == "catalog":
+            import installer_catalog_fixture as catalog_fixture
+            catalog_fixture.run_catalog_suite(sys.modules[__name__], driver, Path(tmp), args.network_client)
         else:
             online(driver, Path(tmp), args.network_client, {"redirects": redirects, "mirror": mirror}[args.case])
