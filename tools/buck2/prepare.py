@@ -110,6 +110,14 @@ def main(arguments=None, *, projection_output=None):
 
 def configure(state, lock_fd, local_execution, projection_output):
     exporter = bootstrap_config_exporter.prepare_exporter()
+    if (ROOT / 'compiler/hirsel-core-diag').is_dir() and (ROOT / 'tools/self-hosting/diag_catalogue.py').is_file():
+        sys.path.insert(0, str(ROOT / 'tools/self-hosting'))
+        try:
+            import diag_catalogue
+
+            diag_catalogue.stage(ROOT)
+        finally:
+            sys.path.pop(0)
     full = projection_output is None
     env = rust_environment.environment(ROOT) if full else dict(os.environ)
     env.pop('HIRSEL_CONFIG_EXPORTER', None)

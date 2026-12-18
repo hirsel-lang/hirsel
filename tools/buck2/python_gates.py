@@ -246,6 +246,7 @@ def python_gates(out, reads, root):
                            files_env=exporter, data=["tools/tests/llvm_projection_fixture.py",
                                  "tools/compiler_cycle/__init__.py",
                                  "tools/compiler_cycle/cache.py", "tools/compiler_cycle/errors.py",
+                                 "tools/self-hosting/diag_catalogue.py",
                                  "//tools/buck2:bootstrap.py", "//tools/buck2:bootstrap_store.py", "//tools/buck2:bootstrap_llvm.py",
                                  "//tools/buck2:client.py", "//tools/buck2:generated.py", "//tools/buck2:merging.py",
                                  "//tools/buck2:llvm-cxx-headers-lock.json", "tools/native-toolchain/native.lock.json",

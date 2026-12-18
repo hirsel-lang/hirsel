@@ -1,6 +1,4 @@
 use super::*;
-#[path = "../build/catalogue_source.rs"]
-mod source;
 use std::{
     collections::BTreeSet,
     fs,
@@ -14,32 +12,61 @@ fn repo() -> PathBuf {
 }
 #[test]
 fn catalogue_is_current_spec_with_no_separate_guidance() {
-    let expected = source::read(&repo().join("docs/spec")).unwrap();
-    assert_eq!(rules().len(), expected.len());
-    for (actual, expected) in rules().iter().zip(expected) {
-        assert_eq!(
-            (
-                actual.id,
-                actual.title,
-                actual.spec_file,
-                actual.anchor,
-                actual.statement
-            ),
-            (
-                expected.id.as_str(),
-                expected.title.as_str(),
-                expected.spec_file.as_str(),
-                expected.anchor.as_str(),
-                expected.statement.as_str()
-            )
-        );
+    assert_eq!(inputs_sha256().len(), 64);
+    assert!(!rules().is_empty());
+    for actual in rules() {
         assert_eq!(rule(actual.id), Some(actual));
+        assert!(!actual.statement.is_empty(), "{}", actual.id);
     }
     assert_eq!(rule("LANG-7").unwrap().title, "Names");
     assert_eq!(rule("LANG-7").unwrap().anchor, "lang-7-names");
     assert_eq!(rule("NOT-A-RULE"), None);
     let json = serde_json::to_value(rule("LANG-7").unwrap()).unwrap();
     assert_eq!(json["spec_file"], "docs/spec/language.md");
+    assert!(
+        rule_for("LANG-11", Some("call.arity"))
+            .unwrap()
+            .statement
+            .starts_with("A call has exactly one argument")
+    );
+}
+
+#[test]
+fn bogus_catalogue_data_is_refused() {
+    let hex = "0".repeat(64);
+    let one_rule = "1\n6\nTEST-1\n1\nT\n1\nf\n1\na\n1\ns\n0\n";
+    let empty_ex = "0\n0\n";
+    let valid = format!(
+        "hirsel-diag-v1\ninputs {hex}\n{}\n{one_rule}\n{}\n{empty_ex}\n",
+        one_rule.len(),
+        empty_ex.len()
+    );
+    let valid: &'static str = Box::leak(valid.into_boxed_str());
+    assert_eq!(parse_catalogue(valid).unwrap().rules.len(), 1);
+    for bad in [
+        "bogus\n",
+        "hirsel-diag-v1\ninputs not-hex\n0\n\n0\n\n",
+        &format!("hirsel-diag-v1\ninputs {hex}\n999\nx\n0\n\n"),
+        &format!("{valid}extra"),
+        &format!("hirsel-diag-v1\ninputs {hex}\n4\n0\n0\n\n4\n0\n0\n\n"),
+    ] {
+        let leaked: &'static str = Box::leak(bad.to_owned().into_boxed_str());
+        assert!(parse_catalogue(leaked).is_err(), "accepted bogus payload");
+    }
+    let unsorted = "2\n6\nTEST-2\n1\nT\n1\nf\n1\na\n1\ns\n6\nTEST-1\n1\nT\n1\nf\n1\na\n1\ns\n0\n";
+    let bad_order = format!(
+        "hirsel-diag-v1\ninputs {hex}\n{}\n{unsorted}\n{}\n{empty_ex}\n",
+        unsorted.len(),
+        empty_ex.len()
+    );
+    assert!(parse_catalogue(Box::leak(bad_order.into_boxed_str())).is_err());
+    let bad_src = "0\n1\n6\nTEST-1\n0\n\n0\n1\np\n0\n";
+    let bad_ex = format!(
+        "hirsel-diag-v1\ninputs {hex}\n{}\n{one_rule}\n{}\n{bad_src}\n",
+        one_rule.len(),
+        bad_src.len()
+    );
+    assert!(parse_catalogue(Box::leak(bad_ex.into_boxed_str())).is_err());
 }
 
 #[test]
@@ -94,31 +121,6 @@ fn shaped_explanations_select_only_asserted_examples() {
 }
 
 #[test]
-fn headings_ignore_examples_and_paragraphs_preserve_spec_words() {
-    let entries = source::extract("docs/spec/example.md", "# Intro\n### TEST-1: A `thing`\n\n```hirsel\n### FAKE-9: Not a rule\n```\n\nThe first\nparagraph.\n\nLater detail.\n### TEST-2: More\n\nOther statement.\n").unwrap();
-    assert_eq!(
-        entries
-            .iter()
-            .map(|e| (e.id.as_str(), e.anchor.as_str(), e.statement.as_str()))
-            .collect::<Vec<_>>(),
-        [
-            ("TEST-1", "test-1-a-thing", "The first paragraph."),
-            ("TEST-2", "test-2-more", "Other statement.")
-        ]
-    );
-    let levels = source::extract("x", "## TEST-3: Outer\n### Detail\n\nOuter words.\n### TEST-4: Inner\n\nInner words.\n## Other\n\nNot a rule.\n").unwrap();
-    assert_eq!(
-        levels
-            .iter()
-            .map(|e| (e.id.as_str(), e.statement.as_str()))
-            .collect::<Vec<_>>(),
-        [("TEST-3", "Outer words."), ("TEST-4", "Inner words.")]
-    );
-    assert!(source::extract("x", "### TEST-1: Empty\n\n```\ncode\n```\n").is_err());
-    assert!(source::extract("x", "### TEST-1: Broken\n\n```\nnever closed\n").is_err());
-}
-
-#[test]
 fn every_production_diagnostic_rule_is_catalogued_and_refused_by_a_case() {
     let references = production::rules(&repo());
     assert!(!references.is_empty());
@@ -151,7 +153,7 @@ fn every_production_diagnostic_rule_is_catalogued_and_refused_by_a_case() {
                 .next()
                 .unwrap_or("")
                 .trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
-            if source::rule_id(id) && !references.contains(id) {
+            if production::rule_id(id) && !references.contains(id) {
                 vanished.insert(format!(
                     "{id} (docs/spec/{})",
                     path.file_name().unwrap().to_string_lossy()

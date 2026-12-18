@@ -280,9 +280,9 @@ _EVAL_MAPPED_SRCS = {
     "//:eval-package[seal]": "crates/hirsel-core-eval/evaluator.seal",
     "//:eval-package[verifier]": "crates/hirsel-core-eval/evaluator.verifier",
 }
-
 _EXTRA_MAPPED_SRCS = {
     "crates/hirsel-core-driver/src/lib.rs": {"toolchains//:baseline-fma": "crates/hirsel-core-driver/baseline-fma.o"},
+    "crates/hirsel-core-diag/src/lib.rs": {"toolchains//:core-diag-catalogue": "crates/hirsel-core-diag/catalogue.dat"},
     "crates/hirsel-cli-launcher/src/lib.rs": {"//:operator-wire[source]": "crates/hirsel-cli-launcher/operator_wire.rs"},
 }
 
@@ -317,7 +317,7 @@ def _rust(rule, name, component = None, **attrs):
         }
     extra = _EXTRA_MAPPED_SRCS.get(root)
     if extra:
-        attrs["mapped_srcs"].update(extra)
+        attrs["mapped_srcs"] = attrs.get("mapped_srcs", {}) | extra
     if attrs.get("crate_root") == "crates/hirsel-data/src/lib.rs":
         attrs["srcs"] = attrs["srcs"] + ["compiler/hirsel-guest-eval/witness.hirsel"]
     if attrs.get("crate_root") == "crates/hirsel-compiler-id/src/lib.rs":

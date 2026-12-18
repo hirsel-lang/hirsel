@@ -381,6 +381,16 @@ def main():
             stage_fma()
         except (OSError, Refused, ValueError) as error:
             sys.exit(f'buck2: {error}')
+        if (ROOT / 'compiler/hirsel-core-diag').is_dir() and (ROOT / 'tools/self-hosting/diag_catalogue.py').is_file():
+            sys.path.insert(0, str(ROOT / 'tools/self-hosting'))
+            try:
+                import diag_catalogue
+
+                diag_catalogue.stage(ROOT)
+            except (OSError, Refused, ValueError, SystemExit) as error:
+                sys.exit(f'buck2: {error}')
+            finally:
+                sys.path.pop(0)
         generated.for_build(ROOT, sys.argv[1:])
         offline = generated.offline(sys.argv[1:])
         try:

@@ -1,7 +1,15 @@
-use super::source;
 use std::path::Path;
 use std::{collections::BTreeSet, fs, path::PathBuf};
 use syn::visit::{self, Visit};
+
+pub(super) fn rule_id(text: &str) -> bool {
+    text.split_once('-').is_some_and(|(prefix, number)| {
+        !prefix.is_empty()
+            && prefix.bytes().all(|b| b.is_ascii_uppercase())
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+    })
+}
 
 fn test_only(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| {
@@ -20,7 +28,7 @@ pub(super) struct References {
 }
 impl References {
     fn string(&mut self, text: &str) {
-        if source::rule_id(text) {
+        if rule_id(text) {
             self.ids.insert(text.into());
         }
         assert!(

@@ -66,6 +66,7 @@ class CargoFixturesTest(unittest.TestCase):
             ("crates/hirsel-compute/compute-descriptor.ir", "root//:compute-descriptor-package"),
             ("crates/hirsel-compute/compute-descriptor.digest", "root//:compute-descriptor-package[digest]"),
             ("crates/hirsel-core-driver/baseline-fma.o", "toolchains//:baseline-fma"),
+            ("crates/hirsel-core-diag/catalogue.dat", "toolchains//:core-diag-catalogue"),
             ("crates/hirsel-cli-launcher/operator_wire.rs", "root//:operator-wire[source]"),
             ("crates/hirsel-core-driver/module-plan.ir", "root//:module-plan-package"),
             ("crates/hirsel-cli-package/package-report.ir", "root//:package-report-package"),

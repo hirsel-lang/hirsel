@@ -130,6 +130,56 @@ class BuckClient(ClientCheckout):
         self.assertIn('missing, writable or symlinked', refused.stderr)
         self.assertFalse(self.called.exists())
 
+    def test_diag_catalogue_refuses_bogus_stale_and_symlinked_data(self):
+        sh = self.root / 'tools/self-hosting'
+        sh.mkdir(parents=True, exist_ok=True)
+        shutil.copy(SCRIPTS.parent / 'self-hosting/diag_catalogue.py', sh / 'diag_catalogue.py')
+        (self.root / 'compiler/hirsel-core-diag').mkdir(parents=True)
+        (self.root / 'docs/spec').mkdir(parents=True)
+        (self.root / 'docs/spec/example.md').write_text('### TEST-1: Example\n\nStatement.\n')
+        (self.root / 'core/front/cases').mkdir(parents=True)
+        (self.root / 'core/front/cases/example.hirsel').write_text('// expect: refuse TEST-1 at 1:1\n')
+        staged = self.root / 'tools/buck2/toolchains/core-diag-catalogue.dat'
+
+        sys.path.insert(0, str(sh))
+        try:
+            import diag_catalogue
+
+            inputs_hex = diag_catalogue.inputs_fingerprint(self.root)
+        finally:
+            sys.path.pop(0)
+
+        staged.write_bytes(b'bogus\n')
+        refused = self.run_client('build', '//:hirsel-core-diag')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('malformed diagnostic catalogue', refused.stderr)
+        self.assertFalse(self.called.exists())
+
+        rules = '1\n6\nTEST-1\n7\nExample\n20\ndocs/spec/example.md\n14\ntest-1-example\n10\nStatement.\n0\n'
+        examples = '0\n0\n'
+        stale_hex = '0' * 64
+        staged.write_text(f'hirsel-diag-v1\ninputs {stale_hex}\n{len(rules)}\n{rules}\n{len(examples)}\n{examples}\n')
+        refused = self.run_client('build', '//:hirsel-core-diag')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('stale diagnostic catalogue', refused.stderr)
+        self.assertFalse(self.called.exists())
+
+        staged.unlink()
+        other = self.root / 'elsewhere.dat'
+        other.write_text(f'hirsel-diag-v1\ninputs {inputs_hex}\n{len(rules)}\n{rules}\n{len(examples)}\n{examples}\n')
+        staged.symlink_to(other)
+        refused = self.run_client('build', '//:hirsel-core-diag')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('symlinked diagnostic catalogue', refused.stderr)
+        self.assertFalse(self.called.exists())
+
+        staged.unlink()
+        staged.write_bytes(other.read_bytes())
+        staged.chmod(0o444)
+        ok = self.run_client('build', '//:hirsel-core-diag')
+        self.assertEqual(ok.returncode, 17, ok.stderr)
+        self.assertTrue(self.called.exists())
+
     def test_stale_graph_must_be_repaired_before_buck(self):
         script = self.root / 'tools/buck2/sync.py'
         (self.root / 'source/b.rs').touch()
