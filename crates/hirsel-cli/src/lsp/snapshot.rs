@@ -6,8 +6,8 @@ use super::navigation::{self, Location, absolute};
 use super::rename::Graph;
 use super::text::{Encoding, Position, Text};
 use super::workspace::{EditorInputs, Project};
-use hirsel_compiler_worker::completion::{TypesAt, item_types};
 use hirsel_core_driver::analysis::{self, Key, References};
+use hirsel_core_driver::editor_cache::completion::{TypesAt, item_types};
 use hirsel_core_driver::editor_cache::{Check, Stats};
 use hirsel_core_driver::reachability::authority::card::Cards;
 use hirsel_core_driver::{CheckProduct, FileProduct};
@@ -348,7 +348,7 @@ impl EditorSnapshot {
     }
 }
 
-pub(super) use hirsel_compiler_worker::completion::Types;
+pub(super) use hirsel_core_driver::editor_cache::completion::Types;
 
 struct Context<'a> {
     product: &'a CheckProduct,

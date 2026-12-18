@@ -79,7 +79,7 @@ pub(super) fn range(text: &Text, span: Span, encoding: Encoding) -> Option<Value
 }
 
 pub(super) fn project<T: serde::de::DeserializeOwned>(input: impl serde::Serialize) -> Option<T> {
-    hirsel_compiler_worker::completion::project(&super::text::format, input)
+    hirsel_core_driver::editor_cache::completion::project(&super::text::format, input)
 }
 
 #[derive(serde::Deserialize)]

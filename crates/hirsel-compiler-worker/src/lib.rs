@@ -5,7 +5,6 @@ use hirsel_pkg::installed::PackageRefusal;
 use std::io;
 use std::path::PathBuf;
 
-pub mod completion;
 mod library;
 pub mod workspace;
 pub use library::Registry;

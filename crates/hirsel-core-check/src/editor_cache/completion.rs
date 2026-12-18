@@ -1,8 +1,8 @@
 //! Completion candidates at a byte offset, shared by the LSP and the workspace query.
-use hirsel_core_check::FileProduct;
-use hirsel_core_check::analysis::absolute;
-use hirsel_core_check::diagnostics::interface;
-use hirsel_core_check::editor_cache::{Callable, Check, FieldTypes};
+use crate::FileProduct;
+use crate::analysis::absolute;
+use crate::diagnostics::interface;
+use crate::editor_cache::{Callable, Check, FieldTypes};
 use hirsel_core_ids::DefPath;
 use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
 use hirsel_core_resolve::{
@@ -15,18 +15,6 @@ use std::sync::Arc;
 
 /// Runs the closed `hirsel.lsp-format.v1` program, returning its payload after the status byte.
 pub type Format<'a> = &'a dyn Fn(Vec<u8>) -> Option<Vec<u8>>;
-
-/// Run the program the worker executable pins.
-pub fn run(program: crate::module::Program, input: Vec<u8>) -> Option<Vec<u8>> {
-    let reply = hirsel_core_eval::validate::run_program(
-        "hirsel.lsp-format.v1",
-        program.code,
-        program.digest,
-        input,
-    )
-    .ok()?;
-    reply.strip_prefix(&[0]).map(<[u8]>::to_vec)
-}
 
 pub fn project<T: serde::de::DeserializeOwned>(
     format: Format<'_>,

@@ -4,6 +4,8 @@ pub struct Callable {
     pub result: Option<DefPath>,
 }
 
+pub mod completion;
+
 use crate::{ContentHash, ModuleInput, Resolution, parse_cache::ParseCache};
 use hirsel_core_ids::DefPath;
 use hirsel_core_resolve::{NameIndex, SourceId};

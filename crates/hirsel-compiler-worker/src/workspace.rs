@@ -1,9 +1,9 @@
-use crate::completion::{self, Format, Graph, TypesAt};
 use crate::worker_dir;
 use hirsel_compiler::check_library::{seal_worker, wire::STORE_ENV};
 use hirsel_compiler::grant::Reply;
 use hirsel_compiler::workspace::{Reader, invalid};
 use hirsel_compiler::{Limit, Refusal};
+use hirsel_core_check::editor_cache::completion::{self, Format, Graph, TypesAt};
 use hirsel_core_check::{CheckRequest, Driver, editor_cache};
 use hirsel_core_ids::{CompilerIdentity, encoding};
 use hirsel_pkg::package_content::{Binding, Content, Id, Root, Source};
@@ -42,7 +42,7 @@ pub fn serve(compiler: CompilerIdentity, format: crate::module::Program) -> i32 
                 store,
                 caps,
                 bytes,
-                &|input| completion::run(format, input),
+                &|input| run(format, input),
                 |_| {},
             )
         },
@@ -938,4 +938,16 @@ fn project(
         out.write(&row.bytes)?;
     }
     Ok(())
+}
+
+/// Run the program the worker executable pins.
+fn run(program: crate::module::Program, input: Vec<u8>) -> Option<Vec<u8>> {
+    let reply = hirsel_core_eval::validate::run_program(
+        "hirsel.lsp-format.v1",
+        program.code,
+        program.digest,
+        input,
+    )
+    .ok()?;
+    reply.strip_prefix(&[0]).map(<[u8]>::to_vec)
 }

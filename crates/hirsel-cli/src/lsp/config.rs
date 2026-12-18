@@ -516,7 +516,7 @@ pub(super) fn complete(
     let source = std::str::from_utf8(&text.bytes).ok()?;
     let offset = text.offset(position, encoding)?;
     let scanned = lex(source, &mut Symbols::default());
-    let tokens = hirsel_compiler_worker::completion::cursor_tokens(&scanned.tokens);
+    let tokens = hirsel_core_driver::editor_cache::completion::cursor_tokens(&scanned.tokens);
     let (start, end, colon, closing): (usize, usize, bool, Option<String>) =
         project((4u8, offset, tokens))?;
     let mut probe = format!("{}hirsel_editor_cursor", source.get(..start)?);

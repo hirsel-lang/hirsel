@@ -2,7 +2,7 @@ use super::navigation::range;
 use super::rename::Graph;
 use super::snapshot::EditorSnapshot;
 use super::text::{Encoding, Position};
-use hirsel_compiler_worker::completion;
+use hirsel_core_driver::editor_cache::completion;
 use serde_json::{Value, json};
 use std::path::Path;
 

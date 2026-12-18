@@ -1,8 +1,8 @@
 use super::*;
 use hirsel_compiler::workspace::{Reader, query};
 use hirsel_compiler::{CheckLibraryCaps, Limit, Refusal};
-use hirsel_compiler_worker::completion;
 use hirsel_compiler_worker::workspace::{Bounds, run_request};
+use hirsel_core_driver::editor_cache::completion;
 use std::sync::atomic::AtomicBool;
 
 fn component(out: &mut Vec<u8>, bytes: &[u8]) {
