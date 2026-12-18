@@ -47,4 +47,60 @@ TraceNext ==
     /\ Row.state = Snapshot'
 
 TraceSpec == (Init /\ matched = 0) /\ [][TraceNext]_<<vars, matched>>
+
+\* Alias tables are local to each capture. Only the CLI has a parent
+\* publication, and only the Catalog can observe the read revision.
+Binding(x) ==
+    [catalog |-> x[1], requestId |-> x[2], operation |-> x[3],
+     role |-> x[4], predecessor |-> x[5], digest |-> x[6]]
+
+PublicationRow ==
+    LET publication == TraceLog[1]
+        a == publication.state[1]
+        b == publication.state[2]
+    IN CASE matched = 0 ->
+           /\ Observed("Persisted", <<1, 2>>, <<>>)
+           /\ Len(Row.state) = 2 /\ Len(a) = 7 /\ Len(b) = 7
+           /\ a[1] = b[1] /\ a[2] # b[2] /\ a[7] # b[7]
+           /\ \A x \in {a, b} : x[2] # publication.event.value[1]
+       [] matched = 1 ->
+           /\ Observed("Issued", Row.state, <<>>)
+           /\ Row.state # publication.event.value[2]
+       [] matched = 2 -> Observed("Begin", <<a[2], a[7]>>, <<>>) /\ Row.state = <<>>
+       [] OTHER -> Observed("Resume", publication.state, <<>>) /\ Row.state = TRUE
+
+PinnedRow ==
+    LET original == TraceLog[1]
+        child == Binding(original.state)
+    IN CASE matched = 0 ->
+           /\ Observed("Begin", Row.event.value, <<>>)
+           /\ Len(Row.state) = 6
+       [] matched = 1 ->
+           /\ Observed("StackQuery", Row.event.value, <<>>)
+           /\ Row.event.value # original.event.value
+           /\ Row.state = KeyOf(child)
+       [] matched = 2 ->
+           LET pin == Row.event.value[2]
+           IN /\ Observed("Reconciled", <<TraceLog[2].event.value, pin, pin>>, <<>>)
+              /\ Row.state = <<original.state, "Committed", Row.state[3]>>
+              /\ Row.state[3] > 0
+       [] OTHER ->
+           /\ Observed("Delivered", original.event.value, <<>>)
+           /\ Row.state = TraceLog[3].state
+
+PinRow ==
+    IF matched = 0
+    THEN Observed("Foreign", <<TRUE, Row.state>>, <<>>)
+    ELSE Observed("Local", Row.event.value, <<>>) /\ Row.state = <<Row.event.value + 1, TRUE>>
+
+WithdrawalRow ==
+    IF matched = 0
+    THEN Observed("Recovered", TRUE, <<>>) /\ Row.state = <<1, Row.state[2]>>
+    ELSE /\ Observed("Revoked", TraceLog[1].state[2] + 1, <<>>)
+         /\ Row.state = <<Row.event.value, 0>>
+
+PublicationSpec == (Init /\ matched = 0) /\ [][Consume /\ PublicationRow /\ UNCHANGED vars]_<<vars, matched>>
+PinnedSpec == (Init /\ matched = 0) /\ [][Consume /\ PinnedRow /\ UNCHANGED vars]_<<vars, matched>>
+PinSpec == (Init /\ matched = 0) /\ [][Consume /\ PinRow /\ UNCHANGED vars]_<<vars, matched>>
+WithdrawalSpec == (Init /\ matched = 0) /\ [][Consume /\ WithdrawalRow /\ UNCHANGED vars]_<<vars, matched>>
 =============================================================================

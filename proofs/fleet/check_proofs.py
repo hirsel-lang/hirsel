@@ -98,6 +98,10 @@ def traces():
     yield "FleetEvidence", "Transit", "transit", {"reroute-suspicion": 9}
     yield "FleetIssuer", "Takeover", "takeover", {"unknown-signed": 3}
     yield "FleetIssuer", "Tenure", "tenure", {"lost-value": 2}
+    yield "FleetAdmission", "Publication", "publication", {"wrong-marker": 1}
+    yield "FleetAdmission", "Pinned", "pinned-child", {"late-receipt": 3}
+    yield "FleetAdmission", "Pin", "catalog-pin", {"foreign-write": 0}
+    yield "FleetAdmission", "Withdrawal", "withdrawn-key", {"revoked-work": 1}
 
 
 def trace_rows(path):

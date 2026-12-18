@@ -203,3 +203,22 @@ trace cursor without inventing steps of the smaller finite worlds. For
 example, losing a connection gives no evidence of guest loss, and a
 confirmation gives no observation of a conditional head write. The
 full-transition fixtures and their safety configurations run separately.
+
+Admission captures 41–44 are independent. Scalars are local aliases
+allocated by full value equality. The CLI child array contains Catalog,
+request, operation, role, encoded predecessor, input digest and intent
+digest. The issued marker covers the complete published file. Begin uses
+the request and intent digest. Resume compares the returned child map
+and records whether there were zero further submissions.
+
+In the Catalog capture the first six fields use a fresh alias table.
+StackQuery has its own connection and the original scoped key. Reconciled
+contains the query connection, observed Store read version and bracketing
+snapshot version as decimal strings. Delivered uses the original connection.
+Both carry the full binding, verdict and scoped RequestRow receipt alias.
+The one-child parent in the oracle supplies initial conditions only.
+No Store version was observed by the CLI.
+
+The pin and withdrawal captures compare Store versions and pending work
+at the Catalog. The scope oracle uses a synthetic submission for each
+principal. Neither experiment ran an installed deployment.
