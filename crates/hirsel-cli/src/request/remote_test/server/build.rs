@@ -24,7 +24,7 @@ const DEPOT_TOKEN: &str = "builder-depot-token";
 pub(super) struct Builder {
     compiler: CompilerIdentity,
     config: Config,
-    key: String,
+    pub(super) key: String,
 }
 
 /// The identity a build request names in its headers, checked before the
@@ -153,10 +153,10 @@ impl Builder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn builder(trusted: &str) -> Result<Builder, Error> {
+    pub(in super::super) fn builder(trusted: &str) -> Result<Builder, Error> {
         let credentials = tempfile::tempdir().unwrap();
         let key = hirsel_core_net::key_wrap::ed25519_generate();
         fs::write(credentials.path().join(KEY), &key).unwrap();

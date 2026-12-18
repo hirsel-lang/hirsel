@@ -1,4 +1,4 @@
-use super::{CUSTODY_REMAINING_MS, Error, ROUTE, snapshot};
+use super::{CUSTODY_REMAINING_MS, Error, snapshot};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -172,6 +172,88 @@ impl Write for Deadline {
     }
 }
 
+enum Request {
+    Put(Key, u64),
+    Get(Key, String),
+    Delete(Key),
+    Reply(Response),
+}
+
+fn redact_auth(raw: &[u8]) -> Vec<u8> {
+    let mut out = raw.to_vec();
+    for line in out.split_inclusive_mut(|&b| b == b'\n').skip(1) {
+        if let Some(c) = line.iter().position(|&b| b == b':')
+            && line[..c]
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"authorization")
+        {
+            line[c + 1..]
+                .iter_mut()
+                .filter(|b| **b >= 33 && **b != 127)
+                .for_each(|b| *b = b'x');
+        }
+    }
+    out
+}
+
+fn read_request(
+    reader: &mut impl BufRead,
+    principals: &HashSet<Key>,
+    builder: Option<&build::Builder>,
+) -> Result<Request, u16> {
+    let mut raw = Vec::new();
+    let mut input = reader.by_ref().take(16384);
+    loop {
+        let at = raw.len();
+        if input.read_until(b'\n', &mut raw).map_err(|_| 400u16)? == 0 {
+            return Err(400);
+        }
+        if &raw[at..] == b"\r\n" {
+            break;
+        }
+    }
+    let max = if builder.is_some() {
+        build::REQUEST_BYTES
+    } else {
+        snapshot::WIRE_BYTES
+    } as u64;
+    let (auth_span, after_auth) =
+        crate::app_dev::proxy::parse_remote_head(builder.is_some(), max, &redact_auth(&raw))?;
+    let auth = auth_span
+        .map(|(s, e)| {
+            let (s, e) = (usize::try_from(s).ok()?, usize::try_from(e).ok()?);
+            std::str::from_utf8(raw.get(s..e)?).ok()
+        })
+        .map(|v| v.ok_or(400u16))
+        .transpose()?;
+    let principal = auth
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(principal)
+        .filter(|p| principals.contains(p))
+        .ok_or(401u16)?;
+    let (id, resource, claim, action) = after_auth?;
+    let mut hash = Sha256::new();
+    hash.update(principal);
+    hash.update(id.as_bytes());
+    let key: Key = hash.finalize().into();
+    if let (Some(builder), Some((compiler, target, builder_key))) = (builder, &claim)
+        && let Err((status, body)) = builder.admit(&build::Claim {
+            compiler: compiler.as_deref(),
+            target: target.as_deref(),
+            builder: builder_key.as_deref(),
+        })
+    {
+        return Ok(Request::Reply(Response::new((status, body.to_vec()), None)));
+    }
+    match action? {
+        (0, _) => Ok(Request::Reply(Response::new((204, Vec::new()), None))),
+        (1, length) => Ok(Request::Put(key, length)),
+        (2, _) => Ok(Request::Get(key, resource)),
+        (3, _) => Ok(Request::Delete(key)),
+        _ => Err(400),
+    }
+}
+
 impl Server {
     fn connection(&self, socket: TcpStream) -> Result<(), Error> {
         let mut socket = Deadline(socket, Instant::now() + Duration::from_secs(15));
@@ -214,107 +296,9 @@ impl Server {
     }
 
     fn request(&self, reader: &mut Connection) -> Result<Response, u16> {
-        let mut raw = Vec::new();
-        let mut input = reader.by_ref().take(16384);
-        loop {
-            let at = raw.len();
-            if input.read_until(b'\n', &mut raw).map_err(|_| 400u16)? == 0 {
-                return Err(400);
-            }
-            if &raw[at..] == b"\r\n" {
-                break;
-            }
-        }
-        let mut headers = [httparse::EMPTY_HEADER; 64];
-        let mut request = httparse::Request::new(&mut headers);
-        if !request.parse(&raw).map_err(|_| 400u16)?.is_complete() || request.version != Some(1) {
-            return Err(400);
-        }
-        let header = |name| -> Result<Option<&str>, u16> {
-            let mut fields = request
-                .headers
-                .iter()
-                .filter(|h| h.name.eq_ignore_ascii_case(name));
-            let value = fields
-                .next()
-                .map(|h| std::str::from_utf8(h.value))
-                .transpose()
-                .map_err(|_| 400u16)?;
-            if fields.next().is_some() {
-                return Err(400);
-            }
-            Ok(value)
-        };
-        let principal = header("Authorization")?
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .and_then(principal)
-            .filter(|p| self.principals.contains(p))
-            .ok_or(401u16)?;
-        if header("Transfer-Encoding")?.is_some() {
-            return Err(400);
-        }
-        let route = match self.builder {
-            Some(_) => build::ROUTE,
-            None => ROUTE,
-        };
-        let path = request
-            .path
-            .and_then(|p| p.strip_prefix(route)?.strip_prefix('/'))
-            .ok_or(404u16)?;
-        let (id, resource) = path.split_once('/').unwrap_or((path, ""));
-        if !hex(id, 32) {
-            return Err(404);
-        }
-        let mut hash = Sha256::new();
-        hash.update(principal);
-        hash.update(id.as_bytes());
-        let key: Key = hash.finalize().into();
-        let length = header("Content-Length")?
-            .map(|v| v.parse::<u64>())
-            .transpose()
-            .map_err(|_| 400u16)?
-            .unwrap_or(0);
-        let probe = request.method == Some("GET") && resource == "admission" && length == 0;
-        if let Some(builder) = &self.builder
-            && (probe || (request.method == Some("PUT") && resource.is_empty()))
-        {
-            let claim = build::Claim {
-                compiler: header("Hirsel-Compiler")?,
-                target: header("Hirsel-Target")?,
-                builder: header("Hirsel-Builder")?,
-            };
-            if let Err((status, body)) = builder.admit(&claim) {
-                return Ok(Response::new((status, body.to_vec()), None));
-            }
-            if probe {
-                return Ok(Response::new((204, Vec::new()), None));
-            }
-        }
-        match (request.method, resource) {
-            (Some("PUT"), "") => {
-                match &self.builder {
-                    Some(_) => {
-                        if header("Content-Type")? != Some(build::CONTENT_TYPE) {
-                            return Err(415);
-                        }
-                        if length == 0 {
-                            return Err(400);
-                        }
-                        if length > build::REQUEST_BYTES as u64 {
-                            return Err(413);
-                        }
-                    }
-                    None => {
-                        if header("Content-Type")?
-                            != Some("application/vnd.hirsel.test-workspace.v1")
-                        {
-                            return Err(415);
-                        }
-                        if length < 4 || length > snapshot::WIRE_BYTES as u64 {
-                            return Err(413);
-                        }
-                    }
-                }
+        match read_request(reader, &self.principals, self.builder.as_deref())? {
+            Request::Reply(response) => Ok(response),
+            Request::Put(key, length) => {
                 let (mut file, expires) =
                     self.custody.lock().unwrap().reserve(key, Instant::now())?;
                 self.changed.notify_one();
@@ -346,15 +330,202 @@ impl Server {
                     Err(status) => Err(status),
                 }
             }
-            (Some("GET"), path) if length == 0 => {
-                let (reply, expires) = self.custody.lock().unwrap().read(key, path);
+            Request::Get(key, path) => {
+                let (reply, expires) = self.custody.lock().unwrap().read(key, &path);
                 Ok(Response::new(reply?, expires))
             }
-            (Some("DELETE"), "") if length == 0 => {
+            Request::Delete(key) => {
                 self.custody.lock().unwrap().cancel(key)?;
                 Ok(Response::new((204, vec![]), None))
             }
-            _ => Err(404),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ROUTE;
+    use super::*;
+    use hirsel_core_driver::host::HOST_TARGET;
+
+    #[test]
+    fn read_request_preserves_limits_redaction_and_refusal_order_on_both_roles() {
+        let tok = format!("ht1_{}", "ab".repeat(32));
+        let principals = HashSet::from([principal(&tok).unwrap()]);
+        let id = "0123456789abcdef".repeat(2);
+        let builder = build::tests::builder("").unwrap();
+        let comp = hirsel_core_ids::ContentHash::of_bytes(b"runner compiler").to_string();
+        let host = HOST_TARGET.triple();
+        let (tr, tct) = (ROUTE, "application/vnd.hirsel.test-workspace.v1");
+        let (br, bk, bct) = (build::ROUTE, &builder.key, build::CONTENT_TYPE);
+        let auth = format!("Authorization: Bearer {tok}\r\n");
+        let bh =
+            format!("Hirsel-Compiler: {comp}\r\nHirsel-Target: {host}\r\nHirsel-Builder: {bk}\r\n");
+        let run = |raw: &[u8], b| read_request(&mut io::Cursor::new(raw), &principals, b);
+        let call =
+            |b, line: &str, hdrs: &str| run(format!("{line} HTTP/1.1\r\n{hdrs}\r\n").as_bytes(), b);
+
+        for hdr in ["Authorization", "authorization", "Authorization "] {
+            let s = format!("GET {tr}/{id} HTTP/1.1\r\n{hdr}: Bearer {tok}\r\n\r\n");
+            let m = redact_auth(s.as_bytes());
+            assert_eq!(m.len(), s.len());
+            assert!(!m.windows(16).any(|w| w == &tok.as_bytes()[..16]));
+        }
+
+        let (tp, tg, td) = (
+            format!("PUT {tr}/{id}"),
+            format!("GET {tr}/{id}/status"),
+            format!("DELETE {tr}/{id}"),
+        );
+        let (ba, bp, bg, bd) = (
+            format!("GET {br}/{id}/admission"),
+            format!("PUT {br}/{id}"),
+            format!("GET {br}/{id}/result"),
+            format!("DELETE {br}/{id}"),
+        );
+        let t_ok = format!("{auth}Content-Type: {tct}\r\nContent-Length: 4\r\n");
+        let b_ok = format!("{auth}{bh}Content-Type: {bct}\r\nContent-Length: 1\r\n");
+        let b_412 = format!(
+            "{auth}Hirsel-Compiler: {comp}\r\nHirsel-Target: {host}\r\nHirsel-Builder: {}\r\n",
+            "0".repeat(64)
+        );
+        assert!(matches!(call(None, &tp, &t_ok), Ok(Request::Put(_, 4))));
+        assert!(matches!(call(None, &tg, &auth), Ok(Request::Get(_, ref p)) if p == "status"));
+        assert!(matches!(call(None, &td, &auth), Ok(Request::Delete(_))));
+        assert!(matches!(
+            call(Some(&builder), &ba, &format!("{auth}{bh}")),
+            Ok(Request::Reply(Response { status: 204, .. }))
+        ));
+        assert!(matches!(
+            call(Some(&builder), &bp, &b_ok),
+            Ok(Request::Put(_, 1))
+        ));
+        assert!(
+            matches!(call(Some(&builder), &bg, &auth), Ok(Request::Get(_, ref p)) if p == "result")
+        );
+        assert!(matches!(
+            call(Some(&builder), &bd, &auth),
+            Ok(Request::Delete(_))
+        ));
+        assert!(
+            matches!(call(Some(&builder), &ba, &b_412), Ok(Request::Reply(Response { status: 412, body, .. })) if body == b"builder")
+        );
+        assert!(matches!(
+            call(
+                Some(&builder),
+                &ba,
+                &format!("{auth}Hirsel-Compiler: {comp}\r\n")
+            ),
+            Ok(Request::Reply(Response { status: 400, .. }))
+        ));
+
+        let x63: String = (0..63).map(|i| format!("X-H-{i}: 1\r\n")).collect();
+        let g = format!("GET {tr}/{id}");
+        assert!(matches!(
+            call(None, &g, &format!("{auth}{x63}")),
+            Ok(Request::Get(_, _))
+        ));
+        assert_eq!(
+            call(None, &g, &format!("{auth}{x63}X-H-63: 1\r\n")).err(),
+            Some(400)
+        );
+
+        let pre = format!("{g} HTTP/1.1\r\n{auth}X-Pad: ");
+        let pad = 16384 - pre.len() - 4;
+        assert!(matches!(
+            run(format!("{pre}{}\r\n\r\n", "a".repeat(pad)).as_bytes(), None),
+            Ok(Request::Get(_, _))
+        ));
+        assert_eq!(
+            run(
+                format!("{pre}{}\r\n\r\n", "a".repeat(pad + 1)).as_bytes(),
+                None
+            )
+            .err(),
+            Some(400)
+        );
+        assert_eq!(
+            run(format!("{g} HTTP/1.0\r\n{auth}\r\n").as_bytes(), None).err(),
+            Some(400)
+        );
+        assert_eq!(
+            run(format!("{g} HTTP/1.1\r\n{auth}").as_bytes(), None).err(),
+            Some(400)
+        );
+
+        let mut bad_utf8 = format!("{g} HTTP/1.1\r\nAuthorization: Bearer \r\n\r\n").into_bytes();
+        bad_utf8.insert(bad_utf8.len() - 4, 0xff);
+        assert_eq!(run(&bad_utf8, None).err(), Some(400));
+
+        let bad_hex = format!("GET {tr}/nothex");
+        let dup_cl =
+            format!("{auth}Content-Type: wrong\r\nContent-Length: 4\r\nContent-Length: 4\r\n");
+        let b_big = format!(
+            "{auth}{bh}Content-Type: {bct}\r\nContent-Length: {}\r\n",
+            build::REQUEST_BYTES + 1
+        );
+        for (b, line, hdrs, want) in [
+            (None, g.as_str(), format!("{auth}NoColon\r\n"), 400),
+            (None, g.as_str(), format!("{auth}{auth}"), 400),
+            (
+                None,
+                "GET /bad",
+                "Transfer-Encoding: chunked\r\n".into(),
+                401,
+            ),
+            (
+                None,
+                "GET /bad",
+                format!("{auth}Transfer-Encoding: chunked\r\n"),
+                400,
+            ),
+            (
+                None,
+                bad_hex.as_str(),
+                format!("{auth}Content-Length: nope\r\n"),
+                404,
+            ),
+            (None, tp.as_str(), dup_cl, 400),
+            (
+                None,
+                tp.as_str(),
+                format!("{auth}Content-Type: wrong\r\nContent-Length: 1\r\n"),
+                415,
+            ),
+            (
+                None,
+                tp.as_str(),
+                format!("{auth}Content-Type: {tct}\r\nContent-Length: 3\r\n"),
+                413,
+            ),
+            (
+                None,
+                tg.as_str(),
+                format!("{auth}Content-Length: 1\r\n"),
+                404,
+            ),
+            (
+                Some(&builder),
+                ba.as_str(),
+                format!("{auth}Hirsel-Target: {host}\r\nHirsel-Target: {host}\r\n"),
+                400,
+            ),
+            (
+                Some(&builder),
+                bp.as_str(),
+                format!("{auth}{bh}Content-Type: wrong\r\nContent-Length: 0\r\n"),
+                415,
+            ),
+            (
+                Some(&builder),
+                bp.as_str(),
+                format!("{auth}{bh}Content-Type: {bct}\r\nContent-Length: 0\r\n"),
+                400,
+            ),
+            (Some(&builder), bp.as_str(), b_big, 413),
+            (Some(&builder), tg.as_str(), auth.clone(), 404),
+        ] {
+            assert_eq!(call(b, line, &hdrs).err(), Some(want), "{line} {hdrs:?}");
         }
     }
 }

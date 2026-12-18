@@ -27,10 +27,15 @@ const OP_REQUEST: u8 = 1;
 const OP_RESPONSE_STATUS: u8 = 2;
 const OP_CHUNK_SIZE: u8 = 3;
 const OP_READY_PARSE: u8 = 4;
+const OP_REMOTE_HEAD: u8 = 5;
 
 type FrontProgram = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
 type RequestReply = Result<(u64, bool, Option<u64>, Vec<u8>), u16>;
 type ReadyReply = Result<(String, String, u64, String, String), String>;
+pub(crate) type RemoteClaim = (Option<String>, Option<String>, Option<String>);
+pub(crate) type RemoteAfterAuth =
+    Result<(String, String, Option<RemoteClaim>, Result<(u8, u64), u16>), u16>;
+pub(crate) type RemoteHeadReply = Result<(Option<(u64, u64)>, RemoteAfterAuth), u16>;
 
 static DEV_FRONT: LazyLock<Box<FrontProgram>> = LazyLock::new(|| {
     Box::new(
@@ -268,6 +273,11 @@ fn call_front<T: Wire>(op: u8, prefix: &[u8], parts: &[&[u8]]) -> Result<T, Stri
     }
     let reply = DEV_FRONT(writer.finish())?;
     codec::decode(&reply).map_err(|_| "malformed dev front reply".to_owned())
+}
+
+pub(crate) fn parse_remote_head(is_builder: bool, max_len: u64, raw: &[u8]) -> RemoteHeadReply {
+    let prefix = codec::encode(&(is_builder, max_len)).map_err(|_| 400u16)?;
+    call_front::<RemoteHeadReply>(OP_REMOTE_HEAD, &prefix, &[raw]).map_err(|_| 400u16)?
 }
 
 pub(super) fn parse_ready_announcement(line: &[u8]) -> Result<Announcement, String> {
