@@ -8,6 +8,9 @@ from unittest.mock import patch
 
 import installer_download as install
 
+sys.path.insert(0, str(install.SOURCES))
+from guest_worker import package_inputs
+
 
 def without_lookup(image):
     symbols = subprocess.check_output(["readelf", "-Ws", image], text=True)
@@ -30,10 +33,13 @@ def hops(driver, root, client):
     for stem, _ in units:
         name = f"{stem}.hirsel"
         (sources / name).symlink_to(install.SOURCES / name)
-    for stem in ("broker", "worker", "client", "ceiling"):
-        name = f"{stem}.hirsel"
-        (sources / name).symlink_to(install.ROOT / "core/hosts/resolver" / name)
-        units.append((stem, "main"))
+    for path, module, data in package_inputs(install.ROOT / "core/hosts/resolver"):
+        if path == Path("hirsel.hcfg"):
+            continue
+        assert module == "resolver_host" and path.suffix == ".hirsel", (path, module)
+        with (sources / path.name).open("xb") as unit:
+            unit.write(data)
+        units.append((path.stem, "main"))
     with patch.object(install, "SOURCES", sources):
         binary = install.build(driver, local, units, "Stdout, Clock, Random, Tasks", client=client)
     work = local / "cold"
