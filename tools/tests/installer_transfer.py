@@ -30,14 +30,16 @@ def transfer(driver, root):
                                client=install.ROOT / "core/net_client")
     work = root / "cold"
     work.mkdir()
-    partial = work / "partial"
-    partial.write_bytes(b"a")
-    inode = partial.stat().st_ino
+    prefixes = {}
+    for path in (work / "partial", work / "proxied"):
+        path.write_bytes(b"a")
+        prefixes[path] = path.stat().st_ino
     run = install.offline(binary, work)
     assert (run.returncode, run.stdout, run.stderr) == (0, b"verified transfer\n", b""), run
-    assert partial.stat().st_ino == inode and partial.read_bytes() == b"abc"
+    for path, inode in prefixes.items():
+        assert path.stat().st_ino == inode and path.read_bytes() == b"abc"
     assert not (work / "home").exists()
-    print("Published transfer refused a changed address and resumed the verified archive.")
+    print("Address change and CONNECT refusal preserved the prefix. Direct and proxied resumes verified.")
 
 
 if __name__ == "__main__":
