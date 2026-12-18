@@ -545,39 +545,41 @@ fn app_end_grant(mut h: Host, session: AppSession) -> Result[(), Refused] waits 
     synced(mut h)
 }
 
-fn app_hold_write(
+type AppWriteHold = HoldDenied | Held(Option[AppWrite])
+
+fn app_acquire_write(
     mut h: Host,
     origin: store.GrantOrigin,
     take released: Receiver[()],
-) -> Result[bool, StackError] waits {
+) -> Result[AppWriteHold, StackError] waits {
     let id = view origin.grant
     let Some(bound) = stack_get(h, h.t.app_requests, origin.request)? else {
-        return Ok(false)
+        return Ok(HoldDenied)
     }
     if plan_bytes(bound.origin) != plan_bytes(origin) {
-        return Ok(false)
+        return Ok(HoldDenied)
     }
     let row = {
         let Some(session) = map.get(h.sessions, id) else {
-            return Ok(false)
+            return Ok(HoldDenied)
         }
         let Some(choice) = map.get(session.selections, bound.selection) else {
-            return Ok(false)
+            return Ok(HoldDenied)
         }
         if !app_live(h, session, session.grant)
             || choice.since != bound.since
             || option.is_none(app_offer(h, choice.selection)?) {
-            return Ok(false)
+            return Ok(HoldDenied)
         }
         if let Some(caller) = view session.hosted {
             if !app_hosted_current(h, caller) {
-                return Ok(false)
+                return Ok(HoldDenied)
             }
         }
         if let Some((ref_id, install)) = view session.paired {
             let (pair, manager) = app_pairing(h, ref_id)?
             if pair.install_id != install || manager != session.manager {
-                return Ok(false)
+                return Ok(HoldDenied)
             }
         }
         AppWrite(
@@ -587,14 +589,51 @@ fn app_hold_write(
             selection: Some((clone(bound.selection), bound.since)),
         )
     }
-    if let Some(previous) = app_write_status(mut h, id)? {
+    let prior = app_write_status(mut h, id)?
+    if let Some(previous) = view prior {
         if let PendingWrite = previous.spend {
             return Error(StackWait("application writer pending"))
         }
     }
     app_record_write(mut h, row)?
     map.insert(mut h.writers, clone(id), take released)
-    Ok(true)
+    Ok(Held(take prior))
+}
+
+fn app_hold_write(
+    mut h: Host,
+    origin: store.GrantOrigin,
+    take released: Receiver[()],
+) -> Result[bool, StackError] waits {
+    match app_acquire_write(mut h, origin, take released)? {
+        Held(_) => Ok(true),
+        HoldDenied => Ok(false),
+    }
+}
+
+fn app_restore_write(mut h: Host, id: Bytes, prior: Option[AppWrite]) waits {
+    let written = {
+        let table = view h.t.app_writes
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(table), store.copy_env(id), store.copy_env(prior)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                match view e.2 {
+                    Some(row) => st(store.put(mut tx, e.0, e.1, clone(row))),
+                    None => {
+                        let _ = st(store.delete(mut tx, e.0, e.1))?
+                        Ok(())
+                    },
+                }
+            },
+        )
+    }
+    if let Ok(()) = decided_route_neutral(mut h, take written) {
+        if let Ok(()) = synced(mut h) {
+            let _ = map.remove(mut h.writers, id)
+        }
+    }
 }
 
 fn app_writer(mut h: Host, take request: runner.steps.WriteRequest, now: Now) waits {
@@ -605,10 +644,16 @@ fn app_writer(mut h: Host, take request: runner.steps.WriteRequest, now: Now) wa
         released: take released,
         reply: take reply,
     ) = take request
-    let answer = match app_hold_write(mut h, origin, take released) {
-        Ok(true) => Some(true),
-        Ok(false) => Some(false),
-        Error(_) => None,
+    match app_acquire_write(mut h, origin, take released) {
+        Ok(Held(take prior)) => match channel.try_send(reply, Some(true)) {
+            Ok(()) => (),
+            Error(Closed(_)) | Error(Full(_)) => app_restore_write(mut h, origin.grant, take prior),
+        },
+        Ok(HoldDenied) => match channel.try_send(reply, Some(false)) {
+            Ok(()) | Error(Closed(_)) | Error(Full(_)) => (),
+        },
+        Error(_) => match channel.try_send(reply, None) {
+            Ok(()) | Error(Closed(_)) | Error(Full(_)) => (),
+        },
     }
-    let _ = channel.try_send(reply, answer)
 }

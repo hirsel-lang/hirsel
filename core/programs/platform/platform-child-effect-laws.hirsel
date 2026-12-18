@@ -643,3 +643,136 @@ fn child_withdrawal_after_schedule(
     }
     Ok(())
 }
+
+fn writer_issue(
+    mut r: Rig,
+    conn: u64,
+    selection: operator.AppSelection,
+    op: u64,
+) -> (operator.AppGrant, store.GrantOrigin) waits {
+    let grant = consent_session(mut r)
+    consent_choose(mut r, conn, grant, [clone(selection)])
+    let req = consent_issued(mut r, grant, request_id(op), selection, plan_bytes(op))
+    let bound = option.unwrap(result.unwrap(stack_get(r.h, r.h.t.app_requests, req)))
+    (grant, clone(bound.origin))
+}
+
+@test
+fn child_writer_undelivered_reply_releases_hold(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 8)
+    r.h.calls.origin = Some(0)
+    let plan = consent_plan(r, 100, None)
+    consent_install(mut r, plan)
+    let selection = consent_selection(option.unwrap(consent_observe(mut r, "api")), 0)
+
+    // 1. Closed reply channel (no prior write): hold is rolled back even while guard stays alive.
+    let (g_closed, origin_closed) = writer_issue(mut r, 960, clone(selection), 81)
+    let (guard_closed, released_closed): (Sender[()], Receiver[()]) = channel.new(1)
+    let (reply_closed, recv_closed): (Sender[Option[bool]], Receiver[Option[bool]]) = channel.new(1)
+    let _ = take recv_closed
+    app_writer(
+        mut r.h,
+        runner.steps.WriteRequest(
+            origin: take origin_closed,
+            released: take released_closed,
+            reply: take reply_closed,
+        ),
+        r.now,
+    )
+    expect(!map.contains(r.h.writers, g_closed.grant), "closed reply left writer held")
+    expect(
+        option.is_none(result.unwrap(stack_get(r.h, r.h.t.app_writes, g_closed.grant))),
+        "closed reply left PendingWrite row",
+    )
+    effect_end(mut r, g_closed)
+    let NoSpend = result.unwrap(app_spend(mut r.h, g_closed.grant)) else {
+        fail("closed reply was not fenced as NoSpend")
+    }
+    let _ = take guard_closed
+
+    // 2. Full reply channel (no prior write): hold is rolled back without displacing queued item.
+    let (g_full, origin_full) = writer_issue(mut r, 961, clone(selection), 82)
+    let (guard_full, released_full): (Sender[()], Receiver[()]) = channel.new(1)
+    let (reply_full, recv_full): (Sender[Option[bool]], Receiver[Option[bool]]) = channel.new(1)
+    result.unwrap(channel.try_send(reply_full, None))
+    app_writer(
+        mut r.h,
+        runner.steps.WriteRequest(
+            origin: take origin_full,
+            released: take released_full,
+            reply: take reply_full,
+        ),
+        r.now,
+    )
+    expect(!map.contains(r.h.writers, g_full.grant), "full reply left writer held")
+    expect(
+        option.is_none(result.unwrap(stack_get(r.h, r.h.t.app_writes, g_full.grant))),
+        "full reply left PendingWrite row",
+    )
+    let Ok(None) = channel.try_receive(recv_full) else {
+        fail("full reply displaced existing value")
+    }
+    effect_end(mut r, g_full)
+    let NoSpend = result.unwrap(app_spend(mut r.h, g_full.grant)) else {
+        fail("full reply was not fenced as NoSpend")
+    }
+    let _ = take guard_full
+
+    // 3. Closed reply channel after a prior PossibleSpend restores PossibleSpend (never downgrades).
+    let (g_prior, origin_prior) = writer_issue(mut r, 962, clone(selection), 83)
+    let (guard_1, released_1): (Sender[()], Receiver[()]) = channel.new(1)
+    expect(
+        result.unwrap(app_hold_write(mut r.h, clone(origin_prior), take released_1)),
+        "initial hold failed",
+    )
+    let _ = take guard_1
+    let Some(settled) = result.unwrap(app_write_status(mut r.h, g_prior.grant)) else {
+        fail("missing settled write row")
+    }
+    let PossibleSpend = settled.spend else {
+        fail("expected PossibleSpend after first guard drop")
+    }
+    let (guard_2, released_2): (Sender[()], Receiver[()]) = channel.new(1)
+    let (reply_2, recv_2): (Sender[Option[bool]], Receiver[Option[bool]]) = channel.new(1)
+    let _ = take recv_2
+    app_writer(
+        mut r.h,
+        runner.steps.WriteRequest(
+            origin: take origin_prior,
+            released: take released_2,
+            reply: take reply_2,
+        ),
+        r.now,
+    )
+    expect(!map.contains(r.h.writers, g_prior.grant), "second closed reply left writer held")
+    effect_end(mut r, g_prior)
+    let PossibleSpend = result.unwrap(app_spend(mut r.h, g_prior.grant)) else {
+        fail("closed reply downgraded prior PossibleSpend")
+    }
+    let _ = take guard_2
+
+    // 4. Control: open empty reply channel delivers Some(true) and keeps withdrawal blocked while held.
+    let (g_ok, origin_ok) = writer_issue(mut r, 963, selection, 84)
+    let (guard_ok, released_ok): (Sender[()], Receiver[()]) = channel.new(1)
+    let (reply_ok, recv_ok): (Sender[Option[bool]], Receiver[Option[bool]]) = channel.new(1)
+    app_writer(
+        mut r.h,
+        runner.steps.WriteRequest(
+            origin: take origin_ok,
+            released: take released_ok,
+            reply: take reply_ok,
+        ),
+        r.now,
+    )
+    let Ok(Some(true)) = channel.try_receive(recv_ok) else {
+        fail("open reply did not receive Some(true)")
+    }
+    expect(map.contains(r.h.writers, g_ok.grant), "open reply dropped active writer")
+    r.conns += 1
+    let blocked = r.conns
+    send(mut r, blocked, AppEndAsk(clone(g_ok)))
+    expect(errored(r, blocked, BusyClass), "withdrawal succeeded while active writer held")
+    let _ = take guard_ok
+    unplug(mut r)
+    Ok(())
+}
