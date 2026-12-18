@@ -300,6 +300,7 @@ pub fn run() -> Result[(), Exit] {
     if main() == 0 { Ok(()) } else { Error(Exit(status: 1)) }
 }
 """)
+    paired("empty_lists", Path(__file__).with_name("empty_lists.hirsel").read_bytes(), "", [], [([], b"", 0, b"", b"")])
     paired("entry_site", b"""fn quotient(x: i64) -> i64 { 42 / x }
 pub fn main() -> Result[(), Exit] {
     let _ = quotient(0)
@@ -358,8 +359,7 @@ pub fn main() -> Result[(), Exit] {
 
 def check_task_targets(driver, compiler, work, arm_runner):
     """Run the same Cranelift laws against both registered Linux shell images."""
-    x86 = registered_shell(work)
-    arm = registered_shell(work, "aarch64")
+    x86, arm = registered_shell(work), registered_shell(work, "aarch64")
     check_entry_targets(driver, compiler, x86, arm, work, arm_runner)
     check_task_graphs(driver, compiler, x86, work, arm=arm, arm_runner=arm_runner)
 

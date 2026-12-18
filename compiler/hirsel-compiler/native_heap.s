@@ -140,7 +140,8 @@
 
 .section .text.list_new,"ax"
     mov esi, 24
-    allocate rsi, .Lnew_denied
+    xor r15d, r15d
+    allocate r15, .Lnew_denied
     finish .Lnew_denied
 
 .section .text.map_alloc,"ax"

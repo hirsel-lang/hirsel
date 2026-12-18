@@ -128,15 +128,11 @@
 
 // x0 = payload size, x1 = logical charge for maps. x19..x27 survive.
 // Rounded payloads through 2048 use 16-byte classes, larger ones powers of two.
-.macro allocate denied, map=0
+.macro allocate denied, charge=x6
     adds x6, x0, #15
     b.cs \denied
     and x6, x6, #-16
-    .if \map
-        mov x7, x1
-    .else
-        mov x7, x6
-    .endif
+    mov x7, \charge
     mov x9, #STATE
     ldr x10, [x9, #24]
     adds x10, x10, x7
@@ -235,12 +231,12 @@
 
 .section .text.list_new,"ax"
     mov x0, #24
-    allocate 9f
+    allocate 9f, xzr
     finish
 9:  capacity
 
 .section .text.map_alloc,"ax"
-    allocate 9f, 1
+    allocate 9f, x1
     finish
 9:  capacity
 
