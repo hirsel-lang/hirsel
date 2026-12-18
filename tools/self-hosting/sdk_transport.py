@@ -1,7 +1,8 @@
 """Project checked SDK transport declarations with the pinned development producer.
 
 The package checker emits a Hirsel data unit. Only the small renderer and that
-unit enter the customer emitter. No generator step invokes a Rust toolchain.
+unit enter the customer emitter. The lowering checks a driver unit with the same
+sources and emits its reachable bodies. No generator step invokes a Rust toolchain.
 """
 
 from hashlib import sha256
@@ -21,6 +22,7 @@ from tools.lib.hashutil import sha256_file
 
 
 SOURCE = Path(__file__).with_name('sdk-transport')
+DRIVER = 'tools/self-hosting/sdk-transport/frames.hirsel'
 SOCKET_FILES = {
     'net.hirsel': 'net', 'http1.hirsel': 'http1', 'websocket.hirsel': 'websocket',
     'wsock-buffer.hirsel': 'wsock', 'wsock-offer.hirsel': 'wsock',
@@ -83,29 +85,34 @@ class Transport:
 
     def __init__(self, root, work):
         self.producer = development.open_development(work)
+        self.work = work
         checker = bootstrap.guest_producer(root / 'compiler/hirsel-compiler')
-        target = (SOURCE / 'target.hirsel').read_bytes()
-        project = (SOURCE / 'project.hirsel').read_bytes()
-        entry = (SOURCE / 'main.hirsel').read_bytes()
-        self.build = bytes.fromhex(development.PIN) + checker.identity + b''.join(
-            sha256(data).digest() for data in (target, project, entry))
+        self.units = (*checker.units, ('closed', (SOURCE / 'target.hirsel').read_bytes()))
+        self.identity = checker.identity
         self.files = tuple(transport_sources(root))
-        rows = ''.join(f'    ({json.dumps(path)}, {json.dumps(module)}, {len(data)}u64),\n'
-                       for path, module, data in self.files)
-        literal = ''.join(f'\\x{x:02x}' for x in self.build)
-        inventory = ('fn inventory() -> List[(String, String, u64)] { [\n' + rows + '] }\n'
-                     + 'fn build_identity() -> Bytes { b"' + literal + '" }\n')
         self.checker = work / 'check-transport'
-        main = b'\n'.join((inventory.encode(), project, entry))
         self.session = None
         self.misses = []
         self.cache = NativeBuildCache.open()
         try:
-            units = (*checker.units, ('closed', target), ('main', main))
-            self.checker_digest = self._layout(ComponentSpec('sdk-check-transport', units), self.checker)
+            self.build, main = self._entry(self.files, ('identity', 'project'))
+            spec = ComponentSpec('sdk-check-transport', (*self.units, ('main', main)))
+            self.checker_digest = self._layout(spec, self.checker)
         except BaseException:
             self._close(abort=True)
             raise
+
+    def _entry(self, files, parts):
+        """Bind the producer, checker, target and generator sources, then inline the inventory."""
+        sources = [(SOURCE / f'{name}.hirsel').read_bytes() for name in (*parts, 'main')]
+        build = bytes.fromhex(development.PIN) + self.identity + b''.join(
+            sha256(data).digest() for data in (self.units[-1][1], *sources))
+        rows = ''.join(f'    ({json.dumps(path)}, {json.dumps(module)}, {len(data)}u64),\n'
+                       for path, module, data in files)
+        literal = ''.join(f'\\x{x:02x}' for x in build)
+        inventory = ('fn inventory() -> List[(String, String, u64)] { [\n' + rows + '] }\n'
+                     + 'fn build_identity() -> Bytes { b"' + literal + '" }\n')
+        return build, b'\n'.join((inventory.encode(), *sources))
 
     def __enter__(self):
         return self
@@ -169,6 +176,27 @@ class Transport:
             if regenerate:
                 return check(units)
             return self._component(spec, lambda _, inputs, work: check(inputs)).data
+        except _Unsupported:
+            return None
+
+    def lower(self, files, driver):
+        """Lower a driver unit and its checked closure to customer Rust, or None on refusal.
+
+        The lowering and its closed instruction table are generator inputs, so the
+        emitted identity covers them together with every checked source.
+        """
+        if [(p, m, len(d)) for p, m, d in files] != [(p, m, len(d)) for p, m, d in self.files]:
+            raise Refused('SDK transport source inventory changed')
+        rows = (*files, (DRIVER, 'frames', driver))
+        _, main = self._entry(rows, ('identity', 'lower', 'instructions'))
+        program = self.work / 'lower-transport'
+        digest = self._layout(ComponentSpec('sdk-lower-transport', (*self.units, ('main', main))), program)
+        units = tuple((module, data) for _, module, data in rows)
+        spec = ComponentSpec('sdk-transport-lowered', units, flags=tuple(path for path, _, _ in rows),
+                             deps=(('sdk-lower-transport', digest),))
+        try:
+            return self._component(
+                spec, lambda _, inputs, work: _run(program, digest, b''.join(data for _, data in inputs))).data
         except _Unsupported:
             return None
 

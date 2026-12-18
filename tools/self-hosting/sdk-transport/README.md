@@ -26,6 +26,23 @@ state with its pending offer, HTTP scanner, driver actions and failure types.
 Only this external check compiles the emitted Rust. It covers transport
 declarations alone. It does not register a worker or change either SDK command.
 
+## Lowered bodies
+
+`lower.hirsel` lowers checked Hirsel bodies, not declarations, to customer Rust.
+The checker has already monomorphized every generic, so each reachable function
+instance becomes one Rust function. Core operations go through the closed table
+in `instructions.hirsel`. Each entry is one Rust expression; any unlisted
+operation refuses and writes nothing. Both files are generator inputs and are
+bound into the emitted identity. The first consumer is `frames.hirsel`, which
+decodes and re-encodes Runner wire frames through `std.codec`.
+
+`check_transport_lowering` lowers that driver and refuses the same driver with
+one unlisted operation. It reopens the session to verify reuse. Only after the
+session closes does it compile the Rust and replay every recorded frame from
+`client-corpus.json`. Each frame must come back byte for byte, and a frame with
+a trailing byte must fail. Run it separately from the declarations check, with
+the same `$rustc` and consumer limits.
+
 Run from the repository root after installing the shared development producer.
 The external validation job supplies its Rust compiler. It receives the
 generated source after the native session closes. Use the same consumer

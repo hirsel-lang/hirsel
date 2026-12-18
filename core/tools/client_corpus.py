@@ -190,6 +190,59 @@ def check_transport_projection(rustc):
           'image substitution, stale and unsupported type refusals')
 
 
+def check_transport_lowering(rustc):
+    """Lower the frame driver and its checked closure, then round-trip every recorded frame."""
+    import sys
+
+    sys.path[:0] = [str(ROOT), str(ROOT / 'tools/self-hosting')]
+    try:
+        from sdk_transport import SOURCE, Transport
+    finally:
+        del sys.path[:2]
+
+    # The closure is the driver, the wire types and the std.codec bodies. The
+    # instruction table is closed, so a driver using an operation it does not
+    # list must produce no customer output.
+    driver = (SOURCE / 'frames.hirsel').read_bytes()
+    comment = b'// Count only frames that came back byte for byte.'
+    unlisted = driver.replace(comment, b'list.insert(mut again, 0, 0u8)'.ljust(len(comment)), 1)
+    if unlisted == driver:
+        raise SystemExit('invalid SDK lowering fixture')
+    with (tempfile.TemporaryDirectory(prefix='hirsel-lower-') as directory,
+          Transport(ROOT, Path(directory)) as projection):
+        lowered = projection.lower(projection.files, driver)
+        if not lowered:
+            raise SystemExit('SDK lowering refused the frame driver')
+        if projection.lower(projection.files, unlisted) is not None:
+            raise SystemExit('SDK lowering admitted an operation outside its instruction table')
+    with (tempfile.TemporaryDirectory(prefix='hirsel-lower-warm-') as directory,
+          Transport(ROOT, Path(directory)) as warm):
+        if warm.lower(warm.files, driver) != lowered:
+            raise SystemExit('warm SDK lowering changed the customer output')
+        if warm.misses:
+            raise SystemExit(f'unchanged SDK components rebuilt: {warm.misses}')
+
+    # Only this external step compiles and runs the lowered Rust.
+    corpus = json.loads((ROOT / 'core/programs/runner/tests/client-corpus.json').read_bytes())
+    frames = [bytes.fromhex(step[key]) for case in corpus['cases'] for step in case['steps']
+              for key in ('up', 'down') if step.get(key)]
+    with tempfile.TemporaryDirectory(prefix='hirsel-lower-rust-') as directory:
+        work = Path(directory)
+        (work / 'frames.rs').write_bytes(lowered)
+        program = work / 'frames'
+        subprocess.run([rustc, *RUSTC_FLAGS, '-o', program, work / 'frames.rs'], check=True, cwd=work)
+        stream = b''.join(len(frame).to_bytes(4, 'big') + frame for frame in frames)
+        run = subprocess.run([program], input=stream, capture_output=True, check=True)
+        if run.stdout != f'frames {len(frames)}\n'.encode():
+            raise SystemExit(f'lowered frame codec printed {run.stdout[:200]!r}')
+        # A frame with one extra byte must not survive the round trip.
+        bad = frames[0] + b'\0'
+        if subprocess.run([program], input=len(bad).to_bytes(4, 'big') + bad, capture_output=True).returncode != 1:
+            raise SystemExit('lowered frame codec accepted a frame with a trailing byte')
+    print(f'PASS {len(frames)} recorded frames through {len(lowered)} lowered Rust bytes, '
+          'warm native reuse, closed instruction table')
+
+
 def place_flags(release, directory):
     return [*(('--release',) if release else ()), '--source-core', '--source-std', '--dir', str(directory),
             '--set', 'build.root_limit=268435456', *PLACE_ALLOWANCE]
