@@ -14,6 +14,7 @@ def without_lookup(image):
              if len(line.split()) >= 8 and line.split()[0].rstrip(":").isdigit()}
     assert names, "no ELF symbols examined"
     forbidden = re.compile(r"(?:hs_resolver_(?:start|worker)|(?:hs_)?(?:getaddrinfo|freeaddrinfo)|"
+                           r"hirsel_(?:kernel_resolve|resolver_row)_(?:installer|embed|launcher)|"
                            r"getnameinfo|getipnodebyname|gethostby.*|nss_.*gethostby.*|res_n?(?:query|search|send).*)")
     assert not (found := sorted(filter(forbidden.fullmatch, names))), found
 
