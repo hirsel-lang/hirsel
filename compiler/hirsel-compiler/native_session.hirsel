@@ -17,21 +17,67 @@ type Discovery {
 pub opaque type Input {
     definition: Definition,
     body: ir.Body,
+    edges: List[u32],
     discovery: Option[Discovery]
 }
 
 pub fn input(take name: Definition, take body: ir.Body) -> Input {
-    Input(definition: take name, body: take body, discovery: None)
+    Input(definition: take name, body: take body, edges: list.new(), discovery: None)
 }
 
 pub fn input_body(row: Input) -> View[ir.Body] in row {
     view row.body
 }
 
+pub type Declaration: key {
+    id: u32,
+    unit: u32,
+    name: String,
+    specialized: bool,
+    available: bool,
+    checked: bool
+}
+
+pub type Demand: key {
+    id: u32,
+    definition: Definition,
+    edges: List[u32],
+    reused: bool,
+    replayed: bool,
+    start: u64,
+    cells: u64
+}
+
+pub type Reach: key {
+    root: u32,
+    declarations: List[Declaration],
+    members: List[Demand],
+    link: Inline[u32, 8]
+}
+
+pub type DemandFault: key {
+    reason: String,
+    missing: Option[u32],
+    pending: List[u32]
+}
+
+type Walk {
+    scope: Option[Digest],
+    instances: Map[u32, String],
+    lost: Option[u32],
+    pending: List[u32],
+    members: List[Demand]
+}
+
+fn walk() -> Walk {
+    Walk(scope: None, instances: map.new(), lost: None, pending: list.new(), members: list.new())
+}
+
 pub type Inputs {
     object: bool,
     rows: List[Input],
     probes: lower.Probes,
+    reach: Option[Reach],
     index: Map[u32, u64],
     lowered: u64,
     reused: u64
@@ -59,6 +105,7 @@ fn inputs(object: bool) -> Inputs {
         object: object,
         rows: list.new(),
         probes: lower.probes(),
+        reach: None,
         index: map.new(),
         lowered: 0,
         reused: 0,
@@ -104,9 +151,10 @@ fn previous(s: Session, object: bool, id: u32, name: Definition) -> Option[u64] 
 
 fn share(s: Session, mut batch: Batch, id: u32, old: u64, take row: Input) -> member.Member {
     let slot = list.len(batch.next.rows)
-    let Input(definition: take name, discovery: take proof, ..) = take row
+    let mut shared = take row
+    shared.body = ir.empty()
     list.push(mut batch.shared, (slot, old))
-    list.push(mut batch.next.rows, Input(definition: take name, body: ir.empty(), discovery: take proof))
+    list.push(mut batch.next.rows, take shared)
     map.insert(mut batch.next.index, id, slot)
     let Some(link) = view s.link else { fail("missing native member") }
     clone(link.members[old + 1])
@@ -171,10 +219,16 @@ fn reachable_member(
     mut p: lower.Program,
     prefix: Digest,
     mut marks: check.TypeMarks,
+    instances: Map[u32, String],
 ) -> Result[member.Member, String] {
     let i: u64 = int.widen(id)
     let n = list.len(c.signatures)
-    let name = definition(m, n, p, i)
+    let name = if let Some(label) = map.get(instances, id) {
+        let f = m.functions[i]
+        Named(unit: clone(m.units[int.widen(f.unit)].name), name: clone(label))
+    } else {
+        definition(m, n, p, i)
+    }
     let key = if i < n {
         match option.copied(map.get(p.probe_keys, i)) {
             Some(d) => Some(d),
@@ -192,7 +246,12 @@ fn reachable_member(
             if let Some(proof) = view s.inputs.rows[old].discovery {
                 if proof.environment == prefix && proof.body == d {
                     list.append(mut p.helpers, proof.additions)
-                    let row = Input(definition: take name, body: ir.empty(), discovery: Some(clone(proof)))
+                    let row = Input(
+                        definition: take name,
+                        body: ir.empty(),
+                        edges: clone(s.inputs.rows[old].edges),
+                        discovery: Some(clone(proof)),
+                    )
                     return Ok(share(s, mut batch, id, old, take row))
                 }
             }
@@ -268,4 +327,114 @@ fn update_link(
     }
     s.link = Some(take link)
     Ok(full)
+}
+
+fn scope_text(mut buf: Bytes, text: String) {
+    list.put_word_le(mut buf, string.byte_len(text))
+    list.append(mut buf, string.as_bytes(text))
+}
+
+fn demand_fault(take reason: String) -> DemandFault {
+    DemandFault(reason: take reason, missing: None, pending: list.new())
+}
+
+fn declarations(
+    m: source.syntax.Module,
+    diag: check.RevisionDiagnosis,
+    entry: u32,
+    mut trace: Walk,
+) -> Result[List[Declaration], DemandFault] {
+    let mut buf: Bytes = [0x56]
+    list.put_word_le(mut buf, entry)
+    list.put_word_le(mut buf, list.len(m.packages))
+    for pkg in m.packages {
+        scope_text(mut buf, pkg.id)
+        scope_text(mut buf, pkg.root)
+        list.put_word_le(mut buf, list.len(pkg.aliases))
+        for binding in pkg.aliases {
+            scope_text(mut buf, binding.alias)
+            list.put_word_le(mut buf, binding.package)
+        }
+    }
+    let mut rows: List[Declaration] = list.new()
+    let mut templates: Map[u32, bool] = map.new()
+    let mut found = trace.lost == None
+    for i in 0u64 .. list.len(m.functions) {
+        let f = m.functions[i]
+        if f.generics.len > 0 && !f.codec_value {
+            map.insert(mut templates, f.name, true)
+            continue
+        }
+        let k = list.len(rows)
+        if k >= list.len(diag.bodies) { return Error(demand_fault("missing checked declaration")) }
+        let id: u32 = int.narrow(i)
+        let withheld = trace.lost == Some(id)
+        found = found || withheld
+        let available = !withheld && f.body.index != source.syntax.NO_BODY
+        let d = view diag.bodies[k]
+        list.put_word_le(mut buf, id)
+        scope_text(mut buf, d.name)
+        list.push(mut buf, f.visibility)
+        list.push(mut buf, if f.waits { 1u8 } else { 0u8 })
+        list.push(mut buf, if f.noalloc { 1u8 } else { 0u8 })
+        list.push(mut buf, if available { 1u8 } else { 0u8 })
+        let specialized = option.copied(map.get(templates, f.name)) != None
+        if specialized { map.insert(mut trace.instances, id, clone(d.name)) }
+        list.push(mut rows, Declaration(
+            id: id,
+            unit: f.unit,
+            name: clone(d.name),
+            specialized: specialized,
+            available: available,
+            checked: d.checked,
+        ))
+    }
+    if !found { return Error(demand_fault("unknown withheld body")) }
+    if list.len(rows) != list.len(diag.bodies) { return Error(demand_fault("extra checked declaration")) }
+    trace.scope = Some(check.digest_bytes(buf))
+    Ok(take rows)
+}
+
+/// The root and withheld body refer to whole-checked function slots. Withholding
+/// affects native demand only. A refusal leaves the last published reach intact.
+pub fn scoped_executable(
+    mut s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    diag: check.RevisionDiagnosis,
+    lost: Option[u32],
+) -> Result[Bytes, DemandFault] {
+    let Some(entry) = c.entry else { return Error(demand_fault("missing demand root")) }
+    let i: u64 = int.widen(entry)
+    if i >= list.len(m.functions) || m.functions[i].unit >= check.program_units(m)
+        || m.functions[i].generics.len != 0 || !list.is_empty(c.signatures[i].params)
+        || c.signatures[i].result != types.I64 {
+        return Error(demand_fault("invalid demand root"))
+    }
+    let mut trace = walk()
+    trace.lost = lost
+    let rows = declarations(m, diag, entry, mut trace)?
+    let result = linked_members(s, m, c, None, [], mut trace)
+    let (batch, members) = match take result {
+        Ok(take built) => take built,
+        Error(take why) => {
+            let Walk(pending: take pending, ..) = take trace
+            let missing = if list.is_empty(pending) { None } else { lost }
+            return Error(DemandFault(reason: take why, missing: missing, pending: take pending))
+        }
+    }
+    if let Error(take why) = publish(mut s, take batch, members) {
+        return Error(demand_fault(take why))
+    }
+    let Some(link) = view s.link else { fail("missing demand image") }
+    let Walk(members: take observed, ..) = take trace
+    let mut placed = take observed
+    for k in 0u64 .. list.len(placed) {
+        placed[k].start = link.starts[k + 1]
+        placed[k].cells = link.cells[k + 1]
+    }
+    let image = elf(link.image, c)
+    let identity = check.digest_bytes(link.image)
+    s.inputs.reach = Some(Reach(root: entry, declarations: take rows, members: take placed, link: identity))
+    Ok(take image)
 }

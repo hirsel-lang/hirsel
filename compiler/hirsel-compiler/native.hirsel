@@ -815,6 +815,18 @@ fn check_layouts(m: source.syntax.Module, c: check.Checked, object: bool) -> Res
     Ok(())
 }
 
+fn enqueue(mut seen: List[bool], mut pending: List[u32], f: u32) -> Result[(), String] {
+    let k: u64 = int.widen(f)
+    if k >= list.len(seen) {
+        return Error("function reference outside the checked module")
+    }
+    if !seen[k] {
+        seen[k] = true
+        list.push(mut pending, f)
+    }
+    Ok(())
+}
+
 // The executable starts at one entry. Follow every emitted function reference,
 // including callable dispatch, lifted literals and copy/drop helpers. Preserve
 // original symbol numbers so the reference checker and linker see the same graph.
@@ -826,11 +838,18 @@ fn compile_reachable(
     c: check.Checked,
     entry: u32,
     mut members: List[member.Member],
+    mut trace: Walk,
 ) -> Result[(), String] {
     check_layouts(m, c, batch.next.object)?
     let n = list.len(c.signatures)
     let mut marks = check.type_marks(c)
-    let headers = check.resolved_headers(m, c, mut marks)
+    let mut headers = check.resolved_headers(m, c, mut marks)
+    if let Some(scope) = trace.scope {
+        let mut buf: Bytes = [0x57]
+        append_digest(mut buf, headers)
+        append_digest(mut buf, scope)
+        headers = check.digest_bytes(buf)
+    }
     let context = Some((batch.next.object, headers))
     let mut p = lower.planned(m, c, context, s.inputs.probes, mut batch.next.probes, mut marks)
     // A hit bypasses lowering, but admission covers even unreachable bodies.
@@ -844,25 +863,44 @@ fn compile_reachable(
     while next < list.len(pending) {
         let id = pending[next]
         next += 1
+        if trace.lost == Some(id) {
+            trace.pending = take pending
+            return Error("demanded body unavailable")
+        }
         let start = list.len(p.helpers)
-        let item = reachable_member(s, mut batch, m, c, id, mut p, prefix, mut marks)?
+        let lowered = batch.next.lowered
+        let shared = list.len(batch.shared)
+        let slot = list.len(batch.next.rows)
+        let item = reachable_member(
+            s, mut batch, m, c, id, mut p, prefix, mut marks, trace.instances,
+        )?
         for k in start .. list.len(p.helpers) {
             prefix = extend(prefix, p.helpers[k])
         }
         while list.len(seen) < n + list.len(p.helpers) {
             list.push(mut seen, false)
         }
-        for j in 0u64 .. list.len(item.refs) {
-            if let member.Function(f) = item.refs[j].target {
-                let k: u64 = int.widen(f)
-                if k >= list.len(seen) {
-                    return Error("function reference outside the checked module")
-                }
-                if !seen[k] {
-                    seen[k] = true
-                    list.push(mut pending, f)
+        let replayed = batch.next.lowered == lowered
+        if replayed && trace.scope != None {
+            for f in batch.next.rows[slot].edges { enqueue(mut seen, mut pending, f)? }
+        } else {
+            for j in 0u64 .. list.len(item.refs) {
+                if let member.Function(f) = item.refs[j].target {
+                    enqueue(mut seen, mut pending, f)?
+                    if trace.scope != None { list.push(mut batch.next.rows[slot].edges, f) }
                 }
             }
+        }
+        if trace.scope != None {
+            list.push(mut trace.members, Demand(
+                id: id,
+                definition: clone(batch.next.rows[slot].definition),
+                edges: clone(batch.next.rows[slot].edges),
+                reused: list.len(batch.shared) > shared,
+                replayed: replayed,
+                start: 0,
+                cells: 0,
+            ))
         }
         list.push(mut members, take item)
     }
@@ -898,7 +936,8 @@ fn linked(
     statics: Option[u64],
     grants: List[(u32, u64, bool)],
 ) -> Result[(), String] {
-    let (batch, members) = linked_members(s, m, c, statics, grants)?
+    let mut trace = walk()
+    let (batch, members) = linked_members(s, m, c, statics, grants, mut trace)?
     publish(mut s, take batch, members)
 }
 
@@ -909,6 +948,7 @@ fn linked_members(
     c: check.Checked,
     statics: Option[u64],
     grants: List[(u32, u64, bool)],
+    mut trace: Walk,
 ) -> Result[(Batch, List[member.Member]), String] {
     let Some(entry) = c.entry else {
         return Error("no `main` function")
@@ -962,7 +1002,7 @@ fn linked_members(
         list.push(mut members, start(id, program, maps, statics)?)
         list.push(mut members, emit_member(s, mut batch, id, input(EntryWrapper, take wrapper))?)
     }
-    compile_reachable(s, mut batch, m, c, entry, mut members)?
+    compile_reachable(s, mut batch, m, c, entry, mut members, mut trace)?
     host_routines(mut members)?
     routines(mut members)?
     decimal_routines(mut members)?

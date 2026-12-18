@@ -1402,3 +1402,167 @@ fn recursive_probes_leave_helper_discovery_to_reachable_lowering() -> Result[(),
     assert(back.body == cold.body && lower.probe_work(rs.code.inputs.probes) == (0, 1))
     Ok(())
 }
+
+fn demand_revision(
+    mut sem: check.Session,
+    mut code: native.Session,
+    take parsed: source.syntax.Module,
+    entry: u32,
+    lost: Option[u32],
+) -> Result[Bytes, native.DemandFault] {
+    let mut m = take parsed
+    let Ok((take checked, diag)) = check.check_session(mut sem, mut m) else { fail("whole check") }
+    let mut c = take checked
+    c.entry = Some(entry)
+    let image = native.scoped_executable(mut code, m, c, diag, lost)?
+    let Ok(fresh) = native.image(m, c) else { fail("fresh reach") }
+    assert(image == native.elf(fresh, c))
+    let Some(r) = view code.inputs.reach else { fail("missing reach") }
+    let Some(link) = view code.link else { fail("missing link") }
+    assert(r.root == entry && r.link == check.digest_bytes(fresh))
+    assert(list.len(r.members) == list.len(code.inputs.rows))
+    for k in 0u64 .. list.len(r.members) {
+        let d = view r.members[k]
+        assert(link.members[k + 1].header.origin == member.Function(d.id))
+        assert(d.start == link.starts[k + 1] && d.cells == link.cells[k + 1])
+        let mut edges: List[u32] = list.new()
+        for row in link.members[k + 1].refs {
+            if let member.Function(f) = row.target { list.push(mut edges, f) }
+        }
+        assert(edges == d.edges)
+    }
+    Ok(take image)
+}
+
+@test
+fn scoped_native_demands_follow_root_and_availability_even_when_machine_bytes_match() -> Result[(), ()] {
+    let src =
+        #|fn left() -> i64 { 7 }
+        #|fn away() -> i64 { 7 }
+        #|fn first() -> i64 { left() + left() }
+        #|fn other() -> i64 { away() + away() }
+        #|
+    let mut sem = check.session()
+    let mut code = native.session()
+    let mut original: Bytes = list.new()
+    for entry in [2u32, 2u32, 3u32, 2u32] {
+        let m = inc_read_units([("app", clone(src))])
+        let Ok(image) = demand_revision(mut sem, mut code, take m, entry, None) else { return Error(()) }
+        let Some(r) = view code.inputs.reach else { return Error(()) }
+        assert(list.len(r.members) == 2 && list.len(r.declarations) == 4)
+        assert(r.members[0].id == entry && r.members[1].id == entry - 2)
+        assert(r.members[0].edges == [entry - 2, entry - 2] && list.is_empty(r.members[1].edges))
+        if list.is_empty(original) { original = clone(image) }
+        assert((image == original) == (entry == 2))
+        if sem.revision == 2 {
+            assert(r.members[0].replayed && r.members[1].replayed && code.inputs.reused == 2)
+        } else {
+            assert(!r.members[0].replayed && !r.members[1].replayed)
+        }
+    }
+    let retargeted = swap(src, "left() + left()", "away() + away()")
+    let redirected = inc_read_units([("app", take retargeted)])
+    let Ok(same) = demand_revision(mut sem, mut code, take redirected, 2, None) else { return Error(()) }
+    let Some(redirect) = clone(code.inputs.reach) else { return Error(()) }
+    assert(same == original && redirect.members[0].edges == [1, 1] && !redirect.members[0].replayed)
+    let restored = inc_read_units([("app", clone(src))])
+    let Ok(_) = demand_revision(mut sem, mut code, take restored, 2, None) else { return Error(()) }
+    let good = clone(code.inputs.reach)
+    let missing = inc_read_units([("app", clone(src))])
+    let Error(fault) = demand_revision(mut sem, mut code, take missing, 2, Some(0)) else { return Error(()) }
+    assert(fault.missing == Some(0) && fault.pending == [2, 0] && fault.reason == "demanded body unavailable")
+    assert(code.inputs.reach == good)
+    let recovered = inc_read_units([("app", clone(src))])
+    let Ok(back) = demand_revision(mut sem, mut code, take recovered, 2, None) else { return Error(()) }
+    assert(back == original && code.inputs.lowered == 0)
+    let partial = inc_read_units([("app", clone(src))])
+    let Ok(kept) = demand_revision(mut sem, mut code, take partial, 2, Some(1)) else { return Error(()) }
+    let Some(r) = clone(code.inputs.reach) else { return Error(()) }
+    assert(!r.declarations[1].available && r.declarations[0].available && kept == original)
+    let changed = swap(swap(src, "left() -> i64 { 7 }", "left(x: i64) -> i64 { x }"),
+        "left() + left()", "left(7) + left(7)")
+    let next = inc_read_units([("app", take changed)])
+    let Ok(after) = demand_revision(mut sem, mut code, take next, 2, None) else { return Error(()) }
+    assert(after != original && code.inputs.lowered == 2)
+    Ok(())
+}
+
+@test
+fn scoped_native_reaches_concrete_instances_across_package_edits() -> Result[(), ()] {
+    let packages: List[source.syntax.Package] = [
+        scope_package("x/app", "", [("b", 3u32), ("util", 5u32)]),
+        scope_package("x/bridge", "bridge", [("a", 4u32), ("util", 5u32)]),
+        scope_package("x/value", "value", []),
+        scope_package("x/util", "util", []),
+    ]
+    let names: List[String] = ["value", "util", "bridge", "app"]
+    let mut sem = check.session()
+    let mut code = native.session()
+    let mut original: Bytes = list.new()
+    let mut specialization = string.new()
+    for spec in ["i32", "u32", "u32", "i32"] {
+        let units: List[(u32, List[String], String)] = [
+            (4u32, ["value"], "pub fn get() -> \(spec) { int.truncate(0xFFFFFFFFu64) }\n"),
+            (5u32, ["util"], "pub fn id[T: integer](x: T) -> T { x }\n"),
+            (3u32, ["bridge"], "pub fn relay() -> i64 { int.widen(util.id(a.get())) }\n"),
+            (2u32, ["main"], "fn fixed() -> i64 { int.widen(util.id(3u8)) }\nfn main() -> i64 { b.relay() + fixed() }\n"),
+        ]
+        let Ok(m) = scope_read(packages, names, units) else { return Error(()) }
+        let Ok(image) = demand_revision(mut sem, mut code, take m, 4, None) else { return Error(()) }
+        let Some(r) = view code.inputs.reach else { return Error(()) }
+        assert(list.len(r.members) == 6 && list.len(r.declarations) == 6)
+        assert(r.members[0].edges == [2, 3] && r.members[1].edges == [0, 5] && r.members[2].edges == [6])
+        assert(r.declarations[4].specialized && r.declarations[5].specialized)
+        assert(r.declarations[4].unit == 1 && r.declarations[5].unit == 1)
+        if sem.revision == 1 {
+            original = clone(image)
+            specialization = clone(r.declarations[4].name)
+        } else if sem.revision == 3 {
+            assert(code.inputs.lowered == 0 && code.inputs.reused == 6)
+        } else {
+            assert(!r.declarations[2].checked && !r.declarations[5].checked)
+            assert(r.declarations[0].checked && r.declarations[1].checked && r.declarations[4].checked)
+            assert(r.members[2].reused && r.members[5].reused && !r.members[1].replayed)
+            assert(!r.members[4].reused && r.members[4].id == 5)
+            if sem.revision == 2 {
+                assert(image != original && r.declarations[4].name != specialization)
+            } else {
+                assert(image == original && r.declarations[4].name == specialization)
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn scoped_native_replays_helper_edges_only_in_the_current_symbol_space() -> Result[(), ()] {
+    let source =
+        #|fn count(xs: List[String]) -> i64 {
+        #|    let ys = clone(xs)
+        #|    int.narrow(list.len(ys))
+        #|}
+        #|fn main() -> i64 { count(["a", "b"]) }
+        #|
+    let extra = "\(source)fn unused() -> i64 { 1 }\n"
+    let mut sem = check.session()
+    let mut code = native.session()
+    let mut first = 0u32
+    for src in [clone(source), clone(source), clone(extra), clone(extra), clone(source)] {
+        let m = inc_read_units([("app", clone(src))])
+        let Ok(_) = demand_revision(mut sem, mut code, take m, 1, None) else { return Error(()) }
+        let Some(r) = view code.inputs.reach else { return Error(()) }
+        assert(list.len(r.members) > 2)
+        let helper = view r.members[2]
+        let native.Helper(..) = view helper.definition else { return Error(()) }
+        if sem.revision == 1 { first = helper.id }
+        if src == extra { assert(helper.id == first + 1) } else { assert(helper.id == first) }
+        let same = sem.revision == 2 || sem.revision == 4
+        assert(helper.replayed == same && r.members[0].replayed == same)
+    }
+    let plain = inc_read_units([("app", clone(source))])
+    let mut m = take plain
+    let Ok((c, _)) = check.check_session(mut sem, mut m) else { return Error(()) }
+    let Ok(_) = native.executable_session(mut code, m, c) else { return Error(()) }
+    assert(code.inputs.reach == None)
+    Ok(())
+}
