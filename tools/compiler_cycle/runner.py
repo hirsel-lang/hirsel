@@ -13,6 +13,7 @@ import time
 from tools.lib.atomic import atomic_write_bytes, atomic_write_json, utc_now
 from tools.lib.hashutil import sha256_bytes, sha256_file
 
+from . import scoped
 from .cases import (
     CaseSpec,
     RuntimeFailure,
@@ -212,6 +213,7 @@ class SealedSession:
                 "payload_sha256": reply["payload_sha256"],
                 "status": reply["status"],
                 "meta": meta,
+                "metadata_bytes": reply["metadata_bytes"],
                 "body_sha256": reply["body_sha256"],
                 "exec_ms": reply["exec_ms"],
             }
@@ -393,6 +395,9 @@ def run_cycle(
     if built["rc"] != 0:
         return finish("admission_refused" if built["rc"] in (75, 125) else "build_failed", [])
 
+    if case.kind == "scoped":
+        receipt["build"]["checked_bodies"] = [c["name"] for c in producer_session.causes if c["checked"]]
+
     candidate_sha = built["candidate_sha256"]
     if (source_manifest["manifest_sha256"] == record["baseline_manifest_sha256"]
             and candidate_sha != record["producer_sha256"]):
@@ -422,10 +427,21 @@ def run_cycle(
     receipt["candidate_launched"] = True
     started = time.monotonic_ns()
     try:
-        reply = session.request(case.session_mode, subject_bytes)
-        receipt["intervals_ms"]["exec_ms"] = reply["exec_ms"]
-
         witness_ms = 0.0
+        if case.kind == "scoped":
+            launches = receipt["program_launches"] = {}
+
+            def launch(label, image, digest):
+                result, launches[label] = _run_program(run_dir / label, image, digest, use_bwrap)
+                return result
+
+            sequence = scoped.exercise(case.name, subject_bytes, session, launch)
+            execution = sum(r["exec_ms"] for r in session.requests) + sum(r["exec_ms"] for r in launches.values())
+            receipt["intervals_ms"]["exec_ms"] = round(execution, 3)
+            witness_ms = _ms_since(started) - execution
+        else:
+            reply = session.request(case.session_mode, subject_bytes)
+            receipt["intervals_ms"]["exec_ms"] = reply["exec_ms"]
         if witness_bytes is not None:
             w_lower = session.request("lower", witness_bytes)
             witness_ms += w_lower["exec_ms"]
@@ -452,7 +468,11 @@ def run_cycle(
         receipt["launch"]["stderr"] = exc.stderr.decode("utf-8", errors="replace")
         receipt["launch"]["unanswered"] = session.unanswered
         return finish("candidate_exited", [str(exc)])
-    except Refused:
+    except Refused as exc:
+        if case.kind == "scoped":
+            receipt["launch"] = session.close()
+            receipt["intervals_ms"]["witness_ms"] = _ms_since(started)
+            return finish("observation_mismatch", [str(exc)])
         session.abort()
         raise
     receipt["launch"] = session.close()
@@ -461,7 +481,9 @@ def run_cycle(
     program_ms = 0.0
     expected = expected_override if expected_override is not None else case.baseline_expected
     try:
-        if case.kind == "program":
+        if case.kind == "scoped":
+            observed = sequence
+        elif case.kind == "program":
             if reply["status"] != 0:
                 raise Refused(f"native compilation failed: {reply['body']!r}")
             emitted = receipt["launch"]["requests"][0]["body_sha256"]
@@ -664,6 +686,8 @@ def run_control(
             raise Refused("mutated candidate produced identical output to baseline")
         if case.kind == "program" and mut["observed"]["program_sha256"] == base["observed"]["program_sha256"]:
             raise Refused("lowering edit did not change the emitted executable")
+        if case.kind == "scoped":
+            scoped.verify_edit(case.name, base, mut)
         if mut["last_good_after"] != base_bin_sha:
             raise Refused("mutated step unexpectedly altered last_good")
         # The resident answer must be the bytes a producer with no session state lays out.

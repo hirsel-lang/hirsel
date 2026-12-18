@@ -222,7 +222,38 @@ ARITHMETIC = CaseSpec(
 
 CASES: dict[str, CaseSpec] = {
     "e0": replace(ARITHMETIC, name="e0", mutation=None, mutated_expected=None),
+    "e3": CaseSpec(
+        name="e3",
+        kind="scoped",
+        session_mode="native",
+        subject_fixture="e3_driver.json",
+        witness_fixture=None,
+        mutation=MutationSpec(
+            relpath="hirsel-compiler/native_session.hirsel",
+            old="if proof.environment == prefix && proof.body == d {",
+            new="if false && proof.environment == prefix && proof.body == d {",
+            description="rediscover demand instead of replaying the previous discovery proof",
+        ),
+        baseline_expected={"repeat_replayed": ["app.entry.main", "bridge.api.relay", "left.leaf.value"]},
+        mutated_expected={"repeat_replayed": []},
+    ),
     "e4": ARITHMETIC,
+    "e5": CaseSpec(
+        name="e5",
+        kind="scoped",
+        session_mode="native",
+        subject_fixture="e5_ripple.json",
+        witness_fixture=None,
+        mutation=MutationSpec(
+            relpath="hirsel-source/syntax.hirsel",
+            old="pub const SUB: u8 = 5",
+            new="pub const SUB: u8 = 4",
+            description="assign subtraction the public addition tag across source and compiler packages",
+        ),
+        # Sign extension selects 37 or 27, then the operator combines it with 5.
+        baseline_expected={"answers": [32, 32, 22, 32, 5, 5, 5]},
+        mutated_expected={"answers": [42, 42, 32, 42, 5, 5, 5]},
+    ),
     "e6": replace(
         ARITHMETIC,
         name="e6",
@@ -340,7 +371,9 @@ ALIASES: dict[str, str] = {
     "e2": "e2",
     "e2-literal": "e2",
     "e2-loan": "e2-loan",
+    "e3": "e3",
     "e4": "e4",
+    "e5": "e5",
     "e6": "e6",
 }
 

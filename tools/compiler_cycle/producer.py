@@ -141,6 +141,7 @@ class ProducerSession:
         self.sha256 = expected_sha256
         self.kit = kit
         self.requests = 0
+        self.causes: list[dict] = []
         cmd = [str(compiler)]
         if runner_cmd:
             cmd = [*shlex.split(runner_cmd), *cmd]
@@ -161,6 +162,7 @@ class ProducerSession:
             raise
         self.requests += 1
         meta = reply["meta"]
+        self.causes = meta.get("causes", [])
         if meta.get("mode") != "standalone" or meta.get("request") != self.requests:
             self._client.abort()
             raise Refused(f"producer reply does not answer standalone request {self.requests}: {meta!r}")

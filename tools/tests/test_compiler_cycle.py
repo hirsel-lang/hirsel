@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.compiler_cycle import cases, producer, runner, seed, session  # noqa: E402
+from tools.compiler_cycle import cases, producer, runner, scoped, seed, session  # noqa: E402
 from tools.compiler_cycle.errors import Refused  # noqa: E402
 from tools.lib.hashutil import sha256_bytes, sha256_file  # noqa: E402
 
@@ -131,6 +131,44 @@ def make_fake_seed_kit(root: Path, script_body: str) -> tuple[Path, Path, str]:
 
 
 class FixturesAndParsersTest(unittest.TestCase):
+    def test_cold_walk_uses_only_the_callers_bindings_and_keeps_duplicate_edges(self):
+        raw, _ = cases.load_pinned_fixture(cases.resolve_case("e3").subject_fixture)
+        steps = {rev.label: rev for rev in scoped.revisions("e3", raw)}
+        baseline = scoped.cold_walk(steps["cold"])
+        retarget = scoped.cold_walk(steps["retarget"])
+        self.assertEqual(steps["cold"].request()[0], steps["retarget"].request()[0])
+        self.assertEqual(baseline.edges[4], [2, 2])
+        self.assertEqual(baseline.pending, [4, 2, 0])
+        self.assertEqual(retarget.pending, [4, 2, 1])
+        self.assertEqual(scoped.cold_walk(steps["root"]).pending, [3, 1])
+        self.assertEqual(scoped.cold_walk(steps["missing_alias"]).refusal, "bridge.api:1:29: unknown function")
+        # A stale closure with identical cardinality and image must be refused.
+        stale = {"root": 4, "members": [{"id": i} for i in baseline.pending], "declarations": []}
+        with self.assertRaisesRegex(Refused, "demand closure"):
+            scoped.verify_reach(steps["retarget"], retarget, {"reach": stale}, b"")
+        lost = scoped.cold_walk(steps["lost"])
+        self.assertEqual(lost.missing, 0)
+        self.assertIsNone(scoped.cold_walk(steps["unreachable_loss"]).missing)
+        for pending, status in (([4, 2, 1], 70), (lost.pending, 0)):
+            fault = "demanded body unavailable"
+            reply = {"status": status, "body": fault + "\n",
+                     "meta": {"missing": 0, "pending": pending, "error": fault, "retained": {}}}
+            with self.assertRaises(Refused):
+                scoped.verify_refusal(steps["lost"], lost, reply, {})
+
+    def test_ripple_distinguishes_changed_specialization_and_refuses_a_declined_patch(self):
+        raw, _ = cases.load_pinned_fixture(cases.resolve_case("e5").subject_fixture)
+        steps = {rev.label: rev for rev in scoped.revisions("e5", raw)}
+        cold, header = (scoped.cold_walk(steps[label]) for label in ("cold", "header"))
+        self.assertEqual(cold.edges[2], [0, 5])
+        self.assertEqual(cold.names[5], "common.identity.id[F11]")
+        self.assertEqual(header.names[5], "common.identity.id[F8]")
+        self.assertEqual(header.names[6], cold.names[6])
+        self.assertEqual(scoped.cold_walk(steps["fixed_header"]).pending, [3, 6])
+        with self.assertRaisesRegex(Refused, "requires repaired"):
+            scoped.verify_link(steps["header"], {"relink": "full"},
+                               [{"id": i} for i in header.pending], cold.pending)
+
     def test_equal_output_does_not_cover_rechecks_recompiles_or_relinks(self):
         cold = {
             "checked": 5, "reused": 0, "retained": {"bodies": 5},

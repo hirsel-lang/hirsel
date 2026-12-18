@@ -163,6 +163,7 @@ class SessionV1Client:
         return {
             "status": status,
             "meta": meta,
+            "metadata_bytes": meta_len,
             "body": body_bytes,
             "exec_ms": round(elapsed_ms, 3),
             "payload_sha256": sha256_bytes(payload),

@@ -364,7 +364,7 @@ def python_gates(out, reads, root):
                            data=["tools/self-hosting/bootstrap.py", "tools/self-hosting/registered_shell.py"]
                                 + [f"tools/compiler_cycle/{name}" for name in (
                                     "__init__.py", "cases.py", "cli.py", "errors.py", "producer.py", "runner.py", "seed.py",
-                                    "session.py",
+                                    "scoped.py", "session.py", "fixtures/e3_driver.json", "fixtures/e5_ripple.json",
                                     "fixtures/MANIFEST.json", "fixtures/e1_failure_edge.graph",
                                     "fixtures/e1_source_witness.hirsel", "fixtures/e2_literal_refusal.hirsel",
                                     "fixtures/e2_loan_refusal.hirsel", "fixtures/e4_arithmetic.hirsel")]))

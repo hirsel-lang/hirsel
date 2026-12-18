@@ -170,7 +170,7 @@ USAGE = (
     "\nbaseline and control compose the registered shell from the Direct kit inputs\n"
     "HIRSEL_DIRECT_KIT, HIRSEL_KIT_{KERNEL,PROVIDER,SUPERVISOR,LOADER,PROVIDER_X86_64} and\n"
     "HIRSEL_TARGET_SHELL_X86_64; a cycle lays the edited compiler out with the baseline producer.\n"
-    "\ncases: e0 (control only), e1, e2 (alias e2-literal), e2-loan, e4, e6"
+    "\ncases: e0 (control only), e1, e2 (alias e2-literal), e2-loan, e3, e4, e5, e6"
 )
 
 
@@ -202,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog=f"tools/compiler-cycle {mode}", allow_abbrev=False)
     if mode != "baseline":
-        parser.add_argument("case", help="Case to execute (e0 control only, e1, e2, e2-literal, e2-loan, e4, e6).")
+        parser.add_argument("case", help="Case to execute (e0 control only, e1, e2, e2-literal, e2-loan, e3, e4, e5, e6).")
         _add_launch_args(parser)
     if mode != "cycle":
         _add_seed_args(parser)
