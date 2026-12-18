@@ -18,6 +18,8 @@ type Flow {
     params: source.syntax.Range,
     first: u64,
     codec: bool,
+    callbacks: Map[u32, u32],
+    callback_use: u32,
     owning: List[bool],
     views: List[bool],
     indexed: List[bool],
@@ -140,6 +142,8 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
         params: params,
         first: 0,
         codec: codec,
+        callbacks: map.new(),
+        callback_use: NONE,
         owning: list.new(),
         views: list.new(),
         indexed: list.new(),
@@ -886,31 +890,7 @@ fn walk(
             explicit_mode(m, c, mut w, x, md)?
             alive
         }
-        Closure(params: ps, noalloc: na, body: body, token: t, ..) => {
-            let k: u64 = int.widen(c.target[at])
-            let mut inner = clone(w)
-            inner.params = ps
-            inner.first = int.widen(c.lifted[k].first) - w.base
-            inner.next = inner.first + int.widen(ps.len)
-            list.clear(mut inner.anchored)
-            list.clear(mut inner.heads)
-            let caps = clone(c.lifted[k].captures)
-            for i in 0u64 .. list.len(caps) {
-                available(m, w, caps[i], t)?
-                inner.owning[int.widen(caps[i]) - w.base] = false
-            }
-            for i in 0u64 .. int.widen(ps.len) {
-                let p = m.params[low(ps) + i]
-                let j = inner.first + i
-                inner.names[j] = p.name
-                inner.owning[j] = p.mode == source.syntax.TAKE && owning_type(m, c, c.local_ty[w.base + j])
-            }
-            let _ = returned(m, mut c, mut inner, body)?
-            if na || types.callable_noalloc(c.tys, c.lifted[k].ty) {
-                cleanup_slots(m, c, inner)?
-            }
-            true
-        }
+        Closure(params: ps, noalloc: na, ..) => closure_moves(m, mut c, mut w, at, ps, na)?,
         Bound(size: x, body: b, ..) => {
             walk(m, mut c, mut w, x, false)? && walk(m, mut c, mut w, b, moving)?
         }
@@ -1017,6 +997,9 @@ fn used(
     moving: bool,
 ) -> Result[(), Refusal] {
     available(m, w, local, n)?
+    if w.callback_use != e.index && option.is_some(map.get(w.callbacks, local)) {
+        return Error(refuse(m, n, "a scoped literal cannot escape its captures"))
+    }
     moved_place(m, c, e, moving)?
     let k = int.widen(local) - w.base
     if moving
@@ -1100,6 +1083,7 @@ fn moving_call(
         view_arguments(m, c, w, def.params, r)?
         document_index_input(m, c, w, def, r)?
     }
+    if kind == CALL_VALUE { w.callback_use = f.index }
     if kind == CALL_VALUE && !walk(m, mut c, mut w, f, false)? {
         return Ok(false)
     }
@@ -1205,10 +1189,17 @@ fn moving_call(
             && owning_type(m, c, actual) {
             return Error(refuse(m, token_of(m, a.value), "a moving place requires `take`"))
         }
+        if kind == FUNCTION || kind == CALL_VALUE {
+            w.callback_use = a.value.index
+        }
         if !walk(m, mut c, mut w, a.value, moving)? {
             return Ok(false)
         }
         explicit_mode(m, c, mut w, a.value, a.mode)?
+    }
+    // Argument evaluation may have consumed a captured local.
+    if !map.is_empty(w.callbacks) {
+        activate_callbacks(m, c, w, f, r, kind)?
     }
     Ok(true)
 }
@@ -1286,11 +1277,6 @@ fn takes(c: Ctx, kind: u8, target: u32, i: u64) -> bool {
         || kind == HANDLE_TAKE && i == int.widen(target)
         || (kind == LIST_PUSH || kind == REPLACE) && i == 1
         || (kind == LIST_INSERT || kind == LIST_SET) && i == 2
-}
-
-fn reborrows_callback(c: Ctx, from: u32, to: u32) -> bool {
-    types.callable_scope(c.tys, from) == Some(source.syntax.VIEW)
-        && types.callable_scope(c.tys, to) == Some(source.syntax.SCOPED)
 }
 
 // An inferred binding of a list element or its field borrows the element.
@@ -1373,6 +1359,12 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 Name(..) | Field(..) => c.kind[at] == VARIANT && scoped_reader(m, c, c.types[at]),
                 If(..) | Match(..) | Block(..) => scoped_reader(m, c, c.types[at]) && built_scoped(m, c, v),
                 _ => false,
+            }
+            if local != NONE && types.scoped_callable(c.tys, c.local_ty[int.widen(local)]) {
+                if let Some(lift) = callback(c, w, v) {
+                    map.insert(mut w.callbacks, local, lift)
+                    w.callback_use = v.index
+                }
             }
             if !walk(m, mut c, mut w, v, !by_view)? {
                 return Ok(false)
@@ -1928,7 +1920,7 @@ fn template_inline(
     Ok(())
 }
 
-type StorageUse: key = CopyValue | CloneValue | CellElement
+type StorageUse: key = CopyValue | CloneValue | CellElement | Environment
 
 fn forbidden_storage(m: source.syntax.Module, c: Ctx, t: u32, use: StorageUse) -> bool {
     let mut pending: List[u32] = [t]
@@ -1942,7 +1934,7 @@ fn forbidden_storage(m: source.syntax.Module, c: Ctx, t: u32, use: StorageUse) -
             continue
         }
         // `Cores`, a host file and a clock hand are resources a copy cannot duplicate.
-        if use == CellElement && types.is_grant(x) || x >= types.CORES && x <= types.CLOCK_HAND {
+        if (use == CellElement || use == Environment) && types.is_grant(x) || x >= types.CORES && x <= types.CLOCK_HAND {
             return true
         }
         if types.is_owned_handle(x) {
@@ -1961,7 +1953,7 @@ fn forbidden_storage(m: source.syntax.Module, c: Ctx, t: u32, use: StorageUse) -
         list.push(mut seen, x)
         match c.tys[int.widen(x)] {
             types.Formal(index: i, bounds: bs) => {
-                if use == CellElement {
+                if use == CellElement || use == Environment {
                     if !formal_bound(m, i, bs, "codec") && !formal_bound(m, i, bs, "inert") {
                         return true
                     }
@@ -1971,13 +1963,16 @@ fn forbidden_storage(m: source.syntax.Module, c: Ctx, t: u32, use: StorageUse) -
                     return true
                 }
             }
+            types.SenderOf(el) | types.ReceiverOf(el) | types.LatestOf(el)
+                | types.CellOf(el) if use == Environment => list.push(mut pending, el),
             types.CellOf(_) if use != CellElement => return true,
-            types.ArcOf(el) | types.SharedOf(el) if use == CellElement => list.push(mut pending, el),
+            types.ArcOf(el) | types.SharedOf(el) if use == CellElement || use == Environment => list.push(mut pending, el),
             types.OptionViewOf(..) | types.RegionParam | types.CompactRef(..) => return true,
             types.ServedOf(_) | types.CallOf(_)
                 | types.SenderOf(_) | types.ReceiverOf(_) | types.ClientOf(_) | types.InboxOf(_)
                 | types.TaskOf(_) | types.LatestOf(_) | types.PublisherOf(_) | types.ReaderOf(_) => return true,
-            types.CallableOf(scope: sc, ..) if sc != source.syntax.PLAIN => return true,
+            types.CallableOf(scope: sc, ..) if sc != source.syntax.PLAIN
+                && !(use == Environment && types.owning_scope(sc)) => return true,
             types.SumOf(x) if m.sums[int.widen(x)].is_scoped => return true,
             types.RecordOf(r) if m.records[int.widen(r)].is_resource
                 || m.records[int.widen(r)].is_scoped => return true,

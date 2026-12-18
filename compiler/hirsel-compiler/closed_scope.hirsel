@@ -1,28 +1,36 @@
-// A scoped callable is a code token and an environment address. Every
-// borrowed place stays in the frame that owns it, including a mutable
-// parameter already borrowed from a caller.
-fn scope_record(mut ids: Indices, size: u64, count: u32) -> Fixed {
-    let layout = Fixed(row: ids.rows, size: size, logical: size, align: 8, spare: empty_niche())
+type CaptureLayout: plain {
+    row: u32,
+    payload: Fixed,
+}
+
+fn owned_callable(c: check.Checked, t: u32) -> bool {
+    if let Some(scope) = types.callable_scope(c.tys, t) { return types.owning_scope(scope) }
+    false
+}
+
+fn environment_callable(c: check.Checked, t: u32) -> bool {
+    types.scoped_callable(c.tys, t) || owned_callable(c, t)
+}
+
+fn scope_record(mut ids: Indices, size: u64, logical: u64, count: u32, repr: u8) -> Fixed {
+    let layout = Fixed(row: ids.rows, size: size, logical: logical, align: 8, spare: empty_niche())
     ids.rows += 1
-    for _ in 0u64 .. 3 {
-        list.put_word_le(mut ids.tables, size)
-    }
-    list.put_word_le(mut ids.tables, 8u64)
-    list.append(mut ids.tables, [4u8, 0])
+    for n in [size, size, logical, 8u64] { list.put_word_le(mut ids.tables, n) }
+    list.append(mut ids.tables, [repr, 0])
     list.put_word_le(mut ids.tables, 1u32)
     list.put_word_le(mut ids.tables, count)
     layout
 }
 
-fn scoped_layout(mut ids: Indices, t: u32) -> Result[(), Issue] {
+fn scoped_layout(mut ids: Indices, t: u32, owning: bool) -> Result[(), Issue] {
     let number = if let Some(sig) = map.get(ids.signatures, t) {
         clone(sig)
     } else {
         return Error(Layout(t))
     }
-    let layout = scope_record(mut ids, 16, 1)
+    let layout = scope_record(mut ids, 16, 16, 1, if owning { 0u8 } else { 4u8 })
     list.put_word_le(mut ids.tables, 0u64)
-    list.push(mut ids.tables, 12u8)
+    list.push(mut ids.tables, if owning { 11u8 } else { 12u8 })
     list.put_word_le(mut ids.tables, number)
     list.push(mut ids.tables, 0u8)
     map.insert(mut ids.fixed, t, layout)
@@ -62,6 +70,11 @@ fn capture_layout(
     if count == 0 {
         return Ok(())
     }
+    if owned_callable(c, literal.ty) {
+        let frame = owning_layout(m, c, mut ids, literal)?
+        map.insert(mut ids.environments, lift, frame)
+        return Ok(())
+    }
     for key in literal.captures {
         let t = c.local_ty[int.widen(key)]
         include_type(m, c, mut ids, t)?
@@ -69,7 +82,7 @@ fn capture_layout(
             scalar_pointer(m, c, mut ids, t)?
         }
     }
-    let layout = scope_record(mut ids, count * 8, int.narrow(count))
+    let layout = scope_record(mut ids, count * 8, count * 8, int.narrow(count), 4)
     for k in 0u64 .. count {
         let t = c.local_ty[int.widen(literal.captures[k])]
         let row = pointee(c, ids, t)?
@@ -78,7 +91,7 @@ fn capture_layout(
         list.put_word_le(mut ids.tables, row)
     }
     list.push(mut ids.tables, 0u8)
-    map.insert(mut ids.environments, lift, layout)
+    map.insert(mut ids.environments, lift, CaptureLayout(row: layout.row, payload: layout))
     Ok(())
 }
 
@@ -134,35 +147,67 @@ fn make_closure(
     id(mut w, code)
     id(mut w, function)
     let env = if let Some(frame) = map.get(ids.environments, lift) {
-        let home = declared_slot(mut w, frame.row, frame.size)
-        for k in 0u64 .. list.len(literal.captures) {
-            let key = literal.captures[k]
-            let t = c.local_ty[int.widen(key)]
-            let value = local(w, key)?
-            let at = if !c.local_mut[int.widen(key)] && option.is_none(declared(c, ids, t)) {
-                let spill = slot(mut w, t)?
-                write(mut w, spill, value)
-                spill
-            } else {
-                value
+        if owned_callable(c, literal.ty) {
+            let env = allocate_environment(mut w, frame)?
+            let home = environment_payload(mut w, env, frame.payload.row)
+            for k in 0u64 .. list.len(literal.captures) {
+                let key = literal.captures[k]
+                let t = c.local_ty[int.widen(key)]
+                if t == types.UNIT { continue }
+                let value = local(w, key)?
+                let at = field_place(c, ids, mut w, home, 0, int.narrow(k), t)?
+                let mutable = c.local_mut[int.widen(key)]
+                if let Some(child) = declared(c, ids, t) {
+                    let from = if mutable { value } else { declared_place(mut w, 1, value, child.row) }
+                    transfer(mut w, at, from)
+                    if owned_callable(c, t) {
+                        clear_callable(mut w, child, from)
+                    }
+                } else {
+                    let v = if mutable { read(mut w, value, t)? } else { value }
+                    write(mut w, at, v)
+                }
             }
-            let row = pointee(c, ids, t)?
-            let ptr = if !c.local_mut[int.widen(key)] && option.is_some(declared(c, ids, t)) {
-                value
-            } else {
-                address_of(mut w, at, row)
+            env
+        } else {
+            let home = declared_slot(mut w, frame.row, frame.payload.size)
+            for k in 0u64 .. list.len(literal.captures) {
+                let key = literal.captures[k]
+                let t = c.local_ty[int.widen(key)]
+                let value = local(w, key)?
+                let at = if !c.local_mut[int.widen(key)] && option.is_none(declared(c, ids, t)) {
+                    let spill = slot(mut w, t)?
+                    write(mut w, spill, value)
+                    spill
+                } else {
+                    value
+                }
+                let row = pointee(c, ids, t)?
+                let ptr = if !c.local_mut[int.widen(key)] && option.is_some(declared(c, ids, t)) {
+                    value
+                } else {
+                    address_of(mut w, at, row)
+                }
+                let field = pointer_field(mut w, 2, home, k, row)
+                write(mut w, field, ptr)
             }
-            let field = pointer_field(mut w, 2, home, k, row)
-            write(mut w, field, ptr)
+            address_of(mut w, home, frame.row)
         }
-        address_of(mut w, home, frame.row)
     } else {
-        let empty = pointer(mut w, ENV)
-        op(mut w, 0)
-        id(mut w, empty)
-        list.put_word_le(mut w.blocks[w.here], 0u64)
-        empty
+        empty_environment(mut w)
     }
+    Ok(closure_pair(mut w, layout, output, code, env))
+}
+
+fn empty_environment(mut w: Writer) -> u32 {
+    let empty = pointer(mut w, ENV)
+    op(mut w, 0)
+    id(mut w, empty)
+    operand_bits(mut w, 0)
+    empty
+}
+
+fn closure_pair(mut w: Writer, layout: Fixed, output: u32, code: u32, env: u32) -> u32 {
     let dst = if output == check.NONE {
         declared_slot(mut w, layout.row, layout.size)
     } else {
@@ -172,7 +217,7 @@ fn make_closure(
     id(mut w, dst)
     id(mut w, code)
     id(mut w, env)
-    Ok(address_of(mut w, dst, layout.row))
+    address_of(mut w, dst, layout.row)
 }
 
 fn open_captures(
@@ -183,6 +228,21 @@ fn open_captures(
     lift: u32,
 ) -> Result[(), Issue] {
     let literal = view c.lifted[int.widen(lift)]
+    if owned_callable(c, literal.ty) && !list.is_empty(literal.captures) {
+        let Some(frame) = map.get(ids.environments, lift) else { return Error(Unbound(lift)) }
+        let base = environment_payload(mut w, env, frame.payload.row)
+        for k in 0u64 .. list.len(literal.captures) {
+            let key = literal.captures[k]
+            let t = c.local_ty[int.widen(key)]
+            let value = if c.local_mut[int.widen(key)] && t != types.UNIT {
+                field_place(c, ids, mut w, base, 0, int.narrow(k), t)?
+            } else {
+                get_field(c, ids, mut w, base, 0, int.narrow(k), t)?
+            }
+            map.insert(mut w.outer, key, value)
+        }
+        return Ok(())
+    }
     for k in 0u64 .. list.len(literal.captures) {
         let key = literal.captures[k]
         let t = c.local_ty[int.widen(key)]
@@ -210,4 +270,91 @@ fn open_captures(
         map.insert(mut w.outer, key, value)
     }
     Ok(())
+}
+
+fn owning_layout(
+    m: source.syntax.Module, c: check.Checked, mut ids: Indices, literal: check.Lifted,
+) -> Result[CaptureLayout, Issue] {
+    let mut fields = Case(types: [], measures: [], offsets: [], size: 0, spare: empty_niche())
+    let mut logical = 0u64
+    for local in literal.captures {
+        let t = c.local_ty[int.widen(local)]
+        let layout = measure(m, c, mut ids, t, 0)?
+        let Some(sum) = int.checked_add(logical, layout.logical) else { return Error(Layout(t)) }
+        logical = sum
+        list.push(mut fields.types, t)
+        list.push(mut fields.measures, layout)
+        list.push(mut fields.offsets, 0)
+    }
+    place_case(mut fields, 0, literal.ty)?
+    let size = aligned(fields.size, 8, literal.ty)?
+    let price = aligned(logical, 8, literal.ty)?
+    let payload = scope_record(mut ids, size, price, int.narrow(list.len(fields.types)), 0)
+    for k in 0u64 .. list.len(fields.types) {
+        list.put_word_le(mut ids.tables, fields.offsets[k])
+        let child = fields.measures[k].row
+        if child == check.NONE {
+            list.append(mut ids.tables, [0u8, tag(fields.types[k])?])
+        } else {
+            list.push(mut ids.tables, 2u8)
+            list.put_word_le(mut ids.tables, child)
+        }
+    }
+    list.push(mut ids.tables, 0u8)
+    let wrapper = scope_record(mut ids, size, price, 1, 10)
+    list.put_word_le(mut ids.tables, 0u64)
+    list.push(mut ids.tables, 2u8)
+    list.put_word_le(mut ids.tables, payload.row)
+    list.push(mut ids.tables, 0u8)
+    Ok(CaptureLayout(row: wrapper.row, payload: payload))
+}
+
+fn allocate_environment(mut w: Writer, frame: CaptureLayout) -> Result[u32, Issue] {
+    let size = literal(mut w, types.U64, frame.payload.size + 8)?
+    let price = literal(mut w, types.U64, frame.payload.logical)?
+    let env = pointer(mut w, frame.row)
+    let available = register(mut w, types.U64)?
+    op(mut w, 19)
+    id(mut w, env)
+    id(mut w, available)
+    byte(mut w, 0)
+    byte(mut w, 1)
+    id(mut w, frame.payload.row)
+    byte(mut w, 0)
+    id(mut w, price)
+    byte(mut w, 0)
+    byte(mut w, 0)
+    id(mut w, size)
+    operand_bits(mut w, 8)
+    Ok(env)
+}
+
+fn environment_payload(mut w: Writer, env: u32, row: u32) -> u32 {
+    let dst = w.paths
+    w.paths += 1
+    list.push(mut w.addresses, 1u8)
+    list.put_word_le(mut w.addresses, env)
+    list.put_word_le(mut w.addresses, 1u32)
+    list.push(mut w.addresses, 1u8)
+    list.put_word_le(mut w.addresses, 1u32)
+    list.push(mut w.addresses, 1u8)
+    list.put_word_le(mut w.addresses, row)
+    op(mut w, 11)
+    id(mut w, dst)
+    byte(mut w, 0)
+    dst
+}
+
+fn clear_callable(mut w: Writer, layout: Fixed, from: u32) {
+    let empty = declared_slot(mut w, layout.row, layout.size)
+    transfer(mut w, from, empty)
+}
+
+fn move_callable(
+    m: source.syntax.Module, c: check.Checked, ids: Indices, mut w: Writer, x: source.syntax.ExprId, output: u32,
+) -> Result[u32, Issue] {
+    let t = c.types[int.widen(x.index)]
+    let Some(layout) = declared(c, ids, t) else { return Error(Layout(t)) }
+    let dst = if output == check.NONE { declared_slot(mut w, layout.row, layout.size) } else { output }
+    expression_to(m, c, ids, mut w, x, dst)
 }

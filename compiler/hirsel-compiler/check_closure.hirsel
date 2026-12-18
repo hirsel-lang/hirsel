@@ -1,8 +1,3 @@
-// Callable values: function literals, functions named as values, and calls through a
-// callable. A literal reaches the outer locals it names through their addresses, so a
-// scoped literal may write the mutable ones; when it captures any it is only a call
-// argument, which no other argument of the same call aliases where it writes.
-
 /// A function literal: its body, its token, the local of its first parameter, the outer
 /// locals it captures in first-use order, those it writes, and its callable type.
 pub type Lifted {
@@ -163,7 +158,7 @@ fn closure(
     if waits && expected != None && !types.callable_waits(c.tys, want) {
         return Error(refuse(m, t, "a waiting literal needs a `waits` callable"))
     }
-    let ty = if expected != None {
+    let mut ty = if expected != None {
         want
     } else {
         let mut items: List[u32] = list.new()
@@ -179,9 +174,10 @@ fn closure(
         }
         callable(m, mut c, t, source.syntax.SCOPED, items, modes, result, waits, na)?
     }
+    let infer_owner = expected == None && sc == source.syntax.PLAIN && c.arg != e.index
     let owning = match expected {
         Some(scope) => types.owning_scope(scope),
-        None => false,
+        None => infer_owner,
     }
     if (expected == Some(source.syntax.PLAIN) || owning) && sc != source.syntax.PLAIN {
         return Error(refuse(m, t, "literal does not fit \(text(m, c, ty))"))
@@ -267,18 +263,29 @@ fn closure(
     }
     if owning && list.len(caps) > 0 {
         no_alloc(m, c, t)?
-        for i in 0u64 .. list.len(caps) {
-            let k: u64 = int.widen(caps[i])
-            if c.local_view[k] || !scalar(c.local_ty[k]) {
-                return Error(refuse(m, t, "an owning literal can only capture scalars in this subset"))
+        let mut send = true
+        for local in caps {
+            let k: u64 = int.widen(local)
+            let capture = c.local_ty[k]
+            if c.local_view[k] || forbidden_storage(m, c, capture, Environment) {
+                return Error(refuse(m, t, "an owning literal cannot capture this value"))
             }
+            let mut seen: List[u32] = list.new()
+            if !has_bound(m, c, capture, "send", mut seen) { send = false }
+        }
+        if expected == Some(source.syntax.OWN_SEND) && !send {
+            return Error(refuse(m, t, "an owning send literal needs send captures"))
+        }
+        if infer_owner {
+            let scope = if send { source.syntax.OWN_SEND } else { source.syntax.OWN }
+            ty = callable(m, mut c, t, scope, params, modes, result, waits, na)?
         }
     }
     if expected == Some(source.syntax.VIEW) && !view_captures(m, c, caps, writes) {
         return Error(refuse(m, t, "a view callback may only capture views"))
     }
     if !owning && list.len(caps) > 0 && c.arg != e.index {
-        return Error(refuse(m, t, "a function literal that captures is only a call argument"))
+        return Error(refuse(m, t, "a scoped literal cannot escape its captures"))
     }
     let at: u64 = int.widen(e.index)
     c.kind[at] = CLOSURE
@@ -549,7 +556,7 @@ fn function_value(
     if !fits || m.functions[index].waits && !types.callable_waits(c.tys, want) {
         return Error(refuse(m, t, "the function does not fit \(text(m, c, want))"))
     }
-    if (c.noalloc || types.callable_noalloc(c.tys, want)) && !m.functions[index].noalloc {
+    if types.callable_noalloc(c.tys, want) && !m.functions[index].noalloc {
         return Error(refuse(m, t, "a `noalloc` callable names a function that may allocate"))
     }
     let at: u64 = int.widen(e.index)
@@ -701,4 +708,121 @@ fn call_value(
     c.kind[int.widen(e.index)] = CALL_VALUE
     c.target[int.widen(e.index)] = ft
     Ok(result)
+}
+
+fn reborrows_callback(c: Ctx, from: u32, to: u32) -> bool {
+    types.callable_scope(c.tys, from) == Some(source.syntax.VIEW)
+        && types.callable_scope(c.tys, to) == Some(source.syntax.SCOPED)
+}
+
+fn closure_moves(
+    m: source.syntax.Module, mut c: Ctx, mut w: Flow, at: u64, ps: source.syntax.Range, na: bool,
+) -> Result[bool, Refusal] {
+    let k: u64 = int.widen(c.target[at])
+    let t = c.lifted[k].token
+    let body = c.lifted[k].body
+    let mut inner = clone(w)
+    inner.params = ps
+    inner.first = int.widen(c.lifted[k].first) - w.base
+    inner.next = inner.first + int.widen(ps.len)
+    list.clear(mut inner.anchored)
+    list.clear(mut inner.heads)
+    for local in c.lifted[k].captures {
+        available(m, w, local, t)?
+        let slot = int.widen(local) - w.base
+        let ty = c.local_ty[int.widen(local)]
+        if !types.scoped_callable(c.tys, c.lifted[k].ty) && !types.plain(m, c.tys, c.field_ty, ty) {
+            if !w.owning[slot] || w.views[slot] {
+                return Error(refuse(m, t, "cannot move out of a view"))
+            }
+            capture_unfrozen(m, c, w, local, t)?
+            w.state[slot] = MOVED
+        }
+        inner.owning[slot] = false
+    }
+    for i in 0u64 .. int.widen(ps.len) {
+        let p = m.params[low(ps) + i]
+        let j = inner.first + i
+        inner.names[j] = p.name
+        inner.owning[j] = p.mode == source.syntax.TAKE && owning_type(m, c, c.local_ty[w.base + j])
+    }
+    let _ = returned(m, mut c, mut inner, body)?
+    if na || types.callable_noalloc(c.tys, c.lifted[k].ty) {
+        cleanup_slots(m, c, inner)?
+    }
+    Ok(true)
+}
+
+fn callback(c: Ctx, w: Flow, e: source.syntax.ExprId) -> Option[u32] {
+    let i: u64 = int.widen(e.index)
+    if c.kind[i] == CLOSURE && types.scoped_callable(c.tys, c.types[i])
+        && !list.is_empty(c.lifted[int.widen(c.target[i])].captures) {
+        return Some(c.target[i])
+    }
+    if c.kind[i] == LOCAL {
+        return Some(clone(map.get(w.callbacks, c.target[i])?))
+    }
+    None
+}
+
+fn capture_unfrozen(m: source.syntax.Module, c: Ctx, w: Flow, local: u32, at: u32) -> Result[(), Refusal] {
+    for f in c.frozen {
+        if f.local == local {
+            return Error(refuse(m, at, "`\(shown(m, f.place))` is viewed"))
+        }
+    }
+    for h in w.held {
+        if h.kept && w.base + h.local == int.widen(local) {
+            return Error(refuse(m, at, "`\(shown(m, h.place))` is viewed"))
+        }
+    }
+    Ok(())
+}
+
+fn activate_callbacks(
+    m: source.syntax.Module, c: Ctx, w: Flow, f: source.syntax.ExprId, args: source.syntax.Range, kind: u8,
+) -> Result[(), Refusal] {
+    let mut reads: List[u32] = []
+    let mut writes: List[u32] = []
+    let n: u64 = int.widen(args.len)
+    for i in 0u64 .. n + 1 {
+        if i == n && kind != CALL_VALUE { break }
+        let x = if i == n { f } else { arg(m, args, i).value }
+        let Some(lift) = callback(c, w, x) else { continue }
+        let at = token_of(m, x)
+        let mut pending: List[u32] = [lift]
+        let mut here: List[u32] = []
+        let mut changed: List[u32] = []
+        let mut next = 0u64
+        while next < list.len(pending) {
+            let literal = view c.lifted[int.widen(pending[next])]
+            next += 1
+            for local in literal.captures {
+                available(m, w, local, at)?
+                if let Some(inner) = map.get(w.callbacks, local) {
+                    note(mut pending, inner)
+                }
+                let write = holds(literal.writes, local)
+                if holds(writes, local) || write && holds(reads, local) {
+                    return Error(refuse(m, at, "two function literals share a local one writes"))
+                }
+                if write {
+                    capture_unfrozen(m, c, w, local, at)?
+                    note(mut changed, local)
+                }
+                note(mut here, local)
+            }
+        }
+        for j in 0u64 .. n {
+            if i == j { continue }
+            let a = arg(m, args, j)
+            let Some(local) = root_local(m, c, a.value) else { continue }
+            if holds(changed, local) || (a.mode == source.syntax.MUT || a.mode == source.syntax.TAKE) && holds(here, local) {
+                return Error(refuse(m, token_of(m, a.value), "an argument that a function literal argument captures"))
+            }
+        }
+        list.append(mut reads, here)
+        list.append(mut writes, changed)
+    }
+    Ok(())
 }
