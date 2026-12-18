@@ -2,12 +2,12 @@
 
 from hashlib import sha256
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from package_capture import capture
 from tools.compiler_cycle.producer import load_producer
 from tools.compiler_cycle.session import SessionV1Client, isolated_command
 
@@ -63,21 +63,15 @@ pub fn code(x: Number) -> u8 { x.n }
 }
 
 
-def capture(files):
-    return b"".join(struct.pack("<I", len(field)) + field
-                    for path, data in files.items() for field in (path.encode(), data))
-
-
 def change(path, before, after):
     assert before in FILES[path]
     return capture({**FILES, path: FILES[path].replace(before, after)})
 
 
-def main(state):
-    producer = load_producer(Path(state))
-    shell, descriptor = producer["kit"]
-    cmd = isolated_command(producer["path"])
-    client = SessionV1Client(cmd, cwd=state, env={"LC_ALL": "C"})
+def exercise(compiler, kit):
+    shell, descriptor = kit
+    cmd = isolated_command(compiler)
+    client = SessionV1Client(cmd, cwd=str(compiler.parent), env={"LC_ALL": "C"})
 
     def request(label, data, *, mode="standalone", pin=None, refuse=None, status=65, desc=descriptor):
         args = ("--package", "app", pin or sha256(data).hexdigest())
@@ -147,18 +141,79 @@ def main(state):
         request("authority", change("app/hirsel.hcfg", b"authority: []", b"authority: [Stdout]"),
                 refuse=b"nonempty Path authority")
         request("grant", change("app/hirsel.hcfg", b"grants: Some([])", b"grants: Some([Stdout])"),
-                refuse=b"program grants unsupported")
+                refuse=b"do not match declared stream grants")
         request("missing entry", change("app/hirsel.hcfg", b'"run"', b'"missing"'), refuse=b"missing program entry")
         request("no target", change("lib/lib.hirsel", b"41", b"target.arch"), refuse=b"lib/lib.hirsel")
         request("ungranted check", change("app/entry.hirsel", b"run()", b"run(out: Stdout)"),
-                mode="check", refuse=b"no-grant")
-        request("ungranted", change("app/entry.hirsel", b"run()", b"run(out: Stdout)"), refuse=b"no-grant")
+                mode="check", refuse=b"do not match declared stream grants")
+        request("ungranted", change("app/entry.hirsel", b"run()", b"run(out: Stdout)"),
+                refuse=b"do not match declared stream grants")
         request("hidden capability", change("lib/lib.hirsel", b"pub type Number",
                 b"fn unused(out: Stdout) {}\npub type Number"), refuse=b"member capability")
+        streams = dict(FILES)
+        config = "app/hirsel.hcfg"
+        streams[config] = streams[config].replace(b"grants: Some([])", b"grants: Some([Stdin, Stdout, Stderr])")
+        streams["app/entry.hirsel"] = streams["app/entry.hirsel"].replace(
+            b"run()", b"run(a: Args, input: Stdin, out: Stdout, err: Stderr)")
+        connected = execute("declared streams", capture(streams), 41)
+        for label, grants, reason in [
+            ("missing stream", b"Stdin, Stdout", b"do not match declared"),
+            ("duplicate stream", b"Stdin, Stdin, Stdout, Stderr", b"duplicate member capability"),
+            ("foreign grant", b"Stdin, Stdout, Stderr, Clock", b"unsupported member capability"),
+        ]:
+            changed = streams[config].replace(b"Stdin, Stdout, Stderr", grants)
+            request(label, capture({**streams, config: changed}), refuse=reason)
+        authority = b"pub fn leak(out: Stdout) waits { let _ = stdout.write(out, \"text\") }\n"
+        request("dependency cannot inherit streams", capture({
+            **streams, "lib/lib.hirsel": streams["lib/lib.hirsel"] + authority,
+        }), refuse=b"member capability")
+        recovered = execute("restore streams", capture(streams), 41)
+        assert recovered["body"] == connected["body"] and recovered["meta"]["checked"] == 0
+        request("foreign file", capture({**FILES, "lib/extra.hirsel": b""}), refuse=b"unclaimed captured file")
         assert execute("restore", base, 41)["body"] == first["body"]
+
+        # A disconnected member still binds the production lock. Its sources
+        # and the application's test-only bindings never enter this program.
+        wide = dict(FILES)
+        wide["hirsel.hcfg"] = b'pkg_v1.Workspace(members: ["lib", "more-tools", "app"])\n'
+        wide["more-tools/hirsel.hcfg"] = b"""pkg_v1.Package(
+    name: "example.org/more", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+    sources: [("util.hirsel", "util")],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+)
+"""
+        wide["more-tools/util.hirsel"] = b'pub fn value() -> u8 { 6 }\n'
+        wide[config] = wide[config].replace(b'    program:', b"""    tests: Some(Tests(
+        dependencies: Some([("util", Path(package: "example.org/more", major: 1,
+            path: "../more-tools", authority: []))]), grants: [], runs: [],
+    )),
+    program:""")
+        request("incomplete lock", capture(wide), refuse=b"lock mismatch")
+        wide["hirsel.lock"] = wide["hirsel.lock"].replace(b'    packages: [\n', b'''    packages: [
+        ("example.org/more@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "more-tools",
+            ),
+            edges: ["std@1"],
+        )),
+''').replace(b'    ],\n)\n', b'''        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),
+    ],
+)
+''')
+        assert execute("separate toolchain member", capture(wide), 41)["body"] == first["body"]
+        request("test-only alias", capture({
+            **wide, "app/entry.hirsel": wide["app/entry.hirsel"].replace(b"value()", b"util.value()"),
+        }), refuse=b"app/entry.hirsel")
+        request("missing peer source", capture({p: b for p, b in wide.items() if p != "more-tools/util.hirsel"}),
+                refuse=b"missing captured file")
     finally:
         client.close()
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    producer = load_producer(Path(sys.argv[1]))
+    exercise(producer["path"], producer["kit"])
