@@ -476,7 +476,41 @@ def exercise(compiler, kit, standard=None):
         client.close()
 
 
+def minimum_law():
+    repo = Path(__file__).resolve().parents[2]
+    sources = repo / "tools/self-hosting"
+    from cli_dev_loop import component
+    from tools.compiler_cycle.build_cache import NativeBuildCache
+
+    with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
+        work = Path(tmp)
+        anchor = work / "scratch"
+        anchor.mkdir(mode=0o700)
+        names = "XDG_CONFIG_HOME,HIRSEL_NO_RESIDENT,HIRSEL_TOOLCHAIN,HIRSEL_COMPILER_SELECTED_BY"
+        child = component(cache, "minimum-child", [("main", sources / "cli_publish_child.hirsel")],
+                          ("--dir", ".", "--grant", f"Env={names}"), 8 << 20, work / "checker")
+        pin = sha256(child.read_bytes()).hexdigest().upper()
+        profile = f"minimum-{'ab'*32}:{pin}:hirsel:=check,=proof.hpkg,=--store,=compiler,=--offline:{names}:work"
+        units = [("std.hex", repo / "core/std/hex.hirsel"),
+                 ("minimum", sources / "cli_publish_minimum.hirsel"),
+                 ("main", sources / "cli_publish_minimum_laws.hirsel")]
+        program = component(cache, "minimum-law", units, ("--dir", ".", "--grant", "Exec=" + profile),
+                            8 << 20, work / "proof", deps=(("checker", pin.lower()),))
+        for image, expected in ((program, (103, b"")), (child, (0, b"checked\n"))):
+            run = subprocess.run([*isolated_command(program)[:-2], "--dev", "/dev", "--proc", "/proc",
+                                  "--ro-bind", "/usr/bin/dash", "/setup", "--ro-bind", image, "/checker",
+                                  "--bind", anchor, "/work", "--", "/setup", "-c",
+                                  "cd /work && exec 3</checker 4</work && exec /candidate"],
+                                 env={}, capture_output=True)
+            assert (run.returncode, run.stdout) == expected and not run.stderr, run
+            assert not list(anchor.iterdir())
+        print("minimum check passed, exact offline arguments and closure, refused image, record and child error")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--minimum"]:
+        minimum_law()
+        sys.exit(0)
     producer = load_producer(Path(sys.argv[1]))
     standard = None
     if len(sys.argv) > 2:
