@@ -412,6 +412,7 @@ impl BackendSemantics for TestSemantics {
 #[test]
 fn m7_requires_exact_backend_semantics() {
     let harness = Harness::new(LARGE);
+    publication::builtin_laws::check(&harness);
     let semantics = TestSemantics {
         version: 2,
         disabled: None,
