@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.development import PIN, check_image
 from tools.compiler_cycle.errors import Refused
-from tools.compiler_cycle.producer import fresh_layout
+from tools.compiler_cycle.producer import cached_driver, fresh_layout
 from tools.compiler_cycle.seed import load_bootstrap
 from tools.compiler_cycle.session import isolated_command
 from tools.lib.hashutil import sha256_bytes
@@ -81,6 +81,72 @@ def layout(producer, units, work):
 
 
 class ResolverCacheTest(unittest.TestCase):
+    def test_metered_delivery(self):
+        # The frozen seed predates generic resource cleanup and static byte lending.
+        tools = CORE.parent / "tools/self-hosting"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            driver = work / "driver"
+            with NativeBuildCache.open() as cache:
+                compiler = cached_driver(cache, CORE.parent / "compiler", driver)
+            print("delivery compiler", compiler.digest, flush=True)
+            laws = work / "resolver_delivery_laws.hirsel"
+            shutil.copyfile(tools / laws.name, laws, follow_symlinks=False)
+            spec = ComponentSpec("resolver-host.delivery.v1", (
+                ("worker", CORE / "hosts/resolver/worker.hirsel"),
+                ("completion", CORE / "hosts/resolver_startup/completion.hirsel"),
+                ("delivery", tools / "resolver_delivery.hirsel"),
+                ("laws", laws),
+            ), deps=(("compiler", compiler.digest),))
+
+            def build(producer, units, stage):
+                source = b"\n".join(data for _, data in units)
+                path = stage / "delivery"
+                result = fresh_layout(driver, producer["kit"], [("resolver_host", source)], path,
+                                      expected_sha256=compiler.digest)
+                self.assertEqual(result["rc"], 0, result["stderr"])
+                check_image(producer["kit"], path, "resolver delivery")
+                image = path.read_bytes()
+                self.assertEqual(sha256_bytes(image), result["candidate_sha256"])
+                return image
+
+            builder = Mock(wraps=build)
+            for label, hit in (("cold", False), ("reopen", True)):
+                path = work / label
+                with NativeBuildCache.open(work / "cache", create=not hit) as cache:
+                    result = cache.build_component(spec, builder=builder, materialize=path)
+                self.assertEqual(result.hit, hit)
+                self.assertEqual(builder.call_count, 1)
+                answer = subprocess.run(isolated_command(path), input=b"", capture_output=True, env={})
+                self.assertEqual((answer.returncode, answer.stdout, answer.stderr),
+                                 (0, b"resolver delivery passed\n", b""))
+                print(label, "delivery", result.hit, result.digest, flush=True)
+            self.assertEqual((work / "cold").read_bytes(), (work / "reopen").read_bytes())
+
+            with NativeBuildCache.open(work / "cache", create=False) as cache:
+                # Change the issuer's token, leaving the receiving assertion intact.
+                original = laws.read_bytes()
+                self.assertEqual(original.count(b"begin_outside(owner, 77,"), 1)
+                laws.write_bytes(original.replace(b"begin_outside(owner, 77,", b"begin_outside(owner, 78,"))
+                wrong = work / "wrong-token"
+                changed = cache.build_component(spec, builder=builder, materialize=wrong)
+                self.assertFalse(changed.hit)
+                self.assertNotEqual(changed.digest, result.digest)
+                failed = subprocess.run(isolated_command(wrong), input=b"", capture_output=True, env={})
+                lines = b"\n".join(src.read_bytes() for _, src in spec.units).splitlines()
+                line = lines.index(b"    assert(owner == 41 && token == 77)") + 1
+                self.assertEqual((failed.returncode, failed.stdout, failed.stderr),
+                                 (101, b"", f"Fail at resolver_host.hirsel:{line}:5\n".encode()))
+                laws.write_bytes(original)
+                restored = cache.build_component(spec, builder=builder)
+                self.assertTrue(restored.hit)
+                self.assertEqual(restored.data, result.data)
+                laws.unlink()
+                dest = work / "missing"
+                with self.assertRaisesRegex(Refused, laws.name):
+                    cache.build_component(spec, builder=builder, materialize=dest)
+                self.assertFalse(dest.exists())
+
     def test_resolver_consumers(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
