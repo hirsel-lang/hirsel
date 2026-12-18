@@ -3,7 +3,7 @@ use super::*;
 
 // Fix expected refusals independently. Both verifiers see the same
 // canonical body, including its writer-assigned local numbers.
-fn oracle(source: &str, expected: &str, scratch: bool) -> Vec<u8> {
+fn oracle(source: &str, expected: &str, scratch: Option<[usize; 22]>) -> Vec<u8> {
     use hirsel_core_ir::{decode::DecodeBudget, text, wf};
     let module = text::parse(source).unwrap_or_else(|e| panic!("{}: {}", e.line, e.message));
     let positions = hirsel_core_ir::source::SourceMap::default();
@@ -16,8 +16,8 @@ fn oracle(source: &str, expected: &str, scratch: bool) -> Vec<u8> {
     } else {
         assert_eq!(result.unwrap_err().to_string(), expected, "{source}");
     }
-    if scratch {
-        scratch_boundaries(decoded.module);
+    if let Some(peaks) = scratch {
+        scratch_boundaries(decoded.module, peaks);
     }
     body.bytes
 }
@@ -71,7 +71,9 @@ fn compare(
     for _ in 0..count {
         let source = fields.next().unwrap();
         let reason = fields.next().unwrap();
-        let raw = oracle(source, reason, law == "tests/scratch_budget");
+        let peaks = (law == "tests/scratch_budget")
+            .then(|| std::array::from_fn(|_| fields.next().unwrap().parse().unwrap()));
+        let raw = oracle(source, reason, peaks);
         rejected += usize::from(!reason.is_empty());
         bodies.extend(ObjectKind::Body.hash(&raw).0);
         bodies.extend((raw.len() as u64).to_le_bytes());
@@ -86,63 +88,40 @@ fn compare(
     assert!(run_law(module, *entry, law, &[0, 0, 0], &bodies).is_empty());
 }
 
-fn scratch_boundaries(module: hirsel_core_ir::Module) {
+fn scratch_boundaries(mut module: hirsel_core_ir::Module, peaks: [usize; 22]) {
     use hirsel_core_ir::decode::{DecodeBudget, DecodeLimit, DecodeLimits};
     use hirsel_core_ir::wf;
-    // Name table, layout base, recipe, offsets and drop rows, layout
-    // facts, pointees, runtime-only marks, signatures, colors and stack.
-    let recipe = size_of::<hirsel_core_layout::Recipe>();
-    let short = |module: &hirsel_core_ir::Module, total: usize| {
-        let budget = DecodeBudget::new(DecodeLimits {
-            bytes: total - 1,
+    assert_eq!(size_of::<hirsel_core_layout::Recipe>(), 328);
+    assert_eq!(size_of::<hirsel_core_layout::FieldDrop>(), 40);
+    assert_eq!(size_of::<Option<String>>(), 24);
+    assert_eq!(size_of::<usize>(), 8);
+    assert_eq!(size_of::<u32>() + size_of::<bool>(), 5);
+    assert!(peaks.is_sorted_by(|a, b| a < b));
+    assert_eq!(peaks[21], 8297);
+    let budget = |bytes| {
+        DecodeBudget::new(DecodeLimits {
+            bytes,
             members: 4096,
             slots: 4096,
             depth: 32,
             deadline: None,
-        });
-        let result = wf::metering_with_budget(module, &budget.debit());
+        })
+    };
+    for (i, total) in peaks.into_iter().enumerate() {
+        if i == 15 {
+            let external = module.functions[1].clone();
+            assert!(external.body.is_none());
+            module.functions.resize(1024, external);
+        }
+        let short = budget(total - 1);
+        let result = wf::metering_with_budget(&module, &short.debit());
         let Err(wf::Error::Limit(DecodeLimit::Bytes { used, limit })) = result else {
             panic!("expected scratch limit at {total}, got {result:?}");
         };
         assert_eq!((used, limit), (total as u64, total as u64 - 1));
-        assert_eq!(budget.used_bytes(), 0);
-    };
-    let mut total = 0;
-    for charge in [32, 41, recipe, 56, 24, 32, 3, 96, 4, 16, 32] {
-        total += charge;
-        short(&module, total);
+        assert_eq!(short.used_bytes(), 0);
     }
-    // Growing the signature stack releases its old allocation. The
-    // next peaks are the address walk, disagreement, hops and path.
-    total -= 16;
-    total += size_of::<u32>() + size_of::<bool>();
-    for charge in [
-        120,
-        size_of::<Option<String>>(),
-        size_of::<usize>(),
-        size_of::<usize>(),
-    ] {
-        total += charge;
-        short(&module, total);
-    }
-    // Make graph storage dominate the structural peak. The extra rows
-    // are extern declarations and have no blocks or work of their own.
-    let mut graph = module;
-    let external = graph.functions[1].clone();
-    assert!(external.body.is_none());
-    graph.functions.resize(1024, external);
-    for total in [8192, 8240, 8256, 8264, 8288, 8289, 8297] {
-        short(&graph, total);
-    }
-    let exact = DecodeBudget::new(DecodeLimits {
-        bytes: 8297,
-        members: 4096,
-        slots: 4096,
-        depth: 32,
-        deadline: None,
-    });
-    wf::metering_with_budget(&graph, &exact.debit()).unwrap();
+    let exact = budget(8297);
+    wf::metering_with_budget(&module, &exact.debit()).unwrap();
     assert_eq!(exact.used_bytes(), 0);
-    assert_eq!(recipe, 328);
-    assert_eq!(size_of::<hirsel_core_layout::FieldDrop>(), 40);
 }
