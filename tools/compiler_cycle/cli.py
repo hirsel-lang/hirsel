@@ -13,9 +13,8 @@ from tools.lib.atomic import atomic_write_json
 
 from .cases import CASES, load_manifest, resolve_case
 from .errors import Refused
-from .producer import compose_registered_shell, establish_producer, open_producer_session
+from .producer import establish_producer, open_producer_session
 from .runner import run_control, run_cycle
-from .seed import verify_seed_kit
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -26,23 +25,11 @@ def _default_state_dir() -> Path:
 
 
 def _add_seed_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--seed-kit",
-        type=Path,
-        default=Path(os.environ["HIRSEL_SEED_KIT"]) if os.environ.get("HIRSEL_SEED_KIT") else None,
-        help="Path to the installed verified seed kit directory (or HIRSEL_SEED_KIT).",
-    )
-    parser.add_argument(
-        "--seed-sha256",
-        default=os.environ.get("HIRSEL_SEED_SHA256"),
-        help="Expected 64-hex SHA-256 of <seed-kit>/hirsel (or HIRSEL_SEED_SHA256).",
-    )
-    parser.add_argument(
-        "--seed-inventory",
-        type=Path,
-        default=Path(os.environ["HIRSEL_SEED_INVENTORY"]) if os.environ.get("HIRSEL_SEED_INVENTORY") else None,
-        help="External kit.sha256 inventory file verifying the seed binary and kit files.",
-    )
+    parser.add_argument("--seed", type=Path, required=True, help="Pinned Direct compiler executable.")
+    parser.add_argument("--seed-sha256", required=True, help="Expected SHA-256 of the Direct executable.")
+    parser.add_argument("--shell", type=Path, required=True, help="Registered Linux x86-64 target shell.")
+    parser.add_argument("--shell-sha256", required=True, help="Expected SHA-256 of the shell bytes.")
+    parser.add_argument("--descriptor", required=True, help="Registered target shell descriptor digest.")
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
@@ -61,7 +48,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--runner",
         default=os.environ.get("HIRSEL_COMPILER_CYCLE_RUNNER"),
-        help="Optional wrapper command invoked once per seed build, one-shot layout and resident producer session.",
+        help="Optional wrapper command invoked once per isolated layout or resident producer session.",
     )
     parser.add_argument(
         "--receipt",
@@ -76,29 +63,23 @@ def _add_launch_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--no-bwrap",
         action="store_true",
-        help="Use stripped-env isolation without bubblewrap (recorded in receipt).",
+        help="Use stripped-env isolation for the candidate and emitted program only. Producers always use bubblewrap.",
     )
 
 
-def _seed_info(parsed: argparse.Namespace) -> dict:
-    if parsed.seed_kit is None:
-        raise Refused("missing --seed-kit (or HIRSEL_SEED_KIT)")
-    return verify_seed_kit(parsed.seed_kit, seed_sha256=parsed.seed_sha256, seed_inventory=parsed.seed_inventory)
-
-
-def _registered_kit() -> tuple[bytes, str]:
-    with tempfile.TemporaryDirectory(prefix="compiler-cycle-shell-") as work:
-        return compose_registered_shell(Path(work))
+def _direct_inputs(parsed: argparse.Namespace) -> dict:
+    if parsed.shell.is_symlink() or not parsed.shell.is_file():
+        raise Refused(f"need registered shell {parsed.shell_sha256} at {parsed.shell}")
+    return {"seed": parsed.seed, "seed_sha256": parsed.seed_sha256,
+            "kit": (parsed.shell.read_bytes(), parsed.descriptor), "shell_sha256": parsed.shell_sha256}
 
 
 def _print_producer_summary(record: dict) -> None:
-    iv = record["intervals_ms"]
-    print(
-        f"compiler-cycle baseline: producer {record['producer_sha256']} ({record['producer_bytes']} bytes) "
-        f"total={iv['total_ms']:.1f}ms seed_build={iv['seed_build_ms']:.1f}ms "
-        f"seeded_layout={iv['seeded_layout_ms']:.1f}ms fixpoint_layout={iv['fixpoint_layout_ms']:.1f}ms"
-    )
-    print(f"  seed:      {record['seed_sha256']} built {record['seeded_sha256']}")
+    print(f"compiler-cycle baseline: producer {record['producer_sha256']} ({record['producer_bytes']} bytes) "
+          f"total={record['intervals_ms']['total_ms']:.1f}ms")
+    print(f"  seed:      {record['seed_sha256']}")
+    for name, stage in record["stages"].items():
+        print(f"  {name}:        {stage['sha256']} ({stage['bytes']} bytes) layout={stage['layout_ms']:.1f}ms")
     print(f"  shell:     {record['shell_sha256']} descriptor {record['descriptor']}")
     print(f"  baseline:  {record['baseline_manifest_sha256']} ({record['baseline_unit_count']} units)")
 
@@ -163,13 +144,13 @@ def _print_control_summary(receipt: dict) -> None:
 
 USAGE = (
     "usage:\n"
-    "  tools/compiler-cycle baseline --seed-kit DIR (--seed-sha256 HEX | --seed-inventory FILE) [options]\n"
+    "  tools/compiler-cycle baseline DIRECT_INPUTS [options]\n"
     "  tools/compiler-cycle <case> [options]\n"
-    "  tools/compiler-cycle control <case> --seed-kit DIR (--seed-sha256 HEX | --seed-inventory FILE) [options]\n"
+    "  tools/compiler-cycle control <case> DIRECT_INPUTS [options]\n"
     "  tools/compiler-cycle list\n"
-    "\nbaseline and control compose the registered shell from the Direct kit inputs\n"
-    "HIRSEL_DIRECT_KIT, HIRSEL_KIT_{KERNEL,PROVIDER,SUPERVISOR,LOADER,PROVIDER_X86_64} and\n"
-    "HIRSEL_TARGET_SHELL_X86_64; a cycle lays the edited compiler out with the baseline producer.\n"
+    "\nDIRECT_INPUTS: --seed FILE --seed-sha256 HEX --shell FILE --shell-sha256 HEX --descriptor HEX\n"
+    "Supply the Direct compiler and registered x86-64 shell with their external pins.\n"
+    "Baseline and control build three generations. A cycle uses the established producer.\n"
     "\ne1-construction needs HIRSEL_COMPILER_CYCLE_CONSTRUCTION_SOURCE set to the pinned source file."
     "\ne1-construction-graph checks the raw graph alone."
     "\ncases: e0 (control only), e1, e1-construction, e1-construction-graph, e2 (alias e2-literal), e2-loan, e2-minimum, e3, e4, e5, e6"
@@ -225,9 +206,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         state_dir = parsed.state if parsed.state is not None else _default_state_dir()
         if mode == "baseline":
-            seed_info = _seed_info(parsed)
-            record = establish_producer(state_dir, seed_info, parsed.compiler_root, _registered_kit(),
-                                        runner_cmd=parsed.runner)
+            record = establish_producer(state_dir, compiler_root=parsed.compiler_root, runner_cmd=parsed.runner,
+                                        **_direct_inputs(parsed))
             _emit(parsed, record, _print_producer_summary)
             return 0
 
@@ -255,21 +235,16 @@ def main(argv: list[str] | None = None) -> int:
             _emit(parsed, receipt, _print_cycle_summary)
             return 0 if passed else 1
 
-        if parsed.seed_kit is None:
-            raise Refused("missing --seed-kit (or HIRSEL_SEED_KIT)")
         passed, receipt = run_control(
             case,
             compiler_root=parsed.compiler_root,
-            seed_kit=parsed.seed_kit,
-            kit=_registered_kit(),
             state_dir=state_dir,
-            seed_sha256=parsed.seed_sha256,
-            seed_inventory=parsed.seed_inventory,
+            **_direct_inputs(parsed),
             runner_cmd=parsed.runner,
             use_bwrap=not parsed.no_bwrap,
         )
         _emit(parsed, receipt, _print_control_summary)
         return 0 if passed else 1
-    except Refused as exc:
+    except (Refused, OSError) as exc:
         print(f"compiler-cycle: refused: {exc}", file=sys.stderr)
         return 2

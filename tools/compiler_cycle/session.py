@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 import subprocess
 import threading
@@ -12,9 +13,40 @@ from tools.lib.hashutil import sha256_bytes
 
 from .errors import Refused
 
+BWRAP = Path("/usr/bin/bwrap")
 SESSION_HEADER = b"session v1\n"
 RESPONSE_RE = re.compile(rb"^response (\d+) (\d+) (\d+)\n$")
 MAX_RESPONSE_BYTES = 128 * 1024 * 1024
+
+
+def isolated_command(candidate_path: Path) -> list[str]:
+    if not BWRAP.is_file():
+        raise Refused(f"bubblewrap unavailable at {BWRAP}")
+    cmd = [
+        str(BWRAP),
+        "--unshare-all",
+        "--clearenv",
+        "--die-with-parent",
+        "--new-session",
+        "--tmpfs",
+        "/tmp",
+        "--chdir",
+        "/tmp",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+        "--setenv",
+        "LC_ALL",
+        "C",
+    ]
+    for sys_path in ("/usr/lib", "/lib", "/lib64", "/etc/ld.so.cache"):
+        if Path(sys_path).exists():
+            cmd.extend(["--ro-bind", sys_path, sys_path])
+    cmd.extend(["--ro-bind", str(candidate_path), "/candidate", "--", "/candidate"])
+    return cmd
 
 
 class SessionClosed(Refused):

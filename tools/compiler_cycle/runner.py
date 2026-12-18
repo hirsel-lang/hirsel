@@ -26,16 +26,14 @@ from .cases import (
 from .errors import Refused
 from .producer import (
     ProducerSession,
-    compiler_units,
     establish_producer,
     fresh_layout,
     load_producer,
     open_producer_session,
 )
-from .seed import compute_source_manifest, verify_seed_kit
-from .session import SessionClosed, SessionV1Client
+from .seed import read_sources
+from .session import SessionClosed, SessionV1Client, isolated_command
 
-BWRAP = Path("/usr/bin/bwrap")
 ELF_MAGIC = b"\x7fELF"
 
 
@@ -108,41 +106,11 @@ def _verify_candidate_before_launch(candidate_path: Path, expected_sha256: str) 
     return actual
 
 
-def _build_bwrap_cmd(candidate_path: Path) -> list[str]:
-    cmd = [
-        str(BWRAP),
-        "--unshare-all",
-        "--clearenv",
-        "--die-with-parent",
-        "--new-session",
-        "--tmpfs",
-        "/tmp",
-        "--chdir",
-        "/tmp",
-        "--setenv",
-        "HOME",
-        "/tmp",
-        "--setenv",
-        "TMPDIR",
-        "/tmp",
-        "--setenv",
-        "LC_ALL",
-        "C",
-    ]
-    for sys_path in ("/usr", "/lib", "/lib64", "/etc/ld.so.cache"):
-        if Path(sys_path).exists():
-            cmd.extend(["--ro-bind", sys_path, sys_path])
-    cmd.extend(["--ro-bind", str(candidate_path), "/candidate", "--", "/candidate"])
-    return cmd
-
-
 def _private_launch(path: Path, env_root: Path, use_bwrap: bool) -> tuple[list[str], dict[str, str], str]:
     private_env = _make_private_candidate_env(env_root)
     if not use_bwrap:
         return [str(path)], private_env, "env-only"
-    if not BWRAP.is_file():
-        raise Refused(f"bubblewrap unavailable at {BWRAP}; pass --no-bwrap only for env-only isolation")
-    return _build_bwrap_cmd(path), {"LC_ALL": "C"}, "bwrap-unshare-all"
+    return isolated_command(path), {"LC_ALL": "C"}, "bwrap-unshare-all"
 
 
 def _run_program(run_dir: Path, image: bytes, digest: str, use_bwrap: bool) -> tuple[dict, dict]:
@@ -315,8 +283,7 @@ def run_cycle(
     t0 = time.monotonic_ns()
     producer = load_producer(state_dir)
     record = producer["record"]
-    source_manifest = compute_source_manifest(compiler_root)
-    units = compiler_units(compiler_root)
+    source_manifest, units = read_sources(compiler_root)
     subject_bytes, subject_sha = load_pinned_fixture(case.subject_fixture)
     witness_bytes: bytes | None = None
     witness_sha: str | None = None
@@ -651,11 +618,11 @@ def run_control(
     case: CaseSpec,
     *,
     compiler_root: Path,
-    seed_kit: Path,
+    seed: Path,
+    seed_sha256: str,
+    shell_sha256: str,
     kit: tuple[bytes, str],
     state_dir: Path,
-    seed_sha256: str | None = None,
-    seed_inventory: Path | None = None,
     runner_cmd: str | None = None,
     use_bwrap: bool = True,
 ) -> tuple[bool, dict]:
@@ -729,9 +696,9 @@ def run_control(
         if mut["last_good_after"] != base_bin_sha:
             raise Refused("mutated step unexpectedly altered last_good")
         # The resident answer must be the bytes a producer with no session state lays out.
-        fresh = fresh_layout(session.compiler, session.kit, compiler_units(scratch_compiler),
+        fresh = fresh_layout(session.compiler, session.kit, read_sources(scratch_compiler)[1],
                              control_state / f"fresh-{secrets.token_hex(4)}" / "candidate",
-                             runner_cmd=runner_cmd)
+                             expected_sha256=session.sha256, runner_cmd=runner_cmd)
         steps["mutated_fresh_layout"] = fresh
         if fresh["rc"] != 0 or fresh["candidate_sha256"] != mut["build"]["candidate_sha256"]:
             raise Refused(f"resident edit {mut['build']['candidate_sha256']} differs from the fresh layout "
@@ -741,18 +708,17 @@ def run_control(
         target_file.write_bytes(before_break + b"\nfn __compiler_cycle_broken_syntax( -> {\n")
         fail_ok, fail = cycle(promote_on_pass=False, run_witness=False)
         steps["failed_build"] = fail
-        if fail_ok or fail["status"] != "build_failed":
-            raise Refused(f"broken compiler edit was not refused: status={fail['status']}")
-        if fail["candidate_launched"]:
-            raise Refused("failed build launched a candidate")
+        if fail_ok or fail["status"] != "build_failed" or fail["build"]["rc"] != 65:
+            raise Refused(f"expected source refusal: status={fail['status']} rc={fail['build']['rc']}")
+        if fail["candidate_launched"] or fail["build"]["candidate_sha256"] is not None:
+            raise Refused("failed build produced or launched a candidate")
         if fail["last_good_after"] != base_bin_sha:
             raise Refused("failed build damaged or replaced last_good")
 
         target_file.write_bytes(before_break)
         if fault := case.runtime_failure:
             line = before_break.count(b"\n") + 2
-            if (fail["build"]["rc"] != 65 or fail["build"]["candidate_sha256"] is not None
-                    or fail["build"]["stderr_tail"] != f"lower:{line}:36: expected a name\n"):
+            if fail["build"]["stderr_tail"] != f"lower:{line}:36: expected a name\n":
                 raise Refused(f"unexpected source failure: {fail['build']['stderr_tail']!r}")
             fault_file = scratch_compiler / fault.relpath
             repaired = _apply_unique_replacement(fault_file, fault.old, fault.new)
@@ -792,8 +758,8 @@ def run_control(
             raise Refused("restored candidate output does not match baseline")
 
     try:
-        seed_info = verify_seed_kit(seed_kit, seed_sha256=seed_sha256, seed_inventory=seed_inventory)
-        producer = establish_producer(control_state, seed_info, scratch_compiler, kit, runner_cmd=runner_cmd)
+        producer = establish_producer(control_state, seed, scratch_compiler, kit, seed_sha256=seed_sha256,
+                                      shell_sha256=shell_sha256, runner_cmd=runner_cmd)
         steps["producer"] = producer
         # Every layout below is a request to this one resident producer.
         session = open_producer_session(control_state, runner_cmd=runner_cmd)

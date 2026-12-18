@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 from pathlib import Path
 import platform
@@ -17,18 +19,18 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.compiler_cycle import cases, construction, minimum, producer, runner, scoped, seed, session  # noqa: E402
+from tools.compiler_cycle import cases, cli, construction, minimum, producer, runner, scoped, seed, session  # noqa: E402
 from tools.compiler_cycle.errors import Refused  # noqa: E402
 from tools.lib.hashutil import sha256_bytes, sha256_file  # noqa: E402
 
 
-def make_static_x86_64_elf(stdout: bytes = b"", rc: int = 0, *, read_once: bool = False) -> bytes:
+def make_static_x86_64_elf(stdout: bytes = b"", rc: int = 0, *, read_once: bool = False, echo_image: bool = False) -> bytes:
     """Write stdout, read stdin and exit rc."""
     vaddr_base = 0x400000
     header_size = 64 + 56
     code = bytearray()
     patch_at = None
-    if stdout:
+    if stdout or echo_image:
         code.extend(b"\xb8\x01\x00\x00\x00")  # mov eax, 1 (SYS_write)
         code.extend(b"\xbf\x01\x00\x00\x00")  # mov edi, 1
         code.extend(b"\x48\xbe")  # movabs rsi, imm64
@@ -44,7 +46,10 @@ def make_static_x86_64_elf(stdout: bytes = b"", rc: int = 0, *, read_once: bool 
     code.extend(b"\xb8\x3c\x00\x00\x00")  # mov eax, 60 (SYS_exit)
     code.extend(b"\xbf" + struct.pack("<I", rc & 0xFF))  # mov edi, rc
     code.extend(b"\x0f\x05")  # syscall
-    if patch_at is not None:
+    if echo_image:
+        struct.pack_into("<Q", code, patch_at, vaddr_base)
+        struct.pack_into("<I", code, patch_at + 9, header_size + len(code))
+    elif patch_at is not None:
         code[patch_at : patch_at + 8] = struct.pack("<Q", vaddr_base + header_size + len(code))
 
     entry = vaddr_base + header_size
@@ -96,39 +101,6 @@ def make_fake_compiler_root(root: Path) -> Path:
     )
     (comp / "hirsel-compiler" / "main.hirsel").write_text("pub fn main() -> u64 { 0 }\n")
     return comp
-
-
-def make_fake_seed_kit(root: Path, script_body: str) -> tuple[Path, Path, str]:
-    kit = root / "kit"
-    (kit / "runtime").mkdir(parents=True)
-    (kit / "link").mkdir(parents=True)
-    seed_bin = kit / "hirsel"
-    seed_bin.write_text(script_body, encoding="utf-8")
-    seed_bin.chmod(0o555)
-    rt = kit / "runtime" / "rt.a"
-    rt.write_bytes(b"!<arch>\n")
-    lnk = kit / "link" / "x86_64.json"
-    lnk.write_text('{"target":"x86_64-unknown-linux-gnu"}\n')
-    tc = kit / "hirsel-core-toolchain.json"
-    tc.write_text(
-        json.dumps(
-            {
-                "version": 12,
-                "runtimes": [{"path": "runtime/rt.a"}],
-                "links": {"x86_64-unknown-linux-gnu": "link/x86_64.json"},
-                "exec_helpers": {},
-            }
-        )
-        + "\n"
-    )
-    seed_sha = sha256_file(seed_bin)
-    (kit / "hirsel-build.json").write_text(json.dumps({"hirsel_sha256": seed_sha}) + "\n")
-    inv = root / "kit.sha256"
-    lines = []
-    for rel in ("hirsel", "hirsel-core-toolchain.json", "runtime/rt.a", "link/x86_64.json"):
-        lines.append(f"{sha256_file(kit / rel)}  {rel}")
-    inv.write_text("\n".join(lines) + "\n")
-    return kit, inv, seed_sha
 
 
 class FixturesAndParsersTest(unittest.TestCase):
@@ -402,45 +374,19 @@ class SeedAndManifestTest(unittest.TestCase):
             selected.write_package(staged / package.name)
             self.assertEqual(bootstrap.guest_producer(staged / package.name).units, selected.units)
 
-    def test_seed_verification_requires_external_digest_and_catches_tampering(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            kit, inv, sha = make_fake_seed_kit(root, "#!/bin/sh\nexit 0\n")
-
-            with self.assertRaisesRegex(Refused, "requires --seed-sha256 or --seed-inventory"):
-                seed.verify_seed_kit(kit)
-
-            info = seed.verify_seed_kit(kit, seed_inventory=inv)
-            self.assertEqual(info["seed_sha256"], sha)
-            self.assertEqual(info["verified_file_count"], 4)
-
-            with self.assertRaisesRegex(Refused, "seed executable digest mismatch"):
-                seed.verify_seed_kit(kit, seed_sha256="0" * 64)
-
-            # Mutating a runtime file referenced by hirsel-core-toolchain.json must be refused.
-            (kit / "runtime" / "rt.a").write_bytes(b"tampered")
-            with self.assertRaisesRegex(Refused, "kit file runtime/rt.a mismatch"):
-                seed.verify_seed_kit(kit, seed_inventory=inv)
-
-    def test_seed_build_metadata_contradiction_refused(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            kit, _, sha = make_fake_seed_kit(root, "#!/bin/sh\nexit 0\n")
-            (kit / "hirsel-build.json").write_text(json.dumps({"hirsel_sha256": "f" * 64}) + "\n")
-            with self.assertRaisesRegex(Refused, "contradicts observed seed binary"):
-                seed.verify_seed_kit(kit, seed_sha256=sha)
-
     def test_source_manifest_excludes_checkout_path_and_detects_body_edit(self):
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
             c1 = make_fake_compiler_root(Path(a))
             c2 = make_fake_compiler_root(Path(b))
-            m1 = seed.compute_source_manifest(c1)
-            m2 = seed.compute_source_manifest(c2)
+            m1, units = seed.read_sources(c1)
+            m2, other = seed.read_sources(c2)
+            self.assertEqual(units, other)
             self.assertEqual(m1["manifest_sha256"], m2["manifest_sha256"])
             self.assertEqual(m1["unit_count"], 3)
 
             (c2 / "hirsel-compiler" / "liveness.hirsel").write_text("pub fn f() -> u64 { 2 }\n")
-            m3 = seed.compute_source_manifest(c2)
+            m3, edited = seed.read_sources(c2)
+            self.assertNotEqual(units, edited)
             self.assertNotEqual(m1["manifest_sha256"], m3["manifest_sha256"])
 
 
@@ -449,9 +395,17 @@ FAKE_DESCRIPTOR = "ab" * 32
 PRODUCER_RECORD = {"producer_sha256": "1" * 64, "shell_sha256": "2" * 64, "seed_sha256": "4" * 64}
 
 
-def make_fake_producer(path: Path, edited: Path, drift: Path, suffix: str = "") -> bytes:
-    """A `standalone` stand-in, one-shot or resident (`session v1`): refuses `BROKEN`, lays
-    the `{ 2 }` edit out to `edited` and anything else out to itself."""
+def direct_inputs(root: Path, c2: bytes | None = None) -> dict:
+    c1 = make_static_x86_64_elf(stdout=c2 or make_static_x86_64_elf(echo_image=True))
+    executable = root / "seed"
+    executable.write_bytes(make_static_x86_64_elf(stdout=c1))
+    executable.chmod(0o755)
+    return dict(seed=executable, seed_sha256=sha256_file(executable),
+                kit=(FAKE_SHELL, FAKE_DESCRIPTOR), shell_sha256=sha256_bytes(FAKE_SHELL))
+
+
+def resident_fixture(path: Path, edited: Path, drift: Path) -> str:
+    """A runner for the resident protocol tests that supplies controlled layout responses."""
     script = f"""#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
@@ -468,15 +422,10 @@ def lay_out(args, data):
     if b"{{ 2 }}" in sources:
         return 0, Path({str(edited)!r}).read_bytes()
     if Path({str(drift)!r}).exists():
-        return 0, b"drifted"
-    return 0, Path(__file__).read_bytes() + {suffix.encode()!r}
+        return 0, {make_static_x86_64_elf(rc=1)!r}
+    return 0, {make_static_x86_64_elf(echo_image=True)!r}
 
-args = sys.argv[1:]
-if args:
-    assert args[0] == "standalone"
-    status, out = lay_out(args[1:], sys.stdin.buffer.read())
-    (sys.stdout if status == 0 else sys.stderr).buffer.write(out)
-    sys.exit(status)
+assert sys.argv[-2:] == ["--", "/candidate"]
 inp, outp = sys.stdin.buffer, sys.stdout.buffer
 assert inp.readline() == b"session v1\\n"
 request = 0
@@ -491,17 +440,7 @@ while line := inp.readline():
 """
     path.write_text(script, encoding="utf-8")
     path.chmod(0o555)
-    return path.read_bytes()
-
-
-def seed_building(root: Path, producer_bytes: bytes) -> str:
-    """A fake seed whose `hirsel build ... -o OUT` publishes an ELF that lays out `producer_bytes`."""
-    seeded = root / "seeded.elf"
-    seeded.write_bytes(make_static_x86_64_elf(stdout=producer_bytes))
-    return (
-        "#!/usr/bin/env python3\nimport shutil, sys\n"
-        f"shutil.copyfile({str(seeded)!r}, sys.argv[sys.argv.index('-o') + 1])\n"
-    )
+    return str(path)
 
 
 @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64", "Linux x86-64 static ELF test")
@@ -512,12 +451,10 @@ class ProducerCycleTest(unittest.TestCase):
             root = Path(tmp)
             comp = make_fake_compiler_root(root)
             edited = root / "edited"
-            fake = make_fake_producer(root / "producer", edited, root / "drift")
-            kit, inv, _ = make_fake_seed_kit(root, seed_building(root, fake))
             state = root / "state"
-            info = seed.verify_seed_kit(kit, seed_inventory=inv)
-            producer.establish_producer(state, info, comp, (FAKE_SHELL, FAKE_DESCRIPTOR))
-            resident = producer.open_producer_session(state)
+            producer.establish_producer(state, compiler_root=comp, **direct_inputs(root))
+            fixture = resident_fixture(root / "resident", edited, root / "drift")
+            resident = producer.open_producer_session(state, runner_cmd=fixture)
             self.addCleanup(resident.abort)
             (comp / "hirsel-compiler/liveness.hirsel").write_text("pub fn f() -> u64 { 2 }\n")
 
@@ -549,18 +486,95 @@ class ProducerCycleTest(unittest.TestCase):
             self.assertEqual(runner.read_last_good(state), saved)
             resident.close()
 
-    def test_producer_must_reproduce_itself(self):
+    def test_direct_baseline_requires_pins_and_executes_three_isolated_layouts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             comp = make_fake_compiler_root(root)
-            # Each layout appends a line, so the self-laid-out compiler never reaches a fixpoint.
-            growing = make_fake_producer(root / "growing", root / "none", root / "none", suffix="# again\n")
-            kit, inv, _ = make_fake_seed_kit(root, seed_building(root, growing))
-            info = seed.verify_seed_kit(kit, seed_inventory=inv)
-            with self.assertRaisesRegex(Refused, "no fixpoint"):
-                producer.establish_producer(root / "state", info, comp, (FAKE_SHELL, FAKE_DESCRIPTOR))
-            with self.assertRaisesRegex(Refused, "no baseline producer"):
-                producer.load_producer(root / "state")
+            state = root / "state"
+            inputs = direct_inputs(root)
+            shell = root / "shell"
+            shell.write_bytes(FAKE_SHELL)
+            log = root / "invocations"
+            wrapper = root / "runner"
+            wrapper.write_text(
+                f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(log)!r}\nexec \"$@\"\n"
+            )
+            wrapper.chmod(0o755)
+            args = ["baseline", "--compiler-root", str(comp), "--state", str(state), "--runner", str(wrapper),
+                    "--shell", str(shell), "--shell-sha256", inputs["shell_sha256"], "--descriptor", FAKE_DESCRIPTOR,
+                    "--seed", str(inputs["seed"]), "--seed-sha256", inputs["seed_sha256"]]
+            for flag, value, reason in (
+                ("--seed", str(root / "missing"), inputs["seed_sha256"]),
+                ("--seed-sha256", "0" * 64, "seed digest mismatch"),
+                ("--seed-sha256", "bad", "64 lowercase hex"),
+                ("--shell-sha256", "0" * 64, "shell digest mismatch"),
+                ("--descriptor", "bad", "64 lowercase hex"),
+            ):
+                wrong = args.copy()
+                wrong[wrong.index(flag) + 1] = value
+                with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(cli.main(wrong), 2)
+                    self.assertIn(reason, err.getvalue())
+                    self.assertFalse(log.exists())
+                    self.assertFalse((state / "producer").exists())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(args), 0)
+            calls = log.read_text().splitlines()
+            self.assertEqual(len(calls), 3)
+            for name, cmd in zip(("seed", "c1", "c2"), calls):
+                self.assertIn("/usr/bin/bwrap --unshare-all --clearenv", cmd)
+                self.assertIn(f"/{name} /candidate -- /candidate standalone --shell {len(FAKE_SHELL)} "
+                              f"--descriptor {FAKE_DESCRIPTOR} source.lex:", cmd)
+            loaded = producer.load_producer(state)
+            record = loaded["record"]
+            self.assertEqual(loaded["path"].read_bytes(), make_static_x86_64_elf(echo_image=True))
+            self.assertNotEqual(record["stages"]["c1"]["sha256"], record["producer_sha256"])
+            self.assertEqual(record["stages"]["c2"]["sha256"], record["stages"]["c3"]["sha256"])
+            inputs["seed"].write_bytes(inputs["seed"].read_bytes() + b"changed")
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(cli.main(args), 2)
+                self.assertIn("seed digest mismatch", err.getvalue())
+            self.assertEqual(log.read_text().splitlines(), calls)
+            self.assertEqual(producer.load_producer(state), loaded)
+
+    def test_changed_predecessor_and_stale_record_cannot_replace_the_producer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            comp = make_fake_compiler_root(root)
+            state = root / "state"
+            inputs = direct_inputs(root)
+            record = producer.establish_producer(state, compiler_root=comp, **inputs)
+            wrapper = root / "wrapper"
+            wrapper.write_text(
+                "#!/bin/sh\nset -e\n\"$@\"\n"
+                "for arg do case $arg in */c1) chmod u+w \"$arg\"; echo changed >> \"$arg\"; "
+                "chmod a-w \"$arg\";; esac; done\n"
+            )
+            wrapper.chmod(0o755)
+            with self.assertRaisesRegex(Refused, "c1 no longer matches"):
+                producer.establish_producer(state, compiler_root=comp, runner_cmd=str(wrapper), **inputs)
+            self.assertEqual(producer.load_producer(state)["record"], record)
+            saved = state / "producer/record.json"
+            record["stages"]["c3"]["input_sha256"] = record["seed_sha256"]
+            saved.write_text(json.dumps(record))
+            with self.assertRaisesRegex(Refused, "broken producer chain at c3"):
+                producer.open_producer_session(state)
+            saved.write_text(json.dumps({"version": 1}))
+            with self.assertRaisesRegex(Refused, "unsupported producer record"):
+                producer.open_producer_session(state)
+
+    def test_nonconvergent_or_failed_layout_never_publishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            comp = make_fake_compiler_root(root)
+            state = root / "state"
+            for c2, reason in ((make_static_x86_64_elf(stdout=make_static_x86_64_elf()), "no fixpoint"),
+                               (make_static_x86_64_elf(rc=65), "c3 layout failed"),
+                               (b"not an executable", "ELF executable")):
+                with self.subTest(reason=reason), self.assertRaisesRegex(Refused, reason):
+                    producer.establish_producer(state, compiler_root=comp, **direct_inputs(root, c2))
+                with self.assertRaisesRegex(Refused, "no baseline producer"):
+                    producer.load_producer(state)
 
     def test_edit_refusal_admission_revert_and_tamper(self):
         e2 = cases.resolve_case("e2")
@@ -571,22 +585,18 @@ class ProducerCycleTest(unittest.TestCase):
             comp = make_fake_compiler_root(root)
             (root / "mut.elf").write_bytes(mut_elf)
             drift = root / "drift"
-            fake = make_fake_producer(root / "producer", root / "mut.elf", drift)
-            kit, inv, _ = make_fake_seed_kit(root, seed_building(root, fake))
+            fixture = resident_fixture(root / "resident", root / "mut.elf", drift)
             runner_log = root / "runner.log"
             admit = root / "admit"
             runner_script = root / "runner.sh"
             runner_script.write_text(
                 f"#!/bin/sh\necho invoked >> {str(runner_log)!r}\n"
-                f"if [ -e {str(admit)!r} ]; then echo 'G-110 refused: load1=50' >&2; exit 75; fi\nexec \"$@\"\n",
+                f"if [ -e {str(admit)!r} ]; then echo 'G-110 refused: load1=50' >&2; exit 75; fi\nexec {fixture!r} \"$@\"\n",
                 encoding="utf-8",
             )
             runner_script.chmod(0o755)
             state = root / "state"
-            info = seed.verify_seed_kit(kit, seed_inventory=inv)
-            record = producer.establish_producer(state, info, comp, (FAKE_SHELL, FAKE_DESCRIPTOR))
-            self.assertEqual(record["producer_sha256"], sha256_bytes(fake))
-            runner_log.unlink(missing_ok=True)
+            producer.establish_producer(state, compiler_root=comp, **direct_inputs(root))
             # Every layout below goes to this one resident producer, started once by the runner.
             sess = producer.open_producer_session(state, runner_cmd=str(runner_script))
 
