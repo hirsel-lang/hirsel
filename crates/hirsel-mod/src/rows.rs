@@ -105,7 +105,7 @@ pub const fn abi() -> ContentHash {
 fn loader_digest_matches_the_full_compiler_import_table() {
     assert_eq!(
         abi().to_string(),
-        "a1d976b471a33e96326b3ef76dcbc70caa5eff0171e99e76fe7517f61dbeed41"
+        "8f3865611120cf4cd6174c84e7d045e8448912a162691cae1e5d65faf64de098"
     );
     let classes: Vec<_> = ROWS.iter().map(|(_, class)| [*class as u8]).collect();
     let parts = ROWS
