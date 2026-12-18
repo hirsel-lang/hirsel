@@ -1,3 +1,8 @@
+type Lookup: key {
+    name: String,
+    capacity: u64,
+}
+
 // One reply stream per call. The launcher transfers a job only after it
 // authenticates the frame. A congested queue returns the same owned job so
 // the launcher can reply with the platform's EAGAIN on that stream.
@@ -53,30 +58,85 @@ fn finish[J](mut p: Pool[J]) -> Option[J] {
     take job
 }
 
-// Consume one supported address at a time in OS order. The capacity is
-// the caller's spare count, never an allocation size supplied by a peer.
-type Addresses {
+type Failure: key = Refused | Resolver(i32) | Transport(i32)
+
+type RowStop: key = Reading | Full | Failed(Failure)
+
+const ENOMEM: i32 = 12
+
+type Issuer {
+    target: Platform,
     capacity: u64,
     seen: Map[Ip, ()],
     ordered: List[Ip],
+    stop: RowStop,
 }
 
-fn addresses(capacity: u64) -> Addresses {
-    Addresses(capacity: capacity, seen: map.new(), ordered: list.new())
+fn issuer(target: Platform, capacity: u64) -> Issuer {
+    Issuer(
+        target: target,
+        capacity: capacity,
+        seen: map.new(),
+        ordered: list.new(),
+        stop: if capacity == 0 {
+            Full
+        } else {
+            Reading
+        },
+    )
 }
 
-fn accept(mut out: Addresses, ip: Ip) -> bool {
+// A refusal must return through the kernel's freeaddrinfo path. Reserve
+// only one distinct address, never the capacity from a request frame.
+fn accept(mut out: Issuer, ip: Ip) -> Result[(), Capacity] {
+    if option.is_some(map.get(out.seen, ip)) {
+        return Ok(())
+    }
+    map.try_reserve(mut out.seen, 1)?
+    list.try_reserve(mut out.ordered, 1)?
+    map.insert(mut out.seen, ip, ())
+    list.push(mut out.ordered, ip)
     if list.len(out.ordered) == out.capacity {
-        return false
+        out.stop = Full
     }
-    if option.is_none(map.get(out.seen, ip)) {
-        map.insert(mut out.seen, ip, ())
-        list.push(mut out.ordered, ip)
-    }
-    list.len(out.ordered) < out.capacity
+    Ok(())
 }
 
-type Failure: key = Refused | Resolver(i32) | Transport(i32)
+fn consume_row(mut state: Issuer, family: i32, address: Bytes) -> i32 {
+    if state.stop != Reading {
+        return 0
+    }
+    if let Some(ip) = address_row(state.target, family, address) {
+        if let Error(_) = accept(mut state, ip) {
+            state.stop = Failed(Transport(ENOMEM))
+        }
+    }
+    if state.stop == Reading {
+        1
+    } else {
+        0
+    }
+}
+
+// Observe the waiter under the completion lock after the kernel returns.
+// Cancellation never mutates the worker's exclusive borrow during lookup.
+fn released(take state: Issuer, code: i32, active: bool) -> Option[Result[List[Ip], Failure]] {
+    if !active {
+        return None
+    }
+    match state.stop {
+        Failed(error) => return Some(Error(error)),
+        Reading | Full => {},
+    }
+    match acquired(state.target, code) {
+        Error(error) => Some(Error(error)),
+        Ok(false) => Some(Ok(list.new())),
+        Ok(true) => {
+            let Issuer(ordered: take items, ..) = take state
+            Some(Ok(take items))
+        },
+    }
+}
 
 fn reply(answer: Result[List[Ip], Failure]) -> Bytes {
     let mut body: Bytes = list.new()
