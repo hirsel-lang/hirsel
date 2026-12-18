@@ -434,6 +434,231 @@ fn a_checked_secret_send_reports_whether_bytes_were_spent() -> Result[(), ()] {
     Ok(())
 }
 
+@test
+fn direct_secret_cleanup_covers_scope_exits() -> Result[(), ()] {
+    let source =
+        #|type Pair { left: Bytes, right: Bytes }
+        #|fn leave(take a: Secret[Pair], take b: Secret[Pair], mode: u64) -> Option[u64] {
+        #|    let mut slot = Some(take a)
+        #|    for i in 0u64 .. 2 {
+        #|        let current = replace(mut slot, None)
+        #|        if mode == 0 { continue }
+        #|        if mode == 1 { break }
+        #|        if mode == 2 { return Some(7u64) }
+        #|        let n = choose(mode)?
+        #|        if mode == 4 { fail("stop") }
+        #|        return Some(n)
+        #|    }
+        #|    Some(9u64)
+        #|}
+        #|fn choose(mode: u64) -> Option[u64] { if mode == 3 { None } else { Some(5u64) } }
+        #|
+    let (_, _, bodies) = wf_lower(source)
+    for b in bodies { wf_verify_direct(b) }
+    for mode in 0u64 .. 6 {
+        let mut vm = rn_vm()
+        let expected: Option[List[u64]] = match mode {
+            0 | 1 => Some([1u64, 9]),
+            2 => Some([1u64, 7]),
+            3 => Some([0u64, 0]),
+            4 => None,
+            _ => Some([1u64, 5]),
+        }
+        assert(rn_body(mut vm, bodies, 0, [11, 22, mode]) == expected)
+        assert(vm.secret_drops == [11u64, 22])
+    }
+    Ok(())
+}
+
+@test
+fn a_secret_argument_stays_owned_until_the_call_starts() -> Result[(), ()] {
+    let source =
+        #|fn pass(take a: Secret[Bytes], take b: Secret[Bytes], d: u64) -> u64 {
+        #|    consume(take a, take b, 12u64 / d)
+        #|}
+        #|fn consume(take a: Secret[Bytes], take b: Secret[Bytes], n: u64) -> u64 {
+        #|    drop(take a)
+        #|    6u64 / n
+        #|}
+        #|
+    let (_, _, bodies) = wf_lower(source)
+    for b in bodies { wf_verify_direct(b) }
+    for d in [0u64, 2u64, 13u64] {
+        let mut vm = rn_vm()
+        let expected: Option[List[u64]] = if d == 2 { Some([1u64]) } else { None }
+        assert(rn_body(mut vm, bodies, 0, [11, 22, d]) == expected)
+        let order: List[u64] = if d == 0 { [22, 11] } else { [11, 22] }
+        assert(vm.secret_drops == order)
+    }
+    Ok(())
+}
+
+@test
+fn a_failed_finalizer_drops_the_pending_secret_before_outer_owners() -> Result[(), ()] {
+    let source =
+        #|resource type Guard { d: u64 } drop(g) { let _ = 1u64 / g.d }
+        #|fn pass(take a: Secret[Bytes], take b: Secret[Bytes], d: u64) -> Secret[Bytes] {
+        #|    let guard = match Guard(d: d) { Ok(g) => g, Error(_) => fail("capacity") }
+        #|    take a
+        #|}
+        #|
+    let inside = swap(source, "let guard =", "loop {\n        let guard =")
+    for example in [
+        clone(source), swap(source, "take a\n}", "return take a\n}"),
+        swap(inside, "take a\n}", "    break take a\n    }\n}"),
+    ] {
+        let (_, _, bodies) = wf_lower(example)
+        for b in bodies { wf_verify_direct(b) }
+        let mut failed = rn_vm()
+        assert(rn_body(mut failed, bodies, 0, [11, 22, 0]) == None)
+        assert(failed.secret_drops == [11u64, 22] && map.len(failed.live) == 0)
+        let mut normal = rn_vm()
+        assert(rn_body(mut normal, bodies, 0, [11, 22, 1]) == Some([11u64]))
+        assert(normal.secret_drops == [22u64] && map.len(normal.live) == 0)
+    }
+    Ok(())
+}
+
+@test
+fn a_propagated_secret_error_transfers_only_after_cleanup() -> Result[(), ()] {
+    let source =
+        #|resource type Guard { d: u64 } drop(g) { let _ = 1u64 / g.d }
+        #|fn pass(take a: Secret[Bytes], take b: Secret[Bytes], d: u64) -> Result[u64, Secret[Bytes]] {
+        #|    let guard = match Guard(d: d) { Ok(g) => g, Error(_) => fail("capacity") }
+        #|    let n = stop(take a)?
+        #|    Ok(n)
+        #|}
+        #|fn stop(take s: Secret[Bytes]) -> Result[u64, Secret[Bytes]] { Error(take s) }
+        #|
+    let (_, _, bodies) = wf_lower(source)
+    for b in bodies { wf_verify_direct(b) }
+    let mut failed = rn_vm()
+    assert(rn_body(mut failed, bodies, 0, [11, 22, 0]) == None)
+    assert(failed.secret_drops == [11u64, 22] && map.len(failed.live) == 0)
+    let mut normal = rn_vm()
+    assert(rn_body(mut normal, bodies, 0, [11, 22, 1]) == Some([1u64, 11]))
+    assert(normal.secret_drops == [22u64] && map.len(normal.live) == 0)
+    Ok(())
+}
+
+@test
+fn a_failing_field_still_releases_its_sibling_designation() -> Result[(), ()] {
+    let source =
+        #|resource type Guard { d: u64 } drop(g) { let _ = 1u64 / g.d }
+        #|type Envelope { first: Secret[Bytes], guard: Guard, last: Secret[Bytes] }
+        #|fn consume(take a: Secret[Bytes], take b: Secret[Bytes], d: u64) {
+        #|    let g = match Guard(d: d) { Ok(g) => g, Error(_) => fail("capacity") }
+        #|    let x = Envelope(first: take a, guard: take g, last: take b)
+        #|}
+        #|
+    let owned = swap(source, "type Envelope", "resource type Envelope")
+    let checked = swap(owned, "let x = Envelope", "let x = match Envelope")
+    for example in [clone(source), swap(checked, "take b)\n}", "take b) { Ok(x) => x, Error(_) => fail(\"capacity\") }\n}")] {
+        let (_, _, bodies) = wf_lower(example)
+        for b in bodies { wf_verify_direct(b) }
+        for d in 0u64 .. 2 {
+            let mut vm = rn_vm()
+            let result = rn_body(mut vm, bodies, 0, [11, 22, d])
+            assert((result == None) == (d == 0))
+            assert(vm.secret_drops == [22u64, 11])
+            assert(map.len(vm.live) == 0)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn a_failing_element_still_releases_the_next_designation() -> Result[(), ()] {
+    let source =
+        #|resource type Guard { d: u64 } drop(g) { let _ = 1u64 / g.d }
+        #|type Envelope { guard: Guard, item: Secret[Bytes] }
+        #|fn consume(take a: Secret[Bytes], take b: Secret[Bytes], d: u64) {
+        #|    let g = match Guard(d: d) { Ok(g) => g, Error(_) => fail("capacity") }
+        #|    let h = match Guard(d: d) { Ok(h) => h, Error(_) => fail("capacity") }
+        #|    let x = Envelope(guard: take g, item: take a)
+        #|    let y = Envelope(guard: take h, item: take b)
+        #|    let items: List[Envelope] = [take x, take y]
+        #|}
+        #|
+    let map_body =
+        #|let mut items: Map[u64, Envelope] = map.new()
+        #|    map.insert(mut items, 7, take x)
+        #|    map.insert(mut items, 3, take y)
+    let items = "let items: List[Envelope] = [take x, take y]"
+    let mutable = swap(source, "let items:", "let mut items:")
+    assert(twins(
+        swap(source, "List[Envelope]", "Inline[Envelope, 2]"), source,
+        "Inline elements must be plain or own; a type parameter must be plain",
+    ))
+    for example in [
+        swap(source, items, map_body), clone(source),
+        swap(mutable, "take y]", "take y]\n    list.clear(mut items)"),
+        swap(mutable, "take y]", "take y]\n    list.truncate(mut items, 0)"),
+    ] {
+        let (_, _, bodies) = wf_lower(example)
+        for b in bodies { wf_verify_direct(b) }
+        for d in 0u64 .. 2 {
+            let mut vm = rn_vm()
+            let result = rn_body(mut vm, bodies, 0, [11, 22, d])
+            assert((result == None) == (d == 0))
+            assert(vm.secret_drops == [11u64, 22])
+            assert(map.len(vm.live) == 0)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn task_cancellation_drops_the_owned_secret() -> Result[(), ()] {
+    let source =
+        #|fn worker(take s: Secret[Bytes]) { drop(take s) }
+        #|fn main(t: Tasks) -> Result[(), Exit] waits { Ok(()) }
+        #|
+    let (_, _, bodies) = wf_lower(source)
+    for b in bodies { wf_verify_direct(b) }
+    for cancel in [true, false] {
+        let mut vm = rn_vm()
+        vm.cancel = cancel
+        assert((rn_body(mut vm, bodies, 0, [11]) == None) == cancel)
+        assert(vm.secret_drops == [11u64])
+    }
+    Ok(())
+}
+
+@test
+fn direct_secret_release_is_checked_before_linking() -> Result[(), ()] {
+    let (_, _, bodies) = wf_lower("fn dispose(take s: Secret[Bytes]) {}\n")
+    for b in bodies { wf_verify_direct(b) }
+    let b = view bodies[1]
+    let mut malformed = clone(b)
+    malformed.calls[0].args.len = 0
+    let Error(_) = direct.select(malformed) else { fail("missing x86 designation") }
+    let Error(_) = direct_aarch64.select(malformed) else { fail("missing Arm designation") }
+    let mut x = plan_of(b)
+    let Ok(take plan) = direct_aarch64.select(b) else { return Error(()) }
+    let mut arm = take plan
+    let Ok(artifact) = direct_aarch64.encode(arm, 1, 0) else { return Error(()) }
+    assert(list.len(artifact.refs) == 1 && artifact.refs[0].target == member.Runtime(direct.SECRET_DROP))
+    for i in 0u64 .. list.len(x.blocks) {
+        for j in 0u64 .. list.len(x.blocks[i].ops) {
+            if let machine.Call(target) = x.blocks[i].ops[j] {
+                assert(target == member.Runtime(direct.SECRET_DROP))
+                x.blocks[i].ops[j] = machine.Call(member.Runtime(direct.DROP))
+            }
+        }
+    }
+    for i in 0u64 .. list.len(arm.blocks) {
+        for j in 0u64 .. list.len(arm.blocks[i].ops) {
+            if arm.blocks[i].ops[j] == direct_aarch64.Call(member.Runtime(direct.SECRET_DROP)) {
+                arm.blocks[i].ops[j] = direct_aarch64.Call(member.Runtime(direct.DROP))
+            }
+        }
+    }
+    let Error(direct_check.Operands(..)) = direct_check.plan(b, x) else { fail("wrong x86 release") }
+    let Error(direct_check.Operands(..)) = direct_check.arm_plan(b, arm) else { fail("wrong Arm release") }
+    Ok(())
+}
+
 fn rn_secret_drop(mut vm: RnVm, args: List[u64]) -> Option[List[u64]] {
     assert(list.len(args) == 1 && args[0] != 0)
     list.push(mut vm.secret_drops, args[0])

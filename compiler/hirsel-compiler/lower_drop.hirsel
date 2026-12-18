@@ -10,7 +10,14 @@
 // functions that releases its parts. Releasing a resource runs its finalizer first
 // (`lower_resource`), so a release that can reach one propagates its failure.
 
-type Held = TaskLimit | StepScope(u32) | Limit(ir.ValueId) | Arena(ir.ValueId) | Owner(u64) | Spill(slot: u32, ty: u32) | Temp(values: List[ir.ValueId], ty: u32)
+type Held = TaskLimit
+    | StepScope(u32)
+    | Limit(ir.ValueId)
+    | Arena(ir.ValueId)
+    | Backing(ptr: ir.ValueId, header: bool)
+    | Owner(u64)
+    | Spill(slot: u32, ty: u32)
+    | Temp(values: List[ir.ValueId], ty: u32)
 
 // A branch of a valued `if`, `match` or `bound`, waiting for its jump to the join.
 type Leg {
@@ -45,6 +52,9 @@ const COPY: u8 = 1
 
 fn needs_unwind(c: check.Checked) -> bool {
     if c.program_box { return true }
+    for row in c.tys {
+        if let types.SecretOf(_) = row { return true }
+    }
     for local in c.finalizer_self {
         if local != check.NONE { return true }
     }
@@ -328,6 +338,9 @@ fn release(m: source.syntax.Module, c: check.Checked, mut l: Lower, h: Held) {
         StepScope(_) => { let _ = runtime(mut l, "task_step_leave", [], 0, false) }
         Limit(record) => leave_bound(mut l, record),
         Arena(ptr) => release_arena(mut l, ptr),
+        Backing(ptr: p, header: h) => {
+            let _ = runtime(mut l, if h { "free_list" } else { "free" }, [p], 0, false)
+        }
         Owner(local) => {
             let slot = binding(l, local).slot
             release_slot(m, c, mut l, slot, c.local_ty[local])
@@ -357,21 +370,63 @@ fn release_slot(m: source.syntax.Module, c: check.Checked, mut l: Lower, slot: u
 
 // Release everything held above `mark`, innermost first, and leave it held.
 fn drop_above(m: source.syntax.Module, c: check.Checked, mut l: Lower, mark: u64) {
+    drop_leaving(m, c, mut l, mark, types.UNIT, [])
+}
+
+fn release_can_fail(m: source.syntax.Module, c: check.Checked, h: Held) -> bool {
+    let t = match h {
+        Owner(local) => c.local_ty[local],
+        Temp(ty: t, ..) | Spill(ty: t, ..) => t,
+        _ => return false,
+    }
+    if let types.TaskOf(_) = c.tys[int.widen(t)] { return true }
+    finalizes(m, c, t)
+}
+
+// FAIL-9 puts a pending designation before the remaining outer owners.
+fn drop_leaving(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower,
+    mark: u64, result: u32, values: List[ir.ValueId],
+) {
     let depth = l.depth
     let mut i = list.len(l.scope)
+    let pending = i > mark && l.unwind && !list.is_empty(values) && needs_drop(m, c, mut l, result)
+        && helper_hazard(m, c, result, HAS_SECRET)
     while i > mark {
         i -= 1
         if l.cur == None { break }
         l.depth = i
         let h = clone(l.scope[i])
+        let outer = l.fail
+        if pending && release_can_fail(m, c, h) {
+            let next = fail_block(mut l)
+            let discard = block(mut l, 0)
+            let saved = l.cur
+            let cleaning = l.cleaning
+            l.cur = Some(discard)
+            l.cleaning = true
+            drop_value(m, c, mut l, result, values)
+            jump(mut l, next.id, [])
+            l.cleaning = cleaning
+            l.cur = saved
+            l.fail = Some(ir.BlockId(id: discard))
+        }
         release(m, c, mut l, h)
+        l.fail = outer
     }
     l.depth = depth
 }
 
 // Release everything held above `mark`, innermost first, and close it.
 fn close_to(m: source.syntax.Module, c: check.Checked, mut l: Lower, mark: u64) {
-    drop_above(m, c, mut l, mark)
+    close_result(m, c, mut l, mark, types.UNIT, [])
+}
+
+fn close_result(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower,
+    mark: u64, t: u32, values: List[ir.ValueId],
+) {
+    drop_leaving(m, c, mut l, mark, if l.owned { t } else { types.UNIT }, values)
     while list.len(l.scope) > mark {
         let _ = pop_hold(m, c, mut l)
     }
@@ -406,9 +461,21 @@ fn pop_hold(m: source.syntax.Module, c: check.Checked, mut l: Lower) -> Held {
     take h
 }
 
-// Only the completed fields transfer to the constructor. A temporary lent to
-// a later argument still belongs to the enclosing statement.
-fn commit_fields(m: source.syntax.Module, c: check.Checked, mut l: Lower, pending: List[u64]) {
+fn hold_argument(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower,
+    v: List[ir.ValueId], t: u32, mut pending: List[u64],
+) {
+    let at = list.len(l.scope)
+    hold_temp(m, c, mut l, v, t)
+    if list.len(l.scope) > at {
+        l.unwind = true
+        list.push(mut pending, at)
+    }
+}
+
+// Until the last argument succeeds the caller owns each move. Lent
+// temporaries stay with the enclosing statement even after transfer.
+fn commit_arguments(m: source.syntax.Module, c: check.Checked, mut l: Lower, pending: List[u64]) {
     let mut keep: List[Held] = []
     let mut i = list.len(pending)
     while i > 0 {
@@ -576,45 +643,77 @@ fn helper_call(
     r
 }
 
-// Release elements `from` up to `to` of the list at `ptr`, whose elements are `el`.
+type DropRange = Shorten | WholeList | MapEntries(u32)
+
 fn drop_elements(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut l: Lower,
-    ptr: ir.ValueId,
-    from: ir.ValueId,
-    to: ir.ValueId,
-    el: u32,
+    m: source.syntax.Module, c: check.Checked, mut l: Lower,
+    ptr: ir.ValueId, from: ir.ValueId, to: ir.ValueId, el: u32, kind: DropRange,
 ) {
-    if l.cur == None || !needs_drop(m, c, mut l, el) {
-        return
+    if l.cur == None { return }
+    let width = match kind {
+        MapEntries(k) => (words(m, c, k) + words(m, c, el) + 1) * 8,
+        _ => {
+            if !needs_drop(m, c, mut l, el) { return }
+            element_size(m, c, el)
+        }
     }
-    let s = l.slots
-    l.slots += 1
+    let s = slots_for(mut l, 1)
     let start = slot_address(mut l, s)
     emit(mut l, ir.Store(address: start, value: from))
-    let head = block(mut l, 0)
-    let body = block(mut l, 0)
-    let exit = block(mut l, 0)
-    jump(mut l, head, list.new())
-    l.cur = Some(head)
-    let ha = slot_address(mut l, s)
-    let i = load(mut l, ha)
-    let more = compare(mut l, ir.Lt, types.U64, i, to)
-    branch(mut l, more, body, exit)
-    l.cur = Some(body)
-    let data = read_word(mut l, ptr, 0)
-    let size = constant(mut l, element_size(m, c, el))
-    let skip = wrap(mut l, ir.Mul, i, size)
-    let addr = wrap(mut l, ir.Add, data, skip)
-    let x = element(m, c, mut l, el, addr)
-    drop_value(m, c, mut l, el, x)
-    let step = constant(mut l, 1)
-    let next = wrap(mut l, ir.Add, i, step)
-    let na = slot_address(mut l, s)
-    emit(mut l, ir.Store(address: na, value: next))
-    jump(mut l, head, list.new())
-    l.cur = Some(exit)
+    let outer = l.fail
+    let cleaning = l.cleaning
+    let cleanup = if finalizes(m, c, el) { Some(ir.BlockId(id: block(mut l, 0))) } else { None }
+    let done = block(mut l, 0)
+    let mut head = block(mut l, 0)
+    jump(mut l, head, [])
+    // After the first failed drop, drain the remaining entries in cleanup
+    // mode. Advance before releasing so a second failure cannot retry a slot.
+    for draining in [false, true] {
+        let body = block(mut l, 0)
+        let exit = if draining { block(mut l, 0) } else { done }
+        l.cur = Some(head)
+        let ha = slot_address(mut l, s)
+        let i = load(mut l, ha)
+        let more = compare(mut l, ir.Lt, types.U64, i, to)
+        branch(mut l, more, body, exit)
+        l.cur = Some(body)
+        let step = constant(mut l, 1)
+        let next = wrap(mut l, ir.Add, i, step)
+        emit(mut l, ir.Store(address: ha, value: next))
+        let data = read_word(mut l, ptr, 0)
+        let size = constant(mut l, width)
+        let skip = wrap(mut l, ir.Mul, i, size)
+        let addr = wrap(mut l, ir.Add, data, skip)
+        if let Some(target) = cleanup { l.fail = Some(target) }
+        if let MapEntries(k) = kind {
+            let n = words(m, c, k)
+            let key = read_words(mut l, addr, 0, n)
+            drop_value(m, c, mut l, k, key)
+            let item = read_words(mut l, addr, n, words(m, c, el))
+            drop_value(m, c, mut l, el, item)
+        } else {
+            let x = element(m, c, mut l, el, addr)
+            drop_value(m, c, mut l, el, x)
+        }
+        l.fail = outer
+        jump(mut l, head, [])
+        let Some(target) = cleanup else { break }
+        if !draining {
+            head = target.id
+            l.cleaning = true
+        } else {
+            l.cur = Some(exit)
+            match kind {
+                Shorten => store_word(mut l, ptr, 1, from),
+                WholeList => { let _ = runtime(mut l, "free_list", [ptr], 0, false) }
+                MapEntries(_) => { let _ = runtime(mut l, "free", [ptr], 0, false) }
+            }
+            let propagate = fail_block(mut l)
+            jump(mut l, propagate.id, [])
+        }
+    }
+    l.cleaning = cleaning
+    l.cur = Some(done)
 }
 
 // Release the parts of a value `v` of type `t` that is not itself a string or a list.
@@ -645,8 +744,7 @@ fn drop_parts(
                     n += words(m, c, ty)
                 }
                 let data = read_words(mut l, v[1], 0, n)
-                drop_fields(m, c, mut l, fields, data, 0)
-                let _ = runtime(mut l, "free", [v[1]], 0, false)
+                drop_fields(m, c, mut l, fields, data, 0, Some(Backing(ptr: v[1], header: false)))
                 jump(mut l, done, [])
                 l.cur = Some(no)
             }
@@ -700,7 +798,7 @@ fn drop_parts(
         branch(mut l, none, done, some)
         l.cur = Some(some)
         let n = read_word(mut l, v[0], 1)
-        drop_elements(m, c, mut l, v[0], zero, n, el)
+        drop_elements(m, c, mut l, v[0], zero, n, el, WholeList)
         let _ = runtime(mut l, "free_list", [v[0]], 0, false)
         jump(mut l, done, list.new())
         l.cur = Some(done)
@@ -714,7 +812,7 @@ fn drop_parts(
         return
     }
     if types.is_product(c.tys, t) {
-        drop_fields(m, c, mut l, types.payload(m, c.tys, c.field_ty, t, 0), v, 0)
+        drop_fields(m, c, mut l, types.payload(m, c.tys, c.field_ty, t, 0), v, 0, None)
         return
     }
     let done = block(mut l, 0)
@@ -729,7 +827,7 @@ fn drop_parts(
         let no = block(mut l, 0)
         branch(mut l, is, yes, no)
         l.cur = Some(yes)
-        drop_fields(m, c, mut l, ps, v, 1)
+        drop_fields(m, c, mut l, ps, v, 1, None)
         jump(mut l, done, list.new())
         l.cur = Some(no)
     }
@@ -746,18 +844,20 @@ fn drop_fields(
     fs: List[u32],
     v: List[ir.ValueId],
     from: u64,
+    take backing: Option[Held],
 ) {
+    let mark = list.len(l.scope)
+    if let Some(take storage) = backing { list.push(mut l.scope, take storage) }
     let mut at = from
-    for f in 0u64 .. list.len(fs) {
-        at += words(m, c, fs[f])
+    for t in fs {
+        let n = words(m, c, t)
+        hold_temp(m, c, mut l, slice(v, at, n), t)
+        at += n
     }
-    let mut f = list.len(fs)
-    while f > 0 {
-        f -= 1
-        let n = words(m, c, fs[f])
-        at -= n
-        drop_value(m, c, mut l, fs[f], slice(v, at, n))
-    }
+    let previous = l.unwind
+    l.unwind = true
+    close_to(m, c, mut l, mark)
+    l.unwind = previous
 }
 
 /// The body that releases or copies a value of the type of the `k`th entry of `p.helpers`,
@@ -786,7 +886,10 @@ pub fn helper_body(
             | types.ArcOf(_) | types.SharedOf(_) => {
             return Error("handle lifetime operations are outside the native subset")
         }
-        types.SecretOf(_) => return Error("owned handle cleanup is outside the native subset"),
+        types.SecretOf(_) => {
+            if kind != RELEASE { return Error("a Secret designation cannot be copied") }
+            return release_handle(m, c, "secret_drop", mut p)
+        }
         _ => if types.is_owned_handle(t) {
             return Error("owned handle cleanup is outside the native subset")
         },
@@ -888,7 +991,7 @@ fn arm(
     }
     let kept = keep_past(m, c, mut l, x, t, v, mark, level)?
     let owned = l.owned
-    close_to(m, c, mut l, mark)
+    close_result(m, c, mut l, mark, t, kept)
     let Some(b) = l.cur else {
         return Ok(None)
     }

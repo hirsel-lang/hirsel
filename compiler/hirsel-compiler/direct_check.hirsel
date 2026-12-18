@@ -1,15 +1,4 @@
-// Independent checks of the direct backend's output, run before anything is published.
-//
-// `plan` propagates what each register and frame slot holds through the machine plan,
-// across edges and joins to a fixpoint, from the body and the plan's operations alone:
-// it never reads the selector's homes. Every use must find its name, every edge must
-// deliver its arguments to the target's parameter homes, every failure transfer and
-// propagation must carry a stored status that a failed drop never replaces, and each
-// instruction's reads and results must be the body's, in body order. `arm_plan` checks an
-// AArch64 plan the same way, from its physical instructions (`direct_check_arm.hirsel`).
-//
-// `references` decodes the encoded bytes with its own decoder for the member's target and
-// checks every branch, call and relocation against the decoded instruction boundaries.
+// Check calls and value flow from the physical plan, independently of selection.
 
 const UNKNOWN: u64 = 18446744073709551615
 
@@ -41,6 +30,7 @@ type Group {
     next: u64,
     term: bool,
     failed: bool,
+    released: Option[u64],
     expects: List[u64],
     defines: List[u64],
     uses: List[u64],
@@ -54,6 +44,7 @@ fn new_group() -> Group {
         next: 0,
         term: false,
         failed: false,
+        released: None,
         expects: list.new(),
         defines: list.new(),
         uses: list.new(),
@@ -67,6 +58,7 @@ fn reset_group(mut g: Group, next: u64) {
     g.next = next
     g.term = false
     g.failed = false
+    g.released = None
     list.clear(mut g.expects)
     list.clear(mut g.defines)
     list.clear(mut g.uses)
@@ -635,6 +627,17 @@ fn same_multiset(mut a: List[u64], mut b: List[u64]) -> bool {
     true
 }
 
+fn check_release(b: ir.Body, g: Group) -> bool {
+    if g.term { return g.released == None }
+    let ir.Call(call: id) = b.insts[g.inst] else { return g.released == None }
+    let row = view b.calls[int.widen(id.id)]
+    let ir.Runtime(r) = row.callee else { return g.released == None }
+    if !ir.spelled(b, r, "secret_drop") { return g.released == None }
+    if row.args.len != 1 || row.results.len != 0 || row.fail != None { return false }
+    let ir.ByValue(v) = b.args[int.widen(row.args.start)] else { return false }
+    g.released == Some(ir.value_name(v))
+}
+
 // Close the open group: its reads and results are exactly the instruction's or the
 // terminator's, and a fallible instruction left through its failure transfer.
 fn close(b: ir.Body, t: u64, mut g: Group) -> Result[(), CheckFault] {
@@ -657,19 +660,15 @@ fn close(b: ir.Body, t: u64, mut g: Group) -> Result[(), CheckFault] {
             return Error(FailEdge(inst: g.inst))
         }
     }
+    if !check_release(b, g) { return Error(Operands(inst: g.inst)) }
     if !same_multiset(mut g.expects, mut g.uses) || !same_multiset(mut g.defines, mut g.defs) {
-        return Error(Operands(
-            inst: if g.term {
-                UNKNOWN
-            } else {
-                g.inst
-            },
-        ))
+        return Error(Operands(inst: if g.term { UNKNOWN } else { g.inst }))
     }
     list.clear(mut g.expects)
     list.clear(mut g.defines)
     g.open = false
     g.failed = false
+    g.released = None
     Ok(())
 }
 
@@ -874,6 +873,12 @@ fn run(
             machine.StoreByte(..) => {}
             machine.Charge => {}
             machine.Call(_) | machine.TaskEntry(_) => {
+                if let machine.Call(member.Runtime(id)) = blk.ops[j] {
+                    if id == direct.SECRET_DROP {
+                        if !sc.group.open || sc.group.released != None { return Error(Operands(inst: sc.group.inst)) }
+                        sc.group.released = Some(sc.state[int.widen(machine.arg_reg(0))])
+                    }
+                }
                 if let machine.TaskEntry(f) = blk.ops[j] {
                     if !sc.group.open || sc.group.term { return Error(Shape(block: i, op: j)) }
                     let k = sc.group.inst
