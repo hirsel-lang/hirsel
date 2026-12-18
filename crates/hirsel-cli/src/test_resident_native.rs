@@ -61,13 +61,14 @@ fn error() -> Result[(), ()] { Error(()) }
         "--libraries".into(),
         law.libraries.to_str().unwrap().into(),
         "--store".into(),
-        store.to_str().unwrap().into(),
+        String::new(),
         "--runtime".into(),
         path(options.runtime),
         "--cc".into(),
         path(cc),
         "--json".into(),
     ];
+    let (relative, absolute) = ("compiler-store", store.to_str().unwrap());
     let client = law.dir.path().to_owned();
     let elsewhere = law.path("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
@@ -81,7 +82,8 @@ fn error() -> Result[(), ()] { Error(()) }
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("HIRSEL_TRACE_REQUEST_PHASES", "1");
     };
-    let run = |resident: bool| {
+    let run = |resident: bool, store: &str| {
+        let args = [&args[..5], &[store.to_owned()], &args[6..]].concat();
         let mut request = hirsel_native_fixtures::process::tape_request_command(&args, &client);
         shared(
             request
@@ -98,7 +100,7 @@ fn error() -> Result[(), ()] { Error(()) }
         }
         (status, report, stderr)
     };
-    let one_shot = run(false);
+    let one_shot = run(false, relative);
     let rows = one_shot.1["tests"].as_array().unwrap();
     let row = |name: &str| rows.iter().find(|row| row["definition"] == name).unwrap();
     assert_eq!(one_shot.0, Some(1), "{}", one_shot.2);
@@ -109,15 +111,13 @@ fn error() -> Result[(), ()] { Error(()) }
     assert_eq!(row("local/app@1/main/error")["passed"], false);
     assert_eq!(row("local/app@1/main/determined")["passed"], true);
     let cached = |report: &serde_json::Value| {
-        let determined = report["tests"]
-            .as_array()
-            .unwrap()
+        let rows = report["tests"].as_array().unwrap();
+        let determined = rows
             .iter()
-            .find(|row| row["definition"] == "local/app@1/main/determined")
-            .unwrap();
-        assert_eq!(determined["source"], "cached");
+            .find(|r| r["definition"] == "local/app@1/main/determined");
+        assert_eq!(determined.unwrap()["source"], "cached");
     };
-    cached(&run(false).1);
+    cached(&run(false, absolute).1);
     assert!(
         !one_shot.2.contains("hirsel-request-phases"),
         "{}",
@@ -126,8 +126,8 @@ fn error() -> Result[(), ()] { Error(()) }
     std::fs::remove_dir_all(&store).unwrap();
 
     let server = start_resident(&runtime, &elsewhere, shared);
-    let served = run(true);
-    cached(&run(true).1);
+    let served = run(true, relative);
+    cached(&run(true, absolute).1);
     stop_resident(&runtime, &client, server);
     assert!(
         served.2.contains("hirsel-request-phases"),
@@ -135,6 +135,7 @@ fn error() -> Result[(), ()] { Error(()) }
         served.2
     );
     assert_eq!((&served.0, &served.1), (&one_shot.0, &one_shot.1));
+    assert!(!elsewhere.join(relative).exists());
 }
 
 #[test]
