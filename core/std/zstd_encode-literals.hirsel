@@ -1008,21 +1008,21 @@ fn raw_lit_header_len(n: u64) -> u64 noalloc {
     }
 }
 
-fn write_raw_or_rle_lit_header_at(mut out: Bytes, kind: u64, n: u64) -> u64 noalloc {
+fn write_raw_or_rle_lit_header_at(mut out: Bytes, at: u64, kind: u64, n: u64) -> u64 noalloc {
     if n < 32 {
-        out[0] = int.truncate(kind | (n << 3))
-        1
+        out[at] = int.truncate(kind | (n << 3))
+        at + 1
     } else if n < 4096 {
         let v: u16 = int.narrow(kind | 4 | (n << 4))
-        list.set_word_le(mut out, 0, v)
-        2
+        list.set_word_le(mut out, at, v)
+        at + 2
     } else {
         let v = kind | 12 | (n << 4)
         let lo: u16 = int.truncate(v)
         let hi: u8 = int.narrow(v >> 16)
-        list.set_word_le(mut out, 0, lo)
-        out[2] = hi
-        3
+        list.set_word_le(mut out, at, lo)
+        out[at + 2] = hi
+        at + 3
     }
 }
 
@@ -1030,23 +1030,24 @@ fn write_raw_or_rle_lit_header_at(mut out: Bytes, kind: u64, n: u64) -> u64 noal
 // or None() when even the best literals encoding exceeds max_lits_out.
 fn encode_literals_section(
     lits: Bytes,
+    at: u64,
     max_lits_out: u64,
     mut t: EncTables,
     mut out: Bytes,
 ) -> Option[(u64, u64, bool)] noalloc {
     let n = list.len(lits)
     if n == 0 {
-        out[0] = 0u8
-        return Some((0u64, 1u64, false))
+        out[at] = 0u8
+        return Some((at, at + 1, false))
     }
     if n >= 2 && zstd.same_byte(lits, 0, n) {
         let hdr_len = raw_lit_header_len(n)
         if hdr_len + 1 > max_lits_out {
             return None()
         }
-        let pos = write_raw_or_rle_lit_header_at(mut out, 1, n)
+        let pos = write_raw_or_rle_lit_header_at(mut out, at, 1, n)
         out[pos] = lits[0]
-        return Some((0u64, pos + 1, false))
+        return Some((at, pos + 1, false))
     }
     let raw_total = raw_lit_header_len(n) + n
     if n >= 32 {
@@ -1082,9 +1083,9 @@ fn encode_literals_section(
             if raw_total > max_lits_out {
                 return None()
             }
-            let pos = write_raw_or_rle_lit_header_at(mut out, 0, n)
+            let pos = write_raw_or_rle_lit_header_at(mut out, at, 0, n)
             list.copy_from_slice(mut out, pos, lits)
-            return Some((0u64, pos + n, false))
+            return Some((at, pos + n, false))
         }
         let four_streams = n >= 256
         let stream_overhead: u64 = if four_streams {
@@ -1113,7 +1114,7 @@ fn encode_literals_section(
         let use_treeless = prev_est < raw_total && prev_est <= new_est
         let use_new = !use_treeless && new_est < raw_total
         if use_treeless || use_new {
-            let mut pos: u64 = 5
+            let mut pos: u64 = at + 5
             if use_new {
                 assign_huff_codes(mut t.cand_huff, last_sym, view tally)
                 for j in 0 .. new_hdr_len {
@@ -1149,7 +1150,7 @@ fn encode_literals_section(
                 list.set_word_le(mut out, jump_at + 2, j2)
                 list.set_word_le(mut out, jump_at + 4, j3)
             }
-            let comp_size = pos - 5
+            let comp_size = pos - at - 5
             let kind: u64 = if use_treeless {
                 3
             } else {
@@ -1175,7 +1176,7 @@ fn encode_literals_section(
                 if hdr_len + comp_size > max_lits_out {
                     return None()
                 }
-                let start = 5 - hdr_len
+                let start = at + 5 - hdr_len
                 if format < 2 {
                     let v = kind | (format << 2) | (n << 4) | (comp_size << 14)
                     let lo: u16 = int.truncate(v)
@@ -1199,9 +1200,122 @@ fn encode_literals_section(
     if raw_total > max_lits_out {
         return None()
     }
-    let pos = write_raw_or_rle_lit_header_at(mut out, 0, n)
+    let pos = write_raw_or_rle_lit_header_at(mut out, at, 0, n)
     list.copy_from_slice(mut out, pos, lits)
-    Some((0u64, pos + n, false))
+    Some((at, pos + n, false))
+}
+
+fn encode_partition(
+    lits: Bytes,
+    seqs: List[u64],
+    codes: Bytes,
+    stride: u64,
+    counts: View[CodeCounts],
+    at: u64,
+    max_comp: u64,
+    last: bool,
+    mut tbl: EncTables,
+    mut block_tmp: Bytes,
+) -> Option[(u64, u64)] noalloc {
+    let seq_count = list.len(seqs)
+    let min_seq_bytes: u64 = if seq_count == 0 {
+        1
+    } else {
+        4
+    }
+    if max_comp <= min_seq_bytes {
+        return None()
+    }
+    let max_lits_out = max_comp - min_seq_bytes
+    let lit_res = encode_literals_section(lits, at, max_lits_out, mut tbl, mut block_tmp)
+    let Some((lit_start, lit_end, used_new_huff)) = lit_res else {
+        return None()
+    }
+    if seq_count == 0 {
+        block_tmp[lit_end] = 0u8
+        let comp_end = lit_end + 1
+        if comp_end - lit_start < max_comp {
+            if !last && used_new_huff {
+                tbl.prev_huff = tbl.cand_huff
+            }
+            return Some((lit_start, comp_end))
+        }
+        return None()
+    }
+    let (ll_mode, ll_hlen, ll_rle) = select_fse_for(view counts.ll, seq_count, 0, mut tbl)
+    let (of_mode, of_hlen, of_rle) = select_fse_for(view counts.of, seq_count, 1, mut tbl)
+    let (ml_mode, ml_hlen, ml_rle) = select_fse_for(view counts.ml, seq_count, 2, mut tbl)
+    // Bail out early if headers alone already reach max_comp.
+    if lit_end - lit_start + 4 + ll_hlen + of_hlen + ml_hlen >= max_comp {
+        return None()
+    }
+    let mut pos = lit_end
+    write_seq_count_at(mut block_tmp, mut pos, seq_count)
+    block_tmp[pos] = int.truncate((ll_mode << 6) | (of_mode << 4) | (ml_mode << 2))
+    pos += 1
+    write_seq_table_header_at(mut block_tmp, mut pos, ll_mode, view tbl.hdr_ll, ll_hlen, ll_rle)
+    write_seq_table_header_at(mut block_tmp, mut pos, of_mode, view tbl.hdr_of, of_hlen, of_rle)
+    write_seq_table_header_at(mut block_tmp, mut pos, ml_mode, view tbl.hdr_ml, ml_hlen, ml_rle)
+    let max_out_len = lit_start + max_comp
+    let seq_ok = {
+        let ct_ll: View[FseCTable] = if ll_mode == 3 {
+            view tbl.prev_ll
+        } else {
+            view tbl.cand_ll
+        }
+        let ct_of: View[FseCTable] = if of_mode == 3 {
+            view tbl.prev_of
+        } else {
+            view tbl.cand_of
+        }
+        let ct_ml: View[FseCTable] = if ml_mode == 3 {
+            view tbl.prev_ml
+        } else {
+            view tbl.cand_ml
+        }
+        encode_sequences_at(
+            seqs,
+            codes,
+            stride,
+            ll_mode == 0,
+            of_mode == 0,
+            ml_mode == 0,
+            ct_ll,
+            ct_of,
+            ct_ml,
+            mut block_tmp,
+            mut pos,
+            max_out_len,
+        )
+    }
+    if !seq_ok {
+        return None()
+    }
+    if pos - lit_start >= max_comp {
+        return None()
+    }
+    // A following partition can reuse these tables even within the same parse.
+    if !last {
+        if used_new_huff {
+            tbl.prev_huff = tbl.cand_huff
+        }
+        if ll_mode == 0 {
+            tbl.prev_ll = PREDEF_LL
+        } else if ll_mode != 3 {
+            tbl.prev_ll = tbl.cand_ll
+        }
+        if of_mode == 0 {
+            tbl.prev_of = PREDEF_OF
+        } else if of_mode != 3 {
+            tbl.prev_of = tbl.cand_of
+        }
+        if ml_mode == 0 {
+            tbl.prev_ml = PREDEF_ML
+        } else if ml_mode != 3 {
+            tbl.prev_ml = tbl.cand_ml
+        }
+    }
+    Some((lit_start, pos))
 }
 
 const LL_CODE_TBL: Inline[

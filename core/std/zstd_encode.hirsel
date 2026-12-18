@@ -599,7 +599,7 @@ fn scan_block_src(
 fn encode_sequences_at(
     seqs: List[u64],
     seq_codes: Bytes,
-    seq_count: u64,
+    stride: u64,
     ll_predef: bool,
     of_predef: bool,
     ml_predef: bool,
@@ -612,14 +612,14 @@ fn encode_sequences_at(
 ) -> bool noalloc {
     let mut acc: u64 = 0
     let mut bits: u64 = 0
-    let last_idx = seq_count - 1
+    let last_idx = list.len(seqs) - 1
     let last_p = seqs[last_idx]
     let last_ll = last_p & 0x3ffff
     let last_ml = (last_p >> 18) & 0x3ffff
     let last_ov = last_p >> 36
     let last_lc: u64 = int.widen(seq_codes[last_idx]) & 63
-    let last_oc: u64 = int.widen(seq_codes[seq_count + last_idx]) & 63
-    let last_mc: u64 = int.widen(seq_codes[seq_count * 2 + last_idx]) & 63
+    let last_oc: u64 = int.widen(seq_codes[stride + last_idx]) & 63
+    let last_mc: u64 = int.widen(seq_codes[stride * 2 + last_idx]) & 63
     let mut st_ll = if ll_predef {
         int.widen(PREDEF_LL.state_table[PREDEF_LL.cumul[last_lc]])
     } else {
@@ -656,7 +656,7 @@ fn encode_sequences_at(
     pos += nb_init
     bits &= 7
     acc = int.wrapping_shr(acc, int.truncate(nb_init << 3))
-    let seq_count2 = seq_count * 2
+    let stride2 = stride * 2
     let mut i = last_idx
     if !ll_predef && !of_predef && !ml_predef {
         while i > 0 {
@@ -669,8 +669,8 @@ fn encode_sequences_at(
             let ml = (p >> 18) & 0x3ffff
             let ov = p >> 36
             let lc: u64 = int.widen(seq_codes[i]) & 63
-            let oc: u64 = int.widen(seq_codes[seq_count + i]) & 63
-            let mc: u64 = int.widen(seq_codes[seq_count2 + i]) & 63
+            let oc: u64 = int.widen(seq_codes[stride + i]) & 63
+            let mc: u64 = int.widen(seq_codes[stride2 + i]) & 63
             let nb_of = (int.wrapping_add(st_of, int.widen(ct_of.delta_nb[oc])) >> 16) & 15
             let nb_of32: u32 = int.truncate(nb_of)
             acc |= int.wrapping_shl(
@@ -757,8 +757,8 @@ fn encode_sequences_at(
             let ml = (p >> 18) & 0x3ffff
             let ov = p >> 36
             let lc: u64 = int.widen(seq_codes[i]) & 63
-            let oc: u64 = int.widen(seq_codes[seq_count + i]) & 63
-            let mc: u64 = int.widen(seq_codes[seq_count2 + i]) & 63
+            let oc: u64 = int.widen(seq_codes[stride + i]) & 63
+            let mc: u64 = int.widen(seq_codes[stride2 + i]) & 63
             if of_predef {
                 let nb_of = (int.wrapping_add(st_of, int.widen(PREDEF_OF.delta_nb[oc])) >> 16) & 15
                 let nb_of32: u32 = int.truncate(nb_of)
@@ -931,9 +931,23 @@ fn encode_sequences_at(
     true
 }
 
-// Assemble a compressed block from `src[block_start .. end]` into pre-sized `block_tmp`.
-// Returns Some((start_offset, end_offset)) if it is shorter than max_comp, or None()
-// if the caller should emit a raw block instead.
+type PackedBlocks {
+    start: u64,
+    stop: u64,
+    second: u64,
+    end: u64
+}
+
+fn put_blocks(mut out: Bytes, tmp: Bytes, parts: PackedBlocks, last: bool) noalloc {
+    let split = parts.second < parts.end
+    zstd.block_header(mut out, parts.stop - parts.start, 2, last && !split)
+    zstd.put_all(mut out, list.slice(tmp, parts.start, parts.stop))
+    if split {
+        zstd.block_header(mut out, parts.end - parts.second, 2, last)
+        zstd.put_all(mut out, list.slice(tmp, parts.second, parts.end))
+    }
+}
+
 fn build_compressed_block_src(
     src: Bytes,
     block_start: u64,
@@ -955,7 +969,7 @@ fn build_compressed_block_src(
     mut block_tmp: Bytes,
     mut seqs: List[u64],
     mut tbl: EncTables,
-) -> Option[(u64, u64)] noalloc {
+) -> Option[PackedBlocks] noalloc {
     let init_reps = tbl.repeats
     let (
         next_reps,
@@ -982,132 +996,76 @@ fn build_compressed_block_src(
         mut block_lits,
         mut seqs,
     )
-    let min_seq_bytes: u64 = if seq_count == 0 {
-        1
+    // Each match frees at least three bytes for its LL, OF and ML codes.
+    let mut counts = empty_codes()
+    let mut prefix = empty_codes()
+    let n = end - block_start
+    // A compressed pair must fit even with raw literals and fresh tables.
+    // Each sequence needs at most 26 state bits, 27 offset bits, and no
+    // more LL/ML extra bits than its input length. Allow 1 KiB for headers.
+    let cut = if level >= 17
+        && seq_count >= 2048
+        && lits_len + 7 * seq_count + (n + 7) / 8 + 1024 < n {
+        partition_codes(seqs, seq_count, mut block_lits, lits_len, mut counts, mut prefix)
     } else {
-        4
+        count_codes(seqs, 0, seq_count, mut block_lits, lits_len, seq_count, mut counts)
+        0u64
     }
-    if max_comp <= min_seq_bytes {
-        return None()
-    }
-    let max_lits_out = max_comp - min_seq_bytes
-    let lit_res = {
-        let lits_slice = if seq_count == 0 {
-            list.slice(src, block_start, end)
-        } else {
-            list.slice(block_lits, 0, lits_len)
-        }
-        encode_literals_section(lits_slice, max_lits_out, mut tbl, mut block_tmp)
-    }
-    let Some((lit_start, lit_end, used_new_huff)) = lit_res else {
-        return None()
-    }
-    if seq_count == 0 {
-        block_tmp[lit_end] = 0u8
-        let comp_end = lit_end + 1
-        if comp_end - lit_start < max_comp {
-            if !last && used_new_huff {
-                tbl.prev_huff = tbl.cand_huff
-            }
-            return Some((lit_start, comp_end))
-        }
-        return None()
-    }
-    // Count LL, OF, ML codes across all sequences and cache codes in the now-dead block_lits.
-    let mut ll_counts: Inline[u32, 64] = [0; 64]
-    let mut of_counts: Inline[u32, 64] = [0; 64]
-    let mut ml_counts: Inline[u32, 64] = [0; 64]
-    let seq_count2 = seq_count * 2
-    for i in 0 .. seq_count {
-        let packed = seqs[i]
-        let ll = packed & 0x3ffff
-        let ml = (packed >> 18) & 0x3ffff
-        let ov = packed >> 36
-        let lc = ll_code(ll)
-        let oc = zstd.log2(ov)
-        let mc = ml_code(ml)
-        ll_counts[lc] = int.wrapping_add(ll_counts[lc], 1u32)
-        of_counts[oc] = int.wrapping_add(of_counts[oc], 1u32)
-        ml_counts[mc] = int.wrapping_add(ml_counts[mc], 1u32)
-        block_lits[i] = int.truncate(lc)
-        block_lits[seq_count + i] = int.truncate(oc)
-        block_lits[seq_count2 + i] = int.truncate(mc)
-    }
-    let (ll_mode, ll_hlen, ll_rle) = select_fse_for(view ll_counts, seq_count, 0, mut tbl)
-    let (of_mode, of_hlen, of_rle) = select_fse_for(view of_counts, seq_count, 1, mut tbl)
-    let (ml_mode, ml_hlen, ml_rle) = select_fse_for(view ml_counts, seq_count, 2, mut tbl)
-    // Bail out early if headers alone already reach max_comp.
-    if lit_end - lit_start + 4 + ll_hlen + of_hlen + ml_hlen >= max_comp {
-        return None()
-    }
-    let mut pos = lit_end
-    write_seq_count_at(mut block_tmp, mut pos, seq_count)
-    block_tmp[pos] = int.truncate((ll_mode << 6) | (of_mode << 4) | (ml_mode << 2))
-    pos += 1
-    write_seq_table_header_at(mut block_tmp, mut pos, ll_mode, view tbl.hdr_ll, ll_hlen, ll_rle)
-    write_seq_table_header_at(mut block_tmp, mut pos, of_mode, view tbl.hdr_of, of_hlen, of_rle)
-    write_seq_table_header_at(mut block_tmp, mut pos, ml_mode, view tbl.hdr_ml, ml_hlen, ml_rle)
-    let max_out_len = lit_start + max_comp
-    let seq_ok = {
-        let ct_ll: View[FseCTable] = if ll_mode == 3 {
-            view tbl.prev_ll
-        } else {
-            view tbl.cand_ll
-        }
-        let ct_of: View[FseCTable] = if of_mode == 3 {
-            view tbl.prev_of
-        } else {
-            view tbl.cand_of
-        }
-        let ct_ml: View[FseCTable] = if ml_mode == 3 {
-            view tbl.prev_ml
-        } else {
-            view tbl.cand_ml
-        }
-        encode_sequences_at(
-            seqs,
-            block_lits,
+    let mut start = 0u64
+    let mut stop = 0u64
+    let mut remaining = max_comp
+    if cut > 0 {
+        let Some(
+            (lo, hi),
+        ) = encode_partition(
+            list.slice(block_lits, 0, prefix.literals),
+            list.slice(seqs, 0, cut),
+            list.slice(block_lits, lits_len, lits_len + 3 * seq_count),
             seq_count,
-            ll_mode == 0,
-            of_mode == 0,
-            ml_mode == 0,
-            ct_ll,
-            ct_of,
-            ct_ml,
+            view prefix,
+            0,
+            max_comp,
+            false,
+            mut tbl,
             mut block_tmp,
-            mut pos,
-            max_out_len,
-        )
+        ) else {
+            return None()
+        }
+        start = lo
+        stop = hi
+        if hi - lo + 3 >= max_comp {
+            return None()
+        }
+        remaining -= hi - lo + 3
     }
-    if !seq_ok {
+    let lits = if seq_count == 0 {
+        list.slice(src, block_start, end)
+    } else {
+        list.slice(block_lits, prefix.literals, lits_len)
+    }
+    let Some(
+        (lo, hi),
+    ) = encode_partition(
+        lits,
+        list.slice(seqs, cut, seq_count),
+        list.slice(block_lits, lits_len + cut, lits_len + 3 * seq_count),
+        seq_count,
+        view counts,
+        stop,
+        remaining,
+        last,
+        mut tbl,
+        mut block_tmp,
+    ) else {
         return None()
     }
-    if pos - lit_start >= max_comp {
-        return None()
-    }
-    // Commit block entropy tables and repeat offsets only when another block follows.
     if !last {
         tbl.repeats = next_reps
-        if used_new_huff {
-            tbl.prev_huff = tbl.cand_huff
-        }
-        if ll_mode == 0 {
-            tbl.prev_ll = PREDEF_LL
-        } else if ll_mode != 3 {
-            tbl.prev_ll = tbl.cand_ll
-        }
-        if of_mode == 0 {
-            tbl.prev_of = PREDEF_OF
-        } else if of_mode != 3 {
-            tbl.prev_of = tbl.cand_of
-        }
-        if ml_mode == 0 {
-            tbl.prev_ml = PREDEF_ML
-        } else if ml_mode != 3 {
-            tbl.prev_ml = tbl.cand_ml
-        }
     }
-    Some((lit_start, pos))
+    if cut == 0 {
+        return Some(PackedBlocks(start: lo, stop: hi, second: hi, end: hi))
+    }
+    Some(PackedBlocks(start: start, stop: stop, second: lo, end: hi))
 }
 
 fn frame_header_len(n: u64, window_size: u64) -> u64 noalloc {
@@ -1340,10 +1298,8 @@ fn flush_block(mut e: State, last: bool) noalloc {
             None()
         }
         match packed {
-            Some((lit_start, comp_end)) => {
-                let comp_len = comp_end - lit_start
-                zstd.block_header(mut e.pending, comp_len, 2, last)
-                zstd.put_all(mut e.pending, list.slice(e.block_tmp, lit_start, comp_end))
+            Some(parts) => {
+                put_blocks(mut e.pending, e.block_tmp, parts, last)
             },
             None() => {
                 if len > budget {
@@ -1815,10 +1771,8 @@ pkg fn encode_bounded(
                 None()
             }
             match packed {
-                Some((lit_start, comp_end)) => {
-                    let comp_len = comp_end - lit_start
-                    zstd.block_header(mut out, comp_len, 2, last)
-                    zstd.put_all(mut out, list.slice(e.block_tmp, lit_start, comp_end))
+                Some(parts) => {
+                    put_blocks(mut out, e.block_tmp, parts, last)
                 },
                 None() => {
                     if len > budget {
@@ -1959,14 +1913,15 @@ pkg fn encode(mut out: Bytes, data: Bytes, level: zstd.Level) {
                 None()
             }
             match packed {
-                Some((lit_start, comp_end)) => {
-                    let comp_len = comp_end - lit_start
-                    let need = comp_len + 7
+                Some(parts) => {
+                    let mut need = parts.stop - parts.start + 7
+                    if parts.second < parts.end {
+                        need += parts.end - parts.second + 3
+                    }
                     if list.capacity(out) - list.len(out) < need {
                         list.reserve(mut out, need)
                     }
-                    zstd.block_header(mut out, comp_len, 2, last)
-                    list.append(mut out, list.slice(block_tmp, lit_start, comp_end))
+                    put_blocks(mut out, block_tmp, parts, last)
                 },
                 None() => {
                     let need = len + 7
