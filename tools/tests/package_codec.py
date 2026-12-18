@@ -66,7 +66,7 @@ class CaseHost:
         self.runtime = runtime
         self.contained_flags = contained_flags
         self.libraries = libraries
-        self.base_env = base_env
+        self.base_env = {k: v for k, v in base_env.items() if k != "HIRSEL_CACHE_DIR"}
         (root / "packages").mkdir(parents=True, exist_ok=True)
         (root / "fixtures").mkdir(parents=True, exist_ok=True)
 
@@ -529,6 +529,7 @@ def main() -> int:
     parser.add_argument("--runtime", type=Path, default=os.environ.get("HIRSEL_CORE_RT_ARCHIVE"))
     parser.add_argument("--case", action="append", choices=[
         "codec_source", "codec_projection", "workspace", "archives", "class_policy", "visibility",
+        "packages_core", "packages_policy",
     ])
     args = parser.parse_args()
     if args.runtime is None:
@@ -540,6 +541,7 @@ def main() -> int:
     libraries = str((ROOT / "core").resolve())
     selected = args.case or [
         "codec_source", "codec_projection", "workspace", "archives", "class_policy", "visibility",
+        "packages_core", "packages_policy",
     ]
 
     with tempfile.TemporaryDirectory(prefix="hirsel-package-codec-") as tmp:
@@ -578,6 +580,15 @@ def main() -> int:
             run_class_policy(law, law_bytes, make_host)
         if "visibility" in selected:
             run_visibility(law, law_bytes, make_host)
+        if "packages_core" in selected or "packages_policy" in selected:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            sys.modules.setdefault("package_codec", sys.modules[__name__])
+            from package_codec_packages import run_packages_core, run_packages_policy
+
+            if "packages_core" in selected:
+                run_packages_core(law, law_bytes, make_host)
+            if "packages_policy" in selected:
+                run_packages_policy(law, law_bytes, make_host)
     return 0
 
 
