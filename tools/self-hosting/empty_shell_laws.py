@@ -561,7 +561,14 @@ def _bwrap_cmd(triple: str, binary: Path) -> list[str]:
 def check_unfilled_execution(triple: str, shell_path: Path) -> None:
     if triple != "x86_64-unknown-linux-gnu":
         return
-    res = subprocess.run(_bwrap_cmd(triple, shell_path), capture_output=True, env={"LC_ALL": "C"})
+    if os.access(shell_path, os.X_OK):
+        res = subprocess.run(_bwrap_cmd(triple, shell_path), capture_output=True, env={"LC_ALL": "C"})
+    else:
+        with tempfile.TemporaryDirectory(prefix="hirsel-empty-shell-run-") as tmp:
+            exe = Path(tmp) / "shell"
+            exe.write_bytes(shell_path.read_bytes())
+            exe.chmod(0o500)
+            res = subprocess.run(_bwrap_cmd(triple, exe), capture_output=True, env={"LC_ALL": "C"})
     if res.returncode != 103 or res.stdout or res.stderr:
         raise AssertionError(f"unfilled shell expected exit 103, got {res}")
 
