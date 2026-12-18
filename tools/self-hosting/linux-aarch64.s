@@ -905,3 +905,421 @@
     umov x0, v0.d[0]
     umov x2, v0.d[1]
     finish
+
+// Monotonic nanoseconds into x0 using 16 bytes at [sp], leaving 1e9 in x12.
+.macro monotonic error
+    mov x0, #1
+    mov x1, sp
+    mov x8, #113
+    svc #0
+    tbnz x0, #63, \error
+    ldp x0, x1, [sp]
+    movz x12, #0xca00
+    movk x12, #0x3b9a, lsl #16
+    madd x0, x0, x12, x1
+.endm
+
+// x20 points to the request; w0 holds the fd; [sp, #0..#23] holds timespec + pollfd.
+.macro await_fd offset, events, timeout, error
+    str w0, [sp, #16]
+    mov w9, #\events
+    str w9, [sp, #20]
+.Lpoll_again\@:
+    ldr x9, [x20, #\offset]
+    mov x2, #0
+    cbz x9, .Lpoll\@
+    monotonic \error
+    ldr x10, [x20, #(\offset + 16)]
+    subs x10, x10, x0
+    b.ls \timeout
+    udiv x9, x10, x12
+    msub x11, x9, x12, x10
+    stp x9, x11, [sp]
+    mov x2, sp
+.Lpoll\@:
+    add x0, sp, #16
+    mov x1, #1
+    mov x3, #0
+    mov x4, #8
+    mov x8, #73
+    svc #0
+    cmn x0, #4
+    b.eq .Lpoll_again\@
+    tbnz x0, #63, \error
+    cbz x0, \timeout
+.endm
+
+.macro pipe_error frame
+    mov x9, #1
+    str x9, [x19]
+    cmn x0, #32
+    b.eq .Lreset\@
+    cmn x0, #104
+    b.eq .Lreset\@
+    cmn x0, #107
+    b.ne .Lother\@
+.Lreset\@:
+    mov x9, #4
+    str x9, [x19, #8]
+    add sp, sp, #\frame
+    finish
+.Lother\@:
+    mov x9, #7
+    str x9, [x19, #8]
+    neg x10, x0
+    str x10, [x19, #16]
+    add sp, sp, #\frame
+    finish
+.endm
+
+.macro pipe_timeout frame
+    mov x9, #1
+    str x9, [x19]
+    mov x9, #5
+    str x9, [x19, #8]
+    add sp, sp, #\frame
+    finish
+.endm
+
+.section .text.mono_ns,"ax"
+    sub sp, sp, #16
+    monotonic .Lclock_error
+    add sp, sp, #16
+    finish
+.Lclock_error:
+    add sp, sp, #16
+    mov x0, #0
+    mov x1, #5
+    ret
+
+.section .text.wait_until,"ax"
+    sub sp, sp, #16
+    movz x12, #0xca00
+    movk x12, #0x3b9a, lsl #16
+    udiv x9, x0, x12
+    msub x10, x9, x12, x0
+    stp x9, x10, [sp]
+.Lsleep:
+    mov x0, #1
+    mov x1, #1
+    mov x2, sp
+    mov x3, #0
+    mov x8, #115
+    svc #0
+    cmn x0, #4
+    b.eq .Lsleep
+    add sp, sp, #16
+    cbnz x0, .Lsleep_error
+    finish
+.Lsleep_error:
+    mov x0, #0
+    mov x1, #5
+    ret
+
+.section .text.pipe_send,"ax"
+    sub sp, sp, #64
+    mov x20, x0
+    mov x19, x1
+    ldr x9, [x20, #8]
+    ldp x10, x11, [x9]
+    stp x10, x11, [sp, #32]
+    ldr x9, [x20, #16]
+    ldp x12, x13, [x9]
+    stp x12, x13, [sp, #48]
+    orr x14, x11, x13
+    mov x0, #0
+    cbz x14, .Lsent
+.Lsend:
+    ldr w0, [x20]
+    await_fd 24, 4, .Lsend_timeout, .Lsend_error
+    ldr w0, [x20]
+    add x1, sp, #32
+    mov x2, #2
+    mov x8, #66
+    svc #0
+    cmn x0, #4
+    b.eq .Lsend
+    cmn x0, #11
+    b.eq .Lsend
+    tbnz x0, #63, .Lsend_error
+.Lsent:
+    str x0, [x19, #8]
+    add sp, sp, #64
+    finish
+.Lsend_timeout:
+    pipe_timeout 64
+.Lsend_error:
+    pipe_error 64
+
+.section .text.pipe_recv,"ax"
+    sub sp, sp, #32
+    mov x20, x0
+    mov x19, x1
+    ldr x21, [x20, #8]
+    ldr x10, [x20, #16]
+    cbz x10, .Lno_space
+    ldp x11, x12, [x21]
+    ldr x13, [x21, #16]
+    sub x13, x13, x12
+    cbz x13, .Lno_space
+    add x22, x11, x12
+    cmp x13, x10
+    csel x23, x10, x13, hi
+.Lrecv:
+    ldr w0, [x20]
+    await_fd 24, 1, .Lrecv_timeout, .Lrecv_error
+    ldr w0, [x20]
+    mov x1, x22
+    mov x2, x23
+    mov x8, #63
+    svc #0
+    cmn x0, #4
+    b.eq .Lrecv
+    cmn x0, #11
+    b.eq .Lrecv
+    tbnz x0, #63, .Lrecv_error
+    ldr x9, [x21, #8]
+    add x9, x9, x0
+    str x9, [x21, #8]
+    str x0, [x19, #8]
+    add sp, sp, #32
+    finish
+.Lno_space:
+    mov x9, #1
+    str x9, [x19]
+    mov x9, #12
+    str x9, [x19, #8]
+    add sp, sp, #32
+    finish
+.Lrecv_timeout:
+    pipe_timeout 32
+.Lrecv_error:
+    pipe_error 32
+
+.section .text.unix_connect,"ax"
+    sub sp, sp, #192
+    mov x20, x0
+    mov x19, x1
+    mov x21, #-1
+    ldr x9, [x20, #8]
+    ldp x10, x11, [x9]
+    cbz x11, .Luc_denied
+    cmp x11, #80
+    b.hi .Luc_denied
+    ldrb w12, [x10]
+    cmp w12, #46
+    b.ne .Luc_scan_init
+    cmp x11, #1
+    b.eq .Luc_denied
+    cmp x11, #2
+    b.ne .Luc_scan_init
+    ldrb w12, [x10, #1]
+    cmp w12, #46
+    b.eq .Luc_denied
+.Luc_scan_init:
+    mov x12, x10
+    mov x13, x11
+.Luc_scan:
+    ldrb w14, [x12], #1
+    cbz w14, .Luc_denied
+    cmp w14, #47
+    b.eq .Luc_denied
+    subs x13, x13, #1
+    b.ne .Luc_scan
+    mov w12, #1
+    strh w12, [sp, #64]
+    movz x12, #0x702f
+    movk x12, #0x6f72, lsl #16
+    movk x12, #0x2f63, lsl #32
+    movk x12, #0x6573, lsl #48
+    stur x12, [sp, #66]
+    movz x12, #0x666c
+    movk x12, #0x662f, lsl #16
+    movk x12, #0x2f64, lsl #32
+    stur x12, [sp, #74]
+    ldr w12, [x20]
+    add x13, sp, #48
+    mov x14, #10
+.Luc_digits:
+    udiv x15, x12, x14
+    msub x16, x15, x14, x12
+    add w16, w16, #48
+    strb w16, [x13], #1
+    mov x12, x15
+    cbnz x12, .Luc_digits
+    add x14, sp, #80
+    add x15, sp, #48
+.Luc_copy_fd:
+    ldrb w16, [x13, #-1]!
+    strb w16, [x14], #1
+    cmp x13, x15
+    b.ne .Luc_copy_fd
+    mov w16, #47
+    strb w16, [x14], #1
+    mov x12, x10
+    mov x13, x11
+.Luc_copy_name:
+    ldrb w16, [x12], #1
+    strb w16, [x14], #1
+    subs x13, x13, #1
+    b.ne .Luc_copy_name
+    strb wzr, [x14], #1
+    add x15, sp, #64
+    sub x22, x14, x15
+    mov x0, #1
+    movz x1, #0x0801
+    movk x1, #0x0008, lsl #16
+    mov x2, #0
+    mov x8, #198
+    svc #0
+    tbnz x0, #63, .Luc_errno
+    mov x21, x0
+.Luc_connect:
+    mov x0, x21
+    add x1, sp, #64
+    mov x2, x22
+    mov x8, #203
+    svc #0
+    cmn x0, #4
+    b.eq .Luc_connect
+    cbz x0, .Luc_connected
+    cmn x0, #115
+    b.eq .Luc_wait
+    cmn x0, #11
+    b.ne .Luc_errno
+.Luc_wait:
+    mov w0, w21
+    await_fd 16, 4, .Luc_timeout, .Luc_errno
+    mov w9, #4
+    str w9, [sp, #24]
+    str wzr, [sp, #28]
+    mov x0, x21
+    mov x1, #1
+    mov x2, #4
+    add x3, sp, #28
+    add x4, sp, #24
+    mov x8, #209
+    svc #0
+    tbnz x0, #63, .Luc_errno
+    ldr w9, [sp, #28]
+    cbz w9, .Luc_connected
+    neg x0, x9
+    b .Luc_errno
+.Luc_connected:
+    mov w9, #12
+    str w9, [sp, #24]
+    mov x0, x21
+    mov x1, #1
+    mov x2, #17
+    add x3, sp, #32
+    add x4, sp, #24
+    mov x8, #209
+    svc #0
+    tbnz x0, #63, .Luc_denied
+    ldr w9, [sp, #24]
+    cmp w9, #12
+    b.ne .Luc_denied
+    mov x8, #175
+    svc #0
+    ldr w9, [sp, #36]
+    cmp w0, w9
+    b.ne .Luc_denied
+    mov x0, x21
+    mov x1, #1030
+    mov x2, #0
+    mov x8, #25
+    svc #0
+    tbnz x0, #63, .Luc_errno
+    mov x9, #0x100000000
+    orr x10, x21, x9
+    orr x11, x0, x9
+    str x10, [x19, #8]
+    str x11, [x19, #16]
+    add sp, sp, #192
+    finish
+.Luc_denied:
+    mov x0, #-13
+    b .Luc_errno
+.Luc_timeout:
+    mov x0, #-110
+.Luc_errno:
+    mov x22, x0
+    tbnz x21, #63, .Luc_closed
+    mov x0, x21
+    mov x8, #57
+    svc #0
+.Luc_closed:
+    mov x9, #1
+    str x9, [x19]
+    cmn x22, #13
+    b.eq .Luc_e_denied
+    cmn x22, #1
+    b.eq .Luc_e_denied
+    cmn x22, #2
+    b.eq .Luc_e_refused
+    cmn x22, #111
+    b.eq .Luc_e_refused
+    cmn x22, #104
+    b.eq .Luc_e_reset
+    cmn x22, #32
+    b.eq .Luc_e_reset
+    cmn x22, #107
+    b.eq .Luc_e_reset
+    cmn x22, #110
+    b.eq .Luc_e_timeout
+    mov x9, #7
+    str x9, [x19, #8]
+    neg x10, x22
+    str x10, [x19, #16]
+    add sp, sp, #192
+    finish
+.Luc_e_denied:
+    str xzr, [x19, #8]
+    add sp, sp, #192
+    finish
+.Luc_e_refused:
+    mov x9, #1
+    str x9, [x19, #8]
+    add sp, sp, #192
+    finish
+.Luc_e_reset:
+    mov x9, #4
+    str x9, [x19, #8]
+    add sp, sp, #192
+    finish
+.Luc_e_timeout:
+    mov x9, #5
+    str x9, [x19, #8]
+    add sp, sp, #192
+    finish
+
+.section .text.unix_shutdown_write,"ax"
+    mov x19, x1
+    ldr w20, [x0]
+    mov w0, w20
+    mov x1, #1
+    mov x8, #210
+    svc #0
+    mov x21, x0
+    mov w0, w20
+    mov x8, #57
+    svc #0
+    cbz x21, .Lusw_ok
+    mov x9, #1
+    str x9, [x19]
+    cmn x21, #107
+    b.eq .Lusw_reset
+    cmn x21, #32
+    b.eq .Lusw_reset
+    cmn x21, #104
+    b.eq .Lusw_reset
+    mov x9, #7
+    str x9, [x19, #8]
+    neg x10, x21
+    str x10, [x19, #16]
+    finish
+.Lusw_reset:
+    mov x9, #4
+    str x9, [x19, #8]
+.Lusw_ok:
+    finish

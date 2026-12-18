@@ -47,6 +47,23 @@ EMPTY_LD = ROOT / "tools/target-shell/empty.ld"
 LINK_HELPER = ROOT / "tools/toolchain-dist/link_exec_helper.py"
 EMPTY_LAWS = ROOT / "tools/self-hosting/empty_shell_laws.py"
 
+TARGETS = {
+    "x86_64-unknown-linux-gnu": {
+        "multiarch": "x86_64-linux-gnu",
+        "interpreter": "/lib64/ld-linux-x86-64.so.2",
+        "deb_arch": "amd64",
+        "startup": ROOT / "tools/target-shell/x86_64-unknown-linux-gnu.s",
+        "options": [],
+    },
+    "aarch64-unknown-linux-gnu": {
+        "multiarch": "aarch64-linux-gnu",
+        "interpreter": "/lib/ld-linux-aarch64.so.1",
+        "deb_arch": "arm64",
+        "startup": ROOT / "tools/target-shell/aarch64-unknown-linux-gnu.s",
+        "options": ["-z", "common-page-size=65536"],
+    },
+}
+
 CRT_FLAGS = ("-std=c11", "-O2", "-fPIC", "-DCRT_HAS_INITFINI_ARRAY", "-Wno-pedantic")
 ABILIST_LIBRARIES = ("m", "c", "ld", "resolv", "pthread", "dl", "rt", "util")
 LIBC_INDEX = ABILIST_LIBRARIES.index("c")
@@ -71,14 +88,22 @@ def _immutable_file(path: Path) -> None:
         raise Refused(f"expected read-only regular file: {path}")
 
 
-def _tracked_inputs() -> dict[str, str]:
+def _target_spec(target: str) -> dict:
+    spec = TARGETS.get(target)
+    if spec is None:
+        raise Refused(f"unsupported empty-shell target: {target}")
+    return spec
+
+
+def _tracked_inputs(target: str = TRIPLE) -> dict[str, str]:
+    spec = _target_spec(target)
     tracked = {
         "empty_shell_py": Path(__file__).resolve(),
         "llvm_lock": LLVM_LOCK,
         "llvm_lock_py": LLVM_LOCK_PY,
         "native_lock": NATIVE_LOCK,
         "glibc_symbols": GLIBC_SYMBOLS,
-        "startup_source": STARTUP_SOURCE,
+        "startup_source": spec["startup"],
         "empty_ld": EMPTY_LD,
         "link_helper": LINK_HELPER,
         "empty_laws": EMPTY_LAWS,
@@ -91,18 +116,20 @@ def _tracked_inputs() -> dict[str, str]:
     return digests
 
 
-def build_identity() -> tuple[str, dict]:
-    inputs = _tracked_inputs()
+def build_identity(target: str = TRIPLE) -> tuple[str, dict]:
+    inputs = _tracked_inputs(target)
     payload = {
         "schema": SCHEMA,
-        "target": TRIPLE,
+        "target": target,
         "crt_flags": list(CRT_FLAGS),
         "inputs": inputs,
     }
     return sha256_bytes(canonical_json(payload)), payload
 
 
-def _pinned_assets() -> dict[str, dict]:
+def _pinned_assets(target: str = TRIPLE) -> dict[str, dict]:
+    spec = _target_spec(target)
+    deb_arch = spec["deb_arch"]
     llvm_lock = _load_module("_hirsel_llvm_lock", LLVM_LOCK_PY)
     records = llvm_lock.parse_lock(LLVM_LOCK.read_text(encoding="utf-8"))
     pool = records["asset_pool"][0]
@@ -128,9 +155,9 @@ def _pinned_assets() -> dict[str, dict]:
     return {
         "bootstrap_llvm": llvm_asset("bootstrap_llvm"),
         "static_lld": llvm_asset("static_lld"),
-        "glibc": kit_asset("glibc:amd64"),
-        "glibc_dev": kit_asset("glibc-dev:amd64"),
-        "linux_headers": kit_asset("linux-headers:amd64"),
+        "glibc": kit_asset(f"glibc:{deb_arch}"),
+        "glibc_dev": kit_asset(f"glibc-dev:{deb_arch}"),
+        "linux_headers": kit_asset(f"linux-headers:{deb_arch}"),
         "abilists": kit_asset("abilists"),
         "compiler_rt": kit_asset("compiler-rt"),
     }
@@ -225,7 +252,7 @@ def _dynamic_symbols(readelf: Path, library: Path, llvm_lib: Path, *, glibc: boo
     return found
 
 
-def _abilist_libc_symbols(data: bytes) -> tuple[set[tuple[str, str]], list[str]]:
+def _abilist_libc_symbols(data: bytes, multiarch: str) -> tuple[set[tuple[str, str]], list[str]]:
     at = 0
 
     def take(n: int) -> bytes:
@@ -258,7 +285,7 @@ def _abilist_libc_symbols(data: bytes) -> tuple[set[tuple[str, str]], list[str]]
         raise Refused(f"unexpected abilists libraries: {names!r}")
     versions = [tuple(take(3)) for _ in range(byte())]
     targets = [string() for _ in range(byte())]
-    bit = 1 << targets.index("x86_64-linux-gnu")
+    bit = 1 << targets.index(multiarch)
     top = versions.index(FLOOR)
 
     def version_name(index: int) -> str:
@@ -293,9 +320,10 @@ def _abilist_libc_symbols(data: bytes) -> tuple[set[tuple[str, str]], list[str]]
 
 
 def _build_libc_stub(clang: Path, lld: Path, readelf: Path, llvm_lib: Path,
-                     real_libc: Path, abilists_path: Path, scratch: Path, stub: Path) -> None:
+                     real_libc: Path, abilists_path: Path, scratch: Path, stub: Path,
+                     target: str, multiarch: str) -> None:
     symbols = _dynamic_symbols(readelf, real_libc, llvm_lib, glibc=True)
-    abilist_set, versions = _abilist_libc_symbols(abilists_path.read_bytes())
+    abilist_set, versions = _abilist_libc_symbols(abilists_path.read_bytes(), multiarch)
     if set(symbols) != abilist_set:
         only_ab = sorted(abilist_set - set(symbols))[:8]
         only_gl = sorted(set(symbols) - abilist_set)[:8]
@@ -304,7 +332,7 @@ def _build_libc_stub(clang: Path, lld: Path, readelf: Path, llvm_lib: Path,
     glibc_list = json.loads(GLIBC_SYMBOLS.read_text(encoding="utf-8"))
     if glibc_list["floor"] != "2.28":
         raise Refused("glibc.symbols floor is not 2.28")
-    for spelling, row in glibc_list["targets"][TRIPLE]["libc.so.6"].items():
+    for spelling, row in glibc_list["targets"][target]["libc.so.6"].items():
         name, at, version = _symbol_version(spelling)
         key = (name, version)
         want = (row["kind"], row.get("size", 0), at != "@")
@@ -332,7 +360,7 @@ def _build_libc_stub(clang: Path, lld: Path, readelf: Path, llvm_lib: Path,
     asm = scratch / "libc.so.6.s"
     asm.write_text("\n".join(sections["function"] + sections["object"] + sections["tls"]) + "\n", encoding="utf-8")
     obj = scratch / "libc.so.6.o"
-    _run([clang, f"--target={TRIPLE}", "-c", asm, "-o", obj], llvm_lib)
+    _run([clang, f"--target={target}", "-c", asm, "-o", obj], llvm_lib)
     vscript = scratch / "libc.so.6.map"
     vscript.write_text("".join(f"{ver} {{ }};\n" for ver in versions), encoding="utf-8")
     _run([lld, "-shared", "-soname=libc.so.6", f"--version-script={vscript}",
@@ -365,12 +393,12 @@ def _extract_crt_sources(compiler_rt_archive: Path, dest: Path) -> None:
         (dest / filename).write_bytes(data)
 
 
-def _assemble_empty_startup(clang: Path, llvm_lib: Path, scratch: Path) -> Path:
+def _assemble_empty_startup(clang: Path, llvm_lib: Path, scratch: Path, target: str, startup_source: Path) -> Path:
     source = scratch / "empty.s"
     source.write_text(
         "\n".join([
             ".set HIRSEL_TASKS, 1",
-            f'.include "{STARTUP_SOURCE.name}"',
+            f'.include "{startup_source.name}"',
             '.section .data.rel.ro.hirsel_host_imports,"awR",%progbits',
             ".p2align 3",
             "__hirsel_atom_host_imports:",
@@ -383,12 +411,14 @@ def _assemble_empty_startup(clang: Path, llvm_lib: Path, scratch: Path) -> Path:
         encoding="utf-8",
     )
     startup = scratch / "startup.o"
-    _run([clang, f"--target={TRIPLE}", "-I", STARTUP_SOURCE.parent, "-c", source, "-o", startup], llvm_lib)
+    _run([clang, f"--target={target}", "-I", startup_source.parent, "-c", source, "-o", startup], llvm_lib)
     return startup
 
 
-def _build_fresh(downloads_cache: Path, downloads_dir: Path | None, laws) -> tuple[bytes, str, dict]:
-    assets = _pinned_assets()
+def _build_fresh(downloads_cache: Path, downloads_dir: Path | None, laws, target: str = TRIPLE) -> tuple[bytes, str, dict]:
+    spec = _target_spec(target)
+    multiarch = spec["multiarch"]
+    assets = _pinned_assets(target)
     fetched = {key: _ensure_asset(spec, downloads_cache, downloads_dir) for key, spec in assets.items()}
     link_helper = _load_module("_hirsel_link_exec_helper", LINK_HELPER)
 
@@ -402,7 +432,7 @@ def _build_fresh(downloads_cache: Path, downloads_dir: Path | None, laws) -> tup
         llvm_lib = llvm_dir / "lib"
 
         kit_dir = scratch / "kit"
-        target_dir = kit_dir / TRIPLE
+        target_dir = kit_dir / target
         (target_dir / "lib").mkdir(parents=True)
         lld = kit_dir / "ld.lld"
         shutil.copyfile(fetched["static_lld"], lld)
@@ -412,33 +442,34 @@ def _build_fresh(downloads_cache: Path, downloads_dir: Path | None, laws) -> tup
         for key in ("glibc_dev", "glibc", "linux_headers"):
             unpack_deb(fetched[key], sysroot, rooted_links=True)
 
-        dev_lib = sysroot / "usr/lib" / MULTIARCH
+        dev_lib = sysroot / "usr/lib" / multiarch
         for name in ("Scrt1.o", "crti.o", "crtn.o", "libc_nonshared.a"):
             shutil.copyfile(dev_lib / name, target_dir / name)
 
         _build_libc_stub(
             clang, lld, readelf, llvm_lib,
-            sysroot / "lib" / MULTIARCH / "libc.so.6",
+            sysroot / "lib" / multiarch / "libc.so.6",
             fetched["abilists"], scratch, target_dir / "lib/libc.so.6",
+            target, multiarch,
         )
 
         crt_src = scratch / "crt-src"
         _extract_crt_sources(fetched["compiler_rt"], crt_src)
         floor_headers = [
             "-nostdlibinc",
-            "-isystem", sysroot / "usr/include" / MULTIARCH,
+            "-isystem", sysroot / "usr/include" / multiarch,
             "-isystem", sysroot / "usr/include",
         ]
         for obj_name, src_name in (("crtbeginS.o", "crtbegin.c"), ("crtendS.o", "crtend.c")):
-            _run([clang, f"--target={TRIPLE}", *CRT_FLAGS, *floor_headers,
+            _run([clang, f"--target={target}", *CRT_FLAGS, *floor_headers,
                   "-c", crt_src / src_name, "-o", target_dir / obj_name], llvm_lib)
 
         manifest = {
             "schema": 1,
             "targets": {
-                TRIPLE: {
-                    "interpreter": INTERPRETER,
-                    "options": [],
+                target: {
+                    "interpreter": spec["interpreter"],
+                    "options": list(spec["options"]),
                     "start": ["Scrt1.o", "crti.o", "crtbeginS.o"],
                     "libraries": ["lib/libc.so.6"],
                     "nonshared": "libc_nonshared.a",
@@ -448,17 +479,17 @@ def _build_fresh(downloads_cache: Path, downloads_dir: Path | None, laws) -> tup
         }
         (kit_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-        startup = _assemble_empty_startup(clang, llvm_lib, scratch)
+        startup = _assemble_empty_startup(clang, llvm_lib, scratch, target, spec["startup"])
         shell_path = scratch / "hirsel-target-shell"
         map_path = scratch / "link.map"
-        link_helper.main(kit_dir, TRIPLE, None, shell_path, [str(startup), str(EMPTY_LD), f"-Map={map_path}"])
+        link_helper.main(kit_dir, target, None, shell_path, [str(startup), str(EMPTY_LD), f"-Map={map_path}"])
 
         shell_bytes = shell_path.read_bytes()
         map_text = map_path.read_text(encoding="utf-8")
         link_info = laws.verify_link_map(map_text)
-        info = laws.read_empty_shell(TRIPLE, shell_bytes)
-        laws.check_unfilled_execution(TRIPLE, shell_path)
-        laws.check_negative_oracles(TRIPLE, shell_bytes, map_text, info, None)
+        info = laws.read_empty_shell(target, shell_bytes)
+        laws.check_unfilled_execution(target, shell_path)
+        laws.check_negative_oracles(target, shell_bytes, map_text, info, None)
         return shell_bytes, map_text, {
             "image_sha256": info["image_sha256"],
             "image_bytes": info["size"],
@@ -472,7 +503,7 @@ def _build_fresh(downloads_cache: Path, downloads_dir: Path | None, laws) -> tup
         }
 
 
-def _verify_cached_entry(entry: Path, build_key: str, laws) -> dict | None:
+def _verify_cached_entry(entry: Path, build_key: str, laws, target: str = TRIPLE) -> dict | None:
     if entry.is_symlink() or not entry.is_dir():
         return None
     shell_path = entry / "hirsel-target-shell"
@@ -485,7 +516,7 @@ def _verify_cached_entry(entry: Path, build_key: str, laws) -> dict | None:
             return None
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-        if receipt.get("build_key") != build_key or receipt.get("target") != TRIPLE:
+        if receipt.get("build_key") != build_key or receipt.get("target") != target:
             return None
         shell_bytes = shell_path.read_bytes()
         map_text = map_path.read_text(encoding="utf-8")
@@ -494,7 +525,7 @@ def _verify_cached_entry(entry: Path, build_key: str, laws) -> dict | None:
         if sha256_bytes(map_text.encode("utf-8")) != receipt.get("link_map_sha256"):
             return None
         laws.verify_link_map(map_text)
-        info = laws.read_empty_shell(TRIPLE, shell_bytes)
+        info = laws.read_empty_shell(target, shell_bytes)
         if (info["descriptor_digest"] != receipt.get("descriptor_digest")
                 or info["abi_digest"] != receipt.get("abi_digest")
                 or info["inventory_sha256"] != receipt.get("inventory_sha256")):
@@ -506,14 +537,16 @@ def _verify_cached_entry(entry: Path, build_key: str, laws) -> dict | None:
 
 def ensure_empty_shell(
     *,
+    target: str = TRIPLE,
     downloads_dir: Path | None = None,
     output: Path | None = None,
     force: bool = False,
 ) -> dict:
-    """Build (or verify cached) x86-64 zero-import startup shell without Buck."""
+    """Build (or verify cached) Linux zero-import startup shell without Buck."""
     _check_host()
+    _target_spec(target)
     laws = _load_module("_hirsel_empty_shell_laws", EMPTY_LAWS)
-    build_key, identity = build_identity()
+    build_key, identity = build_identity(target)
 
     root = cache_root()
     shells_root = root / "empty-shell"
@@ -524,13 +557,13 @@ def ensure_empty_shell(
     guard = os.open(shells_root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(guard, fcntl.LOCK_EX)
-        cached_receipt = None if force else _verify_cached_entry(entry, build_key, laws)
+        cached_receipt = None if force else _verify_cached_entry(entry, build_key, laws, target)
         if cached_receipt is not None:
             receipt = cached_receipt
             cached = True
         else:
-            shell_bytes, map_text, verified = _build_fresh(downloads_cache, downloads_dir, laws)
-            if build_identity()[0] != build_key:
+            shell_bytes, map_text, verified = _build_fresh(downloads_cache, downloads_dir, laws, target)
+            if build_identity(target)[0] != build_key:
                 raise Refused("tracked empty-shell inputs changed during build")
             receipt = {"build_key": build_key, **identity, **verified}
             with tempfile.TemporaryDirectory(prefix=".stage-", dir=shells_root) as stage_tmp:
@@ -545,7 +578,7 @@ def ensure_empty_shell(
                     entry.rename(old)
                     shutil.rmtree(old, ignore_errors=True)
                 stage.rename(entry)
-            if _verify_cached_entry(entry, build_key, laws) is None:
+            if _verify_cached_entry(entry, build_key, laws, target) is None:
                 raise Refused("published empty-shell entry failed post-write verification")
             cached = False
     finally:
@@ -571,6 +604,8 @@ def ensure_empty_shell(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", default=TRIPLE, choices=sorted(TARGETS),
+                        help="target triple to build the empty shell for")
     parser.add_argument("--downloads-dir", type=Path, help="optional directory of pre-fetched verified archives")
     parser.add_argument("--output", type=Path, help="optional directory to copy verified shell, link.map and receipt")
     parser.add_argument("--force", action="store_true", help="rebuild from pinned native kit even on cache hit")
@@ -579,7 +614,11 @@ def main() -> None:
                         help="install the development producer with the built verified shell")
     args = parser.parse_args()
 
-    result = ensure_empty_shell(downloads_dir=args.downloads_dir, output=args.output, force=args.force)
+    if args.install_development is not None and args.target != TRIPLE:
+        raise Refused("--install-development requires the host x86_64-unknown-linux-gnu empty shell")
+
+    result = ensure_empty_shell(target=args.target, downloads_dir=args.downloads_dir,
+                                output=args.output, force=args.force)
     if args.install_development is not None:
         from . import development
 
