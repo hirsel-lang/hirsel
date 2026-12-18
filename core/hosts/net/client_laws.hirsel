@@ -1,0 +1,174 @@
+@test
+fn exact_client_names_and_pins_survive_a_second_narrowing() -> Result[(), ()] {
+    let source = Grant(
+        rules: [
+            Resolve(names: "API.Example."),
+            Tls(names: "api.example", ports: (443, 443), trust: SystemPin),
+            cap(1024, false, 1),
+        ],
+    )
+    let requests: List[
+        Rule,
+    ] = [
+        Resolve(names: "api.example"),
+        Tls(names: "api.example", ports: (443, 443), trust: SystemPin),
+        Tls(names: "api.example", ports: (444, 444), trust: SystemPin),
+        Tls(names: "other.example", ports: (443, 443), trust: SystemPin),
+        Tls(
+            names: "api.example",
+            ports: (443, 443),
+            trust: Sha256(b"0123456789abcdef0123456789abcdef"),
+        ),
+    ]
+    let store = fn(take grant: Grant, charge: u64) -> Grant {
+        assert(charge == 184)
+        take grant
+    }
+    let Ok(take child) = narrow(source, requests, store) else {
+        return Error(())
+    }
+    let Ok(take reduced) = narrow(child, requests, store) else {
+        return Error(())
+    }
+    assert(list.len(reduced.rules) == 3 && ceiling(reduced) == ceiling(source))
+    let Resolve(names: "api.example") = reduced.rules[0] else {
+        return Error(())
+    }
+    let Tls(names: "api.example", ports: (443, 443), trust: SystemPin) = reduced.rules[1] else {
+        return Error(())
+    }
+    Ok(())
+}
+
+@test
+fn scoped_grants_never_cross_runs_or_recover_connect() -> Result[(), ()] {
+    let rules: List[
+        Rule,
+    ] = [
+        loopback_rule(),
+        Resolve(names: "proxy.example"),
+        Tls(
+            names: "api.example",
+            ports: (443, 443),
+            trust: Sha256(b"0123456789abcdef0123456789abcdef"),
+        ),
+        Tls(names: "proxy.example", ports: (443, 443), trust: SystemPin),
+        cap(1024, false, 1),
+    ]
+    let Error(Invalid()) = install_client(0, 0, clone(rules)) else {
+        return Error(())
+    }
+    let Ok(take active) = install_client(7, 0, clone(rules)) else {
+        return Error(())
+    }
+    let mut unit = take active
+    let root = root_grant(unit)
+    let peer = Addr(ip: V4(127, 0, 0, 1), port: 443)
+    assert(permits_connect(unit, root, peer))
+    let paid = cell.new(0u64)
+    let charge: scoped fn(u64) = fn(cost: u64) {
+        cell.set(paid, cell.get(paid) + cost)
+    }
+    for stale in [
+        GrantRef(run: 6, unit: 0, ordinal: 0),
+        GrantRef(run: 7, unit: 1, ordinal: 0),
+        GrantRef(run: 7, unit: 0, ordinal: 1),
+    ] {
+        assert(!permits_connect(unit, stale, peer))
+        let Error(Invalid()) = attenuate(mut unit, stale, rules, charge) else {
+            return Error(())
+        }
+        let Error(
+            Denied,
+        ) = open_dial(
+            mut unit,
+            stale,
+            net.tcp_defaults(),
+            false,
+            peer,
+            fn(_ip: Ip) -> Result[bool, ()] {
+                fail("unexpected probe")
+            },
+            fn(_peer: Addr, _opts: TcpOptions) -> Result[u64, NetError] {
+                fail("unexpected open")
+            },
+        ) else {
+            return Error(())
+        }
+    }
+    assert(cell.get(paid) == 0 && list.len(unit.grants) == 1 && list.is_empty(unit.sockets.slots))
+    let Ok(resolver) = attenuate(mut unit, root, [Resolve(names: "PROXY.example.")], charge) else {
+        return Error(())
+    }
+    assert(cell.get(paid) == 112 && !permits_connect(unit, resolver, peer))
+    let Ok(reduced) = attenuate(mut unit, resolver, rules, charge) else {
+        return Error(())
+    }
+    assert(cell.get(paid) == 224 && !permits_connect(unit, reduced, peer))
+    assert(ceiling(unit.grants[reduced.ordinal]) == ceiling(unit.grants[0]))
+    let Ok(child) = attenuate(mut unit, root, rules, charge) else {
+        return Error(())
+    }
+    assert(permits_connect(unit, child, peer) && list.len(unit.grants[child.ordinal].rules) == 5)
+    assert(cell.get(paid) == 224 + 312)
+    Ok(())
+}
+
+@test
+fn client_issuer_rejects_mixed_ports_and_nonexact_names() -> Result[(), ()] {
+    for name in [
+        "",
+        ".",
+        "*.example",
+        "a,b",
+        "a-.example",
+        "-a.example",
+        "a_b.example",
+        "a..b",
+        "api.01",
+        "api.0xA",
+        "api.0x",
+        "127.0.0.1",
+        "::1",
+    ] {
+        let Error(
+            Invalid(),
+        ) = install_client(1, 0, [loopback_rule(), Resolve(names: clone(name))]) else {
+            return Error(())
+        }
+    }
+    for extra in [
+        Tls(names: "api.example", ports: (8443, 8443), trust: SystemPin),
+        Tls(names: "api.example", ports: (443, 443), trust: Sha256(b"short")),
+        permits_ports(Listen, V4(127, 0, 0, 1), 32, 443, 443),
+    ] {
+        let Error(Invalid()) = install_client(1, 0, [loopback_rule(), clone(extra)]) else {
+            return Error(())
+        }
+    }
+    let Ok(
+        take active,
+    ) = install_client(
+        1,
+        0,
+        [loopback_rule(), Tls(names: "::1", ports: (443, 443), trust: SystemPin)],
+    ) else {
+        return Error(())
+    }
+    let mut unit = take active
+    let root = root_grant(unit)
+    let Ok(
+        child,
+    ) = attenuate(
+        mut unit,
+        root,
+        [Tls(names: "0:0:0:0:0:0:0:1", ports: (443, 443), trust: SystemPin)],
+        fn(cost: u64) {
+            assert(cost == 72)
+        },
+    ) else {
+        return Error(())
+    }
+    assert(list.len(unit.grants[child.ordinal].rules) == 1)
+    Ok(())
+}

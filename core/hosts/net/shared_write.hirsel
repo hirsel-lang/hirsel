@@ -1,0 +1,152 @@
+fn shared_send[O](
+    mut s: Shared[O],
+    key: u64,
+    prefix: Bytes,
+    tail: Bytes,
+    stamped: bool,
+    recording: bool,
+    send: scoped fn(O, Bytes, Bytes, u32) -> i64,
+    writable: scoped fn(O) -> bool,
+) -> Result[(u64, u32), NetError] {
+    if stamped && recording {
+        return Error(Other(net.RECORDING_UNSUPPORTED))
+    }
+    let Some(i) = member_index(s.writes, key) else {
+        return Error(Other(2))
+    }
+    let offered = list.len(prefix) + list.len(tail)
+    let (rc, ready) = {
+        let Some(half) = s.writes.slots[i].half else {
+            return Error(Aborted)
+        }
+        if s.writes.slots[i].done {
+            return Error(Reset)
+        }
+        let mut flags = 0u32
+        if stamped {
+            let Some(config) = half.config else {
+                return Error(Other(22))
+            }
+            flags = tx_flags(config.mask)
+            if flags == 0 {
+                return Error(Other(22))
+            }
+        }
+        if offered == 0 {
+            return Ok((0, half.cursor))
+        }
+        let mut rc = send(half.socket.owner, prefix, tail, flags)
+        while rc == -4 {
+            rc = send(half.socket.owner, prefix, tail, flags)
+        }
+        (rc, (rc == -11 || rc == 0) && writable(half.socket.owner))
+    }
+    if rc == -11 || rc == 0 {
+        s.writes.slots[i].owed = true
+        if ready {
+            enqueue(mut s.writes, i)
+        }
+        return Error(TimedOut)
+    }
+    if rc < 0 {
+        unlink(mut s.writes, i)
+        s.writes.slots[i].done = true
+        s.writes.slots[i].owed = false
+        if rc == -104 || rc == -32 || rc == -110 {
+            return Error(Reset)
+        }
+        return Error(linux_error(-rc))
+    }
+    let count: u64 = int.narrow(rc)
+    assert(count <= offered)
+    let Some(take previous) = replace(mut s.writes.slots[i].half, None) else {
+        return Error(Aborted)
+    }
+    let mut current = take previous
+    let seq = tx_advance(mut current.cursor, count)
+    let _ = replace(mut s.writes.slots[i].half, Some(take current))
+    Ok((count, seq))
+}
+
+fn shared_writable[O](mut s: Shared[O]) -> Result[(u64, u64), NetError] noalloc {
+    let Some(i) = s.writes.first else {
+        s.armed = true
+        return Error(TimedOut)
+    }
+    unlink(mut s.writes, i)
+    s.writes.slots[i].owed = false
+    Ok((s.writes.slots[i].key, 0))
+}
+
+fn shared_tx_stamp[O](mut s: Shared[O], recording: bool) -> Result[TxStamp, NetError] noalloc {
+    if recording {
+        return Error(Other(net.RECORDING_UNSUPPORTED))
+    }
+    let Some(event) = deque.pop_front(mut s.stamps.events) else {
+        s.armed = true
+        return Error(TimedOut)
+    }
+    Ok(event)
+}
+
+fn withdraw_half[O](
+    mut group: Members[O],
+    key: u64,
+    detach: bool,
+    recording: bool,
+    close: scoped fn(take Lent[O]),
+) -> Result[Option[Lent[O]], NetError] {
+    if detach && recording {
+        return Error(Other(net.RECORDING_UNSUPPORTED))
+    }
+    let Some(i) = member_index(group, key) else {
+        return Error(Other(2))
+    }
+    {
+        let Some(held) = group.slots[i].half else {
+            return Error(Aborted)
+        }
+        if detach && !held.tcp {
+            return Error(Other(net.OPTION_UNSUPPORTED))
+        }
+    }
+    unlink(mut group, i)
+    let _ = map.remove(mut group.names, key)
+    if group.slots[i].credit == None {
+        group.unbounded -= 1
+    }
+    group.slots[i].after = group.free
+    group.free = Some(i)
+    let Some(take half) = replace(mut group.slots[i].half, None) else {
+        return Error(Aborted)
+    }
+    if detach && !group.slots[i].done {
+        return Ok(Some(take half))
+    }
+    close(take half)
+    let code = group.slots[i].pending
+    if code == 104 || code == 32 || code == 110 {
+        return Error(Reset)
+    }
+    if code != 0 {
+        return Error(linux_error(int.widen(code)))
+    }
+    if detach {
+        return Error(Reset)
+    }
+    Ok(None)
+}
+
+fn withdraw_writer[O](
+    mut s: Shared[O],
+    key: u64,
+    detach: bool,
+    recording: bool,
+    close: scoped fn(take Lent[O]),
+) -> Result[Option[Lent[O]], NetError] {
+    let result = withdraw_half(mut s.writes, key, detach, recording, close)
+    if let None = map.get(s.writes.names, key) {
+        discard_stamps(mut s.stamps, key)
+    }
+    take result
+}

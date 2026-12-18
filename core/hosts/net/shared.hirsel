@@ -1,0 +1,299 @@
+type Lent[O] {
+    socket: Registered[O],
+    tcp: bool,
+    config: Option[TimestampConfig],
+    cursor: u32,
+}
+
+type Member[O] {
+    half: Option[Lent[O]],
+    key: u64,
+    credit: Option[u64],
+    terminal: bool,
+    pending: u32,
+    done: bool,
+    owed: bool,
+    queued: bool,
+    before: Option[u64],
+    after: Option[u64],
+}
+
+type Members[O] {
+    slots: List[Member[O]],
+    names: Map[u64, u64],
+    free: Option[u64],
+    first: Option[u64],
+    last: Option[u64],
+    unbounded: u64,
+}
+
+type Shared[O] {
+    reads: Members[O],
+    writes: Members[O],
+    stamps: StampQueue,
+    note: u64,
+    armed: bool,
+}
+
+fn members[O]() -> Members[O] {
+    Members(slots: [], names: map.new(), free: None, first: None, last: None, unbounded: 0)
+}
+
+fn shared[O](note: u64, capacity: u64) -> Shared[O] {
+    Shared(reads: members(), writes: members(), stamps: stamp_queue(capacity), note, armed: true)
+}
+
+fn enqueue[O](mut group: Members[O], i: u64) noalloc {
+    if group.slots[i].queued || group.slots[i].done || group.slots[i].credit == Some(0u64) {
+        return
+    }
+    if let Some(last) = group.last {
+        group.slots[last].after = Some(i)
+    } else {
+        group.first = Some(i)
+    }
+    group.slots[i].before = group.last
+    group.slots[i].after = None
+    group.slots[i].queued = true
+    group.last = Some(i)
+}
+
+fn unlink[O](mut group: Members[O], i: u64) noalloc {
+    if !group.slots[i].queued {
+        return
+    }
+    let prev = group.slots[i].before
+    let next = group.slots[i].after
+    if let Some(at) = prev {
+        group.slots[at].after = next
+    } else {
+        group.first = next
+    }
+    if let Some(at) = next {
+        group.slots[at].before = prev
+    } else {
+        group.last = prev
+    }
+    group.slots[i].queued = false
+}
+
+fn lend[O](
+    mut group: Members[O],
+    take half: Lent[O],
+    key: u64,
+    credit: Option[u64],
+    readable: bool,
+    close: scoped fn(take Lent[O]),
+) -> Result[(), NetError] {
+    if let Some(_) = map.get(group.names, key) {
+        close(take half)
+        return Error(Other(22))
+    }
+    let entry = Member(
+        half: Some(take half),
+        key,
+        credit,
+        terminal: false,
+        pending: 0,
+        done: false,
+        owed: false,
+        queued: false,
+        before: None,
+        after: None,
+    )
+    let i = match group.free {
+        Some(at) => {
+            group.free = group.slots[at].after
+            let _ = list.set(mut group.slots, at, take entry)
+            at
+        },
+        None => {
+            let at = list.len(group.slots)
+            list.push(mut group.slots, take entry)
+            at
+        },
+    }
+    map.insert(mut group.names, key, i)
+    if credit == None {
+        group.unbounded += 1
+    }
+    if readable {
+        enqueue(mut group, i)
+    }
+    Ok(())
+}
+
+fn member_index[O](group: Members[O], key: u64) -> Option[u64] noalloc {
+    match map.get(group.names, key) {
+        Some(i) => Some(i),
+        None => None,
+    }
+}
+
+fn shared_edge[O](
+    mut group: Members[O],
+    key: u64,
+    tag: u64,
+    writing: bool,
+    terminal: bool,
+    error: u32,
+) noalloc {
+    let Some(i) = member_index(group, key) else {
+        return
+    }
+    {
+        let Some(half) = group.slots[i].half else {
+            return
+        }
+        if tag != half.socket.tag || (writing && !group.slots[i].owed) {
+            return
+        }
+    }
+    if terminal || error != 0 {
+        group.slots[i].terminal = true
+    }
+    if error != 0 {
+        group.slots[i].pending = error
+    }
+    enqueue(mut group, i)
+}
+
+fn shared_credit[O](mut s: Shared[O], key: u64, credit: u64) -> Result[(), NetError] noalloc {
+    let Some(i) = member_index(s.reads, key) else {
+        return Error(Other(2))
+    }
+    let Some(old) = s.reads.slots[i].credit else {
+        return Error(Other(22))
+    }
+    s.reads.slots[i].credit = Some(credit)
+    if credit == 0 {
+        unlink(mut s.reads, i)
+    } else if old == 0 {
+        enqueue(mut s.reads, i)
+    }
+    Ok(())
+}
+
+fn shared_hints[O](
+    s: Shared[O],
+    mut keys: List[u64],
+    recording: bool,
+) -> Result[(u64, bool), NetError] noalloc {
+    let used = list.len(keys)
+    if list.capacity(keys) == used {
+        return Error(NoSpace)
+    }
+    if recording {
+        return Error(Other(net.RECORDING_UNSUPPORTED))
+    }
+    if s.reads.unbounded != 0 {
+        return Error(Other(net.OPTION_UNSUPPORTED))
+    }
+    let mut next = s.reads.first
+    while let Some(i) = next {
+        if !list.push_within(mut keys, s.reads.slots[i].key) {
+            break
+        }
+        next = s.reads.slots[i].after
+    }
+    Ok((list.len(keys) - used, next != None))
+}
+
+fn shared_note[O](mut s: Shared[O], publish: scoped fn(u64) -> bool) {
+    if s.armed
+        && (s.reads.first != None || s.writes.first != None || !deque.is_empty(s.stamps.events)) {
+        if publish(s.note) {
+            s.armed = false
+        }
+    }
+}
+
+fn shared_take[O](
+    mut s: Shared[O],
+    selected: Option[u64],
+    mut buffer: Bytes,
+    stamped: bool,
+    recording: bool,
+    receive: scoped fn(O, mut Bytes, u64, bool, mut Sample) -> i64 noalloc,
+) -> Result[(u64, u64, Option[RxStamp]), NetError] noalloc {
+    let used = list.len(buffer)
+    let spare = list.capacity(buffer) - used
+    if spare == 0 {
+        return Error(NoSpace)
+    }
+    if recording && (stamped || selected != None) {
+        return Error(Other(net.RECORDING_UNSUPPORTED))
+    }
+    if selected != None && s.reads.unbounded != 0 {
+        return Error(Other(net.OPTION_UNSUPPORTED))
+    }
+    loop {
+        let i = match selected {
+            Some(key) => {
+                let Some(at) = member_index(s.reads, key) else {
+                    return Error(Other(2))
+                }
+                if !s.reads.slots[at].queued {
+                    return Error(TimedOut)
+                }
+                at
+            },
+            None => {
+                let Some(at) = s.reads.first else {
+                    s.armed = true
+                    return Error(TimedOut)
+                }
+                at
+            },
+        }
+        unlink(mut s.reads, i)
+        let key = s.reads.slots[i].key
+        let credit = s.reads.slots[i].credit
+        let room = match credit {
+            None => spare,
+            Some(n) => std.order.min(spare, n)
+        }
+        let (rc, domain, sample) = {
+            let Some(half) = s.reads.slots[i].half else {
+                return Error(Aborted)
+            }
+            let mut sample = empty_sample()
+            let domain: Option[TimestampDomain] = match half.config {
+                Some(c) => if stamped && c.mask.rx {
+                    Some(c.domain)
+                } else {
+                    None
+                },
+                None => None,
+            }
+            let mut rc = receive(half.socket.owner, mut buffer, room, domain != None, mut sample)
+            while rc == -4 {
+                rc = receive(half.socket.owner, mut buffer, room, domain != None, mut sample)
+            }
+            (rc, domain, sample)
+        }
+        if rc == -11 && s.reads.slots[i].pending == 0 {
+            continue
+        }
+        if rc <= 0 {
+            s.reads.slots[i].done = true
+            if rc < 0 && rc != -11 {
+                s.reads.slots[i].pending = int.narrow(-rc)
+            }
+            return Ok((key, 0, None))
+        }
+        let count: u64 = int.narrow(rc)
+        assert(count <= room && list.len(buffer) == used + count)
+        if let Some(n) = credit {
+            s.reads.slots[i].credit = Some(n - count)
+        }
+        if count == room || s.reads.slots[i].terminal {
+            enqueue(mut s.reads, i)
+        }
+        let time: Option[RxStamp] = match domain {
+            Some(d) => Some(rx_stamp(sample, d, false)),
+            None => None,
+        }
+        return Ok((key, count, time))
+    }
+}
