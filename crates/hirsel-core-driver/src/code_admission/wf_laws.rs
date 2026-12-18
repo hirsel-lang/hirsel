@@ -431,6 +431,7 @@ fn admission_rejects_use_after_drop_before_codegen() {
     held::held_words();
     aliases::captured_words();
     aliases::copied_fields();
+    aliases::kept_capture();
     held::region_storage();
     regions::input_regions();
     let uad_entry = r#"core v1

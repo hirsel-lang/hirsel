@@ -157,6 +157,27 @@ fn f1 = n1 g1 extern
         (&retag(0), ""),
         (&retag(1), ORIGIN),
     ]);
+    // Re-spilling the loaded token must not make its temporary SSA
+    // name a second, undeclared source.
+    let again = |anchor| {
+        forward("", anchor)
+            .replace(
+                "address a1",
+                "store a0, v3\n  v4: ptr p0 = read a0\n  address a1",
+            )
+            .replace("(&a1, v3)", "(&a1, v4)")
+    };
+    let word = |anchor| {
+        forward("", anchor)
+            .replace("sig g1 = (borrow view p0)", "sig g1 = (&mut ptr p0)")
+            .replace("(&a1, v3)", "(&a1, &a0)")
+    };
+    parity_laws(&[
+        (&again(0), ""),
+        (&again(1), ORIGIN),
+        (&word(0), ""),
+        (&word(1), ORIGIN),
+    ]);
 }
 
 fn buffer_publication(transfer: &str, refill: &str, input: &str) -> String {

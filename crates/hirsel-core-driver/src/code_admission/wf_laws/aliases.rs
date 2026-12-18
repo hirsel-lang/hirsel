@@ -248,3 +248,122 @@ fn f1 = n1 g1 extern
         ),
     ]);
 }
+
+pub(super) fn kept_capture() {
+    let source = r#"core v1
+type t0 = own "Item" { value: u64 }
+pointee p0 = place t0
+type t1 = scoped "Env" { cell: view ptr p0 }
+type t2 = scoped "Out" { item: ptr p0 }
+sig g0 = (borrow mut(place t1)) -> ()
+sig g1 = (&view t0) -> () dest view t2 in (0)
+sig g2 = (borrow mut p0) -> ()
+inst n0 = app@1/main/use_env [] []
+inst n1 = app@1/main/wrap [] []
+inst n2 = app@1/main/write [] []
+fn f0 = n0 g0 {
+  slot s0 = t2
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = v1 : t0
+  addr a2 = s0 : t2
+  addr a3 = a2 field 0 : ptr p0
+b0(v0: ptr(place t1)):
+  live s0
+  address a0
+  v1: ptr p0 = read a0
+  address a1
+  address a2
+  call f1 g1 (&a2, &a1)
+  address a3
+  v2: ptr p0 = read a3
+  call f2 g2 (v2)
+  dead s0
+  return
+}
+fn f1 = n1 g1 extern
+fn f2 = n2 g2 extern
+"#;
+    let mutable = source.replace("view ptr p0", "borrow mut p0");
+    let inspect = source.replace("g2 = (borrow mut", "g2 = (borrow view");
+    let direct = r#"core v1
+type t0 = own "Leaf" { n: u64 }
+type t1 = own "Cell" { node: box t0 }
+pointee p0 = place t1
+type t2 = scoped "Env" { cell: view ptr p0 }
+sig g0 = (&view t2) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = v1 field 0 deref field 0 : u64
+b0(v0: ptr(place t2)):
+  address a0
+  v1: ptr p0 = read a0
+  address a1
+  v2: u64 = const 9
+  store a1, v2
+  return
+}
+"#;
+    let read = r#"core v1
+type t0 = own "Leaf" { n: u64 }
+type t1 = own "Cell" { node: box t0 }
+pointee p0 = place t1
+pointee p1 = node box t0
+pointee p2 = place t0
+type t2 = scoped "Env" { cell: view ptr p0 }
+sig g0 = (&view t2) -> ()
+sig g1 = (borrow mut p2) -> ()
+inst n0 = app@1/main/f [] []
+inst n1 = app@1/main/bump [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = v1 field 0 : ptr p1
+  addr a2 = v2 : t0
+  addr a3 = v3 field 0 : u64
+b0(v0: ptr(place t2)):
+  address a0
+  v1: ptr p0 = read a0
+  address a1
+  v2: ptr p1 = read a1
+  address a2
+  v3: ptr p2 = pointer a2
+  address a3
+  v4: u64 = const 7
+  store a3, v4
+  call f1 g1 (v3)
+  return
+}
+fn f1 = n1 g1 extern
+"#;
+    let overwrite = r#"core v1
+type t0 = own "Leaf" { n: u64 }
+type t1 = own "Cell" { node: box t0 }
+pointee p0 = place t1
+pointee p1 = node box t0
+type t2 = scoped "Env" { cell: view ptr p0 }
+sig g0 = (&view t2) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = v1 field 0 : ptr p1
+b0(v0: ptr(place t2)):
+  address a0
+  v1: ptr p0 = read a0
+  v2: ptr p1 = const 0x0
+  address a1
+  store a1, v2
+  return
+}
+"#;
+    parity_laws(&[
+        (
+            source,
+            "f0: v2: a mutable argument through a read-only capture",
+        ),
+        (&mutable, ""),
+        (&inspect, ""),
+        (direct, ""),
+        (read, ""),
+        (overwrite, "f0: b0: a1: writes through shared storage"),
+    ]);
+}
