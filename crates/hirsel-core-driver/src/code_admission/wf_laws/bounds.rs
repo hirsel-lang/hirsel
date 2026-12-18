@@ -108,3 +108,108 @@ b0(v0: ptr(place u64)):
         ),
     ]);
 }
+
+pub(super) fn byte_windows() {
+    let literal = |at: u64, ty: &str| {
+        format!(
+            r#"core v1
+static d0 = align 8 hex 000102030405060708090a0b0c0d0e0f
+sig g0 = () -> ()
+inst n0 = app@1/main/window [] []
+fn f0 = n0 g0 {{
+  addr a0 = v0 byte v1 : {ty}
+b0:
+  v0: ptr(static d0) = static d0
+  v1: u64 = const {at}
+  address a0
+  return
+}}
+"#
+        )
+    };
+    let forwarded = |at| {
+        literal(at, "u32").replace("v0 byte", "v2 byte").replace(
+            "  address a0",
+            "  jump b1(v0)\nb1(v2: ptr(static d0)):\n  address a0",
+        )
+    };
+    let checked = r#"core v1
+static d0 = align 1 hex 000102030405060708090a0b0c0d0e0f
+sig g0 = (u64) -> ()
+inst n0 = app@1/main/window [] []
+fn f0 = n0 g0 {
+  addr a0 = v1 byte v0 : u64
+b0(v0: u64):
+  v1: ptr(static d0) = static d0
+  v2: u64 = const 16
+  v3: u64 = const 8
+  v4: u64 = add v0, v3
+  v5: bool = le v4, v2
+  branch v5, b1, b2
+b1:
+  address a0
+  return
+b2:
+  return
+}
+"#;
+    let descriptor = literal(0, "u8").replace(
+        "ptr(static d0) = static d0",
+        "ptr(descriptor g0) = descriptor f0, d0",
+    );
+    let slice = |lo: u64, hi: u64| {
+        format!(
+            r#"core v1
+type t0 = own "Input" {{ data: array 4 u8 }}
+type t1 = scoped "Dest" {{ data: view seq u8 }}
+sig g0 = (&view t0) -> ()
+inst n0 = app@1/main/slice [] []
+fn f0 = n0 g0 {{
+  slot s0 = t1
+  addr a0 = v0 : t0
+  addr a1 = s0 : t1
+b0(v0: ptr(place t0)):
+  live s0
+  address a0
+  address a1
+  v1: u64 = const {lo}
+  v2: u64 = const {hi}
+  carrier a1 slice a0, v1, v2
+  dead s0
+  return
+}}
+"#
+        )
+    };
+    let extent = "f0: b0: a0: byte step v1 exceeds static d0 (16 bytes)";
+    let end = "f0: b1: a0: byte step v0 exceeds static d0 (16 bytes)";
+    let order = "f0: b0: a1: carrier slice lo v1 not proven <= hi v2";
+    let high = "f0: b0: a1: carrier slice hi v2 exceeds array length 4";
+    parity_laws(&[
+        (&literal(9, "u64"), extent),
+        (&literal(8, "u64"), ""),
+        (&literal(16, "u8"), extent),
+        (&literal(15, "u8"), ""),
+        (&literal(u64::MAX, "u16"), extent),
+        (
+            &literal(0, "ptr(place u64)"),
+            "f0: a0: non-plain byte step into static or descriptor",
+        ),
+        (&forwarded(12), ""),
+        (
+            &forwarded(13),
+            "f0: b1: a0: byte step v1 exceeds static d0 (16 bytes)",
+        ),
+        (&descriptor, "f0: a0: byte step into a descriptor"),
+        (checked, ""),
+        (&checked.replace("const 8", "const 7"), end),
+        (&checked.replace("add v0", "wrapping_add v0"), end),
+        (&slice(0, 4), ""),
+        (&slice(4, 4), ""),
+        (&slice(4, 3), order),
+        (&slice(1, 0), order),
+        (&slice(6, 5), order),
+        (&slice(0, 5), high),
+        (&slice(4, u64::MAX), high),
+    ]);
+}

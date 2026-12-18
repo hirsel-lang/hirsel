@@ -499,6 +499,7 @@ fn f3 = n3 g3 extern
 fn admission_rejects_escaping_borrow_and_dangling_view_before_codegen() {
     parity::allocations();
     bounds::inline_arrays();
+    bounds::byte_windows();
     held::copied_carrier();
     held::region_result();
     regions::call_results();
