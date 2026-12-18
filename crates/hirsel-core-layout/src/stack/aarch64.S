@@ -1,7 +1,7 @@
 .text
 .p2align 2
 
-.macro entry name
+.macro entry name, root=1
 #ifdef __APPLE__
 .private_extern _\name
 _\name:
@@ -12,8 +12,10 @@ _\name:
 \name:
 #endif
     .cfi_startproc
+    .if \root
     .cfi_def_cfa sp, 0
     .cfi_undefined x30
+    .endif
 .endm
 
 .macro end name
@@ -73,6 +75,16 @@ entry hs_fiber_start
     blr x21
     brk #0
 end hs_fiber_start
+
+#ifndef __APPLE__
+.section .text.hs_fp_reset,"ax",%progbits
+#endif
+entry hs_fp_reset, 0
+    msr fpcr, xzr
+    msr fpsr, xzr
+    isb
+    ret
+end hs_fp_reset
 
 #ifndef __APPLE__
 .section .note.GNU-stack,"",%progbits

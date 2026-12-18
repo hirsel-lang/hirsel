@@ -676,10 +676,13 @@ pub unsafe fn fail(context: *mut Context, site: u64, text: &'static [u8]) {
 /// # Safety
 /// As hirsel_core_foreign_stack, with at least 1 MiB of stack available.
 pub unsafe fn invoke(thunk: Thunk, args: *mut u64, result: u8) -> u64 {
-    restore_floats();
     // SAFETY: the checked thunk and pinned arguments are the caller's contract.
-    let bits = unsafe { thunk(args) };
-    restore_floats();
+    let bits = unsafe {
+        hs_fp_reset();
+        let bits = thunk(args);
+        hs_fp_reset();
+        bits
+    };
     // Classify the raw bits so a signaling NaN cannot set FP status again.
     match result {
         RESULT_F32 if is_nan32(bits as u32) => u64::from(NAN32),
@@ -688,30 +691,6 @@ pub unsafe fn invoke(thunk: Thunk, args: *mut u64, result: u8) -> u64 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn restore_floats() {
-    let mxcsr: u32 = 0x1f80;
-    // SAFETY: the memory operand is a readable MXCSR word. The defaults mask
-    // traps, clear status and flush-to-zero, and select round to nearest.
-    unsafe {
-        core::arch::asm!(
-            "fninit",
-            "ldmxcsr [{mxcsr}]",
-            mxcsr = in(reg) &mxcsr,
-            options(nostack, preserves_flags, readonly),
-        );
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn restore_floats() {
-    // SAFETY: zero is the AArch64 FPCR/FPSR default and these registers are
-    // writable in user mode.
-    unsafe {
-        core::arch::asm!(
-            "msr fpcr, xzr",
-            "msr fpsr, xzr",
-            options(nomem, nostack, preserves_flags),
-        );
-    }
+unsafe extern "C" {
+    fn hs_fp_reset();
 }

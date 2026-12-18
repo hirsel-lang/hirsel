@@ -1,14 +1,16 @@
 .intel_syntax noprefix
 .text
 
-.macro entry name
+.macro entry name, root=1
 .globl \name
 .hidden \name
 .type \name, @function
 \name:
     .cfi_startproc
+    .if \root
     .cfi_def_cfa rsp, 0
     .cfi_undefined rip
+    .endif
 .endm
 
 .macro end name
@@ -57,5 +59,14 @@ entry hs_fiber_start
     call r14
     ud2
 end hs_fiber_start
+
+.section .text.hs_fp_reset,"ax",@progbits
+entry hs_fp_reset, 0
+    fninit
+    ldmxcsr [rip + .Lmxcsr]
+    ret
+end hs_fp_reset
+.Lmxcsr:
+    .long 0x1f80
 
 .section .note.GNU-stack,"",@progbits
