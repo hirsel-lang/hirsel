@@ -6,6 +6,9 @@ use crate::code_admission::{AdmittedModule, AssemblyUnit, BodySource, ExportClos
 #[cfg(test)]
 #[path = "runtime_laws.rs"]
 mod laws;
+#[cfg(test)]
+#[path = "packed_launch_laws.rs"]
+mod packed_launch_laws;
 
 pub(super) enum Output {
     Product(Box<BuildProduct>),
@@ -284,7 +287,7 @@ pub fn read_serve_bindings(
     recipe: &Recipe,
     decoded_bytes: u64,
 ) -> Result<Vec<super::recipe_grants::EntryBinding>, String> {
-    let (_, annex) = read_serve_entry(code, recipe, decoded_bytes)?;
+    let (_, annex) = read_serve_entry(code, recipe, decoded_bytes, &mut Vec::new())?;
     bindings_from_serve_annex(recipe, &annex)
 }
 
@@ -305,7 +308,7 @@ pub fn read_serve_services(
     decoded_bytes: u64,
     compiler: hirsel_core_ids::CompilerIdentity,
 ) -> Result<hirsel_launch::Services, String> {
-    let (_, annex) = read_serve_entry(code, recipe, decoded_bytes)?;
+    let (_, annex) = read_serve_entry(code, recipe, decoded_bytes, &mut Vec::new())?;
     let plan = retained_launch_plan(recipe, &annex, compiler)?;
     Ok(crate::native_entry::launch_config::services(&plan))
 }
@@ -332,6 +335,8 @@ pub struct PackedLaunchProof {
     recipe: Recipe,
     entry: ServeEntry,
     annex: Annex,
+    inline_addresses: Vec<ContentHash>,
+    plan: std::sync::OnceLock<Result<hirsel_core_net::LaunchPlan, String>>,
 }
 
 struct ServeEntry {
@@ -348,7 +353,15 @@ impl PackedLaunchProof {
     ) -> Result<Self, String> {
         let recipe = crate::code_admission::read_listed_recipe(code, listed, decoded_bytes)
             .map_err(|error| error.to_string())?;
-        let (entry, annex) = read_serve_entry(code, &recipe, decoded_bytes)?;
+        // Only this proof ever uses the prefix, in the order of its immutable
+        // recipe. Bound scratch even for a recipe admitted under larger limits.
+        let mut inline_addresses = Vec::with_capacity(
+            recipe
+                .inline_groups
+                .len()
+                .min(crate::code_admission::limits::control_limits().members),
+        );
+        let (entry, annex) = read_serve_entry(code, &recipe, decoded_bytes, &mut inline_addresses)?;
         Ok(Self {
             code: code.clone(),
             listed,
@@ -357,7 +370,16 @@ impl PackedLaunchProof {
             recipe,
             entry,
             annex,
+            inline_addresses,
+            plan: Default::default(),
         })
+    }
+
+    fn plan(&self) -> Result<&hirsel_core_net::LaunchPlan, String> {
+        self.plan
+            .get_or_init(|| retained_launch_plan(&self.recipe, &self.annex, self.compiler))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     pub fn launch(
@@ -367,8 +389,8 @@ impl PackedLaunchProof {
         let Role::Serve(wire::Serve::Place(placement)) = &main.role else {
             return Err("the release is no Place".into());
         };
-        let plan = retained_launch_plan(&self.recipe, &self.annex, self.compiler)?;
-        if serving_executor(true, &plan) != ServingExecutor::Packed {
+        let plan = self.plan()?;
+        if serving_executor(true, plan) != ServingExecutor::Packed {
             return Err("the release serves in a dedicated process".into());
         }
         let serving = serving_recipe_from_root(
@@ -380,7 +402,7 @@ impl PackedLaunchProof {
             &crate::code_admission::limits::listed_budget(self.decoded_bytes).debit(),
         )
         .map_err(|error| error.to_string())?;
-        Ok((serving, plan))
+        Ok((serving, plan.clone()))
     }
 
     /// The caller must first verify the installed image's assembly digest and descriptors.
@@ -389,9 +411,10 @@ impl PackedLaunchProof {
         plan: &hirsel_core_net::LaunchPlan,
         expected: hirsel_mod::DevBinding,
     ) -> Result<dev_config::Startup, String> {
-        if retained_launch_plan(&self.recipe, &self.annex, self.compiler)? != *plan {
+        if self.plan()? != plan {
             return Err("development launch plan changed".into());
         }
+        let inline_addresses = std::cell::RefCell::new(self.inline_addresses);
         dev_config::Startup::from_packed(
             &self.recipe,
             &self.entry.root,
@@ -405,6 +428,7 @@ impl PackedLaunchProof {
                     address,
                     id,
                     self.decoded_bytes,
+                    &mut inline_addresses.borrow_mut(),
                 )
             },
         )
@@ -415,6 +439,7 @@ fn read_serve_entry(
     code: &CodeStore,
     recipe: &Recipe,
     decoded_bytes: u64,
+    inline_addresses: &mut Vec<ContentHash>,
 ) -> Result<(ServeEntry, Annex), String> {
     let main = recipe.serve().ok_or("recipe lacks a Serve export")?;
     let source = BodySource::store(code.clone(), None, &recipe.packs);
@@ -425,6 +450,7 @@ fn read_serve_entry(
         main.address,
         &main.identity,
         decoded_bytes,
+        inline_addresses,
     )?;
     let annex = root.annex(&source, decoded_bytes)?;
     Ok((ServeEntry { root, source }, annex))
@@ -466,8 +492,9 @@ fn read_member(
     address: ContentHash,
     identity: &Identity,
     decoded_bytes: u64,
+    inline_addresses: &mut Vec<ContentHash>,
 ) -> Result<StoredMember, String> {
-    let (group, member) = find_member(code, recipe, address)?;
+    let (group, member) = find_member(code, recipe, address, inline_addresses)?;
     let pair = recipe
         .bodies
         .binary_search_by_key(&member.body, |row| row.body.hash)
@@ -496,6 +523,8 @@ fn retained_launch_plan(
     annex: &Annex,
     compiler: hirsel_core_ids::CompilerIdentity,
 ) -> Result<hirsel_core_net::LaunchPlan, String> {
+    #[cfg(test)]
+    packed_launch_laws::PLANS.set(packed_launch_laws::PLANS.get() + 1);
     let options = NativeOptions::development(
         compiler,
         recipe.launch.target.clone(),
@@ -511,12 +540,30 @@ fn find_member(
     code: &CodeStore,
     recipe: &Recipe,
     address: ContentHash,
+    inline_addresses: &mut Vec<ContentHash>,
 ) -> Result<(ContentHash, Member), String> {
-    if let Some(inline) = recipe
-        .inline_groups
+    // Keep first-match order. Only hash the part of the list that previous
+    // lookups have not covered. A one-shot reader reserves no scratch.
+    let prefix = inline_addresses.len();
+    let index = inline_addresses
         .iter()
-        .find(|group| Group::member_address(group.hash, 0) == address)
-    {
+        .position(|&a| a == address)
+        .or_else(|| {
+            recipe.inline_groups[prefix..]
+                .iter()
+                .position(|group| {
+                    #[cfg(test)]
+                    packed_launch_laws::HASHES.set(packed_launch_laws::HASHES.get() + 1);
+                    let current = Group::member_address(group.hash, 0);
+                    if inline_addresses.len() < inline_addresses.capacity() {
+                        inline_addresses.push(current);
+                    }
+                    current == address
+                })
+                .map(|i| prefix + i)
+        });
+    if let Some(index) = index {
+        let inline = &recipe.inline_groups[index];
         return Ok((
             inline.hash,
             Member {
