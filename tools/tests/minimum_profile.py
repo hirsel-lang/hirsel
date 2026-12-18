@@ -51,6 +51,8 @@ def direct_units(repo):
     assert std <= {module for _, module in files}
     return [
         ("worker", read("minimum_contract")),
+        *(("core." + name, (repo / "core/core" / (name + ".hirsel")).read_bytes())
+          for name in ("verify_hash", "verify_field", "verify_ed", "ed25519")),
         *(("std." + module, path.read_bytes()) for path, module in files if module in std),
         ("client.release_download", refusal),
         ("generation", read("cli_generation")),
