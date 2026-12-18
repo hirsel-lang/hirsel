@@ -41,8 +41,11 @@ fn kit() -> ComputeKit {
     ComputeKit::open(&install.join("compute")).expect("compute kit")
 }
 
-fn agree(seed: u64, kit: &ComputeKit, reached: &mut Reached) -> Result<(), String> {
-    let generated = differential::generate(seed);
+fn agree(
+    generated: &differential::Program,
+    kit: &ComputeKit,
+    reached: &mut Reached,
+) -> Result<(), String> {
     let (program, names) = SourceProgram::lower(&generated.source, None);
     hirsel_core_ir::wf::module(&program)
         .map_err(|e| format!("generated module is not well formed: {e}"))?;
@@ -181,9 +184,10 @@ fn wasm_differential_smoke() {
     let kit = kit();
     let mut reached = Reached::default();
     let mut failures = Vec::new();
-    for seed in seeds {
+    for generated in differential::generate(seeds) {
+        let seed = generated.seed;
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            agree(seed, &kit, &mut reached)
+            agree(&generated, &kit, &mut reached)
         }));
         match attempt {
             Ok(Ok(())) => {}

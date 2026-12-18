@@ -212,15 +212,14 @@ fn contract_agrees(contract: &mut ContractEval, generated: &differential::Progra
     }
 }
 
-fn agree(seeds: impl IntoIterator<Item = u64>) {
+fn agree(seeds: std::ops::Range<u64>) {
     let mut failures = Vec::new();
     let mut count = 0;
     let mut contract = ContractEval::start();
     let mut tally = std::collections::BTreeMap::<String, usize>::new();
-    for seed in seeds {
-        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            lower(differential::generate(seed))
-        }));
+    for generated in differential::generate(seeds) {
+        let seed = generated.seed;
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lower(generated)));
         let (generated, program, runs) = match attempt {
             Ok(lowered) => lowered,
             Err(error) => {
