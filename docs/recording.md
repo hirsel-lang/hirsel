@@ -19,6 +19,10 @@ build choices. An ordinary build links no recording machinery and does no record
 A recording build can run tests or programs with capture off. The same-observations rule
 below applies to that run. Its instruction count can differ from the ordinary build's.
 
+Recording and replay check the full entry signature before opening a tape or
+reading a grant source. An unsupported grant refuses the whole launch, even
+when a supported secret source appears first. No entry runs.
+
 The root input boundary installs each launch provider before the first task
 runs. A recorded root admits the launch snapshot at that same point. Secret
 operations use the root or helper's installed sink for public answers and

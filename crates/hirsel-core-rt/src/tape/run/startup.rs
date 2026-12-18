@@ -379,3 +379,20 @@ pub(super) fn unwrapped(grant: Option<GrantKind>) -> bool {
         Some(GrantKind::Cores | GrantKind::Foreign | GrantKind::Telemetry | GrantKind::Handover)
     )
 }
+
+pub(super) fn unsupported(grant: Option<GrantKind>) -> Option<&'static str> {
+    use GrantKind::*;
+    Some(match grant {
+        Some(Loader) => "Loader grant recording and replay are unavailable",
+        Some(Compiler) => "Compiler grant recording and replay are unavailable",
+        Some(TelemetrySource) => "the Telemetry Unit is outside every tape",
+        Some(Hub) => "Hub grant recording and replay are unavailable",
+        Some(Places | Seed) => "Places and Seed grant recording and replay are unavailable",
+        Some(ChildCall) => "ChildCall grant recording and replay are unavailable",
+        None => "unknown grant kind",
+        Some(
+            Args | Dir | Net | Clock | Random | Stdout | Stderr | Stdin | Env | Process | Tasks
+            | Secret | Cred | Exec | Cores | Foreign | Telemetry | Handover,
+        ) => return None,
+    })
+}

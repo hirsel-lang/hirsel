@@ -400,24 +400,6 @@ unsafe extern "C" fn invoke(
         }
         for i in 0..run.requirements_len {
             let req = &*run.requirements.add(i);
-            if req.is(GrantKind::Loader) {
-                return stopped(run, "Loader grant recording and replay are unavailable");
-            }
-            if req.is(GrantKind::Compiler) {
-                return stopped(run, "Compiler grant recording and replay are unavailable");
-            }
-            if req.is(GrantKind::TelemetrySource) {
-                return stopped(run, "the Telemetry Unit is outside every tape");
-            }
-            if req.is(GrantKind::Hub) {
-                return stopped(run, "Hub grant recording and replay are unavailable");
-            }
-            if req.is(GrantKind::Places) || req.is(GrantKind::Seed) {
-                return stopped(
-                    run,
-                    "Places and Seed grant recording and replay are unavailable",
-                );
-            }
             let source = entry::hirsel_core_entry_grant(config, req.kind, req.ordinal());
             let dir_right = hirsel_core_ids::host_op::DIR_READ_ONLY;
             let value = if req.is(GrantKind::Args) {
@@ -895,6 +877,13 @@ unsafe fn run_taped(
             prepared: None,
             ending: None,
         };
+        for i in 0..input.parameters_len {
+            let req = &*input.parameters.add(i);
+            if let Some(reason) = startup::unsupported(req.grant()) {
+                stopped(&mut run, reason);
+                return run.stop.unwrap_or(NOT_STARTED);
+            }
+        }
         hirsel_rt_host::host::handover::launch_recording();
         let opened = if mode == 0 {
             match entry::OsProcess::new(

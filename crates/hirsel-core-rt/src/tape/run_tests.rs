@@ -265,11 +265,15 @@ fn compiler_library_input_refuses_record_and_replay_before_entry() {
     let stderr_path = dir.path().join("stderr");
     let stderr = std::fs::File::create(&stderr_path).unwrap();
     let mut input = config(&[], b"compiler-tape", -1, stderr.as_raw_fd());
+    let names = ["key", "compiler"].map(|text| View {
+        data: text.as_ptr(),
+        len: text.len(),
+    });
     let tape = |name: &str| dir.path().join(name).as_os_str().as_bytes().to_vec();
     let run = |input: &OsConfig, entry, name, mode| unsafe {
         run_taped(
             input,
-            ptr::null(),
+            names.as_ptr(),
             ptr::null(),
             entry,
             tape(name),
@@ -285,22 +289,47 @@ fn compiler_library_input_refuses_record_and_replay_before_entry() {
             None,
         )
     };
-    // A complete tape lets replay reach grant admission independently of the
-    // refused recording (which has no successful main).
     assert_eq!(run(&input, empty, "complete", 0), 0);
-    let req = hirsel_rt_kernel::entry::Requirement {
-        kind: GrantKind::Compiler as u8,
-        index: 0,
-    };
-    input.parameters = &req;
+    let path = dir.path().join("empty");
+    std::fs::write(&path, []).unwrap();
+    let source = format!("file:{}", path.display());
+    let grant = ["key", &source, "verify"].map(|text| View {
+        data: text.as_ptr(),
+        len: text.len(),
+    });
+    input.secret_grants = &grant;
+    input.secret_grants_len = 1;
+    input.secret_ops = &hirsel_rt_host::secret::hirsel_core_os_secret_ops;
+    let requirements =
+        [GrantKind::Secret, GrantKind::Compiler].map(|kind| hirsel_rt_kernel::entry::Requirement {
+            kind: kind as u8,
+            index: 0,
+        });
+    input.parameters = requirements.as_ptr();
+    input.parameters_len = 1;
+    input.grant_mask = GrantKind::Secret.bit();
+    assert_eq!(run(&input, open, "probe", 0), NOT_STARTED);
+    let probe = std::fs::read_to_string(&stderr_path).unwrap();
+    assert!(probe.contains("[secret] source file") && probe.contains("is empty"));
+    input.parameters_len = requirements.len();
+    input.grant_mask |= GrantKind::Compiler.bit();
+    assert_eq!(run(&input, open, "combined", 0), NOT_STARTED);
+    assert!(!dir.path().join("combined").exists());
+    input.secret_grants_len = 0;
+    input.parameters = &requirements[1];
     input.parameters_len = 1;
     input.grant_mask = GrantKind::Compiler.bit();
     assert_eq!(run(&input, open, "refused", 0), NOT_STARTED);
     assert_eq!(run(&input, open, "complete", 1), 1);
+    assert!(!dir.path().join("refused").exists());
     assert_eq!(ENTERED.load(Ordering::SeqCst), 0);
     assert_eq!(
-        std::fs::read_to_string(stderr_path).unwrap(),
-        "tape: Compiler grant recording and replay are unavailable\nreplay: Compiler grant recording and replay are unavailable\n"
+        &std::fs::read_to_string(stderr_path).unwrap()[probe.len()..],
+        concat!(
+            "tape: Compiler grant recording and replay are unavailable\n",
+            "tape: Compiler grant recording and replay are unavailable\n",
+            "replay: Compiler grant recording and replay are unavailable\n"
+        )
     );
 }
 

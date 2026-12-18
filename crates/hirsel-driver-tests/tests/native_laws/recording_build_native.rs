@@ -1379,37 +1379,34 @@ pub fn main(c: Cred, out: Stdout) -> Result[(), Exit] waits {
         .env("HIRSEL_RECORD", &tape)
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{} {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", output.status);
     server.join().unwrap();
     let mut tag = [0; 32];
     for (i, byte) in tag.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&MAC_OF_X[2 * i..2 * i + 2], 16).unwrap();
     }
     let printed = [&b"ASIAEXAMPLE "[..], TOKEN, b" ", &tag].concat();
-    assert_eq!(output.stdout, printed);
+    assert!(output.stdout == printed, "wrong public fields or MAC");
 
     let recorded = std::fs::read(&tape).unwrap();
-    let holds = |needle: &[u8]| recorded.windows(needle.len()).any(|w| w == needle);
-    assert!(
-        holds(b"ASIAEXAMPLE") && holds(TOKEN),
-        "the delivery keeps the public fields"
-    );
-    for form in [
-        KEY,
-        hirsel_core_ids::hex::encode(KEY).as_bytes(),
-        BASE64.encode(KEY).as_bytes(),
-    ] {
-        assert!(
-            !holds(form),
-            "the tape holds the key as {:?}",
-            String::from_utf8_lossy(form)
-        );
-    }
+    let holds = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    assert!(holds(&recorded, b"ASIAEXAMPLE") && holds(&recorded, TOKEN));
+    let check = |bytes: &[u8]| {
+        for form in [
+            KEY,
+            hirsel_core_ids::hex::encode(KEY).as_bytes(),
+            BASE64.encode(KEY).as_bytes(),
+        ] {
+            assert!(!holds(bytes, form), "credential disclosed");
+            assert!(
+                holds(&[bytes, form, b"end"].concat(), form),
+                "missed planted credential"
+            );
+        }
+    };
+    check(&recorded);
+    check(&output.stdout);
+    check(&output.stderr);
 
     options.cred_grants.clear();
     options.replay = Some(crate::ReplayPlan {
@@ -1418,12 +1415,8 @@ pub fn main(c: Cred, out: Stdout) -> Result[(), Exit] waits {
     });
     let replay = product.build(&entry, &options).unwrap();
     let output = Command::new(replay.executable).output().unwrap();
-    assert!(
-        output.status.success(),
-        "{} {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", output.status);
+    check(&output.stderr);
     assert!(output.stdout.is_empty());
 }
 

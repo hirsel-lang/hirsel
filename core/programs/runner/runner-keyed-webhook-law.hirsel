@@ -396,6 +396,7 @@ fn webhook_law_request(
 }
 
 type WebhookLawHistory: send {
+    key: Secret,
     head: Sender[HeadInput],
     publisher: PublisherPost,
     wall: ClockHand,
@@ -406,6 +407,7 @@ type WebhookLawHistory: send {
 
 fn webhook_law_history(take job: WebhookLawHistory) waits {
     let WebhookLawHistory(
+        key: take key,
         head: take head,
         publisher: take pub_to,
         wall: take clock_hand,
@@ -434,9 +436,6 @@ fn webhook_law_history(take job: WebhookLawHistory) waits {
     let (trace, observed): (Sender[WebhookLawEvent], Receiver[WebhookLawEvent]) = channel.new(32)
     let (claim_clock, take freshness_hand) = provide.clock(0u64, WEBHOOK_TIME)
     let mut freshness = take freshness_hand
-    let mut raw: Bytes = list.new()
-    assert(std.base64.decode(mut raw, b"MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"))
-    let key = result.unwrap(secret.seal(take raw, "verify"))
     let github_key = result.unwrap(secret.seal(b"It's a Secret to Everybody", "verify"))
     let mode = latest.new(arc.new(WebhookMintMode(refuse: false)))
     let (
@@ -757,6 +756,122 @@ fn webhook_law_history(take job: WebhookLawHistory) waits {
     let _ = take wall
 }
 
+fn webhook_secret_marker() -> Bytes {
+    let mut raw: Bytes = list.new()
+    assert(std.base64.decode(mut raw, b"MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"))
+    take raw
+}
+
+fn webhook_check_leaks(data: Bytes) {
+    for marker in [webhook_secret_marker(), b"MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"] {
+        assert(!desk_law_holds(data, marker))
+        let mut planted = clone(data)
+        list.append(mut planted, marker)
+        assert(desk_law_holds(planted, marker))
+    }
+}
+
+fn webhook_save(
+    mut db: store.Db,
+    handles: HttpLawHandles,
+    wrapping: Secret,
+    auth: Secret,
+    binding: CredentialBinding,
+    take material: Bytes,
+) waits {
+    let key = result.unwrap(secret.seal(take material, "verify"))
+    let saved = result.unwrap(protect_credential(wrapping, auth, binding, key, 256))
+    let codec: std.codec.Codec[ProtectedCredential] = std.codec.of()
+    let mut row: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut row, saved))
+    let outcome = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(handles.blobs), take row),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            store.put(mut tx, e.0, 0u64, e.1)
+        },
+    ))
+    let Committed(done) = outcome else {
+        fail("credential write failed")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+}
+
+fn webhook_restore(
+    db: store.Db,
+    handles: HttpLawHandles,
+    wrapping: Secret,
+    verifier: Secret,
+    current: CredentialBinding,
+) -> Secret waits {
+    let row = option
+        .unwrap(result
+        .unwrap(store.get(
+        result.unwrap(store.reader(db)),
+        store.snapshot(db),
+        handles.blobs,
+        0u64,
+    )))
+    webhook_check_leaks(row)
+    assert(desk_law_holds(row, b"hook.example"))
+    let codec: std.codec.Codec[ProtectedCredential] = std.codec.of()
+    let saved = result.unwrap(std.codec.decode(codec, row))
+    let Error(Reauthorise) = recover_credential(wrapping, verifier, None, saved) else {
+        fail("missing freshness restored a credential")
+    }
+    for field in 0u64 .. 6u64 {
+        let mut other = clone(current)
+        match field {
+            0 => {
+                other.issuer = b"other.example"
+            },
+            1 => {
+                other.account = b"bob"
+            },
+            2 => {
+                other.purpose = b"another hook"
+            },
+            3 => {
+                other.role = b"publisher"
+            },
+            4 => {
+                other.policy = "mac"
+            },
+            _ => {
+                other.generation += 1
+            },
+        }
+        let Error(
+            Reauthorise,
+        ) = recover_credential(wrapping, verifier, Some(clone(other)), saved) else {
+            fail("a stale or foreign credential was restored")
+        }
+        let mut changed = clone(saved)
+        changed.binding = clone(other)
+        let Error(
+            InvalidCredential,
+        ) = recover_credential(wrapping, verifier, Some(take other), changed) else {
+            fail("public fields were not authenticated")
+        }
+    }
+    let mut damaged = clone(saved)
+    let last = list.len(damaged.wrapped) - 1
+    damaged.wrapped[last] = damaged.wrapped[last] ^ 1u8
+    let Error(
+        InvalidCredential,
+    ) = recover_credential(wrapping, verifier, Some(clone(current)), damaged) else {
+        fail("damaged ciphertext restored a credential")
+    }
+    let key = result.unwrap(recover_credential(wrapping, verifier, Some(clone(current)), saved))
+    assert(secret.render(key) == "[secret]")
+    let Error(Denied()) = secret.hmac_sha256(key, b"message") else {
+        fail("reopened verifier acquired signing authority")
+    }
+    take key
+}
+
 @test
 fn keyed_http_webhook_history(
     d: Dir,
@@ -769,7 +884,52 @@ fn keyed_http_webhook_history(
     let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let dir = result.unwrap(host.mkdtemp(d, mut name))
     let options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
-    let mut db = result.unwrap(store.open(tasks, dir, clock, random, options))
+    let mut wrapping_bytes: Bytes = list.with_capacity(32)
+    let mut auth_bytes: Bytes = list.with_capacity(32)
+    host.random(random, mut wrapping_bytes)
+    host.random(random, mut auth_bytes)
+    let wrapping = result.unwrap(secret.seal(take wrapping_bytes, "wrap"))
+    let auth = result.unwrap(secret.seal(take auth_bytes, "mac"))
+    let verifier = result.unwrap(secret.narrow(auth, "verify"))
+    let binding = CredentialBinding(
+        issuer: b"hook.example",
+        account: b"alice",
+        purpose: b"delivery",
+        role: b"subscriber",
+        policy: "verify",
+        generation: 7u64,
+    )
+    let mut initial = result.unwrap(store.open(tasks, dir, clock, random, options))
+    let tables = result.unwrap(store.bind_declaration(mut initial, Migrate, http_law_schema))
+    let mut previous = clone(binding)
+    previous.generation -= 1
+    let mut prior = webhook_secret_marker()
+    list.push(mut prior, 1u8)
+    webhook_save(mut initial, tables, wrapping, auth, previous, take prior)
+    let stale = store.snapshot(initial)
+    webhook_save(mut initial, tables, wrapping, auth, binding, webhook_secret_marker())
+    let old = option
+        .unwrap(result
+        .unwrap(store.get(result.unwrap(store.reader(initial)), stale, tables.blobs, 0u64)))
+    webhook_check_leaks(old)
+    let codec: std.codec.Codec[ProtectedCredential] = std.codec.of()
+    let old_row = result.unwrap(std.codec.decode(codec, old))
+    assert(old_row.binding == previous)
+    let Error(
+        Reauthorise,
+    ) = recover_credential(wrapping, verifier, Some(clone(binding)), old_row) else {
+        fail("an earlier Store snapshot restored a retired credential")
+    }
+    let mut journal: Bytes = list.new()
+    result.unwrap(std.file.read(dir, mut journal, "j-1"))
+    assert(desk_law_holds(journal, b"hook.example"))
+    webhook_check_leaks(journal)
+    result.unwrap(store.close(take initial))
+    let mut restart = options
+    restart.settings.create = Some(false)
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, restart))
+    let restored = result.unwrap(store.bind_declaration(mut db, Open, http_law_schema))
+    let key = webhook_restore(db, restored, wrapping, verifier, binding)
     let place = code.describe(webhook_law_place)
     let (
         take reg,
@@ -791,6 +951,7 @@ fn keyed_http_webhook_history(
         tasks,
         bytes 16777216,
         WebhookLawHistory(
+            key: take key,
             head: take head,
             publisher: post(mail),
             wall: take wall,
@@ -824,7 +985,7 @@ fn keyed_http_webhook_history(
         Error(Failed(causes)) => fail(http_law_cause(causes)),
         Error(Cancelled(causes)) => fail(http_law_cause(causes)),
     }
-    let mut reopened = options
+    let mut reopened = restart
     reopened.settings.create = Some(false)
     let stored = result.unwrap(store.open(tasks, dir, clock, random, reopened))
     if option
