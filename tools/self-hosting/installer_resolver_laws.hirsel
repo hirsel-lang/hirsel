@@ -1,3 +1,107 @@
+fn refused_net(n: Net, clock: Clock, name: String, addr: Addr) waits {
+    let end = At(clock, host.mono_ns(clock) + 5000000000)
+    let mut peers: List[Ip] = list.with_capacity(1)
+    let Error(Denied) = host.resolve(n, name, mut peers, end) else {
+        fail("foreign lookup")
+    }
+    let Error(Denied) = host.connect(n, addr, end) else {
+        fail("foreign connect")
+    }
+}
+
+fn pool_lookup(take job: client.client_scope.Job[(String, Addr, Addr)]) -> bool waits {
+    let (other, allowed, denied) = view job.input
+    refused_net(job.network, job.clock, other, denied)
+    let end = At(job.clock, job.deadline)
+    let peer = result.unwrap(client.client.endpoint(job.route.target))
+    let mut peers: List[Ip] = list.with_capacity(1)
+    assert(result.unwrap(host.resolve(job.network, peer.name, mut peers, end)) == 1)
+    assert(peers[0] == allowed.ip)
+    let socket = result.unwrap(host.connect(job.network, allowed, end))
+    let Ok(_) = tls.connect(job.network, take socket, peer.name, System, [], end) else {
+        return false
+    }
+    true
+}
+
+fn combined(
+    network: client.release_download.Network,
+    destination: String,
+    mut server: Served[NetOp],
+) waits {
+    let first = "github.com"
+    let asset = "release-assets.githubusercontent.com"
+    let parent = network.scope.network
+    let a = Addr(ip: V4(192, 0, 2, 1), port: 443)
+    let b = Addr(ip: V4(192, 0, 2, 2), port: 443)
+    assert(net.permits_connect(parent, a) && net.permits_connect(parent, b))
+    refused_net(parent, network.scope.clock, "dl.hirsel.ai", Addr(ip: a.ip, port: 444))
+    refused_net(
+        parent,
+        network.scope.clock,
+        "foreign.invalid",
+        Addr(ip: V4(192, 0, 2, 3), port: 443),
+    )
+    for (
+        name,
+        other,
+        allowed,
+        denied,
+        last,
+    ) in [(clone(first), clone(asset), a, b, 1u8), (clone(asset), clone(first), b, a, 2u8)] {
+        let mut route = clone(network.authority)
+        if name == asset {
+            route.target = option.unwrap(network.authorize(network.authority.target, destination))
+        }
+        let child = result
+            .unwrap(client.client_scope.start_install(
+            network.scope,
+            route,
+            clone(route),
+            (clone(other), allowed, denied),
+            pool_lookup,
+        ))
+        for _ in 0u64 .. 2 {
+            let mut query = option.unwrap(provide.next(mut server))
+            let Resolve(..) = provide.net_op(query) else {
+                fail("missing lookup")
+            }
+            let mut raw: Bytes = list.with_capacity(64)
+            provide.payload(query, 0, mut raw)
+            assert(raw == string.as_bytes(name))
+            let address: Bytes = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 2, last]
+            assert(provide.fill(mut server, mut query, address) == 17)
+            result.unwrap(provide.reply(mut server, take query, provide.net_reply(Count(1))))
+        }
+        let dial = option.unwrap(provide.next(mut server))
+        let Connect(addr, ..) = provide.net_op(dial) else {
+            fail("missing dial")
+        }
+        assert(addr == allowed)
+        result.unwrap(provide.reply(mut server, take dial, provide.net_reply(Socket(1, allowed))))
+        let hello = option.unwrap(provide.next(mut server))
+        let Handshake(system: true, ..) = provide.net_op(hello) else {
+            fail("TLS trust")
+        }
+        let mut raw: Bytes = list.with_capacity(64)
+        provide.payload(hello, 1, mut raw)
+        assert(raw == string.as_bytes(name))
+        let reply: NetReply = Secured(Handshake(protocol: None, peer: (0, 0, 0, 0)))
+        result.unwrap(provide.reply(mut server, take hello, provide.net_reply(reply)))
+        for _ in 0u64 .. 2 {
+            let close = option.unwrap(provide.next(mut server))
+            let Released(..) = provide.net_op(close) else {
+                fail("missing release")
+            }
+            result.unwrap(provide.reply(mut server, take close, provide.net_reply(Done)))
+        }
+        assert(result.unwrap(result.unwrap(task.join(take child))))
+        let None = provide.next(mut server) else {
+            fail("unexpected operation")
+        }
+    }
+}
+
 fn unexpected(take _job: client.client_scope.Job[()]) waits {
     fail("empty resolution started transport")
 }
@@ -46,10 +150,10 @@ fn denied(network: client.release_download.Network, redirect: Option[String], na
 }
 
 pub fn main(out: Stdout, clock: Clock, random: Random, tasks: Tasks) -> Result[(), Exit] waits {
-    let (net, take port) = provide.net(bytes 4096)
+    let (broad, take port) = provide.net(bytes 4096)
     let mut server = take port
     let scope = client.client_scope.Scope(
-        network: net,
+        network: broad,
         clock,
         random,
         tasks,
@@ -62,12 +166,32 @@ pub fn main(out: Stdout, clock: Clock, random: Random, tasks: Tasks) -> Result[(
         sha256: [0; 32],
         size: 1,
     )
-    let Online(network) = result.unwrap(installer.published(scope, selected, Tagged)) else {
+    let None = result.unwrap(installer_parent(OfflineInstaller)) else {
+        fail("offline Net")
+    }
+    let peers: List[Ip] = [V4(192, 0, 2, 1), V4(192, 0, 2, 2)]
+    let tagged = option
+        .unwrap(result.unwrap(installer_parent(OnlineInstaller(broad, Tagged, clone(peers)))))
+    for bad in [
+        OnlineInstaller(broad, Tagged, []),
+        OnlineInstaller(tagged, Tagged, [V4(192, 0, 2, 3)]),
+        OnlineInstaller(broad, Mirror("https://*.invalid"), clone(peers)),
+        OnlineInstaller(broad, Mirror("file:///private"), clone(peers)),
+        OnlineInstaller(broad, Mirror("https://192.0.2.1"), [peers[1]]),
+    ] {
+        let Error(Refused) = installer_parent(bad) else {
+            fail("unexpected parent")
+        }
+    }
+    let mut limited = scope
+    limited.network = tagged
+    let Online(network) = result.unwrap(installer.published(limited, selected, Tagged)) else {
         fail("offline")
     }
     let first = "github.com"
     let asset = "release-assets.githubusercontent.com"
     let destination = Some("https://release-assets.githubusercontent.com:443/asset?token=x")
+    combined(network, option.unwrap(clone(destination)), mut server)
     observe(network, None, first, mut server)
     denied(network, None, asset)
     denied(network, destination, first)
@@ -76,7 +200,11 @@ pub fn main(out: Stdout, clock: Clock, random: Random, tasks: Tasks) -> Result[(
     denied(network, Some("https://release-assets.githubusercontent.com:444/asset"), asset)
     denied(network, Some("https://foreign.invalid/asset"), "foreign.invalid")
     observe(network, destination, asset, mut server)
-    let Online(rolling) = result.unwrap(installer.published(scope, selected, Rolling)) else {
+    limited
+        .network = option
+        .unwrap(result.unwrap(installer_parent(OnlineInstaller(broad, Rolling, [peers[0]]))))
+    refused_net(limited.network, clock, first, Addr(ip: peers[1], port: 443))
+    let Online(rolling) = result.unwrap(installer.published(limited, selected, Rolling)) else {
         fail("offline")
     }
     denied(rolling, destination, asset)
@@ -89,7 +217,13 @@ pub fn main(out: Stdout, clock: Clock, random: Random, tasks: Tasks) -> Result[(
         "hirsel-v1.2.3-x86_64-unknown-linux-gnu.tar.gz",
     ))
     let route = client.client_scope.Route(target: Release(take url), trust: System, proxy: None)
-    let Online(take issued) = installer.mirror(scope, take route, clone(base)) else {
+    limited
+        .network = option
+        .unwrap(result
+        .unwrap(installer_parent(OnlineInstaller(broad, Mirror(clone(base)), [peers[1]]))))
+    refused_net(limited.network, clock, asset, Addr(ip: peers[1], port: 443))
+    assert(net.permits_connect(limited.network, Addr(ip: peers[1], port: 8443)))
+    let Online(take issued) = installer.mirror(limited, take route, clone(base)) else {
         fail("offline")
     }
     let mut mirror = take issued
