@@ -56,11 +56,12 @@ STAGE_SHELL = (
     'echo "$peak" > "$3"; exit $rc')
 GOOD = ('good', b'fn twice(x: i64) -> i64 { x + x }\nfn main() -> i64 { twice(21) }\n', 42)
 BAD = ('bad', b'fn f() -> u8 { 256u8 }\n', 'exit 65: main:1:16: literal out of range for u8')
-# Writes to a standard output whose reader has gone: the write reports Closed, and the run goes on.
+# Writes to a standard output whose reader has gone: the write reports an error, and the run goes
+# on to exit 3 rather than die of SIGPIPE. The frozen compiler's WriteError has no fields to read.
 PIPE = ('pipe', b'fn main(out: Stdout) -> Result[(), Exit] waits {\n'
         b'    match stdout.write_bytes(out, string.into_bytes(string.from("abcd"))) {\n'
         b'        Ok(()) => Ok(()),\n'
-        b'        Error(e) => match e.error { Closed => Error(Exit(status: 3)), _ => Error(Exit(status: 4)) },\n'
+        b'        Error(_) => Error(Exit(status: 3)),\n'
         b'    }\n}\n', 3)
 
 
