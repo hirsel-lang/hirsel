@@ -22,6 +22,31 @@ static void enabled(int fd, int level, int name) {
     assert(len == sizeof value && value == 1);
 }
 
+static void options(int fd) {
+    assert(hs_net_configure(fd, UINT8_MAX, 1) == -ENOPROTOOPT);
+    assert(hs_net_readback(fd, UINT8_MAX) == -ENOPROTOOPT);
+    assert(hs_net_configure(fd, HS_RECV_BYTES, UINT32_MAX) == -EINVAL);
+    assert(hs_net_configure(fd, HS_NODELAY, 2) == -EINVAL);
+    assert(!hs_net_configure(fd, HS_RECV_BYTES, 8192));
+    assert(!hs_net_configure(fd, HS_SEND_BYTES, 8192));
+    assert(hs_net_readback(fd, HS_RECV_BYTES) >= 16384);
+    assert(hs_net_readback(fd, HS_SEND_BYTES) >= 16384);
+    assert(!hs_net_configure(fd, HS_KEEP_IDLE, 120));
+    assert(!hs_net_configure(fd, HS_KEEP_INTERVAL, 50));
+    assert(!hs_net_configure(fd, HS_KEEP_COUNT, 7));
+    assert(!hs_net_configure(fd, HS_KEEPALIVE, 1));
+    enabled(fd, SOL_SOCKET, SO_KEEPALIVE);
+    assert(hs_net_readback(fd, HS_KEEP_IDLE) == 120);
+    assert(hs_net_readback(fd, HS_KEEP_INTERVAL) == 50);
+    assert(hs_net_readback(fd, HS_KEEP_COUNT) == 7);
+    assert(!hs_net_configure(fd, HS_USER_TIMEOUT, 13000));
+    assert(hs_net_readback(fd, HS_USER_TIMEOUT) == 13000);
+    assert(!hs_net_configure(fd, HS_NOTSENT_LOWAT, 4096));
+    assert(hs_net_readback(fd, HS_NOTSENT_LOWAT) == 4096);
+    assert(!hs_net_configure(fd, HS_QUICK_ACK, 1));
+    assert(hs_net_readback(fd, HS_BUSY_POLL) == 0);
+}
+
 static void edge(int ep, uint64_t tag, uint32_t mask) {
     struct epoll_event event;
     do {
@@ -116,6 +141,52 @@ static void stamped(int peer, int accepted) {
     assert(!hs_net_pending_error(accepted));
 }
 
+static void datagrams(int fd, struct hs_net_address peer) {
+    assert(!hs_net_udp_setup(fd, peer.family, 0));
+    int channel = peer.family ? IPPROTO_IPV6 : IPPROTO_IP;
+    int opt = peer.family ? IPV6_MTU_DISCOVER : IP_MTU_DISCOVER;
+    int mode;
+    socklen_t len = sizeof mode;
+    assert(!getsockopt(fd, channel, opt, &mode, &len));
+    assert(mode == (peer.family ? IPV6_PMTUDISC_PROBE : IP_PMTUDISC_PROBE));
+    struct hs_net_datagram batch[] = {
+        {.peer = peer, .segments = 1, .len = 5, .traffic = 0xba},
+        {.peer = peer, .segments = 1, .at = 5, .len = 0, .traffic = 0x03},
+        {.peer = peer, .segments = 1, .at = 2, .len = 4, .traffic = 0x21},
+    };
+    struct hs_net_received seen[3] = {0};
+    seen[0].packet.len = 100;
+    unsigned char space[9] = {0};
+    assert(hs_net_udp_send(fd, "abcde", 5, batch, 3) == -EINVAL);
+    assert(hs_net_udp_receive(fd, space, sizeof space, 3, seen, 3) == -EAGAIN);
+    assert(seen[0].packet.len == 100);
+    batch[2].len = 3;
+    assert(hs_net_udp_send(fd, "abcde", 5, batch, 3) == 3);
+    assert(hs_net_udp_receive(fd, space, 8, 3, seen, 3) == -EINVAL);
+    assert(hs_net_udp_receive(fd, space, sizeof space, 3, seen, 3) == 3);
+    assert(!memcmp(space, "abc\0\0\0cde", sizeof space));
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(seen[i].packet.len == batch[i].len && seen[i].packet.at == i * 3);
+        assert(!memcmp(&peer, &seen[i].packet.peer, sizeof peer));
+        assert(seen[i].packet.traffic == batch[i].traffic);
+        assert(!seen[i].discarded && !seen[i].stride && !seen[i].stamp.sw_sec);
+    }
+    assert(!hs_net_stamp_mode(fd, SOF_TIMESTAMPING_RX_SOFTWARE | SOF_TIMESTAMPING_SOFTWARE));
+    assert(hs_net_udp_send(fd, "abcde", 5, batch, 1) == 1);
+    assert(hs_net_udp_receive(fd, NULL, 0, 0, seen, 1) == 1);
+    assert(seen[0].packet.len == 5 && seen[0].stamp.sw_sec > 0);
+    assert(!hs_net_udp_setup(fd, peer.family, 1));
+    struct hs_net_datagram train[] = {
+        {.peer = peer, .segments = 3, .at = 1, .len = 3, .traffic = 2},
+        {.peer = peer, .at = 0, .len = 3, .traffic = 2},
+        {.peer = peer, .at = 4, .len = 1, .traffic = 2},
+    };
+    assert(hs_net_udp_send(fd, "abcde", 5, train, 3) == 3);
+    assert(hs_net_udp_receive(fd, space, sizeof space, 9, seen, 1) == 1);
+    assert(!seen[0].discarded && seen[0].stride == 3 && seen[0].packet.len == 7);
+    assert(!memcmp(space, "bcdabce", 7) && seen[0].stamp.sw_sec > 0);
+}
+
 static void bound_endpoints(int v6) {
     int listener = v6 ? hs_net_tcp6() : hs_net_tcp4();
     int udp = v6 ? hs_net_udp6() : hs_net_udp4();
@@ -131,6 +202,7 @@ static void bound_endpoints(int v6) {
     assert(server.family == v6 && server.port && !server.hi && server.lo == (v6 ? 1 : 0x7f000001));
     assert(datagram.family == v6 && datagram.port && !datagram.hi && datagram.lo == server.lo);
     assert(hs_net_peer_address(udp, &client) == -ENOTCONN);
+    datagrams(udp, datagram);
     assert(!hs_net_listen(listener, 2));
     assert(hs_net_accept(listener, &client) == -EAGAIN);
 
@@ -154,6 +226,7 @@ static void bound_endpoints(int v6) {
     assert(client.port == ntohs(v6 ? addr6.sin6_port : v4.sin_port));
     assert(!hs_net_local_address(accepted, &readback));
     assert(!memcmp(&readback, &server, sizeof server));
+    options(accepted);
     stamped(peer, accepted);
     close(accepted);
     close(peer);

@@ -421,13 +421,17 @@ def first_party(meta: dict, resolution: Resolution) -> str:
     out.append("\n" + call("hirsel_script_test", name="test-trust-apple", script=":trust-apple-law",
                             data=[], needs_llvm=False))
     stack = "crates/hirsel-core-layout/src/stack/"
-    out.append("\n" + call("cxx_library", name="native-net-linux", preferred_linkage="static",
-                            target_compatible_with=["prelude//os:linux", "prelude//cpu:x86_64"],
-                            srcs=[stack + "net_linux.c"], headers={"net_linux.h": stack + "net_linux.h"},
-                            header_namespace="", compiler_flags=["-Oz", "-fvisibility=hidden"]))
+    for host, constraints in (
+        ("linux", ["prelude//os:linux"]),
+        ("darwin", ["prelude//os:macos", "prelude//cpu:arm64"]),
+    ):
+        out.append("\n" + call("cxx_library", name="native-net-" + host, preferred_linkage="static",
+                                target_compatible_with=constraints, srcs=[stack + "net_" + host + ".c"],
+                                headers={name: stack + name for name in ("net_" + host + ".h", "net_posix.h", "net_posix.inc", "net_udp.inc")},
+                                header_namespace="", compiler_flags=["-Oz", "-fvisibility=hidden"]))
     out.append("\n" + call("cxx_binary", name="net-linux-law", deps=[":native-net-linux"],
                             srcs=["tools/tests/net_linux.c"], header_namespace="",
-                            headers={"net_linux.h": stack + "net_linux.h"}))
+                            headers={"net_linux.h": stack + "net_linux.h", "net_posix.h": stack + "net_posix.h"}))
     out.append("\n" + call("hirsel_script_test", name="test-net-linux", script=":net-linux-law",
                             data=[], needs_llvm=False))
     out.append("\n" + call("cxx_library", name="native-sched-linux", preferred_linkage="static",
@@ -436,7 +440,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                             header_namespace="", compiler_flags=["-Oz", "-fvisibility=hidden"]))
     out.append("\n" + call("cxx_binary", name="sched-linux-law", deps=[":native-sched-linux", ":native-net-linux"],
                             srcs=["tools/tests/sched_linux.c"], header_namespace="",
-                            headers={"sched_linux.h": stack + "sched_linux.h", "net_linux.h": stack + "net_linux.h"},
+                            headers={"sched_linux.h": stack + "sched_linux.h", "net_linux.h": stack + "net_linux.h", "net_posix.h": stack + "net_posix.h"},
                             linker_flags=["-pthread"]))
     out.append("\n" + call("hirsel_script_test", name="test-sched-linux", script=":sched-linux-law",
                             data=[], needs_llvm=False))

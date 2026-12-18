@@ -4,7 +4,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <linux/openat2.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sched.h>
@@ -21,163 +20,58 @@
 #include <linux/net_tstamp.h>
 #include <unistd.h>
 
+#if defined(__aarch64__)
+_Static_assert(sizeof(struct epoll_event) == 16 && offsetof(struct epoll_event, data) == 8,
+               "unexpected epoll event layout");
+#else
 _Static_assert(sizeof(struct epoll_event) == 12 && offsetof(struct epoll_event, data) == 4,
                "unexpected epoll event layout");
+#endif
 
-static int64_t result(int64_t rc) {
-    return rc < 0 ? -errno : rc;
-}
+// The LP64 cross sysroot predates openat2. Both supported Linux ABIs
+// use the same fixed-size open_how and operation number.
+struct net_open_how { uint64_t flags, mode, resolve; };
+enum { NET_OPENAT2 = 437, NET_BENEATH = 0x08, NET_NO_SYMLINKS = 0x04 };
 
-int64_t hs_net_tcp4(void) {
-    return result(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP));
-}
-
-int64_t hs_net_tcp6(void) {
-    return result(socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP));
-}
-
-int64_t hs_net_nodelay(int fd) {
-    int on = 1;
-    return result(setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on));
-}
-
-int64_t hs_net_v6only(int fd) {
-    int on = 1;
-    return result(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on));
-}
-
-static struct sockaddr_in address4(uint32_t ip, uint16_t port) {
-    return (struct sockaddr_in){
-        .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(ip),
+static int confined(int dir, const char *path, int directory) {
+    const struct net_open_how how = {
+        .flags = O_PATH | O_CLOEXEC | (directory ? O_DIRECTORY : 0),
+        .resolve = NET_BENEATH | NET_NO_SYMLINKS,
     };
+    int pin = syscall(NET_OPENAT2, dir, path, &how, sizeof how);
+    if (pin >= 0) return pin;
+    return errno == ELOOP || errno == ENOTDIR || errno == EXDEV ? -EACCES : -errno;
 }
 
-static struct sockaddr_in6 address6(uint64_t hi, uint64_t lo, uint16_t port) {
-    struct sockaddr_in6 addr = {.sin6_family = AF_INET6, .sin6_port = htons(port)};
-    uint64_t words[] = {htobe64(hi), htobe64(lo)};
-    memcpy(&addr.sin6_addr, words, sizeof words);
-    return addr;
+static int open_parent(int dir, const char *path) {
+    return confined(dir, path, 1);
 }
 
-int64_t hs_net_connect4(int fd, uint32_t ip, uint16_t port) {
-    struct sockaddr_in addr = address4(ip, port);
-    return result(connect(fd, (const struct sockaddr *)&addr, sizeof addr));
+static int open_socket(int family, int kind, int protocol) {
+    return socket(family, kind | SOCK_NONBLOCK | SOCK_CLOEXEC, protocol);
 }
 
-int64_t hs_net_connect6(int fd, uint64_t hi, uint64_t lo, uint16_t port) {
-    struct sockaddr_in6 addr = address6(hi, lo, port);
-    return result(connect(fd, (const struct sockaddr *)&addr, sizeof addr));
+static int accept_child(int fd, struct sockaddr *addr, socklen_t *len) {
+    return accept4(fd, addr, len, SOCK_NONBLOCK | SOCK_CLOEXEC);
 }
 
-int64_t hs_net_pending_error(int fd) {
-    int code;
-    socklen_t len = sizeof code;
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &code, &len)) return -errno;
-    return len == sizeof code ? code : -EIO;
+static uint64_t network_word(uint64_t word) {
+    return htobe64(word);
 }
 
-int64_t hs_net_peer(int fd) {
-    struct sockaddr_storage addr;
-    socklen_t len = sizeof addr;
-    return result(getpeername(fd, (struct sockaddr *)&addr, &len));
-}
-
-int64_t hs_net_send_pair(int fd, const void *a, uint64_t an, const void *b, uint64_t bn) {
-    if (an > SSIZE_MAX || bn > SSIZE_MAX - an) return -EINVAL;
-    struct iovec spans[] = {{(void *)a, an}, {(void *)b, bn}};
-    struct msghdr msg = {.msg_iov = spans, .msg_iovlen = 2};
-    return result(sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL));
-}
-
-int64_t hs_net_recv(int fd, void *out, uint64_t room) {
-    if (room > SSIZE_MAX) return -EINVAL;
-    return result(recv(fd, out, room, MSG_DONTWAIT));
-}
-
-int64_t hs_net_shutdown_write(int fd) {
-    return result(shutdown(fd, SHUT_WR));
-}
-
-_Static_assert(sizeof(struct hs_net_address) == 24 && offsetof(struct hs_net_address, port) == 16 &&
-                   offsetof(struct hs_net_address, family) == 18,
-               "unexpected address layout");
-
-int64_t hs_net_udp4(void) {
-    return result(socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP));
-}
-
-int64_t hs_net_udp6(void) {
-    return result(socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP));
-}
-
-int64_t hs_net_reuse_address(int fd) {
-    int on = 1;
-    return result(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on));
-}
-
-int64_t hs_net_bind4(int fd, uint32_t ip, uint16_t port) {
-    struct sockaddr_in addr = address4(ip, port);
-    return result(bind(fd, (const struct sockaddr *)&addr, sizeof addr));
-}
-
-int64_t hs_net_bind6(int fd, uint64_t hi, uint64_t lo, uint16_t port) {
-    struct sockaddr_in6 addr = address6(hi, lo, port);
-    return result(bind(fd, (const struct sockaddr *)&addr, sizeof addr));
-}
-
-int64_t hs_net_listen(int fd, uint16_t backlog) {
-    return result(listen(fd, backlog));
-}
-
-union endpoint {
-    struct sockaddr any;
-    struct sockaddr_in v4;
-    struct sockaddr_in6 v6;
-};
-
-static int decode(const union endpoint *addr, socklen_t len, struct hs_net_address *out) {
-    if (len == sizeof addr->v4 && addr->any.sa_family == AF_INET) {
-        *out = (struct hs_net_address){.lo = ntohl(addr->v4.sin_addr.s_addr),
-                                       .port = ntohs(addr->v4.sin_port)};
-    } else if (len == sizeof addr->v6 && addr->any.sa_family == AF_INET6) {
-        uint64_t words[2];
-        memcpy(words, &addr->v6.sin6_addr, sizeof words);
-        *out = (struct hs_net_address){.hi = be64toh(words[0]),
-                                       .lo = be64toh(words[1]),
-                                       .port = ntohs(addr->v6.sin6_port),
-                                       .family = 1};
-    } else {
-        return -EAFNOSUPPORT;
+static void read_stamp(const struct cmsghdr *c, struct hs_net_stamp *event) {
+    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPING &&
+        c->cmsg_len >= CMSG_LEN(sizeof(struct scm_timestamping))) {
+        struct scm_timestamping times;
+        memcpy(&times, CMSG_DATA(c), sizeof times);
+        event->sw_sec = times.ts[0].tv_sec;
+        event->sw_nsec = times.ts[0].tv_nsec;
+        event->hw_sec = times.ts[2].tv_sec;
+        event->hw_nsec = times.ts[2].tv_nsec;
     }
-    return 0;
 }
 
-int64_t hs_net_accept(int fd, struct hs_net_address *out) {
-    union endpoint addr;
-    socklen_t len = sizeof addr;
-    int child = accept4(fd, &addr.any, &len, SOCK_NONBLOCK | SOCK_CLOEXEC);
-    if (child < 0) return -errno;
-    int rc = decode(&addr, len, out);
-    if (rc < 0) {
-        close(child);
-        return rc;
-    }
-    return child;
-}
-
-int64_t hs_net_local_address(int fd, struct hs_net_address *out) {
-    union endpoint addr;
-    socklen_t len = sizeof addr;
-    if (getsockname(fd, &addr.any, &len)) return -errno;
-    return decode(&addr, len, out);
-}
-
-int64_t hs_net_peer_address(int fd, struct hs_net_address *out) {
-    union endpoint addr;
-    socklen_t len = sizeof addr;
-    if (getpeername(fd, &addr.any, &len)) return -errno;
-    return decode(&addr, len, out);
-}
+#include "net_posix.inc"
 
 _Static_assert(sizeof(struct hs_net_stamp) == 40 && offsetof(struct hs_net_stamp, seq) == 32,
                "unexpected timestamp layout");
@@ -217,15 +111,7 @@ static int64_t recv_time(int fd, void *out, size_t room, int queue, struct hs_ne
     struct hs_net_stamp event = {.stage = UINT32_MAX};
     if (!(msg.msg_flags & MSG_CTRUNC)) {
         for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPING &&
-                c->cmsg_len >= CMSG_LEN(sizeof(struct scm_timestamping))) {
-                struct scm_timestamping times;
-                memcpy(&times, CMSG_DATA(c), sizeof times);
-                event.sw_sec = times.ts[0].tv_sec;
-                event.sw_nsec = times.ts[0].tv_nsec;
-                event.hw_sec = times.ts[2].tv_sec;
-                event.hw_nsec = times.ts[2].tv_nsec;
-            }
+            read_stamp(c, &event);
             if (queue && ((c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVERR) ||
                           (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_RECVERR)) &&
                 c->cmsg_len >= CMSG_LEN(sizeof(struct sock_extended_err))) {
@@ -249,47 +135,6 @@ int64_t hs_net_recv_stamped(int fd, void *out, uint64_t room, struct hs_net_stam
 
 int64_t hs_net_tx_event(int fd, struct hs_net_stamp *stamp) {
     return recv_time(fd, NULL, 0, 1, stamp);
-}
-
-int64_t hs_net_unix_stream(void) {
-    return result(socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
-}
-
-int64_t hs_net_unix_datagram(void) {
-    return result(socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
-}
-
-static int leaf_ok(const char *name, size_t n) {
-    return n && n < sizeof(((struct sockaddr_un *)0)->sun_path) &&
-           !(n == 1 && name[0] == '.') && !(n == 2 && !memcmp(name, "..", 2)) &&
-           !memchr(name, '/', n) && !memchr(name, 0, n);
-}
-
-static int confined(int dir, const char *path, int directory) {
-    const struct open_how how = {
-        .flags = O_PATH | O_CLOEXEC | (directory ? O_DIRECTORY : 0),
-        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
-    };
-    int pin = syscall(SYS_openat2, dir, path, &how, sizeof how);
-    if (pin >= 0) return pin;
-    return errno == ELOOP || errno == ENOTDIR || errno == EXDEV ? -EACCES : -errno;
-}
-
-int64_t hs_net_unix_parent(int root, const void *path, uint64_t len) {
-    char name[sizeof(((struct sockaddr_un *)0)->sun_path)];
-    if (!len || len >= sizeof name) return -EACCES;
-    memcpy(name, path, len);
-    size_t start = 0;
-    for (size_t i = 0; i <= len; ++i) {
-        if (i == len || name[i] == '/') {
-            if (!leaf_ok(name + start, i - start)) return -EACCES;
-            if (i == len) break;
-            start = i + 1;
-        }
-    }
-    if (!start) return confined(root, ".", 1);
-    name[start - 1] = 0;
-    return confined(root, name, 1);
 }
 
 int64_t hs_net_unix_pin(int parent, const void *leaf, uint64_t len) {
@@ -361,10 +206,6 @@ int64_t hs_net_unix_connect(int fd, int target) {
     struct sockaddr_un addr;
     socklen_t len = pinned_name(target, &addr);
     return result(connect(fd, (const struct sockaddr *)&addr, len));
-}
-
-int64_t hs_net_unix_accept(int fd) {
-    return result(accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC));
 }
 
 int64_t hs_net_unix_send_to(int fd, int target, const void *data, uint64_t len) {
