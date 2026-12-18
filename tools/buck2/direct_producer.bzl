@@ -15,6 +15,17 @@ def _producer(ctx):
         pin = ctx.actions.write("lock.sha256", ctx.attrs.lock_sha256 + "\n")
         views["lock-sha256"] = [DefaultInfo(default_output = pin)]
     ctx.actions.run(command, category = "direct_producer")
+    obj = ctx.actions.declare_output("baseline-fma.o")
+    ctx.actions.run(
+        cmd_args(
+            "/usr/bin/python3", "-IB", ctx.attrs.fma, state, ctx.attrs.lock_sha256 or "",
+            cmd_args(ctx.attrs.llvm[DefaultInfo].default_outputs[0], format = "{}/bin/llvm-nm"),
+            obj.as_output(),
+            hidden = ctx.attrs.sources + ctx.attrs.fma_sources + [ctx.attrs.driver],
+        ),
+        category = "baseline_fma",
+    )
+    views["baseline-fma"] = [DefaultInfo(default_output = obj)]
     return [
         DefaultInfo(default_output = state, sub_targets = views),
         DirectProducerInfo(state = state, lock_sha256 = ctx.attrs.lock_sha256),
@@ -24,6 +35,9 @@ _direct_producer = rule(
     impl = _producer,
     attrs = {
         "driver": attrs.source(),
+        "fma": attrs.source(),
+        "fma_sources": attrs.list(attrs.source()),
+        "llvm": attrs.exec_dep(default = "toolchains//:clang"),
         "sources": attrs.list(attrs.source()),
         "seed": attrs.option(attrs.source(), default = None),
         "shell": attrs.option(attrs.source(), default = None),
@@ -42,6 +56,8 @@ def hirsel_direct_producer(name, binding = None):
     _direct_producer(
         name = name,
         driver = "tools/compiler_cycle/declared.py",
+        fma = "tools/compiler_cycle/baseline_fma.py",
+        fma_sources = ["tools/self-hosting/baseline_fma.hirsel", "tools/self-hosting/fma_leaf.hirsel"],
         sources = native.glob([
             "compiler/hirsel-compiler/*.hirsel",
             "compiler/hirsel-source/*.hirsel",
