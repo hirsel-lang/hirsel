@@ -27,6 +27,8 @@ type Flow {
     // In a function returning a view, locals derived from the declared parameter.
     anchored: List[bool],
     region_name: u32,
+    slot_roots: List[(u64, u64)],
+    lent_record: u32,
     result: Option[source.syntax.TypeId],
     returned: List[u64],
     names: List[u32],
@@ -145,6 +147,8 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
         param_parts: list.new(),
         anchored: list.new(),
         region_name: source.syntax.NO_TOKEN,
+        slot_roots: [],
+        lent_record: NONE,
         result: None,
         returned: list.new(),
         names: list.new(),
@@ -687,7 +691,13 @@ fn walk(
             let from = list.len(w.held)
             let mut through = true
             for s in low(r) .. high(r) {
-                if !statement(m, mut c, mut w, s)? {
+                let outer = w.lent_record
+                if s + 1 == high(r) {
+                    if let Some(last) = x { w.lent_record = lent_callback(m, c, w, s, last) }
+                }
+                let alive = statement(m, mut c, mut w, s)?
+                w.lent_record = outer
+                if !alive {
                     through = false
                     break
                 }
@@ -1101,7 +1111,7 @@ fn moving_call(
         if a.mode == source.syntax.MUT
             && (
                 reader_borrow(m, c, a.value)
-                    || kind != FUNCTION && scoped_reader(m, c, c.types[int.widen(a.value.index)])
+                    || kind != FUNCTION && kind != CALL_VALUE && scoped_reader(m, c, c.types[int.widen(a.value.index)])
             ) {
             return Error(refuse(m, token_of(m, a.value), "cannot replace a scoped borrow"))
         }
@@ -1169,7 +1179,8 @@ fn moving_call(
             || list.len(w.anchored) != 0
                 && ((kind == VARIANT || nested) && a.mode == source.syntax.VIEW
                     || nested && a.mode == source.syntax.PLAIN && scoped_reader(m, c, actual))
-            || kind == VARIANT && a.mode == source.syntax.PLAIN && view_slice(m, c, w, at, value_kind)
+            || kind == VARIANT && a.mode == source.syntax.PLAIN && c.target[at] == 0
+                && view_ok(m, c, w, at) && view_value(m, c, w, a.value)
         // A counted owner takes the entire input. A returned View cannot
         // supply the inferred payload, even when its referent is plain.
         if (kind == HANDLE_TAKE && i == int.widen(c.target[at]) || kind == INTO_BYTES || kind == OF_BYTES || kind == FREEZE_BYTES)
@@ -1386,6 +1397,21 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             w.views[k] = payload || view_value(m, c, w, v)
             w.owning[k] = !payload && (owning_type(m, c, c.local_ty[int.widen(local)])
                 || types.scoped_callable(c.tys, c.local_ty[int.widen(local)])) && !borrowed(m, c, w, v)
+            if let Some(t) = ty {
+                if t.anchor != source.syntax.NO_TOKEN && option_view_item(m, t) != None {
+                    let mut found = false
+                    for j in 0u64 .. int.widen(w.params.len) {
+                        if !list.is_empty(w.anchored) && w.anchored[j] && same_name(m, w.names[j], t.anchor) {
+                            found = true
+                            list.push(mut w.slot_roots, (k, j))
+                        }
+                    }
+                    if !found || !anchored(m, c, w, v) {
+                        return Error(refuse(m, t.anchor, "returned view is not derived from its anchor"))
+                    }
+                    w.anchored[k] = true
+                }
+            }
             if list.len(w.anchored) > 0 && !c.local_mut[int.widen(local)] {
                 let derived = (by_view || !types.plain(m, c.tys, c.field_ty, c.types[at]))
                     && anchored(m, c, w, v)
@@ -1428,6 +1454,9 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             if let Name(..) = source.syntax.expr(m, x) {
                 if c.kind[at] == LOCAL && op == source.syntax.SET {
                     let k = int.widen(c.target[at]) - w.base
+                    if !list.is_empty(w.anchored) && w.anchored[k] && is_view_option(c, target) && !anchored(m, c, w, v) {
+                        return Error(refuse(m, token_of(m, v), "returned view is not derived from its anchor"))
+                    }
                     w.state[k] = LIVE
                     return Ok(true)
                 }
@@ -1472,6 +1501,17 @@ fn result_regions(m: source.syntax.Module, f: source.syntax.Function) -> Result[
     let Some(t) = f.result else { return Ok(roots) }
     let Some((_, _, args)) = named_in(m, f.unit, t) else { return Ok(roots) }
     if args.len == 0 { return Ok(roots) }
+    if let Some((record, anchor)) = compact_carrier(m, f.unit, t) {
+        let g = m.records[int.widen(record)].generics
+        for j in low(f.params) .. high(f.params) {
+            let p = m.params[j]
+            if p.mode == source.syntax.PLAIN && p.ty.anchor != source.syntax.NO_TOKEN
+                && same_name(m, p.ty.anchor, anchor) && compact_name(m, f.unit, p.ty) != None {
+                return Ok([(m.generics[low(g)].name, j - low(f.params))])
+            }
+        }
+        return Error(refuse(m, anchor, "expected a borrowed parameter as the result anchor"))
+    }
     let Some((r, None)) = scoped_record(m, f.unit, t) else { return Ok(roots) }
     if !region_record(m, r) { return Ok(roots) }
     let g = m.records[int.widen(r)].generics
@@ -1648,7 +1688,8 @@ fn derived(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, re
         Name(..) => k == VARIANT || k == LOCAL && w.anchored[int.widen(c.target[at]) - w.base]
             && (!scoped_reader(m, c, c.types[at]) || compact_result(c, c.types[at])
             || int.widen(c.target[at]) - w.base >= int.widen(w.params.len)),
-        Field(base: b, ..) if k == VIEW_FIELD && c.kind[int.widen(b.index)] == LOCAL => {
+        Field(base: b, ..) if (k == VIEW_FIELD || k == FIELD && scoped_reader(m, c, c.types[int.widen(b.index)]))
+            && c.kind[int.widen(b.index)] == LOCAL => {
             w.anchored[int.widen(c.target[int.widen(b.index)]) - w.base]
         }
         Field(base: b, ..) | Index(base: b, ..) => anchored(m, c, w, b),
@@ -1749,7 +1790,7 @@ fn scoped_reader(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
     match c.tys[int.widen(t)] {
         types.RegionParam => true,
         types.CompactRef(region: r, ..) => r == source.syntax.NO_TOKEN,
-        types.RecordOf(i) => m.records[int.widen(i)].is_scoped,
+        types.RecordOf(i) => m.records[int.widen(i)].is_scoped || carrier_instance(m, c, i),
         types.SumOf(i) => m.sums[int.widen(i)].is_scoped,
         types.TupleOf(head: h, rest: r) => scoped_reader(m, c, h) || scoped_reader(m, c, r),
         types.ResultOf(ok: o, err: e) => scoped_reader(m, c, o) || scoped_reader(m, c, e),
@@ -1777,7 +1818,7 @@ fn borrowed_field(m: source.syntax.Module, c: Ctx, t: u32, i: u64) -> bool {
     }
     let def = m.records[int.widen(r)]
     let j = low(def.fields) + i
-    def.is_scoped && (mentions_view(m, m.fields[j].ty)
+    (def.is_scoped || carrier_instance(m, c, r)) && (mentions_view(m, m.fields[j].ty)
         || scoped_reader(m, c, c.field_ty[j])
         || types.scoped_callable(c.tys, c.field_ty[j]))
 }

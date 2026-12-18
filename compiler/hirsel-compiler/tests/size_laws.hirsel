@@ -252,9 +252,21 @@ fn compact_results_keep_the_declared_region_through_wrappers() -> Result[(), ()]
         assert(twins(swap(pass, "x: Item in r", "x: Item"), pass, "expected Item in r, found Item"))
         let patch = "\(decl)\nfn f(r: Region, x: Item, y: Item) -> Result[Option[Item in r], u8] { Ok(None) }\n"
         assert(twins(swap(patch, "in r", "in x"), patch, "unknown region parameter"))
+        let relay = "\(patch)fn g(a: Region, b: Region, x: Item) -> Result[Option[Item in b], u8] { f(b, x, x) }\n"
         assert(twins(
-            swap(patch, "Ok(None)", "f(r, x, y)"), patch, "region result calls require anchor substitution",
+            swap(relay, "f(b, x, x)", "f(a, x, x)"), relay,
+            "expected Result[Option[Item in b], u8], found Result[Option[Item in a], u8]",
         ))
+        assert(twins(
+            swap(relay, "f(b, x, x)", "region local { f(local, x, x) }"), relay,
+            "expected Result[Option[Item in b], u8], found Result[Option[Item in local], u8]",
+        ))
+        let local = "\(patch)fn local(x: Item) { region r { let out = f(r, x, x) } }\n"
+        assert(twins(swap(local, "region r { let out = f(r, x, x) }", "let out = region r { f(r, x, x) }"), local, check.REGION_VALUE))
+        assert(twins(swap(local, "region r { let out = f(r, x, x) }", "let out = loop { region r { break f(r, x, x) } }"), local, check.REGION_VALUE))
+        let reborrow = "\(pass)fn read(item: Item) {}\nfn g(a: Region, b: Region, x: Item in a) { read(x); let _ = f(a, b, x) }\n"
+        if let Error(why) = checked(reborrow) { fail(take why) }
+        assert(twins(swap(reborrow, "f(a, b, x)", "f(b, a, x)"), reborrow, "expected Item in b, found Item in a"))
         let borrow = "\(decl)\nfn read(x: Item) {}\nfn main() -> i64 { 42 }\n"
         assert(twins(
             swap(borrow, "Item) {}", "Item) { let y = clone(x) }"), borrow,
@@ -461,7 +473,7 @@ fn compact_json_matches_borrow_tuple_parts_only_in_place() -> Result[(), ()] {
     let source =
         #|fn both(a: std.json.Json, b: std.json.Json) -> bool {
         #|    match (a, b) {
-        #|        (Num(_), Str(_)) => true,
+        #|        (Num(n), Str(s)) => text.as_string(n) == text.as_string(s),
         #|        (Obj(ms), Obj(ns)) => seq.len(ms) == seq.len(ns),
         #|        _ => false,
         #|    }
@@ -471,10 +483,10 @@ fn compact_json_matches_borrow_tuple_parts_only_in_place() -> Result[(), ()] {
     let names: List[String] = ["std.float", "main"]
     if let Error(why) = lowered(names, ["", clone(source)]) { fail(take why) }
     for (bad, why) in [
-        (swap(source, "Num(_)", "Num(n)"), check.REGION_VALUE),
-        (swap(source, "Str(_)", "Str(s)"), check.REGION_VALUE),
+        (swap(source, "Num(n)", "Num(take n)"), check.REGION_VALUE),
+        (swap(source, "Str(s)", "Str(mut s)"), check.REGION_VALUE),
         (swap(source, "Obj(ms)", "Obj(take ms)"), check.REGION_VALUE),
-        (swap(source, "Num(_)", "take n"), "a pattern cannot take through a view"),
+        (swap(swap(source, "Num(n)", "take n"), "text.as_string(n) == text.as_string(s)", "true"), "a pattern cannot take through a view"),
         (swap(source, "(a, b)", "(take a, b)"), "cannot move out of a scoped reader"),
         (swap(source, "match (a, b)", "let p = (a, b)\n    match p"), "cannot move out of a scoped reader"),
     ] {
@@ -502,7 +514,7 @@ fn compact_projections_respect_module_visibility_and_view_forwarding() -> Result
     for (bad, why) in [
         (swap(source, "identity(x)", "identity(y)"), "returned view is not derived from its anchor"),
         (swap(source, "data.Data", "other.Data"), "pattern does not match Row"),
-        (swap(source, "data.Data", "data.More"), check.REGION_VALUE),
+        (swap(source, "data.Data", "data.More"), "expected an indexed compact span"),
         (swap(source, "Data(xs)", "Data(mut xs)"), check.REGION_VALUE),
     ] {
         let Error(got) = checked_program(names, [clone(lib), clone(bad)]) else { fail(clone(bad)) }
@@ -737,5 +749,156 @@ fn a_view_kept_in_another_slot_freezes_its_owner_for_that_slot() -> Result[(), (
         #|fn f() -> u64 { hold(build()) }
         #|
     assert(checked("\(head)\(generic)") == Error("`items[0]` is viewed"))
+    Ok(())
+}
+
+@test
+fn compact_members_keep_the_document_root() -> Result[(), ()] {
+    let source =
+        #|fn find[in a](xs: IndexedSpan[std.json.Member] in a, key: String) -> Option[View[std.json.Json]] in xs {
+        #|    let mut found: Option[View[std.json.Json]] in xs = None
+        #|    for item in xs {
+        #|        if text.as_string(item.key) == key { found = Some(item.value) }
+        #|    }
+        #|    found
+        #|}
+        #|fn read(x: std.json.Json, y: std.json.Json) -> Option[View[std.json.Json]] in x {
+        #|    let Obj(ms) = x else { return None }
+        #|    let selected: Option[View[std.json.Json]] in x = find(ms, "k")
+        #|    selected
+        #|}
+        #|
+    let names: List[String] = ["std.float", "main"]
+    if let Error(why) = checked_program(names, ["", clone(source)]) { fail(take why) }
+    if let Error(why) = lowered(names, ["", clone(source)]) { fail(take why) }
+    assert(program_twins(names, ["", swap(source, "Obj(ms) = x", "Obj(ms) = y")], ["", clone(source)],
+        "returned view is not derived from its anchor"))
+    Ok(())
+}
+
+@test
+fn compact_matches_cover_the_declared_tags() -> Result[(), ()] {
+    let source =
+        #|@compact(u32) type Item = Empty | Data(Text)
+        #|fn read(x: Item) -> Option[View[String]] in x noalloc {
+        #|    match x { Data(t) => Some(text.as_string(t)), Empty => None }
+        #|}
+        #|
+    assert(twins(swap(source, ", Empty => None", ""), source, "match does not cover every value"))
+    Ok(())
+}
+
+@test
+fn compact_record_results_read_only_the_declared_input() -> Result[(), ()] {
+    let source =
+        #|@compact(u32) type Item { key: Text }
+        #|pub opaque type Lookup[in a] { rows: IndexedSpan[Item] in a, order: List[u32] }
+        #|fn create[in a, in b](xs: IndexedSpan[Item] in a, ys: IndexedSpan[Item] in b) -> Lookup[in a] {
+        #|    Lookup(rows: xs, order: [0u32])
+        #|}
+        #|fn count[in a](x: Lookup[in a]) -> u64 { seq.len(x.rows) }
+        #|fn read(xs: IndexedSpan[Item], ys: IndexedSpan[Item]) -> u64 {
+        #|    let lookup = create(xs, ys)
+        #|    count(lookup)
+        #|}
+        #|
+    if let Error(why) = checked(source) { fail(take why) }
+    assert(twins(swap(source, "rows: xs", "rows: ys"), source, "returned view is not derived from its anchor"))
+    Ok(())
+}
+
+@test
+fn compact_text_compares_bytes_in_the_blob() -> Result[(), ()] {
+    let names: List[String] = ["std.float", "main"]
+    let source =
+        #|fn before(a: std.json.Member, b: std.json.Member) -> bool noalloc {
+        #|    a.key < b.key || a.key == b.key
+        #|}
+        #|
+    if let Error(why) = checked_program(names, ["", clone(source)]) { fail(take why) }
+    if let Error(why) = lowered(names, ["", clone(source)]) { fail(take why) }
+    assert(program_twins(names, ["", swap(source, "a.key < b.key", "a.key < b.value")], ["", clone(source)],
+        "expected Text, found Json"))
+    let program =
+        #|fn same(m: std.json.Member) -> bool noalloc {
+        #|    let Str(t) = m.value else { return false }
+        #|    text.as_string(m.key) == text.as_string(t)
+        #|}
+        #|
+    let raw = clone(string.as_bytes(program))
+    let Ok(take parsed) = check.read_units(take raw, names, [0u64, string.byte_len(program)], 1048576) else { fail("unread") }
+    let mut m = take parsed
+    let c = match check.check(mut m) { Ok(take c) => c, Error(r) => fail(clone(r.message)) }
+    let bodies = match native.bodies(m, c) { Ok(take b) => b, Error(take why) => fail(take why) }
+    // A compact member at offset one. Its key and Str payload are both UTF-8 "á".
+    let blob: Bytes = [0, 2, 0, 0, 0, 195, 161, 4, 2, 0, 0, 0, 195, 161]
+    let mut vm = rn_vm()
+    let h = rn_alloc(mut vm, 24)
+    let reader = rn_alloc(mut vm, 24)
+    rn_store(mut vm, reader, h)
+    rn_store(mut vm, reader + 8, 1)
+    let data = rn_alloc(mut vm, list.len(blob))
+    rn_store(mut vm, h, data)
+    rn_store(mut vm, h + 8, list.len(blob))
+    for i in 0u64 .. list.len(blob) { rn_put_byte(mut vm, data + i, int.widen(blob[i])) }
+    assert(rn_body(mut vm, bodies, 0, [reader]) == Some([1u64]))
+    rn_put_byte(mut vm, data + 13, 162)
+    assert(rn_body(mut vm, bodies, 0, [reader]) == Some([0u64]))
+    rn_free(mut vm, data)
+    rn_free(mut vm, h)
+    rn_free(mut vm, reader)
+    assert(map.len(vm.live) == 0)
+    Ok(())
+}
+
+@test
+fn compact_matches_borrow_explicit_places_together() -> Result[(), ()] {
+    let source =
+        #|type Other = Number(String) | Empty
+        #|fn same(a: Other, b: std.json.Json) -> bool noalloc {
+        #|    match (view a, view b) {
+        #|        (Number(n), Num(t)) => n == text.as_string(t),
+        #|        _ => false,
+        #|    }
+        #|}
+        #|
+    let names: List[String] = ["std.float", "main"]
+    if let Error(why) = checked_program(names, ["", clone(source)]) { fail(take why) }
+    if let Error(why) = lowered(names, ["", clone(source)]) { fail(take why) }
+    assert(program_twins(names, ["", swap(source, "Number(n)", "Number(take n)")], ["", clone(source)],
+        "a pattern cannot take through a view"))
+    let stored = swap(source, "match (view a, view b)", "let p = (view a, view b); match p")
+    let Error(reason) = checked_program(names, ["", take stored]) else { fail("stored a borrowed tuple") }
+    if reason != "cannot move out of a scoped reader" { fail(take reason) }
+    Ok(())
+}
+
+@test
+fn an_inferred_record_argument_cannot_hide_a_local_region() -> Result[(), ()] {
+    let source =
+        #|@compact(u32) type Item { n: u64 }
+        #|type Hold[T] { value: T }
+        #|fn wrap[T](take x: T) -> Hold[T] { Hold(value: take x) }
+        #|fn get(r: Region) -> Option[Item in r] { None }
+        #|fn test() { region r { let out = wrap(get(r)) } }
+        #|
+    if let Error(why) = checked(source) { fail(take why) }
+    let leak = swap(source, "region r { let out = wrap(get(r)) }", "let out = region r { wrap(get(r)) }")
+    let Error(reason) = checked(leak) else { fail("region escaped") }
+    if reason != check.REGION_VALUE { fail(take reason) }
+    Ok(())
+}
+
+@test
+fn generic_calls_check_compact_parameters_against_region_arguments() -> Result[(), ()] {
+    let source =
+        #|@compact(u32) type Item { n: u64 }
+        #|fn consume[T](r: Region, x: Item in r, y: T) {}
+        #|fn test(a: Region, b: Region, x: Item in a) { consume(a, x, true) }
+        #|
+    if let Error(why) = checked(source) { fail(take why) }
+    let leak = swap(source, "consume(a, x, true)", "consume(b, x, true)")
+    let Error(reason) = checked(leak) else { fail("crossed regions") }
+    if reason != "expected Item in b, found Item in a" { fail(take reason) }
     Ok(())
 }

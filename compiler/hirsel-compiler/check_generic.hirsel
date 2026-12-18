@@ -951,7 +951,7 @@ fn substituted(
     bind_generics(m, mut c, g, bound)
     let got = if slot {
         signature_type(m, mut c, unit, id, false)
-    } else if scoped_result(m, unit, id) && id.anchor != source.syntax.NO_TOKEN {
+    } else if scoped_result(m, unit, id) && id.anchor != source.syntax.NO_TOKEN || compact_carrier(m, unit, id) != None {
         signature_type(m, mut c, unit, id, true)
     } else {
         resolve_type(m, mut c, unit, id)
@@ -1001,7 +1001,11 @@ fn callable_shape(
         if let Inferred(..) = source.syntax.type_expr_of(m, written_ty) {
             continue
         }
-        let t = literal_parameter(m, mut c, m.params[low(q) + k])?
+        let p = m.params[low(q) + k]
+        let t = if p.mode == source.syntax.MUT && m.params[low(r) + k].mode == source.syntax.MUT
+            && scoped_record(m, c.unit, p.ty) != None {
+            signature_type(m, mut c, c.unit, p.ty, false)?
+        } else { literal_parameter(m, mut c, p)? }
         unify(m, c, g, mut bound, m.params[low(r) + k].ty, t)
     }
     if let Some(a) = res {
@@ -1013,6 +1017,54 @@ fn callable_shape(
     Ok(())
 }
 
+// A generic lifetime carried by a scoped or compact input has no runtime
+// argument. Do not infer it from a result, or let a type argument stand in for it.
+fn bind_input_regions(
+    m: source.syntax.Module, mut c: Ctx, f: source.syntax.Function, mut bound: List[u32],
+) {
+    for k in low(f.generics) .. high(f.generics) {
+        let g = m.generics[k]
+        if !g.is_region { continue }
+        for j in low(f.params) .. high(f.params) {
+            let p = m.params[j]
+            if let Some((_, root)) = compact_carrier(m, f.unit, p.ty) {
+                if p.mode == source.syntax.PLAIN && same_name(m, root, g.name) {
+                    bound[k - low(f.generics)] = intern(mut c, types.RegionParam)
+                    break
+                }
+            }
+            if p.ty.anchor == source.syntax.NO_TOKEN || !same_name(m, p.ty.anchor, g.name) { continue }
+            if p.mode == source.syntax.PLAIN && compact_name(m, f.unit, p.ty) != None
+                || (p.mode == source.syntax.PLAIN || p.mode == source.syntax.MUT) && scoped_record(m, f.unit, p.ty) != None {
+                bound[k - low(f.generics)] = intern(mut c, types.RegionParam)
+                break
+            }
+        }
+    }
+}
+
+fn call_input(
+    m: source.syntax.Module, mut c: Ctx, f: source.syntax.Function, bound: List[u32],
+    args: source.syntax.Range, i: u64,
+) -> Result[u32, Refusal] {
+    let t = input_type(m, f.params, i)?
+    if t.anchor != source.syntax.NO_TOKEN && m.params[low(f.params) + i].mode == source.syntax.PLAIN {
+        if let Some((name, element)) = compact_name(m, f.unit, t) {
+            // An inferred lifetime accepts any live borrow. A Region
+            // value parameter still requires the caller's exact root.
+            for j in low(f.generics) .. high(f.generics) {
+                if m.generics[j].is_region && same_name(m, m.generics[j].name, t.anchor) {
+                    return Ok(intern(mut c, types.CompactRef(name: name, indexed: element != None, region: source.syntax.NO_TOKEN)))
+                }
+            }
+            if let Some(param) = compact_signature(m, mut c, f, t, false)? {
+                return at_call(m, mut c, f.params, args, param)
+            }
+        }
+    }
+    substituted(m, mut c, f.generics, bound, f.unit, t, true)
+}
+
 fn generic_call(
     m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId,
     index: u32, n: u32, args: source.syntax.Range,
@@ -1022,12 +1074,18 @@ fn generic_call(
     let g = def.generics
     let mut bound: List[u32] = list.new()
     list.fill(mut bound, int.widen(g.len), NONE)
+    if explicit == None {
+        bind_input_regions(m, mut c, def, mut bound)
+    }
     if let Some((r, et)) = explicit {
         if r.len != g.len {
             return Error(refuse(m, et, "expected \(g.len) type arguments, found \(r.len)"))
         }
         for k in 0u64 .. int.widen(g.len) {
             let id = m.type_args[low(r) + k]
+            if m.generics[low(g) + k].is_region {
+                return Error(refuse(m, type_token(m, id), "expected a region argument"))
+            }
             let t = type_argument(m, mut c, c.unit, id)?
             bounded(m, mut c, low(g) + k, t, type_token(m, id))?
             bound[k] = t
@@ -1054,7 +1112,7 @@ fn generic_call(
                 sibling_hint(m, c, p.ty, ps, args, i)
             } else { types.NO_TYPE }
         } else {
-            substituted(m, mut c, g, bound, def.unit, input_type(m, ps, i)?, true)?
+            call_input(m, mut c, def, bound, args, i)?
         }
         let got = if p.mode == source.syntax.MUT {
             mut_arg(m, mut c, args, i)?
@@ -1083,12 +1141,12 @@ fn generic_call(
             let name = token_text(m, m.generics[low(g) + k].name)
             return Error(refuse(m, n, "the call does not fix type parameter `\(name)`"))
         }
-        if explicit == None {
+        if explicit == None && !m.generics[low(g) + k].is_region {
             bounded(m, mut c, low(g) + k, bound[k], n)?
         }
     }
     for i in 0u64 .. int.widen(ps.len) {
-        let pt = substituted(m, mut c, g, bound, def.unit, input_type(m, ps, i)?, true)?
+        let pt = call_input(m, mut c, def, bound, args, i)?
         let a = arg(m, args, i).value
         let got = c.types[int.widen(a.index)]
         let mode = m.params[low(ps) + i].mode
@@ -1101,11 +1159,14 @@ fn generic_call(
     disjoint(m, c, args)?
     let result = match def.result {
         Some(r) => {
-            let mut ty = r
-            if mentions_view(m, ty) {
-                ty.anchor = source.syntax.NO_TOKEN
+            let compact = if r.anchor != source.syntax.NO_TOKEN && mentions_view(m, r) {
+                compact_signature(m, mut c, def, r, true)?
+            } else { None }
+            if let Some(t) = compact { t } else {
+                let mut ty = r
+                if mentions_view(m, ty) { ty.anchor = source.syntax.NO_TOKEN }
+                substituted(m, mut c, g, bound, def.unit, ty, false)?
             }
-            substituted(m, mut c, g, bound, def.unit, ty, false)?
         }
         None => types.UNIT,
     }
