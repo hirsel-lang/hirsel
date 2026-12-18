@@ -122,6 +122,25 @@ fn format_spec(m: source.syntax.Module, t: u32) -> Option[(u8, u64)] {
     Some((if align { first } else { last }, width))
 }
 
+// Only the checked literal at a direct call borrows the destination. Keep
+// its kind on replay so both backends use the same checked helper IDs.
+pub const TAIL_FORMAT: u8 = 150
+
+fn mark_tail_format(m: source.syntax.Module, mut c: Ctx, index: u32, args: source.syntax.Range) {
+    let a = arg(m, args, 1)
+    let Format(..) = source.syntax.expr(m, a.value) else { return }
+    let unit = m.functions[int.widen(index)].unit
+    if m.units[int.widen(unit)].name != "core.bytebuf" || !library_unit(m, unit) { return }
+    let sig = view c.signatures[int.widen(index)]
+    if sig.modes[0] != source.syntax.PLAIN || sig.modes[1] != source.syntax.PLAIN
+        || sig.params[1] != types.STRING || sig.result != types.BOOL { return }
+    let types.RecordOf(r) = c.tys[int.widen(sig.params[0])] else { return }
+    let record = m.records[int.widen(r)]
+    if record.unit == unit && spelled(m, record.name, "Tail") && record.is_scoped {
+        c.kind[int.widen(a.value.index)] = TAIL_FORMAT
+    }
+}
+
 pub type FormatPlan { pieces: List[FormatPiece], init: u32 }
 pub type FormatPiece = FormatLiteral(Bytes) | FormatField(value: source.syntax.ExprId, render: Render)
 pub type Render =
@@ -189,6 +208,7 @@ fn field_render(
     mut c: Ctx,
     a: source.syntax.Arg,
     replay: bool,
+    tail: bool,
 ) -> Result[Render, Refusal] {
     let t = token_of(m, a.value)
     let Some((kind, width)) = format_spec(m, a.label) else {
@@ -246,7 +266,7 @@ fn field_render(
         return Ok(FormatInteger(
             field: option.unwrap_or(field, NONE),
             size: format_helper(m, t, "core.string", "integer_size")?,
-            byte: format_helper(m, t, "core.string", "integer_byte")?,
+            byte: format_helper(m, t, "core.string", if tail { "integer_tail" } else { "integer_byte" })?,
             width: width,
             base: if hex { 16 } else { 10 },
             upper: upper,
@@ -271,6 +291,7 @@ fn plan_format(
     t: u32,
     replay: bool,
 ) -> Result[(), Refusal] {
+    let tail = c.kind[int.widen(id)] == TAIL_FORMAT
     let mut pieces: List[FormatPiece] = list.new()
     let mut i = 0u64
     let mut depth = 0u64
@@ -310,15 +331,67 @@ fn plan_format(
         }
         if depth == 0 {
             if i != int.widen(fields.len) { break }
-            let init = format_helper(m, t, "core.string", "with_capacity")?
+            let init = if tail {
+                format_helper(m, t, "core.bytebuf", "tail_fits")?
+            } else {
+                format_helper(m, t, "core.string", "with_capacity")?
+            }
             map.insert(mut c.formats, id, FormatPlan(pieces: take pieces, init: init))
             return Ok(())
         }
         if i >= int.widen(fields.len) { break }
         let a = arg(m, fields, i)
-        let render = field_render(m, mut c, a, replay)?
+        let render = field_render(m, mut c, a, replay, tail)?
+        if tail {
+            match render {
+                FormatInteger(..) | FormatText | FormatBool(_) => {}
+                _ => return Error(refuse(m, token_of(m, a.value), "this tail field is outside the subset"))
+            }
+        }
         list.push(mut pieces, FormatField(value: a.value, render: take render))
         i += 1
     }
     Error(refuse(m, t, "an interpolated string that does not decode"))
+}
+
+pub const COPY_TAIL: u8 = 151
+
+pub const PUBLISH_TAIL: u8 = 152
+
+fn tail_storage(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    e: source.syntax.ExprId,
+    n: u32,
+    args: source.syntax.Range,
+    kind: u8,
+) -> Result[u32, Refusal] {
+    arity(m, n, args, if kind == COPY_TAIL { 3 } else { 2 })?
+    let raw = intern(mut c, types.ListOf(types.U8))
+    let dst = mut_arg(m, mut c, args, 0)?
+    expect_mut(m, c, arg(m, args, 0).value, dst, raw)?
+    let _ = plain_arg(m, mut c, args, 1, types.U64)?
+    if kind == COPY_TAIL { let _ = view_arg(m, mut c, args, 2, raw)? }
+    disjoint(m, c, args)?
+    c.kind[int.widen(e.index)] = kind
+    Ok(types.UNIT)
+}
+
+fn inline_view_call(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    e: source.syntax.ExprId,
+    n: u32,
+    args: source.syntax.Range,
+) -> Result[u32, Refusal] {
+    arity(m, n, args, 3)?
+    if c.arg != e.index {
+        return Error(refuse(m, n, "an inline byte view requires an immediate borrowing call"))
+    }
+    let t = plain_arg(m, mut c, args, 0, types.NO_TYPE)?
+    if !inline_bytes(c, t) { return Error(refuse(m, n, "expected an inline byte array")) }
+    let _ = plain_arg(m, mut c, args, 1, types.U64)?
+    let _ = plain_arg(m, mut c, args, 2, types.U64)?
+    c.kind[int.widen(e.index)] = INLINE_VIEW
+    Ok(intern(mut c, types.ListOf(types.U8)))
 }

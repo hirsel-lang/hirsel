@@ -42,6 +42,7 @@ fn prepare_piece(
     mut w: Writer,
     part: check.FormatPiece,
     input: u32,
+    tail: bool,
 ) -> Result[Prepared, Issue] {
     let mut value = input
     let mut writer = check.NONE
@@ -50,8 +51,8 @@ fn prepare_piece(
     let mut text_len = check.NONE
     let size = match view part {
         check.FormatLiteral(data) => {
-            raw = true
-            literal(mut w, types.U64, list.len(data))?
+            raw = !tail
+            if tail { string_length(mut w, ids, input)? } else { literal(mut w, types.U64, list.len(data))? }
         },
         check.FormatField(value: x, render: render) => match view render {
             check.FormatText => string_length(mut w, ids, value)?,
@@ -176,14 +177,7 @@ fn copy_piece(
         word_at(mut w, src, zero, types.U8)?
     }
     let dst = declared_place(mut w, 1, header, ids.text)
-    let to = word_at(mut w, dst, at, types.U8)?
-    copy_steps(mut w, ids, p.size)?
-    op(mut w, 24)
-    id(mut w, to)
-    id(mut w, from)
-    byte(mut w, 1)
-    id(mut w, p.size)
-    byte(mut w, 1)
+    copy_range(ids, mut w, dst, at, from, p.size)?
     jump_to(mut w, done)
     Ok(())
 }
@@ -227,6 +221,7 @@ fn formatted(
     ids: Indices,
     mut w: Writer,
     x: source.syntax.ExprId,
+    sink: Option[(u32, u32)],
 ) -> Result[u32, Issue] {
     let Some(plan) = map.get(c.formats, x.index) else {
         return Error(Expression(x.index))
@@ -240,11 +235,23 @@ fn formatted(
                 let Some(number) = map.get(ids.literals, (x.index, i)) else {
                     return Error(Expression(x.index))
                 }
-                let data = pointer(mut w, ids.raw_text[int.widen(number)])
-                op(mut w, 1)
-                id(mut w, data)
-                id(mut w, number)
-                data
+                if sink != None {
+                    let header = declared_slot(mut w, ids.text, 24)
+                    let size = ids.lengths[int.widen(number)]
+                    let _ = literal(mut w, types.U64, size)?
+                    op(mut w, 52)
+                    id(mut w, header)
+                    byte(mut w, 4)
+                    id(mut w, number)
+                    operand_bits(mut w, size)
+                    address_of(mut w, header, ids.text)
+                } else {
+                    let data = pointer(mut w, ids.raw_text[int.widen(number)])
+                    op(mut w, 1)
+                    id(mut w, data)
+                    id(mut w, number)
+                    data
+                }
             },
             check.FormatField(value: v, render: render) => {
                 let value = expression(m, c, ids, mut w, v)?
@@ -266,9 +273,24 @@ fn formatted(
     let mut total = literal(mut w, types.U64, 0)?
     let mut parts: List[Prepared] = list.new()
     for i in 0u64 .. list.len(plan.pieces) {
-        let p = prepare_piece(c, ids, mut w, plan.pieces[i], values[i])?
+        let p = prepare_piece(c, ids, mut w, plan.pieces[i], values[i], sink != None)?
         total = binary(mut w, source.syntax.ADD, types.U64, total, p.size)?
         list.push(mut parts, p)
+    }
+    if let Some((tail, put)) = sink {
+        step(mut w)
+        let fits = render_call(c, ids, mut w, plan.init, [tail, total])?
+        let write = block(mut w)
+        let done = block(mut w)
+        split(mut w, fits, write, done)
+        start(mut w, write, 0)
+        for p in parts {
+            let writer = if p.writer == check.NONE { put } else { p.writer }
+            let _ = render_call(c, ids, mut w, writer, [tail, p.value])?
+        }
+        jump_to(mut w, done)
+        release_text(mut w, mark)
+        return Ok(fits)
     }
     let zero = literal(mut w, types.U64, 0)?
     let header = render_call(c, ids, mut w, plan.init, [total])?
@@ -295,4 +317,101 @@ fn formatted(
     let _ = list.pop(mut w.owned_text)
     release_text(mut w, mark)
     Ok(header)
+}
+
+fn copy_range(ids: Indices, mut w: Writer, dst: u32, at: u32, from: u32, count: u32) -> Result[(), Issue] {
+    let to = word_at(mut w, dst, at, types.U8)?
+    copy_steps(mut w, ids, count)?
+    op(mut w, 24)
+    id(mut w, to)
+    id(mut w, from)
+    byte(mut w, 1)
+    id(mut w, count)
+    byte(mut w, 1)
+    Ok(())
+}
+
+fn tail_storage(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    kind: u8,
+) -> Result[u32, Issue] {
+    let k = check.low(args)
+    let to = mutable_place(m, c, ids, mut w, m.args[k].value)?
+    let dst = address_of(mut w, to, 0)
+    let at = expression(m, c, ids, mut w, m.args[k + 1].value)?
+    if kind == check.PUBLISH_TAIL {
+        step(mut w)
+        let cap = byte_capacity(mut w, ids, dst)?
+        let fits = binary(mut w, source.syntax.LE, types.U64, at, cap)?
+        invariant(mut w, fits)
+        let base = declared_place(mut w, 1, dst, 0)
+        let len = place(mut w, 2, base, Some(1), types.U64)?
+        write(mut w, len, at)
+        return Ok(check.NONE)
+    }
+    let data = expression(m, c, ids, mut w, m.args[k + 2].value)?
+    step(mut w)
+    let src = declared_place(mut w, 1, data, 0)
+    let count = header_word(mut w, src, 1)?
+    let zero = literal(mut w, types.U64, 0)?
+    let payload = block(mut w)
+    let done = block(mut w)
+    let any = binary(mut w, source.syntax.NE, types.U64, count, zero)?
+    split(mut w, any, payload, done)
+    start(mut w, payload, 0)
+    let cap = byte_capacity(mut w, ids, dst)?
+    let _ = range_end(mut w, at, count, cap, false)?
+    let src_base = declared_place(mut w, 1, data, 0)
+    let from = word_at(mut w, src_base, zero, types.U8)?
+    let base = declared_place(mut w, 1, dst, 0)
+    copy_range(ids, mut w, base, at, from, count)?
+    jump_to(mut w, done)
+    Ok(check.NONE)
+}
+
+fn byte_slice(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let k = check.low(args)
+    let x = m.args[k].value
+    let t = c.types[int.widen(x.index)]
+    let src = expression(m, c, ids, mut w, x)?
+    let lo = expression(m, c, ids, mut w, m.args[k + 1].value)?
+    let hi = expression(m, c, ids, mut w, m.args[k + 2].value)?
+    step(mut w)
+    let n = if let Some((_, count)) = types.inline_parts(c.tys, t) {
+        literal(mut w, types.U64, count)?
+    } else {
+        let header = declared_place(mut w, 1, src, 0)
+        header_word(mut w, header, 1)?
+    }
+    let ordered = binary(mut w, source.syntax.LE, types.U64, lo, hi)?
+    let within = binary(mut w, source.syntax.LE, types.U64, hi, n)?
+    let valid = combine(mut w, 7, types.BOOL, ordered, within)?
+    let yes = block(mut w)
+    let no = block(mut w)
+    split(mut w, valid, yes, no)
+    start(mut w, no, 0)
+    end(mut w, 69)
+    byte(mut w, 1)
+    failure_edge(mut w)
+    start(mut w, yes, 0)
+    let Some(layout) = declared(c, ids, t) else { return Error(Layout(t)) }
+    let base = declared_place(mut w, 1, src, layout.row)
+    let dst = declared_slot(mut w, 0, 24)
+    op(mut w, 52)
+    id(mut w, dst)
+    byte(mut w, 2)
+    id(mut w, base)
+    id(mut w, lo)
+    id(mut w, hi)
+    Ok(address_of(mut w, dst, 0))
 }
