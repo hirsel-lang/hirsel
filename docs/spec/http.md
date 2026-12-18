@@ -921,7 +921,7 @@ pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identi
 origins that are shown a client certificate and origins that are shown none. An identity
 belongs to the pool, as its Net and Trust do. `Fetch`, `Call`, `upload`, `Client` and
 `Endpoint` carry none, so no request chooses, adds or withholds one. It stands beside
-`pool` as `tls.connect_presenting` stands beside `tls.connect`
+`pool` as `tls.connect_presenting_profiled` stands beside `tls.connect_profiled`
 ([TLS-1](tls.md#tls-1-client-handshake), client certificates).
 
 - **Entry.** `names` is a comma-separated list of
@@ -936,7 +936,7 @@ belongs to the pool, as its Net and Trust do. `Fetch`, `Call`, `upload`, `Client
   pattern that covers its host, with the host normalised as TLS-1's verification name. An
   exact name comes before a wildcard, and a longer wildcard before a shorter one. The port
   takes no part: the `Tls` and `Connect` rules of `n` bound the ports. With an entry the
-  dial is `tls.connect_presenting` with its chain and key. With none it is `tls.connect`.
+  dial is `tls.connect_presenting_profiled` with its chain and key. With none it is `tls.connect_profiled`. Both pool dials select `PublicWeb1`.
   An `http` origin has no handshake and no identity.
 - **Authority.** Selection grants nothing. Every presenting dial passes TLS-1's checks
   before issue, including the `Tls` rule and the key's `mtls_client_id` pattern for the
@@ -1002,7 +1002,7 @@ laws](tls.md#laws) signs the client leaf `alpha.test`, and the pool holds one en
 *Build slices.* Both depend on TLS-1's handshake slice.
 
 1. **The presenting connection.** The internal TLS open that takes a chain and key and
-   calls `tls.connect_presenting`, and the dial's choice between it and the plain open.
+   calls `tls.connect_presenting_profiled`, and the dial's choice between it and the plain open.
    Law: FE18's covered-name case. Small.
 2. **The table.** `Identity`, `pool_presenting`, `PoolError.Identity`, construction
    narrowing, selection, the idle key and the construction charge, with `pool` as the

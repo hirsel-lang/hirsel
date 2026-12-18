@@ -26,15 +26,16 @@ field for binary keys. It refuses an empty key or a duplicate field.
 `dial(net, address, authority, clock, request, deadline_ns)` connects to a
 numeric `Addr` under the caller's Net grant and writes the first request
 head. `attach` takes an already connected socket and writes the same head.
-`https(net, address, authority, name, trust, clock, request, deadline_ns)`
+`https(net, address, authority, name, trust, profile, clock, request, deadline_ns)`
 also verifies the TLS peer for `name` under the supplied `trust` policy and
-offers HTTP/1.1 through ALPN. The address, Host authority and TLS verification
+offers HTTP/1.1 through ALPN. The caller supplies the TLS profile. A profile
+mismatch closes the socket before any HTTP bytes are sent. The address, Host authority and TLS verification
 name are explicit. Both transports return the same `Connection`.
 `open(net, address, authority, clock, deadline_ns)`,
-`open_tls(net, address, authority, name, trust, clock, deadline_ns)` and
-`open_presenting(net, address, authority, name, trust, chain, key, clock, deadline_ns)`
+`open_tls(net, address, authority, name, trust, profile, clock, deadline_ns)` and
+`open_presenting(net, address, authority, name, trust, profile, chain, key, clock, deadline_ns)`
 return an idle connection before sending a request. `open_presenting` is `open_tls`
-that presents `chain` and proves `key` (`tls.connect_presenting`).
+that presents `chain` and proves `key` (`tls.connect_presenting_profiled`).
 `start(mut connection, request, deadline_ns)` writes another request on a
 reusable connection. `start_continue` writes the same head with
 `Expect: 100-continue` for a `Fixed(n)` body with n > 0 or a chunked one, and
