@@ -20,7 +20,114 @@ fn parity_laws(cases: &[(&str, &str)]) {
     body_laws(cases, false);
 }
 
+fn stale_borrows() {
+    let owner = r#"core v1
+type t0 = own "app@1/main/Cell" { x: u64 }
+pointee p0 = node box t0
+pointee p1 = place u64
+sig g0 = (own p0) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 : u64
+  addr a1 = v2 : u64
+b0(v0: ptr p0):
+  v1: u64 = const 8
+  address a0
+  v2: ptr p1 = pointer a0
+  ORDER
+  return
+}
+"#;
+    let live = "address a1\n  v3: u64 = read a1\n  free v0 charge v1";
+    let stale = "free v0 charge v1\n  address a1\n  v3: u64 = read a1";
+    let edge = |order: &str| {
+        owner.replace(
+            "ORDER",
+            &format!(
+                "jump b1(v0)\nb1(v4: ptr p0):\n  {}",
+                order.replace("v0", "v4")
+            ),
+        )
+    };
+    let holder = r#"core v1
+type t0 = own "app@1/main/Cell" { x: u64 }
+type t1 = own "app@1/main/Holder" { b: box t0 }
+pointee p0 = node box t0
+sig g0 = (&take t1) -> (u64)
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 : t1
+  addr a1 = v0 field 0 : ptr p0
+  addr a2 = v1 field 0 : u64
+b0(v0: ptr(place t1)):
+  address a0
+  address a1
+  v1: ptr p0 = read a1
+  address a2
+  ORDER
+  return v2
+}
+"#;
+    let carrier = r#"core v1
+type t0 = own "app@1/main/List" { items: seq u64 }
+sig g0 = (&mut t0, u64, u64) -> ()
+pointee p0 = storage seq u64
+pointee p1 = place u64
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref index v1 : u64
+  addr a2 = v0 : t0
+  addr a3 = v5 : u64
+b0(v0: ptr(place t0), v1: u64, v2: u64):
+  address a0
+  v3: u64 = read a0
+  v4: bool = lt v1, v3
+  branch v4, b1, b2
+b1:
+  address a1
+  v5: ptr p1 = pointer a1
+  address a2
+  address a3
+  ORDER
+  return
+b2:
+  return
+}
+"#;
+    let grow = "v6: ptr p0, v7: u64 = grow a2 align 8 charge v2 capacity v2 moved v3 refund v2";
+    parity_laws(&[
+        (&owner.replace("ORDER", live), ""),
+        (
+            &owner.replace("ORDER", stale),
+            "f0: b0: v2: a borrow used where its place may have died",
+        ),
+        (&edge(live), ""),
+        (
+            &edge(stale),
+            "f0: b1: v2: a borrow used where its place may have died",
+        ),
+        (
+            &holder.replace("ORDER", "v2: u64 = read a2\n  drop a0 t1"),
+            "",
+        ),
+        (
+            &holder.replace("ORDER", "drop a0 t1\n  v2: u64 = read a2"),
+            "f0: b0: v1: a borrow used where its place may have died",
+        ),
+        (
+            &carrier.replace("ORDER", &format!("store a3, v2\n  {grow}")),
+            "",
+        ),
+        (
+            &carrier.replace("ORDER", &format!("{grow}\n  store a3, v2")),
+            "f0: b1: v5: a borrow used where its place may have died",
+        ),
+    ]);
+}
+
 pub(super) fn owner_and_writer_modes() {
+    stale_borrows();
     let owner = r#"core v1
 type t0 = own "app@1/main/Leaf" { x: u64 }
 pointee p0 = node box t0

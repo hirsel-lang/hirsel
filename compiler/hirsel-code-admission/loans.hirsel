@@ -1,0 +1,154 @@
+// Rows describe borrowed pointer values. Column zero remembers a stale
+// path through a join. Other columns name the pointer on which the
+// borrow depends. Bit 1 follows the base, bit 2 goes through storage
+// that may move when a carrier grows.
+fn index_loans(raw: Bytes, b: LocalBody, mut p: Places, mut d: Debit) -> Result[(), AdmissionError] {
+    for inst in b.instructions {
+        if inst.opcode != 12 && inst.opcode != 18 { continue }
+        let r = view inst.operands.refs
+        let result: u64 = int.widen(r[0].id)
+        if b.lanes[result] != 12 { continue }
+        let place = view p.addresses[int.widen(r[1].id)]
+        let Some(v) = place.base else { continue }
+        if inst.opcode == 12 && ((!place.holder && !place.data_word) || raw[r[1].end] == 1) { continue }
+        if list.is_empty(p.borrowers) {
+            let n = list.len(b.values)
+            charge(mut d, n*16)?
+            p.borrowers = zeros(n)
+            p.lenders = zeros(n)
+        }
+        p.lenders[int.widen(v)] = 1
+        p.borrowers[result] = 1
+    }
+    if list.is_empty(p.borrowers) { return Ok(()) }
+    // Only the two endpoints and the parameters that can receive
+    // them participate. Unrelated pointers cost no per-block space.
+    let mut changed = true
+    while changed {
+        changed = false
+        for edge in b.edges {
+            let refs = view edge.refs
+            let params = view b.blocks[int.widen(refs[0].id)].params.refs
+            if list.len(refs) != list.len(params)+1 { continue }
+            for i in 0u64 .. list.len(params) {
+                let src: u64 = int.widen(refs[i+1].id)
+                let dst: u64 = int.widen(params[i].id)
+                if p.borrowers[src] != 0 && p.borrowers[dst] == 0 {
+                    p.borrowers[dst] = 1
+                    changed = true
+                }
+                if p.lenders[src] != 0 && p.lenders[dst] == 0 {
+                    p.lenders[dst] = 1
+                    changed = true
+                }
+            }
+        }
+    }
+    for i in 0u64 .. list.len(b.values) {
+        if p.borrowers[i] != 0 {
+            p.loan_count += 1
+            p.borrowers[i] = p.loan_count
+        }
+        if p.lenders[i] != 0 {
+            p.cols += 1
+            p.lenders[i] = p.cols
+        }
+    }
+    Ok(())
+}
+
+fn loan_expired(p: Places, now: Flow, v: u64) -> bool {
+    if p.cols == 0 || p.borrowers[v] == 0 { return false }
+    now.loans[(p.borrowers[v]-1)*(p.cols+1)] != 0
+}
+
+fn end_loans(p: Places, mut now: Flow, value: u64, mask: u8) {
+    if p.cols == 0 { return }
+    let id = p.lenders[value]
+    if id == 0 { return }
+    for i in 0u64 .. p.loan_count {
+        let start = i*(p.cols+1)
+        if (now.loans[start+id] & mask) != 0 { now.loans[start] = 1 }
+    }
+}
+
+fn loan_effect(raw: Bytes, b: LocalBody, p: Places, inst: Instruction, results: List[Reference], mut now: Flow) {
+    if p.cols == 0 { return }
+    let width = p.cols+1
+    let r = view inst.operands.refs
+    let t = inst.opcode
+    for result in results {
+        let k = p.borrowers[int.widen(result.id)]
+        if k != 0 { list.fill_slice(mut now.loans, (k-1)*width, width, 0u8) }
+    }
+    if t == 18 || t == 12 {
+        let dest = p.borrowers[int.widen(r[0].id)]
+        if dest == 0 { return }
+        let place = view p.addresses[int.widen(r[1].id)]
+        let Some(v) = place.base else { return }
+        let src = p.lenders[int.widen(v)]
+        let at = (dest-1)*width
+        let from = p.borrowers[int.widen(v)]
+        if from != 0 {
+            let via = (from-1)*width
+            for j in 1u64 .. width { now.loans[at+j] = now.loans[via+j] }
+        }
+        now.loans[at+src] = if place.indirect || place.data_word { 2u8 } else { 1u8 }
+        return
+    }
+    if t != 31 && t != 23 && t != 38 && t != 56 && t != 57 && t != 58 && t != 59 { return }
+    for arg in r {
+        if arg.kind != AddressRef || (t == 57 && arg.start != r[0].start) { continue }
+        let a = view b.addresses[int.widen(arg.id)]
+        let base = view a.refs[0]
+        if base.kind != ValueRef || raw[base.end] != 0 { continue }
+        let mask = if t == 31 || (t == 56 && arg.start == r[1].start) { 3u8 } else { 2u8 }
+        end_loans(p, mut now, int.widen(base.id), mask)
+    }
+}
+
+// Read both borrower and owner arguments from the pre-edge state.
+// Owner moves rename columns without ending the underlying lifetime.
+fn loan_edge(p: Places, modes: List[PointerMode], now: Flow, mut next: Flow, e: List[Reference], params: List[Reference]) {
+    if p.cols == 0 || list.is_empty(params) { return }
+    let width = p.cols+1
+    for i in 0u64 .. list.len(params) {
+        let dest = p.borrowers[int.widen(params[i].id)]
+        if dest == 0 { continue }
+        let src = p.borrowers[int.widen(e[i+1].id)]
+        if src == 0 {
+            list.fill_slice(mut next.loans, (dest-1)*width, width, 0u8)
+            continue
+        }
+        let start = (src-1)*width
+        list.copy_from_slice(mut next.loans, (dest-1)*width, list.slice(now.loans, start, start+width))
+    }
+    for i in 0u64 .. list.len(params) {
+        let v: u64 = int.widen(params[i].id)
+        if modes[v] != Owner || p.lenders[v] == 0 { continue }
+        let incoming = p.lenders[int.widen(e[i+1].id)]
+        let dest = p.lenders[v]
+        for j in 0u64 .. p.loan_count {
+            let at = j*width
+            // Preserve the original low bits until all moves have read them.
+            let prior = if incoming == 0 { 0u8 } else { next.loans[at+incoming] & 3 }
+            next.loans[at+dest] = (next.loans[at+dest] & 3) | (prior << 2)
+        }
+    }
+    for i in 0u64 .. list.len(params) {
+        let v: u64 = int.widen(e[i+1].id)
+        if modes[v] != Owner || p.lenders[v] == 0 { continue }
+        for j in 0u64 .. p.loan_count {
+            let k = j*width+p.lenders[v]
+            next.loans[k] = next.loans[k] & 12
+        }
+    }
+    for param in params {
+        let v: u64 = int.widen(param.id)
+        if modes[v] != Owner || p.lenders[v] == 0 { continue }
+        for j in 0u64 .. p.loan_count {
+            let k = j*width+p.lenders[v]
+            next.loans[k] = next.loans[k] >> 2
+        }
+    }
+}
