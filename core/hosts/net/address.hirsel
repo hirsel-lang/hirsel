@@ -1,0 +1,117 @@
+type Decision: key = Missing | NotPublic | CheckLocal | Permit
+
+fn covers(direction: NetDirection, wanted: NetDirection) -> bool noalloc {
+    match (direction, wanted) {
+        (Connect, Connect) | (Listen, Listen) | (UdpBind, UdpBind) | (UdpSend, UdpSend) => true,
+        _ => false,
+    }
+}
+
+fn binding(direction: NetDirection) -> bool noalloc {
+    match direction {
+        Listen | UdpBind => true,
+        _ => false,
+    }
+}
+
+fn usable(direction: NetDirection, ip: Ip) -> bool noalloc {
+    if std.net.unmap_v4(ip) != ip {
+        return false
+    }
+    if let V6(a, _, _, _, _, _, _, _) = ip {
+        if a >> 6 == 0x3fa {
+            return false
+        }
+    }
+    if let UdpSend = direction {
+        if ip == V4(255, 255, 255, 255) {
+            return false
+        }
+    }
+    true
+}
+
+// Rows have passed launch or narrowing validation. A public match cannot
+// decide the request until all unrestricted rows have been considered.
+fn preflight(rules: List[Rule], direction: NetDirection, addr: Addr) -> Decision noalloc {
+    let bind = binding(direction)
+    let unspecified = addr.ip == std.net.UNSPECIFIED_V4 || addr.ip == std.net.UNSPECIFIED_V6
+    if (unspecified && !bind) || !usable(direction, addr.ip) {
+        return Missing
+    }
+    let mut restricted = false
+    for row in rules {
+        let Rule(dir: dir, prefix: prefix, bits: bits, ports: ports, reach: reach) = row else {
+            continue
+        }
+        if !covers(dir, direction) || (unspecified && bits != 0) {
+            continue
+        }
+        if bind && addr.port == 0 {
+            if ports.1 == 0 {
+                continue
+            }
+        } else if addr.port < ports.0 || addr.port > ports.1 {
+            continue
+        }
+        let Some(p) = std.net.prefix(addr.ip, bits) else {
+            continue
+        }
+        if std.net.network(p) != prefix {
+            continue
+        }
+        match reach {
+            Any => return Permit,
+            Public => {
+                restricted = true
+            }
+        }
+    }
+    if !restricted {
+        return Missing
+    }
+    match net.class(addr.ip) {
+        Public => CheckLocal,
+        _ => NotPublic,
+    }
+}
+
+// The probe borrows one settled address snapshot for the whole decision.
+fn remote(ip: Ip, local: scoped fn(Ip) -> Result[bool, ()]) -> bool {
+    let Ok(false) = local(ip) else {
+        return false
+    }
+    let embedded = match ip {
+        V6(0x64, 0xff9b, 0, 0, 0, 0, g, h) => pair(g, h),
+        V6(0x2002, b, c, _, _, _, _, _) => pair(b, c),
+        V6(0x2001, 0, c, d, _, _, g, h) => {
+            let Ok(false) = local(std.net.from_v4_bits(pair(c, d))) else {
+                return false
+            }
+            ~pair(g, h)
+        },
+        _ => return true,
+    }
+    let Ok(false) = local(std.net.from_v4_bits(embedded)) else {
+        return false
+    }
+    true
+}
+
+fn connect[S](
+    grant: Grant,
+    addr: Addr,
+    local: scoped fn(Ip) -> Result[bool, ()],
+    issue: scoped fn(Addr) -> Result[S, NetError],
+) -> Result[S, NetError] {
+    match preflight(grant.rules, Connect, addr) {
+        Missing | NotPublic => return Error(Denied),
+        CheckLocal => {
+            if !remote(addr.ip, local) {
+                return Error(Denied)
+            }
+        }
+        Permit => (),
+    }
+    issue(addr)
+}
