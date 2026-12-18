@@ -408,7 +408,3 @@ fn text(path: &Path) -> Result<&str, Error> {
 pub(super) fn relative(path: &str) -> io::Result<()> {
     call::<Result<(), String>>((0u8, path)).map_err(io::Error::other)
 }
-
-pub(super) fn binding(name: &str) -> io::Result<()> {
-    call::<Result<(), String>>((1u8, name)).map_err(io::Error::other)
-}
