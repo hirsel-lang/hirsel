@@ -187,13 +187,21 @@ pub fn instances(
     root: u32,
     limit: InstanceLimit,
 ) -> Result[List[Identity], InstanceStop] {
-    if list.len(c.body_nodes) != list.len(m.functions) || int.widen(root) >= list.len(m.functions) {
+    reachable_nodes(m, c.body_nodes, c.kind, c.target, c.formats, root, limit)
+}
+
+fn reachable_nodes(
+    m: source.syntax.Module, bodies: List[Option[check.BodyNodes]],
+    kind: List[u8], targets: List[u32], formats: Map[u32, check.FormatPlan],
+    root: u32, limit: InstanceLimit,
+) -> Result[List[Identity], InstanceStop] {
+    if list.len(bodies) != list.len(m.functions) || int.widen(root) >= list.len(m.functions) {
         return Error(Invalid("expected a checked entry"))
     }
     let mut keys: List[Option[Identity]] = list.new()
     let mut rows: Map[Bytes, u64] = map.new()
     for i in 0u64 .. list.len(m.functions) {
-        let Some(nodes) = view c.body_nodes[i] else {
+        let Some(nodes) = view bodies[i] else {
             list.push(mut keys, None)
             continue
         }
@@ -207,10 +215,10 @@ pub fn instances(
     let Some(entry) = view keys[int.widen(root)] else { return Error(Invalid("unknown entry")) }
     collect_instances([clone(entry)], limit, scoped fn(key: Identity) -> Result[List[Identity], InstanceStop] {
         let Some(i) = map.get(index, identity_key(key)) else { return Error(Incomplete(clone(key))) }
-        let Some(nodes) = view c.body_nodes[i] else { return Error(Incomplete(clone(key))) }
+        let Some(nodes) = view bodies[i] else { return Error(Incomplete(clone(key))) }
         if m.functions[i].body.index == source.syntax.NO_BODY { return Error(Incomplete(clone(key))) }
         let mut children: List[Identity] = list.new()
-        for target in references(c.kind, c.target, c.formats, nodes) {
+        for target in references(kind, targets, formats, nodes) {
             let j: u64 = int.widen(target)
             if j >= list.len(keys) { return Error(Invalid("unknown function reference")) }
             let Some(child) = view keys[j] else { return Error(Incomplete(clone(key))) }
@@ -330,17 +338,67 @@ pub fn rebind_finding(m: source.syntax.Module, anchor: FindingAnchor) -> Option[
 /// Diagnostic eligibility by function row, never a runnable partial program.
 pub type Observation {
     diagnosis: check.RevisionDiagnosis,
-    refusals: List[(u64, check.Refusal)],
+    refusals: List[(check.RefusedItem, check.Refusal)],
     emits: List[bool]
 }
 
 pub fn inspect(mut s: check.Session, mut m: source.syntax.Module) -> Result[Observation, check.Refusal] {
     let (take product, take diag) = check.session_product(mut s, mut m, None, true)?
+    Ok(observe(m, take product, take diag))
+}
+
+// The current request owns its graph. Traverse only the requested closure,
+// retaining declaration diagnostics even on a successful traversal.
+pub fn inspect_reach(
+    mut s: check.Session, mut m: source.syntax.Module, root: u32, limit: InstanceLimit,
+) -> Result[(Observation, Result[List[Identity], InstanceStop]), check.Refusal] {
+    let (take product, take diag) = check.session_product(mut s, mut m, None, true)?
+    let reach = match view product {
+        check.Accepted(c) => instances(m, c, root, limit),
+        check.Rejected(kind: k, target: t, formats: f, bodies: b, ..) => reachable_nodes(m, b, k, t, f, root, limit),
+    }
+    Ok((observe(m, take product, take diag), take reach))
+}
+
+// Alias expansion can report the declaration's own missing name in every
+// consuming signature or local. Those consumers are still blocked. Only
+// suppress repetitions of the exact same declaration finding in this read.
+fn distinct_refusals(
+    m: source.syntax.Module, take rows: List[(check.RefusedItem, check.Refusal)],
+) -> List[(check.RefusedItem, check.Refusal)] {
+    let mut aliases: Map[(u32, u32), u64] = map.new()
+    for i in 0u64 .. list.len(rows) {
+        let check.AliasItem(a) = rows[i].0 else { continue }
+        let at = rows[i].1.span
+        // Every alias in a chain can reach the same failure. The declaring
+        // alias has the last name token before that site.
+        let name = m.aliases[a].name
+        if source.syntax.token(m, name).span.start >= at.start { continue }
+        if let Some(j) = map.get(aliases, (at.start, at.len)) {
+            if let check.AliasItem(b) = rows[j].0 {
+                if m.aliases[b].name > name { continue }
+            }
+        }
+        map.insert(mut aliases, (at.start, at.len), i)
+    }
+    if map.len(aliases) == 0 { return take rows }
+    let mut out: List[(check.RefusedItem, check.Refusal)] = list.new()
+    for i in 0u64 .. list.len(rows) {
+        let at = rows[i].1.span
+        if let Some(j) = map.get(aliases, (at.start, at.len)) {
+            if i != j && rows[i].1.finding == rows[j].1.finding { continue }
+        }
+        list.push(mut out, clone(rows[i]))
+    }
+    take out
+}
+
+fn observe(m: source.syntax.Module, take product: check.SessionProduct, take diag: check.RevisionDiagnosis) -> Observation {
     let mut emits: List[bool] = list.new()
     match take product {
         check.Accepted(take c) => {
             for nodes in c.body_nodes { list.push(mut emits, option.is_some(nodes)) }
-            Ok(Observation(diagnosis: take diag, refusals: list.new(), emits: take emits))
+            Observation(diagnosis: take diag, refusals: list.new(), emits: take emits)
         }
         check.Rejected(refusals: take rows, kind: take kind, target: take target, formats: take formats, bodies: take bodies) => {
             // Use the same edges as reach, including function values, format
@@ -351,7 +409,6 @@ pub fn inspect(mut s: check.Session, mut m: source.syntax.Module) -> Result[Obse
                 list.push(mut callers, list.new())
             }
             let mut blocked: List[u64] = list.new()
-            for row in rows { emits[row.0] = false }
             for i in 0u64 .. list.len(bodies) {
                 if !emits[i] { list.push(mut blocked, i); continue }
                 let Some(nodes) = view bodies[i] else { continue }
@@ -367,7 +424,7 @@ pub fn inspect(mut s: check.Session, mut m: source.syntax.Module) -> Result[Obse
                     }
                 }
             }
-            Ok(Observation(diagnosis: take diag, refusals: take rows, emits: take emits))
+            Observation(diagnosis: take diag, refusals: distinct_refusals(m, take rows), emits: take emits)
         }
     }
 }
