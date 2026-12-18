@@ -1,14 +1,13 @@
-"""Build the A1 peer from a checked offline crate and the local load generator."""
+"""Build the A1 peer from a checked offline crate."""
 import argparse
 import hashlib
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 
-HERE = Path(__file__).resolve().parent
 REVISION = "1163d25ed7fd1151459fc48aa21dac0392a6eb7f"
 PINS = {
+    "bench/units/rust/src/bin/loadgen.rs": "b08600e0931b7b0eec6cff3d161c94f22a5f88df0d000cbf2311216f43211063",
     "bench/units/rust/src/bin/toolsrv.rs": "73ba2993e3ff143401a6d52ca8bf5eb330404de126baae2605a15385ae8d4cd2",
     "bench/units/rust/src/bin/twin.rs": "c39f9913bd7d89a04bde2d73f25320349e49cf892df55d765f0fcb0113ddef35",
     "bench/units/rust/src/lib.rs": "8632eebc72a7dffdb5354a3836f4c6fb8c5d7364c471054b8531b4f1ef5acfa3",
@@ -43,13 +42,11 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         crate = Path(work)
         for name, data in sources.items():
-            if name == Path("src/bin/toolsrv.rs"):
+            if name in (Path("src/bin/loadgen.rs"), Path("src/bin/toolsrv.rs")):
                 continue
             (crate / name).parent.mkdir(parents=True, exist_ok=True)
             (crate / name).write_bytes(data)
-        shutil.copyfile(HERE / "src/bin/loadgen.rs", crate / "src/bin/loadgen.rs")
-        options = (["--bin", "loadgen"] if args.stage == "hardware"
-                   else ["--features", "software-sha"])
+        options = [] if args.stage == "hardware" else ["--features", "software-sha"]
         subprocess.run(["rustup", "run", "1.99.0", "cargo", "build", "-j4", "--manifest-path",
                         crate / "Cargo.toml", "--target-dir", args.target, "--offline", "--locked",
                         "--release", *options, "--bin", "twin"], check=True)

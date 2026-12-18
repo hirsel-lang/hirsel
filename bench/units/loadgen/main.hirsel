@@ -1,0 +1,1247 @@
+// Part 3 open-loop load generator (Units A1/B).
+// Uses the private bench/sampling dispatcher thread so offers stay independent
+// of socket/reader progress on both single-CPU and multi-CPU load masks.
+
+type Config: cross {
+    port: u16,
+    sessions: u64,
+    ready_ack: bool,
+    reserved_hot: u64,
+    hot: bool,
+    close_after_drain: bool,
+    pipelined: bool,
+    detail: bool,
+    has_phase: bool,
+    churn_per_s: u64,
+    rate: f64,
+    dur: f64,
+    warm: f64,
+    burst_at: f64,
+    burst_len: f64,
+    burst_x: f64,
+    f_permille: u64,
+    par: bool,
+    skew_clients: u64,
+    seed: u64,
+    threads: u64,
+    grace_ns: u64,
+}
+
+type ChurnEvent: cross =
+    ChurnDown
+    | ChurnUp(bool)
+    | ChurnStop
+
+type ChurnSummary: send {
+    minimum_live: u64,
+    completed: u64,
+    completed_in_window: u64,
+}
+
+type WorkerMsg: cross =
+    Assign(u64, Socket)
+    | Begin(u64, u64, u64, u64)
+    | DispatchTurn(u64, u64, u64)
+    | DispatchReplace(u64, u64)
+    | DispatchEof
+    | ReleaseDrain
+
+type SlotWork: send =
+    WorkTurn(u64, u64)
+    | WorkReplace(u64)
+    | WorkStop
+
+type WorkerEvent: send =
+    EvMsg(WorkerMsg)
+    | EvReady(u64)
+    | EvDrained(u64)
+
+type PipeItem: send =
+    PipeTurn(u64, u64, u64, u64)
+    | PipeEnd
+
+type SessionResult: send {
+    recs: List[u64],
+    timeouts: u64,
+    hot_issued: u64,
+    closed_ns: u64,
+}
+
+type WorkerReport: cross {
+    recs: List[u64],
+    timeouts: u64,
+    hot_issued: u64,
+    first_close: u64,
+}
+
+type SlotQueue {
+    tx: Sender[SlotWork],
+    rel: Sender[()],
+    pending: List[SlotWork],
+    head: u64,
+    waiting: bool,
+    stopped: bool,
+}
+
+type TurnSpec {
+    id: u64,
+    seed: u64,
+    ncalls: u64,
+    shared: u8,
+    expected: u64,
+    frame: Bytes,
+}
+
+fn splitmix(z: u64) -> u64 noalloc {
+    let a = int.wrapping_add(z, 0x9E3779B97F4A7C15u64)
+    let b = int.wrapping_mul(a ^ (a >> 30), 0xBF58476D1CE4E5B9u64)
+    let c = int.wrapping_mul(b ^ (b >> 27), 0x94D049BB133111EBu64)
+    c ^ (c >> 31)
+}
+
+fn kernel(seed: u64, rounds: u64) -> u64 noalloc {
+    let mut x = seed
+    for _ in 0u64 .. rounds {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+    }
+    x
+}
+
+fn call_size(code: u64) -> u64 noalloc {
+    if code == 0 {
+        1024
+    } else if code == 1 {
+        8192
+    } else {
+        65536
+    }
+}
+
+fn build_digest_table() -> Bytes {
+    let mut data: Bytes = list.with_capacity(131072)
+    let mut x = 0x2545F4914F6CDD1Du64
+    for _ in 0u64 .. 131072u64 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        list.push(mut data, int.truncate(x >> 24))
+    }
+    let mut table: Bytes = list.with_capacity(98304)
+    for o in 0u64 .. 4096u64 {
+        let base = o * 16
+        for code in 0u64 .. 3u64 {
+            let mut st = std.sha256.start()
+            std.sha256.add(mut st, data, base, base + call_size(code))
+            let d = std.sha256.finish(st)
+            for k in 0u64 .. 8u64 {
+                list.push(mut table, d[k])
+            }
+        }
+    }
+    table
+}
+
+fn make_turn(run: u64, id: u64, f_permille: u64, par: bool, table: Bytes) -> TurnSpec {
+    let h = splitmix(run ^ int.wrapping_mul(id, 0xD6E8FEB86659FD93u64))
+    let ncalls = if par {
+        16u64
+    } else {
+        1u64 + ((h >> 8) % 3u64)
+    }
+    let mut frame: Bytes = list.with_capacity(48)
+    list.fill(mut frame, 48, 0u8)
+    list.set_word_le(mut frame, 0, id)
+    list.set_word_le(mut frame, 8, h)
+    frame[16] = int.truncate(ncalls)
+    frame[17] = if par { 1u8 } else { 0u8 }
+    let shared: u8 = if (splitmix(h ^ 0xABCDu64) % 1000u64) < f_permille {
+        1u8
+    } else {
+        0u8
+    }
+    frame[18] = shared
+    let mut acc = 0u64
+    for i in 0u64 .. ncalls {
+        let r = splitmix(int.wrapping_add(h, i + 1)) % 100u64
+        let code: u64 = if r < 50 {
+            0
+        } else if r < 85 {
+            1
+        } else {
+            2
+        }
+        frame[24 + i] = int.truncate(code)
+        let off = int.wrapping_add(h, i) & 0xFFFu64
+        acc = acc ^ list.word_le(table, (off * 3 + code) * 8)
+    }
+    if shared != 0 {
+        acc = acc ^ kernel(id ^ h, 1000u64)
+    }
+    TurnSpec(id, seed: h, ncalls, shared, expected: acc, frame)
+}
+
+fn read_epoch(input: Stdin) -> u64 waits {
+    let mut buf: Bytes = list.with_capacity(64)
+    let mut value: u64 = 0
+    let mut digits: u64 = 0
+    loop {
+        list.clear(mut buf)
+        let Ok(n) = stdin.read(input, mut buf, Never) else {
+            fail("stdin read failed")
+        }
+        if n == 0 {
+            break
+        }
+        for i in 0u64 .. n {
+            let b: u64 = int.widen(buf[i])
+            if b >= 48 && b <= 57 {
+                value = value * 10 + (b - 48)
+                digits += 1
+            } else if b == 10 {
+                if digits == 0 {
+                    fail("empty epoch")
+                }
+                return value
+            } else {
+                fail("invalid epoch byte")
+            }
+        }
+    }
+    if digits == 0 {
+        fail("missing epoch")
+    }
+    value
+}
+
+fn parse_config(argv: Args) -> Config {
+    let mut kv: Map[String, String] = map.new()
+    let n = args.len(argv)
+    for i in 0u64 .. n {
+        let Some(raw) = args.get(argv, i) else {
+            fail("missing argument")
+        }
+        let Some((k, v)) = std.string.split_once(raw, "=") else {
+            fail("expected key=value argument")
+        }
+        map.insert(mut kv, "\(k)", "\(v)")
+    }
+    let port_u: u64 = match map.get(kv, "port") {
+        Some(v) => result.unwrap(int.parse(v)),
+        None => 7700,
+    }
+    assert(port_u <= 65535)
+    let sessions: u64 = match map.get(kv, "sessions") {
+        Some(v) => result.unwrap(int.parse(v)),
+        None => 256,
+    }
+    let ready_ack = map.get(kv, "ready_ack") == Some("1")
+    let reserved_hot: u64 = match map.get(kv, "reserved_hot") {
+        Some(v) => result.unwrap(int.parse(v)),
+        None => 0,
+    }
+    let hot = map.get(kv, "hot") == Some("1")
+    let close_after_drain = map.get(kv, "close_after_drain") == Some("1")
+    let pipelined = map.get(kv, "pipeline") == Some("1")
+    let detail = match map.get(kv, "slow_turns") {
+        Some(_) => true,
+        None => false,
+    }
+    let has_phase = match map.get(kv, "phase_file") {
+        Some(_) => true,
+        None => false,
+    }
+    let churn_per_s: u64 = match map.get(kv, "churn_per_s") {
+        Some(v) => result.unwrap(int.parse(v)),
+        None => 0,
+    }
+    let rate: f64 = match map.get(kv, "rate") {
+        Some(v) => result.unwrap(std.float.parse64(v)),
+        None => 1000.0,
+    }
+    let dur: f64 = match map.get(kv, "dur") {
+        Some(v) => result.unwrap(std.float.parse64(v)),
+        None => 10.0,
+    }
+    let warm: f64 = match map.get(kv, "warm") {
+        Some(v) => result.unwrap(std.float.parse64(v)),
+        None => 1.0,
+    }
+    let burst_at: f64 = match map.get(kv, "burst_at") {
+        Some(v) => result.unwrap(std.float.parse64(v)),
+        None => 5.0,
+    }
+    let burst_len: f64 = match map.get(kv, "burst_len") {
+        Some(v) => result.unwrap(std.float.parse64(v)),
+        None => 1.0,
+    }
+    let burst_x: f64 = match map.get(kv, "burst_x") {
+        Some(v) => result.unwrap(std.float.parse64(v)),
+        None => 1.5,
+    }
+    let f_permille: u64 = match map.get(kv, "f") {
+        Some(v) => result.unwrap(int.parse(v)),
+        None => 0,
+    }
+    let par = map.get(kv, "par") == Some("1")
+    let skew_clients: u64 = match map.get(kv, "skew_clients") {
+        Some(v) => result.unwrap(int.parse(v)),
+        None => match map.get(kv, "skew") {
+            Some(v) => result.unwrap(int.parse(v)),
+            None => 0,
+        },
+    }
+    let seed: u64 = match map.get(kv, "seed") {
+        Some(v) => result.unwrap(int.parse(v)),
+        None => 1,
+    }
+    let threads: u64 = match map.get(kv, "threads") {
+        Some(v) => result.unwrap(int.parse(v)),
+        None => 4,
+    }
+    let grace_s: u64 = match map.get(kv, "grace") {
+        Some(v) => result.unwrap(int.parse(v)),
+        None => 10,
+    }
+    assert(threads > 0)
+    assert(reserved_hot < sessions && (!hot || (ready_ack && reserved_hot > 0)))
+    assert(skew_clients < sessions && (reserved_hot == 0 || skew_clients == 0))
+    assert(churn_per_s == 0 || (ready_ack && reserved_hot == 0 && !close_after_drain))
+    assert(!pipelined || (!hot && churn_per_s == 0))
+    Config(
+        port: int.truncate(port_u),
+        sessions,
+        ready_ack,
+        reserved_hot,
+        hot,
+        close_after_drain,
+        pipelined,
+        detail,
+        has_phase,
+        churn_per_s,
+        rate,
+        dur,
+        warm,
+        burst_at,
+        burst_len,
+        burst_x,
+        f_permille,
+        par,
+        skew_clients,
+        seed,
+        threads,
+        grace_ns: grace_s * 1000000000u64,
+    )
+}
+
+fn connect_client(nw: Net, clock: Clock, port: u16, client: u64) -> Socket waits {
+    let addr = std.net.localhost(port)
+    let started = host.mono_ns(clock)
+    let mut sock_opt: Option[Socket] = None
+    loop {
+        match host.connect(nw, addr, Never) {
+            Ok(take s) => {
+                sock_opt = Some(take s)
+                break
+            },
+            Error(_) => {
+                if host.mono_ns(clock) - started > 30000000000u64 {
+                    fail("connect timed out")
+                }
+                host.sleep_until(clock, host.mono_ns(clock) + 20000000u64)
+            },
+        }
+    }
+    let mut sock = option.unwrap(take sock_opt)
+    let mut id_bytes: Bytes = list.with_capacity(8)
+    list.put_word_le(mut id_bytes, client)
+    let (take rh, take wh) = net.split(take sock)
+    let mut w = take wh
+    result.unwrap(std.net.send_all(mut w, id_bytes, b"", Never))
+    result.unwrap(net.join(take rh, take w))
+}
+
+fn read_ready_ack(mut r: ReadHalf, client: u64) waits {
+    let mut ack: Bytes = list.with_capacity(8)
+    let Ok(true) = std.net.read_exact(mut r, mut ack, 8, Never) else {
+        fail("ready ack EOF")
+    }
+    let got: u64 = list.word_le(ack, 0)
+    assert(got == client)
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 noalloc {
+    if a > b { a - b } else { 0 }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 noalloc {
+    if a > b { a } else { b }
+}
+
+fn min_u64(a: u64, b: u64) -> u64 noalloc {
+    if a < b { a } else { b }
+}
+
+fn push_rec(
+    mut recs: List[u64],
+    client: u64,
+    id: u64,
+    intended: u64,
+    ready: u64,
+    sent: u64,
+    done: u64,
+    held: u64,
+    ok: bool,
+    is_hot: bool,
+) {
+    let flags: u64 = (if ok { 1u64 } else { 0u64 }) | (if is_hot { 2u64 } else { 0u64 })
+    list.push(mut recs, client)
+    list.push(mut recs, id)
+    list.push(mut recs, intended)
+    list.push(mut recs, ready)
+    list.push(mut recs, sent)
+    list.push(mut recs, done)
+    list.push(mut recs, held)
+    list.push(mut recs, flags)
+}
+
+type PipeWriterArgs: send {
+    w: WriteHalf,
+    rx: Receiver[SlotWork],
+    ev: Sender[WorkerEvent],
+    local_idx: u64,
+    pending: Sender[PipeItem],
+    rel: Receiver[()],
+    close_after_drain: bool,
+    table: Shared[Bytes],
+    seed: u64,
+    f_permille: u64,
+    par: bool,
+    clock: Clock,
+    epoch: u64,
+    deadline_rel: u64,
+}
+
+fn pipe_writer(take a: PipeWriterArgs) -> bool waits {
+    let PipeWriterArgs(
+        w: take wh,
+        rx: rx,
+        ev: ev,
+        local_idx: local_idx,
+        pending: pending,
+        rel: rel,
+        close_after_drain: close_after_drain,
+        table: table,
+        seed: seed,
+        f_permille: f_permille,
+        par: par,
+        clock: clock,
+        epoch: epoch,
+        deadline_rel: deadline_rel,
+    ) = take a
+    let mut w = take wh
+    let mut failed = false
+    loop {
+        match channel.receive(rx) {
+            Ok(WorkTurn(id, intended)) => {
+                let turn = make_turn(seed, id, f_permille, par, table)
+                let started = epoch + host.mono_ns(clock)
+                let sent_ok = match std.net.send_all(mut w, turn.frame, b"", At(clock, deadline_rel)) {
+                    Ok(()) => true,
+                    Error(_) => false,
+                }
+                if !sent_ok {
+                    failed = true
+                    break
+                }
+                match channel.send(pending, PipeTurn(id, turn.expected, intended, started)) {
+                    Ok(()) => {},
+                    Error(_) => {
+                        failed = true
+                        break
+                    },
+                }
+                match channel.send(ev, EvReady(local_idx)) {
+                    Ok(()) => {},
+                    Error(_) => break,
+                }
+            },
+            Ok(WorkStop) => break,
+            Ok(WorkReplace(_)) => {
+                failed = true
+                break
+            },
+            Error(_) => break,
+        }
+    }
+    let _ = channel.send(pending, PipeEnd)
+    if close_after_drain {
+        let _ = channel.receive(rel)
+    }
+    drop(take w)
+    failed
+}
+
+type SessionArgs: send {
+    sid: u64,
+    local_idx: u64,
+    sock: Socket,
+    rx: Receiver[SlotWork],
+    ev: Sender[WorkerEvent],
+    rel: Receiver[()],
+    churn_tx: Client[ChurnEvent],
+    cfg: Config,
+    table: Shared[Bytes],
+    tasks: Tasks,
+    nw: Net,
+    clock: Clock,
+    epoch: u64,
+    start_abs: u64,
+    warm_abs: u64,
+    end_abs: u64,
+    deadline_abs: u64,
+}
+
+fn run_session(take a: SessionArgs) -> SessionResult waits {
+    let SessionArgs(
+        sid: sid,
+        local_idx: local_idx,
+        sock: take sock,
+        rx: rx,
+        ev: ev,
+        rel: rel,
+        churn_tx: churn_tx,
+        cfg: cfg,
+        table: table,
+        tasks: tasks,
+        nw: nw,
+        clock: clock,
+        epoch: epoch,
+        start_abs: start_abs,
+        warm_abs: warm_abs,
+        end_abs: end_abs,
+        deadline_abs: deadline_abs,
+    ) = take a
+    let deadline_rel = sat_sub(deadline_abs, epoch)
+    if cfg.pipelined {
+        let (take rh, take wh) = net.split(take sock)
+        let mut r = take rh
+        let (p_tx, p_rx): (Sender[PipeItem], Receiver[PipeItem]) = channel.new(32)
+        let (wr_rel_tx, wr_rel_rx): (Sender[()], Receiver[()]) = channel.new(1)
+        let wargs = PipeWriterArgs(
+            w: take wh,
+            rx,
+            ev: channel.sender(ev),
+            local_idx,
+            pending: p_tx,
+            rel: wr_rel_rx,
+            close_after_drain: cfg.close_after_drain,
+            table: shared.share(table),
+            seed: cfg.seed,
+            f_permille: cfg.f_permille,
+            par: cfg.par,
+            clock,
+            epoch,
+            deadline_rel,
+        )
+        let whandle = task.spawn(tasks, bytes 16384, take wargs, pipe_writer)
+        let mut recs: List[u64] = list.new()
+        let mut reply: Bytes = list.with_capacity(24)
+        let mut prev_done: u64 = 0
+        let mut read_failed = false
+        loop {
+            match channel.receive(p_rx) {
+                Ok(PipeTurn(id, expected, intended, started)) => {
+                    list.clear(mut reply)
+                    let ok_io = match std.net.read_exact(mut r, mut reply, 24, At(clock, deadline_rel)) {
+                        Ok(true) => true,
+                        _ => false,
+                    }
+                    if !ok_io {
+                        read_failed = true
+                        break
+                    }
+                    let done = epoch + host.mono_ns(clock)
+                    let rid: u64 = list.word_le(reply, 0)
+                    let racc: u64 = list.word_le(reply, 8)
+                    let held: u64 = list.word_le(reply, 16)
+                    let ok = rid == id && racc == expected
+                    push_rec(mut recs, sid, id, intended, max_u64(intended, prev_done), started, done, held, ok, false)
+                    prev_done = done
+                },
+                Ok(PipeEnd) => break,
+                Error(_) => break,
+            }
+        }
+        drop(take p_rx)
+        if cfg.close_after_drain {
+            result.unwrap(channel.send(ev, EvDrained(local_idx)))
+            let _ = channel.receive(rel)
+            let _ = channel.send(wr_rel_tx, ())
+        } else {
+            drop(take wr_rel_tx)
+        }
+        let write_failed = result.unwrap(task.join(take whandle))
+        drop(take r)
+        let timeouts: u64 = if write_failed || read_failed { 1 } else { 0 }
+        let closed_ns = if cfg.detail { epoch + host.mono_ns(clock) } else { 0 }
+        return SessionResult(recs, timeouts, hot_issued: 0, closed_ns)
+    }
+
+    let mut cur_sock = take sock
+    let mut recs: List[u64] = list.new()
+    let mut reply: Bytes = list.with_capacity(24)
+    let mut timeouts: u64 = 0
+    let mut dead = false
+    let mut prev_done: u64 = 0
+    let mut hot_issued: u64 = 0
+    let is_hot = cfg.hot && sid < cfg.reserved_hot
+    if is_hot {
+        let now_abs = epoch + host.mono_ns(clock)
+        if start_abs > now_abs {
+            host.sleep_until(clock, start_abs - epoch)
+        }
+    }
+    loop {
+        let mut turn_id: u64 = 0
+        let mut intended: u64 = 0
+        let mut got_turn = false
+        if is_hot {
+            intended = if hot_issued == 0 { start_abs } else { prev_done }
+            if dead || (epoch + host.mono_ns(clock)) >= end_abs {
+                break
+            }
+            turn_id = (1u64 << 63) | (sid << 32) | hot_issued
+            hot_issued += 1
+            got_turn = true
+        } else {
+            match channel.receive(rx) {
+                Ok(WorkTurn(id, int_ns)) => {
+                    turn_id = id
+                    intended = int_ns
+                    got_turn = true
+                },
+                Ok(WorkReplace(client)) => {
+                    result.unwrap(conn.send(churn_tx, ChurnDown))
+                    drop(take cur_sock)
+                    let mut next_sock = connect_client(nw, clock, cfg.port, client)
+                    let (take rh, take wh) = net.split(take next_sock)
+                    let mut r = take rh
+                    read_ready_ack(mut r, client)
+                    cur_sock = result.unwrap(net.join(take r, take wh))
+                    let now_abs = epoch + host.mono_ns(clock)
+                    let in_win = now_abs >= warm_abs && now_abs < end_abs
+                    result.unwrap(conn.send(churn_tx, ChurnUp(in_win)))
+                    dead = false
+                    result.unwrap(channel.send(ev, EvReady(local_idx)))
+                },
+                Ok(WorkStop) => break,
+                Error(_) => break,
+            }
+        }
+        if !got_turn {
+            continue
+        }
+        if dead {
+            timeouts += 1
+            if !is_hot {
+                result.unwrap(channel.send(ev, EvReady(local_idx)))
+            }
+            continue
+        }
+        let turn = make_turn(cfg.seed, turn_id, cfg.f_permille, cfg.par, table)
+        let sent = epoch + host.mono_ns(clock)
+        let (take rh, take wh) = net.split(take cur_sock)
+        let mut r = take rh
+        let mut w = take wh
+        let sent_ok = match std.net.send_all(mut w, turn.frame, b"", At(clock, deadline_rel)) {
+            Ok(()) => true,
+            Error(_) => false,
+        }
+        let mut recv_ok = false
+        if sent_ok {
+            list.clear(mut reply)
+            recv_ok = match std.net.read_exact(mut r, mut reply, 24, At(clock, deadline_rel)) {
+                Ok(true) => true,
+                _ => false,
+            }
+        }
+        cur_sock = result.unwrap(net.join(take r, take w))
+        if recv_ok {
+            let done = epoch + host.mono_ns(clock)
+            let rid: u64 = list.word_le(reply, 0)
+            let racc: u64 = list.word_le(reply, 8)
+            let held: u64 = list.word_le(reply, 16)
+            let ok = rid == turn_id && racc == turn.expected
+            push_rec(mut recs, sid, turn_id, intended, max_u64(intended, prev_done), sent, done, held, ok, is_hot)
+            prev_done = done
+        } else {
+            timeouts += 1
+            dead = true
+        }
+        if !is_hot {
+            result.unwrap(channel.send(ev, EvReady(local_idx)))
+        }
+    }
+    if cfg.close_after_drain {
+        result.unwrap(channel.send(ev, EvDrained(local_idx)))
+        let _ = channel.receive(rel)
+    }
+    drop(take cur_sock)
+    let closed_ns = if cfg.detail { epoch + host.mono_ns(clock) } else { 0 }
+    SessionResult(recs, timeouts, hot_issued, closed_ns)
+}
+
+type ForwardArgs: send {
+    inbox: Inbox[WorkerMsg],
+    ev: Sender[WorkerEvent],
+}
+
+fn forward_inbox(take a: ForwardArgs) waits {
+    let ForwardArgs(inbox: inbox, ev: ev) = take a
+    loop {
+        match conn.receive(inbox) {
+            Ok(take msg) => {
+                match channel.send(ev, EvMsg(take msg)) {
+                    Ok(()) => {},
+                    Error(_) => break,
+                }
+            },
+            Error(_) => break,
+        }
+    }
+}
+
+type WorkerArgs: cross {
+    worker_id: u64,
+    local_count: u64,
+    worker_count: u64,
+    ready_tx: Client[Client[WorkerMsg]],
+    drain_tx: Client[u64],
+    churn_tx: Client[ChurnEvent],
+    cfg: Config,
+    table: Shared[Bytes],
+    tasks: Tasks,
+    nw: Net,
+    clock: Clock,
+    epoch: u64,
+}
+
+fn run_worker(take a: WorkerArgs) -> WorkerReport waits {
+    let WorkerArgs(
+        worker_id: worker_id,
+        local_count: local_count,
+        worker_count: worker_count,
+        ready_tx: ready_tx,
+        drain_tx: drain_tx,
+        churn_tx: churn_tx,
+        cfg: cfg,
+        table: table,
+        tasks: tasks,
+        nw: nw,
+        clock: clock,
+        epoch: epoch,
+    ) = take a
+    let (wtx, inbox): (Client[WorkerMsg], Inbox[WorkerMsg]) = result.unwrap(conn.new(4096, bytes 0))
+    result.unwrap(conn.send(ready_tx, take wtx))
+    let (ev_tx, ev_rx): (Sender[WorkerEvent], Receiver[WorkerEvent]) = channel.new(4096)
+    let fargs = ForwardArgs(inbox: take inbox, ev: channel.sender(ev_tx))
+    let fhandle = task.spawn(tasks, bytes 16384, take fargs, forward_inbox)
+
+    // Receive assigned sockets and Begin timestamps before spawning session tasks.
+    let mut sockets: List[Option[Socket]] = list.with_capacity(local_count)
+    for _ in 0u64 .. local_count {
+        list.push(mut sockets, None)
+    }
+    let mut start_abs: u64 = 0
+    let mut warm_abs: u64 = 0
+    let mut end_abs: u64 = 0
+    let mut deadline_abs: u64 = 0
+    let mut assigned: u64 = 0
+    loop {
+        let Ok(EvMsg(take msg)) = channel.receive(ev_rx) else {
+            fail("worker closed during setup")
+        }
+        match take msg {
+            Assign(sid, take sock) => {
+                let idx = (sid - worker_id) / worker_count
+                let _ = list.set(mut sockets, idx, Some(take sock))
+                assigned += 1
+            },
+            Begin(s, w, e, d) => {
+                assert(assigned == local_count)
+                start_abs = s
+                warm_abs = w
+                end_abs = e
+                deadline_abs = d
+                break
+            },
+            _ => fail("unexpected message before Begin"),
+        }
+    }
+
+    let mut queues: List[SlotQueue] = list.with_capacity(local_count)
+    let mut handles: List[Task[SessionResult]] = list.with_capacity(local_count)
+    let unit_budget: u64 = 1600 * 1024 * 1024 / worker_count
+    let per_session_budget: u64 = max_u64(32768, (unit_budget * 3 / 4) / max_u64(local_count, 1))
+    for idx in 0u64 .. local_count {
+        let sid = worker_id + idx * worker_count
+        let sock = option.unwrap(list.set(mut sockets, idx, None))
+        let (stx, srx): (Sender[SlotWork], Receiver[SlotWork]) = channel.new(1)
+        let (rtx, rrx): (Sender[()], Receiver[()]) = channel.new(1)
+        let is_hot = cfg.hot && sid < cfg.reserved_hot
+        list.push(mut queues, SlotQueue(
+            tx: stx,
+            rel: rtx,
+            pending: list.new(),
+            head: 0,
+            waiting: !is_hot,
+            stopped: is_hot,
+        ))
+        let sargs = SessionArgs(
+            sid,
+            local_idx: idx,
+            sock: take sock,
+            rx: srx,
+            ev: channel.sender(ev_tx),
+            rel: rrx,
+            churn_tx: conn.client(churn_tx),
+            cfg,
+            table: shared.share(table),
+            tasks,
+            nw,
+            clock,
+            epoch,
+            start_abs,
+            warm_abs,
+            end_abs,
+            deadline_abs,
+        )
+        list.push(mut handles, task.spawn(tasks, bytes per_session_budget, take sargs, run_session))
+    }
+
+    let mut eof = false
+    let mut stopped_count: u64 = 0
+    for idx in 0u64 .. local_count {
+        if queues[idx].stopped {
+            stopped_count += 1
+        }
+    }
+    let mut drained_count: u64 = 0
+    let mut released = !cfg.close_after_drain
+    while !(eof && stopped_count == local_count && released) {
+        let Ok(ev) = channel.receive(ev_rx) else {
+            break
+        }
+        match ev {
+            EvMsg(take msg) => {
+                match take msg {
+                    DispatchTurn(slot, id, intended) => {
+                        let idx = (slot - worker_id) / worker_count
+                        if queues[idx].waiting && queues[idx].head == list.len(queues[idx].pending) {
+                            queues[idx].waiting = false
+                            let _ = channel.send(queues[idx].tx, WorkTurn(id, intended))
+                        } else {
+                            list.push(mut queues[idx].pending, WorkTurn(id, intended))
+                        }
+                    },
+                    DispatchReplace(slot, client) => {
+                        let idx = (slot - worker_id) / worker_count
+                        if queues[idx].waiting && queues[idx].head == list.len(queues[idx].pending) {
+                            queues[idx].waiting = false
+                            let _ = channel.send(queues[idx].tx, WorkReplace(client))
+                        } else {
+                            list.push(mut queues[idx].pending, WorkReplace(client))
+                        }
+                    },
+                    DispatchEof => {
+                        eof = true
+                        for idx in 0u64 .. local_count {
+                            if !queues[idx].stopped && queues[idx].waiting && queues[idx].head == list.len(queues[idx].pending) {
+                                queues[idx].waiting = false
+                                queues[idx].stopped = true
+                                stopped_count += 1
+                                let _ = channel.send(queues[idx].tx, WorkStop)
+                            }
+                        }
+                    },
+                    ReleaseDrain => {
+                        for idx in 0u64 .. local_count {
+                            let _ = channel.send(queues[idx].rel, ())
+                        }
+                        released = true
+                    },
+                    _ => fail("unexpected worker message"),
+                }
+            },
+            EvReady(idx) => {
+                if queues[idx].head < list.len(queues[idx].pending) {
+                    let h = queues[idx].head
+                    let item = queues[idx].pending[h]
+                    queues[idx].head = h + 1
+                    let _ = channel.send(queues[idx].tx, item)
+                } else {
+                    if list.len(queues[idx].pending) > 0 {
+                        list.clear(mut queues[idx].pending)
+                        queues[idx].head = 0
+                    }
+                    if eof {
+                        queues[idx].stopped = true
+                        stopped_count += 1
+                        let _ = channel.send(queues[idx].tx, WorkStop)
+                    } else {
+                        queues[idx].waiting = true
+                    }
+                }
+            },
+            EvDrained(_) => {
+                drained_count += 1
+                if drained_count == local_count {
+                    result.unwrap(conn.send(drain_tx, worker_id))
+                }
+            },
+        }
+    }
+
+    drop(take ev_rx)
+    let _ = task.join(take fhandle)
+
+    let mut all_recs: List[u64] = list.new()
+    let mut total_timeouts: u64 = 0
+    let mut total_hot: u64 = 0
+    let mut first_close: u64 = 0xFFFFFFFFFFFFFFFFu64
+    while list.len(handles) > 0 {
+        let h = option.unwrap(list.pop(mut handles))
+        let SessionResult(recs: take sr, timeouts: t, hot_issued: hi, closed_ns: cn) = result.unwrap(task.join(take h))
+        total_timeouts += t
+        total_hot += hi
+        first_close = min_u64(first_close, cn)
+        let rlen = list.len(sr)
+        for k in 0u64 .. rlen {
+            list.push(mut all_recs, sr[k])
+        }
+    }
+    if local_count == 0 {
+        first_close = 0
+    }
+    WorkerReport(recs: all_recs, timeouts: total_timeouts, hot_issued: total_hot, first_close)
+}
+
+type ChurnArgs: send {
+    sessions: u64,
+    inbox: Inbox[ChurnEvent],
+}
+
+fn run_churn(take a: ChurnArgs) -> ChurnSummary waits {
+    let ChurnArgs(sessions: sessions, inbox: inbox) = take a
+    let mut live = sessions
+    let mut min_live = sessions
+    let mut completed: u64 = 0
+    let mut in_window: u64 = 0
+    loop {
+        match conn.receive(inbox) {
+            Ok(ChurnDown) => {
+                live -= 1
+                min_live = min_u64(min_live, live)
+            },
+            Ok(ChurnUp(in_win)) => {
+                live += 1
+                completed += 1
+                if in_win {
+                    in_window += 1
+                }
+            },
+            Ok(ChurnStop) => break,
+            Error(_) => break,
+        }
+    }
+    ChurnSummary(minimum_live: min_live, completed, completed_in_window: in_window)
+}
+
+fn quantile_f64(sorted_vals: List[u64], p: f64) -> u64 {
+    let n = list.len(sorted_vals)
+    if n == 0 {
+        return 0
+    }
+    let nf: f64 = float.from_int(n)
+    let raw: u64 = result.unwrap(float.to_int(float.trunc(nf * p)))
+    let idx = min_u64(raw, n - 1)
+    sorted_vals[idx]
+}
+
+fn quantile_p99_int(sorted_vals: List[u64]) -> u64 noalloc {
+    let n = list.len(sorted_vals)
+    if n == 0 {
+        return 0
+    }
+    sorted_vals[(n * 99) / 100]
+}
+
+pub fn main(
+    s: Foreign[samples.Session],
+    tasks: Tasks,
+    nw: Net,
+    clock: Clock,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    let cfg = parse_config(argv)
+    let epoch = read_epoch(input)
+    let table = shared.new(build_digest_table())
+
+    // Connect every session first (the server accepts all before serving).
+    let mut streams: List[Option[Socket]] = list.with_capacity(cfg.sessions)
+    for sid in 0u64 .. cfg.sessions {
+        let sock = connect_client(nw, clock, cfg.port, sid)
+        list.push(mut streams, Some(take sock))
+    }
+    if cfg.ready_ack {
+        for sid in 0u64 .. cfg.sessions {
+            let sock = option.unwrap(list.set(mut streams, sid, None))
+            let (take rh, take wh) = net.split(take sock)
+            let mut r = take rh
+            read_ready_ack(mut r, sid)
+            let _ = list.set(mut streams, sid, Some(result.unwrap(net.join(take r, take wh))))
+        }
+    }
+
+    let start = epoch + host.mono_ns(clock) + 200000000u64
+    let dur_ns: u64 = result.unwrap(float.to_int(float.trunc(cfg.dur * 1000000000.0)))
+    let warm_off: u64 = result.unwrap(float.to_int(float.trunc(cfg.warm * 1000000000.0)))
+    let end = start + dur_ns
+    let warm_ns = start + warm_off
+    let deadline = end + cfg.grace_ns
+    let dur_q = dur_ns / 1000000000u64
+    let dur_r = dur_ns % 1000000000u64
+    let replacements = dur_q * cfg.churn_per_s + (dur_r * cfg.churn_per_s) / 1000000000u64
+
+    if cfg.has_phase {
+        result.unwrap(stderr.write(err, "LOAD_PHASE \(start)\n"))
+    }
+
+    let worker_count = min_u64(cfg.threads, cfg.sessions)
+    let (drain_tx, drain_rx): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(worker_count + 1, bytes 0))
+    let (churn_tx, churn_rx): (Client[ChurnEvent], Inbox[ChurnEvent]) = result.unwrap(conn.new(1024, bytes 0))
+    let churn_handle = task.spawn(
+        tasks,
+        bytes 16384,
+        ChurnArgs(sessions: cfg.sessions, inbox: take churn_rx),
+        run_churn,
+    )
+
+    let (ready_tx, ready_rx): (Client[Client[WorkerMsg]], Inbox[Client[WorkerMsg]]) = result.unwrap(conn.new(worker_count + 1, bytes 0))
+    let mut worker_clients: List[Client[WorkerMsg]] = list.with_capacity(worker_count)
+    let mut worker_handles: List[Task[WorkerReport]] = list.with_capacity(worker_count)
+    let unit_budget: u64 = 1600 * 1024 * 1024 / worker_count
+    for w in 0u64 .. worker_count {
+        let local_count = (cfg.sessions - w + worker_count - 1) / worker_count
+        let wargs = WorkerArgs(
+            worker_id: w,
+            local_count,
+            worker_count,
+            ready_tx: conn.client(ready_tx),
+            drain_tx: conn.client(drain_tx),
+            churn_tx: conn.client(churn_tx),
+            cfg,
+            table: shared.share(table),
+            tasks,
+            nw,
+            clock,
+            epoch,
+        )
+        list.push(mut worker_handles, result.unwrap(task.spawn_unit(tasks, bytes unit_budget, take wargs, run_worker)))
+        list.push(mut worker_clients, result.unwrap(conn.receive(ready_rx)))
+    }
+
+    for sid in 0u64 .. cfg.sessions {
+        let sock = option.unwrap(list.set(mut streams, sid, None))
+        result.unwrap(conn.send(worker_clients[sid % worker_count], Assign(sid, take sock)))
+    }
+    for w in 0u64 .. worker_count {
+        result.unwrap(conn.send(worker_clients[w], Begin(start, warm_ns, end, deadline)))
+    }
+
+    let mut params: List[u64] = list.with_capacity(11)
+    list.push(mut params, start)
+    list.push(mut params, end)
+    list.push(mut params, cfg.sessions)
+    list.push(mut params, cfg.reserved_hot)
+    list.push(mut params, cfg.skew_clients)
+    list.push(mut params, cfg.churn_per_s)
+    list.push(mut params, cfg.seed)
+    list.push(mut params, float.to_bits64(cfg.rate))
+    list.push(mut params, float.to_bits64(cfg.burst_at))
+    list.push(mut params, float.to_bits64(cfg.burst_len))
+    list.push(mut params, float.to_bits64(cfg.burst_x))
+    assert(native.dispatch_start(s, params) == 1)
+
+    let mut batch: List[u64] = list.with_capacity(1281)
+    list.fill(mut batch, 1281, 0u64)
+    let eof_val: u64 = 0xFFFFFFFFFFFFFFFFu64
+    loop {
+        let got = native.dispatch_poll(s, mut batch)
+        if got == eof_val {
+            assert(batch[0] == 0)
+            break
+        }
+        if got == 0 {
+            let next_abs = batch[0]
+            if next_abs > epoch {
+                let target_rel = next_abs - epoch
+                let now_rel = host.mono_ns(clock)
+                if target_rel > now_rel {
+                    host.sleep_until(clock, min_u64(target_rel, now_rel + 10000000u64))
+                } else {
+                    host.sleep_until(clock, now_rel + 25000u64)
+                }
+            } else {
+                let now_rel = host.mono_ns(clock)
+                host.sleep_until(clock, now_rel + 25000u64)
+            }
+            continue
+        }
+        for i in 0u64 .. got {
+            let base = 1 + i * 5
+            let kind = batch[base]
+            let slot = batch[base + 1]
+            let val = batch[base + 2]
+            let intended = batch[base + 3]
+            if kind == 1 {
+                result.unwrap(conn.send(worker_clients[slot % worker_count], DispatchTurn(slot, val, intended)))
+            } else {
+                result.unwrap(conn.send(worker_clients[slot % worker_count], DispatchReplace(slot, val)))
+            }
+        }
+    }
+
+    let open_issued = native.dispatch_stop(s)
+    for w in 0u64 .. worker_count {
+        result.unwrap(conn.send(worker_clients[w], DispatchEof))
+    }
+    if cfg.close_after_drain {
+        for _ in 0u64 .. worker_count {
+            let _ = result.unwrap(conn.receive(drain_rx))
+        }
+        for w in 0u64 .. worker_count {
+            result.unwrap(conn.send(worker_clients[w], ReleaseDrain))
+        }
+    }
+
+    let mut lat: List[u64] = list.new()
+    let mut skew_e2e: List[u64] = list.new()
+    let mut regular_e2e: List[u64] = list.new()
+    let mut e2e: List[u64] = list.new()
+    let mut has_max_added = false
+    let mut max_added: u64 = 0
+    let mut max_ready: u64 = 0
+    let mut max_done: u64 = 0
+    let mut last_reply: u64 = 0
+    let mut completed: u64 = 0
+    let mut failures: u64 = 0
+    let mut timeouts: u64 = 0
+    let mut late: u64 = 0
+    let mut hot_issued: u64 = 0
+    let mut hot_completed: u64 = 0
+    let mut in_window: u64 = 0
+    let mut first_close: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let mut slow_buf: String = string.new()
+
+    list.clear(mut worker_clients)
+    while list.len(worker_handles) > 0 {
+        let wh = option.unwrap(list.pop(mut worker_handles))
+        let rep = result.unwrap(task.join(take wh))
+        timeouts += rep.timeouts
+        hot_issued += rep.hot_issued
+        first_close = min_u64(first_close, rep.first_close)
+        let rlen = list.len(rep.recs)
+        let mut p: u64 = 0
+        while p < rlen {
+            let client = rep.recs[p]
+            let id = rep.recs[p + 1]
+            let intended = rep.recs[p + 2]
+            let ready = rep.recs[p + 3]
+            let sent = rep.recs[p + 4]
+            let done = rep.recs[p + 5]
+            let held = rep.recs[p + 6]
+            let flags = rep.recs[p + 7]
+            let ok = (flags & 1u64) != 0
+            let is_hot = (flags & 2u64) != 0
+            p += 8
+
+            completed += 1
+            last_reply = max_u64(last_reply, done)
+            if !ok { failures += 1 }
+            if done > end + 1000000000u64 { late += 1 }
+            if done >= warm_ns && done < end { in_window += 1 }
+            let added = sat_sub(done - ready, held)
+            if added > 20000000u64 && cfg.detail {
+                let sign = if intended < end { "-" } else { "" }
+                let mag = if intended < end { end - intended } else { intended - end }
+                string.push(mut slow_buf, "SLOW_TURN\t\(client)\t\(intended)\t\(ready)\t\(sent)\t\(done)\t\(held)\t\(added)\t\(sign)\(mag)\t\(id)\n")
+            }
+            if is_hot {
+                if ok && done < end { hot_completed += 1 }
+            } else {
+                let turn_e2e = done - intended
+                list.push(mut e2e, turn_e2e)
+                if intended >= warm_ns {
+                    list.push(mut lat, added)
+                    if !has_max_added || added > max_added {
+                        has_max_added = true
+                        max_added = added
+                        max_ready = ready
+                        max_done = done
+                    }
+                    if cfg.skew_clients != 0 {
+                        if client < cfg.skew_clients {
+                            list.push(mut skew_e2e, turn_e2e)
+                        } else {
+                            list.push(mut regular_e2e, turn_e2e)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    result.unwrap(conn.send(churn_tx, ChurnStop))
+    let churn = result.unwrap(task.join(take churn_handle))
+    if !cfg.detail || first_close == 0xFFFFFFFFFFFFFFFFu64 {
+        first_close = 0
+    }
+    if cfg.detail && list.len(string.as_bytes(slow_buf)) > 0 {
+        result.unwrap(stderr.write(err, slow_buf))
+    }
+
+    list.sort_ordered(mut lat)
+    list.sort_ordered(mut e2e)
+    let issued = open_issued + hot_issued
+    let hot_f: f64 = float.from_int(hot_completed)
+    let hot_tps: f64 = hot_f / cfg.dur
+    let measured = list.len(lat)
+    let max_lat: u64 = if measured == 0 { 0 } else { lat[measured - 1] }
+
+    let mut line: String = string.new()
+    string.push(mut line, "{\"issued\":\(issued),\"completed\":\(completed),\"failures\":\(failures),\"timeouts\":\(timeouts),\"late\":\(late),\"rate\":")
+    std.float.push_f64(mut line, cfg.rate)
+    string.push(mut line, ",\"measured\":\(measured),\"p50_ns\":\(quantile_f64(lat, 0.5)),\"p99_ns\":\(quantile_f64(lat, 0.99)),\"p999_ns\":\(quantile_f64(lat, 0.999)),\"max_ns\":\(max_lat),\"e2e_p50_ns\":\(quantile_f64(e2e, 0.5)),\"e2e_p99_ns\":\(quantile_f64(e2e, 0.99)),\"hot_issued\":\(hot_issued),\"hot_completed_in_run\":\(hot_completed),\"hot_turns_per_s\":")
+    std.float.push_f64(mut line, hot_tps)
+    string.push(mut line, ",\"start_ns\":\(start),\"warm_ns\":\(warm_ns),\"end_ns\":\(end),\"completed_after_warm_in_run\":\(in_window),\"max_added_ready_ns\":\(max_ready),\"max_added_done_ns\":\(max_done)")
+    if cfg.detail {
+        string.push(mut line, ",\"first_close_ns\":\(first_close),\"last_reply_ns\":\(last_reply)")
+    }
+    if cfg.churn_per_s != 0 {
+        string.push(mut line, ",\"churn_per_s\":\(cfg.churn_per_s),\"replacements_scheduled\":\(replacements),\"replacements_completed\":\(churn.completed),\"replacements_after_warm_in_run\":\(churn.completed_in_window),\"minimum_live_during_churn\":\(churn.minimum_live)")
+    }
+    if cfg.skew_clients != 0 {
+        list.sort_ordered(mut skew_e2e)
+        list.sort_ordered(mut regular_e2e)
+        string.push(mut line, ",\"skew_clients\":\(cfg.skew_clients),\"skew_e2e_p99_ns\":\(quantile_p99_int(skew_e2e)),\"regular_e2e_p99_ns\":\(quantile_p99_int(regular_e2e))")
+    }
+    string.push(mut line, "}\n")
+    result.unwrap(stdout.write(out, line))
+    Ok(())
+}

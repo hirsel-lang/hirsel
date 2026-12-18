@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the session server on units and its helpers in a private measurement directory.
-# Usage: taskset -c 8-11 build_scale.sh --rust-control ROOT SCRATCH DRIVER RUNTIME [SIDE [hardware|software|toolsrv|hirsel]]
+# Usage: taskset -c 8-11 build_scale.sh --rust-control ROOT SCRATCH DRIVER RUNTIME [SIDE [hardware|software|toolsrv|loadgen|hirsel]]
 # session_u lands in SCRATCH/bin (scale.py's untied sides) and in SCRATCH/SIDE
 # (default `lang`).
 set -euo pipefail
@@ -13,7 +13,7 @@ control=$(realpath "$2")
 shift 2
 stage=${5:-all}
 if [[ $stage == all ]]; then
-    for step in hardware software toolsrv hirsel; do
+    for step in hardware software toolsrv loadgen hirsel; do
         "$0" --rust-control "$control" "$1" "$2" "$3" "${4:-lang}" "$step"
     done
     exit
@@ -42,16 +42,19 @@ fi
 mkdir -p "$scratch"/{bin,build,store,software,"$side"}
 case "$stage" in
     hardware)
-        cp "$cargo_target/release/"{loadgen,twin} "$scratch/bin/"
-        for variant in drain detail churn; do
-            ln -sf loadgen "$scratch/bin/loadgen_$variant"
-        done
+        cp "$cargo_target/release/twin" "$scratch/bin/"
         ;;
     software)
         cp "$cargo_target/release/twin" "$scratch/software/"
         ;;
     toolsrv)
         python3 bench/units/build.py --toolsrv "$scratch/bin/toolsrv" "$control"
+        ;;
+    loadgen)
+        python3 bench/units/build.py --loadgen "$scratch/bin/loadgen" "$control" "$scratch/build/loadgen"
+        for variant in drain detail churn; do
+            ln -sf loadgen "$scratch/bin/loadgen_$variant"
+        done
         ;;
     hirsel)
         # The partitions' log directory is the program's directory grant.

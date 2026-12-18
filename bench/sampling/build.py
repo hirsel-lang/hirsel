@@ -12,15 +12,23 @@ PACKAGE = 'hirsel.ai/sampling@1'
 TARGET = 'x86_64-unknown-linux-gnu'
 
 
-def stage(out, main, compiler, runtime, installed=False):
+def stage(out, main, compiler, runtime, installed=False, cc=None, ar=None, with_std=False, lock=None):
     package = out / 'generator'
     package.mkdir(parents=True)
     for src, dst in (('native.in', 'native.hirsel'), ('samples.hirsel', 'samples.hirsel')):
         shutil.copyfile(HERE / src, package / dst)
     shutil.copyfile(main, package / 'main.hirsel')
+    if lock is not None:
+        shutil.copyfile(lock, package / 'hirsel.lock')
     manifest = package / 'hirsel.hcfg'
     archive = package / 'libsample.a'
     template = (HERE / 'package.in').read_text()
+    if with_std:
+        template = template.replace(
+            'dependencies: [],',
+            'dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],',
+            1,
+        )
     manifest.write_text(template.replace('DIGEST', '0' * 64))
     cmd = [compiler, 'inspect', package, '--foreign-header', PACKAGE + '/native']
     if not installed:
@@ -29,11 +37,13 @@ def stage(out, main, compiler, runtime, installed=False):
         subprocess.run(cmd, stdout=header, check=True)
     private = out / 'runtime.a'
     shutil.copyfile(runtime, private)
+    clang = cc if cc is not None else TOOLS / 'clang'
+    llvm_ar = ar if ar is not None else TOOLS / 'llvm-ar'
     for name, lib in [('rate', private), ('sample', archive), ('dispatch', archive)]:
         obj = out / (name + '.o')
-        subprocess.run([TOOLS / 'clang', '--target=' + TARGET, '-std=c11', '-O2', '-fPIC',
+        subprocess.run([clang, '--target=' + TARGET, '-std=c11', '-O2', '-fPIC',
                         '-fno-ident', '-I', out, '-c', HERE / (name + '.c'), '-o', obj], check=True)
-        subprocess.run([TOOLS / 'llvm-ar', 'rcsD', lib, obj], check=True)
+        subprocess.run([llvm_ar, 'rcsD', lib, obj], check=True)
     manifest.write_text(template.replace('DIGEST', hashlib.sha256(archive.read_bytes()).hexdigest()))
 
 
@@ -43,5 +53,10 @@ if __name__ == '__main__':
     for name in ('out', 'main', 'compiler', 'runtime'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--installed', action='store_true')
+    parser.add_argument('--with-std', action='store_true')
+    parser.add_argument('--cc', type=Path, default=None)
+    parser.add_argument('--ar', type=Path, default=None)
+    parser.add_argument('--lock', type=Path, default=None)
     args = parser.parse_args()
-    stage(args.out, args.main, args.compiler, args.runtime, args.installed)
+    stage(args.out, args.main, args.compiler, args.runtime, args.installed,
+          cc=args.cc, ar=args.ar, with_std=args.with_std, lock=args.lock)

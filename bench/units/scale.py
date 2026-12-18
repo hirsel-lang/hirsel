@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import random
+import select
 import signal
 import subprocess
 import time
@@ -28,6 +29,83 @@ SYNCS = 8
 TOOL_DELAY_US = 1000
 RUN = dict(dur=8, warm=1, burst_at=4, burst_len=1, burst_x=1.5)
 STEP = 1.25
+SLOW_TURN_HEADER = (
+    "client\tintended_ns\tready_ns\tsent_ns\tdone_ns\theld_ns\tadded_ns\tarrival_from_end_ns\tturn\n"
+)
+
+
+def _readline_fd(fd, buf, deadline):
+    while True:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            line = bytes(buf[:nl + 1])
+            del buf[:nl + 1]
+            return line, False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, True
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            return None, True
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            return None, False
+        buf.extend(chunk)
+
+
+def start_loadgen(load, marker, *, wait_phase=True, timeout=15.0):
+    """Complete the pre-user-code UDP_CLOCK_EPOCH handoff and record LOAD_PHASE."""
+    deadline = time.monotonic() + timeout
+    fd = load.stderr.fileno()
+    buf = bytearray()
+    prefix = bytearray()
+    line, timed_out = _readline_fd(fd, buf, deadline)
+    if line is None or not line.startswith(b"UDP_CLOCK_EPOCH ") or not line.endswith(b"\n"):
+        if line:
+            prefix.extend(line)
+        load.stdin.close()
+        load.stdin = None
+        return bytes(prefix + buf), False, timed_out
+    epoch_bytes = line[len(b"UDP_CLOCK_EPOCH "):-1]
+    if not epoch_bytes.isdigit():
+        prefix.extend(line)
+        load.stdin.close()
+        load.stdin = None
+        return bytes(prefix + buf), False, False
+    try:
+        load.stdin.write(epoch_bytes + b"\n")
+        load.stdin.flush()
+    except BrokenPipeError:
+        pass
+    finally:
+        load.stdin.close()
+        load.stdin = None
+    if wait_phase:
+        while True:
+            line, timed_out = _readline_fd(fd, buf, deadline)
+            if line is None:
+                return bytes(prefix + buf), False, timed_out
+            if line.startswith(b"LOAD_PHASE ") and line.endswith(b"\n"):
+                phase_bytes = line[len(b"LOAD_PHASE "):-1]
+                if phase_bytes.isdigit():
+                    tmp = marker.with_name(marker.name + ".tmp")
+                    tmp.write_bytes(phase_bytes + b"\n")
+                    tmp.replace(marker)
+                    return bytes(prefix + buf), True, False
+            prefix.extend(line)
+    return bytes(prefix + buf), True, False
+
+
+def split_load_stderr(text):
+    ordinary, slow = [], []
+    for line in text.splitlines(keepends=True):
+        if line.startswith("SLOW_TURN\t"):
+            slow.append(line[len("SLOW_TURN\t"):])
+        elif line.startswith(("LOAD_PHASE ", "UDP_CLOCK_EPOCH ")):
+            continue
+        else:
+            ordinary.append(line)
+    return "".join(ordinary), slow
 
 
 def complete_in_time(load):
@@ -378,11 +456,22 @@ class Runner:
                 self.active_hold["arm_pids"].append(server.pid)
             try:
                 command = self.measured_command(pinned(load_cpus, lg_argv))
-                load = launch(command, load_pidfile, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                load_env = os.environ | {"HIRSEL_UDP_MEASURE_CLOCK": "1"}
+                load = launch(command, load_pidfile, env=load_env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 try:
-                    out, load_err, samples, seen_masks, load_timeout = self.collect_load(load, load_pidfile, server.pid, profile)
+                    prefix_err, _, start_timeout = start_loadgen(load, marker, wait_phase=True)
+                    if start_timeout:
+                        stop_owned(load, load_pidfile, LOAD_NAMES)
+                        out_b, err_b = load.communicate()
+                        samples, seen_masks, load_timeout = [], {}, True
+                    else:
+                        out_b, err_b, samples, seen_masks, load_timeout = self.collect_load(
+                            load, load_pidfile, server.pid, profile)
                 finally:
                     stop_owned(load, load_pidfile, LOAD_NAMES)
+                out = out_b.decode("utf-8", errors="replace")
+                load_err, slow_rows = split_load_stderr((prefix_err + err_b).decode("utf-8", errors="replace"))
                 usage = poll_server(server, 3)
             finally:
                 stop_owned(server, server_pidfile, {"session", "session_rec", "session_u", "session_u_rec", "twin"})
@@ -395,6 +484,8 @@ class Runner:
             result = json.loads(out.strip().splitlines()[-1])
         except (ValueError, IndexError):
             result = None
+        if cell.get("slow_turns") and result is not None:
+            (self.data / (trial_id + ".tsv")).write_text(SLOW_TURN_HEADER + "".join(slow_rows))
 
         if self.active_hold is not None and "arm_windows" in self.active_hold:
             phase = result or {"warm_ns": arm_start_ns, "end_ns": arm_end_ns}

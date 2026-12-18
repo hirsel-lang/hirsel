@@ -28,7 +28,7 @@ from measurement import hold as measurement_hold
 from timing_shield import in_timing_slice, local_host, scoped_command
 
 from bench.multicore import build, regimes, run
-from bench.units.build import tool_inputs
+from bench.units.build import loadgen_inputs, tool_inputs
 from bench.units.contract import (
     A1_BINARIES, A1_SIDES, ARMS, BUILD_CPUS, BUILD_JOBS, BUILD_MEMORY_BYTES, CASES,
     CHECKBOX_BINARIES, CPU_DEFAULTS, FOREIGN_SHARE_LIMIT, HOLD_POLICY, MEASUREMENT_MEMORY_BYTES,
@@ -162,6 +162,7 @@ def prepare(cache, commit, suites, cases, cargo_scratch=None, *, control=None):
     need = {}
     if "a1" in suites:
         _, tool = tool_inputs()
+        _, lg = loadgen_inputs()
         need["a1"] = A1_BINARIES
     if "regimes" in suites:
         if any(case != "checkbox" for case in cases):
@@ -176,6 +177,8 @@ def prepare(cache, commit, suites, cases, cargo_scratch=None, *, control=None):
         if available(names):
             if family == "a1" and manifest.get("toolsrv") != tool:
                 raise ValueError("cached tool server inputs changed")
+            if family == "a1" and manifest.get("loadgen") != lg:
+                raise ValueError("cached load generator inputs changed")
             if family in peers and manifest.get("rust_controls", {}).get(family) != peers[family]:
                 raise ValueError(f"{family} cached control identity mismatch")
             if hashes(cache, names) != {name: recorded[name] for name in names}:
@@ -185,7 +188,8 @@ def prepare(cache, commit, suites, cases, cargo_scratch=None, *, control=None):
         compiler, runtime = (Path(artifacts[key]) for key in ("compiler", "runtime"))
         if family == "a1":
             manifest["toolsrv"] = tool
-            for stage in ("toolsrv", "hardware", "software", "hirsel"):
+            manifest["loadgen"] = lg
+            for stage in ("toolsrv", "loadgen", "hardware", "software", "hirsel"):
                 build_command([ROOT / "bench/units/build_scale.sh", "--rust-control", control, cache / "a1",
                                compiler, runtime, "lang", stage], local=True,
                               env={"UNITS_CARGO_TARGET": str((cargo_scratch or cache.parent) / "cargo-a1")})
@@ -647,7 +651,9 @@ def main():
                                                    control=args.rust_control)
             report.data["toolchain"] = read(cache / "toolchain.json")
             if "a1" in suites:
-                report.data["toolsrv"] = read(cache / "binaries.json")["toolsrv"]
+                binaries = read(cache / "binaries.json")
+                report.data["toolsrv"] = binaries["toolsrv"]
+                report.data["loadgen"] = binaries["loadgen"]
             report.save()
             signal.signal(signal.SIGALRM, scale.stop_at_deadline)
             signal.setitimer(signal.ITIMER_REAL, args.deadline_seconds or (14400 if full_regimes else 1800))
