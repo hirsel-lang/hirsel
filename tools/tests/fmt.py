@@ -2,10 +2,12 @@
 """Exercise the formatting, lint and Buck gate entry points."""
 
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -401,6 +403,7 @@ class GateSelection(Fixture):
         for module in checks:
             patches.enter_context(patch.object(module, 'check', self.record(module.__name__, True)))
         patches.enter_context(patch.object(lint.check_file_lengths, 'check_changed', self.record('lengths', True)))
+        patches.enter_context(patch.object(lint, 'check_cursor_source_pins', self.record('cursor_source_pins', True)))
         for module in (lint.check_doc_refs, lint.doc_gate):
             patches.enter_context(patch.object(module, 'check', self.record(module.__name__, ())))
 
@@ -528,6 +531,155 @@ if 'operator' in sys.argv and '--check' in sys.argv:
         with patch.dict(os.environ, {'FIXTURE_DARWIN_STATUS': '7'}):
             self.assertEqual(self.run_ci('--heavy'), 7)
         self.assertEqual(self.log_rows(self.buck_log)[-1], ['test', ci_gates.DARWIN_IMPORT_LAW])
+
+
+class CursorSourcePins(Fixture):
+    @staticmethod
+    def _digest(data):
+        return hashlib.sha256(
+            struct.pack('<Q', len(b'hirsel.text.v1')) + b'hirsel.text.v1'
+            + struct.pack('<Q', len(data)) + data
+        ).hexdigest()
+
+    @staticmethod
+    def _visibility(pins, *, markers='"work_open_", "work_progress", "work_reject"',
+                    fallback='_ => return false,', hash_expr='hirsel_core_ids::ContentHash::of_bytes(source.as_bytes())'):
+        arms = '\n'.join(f'        "{name}" => "{digest}",' for name, digest in pins)
+        return (
+            'pub(super) fn cursor_source(\n'
+            '    index: &hirsel_core_resolve::NameIndex,\n'
+            '    module: &crate::ModuleInput,\n'
+            ') -> bool {\n'
+            '    let source = &module.syntax.source;\n'
+            f'    if ![\n        {markers}\n    ].iter().any(|name| source.contains(name)) {{\n'
+            '        return true;\n'
+            '    }\n'
+            '    let expected = match name.as_str() {\n'
+            f'{arms}\n'
+            f'        {fallback}\n'
+            '    };\n'
+            f'    {hash_expr}.to_string() == expected\n'
+            '}\n'
+        )
+
+    def setUp(self):
+        super().setUp()
+        self.alpha = b'fn a() { work_open_a() }\n'
+        self.beta = b'fn b() { work_progress() }\n'
+        (self.root / 'core/core').mkdir(parents=True, exist_ok=True)
+        (self.root / 'core/core/alpha.hirsel').write_bytes(self.alpha)
+        (self.root / 'core/core/beta.hirsel').write_bytes(self.beta)
+        self.write(lint.CURSOR_PINS, self._visibility([
+            ('alpha', self._digest(self.alpha)),
+            ('beta', self._digest(self.beta)),
+        ]))
+        self.git('add', 'core/core', lint.CURSOR_PINS)
+        self.git('commit', '-qm', 'cursor pins')
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        patches = ExitStack()
+        self.addCleanup(patches.close)
+        for module in (
+            lint.check_boundaries, lint.check_bug_classes, lint.check_core_names,
+            lint.check_env_vars, lint.check_target, lint.check_unreachable_rationale,
+        ):
+            patches.enter_context(patch.object(module, 'check', return_value=True))
+        patches.enter_context(patch.object(lint, 'script', return_value=True))
+
+    def test_stale_pinned_module_fails_by_name_without_rewriting_pins(self):
+        pin_file = self.root / lint.CURSOR_PINS
+        before_pins = pin_file.read_bytes()
+        updated = b'fn a() { work_open_a() }\r\n'
+        (self.root / 'core/core/alpha.hirsel').write_bytes(updated)
+        status, output = self.run_result(lint.main)
+        self.assertEqual(status, 1, output)
+        self.assertIn(
+            f'{lint.CURSOR_PINS}: alpha (core/core/alpha.hirsel) is stale: '
+            f'pinned {self._digest(self.alpha)}, got {self._digest(updated)}',
+            output,
+        )
+        self.assertNotIn('beta', output)
+        self.assertEqual(pin_file.read_bytes(), before_pins)
+        self.assertEqual(self.log_rows(self.buck_log), [])
+
+    def test_updated_module_and_pin_table_passes(self):
+        updated = b'fn a() { work_open_b() }\n'
+        (self.root / 'core/core/alpha.hirsel').write_bytes(updated)
+        self.write(lint.CURSOR_PINS, self._visibility([
+            ('alpha', self._digest(updated)),
+            ('beta', self._digest(self.beta)),
+        ]))
+        status, output = self.run_result(lint.main)
+        self.assertEqual(status, 0, output)
+        self.assertIn('lint: cursor source pins: pass', output)
+
+    def test_changed_pin_table_with_stale_entry_fails(self):
+        self.write(lint.CURSOR_PINS, self._visibility([
+            ('alpha', self._digest(self.alpha)),
+            ('beta', '0' * 64),
+        ]))
+        status, output = self.run_result(lint.main)
+        self.assertEqual(status, 1, output)
+        self.assertIn('beta (core/core/beta.hirsel) is stale', output)
+        self.assertNotIn('alpha', output)
+
+    def test_unpinned_and_nested_cursor_modules_fail_while_tests_are_ignored(self):
+        test_file = self.write('core/core/tests/alpha.hirsel', 'fn t() { work_open_x() }\n')
+        status, output = self.run_result(lint.main)
+        self.assertEqual(status, 0, output)
+        self.assertNotIn('cursor source pins', output)
+        test_file.unlink()
+
+        for rel, body in (
+            ('core/core/gamma.hirsel', 'fn g() { work_progress() }\n'),
+            ('core/core/sub/delta.hirsel', 'fn d() { work_reject() }\n'),
+        ):
+            added = self.write(rel, body)
+            with self.subTest(path=rel):
+                status, output = self.run_result(lint.main)
+                self.assertEqual(status, 1, output)
+                self.assertIn(f'({rel}) uses a work cursor without a pin', output)
+            added.unlink()
+
+    def test_deleted_pinned_module_fails_closed(self):
+        (self.root / 'core/core/alpha.hirsel').unlink()
+        status, output = self.run_result(lint.main)
+        self.assertEqual(status, 1, output)
+        self.assertIn('alpha (core/core/alpha.hirsel) is missing', output)
+
+    def test_malformed_pin_table_fails_closed(self):
+        valid = [('alpha', self._digest(self.alpha)), ('beta', self._digest(self.beta))]
+        cases = {
+            'missing function': 'pub(super) fn other() -> bool { true }\n',
+            'missing fallback': self._visibility(valid, fallback=''),
+            'permissive fallback': self._visibility(valid, fallback='_ => return true,'),
+            'duplicate pin': self._visibility(valid + [('alpha', self._digest(self.alpha))]),
+            'uppercase digest': self._visibility([('alpha', self._digest(self.alpha).upper()), valid[1]]),
+            'short digest': self._visibility([('alpha', 'abcd'), valid[1]]),
+            'combined pattern': self._visibility(valid, fallback='"gamma" | "delta" => "' + '0' * 64 + '",'),
+            'unexpected hash': self._visibility(valid, hash_expr='source.len()'),
+            'empty markers': self._visibility(valid, markers=''),
+        }
+        for label, text in cases.items():
+            with self.subTest(case=label):
+                self.write(lint.CURSOR_PINS, text)
+                status, output = self.run_result(lint.main)
+                self.assertEqual(status, 1, output)
+                self.assertIn('lint: cursor source pins: fail', output)
+
+        self.write(lint.CURSOR_PINS, self._visibility(
+            valid,
+            markers='"work_open_", "work_progress", "work_reject",',
+            fallback='_ => return false',
+        ))
+        status, output = self.run_result(lint.main)
+        self.assertEqual(status, 0, output)
+        self.assertIn('lint: cursor source pins: pass', output)
+
+    def test_unrelated_rust_change_does_not_run_cursor_pin_check(self):
+        self.write('crates/example/src/lib.rs', 'fn new() {}\n')
+        status, output = self.run_result(lint.main)
+        self.assertEqual(status, 0, output)
+        self.assertNotIn('cursor source pins', output)
 
 
 class CorpusInventory(Fixture):
