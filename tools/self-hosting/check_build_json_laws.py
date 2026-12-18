@@ -77,13 +77,18 @@ def assert_envelope(doc, *, command, contract, exit_code):
     else:
         assert doc["exit_class"] != "ok" and isinstance(doc["error"], dict), doc
         err = doc["error"]
-        assert err["code"] in VALID_CODES and err["exit_class"] == doc["exit_class"], err
+        codes = VALID_CODES | ({"no_tests", "test_failed"} if command == "test" else set())
+        kinds = VALID_DIAG_KINDS | ({"compiler"} if command == "test" else set())
+        assert err["code"] in codes and err["exit_class"] == doc["exit_class"], err
         assert isinstance(err["message"], str) and err["message"], err
-        assert err["retry"] == {"kind": "none"}, err
+        if command == "test":
+            assert err["retry"] in ("none", {"kind": "none"}), err
+        else:
+            assert err["retry"] == {"kind": "none"}, err
         assert len(doc["diagnostics"]) >= 1, doc
         assert any(d.get("severity") == "error" for d in doc["diagnostics"]), doc["diagnostics"]
         for d in doc["diagnostics"]:
-            assert d["kind"] in VALID_DIAG_KINDS and d["code"] in VALID_CODES, d
+            assert d["kind"] in kinds and d["code"] in codes, d
             assert isinstance(d["message"], str) and d["message"], d
 
 
@@ -369,17 +374,19 @@ def verify_test_fixtures(*, require_repo_wasm_laws: bool = False) -> None:
         abs_target = repo_wasm_laws if has_repo_wasm else rel_fx.resolve()
         for fx_spec, check_dir in ((f"wasm_laws={abs_target}", abs_target),
                                    ("wasm_laws=../rel_wasm_laws", rel_fx)):
-            rc, out, err = _run(["test", ".", "--json", "--fixture", fx_spec], proj)
+            rc, out, err = _run(["test", ".", "--json", "--rerun", "--fixture", fx_spec], proj)
             assert rc == 0 and err == "", (fx_spec, rc, out, err)
             doc = json.loads(out)
             assert_envelope(doc, command="test", contract="execute", exit_code=0)
             assert doc["result"]["passed"] is True and doc["result"]["summary"]["passed"] == 2, doc
+            assert doc["result"]["summary"]["cached"] == 0, doc
+            assert all(t["source"] == "executed" for t in doc["result"]["tests"]), doc
             assert not (check_dir / "should_fail.txt").exists()
 
-        rc, out, err = _run(["--json", "test", ".", "--exact", "local/box_consumer@1/laws/reads_box",
+        rc, out, err = _run(["--json", "test", ".", "--rerun", "--exact", "local/box_consumer@1/laws/reads_box",
                              "--fixture", f"wasm_laws={abs_target}"], proj)
         assert rc == 0 and err == "" and json.loads(out)["result"]["passed"] is True, (rc, out, err)
-        rc, out, err = _run(["test", ".", "--exact", "local/box_consumer@1/laws/pure_sibling", "--json",
+        rc, out, err = _run(["test", ".", "--rerun", "--exact", "local/box_consumer@1/laws/pure_sibling", "--json",
                              "--fixture", f"wasm_laws={abs_target}"], proj)
         assert rc == 0 and err == "" and json.loads(out)["result"]["passed"] is True, (rc, out, err)
 
@@ -487,10 +494,99 @@ def verify_test_fixtures(*, require_repo_wasm_laws: bool = False) -> None:
         assert rc == 1 and "member capability unsupported" in json.loads(out)["error"]["message"]
 
 
+def verify_test_rerun(*, require_repo_wasm_laws: bool = False) -> None:
+    compiler = ROOT / "compiler"
+    for args in (
+        ["test", "hirsel-core-diag", "--json", "--rerun"],
+        ["--json", "test", "hirsel-core-diag", "--rerun"],
+    ):
+        rc, out, err = _run(args, compiler)
+        assert rc == 0 and err == "", (args, rc, out, err)
+        doc = json.loads(out)
+        assert_envelope(doc, command="test", contract="execute", exit_code=0)
+        assert doc["result"]["passed"] is True, doc
+        assert doc["result"]["summary"] == {"passed": 4, "failed": 0, "timed_out": 0, "cached": 0, "not_run": 0}, doc
+        assert all(row["source"] == "executed" and row["wall_ms"] >= 0 for row in doc["result"]["tests"]), doc
+
+    rc, out, err = _run(["test", "hirsel-core-diag", "--json", "--rerun", "--filter", "law_headings"], compiler)
+    assert rc == 0 and err == "", (rc, out, err)
+    doc = json.loads(out)
+    assert [row["definition"] for row in doc["result"]["tests"]] == [
+        "hirsel.ai/core_diag@1/laws/law_headings_and_fences"
+    ], doc
+
+    rc, out, err = _run([
+        "test", "hirsel-core-diag", "--json", "--rerun",
+        "--exact", "hirsel.ai/core_diag@1/laws/law_headings_and_fences",
+    ], compiler)
+    assert rc == 0 and err == "", (rc, out, err)
+    assert len(json.loads(out)["result"]["tests"]) == 1, out
+
+    rc, out, err = _run(["test", "hirsel-core-diag", "--list", "--json", "--rerun"], compiler)
+    assert rc == 0 and err == "", (rc, out, err)
+    listed = json.loads(out)
+    assert_envelope(listed, command="test", contract="read", exit_code=0)
+    assert listed["result"]["mode"] == "list" and len(listed["result"]["tests"]) == 4, listed
+
+    for bad_args in (
+        ["test", "hirsel-core-diag", "--rerun", "--bogus"],
+        ["test", "hirsel-core-diag", "--rerun=1"],
+    ):
+        rc, out, err = _run(bad_args, compiler)
+        assert rc == 2 and "unknown option" in err, (bad_args, rc, out, err)
+
+    rc, out, err = _run(["test", "hirsel-core-diag", "--json", "--rerun", "--filter", "does_not_exist"], compiler)
+    assert rc == 2 and err == "", (rc, out, err)
+    no_tests = json.loads(out)
+    assert_envelope(no_tests, command="test", contract="execute", exit_code=2)
+    assert no_tests["error"]["code"] == "no_tests", no_tests
+
+    rc, out, err = _run(["test", "hirsel-core-diag", "--rerun", "--backend", "eval"], compiler)
+    assert rc == 70 and "test is not served" in err, (rc, out, err)
+
+    with tempfile.TemporaryDirectory(prefix="rerun-fail-") as tmp:
+        ws = Path(tmp)
+        files = dict(cli_dev_loop.workspace())
+        files["app/tests/laws.hirsel"] = b"@test\nfn rejected() -> Result[(), ()] { Error(()) }\n"
+        cli_dev_loop.write(ws, files)
+        expected_repro = "hirsel test app --exact local/app@1/laws/rejected --rerun"
+        rc, out, err = _run(["test", "app", "--rerun"], ws)
+        assert rc == 1 and err == "", (rc, out, err)
+        assert f"repro: {expected_repro}\n" in out, out
+        rc, out, err = _run(["test", "app", "--rerun", "--json"], ws)
+        assert rc == 1 and err == "", (rc, out, err)
+        doc = json.loads(out)
+        assert_envelope(doc, command="test", contract="execute", exit_code=1)
+        assert doc["result"]["tests"][0]["source"] == "executed", doc
+        assert doc["result"]["tests"][0]["repro"] == expected_repro, doc
+        assert doc["error"]["message"] == "1 failed, 0 timed out", doc
+
+    has_issued = (
+        (ROOT / "core/programs/wasm_laws/box.wasm").is_file()
+        and (ROOT / "core/hosts/net").is_dir()
+        and (ROOT / "tools/tests/issued_admission.py").is_file()
+    )
+    if require_repo_wasm_laws:
+        assert has_issued, "missing issued_admission repo inputs"
+    if has_issued:
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "tools.tests.issued_admission", str(HIRSEL), "--json"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+        doc = json.loads(proc.stdout)
+        assert_envelope(doc, command="test", contract="execute", exit_code=1)
+        assert doc["error"]["code"] == "check_refused", doc
+        assert doc["error"]["message"] == "hirsel-code-admission/tests/wasm_box.hirsel:148:4: member capability unsupported", doc
+
+
 def verify_all(workspace_member: str = "hirsel-source", *, require_repo_wasm_laws: bool = False) -> None:
     verify_compiler_workspace(workspace_member)
     verify_acceptance_cases()
     verify_test_fixtures(require_repo_wasm_laws=require_repo_wasm_laws)
+    verify_test_rerun(require_repo_wasm_laws=require_repo_wasm_laws)
 
 
 if __name__ == "__main__":
