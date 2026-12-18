@@ -228,3 +228,30 @@ def run_worker_suite(install, driver, root, client):
     prun = install.offline(pbin, pwork)
     assert (prun.returncode, prun.stdout, prun.stderr) == (0, b"installer parent scopes verified\n", b""), prun
     print("worker parent scopes: OfflineInstaller and OnlineInstaller(Tagged|Rolling|Mirror) verified", flush=True)
+
+    # Trusted online proxy_from_env binding: direct, NO_PROXY bypass, and fail-closed on malformed proxy.
+    xdir = root / "worker-proxy"
+    xdir.mkdir()
+    xbin = install.build(
+        driver, xdir, units,
+        'Stdout, Env(["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"])',
+        "proxy_env", client,
+    )
+    xwork = xdir / "cold"
+    xwork.mkdir()
+    def run_proxy(extra_env):
+        cmd = ["bwrap", "--unshare-net", "--die-with-parent", "--clearenv", "--proc", "/proc",
+               "--dev", "/dev", "--tmpfs", "/tmp", "--bind", xwork, "/work", "--chdir", "/work",
+               "--ro-bind", xbin, "/bin-under-test"]
+        for path in ("/lib", "/lib64", "/usr/lib", "/etc/ld.so.cache"):
+            if os.path.exists(path):
+                cmd.extend(["--ro-bind", path, path])
+        for k, v in extra_env.items():
+            cmd.extend(["--setenv", k, v])
+        cmd.append("/bin-under-test")
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    assert run_proxy({}).stdout == b"direct\n"
+    assert run_proxy({"HTTPS_PROXY": "http://127.0.0.1:8080", "NO_PROXY": "github.com"}).stdout == b"bypass-gh 127.0.0.1:8080\n"
+    assert run_proxy({"HTTPS_PROXY": "socks5://127.0.0.1:1080"}).stdout == b"refused invalid\n"
+    assert run_proxy({"HTTPS_PROXY": "http://127.0.0.1:notaport"}).stdout == b"refused invalid\n"
+    print("worker proxy env: direct, NO_PROXY re-evaluation, and fail-closed refusal verified", flush=True)
