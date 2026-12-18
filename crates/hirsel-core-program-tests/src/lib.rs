@@ -29,9 +29,6 @@ pub fn package(name: &str) -> hirsel_core_ids::PackageId {
     hirsel_core_driver::package(name)
 }
 
-#[path = "../../../core/front/support/numeric_oracle.rs"]
-mod numeric_oracle;
-
 fn std_manifest() -> PackageManifest {
     let mut manifest = PackageManifest::mapped(
         &repo().join("core/std"),
@@ -81,11 +78,22 @@ pub fn source_manifest(source: &str, path: PathBuf, core: &Path, module: &str) -
         packages,
     };
     fixture_packages(source, &mut inputs);
-    if source
+    for (name, dir) in source
         .lines()
-        .any(|line| line == "// library: numeric-oracle")
+        .filter_map(|l| l.strip_prefix("// fixture: package ")?.split_once(' '))
     {
-        numeric_oracle::add_dependency(&mut inputs, &repo().join("core"));
+        let id = hirsel_core_ids::PackageId::v1(name);
+        let mut library =
+            PackageManifest::directory(&repo().join("core").join(dir), id.clone(), false).unwrap();
+        library.dependencies.push(package("core"));
+        inputs
+            .packages
+            .iter_mut()
+            .find(|p| p.package == package("app"))
+            .unwrap()
+            .dependencies
+            .push(id);
+        inputs.packages.push(library);
     }
     inputs
 }

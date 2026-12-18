@@ -2,112 +2,13 @@ use super::*;
 
 #[test]
 fn bounded_integer_controls() {
-    use crate::numeric_oracle::{INTEGER_TYPES, integer_cases, integers};
-    for ty in INTEGER_TYPES {
-        let source = integers(ty);
-        let checked = Checked::source(&source, None);
-        let product = &checked.product;
-        assert!(
-            product.accepted(),
-            "{ty}: {:?} {:?}",
-            product.diagnostics,
-            product.incomplete
-        );
-        let roots = ["mono", "generic"].map(|name| {
-            Identity::plain(DefPath::from_full(&format!("app@1/main/{name}")).unwrap())
-        });
-        let units = product
-            .units(
-                roots.to_vec(),
-                hirsel_core_driver::InstanceLimit::fixed(256),
-            )
-            .unwrap();
-        let modules = units.modules().unwrap();
-        for unit in &modules {
-            wf::module(unit.module).unwrap();
-        }
-        let (module, _) = hirsel_core_materialize::join(&modules, &roots[0]).unwrap();
-        let find = |key: &Identity| {
-            FuncId(
-                module
-                    .functions
-                    .iter()
-                    .position(|f| module.identity(f.instance) == *key)
-                    .unwrap() as u32,
-            )
-        };
-        let functions = roots.each_ref().map(find);
-        let anchor = |site: hirsel_core_ir::Anchor| {
-            let path = &module.items[site.item.index()];
-            let filename = if path.0.name == "exercise" {
-                include_str!(
-                    "../../../../core/front/fixtures/numeric-generics/oracle/arithmetic.hirsel"
-                )
-            } else {
-                assert_eq!(path.0.name, "concrete");
-                &source
-            };
-            let item = filename
-                .split_once(&format!("fn {}", path.0.name))
-                .unwrap()
-                .1;
-            let header = if path.0.name == "exercise" {
-                "pub fn exercise"
-            } else {
-                "fn concrete"
-            };
-            let offset = site.start as usize - header.len();
-            let prefix = &item[..offset];
-            (
-                prefix.matches('\n').count(),
-                prefix.rsplit('\n').next().unwrap().len(),
-            )
-        };
-        for (args, expected) in integer_cases(ty) {
-            let signature =
-                &module.signatures[module.functions[functions[0].index()].signature.index()];
-            let words = signature
-                .params
-                .iter()
-                .zip(args)
-                .map(|(param, value)| {
-                    let hirsel_core_ir::Param::Value(ty) = param else {
-                        panic!("scalar argument")
-                    };
-                    eval::scalar(*ty, &value.to_string())
-                })
-                .collect::<Vec<_>>();
-            let [mono, generic] = functions.map(|f| eval::run(&module, f, &words, 1 << 20));
-            let scalar = signature.results[0].ty();
-            let expected = match expected {
-                Ok(value) => {
-                    eval::Outcome::Returned(vec![eval::scalar(scalar, &value.to_string())])
-                }
-                Err(kind) => eval::Outcome::Failed(vec![kind.into()]),
-            };
-            assert_eq!(mono.outcome, expected, "{ty} {args:?}");
-            assert_eq!(generic.outcome, mono.outcome, "{ty} {args:?}");
-            assert_eq!(generic.steps, mono.steps, "{ty} {args:?}");
-            assert_eq!(generic.used, 0, "{ty} {args:?}");
-            assert_eq!(generic.trace, [7], "{ty} {args:?}");
-            assert_eq!(generic.trace, mono.trace);
-            let sites = |r: &eval::Report| {
-                r.sites
-                    .iter()
-                    .map(|site| site.map(anchor))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(sites(&mono), sites(&generic), "{ty} {args:?}");
-        }
-    }
+    let errors = run_case(&root().join("fixtures/numeric-generics/consumer/integers.hirsel"));
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
 #[test]
 fn bounded_numeric_words_and_diagnostics() {
-    let mut errors = run_source_case(
-        &root().join("fixtures/numeric-generics/consumer/words.hirsel"),
-        crate::numeric_oracle::consumer(),
-    );
+    let mut errors = run_case(&root().join("fixtures/numeric-generics/consumer/words.hirsel"));
     for name in [
         "numeric-generic-root",
         "numeric-rigid-refused",
@@ -118,7 +19,50 @@ fn bounded_numeric_words_and_diagnostics() {
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
-pub(super) fn closed_float_code(units: &[hirsel_core_materialize::Unit<'_>]) {
+pub(super) fn check(
+    path: &Path,
+    source: &str,
+    module: &Module,
+    functions: &HashMap<String, FuncId>,
+    units: &[hirsel_core_materialize::Unit<'_>],
+) {
+    if !path
+        .parent()
+        .unwrap()
+        .ends_with("numeric-generics/consumer")
+    {
+        return;
+    }
+    let costs: Vec<_> = case_source::expectations(source)
+        .filter_map(|e| e.strip_prefix("cost ")?.split_once(" = "))
+        .collect();
+    if costs.is_empty() {
+        return closed_float_code(units);
+    }
+    for (generic, mono) in costs {
+        let calls: Vec<_> = case_source::expectations(source)
+            .filter_map(|e| e.strip_prefix("run ")?.split(' ').next())
+            .filter_map(|call| call.strip_prefix(generic)?.strip_prefix('('))
+            .collect();
+        assert!(!calls.is_empty(), "cost {generic}: no runs");
+        for args in calls {
+            let [g, m] = [generic, mono].map(|name| {
+                let call = format!("{name}({args}");
+                match residue::call_args(module, functions, &call) {
+                    Some(Ok((f, words))) => eval::run(module, f, &words, 1 << 20),
+                    other => panic!("cost {call}: {other:?}"),
+                }
+            });
+            assert_eq!(
+                (g.steps, g.used, m.used),
+                (m.steps, 0, 0),
+                "steps and admitted bytes of {generic}({args} against {mono}"
+            );
+        }
+    }
+}
+
+fn closed_float_code(units: &[hirsel_core_materialize::Unit<'_>]) {
     use hirsel_core_ir::{BinaryOp, Callee, Inst};
     use hirsel_core_layout::Scalar;
     let mut checked = std::collections::BTreeSet::new();

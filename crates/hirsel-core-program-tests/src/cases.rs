@@ -330,9 +330,7 @@ pub(crate) fn run_source_case(path: &Path, source: String) -> Vec<String> {
         }
         assert_eq!(checked, 4);
     }
-    if path.ends_with("numeric-generics/consumer/words.hirsel") {
-        numeric_cost::closed_float_code(&unit_modules);
-    }
+    numeric_cost::check(path, &source, module, &functions, &unit_modules);
     if path.file_stem().is_some_and(|x| x == "ordered-cost") {
         ordered_cost::check(&unit_modules);
     }
@@ -377,7 +375,7 @@ pub(crate) fn run_source_case(path: &Path, source: String) -> Vec<String> {
     for e in compared.rest.iter().copied() {
         let words: Vec<&str> = e.split_whitespace().collect();
         match words.as_slice() {
-            ["accept"] => {}
+            ["accept"] | ["cost", ..] => {}
             ["cached"] => {
                 let warm = crate::Driver::new(crate::FIXTURE_COMPILER)
                     .check(
