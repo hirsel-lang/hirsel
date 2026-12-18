@@ -1452,3 +1452,127 @@ fn switch_compares_small_keys_without_truncating_wide_keys() -> Result[(), ()] {
     assert(keys == [127u64, 128, 2147483647, 2147483648])
     Ok(())
 }
+
+@test
+fn wrapping_neg_and_zero_mask_lower_without_conditional_branches() -> Result[(), ()] {
+    let source =
+        #|fn neg64(x: u64) -> u64 noalloc { int.wrapping_neg(x) }
+        #|fn neg32(x: u32) -> u32 noalloc { int.wrapping_neg(x) }
+        #|fn neg16(x: u16) -> u16 noalloc { int.wrapping_neg(x) }
+        #|fn neg8(x: u8) -> u8 noalloc { int.wrapping_neg(x) }
+        #|fn zero_mask_bits(word: u64) -> u64 noalloc {
+        #|    int.wrapping_sub((word | int.wrapping_neg(word)) >> 63, 1)
+        #|}
+        #|
+    let Ok(take parsed) = check.read(clone(string.as_bytes(source)), 1048576) else {
+        fail("unread")
+    }
+    let mut m = take parsed
+    let Ok(take c) = check.check(mut m) else {
+        fail("refused")
+    }
+    let Ok(take bodies) = native.bodies(m, c) else {
+        fail("not lowered")
+    }
+    assert(list.len(bodies) >= 5)
+    for id in 0u64 .. 5 {
+        let b = clone(bodies[id])
+        for blk in view b.blocks {
+            match blk.term {
+                ir.Branch(..) | ir.Switch(..) => fail("conditional IR branch in wrapping_neg body \(id)"),
+                _ => {}
+            }
+        }
+        let xp = plan_of(clone(b))
+        assert(direct_check.plan(clone(b), clone(xp)) == Ok(()))
+        let xm = encoded(xp, int.narrow(id), 0)
+        assert(direct_check.references([clone(xm)], 0) == Ok(()))
+        let Ok(xinsns) = direct_check.decode(xm.bytes) else {
+            return Error(())
+        }
+        let mut xjcc = 0u64
+        for insn in xinsns {
+            let is_jcc = (insn.opcode >= 0x70 && insn.opcode <= 0x7F)
+                || (insn.opcode >= 0x0F80 && insn.opcode <= 0x0F8F)
+            if is_jcc {
+                // body 4 (`zero_mask_bits`) has one `>> 63` shift whose public-count bounds
+                // check is a single `jae` (0x0F83); wrapping_neg itself must emit zero branches.
+                if id == 4 && insn.opcode == 0x0F83 && xjcc == 0 {
+                    xjcc += 1
+                } else {
+                    fail("x86 conditional branch opcode \(insn.opcode) in body \(id)")
+                }
+            }
+        }
+        let ap = arm_plan_of(clone(b))
+        assert(direct_check.arm_plan(clone(b), clone(ap)) == Ok(()))
+        let Ok(take am) = direct_aarch64.encode(ap, int.narrow(id), 0) else {
+            fail("aarch64 encoding refused")
+        }
+        assert(relocations_hold([clone(am)]))
+        let mut ajcc = 0u64
+        for pc in am.exec.insns {
+            let w: u32 = list.word_le(am.bytes, pc)
+            let is_bcond = (w & 0xFF000010) == 0x54000000
+            let is_cbz = (w & 0x7E000000) == 0x34000000
+            let is_tbz = (w & 0x7E000000) == 0x36000000
+            if is_bcond || is_cbz || is_tbz {
+                // AArch64 `b.hs` (cond == 2) for the single public-count `>> 63` check in body 4.
+                if id == 4 && is_bcond && (w & 0xF) == 2 && ajcc == 0 {
+                    ajcc += 1
+                } else {
+                    fail("aarch64 conditional branch \(w) in body \(id)")
+                }
+            }
+        }
+        if id == 0 {
+            for (x, want) in [
+                (0u64, 0u64),
+                (1u64, 0xFFFFFFFFFFFFFFFFu64),
+                (0x8000000000000000u64, 0x8000000000000000u64),
+                (0xFFFFFFFFFFFFFFFFu64, 1u64),
+            ] {
+                assert(returned(execute(am.bytes, 0, [x], 100))[0] == want)
+            }
+        } else if id == 1 {
+            for (x, want) in [
+                (0u64, 0u64),
+                (1u64, 0xFFFFFFFFu64),
+                (0x80000000u64, 0x80000000u64),
+                (0xFFFFFFFFu64, 1u64),
+            ] {
+                assert(returned(execute(am.bytes, 0, [x], 100))[0] == want)
+            }
+        } else if id == 2 {
+            for (x, want) in [(0u64, 0u64), (1u64, 0xFFFFu64), (0x8000u64, 0x8000u64), (0xFFFFu64, 1u64)] {
+                assert(returned(execute(am.bytes, 0, [x], 100))[0] == want)
+            }
+        } else if id == 3 {
+            for (x, want) in [(0u64, 0u64), (1u64, 0xFFu64), (0x80u64, 0x80u64), (0xFFu64, 1u64)] {
+                assert(returned(execute(am.bytes, 0, [x], 100))[0] == want)
+            }
+        } else {
+            for (x, want) in [
+                (0u64, 0xFFFFFFFFFFFFFFFFu64),
+                (1u64, 0u64),
+                (0x8000000000000000u64, 0u64),
+                (0xFFFFFFFFFFFFFFFFu64, 0u64),
+            ] {
+                assert(returned(execute(am.bytes, 0, [x], 100))[0] == want)
+            }
+        }
+    }
+    let check_ir =
+        #|fn main() -> u64 {
+        #|    let a = if int.wrapping_neg(0u64) == 0 && int.wrapping_neg(1u64) == 0xFFFFFFFFFFFFFFFFu64
+        #|        && int.wrapping_neg(0x8000000000000000u64) == 0x8000000000000000u64
+        #|        && int.wrapping_neg(0xFFFFFFFFFFFFFFFFu64) == 1u64 { 1u64 } else { 0u64 }
+        #|    let b = if int.wrapping_neg(0u8) == 0 && int.wrapping_neg(1u8) == 255
+        #|        && int.wrapping_neg(128u8) == 128 && int.wrapping_neg(255u8) == 1 { 2u64 } else { 0u64 }
+        #|    let c = if int.wrapping_neg(1u16) == 65535 && int.wrapping_neg(1u32) == 0xFFFFFFFFu32 { 4u64 } else { 0u64 }
+        #|    a + b + c
+        #|}
+        #|
+    assert(rn_gave(check_ir, 7, ""))
+    Ok(())
+}
