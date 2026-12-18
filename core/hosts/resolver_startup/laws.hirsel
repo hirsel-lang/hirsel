@@ -193,3 +193,199 @@ fn lifecycle_uses_the_single_owner_of_slot_four() -> Result[(), ()] {
     assert(plain == "direct")
     Ok(())
 }
+
+type Event: key + send = Opened | Posted(u64) | Finished | Settled | Entered | Freed | Returned
+
+fn mark(log: Sender[Event], event: Event) noalloc {
+    let Ok(_) = channel.try_send(log, event) else {
+        fail("unexpected event")
+    }
+}
+
+fn opened(log: Sender[Event]) -> Result[(), Capacity] {
+    mark(log, Opened)
+    Ok(())
+}
+
+fn posted(log: Sender[Event], token: u64) noalloc {
+    mark(log, Posted(token))
+}
+
+fn finished(log: Sender[Event]) noalloc {
+    mark(log, Finished)
+}
+
+fn settled(log: Sender[Event]) noalloc {
+    mark(log, Settled)
+}
+
+fn event(log: Receiver[Event], expected: Event) {
+    let Ok(actual) = channel.try_receive(log) else {
+        fail("missing event")
+    }
+    assert(actual == expected)
+}
+
+fn quiet(log: Receiver[Event]) {
+    let Error(Empty) = channel.try_receive(log) else {
+        fail("extra event")
+    }
+}
+
+fn issued(log: Sender[Event]) -> Completion[Outside[Sender[Event]], u64] {
+    result.unwrap(begin_outside(channel.sender(log), 77, opened, posted, finished))
+}
+
+resource type Head {
+    witness: Sender[Event],
+} drop(head) noalloc {
+    mark(head.witness, Freed)
+}
+
+fn blocked_lookup(take input: (Detached[Sender[Event]], Receiver[()])) -> u64 waits {
+    let (take work, take release) = take input
+    result.unwrap(run_lookup(
+        take work,
+        scoped fn(meter: Sender[Event]) -> u64 waits {
+            let room = bound bytes 128 {
+                ()
+            }
+            let excess = bound bytes 129 {
+                ()
+            }
+            assert(result.is_ok(room) && !result.is_ok(excess))
+            let head = result.unwrap(Head(witness: channel.sender(meter)))
+            mark(meter, Entered)
+            result.unwrap(channel.receive(release))
+            drop(take head)
+            mark(meter, Returned)
+            91
+        },
+    ))
+}
+
+@test
+fn abandonment_during_lookup_keeps_the_worker_paid(tasks: Tasks) -> Result[(), ()] waits {
+    let (take log, take seen): (Sender[Event], Receiver[Event]) = channel.new(8)
+    let (take go, take gate): (Sender[()], Receiver[()]) = channel.new(1)
+    let mut c = issued(log)
+    event(seen, Opened)
+    let paid = bound bytes 1024 {
+        let work = result.unwrap(detach_lookup(channel.sender(log), 128, settled))
+        let job = result
+            .unwrap(task.try_spawn(tasks, bytes 512, (take work, take gate), blocked_lookup))
+        assert(result.unwrap(channel.receive(seen)) == Entered)
+        abandon(mut c)
+        abandon(mut c)
+        event(seen, Finished)
+        quiet(seen)
+        let before = bound bytes 512 {
+            ()
+        }
+        assert(!result.is_ok(before))
+        result.unwrap(channel.send(go, ()))
+        let code = result.unwrap(task.join(take job))
+        event(seen, Freed)
+        event(seen, Returned)
+        event(seen, Settled)
+        complete(mut c, code, post_ready)
+        let after = bound bytes 1024 {
+            ()
+        }
+        assert(result.is_ok(after))
+    }
+    result.unwrap(take paid)
+    assert(answer(mut c) == None)
+    quiet(seen)
+    Ok(())
+}
+
+@test
+fn delivery_posts_once_to_the_issuing_waiter() -> Result[(), ()] waits {
+    let (take log, take seen): (Sender[Event], Receiver[Event]) = channel.new(8)
+    let (take other, take unrelated): (Sender[Event], Receiver[Event]) = channel.new(8)
+    let mut c = issued(log)
+    let mut sibling = issued(other)
+    event(seen, Opened)
+    event(unrelated, Opened)
+    let work = result.unwrap(detach_lookup(channel.sender(log), 128, settled))
+    let result_code = run_lookup(
+        take work,
+        scoped fn(meter: Sender[Event]) -> u64 waits {
+            mark(meter, Returned)
+            91
+        },
+    )
+    event(seen, Returned)
+    event(seen, Settled)
+    complete(mut c, result.unwrap(result_code), post_ready)
+    complete(mut c, 92u64, post_ready)
+    event(seen, Posted(77))
+    event(seen, Finished)
+    assert(answer(mut c) == Some(91u64))
+    assert(answer(mut c) == None)
+    abandon(mut c)
+    quiet(seen)
+    quiet(unrelated)
+    abandon(mut sibling)
+    event(unrelated, Finished)
+    quiet(unrelated)
+    Ok(())
+}
+
+@test
+fn refused_or_unstarted_work_settles_without_a_ready() -> Result[(), ()] waits {
+    let (take log, take seen): (Sender[Event], Receiver[Event]) = channel.new(12)
+    let full: Result[
+        Completion[Outside[Sender[Event]], u64],
+        Capacity,
+    ] = begin_outside(
+        channel.sender(log),
+        77,
+        fn(_issuer: Sender[Event]) -> Result[(), Capacity] {
+            Error(Capacity(requested: 8, available: 0))
+        },
+        posted,
+        finished,
+    )
+    let Error(Capacity(requested: 8, available: 0)) = full else {
+        return Error(())
+    }
+    quiet(seen)
+    let refused = bound bytes 0 {
+        let c: Result[
+            Completion[Outside[Sender[Event]], u64],
+            Capacity,
+        ] = begin_outside(channel.sender(log), 77, opened, posted, finished)
+        let Error(_) = c else {
+            fail("unexpected pin")
+        }
+        let Error(_) = detach_lookup(channel.sender(log), 64, settled) else {
+            fail("unexpected job")
+        }
+    }
+    result.unwrap(take refused)
+    event(seen, Settled)
+    let mut c = issued(log)
+    event(seen, Opened)
+    let queued = result.unwrap(detach_lookup(channel.sender(log), 64, settled))
+    drop(take queued)
+    event(seen, Settled)
+    let work = result.unwrap(detach_lookup(channel.sender(log), 64, settled))
+    let refusal = bound bytes 63 {
+        run_lookup(
+            take work,
+            fn(_meter: Sender[Event]) -> i32 waits {
+                fail("lookup without admission")
+            },
+        )
+    }
+    let Ok(Error(_)) = refusal else {
+        return Error(())
+    }
+    event(seen, Settled)
+    abandon(mut c)
+    event(seen, Finished)
+    quiet(seen)
+    Ok(())
+}
