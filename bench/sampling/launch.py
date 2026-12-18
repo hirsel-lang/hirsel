@@ -89,3 +89,30 @@ def floor(argv, *, server, port, arm, env=None):
             actions.append((os.POSIX_SPAWN_OPEN, STAT + i, str(path), os.O_RDONLY, 0))
             tickets.append((op, task))
         _launch(stack, ['taskset', '-c', '17', *argv], actions, tickets, env)
+
+
+def units(argv, *, env=None):
+    """Run a standalone generator with the pre-user-code UDP_CLOCK_EPOCH handoff."""
+    _platform()
+    machine = dict(os.environ if env is None else env)
+    machine['HIRSEL_UDP_MEASURE_CLOCK'] = '1'
+    with subprocess.Popen(argv, env=machine, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        line = proc.stderr.readline()
+        if not line.startswith(b'UDP_CLOCK_EPOCH ') or not line.endswith(b'\n'):
+            proc.kill()
+            proc.wait()
+            raise RuntimeError(f'missing UDP_CLOCK_EPOCH line: {line!r}')
+        epoch_bytes = line[len(b'UDP_CLOCK_EPOCH '):-1]
+        if not epoch_bytes.isdigit():
+            proc.kill()
+            proc.wait()
+            raise RuntimeError(f'invalid UDP_CLOCK_EPOCH line: {line!r}')
+        epoch = int(epoch_bytes)
+        proc.stdin.write(epoch_bytes + b'\n')
+        proc.stdin.close()
+        proc.stdin = None
+        out, err = proc.communicate()
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, argv, output=out, stderr=err)
+        return epoch, out, err

@@ -27,14 +27,17 @@ grants and settings. The staging command compiles the checked foreign header,
 pins the archive digest in the private package and adds a hidden tick-rate
 reader to a copy of the runtime. It leaves the host import lists unchanged.
 
-Import `launch` from this directory in the supervisor. For a live floor trial
-call `launch.floor(argv, server=server, port=port, arm=arm)` inside the existing
+Import `launch` from this directory in the supervisor. For a live floor trial call `launch.floor(argv, server=server, port=port, arm=arm)` inside the existing
 echo process scope. Pass the child object returned by that scope. The launcher
 uses the owner's existing listener and meter checks and pins the generator to
 CPU 17. It creates the channels itself. For Wire use `launch.wire(argv, mode="run")`
 or `launch.wire(argv, mode="echo")`. Both calls wait for exit, inherit the
-controller's streams and raise on failure. Remote floor or unmeasured Wire
-modes use their own ordinary build and launch.
+controller's streams and raise on failure. For the Units load generator use
+`launch.units(argv)` (with `taskset -c 24` or `taskset -c 24,25` in `argv`); it
+sets `HIRSEL_UDP_MEASURE_CLOCK=1`, reads the pre-user-code `UDP_CLOCK_EPOCH <ns>`
+line from stderr, writes `<ns>\n` to stdin, and returns `(epoch, stdout, stderr)`.
+It leaves the inherited CPU affinity mask unchanged. Remote floor or unmeasured
+Wire modes use their own ordinary build and launch.
 
 The entry takes `s: Foreign[samples.Session]`. Preallocate a mutable
 `List[u64]` with the indicated **length**. A return of `1u8` publishes the
@@ -47,6 +50,21 @@ single caller. No call takes an identity, descriptor or channel number.
 | `native.cycles(s, mut row)` | 1 | Raw owner cycles |
 | `native.instructions(s, mut row)` | 1 | Raw owner instructions |
 | `native.self_ticks(s, mut row)` | 2 | Self user + system ticks, then positive ticks per second |
+| `native.dispatch_start(s, params)` | 11 | Starts the private dispatcher thread sharing the inherited CPU mask; returns `1u8` or `0u8` |
+| `native.dispatch_poll(s, mut out)` | `1 + 5*k` | Non-blocking drain; returns event count `n`, `0` (empty, `out[0]` = next target ns), or `u64::MAX` (EOF, `out[0]` = `0` clean / `1` OOM) |
+| `native.dispatch_stop(s)` | — | Signals stop, joins the dispatcher thread, frees its queue, and returns total `Turn` count issued |
+
+The dispatcher `params` list is `[start_ns, end_ns, sessions, reserved_hot,
+skew_clients, churn_per_s, seed, rate_bits, burst_at_bits, burst_len_bits,
+burst_x_bits]`, where the four trailing fields are IEEE-754 `f64` bit patterns
+and `start_ns`/`end_ns` are absolute `CLOCK_MONOTONIC` nanoseconds derived from
+the `UDP_CLOCK_EPOCH` handoff. The thread runs the SplitMix64 Poisson + churn
+schedule (`bench/units/rust/src/bin/loadgen.rs`), sleeping with `nanosleep`
+(capped at 10 ms slices for responsive stop) until 50 µs before each target,
+then spinning to the target. Each drained event occupies 5 `u64` words:
+`[kind, slot, id_or_client, intended_ns, offered_ns]` (`kind`: `1` = turn,
+`2` = replace). `dispatch.c` uses only existing `glibc.symbols` imports and no
+affinity syscalls. `dispatch_probe.hirsel` exercises this interface.
 
 For floor take child CPU A and B before their respective idle wall stamps.
 After warmup take cycles, instructions, then child CPU C. After the last
