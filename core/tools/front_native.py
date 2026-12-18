@@ -18,6 +18,9 @@ build and its observable result in `// program:` lines:
     // program: close stdout             run with stdout (or stderr) a closed peer
     // program: stdout-read "x"          read these bytes from a stream stdout, then close it
     // program: repeat PAYLOAD "x" 4     substitute the token by the byte string repeated N times
+    // program: repeat-each CALLS "f({i})\n" 3   ... by the string once for each i in 0..N, {i} replaced by i
+    // program: prepend core/front/cases/body/x.hirsel   put that file's text before this fixture's
+    // program: std                      the program also depends on the std package
     // program: core add                 core/front/runtime/core/<name>/<module>.hirsel are new core modules
     // program: core replace             ... or is the whole core package
     // program: also-release llvm        on that backend also build and run the release profile
@@ -29,26 +32,19 @@ from pathlib import Path
 import re
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 
 from case_progress import Case
 
 ROOT = Path(__file__).resolve().parents[2]
-# Fixtures still driven by crates/hirsel-driver-tests/tests/native/operations.rs.
-RUST_OWNED = {'generic-arc-boxed-refusal', 'generic-arc-unwrap', 'generic-box-record-refusal',
-              'generic-box-resource-refusal', 'generic-box-string', 'generic-box-unit',
-              'generic-channel-count-refusal', 'generic-channel-record-refusal',
-              'generic-channel-resource-refusal', 'generic-channel-transfer-record',
-              'generic-channel-transfer-resource', 'generic-channel-unit', 'generic-rc-boxed-refusal',
-              'generic-rc-unwrap', 'generic-task-spawn-join', 'generic-task-spawn-refusal',
-              'generic-view-payload', 'map-update-drop', 'region-recursive-json'}
 
 
 def spec(path):
     found = dict(limit=1_048_576, instances=None, grants=[], dir=False, dir_input=None, argv=[], exit=0,
                  stdout=b'', stderr=b'', stderr_prefix=None, stdout_lines=None, close=None,
-                 stdout_read=None, repeat=[], core=None, also_release=None)
+                 stdout_read=None, repeat=[], prepend=[], std=False, core=None, also_release=None)
     declared = False
     for line, text in enumerate(path.read_text().splitlines(), 1):
         match = re.fullmatch(r'// program: ([a-z-]+)(?: (.*))?', text)
@@ -60,8 +56,8 @@ def spec(path):
         if key == 'run' and value is None:
             continue
         if value is None:
-            if key == 'dir':
-                found['dir'] = True
+            if key in ('dir', 'std'):
+                found[key] = True
                 continue
             raise ValueError(f'{where}: {key} needs a value')
         if key in ('limit', 'instances', 'exit'):
@@ -79,6 +75,12 @@ def spec(path):
         elif key == 'repeat':
             token, unit, count = re.fullmatch(r'([A-Z_]+) ("[^"]*") (\d+)', value).groups()
             found['repeat'].append((token, json.loads(unit) * int(count)))
+        elif key == 'repeat-each':
+            token, unit, count = re.fullmatch(r'([A-Z_]+) ("[^"]*") (\d+)', value).groups()
+            unit = json.loads(unit)
+            found['repeat'].append((token, ''.join(unit.replace('{i}', str(i)) for i in range(int(count)))))
+        elif key == 'prepend':
+            found['prepend'].append(value)
         elif key == 'core' and value in ('add', 'replace'):
             found['core'] = value
         elif key == 'also-release' and value in ('llvm', 'cranelift'):
@@ -92,13 +94,9 @@ def fixtures(root):
     runtime = {p.stem: p for p in (root / 'core/front/runtime').glob('*.hirsel')}
     found = {}
     for name, path in sorted(runtime.items()):
-        declared = spec(path)
-        if (declared is None) != (name in RUST_OWNED):
-            raise ValueError(f'{path}: every runtime fixture declares // program: lines unless Rust owns it')
-        if declared is not None:
-            found[name] = (path, declared)
-    if missing := RUST_OWNED - set(runtime):
-        raise ValueError(f'Rust-owned fixtures are gone: {sorted(missing)}')
+        if (declared := spec(path)) is None:
+            raise ValueError(f'{path}: every runtime fixture declares // program: lines')
+        found[name] = (path, declared)
     for path in sorted((root / 'core/front/cases/body').glob('*.hirsel')):
         if (declared := spec(path)) is not None:
             found['body/' + path.stem] = (path, declared)
@@ -205,16 +203,24 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                     (grant / 'input').write_bytes(declared['dir_input'])
                 row = dict(case=case, target=target, built=False, ran=False, passed=False, failure=None)
                 try:
-                    source = path.read_text()
+                    source = ''.join((root / part).read_text() for part in declared['prepend']) + path.read_text()
                     for token, text in declared['repeat']:
-                        source = source.replace(token, text)
+                        source = ''.join(line if line.startswith('// program:') else line.replace(token, text)
+                                         for line in source.splitlines(keepends=True))
                     program = scratch / 'main.hirsel'
                     program.write_text(source)
                     core = {'name': 'core', 'version': '1'}
+                    packages = [{'package': core, 'dependencies': [],
+                                 'sources': core_sources(root, name, declared)}]
+                    if declared['std']:
+                        sys.path.insert(0, str(ROOT))
+                        from tools.lib.hcfg import library_sources
+                        std = {'name': 'std', 'version': '1'}
+                        packages.append({'package': std, 'dependencies': [core], 'sources': library_sources(
+                            root / 'core/std', False, compiler=compiler)})
                     inputs = scratch / 'inputs.json'
-                    inputs.write_text(json.dumps({'core': core, 'packages': [
-                        {'package': core, 'dependencies': [], 'sources': core_sources(root, name, declared)},
-                        {'package': {'name': 'app', 'version': '1'}, 'dependencies': [core],
+                    inputs.write_text(json.dumps({'core': core, 'packages': packages + [
+                        {'package': {'name': 'app', 'version': '1'}, 'dependencies': [p['package'] for p in packages],
                          'sources': [{'file': str(program), 'modules': ['main'], 'signatures': False}]}]}))
                     binary = scratch / 'program'
                     command = [str(compiler), 'build', '--source-core', '--inputs', str(inputs),

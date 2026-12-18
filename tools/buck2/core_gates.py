@@ -242,7 +242,7 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                                 args=["--backend", engine, "--dev", "--compiler", "buck-out/tmp/cargo-bin-exe/core-front-native-" + engine + "/hirsel"],
                                 bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
                                 files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
-                                data=Raw('glob(["core/core/**", "core/front/runtime/**", "core/front/cases/body/**"]) + ["core/tools/case_progress.py"]')))
+                                data=Raw('glob(["core/core/**", "core/std/**", "core/front/runtime/**", "core/front/cases/body/**"]) + ["core/tools/case_progress.py", "//tools/lib:__init__.py", "//tools/lib:hcfg.py"]')))
     # core-m2b-host runs the workloads with a spool directory on the invoking host.
     for name, host in (("core-m2b", False), ("core-m2b-host", True)):
         out.append("\n" + call("hirsel_script_test", name=name, script="core/tools/m2b.py",
