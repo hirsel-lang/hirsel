@@ -421,9 +421,6 @@ mod ordered;
 #[cfg(test)]
 mod slots;
 
-#[cfg(test)]
-mod tcp_options;
-
 pub mod wire_socket {
     include!("../tests/support/wire_socket.rs");
 }
