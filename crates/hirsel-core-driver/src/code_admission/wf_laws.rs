@@ -1,10 +1,6 @@
-mod aliases;
 mod descriptors;
-mod held;
 mod host;
 mod parity;
-mod regions;
-mod writer;
 
 use super::code_store::publication::body_laws;
 use super::{
@@ -311,13 +307,8 @@ fn f1 = n1 g1 extern
 #[test]
 fn admission_rejects_double_drop_before_codegen() {
     parity::differential("tests/frame_obligations", 8, 6);
-    writer::writer_words();
-    parity::owner_and_writer_modes();
-    held::payload_authority();
-    aliases::repeated_holder();
-    aliases::boxed_holders();
-    aliases::enclosing_holders();
-    held::view_authority();
+    parity::differential("tests/writer_modes", 38, 25);
+    parity::differential("tests/counted_holders", 48, 25);
     let valid_entry = r#"core v1
 type t0 = resource "app@1/main/R" drop f2 { id: u64 }
 sig g0 = () -> ()
@@ -431,14 +422,9 @@ fn f2 = n2 g2 extern
 
 #[test]
 fn admission_rejects_use_after_drop_before_codegen() {
-    parity::projected_writes();
-    held::retag();
-    held::held_words();
-    aliases::captured_words();
-    aliases::copied_fields();
-    aliases::kept_capture();
-    held::region_storage();
-    regions::input_regions();
+    parity::differential("tests/stale_words", 24, 13);
+    parity::differential("tests/captures", 21, 8);
+    parity::differential("tests/region_inputs", 12, 7);
     let uad_entry = r#"core v1
 type t0 = resource "app@1/main/R" drop f3 { id: u64 }
 sig g0 = () -> ()
@@ -500,11 +486,9 @@ fn f3 = n3 g3 extern
 
 #[test]
 fn admission_rejects_escaping_borrow_and_dangling_view_before_codegen() {
-    parity::allocations();
+    parity::differential("tests/allocation_frames", 60, 34);
     parity::differential("tests/bounds", 37, 24);
-    held::copied_carrier();
-    held::region_result();
-    regions::call_results();
+    parity::differential("tests/region_outputs", 37, 17);
     let dangling_view_entry = r#"core v1
 type t0 = resource "app@1/main/R" drop f4 { id: u64 }
 sig g0 = () -> ()
@@ -732,7 +716,7 @@ fn f2 = n2 g2 extern
 
 #[test]
 fn admission_requires_a_charge_in_a_counted_guest_loop() {
-    parity::nested_drops();
+    parity::differential("tests/nested_drops", 5, 3);
     host::spawn_and_flow();
     host::host_calls();
     descriptors::competing_rows();
@@ -825,7 +809,7 @@ fn admit_strict(fixture: &ReleaseFixture, limits: &AdmissionLimits) -> Result<()
 
 #[test]
 fn admission_checks_repeat_precharge_against_the_loop_bound() {
-    parity::repeat_layout();
+    parity::differential("tests/repeat_layout", 7, 4);
     let entry = "app@1/main/entry";
     let source = r#"core v1
 type t0 = own "app@1/main/Array" { items: array 513 u64 }
