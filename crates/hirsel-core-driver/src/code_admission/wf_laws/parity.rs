@@ -1,3 +1,4 @@
+use super::super::code_store::publication::law_module;
 use super::*;
 
 // Fix expected refusals independently. Both verifiers see the same
@@ -18,21 +19,38 @@ fn oracle(source: &str, expected: &str) -> Vec<u8> {
     body.bytes
 }
 
-pub(super) fn parity_laws(cases: &[(&str, &str)]) {
-    for &(source, expected) in cases {
-        oracle(source, expected);
+pub(super) fn host_catalogue() {
+    let law = "tests/host_catalogue";
+    let program = law_module("", &["tests/body", law]);
+    for group in hirsel_core_ir::HostOp::ALL.chunks(64) {
+        let mut names = (group.len() as u64).to_le_bytes().to_vec();
+        for op in group {
+            for name in [op.name(), &format!("{op:?}")] {
+                names.extend((name.len() as u64).to_le_bytes());
+                names.extend(name.as_bytes());
+            }
+        }
+        compare(law, &program, names, group.len(), group.len());
     }
-    body_laws(cases, false);
 }
 
 pub(super) fn differential(law: &str, count: usize, refusals: usize) {
-    use super::super::code_store::publication::law_module;
+    let program = law_module("", &["tests/body", "tests/differential", law]);
+    compare(law, &program, Vec::new(), count, refusals);
+}
+
+fn compare(
+    law: &str,
+    (module, entry): &(hirsel_core_ir::Module, FuncId),
+    mut bodies: Vec<u8>,
+    count: usize,
+    refusals: usize,
+) {
     use hirsel_core_eval::{Outcome, run_stdio};
-    let (module, entry) = law_module("", &["tests/body", "tests/differential", law]);
     let run = |generate: bool, input: &[u8]| {
         let report = run_stdio(
-            &module,
-            entry,
+            module,
+            *entry,
             &[generate.into(), 0, 0],
             32 << 20,
             input,
@@ -45,9 +63,8 @@ pub(super) fn differential(law: &str, count: usize, refusals: usize) {
         );
         String::from_utf8(report.stdout).unwrap()
     };
-    let cases = run(true, &[]);
+    let cases = run(true, &bodies);
     let mut fields = cases.split_terminator('\0');
-    let mut bodies = Vec::new();
     let mut rejected = 0;
     for _ in 0..count {
         let source = fields.next().unwrap();
@@ -61,171 +78,6 @@ pub(super) fn differential(law: &str, count: usize, refusals: usize) {
     assert_eq!(fields.next(), None);
     assert_eq!(rejected, refusals);
     assert!(run(false, &bodies).is_empty());
-}
-
-fn runtime_descriptors() {
-    let source = r#"core v1
-sig g0 = (u64, u32) -> ()
-sig g1 = (u64) -> (u64)
-sig g2 = (u32, u64) -> ()
-inst n0 = app@1/main/f [] []
-fn f0 = n0 g0 {
-b0(v0: u64, v1: u32):
-  v2: u64 = call rt.args_len g1 (v0)
-  call rt.telemetry_add g2 (v1, v2)
-  return
-}
-"#;
-    let token = r#"core v1
-pointee p0 = token task
-sig g0 = (borrow view p0) -> ()
-inst n0 = app@1/main/f [] []
-fn f0 = n0 g0 {
-b0(v0: ptr p0):
-  call rt.cancel g0 (v0)
-  return
-}
-"#;
-    let bad = source
-        .replace("g1 = (u64)", "g1 = (u32)")
-        .replace("g1 (v0)", "g1 (v1)");
-    let mut cases = vec![
-        (source.to_owned(), String::new()),
-        (token.to_owned(), String::new()),
-        (
-            token.replace("token task", "token receiver"),
-            "f0: b0: Cancel through another signature".to_owned(),
-        ),
-        (
-            token.replace("borrow view", "borrow mut"),
-            "f0: b0: Cancel through another signature".to_owned(),
-        ),
-        (bad, "f0: b0: ArgsLen through another signature".to_owned()),
-        (
-            source.replace("g2 (v1, v2)", "g0 (v2, v1)"),
-            "f0: b0: TelemetryAdd through another signature".to_owned(),
-        ),
-    ];
-    for (name, op) in [
-        ("cancel", "Cancel"),
-        ("channel_depth", "ChannelDepth"),
-        ("cores_available", "CoresAvailable"),
-        ("current_grant", "ByteGrant { current: true }"),
-        ("root_grant", "ByteGrant { current: false }"),
-    ] {
-        cases.push((
-            source.replace("args_len", name),
-            format!("f0: b0: {op} through another signature"),
-        ));
-    }
-    let inputs: Vec<_> = cases
-        .iter()
-        .map(|(source, why)| (source.as_str(), why.as_str()))
-        .collect();
-    parity_laws(&inputs);
-}
-
-fn vectors() {
-    let source = r#"core v1
-sig g0 = (v4xf32, v4xu32, v8xi16, u64) -> ()
-inst n0 = app@1/main/f [] []
-fn f0 = n0 g0 {
-b0(v0: v4xf32, v1: v4xu32, v2: v8xi16, v3: u64):
-  v4: v4xf32 = simd_select v1, v0, v0
-  v5: v4xu32 = simd is_finite v4
-  v6: f32 = simd_extract v4, 3
-  v7: v4xi32 = simd madd_i16 v2, v2
-  v8: v4xf64 = simd widen v4
-  v9: v4xf32 = simd_shuffle v4, v0, [0, 3, 5, 6]
-  return
-}
-"#;
-    let operands = "f0: b0: vector operand types";
-    parity_laws(&[
-        (source, ""),
-        (
-            &source.replace("select v1", "select v0"),
-            "f0: b0: v0 is not Vector(U32x4)",
-        ),
-        (&source.replace("v5: v4xu32", "v5: v4xf32"), operands),
-        (
-            &source.replace("v4, 3", "v4, 4"),
-            "f0: b0: invalid vector index",
-        ),
-        (
-            &source.replace("v6: f32", "v6: u32"),
-            "f0: b0: v6 is not Scalar(F32)",
-        ),
-        (&source.replace("v7: v4xi32", "v7: v8xi16"), operands),
-        (
-            &source.replace("madd_i16 v2, v2", "madd_i16 v2, v1"),
-            operands,
-        ),
-        (&source.replace("widen v4", "widen v1"), operands),
-        (
-            &source.replace("shuffle v4, v0", "shuffle v4, v1"),
-            "f0: b0: v1 is not Vector(F32x4)",
-        ),
-        (&source.replace("widen v4", "from v3"), operands),
-    ]);
-}
-
-pub(super) fn operations() {
-    vectors();
-    runtime_descriptors();
-    let scalar = r#"core v1
-sig g0 = () -> ()
-inst n0 = app@1/main/f [] []
-fn f0 = n0 g0 {
-b0:
-  v0: u64 = const 8
-  v1: u64 = bitnot v0
-  return
-}
-"#;
-    let descriptor = r#"core v1
-static d0 = align 1 hex 6964
-sig g0 = () -> ()
-pointee p0 = descriptor g0
-inst n0 = app@1/main/f [] []
-fn f0 = n0 g0 {
-b0:
-  v0: ptr p0 = descriptor f0, d0
-  return
-}
-"#;
-    let work = scalar
-        .replace("inst n0", "sig g1 = (u64, u64, u64) -> ()\ninst n0")
-        .replace("  return", "  call rt.work_steps g1 (v0, v1, v0)\n  return");
-    let wrong = work
-        .replace("(u64, u64, u64)", "(u64, u64)")
-        .replace("(v0, v1, v0)", "(v0, v1)");
-    parity_laws(&[
-        (scalar, ""),
-        (
-            &scalar.replace("bitnot", "neg"),
-            "f0: b0: Neg on Scalar(U64)",
-        ),
-        (
-            &scalar.replace("bitnot v0", "min_number v0, v0"),
-            "f0: b0: MinNumber on Scalar(U64)",
-        ),
-        (
-            &scalar.replace("bitnot v0", "mul_add v0, v0, v0"),
-            "f0: b0: mul_add types",
-        ),
-        (
-            &scalar.replace("u64 = bitnot", "u8 = widen"),
-            "f0: b0: Widen from Scalar(U64) to Scalar(U8)",
-        ),
-        (descriptor, ""),
-        (
-            &descriptor.replace("p0 = descriptor g0", "p0 = fn g0"),
-            "f0: b0: bad descriptor reference",
-        ),
-        (&work, ""),
-        (&wrong, "f0: b0: WorkSteps through another signature"),
-    ]);
 }
 
 pub(super) fn scratch_boundaries(source: &str) {

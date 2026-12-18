@@ -1,5 +1,3 @@
-mod descriptors;
-mod host;
 mod parity;
 
 use super::code_store::publication::body_laws;
@@ -717,13 +715,12 @@ fn f2 = n2 g2 extern
 #[test]
 fn admission_requires_a_charge_in_a_counted_guest_loop() {
     parity::differential("tests/nested_drops", 5, 3);
-    host::spawn_and_flow();
-    host::host_calls();
-    descriptors::competing_rows();
-    descriptors::carriers();
-    descriptors::runtime_words();
-    descriptors::runtime_rows();
-    parity::operations();
+    parity::differential("tests/host_calls", 35, 22);
+    parity::host_catalogue();
+    parity::differential("tests/carrier_rows", 44, 32);
+    parity::differential("tests/runtime_arguments", 72, 64);
+    parity::differential("tests/runtime_records", 56, 53);
+    parity::differential("tests/runtime_operations", 30, 24);
     let entry = "app@1/main/entry";
     let source = r#"core v1
 sig g0 = () -> ()
