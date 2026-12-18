@@ -77,11 +77,21 @@ def print_execution_route(config):
     effective = json.loads(subprocess.check_output(command, cwd=ROOT, text=True))
     local = effective.get('hirsel.execution') == 'local'
     host_tests = effective.get('hirsel.tests') == 'host'
-    route = 'local' if local else 'RE with local tests' if host_tests else 'RE'
+    route = 'local' if local else 'RE'
     override = any(re.match(r'^(?:(?:-c|--config=))?hirsel\.(?:execution|tests)=', arg)
                    or arg.startswith(('--config-file', '--reuse-current-config')) for arg in options)
     suffix = ' (per-invocation override)' if override else ''
-    print(f'test-filter: execution route {route}{suffix}', file=sys.stderr, flush=True)
+    tests = ' with local tests' if host_tests and not local else ''
+    print(f'test-filter: configured default {route}{tests}{suffix}', file=sys.stderr, flush=True)
+    return 'local' if host_tests else route
+
+
+def print_executor(phase, target, graph):
+    label = target if target.startswith('root//') else 'root' + target
+    if label not in graph:
+        raise ValueError(f'no executor for {target}')
+    executor = graph[label]['executor']
+    print(f'test-filter: {phase} {target} executor {executor}', file=sys.stderr, flush=True)
 
 
 def graph_for(binaries, config):
@@ -92,7 +102,7 @@ def graph_for(binaries, config):
     command = [str(ROOT / '.buck2/bin/buck2'), 'uquery', *query_options(config),
                f'kind("_rust_test", attrregexfilter(name, "{pattern}", //:))',
                '--output-attribute', '^test_binary$', '--output-attribute', '^shard',
-               '--output-attribute', '^extra_env$', '--output-attribute', '^labels$']
+               '--output-attribute', '^extra_env$', '--output-attribute', '^labels$', '--output-attribute', '^pool$']
     result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True)
     graph = json.loads(result.stdout)
     return graph
@@ -123,7 +133,7 @@ def listing(binary, graph, config, arguments, *, target=None):
     target = target or '//:' + binary + ('-inventory' if inventory else '')
     command = [str(ROOT / '.buck2/bin/buck2'), 'test', *config, target, '--',
                *['--test-arg=' + a for a in (([] if inventory else ['--list']) + listing_arguments(arguments))]]
-    print(f'test-filter: compiled selection on {target}', file=sys.stderr, flush=True)
+    print_executor('discovery', target, graph)
     with event_logs.recorded('test-filter-list') as log:
         # Buck's own summary counts the listing target as a passing test, not a
         # body; keep it out of the run's transcript unless the listing fails.
@@ -161,9 +171,7 @@ def has_positive_filter(arguments):
     return False
 
 
-def plan(binaries, config, arguments, graph=None):
-    if graph is None:
-        graph = graph_for(binaries, config)
+def plan(binaries, config, arguments, graph):
     for binary in binaries:
         if not any(attrs.get('test_binary') == binary for attrs in graph.values()):
             raise ValueError(f'no libtest suite {binary}')
@@ -339,15 +347,20 @@ def main(argv=None):
         config += ['-j', str(args.num_threads)]
     if args.target_platforms:
         config += ['--target-platforms', args.target_platforms]
-    print_execution_route(config)
+    default = print_execution_route(config)
     binaries = sorted({family(b) for b in args.binaries})
-    graph = None
+    graph = graph_for(binaries, config)
+    for attrs in graph.values():
+        if 'local-execution' in attrs.get('labels', ()):
+            attrs['executor'] = 'local (local-execution)'
+        else:
+            attrs['executor'] = default if attrs.get('pool') else 'local'
     if len(binaries) == 1 and (arguments[-1:] == ['--exact'] and len(arguments) == 2
                                or (args.list and not arguments)):
-        graph = graph_for(binaries, config)
         label = 'root//:' + binaries[0]
         gate = graph.get(label)
         if gate and 'gate' in gate.get('labels', ()) and not gate.get('test_binary'):
+            print_executor('owner', label, graph)
             scenarios = SCENARIOS.get(binaries[0], {})
             if scenarios and (not arguments or arguments[0] in scenarios):
                 if args.list:
@@ -361,6 +374,8 @@ def main(argv=None):
     if args.seed is not None:
         raise ValueError('--seed requires an exact scenario selection')
     targets, inventories = plan(binaries, config, arguments, graph)
+    for target in targets:
+        print_executor('owner', target, graph)
     count = sum(map(len, targets.values()))
     print(f'test-filter: {count} cases on {len(targets)} owning targets; selector {arguments!r}', flush=True)
     if args.list:

@@ -53,9 +53,8 @@ class FilterOwners(unittest.TestCase):
         self.assertEqual(self.tool['family'](host), 'suite')
         self.graph[host] = dict(test_binary='suite', labels=['requires-openat2'],
                                 extra_env={'HIRSEL_TEST_DEDICATED_CASE': 'x'})
-        with patch.dict(self.globals, graph_for=lambda *_: self.graph,
-                        listing=lambda _b, _g, _c, args: set() if '--ignored' in args else {'x'}):
-            targets, cases = self.tool['plan'](['suite'], [], ['x'])
+        with patch.dict(self.globals, listing=lambda _b, _g, _c, args: set() if '--ignored' in args else {'x'}):
+            targets, cases = self.tool['plan'](['suite'], [], ['x'], self.graph)
         self.assertEqual(targets, {host: ['x']})
         self.assertEqual(cases, {'suite': {'x'}})
         homes = self.tool['owners'](self.graph, {'suite': {'x', 'z'}}, {})
@@ -92,9 +91,9 @@ class FilterOwners(unittest.TestCase):
 
     def test_discovery_reads_a_closed_inventory_without_a_duplicate_list_flag(self):
         for inventory in (False, True):
-            graph = {'root//:suite': {'test_binary': 'suite'}}
+            graph = {'root//:suite': {'test_binary': 'suite', 'executor': 'RE'}}
             if inventory:
-                graph['root//:suite-inventory'] = {'test_binary': ''}
+                graph['root//:suite-inventory'] = {'test_binary': '', 'executor': 'RE'}
             closed = []
             @contextmanager
             def recorded(_):
@@ -134,6 +133,54 @@ class FilterOwners(unittest.TestCase):
         self.assertEqual(cases, {'suite': {'native', 'host'}})
         self.assertEqual(targets, {shard: ['native'], host: ['host']})
 
+    def test_executor_is_reported_before_discovery_and_each_owner_runs(self):
+        prof, pool = 'hirsel-prof-unittest', 'hirsel-core-ir-unittest'
+        local = 'local (local-execution)'
+        events = self.globals['event_logs']
+        for binaries, options, expected in (
+            ([prof], [], [local]),
+            ([pool], [], ['RE']),
+            ([pool, prof], [], ['RE', local]),
+            ([pool], ['-c', 'hirsel.tests=host'], ['local']),
+        ):
+            graph = {'root//:' + name: dict(test_binary=name, pool=name != prof and not options,
+                                           labels=['local-execution'] if name == prof else [])
+                     for name in binaries}
+            launches = []
+            stderr = StringIO()
+
+            @contextmanager
+            def recorded(_):
+                yield self.root / 'events.pb.zst'
+
+            def run(command, *, event_log, capture_output=False):
+                launches.append((command, stderr.getvalue()))
+                return SimpleNamespace(returncode=0)
+
+            def reports(_, *, all_results=False):
+                if not all_results:
+                    return {'listing': dict(details='case: test\n')}
+                return [(name, dict(status=events.PASS, provenance=dict(execution='fresh', command_succeeded=True)))
+                        for name in binaries]
+
+            config = {'hirsel.tests': 'host' if options else 'pool'}
+            with self.subTest(binaries=binaries, options=options), patch.dict(
+                self.globals, graph_for=lambda *_: graph, _run_buck=run,
+            ), patch.object(self.globals['subprocess'], 'check_output', return_value=json.dumps(config)), \
+                    patch.object(events, 'recorded', recorded), patch.object(events, 'test_results', reports), \
+                    patch('sys.stderr', stderr), patch('sys.stdout', StringIO()):
+                self.assertEqual(self.tool['main']([*options, *binaries, '--', 'case', '--exact', '--include-ignored']), 0)
+                self.assertEqual(len(launches), len(binaries) + 1)
+                for index, (name, executor) in enumerate(zip(binaries, expected)):
+                    command, discovery = launches[index]
+                    self.assertIn('//:' + name, command)
+                    self.assertIn(f'discovery //:{name} executor {executor}', discovery)
+                    self.assertIn('root//:' + name, launches[-1][0])
+                    self.assertIn(f'owner root//:{name} executor {executor}', launches[-1][1])
+                self.assertIn('configured default RE', launches[0][1])
+                if options:
+                    self.assertIn('per-invocation override', launches[0][1])
+
     def test_filtered_execution_uses_the_launcher_verdict(self):
         target, name = 'suite-shard-1', 'outer::case'
 
@@ -149,7 +196,7 @@ class FilterOwners(unittest.TestCase):
             launcher = FakePopen(returncode=0)
             with self.subTest(status=status), patch.dict(
                 self.globals, plan=lambda *_: ({'root//:' + target: [name]}, {'suite': {name}}),
-                print_execution_route=lambda _: None,
+                graph_for=lambda *_: self.graph, print_execution_route=lambda _: 'RE',
             ), patch.object(events, 'recorded', recorded), patch.object(
                 events, 'test_results', return_value=[(target, dict(
                     status=status, details=details, provenance=dict(execution='fresh', command_succeeded=True)))],
@@ -190,7 +237,8 @@ class FilterOwners(unittest.TestCase):
                 return SimpleNamespace(returncode=(32, status, 0)[event_log])
 
             with self.subTest(status=status, results=results), patch.dict(
-                self.globals, plan=lambda *_: (targets, {}), print_execution_route=lambda _: None, _run_buck=run,
+                self.globals, plan=lambda *_: (targets, {}), graph_for=lambda *_: {t: {} for t in targets},
+                print_execution_route=lambda _: 'RE', _run_buck=run,
             ), patch.object(events, 'recorded', recorded), patch.object(
                 events, 'test_results', side_effect=lambda log, *, all_results: reports[log],
             ), patch('sys.stdout', new_callable=StringIO):
