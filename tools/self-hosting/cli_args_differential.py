@@ -13,7 +13,8 @@ HEX = "0123456789abcdef" * 2
 WELL_FORMED = ("store/" + HEX, "@r", f"host/{HEX}/{HEX.upper()}")
 MALFORMED = ("store/" + HEX.upper(), "store/1", "@", f"host/{HEX}/{HEX[:-1]}", f"x/{HEX}/{HEX}")
 BARE = ("one", "one_or_pair", "many", "guest_tail")
-SERVED = ("help", "toolchain")
+SERVED = ("help", "toolchain", "lock inspect")
+SUPPLIED = "--stdin"
 PACKAGE = Path("compiler/hirsel-cli-args")
 STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
        "float", "float-ieee", "float-math", "cursor")
@@ -33,8 +34,8 @@ def run(program, argv, timeout=60):
     with tempfile.TemporaryDirectory() as home:
         env = {"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": home,
                "HIRSEL_OFFLINE": "1", "HIRSEL_NO_RESIDENT": "1"}
-        result = subprocess.run([program, *argv], cwd=home, env=env, capture_output=True,
-                                timeout=timeout)
+        result = subprocess.run([program, *argv], cwd=home, env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=timeout)
         return result.returncode, result.stdout, result.stderr
 
 
@@ -162,9 +163,9 @@ def cases(commands):
                         yield [*words, short + "=v", "--zz"]
 
 
-def served(name):
-    """Commands the Direct command line dispatches, so their well-formed requests must match hirsel."""
-    return name.split(" ")[0] in SERVED
+def served(name, argv):
+    """Requests the Direct command line dispatches, so they must match hirsel; reading supplied input is not yet served."""
+    return (name.split(" ")[0] in SERVED or name in SERVED) and SUPPLIED not in argv
 
 
 def invocations(commands):
@@ -178,6 +179,11 @@ def invocations(commands):
             if "--json" in declared(command):
                 yield (*words, "--json"), command["name"]
                 yield ("--json", *words), command["name"]
+            if SUPPLIED in declared(command):
+                yield (*words, SUPPLIED), command["name"]
+                if "--json" in declared(command):
+                    yield (*words, SUPPLIED, "--json"), command["name"]
+                    yield ("--json", *words, SUPPLIED), command["name"]
         if command["operands"] == "one_or_pair":
             yield (*words, "a"), command["name"]
         if command["operands"] == "guest_tail":
@@ -199,7 +205,7 @@ def plan(commands):
     compared = dict.fromkeys(tuple(case) for case in cases(commands))
     unserved = {}
     for argv, name in invocations(commands):
-        if served(name):
+        if served(name, argv):
             compared[argv] = None
         else:
             unserved[argv] = name
@@ -248,6 +254,8 @@ def controls(rows):
              (("--version",), (2, b"", b"hirsel: --version failed\n")),
              (other, (UNSERVED, b"", marker("help"))),
              (("toolchain", "list"), (UNSERVED, b"", marker("toolchain list"))),
+             (("lock", "inspect"), (UNSERVED, b"", marker("lock inspect"))),
+             (("lock", "inspect", SUPPLIED), rows[index[("lock", "inspect")]][3]),
              (setup, (2, rows[index[setup]][3][1].replace(b'"contract":"read"', b'"contract":"submit"'), b""))]
     for argv, mine in swaps:
         row = rows[index[argv]]
