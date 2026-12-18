@@ -166,7 +166,7 @@ def build_kit(name, inputs, kit, work):
     elif name == "frames":
         from pair_frames import prepare
 
-        prepare(source, identity, rustc, kit)
+        prepare(source, identity, rustc, inputs / "frames-control", kit)
         return
     else:
         from perf_suites import prepare

@@ -144,15 +144,16 @@ def closure(kit, scratch):
     return value
 
 
-def prepare(source, artifacts, rustc, kit):
-    """Builds the Frames kit: the release Place and plain client, no toolchain, and its `kit.json`."""
+def prepare(source, artifacts, rustc, control, kit):
+    """Builds the Frames kit: the release Place and the plain client from the frozen control at `control`,
+    no toolchain, and its `kit.json`."""
     import client_corpus
     import receipt
 
     release = receipt.release_tools(artifacts)
     kit.mkdir()
     facts = client_corpus.frames_kit(source, Path(artifacts["compiler"]), Path(artifacts["runtime"]), rustc,
-                                     kit / "frames")
+                                     control, kit / "frames")
     files = {path.relative_to(kit).as_posix(): build.sha256(path)
              for path in sorted((kit / "frames").rglob("*")) if path.is_file()}
     identity = {"mode": "release", "timing": SCHEMA,

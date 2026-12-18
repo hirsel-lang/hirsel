@@ -2,6 +2,7 @@
 """Regenerate the client conformance corpus from Runner sessions checked against Store."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -254,8 +255,7 @@ let package = Package(
 RUST_TAP = ('hirsel.tap.v1', 'hirsel.repro.v1', 'TapRecorder', 'install_tap')
 
 
-def rust_clients(root, compiler, runtime, rustc, work, variants, *, release=False, directory=None):
-    tests = root / 'core/programs/runner/tests'
+def rust_clients(root, compiler, runtime, rustc, work, variants, client, *, release=False, directory=None):
     executable, consumer, schema = remote_bindings(root, compiler, runtime, work, 'rust-remote',
                                                    ('remote_place', 'second_place'), release=release,
                                                    directory=directory)
@@ -286,7 +286,7 @@ def rust_clients(root, compiler, runtime, rustc, work, variants, *, release=Fals
         library('remote_place', consumer / 'remote_place/src/lib.rs', 'hirsel_client')
         library('second_place', consumer / 'second_place/src/lib.rs', 'hirsel_client')
         crates = ('hirsel_client', 'hirsel_client_tap', 'remote_place', 'second_place')
-        subprocess.run([*base, '--crate-type=bin', '--crate-name', 'corpus', tests / 'client_corpus_rust.rs',
+        subprocess.run([*base, '--crate-type=bin', '--crate-name', 'corpus', client / 'client_corpus_rust.rs',
                         *(f'--extern={need}={out}/lib{need}.rlib' for need in crates)], check=True, cwd=work)
         outputs[name] = out
     return executable, schema, outputs
@@ -317,7 +317,8 @@ def rust_check(root, compiler, runtime, rustc, corpus, frames=None, seconds=10):
     with tempfile.TemporaryDirectory(prefix='hirsel-rust-corpus-') as directory:
         work = Path(directory).resolve()
         executable, schema, outputs = rust_clients(root, compiler, runtime, rustc, work,
-                                                   (('plain', []), ('Tap', ['--cfg', 'hirsel_tap'])))
+                                                   (('plain', []), ('Tap', ['--cfg', 'hirsel_tap'])),
+                                                   root / 'core/programs/runner/tests')
         reject_contradictory_entry_roles(rustc, work, outputs['plain'])
         expected = contract_digest(root, schema, corpus.read_bytes())
         products = []
@@ -344,11 +345,17 @@ def rust_check(root, compiler, runtime, rustc, corpus, frames=None, seconds=10):
               % tuple(map(len, products)), flush=True)
 
 
-def frames_kit(root, compiler, runtime, rustc, kit):
+def frames_kit(root, compiler, runtime, rustc, control, kit):
+    """Builds the Frames workload: the release Place and the plain Rust client, whose source is the
+    frozen control at CONTROL (bench/http/controls.py), checked before it is compiled."""
+    spec = importlib.util.spec_from_file_location('frames_controls', root / 'bench/http/controls.py')
+    controls = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(controls)
     kit.mkdir()
     with tempfile.TemporaryDirectory(prefix='hirsel-frames-kit-') as directory:
         work = Path(directory).resolve()
-        executable, _, outputs = rust_clients(root, compiler, runtime, rustc, work, (('plain', []),),
+        client = controls.stage(control, 'frames', work / 'control')
+        executable, _, outputs = rust_clients(root, compiler, runtime, rustc, work, (('plain', []),), client,
                                               release=True, directory='.')
         shutil.copy2(executable, kit / 'place')
         shutil.copy2(outputs['plain'] / 'corpus', kit / 'corpus')
@@ -368,7 +375,10 @@ def main():
                         help='with --rust: also run the frame workload at this rate')
     parser.add_argument('--frame-seconds', type=int, default=10, help='how long each --frames rate runs')
     parser.add_argument('--frames-kit', type=Path, metavar='OUT',
-                        help='with --rust: build the release Place and plain client of the frame workload into OUT')
+                        help='with --rust and --rust-control: build the release Place and plain client of the '
+                             'frame workload into OUT')
+    parser.add_argument('--rust-control', type=Path, metavar='ROOT',
+                        help='the frozen Frames client source root (bench/http/controls.py)')
     parser.add_argument('--control', action='append', default=[],
                         help='a mutation control the replay must reject; "all" runs each')
     parser.add_argument('--room-playout', action='store_true', help='replay only the shared native Room playout traces')
@@ -378,12 +388,15 @@ def main():
         parser.error('frame workloads require --rust')
     if args.frames_kit and args.frames:
         parser.error('--frames-kit builds the frame workload and runs nothing')
+    if args.frames_kit and not args.rust_control:
+        parser.error('--frames-kit requires --rust-control')
     if args.frames and (min(args.frames) <= 0 or args.frame_seconds <= 0):
         parser.error('frame rates and duration must be positive')
     path = ROOT / 'core/programs/runner/tests/client-corpus.json'
     runtime = args.runtime.resolve() if args.runtime else None
     if args.frames_kit:
-        print(json.dumps(frames_kit(ROOT, args.compiler.resolve(), runtime, args.rust.resolve(), args.frames_kit)))
+        print(json.dumps(frames_kit(ROOT, args.compiler.resolve(), runtime, args.rust.resolve(),
+                                    args.rust_control.resolve(), args.frames_kit)))
         return
     if args.rust:
         rust_check(ROOT, args.compiler.resolve(), runtime, args.rust.resolve(), path, args.frames, args.frame_seconds)

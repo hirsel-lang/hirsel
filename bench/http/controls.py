@@ -1,4 +1,4 @@
-"""Frozen external Rust peers for the network and multicore benchmarks.
+"""Frozen external Rust peers for the network, multicore and Frames benchmarks.
 
 Each crate is the original source at REVISION of UPSTREAM, extracted offline to a
 directory that keeps repository-relative paths (see README.md). Every pinned file is
@@ -44,6 +44,16 @@ CRATES = {
         "src/bin/regimes.rs": "abe574a0e807bc92272e31ca237749102e9963db41b9896c28bcd2eea68dfbbf",
         "src/bin/runtime.rs": "697fde6a6e0e210067eede4d6fedfbcf2ff94f5b11eae1cd6a241ac2175bcc65",
         "src/bin/s0.rs": "90205de12002baf6de11c701f9e66167f7353afbee2d54fede3f2975f2297047",
+    }),
+    # The Rust client of the nightly Frames ceiling, built against the kernel and Place
+    # bindings `hirsel sdk rust-remote` generates for this checkout (core/tools/client_corpus.py).
+    "frames": ("core/programs/runner/tests", {
+        "client_corpus_rust.rs": "c2ee716014b299c50a063977b9b8eceae8a0adbf2b5e791ccd9f25df2e2fe7af",
+        "client_corpus_rust_json.rs": "7359092a6b18d10de06bede04bd8aa25708e3b3b1ca9a93d8e3cf83bf72ae1f4",
+        "client_corpus_rust_live.rs": "77662e1f56547f353372d44975a4305ca1d61763c203233abc1118949c13ee99",
+        "client_corpus_rust_roles.rs": "16cb049478f08893c0f3759e63547630d647992d6470a8a90546f1c7fe89426b",
+        "client_corpus_rust_room.rs": "407665a236316fbc88de9444a5a74449c0f49bb4028c67182c139497c8a11382",
+        "client_tap_rust.rs": "268cf37ad0f4ee3496d78462d01b4a04aa226fba287e59cd6d992293933d73be",
     }),
 }
 # Pinned files outside a crate's directory that its sources include by relative path,
