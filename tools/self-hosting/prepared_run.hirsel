@@ -139,3 +139,178 @@ fn execute(p: Prepared, argv: List[Bytes]) -> Result[u8, ExecError] waits {
 pub fn output_view() -> Result[Dir, IoError] waits {
     output_root()
 }
+
+fn read_installed_all(mut file: HostFile, limit: u64) -> Result[Bytes, PrepareError] waits {
+    let mut data: Bytes = list.new()
+    loop {
+        let at = list.len(data)
+        if at > limit {
+            return Error(Refused)
+        }
+        let step = if limit - at + 1 < 65536 {
+            limit - at + 1
+        } else {
+            65536
+        }
+        list.reserve(mut data, step)
+        let n = host.read_at(mut file, at, mut data) ?=> |_| Refused
+        if n == 0 {
+            break
+        }
+        if list.len(data) > limit {
+            return Error(Refused)
+        }
+    }
+    Ok(take data)
+}
+
+fn hex_lower(digest: Bytes) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = string.with_capacity(list.len(digest) * 2)
+    for b in digest {
+        let hi: u64 = int.widen(b >> 4u8)
+        let lo: u64 = int.widen(b & 15u8)
+        string.push(mut out, string.slice(digits, hi, hi + 1))
+        string.push(mut out, string.slice(digits, lo, lo + 1))
+    }
+    take out
+}
+
+fn installed_dir(base: Dir, path: Bytes) -> Result[(String, u64, u64), PrepareError] waits {
+    let mut buf: Bytes = list.with_capacity(4096)
+    list.fill(mut buf, 4096, 0u8)
+    let mut ids: List[u64] = [0u64, 0u64]
+    let n = installed_dir_path(base, path, mut buf, mut ids) ?=> |_| Refused
+    let Ok(take text) = string.from_utf8(clone(list.slice(buf, 0, n))) else {
+        return Error(Refused)
+    }
+    Ok((take text, ids[0], ids[1]))
+}
+
+fn capture_field(capture: Bytes, at: u64) -> Option[(u64, u64)] {
+    if list.len(capture) - at < 4 {
+        return None
+    }
+    let mut len = 0u64
+    for i in 0u64 .. 4 {
+        let byte: u64 = int.widen(capture[at + i])
+        len = len | (byte << (8u64 * i))
+    }
+    let start = at + 4
+    if list.len(capture) - start < len {
+        return None
+    }
+    Some((start, start + len))
+}
+
+fn verify_installed_sources(tools: Dir, prefix: Bytes, capture: Bytes) -> Result[(), PrepareError] waits {
+    let mut at = 0u64
+    let mut count = 0u64
+    while at < list.len(capture) {
+        let Some((path_start, path_end)) = capture_field(capture, at) else {
+            return Error(Refused)
+        }
+        let Some((data_start, data_end)) = capture_field(capture, path_end) else {
+            return Error(Refused)
+        }
+        let mut rel = clone(prefix)
+        list.append(mut rel, list.slice(capture, path_start, path_end))
+        let (take f, _, _) = open_installed_file(tools, rel, 256u64) ?=> |_| Refused
+        let mut handle = take f
+        let expected_len = data_end - data_start
+        let read = read_installed_all(mut handle, expected_len)
+        let _ = host.close(take handle)
+        let actual = read?
+        if actual != list.slice(capture, data_start, data_end) {
+            return Error(Refused)
+        }
+        count += 1
+        at = data_end
+    }
+    if count == 0 {
+        return Error(Refused)
+    }
+    Ok(())
+}
+
+fn verify_installed_bundle(
+    tools: Dir,
+    lsp_dir: String,
+    name: String,
+    pin: Bytes,
+) -> Result[(String, u64, u64), PrepareError] waits {
+    let (bundle_dir, _, _) = installed_dir(tools, string.as_bytes("lsp/\(name)"))?
+    let (src_dir, src_dev, src_ino) = installed_dir(tools, string.as_bytes("lsp/\(name)/src"))?
+    if bundle_dir != "\(lsp_dir)/\(name)" || src_dir != "\(lsp_dir)/\(name)/src" {
+        return Error(Refused)
+    }
+    let (take cap_opened, _, _) = open_installed_file(
+        tools,
+        string.as_bytes("lsp/\(name)/\(name).capture"),
+        256u64,
+    )
+        ?=> |_| Refused
+    let mut cap_file = take cap_opened
+    let cap_read = read_installed_all(mut cap_file, 16777216)
+    let _ = host.close(take cap_file)
+    let cap_bytes = cap_read?
+    if standalone.sha256_bytes(cap_bytes) != pin {
+        return Error(Refused)
+    }
+    let (take pin_opened, _, _) = open_installed_file(
+        tools,
+        string.as_bytes("lsp/\(name)/\(name).sha256"),
+        256u64,
+    )
+        ?=> |_| Refused
+    let mut pin_file = take pin_opened
+    let pin_read = read_installed_all(mut pin_file, 128)
+    let _ = host.close(take pin_file)
+    let pin_bytes = pin_read?
+    let Ok(pin_text) = string.from_utf8(take pin_bytes) else {
+        return Error(Refused)
+    }
+    if string.trim(pin_text) != hex_lower(pin) {
+        return Error(Refused)
+    }
+    verify_installed_sources(tools, clone(string.as_bytes("lsp/\(name)/src/")), cap_bytes)?
+    Ok((take src_dir, src_dev, src_ino))
+}
+
+pub fn run_lsp(launcher: Launcher) -> Result[u8, PrepareError] waits {
+    let (lsp_dir, _, _) = installed_dir(launcher.toolchain, b"lsp")?
+    let (take exe_opened, exe_dev, exe_ino) = open_installed_file(launcher.toolchain, b"lsp/hirsel-lsp", 320u64)
+        ?=> |_| Refused
+    let mut exe_file = take exe_opened
+    let exe_bytes = read_installed_all(mut exe_file, 67108864)?
+    let exe_size = list.len(exe_bytes)
+    if exe_size < 64
+        || exe_bytes[0] != 127u8
+        || exe_bytes[1] != b'E'
+        || exe_bytes[2] != b'L'
+        || exe_bytes[3] != b'F'
+        || standalone.sha256_bytes(exe_bytes) != lsp_pin() {
+        return Error(Refused)
+    }
+    let (src_dir, src_dev, src_ino) = verify_installed_bundle(
+        launcher.toolchain,
+        clone(lsp_dir),
+        "std@1",
+        lsp_std_pin(),
+    )?
+    let _ = verify_installed_bundle(
+        launcher.toolchain,
+        clone(lsp_dir),
+        "hcfg_schemas@1",
+        lsp_hcfg_schemas_pin(),
+    )?
+    let argv: List[Bytes] = [argument("hirsel-lsp") ?=> prepare_exec, argument(src_dir) ?=> prepare_exec]
+    let identity: List[u64] = [exe_dev, exe_ino, exe_size, src_dev, src_ino]
+    let started = issue_installed(exe_file, launcher.toolchain, launcher.workspace, argv, identity)
+    let _ = host.close(take exe_file)
+    let mut child = started ?=> prepare_exec
+    match exec.wait(mut child, Never) ?=> prepare_exec {
+        Exited(status) => Ok(status),
+        Signalled(signal) => Ok(128u8 + signal),
+    }
+}

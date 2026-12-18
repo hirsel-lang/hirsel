@@ -60,13 +60,34 @@ def git(root: Path, data: bytes, *args: str) -> bytes:
 
 def launcher_inputs(root: Path = ROOT) -> str:
     import config_export
-    specs = [f":(glob){spec}" for spec in INPUTS] + [*config_export.inventory(), config_export.HOST]
+    import toolchain_programs
+    specs = [
+        *(f":(glob){spec}" for spec in INPUTS),
+        *config_export.inventory(),
+        config_export.HOST,
+        "tools/toolchain-dist/toolchain_programs.py",
+        *(rel for _, rel in toolchain_programs.HCFG_SCHEMA_FILES),
+    ]
     listed = git(root, b"", "ls-files", "-z", "-c", "-o", "--exclude-standard", "--", *specs)
     paths = sorted({p for p in listed.decode().split("\0") if p and (root / p).is_file()})
     blobs = git(root, "".join(f"{p}\n" for p in paths).encode(), "hash-object", "--stdin-paths").decode().split()
     if len(blobs) != len(paths):
         raise Refused("could not identify the launcher inputs")
     return sha256("".join(f"{b} {p}\n" for b, p in zip(blobs, paths)).encode()).hexdigest()
+
+
+def _copy_toolchain(src: Path, dst: Path) -> None:
+    dst.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for item in sorted(src.iterdir()):
+        if item.is_symlink():
+            raise Refused(f"symlink in staged toolchain: {item}")
+        target = dst / item.name
+        if item.is_dir():
+            _copy_toolchain(item, target)
+        else:
+            shutil.copyfile(item, target)
+            mode = 0o500 if (item.parent.name == "lsp" and item.name == "hirsel-lsp") else 0o400
+            target.chmod(mode)
 
 
 def stage(dest: Path | None = None) -> dict:
@@ -83,16 +104,21 @@ def stage(dest: Path | None = None) -> dict:
         if launcher_inputs() != inputs:
             raise Refused("launcher inputs changed during staging")
         new = work / "staged"
-        (new / "toolchain").mkdir(mode=0o700, parents=True)
-        for item in sorted((work / "build/toolchain").iterdir()):
-            shutil.copyfile(item, new / "toolchain" / item.name)
-            (new / "toolchain" / item.name).chmod(0o400)
+        _copy_toolchain(work / "build/toolchain", new / "toolchain")
         (new / "hirsel").write_bytes(built.data)
         (new / "hirsel").chmod(0o500)
         (new / "place-starter").write_bytes(starter.data)
         (new / "place-starter").chmod(0o500)
+        lsp_digest = _read_regular_sha256(new / "toolchain/lsp/hirsel-lsp")
+        lsp_hcfg_schemas_digest = _read_regular_sha256(
+            new / "toolchain/lsp/hcfg_schemas@1/hcfg_schemas@1.capture"
+        )
+        if lsp_digest is None or lsp_hcfg_schemas_digest is None:
+            raise Refused("missing staged lsp helper or hcfg_schemas@1 capture")
         record = {
             "inputs": inputs, "scope": built.scope, "key": built.key, "digest": built.digest,
+            "lsp_digest": lsp_digest,
+            "lsp_hcfg_schemas_digest": lsp_hcfg_schemas_digest,
             "hit": built.hit,
             "place_starter_scope": starter.scope, "place_starter_key": starter.key,
             "place_starter_digest": starter.digest, "place_starter_hit": starter.hit,

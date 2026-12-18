@@ -122,6 +122,69 @@ _start:
     xor edx, edx
     ret
 
+.Lopen_installed_file:
+    jmp prepared_open_installed_file
+
+.Linstalled_dir_path:
+    jmp prepared_installed_dir_path
+
+.Lissue_installed:
+    cmp qword ptr [r9 + 8], 5
+    jne .Lii_denied
+    mov rax, rsi
+    shr rax, 32
+    cmp eax, 1
+    jne .Lii_denied
+    mov eax, esi
+    cmp eax, 3
+    jb .Lii_denied
+    push rbx
+    sub rsp, 80
+    mov rbx, rdi
+    mov [rsp + 8], rdx
+    mov [rsp + 16], rcx
+    mov [rsp + 24], r8
+    mov r10, [r9]
+    mov rax, [r10]
+    mov [rsp + 32], rax
+    mov rax, [r10 + 8]
+    mov [rsp + 40], rax
+    mov rax, [r10 + 16]
+    mov [rsp + 48], rax
+    mov rax, [r10 + 24]
+    mov [rsp + 56], rax
+    mov rax, [r10 + 32]
+    mov [rsp + 64], rax
+    mov edi, esi
+    mov esi, 1030
+    mov edx, 3
+    mov eax, 72
+    syscall
+    test rax, rax
+    js .Lii_dup_err
+    mov [rsp], rax
+    mov rdi, rsp
+    mov rsi, rbx
+    call prepared_issue_installed
+    add rsp, 80
+    pop rbx
+    ret
+.Lii_dup_err:
+    neg rax
+    mov qword ptr [rbx], 1
+    mov qword ptr [rbx + 8], 3
+    mov [rbx + 16], rax
+    xor edx, edx
+    add rsp, 80
+    pop rbx
+    ret
+.Lii_denied:
+    mov qword ptr [rdi], 1
+    mov qword ptr [rdi + 8], 0
+    mov qword ptr [rdi + 16], 0
+    xor edx, edx
+    ret
+
 .section .note.GNU-stack,"",@progbits
 
 .section .rodata,"a",@progbits

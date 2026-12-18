@@ -382,6 +382,605 @@ prepared_issue_test_fixture:
     pop rbx
     finish
 .size prepared_issue_run, .-prepared_issue_run
+
+# Internal: copy strict relative path rdi[0..rsi) into rdx[0..4096) with NUL terminator.
+# Rejects empty, >= 4096, NUL, leading/trailing/empty '/', '.' and '..' components.
+# Returns rax = 0 ok, -13 denied, -36 nametoolong.
+prepared_copy_relpath:
+    test rsi, rsi
+    jz .Lpr_rp_denied
+    cmp rsi, 4096
+    jae .Lpr_rp_long
+    xor r10d, r10d
+.Lpr_rp_loop:
+    test rsi, rsi
+    jz .Lpr_rp_end
+    movzx eax, byte ptr [rdi]
+    test eax, eax
+    jz .Lpr_rp_denied
+    mov byte ptr [rdx], al
+    inc rdi
+    inc rdx
+    dec rsi
+    cmp eax, 47
+    je .Lpr_rp_slash
+    cmp eax, 46
+    jne .Lpr_rp_ord
+    cmp r10d, 3
+    je .Lpr_rp_loop
+    inc r10d
+    jmp .Lpr_rp_loop
+.Lpr_rp_ord:
+    mov r10d, 3
+    jmp .Lpr_rp_loop
+.Lpr_rp_slash:
+    cmp r10d, 3
+    jb .Lpr_rp_denied
+    xor r10d, r10d
+    jmp .Lpr_rp_loop
+.Lpr_rp_end:
+    cmp r10d, 3
+    jb .Lpr_rp_denied
+    mov byte ptr [rdx], 0
+    xor eax, eax
+    ret
+.Lpr_rp_long:
+    mov rax, -36
+    ret
+.Lpr_rp_denied:
+    mov rax, -13
+    ret
+
+# Internal: format "/proc/self/fd/<edi>\0" into rsi (at least 40 bytes).
+# Clobbers rax, rcx, rdx, r8, r9, rdi, rsi.
+prepared_fmt_proc_fd:
+    mov eax, edi
+    mov r8, rsi
+    mov r9, 0x65732f636f72702f     # "/proc/se"
+    mov [r8], r9
+    mov dword ptr [r8 + 8], 0x662f666c   # "lf/f"
+    mov word ptr [r8 + 12], 0x2f64       # "d/"
+    add r8, 14
+    lea r9, [r8 + 16]
+    xor ecx, ecx
+.Lpr_fd_digits:
+    xor edx, edx
+    mov edi, 10
+    div edi
+    add dl, '0'
+    dec r9
+    mov byte ptr [r9], dl
+    inc ecx
+    test eax, eax
+    jnz .Lpr_fd_digits
+.Lpr_fd_copy:
+    mov al, byte ptr [r9]
+    mov byte ptr [r8], al
+    inc r9
+    inc r8
+    dec ecx
+    jnz .Lpr_fd_copy
+    mov byte ptr [r8], 0
+    ret
+
+# Open an installed regular file beneath base Dir without following symlinks or magic links.
+# Enforce S_IFREG | expected_mode, uid == euid, nlink == 1, and fd >= 3 with bit 32 (read) set.
+# rdi = sret, rsi = base Dir, rdx = path Bytes, rcx = expected_mode (0..0777).
+.globl prepared_open_installed_file
+.hidden prepared_open_installed_file
+.type prepared_open_installed_file,@function
+prepared_open_installed_file:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 4192
+    mov r12, rdi
+    mov ebx, esi
+    mov r15, rcx
+    cmp r15, 0777
+    ja .Loif_denied
+    mov rdi, [rdx]
+    mov rsi, [rdx + 8]
+    mov rdx, rsp
+    call prepared_copy_relpath
+    test rax, rax
+    js .Loif_err
+    lea rdx, [rsp + 4096]
+    mov qword ptr [rdx], 0xa0800         # O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
+    mov qword ptr [rdx + 8], 0
+    mov qword ptr [rdx + 16], 0x0e       # RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+    mov edi, ebx
+    mov rsi, rsp
+    mov r10d, 24
+    mov eax, 437                         # openat2
+    syscall
+    test rax, rax
+    js .Loif_err
+    mov r13, rax
+    cmp r13, 3
+    jae .Loif_stat
+    mov edi, r13d
+    mov esi, 1030                        # F_DUPFD_CLOEXEC
+    mov edx, 3
+    mov eax, 72
+    syscall
+    mov r14, rax
+    mov edi, r13d
+    mov eax, 3
+    syscall
+    test r14, r14
+    js .Loif_dup_fail
+    mov r13, r14
+.Loif_stat:
+    mov edi, r13d
+    lea rsi, [rsp + 4120]
+    call checker_stat
+    test rax, rax
+    jnz .Loif_close_denied
+    mov rax, [rsp + 4120 + 32]           # st_uid
+    cmp rax, [rsp + 4120 + 40]           # euid
+    jne .Loif_close_denied
+    cmp qword ptr [rsp + 4120 + 16], 1   # st_nlink == 1
+    jne .Loif_close_denied
+    mov eax, dword ptr [rsp + 4120 + 24] # st_mode
+    and eax, 0xffff
+    mov rdx, r15
+    or rdx, 0x8000                       # S_IFREG | expected_mode
+    cmp rax, rdx
+    jne .Loif_close_denied
+    mov qword ptr [r12], 0
+    mov rcx, 0x100000000
+    or r13, rcx
+    mov [r12 + 8], r13
+    mov rax, [rsp + 4120]
+    mov [r12 + 16], rax
+    mov rax, [rsp + 4120 + 8]
+    mov [r12 + 24], rax
+    jmp .Loif_done
+.Loif_dup_fail:
+    mov rax, r14
+    jmp .Loif_err
+.Loif_close_denied:
+    mov edi, r13d
+    mov eax, 3
+    syscall
+.Loif_denied:
+    mov rax, -13
+.Loif_err:
+    neg rax
+    mov qword ptr [r12], 1
+    mov qword ptr [r12 + 16], 0
+    mov qword ptr [r12 + 24], 0
+    cmp rax, 2
+    je .Loif_not_found
+    cmp rax, 1
+    je .Loif_err_denied
+    cmp rax, 13
+    je .Loif_err_denied
+    cmp rax, 18
+    je .Loif_err_denied
+    cmp rax, 20
+    je .Loif_err_denied
+    cmp rax, 40
+    je .Loif_err_denied
+    mov qword ptr [r12 + 8], 4
+    mov [r12 + 16], rax
+    jmp .Loif_done
+.Loif_not_found:
+    mov qword ptr [r12 + 8], 0
+    jmp .Loif_done
+.Loif_err_denied:
+    mov qword ptr [r12 + 8], 1
+.Loif_done:
+    add rsp, 4192
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    finish
+.size prepared_open_installed_file, .-prepared_open_installed_file
+
+# Verify an installed directory beneath base Dir without symlinks, resolve its live
+# canonical absolute path via /proc/self/fd/<fd>, re-verify that path with RESOLVE_NO_SYMLINKS,
+# write the path into `out` and (dev, ino) into `ids`, and return byte length.
+# Direct passes `mut` params first after sret:
+# rdi = sret, rsi = &mut out Bytes, rdx = &mut ids List[u64], rcx = base Dir, r8 = path Bytes.
+.globl prepared_installed_dir_path
+.hidden prepared_installed_dir_path
+.type prepared_installed_dir_path,@function
+prepared_installed_dir_path:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8352
+    mov r12, rdi
+    mov r14, [rsi]
+    mov r15, [rdx]
+    mov ebx, ecx
+    cmp qword ptr [r14 + 8], 4096
+    jb .Lidp_denied
+    cmp qword ptr [r15 + 8], 2
+    jb .Lidp_denied
+    mov rdi, [r8]
+    mov rsi, [r8 + 8]
+    mov rdx, rsp
+    call prepared_copy_relpath
+    test rax, rax
+    js .Lidp_err
+    lea rdx, [rsp + 8192]
+    mov qword ptr [rdx], 0x2b0000        # O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    mov qword ptr [rdx + 8], 0
+    mov qword ptr [rdx + 16], 0x0e       # RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+    mov edi, ebx
+    mov rsi, rsp
+    mov r10d, 24
+    mov eax, 437                         # openat2
+    syscall
+    test rax, rax
+    js .Lidp_err
+    mov ebx, eax                         # dir_fd
+    mov edi, ebx
+    lea rsi, [rsp + 8216]                # stat1
+    call checker_stat
+    test rax, rax
+    jnz .Lidp_close_denied
+    mov eax, dword ptr [rsp + 8216 + 24]
+    mov edx, eax
+    and edx, 0xf000
+    cmp edx, 0x4000                      # S_IFDIR
+    jne .Lidp_close_denied
+    test eax, 0022                       # no group/world write
+    jnz .Lidp_close_denied
+    mov rax, [rsp + 8216 + 32]           # st_uid
+    cmp rax, [rsp + 8216 + 40]           # euid
+    jne .Lidp_close_denied
+    mov edi, ebx
+    lea rsi, [rsp + 8312]                # proc_fd_str
+    call prepared_fmt_proc_fd
+    mov rdi, -100                        # AT_FDCWD
+    lea rsi, [rsp + 8312]
+    lea rdx, [rsp + 4096]                # link_buf
+    mov r10d, 4096
+    mov eax, 267                         # readlinkat
+    syscall
+    test rax, rax
+    jle .Lidp_close_denied
+    cmp rax, 4096
+    jae .Lidp_close_denied
+    mov r13, rax                         # path_len
+    cmp byte ptr [rsp + 4096], '/'
+    jne .Lidp_close_denied
+    mov byte ptr [rsp + 4096 + r13], 0
+    xor ecx, ecx
+.Lidp_nul_scan:
+    cmp byte ptr [rsp + 4096 + rcx], 0
+    je .Lidp_close_denied
+    inc rcx
+    cmp rcx, r13
+    jb .Lidp_nul_scan
+    lea rdx, [rsp + 8192]
+    mov qword ptr [rdx], 0x2b0000        # O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    mov qword ptr [rdx + 8], 0
+    mov qword ptr [rdx + 16], 0x06       # RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+    mov rdi, -100
+    lea rsi, [rsp + 4096]
+    mov r10d, 24
+    mov eax, 437                         # openat2
+    syscall
+    test rax, rax
+    js .Lidp_close_denied
+    mov rdi, rax
+    push rax
+    lea rsi, [rsp + 8 + 8264]            # stat2
+    call checker_stat
+    pop rdi
+    push rax
+    mov eax, 3
+    syscall
+    pop rax
+    test rax, rax
+    jnz .Lidp_close_denied
+    mov rax, [rsp + 8264]
+    cmp rax, [rsp + 8216]                # dev match
+    jne .Lidp_close_denied
+    mov rax, [rsp + 8264 + 8]
+    cmp rax, [rsp + 8216 + 8]            # ino match
+    jne .Lidp_close_denied
+    mov edi, ebx
+    mov eax, 3
+    syscall
+    mov rdi, [r14]
+    lea rsi, [rsp + 4096]
+    mov rcx, r13
+    rep movsb
+    mov rdx, [r15]
+    mov rax, [rsp + 8216]
+    mov [rdx], rax
+    mov rax, [rsp + 8216 + 8]
+    mov [rdx + 8], rax
+    mov qword ptr [r12], 0
+    mov [r12 + 8], r13
+    mov qword ptr [r12 + 16], 0
+    jmp .Lidp_done
+.Lidp_close_denied:
+    mov edi, ebx
+    mov eax, 3
+    syscall
+.Lidp_denied:
+    mov rax, -13
+.Lidp_err:
+    neg rax
+    mov qword ptr [r12], 1
+    mov qword ptr [r12 + 16], 0
+    cmp rax, 2
+    je .Lidp_not_found
+    cmp rax, 1
+    je .Lidp_err_denied
+    cmp rax, 13
+    je .Lidp_err_denied
+    cmp rax, 18
+    je .Lidp_err_denied
+    cmp rax, 20
+    je .Lidp_err_denied
+    cmp rax, 40
+    je .Lidp_err_denied
+    mov qword ptr [r12 + 8], 4
+    mov [r12 + 16], rax
+    jmp .Lidp_done
+.Lidp_not_found:
+    mov qword ptr [r12 + 8], 0
+    jmp .Lidp_done
+.Lidp_err_denied:
+    mov qword ptr [r12 + 8], 1
+.Lidp_done:
+    add rsp, 8352
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    finish
+.size prepared_installed_dir_path, .-prepared_installed_dir_path
+
+.section .rodata.prepared_lsp,"a",@progbits
+.Llsp_rel:
+    .asciz "lsp/hirsel-lsp"
+.Llsp_name:
+    .ascii "hirsel-lsp"
+.Llsp_std_suffix:
+    .asciz "/std@1/src"
+
+.section .text.prepared_run,"ax",@progbits
+# Re-verify an already-hashed installed lsp/hirsel-lsp fd against base Dir, /proc/self/fd,
+# and argv[1] == <exe_parent>/std@1/src with matching (dev, ino), then spawn via .text.exec_spawn
+# using execveat(exe_fd, "", argv, empty_env, AT_EMPTY_PATH).
+# rdi = params[72]: [0]=exe_fd, [8]=base_dir, [16]=workspace_dir, [24]=argv,
+#                   [32]=exe_dev, [40]=exe_ino, [48]=exe_size, [56]=src_dev, [64]=src_ino.
+# rsi = sret (Result[Proc, ExecError]).
+.globl prepared_issue_installed
+.hidden prepared_issue_installed
+.type prepared_issue_installed,@function
+prepared_issue_installed:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 4496
+    mov r12, rdi
+    mov r13, rsi
+    mov qword ptr [r13], 1
+    mov qword ptr [r13 + 8], 0
+    mov qword ptr [r13 + 16], 0
+    mov r14, [r12]
+    cmp r14, 3
+    jb .Lii_done
+    # 1. Re-stat exe_fd: dev, ino, nlink==1, uid==euid, mode==S_IFREG|0500, exact size.
+    mov edi, r14d
+    lea rsi, [rsp + 192]                 # stat1
+    call checker_stat
+    test rax, rax
+    jnz .Lii_close
+    mov rax, [rsp + 192]
+    cmp rax, [r12 + 32]
+    jne .Lii_close
+    mov rax, [rsp + 192 + 8]
+    cmp rax, [r12 + 40]
+    jne .Lii_close
+    cmp qword ptr [rsp + 192 + 16], 1
+    jne .Lii_close
+    mov rax, [rsp + 192 + 32]
+    cmp rax, [rsp + 192 + 40]
+    jne .Lii_close
+    mov eax, dword ptr [rsp + 192 + 24]
+    and eax, 0xffff
+    cmp eax, 0x8140                      # S_IFREG | 0500
+    jne .Lii_close
+    mov edi, r14d
+    xor esi, esi
+    mov edx, 2                           # SEEK_END
+    mov eax, 8                           # lseek
+    syscall
+    cmp rax, [r12 + 48]
+    jne .Lii_close
+    # 2. Re-open base/"lsp/hirsel-lsp" with RESOLVE_BENEATH|NO_SYMLINKS|NO_MAGICLINKS -> same dev/ino.
+    lea rdx, [rsp + 288]
+    mov qword ptr [rdx], 0x2a0000        # O_PATH | O_NOFOLLOW | O_CLOEXEC
+    mov qword ptr [rdx + 8], 0
+    mov qword ptr [rdx + 16], 0x0e
+    mov edi, [r12 + 8]
+    lea rsi, [rip + .Llsp_rel]
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    test rax, rax
+    js .Lii_close
+    mov rbx, rax
+    mov edi, ebx
+    lea rsi, [rsp + 240]                 # stat2
+    call checker_stat
+    mov edi, ebx
+    mov rbx, rax
+    mov eax, 3
+    syscall
+    test rbx, rbx
+    jnz .Lii_close
+    mov rax, [rsp + 240]
+    cmp rax, [r12 + 32]
+    jne .Lii_close
+    mov rax, [rsp + 240 + 8]
+    cmp rax, [r12 + 40]
+    jne .Lii_close
+    # 3. Resolve /proc/self/fd/<exe_fd> and verify live non-symlink path -> same dev/ino.
+    mov edi, r14d
+    lea rsi, [rsp + 312]
+    call prepared_fmt_proc_fd
+    mov rdi, -100
+    lea rsi, [rsp + 312]
+    lea rdx, [rsp + 352]                 # link_buf
+    mov r10d, 4096
+    mov eax, 267
+    syscall
+    test rax, rax
+    jle .Lii_close
+    cmp rax, 4096
+    jae .Lii_close
+    mov r15, rax                         # link_len
+    cmp byte ptr [rsp + 352], '/'
+    jne .Lii_close
+    mov byte ptr [rsp + 352 + r15], 0
+    lea rdx, [rsp + 288]
+    mov qword ptr [rdx], 0x2a0000
+    mov qword ptr [rdx + 8], 0
+    mov qword ptr [rdx + 16], 0x06       # RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+    mov rdi, -100
+    lea rsi, [rsp + 352]
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    test rax, rax
+    js .Lii_close
+    mov rbx, rax
+    mov edi, ebx
+    lea rsi, [rsp + 240]
+    call checker_stat
+    mov edi, ebx
+    mov rbx, rax
+    mov eax, 3
+    syscall
+    test rbx, rbx
+    jnz .Lii_close
+    mov rax, [rsp + 240]
+    cmp rax, [r12 + 32]
+    jne .Lii_close
+    mov rax, [rsp + 240 + 8]
+    cmp rax, [r12 + 40]
+    jne .Lii_close
+    # 4. Verify link_buf ends with "/hirsel-lsp" and argv[1] == "<parent>/std@1/src\0" matching (src_dev, src_ino).
+    cmp r15, 12
+    jb .Lii_close
+    lea rbx, [r15 - 11]                  # parent_len
+    cmp byte ptr [rsp + 352 + rbx], '/'
+    jne .Lii_close
+    lea rdi, [rsp + 352 + rbx + 1]
+    lea rsi, [rip + .Llsp_name]
+    mov ecx, 10
+    repe cmpsb
+    jne .Lii_close
+    mov rax, [r12 + 24]                  # argv: *List[Bytes]
+    cmp qword ptr [rax + 8], 2
+    jne .Lii_close
+    mov rax, [rax]                       # argv.data
+    mov rax, [rax + 8]                   # argv[1]: *Bytes
+    mov rdx, [rax]                       # argv1_ptr
+    mov rcx, [rax + 8]                   # argv1_len (includes trailing NUL)
+    lea rax, [rbx + 11]
+    cmp rcx, rax
+    jne .Lii_close
+    mov rdi, rdx
+    lea rsi, [rsp + 352]
+    mov rcx, rbx
+    repe cmpsb
+    jne .Lii_close
+    lea rsi, [rip + .Llsp_std_suffix]
+    mov ecx, 11                          # "/std@1/src\0"
+    repe cmpsb
+    jne .Lii_close
+    # Re-open argv[1] (non-symlink dir) and confirm (src_dev, src_ino).
+    mov rax, [r12 + 24]
+    mov rax, [rax]
+    mov rax, [rax + 8]
+    mov rsi, [rax]                       # argv1_ptr (NUL-terminated)
+    lea rdx, [rsp + 288]
+    mov qword ptr [rdx], 0x2b0000        # O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    mov qword ptr [rdx + 8], 0
+    mov qword ptr [rdx + 16], 0x06
+    mov rdi, -100
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    test rax, rax
+    js .Lii_close
+    mov rbx, rax
+    mov edi, ebx
+    lea rsi, [rsp + 240]
+    call checker_stat
+    mov edi, ebx
+    mov rbx, rax
+    mov eax, 3
+    syscall
+    test rbx, rbx
+    jnz .Lii_close
+    mov rax, [rsp + 240]
+    cmp rax, [r12 + 56]
+    jne .Lii_close
+    mov rax, [rsp + 240 + 8]
+    cmp rax, [r12 + 64]
+    jne .Lii_close
+    # 5. Spawn via .text.exec_spawn (inheriting 0/1/2, close_range(3..), execveat(r14, "", argv, {}, AT_EMPTY_PATH)).
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, 24
+    rep stosq
+    mov [rsp], r14
+    mov eax, [r12 + 16]
+    mov [rsp + 8], rax
+    mov rax, [r12 + 24]
+    mov [rsp + 16], rax
+    lea rax, [rsp + 64]
+    mov [rsp + 24], rax
+    mov rdi, rsp
+    lea rsi, [rsp + 96]
+    call .text.exec_spawn
+    cmp qword ptr [rsp + 96], 0
+    jne .Lii_error
+    mov qword ptr [r13], 0
+    mov rax, [rsp + 112]
+    mov [r13 + 8], rax
+    jmp .Lii_close
+.Lii_error:
+    mov rax, [rsp + 104]
+    mov [r13 + 8], rax
+    mov rax, [rsp + 112]
+    mov [r13 + 16], rax
+.Lii_close:
+    mov edi, r14d
+    mov eax, 3
+    syscall
+.Lii_done:
+    add rsp, 4496
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    finish
+.size prepared_issue_installed, .-prepared_issue_installed
 .globl prepared_time
 .hidden prepared_time
 .set prepared_time, .text.mono_ns

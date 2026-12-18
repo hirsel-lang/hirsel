@@ -9,11 +9,18 @@ import struct
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-sys.path.insert(0, str(ROOT))
+for path in (ROOT, ROOT / "tools/lib", ROOT / "tools/toolchain-dist"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
 import cli_args_differential
 import cli_dev_loop
 import diag_catalogue
+import lock_witness
+import package_capture
+import settings_data
+from source_tools import _read_regular_nofollow
+import toolchain_programs
 from tools.compiler_cycle import development, producer, seed, session
 from tools.compiler_cycle.build_cache import ComponentSpec
 from tools.compiler_cycle.errors import Refused
@@ -25,9 +32,11 @@ def constant(name, digest):
     return f'fn {name}() -> Bytes {{ b"{literal}" }}\n'.encode()
 
 
-def owner_units(compiler, pin, standard, schemas, cli):
+def owner_units(compiler, pin, standard, schemas, cli, lsp_digest, lsp_std_digest, lsp_hcfg_schemas_digest):
     pins = (constant("compiler_pin", pin) + constant("standard_pin", standard)
-            + constant("shell_pin", development.SHELL) + constant("descriptor_pin", development.DESCRIPTOR))
+            + constant("shell_pin", development.SHELL) + constant("descriptor_pin", development.DESCRIPTOR)
+            + constant("lsp_pin", lsp_digest) + constant("lsp_std_pin", lsp_std_digest)
+            + constant("lsp_hcfg_schemas_pin", lsp_hcfg_schemas_digest))
     config_pins = constant("standard_pin", standard) + constant("schemas_pin", schemas)
     startup_std = [("std." + name, (ROOT / "core/std" / f"{name}.hirsel").read_bytes())
                    for name in ("hex", "map", "order")]
@@ -87,6 +96,7 @@ def bind(work, obj, sources, *, publication=False, compiler_id=None):
                    "dir-view-x86_64", "generation-x86_64", "checker-files-x86_64")
         targets = (".Lseal", ".Lissue", ".Ltest", "prepared_time", ".Loutput",
                    ".Lopen_fixture", ".Ltest_fixture",
+                   ".Lopen_installed_file", ".Linstalled_dir_path", ".Lissue_installed",
                    ".Lcreate", ".Lrestrict", ".Ldescend", ".Lreplace",
                    ".Lgen_image", ".Lgen_named", ".Lgen_slot", ".Lgen_compiler",
                    ".Lgen_home", ".Lgen_open", ".Lgen_dir_meta", ".Lgen_file_meta", ".Lgen_inherit")
@@ -120,6 +130,111 @@ def bind(work, obj, sources, *, publication=False, compiler_id=None):
     return (work / "cli").read_bytes()
 
 
+def _capture_compiler_member(driver, member, generated):
+    c_root = ROOT / "compiler"
+
+    def read_member_file(rel):
+        if rel in generated:
+            return generated[rel]
+        return _read_regular_nofollow(c_root / rel)
+
+    def plan(files):
+        raw = package_capture.capture(files)
+        proc = subprocess.run(
+            [*session.isolated_command(driver), "capture-paths", "--package", member, sha256(raw).hexdigest()],
+            input=raw,
+            capture_output=True,
+        )
+        if proc.returncode or proc.stderr:
+            raise Refused(f"{member} capture-paths refused ({proc.returncode}): {proc.stderr[:300]!r}")
+        lines = proc.stdout.decode("utf-8").splitlines()
+        if not lines:
+            raise Refused(f"{member} capture-paths returned empty output")
+        return lines[0], lines[1:]
+
+    files = {"hirsel.hcfg": read_member_file("hirsel.hcfg")}
+    head, listed = plan(files)
+    if head != "manifests":
+        raise Refused(f"{member} capture-paths returned unexpected manifests header: {head!r}")
+    for rel in listed:
+        files[rel] = read_member_file(rel)
+    head, listed = plan(files)
+    if head not in ("sources", "sources std@1"):
+        raise Refused(f"{member} capture-paths returned unexpected sources header: {head!r}")
+    for rel in listed:
+        files[rel] = read_member_file(rel)
+    return files
+
+
+def _build_lsp(cache, driver, driver_digest, kit, std_kit, diag_data):
+    generated = {
+        "hirsel-cli-args/diag_data.hirsel": diag_data,
+        "hirsel-lsp/rule_links.hirsel": diag_catalogue.rule_links_unit(diag_data),
+        "hirsel-cli-args/lock_witness_data.hirsel": lock_witness.unit_bytes(ROOT),
+        "hirsel-cli-args/settings_data.hirsel": settings_data.unit_bytes(ROOT),
+    }
+    files = _capture_compiler_member(driver, "hirsel-lsp", generated)
+    std_kit_sha = sha256(std_kit).hexdigest()
+    shell, descriptor = kit
+    spec = ComponentSpec(
+        "hirsel-lsp",
+        tuple((path, data) for path, data in files.items()),
+        deps=(
+            ("driver", driver_digest),
+            ("shell", development.SHELL),
+            ("descriptor", development.DESCRIPTOR),
+            ("std", std_kit_sha),
+        ),
+    )
+
+    def build_image(_seed, resolved, _tmp):
+        raw_capture = package_capture.capture(dict(resolved))
+        cap_sha = sha256(raw_capture).hexdigest()
+        args = [
+            *session.isolated_command(driver),
+            "standalone", "--package", "hirsel-lsp", cap_sha,
+            "--std", str(len(std_kit)), std_kit_sha,
+            "--shell", str(len(shell)), "--descriptor", descriptor,
+        ]
+        proc = subprocess.run(args, input=shell + std_kit + raw_capture, capture_output=True)
+        if proc.returncode or proc.stderr or not proc.stdout.startswith(b"\x7fELF"):
+            raise Refused(f"hirsel-lsp build refused ({proc.returncode}): {proc.stderr[:500]!r}")
+        return proc.stdout
+
+    return cache.build_component(spec, builder=build_image)
+
+
+def _stage_installed_dir(lsp_dir, name, entries):
+    capture = toolchain_programs._frame_capture(entries)
+    digest = sha256(capture).hexdigest()
+    bundle_dir = lsp_dir / name
+    bundle_dir.mkdir(mode=0o700)
+    atomic_write_bytes(bundle_dir / f"{name}.capture", capture, mode=0o400)
+    atomic_write_bytes(bundle_dir / f"{name}.sha256", (digest + "\n").encode("ascii"), mode=0o400)
+    src_dir = bundle_dir / "src"
+    src_dir.mkdir(mode=0o700)
+    reread = []
+    for rel, data in entries:
+        target = src_dir / rel
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write_bytes(target, data, mode=0o400)
+        reread.append((rel, _read_regular_nofollow(target)))
+    if sha256(toolchain_programs._frame_capture(reread)).hexdigest() != digest:
+        raise Refused(f"staged lsp {name}/src does not match pinned capture")
+    return digest
+
+
+def _stage_lsp_assembly(tools, lsp_bytes, binding):
+    std_lib = package_capture.standard_library(ROOT / "core/std", binding, sha256(binding.read_bytes()).hexdigest())
+    hcfg_schemas = [(part, _read_regular_nofollow(ROOT / rel)) for part, rel in toolchain_programs.HCFG_SCHEMA_FILES]
+    lsp_dir = tools / "lsp"
+    lsp_dir.mkdir(mode=0o700)
+    atomic_write_bytes(lsp_dir / "hirsel-lsp", lsp_bytes, mode=0o500)
+    std_digest = _stage_installed_dir(lsp_dir, "std@1", list(std_lib.items()))
+    schemas_digest = _stage_installed_dir(lsp_dir, "hcfg_schemas@1", hcfg_schemas)
+    return std_digest, schemas_digest
+
+
 def launcher(cache, work):
     compiler = seed.read_sources(ROOT / "compiler")
     driver = work / "driver"
@@ -127,14 +242,21 @@ def launcher(cache, work):
     loaded = development.open_development(work)
     if seed.read_sources(ROOT / "compiler") != compiler:
         raise Refused("compiler changed during launcher build")
-    cli = cli_args_differential.units(diag_catalogue.explain_data_cached(cache, ROOT))
+    diag_data = diag_catalogue.explain_data_cached(cache, ROOT)
+    cli = cli_args_differential.units(diag_data)
     tools = cli_dev_loop.toolchain(work, loaded["kit"])
-    standard = sha256((tools / "std@1.capture").read_bytes()).hexdigest()
+    std_kit = (tools / "std@1.capture").read_bytes()
+    standard = sha256(std_kit).hexdigest()
     schemas = sha256((tools / "builtin-schemas.capture").read_bytes()).hexdigest()
-    owner = owner_units(compiler[1], built.digest, standard, schemas, cli)
+    lsp_built = _build_lsp(cache, driver, built.digest, loaded["kit"], std_kit, diag_data)
+    lsp_std_digest, lsp_hcfg_schemas_digest = _stage_lsp_assembly(tools, lsp_built.data, work / "export/binding.json")
+    owner = owner_units(
+        compiler[1], built.digest, standard, schemas, cli,
+        lsp_built.digest, lsp_std_digest, lsp_hcfg_schemas_digest,
+    )
     # The assembly wrappers below implement exactly these three ordered signatures.
     if (sha256(owner[0][1]).hexdigest(), sha256(owner[1][1]).hexdigest(), sha256(owner[2][1]).hexdigest()) != (
-        "133e7f1667de641b2faffe6ed4d164b6e2738d2883f420e2a58deed760287896",
+        "73a7d52f95e7496304e67fa28279056ecc75e84c0d7cd0d2a5d53643930d1b8c",
         "f44364bab39479c8b0eb9e4c7d669eebbc751de19d7ac03427d8797d971ac441",
         "26544751dcf0968982c5f1e30bdb63680fac0ade341a4095e63f4d1e2ea97eba",
     ):
@@ -171,7 +293,8 @@ def launcher(cache, work):
 
     result = cache.build_component(spec, builder=layout)
     if compiler != seed.read_sources(ROOT / "compiler") or owner != owner_units(
-            compiler[1], built.digest, standard, schemas, cli_args_differential.units(dict(cli)["diag_data"])):
+            compiler[1], built.digest, standard, schemas, cli_args_differential.units(dict(cli)["diag_data"]),
+            lsp_built.digest, lsp_std_digest, lsp_hcfg_schemas_digest):
         raise Refused("launcher sources changed during build or reuse")
     atomic_write_bytes(work / "hirsel", result.data, mode=0o500)
     return result, owner

@@ -19,6 +19,7 @@ ROOT = HERE.parents[1]
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import cli_dev_loop
+import lsp_dev_laws
 
 HIRSEL = ROOT / "tools/hirsel"
 
@@ -625,6 +626,7 @@ def verify_all(workspace_member: str = "hirsel-source", *, require_repo_wasm_law
     verify_acceptance_cases()
     verify_test_fixtures(require_repo_wasm_laws=require_repo_wasm_laws)
     verify_test_rerun(require_repo_wasm_laws=require_repo_wasm_laws)
+    lsp_dev_laws.verify_lsp(HIRSEL)
 
 
 if __name__ == "__main__":
