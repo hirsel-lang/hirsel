@@ -3060,7 +3060,6 @@ hirsel prof losses <FILE.hprof> [--limit N] [--json]
 hirsel prof callers <FILE.hprof> <DEF_OR_SYM> [--depth N] [--json]
 hirsel prof callees <FILE.hprof> <DEF_OR_SYM> [--depth N] [--json]
 hirsel prof diff <BASE.hprof> <HEAD.hprof> [--by self|inclusive] [--group def_path|instance] [--min-delta-pct PCT] [--json]
-hirsel prof sql <FILE.hprof> "<SQL>" [--limit N] [--timeout-ms MS] [--json]
 hirsel prof export <FILE.hprof> --format pprof --out <PATH>
 ```
 

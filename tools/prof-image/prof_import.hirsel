@@ -1,0 +1,1462 @@
+// Pure Hirsel profile builder, HIRSOBS5 observation stream decoder,
+// CPU sample importer, and fn/line CPU summarizer.
+//
+// Replaces crates/hirsel-prof/src/{import.rs, observation.rs, joins.rs, memory.rs, summarize.sql}
+// targeting the plain single-file framed .hprof v1 format (hprof_format.hirsel).
+
+pub const HIRSOBS5_HEADER_BYTES: u64 = 28
+pub const HIRSOBS5_MAX_PAYLOAD: u64 = 65508
+
+pub type ObsRecord {
+    ts: u64,
+    seq: u64,
+    tid: u32,
+    kind: u16,
+    sequence: u64,
+    words: List[u64],
+    payload: Bytes,
+}
+
+pub type ObsCoverage {
+    expected: u64,
+    tasks: bool,
+    memory: bool,
+}
+
+pub type ObsStream {
+    records: List[ObsRecord],
+    footers: List[hprof_format.LossFooterRow],
+    coverage: Option[ObsCoverage],
+    complete: bool,
+    runtime_events: u64,
+    lost: u64,
+    memory_emitted: u64,
+    has_mappings: bool,
+    snapshot_ns: Option[u64],
+}
+
+fn is_valid_obs_kind(k: u16) -> bool noalloc {
+    (k >= 1 && k <= 14)
+        || (k >= 16 && k <= 29)
+        || k == 31
+        || k == 65534
+        || k == 65535
+}
+
+fn obs_stage_name(code: u64) -> Result[String, String] {
+    if code == 1 { return Ok("request") }
+    if code == 2 { return Ok("sdk_submit") }
+    if code == 3 { return Ok("issue") }
+    if code == 4 { return Ok("socket_write") }
+    if code == 5 { return Ok("socket_read") }
+    if code == 6 { return Ok("front_admit") }
+    if code == 7 { return Ok("serve") }
+    if code == 8 { return Ok("head_queue") }
+    if code == 9 { return Ok("head_run") }
+    if code == 10 { return Ok("store") }
+    if code == 11 { return Ok("cut") }
+    if code == 12 { return Ok("seal") }
+    if code == 13 { return Ok("log_issue") }
+    if code == 14 { return Ok("log_sync") }
+    if code == 15 { return Ok("durable_release") }
+    if code == 16 { return Ok("output") }
+    if code == 17 { return Ok("receipt") }
+    if code == 18 { return Ok("resolve") }
+    if code == 19 { return Ok("refill") }
+    if code == 20 { return Ok("seal_wait") }
+    if code == 21 { return Ok("cut_wait") }
+    if code == 22 { return Ok("release_wait") }
+    Error("invalid observed stage code")
+}
+
+fn obs_entity_name(code: u64) -> Result[String, String] {
+    if code == 1 { return Ok("request") }
+    if code == 2 { return Ok("unit") }
+    if code == 3 { return Ok("task") }
+    if code == 4 { return Ok("batch") }
+    if code == 5 { return Ok("group") }
+    if code == 6 { return Ok("sync") }
+    if code == 7 { return Ok("durable_prefix") }
+    if code == 8 { return Ok("reply") }
+    Error("invalid observed entity code")
+}
+
+fn obs_reason_name(code: u64) -> Result[Option[String], String] {
+    if code == 0 { return Ok(None) }
+    if code == 1 { return Ok(Some("commit")) }
+    if code == 2 { return Ok(Some("rollback")) }
+    if code == 3 { return Ok(Some("refused")) }
+    if code == 4 { return Ok(Some("abandoned")) }
+    Error("invalid observed stage reason code")
+}
+
+fn obs_unit_state_name(code: u64) -> Result[String, String] {
+    if code == 1 { return Ok("running") }
+    if code == 2 { return Ok("runnable") }
+    if code == 3 { return Ok("blocked") }
+    if code == 4 { return Ok("idle") }
+    if code == 5 { return Ok("ended") }
+    Error("invalid observed unit state")
+}
+
+fn obs_unit_cause_name(code: u64) -> Result[String, String] {
+    if code == 0 { return Ok("") }
+    if code == 1 { return Ok("wake") }
+    if code == 2 { return Ok("timer") }
+    if code == 3 { return Ok("vacate") }
+    if code == 4 { return Ok("reply") }
+    if code == 5 { return Ok("sync") }
+    if code == 6 { return Ok("credit") }
+    Error("invalid observed unit cause")
+}
+
+fn obs_counter_name(code: u64) -> Result[String, String] {
+    if code == 1 { return Ok("operations") }
+    if code == 2 { return Ok("turns") }
+    if code == 3 { return Ok("wakes") }
+    if code == 4 { return Ok("frames") }
+    if code == 5 { return Ok("bytes") }
+    if code == 6 { return Ok("hashes") }
+    if code == 7 { return Ok("copies") }
+    if code == 8 { return Ok("allocs") }
+    if code == 9 { return Ok("journal_groups") }
+    if code == 10 { return Ok("syncs") }
+    if code == 11 { return Ok("cut_events") }
+    Error("invalid observed counter code")
+}
+
+fn obs_gap_cause_name(code: u64) -> Result[String, String] {
+    if code == 1 { return Ok("lost") }
+    if code == 2 { return Ok("omitted") }
+    if code == 3 { return Ok("evicted") }
+    Error("invalid observed gap cause")
+}
+
+fn obs_gap_category_name(tag: u64) -> Result[String, String] {
+    if tag == 1 { return Ok("tasks") }
+    if tag == 5 { return Ok("wake") }
+    if tag == 13 { return Ok("cpu") }
+    if tag == 16 { return Ok("memory") }
+    if tag == 24 { return Ok("mark") }
+    if tag == 25 { return Ok("link") }
+    if tag == 26 { return Ok("unit") }
+    if tag == 27 { return Ok("counter") }
+    Error("invalid runtime gap category")
+}
+
+fn obs_task_state_name(code: u64) -> Result[String, String] {
+    if code == 0 { return Ok("ready") }
+    if code == 1 { return Ok("running") }
+    if code == 2 { return Ok("waiting") }
+    if code == 3 { return Ok("provider") }
+    if code == 4 { return Ok("ended") }
+    Error("invalid observed task state")
+}
+
+fn obs_wait_reason_name(code: u64) -> Result[Option[String], String] {
+    if code == 0 { return Ok(None) }
+    if code == 1 { return Ok(Some("channel_recv")) }
+    if code == 2 { return Ok(Some("channel_send")) }
+    if code == 3 { return Ok(Some("join")) }
+    if code == 4 { return Ok(Some("timer")) }
+    if code == 5 { return Ok(Some("provider_io")) }
+    if code == 6 { return Ok(Some("step_slice")) }
+    Error("invalid observed wait reason")
+}
+
+fn obs_wake_source_name(code: u64) -> Result[String, String] {
+    if code == 1 { return Ok("task") }
+    if code == 2 { return Ok("timer") }
+    if code == 3 { return Ok("net") }
+    if code == 4 { return Ok("cancel") }
+    if code == 5 { return Ok("unknown") }
+    Error("invalid observed wake source")
+}
+
+fn obs_backing_name(code: u64) -> Result[String, String] {
+    if code == 0 { return Ok("block") }
+    if code == 1 { return Ok("task_heap") }
+    if code == 2 { return Ok("region") }
+    if code == 3 { return Ok("task_storage") }
+    if code == 4 { return Ok("channel") }
+    if code == 5 { return Ok("cause_cell") }
+    Error("invalid memory backing tag")
+}
+
+fn obs_metric_name(code: u64) -> Result[String, String] {
+    if code == 0 { return Ok("charged_bytes") }
+    if code == 1 { return Ok("retained_bytes") }
+    if code == 2 { return Ok("slack_bytes") }
+    Error("invalid memory metric tag")
+}
+
+fn obs_scope_kind_name(code: u64) -> Result[String, String] {
+    if code == 0 { return Ok("bytes") }
+    if code == 1 { return Ok("steps") }
+    if code == 2 { return Ok("capacity_unattributed") }
+    Error("invalid memory scope kind tag")
+}
+
+fn obs_before(a: ObsRecord, b: ObsRecord) -> bool noalloc {
+    if a.ts != b.ts {
+        return a.ts < b.ts
+    }
+    a.seq < b.seq
+}
+
+fn sort_obs_records(init_records: List[ObsRecord]) -> List[ObsRecord] {
+    let mut arr = clone(init_records)
+    let n = list.len(arr)
+    if n <= 1 {
+        return arr
+    }
+    let mut i = 1u64
+    while i < n {
+        let mut j = i
+        while j > 0 && obs_before(arr[j], arr[j - 1]) {
+            let cur = clone(arr[j])
+            arr[j] = clone(arr[j - 1])
+            arr[j - 1] = take cur
+            j -= 1
+        }
+        i += 1
+    }
+    arr
+}
+
+pub fn decode_hirsobs5(raw: Bytes) -> Result[ObsStream, String] {
+    let total = list.len(raw)
+    if total < 8
+        || raw[0] != b'H'
+        || raw[1] != b'I'
+        || raw[2] != b'R'
+        || raw[3] != b'S'
+        || raw[4] != b'O'
+        || raw[5] != b'B'
+        || raw[6] != b'S'
+        || raw[7] != b'5'
+    {
+        return Error("unsupported runtime observation header, expected HIRSOBS5")
+    }
+    let mut pos = 8u64
+    let mut records: List[ObsRecord] = list.new()
+    let mut footers: List[hprof_format.LossFooterRow] = list.new()
+    let mut coverage: Option[ObsCoverage] = None
+    let mut complete = false
+    let mut runtime_events = 0u64
+    let mut lost = 0u64
+    let mut memory_emitted = 0u64
+    let mut has_mappings = false
+    let mut snapshot_ns: Option[u64] = None
+    let mut seq = 0u64
+    let mut footer_ord = 0u64
+    while pos < total {
+        if total - pos < HIRSOBS5_HEADER_BYTES {
+            break
+        }
+        let Some(ts) = bytes_io.u64_le(raw, pos) else { break }
+        let Some(tid_u64) = bytes_io.u32_le(raw, pos + 8) else { break }
+        let Some(kind_u64) = bytes_io.u16_le(raw, pos + 12) else { break }
+        let Some(words_len) = bytes_io.u16_le(raw, pos + 14) else { break }
+        let Some(bytes_len) = bytes_io.u32_le(raw, pos + 16) else { break }
+        let Some(sequence) = bytes_io.u64_le(raw, pos + 20) else { break }
+        pos += HIRSOBS5_HEADER_BYTES
+        let Some(word_bytes) = int.checked_mul(words_len, 8) else {
+            return Error("invalid runtime observation record length")
+        }
+        let Some(payload_size) = int.checked_add(word_bytes, bytes_len) else {
+            return Error("invalid runtime observation record length")
+        }
+        if payload_size > HIRSOBS5_MAX_PAYLOAD {
+            return Error("invalid runtime observation record length")
+        }
+        if payload_size > total - pos {
+            break
+        }
+        let kind: u16 = int.truncate(kind_u64)
+        if !is_valid_obs_kind(kind) {
+            return Error("unassigned runtime observation kind in HIRSOBS5")
+        }
+        let mut words: List[u64] = list.with_capacity(words_len)
+        for wi in 0u64 .. words_len {
+            let Some(w) = bytes_io.u64_le(raw, pos + wi * 8) else {
+                return Error("truncated runtime observation word")
+            }
+            list.push(mut words, w)
+        }
+        let payload = if bytes_len > 0 {
+            let Some(sl) = bytes_io.copy_slice(raw, pos + word_bytes, pos + payload_size) else {
+                return Error("truncated runtime observation bytes")
+            }
+            sl
+        } else {
+            list.new()
+        }
+        pos += payload_size
+        let tid: u32 = int.truncate(tid_u64)
+
+        if kind == 65534 {
+            // End
+            if words_len != 3 || bytes_len != 0 || sequence != int.U64_MAX || tid != 0 {
+                return Error("invalid runtime end identity")
+            }
+            if words[1] > 1 || words[2] > 1 {
+                return Error("invalid runtime observation footer")
+            }
+            if pos != total {
+                return Error("data after runtime observation end")
+            }
+            coverage = Some(ObsCoverage(
+                expected: words[0],
+                tasks: words[1] == 1,
+                memory: words[2] == 1,
+            ))
+            complete = true
+            break
+        } else if kind == 31 {
+            // Snapshot header
+            if seq != 0 || option.is_some(snapshot_ns) || sequence != int.U64_MAX || tid != 0 {
+                return Error("misplaced rolling snapshot header")
+            }
+            snapshot_ns = Some(ts)
+        } else if kind == 65535 {
+            // Loss footer
+            if words_len != 5 || bytes_len != 0 || words[4] > 1 {
+                return Error("invalid runtime observation footer")
+            }
+            let Some(new_lost) = int.checked_add(lost, words[0]) else {
+                return Error("runtime loss count overflows")
+            }
+            let Some(new_mem) = int.checked_add(memory_emitted, words[1]) else {
+                return Error("runtime memory record count overflows")
+            }
+            lost = new_lost
+            memory_emitted = new_mem
+            list.push(
+                mut footers,
+                hprof_format.LossFooterRow(
+                    stream_id: 0,
+                    ordinal: footer_ord,
+                    tid: tid,
+                    lost: words[0],
+                    memory_emitted: words[1],
+                    evicted: words[2],
+                    attempts: words[3],
+                    retired: words[4] == 1,
+                    sequence: if sequence == int.U64_MAX { None } else { Some(sequence) },
+                    observed_ns: ts,
+                    retained_first_ns: None,
+                    retained_last_ns: None,
+                ),
+            )
+            footer_ord += 1
+        } else {
+            if kind == 12 {
+                has_mappings = true
+            }
+            if kind != 12 && kind != 13 && kind != 14 && kind != 28 {
+                runtime_events += 1
+            }
+            list.push(
+                mut records,
+                ObsRecord(
+                    ts: ts,
+                    seq: seq,
+                    tid: tid,
+                    kind: kind,
+                    sequence: sequence,
+                    words: take words,
+                    payload: take payload,
+                ),
+            )
+            seq += 1
+        }
+    }
+    if option.is_some(snapshot_ns) && !complete {
+        return Error("interrupted rolling snapshot")
+    }
+    let sorted = sort_obs_records(take records)
+    Ok(ObsStream(
+        records: take sorted,
+        footers: take footers,
+        coverage: coverage,
+        complete: complete,
+        runtime_events: runtime_events,
+        lost: lost,
+        memory_emitted: memory_emitted,
+        has_mappings: has_mappings,
+        snapshot_ns: snapshot_ns,
+    ))
+}
+
+// --- Profile Builder & Summarizer ---
+
+pub type RunMetaInput {
+    capture_mode: String,
+    target: String,
+    cmdline: String,
+    build_id: String,
+    image_digest: String,
+    symbol_tier: String,
+    clock: String,
+    primary_event: String,
+    primary_unit: String,
+    freq_hz: u64,
+    fallback_reason: String,
+    start_ns: u64,
+    duration_ns: u64,
+    samples_lost: u64,
+}
+
+type TaskKeyMap {
+    unit_id: u64,
+    runtime_id: u64,
+    profile_id: u64,
+}
+
+type OpenStage {
+    stage: String,
+    entity_kind: String,
+    entity_id: u64,
+    interval_idx: u64,
+    start_ns: u64,
+}
+
+type OpenUnitSlice {
+    unit_id: u64,
+    slice_idx: u64,
+    start_ns: u64,
+}
+
+type OpenTaskSlice {
+    task_id: u64,
+    slice_idx: u64,
+}
+
+pub type ProfileBuilder {
+    hprof: hprof_format.Hprof,
+    pid: u32,
+    samples_lost: u64,
+    task_keys: List[TaskKeyMap],
+    open_stages: List[OpenStage],
+    open_unit_slices: List[OpenUnitSlice],
+    open_task_slices: List[OpenTaskSlice],
+}
+
+pub fn new_builder(pid: u32) -> ProfileBuilder {
+    ProfileBuilder(
+        hprof: hprof_format.empty_hprof(),
+        pid: pid,
+        samples_lost: 0,
+        task_keys: list.new(),
+        open_stages: list.new(),
+        open_unit_slices: list.new(),
+        open_task_slices: list.new(),
+    )
+}
+
+pub fn intern_thread(mut b: ProfileBuilder, tid: u32, name: String, time_ns: u64) -> u64 {
+    let n = list.len(b.hprof.threads)
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        if b.hprof.threads[i].tid == tid && option.is_none(b.hprof.threads[i].end_ns) {
+            if string.byte_len(name) == 0 || b.hprof.threads[i].name == name {
+                return b.hprof.threads[i].id
+            }
+            b.hprof.threads[i].end_ns = Some(time_ns)
+            break
+        }
+    }
+    let id = list.len(b.hprof.threads) + 1
+    list.push(
+        mut b.hprof.threads,
+        hprof_format.ThreadRow(
+            id: id,
+            pid: b.pid,
+            tid: tid,
+            name: clone(name),
+            start_ns: time_ns,
+            end_ns: None,
+        ),
+    )
+    id
+}
+
+pub fn add_mapping(
+    mut b: ProfileBuilder,
+    start_addr: u64,
+    end_addr: u64,
+    file_offset: u64,
+    path: String,
+    build_id: Option[String],
+    image_digest: Option[String],
+    time_ns: u64,
+) -> Result[u64, String] {
+    if start_addr >= end_addr {
+        return Error("empty or inverted perf mapping")
+    }
+    // Close any overlapping active mapping
+    for i in 0u64 .. list.len(b.hprof.mappings) {
+        if option.is_none(b.hprof.mappings[i].end_ns) {
+            if b.hprof.mappings[i].start_addr == start_addr
+                && b.hprof.mappings[i].end_addr == end_addr
+                && b.hprof.mappings[i].file_offset == file_offset
+                && b.hprof.mappings[i].path == path
+            {
+                return Ok(b.hprof.mappings[i].id)
+            }
+            if b.hprof.mappings[i].start_addr < end_addr
+                && b.hprof.mappings[i].end_addr > start_addr
+            {
+                b.hprof.mappings[i].end_ns = Some(time_ns)
+            }
+        }
+    }
+    let id = list.len(b.hprof.mappings) + 1
+    list.push(
+        mut b.hprof.mappings,
+        hprof_format.MappingRow(
+            id: id,
+            start_addr: start_addr,
+            end_addr: end_addr,
+            file_offset: file_offset,
+            path: clone(path),
+            build_id: clone(build_id),
+            image_digest: clone(image_digest),
+            start_ns: time_ns,
+            end_ns: None,
+        ),
+    )
+    Ok(id)
+}
+
+pub fn intern_function(
+    mut b: ProfileBuilder,
+    def_path: Option[String],
+    instance_label: String,
+    name: String,
+    module_kind: String,
+) -> u64 {
+    for i in 0u64 .. list.len(b.hprof.functions) {
+        let f = b.hprof.functions[i]
+        if f.def_path == def_path
+            && f.instance_label == instance_label
+            && f.name == name
+            && f.module_kind == module_kind
+        {
+            return f.id
+        }
+    }
+    let id = list.len(b.hprof.functions) + 1
+    list.push(
+        mut b.hprof.functions,
+        hprof_format.FunctionRow(
+            id: id,
+            def_path: clone(def_path),
+            instance_label: clone(instance_label),
+            name: clone(name),
+            module_kind: clone(module_kind),
+        ),
+    )
+    id
+}
+
+pub fn intern_frame(
+    mut b: ProfileBuilder,
+    mapping_id: Option[u64],
+    rel_pc: Option[u64],
+    function_id: Option[u64],
+    file: Option[String],
+    line: Option[u32],
+    col: Option[u32],
+    inlined: bool,
+) -> u64 {
+    for i in 0u64 .. list.len(b.hprof.frames) {
+        let fr = b.hprof.frames[i]
+        if fr.mapping_id == mapping_id
+            && fr.rel_pc == rel_pc
+            && fr.function_id == function_id
+            && fr.file == file
+            && fr.line == line
+            && fr.col == col
+            && fr.inlined == inlined
+        {
+            return fr.id
+        }
+    }
+    let id = list.len(b.hprof.frames) + 1
+    list.push(
+        mut b.hprof.frames,
+        hprof_format.FrameRow(
+            id: id,
+            mapping_id: mapping_id,
+            rel_pc: rel_pc,
+            function_id: function_id,
+            file: clone(file),
+            line: line,
+            col: col,
+            inlined: inlined,
+        ),
+    )
+    id
+}
+
+pub fn intern_callsite(mut b: ProfileBuilder, parent_id: Option[u64], frame_id: u64) -> u64 {
+    for i in 0u64 .. list.len(b.hprof.callsites) {
+        let c = b.hprof.callsites[i]
+        if c.parent_id == parent_id && c.frame_id == frame_id {
+            return c.id
+        }
+    }
+    let depth = match parent_id {
+        Some(pid) => match hprof_format.find_callsite(b.hprof, pid) {
+            Some(pc) => pc.depth + 1,
+            None => 0u32,
+        },
+        None => 0u32,
+    }
+    let id = list.len(b.hprof.callsites) + 1
+    list.push(
+        mut b.hprof.callsites,
+        hprof_format.CallsiteRow(id: id, parent_id: parent_id, frame_id: frame_id, depth: depth),
+    )
+    id
+}
+
+// Ingest a CPU sample whose stack frames are provided innermost-first (matching image.frames).
+pub fn ingest_sample_frames(
+    mut b: ProfileBuilder,
+    ts_ns: u64,
+    tid: u32,
+    cpu: Option[u32],
+    task_id: Option[u64],
+    raw_pc: u64,
+    event: String,
+    period: u64,
+    stack_root: String,
+    unwind_status: String,
+    mapping_id: Option[u64],
+    rel_pc: Option[u64],
+    innermost_first: List[image.Symbolized],
+) -> u64 {
+    let thread_id = intern_thread(mut b, tid, "", ts_ns)
+    let mut parent: Option[u64] = None
+    let n = list.len(innermost_first)
+    if n == 0 {
+        let fid = intern_frame(mut b, mapping_id, rel_pc, None, None, None, None, false)
+        let cid = intern_callsite(mut b, None, fid)
+        parent = Some(cid)
+    } else {
+        // Walk outermost to innermost so leaf callsite is innermost frame.
+        let mut idx = n
+        while idx > 0 {
+            idx -= 1
+            let fr = innermost_first[idx]
+            let fn_id = match fr.function {
+                Some(f) => Some(intern_function(
+                    mut b,
+                    f.def_path,
+                    f.instance,
+                    f.name,
+                    f.kind,
+                )),
+                None => None,
+            }
+            let line32: Option[u32] = match fr.line {
+                Some(v) => Some(int.truncate(v)),
+                None => None,
+            }
+            let col32: Option[u32] = match fr.col {
+                Some(v) => Some(int.truncate(v)),
+                None => None,
+            }
+            let fid = intern_frame(
+                mut b,
+                mapping_id,
+                rel_pc,
+                fn_id,
+                fr.file,
+                line32,
+                col32,
+                fr.inlined,
+            )
+            let cid = intern_callsite(mut b, parent, fid)
+            parent = Some(cid)
+        }
+    }
+    let leaf_cid = match parent {
+        Some(c) => c,
+        None => 1u64,
+    }
+    let sid = list.len(b.hprof.cpu_samples) + 1
+    list.push(
+        mut b.hprof.cpu_samples,
+        hprof_format.CpuSampleRow(
+            id: sid,
+            ts_ns: ts_ns,
+            thread_id: thread_id,
+            cpu: cpu,
+            task_id: task_id,
+            callsite_id: leaf_cid,
+            raw_pc: raw_pc,
+            event: clone(event),
+            period: period,
+            stack_root: clone(stack_root),
+            unwind_status: clone(unwind_status),
+        ),
+    )
+    sid
+}
+
+fn ensure_task(mut b: ProfileBuilder, unit_id: u64, runtime_id: u64) -> u64 {
+    for i in 0u64 .. list.len(b.task_keys) {
+        if b.task_keys[i].unit_id == unit_id && b.task_keys[i].runtime_id == runtime_id {
+            return b.task_keys[i].profile_id
+        }
+    }
+    let id = list.len(b.hprof.tasks) + 1
+    list.push(
+        mut b.hprof.tasks,
+        hprof_format.TaskRow(
+            id: id,
+            parent_id: None,
+            unit_id: unit_id,
+            runtime_id: runtime_id,
+            start_ns: None,
+            end_ns: None,
+        ),
+    )
+    list.push(mut b.task_keys, TaskKeyMap(unit_id: unit_id, runtime_id: runtime_id, profile_id: id))
+    id
+}
+
+fn find_task_idx(b: ProfileBuilder, task_id: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(b.hprof.tasks) {
+        if b.hprof.tasks[i].id == task_id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn add_entity_link_unique(
+    mut b: ProfileBuilder,
+    mk: String,
+    mid: u64,
+    ck: String,
+    cid: u64,
+    ts_ns: u64,
+) {
+    for i in 0u64 .. list.len(b.hprof.entity_links) {
+        let e = b.hprof.entity_links[i]
+        if e.member_kind == mk
+            && e.member_id == mid
+            && e.container_kind == ck
+            && e.container_id == cid
+        {
+            return
+        }
+    }
+    list.push(
+        mut b.hprof.entity_links,
+        hprof_format.EntityLinkRow(
+            member_kind: clone(mk),
+            member_id: mid,
+            container_kind: clone(ck),
+            container_id: cid,
+            ts_ns: ts_ns,
+        ),
+    )
+}
+
+fn upsert_unit_time(
+    mut b: ProfileBuilder,
+    unit_id: u64,
+    state: String,
+    cause: String,
+    tid: u32,
+    ts_ns: u64,
+    ns: u64,
+    entries: u64,
+) {
+    for i in 0u64 .. list.len(b.hprof.unit_times) {
+        if b.hprof.unit_times[i].unit_id == unit_id
+            && b.hprof.unit_times[i].state == state
+            && b.hprof.unit_times[i].cause == cause
+        {
+            b.hprof.unit_times[i] = hprof_format.UnitTimeRow(
+                unit_id: unit_id,
+                state: clone(state),
+                cause: clone(cause),
+                tid: tid,
+                ts_ns: ts_ns,
+                ns: ns,
+                entries: entries,
+            )
+            return
+        }
+    }
+    list.push(
+        mut b.hprof.unit_times,
+        hprof_format.UnitTimeRow(
+            unit_id: unit_id,
+            state: clone(state),
+            cause: clone(cause),
+            tid: tid,
+            ts_ns: ts_ns,
+            ns: ns,
+            entries: entries,
+        ),
+    )
+}
+
+pub fn ingest_hirsobs5(mut b: ProfileBuilder, stream: ObsStream) -> Result[(), String] {
+    // Store loss footers
+    for i in 0u64 .. list.len(stream.footers) {
+        list.push(mut b.hprof.loss_footers, clone(stream.footers[i]))
+    }
+    // Replay sorted observation records
+    for i in 0u64 .. list.len(stream.records) {
+        let rec = stream.records[i]
+        let w = rec.words
+        let wn = list.len(w)
+        if rec.kind == 1 && wn == 4 {
+            // Task
+            let tid_id = ensure_task(mut b, w[0], w[1])
+            let pid_opt = if w[2] == 0 && w[3] == 0 {
+                None
+            } else {
+                Some(ensure_task(mut b, w[2], w[3]))
+            }
+            if let Some(tidx) = find_task_idx(b, tid_id) {
+                b.hprof.tasks[tidx].parent_id = pid_opt
+                if option.is_none(b.hprof.tasks[tidx].start_ns) {
+                    b.hprof.tasks[tidx].start_ns = Some(rec.ts)
+                }
+            }
+        } else if rec.kind == 2 && wn == 5 {
+            // State
+            let task_id = ensure_task(mut b, w[0], w[1])
+            let state = obs_task_state_name(w[2])?
+            let reason = obs_wait_reason_name(w[3])?
+            let obj = if w[4] == 0 { None } else { Some(w[4]) }
+            // Close previous open slice for this task
+            for oi in 0u64 .. list.len(b.open_task_slices) {
+                if b.open_task_slices[oi].task_id == task_id {
+                    let sidx = b.open_task_slices[oi].slice_idx
+                    if option.is_none(b.hprof.task_slices[sidx].end_ns) {
+                        b.hprof.task_slices[sidx].end_ns = Some(rec.ts)
+                    }
+                }
+            }
+            if state == "ended" {
+                if let Some(tidx) = find_task_idx(b, task_id) {
+                    b.hprof.tasks[tidx].end_ns = Some(rec.ts)
+                }
+            } else {
+                let sidx = list.len(b.hprof.task_slices)
+                let sid = sidx + 1
+                let wseq = if rec.sequence == int.U64_MAX { None } else { Some(rec.sequence) }
+                list.push(
+                    mut b.hprof.task_slices,
+                    hprof_format.TaskSliceRow(
+                        id: sid,
+                        task_id: task_id,
+                        tid: rec.tid,
+                        writer_sequence: wseq,
+                        worker_id: None,
+                        state: state,
+                        wait_reason: reason,
+                        object_id: obj,
+                        start_ns: rec.ts,
+                        end_ns: None,
+                        boundary: None,
+                    ),
+                )
+                let mut updated = false
+                for oi in 0u64 .. list.len(b.open_task_slices) {
+                    if b.open_task_slices[oi].task_id == task_id {
+                        b.open_task_slices[oi].slice_idx = sidx
+                        updated = true
+                        break
+                    }
+                }
+                if !updated {
+                    list.push(mut b.open_task_slices, OpenTaskSlice(task_id: task_id, slice_idx: sidx))
+                }
+            }
+        } else if rec.kind == 5 && wn == 6 {
+            // Wake
+            let dst_id = ensure_task(mut b, w[0], w[1])
+            let src_kind = obs_wake_source_name(w[2])?
+            let src_id = if src_kind == "task" {
+                Some(ensure_task(mut b, w[3], w[4]))
+            } else {
+                None
+            }
+            let obj = if w[5] == 0 { None } else { Some(w[5]) }
+            let eid = list.len(b.hprof.causal_edges) + 1
+            list.push(
+                mut b.hprof.causal_edges,
+                hprof_format.CausalEdgeRow(
+                    id: eid,
+                    src_kind: src_kind,
+                    src_id: src_id,
+                    dst_task_id: dst_id,
+                    object_id: obj,
+                    ts_ns: rec.ts,
+                ),
+            )
+        } else if rec.kind == 12 {
+            // Mapping text from /proc/self/maps
+            let maps = record.parse_mappings(rec.payload)?
+            for mi in 0u64 .. list.len(maps) {
+                let m = maps[mi]
+                let _ = add_mapping(mut b, m.start, m.end, m.offset, m.path, None, None, rec.ts)?
+            }
+        } else if rec.kind == 24 && wn == 7 {
+            // Mark: stage, edge, entity_kind, entity_id, width, bytes, reason
+            let stage = obs_stage_name(w[0])?
+            let edge = w[1]
+            let ekind = obs_entity_name(w[2])?
+            let eid = w[3]
+            let width = w[4]
+            let bcount = w[5]
+            let reason = obs_reason_name(w[6])?
+            if edge == 0 {
+                // Point
+                let iid = list.len(b.hprof.stage_intervals) + 1
+                list.push(
+                    mut b.hprof.stage_intervals,
+                    hprof_format.StageIntervalRow(
+                        id: iid,
+                        stage: stage,
+                        entity_kind: ekind,
+                        entity_id: eid,
+                        begin_tid: Some(rec.tid),
+                        end_tid: Some(rec.tid),
+                        start_ns: Some(rec.ts),
+                        end_ns: Some(rec.ts),
+                        duration_ns: Some(0),
+                        width: width,
+                        byte_count: bcount,
+                        reason: reason,
+                        boundary: None,
+                    ),
+                )
+            } else if edge == 1 {
+                // Begin: mark any existing open same (stage, entity) as reopened
+                for oi in 0u64 .. list.len(b.open_stages) {
+                    let os = b.open_stages[oi]
+                    if os.stage == stage && os.entity_kind == ekind && os.entity_id == eid {
+                        b.hprof.stage_intervals[os.interval_idx].boundary = Some("reopened")
+                    }
+                }
+                let idx = list.len(b.hprof.stage_intervals)
+                let iid = idx + 1
+                list.push(
+                    mut b.hprof.stage_intervals,
+                    hprof_format.StageIntervalRow(
+                        id: iid,
+                        stage: clone(stage),
+                        entity_kind: clone(ekind),
+                        entity_id: eid,
+                        begin_tid: Some(rec.tid),
+                        end_tid: None,
+                        start_ns: Some(rec.ts),
+                        end_ns: None,
+                        duration_ns: None,
+                        width: width,
+                        byte_count: bcount,
+                        reason: reason,
+                        boundary: Some("open"),
+                    ),
+                )
+                let mut replaced = false
+                for oi in 0u64 .. list.len(b.open_stages) {
+                    if b.open_stages[oi].stage == stage
+                        && b.open_stages[oi].entity_kind == ekind
+                        && b.open_stages[oi].entity_id == eid
+                    {
+                        b.open_stages[oi] = OpenStage(
+                            stage: clone(stage),
+                            entity_kind: clone(ekind),
+                            entity_id: eid,
+                            interval_idx: idx,
+                            start_ns: rec.ts,
+                        )
+                        replaced = true
+                        break
+                    }
+                }
+                if !replaced {
+                    list.push(
+                        mut b.open_stages,
+                        OpenStage(
+                            stage: stage,
+                            entity_kind: ekind,
+                            entity_id: eid,
+                            interval_idx: idx,
+                            start_ns: rec.ts,
+                        ),
+                    )
+                }
+            } else if edge == 2 {
+                // End
+                let mut matched = false
+                for oi in 0u64 .. list.len(b.open_stages) {
+                    let os = b.open_stages[oi]
+                    if os.stage == stage && os.entity_kind == ekind && os.entity_id == eid {
+                        let idx = os.interval_idx
+                        if option.is_none(b.hprof.stage_intervals[idx].end_ns) {
+                            let dur = if rec.ts >= os.start_ns { rec.ts - os.start_ns } else { 0u64 }
+                            b.hprof.stage_intervals[idx].end_tid = Some(rec.tid)
+                            b.hprof.stage_intervals[idx].end_ns = Some(rec.ts)
+                            b.hprof.stage_intervals[idx].duration_ns = Some(dur)
+                            b.hprof.stage_intervals[idx].width = width
+                            b.hprof.stage_intervals[idx].byte_count = bcount
+                            b.hprof.stage_intervals[idx].reason = clone(reason)
+                            b.hprof.stage_intervals[idx].boundary = None
+                            matched = true
+                        }
+                        break
+                    }
+                }
+                if !matched {
+                    let iid = list.len(b.hprof.stage_intervals) + 1
+                    list.push(
+                        mut b.hprof.stage_intervals,
+                        hprof_format.StageIntervalRow(
+                            id: iid,
+                            stage: stage,
+                            entity_kind: ekind,
+                            entity_id: eid,
+                            begin_tid: None,
+                            end_tid: Some(rec.tid),
+                            start_ns: None,
+                            end_ns: Some(rec.ts),
+                            duration_ns: None,
+                            width: width,
+                            byte_count: bcount,
+                            reason: reason,
+                            boundary: Some("unopened"),
+                        ),
+                    )
+                }
+            } else {
+                return Error("invalid observed stage edge")
+            }
+        } else if rec.kind == 25 && wn == 4 {
+            // Link
+            let mk = obs_entity_name(w[0])?
+            let ck = obs_entity_name(w[2])?
+            add_entity_link_unique(mut b, mk, w[1], ck, w[3], rec.ts)
+        } else if rec.kind == 26 && wn == 4 {
+            // UnitState
+            let uid = w[0]
+            let state = obs_unit_state_name(w[1])?
+            let cause = obs_unit_cause_name(w[2])?
+            let pending = w[3]
+            for oi in 0u64 .. list.len(b.open_unit_slices) {
+                if b.open_unit_slices[oi].unit_id == uid {
+                    let sidx = b.open_unit_slices[oi].slice_idx
+                    if option.is_none(b.hprof.unit_state_slices[sidx].end_ns) {
+                        let start = b.open_unit_slices[oi].start_ns
+                        let dur = if rec.ts >= start { rec.ts - start } else { 0u64 }
+                        b.hprof.unit_state_slices[sidx].end_ns = Some(rec.ts)
+                        b.hprof.unit_state_slices[sidx].duration_ns = Some(dur)
+                    }
+                }
+            }
+            if state != "ended" {
+                let sidx = list.len(b.hprof.unit_state_slices)
+                let sid = sidx + 1
+                list.push(
+                    mut b.hprof.unit_state_slices,
+                    hprof_format.UnitStateSliceRow(
+                        id: sid,
+                        unit_id: uid,
+                        tid: rec.tid,
+                        state: state,
+                        cause: cause,
+                        pending: pending,
+                        start_ns: rec.ts,
+                        end_ns: None,
+                        duration_ns: None,
+                    ),
+                )
+                let mut updated = false
+                for oi in 0u64 .. list.len(b.open_unit_slices) {
+                    if b.open_unit_slices[oi].unit_id == uid {
+                        b.open_unit_slices[oi] = OpenUnitSlice(
+                            unit_id: uid,
+                            slice_idx: sidx,
+                            start_ns: rec.ts,
+                        )
+                        updated = true
+                        break
+                    }
+                }
+                if !updated {
+                    list.push(
+                        mut b.open_unit_slices,
+                        OpenUnitSlice(unit_id: uid, slice_idx: sidx, start_ns: rec.ts),
+                    )
+                }
+            }
+        } else if rec.kind == 27 && wn == 4 {
+            // Counter
+            let cname = obs_counter_name(w[0])?
+            let ekind = obs_entity_name(w[1])?
+            list.push(
+                mut b.hprof.runtime_counters,
+                hprof_format.RuntimeCounterRow(
+                    tid: rec.tid,
+                    ts_ns: rec.ts,
+                    counter: cname,
+                    entity_kind: ekind,
+                    entity_id: w[2],
+                    value: w[3],
+                ),
+            )
+        } else if rec.kind == 28 && wn == 5 {
+            // Gap
+            let cause = obs_gap_cause_name(w[0])?
+            let count = w[1]
+            let first = w[2]
+            let last = w[3]
+            let category = obs_gap_category_name(w[4])?
+            if count == 0 || first > last {
+                return Error("invalid runtime gap window")
+            }
+            let gid = list.len(b.hprof.runtime_gaps) + 1
+            let wseq = if rec.sequence == int.U64_MAX { None } else { Some(rec.sequence) }
+            list.push(
+                mut b.hprof.runtime_gaps,
+                hprof_format.RuntimeGapRow(
+                    id: gid,
+                    tid: rec.tid,
+                    cause: cause,
+                    count: count,
+                    first_ns: first,
+                    last_ns: last,
+                    sequence: wseq,
+                    category: category,
+                ),
+            )
+        } else if rec.kind == 29 && wn == 5 {
+            // UnitTime
+            let state = obs_unit_state_name(w[1])?
+            if state == "idle" {
+                return Error("invalid observed unit time state idle")
+            }
+            let cause = obs_unit_cause_name(w[2])?
+            upsert_unit_time(mut b, w[0], state, cause, rec.tid, rec.ts, w[3], w[4])
+        } else if rec.kind == 17 && wn == 5 {
+            // Peak snapshot
+            let metric = obs_metric_name(w[0])?
+            let scope = if w[1] == 0 { None } else { Some(w[1]) }
+            let pid = list.len(b.hprof.peak_snapshots) + 1
+            list.push(
+                mut b.hprof.peak_snapshots,
+                hprof_format.PeakSnapshotRow(
+                    id: pid,
+                    scope_id: scope,
+                    metric: metric,
+                    ts_ns: w[2],
+                    total_bytes: w[3],
+                    resident_bytes: None,
+                ),
+            )
+        } else if rec.kind == 18 && wn == 10 {
+            // BudgetScope
+            let skind = obs_scope_kind_name(w[3])?
+            let unattr = skind == "capacity_unattributed"
+            list.push(
+                mut b.hprof.budget_scopes,
+                hprof_format.BudgetScopeRow(
+                    scope_id: w[0],
+                    parent_id: if w[2] == 0 { None } else { Some(w[2]) },
+                    scope_kind: skind,
+                    task_id: w[1],
+                    callsite_id: None,
+                    enter_ts: w[6],
+                    exit_ts: if w[7] == 0 { None } else { Some(w[7]) },
+                    limit_val: if unattr { None } else { Some(w[4]) },
+                    peak_val: if unattr { None } else { Some(w[5]) },
+                    refused: w[9] != 0,
+                ),
+            )
+        } else if rec.kind == 16 && wn == 6 {
+            // Alloc / Free / Resize (aggregate into mem_alloc_agg for op == 0)
+            if w[0] == 0 {
+                let kind = obs_backing_name(w[3])?
+                let mut found = false
+                for ai in 0u64 .. list.len(b.hprof.mem_alloc_agg) {
+                    if b.hprof.mem_alloc_agg[ai].callsite_id == 1
+                        && b.hprof.mem_alloc_agg[ai].allocation_kind == kind
+                    {
+                        b.hprof.mem_alloc_agg[ai].observed_count += 1
+                        b.hprof.mem_alloc_agg[ai].observed_bytes += w[2]
+                        b.hprof.mem_alloc_agg[ai].estimated_count_x1000 += 1000
+                        b.hprof.mem_alloc_agg[ai].estimated_bytes_x1000 += w[2] * 1000
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    list.push(
+                        mut b.hprof.mem_alloc_agg,
+                        hprof_format.MemAllocAggRow(
+                            callsite_id: 1,
+                            allocation_kind: kind,
+                            observed_count: 1,
+                            observed_bytes: w[2],
+                            estimated_count_x1000: 1000,
+                            estimated_bytes_x1000: w[2] * 1000,
+                            freed_count: 0,
+                            lifetime_ns: 0,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    // Record runtime stream metadata
+    hprof_format.meta_set(
+        mut b.hprof.meta,
+        "runtime_events",
+        bytes_io.format_u64_dec(stream.runtime_events),
+        true,
+    )
+    hprof_format.meta_set(
+        mut b.hprof.meta,
+        "runtime_events_lost",
+        bytes_io.format_u64_dec(stream.lost),
+        true,
+    )
+    hprof_format.meta_set(
+        mut b.hprof.meta,
+        "runtime_trace_complete",
+        if stream.complete { "1" } else { "0" },
+        true,
+    )
+    let mut retired_count = 0u64
+    for fi in 0u64 .. list.len(stream.footers) {
+        if stream.footers[fi].retired {
+            retired_count += 1
+        }
+    }
+    hprof_format.meta_set(
+        mut b.hprof.meta,
+        "runtime_workers_observed",
+        bytes_io.format_u64_dec(list.len(stream.footers)),
+        true,
+    )
+    hprof_format.meta_set(
+        mut b.hprof.meta,
+        "runtime_workers_retired",
+        bytes_io.format_u64_dec(retired_count),
+        true,
+    )
+    if let Some(cov) = stream.coverage {
+        hprof_format.meta_set(
+            mut b.hprof.meta,
+            "runtime_workers_expected",
+            bytes_io.format_u64_dec(cov.expected),
+            true,
+        )
+        hprof_format.meta_set(
+            mut b.hprof.meta,
+            "tasks_enabled",
+            if cov.tasks { "1" } else { "0" },
+            true,
+        )
+        hprof_format.meta_set(
+            mut b.hprof.meta,
+            "joins_enabled",
+            if cov.tasks { "1" } else { "0" },
+            true,
+        )
+        hprof_format.meta_set(
+            mut b.hprof.meta,
+            "memory_enabled",
+            if cov.memory { "1" } else { "0" },
+            true,
+        )
+    }
+    Ok(())
+}
+
+// Compute fn_cpu_summary and line_cpu_summary matching crates/hirsel-prof/src/summarize.sql:
+// inclusive_total and sample_count credit each sample's period ONCE per distinct function
+// along its callsite ancestor chain; self_total credits only the leaf frame.
+pub fn recompute_summaries(mut p: hprof_format.Hprof) -> Result[(), String] {
+    let mut fn_rows: List[hprof_format.FnCpuSummaryRow] = list.new()
+    let mut line_rows: List[hprof_format.LineCpuSummaryRow] = list.new()
+    for si in 0u64 .. list.len(p.cpu_samples) {
+        let s = p.cpu_samples[si]
+        let mut seen_fns: List[u64] = list.new()
+        let mut cur: Option[u64] = Some(s.callsite_id)
+        let mut is_leaf = true
+        while let Some(cid) = cur {
+            let Some(cs) = hprof_format.find_callsite(p, cid) else {
+                return Error("missing callsite referenced by cpu_sample")
+            }
+            if let Some(pid) = cs.parent_id {
+                if pid >= cid {
+                    return Error("invalid callsite ancestry")
+                }
+            }
+            if let Some(fr) = hprof_format.find_frame(p, cs.frame_id) {
+                if let Some(fn_id) = fr.function_id {
+                    // Line summary: leaf frame only when file and line are present
+                    if is_leaf {
+                        if let Some(file) = fr.file {
+                            if let Some(line) = fr.line {
+                                let mut found_line = false
+                                for li in 0u64 .. list.len(line_rows) {
+                                    if line_rows[li].file == file
+                                        && line_rows[li].line == line
+                                        && line_rows[li].function_id == fn_id
+                                        && line_rows[li].event == s.event
+                                    {
+                                        let Some(sum) = int.checked_add(line_rows[li].self_total, s.period) else {
+                                            return Error("line_cpu_summary self_total overflow")
+                                        }
+                                        line_rows[li].self_total = sum
+                                        line_rows[li].sample_count += 1
+                                        found_line = true
+                                        break
+                                    }
+                                }
+                                if !found_line {
+                                    list.push(
+                                        mut line_rows,
+                                        hprof_format.LineCpuSummaryRow(
+                                            file: clone(file),
+                                            line: line,
+                                            function_id: fn_id,
+                                            event: clone(s.event),
+                                            self_total: s.period,
+                                            sample_count: 1,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    // Function summary: distinct membership per sample
+                    let mut already = false
+                    for ki in 0u64 .. list.len(seen_fns) {
+                        if seen_fns[ki] == fn_id {
+                            already = true
+                            break
+                        }
+                    }
+                    if !already {
+                        list.push(mut seen_fns, fn_id)
+                        let self_add = if is_leaf { s.period } else { 0u64 }
+                        let mut found_fn = false
+                        for fi in 0u64 .. list.len(fn_rows) {
+                            if fn_rows[fi].function_id == fn_id && fn_rows[fi].event == s.event {
+                                let Some(st) = int.checked_add(fn_rows[fi].self_total, self_add) else {
+                                    return Error("fn_cpu_summary self_total overflow")
+                                }
+                                let Some(it) = int.checked_add(fn_rows[fi].inclusive_total, s.period) else {
+                                    return Error("fn_cpu_summary inclusive_total overflow")
+                                }
+                                fn_rows[fi].self_total = st
+                                fn_rows[fi].inclusive_total = it
+                                fn_rows[fi].sample_count += 1
+                                found_fn = true
+                                break
+                            }
+                        }
+                        if !found_fn {
+                            list.push(
+                                mut fn_rows,
+                                hprof_format.FnCpuSummaryRow(
+                                    function_id: fn_id,
+                                    event: clone(s.event),
+                                    self_total: self_add,
+                                    inclusive_total: s.period,
+                                    sample_count: 1,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+            is_leaf = false
+            cur = cs.parent_id
+        }
+    }
+    p.fn_cpu_summary = take fn_rows
+    p.line_cpu_summary = take line_rows
+    Ok(())
+}
+
+pub fn finalize(take init_b: ProfileBuilder, run: RunMetaInput) -> Result[hprof_format.Hprof, String] {
+    let mut b = take init_b
+    recompute_summaries(mut b.hprof)?
+    let mut samples_total = 0u64
+    let mut stacks_truncated = 0u64
+    let mut unwind_failed = 0u64
+    let mut unresolved_samples = 0u64
+    let mut host_root_samples = 0u64
+    let mut fiber_root_samples = 0u64
+    let mut kernel_samples = 0u64
+    for i in 0u64 .. list.len(b.hprof.cpu_samples) {
+        let s = b.hprof.cpu_samples[i]
+        samples_total += 1
+        if s.unwind_status == "truncated_stack" {
+            stacks_truncated += 1
+        } else if s.unwind_status != "ok" && s.unwind_status != "fiber_root" {
+            unwind_failed += 1
+        }
+        if s.stack_root == "host" {
+            host_root_samples += 1
+        } else if s.stack_root == "fiber" {
+            fiber_root_samples += 1
+        } else if s.stack_root == "kernel" {
+            kernel_samples += 1
+        }
+        let mut resolved = false
+        if let Some(cs) = hprof_format.find_callsite(b.hprof, s.callsite_id) {
+            if let Some(fr) = hprof_format.find_frame(b.hprof, cs.frame_id) {
+                if option.is_some(fr.function_id) {
+                    resolved = true
+                }
+            }
+        }
+        if !resolved {
+            unresolved_samples += 1
+        }
+    }
+    let lost_total = run.samples_lost + b.samples_lost
+    hprof_format.meta_set(mut b.hprof.meta, "hprof_version", "1", true)
+    hprof_format.meta_set(mut b.hprof.meta, "capture_mode", run.capture_mode, false)
+    hprof_format.meta_set(mut b.hprof.meta, "target", run.target, false)
+    hprof_format.meta_set(mut b.hprof.meta, "cmdline", run.cmdline, false)
+    hprof_format.meta_set(mut b.hprof.meta, "build_id", run.build_id, false)
+    hprof_format.meta_set(mut b.hprof.meta, "image_digest", run.image_digest, false)
+    hprof_format.meta_set(mut b.hprof.meta, "symbol_tier", run.symbol_tier, false)
+    hprof_format.meta_set(mut b.hprof.meta, "clock", run.clock, false)
+    hprof_format.meta_set(mut b.hprof.meta, "primary_event", run.primary_event, false)
+    hprof_format.meta_set(mut b.hprof.meta, "primary_unit", run.primary_unit, false)
+    hprof_format.meta_set(mut b.hprof.meta, "freq_hz", bytes_io.format_u64_dec(run.freq_hz), true)
+    hprof_format.meta_set(mut b.hprof.meta, "fallback_reason", run.fallback_reason, false)
+    hprof_format.meta_set(mut b.hprof.meta, "start_ns", bytes_io.format_u64_dec(run.start_ns), true)
+    hprof_format.meta_set(mut b.hprof.meta, "duration_ns", bytes_io.format_u64_dec(run.duration_ns), true)
+    hprof_format.meta_set(mut b.hprof.meta, "samples_total", bytes_io.format_u64_dec(samples_total), true)
+    hprof_format.meta_set(mut b.hprof.meta, "samples_lost", bytes_io.format_u64_dec(lost_total), true)
+    hprof_format.meta_set(mut b.hprof.meta, "stacks_truncated", bytes_io.format_u64_dec(stacks_truncated), true)
+    hprof_format.meta_set(mut b.hprof.meta, "unwind_failed", bytes_io.format_u64_dec(unwind_failed), true)
+    hprof_format.meta_set(mut b.hprof.meta, "unresolved_samples", bytes_io.format_u64_dec(unresolved_samples), true)
+    hprof_format.meta_set(mut b.hprof.meta, "host_root_samples", bytes_io.format_u64_dec(host_root_samples), true)
+    hprof_format.meta_set(mut b.hprof.meta, "fiber_root_samples", bytes_io.format_u64_dec(fiber_root_samples), true)
+    hprof_format.meta_set(mut b.hprof.meta, "kernel_samples", bytes_io.format_u64_dec(kernel_samples), true)
+    Ok(clone(b.hprof))
+}

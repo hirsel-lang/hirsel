@@ -1,0 +1,770 @@
+// Pure Hirsel runtime-join queries (stages, units, losses) and loss ledger.
+//
+// Replaces crates/hirsel-prof/src/query/joins.rs on the framed .hprof v1 format.
+
+fn sort_u64_asc(init_vals: List[u64]) -> List[u64] {
+    let mut arr = clone(init_vals)
+    let n = list.len(arr)
+    if n <= 1 {
+        return arr
+    }
+    let mut i = 1u64
+    while i < n {
+        let mut j = i
+        while j > 0 && arr[j] < arr[j - 1] {
+            let tmp = arr[j]
+            arr[j] = arr[j - 1]
+            arr[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    arr
+}
+
+
+fn nearest_rank(sorted: List[u64], pct: u64) -> Option[u64] noalloc {
+    let n = list.len(sorted)
+    if n == 0 {
+        return None
+    }
+    let rank = (pct * n + 99) / 100
+    let idx = if rank == 0 { 0u64 } else if rank > n { n - 1 } else { rank - 1 }
+    Some(sorted[idx])
+}
+
+// --- Loss Ledger (derived from gaps, intervals, footers, unit slices/times) ---
+
+pub type LossLedgerRow {
+    source: String,
+    cause: String,
+    tid: Option[u32],
+    count: u64,
+    first_ns: Option[u64],
+    last_ns: Option[u64],
+}
+
+pub fn derive_loss_ledger(p: hprof_format.Hprof) -> List[LossLedgerRow] {
+    let mut out: List[LossLedgerRow] = list.new()
+    // 1. Located writer gaps
+    for i in 0u64 .. list.len(p.runtime_gaps) {
+        let g = p.runtime_gaps[i]
+        list.push(
+            mut out,
+            LossLedgerRow(
+                source: "writer",
+                cause: clone(g.cause),
+                tid: Some(g.tid),
+                count: g.count,
+                first_ns: Some(g.first_ns),
+                last_ns: Some(g.last_ns),
+            ),
+        )
+    }
+    // 2. Unlocated loss in footers
+    for i in 0u64 .. list.len(p.loss_footers) {
+        let f = p.loss_footers[i]
+        let mut located = 0u64
+        for gi in 0u64 .. list.len(p.runtime_gaps) {
+            let g = p.runtime_gaps[gi]
+            if g.sequence == f.sequence && g.cause == "lost" {
+                located += g.count
+            }
+        }
+        if f.lost > located {
+            list.push(
+                mut out,
+                LossLedgerRow(
+                    source: "footer",
+                    cause: "unlocated",
+                    tid: Some(f.tid),
+                    count: f.lost - located,
+                    first_ns: f.retained_first_ns,
+                    last_ns: Some(f.observed_ns),
+                ),
+            )
+        }
+    }
+    // 3. Stage intervals with boundary != None
+    for i in 0u64 .. list.len(p.stage_intervals) {
+        let s = p.stage_intervals[i]
+        if let Some(bd) = s.boundary {
+            let mut found = false
+            for oi in 0u64 .. list.len(out) {
+                if out[oi].source == "interval" && out[oi].cause == bd {
+                    out[oi].count += 1
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                list.push(
+                    mut out,
+                    LossLedgerRow(
+                        source: "interval",
+                        cause: clone(bd),
+                        tid: s.begin_tid,
+                        count: 1,
+                        first_ns: s.start_ns,
+                        last_ns: s.end_ns,
+                    ),
+                )
+            }
+        }
+    }
+    // 4. Open unit_state_slices
+    let mut open_us = 0u64
+    for i in 0u64 .. list.len(p.unit_state_slices) {
+        if option.is_none(p.unit_state_slices[i].end_ns) {
+            open_us += 1
+        }
+    }
+    if open_us > 0 {
+        list.push(
+            mut out,
+            LossLedgerRow(
+                source: "unit",
+                cause: "open",
+                tid: None,
+                count: open_us,
+                first_ns: None,
+                last_ns: None,
+            ),
+        )
+    }
+    // 5. Open unit_time units (units present in unit_times without an "ended" row)
+    let mut ut_units: List[u64] = list.new()
+    for i in 0u64 .. list.len(p.unit_times) {
+        let uid = p.unit_times[i].unit_id
+        let mut seen = false
+        for k in 0u64 .. list.len(ut_units) {
+            if ut_units[k] == uid {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            list.push(mut ut_units, uid)
+        }
+    }
+    let mut open_ut = 0u64
+    for i in 0u64 .. list.len(ut_units) {
+        let uid = ut_units[i]
+        let mut ended = false
+        for j in 0u64 .. list.len(p.unit_times) {
+            if p.unit_times[j].unit_id == uid && p.unit_times[j].state == "ended" {
+                ended = true
+                break
+            }
+        }
+        if !ended {
+            open_ut += 1
+        }
+    }
+    if open_ut > 0 {
+        list.push(
+            mut out,
+            LossLedgerRow(
+                source: "unit_time",
+                cause: "open",
+                tid: None,
+                count: open_ut,
+                first_ns: None,
+                last_ns: None,
+            ),
+        )
+    }
+    // 6. Stream truncation / missing workers
+    match hprof_format.meta_u64(p, "runtime_trace_complete") {
+        Ok(Some(v)) => {
+            if v == 0 {
+                list.push(
+                    mut out,
+                    LossLedgerRow(
+                        source: "stream",
+                        cause: "truncated",
+                        tid: None,
+                        count: 1,
+                        first_ns: None,
+                        last_ns: None,
+                    ),
+                )
+            }
+        },
+        _ => {},
+    }
+    match hprof_format.meta_u64(p, "runtime_workers_expected") {
+        Ok(Some(exp)) => {
+            let obs = match hprof_format.meta_u64(p, "runtime_workers_observed") {
+                Ok(Some(v)) => v,
+                _ => list.len(p.loss_footers),
+            }
+            if exp > obs {
+                list.push(
+                    mut out,
+                    LossLedgerRow(
+                        source: "stream",
+                        cause: "missing_worker",
+                        tid: None,
+                        count: exp - obs,
+                        first_ns: None,
+                        last_ns: None,
+                    ),
+                )
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+
+// --- Query 5: Stages (crates/hirsel-prof/src/query/joins.rs:44-161 + resource_totals/cost) ---
+
+type StageGroup {
+    stage: String,
+    entity_kind: String,
+    durs: List[u64],
+    items: u64,
+    byte_count: u64,
+    total_ns: u64,
+    boundary_count: u64,
+}
+
+type CounterGroup {
+    counter: String,
+    obs: u64,
+    total: u64,
+}
+
+fn format_ledger_table(ledger: List[LossLedgerRow], limit: u64) -> String {
+    let total = list.len(ledger)
+    let shown = if total > limit { limit } else { total }
+    let mut rows = clone("[")
+    for i in 0u64 .. shown {
+        if i > 0 {
+            string.push_char(mut rows, ',')
+        }
+        let r = ledger[i]
+        string.push_char(mut rows, '[')
+        string.push(mut rows, prof_export.json_escape(r.source))
+        string.push_char(mut rows, ',')
+        string.push(mut rows, prof_export.json_escape(r.cause))
+        string.push_char(mut rows, ',')
+        string.push(mut rows, prof_export.json_opt_u32(r.tid))
+        string.push_char(mut rows, ',')
+        string.push(mut rows, prof_export.json_u64(r.count))
+        string.push_char(mut rows, ',')
+        string.push(mut rows, prof_export.json_opt_u64(r.first_ns))
+        string.push_char(mut rows, ',')
+        string.push(mut rows, prof_export.json_opt_u64(r.last_ns))
+        string.push_char(mut rows, ']')
+    }
+    string.push_char(mut rows, ']')
+    let mut out = clone("{\"columns\":[\"source\",\"cause\",\"tid\",\"count\",\"first_ns\",\"last_ns\"],\"rows\":")
+    string.push(mut out, rows)
+    string.push(mut out, ",\"limit\":")
+    string.push(mut out, prof_export.json_u64(limit))
+    string.push(mut out, ",\"returned_rows\":")
+    string.push(mut out, prof_export.json_u64(shown))
+    string.push(mut out, ",\"truncated\":")
+    string.push(mut out, prof_export.json_bool(total > limit))
+    string.push_char(mut out, '}')
+    out
+}
+
+pub fn query_stages(p: hprof_format.Hprof, limit: u64) -> Result[String, String] {
+    if limit == 0 {
+        return Error("--limit must be positive")
+    }
+    let join_win = hprof_format.meta_u64(p, "join_window_ns")?
+    let mut req_durs: List[u64] = list.new()
+    let mut req_boundary = 0u64
+    let mut groups: List[StageGroup] = list.new()
+
+    for i in 0u64 .. list.len(p.stage_intervals) {
+        let s = p.stage_intervals[i]
+        if s.stage == "request" && s.entity_kind == "request" {
+            if option.is_none(s.boundary) {
+                if let Some(d) = s.duration_ns {
+                    list.push(mut req_durs, d)
+                }
+            } else {
+                req_boundary += 1
+            }
+        } else {
+            let mut found = false
+            for gi in 0u64 .. list.len(groups) {
+                if groups[gi].stage == s.stage && groups[gi].entity_kind == s.entity_kind {
+                    if option.is_none(s.boundary) {
+                        if let Some(d) = s.duration_ns {
+                            list.push(mut groups[gi].durs, d)
+                            groups[gi].total_ns += d
+                        }
+                        groups[gi].items += s.width
+                        groups[gi].byte_count += s.byte_count
+                    } else {
+                        groups[gi].boundary_count += 1
+                    }
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                let mut durs: List[u64] = list.new()
+                let mut tns = 0u64
+                let mut itms = 0u64
+                let mut bc = 0u64
+                let mut bcnt = 0u64
+                if option.is_none(s.boundary) {
+                    if let Some(d) = s.duration_ns {
+                        list.push(mut durs, d)
+                        tns = d
+                    }
+                    itms = s.width
+                    bc = s.byte_count
+                } else {
+                    bcnt = 1
+                }
+                list.push(
+                    mut groups,
+                    StageGroup(
+                        stage: clone(s.stage),
+                        entity_kind: clone(s.entity_kind),
+                        durs: take durs,
+                        items: itms,
+                        byte_count: bc,
+                        total_ns: tns,
+                        boundary_count: bcnt,
+                    ),
+                )
+            }
+        }
+    }
+
+    // Request latency with censored percentile withholding (matching joins.rs:63-72)
+    let sorted_req = sort_u64_asc(take req_durs)
+    let closed_req = list.len(sorted_req)
+    let total_req = closed_req + req_boundary
+    let rp50 = if closed_req > 0 && (50 * total_req + 99) / 100 <= closed_req {
+        nearest_rank(sorted_req, 50)
+    } else {
+        None
+    }
+    let rp95 = if closed_req > 0 && (95 * total_req + 99) / 100 <= closed_req {
+        nearest_rank(sorted_req, 95)
+    } else {
+        None
+    }
+    let rp99 = if closed_req > 0 && (99 * total_req + 99) / 100 <= closed_req {
+        nearest_rank(sorted_req, 99)
+    } else {
+        None
+    }
+    let mut rlat = clone("{")
+    let mut rf = true
+    rf = prof_export.json_kv(mut rlat, rf, "requests", prof_export.json_u64(closed_req))
+    rf = prof_export.json_kv(mut rlat, rf, "boundary_requests", prof_export.json_u64(req_boundary))
+    rf = prof_export.json_kv(mut rlat, rf, "p50_ns", prof_export.json_opt_u64(rp50))
+    rf = prof_export.json_kv(mut rlat, rf, "p95_ns", prof_export.json_opt_u64(rp95))
+    let _ = prof_export.json_kv(mut rlat, rf, "p99_ns", prof_export.json_opt_u64(rp99))
+    string.push_char(mut rlat, '}')
+
+    // Stage durations sorted by total_ns DESC, stage ASC
+    let gn = list.len(groups)
+    let mut gi = 1u64
+    while gi < gn {
+        let mut gj = gi
+        while gj > 0
+            && (groups[gj].total_ns > groups[gj - 1].total_ns
+                || (groups[gj].total_ns == groups[gj - 1].total_ns
+                    && list.compare_bytes(string.as_bytes(groups[gj].stage), string.as_bytes(groups[gj - 1].stage)) == Less))
+        {
+            let tmp = clone(groups[gj])
+            groups[gj] = clone(groups[gj - 1])
+            groups[gj - 1] = take tmp
+            gj -= 1
+        }
+        gi += 1
+    }
+    let g_shown = if gn > limit { limit } else { gn }
+    let mut dur_rows = clone("[")
+    for k in 0u64 .. g_shown {
+        if k > 0 {
+            string.push_char(mut dur_rows, ',')
+        }
+        let g = groups[k]
+        let sd = sort_u64_asc(clone(g.durs))
+        let cnt = list.len(sd)
+        let min_v = if cnt > 0 { Some(sd[0]) } else { None }
+        let max_v = if cnt > 0 { Some(sd[cnt - 1]) } else { None }
+        string.push_char(mut dur_rows, '[')
+        string.push(mut dur_rows, prof_export.json_escape(g.stage))
+        string.push_char(mut dur_rows, ',')
+        string.push(mut dur_rows, prof_export.json_escape(g.entity_kind))
+        string.push_char(mut dur_rows, ',')
+        string.push(mut dur_rows, prof_export.json_u64(cnt))
+        string.push_char(mut dur_rows, ',')
+        string.push(mut dur_rows, prof_export.json_u64(g.items))
+        string.push_char(mut dur_rows, ',')
+        string.push(mut dur_rows, prof_export.json_u64(g.byte_count))
+        string.push_char(mut dur_rows, ',')
+        string.push(mut dur_rows, prof_export.json_u64(g.total_ns))
+        string.push_char(mut dur_rows, ',')
+        string.push(mut dur_rows, prof_export.json_opt_u64(min_v))
+        string.push_char(mut dur_rows, ',')
+        string.push(mut dur_rows, prof_export.json_opt_u64(nearest_rank(sd, 50)))
+        string.push_char(mut dur_rows, ',')
+        string.push(mut dur_rows, prof_export.json_opt_u64(nearest_rank(sd, 95)))
+        string.push_char(mut dur_rows, ',')
+        string.push(mut dur_rows, prof_export.json_opt_u64(nearest_rank(sd, 99)))
+        string.push_char(mut dur_rows, ',')
+        string.push(mut dur_rows, prof_export.json_opt_u64(max_v))
+        string.push_char(mut dur_rows, ',')
+        string.push(mut dur_rows, prof_export.json_ratio(g.total_ns, g.items, 1))
+        string.push_char(mut dur_rows, ',')
+        string.push(mut dur_rows, prof_export.json_ratio(g.total_ns, cnt, 1))
+        string.push_char(mut dur_rows, ',')
+        string.push(mut dur_rows, prof_export.json_u64(g.boundary_count))
+        string.push_char(mut dur_rows, ']')
+    }
+    string.push_char(mut dur_rows, ']')
+    let mut dur_table = clone("{\"columns\":[\"stage\",\"entity_kind\",\"intervals\",\"items\",\"bytes\",\"total_ns\",\"min_ns\",\"p50_ns\",\"p95_ns\",\"p99_ns\",\"max_ns\",\"per_item_ns\",\"per_interval_ns\",\"boundary_intervals\"],\"rows\":")
+    string.push(mut dur_table, dur_rows)
+    string.push(mut dur_table, ",\"limit\":")
+    string.push(mut dur_table, prof_export.json_u64(limit))
+    string.push(mut dur_table, ",\"returned_rows\":")
+    string.push(mut dur_table, prof_export.json_u64(g_shown))
+    string.push(mut dur_table, ",\"truncated\":")
+    string.push(mut dur_table, prof_export.json_bool(gn > limit))
+    string.push_char(mut dur_table, '}')
+
+    // Counters
+    let mut cgroups: List[CounterGroup] = list.new()
+    for i in 0u64 .. list.len(p.runtime_counters) {
+        let c = p.runtime_counters[i]
+        let mut found = false
+        for ci in 0u64 .. list.len(cgroups) {
+            if cgroups[ci].counter == c.counter {
+                cgroups[ci].obs += 1
+                cgroups[ci].total += c.value
+                found = true
+                break
+            }
+        }
+        if !found {
+            list.push(mut cgroups, CounterGroup(counter: clone(c.counter), obs: 1, total: c.value))
+        }
+    }
+    let cn = list.len(cgroups)
+    let c_shown = if cn > limit { limit } else { cn }
+    let win_ns = match join_win {
+        Some(v) => v,
+        None => match hprof_format.meta_u64(p, "duration_ns")? {
+            Some(v) => v,
+            None => 0u64,
+        },
+    }
+    let mut cnt_rows = clone("[")
+    for k in 0u64 .. c_shown {
+        if k > 0 {
+            string.push_char(mut cnt_rows, ',')
+        }
+        let cg = cgroups[k]
+        string.push_char(mut cnt_rows, '[')
+        string.push(mut cnt_rows, prof_export.json_escape(cg.counter))
+        string.push_char(mut cnt_rows, ',')
+        string.push(mut cnt_rows, prof_export.json_u64(cg.total))
+        string.push_char(mut cnt_rows, ',')
+        string.push(mut cnt_rows, prof_export.json_ratio(cg.total, win_ns, 1000000000))
+        string.push_char(mut cnt_rows, ',')
+        string.push(mut cnt_rows, prof_export.json_ratio(cg.total, closed_req, 1))
+        string.push_char(mut cnt_rows, ']')
+    }
+    string.push_char(mut cnt_rows, ']')
+    let mut cnt_table = clone("{\"columns\":[\"counter\",\"total\",\"per_s\",\"per_request\"],\"rows\":")
+    string.push(mut cnt_table, cnt_rows)
+    string.push(mut cnt_table, ",\"limit\":")
+    string.push(mut cnt_table, prof_export.json_u64(limit))
+    string.push(mut cnt_table, ",\"returned_rows\":")
+    string.push(mut cnt_table, prof_export.json_u64(c_shown))
+    string.push(mut cnt_table, ",\"truncated\":")
+    string.push(mut cnt_table, prof_export.json_bool(cn > limit))
+    string.push_char(mut cnt_table, '}')
+
+    // Resource totals (cpu, counter, wall_ns)
+    let mut rt_rows = clone("[")
+    let mut rt_n = 0u64
+    for k in 0u64 .. cn {
+        if rt_n >= limit {
+            break
+        }
+        if rt_n > 0 {
+            string.push_char(mut rt_rows, ',')
+        }
+        let cg = cgroups[k]
+        string.push(mut rt_rows, "[\"counter\",")
+        string.push(mut rt_rows, prof_export.json_escape(cg.counter))
+        string.push_char(mut rt_rows, ',')
+        string.push(mut rt_rows, prof_export.json_u64(cg.obs))
+        string.push_char(mut rt_rows, ',')
+        string.push(mut rt_rows, prof_export.json_u64(cg.total))
+        string.push_char(mut rt_rows, ']')
+        rt_n += 1
+    }
+    for k in 0u64 .. gn {
+        if rt_n >= limit {
+            break
+        }
+        if rt_n > 0 {
+            string.push_char(mut rt_rows, ',')
+        }
+        let g = groups[k]
+        string.push(mut rt_rows, "[\"wall_ns\",")
+        string.push(mut rt_rows, prof_export.json_escape(g.stage))
+        string.push_char(mut rt_rows, ',')
+        string.push(mut rt_rows, prof_export.json_u64(list.len(g.durs)))
+        string.push_char(mut rt_rows, ',')
+        string.push(mut rt_rows, prof_export.json_u64(g.total_ns))
+        string.push_char(mut rt_rows, ']')
+        rt_n += 1
+    }
+    string.push_char(mut rt_rows, ']')
+
+    let ledger = derive_loss_ledger(p)
+    let mut out = clone("{")
+    let mut f = true
+    f = prof_export.json_kv(mut out, f, "join_window_ns", prof_export.json_opt_u64(join_win))
+    f = prof_export.json_kv(mut out, f, "request_latency", rlat)
+    f = prof_export.json_kv(mut out, f, "durations", dur_table)
+    f = prof_export.json_kv(mut out, f, "counters", cnt_table)
+    f = prof_export.json_kv(mut out, f, "resource_totals", rt_rows)
+    let _ = prof_export.json_kv(mut out, f, "losses", format_ledger_table(ledger, limit))
+    string.push_char(mut out, '}')
+    Ok(take out)
+}
+
+// --- Query 6: Units (crates/hirsel-prof/src/query/joins.rs:163-204) ---
+
+type UnitSummary {
+    unit_id: u64,
+    entries: u64,
+    total_ns: u64,
+    running_ns: u64,
+    runnable_ns: u64,
+    blocked_ns: u64,
+    blocked_wake_ns: u64,
+    blocked_timer_ns: u64,
+    blocked_vacate_ns: u64,
+    ended: bool,
+}
+
+pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[String, String] {
+    if limit == 0 {
+        return Error("--limit must be positive")
+    }
+    let mut sums: List[UnitSummary] = list.new()
+    for i in 0u64 .. list.len(p.unit_times) {
+        let u = p.unit_times[i]
+        let mut idx: Option[u64] = None
+        for k in 0u64 .. list.len(sums) {
+            if sums[k].unit_id == u.unit_id {
+                idx = Some(k)
+                break
+            }
+        }
+        let k = match idx {
+            Some(v) => v,
+            None => {
+                let pos = list.len(sums)
+                list.push(
+                    mut sums,
+                    UnitSummary(
+                        unit_id: u.unit_id,
+                        entries: 0,
+                        total_ns: 0,
+                        running_ns: 0,
+                        runnable_ns: 0,
+                        blocked_ns: 0,
+                        blocked_wake_ns: 0,
+                        blocked_timer_ns: 0,
+                        blocked_vacate_ns: 0,
+                        ended: false,
+                    ),
+                )
+                pos
+            },
+        }
+        if u.state == "ended" {
+            sums[k].ended = true
+        } else {
+            sums[k].entries += u.entries
+            sums[k].total_ns += u.ns
+            if u.state == "running" {
+                sums[k].running_ns += u.ns
+            } else if u.state == "runnable" {
+                sums[k].runnable_ns += u.ns
+            } else if u.state == "blocked" {
+                sums[k].blocked_ns += u.ns
+                if u.cause == "wake" {
+                    sums[k].blocked_wake_ns += u.ns
+                } else if u.cause == "timer" {
+                    sums[k].blocked_timer_ns += u.ns
+                } else if u.cause == "vacate" {
+                    sums[k].blocked_vacate_ns += u.ns
+                }
+            }
+        }
+    }
+    let sn = list.len(sums)
+    let shown = if sn > limit { limit } else { sn }
+    let mut urows = clone("[")
+    for k in 0u64 .. shown {
+        if k > 0 {
+            string.push_char(mut urows, ',')
+        }
+        let u = sums[k]
+        string.push_char(mut urows, '[')
+        string.push(mut urows, prof_export.json_u64(u.unit_id))
+        string.push_char(mut urows, ',')
+        string.push(mut urows, prof_export.json_u64(u.entries))
+        string.push_char(mut urows, ',')
+        string.push(mut urows, prof_export.json_u64(u.total_ns))
+        string.push_char(mut urows, ',')
+        string.push(mut urows, prof_export.json_u64(u.running_ns))
+        string.push_char(mut urows, ',')
+        string.push(mut urows, prof_export.json_u64(u.runnable_ns))
+        string.push_char(mut urows, ',')
+        string.push(mut urows, prof_export.json_u64(u.blocked_ns))
+        string.push_char(mut urows, ',')
+        string.push(mut urows, prof_export.json_u64(u.blocked_wake_ns))
+        string.push_char(mut urows, ',')
+        string.push(mut urows, prof_export.json_u64(u.blocked_timer_ns))
+        string.push_char(mut urows, ',')
+        string.push(mut urows, prof_export.json_u64(u.blocked_vacate_ns))
+        string.push_char(mut urows, ',')
+        string.push(mut urows, if u.ended { "1" } else { "0" })
+        string.push_char(mut urows, ']')
+    }
+    string.push_char(mut urows, ']')
+
+    let sl_n = list.len(p.unit_state_slices)
+    let sl_shown = if sl_n > limit { limit } else { sl_n }
+    let mut sl_rows = clone("[")
+    for k in 0u64 .. sl_shown {
+        if k > 0 {
+            string.push_char(mut sl_rows, ',')
+        }
+        let s = p.unit_state_slices[k]
+        string.push_char(mut sl_rows, '[')
+        string.push(mut sl_rows, prof_export.json_u64(s.unit_id))
+        string.push_char(mut sl_rows, ',')
+        string.push(mut sl_rows, prof_export.json_escape(s.state))
+        string.push_char(mut sl_rows, ',')
+        string.push(mut sl_rows, prof_export.json_escape(s.cause))
+        string.push_char(mut sl_rows, ',')
+        string.push(mut sl_rows, prof_export.json_opt_u64(s.duration_ns))
+        string.push_char(mut sl_rows, ',')
+        string.push(mut sl_rows, prof_export.json_u64(s.pending))
+        string.push_char(mut sl_rows, ']')
+    }
+    string.push_char(mut sl_rows, ']')
+
+    let ledger = derive_loss_ledger(p)
+    let mut out = clone("{")
+    let mut f = true
+    f = prof_export.json_kv(mut out, f, "units", urows)
+    f = prof_export.json_kv(mut out, f, "state_slices", sl_rows)
+    let _ = prof_export.json_kv(mut out, f, "losses", format_ledger_table(ledger, limit))
+    string.push_char(mut out, '}')
+    Ok(take out)
+}
+
+// --- Query 7: Losses (crates/hirsel-prof/src/query/joins.rs:206-244) ---
+
+pub fn query_losses(p: hprof_format.Hprof, limit: u64) -> Result[String, String] {
+    if limit == 0 {
+        return Error("--limit must be positive")
+    }
+    let ledger = derive_loss_ledger(p)
+    let gn = list.len(p.runtime_gaps)
+    let g_shown = if gn > limit { limit } else { gn }
+    let mut grows = clone("[")
+    for i in 0u64 .. g_shown {
+        if i > 0 {
+            string.push_char(mut grows, ',')
+        }
+        let g = p.runtime_gaps[i]
+        string.push_char(mut grows, '[')
+        string.push(mut grows, prof_export.json_u64(g.id))
+        string.push_char(mut grows, ',')
+        string.push(mut grows, prof_export.json_u64(int.widen(g.tid)))
+        string.push_char(mut grows, ',')
+        string.push(mut grows, prof_export.json_escape(g.cause))
+        string.push_char(mut grows, ',')
+        string.push(mut grows, prof_export.json_u64(g.count))
+        string.push_char(mut grows, ',')
+        string.push(mut grows, prof_export.json_u64(g.first_ns))
+        string.push_char(mut grows, ',')
+        string.push(mut grows, prof_export.json_u64(g.last_ns))
+        string.push_char(mut grows, ',')
+        string.push(mut grows, prof_export.json_opt_u64(g.sequence))
+        string.push_char(mut grows, ',')
+        string.push(mut grows, prof_export.json_escape(g.category))
+        string.push_char(mut grows, ']')
+    }
+    string.push_char(mut grows, ']')
+
+    let mut frows = clone("[")
+    let mut f_shown = 0u64
+    let mut wrows = clone("[")
+    let mut w_shown = 0u64
+    for i in 0u64 .. list.len(p.loss_footers) {
+        let lf = p.loss_footers[i]
+        if lf.lost != 0 && f_shown < limit {
+            if f_shown > 0 {
+                string.push_char(mut frows, ',')
+            }
+            string.push_char(mut frows, '[')
+            string.push(mut frows, prof_export.json_u64(lf.stream_id))
+            string.push_char(mut frows, ',')
+            string.push(mut frows, prof_export.json_u64(lf.ordinal))
+            string.push_char(mut frows, ',')
+            string.push(mut frows, prof_export.json_u64(int.widen(lf.tid)))
+            string.push_char(mut frows, ',')
+            string.push(mut frows, prof_export.json_u64(lf.lost))
+            string.push_char(mut frows, ',')
+            string.push(mut frows, prof_export.json_u64(lf.memory_emitted))
+            string.push_char(mut frows, ']')
+            f_shown += 1
+        }
+        if w_shown < limit {
+            if w_shown > 0 {
+                string.push_char(mut wrows, ',')
+            }
+            string.push_char(mut wrows, '[')
+            string.push(mut wrows, prof_export.json_opt_u64(lf.sequence))
+            string.push_char(mut wrows, ',')
+            string.push(mut wrows, prof_export.json_u64(int.widen(lf.tid)))
+            string.push_char(mut wrows, ',')
+            string.push(mut wrows, prof_export.json_bool(lf.retired))
+            string.push_char(mut wrows, ',')
+            string.push(mut wrows, prof_export.json_u64(lf.lost))
+            string.push_char(mut wrows, ',')
+            string.push(mut wrows, prof_export.json_u64(lf.evicted))
+            string.push_char(mut wrows, ']')
+            w_shown += 1
+        }
+    }
+    string.push_char(mut frows, ']')
+    string.push_char(mut wrows, ']')
+
+    let mut out = clone("{")
+    let mut f = true
+    f = prof_export.json_kv(mut out, f, "ledger", format_ledger_table(ledger, limit))
+    f = prof_export.json_kv(mut out, f, "gaps", grows)
+    f = prof_export.json_kv(mut out, f, "footers", frows)
+    let _ = prof_export.json_kv(mut out, f, "workers", wrows)
+    string.push_char(mut out, '}')
+    Ok(take out)
+}

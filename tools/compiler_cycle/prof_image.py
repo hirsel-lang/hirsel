@@ -55,6 +55,11 @@ PROF_IMAGE_UNITS = (
     ("record", "tools/prof-image/record.hirsel"),
     ("procfs", "tools/prof-image/procfs.hirsel"),
     ("perf_policy", "tools/prof-image/perf_policy.hirsel"),
+    ("hprof_format", "tools/prof-image/hprof_format.hirsel"),
+    ("prof_import", "tools/prof-image/prof_import.hirsel"),
+    ("prof_export", "tools/prof-image/prof_export.hirsel"),
+    ("prof_query_joins", "tools/prof-image/prof_query_joins.hirsel"),
+    ("prof_query", "tools/prof-image/prof_query.hirsel"),
     ("main", "tools/prof-image/main.hirsel"),
 )
 GRANT_FLAGS = ("--grant", "ReadOnlyDir=.")
@@ -133,7 +138,10 @@ def run_laws(root: Path = ROOT) -> str:
         "    image_laws.compact_unwind_compressed_page_and_aarch64_ra_sign_state_work()\n"
         "    image_laws.procfs_maps_kallsyms_slab_and_crc32_match_rust_oracle()\n"
         "    image_laws.perf_policy_events_attr_decode_sorter_and_ring_plan_match_rust_oracle()\n"
-        "    stdout.write(out, \"PASS all prof-image laws (macho, runtime_names, unwind, compact, aarch64_ra_sign, procfs, perf_policy)\\n\") ?=> |_| Exit(status: 74)\n"
+        "    image_laws.hprof_framed_v1_codec_and_refusals_work()\n"
+        "    image_laws.hirsobs5_import_and_all_14_queries_match_rust_oracle()\n"
+        "    image_laws.timeline_redaction_and_pprof_protobuf_match_rust_oracle()\n"
+        "    stdout.write(out, \"PASS all prof-image laws (macho, runtime_names, unwind, compact, aarch64_ra_sign, procfs, perf_policy, hprof-v1, hirsobs5, 14-queries, timeline, pprof)\\n\") ?=> |_| Exit(status: 74)\n"
         "    Ok(())\n"
         "}\n"
     ).encode("utf-8")

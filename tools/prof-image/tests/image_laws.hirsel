@@ -748,3 +748,522 @@ fn perf_policy_events_attr_decode_sorter_and_ring_plan_match_rust_oracle() {
     }
     assert(option.is_none(perf_policy.plan_reduce(plan, false)))
 }
+
+fn has_sub(haystack: String, needle: String) -> bool noalloc {
+    let hb = string.as_bytes(haystack)
+    let nb = string.as_bytes(needle)
+    let hn = list.len(hb)
+    let nn = list.len(nb)
+    if nn == 0 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    for i in 0u64 .. (hn - nn + 1) {
+        if list.compare_bytes(list.slice(hb, i, i + nn), nb) == Equal {
+            return true
+        }
+    }
+    false
+}
+
+fn has_bytes_sub(haystack: Bytes, needle: Bytes) -> bool noalloc {
+    let hn = list.len(haystack)
+    let nn = list.len(needle)
+    if nn == 0 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    for i in 0u64 .. (hn - nn + 1) {
+        if list.compare_bytes(list.slice(haystack, i, i + nn), needle) == Equal {
+            return true
+        }
+    }
+    false
+}
+
+fn push_obs_rec(
+    mut buf: Bytes,
+    ts: u64,
+    tid: u32,
+    kind: u16,
+    seq: u64,
+    words: List[u64],
+    extra: Bytes,
+) {
+    push_u64_le(mut buf, ts)
+    push_u32_le(mut buf, int.widen(tid))
+    push_u16_le(mut buf, int.widen(kind))
+    push_u16_le(mut buf, list.len(words))
+    push_u32_le(mut buf, list.len(extra))
+    push_u64_le(mut buf, seq)
+    for i in 0u64 .. list.len(words) {
+        push_u64_le(mut buf, words[i])
+    }
+    list.append(mut buf, extra)
+}
+
+@test
+fn hprof_framed_v1_codec_and_refusals_work() {
+    let mut b = prof_import.new_builder(77)
+    let _ = prof_import.intern_thread(mut b, 77, "main", 10)
+    let Ok(mid) = prof_import.add_mapping(mut b, 0x1000, 0x2000, 0, "/fixture", Some("abcd"), None, 10) else {
+        fail("add_mapping must succeed")
+    }
+    let f_outer = prof_import.intern_function(mut b, Some("app/outer"), "outer@1", "outer", "hirsel")
+    let f_inner = prof_import.intern_function(mut b, Some("app/inner"), "inner@1", "inner", "hirsel")
+    let fr1 = prof_import.intern_frame(mut b, Some(mid), Some(0x20), Some(f_outer), Some("app.hirsel"), Some(10), Some(1), false)
+    let fr2 = prof_import.intern_frame(mut b, Some(mid), Some(0x20), Some(f_inner), Some("app.hirsel"), Some(13), Some(3), true)
+    let c1 = prof_import.intern_callsite(mut b, None, fr1)
+    let c2 = prof_import.intern_callsite(mut b, Some(c1), fr2)
+    list.push(
+        mut b.hprof.cpu_samples,
+        hprof_format.CpuSampleRow(
+            id: 1,
+            ts_ns: 15,
+            thread_id: 1,
+            cpu: Some(0),
+            task_id: None,
+            callsite_id: c2,
+            raw_pc: 0x1020,
+            event: "cycles",
+            period: 100,
+            stack_root: "fiber",
+            unwind_status: "fiber_root",
+        ),
+    )
+    let Ok(p) = prof_import.finalize(
+        take b,
+        prof_import.RunMetaInput(
+            capture_mode: "run",
+            target: "x86_64-unknown-linux-gnu",
+            cmdline: "[\"app\"]",
+            build_id: "abcd",
+            image_digest: "",
+            symbol_tier: "full_dwarf",
+            clock: "CLOCK_MONOTONIC",
+            primary_event: "cycles",
+            primary_unit: "cycles",
+            freq_hz: 997,
+            fallback_reason: "",
+            start_ns: 0,
+            duration_ns: 1000,
+            samples_lost: 0,
+        ),
+    ) else {
+        fail("finalize must succeed")
+    }
+    let encoded = hprof_format.encode(p)
+    let Ok(decoded) = hprof_format.decode(encoded) else {
+        fail("decode must round-trip valid .hprof v1")
+    }
+    assert(list.len(decoded.functions) == 2 && list.len(decoded.cpu_samples) == 1)
+    assert(list.len(decoded.fn_cpu_summary) == 2)
+    assert(hprof_format.meta_get(decoded, "hprof_version") == Some("1"))
+
+    // 1. Corrupt byte -> CRC-32 mismatch refusal
+    let mut corrupt = clone(encoded)
+    corrupt[22] = corrupt[22] ^ 0xff
+    match hprof_format.decode(corrupt) {
+        Error(m) => assert(has_sub(m, "CRC-32")),
+        Ok(_) => fail("corrupt .hprof must fail CRC-32"),
+    }
+
+    // 2. Old SQLite magic -> refused with pre-1.0 retirement error
+    let sqlite_hdr = string.as_bytes("SQLite format 3\00000000000000000000")
+    match hprof_format.decode(sqlite_hdr) {
+        Error(m) => assert(has_sub(m, "HPROF v1")),
+        Ok(_) => fail("SQLite file must be refused"),
+    }
+
+    // 3. Invalid callsite ancestry (parent_id >= id) -> refused on decode
+    let mut bad = clone(decoded)
+    bad.callsites[0] = hprof_format.CallsiteRow(id: 1, parent_id: Some(1), frame_id: fr1, depth: 0)
+    let bad_enc = hprof_format.encode(bad)
+    match hprof_format.decode(bad_enc) {
+        Error(m) => assert(has_sub(m, "ancestry")),
+        Ok(_) => fail("cyclic callsite ancestry must be refused"),
+    }
+}
+
+@test
+fn hirsobs5_import_and_all_14_queries_match_rust_oracle() {
+    // Build a real HIRSOBS5 binary stream with out-of-order timestamps across workers,
+    // tasks, causal edges, stage intervals (with censored request), counters, unit_time,
+    // memory peak/budget/alloc, gap, loss footer, and End.
+    let mut obs: Bytes = list.new()
+    list.append(mut obs, string.as_bytes("HIRSOBS5"))
+    // Out-of-order Task records: task 1 (10..17, dur=7), task 2 (14..15, dur=1),
+    // task 3 (10..13, dur=3), task 4 (21..26, dur=5), task 5 (24..open, censored)
+    push_obs_rec(mut obs, 14, 2, 1, 1, [1, 2, 0, 0], b"")
+    push_obs_rec(mut obs, 15, 2, 2, 1, [1, 2, 4, 0, 0], b"")
+    push_obs_rec(mut obs, 10, 1, 1, 0, [1, 1, 0, 0], b"")
+    push_obs_rec(mut obs, 17, 1, 2, 0, [1, 1, 4, 0, 0], b"")
+    push_obs_rec(mut obs, 10, 1, 1, 0, [1, 3, 0, 0], b"")
+    push_obs_rec(mut obs, 13, 1, 2, 0, [1, 3, 4, 0, 0], b"")
+    push_obs_rec(mut obs, 21, 1, 1, 0, [1, 4, 0, 0], b"")
+    push_obs_rec(mut obs, 26, 1, 2, 0, [1, 4, 4, 0, 0], b"")
+    push_obs_rec(mut obs, 24, 1, 1, 0, [1, 5, 0, 0], b"")
+    // Causal edges: task 2 -> task 1 (obj = 9007199254740993 > 2^53), timer -> task 4
+    push_obs_rec(mut obs, 15, 2, 5, 1, [1, 1, 1, 1, 2, 9007199254740993], b"")
+    push_obs_rec(mut obs, 23, 1, 5, 0, [1, 4, 2, 0, 0, 22], b"")
+    // Stage intervals: cut (120..150, dur=30), log_sync (160..210, dur=50), plus 1 open request (censored)
+    push_obs_rec(mut obs, 120, 2, 24, 1, [11, 1, 5, 2, 1, 64, 0], b"")
+    push_obs_rec(mut obs, 150, 2, 24, 1, [11, 2, 5, 2, 1, 64, 1], b"")
+    push_obs_rec(mut obs, 160, 3, 24, 2, [14, 1, 6, 3, 1, 128, 0], b"")
+    push_obs_rec(mut obs, 210, 3, 24, 2, [14, 2, 6, 3, 1, 128, 1], b"")
+    push_obs_rec(mut obs, 200, 1, 24, 0, [1, 1, 1, 99, 1, 0, 0], b"")
+    // Counter: cut_events=1, syncs=1
+    push_obs_rec(mut obs, 150, 2, 27, 1, [11, 5, 2, 1], b"")
+    push_obs_rec(mut obs, 210, 3, 27, 2, [10, 6, 3, 1], b"")
+    // UnitTime: unit 7 running 400ns (2 entries), blocked/wake 100ns (1 entry), ended
+    push_obs_rec(mut obs, 500, 1, 29, 0, [7, 1, 0, 400, 2], b"")
+    push_obs_rec(mut obs, 500, 1, 29, 0, [7, 3, 1, 100, 1], b"")
+    push_obs_rec(mut obs, 500, 1, 29, 0, [7, 5, 0, 0, 0], b"")
+    // Memory peak + budget + alloc
+    push_obs_rec(mut obs, 300, 1, 17, 0, [0, 0, 300, 4096, 1], b"")
+    push_obs_rec(mut obs, 310, 1, 18, 0, [10, 1, 0, 0, 8192, 4096, 100, 310, 0, 0], b"")
+    push_obs_rec(mut obs, 250, 1, 16, 0, [0, 1, 1024, 0, 4607182418800017408, 1], b"")
+    // Gap: lost 3 task events
+    push_obs_rec(mut obs, 400, 1, 28, 0, [1, 3, 390, 400, 1], b"")
+    // Loss footer (worker 0: lost=5 -> 3 located + 2 unlocated) & End
+    push_obs_rec(mut obs, 600, 1, 65535, 0, [5, 1, 0, 10, 1], b"")
+    push_obs_rec(mut obs, 700, 0, 65534, int.U64_MAX, [1, 1, 1], b"")
+
+    let Ok(stream) = prof_import.decode_hirsobs5(obs) else {
+        fail("decode_hirsobs5 must succeed")
+    }
+    assert(stream.complete && stream.lost == 5 && list.len(stream.footers) == 1)
+
+    let mut b = prof_import.new_builder(100)
+    let _ = prof_import.intern_thread(mut b, 100, "main", 0)
+    // Add recursive + inlined callsite chain to verify inclusive-once-per-function summary rule:
+    // main (c1) -> hot (c2) -> hot (c3, recursive!) -> leaf (c4)
+    let f_main = prof_import.intern_function(mut b, Some("app/main"), "main@1", "main", "hirsel")
+    let f_hot = prof_import.intern_function(mut b, Some("app/hot"), "hot@1", "hot", "hirsel")
+    let f_leaf = prof_import.intern_function(mut b, Some("app/leaf"), "leaf@1", "leaf", "hirsel")
+    let fr_main = prof_import.intern_frame(mut b, None, None, Some(f_main), Some("src/app.hirsel"), Some(10), Some(1), false)
+    let fr_hot = prof_import.intern_frame(mut b, None, None, Some(f_hot), Some("src/app.hirsel"), Some(20), Some(1), false)
+    let fr_leaf = prof_import.intern_frame(mut b, None, None, Some(f_leaf), Some("src/app.hirsel"), Some(30), Some(1), false)
+    let c1 = prof_import.intern_callsite(mut b, None, fr_main)
+    let c2 = prof_import.intern_callsite(mut b, Some(c1), fr_hot)
+    let c3 = prof_import.intern_callsite(mut b, Some(c2), fr_hot)
+    let c4 = prof_import.intern_callsite(mut b, Some(c3), fr_leaf)
+    list.push(
+        mut b.hprof.cpu_samples,
+        hprof_format.CpuSampleRow(
+            id: 1,
+            ts_ns: 100,
+            thread_id: 1,
+            cpu: Some(0),
+            task_id: None,
+            callsite_id: c4,
+            raw_pc: 0x1040,
+            event: "cycles",
+            period: 50,
+            stack_root: "fiber",
+            unwind_status: "fiber_root",
+        ),
+    )
+    list.push(
+        mut b.hprof.source_snippets,
+        hprof_format.SourceSnippetRow(
+            file: "src/app.hirsel",
+            start_line: 30,
+            end_line: 30,
+            text: "    work_step()",
+        ),
+    )
+    list.push(
+        mut b.hprof.codegen_remarks,
+        hprof_format.CodegenRemarkRow(
+            function_id: f_leaf,
+            file: "src/app.hirsel",
+            line: 30,
+            col: 5,
+            kind: "bounds_check",
+            outcome: "removed",
+            evidence_level: "source_remark",
+            count: 2,
+            details: "{}",
+        ),
+    )
+    let Ok(()) = prof_import.ingest_hirsobs5(mut b, stream) else {
+        fail("ingest_hirsobs5 must succeed")
+    }
+    hprof_format.meta_set(mut b.hprof.meta, "mem_mode", "exact", false)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_callsites_exact", "1", true)
+    hprof_format.meta_set(mut b.hprof.meta, "metric_version", "1", true)
+    let Ok(p) = prof_import.finalize(
+        take b,
+        prof_import.RunMetaInput(
+            capture_mode: "run",
+            target: "x86_64-unknown-linux-gnu",
+            cmdline: "[\"app\"]",
+            build_id: "",
+            image_digest: "",
+            symbol_tier: "full_dwarf",
+            clock: "CLOCK_MONOTONIC",
+            primary_event: "cycles",
+            primary_unit: "cycles",
+            freq_hz: 997,
+            fallback_reason: "",
+            start_ns: 0,
+            duration_ns: 10000,
+            samples_lost: 0,
+        ),
+    ) else {
+        fail("finalize must succeed")
+    }
+
+    // Verify inclusive-once-per-function rule on recursive `hot`:
+    // hot appeared TWICE on the stack, so inclusive_total must still be 50 (not 100) and self_total 0.
+    let Ok(top_incl) = prof_query.compute_totals(p, "cycles", true, false, "*hot*", None) else {
+        fail("compute_totals must succeed")
+    }
+    assert(list.len(top_incl) == 1 && top_incl[0].self_total == 0 && top_incl[0].inclusive_total == 50 && top_incl[0].sample_count == 1)
+
+    // 1. summary
+    let Ok(q_sum) = prof_query.query_summary(p, 5) else { fail("summary") }
+    assert(has_sub(q_sum, "\"hotspots\"") && has_sub(q_sum, "\"stages\"") && has_sub(q_sum, "\"units\"") && has_sub(q_sum, "\"losses\""))
+
+    // 2. tail (4 completed tasks with latencies [1,3,5,7] => p50=3, p95=7, p99=7; 1 censored; object_id > 2^53 quoted)
+    let Ok(q_tail) = prof_query.query_tail(p, 1) else { fail("tail") }
+    assert(has_sub(q_tail, "\"completed\":4"))
+    assert(has_sub(q_tail, "\"censored\":1"))
+    assert(has_sub(q_tail, "\"p50_ns\":3"))
+    assert(has_sub(q_tail, "\"p95_ns\":7"))
+    assert(has_sub(q_tail, "\"9007199254740993\""))
+    assert(has_sub(q_tail, "\"causal_edges_truncated\":true"))
+    assert(has_sub(q_tail, "\"causal_boundary_wakes\":1"))
+
+    // 3. schema
+    let Ok(q_schema) = prof_query.query_schema(p, 50) else { fail("schema") }
+    assert(has_sub(q_schema, "\"hprof-v1-framed\"") && has_sub(q_schema, "\"fn_cpu_summary\""))
+
+    // 4. peak-mem
+    let Ok(q_pm) = prof_query.query_peak_mem(p, 10) else { fail("peak-mem") }
+    assert(has_sub(q_pm, "\"charged_bytes\"") && has_sub(q_pm, "4096") && has_sub(q_pm, "8192"))
+
+    // 5. stages (censored request withholds p99 -> null; cut dur=30, log_sync dur=50)
+    let Ok(q_st) = prof_query_joins.query_stages(p, 20) else { fail("stages") }
+    assert(has_sub(q_st, "\"requests\":0,\"boundary_requests\":1,\"p50_ns\":null,\"p95_ns\":null,\"p99_ns\":null"))
+    assert(has_sub(q_st, "\"cut\"") && has_sub(q_st, "\"log_sync\""))
+
+    // 6. units
+    let Ok(q_un) = prof_query_joins.query_units(p, 20) else { fail("units") }
+    assert(has_sub(q_un, "[7,3,500,400,0,100,100,0,0,1]"))
+
+    // 7. losses (both located gap count=3 and unlocated footer remainder count=2)
+    let Ok(q_lo) = prof_query_joins.query_losses(p, 20) else { fail("losses") }
+    assert(has_sub(q_lo, "\"unlocated\"") && has_sub(q_lo, "\"writer\""))
+
+    // 8. top
+    let Ok(q_top) = prof_query.query_top(p, None, false, false, "*", 10) else { fail("top") }
+    assert(has_sub(q_top, "\"app/leaf\"") && has_sub(q_top, "\"self_total\":50"))
+
+    // 9. annotate (suffix file resolution + snippet + cpu + remark)
+    let Ok(q_ann) = prof_query.query_annotate(p, "app.hirsel:30", 10) else { fail("annotate") }
+    assert(has_sub(q_ann, "work_step()") && has_sub(q_ann, "\"bounds_check\"") && has_sub(q_ann, "\"self_total\":50"))
+
+    // 10 & 11. callers & callees
+    let Ok(q_callers) = prof_query.query_related(p, "app/leaf", 3, true, 10) else { fail("callers") }
+    assert(has_sub(q_callers, "\"app/hot\"") && has_sub(q_callers, "\"app/main\""))
+    let Ok(q_callees) = prof_query.query_related(p, "app/main", 3, false, 10) else { fail("callees") }
+    assert(has_sub(q_callees, "\"app/leaf\""))
+
+    // 12. diff (identical profiles by inclusive with min_delta_pct=1 yields empty rows;
+    // by self includes 0->0 functions matching Rust's query.rs:749-754 where pct is None)
+    let Ok(q_diff_same) = prof_query.query_diff(p, p, true, false, 100, 10) else { fail("diff same") }
+    assert(has_sub(q_diff_same, "\"rows\":[]"))
+    let mut p2 = clone(p)
+    p2.cpu_samples[0].period = 80
+    let Ok(q_diff) = prof_query.query_diff(p, p2, false, false, 0, 10) else { fail("diff changed") }
+    assert(has_sub(q_diff, "\"delta\":30") && has_sub(q_diff, "\"delta_pct\":60"))
+    // Incompatible target -> refused
+    let mut p_bad = clone(p)
+    hprof_format.meta_set(mut p_bad.meta, "target", "aarch64-apple-darwin", false)
+    match prof_query.query_diff(p, p_bad, false, false, 0, 10) {
+        Error(m) => assert(has_sub(m, "incompatible captures")),
+        Ok(_) => fail("diff with mismatched target must fail"),
+    }
+}
+
+@test
+fn timeline_redaction_and_pprof_protobuf_match_rust_oracle() {
+    // 1. Timeline redaction law matching crates/hirsel-prof/src/timeline.rs:364-426
+    let mut b = prof_import.new_builder(1)
+    list.push(mut b.hprof.threads, hprof_format.ThreadRow(id: 1, pid: 1, tid: 7, name: "private", start_ns: 0, end_ns: Some(5)))
+    list.push(mut b.hprof.threads, hprof_format.ThreadRow(id: 2, pid: 1, tid: 7, name: "private", start_ns: 5, end_ns: None))
+    list.push(mut b.hprof.functions, hprof_format.FunctionRow(id: 1, def_path: None, instance_label: "private", name: "private/path", module_kind: "foreign"))
+    list.push(mut b.hprof.functions, hprof_format.FunctionRow(id: 2, def_path: None, instance_label: "leaf", name: "leaf", module_kind: "hirsel"))
+    list.push(mut b.hprof.frames, hprof_format.FrameRow(id: 1, mapping_id: None, rel_pc: None, function_id: Some(1), file: Some("private"), line: Some(1), col: Some(1), inlined: false))
+    list.push(mut b.hprof.frames, hprof_format.FrameRow(id: 2, mapping_id: None, rel_pc: None, function_id: Some(2), file: None, line: None, col: None, inlined: false))
+    list.push(mut b.hprof.callsites, hprof_format.CallsiteRow(id: 1, parent_id: None, frame_id: 1, depth: 0))
+    list.push(mut b.hprof.callsites, hprof_format.CallsiteRow(id: 2, parent_id: Some(1), frame_id: 2, depth: 1))
+    list.push(
+        mut b.hprof.cpu_samples,
+        hprof_format.CpuSampleRow(
+            id: 1,
+            ts_ns: 5,
+            thread_id: 2,
+            cpu: None,
+            task_id: None,
+            callsite_id: 2,
+            raw_pc: 0xdeadbeef,
+            event: "cycles",
+            period: 1,
+            stack_root: "fiber",
+            unwind_status: "fiber_root",
+        ),
+    )
+    list.push(mut b.hprof.tasks, hprof_format.TaskRow(id: 9, parent_id: None, unit_id: 3, runtime_id: 7, start_ns: Some(0), end_ns: None))
+    list.push(mut b.hprof.tasks, hprof_format.TaskRow(id: 10, parent_id: None, unit_id: 4, runtime_id: 7, start_ns: Some(0), end_ns: None))
+    list.push(mut b.hprof.task_slices, hprof_format.TaskSliceRow(id: 1, task_id: 9, tid: 7, writer_sequence: None, worker_id: None, state: "running", wait_reason: None, object_id: None, start_ns: 1, end_ns: Some(7), boundary: None))
+    list.push(mut b.hprof.task_slices, hprof_format.TaskSliceRow(id: 2, task_id: 10, tid: 7, writer_sequence: None, worker_id: None, state: "waiting", wait_reason: None, object_id: None, start_ns: 3, end_ns: None, boundary: None))
+    list.push(
+        mut b.hprof.producer_events,
+        hprof_format.ProducerEventRow(
+            source: 1,
+            window: 1,
+            sequence: int.U64_MAX,
+            kind: "work",
+            start_ns: 1,
+            end_ns: Some(7),
+            tid: 7,
+            thread_start_ns: 1,
+            correlation: None,
+            unit_id: None,
+            runtime_id: None,
+            expected_ns: None,
+            submitted_ns: None,
+            presentation: "unavailable",
+            presented_ns: None,
+            callback_ns: None,
+            clipped: false,
+        ),
+    )
+    hprof_format.meta_set(mut b.hprof.meta, "producer_session", "0123456789abcdef0123456789abcdef", false)
+    hprof_format.meta_set(mut b.hprof.meta, "producer_pid", "1", true)
+    let Ok(tp) = prof_import.finalize(
+        take b,
+        prof_import.RunMetaInput(
+            capture_mode: "run",
+            target: "",
+            cmdline: "private",
+            build_id: "",
+            image_digest: "",
+            symbol_tier: "",
+            clock: "CLOCK_MONOTONIC",
+            primary_event: "cycles",
+            primary_unit: "cycles",
+            freq_hz: 100,
+            fallback_reason: "private",
+            start_ns: 0,
+            duration_ns: 10,
+            samples_lost: 0,
+        ),
+    ) else {
+        fail("timeline finalize")
+    }
+    let Ok(tj) = prof_export.timeline(
+        tp,
+        prof_export.TimelineSelection(start_ns: Some(5), end_ns: Some(6), limit: 8, incident: None),
+    ) else {
+        fail("timeline must succeed")
+    }
+    assert(!has_sub(tj, "private"))
+    assert(has_sub(tj, "[\"leaf\",\"frame#1\"]"))
+    assert(has_sub(tj, "\"1:1:18446744073709551615\""))
+    assert(has_sub(tj, "[\"start_ns\",\"end_ns\"]"))
+    assert(has_sub(tj, "\"open_wait\""))
+    // Limit 1 triggers truncation
+    let Ok(tj_trunc) = prof_export.timeline(
+        tp,
+        prof_export.TimelineSelection(start_ns: Some(5), end_ns: Some(6), limit: 1, incident: None),
+    ) else {
+        fail("timeline limit=1")
+    }
+    assert(has_sub(tj_trunc, "\"truncated\":true"))
+    // Invalid bounds & limit=0 refused
+    match prof_export.timeline(tp, prof_export.TimelineSelection(start_ns: Some(6), end_ns: Some(6), limit: 8, incident: None)) {
+        Error(_) => {},
+        Ok(_) => fail("empty timeline window must fail"),
+    }
+    match prof_export.timeline(tp, prof_export.TimelineSelection(start_ns: Some(5), end_ns: Some(6), limit: 0, incident: None)) {
+        Error(_) => {},
+        Ok(_) => fail("timeline limit 0 must fail"),
+    }
+    let html = prof_export.view_html(tj)
+    assert(has_sub(html, "hirsel-timeline-data") && !has_sub(html, "private"))
+
+    // 2. Byte-exact Google pprof protobuf law matching crates/hirsel-prof/src/pprof.rs:305-354
+    let mut pb = prof_import.new_builder(1)
+    list.push(mut pb.hprof.threads, hprof_format.ThreadRow(id: 1, pid: 1, tid: 1, name: "main", start_ns: 0, end_ns: None))
+    list.push(mut pb.hprof.mappings, hprof_format.MappingRow(id: 1, start_addr: 0x1000, end_addr: 0x2000, file_offset: 0, path: "/fixture", build_id: Some("abcd"), image_digest: None, start_ns: 0, end_ns: None))
+    list.push(mut pb.hprof.functions, hprof_format.FunctionRow(id: 1, def_path: Some("app/outer"), instance_label: "outer@x", name: "outer", module_kind: "hirsel"))
+    list.push(mut pb.hprof.functions, hprof_format.FunctionRow(id: 2, def_path: Some("app/inline"), instance_label: "inline@x", name: "inline", module_kind: "hirsel"))
+    list.push(mut pb.hprof.frames, hprof_format.FrameRow(id: 1, mapping_id: Some(1), rel_pc: Some(32), function_id: Some(1), file: Some("fixture.hirsel"), line: Some(10), col: Some(1), inlined: false))
+    list.push(mut pb.hprof.frames, hprof_format.FrameRow(id: 2, mapping_id: Some(1), rel_pc: Some(32), function_id: Some(2), file: Some("fixture.hirsel"), line: Some(13), col: Some(3), inlined: true))
+    list.push(mut pb.hprof.callsites, hprof_format.CallsiteRow(id: 1, parent_id: None, frame_id: 1, depth: 0))
+    list.push(mut pb.hprof.callsites, hprof_format.CallsiteRow(id: 2, parent_id: Some(1), frame_id: 2, depth: 1))
+    list.push(
+        mut pb.hprof.cpu_samples,
+        hprof_format.CpuSampleRow(
+            id: 1,
+            ts_ns: 1,
+            thread_id: 1,
+            cpu: None,
+            task_id: None,
+            callsite_id: 2,
+            raw_pc: 0x1020,
+            event: "instructions",
+            period: 23,
+            stack_root: "fiber",
+            unwind_status: "fiber_root",
+        ),
+    )
+    let Ok(pp) = prof_import.finalize(
+        take pb,
+        prof_import.RunMetaInput(
+            capture_mode: "run",
+            target: "x86_64-unknown-linux-gnu",
+            cmdline: "[]",
+            build_id: "abcd",
+            image_digest: "",
+            symbol_tier: "full_dwarf",
+            clock: "CLOCK_MONOTONIC",
+            primary_event: "instructions",
+            primary_unit: "instructions",
+            freq_hz: 997,
+            fallback_reason: "",
+            start_ns: 0,
+            duration_ns: 25,
+            samples_lost: 0,
+        ),
+    ) else {
+        fail("pprof finalize")
+    }
+    let Ok(encoded_pb) = prof_export.export_pprof(pp) else {
+        fail("export_pprof must succeed")
+    }
+    // Exact byte sequences from crates/hirsel-prof/src/pprof.rs:346-353:
+    let expected_loc: Bytes = [
+        0x22, 0x17, 0x08, 1, 0x10, 1, 0x18, 0xa0, 0x20, 0x22, 6, 0x08, 2, 0x10, 13, 0x18, 3,
+        0x22, 6, 0x08, 1, 0x10, 10, 0x18, 1,
+    ]
+    let expected_sample: Bytes = [0x12, 6, 0x0a, 1, 1, 0x12, 1, 23]
+    assert(has_bytes_sub(encoded_pb, expected_loc))
+    assert(has_bytes_sub(encoded_pb, expected_sample))
+
+    // Signed i64::MAX overflow must be refused
+    let mut pp_overflow = clone(pp)
+    pp_overflow.cpu_samples[0].period = 9223372036854775808u64
+    match prof_export.export_pprof(pp_overflow) {
+        Error(_) => {},
+        Ok(_) => fail("pprof must refuse period > i64::MAX"),
+    }
+}

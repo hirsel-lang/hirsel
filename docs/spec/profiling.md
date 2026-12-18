@@ -81,12 +81,17 @@ the mapping and relative PC when neither source is available.
 `prof run`, `prof attach` and `prof replay` take an output path with `--out`.
 The default path is `profile.hprof`.
 
-A `.hprof` is a self-contained SQLite database with `application_id =
-0x48505246` and `user_version = 9`. Readers open the current version
-read-only and refuse other versions. A `cpu_sample` row's `cpu` is NULL when
-the host does not report which CPU ran the sampled thread.
-Source snippets and symbol names are recorded in the database so it can travel
-without the source tree, executable or debug files.
+A `.hprof` is a self-contained, plain single-file binary archive framed in typed
+little-endian sections with an 8-byte magic header (`HPROF\0\0\1`), format
+version `1`, reserved flags (`0`), section count, framed sections (`u16` tag,
+`u16` flags, `u64` byte length, payload), and a trailing IEEE CRC-32 checksum
+covering the header and all sections. Readers accept only version `1` and refuse
+unknown magic, unsupported versions, unknown section tags, cyclic callsite
+ancestry (`parent_id >= id`), trailing bytes and checksum mismatches. Pre-1.0
+SQLite v9 profiles are retired with no reader or migration. A `cpu_sample`
+row's `cpu` is null when the host does not report which CPU ran the sampled
+thread. Source snippets and symbol names are recorded in the archive so it can
+travel without the source tree, executable or debug files.
 
 Hirsel frames use a logical package and source path. Instruction and inline
 call-site lines take precedence. A DWARF row with line zero gives no source
@@ -101,11 +106,17 @@ package root. The profiler includes a snippet only when the file's content
 digest matches the build. Unavailable or stale sources leave the logical
 site in the profile. Attach prints a single count of those sites.
 
-`crates/hirsel-prof/src/schema.sql` creates the database, and it is the
-only list of its tables, views and columns. `host_stack_interval` records
-when a task ran host code, so a host-stack sample in `cpu_sample` names the
-task and source site that called it. `io_op` records each I/O operation, its
-callback time and its wait time.
+`tools/prof-image/hprof_format.hirsel` defines the 13 typed sections and their
+record layouts: `run_meta` (1), `mapping` (2), `thread` (3), `function` (4),
+`frame` (5), `callsite` (6), `cpu_sample` (7), `source_snippet` (8),
+`fn_cpu_summary` and `line_cpu_summary` (9), `codegen_remark` (10),
+`peak_snapshot`, `peak_callsite`, `mem_alloc_agg` and `budget_scope_summary`
+(11), `task`, `task_slice`, `causal_edge`, `host_stack_interval` and `io_op`
+(12), and `stage_interval`, `entity_link`, `unit_state_slice`, `unit_time`,
+`runtime_counter`, `runtime_gap`, `runtime_loss_footer`, `producer_event` and
+`incident` (13). `host_stack_interval` records when a task ran host code, so a
+host-stack sample in `cpu_sample` names the task and source site that called it.
+`io_op` records each I/O operation, its callback time and its wait time.
 
 `run_meta` has the keys `hprof_version`, `capture_mode`, `target`, `cmdline`,
 `build_id`, `image_digest`, `symbol_tier`, `clock`, `primary_event`,
@@ -114,11 +125,10 @@ callback time and its wait time.
 `unresolved_samples`, `host_root_samples`, `fiber_root_samples` and
 `kernel_samples`.
 
-Addresses in `*_hex` columns are hexadecimal text. Unsigned numeric values
-above the SQLite signed integer range use exact decimal text. Timestamps
-and run times are in nanoseconds and use 20 digits for that text, including
-leading zeroes, so comparisons and ordering stay exact. Use
-`u64_elapsed(end_ns, start_ns)` in `prof sql` for exact subtraction.
+Addresses, timestamps, run times and sample periods are stored as exact
+unsigned 64-bit little-endian integers (`u64`) in nanoseconds or event units.
+When emitted in JSON, unsigned values above `2^53` (`9007199254740992`) are
+formatted as exact decimal strings so IEEE-754 parsers preserve precision.
 An unresolved sample has no named function for its leaf frame.
 
 A callsite identifies a frame in its caller chain. A self total counts the
@@ -179,10 +189,9 @@ describes ways to reduce pressure and the risk of stack truncation.
 The default event is `cycles`. The profiler uses `cpu-clock` if the PMU lacks
 hardware cycles and records the reason in `fallback_reason`. Each `--pmu`
 event contributes its own samples. Each `cpu_sample` row stores one
-event and one exact unsigned period. The period is a nonnegative SQLite
-integer up to 9 223 372 036 854 775 807, with larger u64 values stored as
-canonical decimal text. CPU rollups and pprof weights use that row's
-event and period. Instruction profiles use the `instructions` event directly.
+event and one exact unsigned 64-bit (`u64`) period. CPU rollups and pprof
+weights use that row's event and period. Instruction profiles use the
+`instructions` event directly.
 
 Linux sampling events default to user execution. Pass `--kernel` to
 `prof run` or `prof attach` to include kernel execution. The host's
@@ -382,7 +391,7 @@ copy and one copy in publication. It evicts unwatched records first and
 refuses new begins if all slots have alarms. These are observer resources
 separate from the target recorder. The one retained incident is
 `FILE.hprof.incident.hprof`. It has no time expiry. A successful new
-incident replaces it atomically. Each staged or retained SQLite image
+incident replaces it atomically. Each staged or retained `.hprof` file
 is limited to 64 MiB. A failed stage leaves the previous complete file
 in place. Existing manual and runtime request snapshots keep their
 independent numbered names.
@@ -449,8 +458,7 @@ Intervals crossing the left edge retain their original bounds. All
 integers except the version are decimal strings, missing values are null
 and `clipped` lists out-of-range fields plus `producer` when reported.
 The default cap is 1024 rows per track, configurable from 1 to 4096.
-Stacks are leaf first, up to 64 frames. The selection reports truncation
-and uses a five-second SQLite execution budget.
+Stacks are leaf first, up to 64 frames. The selection reports truncation.
 
 `incident` separates threshold crossing, observer detection, runtime
 cut and finalization. Compare those with the per-worker retained bounds
@@ -630,14 +638,6 @@ The linked image's debug product binds the remarks to the current source
 coordinates and carries them into the profile even when the line gets no
 CPU samples.
 
-### SQL
-
-`prof sql` accepts one read-only statement that returns rows. An SQLite
-authorizer denies writes, ATTACH and connection-changing statements. The
-result includes the ordered column names, rows, row limit, returned row count
-and a truncation flag. The profiler interrupts a query that exceeds
-`--timeout-ms`, which defaults to 5000 ms.
-
 ### Export
 
 `prof export --format pprof` writes an uncompressed pprof protobuf to the
@@ -722,7 +722,7 @@ gap summaries, a writer census, the recorder thread stack and a separate
 serialized cut. A writer that cannot take its slot immediately records a
 drop. The reader copies only complete events under exclusive access to one
 slot at a time. It releases all slots before writing the cut. The offline
-profiler converts the finished stream to SQLite outside the target process.
+profiler converts the finished stream into a `.hprof` v1 archive outside the target process.
 Memory collection stays disabled.
 
 With sampling, each cut includes only CPU samples through `snapshot_ns`.
@@ -881,9 +881,7 @@ requests by duration, and `tail_stage` sums the spans of the requests at or
 above the nearest-rank p99 by stage. One sync appears in the latency of
 every request it released and once in `stage_busy`.
 
-`prof stages` also returns three tables computed from the profile. Each
-[query](../../crates/hirsel-prof/src/linked_waits.sql) can run through
-`prof sql` on a v9 profile.
+`prof stages` also returns three derived tables computed from the profile:
 
 - `linked_waits` follows membership from each request and its members to
   their containers. A wait reached through several paths appears once per
@@ -1041,31 +1039,10 @@ and preceding slices of that task. Each hop across a wake increases
 `depth`. The view clips dependencies to the blocked interval and gives
 each span to the deepest observed slice. It reports running and ready time
 in separate rows. A non-null `boundary` identifies unknown attribution,
-including time before any observed source slice. Two tasks can wake each
-other in different episodes. Replay profiles report replay timings.
-
-Pass a statement like this to `hirsel prof sql FILE.hprof`. Replace task
-17 and the half-open time window with the task and interval to inspect.
-For bounds above SQLite's signed integer range, use quoted 20-digit
-decimal strings.
-
-```text
-WITH bounds(lo, hi) AS (VALUES (1000, 2000)),
-spans AS (
-    SELECT root_id, depth, task_id, state, wait_reason, object_id, boundary,
-           max(start_ns, lo) AS start_ns,
-           min(coalesce(end_ns, hi), hi) AS end_ns
-    FROM task_wait_critical_path, bounds
-    WHERE root_task_id = 17 AND start_ns < hi AND (end_ns IS NULL OR end_ns > lo)
-)
-SELECT *, u64_elapsed(end_ns, start_ns) AS duration_ns
-FROM spans WHERE start_ns < end_ns
-ORDER BY start_ns, root_id;
-```
-
-Sum `duration_ns` with `u64_sum` by root and by running, ready or unknown
-attribution to account for the interval. The SQL command's row limit and
-timeout apply to this query.
+including time before any observed source slice. Two tasks can wake each other in different episodes. Replay profiles report
+replay timings. Inspect bounded windows with `hirsel prof timeline`,
+`hirsel prof tail`, `hirsel prof stages` and `hirsel prof view`; `prof sql`
+and SQLite v9 storage are retired.
 
 ## Offline symbolization and check-removal residue
 

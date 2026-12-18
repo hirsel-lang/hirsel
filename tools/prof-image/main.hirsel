@@ -486,13 +486,253 @@ fn run_self_test(d: Dir, argv: List[String]) -> Result[String, String] waits {
     let Some(ifunc_fn) = f_ifunc[0].function else { return Error("FAIL libc-ifunc no fn at 0x18891d") }
     expect_eq("libc-ifunc 0x18891d", ifunc_fn.name, "__memcmp_avx2_movbe")?
 
-    Ok("PASS all prof-image self-tests (llvm-inline, host-guest, popped-fp, iplt, plt, worker, split-frames, stripped, demangle, runtime-manifest, procfs-libc-ifunc)\n")
+    // 10. Real-image .hprof v1 round-trip + built-in queries + timeline + pprof export.
+    let mut pb = prof_import.new_builder(4242)
+    let mid = prof_import.add_mapping(mut pb, 0x1000, 0x200000, 0, "/fixture/llvm-inline", Some("deadbeef"), None, 0)?
+    let _ = prof_import.ingest_sample_frames(
+        mut pb,
+        100,
+        4242,
+        Some(0),
+        None,
+        0x1000 + 0xe8460,
+        "cycles",
+        50,
+        "fiber",
+        "fiber_root",
+        Some(mid),
+        Some(0xe8460),
+        f_hot,
+    )
+    let prof_built = prof_import.finalize(
+        take pb,
+        prof_import.RunMetaInput(
+            capture_mode: "run",
+            target: "x86_64-unknown-linux-gnu",
+            cmdline: "[\"llvm-inline\"]",
+            build_id: "deadbeef",
+            image_digest: "",
+            symbol_tier: "full_dwarf",
+            clock: "CLOCK_MONOTONIC",
+            primary_event: "cycles",
+            primary_unit: "cycles",
+            freq_hz: 997,
+            fallback_reason: "",
+            start_ns: 0,
+            duration_ns: 1000,
+            samples_lost: 0,
+        ),
+    )?
+    let encoded_hprof = hprof_format.encode(prof_built)
+    let decoded_hprof = hprof_format.decode(encoded_hprof)?
+    let q_top = prof_query.query_top(decoded_hprof, None, true, false, "*", 10)?
+    if !contains_substr(q_top, "local/profile_fixture@1/main/hot") {
+        return Error("FAIL real-image .hprof top missing inlined hot function")
+    }
+    let q_callers = prof_query.query_related(decoded_hprof, "local/profile_fixture@1/main/hot", 4, true, 10)?
+    if !contains_substr(q_callers, "local/profile_fixture@1/main/main") {
+        return Error("FAIL real-image .hprof callers missing outer main")
+    }
+    let pb_bytes = prof_export.export_pprof(decoded_hprof)?
+    if list.len(pb_bytes) < 20 {
+        return Error("FAIL real-image .hprof pprof export too short")
+    }
+
+    Ok("PASS all prof-image self-tests (llvm-inline, host-guest, popped-fp, iplt, plt, worker, split-frames, stripped, demangle, runtime-manifest, procfs-libc-ifunc, hprof-v1-real-image)\n")
+}
+
+fn contains_substr(haystack: String, needle: String) -> bool noalloc {
+    let hb = string.as_bytes(haystack)
+    let nb = string.as_bytes(needle)
+    let hn = list.len(hb)
+    let nn = list.len(nb)
+    if nn == 0 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    for i in 0u64 .. (hn - nn + 1) {
+        if list.compare_bytes(list.slice(hb, i, i + nn), nb) == Equal {
+            return true
+        }
+    }
+    false
+}
+
+fn run_query(d: Dir, words: List[String]) -> Result[String, String] waits {
+    // usage: query <summary|tail|schema|peak-mem|stages|units|losses|top|annotate|callers|callees|diff> <file.hprof> [args...]
+    if list.len(words) < 3 {
+        return Error("usage: prof-image query <subcommand> <file.hprof> [args...]")
+    }
+    let sub = words[1]
+    let raw = read_file_bytes(d, words[2])?
+    let p = hprof_format.decode(raw)?
+    let q = prof_query.compute_quality(p)?
+    let mut limit = 20u64
+    let mut by_inclusive = false
+    let mut by_instance = false
+    let mut event_opt: Option[String] = None
+    let mut filter = clone("*")
+    let mut depth = 4u32
+    let mut min_delta_x100 = 0u64
+    let mut target_arg: Option[String] = None
+    let mut i = 3u64
+    while i < list.len(words) {
+        let w = words[i]
+        if w == "--limit" && i + 1 < list.len(words) {
+            let Some(v) = bytes_io.parse_u64_dec(words[i + 1]) else {
+                return Error("invalid --limit value")
+            }
+            limit = v
+            i += 2
+        } else if w == "--by" && i + 1 < list.len(words) {
+            if words[i + 1] == "inclusive" {
+                by_inclusive = true
+            } else if words[i + 1] == "self" {
+                by_inclusive = false
+            } else {
+                return Error("invalid --by value, expected self or inclusive")
+            }
+            i += 2
+        } else if w == "--group" && i + 1 < list.len(words) {
+            if words[i + 1] == "instance" {
+                by_instance = true
+            } else if words[i + 1] == "def_path" {
+                by_instance = false
+            } else {
+                return Error("invalid --group value, expected def_path or instance")
+            }
+            i += 2
+        } else if w == "--event" && i + 1 < list.len(words) {
+            event_opt = Some(clone(words[i + 1]))
+            i += 2
+        } else if w == "--filter" && i + 1 < list.len(words) {
+            filter = clone(words[i + 1])
+            i += 2
+        } else if w == "--depth" && i + 1 < list.len(words) {
+            let Some(v) = bytes_io.parse_u64_dec(words[i + 1]) else {
+                return Error("invalid --depth value")
+            }
+            depth = int.truncate(v)
+            i += 2
+        } else if w == "--min-delta-pct" && i + 1 < list.len(words) {
+            let Some(v) = bytes_io.parse_u64_dec(words[i + 1]) else {
+                return Error("invalid --min-delta-pct value")
+            }
+            min_delta_x100 = v * 100
+            i += 2
+        } else if option.is_none(target_arg) {
+            target_arg = Some(clone(w))
+            i += 1
+        } else {
+            return Error("unexpected argument to query")
+        }
+    }
+    let res_json = if sub == "summary" {
+        prof_query.query_summary(p, limit)?
+    } else if sub == "tail" {
+        prof_query.query_tail(p, limit)?
+    } else if sub == "schema" {
+        prof_query.query_schema(p, limit)?
+    } else if sub == "peak-mem" {
+        prof_query.query_peak_mem(p, limit)?
+    } else if sub == "stages" {
+        prof_query_joins.query_stages(p, limit)?
+    } else if sub == "units" {
+        prof_query_joins.query_units(p, limit)?
+    } else if sub == "losses" {
+        prof_query_joins.query_losses(p, limit)?
+    } else if sub == "top" {
+        prof_query.query_top(p, event_opt, by_inclusive, by_instance, filter, limit)?
+    } else if sub == "annotate" {
+        let Some(t) = target_arg else { return Error("annotate requires target") }
+        prof_query.query_annotate(p, t, limit)?
+    } else if sub == "callers" {
+        let Some(t) = target_arg else { return Error("callers requires target") }
+        prof_query.query_related(p, t, depth, true, limit)?
+    } else if sub == "callees" {
+        let Some(t) = target_arg else { return Error("callees requires target") }
+        prof_query.query_related(p, t, depth, false, limit)?
+    } else if sub == "diff" {
+        let Some(head_path) = target_arg else { return Error("diff requires head.hprof") }
+        let head_raw = read_file_bytes(d, head_path)?
+        let head = hprof_format.decode(head_raw)?
+        prof_query.query_diff(p, head, by_inclusive, by_instance, min_delta_x100, limit)?
+    } else {
+        return Error("unknown query subcommand")
+    }
+    let mut out = prof_query.wrap_query_envelope(q.json, res_json)
+    string.push_char(mut out, '\n')
+    Ok(take out)
+}
+
+fn run_timeline_cmd(d: Dir, words: List[String], as_html: bool) -> Result[String, String] waits {
+    if list.len(words) < 2 {
+        return Error("usage: prof-image timeline <file.hprof> [--start-ns N] [--end-ns N] [--limit N] [--incident ID]")
+    }
+    let raw = read_file_bytes(d, words[1])?
+    let p = hprof_format.decode(raw)?
+    let mut start_ns: Option[u64] = None
+    let mut end_ns: Option[u64] = None
+    let mut limit = 1024u64
+    let mut incident: Option[String] = None
+    let mut i = 2u64
+    while i < list.len(words) {
+        let w = words[i]
+        if w == "--start-ns" && i + 1 < list.len(words) {
+            let Some(v) = bytes_io.parse_u64_dec(words[i + 1]) else { return Error("invalid --start-ns") }
+            start_ns = Some(v)
+            i += 2
+        } else if w == "--end-ns" && i + 1 < list.len(words) {
+            let Some(v) = bytes_io.parse_u64_dec(words[i + 1]) else { return Error("invalid --end-ns") }
+            end_ns = Some(v)
+            i += 2
+        } else if w == "--limit" && i + 1 < list.len(words) {
+            let Some(v) = bytes_io.parse_u64_dec(words[i + 1]) else { return Error("invalid --limit") }
+            limit = v
+            i += 2
+        } else if w == "--incident" && i + 1 < list.len(words) {
+            incident = Some(clone(words[i + 1]))
+            i += 2
+        } else {
+            return Error("unexpected argument to timeline")
+        }
+    }
+    let tj = prof_export.timeline(
+        p,
+        prof_export.TimelineSelection(
+            start_ns: start_ns,
+            end_ns: end_ns,
+            limit: limit,
+            incident: incident,
+        ),
+    )?
+    if as_html {
+        Ok(prof_export.view_html(tj))
+    } else {
+        let mut out = take tj
+        string.push_char(mut out, '\n')
+        Ok(take out)
+    }
+}
+
+fn run_export_pprof(d: Dir, words: List[String]) -> Result[String, String] waits {
+    if list.len(words) != 2 {
+        return Error("usage: prof-image export-pprof <file.hprof>")
+    }
+    let raw = read_file_bytes(d, words[1])?
+    let p = hprof_format.decode(raw)?
+    let pb = prof_export.export_pprof(p)?
+    let mut hex = bytes_io.hex_encode(pb)
+    string.push_char(mut hex, '\n')
+    Ok(take hex)
 }
 
 pub fn main(argv: Args, _input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Result[(), Exit] waits {
     let words = collect_args(argv)
     let res = if list.len(words) == 0 {
-        Error("usage: prof-image <symbolize|frames|unwind|self-test> ...")
+        Error("usage: prof-image <symbolize|frames|unwind|classify|query|timeline|view|export-pprof|self-test> ...")
     } else if words[0] == "symbolize" {
         run_symbolize(d, words)
     } else if words[0] == "frames" {
@@ -501,6 +741,14 @@ pub fn main(argv: Args, _input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Resu
         run_unwind(d, words)
     } else if words[0] == "classify" {
         run_classify(words)
+    } else if words[0] == "query" {
+        run_query(d, words)
+    } else if words[0] == "timeline" {
+        run_timeline_cmd(d, words, false)
+    } else if words[0] == "view" {
+        run_timeline_cmd(d, words, true)
+    } else if words[0] == "export-pprof" {
+        run_export_pprof(d, words)
     } else if words[0] == "self-test" {
         run_self_test(d, words)
     } else {
