@@ -24,6 +24,7 @@ build and its observable result in `// program:` lines:
     // program: core add                 core/front/runtime/core/<name>/<module>.hirsel are new core modules
     // program: core replace             ... or is the whole core package
     // program: core-append map path     append a repo-relative file to a copy of core.<module>
+    // program: run-lines                synthesize main from // expect: run and // native: run lines
     // program: refuse                   expect build refusal matching the file's // expect: refuse rules
     // program: also-release llvm        on that backend also build and run the release profile
 """
@@ -47,7 +48,7 @@ def spec(path):
     found = dict(limit=1_048_576, instances=None, grants=[], dir=False, dir_input=None, argv=[], exit=0,
                  stdout=b'', stderr=b'', stderr_prefix=None, stdout_lines=None, close=None,
                  stdout_read=None, repeat=[], prepend=[], std=False, core=None, core_append=[],
-                 refuse=False, also_release=None)
+                 run_lines=False, refuse=False, also_release=None)
     declared = False
     for line, text in enumerate(path.read_text().splitlines(), 1):
         match = re.fullmatch(r'// program: ([a-z-]+)(?: (.*))?', text)
@@ -56,8 +57,10 @@ def spec(path):
         declared = True
         key, value = match.groups()
         where = f'{path}:{line}'
-        if key in ('run', 'refuse') and value is None:
-            if key == 'refuse':
+        if key in ('run', 'run-lines', 'refuse') and value is None:
+            if key == 'run-lines':
+                found['run_lines'] = True
+            elif key == 'refuse':
                 found['refuse'] = True
             continue
         if value is None:
@@ -106,10 +109,41 @@ def fixtures(root):
             raise ValueError(f'{path}: every runtime fixture declares // program: lines')
         found[name] = (path, declared)
     for folder, prefix in (('core/front/cases/body', 'body/'), ('core/front/fixtures', 'fixtures/')):
-        for path in sorted((root / folder).glob('*.hirsel')):
+        base = root / folder
+        for path in sorted(base.rglob('*.hirsel') if folder.endswith('fixtures') else base.glob('*.hirsel')):
             if (declared := spec(path)) is not None:
-                found[prefix + path.stem] = (path, declared)
+                found[prefix + path.relative_to(base).with_suffix('').as_posix()] = (path, declared)
     return found
+
+
+def wrap_run_lines(source):
+    checks, arms, failures = [], [], []
+    runs = []
+    for line in source.splitlines():
+        if line.startswith('// expect: run '):
+            runs.append(line.removeprefix('// expect: run '))
+        elif line.startswith('// native: run '):
+            runs.append(line.removeprefix('// native: run '))
+    for i, line in enumerate(runs):
+        call, want = line.split(' = ', 1)
+        name = call.split('(', 1)[0]
+        if f'fn {name}(tasks: Tasks)' in source:
+            call = f'{name}(tasks)'
+        want = want.split(' trace ', 1)[0].split(' used ', 1)[0]
+        if want.startswith('fail '):
+            cause = want.removeprefix('fail ').split(',', 1)[0]
+            arms.append(f'    {len(failures) + 1} => {{ let _ = {call}; Ok(()) }},\n')
+            failures.append((call, cause))
+        else:
+            checks.append(f'      if {call} != {want} {{ return Error(Exit(status: {i + 1})) }}\n')
+    tasks = '(tasks: Tasks)' in source
+    params, waits = (', tasks: Tasks', ' waits') if tasks else ('', '')
+    wrapped = (
+        f'{source}\npub fn main(a: Args{params}) -> Result[(), Exit]{waits} {{\n'
+        f'  match args.len(a) {{\n    0 => {{\n{"".join(checks)}      Ok(())\n    }},\n'
+        f'{"".join(arms)}    _ => Error(Exit(status: 255)),\n  }}\n}}\n'
+    )
+    return wrapped, tasks, failures
 
 
 def core_sources(root, name, declared, scratch):
@@ -225,13 +259,25 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                     for token, text in declared['repeat']:
                         source = ''.join(line if line.startswith('// program:') else line.replace(token, text)
                                          for line in source.splitlines(keepends=True))
-                    if declared['refuse']:
+                    run_failures = []
+                    run_tasks = False
+                    if declared['run_lines']:
+                        source, run_tasks, run_failures = wrap_run_lines(source)
+                    elif declared['refuse']:
                         source += '\npub fn main() -> Result[(), Exit] { Ok(()) }\n'
                     program = scratch / 'main.hirsel'
                     program.write_text(source)
                     core = {'name': 'core', 'version': '1'}
                     packages = [{'package': core, 'dependencies': [],
                                  'sources': core_sources(root, name, declared, scratch)}]
+                    for line in source.splitlines():
+                        if line.startswith('// fixture: package '):
+                            pkg_name, pkg_rel = line.removeprefix('// fixture: package ').split(' ', 1)
+                            pkg_dir = root / 'core' / pkg_rel
+                            pkg_sources = [{'file': str(f.resolve()), 'modules': [f.stem], 'signatures': False}
+                                           for f in sorted(pkg_dir.glob('*.hirsel'))]
+                            packages.append({'package': {'name': pkg_name, 'version': '1'},
+                                             'dependencies': [core], 'sources': pkg_sources})
                     if declared['std']:
                         sys.path.insert(0, str(ROOT))
                         from tools.lib.hcfg import library_sources
@@ -253,7 +299,10 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                         command.append('--release')
                     if declared['dir'] or declared['dir_input'] is not None:
                         command += ['--dir', str(grant)]
-                    for capability in declared['grants']:
+                    grants = list(declared['grants'])
+                    if run_tasks and 'Tasks' not in grants:
+                        grants.append('Tasks')
+                    for capability in grants:
                         command += ['--grant', capability]
                     if target:
                         command += ['--target', target]
@@ -286,6 +335,21 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                             run_command = (([str(emulator), '-L', str(sysroot)] if emulator else [])
                                            + [str(binary), *declared['argv']])
                             result = run_program(run_command, scratch, declared, progress)
+                            for k, (call, cause) in enumerate(run_failures):
+                                fail_cmd = (([str(emulator), '-L', str(sysroot)] if emulator else [])
+                                            + [str(binary), *(['x'] * (k + 1))])
+                                fail_res = progress.run(fail_cmd, cwd=scratch, capture_output=True)
+                                if fail_res.returncode != 101 or fail_res.stdout:
+                                    raise AssertionError(f'{call}: exit {fail_res.returncode}, out={fail_res.stdout!r}, err={fail_res.stderr!r}')
+                                if '@' in cause:
+                                    kind, site = cause.split('@', 1)
+                                    if '.hirsel:' not in site:
+                                        site = f'app@1/main.hirsel:{site}'
+                                    want_err = f'{kind} at {site}\n'.encode()
+                                    if fail_res.stderr != want_err:
+                                        raise AssertionError(f'{call}: stderr {fail_res.stderr!r} != {want_err!r}')
+                                elif not fail_res.stderr.startswith(cause.encode()):
+                                    raise AssertionError(f'{call}: stderr {fail_res.stderr!r} does not start with {cause!r}')
                     row['ran'] = True
                     if not declared['refuse']:
                         check(result, declared)
