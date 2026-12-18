@@ -1,6 +1,5 @@
 mod parity;
 
-use super::code_store::publication::body_laws;
 use super::{
     AdmissionError, AdmissionLimits, AdmissionStore, ControlConnection, Limit, NativeSemantics,
     ObjectKey, ObjectKind, admit_local,
@@ -252,545 +251,6 @@ fn read_need(peer: &mut UnixStream) -> Option<Vec<ObjectKey>> {
     Some(keys)
 }
 
-const HELPER_DROP: &str = r#"core v1
-type t0 = resource "app@1/main/R" drop f0 { id: u64 }
-sig g0 = (borrow mut(node t0)) -> ()
-inst n0 = app@1/main/drop_r [] []
-fn f0 = n0 g0 {
-b0(v0: ptr(node t0)):
-  return
-}
-"#;
-
-const HELPER_MAKE: &str = r#"core v1
-type t0 = resource "app@1/main/R" drop f1 { id: u64 }
-sig g0 = (u64) -> () dest t0
-sig g1 = (borrow mut(node t0)) -> ()
-inst n0 = app@1/main/mk [] []
-inst n1 = app@1/main/drop_r [] []
-fn f0 = n0 g0 {
-b0(v0: ptr(place t0), v1: u64):
-  return
-}
-fn f1 = n1 g1 extern
-"#;
-
-const HELPER_VIEW: &str = r#"core v1
-type t0 = resource "app@1/main/R" drop f1 { id: u64 }
-sig g0 = (&view t0) -> () dest view t0 in (0)
-sig g1 = (borrow mut(node t0)) -> ()
-inst n0 = app@1/main/view_of [] []
-inst n1 = app@1/main/drop_r [] []
-fn f0 = n0 g0 {
-b0(v0: ptr(place t0), v1: ptr(place t0)):
-  return
-}
-fn f1 = n1 g1 extern
-"#;
-
-const HELPER_ID_OF: &str = r#"core v1
-type t0 = resource "app@1/main/R" drop f1 { id: u64 }
-sig g0 = (&view t0) -> (u64)
-sig g1 = (borrow mut(node t0)) -> ()
-inst n0 = app@1/main/id_of [] []
-inst n1 = app@1/main/drop_r [] []
-fn f0 = n0 g0 {
-b0(v0: ptr(place t0)):
-  v1: u64 = const 0
-  return v1
-}
-fn f1 = n1 g1 extern
-"#;
-
-#[test]
-fn admission_rejects_double_drop_before_codegen() {
-    parity::differential("tests/frame_obligations", 8, 6);
-    parity::differential("tests/writer_modes", 38, 25);
-    parity::differential("tests/counted_holders", 48, 25);
-    let valid_entry = r#"core v1
-type t0 = resource "app@1/main/R" drop f2 { id: u64 }
-sig g0 = () -> ()
-sig g1 = (u64) -> () dest t0
-sig g2 = (borrow mut(node t0)) -> ()
-inst n0 = app@1/main/entry [] []
-inst n1 = app@1/main/mk [] []
-inst n2 = app@1/main/drop_r [] []
-fn f0 = n0 g0 {
-  slot s0 = t0
-  addr a0 = s0 : t0
-b0:
-  v0: u64 = const 1
-  live s0
-  address a0
-  call f1 g1 (&a0, v0)
-  drop a0 t0
-  return
-}
-fn f1 = n1 g1 extern
-fn f2 = n2 g2 extern
-"#;
-    let double_drop_entry = valid_entry.replace("  drop a0 t0\n", "  drop a0 t0\n  drop a0 t0\n");
-
-    let joined = valid_entry.replace(
-        "  drop a0 t0\n",
-        "  v1: bool = const true\n  branch v1, b1, b2\nb1:\n  drop a0 t0\n  jump b2\nb2:\n  drop a0 t0\n",
-    );
-    body_laws(
-        &[
-            (valid_entry, ""),
-            (
-                &joined,
-                "f0: b2: a0: drops s0 where it may be dropped already",
-            ),
-            (
-                &joined.replace("branch v1", "branch v0"),
-                "f0: b0: branch on a non-bool",
-            ),
-            (&joined.replace("b1:\n  drop a0 t0", "b1:"), ""),
-            (
-                &double_drop_entry,
-                "f0: b0: a0: drops s0 where it may be dropped already",
-            ),
-        ],
-        false,
-    );
-    let good = ReleaseFixture::from_modules(
-        "app@1/main/entry",
-        &[
-            ("app@1/main/entry", valid_entry),
-            ("app@1/main/mk", HELPER_MAKE),
-            ("app@1/main/drop_r", HELPER_DROP),
-        ],
-    );
-    good.admit_local(&limits()).expect("valid release admits");
-    good.admit_socket(&limits())
-        .expect("valid release admits over socket");
-
-    let bad = ReleaseFixture::from_modules(
-        "app@1/main/entry",
-        &[
-            ("app@1/main/entry", &double_drop_entry),
-            ("app@1/main/mk", HELPER_MAKE),
-            ("app@1/main/drop_r", HELPER_DROP),
-        ],
-    );
-    match bad.admit_local(&limits()) {
-        Err(AdmissionError::InvalidCoreIr(reason)) => {
-            assert!(reason.contains("may be dropped already"), "{reason}");
-        }
-        other => panic!("expected InvalidCoreIr double-drop refusal, got {other:?}"),
-    }
-    match bad.admit_socket(&limits()) {
-        Err(AdmissionError::InvalidCoreIr(reason)) => {
-            assert!(reason.contains("may be dropped already"), "{reason}");
-        }
-        other => panic!("expected socket InvalidCoreIr double-drop refusal, got {other:?}"),
-    }
-
-    let stray = double_drop_entry.replace("app@1/main/entry", "app@1/main/stray");
-    let calls_stray = valid_entry
-        .replace(
-            "inst n2 = app@1/main/drop_r [] []\n",
-            "inst n2 = app@1/main/drop_r [] []\ninst n3 = app@1/main/stray [] []\n",
-        )
-        .replace(
-            "fn f2 = n2 g2 extern\n",
-            "fn f2 = n2 g2 extern\nfn f3 = n3 g0 extern\n",
-        )
-        .replace(
-            "  drop a0 t0\n  return\n",
-            "  drop a0 t0\n  call f3 g0 ()\n  return\n",
-        );
-    let unreached = ReleaseFixture::from_modules(
-        "app@1/main/entry",
-        &[
-            ("app@1/main/entry", &calls_stray),
-            ("app@1/main/stray", &stray),
-            ("app@1/main/mk", HELPER_MAKE),
-            ("app@1/main/drop_r", HELPER_DROP),
-        ],
-    );
-    match unreached.admit_local(&limits()) {
-        Err(AdmissionError::InvalidCoreIr(reason)) => {
-            assert!(reason.contains("may be dropped already"), "{reason}");
-        }
-        other => panic!("expected an invalid callee to be refused, got {other:?}"),
-    }
-}
-
-#[test]
-fn admission_rejects_use_after_drop_before_codegen() {
-    parity::differential("tests/stale_words", 24, 13);
-    parity::differential("tests/captures", 21, 8);
-    parity::differential("tests/region_inputs", 12, 7);
-    let uad_entry = r#"core v1
-type t0 = resource "app@1/main/R" drop f3 { id: u64 }
-sig g0 = () -> ()
-sig g1 = (u64) -> () dest t0
-sig g2 = (&view t0) -> (u64)
-sig g3 = (borrow mut(node t0)) -> ()
-inst n0 = app@1/main/entry [] []
-inst n1 = app@1/main/mk [] []
-inst n2 = app@1/main/id_of [] []
-inst n3 = app@1/main/drop_r [] []
-fn f0 = n0 g0 {
-  slot s0 = t0
-  addr a0 = s0 : t0
-b0:
-  v0: u64 = const 1
-  live s0
-  address a0
-  call f1 g1 (&a0, v0)
-  drop a0 t0
-  v1: u64 = call f2 g2 (&a0)
-  return
-}
-fn f1 = n1 g1 extern
-fn f2 = n2 g2 extern
-fn f3 = n3 g3 extern
-"#;
-    body_laws(
-        &[(uad_entry, "f0: b0: a0: s0 is used where it may be dropped")],
-        false,
-    );
-    let bad = ReleaseFixture::from_modules(
-        "app@1/main/entry",
-        &[
-            ("app@1/main/entry", uad_entry),
-            ("app@1/main/mk", HELPER_MAKE),
-            ("app@1/main/id_of", HELPER_ID_OF),
-            ("app@1/main/drop_r", HELPER_DROP),
-        ],
-    );
-    match bad.admit_local(&limits()) {
-        Err(AdmissionError::InvalidCoreIr(reason)) => {
-            assert!(
-                reason.contains("is used where it may be dropped"),
-                "{reason}"
-            );
-        }
-        other => panic!("expected InvalidCoreIr use-after-drop refusal, got {other:?}"),
-    }
-    match bad.admit_socket(&limits()) {
-        Err(AdmissionError::InvalidCoreIr(reason)) => {
-            assert!(
-                reason.contains("is used where it may be dropped"),
-                "{reason}"
-            );
-        }
-        other => panic!("expected socket InvalidCoreIr use-after-drop refusal, got {other:?}"),
-    }
-}
-
-#[test]
-fn admission_rejects_escaping_borrow_and_dangling_view_before_codegen() {
-    parity::differential("tests/allocation_frames", 60, 34);
-    parity::differential("tests/bounds", 37, 24);
-    parity::differential("tests/region_outputs", 37, 17);
-    let dangling_view_entry = r#"core v1
-type t0 = resource "app@1/main/R" drop f4 { id: u64 }
-sig g0 = () -> ()
-sig g1 = (u64) -> () dest t0
-sig g2 = (&view t0) -> () dest view t0 in (0)
-sig g3 = (&view t0) -> (u64)
-sig g4 = (borrow mut(node t0)) -> ()
-inst n0 = app@1/main/entry [] []
-inst n1 = app@1/main/mk [] []
-inst n2 = app@1/main/view_of [] []
-inst n3 = app@1/main/id_of [] []
-inst n4 = app@1/main/drop_r [] []
-fn f0 = n0 g0 {
-  slot s0 = t0
-  slot s1 = t0
-  addr a0 = s0 : t0
-  addr a1 = s1 : t0
-b0:
-  v0: u64 = const 1
-  live s0
-  address a0
-  call f1 g1 (&a0, v0)
-  live s1
-  address a1
-  call f2 g2 (&a1, &a0)
-  drop a0 t0
-  v1: u64 = call f3 g3 (&a1)
-  return
-}
-fn f1 = n1 g1 extern
-fn f2 = n2 g2 extern
-fn f3 = n3 g3 extern
-fn f4 = n4 g4 extern
-"#;
-    let bad_view = ReleaseFixture::from_modules(
-        "app@1/main/entry",
-        &[
-            ("app@1/main/entry", dangling_view_entry),
-            ("app@1/main/mk", HELPER_MAKE),
-            ("app@1/main/view_of", HELPER_VIEW),
-            ("app@1/main/id_of", HELPER_ID_OF),
-            ("app@1/main/drop_r", HELPER_DROP),
-        ],
-    );
-    match bad_view.admit_local(&limits()) {
-        Err(AdmissionError::InvalidCoreIr(reason)) => {
-            assert!(
-                reason.contains("s1 is used where it may be dropped"),
-                "{reason}"
-            );
-        }
-        other => panic!("expected InvalidCoreIr dangling-view refusal, got {other:?}"),
-    }
-
-    let leak_ptr_helper = r#"core v1
-sig g0 = () -> (own(place u64))
-inst n0 = app@1/main/leak_ptr [] []
-fn f0 = n0 g0 {
-  slot s0 = u64
-  addr a0 = s0 : u64
-b0:
-  live s0
-  address a0
-  v0: u64 = const 7
-  store a0, v0
-  v1: ptr(place u64) = pointer a0
-  return v1
-}
-"#;
-    let caller_leak_ptr = r#"core v1
-sig g0 = () -> ()
-sig g1 = () -> (own(place u64))
-inst n0 = app@1/main/entry [] []
-inst n1 = app@1/main/leak_ptr [] []
-fn f0 = n0 g0 {
-b0:
-  v0: ptr(place u64) = call f1 g1 ()
-  return
-}
-fn f1 = n1 g1 extern
-"#;
-    let bad_ptr = ReleaseFixture::from_modules(
-        "app@1/main/entry",
-        &[
-            ("app@1/main/entry", caller_leak_ptr),
-            ("app@1/main/leak_ptr", leak_ptr_helper),
-        ],
-    );
-    match bad_ptr.admit_local(&limits()) {
-        Err(AdmissionError::InvalidCoreIr(reason)) => {
-            assert!(
-                reason.contains("returns a pointer into local slot"),
-                "{reason}"
-            );
-        }
-        other => panic!("expected InvalidCoreIr escaping-pointer refusal, got {other:?}"),
-    }
-
-    let leak_dest_helper = r#"core v1
-type t0 = resource "app@1/main/R" drop f3 { id: u64 }
-sig g0 = () -> () dest t0
-sig g1 = (u64) -> () dest t0
-sig g2 = (&view t0) -> () dest view t0 in (0)
-sig g3 = (borrow mut(node t0)) -> ()
-inst n0 = app@1/main/leak_view [] []
-inst n1 = app@1/main/mk [] []
-inst n2 = app@1/main/view_of [] []
-inst n3 = app@1/main/drop_r [] []
-fn f0 = n0 g0 {
-  slot s0 = t0
-  addr a0 = v0 : t0
-  addr a1 = s0 : t0
-b0(v0: ptr(place t0)):
-  v1: u64 = const 9
-  live s0
-  address a1
-  call f1 g1 (&a1, v1)
-  address a0
-  call f2 g2 (&a0, &a1)
-  return
-}
-fn f1 = n1 g1 extern
-fn f2 = n2 g2 extern
-fn f3 = n3 g3 extern
-"#;
-    let caller_leak_dest = r#"core v1
-type t0 = resource "app@1/main/R" drop f2 { id: u64 }
-sig g0 = () -> ()
-sig g1 = () -> () dest t0
-sig g2 = (borrow mut(node t0)) -> ()
-inst n0 = app@1/main/entry [] []
-inst n1 = app@1/main/leak_view [] []
-inst n2 = app@1/main/drop_r [] []
-fn f0 = n0 g0 {
-  slot s0 = t0
-  addr a0 = s0 : t0
-b0:
-  live s0
-  address a0
-  call f1 g1 (&a0)
-  return
-}
-fn f1 = n1 g1 extern
-fn f2 = n2 g2 extern
-"#;
-    body_laws(
-        &[
-            (
-                dangling_view_entry,
-                "f0: b0: a1: s1 is used where it may be dropped",
-            ),
-            (
-                leak_ptr_helper,
-                "f0: b0: v1: returns a pointer into local slot s0",
-            ),
-            (
-                leak_dest_helper,
-                "f0: b0: returns a view anchored on a local slot",
-            ),
-        ],
-        false,
-    );
-    let bad_dest = ReleaseFixture::from_modules(
-        "app@1/main/entry",
-        &[
-            ("app@1/main/entry", caller_leak_dest),
-            ("app@1/main/leak_view", leak_dest_helper),
-            ("app@1/main/mk", HELPER_MAKE),
-            ("app@1/main/view_of", HELPER_VIEW),
-            ("app@1/main/drop_r", HELPER_DROP),
-        ],
-    );
-    match bad_dest.admit_local(&limits()) {
-        Err(AdmissionError::InvalidCoreIr(reason)) => {
-            assert!(
-                reason.contains("returns a view anchored on a local slot"),
-                "{reason}"
-            );
-        }
-        other => panic!("expected InvalidCoreIr escaping-dest-view refusal, got {other:?}"),
-    }
-}
-
-#[test]
-fn admission_wf_respects_decode_byte_budget() {
-    let valid_entry = r#"core v1
-type t0 = resource "app@1/main/R" drop f2 { id: u64 }
-sig g0 = () -> ()
-sig g1 = (u64) -> () dest t0
-sig g2 = (borrow mut(node t0)) -> ()
-inst n0 = app@1/main/entry [] []
-inst n1 = app@1/main/mk [] []
-inst n2 = app@1/main/drop_r [] []
-fn f0 = n0 g0 {
-  slot s0 = t0
-  addr a0 = s0 : t0
-b0:
-  v0: u64 = const 1
-  live s0
-  address a0
-  call f1 g1 (&a0, v0)
-  drop a0 t0
-  return
-}
-fn f1 = n1 g1 extern
-fn f2 = n2 g2 extern
-"#;
-    let good = ReleaseFixture::from_modules(
-        "app@1/main/entry",
-        &[
-            ("app@1/main/entry", valid_entry),
-            ("app@1/main/mk", HELPER_MAKE),
-            ("app@1/main/drop_r", HELPER_DROP),
-        ],
-    );
-    parity::differential("tests/pointer_chains", 2, 1);
-    parity::scratch_boundaries(valid_entry);
-    let mut tight = limits();
-    tight.decoded_bytes = 64;
-    assert!(matches!(
-        good.admit_local(&tight),
-        Err(AdmissionError::Limit(Limit::DecodeBytes, _))
-    ));
-}
-
-#[test]
-fn admission_requires_a_charge_in_a_counted_guest_loop() {
-    parity::differential("tests/nested_drops", 5, 3);
-    parity::differential("tests/host_calls", 35, 22);
-    parity::host_catalogue();
-    parity::differential("tests/carrier_rows", 44, 32);
-    parity::differential("tests/runtime_arguments", 72, 64);
-    parity::differential("tests/runtime_records", 56, 53);
-    parity::differential("tests/runtime_operations", 30, 24);
-    let entry = "app@1/main/entry";
-    let source = r#"core v1
-sig g0 = () -> ()
-inst n0 = app@1/main/entry [] []
-fn f0 = n0 g0 {
-b0:
-  v0: u64 = const 0
-  v1: u64 = const 2
-  v2: u64 = const 1
-  jump b1(v0)
-b1(v3: u64):
-  v4: bool = lt v3, v1
-  branch v4, b2, b3
-b2:
-  step
-  v5: u64 = add v3, v2
-  jump b1(v5)
-b3:
-  return
-}
-"#;
-    let paid = ReleaseFixture::from_modules(entry, &[(entry, source)]);
-    paid.admit_local(&limits()).unwrap();
-    let unpaid = source.replace("  step\n", "");
-    let invalid = ReleaseFixture::from_modules(entry, &[(entry, &unpaid)]);
-    admit_strict(&paid, &limits()).unwrap();
-    assert!(matches!(
-        admit_strict(&invalid, &limits()),
-        Err(AdmissionError::InvalidCoreIr(_))
-    ));
-    let storage_loop = unpaid
-        .replace("b0:\n", "  slot s0 = u64\n  addr a0 = s0 : u64\nb0:\n")
-        .replace(
-            "  jump b1(v0)",
-            "  live s0\n  address a0\n  store a0, v0\n  jump b1(v0)",
-        )
-        .replace("b2:\n", "b2:\n  v6: u64 = read a0\n");
-    let step_paid = source
-        .replace("inst n0", "sig g1 = (u64) -> ()\ninst n0")
-        .replace("  step\n", "  call rt.step_paid g1 (v2)\n");
-    let step_room = source
-        .replace("inst n0", "sig g1 = (u64) -> (bool)\ninst n0")
-        .replace("  step\n", "  v6: bool = call rt.step_room g1 (v2)\n");
-    let unbalanced = source.replace("  step\n", "  call rt.step_leave g0 ()\n");
-    body_laws(
-        &[
-            (source, ""),
-            (
-                &unpaid,
-                "f0 b1: control-flow or call cycle without a metering charge",
-            ),
-            (&storage_loop, ""),
-            (&step_paid, "step window operation in canonical CoreIR"),
-            (&step_room, "step window operation in canonical CoreIR"),
-            (&unbalanced, "unbalanced local step scope"),
-        ],
-        false,
-    );
-    let storage = ReleaseFixture::from_modules(entry, &[(entry, &storage_loop)]);
-    storage.admit_local(&limits()).unwrap();
-    assert!(
-        matches!(admit_strict(&storage, &limits()), Err(AdmissionError::InvalidCoreIr(ref s)) if s.contains("metering"))
-    );
-    let refusal = invalid.admit_local(&limits());
-    assert!(
-        matches!(refusal, Err(AdmissionError::InvalidCoreIr(ref s)) if s.contains("metering")),
-        "{refusal:?}"
-    );
-}
-
 fn admit_strict(fixture: &ReleaseFixture, limits: &AdmissionLimits) -> Result<(), AdmissionError> {
     fixture.admit_using(|store, root| {
         super::admit_local_with_verifier::<true>(
@@ -804,97 +264,88 @@ fn admit_strict(fixture: &ReleaseFixture, limits: &AdmissionLimits) -> Result<()
     })
 }
 
+fn check_release(fields: &mut std::str::SplitTerminator<'_, char>) -> bool {
+    let route = fields.next().unwrap();
+    let reason = fields.next().unwrap();
+    let mut modules = Vec::new();
+    loop {
+        let path = fields.next().unwrap();
+        if path.is_empty() {
+            break;
+        }
+        modules.push((path, fields.next().unwrap()));
+    }
+    let fixture = ReleaseFixture::from_modules(modules[0].0, &modules);
+    let result = match route {
+        "local" => fixture.admit_local(&limits()),
+        "socket" => fixture.admit_socket(&limits()),
+        "strict" => admit_strict(&fixture, &limits()),
+        "budget" => {
+            assert_eq!(reason, "DecodeBytes");
+            let mut tight = limits();
+            tight.decoded_bytes = 64;
+            assert!(matches!(
+                fixture.admit_local(&tight),
+                Err(AdmissionError::Limit(Limit::DecodeBytes, _))
+            ));
+            return true;
+        }
+        _ => panic!("unknown release reader {route}"),
+    };
+    match result {
+        Ok(()) => assert!(reason.is_empty(), "{route} accepted {reason}"),
+        Err(AdmissionError::InvalidCoreIr(why)) => {
+            assert!(!reason.is_empty() && why.contains(reason), "{route}: {why}");
+        }
+        Err(other) => panic!("unexpected {route} error: {other:?}"),
+    }
+    !reason.is_empty()
+}
+
+#[test]
+fn admission_rejects_double_drop_before_codegen() {
+    parity::releases("tests/drop_paths", (5, 3), (5, 3));
+    parity::differential("tests/frame_obligations", 8, 6);
+    parity::differential("tests/writer_modes", 38, 25);
+    parity::differential("tests/counted_holders", 48, 25);
+}
+
+#[test]
+fn admission_rejects_use_after_drop_before_codegen() {
+    parity::releases("tests/dropped_read", (1, 1), (2, 2));
+    parity::differential("tests/stale_words", 24, 13);
+    parity::differential("tests/captures", 21, 8);
+    parity::differential("tests/region_inputs", 12, 7);
+}
+
+#[test]
+fn admission_rejects_escaping_borrow_and_dangling_view_before_codegen() {
+    parity::releases("tests/borrow_escape", (3, 3), (3, 3));
+    parity::differential("tests/allocation_frames", 60, 34);
+    parity::differential("tests/bounds", 37, 24);
+    parity::differential("tests/region_outputs", 37, 17);
+}
+
+#[test]
+fn admission_wf_respects_decode_byte_budget() {
+    parity::releases("tests/scratch_budget", (1, 0), (1, 1));
+    parity::differential("tests/pointer_chains", 2, 1);
+}
+
+#[test]
+fn admission_requires_a_charge_in_a_counted_guest_loop() {
+    parity::releases("tests/charged_loop", (6, 4), (6, 3));
+    parity::differential("tests/nested_drops", 5, 3);
+    parity::differential("tests/host_calls", 35, 22);
+    parity::host_catalogue();
+    parity::differential("tests/carrier_rows", 44, 32);
+    parity::differential("tests/runtime_arguments", 72, 64);
+    parity::differential("tests/runtime_records", 56, 53);
+    parity::differential("tests/runtime_operations", 30, 24);
+}
+
 #[test]
 fn admission_checks_repeat_precharge_against_the_loop_bound() {
+    parity::releases("tests/repeat_charge", (6, 4), (8, 6));
     parity::differential("tests/repeat_layout", 7, 4);
-    let entry = "app@1/main/entry";
-    let source = r#"core v1
-type t0 = own "app@1/main/Array" { items: array 513 u64 }
-sig g0 = () -> ()
-sig g1 = (u64, u64, u64) -> ()
-inst n0 = app@1/main/entry [] []
-fn f0 = n0 g0 {
-  slot s0 = t0
-  addr a0 = s0 : t0
-  addr a1 = a0 field 0 element v6 : u64
-b0:
-  live s0
-  address a0
-  v0: u64 = const 4104
-  v1: u64 = const 12
-  v2: u64 = const 0
-  call rt.work_steps g1 (v0, v1, v2)
-  v3: u64 = const 0
-  v4: u64 = const 513
-  v5: u64 = const 1
-  jump b1(v3)
-b1(v6: u64):
-  v7: bool = lt v6, v4
-  branch v7, b2, b3
-b2:
-  address a1
-  store a1, v2
-  v8: u64 = wrapping_add v6, v5
-  jump b1(v8)
-b3:
-  return
-}
-"#;
-    let paid = ReleaseFixture::from_modules(entry, &[(entry, source)]);
-    paid.admit_local(&limits()).unwrap();
-    admit_strict(&paid, &limits()).unwrap();
-    let clear = r#"core v1
-sig g0 = (borrow mut(storage seq u8), u64) -> ()
-sig g1 = (u64, u64, u64) -> ()
-sig g2 = (borrow mut(storage seq u8), borrow view(place u8), u64) -> ()
-inst n0 = app@1/main/clear [] []
-fn f0 = n0 g0 {
-  slot s0 = u8
-  addr a0 = s0 : u8
-b0(v0: ptr(storage seq u8), v1: u64):
-  live s0
-  address a0
-  v2: ptr(place u8) = pointer a0
-  v3: u64 = const 0
-  v4: u64 = const 12
-  call rt.work_steps g1 (v1, v4, v3)
-  call rt.zero_bytes g2 (v0, v2, v1)
-  dead s0
-  return
-}
-"#;
-    let refused = "b1: element repeat lacks matching MEM-30 precharge";
-    body_laws(
-        &[
-            (source, ""),
-            (&source.replace("const 4104", "const 4096"), refused),
-            (&source.replace("const 513", "const 514"), refused),
-            (
-                &source.replace("  call rt.work_steps g1 (v0, v1, v2)\n", ""),
-                refused,
-            ),
-            (clear, ""),
-            (
-                &clear.replace("const 12", "const 11"),
-                "b0: bulk operation lacks matching MEM-30 precharge",
-            ),
-        ],
-        false,
-    );
-    for unpaid in [
-        source.replace("const 4104", "const 4096"),
-        source.replace("const 513", "const 514"),
-        source.replace("  call rt.work_steps g1 (v0, v1, v2)\n", ""),
-    ] {
-        let fixture = ReleaseFixture::from_modules(entry, &[(entry, &unpaid)]);
-        for result in [
-            fixture.admit_local(&limits()),
-            admit_strict(&fixture, &limits()),
-        ] {
-            assert!(
-                matches!(result, Err(AdmissionError::InvalidCoreIr(ref why)) if why.contains("precharge")),
-                "{result:?}"
-            );
-        }
-    }
 }

@@ -3,7 +3,7 @@ use super::*;
 
 // Fix expected refusals independently. Both verifiers see the same
 // canonical body, including its writer-assigned local numbers.
-fn oracle(source: &str, expected: &str) -> Vec<u8> {
+fn oracle(source: &str, expected: &str, scratch: bool) -> Vec<u8> {
     use hirsel_core_ir::{decode::DecodeBudget, text, wf};
     let module = text::parse(source).unwrap_or_else(|e| panic!("{}: {}", e.line, e.message));
     let positions = hirsel_core_ir::source::SourceMap::default();
@@ -15,6 +15,9 @@ fn oracle(source: &str, expected: &str) -> Vec<u8> {
         result.unwrap();
     } else {
         assert_eq!(result.unwrap_err().to_string(), expected, "{source}");
+    }
+    if scratch {
+        scratch_boundaries(decoded.module);
     }
     body.bytes
 }
@@ -30,21 +33,36 @@ pub(super) fn host_catalogue() {
                 names.extend(name.as_bytes());
             }
         }
-        compare(law, &program, names, group.len(), group.len());
+        compare(law, &program, names, (group.len(), group.len()), (0, 0));
     }
 }
 
 pub(super) fn differential(law: &str, count: usize, refusals: usize) {
     let program = law_module("", &["tests/body", "tests/differential", law]);
-    compare(law, &program, Vec::new(), count, refusals);
+    compare(law, &program, Vec::new(), (count, refusals), (0, 0));
+}
+
+// Each pair fixes (total, refused) independently for canonical bodies
+// and the full releases read locally, over the socket or in strict mode.
+pub(super) fn releases(law: &str, cases: (usize, usize), releases: (usize, usize)) {
+    let program = law_module(
+        "",
+        &[
+            "tests/body",
+            "tests/resource_helpers",
+            "tests/release_examples",
+            law,
+        ],
+    );
+    compare(law, &program, Vec::new(), cases, releases);
 }
 
 fn compare(
     law: &str,
     (module, entry): &(hirsel_core_ir::Module, FuncId),
     mut bodies: Vec<u8>,
-    count: usize,
-    refusals: usize,
+    (count, refusals): (usize, usize),
+    (releases, invalid): (usize, usize),
 ) {
     use hirsel_core_eval::{Outcome, run_stdio};
     let run = |generate: bool, input: &[u8]| {
@@ -69,25 +87,24 @@ fn compare(
     for _ in 0..count {
         let source = fields.next().unwrap();
         let reason = fields.next().unwrap();
-        let raw = oracle(source, reason);
+        let raw = oracle(source, reason, law == "tests/scratch_budget");
         rejected += usize::from(!reason.is_empty());
         bodies.extend(ObjectKind::Body.hash(&raw).0);
         bodies.extend((raw.len() as u64).to_le_bytes());
         bodies.extend(raw);
     }
-    assert_eq!(fields.next(), None);
     assert_eq!(rejected, refusals);
+    assert_eq!(
+        (0..releases).filter(|_| check_release(&mut fields)).count(),
+        invalid
+    );
+    assert_eq!(fields.next(), None);
     assert!(run(false, &bodies).is_empty());
 }
 
-pub(super) fn scratch_boundaries(source: &str) {
+fn scratch_boundaries(module: hirsel_core_ir::Module) {
     use hirsel_core_ir::decode::{DecodeBudget, DecodeLimit, DecodeLimits};
-    use hirsel_core_ir::{text, wf};
-    let module = text::parse(source).unwrap();
-    let positions = hirsel_core_ir::source::SourceMap::default();
-    let (body, _) = normal::encode_with_annex(&module, FuncId(0), &positions.positions());
-    let decode = DecodeBudget::fixture();
-    let decoded = normal::decode(&body.bytes, &decode.debit()).unwrap();
+    use hirsel_core_ir::wf;
     // Name table, layout base, recipe, offsets and drop rows, layout
     // facts, pointees, runtime-only marks, signatures, colors and stack.
     let recipe = size_of::<hirsel_core_layout::Recipe>();
@@ -109,7 +126,7 @@ pub(super) fn scratch_boundaries(source: &str) {
     let mut total = 0;
     for charge in [32, 41, recipe, 56, 24, 32, 3, 96, 4, 16, 32] {
         total += charge;
-        short(&decoded.module, total);
+        short(&module, total);
     }
     // Growing the signature stack releases its old allocation. The
     // next peaks are the address walk, disagreement, hops and path.
@@ -122,11 +139,11 @@ pub(super) fn scratch_boundaries(source: &str) {
         size_of::<usize>(),
     ] {
         total += charge;
-        short(&decoded.module, total);
+        short(&module, total);
     }
     // Make graph storage dominate the structural peak. The extra rows
     // are extern declarations and have no blocks or work of their own.
-    let mut graph = decoded.module;
+    let mut graph = module;
     let external = graph.functions[1].clone();
     assert!(external.body.is_none());
     graph.functions.resize(1024, external);
@@ -144,5 +161,4 @@ pub(super) fn scratch_boundaries(source: &str) {
     assert_eq!(exact.used_bytes(), 0);
     assert_eq!(recipe, 328);
     assert_eq!(size_of::<hirsel_core_layout::FieldDrop>(), 40);
-    body_laws(&[(source, "")], true);
 }
