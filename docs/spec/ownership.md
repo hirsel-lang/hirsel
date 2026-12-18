@@ -370,8 +370,8 @@ for a lexical **extent**:
   value reaches it ([LANG-6](language.md#lang-6-evaluation-order));
 - a parameter view: for the call.
 
-A view of a record reads its fields as views, and a view of a `Box`, `Rc` or `Arc` reads as
-a view of its payload, with the same anchors. Such a **holder** is used as itself wherever
+A view of a record reads its fields as views, and a view of a `Box`, `Rc`, `Arc` or `Shared`
+reads as a view of its payload, with the same anchors. Such a **holder** is used as itself wherever
 its own type fits, and wherever it does not, through its payloads, outermost first, as far
 as the first type that fits: for an argument or value whose expected type is fixed
 ([LANG-11](language.md#lang-11-typing-is-local)), that type; for a field or index step on it
@@ -380,8 +380,8 @@ payload that is not a holder. A bare name or `_` binds the holder itself, and `v
 the holder, which reads the same way. A match has no expected type, so its
 patterns decide. Ownership stays with the holder, which is viewed for the binding's extent
 (OWN-15), and a `Box`'s payload is a writable place where the `Box` is (OWN-12), so `mut b`
-lends it where `mut T` is expected; a payload reached through an `Rc` or `Arc` on the way is
-not one. A core operation may return a view of part
+lends it where `mut T` is expected; a payload reached through an `Rc`, `Arc` or `Shared` on the
+way is not one. Reading through a holder never fixes a type parameter. A core operation may return a view of part
 of an argument's storage that its signature names (a sub-range, `string.slice`; the same
 bytes at another type, `string.as_bytes`): such a **sub-view** is a view with the anchors
 and freezes of a view of the whole argument (OWN-20). There is no last-use end and no
