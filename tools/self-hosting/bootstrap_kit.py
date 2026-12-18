@@ -140,7 +140,7 @@ def load(args):
             raise ValueError('private kit reader differs from pin')
         reader.write_bytes(data)
         reader.chmod(0o500)
-        result = subprocess.run([reader, 'shell', args.kit_root, args.kit_edge], capture_output=True, env={})
+        result = subprocess.run([reader, 'x86_64-unknown-linux-gnu', 'shell', args.kit_root, args.kit_edge], capture_output=True, env={})
         if result.returncode:
             raise ValueError(f'private kit refused: {result.stderr.decode(errors="replace").strip()}')
     registration = json.loads((args.kit_root / 'hirsel-core-toolchain.json').read_bytes())

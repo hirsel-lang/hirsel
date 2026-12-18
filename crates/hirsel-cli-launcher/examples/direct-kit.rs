@@ -1,5 +1,6 @@
-//! Private x86-64 Linux standalone kit. Pin trusted build outputs once and
-//! keep the edge outside the writable prefix used for composition and reads.
+//! Private standalone kit composed on x86-64 Linux for a named Linux output
+//! target. Pin trusted build outputs once and keep the edge outside the
+//! writable prefix used for composition and reads.
 use hirsel_cli_launcher::native_kit::installed::{self, KitRequest, KitSource};
 use hirsel_core_ids::hex;
 use hirsel_core_layout::Target;
@@ -14,30 +15,43 @@ use std::path::Path;
 hirsel_guard::install!();
 
 const ROLE: Role = Role::DirectLayout { standalone: true };
-const X86: Target = Target::X86_64Linux;
-const USAGE: &str = "direct-kit pin INPUTS | compose ROOT EDGE INPUTS | shell ROOT EDGE
+const HOST: Target = Target::X86_64Linux;
+const USAGE: &str =
+    "direct-kit OUTPUT pin INPUTS | OUTPUT compose ROOT EDGE INPUTS | OUTPUT shell ROOT EDGE
+OUTPUT = x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu
 INPUTS = PRODUCER_ORIGIN TARGET_ORIGIN KERNEL PROVIDER SUPERVISOR LOADER TARGET_PROVIDER SHELL";
 
 fn hash(text: &str) -> io::Result<Digest> {
     hex::decode_lower_32(text).ok_or_else(|| io::Error::other("expected lowercase SHA-256"))
 }
 
-fn edge(text: &str) -> io::Result<BuildEdge> {
+fn output(text: &OsString) -> io::Result<Target> {
+    let target = Target::from_triple(text.to_str().unwrap_or_default())
+        .ok_or_else(|| io::Error::other(USAGE))?;
+    match target {
+        Target::X86_64Linux | Target::Aarch64Linux => Ok(target),
+        Target::Aarch64Darwin | Target::Aarch64Ios | Target::Aarch64IosSim => {
+            Err(io::Error::other(USAGE))
+        }
+    }
+}
+
+fn edge(text: &str, output: Target) -> io::Result<BuildEdge> {
     let parts: Vec<_> = text.split(':').collect();
     let [p, pi, t, ti] = parts.as_slice() else {
         return Err(io::Error::other("invalid standalone edge"));
     };
-    let pin = |side, origin, inventory| KitPin {
+    let pin = |side, target, origin, inventory| KitPin {
         origin,
         inventory,
         abi: digest(&operation_table(&[ROLE.operation()])),
-        target: X86,
+        target,
         role: ROLE,
         grants: ROLE.authority(side),
     };
     Ok(BuildEdge {
-        producer: pin(Side::Producer, hash(p)?, hash(pi)?),
-        target: Some(pin(Side::Target, hash(t)?, hash(ti)?)),
+        producer: pin(Side::Producer, HOST, hash(p)?, hash(pi)?),
+        target: Some(pin(Side::Target, output, hash(t)?, hash(ti)?)),
     })
 }
 
@@ -49,11 +63,12 @@ struct Supply {
 impl Supply {
     fn new<const N: usize>(
         side: Side,
+        target: Target,
         origin: &OsString,
         paths: [(KitInput, &OsString); N],
     ) -> io::Result<Self> {
         let files = KitFiles {
-            target: X86,
+            target,
             inputs: paths.map(|(input, path)| (input, path.into())).into(),
         };
         let kit = files
@@ -75,7 +90,7 @@ impl Supply {
     }
 }
 
-fn inputs(args: &[OsString]) -> io::Result<(Supply, Supply)> {
+fn inputs(args: &[OsString], output: Target) -> io::Result<(Supply, Supply)> {
     use KitInput::*;
     let [
         p,
@@ -93,6 +108,7 @@ fn inputs(args: &[OsString]) -> io::Result<(Supply, Supply)> {
     Ok((
         Supply::new(
             Side::Producer,
+            HOST,
             p,
             [
                 (Kernel, kernel),
@@ -103,6 +119,7 @@ fn inputs(args: &[OsString]) -> io::Result<(Supply, Supply)> {
         )?,
         Supply::new(
             Side::Target,
+            output,
             t,
             [(Provider, target_provider), (TargetShell, shell)],
         )?,
@@ -111,9 +128,13 @@ fn inputs(args: &[OsString]) -> io::Result<(Supply, Supply)> {
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    match args.as_slice() {
+    let [target, args @ ..] = args.as_slice() else {
+        return Err(io::Error::other(USAGE));
+    };
+    let output = output(target)?;
+    match args {
         [cmd, files @ ..] if cmd == "pin" => {
-            let (p, t) = inputs(files)?;
+            let (p, t) = inputs(files, output)?;
             writeln!(
                 io::stdout().lock(),
                 "{}:{}:{}:{}",
@@ -126,13 +147,13 @@ fn main() -> io::Result<()> {
         [cmd, root, pins, files @ ..] => {
             let request = KitRequest {
                 role: ROLE,
-                host: X86,
-                output: X86,
-                edge: &edge(pins.to_str().unwrap_or_default())?,
+                host: HOST,
+                output,
+                edge: &edge(pins.to_str().unwrap_or_default(), output)?,
             };
             let root = Path::new(root);
             if cmd == "compose" {
-                let (p, t) = inputs(files)?;
+                let (p, t) = inputs(files, output)?;
                 installed::compose(root, request, p.source(), Some(t.source()))
             } else if cmd == "shell" && files.is_empty() {
                 let shell = installed::read(root, request)?

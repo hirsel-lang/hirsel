@@ -20,15 +20,15 @@ def words(*values):
 
 def registered_shell(work):
     """Compose the private dev kit and read its verified x86-64 target shell back."""
-    tool = os.environ["HIRSEL_DIRECT_KIT"]
+    tool = [os.environ["HIRSEL_DIRECT_KIT"], "x86_64-unknown-linux-gnu"]
     origins = [hashlib.sha256(side).hexdigest() for side in (b"producer", b"target")]
     files = [os.environ["HIRSEL_KIT_" + name] for name in
              ("KERNEL", "PROVIDER", "SUPERVISOR", "LOADER", "PROVIDER_X86_64")]
     inputs = [*origins, *files, os.environ["HIRSEL_TARGET_SHELL_X86_64"]]
-    edge = subprocess.check_output([tool, "pin", *inputs]).strip()
+    edge = subprocess.check_output([*tool, "pin", *inputs]).strip()
     root = work / "kit"
-    subprocess.run([tool, "compose", root, edge, *inputs], check=True)
-    shell = subprocess.check_output([tool, "shell", root, edge])
+    subprocess.run([*tool, "compose", root, edge, *inputs], check=True)
+    shell = subprocess.check_output([*tool, "shell", root, edge])
     row, = json.loads((root / "hirsel-core-toolchain.json").read_text())["native_kits"]
     # Target input 10 is the registered shell descriptor the layout must reproduce.
     return shell, bytes(dict(row["target"]["inputs"])[10]).hex()

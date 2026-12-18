@@ -10,16 +10,16 @@ import unittest
 
 class DirectKit(unittest.TestCase):
     def test_registered_shell_requires_original_edge_and_complete_publication(self):
-        tool = os.environ["HIRSEL_DIRECT_KIT"]
+        tool = [os.environ["HIRSEL_DIRECT_KIT"], "x86_64-unknown-linux-gnu"]
         producer, target = (hashlib.sha256(side).hexdigest() for side in (b"producer", b"target"))
         files = [Path(os.environ["HIRSEL_KIT_" + name]) for name in
                  ("KERNEL", "PROVIDER", "SUPERVISOR", "LOADER", "PROVIDER_X86_64")]
         shell = Path(os.environ["HIRSEL_TARGET_SHELL_X86_64"])
         inputs = [producer, target, *files, shell]
-        edge = subprocess.check_output([tool, "pin", *inputs]).strip()
+        edge = subprocess.check_output([*tool, "pin", *inputs]).strip()
 
         def refused(message, *args):
-            result = subprocess.run([tool, *args], capture_output=True)
+            result = subprocess.run([*tool, *args], capture_output=True)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn(message, result.stderr)
             self.assertEqual(result.stdout, b"")
@@ -48,12 +48,12 @@ class DirectKit(unittest.TestCase):
             self.assertEqual(list(root.iterdir()), [])
             self.assertEqual(list(parent.iterdir()), [root])
             root.rmdir()
-            subprocess.run([tool, *compose, *inputs], check=True)
+            subprocess.run([*tool, *compose, *inputs], check=True)
             moved = root.rename(parent / "moved")
             self.assertEqual(moved.stat().st_mode & 0o777, 0o700)
             read = ("shell", moved, edge)
-            self.assertEqual(subprocess.check_output([tool, *read]), shell.read_bytes())
-            other_edge = subprocess.check_output([tool, "pin", *inputs[:-1], substitute]).strip()
+            self.assertEqual(subprocess.check_output([*tool, *read]), shell.read_bytes())
+            other_edge = subprocess.check_output([*tool, "pin", *inputs[:-1], substitute]).strip()
             refused(b"installed native kit differs from authorized pin", "shell", moved, other_edge)
             record = moved / "hirsel-core-toolchain.json"
             original = record.read_bytes()
@@ -74,7 +74,7 @@ class DirectKit(unittest.TestCase):
                 path.write_bytes(held.read_bytes() + b"x")
                 refused(b"native kit input differs from registration", *read)
                 held.replace(path)
-            self.assertEqual(subprocess.check_output([tool, *read]), shell.read_bytes())
+            self.assertEqual(subprocess.check_output([*tool, *read]), shell.read_bytes())
 
 
 if __name__ == "__main__":
