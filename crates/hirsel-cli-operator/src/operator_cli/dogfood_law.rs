@@ -153,7 +153,7 @@ fn dogfood_offline_resolves_default_store_and_names_missing_recipe() {
         return;
     };
     let root = std::path::PathBuf::from(path);
-    let compiler = root.join("compiler");
+    let compiler = hirsel_config_schema::user_config::compiler_store().unwrap();
     let release = root.join("release");
     std::fs::create_dir_all(&release).unwrap();
     let loose = offline_fixture(&release, &CodeStore::new(compiler.join("code-store")));
