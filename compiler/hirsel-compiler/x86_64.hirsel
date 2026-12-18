@@ -22,7 +22,8 @@ pub type EncodeFault: key =
 
 type Fixup {
     field: u64,
-    block: u64
+    block: u64,
+    short: bool
 }
 
 type Asm {
@@ -134,8 +135,89 @@ fn reg_op(mut a: Asm, opcode: u8, reg: u8, rm: u8) -> Result[(), EncodeFault] {
 }
 
 fn label(mut a: Asm, to: u64) -> Result[(), EncodeFault] {
-    list.push(mut a.fixups, Fixup(field: list.len(a.bytes), block: to))
+    list.push(mut a.fixups, Fixup(field: list.len(a.bytes), block: to, short: false))
     le32(mut a, 0)
+}
+
+fn short_label(mut a: Asm, to: u64) -> Result[(), EncodeFault] {
+    list.push(mut a.fixups, Fixup(field: list.len(a.bytes), block: to, short: true))
+    byte(mut a, 0)
+}
+
+fn flags_dead(ops: List[machine.Op], after: u64) -> bool {
+    let mut k = after + 1
+    while k < list.len(ops) {
+        match ops[k] {
+            machine.Select(..) | machine.Branch(..) => return false,
+            machine.Cmp(..) | machine.CmpKey(..) | machine.Test(..)
+                | machine.Arith(..) | machine.Wide(..) | machine.Shift(..)
+                | machine.Charge | machine.Call(..) | machine.Site(..)
+                | machine.TaskSite(..) | machine.KeepStatus
+                | machine.Jump(..) | machine.Ret | machine.Trap => return true,
+            _ => {}
+        }
+        k += 1
+    }
+    true
+}
+
+fn op_max_bytes(o: machine.Op) -> u64 {
+    match o {
+        machine.Enter(..) => 128,
+        machine.Move(dst: machine.Reg(_), src: machine.Reg(_)) => 3,
+        machine.Move(..) => 7,
+        machine.Lea(dst: d, slot: off) => if d == machine.R10 { 0 } else if off <= 120 { 4 } else { 7 },
+        machine.Field(..) => 0,
+        machine.Load(..) | machine.Store(..) => 8,
+        machine.CmpKey(key: key) => if key <= 127 { 4 } else { 7 },
+        machine.Imm(dst: d, bits: bits) => if bits <= 4294967295 { if d < 8 { 5 } else { 6 } } else { 10 },
+        machine.Status(..) => 11,
+        machine.TaskSite(..) => 40,
+        machine.Site(..) => 36,
+        machine.KeepStatus => 24,
+        machine.Arith(op: ao, ..) => if ao == machine.Mul { 4 } else { 3 },
+        machine.Select(..) | machine.LoadByte(..) | machine.Charge => 4,
+        machine.Wide(..) | machine.Call(..) | machine.Jump(..) => 5,
+        machine.Shift(..) | machine.Cmp(..) | machine.Test(..) | machine.StoreByte(..) => 3,
+        machine.Branch(..) => 6,
+        machine.TaskEntry(..) => 256,
+        machine.Ret | machine.Trap => 2,
+        machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => 0,
+    }
+}
+
+fn branch_short(
+    p: machine.Plan,
+    at_block: u64,
+    to: u64,
+    here: u64,
+    starts: List[u64],
+    stubs: Map[(u64, u32), u64],
+    prefix_max: List[u64],
+    rem_max: u64,
+) -> Option[Option[u8]] {
+    let known: Option[u64] = if to <= at_block {
+        Some(starts[to])
+    } else if let Some(key) = failure_key(p, p.blocks[to]) {
+        option.copied(map.get(stubs, key))
+    } else {
+        None
+    }
+    if let Some(target) = known {
+        let Some(t): Option[i64] = int.try_narrow(target) else { return None }
+        let Some(next): Option[i64] = int.try_narrow(here + 2) else { return None }
+        let diff = t - next
+        if diff >= -128 && diff <= 127 {
+            let b: i8 = int.narrow(diff)
+            return Some(Some(int.truncate(b)))
+        }
+        return None
+    }
+    let dist = rem_max + (prefix_max[to] - prefix_max[at_block + 1])
+    if dist <= 127 {
+        return Some(None)
+    }
+    None
 }
 
 fn cond_code(c: machine.Cond) -> u8 {
@@ -246,20 +328,12 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
         machine.Move(..) => return Error(Shape(block: at.block, op: at.op)),
         machine.Imm(dst: d, bits: bits) => {
             start(mut a)
-            // A comparison also materializes zero, but its select still needs the flags.
-            if bits == 0 && d < 8 {
-                let ops = view p.blocks[at.block].ops
-                let mut clear = false
-                if at.op > 0 {
-                    if let machine.Origin(..) = ops[at.op - 1] { clear = true }
-                }
-                if at.op + 1 < list.len(ops) {
-                    if let machine.Ret = ops[at.op + 1] { clear = true }
-                }
-                if clear {
-                    byte(mut a, 0x31)?
-                    return byte(mut a, modrm(3, d, d))
-                }
+            // A comparison also materializes zero, so keep flags live when a later
+            // select or branch in the same block still consumes them.
+            if bits == 0 && flags_dead(p.blocks[at.block].ops, at.op) {
+                if d >= 8 { byte(mut a, rex(false, d, d))? }
+                byte(mut a, 0x31)?
+                return byte(mut a, modrm(3, d, d))
             }
             if bits <= 4294967295 {
                 if d >= 8 { byte(mut a, rex(false, 0, d))? }
@@ -283,8 +357,13 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
             start(mut a)
             byte(mut a, 0x48)?
             byte(mut a, 0xC7)?
-            byte(mut a, modrm(2, 0, machine.RBP))?
-            disp(mut a, at, p.status)?
+            if p.status <= 120 {
+                byte(mut a, modrm(1, 0, machine.RBP))?
+                byte(mut a, int.narrow(248 - p.status))?
+            } else {
+                byte(mut a, modrm(2, 0, machine.RBP))?
+                disp(mut a, at, p.status)?
+            }
             le32(mut a, c)?
         }
         machine.TaskSite(word) => {
@@ -560,11 +639,21 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
 }
 
 // Failure branches keep separate site metadata. Stubs can share bytes only
-// when both the status operation and the cleanup destination agree.
-fn failure_key(p: machine.Plan, block: machine.MBlock) -> Option[u64] {
+// when the status operation, site record and cleanup destination all agree.
+fn failure_key(p: machine.Plan, block: machine.MBlock) -> Option[(u64, u32)] {
     let machine.Fail(..) = block.kind else { return None }
-    if list.len(block.ops) != 2 { return None }
-    let machine.Jump(to: to) = block.ops[1] else { return None }
+    let n = list.len(block.ops)
+    let (site, to) = if n == 2 {
+        let machine.Jump(to: to) = block.ops[1] else { return None }
+        (0u32, to)
+    } else if n == 3 {
+        let machine.Site(id) = block.ops[1] else { return None }
+        if id == 0 { return None }
+        let machine.Jump(to: to) = block.ops[2] else { return None }
+        (id, to)
+    } else {
+        return None
+    }
     if to >= list.len(p.blocks) || to > 4294967295 { return None }
     let code: u64 = match block.ops[0] {
         machine.Status(code: c) if c <= 2147483647 => int.widen(c),
@@ -573,7 +662,7 @@ fn failure_key(p: machine.Plan, block: machine.MBlock) -> Option[u64] {
             if off == p.status && r == machine.RDX => 2147483649,
         _ => return None,
     }
-    Some((to << 32) | code)
+    Some(((to << 32) | code, site))
 }
 
 // The member of function `id` at body revision `revision`.
@@ -591,7 +680,16 @@ pub fn encode(p: machine.Plan, id: u32, revision: u64) -> Result[member.Member, 
         fails: list.new(),
     )
     let mut starts: List[u64] = list.new()
-    let mut stubs: Map[u64, u64] = map.new()
+    let mut stubs: Map[(u64, u32), u64] = map.new()
+    let mut prefix_max: List[u64] = list.with_capacity(list.len(p.blocks) + 1)
+    let mut running_max = 0u64
+    list.push(mut prefix_max, 0u64)
+    for i in 0u64 .. list.len(p.blocks) {
+        for o in view p.blocks[i].ops {
+            running_max += op_max_bytes(o)
+        }
+        list.push(mut prefix_max, running_max)
+    }
     for i in 0u64 .. list.len(p.blocks) {
         let blk = view p.blocks[i]
         if let Some(key) = failure_key(p, blk) {
@@ -605,7 +703,9 @@ pub fn encode(p: machine.Plan, id: u32, revision: u64) -> Result[member.Member, 
         let mut copied: Option[(u8, u8)] = None
         let mut frame: Option[u64] = None
         let mut field: Option[(u8, u32)] = None
+        let mut rem_max = prefix_max[i + 1] - prefix_max[i]
         for j in 0u64 .. list.len(blk.ops) {
+            rem_max -= op_max_bytes(blk.ops[j])
             match blk.ops[j] {
                 machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => continue,
                 // Both allocators reserve r10 addresses for a single adjacent
@@ -651,10 +751,43 @@ pub fn encode(p: machine.Plan, id: u32, revision: u64) -> Result[member.Member, 
                     if copied == Some((r, d)) || copied == Some((d, r)) { continue }
                     copied = Some((d, r))
                 }
-                machine.Jump(to: to) if to == i + 1 && to < list.len(p.blocks)
-                    && j + 1 == list.len(blk.ops) => {
-                    // A shared failure stub need not be physically adjacent.
-                    if failure_key(p, p.blocks[to]) == None { continue }
+                machine.Branch(cond: c, to: to) => {
+                    copied = None
+                    if to >= list.len(p.blocks) {
+                        return Error(Shape(block: i, op: j))
+                    }
+                    if let Some(short) = branch_short(p, i, to, list.len(a.bytes), starts, stubs, prefix_max, rem_max) {
+                        match p.blocks[to].kind {
+                            machine.Fail(inst: k) => list.push(mut a.fails, member.FailSite(insn: list.len(a.bytes), site: k)),
+                            _ => {}
+                        }
+                        start(mut a)
+                        byte(mut a, 0x70 + cond_code(c))?
+                        match short {
+                            Some(imm) => byte(mut a, imm)?,
+                            None => short_label(mut a, to)?,
+                        }
+                        continue
+                    }
+                }
+                machine.Jump(to: to) => {
+                    copied = None
+                    if to == i + 1 && to < list.len(p.blocks) && j + 1 == list.len(blk.ops) {
+                        // A shared failure stub need not be physically adjacent.
+                        if failure_key(p, p.blocks[to]) == None { continue }
+                    }
+                    if to >= list.len(p.blocks) {
+                        return Error(Shape(block: i, op: j))
+                    }
+                    if let Some(short) = branch_short(p, i, to, list.len(a.bytes), starts, stubs, prefix_max, rem_max) {
+                        start(mut a)
+                        byte(mut a, 0xEB)?
+                        match short {
+                            Some(imm) => byte(mut a, imm)?,
+                            None => short_label(mut a, to)?,
+                        }
+                        continue
+                    }
                 }
                 _ => { copied = None }
             }
@@ -666,6 +799,18 @@ pub fn encode(p: machine.Plan, id: u32, revision: u64) -> Result[member.Member, 
         let f = a.fixups[i]
         let Some(target): Option[i64] = int.try_narrow(starts[f.block]) else {
             return Error(Reach(block: f.block))
+        }
+        if f.short {
+            let Some(next): Option[i64] = int.try_narrow(f.field + 1) else {
+                return Error(Reach(block: f.block))
+            }
+            let diff = target - next
+            if diff < -128 || diff > 127 {
+                return Error(Reach(block: f.block))
+            }
+            let b: i8 = int.narrow(diff)
+            a.bytes[f.field] = int.truncate(b)
+            continue
         }
         let Some(next): Option[i64] = int.try_narrow(f.field + 4) else {
             return Error(Reach(block: f.block))
