@@ -538,6 +538,60 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                         assert res.stderr.startswith(want_p), f'step run-exe: stderr {res.stderr!r}'
                                     elif not step.get('stderr_any'):
                                         assert res.stderr == b'', f'step run-exe: stderr {res.stderr!r}'
+                                elif op == 'run-unix-framed':
+                                    if emulator:
+                                        continue
+                                    spec_data = json.loads((root / step['transcript']).read_text()) if 'transcript' in step else step
+                                    server, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                                    peer_err = []
+
+                                    def serve():
+                                        try:
+                                            server.settimeout(10.0)
+                                            for idx, turn in enumerate(spec_data['turns']):
+                                                want = bytes.fromhex(turn['expect'])
+                                                hdr = bytearray()
+                                                while len(hdr) < 8:
+                                                    chunk = server.recv(8 - len(hdr))
+                                                    if not chunk:
+                                                        raise AssertionError(f'frame {idx}: EOF waiting for length')
+                                                    hdr.extend(chunk)
+                                                n = int.from_bytes(hdr, 'little')
+                                                body = bytearray()
+                                                while len(body) < n:
+                                                    chunk = server.recv(n - len(body))
+                                                    if not chunk:
+                                                        raise AssertionError(f'frame {idx}: EOF ({len(body)}/{n})')
+                                                    body.extend(chunk)
+                                                if bytes(body) != want:
+                                                    raise AssertionError(f'frame {idx}: got {body.hex()} != {want.hex()}')
+                                                if turn.get('reply') is not None:
+                                                    rep = bytes.fromhex(turn['reply'])
+                                                    server.sendall(len(rep).to_bytes(8, 'little') + rep)
+                                                else:
+                                                    server.shutdown(socket.SHUT_WR)
+                                            extra = server.recv(1)
+                                            if extra:
+                                                raise AssertionError(f'unexpected trailing byte: {extra.hex()}')
+                                        except Exception as exc:
+                                            peer_err.append(exc)
+                                        finally:
+                                            server.close()
+
+                                    worker = threading.Thread(target=serve, daemon=True)
+                                    worker.start()
+                                    try:
+                                        cmd = [str(binary), *step.get('argv', [])]
+                                        env = dict(step.get('env', {})) if step.get('env_clear') else os.environ.copy()
+                                        env.update(step.get('env', {}))
+                                        res = progress.run(cmd, cwd=scratch, env=env, stdin=child, capture_output=True)
+                                    finally:
+                                        child.close()
+                                        worker.join(timeout=15.0)
+                                    if peer_err:
+                                        raise peer_err[0]
+                                    assert res.returncode == step.get('exit', 0), (
+                                        f'run-unix-framed: exit {res.returncode}, err={res.stderr!r}')
                                 elif op == 'run-refuse':
                                     if emulator:
                                         continue
