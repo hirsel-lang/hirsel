@@ -1,0 +1,604 @@
+type Cut: codec {
+    sub: u32,
+    complete: bool,
+    low: u64,
+    rows: u64,
+    digest: String,
+}
+
+type Fate: codec {
+    t: u64,
+    n: u64,
+    p: u64,
+    outcome: String,
+}
+
+type Step: codec {
+    peer: String,
+    open: Option[bool],
+    lose: Option[u32],
+    up: Option[String],
+    down: Option[String],
+    unit: Option[String],
+    version: Option[u64],
+    cuts: Option[List[Cut]],
+    fates: Option[List[Fate]],
+    ends: Option[List[u32]],
+    sub: Option[u32],
+    outcome: Option[String],
+}
+
+type Case: codec {
+    name: String,
+    covers: List[String],
+    bug: String,
+    digest: String,
+    steps: List[Step],
+}
+
+type Corpus: codec {
+    contract: String,
+    cases: List[Case],
+}
+
+type Binding {
+    recorded: wire.Position,
+    sent: wire.Position,
+    intent: Bytes,
+}
+
+type Subscription {
+    recorded: u32,
+    handle: u32,
+    instance: u32,
+    slot: u32,
+    arg: Bytes,
+    reset: bool,
+    image: Option[kernel.Image],
+    changed: Option[bool],
+}
+
+type Peer {
+    client: kernel.ClientState,
+    attempt: u64,
+    sent: List[wire.Frame],
+    calls: List[Binding],
+    next: u64,
+    subs: List[Subscription],
+}
+
+type Counts {
+    cuts: u64,
+    fates: u64,
+}
+
+fn any_bytes(data: Bytes) -> bool {
+    true
+}
+
+fn word(data: Bytes) -> bool {
+    list.len(data) == 8
+}
+
+fn want(i: u64) -> wire.Want {
+    wire.Want(
+        identity: [int.narrow(i)],
+        args_fp: i * 2 + 1,
+        result_fp: i * 2 + 2,
+        recovery: if i == 6 || i == 11 {
+            None
+        } else {
+            Some(Recovered)
+        },
+    )
+}
+
+fn peer() -> Peer {
+    let mut entries: List[kernel.EntryValidation] = list.new()
+    for i in 0 .. 12u64 {
+        list.push(
+            mut entries,
+            kernel.EntryValidation(
+                want: want(i),
+                arguments: any_bytes,
+                result: any_bytes,
+                slots: [kernel.SlotValidation(key: word, value: word)],
+                role: if i == 6 || i == 11 {
+                    Query
+                } else {
+                    Compute
+                },
+            ),
+        )
+    }
+    let place = kernel.PlaceConfiguration(
+        digest: b"\x25\x63",
+        target: "corpus",
+        allowance: 1048576,
+        entries: take entries,
+    )
+    Peer(
+        client: kernel.new(take place, 3799),
+        attempt: 0,
+        sent: list.new(),
+        calls: list.new(),
+        next: 1,
+        subs: list.new(),
+    )
+}
+
+fn decode[T: codec](hex: String) -> T {
+    let mut data: Bytes = list.new()
+    assert(std.hex.decode(mut data, string.as_bytes(hex)))
+    result.unwrap(std.codec.decode(std.codec.of(), data))
+}
+
+fn drive(mut p: Peer, input: wire.StepInput) -> Option[wire.PullResult] {
+    let mut width = 0u64
+    if let Received(_, frame) = input {
+        width = result
+            .unwrap(std.codec.encoded_len((std.codec.of() : std.codec.Codec[wire.Frame]), frame))
+    }
+    let out = kernel.step(mut p.client, input, 0, width, true)
+    assert(out.refusal == None)
+    for effect in out.effects {
+        let answer: wire.Completion = match effect.request {
+            Clock => Time(1369353600000),
+            Credential => Credential(None),
+            Connect => {
+                p.attempt = effect.operation
+                Done
+            },
+            Send(frame) => {
+                list.push(mut p.sent, clone(frame))
+                Done
+            },
+            Hangup => Done,
+            _ => fail("unexpected session-memory effect"),
+        }
+        assert(drive(mut p, Completed(effect.operation, take answer)) == None)
+    }
+    clone(out.pull)
+}
+
+fn receive(mut p: Peer, take frame: wire.Frame) {
+    let attempt = p.attempt
+    assert(drive(mut p, Received(attempt, take frame)) == None)
+}
+
+fn budget() -> wire.Budget {
+    wire.Budget(bytes: 1000000, work: 10000)
+}
+
+fn open_peer(mut p: Peer) {
+    if kernel.phase(p.client) == Offline {
+        assert(drive(mut p, Host(Reconnect)) == None)
+    } else {
+        let config = wire.Open(
+            required: [SessionMemory, Live],
+            hard: budget(),
+            reserve: wire.Budget(bytes: 1024, work: 32),
+        )
+        assert(drive(mut p, Host(Open(take config))) == None)
+    }
+    let Hello(wants, _, _, _) = std.list.remove(mut p.sent, 0) else {
+        fail("missing Hello")
+    }
+    assert(list.len(wants) == 12)
+    for i in 0 .. list.len(wants) {
+        assert(wants[i] == want(i))
+    }
+    let epoch = p.attempt
+    receive(
+        mut p,
+        Welcome(
+            wire.Caller(issuer: 2, subject: b"\x01"),
+            epoch,
+            wire.CallCredit(
+                calls: 100000,
+                byte_count: 10000000,
+                share_calls: 256,
+                share_bytes: 1000000,
+            ),
+            262144,
+            4194304,
+            b"\x25\x63",
+            "corpus",
+            1048576,
+            1369353600000,
+            100000,
+            wire.StoreId(hi: 0, lo: 0),
+            0,
+            wire.QueueLimits(item_bytes: 8388608, positions: 64, retained_bytes: 262144),
+        ),
+    )
+    for i in 0 .. 12u64 {
+        receive(
+            mut p,
+            Placed(Ready(
+                if i == 11 {
+                    0
+                } else {
+                    int.narrow(i)
+                },
+            )),
+        )
+    }
+    assert(kernel.phase(p.client) == Active)
+}
+
+fn call(mut p: Peer, item: wire.CallItem) {
+    let mut intent: Bytes = list.new()
+    std.codec.put_u64(mut intent, p.next)
+    p.next += 1
+    let command: wire.HostCommand = Call(
+        clone(intent),
+        want(int.widen(item.slot)),
+        clone(item.arg),
+        Some(item.deadline_ms),
+        b"",
+    )
+    assert(drive(mut p, Host(take command)) == None)
+    let Call(starts, cursors) = std.list.remove(mut p.sent, 0) else {
+        fail("missing Call")
+    }
+    assert(list.len(cursors) == 0 && list.len(starts) == 1)
+    let StreamStart(width, actual) = starts[0] else {
+        fail("expected StreamStart")
+    }
+    assert(int.widen(width) == list.len(item.arg) && actual.arg == item.arg)
+    assert(actual.slot == item.slot && actual.deadline_ms == item.deadline_ms)
+    list.push(
+        mut p.calls,
+        Binding(
+            recorded: wire.Position(stream: item.stream, p: item.p),
+            sent: wire.Position(stream: actual.stream, p: actual.p),
+            intent: take intent,
+        ),
+    )
+}
+
+fn sub(p: Peer, id: u32) -> u64 {
+    for i in 0 .. list.len(p.subs) {
+        if p.subs[i].recorded == id && !p.subs[i].reset {
+            return i
+        }
+    }
+    fail("unknown subscription \(id)")
+}
+
+fn subscribe(mut p: Peer, id: u32, slot: u32, arg: Bytes, cursor: Option[Bytes]) {
+    let mut at = list.len(p.subs)
+    for i in 0 .. list.len(p.subs) {
+        if p.subs[i].reset && p.subs[i].slot == slot && p.subs[i].arg == arg {
+            at = i
+            break
+        }
+    }
+    if at == list.len(p.subs) {
+        let entry = want(
+            if slot == 0 {
+                11
+            } else {
+                int.widen(slot)
+            },
+        )
+        assert(drive(mut p, Host(Subscribe(id, take entry, clone(arg)))) == None)
+        list.push(
+            mut p.subs,
+            Subscription(
+                recorded: id,
+                handle: id,
+                instance: 0,
+                slot,
+                arg: clone(arg),
+                reset: false,
+                image: None,
+                changed: None,
+            ),
+        )
+    }
+    let Subscribe(actual, placed, data, sent_cursor, _, _) = std.list.remove(mut p.sent, 0) else {
+        fail("missing Subscribe")
+    }
+    assert(placed == slot && data == arg && sent_cursor == cursor)
+    assert(actual > p.subs[at].instance)
+    p.subs[at].instance = actual
+    p.subs[at].recorded = id
+    p.subs[at].reset = false
+}
+
+fn upstream(mut p: Peer, frame: wire.Frame) {
+    match frame {
+        Call(starts, cursors) => {
+            assert(list.len(cursors) == 0)
+            for start in starts {
+                let StreamStart(width, item) = start else {
+                    fail("recorded call kind")
+                }
+                assert(int.widen(width) == list.len(item.arg))
+                call(mut p, item)
+            }
+        },
+        Subscribe(id, slot, arg, cursor, _, _) => subscribe(mut p, id, slot, arg, cursor),
+        Unsubscribe(id) => {
+            let at = sub(p, id)
+            let previous = std.list.remove(mut p.subs, at)
+            assert(drive(mut p, Host(Unsubscribe(previous.handle))) == None)
+            assert(std.list.remove(mut p.sent, 0) == Unsubscribe(previous.instance))
+        },
+        _ => fail("unexpected Runner input"),
+    }
+}
+
+fn binding(p: Peer, stream: wire.StreamId, position: u64) -> u64 {
+    for i in 0 .. list.len(p.calls) {
+        let key = p.calls[i].recorded
+        if key.stream == stream && key.p == position {
+            return i
+        }
+    }
+    fail("no call for recorded position \(stream.t)/\(stream.n)/\(position)")
+}
+
+fn replies(p: Peer, stored: List[wire.Done]) -> List[wire.Done] {
+    let mut translated: List[wire.Done] = list.new()
+    for reply in stored {
+        let pos = p.calls[binding(p, reply.stream, reply.p)].sent
+        list.push(
+            mut translated,
+            wire.Done(stream: pos.stream, p: pos.p, outcome: clone(reply.outcome)),
+        )
+    }
+    take translated
+}
+
+fn translate(p: Peer, frame: wire.Frame) -> wire.Frame {
+    match frame {
+        Batch(version, server, lag, groups, stored, local, ordered, credit, round) => {
+            let mut mapped: List[wire.Group] = list.new()
+            for group in groups {
+                match group {
+                    Complete(id, value, rows, covers) => {
+                        let instance = p.subs[sub(p, id)].instance
+                        list.push(
+                            mut mapped,
+                            Complete(instance, clone(value), clone(rows), clone(covers)),
+                        )
+                    },
+                    Delta(id, value, rows, events, covers) => {
+                        let instance = p.subs[sub(p, id)].instance
+                        list.push(
+                            mut mapped,
+                            Delta(
+                                instance,
+                                clone(value),
+                                clone(rows),
+                                clone(events),
+                                clone(covers),
+                            ),
+                        )
+                    },
+                }
+            }
+            Batch(
+                version,
+                server,
+                lag,
+                take mapped,
+                replies(p, stored),
+                clone(local),
+                clone(ordered),
+                credit,
+                clone(round),
+            )
+        },
+        Reset(version, server, lag, stored, local, ordered) => {
+            Reset(version, server, lag, replies(p, stored), clone(local), clone(ordered))
+        },
+        Ended(id, outcome) => Ended(p.subs[sub(p, id)].instance, clone(outcome)),
+        _ => fail("unexpected Runner output"),
+    }
+}
+
+fn hash_field(mut hash: std.sha256.Sha256, data: Bytes) {
+    let n = list.len(data)
+    for shift in [24u64, 16u64, 8u64, 0u64] {
+        std.sha256.add_byte(mut hash, int.narrow(n >> shift & 255u64))
+    }
+    std.sha256.add(mut hash, data, 0, n)
+}
+
+fn digest(image: kernel.Image) -> String {
+    let mut hash = std.sha256.start()
+    for row in image.rows {
+        let Some(value) = row.value else {
+            fail("missing value in materialized image")
+        }
+        hash_field(mut hash, row.key)
+        hash_field(mut hash, value)
+    }
+    let mut data: Bytes = list.with_capacity(32)
+    let _ = bytebuf.append_inline(mut data, std.sha256.finish(hash), 0, 32)
+    "\(data:x)"
+}
+
+fn apply_group(mut p: Peer, group: wire.Group, version: u64) {
+    let (handle, complete) = match group {
+        Complete(id, _, _, _) => (id, true),
+        Delta(id, _, _, _, _) => (id, false),
+    }
+    for i in 0 .. list.len(p.subs) {
+        if p.subs[i].handle == handle && !p.subs[i].reset {
+            let image = result.unwrap(kernel.apply_image(p.subs[i].image, version, group))
+            p.subs[i].image = Some(take image)
+            p.subs[i].changed = Some(complete || p.subs[i].changed == Some(true))
+            return
+        }
+    }
+    fail("group for unknown host handle")
+}
+
+fn check_cuts(mut p: Peer, batch: wire.PublishedBatch, step: Step, mut count: Counts) {
+    let Some(version) = step.version else {
+        fail("missing delivery version")
+    }
+    assert(batch.version == Some(version))
+    for group in batch.groups {
+        apply_group(mut p, group, version)
+    }
+    let Some(cuts) = step.cuts else {
+        fail("missing Store cuts")
+    }
+    for cut in cuts {
+        let i = sub(p, cut.sub)
+        let changed = replace(mut p.subs[i].changed, None)
+        let Some(image) = p.subs[i].image else {
+            fail("cut without image")
+        }
+        if changed != Some(cut.complete)
+            || list.len(image.rows) != cut.rows
+            || digest(image) != cut.digest {
+            fail("Store cut mismatch at version \(version), subscription \(cut.sub)")
+        }
+        count.cuts += 1
+    }
+    for item in p.subs {
+        assert(item.changed == None)
+    }
+}
+
+fn check_fates(mut p: Peer, actual: List[wire.Fate], step: Step, mut count: Counts) {
+    let Some(fates) = step.fates else {
+        fail("missing expected fates")
+    }
+    let Some(version) = step.version else {
+        fail("missing delivery version")
+    }
+    assert(list.len(actual) == list.len(fates))
+    let pending = kernel.pending(p.client)
+    for i in 0 .. list.len(fates) {
+        let expected = view fates[i]
+        let index = binding(p, wire.StreamId(t: expected.t, n: expected.n), expected.p)
+        let settled = std.list.remove(mut p.calls, index)
+        let intent = view settled.intent
+        let outcome: wire.Outcome = decode(expected.outcome)
+        if actual[i].intent != intent || actual[i].outcome != Runner(take outcome, version) {
+            fail("Fate mismatch at version \(version), position \(expected.n)/\(expected.p)")
+        }
+        for item in pending {
+            assert(item.intent != intent)
+        }
+        count.fates += 1
+    }
+}
+
+fn invalidate(mut p: Peer, gap: wire.PublishedGap) {
+    assert(list.len(gap.handles) == 0)
+    for i in 0 .. list.len(p.subs) {
+        p.subs[i].image = None
+        p.subs[i].reset = true
+    }
+}
+
+fn check_unit(mut p: Peer, unit: wire.Publication, step: Step, mut count: Counts) {
+    match unit {
+        Batch(batch) => {
+            assert(step.unit == Some("batch"))
+            check_cuts(mut p, batch, step, mut count)
+            check_fates(mut p, batch.fates, step, mut count)
+        },
+        Gap(gap) => {
+            if let Some(_) = step.lose {
+                assert(list.len(gap.fates) == 0)
+                invalidate(mut p, gap)
+                return
+            }
+            assert(step.unit == Some("gap"))
+            let Some(ends) = step.ends else {
+                fail("missing invalidated subscriptions")
+            }
+            assert(list.len(ends) == list.len(p.subs))
+            for id in ends {
+                let i = sub(p, id)
+                assert(std.list.remove(mut p.sent, 0) == Unsubscribe(p.subs[i].instance))
+            }
+            invalidate(mut p, gap)
+            check_fates(mut p, gap.fates, step, mut count)
+        },
+        Ended(end) => {
+            assert(step.unit == Some("ended") && list.len(end.fates) == 0)
+            let Some(id) = step.sub else {
+                fail("missing ended subscription")
+            }
+            let Some(hex) = step.outcome else {
+                fail("missing terminal outcome")
+            }
+            let i = sub(p, id)
+            let ended = std.list.remove(mut p.subs, i)
+            assert(end.reason == Subscription(ended.handle, decode(hex)))
+        },
+        _ => fail("unexpected publication"),
+    }
+}
+
+fn replay(mut p: Peer, step: Step, mut count: Counts) {
+    if step.open == Some(true) {
+        open_peer(mut p)
+        return
+    }
+    if let Some(hex) = step.up {
+        upstream(mut p, decode(hex))
+        return
+    }
+    if let Some(code) = step.lose {
+        let attempt = p.attempt
+        assert(drive(mut p, Lost(attempt, code)) == None)
+    } else {
+        let Some(hex) = step.down else {
+            fail("missing Runner output")
+        }
+        let frame = translate(p, decode(hex))
+        receive(mut p, take frame)
+    }
+    let Some(Page(page)) = drive(mut p, Host(Pull(budget()))) else {
+        fail("missing publication")
+    }
+    check_unit(mut p, page.unit, step, mut count)
+    assert(drive(mut p, Host(Release(page.id))) == None)
+    assert(drive(mut p, Host(Pull(budget()))) == Some(Empty))
+}
+
+pub fn main(input: Stdin, out: Stdout) -> Result[(), Exit] waits {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.io.read_all(input, mut raw))
+    let format: std.json.Format[Corpus] = result.unwrap(std.json.interop(RejectUnknown))
+    let corpus = result.unwrap(std.json.decode_typed(format, take raw, 16777216))
+    assert(corpus.contract == "hirsel.client.corpus.v1" && list.len(corpus.cases) == 6)
+    let mut total = Counts(cuts: 0, fates: 0)
+    for test in corpus.cases {
+        let mut a = peer()
+        let mut b = peer()
+        let mut count = Counts(cuts: 0, fates: 0)
+        result.unwrap(stdout.write(out, "Replay \(test.name)\n"))
+        for step in test.steps {
+            if step.peer == "a" {
+                replay(mut a, step, mut count)
+            } else {
+                assert(step.peer == "b")
+                replay(mut b, step, mut count)
+            }
+        }
+        assert(list.len(a.calls) == 0 && list.len(b.calls) == 0)
+        assert(list.len(a.sent) == 0 && list.len(b.sent) == 0)
+        assert(list.len(kernel.pending(a.client)) == 0 && list.len(kernel.pending(b.client)) == 0)
+        result
+            .unwrap(stdout.write(
+            out, "PASS \(test.name) \(count.cuts) cuts \(count.fates) fates\n",
+        ))
+        total.cuts += count.cuts
+        total.fates += count.fates
+    }
+    assert(total.cuts == 47 && total.fates == 325)
+    Ok(())
+}
