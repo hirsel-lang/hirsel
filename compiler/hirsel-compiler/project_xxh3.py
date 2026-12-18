@@ -48,10 +48,8 @@ def project():
             if "R_X86_64" in subprocess.check_output(["readelf", "-r", obj], text=True):
                 raise ValueError(f"{name} requires a relocation")
             subprocess.run(["objcopy", "-O", "binary", "-j", ".text", obj, raw], check=True)
-            data = raw.read_bytes().hex().upper()
-            lines.append("        hex([")
-            lines.extend(f'            "{data[i:i+80]}",' for i in range(0, len(data), 80))
-            lines.append("        ]),")
+            code = "".join(f"\\x{b:02x}" for b in raw.read_bytes())
+            lines.append(f'        b"{code}",')
     lines.extend(["    ]", "}", ""])
     return emit(HERE / "native_xxh3.hirsel", "\n".join(lines), "project_xxh3.py")
 

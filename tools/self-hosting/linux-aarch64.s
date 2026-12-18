@@ -1,0 +1,809 @@
+// Direct arguments x0..x5, results x0 and x2, status x1. x28 is the budget.
+// The immutable header range ends below 4 MiB. Keep writable state on
+// the next 64 KiB boundary even on kernels with smaller pages.
+.equ STATE, 0x400000
+.macro finish
+    mov x1, #0
+    ret
+.endm
+
+.section .text.start,"ax"
+    brk #2
+    add x16, x16, #0
+    sub x25, x1, #8
+    ldr x9, [x25]
+    cmp x9, w0, uxtw
+    b.ne .Lrefused
+    mov x19, x16
+    ldr x20, .Lconfig
+    mov x0, #0x100000
+    mov x1, #0x310000
+    mov x2, #3
+    mov x3, #34
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    cmp x0, #0x100000
+    b.ne .Lrefused
+    mov x21, #STATE
+    sub x21, x21, #4096
+    ldr x22, [x19], #8
+    sub x22, x21, x22
+.Lheaders:
+    cmp x21, x22
+    b.eq .Lgrants
+    ldp w9, w10, [x19], #8
+    stp x9, x10, [x21, #-16]!
+    str x19, [x21, #-8]!
+    add x19, x19, x9
+    add x19, x19, #7
+    and x19, x19, #-8
+    b .Lheaders
+.Lgrants:
+    mov x9, #0x100000
+    and x10, x20, #-8
+    cbz x10, .Lseed
+1:  ldr x11, [x19], #8
+    str x11, [x9], #8
+    subs x10, x10, #8
+    b.ne 1b
+.Lseed:
+    tbz x20, #1, .Lseal
+    mov x0, #STATE
+    sub x0, x0, #16
+    mov x1, #16
+    mov x2, #0
+    mov x8, #278
+    svc #0
+    cmp x0, #16
+    mov x0, #7
+    b.ne .Lexit
+.Lseal:
+    mov x0, #0x100000
+    mov x1, #0x300000
+    mov x2, #1
+    mov x8, #226
+    svc #0
+    cbnz x0, .Lrefused
+    // rt_sigaction(SIGPIPE, SIG_IGN)
+    mov x0, #13
+    mov x9, #1
+    stp x9, xzr, [sp, #-32]!
+    stp xzr, xzr, [sp, #16]
+    mov x1, sp
+    mov x2, #0
+    mov x3, #8
+    mov x8, #134
+    svc #0
+    add sp, sp, #32
+    mov x0, x25
+    mov x28, #-1
+    .inst 0x94000000
+    cbnz x1, .Luncaught
+    ldr x9, .Lconfig
+    tbz x9, #0, .Lexit
+    cmp x0, #0
+    csel x0, xzr, x2, eq
+.Lexit:
+    mov x8, #94
+    svc #0
+.Lrefused:
+    mov x0, #103
+    b .Lexit
+.Luncaught:
+    lsr x9, x1, #8
+    and x10, x1, #255
+    adr x1, .Lcauses
+1:  ldrb w2, [x1], #1
+    subs x10, x10, #1
+    b.eq .Lreport
+    add x1, x1, x2
+    b 1b
+.Lreport:
+    mov x0, #2
+    mov x8, #64
+    svc #0
+    cmn x0, #4
+    b.eq .Lreport
+    cmp x0, #0
+    b.le .Lfailed
+    add x1, x1, x0
+    subs x2, x2, x0
+    b.ne .Lreport
+    cbz x9, .Lfailed
+    ldr w2, [x9]
+    add x1, x9, #4
+    mov x9, #0
+    b .Lreport
+.Lfailed:
+    mov x0, #101
+    b .Lexit
+.Lcauses:
+    .ascii "\010Overflow\011OutOfTime\006Bounds\006Unwrap\004Fail\004Fail\010Capacity\010Division"
+    .balign 8, 0
+.Lconfig:
+    // The aligned grant byte count, with program and seed flags in bits 0 and 1.
+    .quad 0
+
+// x0 = payload size, x1 = logical charge for maps. x19..x27 survive.
+// Rounded payloads through 2048 use 16-byte classes, larger ones powers of two.
+.macro allocate denied, map=0
+    adds x6, x0, #15
+    b.cs \denied
+    and x6, x6, #-16
+    .if \map
+        mov x7, x1
+    .else
+        mov x7, x6
+    .endif
+    mov x9, #STATE
+    ldr x10, [x9, #24]
+    adds x10, x10, x7
+    b.cs \denied
+    mov x11, x6
+    lsr x12, x6, #4
+    cmp x6, #2048
+    b.ls .Lclass\@
+    mov x11, #4096
+    mov x12, #129
+.Ldouble\@:
+    cmp x11, x6
+    b.hs .Lclass\@
+    adds x11, x11, x11
+    b.cs \denied
+    add x12, x12, #1
+    b .Ldouble\@
+.Lclass\@:
+    add x13, x9, x12, lsl #3
+    ldr x0, [x13, #64]
+    cbz x0, .Lbump\@
+    ldr x14, [x0, #8]
+    str x14, [x13, #64]
+    add x13, x0, #16
+    mov x14, x6
+    cbz x14, .Lcommit\@
+.Lclear\@:
+    stp xzr, xzr, [x13], #16
+    subs x14, x14, #16
+    b.ne .Lclear\@
+    b .Lcommit\@
+.Lbump\@:
+    ldp x0, x13, [x9]
+    add x14, x11, #16
+    adds x15, x14, x0
+    b.cs \denied
+    cmp x15, x13
+    b.ls .Lfit\@
+    mov x0, #0
+    mov x1, #67108864
+    cmp x14, x1
+    csel x1, x14, x1, hi
+    mov x2, #3
+    mov x3, #0x4022
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    cmn x0, #4095
+    b.cs \denied
+    add x13, x0, x1
+    str x13, [x9, #8]
+    add x15, x0, x14
+.Lfit\@:
+    str x15, [x9]
+.Lcommit\@:
+    ldr x13, [x9, #40]
+    orr x12, x12, x13
+    stp x12, x7, [x0], #16
+    str x10, [x9, #24]
+.endm
+
+// Refund to the nearest still-open payer at or before the block's epoch.
+.macro release
+    cbz x0, .Ldone\@
+    sub x0, x0, #16
+    ldp x2, x3, [x0]
+    mov x4, #STATE
+    add x5, x4, #24
+    ldr x6, [x4, #32]
+.Lpayer\@:
+    cbz x6, .Lrefund\@
+    ldr x7, [x6, #16]
+    cmp x2, x7
+    b.hs .Lrefund\@
+    mov x5, x6
+    ldr x6, [x6, #8]
+    b .Lpayer\@
+.Lrefund\@:
+    ldr x7, [x5]
+    subs x7, x7, x3
+    csel x7, x7, xzr, hs
+    str x7, [x5]
+    and x2, x2, #255
+    add x4, x4, x2, lsl #3
+    ldr x3, [x4, #64]
+    stp x2, x3, [x0]
+    str x0, [x4, #64]
+.Ldone\@:
+.endm
+
+.macro capacity
+    mov x1, #7
+    ret
+.endm
+
+.section .text.list_new,"ax"
+    mov x0, #24
+    allocate 9f
+    finish
+9:  capacity
+
+.section .text.map_alloc,"ax"
+    allocate 9f, 1
+    finish
+9:  capacity
+
+.section .text.free,"ax"
+    release
+    mov x0, #0
+    finish
+
+.section .text.free_list,"ax"
+    cbz x0, 1f
+    mov x19, x0
+    ldr x0, [x0]
+    release
+    mov x0, x19
+    release
+1:  mov x0, #0
+    finish
+
+.section .text.list_reserve,"ax"
+    mov x19, x0
+    ldp x3, x4, [x0, #8]
+    adds x20, x3, x2
+    b.cs 9f
+    mul x21, x3, x1
+    cmp x20, x4
+    b.ls 3f
+    adds x22, x4, x4
+    b.cs 9f
+    cmp x22, x20
+    csel x22, x20, x22, lo
+    mov x5, #8
+    cmp x22, #8
+    csel x22, x5, x22, lo
+    umulh x5, x22, x1
+    cbnz x5, 9f
+    mul x0, x22, x1
+    allocate 9f
+    mov x23, x0
+    ldr x0, [x19]
+    mov x1, #0
+    cbz x21, 2f
+1:  ldrb w2, [x0, x1]
+    strb w2, [x23, x1]
+    add x1, x1, #1
+    cmp x1, x21
+    b.lo 1b
+2:  release
+    str x23, [x19]
+    str x22, [x19, #16]
+3:  str x20, [x19, #8]
+    ldr x0, [x19]
+    add x0, x0, x21
+    finish
+9:  capacity
+
+.section .text.arg_text,"ax"
+    ldr x2, [x0]
+    adds x1, x1, #1
+    b.cs 4f
+    cmp x1, x2
+    b.hs 4f
+    add x0, x0, #8
+    ldr x19, [x0, x1, lsl #3]
+    mov x20, #0
+1:  ldrb w3, [x19, x20]
+    cbz w3, 2f
+    add x20, x20, #1
+    b 1b
+2:  mov x0, #24
+    allocate 9f
+    mov x21, x0
+    mov x0, x20
+    allocate 8f
+    stp x0, x20, [x21]
+    str x20, [x21, #16]
+    mov x1, #0
+    cbz x20, 5f
+3:  ldrb w2, [x19, x1]
+    strb w2, [x0, x1]
+    add x1, x1, #1
+    cmp x1, x20
+    b.lo 3b
+5:  mov x0, x21
+    finish
+4:  mov x0, #0
+    finish
+8:  mov x0, x21
+    release
+9:  capacity
+
+.section .text.list_at,"ax"
+    ldp x3, x4, [x0]
+    cmp x1, x4
+    b.hs 1f
+    madd x0, x1, x2, x3
+    finish
+1:  mov x0, #0
+    mov x1, #3
+    ret
+
+.section .text.narrow,"ax"
+    cmp x0, x1
+    cset x1, hi
+    csel x0, xzr, x0, hi
+    ret
+
+.section .text.same_bytes,"ax"
+    ldp x3, x4, [x0]
+    ldp x5, x6, [x1]
+    cmp x4, x6
+    b.ne 3f
+    mul x2, x4, x2
+    cbz x2, 2f
+1:  ldrb w6, [x3], #1
+    ldrb w7, [x5], #1
+    cmp w6, w7
+    b.ne 3f
+    subs x2, x2, #1
+    b.ne 1b
+2:  mov x0, #1
+    finish
+3:  mov x0, #0
+    finish
+
+.section .text.move_bytes,"ax"
+    cbz x2, 3f
+    cmp x0, x1
+    b.hi 2f
+1:  ldrb w3, [x1], #1
+    strb w3, [x0], #1
+    subs x2, x2, #1
+    b.ne 1b
+    b 3f
+2:  subs x2, x2, #1
+    ldrb w3, [x1, x2]
+    strb w3, [x0, x2]
+    b.ne 2b
+3:  finish
+
+.section .text.utf8_valid,"ax"
+    ldp x1, x2, [x0]
+1:  cbz x2, 8f
+    ldrb w3, [x1], #1
+    sub x2, x2, #1
+    tbz w3, #7, 1b
+    cmp w3, #0xc2
+    b.lo 9f
+    cmp w3, #0xf4
+    b.hi 9f
+    mov w4, #1
+    cmp w3, #0xe0
+    cinc w4, w4, hs
+    cmp w3, #0xf0
+    cinc w4, w4, hs
+    subs x2, x2, x4
+    b.lo 9f
+    // Exclude overlong encodings, surrogates and values above U+10FFFF.
+    mov w5, #0x80
+    mov w6, #0xbf
+    cmp w3, #0xe0
+    b.ne 2f
+    mov w5, #0xa0
+2:  cmp w3, #0xed
+    b.ne 3f
+    mov w6, #0x9f
+3:  cmp w3, #0xf0
+    b.ne 4f
+    mov w5, #0x90
+4:  cmp w3, #0xf4
+    b.ne 5f
+    mov w6, #0x8f
+5:  ldrb w7, [x1], #1
+    cmp w7, w5
+    b.lo 9f
+    cmp w7, w6
+    b.hi 9f
+    mov w5, #0x80
+    mov w6, #0xbf
+    subs w4, w4, #1
+    b.ne 5b
+    b 1b
+8:  mov x0, #1
+    finish
+9:  mov x0, #0
+    finish
+
+.section .text.hex_bytes,"ax"
+    cbz x2, 2f
+1:  ldrb w3, [x1], #1
+    lsr w4, w3, #4
+    and w3, w3, #15
+    .irp r, w4, w3
+        add w5, \r, #48
+        add w6, \r, #87
+        cmp \r, #10
+        csel w5, w5, w6, lo
+        strb w5, [x0], #1
+    .endr
+    subs x2, x2, #1
+    b.ne 1b
+2:  finish
+
+.macro write_all
+    ldp x1, x2, [x1]
+    mov x4, #0
+    mov x0, #0
+    cbz x2, 3f
+1:  mov w0, w3
+    mov x8, #64
+    svc #0
+    cmn x0, #4
+    b.eq 1b
+    tbnz x0, #63, 3f
+    cbz x0, 2f
+    add x4, x4, x0
+    add x1, x1, x0
+    subs x2, x2, x0
+    b.ne 1b
+    mov x0, #0
+    b 3f
+2:  mov x0, #-5
+3:  mov x2, x4
+    finish
+.endm
+
+.section .text.write_bytes,"ax"
+    mov w3, w1
+    mov x1, x0
+    write_all
+
+.section .text.file_write,"ax"
+    tbz x0, #33, 4f
+    mov w3, w0
+    write_all
+4:  mov x0, #-13
+    mov x2, #0
+    finish
+
+.macro read_spare file
+    ldp x4, x5, [x1]
+    mov x6, x1
+    ldr x2, [x1, #16]
+    add x1, x4, x5
+    subs x2, x2, x5
+    b.eq 2f
+1:  mov w0, w3
+    mov x8, #63
+    svc #0
+    .if \file
+        cmn x0, #4
+        b.eq 1b
+    .endif
+    tbnz x0, #63, 3f
+    add x5, x5, x0
+    str x5, [x6, #8]
+    b 3f
+2:  .if \file
+        mov x0, #-28
+    .else
+        mov x0, #0
+    .endif
+3:  finish
+.endm
+
+.section .text.read_stdin,"ax"
+    mov x1, x0
+    mov x3, #0
+    read_spare 0
+
+.section .text.file_read,"ax"
+    tbz x0, #32, 4f
+    mov w3, w0
+    read_spare 1
+4:  mov x0, #-13
+    finish
+
+.section .text.file_close,"ax"
+    mov w0, w0
+    mov x8, #57
+    svc #0
+    finish
+
+.section .text.file_stat,"ax"
+    mov w0, w0
+    mov x9, x1
+    mov x8, #80
+    svc #0
+    cbnz x0, 1f
+    // lower.file_stat reads mode at byte 24. arm64 stat has it at 16.
+    ldr w2, [x9, #16]
+    str x2, [x9, #24]
+1:  finish
+
+.section .text.dir_grant,"ax"
+    mov x9, x1
+    ldr x1, [x0]
+    mov x0, #-100
+    mov x10, #0x280000
+    orr x10, x10, #0x4000
+    stp x10, xzr, [sp, #-32]!
+    str xzr, [sp, #16]
+    mov x2, sp
+    mov x3, #24
+    mov x8, #437
+    svc #0
+    add sp, sp, #32
+    tbnz x0, #63, 1f
+    orr x0, x0, x9
+    finish
+1:  mov x0, #103
+    mov x8, #94
+    svc #0
+
+.section .text.dir_open,"ax"
+    mov x9, x2
+    and x10, x0, #0x100000000
+    mov w0, w0
+    mov x11, #0x80000
+    mov x12, #0
+    cbz x9, .Lpath
+    cmp x9, #8
+    b.eq .Ldirectory
+    cmp x9, #9
+    b.eq .Lmetadata
+    cbnz x10, .Ldenied
+    mov x12, #438
+    cmp x9, #1
+    b.eq .Lwrite
+    cmp x9, #2
+    b.eq .Lappend
+    cmp x9, #3
+    b.eq .Lexclusive
+    cmp x9, #4
+    b.eq .Lboth
+    cmp x9, #5
+    b.ne .Lunsupported
+    orr x11, x11, #0x100000
+    orr x11, x11, #0x1000
+.Lwrite:
+    add x11, x11, #0x241
+    b .Lpath
+.Lappend:
+    add x11, x11, #0x441
+    b .Lpath
+.Lexclusive:
+    add x11, x11, #0xc1
+    b .Lpath
+.Lboth:
+    add x11, x11, #0x42
+    b .Lpath
+.Ldirectory:
+    orr x11, x11, #0x4000
+.Lmetadata:
+    orr x11, x11, #0x200000
+    orr x11, x11, #0x8000
+.Lpath:
+    ldp x4, x5, [x1]
+    cmp x5, #4096
+    b.hs .Llong
+    sub sp, sp, #32
+    stp x11, x12, [sp]
+    mov x3, #10  // RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
+    str x3, [sp, #16]
+    mov x2, sp
+    sub sp, sp, #4096
+    mov x1, sp
+    mov x6, #0
+    mov x7, #0
+1:  cmp x6, x5
+    b.eq 4f
+    ldrb w3, [x4, x6]
+    cbz w3, 5f
+    strb w3, [x1, x6]
+    add x6, x6, #1
+    cmp w3, #47
+    b.eq 3f
+    cmp w3, #46
+    b.ne 2f
+    add x7, x7, #1
+    b 1b
+2:  mov x7, #3
+    b 1b
+3:  cmp x7, #3
+    b.lo 5f
+    mov x7, #0
+    b 1b
+4:  cmp x7, #3
+    b.lo 5f
+    strb wzr, [x1, x6]
+    mov x3, #24
+    mov x8, #437
+    svc #0
+    add sp, sp, #4096
+    add sp, sp, #32
+    tbnz x0, #63, .Ldone
+    cmp x9, #8
+    b.eq .Lrights
+    cmp x9, #9
+    b.eq .Ldone
+    mov x10, #0x100000000
+    cbz x9, .Lrights
+    mov x10, #0x200000000
+    cmp x9, #4
+    b.ne .Lrights
+    orr x10, x10, #0x100000000
+.Lrights:
+    orr x0, x0, x10
+.Ldone:
+    finish
+5:  add sp, sp, #4096
+    add sp, sp, #32
+.Ldenied:
+    mov x0, #-13
+    finish
+.Llong:
+    mov x0, #-36
+    finish
+.Lunsupported:
+    mov x0, #-95
+    finish
+
+// A state word occupies eight bytes in the Direct inline ABI.
+.section .text.sha256_blocks,"ax"
+    sub sp, sp, #256
+.Lblock:
+    cbz x2, .Lcompressed
+    mov x3, sp
+    mov w4, #16
+1:  ldr w5, [x1], #4
+    rev w5, w5
+    str w5, [x3], #4
+    subs w4, w4, #1
+    b.ne 1b
+    mov w4, #48
+2:  ldr w5, [x3, #-60]
+    ldr w6, [x3, #-8]
+    ror w7, w5, #7
+    eor w7, w7, w5, ror #18
+    eor w7, w7, w5, lsr #3
+    ror w8, w6, #17
+    eor w8, w8, w6, ror #19
+    eor w8, w8, w6, lsr #10
+    ldr w5, [x3, #-64]
+    ldr w6, [x3, #-28]
+    add w5, w5, w6
+    add w7, w7, w8
+    add w5, w5, w7
+    str w5, [x3], #4
+    subs w4, w4, #1
+    b.ne 2b
+    ldp x9, x10, [x0]
+    ldp x11, x12, [x0, #16]
+    ldp x13, x14, [x0, #32]
+    ldp x15, x16, [x0, #48]
+    mov x3, sp
+    adr x4, .Lrounds
+    mov w17, #64
+3:  ror w5, w13, #6
+    eor w5, w5, w13, ror #11
+    eor w5, w5, w13, ror #25
+    eor w6, w14, w15
+    and w6, w6, w13
+    eor w6, w6, w15
+    add w5, w5, w6
+    add w5, w5, w16
+    ldr w7, [x3], #4
+    ldr w8, [x4], #4
+    add w7, w7, w8
+    add w5, w5, w7
+    ror w6, w9, #2
+    eor w6, w6, w9, ror #13
+    eor w6, w6, w9, ror #22
+    and w7, w9, w10
+    eor w8, w9, w10
+    and w8, w8, w11
+    orr w7, w7, w8
+    add w6, w6, w7
+    mov w16, w15
+    mov w15, w14
+    mov w14, w13
+    add w13, w12, w5
+    mov w12, w11
+    mov w11, w10
+    mov w10, w9
+    add w9, w5, w6
+    subs w17, w17, #1
+    b.ne 3b
+    .irp r,9,10,11,12,13,14,15,16
+        ldr w5, [x0, #8*(\r-9)]
+        add w5, w5, w\r
+        str x5, [x0, #8*(\r-9)]
+    .endr
+    sub x2, x2, #1
+    b .Lblock
+.Lcompressed:
+    add sp, sp, #256
+    mov x0, #0
+    finish
+.Lrounds:
+    .word 0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5
+    .word 0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174
+    .word 0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da
+    .word 0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967
+    .word 0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85
+    .word 0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070
+    .word 0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3
+    .word 0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+
+.section .text.sha256,"ax"
+    sub sp, sp, #80
+    str x30, [sp, #72]
+    ldp x19, x20, [x0]
+    adds x21, x20, #72
+    b.cs 9f
+    and x21, x21, #-64
+    adds x0, x21, #32
+    b.cs 9f
+    allocate 9f
+    str x0, [sp, #64]
+    mov x1, #0
+    cbz x20, 2f
+1:  ldrb w2, [x19, x1]
+    strb w2, [x0, x1]
+    add x1, x1, #1
+    cmp x1, x20
+    b.lo 1b
+2:  mov w3, #128
+    strb w3, [x0, x20]
+    lsl x3, x20, #3
+    rev x3, x3
+    add x4, x0, x21
+    str x3, [x4, #-8]
+    adr x3, .Linitial
+    mov x4, #0
+3:  ldr w5, [x3, x4, lsl #2]
+    str x5, [sp, x4, lsl #3]
+    add x4, x4, #1
+    cmp x4, #8
+    b.lo 3b
+    mov x1, x0
+    mov x0, sp
+    lsr x2, x21, #6
+    .inst 0x94000000
+    mov x0, #32
+    allocate 8f
+    mov x19, x0
+    mov x4, #0
+4:  ldr x5, [sp, x4, lsl #3]
+    rev w5, w5
+    str w5, [x19, x4, lsl #2]
+    add x4, x4, #1
+    cmp x4, #8
+    b.lo 4b
+    ldr x0, [sp, #64]
+    release
+    mov x0, x19
+    ldr x30, [sp, #72]
+    add sp, sp, #80
+    finish
+8:  ldr x0, [sp, #64]
+    release
+9:  ldr x30, [sp, #72]
+    add sp, sp, #80
+    capacity
+.Linitial:
+    .word 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19

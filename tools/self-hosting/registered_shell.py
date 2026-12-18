@@ -189,16 +189,17 @@ def check_capabilities(compiler, kit, work):
         raise SystemExit(f"moved grant root was not refused: {refused}")
 
 
-def task_program(driver, work, name, source, grants="", policy=None):
+def task_program(driver, work, name, source, grants="", policy=None, *, function="main"):
     package = work / name
     package.mkdir()
     if policy is not None:
         (package / "profiles.hcfg").write_text(policy)
+    entry = "" if function == "main" else f'function: Some("{function}"), '
     (package / "hirsel.hcfg").write_text(f"""pkg_v1.Package(
     name: "local/{name}", version: "1.0.0", min_hirsel: "0.6.0",
     charge: ChargeV1, sources: [("main.hirsel", "main")],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
-    program: Some(Program(module: Some("main"), grants: Some([{grants}]))),
+    program: Some(Program(module: Some("main"), {entry}grants: Some([{grants}]))),
 )
 """)
     (package / "main.hirsel").write_bytes(source)
@@ -279,10 +280,89 @@ pub fn main(d: Dir) -> Result[(), Exit] waits {
         raise SystemExit("\n".join(differences))
 
 
+def check_entry_targets(driver, compiler, x86, arm, work, arm_runner):
+    def paired(name, source, authority, grants, cases, wrapper=b""):
+        reference = task_program(driver, work, name, source + wrapper, authority,
+                                 function="run" if wrapper else "main")
+        units = [(f"local/{name}@1/main.hirsel", source)]
+        native = standalone(compiler, x86, units, grants, work / (name + "-x86"))
+        other = standalone(compiler, arm, units, grants, work / (name + "-arm"))
+        for args, data, status, out, err in cases:
+            def observe(command):
+                return subprocess.run([*command, *args], input=data, cwd=work, capture_output=True)
+
+            oracle = observe([reference])
+            expect(oracle, status, out, err)
+            for command in ([native], [*arm_runner, other]):
+                expect(observe(command), oracle.returncode, oracle.stdout, oracle.stderr)
+
+    # PROG-3 requires a Result entry. Keep the scalar body intact in the reference package.
+    paired("plain", b"fn main() -> i64 { 0 }\n", "", [], [([], b"", 0, b"", b"")], b"""
+pub fn run() -> Result[(), Exit] {
+    if main() == 0 { Ok(()) } else { Error(Exit(status: 1)) }
+}
+""")
+    paired("entry_site", b"""fn quotient(x: i64) -> i64 { 42 / x }
+pub fn main() -> Result[(), Exit] {
+    let _ = quotient(0)
+    Ok(())
+}
+""", "", [], [([], b"", 101, b"", b"Division at local/entry_site@1/main.hirsel:1:30\n")])
+    paired("stdio", b"""pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let Some(tag) = args.get(argv, 0) else { return Error(Exit(status: 64)) }
+    stderr.write(err, tag) ?=> |_| Exit(status: 73)
+    let mut buf: Bytes = list.with_capacity(17)
+    loop {
+        list.clear(mut buf)
+        let n = stdin.read(input, mut buf, Never) ?=> |_| Exit(status: 74)
+        if n == 0 { break }
+        stdout.write_bytes(out, buf) ?=> |_| Exit(status: 75)
+    }
+    Ok(())
+}
+""", "Stdin, Stdout, Stderr", [], [
+        (["echo"], bytes(range(256)), 0, bytes(range(256)), b"echo"),
+        ([], b"", 64, b"", b""),
+    ])
+    root = work / "readonly"
+    root.mkdir()
+    (root / "value").write_bytes(b"registered\n")
+    (work / "outside").write_bytes(b"private\n")
+    (root / "escape").symlink_to("../outside")
+    paired("read_dir", b"""pub fn main(d: Dir, out: Stdout) -> Result[(), Exit] waits {
+    let Error(Denied) = host.open(d, "value", Write) else { return Error(Exit(status: 65)) }
+    let Error(Denied) = host.open(d, "escape", Read) else { return Error(Exit(status: 66)) }
+    let Ok(meta) = host.stat(d, "value") else { return Error(Exit(status: 71)) }
+    let File = meta.kind else { return Error(Exit(status: 74)) }
+    assert(meta.size == 11)
+    let Ok(take f) = host.open(d, "value", Read) else { return Error(Exit(status: 67)) }
+    let mut file = take f
+    let Error(refused) = host.write(mut file, b"wrong") else { return Error(Exit(status: 72)) }
+    let Denied = refused.error else { return Error(Exit(status: 73)) }
+    assert(refused.written == 0)
+    let mut buf: Bytes = list.with_capacity(32)
+    let Ok(11) = host.read(mut file, mut buf) else { return Error(Exit(status: 68)) }
+    host.close(take file) ?=> |_| Exit(status: 69)
+    stdout.write_bytes(out, buf) ?=> |_| Exit(status: 70)
+    Ok(())
+}
+""", 'ReadOnlyDir("readonly"), Stdout', ["--grant", "ReadOnlyDir=readonly"],
+           [([], b"", 0, b"registered\n", b"")])
+    if (root / "value").read_bytes() != b"registered\n" or (work / "outside").read_bytes() != b"private\n":
+        raise SystemExit("read-only access changed a file")
+
+    shell, pin = arm
+    source = b"fn main(c: Clock) -> Result[(), Exit] { Ok(()) }\n"
+    refused = subprocess.run([compiler, "standalone", "--shell", str(len(shell)), "--descriptor", pin,
+                              "--grant", "Clock", f"main:{len(source)}"], input=shell + source, capture_output=True)
+    expect(refused, 70, b"", b"unsupported AArch64 entry capability\n")
+
+
 def check_task_targets(driver, compiler, work, arm_runner):
     """Run the same Cranelift laws against both registered Linux shell images."""
     x86 = registered_shell(work)
     arm = registered_shell(work, "aarch64")
+    check_entry_targets(driver, compiler, x86, arm, work, arm_runner)
     check_task_graphs(driver, compiler, x86, work, arm=arm, arm_runner=arm_runner)
 
 

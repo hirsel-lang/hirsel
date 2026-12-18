@@ -55,6 +55,7 @@ pub type Op: key =
     | Call(member.Symbol)
     | TaskEntry(u32)
     | TaskSite(u64)
+    | Site(u32)
     // `rd` = word `index` of the constant pool: `adrp rd` then `ldr rd, [rd, #lo12]`.
     | Pool(rd: u8, index: u64)
     // Float register `ft` = the constant `name`, the single or double at word `index` of
@@ -81,6 +82,7 @@ pub type Plan {
     params: List[ir.Range],
     homes: List[machine.Loc],
     pool: List[u64],
+    sites: List[String],
     frame: u64,
     status: u64,
 }
@@ -248,6 +250,8 @@ pub fn encode(p: Plan, id: u32, revision: u64) -> Result[member.Member, EncodeFa
     let mut returns: List[u64] = list.new()
     let mut fails: List[member.FailSite] = list.new()
     let pool = member.Pool(id)
+    let mut records: Bytes = []
+    let mut offsets: Map[u32, u64] = map.new()
     for i in 0u64 .. list.len(p.blocks) {
         placed(aarch64.bind(mut a, labels[i]), i, 0)?
         let blk = view p.blocks[i]
@@ -309,8 +313,7 @@ pub fn encode(p: Plan, id: u32, revision: u64) -> Result[member.Member, EncodeFa
                         list.push(mut a.words, w)
                     }
                 }
-                TaskSite(site) => {
-                    if site >> 56 != 0 { return Error(Shape(block: i, op: j)) }
+                TaskSite(_) | Site(_) => {
                     let slot = sp_offset(p.frame, p.status)
                     let mut load: List[aarch64.Insn] = []
                     aarch64.slot_access(mut load, aarch64.Load, aarch64.IP0, slot)
@@ -318,11 +321,39 @@ pub fn encode(p: Plan, id: u32, revision: u64) -> Result[member.Member, EncodeFa
                     placed(aarch64.emit(mut a, cmp_imm(aarch64.IP0, 256)), i, j)?
                     let skip = aarch64.label(mut a)
                     placed(aarch64.branch(mut a, aarch64.IfCond(aarch64.Hs), skip), i, j)?
-                    let Ok(take bits) = aarch64.constant(aarch64.IP1, site << 8) else {
-                        return Error(Shape(block: i, op: j))
+                    let mut store: List[aarch64.Insn] = []
+                    if let TaskSite(site) = blk.ops[j] {
+                        if site >> 56 != 0 { return Error(Shape(block: i, op: j)) }
+                        let Ok(take bits) = aarch64.constant(aarch64.IP1, site << 8) else {
+                            return Error(Shape(block: i, op: j))
+                        }
+                        store = take bits
+                        list.push(mut store, reg3(aarch64.Add, aarch64.IP0, aarch64.IP0, aarch64.IP1))
+                    } else {
+                        let Site(key) = blk.ops[j] else { return Error(Shape(block: i, op: j)) }
+                        if key == 0 || int.widen(key) > list.len(p.sites) {
+                            return Error(Shape(block: i, op: j))
+                        }
+                        let offset = match option.copied(map.get(offsets, key)) {
+                            Some(pos) => pos,
+                            None => {
+                                let pos = list.len(p.pool) * 8 + list.len(records)
+                                let suffix = " at \(p.sites[int.widen(key) - 1])\n"
+                                list.put_word_le(mut records, int.narrow::[u64, u32](string.byte_len(suffix)))
+                                list.append(mut records, string.as_bytes(suffix))
+                                map.insert(mut offsets, key, pos)
+                                pos
+                            }
+                        }
+                        let pc = list.len(a.words) * 4
+                        list.push(mut refs, data_ref(member.Page21, pc, int.narrow(offset), pool))
+                        list.push(mut refs, data_ref(member.Low12Add, pc + 4, int.narrow(offset), pool))
+                        list.push(mut store, aarch64.Adrp(rd: aarch64.IP1, pages: 0))
+                        list.push(mut store, aarch64.ArithImm(op: aarch64.Add, width: aarch64.X64,
+                            rd: aarch64.IP1, rn: aarch64.IP1, imm: 0))
+                        list.push(mut store, aarch64.ArithReg(op: aarch64.Add, width: aarch64.X64,
+                            rd: aarch64.IP0, rn: aarch64.IP0, rm: aarch64.IP1, shift: aarch64.Lsl, amount: 8))
                     }
-                    let mut store = take bits
-                    list.push(mut store, reg3(aarch64.Add, aarch64.IP0, aarch64.IP0, aarch64.IP1))
                     aarch64.slot_access(mut store, aarch64.Store, aarch64.IP0, slot)
                     for insn in store { placed(aarch64.emit(mut a, insn), i, j)? }
                     placed(aarch64.bind(mut a, skip), i, j)?
@@ -407,7 +438,7 @@ pub fn encode(p: Plan, id: u32, revision: u64) -> Result[member.Member, EncodeFa
             role: member.Code,
         ),
     ]
-    if list.len(p.pool) > 0 {
+    if list.len(p.pool) > 0 || list.len(records) > 0 {
         while list.len(code) % 8 != 0 {
             list.push(mut code, 0)
         }
@@ -417,7 +448,8 @@ pub fn encode(p: Plan, id: u32, revision: u64) -> Result[member.Member, EncodeFa
                 list.push(mut code, int.truncate(p.pool[k] >> int.narrow(b * 8)))
             }
         }
-        let size = list.len(p.pool) * 8
+        list.append(mut code, records)
+        let size = list.len(code) - start
         list.push(
             mut sections,
             member.Section(role: member.Data, align: 8, start: start, len: size, zero: 0),
