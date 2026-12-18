@@ -1,4 +1,7 @@
-"""Stage the private launcher with the checked net host and no live grants."""
+"""Run hirsel test on private launch laws, with loopback grants only for --depot.
+
+Pass [--depot] HIRSEL [test flags], or --direct for the offline admission probe.
+"""
 from contextlib import closing
 from pathlib import Path
 import re
