@@ -65,7 +65,41 @@ def registry_probe(laws):
     calls = "".join(f"    let Ok(()) = {name}() else {{ return {code} }}\n"
                     for code, name in enumerate(names, 11))
     return (b"\npub fn test_registry() -> i64 {\n" + calls.encode()
-            + b"    let Ok(()) = refused_depot_install() else { return 16 }\n    exercise()\n}\n")
+            + b"    let Ok(()) = refused_depot_install() else { return 16 }\n"
+            + b"    let Ok(()) = refused_unpaid_install() else { return 17 }\n    exercise()\n}\n")
+
+
+def client_sources():
+    from tools.compiler_cycle.seed import load_bootstrap
+
+    manifest = load_bootstrap()._list
+
+    def sources(name):
+        folder = ROOT / "core" / name
+        rows = manifest((folder / "hirsel.hcfg").read_text(), "sources")
+        for path, module in re.findall(r'\("([^"]+\.hirsel)", "([^"]+)"\)', rows):
+            yield module, folder / path
+
+    yield "core.target", (ROOT / "core/core/target.hirsel").read_bytes()
+    modules = set("""
+        app arc arena base64 bits bitset char check clock codec codec_mismatch codec_sink
+        codec_storage codec_walk config crc32 crc64avro cursor data dns edge_claim file flate
+        float format hex http http1 http_client http_coding http_connection_fields http_date
+        http_diagnostics http_fetch http_multipart http_origin http_range http_request http_writer
+        https int io json json.budget json.glyphs json_scan json_schema key_sink list map media_type
+        net order path path_pattern pem pool rand result rotate router set sha1 sha256 sse stream
+        stream_watch string task telemetry time trace upgrade uri utf8 websocket x509_build x509_key
+        zstd zstd_encode
+    """.split())
+    standard = [(name, path) for name, path in sources("std") if name in modules]
+    if {name for name, _ in standard} != modules:
+        raise Refused("missing client standard module")
+    for name, path in standard:
+        yield "std." + name, path.read_bytes()
+    for name, path in sources("net_client"):
+        yield name, path.read_bytes()
+    yield "client_scope", (OWNER / "registry_route.hirsel").read_bytes()
+    yield "std.http_client", (OWNER / "registry_policy_laws.hirsel").read_bytes()
 
 
 def verify(cache, work):
@@ -112,15 +146,32 @@ def verify(cache, work):
         execute("changed_depot", owner.replace(b"fn activate_depot(", b"fn changed_depot("), None)
         execute("changed_release", owner.replace(b"fn activate_release(", b"fn changed_release("), None)
         execute("changed_place", owner.replace(b"fn activate_place(", b"fn changed_place("), None)
-        # Reach the real paid dispatch with a scheduler that refuses installation.
-        # This checks the capability tuple and Job layout without issuing a grant.
+        # Check the real worker signatures, separately from the executable
+        # admission laws. The isolated development shell cannot supply a run.
         typed = b"\n".join((bundle, owner, laws, paid, paid_laws))
-        entry = (b"pub fn main(t: Tasks, n: Net, c: Clock, r: Random) -> Result[(), Exit] waits { "
-                 b"net_host.depot_check() }\n")
-        dest = work / "paid"
-        result = session.lay_out([*units, ("net_host", typed), ("main", entry)], dest)
-        assert result["rc"] == 70 and not dest.exists(), result
-        assert "Direct client requires authenticated net_rules" in result["stderr"], result
+        dispatch = (OWNER / "client_dispatch.hirsel").read_bytes()
+        checks = (OWNER / "client_dispatch_laws.hirsel").read_bytes()
+        sources = [*client_sources(), ("net_host", typed)]
+        for label, probe_name, binding in (
+            ("absent", "paid_registry_probe", b""),
+            ("registry", "paid_registry_probe", dispatch),
+            ("catalog", "paid_catalog_probe", dispatch),
+        ):
+            entry = (
+                "pub fn main(t: Tasks, n: Net, c: Clock, r: Random) -> Result[(), Exit] waits {\n"
+                "    net_host.depot_check()?\n"
+                f"    net_host.{probe_name}(t, n, c, r)\n"
+                "}\n"
+            ).encode()
+            dest = work / label
+            result = session.lay_out([*sources, ("net_host", binding + checks), ("main", entry)], dest)
+            assert not dest.exists(), result
+            if label == "absent":
+                assert result["rc"] == 65 and "unknown function" in result["stderr"], result
+            else:
+                assert result["rc"] == 70 and result["stderr"] == (
+                    "Direct client requires authenticated net_rules and scheduler attach_net, "
+                    "STEP_PENDING and wake_operation\n"), result
         print(f"client preflight passed driver={pin.digest} image={cold['candidate_sha256']} "
               f"warm={warm['work']['compile']} edit={edit['work']['compile']}")
 
