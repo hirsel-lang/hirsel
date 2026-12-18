@@ -47,6 +47,11 @@ fn include_type(
         || types.is_product(c.tys, t)
         || types.tags(m, c.tys, t) != 0 {
         let _ = measure(m, c, mut ids, t, 0)?
+    } else {
+        match c.tys[int.widen(t)] {
+            types.ListOf(_) | types.MapOf(..) => { let _ = measure(m, c, mut ids, t, 0)? },
+            _ => {},
+        }
     }
     Ok(())
 }
@@ -66,16 +71,14 @@ type Case {
     spare: Niche,
 }
 
-// Descending alignment, then size, with ties in declaration order. The
-// operation table itself stays indexed by declaration position.
-fn place_case(mut fields: Case, start: u64, ty: u32) -> Result[(), Issue] {
+fn field_order(measures: List[Fixed]) -> List[u64] {
     let mut order: List[u64] = list.new()
-    for i in 0u64 .. list.len(fields.measures) {
-        let field = fields.measures[i]
+    for i in 0u64 .. list.len(measures) {
+        let field = measures[i]
         list.push(mut order, i)
         let mut j = i
         while j > 0 {
-            let other = fields.measures[order[j - 1]]
+            let other = measures[order[j - 1]]
             if field.align < other.align
                 || (field.align == other.align && field.size <= other.size) {
                 break
@@ -84,21 +87,57 @@ fn place_case(mut fields: Case, start: u64, ty: u32) -> Result[(), Issue] {
             j -= 1
         }
     }
+    take order
+}
+
+fn place_in_order(
+    measures: List[Fixed],
+    order: List[u64],
+    start: u64,
+    ty: u32,
+) -> Result[(List[u64], u64), Issue] {
+    let mut offsets: List[u64] = list.new()
+    for _ in 0u64 .. list.len(measures) {
+        list.push(mut offsets, 0u64)
+    }
     let mut cursor = start
-    let mut best = empty_niche()
     for index in order {
-        let field = fields.measures[index]
+        let field = measures[index]
         let at = aligned(cursor, field.align, ty)?
-        fields.offsets[index] = at
-        if field.spare.count > best.count {
-            best = field.spare
-            best.offset += at
-        }
+        offsets[index] = at
         let Some(next) = int.checked_add(at, field.size) else {
             return Error(Layout(ty))
         }
         cursor = next
     }
+    Ok((take offsets, cursor))
+}
+
+fn best_niche(measures: List[Fixed], offsets: List[u64]) -> (u64, Niche) {
+    let mut carrier = 0u64
+    let mut best = empty_niche()
+    for i in 0u64 .. list.len(measures) {
+        let f = measures[i]
+        if f.spare.count == 0 {
+            continue
+        }
+        let mut n = f.spare
+        n.offset += offsets[i]
+        if n.count > best.count || (n.count == best.count && n.offset < best.offset) {
+            carrier = i
+            best = n
+        }
+    }
+    (carrier, best)
+}
+
+// Descending alignment, then size, with ties in declaration order. The
+// operation table itself stays indexed by declaration position.
+fn place_case(mut fields: Case, start: u64, ty: u32) -> Result[(), Issue] {
+    let order = field_order(fields.measures)
+    let (take offsets, cursor) = place_in_order(fields.measures, order, start, ty)?
+    let (_, best) = best_niche(fields.measures, offsets)
+    fields.offsets = take offsets
     fields.size = cursor
     fields.spare = best
     Ok(())
@@ -140,6 +179,27 @@ fn measure(
         let result = sequence_fixed(ids.rows)
         ids.rows += 1
         sequence_layout(mut ids.tables, 0, row)
+        map.insert(mut ids.fixed, t, result)
+        return Ok(result)
+    }
+    if let types.MapOf(k: k, v: v) = c.tys[int.widen(t)] {
+        let key_child = measure(m, c, mut ids, k, depth + 1)?
+        let key_row = if key_child.row != check.NONE {
+            key_child.row
+        } else {
+            scalar_pointer(m, c, mut ids, k)?
+            pointee(c, ids, k)?
+        }
+        let val_child = measure(m, c, mut ids, v, depth + 1)?
+        let val_row = if val_child.row != check.NONE {
+            val_child.row
+        } else {
+            scalar_pointer(m, c, mut ids, v)?
+            pointee(c, ids, v)?
+        }
+        let result = sequence_fixed(ids.rows)
+        ids.rows += 1
+        map_layout(mut ids.tables, key_row, val_row)
         map.insert(mut ids.fixed, t, result)
         return Ok(result)
     }
@@ -237,19 +297,109 @@ fn measure(
         } else {
             n - 1
         }
-        let mut niche = n > 1 && spare.count >= last + 1 - first
-        if niche {
-            for j in 0u64 .. n {
-                if j == largest || rows[j].size <= spare.offset {
+        let mut dataful = 0u64
+        for row in rows {
+            if row.size > 0 {
+                dataful += 1
+            }
+        }
+        let mut niche = n > 1 && dataful > 0 && spare.count >= last + 1 - first
+        if niche && dataful >= 2 {
+            let tag_w = if n <= 256 {
+                1u64
+            } else if n <= 65536 {
+                2u64
+            } else {
+                4u64
+            }
+            let tagged_align = if tag_w > align { tag_w } else { align }
+            let tagged_start = aligned(tag_w, tagged_align, t)?
+            let tagged = match int.checked_add(tagged_start, rows[largest].size) {
+                Some(sum) => match aligned(sum, tagged_align, t) {
+                    Ok(v) => Some(v),
+                    Error(_) => None,
+                },
+                None => None,
+            }
+            let (carrier, base_niche) = best_niche(rows[largest].measures, rows[largest].offsets)
+            let relative = base_niche.offset - rows[largest].offsets[carrier]
+            let ord = field_order(rows[largest].measures)
+            let mut niche_first: List[u64] = [carrier]
+            let mut niche_last: List[u64] = list.new()
+            for idx in ord {
+                if idx != carrier {
+                    list.push(mut niche_first, idx)
+                    list.push(mut niche_last, idx)
+                }
+            }
+            list.push(mut niche_last, carrier)
+            let mut orders: List[List[u64]] = list.new()
+            for row in rows {
+                list.push(mut orders, field_order(row.measures))
+            }
+            let candidates: List[List[u64]] = [ord, take niche_first, take niche_last]
+            let mut found = false
+            let mut best_size = 0u64
+            let mut best_offsets: List[List[u64]] = list.new()
+            let mut best_spare = empty_niche()
+            for cand in candidates {
+                let Ok((take d_offs, d_end)) = place_in_order(rows[largest].measures, cand, 0, t) else {
                     continue
                 }
-                if list.len(rows[largest].types) > 1 {
-                    return Error(Layout(t))
+                let mut cand_niche = base_niche
+                cand_niche.offset = d_offs[carrier] + relative
+                if cand_niche.count < last + 1 - first {
+                    continue
                 }
-                place_case(mut rows[j], spare.offset + spare.width, t)?
-                if rows[j].size > size {
-                    niche = false
+                let Ok(cand_size) = aligned(d_end, align, t) else {
+                    continue
                 }
+                if let Some(lim) = tagged {
+                    if cand_size >= lim {
+                        continue
+                    }
+                }
+                if found && cand_size >= best_size {
+                    continue
+                }
+                let mut cand_offsets: List[List[u64]] = list.new()
+                let mut fits = true
+                for j in 0u64 .. n {
+                    if j == largest {
+                        list.push(mut cand_offsets, clone(d_offs))
+                        continue
+                    }
+                    if rows[j].size <= cand_niche.offset {
+                        list.push(mut cand_offsets, clone(rows[j].offsets))
+                        continue
+                    }
+                    let Ok((take after, after_end)) = place_in_order(
+                        rows[j].measures, orders[j], cand_niche.offset + cand_niche.width, t,
+                    ) else {
+                        fits = false
+                        break
+                    }
+                    if after_end > cand_size {
+                        fits = false
+                        break
+                    }
+                    list.push(mut cand_offsets, take after)
+                }
+                if fits {
+                    found = true
+                    best_size = cand_size
+                    best_offsets = take cand_offsets
+                    best_spare = cand_niche
+                }
+            }
+            if found {
+                for j in 0u64 .. n {
+                    rows[j].offsets = clone(best_offsets[j])
+                }
+                size = best_size
+                spare = best_spare
+            } else {
+                niche = false
             }
         }
         list.push(mut discriminant, 1u8)
@@ -262,8 +412,12 @@ fn measure(
             }
             list.put_word_le(mut discriminant, spare.start)
             let taken = last + 1 - first
-            spare.start += taken
-            spare.count -= taken
+            if spare.count > taken {
+                spare.start += taken
+                spare.count -= taken
+            } else {
+                spare = empty_niche()
+            }
         } else {
             let width = if n <= 256 {
                 1u64

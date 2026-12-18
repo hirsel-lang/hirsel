@@ -153,17 +153,6 @@ pub fn export(
     write_projection(document, out)
 }
 
-pub fn export_structure(
-    path: &std::path::Path,
-    roots: &[&Descriptor],
-    out: impl std::io::Write,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = read_bounded(std::fs::File::open(path)?)?;
-    let document = hirsel_data::structure(&bytes, roots, Limits::default())
-        .map_err(|report| std::io::Error::other(report.render(Some(path), &bytes)))?;
-    write_projection(document, out)
-}
-
 fn write_projection(
     document: Document<'_>,
     mut out: impl std::io::Write,

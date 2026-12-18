@@ -854,14 +854,6 @@ fn s4_finite_commands_envelope_schema_law() {
     assert_eq!(audit_doc["contract"], "read");
     assert_eq!(audit_doc["result"]["packages"], serde_json::json!([]));
 
-    let exported = assert_envelope_law(
-        &run_isolated(&pkg, &["config", "export", "hirsel.hcfg", "--json"]),
-        0,
-        "config export",
-    );
-    assert_eq!(exported["contract"], "read");
-    assert_eq!(exported["result"]["value"]["name"], "local/s4");
-
     let valid_data = assert_envelope_law(
         &run_isolated(&pkg, &["data", "check", "hirsel.hcfg", "--json"]),
         0,

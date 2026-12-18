@@ -1,0 +1,497 @@
+// Public `config export FILE --json` for the native development CLI.
+// Reuses source.hcfg, compiler/hirsel-data-schema (with @validate hooks),
+// evaluator.validate, and tools/self-hosting/config-export/project.hirsel.
+
+fn yes(_: u64) -> bool {
+    true
+}
+
+fn no(_: u64) -> bool {
+    false
+}
+
+fn ignore(_: u64) {}
+
+fn default_limits() -> evaluator.validate.Limits {
+    evaluator.validate.Limits(
+        input_bytes: 1048576,
+        depth: 64,
+        nodes: 131072,
+        collection: 65536,
+        decoded_bytes: 4194304,
+        comparison_bytes: 16777216,
+        diagnostics: 1,
+        validation_steps: 4194304,
+        validation_bytes: 4194304,
+    )
+}
+
+fn json_quoted(text: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, text)
+    take out
+}
+
+fn json_ok(result_json: String) -> render.Output {
+    render.Output(
+        status: 0,
+        out: "{\"v\":2,\"command\":\"config export\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":\(result_json),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn json_error(message: String) -> render.Output {
+    let q = json_quoted(message)
+    render.Output(
+        status: 2,
+        out: "{\"v\":2,\"command\":\"config export\",\"contract\":\"read\",\"exit\":2,\"exit_class\":\"invalid\",\"outcome\":{\"kind\":\"Invalid\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"input\",\"code\":\"invalid_input\",\"message\":\(q),\"field\":\"arguments\"}],\"error\":{\"code\":\"invalid_input\",\"exit_class\":\"invalid\",\"message\":\(q),\"retry\":{\"kind\":\"none\"},\"field\":\"arguments\"},\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn normalize_relative(given: String) -> Option[String] {
+    let b = string.as_bytes(given)
+    let n = list.len(b)
+    if n == 0 || b[0] == b'/' {
+        return None
+    }
+    let mut parts: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            let part = string.slice(given, start, i)
+            if part == ".." {
+                return None
+            }
+            if !string.is_empty(part) && part != "." {
+                list.push(mut parts, clone(part))
+            }
+            start = i + 1
+        }
+    }
+    if list.is_empty(parts) {
+        return None
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(parts) {
+        if i > 0 {
+            string.push_char(mut out, '/')
+        }
+        string.push(mut out, parts[i])
+    }
+    Some(take out)
+}
+
+fn read_bounded(d: Dir, given: String, rel: String) -> Result[Bytes, String] waits {
+    let mut file = match host.open(d, rel, Read) {
+        Ok(take f) => take f,
+        Error(NotFound) => return Error("No such file or directory (os error 2)"),
+        Error(Denied) => return Error("Permission denied (os error 13)"),
+        Error(_) => return Error("cannot open \(given)"),
+    }
+    let maximum = source.hcfg.limits().bytes + 1
+    let mut raw: Bytes = list.new()
+    while list.len(raw) < maximum {
+        let mut chunk: Bytes = list.with_capacity(order.min(65536u64, maximum - list.len(raw)))
+        let Ok(n) = host.read(mut file, mut chunk) else {
+            let _ = host.close(take file)
+            return Error("cannot read \(given)")
+        }
+        if n == 0 {
+            break
+        }
+        list.append(mut raw, list.slice(chunk, 0, n))
+    }
+    let _ = host.close(take file)
+    Ok(take raw)
+}
+
+fn trusted_toolchain(t: Dir, name: String, pin: Bytes) -> Result[Bytes, String] waits {
+    let mut data: Bytes = list.new()
+    if let Error(_) = std.file.read(t, mut data, clone(name)) {
+        return Error("the development toolchain has no \(name)")
+    }
+    if standalone.sha256_bytes(data) != pin {
+        return Error("the development toolchain \(name) failed pin verification")
+    }
+    Ok(take data)
+}
+
+fn token_text(doc: source.hcfg.Document, id: source.lex.TokenId) -> String {
+    let span = source.hcfg.token(doc, id).span
+    let raw = list.slice(doc.source, int.widen(span.start), source.lex.end(span))
+    let Ok(s) = string.from_utf8(clone(raw)) else {
+        return ""
+    }
+    take s
+}
+
+fn line_text(row: Bytes) -> String {
+    let mut at = 0u64
+    let mut out: Bytes = list.new()
+    while at < list.len(row) {
+        let rest = list.slice(row, at, list.len(row))
+        match source.lex.utf8_error(rest) {
+            None => {
+                list.append(mut out, rest)
+                break
+            },
+            Some(e) => {
+                list.append(mut out, list.slice(rest, 0, int.widen(e.start)))
+                list.append(mut out, [239u8, 191u8, 189u8])
+                at += source.lex.end(e)
+            },
+        }
+    }
+    let Ok(s) = string.from_utf8(take out) else {
+        return ""
+    }
+    take s
+}
+
+fn render_span(
+    path: String,
+    raw: Bytes,
+    span: source.lex.Span,
+    message: String,
+    hint: String,
+    cut: bool,
+) -> String {
+    let at = order.min(int.widen::[u32, u64](span.start), list.len(raw))
+    let mut line = 1u64
+    let mut start = 0u64
+    let mut col = 1u64
+    for i in 0u64 .. at {
+        if raw[i] == 10 {
+            line += 1
+            start = i + 1
+            col = 1
+        } else if raw[i] & 192 != 128 {
+            col += 1
+        }
+    }
+    let mut end = at
+    while end < list.len(raw) && raw[end] != 10 {
+        end += 1
+    }
+    if end < list.len(raw) && end > start && raw[end - 1] == 13 {
+        end -= 1
+    }
+    let mut text = "\(path):\(line):\(col): \(message)"
+    if end > start {
+        let row = line_text(list.slice(raw, start, end))
+        string.push(mut text, "\n  \(row)\n  ")
+        for _ in 1u64 .. col {
+            string.push(mut text, " ")
+        }
+        string.push(mut text, "^")
+        let stop = order.min(end, source.lex.end(span))
+        if stop > at {
+            for i in at + 1 .. stop {
+                if raw[i] & 192 != 128 {
+                    string.push(mut text, "^")
+                }
+            }
+        }
+    }
+    string.push(mut text, hint)
+    if cut {
+        string.push(mut text, "\nadditional diagnostics omitted")
+    }
+    take text
+}
+
+fn issue_text(issue: evaluator.validate.Issue) -> String {
+    match issue.code {
+        Syntax(_) => "data syntax",
+        WrongRoot => "wrong nominal root",
+        Unlabelled => "expected a labelled field",
+        UnknownField => "unknown field",
+        DuplicateField => "duplicate field",
+        MissingField => "missing required field",
+        NotScalar => "expected scalar literal",
+        Structure(wrong) => match wrong {
+            Constructor => "expected constructor",
+            OptionConstructor => "expected an option constructor",
+            RecordConstructor => "wrong record constructor",
+            UnexpectedCase => "unexpected data case",
+            BareCase => "expected bare case",
+            LabelledCase => "expected labelled case arguments",
+            Arity => "wrong positional arity",
+            Literal => "expected literal data",
+        },
+        MapPair => "expected a string-key pair",
+        BadKey => "expected string key",
+        DuplicateKey => "duplicate map key",
+        Rule => match view issue.detail {
+            Some((_, msg)) => clone(msg),
+            None => "validation rule refused document",
+        },
+    }
+}
+
+fn render_report(
+    path: String,
+    doc: source.hcfg.Document,
+    schema: evaluator.validate.Schema,
+    rules: List[evaluator.hook_ops.Rule],
+    report: evaluator.validate.Report,
+) -> String {
+    let mut out = string.new()
+    match report.verdict {
+        Limit(k) => {
+            let what = match k {
+                InputBytes => "input bytes",
+                Depth => "depth",
+                Nodes => "nodes",
+                Collection => "collection length",
+                DecodedBytes => "decoded bytes",
+                ComparisonBytes => "key comparisons",
+                Diagnostics => "diagnostics",
+                ValidationSteps => "validation steps",
+                ValidationBytes => "validation bytes",
+                Activations => "activations",
+            }
+            string.push(mut out, "\(path): the \(what) limit was reached")
+        },
+        ValidatorFault(k) => {
+            let i: u64 = int.widen(k)
+            let name = if i < list.len(rules) {
+                clone(rules[i].source)
+            } else {
+                "hook \(k)"
+            }
+            string.push(mut out, "\(path): validation rule \(name) faulted")
+        },
+        _ => {},
+    }
+    for issue in report.issues {
+        if !string.is_empty(out) {
+            string.push(mut out, "\n")
+        }
+        let mut message = string.new()
+        for part in issue.path {
+            if !string.is_empty(message) {
+                string.push(mut message, ".")
+            }
+            string.push(mut message, part)
+        }
+        if !string.is_empty(message) {
+            string.push(mut message, ": ")
+        }
+        string.push(mut message, issue_text(issue))
+        let mut hint = string.new()
+        if issue.code == evaluator.validate.UnknownField {
+            let span = issue.primary
+            let b = list.slice(doc.source, int.widen(span.start), source.lex.end(span))
+            if let Ok(n) = string.from_utf8(clone(b)) {
+                string.push(mut message, " `\(n)`")
+            }
+            hint = evaluator.validate.unknown_hint(doc, schema, span)
+        }
+        string.push(mut out, render_span(path, doc.source, issue.primary, message, hint, false))
+    }
+    if report.truncated {
+        if !string.is_empty(out) {
+            string.push(mut out, "\n")
+        }
+        string.push(mut out, "additional diagnostics omitted")
+    }
+    take out
+}
+
+fn finish_export(
+    given: String,
+    found: String,
+    digest: String,
+    doc: source.hcfg.Document,
+    plan: evaluator.plan.Plan,
+    ops: Bytes,
+    rules: List[evaluator.hook_ops.Rule],
+    take raw: Bytes,
+) -> render.Output {
+    let checked = evaluator.validate.validate(
+        plan,
+        ops,
+        rules,
+        list.len(ops),
+        default_limits(),
+        take raw,
+        yes,
+        no,
+        ignore,
+    )
+    if checked.report.verdict != evaluator.validate.Valid {
+        return json_error(render_report(given, doc, plan.schema, rules, checked.report))
+    }
+    let Some(valid_doc) = view checked.document else {
+        return json_error("validated document missing")
+    }
+    let mut result = "{\"root\":\(json_quoted(found)),\"schema_digest\":\(json_quoted(digest)),\"value\":"
+    evaluator.project.project(mut result, valid_doc, plan.schema, source.hcfg.root(), plan.schema.root)
+    string.push(mut result, ",\"version\":1}")
+    json_ok(take result)
+}
+
+fn find_root_record(m: source.syntax.Module, module: String, root: String) -> Option[u32] {
+    let lock_in_std = module == "pkg_v1" && root == "Lock"
+    let mut found: Option[u32] = None
+    for i in 0u64 .. list.len(m.records) {
+        let r = view m.records[i]
+        let u = view m.units[int.widen(r.unit)]
+        let owner_ok = if lock_in_std {
+            u.package == check.STD_PACKAGE && u.module == ["lock"]
+        } else {
+            u.package == 2u32
+        }
+        if owner_ok && check.spelled(m, r.name, root) {
+            if option.is_some(found) {
+                return None
+            }
+            found = Some(int.narrow(i))
+        }
+    }
+    found
+}
+
+fn hook_fn_names(module: String, rules: List[evaluator.hook_ops.Rule]) -> List[String] {
+    let prefix = "\(module)."
+    let mut names: List[String] = list.new()
+    for rule in rules {
+        let name = match string.strip_prefix(rule.source, prefix) {
+            Some(rest) => clone(rest),
+            None => clone(rule.source),
+        }
+        list.push(mut names, take name)
+    }
+    take names
+}
+
+pub fn serve(
+    d: Dir,
+    t: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let json = parse.has_option(commands, request, "--json")
+    let Some(given) = request.positional else {
+        if json {
+            return json_error("config export requires FILE")
+        }
+        return render.Output(status: 2, out: "", err: "hirsel: config export requires FILE\n")
+    }
+    if !json {
+        return render.Output(status: 2, out: "", err: "hirsel: config export requires --json\n")
+    }
+    let Some(rel) = normalize_relative(given) else {
+        return json_error("cannot open \(given): path must be relative to the current working directory")
+    }
+    let raw = match read_bounded(d, given, rel) {
+        Ok(take data) => take data,
+        Error(take msg) => return json_error(take msg),
+    }
+    let mut syntax = source.hcfg.limits()
+    syntax.depth = 129
+    let doc = match source.hcfg.read(clone(raw), syntax) {
+        Ok(take d) => take d,
+        Error(e) => {
+            if e.code == source.lex.TOO_LARGE {
+                return json_error("\(given): the input bytes limit was reached")
+            }
+            if e.code == source.lex.TOO_DEEP {
+                return json_error("\(given): the parser nesting limit was reached")
+            }
+            if e.code == source.lex.TOO_MANY_NODES {
+                return json_error("\(given): the nodes limit was reached")
+            }
+            return json_error(render_span(given, raw, e.span, "data syntax", "", false))
+        },
+    }
+    let first = source.hcfg.node(doc, source.hcfg.root()).token
+    let last = source.hcfg.root_name(doc)
+    let module = token_text(doc, first)
+    let root = token_text(doc, last)
+    let found = "\(module).\(root)"
+    let mut known = false
+    let spec = data_schema.schema.catalog(module)
+    if let Some(s) = view spec {
+        for r in s.roots {
+            if r == root {
+                known = true
+            }
+        }
+    }
+    if !known {
+        let a = source.hcfg.token(doc, first).span
+        let b = source.hcfg.token(doc, last).span
+        let span = source.lex.span(int.widen(a.start), source.lex.end(b))
+        return json_error(render_span(given, doc.source, span, "wrong nominal root", "", false))
+    }
+    let Some(take catalog_spec) = take spec else {
+        return json_error("unknown built-in schema \(found)")
+    }
+    let schemas_raw = match trusted_toolchain(t, "builtin-schemas.capture", schemas_pin()) {
+        Ok(take data) => take data,
+        Error(take msg) => return json_error(take msg),
+    }
+    let schema_files = match check.unpack_capture(take schemas_raw) {
+        Ok(take files) => take files,
+        Error(take msg) => return json_error(take msg),
+    }
+    let mut parts: List[(String, Bytes)] = list.new()
+    for part in catalog_spec.parts {
+        let key = "\(module)/\(part)"
+        let Some(data) = map.get(schema_files, key) else {
+            return json_error("missing built-in schema part \(key)")
+        }
+        list.push(mut parts, (clone(part), clone(data)))
+    }
+    let bm = match data_schema.schema.read_builtin(module, parts, 1048576) {
+        Ok(take m) => take m,
+        Error(_) => return json_error("failed to read built-in schema \(found)"),
+    }
+    let lowered = match data_schema.schema.builtin(bm, root) {
+        Ok(take l) => take l,
+        Error(_) => return json_error("failed to lower built-in schema \(found)"),
+    }
+    if list.is_empty(lowered.rules) {
+        let digest = data_schema.schema.schema_digest(lowered.schema, [])
+        let data_schema.schema.Lowered(schema: take s, ..) = take lowered
+        let plan = evaluator.plan.Plan(schema: take s, nodes: [], result: 0, hooks: [])
+        return finish_export(given, found, digest, doc, take plan, b"", [], take raw)
+    }
+    let std_raw = match trusted_toolchain(t, "std@1.capture", standard_pin()) {
+        Ok(take data) => take data,
+        Error(take msg) => return json_error(take msg),
+    }
+    let mut checked_module = match check.read_builtin_checked(module, root, parts, std_raw) {
+        Ok(take m) => take m,
+        Error(take msg) => return json_error(take msg),
+    }
+    let checked = match check.check(mut checked_module) {
+        Ok(take c) => take c,
+        Error(r) => return json_error("built-in schema check failed for \(found): \(r.message)"),
+    }
+    let Some(root_row) = find_root_record(checked_module, module, root) else {
+        return json_error("built-in schema root \(found) not found")
+    }
+    let validation = match data_schema.schema.compile(checked_module, checked, module, root_row) {
+        Ok(take v) => take v,
+        Error(e) => {
+            let reason = match e {
+                Schema(_) => "schema error",
+                Emit(Expression(expr)) => "unsupported expression \(expr)",
+                Emit(Layout(ty)) => "unsupported layout \(ty)",
+                Emit(Unbound(f)) => "unbound function \(f)",
+                Emit(_) => "hook emission error",
+                Open(_) => "hook image verification failed",
+                Layout(ty) => "plan layout error \(ty)",
+            }
+            return json_error("cannot compile validation hooks for \(found): \(reason)")
+        },
+    }
+    let hook_names = hook_fn_names(module, validation.rules)
+    let digest = data_schema.schema.schema_digest(validation.plan.schema, hook_names)
+    let data_schema.schema.Validation(plan: take plan, ops: take ops, rules: take rules, ..) = take validation
+    finish_export(given, found, digest, doc, take plan, take ops, take rules, take raw)
+}

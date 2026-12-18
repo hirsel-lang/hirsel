@@ -18,6 +18,7 @@ sys.path[:0] = [str(HERE), str(ROOT)]
 import check_build_json_laws
 import cli_args_differential
 import cli_dev_loop
+import config_export_cli_laws
 import dev_entry
 
 # A tuple of std.json readers matches in place under the frozen std@1, as under the projected std.json.
@@ -735,8 +736,9 @@ def main():
     assert checkout("explain", "index") == (0, (ROOT / "docs/index.md").read_bytes(), b"")
     check_build_json_laws.verify_all("hirsel-cli-args", require_repo_wasm_laws=True)
 
-    # End-to-end lock inspect --stdin [--json] laws directly through tools/hirsel.
+    # End-to-end lock inspect --stdin [--json] and config export FILE --json laws directly through tools/hirsel.
     cli_args_differential.check_lock_inspect_contracts(str(ROOT / "tools/hirsel"), base_env=iso)
+    config_export_cli_laws.verify_all(str(ROOT / "tools/hirsel"), base_env=iso)
 
     for path, data in ((ROOT / "compiler/hirsel-cli-args/dev_entry_probe.hirsel", b"fn probe() {}\n"),
                        (ROOT / "core/core/string.hirsel", (ROOT / "core/core/string.hirsel").read_bytes() + b"\n"),

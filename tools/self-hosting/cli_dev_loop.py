@@ -68,12 +68,20 @@ def toolchain(work, kit):
         name = module + ".hirsel"
         lib["core@1/" + name] = _read_regular_nofollow(ROOT / "core/core" / name)
     raw = capture(lib)
+    schemas = {
+        f"{module}/{Path(path).name}": _read_regular_nofollow(ROOT / path)
+        for module, (_, paths) in config_export.SCHEMAS.items()
+        for path in paths
+    }
+    schemas_raw = capture(schemas)
     tools = work / "toolchain"
     tools.mkdir()
     (tools / "shell").write_bytes(kit[0])
     (tools / "descriptor").write_text(kit[1])
     (tools / "std@1.capture").write_bytes(raw)
     (tools / "std@1.sha256").write_text(sha256(raw).hexdigest())
+    (tools / "builtin-schemas.capture").write_bytes(schemas_raw)
+    (tools / "builtin-schemas.sha256").write_text(sha256(schemas_raw).hexdigest())
     return tools
 
 

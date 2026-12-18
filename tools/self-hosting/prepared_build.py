@@ -25,11 +25,16 @@ def constant(name, digest):
     return f'fn {name}() -> Bytes {{ b"{literal}" }}\n'.encode()
 
 
-def owner_units(compiler, pin, standard, cli):
+def owner_units(compiler, pin, standard, schemas, cli):
     pins = (constant("compiler_pin", pin) + constant("standard_pin", standard)
             + constant("shell_pin", development.SHELL) + constant("descriptor_pin", development.DESCRIPTOR))
+    config_pins = constant("standard_pin", standard) + constant("schemas_pin", schemas)
     startup_std = [("std." + name, (ROOT / "core/std" / f"{name}.hirsel").read_bytes())
                    for name in ("hex", "map", "order")]
+    data_schema_units = [
+        ("data_schema.schema", (ROOT / "compiler/hirsel-data-schema" / f"{name}.hirsel").read_bytes())
+        for name in ("schema", "sites", "builtin", "hooks")
+    ]
     pinned = b"\n".join([
         *((HERE / f"cli_{name}.hirsel").read_bytes()
           for name in ("registration", "version", "version_request", "startup", "version_dispatch")),
@@ -50,6 +55,12 @@ def owner_units(compiler, pin, standard, cli):
         ("driver_call", (HERE / "prepared_call.hirsel").read_bytes()),
         ("driver_call", pins),
         *(u for u in cli if u not in compiler),
+        ("source.hcfg", (HERE / "config-export/root.hirsel").read_bytes()),
+        ("evaluator.validate", (HERE / "config-export/structure.hirsel").read_bytes()),
+        ("evaluator.project", (HERE / "config-export/project.hirsel").read_bytes()),
+        *data_schema_units,
+        ("config_export_cli", (HERE / "prepared_config_export.hirsel").read_bytes()),
+        ("config_export_cli", config_pins),
         ("driver", (ROOT / "compiler/hirsel-cli-args/driver.hirsel").read_bytes()),
         *startup_std,
         ("generation", (HERE / "cli_generation.hirsel").read_bytes()),
@@ -119,7 +130,8 @@ def launcher(cache, work):
     cli = cli_args_differential.units(diag_catalogue.explain_data_cached(cache, ROOT))
     tools = cli_dev_loop.toolchain(work, loaded["kit"])
     standard = sha256((tools / "std@1.capture").read_bytes()).hexdigest()
-    owner = owner_units(compiler[1], built.digest, standard, cli)
+    schemas = sha256((tools / "builtin-schemas.capture").read_bytes()).hexdigest()
+    owner = owner_units(compiler[1], built.digest, standard, schemas, cli)
     # The assembly wrappers below implement exactly these three ordered signatures.
     if (sha256(owner[0][1]).hexdigest(), sha256(owner[1][1]).hexdigest(), sha256(owner[2][1]).hexdigest()) != (
         "133e7f1667de641b2faffe6ed4d164b6e2738d2883f420e2a58deed760287896",
@@ -159,7 +171,7 @@ def launcher(cache, work):
 
     result = cache.build_component(spec, builder=layout)
     if compiler != seed.read_sources(ROOT / "compiler") or owner != owner_units(
-            compiler[1], built.digest, standard, cli_args_differential.units(dict(cli)["diag_data"])):
+            compiler[1], built.digest, standard, schemas, cli_args_differential.units(dict(cli)["diag_data"])):
         raise Refused("launcher sources changed during build or reuse")
     atomic_write_bytes(work / "hirsel", result.data, mode=0o500)
     return result, owner
