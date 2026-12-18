@@ -138,8 +138,12 @@ def drill(hirsel, work):
     source.chmod(0o700)
     (source / "LOCK").touch()
     original = contents(source)
-    # The frozen writer acknowledged main version 4. Its j-5 END covers bytes
-    # [0, 654), with one transaction following the 72-byte segment header.
+    # The frozen writer acknowledged main version 4 in its journal tail: the corpus
+    # producer commits once after its checkpoint and closes without a cut, so the one
+    # journal segment's END covers the whole file, a transaction after the 72-byte header.
+    [segment] = [n.name for n in original if n.name.startswith("j-") and n.suffix != ".end"]
+    covered = len(original[Path(segment)])
+    assert covered > 200, covered
     for case, code, fault in [
         ("covered-truncation", 1, "Truncated"), ("covered-flip", 1, "Checksum"),
         ("torn-tail", 0, None), ("missing-end", 0, None), ("invalid-end", 0, None),
@@ -147,8 +151,8 @@ def drill(hirsel, work):
     ]:
         damaged = work / case
         shutil.copytree(source, damaged)
-        journal = damaged / "j-5"
-        end = damaged / "j-5.end"
+        journal = damaged / segment
+        end = damaged / f"{segment}.end"
         if case == "covered-truncation":
             journal.write_bytes(journal.read_bytes()[:100])
         elif case == "covered-flip":
@@ -156,7 +160,7 @@ def drill(hirsel, work):
             body[200] ^= 1
             journal.write_bytes(body)
         elif case == "torn-tail":
-            journal.write_bytes(journal.read_bytes()[:654] + b"torn")
+            journal.write_bytes(journal.read_bytes()[:covered] + b"torn")
         elif case == "invalid-end":
             body = bytearray(end.read_bytes())
             body[-1] ^= 1
@@ -281,10 +285,11 @@ def drill(hirsel, work):
 
     run("store", "restore", export2, dest, code=2)
     assert plan("latest")["result"]["point"]["version"] == "4"
-    # The format-25 MANIFEST records branch 1 at this time before j-5.
-    assert plan("at:1,1796963745477")["result"]["point"]["version"] == "3"
     review = plan("version:+0001,+0003")
     cut = review["result"]["point"]
+    # Branch 1's one commit is version 3: its own time selects it, a later time is Future.
+    assert plan(f"at:1,{cut['at_ms']}")["result"]["point"]["boundary"] == cut["boundary"]
+    assert "refused: Future" in json.dumps(plan(f"at:1,{int(cut['at_ms']) + 1}", code=1))
     assert (cut["parent"], cut["branch"], cut["version"]) == (stamp[1], "1", "3")
     assert review["contract"] == "plan" and review["exit"] == 0
     assert review["outcome"]["effect"] == "none"
