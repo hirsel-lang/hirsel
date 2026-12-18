@@ -1,3 +1,14 @@
+pub type RevisionDiagnosis: key {
+    checked: u64,
+    reused: u64,
+    rounds: u64,
+    bodies_resolved: u64,
+    keys_built: u64,
+    keys_reused: u64,
+    bodies: List[BodyDiagnosis],
+    retained: Retained
+}
+
 pub type SavedPat {
     ty: u32,
     high: u64,
@@ -9,25 +20,59 @@ pub type SavedPat {
     is_static_bits: bool
 }
 
+// Within one read, instantiation appends syntax and interned types. Existing
+// function rows keep their source, owner, anchors and type ID meanings.
+type RoundKey {
+    entry: bool,
+    standard_codec: bool,
+    builder: bool,
+    signature: Signature,
+    external: Digest,
+    environment: Digest,
+    local_signature: Digest,
+    structure: Digest,
+    lookup: Digest
+}
+
 fn compute_body_key(
     m: source.syntax.Module,
     c: Ctx,
     mut idx: RevIndex,
     i: u64,
     entry: Option[u32],
-    prior: Option[BodyNodes],
+    mut work: LookupWork,
 ) -> BodyKey {
     let f = m.functions[i]
     let name = clone(idx.fn_names[i])
+    let main = entry == Some(int.narrow(i))
+    let sig = view c.signatures[i]
+    let external = ext_fn_sig_hash(m, c, mut idx, int.narrow(i))
+    if let Some(old) = view work.keys[i] {
+        if old.entry == main && old.standard_codec == c.standard_codec
+            && old.builder == c.inline_builders[i] && old.external == external
+            && old.signature.result == sig.result && old.signature.params == sig.params
+            && old.signature.modes == sig.modes {
+            work.reused += 1
+            return BodyKey(
+                name: name,
+                env_hash: old.environment,
+                self_sig_hash: old.local_signature,
+                body_hash: old.structure,
+                lookup_hash: old.lookup,
+                lookups: list.new(),
+                deps: list.new(),
+            )
+        }
+    }
+    work.built += 1
     let mut env_buf: Bytes = list.new()
     put_u8(mut env_buf, 0x01)
     put_str(mut env_buf, idx.owners[int.widen(f.unit)])
-    put_bool(mut env_buf, entry == Some(int.narrow(i)))
+    put_bool(mut env_buf, main)
     put_bool(mut env_buf, prelude(m) != None)
     put_bool(mut env_buf, c.standard_codec)
     let env_hash = digest_bytes(env_buf)
 
-    let sig = view c.signatures[i]
     let mut sig_buf: Bytes = list.new()
     put_u8(mut sig_buf, 0x02)
     put_bool(mut sig_buf, f.waits)
@@ -49,8 +94,8 @@ fn compute_body_key(
     put_str(mut sig_buf, canonical_type_key(m, c, idx.owners, sig.result, 0))
     let self_sig_hash = digest_bytes(sig_buf)
 
-    let body_hash = if let Some(nodes) = view prior {
-        nodes.structure
+    let body_hash = if let Some(old) = view work.keys[i] {
+        old.structure
     } else {
         let mut body_buf: Bytes = list.new()
         hash_expr_structure(mut body_buf, m, f.body)
@@ -61,14 +106,26 @@ fn compute_body_key(
     // needs exact path grouping and the signature's transitive types.
     let span = source.syntax.expr_span(m, f.body)
     let mut lookup: Bytes = list.new()
-    put_digest(mut lookup, ext_fn_sig_hash(m, c, mut idx, int.narrow(i)))
+    put_digest(mut lookup, external)
     list.append(mut lookup, list.slice(m.source, int.widen(span.start), source.lex.end(span)))
+    let lookup_hash = digest_bytes(lookup)
+    work.keys[i] = Some(RoundKey(
+        entry: main,
+        standard_codec: c.standard_codec,
+        builder: c.inline_builders[i],
+        signature: clone(sig),
+        external: external,
+        environment: env_hash,
+        local_signature: self_sig_hash,
+        structure: body_hash,
+        lookup: lookup_hash,
+    ))
     BodyKey(
         name: name,
         env_hash: env_hash,
         self_sig_hash: self_sig_hash,
         body_hash: body_hash,
-        lookup_hash: digest_bytes(lookup),
+        lookup_hash: lookup_hash,
         lookups: list.new(),
         deps: list.new(),
     )
@@ -114,6 +171,7 @@ fn body_nodes(
     let mut nodes = BodyNodes(
         structure: key.body_hash,
         first_token: token_of(m, f.body),
+        formats: list.new(),
         exprs: list.new(),
         stmts: list.new(),
         pats: list.new(),
@@ -885,10 +943,8 @@ fn replay_body(
             se.bits
         }
     }
-    for id in nodes.exprs {
-        if let source.syntax.Format(fields: r, token: t) = source.syntax.expr(m, source.syntax.ExprId(index: id)) {
-            plan_format(m, mut c, id, r, t, true)?
-        }
+    for (id, fields, token) in nodes.formats {
+        plan_format(m, mut c, id, fields, token, true)?
     }
     for j in 0u64 .. list.len(cached.stmt_binds) {
         let s: u64 = int.widen(nodes.stmts[j])
@@ -1144,6 +1200,9 @@ fn dependencies_match(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, prev: 
 }
 
 type LookupWork {
+    keys: List[Option[RoundKey]],
+    built: u64,
+    reused: u64,
     bindings: Option[Digest],
     rounds: u64,
     resolved: u64
@@ -1179,7 +1238,10 @@ fn round_with_session(
     let mut reused_count = 0u64
     for i in 0u64 .. list.len(m.functions) {
         let f = m.functions[i]
-        if i == list.len(bodies) { list.push(mut bodies, None) }
+        if i == list.len(bodies) {
+            list.push(mut bodies, None)
+            list.push(mut work.keys, None)
+        }
         let base = list.len(c.local_ty)
         list.push(mut local_base, int.narrow(base))
         if f.generics.len > 0 && !f.codec_value {
@@ -1187,7 +1249,7 @@ fn round_with_session(
             continue
         }
         let prior = replace(mut bodies[i], None)
-        let mut key = compute_body_key(m, c, mut rev_idx, i, entry, prior)
+        let mut key = compute_body_key(m, c, mut rev_idx, i, entry, mut work)
         list.push(mut live_names, clone(key.name))
         let (slot_opt, initial) = diagnose_body(s, key)
         let mut cause = initial
@@ -1289,6 +1351,8 @@ fn round_with_session(
         checked: checked_count,
         rounds: work.rounds,
         bodies_resolved: work.resolved,
+        keys_built: work.built,
+        keys_reused: work.reused,
         reused: reused_count,
         bodies: take body_diags,
         retained: retained(s),
@@ -1310,7 +1374,9 @@ pub fn check_session(
     let mut tys: List[types.TypeRow] = list.new()
     list.fill(mut tys, types.FIRST_COMPOSITE, types.Fixed)
     let mut generic = no_instances()
-    let mut work = LookupWork(bindings: None, rounds: 0, resolved: 0)
+    let mut work = LookupWork(
+        bindings: None, rounds: 0, resolved: 0, keys: list.new(), built: 0, reused: 0,
+    )
     // Instantiation only appends syntax. Node IDs survive these rounds,
     // but never another read, even when every body replays.
     let mut bodies: List[Option[BodyNodes]] = list.new()
