@@ -100,90 +100,6 @@ fn a_hook_reaching_a_refused_function_only_through_a_descriptor_is_refused() {
     );
 }
 
-#[test]
-fn an_evaluate_adapter_is_admitted_and_its_step_limit_is_exact() {
-    use hirsel_core_eval::validate::{Evaluated, evaluate};
-    let (_store, product) = product(
-        "fn spin(n: u64) -> u64 {\n\
-         \x20   let mut i: u64 = 0\n\
-         \x20   while i < n {\n\
-         \x20       i += 1\n\
-         \x20   }\n\
-         \x20   i + 1\n}\n\
-         pub fn run(input: Bytes) -> Bytes { std.guest.adapt(spin, input) }\n",
-    );
-    assert!(product.diagnostics.is_empty(), "{:?}", product.diagnostics);
-    let target = hirsel_core_layout::BuildTarget::Native(crate::host::HOST_TARGET);
-    let adapter = hirsel_core_ids::DefPath::from_full("app@1/main/run").unwrap();
-    let run = |n: u64, steps: u64| {
-        let (module, entry) = product.evaluate_code(&adapter, target).unwrap();
-        evaluate(module, entry, n.to_le_bytes().to_vec(), steps, 1 << 20)
-    };
-    let (value, taken) = run(41, 1 << 30);
-    assert_eq!(value, Evaluated::Returned(42u64.to_le_bytes().to_vec()));
-    assert_eq!(
-        run(41, taken),
-        (Evaluated::Returned(42u64.to_le_bytes().to_vec()), taken)
-    );
-    assert_eq!(run(41, taken - 1).0, Evaluated::OutOfTime);
-    let cost: Vec<u64> = (0..4).map(|n| run(n, 1 << 30).1).collect();
-    let cycle = cost[1] - cost[0];
-    assert!(cycle > 0);
-    assert_eq!([cost[2] - cost[1], cost[3] - cost[2]], [cycle, cycle]);
-    assert_eq!(taken, cost[0] + 41 * cycle);
-    let (module, entry) = product.evaluate_code(&adapter, target).unwrap();
-    let (short, _) = evaluate(module, entry, vec![1, 2, 3], 1 << 30, 1 << 20);
-    assert!(matches!(short, Evaluated::Failed(_)), "{short:?}");
-}
-
-#[test]
-fn an_evaluated_guest_reads_revisions_without_a_revision_table() {
-    use hirsel_core_eval::validate::{Evaluated, evaluate};
-    let (_store, product) = product(
-        "type Probe: codec { widen: Inline[u8, 32], n: u64 }\n\
-         type Seen: codec = Matched(u64) | Own | Widen | Stored\n\
-         type Span: codec via Probe(to: span_to, from: span_from) { p: Probe }\n\
-         fn span_to(s: Span) -> View[Probe] in s { view s.p }\n\
-         fn span_from(take p: Probe) -> Result[Span, ()] { Ok(Span(p)) }\n\
-         fn own(n: u64) -> u64 { n }\n\
-         fn probe(p: Probe) -> Seen {\n\
-         \x20   let mine = code.describe(own)\n\
-         \x20   if let Some(_) = code.revision(mine) {\n\
-         \x20       return Own\n\
-         \x20   }\n\
-         \x20   let widen = code.describe(float.widen)\n\
-         \x20   let Some(r) = code.revision(widen) else {\n\
-         \x20       return Widen\n\
-         \x20   }\n\
-         \x20   if list.len(r) != 32 {\n\
-         \x20       return Widen\n\
-         \x20   }\n\
-         \x20   for i in 0u64 .. 32 {\n\
-         \x20       if r[i] != p.widen[i] {\n\
-         \x20           return Widen\n\
-         \x20       }\n\
-         \x20   }\n\
-         \x20   let spans: std.codec.Codec[Span] = std.codec.of()\n\
-         \x20   if let Some(_) = std.codec.fingerprint(spans) {\n\
-         \x20       return Stored\n\
-         \x20   }\n\
-         \x20   Matched(p.n + 1)\n}\n\
-         pub fn run(input: Bytes) -> Bytes { std.guest.adapt(probe, input) }\n",
-    );
-    assert!(product.diagnostics.is_empty(), "{:?}", product.diagnostics);
-    let target = hirsel_core_layout::BuildTarget::Native(crate::host::HOST_TARGET);
-    let adapter = hirsel_core_ids::DefPath::from_full("app@1/main/run").unwrap();
-    let widen = hirsel_core_ir::Identity::plain(hirsel_core_ids::DefPath::core("float.widen"));
-    let widen = hirsel_core_ir::code_revision(hirsel_core_ir::builtin_address(&widen).unwrap());
-    let mut input = widen.0.to_vec();
-    input.extend_from_slice(&41u64.to_le_bytes());
-    let (module, entry) = product.evaluate_code(&adapter, target).unwrap();
-    let (value, _) = evaluate(module, entry, input, 1 << 30, 1 << 20);
-    let mut matched = 0u32.to_le_bytes().to_vec();
-    matched.extend_from_slice(&42u64.to_le_bytes());
-    assert_eq!(value, Evaluated::Returned(matched));
-}
-
 struct NoHost;
 
 impl hirsel_core_eval::eval_host::EvalHost for NoHost {
@@ -392,7 +308,7 @@ mod host_corpus {
         }
     }
 
-    fn adjacent(source: &str, cases: &[(&str, u64, u64, Verdict)]) {
+    fn validation_corpus(source: &str) -> Corpus {
         let (_store, product) = product(source);
         assert!(product.diagnostics.is_empty(), "{:?}", product.diagnostics);
         assert_eq!(
@@ -404,7 +320,69 @@ mod host_corpus {
         let path = hirsel_core_ids::DefPath::from_full("app@1/main/witness_input").unwrap();
         let witness = product.witness_artifact(&path, target).unwrap();
         let descriptor = Descriptor::validated(&witness).unwrap();
-        let corpus = Corpus(std::collections::HashMap::from([("Input", descriptor)]));
+        Corpus(std::collections::HashMap::from([("Input", descriptor)]))
+    }
+
+    #[test]
+    fn a_closed_guest_reads_builtin_revisions_without_a_revision_table() {
+        let widen = hirsel_core_ir::Identity::plain(hirsel_core_ids::DefPath::core("float.widen"));
+        let revision =
+            hirsel_core_ir::code_revision(hirsel_core_ir::builtin_address(&widen).unwrap());
+        let source = r#"
+type Probe: codec { widen: Inline[u8, 32], n: u64 }
+type Seen: codec = Matched(u64) | Own | Widen | Stored
+type Span: codec via Probe(to: span_to, from: span_from) { p: Probe }
+fn span_to(s: Span) -> View[Probe] in s { view s.p }
+fn span_from(take p: Probe) -> Result[Span, ()] { Ok(Span(p)) }
+fn own(n: u64) -> u64 { n }
+fn probe(p: Probe) -> Seen {
+    let mine = code.describe(own)
+    if let Some(_) = code.revision(mine) {
+        return Own
+    }
+    let widen = code.describe(float.widen)
+    let Some(r) = code.revision(widen) else {
+        return Widen
+    }
+    if list.len(r) != 32 {
+        return Widen
+    }
+    for i in 0u64 .. 32 {
+        if r[i] != p.widen[i] {
+            return Widen
+        }
+    }
+    let spans: std.codec.Codec[Span] = std.codec.of()
+    if let Some(_) = std.codec.fingerprint(spans) {
+        return Stored
+    }
+    Matched(p.n + 1)
+}
+
+@validate(check_input)
+type Input { n: u64 }
+fn check_input(p: Input, mut c: std.data.Check[Input]) {
+    let mut input: Bytes = [WIDEN_BYTES]
+    if p.n == 0 { input[0] = input[0] ^ 1 }
+    list.put_word_le(mut input, 41u64)
+    let reply = std.guest.adapt(probe, input)
+    if p.n == 0 {
+        assert(reply == b"\x02\0\0\0")
+    } else {
+        assert(reply == b"\0\0\0\0\x2a\0\0\0\0\0\0\0")
+    }
+}
+pub fn witness_input() -> std.data.Witness[Input] { std.data.witness("app") }
+"#;
+        let corpus =
+            validation_corpus(&source.replace("[WIDEN_BYTES]", &format!("{:?}", revision.0)));
+        for input in ["app.Input(n: 1)", "app.Input(n: 0)"] {
+            corpus.read("Input", input, limits()).unwrap();
+        }
+    }
+
+    fn adjacent(source: &str, cases: &[(&str, u64, u64, Verdict)]) {
+        let corpus = validation_corpus(source);
         for &(input, steps, bytes, ref verdict) in cases {
             let run = |s, b| corpus.verdict("Input", input, s, b);
             assert_eq!(run(steps - 1, bytes), Verdict::Steps, "{input}");
@@ -852,9 +830,12 @@ fn guest_checked_cache_reuses_code_across_inputs_and_rechecks_edits() {
                 .unwrap();
             assert!(product.accepted(), "{:?}", product.diagnostics);
             meter.finish("module/check");
-            let code = product
-                .evaluate_code(&adapter, crate::host::HOST_TARGET.into())
-                .unwrap();
+            let Ok((_, module, entry)) =
+                product.closed_entry(&adapter, crate::host::HOST_TARGET.into())
+            else {
+                panic!("cache fixture must be closed")
+            };
+            let code = (module, entry);
             cache.stage(&code, &mut meter);
             code
         });
@@ -931,9 +912,12 @@ fn guest_checked_cache_recovers_from_killed_staging_dir_and_meters_failures() {
             .check_pack_exports(req, std::slice::from_ref(&selection), &mut meter)
             .unwrap();
         assert!(product.accepted(), "{:?}", product.diagnostics);
-        let code = product
-            .evaluate_code(&adapter, crate::host::HOST_TARGET.into())
-            .unwrap();
+        let Ok((_, module, entry)) =
+            product.closed_entry(&adapter, crate::host::HOST_TARGET.into())
+        else {
+            panic!("cache fixture must be closed")
+        };
+        let code = (module, entry);
         (cache, code)
     };
 
