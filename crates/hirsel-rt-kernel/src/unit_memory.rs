@@ -95,7 +95,8 @@ pub struct Work {
 pub struct Memory {
     pub plan: super::UntiedPlan,
     stats: bool,
-    launch: OnceLock<hirsel_core_ids::launch::Metadata>,
+    launch: OnceLock<Metadata>,
+    page_map: OnceLock<Option<(u32, std::fs::File)>>,
     pub retention: Mutex<Retention>,
     /// Each worker's spare turn stack, taken and returned without the
     /// retention lock. The pool maps them at start, and only teardown frees
@@ -115,6 +116,7 @@ pub struct Memory {
 
 /// The storage operations a running task can request from its unit pool.
 pub trait SharedMemory: crate::extent::HeapStock + crate::fiber::stock::StackStock {
+    fn page_map(&self) -> &OnceLock<Option<(u32, std::fs::File)>>;
     fn ready_scratch_bytes(&self) -> usize;
     #[cfg(feature = "record")]
     fn take_tape_buffer(&self) -> Vec<u8>;
@@ -134,6 +136,7 @@ impl Memory {
             plan,
             stats,
             launch: OnceLock::new(),
+            page_map: OnceLock::new(),
             retention: Mutex::new(Retention::new(stats)),
             spares: (0..plan.total_slots())
                 .map(|ix| {
@@ -830,6 +833,10 @@ impl Drop for Memory {
 }
 
 impl SharedMemory for Memory {
+    fn page_map(&self) -> &OnceLock<Option<(u32, std::fs::File)>> {
+        &self.page_map
+    }
+
     fn ready_scratch_bytes(&self) -> usize {
         self.plan.ready_scratch_bytes
     }

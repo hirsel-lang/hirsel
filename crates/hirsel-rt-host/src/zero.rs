@@ -1,13 +1,5 @@
-//! `rt.zero_bytes` (hirsel-core-ir crate docs, "Zero fill"): a large zero fill
-//! of list storage that leaves never-backed pages of a dedicated mapping alone.
-//!
-//! A dedicated mapping is private and anonymous, so a page with no page table
-//! entry (neither present nor swapped, per the host's page map,
-//! the kernel's `host::sys::page_map`) reads as zero and stays zero until something writes
-//! it. Only the block's owner writes it, and the owner is in this call. Every
-//! other page is written as `memset` would. Without a page map (on Darwin, or
-//! when it cannot be opened), or outside a dedicated mapping, the whole span is
-//! written.
+//! Skip only whole, absent pages of a dedicated anonymous mapping. The owner
+//! writes every other byte, including batches whose page map cannot be read.
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -22,7 +14,7 @@ const SWAPPED: u64 = 1 << 62;
 /// Pagemap entries read per `pread`.
 const BATCH: usize = 512;
 
-static PAGE_MAP: OnceLock<Option<(u32, File)>> = OnceLock::new();
+static PROCESS_PAGE_MAP: OnceLock<Option<(u32, File)>> = OnceLock::new();
 
 /// Zero `len` bytes at `at`.
 ///
@@ -47,7 +39,10 @@ pub unsafe extern "C" fn hirsel_core_zero_bytes(block: *mut u8, at: *mut u8, len
     }
     // A fork inherits an open pagemap for the parent's address space.
     let pid = std::process::id();
-    let Some((_, file)) = PAGE_MAP
+    let memory = hirsel_rt_kernel::units::memory();
+    let Some((_, file)) = memory
+        .as_ref()
+        .map_or(&PROCESS_PAGE_MAP, |pool| pool.page_map())
         .get_or_init(|| hirsel_rt_kernel::host::sys::page_map().map(|file| (pid, file)))
         .as_ref()
         .filter(|(owner, _)| *owner == pid)
@@ -56,8 +51,6 @@ pub unsafe extern "C" fn hirsel_core_zero_bytes(block: *mut u8, at: *mut u8, len
         unsafe { at.write_bytes(0, len) };
         return;
     };
-    // Only a confirmed hole ends a run. Partial pages and unread
-    // batches stay in the run, including across page-map reads.
     let mut run = start;
     let mut entries = [0u64; BATCH];
     let mut next = first;

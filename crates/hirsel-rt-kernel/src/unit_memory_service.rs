@@ -42,16 +42,13 @@ impl Memory {
         })
     }
 
-    /// Start `hirsel-memory`, optionally pinning it to `pool_cpus` when
-    /// dedicated shards are configured so Linux CFS never co-schedules it onto
-    /// a dedicated physical core.
     pub(in crate::units) fn start_with_cpus(
         self: &Arc<Self>,
         stack_bytes: usize,
         pool_cpus: Option<Vec<usize>>,
     ) -> Result<MemoryThread, String> {
         let Some(cpus) = pool_cpus else {
-            if self.plan.initial_units == 0 {
+            if self.plan.on_demand_memory {
                 let mut work = self
                     .work
                     .lock()

@@ -250,6 +250,7 @@ pub struct UntiedPlan {
     pub worker_stack_bytes: usize,
     pub host_stack_bytes: usize,
     pub memory_stack_bytes: usize,
+    pub(super) on_demand_memory: bool,
     pub unit_stack_bytes: usize,
     /// Units that may wait or sit queued while they hold a stack.
     pub stackful_units: usize,
@@ -507,6 +508,7 @@ impl UntiedPlan {
             worker_stack_bytes: worker_stack,
             host_stack_bytes: host_stack,
             memory_stack_bytes: memory_stack,
+            on_demand_memory: false,
             unit_stack_bytes: unit_stack,
             stackful_units,
             logical_units_hint,

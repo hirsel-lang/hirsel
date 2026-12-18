@@ -547,7 +547,6 @@ fn start_initial_workers(p: &Arc<Pool>, adopt: impl FnOnce()) -> Result<(), Stri
     let mut release = Release(&start, false);
     let (started, reported) = std::sync::mpsc::channel();
 
-    // 1. Spawn general worker 0.
     {
         let worker_pool = Arc::clone(p);
         let worker_start = Arc::clone(&start);
@@ -577,7 +576,6 @@ fn start_initial_workers(p: &Arc<Pool>, adopt: impl FnOnce()) -> Result<(), Stri
         p.workers.push_initial(handle);
     }
 
-    // 2. When `D > 0`, eagerly start all `D` dedicated shards.
     let shards = super::dedicated::spawn_dedicated_shards(p, &start, &started)?;
 
     drop(started);
@@ -676,7 +674,8 @@ impl HostPool {
         serve: impl FnOnce(&Self) -> R,
     ) -> Result<R, String> {
         let _reservation = reserve_pool()?;
-        let (plan, pollers) = prepare_pool(0, workers, root_limit, None)?;
+        let (mut plan, pollers) = prepare_pool(0, workers, root_limit, None)?;
+        plan.on_demand_memory = true;
         Self::serve(plan, pollers, serve)
     }
 
