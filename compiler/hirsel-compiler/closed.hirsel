@@ -171,6 +171,25 @@ pub fn guest(
         || sig.result != sig.params[0u64] {
         return Error(Entry(entry))
     }
+    let (header, ids) = section_header(m, c, graph, paths, entry, artifact)?
+    let mut row = take header
+    for function in graph.members {
+        let body = emit_body(m, c, ids, function)?
+        blob(mut row, body)
+    }
+    append_callables(mut row, m, c, ids, graph)?
+    Ok(section_bytes(row))
+}
+
+fn section_header(
+    m: source.syntax.Module,
+    c: check.Checked,
+    graph: pack_export.GuestGraph,
+    paths: List[String],
+    entry: u32,
+    artifact: Inline[u8, 32],
+) -> Result[(Bytes, Indices), Issue] {
+    let i: u64 = int.widen(entry)
     let f = m.functions[i]
     if int.widen(f.unit) >= list.len(paths) {
         return Error(Admission(MissingPath(f.unit)))
@@ -247,10 +266,16 @@ pub fn guest(
         mut row,
         ids.direct + int.narrow::[u64, u32](list.len(graph.adapters) + list.len(graph.lifted)),
     )
-    for function in graph.members {
-        let body = emit_body(m, c, ids, function)?
-        blob(mut row, body)
-    }
+    Ok((take row, take ids))
+}
+
+fn append_callables(
+    mut row: Bytes,
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    graph: pack_export.GuestGraph,
+) -> Result[(), Issue] {
     for (target, ty) in graph.adapters {
         let body = adapter(c, ids, target, ty)?
         blob(mut row, body)
@@ -269,9 +294,98 @@ pub fn guest(
         let body = body_at(m, c, ids, literal.body, literal.first, sig, entry, Some(id))?
         blob(mut row, body)
     }
+    Ok(())
+}
+
+fn section_bytes(row: Bytes) -> Bytes {
     let mut section: Bytes = list.new()
     list.put_word_le(mut section, 4u32)
     list.put_word_le(mut section, 1u32)
     blob(mut section, row)
-    Ok(take section)
+    take section
+}
+
+pub type CodeUnit {
+    identity: driver.Identity,
+    body: Bytes
+}
+
+// Indices in a body address this layout, signature and relocation table.
+// Bind each slot to its exact variant before allowing a reordered join.
+pub opaque type Assembly {
+    header: Bytes,
+    callables: Bytes,
+    slots: Map[Bytes, u64],
+    variants: List[Inline[u32, 8]]
+}
+
+pub type MaterializeIssue: key = Stopped(driver.InstanceStop) | Lowering(Issue)
+
+pub fn materialize(
+    m: source.syntax.Module,
+    c: check.Checked,
+    paths: List[String],
+    entry: u32,
+    artifact: Inline[u8, 32],
+    limit: driver.InstanceLimit,
+) -> Result[(Assembly, List[CodeUnit]), MaterializeIssue] {
+    let reached = driver.instances(m, c, entry, limit) ?=> |stop| Stopped(take stop)
+    let graph = pack_export.guest_graph(m, c, paths, entry) ?=> |issue| Lowering(Admission(take issue))
+    let sig = view c.signatures[int.widen(entry)]
+    if !list.is_empty(sig.params) || m.functions[int.widen(entry)].waits {
+        return Error(Lowering(Entry(entry)))
+    }
+    let _ = tag(sig.result) ?=> |issue| Lowering(take issue)
+    let (header, ids) = section_header(m, c, graph, paths, entry, artifact) ?=> |issue| Lowering(take issue)
+    let mut slots: Map[Bytes, u64] = map.new()
+    let mut variants: List[Inline[u32, 8]] = list.new()
+    let mut units: List[CodeUnit] = list.new()
+    for function in graph.members {
+        let i: u64 = int.widen(function)
+        let Some(nodes) = view c.body_nodes[i] else { return Error(Lowering(Unbound(function))) }
+        let key = driver.identity(m, i, nodes)
+        let body = emit_body(m, c, ids, function) ?=> |issue| Lowering(take issue)
+        map.insert(mut slots, driver.identity_key(key), list.len(units))
+        list.push(mut variants, check.digest_bytes(body))
+        list.push(mut units, CodeUnit(identity: take key, body: take body))
+    }
+    if list.len(reached) != list.len(units) { return Error(Lowering(Unbound(entry))) }
+    for key in reached {
+        if map.get(slots, driver.identity_key(key)) == None { return Error(Lowering(Unbound(entry))) }
+    }
+    let mut callables: Bytes = list.new()
+    append_callables(mut callables, m, c, ids, graph) ?=> |issue| Lowering(take issue)
+    Ok((Assembly(
+        header: take header,
+        callables: take callables,
+        slots: take slots,
+        variants: take variants,
+    ), take units))
+}
+
+pub fn join_units(plan: Assembly, units: List[CodeUnit], entry: driver.Identity) -> Result[Bytes, String] {
+    let Some(0u64) = map.get(plan.slots, driver.identity_key(entry)) else {
+        return Error("wrong entry identity")
+    }
+    let mut order: List[Option[u64]] = list.new()
+    list.fill(mut order, list.len(plan.variants), None)
+    for i in 0u64 .. list.len(units) {
+        let unit = view units[i]
+        let Some(slot) = map.get(plan.slots, driver.identity_key(unit.identity)) else {
+            return Error("unknown code identity")
+        }
+        if let Some(previous) = order[slot] {
+            if unit.body != units[previous].body { return Error("conflicting code identity") }
+        } else {
+            if check.digest_bytes(unit.body) != plan.variants[slot] { return Error("conflicting code identity") }
+            order[slot] = Some(i)
+        }
+    }
+    let mut row = clone(plan.header)
+    for item in order {
+        let Some(i) = item else { return Error("missing code identity") }
+        blob(mut row, units[i].body)
+    }
+    list.append(mut row, plan.callables)
+    Ok(section_bytes(row))
 }
