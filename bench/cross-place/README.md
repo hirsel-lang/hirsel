@@ -72,9 +72,12 @@ tools/capped python3 bench/cross-place/cross_place_bench.py \
 ```
 
 The covered-reads case sends two 64-byte arguments, a 65-byte argument and
-another 64-byte argument to each placement. The near reader must reuse its
-first queue, switch to TCP and reopen a fresh queue. The apart reader must
-stay on TCP throughout. The launcher log must show exactly two Tier 0 opens.
+another 64-byte argument to each placement. The near reader must answer its
+64-byte reads over the link, reusing its first queue and reopening a fresh one
+after the 65-byte read. A covered read off that link has no carrier, because
+the Front refuses a class child's birth-label path: the 65-byte read and every
+apart read must fail with `ConnectDenied`. The launcher log must show exactly
+two Tier 0 opens.
 
 The law holder binds a named caller for recovery. The fence and drain cases
 use Linux FUSE, `fuse-overlayfs`, `fusermount3`, and a C compiler to hold one
