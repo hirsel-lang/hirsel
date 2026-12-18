@@ -1,6 +1,7 @@
 use super::*;
 use hirsel_compiler::workspace::{Reader, query};
 use hirsel_compiler::{CheckLibraryCaps, Limit, Refusal};
+use hirsel_compiler_worker::completion;
 use hirsel_compiler_worker::workspace::{Bounds, run_request};
 use std::sync::atomic::AtomicBool;
 
@@ -621,6 +622,18 @@ fn complete_at(
     offset: u64,
     work: &mut Vec<String>,
 ) -> (Vec<u8>, Vec<Row>) {
+    let (tag, members, rows) = complete_within(state, path, offset, 100, work);
+    assert_eq!(tag, 0);
+    (members, rows)
+}
+
+fn complete_within(
+    state: &[u8],
+    path: &str,
+    offset: u64,
+    max_rows: u64,
+    work: &mut Vec<String>,
+) -> (u64, Vec<u8>, Vec<Row>) {
     let temp = tempfile::tempdir().unwrap();
     let caps = Bounds {
         raw: 1 << 20,
@@ -633,7 +646,7 @@ fn complete_at(
     input.push(6);
     component(&mut input, path.as_bytes());
     input.extend(offset.to_le_bytes());
-    input.extend(100u64.to_le_bytes());
+    input.extend(max_rows.to_le_bytes());
     let (tag, answer) = hirsel_compiler::workspace::complete(
         &input,
         CheckLibraryCaps::REGISTRY,
@@ -651,7 +664,9 @@ fn complete_at(
             (0, rows)
         },
     );
-    assert_eq!(tag, 0, "{}", String::from_utf8_lossy(&answer));
+    if tag != 0 {
+        return (tag, vec![], vec![]);
+    }
     let (members, resolution) = status(&answer);
     assert_eq!(resolution, 0);
     let mut r = Reader(answer.as_slice());
@@ -669,23 +684,50 @@ fn complete_at(
     assert_eq!(r.take(7).unwrap(), [0; 7]);
     let optional =
         |r: &mut Reader<'_>| (r.byte().unwrap() != 0).then(|| r.text().unwrap().to_owned());
-    let rows = (0..r.count().unwrap())
+    let mut spans = vec![];
+    let candidates: Vec<_> = (0..r.count().unwrap())
         .map(|_| {
             let label = r.text().unwrap().to_owned();
-            r.text().unwrap();
+            let role = match r.text().unwrap() {
+                "local" => "local",
+                "function" => "function",
+                "constant" => "constant",
+                "type" => "type",
+                "module" => "module",
+                "variant" => "variant",
+                "field" => "field",
+                other => panic!("role {other}"),
+            };
+            let imported = r.byte().unwrap() != 0;
             let detail = optional(&mut r);
             let documentation = optional(&mut r);
-            (
+            spans.push((r.count().unwrap() as u64, r.count().unwrap() as u64));
+            completion::Suggestion {
                 label,
+                role,
+                imported,
                 detail,
                 documentation,
-                r.count().unwrap() as u64,
-                r.count().unwrap() as u64,
-            )
+            }
         })
         .collect();
     r.finish().unwrap();
-    (members, rows)
+    let rows = completion::select(&candidates, &super::super::text::format)
+        .unwrap()
+        .into_iter()
+        .map(|(index, _, _)| {
+            let row = &candidates[index];
+            let (start, end) = spans[index];
+            (
+                row.label.clone(),
+                row.detail.clone(),
+                row.documentation.clone(),
+                start,
+                end,
+            )
+        })
+        .collect();
+    (0, members, rows)
 }
 
 #[test]
@@ -850,4 +892,21 @@ fn workspace_completion_matches_editor_at_same_offset() {
             .collect();
         assert_eq!(rows, editor, "{source}");
     }
+    let shadowed = "fn x() -> u64 { 1u64 }\nfn read(x: u64) -> u64 { x }";
+    state = run(edit(&state, &[("ws/app", "main.hirsel", shadowed)]));
+    let offset = shadowed.len() as u64 - 2;
+    let (tag, _, rows) = complete_within(&state, "ws/app/main.hirsel", offset, 1, &mut vec![]);
+    assert_eq!(tag, 0);
+    assert_eq!(
+        rows,
+        [(
+            "x".to_owned(),
+            Some("u64".to_owned()),
+            None,
+            offset - 1,
+            offset
+        )]
+    );
+    let (tag, _, _) = complete_within(&state, "ws/app/main.hirsel", offset, 0, &mut vec![]);
+    assert_eq!(tag, 7);
 }

@@ -308,6 +308,7 @@ pub fn run_request(
         for item in items {
             out.text(&item.label)?;
             out.text(item.role)?;
+            out.write(&[u8::from(item.imported)])?;
             out.optional(item.detail.as_deref())?;
             out.optional(item.documentation.as_deref())?;
             out.count(start as usize)?;

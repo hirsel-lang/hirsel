@@ -37,21 +37,22 @@ impl EditorSnapshot {
             &super::text::format,
         )?;
         let edit_range = range(text, found.span, encoding)?;
-        let items = found
-            .items
+        let mut rows = found.items;
+        let items = completion::select(&rows, &super::text::format)?
             .into_iter()
-            .map(|row| {
-                let mut item = json!({"label": row.label, "kind": row.kind, "sortText": row.sort,
+            .map(|(index, kind, sort)| {
+                let row = rows.get_mut(index)?;
+                let mut item = json!({"label": row.label, "kind": kind, "sortText": sort,
                     "textEdit": {"range": edit_range, "newText": row.label}});
-                if let Some(detail) = row.detail {
+                if let Some(detail) = row.detail.take() {
                     item["detail"] = json!(detail);
                 }
-                if let Some(doc) = row.documentation {
+                if let Some(doc) = row.documentation.take() {
                     item["documentation"] = json!({"kind": "markdown", "value": doc});
                 }
-                item
+                Some(item)
             })
-            .collect();
+            .collect::<Option<_>>()?;
         Some(Value::Array(items))
     }
 }

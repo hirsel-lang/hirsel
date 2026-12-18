@@ -94,16 +94,24 @@ impl TypesAt {
 pub struct Suggestion {
     pub label: String,
     pub role: &'static str,
-    pub kind: u8,
-    pub sort: String,
+    pub imported: bool,
     pub detail: Option<String>,
     pub documentation: Option<String>,
 }
 
-/// Candidates replace `span`, in presentation order.
+/// Candidates whose label starts with the typed prefix replace `span`, in candidate order.
 pub struct Completion {
     pub span: Span,
     pub items: Vec<Suggestion>,
+}
+
+/// One shown candidate: its index, LSP kind and sort text, in presentation order.
+pub fn select(items: &[Suggestion], format: Format<'_>) -> Option<Vec<(usize, u8, String)>> {
+    let rows: Vec<(&str, &str, bool)> = items
+        .iter()
+        .map(|item| (item.label.as_str(), item.role, item.imported))
+        .collect();
+    project(format, (8u8, "", rows))
 }
 
 enum Info<'a> {
@@ -111,8 +119,7 @@ enum Info<'a> {
     Type(Option<&'a str>),
 }
 
-#[derive(serde::Serialize)]
-struct Candidate<'a>(&'a str, &'static str, bool, #[serde(skip)] Info<'a>);
+struct Candidate<'a>(&'a str, &'static str, bool, Info<'a>);
 
 struct Query<'g, 'a> {
     graph: &'g Graph<'a>,
@@ -252,10 +259,11 @@ pub fn complete(
             }
         }
     }
-    let selected: Vec<(usize, u8, String)> = project(format, (8u8, prefix, &query.rows))?;
-    let mut items = Vec::with_capacity(selected.len());
-    for (row, kind, sort) in selected {
-        let Candidate(name, role, _, info) = query.rows.get(row)?;
+    let mut items = Vec::new();
+    for Candidate(name, role, imported, info) in &query.rows {
+        if !name.as_bytes().starts_with(prefix.as_bytes()) {
+            continue;
+        }
         let (detail, documentation) = match *info {
             Info::Type(ty) => (ty.map(str::to_owned), None),
             Info::Definition(id) => query.describe(id),
@@ -263,8 +271,7 @@ pub fn complete(
         items.push(Suggestion {
             label: (*name).to_owned(),
             role: *role,
-            kind,
-            sort,
+            imported: *imported,
             detail,
             documentation,
         });

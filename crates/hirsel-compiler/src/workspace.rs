@@ -141,9 +141,8 @@ pub fn complete(
             return Err((tag, rows));
         }
         let fail = |error| crate::grant::refusal(error);
-        budget
-            .emit(Reader(&rows).count().map_err(fail)?)
-            .map_err(fail)?;
+        let distinct = labels(&rows, budget).map_err(fail)?;
+        budget.emit(distinct).map_err(fail)?;
         bytes.truncate(bytes.len() - 4);
         if (bytes.len() + rows.len()) as u64 > caps.output_bytes {
             return Err(fail(Refusal::Limit(Limit::Output)));
@@ -151,6 +150,27 @@ pub fn complete(
         bytes.extend(rows);
         Ok(bytes)
     })
+}
+
+/// Rows name each label once after selection, so the row cap counts distinct labels.
+fn labels(rows: &[u8], budget: &mut Budget<'_>) -> Result<usize, Refusal> {
+    let mut rows = Reader(rows);
+    let mut seen = BTreeSet::new();
+    for _ in 0..rows.count()? {
+        let label = rows.text()?;
+        budget.charge(label.len() as u64)?;
+        seen.insert(label);
+        rows.text()?;
+        rows.byte()?;
+        for _ in 0..2 {
+            if rows.byte()? != 0 {
+                rows.text()?;
+            }
+        }
+        rows.take(8)?;
+    }
+    rows.finish()?;
+    Ok(seen.len())
 }
 
 fn respond(
