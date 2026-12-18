@@ -16,6 +16,8 @@ pub type State {
     folders: Option[List[String]],
     detached: List[String],
     projects: List[Project],
+    configs: List[config.CachedConfig],
+    published_uris: List[String],
     cwd: Option[String],
     related_info: bool,
     shadowed_arms: bool,
@@ -27,6 +29,7 @@ pub type State {
     verified_gen: u64,
     standard: Result[Bytes, String],
     std_sources: Result[String, String],
+    schemas: config.SchemaStore,
     trace: bool
 }
 
@@ -37,6 +40,8 @@ pub fn initial() -> State {
         folders: None,
         detached: list.new(),
         projects: list.new(),
+        configs: list.new(),
+        published_uris: list.new(),
         cwd: None,
         related_info: false,
         shadowed_arms: false,
@@ -48,6 +53,7 @@ pub fn initial() -> State {
         verified_gen: 0,
         standard: Error("the toolchain's std@1 capture was not supplied"),
         std_sources: Error("the toolchain passed no std@1 source directory"),
+        schemas: config.empty_store(),
         trace: false,
     )
 }
@@ -254,10 +260,17 @@ fn contains_bytes(hay: Bytes, needle: Bytes) -> bool {
     false
 }
 
-fn discover_members(root: Dir) -> List[String] waits {
+fn overlay_or_disk(root: Dir, abs_dir: String, rel: String, docs: List[text.Document]) -> Option[Bytes] waits {
+    let abs = diagnostics.join_path(abs_dir, rel)
+    if let Some(idx) = find_doc(docs, abs) {
+        return Some(clone(docs[idx].text))
+    }
+    read_optional_file(root, rel)
+}
+
+fn discover_members(root: Dir, abs_dir: String, docs: List[text.Document]) -> List[String] waits {
     let mut found: List[String] = list.new()
-    let mut manifest: Bytes = list.new()
-    if let Ok(()) = std.file.read_bounded(root, mut manifest, "hirsel.hcfg", 1048576) {
+    if let Some(manifest) = overlay_or_disk(root, abs_dir, "hirsel.hcfg", docs) {
         if contains_bytes(manifest, b"pkg_v1.Package") {
             list.push(mut found, ".")
             return take found
@@ -270,8 +283,7 @@ fn discover_members(root: Dir) -> List[String] waits {
                 Directory => {
                     if !should_skip_dir(entry.name) {
                         let sub_manifest = diagnostics.join_path(entry.name, "hirsel.hcfg")
-                        let mut probe: Bytes = list.new()
-                        if let Ok(()) = std.file.read_bounded(root, mut probe, sub_manifest, 65536) {
+                        if option.is_some(overlay_or_disk(root, abs_dir, sub_manifest, docs)) {
                             list.push(mut found, clone(entry.name))
                         }
                     }
@@ -280,7 +292,26 @@ fn discover_members(root: Dir) -> List[String] waits {
             }
         }
     }
+    for doc in docs {
+        if is_manifest(doc.path) {
+            if let Some(rel) = strip_prefix(doc.path, abs_dir) {
+                if let Some(sub) = strip_suffix_manifest(rel) {
+                    if !string.is_empty(sub) && !string.contains(sub, "/") && !has_string(found, sub) {
+                        list.push(mut found, take sub)
+                    }
+                }
+            }
+        }
+    }
     take found
+}
+
+fn strip_suffix_manifest(rel: String) -> Option[String] {
+    let suffix = "/hirsel.hcfg"
+    if !ends_with(rel, suffix) {
+        return None
+    }
+    Some(clone(string.slice(rel, 0, string.byte_len(rel) - string.byte_len(suffix))))
 }
 
 pub type Project {
@@ -290,6 +321,7 @@ pub type Project {
     members: List[String],
     prov: workspace.Provider,
     opened: bool,
+    problem: Option[String],
     published: List[String],
     items: List[String]
 }
@@ -310,6 +342,7 @@ fn new_project(take key: String, detached: bool) -> Project {
         members: list.new(),
         prov: workspace.new(),
         opened: false,
+        problem: None,
         published: list.new(),
         items: list.new(),
     )
@@ -421,85 +454,6 @@ fn in_project(p: Project, path: String) -> bool {
     }
 }
 
-fn publish_groups(
-    out: Stdout,
-    mut p: Project,
-    docs: List[text.Document],
-    groups: List[diagnostics.Published],
-) -> Result[(), WriteError] waits {
-    let mut next_published: List[String] = list.new()
-    let mut items: List[String] = list.new()
-    for g in groups {
-        for it in g.items {
-            list.push(mut items, clone(it))
-        }
-        let ver = match find_doc_by_uri(docs, g.uri) {
-            Some(idx) => Some(docs[idx].version),
-            None => None,
-        }
-        let params = diagnostics.publish_params(g.uri, ver, g.items)
-        protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
-        list.push(mut next_published, clone(g.uri))
-    }
-    for old_uri in p.published {
-        if !has_string(next_published, old_uri) {
-            let ver = match find_doc_by_uri(docs, old_uri) {
-                Some(idx) => Some(docs[idx].version),
-                None => None,
-            }
-            let params = diagnostics.publish_params(old_uri, ver, list.new())
-            protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
-        }
-    }
-    for doc in docs {
-        if in_project(p, doc.path) && !has_string(next_published, doc.uri) && !has_string(p.published, doc.uri) {
-            let params = diagnostics.publish_params(doc.uri, Some(doc.version), list.new())
-            protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
-            list.push(mut next_published, clone(doc.uri))
-        }
-    }
-    p.published = take next_published
-    p.items = take items
-    Ok(())
-}
-
-fn publish_project(out: Stdout, st: State, mut p: Project) -> Result[(), WriteError] waits {
-    let answer = workspace.diagnostics(p.prov)
-    let mut groups = diagnostics.project_answer(answer, p.path, st.docs, st.encoding, st.related_info)
-    if st.shadowed_arms {
-        let arms = workspace.advice(p.prov, p.path, None)
-        diagnostics.append_advice(mut groups, arms, st.docs, st.encoding)
-    }
-    publish_groups(out, mut p, st.docs, groups)
-}
-
-fn publish_problem(out: Stdout, st: State, mut p: Project, message: String) -> Result[(), WriteError] waits {
-    let mut item = "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"severity\":1,\"source\":\"hirsel\",\"message\":"
-    std.json.push_quoted(mut item, message)
-    string.push(mut item, "}")
-    let mut groups: List[diagnostics.Published] = list.new()
-    for doc in st.docs {
-        if in_project(p, doc.path) {
-            list.push(mut groups, diagnostics.Published(uri: clone(doc.uri), items: [clone(item)]))
-        }
-    }
-    publish_groups(out, mut p, st.docs, groups)?
-    p.items = list.new()
-    Ok(())
-}
-
-fn clear_project(out: Stdout, st: State, p: Project) -> Result[(), WriteError] waits {
-    for uri in p.published {
-        let ver = match find_doc_by_uri(st.docs, uri) {
-            Some(idx) => Some(st.docs[idx].version),
-            None => None,
-        }
-        let params = diagnostics.publish_params(uri, ver, list.new())
-        protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
-    }
-    Ok(())
-}
-
 fn parent_dir(p: String) -> Option[String] {
     let pb = string.as_bytes(p)
     let mut i = list.len(pb)
@@ -604,6 +558,11 @@ fn workspace_root(root: Dir, mut st: State, dir: String) -> String waits {
             }
         }
         let manifest = diagnostics.join_path(up, "hirsel.hcfg")
+        if let Some(idx) = find_doc(st.docs, manifest) {
+            if owns(st, manifest) && contains_bytes(st.docs[idx].text, b"pkg_v1.Workspace") {
+                return up
+            }
+        }
         if let Some(rel) = locate(root, mut st, manifest) {
             if let Some(found) = read_optional_file(root, rel) {
                 if contains_bytes(found, b"pkg_v1.Workspace") {
@@ -619,14 +578,22 @@ fn project_key(root: Dir, mut st: State, path: String) -> Option[(String, bool)]
     if !owns(st, path) {
         return None
     }
-    if ends_with(path, ".hcfg") {
-        if !is_manifest(path) || has_string(st.detached, path) {
-            return None
+    if config.is_config(path) {
+        if is_manifest(path) && !has_string(st.detached, path) {
+            let Some(dir) = parent_dir(path) else {
+                return None
+            }
+            return Some((workspace_root(root, mut st, dir), false))
         }
-        let Some(dir) = parent_dir(path) else {
-            return None
+        if let Some(idx) = find_doc(st.docs, path) {
+            let doc_root = config.document_root(st.docs[idx].text)
+            if let config.Registered(_) = config.select(path, doc_root) {
+                if let Some(dir) = manifest_directory(root, mut st, path) {
+                    return Some((workspace_root(root, mut st, dir), false))
+                }
+            }
         }
-        return Some((workspace_root(root, mut st, dir), false))
+        return None
     }
     if has_string(st.detached, path) {
         return Some((clone(path), true))
@@ -657,38 +624,223 @@ fn project_dir(root: Dir, mut st: State, path: String) -> Dir waits {
     }
 }
 
-fn open_project(root: Dir, out: Stdout, mut st: State, mut p: Project) -> Result[(), WriteError] waits {
+fn open_project(root: Dir, mut st: State, mut p: Project) waits {
     p.prov = workspace.new()
     workspace.set_std(mut p.prov, clone(st.standard), clone(st.std_sources))
+    p.problem = None
     if p.detached {
         p.members = ["."]
         let ws = build_workspace(root, p, st.docs)
         workspace.open(mut p.prov, take ws, None, None)
         p.opened = true
-        return publish_project(out, st, mut p)
+        return
     }
     let dir = project_dir(root, mut st, p.path)
-    p.members = discover_members(dir)
+    p.members = discover_members(dir, p.path, st.docs)
     let root_manifest = if has_string(p.members, ".") {
         None
     } else {
-        read_optional_file(dir, "hirsel.hcfg")
+        overlay_or_disk(dir, p.path, "hirsel.hcfg", st.docs)
     }
     let root_lock = read_optional_file(dir, "hirsel.lock")
     if option.is_none(root_lock) && !list.is_empty(p.members) {
         p.opened = false
-        let message = "hirsel.lock is missing. Run hirsel lock . in \(p.path) to refresh package analysis."
-        return publish_problem(out, st, mut p, message)
+        p.problem = Some("hirsel.lock is missing. Run hirsel lock . in \(p.path) to refresh package analysis.")
+        return
     }
     let ws = build_workspace(dir, p, st.docs)
     workspace.open(mut p.prov, take ws, take root_manifest, take root_lock)
     p.opened = true
-    publish_project(out, st, mut p)
 }
 
-// Regroup the open documents into projects. A changed document is applied as an edit to
-// its project; every other project is only reopened when `all` is set.
-fn sync(root: Dir, out: Stdout, mut st: State, changed: String, take changed_bytes: Bytes, all: bool, quiet: bool) -> Result[(), WriteError] waits {
+fn project_for_list(projects: List[Project], path: String) -> Option[u64] {
+    let mut best: Option[u64] = None
+    let mut best_len = 0u64
+    for i in 0u64 .. list.len(projects) {
+        let p = view projects[i]
+        if p.detached {
+            if p.key == path {
+                return Some(i)
+            }
+        } else if let Some(_) = strip_prefix(path, p.path) {
+            if string.byte_len(p.path) >= best_len {
+                best = Some(i)
+                best_len = string.byte_len(p.path)
+            }
+        }
+    }
+    best
+}
+
+fn find_config(configs: List[config.CachedConfig], path: String) -> Option[u64] {
+    for i in 0u64 .. list.len(configs) {
+        if configs[i].path == path {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn problem_item(message: String) -> String {
+    let mut item = "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"severity\":1,\"source\":\"hirsel\",\"message\":"
+    std.json.push_quoted(mut item, message)
+    string.push(mut item, "}")
+    take item
+}
+
+fn is_coded_diag(item: String) -> bool {
+    string.contains(item, "\"code\":")
+}
+
+fn put_diag_entry(mut by_uri: Map[String, List[String]], uri: String, take item: String) {
+    let mut cur = match map.remove(mut by_uri, uri) {
+        Some(take xs) => xs,
+        None => list.new(),
+    }
+    if !has_string(cur, item) {
+        list.push(mut cur, take item)
+    }
+    map.insert(mut by_uri, clone(uri), take cur)
+}
+
+fn ensure_uri_entry(mut by_uri: Map[String, List[String]], uri: String) {
+    if option.is_none(map.get(by_uri, uri)) {
+        map.insert(mut by_uri, clone(uri), list.new())
+    }
+}
+
+fn publish_all(
+    out: Stdout,
+    mut st: State,
+    take next_projects: List[Project],
+    next_configs: List[config.CachedConfig],
+    rx: Receiver[Result[Option[Bytes], String]],
+    mut inbox: Inbox,
+) -> Result[bool, WriteError] waits {
+    flush_cancelled(out, rx, mut inbox)?
+    if inbox_has_change(inbox) {
+        st.projects = take next_projects
+        st.configs = clone(next_configs)
+        return Ok(false)
+    }
+    let mut by_uri: Map[String, List[String]] = map.new()
+    let mut cfg_has_diags: Map[String, bool] = map.new()
+    for doc in st.docs {
+        if owns(st, doc.path) {
+            ensure_uri_entry(mut by_uri, doc.uri)
+        }
+    }
+    for cfg in next_configs {
+        let uri = match find_doc(st.docs, cfg.path) {
+            Some(idx) => clone(st.docs[idx].uri),
+            None => text.file_uri(cfg.path),
+        }
+        ensure_uri_entry(mut by_uri, uri)
+        if !list.is_empty(cfg.diagnostics) {
+            map.insert(mut cfg_has_diags, clone(uri), true)
+            for item in cfg.diagnostics {
+                put_diag_entry(mut by_uri, uri, clone(item))
+            }
+        }
+    }
+    for i in 0u64 .. list.len(next_projects) {
+        if !next_projects[i].opened {
+            next_projects[i].items = list.new()
+            if let Some(msg) = view next_projects[i].problem {
+                let item = problem_item(msg)
+                for doc in st.docs {
+                    if in_project(next_projects[i], doc.path) {
+                        if config.is_config(doc.path) {
+                            if is_manifest(doc.path) && option.is_none(map.get(cfg_has_diags, doc.uri)) {
+                                put_diag_entry(mut by_uri, doc.uri, clone(item))
+                            }
+                        } else {
+                            put_diag_entry(mut by_uri, doc.uri, clone(item))
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        let answer = workspace.diagnostics(next_projects[i].prov)
+        let mut groups = diagnostics.project_answer(answer, next_projects[i].path, st.docs, st.encoding, st.related_info)
+        if st.shadowed_arms {
+            let arms = workspace.advice(next_projects[i].prov, next_projects[i].path, None)
+            diagnostics.append_advice(mut groups, arms, st.docs, st.encoding)
+        }
+        let mut proj_items: List[String] = list.new()
+        for g in groups {
+            let is_cfg_uri = ends_with(g.uri, ".hcfg")
+            let has_cfg = option.is_some(map.get(cfg_has_diags, g.uri))
+            for it in g.items {
+                list.push(mut proj_items, clone(it))
+                if is_cfg_uri && has_cfg && !is_coded_diag(it) {
+                    continue
+                }
+                put_diag_entry(mut by_uri, g.uri, clone(it))
+            }
+        }
+        for member in answer.members {
+            if let UnavailableMember(msg) = view member.coverage {
+                let item = problem_item(msg)
+                for doc in st.docs {
+                    if !config.is_config(doc.path) && in_project(next_projects[i], doc.path) {
+                        let belongs = if member.directory == diagnostics.ROOT_MEMBER {
+                            true
+                        } else if let Some((dm, _)) = member_for_path(next_projects[i], doc.path) {
+                            wire_dir(dm) == member.directory
+                        } else {
+                            false
+                        }
+                        if belongs {
+                            put_diag_entry(mut by_uri, doc.uri, clone(item))
+                        }
+                    }
+                }
+            }
+        }
+        next_projects[i].items = take proj_items
+    }
+    let mut uris: List[String] = list.new()
+    for (u, _) in by_uri {
+        list.push(mut uris, clone(u))
+    }
+    list.sort_ordered(mut uris)
+    for old_uri in st.published_uris {
+        if !has_string(uris, old_uri) {
+            let params = diagnostics.publish_params(old_uri, None, list.new())
+            protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
+        }
+    }
+    for u in uris {
+        let items = match map.get(by_uri, u) {
+            Some(xs) => clone(xs),
+            None => list.new(),
+        }
+        let ver = match find_doc_by_uri(st.docs, u) {
+            Some(idx) => Some(st.docs[idx].version),
+            None => None,
+        }
+        let params = diagnostics.publish_params(u, ver, items)
+        protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
+    }
+    st.published_uris = take uris
+    st.projects = take next_projects
+    st.configs = clone(next_configs)
+    Ok(true)
+}
+
+fn sync(
+    root: Dir,
+    out: Stdout,
+    mut st: State,
+    changed: String,
+    take changed_bytes: Bytes,
+    all: bool,
+    quiet: bool,
+    rx: Receiver[Result[Option[Bytes], String]],
+    mut inbox: Inbox,
+) -> Result[bool, WriteError] waits {
     let mut wanted: List[(String, bool)] = list.new()
     let mut paths: List[String] = list.new()
     for doc in st.docs {
@@ -725,8 +877,6 @@ fn sync(root: Dir, out: Stdout, mut st: State, changed: String, take changed_byt
         }
         if keep {
             list.push(mut next, clone(p))
-        } else {
-            clear_project(out, st, p)?
         }
     }
     for (k, d) in wanted {
@@ -741,24 +891,98 @@ fn sync(root: Dir, out: Stdout, mut st: State, changed: String, take changed_byt
             list.push(mut next, new_project(clone(k), d))
         }
     }
+    let changed_is_non_manifest_cfg = config.is_config(changed) && !is_manifest(changed)
     for i in 0u64 .. list.len(next) {
         if !next[i].opened || all {
-            open_project(root, out, mut st, mut next[i])?
-        } else if next[i].key == changed_key {
-            if let Some((dir, inner)) = member_for_path(next[i], changed) {
-                let mut edits: List[compiler.WorkspaceEdit] = list.new()
-                list.push(mut edits, Put(directory: wire_dir(dir), file: compiler.WorkspaceFile(path: inner, content: clone(changed_bytes))))
-                workspace.edit(mut next[i].prov, edits)
-                if !quiet {
-                    publish_project(out, st, mut next[i])?
+            open_project(root, mut st, mut next[i])
+        } else if next[i].key == changed_key && !changed_is_non_manifest_cfg {
+            if !list.is_empty(next[i].members) {
+                if let Some((dir, inner)) = member_for_path(next[i], changed) {
+                    let mut edits: List[compiler.WorkspaceEdit] = list.new()
+                    list.push(mut edits, Put(directory: wire_dir(dir), file: compiler.WorkspaceFile(path: inner, content: clone(changed_bytes))))
+                    workspace.edit(mut next[i].prov, edits)
+                } else {
+                    open_project(root, mut st, mut next[i])
                 }
             } else {
-                open_project(root, out, mut st, mut next[i])?
+                open_project(root, mut st, mut next[i])
             }
         }
     }
-    st.projects = take next
-    Ok(())
+    let mut next_configs: List[config.CachedConfig] = list.new()
+    for doc in st.docs {
+        if !config.is_config(doc.path) || !owns(st, doc.path) {
+            continue
+        }
+        let root_opt = config.document_root(doc.text)
+        let cfg = match config.select(doc.path, clone(root_opt)) {
+            config.BuiltIn(take roots) => config.check_builtin(st.schemas, doc, take roots, root_opt, st.encoding, st.related_info),
+            config.Registered(take r) => match project_for_list(next, doc.path) {
+                Some(pi) => config.check_registered(
+                    doc, take r, next[pi].prov, next[pi].path, next[pi].opened, next[pi].problem, st.encoding, st.related_info,
+                ),
+                None => config.single_diag_config(
+                    doc, r.start, r.end, "data.root.no_workspace",
+                    "document root \(r.alias).\(r.ty) is not built in, and no workspace encloses this file to register it",
+                    st.encoding,
+                ),
+            },
+        }
+        list.push(mut next_configs, take cfg)
+    }
+    if quiet {
+        st.projects = take next
+        st.configs = take next_configs
+        return Ok(false)
+    }
+    publish_all(out, mut st, take next, next_configs, rx, mut inbox)
+}
+
+fn config_position_offset(params: std.json.Json, doc: text.Document, enc: u8) -> Option[u64] {
+    let pv = jfield(params, "position")?
+    let lv = jfield(pv, "line")?
+    let cv = jfield(pv, "character")?
+    let line = std.json.as_u64(lv)?
+    let ch = std.json.as_u64(cv)?
+    text.position_to_offset(doc.text, doc.lines, line, ch, enc)
+}
+
+fn answer_config_request(method: String, pv: std.json.Json, st: State, path: String) -> Option[Result[String, (i64, String)]] {
+    if method == "textDocument/hover" {
+        let Some(di) = find_doc(st.docs, path) else { return Some(Ok("null")) }
+        let Some(ci) = find_config(st.configs, path) else { return Some(Ok("null")) }
+        if !st.configs[ci].has_schema { return Some(Ok("null")) }
+        let Some(off) = config_position_offset(pv, st.docs[di], st.encoding) else { return Some(Ok("null")) }
+        return Some(Ok(config.hover_json(st.docs[di], st.configs[ci], off, st.encoding)))
+    }
+    if method == "textDocument/definition" {
+        let Some(di) = find_doc(st.docs, path) else { return Some(Ok("null")) }
+        let Some(ci) = find_config(st.configs, path) else { return Some(Ok("null")) }
+        if !st.configs[ci].has_schema { return Some(Ok("null")) }
+        let Some(off) = config_position_offset(pv, st.docs[di], st.encoding) else { return Some(Ok("null")) }
+        return Some(Ok(config.definition_json(st.docs[di], st.configs[ci], off, st.encoding, st.link_support)))
+    }
+    if method == "textDocument/completion" {
+        let Some(di) = find_doc(st.docs, path) else { return Some(Ok("[]")) }
+        let Some(ci) = find_config(st.configs, path) else { return Some(Ok("[]")) }
+        if !st.configs[ci].has_schema { return Some(Ok("[]")) }
+        let Some(off) = config_position_offset(pv, st.docs[di], st.encoding) else { return Some(Ok("[]")) }
+        return Some(Ok(config.completion_json(st.docs[di], st.configs[ci], off, st.encoding)))
+    }
+    if method == "textDocument/documentSymbol"
+        || method == "textDocument/codeAction"
+        || method == "textDocument/inlayHint"
+        || method == "textDocument/documentHighlight"
+        || method == "textDocument/references" {
+        return Some(Ok("[]"))
+    }
+    if method == "textDocument/signatureHelp" || method == "textDocument/prepareRename" {
+        return Some(Ok("null"))
+    }
+    if method == "textDocument/semanticTokens/full" {
+        return Some(Ok("{\"data\":[]}"))
+    }
+    None
 }
 
 fn answer_request(
@@ -769,6 +993,15 @@ fn answer_request(
     root_path: String,
     items: List[String],
 ) -> Option[Result[String, (i64, String)]] waits {
+    let req_path = request_path(pv)
+    if config.is_config(req_path) {
+        if method == "textDocument/formatting" || method == "textDocument/rangeFormatting" {
+            return editor.handle(method, pv, prov, root_path, st.docs, st.encoding)
+        }
+        if let Some(take r) = answer_config_request(method, pv, st, req_path) {
+            return Some(r)
+        }
+    }
     if method == "hirsel/eval" {
         Some(eval_answer(pv, prov, root_path, st.docs, st.encoding))
     } else if method == "textDocument/codeAction" {
@@ -991,26 +1224,6 @@ fn handle_initialize(mut st: State, params: std.json.Json) -> bool {
     true
 }
 
-fn change_pending(r: protocol.StreamReader) -> bool {
-    for take body in protocol.buffered(r) {
-        let Ok(text) = string.from_utf8(take body) else {
-            continue
-        }
-        region reg {
-            let Ok(msg) = std.json.parse(reg, text) else {
-                continue
-            }
-            let Some(m) = jfield(msg, "method") else {
-                continue
-            }
-            if jstr(m) == Some("textDocument/didChange") {
-                return true
-            }
-        }
-    }
-    false
-}
-
 fn eval_reply(status: String, value: String, json: String) -> String {
     let mut out = "{\"status\":"
     std.json.push_quoted(mut out, status)
@@ -1177,27 +1390,86 @@ fn hex_digest(d: Inline[u8, 32]) -> String {
     }
 }
 
-fn cancel_pending(r: protocol.StreamReader, id_raw: String) -> bool {
-    for take body in protocol.buffered(r) {
-        let Ok(text) = string.from_utf8(take body) else {
-            continue
+type ReaderJob: send {
+    input: Stdin,
+    tx: Sender[Result[Option[Bytes], String]],
+}
+
+fn read_frames_task(take job: ReaderJob) -> () waits {
+    let ReaderJob(input: input, tx: tx) = take job
+    let mut r = protocol.reader()
+    loop {
+        let frame = protocol.read_frame(input, mut r)
+        let stop = match view frame {
+            Ok(None) | Error(_) => true,
+            Ok(Some(_)) => false,
         }
+        if let Error(_) = channel.send(tx, take frame) {
+            return
+        }
+        if stop {
+            return
+        }
+    }
+}
+
+type Inbox {
+    items: List[Result[Option[Bytes], String]],
+    pos: u64,
+    cancelled_done: List[String],
+}
+
+fn drain_inbox(rx: Receiver[Result[Option[Bytes], String]], mut inbox: Inbox) {
+    loop {
+        match channel.try_receive(rx) {
+            Ok(take item) => list.push(mut inbox.items, take item),
+            Error(_) => break,
+        }
+    }
+}
+
+fn next_inbox_frame(rx: Receiver[Result[Option[Bytes], String]], mut inbox: Inbox) -> Result[Option[Bytes], String] waits {
+    drain_inbox(rx, mut inbox)
+    if inbox.pos < list.len(inbox.items) {
+        let item = clone(inbox.items[inbox.pos])
+        inbox.pos += 1
+        if inbox.pos == list.len(inbox.items) {
+            list.clear(mut inbox.items)
+            inbox.pos = 0
+        }
+        return item
+    }
+    match channel.receive(rx) {
+        Ok(take item) => item,
+        Error(_) => Ok(None),
+    }
+}
+
+fn inbox_has_change(inbox: Inbox) -> bool {
+    for i in inbox.pos .. list.len(inbox.items) {
+        let Ok(Some(body)) = view inbox.items[i] else { continue }
+        let Ok(text_body) = string.from_utf8(clone(body)) else { continue }
         region reg {
-            let Ok(msg) = std.json.parse(reg, text) else {
-                continue
+            let Ok(msg) = std.json.parse(reg, text_body) else { continue }
+            let Some(m) = jfield(msg, "method") else { continue }
+            if jstr(m) == Some("textDocument/didChange") {
+                return true
             }
-            let Some(m) = jfield(msg, "method") else {
-                continue
-            }
-            if jstr(m) != Some("$/cancelRequest") {
-                continue
-            }
-            let Some(pv) = jfield(msg, "params") else {
-                continue
-            }
-            let Some(iv) = jfield(pv, "id") else {
-                continue
-            }
+        }
+    }
+    false
+}
+
+fn inbox_has_cancel(inbox: Inbox, id_raw: String) -> bool {
+    for i in inbox.pos .. list.len(inbox.items) {
+        let Ok(Some(body)) = view inbox.items[i] else { continue }
+        let Ok(text_body) = string.from_utf8(clone(body)) else { continue }
+        region reg {
+            let Ok(msg) = std.json.parse(reg, text_body) else { continue }
+            let Some(m) = jfield(msg, "method") else { continue }
+            if jstr(m) != Some("$/cancelRequest") { continue }
+            let Some(pv) = jfield(msg, "params") else { continue }
+            let Some(iv) = jfield(pv, "id") else { continue }
             if jraw_id(iv) == Some(clone(id_raw)) {
                 return true
             }
@@ -1206,12 +1478,66 @@ fn cancel_pending(r: protocol.StreamReader, id_raw: String) -> bool {
     false
 }
 
-pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools: Dir) -> Result[u8, String] waits {
+fn flush_cancelled(out: Stdout, rx: Receiver[Result[Option[Bytes], String]], mut inbox: Inbox) -> Result[(), WriteError] waits {
+    drain_inbox(rx, mut inbox)
+    let mut cancels: List[String] = list.new()
+    for i in inbox.pos .. list.len(inbox.items) {
+        let Ok(Some(body)) = view inbox.items[i] else { continue }
+        let Ok(text_body) = string.from_utf8(clone(body)) else { continue }
+        region reg {
+            let Ok(msg) = std.json.parse(reg, text_body) else { continue }
+            let Some(m) = jfield(msg, "method") else { continue }
+            if jstr(m) != Some("$/cancelRequest") { continue }
+            let Some(pv) = jfield(msg, "params") else { continue }
+            let Some(iv) = jfield(pv, "id") else { continue }
+            if let Some(take cid) = jraw_id(iv) {
+                if !has_string(cancels, cid) {
+                    list.push(mut cancels, take cid)
+                }
+            }
+        }
+    }
+    if list.is_empty(cancels) {
+        return Ok(())
+    }
+    for i in inbox.pos .. list.len(inbox.items) {
+        let Ok(Some(body)) = view inbox.items[i] else { continue }
+        let Ok(text_body) = string.from_utf8(clone(body)) else { continue }
+        region reg {
+            let Ok(msg) = std.json.parse(reg, text_body) else { continue }
+            let Some(iv) = jfield(msg, "id") else { continue }
+            let Some(id_raw) = jraw_id(iv) else { continue }
+            let Some(_) = jfield(msg, "method") else { continue }
+            if has_string(cancels, id_raw) && !has_string(inbox.cancelled_done, id_raw) {
+                protocol.write_frame(out, protocol.json_error(clone(id_raw), -32800, "Request cancelled"))?
+                list.push(mut inbox.cancelled_done, take id_raw)
+            }
+        }
+    }
+    Ok(())
+}
+
+fn take_cancelled_done(mut inbox: Inbox, id_raw: String) -> bool {
+    if !has_string(inbox.cancelled_done, id_raw) {
+        return false
+    }
+    let old = replace(mut inbox.cancelled_done, list.new())
+    let mut removed = false
+    for x in old {
+        if !removed && x == id_raw {
+            removed = true
+        } else {
+            list.push(mut inbox.cancelled_done, clone(x))
+        }
+    }
+    true
+}
+
+pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools: Dir, schemas_dir: Dir, tasks: Tasks) -> Result[u8, String] waits {
     let usage = "hirsel-lsp takes the std@1 source directory and an optional --stats"
     if args.len(argv) > 2 {
         return Error(usage)
     }
-    let mut r = protocol.reader()
     let mut st = initial()
     st.trace = match args.get(argv, 1) {
         None => false,
@@ -1222,12 +1548,25 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
         Ok(capture) => installed_sources(tools, capture, args.get(argv, 0)),
         Error(why) => Error(clone(why)),
     }
+    st.schemas = config.load_store(schemas_dir, args.get(argv, 0))
     let mut empty = workspace.new()
     workspace.set_std(mut empty, clone(st.standard), clone(st.std_sources))
+    let (tx, rx) = channel.new::[Result[Option[Bytes], String]](64)
+    let mut reader_task = task.spawn(tasks, bytes 33554432, ReaderJob(input: input, tx: take tx), read_frames_task)
+    let mut inbox = Inbox(items: list.new(), pos: 0, cancelled_done: list.new())
     loop {
-        let frame = match protocol.read_frame(input, mut r)? {
-            None => return Ok(0u8),
-            Some(take b) => b,
+        let frame = match next_inbox_frame(rx, mut inbox) {
+            Ok(None) => {
+                task.cancel(mut reader_task)
+                let _ = task.join(take reader_task)
+                return Ok(0u8)
+            },
+            Ok(Some(take b)) => b,
+            Error(take msg) => {
+                task.cancel(mut reader_task)
+                let _ = task.join(take reader_task)
+                return Error(take msg)
+            },
         }
         let body_text = match string.from_utf8(take frame) {
             Ok(take s) => s,
@@ -1286,6 +1625,9 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                 },
             }
             if let Some(id_raw) = id_opt {
+                if take_cancelled_done(mut inbox, clone(id_raw)) {
+                    continue
+                }
                 if st.phase == PHASE_BEFORE_INIT {
                     if method == "initialize" {
                         let ok = match jfield(msg, "params") {
@@ -1301,12 +1643,13 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                         protocol.write_frame(out, protocol.json_error(id_raw, -32002, "Server not initialized")) ?=> |_| "stdout write failed"
                     }
                 } else if st.phase == PHASE_RUNNING {
+                    drain_inbox(rx, mut inbox)
                     if method == "shutdown" {
                         st.phase = PHASE_SHUTDOWN
                         protocol.write_frame(out, protocol.json_result(id_raw, "null")) ?=> |_| "stdout write failed"
                     } else if method == "initialize" {
                         protocol.write_frame(out, protocol.json_error(id_raw, -32600, "Invalid request")) ?=> |_| "stdout write failed"
-                    } else if cancel_pending(r, id_raw) {
+                    } else if inbox_has_cancel(inbox, id_raw) {
                         protocol.write_frame(out, protocol.json_error(id_raw, -32800, "Request cancelled")) ?=> |_| "stdout write failed"
                     } else if let Some(pv) = jfield(msg, "params") {
                         let answer = match project_for(st, request_path(pv)) {
@@ -1335,6 +1678,8 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                 }
             } else if method == "exit" {
                 let code = if st.phase == PHASE_SHUTDOWN { 0u8 } else { 1u8 }
+                task.cancel(mut reader_task)
+                let _ = task.join(take reader_task)
                 return Ok(code)
             } else if st.phase == PHASE_RUNNING {
                 if method == "initialized" {
@@ -1343,7 +1688,7 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                     }
                 } else if method == "textDocument/didSave" || method == "workspace/didChangeWatchedFiles" {
                     st.generation += 1
-                    sync(root, out, mut st, "", list.new(), true, false) ?=> |_| "stdout write failed"
+                    let _ = sync(root, out, mut st, "", list.new(), true, false, rx, mut inbox) ?=> |_| "stdout write failed"
                 } else if method == "workspace/didChangeWorkspaceFolders" {
                     st.generation += 1
                     if let Some(pv) = jfield(msg, "params") {
@@ -1407,7 +1752,7 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                 }
                             }
                             st.folders = Some(take folders)
-                            sync(root, out, mut st, "", list.new(), true, false) ?=> |_| "stdout write failed"
+                            let _ = sync(root, out, mut st, "", list.new(), true, false, rx, mut inbox) ?=> |_| "stdout write failed"
                         }
                     }
                 } else if method == "textDocument/didOpen" {
@@ -1430,8 +1775,8 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                             }
                                         }
                                         trace_work(err, st, "checking", "")
-                                        sync(root, out, mut st, path, take raw, false, false) ?=> |_| "stdout write failed"
-                                        trace_work(err, st, "published", path)
+                                        let published = sync(root, out, mut st, path, take raw, false, false, rx, mut inbox) ?=> |_| "stdout write failed"
+                                        trace_work(err, st, if published { "published" } else { "discarded" }, path)
                                     }
                                 }
                             }
@@ -1449,10 +1794,11 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                                 st.docs[idx].version = ver
                                                 st.docs[idx].text = clone(updated_bytes)
                                                 st.docs[idx].lines = take updated_lines
-                                                let pending = change_pending(r)
+                                                drain_inbox(rx, mut inbox)
+                                                let pending = inbox_has_change(inbox)
                                                 trace_work(err, st, "checking", "")
-                                                sync(root, out, mut st, path, take updated_bytes, false, pending) ?=> |_| "stdout write failed"
-                                                trace_work(err, st, if pending { "discarded" } else { "published" }, path)
+                                                let published = sync(root, out, mut st, path, take updated_bytes, false, pending, rx, mut inbox) ?=> |_| "stdout write failed"
+                                                trace_work(err, st, if published { "published" } else { "discarded" }, path)
                                             }
                                         }
                                     }
@@ -1481,6 +1827,12 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                                 list.push(mut st.detached, clone(d))
                                             }
                                         }
+                                        let old_pub = replace(mut st.published_uris, list.new())
+                                        for u in old_pub {
+                                            if u != uri {
+                                                list.push(mut st.published_uris, clone(u))
+                                            }
+                                        }
                                         let params = diagnostics.publish_params(uri, None, list.new())
                                         protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params)) ?=> |_| "stdout write failed"
                                         for i in 0u64 .. list.len(st.projects) {
@@ -1495,7 +1847,7 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                                 st.projects[i].published = take kept_uris
                                             }
                                         }
-                                        sync(root, out, mut st, "", list.new(), false, false) ?=> |_| "stdout write failed"
+                                        let _ = sync(root, out, mut st, "", list.new(), false, false, rx, mut inbox) ?=> |_| "stdout write failed"
                                     }
                                 }
                             }

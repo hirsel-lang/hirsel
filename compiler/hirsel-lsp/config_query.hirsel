@@ -1,0 +1,638 @@
+type RowEdge {
+    name: String,
+    fallback: String,
+    target: u64,
+}
+
+type TypeRow {
+    kind: String,
+    module: String,
+    name: String,
+    edges: List[RowEdge],
+}
+
+type PathStep {
+    kind: String,
+    child: u64,
+    name: String,
+    start: u64,
+    end: u64,
+    labels: List[String],
+}
+
+type Occurrence {
+    start: u64,
+    end: u64,
+    module: String,
+    owner: String,
+    variant: String,
+    field: String,
+    markdown: String,
+}
+
+const MAX_U64: u64 = 18446744073709551615
+
+fn q_push_bytes(mut out: Bytes, data: Bytes) {
+    list.put_word_le(mut out, list.len(data))
+    list.append(mut out, data)
+}
+
+fn q_push_text(mut out: Bytes, value: String) {
+    q_push_bytes(mut out, string.as_bytes(value))
+}
+
+fn q_byte(data: Bytes, mut at: u64) -> Option[u8] {
+    if at >= list.len(data) { return None }
+    let b = data[at]
+    at += 1
+    Some(b)
+}
+
+fn q_word(data: Bytes, mut at: u64) -> Option[u64] {
+    if at + 8 > list.len(data) { return None }
+    let v = list.word_le::[u64](data, at)
+    at += 8
+    Some(v)
+}
+
+fn q_chunk(data: Bytes, mut at: u64) -> Option[Bytes] {
+    let n = q_word(data, mut at)?
+    if n > list.len(data) - at { return None }
+    let mut out: Bytes = list.with_capacity(n)
+    list.append(mut out, list.slice(data, at, at + n))
+    at += n
+    Some(take out)
+}
+
+fn q_text(data: Bytes, mut at: u64) -> Option[String] {
+    let raw = q_chunk(data, mut at)?
+    match string.from_utf8(take raw) {
+        Ok(take s) => Some(s),
+        Error(_) => None,
+    }
+}
+
+fn scalar_name(s: evaluator.validate.Scalar) -> String {
+    match s {
+        Bool => "bool",
+        Char => "char",
+        U8 => "u8",
+        U16 => "u16",
+        U32 => "u32",
+        U64 => "u64",
+        I8 => "i8",
+        I16 => "i16",
+        I32 => "i32",
+        I64 => "i64",
+        F32 => "f32",
+        F64 => "f64",
+        Str => "String",
+        Octets => "Bytes",
+    }
+}
+
+fn format_signed_word(bits: u64, mask: u64, sign_bit: u64, modulus: u64) -> String {
+    if (bits & sign_bit) != 0 {
+        let mag = modulus - (bits & mask)
+        "-\(mag)"
+    } else {
+        "\(bits & mask)"
+    }
+}
+
+fn format_default_value(s: evaluator.validate.Schema, f: evaluator.validate.Field) -> String {
+    let Some(d) = view f.default else { return string.new() }
+    match d {
+        Empty => "[]",
+        Chars(b) => {
+            let Ok(text) = string.from_utf8(clone(b)) else { return string.new() }
+            let mut out = string.new()
+            std.json.push_quoted(mut out, text)
+            take out
+        },
+        Raw(b) => {
+            let mut out = "b\""
+            for x in b {
+                if x >= 32u8 && x < 127u8 && x != b'"' && x != b'\\' {
+                    let mut one: Bytes = [x]
+                    if let Ok(ch) = string.from_utf8(take one) {
+                        string.push(mut out, ch)
+                    }
+                } else {
+                    string.push(mut out, "\\x")
+                    string.push_uint(mut out, int.widen(x), 16, 2, '0')
+                }
+            }
+            string.push(mut out, "\"")
+            take out
+        },
+        Bits(w) => match s.shapes[int.widen(f.shape)] {
+            Leaf(Bool) => if w != 0 { "true" } else { "false" },
+            Leaf(U8) | Leaf(U16) | Leaf(U32) | Leaf(U64) => "\(w)",
+            Leaf(I8) => format_signed_word(w, 0xffu64, 0x80u64, 0x100u64),
+            Leaf(I16) => format_signed_word(w, 0xffffu64, 0x8000u64, 0x10000u64),
+            Leaf(I32) => format_signed_word(w, 0xffffffffu64, 0x80000000u64, 0x100000000u64),
+            Leaf(I64) => {
+                if (w & 0x8000000000000000u64) != 0 {
+                    let mag = 0xffffffffffffffffu64 - w + 1u64
+                    "-\(mag)"
+                } else {
+                    "\(w)"
+                }
+            },
+            _ => "\(w)",
+        },
+    }
+}
+
+fn push_row(mut rows: List[TypeRow], take row: TypeRow) -> u64 {
+    let idx = list.len(rows)
+    list.push(mut rows, take row)
+    idx
+}
+
+fn lower_shape_row(s: evaluator.validate.Schema, shape_idx: u32, mut rows: List[TypeRow], depth: u64) -> u64 {
+    if depth >= 64 {
+        return push_row(mut rows, TypeRow(kind: "Unit", module: "", name: "", edges: list.new()))
+    }
+    match s.shapes[int.widen(shape_idx)] {
+        Named(n) => int.widen(n),
+        Unit => push_row(mut rows, TypeRow(kind: "Unit", module: "", name: "", edges: list.new())),
+        Leaf(sc) => push_row(mut rows, TypeRow(kind: "Scalar", module: "", name: scalar_name(sc), edges: list.new())),
+        TupleOf(t) => {
+            let mut edges: List[RowEdge] = list.new()
+            for item in s.tuples[int.widen(t)] {
+                let target = lower_shape_row(s, item, mut rows, depth + 1)
+                list.push(mut edges, RowEdge(name: "", fallback: "", target: target))
+            }
+            push_row(mut rows, TypeRow(kind: "Tuple", module: "", name: "", edges: take edges))
+        },
+        OptionOf(inner) => {
+            let target = lower_shape_row(s, inner, mut rows, depth + 1)
+            push_row(mut rows, TypeRow(kind: "Option", module: "", name: "", edges: [RowEdge(name: "", fallback: "", target: target)]))
+        },
+        MapOf(inner) => {
+            let target = lower_shape_row(s, inner, mut rows, depth + 1)
+            push_row(mut rows, TypeRow(kind: "Map", module: "", name: "", edges: [RowEdge(name: "", fallback: "", target: target)]))
+        },
+        ListOf(inner) => {
+            let target = lower_shape_row(s, inner, mut rows, depth + 1)
+            push_row(mut rows, TypeRow(kind: "List", module: "", name: "", edges: [RowEdge(name: "", fallback: "", target: target)]))
+        },
+    }
+}
+
+fn lower_field_edges(s: evaluator.validate.Schema, fs: List[evaluator.validate.Field], mut rows: List[TypeRow]) -> List[RowEdge] {
+    let mut edges: List[RowEdge] = list.new()
+    for f in fs {
+        let target = lower_shape_row(s, f.shape, mut rows, 0)
+        let fb = format_default_value(s, f)
+        list.push(mut edges, RowEdge(name: clone(f.name), fallback: take fb, target: target))
+    }
+    take edges
+}
+
+fn schema_rows(s: evaluator.validate.Schema) -> List[TypeRow] {
+    let mut rows: List[TypeRow] = list.new()
+    let nom_count = list.len(s.nominals)
+    for _ in 0u64 .. nom_count {
+        list.push(mut rows, TypeRow(kind: "", module: "", name: "", edges: list.new()))
+    }
+    for i in 0u64 .. nom_count {
+        let nom = view s.nominals[i]
+        match view nom.body {
+            Product(fs) => {
+                let edges = lower_field_edges(s, fs, mut rows)
+                rows[i] = TypeRow(kind: "Record", module: clone(s.module), name: clone(nom.name), edges: take edges)
+            },
+            Sum(cases) => {
+                let mut edges: List[RowEdge] = list.new()
+                for c in cases {
+                    let row = if c.labelled {
+                        TypeRow(kind: "Labelled", module: "", name: "", edges: lower_field_edges(s, c.fields, mut rows))
+                    } else {
+                        let mut pos_edges: List[RowEdge] = list.new()
+                        for f in c.fields {
+                            let target = lower_shape_row(s, f.shape, mut rows, 0)
+                            list.push(mut pos_edges, RowEdge(name: "", fallback: "", target: target))
+                        }
+                        TypeRow(kind: "Positional", module: "", name: "", edges: take pos_edges)
+                    }
+                    let target = push_row(mut rows, take row)
+                    list.push(mut edges, RowEdge(name: clone(c.name), fallback: "", target: target))
+                }
+                rows[i] = TypeRow(kind: "Sum", module: clone(s.module), name: clone(nom.name), edges: take edges)
+            },
+        }
+    }
+    take rows
+}
+
+fn tok_spelling(doc: source.hcfg.Document, id: source.lex.TokenId) -> String {
+    if id.index == source.hcfg.NONE { return string.new() }
+    let sp = source.hcfg.token(doc, id).span
+    let lo: u64 = int.widen(sp.start)
+    let hi = source.lex.end(sp)
+    if hi > list.len(doc.source) { return string.new() }
+    match string.from_utf8(clone(list.slice(doc.source, lo, hi))) {
+        Ok(take s) => s,
+        Error(_) => string.new(),
+    }
+}
+
+fn next_sig_token(doc: source.hcfg.Document, from: u64) -> u64 {
+    let n = list.len(doc.tokens)
+    let mut i = from
+    while i < n && (doc.tokens[i].kind == source.lex.COMMENT || doc.tokens[i].kind == source.lex.DOC) {
+        i += 1
+    }
+    if i >= n && n > 0 { n - 1 } else { i }
+}
+
+fn root_head_span(doc: source.hcfg.Document, n: source.hcfg.Node) -> (u64, u64, String) {
+    let t0_idx: u64 = int.widen(n.token.index)
+    let t0 = doc.tokens[t0_idx]
+    let dot_idx = next_sig_token(doc, t0_idx + 1)
+    let ty_idx = next_sig_token(doc, dot_idx + 1)
+    let ty = doc.tokens[ty_idx]
+    let ty_lo: u64 = int.widen(ty.span.start)
+    let ty_hi = source.lex.end(ty.span)
+    let ty_name = match string.from_utf8(clone(list.slice(doc.source, ty_lo, ty_hi))) {
+        Ok(take s) => s,
+        Error(_) => string.new(),
+    }
+    (int.widen(t0.span.start), ty_hi, take ty_name)
+}
+
+fn call_labels(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> List[String] {
+    let n = source.hcfg.node(doc, id)
+    let mut labels: List[String] = list.new()
+    for k in 0u32 .. n.count {
+        let arg = source.hcfg.node(doc, source.hcfg.child(doc, id, k))
+        if arg.kind == source.hcfg.LABELLED {
+            list.push(mut labels, tok_spelling(doc, arg.token))
+        }
+    }
+    take labels
+}
+
+fn find_child_at(doc: source.hcfg.Document, id: source.hcfg.NodeId, offset: u64) -> Option[u32] {
+    let n = source.hcfg.node(doc, id)
+    for k in 0u32 .. n.count {
+        let cid = source.hcfg.child(doc, id, k)
+        let sp = source.hcfg.node(doc, cid).span
+        let lo: u64 = int.widen(sp.start)
+        let hi = source.lex.end(sp)
+        if lo <= offset && offset < hi {
+            return Some(k)
+        }
+    }
+    None
+}
+
+fn build_path(doc: source.hcfg.Document, offset: u64) -> List[PathStep] {
+    let mut path: List[PathStep] = list.new()
+    let mut id = source.hcfg.root()
+    loop {
+        let n = source.hcfg.node(doc, id)
+        if n.kind == source.hcfg.ROOT {
+            let (hs, he, ty_name) = root_head_span(doc, n)
+            let labels = call_labels(doc, id)
+            if hs <= offset && offset < he {
+                list.push(mut path, PathStep(kind: "Call", child: 0, name: take ty_name, start: hs, end: he, labels: take labels))
+                break
+            }
+            match find_child_at(doc, id, offset) {
+                Some(k) => {
+                    let kw: u64 = int.widen(k)
+                    list.push(mut path, PathStep(kind: "Call", child: kw + 1, name: take ty_name, start: hs, end: he, labels: take labels))
+                    id = source.hcfg.child(doc, id, k)
+                },
+                None => {
+                    list.push(mut path, PathStep(kind: "Call", child: MAX_U64, name: take ty_name, start: hs, end: he, labels: take labels))
+                    break
+                },
+            }
+            continue
+        }
+        if n.kind == source.hcfg.CALL {
+            let sp = source.hcfg.token(doc, n.token).span
+            let ts: u64 = int.widen(sp.start)
+            let te = source.lex.end(sp)
+            let name = tok_spelling(doc, n.token)
+            let labels = call_labels(doc, id)
+            if ts <= offset && offset < te {
+                list.push(mut path, PathStep(kind: "Call", child: 0, name: clone(name), start: ts, end: te, labels: take labels))
+                list.push(mut path, PathStep(kind: "Path", child: MAX_U64, name: take name, start: ts, end: te, labels: list.new()))
+                break
+            }
+            match find_child_at(doc, id, offset) {
+                Some(k) => {
+                    let kw: u64 = int.widen(k)
+                    list.push(mut path, PathStep(kind: "Call", child: kw + 1, name: take name, start: ts, end: te, labels: take labels))
+                    id = source.hcfg.child(doc, id, k)
+                },
+                None => {
+                    list.push(mut path, PathStep(kind: "Call", child: MAX_U64, name: take name, start: ts, end: te, labels: take labels))
+                    break
+                },
+            }
+            continue
+        }
+        if n.kind == source.hcfg.LABELLED {
+            let sp = source.hcfg.token(doc, n.token).span
+            let ts: u64 = int.widen(sp.start)
+            let te = source.lex.end(sp)
+            let name = tok_spelling(doc, n.token)
+            match find_child_at(doc, id, offset) {
+                Some(k) => {
+                    list.push(mut path, PathStep(kind: "Label", child: int.widen(k), name: take name, start: ts, end: te, labels: list.new()))
+                    id = source.hcfg.child(doc, id, k)
+                },
+                None => {
+                    list.push(mut path, PathStep(kind: "Label", child: MAX_U64, name: take name, start: ts, end: te, labels: list.new()))
+                    break
+                },
+            }
+            continue
+        }
+        if n.kind == source.hcfg.NAME {
+            let sp = source.hcfg.token(doc, n.token).span
+            let ts: u64 = int.widen(sp.start)
+            let te = source.lex.end(sp)
+            list.push(mut path, PathStep(kind: "Path", child: MAX_U64, name: tok_spelling(doc, n.token), start: ts, end: te, labels: list.new()))
+            break
+        }
+        let kind = if n.kind == source.hcfg.GROUP {
+            "Group"
+        } else if n.kind == source.hcfg.LIST {
+            "Array"
+        } else if n.kind == source.hcfg.TUPLE {
+            "Tuple"
+        } else {
+            "Other"
+        }
+        match find_child_at(doc, id, offset) {
+            Some(k) => {
+                list.push(mut path, PathStep(kind: take kind, child: int.widen(k), name: "", start: 0, end: 0, labels: list.new()))
+                id = source.hcfg.child(doc, id, k)
+            },
+            None => {
+                list.push(mut path, PathStep(kind: take kind, child: MAX_U64, name: "", start: 0, end: 0, labels: list.new()))
+                break
+            },
+        }
+    }
+    take path
+}
+
+fn call_config_query(
+    complete: bool,
+    prefix: String,
+    colon: bool,
+    offset: u64,
+    rows: List[TypeRow],
+    path: List[PathStep],
+) -> Option[Bytes] {
+    let mut req: Bytes = [5u8]
+    list.push(mut req, if complete { 1u8 } else { 0u8 })
+    q_push_text(mut req, prefix)
+    list.push(mut req, if colon { 1u8 } else { 0u8 })
+    list.put_word_le(mut req, offset)
+    list.put_word_le(mut req, list.len(rows))
+    for row in rows {
+        q_push_text(mut req, row.kind)
+        q_push_text(mut req, row.module)
+        q_push_text(mut req, row.name)
+        list.put_word_le(mut req, list.len(row.edges))
+        for e in row.edges {
+            q_push_text(mut req, e.name)
+            q_push_text(mut req, e.fallback)
+            list.put_word_le(mut req, e.target)
+        }
+    }
+    list.put_word_le(mut req, list.len(path))
+    for step in path {
+        q_push_text(mut req, step.kind)
+        list.put_word_le(mut req, step.child)
+        q_push_text(mut req, step.name)
+        list.put_word_le(mut req, step.start)
+        list.put_word_le(mut req, step.end)
+        list.put_word_le(mut req, list.len(step.labels))
+        for l in step.labels {
+            q_push_text(mut req, l)
+        }
+    }
+    let reply = evaluator.lsp_format.worker(take req)
+    if list.is_empty(reply) || reply[0] != 0u8 {
+        return None
+    }
+    Some(take reply)
+}
+
+fn query_occurrence(doc_bytes: Bytes, cfg: CachedConfig, offset: u64) -> Option[Occurrence] {
+    if list.len(doc_bytes) > 1048576 { return None }
+    let Ok(take parsed) = source.hcfg.read(clone(doc_bytes), source.hcfg.limits()) else {
+        return None
+    }
+    let rows = schema_rows(cfg.schema)
+    if list.is_empty(rows) { return None }
+    let path = build_path(parsed, offset)
+    let reply = call_config_query(false, "", false, offset, rows, path)?
+    let mut at = 1u64
+    let start = q_word(reply, mut at)?
+    let end = q_word(reply, mut at)?
+    let module = q_text(reply, mut at)?
+    let owner = q_text(reply, mut at)?
+    let variant = q_text(reply, mut at)?
+    let field = q_text(reply, mut at)?
+    let markdown = q_text(reply, mut at)?
+    Some(Occurrence(
+        start: start,
+        end: end,
+        module: take module,
+        owner: take owner,
+        variant: take variant,
+        field: take field,
+        markdown: take markdown,
+    ))
+}
+
+fn find_site(cfg: CachedConfig, occ: Occurrence) -> Option[schema.schema.Site] {
+    let want_case: Option[String] = if string.is_empty(occ.variant) { None } else { Some(clone(occ.variant)) }
+    let want_field: Option[String] = if string.is_empty(occ.field) { None } else { Some(clone(occ.field)) }
+    for s in cfg.sites {
+        let ni: u64 = int.widen(s.nominal)
+        if ni < list.len(cfg.schema.nominals)
+            && cfg.schema.nominals[ni].name == occ.owner
+            && s.parent_case == want_case
+            && s.field == want_field {
+            return Some(clone(s))
+        }
+    }
+    None
+}
+
+fn q_range_json(raw: Bytes, lines: List[text.LineSpan], start: u64, end: u64, enc: u8) -> String {
+    let (sl, sc) = text.byte_to_position(raw, lines, start, enc)
+    let (el, ec) = text.byte_to_position(raw, lines, end, enc)
+    "{\"start\":{\"line\":\(sl),\"character\":\(sc)},\"end\":{\"line\":\(el),\"character\":\(ec)}}"
+}
+
+pub fn hover_json(doc: text.Document, cfg: CachedConfig, offset: u64, enc: u8) -> String {
+    let Some(occ0) = query_occurrence(doc.text, cfg, offset) else {
+        return "null"
+    }
+    let mut occ = occ0
+    if let Some(site) = find_site(cfg, occ) {
+        if let Some(doc_text) = view site.doc {
+            string.push(mut occ.markdown, "\n\n")
+            string.push(mut occ.markdown, doc_text)
+        }
+    }
+    let r = q_range_json(doc.text, doc.lines, occ.start, occ.end, enc)
+    let mut out = "{\"contents\":{\"kind\":\"markdown\",\"value\":"
+    std.json.push_quoted(mut out, occ.markdown)
+    string.push(mut out, "},\"range\":\(r)}")
+    take out
+}
+
+pub fn definition_json(doc: text.Document, cfg: CachedConfig, offset: u64, enc: u8, link_support: bool) -> String {
+    let Some(occ) = query_occurrence(doc.text, cfg, offset) else {
+        return "null"
+    }
+    let Some(site) = find_site(cfg, occ) else {
+        return "null"
+    }
+    let ui: u64 = int.widen(site.unit)
+    if ui >= list.len(cfg.files) {
+        return "null"
+    }
+    let f = view cfg.files[ui]
+    if string.is_empty(f.path) {
+        return "null"
+    }
+    let uri = text.file_uri(f.path)
+    let sel_start: u64 = int.widen(site.span.start)
+    let sel_end = source.lex.end(site.span)
+    let sel = q_range_json(f.bytes, f.lines, sel_start, sel_end, enc)
+    if link_support {
+        let orig = q_range_json(doc.text, doc.lines, occ.start, occ.end, enc)
+        let mut out = "[{\"originSelectionRange\":\(orig),\"targetUri\":"
+        std.json.push_quoted(mut out, uri)
+        string.push(mut out, ",\"targetRange\":\(sel),\"targetSelectionRange\":\(sel)}]")
+        return take out
+    }
+    let mut out = "[{\"uri\":"
+    std.json.push_quoted(mut out, uri)
+    string.push(mut out, ",\"range\":\(sel)}]")
+    take out
+}
+
+fn cursor_token_kind(kind: u8) -> u8 noalloc {
+    if kind == source.lex.DOT { return b'.' }
+    if kind == source.lex.IDENT { return b'i' }
+    if kind == source.lex.COLON { return b':' }
+    if kind == source.lex.LPAREN { return b'(' }
+    if kind == source.lex.RPAREN { return b')' }
+    if kind == source.lex.LBRACKET { return b'[' }
+    if kind == source.lex.RBRACKET { return b']' }
+    if kind == source.lex.COMMENT || kind == source.lex.DOC { return b'#' }
+    b'_'
+}
+
+fn run_cursor_probe(raw: Bytes, offset: u64) -> Option[(u64, u64, bool, Option[Bytes])] {
+    let Ok(tokens) = source.lex.scan(raw, 1048576) else { return None }
+    let mut count = 0u64
+    for t in tokens {
+        if t.kind != source.lex.EOF { count += 1 }
+    }
+    let mut req: Bytes = [4u8]
+    list.put_word_le(mut req, offset)
+    list.put_word_le(mut req, count)
+    for t in tokens {
+        if t.kind == source.lex.EOF { continue }
+        list.push(mut req, cursor_token_kind(t.kind))
+        let ts: u64 = int.widen(t.span.start)
+        list.put_word_le(mut req, ts)
+        list.put_word_le(mut req, source.lex.end(t.span))
+    }
+    let reply = evaluator.lsp_format.worker(take req)
+    if list.is_empty(reply) || reply[0] != 0u8 { return None }
+    let mut at = 1u64
+    let start = q_word(reply, mut at)?
+    let end = q_word(reply, mut at)?
+    let colon = q_byte(reply, mut at)? == 1u8
+    let balanced = q_byte(reply, mut at)? == 1u8
+    let closing = if balanced {
+        Some(q_chunk(reply, mut at)?)
+    } else {
+        None
+    }
+    Some((start, end, colon, take closing))
+}
+
+pub fn completion_json(doc: text.Document, cfg: CachedConfig, offset: u64, enc: u8) -> String {
+    if list.len(doc.text) > 1048576 { return "[]" }
+    let Some((start, end, colon, closing)) = run_cursor_probe(doc.text, offset) else {
+        return "[]"
+    }
+    if start > offset || offset > end || end > list.len(doc.text) {
+        return "[]"
+    }
+    let Ok(prefix) = string.from_utf8(clone(list.slice(doc.text, start, offset))) else {
+        return "[]"
+    }
+    let mut probe: Bytes = list.with_capacity(list.len(doc.text) + 32)
+    list.append(mut probe, list.slice(doc.text, 0, start))
+    list.append(mut probe, b"hirsel_editor_cursor")
+    let marker_end = list.len(probe)
+    list.append(mut probe, list.slice(doc.text, end, list.len(doc.text)))
+    let parsed_opt = if list.len(probe) <= 1048576 {
+        match source.hcfg.read(clone(probe), source.hcfg.limits()) {
+            Ok(take d) => Some(d),
+            Error(_) => None,
+        }
+    } else {
+        None
+    }
+    let parsed = match take parsed_opt {
+        Some(take d) => d,
+        None => {
+            let Some(take cl) = take closing else { return "[]" }
+            list.truncate(mut probe, marker_end)
+            list.append(mut probe, cl)
+            if list.len(probe) > 1048576 { return "[]" }
+            match source.hcfg.read(take probe, source.hcfg.limits()) {
+                Ok(take d) => d,
+                Error(_) => return "[]",
+            }
+        },
+    }
+    let rows = schema_rows(cfg.schema)
+    if list.is_empty(rows) { return "[]" }
+    let path = build_path(parsed, start)
+    let Some(reply) = call_config_query(true, prefix, colon, start, rows, path) else {
+        return "[]"
+    }
+    let mut at = 1u64
+    let Some(count) = q_word(reply, mut at) else { return "[]" }
+    let replace_range = q_range_json(doc.text, doc.lines, start, end, enc)
+    let mut out = "["
+    for i in 0u64 .. count {
+        let Some(label) = q_text(reply, mut at) else { return "[]" }
+        let Some(kind) = q_byte(reply, mut at) else { return "[]" }
+        let Some(detail) = q_text(reply, mut at) else { return "[]" }
+        let Some(new_text) = q_text(reply, mut at) else { return "[]" }
+        if i > 0 { string.push(mut out, ",") }
+        string.push(mut out, "{\"label\":")
+        std.json.push_quoted(mut out, label)
+        string.push(mut out, ",\"kind\":\(kind),\"detail\":")
+        std.json.push_quoted(mut out, detail)
+        string.push(mut out, ",\"textEdit\":{\"range\":\(replace_range),\"newText\":")
+        std.json.push_quoted(mut out, new_text)
+        string.push(mut out, "}}")
+    }
+    string.push(mut out, "]")
+    take out
+}

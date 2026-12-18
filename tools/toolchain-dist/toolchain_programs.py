@@ -231,6 +231,28 @@ def installed_dirs(manifest):
             if grant['case'] == 'InstalledDir']
 
 
+HCFG_SCHEMA_FILES = (
+    ('edge-policy-schema.hirsel', 'core/programs/runner/edge-policy-schema.hirsel'),
+    ('exec_v1.hirsel', 'crates/hirsel-config-schema/schemas/exec_v1.hirsel'),
+    ('grants.hirsel', 'crates/hirsel-config-schema/schemas/grants.hirsel'),
+    ('host-settings.hirsel', 'core/programs/platform/host-settings.hirsel'),
+    ('host_v1.hirsel', 'crates/hirsel-config-schema/schemas/host_v1.hirsel'),
+    ('lock-schema.hirsel', 'core/std/lock-schema.hirsel'),
+    ('pkg_v1.hirsel', 'crates/hirsel-config-schema/schemas/pkg_v1.hirsel'),
+    ('policy-schema.hirsel', 'core/programs/registry_policy/policy-schema.hirsel'),
+    ('product_v1.hirsel', 'crates/hirsel-config-schema/schemas/product_v1.hirsel'),
+    ('runner_profile_v1.hirsel', 'crates/hirsel-config-schema/schemas/runner_profile_v1.hirsel'),
+    ('toolchain_v1.hirsel', 'crates/hirsel-config-schema/schemas/toolchain_v1.hirsel'),
+    ('user_v1.hirsel', 'crates/hirsel-config-schema/schemas/user_v1.hirsel'),
+    ('workloads_v1.hirsel', 'crates/hirsel-config-schema/schemas/workloads_v1.hirsel'),
+)
+
+
+def _frame_capture(files):
+    return b''.join(struct.pack('<I', len(field)) + field
+                    for path, data in files for field in (path.encode(), data))
+
+
 def library_capture(directory, compiler):
     """A toolchain library as an installed helper loads it: hirsel.hcfg, then each
     source in manifest order, each path and its bytes length-framed as
@@ -238,13 +260,33 @@ def library_capture(directory, compiler):
     manifest = hcfg.package(directory, compiler)
     files = [('hirsel.hcfg', (directory / 'hirsel.hcfg').read_bytes())]
     files += [(path, (directory / path).read_bytes()) for path in manifest['sources']]
-    return manifest, b''.join(struct.pack('<I', len(field)) + field
-                              for path, data in files for field in (path.encode(), data))
+    return manifest, _frame_capture(files)
 
 
 def install_library(libraries, name, output, compiler):
-    """Install directory `name`, a toolchain library `package@major`: its capture
-    and the SHA-256 the helper refuses any other capture under."""
+    """Install directory `name`, a toolchain library `package@major` or
+    `hcfg_schemas@1`: its capture and the SHA-256 the helper refuses any other
+    capture under."""
+    if name == 'hcfg_schemas@1':
+        repo = libraries.parent
+        files = [(part, (repo / rel).read_bytes()) for part, rel in HCFG_SCHEMA_FILES]
+        capture = _frame_capture(files)
+        (output / name).mkdir(parents=True, exist_ok=True)
+        (output / name / f'{name}.capture').write_bytes(capture)
+        digest = hashlib.sha256(capture).hexdigest()
+        (output / name / f'{name}.sha256').write_text(digest + '\n')
+        sources = output / name / 'src'
+        sources.mkdir(parents=True, exist_ok=True)
+        for part, data in files:
+            dest = sources / part
+            if dest.exists():
+                dest.unlink()
+            dest.write_bytes(data)
+            dest.chmod(0o444)
+        installed = _frame_capture([(part, (sources / part).read_bytes()) for part, _ in HCFG_SCHEMA_FILES])
+        if hashlib.sha256(installed).hexdigest() != digest:
+            raise ValueError(f'installed directory {name}: src/ does not match the pinned capture')
+        return
     package, _, major = name.partition('@')
     manifest, capture = library_capture(libraries / package, compiler)
     if f"{manifest['name']}@{manifest['version'].split('.')[0]}" != name:
@@ -260,6 +302,12 @@ def install_library(libraries, name, output, compiler):
     _, installed = library_capture(sources, compiler)
     if hashlib.sha256(installed).hexdigest() != digest:
         raise ValueError(f'installed directory {name}: src/ does not match the pinned capture')
+
+
+def _installed_src_paths(directory, libraries):
+    if directory == 'hcfg_schemas@1':
+        return [part for part, _ in HCFG_SCHEMA_FILES]
+    return ['hirsel.hcfg', *hcfg.package(libraries / directory.partition('@')[0])['sources']]
 
 
 def helpers(product, root, source, work, host_image, retain_image):
@@ -282,7 +330,7 @@ def built(name, digest='0' * 64, installs=(), libraries=Path(__file__).resolve()
                    *(f'{directory}/{directory}.{suffix}' for directory in installs
                      for suffix in ('capture', 'sha256')),
                    *(f'{directory}/src/{path}' for directory in installs
-                     for path in ['hirsel.hcfg', *hcfg.package(libraries / directory.partition('@')[0])['sources']])])
+                     for path in _installed_src_paths(directory, libraries))])
 
 
 def installed(product, digest='0' * 64, sources=Path(__file__).resolve().parents[2] / 'core'):
