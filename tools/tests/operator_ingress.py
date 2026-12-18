@@ -150,7 +150,22 @@ def bucket_adopt_handoff(state, offered, pin):
         assert ask(uid, pin(u32(6) + field(name))).startswith(u32(4) + u32(3))
 
 
-def refused_source(state, offered, pin, key, case, submission):
+def pinned(catalog, request):
+    return u32(11) + catalog[4:] + field(request)
+
+
+def roster(state, catalog, *keys):
+    with local(state) as owner:
+        assert ask(owner, u32(10)) == catalog
+        assert ask(owner, pinned(catalog, u32(42))) == u32(31) + u32(len(keys)) + b"".join(map(field, keys))
+
+
+def approve(d, plan):
+    return u32(8) + field(d) + plan[-36:] + u32(0) * 3
+
+
+def refused_source(state, offered, catalog, case, submission, *, foreign=None, local_review=False):
+    pin = lambda req: pinned(catalog, req)
     name = case.encode()
     d = hashlib.sha256(name).digest()[:16]
     digest = b"" if case == "unhashed" else hashlib.sha256(b"payload").digest()
@@ -161,27 +176,47 @@ def refused_source(state, offered, pin, key, case, submission):
     with local(state) as owner:
         subject = ask(owner, pin(u32(12) + field(name)))
         assert subject[:4] == u32(10)
+    proposal = u32(7) + field(d) + registration + source + u32(0) * 2 + subject[4:] + b"\x00"
     with offered() as proposer:
-        held = ask(proposer, pin(u32(7) + field(d) + registration + source
-                                 + u32(0) * 2 + subject[4:] + b"\x00"))
+        held = ask(proposer, pin(proposal))
         if case == "unhashed":
             assert held.startswith(u32(4) + u32(7)), held.hex()
             with local(state) as owner:
                 assert ask(owner, pin(u32(4) + field(d))).startswith(u32(4) + u32(2))
             return
-        assert held.startswith(u32(0) + field(d) + u32(1) + field(key)), held.hex()
-    with local(state) as owner:
-        plan = ask(owner, pin(u32(13) + field(d)))
-        assert plan[:4] == u32(11)
+        assert held.startswith(u32(0) + field(d) + u32(1) + field(KEY)
+                               + field(name) + u64(0) + source + u32(9)), held.hex()
+
+    def reviewer():
+        return local(state) if local_review else offered()
+
+    with reviewer() as operator:
+        plan = ask(operator, pin(u32(13) + field(d)))
+        domain = u32(11) + field(b"hirsel.host.deploy.plan.v2")
+        assert plan.startswith(domain + catalog[4:] + field(d) + field(hashlib.sha256(proposal).digest()))
         assert plan[-36:] == field(hashlib.sha256(plan[4:-36]).digest())
-    with local(state) as owner:
-        need = ask(owner, pin(u32(8) + field(d) + plan[-36:] + u32(0) * 3))
+    if foreign is not None:
+        issuer, prior = foreign
+        assert prior.startswith(domain + issuer[4:])
+        assert prior[len(domain) + 16:-36] == plan[len(domain) + 16:-36]
+        assert prior[-36:] != plan[-36:]
+        with offered() as operator:
+            assert ask(operator, pinned(issuer, approve(d, prior))) == (
+                u32(4) + u32(4) + field(b"catalog identity changed"))
+        with offered() as operator:
+            assert ask(operator, pin(approve(d, prior))) == plan
+        with local(state) as owner:
+            assert ask(owner, pin(u32(4) + field(d))) == held
+        with local(state) as owner:
+            assert ask(owner, pin(u32(12) + field(name))) == subject
+    with reviewer() as owner:
+        need = ask(owner, pin(approve(d, plan)))
         head = u32(1) + field(d)
         assert need.startswith(head), need.hex()
         attempt = need[len(head):len(head) + 16]
         assert need == head + attempt + u32(1) + u32(5) + field(digest) + b"\x01"
         active = read(owner)
-        prefix = u32(0) + field(d) + u32(1) + field(key) + field(name)
+        prefix = u32(0) + field(d) + u32(1) + field(KEY) + field(name)
         assert active.startswith(prefix), active.hex()
         state_prefix = active[:len(prefix) + 8] + source
         assert active == state_prefix + u32(0) + attempt, active.hex()
@@ -190,13 +225,16 @@ def refused_source(state, offered, pin, key, case, submission):
         else:
             write(owner, pin(u32(1) + field(d) + attempt + field(submission)))
         failed = read(owner)
-        assert failed.startswith(state_prefix + u32(8) + u32(7)), failed.hex()
+        reason = (b"the input ended within a" if submission is None
+                  else b"the bytes sent for a do not match its digest")
+        assert failed.startswith(state_prefix + u32(8) + u32(7) + field(reason)), failed.hex()
     with offered() as observer:
         assert ask(observer, pin(u32(4) + field(d))) == failed
     with local(state) as owner:
         assert ask(owner, pin(u32(6) + field(name))).startswith(u32(4) + u32(3))
     with offered() as observer:
         assert ask(observer, pin(u32(3) + field(d) + attempt + field(digest))).startswith(u32(4) + u32(0))
+    return d, plan, failed
 
 
 @contextmanager
@@ -232,9 +270,22 @@ def session(host, state, operator, control, ingress):
         assert child.wait() == 75
 
 
-def law(host, state, operator, control, ingress):
+@contextmanager
+def running(host, state):
+    (state / "catalog").mkdir(exist_ok=True)
+    for name in ("fleet-link.sock", "operator.sock", "launcher.sock", "launcher-operator.sock"):
+        (state / name).unlink(missing_ok=True)
+    with (listener(state / "operator.sock") as operator, listener(state / "launcher.sock") as ctl,
+          listener(state / "launcher-operator.sock") as ingress,
+          session(host, state, operator, ctl, ingress) as peers):
+        yield peers
+
+
+def law(host, state, sibling):
     key = KEY
-    with session(host, state, operator, control, ingress) as (offered, ctl):
+    denied_key = u32(4) + u32(1) + field(b"operator key is not enrolled")
+    unknown_request = u32(4) + u32(2) + field(b"no request has this ID")
+    with running(host, state) as (offered, ctl):
         identify = u32(10)
         denied = u32(4) + u32(1)
         with offered() as unknown:
@@ -257,7 +308,7 @@ def law(host, state, operator, control, ingress):
 
         with local(state) as uid, offered() as remote:
             assert ask(remote, identify) == catalog
-            pin = lambda req: u32(11) + catalog[4:] + field(req)
+            pin = lambda req: pinned(catalog, req)
             # Creation has no launcher effects until a decision. The request's
             # receipt must survive disconnection, replay, and a change of principal.
             subject = ask(uid, pin(u32(12) + field(b"box")))
@@ -283,13 +334,46 @@ def law(host, state, operator, control, ingress):
         tape_refusals(state, offered, pin)
         restore_handoff(state, offered, ctl, pin)
         bucket_adopt_handoff(state, offered, pin)
-        refused_source(state, offered, pin, key, "wrong", b"damaged")
-        refused_source(state, offered, pin, key, "missing", None)
-        refused_source(state, offered, pin, key, "unhashed", None)
+        roster(state, catalog, key)
+        shared, plan_a, result_a = refused_source(state, offered, catalog, "wrong", b"damaged")
+        status = u32(4) + field(shared)
+        refused_source(state, offered, catalog, "missing", None, local_review=True)
+        refused_source(state, offered, catalog, "unhashed", None)
+
+    with running(host, sibling) as (offered, _):
+        with local(sibling) as owner:
+            other = ask(owner, identify)
+        assert other[:4] == u32(9) and other != catalog
+        other_hi, other_lo = struct.unpack("<QQ", other[4:])
+        with offered(invitation) as foreign:
+            assert foreign.recv(1) == b""
+        roster(sibling, other)
+        with offered() as unknown:
+            assert ask(unknown, pinned(other, status)) == denied_key
+        with offered() as unknown:
+            assert ask(unknown, pinned(other, approve(shared, plan_a))) == denied_key
+        with local(sibling) as owner:
+            assert ask(owner, pinned(other, status)) == unknown_request
+        own = u64(other_lo) + u64(other_hi) + invitation[16:]
+        with offered(own) as pairing:
+            assert read(pairing) == key + own
+            assert read(pairing) == u32(24) + field(key) + b"\x01"
+        roster(sibling, other, key)
+        with offered() as enrolled:
+            assert ask(enrolled, pinned(other, status)) == unknown_request
+        other_id, _, result_b = refused_source(sibling, offered, other, "wrong", None,
+                                               foreign=(catalog, plan_a))
+        assert shared == other_id and result_a != result_b
+
+    with running(host, state) as (offered, _):
+        roster(state, catalog, key)
+        with offered() as enrolled:
+            assert ask(enrolled, pin(status)) == result_a
         with offered() as live, local(state) as owner:
             assert ask(live, identify) == catalog
             assert ask(owner, pin(u32(33) + field(key) + b"\x00")) == u32(24) + field(key) + b"\x00"
-            assert ask(live, pin(u32(4) + field(request_id))).startswith(denied)
+            assert ask(live, pin(status)) == denied_key
+        roster(state, catalog)
         with offered() as revoked:
             assert ask(revoked, request).startswith(denied)
         with offered() as revoked:
@@ -301,9 +385,12 @@ def law(host, state, operator, control, ingress):
         with offered(second, second_key) as pairing:
             assert read(pairing) == second_key + second
             assert read(pairing) == u32(24) + field(second_key) + b"\x01"
-    # The launcher unlinks the previous host's fleet listener before a restart.
-    (state / "fleet-link.sock").unlink(missing_ok=True)
-    with session(host, state, operator, control, ingress) as (offered, _):
+    with running(host, state) as (offered, _):
+        with offered() as revoked:
+            assert ask(revoked, pin(status)) == denied_key
+        roster(state, catalog, second_key)
+        with local(state) as owner:
+            assert ask(owner, pin(status)) == result_a
         with offered(invitation, second_key) as reused:
             assert reused.recv(1) == b""
         with offered(invitation) as reused:
@@ -313,12 +400,13 @@ def law(host, state, operator, control, ingress):
         with offered() as revoked:
             assert ask(revoked, identify).startswith(denied)
 
+    with running(host, sibling) as (offered, _):
+        roster(sibling, other, key)
+        with offered() as enrolled:
+            assert ask(enrolled, pinned(other, status)) == result_b
+
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as tmp:
-        state = Path(tmp)
-        (state / "catalog").mkdir()
-        with (listener(state / "operator.sock") as operator, listener(state / "launcher.sock") as ctl,
-              listener(state / "launcher-operator.sock") as ingress):
-            host = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(os.environ["HIRSEL_PLACE_TEST_HOST"]) / "platform_main"
-            law(host.resolve(), state, operator, ctl, ingress)
+    host = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(os.environ["HIRSEL_PLACE_TEST_HOST"]) / "platform_main"
+    with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+        law(host.resolve(), Path(first), Path(second))
