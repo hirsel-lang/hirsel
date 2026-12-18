@@ -1,5 +1,6 @@
 """Private Linux x86-64 custody laws on freshly emitted Direct members."""
 from hashlib import sha256
+import json
 import re
 from pathlib import Path
 import subprocess
@@ -137,8 +138,50 @@ def exercise(work):
     saved = shell.read_bytes()
     shell.write_bytes(saved + b"!")
     assert invoke("run", "app") == (1, b"", b"hirsel: the launcher refused app\n")
+    code, out, err = invoke("test", "app", "--exact", names[2], "--json")
+    assert code == 1 and not err, (code, out, err)
+    tampered_doc = json.loads(out)
+    assert tampered_doc["exit"] == 1 and tampered_doc["exit_class"] == "negative"
+    assert tampered_doc["error"]["code"] == "launch_failed"
+    assert tampered_doc["error"]["message"] == "the launcher refused app"
+    assert tampered_doc["diagnostics"][0]["kind"] == "runtime"
     shell.write_bytes(saved)
     assert invoke("run", "app") == (41, b"", b"")
+
+    # Stable typed native-lowering CompileFailed preserves placed reason and exit 70 in text and JSON, then recovers.
+    cli_dev_loop.write(workspace, {
+        "app/entry.hirsel": b'pub fn run() -> Result[(), Exit] { core.target.unsupported("absent") }\n',
+    })
+    code, out, err = invoke("run", "app")
+    assert code == 70 and not out, (code, out, err)
+    run_reason = err.decode().strip()
+    assert run_reason.startswith("app/entry.hirsel:1:") and "outside the native subset" in run_reason, run_reason
+    assert str(work) not in run_reason and "pub fn run" not in run_reason, run_reason
+    cli_dev_loop.write(workspace, {"app/entry.hirsel": files["app/entry.hirsel"]})
+    assert invoke("run", "app") == (41, b"", b"")
+
+    bad_law = files["app/tests/laws.hirsel"] + b'@test\nfn unsupported_native() -> Result[(), ()] {\n    core.target.unsupported("absent")\n}\n'
+    cli_dev_loop.write(workspace, {"app/tests/laws.hirsel": bad_law})
+    listed_code, listed_out, listed_err = invoke("test", "app", "--list")
+    assert listed_code == 0 and not listed_err and b"local/app@1/laws/unsupported_native" in listed_out
+    code, out, err = invoke("test", "app", "--exact", "local/app@1/laws/unsupported_native")
+    assert code == 70 and not out, (code, out, err)
+    test_reason = err.decode().strip()
+    assert test_reason.startswith("app/tests/laws.hirsel:") and "outside the native subset" in test_reason, test_reason
+    assert str(work) not in test_reason and "fn unsupported_native" not in test_reason, test_reason
+    code, out, err = invoke("test", "app", "--exact", "local/app@1/laws/unsupported_native", "--json")
+    assert code == 70 and not err, (code, out, err)
+    doc = json.loads(out)
+    assert doc["v"] == 2 and doc["command"] == "test" and doc["contract"] == "execute"
+    assert doc["exit"] == 70 and doc["exit_class"] == "forwarded"
+    assert doc["outcome"] == {"kind": "Refused", "effect": "none"} and doc["result"] is None
+    assert doc["diagnostics"][0]["kind"] == "compiler" and doc["diagnostics"][0]["code"] == "failed"
+    assert doc["diagnostics"][0]["message"] == test_reason
+    assert doc["error"]["code"] == "failed" and doc["error"]["message"] == test_reason
+    cli_dev_loop.write(workspace, {"app/tests/laws.hirsel": files["app/tests/laws.hirsel"]})
+    code, out, err = invoke("test", "app", "--exact", names[2])
+    assert code == 0 and not err and b"test result: 1 passed, 0 failed" in out
+
     cli_dev_loop.write(workspace, {
         "app/hirsel.hcfg": files["app/hirsel.hcfg"].replace(b"grants: Some([])", b"grants: Some([Stdin, Stdout, Stderr])"),
         "app/entry.hirsel": b'''pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
