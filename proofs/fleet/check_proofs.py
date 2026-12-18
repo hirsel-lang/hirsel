@@ -103,6 +103,8 @@ def traces():
     yield "FleetAdmission", "Pin", "catalog-pin", {"foreign-write": 0}
     yield "FleetAdmission", "Withdrawal", "withdrawn-key", {"revoked-work": 1}
     yield "FleetTopology", "Settlement", "service-cuts", {"stale-refund": 5}
+    yield "FleetEvidence", "Hops", "directed-hops", {"last-route-only": 0}
+    yield "FleetTopology", "Migration", "one-way-loss", {"accepted-as-delivered": 2}
 
 
 def trace_rows(path):

@@ -114,4 +114,29 @@ SettlementRow ==
                /\ Row.state = IF returned THEN <<n, 0, 0, n, 0>> ELSE stranded
 
 SettlementSpec == (Init /\ matched = 0) /\ [][Consume /\ SettlementRow /\ UNCHANGED vars]_<<vars, matched>>
+
+\* Per-contact QUIC counters include validation and retransmission.
+\* Offsets on the same stream are independent observations in both directions.
+MigrationRow ==
+    LET i == matched + 1
+        counts == Row.event.value[3]
+        drops == Row.event.value[2]
+        offset == 4096 * <<0, 1, 1, 1, 2, 2, 2, 3>>[i]
+    IN /\ Observed("Traffic", <<"true", drops, counts>>, <<>>)
+       /\ Row.state = <<offset, offset>>
+       /\ Len(counts) = 3
+       /\ IF i < 3 THEN drops = 0 ELSE drops > 0
+       /\ IF i > 3 THEN drops = TraceLog[3].event.value[2] ELSE TRUE
+       /\ \A j \in 1..3 :
+            LET c == counts[j]
+                base == IF i = 1 THEN <<c[1], 0, 0>> ELSE TraceLog[i-1].event.value[3][j]
+                active == <<2, 2, 2, 0, 1, 0, 3, 3>>[i]
+            IN /\ Len(c) = 3 /\ c[1] = IF j = 1 THEN "Transit" ELSE "Direct"
+               /\ c[2] >= base[2] /\ c[3] >= base[3]
+               /\ (c[2] = base[2]) = (c[3] = base[3])
+               /\ IF active = j
+                  THEN c[3] - base[3] >= (IF i \in {2,5,8} THEN 4097 ELSE 1200)
+                  ELSE IF j = 1 /\ i \in {3,6} THEN TRUE ELSE c = base
+
+MigrationSpec == (Init /\ matched = 0) /\ [][Consume /\ MigrationRow /\ UNCHANGED vars]_<<vars, matched>>
 =============================================================================

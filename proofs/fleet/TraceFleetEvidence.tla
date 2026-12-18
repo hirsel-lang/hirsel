@@ -65,4 +65,54 @@ TransitRow ==
 
 TransitSpec == (Init /\ domain = "independent" /\ matched = 0)
                /\ [][Consume /\ TransitRow /\ UNCHANGED vars]_<<vars, matched>>
+
+\* The path driver reports one local clock per directed hop. Keep the
+\* first occurrence of every typed dependency, even on a zero-width leg.
+RECURSIVE CollectHops(_, _)
+CollectHops(spans, seen) ==
+    IF spans = <<>> THEN seen
+    ELSE LET keys == Head(spans)[7]
+         IN IF keys = <<"unknown">> THEN keys
+            ELSE CollectHops(Tail(spans), seen \o SelectSeq(keys, LAMBDA k : k \notin {seen[i] : i \in DOMAIN seen}))
+
+HopKeys(i) ==
+    LET both == TraceLog[i].state \o TraceLog[i+1].state
+    IN {both[j] : j \in DOMAIN both}
+
+HopRow ==
+    LET spans == Row.event.value[2]
+        slot == IF matched = 8 THEN 1 ELSE matched % 4
+        w == IF slot < 2 THEN 3 ELSE 4
+        win == IF matched \in 4..7 THEN 1 ELSE 0
+        hop == IF slot % 2 = 0 THEN "ControllerToWitness" ELSE "WitnessToTarget"
+        probe == <<9, win, 2, 7, 1, w, 7, 1, 11, 3, 10*w, 10*w+1, 1, 1, hop>>
+    IN /\ Observed("Hop", <<probe, spans>>, <<>>)
+       /\ Len(spans) = IF matched = 0 THEN 14 ELSE IF matched = 8 THEN 3 ELSE 1
+       /\ spans[1][1] < spans[Len(spans)][2]
+       /\ \A i \in DOMAIN spans :
+            LET s == spans[i]
+            IN /\ Len(s) = 7 /\ s[1] <= s[2] /\ Len(s[7]) <= 1
+               /\ IF i = 1 THEN TRUE ELSE spans[i-1][2] = s[1]
+               /\ IF matched = 0
+                  THEN /\ SubSeq(s, 3, 4) = IF i <= 11 THEN <<0, 1>> ELSE <<1, 2>>
+                       /\ s[5] = IF i \in {2,4,6,8,10,13} THEN "false" ELSE "true"
+                       /\ (s[5] = "false" => s[1] = s[2])
+                       /\ s[6] = IF (i <= 11) = (s[5] = "true") THEN "false" ELSE "true"
+                       /\ s[7] = IF s[6] = "true" THEN <<"AccessPath(8)">> ELSE <<"Relay(7)">>
+                  ELSE /\ SubSeq(s, 3, 5) = <<0, 1, "true">>
+                       /\ s[6] = IF matched \in {3,4} THEN "false" ELSE "true"
+                       /\ s[7] = IF matched = 8
+                                 THEN <<<<"AccessPath(72)">>, <<"unknown">>, <<"AccessPath(73)">>>>[i]
+                                 ELSE <<<<>>, <<>>, <<"Relay(7)">>, <<"Relay(7)">>, <<"AccessPath(10)">>,
+                                        <<"HostDomain(11)">>, <<"Overlay(7)">>>>[matched]
+       /\ Row.state = CollectHops(spans, <<>>)
+       /\ IF slot = 3
+          THEN LET a == HopKeys(matched-2)
+                   b == HopKeys(matched)
+               IN /\ "unknown" \notin (a \cup b)
+                  /\ (a \cap b = {}) = (win = 1)
+          ELSE TRUE
+
+HopsSpec == (Init /\ domain = "independent" /\ matched = 0)
+            /\ [][Consume /\ HopRow /\ UNCHANGED vars]_<<vars, matched>>
 =============================================================================
