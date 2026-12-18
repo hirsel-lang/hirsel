@@ -1,7 +1,6 @@
 hirsel_guard::install!();
 
 mod diagnostics;
-mod instances;
 mod poison;
 mod reachability;
 

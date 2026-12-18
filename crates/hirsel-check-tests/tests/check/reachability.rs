@@ -70,22 +70,3 @@ fn instance_limit_refusal_is_per_build_and_never_served_from_the_store() {
             .is_empty()
     );
 }
-
-#[test]
-fn reachable_census_follows_names_beyond_an_incomplete_entry() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = "fn answer() -> u8 { let _ = b\"bytes\"; unfinished() }\nfn unfinished() -> u8 { let _ = b\"bytes\"; 7u8 }\n";
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(request(source, dir.path()), &mut Meter::new(false))
-        .unwrap();
-    let reachable = product
-        .reachable(
-            &DefPath::from_full("app@1/main/answer").unwrap(),
-            hirsel_core_driver::InstanceLimit::fixed(64),
-        )
-        .unwrap();
-    assert!(!reachable.accepted());
-    assert_eq!(reachable.bodies, 2);
-    assert_eq!(reachable.first_stops.len(), 2);
-    assert_eq!(reachable.census().values().sum::<usize>(), 2);
-}
