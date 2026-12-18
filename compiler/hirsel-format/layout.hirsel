@@ -1,0 +1,314 @@
+pub type Anchor: plain + key {
+    original: source.lex.Span,
+    output: source.lex.Span
+}
+
+pub type Formatted {
+    text: Bytes,
+    anchors: List[Anchor]
+}
+
+pub type Failure = Invalid(source.lex.Refusal) | Changed | TooLarge
+
+const WIDTH: u64 = 100
+
+const INDENT: u64 = 4
+
+const TIGHT: u8 = 0
+
+const SPACE: u8 = 1
+
+const SOFT: u8 = 2
+
+const SOFT_SPACE: u8 = 3
+
+const LINE: u8 = 4
+
+const BLANK: u8 = 5
+
+// One row per lexical token. A group runs from its opener through close.
+// A nonzero inner marks the opener of a sole delimited argument.
+type Row: plain {
+    gap: u8,
+    close: u64,
+    inner: u64,
+    vertical: bool,
+    optional: bool,
+    insert: bool,
+    indent: u64,
+    dedent: u64,
+    width: u64,
+    prefix: u64,
+    tail: u64
+}
+
+fn comment(k: u8) -> bool {
+    k == source.lex.COMMENT || k == source.lex.DOC
+}
+
+fn lines(text: Bytes, a: source.lex.Token, b: source.lex.Token) -> u8 {
+    let mut n = 0u8
+    for i in source.lex.end(a.span) .. int.widen(b.span.start) {
+        if text[i] == b'\n' {
+            n += 1
+            if n == 2 {
+                break
+            }
+        }
+    }
+    n
+}
+
+fn rows(tokens: List[source.lex.Token]) -> List[Row] {
+    let mut plan: List[Row] = list.new()
+    list.fill(
+        mut plan,
+        list.len(tokens),
+        Row(
+            gap: TIGHT,
+            close: 0,
+            inner: 0,
+            vertical: false,
+            optional: false,
+            insert: false,
+            indent: 0,
+            dedent: 0,
+            width: 0,
+            prefix: 0,
+            tail: 0,
+        ),
+    )
+    take plan
+}
+
+fn next(tokens: List[source.lex.Token], from: u64) -> u64 {
+    let mut i = from
+    while comment(tokens[i].kind) {
+        i += 1
+    }
+    i
+}
+
+fn previous(tokens: List[source.lex.Token], before: u64) -> u64 {
+    let mut i = before - 1
+    while comment(tokens[i].kind) {
+        i -= 1
+    }
+    i
+}
+
+fn boundary(tokens: List[source.lex.Token], offset: u64) -> u64 {
+    let mut lo = 0u64
+    let mut hi = list.len(tokens)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if offset > int.widen(tokens[mid].span.start) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn delimit(
+    mut plan: List[Row],
+    tokens: List[source.lex.Token],
+    open: u64,
+    close: u64,
+    vertical: bool,
+    optional: bool,
+) {
+    if close == open + 1 {
+        return
+    }
+    plan[open].close = close
+    plan[open].vertical = vertical
+    let edge = if vertical {
+        LINE
+    } else {
+        SOFT
+    }
+    plan[open + 1].gap = edge
+    plan[close].gap = edge
+    if optional {
+        let last = previous(tokens, close)
+        if tokens[last].kind == source.lex.COMMA {
+            plan[last].optional = true
+        } else {
+            plan[last].insert = true
+        }
+    }
+}
+
+// Prefix differences give the flat width of any group. A forced break
+// contributes more than a full line. A broken parent also pays for the
+// comma and the same-line comment following its child.
+fn measure(text: Bytes, tokens: List[source.lex.Token], mut plan: List[Row]) {
+    let mut prefix = 0u64
+    for i in 0u64 .. list.len(tokens) {
+        let t = tokens[i]
+        let mut gap = plan[i].gap
+        if i > 0 {
+            let prev = tokens[i - 1]
+            let n = lines(text, prev, t)
+            if n == 2 {
+                gap = BLANK
+            } else if comment(t.kind) {
+                gap = if n == 0 {
+                    SPACE
+                } else {
+                    LINE
+                }
+            } else if comment(prev.kind) {
+                gap = LINE
+            }
+        }
+        let mut width = 0u64
+        let start: u64 = int.widen(t.span.start)
+        for j in start .. source.lex.end(t.span) {
+            if text[j] < 128 || text[j] >= 192 {
+                width += 1
+            }
+            if text[j] == b'\n' {
+                width += WIDTH
+            }
+        }
+        plan[i].width = width
+        plan[i].gap = gap
+        if gap >= LINE {
+            prefix += WIDTH + 1
+        }
+        if gap == SPACE || gap == SOFT_SPACE {
+            prefix += 1
+        }
+        plan[i].prefix = prefix
+        if !plan[i].optional {
+            prefix += width
+        }
+    }
+    let mut tail = 0u64
+    let mut i = list.len(tokens)
+    while i > 0 {
+        i -= 1
+        let r = plan[i]
+        if r.insert {
+            tail += 1
+        }
+        plan[i].tail = tail
+        tail = if r.gap >= SOFT {
+            0u64
+        } else {
+            tail
+                + r.width
+                + if r.gap == SPACE {
+                    1u64
+                } else {
+                    0u64
+                }
+        }
+    }
+}
+
+type Group: plain {
+    close: u64,
+    split: bool,
+    hugged: bool,
+    tail: u64
+}
+
+fn choose(plan: List[Row], i: u64, parent: Group, column: u64, indent: u64) -> Group {
+    let r = plan[i]
+    let end = plan[r.close]
+    let suffix = if parent.hugged {
+        parent.tail + 1
+    } else {
+        end.tail
+    }
+    let wide = column + end.prefix - r.prefix + end.width + suffix > WIDTH
+    let hug = wide
+        && r.inner != 0
+        && column + plan[r.inner].prefix - r.prefix + 1 <= WIDTH
+        && indent + 2 + suffix <= WIDTH
+    Group(close: r.close, split: r.vertical || (wide && !hug), hugged: hug, tail: suffix)
+}
+
+fn render(
+    text: Bytes,
+    tokens: List[source.lex.Token],
+    take plan: List[Row],
+    limit: u64,
+) -> Result[Formatted, Failure] {
+    measure(text, tokens, mut plan)
+    let mut out: Bytes = list.new()
+    let mut anchors: List[Anchor] = list.new()
+    let mut groups: List[Group] = list.new()
+    let mut current = Group(close: list.len(tokens), split: true, hugged: false, tail: 0)
+    let mut indent = 0u64
+    let mut column = 0u64
+    for i in 0u64 .. list.len(tokens) - 1 {
+        let r = plan[i]
+        let t = tokens[i]
+        indent = indent + r.indent - r.dedent
+        if r.optional && !current.split {
+            continue
+        }
+        let closing = i == current.close
+        if closing && current.split {
+            indent -= INDENT
+        }
+        let newline = r.gap >= LINE || (current.split && r.gap >= SOFT)
+        let space = r.gap == SPACE || r.gap == SOFT_SPACE
+        if newline {
+            if list.len(out) + indent + 1 > limit {
+                return Error(TooLarge)
+            }
+            list.push(mut out, b'\n')
+            if r.gap == BLANK {
+                list.push(mut out, b'\n')
+            }
+            for j in 0u64 .. indent {
+                list.push(mut out, b' ')
+            }
+            column = indent
+        } else if space {
+            list.push(mut out, b' ')
+            column += 1
+        }
+        if r.close != 0 {
+            let group = choose(plan, i, current, column, indent)
+            list.push(mut groups, current)
+            current = group
+            if current.split {
+                indent += INDENT
+            }
+        }
+        let start = list.len(out)
+        if start + int.widen(t.span.len) > limit {
+            return Error(TooLarge)
+        }
+        list.append(mut out, list.slice(text, int.widen(t.span.start), source.lex.end(t.span)))
+        list.push(
+            mut anchors,
+            Anchor(original: t.span, output: source.lex.span(start, list.len(out))),
+        )
+        column += r.width
+        if closing {
+            let Some(parent) = list.pop(mut groups) else {
+                return Error(Changed)
+            }
+            current = parent
+        }
+        if r.insert && current.split {
+            list.push(mut out, b',')
+            column += 1
+        }
+    }
+    if !list.is_empty(out) {
+        list.push(mut out, b'\n')
+    }
+    if list.len(out) > limit {
+        return Error(TooLarge)
+    }
+    Ok(Formatted(text: take out, anchors: take anchors))
+}
