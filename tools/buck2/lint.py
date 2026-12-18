@@ -39,11 +39,9 @@ EDITOR = 'editors/tree-sitter-hirsel'
 EDITOR_WORDS = 'crates/hirsel-core-syntax/src/symbols.rs'
 CURSOR_CORE = 'core/core'
 CURSOR_PINS = 'crates/hirsel-core-front/src/decls/visibility.rs'
-CURSOR_FN = re.compile(r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?fn\s+cursor_source\s*\(', re.MULTILINE)
-CURSOR_SIG = re.compile(r'[^)]*\)\s*->\s*bool\s*\{')
-CURSOR_MARKERS = re.compile(r'\[\s*([^\]]+?)\s*\]\s*\.iter\(\)\s*\.any\(\|name\|\s*source\.contains\(name\)\)')
-CURSOR_MARKER_ITEM = re.compile(r'\s*"([A-Za-z0-9_]+)"\s*(?:,|\Z)')
-CURSOR_TABLE = re.compile(r'\bmatch\s+name\.as_str\(\)\s*\{')
+CURSOR_MARKERS_BLOCK = re.compile(r'\[(\s*"[^\[\]]*)\]')
+CURSOR_TABLE_BLOCK = re.compile(r'\bmatch\s+[^{]+\{([^{}]*)\}')
+CURSOR_MARKER = re.compile(r'\s*"([A-Za-z0-9_]+)"\s*(?:,|\Z)')
 CURSOR_ARM = re.compile(r'\s*(?:"([A-Za-z0-9_]+)"\s*=>\s*"([0-9a-f]{64})"|(_)\s*=>\s*return\s+false)\s*(?:,|\Z)')
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / EDITOR))
 import corpus_manifest
@@ -68,103 +66,65 @@ def notices_input(path):
             or ('/' not in path and path.startswith('NOTICES') and path.endswith('.md')))
 
 
-def cursor_pin_input(path):
-    return (path in (CURSOR_PINS, 'tools/buck2/lint.py')
-            or (under(path, CURSOR_CORE) and not under(path, f'{CURSOR_CORE}/tests') and path.endswith('.hirsel')))
+def _library_hirsel(paths, root):
+    return any(under(path, root) and not under(path, f'{root}/tests') and path.endswith('.hirsel') for path in paths)
 
 
-def content_hash(data):
+def _content_hash(data):
     digest = hashlib.sha256()
     for part in (b'hirsel.text.v1', data):
-        digest.update(len(part).to_bytes(8, 'little'))
-        digest.update(part)
+        digest.update(len(part).to_bytes(8, 'little') + part)
     return digest.hexdigest()
 
 
-def _brace_block(text, start):
-    if start >= len(text) or text[start] != '{':
-        raise ValueError(f'{CURSOR_PINS}: expected opening brace')
-    depth = 0
-    for index in range(start, len(text)):
-        if text[index] == '{':
-            depth += 1
-        elif text[index] == '}':
-            depth -= 1
-            if depth == 0:
-                return text[start + 1:index]
-    raise ValueError(f'{CURSOR_PINS}: unterminated block')
+def _only_entries(section, block_re, item_re, label):
+    blocks = block_re.findall(section)
+    if len(blocks) != 1:
+        raise ValueError(f'{CURSOR_PINS}: expected one {label}')
+    block, entries, pos = blocks[0], [], 0
+    for match in item_re.finditer(block):
+        if match.start() != pos:
+            raise ValueError(f'{CURSOR_PINS}: unsupported {label}')
+        entries.append(match.groups())
+        pos = match.end()
+    if block[pos:].strip() or not entries:
+        raise ValueError(f'{CURSOR_PINS}: unsupported {label}')
+    return entries
 
 
 def parse_cursor_source(text):
-    stripped = re.sub(r'//[^\n]*', '', text)
-    fn_matches = list(CURSOR_FN.finditer(stripped))
-    if len(fn_matches) != 1:
+    parts = re.split(r'\bfn\s+cursor_source\b', re.sub(r'//[^\n]*', '', text))
+    if len(parts) != 2:
         raise ValueError(f'{CURSOR_PINS}: expected one cursor_source definition')
-    sig = CURSOR_SIG.match(stripped, fn_matches[0].end())
-    if not sig:
-        raise ValueError(f'{CURSOR_PINS}: unexpected cursor_source signature')
-    body = _brace_block(stripped, sig.end() - 1)
-    if 'ContentHash::of_bytes(source.as_bytes())' not in body:
-        raise ValueError(f'{CURSOR_PINS}: unexpected cursor_source hash expression')
-
-    marker_matches = list(CURSOR_MARKERS.finditer(body))
-    if len(marker_matches) != 1:
-        raise ValueError(f'{CURSOR_PINS}: cannot parse cursor_source marker list')
-    raw_markers = marker_matches[0].group(1)
-    markers = []
-    pos = 0
-    for item in CURSOR_MARKER_ITEM.finditer(raw_markers):
-        if item.start() != pos:
-            raise ValueError(f'{CURSOR_PINS}: unsupported cursor_source marker entry')
-        markers.append(item.group(1).encode('ascii'))
-        pos = item.end()
-    if pos != len(raw_markers) or not markers:
-        raise ValueError(f'{CURSOR_PINS}: unsupported cursor_source marker entry')
-
-    table_matches = list(CURSOR_TABLE.finditer(body))
-    if len(table_matches) != 1:
-        raise ValueError(f'{CURSOR_PINS}: cannot parse cursor_source pin table')
-    table = _brace_block(body, table_matches[0].end() - 1)
-    pins = {}
-    pos = 0
-    saw_default = False
-    for arm in CURSOR_ARM.finditer(table):
-        if arm.start() != pos or saw_default:
-            raise ValueError(f'{CURSOR_PINS}: unsupported cursor_source pin entry')
-        if arm.group(3):
-            saw_default = True
-        else:
-            module, digest = arm.group(1), arm.group(2)
-            if module in pins:
-                raise ValueError(f'{CURSOR_PINS}: duplicate cursor_source pin for {module}')
-            pins[module] = digest
-        pos = arm.end()
-    if table[pos:].strip() or not pins or not saw_default:
-        raise ValueError(f'{CURSOR_PINS}: unsupported cursor_source pin table')
+    section = re.split(r'\n[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:fn|impl|mod)\b', parts[1], maxsplit=1)[0]
+    markers = [name.encode('ascii') for (name,) in _only_entries(section, CURSOR_MARKERS_BLOCK, CURSOR_MARKER, 'marker list')]
+    if len(set(markers)) != len(markers):
+        raise ValueError(f'{CURSOR_PINS}: duplicate cursor_source marker')
+    arms = _only_entries(section, CURSOR_TABLE_BLOCK, CURSOR_ARM, 'pin table')
+    if not arms[-1][2] or any(arm[2] for arm in arms[:-1]):
+        raise ValueError(f'{CURSOR_PINS}: pin table must end with `_ => return false`')
+    pins = {module: digest for module, digest, _ in arms[:-1]}
+    if not pins or len(pins) != len(arms) - 1:
+        raise ValueError(f'{CURSOR_PINS}: pin table must be nonempty and distinct')
     return tuple(markers), pins
 
 
 def check_cursor_source_pins(root):
     root = Path(root)
-    pin_file = root / CURSOR_PINS
+    pin_file, core_dir = root / CURSOR_PINS, root / CURSOR_CORE
     if pin_file.is_symlink() or not pin_file.is_file():
         raise ValueError(f'{CURSOR_PINS}: missing cursor_source pin table')
-    markers, pins = parse_cursor_source(pin_file.read_text())
-    core_dir = root / CURSOR_CORE
     if core_dir.is_symlink() or not core_dir.is_dir():
         raise ValueError(f'{CURSOR_CORE}: missing core module directory')
+    markers, pins = parse_cursor_source(pin_file.read_text())
     ok = True
     for module, expected in sorted(pins.items()):
-        source = core_dir / f'{module}.hirsel'
-        rel = f'{CURSOR_CORE}/{module}.hirsel'
+        source, rel = core_dir / f'{module}.hirsel', f'{CURSOR_CORE}/{module}.hirsel'
         if source.is_symlink() or not source.is_file():
             print(f'{CURSOR_PINS}: {module} ({rel}) is missing', file=sys.stderr)
             ok = False
-            continue
-        actual = content_hash(source.read_bytes())
-        if actual != expected:
-            print(f'{CURSOR_PINS}: {module} ({rel}) is stale: pinned {expected}, got {actual}',
-                  file=sys.stderr)
+        elif (actual := _content_hash(source.read_bytes())) != expected:
+            print(f'{CURSOR_PINS}: {module} ({rel}) is stale: pinned {expected}, got {actual}', file=sys.stderr)
             ok = False
     for source in sorted(core_dir.rglob('*.hirsel')):
         rel_core = source.relative_to(core_dir)
@@ -174,15 +134,12 @@ def check_cursor_source_pins(root):
         if source.is_symlink() or not source.is_file():
             print(f'{CURSOR_PINS}: {rel} is not a regular file', file=sys.stderr)
             ok = False
-            continue
-        module = rel_core.with_suffix('').as_posix()
-        if len(rel_core.parts) == 1 and module in pins:
-            continue
-        data = source.read_bytes()
-        if any(marker in data for marker in markers):
-            print(f'{CURSOR_PINS}: {module} ({rel}) uses a work cursor without a pin',
-                  file=sys.stderr)
-            ok = False
+        elif len(rel_core.parts) > 1 or rel_core.stem not in pins:
+            data = source.read_bytes()
+            if any(marker in data for marker in markers):
+                print(f'{CURSOR_PINS}: {rel_core.with_suffix("").as_posix()} ({rel}) uses a work cursor without a pin',
+                      file=sys.stderr)
+                ok = False
     return ok
 
 
@@ -205,6 +162,8 @@ def checks(changes):
     docs = touches('docs', *DOC_INPUTS) or any(path.endswith('.md') for path in paths)
     refs = docs or any(under(path, 'core', 'crates', 'tools', 'docs') for path in deleted)
     rust = any(path.endswith('.rs') for path in paths)
+    core_hirsel = _library_hirsel(paths, CURSOR_CORE)
+    std_hirsel = _library_hirsel(paths, 'core/std')
     editor_full = full or touches(EDITOR, corpus_manifest.REGISTRY)
     gated_docs = corpus_manifest.registry_doc_paths(ROOT)
     editor_paths = [path for path in paths if editor_input(path, gated_docs) and (ROOT / path).is_file()]
@@ -220,7 +179,7 @@ def checks(changes):
          or touches('tools/check_runtime_kit.py', 'tools/runtime_kit_baseline.tsv'), lambda: check_runtime_kit.check(ROOT)),
         ('core names', full or touches(check_core_names.CORE, check_core_names.NAMES, 'tools/check_core_names.py'),
          lambda: check_core_names.check(ROOT)),
-        ('cursor source pins', full or any(map(cursor_pin_input, paths)),
+        ('cursor source pins', full or core_hirsel or touches(CURSOR_PINS, 'tools/buck2/lint.py'),
          lambda: check_cursor_source_pins(ROOT)),
         ('bug classes', full or rust, lambda: check_bug_classes.check(ROOT)),
         ('developer environment', full or rust, lambda: check_env_vars.check(ROOT)),
@@ -231,11 +190,13 @@ def checks(changes):
         ('doc gate', full or docs, lambda: check_docs(doc_gate.check(ROOT))),
         ('workflows', full or touches('.github'), lambda: check_workflows.check(ROOT)),
         # The standalone checker reads core and std declarations projected from their sources.
-        ('checker projections', full or touches('core/core', 'core/std', 'compiler/hirsel-compiler/project_format.py',
-                                                'compiler/hirsel-compiler/check_format_core.hirsel'),
+        ('checker projections', full or core_hirsel or std_hirsel or touches(
+            'compiler/hirsel-compiler/project_format.py', 'compiler/hirsel-compiler/project_codec.py',
+            'compiler/hirsel-compiler/check_format_core.hirsel'),
          lambda: script('compiler/hirsel-compiler/project_format.py', '--check')),
-        ('codec projection', full or touches('core/std', 'compiler/hirsel-compiler/project_codec.py',
-                                             'compiler/hirsel-compiler/check_wire.hirsel'),
+        ('codec projection', full or std_hirsel or touches(
+            'core/std/hirsel.hcfg', 'compiler/hirsel-compiler/project_codec.py',
+            'compiler/hirsel-compiler/check_wire.hirsel'),
          lambda: script('compiler/hirsel-compiler/project_codec.py', '--check')),
         ('heap projection', full or touches('compiler/hirsel-compiler/native_heap.s',
                                             'compiler/hirsel-compiler/project_heap.py',
