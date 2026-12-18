@@ -1,0 +1,223 @@
+type Span { start: u64, end: u64 }
+type Mark {
+    id: u64,
+    stage: String,
+    start: Option[u64],
+    end: Option[u64],
+    reason: Option[String],
+    boundary: Option[String],
+}
+type Write { id: u64, span: Span }
+type Post {
+    serve: u64,
+    queue: u64,
+    write: u64,
+    wait: u64,
+    residual: u64,
+    chunks: List[Write],
+}
+type Arrival {
+    read: Option[u64],
+    admit: Option[u64],
+    serve: Option[u64],
+    residual: u64,
+    total: u64,
+}
+type Coverage = Unknown | Unobserved | Observed(Arrival)
+
+fn gap(gaps: List[Span], lo: u64, hi: u64) -> bool {
+    for g in gaps {
+        if g.start > hi { break }
+        if g.end >= lo { return true }
+    }
+    false
+}
+
+fn cut(mut points: List[u64], s: Span, lo: u64, hi: u64) {
+    let a = std.order.max(lo, s.start)
+    let b = std.order.min(hi, s.end)
+    if a < b {
+        list.push(mut points, a)
+        list.push(mut points, b)
+    }
+}
+
+fn covers(spans: List[Span], a: u64, b: u64) -> bool {
+    for s in spans {
+        if s.start <= a && b <= s.end { return true }
+    }
+    false
+}
+
+fn overlaps(s: Span, lo: u64, hi: u64) -> bool {
+    (s.start < hi && s.end > lo) || (s.start == s.end && s.start >= lo && s.end <= hi)
+}
+
+fn partition(lo: u64, output: Span, take chunks: List[Write], serves: List[Span]) -> Post {
+    let hi = output.end
+    let mut points: List[u64] = [lo, hi]
+    cut(mut points, output, lo, hi)
+    let mut writes: List[Span] = list.new()
+    let mut first_end = hi
+    let mut last_start = lo
+    for chunk in chunks {
+        let s = chunk.span
+        list.push(mut writes, s)
+        cut(mut points, s, lo, hi)
+        first_end = std.order.min(first_end, s.end)
+        last_start = std.order.max(last_start, s.start)
+    }
+    for s in serves { cut(mut points, s, lo, hi) }
+    if list.len(writes) >= 2 && first_end < last_start {
+        list.push(mut points, first_end)
+        list.push(mut points, last_start)
+    }
+    list.sort_ordered(mut points)
+    let mut post = Post(serve: 0, queue: 0, write: 0, wait: 0, residual: 0, chunks: take chunks)
+    for i in 1u64 .. list.len(points) {
+        let a = points[i - 1]
+        let b = points[i]
+        if a == b { continue }
+        let n = b - a
+        if covers(writes, a, b) {
+            post.write += n
+        } else if covers(serves, a, b) {
+            post.serve += n
+        } else if a < output.start {
+            post.residual += n
+        } else if list.len(writes) >= 2 && first_end <= a && b <= last_start {
+            post.wait += n
+        } else {
+            post.queue += n
+        }
+    }
+    assert(post.serve + post.queue + post.write + post.wait + post.residual == hi - lo)
+    take post
+}
+
+fn partition_reply(e: Evidence, entities: List[u64], request: u64, lo: u64, output: Span) -> Result[Post, String] {
+    let hi = output.end
+    let mut chunks: List[Write] = list.new()
+    let mut serves: List[Span] = list.new()
+    for id in entities {
+        let Some(rows) = map.get(e.post, id) else { continue }
+        for r in rows {
+            if option.is_some(r.boundary) {
+                if option.unwrap_or(r.start, lo) <= hi && option.unwrap_or(r.end, hi) >= lo {
+                    return Error("incomplete_post_release_interval")
+                }
+                continue
+            }
+            let Some(start) = r.start else { return Error("incomplete_post_release_interval") }
+            let Some(end) = r.end else { return Error("incomplete_post_release_interval") }
+            let s = Span(start: start, end: end)
+            if !overlaps(s, lo, hi) { continue }
+            if r.stage == "socket_write" {
+                if r.reason == Some("abandoned") || r.reason == Some("refused") {
+                    return Error("socket_write_failed")
+                }
+                list.push(mut chunks, Write(id: r.id, span: s))
+            } else {
+                list.push(mut serves, s)
+            }
+        }
+    }
+    if let Some(rows) = map.get(e.extras, request) {
+        for r in rows {
+            if r.stage != "serve" { continue }
+            if option.is_some(r.boundary) {
+                let anchor = match r.start { Some(t) => Some(t), None => r.end }
+                if let Some(t) = anchor {
+                    if lo <= t && t <= hi { return Error("incomplete_post_release_interval") }
+                }
+                continue
+            }
+            let Some(start) = r.start else { continue }
+            let Some(end) = r.end else { continue }
+            let s = Span(start: start, end: end)
+            if overlaps(s, lo, hi) { list.push(mut serves, s) }
+        }
+    }
+    Ok(partition(lo, output, take chunks, serves))
+}
+
+type Activity { span: Span, priority: u64 }
+
+fn later(x: Activity, y: Activity) -> bool {
+    if x.span.start != y.span.start { return x.span.start > y.span.start }
+    if x.span.end != y.span.end { return x.span.end < y.span.end }
+    x.priority > y.priority
+}
+
+fn arrival(e: Evidence, request: u64, hi: u64) -> Coverage {
+    let Some(rows) = map.get(e.extras, request) else { return Unobserved }
+    let mut active: List[Activity] = list.new()
+    let mut split = Arrival(read: None, admit: None, serve: None, residual: 0, total: 0)
+    let mut lo = hi
+    for r in rows {
+        if option.is_some(r.boundary) {
+            if option.unwrap_or(r.start, hi) <= hi { return Unknown }
+            continue
+        }
+        let Some(start) = r.start else { return Unknown }
+        let Some(end) = r.end else { return Unknown }
+        if start >= hi { continue }
+        let priority = match r.stage {
+            "socket_read" => { split.read = Some(0); 3u64 },
+            "serve" => { split.serve = Some(0); 2u64 },
+            "front_admit" => { split.admit = Some(0); 1u64 },
+            _ => continue,
+        }
+        lo = std.order.min(lo, start)
+        list.push(mut active, Activity(span: Span(start: start, end: end), priority: priority))
+    }
+    if lo == hi { return Unobserved }
+    if gap(e.marks, lo, hi) { return Unknown }
+    let mut points: List[u64] = [lo, hi]
+    for x in active { cut(mut points, x.span, lo, hi) }
+    list.sort_ordered(mut points)
+    split.total = hi - lo
+    for i in 1u64 .. list.len(points) {
+        let a = points[i - 1]
+        let b = points[i]
+        if a == b { continue }
+        let mut best: Option[Activity] = None
+        for x in active {
+            if x.span.start <= a && b <= x.span.end {
+                if let Some(y) = best {
+                    if !later(x, y) { continue }
+                }
+                best = Some(x)
+            }
+        }
+        let n = b - a
+        match best {
+            Some(x) => match x.priority {
+                3 => { split.read = Some(option.unwrap(split.read) + n) },
+                2 => { split.serve = Some(option.unwrap(split.serve) + n) },
+                _ => { split.admit = Some(option.unwrap(split.admit) + n) },
+            },
+            None => { split.residual += n },
+        }
+    }
+    assert(option.unwrap_or(split.read, 0) + option.unwrap_or(split.admit, 0)
+        + option.unwrap_or(split.serve, 0) + split.residual == split.total)
+    Observed(split)
+}
+
+fn by_start(a: Span, b: Span) -> Order { order.compare(a.start, b.start) }
+
+fn busy(spans: Map[u64, Span]) -> u64 {
+    let mut sorted: List[Span] = list.with_capacity(map.len(spans))
+    for (_, s) in spans { list.push(mut sorted, s) }
+    std.list.sort(mut sorted, by_start)
+    let mut end = 0u64
+    let mut total = 0u64
+    for s in sorted {
+        if s.end > end {
+            total += s.end - std.order.max(end, s.start)
+            end = s.end
+        }
+    }
+    total
+}

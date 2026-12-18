@@ -31,7 +31,7 @@ const REQUEST_COLUMNS: [&str; 24] = [
     "total_server_ns",
 ];
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DisjointTotalsNs {
     pub queue_ns: u64,
     pub service_ns: u64,
@@ -47,7 +47,7 @@ pub struct DisjointTotalsNs {
     pub head_to_sent_ns: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ArrivalTotalsNs {
     pub socket_read_ns: u64,
     pub front_admit_ns: u64,
@@ -59,7 +59,7 @@ pub struct ArrivalTotalsNs {
     pub total_server_ns: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct LatencySummaryNs {
     pub p50_ns: Option<u64>,
     pub p95_ns: Option<u64>,
@@ -68,7 +68,7 @@ pub struct LatencySummaryNs {
     pub mean_ns: Option<f64>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplyUnitSummary {
     pub observed_replies: u64,
     pub batched_replies: u64,
@@ -81,14 +81,15 @@ pub struct ReplyUnitSummary {
     pub unique_socket_write_busy_ns: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RequestPostReleaseRow {
     pub request_id: u64,
     pub status: String,
     pub reply_id: Option<u64>,
     pub reply_width: Option<u64>,
     pub socket_write_chunks: Option<u64>,
-    pub arrival_status: &'static str,
+    #[serde(deserialize_with = "arrival_status")]
+    pub arrival_status: ArrivalStatus,
     pub arrival_ns: Option<u64>,
     pub socket_read_ns: Option<u64>,
     pub front_admit_ns: Option<u64>,
@@ -109,7 +110,7 @@ pub struct RequestPostReleaseRow {
     pub total_server_ns: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct PostReleaseReport {
     pub window_ns: Option<(u64, u64)>,
     pub requests_total: u64,
@@ -130,6 +131,17 @@ pub struct PostReleaseReport {
     pub limit: usize,
     pub truncated: bool,
     pub requests: Vec<RequestPostReleaseRow>,
+}
+
+type ArrivalStatus = &'static str;
+
+fn arrival_status<'de, D: serde::Deserializer<'de>>(input: D) -> Result<&'static str, D::Error> {
+    match <u8 as serde::Deserialize>::deserialize(input)? {
+        0 => Ok("unknown"),
+        1 => Ok("unobserved"),
+        2 => Ok("observed"),
+        _ => Err(serde::de::Error::custom("invalid arrival coverage")),
+    }
 }
 
 impl PostReleaseReport {

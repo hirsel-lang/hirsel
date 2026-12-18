@@ -16,7 +16,7 @@ load("@root//compiler/hirsel-operator-wire:operator_wire.bzl", "OPERATOR_WIRE_MA
 load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST")
 load(":platforms.bzl", "CLIPPY_REQUEST", "PROBE_CPUS", "budget_constraint", "compile_request", "doctest_properties", "dist_compile_request", "floor_exec", "pool_budget_name", "test_budget_name", "test_executor", "test_request", "test_memory_limit")
 load(":test_requirements.bzl", "FILE_RING_TEST_CASES", "GATE_TEST_CASES", "HOST_TEST_BINARIES", "NAMESPACE_TEST_CASES", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "OPERATOR_ROOT_TEST_CASES", "host_case_target", "PACK_CASE_FILES", "PACK_SOURCE_RECIPE", "PACK_SUITE", "PARALLEL_TEST_SHARDS", "PERF_TEST_CASES", "PLACE_INSTALL_CASES", "POOL_TEST_CASES", "USER_SCOPE_TEST_CASES", "without_dev_caches")
-load(":evaluator.bzl", "evaluator_packages")
+load(":evaluator.bzl", "evaluator_packages", _EVAL_MAPPED_SRCS = "EVAL_MAPPED_SRCS")
 load(":exec_sizes.bzl", "COMPILE_CLASSES", "COMPILE_REQUESTS")
 load(":leaf_timeouts.bzl", "LEAF_TIMEOUTS_S", "LEAF_TIMEOUT_DEFAULT_S")
 load(":pool_execution.bzl", "POOL_LEAF_TIMEOUT_CEILING_S")
@@ -264,6 +264,7 @@ def _check_identity_deps(deps):
     return [component_target(dep) if dep == identities[0] else dep for dep in deps]
 
 _PACKAGE_PROGRAMS = {
+    "crates/hirsel-prof/src/lib.rs": ["post-release"],
     "crates/hirsel-compute/src/lib.rs": ["compute-descriptor", "compute-frame", "compute-map", "compute-operations"],
     "crates/hirsel-core-driver/src/lib.rs": ["module-plan", "compute-signature", "foreign-imports", "foreign-late-load", "elf-strip", "release-partition", "std-partition", "std-record-select", "std-side-select", "launch-config", "recipe-grants", "sim-boundary", "test-selection", "test-session-row"],
     "crates/hirsel-cli-package/src/lib.rs": ["package-report", "git-source", "ci-oidc", "graph-delta", "package-add-options", "package-consent"],
@@ -272,12 +273,6 @@ _PACKAGE_PROGRAMS = {
     "crates/hirsel-cli/src/lsp/unit_tests.rs": ["lsp-format"],
     "crates/hirsel-core-contract-eval/src/main.rs": ["submission"],
     "crates/hirsel-worker/src/main.rs": ["submission", "registry", "lsp-format"],
-}
-
-_EVAL_MAPPED_SRCS = {
-    "//:eval-package": "crates/hirsel-core-eval/evaluator.ir",
-    "//:eval-package[seal]": "crates/hirsel-core-eval/evaluator.seal",
-    "//:eval-package[verifier]": "crates/hirsel-core-eval/evaluator.verifier",
 }
 
 _COMPILER_ID_MAPPED_SRCS = {

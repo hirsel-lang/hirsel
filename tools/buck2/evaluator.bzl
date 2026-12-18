@@ -104,6 +104,12 @@ def hirsel_compiler_identity(name, x86_closure_name, inputs, input_files, input_
         visibility = ["PUBLIC"],
     )
 
+EVAL_MAPPED_SRCS = {
+    "//:eval-package": "crates/hirsel-core-eval/evaluator.ir",
+    "//:eval-package[seal]": "crates/hirsel-core-eval/evaluator.seal",
+    "//:eval-package[verifier]": "crates/hirsel-core-eval/evaluator.verifier",
+}
+
 def _eval_package_impl(ctx):
     tree = ctx.actions.symlinked_dir("inputs", {src.short_path: src for src in ctx.attrs.sources})
     package = ctx.actions.declare_output("evaluator.ir")
@@ -172,6 +178,12 @@ def evaluator_packages(scratch_sh):
         program = "dns_grant",
         scratch_sh = scratch_sh,
         sources = native.glob(common + std + ["core/programs/runner/dns-grant-schema.hirsel", "core/programs/runner/dns-grant-wire.hirsel"], exclude = tests),
+    )
+    _eval_package(
+        name = "post-release-package",
+        program = "post_release",
+        scratch_sh = scratch_sh,
+        sources = native.glob(common + std + ["crates/hirsel-prof/src/query/post_release/*.hirsel"], exclude = tests),
     )
     for name, source in workers.items():
         inputs = common + [source] + (std if name in ["ci_oidc", "package_consent", "sizing_evidence", "dns_providers", "docs_library", "dev_classes", "dev_history_desk", "dev_history_image", "lean_syntax", "compute_descriptor", "interface_view", "request_envelope", "mcp_schema", "saved_plan", "show_settings", "suggestions", "operator_preview", "tape_report", "tape_verdict", "test_report", "test_session_row", "package_report", "release_manifest"] else [])
