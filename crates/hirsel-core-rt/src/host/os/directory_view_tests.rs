@@ -51,20 +51,12 @@ fn independent_directory_rights_survive_only_authorized_descent() {
                         matches!(read, Err(LinkError::Io(e)) if e.raw_os_error() == Some(libc::EACCES))
                     );
                 }
-                #[cfg(target_os = "linux")]
-                {
-                    let file = access.open_regular(b"data").unwrap();
-                    if effective & 2 != 0 {
-                        assert!(file.executable().unwrap());
-                    } else {
-                        denied(file.executable());
-                    }
+                let file = access.open_regular(b"data").unwrap();
+                if effective & 2 != 0 {
+                    assert!(file.executable().unwrap());
+                } else {
+                    denied(file.executable());
                 }
-                #[cfg(target_vendor = "apple")]
-                assert_eq!(
-                    access.open_regular(b"data").err().unwrap().raw_os_error(),
-                    Some(libc::EOPNOTSUPP)
-                );
                 let exe = access.create_executable(b"exe");
                 if effective & 4 != 0 {
                     drop(exe.unwrap());
@@ -231,6 +223,40 @@ fn regular_capture_binds_bytes_and_classification_before_a_name_swap() {
         .open(p.join("fifo"))
         .unwrap();
     linux::refuses_without_opening(&view, &p.join("fifo"));
+}
+
+#[test]
+fn open_regular_sets_nonblock_and_cloexec_and_refuses_special_files() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    crate::openat2_required::require();
+    let scratch = tempfile::tempdir().unwrap();
+    let p = scratch.path();
+    let view = root(p, 2);
+    fs::write(p.join("secret"), b"ok").unwrap();
+    fs::create_dir(p.join("sub")).unwrap();
+    symlink("secret", p.join("link")).unwrap();
+    let fifo = std::ffi::CString::new(p.join("fifo").as_os_str().as_bytes()).unwrap();
+    // SAFETY: fifo is a live NUL-terminated path inside scratch.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let _peer = File::options()
+        .read(true)
+        .write(true)
+        .open(p.join("fifo"))
+        .unwrap();
+    denied(view.open_regular(b"link"));
+    denied(view.open_regular(b"sub"));
+    denied(view.open_regular(b"fifo"));
+    let fd = view.open_regular(b"secret").unwrap().into_fd();
+    // SAFETY: fd is an owned open descriptor.
+    let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    // SAFETY: fd is an owned open descriptor.
+    let fd_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+    assert!(fl >= 0 && fl & libc::O_NONBLOCK != 0);
+    assert!(fd_flags >= 0 && fd_flags & libc::FD_CLOEXEC != 0);
+    let mut bytes = Vec::new();
+    File::from(fd).read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"ok");
 }
 
 #[cfg(target_os = "linux")]

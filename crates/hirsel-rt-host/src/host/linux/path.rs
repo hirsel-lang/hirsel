@@ -246,7 +246,7 @@ pub(crate) fn reopen_regular(
         libc::openat(
             directory.as_raw_fd(),
             name.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     })?;
     // SAFETY: openat returned a new descriptor.

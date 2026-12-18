@@ -14,6 +14,15 @@ fn denied() -> io::Error {
     io::Error::from_raw_os_error(libc::EACCES)
 }
 
+#[cfg(target_vendor = "apple")]
+fn deny_symlink(error: io::Error) -> io::Error {
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        denied()
+    } else {
+        error
+    }
+}
+
 pub fn valid_component(name: &[u8]) -> bool {
     name.len() <= hirsel_core_ids::dir_port::ENTRY_NAME_MAX
         && !name.contains(&b'/')
@@ -165,8 +174,37 @@ impl DirView {
         return self.pin_regular(name)?.open();
         #[cfg(target_vendor = "apple")]
         {
-            component(name)?;
-            Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            let name = component(name)?;
+            let dir_fd = self.directory.as_raw_fd();
+            // Pin without opening for data so FIFOs, sockets, and terminals are rejected first.
+            let pin = path::open_beneath(
+                dir_fd,
+                name.as_bytes(),
+                crate::host::path::LEAF_HANDLE,
+                Refuse::Symlinks,
+            )
+            .map_err(deny_symlink)?;
+            let pin_stat = file_stat(pin.as_fd())?;
+            if pin_stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+                return Err(denied());
+            }
+            let fd = path::open_beneath(
+                dir_fd,
+                name.as_bytes(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY,
+                Refuse::Symlinks,
+            )
+            .map_err(deny_symlink)?;
+            let st = file_stat(fd.as_fd())?;
+            if st.st_mode & libc::S_IFMT != libc::S_IFREG
+                || (st.st_dev, st.st_ino) != (pin_stat.st_dev, pin_stat.st_ino)
+            {
+                return Err(denied());
+            }
+            Ok(Regular {
+                fd,
+                classify: self.rights.classify_executable(),
+            })
         }
     }
 
