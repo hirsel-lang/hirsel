@@ -245,10 +245,12 @@ pub(crate) fn edge_start(
         grants.push(dns_grant_fields(right.label, &entry.name, &entry.provider));
         rights.push(right);
     }
-    let mut words = vec![format!(
-        "--certs-dns-grants={}",
-        encode_dns_wire(&(0u8, grants))?,
-    )];
+    let encoded = if grants.is_empty() {
+        "00000000".into()
+    } else {
+        encode_dns_wire(0, &grants)?
+    };
+    let mut words = vec![format!("--certs-dns-grants={encoded}")];
     if let Some(certs) = certs {
         if let Some(directory) = &certs.directory {
             words.push(format!("--certs-directory={directory}"));
@@ -462,16 +464,19 @@ fn dns_right(
     })
 }
 
-fn dns_grant_fields<'a>(
+type DnsGrantFields = (u64, String, Result<String, String>);
+
+fn dns_grant_fields(
     label: u64,
-    name: &'a str,
-    provider: &'a hirsel_config_schema::host_v1::DnsProviderSpec,
-) -> (u64, &'a str, u8, &'a str) {
+    name: &str,
+    provider: &hirsel_config_schema::host_v1::DnsProviderSpec,
+) -> DnsGrantFields {
     use hirsel_config_schema::host_v1::DnsProviderSpec::*;
-    match provider {
-        Cloudflare { zone_id, .. } => (label, name, 0, zone_id),
-        Route53 { hosted_zone, .. } => (label, name, 1, hosted_zone),
-    }
+    let zone = match provider {
+        Cloudflare { zone_id, .. } => Ok(zone_id.clone()),
+        Route53 { hosted_zone, .. } => Err(hosted_zone.clone()),
+    };
+    (label, name.to_owned(), zone)
 }
 
 fn encode_dns_wire_raw(input: Vec<u8>) -> std::io::Result<Vec<u8>> {
@@ -497,8 +502,10 @@ fn encode_dns_wire_raw(input: Vec<u8>) -> std::io::Result<Vec<u8>> {
     }
 }
 
-fn encode_dns_wire(facts: &impl serde::Serialize) -> std::io::Result<String> {
-    let bytes = encode_dns_wire_raw(hirsel_core_ids::encoding::encode_fixed(facts)?)?;
+fn encode_dns_wire(kind: u8, payload: &impl hirsel_client::codec::Wire) -> std::io::Result<String> {
+    let mut writer = hirsel_client::codec::Writer::into(vec![kind], false);
+    payload.write(&mut writer).map_err(std::io::Error::other)?;
+    let bytes = encode_dns_wire_raw(writer.finish())?;
     Ok(hirsel_core_ids::hex::encode(&bytes))
 }
 
@@ -536,15 +543,17 @@ pub(crate) fn fleet_dns(
     .map_err(|e| format!("{} DNS credential: {e}", path.display()))?;
     let edges: Vec<_> = config
         .edges
-        .iter()
-        .map(|edge| (edge.node, edge.addresses.as_slice()))
+        .into_iter()
+        .map(|edge| (edge.node, edge.addresses))
         .collect();
-    command.arg(encode_dns_wire(&(
-        1u8,
-        config.address_zone.as_str(),
-        dns_grant_fields(right.label, &config.record_name, &config.provider),
-        edges,
-    ))?);
+    command.arg(encode_dns_wire(
+        1,
+        &(
+            config.address_zone,
+            dns_grant_fields(right.label, &config.record_name, &config.provider),
+            edges,
+        ),
+    )?);
     Ok(Some(right))
 }
 

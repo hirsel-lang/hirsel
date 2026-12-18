@@ -500,5 +500,370 @@ fn dev_and_host_bind_open_publication_limits() {
     }
 }
 
-#[path = "launch_settings_dns_laws.rs"]
-mod dns_wire;
+fn assert_no_secrets(texts: &[&str], forbidden: &[&str], context: &str) {
+    for secret in forbidden {
+        let hex = hirsel_core_ids::hex::encode(secret.as_bytes());
+        assert!(
+            texts
+                .iter()
+                .all(|t| !t.contains(secret) && !t.to_lowercase().contains(&hex)),
+            "{context}: secret material leaked"
+        );
+    }
+}
+
+fn fleet_steering_doc(
+    record: &str,
+    zone: &str,
+    provider: &str,
+    edges: &[(u64, &[&str])],
+) -> String {
+    let edges: Vec<_> = edges
+        .iter()
+        .map(|(node, addrs)| {
+            let quoted: Vec<_> = addrs.iter().map(|a| format!("{a:?}")).collect();
+            format!(
+                "FleetEdgeHost(node: {node}, addresses: [{}])",
+                quoted.join(", ")
+            )
+        })
+        .collect();
+    format!(
+        "host_v1.FleetDnsSteering(record_name: {record:?}, address_zone: {zone:?}, provider: {provider}, edges: [{}])",
+        edges.join(", ")
+    )
+}
+
+fn run_fleet_control_dns_check(
+    binary: &std::path::Path,
+    cwd: &std::path::Path,
+    dns_arg: &str,
+    right: Option<&hirsel_core_net::secret_rights::SecretRight>,
+) -> (Option<i32>, String) {
+    use hirsel_core_net::secret_rights::{
+        ENTRY_CRED, SECRET_RIGHTS_ENV, SecretRight, blocking_pipe, credential_document,
+        designation, encode, label,
+    };
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let mut cmd = std::process::Command::new(binary);
+    cmd.current_dir(cwd)
+        .args([
+            "127.0.0.1:0",
+            dns_arg,
+            "",
+            "64",
+            "64",
+            "64",
+            "1",
+            "10",
+            "10000",
+            "64",
+        ])
+        .env_remove(SECRET_RIGHTS_ENV);
+    hirsel_launch::services(binary)
+        .unwrap()
+        .direct(&mut cmd)
+        .unwrap();
+    let mut rights = vec![SecretRight {
+        label: label(ENTRY_CRED, 0),
+        policy: "kdf".into(),
+        material: credential_document(b"AKIAENTRYTEST", b"synthetic-entry", b"", b"never").unwrap(),
+    }];
+    if let Some(right) = right {
+        rights.push(SecretRight {
+            label: right.label,
+            policy: right.policy.clone(),
+            material: right.material.clone(),
+        });
+    }
+    let (read, write) = blocking_pipe().unwrap();
+    let read = rustix::io::fcntl_dupfd_cloexec(&read, 16).unwrap();
+    std::fs::File::from(write)
+        .write_all(&encode(&rights).unwrap())
+        .unwrap();
+    rustix::io::fcntl_setfd(&read, rustix::io::FdFlags::empty()).unwrap();
+    cmd.env(
+        SECRET_RIGHTS_ENV,
+        designation(std::process::id() as i32, read.as_raw_fd()),
+    );
+    let out = cmd.output().unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn dns_wire_outputs_match_golden_and_refuse_invalid_inputs() {
+    run_isolated_config(
+        "launch_settings::tests::dns_wire_outputs_match_golden_and_refuse_invalid_inputs",
+        "HIRSEL_TEST_DNS_WIRE_READERS",
+        |work| {
+            let (_vault, _recipient) = test_edge_vault(work);
+            let edge = Edge { kek: vec![1] };
+            let cf_token = work.join("cf-token");
+            let r53_secret = work.join("r53-secret");
+            std::fs::write(&cf_token, b"synthetic-cf-token\n").unwrap();
+            std::fs::write(&r53_secret, b"synthetic-r53-secret\n").unwrap();
+
+            let certs = certs_with_dns(vec![
+                DnsEntry {
+                    name: "cf-primary".into(),
+                    provider: DnsProviderSpec::Cloudflare {
+                        zone_id: "zone-alpha".into(),
+                        token: Binding::File(cf_token.display().to_string()),
+                    },
+                },
+                DnsEntry {
+                    name: "r53-café-日本".into(),
+                    provider: DnsProviderSpec::Route53 {
+                        hosted_zone: "Z-λ-Ω".into(),
+                        access_key_id: "AKIAPUBLICTEST".into(),
+                        secret_key: Binding::File(r53_secret.display().to_string()),
+                    },
+                },
+                DnsEntry {
+                    name: "cf-ümlaut".into(),
+                    provider: DnsProviderSpec::Cloudflare {
+                        zone_id: "zone-naïve-42".into(),
+                        token: Binding::File(cf_token.display().to_string()),
+                    },
+                },
+            ]);
+            let (_, words) = edge_start(&edge, Some(&certs), work).unwrap();
+            let refs: Vec<_> = words.iter().map(String::as_str).collect();
+            assert_no_secrets(
+                &refs,
+                &[
+                    "synthetic-cf-token",
+                    "synthetic-r53-secret",
+                    "AKIAPUBLICTEST",
+                ],
+                "certs",
+            );
+            let certs_hex = words
+                .iter()
+                .find_map(|w| w.strip_prefix("--certs-dns-grants="))
+                .unwrap();
+            assert_eq!(
+                certs_hex,
+                "0300000000000000020000000a00000063662d7072696d617279000000000a0000007a6f6e652d616c7068610100000006000000100000007235332d636166c3a92de697a5e69cac01000000070000005a2dcebb2dcea902000000020000000a00000063662dc3bc6d6c617574000000000e0000007a6f6e652d6e61c3af76652d3432"
+            );
+
+            let empty_state = work.join("fleet-none");
+            let control_cwd = work.join("fleet-control-cwd");
+            std::fs::create_dir_all(&empty_state).unwrap();
+            std::fs::create_dir_all(control_cwd.join("identity")).unwrap();
+            let mut no_dns_cmd = std::process::Command::new("fleet_control");
+            assert!(fleet_dns(&empty_state, &mut no_dns_cmd).unwrap().is_none());
+            assert_eq!(no_dns_cmd.get_args().collect::<Vec<_>>(), [""]);
+
+            let control_bin = std::env::var_os("HIRSEL_FLEET_TEST_CONTROL")
+                .map(|dir| std::path::PathBuf::from(dir).join("fleet_control"));
+            let assert_control = |dns_arg: &str,
+                                  right: Option<&hirsel_core_net::secret_rights::SecretRight>,
+                                  expected_code: i32,
+                                  needle: &str,
+                                  ctx: &str| {
+                if let Some(binary) = control_bin.as_deref() {
+                    let (code, stderr) =
+                        run_fleet_control_dns_check(binary, &control_cwd, dns_arg, right);
+                    assert_eq!(code, Some(expected_code), "{ctx}: {stderr}");
+                    assert!(stderr.contains(needle), "{ctx}: {stderr}");
+                }
+            };
+            assert_control("", None, 66, "STATE/identity needs key.der", "no-settings");
+
+            let fleet_cases: &[(&str, String, &str, bool)] = &[
+                (
+                    "cf-3-edges",
+                    fleet_steering_doc(
+                        "edge.example.test",
+                        "example.test",
+                        r#"Cloudflare(zone_id: "zone-public-01", token: File("cf.key"))"#,
+                        &[
+                            (11, &["203.0.113.10", "2001:db8::10"]),
+                            (22, &["198.51.100.20"]),
+                            (33, &["192.0.2.30", "2001:db8::30", "2001:db8::31"]),
+                        ],
+                    ),
+                    "0c0000006578616d706c652e74657374000000000200000011000000656467652e6578616d706c652e74657374000000000e0000007a6f6e652d7075626c69632d3031030000000b00000000000000020000000c0000003230332e302e3131332e31300c000000323030313a6462383a3a31301600000000000000010000000d0000003139382e35312e3130302e32302100000000000000030000000a0000003139322e302e322e33300c000000323030313a6462383a3a33300c000000323030313a6462383a3a3331",
+                    true,
+                ),
+                (
+                    "r53-2-edges",
+                    fleet_steering_doc(
+                        "edge.example.org",
+                        "example.org",
+                        r#"Route53(hosted_zone: "ZPUBLIC99", access_key_id: "AKIAPUBLICSTEER", secret_key: File("r53.key"))"#,
+                        &[
+                            (7, &["203.0.113.7", "2001:db8::7"]),
+                            (9, &["198.51.100.9", "2001:db8::9"]),
+                        ],
+                    ),
+                    "0b0000006578616d706c652e6f7267000000000600000010000000656467652e6578616d706c652e6f726701000000090000005a5055424c49433939020000000700000000000000020000000b0000003230332e302e3131332e370b000000323030313a6462383a3a370900000000000000020000000c0000003139382e35312e3130302e390b000000323030313a6462383a3a39",
+                    true,
+                ),
+                (
+                    "cf-1-edge-non-ascii",
+                    fleet_steering_doc(
+                        "café.example.test",
+                        "zône-日本.test",
+                        r#"Cloudflare(zone_id: "zone-Ω-ü", token: File("cf.key"))"#,
+                        &[(41, &["203.0.113.41", "addr-λ"])],
+                    ),
+                    "110000007ac3b46e652de697a5e69cac2e74657374000000000200000012000000636166c3a92e6578616d706c652e74657374000000000a0000007a6f6e652dcea92dc3bc010000002900000000000000020000000c0000003230332e302e3131332e343107000000616464722dcebb",
+                    false,
+                ),
+                (
+                    "r53-0-edges",
+                    fleet_steering_doc(
+                        "edge.empty.test",
+                        "empty.test",
+                        r#"Route53(hosted_zone: "ZEMPTY01", access_key_id: "AKIAPUBLICEMPTY", secret_key: File("r53.key"))"#,
+                        &[],
+                    ),
+                    "0a000000656d7074792e7465737400000000060000000f000000656467652e656d7074792e7465737401000000080000005a454d505459303100000000",
+                    true,
+                ),
+            ];
+
+            let fleet_state = work.join("fleet-valid");
+            let identity = fleet_state.join("identity");
+            std::fs::create_dir_all(&identity).unwrap();
+            std::fs::write(identity.join("cf.key"), b"synthetic-fleet-cf-token\n").unwrap();
+            std::fs::write(identity.join("r53.key"), b"synthetic-fleet-r53-secret\n").unwrap();
+            for (case, doc, expected_hex, valid_for_control) in fleet_cases {
+                std::fs::write(identity.join("dns.hcfg"), doc).unwrap();
+                let mut cmd = std::process::Command::new("fleet_control");
+                let right = fleet_dns(&fleet_state, &mut cmd)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"))
+                    .expect("expected fleet DNS right");
+                let args: Vec<_> = cmd
+                    .get_args()
+                    .map(|a| a.to_str().unwrap().to_owned())
+                    .collect();
+                assert_eq!(args.as_slice(), [*expected_hex], "{case}");
+                assert_no_secrets(
+                    &[args[0].as_str()],
+                    &[
+                        "synthetic-fleet-cf-token",
+                        "synthetic-fleet-r53-secret",
+                        "AKIAPUBLICSTEER",
+                        "AKIAPUBLICEMPTY",
+                    ],
+                    case,
+                );
+                if *valid_for_control {
+                    assert_control(
+                        &args[0],
+                        Some(&right),
+                        66,
+                        "STATE/identity needs key.der",
+                        case,
+                    );
+                    assert_control(
+                        &args[0],
+                        None,
+                        64,
+                        "invalid STATE/identity/dns.hcfg steering",
+                        case,
+                    );
+                } else {
+                    assert_control(
+                        &args[0],
+                        Some(&right),
+                        64,
+                        "invalid STATE/identity/dns.hcfg steering",
+                        case,
+                    );
+                }
+            }
+
+            for (case, doc) in [
+                ("syntax", "not valid hcfg".to_owned()),
+                (
+                    "empty-zone",
+                    fleet_steering_doc(
+                        "edge.example",
+                        "example",
+                        r#"Cloudflare(zone_id: "", token: File("cf.key"))"#,
+                        &[],
+                    ),
+                ),
+                (
+                    "bad-r53-id",
+                    fleet_steering_doc(
+                        "edge.example",
+                        "example",
+                        r#"Route53(hosted_zone: "Z1", access_key_id: "AKIA BAD", secret_key: File("r53.key"))"#,
+                        &[],
+                    ),
+                ),
+                (
+                    "missing-cred",
+                    fleet_steering_doc(
+                        "edge.example",
+                        "example",
+                        r#"Cloudflare(zone_id: "z1", token: File("missing.key"))"#,
+                        &[],
+                    ),
+                ),
+            ] {
+                std::fs::write(identity.join("dns.hcfg"), doc).unwrap();
+                let mut cmd = std::process::Command::new("fleet_control");
+                assert!(
+                    fleet_dns(&fleet_state, &mut cmd).is_err(),
+                    "{case} must refuse"
+                );
+                assert_eq!(cmd.get_args().count(), 0, "{case} must emit no arg");
+            }
+
+            for (case, raw) in [
+                ("empty", vec![]),
+                ("unknown-kind", vec![2]),
+                ("truncated-count", vec![0, 1, 0]),
+                ("oversized-count", vec![0, 0xff, 0xff, 0xff, 0xff]),
+                (
+                    "bad-provider-tag",
+                    vec![
+                        0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, b'c', b'f', 2, 0, 0, 0,
+                        1, 0, 0, 0, b'z',
+                    ],
+                ),
+                (
+                    "invalid-utf8",
+                    vec![
+                        0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0xff, 0xfe, 0, 0, 0, 0,
+                        1, 0, 0, 0, b'z',
+                    ],
+                ),
+                ("trailing-bytes", vec![0, 0, 0, 0, 0, 0]),
+            ] {
+                assert!(
+                    encode_dns_wire_raw(raw).is_err(),
+                    "sealed encoder must refuse {case}"
+                );
+            }
+
+            for bad_hex in [
+                "zz",
+                "0",
+                "0a000000656d707479",
+                "0a000000656d7074792e7465737400000000060000000f000000656467652e656d7074792e7465737401000000080000005a454d50545930310000000000",
+                "010000007a0000000002000000010000006102000000010000007a00000000",
+                "02000000fffe0000000002000000010000006100000000010000007a00000000",
+            ] {
+                assert_control(
+                    bad_hex,
+                    None,
+                    64,
+                    "invalid STATE/identity/dns.hcfg steering",
+                    bad_hex,
+                );
+            }
+        },
+    );
+}
