@@ -52,6 +52,15 @@ def refusals(test, inputs, state, root):
             saved.replace(path)
         test.assertEqual(dev.install(source), cached)
 
+    for name, error in (("seed", "Direct seed differs"), ("shell", "registered shell differs")):
+        changed = root / f"changed-{name}"
+        changed.write_bytes((source / name).read_bytes() + b"x")
+        inputs = {"seed": source / "seed", "shell": source / "shell", name: changed}
+        with test.assertRaisesRegex(dev.Refused, error):
+            dev.establish_declared(root / "never", source / "compiler", inputs["seed"], inputs["shell"],
+                                   source / "binding.json", dev.PIN)
+        test.assertFalse((root / "never").exists())
+
     # A native builder can supply the shell separately. Neither choice falls
     # back to the other, even after the verified stages have been installed.
     selected = root / "native-shell"
@@ -170,5 +179,5 @@ if __name__ == "__main__":
     test = unittest.TestCase()
     with tempfile.TemporaryDirectory() as tmp:
         refusals(test, inputs, state, Path(tmp))
-        print("24 input and cache refusals plus 3 shell selection refusals passed", flush=True)
+        print("26 input, cache and binding refusals plus 3 shell selection refusals passed", flush=True)
         edit(test, Path(tmp))
