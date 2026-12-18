@@ -358,6 +358,12 @@ def main():
         sys.exit('buck2: the pinned Buck2 release is not installed; run python3 tools/buck2/prepare.py')
     if command(sys.argv[1:]) in ('build', 'test'):
         import generated
+        from tools.compiler_cycle import baseline_fma
+
+        try:
+            baseline_fma.stage()
+        except (OSError, baseline_fma.Refused) as error:
+            sys.exit(f'buck2: {error}')
         generated.for_build(ROOT, sys.argv[1:])
         offline = generated.offline(sys.argv[1:])
         try:

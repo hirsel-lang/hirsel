@@ -35,9 +35,23 @@ class ClientCheckout(unittest.TestCase):
                      'llvm-cxx-headers-lock.json'):
             if (SCRIPTS / name).exists():
                 shutil.copy(SCRIPTS / name, scripts / name)
+        cycle = scripts.parent / 'compiler_cycle'
+        cycle.mkdir()
+        for name in ('__init__.py', 'baseline_fma.py', 'cache.py', 'errors.py'):
+            shutil.copy(SCRIPTS.parent / 'compiler_cycle' / name, cycle / name)
+        self.object_bytes = b'pinned external object'
+        digest = hashlib.sha256(self.object_bytes).hexdigest()
+        self.staged = scripts / 'toolchains/baseline-fma.o'
+        self.staged.parent.mkdir()
+        self.staged.with_suffix('.sha256').write_text(digest + '\n')
+        cache = self.root / 'cache'
+        self.cached = cache / 'baseline-fma' / digest / self.staged.name
+        cache_env = patch.dict(os.environ, HIRSEL_CACHE_DIR=str(cache))
+        cache_env.start()
+        self.addCleanup(cache_env.stop)
         lib = scripts.parent / 'lib'
         lib.mkdir()
-        for name in ('__init__.py', 'hashutil.py', 'hcfg.py'):
+        for name in ('__init__.py', 'atomic.py', 'hashutil.py', 'hcfg.py'):
             shutil.copy(SCRIPTS.parent / 'lib' / name, lib / name)
         dist = scripts.parent / 'toolchain-dist'
         dist.mkdir()
@@ -95,6 +109,20 @@ class ClientCheckout(unittest.TestCase):
 
 
 class BuckClient(ClientCheckout):
+    def test_native_fma_is_staged_only_from_the_pinned_bytes(self):
+        self.cached.parent.mkdir(parents=True)
+        self.cached.write_bytes(self.object_bytes + b'!')
+        refused = self.run_client('build', 'toolchains//:baseline-fma')
+        self.assertIn('differs from the verified pin', refused.stderr)
+        self.assertFalse(self.called.exists())
+        self.assertFalse(self.staged.exists())
+        self.cached.write_bytes(self.object_bytes)
+        result = self.run_client('test', '//:target')
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertEqual(self.staged.read_bytes(), self.object_bytes)
+        self.assertFalse(self.staged.samefile(self.cached))
+
+
     def test_stale_graph_must_be_repaired_before_buck(self):
         script = self.root / 'tools/buck2/sync.py'
         (self.root / 'source/b.rs').touch()

@@ -48,8 +48,9 @@ compares the bytes from the object. It performs no arithmetic or NaN repair.
 Build `//:hirsel-core-driver-example-float_closed_probe` and
 `//:hirsel-pack-example-drive`. Use a grant-free `main() -> Result[(), Exit]`
 returning `Ok(())` to build a control module with `--emit module`. It supplies
-the actual loader ABI and program-root signature. Extract both software bodies
-from the pinned x86 runtime with `tools/buck2/native-toolchain/private_fma.py RUNTIME.a soft.o LLVM_BIN`.
+the actual loader ABI and program-root signature. Prepare the [native FMA input](../../tools/buck2/README.md#native-input-for-the-rust-driver-and-float-tests).
+Build `toolchains//:baseline-fma` with
+`--show-full-output` and use the reported object as `soft.o`.
 Compile `closed_fma.c` to `probe.o` with `-O2 -march=x86-64-v2 -ffp-contract=off
 -fno-builtin -fPIC`. Run `float_closed_probe CONTROL.mod OUTPUT.mod probe.o soft.o`
 then `drive OUTPUT.mod`. Run the same image on a baseline-only CPU or with

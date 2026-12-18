@@ -36,6 +36,21 @@ No lane commits a generated file, so no rebase can conflict on one
   driver, which `bootstrap.py` installs. The driver keeps notice additions from
   both sides. For module declarations it also preserves removals.
 
+## Native input for the Rust driver and float tests
+
+On Linux x86-64, install the declared development compiler once with
+`python3 -B -m tools.compiler_cycle.development --inputs DIR` as described in
+[development.py](../compiler_cycle/development.py). Run
+`python3 -B -m tools.compiler_cycle.baseline_fma` outside Buck to compile the
+checked FMA leaf from the checkout. To import the same object on a consumer
+host, use `python3 -B -m tools.compiler_cycle.baseline_fma --install FILE`.
+Both commands require the exact digest in [baseline-fma.sha256](toolchains/baseline-fma.sha256).
+
+The client copies the verified object from the Hirsel cache into ignored
+checkout state. The `toolchains//:baseline-fma` rule checks the copied bytes
+again before the Rust driver, Cranelift and LLVM use them. A missing object
+blocks those targets. Other Rust targets need no development compiler.
+
 ## Setup per checkout or worktree
 
 ```sh
