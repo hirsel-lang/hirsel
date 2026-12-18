@@ -114,8 +114,16 @@ def run_worker_suite(install, driver, root, client):
     inst.mkdir(mode=0o700, parents=True)
     owner = "12" * 16
     (inst / "owner.json").write_text(json.dumps(dict(v=2, install_id=owner)))
+    # The image digest is chosen here, not derived: the entry must return exactly this row's sha256.
+    image = "56" * 32
+    inventory = json.dumps([dict(path="lib", kind="directory"),
+                            dict(path="hirsel", kind="file", executable=73, sha256=image)]).encode()
+    (inst / "inventories").mkdir(mode=0o700)
+    inventory_file = inst / "inventories" / f"{install.SHA}.json"
+    inventory_file.write_bytes(inventory)
     history = inst / f"generation-{hashlib.sha256(b'v1.2.3').hexdigest()}.json"
-    history.write_text(json.dumps(dict(tag="v1.2.3", archive=install.SHA, inventory="34" * 32,
+    history.write_text(json.dumps(dict(tag="v1.2.3", archive=install.SHA,
+                                       inventory=hashlib.sha256(inventory).hexdigest(),
                                        record=d2, compiler_leases=True)))
     (inst / f"lease-{install.SHA}").touch(mode=0o400)
     folder = home / "toolchains" / "v1.2.3" / TARGET / install.SHA
@@ -126,7 +134,32 @@ def run_worker_suite(install, driver, root, client):
         archive_sha256=install.SHA, prefix="/work/home",
         path=dict(policy="no-modify", status="skipped"),
     )))
-    run_off(["tagged", "1", "2", "3", "leased"], "leased v1.2.3 0", ok=True)
+    run_off(["tagged", "1", "2", "3", "leased"],
+            f"leased v1.2.3 0 /work/home/toolchains/v1.2.3/{TARGET}/{install.SHA}/hirsel {image}", ok=True)
+    # An inventory edited after install no longer hashes to the history's digest.
+    inventory_file.write_bytes(inventory.replace(image.encode(), b"78" * 32))
+    run_off(["tagged", "1", "2", "3", "leased"], "integrity generation inventory changed")
+    # A hirsel row without execute bits is no image to run.
+    plain = json.dumps([dict(path="hirsel", kind="file", executable=0, sha256=image)]).encode()
+    inventory_file.write_bytes(plain)
+    history.write_text(json.dumps(dict(tag="v1.2.3", archive=install.SHA,
+                                       inventory=hashlib.sha256(plain).hexdigest(),
+                                       record=d2, compiler_leases=True)))
+    run_off(["tagged", "1", "2", "3", "leased"], "integrity generation inventory hirsel image is not executable")
+    # Installed-state cache (`.install/tag-<sha256(tag)>.json` -> `record-<d>.json`, as the Rust
+    # installer writes them): a selected record is found with no remote call; another signed record
+    # of the same tag under that name (payload digest differs), or a selection naming a missing
+    # record, is refused.
+    tag_file = inst / f"tag-{hashlib.sha256(b'v1.2.3').hexdigest()}.json"
+    tag_file.write_text(json.dumps(d2) + "\n")
+    record_file = inst / f"record-{d2}.json"
+    record_file.write_bytes(rec2)
+    run_off(["tagged", "1", "2", "3", "state"], "v1.2.3 0", ok=True)
+    record_file.write_bytes(rec_mod)
+    run_off(["tagged", "1", "2", "3", "state"], f"integrity cached release record {d2} changed")
+    record_file.unlink()
+    run_off(["tagged", "1", "2", "3", "state"], f"integrity missing cached release record {d2}")
+    tag_file.unlink()
     print("worker & qualification offline: CLI guards, bootstrap same_release, tagged discovery and lease verified", flush=True)
 
     # Online HTTPS worker bootstrap: catalog on first, --asset-base overrides HIRSEL_DOWNLOAD_BASE (hits other, not first).

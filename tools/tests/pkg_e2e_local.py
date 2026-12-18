@@ -553,7 +553,12 @@ def stop(boot, registry, deadline):
 
 
 def install_minimum(release, work):
-    """Admit the real signed catalog record and host archive once for the publishing clients."""
+    """Admit the real signed catalog record and host archive once for the publishing clients.
+
+    The one remaining Rust edge in this test: `toolchain setup install --offline` stays on the Rust
+    launcher until Network U10's Hirsel offline install into a test home lands (it waits on
+    Compiler's Dir successor). Selection and lease of the installed minimum go through
+    worker.tagged_compiler (tools/self-hosting/hirsel_install_worker.hirsel)."""
     tag, = (release / "tags").glob("*.json")
     setup = [release / "launcher", "toolchain", "setup"]
     env = dict(os.environ, HIRSEL_HOME=str(work / "toolchains"), TMPDIR=str(work))
