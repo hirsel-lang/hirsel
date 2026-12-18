@@ -126,6 +126,9 @@ fn omitted() { fail("not selected") }
     def build(flags, **kw):
         return request("tests", capture(files), mode="test", flags=flags, **kw)["body"]
 
+    def listing(*flags, **kw):
+        return build(("--list", *flags), **kw)
+
     def run(image, args, status, stdout=b"", stderr=b""):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "tests"
@@ -140,6 +143,14 @@ fn omitted() { fail("not selected") }
         run(image, [returned], 1)
         run(image, [passed], 0, stdout=b"pass\n")
 
+    assert listing("--exact", passed, "--exact", passed) == (passed + "\n").encode()
+    for filters in [("--filter", "absent"), ("--filter", "/pass", "--filter", "absent")]:
+        listing(*filters, status=2, refuse=b'--filter "absent" matches no test of local/app@1\n')
+    listing("--exact", fault, "--filter", "/pass", status=2,
+            refuse=b'--filter "/pass" matches no test of local/app@1\n')
+    listing("--exact", "local/app@1/main/main", status=2,
+            refuse=b'--exact "local/app@1/main/main": that definition exists but is not a test')
+    listing("--filter", "absent", pin="0" * 64, refuse=b"capture digest mismatch")
     first = build(exact)
     observe(first, 41)
     assert build(exact) == first
@@ -154,6 +165,7 @@ fn omitted() { fail("not selected") }
     build(exact + ("--exact", fault), refuse=b"duplicate")
     build(("--exact", passed, "--exact", fault), refuse=b"selection differs from listing")
     files["lib/lib.hirsel"] += b"@test\nfn foreign_test() {}\n"
+    listing("--exact", "local/math@1/math/foreign_test", status=2, refuse=b"belongs to local/math@1")
     build(exact + ("--exact", "local/math@1/math/foreign_test"), refuse=b"belongs to local/math@1")
     files["lib/lib.hirsel"] = FILES["lib/lib.hirsel"]
     config = files["app/hirsel.hcfg"]
@@ -165,10 +177,12 @@ fn omitted() { fail("not selected") }
     assert first != edited
     observe(edited, 42)
     files["lib/lib.hirsel"] = FILES["lib/lib.hirsel"].replace(b"41", b"false")
+    listing("--filter", "/pass", refuse=b"lib/lib.hirsel:2:37-42: LANG-11 expected `u8`, found `bool`")
     build(exact, refuse=b"lib/lib.hirsel:2:37-42: LANG-11 expected `u8`, found `bool`")
     files["lib/lib.hirsel"] = FILES["lib/lib.hirsel"]
     assert build(exact) == first
     files["app/tests/laws.hirsel"] = b""
+    assert listing() == b""
     build((), refuse=b"no test selected")
 
 
@@ -184,7 +198,7 @@ def exercise(compiler, kit, standard=None):
             raw, std_pin = library
             args += ("--std", str(len(raw)), std_pin)
             data = raw + data
-        if mode in ("standalone", "test"):
+        if mode in ("standalone", "test") and "--list" not in flags:
             args += ("--shell", str(len(shell)), "--descriptor", desc)
             data = shell + data
         args += flags
