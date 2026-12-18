@@ -1,0 +1,349 @@
+// The constant evaluator's storage: its locals, its value pool and its byte buffers,
+// with the MEM-24 logical charges a run admits against its MEM-34 byte budget.
+//
+// A buffer value is an immutable snapshot of one storage. A storage is live while a
+// root reaches it: a local of the run, or a statement temporary in `held` (LANG's
+// temporary lifetimes). Growth replaces a storage, so the old one dies at once.
+// `charged` bounds the live charge from above; a sweep makes it exact only when an
+// admission would otherwise be refused.
+
+type CtEval {
+    unknown_text: bool,
+    buffers: List[Bytes],
+    byte_count: u64,
+    // Per buffer snapshot, its storage; per storage, its capacity and whether it died.
+    store: List[u64],
+    caps: List[u64],
+    dead: List[bool],
+    held: List[CtVal],
+    charged: u64,
+    bytes: u64,
+    // The first local, temporary and storage of the current run.
+    floor_local: u64,
+    floor_held: u64,
+    floor_store: u64,
+    locals: List[u32],
+    vals: List[CtVal],
+    pool: List[CtVal],
+    shared: List[bool],
+    steps: u64,
+    limit: u64,
+    active: u64,
+    activations: u64,
+    depth: u64,
+    frame: u64
+}
+
+fn evaluator(b: Comptime) -> CtEval {
+    CtEval(
+        unknown_text: false,
+        buffers: list.new(),
+        byte_count: 0,
+        store: list.new(),
+        caps: list.new(),
+        dead: list.new(),
+        held: list.new(),
+        charged: 0,
+        bytes: b.bytes,
+        floor_local: 0,
+        floor_held: 0,
+        floor_store: 0,
+        locals: list.new(),
+        vals: list.new(),
+        pool: list.new(),
+        shared: list.new(),
+        steps: 0,
+        limit: b.steps,
+        active: 0,
+        activations: int.widen(b.activations),
+        depth: 0,
+        frame: 0,
+    )
+}
+
+fn ct_bind(mut ev: CtEval, local: u32, val: CtVal) {
+    let mut i = list.len(ev.locals)
+    while i > ev.frame {
+        i -= 1
+        if ev.locals[i] == local {
+            ev.vals[i] = val
+            return
+        }
+    }
+    list.push(mut ev.locals, local)
+    list.push(mut ev.vals, val)
+}
+
+fn ct_get(ev: CtEval, local: u32) -> Option[CtVal] {
+    let mut i = list.len(ev.locals)
+    while i > ev.frame {
+        i -= 1
+        if ev.locals[i] == local {
+            return Some(ev.vals[i])
+        }
+    }
+    None
+}
+
+fn ct_set(mut ev: CtEval, local: u32, val: CtVal) -> bool {
+    let mut i = list.len(ev.locals)
+    while i > ev.frame {
+        i -= 1
+        if ev.locals[i] == local {
+            ev.vals[i] = val
+            return true
+        }
+    }
+    false
+}
+
+fn ct_pool_push(mut ev: CtEval, items: List[CtVal]) -> Option[(u32, u32)] {
+    let n = list.len(items)
+    if list.len(ev.pool) + n > CT_MAX_POOL {
+        return None
+    }
+    let start: u32 = int.narrow(list.len(ev.pool))
+    for i in 0u64 .. n {
+        list.push(mut ev.pool, items[i])
+    }
+    Some((start, int.narrow(n)))
+}
+
+// Whether `v` can reach a byte buffer, so it must be held as a temporary.
+fn ct_holds(v: CtVal) -> bool {
+    match v {
+        CtBuffer(_) | CtGroup(..) | CtTag(..) => true,
+        _ => false,
+    }
+}
+
+// End the temporaries made since `mark` (LANG: the end of a statement or condition).
+fn ct_release(mut ev: CtEval, mark: u64) {
+    list.truncate(mut ev.held, mark)
+}
+
+// A byte list's storage at capacity `n` (MEM-24): `n` bytes, rounded up to 8.
+fn ct_charge(n: u64) -> u64 {
+    n + (8 - n % 8) % 8
+}
+
+// A new storage of capacity `cap`, charged to the run.
+fn ct_storage(mut ev: CtEval, cap: u64) -> u64 {
+    let s = list.len(ev.caps)
+    list.push(mut ev.caps, cap)
+    list.push(mut ev.dead, false)
+    ev.charged += ct_charge(cap)
+    s
+}
+
+// Mark every storage `v` reaches in `live`.
+fn ct_mark(ev: CtEval, v: CtVal, mut live: List[bool], mut seen: List[bool]) {
+    let mut work: List[CtVal] = [v]
+    while let Some(x) = list.pop(mut work) {
+        match x {
+            CtBuffer(i) => { live[ev.store[i]] = true },
+            CtGroup(start: s, len: n) | CtTag(start: s, len: n, ..) => for k in 0u64 .. int.widen(n) {
+                let at = int.widen(s) + k
+                if !seen[at] {
+                    seen[at] = true
+                    if ct_holds(ev.pool[at]) { list.push(mut work, ev.pool[at]) }
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+// Whether `v` reaches a byte buffer.
+fn ct_reaches_buffer(ev: CtEval, v: CtVal) -> bool {
+    let mut work: List[CtVal] = [v]
+    while let Some(x) = list.pop(mut work) {
+        match x {
+            CtBuffer(_) => return true,
+            CtGroup(start: s, len: n) | CtTag(start: s, len: n, ..) => for k in 0u64 .. int.widen(n) {
+                list.push(mut work, ev.pool[int.widen(s) + k])
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+// Recount the run's live charge from its roots; a storage no root reaches has died.
+fn ct_sweep(mut ev: CtEval) {
+    let mut live: List[bool] = list.new()
+    list.fill(mut live, list.len(ev.caps), false)
+    let mut seen: List[bool] = list.new()
+    list.fill(mut seen, list.len(ev.pool), false)
+    for i in ev.floor_local .. list.len(ev.vals) {
+        if ct_holds(ev.vals[i]) { ct_mark(ev, ev.vals[i], mut live, mut seen) }
+    }
+    for i in ev.floor_held .. list.len(ev.held) {
+        ct_mark(ev, ev.held[i], mut live, mut seen)
+    }
+    ev.charged = 0
+    for s in ev.floor_store .. list.len(ev.caps) {
+        if !live[s] { ev.dead[s] = true }
+        if !ev.dead[s] { ev.charged += ct_charge(ev.caps[s]) }
+    }
+}
+
+// Admit `n` more bytes against the run's byte budget (MEM-34), or refuse.
+fn ct_admit(mut ev: CtEval, n: u64) -> bool {
+    if n <= ev.bytes && ev.charged <= ev.bytes - n {
+        return true
+    }
+    ct_sweep(mut ev)
+    n <= ev.bytes && ev.charged <= ev.bytes - n
+}
+
+// A snapshot of `data` on storage `s`. The host bounds all snapshots together.
+fn ct_snapshot(mut ev: CtEval, take data: Bytes, s: u64) -> CtStep {
+    ev.byte_count += list.len(data)
+    if ev.byte_count > CT_MAX_POOL { return CtHost }
+    let i = list.len(ev.buffers)
+    list.push(mut ev.buffers, take data)
+    list.push(mut ev.store, s)
+    CtOk(CtBuffer(i))
+}
+
+// A buffer of capacity 0: an empty list, or a static literal, which charges nothing.
+fn ct_buffer(mut ev: CtEval, take data: Bytes) -> CtStep {
+    let s = ct_storage(mut ev, 0)
+    ct_snapshot(mut ev, take data, s)
+}
+
+// A copy of `v` whose every buffer is new storage at capacity equal to its length (MEM-24).
+fn ct_copy(mut ev: CtEval, v: CtVal) -> CtStep {
+    match v {
+        CtBuffer(i) => {
+            let n = list.len(ev.buffers[i])
+            if !ct_admit(mut ev, ct_charge(n)) { return CtBytes }
+            let s = ct_storage(mut ev, n)
+            let data = clone(ev.buffers[i])
+            ct_snapshot(mut ev, take data, s)
+        },
+        CtGroup(start: s, len: n) | CtTag(start: s, len: n, ..) => {
+            if !ct_reaches_buffer(ev, v) { return CtOk(v) }
+            let mut items: List[CtVal] = list.new()
+            for k in 0u64 .. int.widen(n) {
+                let item = ev.pool[int.widen(s) + k]
+                match ct_copy(mut ev, item) {
+                    CtOk(x) => list.push(mut items, x),
+                    other => return other,
+                }
+            }
+            let Some((start, len)) = ct_pool_push(mut ev, items) else { return CtHost }
+            match v {
+                CtTag(tag: t, ..) => CtOk(CtTag(tag: t, start: start, len: len)),
+                _ => CtOk(CtGroup(start: start, len: len)),
+            }
+        },
+        _ => CtOk(v),
+    }
+}
+
+// Make every storage of the finished run that `v` reaches static: a read of a constant
+// admits only what its literal admits.
+fn ct_freeze(mut ev: CtEval, v: CtVal) {
+    let mut live: List[bool] = list.new()
+    list.fill(mut live, list.len(ev.caps), false)
+    let mut seen: List[bool] = list.new()
+    list.fill(mut seen, list.len(ev.pool), false)
+    ct_mark(ev, v, mut live, mut seen)
+    for s in ev.floor_store .. list.len(ev.caps) {
+        if live[s] { ev.caps[s] = 0 }
+    }
+}
+
+fn ct_append(
+    m: source.syntax.Module,
+    c: Ctx,
+    local_base: List[u32],
+    mut ev: CtEval,
+    args: source.syntax.Range,
+    push: bool,
+) -> CtStep {
+    let dst = arg(m, args, 0).value
+    let at: u64 = int.widen(dst.index)
+    if c.kind[at] != LOCAL { return CtNonConst }
+    let local = c.target[at]
+    let value = match ct_eval(m, c, local_base, mut ev, arg(m, args, 1).value) {
+        CtOk(v) => v,
+        other => return other,
+    }
+    let Some(CtBuffer(i)) = ct_get(ev, local) else { return CtNonConst }
+    let n = list.len(ev.buffers[i])
+    let extra = match value {
+        CtBits(x) if push && x <= 255 => 1u64,
+        CtBuffer(j) if !push => list.len(ev.buffers[j]),
+        _ => return CtNonConst,
+    }
+    if !push && !ct_work(mut ev, extra, 4096) { return CtOutOfTime }
+    if ev.byte_count + n + extra > CT_MAX_POOL { return CtHost }
+    let old = ev.store[i]
+    let cap = ev.caps[old]
+    let mut s = old
+    if n + extra > cap {
+        let mut grown = if cap < 2 { 4u64 } else { 2 * cap }
+        if grown < n + extra { grown = n + extra }
+        if !ct_admit(mut ev, ct_charge(grown)) { return CtBytes }
+        s = ct_storage(mut ev, grown)
+        ev.dead[old] = true
+        ev.charged -= ct_charge(cap)
+    }
+    let mut next = clone(ev.buffers[i])
+    match value {
+        CtBits(x) => list.push(mut next, int.narrow(x)),
+        CtBuffer(j) => list.append(mut next, ev.buffers[j]),
+        _ => return CtNonConst,
+    }
+    let CtOk(v) = ct_snapshot(mut ev, take next, s) else { return CtHost }
+    if !ct_set(mut ev, local, v) { return CtNonConst }
+    CtOk(CtUnit)
+}
+
+// A whole local of an owning type, named where its value moves, leaves its slot (OWN-5).
+fn ct_moved(m: source.syntax.Module, c: Ctx, mut ev: CtEval, x: source.syntax.ExprId) {
+    let at: u64 = int.widen(x.index)
+    match source.syntax.expr(m, x) {
+        Moved(operand: o, ..) => return ct_moved(m, c, mut ev, o),
+        Name(..) => {}
+        _ => return,
+    }
+    if c.kind[at] != LOCAL || c.local_view[int.widen(c.target[at])] { return }
+    if types.plain(m, c.tys, c.field_ty, c.types[at]) { return }
+    let _ = ct_set(mut ev, c.target[at], CtUnit)
+}
+
+// A moved argument is a caller temporary only until the callee is entered (LANG).
+fn ct_enter_takes(m: source.syntax.Module, mut ev: CtEval, args: source.syntax.Range, vals: List[CtVal], from: u64) {
+    for i in 0u64 .. list.len(vals) {
+        if arg(m, args, i).mode == source.syntax.TAKE && ct_holds(vals[i]) {
+            for k in from .. list.len(ev.held) {
+                if ev.held[k] == vals[i] { ev.held[k] = CtUnit }
+            }
+        }
+    }
+}
+
+// Start a read constant's own run (MEM-34), returning the reader's floors and charge.
+fn ct_run_begin(mut ev: CtEval) -> (u64, u64, u64, u64) {
+    let saved = (ev.floor_local, ev.floor_held, ev.floor_store, ev.charged)
+    ev.floor_local = list.len(ev.vals)
+    ev.floor_held = list.len(ev.held)
+    ev.floor_store = list.len(ev.caps)
+    ev.charged = 0
+    saved
+}
+
+// End a read constant's run: its value is static to the reader, and its charge ends.
+fn ct_run_end(mut ev: CtEval, saved: (u64, u64, u64, u64), res: CtStep) {
+    if let CtOk(v) = res { ct_freeze(mut ev, v) }
+    ct_release(mut ev, ev.floor_held)
+    let (l, h, s, charged) = saved
+    ev.floor_local = l
+    ev.floor_held = h
+    ev.floor_store = s
+    ev.charged = charged
+}
