@@ -27,6 +27,21 @@ DESCRIPTOR = "8ba553ac3b409c6187f1b4411098a9ae86dbb9042cc56e3973498d5a6f5a163b"
 BASELINE = "edc962402e21d7e808b392513c74965f7821ec42e1116e6087040f08ccbab85a"
 
 
+def check_image(kit: tuple[bytes, str], path: Path, role: str) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "self-hosting"))
+    try:
+        import bootstrap_kit
+
+        profile = bootstrap_kit.shell_abi(*kit)
+        if profile != "empty":
+            raise Refused("development producer requires the empty shell")
+        bootstrap_kit.check_abi(path.read_bytes(), profile, role)
+    except ValueError as error:
+        raise Refused(str(error)) from error
+    finally:
+        sys.path.pop(0)
+
+
 def state_path() -> Path:
     if sys.platform != "linux" or platform.machine() != "x86_64":
         raise Refused("development producer requires Linux x86-64")
@@ -74,7 +89,9 @@ def open_development(work: Path) -> dict:
     for name in ("compiler", "shell", "record.json"):
         _immutable(state / "producer" / name)
     _check_tree(state / "compiler")
-    return open_declared(state, PIN, state / "compiler", work)
+    loaded = open_declared(state, PIN, state / "compiler", work)
+    check_image(loaded["kit"], loaded["path"], "development producer")
+    return loaded
 
 
 def install(inputs: Path) -> Path:
@@ -90,6 +107,7 @@ def install(inputs: Path) -> Path:
             if state.exists() or state.is_symlink():
                 open_development(work)
                 return state
+            check_image(((inputs / "shell").read_bytes(), DESCRIPTOR), inputs / "seed", "development seed")
             # Freeze only the ordered baseline's source and manifest inputs.
             root = inputs / "compiler"
             frozen = work / "compiler"

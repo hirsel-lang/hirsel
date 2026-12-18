@@ -79,12 +79,15 @@ def establish_declared(output: Path, compiler_root: Path, seed: Path, shell: Pat
     shell_bytes = _read(shell)
     if sha256_bytes(shell_bytes) != record["shell_sha256"]:
         raise Refused("registered shell differs from binding")
+    if not isinstance(record.get("stages"), dict):
+        raise Refused("missing declared producer stages")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp) / "stage"
         observed = establish_producer(
             stage, seed, compiler_root, (shell_bytes, record["descriptor"]),
             seed_sha256=record["seed_sha256"], shell_sha256=record["shell_sha256"],
+            expected_stages=record["stages"],
         )
         if binding(observed) != data:
             raise Refused("observed Direct stages differ from binding")

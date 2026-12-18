@@ -427,6 +427,13 @@ class SeedAndManifestTest(unittest.TestCase):
             def publish(out):
                 declared.establish_declared(out, compiler, inputs["seed"], shell, lock, pin)
 
+            wrong = {"rc": 0, "candidate_sha256": "0" * 64, "candidate_bytes": len(image), "layout_ms": 1}
+            with patch.object(producer, "fresh_layout", return_value=wrong) as mismatch:
+                with self.assertRaisesRegex(Refused, "c1 differs"):
+                    publish(root / "bad")
+                mismatch.assert_called_once()
+                self.assertFalse((root / "bad").exists())
+
             with patch.object(producer, "fresh_layout", side_effect=layout):
                 change = False
                 publish(root / "good")

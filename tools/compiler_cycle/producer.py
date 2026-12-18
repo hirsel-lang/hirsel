@@ -168,6 +168,7 @@ def establish_producer(
     seed_sha256: str,
     shell_sha256: str,
     runner_cmd: str | None = None,
+    expected_stages: dict | None = None,
 ) -> dict:
     """Force S → C1 → C2 → C3 on one frozen input. Only C2 and C3 must agree."""
     started = time.monotonic_ns()
@@ -197,8 +198,11 @@ def establish_producer(
             result = fresh_layout(previous, kit, units, dest, expected_sha256=expected, runner_cmd=runner_cmd)
             if result["rc"] != 0:
                 raise Refused(f"{stage} layout failed (rc {result['rc']}): {result['stderr'][-2000:]}")
-            stages[stage] = {"input_sha256": expected, "sha256": result["candidate_sha256"],
-                             "bytes": result["candidate_bytes"], "layout_ms": result["layout_ms"]}
+            identity = {"input_sha256": expected, "sha256": result["candidate_sha256"],
+                        "bytes": result["candidate_bytes"]}
+            if expected_stages is not None and expected_stages.get(stage) != identity:
+                raise Refused(f"{stage} differs from the declared stage before use")
+            stages[stage] = {**identity, "layout_ms": result["layout_ms"]}
             previous, expected = dest, result["candidate_sha256"]
 
         _verified_compiler(previous, expected)
