@@ -103,4 +103,31 @@ PublicationSpec == (Init /\ matched = 0) /\ [][Consume /\ PublicationRow /\ UNCH
 PinnedSpec == (Init /\ matched = 0) /\ [][Consume /\ PinnedRow /\ UNCHANGED vars]_<<vars, matched>>
 PinSpec == (Init /\ matched = 0) /\ [][Consume /\ PinRow /\ UNCHANGED vars]_<<vars, matched>>
 WithdrawalSpec == (Init /\ matched = 0) /\ [][Consume /\ WithdrawalRow /\ UNCHANGED vars]_<<vars, matched>>
+
+\* The first and second opens bracket retry. Client uncertainty and
+\* the first open are independent observations after the lost reply.
+RecoveredCallRow ==
+    LET original == TraceLog[1].event.value
+        prior == TraceLog[4]
+        key == prior.event.value
+    IN CASE matched = 0 ->
+        /\ Observed("Committed", original, <<>>) /\ Row.state = 1
+    [] matched \in 1..2 ->
+        /\ Observed(IF matched = 1 THEN "Unsettled" ELSE "Expired", <<original,0>>, <<>>)
+        /\ Row.state = <<TRUE,TRUE,TRUE>>
+    [] matched = 3 ->
+        /\ Observed("Reopen", <<key[1],original,key[3],key[4],key[5]>>, <<"RequestMismatch","Duplicate">>)
+        /\ key[4] # key[5]
+        /\ Row.state = <<2,1,TraceLog[1].state,Row.state[4],TRUE>>
+    [] matched = 4 ->
+        /\ Observed("Retry", TraceLog[3].event.value, <<>>) /\ Row.state = <<>>
+    [] matched = 5 ->
+        /\ Observed("Reopen", key, prior.actions) /\ Row.state = prior.state
+    [] matched = 6 ->
+        /\ Observed("Replied", original, <<>>) /\ Row.state = prior.state[1]
+    [] OTHER ->
+        /\ Observed("Unused", Row.event.value, <<>>) /\ Row.state = <<>>
+        /\ Len(Row.event.value) = 2 /\ \A id \in 1..2 : Row.event.value[id] # original
+
+RecoveredCallSpec == (Init /\ matched = 0) /\ [][Consume /\ RecoveredCallRow /\ UNCHANGED vars]_<<vars, matched>>
 =============================================================================

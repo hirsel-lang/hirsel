@@ -112,6 +112,8 @@ def traces():
     yield "FleetTopology", "Outbound", "negotiated-loss", {"premature-read": 2}
     yield "FleetTopology", "Return", "reply-loss", {"premature-echo": 2}
     yield "FleetTopology", "Settled", "observed-route", {"probe-payload": 3}
+    yield "FleetIssuer", "SlowHead", "slow-head", {"completion-age": 3}
+    yield "FleetAdmission", "RecoveredCall", "recovered-call", {"second-increment": 5}
 
 
 def trace_rows(path):
