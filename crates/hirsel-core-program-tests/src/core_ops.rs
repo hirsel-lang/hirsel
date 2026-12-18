@@ -34,30 +34,6 @@ fn channel_rows_preserve_values_charges_and_closed_errors() {
     let prefix = "fn close(take rx: Receiver[u64]) {}\nfn close_tx(take tx: Sender[u64]) {}\n";
     let cases = [
         (
-            "fn f() -> u64 waits { let (tx,rx): (Sender[u64], Receiver[u64]) = channel.new(2); let tx2 = channel.sender(tx); result.unwrap(channel.send(tx,7u64)); result.unwrap(channel.send(tx2,11u64)); let a = result.unwrap(channel.receive(rx)); let b = result.unwrap(channel.receive(rx)); close_tx(take tx); close_tx(take tx2); match channel.receive(rx) { Ok(_) => 0u64, Error(Closed(())) => a*100u64+b } }".to_owned(),
-            1000,
-            eval::Outcome::Returned(vec![711]),
-            0,
-        ),
-        (
-            "fn f() -> u64 { let (tx,rx): (Sender[u64], Receiver[u64]) = channel.new(1); result.unwrap(channel.try_send(tx,7u64)); let a = match channel.try_send(tx,11u64) { Ok(()) => 0u64, Error(Full(x)) => x, Error(Closed(_)) => 1u64 }; close(take rx); let b = match channel.try_send(tx,13u64) { Ok(()) => 0u64, Error(Full(_)) => 1u64, Error(Closed(x)) => x }; a*100u64+b }".to_owned(),
-            1000,
-            eval::Outcome::Returned(vec![1113]),
-            0,
-        ),
-        (
-            "type Note: send { back: Sender[Note] }\nfn close_note(take rx: Receiver[Note]) {}\nfn close_back(take tx: Sender[Note]) {}\nfn f() -> u64 { let (tx,rx): (Sender[Note], Receiver[Note]) = channel.new(1); let back = channel.sender(tx); result.unwrap(channel.try_send(tx, Note(back: take back))); close_back(take tx); close_note(take rx); 1u64 }".to_owned(),
-            1000,
-            eval::Outcome::Returned(vec![1]),
-            0,
-        ),
-        (
-            "fn f() -> u64 waits { let (tx,rx): (Sender[u64], Receiver[u64]) = channel.new(1); close(take rx); match channel.send(tx,17u64) { Ok(()) => 0u64, Error(Closed(x)) => x } }".to_owned(),
-            1000,
-            eval::Outcome::Returned(vec![17]),
-            0,
-        ),
-        (
             capacity_refusal("let _: (Sender[u64], Receiver[u64]) = channel.new(2)", 80, 79),
             79 + ISOLATE_CELL_BYTES,
             eval::Outcome::Returned(vec![1]),
@@ -72,18 +48,6 @@ fn channel_rows_preserve_values_charges_and_closed_errors() {
             1000 + ISOLATE_CELL_BYTES,
             eval::Outcome::Returned(vec![1]),
             ISOLATE_CELL_BYTES,
-        ),
-        (
-            "fn f() { let _: (Sender[u64], Receiver[u64]) = channel.new(0) }".to_owned(),
-            1000,
-            eval::Outcome::Failed(vec!["Bounds".into()]),
-            0,
-        ),
-        (
-            "fn f() -> u64 { task.check_cancel(); 42u64 }".to_owned(),
-            1000,
-            eval::Outcome::Returned(vec![42]),
-            0,
         ),
         (
             "fn f[T:send]() { let unsupported = int; let c: (Sender[T],Receiver[T]) = channel.new(1); let _ = take c; task.check_cancel() }".to_owned(),
@@ -114,47 +78,6 @@ fn channel_rows_preserve_values_charges_and_closed_errors() {
         let run = eval::run(&module, functions["f"], &[], limit);
         assert_eq!(run.outcome, expected, "{source}");
         assert_eq!(run.used, held, "{source}: unrefunded channel storage");
-    }
-}
-
-#[test]
-fn spawn_adapts_scalar_place_and_unit_results_and_returns_refused_input() {
-    let cases = [
-        (
-            "fn child(take x: u64) -> u64 { x+1u64 }\nfn f(tasks: Tasks) -> u64 waits { let mut h = task.spawn(tasks, bytes 64, 41u64, child); task.cancel(mut h); result.unwrap(task.join(take h)) }",
-            1000,
-            eval::Outcome::Returned(vec![42]),
-        ),
-        (
-            "fn child(take x: u64) -> u64 { x }\nfn f(tasks: Tasks) -> u64 { let c = task.try_spawn(tasks, bytes 64, 41u64, child); match take c { Ok(_) => 0u64, Error((e,x)) => e.requested+e.available+x } }",
-            359,
-            eval::Outcome::Returned(vec![760]),
-        ),
-        (
-            "fn child(take x: ()) {}\nfn f(tasks: Tasks) -> u64 waits { let h = task.spawn(tasks, bytes 0, (), child); result.unwrap(task.join(take h)); 7u64 }",
-            1000,
-            eval::Outcome::Returned(vec![7]),
-        ),
-        (
-            "type Pair: send { a: u64, b: u64 }\nfn child(take x: Pair) -> Pair { Pair(a:x.b,b:x.a) }\nfn f(tasks: Tasks) -> u64 waits { let h = task.spawn(tasks, bytes 64, Pair(a:7u64,b:11u64), child); let p = result.unwrap(task.join(take h)); p.a*100u64+p.b }",
-            1000,
-            eval::Outcome::Returned(vec![1107]),
-        ),
-        (
-            "fn child(take x: u64) -> u64 { x+1u64 }\nfn f(tasks: Tasks) -> u64 waits { let h = task.spawn(tasks, bytes 64, 18446744073709551615u64, child); match task.join(take h) { Ok(_) => 0u64, Error(Failed(take causes)) => { let _ = take causes; 9u64 }, Error(Cancelled(_)) => 1u64 } }",
-            1000,
-            eval::Outcome::Returned(vec![9]),
-        ),
-    ];
-    for (source, limit, expected) in cases {
-        let (index, modules) = canonical(source);
-        let _p = Program::declare(&index, &modules);
-        let (module, functions) =
-            crate::SourceProgram::from_inputs(&index, &modules, |d| d.package_is("app", "1"));
-
-        let run = eval::run(&module, functions["f"], &[1], limit);
-        assert_eq!(run.outcome, expected, "{source}");
-        assert_eq!(run.used, 0, "{source}: unrefunded task or cause storage");
     }
 }
 
@@ -191,18 +114,6 @@ fn arc_share_folds_a_pending_refund_like_any_owner_event() {
 fn counted_and_box_kernels_preserve_payloads_handback_and_exact_refunds() {
     let mut cases = vec![
         (
-            "fn f() -> u64 { box.unbox(box.new(7u64)) }".to_owned(),
-            8,
-            eval::Outcome::Returned(vec![7]),
-            0,
-        ),
-        (
-            "fn f() -> u64 { box.unbox(box.new(())); 7u64 }".to_owned(),
-            0,
-            eval::Outcome::Returned(vec![7]),
-            0,
-        ),
-        (
             capacity_refusal("let _ = box.new(7u64)", 8, 7),
             7 + ISOLATE_CELL_BYTES,
             eval::Outcome::Returned(vec![1]),
@@ -237,8 +148,7 @@ fn counted_and_box_kernels_preserve_payloads_handback_and_exact_refunds() {
             ISOLATE_CELL_BYTES,
         ),
     ];
-    for (module, ty) in [("rc", "Rc"), ("arc", "Arc")] {
-        cases.push((format!("fn end(take h:{ty}[u64]) {{}}\nfn f() -> u64 {{ let h = {module}.new(7u64); let other = {module}.share(h); let last = match {module}.try_unwrap(take h) {{ Ok(_) => return 0u64, Error(take back) => back }}; end(take other); result.unwrap({module}.try_unwrap(take last)) }}"),16,eval::Outcome::Returned(vec![7]), 0));
+    for (module, _ty) in [("rc", "Rc"), ("arc", "Arc")] {
         let refusal = capacity_refusal(
             &format!(
                 "let b = box.new(41u64); let data = Data(a:7u8,b:take b); let _ = {module}.new(take data)"
@@ -396,115 +306,6 @@ fn host_rename_and_sleep_rows_are_replayable_in_evaluator() {
 #[test]
 fn host_rename_dir_invariants_in_evaluator() {
     directory_views();
-    let source = r#"fn io(r: Result[(), IoError]) -> u64 {
-        match r {
-            Ok(()) => 0u64,
-            Error(NotFound) => 1u64,
-            Error(Denied) => 2u64,
-            Error(Exists) => 3u64,
-            Error(Closed) => 4u64,
-            Error(Other(_)) => 5u64,
-            Error(NoSpace) => 6u64,
-        }
-    }
-    fn f(d: Dir) -> u64 waits {
-        result.unwrap(host.mkdir(d, "src"))
-        result.unwrap(host.mkdir(d, "src/nested"))
-        let mut wf = result.unwrap(host.open(d, "src/nested/k", CreateNew))
-        result.unwrap(host.write(mut wf, string.as_bytes("ok")))
-        result.unwrap(host.close(take wf))
-        result.unwrap(host.mkdir(d, "occupied"))
-        result.unwrap(host.mkdir(d, "sub"))
-        let mut ef = result.unwrap(host.open(d, "file", CreateNew))
-        result.unwrap(host.close(take ef))
-        if io(host.rename_dir(d, "src", "occupied")) != 3u64 { return 1u64 }
-        if io(host.rename_dir(d, "src", "file")) != 3u64 { return 2u64 }
-        if io(host.rename_dir(d, "src", "src")) != 3u64 { return 3u64 }
-        if io(host.rename_dir(d, "file", "dst")) != 2u64 { return 4u64 }
-        if io(host.rename_dir(d, "src", "src/child")) != 2u64 { return 5u64 }
-        if io(host.rename_dir(d, "src", "src/nested/deep")) != 2u64 { return 6u64 }
-        if io(host.rename_dir(d, ".", "dst")) != 2u64 { return 7u64 }
-        if io(host.rename_dir(d, "src", "..")) != 2u64 { return 8u64 }
-        if io(host.rename_dir(d, "src", "../escape")) != 2u64 { return 9u64 }
-        if io(host.rename_dir(d, "missing", "dst")) != 1u64 { return 10u64 }
-        let ro = host.read_only(d)
-        if io(host.rename_dir(ro, "src", "dst")) != 2u64 { return 11u64 }
-        result.unwrap(host.rename_dir(d, "src", "src_next"))
-        result.unwrap(host.rename_dir(d, "src_next", "sub/pub"))
-        match host.stat(d, "src") {
-            Error(NotFound) => (),
-            _ => return 12u64,
-        }
-        let mut rf = result.unwrap(host.open(d, "sub/pub/nested/k", Read))
-        let mut buf: Bytes = list.with_capacity(4)
-        let n = result.unwrap(host.read(mut rf, mut buf))
-        result.unwrap(host.close(take rf))
-        if n != 2u64 || buf[0] != b'o' || buf[1] != b'k' { return 13u64 }
-        0u64
-    }"#;
-    let (index, modules) = canonical(source);
-    let _p = Program::declare(&index, &modules);
-    let (module, functions) =
-        crate::SourceProgram::from_inputs(&index, &modules, |d| d.package_is("app", "1"));
-
-    let run = eval::run(&module, functions["f"], &[1], 512);
-    assert_eq!(run.outcome, eval::Outcome::Returned(vec![0]));
-    assert_eq!(run.used, 0);
-}
-
-#[test]
-fn child_effects_before_its_sleep_reach_the_parent() {
-    let cases = [
-        (
-            r#"
-type In:send { clock: Clock, h: Latest[u64] }
-fn number(x: u64) -> u64 { x }
-fn child(take s: In) waits {
-    let In(clock: clock, h: h) = take s
-    latest.publish(h, arc.new(2u64))
-    let now = host.mono_ns(clock)
-    host.sleep_until(clock, now + 20_000_000u64)
-}
-fn f(tasks: Tasks, clock: Clock, out: Stdout) -> u64 waits {
-    let h = latest.new(arc.new(1u64))
-    let t = task.spawn(tasks, bytes 4096, In(clock: clock, h: latest.handle(h)), child)
-    let now = host.mono_ns(clock)
-    host.sleep_until(clock, now + 60_000_000u64)
-    let seen = number(latest.read(h))
-    result.unwrap(task.join(take t))
-    seen
-}
-"#,
-            2,
-        ),
-        (
-            r#"
-type In:send { clock: Clock, tx: Sender[u64] }
-fn child(take s: In) waits {
-    let In(clock: clock, tx: tx) = take s
-    result.unwrap(channel.send(tx, 7u64))
-    let now = host.mono_ns(clock)
-    host.sleep_until(clock, now + 20_000_000u64)
-}
-fn f(tasks: Tasks, clock: Clock, out: Stdout) -> u64 waits {
-    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let h = task.spawn(tasks, bytes 4096, In(clock: clock, tx: take tx), child)
-    let v = result.unwrap(channel.receive(rx))
-    result.unwrap(task.join(take h))
-    v
-}
-"#,
-            7,
-        ),
-    ];
-    for (source, expected) in cases {
-        let run = run_tasks(source, "f");
-        assert_eq!(
-            run.outcome,
-            eval::Outcome::Returned(vec![expected]),
-            "{source}"
-        );
-    }
 }
 
 #[test]

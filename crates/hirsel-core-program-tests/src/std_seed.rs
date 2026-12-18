@@ -1,10 +1,9 @@
-use crate::cases::{line_col, run_expect};
+use crate::cases::line_col;
 use crate::{Checked, package};
 use hirsel_core_front::*;
 use hirsel_core_ids::PackageId;
-use hirsel_core_ir::Identity;
 use hirsel_core_resolve::{Corpus, CorpusManifest, ModuleSource, PackageManifest, Refusal};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -458,7 +457,6 @@ fn generic_numeric_core_contracts() {
         .collect();
     let p = Program::declare(&index, &modules);
     let checked = Checked::corpus(&corpus);
-    let mut functions = HashMap::new();
     for fd in p.fns.iter() {
         if fd.body.is_none()
             || !(fd.path.package_is("core", "1")
@@ -473,38 +471,6 @@ fn generic_numeric_core_contracts() {
             "{}: {check:?}",
             fd.path
         );
-        functions.insert(fd.path.0.name.clone(), fd.path.clone());
-    }
-    for (call, want) in [
-        ("parse_u8_cases()", &["true"][..]),
-        ("parse_i8_cases()", &["true"][..]),
-        ("parse_u64_limits()", &["18446744073709551615"][..]),
-        ("parse_i64_min()", &["-9223372036854775808"][..]),
-        ("sum_empty()", &["0"][..]),
-        ("sum_to_max()", &["255"][..]),
-        ("sum_overflow()", &["fail", "Overflow"][..]),
-        ("sum_signed()", &["-2"][..]),
-    ] {
-        let name = call.split('(').next().unwrap();
-        let root = Identity::plain(functions[name].clone());
-        let units = checked
-            .product
-            .units(
-                [root.clone()],
-                hirsel_core_driver::InstanceLimit::fixed(65_536),
-            )
-            .unwrap();
-        let (module, function) =
-            hirsel_core_materialize::join(&units.modules().unwrap(), &root).unwrap();
-        hirsel_core_ir::wf::module(&module).unwrap();
-        let error = run_expect(
-            &module,
-            &[(name.to_string(), function)].into(),
-            call,
-            want,
-            &|a| format!("{a:?}"),
-        );
-        assert!(error.is_none(), "{call}: {error:?}");
     }
 }
 

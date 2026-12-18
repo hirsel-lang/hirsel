@@ -122,7 +122,7 @@ def loopback_grants(case):
 def evaluator_exclusion(case):
     if case.native_only:
         return case.native_only
-    if case.dir_fixture or case.call in ('byte_components(dir)', 'remove_all_tree(dir)', 'walk_skip_and_resume(dir)'):
+    if case.dir_fixture or case.call in ('byte_components(dir)', 'remove_all_tree(dir)', 'walk_skip_and_resume(dir)', 'host_rename_dir_laws(dir)', 'read_only_dir_denies_writes(dir)'):
         return None
     if not network_case(case):
         parameters, _ = host_parameter(case)
