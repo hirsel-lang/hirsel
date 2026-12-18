@@ -45,9 +45,10 @@ def _command(compiler: Path, runner_cmd: str | None) -> list[str]:
     return [*prefix, *isolated_command(compiler)]
 
 
-def _standalone_args(kit: tuple[bytes, str], units: list[tuple[str, bytes]]) -> tuple[list[str], bytes]:
+def _standalone_args(kit: tuple[bytes, str], units: list[tuple[str, bytes]],
+                     flags: tuple[str, ...] = ()) -> tuple[list[str], bytes]:
     shell, descriptor = kit
-    args = ["--shell", str(len(shell)), "--descriptor", descriptor,
+    args = ["--shell", str(len(shell)), "--descriptor", descriptor, *flags,
             *(f"{name}:{len(text)}" for name, text in units)]
     return args, shell + b"".join(text for _, text in units)
 
@@ -72,9 +73,12 @@ def fresh_layout(
     *,
     expected_sha256: str,
     runner_cmd: str | None = None,
+    flags: tuple[str, ...] = (),
 ) -> dict:
     """Lay `units` out with a one-shot `compiler standalone`, which starts from no session state."""
-    args, stdin = _standalone_args(kit, units)
+    if flags not in ((), ("--grant", "ReadOnlyDir=.")):
+        raise Refused("unsupported standalone layout flags")
+    args, stdin = _standalone_args(kit, units, flags)
     cmd = [*_command(compiler, runner_cmd), "standalone", *args]
     _verified_compiler(compiler, expected_sha256)
     started = time.monotonic_ns()
