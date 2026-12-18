@@ -1,0 +1,681 @@
+type W2CountProxyMode: key =
+    W2CrashAfterManifestRename
+    | W2CrashAfterPackRemove
+    | W2FailOpenSyncDir
+    | W2StageLiveCommit
+    | W2StageLiveCut
+    | W2CountPollSyncs
+
+type W2CountProxyState: send {
+    mode: W2CountProxyMode,
+    backing: Dir,
+    crashed: bool,
+    removed_pack: Option[String],
+    failed_syncs: u64,
+    target: String,
+    at: u64,
+    frame: Bytes,
+    end_image: Option[Bytes],
+    cut_header: Bytes,
+    cut_successor: String,
+    cut_successor_header: Bytes,
+    landed: bool,
+    tracked_fds: Map[u64, bool],
+    reader_seg_syncs: u64,
+    dir_syncs: u64,
+    sync_checks: u64
+}
+
+fn w2_count_empty_state(mode: W2CountProxyMode, backing: Dir) -> W2CountProxyState {
+    W2CountProxyState(
+        mode,
+        backing,
+        crashed: false,
+        removed_pack: None,
+        failed_syncs: 0,
+        target: string.from(""),
+        at: 0,
+        frame: list.new(),
+        end_image: None,
+        cut_header: list.new(),
+        cut_successor: string.from(""),
+        cut_successor_header: list.new(),
+        landed: false,
+        tracked_fds: map.new(),
+        reader_seg_syncs: 0,
+        dir_syncs: 0,
+        sync_checks: 0,
+    )
+}
+
+fn w2_count_fail_crashed(
+    mut s: core.Served[DirOp],
+    take call: Call[DirOp],
+    op: DirOp,
+) {
+    match op {
+        Write(..) | WriteAt(..) => fd_proxy_reply(
+            mut s,
+            take call,
+            WriteFailed(WriteError(written: 0, error: Other(125))),
+        ),
+        _ => fd_proxy_reply(mut s, take call, Failed(Other(125))),
+    }
+}
+
+fn w2_count_land_commit(mut state: W2CountProxyState) waits {
+    state.landed = true
+    let mut f = result.unwrap(host.open(state.backing, state.target, ReadWrite))
+    result.unwrap(host.write_at(mut f, state.at, state.frame))
+    if let Some(end_bytes) = view state.end_image {
+        result.unwrap(host.sync(mut f))
+        result.unwrap(host.close(take f))
+        let mut ef = result.unwrap(host.open(state.backing, "\(state.target).end", Write))
+        result.unwrap(host.write(mut ef, end_bytes))
+        result.unwrap(host.sync(mut ef))
+        result.unwrap(host.close(take ef))
+    } else {
+        result.unwrap(host.close(take f))
+    }
+}
+
+fn w2_count_land_cut(mut state: W2CountProxyState) waits {
+    state.landed = true
+    let mut f1 = result.unwrap(host.open(state.backing, state.target, Write))
+    result.unwrap(host.write(mut f1, state.cut_header))
+    result.unwrap(host.sync(mut f1))
+    result.unwrap(host.close(take f1))
+    let mut f2 = result.unwrap(host.open(state.backing, state.cut_successor, CreateNew))
+    result.unwrap(host.write(mut f2, state.cut_successor_header))
+    result.unwrap(host.sync(mut f2))
+    result.unwrap(host.close(take f2))
+    result.unwrap(host.sync_dir(state.backing))
+}
+
+fn w2_count_poll_marker(mut state: W2CountProxyState, name: String) {
+    if name == "law-SYNCS" {
+        state.reader_seg_syncs = 0
+        state.dir_syncs = 0
+    } else if name == "law-SYNCS 0 0" {
+        if state.reader_seg_syncs != 0 || state.dir_syncs != 0 {
+            fail("BL10: unchanged polls issued \(state.reader_seg_syncs) segment syncs and \(state.dir_syncs) dir syncs; want 0 0")
+        }
+        state.reader_seg_syncs = 0
+        state.dir_syncs = 0
+        state.sync_checks += 1
+    } else if name == "law-SYNCS 0 1" {
+        if state.reader_seg_syncs != 0 || state.dir_syncs != 1 {
+            fail("BL10: END-bounded catch-up issued \(state.reader_seg_syncs) segment syncs and \(state.dir_syncs) dir syncs; want 0 1")
+        }
+        state.reader_seg_syncs = 0
+        state.dir_syncs = 0
+        state.sync_checks += 1
+    } else {
+        fail("unexpected poll sync marker: \(name)")
+    }
+}
+
+fn w2_count_next_call(
+    mut s: core.Served[DirOp],
+    mut files: Map[u64, HostFile],
+    next_id: u64,
+    mut state: W2CountProxyState,
+) -> Option[Call[DirOp]] waits {
+    loop forever {
+        let Some(take call) = provide.next(mut s) else {
+            return None
+        }
+        let op = provide.dir_op(call)
+        match op {
+            Released(id) => {
+                let _ = map.remove(mut state.tracked_fds, id)
+                return Some(take call)
+            },
+            Close(file: fid) => {
+                let _ = map.remove(mut state.tracked_fds, fid)
+                return Some(take call)
+            },
+            _ => (),
+        }
+        if state.crashed {
+            w2_count_fail_crashed(mut s, take call, op)
+            continue
+        }
+        match op {
+            Open(dir: did, path: plen, mode) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                if state.mode == W2CountPollSyncs && string.starts_with(path, "law-") {
+                    w2_count_poll_marker(mut state, path)
+                    fd_proxy_reply(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                if did == 0 {
+                    if let Read = mode {
+                        let track = match state.mode {
+                            W2StageLiveCommit | W2StageLiveCut => path == state.target,
+                            W2CountPollSyncs => csim_journal_segment(path),
+                            _ => false,
+                        }
+                        if track && result.is_ok(host.stat(state.backing, path)) {
+                            map.insert(mut state.tracked_fds, next_id, true)
+                        }
+                    }
+                }
+            },
+            Rename(dir: did, from: flen, to: tlen) => {
+                if state.mode == W2CrashAfterManifestRename && did == 0 {
+                    let mut fraw: Bytes = list.with_capacity(flen)
+                    provide.payload(call, 1, mut fraw)
+                    let mut traw: Bytes = list.with_capacity(tlen)
+                    provide.payload(call, 2, mut traw)
+                    let from_name = result.unwrap(string.from_utf8(take fraw))
+                    let to_name = result.unwrap(string.from_utf8(take traw))
+                    let reply: DirReply = match host.rename(state.backing, from_name, to_name) {
+                        Ok(()) => {
+                            if to_name == manifest.MANIFEST_A || to_name == manifest.MANIFEST_B {
+                                state.crashed = true
+                            }
+                            Done
+                        },
+                        Error(e) => Failed(e),
+                    }
+                    fd_proxy_reply(mut s, take call, reply)
+                    continue
+                }
+            },
+            Remove(dir: did, path: plen) => {
+                if state.mode == W2FailOpenSyncDir {
+                    fail("open tried to remove a file before its failed directory sync")
+                }
+                if state.mode == W2CrashAfterPackRemove && did == 0 {
+                    let mut raw: Bytes = list.with_capacity(plen)
+                    provide.payload(call, 1, mut raw)
+                    let path = result.unwrap(string.from_utf8(take raw))
+                    if string.starts_with(path, "p-") {
+                        let reply: DirReply = match host.remove(state.backing, path) {
+                            Ok(()) => {
+                                state.removed_pack = Some(path)
+                                state.crashed = true
+                                Done
+                            },
+                            Error(e) => Failed(e),
+                        }
+                        fd_proxy_reply(mut s, take call, reply)
+                        continue
+                    }
+                }
+            },
+            SyncDir(..) => {
+                if state.mode == W2FailOpenSyncDir {
+                    state.failed_syncs += 1
+                    fd_proxy_reply(mut s, take call, Failed(Other(125)))
+                    continue
+                }
+                if state.mode == W2CountPollSyncs {
+                    state.dir_syncs += 1
+                }
+            },
+            Sync(file: fid) => {
+                if state.mode == W2CountPollSyncs && map.contains(state.tracked_fds, fid) {
+                    state.reader_seg_syncs += 1
+                }
+            },
+            TryLockShared(file: fid) => {
+                if state.mode == W2StageLiveCommit
+                    && !state.landed
+                    && map.contains(state.tracked_fds, fid) {
+                    w2_count_land_commit(mut state)
+                }
+            },
+            Read(file: fid, room) => {
+                if state.mode == W2StageLiveCut
+                    && !state.landed
+                    && map.contains(state.tracked_fds, fid) {
+                    let mut f = option.unwrap(map.remove(mut files, fid))
+                    let mut buf: Bytes = list.with_capacity(room)
+                    let mut c = take call
+                    let reply: DirReply = match host.read(mut f, mut buf) {
+                        Ok(n) => {
+                            let _ = provide.fill(mut s, mut c, buf)
+                            Count(n)
+                        },
+                        Error(e) => Failed(e),
+                    }
+                    map.insert(mut files, fid, take f)
+                    w2_count_land_cut(mut state)
+                    fd_proxy_reply(mut s, take c, reply)
+                    continue
+                }
+            },
+            ReadAt(file: fid, at, room) => {
+                if state.mode == W2StageLiveCut
+                    && !state.landed
+                    && map.contains(state.tracked_fds, fid) {
+                    let mut f = option.unwrap(map.remove(mut files, fid))
+                    let mut buf: Bytes = list.with_capacity(room)
+                    let mut c = take call
+                    let reply: DirReply = match host.read_at(mut f, at, mut buf) {
+                        Ok(n) => {
+                            let _ = provide.fill(mut s, mut c, buf)
+                            Count(n)
+                        },
+                        Error(e) => Failed(e),
+                    }
+                    map.insert(mut files, fid, take f)
+                    w2_count_land_cut(mut state)
+                    fd_proxy_reply(mut s, take c, reply)
+                    continue
+                }
+            },
+            _ => (),
+        }
+        return Some(take call)
+    }
+}
+
+fn w2_count_proxy_run(take job: (FdCountProxy, W2CountProxyState)) -> W2CountProxyState waits {
+    let (take proxy, take initial) = take job
+    let mut state = take initial
+    serve_fd_proxy_with(take proxy, false, mut state, w2_count_next_call)
+    take state
+}
+
+fn w2_count_start_proxy(
+    tasks: Tasks,
+    backing: Dir,
+    take state: W2CountProxyState,
+) -> (Dir, Task[W2CountProxyState]) {
+    let (d, port) = provide.dir(bytes SIM_DISK_PORT_BYTES)
+    let proxy = FdCountProxy(backing, port: take port, counts: latest.new(arc.new((0u64, 0u64))))
+    let worker = task.spawn(tasks, bytes 2097152, (take proxy, take state), w2_count_proxy_run)
+    (d, take worker)
+}
+
+const W2_COUNT_ROOM: u64 = 8388608
+
+fn w2_count_init_checkpoint(tasks: Tasks, c: Clock) -> Result[std.sim.fs.Fs, String] waits {
+    let (d, server) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), W2_COUNT_ROOM)
+    disk_crash_init(d, c, provide.random(W2_SEED), tasks, "checkpoint")
+        ?=> |e| w2_text("checkpoint", "init", e)
+    Ok(csim_persist(sim_disk_unmount(take d, take server), false))
+}
+
+fn w2_count_checkpoint_reopen_case(tasks: Tasks, fail_sync: bool) -> Result[(), String] waits {
+    let (c, take hand) = provide.clock(0, 0)
+    let mut time = take hand
+    let initial = w2_count_init_checkpoint(tasks, c)?
+    clock.set_wall(mut time, 1)
+    let (raw_w, srv_w) = sim_disk_mount(tasks, c, take initial, std.sim.world.plan(2), W2_ROOM)
+    let (d_w, proxy_w) = w2_count_start_proxy(
+        tasks,
+        raw_w,
+        w2_count_empty_state(W2CrashAfterManifestRename, raw_w),
+    )
+    let _ = w2_write(d_w, c, provide.random(W2_SEED), tasks, "checkpoint")?
+    drop(take d_w)
+    let st_w = result.unwrap(task.join(take proxy_w))
+    // Keep the unsynced MANIFEST rename intact across into reopen (no power cut yet).
+    let after_rename = sim_disk_unmount(take raw_w, take srv_w)
+    if !st_w.crashed {
+        return Error("W2 checkpoint-reopen: MANIFEST rename crash was not reached")
+    }
+    clock.set_wall(mut time, 2)
+    let mode = if fail_sync { W2FailOpenSyncDir } else { W2CrashAfterPackRemove }
+    let (raw_r, srv_r) = sim_disk_mount(tasks, c, take after_rename, std.sim.world.plan(3), W2_ROOM)
+    let (d_r, proxy_r) = w2_count_start_proxy(tasks, raw_r, w2_count_empty_state(mode, raw_r))
+    let reopened = open_funded(tasks, d_r, c, provide.random(W2_SEED), disk_crash_options("checkpoint"))
+    let refused_io = match take reopened {
+        Error(Io(_)) => true,
+        Ok(take opened) => {
+            let mut db = take opened
+            allow_unverified_teardown(mut db)
+            let _ = close(take db)
+            false
+        },
+        Error(_) => false,
+    }
+    drop(take d_r)
+    let st_r = result.unwrap(task.join(take proxy_r))
+    let after_reopen = csim_persist(sim_disk_unmount(take raw_r, take srv_r), false)
+    if !refused_io {
+        return Error("W2 checkpoint-reopen: reopen did not fail with Io")
+    }
+    let final_image = if fail_sync {
+        if st_r.failed_syncs != 1 {
+            return Error("W2 checkpoint-reopen-sync-failure: directory sync failure was not reached once")
+        }
+        take after_reopen
+    } else {
+        let Some(pack_name) = clone(st_r.removed_pack) else {
+            return Error("W2 checkpoint-reopen: reopen pack removal crash was not reached")
+        }
+        if !st_r.crashed {
+            return Error("W2 checkpoint-reopen: reopen crash was not reached")
+        }
+        // Persist only the pack removal that reopen issued after the power cut.
+        let (raw_p, srv_p) = sim_disk_mount(
+            tasks,
+            c,
+            take after_reopen,
+            std.sim.world.plan(4),
+            W2_ROOM,
+        )
+        match host.remove(raw_p, pack_name) {
+            Ok(()) | Error(NotFound) => (),
+            Error(_) => return Error("W2 checkpoint-reopen: persist pack removal failed"),
+        }
+        host.sync_dir(raw_p) ?=> |_| "W2 checkpoint-reopen: persist sync_dir failed"
+        csim_persist(sim_disk_unmount(take raw_p, take srv_p), false)
+    }
+    clock.set_wall(mut time, 3)
+    w2_check(tasks, c, take final_image, "checkpoint", false, 0)
+}
+
+fn w2_count_live_read_case(
+    tasks: Tasks,
+    read_only: bool,
+    boundary: bool,
+) -> Result[(), String] waits {
+    let (c, take hand) = provide.clock(0, 0)
+    let mut time = take hand
+    let initial = w2_count_init_checkpoint(tasks, c)?
+    clock.set_wall(mut time, 1)
+    let (raw, srv) = sim_disk_mount(tasks, c, take initial, std.sim.world.plan(2), W2_COUNT_ROOM)
+    let (_, store, take page_record) = failure_result_from_rep(capture.read_only_manifest(raw))
+        ?=> |e| w2_text("live-read", "manifest", e)
+    let id = store_key_from_rep(store)
+    let first = page_record.first_live
+    let cp = read_only_checkpoint(
+        validate_directory_graph(raw, id, take page_record, false)
+            ?=> |e| w2_text("live-read", "validate", e),
+        None,
+    )
+        ?=> |e| w2_text("live-read", "checkpoint", e)
+    let journal.JournalRecovered(
+        replay: take known,
+        seq: seq,
+        end: end,
+        ..,
+    ) = journal_recover(raw, id, first, c, take cp) ?=> |e| w2_text("live-read", "recover", e)
+    let wanted = known.state.tips[0u64].head + 1
+    let segment = failure_result_from_rep(manifest.journal_path(seq, ""))
+        ?=> |e| w2_text("live-read", "segment", e)
+    let frame = journal_empty_commit(
+        format.DiskContext(store: store_key_to_rep(id), role: 2, seq: seq),
+        end,
+        wanted,
+    )
+    let end_image: Option[Bytes] = if boundary {
+        let ctx = format.DiskContext(store: store_key_to_rep(id), role: 4, seq: seq)
+        let mut img = failure_result_from_rep(types.capacity(format.disk_header_bytes(ctx, 0, 0, 0)))
+            ?=> |e| w2_text("live-read", "end-hdr", e)
+        let mut payload: Bytes = list.new()
+        failure_result_from_rep(types.capacity(format.le(mut payload, end + list.len(frame), 8)))
+            ?=> |e| w2_text("live-read", "end-len", e)
+        list.append(
+            mut img,
+            failure_result_from_rep(types.capacity(format.disk_seal(ctx, 72, 0x0012, 1, payload)))
+                ?=> |e| w2_text("live-read", "end-seal", e),
+        )
+        Some(take img)
+    } else {
+        None
+    }
+    let mut st = w2_count_empty_state(W2StageLiveCommit, raw)
+    st.target = segment
+    st.at = end
+    st.frame = frame
+    st.end_image = take end_image
+    let (d, proxy) = w2_count_start_proxy(tasks, raw, take st)
+    let published = if read_only {
+        let captured = open_read_only_funded(d, c, disk_crash_options("checkpoint"))
+            ?=> |e| w2_text("read-only-durable", "open", e)
+        version(read_only_snapshot(captured))
+    } else {
+        let plan = follower_law_plan(Directory, disk_crash_options("checkpoint"))
+        let service = follower_law_service(tasks, plan, 1)
+            ?=> |e| w2_text("follower-live", "service", e)
+        let mut ids = followers()
+        let replica = follower(
+            mut ids,
+            follower_slot(follower_owner(service) ?=> |e| w2_text("follower-live", "owner", e), plan)
+                ?=> |e| w2_text("follower-live", "slot", e),
+            log_authority(d),
+            c,
+            Some(id),
+        )
+            ?=> |e| w2_text("follower-live", "follower", e)
+        let v = (applied(replica, follower_main(replica))
+            ?=> |e| w2_text("follower-live", "applied", e)).version
+        close_follower_service(take service) ?=> |e| w2_text("follower-live", "close", e)
+        v
+    }
+    drop(take d)
+    let done = result.unwrap(task.join(take proxy))
+    let after = csim_persist(sim_disk_unmount(take raw, take srv), false)
+    if !done.landed {
+        return Error("W2 live-read: staged COMMIT was never applied")
+    }
+    if published != wanted {
+        return Error("W2 live-read: published \(published), want \(wanted)")
+    }
+    clock.set_wall(mut time, 2)
+    let (rd, rsrv) = sim_disk_mount(tasks, c, take after, std.sim.world.plan(3), W2_COUNT_ROOM)
+    let mut db = open_funded(tasks, rd, c, provide.random(W2_SEED), disk_crash_options("checkpoint"))
+        ?=> |e| w2_text("live-read", "reopen", e)
+    trust_store(mut db) ?=> |e| w2_text("live-read", "trust", e)
+    let head = version(snapshot(db))
+    close(take db) ?=> |e| w2_text("live-read", "close", e)
+    let _ = sim_disk_unmount(take rd, take rsrv)
+    if head < published {
+        return Error("W2 live-read: reopened head \(head) regressed below published \(published)")
+    }
+    Ok(())
+}
+
+fn w2_count_creation_read_case(tasks: Tasks) -> Result[(), String] waits {
+    let (c, take hand) = provide.clock(0, 0)
+    let mut time = take hand
+    let initial = w2_count_init_checkpoint(tasks, c)?
+    clock.set_wall(mut time, 1)
+    let (raw, srv) = sim_disk_mount(tasks, c, take initial, std.sim.world.plan(2), W2_COUNT_ROOM)
+    let (_, store, take page_record) = failure_result_from_rep(capture.read_only_manifest(raw))
+        ?=> |e| w2_text("read-only-creation", "manifest", e)
+    let id = store_key_from_rep(store)
+    let first = page_record.first_live
+    let cp = read_only_checkpoint(
+        validate_directory_graph(raw, id, take page_record, false)
+            ?=> |e| w2_text("read-only-creation", "validate", e),
+        None,
+    )
+        ?=> |e| w2_text("read-only-creation", "checkpoint", e)
+    let journal.JournalRecovered(
+        replay: take known,
+        seq: seq,
+        end: end,
+        ..,
+    ) = journal_recover(raw, id, first, c, take cp)
+        ?=> |e| w2_text("read-only-creation", "recover", e)
+    let head = known.state.tips[0u64].head
+    let next1 = failure_result_from_rep(manifest.journal_path(seq + 1, ""))
+        ?=> |e| w2_text("read-only-creation", "path1", e)
+    let next2 = failure_result_from_rep(manifest.journal_path(seq + 2, ""))
+        ?=> |e| w2_text("read-only-creation", "path2", e)
+    failure_result_from_rep(manifest.disk_write_synced(raw, next1, list.new()))
+        ?=> |e| w2_text("read-only-creation", "empty", e)
+    let hdr1 = failure_result_from_rep(types.capacity(format.disk_header_bytes(
+        format.DiskContext(store: store_key_to_rep(id), role: 2, seq: seq + 1),
+        end,
+        0,
+        0,
+    )))
+        ?=> |e| w2_text("read-only-creation", "hdr1", e)
+    let hdr2 = failure_result_from_rep(types.capacity(format.disk_header_bytes(
+        format.DiskContext(store: store_key_to_rep(id), role: 2, seq: seq + 2),
+        72,
+        0,
+        0,
+    )))
+        ?=> |e| w2_text("read-only-creation", "hdr2", e)
+    let mut st = w2_count_empty_state(W2StageLiveCut, raw)
+    st.target = next1
+    st.cut_header = hdr1
+    st.cut_successor = next2
+    st.cut_successor_header = hdr2
+    let (d, proxy) = w2_count_start_proxy(tasks, raw, take st)
+    let captured = open_read_only_funded(d, c, disk_crash_options("checkpoint"))
+        ?=> |e| w2_text("read-only-creation", "open", e)
+    let published = version(read_only_snapshot(captured))
+    drop(take d)
+    let done = result.unwrap(task.join(take proxy))
+    let after = csim_persist(sim_disk_unmount(take raw, take srv), false)
+    if !done.landed {
+        return Error("W2 read-only-creation: staged cut was never applied")
+    }
+    if published != head {
+        return Error("W2 read-only-creation: published \(published), want \(head)")
+    }
+    clock.set_wall(mut time, 2)
+    let (rd, rsrv) = sim_disk_mount(tasks, c, take after, std.sim.world.plan(3), W2_COUNT_ROOM)
+    let mut db = open_funded(tasks, rd, c, provide.random(W2_SEED), disk_crash_options("checkpoint"))
+        ?=> |e| w2_text("read-only-creation", "reopen", e)
+    trust_store(mut db) ?=> |e| w2_text("read-only-creation", "trust", e)
+    let recovered = version(snapshot(db))
+    close(take db) ?=> |e| w2_text("read-only-creation", "close", e)
+    let _ = sim_disk_unmount(take rd, take rsrv)
+    if recovered < published {
+        return Error("W2 read-only-creation: reopened head \(recovered) below published \(published)")
+    }
+    Ok(())
+}
+
+fn w2_count_poll_stdout(take job: (Dir, core.Served[StreamOp])) waits {
+    let (d, take port) = take job
+    let mut stream = take port
+    while let Some(take call) = provide.next(mut stream) forever {
+        let Write(len: n) = provide.stream_op(call)
+        let mut raw: Bytes = list.with_capacity(n)
+        provide.payload(call, 0, mut raw)
+        let message = result.unwrap(string.from_utf8(take raw))
+        let Error(NotFound) = host.open(d, "law-\(message)", Read) else {
+            fail("W2 follower-polls: marker open did not fail NotFound")
+        }
+        result.unwrap(provide.reply(mut stream, take call, provide.stream_reply(Done)))
+    }
+}
+
+fn w2_count_follower_polls_case(tasks: Tasks) -> Result[(), String] waits {
+    let (c, take hand) = provide.clock(0, 0)
+    let mut time = take hand
+    let initial = w2_count_init_checkpoint(tasks, c)?
+    clock.set_wall(mut time, 1)
+    let (raw, srv) = sim_disk_mount(tasks, c, take initial, std.sim.world.plan(2), W2_COUNT_ROOM)
+    let (d, proxy) = w2_count_start_proxy(
+        tasks,
+        raw,
+        w2_count_empty_state(W2CountPollSyncs, raw),
+    )
+    let (out, stream) = provide.stdout(bytes 256, None)
+    let markers = task.spawn(tasks, bytes 16384, (d, take stream), w2_count_poll_stdout)
+    let published = disk_crash_follower_polls(d, c, provide.random(W2_SEED), tasks, out)
+        ?=> |e| w2_text("follower-polls", "write", e)
+    drop(take out)
+    result.unwrap(task.join(take markers))
+    drop(take d)
+    let done = result.unwrap(task.join(take proxy))
+    let after = csim_persist(sim_disk_unmount(take raw, take srv), false)
+    if done.sync_checks != 2 {
+        return Error("W2 follower-polls: expected 2 sync checks, got \(done.sync_checks)")
+    }
+    clock.set_wall(mut time, 2)
+    let (rd, rsrv) = sim_disk_mount(tasks, c, take after, std.sim.world.plan(3), W2_COUNT_ROOM)
+    let mut db = open_funded(tasks, rd, c, provide.random(W2_SEED), disk_crash_options("checkpoint"))
+        ?=> |e| w2_text("follower-polls", "reopen", e)
+    trust_store(mut db) ?=> |e| w2_text("follower-polls", "trust", e)
+    let recovered = version(snapshot(db))
+    close(take db) ?=> |e| w2_text("follower-polls", "close", e)
+    let _ = sim_disk_unmount(take rd, take rsrv)
+    if recovered < published {
+        return Error("W2 follower-polls: reopened head \(recovered) below published \(published)")
+    }
+    Ok(())
+}
+
+fn w2_count_watermark_case(tasks: Tasks, torn: bool) -> Result[(), String] waits {
+    let (c, take hand) = provide.clock(0, 0)
+    let _ = take hand
+    let (d, srv) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(7), W2_ROOM)
+    disk_watermark_cut(d, c, provide.random(W2_SEED), tasks, torn)
+        ?=> |e| w2_text("watermark", "cut", e)
+    let _ = sim_disk_unmount(take d, take srv)
+    Ok(())
+}
+
+fn w2_count_install_refusals_case(tasks: Tasks) -> Result[(), String] waits {
+    let (c, take hand) = provide.clock(0, 0)
+    let mut time = take hand
+    let (d0, srv0) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), W2_ROOM)
+    crash_install_init(d0, c, provide.random(W2_SEED), tasks)
+        ?=> |e| w2_text("install-refusals", "init", e)
+    let after_init = csim_persist(sim_disk_unmount(take d0, take srv0), false)
+    clock.set_wall(mut time, 1)
+    let (d1, srv1) = sim_disk_mount(tasks, c, take after_init, std.sim.world.plan(2), W2_ROOM)
+    match crash_install_refusals(d1, c, provide.random(W2_SEED), tasks) {
+        Ok(()) => (),
+        Error(_) => return Error("W2 install-refusals: refusal check failed"),
+    }
+    let _ = sim_disk_unmount(take d1, take srv1)
+    Ok(())
+}
+
+@test
+fn test_w2_count_checkpoint_reopen(tasks: Tasks) -> Result[(), String] waits {
+    w2_count_checkpoint_reopen_case(tasks, false)
+}
+
+@test
+fn test_w2_count_checkpoint_reopen_sync_failure(tasks: Tasks) -> Result[(), String] waits {
+    w2_count_checkpoint_reopen_case(tasks, true)
+}
+
+@test
+fn test_w2_count_install_refusals(tasks: Tasks) -> Result[(), String] waits {
+    w2_count_install_refusals_case(tasks)
+}
+
+@test
+fn test_w2_count_watermark_absent(tasks: Tasks) -> Result[(), String] waits {
+    w2_count_watermark_case(tasks, false)
+}
+
+@test
+fn test_w2_count_watermark_torn(tasks: Tasks) -> Result[(), String] waits {
+    w2_count_watermark_case(tasks, true)
+}
+
+@test
+fn test_w2_count_follower_durable(tasks: Tasks) -> Result[(), String] waits {
+    w2_count_live_read_case(tasks, false, false)
+}
+
+@test
+fn test_w2_count_follower_boundary(tasks: Tasks) -> Result[(), String] waits {
+    w2_count_live_read_case(tasks, false, true)
+}
+
+@test
+fn test_w2_count_read_only_durable(tasks: Tasks) -> Result[(), String] waits {
+    w2_count_live_read_case(tasks, true, false)
+}
+
+@test
+fn test_w2_count_read_only_creation(tasks: Tasks) -> Result[(), String] waits {
+    w2_count_creation_read_case(tasks)
+}
+
+@test
+fn test_w2_count_follower_polls(tasks: Tasks) -> Result[(), String] waits {
+    w2_count_follower_polls_case(tasks)
+}

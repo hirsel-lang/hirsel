@@ -384,6 +384,9 @@ class RunnerPartitionTest(unittest.TestCase):
         self.assertNotIn('name = "core-store-s1"', text)
         self.assertIn('name = "core-store-s2-eval"', text)
         self.assertNotIn('name = "core-store-s2"', text)
+        for backend in ("cranelift", "llvm", "llvm-release"):
+            self.assertNotIn(f'name = "core-store-s2-{backend}"', text)
+            self.assertNotIn(f'name = "core-store-disk-crash-{backend}"', text)
         for part in store_journal_tests.S3_EVAL_PARTS:
             self.assertIn(f'name = "core-store-s3-{part}"', text)
         for backend in ("cranelift", "llvm", "llvm-release"):

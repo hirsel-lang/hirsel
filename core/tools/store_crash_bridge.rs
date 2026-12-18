@@ -6,7 +6,6 @@ use hirsel_native_host as _;
 
 const ORPHAN_END_SYNC_FAILURE: u8 = 6;
 const SECOND_SEGMENT_SYNC_FAILURE: u8 = 7;
-const OPEN_MANIFEST_SYNC_FAILURE: u8 = 8;
 const SECOND_SEGMENT_SHORT_WRITE: u8 = 9;
 #[path = "store_crash_late.rs"]
 mod late;
@@ -19,7 +18,7 @@ mod sync;
 use late::LateWriteSchedule;
 #[path = "store_crash_staged.rs"]
 mod staged;
-use staged::{ForkObservation, StagedCommit, StagedCut, fork_frame_start};
+use staged::{ForkObservation, fork_frame_start};
 
 #[repr(C)]
 #[derive(Default)]
@@ -81,11 +80,8 @@ struct Bridge {
     random: u8,
     orphan_end: bool,
     orphan_end_path: Option<String>,
-    checkpoint_reopen: bool,
     fork_observation: Option<ForkObservation>,
     read_only: Option<Snapshot>,
-    staged: Option<StagedCommit>,
-    staged_cut: Option<StagedCut>,
     receipt: Option<String>,
     prefix: u64,
 }
@@ -132,25 +128,6 @@ impl Bridge {
             return self.close_entries(handle);
         }
         if op == 12 {
-            if let Some(expected) = data[..len].strip_prefix(b"SYNCS") {
-                if let Some(counts) = expected.strip_prefix(b" ") {
-                    let counts: Vec<u64> = std::str::from_utf8(counts)
-                        .expect("SYNCS is ASCII")
-                        .split(' ')
-                        .map(|count| count.parse().expect("SYNCS count"))
-                        .collect();
-                    assert_eq!(
-                        self.reader_syncs[..],
-                        counts[..],
-                        "reader segment and directory syncs"
-                    );
-                }
-                self.reader_syncs = [0; 2];
-                return Outcome {
-                    written: len as u64,
-                    ..Outcome::default()
-                };
-            }
             if self.phase == 0
                 && let Some(raw) = data[..len].strip_prefix(b"PUBLICATION ACCOUNT ")
             {
@@ -159,14 +136,6 @@ impl Bridge {
             if self.phase == 1 || (self.phase == 3 && self.late.is_some()) {
                 if &data[..len] == b"DONE" {
                     self.acked = true;
-                } else if let Some(raw) = data[..len].strip_prefix(b"STAGE") {
-                    if raw[0] == 3 {
-                        assert!(self.staged_cut.is_none(), "one staged cut");
-                        self.staged_cut = Some(StagedCut::parse(&raw[1..]));
-                    } else {
-                        assert!(self.staged.is_none(), "one staged COMMIT");
-                        self.staged = Some(StagedCommit::parse(raw));
-                    }
                 } else if &data[..len] == b"ARM" {
                     self.armed = true;
                 } else if let Some(version) = data[..len].strip_prefix(b"ACK ") {
@@ -292,8 +261,6 @@ impl Bridge {
                 if op == 1 {
                     file.cursor += count;
                 }
-                let name = file.name.clone();
-                self.land_cut(&name);
                 Outcome {
                     value: count as u64,
                     ..Outcome::default()
@@ -431,8 +398,6 @@ impl Bridge {
                 }
             }
             4 | TRY_LOCK_SHARED => {
-                let name = self.files[&handle].name.clone();
-                self.land_staged(&name);
                 let file = self.files.get(&handle).expect("live lock descriptor");
                 let exclusive = op == 4;
                 let key = (file.inode, handle);
@@ -482,20 +447,10 @@ impl Bridge {
             }
             8 => {
                 let name = name();
-                if self.checkpoint_reopen && self.phase == 3 {
-                    assert_ne!(
-                        self.sync_failure, OPEN_MANIFEST_SYNC_FAILURE,
-                        "open tried to remove a file before its failed directory sync"
-                    );
-                }
                 if !self.exists(&name) {
                     return Self::error(1);
                 }
                 if self.apply(Op::Remove(&name)) {
-                    if self.checkpoint_reopen && self.phase == 3 && name.starts_with("p-") {
-                        self.fs.persist_removal(&name);
-                        self.crashed = true;
-                    }
                     if self.phase == 3
                         && self.sync_failure == ORPHAN_END_SYNC_FAILURE
                         && self.failed_syncs == 0
@@ -524,12 +479,6 @@ impl Bridge {
                     return Self::error(1);
                 }
                 if self.apply(Op::Rename(from, to)) {
-                    if self.checkpoint_reopen
-                        && self.phase == 1
-                        && (to == "MANIFEST.a" || to == "MANIFEST.b")
-                    {
-                        self.crashed = true;
-                    }
                     Outcome::default()
                 } else {
                     Self::error(5)
@@ -538,13 +487,6 @@ impl Bridge {
             16 => self.sync_file(handle, None),
             17 => {
                 self.reader_syncs[1] += 1;
-                if self.checkpoint_reopen
-                    && self.phase == 3
-                    && self.sync_failure == OPEN_MANIFEST_SYNC_FAILURE
-                {
-                    self.failed_syncs += 1;
-                    return Self::error(5);
-                }
                 if self.phase == 3 && self.sync_failure == ORPHAN_END_SYNC_FAILURE && self.armed {
                     self.armed = false;
                     self.failed_syncs += 1;
@@ -611,11 +553,8 @@ pub extern "C" fn store_crash_new(cut: u64) -> *mut c_void {
         random: 1,
         orphan_end: false,
         orphan_end_path: None,
-        checkpoint_reopen: false,
         fork_observation: None,
         read_only: None,
-        staged: None,
-        staged_cut: None,
         receipt: None,
         prefix: 0xcbf29ce484222325,
     }))
@@ -677,7 +616,7 @@ pub unsafe extern "C" fn store_crash_phase(p: *mut c_void, phase: u64) {
                     eprintln!("w2-candidates {count}");
                 }
             }
-        } else if phase != 3 || !bridge.checkpoint_reopen {
+        } else {
             bridge.fs.restart();
         }
         if phase != 3 || bridge.late.is_none() {
@@ -788,15 +727,6 @@ pub unsafe extern "C" fn store_crash_free(p: *mut c_void) {
         bridge.files.is_empty(),
         "final run leaked provider file handles"
     );
-    if let Some(staged) = &bridge.staged {
-        assert_eq!(
-            staged.takes_until_commit, 0,
-            "the staged COMMIT was never applied"
-        );
-    }
-    if let Some(cut) = &bridge.staged_cut {
-        assert!(cut.landed, "the staged cut was never applied");
-    }
     if let Some(before) = &bridge.read_only {
         assert_eq!(*before, bridge.fs.snapshot(), "read-only directory changed");
         if bridge.trace_cuts {
@@ -870,14 +800,6 @@ pub unsafe extern "C" fn store_crash_signal_exit(p: *mut c_void) {
         (*p.cast::<Bridge>()).crashed = true;
         store_crash_process_exit(p);
     }
-}
-
-/// # Safety
-/// `p` is live and exclusive before the first run.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn store_crash_checkpoint_reopen(p: *mut c_void) {
-    // SAFETY: the wrapper owns p exclusively before invoking any provider.
-    unsafe { (*p.cast::<Bridge>()).checkpoint_reopen = true };
 }
 
 /// # Safety

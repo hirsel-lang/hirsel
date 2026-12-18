@@ -401,22 +401,12 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
          package_name="store-crash-bridge", version="0.1.0", edition="2024")
     emit(out, "hirsel_pic_staticlib", name="core-store-crash-runtime", library=":core-store-crash-provider",
          fault_laws=True)
-    # store_crash.c runs the W2 crash model in memory without host openat2, so all backends fan out on RE.
+    # Disk crash cuts and count scenarios run directly in the simulator (store_w2_cut_laws.hirsel,
+    # store_w2_count_laws.hirsel); only the S2 evaluator laws remain on Buck.
     emit(out, "hirsel_script_test", name="core-store-s2-eval", script="core/tools/store_disk_tests.py",
          args=["--evaluator", "buck-out/tmp/cargo-bin-exe/core-store-s2-eval/hirsel-core-contract-eval", "--backend", "evaluator"],
          bin_exes={"hirsel-core-contract-eval": "//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval"},
-         data=Raw(store_crash_data))
-    disk_sources = Raw('glob(["core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel"]) + ["core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg"]')
-    replay_data = ["core/tools/store_crash_tests.py", "core/tools/case_progress.py", "core/tools/store_tests.py",
-                   "core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py",
-                   "tools/loopback_peer.py"]
-    # The disk crash cuts run in the simulator (store_w2_cut_laws.hirsel); natively only the count scenarios remain.
-    for backend in ("cranelift", "llvm", "llvm-release"):
-        disk = f"core-store-disk-crash-{backend}"
-        emit(out, "hirsel_store_crash", name=disk, backend=backend, entry="store@1/store/disk_crash_main",
-             limit=64 * 1024 * 1024, data=disk_sources)
-        emit(out, "hirsel_script_test", name=f"core-store-s2-{backend}", script="core/tools/store_disk_tests.py",
-             args=["--backend", backend], files_env={"HIRSEL_STORE_CRASH_EXECUTABLE": "//:" + disk}, data=replay_data)
+         data=Raw(store_common_data))
     for part in ("eval-store-a", "eval-store-b", "eval-frame", "eval-runner"):
         target = f"core-store-s3-{part}"
         emit(out, "hirsel_script_test", name=target, script="core/tools/store_journal_tests.py",

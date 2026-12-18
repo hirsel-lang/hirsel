@@ -20,7 +20,6 @@ extern uint64_t store_crash_failed_syncs(void *);
 extern void store_crash_free(void *);
 extern void store_crash_orphan_end(void *);
 extern uint8_t store_crash_crashed(void *);
-extern void store_crash_checkpoint_reopen(void *);
 extern void store_crash_expect_read_only(void *);
 extern void store_crash_journal_fork(void *, uint8_t);
 extern void store_crash_armed_io(void *, uint64_t *);
@@ -171,22 +170,20 @@ static uint8_t run_crash_once(const HirselCoreOsConfig *input,HirselCoreEntry en
     cancellation.enabled=!strcmp(scenario,"journal-cancel");
     cancellation.target=cut; cancellation.entry=entry;
     int uncut=!strcmp(raw_cut,"count");
-    enum { ORPHAN_END_SYNC_FAILURE=6, OPEN_MANIFEST_SYNC_FAILURE=8, SECOND_SEGMENT_SHORT_WRITE=9 };
+    enum { ORPHAN_END_SYNC_FAILURE=6, SECOND_SEGMENT_SHORT_WRITE=9 };
     int recovery_failure=!strcmp(scenario,"orphan-end-recovery-sync");
-    int open_sync_failure=!strcmp(scenario,"checkpoint-reopen-sync-failure");
-    int checkpoint_reopen=open_sync_failure || !strcmp(scenario,"checkpoint-reopen");
     uint8_t failure=(!strcmp(scenario,"poison-segment") || !strcmp(scenario,"poison-cut"))?1:
         !strcmp(scenario,"poison-end")?2:!strcmp(scenario,"poison-pack")?3:
         !strcmp(scenario,"poison-write")?4:!strcmp(scenario,"journal-place-split")?5:
         !strcmp(scenario,"journal-place-short")?SECOND_SEGMENT_SHORT_WRITE:
-        recovery_failure?ORPHAN_END_SYNC_FAILURE:open_sync_failure?OPEN_MANIFEST_SYNC_FAILURE:0;
+        recovery_failure?ORPHAN_END_SYNC_FAILURE:0;
     int orphan_end=recovery_failure || !strcmp(scenario,"orphan-end");
     if((failure && failure!=5) || cancellation.enabled || orphan_end) cut=UINT64_MAX;
     uint64_t damage_seed=0;
     if(input->args_len==4) {
         char raw_damage[32]={0};
         size_t len=input->args[3].len;
-        if(cut==UINT64_MAX || checkpoint_reopen || len==0 || len>=sizeof raw_damage) return 120;
+        if(cut==UINT64_MAX || len==0 || len>=sizeof raw_damage) return 120;
         if(input->args[1].len==0 || strspn(raw_cut,"0123456789")!=input->args[1].len) return 120;
         memcpy(raw_damage,input->args[3].data,len);
         if(strspn(raw_damage,"0123456789")!=len) return 120;
@@ -199,7 +196,6 @@ static uint8_t run_crash_once(const HirselCoreOsConfig *input,HirselCoreEntry en
     if(input->args_len==4) store_crash_damage_seed(state,damage_seed);
     store_crash_sync_failure(state,failure);
     if(orphan_end) store_crash_orphan_end(state);
-    if(checkpoint_reopen) store_crash_checkpoint_reopen(state);
     int fork_image=!strcmp(scenario,"journal-fork")?0:!strcmp(scenario,"journal-fork-ack-cut")?1:
         !strcmp(scenario,"journal-fork-complete")?2:!strcmp(scenario,"journal-fork-torn")?3:
         !strcmp(scenario,"journal-fork-bad-end")?4:-1;
@@ -222,7 +218,7 @@ static uint8_t run_crash_once(const HirselCoreOsConfig *input,HirselCoreEntry en
         store_crash_free(state);
         return 120;
     }
-    int reopen=orphan_end || checkpoint_reopen || late;
+    int reopen=orphan_end || late;
     int read_only=!strcmp(scenario,"read-only");
     int publication=!strcmp(scenario,"publication-retain");
     uint64_t original_manifest[2]={0};
@@ -256,10 +252,9 @@ static uint8_t run_crash_once(const HirselCoreOsConfig *input,HirselCoreEntry en
         }
         char floor[32];
         snprintf(floor,sizeof floor,"%llu",(unsigned long long)store_crash_floor(state));
-        const char *fixture=checkpoint_reopen?"checkpoint":scenario;
         HirselCoreBuffer args[4]={
             {(uint8_t*)phases[phase],strlen(phases[phase]),0},
-            {(uint8_t*)fixture,strlen(fixture),0},
+            {(uint8_t*)scenario,strlen(scenario),0},
             {(uint8_t*)expected,strlen(expected),0},
             {(uint8_t*)floor,strlen(floor),0}
         };
@@ -276,7 +271,7 @@ static uint8_t run_crash_once(const HirselCoreOsConfig *input,HirselCoreEntry en
             status=hirsel_core_os_run_config_with_units(&serial,&cfg,run_entry,NULL);
         } else status=hirsel_core_run(&cfg,run_entry);
         if(status) {fprintf(stderr,"store phase %s: status %u\n",phases[phase],status);break;}
-        if(phase==1 && failure && !recovery_failure && !open_sync_failure && (failure!=5 || uncut) && store_crash_failed_syncs(state)!=1) {
+        if(phase==1 && failure && !recovery_failure && (failure!=5 || uncut) && store_crash_failed_syncs(state)!=1) {
             fprintf(stderr,"named sync failure was not reached\n");status=120;break;
         }
         if(phase==1 && (failure==5 || failure==SECOND_SEGMENT_SHORT_WRITE) && store_crash_failed_syncs(state) &&
@@ -286,7 +281,7 @@ static uint8_t run_crash_once(const HirselCoreOsConfig *input,HirselCoreEntry en
         if(phase==1 && cancellation.enabled && !uncut && !cancellation.fired) {
             fprintf(stderr,"cancellation wait was not reached\n");status=120;break;
         }
-        if((recovery_failure || open_sync_failure) && phase==3 && store_crash_failed_syncs(state)!=1) {
+        if(recovery_failure && phase==3 && store_crash_failed_syncs(state)!=1) {
             fprintf(stderr,"recovery directory sync failure was not reached once\n");status=120;break;
         }
         if(orphan_end && (phase==1 || (phase==3 && !recovery_failure)) && !store_crash_crashed(state)) {
@@ -294,9 +289,6 @@ static uint8_t run_crash_once(const HirselCoreOsConfig *input,HirselCoreEntry en
         }
         if(late && phase==1 && !store_crash_crashed(state)) {
             fprintf(stderr,"late group write was not held\n");status=120;break;
-        }
-        if(checkpoint_reopen && (phase==1 || (phase==3 && !open_sync_failure)) && !store_crash_crashed(state)) {
-            fprintf(stderr,"checkpoint double crash was not reached in phase %s\n",phases[phase]);status=120;break;
         }
         if(phase==1 && !strcmp(scenario,"journal-sync-count")) {
             uint64_t io[4]; store_crash_armed_io(state,io);

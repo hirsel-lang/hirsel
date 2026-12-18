@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Run disk Store evaluator laws and native crash count scenarios.
+"""Run disk Store evaluator laws.
 
-The disk crash cuts run in the simulator (store_w2_cut_laws.hirsel)."""
+The disk crash cuts and count scenarios run in the simulator
+(store_w2_cut_laws.hirsel and store_w2_count_laws.hirsel)."""
 import argparse
 import contextlib
 import json
-import os
 from pathlib import Path
 import re
 import tempfile
 
 from std_native import ROOT, Evaluator
 from store_tests import inputs
-from store_crash_tests import replay_crashes, run_crashes
 
 INSTRUCTION_ALLOWANCES = {'pack_bound': 1_622_341_249}
 
@@ -22,10 +21,7 @@ LAWS = ('frames', 'paged_manifest', 'page_emission', 'paged_inventory', 'page_lo
 MANIFEST_LAWS = frozenset({'paged_manifest', 'page_emission', 'page_location_closure'})
 
 ASSEMBLY_OWNER = 'core-ops-914'
-LIVE_READ_SCENARIOS = ('follower-durable', 'follower-boundary', 'read-only-durable', 'read-only-creation', 'follower-polls')
 KNOWN_ASSEMBLY = frozenset({'opening', 'db', 'db_refusal', 'schema_refusal', 'pack_bound'})
-DISK_COUNTS = ('checkpoint-reopen', 'checkpoint-reopen-sync-failure', 'install-refusals',
-               'watermark-absent', 'watermark-torn', *LIVE_READ_SCENARIOS)
 
 
 def known_assembly(row):
@@ -37,59 +33,29 @@ def known_assembly(row):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--root', type=Path, default=ROOT)
-    p.add_argument('--compiler', type=Path)
-    p.add_argument('--evaluator', type=Path)
-    p.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
-    p.add_argument('--cc', type=Path)
-    p.add_argument('--backend', action='append', choices=['evaluator', 'cranelift', 'llvm', 'llvm-release'])
-    p.add_argument('--crash-scenario', choices=DISK_COUNTS)
-    p.add_argument('--executable', type=Path, default=os.environ.get('HIRSEL_STORE_CRASH_EXECUTABLE'))
+    p.add_argument('--evaluator', type=Path, required=True)
+    p.add_argument('--backend', action='append', choices=['evaluator'])
     p.add_argument('--report', type=Path)
     p.add_argument('--test-threads', type=int, choices=[1], default=1)
     args = p.parse_args()
-    if args.executable:
-        if not (args.backend and len(args.backend) == 1 and args.backend[0] != 'evaluator'):
-            p.error('an executable requires one native backend')
-        engine, = args.backend
-        counts = (args.crash_scenario,) if args.crash_scenario else DISK_COUNTS
-        crashes = replay_crashes(args.executable.resolve(), engine, dict(os.environ), (), count_only=counts)
-        if args.report:
-            args.report.write_text(json.dumps([dict(engine=engine, passed=True, crashes=crashes)], indent=2) + '\n')
-        return 0
     rows = []
     with tempfile.TemporaryDirectory(prefix='hirsel-store-disk-laws-') as tmp, contextlib.ExitStack() as resources:
         work = Path(tmp)
-        corpus = inputs(args.root.resolve(), tests=True)
-        crash_manifest = work / 'crash-inputs.json'
-        crash_manifest.write_text(json.dumps(corpus))
         manifest = work / 'inputs.json'
         manifest.write_text(json.dumps(inputs(args.root.resolve(), tests=True)))
-        evaluator = resources.enter_context(Evaluator(args.evaluator.resolve())) if args.evaluator else None
-        for engine in args.backend or ['evaluator', 'cranelift', 'llvm', 'llvm-release']:
-            if engine == 'evaluator':
-                if args.evaluator is None:
-                    p.error('evaluator backend requires --evaluator')
-                for name in LAWS:
-                    module = 'manifest' if name in MANIFEST_LAWS else 'store'
-                    result = evaluator.evaluate(manifest, f'store@1/{module}/disk_law_{name}',
-                                                instructions=INSTRUCTION_ALLOWANCES.get(name))
-                    try:
-                        report = json.loads(result.stdout)
-                    except ValueError:
-                        report = {'stdout': result.stdout.decode(errors='replace'), 'stderr': result.stderr.decode(errors='replace')}
-                    good = result.returncode == 0 and report.get('outcome') == {'kind': 'returned', 'values': [1]}
-                    rows.append(dict(engine=engine, law=name, passed=good, result=report))
-                    print(f'{engine} {name}: {"PASS" if good else "FAIL"}', flush=True)
-            else:
-                if args.compiler is None or args.runtime is None:
-                    p.error('native backends require --compiler, --runtime')
+        evaluator = resources.enter_context(Evaluator(args.evaluator.resolve()))
+        for engine in args.backend or ['evaluator']:
+            for name in LAWS:
+                module = 'manifest' if name in MANIFEST_LAWS else 'store'
+                result = evaluator.evaluate(manifest, f'store@1/{module}/disk_law_{name}',
+                                            instructions=INSTRUCTION_ALLOWANCES.get(name))
                 try:
-                    count_only = (args.crash_scenario,) if args.crash_scenario else DISK_COUNTS
-                    cuts = run_crashes(args.root.resolve(), args.compiler, args.runtime, args.cc, crash_manifest,
-                                       work, engine, scenarios=(), count_only=count_only)
-                    rows.append(dict(engine=engine, passed=True, crashes=cuts))
-                except RuntimeError as error:
-                    rows.append(dict(engine=engine, passed=False, crash_failure=str(error)))
+                    report = json.loads(result.stdout)
+                except ValueError:
+                    report = {'stdout': result.stdout.decode(errors='replace'), 'stderr': result.stderr.decode(errors='replace')}
+                good = result.returncode == 0 and report.get('outcome') == {'kind': 'returned', 'values': [1]}
+                rows.append(dict(engine=engine, law=name, passed=good, result=report))
+                print(f'{engine} {name}: {"PASS" if good else "FAIL"}', flush=True)
     failures = [row for row in rows if not row['passed']]
     for row in failures:
         if known_assembly(row):
