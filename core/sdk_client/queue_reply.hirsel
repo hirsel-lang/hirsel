@@ -1,0 +1,184 @@
+fn start_index(s: ClientState, id: u64) -> Option[u64] {
+    for i in 0 .. list.len(s.starts) {
+        if s.starts[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn current(s: ClientState, sent: QueueSend) -> bool {
+    s.queues[sent.owner].handle == Some(sent.handle) && s.queues[sent.owner].epoch == sent.epoch
+}
+
+fn queue_intent(s: ClientState, sent: QueueSend) -> Option[u64] {
+    for i in 0 .. list.len(s.intents) {
+        if s.intents[i].order == sent.order && !s.intents[i].settling {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn revoked(mut s: ClientState, id: u64) -> bool {
+    let Some(i) = start_index(s, id) else {
+        return false
+    }
+    let sent = std.list.remove(mut s.starts, i)
+    if current(s, sent) {
+        s.queues[sent.owner].handle = None
+    }
+    if let Some(at) = queue_intent(s, sent) {
+        s.intents[at].sent = false
+    }
+    true
+}
+
+fn queue_replies(
+    s: ClientState,
+    rows: List[wire.QueueReply],
+    version: u64,
+    mut fates: List[wire.Fate],
+) -> bool {
+    if list.len(rows) == 0 {
+        return true
+    }
+    let mut through: List[Option[u64]] = list.new()
+    for queue in s.queues {
+        list.push(mut through, queue.settled)
+    }
+    let mut mismatch = false
+    for i in 0 .. list.len(rows) {
+        let Some(at) = start_index(s, rows[i].send_id) else {
+            return false
+        }
+        for j in 0 .. i {
+            if rows[j].send_id == rows[i].send_id {
+                return false
+            }
+        }
+        let sent = s.starts[at]
+        if sent.handle != rows[i].handle
+            || sent.epoch != rows[i].epoch
+            || sent.position != rows[i].position {
+            return false
+        }
+        if !current(s, sent) {
+            continue
+        }
+        if let Settled(cursor) = rows[i].result {
+            if sent.once
+                || beyond(Some(sent.position), s.queues[sent.owner].settled)
+                || sent.position > cursor {
+                return false
+            }
+            continue
+        }
+        let Some(index) = queue_intent(s, sent) else {
+            return false
+        }
+        let outcome = match rows[i].result {
+            RetryNumbered(answer) if !sent.once => {
+                if answer != Refused(RequestMismatch) {
+                    continue
+                }
+                if mismatch {
+                    return false
+                }
+                mismatch = true
+                clone(answer)
+            },
+            RetryOnce(_) if sent.once => continue,
+            OnceDecided(answer) if sent.once => {
+                if answer == InDoubt || answer == Abandoned {
+                    continue
+                }
+                clone(answer)
+            },
+            Decided(answer) if !sent.once => {
+                if answer == InDoubt || answer == Abandoned {
+                    return false
+                }
+                if next_position(through[sent.owner]) != Some(sent.position) {
+                    return false
+                }
+                through[sent.owner] = Some(sent.position)
+                clone(answer)
+            },
+            _ => return false,
+        }
+        if let Returned(data) = outcome {
+            let check = s.place.entries[s.intents[index].entry].result
+            if !check(data) {
+                return false
+            }
+        }
+        list.push(
+            mut fates,
+            wire.Fate(intent: clone(s.intents[index].id), outcome: Runner(take outcome, version)),
+        )
+    }
+    true
+}
+
+fn commit_queue_replies(mut s: ClientState, mut out: wire.StepOutput, rows: List[wire.QueueReply]) {
+    let mut fence = false
+    for row in rows {
+        let at = option.unwrap(start_index(s, row.send_id))
+        let sent = std.list.remove(mut s.starts, at)
+        if let Some(i) = queue_intent(s, sent) {
+            s.intents[i].sent = false
+        }
+        if !current(s, sent) {
+            continue
+        }
+        match row.result {
+            RetryNumbered(Refused(RequestMismatch)) => {
+                fence = true
+            },
+            Decided(_) => {
+                s.queues[sent.owner].settled = Some(row.position)
+            },
+            RetryOnce(_) => {
+                s.queues[sent.owner].handle = None
+            },
+            OnceDecided(InDoubt) => {
+                s.queues[sent.owner].handle = None
+            },
+            OnceDecided(Abandoned) => {
+                s.queues[sent.owner].handle = None
+            },
+            _ => {},
+        }
+    }
+    if fence {
+        end(mut s, mut out, Fenced)
+    }
+}
+
+fn succeeded(outcome: wire.FateOutcome) -> bool {
+    let Runner(Returned(raw), _) = outcome else {
+        return false
+    }
+    list.len(raw) >= 4 && list.slice(raw, 0, 4) == b"\x00\x00\x00\x00"
+}
+
+fn acknowledge(mut s: ClientState, mut out: wire.StepOutput, id: Bytes) {
+    for i in 0 .. list.len(s.intents) {
+        if s.intents[i].id == id && s.intents[i].retained != None {
+            let _ = std.list.remove(mut s.intents, i)
+            activate(mut s, mut out)
+            return
+        }
+    }
+    out.refusal = Some(Malformed)
+}
+
+fn has_fates(unit: wire.Publication) -> bool {
+    match unit {
+        Batch(batch) => list.len(batch.fates) > 0,
+        Gap(gap) => list.len(gap.fates) > 0,
+        Ended(end) => list.len(end.fates) > 0,
+        _ => false,
+    }
+}

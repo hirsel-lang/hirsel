@@ -1,0 +1,298 @@
+fn entry_key(want: wire.Want) -> Bytes {
+    let mut key = clone(want.identity)
+    std.codec.put_u64(mut key, want.args_fp)
+    std.codec.put_u64(mut key, want.result_fp)
+    let mode: u8 = match want.recovery {
+        None => 0,
+        Some(Recovered) => 1,
+        Some(Unrecovered) => 2,
+        Some(Participating) => 3,
+    }
+    list.push(mut key, mode)
+    take key
+}
+
+fn start_header(s: ClientState, item: Intent) -> u64 {
+    69 + list.len(s.place.entries[item.entry].want.identity)
+}
+
+fn queue_cost(s: ClientState, item: Intent) -> u64 {
+    let header = start_header(s, item)
+    if s.frame_limit < 12 + header {
+        return 18446744073709551615
+    }
+    let length = list.len(item.arg)
+    let remaining = int.saturating_sub(length, s.frame_limit - 12 - header)
+    let width = s.frame_limit - 20
+    header + length + ((remaining + width - 1) / width) * 20
+}
+
+fn outstanding(queue: OwnedQueue, cursor: Option[u64]) -> u64 {
+    let Some(last) = queue.allocated else {
+        return 0
+    }
+    let Some(p) = cursor else {
+        return int.saturating_add(last, 1)
+    }
+    last - p
+}
+
+fn eligible(s: ClientState, at: u64) -> List[u64] {
+    let mut indices: List[u64] = list.new()
+    if s.queues[at].handle == None || s.queues[at].blocked != Available {
+        return take indices
+    }
+    let mut room = int.saturating_sub(s.positions, outstanding(s.queues[at], s.queues[at].settled))
+    let mut first = true
+    for i in 0 .. list.len(s.intents) {
+        if !member(s.intents[i], at) {
+            continue
+        }
+        if s.intents[i].settling {
+            break
+        }
+        if s.place.entries[s.intents[i].entry].want.recovery != Some(Recovered) {
+            if first && !s.intents[i].sent && s.intents[i].once == None {
+                list.push(mut indices, i)
+            }
+            break
+        }
+        first = false
+        if s.intents[i].sent {
+            continue
+        }
+        if s.intents[i].position == None {
+            if room == 0 {
+                break
+            }
+            room -= 1
+        }
+        list.push(mut indices, i)
+    }
+    take indices
+}
+
+fn cursors(mut s: ClientState, limit: u64, defer: bool) -> List[wire.SettledCursor] {
+    let mut rows: List[wire.SettledCursor] = list.new()
+    for at in 0 .. list.len(s.queues) {
+        if list.len(rows) >= limit {
+            break
+        }
+        let Some(handle) = s.queues[at].handle else {
+            continue
+        }
+        let Some(through) = s.queues[at].settled else {
+            continue
+        }
+        if s.queues[at].reported == Some(through) {
+            continue
+        }
+        if defer && outstanding(s.queues[at], s.queues[at].reported) < s.positions {
+            let mut busy = false
+            for sent in s.starts {
+                if sent.owner == at && !sent.once {
+                    busy = true
+                }
+            }
+            if busy {
+                continue
+            }
+        }
+        s.queues[at].reported = Some(through)
+        list.push(mut rows, wire.SettledCursor(handle, epoch: s.queues[at].epoch, through))
+    }
+    take rows
+}
+
+fn demand(s: ClientState, cost: u64) -> wire.WindowWant {
+    let mut want = wire.WindowWant(calls: 0, byte_count: 0, head_bytes: int.narrow(cost))
+    for sent in s.starts {
+        if want.calls == 256 {
+            return want
+        }
+        want.calls += 1
+        want.byte_count += sent.cost
+    }
+    for at in 0 .. list.len(s.queues) {
+        for i in eligible(s, at) {
+            if want.calls == 256 {
+                return want
+            }
+            let charge = queue_cost(s, s.intents[i])
+            if charge > s.item_limit || list.len(s.intents[i].arg) > s.argument_limit {
+                break
+            }
+            want.calls += 1
+            want.byte_count += charge
+        }
+    }
+    want
+}
+
+type Bundle {
+    starts: List[wire.CallStart],
+    width: u64,
+}
+
+fn flush(mut s: ClientState, mut out: wire.StepOutput, mut bundle: Bundle) {
+    if list.len(bundle.starts) == 0 {
+        return
+    }
+    let room = order.min(64u64, (s.frame_limit - bundle.width) / 24)
+    let rows = cursors(mut s, room, false)
+    let starts = replace(mut bundle.starts, list.new())
+    emit(mut s, mut out, Send(Call(take starts, take rows)))
+    bundle.width = 12
+}
+
+fn next_position(last: Option[u64]) -> Option[u64] {
+    let Some(p) = last else {
+        return Some(0)
+    }
+    if p == 18446744073709551615 {
+        return None
+    }
+    Some(p + 1)
+}
+
+fn start_item(
+    mut s: ClientState,
+    mut out: wire.StepOutput,
+    mut bundle: Bundle,
+    at: u64,
+    i: u64,
+    slot: u32,
+    cost: u64,
+) {
+    let id = s.spent.work
+    let entry = s.intents[i].entry
+    let once = s.place.entries[entry].want.recovery != Some(Recovered)
+    let position = if once {
+        s.intents[i].once = Some(id)
+        id
+    } else if let Some(pos) = s.intents[i].position {
+        pos.p
+    } else {
+        let Some(p) = next_position(s.queues[at].allocated) else {
+            end(mut s, mut out, Malformed)
+            return
+        }
+        s.queues[at].allocated = Some(p)
+        s.intents[i].position = Some(wire.Position(stream: option.unwrap(s.queues[at].stream), p))
+        p
+    }
+    let handle = option.unwrap(s.queues[at].handle)
+    let epoch = s.queues[at].epoch
+    s.intents[i].sent = true
+    list.push(
+        mut s.starts,
+        QueueSend(id, order: s.intents[i].order, owner: at, handle, epoch, position, once, cost),
+    )
+    s.spent.work += 1
+    s.spent.bytes += cost
+    let header = start_header(s, s.intents[i])
+    let length = list.len(s.intents[i].arg)
+    if bundle.width + header + length > s.frame_limit || list.len(bundle.starts) == 256 {
+        flush(mut s, mut out, mut bundle)
+    }
+    let initial = order.min(length, s.frame_limit - 12 - header)
+    let item = wire.QueueCallItem(
+        handle,
+        epoch,
+        key: entry_key(s.place.entries[entry].want),
+        position,
+        slot,
+        deadline_ms: s.intents[i].deadline,
+        arg: clone(list.slice(s.intents[i].arg, 0, initial)),
+        trace: None,
+    )
+    let start: wire.CallStart = if once {
+        OnceStart(int.narrow(length), take item)
+    } else {
+        NumberedStart(int.narrow(length), take item)
+    }
+    if initial < length {
+        emit(mut s, mut out, Send(Call([take start], list.new())))
+        pieces(mut s, mut out, i, id, initial)
+        return
+    }
+    list.push(mut bundle.starts, take start)
+    bundle.width += header + length
+}
+
+fn dispatch_queues(mut s: ClientState, mut out: wire.StepOutput, now: Option[u64]) {
+    if list.len(s.queues) == 0 {
+        return
+    }
+    claim(mut s, mut out, now)
+    if s.phase != Active {
+        return
+    }
+    let mut fates: List[wire.Fate] = list.new()
+    let mut bundle = Bundle(starts: list.new(), width: 12)
+    let mut stopped = false
+    let mut sent = false
+    for at in 0 .. list.len(s.queues) {
+        let indices = eligible(s, at)
+        for i in indices {
+            let numbered = s.intents[i].position != None
+            let slot = match s.entries[s.intents[i].entry] {
+                Ready(v) => v,
+                Resolve(v, _) if numbered => v,
+                _ if numbered => 4294967295u32,
+                _ => {
+                    list.push(mut fates, refuse(mut s, i, "NoEntry"))
+                    break
+                },
+            }
+            let cost = queue_cost(s, s.intents[i])
+            if cost > s.item_limit || list.len(s.intents[i].arg) > s.argument_limit {
+                if !numbered {
+                    list.push(mut fates, refuse(mut s, i, "WindowRefused"))
+                }
+                break
+            }
+            if s.spent.work >= s.credit.calls || cost > s.credit.byte_count - s.spent.bytes {
+                let want = demand(s, cost)
+                flush(mut s, mut out, mut bundle)
+                if s.window != Some(want) {
+                    s.window = Some(want)
+                    let rows = cursors(mut s, 64, false)
+                    let frame: wire.Frame = Window(
+                        s.epoch,
+                        want,
+                        s.spent.work,
+                        s.spent.bytes,
+                        take rows,
+                    )
+                    emit(mut s, mut out, Send(take frame))
+                }
+                stopped = true
+                break
+            }
+            start_item(mut s, mut out, mut bundle, at, i, slot, cost)
+            if s.phase != Active {
+                return
+            }
+            sent = true
+        }
+        if stopped {
+            break
+        }
+    }
+    flush(mut s, mut out, mut bundle)
+    if !sent && !stopped {
+        let rows = cursors(mut s, 64, true)
+        if list.len(rows) > 0 {
+            let want = match s.window {
+                Some(w) => w,
+                None => wire.WindowWant(calls: 1, byte_count: s.frame_limit, head_bytes: 0),
+            }
+            let frame: wire.Frame = Window(s.epoch, want, s.spent.work, s.spent.bytes, take rows)
+            emit(mut s, mut out, Send(take frame))
+        }
+    }
+    if list.len(fates) > 0 {
+        local_batch(mut s, mut out, take fates)
+    }
+}

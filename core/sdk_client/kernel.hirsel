@@ -13,7 +13,7 @@ pub type HandshakeRefusal: key =
     | BookmarkReset
     | Launch(Bytes, String, u64)
 
-type Owed: key = NeedCredential | NeedConnect | NeedWrite | NeedTime | NeedHangup
+type Owed: key = NeedCredential | NeedConnect | NeedWrite | NeedTime | NeedHangup | NeedWait
 
 type Operation {
     id: u64,
@@ -60,6 +60,11 @@ pub opaque type ClientState {
     asked: bool,
     clock_sample: Option[u64],
     sample: u64,
+    queues: List[OwnedQueue],
+    starts: List[QueueSend],
+    claiming: Option[u64],
+    retry: Option[Retry],
+    positions: u64,
     intents: List[Intent],
     lanes: List[Lane],
     next_lane: u64,
@@ -110,6 +115,11 @@ pub fn new(take place: PlaceConfiguration, nonce: u64) -> ClientState {
         asked: false,
         clock_sample: None,
         sample: 0,
+        queues: list.new(),
+        starts: list.new(),
+        claiming: None,
+        retry: None,
+        positions: 0,
         intents: list.new(),
         lanes: list.new(),
         next_lane: 0,
@@ -168,6 +178,7 @@ fn emit(mut s: ClientState, mut out: wire.StepOutput, take request: wire.DriverR
         Credential => NeedCredential,
         Connect => NeedConnect,
         Clock => NeedTime,
+        WaitUntil(_) => NeedWait,
         Hangup => NeedHangup,
         _ => NeedWrite,
     }
@@ -275,6 +286,7 @@ fn lost(mut s: ClientState, mut out: wire.StepOutput, code: u32, from_peer: bool
         return
     }
     s.phase = Offline
+    drop_owners(mut s)
     s.entries = list.new()
     let handles = invalidate(mut s, mut out)
     let fates = abandon(mut s, false, false)
@@ -336,7 +348,13 @@ fn command(mut s: ClientState, mut out: wire.StepOutput, cmd: wire.HostCommand) 
     match cmd {
         Open(config) => open_session(mut s, mut out, config),
         Pull(tick) => {
-            out.pull = Some(pull(mut s, tick))
+            let result = pull(mut s, tick)
+            if let Page(page) = result {
+                if has_fates(page.unit) {
+                    activate(mut s, mut out)
+                }
+            }
+            out.pull = Some(take result)
         },
         Release(id) => release(mut s, id),
         Close => end(mut s, mut out, Closed),
@@ -365,6 +383,10 @@ fn command(mut s: ClientState, mut out: wire.StepOutput, cmd: wire.HostCommand) 
             }
             if let Call(id, want, arg, limit, queue) = cmd {
                 submit(mut s, mut out, id, want, arg, limit, queue)
+                return
+            }
+            if let Acknowledge(id) = cmd {
+                acknowledge(mut s, mut out, id)
                 return
             }
             if let Detach(id) = cmd {
@@ -416,6 +438,15 @@ fn complete(mut s: ClientState, mut out: wire.StepOutput, id: u64, done: wire.Co
                     emit(mut s, mut out, Send(take frame))
                     return
                 }
+                if op.kind == NeedWait {
+                    for i in 0 .. list.len(s.queues) {
+                        if s.queues[i].blocked == Delayed {
+                            s.queues[i].blocked = Available
+                        }
+                    }
+                    activate(mut s, mut out)
+                    return
+                }
                 if op.kind == NeedWrite || op.kind == NeedHangup {
                     return
                 }
@@ -427,6 +458,7 @@ fn complete(mut s: ClientState, mut out: wire.StepOutput, id: u64, done: wire.Co
                     }
                     let elapsed = int.saturating_sub(ms, option.unwrap(s.clock_sample))
                     let now = int.saturating_add(s.sample, elapsed)
+                    schedule_retry(mut s, mut out, ms, now)
                     if s.phase == Active {
                         dispatch(mut s, mut out, Some(now))
                     }

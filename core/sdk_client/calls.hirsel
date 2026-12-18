@@ -4,6 +4,9 @@ type Intent {
     entry: u64,
     arg: Bytes,
     deadline: u32,
+    owner: Option[u64],
+    once: Option[u64],
+    retained: Option[wire.FateOutcome],
     position: Option[wire.Position],
     sent: bool,
     retrying: bool,
@@ -27,23 +30,33 @@ pub fn name_stream(mut s: ClientState, stream: wire.StreamId, position: u64) {
 pub fn pending(s: ClientState) -> List[wire.PendingIntent] {
     let mut rows: List[wire.PendingIntent] = list.new()
     for item in s.intents {
-        let phase: wire.IntentPhase = match item.position {
-            None => Queued,
-            Some(pos) => if item.sent {
-                Sent(pos.p)
-            } else {
-                Persisted(pos.p)
-            },
+        let mut token: Bytes = list.new()
+        if let Some(at) = item.owner {
+            token = queue_token(s.nonce, at)
+        }
+        let phase: wire.IntentPhase = if let Some(failure) = item.retained {
+            Retained(clone(failure))
+        } else if let Some(id) = item.once {
+            Sent(id)
+        } else {
+            match item.position {
+                None => Queued,
+                Some(pos) => if item.sent {
+                    Sent(pos.p)
+                } else {
+                    Persisted(pos.p)
+                },
+            }
         }
         list.push(
             mut rows,
             wire.PendingIntent(
                 intent: clone(item.id),
-                queue: list.new(),
+                queue: take token,
                 order: item.order,
                 entry: clone(s.place.entries[item.entry].want),
                 arguments: clone(item.arg),
-                phase,
+                phase: take phase,
             ),
         )
     }
@@ -66,7 +79,9 @@ fn submit(
     let Some(deadline) = limit else {
         return
     }
-    if deadline == 0 || !accepts_call(s.place.entries[entry].role) || list.len(queue) != 0 {
+    if deadline == 0
+        || !accepts_call(s.place.entries[entry].role)
+        || (list.len(queue) != 0 && want.recovery == None) {
         return
     }
     let mut width = list.len(id) + list.len(arg)
@@ -86,6 +101,7 @@ fn submit(
         end(mut s, mut out, Malformed)
         return
     }
+    let owner = queue_named(mut s, queue)
     list.push(
         mut s.intents,
         Intent(
@@ -94,6 +110,9 @@ fn submit(
             entry,
             arg: clone(arg),
             deadline,
+            owner,
+            once: None,
+            retained: None,
             position: None,
             sent: false,
             retrying: false,
@@ -109,6 +128,7 @@ fn detach(mut s: ClientState, mut out: wire.StepOutput, id: Bytes) {
         if s.intents[i].id == id
             && !s.intents[i].settling
             && !s.intents[i].sent
+            && s.intents[i].once == None
             && s.intents[i].position == None {
             let fate = refuse(mut s, i, "Cancelled")
             local_batch(mut s, mut out, [take fate])
@@ -158,7 +178,7 @@ fn refused_window(mut s: ClientState, mut out: wire.StepOutput, epoch: u64, head
     }
     s.window = None
     for i in 0 .. list.len(s.intents) {
-        if !s.intents[i].sent && !s.intents[i].settling {
+        if s.intents[i].owner == None && !s.intents[i].sent && !s.intents[i].settling {
             let fate = refuse(mut s, i, "WindowRefused")
             local_batch(mut s, mut out, [take fate])
             return
@@ -210,6 +230,11 @@ fn send_call(
     s.spent.work += 1
     s.spent.bytes += cost
     emit(mut s, mut out, Send(Call([take start], list.new())))
+    pieces(mut s, mut out, i, transfer, initial)
+}
+
+fn pieces(mut s: ClientState, mut out: wire.StepOutput, i: u64, transfer: u64, initial: u64) {
+    let length = list.len(s.intents[i].arg)
     let mut at = initial
     while at < length {
         let stop = order.min(length, at + s.frame_limit - 20)
@@ -221,8 +246,9 @@ fn send_call(
 
 fn dispatch(mut s: ClientState, mut out: wire.StepOutput, now: Option[u64]) {
     let mut fates: List[wire.Fate] = list.new()
+    let mut stopped = false
     for i in 0 .. list.len(s.intents) {
-        if s.intents[i].sent || s.intents[i].settling {
+        if s.intents[i].owner != None || s.intents[i].sent || s.intents[i].settling {
             continue
         }
         let entry = s.intents[i].entry
@@ -257,6 +283,7 @@ fn dispatch(mut s: ClientState, mut out: wire.StepOutput, now: Option[u64]) {
             continue
         }
         if s.spent.work >= s.credit.calls || cost > s.credit.byte_count - s.spent.bytes {
+            stopped = true
             window(mut s, mut out, cost)
             break
         }
@@ -271,6 +298,7 @@ fn dispatch(mut s: ClientState, mut out: wire.StepOutput, now: Option[u64]) {
                 }
             } else {
                 let Some(time) = now else {
+                    stopped = true
                     ask_time(mut s, mut out)
                     break
                 }
@@ -282,5 +310,8 @@ fn dispatch(mut s: ClientState, mut out: wire.StepOutput, now: Option[u64]) {
     }
     if list.len(fates) > 0 {
         local_batch(mut s, mut out, take fates)
+    }
+    if !stopped && s.phase == Active {
+        dispatch_queues(mut s, mut out, now)
     }
 }

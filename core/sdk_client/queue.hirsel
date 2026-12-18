@@ -1,0 +1,304 @@
+type Blocked: key = Available | Delayed | TooLarge
+
+type Retry: key = After(u64) | At(u64)
+
+type OwnedQueue {
+    key: Bytes,
+    stream: Option[wire.StreamId],
+    domain: Option[(wire.StoreId, u32)],
+    epoch: u64,
+    handle: Option[u64],
+    genesis: bool,
+    blocked: Blocked,
+    allocated: Option[u64],
+    settled: Option[u64],
+    reported: Option[u64],
+}
+
+type QueueSend {
+    id: u64,
+    order: u64,
+    owner: u64,
+    handle: u64,
+    epoch: u64,
+    position: u64,
+    once: bool,
+    cost: u64,
+}
+
+fn queue_token(nonce: u64, at: u64) -> Bytes {
+    let mut token: Bytes = list.new()
+    std.codec.put_u64(mut token, nonce)
+    std.codec.put_u64(mut token, at | 0x8000000000000000u64)
+    take token
+}
+
+fn binding(nonce: u64, at: u64) -> wire.QueueBinding {
+    let t = queue_token(nonce, at)
+    wire.QueueBinding(
+        generation: (t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], 0, 0, 0, 0, 0, 0, 0, 0),
+        token: (
+            t[0],
+            t[1],
+            t[2],
+            t[3],
+            t[4],
+            t[5],
+            t[6],
+            t[7],
+            t[8],
+            t[9],
+            t[10],
+            t[11],
+            t[12],
+            t[13],
+            t[14],
+            t[15],
+        ),
+    )
+}
+
+fn fresh_queue(key: Bytes) -> OwnedQueue {
+    OwnedQueue(
+        key: clone(key),
+        stream: None,
+        domain: None,
+        epoch: 0,
+        handle: None,
+        genesis: true,
+        blocked: Available,
+        allocated: None,
+        settled: None,
+        reported: None,
+    )
+}
+
+fn queue_named(mut s: ClientState, key: Bytes) -> Option[u64] {
+    if list.len(key) == 0 {
+        return None
+    }
+    for i in 0 .. list.len(s.queues) {
+        if s.queues[i].key == key {
+            return Some(i)
+        }
+    }
+    let at = list.len(s.queues)
+    list.push(mut s.queues, fresh_queue(key))
+    Some(at)
+}
+
+fn drop_owners(mut s: ClientState) {
+    s.claiming = None
+    s.starts = list.new()
+    s.retry = None
+    for i in 0 .. list.len(s.queues) {
+        s.queues[i].handle = None
+        s.queues[i].blocked = Available
+    }
+    for i in 0 .. list.len(s.intents) {
+        if s.intents[i].owner != None {
+            s.intents[i].sent = false
+        }
+    }
+}
+
+fn forget_streams(mut s: ClientState) {
+    drop_owners(mut s)
+    for i in 0 .. list.len(s.queues) {
+        let fresh = fresh_queue(s.queues[i].key)
+        s.queues[i] = take fresh
+    }
+}
+
+fn member(item: Intent, at: u64) -> bool {
+    item.owner == Some(at) && item.retained == None
+}
+
+fn head(s: ClientState, at: u64) -> Option[u64] {
+    for i in 0 .. list.len(s.intents) {
+        if member(s.intents[i], at) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn retire_queue(mut s: ClientState, mut out: wire.StepOutput, at: u64, genesis: bool) {
+    let mut fates: List[wire.Fate] = list.new()
+    for i in 0 .. list.len(s.intents) {
+        if !member(s.intents[i], at) || s.intents[i].settling {
+            continue
+        }
+        let ran = s.intents[i].position != None || s.intents[i].once != None
+        if !ran && !genesis {
+            break
+        }
+        s.intents[i].settling = true
+        let result: wire.FateOutcome = if ran {
+            LocallyUnknown
+        } else {
+            LocalRefusal("HistoryUnavailable")
+        }
+        list.push(mut fates, wire.Fate(intent: clone(s.intents[i].id), outcome: take result))
+        if !ran {
+            break
+        }
+    }
+    let fresh = fresh_queue(s.queues[at].key)
+    s.queues[at] = take fresh
+    if list.len(fates) > 0 {
+        local_batch(mut s, mut out, take fates)
+    }
+}
+
+fn claim(mut s: ClientState, mut out: wire.StepOutput, now: Option[u64]) {
+    if s.claiming != None {
+        return
+    }
+    for at in 0 .. list.len(s.queues) {
+        if s.queues[at].handle != None || s.queues[at].blocked != Available {
+            continue
+        }
+        let Some(first) = head(s, at) else {
+            continue
+        }
+        if s.intents[first].settling {
+            continue
+        }
+        let domain = (s.store, s.branch)
+        if s.queues[at].stream != None && s.queues[at].domain != Some(domain) {
+            retire_queue(mut s, mut out, at, false)
+            if s.phase != Active || s.intents[first].settling {
+                return
+            }
+        }
+        if s.queues[at].stream == None {
+            let Some(time) = now else {
+                ask_time(mut s, mut out)
+                return
+            }
+            s.queues[at]
+                .stream = Some(wire.StreamId(t: time, n: int.wrapping_add(s.nonce, s.next_lane)))
+            s.next_lane += 1
+            s.queues[at].domain = Some(domain)
+        }
+        let mut sizes: List[wire.QueuePendingSize] = list.new()
+        for item in s.intents {
+            if member(item, at) && !item.settling && item.position != None {
+                let slot = match s.entries[item.entry] {
+                    Ready(v) => v,
+                    Resolve(v, _) => v,
+                    _ => 4294967295u32,
+                }
+                let cost = queue_cost(s, item)
+                list.push(
+                    mut sizes,
+                    wire.QueuePendingSize(
+                        slot,
+                        argument_bytes: int.narrow(list.len(item.arg)),
+                        request_bytes: cost,
+                    ),
+                )
+            }
+        }
+        if s.queues[at].epoch == 18446744073709551615 {
+            end(mut s, mut out, Malformed)
+            return
+        }
+        s.queues[at].epoch += 1
+        let resume = wire.ResumeQueue(
+            history: s.store,
+            branch: s.branch,
+            stream: option.unwrap(s.queues[at].stream),
+            binding: binding(s.nonce, at),
+            epoch: s.queues[at].epoch,
+            settled: s.queues[at].settled,
+            allocated: s.queues[at].allocated,
+            genesis: s.queues[at].genesis,
+            pending: take sizes,
+        )
+        s.claiming = Some(at)
+        emit(mut s, mut out, Send(QueueResume(take resume)))
+        return
+    }
+}
+
+fn beyond(a: Option[u64], b: Option[u64]) -> bool {
+    let Some(x) = a else {
+        return false
+    }
+    let Some(y) = b else {
+        return true
+    }
+    x > y
+}
+
+fn queue_ready(
+    mut s: ClientState,
+    mut out: wire.StepOutput,
+    stream: wire.StreamId,
+    epoch: u64,
+    status: wire.QueuePlacementStatus,
+) -> bool {
+    let Some(at) = s.claiming else {
+        return false
+    }
+    if s.queues[at].stream != Some(stream) || s.queues[at].epoch != epoch {
+        return false
+    }
+    s.claiming = None
+    match status {
+        Owned(handle, cursor, prefix) => {
+            if cursor != s.queues[at].settled
+                || beyond(cursor, prefix)
+                || beyond(prefix, s.queues[at].allocated) {
+                return false
+            }
+            s.queues[at].handle = Some(handle)
+            s.queues[at].genesis = false
+            s.queues[at].reported = cursor
+            if let Some(i) = head(s, at) {
+                if s.intents[i].once != None && !s.intents[i].sent && !s.intents[i].settling {
+                    s.intents[i].settling = true
+                    let fate = wire.Fate(intent: clone(s.intents[i].id), outcome: LocallyUnknown)
+                    local_batch(mut s, mut out, [take fate])
+                }
+            }
+        },
+        HistoryMissing => {
+            let genesis = s.queues[at].genesis
+            retire_queue(mut s, mut out, at, genesis)
+        },
+        QueueCapacity(p, _, _) => {
+            if !beyond(Some(p), s.queues[at].settled) || beyond(Some(p), s.queues[at].allocated) {
+                return false
+            }
+            s.queues[at].blocked = TooLarge
+        },
+        OwnershipLost => return false,
+        InvalidCursor => return false,
+        _ => {
+            s.queues[at].blocked = Delayed
+            if s.retry == None {
+                s.retry = match status {
+                    TooEarly(time) => Some(At(time)),
+                    _ => Some(After(25)),
+                }
+            }
+            ask_time(mut s, mut out)
+        },
+    }
+    true
+}
+
+fn schedule_retry(mut s: ClientState, mut out: wire.StepOutput, wall: u64, now: u64) {
+    let Some(retry) = s.retry else {
+        return
+    }
+    s.retry = None
+    let delay = match retry {
+        After(ms) => ms,
+        At(t) => order.max(1u64, int.saturating_sub(t, now)),
+    }
+    emit(mut s, mut out, WaitUntil(int.saturating_add(wall, delay)))
+}

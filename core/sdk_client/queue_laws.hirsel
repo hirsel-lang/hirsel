@@ -1,0 +1,288 @@
+fn queued(id: u8, slot: u8) -> wire.StepInput {
+    Host(Call([id], route(slot), [id], Some(1000), b"orders"))
+}
+
+fn claim_orders(mut s: ClientState) -> wire.StreamId {
+    let need = apply(mut s, queued(31, 3))
+    assert(need == effect(5, Clock))
+    let out = apply(mut s, Completed(5, Time(123)))
+    let stream = wire.StreamId(t: 1369353600000, n: 13)
+    let request = wire.ResumeQueue(
+        history: wire.StoreId(hi: 0, lo: 0),
+        branch: 0,
+        stream,
+        binding: wire.QueueBinding(
+            generation: (13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            token: (13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128),
+        ),
+        epoch: 1,
+        settled: None,
+        allocated: None,
+        genesis: true,
+        pending: list.new(),
+    )
+    assert(out == effect(6, Send(QueueResume(take request))))
+    stream
+}
+
+fn numbered(id: u8, position: u64) -> wire.CallStart {
+    let item = wire.QueueCallItem(
+        handle: 7,
+        epoch: 1,
+        key: raw(b"030100000000000000020000000000000001"),
+        position,
+        slot: 3,
+        deadline_ms: 1000,
+        arg: [id],
+        trace: None,
+    )
+    NumberedStart(1, take item)
+}
+
+fn reply(id: u64, take result: wire.QueueResult) -> wire.QueueReply {
+    wire.QueueReply(send_id: id, handle: 7, epoch: 1, position: id, result: take result)
+}
+
+fn answers(take rows: List[wire.QueueReply]) -> wire.StepInput {
+    Received(2, Batch(11, Holder, 0, list.new(), list.new(), list.new(), take rows, None, None))
+}
+
+@test
+fn queue_claim_prefix_and_acknowledgement() -> Result[(), ()] {
+    let mut s = routes()
+    let stream = claim_orders(mut s)
+    assert(apply(mut s, queued(32, 3)) == quiet())
+    assert(apply(mut s, queued(33, 5)) == quiet())
+    let starts = apply(mut s, Received(2, QueueReady(stream, 1, Owned(7, None, None))))
+    assert(starts == effect(7, Send(Call([numbered(31, 0), numbered(32, 1)], list.new()))))
+    assert(apply(mut s, Host(Acknowledge([32]))).refusal == Some(Malformed))
+    let ok: wire.Outcome = Returned(b"\x00\x00\x00\x00")
+    let answers = apply(
+        mut s,
+        answers([reply(0, Decided(clone(ok))), reply(1, Decided(Refused(Deadline)))]),
+    )
+    let cursor = wire.SettledCursor(handle: 7, epoch: 1, through: 1)
+    let demand = wire.WindowWant(calls: 1, byte_count: 262144, head_bytes: 0)
+    assert(answers == effect(8, Send(Window(2, demand, 2, 142, [cursor]))))
+    let tick = apply(mut s, Host(Pull(config().hard)))
+    let success = wire.Fate(intent: [31], outcome: Runner(take ok, 11))
+    let failure = wire.Fate(intent: [32], outcome: Runner(Refused(Deadline), 11))
+    let batch = wire.PublishedBatch(
+        version: Some(11),
+        groups: list.new(),
+        fates: [take success, take failure],
+    )
+    assert(tick.pull == Some(Page(wire.Page(id: 1, unit: Batch(take batch)))))
+    let once = wire.QueueCallItem(
+        handle: 7,
+        epoch: 1,
+        key: raw(b"050100000000000000020000000000000002"),
+        position: 2,
+        slot: 5,
+        deadline_ms: 1000,
+        arg: [33],
+        trace: None,
+    )
+    assert(
+        tick.effects
+            == [
+                wire.StepEffect(
+                    operation: 9,
+                    request: Send(Call([OnceStart(1, take once)], list.new())),
+                ),
+            ],
+    )
+    let held = pending(s)
+    assert(
+        list.len(held) == 2
+            && held[0].phase == Retained(Runner(Refused(Deadline), 11))
+            && held[0].arguments == [32],
+    )
+    assert(apply(mut s, Host(Acknowledge([32]))) == quiet())
+    assert(list.len(pending(s)) == 1)
+    Ok(())
+}
+
+@test
+fn queue_invalid_owner_or_position_has_no_delivery() -> Result[(), ()] {
+    for fault in 0 .. 5u64 {
+        let mut s = routes()
+        let stream = claim_orders(mut s)
+        assert(apply(mut s, queued(32, 3)) == quiet())
+        let starts = apply(mut s, Received(2, QueueReady(stream, 1, Owned(7, None, None))))
+        assert(starts == effect(7, Send(Call([numbered(31, 0), numbered(32, 1)], list.new()))))
+        let mut bad = reply(1, Decided(Returned(b"ok")))
+        match fault {
+            0 => {
+                bad.epoch = 2
+            },
+            1 => {
+                bad.handle = 8
+            },
+            2 => {
+                bad.position = 2
+            },
+            3 => {
+                bad.result = OnceDecided(Returned(b"ok"))
+            },
+            _ => {
+                bad.result = Decided(InDoubt)
+            },
+        }
+        let out = apply(mut s, answers([reply(0, Decided(Returned(b"ok"))), take bad]))
+        assert(out == effect(8, Hangup))
+        let a = wire.Fate(intent: [31], outcome: LocallyUnknown)
+        let b = wire.Fate(intent: [32], outcome: LocallyUnknown)
+        assert(
+            next_unit(mut s)
+                == Ended(wire.PublishedEnd(reason: Malformed, fates: [take a, take b])),
+        )
+        assert(bookmark(s) == None && apply(mut s, Host(Pull(config().hard))).pull == Some(Empty))
+    }
+    Ok(())
+}
+
+@test
+fn retry_claim_waits_and_send_once_is_not_replayed() -> Result[(), ()] {
+    let mut s = routes()
+    assert(apply(mut s, queued(41, 5)) == effect(5, Clock))
+    let _ = apply(mut s, Completed(5, Time(123)))
+    let stream = wire.StreamId(t: 1369353600000, n: 13)
+    assert(apply(mut s, Received(2, QueueReady(stream, 1, QueueFull))) == effect(7, Clock))
+    assert(apply(mut s, Completed(7, Time(456))) == effect(8, WaitUntil(481)))
+    let retried = apply(mut s, Completed(8, Done))
+    let Send(QueueResume(resume)) = retried.effects[0].request else {
+        fail("missing retry")
+    }
+    assert(resume.stream == stream && resume.epoch == 2 && resume.genesis)
+    let sent = apply(mut s, Received(2, QueueReady(stream, 2, Owned(7, None, None))))
+    let Send(Call(items, _)) = sent.effects[0].request else {
+        fail("missing send")
+    }
+    let OnceStart(_, once) = items[0] else {
+        fail("wrong route")
+    }
+    assert(once.epoch == 2 && once.position == 0 && once.arg == [41])
+    let unknown = client_once_reply()
+    let reacquire = apply(mut s, answers([take unknown]))
+    let Send(QueueResume(again)) = reacquire.effects[0].request else {
+        fail("missing reclaim")
+    }
+    assert(again.stream == stream && again.epoch == 3 && !again.genesis && again.allocated == None)
+    let _ = next_unit(mut s)
+    assert(apply(mut s, Received(2, QueueReady(stream, 3, Owned(9, None, None)))) == quiet())
+    let fate = wire.Fate(intent: [41], outcome: LocallyUnknown)
+    assert(
+        next_unit(mut s)
+            == Batch(wire.PublishedBatch(version: None, groups: list.new(), fates: [take fate])),
+    )
+    assert(pending(s)[0].phase == Retained(LocallyUnknown))
+    Ok(())
+}
+
+fn client_once_reply() -> wire.QueueReply {
+    wire.QueueReply(send_id: 0, handle: 7, epoch: 2, position: 0, result: RetryOnce(Abandoned))
+}
+
+@test
+fn queue_reconnect_preserves_position_and_request() -> Result[(), ()] {
+    let mut s = routes()
+    let stream = claim_orders(mut s)
+    assert(
+        apply(mut s, Received(2, QueueReady(stream, 1, Owned(7, None, None))))
+            == effect(7, Send(Call([numbered(31, 0)], list.new()))),
+    )
+    assert(apply(mut s, Lost(2, 1006)) == quiet())
+    assert(
+        next_unit(mut s)
+            == Gap(wire.PublishedGap(after: None, handles: list.new(), fates: list.new())),
+    )
+    assert(pending(s)[0].phase == Persisted(0))
+    assert(apply(mut s, Host(Reconnect)) == effect(8, Credential))
+    assert(apply(mut s, Completed(8, Credential(None))) == effect(9, Connect))
+    let _ = apply(mut s, Completed(9, Done))
+    let resumed = ready(mut s, 9)
+    let Send(QueueResume(next)) = resumed.effects[0].request else {
+        fail("missing resume")
+    }
+    assert(next.epoch == 2 && next.allocated == Some(0) && next.stream == stream && !next.genesis)
+    assert(next.pending == [wire.QueuePendingSize(slot: 3, argument_bytes: 1, request_bytes: 71)])
+    let sent = apply(mut s, Received(9, QueueReady(stream, 2, Owned(11, None, Some(0)))))
+    let item = wire.QueueCallItem(
+        handle: 11,
+        epoch: 2,
+        key: raw(b"030100000000000000020000000000000001"),
+        position: 0,
+        slot: 3,
+        deadline_ms: 1000,
+        arg: [31],
+        trace: None,
+    )
+    assert(sent == effect(13, Send(Call([NumberedStart(1, take item)], list.new()))))
+    Ok(())
+}
+
+@test
+fn dispatch_stops_at_the_position_window() -> Result[(), ()] {
+    let mut settings = config()
+    settings.reserve.work = 100
+    let mut s = routes_with(take settings)
+    let stream = claim_orders(mut s)
+    for i in 32 .. 96u64 {
+        assert(apply(mut s, queued(int.narrow(i), 3)) == quiet())
+    }
+    let sent = apply(mut s, Received(2, QueueReady(stream, 1, Owned(7, None, None))))
+    let Send(Call(items, _)) = sent.effects[0].request else {
+        fail("missing funded prefix")
+    }
+    assert(list.len(items) == 64 && items[0] == numbered(31, 0) && items[63] == numbered(94, 63))
+    assert(pending(s)[64].phase == Queued)
+    let answered = apply(mut s, answers([reply(0, Decided(Returned(b"\x00\x00\x00\x00")))]))
+    let Send(Window(_, _, _, _, cursors)) = answered.effects[0].request else {
+        fail("missing cursor")
+    }
+    assert(cursors == [wire.SettledCursor(handle: 7, epoch: 1, through: 0)])
+    let tick = apply(mut s, Host(Pull(config().hard)))
+    assert(
+        tick.effects
+            == [wire.StepEffect(operation: 9, request: Send(Call([numbered(95, 64)], list.new())))],
+    )
+    Ok(())
+}
+
+@test
+fn revoked_queue_drains_superseded_replies_without_settling() -> Result[(), ()] {
+    let mut s = routes()
+    let stream = claim_orders(mut s)
+    assert(apply(mut s, queued(32, 3)) == quiet())
+    let _ = apply(mut s, Received(2, QueueReady(stream, 1, Owned(7, None, None))))
+    let claimed = apply(mut s, Received(2, Revoked(0)))
+    let Send(QueueResume(resume)) = claimed.effects[0].request else {
+        fail("missing claim")
+    }
+    assert(resume.epoch == 2 && resume.allocated == Some(1) && list.len(resume.pending) == 2)
+    let retry = apply(mut s, Received(2, QueueReady(stream, 2, Owned(8, None, Some(1)))))
+    let Send(Call(first, _)) = retry.effects[0].request else {
+        fail("missing retry")
+    }
+    assert(list.len(first) == 1)
+    let NumberedStart(_, a) = first[0] else {
+        fail("wrong retry kind")
+    }
+    assert(a.handle == 8 && a.epoch == 2 && a.position == 0 && a.arg == [31])
+    let late = apply(mut s, answers([reply(1, Decided(Returned(b"stale")))]))
+    assert(list.len(late.effects) == 1)
+    let Send(Call(second, _)) = late.effects[0].request else {
+        fail("unreleased old send")
+    }
+    let NumberedStart(_, b) = second[0] else {
+        fail("wrong retry kind")
+    }
+    assert(b.handle == 8 && b.epoch == 2 && b.position == 1 && b.arg == [32])
+    assert(
+        next_unit(mut s)
+            == Batch(wire.PublishedBatch(version: Some(11), groups: list.new(), fates: list.new())),
+    )
+    assert(list.len(pending(s)) == 2)
+    Ok(())
+}
