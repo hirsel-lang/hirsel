@@ -1,0 +1,136 @@
+fn index_test_module() -> Result[source.syntax.Module, ()] {
+    let text =
+        #|type RecA[X, Y] { x: X, y: Y }
+        #|type RecB[X, Y] { x: X, y: Y }
+        #|type SumA[X, Y] = Left(X) | Right(Y)
+        #|fn fn_a[X, Y](x: X, y: Y) -> X { let _ = y; x }
+        #|fn fn_b[X, Y](x: X, y: Y) -> Y { let _ = x; y }
+        #|
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    match read(take raw, 65536) {
+        Ok(take m) => Ok(take m),
+        Error(_) => Error(()),
+    }
+}
+
+fn index_test_ctx(m: source.syntax.Module) -> Ctx {
+    let mut tys: List[types.TypeRow] = list.new()
+    list.fill(mut tys, types.FIRST_COMPOSITE, types.Fixed)
+    let own = (list.len(m.functions), list.len(m.records), list.len(m.sums))
+    let mut headers = no_headers()
+    context(m, take tys, no_instances(), own, mut headers)
+}
+
+fn is_pending(r: Result[Option[u32], Refusal]) -> bool {
+    match r {
+        Ok(None) => true,
+        _ => false,
+    }
+}
+
+@test
+fn instance_index_preserves_order_pending_reverse_lookup_and_rehash() -> Result[(), ()] {
+    let mut m = index_test_module()?
+    let mut c = index_test_ctx(m)
+    assert(!requested(c))
+    assert(list.is_empty(c.generic.instances.slots))
+    assert(instance_row(c.generic.instances, GENERIC_FUNCTION, 0) == None)
+    assert(instance_row(c.generic.instances, GENERIC_RECORD, NONE) == None)
+
+    // Request 120 distinct instances across all three kinds and swapped argument orders,
+    // forcing multiple power-of-two rehashes (16 -> 32 -> 64 -> 128 -> 256).
+    for i in 0u32 .. 20u32 {
+        let a = i + 1
+        let b = i + 25
+        let at_f: u32 = i * 3 + 1
+        let at_r: u32 = i * 3 + 2
+        let at_s: u32 = i * 3 + 3
+        assert(is_pending(instance_of(m, mut c, GENERIC_FUNCTION, 0, [a, b], at_f)))
+        // Duplicate pending request must not append a row or overwrite first-use `at`/`parent`.
+        c.generic.current = 7
+        assert(is_pending(instance_of(m, mut c, GENERIC_FUNCTION, 0, [a, b], at_f + 100)))
+        c.generic.current = NONE
+        // Swapped order and different template/kind must be distinct.
+        assert(is_pending(instance_of(m, mut c, GENERIC_FUNCTION, 0, [b, a], at_f + 1)))
+        assert(is_pending(instance_of(m, mut c, GENERIC_FUNCTION, 1, [a, b], at_f + 2)))
+        assert(is_pending(instance_of(m, mut c, GENERIC_RECORD, 0, [a, b], at_r)))
+        assert(is_pending(instance_of(m, mut c, GENERIC_RECORD, 1, [a, b], at_r + 1)))
+        assert(is_pending(instance_of(m, mut c, GENERIC_SUM, 0, [a, b], at_s)))
+    }
+    assert(requested(c))
+    assert(list.len(c.generic.instances.rows) == 120)
+    assert(list.len(c.generic.instances.slots) == 256)
+    assert(c.generic.instances.rows[0].at == 1 && c.generic.instances.rows[0].parent == NONE)
+    assert(list.is_empty(c.generic.function_uses))
+
+    let Ok(()) = instantiate(mut m, mut c.generic.instances) else { return Error(()) }
+    assert(!requested(c))
+    assert(c.generic.instances.materialized == 120)
+
+    // Verify O(1) forward hit, reverse lookup, and enter_item binding for every row.
+    for row in 0u64 .. 120u64 {
+        let x = c.generic.instances.rows[row]
+        assert(x.index != NONE)
+        let args = args_of(c, x)
+        let uses_before = list.len(c.generic.function_uses)
+        let Ok(Some(got)) = instance_of(m, mut c, x.kind, x.template, clone(args), 999) else {
+            return Error(())
+        }
+        assert(got == x.index)
+        if x.kind == GENERIC_FUNCTION {
+            assert(list.len(c.generic.function_uses) == uses_before + 1)
+            assert(c.generic.function_uses[uses_before] == x.index)
+        } else {
+            assert(list.len(c.generic.function_uses) == uses_before)
+        }
+        assert(instance_row(c.generic.instances, x.kind, x.index) == Some(row))
+        let Some((tmpl, got_args)) = instanced(c, x.kind, x.index) else { return Error(()) }
+        assert(tmpl == x.template && got_args == args)
+        enter_item(m, mut c, x.kind, x.index)
+        assert(int.widen(c.generic.current) == row)
+        assert(c.generic.types == args)
+    }
+    leave_items(mut c)
+    assert(c.generic.current == NONE && list.is_empty(c.generic.types))
+
+    // Round 2: new pending request flips `requested(c)` without re-instantiating prior rows.
+    let fns_before = list.len(m.functions)
+    c.generic.current = 3
+    assert(is_pending(instance_of(m, mut c, GENERIC_FUNCTION, 0, [500u32, 501u32], 2)))
+    assert(requested(c))
+    assert(c.generic.instances.rows[120].parent == 3 && c.generic.instances.rows[120].at == 2)
+    let Ok(()) = instantiate(mut m, mut c.generic.instances) else { return Error(()) }
+    assert(!requested(c) && list.len(m.functions) == fns_before + 1)
+    assert(instance_row(c.generic.instances, GENERIC_FUNCTION, c.generic.instances.rows[120].index) == Some(120))
+    Ok(())
+}
+
+@test
+fn instance_index_enforces_most_instances_limit_without_mutating_state() -> Result[(), ()] {
+    let m = index_test_module()?
+    let mut c = index_test_ctx(m)
+    // Fill all MOST_INSTANCES (65536) slots; this would require >2.1B scans on a linear table.
+    for i in 0u32 .. 65536u32 {
+        let a: u32 = (i >> 8) + 1
+        let b: u32 = (i & 255u32) + 1
+        assert(is_pending(instance_of(m, mut c, GENERIC_FUNCTION, 0, [a, b], 1)))
+    }
+    assert(list.len(c.generic.instances.rows) == MOST_INSTANCES)
+    assert(list.len(c.generic.instances.slots) == 131072)
+    let args_len = list.len(c.generic.instances.args)
+
+    // Existing requests still hit cleanly even when at the cap.
+    assert(is_pending(instance_of(m, mut c, GENERIC_FUNCTION, 0, [1u32, 1u32], 1)))
+    assert(is_pending(instance_of(m, mut c, GENERIC_FUNCTION, 0, [256u32, 256u32], 1)))
+
+    // The 65,537th distinct request must refuse without mutating rows, args, or slots.
+    let Error(refusal) = instance_of(m, mut c, GENERIC_FUNCTION, 0, [999u32, 999u32], 1) else {
+        return Error(())
+    }
+    assert(refusal.message == "the program uses more than 65536 generic instances")
+    assert(list.len(c.generic.instances.rows) == MOST_INSTANCES)
+    assert(list.len(c.generic.instances.args) == args_len)
+    assert(list.len(c.generic.instances.slots) == 131072)
+    Ok(())
+}

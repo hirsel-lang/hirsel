@@ -1,0 +1,256 @@
+fn read_single(text: String) -> source.syntax.Module {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    match check.read(take raw, 2097152) {
+        Ok(take m) => take m,
+        Error(_) => fail("read failed"),
+    }
+}
+
+fn baseline_instance_counts() -> (u64, u64) {
+    let mut m = read_single("fn main() -> i64 { 0 }\n")
+    let Ok(c) = check.check(mut m) else { fail("baseline check failed") }
+    (map.len(c.record_args), map.len(c.sum_args))
+}
+
+fn cold_elf(text: String) -> Bytes {
+    let mut m = read_single(text)
+    let Ok(c) = check.check(mut m) else { fail("cold check failed") }
+    let Ok(img) = native.image(m, c) else { fail("cold image failed") }
+    native.elf(img, c)
+}
+
+@test
+fn generic_instances_distinguish_kind_template_and_argument_order() -> Result[(), ()] {
+    let (base_rec, base_sum) = baseline_instance_counts()
+    let program =
+        #|type Wrap[T: plain]: plain { value: T }
+        #|type Choice[T: plain]: plain = First(T) | Empty
+        #|type Pair[A: plain, B: plain]: plain { left: A, right: B }
+        #|fn id[T: plain](x: T) -> T { x }
+        #|fn dup[T: plain](x: T) -> (T, T) { (x, x) }
+        #|fn swap_pair[A: plain, B: plain](p: Pair[A, B]) -> Pair[B, A] {
+        #|    Pair(left: p.right, right: p.left)
+        #|}
+        #|fn unwrap_choice[T: plain](c: Choice[T], fallback: T) -> T {
+        #|    match c { First(v) => v, Empty => fallback }
+        #|}
+        #|fn main() -> i64 {
+        #|    let w1 = Wrap(value: id(10i64))
+        #|    let w2 = Wrap(value: id(11i64))
+        #|    let (d1, d2) = dup(5i64)
+        #|    let c1: Choice[i64] = First(7i64)
+        #|    let c2: Choice[i64] = Empty
+        #|    let p1: Pair[u8, u16] = Pair(left: 2u8, right: 3u16)
+        #|    let p2: Pair[u16, u8] = swap_pair(p1)
+        #|    let p3: Pair[u8, u16] = swap_pair(p2)
+        #|    let a: i64 = if p1.left == 2u8 && p2.left == 3u16 && p3.left == 2u8 { 7 } else { 0 }
+        #|    let b: i64 = if p2.right == 2u8 { 2 } else { 0 }
+        #|    w1.value + w2.value + d1 + d2 + unwrap_choice(c1, 0i64) + unwrap_choice(c2, 1i64) + a + b
+        #|}
+        #|
+    assert(rn_gave(clone(program), 48, ""))
+    let mut m = read_single(clone(program))
+    let Ok(c) = check.check(mut m) else { return Error(()) }
+    // Wrap[i64], Pair[u8, u16], Pair[u16, u8] -> 3 distinct record instances; Choice[i64] -> 1 sum instance.
+    assert(map.len(c.record_args) == base_rec + 3)
+    assert(map.len(c.sum_args) == base_sum + 1)
+    let limit = driver.InstanceLimit(count: 64, setting: None)
+    let Some(entry) = c.entry else { fail("missing entry") }
+    let cold = cold_elf(clone(program))
+    let mut sem = check.session()
+    let mut code = native.session()
+    let mut m1 = read_single(clone(program))
+    let Ok((c1, d1)) = check.check_session(mut sem, mut m1) else { fail("session check 1 failed") }
+    assert(d1.rounds > 1)
+    let Ok(reached1) = driver.instances(m1, c1, entry, limit) else { fail("driver.instances 1 failed") }
+    let Ok(warm1) = native.executable_session(mut code, m1, c1) else { fail("warm executable 1 failed") }
+    assert(warm1 == cold)
+    let mut m2 = read_single(clone(program))
+    let Ok((c2, d2)) = check.check_session(mut sem, mut m2) else { fail("session check 2 failed") }
+    assert(d2.checked == 0)
+    let Ok(reached2) = driver.instances(m2, c2, entry, limit) else { fail("driver.instances 2 failed") }
+    assert(reached1 == reached2)
+    let Ok(warm2) = native.executable_session(mut code, m2, c2) else { fail("warm executable 2 failed") }
+    assert(warm2 == cold)
+    Ok(())
+}
+
+@test
+fn generic_instances_multi_round_chain_and_cold_vs_resident_parity() -> Result[(), ()] {
+    let base =
+        #|type Boxed[T: plain]: plain { inner: T }
+        #|type Tagged[A: plain, B: plain]: plain = TagA(A) | TagB(B)
+        #|fn apply_cb[T: plain](x: T, cb: fn(T) -> i64) -> i64 { cb(x) }
+        #|fn score_i64(t: Tagged[Boxed[i64], bool]) -> i64 {
+        #|    match t { TagA(b) => b.inner, TagB(flag) => if flag { 1 } else { 0 } }
+        #|}
+        #|fn score_bool(t: Tagged[Boxed[bool], bool]) -> i64 {
+        #|    match t { TagA(b) => if b.inner { 10 } else { 2 }, TagB(flag) => if flag { 1 } else { 0 } }
+        #|}
+        #|fn step3[T: plain](t: Tagged[Boxed[T], bool], cb: fn(Tagged[Boxed[T], bool]) -> i64) -> i64 {
+        #|    apply_cb(t, cb)
+        #|}
+        #|fn step2[T: plain](b: Boxed[T], cb: fn(Tagged[Boxed[T], bool]) -> i64) -> i64 {
+        #|    let t: Tagged[Boxed[T], bool] = TagA(b)
+        #|    step3(t, cb)
+        #|}
+        #|fn step1[T: plain](x: T, cb: fn(Tagged[Boxed[T], bool]) -> i64) -> i64 {
+        #|    step2(Boxed(inner: x), cb)
+        #|}
+        #|fn flip[A: plain, B: plain](a: A, b: B, n: i64) -> i64 {
+        #|    if n == 0 { return 1 }
+        #|    flip::[B, A](b, a, n - 1) + 1
+        #|}
+        #|fn keep_view[T](x: T) -> i64 noalloc { let _ = x; 2 }
+        #|fn main() -> i64 {
+        #|    let a = step1(12i64, score_i64) + step1(13i64, score_i64)
+        #|    let b = step1(true, score_bool) + step1(false, score_bool)
+        #|    let f = flip(1u8, 2u16, 2)
+        #|    let v = keep_view(9u64)
+        #|    a + b + f + v
+        #|}
+        #|
+    assert(rn_gave(clone(base), 42, ""))
+    let edited = swap(
+        clone(base),
+        "    a + b + f + v",
+        "    let extra = step1(1i64, score_i64) + keep_view(true)\n    a + b + f + v + extra",
+    )
+    assert(rn_gave(clone(edited), 45, ""))
+    let cold_base = cold_elf(clone(base))
+    let cold_edited = cold_elf(clone(edited))
+    assert(cold_base != cold_edited)
+
+    let mut sem = check.session()
+    let mut code = native.session()
+    let mut m1 = read_single(clone(base))
+    let Ok((c1, d1)) = check.check_session(mut sem, mut m1) else { fail("session 1 failed") }
+    assert(d1.rounds >= 4)
+    let Ok(w1) = native.executable_session(mut code, m1, c1) else { fail("warm 1 failed") }
+    assert(w1 == cold_base)
+
+    let mut m2 = read_single(clone(base))
+    let Ok((c2, d2)) = check.check_session(mut sem, mut m2) else { fail("session 2 failed") }
+    assert(d2.checked == 0 && d2.rounds >= 4)
+    let Ok(w2) = native.executable_session(mut code, m2, c2) else { fail("warm 2 failed") }
+    assert(w2 == cold_base && code.inputs.lowered == 0)
+
+    let mut m3 = read_single(clone(edited))
+    let Ok((c3, d3)) = check.check_session(mut sem, mut m3) else { fail("session 3 failed") }
+    assert(d3.rounds >= 4)
+    let Ok(w3) = native.executable_session(mut code, m3, c3) else { fail("warm 3 failed") }
+    assert(w3 == cold_edited)
+
+    let mut m4 = read_single(clone(base))
+    let Ok((c4, _)) = check.check_session(mut sem, mut m4) else { fail("session 4 failed") }
+    let Ok(w4) = native.executable_session(mut code, m4, c4) else { fail("warm 4 failed") }
+    assert(w4 == cold_base)
+    Ok(())
+}
+
+@test
+fn generic_instances_preserve_error_paths_and_first_use_diagnostics() -> Result[(), ()] {
+    // Repeated pending use of the same recursive chain must keep the first-use token site.
+    let growing =
+        #|fn deep[T](x: T, n: u64) -> u64 {
+        #|    if n == 0 { return 0 }
+        #|    deep::[List[T]]([x], n - 1) + 1
+        #|}
+        #|fn main() -> u64 {
+        #|    deep(1u8, 3) + deep(2u8, 3)
+        #|}
+        #|
+    let mut m_cold = read_single(clone(growing))
+    let Error(r_cold) = check.check(mut m_cold) else { fail("expected recursion refusal") }
+    assert(
+        r_cold.message == "recursive instantiation exceeds the limit of 12 changes of type arguments on one call path",
+    )
+    let mut sem = check.session()
+    let mut m_res = read_single(clone(growing))
+    let Error(r_res) = check.check_session(mut sem, mut m_res) else { fail("expected session recursion refusal") }
+    assert(r_res.message == r_cold.message && r_res.span.start == r_cold.span.start && r_res.span.len == r_cold.span.len)
+
+    // Bound refusal on a generic record instance and twin acceptance.
+    let rec_bound =
+        #|type Boxed[T: ordered]: ordered { v: T }
+        #|fn main() -> i64 {
+        #|    let a = Boxed(v: 1i64)
+        #|    let b = Boxed(v: 2i64)
+        #|    a.v + b.v
+        #|}
+        #|
+    assert(twins(
+        swap(clone(rec_bound), "let b = Boxed(v: 2i64)", "let b = Boxed(v: 2.0f64)"),
+        clone(rec_bound),
+        "f64 is not ordered, as `T` requires",
+    ))
+
+    // Recovery after a refusal in the same resident session must match a cold build byte for byte.
+    let mut m_ok = read_single(clone(rec_bound))
+    let Ok((c_ok, _)) = check.check_session(mut sem, mut m_ok) else { fail("recovery check failed") }
+    let mut code = native.session()
+    let Ok(warm_ok) = native.executable_session(mut code, m_ok, c_ok) else { fail("recovery image failed") }
+    assert(warm_ok == cold_elf(rec_bound))
+    Ok(())
+}
+
+@test
+fn generic_instances_many_distinct_and_repeated_uses_stay_deterministic() -> Result[(), ()] {
+    let (base_rec, base_sum) = baseline_instance_counts()
+    let scalar_types: List[String] = [
+        "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "bool", "char", "f32", "f64",
+    ]
+    let scalar_lits: List[String] = [
+        "1u8", "2u16", "3u32", "4u64", "5i8", "6i16", "7i32", "8i64", "true", "'a'", "1.0f32", "2.0f64",
+    ]
+    let mut src = string.from(
+        "type Pair[A: plain, B: plain]: plain { a: A, b: B }\ntype Wrap[T: plain]: plain { v: T }\ntype Choice[T: plain]: plain = Yes(T) | No\nfn pick[A: plain, B: plain](p: Pair[A, B]) -> i64 { let _ = p; 1 }\nfn wrap_one[T: plain](x: T) -> Wrap[T] { Wrap(v: x) }\nfn main() -> i64 {\n    let mut total = 0i64\n",
+    )
+    // 12 * 12 = 144 distinct Pair[A, B] + 144 distinct pick[A, B] + 12 Wrap[T] + 12 wrap_one[T] + 12 Choice[T] = 324 instances,
+    // plus repeated hits on every pair and wrapper across multiple rounds.
+    for i in 0u64 .. list.len(scalar_types) {
+        let lit_i = scalar_lits[i]
+        let ty_i = scalar_types[i]
+        string.push(mut src, "    let _w\(i) = wrap_one(\(lit_i))\n")
+        string.push(mut src, "    let _w2_\(i) = wrap_one(\(lit_i))\n")
+        string.push(mut src, "    let _c\(i): Choice[\(ty_i)] = Yes(\(lit_i))\n")
+        for j in 0u64 .. list.len(scalar_types) {
+            let lit_j = scalar_lits[j]
+            string.push(mut src, "    total += pick(Pair(a: \(lit_i), b: \(lit_j)))\n")
+        }
+    }
+    // Second pass of repeated calls to hit already-materialized instances.
+    for i in 0u64 .. list.len(scalar_types) {
+        let lit_i = scalar_lits[i]
+        for j in 0u64 .. list.len(scalar_types) {
+            let lit_j = scalar_lits[j]
+            string.push(mut src, "    total += pick(Pair(a: \(lit_i), b: \(lit_j)))\n")
+        }
+    }
+    string.push(mut src, "    total\n}\n")
+
+    let mut m_cold = read_single(clone(src))
+    let Ok(c_cold) = check.check(mut m_cold) else { fail("cold many check failed") }
+    // 144 Pair[A, B] + 12 Wrap[T] = 156 record instances; 12 Choice[T] = 12 sum instances.
+    assert(map.len(c_cold.record_args) == base_rec + 156)
+    assert(map.len(c_cold.sum_args) == base_sum + 12)
+    let Ok(img_cold) = native.image(m_cold, c_cold) else { fail("cold many image failed") }
+    let elf_cold = native.elf(img_cold, c_cold)
+
+    let mut sem = check.session()
+    let mut code = native.session()
+    let mut m1 = read_single(clone(src))
+    let Ok((c1, d1)) = check.check_session(mut sem, mut m1) else { fail("session many 1 failed") }
+    assert(d1.rounds > 1)
+    assert(map.len(c1.record_args) == base_rec + 156 && map.len(c1.sum_args) == base_sum + 12)
+    let Ok(elf_w1) = native.executable_session(mut code, m1, c1) else { fail("warm many 1 failed") }
+    assert(elf_w1 == elf_cold)
+
+    let mut m2 = read_single(clone(src))
+    let Ok((c2, d2)) = check.check_session(mut sem, mut m2) else { fail("session many 2 failed") }
+    assert(d2.checked == 0)
+    let Ok(elf_w2) = native.executable_session(mut code, m2, c2) else { fail("warm many 2 failed") }
+    assert(elf_w2 == elf_cold && code.inputs.lowered == 0)
+    Ok(())
+}

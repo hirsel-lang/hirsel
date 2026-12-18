@@ -28,7 +28,15 @@ pub type Instance: plain {
 
 pub type Instances {
     rows: List[Instance],
-    args: List[u32]
+    args: List[u32],
+    slots: List[u32],
+    fn_base: u32,
+    rec_base: u32,
+    sum_base: u32,
+    fn_rows: List[u32],
+    rec_rows: List[u32],
+    sum_rows: List[u32],
+    materialized: u64
 }
 
 /// The instances, the type parameters in scope and the types they are bound to, and the
@@ -52,7 +60,18 @@ pub type Generic {
 }
 
 pub fn no_instances() -> Instances {
-    Instances(rows: list.new(), args: list.new())
+    Instances(
+        rows: list.new(),
+        args: list.new(),
+        slots: list.new(),
+        fn_base: NONE,
+        rec_base: NONE,
+        sum_base: NONE,
+        fn_rows: list.new(),
+        rec_rows: list.new(),
+        sum_rows: list.new(),
+        materialized: 0,
+    )
 }
 
 pub fn generics_of(m: source.syntax.Module, kind: u8, i: u32) -> source.syntax.Range {
@@ -71,6 +90,92 @@ fn args_of(c: Ctx, x: Instance) -> List[u32] {
     clone(list.slice(c.generic.instances.args, start, start + int.widen(x.len)))
 }
 
+fn instance_hash(kind: u8, template: u32, args: List[u32], start: u64, len: u64) -> u32 {
+    let k0: u32 = int.widen(kind)
+    let n: u32 = int.truncate(len)
+    let mut h: u32 = int.wrapping_mul(k0, 0x9e3779b1u32)
+    h = int.wrapping_mul(int.wrapping_add(h, template), 0x9e3779b1u32)
+    h = int.wrapping_mul(int.wrapping_add(h, n), 0x9e3779b1u32)
+    for k in 0u64 .. len {
+        h = int.wrapping_mul(int.wrapping_add(h, args[start + k]), 0x9e3779b1u32)
+    }
+    h = int.wrapping_mul(h ^ (h >> 16), 0x85ebca6bu32)
+    h ^ (h >> 13)
+}
+
+fn same_instance(g: Instances, row_idx: u64, kind: u8, template: u32, args: List[u32]) -> bool {
+    let x = g.rows[row_idx]
+    if x.kind != kind || x.template != template || int.widen(x.len) != list.len(args) {
+        return false
+    }
+    let start: u64 = int.widen(x.start)
+    for k in 0u64 .. list.len(args) {
+        if g.args[start + k] != args[k] {
+            return false
+        }
+    }
+    true
+}
+
+fn rehash_instances(mut g: Instances, cap: u64) {
+    let mut slots: List[u32] = list.new()
+    list.fill(mut slots, cap, 0u32)
+    let mask = cap - 1
+    for i in 0u64 .. list.len(g.rows) {
+        let x = g.rows[i]
+        let h: u64 = int.widen(
+            instance_hash(x.kind, x.template, g.args, int.widen(x.start), int.widen(x.len)),
+        )
+        let mut pos = h & mask
+        while slots[pos] != 0 {
+            pos = (pos + 1) & mask
+        }
+        slots[pos] = int.narrow(i + 1)
+    }
+    g.slots = take slots
+}
+
+fn instance_row(g: Instances, kind: u8, index: u32) -> Option[u64] {
+    if kind == GENERIC_FUNCTION {
+        if g.fn_base == NONE || index < g.fn_base { return None }
+        let off: u64 = int.widen(index - g.fn_base)
+        if off >= list.len(g.fn_rows) { return None }
+        let r = g.fn_rows[off]
+        if r == NONE { None } else { Some(int.widen(r)) }
+    } else if kind == GENERIC_RECORD {
+        if g.rec_base == NONE || index < g.rec_base { return None }
+        let off: u64 = int.widen(index - g.rec_base)
+        if off >= list.len(g.rec_rows) { return None }
+        let r = g.rec_rows[off]
+        if r == NONE { None } else { Some(int.widen(r)) }
+    } else {
+        if g.sum_base == NONE || index < g.sum_base { return None }
+        let off: u64 = int.widen(index - g.sum_base)
+        if off >= list.len(g.sum_rows) { return None }
+        let r = g.sum_rows[off]
+        if r == NONE { None } else { Some(int.widen(r)) }
+    }
+}
+
+fn record_instance_row(mut g: Instances, kind: u8, index: u32, row: u32) {
+    if kind == GENERIC_FUNCTION {
+        if g.fn_base == NONE { g.fn_base = index }
+        let off: u64 = int.widen(index - g.fn_base)
+        while list.len(g.fn_rows) <= off { list.push(mut g.fn_rows, NONE) }
+        g.fn_rows[off] = row
+    } else if kind == GENERIC_RECORD {
+        if g.rec_base == NONE { g.rec_base = index }
+        let off: u64 = int.widen(index - g.rec_base)
+        while list.len(g.rec_rows) <= off { list.push(mut g.rec_rows, NONE) }
+        g.rec_rows[off] = row
+    } else {
+        if g.sum_base == NONE { g.sum_base = index }
+        let off: u64 = int.widen(index - g.sum_base)
+        while list.len(g.sum_rows) <= off { list.push(mut g.sum_rows, NONE) }
+        g.sum_rows[off] = row
+    }
+}
+
 // The instance of `template` at `args`, which is requested when there is none yet.
 fn instance_of(
     m: source.syntax.Module,
@@ -80,14 +185,24 @@ fn instance_of(
     args: List[u32],
     at: u32,
 ) -> Result[Option[u32], Refusal] {
-    for i in 0u64 .. list.len(c.generic.instances.rows) {
-        let x = c.generic.instances.rows[i]
-        if x.kind != kind || x.template != template || int.widen(x.len) != list.len(args) { continue }
-        let start: u64 = int.widen(x.start)
-        if list.slice(c.generic.instances.args, start, start + list.len(args)) == args {
-            if x.index == NONE { return Ok(None) }
-            if kind == GENERIC_FUNCTION { list.push(mut c.generic.function_uses, x.index) }
-            return Ok(Some(x.index))
+    let h = instance_hash(kind, template, args, 0, list.len(args))
+    let cap = list.len(c.generic.instances.slots)
+    let mut pos = 0u64
+    if cap > 0 {
+        let mask = cap - 1
+        let h64: u64 = int.widen(h)
+        pos = h64 & mask
+        loop {
+            let entry = c.generic.instances.slots[pos]
+            if entry == 0 { break }
+            let row_idx: u64 = int.widen(entry - 1)
+            if same_instance(c.generic.instances, row_idx, kind, template, args) {
+                let x = c.generic.instances.rows[row_idx]
+                if x.index == NONE { return Ok(None) }
+                if kind == GENERIC_FUNCTION { list.push(mut c.generic.function_uses, x.index) }
+                return Ok(Some(x.index))
+            }
+            pos = (pos + 1) & mask
         }
     }
     if list.len(c.generic.instances.rows) >= MOST_INSTANCES {
@@ -100,6 +215,7 @@ fn instance_of(
     for k in 0u64 .. list.len(args) {
         list.push(mut c.generic.instances.args, args[k])
     }
+    let row_idx = list.len(c.generic.instances.rows)
     list.push(
         mut c.generic.instances.rows,
         Instance(
@@ -112,38 +228,34 @@ fn instance_of(
             parent: c.generic.current,
         ),
     )
+    let count = row_idx + 1
+    if cap == 0 {
+        rehash_instances(mut c.generic.instances, 16)
+    } else if count * 2 > cap {
+        rehash_instances(mut c.generic.instances, cap * 2)
+    } else {
+        c.generic.instances.slots[pos] = int.narrow(count)
+    }
     Ok(None)
 }
 
 // The template and type arguments of item `index` of `kind`, when it is an instance.
 fn instanced(c: Ctx, kind: u8, index: u32) -> Option[(u32, List[u32])] {
-    for i in 0u64 .. list.len(c.generic.instances.rows) {
-        let x = c.generic.instances.rows[i]
-        if x.kind == kind && x.index == index {
-            return Some((x.template, args_of(c, x)))
-        }
-    }
-    None
+    let row = instance_row(c.generic.instances, kind, index)?
+    let x = c.generic.instances.rows[row]
+    Some((x.template, args_of(c, x)))
 }
 
 // Whether a round met an instance that has no copy yet.
 fn requested(c: Ctx) -> bool {
-    for i in 0u64 .. list.len(c.generic.instances.rows) {
-        if c.generic.instances.rows[i].index == NONE {
-            return true
-        }
-    }
-    false
+    c.generic.instances.materialized < list.len(c.generic.instances.rows)
 }
 
 // Copy every requested instance into `m`.
 fn instantiate(mut m: source.syntax.Module, mut g: Instances) -> Result[(), Refusal] {
     let n = list.len(g.rows)
-    for i in 0u64 .. n {
+    for i in g.materialized .. n {
         let x = g.rows[i]
-        if x.index != NONE {
-            continue
-        }
         if recursive(g, i) {
             return Error(refuse(
                 m,
@@ -170,6 +282,8 @@ fn instantiate(mut m: source.syntax.Module, mut g: Instances) -> Result[(), Refu
             at: x.at,
             parent: x.parent,
         )
+        record_instance_row(mut g, x.kind, k, int.narrow(i))
+        g.materialized = i + 1
     }
     Ok(())
 }
@@ -227,14 +341,14 @@ fn enter_item(m: source.syntax.Module, mut c: Ctx, kind: u8, index: u32) {
         c.generic.sums
     }
     if int.widen(index) < own { return }
-    for i in 0u64 .. list.len(c.generic.instances.rows) {
-        let x = c.generic.instances.rows[i]
-        if x.kind == kind && x.index == index {
-            c.generic.current = int.narrow(i)
-            let args = args_of(c, x)
-            bind_generics(m, mut c, generics_of(m, kind, x.template), args)
-            return
-        }
+    let Some(i) = instance_row(c.generic.instances, kind, index) else { return }
+    let x = c.generic.instances.rows[i]
+    c.generic.current = int.narrow(i)
+    let g = generics_of(m, kind, x.template)
+    let start: u64 = int.widen(x.start)
+    for k in 0u64 .. int.widen(g.len) {
+        list.push(mut c.generic.names, m.generics[int.widen(g.start) + k].name)
+        list.push(mut c.generic.types, c.generic.instances.args[start + k])
     }
 }
 
@@ -710,9 +824,12 @@ fn nominal(
     if (b == "send" || b == "shareable" || b == "cross") && types.plain(m, c.tys, c.field_ty, t) {
         return true
     }
-    let (template, args) = match instanced(c, kind, i) {
-        Some(x) => x,
-        None => (i, list.new()),
+    let (template, arg_start, arg_len): (u32, u64, u64) = match instance_row(c.generic.instances, kind, i) {
+        Some(row) => {
+            let x = c.generic.instances.rows[row]
+            (x.template, int.widen(x.start), int.widen(x.len))
+        }
+        None => (i, 0u64, 0u64),
     }
     let r = if kind == GENERIC_RECORD {
         m.records[int.widen(template)].bounds
@@ -722,9 +839,9 @@ fn nominal(
     if !declares(m, r, b) && !(b == "send" && declares(m, r, "cross")) {
         return false
     }
-    for k in 0u64 .. list.len(args) {
+    for k in 0u64 .. arg_len {
         let start = list.len(seen)
-        if !has_bound(m, c, args[k], b, mut seen) {
+        if !has_bound(m, c, c.generic.instances.args[arg_start + k], b, mut seen) {
             let mut path: List[u32] = list.new()
             if !listed(" send shareable cross ", b)
                 || stored_parameter(m, kind, template, k, mut path) {
@@ -923,12 +1040,30 @@ fn unify(
             types.TupleOf(..) => {
                 found = types.items(c.tys, got)
             }
-            types.RecordOf(i) => if let Some((_, args)) = instanced(c, GENERIC_RECORD, i) {
-                found = args
-            },
-            types.SumOf(i) => if let Some((_, args)) = instanced(c, GENERIC_SUM, i) {
-                found = args
-            },
+            types.RecordOf(i) => {
+                if let Some(row) = instance_row(c.generic.instances, GENERIC_RECORD, i) {
+                    let x = c.generic.instances.rows[row]
+                    if x.len == r.len {
+                        let start: u64 = int.widen(x.start)
+                        for k in 0u64 .. int.widen(x.len) {
+                            unify(m, c, g, mut bound, m.type_args[low(r) + k], c.generic.instances.args[start + k])
+                        }
+                    }
+                }
+                return
+            }
+            types.SumOf(i) => {
+                if let Some(row) = instance_row(c.generic.instances, GENERIC_SUM, i) {
+                    let x = c.generic.instances.rows[row]
+                    if x.len == r.len {
+                        let start: u64 = int.widen(x.start)
+                        for k in 0u64 .. int.widen(x.len) {
+                            unify(m, c, g, mut bound, m.type_args[low(r) + k], c.generic.instances.args[start + k])
+                        }
+                    }
+                }
+                return
+            }
             _ => {}
         }
     }
@@ -1217,8 +1352,8 @@ fn generic_record(
     }
     if int.widen(expected) >= types.FIRST_COMPOSITE {
         if let types.RecordOf(k) = c.tys[int.widen(expected)] {
-            if let Some((t, _)) = instanced(c, GENERIC_RECORD, k) {
-                if t == r {
+            if let Some(row) = instance_row(c.generic.instances, GENERIC_RECORD, k) {
+                if c.generic.instances.rows[row].template == r {
                     return record_value(m, mut c, e, k, n, args, want)
                 }
             }
@@ -1587,146 +1722,6 @@ fn feeds(
                 }
             }
         }
-    }
-}
-
-// A template operand still has its written type. Each projection records
-// the arguments that bind the field owner's parameters, so nested fields
-// can be followed back to the original function parameter before copying.
-type Projection: plain {
-    unit: u32,
-    formals: source.syntax.Range,
-    actuals: source.syntax.Range
-}
-
-type TemplateType {
-    unit: u32,
-    ty: source.syntax.TypeId,
-    path: List[Projection]
-}
-
-type TemplateLocal {
-    name: u32,
-    ty: Option[TemplateType],
-    anchored: bool
-}
-
-fn written_type(unit: u32, ty: source.syntax.TypeId) -> TemplateType {
-    TemplateType(unit: unit, ty: ty, path: list.new())
-}
-
-// Substitute only a bare parameter. A concrete field and a parameter
-// with the same spelling in a different declaration are independent.
-fn projected_type(m: source.syntax.Module, take t: TemplateType) -> TemplateType {
-    let mut out = take t
-    loop {
-        let Named(name: n, args: a) = source.syntax.type_expr_of(m, out.ty) else {
-            break
-        }
-        let size = list.len(out.path)
-        if size == 0 || a.len != 0 {
-            break
-        }
-        let p = out.path[size - 1]
-        let mut found = false
-        for i in 0u64 .. int.widen(p.formals.len) {
-            if same_name(m, n, m.generics[low(p.formals) + i].name) {
-                out.unit = p.unit
-                out.ty = m.type_args[low(p.actuals) + i]
-                list.truncate(mut out.path, size - 1)
-                found = true
-                break
-            }
-        }
-        if !found {
-            break
-        }
-    }
-    take out
-}
-
-fn template_field(
-    m: source.syntax.Module,
-    take base: TemplateType,
-    n: u32,
-) -> Option[TemplateType] {
-    let mut t = take base
-    if let TupleType(items: r, ..) = source.syntax.type_expr_of(m, t.ty) {
-        let Some(i) = position(m, n) else {
-            return None
-        }
-        if i >= int.widen(r.len) {
-            return None
-        }
-        t.ty = m.type_args[low(r) + i]
-        return Some(projected_type(m, take t))
-    }
-    let Some((u, name, args)) = named_in(m, t.unit, t.ty) else {
-        return None
-    }
-    let Some(k) = record_in(m, u, name) else {
-        return None
-    }
-    let r = m.records[int.widen(k)]
-    if r.generics.len != args.len {
-        return None
-    }
-    for i in low(r.fields) .. high(r.fields) {
-        if same_name(m, m.fields[i].name, n) {
-            list.push(mut t.path, Projection(unit: t.unit, formals: r.generics, actuals: args))
-            t.unit = u
-            t.ty = m.fields[i].ty
-            return Some(projected_type(m, take t))
-        }
-    }
-    None
-}
-
-fn template_type(
-    m: source.syntax.Module,
-    f: source.syntax.Function,
-    locals: List[TemplateLocal],
-    e: source.syntax.ExprId,
-) -> Option[TemplateType] {
-    match source.syntax.expr(m, e) {
-        Name(token: n) => {
-            let mut k = list.len(locals)
-            while k > 0 {
-                k -= 1
-                if same_name(m, locals[k].name, n) {
-                    return clone(locals[k].ty)
-                }
-            }
-            for i in low(f.params) .. high(f.params) {
-                if same_name(m, m.params[i].name, n) {
-                    return Some(written_type(f.unit, m.params[i].ty))
-                }
-            }
-            None
-        }
-        Field(base: b, name: n) => {
-            let Some(take base) = template_type(m, f, locals, b) else {
-                return None
-            }
-            template_field(m, take base, n)
-        }
-        Moved(operand: x, ..) | Unary(operand: x, ..) | Update(source: x, ..) => template_type(m, f, locals, x),
-        Call(callee: target, ..) => {
-            let Name(token: n) = source.syntax.expr(m, target) else { return None }
-            if template_binding(m, f, locals, n) { return None }
-            let def = m.functions[int.widen(function_in(m, f.unit, n)?)]
-            let t = def.result?
-            if t.anchor == source.syntax.NO_TOKEN || sum_slot(m, def.unit, t) == None { return None }
-            Some(written_type(def.unit, t))
-        }
-        Try(value: v, ..) => {
-            let mut t = template_type(m, f, locals, v)?
-            let (_, inner) = success_type(m, t.ty)?
-            t.ty = inner
-            Some(projected_type(m, take t))
-        }
-        Ascribe(ty: t, ..) => Some(written_type(f.unit, t)),
-        _ => None,
     }
 }
 
