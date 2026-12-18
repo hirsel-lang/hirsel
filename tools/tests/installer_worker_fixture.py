@@ -195,3 +195,36 @@ def run_worker_suite(install, driver, root, client):
             assert len(trace) == len(script), trace
         assert (wwork / "partial").read_bytes() == install.BODY
     print("worker online: catalog + --asset-base override + launcher image + archive download verified", flush=True)
+
+    # Served-Net integration with Runtime 9890's installer_parent(OfflineInstaller | OnlineInstaller).
+    pdir = root / "worker-parent"
+    psrc = pdir / "sources"
+    psrc.mkdir(parents=True)
+    punits = [
+        ("cli_generation", "generation"),
+        ("hirsel_install", "installer"),
+        ("hirsel_install_download", "installer"),
+        ("hirsel_install_statements", "catalog"),
+        ("hirsel_install_catalog", "catalog"),
+        ("hirsel_install_worker", "worker"),
+        ("installer_resolver", "main"),
+        ("hirsel_install_parent_laws", "main"),
+    ]
+    for stem, _ in punits:
+        name = f"{stem}.hirsel"
+        (psrc / name).symlink_to(install.SOURCES / name)
+    for stem in ("broker", "worker", "client", "ceiling", "stream"):
+        name = f"{stem}.hirsel"
+        (psrc / name).symlink_to(install.ROOT / "core/hosts/resolver" / name)
+        punits.append((stem, "main"))
+    old_sources = install.SOURCES
+    try:
+        install.SOURCES = psrc
+        pbin = install.build(driver, pdir, punits, "Stdout, Clock, Random, Tasks", client=client)
+    finally:
+        install.SOURCES = old_sources
+    pwork = pdir / "cold"
+    pwork.mkdir()
+    prun = install.offline(pbin, pwork)
+    assert (prun.returncode, prun.stdout, prun.stderr) == (0, b"installer parent scopes verified\n", b""), prun
+    print("worker parent scopes: OfflineInstaller and OnlineInstaller(Tagged|Rolling|Mirror) verified", flush=True)
