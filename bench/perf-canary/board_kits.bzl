@@ -176,7 +176,10 @@ def perf_board_kits():
     kits = {
         "awfy": rustc | {"goose": ":board-goose", "awfy": ":awfy-peer", "resid": ":board-resid", "strip": ":board-strip", "cmake": ":board-cmake"},
         "langarena": rust | {"goose": ":board-goose", "goose-source": ":board-goose-source", "langarena": ":arena-peer", "cmake": ":board-cmake"},
-        "structures": rustc,
+        "structures": rustc | {
+            "structures-control/bench/structures/rust/" + name: ":structures-control-" + name.removesuffix(".rs")
+            for name in ("btree.rs", "hashmap.rs", "heap.rs", "radix.rs", "structures.rs", "unionfind.rs")
+        },
         "frames": rustc | {
             "frames-control/core/programs/runner/tests/" + name: ":frames-control-" + name.removesuffix(".rs")
             for name in ("client_corpus_rust.rs", "client_corpus_rust_json.rs", "client_corpus_rust_live.rs",

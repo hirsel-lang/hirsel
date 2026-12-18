@@ -18,8 +18,8 @@ both programs reimplement them, nothing is vendored, and neither uses FFI,
 
 - `hirsel/`: `support` (driver helpers and the gate), one module per structure
   with its cases, `main` dispatching `<structure> <case> <n> <gate>`.
-- `rust/`: the twin, `structures.rs` plus one module per structure; same CLI
-  (`<gate>` is a path or `free`).
+- The Rust twin is a frozen offline control at `1163d25ed7fd1151459fc48aa21dac0392a6eb7f`
+  (supplied via `--rust-control`, verified by `bench/http/controls.py`).
 - `structures_bench.py`: `prepare`, `check` and `measure`.
 
 ## Correctness
@@ -38,7 +38,9 @@ buffers. Autocomplete returns at most eight values. Churn seeds at most 16,384
 keys and draws operations from a pool of at most 32,768 keys.
 
 ```
-python3 bench/structures/structures_bench.py prepare --out <dir>
+control=$(mktemp -d)
+git -C "$upstream" archive 1163d25ed7fd1151459fc48aa21dac0392a6eb7f bench/structures/rust | tar -x -C "$control"
+python3 bench/structures/structures_bench.py prepare --out <dir> --rust-control "$control"
 tools/capped python3 bench/structures/structures_bench.py check --out <dir>
 ```
 

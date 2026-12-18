@@ -20,6 +20,7 @@ import shlex
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -135,7 +136,17 @@ def build_hirsel(compiler, runtime, cc, out, output):
          '-o', output], cwd=ROOT, capture_output=True, text=True)
 
 
-def prepare(out, artifacts):
+def build_rust_control(control, output):
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from bench.http import controls
+    with tempfile.TemporaryDirectory() as tmp:
+        staged = controls.stage(control, 'structures', Path(tmp) / 'ctrl')
+        run(['rustc', '--edition=2021', '-Copt-level=3', '-Coverflow-checks=yes', '-Ccodegen-units=1',
+             staged / 'structures.rs', '-o', output], capture_output=True, text=True)
+
+
+def prepare(out, artifacts, control=None):
     out.mkdir(parents=True, exist_ok=True)
     if artifacts is None:
         artifacts = json.loads(run([sys.executable, ROOT / 'core/tools/measurement_artifacts.py'],
@@ -144,8 +155,7 @@ def prepare(out, artifacts):
         artifacts = json.loads(artifacts.read_text())
     build_hirsel(artifacts['compiler'], artifacts['runtime'],
                  ROOT / 'tools/buck2/toolchains/llvm-files/bin/hirsel-clang', out, out / ARMS['hirsel'])
-    run(['rustc', '--edition=2021', '-Copt-level=3', '-Coverflow-checks=yes', '-Ccodegen-units=1',
-         HERE / 'rust/structures.rs', '-o', out / ARMS['rust']], capture_output=True, text=True)
+    build_rust_control(control, out / ARMS['rust'])
     (out / FILL).write_bytes(bytes(4096))
     (out / 'structures_bench.py').write_bytes(Path(__file__).read_bytes())
     print(f'prepared {out}')
@@ -371,6 +381,7 @@ def main():
     parser.add_argument('mode', choices=['prepare', 'check', 'measure'])
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--artifacts', type=Path, help='measurement_artifacts.py JSON; built when absent')
+    parser.add_argument('--rust-control', type=Path, help='offline source root for the frozen Rust Structures peer')
     parser.add_argument('--perf', default='perf', help="perf command, e.g. 'sudo -n perf'")
     parser.add_argument('--samples', type=int, default=5)
     parser.add_argument('--cpu', type=int)
@@ -380,7 +391,10 @@ def main():
     args = parser.parse_args()
     out = args.out.resolve()
     if args.mode == 'prepare':
-        prepare(out, args.artifacts)
+        try:
+            prepare(out, args.artifacts, control=args.rust_control)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         return 0
     if args.mode == 'check':
         return check(out, args.only)

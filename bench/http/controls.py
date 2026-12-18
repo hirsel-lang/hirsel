@@ -66,6 +66,15 @@ CRATES = {
         "generator.rs": "a4260c915c1e7fff16aa9142a3d24d84b5deb6a44cfe2c9bca944f4f45c63f7f",
         "trace.rs": "f8b996fd4696083a24a4a16b1ffdfc06ec38d80b38d2c6da38a2ccc9f2d14664",
     }),
+    # Matched safe-Rust Structures comparator (bench/structures/structures_bench.py).
+    "structures": ("bench/structures/rust", {
+        "btree.rs": "b8ab3fcc2ec8a03f5031aecb5503e1d53d5ea43c5b786200c988c2eb4d4115ac",
+        "hashmap.rs": "e8046b0750242b9a2b3dda34b2bbdc7bd1ee6f9957b51588d3701c8c986be571",
+        "heap.rs": "558ace382916d65e7d1432d63c3d400006847f524f5900e7013351cb32deca2d",
+        "radix.rs": "eb2b18c5d1ad1e62a6d6bb1a58feb552aedacfb079b439fdd7b374bbc65fdaf0",
+        "structures.rs": "fb91bd9435c8f0476b38132671f60a76be38f57c764fb0470c9374e271bdacf8",
+        "unionfind.rs": "24f484862ea112f698f6ce2c58127d2ddb9dab11cc098619a07ac8c938ee7f10",
+    }),
 }
 # Pinned files outside a crate's directory that its sources include by relative path,
 # by repository-relative path. The langarena pair is shared with the langarena peers.

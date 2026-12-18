@@ -148,7 +148,7 @@ def prepare(args):
         track["arena/Cargo.lock"] = build.sha256(rust / "Cargo.lock")
         shutil.copyfile(rust / "Cargo.lock", out / "Cargo.lock")
     elif args.suite == "structures":
-        structures.prepare(kit / "structures", args.artifacts)
+        structures.prepare(kit / "structures", args.artifacts, control=getattr(args, "structures_control", None))
         track.update({f"structures/{name}": build.sha256(kit / "structures" / name)
                       for name in structures.ARMS.values()})
     else:

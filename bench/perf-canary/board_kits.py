@@ -184,6 +184,7 @@ def build_kit(name, inputs, kit, work):
             probe_bundle=inputs / "probe-bundle", packages=None,
             sdk_node_dist=inputs / "node", sdk_tarballs=[inputs / key for key in ("typescript", "node-types", "undici-types")],
             rust_toolchain=rust, cargo=cargo, peer_tools=peer, vendor=lambda project: vendor(project, inputs),
+            structures_control=inputs / "structures-control" if (inputs / "structures-control").is_dir() else None,
         ))
         return
     (kit / "sr-inputs.json").write_text(json.dumps(data))
