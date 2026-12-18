@@ -177,9 +177,13 @@ fn omitted() { fail("not selected") }
     assert first != edited
     observe(edited, 42)
     files["lib/lib.hirsel"] = FILES["lib/lib.hirsel"].replace(b"41", b"false")
-    listing("--filter", "/pass", refuse=b"lib/lib.hirsel:2:37-42: LANG-11 expected `u8`, found `bool`")
+    mismatch = b"lib/lib.hirsel:2:37-42: LANG-11 expected `u8`, found `bool`"
+    diagnostic = listing("--filter", "/pass", refuse=mismatch)
+    assert listing("--filter", "absent", refuse=mismatch) == diagnostic
+    assert listing("--exact", "local/app@1/laws/absent", refuse=mismatch) == diagnostic
     build(exact, refuse=b"lib/lib.hirsel:2:37-42: LANG-11 expected `u8`, found `bool`")
     files["lib/lib.hirsel"] = FILES["lib/lib.hirsel"]
+    listing("--filter", "absent", status=2, refuse=b'--filter "absent" matches no test of local/app@1\n')
     assert build(exact) == first
     files["app/tests/laws.hirsel"] = b""
     assert listing() == b""
