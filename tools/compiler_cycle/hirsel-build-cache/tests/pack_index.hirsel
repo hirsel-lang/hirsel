@@ -1,0 +1,155 @@
+fn id32(fill: u8) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.fill(mut b, 32, fill)
+    take b
+}
+
+fn make_head(format: u8, flags: u8, sections: u8) -> Bytes {
+    let mut h: Bytes = list.new()
+    list.fill(mut h, HEAD, 0)
+    list.copy_from_slice(mut h, 0, b"HIRSELPK")
+    h[8] = format
+    h[12] = flags
+    h[16] = sections
+    take h
+}
+
+@test
+fn header_separation_and_batch_size_planner_match_contract() -> Result[(), ()] {
+    // MAC accepts format 3, 4 sections, flags 0 or 1; never accepts signed format 2 or 5 sections.
+    let Ok(0) = check_mac_header(make_head(3, 0, 4)) else {
+        fail("mac v3 raw")
+    }
+    let Ok(1) = check_mac_header(make_head(3, 1, 4)) else {
+        fail("mac v3 revised")
+    }
+    let Error(Integrity) = check_mac_header(make_head(3, 2, 4)) else {
+        fail("mac unknown flag")
+    }
+    let Error(Integrity) = check_mac_header(make_head(3, 0, 5)) else {
+        fail("mac rejects signed sections")
+    }
+    let Error(OlderFormat(2)) = check_mac_header(make_head(2, 0, 4)) else {
+        fail("mac older v2")
+    }
+    let Error(NewerFormat(4)) = check_mac_header(make_head(4, 0, 4)) else {
+        fail("mac newer v4")
+    }
+    let Error(InvalidFormat) = check_mac_header(make_head(0, 0, 4)) else {
+        fail("mac v0")
+    }
+
+    // Signed accepts format 2, 5 sections, flags 0 only; never accepts MAC format 3 or revised flag.
+    let Ok(()) = check_signed_header(make_head(2, 0, 5)) else {
+        fail("signed v2")
+    }
+    let Error(Integrity) = check_signed_header(make_head(2, 1, 5)) else {
+        fail("signed revised")
+    }
+    let Error(Integrity) = check_signed_header(make_head(2, 0, 4)) else {
+        fail("signed mac sections")
+    }
+    let Error(NewerFormat(3)) = check_signed_header(make_head(3, 0, 5)) else {
+        fail("signed newer v3")
+    }
+
+    // Batch size matches 2-row 6-byte foreign-origin pack = 428 bytes.
+    assert(single_mac_entry_bytes(6, true) == Some(324))
+    assert(single_mac_entry_bytes(6, false) == Some(292))
+    let mut plan = new_batch_plan()
+    let o1 = id32(1)
+    let o2 = id32(2)
+    let local = id32(0)
+    assert(try_add_batch_entry(mut plan, 6, o1, None, 428))
+    assert(!try_add_batch_entry(mut plan, 6, o2, None, 427))
+    assert(try_add_batch_entry(mut plan, 6, o2, None, 428))
+    // Replacing an entry of equal size stays within 428.
+    assert(try_add_batch_entry(mut plan, 6, o1, Some(6), 428))
+    // Adding a local entry needs 64 more bytes for row + 8 for payload.
+    assert(!try_add_batch_entry(mut plan, 1, local, None, 499))
+    assert(try_add_batch_entry(mut plan, 1, local, None, 500))
+    Ok(())
+}
+
+fn build_detached_signed_index(payload: Bytes) -> (Bytes, u64) {
+    // 1 row, LOCAL origin only, payload starts at 24, padded to 8 -> base = 32 (for len <= 8).
+    let base = HEAD + 8
+    // rows(64) + fanout(4) + origins(32) + hashes(32) + auth(8) + tail(72) = 212
+    let mut idx: Bytes = list.new()
+    list.fill(mut idx, 212, 0)
+    let name = id32(0x11)
+    // Row 0: kind=5 (BLOB), enc=0 (RAW), orig=0 (LOCAL), offset=24, stored=raw=len(payload)
+    idx[0] = 5
+    list.copy_from_slice(mut idx, 8, name)
+    list.set_word_le(mut idx, 40, HEAD)
+    let n = list.len(payload)
+    idx[48] = int.truncate(n)
+    idx[52] = int.truncate(n)
+    list.set_word_le(mut idx, 56, std.check.xxh3(payload, 0, n))
+    // Fanout[0] = 1 at offset 64
+    idx[64] = 1
+    // Origin[0] = LOCAL (zeros) at 68..100
+    // Hash[0] = SHA-256(payload) at 100..132
+    let mut psha = std.sha256.start()
+    std.sha256.add(mut psha, payload, 0, n)
+    let phash = std.sha256.finish(psha)
+    for i in 0u64 .. 32 {
+        idx[100 + i] = phash[i]
+    }
+    // Auth placeholder [132..140)
+    idx[132] = 1
+    // Tail [140..212)
+    list.set_word_le(mut idx, 140, base)
+    idx[148] = 1
+    idx[152] = 1
+    list.copy_from_slice(mut idx, 204, b"HPACKEND")
+    let head = canonical_signed_head()
+    let mut rsha = std.sha256.start()
+    std.sha256.add(mut rsha, head, 0, HEAD)
+    std.sha256.add(mut rsha, idx, 0, 132)
+    std.sha256.add(mut rsha, idx, 140, 164)
+    let root = std.sha256.finish(rsha)
+    for i in 0u64 .. 32 {
+        idx[164 + i] = root[i]
+    }
+    let mut chk = std.check.start()
+    std.check.add(mut chk, head, 0, HEAD)
+    std.check.add(mut chk, idx, 0, 196)
+    list.set_word_le(mut idx, 196, std.check.finish(chk))
+    (take idx, base + 212)
+}
+
+@test
+fn detached_signed_index_verifies_rows_and_refuses_tampering() -> Result[(), ()] {
+    let payload = b"blob!"
+    let (idx, total_len) = build_detached_signed_index(payload)
+    let meta = result.unwrap(inspect_signed_index(idx, total_len, 16, 16))
+    assert(signed_rows(meta) == 1)
+    let (auth_at, auth_end) = signed_auth_span(meta)
+    assert(auth_at == 132 && auth_end == 140)
+
+    let name = id32(0x11)
+    let local = id32(0)
+    assert(find_signed_row(idx, meta, 5, name, local) == Some(0))
+    assert(option.is_none(find_signed_row(idx, meta, 1, name, local)))
+    assert(option.is_none(find_signed_row(idx, meta, 5, id32(0x12), local)))
+    assert(option.is_none(find_signed_row(idx, meta, 5, name, id32(1))))
+    assert(signed_row_range(idx, meta, 0) == Some((HEAD, 5)))
+    assert(verify_signed_row_bytes(idx, meta, 0, payload))
+    assert(!verify_signed_row_bytes(idx, meta, 0, b"blob?"))
+    assert(!verify_signed_row_bytes(idx, meta, 0, b"blob"))
+
+    // Mismatched declared total length or corrupted checksum refuses with distinct error.
+    let Error(Integrity) = inspect_signed_index(idx, total_len + 8, 16, 16) else {
+        fail("wrong total length")
+    }
+    let Error(TooLarge) = inspect_signed_index(idx, total_len, 0, 16) else {
+        fail("row cap")
+    }
+    let mut bad = clone(idx)
+    bad[100] = bad[100] ^ 1
+    let Error(UnrecognizedSignedIndex) = inspect_signed_index(take bad, total_len, 16, 16) else {
+        fail("tampered hash must return UnrecognizedSignedIndex")
+    }
+    Ok(())
+}

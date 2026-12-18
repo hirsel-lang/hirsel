@@ -1,0 +1,504 @@
+pub const MAC_FORMAT: u32 = 3
+
+pub const SIGNED_FORMAT: u32 = 2
+
+pub const HEAD: u64 = 24
+
+pub const ROW: u64 = 64
+
+pub const TAIL: u64 = 72
+
+pub const MAC_AUTH: u64 = 88
+
+pub const FLAG_REVISED: u32 = 1
+
+const MAC_SECTIONS: u32 = 4
+
+const SIGNED_SECTIONS: u32 = 5
+
+const RAW: u8 = 0
+
+pub type HeaderRefusal =
+    OlderFormat(u32)
+    | NewerFormat(u32)
+    | InvalidFormat
+    | Integrity
+    | UnrecognizedSignedIndex
+    | TooLarge
+
+fn u16_le(b: Bytes, at: u64) -> u64 noalloc {
+    let n: u16 = list.word_le(b, at)
+    int.widen(n)
+}
+
+fn u32_le(b: Bytes, at: u64) -> u64 noalloc {
+    let n: u32 = list.word_le(b, at)
+    int.widen(n)
+}
+
+fn zero(b: Bytes, start: u64, end: u64) -> bool noalloc {
+    for i in start .. end {
+        if b[i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn padded8(n: u64) -> u64 noalloc {
+    (n + 7) / 8 * 8
+}
+
+fn fano_bits(rows: u64) -> u64 noalloc {
+    let mut bits = 0u64
+    while bits < 16 && (8u64 << bits) <= rows {
+        bits += 1
+    }
+    bits
+}
+
+fn check_header(
+    head: Bytes,
+    expected_format: u32,
+    expected_sections: u32,
+    allowed_flags: u32,
+) -> Result[u32, HeaderRefusal] noalloc {
+    if list.len(head) < HEAD {
+        return Error(Integrity)
+    }
+    if list.compare_bytes(list.slice(head, 0, 8), string.as_bytes("HIRSELPK")) != Equal {
+        return Error(Integrity)
+    }
+    let found: u32 = list.word_le(head, 8)
+    if found == 0 {
+        return Error(InvalidFormat)
+    }
+    if found < expected_format {
+        return Error(OlderFormat(found))
+    }
+    if found > expected_format {
+        return Error(NewerFormat(found))
+    }
+    let flags: u32 = list.word_le(head, 12)
+    let sections: u32 = list.word_le(head, 16)
+    let reserved: u32 = list.word_le(head, 20)
+    if (flags & (0xFFFF_FFFFu32 ^ allowed_flags)) != 0
+        || sections != expected_sections
+        || reserved != 0 {
+        return Error(Integrity)
+    }
+    Ok(flags)
+}
+
+pub fn check_mac_header(head: Bytes) -> Result[u32, HeaderRefusal] noalloc {
+    check_header(head, MAC_FORMAT, MAC_SECTIONS, FLAG_REVISED)
+}
+
+pub fn check_signed_header(head: Bytes) -> Result[(), HeaderRefusal] noalloc {
+    let _ = check_header(head, SIGNED_FORMAT, SIGNED_SECTIONS, 0)?
+    Ok(())
+}
+
+pub fn valid_index_range(start: u64, total_len: u64) -> bool noalloc {
+    start >= HEAD && start <= total_len && total_len - start >= TAIL
+}
+
+pub fn base_mac_bytes(rows: u64) -> u64 noalloc {
+    HEAD + TAIL + MAC_AUTH + 32 + (4u64 << fano_bits(rows))
+}
+
+pub fn serialized_mac_bytes(
+    padded_payload: u64,
+    rows: u64,
+    foreign_origins: u64,
+) -> Option[u64] noalloc {
+    if foreign_origins > 65535 || rows > 0xFFFF_FFFF {
+        return None
+    }
+    let base = base_mac_bytes(rows)
+    if padded_payload > int.U64_MAX - base {
+        return None
+    }
+    let row_bytes = rows * ROW
+    let after_pay = base + padded_payload
+    if row_bytes > int.U64_MAX - after_pay {
+        return None
+    }
+    let orig_bytes = foreign_origins * 32
+    let after_rows = after_pay + row_bytes
+    if orig_bytes > int.U64_MAX - after_rows {
+        return None
+    }
+    Some(after_rows + orig_bytes)
+}
+
+pub fn single_mac_entry_bytes(raw_len: u64, is_foreign: bool) -> Option[u64] noalloc {
+    if raw_len > int.U64_MAX - 7 {
+        return None
+    }
+    let foreign = if is_foreign {
+        1u64
+    } else {
+        0u64
+    }
+    serialized_mac_bytes(padded8(raw_len), 1, foreign)
+}
+
+pub type BatchPlan {
+    padded_payload: u64,
+    rows: u64,
+    foreign: Bytes,
+    foreign_count: u64,
+}
+
+pub fn new_batch_plan() -> BatchPlan noalloc {
+    BatchPlan(padded_payload: 0, rows: 0, foreign: list.new(), foreign_count: 0)
+}
+
+fn has_foreign(plan: BatchPlan, origin: Bytes) -> bool noalloc {
+    for i in 0u64 .. plan.foreign_count {
+        if list.compare_bytes(list.slice(plan.foreign, i * 32, i * 32 + 32), origin) == Equal {
+            return true
+        }
+    }
+    false
+}
+
+pub fn try_add_batch_entry(
+    mut plan: BatchPlan,
+    raw_len: u64,
+    origin: Bytes,
+    replaced_len: Option[u64],
+    limit: u64,
+) -> bool {
+    if list.len(origin) != 32 || raw_len > int.U64_MAX - 7 {
+        return false
+    }
+    let drop_pay = if let Some(prev) = replaced_len {
+        if prev > int.U64_MAX - 7 {
+            return false
+        }
+        padded8(prev)
+    } else {
+        0u64
+    }
+    if drop_pay > plan.padded_payload {
+        return false
+    }
+    let add_pay = padded8(raw_len)
+    let kept_pay = plan.padded_payload - drop_pay
+    if add_pay > int.U64_MAX - kept_pay {
+        return false
+    }
+    let next_pay = kept_pay + add_pay
+    let next_rows = if option.is_some(replaced_len) {
+        plan.rows
+    } else {
+        plan.rows + 1
+    }
+    let is_new_foreign = !zero(origin, 0, 32) && !has_foreign(plan, origin)
+    let next_foreign = if is_new_foreign {
+        plan.foreign_count + 1
+    } else {
+        plan.foreign_count
+    }
+    let Some(total) = serialized_mac_bytes(next_pay, next_rows, next_foreign) else {
+        return false
+    }
+    if total > limit {
+        return false
+    }
+    plan.padded_payload = next_pay
+    plan.rows = next_rows
+    if is_new_foreign {
+        list.append(mut plan.foreign, origin)
+        plan.foreign_count = next_foreign
+    }
+    true
+}
+
+// Structural summary of a detached signed format-2 pack index.
+// Carries no payload bytes and does not verify cryptographic signatures.
+pub opaque type SignedIndexMeta: send {
+    base: u64,
+    rows: u64,
+    bits: u64,
+    fano_at: u64,
+    orig_at: u64,
+    origins: u64,
+    hashes_at: u64,
+    auth_at: u64,
+    auth_end: u64,
+    root: Inline[u8, 32],
+}
+
+pub fn signed_rows(meta: SignedIndexMeta) -> u64 noalloc {
+    meta.rows
+}
+
+pub fn signed_root(meta: SignedIndexMeta) -> Inline[u8, 32] noalloc {
+    meta.root
+}
+
+pub fn signed_auth_span(meta: SignedIndexMeta) -> (u64, u64) noalloc {
+    (meta.auth_at, meta.auth_end)
+}
+
+fn canonical_signed_head() -> Bytes {
+    let mut h: Bytes = list.new()
+    list.fill(mut h, HEAD, 0)
+    list.copy_from_slice(mut h, 0, b"HIRSELPK")
+    h[8] = 2
+    h[16] = 5
+    take h
+}
+
+fn matches_inline32(a: Inline[u8, 32], b: Bytes, at: u64) -> bool noalloc {
+    for i in 0u64 .. 32 {
+        if a[i] != b[at + i] {
+            return false
+        }
+    }
+    true
+}
+
+fn check_signed_rows(
+    index: Bytes,
+    base: u64,
+    rows: u64,
+    bits: u64,
+    fano_at: u64,
+    origins: u64,
+) -> bool noalloc {
+    let mut bucket = 0u64
+    for i in 0u64 .. rows {
+        let row = i * ROW
+        let kind = index[row]
+        let enc = index[row + 1]
+        let orig = u16_le(index, row + 2)
+        if enc != RAW || orig >= origins || !zero(index, row + 4, row + 8) {
+            return false
+        }
+        let offset: u64 = list.word_le(index, row + 40)
+        let stored = u32_le(index, row + 48)
+        let raw = u32_le(index, row + 52)
+        if raw != stored
+            || (offset % 8) != 0
+            || offset < HEAD
+            || offset > base
+            || stored > base - offset {
+            return false
+        }
+        let name = list.slice(index, row + 8, row + 40)
+        if i > 0 {
+            let prev = row - ROW
+            let ord = list.compare_bytes(list.slice(index, prev + 8, prev + 40), name)
+            if ord == Greater {
+                return false
+            }
+            if ord == Equal {
+                let pk = index[prev]
+                if pk > kind || (pk == kind && u16_le(index, prev + 2) >= orig) {
+                    return false
+                }
+            }
+        }
+        let prefix: u16 = list.word_be(name, 0)
+        let slot: u64 = int.widen(prefix) >> (16 - bits)
+        while bucket < slot {
+            if u32_le(index, fano_at + bucket * 4) != i {
+                return false
+            }
+            bucket += 1
+        }
+    }
+    let total_buckets = 1u64 << bits
+    while bucket < total_buckets {
+        if u32_le(index, fano_at + bucket * 4) != rows {
+            return false
+        }
+        bucket += 1
+    }
+    true
+}
+
+pub fn inspect_signed_index(
+    index: Bytes,
+    total_len: u64,
+    max_rows: u64,
+    max_origins: u64,
+) -> Result[SignedIndexMeta, HeaderRefusal] {
+    let idx_len = list.len(index)
+    if idx_len > total_len {
+        return Error(Integrity)
+    }
+    let base = total_len - idx_len
+    if !valid_index_range(base, total_len) {
+        return Error(Integrity)
+    }
+    let tail_at = idx_len - TAIL
+    if list.compare_bytes(list.slice(index, idx_len - 8, idx_len), string.as_bytes("HPACKEND"))
+        != Equal {
+        return Error(Integrity)
+    }
+    let rows_at: u64 = list.word_le(index, tail_at)
+    if rows_at != base {
+        return Error(Integrity)
+    }
+    let head = canonical_signed_head()
+    let mut chk = std.check.start()
+    std.check.add(mut chk, head, 0, HEAD)
+    std.check.add(mut chk, index, 0, tail_at + 56)
+    if std.check.finish(chk) != list.word_le(index, tail_at + 56) {
+        return Error(UnrecognizedSignedIndex)
+    }
+    let rows = u32_le(index, tail_at + 8)
+    let origins = u32_le(index, tail_at + 12)
+    let bits = u32_le(index, tail_at + 16)
+    if rows > max_rows || origins > max_origins {
+        return Error(TooLarge)
+    }
+    if bits != fano_bits(rows)
+        || origins == 0
+        || origins > 65536
+        || !zero(index, tail_at + 20, tail_at + 24) {
+        return Error(Integrity)
+    }
+    let fano_at = rows * ROW
+    let orig_at = fano_at + (4u64 << bits)
+    let hashes_at = orig_at + origins * 32
+    let index_end = hashes_at + rows * 32
+    if index_end > tail_at {
+        return Error(Integrity)
+    }
+    let mut sha = std.sha256.start()
+    std.sha256.add(mut sha, head, 0, HEAD)
+    std.sha256.add(mut sha, index, 0, index_end)
+    std.sha256.add(mut sha, index, tail_at, tail_at + 24)
+    let root = std.sha256.finish(sha)
+    if !matches_inline32(root, index, tail_at + 24) {
+        return Error(UnrecognizedSignedIndex)
+    }
+    if !zero(index, orig_at, orig_at + 32) {
+        return Error(UnrecognizedSignedIndex)
+    }
+    for i in 1u64 .. origins {
+        let at = orig_at + i * 32
+        if list.compare_bytes(list.slice(index, at - 32, at), list.slice(index, at, at + 32))
+            != Less {
+            return Error(UnrecognizedSignedIndex)
+        }
+    }
+    if !check_signed_rows(index, base, rows, bits, fano_at, origins) {
+        return Error(UnrecognizedSignedIndex)
+    }
+    Ok(SignedIndexMeta(
+        base: base,
+        rows: rows,
+        bits: bits,
+        fano_at: fano_at,
+        orig_at: orig_at,
+        origins: origins,
+        hashes_at: hashes_at,
+        auth_at: index_end,
+        auth_end: tail_at,
+        root: root,
+    ))
+}
+
+pub fn find_signed_row(
+    index: Bytes,
+    meta: SignedIndexMeta,
+    kind: u8,
+    name: Bytes,
+    origin: Bytes,
+) -> Option[u64] noalloc {
+    if list.len(name) != 32 || list.len(origin) != 32 || meta.rows == 0 {
+        return None
+    }
+    let mut olo = 0u64
+    let mut ohi = meta.origins
+    let mut orig_id = meta.origins
+    while olo < ohi {
+        let mid = olo + (ohi - olo) / 2
+        let at = meta.orig_at + mid * 32
+        let ord = list.compare_bytes(list.slice(index, at, at + 32), origin)
+        if ord == Equal {
+            orig_id = mid
+            break
+        }
+        if ord == Less {
+            olo = mid + 1
+        } else {
+            ohi = mid
+        }
+    }
+    if orig_id == meta.origins {
+        return None
+    }
+    let prefix: u16 = list.word_be(name, 0)
+    let slot: u64 = int.widen(prefix) >> (16 - meta.bits)
+    let mut lo = if slot == 0 {
+        0u64
+    } else {
+        u32_le(index, meta.fano_at + (slot - 1) * 4)
+    }
+    let mut hi = u32_le(index, meta.fano_at + slot * 4)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let row = mid * ROW
+        let ord = list.compare_bytes(list.slice(index, row + 8, row + 40), name)
+        if ord == Equal {
+            let rk = index[row]
+            let ro = u16_le(index, row + 2)
+            if rk == kind && ro == orig_id {
+                return Some(mid)
+            }
+            if rk < kind || (rk == kind && ro < orig_id) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        } else if ord == Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    None
+}
+
+pub fn signed_row_range(
+    index: Bytes,
+    meta: SignedIndexMeta,
+    row_index: u64,
+) -> Option[(u64, u64)] noalloc {
+    if row_index >= meta.rows {
+        return None
+    }
+    let row = row_index * ROW
+    let offset: u64 = list.word_le(index, row + 40)
+    let stored = u32_le(index, row + 48)
+    Some((offset, stored))
+}
+
+pub fn verify_signed_row_bytes(
+    index: Bytes,
+    meta: SignedIndexMeta,
+    row_index: u64,
+    payload: Bytes,
+) -> bool noalloc {
+    let Some((_, stored)) = signed_row_range(index, meta, row_index) else {
+        return false
+    }
+    if list.len(payload) != stored {
+        return false
+    }
+    let row = row_index * ROW
+    if std.check.xxh3(payload, 0, stored) != list.word_le(index, row + 56) {
+        return false
+    }
+    let mut sha = std.sha256.start()
+    std.sha256.add(mut sha, payload, 0, stored)
+    matches_inline32(std.sha256.finish(sha), index, meta.hashes_at + row_index * 32)
+}
