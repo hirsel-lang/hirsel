@@ -129,6 +129,9 @@ impl Designation {
         if let Some(archive) = input.strip_prefix(app::MAGIC) {
             return app::admit(archive, self.bounds).map_err(refusal);
         }
+        if input.starts_with(app::SOURCES) {
+            return app::admit_sources(input, self.bounds).map_err(refusal);
+        }
         if let Some(frame) = input.strip_prefix(workspace::MAGIC) {
             return workspace::admit(frame, input.len(), self.bounds).map_err(refusal);
         }
@@ -214,6 +217,9 @@ impl Designation {
         }
         if let Some(archive) = input.strip_prefix(app::MAGIC) {
             return app::run(self, archive, cancelled);
+        }
+        if input.starts_with(app::SOURCES) {
+            return app::run_sources(self, input, cancelled);
         }
         if let Some(frame) = input.strip_prefix(workspace::MAGIC) {
             return workspace::run(self, frame, input, cancelled);

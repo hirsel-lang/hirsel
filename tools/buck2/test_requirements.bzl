@@ -80,6 +80,7 @@ DRIVER_WORKSPACE_CASES = [
 USER_SCOPE_TEST_CASES = {
     "hirsel-cli-unittest": [
         "request::dispatch::internal::check_app::tests::check_app_reopens_two_places_with_tested_and_selected_libraries",
+        "request::dispatch::internal::check_app::tests::prepare_app_matches_cli_pack_and_refuses_review_drift_and_missing_libraries",
     ],
     "hirsel-driver-tests-test-native_laws": DRIVER_WORKSPACE_CASES,
     "hirsel-cli-package-unittest": [
@@ -97,6 +98,7 @@ USER_SCOPE_TEST_CASES = {
         "tests::worker_result_tests::guest_compiles_against_the_pinned_export",
         "tests::worker_result_tests::guest_evaluate_worker_is_confined_to_its_inputs",
         "tests::worker_result_tests::workspace_child_runs_with_designated_resources",
+        "tests::worker_result_tests::prepare_app_from_hirsel",
         "tests::worker_result_tests::workspace_queries_from_hirsel",
     ],
     "hirsel-core-rt-test-compiler_input": ["library_input_queue_custody_and_hcl2"],

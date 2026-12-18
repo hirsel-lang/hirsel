@@ -627,6 +627,23 @@ also fit the check limits. Embedded signatures are refused. The registry authent
 the release and archive separately, compares the three content fields and checks
 publication and status for every returned library before committing a new mapping.
 
+`compiler.prepare_app(c: Compiler, sources: AppSources) -> Result[PreparedApp, Refusal] waits`
+captures an unsigned App from `sources` alone in the same confined worker. `files` are
+workspace-relative paths and exact bytes: the App's `app.hirsel`, manifests, member sources and
+asset trees. `libraries` holds canonical library content by root. The worker stages only these
+inputs in private scratch, resolves offline with no package cache, runs the capture of
+`hirsel pack app.hirsel` and reopens the resulting archive as `check_app` does. Identical inputs
+yield the archive bytes, root, declaration digest, requirements and libraries that `hirsel pack`
+produces. The App must reach every production library through a supplied root. Test-only
+bindings are neither required nor included, and unused supplied libraries are ignored.
+`review` names the reviewed App root. Any other derived root, for example after an asset
+changes, is `Rejected("App differs from its review")`. The worker also rejects library bytes
+that do not hash to their root, invalid or duplicate paths and digests, and a missing
+library. More than 65,536 files, a library count at or above the package limit, a library
+above the raw content limit, or a request above 512 MiB or the total byte limit is
+`Limit(Input)`. A reply above the output limit is `Limit(Output)`. The call stages,
+publishes and signs nothing.
+
 The same grant offers `compiler.read_source(c, content, path, limit) -> Result[String,
 SourceReadError] waits`. It decodes one expanded C archive with the package-content decoder,
 validates a canonical relative `.hirsel` path, and returns the member's UTF-8 text.

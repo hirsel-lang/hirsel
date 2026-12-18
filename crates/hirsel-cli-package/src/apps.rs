@@ -39,6 +39,14 @@ pub fn file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Write one supplied App file below `dir`. A repeated or colliding destination refuses.
+pub fn stage(dir: &Path, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+    let p = dir.join(name);
+    std::fs::create_dir_all(p.parent().unwrap())
+        .and_then(|()| File::create_new(p)?.write_all(bytes))
+        .map_err(|e| format!("{name}: {e}"))
+}
+
 pub fn capture(e: &mut Evaluator, dir: &Path, sources: PackageSources) -> Result<Portable> {
     let Discovery::Composition(c) = discover_with_sources(dir, Path::new("app.hirsel"), sources)?
     else {
@@ -88,12 +96,7 @@ pub(crate) fn snapshot(
     pin: AppRoot,
 ) -> Result<Vec<u8>> {
     let dir = tempfile::tempdir()?;
-    package_git::visit_app(store, git, |name, bytes| {
-        let p = dir.path().join(name);
-        std::fs::create_dir_all(p.parent().unwrap())
-            .and_then(|()| File::create_new(p)?.write_all(bytes))
-            .map_err(|e| e.to_string())
-    })?;
+    package_git::visit_app(store, git, |name, bytes| stage(dir.path(), name, bytes))?;
     let content = capture(e, dir.path(), store.clone())?;
     if content.root() != pin {
         return Err("Git App root mismatch".into());

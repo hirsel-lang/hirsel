@@ -786,6 +786,11 @@ fn workspace_queries_from_hirsel() {
 }
 
 #[test]
+fn prepare_app_from_hirsel() {
+    run_workspace_program(include_str!("prepare_app.hirsel"), "[]");
+}
+
+#[test]
 fn lock_inventory_survives_workspace_refusal() {
     run_workspace_program(
         include_str!("lock_inventory.hirsel"),
