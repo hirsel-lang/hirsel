@@ -2,9 +2,11 @@
 across its own outputs and refuses missing, stale or changed staging. Usage: dev_entry_laws.py."""
 
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -97,6 +99,89 @@ def main():
         assert status == 2 and err == b"", (status, out, err)
         empty_doc = json.loads(out)
         assert empty_doc["v"] == 2 and empty_doc["exit"] == 2 and empty_doc["error"]["code"] == "no_tests"
+        # Multi-member workspace check works for bare and '.', while single-package commands refuse '.'.
+        ws_bare = invoke("check")
+        assert ws_bare[0] == 0 and b"== app\n" in ws_bare[1] and b"== lib\n" in ws_bare[1], ws_bare
+        assert invoke("check", ".") == ws_bare
+        for bad in (("build",), ("build", "."), ("test", "--list"), ("test", ".", "--list"), ("run", ".")):
+            st, out, err = invoke(*bad)
+            assert st == 1 and out == b"" and b"missing selected member" in err, (bad, st, out, err)
+        for esc in (("check", ".."), ("build", "../app"), ("test", "/tmp", "--list"), ("check", "a/../app")):
+            st, out, err = invoke(*esc)
+            assert st == 1 and out == b"" and b"escapes the workspace" in err, (esc, st, out, err)
+        st, out, err = invoke("test", "..", "--json")
+        assert st == 1 and err == b"" and json.loads(out)["error"]["code"] == "invalid_input", (st, out, err)
+        # Member directory inside a workspace cannot act as a standalone package root without a lock.
+        nested = entry(project / "app")
+        st, out, err = nested("check", ".")
+        assert st == 1 and out == b"" and b"cannot read hirsel.lock" in err, (st, out, err)
+
+        # Empty workspace must refuse rather than returning zero-work success.
+        empty_ws = Path(tmp) / "empty-ws"
+        cli_dev_loop.write(empty_ws, {
+            "hirsel.hcfg": b"pkg_v1.Workspace(members: [])\n",
+            "hirsel.lock": b"// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n    ],\n)\n",
+        })
+        empty_invoke = entry(empty_ws)
+        for cmd in (("check",), ("check", "."), ("check", "--workspace")):
+            st, out, err = empty_invoke(*cmd)
+            assert st == 1 and out == b"" and b"missing selected member" in err, (cmd, st, out, err)
+
+        # Standalone single-package workspace: bare and '.' check/build/run/test --list/test/--json.
+        solo = Path(tmp) / "solo"
+        cli_dev_loop.write(solo, {
+            "hirsel.hcfg": (
+                b'pkg_v1.Package(\n'
+                b'    name: "local/solo",\n'
+                b'    version: "1.0.0",\n'
+                b'    min_hirsel: "0.6.0",\n'
+                b'    charge: ChargeV1,\n'
+                b'    sources: [("main.hirsel", "main")],\n'
+                b'    dependencies: [],\n'
+                b'    tests: Some(Tests(sources: [("tests/laws.hirsel", "laws")], grants: [], runs: [])),\n'
+                b'    program: Some(Program(module: Some("main"), grants: Some([]))),\n'
+                b')\n'
+            ),
+            "hirsel.lock": (
+                b'// hirsel.lock: written by hirsel; do not edit.\n'
+                b'pkg_v1.Lock(\n'
+                b'    packages: [\n'
+                b'        ("local/solo@1", LockRow(\n'
+                b'            kind: Member(\n'
+                b'                version: "1.0.0",\n'
+                b'                dir: ".",\n'
+                b'            ),\n'
+                b'            edges: [],\n'
+                b'        )),\n'
+                b'    ],\n'
+                b')\n'
+            ),
+            "main.hirsel": b"pub fn answer() -> u8 { 41u8 }\npub fn main() -> Result[(), Exit] { Error(Exit(status: int.widen(answer()))) }\n",
+            "tests/laws.hirsel": b"@test\nfn check_answer() -> Result[(), ()] {\n    assert(main.answer() == 41u8)\n    Ok(())\n}\n",
+        })
+        solo_invoke = entry(solo)
+        solo_checked = solo_invoke("check")
+        assert solo_checked[0] == 0 and solo_checked[1].startswith(b"accepted: ") and b"== " not in solo_checked[1], solo_checked
+        assert solo_invoke("check", ".") == solo_checked
+        assert solo_invoke("check", "./") == solo_checked
+        assert solo_invoke("check", "--workspace") == solo_checked
+        assert solo_invoke("build", "-o", "solo_bare") == (0, b"", b"")
+        assert solo_invoke("build", ".", "-o", "solo_dot") == (0, b"", b"")
+        assert (solo / "solo_bare").read_bytes() == (solo / "solo_dot").read_bytes()
+        assert subprocess.run([solo / "solo_bare"], cwd=solo, env={}).returncode == 41
+        assert solo_invoke("run") == (41, b"", b"")
+        assert solo_invoke("run", ".") == (41, b"", b"")
+        assert solo_invoke("test", "--list") == (0, b"local/solo@1/laws/check_answer\n", b"")
+        assert solo_invoke("test", ".", "--list") == (0, b"local/solo@1/laws/check_answer\n", b"")
+        st, out, err = solo_invoke("test", "--json")
+        assert st == 0 and err == b"" and json.loads(out)["result"]["passed"] is True, (st, out, err)
+        st, out, err = solo_invoke("test", ".", "--json")
+        assert st == 0 and err == b"" and json.loads(out)["result"]["tests"][0]["definition"] == "local/solo@1/laws/check_answer"
+        st, out, err = solo_invoke("build", ".", "-o", "../escape")
+        assert st == 1 and out == b"" and b"cannot write" in err, (st, out, err)
+        st, out, err = solo_invoke("check", "wrong")
+        assert st == 1 and out == b"" and b"missing selected member" in err, (st, out, err)
+
         shell = staged / "toolchain/shell"
         saved = shell.read_bytes()
         shell.chmod(0o600)
@@ -184,7 +269,8 @@ def main():
         assert root_cli("fmt", "--check", "core/programs/ffi_laws") == (0, b"", b"")
 
     writes = Path(tempfile.mkdtemp())
-    checkout = entry(ROOT / "compiler", isolated_objects(writes))
+    iso = isolated_objects(writes)
+    checkout = entry(ROOT / "compiler", iso)
     output = ROOT / "compiler" / f".dev-entry-output-{first['digest'][:12]}"
     try:
         accepted = checkout("check", "hirsel-read-source")
@@ -199,9 +285,78 @@ def main():
         output.unlink(missing_ok=True)
     assert not any(writes.rglob("*")), sorted(writes.rglob("*"))
 
+    # Real standalone checkout packages: tools/sdk-wire (check), tools/compiler_cycle/hirsel-build-cache (check),
+    # compiler/hirsel-pin-source (check + build + run), compiler/hirsel-size-class (check + test --list + test --json).
+    sdk_wire = entry(ROOT / "tools/sdk-wire", iso)
+    sdk_checked = sdk_wire("check")
+    assert sdk_checked[0] == 0 and sdk_checked[1].startswith(b"accepted: ") and b"== " not in sdk_checked[1], sdk_checked
+    assert sdk_wire("check", ".") == sdk_checked
+    assert sdk_wire("check", "./") == sdk_checked
+    assert sdk_wire("check", "--workspace") == sdk_checked
+    st, out, err = sdk_wire("check", "other")
+    assert st == 1 and out == b"" and b"missing selected member" in err, (st, out, err)
+
+    build_cache = entry(ROOT / "tools/compiler_cycle/hirsel-build-cache", iso)
+    bc_checked = build_cache("check")
+    assert bc_checked[0] == 0 and bc_checked[1].startswith(b"accepted: ") and b"== " not in bc_checked[1], bc_checked
+    assert build_cache("check", ".") == bc_checked
+
+    pin_source = entry(ROOT / "compiler/hirsel-pin-source", iso)
+    pin_checked = pin_source("check")
+    assert pin_checked[0] == 0 and pin_checked[1].startswith(b"accepted: "), pin_checked
+    assert pin_source("check", ".") == pin_checked
+    pin_out = ROOT / "compiler/hirsel-pin-source" / f".dev-entry-pin-{first['digest'][:12]}"
+    try:
+        assert pin_source("build", "-o", pin_out.name) == (0, b"", b"")
+        first_pin = pin_out.read_bytes()
+        assert pin_source("build", ".", "-o", pin_out.name) == (0, b"", b"")
+        assert pin_out.read_bytes() == first_pin and pin_out.stat().st_mode & 0o777 == 0o700
+        ran = subprocess.run([pin_out, "5"], input=b"hello", capture_output=True, env={}, timeout=60)
+        want_pin = hashlib.sha256(struct.pack("<Q", 16) + b"hirsel.worker.v1" + struct.pack("<Q", 5) + b"hello").digest()
+        assert ran.returncode == 0 and ran.stderr == b"" and ran.stdout == want_pin, ran
+    finally:
+        pin_out.unlink(missing_ok=True)
+
+    size_class = entry(ROOT / "compiler/hirsel-size-class", iso)
+    sc_checked = size_class("check")
+    assert sc_checked[0] == 0 and sc_checked[1].startswith(b"accepted: "), sc_checked
+    assert size_class("check", ".") == sc_checked
+    listed_bare = size_class("test", "--list")
+    assert listed_bare[0] == 0 and listed_bare[2] == b"", listed_bare
+    expected_tests = [line for line in listed_bare[1].decode().splitlines() if line]
+    assert len(expected_tests) == 2, listed_bare
+    assert size_class("test", ".", "--list") == listed_bare
+    st, out, err = size_class("test", "--json")
+    assert st == 0 and err == b"", (st, out[:200], err[:200])
+    sc_doc = json.loads(out)
+    assert sc_doc["result"]["passed"] is True
+    assert [row["definition"] for row in sc_doc["result"]["tests"]] == expected_tests
+    assert all(row["source"] == "executed" and row["passed"] is True for row in sc_doc["result"]["tests"])
+    st, out, err = size_class("test", ".", "--exact", expected_tests[0], "--json")
+    assert st == 0 and err == b"" and json.loads(out)["result"]["tests"][0]["definition"] == expected_tests[0]
+
+    # Working package edits outside launcher inputs must run/fail and restore/pass without restaging.
+    hosts = entry(ROOT / "core/hosts", iso)
+    split_laws = ROOT / "core/hosts/split_bytes/laws.hirsel"
+    split_saved = split_laws.read_bytes()
+    needle = b"assert(resolve_payer(slot_a, 0) == Some(1001))"
+    assert needle in split_saved
+    split_exact = "local/split_bytes_host@1/split_bytes_host/charges_stay_independent_across_payers_and_free_orders"
+    with changed(split_laws, split_saved.replace(needle, needle.replace(b"1001", b"1002"), 1)):
+        st, out, err = hosts("test", "split_bytes", "--exact", split_exact)
+        assert st == 1 and err == b"" and split_exact.encode() in out and b"1 failed" in out, (st, out[:200], err[:200])
+    st, out, err = hosts("test", "split_bytes", "--exact", split_exact)
+    assert st == 0 and err == b"" and (b"pass executed " + split_exact.encode()) in out, (st, out[:200], err[:200])
+
     for path, data in ((ROOT / "compiler/hirsel-cli-args/dev_entry_probe.hirsel", b"fn probe() {}\n"),
+                       (ROOT / "core/core/string.hirsel", (ROOT / "core/core/string.hirsel").read_bytes() + b"\n"),
+                       (ROOT / "core/std/sha256.hirsel", (ROOT / "core/std/sha256.hirsel").read_bytes() + b"\n"),
+                       (ROOT / "core/front/cases/body/never-values.hirsel",
+                        (ROOT / "core/front/cases/body/never-values.hirsel").read_bytes() + b"\n"),
                        (ROOT / "docs/spec/language.md", (ROOT / "docs/spec/language.md").read_bytes() + b"\n"),
-                       (ROOT / "docs/COOKBOOK.md", None)):
+                       (ROOT / "docs/COOKBOOK.md", None),
+                       (ROOT / "crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg",
+                        (ROOT / "crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg").read_bytes() + b"\n")):
         with changed(path, data):
             refused(checkout("check", "hirsel-read-source"), b"stale")
         assert checkout("check", "hirsel-read-source") == accepted

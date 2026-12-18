@@ -36,7 +36,7 @@ def staged_dir() -> Path:
 
 INPUTS = (
     "compiler/**/*.hirsel", "compiler/**/hirsel.hcfg", "compiler/**/hirsel.lock",
-    "core/**/*.hirsel", "core/**/*.hcfg", "core/std/**",
+    "core/core/**/*.hirsel", "core/core/**/*.hcfg", "core/std/**", "core/front/cases/**",
     "docs/spec/**/*.md", "docs/index.md", "docs/PRIMER.md", "docs/FIRST-DAY.md", "docs/COOKBOOK.md",
     "tools/self-hosting/*", "tools/compiler_cycle/**/*.py", "tools/lib/*.py",
 )
