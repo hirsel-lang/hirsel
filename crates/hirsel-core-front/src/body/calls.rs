@@ -646,7 +646,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             if self.contains_callback(result) {
                 self.returned_descriptor(v, &g.anchors, vals);
             }
-            let mut fact = 0;
+            let mut fact = self.unwrapped_anchors(flags, &g.path, args);
             for &i in &g.anchors {
                 let argument = self.anchor_argument(args[i as usize]);
                 fact = self.anchors.union(fact, argument);

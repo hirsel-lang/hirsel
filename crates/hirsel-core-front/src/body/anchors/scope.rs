@@ -44,6 +44,20 @@ impl Cx<'_, '_, '_> {
         self.scope_slots.truncate(start);
     }
 
+    pub(in crate::body) fn unwrapped_anchors(
+        &mut self,
+        flags: u32,
+        path: &DefPath,
+        args: &[NodeId],
+    ) -> Fact {
+        if flags & crate::FN_CORE_UNWRAP == 0 {
+            return 0;
+        }
+        let subject = self.anchor_argument(args[0]);
+        let case = u32::from(path.0.modules == ["option"]);
+        self.anchors.project(subject, Component::Case(case, 0))
+    }
+
     pub(in crate::body) fn local_place_anchor(
         &mut self,
         fact: Fact,
