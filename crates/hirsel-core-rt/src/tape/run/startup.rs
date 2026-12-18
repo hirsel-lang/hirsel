@@ -380,9 +380,30 @@ pub(super) fn unwrapped(grant: Option<GrantKind>) -> bool {
     )
 }
 
-pub(super) fn unsupported(grant: Option<GrantKind>) -> Option<&'static str> {
+pub(super) unsafe fn unsupported(
+    input: &OsConfig,
+    req: &hirsel_rt_kernel::entry::Requirement,
+) -> Option<&'static str> {
     use GrantKind::*;
-    Some(match grant {
+    Some(match req.grant() {
+        Some(Cred) if req.index < input.cred_grants_len => {
+            // SAFETY: the generated launch table pins each source through admission.
+            let row = unsafe { &*input.cred_grants.add(req.index) };
+            // An unbound replay parameter gets its source from the validated tape header.
+            if row.iter().all(|field| field.len == 0) {
+                return None;
+            }
+            let bytes = unsafe { hirsel_rt_host::tls::view_bytes(&row[1]) };
+            if std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|text| hirsel_core_net::CredSource::parse(text).ok())
+                .as_ref()
+                .is_some_and(format::recordable_cred_source)
+            {
+                return None;
+            }
+            "credential source has no recording or replay contract"
+        }
         Some(Loader) => "Loader grant recording and replay are unavailable",
         Some(Compiler) => "Compiler grant recording and replay are unavailable",
         Some(TelemetrySource) => "the Telemetry Unit is outside every tape",

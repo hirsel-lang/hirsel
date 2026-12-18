@@ -37,7 +37,8 @@ pub mod verify;
 pub use arguments::Args;
 pub use blocks::{
     Blocks, Chooser, Grants, Header, HeaderTooLarge, ReadError, Stop, TAPE_ID_AT, TapeKind, block,
-    cred_snapshot, env_snapshot, net_snapshot, read_net_snapshot, run_route, seal, stream_block,
+    cred_snapshot, env_snapshot, net_snapshot, read_net_snapshot, recordable_cred_source,
+    run_route, seal, stream_block,
 };
 pub use exec::exec_snapshot_rules;
 pub use frames::{Decoder, Encoder};

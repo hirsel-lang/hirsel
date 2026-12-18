@@ -879,7 +879,7 @@ unsafe fn run_taped(
         };
         for i in 0..input.parameters_len {
             let req = &*input.parameters.add(i);
-            if let Some(reason) = startup::unsupported(req.grant()) {
+            if let Some(reason) = startup::unsupported(input, req) {
                 stopped(&mut run, reason);
                 return run.stop.unwrap_or(NOT_STARTED);
             }

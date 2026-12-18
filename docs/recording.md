@@ -21,7 +21,9 @@ below applies to that run. Its instruction count can differ from the ordinary bu
 
 Recording and replay check the full entry signature before opening a tape or
 reading a grant source. An unsupported grant refuses the whole launch, even
-when a supported secret source appears first. No entry runs.
+when a supported secret source appears first. No entry runs. Only sealed,
+IMDS and STS credential sources have a replay contract. A protected intake
+source is inadmissible in the launch, recorded header and unit snapshots.
 
 The root input boundary installs each launch provider before the first task
 runs. A recorded root admits the launch snapshot at that same point. Secret

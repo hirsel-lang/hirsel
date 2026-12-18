@@ -64,3 +64,20 @@ fn net_snapshot_distinguishes_public_udp_and_tls_client_rules() {
     empty.extend([2, 1, 0]);
     assert!(super::Header::decode(&empty).is_err());
 }
+
+#[test]
+fn credential_snapshots_require_a_replayable_source() {
+    use super::{GrantKind, Grants, capability_snapshot};
+    let fetch = b"\x01c\x04imds\x03mac";
+    let intake = b"\x01c\x0csynthetic-v1\x00";
+    let header = |bytes: &[u8]| Grants::decode(&[&[GrantKind::Cred as u8][..], bytes].concat());
+    let grants = header(fetch).unwrap();
+    assert_eq!(
+        grants.cred_grants,
+        [hirsel_core_net::CredGrant::parse("Cred:c=imds mac").unwrap()]
+    );
+    assert_eq!(super::cred_snapshot(&grants.cred_grants[0]).unwrap(), fetch);
+    assert!(capability_snapshot(GrantKind::Cred, fetch).is_ok());
+    assert!(header(intake).is_err());
+    assert!(capability_snapshot(GrantKind::Cred, intake).is_err());
+}

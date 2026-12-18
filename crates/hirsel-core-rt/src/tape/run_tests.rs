@@ -312,7 +312,31 @@ fn compiler_library_input_refuses_record_and_replay_before_entry() {
     let probe = std::fs::read_to_string(&stderr_path).unwrap();
     assert!(probe.contains("[secret] source file") && probe.contains("is empty"));
     input.parameters_len = requirements.len();
-    input.grant_mask |= GrantKind::Compiler.bit();
+    let credential = ["c", "synthetic-v1", ""].map(|text| View {
+        data: text.as_ptr(),
+        len: text.len(),
+    });
+    input.cred_grants = &credential;
+    input.cred_ops = &hirsel_rt_host::cred::hirsel_core_os_cred_ops;
+    input.cred_grants_len = 1;
+    let combined = [
+        hirsel_rt_kernel::entry::Requirement {
+            kind: GrantKind::Secret as u8,
+            index: 0,
+        },
+        hirsel_rt_kernel::entry::Requirement {
+            kind: GrantKind::Cred as u8,
+            index: 0,
+        },
+    ];
+    input.parameters = combined.as_ptr();
+    input.grant_mask = GrantKind::Secret.bit() | GrantKind::Cred.bit();
+    assert_eq!(run(&input, open, "intake", 0), NOT_STARTED);
+    assert!(!dir.path().join("intake").exists());
+    assert_eq!(run(&input, open, "missing", 1), 1);
+    input.cred_grants_len = 0;
+    input.parameters = requirements.as_ptr();
+    input.grant_mask = GrantKind::Secret.bit() | GrantKind::Compiler.bit();
     assert_eq!(run(&input, open, "combined", 0), NOT_STARTED);
     assert!(!dir.path().join("combined").exists());
     input.secret_grants_len = 0;
@@ -326,6 +350,8 @@ fn compiler_library_input_refuses_record_and_replay_before_entry() {
     assert_eq!(
         &std::fs::read_to_string(stderr_path).unwrap()[probe.len()..],
         concat!(
+            "tape: credential source has no recording or replay contract\n",
+            "replay: credential source has no recording or replay contract\n",
             "tape: Compiler grant recording and replay are unavailable\n",
             "tape: Compiler grant recording and replay are unavailable\n",
             "replay: Compiler grant recording and replay are unavailable\n"

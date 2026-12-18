@@ -284,7 +284,15 @@ pub fn env_snapshot(env: &EnvSnapshot) -> Result<Vec<u8>, HeaderTooLarge> {
     Ok(out)
 }
 
+pub fn recordable_cred_source(source: &hirsel_core_net::CredSource) -> bool {
+    use hirsel_core_net::CredSource::*;
+    matches!(source, Sealed(_) | Imds(_) | Sts(_))
+}
+
 pub fn cred_snapshot(grant: &hirsel_core_net::CredGrant) -> Result<Vec<u8>, HeaderTooLarge> {
+    if !recordable_cred_source(grant.source()) {
+        return Err(HeaderTooLarge);
+    }
     let source = grant.source().text();
     let policy = grant.policy().text();
     let mut out = Vec::new();
@@ -330,15 +338,22 @@ fn read_secret_grants(c: &mut Cursor<'_>) -> Result<Vec<hirsel_core_net::SecretG
     Ok(grants)
 }
 
+fn read_cred(c: &mut Cursor<'_>) -> Result<hirsel_core_net::CredGrant, Corrupt> {
+    let mut field = || std::str::from_utf8(c.bytes()?).map_err(|_| Corrupt);
+    let grant =
+        hirsel_core_net::CredGrant::new(field()?, field()?, field()?).map_err(|_| Corrupt)?;
+    recordable_cred_source(grant.source())
+        .then_some(grant)
+        .ok_or(Corrupt)
+}
+
 fn read_cred_grants(c: &mut Cursor<'_>) -> Result<Vec<hirsel_core_net::CredGrant>, Corrupt> {
     let mut grants = Vec::<hirsel_core_net::CredGrant>::new();
     while !c.done() {
         if c.u8()? != CRED_KIND {
             return Err(Corrupt);
         }
-        let mut field = || std::str::from_utf8(c.bytes()?).map_err(|_| Corrupt);
-        let grant =
-            hirsel_core_net::CredGrant::new(field()?, field()?, field()?).map_err(|_| Corrupt)?;
+        let grant = read_cred(c)?;
         if grants
             .iter()
             .any(|old| old.parameter() == grant.parameter())
@@ -760,8 +775,7 @@ pub(super) fn capability_snapshot(kind: GrantKind, bytes: &[u8]) -> Result<(), C
             read_env(&mut c)?;
         }
         GrantKind::Cred => {
-            let mut field = || std::str::from_utf8(c.bytes()?).map_err(|_| Corrupt);
-            hirsel_core_net::CredGrant::new(field()?, field()?, field()?).map_err(|_| Corrupt)?;
+            read_cred(&mut c)?;
         }
         GrantKind::Dir | GrantKind::Stdout | GrantKind::Stderr | GrantKind::Stdin => {
             if c.u8()? > 1 {
