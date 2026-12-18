@@ -24,6 +24,7 @@ pub type Program {
     need: List[u8],
     unwind: bool,
     connections: bool,
+    probe_keys: Map[u64, Inline[u32, 8]],
     admission: Result[(), String]
 }
 
@@ -38,6 +39,7 @@ fn blank() -> Program {
         need: list.new(),
         unwind: false,
         connections: false,
+        probe_keys: map.new(),
         admission: Ok(()),
     )
 }
@@ -295,6 +297,57 @@ fn build(
     Ok(())
 }
 
+type Probe {
+    caller: u64,
+    body: Option[Inline[u32, 8]],
+    words: List[(u32, u64)],
+    callees: List[u64]
+}
+
+pub opaque type Probes {
+    context: Option[(bool, Inline[u32, 8])],
+    counts: List[u64],
+    rows: List[Probe],
+    lowered: u64,
+    reused: u64
+}
+
+pub fn probes() -> Probes {
+    Probes(context: None, counts: list.new(), rows: list.new(), lowered: 0, reused: 0)
+}
+
+pub fn probe_work(rows: Probes) -> (u64, u64) {
+    (rows.lowered, rows.reused)
+}
+
+fn observe(
+    m: source.syntax.Module,
+    c: check.Checked,
+    i: u64,
+    mut p: Program,
+    body: Option[Inline[u32, 8]],
+) -> Probe {
+    let probe = lowered(m, c, i, true, mut p)
+    // Each probe starts with no helpers. Their numbers never enter the work queue.
+    p.helpers = list.new()
+    let mut callees: List[u64] = list.new()
+    let Ok(b) = probe else {
+        return Probe(caller: i, body: None, words: list.new(), callees: take callees)
+    }
+    let words = agreed(b, words(m, c, c.signatures[i].result))
+    if list.is_empty(words) {
+        for k in 0u64 .. list.len(b.calls) {
+            if let ir.Direct(f) = b.calls[k].callee {
+                let callee: u64 = int.widen(f)
+                if callee < list.len(c.signatures) {
+                    list.push(mut callees, callee)
+                }
+            }
+        }
+    }
+    Probe(caller: i, body: body, words: take words, callees: take callees)
+}
+
 /// The `known` result words of every function of a checked module, with no helpers yet.
 /// A function qualifies when only direct calls in this module reach it and its result is
 /// below the size whose words travel by address. Its body is
@@ -302,6 +355,19 @@ fn build(
 /// known when at most two words remain to return. A function whose callee becomes known
 /// later is lowered again, since rebuilt constants can reach its own returns.
 pub fn program(m: source.syntax.Module, c: check.Checked) -> Program {
+    let mut next = probes()
+    let mut marks = check.type_marks(c)
+    planned(m, c, None, probes(), mut next, mut marks)
+}
+
+pub fn planned(
+    m: source.syntax.Module,
+    c: check.Checked,
+    context: Option[(bool, Inline[u32, 8])],
+    previous: Probes,
+    mut current: Probes,
+    mut marks: check.TypeMarks,
+) -> Program {
     let n = list.len(c.signatures)
     let mut p = blank()
     p.admission = admission(m, c)
@@ -338,29 +404,40 @@ pub fn program(m: source.syntax.Module, c: check.Checked) -> Program {
             list.push(mut queue, i)
         }
     }
+    current = probes()
+    if let Error(_) = view p.admission { return take p }
+    // Finalizers can read bodies outside the resolved function. Bound retained
+    // observations to the initial queue even if recursion keeps adding work.
+    let limit = if context != None && !p.unwind { list.len(queue) } else { 0u64 }
+    if limit > 0 {
+        current.context = context
+        current.counts = clone(p.header_counts)
+    }
+    let mut same = limit > 0 && previous.context == context && previous.counts == p.header_counts
     let mut next = 0u64
     while next < list.len(queue) {
         let i = queue[next]
-        next += 1
         queued[i] = false
-        let probe = lowered(m, c, i, true, mut p)
-        p.helpers = list.new()
-        let Ok(b) = probe else {
-            continue
+        let key = if next < limit { check.resolved_body(m, c, i, mut marks) } else { None }
+        if let Some(d) = key { map.insert(mut p.probe_keys, i, d) }
+        // Every probe starts with the same known words as before until
+        // a caller or its inferred words differ. Recompute the suffix then.
+        same = same && next < list.len(previous.rows) && previous.rows[next].caller == i
+        let row = if same && key != None && previous.rows[next].body == key {
+            current.reused += 1
+            clone(previous.rows[next])
+        } else {
+            current.lowered += 1
+            observe(m, c, i, mut p, key)
         }
-        let words = agreed(b, words(m, c, c.signatures[i].result))
-        if list.len(words) == 0 {
-            for k in 0u64 .. list.len(b.calls) {
-                if let ir.Direct(f) = b.calls[k].callee {
-                    let callee: u64 = int.widen(f)
-                    if callee < n && open[callee] {
-                        list.push(mut users[callee], i)
-                    }
-                }
-            }
-            continue
+        same = same && previous.rows[next].words == row.words
+        for callee in row.callees {
+            if open[callee] { list.push(mut users[callee], i) }
         }
-        p.known[i] = words
+        if !list.is_empty(row.words) { p.known[i] = clone(row.words) }
+        if next < limit { list.push(mut current.rows, take row) }
+        next += 1
+        if list.is_empty(p.known[i]) { continue }
         open[i] = false
         let waiting = replace(mut users[i], list.new())
         for k in 0u64 .. list.len(waiting) {
