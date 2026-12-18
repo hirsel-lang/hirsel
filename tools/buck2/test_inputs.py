@@ -16,7 +16,7 @@ TEST_NATIVE_FILES = {
     "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
     "HIRSEL_PROF_HELPER": "//:hirsel-prof-bin-hirsel-prof",
     "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic",
-    "HIRSEL_RUNTIME_LAUNCHER": "//:hirsel-distribution-bin-hirsel-launcher",
+    "HIRSEL_RUNTIME_LAUNCHER": "//:hirsel-cli-bin-hirsel",
     "HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
     "HIRSEL_ENGINE_FREE_WORKER": "//:hirsel-worker-bin-hirsel-worker",
 }
@@ -63,7 +63,6 @@ TEST_FILES_ENV = {
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
         "HIRSEL_PROF_HELPER": "//:hirsel-prof-bin-hirsel-prof",
         "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic",
-        "HIRSEL_RUNTIME_LAUNCHER": "//:hirsel-distribution-bin-hirsel-launcher",
         "HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
     },
     "hirsel-test-runner-unittest": {
