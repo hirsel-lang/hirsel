@@ -181,15 +181,25 @@
     mov rdi, rax
     mov rsi, [r15]
     mov rcx, r12
-.Lcopy:
-    test rcx, rcx
+    # Copy whole words then trailing bytes; the first borrow restores 0..7.
+    jmp .Lcopy_check
+.Lcopy_word:
+    mov rax, [rsi]
+    mov [rdi], rax
+    add rsi, 8
+    add rdi, 8
+.Lcopy_check:
+    sub rcx, 8
+    jae .Lcopy_word
+    add rcx, 8
     je .Lrelease
-    movzx rdx, byte ptr [rsi]
-    mov [rdi], dl
-    add rdi, 1
+.Lcopy_tail:
+    movzx eax, byte ptr [rsi]
+    mov [rdi], al
     add rsi, 1
+    add rdi, 1
     sub rcx, 1
-    jmp .Lcopy
+    jne .Lcopy_tail
 .Lrelease:
     mov rdi, [r15]
     release

@@ -118,3 +118,174 @@ fn template_update(
     }
     Ok(())
 }
+
+// Hash full 64-byte blocks directly from `data` and only pad the final 0..63 bytes.
+pub fn digest_bytes(data: Bytes) -> Inline[u32, 8] {
+    let mut h: Digest = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]
+    let len = list.len(data)
+    let full = len / 64
+    if full > 0 { sha256.blocks(mut h, data, 0, full) }
+    let rem = len - full * 64
+    let tail_len = if rem < 56 { 64u64 } else { 128u64 }
+    let mut tail: Bytes = list.with_capacity(tail_len)
+    if rem > 0 { list.append(mut tail, list.slice(data, full * 64, len)) }
+    list.push(mut tail, 0x80u8)
+    while list.len(tail) < tail_len - 8 { list.push(mut tail, 0u8) }
+    let bits = len * 8
+    for i in 0u64 .. 8 { list.push(mut tail, int.truncate(bits >> ((7 - i) * 8))) }
+    sha256.blocks(mut h, tail, 0, tail_len / 64)
+    h
+}
+
+// Header state preserved across generic instantiation rounds of one read.
+// Instantiation only appends concrete items, so once `round_headers` finishes
+// without requesting an instance (and outside diagnostic inspection), existing
+// declarations, field types, and function signatures stay valid.
+type HeaderCache {
+    type_ids: Map[String, u32],
+    declarations: Map[(u32, String), TypeDecl],
+    scoped_sums: List[u32],
+    field_ty: List[u32],
+    signatures: List[Signature],
+    records: u64,
+    sums: u64,
+    functions: u64,
+    entry: Option[u32],
+    has_compact: bool,
+    settled: bool
+}
+
+fn no_headers() -> HeaderCache {
+    HeaderCache(
+        type_ids: map.new(), declarations: map.new(), scoped_sums: list.new(),
+        field_ty: list.new(), signatures: list.new(),
+        records: 0, sums: 0, functions: 0, entry: None, has_compact: false, settled: false,
+    )
+}
+
+fn save_headers(mut headers: HeaderCache, mut c: Ctx) {
+    headers.type_ids = replace(mut c.type_ids, map.new())
+    if headers.settled {
+        headers.declarations = replace(mut c.declarations, map.new())
+        headers.scoped_sums = replace(mut c.generic.scoped_sums, list.new())
+        headers.field_ty = replace(mut c.field_ty, list.new())
+        list.truncate(mut c.signatures, headers.functions)
+        headers.signatures = replace(mut c.signatures, list.new())
+    }
+}
+
+// Collect body node indices in `walk_expr` order without passing `Ctx`,
+// `RevIndex`, or `DepCollector` on warm cache hits where `resolve` is false.
+fn empty_body_nodes(
+    m: source.syntax.Module, c: Ctx, idx: RevIndex, i: u64,
+    f: source.syntax.Function, structure: Digest,
+) -> BodyNodes {
+    let mut arguments: List[Inline[u32, 8]] = list.new()
+    if i >= c.generic.functions {
+        if let Some((_, args)) = instanced(c, GENERIC_FUNCTION, int.narrow(i)) {
+            for arg in args {
+                let name = canonical_type_key(m, c, idx.owners, arg, 1)
+                list.push(mut arguments, digest_bytes(string.as_bytes(name)))
+            }
+        }
+    }
+    BodyNodes(
+        arguments: take arguments, structure: structure, first_token: token_of(m, f.body),
+        formats: list.new(), exprs: list.new(), stmts: list.new(),
+        pats: list.new(), pat_fields: list.new(), args: list.new(),
+    )
+}
+
+fn walk_pat_nodes(m: source.syntax.Module, mut nodes: BodyNodes, p: source.syntax.PatId) {
+    list.push(mut nodes.pats, p.index)
+    match source.syntax.pattern_of(m, p) {
+        Wild(..) | Bind(..) | Scalar(..) | ScalarRange(..) => {}
+        Ctor(fields: r, ..) | Alt(items: r) | TuplePattern(items: r, ..) => {
+            for i in low(r) .. high(r) {
+                list.push(mut nodes.pat_fields, int.narrow(i))
+                walk_pat_nodes(m, mut nodes, m.pat_fields[i].pattern)
+            }
+        }
+    }
+}
+
+fn walk_expr_nodes(m: source.syntax.Module, mut nodes: BodyNodes, e: source.syntax.ExprId) {
+    list.push(mut nodes.exprs, e.index)
+    let row = source.syntax.expr(m, e)
+    if let Format(fields: fields, token: token) = row {
+        list.push(mut nodes.formats, (e.index, fields, token))
+    }
+    match row {
+        Literal(..) | Name(..) | Unit(..) | Continue(..) | SizeOf(..) => {}
+        Unary(operand: x, ..) | Try(value: x, ..) | Moved(operand: x, ..)
+        | Entered(body: x, ..) | Field(base: x, ..) | Repeat(value: x, ..)
+        | Ascribe(value: x, ..) | Explicit(callee: x, ..) | Closure(body: x, ..)
+        | RegionBlock(body: x, ..) => walk_expr_nodes(m, mut nodes, x),
+        Binary(left: l, right: r, ..) | Index(base: l, index: r, ..)
+        | Interval(low: l, high: r, ..) | Bound(size: l, body: r, ..)
+        | StepBound(size: l, body: r, ..) | TryMap(value: l, mapper: r, ..) => {
+            walk_expr_nodes(m, mut nodes, l)
+            walk_expr_nodes(m, mut nodes, r)
+        }
+        Call(callee: f, args: r, ..) | Update(source: f, fields: r, ..) => {
+            walk_expr_nodes(m, mut nodes, f)
+            for i in low(r) .. high(r) {
+                list.push(mut nodes.args, int.narrow(i))
+                walk_expr_nodes(m, mut nodes, m.args[i].value)
+            }
+        }
+        If(condition: x, yes: y, no: n, ..) => {
+            walk_expr_nodes(m, mut nodes, x)
+            walk_expr_nodes(m, mut nodes, y)
+            if let Some(o) = n { walk_expr_nodes(m, mut nodes, o) }
+        }
+        Block(stmts: r, tail: tl, ..) => {
+            for i in low(r) .. high(r) {
+                list.push(mut nodes.stmts, int.narrow(i))
+                match m.stmts[i] {
+                    Let(value: v, ..) | Eval(v) => walk_expr_nodes(m, mut nodes, v),
+                    Assign(target: tg, value: v, ..) => {
+                        walk_expr_nodes(m, mut nodes, tg)
+                        walk_expr_nodes(m, mut nodes, v)
+                    }
+                }
+            }
+            if let Some(x) = tl { walk_expr_nodes(m, mut nodes, x) }
+        }
+        Return(value: v, ..) | Break(value: v, ..) => {
+            if let Some(x) = v { walk_expr_nodes(m, mut nodes, x) }
+        }
+        Loop(body: b, limit: l, ..) => {
+            if let Some(x) = l { walk_expr_nodes(m, mut nodes, x) }
+            walk_expr_nodes(m, mut nodes, b)
+        }
+        While(condition: x, body: b, limit: l, ..) => {
+            if let Some(v) = l { walk_expr_nodes(m, mut nodes, v) }
+            walk_expr_nodes(m, mut nodes, x)
+            walk_expr_nodes(m, mut nodes, b)
+        }
+        For(pattern: pt, iter: it, body: b, ..) => {
+            walk_expr_nodes(m, mut nodes, it)
+            walk_pat_nodes(m, mut nodes, pt)
+            walk_expr_nodes(m, mut nodes, b)
+        }
+        Match(subject: s, arms: r, ..) => {
+            walk_expr_nodes(m, mut nodes, s)
+            for i in low(r) .. high(r) {
+                let arm = m.arms[i]
+                walk_pat_nodes(m, mut nodes, arm.pattern)
+                if let Some(g) = arm.guard { walk_expr_nodes(m, mut nodes, g) }
+                walk_expr_nodes(m, mut nodes, arm.body)
+            }
+        }
+        Elements(items: r, ..) | Format(fields: r, ..) | Tuple(items: r, ..) => {
+            for i in low(r) .. high(r) {
+                list.push(mut nodes.args, int.narrow(i))
+                walk_expr_nodes(m, mut nodes, m.args[i].value)
+            }
+        }
+    }
+}

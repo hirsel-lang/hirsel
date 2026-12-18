@@ -167,9 +167,7 @@ fn check_declarations(m: source.syntax.Module) -> Result[(), Refusal] {
         if signature_only(f) && m.units[int.widen(f.unit)].package > STD_PACKAGE {
             return Error(refuse(m, f.name, "construct outside the source subset"))
         }
-        if f.secret_fn {
-            secret_declaration(m, f)?
-        }
+        if f.secret_fn { secret_declaration(m, f)? }
         if f.private_kernel && (!signature_only(f) || f.generics.len > 0) {
             return Error(refuse(m, f.name, PRIVATE_KERNEL))
         }
@@ -188,43 +186,33 @@ pub fn check_entry(mut m: source.syntax.Module, selected: Option[MemberEntry]) -
     let mut tys: List[types.TypeRow] = list.new()
     list.fill(mut tys, types.FIRST_COMPOSITE, types.Fixed)
     let mut generic = no_instances()
+    let mut headers = no_headers()
     loop {
-        let mut c = context(
-            m,
-            replace(mut tys, list.new()),
-            replace(mut generic, no_instances()),
-            own,
-        )
-        let outcome = round(m, mut c, schemas, selected)
+        let mut c = context(m, replace(mut tys, list.new()), replace(mut generic, no_instances()), own, mut headers)
+        let outcome = round(m, mut c, schemas, selected, mut headers)
         if !requested(c) {
             let (entry, local_base) = outcome?
             return Ok(finish(take c, entry, take local_base, selected))
         }
         instantiate(mut m, mut c.generic.instances)?
+        save_headers(mut headers, mut c)
         tys = replace(mut c.tys, list.new())
         generic = replace(mut c.generic.instances, no_instances())
     }
 }
 
 fn context(
-    m: source.syntax.Module,
-    take tys: List[types.TypeRow],
-    take generic: Instances,
-    own: (u64, u64, u64),
+    m: source.syntax.Module, take tys: List[types.TypeRow], take generic: Instances,
+    own: (u64, u64, u64), mut headers: HeaderCache,
 ) -> Ctx {
     let n = source.syntax.expr_count(m)
-    // Keep instance type identities stable across rounds without scanning all
-    // earlier specializations on each reference.
-    let mut ids: Map[String, u32] = map.new()
-    for i in types.FIRST_COMPOSITE .. list.len(tys) {
-        map.insert(mut ids, types.row_key(tys[i]), int.narrow(i))
-    }
+    let settled = headers.settled
     let mut c = Ctx(
         inspection: no_inspection(),
         standard_codec: supplied_codec(m),
         tys: take tys,
-        type_ids: take ids,
-        declarations: map.new(),
+        type_ids: replace(mut headers.type_ids, map.new()),
+        declarations: if settled { replace(mut headers.declarations, map.new()) } else { map.new() },
         types: list.new(),
         formats: map.new(),
         kind: list.new(),
@@ -238,11 +226,11 @@ fn context(
         local_mut: list.new(),
         local_view: list.new(),
         scope: Scope(names: list.new(), locals: list.new()),
-        field_ty: list.new(),
+        field_ty: if settled { replace(mut headers.field_ty, list.new()) } else { list.new() },
         const_ty: list.new(),
         const_bits: list.new(),
         const_state: list.new(),
-        signatures: list.new(),
+        signatures: if settled { replace(mut headers.signatures, list.new()) } else { list.new() },
         pat_ty: list.new(),
         pat_kind: list.new(),
         pat_target: list.new(),
@@ -289,7 +277,7 @@ fn context(
             functions: own.0,
             records: own.1,
             sums: own.2,
-            scoped_sums: list.new(),
+            scoped_sums: if settled { replace(mut headers.scoped_sums, list.new()) } else { list.new() },
         ),
     )
     list.fill(mut c.types, n, types.NO_TYPE)
@@ -299,7 +287,11 @@ fn context(
     list.fill(mut c.inline_builders, list.len(m.functions), false)
     list.fill(mut c.bits, n, 0)
     list.fill(mut c.binds, list.len(m.stmts), NONE)
-    list.fill(mut c.field_ty, list.len(m.fields), types.NO_TYPE)
+    if settled {
+        for _ in list.len(c.field_ty) .. list.len(m.fields) { list.push(mut c.field_ty, types.NO_TYPE) }
+    } else {
+        list.fill(mut c.field_ty, list.len(m.fields), types.NO_TYPE)
+    }
     list.fill(mut c.const_ty, list.len(m.constants), types.NO_TYPE)
     list.fill(mut c.const_bits, list.len(m.constants), 0)
     list.fill(mut c.const_state, list.len(m.constants), 0)
@@ -475,26 +467,27 @@ fn compact_extent(
 
 // One round of checking declarations, signatures and constants.
 fn round_headers(
-    m: source.syntax.Module,
-    mut c: Ctx,
-    schemas: List[source.syntax.Range],
-    selected: Option[MemberEntry],
+    m: source.syntax.Module, mut c: Ctx, schemas: List[source.syntax.Range],
+    selected: Option[MemberEntry], mut headers: HeaderCache,
 ) -> Result[(Option[u32], u64), Refusal] {
-    type_names(m, mut c)?
-    extension_members(m)?
-    validation_hooks(m, c.generic.records)?
-    for i in 0u64 .. c.generic.records {
-        known_bounds(m, m.records[i].generics)?
-    }
-    for i in 0u64 .. c.generic.sums {
-        known_bounds(m, m.sums[i].generics)?
-        if m.sums[i].is_scoped {
-            list.push(mut c.generic.scoped_sums, int.narrow(i))
+    let settled = headers.settled
+    headers.settled = false
+    let (start_rec, start_sum, start_fn) = if settled {
+        (headers.records, headers.sums, headers.functions)
+    } else {
+        type_names(m, mut c)?
+        extension_members(m)?
+        validation_hooks(m, c.generic.records)?
+        for i in 0u64 .. c.generic.records { known_bounds(m, m.records[i].generics)? }
+        for i in 0u64 .. c.generic.sums {
+            known_bounds(m, m.sums[i].generics)?
+            if m.sums[i].is_scoped { list.push(mut c.generic.scoped_sums, int.narrow(i)) }
         }
+        finite_instances(m, c.generic.records, c.generic.sums)?
+        (0u64, 0u64, 0u64)
     }
-    finite_instances(m, c.generic.records, c.generic.sums)?
     let mut sizes: List[Extent] = list.new()
-    for i in 0u64 .. list.len(m.records) {
+    for i in start_rec .. list.len(m.records) {
         let r = m.records[i]
         if r.compact != source.syntax.NO_TOKEN {
             if r.generics.len > 0 || r.bounds.len > 0 || r.is_resource || r.is_scoped || r.via != None {
@@ -559,7 +552,7 @@ fn round_headers(
         enter_item(m, mut c, GENERIC_RECORD, int.narrow(i))
         fields(m, mut c, r.unit, r.fields, r.is_scoped)?
     }
-    for i in 0u64 .. list.len(m.sums) {
+    for i in start_sum .. list.len(m.sums) {
         let x = m.sums[i]
         if x.compact != source.syntax.NO_TOKEN {
             if x.generics.len > 0 || x.bounds.len > 0 || x.is_scoped || x.via != None {
@@ -609,26 +602,23 @@ fn round_headers(
         }
     }
     leave_items(mut c)
-    for i in 0u64 .. list.len(m.records) {
-        if m.records[i].generics.len > 0 || m.records[i].compact != source.syntax.NO_TOKEN {
-            continue
-        }
+    for i in start_rec .. list.len(m.records) {
+        if m.records[i].generics.len > 0 || m.records[i].compact != source.syntax.NO_TOKEN { continue }
         let t = intern(mut c, types.RecordOf(int.narrow(i)))
         if !types.sized(m, c.tys, c.field_ty, t, 0) {
             return Error(refuse(m, m.records[i].name, "type contains itself"))
         }
     }
-    for i in 0u64 .. list.len(m.sums) {
-        if m.sums[i].generics.len > 0 || m.sums[i].compact != source.syntax.NO_TOKEN {
-            continue
-        }
+    for i in start_sum .. list.len(m.sums) {
+        if m.sums[i].generics.len > 0 || m.sums[i].compact != source.syntax.NO_TOKEN { continue }
         let t = intern(mut c, types.SumOf(int.narrow(i)))
         if !types.sized(m, c.tys, c.field_ty, t, 0) {
             return Error(refuse(m, m.sums[i].name, "type contains itself"))
         }
     }
     c.declaring = false
-    for i in 0u64 .. c.generic.records {
+    if !settled {
+        for i in 0u64 .. c.generic.records {
         let r = m.records[i]
         if let Some(via) = r.via {
             let owner = intern(mut c, types.RecordOf(int.narrow(i)))
@@ -688,6 +678,7 @@ fn round_headers(
             }
         }
     }
+    }
     let waiting = replace(mut c.generic.bound_at, list.new())
     for i in 0u64 .. list.len(waiting) {
         let (at, t, k) = waiting[i]
@@ -705,7 +696,7 @@ fn round_headers(
         let at = c.inline_at[i]
         inline_element(m, c, at.0, at.1)?
     }
-    for i in 0u64 .. list.len(m.records) {
+    for i in start_rec .. list.len(m.records) {
         let at = m.records[i].plain
         if at != source.syntax.NO_TOKEN && m.records[i].generics.len == 0 {
             let t = intern(mut c, types.RecordOf(int.narrow(i)))
@@ -714,7 +705,7 @@ fn round_headers(
             }
         }
     }
-    for i in 0u64 .. list.len(m.sums) {
+    for i in start_sum .. list.len(m.sums) {
         let at = m.sums[i].plain
         if at != source.syntax.NO_TOKEN && m.sums[i].generics.len == 0 {
             let t = intern(mut c, types.SumOf(int.narrow(i)))
@@ -723,10 +714,11 @@ fn round_headers(
             }
         }
     }
-    for i in 0u64 .. c.generic.records {
-        let r = m.records[i]
-        declared_fields(m, mut c, r.unit, r.generics, r.fields, r.bounds, r.via != None, r.is_scoped)?
-    }
+    if !settled {
+        for i in 0u64 .. c.generic.records {
+            let r = m.records[i]
+            declared_fields(m, mut c, r.unit, r.generics, r.fields, r.bounds, r.via != None, r.is_scoped)?
+        }
     for i in 0u64 .. c.generic.sums {
         let x = m.sums[i]
         let vs = schemas[i]
@@ -756,31 +748,33 @@ fn round_headers(
         }
         checked_alias(m, mut c, i)?
     }
+    }
     let units = program_units(m)
-    let mut entry: Option[u32] = if let Some(e) = selected {
+    let has_compact = if settled { headers.has_compact } else { !list.is_empty(sizes) }
+    let mut entry: Option[u32] = if settled { headers.entry } else if let Some(e) = selected {
         if e.row == NONE { None } else { Some(e.row) }
     } else { None }
-    for i in 0u64 .. list.len(m.functions) {
+    for i in start_fn .. list.len(m.functions) {
         let f = m.functions[i]
-        if i < c.generic.functions && function_in(m, f.unit, f.name) != Some(int.narrow(i)) {
-            return Error(refuse(m, f.name, "function defined twice"))
-        }
+        if i < c.generic.functions && function_in(m, f.unit, f.name) != Some(int.narrow(i)) { return Error(refuse(m, f.name, "function defined twice")) }
         if f.generics.len > 0 && !f.codec_value {
             list.push(mut c.signatures, Signature(params: list.new(), modes: list.new(), result: types.UNIT))
             continue
         }
-        let sig = checked_header(m, mut c, i, !list.is_empty(sizes))?
-        if selected == None && f.unit + 1 == units && spelled(m, f.name, "main") {
-            entry = Some(int.narrow(i))
-        }
+        let sig = checked_header(m, mut c, i, has_compact)?
+        if selected == None && f.unit + 1 == units && spelled(m, f.name, "main") { entry = Some(int.narrow(i)) }
         list.push(mut c.signatures, take sig)
     }
     leave_items(mut c)
+    if !c.inspection.enabled && !requested(c) {
+        headers.settled = true; headers.records = list.len(m.records); headers.sums = list.len(m.sums)
+        headers.functions = list.len(m.functions); headers.entry = entry; headers.has_compact = has_compact
+    }
     for k in 0u64 .. list.len(m.constants) {
         let def = m.constants[k]
-        if let Some(first) = constant_in(m, def.unit, def.name) {
-            if int.widen(first) != k {
-                return Error(refuse(m, def.name, "constant defined twice"))
+        if !settled {
+            if let Some(first) = constant_in(m, def.unit, def.name) {
+                if int.widen(first) != k { return Error(refuse(m, def.name, "constant defined twice")) }
             }
         }
         if !toolchain_constant(m, def) {
@@ -917,9 +911,10 @@ pub fn signature_only(f: source.syntax.Function) -> bool {
 
 // One round of checking every item; the entry and the first local of each function.
 fn round(
-    m: source.syntax.Module, mut c: Ctx, schemas: List[source.syntax.Range], selected: Option[MemberEntry],
+    m: source.syntax.Module, mut c: Ctx, schemas: List[source.syntax.Range],
+    selected: Option[MemberEntry], mut headers: HeaderCache,
 ) -> Result[(Option[u32], List[u32]), Refusal] {
-    let (entry, constant_end) = round_headers(m, mut c, schemas, selected)?
+    let (entry, constant_end) = round_headers(m, mut c, schemas, selected, mut headers)?
     let mut local_base: List[u32] = list.new()
     for i in 0u64 .. list.len(m.functions) {
         let f = m.functions[i]
