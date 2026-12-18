@@ -125,3 +125,198 @@ fn cell_body(
     }
     Ok(old)
 }
+
+// CONC-17, single-task nonblocking subset. Both endpoints own the same
+// allocation. The four header words are capacity, head, length and whether
+// the peer has closed. No client duplication, waiting or cross-unit access.
+// Each slot holds a u32 or a Client[u32], both with zero content charge.
+const CONN_CAP: u32 = 0
+const CONN_HEAD: u32 = 1
+const CONN_LEN: u32 = 2
+const CONN_CLOSED: u32 = 3
+const CONN_DATA: u32 = 4
+
+fn local_connection(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower,
+    e: source.syntax.ExprId, args: source.syntax.Range, kind: u8,
+) -> Result[Values, String] {
+    let unsupported = "library call outside the native subset"
+    let first = m.args[check.low(args)]
+    if kind == check.CONNECTION_NEW {
+        let Some((ok, _)) = result_parts(c, type_at(c, e)) else { return refuse(m, e, take unsupported) }
+        let pair = types.items(c.tys, ok)
+        let types.ClientOf(item) = c.tys[int.widen(pair[0])] else { return refuse(m, e, take unsupported) }
+        if !connection_word(c, item) { return refuse(m, e, take unsupported) }
+        let cap = one(sub(m, c, mut l, first.value)?)
+        if l.cur == None { return Ok(None) }
+        let room = one(sub(m, c, mut l, m.args[check.low(args) + 1].value)?)
+        if l.cur == None { return Ok(None) }
+        return Ok(Some(new_connection(mut l, cap, room, if item == types.U32 { 4 } else { 8 })))
+    }
+    if first.mode == source.syntax.TAKE { return refuse(m, e, take unsupported) }
+    match c.tys[int.widen(type_at(c, first.value))] {
+        types.ClientOf(item) if kind == check.HANDLE_TAKE && connection_word(c, item) => {
+            let tx = one(sub(m, c, mut l, first.value)?)
+            if l.cur == None { return Ok(None) }
+            let x = one(owned_value(m, c, mut l, m.args[check.low(args) + 1].value)?)
+            if l.cur == None { return Ok(None) }
+            Ok(Some(offer_connection(mut l, tx, x)))
+        },
+        types.InboxOf(item) if kind == check.HANDLE_CALL && connection_word(c, item) => {
+            let rx = one(sub(m, c, mut l, first.value)?)
+            if l.cur == None { return Ok(None) }
+            Ok(Some(poll_connection(mut l, rx)))
+        },
+        _ => refuse(m, e, take unsupported),
+    }
+}
+
+fn new_connection(mut l: Lower, cap: ir.ValueId, room: ir.ValueId, width: u64) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let unit = constant(mut l, 1)
+    let valid = compare(mut l, ir.Ne, types.U64, cap, zero)
+    inline_bounds(mut l, valid)
+    let size = constant(mut l, width)
+    let slots = saturating(mut l, source.syntax.MUL, types.U64, cap, size)
+    let base = constant(mut l, 64)
+    let fixed = saturating(mut l, source.syntax.ADD, types.U64, slots, base)
+    let charge = saturating(mut l, source.syntax.ADD, types.U64, fixed, room)
+    let cap_limit = constant(mut l, 4194304)
+    let byte_limit = constant(mut l, 1099511627776)
+    let too_many = compare(mut l, ir.Ge, types.U64, cap, cap_limit)
+    let too_large = compare(mut l, ir.Ge, types.U64, room, byte_limit)
+    let invalid = wrap(mut l, ir.BitOr, too_many, too_large)
+    let used = limit_word(mut l)
+    let max = constant(mut l, 18446744073709551615)
+    let left = wrap(mut l, ir.BitXor, used, max)
+    let available = select(mut l, invalid, zero, left)
+    let denied = compare(mut l, ir.Gt, types.U64, charge, available)
+    let bad = block(mut l, 0)
+    let make = block(mut l, 0)
+    let done = block(mut l, 3)
+    branch(mut l, denied, bad, make)
+    l.cur = Some(bad)
+    jump(mut l, done, [unit, charge, available])
+    l.cur = Some(make)
+    let header = constant(mut l, int.widen(CONN_DATA))
+    let words = wrap(mut l, ir.Add, cap, header)
+    let eight = constant(mut l, 8)
+    let bytes_needed = wrap(mut l, ir.Mul, words, eight)
+    let outer = l.fail
+    l.fail = Some(ir.BlockId(id: bad))
+    let q = one(runtime(mut l, "map_alloc", [bytes_needed, charge], 1, true))
+    l.fail = outer
+    store_words(mut l, q, 0, [cap, zero, zero, zero])
+    jump(mut l, done, [zero, q, q])
+    l.cur = Some(done)
+    params_of(l, done)
+}
+
+// Head is below cap and offset is at most cap, so one subtraction wraps the ring.
+fn connection_index(mut l: Lower, q: ir.ValueId, offset: ir.ValueId) -> ir.ValueId {
+    let head = read_word(mut l, q, CONN_HEAD)
+    let cap = read_word(mut l, q, CONN_CAP)
+    let i = wrap(mut l, ir.Add, head, offset)
+    let past = compare(mut l, ir.Ge, types.U64, i, cap)
+    let wrapped = wrap(mut l, ir.Sub, i, cap)
+    select(mut l, past, wrapped, i)
+}
+
+fn connection_slot(mut l: Lower, q: ir.ValueId, i: ir.ValueId) -> ir.ValueId {
+    let stride = constant(mut l, 8)
+    let offset = wrap(mut l, ir.Mul, i, stride)
+    wrap(mut l, ir.Add, q, offset)
+}
+
+fn offer_connection(mut l: Lower, q: ir.ValueId, x: ir.ValueId) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let unit = constant(mut l, 1)
+    let closed = read_word(mut l, q, CONN_CLOSED)
+    let n = read_word(mut l, q, CONN_LEN)
+    let cap = read_word(mut l, q, CONN_CAP)
+    let full = compare(mut l, ir.Eq, types.U64, n, cap)
+    let blocked = wrap(mut l, ir.BitOr, closed, full)
+    let back = block(mut l, 0)
+    let push = block(mut l, 0)
+    let done = block(mut l, 3)
+    branch(mut l, blocked, back, push)
+    l.cur = Some(back)
+    // SendError is Full(x) or Closed(x). Either returns the original owner.
+    jump(mut l, done, [unit, closed, x])
+    l.cur = Some(push)
+    let i = connection_index(mut l, q, n)
+    let slot = connection_slot(mut l, q, i)
+    store_word(mut l, slot, CONN_DATA, x)
+    let more = wrap(mut l, ir.Add, n, unit)
+    store_word(mut l, q, CONN_LEN, more)
+    jump(mut l, done, [zero, zero, zero])
+    l.cur = Some(done)
+    params_of(l, done)
+}
+
+fn poll_connection(mut l: Lower, q: ir.ValueId) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let unit = constant(mut l, 1)
+    let n = read_word(mut l, q, CONN_LEN)
+    let any = compare(mut l, ir.Ne, types.U64, n, zero)
+    let pop = block(mut l, 0)
+    let empty = block(mut l, 0)
+    let done = block(mut l, 4)
+    branch(mut l, any, pop, empty)
+    l.cur = Some(empty)
+    let closed = read_word(mut l, q, CONN_CLOSED)
+    jump(mut l, done, [unit, closed, zero, zero])
+    l.cur = Some(pop)
+    let head = read_word(mut l, q, CONN_HEAD)
+    let slot = connection_slot(mut l, q, head)
+    let x = read_word(mut l, slot, CONN_DATA)
+    let next = connection_index(mut l, q, unit)
+    let less = wrap(mut l, ir.Sub, n, unit)
+    store_word(mut l, q, CONN_HEAD, next)
+    store_word(mut l, q, CONN_LEN, less)
+    jump(mut l, done, [zero, x, zero, zero])
+    l.cur = Some(done)
+    params_of(l, done)
+}
+
+fn close_connection(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, q: ir.ValueId, inbox: Option[u32],
+) {
+    let zero = constant(mut l, 0)
+    let unit = constant(mut l, 1)
+    let moved = compare(mut l, ir.Eq, types.U64, q, zero)
+    let live = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, moved, done, live)
+    l.cur = Some(live)
+    let last = read_word(mut l, q, CONN_CLOSED)
+    store_word(mut l, q, CONN_CLOSED, unit)
+    if let Some(item) = inbox {
+        if item != types.U32 {
+            // Seal first, then release queued clients in reverse acceptance order.
+            let n = read_word(mut l, q, CONN_LEN)
+            let loop_head = block(mut l, 1)
+            let release = block(mut l, 0)
+            let drained = block(mut l, 0)
+            jump(mut l, loop_head, [n])
+            l.cur = Some(loop_head)
+            let count = one(params_of(l, loop_head))
+            let any = compare(mut l, ir.Ne, types.U64, count, zero)
+            branch(mut l, any, release, drained)
+            l.cur = Some(release)
+            let less = wrap(mut l, ir.Sub, count, unit)
+            let i = connection_index(mut l, q, less)
+            let slot = connection_slot(mut l, q, i)
+            let x = read_word(mut l, slot, CONN_DATA)
+            drop_value(m, c, mut l, item, [x])
+            jump(mut l, loop_head, [less])
+            l.cur = Some(drained)
+        }
+    }
+    let free = block(mut l, 0)
+    branch(mut l, last, free, done)
+    l.cur = Some(free)
+    let _ = runtime(mut l, "free", [q], 0, false)
+    jump(mut l, done, [])
+    l.cur = Some(done)
+}
