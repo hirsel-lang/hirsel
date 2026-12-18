@@ -204,7 +204,7 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
         submitted = run_json(hirsel, env, "deploy", app_dir, *deploy_args, "--code-store", code_store, "--wait",
                 "--approve", "held", "--json",
                 "--set", f"deploy.listen.hub={addr}", "--set", f"deploy.listen.sidecar={free_address()}",
-                "--set", 'deploy.arguments.sidecar=["--tag","sidecar-stack"]', expected_code=75)
+                "--set", 'deploy.arguments.sidecar=["--tag","sidecar-app"]', expected_code=75)
         if is_bucket:
             from fleet_deploy_delivery import place_host
             from operator_fixture import pin_host

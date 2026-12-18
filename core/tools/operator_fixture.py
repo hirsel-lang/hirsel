@@ -115,7 +115,7 @@ def submit_fixture(command, *, run=subprocess.run, placed=True, exit=0, single_r
     result = run(command, capture_output=True, text=True, **kwargs)
     output = json.loads(result.stdout)
     if single_root:
-        assert result.returncode == 75 and output["outcome"]["kind"] == "StackSaved", output
+        assert result.returncode == 75 and output["outcome"]["kind"] == "DeploymentSaved", output
         revision = output["result"]["revision"]
         root, = output["result"]["roots"]
         assert root["outcome"]["kind"] == "AwaitDecision", root
@@ -233,7 +233,7 @@ def check_app_plan(compiler, pin, recipe, code_store, work):
         response = subprocess.run(command, env=env, capture_output=True, text=True)
         assert response.returncode == 0, (response.stdout, response.stderr)
         output = json.loads(response.stdout)
-        assert output["outcome"]["kind"] == "StackSaved", output
+        assert output["outcome"]["kind"] == "DeploymentSaved", output
         return output["result"]
     first = plan()
     assert plan() == first, "repeating a saved deployment revision changed the plan"

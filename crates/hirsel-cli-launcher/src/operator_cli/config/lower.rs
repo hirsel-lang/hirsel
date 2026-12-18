@@ -5,7 +5,7 @@ use super::{
     refuse_managed_delegation,
 };
 use crate::operator::ClassLine;
-use crate::operator::{Record, StackCondition, StackDependency};
+use crate::operator::{DeploymentCondition, DeploymentDependency, Record};
 use hirsel_config_schema::{Config, Limits};
 use hirsel_core_driver::app::{
     self, Capture, CheckedPlan, Command, Diagnostic, Discovery, Evaluator, Fact, Kind, Protocol,
@@ -74,11 +74,11 @@ fn package(bytes: &[u8], path: &Path) -> Result<h::Package, Error> {
         .map_err(|report| report.render(Some(path), bytes).into())
 }
 
-fn condition(value: &str) -> Result<StackCondition, Error> {
+fn condition(value: &str) -> Result<DeploymentCondition, Error> {
     Ok(match value {
-        "started" => StackCondition::StackStarted,
-        "healthy" => StackCondition::StackHealthy,
-        "completed_job" => StackCondition::StackCompletedJob,
+        "started" => DeploymentCondition::DependencyStarted,
+        "healthy" => DeploymentCondition::DependencyHealthy,
+        "completed_job" => DeploymentCondition::DependencyCompletedJob,
         other => return Err(format!("unknown readiness condition {other}").into()),
     })
 }
@@ -477,7 +477,7 @@ fn lower(
             }
             spread.push(region.clone());
         }
-        Kind::Readiness => root.dependencies.push(StackDependency {
+        Kind::Readiness => root.dependencies.push(DeploymentDependency {
             group: fact.peer.clone(),
             condition: condition(&fact.value)?,
             optional: false,

@@ -1,7 +1,7 @@
 use super::{
-    AssetFile, ClassCount, ClassLine, ClassRollout, EntryLine, FrontName, LifecycleEvent,
-    NodeAssignment, NodeReservation, StackApproval, StackDependency, StackReceipt,
-    StackRollbackRoot, StackRoot, Workload,
+    AssetFile, ClassCount, ClassLine, ClassRollout, DeploymentApproval, DeploymentDependency,
+    DeploymentMember, DeploymentReceipt, DeploymentRollbackMember, EntryLine, FrontName,
+    LifecycleEvent, NodeAssignment, NodeReservation, Workload,
 };
 use crate::launcher::session::{Reader, Wire, Writer, get_roots, malformed, put_roots};
 use hirsel_config_schema::pkg_v1::{EdgeField, EdgePeer, EdgePolicy, EdgeRate, Exposure};
@@ -182,7 +182,7 @@ macro_rules! bounded_list {
 bounded_list!(super::PlaceRight, 8);
 bounded_list!(LifecycleEvent, 64);
 bounded_list!(Workload, 64);
-bounded_list!(StackRoot, 64);
+bounded_list!(DeploymentMember, 64);
 bounded_list!(super::InstallPublication, 64 * 64);
 bounded_list!(super::SiteReview, 64 * 64);
 bounded_list!(
@@ -202,10 +202,10 @@ bounded_list!(
     (super::FleetOrigin, Vec<u8>, u64),
     (super::MAX_FRAME / 109) as u32
 );
-bounded_list!(StackReceipt, 64);
-bounded_list!(StackRollbackRoot, 64);
-bounded_list!(StackApproval, 64);
-bounded_list!(StackDependency, 256);
+bounded_list!(DeploymentReceipt, 64);
+bounded_list!(DeploymentRollbackMember, 64);
+bounded_list!(DeploymentApproval, 64);
+bounded_list!(DeploymentDependency, 256);
 
 impl Wire for Vec<[u8; 32]> {
     fn put(&self, w: &mut Writer) {

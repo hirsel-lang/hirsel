@@ -210,25 +210,25 @@ fn revision_rollback_end_to_end_without_manifest() {
     let changed_reviews = site_changes.len() + 1;
     let server = thread::spawn(move || {
         let (mut s, req) = accept_pinned(&listener);
-        assert_eq!(req, Ask::StackRollback(target_rev_s.clone()));
+        assert_eq!(req, Ask::DeploymentRollback(target_rev_s.clone()));
         write_ans(
             &mut s,
-            Answer::StackRollback(StackRollbackPlan {
+            Answer::DeploymentRollback(DeploymentRollbackPlan {
                 installation: None,
-                stack: "example".into(),
+                app_key: "example".into(),
                 revision: target_rev_s.clone(),
                 current_head: current_head_s.clone(),
                 is_current: true,
                 roots: vec![
-                    StackRollbackRoot {
+                    DeploymentRollbackMember {
                         name: "extra".into(),
                         job: false,
-                        action: StackRollbackAction::RollbackRetire(make_pre("extra", 9, 1)),
+                        action: DeploymentRollbackAction::RollbackRetire(make_pre("extra", 9, 1)),
                     },
-                    StackRollbackRoot {
+                    DeploymentRollbackMember {
                         name: "worker".into(),
                         job: false,
-                        action: StackRollbackAction::RollbackRelease(
+                        action: DeploymentRollbackAction::RollbackRelease(
                             make_pre("worker", 5, 2),
                             Box::new(make_reg("worker", "127.0.0.1:8401")),
                             1,
@@ -236,15 +236,15 @@ fn revision_rollback_end_to_end_without_manifest() {
                             api_recipe_s.clone(),
                         ),
                     },
-                    StackRollbackRoot {
+                    DeploymentRollbackMember {
                         name: "migrate-job".into(),
                         job: true,
-                        action: StackRollbackAction::RollbackUnchanged("release job".into()),
+                        action: DeploymentRollbackAction::RollbackUnchanged("release job".into()),
                     },
-                    StackRollbackRoot {
+                    DeploymentRollbackMember {
                         name: "front".into(),
                         job: false,
-                        action: StackRollbackAction::RollbackRelease(
+                        action: DeploymentRollbackAction::RollbackRelease(
                             make_pre("front", 4, 2),
                             Box::new(saved_front_s.clone()),
                             1,
@@ -258,13 +258,13 @@ fn revision_rollback_end_to_end_without_manifest() {
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
-        let Ask::StackSave(plan) = req else {
-            panic!("expected StackSave, got {req:?}");
+        let Ask::DeploymentSave(plan) = req else {
+            panic!("expected DeploymentSave, got {req:?}");
         };
         assert_eq!(plan.name, "example");
         assert_eq!(plan.previous.as_deref(), Some(current_head_s.as_slice()));
         assert_eq!(plan.roots.len(), 2);
-        let receipts: Vec<StackReceipt> = plan
+        let receipts: Vec<DeploymentReceipt> = plan
             .roots
             .iter()
             .map(|r| {
@@ -277,7 +277,7 @@ fn revision_rollback_end_to_end_without_manifest() {
                 if subject.name == "front" {
                     assert_eq!(*registration, saved_front_s);
                 }
-                StackReceipt {
+                DeploymentReceipt {
                     name: subject.name,
                     request: id,
                     intent_digest: r.intent_digest.clone(),
@@ -287,19 +287,19 @@ fn revision_rollback_end_to_end_without_manifest() {
                     predecessor: None,
                     candidate: None,
                     selected: None,
-                    readiness: StackReadiness::StackReady,
+                    readiness: DeploymentReadiness::MemberReady,
                     blocked: vec![],
                     job: None,
                     dispatch_failure: None,
                 }
             })
             .collect();
-        write_ans(&mut s, Answer::StackSaved(new_rev_s.clone()));
+        write_ans(&mut s, Answer::DeploymentSaved(new_rev_s.clone()));
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
-        assert_eq!(req, Ask::StackStatus(new_rev_s.clone()));
-        write_ans(&mut s, Answer::StackStatus(new_rev_s, true, receipts));
+        assert_eq!(req, Ask::DeploymentStatus(new_rev_s.clone()));
+        write_ans(&mut s, Answer::DeploymentStatus(new_rev_s, true, receipts));
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
@@ -386,19 +386,19 @@ fn revision_rollback_end_to_end_without_manifest() {
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
-        assert_eq!(req, Ask::StackRollback(target_rev_s.clone()));
+        assert_eq!(req, Ask::DeploymentRollback(target_rev_s.clone()));
         write_ans(
             &mut s,
-            Answer::StackRollback(StackRollbackPlan {
+            Answer::DeploymentRollback(DeploymentRollbackPlan {
                 installation: None,
-                stack: "example".into(),
+                app_key: "example".into(),
                 revision: target_rev_s.clone(),
                 current_head: current_head_s.clone(),
                 is_current: false,
-                roots: vec![StackRollbackRoot {
+                roots: vec![DeploymentRollbackMember {
                     name: "front".into(),
                     job: false,
-                    action: StackRollbackAction::RollbackUnchanged(
+                    action: DeploymentRollbackAction::RollbackUnchanged(
                         "already at activation 1".into(),
                     ),
                 }],
@@ -433,16 +433,16 @@ fn revision_rollback_end_to_end_without_manifest() {
             decision: vec![],
         };
         let name = install.group_name("api").unwrap();
-        let rollback = Answer::StackRollback(StackRollbackPlan {
-            stack: install.revision_name(),
+        let rollback = Answer::DeploymentRollback(DeploymentRollbackPlan {
+            app_key: install.revision_name(),
             installation: Some(install),
             revision: target_rev_s.clone(),
             current_head: current_head_s,
             is_current: true,
-            roots: vec![StackRollbackRoot {
+            roots: vec![DeploymentRollbackMember {
                 name: name.clone(),
                 job: false,
-                action: StackRollbackAction::RollbackRelease(
+                action: DeploymentRollbackAction::RollbackRelease(
                     make_pre(&name, 5, 2),
                     Box::new(make_reg(&name, "127.0.0.1:8401")),
                     1,
@@ -453,11 +453,11 @@ fn revision_rollback_end_to_end_without_manifest() {
         });
         for _ in 0..6 + changed_reviews {
             let (mut socket, ask) = accept_pinned(&listener);
-            assert_eq!(ask, Ask::StackRollback(target_rev_s.clone()));
+            assert_eq!(ask, Ask::DeploymentRollback(target_rev_s.clone()));
             write_ans(&mut socket, rollback.clone());
         }
         let (mut socket, ask) = accept_pinned(&listener);
-        let Ask::StackSave(plan) = ask else {
+        let Ask::DeploymentSave(plan) = ask else {
             panic!("expected exact installation rollback")
         };
         let install = plan.installation.as_ref().unwrap();
@@ -504,8 +504,8 @@ fn revision_rollback_end_to_end_without_manifest() {
     let mut env = Envelope::read("rollback");
     submit::submit_for_test(req, &mut env).unwrap();
     assert_eq!(env.exit, 0);
-    assert_eq!(env.outcome.kind, "StackSaved");
-    assert_eq!(env.result_ref()["stack"], "example");
+    assert_eq!(env.outcome.kind, "DeploymentSaved");
+    assert_eq!(env.result_ref()["app_key"], "example");
     assert_eq!(env.result_ref()["rolled_back_revision"], rev_hex);
     assert_eq!(env.result_ref()["revision"], hex::encode(&new_rev));
     let roots = env.result_ref()["roots"].as_array().unwrap();

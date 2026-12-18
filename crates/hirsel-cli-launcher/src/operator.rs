@@ -41,12 +41,12 @@ impl InstallPlan {
     }
 }
 
-impl StackPlan {
+impl DeploymentPlan {
     pub fn installation_decision(&self, hi: u64, lo: u64) -> Option<Vec<u8>> {
         use sha2::{Digest, Sha256};
         let mut plan = self.clone();
         plan.installation.as_mut()?.decision.clear();
-        let body = Ask::Pinned(hi, lo, Ask::StackSave(plan).encode()).encode();
+        let body = Ask::Pinned(hi, lo, Ask::DeploymentSave(plan).encode()).encode();
         Some(
             Sha256::new()
                 .chain_update(b"hirsel.host.install.review.v1")

@@ -270,7 +270,7 @@ def host_law(args, root, work, engine, name):
             tapes = list(recordings.glob('*.tape'))
             assert len(tapes) == 1, 'the first activation did not start a recording'
             tape = tapes[0]
-            retirement = [*recording, '--set', f'deploy.stack.previous={revision}']
+            retirement = [*recording, '--set', f'deploy.previous_revision={revision}']
             retirement[retirement.index('--recipe') + 1] = new_recipe
             _, updated = outcome(retirement, f'{name}:retire-recording')
             retired, = updated['roots']

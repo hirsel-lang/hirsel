@@ -302,7 +302,7 @@ fn operator_vectors() {
         (Ask::Lookup("g".into()), "060000000100000067"),
         (Ask::Backup("g".into()), "090000000100000067"),
         (
-            Ask::StackRollback(vec![0xcc; 32]),
+            Ask::DeploymentRollback(vec![0xcc; 32]),
             "2900000020000000cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         ),
         (
@@ -479,16 +479,16 @@ fn operator_vectors() {
             "1d00000020000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa20000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         ),
         (
-            Answer::StackRollback(StackRollbackPlan {
+            Answer::DeploymentRollback(DeploymentRollbackPlan {
                 installation: None,
-                stack: "app".into(),
+                app_key: "app".into(),
                 revision: vec![0xaa; 32],
                 current_head: vec![0xbb; 32],
                 is_current: true,
-                roots: vec![StackRollbackRoot {
+                roots: vec![DeploymentRollbackMember {
                     name: "api".into(),
                     job: false,
-                    action: StackRollbackAction::RollbackUnchanged("ok".into()),
+                    action: DeploymentRollbackAction::RollbackUnchanged("ok".into()),
                 }],
             }),
             "1e0000000300000061707020000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa20000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0101000000030000006170690002000000020000006f6b00000000",
@@ -687,11 +687,11 @@ fn installation_review_binds_authority_and_complete_member_identity() {
     assert!(install.group_name(&"a".repeat(91)).is_ok());
     assert!(install.group_name(&"a".repeat(92)).is_err());
     assert!(install.group_name("a/b").is_err());
-    let mut plan = StackPlan {
+    let mut plan = DeploymentPlan {
         name: install.revision_name(),
         previous: None,
         parallel: 1,
-        roots: vec![StackRoot {
+        roots: vec![DeploymentMember {
             begin: b"begin".to_vec(),
             intent_digest: vec![b'i'; 32],
             dependencies: vec![],

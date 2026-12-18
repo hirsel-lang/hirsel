@@ -340,7 +340,7 @@ def lifecycle(hirsel, work, env, data, phase):
         upgrading = previous is not None
         command = ["update", "--instance", alias, archive] if upgrading else ["deploy", archive, "--as", alias]
         if upgrading:
-            command.extend(["--set", f"deploy.stack.previous={previous}"])
+            command.extend(["--set", f"deploy.previous_revision={previous}"])
         else:
             command.extend(["--set", f"deploy.origin.web={alias}.example"])
         command.extend(["--offline", "--code-store", work / "code", "--package-store", recipient])
@@ -359,7 +359,7 @@ def lifecycle(hirsel, work, env, data, phase):
             wrong = run(*swapped, expected=2)
             assert "recipe entry differs" in str(wrong) and wrong["outcome"]["effect"] == "none", wrong
             stale = command.copy()
-            stale[stale.index(f"deploy.stack.previous={previous}")] = "deploy.stack.previous=" + "00" * 32
+            stale[stale.index(f"deploy.previous_revision={previous}")] = "deploy.previous_revision=" + "00" * 32
             assert "predecessor conflict" in str(run(*stale, expected=2))
         result = run(*command, "--plan-out", output)
         assert result["outcome"]["effect"] == "none", result
@@ -459,7 +459,7 @@ def lifecycle(hirsel, work, env, data, phase):
 
     def completed(path):
         result = submit(path, 0)
-        assert result["outcome"] == {"kind": "StackSaved", "effect": "committed"}, result
+        assert result["outcome"] == {"kind": "DeploymentSaved", "effect": "committed"}, result
         rows = result["result"]["roots"]
         assert len(rows) == 2 and {r["group"] for r in rows} == set(groups["work"].values())
         for row in rows:

@@ -443,11 +443,11 @@ fn deploy_already_at_single_and_mixed_members() {
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
-        let Ask::StackSave(plan) = req else {
-            panic!("expected StackSave, got {req:?}");
+        let Ask::DeploymentSave(plan) = req else {
+            panic!("expected DeploymentSave, got {req:?}");
         };
         let rev_hash = crate::operator_cli::receipt::fleet::revision(authority, &plan);
-        let receipts: Vec<StackReceipt> = plan
+        let receipts: Vec<DeploymentReceipt> = plan
             .roots
             .iter()
             .map(|r| {
@@ -459,7 +459,7 @@ fn deploy_already_at_single_and_mixed_members() {
                 if subject.name == "front" {
                     assert_eq!(recipe, hub_hash_bytes);
                 }
-                StackReceipt {
+                DeploymentReceipt {
                     name: subject.name,
                     request: id,
                     intent_digest: r.intent_digest.clone(),
@@ -469,19 +469,19 @@ fn deploy_already_at_single_and_mixed_members() {
                     predecessor: None,
                     candidate: None,
                     selected: None,
-                    readiness: StackReadiness::StackReady,
+                    readiness: DeploymentReadiness::MemberReady,
                     blocked: vec![],
                     job: None,
                     dispatch_failure: None,
                 }
             })
             .collect();
-        write_ans(&mut s, Answer::StackSaved(rev_hash.clone()));
+        write_ans(&mut s, Answer::DeploymentSaved(rev_hash.clone()));
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
-        assert_eq!(req, Ask::StackStatus(rev_hash.clone()));
-        write_ans(&mut s, Answer::StackStatus(rev_hash, true, receipts));
+        assert_eq!(req, Ask::DeploymentStatus(rev_hash.clone()));
+        write_ans(&mut s, Answer::DeploymentStatus(rev_hash, true, receipts));
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
@@ -557,8 +557,8 @@ fn deploy_already_at_single_and_mixed_members() {
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
-        let Ask::StackSave(plan) = req else {
-            panic!("expected StackSave")
+        let Ask::DeploymentSave(plan) = req else {
+            panic!("expected DeploymentSave")
         };
         for (root, expected) in plan.roots.iter().zip([&hub_hash_bytes, &int_hash_bytes]) {
             let Ask::Begin(_, _, BeginInput::Attested(recipe), ..) =
@@ -668,7 +668,7 @@ fn deploy_already_at_single_and_mixed_members() {
     env.contract = crate::operator_cli::finite::ContractMode::Submit;
     submit::submit_for_test(req, &mut env).unwrap();
     assert_eq!(env.exit, 0);
-    assert_eq!(env.outcome.kind, "StackSaved");
+    assert_eq!(env.outcome.kind, "DeploymentSaved");
     let roots = env.result_ref()["roots"].as_array().unwrap();
     assert_eq!(roots.len(), 2);
     assert_eq!(roots[0]["group"], "front");

@@ -1,8 +1,8 @@
 use super::*;
 use crate::operator::{
-    AppScope, CatalogStore, ClassAdmission, ClassCeiling, ClassFront, ClassOrigin, Disposal,
-    InstallPublication, InstallRelease, InstallationReceipt, Pause, PermissionMember,
-    PermissionProjection, Preview, Report, StackChild, StackSelection,
+    AppScope, CatalogStore, ClassAdmission, ClassCeiling, ClassFront, ClassOrigin, DeploymentChild,
+    DeploymentSelection, Disposal, InstallPublication, InstallRelease, InstallationReceipt, Pause,
+    PermissionMember, PermissionProjection, Preview, Report,
 };
 use std::cell::Cell;
 
@@ -289,12 +289,12 @@ fn reconcile_child(upgrade: bool) {
                 assert!(!saved.replace(true));
                 return Err(Failure::damaged("lost reply"));
             }
-            Ask::StackChild(head, None) => {
+            Ask::DeploymentChild(head, None) => {
                 assert_eq!(head, revision);
                 if !available.get() {
-                    return Ok(Answer::StackChild(None, None, None));
+                    return Ok(Answer::DeploymentChild(None, None, None));
                 }
-                let mut child = StackChild {
+                let mut child = DeploymentChild {
                     revision: head,
                     hub: target.group.clone(),
                     hub_birth: target.birth,
@@ -341,10 +341,10 @@ fn reconcile_child(upgrade: bool) {
                     WrongPredecessor => child.activation -= 1,
                     WrongAssembly => phase = Some(installed(26, 4)),
                 }
-                Answer::StackChild(
+                Answer::DeploymentChild(
                     Some(child),
                     phase,
-                    Some(StackSelection {
+                    Some(DeploymentSelection {
                         incarnation: 25,
                         activation: 26,
                         assembly: vec![5; 32],

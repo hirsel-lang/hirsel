@@ -6,7 +6,7 @@ use super::{
     submit::intent,
     template_audit::TemplateAudit,
 };
-use crate::operator::{Input, Registration, StackCondition};
+use crate::operator::{DeploymentCondition, Input, Registration};
 use hirsel_cli_launcher::toolchain::OfflinePreflight;
 use hirsel_core_ids::hex;
 use serde_json::{Value, json};
@@ -18,12 +18,12 @@ use std::path::Path;
 pub(super) fn recorded(request: &[u8], env: &mut Envelope) -> Result<(), Failure> {
     let id = hex::encode(request);
     let Some(parent) = super::receipt::fleet::Parent::load(request)? else {
-        env.set_operation(json!({"kind": "stack", "request_id": id, "recorded": false}));
+        env.set_operation(json!({"kind": "deployment", "request_id": id, "recorded": false}));
         return Ok(());
     };
     let dispatch = if parent.issued()? { "possible" } else { "none" };
     env.set_operation(json!({
-        "kind": "stack",
+        "kind": "deployment",
         "request_id": id,
         "recorded": true,
         "review_digest": parent.review_digest,
@@ -132,7 +132,7 @@ fn mark_unchecked(env: &mut Envelope, unchecked: &[String], revision: bool) {
         return;
     }
     let frame = if revision {
-        ", sizing and the StackSave frame"
+        ", sizing and the DeploymentSave frame"
     } else {
         " and sizing"
     };
@@ -223,9 +223,9 @@ pub(super) fn offline_plan(
                 .iter()
                 .map(|dep| {
                     let condition = match dep.condition {
-                        StackCondition::StackStarted => "started",
-                        StackCondition::StackHealthy => "healthy",
-                        StackCondition::StackCompletedJob => "completed_job",
+                        DeploymentCondition::DependencyStarted => "started",
+                        DeploymentCondition::DependencyHealthy => "healthy",
+                        DeploymentCondition::DependencyCompletedJob => "completed_job",
                     };
                     json!({
                         "group": dep.group,
@@ -284,11 +284,7 @@ pub(super) fn offline_plan(
                         approvals,
                         true,
                     )?;
-                    revision_roots.push(super::revision::member_root(
-                        &ask,
-                        member_dependencies,
-                        job,
-                    ));
+                    revision_roots.push(super::revision::member(&ask, member_dependencies, job));
                     Some(revision_roots)
                 }
                 _ => None,
@@ -301,7 +297,7 @@ pub(super) fn offline_plan(
             .or_else(|| declaration.revision.clone())
             .expect("a release names its revision");
         if let Some(revision_roots) = revision_roots {
-            super::revision::fits_frame(&crate::operator::StackPlan {
+            super::revision::fits_frame(&crate::operator::DeploymentPlan {
                 installation: declaration.installation.clone(),
                 name: revision_name.clone(),
                 previous: Some(vec![0; 32]),
@@ -311,7 +307,7 @@ pub(super) fn offline_plan(
         }
         env.set_result(json!({
             "mode": "offline",
-            "stack": revision_name,
+            "app_key": revision_name,
             "desired_digest": desired,
             "roots": roots,
             "unresolved": unresolved,

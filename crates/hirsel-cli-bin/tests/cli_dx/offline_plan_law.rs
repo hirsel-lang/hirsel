@@ -168,7 +168,7 @@ fn offline_preview_reads_the_recorded_parent_and_never_restarts_an_unresolved_on
         "children": children,
     });
     let operations = root.join("state/hirsel/operations");
-    let map = operations.join(format!("stack-{request}.json"));
+    let map = operations.join(format!("deployment-{request}.json"));
     private(&map, &serde_json::to_vec(&parent).unwrap());
 
     let json = |output: &std::process::Output| -> Value {

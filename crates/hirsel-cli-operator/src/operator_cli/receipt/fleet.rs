@@ -3,7 +3,7 @@
 use super::{operations_dir, persist, private_file};
 use crate::{
     launcher::session::{Wire, Writer},
-    operator::{Ask, Bounds, StackPlan},
+    operator::{Ask, Bounds, DeploymentPlan},
     operator_cli::{
         decision::DeployApprove,
         finite::{Effect, Failure, RefusalCode},
@@ -105,7 +105,7 @@ impl Parent {
     }
 
     fn path(request: &str) -> Result<PathBuf, Failure> {
-        Ok(operations_dir()?.join(format!("stack-{request}.json")))
+        Ok(operations_dir()?.join(format!("deployment-{request}.json")))
     }
 
     pub fn load(request: &[u8]) -> Result<Option<Self>, Failure> {
@@ -195,7 +195,7 @@ impl Parent {
     pub fn approve(
         &self,
         reply: &Value,
-        stack: &str,
+        app_key: &str,
         desired: Option<&str>,
     ) -> Result<(), Failure> {
         if reply["target"]["authority"] != self.children[0].catalog {
@@ -206,13 +206,13 @@ impl Parent {
         }
         if reply["v"] != hirsel_envelope::SCHEMA_VERSION
             || reply["command"] != "deploy"
-            || reply["result"]["stack"] != stack
+            || reply["result"]["app_key"] != app_key
             || reply["result"]["desired_digest"].as_str() != desired
             || reply["contract"] != "plan"
             || reply["exit"] != 0
             || reply["outcome"]["kind"] != "Planned"
             || reply["outcome"]["effect"] != "none"
-            || reply["operation"]["kind"] != "stack"
+            || reply["operation"]["kind"] != "deployment"
             || reply["operation"]["request_id"] != self.request
             || reply["operation"]["review_digest"] != self.review_digest
             || reply["operation"]["children"]
@@ -259,7 +259,7 @@ pub struct Review {
 impl Review {
     pub fn new(request: &[u8]) -> Self {
         let mut bytes = Writer::default();
-        bytes.bytes(b"hirsel.operator.stack.review.v1");
+        bytes.bytes(b"hirsel.operator.deployment.review.v1");
         Self {
             bytes,
             parent: Parent {
@@ -274,7 +274,7 @@ impl Review {
         &mut self,
         authority: u128,
         bounds: &Bounds,
-        plan: &StackPlan,
+        plan: &DeploymentPlan,
     ) -> Result<(), Failure> {
         if plan.roots.is_empty() || plan.roots.len() > 64 {
             return Err(stale());
@@ -330,10 +330,10 @@ impl Review {
     }
 }
 
-// platform-revision.stack_save hashes (String, CatalogStore, StackPlan).
-pub fn revision(authority: u128, plan: &StackPlan) -> Vec<u8> {
+// platform-revision.deployment_save hashes (String, CatalogStore, DeploymentPlan).
+pub fn revision(authority: u128, plan: &DeploymentPlan) -> Vec<u8> {
     let mut bytes = Writer::default();
-    bytes.bytes(b"hirsel.host.stack.plan.v1");
+    bytes.bytes(b"hirsel.host.deployment.plan.v1");
     bytes.u64((authority >> 64) as u64);
     bytes.u64(authority as u64);
     plan.put(&mut bytes);

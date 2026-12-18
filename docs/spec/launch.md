@@ -2127,20 +2127,19 @@ The caller supplies the launcher's Bucket backing.
 
 A hosted [`app.hirsel`](app.md#app-8-hosted-release-and-durable-identity) App release lowers to a
 deployment revision named by the App key, with declared `app.host` and `app.job` members as roots
-and `app.readiness` edges as dependencies. The host keeps each revision in its durable `Stack*`
-operator records, with the `hirsel.operator.stack.*` and `hirsel.host.stack.*` digest domains
-and the `deploy.stack.previous` setting; the records remain inspectable and recoverable
-independently of `app.hirsel` ([APP-9](app.md#app-9-single-authoring-surface)). A deployment revision names an ordered set of root
+and `app.readiness` edges as dependencies. The host keeps each revision in its durable `Deployment*`
+operator records under the `hirsel.operator.deployment.*` and `hirsel.host.deployment.*` digest
+domains; the records remain inspectable and recoverable independently of `app.hirsel` ([APP-9](app.md#app-9-single-authoring-surface)). A deployment revision names an ordered set of root
 group operations and their dependency graph. Each root names the original canonical Begin or
 Register request and its SHA-256 intent digest. A class child still has its class identity and
 enters through its Hub's Places grant. A deployment revision cannot list it as a root.
 
 A live App release preview reads the pinned Catalog's bounds and group
-preconditions. It stops before `StackSave`, Begin, Register or upload. The
+preconditions. It stops before `DeploymentSave`, Begin, Register or upload. The
 operator saves the parent and child intents privately for later approval.
 The review digest is SHA-256 over the operator codec for the string
-`hirsel.operator.stack.review.v1`, Bounds with the local state path cleared,
-then the Catalog StoreId (high and low u64) and ordered StackPlan. For this
+`hirsel.operator.deployment.review.v1`, Bounds with the local state path cleared,
+then the Catalog StoreId (high and low u64) and ordered DeploymentPlan. For this
 digest alone, clear the installation decision, zero each 16-byte child
 request in the inner Ask and recompute its intent digest. This binds the
 target, limits, group precondition, registration, grants, captured artifacts,
@@ -2155,14 +2154,14 @@ a fresh 16-byte request. The map binds its role, operation kind, Catalog,
 group, full predecessor, input and intent digests. A retained installation
 member keeps its existing committed identity. A conflicting map, missing
 child receipt or orphaned marker prevents dispatch. On resume the operator
-queries the pinned `StackStatus` for the expected revision first. Only an
+queries the pinned `DeploymentStatus` for the expected revision first. Only an
 explicit unknown revision permits resubmission of the original deployment revision.
 Check every ordered receipt against its group, request and exact intent
 before dispatching any child. Report installed children without submitting
 them again. A held sibling leaves the operation partial. A deployment revision receipt
 alone proves neither a remote placement nor live origin authority.
 
-On the Operator socket, `StackSave` compares the supplied predecessor revision with the
+On the Operator socket, `DeploymentSave` compares the supplied predecessor revision with the
 catalog's current revision for the App release name. The catalog checks the child preconditions,
 unique names and request IDs, dependency types and acyclicity, listener and hostname
 ownership, Store directories, and the combined tenant group and edge route limits.
@@ -2190,7 +2189,7 @@ with a public route separately. Public route status records catalog and launcher
 Clients can probe external reachability separately.
 
 A root declared as a release job may satisfy `completed-job`. The operator records the
-job's durable result with `StackJobResult`, tied to the exact installed candidate and the
+job's durable result with `DeploymentJobResult`, tied to the exact installed candidate and the
 digest of its completion receipt. Repeating the same receipt is idempotent. Another
 result for that job request conflicts. A required job needs success. An optional
 dependency with a failed terminal operation or a recorded failed job result may be
@@ -2198,13 +2197,13 @@ skipped. A failed or uncertain job can be located by its deployment revision and
 request ID. The operator owns the job invocation and recovery of uncertain external effects.
 
 Each root retains its own grant and entry review. The operator can inspect or decide
-a held child by its qualified request ID. `StackDecide` stores a set of exact reviewed
+a held child by its qualified request ID. `DeploymentDecide` stores a set of exact reviewed
 child digests and their held-entry fates in one catalog decision. A stale digest or a
 missing fate refuses the whole set. A resumed Begin or Register applies the queued
 approval only if it still matches the held plan and admission can proceed. A later
 decision stage has its own digest.
 
-`StackStatus` reports each ordered root's request ID, intent and decision digests,
+`DeploymentStatus` reports each ordered root's request ID, intent and decision digests,
 upload, admission, assembly, prepare, cut or terminal phase, original predecessor,
 assigned candidate and current catalog selection. Each selection names the incarnation,
 activation and assembly, and includes the process generation when known. Dependencies

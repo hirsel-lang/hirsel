@@ -602,7 +602,7 @@ def law_8c_code_prefix_record(hirsel, work):
             '    let cp_hub = app.place("cp_hub", "cp_hub")\n'
             '    let cp_item = app.template("cp_item", "cp_item")\n'
             '\n'
-            '    app.new("cp-stack", [\n'
+            '    app.new("cp-app", [\n'
             '        app.host(cp_hub),\n'
             '        app.class(cp_hub, "items", app.pinned(cp_item), app.ClassPolicy(children: 2u64, memory: 268435456u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None, delegation: None)),\n'
             '    ])\n'
@@ -644,7 +644,7 @@ def law_8c_code_prefix_record(hirsel, work):
         objects.denied.clear()
         _approve_member_roots(
             hirsel, pin, env,
-            [*app_cmd, "--set", f"deploy.stack.previous={denied_rev}"],
+            [*app_cmd, "--set", f"deploy.previous_revision={denied_rev}"],
             expect_failed=False,
         )
         status_group("cp_hub")

@@ -584,7 +584,7 @@ the roots and jobs whose dependencies the catalog has satisfied. The reply inclu
 each child operation ID and the names of any dependencies still blocking submission.
 Resume with the same arguments and `--request-id` after a dependency becomes ready.
 The deployment revision is named by the release key. A replacement supplies the last deployment revision
-digest as `deploy.stack.previous`, a fixed settings key. Decisions use the individual child operation IDs.
+digest as `deploy.previous_revision`. Decisions use the individual child operation IDs.
 The desired catalog digest in `desired_digest` covers the checked rows of the whole declaration.
 The host's `plan_digest` also binds the decision to its catalog, request and observed predecessor.
 
@@ -658,20 +658,20 @@ A wait ends on install, failure, decision, ambiguity, deadline or local interrup
 ### Deployment revision requests
 
 A deployment revision travels in the durable operator wire records
-(`StackSave`, `StackStatus`, `StackDecide`, and `StackJobResult`), which stay
-readable independently of `app.hirsel`. The client submits `StackSave` to the same pinned
+(`DeploymentSave`, `DeploymentStatus`, `DeploymentDecide`, and `DeploymentJobResult`), which stay
+readable independently of `app.hirsel`. The client submits `DeploymentSave` to the same pinned
 Operator socket as a single-group deploy. The server returns the desired revision
 digest. The client keeps each root's ordinary deploy receipt and original input.
-It can submit independent roots concurrently and use `StackStatus` to discover
+It can submit independent roots concurrently and use `DeploymentStatus` to discover
 which roots are waiting, held, installed or failed. It resumes each root in its
 ordinary Begin or Register exchange against the saved revision without
 re-evaluating changed `app.hirsel` source.
 
 Operators review a held root with `hirsel op get OP` and can still decide it with
-`hirsel op decide OP`. A client can send one `StackDecide` request containing
+`hirsel op decide OP`. A client can send one `DeploymentDecide` request containing
 the revision digest and the reviewed `(request ID, plan digest, fates)` for each
 approved child. All entries must match. A later hold requires another review. The
-`StackStatus` reply keeps the child's request ID alongside its old, candidate and selected
+`DeploymentStatus` reply keeps the child's request ID alongside its old, candidate and selected
 release so the operator can tell what took effect after a partial failure.
 
 See [Deployment revision reconciliation](launch.md#deployment-revision-reconciliation) for dependency predicates,

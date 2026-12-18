@@ -1,4 +1,4 @@
-//! StackSave frame laws: an over-frame deployment revision is refused permanently, live and in the plan.
+//! DeploymentSave frame laws: an over-frame deployment revision is refused permanently, live and in the plan.
 
 use super::offline_release;
 use crate::operator_cli::finite::{Envelope, Failure};
@@ -307,7 +307,7 @@ fn held_decision_reopens_the_pinned_recipe_under_current_limits() {
 }
 
 #[test]
-fn dogfood_stack_save_over_frame_is_a_permanent_refusal() {
+fn dogfood_deployment_save_over_frame_is_a_permanent_refusal() {
     let host = MockHost::new();
     let recipe = host.recipe("app", 0).to_string();
     let names = (0..48).map(|i| format!("root{i:02}")).collect::<Vec<_>>();
@@ -331,7 +331,7 @@ fn dogfood_stack_save_over_frame_is_a_permanent_refusal() {
         assert_eq!(error["retry"], serde_json::json!({"kind": "none"}));
         let detail = error["message"].as_str().unwrap();
         assert!(
-            detail.contains("StackSave") && detail.contains("48 members"),
+            detail.contains("DeploymentSave") && detail.contains("48 members"),
             "{detail}"
         );
         let bytes: usize = detail
@@ -361,7 +361,7 @@ fn dogfood_stack_save_over_frame_is_a_permanent_refusal() {
         env,
         offline
             .err()
-            .expect("--plan --offline refuses the StackSave frame"),
+            .expect("--plan --offline refuses the DeploymentSave frame"),
     );
 
     std::thread::scope(|scope| {
@@ -408,7 +408,7 @@ fn dogfood_stack_save_over_frame_is_a_permanent_refusal() {
         );
         refused(
             env,
-            result.expect_err("the live deploy refuses the StackSave frame"),
+            result.expect_err("the live deploy refuses the DeploymentSave frame"),
         );
     });
 }
@@ -447,8 +447,8 @@ fn dogfood_revision_over_frame_uploads_recipes_on_demand() {
         }
         let (mut socket, ask, size) = host.accept();
         sent += size;
-        let Ask::StackSave(plan) = ask else {
-            panic!("expected StackSave, got {ask:?}");
+        let Ask::DeploymentSave(plan) = ask else {
+            panic!("expected DeploymentSave, got {ask:?}");
         };
         let receipts = plan
             .roots
@@ -457,7 +457,7 @@ fn dogfood_revision_over_frame_uploads_recipes_on_demand() {
                 let Ask::Begin(request, subject, ..) = Ask::decode(&root.begin).unwrap() else {
                     panic!("expected a Begin root");
                 };
-                StackReceipt {
+                DeploymentReceipt {
                     name: subject.name,
                     request,
                     intent_digest: root.intent_digest.clone(),
@@ -467,7 +467,7 @@ fn dogfood_revision_over_frame_uploads_recipes_on_demand() {
                     predecessor: None,
                     candidate: None,
                     selected: None,
-                    readiness: StackReadiness::StackReady,
+                    readiness: DeploymentReadiness::MemberReady,
                     blocked: vec![],
                     job: None,
                     dispatch_failure: None,
@@ -478,11 +478,14 @@ fn dogfood_revision_over_frame_uploads_recipes_on_demand() {
             (u128::from(host.hi) << 64) | u128::from(host.lo),
             &plan,
         );
-        MockHost::write_ans(&mut socket, Answer::StackSaved(revision.clone()));
+        MockHost::write_ans(&mut socket, Answer::DeploymentSaved(revision.clone()));
         let (mut socket, ask, size) = host.accept();
         sent += size;
-        assert_eq!(ask, Ask::StackStatus(revision.clone()));
-        MockHost::write_ans(&mut socket, Answer::StackStatus(revision, true, receipts));
+        assert_eq!(ask, Ask::DeploymentStatus(revision.clone()));
+        MockHost::write_ans(
+            &mut socket,
+            Answer::DeploymentStatus(revision, true, receipts),
+        );
         for _ in &roots {
             let (mut socket, ask, size) = host.accept();
             sent += size;
@@ -565,7 +568,7 @@ fn dogfood_revision_over_frame_uploads_recipes_on_demand() {
                 "the client sent more after its deploy"
             );
             assert_eq!(env.exit, 0);
-            assert_eq!(env.outcome.kind, "StackSaved");
+            assert_eq!(env.outcome.kind, "DeploymentSaved");
             if holds {
                 assert_eq!(received, 0);
                 assert!(sent < stored[0].len(), "the redeploy sent {sent} bytes");
@@ -580,7 +583,7 @@ fn dogfood_revision_over_frame_uploads_recipes_on_demand() {
 }
 
 #[test]
-fn stack_save_refusal_reports_no_effect() {
+fn deployment_save_refusal_reports_no_effect() {
     use crate::operator::{Answer, Ask, Class};
     let host = MockHost::new();
     let recipe = host.recipe("app", 0).to_string();
@@ -596,14 +599,14 @@ fn stack_save_refusal_reports_no_effect() {
                 host.existing(name);
             }
             let (mut socket, ask, _) = host.accept();
-            assert!(matches!(ask, Ask::StackSave(_)), "{ask:?}");
+            assert!(matches!(ask, Ask::DeploymentSave(_)), "{ask:?}");
             MockHost::write_ans(&mut socket, Answer::Error(class, "pitr_days root".into()));
             let (mut env, result) = client.join().unwrap();
             assert!(
                 host.try_accept().is_none(),
                 "the client sent more after its refusal"
             );
-            let failure = result.expect_err("the host refused the StackSave");
+            let failure = result.expect_err("the host refused the DeploymentSave");
             let error = serde_json::to_value(&failure.refusal).unwrap();
             env.fail(failure);
             assert_eq!(env.exit, 1, "{error}");
@@ -620,7 +623,7 @@ fn stack_save_refusal_reports_no_effect() {
 
 /// A live release is refused with no host effect when a recipe slot has no binding, or when a
 /// reviewed package changes while the client reads the host's preconditions: the client sends
-/// no StackSave and no Begin.
+/// no DeploymentSave and no Begin.
 #[test]
 fn live_release_refuses_unresolved_and_stale_inputs_before_effects() {
     let host = MockHost::new();

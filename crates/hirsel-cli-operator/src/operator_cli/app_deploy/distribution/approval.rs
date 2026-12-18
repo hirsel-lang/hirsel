@@ -158,7 +158,7 @@ pub(in crate::operator_cli) fn decide(
     if operation["id"] != format!("app/{authority:032x}/{}", hex::encode(&id)) {
         return Err(stale());
     }
-    if reply["command"] == "rollback" && operation["kind"] == "stack_rollback" {
+    if reply["command"] == "rollback" && operation["kind"] == "deployment_rollback" {
         let host = Target::resolve(context.as_deref())?;
         if json!(host) != reply["target"] {
             return Err(stale());
@@ -326,7 +326,7 @@ pub(super) fn check(
         || frozen.code != inputs.code
         || frozen.previous.is_some() != update
         || saved["operation"]["request_id"] != report["operation"]
-        || saved["operation"]["kind"] != "stack"
+        || saved["operation"]["kind"] != "deployment"
         || saved["operation"]["id"] != format!("app/{authority:032x}/{}", hex::encode(&id))
         || saved["outcome"]["effect"] != "none"
         || saved["outcome"]["kind"] != "Planned"

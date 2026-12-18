@@ -461,8 +461,8 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
 
         let (mut s, req) = accept_pinned(&listener);
         assert!(!String::from_utf8_lossy(&req.encode()).contains("operator-packages"));
-        let Ask::StackSave(plan) = req else {
-            panic!("expected StackSave, got {req:?}");
+        let Ask::DeploymentSave(plan) = req else {
+            panic!("expected DeploymentSave, got {req:?}");
         };
         let receipts = plan
             .roots
@@ -473,7 +473,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
                 else {
                     panic!("expected a Register root for the absent group");
                 };
-                StackReceipt {
+                DeploymentReceipt {
                     name: subject.name,
                     request,
                     intent_digest: root.intent_digest.clone(),
@@ -483,7 +483,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
                     predecessor: None,
                     candidate: None,
                     selected: None,
-                    readiness: StackReadiness::StackReady,
+                    readiness: DeploymentReadiness::MemberReady,
                     blocked: vec![],
                     job: None,
                     dispatch_failure: None,
@@ -491,10 +491,10 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
             })
             .collect();
         let revision = crate::operator_cli::receipt::fleet::revision(authority, &plan);
-        write_ans(&mut s, Answer::StackSaved(revision.clone()));
+        write_ans(&mut s, Answer::DeploymentSaved(revision.clone()));
         let (mut s, req) = accept_pinned(&listener);
-        assert_eq!(req, Ask::StackStatus(revision.clone()));
-        write_ans(&mut s, Answer::StackStatus(revision, true, receipts));
+        assert_eq!(req, Ask::DeploymentStatus(revision.clone()));
+        write_ans(&mut s, Answer::DeploymentStatus(revision, true, receipts));
         let (mut s, req) = accept_pinned(&listener);
         let (op_id, registration) = match req {
             Ask::Register(id, reg, Input::Attested(_), ..) => (id, reg),
@@ -619,7 +619,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
     let mut env = Envelope::read("deploy");
     submit::submit_for_test(req, &mut env).unwrap();
     assert_eq!(env.exit, 0, "expected exit 0, got: {:?}", env.error);
-    assert_eq!(env.outcome.kind, "StackSaved");
+    assert_eq!(env.outcome.kind, "DeploymentSaved");
 
     let generation = server.join().unwrap();
     let operations = hirsel_cli_launcher::operator_cli::receipt::operations_dir().unwrap();

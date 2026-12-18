@@ -6,8 +6,8 @@ use super::{
 };
 use crate::launcher::session::Wire;
 use crate::operator::{
-    AppPermissions, AppSelection, ClassLine, ClassRoom, Code, Fates, HeldFate, HubAttachment,
-    HubTarget, Phase, Precondition, StackPlan,
+    AppPermissions, AppSelection, ClassLine, ClassRoom, Code, DeploymentPlan, Fates, HeldFate,
+    HubAttachment, HubTarget, Phase, Precondition,
 };
 use crate::operator_cli::{finite::Effect, plan_render, revision};
 use hirsel_core_driver::app::distribution::{
@@ -279,7 +279,7 @@ impl Request {
         report["attachment"] = describe(&install.tenant, &binding);
         install.attachment = Some(binding);
         let name = install.revision_name();
-        let plan = StackPlan {
+        let plan = DeploymentPlan {
             name,
             previous: previous.map(|p| p.revision.to_vec()),
             parallel: 0,
@@ -323,8 +323,8 @@ fn child(
     let [publication] = install.publications.as_slice() else {
         return Err(approval::stale());
     };
-    let Answer::StackChild(Some(receipt), phase, Some(actual)) =
-        ask(Ask::StackChild(revision.to_vec(), None))?
+    let Answer::DeploymentChild(Some(receipt), phase, Some(actual)) =
+        ask(Ask::DeploymentChild(revision.to_vec(), None))?
     else {
         return Err(bad("missing the attached child or its live selection"));
     };
@@ -379,7 +379,7 @@ fn child(
 
 pub(super) struct Decision {
     authority: u128,
-    plan: StackPlan,
+    plan: DeploymentPlan,
 }
 
 impl Decision {
@@ -403,7 +403,7 @@ impl Decision {
             .as_mut()
             .ok_or_else(approval::stale)?;
         let request = hex::encode(&install.operation);
-        env.set_operation(json!({"kind":"stack","request_id":request}));
+        env.set_operation(json!({"kind":"deployment","request_id":request}));
         let bounds = host.bounds(authority, None)?;
         report["target"] = json!(bounds.target);
         report["host_bounds"] = approval::limits(&bounds);
@@ -411,7 +411,7 @@ impl Decision {
         report["stage_digest"] = hex::encode(&install.decision).into();
         report["reviewable"] = true.into();
         let result = json!({"installation_decision":hex::encode(&digest),"install_id":hex::encode(&install.install_id),
-            "previous":self.plan.previous.as_deref().map(hex::encode),"members":[],"stack":self.plan.name,"distribution":report});
+            "previous":self.plan.previous.as_deref().map(hex::encode),"members":[],"app_key":self.plan.name,"distribution":report});
         revision::fits_frame(&self.plan)?;
         let Some(saved) = saved else {
             env.set_outcome("Planned", Effect::None);
@@ -463,7 +463,7 @@ impl Decision {
                 }
                 env.outcome.effect = Effect::Possible;
                 let revision = match send(Ask::HubInstall(self.plan.clone()))? {
-                    Answer::StackSaved(id) if id.len() == 32 => id,
+                    Answer::DeploymentSaved(id) if id.len() == 32 => id,
                     Answer::Error(c, v) => {
                         env.outcome.effect = Effect::None;
                         return Err(Failure::authority(c, v));

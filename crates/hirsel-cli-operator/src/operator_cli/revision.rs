@@ -16,29 +16,27 @@ use super::{
 use crate::{
     launcher::session::Wire,
     operator::{
-        Answer, Ask, Disposal, Input, StackDependency, StackPlan, StackRollbackAction, StackRoot,
+        Answer, Ask, DeploymentDependency, DeploymentMember, DeploymentPlan,
+        DeploymentRollbackAction, Disposal, Input,
     },
 };
 use hirsel_core_ids::hex;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-pub(super) fn fits_frame(revision: &StackPlan) -> Result<(), Failure> {
-    let ask = Ask::Pinned(0, 0, Ask::StackSave(revision.clone()).encode());
-    let object = format!(
-        "the StackSave of deployment revision `{}` ({} members)",
-        revision.name,
-        revision.roots.len()
-    );
+pub(super) fn fits_frame(revision: &DeploymentPlan) -> Result<(), Failure> {
+    let ask = Ask::Pinned(0, 0, Ask::DeploymentSave(revision.clone()).encode());
+    let (name, count) = (&revision.name, revision.roots.len());
+    let object = format!("the DeploymentSave of deployment revision `{name}` ({count} members)");
     crate::operator::fits_frame(&object, ask.encode().len()).map_err(Failure::io)
 }
 
-pub(super) fn member_root(begin: &Ask, dependencies: Vec<StackDependency>, job: bool) -> StackRoot {
+pub(super) fn member(begin: &Ask, deps: Vec<DeploymentDependency>, job: bool) -> DeploymentMember {
     let begin = begin.encode();
-    StackRoot {
+    DeploymentMember {
         intent_digest: Sha256::digest(&begin).to_vec(),
         begin,
-        dependencies,
+        dependencies: deps,
         job,
     }
 }
@@ -64,7 +62,7 @@ fn retained_members(
     target: &Target,
     authority: u128,
     wait: Option<&Wait>,
-) -> Result<std::collections::BTreeMap<String, (Vec<u8>, StackRoot)>, Failure> {
+) -> Result<std::collections::BTreeMap<String, (Vec<u8>, DeploymentMember)>, Failure> {
     let mut retained = std::collections::BTreeMap::new();
     let (Some(next), Some(previous)) = (&declaration.installation, &declaration.previous) else {
         return Ok(retained);
@@ -99,11 +97,11 @@ fn retained_members(
     let status = match query(
         target,
         authority,
-        &Ask::StackStatus(previous.clone()),
+        &Ask::DeploymentStatus(previous.clone()),
         wait,
         Effect::None,
     )? {
-        Answer::StackStatus(hash, _, rows)
+        Answer::DeploymentStatus(hash, _, rows)
             if hash == *previous && rows.len() == saved.roots.len() =>
         {
             rows
@@ -265,7 +263,7 @@ pub(super) fn submit(
             prepared.approvals,
             false,
         )?;
-        let root = member_root(&ask, dependencies, job);
+        let root = member(&ask, dependencies, job);
         receipts.push((
             children.len(),
             Receipt {
@@ -286,7 +284,7 @@ pub(super) fn submit(
             prepared.assets,
         ));
     }
-    let revision = StackPlan {
+    let revision = DeploymentPlan {
         installation: declaration.installation,
         name: revision_name,
         previous: declaration.previous,
@@ -294,7 +292,7 @@ pub(super) fn submit(
         roots,
     };
     env.set_target(json!(target));
-    env.set_operation(json!({"kind":"stack","request_id":hex::encode(request)}));
+    env.set_operation(json!({"kind":"deployment","request_id":hex::encode(request)}));
     fits_frame(&revision)?;
     let mut review = Review::new(request);
     review.revision(authority, &bounds, &revision)?;
@@ -323,7 +321,7 @@ pub(super) fn submit(
     if plan {
         parent.record(true)?;
         env.set_outcome("Planned", super::finite::Effect::None);
-        env.set_result(json!({"review_digest":parent.review_digest,"desired_digest":desired,"stack":revision.name}));
+        env.set_result(json!({"review_digest":parent.review_digest,"desired_digest":desired,"app_key":revision.name}));
         if !distributed {
             return Ok(());
         }
@@ -334,7 +332,7 @@ pub(super) fn submit(
         let install = revision.installation.as_ref().unwrap();
         if plan {
             env.set_outcome("Planned", super::finite::Effect::None);
-            env.set_result(json!({"review_digest":parent.review_digest,"installation_decision":hex::encode(&decision), "install_id":hex::encode(&install.install_id), "previous":revision.previous.as_deref().map(hex::encode), "members":install.members,"stack":revision.name,"desired_digest":desired}));
+            env.set_result(json!({"review_digest":parent.review_digest,"installation_decision":hex::encode(&decision), "install_id":hex::encode(&install.install_id), "previous":revision.previous.as_deref().map(hex::encode), "members":install.members,"app_key":revision.name,"desired_digest":desired}));
             return Ok(());
         }
         let stage = hirsel_core_driver::app::distribution::review_digest(
@@ -365,11 +363,11 @@ pub(super) fn submit(
         match query(
             target,
             authority,
-            &Ask::StackStatus(expected.clone()),
+            &Ask::DeploymentStatus(expected.clone()),
             wait,
             Effect::Possible,
         )? {
-            Answer::StackStatus(hash, true, rows)
+            Answer::DeploymentStatus(hash, true, rows)
                 if hash == expected && rows.len() == children.len() =>
             {
                 Some(rows)
@@ -397,7 +395,7 @@ pub(super) fn submit(
                 .map_err(|e| fleet::catalog(e, env.outcome.effect))?;
             env.outcome.effect = Effect::Possible;
             target
-                .send(&mut connection, authority, &Ask::StackSave(revision))
+                .send(&mut connection, authority, &Ask::DeploymentSave(revision))
                 .map_err(|e| fleet::catalog(e, Effect::Possible))?;
             connection
                 .recv()
@@ -445,7 +443,7 @@ pub(super) fn submit(
                 }));
                 return Ok(());
             }
-            Answer::StackSaved(hash) if hash == expected => hash,
+            Answer::DeploymentSaved(hash) if hash == expected => hash,
             Answer::Error(c, v) => {
                 env.outcome.effect = super::finite::Effect::None;
                 return Err(refused(c, v));
@@ -460,11 +458,11 @@ pub(super) fn submit(
         let status = match query(
             target,
             authority,
-            &Ask::StackStatus(digest.clone()),
+            &Ask::DeploymentStatus(digest.clone()),
             wait,
             Effect::Possible,
         )? {
-            Answer::StackStatus(hash, true, rows)
+            Answer::DeploymentStatus(hash, true, rows)
                 if hash == digest && rows.len() == children.len() =>
             {
                 rows
@@ -554,7 +552,7 @@ pub(super) fn submit(
         env.result_mut()["roots"].as_array_mut().unwrap().push(json!({"group":row.name,"operation":loc.id,"outcome":child.inner.outcome,"result":child.inner.result}));
     }
     env.set_outcome(
-        "StackSaved",
+        "DeploymentSaved",
         if env.exit == 0 {
             super::finite::Effect::Committed
         } else {
@@ -588,8 +586,9 @@ pub(super) fn rollback(
             )
         })?;
     let authority = target.authority()?;
-    let rb_plan = match target.query(authority, &Ask::StackRollback(rev_digest.clone()), wait)? {
-        Answer::StackRollback(plan) if plan.revision == rev_digest => plan,
+    let ask = Ask::DeploymentRollback(rev_digest.clone());
+    let rb_plan = match target.query(authority, &ask, wait)? {
+        Answer::DeploymentRollback(plan) if plan.revision == rev_digest => plan,
         Answer::Error(c, v) => return Err(Failure::authority(c, v)),
         _ => return Err(Failure::damaged("expected deployment rollback plan")),
     };
@@ -614,7 +613,7 @@ pub(super) fn rollback(
     let rev_out = hex::encode(&rb_plan.revision);
     env.set_target(json!(target));
     env.set_operation(json!({
-        "kind": "stack_rollback",
+        "kind": "deployment_rollback",
         "request_id": hex::encode(request),
         "rolled_back_revision": rev_out,
     }));
@@ -634,7 +633,7 @@ pub(super) fn rollback(
     for (idx, root_entry) in rb_plan.roots.into_iter().enumerate() {
         let name = root_entry.name;
         match root_entry.action {
-            StackRollbackAction::RollbackUnchanged(reason) => {
+            DeploymentRollbackAction::RollbackUnchanged(reason) => {
                 env.text.push(format!("{name}: unchanged ({reason})"));
                 results[idx] = Some(json!({
                     "group": name,
@@ -645,7 +644,7 @@ pub(super) fn rollback(
                     "result": {"already_at": true},
                 }));
             }
-            StackRollbackAction::RollbackRelease(
+            DeploymentRollbackAction::RollbackRelease(
                 subject,
                 registration,
                 activation,
@@ -653,7 +652,7 @@ pub(super) fn rollback(
                 recipe,
             ) => {
                 let mut hasher = Sha256::new();
-                hasher.update(b"hirsel.stack.rollback.v1");
+                hasher.update(b"hirsel.deployment.rollback.v1");
                 hasher.update(request);
                 hasher.update(&name);
                 let id = hasher.finalize()[..16].to_vec();
@@ -714,10 +713,10 @@ pub(super) fn rollback(
                     },
                     plan && !distributed,
                 )?;
-                revision_roots.push(member_root(&ask, Vec::new(), false));
+                revision_roots.push(member(&ask, Vec::new(), false));
                 release_children.push((idx, name, activation, id, loc, ask, upload));
             }
-            StackRollbackAction::RollbackRetire(subject) => {
+            DeploymentRollbackAction::RollbackRetire(subject) => {
                 if distributed {
                     return Err(Failure::input(
                         "revision",
@@ -725,7 +724,7 @@ pub(super) fn rollback(
                     ));
                 }
                 let mut hasher = Sha256::new();
-                hasher.update(b"hirsel.stack.rollback.v1");
+                hasher.update(b"hirsel.deployment.rollback.v1");
                 hasher.update(request);
                 hasher.update(&name);
                 let id = hasher.finalize()[..16].to_vec();
@@ -755,7 +754,7 @@ pub(super) fn rollback(
         env.set_outcome("AlreadyAt", super::finite::Effect::None);
         env.set_result(json!({
             "already_at": true,
-            "stack": rb_plan.stack,
+            "app_key": rb_plan.app_key,
             "rolled_back_revision": rev_out,
             "is_current": rb_plan.is_current,
             "roots": results.into_iter().flatten().collect::<Vec<_>>(),
@@ -771,9 +770,9 @@ pub(super) fn rollback(
         if let Some(install) = &mut installation {
             install.operation = request.to_vec();
         }
-        let mut revision = StackPlan {
+        let mut revision = DeploymentPlan {
             installation,
-            name: rb_plan.stack.clone(),
+            name: rb_plan.app_key.clone(),
             previous: Some(rb_plan.current_head),
             parallel: revision_roots.len() as u64,
             roots: revision_roots,
@@ -821,7 +820,7 @@ pub(super) fn rollback(
         }
         fits_frame(&revision)?;
         env.outcome.effect = super::finite::Effect::Possible;
-        let saved = match target.query(authority, &Ask::StackSave(revision), wait)? {
+        let saved = match target.query(authority, &Ask::DeploymentSave(revision), wait)? {
             Answer::AlreadyAt {
                 recipe,
                 desired_digest,
@@ -847,7 +846,7 @@ pub(super) fn rollback(
                 }
                 None
             }
-            Answer::StackSaved(hash) if hash.len() == 32 => Some(hash),
+            Answer::DeploymentSaved(hash) if hash.len() == 32 => Some(hash),
             Answer::Error(c, v) => {
                 env.outcome.effect = super::finite::Effect::None;
                 return Err(Failure::authority(c, v));
@@ -859,8 +858,8 @@ pub(super) fn rollback(
             env.operation_mut()["revision"] = json!(&new_hex);
             new_revision_hex = Some(new_hex);
             let status =
-                match target.query(authority, &Ask::StackStatus(new_digest.clone()), wait)? {
-                    Answer::StackStatus(hash, true, rows)
+                match target.query(authority, &Ask::DeploymentStatus(new_digest.clone()), wait)? {
+                    Answer::DeploymentStatus(hash, true, rows)
                         if hash == new_digest && rows.len() == release_children.len() =>
                     {
                         rows
@@ -984,7 +983,7 @@ pub(super) fn rollback(
             .iter()
             .all(|row| row["outcome"]["kind"] == "AlreadyAt");
     env.set_result(json!({
-        "stack": rb_plan.stack,
+        "app_key": rb_plan.app_key,
         "rolled_back_revision": rev_out,
         "is_current": rb_plan.is_current,
         "revision": new_revision_hex,
@@ -994,7 +993,7 @@ pub(super) fn rollback(
         env.result_mut()["already_at"] = json!(true);
         env.set_outcome("AlreadyAt", super::finite::Effect::None);
     } else {
-        env.set_outcome("StackSaved", super::finite::Effect::Committed);
+        env.set_outcome("DeploymentSaved", super::finite::Effect::Committed);
     }
     Ok(())
 }

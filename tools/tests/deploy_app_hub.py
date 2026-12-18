@@ -304,7 +304,7 @@ def attach(hirsel, work, env, data, tag, action, previous=None):
     command = (["update", "--instance", alias, work / f"{tag}.hpkg"] if previous
                else ["deploy", work / f"{tag}.hpkg", "--as", alias])
     if previous:
-        command.extend(["--set", "deploy.stack.previous=" + previous["revision"]])
+        command.extend(["--set", "deploy.previous_revision=" + previous["revision"]])
     command.extend(["--offline", "--package-store", work / "recipient", "--set", "deploy.tenant.hub=test",
                     "--set", f"deploy.attach.hub.items=site,{key},{action}"])
     if alias == "a":

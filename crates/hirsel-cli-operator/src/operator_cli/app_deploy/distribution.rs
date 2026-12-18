@@ -83,7 +83,7 @@ impl Install<'_> {
         let guard = inputs
             .settings
             .iter()
-            .find_map(|s| s.strip_prefix("deploy.stack.previous="))
+            .find_map(|s| s.strip_prefix("deploy.previous_revision="))
             .map(|s| hex::decode_lower_32(s).ok_or_else(|| bad("invalid previous revision".into())))
             .transpose()?;
         let tenant = installation_tenant(&inputs.settings)?;
@@ -108,7 +108,7 @@ impl Install<'_> {
             }
             Some(target)
         };
-        // Do not look up a new head on replay. StackSave checks the recorded
+        // Do not look up a new head on replay. DeploymentSave checks the recorded
         // operation before enforcing this exact predecessor atomically.
         let previous = if self.approval.is_some() {
             reviewed_previous

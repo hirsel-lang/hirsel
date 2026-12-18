@@ -1,7 +1,7 @@
 use super::{Error, finite::Failure};
 use crate::operator::{
-    CeilingBinding, ClassCeiling, ClassLine, ClassRoom, Code, Disposal, Forward, Front,
-    FrontChallenge, FrontName, Record, Registration, StackDependency,
+    CeilingBinding, ClassCeiling, ClassLine, ClassRoom, Code, DeploymentDependency, Disposal,
+    Forward, Front, FrontChallenge, FrontName, Record, Registration,
 };
 use hirsel_config_schema::{
     Config,
@@ -108,7 +108,7 @@ pub struct GroupPlan {
     pub desired_digest: [u8; 32],
     pub approvals: Vec<String>,
     pub sealed: Vec<(String, String)>,
-    pub dependencies: Vec<StackDependency>,
+    pub dependencies: Vec<DeploymentDependency>,
     pub job: bool,
     pub recipe: Option<String>,
     pub manifest_digest: [u8; 32],
@@ -280,7 +280,7 @@ struct Root {
     spread: Option<Vec<String>>,
     publications: Vec<Publication>,
     classes: Vec<Class>,
-    dependencies: Vec<StackDependency>,
+    dependencies: Vec<DeploymentDependency>,
     assets: Vec<h::Asset>,
     manifest_digest: [u8; 32],
 }
@@ -373,7 +373,7 @@ impl Declaration {
             .transpose()?
             .unwrap_or(false);
         let previous = settings
-            .take("deploy.stack.previous")
+            .take("deploy.previous_revision")
             .map(|raw| {
                 hex::decode(&raw)
                     .filter(|b| b.len() == 32)

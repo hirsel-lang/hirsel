@@ -499,7 +499,7 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
     hub_addr = free_address()
     sidecar_addr = free_address()
 
-    hub_args = ["--banner", "golden-stack"]
+    hub_args = ["--banner", "golden-app"]
     if hub_calls_only:
         hub_args.extend(["--routes", "wire"])
     member_settings = [
@@ -510,7 +510,7 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
         "--set",
         f"deploy.arguments.hub={json.dumps(hub_args)}",
         "--set",
-        'deploy.arguments.sidecar=["--tag","sidecar-stack"]',
+        'deploy.arguments.sidecar=["--tag","sidecar-app"]',
     ]
 
     plan_out = work / "offline-plan.json"
@@ -526,7 +526,7 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
     assert set(roots_by_name) == {"hub", "sidecar"}, roots_by_name
     for group_name, addr, front_host, expected_args in (
         ("hub", hub_addr, "hub.golden.test", hub_args),
-        ("sidecar", sidecar_addr, "sidecar.golden.test", ["--tag", "sidecar-stack"]),
+        ("sidecar", sidecar_addr, "sidecar.golden.test", ["--tag", "sidecar-app"]),
     ):
         row = roots_by_name[group_name]
         assert row["recipe_resolved"] is True, row
@@ -587,7 +587,7 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
             assert_unpublished(hirsel, env, group, addr)
         mark("refused both pending creations and verified neither root was published")
 
-        v1_revision, roots = pending_creation("--set", f"deploy.stack.previous={refused_revision}")
+        v1_revision, roots = pending_creation("--set", f"deploy.previous_revision={refused_revision}")
         for row in roots.values():
             approve_creation(hirsel, env, row)
         mark("explicitly approved both v1 roots")
@@ -639,8 +639,8 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
             info_v1 = http_json(f"http://{hub_addr}/info")
             assert info_v1 == {
                 "version": "v1",
-                "banner": "golden-stack",
-                "hmac": expected_hmac("v1", "golden-stack"),
+                "banner": "golden-app",
+                "hmac": expected_hmac("v1", "golden-app"),
             }, info_v1
 
         assert ws_call(hirsel, env, hub_image, hub_url, "main/put_note", json.dumps(["k1", "hello-v1"])) == "v1:hello-v1"
@@ -828,7 +828,7 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
             "--code-store",
             code_store,
             "--set",
-            f"deploy.stack.previous={v1_revision}",
+            f"deploy.previous_revision={v1_revision}",
             *member_settings,
             "--approve",
             "held",
@@ -861,8 +861,8 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
         info_v2 = http_json(f"http://{hub_addr}/info")
         assert info_v2 == {
             "version": "v2",
-            "banner": "golden-stack",
-            "hmac": expected_hmac("v2", "golden-stack"),
+            "banner": "golden-app",
+            "hmac": expected_hmac("v2", "golden-app"),
         }, info_v2
         assert ws_query(hirsel, env, hub_image, hub_url, "main/get_note", "k1") == {
             "tag": "Some",
@@ -909,7 +909,7 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
         updated = run_json(
             hirsel, env, "deploy", app_v2, *deploy_args_by_app[app_v2],
             "--code-store", code_store, *member_settings,
-            "--set", f"deploy.stack.previous={deployed_v2['result']['revision']}",
+            "--set", f"deploy.previous_revision={deployed_v2['result']['revision']}",
             "--approve", "held", "--wait", "--json",
         )
         updated_roots = {row["group"]: row for row in updated["result"]["roots"]}

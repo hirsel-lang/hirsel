@@ -60,7 +60,7 @@ def place_origin(hirsel, work):
                 hirsel, env, "deploy", app_dir, *deploy_args, "--code-store", code, "--approve", "held", "--wait", "--json",
                 "--set", f"deploy.listen.hub={addr}", "--set", f"deploy.listen.sidecar={free_address()}",
                 "--set", 'deploy.arguments.hub=["--banner","origin-law"]',
-                "--set", 'deploy.arguments.sidecar=["--tag","sidecar-stack"]', expected_code=75,
+                "--set", 'deploy.arguments.sidecar=["--tag","sidecar-app"]', expected_code=75,
             )
             for root in submitted["result"]["roots"]:
                 approve_creation(hirsel, env, root)

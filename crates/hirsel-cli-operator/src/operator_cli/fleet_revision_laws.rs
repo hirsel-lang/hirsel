@@ -134,7 +134,7 @@ fn fleet_preview_never_submits_and_changed_review_cannot_apply() {
             .spawn(|| host.deploy_and_wake(&app, &["--approve", &format!("@{}", path.display())]));
         host.existing("seat");
         let (mut socket, ask, _) = host.accept();
-        assert!(matches!(ask, Ask::StackSave(_)));
+        assert!(matches!(ask, Ask::DeploymentSave(_)));
         // A valid client-side review cannot turn a Catalog refusal into approval.
         MockHost::write_ans(
             &mut socket,
@@ -173,13 +173,13 @@ fn fleet_lost_child_reconciles_before_another_submission() {
         host.existing("alpha");
         host.existing("beta");
         let (mut socket, ask, _) = host.accept();
-        let Ask::StackSave(plan) = ask else {
-            panic!("expected StackSave")
+        let Ask::DeploymentSave(plan) = ask else {
+            panic!("expected DeploymentSave")
         };
         let path = hirsel_cli_launcher::operator_cli::receipt::operations_dir()
             .unwrap()
-            .join(format!("stack-{request}.json"));
-        let original = std::fs::read(&path).expect("durable map precedes first StackSave");
+            .join(format!("deployment-{request}.json"));
+        let original = std::fs::read(&path).expect("durable map precedes first DeploymentSave");
         let issued = std::fs::read(path.with_extension("issued")).expect("missing issued marker");
         assert_eq!(
             serde_json::from_slice::<String>(&issued).unwrap(),
@@ -188,7 +188,7 @@ fn fleet_lost_child_reconciles_before_another_submission() {
         let mut persisted: serde_json::Value = serde_json::from_slice(&original).unwrap();
         let publication = publications
             .try_recv()
-            .expect("StackSave before publication");
+            .expect("DeploymentSave before publication");
         assert_eq!(publication, persisted);
         // A second independent Catalog can serve the same group names. Its
         // pin, predecessor, capabilities and role are still review inputs.
@@ -207,7 +207,7 @@ fn fleet_lost_child_reconciles_before_another_submission() {
         let mut b = plan.clone();
         a.roots.truncate(1);
         b.roots.remove(0);
-        let review = |catalog: u128, bounds_b: &Bounds, second: &StackPlan| {
+        let review = |catalog: u128, bounds_b: &Bounds, second: &DeploymentPlan| {
             let mut review =
                 crate::operator_cli::receipt::fleet::Review::new(&hex::decode(&request).unwrap());
             review.revision(41, &bounds, &a).unwrap();
@@ -238,14 +238,15 @@ fn fleet_lost_child_reconciles_before_another_submission() {
             panic!()
         };
         subject.predecessor = Some(2);
-        changed.roots[0] = crate::operator_cli::revision::member_root(&begin, vec![], false);
+        changed.roots[0] = crate::operator_cli::revision::member(&begin, vec![], false);
         assert_ne!(
             approved.review_digest,
             review(42, &bounds, &changed).review_digest
         );
         let mut hash = Sha256::new();
-        hash.update(25u32.to_le_bytes());
-        hash.update(b"hirsel.host.stack.plan.v1");
+        let domain = b"hirsel.host.deployment.plan.v1";
+        hash.update((domain.len() as u32).to_le_bytes());
+        hash.update(domain);
         hash.update(host.hi.to_le_bytes());
         hash.update(host.lo.to_le_bytes());
         hash.update(plan.encode());
@@ -257,7 +258,7 @@ fn fleet_lost_child_reconciles_before_another_submission() {
                 let Ask::Begin(id, subject, ..) = Ask::decode(&root.begin).unwrap() else {
                     panic!()
                 };
-                StackReceipt {
+                DeploymentReceipt {
                     name: subject.name,
                     request: id,
                     intent_digest: root.intent_digest.clone(),
@@ -267,7 +268,7 @@ fn fleet_lost_child_reconciles_before_another_submission() {
                     predecessor: None,
                     candidate: None,
                     selected: None,
-                    readiness: StackReadiness::StackCold,
+                    readiness: DeploymentReadiness::MemberCold,
                     blocked: vec![],
                     job: None,
                     dispatch_failure: None,
@@ -275,12 +276,12 @@ fn fleet_lost_child_reconciles_before_another_submission() {
             })
             .collect();
         assert_ne!(rows[0].request, rows[1].request);
-        MockHost::write_ans(&mut socket, Answer::StackSaved(revision.clone()));
+        MockHost::write_ans(&mut socket, Answer::DeploymentSaved(revision.clone()));
         let (mut socket, ask, _) = host.accept();
-        assert_eq!(ask, Ask::StackStatus(revision.clone()));
+        assert_eq!(ask, Ask::DeploymentStatus(revision.clone()));
         MockHost::write_ans(
             &mut socket,
-            Answer::StackStatus(revision.clone(), true, rows.clone()),
+            Answer::DeploymentStatus(revision.clone(), true, rows.clone()),
         );
         let (socket, ask, _) = host.accept();
         assert_eq!(ask.encode(), plan.roots[0].begin);
@@ -345,15 +346,15 @@ fn fleet_lost_child_reconciles_before_another_submission() {
             .unwrap()
             .write_all(&original)
             .unwrap();
-        rows[1].blocked.push(StackDependency {
+        rows[1].blocked.push(DeploymentDependency {
             group: "alpha".into(),
-            condition: StackCondition::StackHealthy,
+            condition: DeploymentCondition::DependencyHealthy,
             optional: false,
         });
         let client = scope.spawn(deploy);
         let (mut socket, ask, _) = host.accept();
-        assert_eq!(ask, Ask::StackStatus(revision.clone()));
-        MockHost::write_ans(&mut socket, Answer::StackStatus(revision, true, rows));
+        assert_eq!(ask, Ask::DeploymentStatus(revision.clone()));
+        MockHost::write_ans(&mut socket, Answer::DeploymentStatus(revision, true, rows));
         let extra = host.try_accept().map(|(_, ask, _)| ask);
         assert!(
             extra.is_none(),
@@ -385,7 +386,7 @@ fn fleet_lost_child_reconciles_before_another_submission() {
 
 #[test]
 fn recording_and_replay_refuse_before_revision_effects() {
-    const CHILD: &str = "HIRSEL_TEST_STACK_RECORDING";
+    const CHILD: &str = "HIRSEL_TEST_REVISION_RECORDING";
     if std::env::var_os(CHILD).is_some() {
         let host = MockHost::new();
         let app = host.app_release(&[("seat".into(), host.recipe("seat", 0).to_string())]);
