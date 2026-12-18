@@ -849,7 +849,9 @@ Outcome: failure, primary cause `Fail("loop limit")` at 2:8; the body never runs
 => e` is a `bool` expression that may not move, assign or lend `mut`, and a guarded arm
 never counts toward exhaustiveness. Patterns are literals, closed ranges `a..=b` of
 integers or `char`, names, `_`, tuples and variants with labelled or positional fields, and
-`..` for remaining fields. A labelled field's pattern may be its label alone, punned as in
+`..` for remaining fields. Closed scalar range patterns (and literal patterns against them)
+across unguarded arms of one `match` must be pairwise disjoint; an overlap is refused at
+the later pattern (`compiler/hirsel-compiler/tests/range_laws.hirsel:60`). A labelled field's pattern may be its label alone, punned as in
 construction ([LANG-9](#lang-9-nominal-types)): `Rect(w, h)` is `Rect(w: w, h: h)` and binds
 `w` and `h`, and `Point(x, ..)` binds only `x`. A bare name among labelled fields that is not a
 field's label is refused here, at that name. A literal pattern matches exactly when `scrutinee == literal` is
