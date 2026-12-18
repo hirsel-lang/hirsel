@@ -84,7 +84,7 @@ impl VerifiedSidecar {
             DocsError::Integrity(format!("invalid running compiler tag v{version}: {e}"))
         })?;
         let compiler_sha256 = sha256_file(&executable)?;
-        let trust = hirsel_distribution::launcher::embedded_release_trust()
+        let trust = hirsel_distribution::startup::embedded_release_trust()
             .map_err(|e| DocsError::Integrity(format!("load release trust anchor: {e}")))?;
         Self::open_verified(&installed.docs_dir(), &tag, compiler_sha256, &trust)
     }

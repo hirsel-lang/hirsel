@@ -1,9 +1,7 @@
 mod bindings;
 mod catalog;
-pub use catalog::{Mirror, embedded_release_trust};
+pub use catalog::Mirror;
 mod generations;
-pub use generations::compiler_lease;
-pub(crate) use generations::observed;
 mod maintenance;
 pub(crate) use maintenance::remove_managed;
 #[cfg(test)]
@@ -21,6 +19,7 @@ use crate::{
     host::HOST,
     install::STATE,
     selection::{self, Invocation, LocalCompiler, Request, Resolution},
+    startup::{startup_json_failure, state},
 };
 use rustix::{fd::OwnedFd, fs::Mode, io::Errno};
 use std::{
@@ -51,16 +50,6 @@ fn home(launcher: &Path) -> Result<PathBuf> {
         ));
     }
     Ok(prefix)
-}
-
-fn state(home: &Path) -> Result<Option<OwnedFd>> {
-    let dir = match rustix::fs::open(home, fsx::DIR, Mode::empty()) {
-        Ok(dir) => dir,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(Failure::filesystem("open manager home", error.into())),
-    };
-    fsx::check_owned(&dir, "manager home")?;
-    fsx::owned_dir(&dir, STATE, None)
 }
 
 fn owns(home: &Path, state: Option<&OwnedFd>) -> Result<bool> {
@@ -126,8 +115,8 @@ pub struct Authority<'a> {
 impl<'a> Authority<'a> {
     pub(crate) fn production(source: &'a crate::ReleaseSource) -> Self {
         Self {
-            root: catalog::ROOT,
-            grants: catalog::KEYS,
+            root: crate::startup::ROOT,
+            grants: crate::startup::KEYS,
             catalog: source,
             assets: source,
             hooks: &(),
@@ -336,68 +325,6 @@ fn download_mirror() -> Result<Option<ReleaseSource>> {
     env::var_os(DOWNLOAD_BASE)
         .map(|base| ReleaseSource::mirror(&base, DOWNLOAD_BASE))
         .transpose()
-}
-
-pub fn startup_json_failure<T: AsRef<std::ffi::OsStr>>(
-    args: &[T],
-    failure: &Failure,
-) -> Option<i32> {
-    let (command, stream) = hirsel_cli_args::render::detect_json_invocation(args)?;
-    let mut contract = hirsel_cli_args::default_contract(&command);
-    if contract == hirsel_envelope::ContractMode::Submit
-        && args
-            .iter()
-            .map(AsRef::as_ref)
-            .take_while(|arg| *arg != "--")
-            .any(|arg| arg == "--dry-run" || arg == "--plan")
-    {
-        contract = hirsel_envelope::ContractMode::Plan;
-    }
-    let mut env: hirsel_envelope::Envelope<serde_json::Value> =
-        hirsel_envelope::Envelope::ok(command.clone(), contract, None);
-    env.outcome = hirsel_envelope::Outcome::new("Observed", failure.effect.envelope_effect());
-    if failure.code != Code::InvalidInput {
-        env.target = Some(serde_json::json!(crate::host::HOST));
-    }
-    let (mut refusal, mut diagnostics, next) = failure.to_envelope_parts();
-    if hirsel_cli_args::exits::is_registry(&command) {
-        let (code, exit_class, retry) = match failure.code {
-            Code::InvalidInput | Code::UnsupportedInlineToolchain | Code::StaleInstall => (
-                refusal.code,
-                hirsel_envelope::ExitClass::Invalid,
-                hirsel_envelope::RetryPolicy::None,
-            ),
-            Code::IntegrityFailure => (
-                hirsel_envelope::RefusalCode::RegistryTrust,
-                hirsel_envelope::ExitClass::Trust,
-                hirsel_envelope::RetryPolicy::None,
-            ),
-            Code::Busy | Code::Unavailable => (
-                hirsel_envelope::RefusalCode::RegistryBusy,
-                hirsel_envelope::ExitClass::Transient,
-                hirsel_envelope::RetryPolicy::After { after_seconds: 1 },
-            ),
-            _ => (
-                refusal.code,
-                hirsel_envelope::ExitClass::Negative,
-                hirsel_envelope::RetryPolicy::None,
-            ),
-        };
-        refusal.code = code;
-        refusal.exit_class = exit_class;
-        refusal.retry = retry;
-        if let Some(first) = diagnostics.first_mut() {
-            first.code = code;
-        }
-    }
-    env.fail(refusal, diagnostics);
-    env.next = next;
-    let exit = if stream {
-        hirsel_cli_args::render::emit_stream_end(serde_json::json!({"command": command}), &mut env)
-    } else {
-        hirsel_cli_args::render::emit_json(&mut env)
-    };
-    Some(exit)
 }
 
 pub fn run_with(authority: &Authority<'_>, arguments: Vec<std::ffi::OsString>) -> Result<i32> {

@@ -267,7 +267,7 @@ fn load_trust(root: Option<&Path>, keys: Option<&Path>) -> Result<Trust, Box<dyn
             let keys_bytes = read_bounded(keys_path, ENVELOPE_LIMIT as u64)?;
             Ok(Trust::update(&public, &keys_bytes, 0)?)
         }
-        (None, None) => Ok(hirsel_distribution::launcher::embedded_release_trust()?),
+        (None, None) => Ok(hirsel_distribution::startup::embedded_release_trust()?),
         _ => Err("toolchain-docs: --trust-root and --trust-keys must be provided together".into()),
     }
 }

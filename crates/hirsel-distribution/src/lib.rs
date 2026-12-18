@@ -33,6 +33,7 @@ mod path;
 mod release;
 mod release_zstd;
 pub mod selection;
+pub mod startup;
 pub mod statements;
 mod transaction;
 mod transport;

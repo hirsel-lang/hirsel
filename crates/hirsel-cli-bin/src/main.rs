@@ -36,7 +36,7 @@ fn main() {
     }
     #[cfg(not(hirsel_native_settings))]
     hirsel_core_eval::validate::install();
-    use hirsel_distribution::launcher::startup_json_failure;
+    use hirsel_distribution::startup::startup_json_failure;
     let raw_args: Vec<_> = std::env::args_os().skip(1).collect();
     let args = match raw_args
         .iter()
@@ -64,7 +64,7 @@ fn main() {
                     format!("locate running compiler: {e}"),
                 )
             })
-            .and_then(|path| hirsel_distribution::launcher::compiler_lease(&path))
+            .and_then(|path| hirsel_distribution::startup::compiler_lease(&path))
         {
             Ok(lease) => lease,
             Err(failure) => {

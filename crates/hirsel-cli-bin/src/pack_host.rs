@@ -16,7 +16,7 @@ fn generation_lease() -> Result<Option<std::os::fd::OwnedFd>, Box<dyn std::error
         .parent()
         .and_then(hirsel_core_driver::installation::libexec_prefix);
     match prefix {
-        Some(prefix) => Ok(hirsel_distribution::launcher::compiler_lease(
+        Some(prefix) => Ok(hirsel_distribution::startup::compiler_lease(
             &prefix.join("hirsel"),
         )?),
         None => Ok(None),

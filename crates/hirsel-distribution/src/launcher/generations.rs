@@ -22,35 +22,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Generation {
-    pub tag: Tag,
-    pub archive: Digest,
-    pub record: Digest,
-    pub inventory: Digest,
-    compiler_leases: bool,
-}
-
-impl Generation {
-    pub(super) fn path(&self, home: &Path) -> PathBuf {
-        home.join("toolchains")
-            .join(self.tag.canonical())
-            .join(HOST)
-            .join(self.archive.to_string())
-    }
-}
-
-fn key(tag: &Tag) -> String {
-    format!("generation-{}.json", Digest::of(tag.canonical().as_bytes()))
-}
-
-pub(super) fn owned_id(state: &OwnedFd) -> Result<String> {
-    match fsx::read_record::<Owner>(state, "owner.json")? {
-        Some(owner) if owner.v == 2 && valid_hex(&owner.install_id, 32) => Ok(owner.install_id),
-        _ => Err(Failure::integrity("invalid manager owner record")),
-    }
-}
+use crate::startup::generation_key as key;
+pub(super) use crate::startup::{
+    Generation, acquire_lease as acquire, owned_id, read_receipt as receipt,
+};
 
 pub(super) fn parent(home: &Path, tag: &Tag, create: bool) -> Result<Option<OwnedFd>> {
     let mut dir =
@@ -65,60 +40,6 @@ pub(super) fn parent(home: &Path, tag: &Tag, create: bool) -> Result<Option<Owne
         dir = child;
     }
     Ok(Some(dir))
-}
-
-/// A read-only empty file carries the lease through exec without granting a
-/// directory handle to children. Its name and inode survive generation GC.
-pub(super) fn acquire(
-    state: &OwnedFd,
-    archive: Digest,
-    exclusive: bool,
-    create: bool,
-) -> Result<Option<OwnedFd>> {
-    let name = format!("lease-{archive}");
-    let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    if create {
-        flags |= OFlags::CREATE;
-    }
-    let fd = openat(state, name.as_str(), flags, Mode::from_raw_mode(0o400))
-        .map_err(fsx::fs("open generation lease"))?;
-    fsx::check_owned(&fd, "generation lease")?;
-    let stat = rustix::fs::fstat(&fd).map_err(fsx::fs("inspect generation lease"))?;
-    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
-        || stat.st_nlink != 1
-        || stat.st_size != 0
-    {
-        return Err(Failure::integrity("invalid generation lease file"));
-    }
-    let how = if exclusive {
-        FlockOperation::NonBlockingLockExclusive
-    } else {
-        FlockOperation::NonBlockingLockShared
-    };
-    match flock(&fd, how) {
-        Ok(()) => Ok(Some(fd)),
-        Err(Errno::WOULDBLOCK) => Ok(None),
-        Err(error) => Err(Failure::filesystem("lock generation", error.into())),
-    }
-}
-
-pub(super) fn receipt(
-    dir: &OwnedFd,
-    owner: &str,
-    home: &Path,
-    tag: &Tag,
-    archive: Digest,
-) -> Result<Receipt> {
-    let receipt = fsx::read_record::<Receipt>(dir, RECEIPT)?
-        .ok_or_else(|| Failure::integrity("generation has no receipt"))?;
-    validate_receipt(&receipt, owner, home, &tag.version().to_string(), HOST)
-        .map_err(Failure::integrity)?;
-    if receipt.archive_sha256 != archive {
-        return Err(Failure::integrity(
-            "generation receipt differs from signed archive",
-        ));
-    }
-    Ok(receipt)
 }
 
 pub(super) fn lease(
@@ -148,87 +69,6 @@ pub(super) fn lease(
         return Ok(None);
     };
     receipt(&dir, &owned_id(state)?, home, &release.tag, release.archive)?;
-    Ok(Some(lease))
-}
-
-fn managed(executable: &Path) -> Result<Option<(&Path, &Path, Generation, OwnedFd)>> {
-    let Some(root) = executable.parent() else {
-        return Ok(None);
-    };
-    let Some(host) = root.parent() else {
-        return Ok(None);
-    };
-    let Some(tag_dir) = host.parent() else {
-        return Ok(None);
-    };
-    let Some(generations) = tag_dir.parent() else {
-        return Ok(None);
-    };
-    if executable.file_name() != Some(OsStr::new("hirsel"))
-        || generations.file_name() != Some(OsStr::new("toolchains"))
-        || host.file_name() != Some(OsStr::new(HOST))
-    {
-        return Ok(None);
-    }
-    let Some(home) = generations.parent() else {
-        return Ok(None);
-    };
-    let Some(state) = super::state(home)? else {
-        return Ok(None);
-    };
-    let tag: Tag = tag_dir
-        .file_name()
-        .and_then(OsStr::to_str)
-        .ok_or_else(|| Failure::integrity("invalid generation tag"))?
-        .parse()?;
-    let generation = fsx::read_record::<Generation>(&state, &key(&tag))?
-        .ok_or_else(|| Failure::integrity("missing generation history"))?;
-    if generation.path(home) != root {
-        return Err(Failure::integrity(
-            "physical compiler differs from generation history",
-        ));
-    }
-    Ok(Some((home, root, generation, state)))
-}
-
-pub(crate) fn observed(executable: &Path, version: &str, target: &str) -> Result<Option<Receipt>> {
-    let Some((home, root, generation, state)) = managed(executable)? else {
-        return Ok(None);
-    };
-    let dir = rustix::fs::open(root, fsx::DIR, Mode::empty())
-        .map_err(fsx::fs("open managed compiler"))?;
-    let r = receipt(
-        &dir,
-        &owned_id(&state)?,
-        home,
-        &generation.tag,
-        generation.archive,
-    )?;
-    if r.version != version || r.target != target {
-        return Err(Failure::integrity(
-            "running build differs from generation receipt",
-        ));
-    }
-    Ok(Some(r))
-}
-
-pub fn compiler_lease(executable: &Path) -> Result<Option<OwnedFd>> {
-    let Some((home, root, generation, state)) = managed(executable)? else {
-        return Ok(None);
-    };
-    let lease = acquire(&state, generation.archive, false, false)?
-        .ok_or_else(|| Failure::new(Code::Busy, "generation is being collected"))?;
-    let dir = rustix::fs::open(root, fsx::DIR, Mode::empty())
-        .map_err(fsx::fs("reopen leased generation"))?;
-    receipt(
-        &dir,
-        &owned_id(&state)?,
-        home,
-        &generation.tag,
-        generation.archive,
-    )?;
-    rustix::io::fcntl_setfd(&lease, rustix::io::FdFlags::empty())
-        .map_err(fsx::fs("inherit compiler generation lease"))?;
     Ok(Some(lease))
 }
 

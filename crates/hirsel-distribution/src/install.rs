@@ -217,7 +217,7 @@ fn standalone(
         .parent()
         .ok_or("executable has no toolchain directory")?;
     if let Some(receipt) =
-        crate::launcher::observed(executable, version, target).map_err(|e| e.detail)?
+        crate::startup::observed(executable, version, target).map_err(|e| e.detail)?
     {
         if !recognized_build || !same_inode(&owned(executable, false)?, executable_metadata) {
             return Err("running compiler differs from its managed generation".into());

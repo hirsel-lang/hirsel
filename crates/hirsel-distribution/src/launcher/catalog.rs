@@ -2,6 +2,7 @@ use crate::{
     Code, Digest, Failure, Locked, ReleaseSource, Result, Tag, fsx,
     host::HOST,
     selection::{Catalog, Checkpoint, Decisions, Lookup, Resolution, Resolver, Winner},
+    startup::Authorization,
     statements::{ENVELOPE_LIMIT, Record, Trust},
 };
 use rustix::fd::OwnedFd;
@@ -13,37 +14,6 @@ use std::{
 };
 
 const FIRST_INLINE_RELEASE: &str = include_str!("../../../../docs/spec/inline-toolchain-floor");
-pub(super) const ROOT: &[u8; 32] =
-    include_bytes!("../../../../tools/toolchain-dist/release-trust/root.pub");
-pub(super) const KEYS: &[u8] =
-    include_bytes!("../../../../tools/toolchain-dist/release-trust/keys.json");
-
-pub fn embedded_release_trust() -> Result<Trust> {
-    let embedded = Trust::update(ROOT, KEYS, 0)?;
-    let Some(home) = std::env::var_os("HIRSEL_HOME")
-        .map(PathBuf::from)
-        .or_else(|| hirsel_dirs::home().map(|home| home.join(".hirsel")))
-    else {
-        return Ok(embedded);
-    };
-    let path = home.join(crate::install::STATE).join("release-keys.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Ok(embedded);
-    };
-    let Ok(cached) = serde_json::from_slice::<Authorization>(&bytes) else {
-        return Ok(embedded);
-    };
-    if cached.sequence <= embedded.sequence {
-        return Ok(embedded);
-    }
-    Ok(Trust::cached(
-        ROOT,
-        cached.envelope.as_bytes(),
-        cached.sequence,
-        cached.digest,
-    )
-    .unwrap_or(embedded))
-}
 
 #[derive(Deserialize, Serialize)]
 struct Pointer {
@@ -304,14 +274,6 @@ pub(super) enum Selection<'a> {
     Project(&'a Winner),
     Bootstrap(&'a crate::Channel),
     Inspect(&'a crate::Channel),
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Authorization {
-    sequence: u64,
-    digest: Digest,
-    envelope: String,
 }
 
 fn trust(store: &Store<'_>, authority: &super::Authority<'_>, refresh: bool) -> Result<Trust> {
