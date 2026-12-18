@@ -25,6 +25,9 @@ SOURCES = ROOT / "tools/self-hosting"
 TAG = "v1.2.3"
 TARGET = "x86_64-unknown-linux-gnu"
 NAME = f"hirsel-{TAG}-{TARGET}.tar.gz"
+LAUNCHER_NAME = f"hirsel-launcher-{TARGET}"
+LAUNCHER_BODY = hashlib.shake_256(b"synthetic launcher image").digest(4096)
+LAUNCHER_SHA = hashlib.sha256(LAUNCHER_BODY).hexdigest()
 
 
 def build(driver, root, units, grants, entry="main", client=None):
@@ -189,6 +192,86 @@ def directory(driver, root, client):
     check("accepted")
     print("directory mirror: 5 refusals and exact restart, no network or child exec", flush=True)
 
+    lwork = root / "launcher-local"
+    lmirror = lwork / "mirror"
+    lmirror.mkdir(parents=True)
+    lasset = lmirror / LAUNCHER_NAME
+
+    def check_launcher(args, expected):
+        out = lwork / "launcher.out"
+        if out.exists():
+            out.unlink()
+        run = offline(binary, lwork, *args)
+        success = expected == "accepted"
+        assert (run.returncode, run.stdout, run.stderr) == (
+            0 if success else 1, (expected + "\n").encode(), b""), run
+        if success:
+            assert out.read_bytes() == LAUNCHER_BODY
+        else:
+            assert not out.exists()
+
+    check_launcher(["launcher-offline", LAUNCHER_SHA], "missing")
+    check_launcher(["launcher-dir", "file:///mirror", LAUNCHER_SHA], "missing")
+    other_bin = lmirror / "other"
+    other_bin.write_bytes(LAUNCHER_BODY)
+    lasset.symlink_to(other_bin.name)
+    check_launcher(["launcher-dir", "file:///mirror", LAUNCHER_SHA], "filesystem")
+    lasset.unlink()
+    lasset.write_bytes(bytes([LAUNCHER_BODY[0] ^ 1]) + LAUNCHER_BODY[1:])
+    check_launcher(["launcher-dir", "file:///mirror", LAUNCHER_SHA], "integrity launcher checksum mismatch")
+    lasset.write_bytes(LAUNCHER_BODY)
+    check_launcher(["launcher-dir", "file:///mirror", LAUNCHER_SHA], "accepted")
+    print("launcher image local: offline refusal, symlink/digest refusals and verified directory read", flush=True)
+
+    ework = root / "export-admit"
+    ework.mkdir()
+    (ework / "verified").write_bytes(BODY)
+    (ework / "corrupt").write_bytes(bytes([BODY[0] ^ 1]) + BODY[1:])
+    (ework / "taken").write_bytes(b"existing")
+    for args, expected in (
+        (["export", "verified", str(len(BODY)), SHA, "taken"], "invalid"),
+        (["export", "corrupt", str(len(BODY)), SHA, "exported.tar.gz"], "integrity archive checksum or size mismatch"),
+        (["export", "verified", str(len(BODY)), SHA, "exported.tar.gz"], "accepted"),
+    ):
+        run = offline(binary, ework, *args)
+        success = expected == "accepted"
+        assert (run.returncode, run.stdout, run.stderr) == (
+            0 if success else 1, (expected + "\n").encode(), b""), run
+    assert (ework / "taken").read_bytes() == b"existing"
+    assert (ework / "exported.tar.gz").read_bytes() == BODY
+
+    # Admission pre-checks, store cache reuse, offline refusal and supplied+export.
+    awork = root / "admit-local"
+    awork.mkdir()
+    (awork / "taken").write_bytes(b"keep")
+    bad_sha = hashlib.sha256(b"wrong").hexdigest()
+    for args, expected in (
+        (["admit-local", "offline", str(len(BODY)), SHA, bad_sha, "-"],
+         "integrity signed archive differs from required checksum"),
+        (["admit-local", "offline", str(len(BODY)), SHA, "-", "taken"], "invalid"),
+        (["admit-local", "offline", str(len(BODY)), SHA, "-", "-"], "missing"),
+    ):
+        run = offline(binary, awork, *args)
+        assert (run.returncode, run.stdout, run.stderr) == (1, (expected + "\n").encode(), b""), run
+    assert (awork / "taken").read_bytes() == b"keep"
+
+    (awork / "archives").mkdir()
+    (awork / "archives" / SHA).write_bytes(bytes([BODY[0] ^ 1]) + BODY[1:])
+    run = offline(binary, awork, "admit-local", "offline", str(len(BODY)), SHA, "-", "-")
+    assert (run.returncode, run.stdout, run.stderr) == (
+        1, b"integrity archive checksum or size mismatch\n", b""), run
+    (awork / "archives" / SHA).write_bytes(BODY)
+    run = offline(binary, awork, "admit-local", "offline", str(len(BODY)), SHA, SHA, "from-cache.tar.gz")
+    assert (run.returncode, run.stdout, run.stderr) == (0, b"store\n", b""), run
+    assert (awork / "from-cache.tar.gz").read_bytes() == BODY
+
+    (awork / "independent").write_bytes(BODY)
+    (awork / "partial").unlink()
+    run = offline(binary, awork, "admit-local", "supplied", str(len(BODY)), SHA, SHA, "from-supplied.tar.gz")
+    assert (run.returncode, run.stdout, run.stderr) == (0, b"archive\n", b""), run
+    assert (awork / "from-supplied.tar.gz").read_bytes() == BODY
+    print("export & admit local: non-clobber export, checksum guard, store reuse and supplied export", flush=True)
+
 
 def loopback(root):
     peer = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -267,7 +350,7 @@ def exchange(binary, work, peer, listeners, args, script, expected):
                             except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
                                 pass  # A refused head can close the connection before the body.
         out, err = child.communicate()
-        success = expected in ("accepted", "received")
+        success = expected in ("accepted", "received", "store", "archive", "downloaded")
         assert (child.returncode, out, err) == (
             0 if success else 1, (expected + "\n").encode(), b""), (args, trace, expected, child.returncode, out, err)
         assert len(trace) == len(script), (args, trace)
@@ -406,6 +489,44 @@ def mirror(run, partial, first, other):
     check(reply(200, chunks(BODY), chunked, length=False), "accepted")
     check(resume, "accepted")
     print("mirror: complete digest, framing and EOF, exact 200 restart and 206 resume", flush=True)
+
+    # Online launcher image and admitted download+export checks.
+    lpath = f"/mirror/{TAG}/{LAUNCHER_NAME}"
+    lauth = origin(first) + lpath
+    lout = partial.with_name("launcher.out")
+    if lout.exists():
+        lout.unlink()
+    run(["launcher-mirror", url, LAUNCHER_SHA, origin(other) + lpath], [],
+        "unavailable release route refused")
+    run(["launcher-mirror", url, LAUNCHER_SHA, lauth],
+        [(first, lpath, False, None, reply(302, b"", f"Location: {origin(other)}/bin"))],
+        "unavailable release mirror refused redirect")
+    run(["launcher-mirror", url, LAUNCHER_SHA, lauth],
+        [(first, lpath, False, None, reply(200, bytes([LAUNCHER_BODY[0] ^ 1]) + LAUNCHER_BODY[1:]))],
+        "integrity launcher checksum mismatch")
+    assert not lout.exists()
+    run(["launcher-mirror", url, LAUNCHER_SHA, lauth],
+        [(first, lpath, False, None, reply(200, LAUNCHER_BODY))],
+        "accepted")
+    assert lout.read_bytes() == LAUNCHER_BODY
+
+    taken = partial.with_name("taken-export")
+    taken.write_bytes(b"untouched")
+    partial.write_bytes(PREFIX)
+    bad_sha = hashlib.sha256(b"wrong").hexdigest()
+    run(["admit-mirror", url, str(size), SHA, origin(first) + path, bad_sha, "-"], [],
+        "integrity signed archive differs from required checksum")
+    run(["admit-mirror", url, str(size), SHA, origin(first) + path, "-", "taken-export"], [],
+        "invalid")
+    assert taken.read_bytes() == b"untouched"
+    exported = partial.with_name("admitted.tar.gz")
+    if exported.exists():
+        exported.unlink()
+    run(["admit-mirror", url, str(size), SHA, origin(first) + path, SHA, "admitted.tar.gz"],
+        [(first, path, False, CUT, resume)],
+        "downloaded")
+    assert exported.read_bytes() == BODY
+    print("mirror launcher & admit: refused redirect/digest/checksum/clobber and exported resumed archive", flush=True)
 
 
 if __name__ == "__main__":

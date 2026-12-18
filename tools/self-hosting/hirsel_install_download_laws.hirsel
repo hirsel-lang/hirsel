@@ -20,19 +20,31 @@ fn restart(dir: Dir, mut partial: HostFile) -> Result[(), IoError] waits {
     Ok(())
 }
 
+fn parse_hash(hex_text: String) -> Inline[u8, 32] {
+    let mut raw: Bytes = list.new()
+    assert(std.hex.decode(mut raw, string.as_bytes(hex_text)) && list.len(raw) == 32)
+    let mut hash: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 { hash[i] = raw[i] }
+    hash
+}
+
 fn selection(argv: Args) -> installer.Selection {
     let size = option.unwrap(args.get(argv, 2))
     let expected = option.unwrap(args.get(argv, 3))
-    let mut raw: Bytes = list.new()
-    assert(std.hex.decode(mut raw, string.as_bytes(expected)) && list.len(raw) == 32)
-    let mut hash: Inline[u8, 32] = [0; 32]
-    for i in 0u64 .. 32 { hash[i] = raw[i] }
     installer.Selection(
         tag: "v1.2.3",
         target: "x86_64-unknown-linux-gnu",
-        sha256: hash,
+        sha256: parse_hash(expected),
         size: result.unwrap(int.parse(size)),
     )
+}
+
+fn reuse_name(kind: installer.Reuse) -> String {
+    match kind {
+        Store => "store",
+        Archive => "archive",
+        Downloaded => "downloaded",
+    }
 }
 
 fn archive(
@@ -73,6 +85,75 @@ fn local(
         let mut staging = host.open(dir, "staging", CreateNew) ?=> Filesystem
         installer.supplied(selection(argv), dir, url, mut staging)?
         return Ok("accepted")
+    }
+    if action == "export" {
+        let selected = selection(argv)
+        let mut input = host.open(dir, url, Read) ?=> Filesystem
+        let dest = option.unwrap(args.get(argv, 4))
+        installer.export_archive(selected, mut input, dir, dest)?
+        return Ok("accepted")
+    }
+    if action == "launcher-offline" {
+        let hash = parse_hash(url)
+        let _ = installer.launcher_image(None, "v1.2.3", "x86_64-unknown-linux-gnu", hash, true)?
+        return Ok("accepted")
+    }
+    if action == "launcher-dir" {
+        let expected = option.unwrap(args.get(argv, 2))
+        let hash = parse_hash(expected)
+        let Physical(path) = client.release_download.mirror(url)? else { return Error(InvalidInput) }
+        let source = client.release_download.pinned_directory(dir, path)?
+        let data = installer.launcher_image(
+            Some(source),
+            "v1.2.3",
+            "x86_64-unknown-linux-gnu",
+            hash,
+            false,
+        )?
+        let mut out = host.open(dir, "launcher.out", CreateNew) ?=> Filesystem
+        host.write_at(mut out, 0, data) ?=> |e| Filesystem(e.error)
+        return Ok("accepted")
+    }
+    if action == "admit-local" {
+        let selected = selection(argv)
+        let mode = url
+        let checksum = match args.get(argv, 4) {
+            Some(h) if h != "-" => Some(parse_hash(h)),
+            _ => None,
+        }
+        let export_target = match args.get(argv, 5) {
+            Some(name) if name != "-" => Some((dir, clone(name))),
+            _ => None,
+        }
+        let mut partial = match host.open(dir, "partial", ReadWrite) {
+            Ok(take f) => take f,
+            Error(NotFound) => host.open(dir, "partial", CreateNew) ?=> Filesystem,
+            Error(e) => return Error(Filesystem(e)),
+        }
+        let store = match host.open_dir(dir, "archives") {
+            Ok(d) => Some(d),
+            Error(NotFound) => None,
+            Error(e) => return Error(Filesystem(e)),
+        }
+        let supplied_input = if mode == "supplied" {
+            Some((dir, "independent"))
+        } else {
+            None
+        }
+        let offline_flag = mode == "offline"
+        let kind = installer.admit_archive(
+            selected,
+            checksum,
+            offline_flag,
+            store,
+            supplied_input,
+            None,
+            mut partial,
+            mut interrupted,
+            scoped fn(mut f: HostFile) -> Result[(), IoError] waits { restart(dir, mut f) },
+            export_target,
+        )?
+        return Ok(reuse_name(kind))
     }
     assert(action == "directory")
     let Physical(path) = client.release_download.mirror(url)? else { return Error(InvalidInput) }
@@ -128,6 +209,23 @@ fn published(scope: client.client_scope.Scope, argv: Args) -> Result[String, cli
         fail("offline")
     }
     assert(pinned.authorize(first, asset) == None)
+    let Online(launcher_net) = installer.published_launcher(
+        scope,
+        selected.tag,
+        selected.target,
+        Tagged,
+    )? else { fail("offline") }
+    assert(
+        launcher_net.authority.target
+            == Release("https://github.com/hirsel-lang/hirsel/releases/download/v1.2.3/hirsel-launcher-x86_64-unknown-linux-gnu"),
+    )
+    assert(launcher_net.authorize(launcher_net.authority.target, asset) == Some(Release(clone(asset))))
+    let Error(InvalidInput) = installer.published_launcher(
+        scope,
+        selected.tag,
+        selected.target,
+        Mirror("https://github.com"),
+    ) else { fail("mirror launcher used published policy") }
     Ok("published")
 }
 
@@ -155,7 +253,13 @@ fn run(
     }
     let mut roots: Bytes = list.new()
     result.unwrap(std.file.read(dir, mut roots, "ca.pem"))
-    let index = if action == "request" { 2u64 } else { 4u64 }
+    let index = if action == "request" {
+        2u64
+    } else if action == "launcher-mirror" {
+        3u64
+    } else {
+        4u64
+    }
     let authority = client.client_scope.Route(
         target: Release(clone(option.unwrap(args.get(argv, index)))),
         proxy: None,
@@ -171,6 +275,48 @@ fn run(
         let token = result.unwrap(secret.seal(b"pencil", "tls_send(127.0.0.1)"))
         let body = client.release_download.request(network, url, Some(take token), 1024)?
         return Ok(result.unwrap(string.from_utf8(take body)))
+    }
+    if action == "launcher-mirror" {
+        let expected = option.unwrap(args.get(argv, 2))
+        let hash = parse_hash(expected)
+        let source = installer.mirror(scope, take authority, clone(url))
+        let data = installer.launcher_image(
+            Some(source),
+            "v1.2.3",
+            "x86_64-unknown-linux-gnu",
+            hash,
+            false,
+        )?
+        let mut out = host.open(dir, "launcher.out", CreateNew) ?=> Filesystem
+        host.write_at(mut out, 0, data) ?=> |e| Filesystem(e.error)
+        return Ok("accepted")
+    }
+    if action == "admit-mirror" {
+        let selected = selection(argv)
+        let checksum = match args.get(argv, 5) {
+            Some(h) if h != "-" => Some(parse_hash(h)),
+            _ => None,
+        }
+        let export_target = match args.get(argv, 6) {
+            Some(name) if name != "-" => Some((dir, clone(name))),
+            _ => None,
+        }
+        let mut partial = result.unwrap(host.open(dir, "partial", ReadWrite))
+        assert(result.unwrap(host.try_lock(mut partial)))
+        let source = installer.mirror(scope, take authority, clone(url))
+        let kind = installer.admit_archive(
+            selected,
+            checksum,
+            false,
+            None,
+            None,
+            Some(source),
+            mut partial,
+            mut interrupted,
+            scoped fn(mut f: HostFile) -> Result[(), IoError] waits { restart(dir, mut f) },
+            export_target,
+        )?
+        return Ok(reuse_name(kind))
     }
     assert(action == "mirror")
     let source = installer.mirror(scope, take authority, clone(url))

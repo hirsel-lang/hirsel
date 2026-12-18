@@ -20,6 +20,10 @@ fn archive_name(selected: Selection) -> String {
     "hirsel-\(selected.tag)-\(selected.target).tar.gz"
 }
 
+pub fn launcher_name(target: String) -> String {
+    "hirsel-launcher-\(target)"
+}
+
 fn github_redirect(initial: client.client.Route, destination: String) -> Option[client.client.Route] {
     let Release(_) = initial else { return None }
     let Ok(origin) = client.client.endpoint(initial) else { return None }
@@ -34,16 +38,16 @@ fn github_redirect(initial: client.client.Route, destination: String) -> Option[
     Some(take next)
 }
 
-/// Bind the first request to the archive and class from the verified release.
-pub fn published(
+fn published_asset(
     scope: client.client_scope.Scope,
-    selected: Selection,
+    tag: String,
+    name: String,
     base: client.release_download.Base,
 ) -> Result[client.release_download.Source, client.release_download.Refusal] {
     if let Mirror(_) = base {
         return Error(InvalidInput)
     }
-    let url = client.release_download.asset_url(base, selected.tag, archive_name(selected))?
+    let url = client.release_download.asset_url(base, tag, name)?
     let authority = client.client_scope.Route(target: Release(take url), proxy: None, trust: System)
     Ok(Online(client.release_download.Network(
         scope,
@@ -51,6 +55,42 @@ pub fn published(
         authority: take authority,
         authorize: github_redirect,
     )))
+}
+
+/// Bind the first request to the archive and class from the verified release.
+pub fn published(
+    scope: client.client_scope.Scope,
+    selected: Selection,
+    base: client.release_download.Base,
+) -> Result[client.release_download.Source, client.release_download.Refusal] {
+    published_asset(scope, selected.tag, archive_name(selected), base)
+}
+
+/// Bind the first request to the signed launcher asset for the verified release.
+pub fn published_launcher(
+    scope: client.client_scope.Scope,
+    tag: String,
+    target: String,
+    base: client.release_download.Base,
+) -> Result[client.release_download.Source, client.release_download.Refusal] {
+    published_asset(scope, tag, launcher_name(target), base)
+}
+
+/// Fetch and verify the signed launcher image, refusing offline before I/O.
+pub fn launcher_image(
+    source: Option[client.release_download.Source],
+    tag: String,
+    target: String,
+    expected: Inline[u8, 32],
+    offline: bool,
+) -> Result[Bytes, client.release_download.Refusal] waits {
+    if offline {
+        return Error(ReleaseMissing)
+    }
+    let Some(src) = source else {
+        return Error(ReleaseMissing)
+    }
+    client.release_download.image(src, tag, launcher_name(target), expected)
 }
 
 /// The caller owns the locked private partial and replaces it on a full restart.
@@ -83,4 +123,131 @@ pub fn supplied(
     let component = host.component(string.into_bytes(clone(name))) ?=> |_| InvalidInput
     let mut input = host.open_regular(parent, component) ?=> Filesystem
     client.release_download.copy_archive(mut input, mut staging, selected.size, selected.sha256)
+}
+
+/// Stream a verified archive into a new destination without clobbering.
+pub fn export_archive(
+    selected: Selection,
+    mut source: HostFile,
+    parent: Dir,
+    name: String,
+) -> Result[(), client.release_download.Refusal] waits {
+    let component = host.component(string.into_bytes(clone(name))) ?=> |_| InvalidInput
+    let mut output = match host.open_component(parent, component, CreateNew) {
+        Ok(take f) => take f,
+        Error(AlreadyExists) => return Error(InvalidInput),
+        Error(e) => return Error(Filesystem(e)),
+    }
+    let copied = client.release_download.copy_archive(
+        mut source,
+        mut output,
+        selected.size,
+        selected.sha256,
+    )
+    if let Error(take why) = copied {
+        drop(take output)
+        let _ = host.remove_component(parent, component)
+        return Error(take why)
+    }
+    host.sync(mut output) ?=> Filesystem
+    host.sync_dir(parent) ?=> Filesystem
+    Ok(())
+}
+
+fn verify_cached_archive(
+    mut file: HostFile,
+    size: u64,
+    expected: Inline[u8, 32],
+) -> Result[(), client.release_download.Refusal] waits {
+    let stat = host.stat_file(mut file) ?=> Filesystem
+    let File = stat.kind else {
+        return Error(Integrity("expected regular file"))
+    }
+    if size == 0 || size > 2147483648 || stat.size != size {
+        return Error(Integrity("length differs from signed size"))
+    }
+    let mut hash = std.sha256.start()
+    let mut buffer: Bytes = list.with_capacity(65536)
+    let mut at = 0u64
+    loop {
+        list.clear(mut buffer)
+        let n = host.read_at(mut file, at, mut buffer) ?=> Filesystem
+        if n == 0 {
+            break
+        }
+        if n > size - at {
+            return Error(Integrity("archive changed during read"))
+        }
+        std.sha256.add(mut hash, buffer, 0, n)
+        at += n
+    }
+    if at != size || std.sha256.finish(hash) != expected {
+        return Error(Integrity("archive checksum or size mismatch"))
+    }
+    Ok(())
+}
+
+pub type Reuse = Store | Archive | Downloaded
+
+/// Admit archive bytes from the local store cache, a supplied file, or the
+/// checked download source, enforcing pre-transfer checksum and export checks.
+pub fn admit_archive(
+    selected: Selection,
+    checksum: Option[Inline[u8, 32]],
+    offline: bool,
+    store_archives: Option[Dir],
+    supplied_input: Option[(Dir, String)],
+    source: Option[client.release_download.Source],
+    mut partial: HostFile,
+    mut interrupted: bool,
+    restart: scoped fn(mut HostFile) -> Result[(), IoError] waits,
+    export_target: Option[(Dir, String)],
+) -> Result[Reuse, client.release_download.Refusal] waits {
+    if let Some(required) = checksum {
+        if required != selected.sha256 {
+            return Error(Integrity("signed archive differs from required checksum"))
+        }
+    }
+    if let Some((export_dir, export_name)) = export_target {
+        let comp = host.component(string.into_bytes(clone(export_name))) ?=> |_| InvalidInput
+        if result.is_ok(host.stat_component(export_dir, comp)) {
+            return Error(InvalidInput)
+        }
+    }
+    if let None = supplied_input {
+        if let Some(cache) = store_archives {
+            let name = digest(selected)
+            let comp = host.component(string.into_bytes(take name)) ?=> |_| InvalidInput
+            match host.open_regular(cache, comp) {
+                Ok(take cached) => {
+                    let mut file = take cached
+                    verify_cached_archive(mut file, selected.size, selected.sha256)?
+                    if let Some((export_dir, export_name)) = export_target {
+                        export_archive(selected, mut file, export_dir, export_name)?
+                    }
+                    return Ok(Store)
+                },
+                Error(NotFound) => (),
+                Error(e) => return Error(Filesystem(e)),
+            }
+        }
+    }
+    if let Some((parent, name)) = supplied_input {
+        supplied(selected, parent, name, mut partial)?
+        if let Some((export_dir, export_name)) = export_target {
+            export_archive(selected, mut partial, export_dir, export_name)?
+        }
+        return Ok(Archive)
+    }
+    if offline {
+        return Error(ReleaseMissing)
+    }
+    let Some(src) = source else {
+        return Error(ReleaseMissing)
+    }
+    download(selected, src, mut partial, mut interrupted, restart)?
+    if let Some((export_dir, export_name)) = export_target {
+        export_archive(selected, mut partial, export_dir, export_name)?
+    }
+    Ok(Downloaded)
 }
