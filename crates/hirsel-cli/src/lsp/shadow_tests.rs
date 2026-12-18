@@ -141,12 +141,13 @@ fn stdio_shadowed_arm_advice_is_opt_in_and_follows_edits() {
         assert_eq!(plain.refusals, opted.refusals, "opting in changed refusals");
     }
 
-    // Every exclusion is a checked body: only the poisoned constructor and the
-    // missing case refuse, and their bodies stay silent.
+    // Every exclusion is a checked body: only the overlapping ranges, the
+    // poisoned constructor and the missing case refuse, and their bodies stay silent.
     let (fresh, updated) = (fresh(), updated());
     assert_eq!(
         refused_rows(&fresh, &opted[0].refusals),
         [
+            (row(&fresh, "fn ranges"), "fn ranges".into()),
             (row(&fresh, "fn poisoned"), "fn poisoned".into()),
             (row(&fresh, "fn missing"), "fn missing".into()),
         ],
@@ -171,7 +172,10 @@ fn stdio_shadowed_arm_advice_is_opt_in_and_follows_edits() {
 
     assert_eq!(
         refused_rows(&updated, &opted[1].refusals),
-        [(row(&updated, "fn poisoned"), "fn poisoned".into())],
+        [
+            (row(&updated, "fn ranges"), "fn ranges".into()),
+            (row(&updated, "fn poisoned"), "fn poisoned".into()),
+        ],
         "{:?}",
         opted[1].refusals
     );

@@ -13,32 +13,36 @@ const MAX_FILES: u64 = 4096
 pub type State {
     phase: u8,
     encoding: u8,
-    root_path: String,
+    folders: Option[List[String]],
+    detached: List[String],
+    projects: List[Project],
+    cwd: Option[String],
     related_info: bool,
     shadowed_arms: bool,
     docs: List[text.Document],
-    published: List[String],
-    members: List[String],
     link_support: bool,
+    sig_label_offsets: bool,
     caps: editor.Caps,
     generation: u64,
-    diag_items: List[String]
+    standard: Result[Bytes, String]
 }
 
 pub fn initial() -> State {
     State(
         phase: PHASE_BEFORE_INIT,
         encoding: text.ENC_UTF16,
-        root_path: "",
+        folders: None,
+        detached: list.new(),
+        projects: list.new(),
+        cwd: None,
         related_info: false,
         shadowed_arms: false,
         docs: list.new(),
-        published: list.new(),
-        members: list.new(),
         link_support: false,
+        sig_label_offsets: false,
         caps: editor.Caps(defer_code_action_edits: false, register_watchers: false),
         generation: 0,
-        diag_items: list.new(),
+        standard: Error("the toolchain's std@1 capture was not supplied"),
     )
 }
 
@@ -273,14 +277,49 @@ fn discover_members(root: Dir) -> List[String] waits {
     take found
 }
 
-fn member_for_path(st: State, abs_path: String) -> Option[(String, String)] {
-    let Some(rel) = strip_prefix(abs_path, st.root_path) else {
+pub type Project {
+    key: String,
+    path: String,
+    detached: bool,
+    members: List[String],
+    prov: workspace.Provider,
+    opened: bool,
+    published: List[String],
+    items: List[String]
+}
+
+fn new_project(take key: String, detached: bool) -> Project {
+    let path = if detached {
+        match parent_dir(key) {
+            Some(take d) => d,
+            None => clone(key),
+        }
+    } else {
+        clone(key)
+    }
+    Project(
+        key: take key,
+        path: take path,
+        detached: detached,
+        members: list.new(),
+        prov: workspace.new(),
+        opened: false,
+        published: list.new(),
+        items: list.new(),
+    )
+}
+
+fn member_for_path(p: Project, abs_path: String) -> Option[(String, String)] {
+    if p.detached && abs_path != p.key {
         return None
     }
-    if has_string(st.members, ".") {
+    let Some(rel) = strip_prefix(abs_path, p.path) else {
+        return None
+    }
+    if has_string(p.members, ".") {
         return Some((".", rel))
     }
-    for m in st.members {
+    for m in p.members {
         if let Some(inner) = strip_prefix(rel, m) {
             return Some((clone(m), inner))
         }
@@ -296,13 +335,49 @@ fn wire_dir(m: String) -> String {
     }
 }
 
-fn build_workspace(root: Dir, st: State) -> compiler.Workspace waits {
+fn file_name(path: String) -> String {
+    let pb = string.as_bytes(path)
+    let mut i = list.len(pb)
+    while i > 0 {
+        i -= 1
+        if pb[i] == b'/' {
+            return clone(string.slice(path, i + 1, list.len(pb)))
+        }
+    }
+    clone(path)
+}
+
+fn detached_manifest(name: String) -> Bytes {
+    let stem = if ends_with(name, ".hirsel") {
+        clone(string.slice(name, 0, string.byte_len(name) - 7))
+    } else {
+        clone(name)
+    }
+    let mut text = "pkg_v1.Package(name: \"local/app\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [("
+    std.json.push_quoted(mut text, name)
+    string.push(mut text, ", ")
+    std.json.push_quoted(mut text, stem)
+    string.push(mut text, ")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))])\n")
+    string.into_bytes(take text)
+}
+
+fn build_workspace(root: Dir, p: Project, docs: List[text.Document]) -> compiler.Workspace waits {
     let mut members: List[compiler.WorkspaceMember] = list.new()
-    for m in st.members {
+    if p.detached {
+        let name = file_name(p.key)
         let mut files: List[compiler.WorkspaceFile] = list.new()
-        collect_member_files(root, m, "", st.root_path, st.docs, mut files)
-        for doc in st.docs {
-            if let Some((dm, inner)) = member_for_path(st, doc.path) {
+        list.push(mut files, compiler.WorkspaceFile(path: "hirsel.hcfg", content: detached_manifest(name)))
+        if let Some(idx) = find_doc(docs, p.key) {
+            list.push(mut files, compiler.WorkspaceFile(path: take name, content: clone(docs[idx].text)))
+        }
+        list.push(mut members, compiler.WorkspaceMember(directory: clone(diagnostics.ROOT_MEMBER), files: take files))
+        return compiler.Workspace(members: take members, pins: list.new(), target: "host", include_tests: true)
+    }
+    for m in p.members {
+        let mut files: List[compiler.WorkspaceFile] = list.new()
+        collect_member_files(root, m, "", p.path, docs, mut files)
+        for doc in docs {
+            if let Some((dm, inner)) = member_for_path(p, doc.path) {
                 if dm == m {
                     let mut exists = false
                     for f in files {
@@ -332,95 +407,90 @@ fn read_optional_file(root: Dir, path: String) -> Option[Bytes] waits {
     }
 }
 
-fn publish_from_provider(
-    out: Stdout,
-    mut st: State,
-    prov: workspace.Provider,
-) -> Result[(), WriteError] waits {
-    let answer = workspace.diagnostics(prov)
-    let mut groups = diagnostics.project_answer(answer, st.root_path, st.docs, st.encoding, st.related_info)
-    if st.shadowed_arms {
-        let arms = workspace.advice(prov, st.root_path, None)
-        diagnostics.append_advice(mut groups, arms, st.docs, st.encoding)
+fn in_project(p: Project, path: String) -> bool {
+    if p.detached {
+        path == p.key
+    } else {
+        option.is_some(strip_prefix(path, p.path))
     }
+}
+
+fn publish_groups(
+    out: Stdout,
+    mut p: Project,
+    docs: List[text.Document],
+    groups: List[diagnostics.Published],
+) -> Result[(), WriteError] waits {
     let mut next_published: List[String] = list.new()
     let mut items: List[String] = list.new()
     for g in groups {
         for it in g.items {
             list.push(mut items, clone(it))
         }
-        let ver = match find_doc_by_uri(st.docs, g.uri) {
-            Some(idx) => Some(st.docs[idx].version),
+        let ver = match find_doc_by_uri(docs, g.uri) {
+            Some(idx) => Some(docs[idx].version),
             None => None,
         }
         let params = diagnostics.publish_params(g.uri, ver, g.items)
         protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
         list.push(mut next_published, clone(g.uri))
     }
-    for old_uri in st.published {
+    for old_uri in p.published {
         if !has_string(next_published, old_uri) {
-            let ver = match find_doc_by_uri(st.docs, old_uri) {
-                Some(idx) => Some(st.docs[idx].version),
+            let ver = match find_doc_by_uri(docs, old_uri) {
+                Some(idx) => Some(docs[idx].version),
                 None => None,
             }
             let params = diagnostics.publish_params(old_uri, ver, list.new())
             protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
         }
     }
-    for doc in st.docs {
-        if !has_string(next_published, doc.uri) && !has_string(st.published, doc.uri) {
+    for doc in docs {
+        if in_project(p, doc.path) && !has_string(next_published, doc.uri) && !has_string(p.published, doc.uri) {
             let params = diagnostics.publish_params(doc.uri, Some(doc.version), list.new())
             protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
             list.push(mut next_published, clone(doc.uri))
         }
     }
-    st.published = take next_published
-    st.diag_items = take items
+    p.published = take next_published
+    p.items = take items
     Ok(())
 }
 
-// Dir(".") cannot reveal its absolute path, so the root is the shortest suffix of
-// root_path that holds a manifest beneath it.
-fn workspace_dir(root: Dir, root_path: String) -> Dir waits {
-    let pb = string.as_bytes(root_path)
-    let n = list.len(pb)
-    let mut i = n
-    while i > 0 {
-        i -= 1
-        if pb[i] == b'/' && i + 1 < n {
-            let rel = clone(string.slice(root_path, i + 1, n))
-            let mut probe: Bytes = list.new()
-            let manifest = diagnostics.join_path(rel, "hirsel.hcfg")
-            if let Ok(()) = std.file.read_bounded(root, mut probe, manifest, 1048576) {
-                if let Ok(d) = std.dir.narrow(root, rel) {
-                    return d
-                }
-            }
-        }
+fn publish_project(out: Stdout, st: State, mut p: Project) -> Result[(), WriteError] waits {
+    let answer = workspace.diagnostics(p.prov)
+    let mut groups = diagnostics.project_answer(answer, p.path, st.docs, st.encoding, st.related_info)
+    if st.shadowed_arms {
+        let arms = workspace.advice(p.prov, p.path, None)
+        diagnostics.append_advice(mut groups, arms, st.docs, st.encoding)
     }
-    root
+    publish_groups(out, mut p, st.docs, groups)
 }
 
-fn publish_problem(out: Stdout, mut st: State, message: String) -> Result[(), WriteError] waits {
+fn publish_problem(out: Stdout, st: State, mut p: Project, message: String) -> Result[(), WriteError] waits {
     let mut item = "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"severity\":1,\"source\":\"hirsel\",\"message\":"
     std.json.push_quoted(mut item, message)
     string.push(mut item, "}")
-    let mut next_published: List[String] = list.new()
+    let mut groups: List[diagnostics.Published] = list.new()
     for doc in st.docs {
-        if let Some(_) = strip_prefix(doc.path, st.root_path) {
-            let params = diagnostics.publish_params(doc.uri, Some(doc.version), [clone(item)])
-            protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
-            list.push(mut next_published, clone(doc.uri))
+        if in_project(p, doc.path) {
+            list.push(mut groups, diagnostics.Published(uri: clone(doc.uri), items: [clone(item)]))
         }
     }
-    for old_uri in st.published {
-        if !has_string(next_published, old_uri) {
-            let params = diagnostics.publish_params(old_uri, None, list.new())
-            protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
+    publish_groups(out, mut p, st.docs, groups)?
+    p.items = list.new()
+    Ok(())
+}
+
+fn clear_project(out: Stdout, st: State, p: Project) -> Result[(), WriteError] waits {
+    for uri in p.published {
+        let ver = match find_doc_by_uri(st.docs, uri) {
+            Some(idx) => Some(st.docs[idx].version),
+            None => None,
         }
+        let params = diagnostics.publish_params(uri, ver, list.new())
+        protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
     }
-    st.published = take next_published
-    st.diag_items = list.new()
     Ok(())
 }
 
@@ -444,92 +514,290 @@ fn exists(root: Dir, rel: String) -> bool waits {
     }
 }
 
-// Without a client root, the workspace is the nearest directory above the document
-// holding a manifest that Dir(".") reaches.
-fn infer_root(root: Dir, doc: String) -> String waits {
-    let Some(dir) = parent_dir(doc) else {
-        return clone(doc)
+// Dir(".") cannot reveal its absolute path. The first absolute path found beneath it
+// fixes that path: its longest suffix that exists relative to Dir(".").
+fn locate(root: Dir, mut st: State, abs: String) -> Option[String] waits {
+    if let Some(c) = view st.cwd {
+        if abs == c {
+            return Some("")
+        }
+        let Some(rel) = strip_prefix(abs, c) else {
+            return None
+        }
+        if exists(root, rel) {
+            return Some(rel)
+        }
+        return None
     }
-    let mut cwd: Option[String] = None
-    let mut at = clone(dir)
-    loop {
-        if let Some(rel) = strip_prefix(doc, at) {
+    let pb = string.as_bytes(abs)
+    let n = list.len(pb)
+    for i in 0u64 .. n {
+        if pb[i] == b'/' && i + 1 < n {
+            let rel = clone(string.slice(abs, i + 1, n))
             if exists(root, rel) {
-                cwd = Some(clone(at))
-                break
+                st.cwd = Some(clone(string.slice(abs, 0, i)))
+                return Some(rel)
             }
         }
-        let Some(up) = parent_dir(at) else {
-            break
-        }
-        at = up
     }
-    let mut d = clone(dir)
+    None
+}
+
+fn is_manifest(path: String) -> bool {
+    file_name(path) == "hirsel.hcfg"
+}
+
+fn owns(st: State, path: String) -> bool {
+    if has_string(st.detached, path) {
+        return true
+    }
+    let Some(folders) = view st.folders else {
+        return true
+    }
+    for f in folders {
+        if let Some(_) = strip_prefix(path, f) {
+            return true
+        }
+    }
+    false
+}
+
+fn manifest_directory(root: Dir, mut st: State, path: String) -> Option[String] waits {
+    let mut at = parent_dir(path)
     loop {
-        if let Some(c) = view cwd {
-            let Some(rel) = strip_prefix(d, c) else {
+        let Some(dir) = take at else {
+            return None
+        }
+        let manifest = diagnostics.join_path(dir, "hirsel.hcfg")
+        if let Some(_) = find_doc(st.docs, manifest) {
+            if owns(st, manifest) {
+                return Some(dir)
+            }
+        }
+        if let Some(_) = locate(root, mut st, manifest) {
+            return Some(dir)
+        }
+        if let Some(c) = view st.cwd {
+            if dir == c {
+                return None
+            }
+        }
+        at = parent_dir(dir)
+    }
+}
+
+fn workspace_root(root: Dir, mut st: State, dir: String) -> String waits {
+    let mut at = parent_dir(dir)
+    loop {
+        let Some(up) = take at else {
+            return clone(dir)
+        }
+        if let Some(c) = view st.cwd {
+            if option.is_none(strip_prefix(up, c)) {
+                return clone(dir)
+            }
+        }
+        let manifest = diagnostics.join_path(up, "hirsel.hcfg")
+        if let Some(rel) = locate(root, mut st, manifest) {
+            if let Some(found) = read_optional_file(root, rel) {
+                if contains_bytes(found, b"pkg_v1.Workspace") {
+                    return up
+                }
+            }
+        }
+        at = parent_dir(up)
+    }
+}
+
+fn project_key(root: Dir, mut st: State, path: String) -> Option[(String, bool)] waits {
+    if !owns(st, path) {
+        return None
+    }
+    if ends_with(path, ".hcfg") {
+        if !is_manifest(path) || has_string(st.detached, path) {
+            return None
+        }
+        let Some(dir) = parent_dir(path) else {
+            return None
+        }
+        return Some((workspace_root(root, mut st, dir), false))
+    }
+    if has_string(st.detached, path) {
+        return Some((clone(path), true))
+    }
+    match manifest_directory(root, mut st, path) {
+        None => Some((clone(path), true)),
+        Some(dir) => Some((workspace_root(root, mut st, dir), false)),
+    }
+}
+
+fn project_dir(root: Dir, mut st: State, path: String) -> Dir waits {
+    match locate(root, mut st, path) {
+        Some(rel) => {
+            if string.is_empty(rel) {
+                return root
+            }
+            match std.dir.narrow(root, rel) {
+                Ok(d) => d,
+                Error(_) => root,
+            }
+        },
+        None => {
+            if option.is_none(st.cwd) {
+                st.cwd = Some(clone(path))
+            }
+            root
+        },
+    }
+}
+
+fn open_project(root: Dir, out: Stdout, mut st: State, mut p: Project) -> Result[(), WriteError] waits {
+    p.prov = workspace.new()
+    workspace.set_std(mut p.prov, clone(st.standard))
+    if p.detached {
+        p.members = ["."]
+        let ws = build_workspace(root, p, st.docs)
+        workspace.open(mut p.prov, take ws, None, None)
+        p.opened = true
+        return publish_project(out, st, mut p)
+    }
+    let dir = project_dir(root, mut st, p.path)
+    p.members = discover_members(dir)
+    let root_manifest = if has_string(p.members, ".") {
+        None
+    } else {
+        read_optional_file(dir, "hirsel.hcfg")
+    }
+    let root_lock = read_optional_file(dir, "hirsel.lock")
+    if option.is_none(root_lock) && !list.is_empty(p.members) {
+        p.opened = false
+        let message = "hirsel.lock is missing. Run hirsel lock . in \(p.path) to refresh package analysis."
+        return publish_problem(out, st, mut p, message)
+    }
+    let ws = build_workspace(dir, p, st.docs)
+    workspace.open(mut p.prov, take ws, take root_manifest, take root_lock)
+    p.opened = true
+    publish_project(out, st, mut p)
+}
+
+// Regroup the open documents into projects. A changed document is applied as an edit to
+// its project; every other project is only reopened when `all` is set.
+fn sync(root: Dir, out: Stdout, mut st: State, changed: String, take changed_bytes: Bytes, all: bool, quiet: bool) -> Result[(), WriteError] waits {
+    let mut wanted: List[(String, bool)] = list.new()
+    let mut paths: List[String] = list.new()
+    for doc in st.docs {
+        list.push(mut paths, clone(doc.path))
+    }
+    let mut changed_key = string.new()
+    for path in paths {
+        let Some((key, detached)) = project_key(root, mut st, path) else {
+            continue
+        }
+        if path == changed {
+            changed_key = clone(key)
+        }
+        let mut seen = false
+        for (k, _) in wanted {
+            if k == key {
+                seen = true
                 break
             }
-            let manifest = if string.is_empty(rel) {
-                "hirsel.hcfg"
-            } else {
-                diagnostics.join_path(rel, "hirsel.hcfg")
+        }
+        if !seen {
+            list.push(mut wanted, (take key, detached))
+        }
+    }
+    let old = replace(mut st.projects, list.new())
+    let mut next: List[Project] = list.new()
+    for p in old {
+        let mut keep = false
+        for (k, d) in wanted {
+            if k == p.key && d == p.detached {
+                keep = true
+                break
             }
-            if exists(root, manifest) {
-                return d
-            }
+        }
+        if keep {
+            list.push(mut next, clone(p))
         } else {
-            let pb = string.as_bytes(d)
-            let n = list.len(pb)
-            let mut i = n
-            while i > 0 {
-                i -= 1
-                if pb[i] == b'/' && i + 1 < n {
-                    let rel = clone(string.slice(d, i + 1, n))
-                    if exists(root, diagnostics.join_path(rel, "hirsel.hcfg")) {
-                        return clone(d)
+            clear_project(out, st, p)?
+        }
+    }
+    for (k, d) in wanted {
+        let mut found = false
+        for p in next {
+            if p.key == k {
+                found = true
+                break
+            }
+        }
+        if !found {
+            list.push(mut next, new_project(clone(k), d))
+        }
+    }
+    for i in 0u64 .. list.len(next) {
+        if !next[i].opened || all {
+            open_project(root, out, mut st, mut next[i])?
+        } else if next[i].key == changed_key {
+            if next[i].detached {
+                open_project(root, out, mut st, mut next[i])?
+            } else if let Some((dir, inner)) = member_for_path(next[i], changed) {
+                let mut edits: List[compiler.WorkspaceEdit] = list.new()
+                list.push(mut edits, Put(directory: wire_dir(dir), file: compiler.WorkspaceFile(path: inner, content: clone(changed_bytes))))
+                workspace.edit(mut next[i].prov, edits)
+                if !quiet {
+                    publish_project(out, st, mut next[i])?
+                }
+            } else {
+                open_project(root, out, mut st, mut next[i])?
+            }
+        }
+    }
+    st.projects = take next
+    Ok(())
+}
+
+fn project_for(st: State, path: String) -> Option[u64] {
+    let mut best: Option[u64] = None
+    let mut best_len = 0u64
+    for i in 0u64 .. list.len(st.projects) {
+        let p = view st.projects[i]
+        if p.detached {
+            if p.key == path {
+                return Some(i)
+            }
+        } else if let Some(_) = strip_prefix(path, p.path) {
+            if string.byte_len(p.path) >= best_len {
+                best = Some(i)
+                best_len = string.byte_len(p.path)
+            }
+        }
+    }
+    best
+}
+
+fn request_path(params: std.json.Json) -> String {
+    if let Some(td) = jfield(params, "textDocument") {
+        if let Some(uv) = jfield(td, "uri") {
+            if let Some(uri) = jstr(uv) {
+                if let Some(p) = text.file_path(uri) {
+                    return p
+                }
+            }
+        }
+    }
+    if let Some(dv) = jfield(params, "data") {
+        if let Some(fv) = jfield(dv, "fix") {
+            if let Some(uv) = jfield(fv, "uri") {
+                if let Some(uri) = jstr(uv) {
+                    if let Some(p) = text.file_path(uri) {
+                        return p
                     }
                 }
             }
         }
-        let Some(up) = parent_dir(d) else {
-            break
-        }
-        d = up
     }
-    dir
-}
-
-fn refresh_open(
-    root: Dir,
-    out: Stdout,
-    mut st: State,
-    mut prov: workspace.Provider,
-    mut opened: bool,
-    changed_path: String,
-    take changed_bytes: Bytes,
-) -> Result[(), WriteError] waits {
-    let root = workspace_dir(root, st.root_path)
-    if !opened {
-        st.members = discover_members(root)
-        let root_manifest = if has_string(st.members, ".") {
-            None
-        } else {
-            read_optional_file(root, "hirsel.hcfg")
-        }
-        let root_lock = read_optional_file(root, "hirsel.lock")
-        if option.is_none(root_lock) && !list.is_empty(st.members) {
-            let message = "hirsel.lock is missing. Run hirsel lock . in \(st.root_path) to refresh package analysis."
-            return publish_problem(out, mut st, message)
-        }
-        workspace.open(mut prov, build_workspace(root, st), take root_manifest, take root_lock)
-        opened = true
-    } else if let Some((dir, inner)) = member_for_path(st, changed_path) {
-        let mut edits: List[compiler.WorkspaceEdit] = list.new()
-        list.push(mut edits, Put(directory: wire_dir(dir), file: compiler.WorkspaceFile(path: inner, content: take changed_bytes)))
-        workspace.edit(mut prov, edits)
-    }
-    publish_from_provider(out, mut st, prov)
+    string.new()
 }
 
 fn parse_changes(params: std.json.Json) -> Option[List[text.Change]] {
@@ -623,6 +891,17 @@ fn handle_initialize(mut st: State, params: std.json.Json) -> bool {
                     }
                 }
             }
+            if let Some(sh) = jfield(td, "signatureHelp") {
+                if let Some(si) = jfield(sh, "signatureInformation") {
+                    if let Some(pi) = jfield(si, "parameterInformation") {
+                        if let Some(lo) = jfield(pi, "labelOffsetSupport") {
+                            if let True = lo {
+                                st.sig_label_offsets = true
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(pd) = jfield(td, "publishDiagnostics") {
                 if let Some(ri) = jfield(pd, "relatedInformation") {
                     if let True = ri {
@@ -634,34 +913,45 @@ fn handle_initialize(mut st: State, params: std.json.Json) -> bool {
     }
     st.encoding = text.negotiate_encoding(take enc_names)
     st.caps = editor.read_caps(params)
-    if let Some(ru) = jfield(params, "rootUri") {
-        if let Some(uri) = jstr(ru) {
-            if let Some(p) = text.file_path(uri) {
-                st.root_path = take p
-            }
-        }
-    }
-    if string.is_empty(st.root_path) {
-        if let Some(fs) = jfield(params, "workspaceFolders") {
-            if let Arr(xs) = fs {
-                if let Some(f) = indexed.get(xs, 0) {
-                    if let Some(uv) = jfield(f, "uri") {
-                        if let Some(uri) = jstr(uv) {
-                            if let Some(p) = text.file_path(uri) {
-                                st.root_path = take p
-                            }
+    let mut folders: List[String] = list.new()
+    if let Some(fs) = jfield(params, "workspaceFolders") {
+        if let Arr(xs) = fs {
+            let mut i = 0u64
+            loop {
+                let Some(f) = indexed.get(xs, i) else {
+                    break
+                }
+                i += 1
+                if let Some(uv) = jfield(f, "uri") {
+                    if let Some(uri) = jstr(uv) {
+                        if let Some(p) = text.file_path(uri) {
+                            list.push(mut folders, take p)
                         }
                     }
                 }
             }
         }
     }
-    if string.is_empty(st.root_path) {
-        if let Some(rp) = jfield(params, "rootPath") {
-            if let Some(p) = jstr(rp) {
-                st.root_path = take p
+    if list.is_empty(folders) {
+        if let Some(ru) = jfield(params, "rootUri") {
+            if let Some(uri) = jstr(ru) {
+                if let Some(p) = text.file_path(uri) {
+                    list.push(mut folders, take p)
+                }
             }
         }
+    }
+    if list.is_empty(folders) {
+        if let Some(rp) = jfield(params, "rootPath") {
+            if let Some(p) = jstr(rp) {
+                if string.starts_with(p, "/") {
+                    list.push(mut folders, take p)
+                }
+            }
+        }
+    }
+    if !list.is_empty(folders) {
+        st.folders = Some(take folders)
     }
     if let Some(opts) = jfield(params, "initializationOptions") {
         if let Some(sa) = jfield(opts, "shadowedArms") {
@@ -672,6 +962,128 @@ fn handle_initialize(mut st: State, params: std.json.Json) -> bool {
     }
     st.phase = PHASE_RUNNING
     true
+}
+
+fn change_pending(r: protocol.StreamReader) -> bool {
+    for take body in protocol.buffered(r) {
+        let Ok(text) = string.from_utf8(take body) else {
+            continue
+        }
+        region reg {
+            let Ok(msg) = std.json.parse(reg, text) else {
+                continue
+            }
+            let Some(m) = jfield(msg, "method") else {
+                continue
+            }
+            if jstr(m) == Some("textDocument/didChange") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn eval_reply(status: String, value: String, json: String) -> String {
+    let mut out = "{\"status\":"
+    std.json.push_quoted(mut out, status)
+    string.push(mut out, ",\"value\":")
+    std.json.push_quoted(mut out, value)
+    string.push(mut out, ",\"json\":\(json)}")
+    take out
+}
+
+fn eval_refused(message: String) -> String {
+    let mut out = "{\"status\":\"diagnostics\",\"diagnostics\":[{\"rule\":\"EVAL\",\"message\":"
+    std.json.push_quoted(mut out, message)
+    string.push(mut out, "}]}")
+    take out
+}
+
+fn eval_answer(
+    pv: std.json.Json,
+    prov: workspace.Provider,
+    root_path: String,
+    docs: List[text.Document],
+    enc: u8,
+) -> Result[String, (i64, String)] {
+    let path = request_path(pv)
+    if string.is_empty(path) {
+        return Error((-32602, "Invalid textDocument.uri"))
+    }
+    let mut expr = string.new()
+    if let Some(ev) = jfield(pv, "expression") {
+        if let Some(e) = jstr(ev) {
+            expr = e
+        }
+    } else if let Some(rv) = jfield(pv, "range") {
+        if let Some(idx) = find_doc(docs, path) {
+            let d = view docs[idx]
+            if let (Some(a), Some(b)) = (range_point(d, rv, "start", enc), range_point(d, rv, "end", enc)) {
+                if a <= b {
+                    if let Ok(e) = string.from_utf8(clone(list.slice(d.text, a, b))) {
+                        expr = e
+                    }
+                }
+            }
+        }
+    }
+    if string.is_empty(string.trim(expr)) {
+        return Error((-32602, "Missing expression or range"))
+    }
+    match workspace.eval_scalar_expr(prov, root_path, path, expr) {
+        Some((take value, take json)) => Ok(eval_reply("complete", value, json)),
+        None => Ok(eval_refused("expression could not be evaluated in the editor")),
+    }
+}
+
+fn range_point(d: text.Document, rv: std.json.Json, name: String, enc: u8) -> Option[u64] {
+    let pv = jfield(rv, name)?
+    let lv = jfield(pv, "line")?
+    let line = std.json.as_u64(lv)?
+    let cv = jfield(pv, "character")?
+    let ch = std.json.as_u64(cv)?
+    text.position_to_offset(d.text, d.lines, line, ch, enc)
+}
+
+// The toolchain's std@1 capture, accepted only when its SHA-256 matches the digest beside it.
+pub fn standard(tools: Dir) -> Result[Bytes, String] waits {
+    let mut data: Bytes = list.new()
+    if let Error(_) = std.file.read(tools, mut data, "std@1.capture") {
+        return Error("the toolchain has no readable std@1.capture")
+    }
+    let mut pin: Bytes = list.new()
+    if let Error(_) = std.file.read(tools, mut pin, "std@1.sha256") {
+        return Error("the toolchain has no readable std@1.sha256")
+    }
+    pinned_standard(take data, take pin)
+}
+
+pub fn pinned_standard(take data: Bytes, take pin: Bytes) -> Result[Bytes, String] {
+    let Ok(text) = string.from_utf8(take pin) else {
+        return Error("the toolchain's std@1.sha256 is not a SHA-256")
+    }
+    let want = string.trim(text)
+    if string.byte_len(want) != 64 {
+        return Error("the toolchain's std@1.sha256 is not a SHA-256")
+    }
+    if hex_digest(std.sha256.hash(data)) != want {
+        return Error("the toolchain's std@1.capture does not match std@1.sha256")
+    }
+    Ok(take data)
+}
+
+fn hex_digest(d: Inline[u8, 32]) -> String {
+    let digits = "0123456789abcdef"
+    let mut out: Bytes = list.new()
+    for b in d {
+        list.push(mut out, string.as_bytes(digits)[int.widen(b >> 4u8)])
+        list.push(mut out, string.as_bytes(digits)[int.widen(b & 15u8)])
+    }
+    match string.from_utf8(take out) {
+        Ok(take s) => s,
+        Error(_) => string.new(),
+    }
 }
 
 fn cancel_pending(r: protocol.StreamReader, id_raw: String) -> bool {
@@ -703,11 +1115,12 @@ fn cancel_pending(r: protocol.StreamReader, id_raw: String) -> bool {
     false
 }
 
-pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir) -> Result[u8, String] waits {
+pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir, tools: Dir) -> Result[u8, String] waits {
     let mut r = protocol.reader()
     let mut st = initial()
-    let mut prov = workspace.new()
-    let mut opened = false
+    st.standard = standard(tools)
+    let mut empty = workspace.new()
+    workspace.set_std(mut empty, clone(st.standard))
     loop {
         let frame = match protocol.read_frame(input, mut r)? {
             None => return Ok(0u8),
@@ -793,14 +1206,22 @@ pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir) -> Result[u8, Str
                     } else if cancel_pending(r, id_raw) {
                         protocol.write_frame(out, protocol.json_error(id_raw, -32800, "Request cancelled")) ?=> |_| "stdout write failed"
                     } else if let Some(pv) = jfield(msg, "params") {
-                        let answer = if method == "textDocument/codeAction" {
-                            Some(editor.code_actions(pv, prov, st.root_path, st.docs, st.diag_items, st.encoding, st.caps, st.generation))
+                        let at = project_for(st, request_path(pv))
+                        let no_items: List[String] = list.new()
+                        let (prov, root_path, items) = match at {
+                            Some(i) => (view st.projects[i].prov, view st.projects[i].path, view st.projects[i].items),
+                            None => (view empty, "", view no_items),
+                        }
+                        let answer = if method == "hirsel/eval" {
+                            Some(eval_answer(pv, prov, root_path, st.docs, st.encoding))
+                        } else if method == "textDocument/codeAction" {
+                            Some(editor.code_actions(pv, prov, root_path, st.docs, items, st.encoding, st.caps, st.generation))
                         } else if method == "codeAction/resolve" {
-                            Some(editor.resolve_code_action(pv, prov, st.root_path, st.docs, st.encoding, st.generation))
+                            Some(editor.resolve_code_action(pv, prov, root_path, st.docs, st.encoding, st.generation))
                         } else {
-                            match editor.handle(method, pv, prov, st.root_path, st.docs, st.encoding) {
+                            match editor.handle(method, pv, prov, root_path, st.docs, st.encoding) {
                                 Some(take r) => Some(r),
-                                None => requests.handle_request_with(method, pv, prov, st.root_path, st.docs, st.encoding, st.link_support),
+                                None => requests.handle_request_opts(method, pv, prov, root_path, st.docs, st.encoding, st.link_support, st.sig_label_offsets),
                             }
                         }
                         match answer {
@@ -830,10 +1251,72 @@ pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir) -> Result[u8, Str
                     }
                 } else if method == "textDocument/didSave" || method == "workspace/didChangeWatchedFiles" {
                     st.generation += 1
-                    if opened {
-                        prov = workspace.new()
-                        opened = false
-                        refresh_open(root, out, mut st, mut prov, mut opened, "", list.new()) ?=> |_| "stdout write failed"
+                    sync(root, out, mut st, "", list.new(), true, false) ?=> |_| "stdout write failed"
+                } else if method == "workspace/didChangeWorkspaceFolders" {
+                    st.generation += 1
+                    if let Some(pv) = jfield(msg, "params") {
+                        if let Some(ev) = jfield(pv, "event") {
+                            let mut folders = match replace(mut st.folders, None) {
+                                Some(take f) => f,
+                                None => list.new(),
+                            }
+                            if let Some(rv) = jfield(ev, "removed") {
+                                if let Arr(xs) = rv {
+                                    let mut i = 0u64
+                                    loop {
+                                        let Some(f) = indexed.get(xs, i) else {
+                                            break
+                                        }
+                                        i += 1
+                                        if let Some(uv) = jfield(f, "uri") {
+                                            if let Some(uri) = jstr(uv) {
+                                                if let Some(gone) = text.file_path(uri) {
+                                                    let old = replace(mut folders, list.new())
+                                                    for x in old {
+                                                        if x != gone {
+                                                            list.push(mut folders, clone(x))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(av) = jfield(ev, "added") {
+                                if let Arr(xs) = av {
+                                    let mut i = 0u64
+                                    loop {
+                                        let Some(f) = indexed.get(xs, i) else {
+                                            break
+                                        }
+                                        i += 1
+                                        if let Some(uv) = jfield(f, "uri") {
+                                            if let Some(uri) = jstr(uv) {
+                                                if let Some(p) = text.file_path(uri) {
+                                                    list.push(mut folders, take p)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let old = replace(mut st.detached, list.new())
+                            for d in old {
+                                let mut inside = false
+                                for f in folders {
+                                    if let Some(_) = strip_prefix(d, f) {
+                                        inside = true
+                                        break
+                                    }
+                                }
+                                if !inside {
+                                    list.push(mut st.detached, clone(d))
+                                }
+                            }
+                            st.folders = Some(take folders)
+                            sync(root, out, mut st, "", list.new(), true, false) ?=> |_| "stdout write failed"
+                        }
                     }
                 } else if method == "textDocument/didOpen" {
                     st.generation += 1
@@ -848,10 +1331,13 @@ pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir) -> Result[u8, Str
                                             Some(idx) => { st.docs[idx] = take doc },
                                             None => { list.push(mut st.docs, take doc) },
                                         }
-                                        if string.is_empty(st.root_path) {
-                                            st.root_path = infer_root(root, path)
+                                        if !owns(st, path) && !has_string(st.detached, path) {
+                                            let lone = ends_with(path, ".hcfg") || (ends_with(path, ".hirsel") && option.is_none(manifest_directory(root, mut st, path)))
+                                            if lone {
+                                                list.push(mut st.detached, clone(path))
+                                            }
                                         }
-                                        refresh_open(root, out, mut st, mut prov, mut opened, path, take raw) ?=> |_| "stdout write failed"
+                                        sync(root, out, mut st, path, take raw, false, false) ?=> |_| "stdout write failed"
                                     }
                                 }
                             }
@@ -869,7 +1355,7 @@ pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir) -> Result[u8, Str
                                                 st.docs[idx].version = ver
                                                 st.docs[idx].text = clone(updated_bytes)
                                                 st.docs[idx].lines = take updated_lines
-                                                refresh_open(root, out, mut st, mut prov, mut opened, path, take updated_bytes) ?=> |_| "stdout write failed"
+                                                sync(root, out, mut st, path, take updated_bytes, false, change_pending(r)) ?=> |_| "stdout write failed"
                                             }
                                         }
                                     }
@@ -892,8 +1378,27 @@ pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir) -> Result[u8, Str
                                             }
                                         }
                                         st.docs = take kept
+                                        let was = replace(mut st.detached, list.new())
+                                        for d in was {
+                                            if d != path {
+                                                list.push(mut st.detached, clone(d))
+                                            }
+                                        }
                                         let params = diagnostics.publish_params(uri, None, list.new())
                                         protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params)) ?=> |_| "stdout write failed"
+                                        for i in 0u64 .. list.len(st.projects) {
+                                            if in_project(st.projects[i], path) {
+                                                st.projects[i].opened = false
+                                                let mut kept_uris: List[String] = list.new()
+                                                for u in st.projects[i].published {
+                                                    if u != uri {
+                                                        list.push(mut kept_uris, clone(u))
+                                                    }
+                                                }
+                                                st.projects[i].published = take kept_uris
+                                            }
+                                        }
+                                        sync(root, out, mut st, "", list.new(), false, false) ?=> |_| "stdout write failed"
                                     }
                                 }
                             }
