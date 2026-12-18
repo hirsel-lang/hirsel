@@ -42,10 +42,17 @@ def worker_sources(compiler=bootstrap.PACKAGE):
     return tuple((path.relative_to(compiler.parent), unit, path.read_bytes()) for path, unit in paths)
 
 
-def package_inputs(directory):
+def package_inputs(directory, *, workspace_root=False):
     """Freeze the production manifest and exactly its declared source files."""
     config = directory / "hirsel.hcfg"
-    text = config.read_text().split("\n    tests:", 1)[0]
+    text = config.read_text()
+    if workspace_root:
+        # A workspace root's production lists are inside root_package.
+        _, marker, text = text.partition("\n    root_package: Some(Package(")
+        if not marker:
+            raise bootstrap.Refused(f"missing root package in {config}")
+        text = "\n".join(line.removeprefix("    ") for line in text.splitlines())
+    text = text.split("\n    tests:", 1)[0]
     declared = bootstrap._list(text, "sources") or ""
     pattern = re.compile(r'\s*\("([^"]+)",\s*"([^"]+)"\),\s*')
     if not declared or pattern.sub("", declared):

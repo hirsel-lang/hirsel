@@ -98,9 +98,9 @@ def check_transport_projection(state, pin, compiler_root, rustc):
     finally:
         del sys.path[:2]
 
-    with tempfile.TemporaryDirectory(prefix='hirsel-transport-') as directory:
+    with (tempfile.TemporaryDirectory(prefix='hirsel-transport-') as directory,
+          Transport(ROOT, state, pin, compiler_root, Path(directory)) as projection):
         work = Path(directory)
-        projection = Transport(ROOT, state, pin, compiler_root, work)
         files = projection.files
         checked = projection.project(files)
         if not checked or projection.project(files) != checked:
@@ -118,33 +118,40 @@ def check_transport_projection(state, pin, compiler_root, rustc):
 
         output = compile_transport(files, checked, 'current')
 
-        # A change to a value, leaving every field and variant untouched,
-        # must invalidate the old unit even though its declarations still fit.
-        path, module, data = files[-1]
-        edit = data.replace(b'8192', b'8191', 1)
-        changed = (*files[:-1], (path, module, edit))
-        fresh = projection.project(changed)
-        if not fresh or fresh == checked:
-            raise SystemExit('edited upgrade limit did not change the checked module')
-        if projection.render(changed, checked, work / 'stale') is not None:
-            raise SystemExit('transport emitter admitted stale checked declarations')
-        if projection.render(changed, fresh, work / 'refreshed') != output:
-            raise SystemExit('refreshed transport refused or changed unrelated declarations')
-        # A connection must retain its parsed endpoint and incremental response
-        # scanner across socket reads. Exercise both opaque and public std types.
-        opening = b'pub opaque type Opening { peer: std.websocket.Endpoint, offer: std.websocket.Offer }\n'
-        pending = (*files[:-1], (path, module, opening.ljust(len(data))))
-        state = projection.project(pending)
-        if not state:
-            raise SystemExit('transport projection refused an in-progress WebSocket upgrade')
-        compile_transport(pending, state, 'opening')
-        # These are both valid client declarations. The transport projection
-        # only represents unsigned close codes. Keep the same input boundaries.
-        signed = b'pub type Reply = Closed(i32)\n'.ljust(len(data))
+        def edited(name, old, new):
+            path = f'core/sdk_client/{name}'
+            matches = [i for i, row in enumerate(files) if row[0] == path]
+            if len(matches) != 1:
+                raise SystemExit(f'checked SDK input does not cover {path} exactly once')
+            i, = matches
+            _, module, contents = files[i]
+            changed = contents.replace(old, new, 1)
+            if changed == contents or len(changed) != len(contents):
+                raise SystemExit(f'invalid SDK projection fixture for {path}')
+            return (*files[:i], (path, module, changed), *files[i + 1:])
+
+        # An edited limit or recording format must invalidate the old module,
+        # even though no declaration has changed.
+        for name, old, new in (('live.hirsel', b'65536', b'65535'),
+                               ('tap/tap.hirsel', b'hirsel.tap.v1', b'hirsel.tap.v2'),
+                               ('transport.hirsel', b'8192', b'8191')):
+            changed = edited(name, old, new)
+            fresh = projection.project(changed)
+            if not fresh or fresh == checked:
+                raise SystemExit(f'{name} edit did not change the checked module')
+            if projection.render(changed, checked, work / f'stale-{Path(name).stem}') is not None:
+                raise SystemExit(f'transport emitter admitted stale {name} declarations')
+            if projection.render(changed, fresh, work / f'fresh-{Path(name).stem}') != output:
+                raise SystemExit(f'{name} edit refused or changed unrelated declarations')
+
+        # Use the same input boundaries and leave every function in place.
+        # The driver may acquire a new unsigned close code, never a signed one.
+        comment = b'// A prefix held by the socket writer must stay in front of later frames, including'
+        signed = b'pub type Reply = Closed(i32)'.ljust(len(comment))
         unsigned = signed.replace(b'i32', b'u32')
-        if not projection.project((*files[:-1], (path, module, unsigned))):
+        if not projection.project(edited('transport.hirsel', comment, unsigned)):
             raise SystemExit('transport projection refused an unsigned close code')
-        if projection.project((*files[:-1], (path, module, signed))) is not None:
+        if projection.project(edited('transport.hirsel', comment, signed)) is not None:
             raise SystemExit('transport projection silently changed a signed close code')
         print(f'PASS {len(files)} transport units, WebSocket upgrade state, {len(output)} external Rust bytes, '
               f'{(work / "current").stat().st_size} emitter bytes, deterministic regeneration, '

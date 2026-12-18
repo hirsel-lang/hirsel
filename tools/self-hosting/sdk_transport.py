@@ -7,7 +7,6 @@ unit enter the customer emitter. No generator step invokes a Rust toolchain.
 from hashlib import sha256
 import json
 from pathlib import Path
-import re
 import subprocess
 
 import bootstrap
@@ -15,7 +14,7 @@ from guest_worker import GUEST_MODULES, package_inputs
 from registered_shell import WORKER_LIMIT
 from tools.compiler_cycle.declared import open_declared
 from tools.compiler_cycle.errors import Refused
-from tools.compiler_cycle.producer import fresh_layout
+from tools.compiler_cycle.producer import ProducerSession
 from tools.compiler_cycle.session import isolated_command
 
 
@@ -47,20 +46,17 @@ def transport_sources(root):
         yield f'core/std/{name}', f'std.{module}', data
     if required or found != modules:
         raise Refused(f'missing SDK transport inputs: {sorted(required | (modules - found))}')
+    # The client is a workspace root, Tap is its one-way dependent.
+    # Preserve both manifests' production order, even for repeated module names.
     client = root / 'core/sdk_client'
-    # The client is the root package of a workspace. Only its production
-    # source list is indented eight spaces.
-    manifest = (client / 'hirsel.hcfg').read_text()
-    sources = bootstrap._list('\n'.join(line.removeprefix('    ') for line in manifest.splitlines()), 'sources')
-    entries = re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', sources or '')
-    if [module for path, module in entries if path == 'transport.hirsel'] != ['driver']:
-        raise Refused('missing SDK transport module')
-    yield 'core/sdk_client/transport.hirsel', 'client.driver', (client / 'transport.hirsel').read_bytes()
+    for folder, prefix in ((client, 'client.'), (client / 'tap', '')):
+        for path, module, data in package_inputs(folder, workspace_root=folder == client):
+            if module != 'manifest':
+                yield (folder / path).relative_to(root).as_posix(), prefix + module, data
 
 
-def _layout(producer, units, dest):
-    result = fresh_layout(producer['path'], producer['kit'], units, dest,
-                          expected_sha256=producer['record']['producer_sha256'])
+def _layout(session, units, dest):
+    result = session.lay_out(units, dest)
     if result['rc']:
         raise Refused(f"{dest.name} layout failed: {result['stderr']}")
     return result['candidate_bytes']
@@ -79,7 +75,7 @@ class Transport:
     """One checked inventory. Bind module boundaries, paths, source bytes and producer."""
 
     def __init__(self, root, state, pin, compiler_root, work):
-        self.producer = open_declared(state, pin, compiler_root, work)
+        producer = open_declared(state, pin, compiler_root, work)
         checker = bootstrap.guest_producer(root / 'compiler/hirsel-compiler')
         target = (SOURCE / 'target.hirsel').read_bytes()
         project = (SOURCE / 'project.hirsel').read_bytes()
@@ -94,7 +90,21 @@ class Transport:
                      + 'fn build_identity() -> Bytes { b"' + literal + '" }\n')
         self.checker = work / 'check-transport'
         main = b'\n'.join((inventory.encode(), project, entry))
-        _layout(self.producer, [*checker.units, ('closed', target), ('main', main)], self.checker)
+        self.session = ProducerSession(producer['path'], producer['kit'], producer['record']['producer_sha256'])
+        try:
+            _layout(self.session, [*checker.units, ('closed', target), ('main', main)], self.checker)
+        except BaseException:
+            self.session.abort()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, traceback):
+        if kind is not None:
+            self.session.abort()
+        elif self.session.close()['exit_rc'] != 0:
+            raise Refused('SDK producer session failed to close')
 
     def project(self, files):
         if [(p, m, len(d)) for p, m, d in files] != [(p, m, len(d)) for p, m, d in self.files]:
@@ -112,7 +122,7 @@ class Transport:
         renderer = [(SOURCE / f'{name}.hirsel').read_bytes()
                     for name in ('names', 'data', 'render', 'external')]
         main = b'\n'.join((expected, checked, *renderer))
-        size = _layout(self.producer, [('main', main)], dest)
+        size = _layout(self.session, [('main', main)], dest)
         if size > WORKER_LIMIT:
             raise Refused(f'SDK transport emitter exceeds {WORKER_LIMIT} bytes')
         return _run(dest, b'')
