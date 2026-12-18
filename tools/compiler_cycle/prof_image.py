@@ -182,6 +182,15 @@ def main() -> None:
             raise Refused(run.stderr.strip() or f"self-test exited {run.returncode}")
         print(run.stdout, end="")
         print(run_laws(ROOT), end="")
+        parity = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "tools/tests/prof_export_pprof.py")],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if parity.returncode != 0:
+            raise Refused(parity.stderr.strip() or f"prof_export_pprof exited {parity.returncode}")
+        print(parity.stdout, end="")
 
 
 if __name__ == "__main__":

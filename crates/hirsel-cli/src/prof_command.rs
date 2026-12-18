@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
@@ -365,6 +365,14 @@ pub(crate) fn attach(invocation: Request<AttachOption>) -> Result<()> {
     })
 }
 
+fn helper_command(path: PathBuf) -> Command {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the installed profiler runs in the operator's own session"
+    )]
+    Command::new(path)
+}
+
 fn profiler(job: &Job) -> Result<Command> {
     // The request test harness is no installation; its parent passes the
     // built profiler.
@@ -375,12 +383,23 @@ fn profiler(job: &Job) -> Result<Command> {
         hirsel_cli_launcher::operator_cli::installed("prof")?,
         "profiler",
     )?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the installed profiler runs in the operator's own session"
-    )]
-    let mut command = Command::new(path);
+    let mut command = helper_command(path);
     command.arg(serde_json::to_string(job)?);
+    Ok(command)
+}
+
+fn prof_image(arguments: &[&OsStr]) -> Result<Command> {
+    #[cfg(test)]
+    let path = PathBuf::from(
+        std::env::var_os("HIRSEL_PROF_IMAGE_HELPER").expect("the profile reader helper"),
+    );
+    #[cfg(not(test))]
+    let path = crate::toolchain::installed_input(
+        hirsel_cli_launcher::operator_cli::installed("prof-image")?,
+        "profile reader",
+    )?;
+    let mut command = helper_command(path);
+    command.args(arguments);
     Ok(command)
 }
 
@@ -554,10 +573,28 @@ pub(crate) fn export(invocation: Request<ProfileExportOption>) -> Result<()> {
         return Err("prof export requires --format pprof".into());
     }
     let out = out.ok_or("prof export requires --out PATH")?;
-    hand_off(&Job::ExportPprof {
-        input: input.into(),
-        out: out.into(),
-    })
+    let input_path = Path::new(input);
+    let input_name = input_path
+        .file_name()
+        .ok_or("prof export input must be a file path")?;
+    let input_dir = raw_observation_dir(input_path);
+    let out_path = Path::new(&out);
+    let scratch = tempfile::NamedTempFile::new_in(raw_observation_dir(out_path))?;
+    let stdout_file = scratch.as_file().try_clone()?;
+    let mut command = prof_image(&[OsStr::new("export-pprof"), input_name])?;
+    command
+        .current_dir(input_dir)
+        .stdout(Stdio::from(stdout_file));
+    let status = command.status()?;
+    if !status.success() {
+        return Err(format!(
+            "prof export failed ({})",
+            hirsel_launch::outcome_text(status)
+        )
+        .into());
+    }
+    hirsel_durable_publish::durable_publish_new(&scratch.into_temp_path(), out_path)?;
+    Ok(())
 }
 
 fn raw_observation_dir(out: &Path) -> &Path {
@@ -776,5 +813,37 @@ mod tests {
 
         drop(raw);
         assert!(!staged_path.exists());
+    }
+
+    #[test]
+    fn prof_export_requires_pprof_format_and_output_path() {
+        for (args, expected) in [
+            (
+                &["prof", "export", "run.hprof", "--out", "out.pb"][..],
+                "prof export requires --format pprof",
+            ),
+            (
+                &[
+                    "prof",
+                    "export",
+                    "run.hprof",
+                    "--format",
+                    "json",
+                    "--out",
+                    "out.pb",
+                ],
+                "prof export requires --format pprof",
+            ),
+            (
+                &["prof", "export", "run.hprof", "--format", "pprof"],
+                "prof export requires --out PATH",
+            ),
+        ] {
+            let Invocation::ProfileExport(request) = invoke(args) else {
+                panic!("expected ProfileExport for {args:?}");
+            };
+            let error = super::export(request).unwrap_err().to_string();
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
     }
 }

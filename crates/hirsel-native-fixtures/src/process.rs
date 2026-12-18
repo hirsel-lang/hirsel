@@ -30,9 +30,11 @@ pub fn request_command_at(
         .current_dir(directory);
     // A `hirsel prof` request hands its job to the profiler an installation
     // ships; the test gives the child its built profiler instead.
-    if let Some(profiler) = std::env::var_os("HIRSEL_PROF_HELPER") {
-        let profiler = crate::workspace().join(profiler).canonicalize().unwrap();
-        command.env("HIRSEL_PROF_HELPER", profiler);
+    for key in ["HIRSEL_PROF_HELPER", "HIRSEL_PROF_IMAGE_HELPER"] {
+        if let Some(profiler) = std::env::var_os(key) {
+            let profiler = crate::workspace().join(profiler).canonicalize().unwrap();
+            command.env(key, profiler);
+        }
     }
     command
 }

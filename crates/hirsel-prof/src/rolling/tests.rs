@@ -228,7 +228,6 @@ fn exercise(case: &str, automatic: bool) {
         Profile::open(&corrupt).err().unwrap().to_string(),
         "inconsistent rolling profile evidence"
     );
-    let export = dir.path().join("corrupt.pprof");
     for (change, refusal) in [
         (
             "UPDATE run_meta SET value='rolling ' WHERE key='capture_mode'",
@@ -245,13 +244,6 @@ fn exercise(case: &str, automatic: bool) {
     ] {
         assert_eq!(db.execute(change, []).unwrap(), 1);
         assert_eq!(Profile::open(&corrupt).err().unwrap().to_string(), refusal);
-        assert_eq!(
-            crate::export_pprof(&corrupt, &export)
-                .unwrap_err()
-                .to_string(),
-            refusal
-        );
-        assert!(!export.exists());
         for (base, head) in [(&out, &corrupt), (&corrupt, &out)] {
             let diff = Query::Diff {
                 head,

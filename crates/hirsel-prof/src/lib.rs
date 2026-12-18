@@ -10,7 +10,6 @@ mod joins;
 mod memory;
 mod observation;
 mod panic_trace;
-mod pprof;
 mod profile;
 mod query;
 mod record;
@@ -24,7 +23,6 @@ pub use timeline::timeline;
 mod unwind;
 
 pub use panic_trace::{PanicFrame, symbolize_panic};
-pub use pprof::export_pprof;
 pub use profile::{CaptureMode, Profile, ProfileWriter, RunMeta};
 pub use query::post_release::{
     ArrivalTotalsNs, DisjointTotalsNs, LatencySummaryNs, PostReleaseReport, ReplyUnitSummary,

@@ -16,9 +16,7 @@ pub enum Job {
         outcome: OsString,
     },
     /// Save the recent history of the rolling capture whose final profile is `out`.
-    Snapshot {
-        out: OsString,
-    },
+    Snapshot { out: OsString },
     Attach {
         pid: u32,
         duration: Option<Duration>,
@@ -36,10 +34,6 @@ pub enum Job {
         profile: OsString,
         selection: Selection,
         html: Option<OsString>,
-    },
-    ExportPprof {
-        input: OsString,
-        out: OsString,
     },
     Symbolize {
         trace: OsString,

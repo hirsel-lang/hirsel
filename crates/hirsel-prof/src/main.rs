@@ -181,9 +181,6 @@ fn run(job: Job) -> Result<()> {
             }
             Ok(())
         }
-        Job::ExportPprof { input, out } => {
-            hirsel_prof::export_pprof(Path::new(&input), Path::new(&out))
-        }
         Job::Symbolize { trace, executable } => {
             let path = Path::new(&executable);
             let trace = std::fs::read_to_string(trace)?;
