@@ -326,11 +326,12 @@ def plan(commands):
             unserved[argv, b"", False] = name
     for argv, data, refused in supplied():
         compared.pop((argv, data, False), None)
-        if refused:
+        if refused and "--data" in argv:
             unserved[argv, data, False] = "fmt"
-            refusals.add((argv, data, False))
         else:
             compared[argv, data, False] = None
+        if refused:
+            refusals.add((argv, data, False))
     for words, match in FILES:
         for check in ((), ("--check",)):
             key = (("fmt", *check, *words), b"", True)
