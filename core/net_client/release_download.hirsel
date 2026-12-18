@@ -228,6 +228,7 @@ type Hop: send = First(Option[Secret[Bytes]]) | Redirect(client.Response)
 type Input: send {
     hop: Hop,
     range: Option[(u64, u64)],
+    proxy: Option[std.http_client.ProxyPolicy],
 }
 
 fn issue(take job: client_scope.Job[Input]) -> Result[client.Response, Refusal] waits {
@@ -240,13 +241,38 @@ fn issue(take job: client_scope.Job[Input]) -> Result[client.Response, Refusal] 
         input: take input,
         ..,
     ) = take job
-    let client_scope.Route(target: take target, trust: take trust, ..) = take route
+    let client_scope.Route(target: take target, proxy: take route_proxy, trust: take trust) = take route
     let Release(url) = clone(target) else {
         return Error(Unavailable("release route refused"))
     }
-    let session = client.open(network, clock, tasks, take trust, take target, 1)
-        ?=> |_| Unavailable("release pool unavailable")
-    let Input(hop: take hop, range) = take input
+    let Input(hop: take hop, range, proxy: take policy_override) = take input
+    let session = match take route_proxy {
+        None => client.open_proxy(network, clock, tasks, take trust, take target, None, 1)
+            ?=> request_failure,
+        Some(take ep) => match take policy_override {
+            Some(take policy) => client.open_with_proxy(
+                network,
+                clock,
+                tasks,
+                take trust,
+                take target,
+                take policy,
+                1,
+                0xffffffffffffffff,
+            )
+                ?=> request_failure,
+            None => client.open_proxy(
+                network,
+                clock,
+                tasks,
+                take trust,
+                take target,
+                Some(take ep),
+                1,
+            )
+                ?=> request_failure,
+        },
+    }
     let mut headers: List[
         std.http_client.Header,
     ] = [std.http_client.Header(name: "Accept-Encoding", value: Public(b"identity"))]
@@ -309,12 +335,24 @@ fn fetch(
     range: Option[(u64, u64)],
     limit: u64,
 ) -> Result[Body, Refusal] waits {
+    fetch_inner(network, url, bearer, range, limit, None)
+}
+
+fn fetch_inner(
+    network: Network,
+    url: String,
+    bearer: Option[Secret[Bytes]],
+    range: Option[(u64, u64)],
+    limit: u64,
+    proxy_policy: Option[std.http_client.ProxyPolicy],
+) -> Result[Body, Refusal] waits {
     let _ = https(url)?
-    if network.authority.proxy != None {
-        return Error(Unavailable("release proxy or authentication failed"))
-    }
     let mut authority = clone(network.authority)
     let mut current = clone(url)
+    if let Some(policy) = proxy_policy {
+        authority.proxy = client.resolve_proxy(clone(policy), Release(clone(current)))
+            ?=> request_failure
+    }
     let mut hop: Hop = First(
         match bearer {
             Some(token) => Some(secret.share(token)),
@@ -326,9 +364,13 @@ fn fetch(
         let requested = client_scope.Route(
             target: Release(take current),
             trust: clone(network.authority.trust),
-            proxy: None,
+            proxy: clone(authority.proxy),
         )
-        let input = Input(hop: take hop, range)
+        let hop_policy: Option[std.http_client.ProxyPolicy] = match proxy_policy {
+            Some(policy) => Some(clone(policy)),
+            None => None,
+        }
+        let input = Input(hop: take hop, range, proxy: take hop_policy)
         let child = client_scope.start_install(
             network.scope,
             authority,
@@ -356,6 +398,10 @@ fn fetch(
                 ?=> |_| Unavailable("refused redirect outside HTTPS")
             let Some(take approved) = network.authorize(network.authority.target, current) else {
                 return Error(Unavailable("release route refused"))
+            }
+            if let Some(policy) = proxy_policy {
+                authority.proxy = client.resolve_proxy(clone(policy), clone(approved))
+                    ?=> request_failure
             }
             authority.target = take approved
             hop = Redirect(take response)
@@ -388,6 +434,17 @@ fn fetch_asset(
     range: Option[(u64, u64)],
     limit: u64,
 ) -> Result[Body, Refusal] waits {
+    fetch_asset_inner(source, tag, name, range, limit, None)
+}
+
+fn fetch_asset_inner(
+    source: Source,
+    tag: String,
+    name: String,
+    range: Option[(u64, u64)],
+    limit: u64,
+    proxy_policy: Option[std.http_client.ProxyPolicy],
+) -> Result[Body, Refusal] waits {
     match source {
         Directory(dir) => {
             let component = host.component(clone(string.as_bytes(name))) ?=> |_| InvalidInput
@@ -399,7 +456,16 @@ fn fetch_asset(
             let size = file_size(mut file)?
             Ok(Body(reader: Local(take file), length: Some(size), offset: 0))
         },
-        Online(network) => fetch(network, asset_url(network.base, tag, name)?, None, range, limit),
+        Online(
+            network,
+        ) => fetch_inner(
+            network,
+            asset_url(network.base, tag, name)?,
+            None,
+            range,
+            limit,
+            proxy_policy,
+        ),
     }
 }
 
@@ -463,7 +529,17 @@ pub fn request(
     bearer: Option[Secret[Bytes]],
     limit: u64,
 ) -> Result[Bytes, Refusal] waits {
-    metadata(fetch(network, url, bearer, None, limit)?, limit)
+    metadata(fetch_inner(network, url, bearer, None, limit, None)?, limit)
+}
+
+pub fn request_with_proxy(
+    network: Network,
+    url: String,
+    bearer: Option[Secret[Bytes]],
+    limit: u64,
+    proxy: std.http_client.ProxyPolicy,
+) -> Result[Bytes, Refusal] waits {
+    metadata(fetch_inner(network, url, bearer, None, limit, Some(clone(proxy)))?, limit)
 }
 
 fn metadata(take body: Body, limit: u64) -> Result[Bytes, Refusal] waits {
@@ -507,8 +583,28 @@ pub fn image(
     name: String,
     expected: Inline[u8, 32],
 ) -> Result[Bytes, Refusal] waits {
+    image_inner(source, tag, name, expected, None)
+}
+
+pub fn image_with_proxy(
+    source: Source,
+    tag: String,
+    name: String,
+    expected: Inline[u8, 32],
+    proxy: std.http_client.ProxyPolicy,
+) -> Result[Bytes, Refusal] waits {
+    image_inner(source, tag, name, expected, Some(clone(proxy)))
+}
+
+fn image_inner(
+    source: Source,
+    tag: String,
+    name: String,
+    expected: Inline[u8, 32],
+    proxy_policy: Option[std.http_client.ProxyPolicy],
+) -> Result[Bytes, Refusal] waits {
     let limit = 67108864u64
-    let data = metadata(fetch_asset(source, tag, name, None, limit)?, limit)?
+    let data = metadata(fetch_asset_inner(source, tag, name, None, limit, proxy_policy)?, limit)?
     if std.sha256.hash(data) != expected {
         return Error(Integrity("launcher checksum mismatch"))
     }
@@ -576,6 +672,28 @@ pub fn download_to(
     mut interrupted: bool,
     restart: scoped fn(mut HostFile) -> Result[(), IoError] waits,
 ) -> Result[(), Refusal] waits {
+    download_to_inner(source, plan, mut file, mut interrupted, restart, None)
+}
+
+pub fn download_to_with_proxy(
+    source: Source,
+    plan: Plan,
+    mut file: HostFile,
+    mut interrupted: bool,
+    restart: scoped fn(mut HostFile) -> Result[(), IoError] waits,
+    proxy: std.http_client.ProxyPolicy,
+) -> Result[(), Refusal] waits {
+    download_to_inner(source, plan, mut file, mut interrupted, restart, Some(clone(proxy)))
+}
+
+fn download_to_inner(
+    source: Source,
+    plan: Plan,
+    mut file: HostFile,
+    mut interrupted: bool,
+    restart: scoped fn(mut HostFile) -> Result[(), IoError] waits,
+    proxy_policy: Option[std.http_client.ProxyPolicy],
+) -> Result[(), Refusal] waits {
     interrupted = false
     if plan.target != "x86_64-unknown-linux-gnu"
         && plan.target != "aarch64-unknown-linux-gnu"
@@ -594,7 +712,7 @@ pub fn download_to(
     } else {
         std.http_range.range_span(From(prefix), plan.size)
     }
-    let mut body = fetch_asset(source, plan.tag, plan.name, range, plan.size)?
+    let mut body = fetch_asset_inner(source, plan.tag, plan.name, range, plan.size, proxy_policy)?
     let remaining = plan.size - body.offset
     if let Some(length) = body.length {
         if length != remaining {

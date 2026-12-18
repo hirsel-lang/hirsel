@@ -1,0 +1,412 @@
+// Consumer-level laws for HTTPS CONNECT proxy routing, per-hop NO_PROXY,
+// zero direct fallback on proxy refusal, origin bearer isolation off CONNECT,
+// Place explicit no-proxy mode, and depot timing/limit/no-redirect contracts.
+
+fn proxy_cert_with_origin() -> (List[Bytes], Secret[Bytes], Bytes) {
+    let rng = provide.random(6455)
+    let start = option.unwrap(std.time.from_unix_ms(0))
+    let end = option.unwrap(std.time.from_unix_ms(4102444800000))
+    let mut ca_public: Bytes = list.with_capacity(65)
+    let ca_key = result.unwrap(secret.sign_key(P256, rng, "sign(p256)", mut ca_public))
+    let issuer = std.x509_build.Issuer(
+        key: take ca_key,
+        public: take ca_public,
+        common_name: string.from("wss law CA"),
+    )
+    let mut ca: Bytes = list.new()
+    result.unwrap(std.x509_build.ca_p256(mut ca, issuer, rng, 1, start, end))
+    let mut roots: Bytes = list.new()
+    result.unwrap(std.pem.write(mut roots, Certificate, ca, 65536))
+    let mut public: Bytes = list.with_capacity(65)
+    let key = result.unwrap(secret.sign_key(P256, rng, "tls_serve sign(p256)", mut public))
+    let mut sans: List[std.x509_build.San] = list.new()
+    list.push(mut sans, Dns(string.from("origin.test")))
+    list.push(mut sans, Address(V4(127, 0, 0, 1)))
+    let mut leaf: Bytes = list.new()
+    result.unwrap(
+        std.x509_build.leaf_p256(
+            mut leaf,
+            issuer,
+            rng,
+            public,
+            2,
+            string.from("origin.test"),
+            sans,
+            start,
+            end,
+        ),
+    )
+    ([take leaf], take key, take roots)
+}
+
+fn read_http_head(mut input: ReadHalf, until: Until) -> (Bytes, std.http1.Head) waits {
+    let mut wire: Bytes = list.with_capacity(4096)
+    let mut head = std.http1.head()
+    loop {
+        match std.http1.request(wire, mut head) {
+            Complete => return (take wire, take head),
+            Partial => (),
+            _ => fail("malformed HTTP request"),
+        }
+        let room = 4096 - list.len(wire)
+        assert(room > 0 && result.unwrap(host.recv_bounded(mut input, mut wire, room, until)) > 0)
+    }
+}
+
+fn find_header(wire: Bytes, head: std.http1.Head, name: Bytes) -> Option[Bytes] {
+    for i in 0u64 .. head.count {
+        let f = head.fields[i]
+        if std.http1.equal_ascii(list.slice(wire, f.name.start, f.name.end), name) {
+            return Some(clone(list.slice(wire, f.value.start, f.value.end)))
+        }
+    }
+    None
+}
+
+type ProxyStep: send =
+    TunnelOk(Bytes, Option[Bytes], Bytes, Option[Bytes])
+    | TunnelRefuse(Bytes)
+
+type ProxyServer: send {
+    listener: Listener,
+    clock: Clock,
+    chain: List[Bytes],
+    key: Secret[Bytes],
+    steps: List[ProxyStep],
+}
+
+fn serve_proxy(take peer: ProxyServer) waits {
+    let mut s = take peer
+    let until = At(s.clock, host.mono_ns(s.clock) + 15000000000)
+    let alpn: List[String] = ["http/1.1"]
+    for step in s.steps {
+        let (take sock, _) = result.unwrap(host.accept(mut s.listener, until))
+        let (take r_half, take w_half) = net.split(take sock)
+        let mut rx = take r_half
+        let mut tx = take w_half
+        let (cwire, chead) = read_http_head(mut rx, until)
+        assert(list.slice(cwire, chead.method.start, chead.method.end) == b"CONNECT")
+        assert(list.slice(cwire, chead.target.start, chead.target.end) == b"origin.test:443")
+        // Origin Authorization must never leak onto the CONNECT tunnel request.
+        assert(find_header(cwire, chead, b"authorization") == None)
+        match step {
+            TunnelRefuse(reply) => {
+                let _ = net.send_all(mut tx, reply, b"", until)
+            },
+            TunnelOk(expected_path, expected_origin_auth, reply, expected_proxy_auth) => {
+                assert(find_header(cwire, chead, b"proxy-authorization") == expected_proxy_auth)
+                result.unwrap(
+                    net.send_all(
+                        mut tx,
+                        b"HTTP/1.1 200 Connection established\r\n\r\n",
+                        b"",
+                        until,
+                    ),
+                )
+                let Ok(take tunnel) = net.join(take rx, take tx) else {
+                    fail("net.join failed in proxy server")
+                }
+                let hello = result.unwrap(tls.hello(take tunnel, until))
+                let (
+                    take trx,
+                    take ttx,
+                    _,
+                ) = result.unwrap(tls.accept(take hello, s.chain, s.key, alpn, until))
+                let mut r = take trx
+                let mut w = take ttx
+                let (rwire, rhead) = read_http_head(mut r, until)
+                assert(list.slice(rwire, rhead.method.start, rhead.method.end) == b"GET")
+                assert(list.slice(rwire, rhead.target.start, rhead.target.end) == expected_path)
+                assert(find_header(rwire, rhead, b"authorization") == expected_origin_auth)
+                let _ = net.send_all(mut w, reply, b"", until)
+            },
+        }
+    }
+}
+
+type DirectTlsServer: send {
+    listener: Listener,
+    clock: Clock,
+    chain: List[Bytes],
+    key: Secret[Bytes],
+    expected_path: Bytes,
+    reply: Bytes,
+}
+
+fn serve_direct_tls(take peer: DirectTlsServer) waits {
+    let mut s = take peer
+    let until = At(s.clock, host.mono_ns(s.clock) + 15000000000)
+    let alpn: List[String] = ["http/1.1"]
+    let (take sock, _) = result.unwrap(host.accept(mut s.listener, until))
+    let hello = result.unwrap(tls.hello(take sock, until))
+    let (
+        take trx,
+        take ttx,
+        _,
+    ) = result.unwrap(tls.accept(take hello, s.chain, s.key, alpn, until))
+    let mut r = take trx
+    let mut w = take ttx
+    let (rwire, rhead) = read_http_head(mut r, until)
+    assert(list.slice(rwire, rhead.target.start, rhead.target.end) == s.expected_path)
+    assert(find_header(rwire, rhead, b"authorization") == None)
+    let _ = net.send_all(mut w, s.reply, b"", until)
+}
+
+@test
+fn package_scope_connect_proxy_and_refusal(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (take chain, take key, take roots) = proxy_cert_with_origin()
+    let (take site, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 4))
+    let steps: List[ProxyStep] = [
+        TunnelOk(
+            b"/log/checkpoint",
+            None,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npkgbody",
+            None,
+        ),
+        TunnelRefuse(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"),
+        TunnelRefuse(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"),
+    ]
+    let server = task.spawn(
+        tasks,
+        bytes 262144,
+        ProxyServer(
+            listener: take site,
+            clock: c,
+            chain: take chain,
+            key: take key,
+            steps: take steps,
+        ),
+        serve_proxy,
+    )
+    let scope = client_scope.Scope(
+        network: n,
+        clock: c,
+        random: r,
+        tasks,
+        budget: 16777216,
+        deadline: host.mono_ns(c) + 15000000000,
+    )
+    let proxy_ep = client.Endpoint(name: "127.0.0.1", port: addr.port, secure: false)
+    let route = client_scope.Route(
+        target: Registry("https://origin.test"),
+        proxy: Some(clone(proxy_ep)),
+        trust: Roots(clone(roots)),
+    )
+    // 1. CONNECT success with connect_ns = u64::MAX (U8 package_agent dial semantics).
+    let batch1 = package_fetch.Batch(
+        workers: 1,
+        objects: [
+            package_fetch.Object(
+                path: "log/checkpoint",
+                revalidate: false,
+                limit: 1024,
+                connect_ns: 0xffffffffffffffff,
+                silence_ns: client.DEFAULT_SILENCE_NS,
+            ),
+        ],
+    )
+    let child1 = result.unwrap(
+        client_scope.start_package(
+            scope,
+            clone(route),
+            clone(route),
+            take batch1,
+            package_fetch.registry_session,
+        ),
+    )
+    let items = result.unwrap(result.unwrap(result.unwrap(task.join(take child1))))
+    assert(list.len(items) == 1 && items[0] == Some(b"pkgbody"))
+
+    // 2. Proxy 407 and 403 fail closed with client.Error::ProxyOrAuth (never direct fallback).
+    for _ in 0u64 .. 2 {
+        let batch = package_fetch.Batch(
+            workers: 1,
+            objects: [
+                package_fetch.Object(
+                    path: "log/checkpoint",
+                    revalidate: false,
+                    limit: 1024,
+                    connect_ns: client.DEFAULT_CONNECT_NS,
+                    silence_ns: client.DEFAULT_SILENCE_NS,
+                ),
+            ],
+        )
+        let child = result.unwrap(
+            client_scope.start_package(
+                scope,
+                clone(route),
+                clone(route),
+                take batch,
+                package_fetch.registry_session,
+            ),
+        )
+        let Error(ProxyOrAuth) = result.unwrap(result.unwrap(task.join(take child))) else {
+            fail("expected ProxyOrAuth on CONNECT refusal")
+        }
+    }
+
+    // 3. Unsupported HTTPS proxy (secure: true) fails closed with ProxyOrAuth.
+    let Error(
+        ProxyOrAuth,
+    ) = client.open_proxy(
+        n,
+        c,
+        tasks,
+        Roots(take roots),
+        Registry("https://origin.test"),
+        Some(client.Endpoint(name: "127.0.0.1", port: addr.port, secure: true)),
+        1,
+    ) else {
+        fail("expected ProxyOrAuth for unsupported https proxy scheme")
+    }
+    let _ = task.join(take server)
+    Ok(())
+}
+
+fn approve_origin_or_loopback(_initial: client.Route, url: String) -> Option[client.Route] {
+    let target: client.Route = Release(clone(url))
+    let Ok(ep) = client.endpoint(target) else {
+        return None
+    }
+    if ep.name == "127.0.0.1" || ep.name == "origin.test" {
+        return Some(take target)
+    }
+    None
+}
+
+@test
+fn release_download_proxy_connect_per_hop_no_proxy_and_bearer_isolation(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (take chain1, take key1, take roots) = proxy_cert_with_origin()
+    let (take chain2, take key2, _) = proxy_cert_with_origin()
+    let (take proxy_site, proxy_addr) = result.unwrap(
+        host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 4),
+    )
+    let (take direct_site, direct_addr) = result.unwrap(
+        host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 4),
+    )
+    let redirect_url = "https://127.0.0.1:\((int.widen(direct_addr.port): u64))/asset"
+    let steps: List[ProxyStep] = [
+        TunnelOk(
+            b"/meta",
+            Some(b"Bearer pencil"),
+            string.into_bytes(
+                "HTTP/1.1 302 Found\r\nLocation: \(redirect_url)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+            Some(b"Basic dXNlcjpwYXNz"),
+        ),
+        TunnelRefuse(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"),
+    ]
+    let proxy_srv = task.spawn(
+        tasks,
+        bytes 262144,
+        ProxyServer(
+            listener: take proxy_site,
+            clock: c,
+            chain: take chain1,
+            key: take key1,
+            steps: take steps,
+        ),
+        serve_proxy,
+    )
+    let direct_srv = task.spawn(
+        tasks,
+        bytes 262144,
+        DirectTlsServer(
+            listener: take direct_site,
+            clock: c,
+            chain: take chain2,
+            key: take key2,
+            expected_path: b"/asset",
+            reply: b"HTTP/1.1 200 OK\r\nContent-Length: 21\r\nConnection: close\r\n\r\nproxied-then-bypassed",
+        ),
+        serve_direct_tls,
+    )
+    let scope = client_scope.Scope(
+        network: n,
+        clock: c,
+        random: r,
+        tasks,
+        budget: 16777216,
+        deadline: host.mono_ns(c) + 15000000000,
+    )
+    let proxy_url = "http://user:pass@127.0.0.1:\((int.widen(proxy_addr.port): u64))"
+    let policy = result.unwrap(
+        std.http_client.proxy_from_values(Some(proxy_url), None, Some("127.0.0.1")),
+    )
+    let net_cfg = Network(
+        scope,
+        base: Tagged,
+        authority: client_scope.Route(
+            target: Release("https://origin.test/meta"),
+            proxy: None,
+            trust: Roots(take roots),
+        ),
+        authorize: approve_origin_or_loopback,
+    )
+    let token = result.unwrap(secret.seal(b"pencil", "tls_send(origin.test)"))
+    // Hop 1: proxied via CONNECT (origin Bearer kept off CONNECT, sent inside TLS).
+    // Hop 2: approved redirect to 127.0.0.1 matches NO_PROXY -> direct, Bearer dropped.
+    let data = result.unwrap(
+        request_with_proxy(
+            clone(net_cfg),
+            "https://origin.test/meta",
+            Some(secret.share(token)),
+            1024,
+            clone(policy),
+        ),
+    )
+    assert(data == b"proxied-then-bypassed")
+
+    // Second request: proxy refuses 403 -> fails closed (no direct fallback).
+    let Error(
+        Unavailable(msg),
+    ) = request_with_proxy(net_cfg, "https://origin.test/meta", None, 1024, take policy) else {
+        fail("expected proxy refusal")
+    }
+    assert(msg == "release proxy or authentication failed")
+    let _ = task.join(take proxy_srv)
+    let _ = task.join(take direct_srv)
+    Ok(())
+}
+
+@test
+fn place_ignores_proxy_and_refuses_explicit_proxy(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), ()] {
+    let p = result.unwrap(std.http_client.proxy("http://127.0.0.1:8080", ""))
+    let place: client.Route = Place("https://127.0.0.1/catalog", BridgeHybrid1)
+    // resolve_proxy always returns None for Place (explicit no-proxy mode).
+    assert(result.unwrap(client.resolve_proxy(Route(clone(p)), clone(place))) == None)
+    // open_with_proxy and open_proxy refuse any proxy on Place routes.
+    let Error(
+        Denied,
+    ) = client.open_with_proxy(n, c, tasks, System, clone(place), Route(take p), 1, 1024) else {
+        fail("expected Denied for Place with proxy policy")
+    }
+    let Error(
+        Denied,
+    ) = client.open_proxy(
+        n,
+        c,
+        tasks,
+        System,
+        take place,
+        Some(client.Endpoint(name: "127.0.0.1", port: 8080, secure: false)),
+        1,
+    ) else {
+        fail("expected Denied for Place with proxy endpoint")
+    }
+    Ok(())
+}
