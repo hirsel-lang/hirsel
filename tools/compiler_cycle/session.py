@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import array
 import json
+import os
 from pathlib import Path
+import platform
 import re
+import socket
+import stat
+import struct
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -19,7 +26,7 @@ RESPONSE_RE = re.compile(rb"^response (\d+) (\d+) (\d+)\n$")
 MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 
 
-def isolated_command(candidate_path: Path) -> list[str]:
+def _isolation() -> list[str]:
     if not BWRAP.is_file():
         raise Refused(f"bubblewrap unavailable at {BWRAP}")
     cmd = [
@@ -45,8 +52,11 @@ def isolated_command(candidate_path: Path) -> list[str]:
     for sys_path in ("/usr/lib", "/lib", "/lib64", "/etc/ld.so.cache"):
         if Path(sys_path).exists():
             cmd.extend(["--ro-bind", sys_path, sys_path])
-    cmd.extend(["--ro-bind", str(candidate_path), "/candidate", "--", "/candidate"])
     return cmd
+
+
+def isolated_command(candidate_path: Path) -> list[str]:
+    return [*_isolation(), "--ro-bind", str(candidate_path), "/candidate", "--", "/candidate"]
 
 
 class SessionClosed(Refused):
@@ -81,10 +91,7 @@ class SessionV1Client:
     """Single stdio-framed `session v1` process without external daemons or fallback."""
 
     def __init__(self, cmd: list[str], *, cwd: str, env: dict[str, str], timeout_s: int = 120):
-        self._timeout_s = timeout_s
-        self._closed = False
-        self.timed_out = False
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             cwd=cwd,
             env=env,
@@ -92,6 +99,13 @@ class SessionV1Client:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        self._attach(proc, timeout_s)
+
+    def _attach(self, proc: subprocess.Popen, timeout_s: int) -> None:
+        self._timeout_s = timeout_s
+        self._closed = False
+        self.timed_out = False
+        self._proc = proc
         self.pid = self._proc.pid
         # A hung candidate must not hang the cycle: kill it at the session deadline.
         self._watchdog = threading.Timer(timeout_s, self._expire)
@@ -244,3 +258,94 @@ class SessionV1Client:
             self.abort()
         else:
             self.close()
+
+
+# No program in the ordinary producer, seed or session path is a private checker.
+_CHECKER_IMAGE_SHA256: str | None = None
+
+
+class _CheckerRoot:
+    """The controller owns the enclosing private run area and removes it after the last lease."""
+
+    def __init__(self, run_area: Path):
+        self._lock = threading.Lock()
+        path = tempfile.mkdtemp(dir=run_area)
+        self._identity = os.stat(path, follow_symlinks=False)
+        self._fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            self._checked()
+        except BaseException:
+            os.close(self._fd)
+            raise
+
+    def _checked(self) -> int:
+        if self._fd < 0:
+            raise Refused("closed private checker root")
+        info = os.fstat(self._fd)
+        if (not os.path.samestat(info, self._identity) or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700
+                or info.st_nlink == 0 or os.get_inheritable(self._fd)):
+            raise Refused("invalid private checker root")
+        return self._fd
+
+    def _deliver(self, peer: socket.socket) -> None:
+        # A concurrent controller close must never recycle the descriptor
+        # between fstat and sendmsg.
+        with self._lock:
+            rights = array.array("i", [self._checked()])
+            if peer.sendmsg([b"D"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)]) != 1:
+                raise Refused("short private checker handoff")
+        peer.sendall(struct.pack("<QQ", self._identity.st_dev, self._identity.st_ino))
+
+    def __enter__(self) -> _CheckerRoot:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        with self._lock:
+            fd, self._fd = self._fd, -1
+            os.close(fd)
+
+
+class _CheckerSession(SessionV1Client):
+    """Private entry only. No path, descriptor number or session request selects the root."""
+
+    def __init__(self, image: bytes, root: _CheckerRoot, *, timeout_s: int = 120):
+        if _CHECKER_IMAGE_SHA256 is None:
+            raise Refused("private checker is unbound")
+        if type(image) is not bytes or sha256_bytes(image) != _CHECKER_IMAGE_SHA256:
+            raise Refused("private checker differs from its pin")
+        if platform.system() != "Linux" or platform.machine() != "x86_64":
+            raise Refused("private checker unavailable on this target")
+        if type(root) is not _CheckerRoot:
+            raise Refused("missing private checker root")
+        with root._lock:
+            root._checked()
+        # Bubblewrap receives only the verified executable bytes. The root
+        # stays in the controller until the static entry signals readiness.
+        parent, child = socket.socketpair()
+        with parent, child, os.fdopen(os.memfd_create("checker"), "wb") as executable:
+            executable.write(image)
+            executable.seek(0)
+            image_fd = executable.fileno()
+            cmd = [*_isolation(), "--perms", "0555", "--ro-bind-data", str(image_fd),
+                   "/candidate", "--", "/candidate"]
+            proc = subprocess.Popen(cmd, cwd="/", env={}, stdin=child, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, pass_fds=(image_fd,))
+            try:
+                child.close()
+                parent.settimeout(timeout_s)
+                if parent.recv(1) != b"R":
+                    raise Refused("private checker handoff refused before entry")
+                root._deliver(parent)
+                if parent.recv(1) != b"A":
+                    raise Refused("private checker handoff refused by entry")
+                parent.settimeout(None)
+                proc.stdin = parent.makefile("wb")
+                self._attach(proc, timeout_s)
+            except BaseException as exc:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.communicate()
+                if isinstance(exc, OSError):
+                    raise Refused(f"private checker handoff failed: {exc}") from exc
+                raise

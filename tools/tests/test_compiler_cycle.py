@@ -774,6 +774,73 @@ class ProducerCycleTest(unittest.TestCase):
             with self.assertRaisesRegex(Refused, "no longer matches"):
                 producer.open_producer_session(state)
 
+    def test_private_checker_handoff_is_bound_and_closes_on_exec(self):
+        # The synthetic entry checks the real namespace, ancillary data and
+        # exec boundary. Only its interpreter is added to the test sandbox.
+        image = b"""#!/python -IS
+import array, os, socket, stat, struct, subprocess, sys
+s = socket.socket(fileno=0)
+assert not os.path.exists('/proc/self/fd')
+assert s.send(b'R') == 1
+data, ancillary, flags, _ = s.recvmsg(1, socket.CMSG_LEN(4), socket.MSG_CMSG_CLOEXEC)
+assert data == b'D' and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+[(level, kind, value)] = ancillary
+assert (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+[held] = array.array('i', value)
+assert not os.get_inheritable(held)
+st = os.fstat(held)
+assert stat.S_ISDIR(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o700
+assert st.st_uid == os.geteuid() and st.st_nlink > 0
+assert s.recv(16, socket.MSG_WAITALL) == struct.pack('<QQ', st.st_dev, st.st_ino)
+probe = 'import os,sys; os.fstat(int(sys.argv[1]))'
+child = subprocess.run(['/python', '-ISc', probe, str(held)], close_fds=False, capture_output=True)
+assert child.returncode != 0 and b'Bad file descriptor' in child.stderr
+os.close(held)
+assert s.send(b'A') == 1
+assert sys.stdin.buffer.readline() == b'session v1\\n'
+assert sys.stdin.buffer.readline() == b'request check 0\\n'
+body = f'{st.st_dev} {st.st_ino}'.encode()
+sys.stdout.buffer.write(b'response 0 2 %d\\n{}' % len(body) + body)
+sys.stdout.buffer.flush()
+assert not sys.stdin.buffer.read()
+"""
+        prefix = session._isolation() + ["--ro-bind", "/usr/bin/python3", "/python"]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(session, "_isolation", return_value=prefix):
+            area = Path(tmp)
+            with session._CheckerRoot(area) as held:
+                original, = area.iterdir()
+                expected = original.stat()
+                with self.assertRaisesRegex(Refused, "unbound"):
+                    session._CheckerSession(image, held)
+                with patch.object(session, "_CHECKER_IMAGE_SHA256", sha256_bytes(image)):
+                    with self.assertRaisesRegex(Refused, "pin"):
+                        session._CheckerSession(image + b"# changed", held)
+                    with self.assertRaisesRegex(Refused, "missing"):
+                        session._CheckerSession(image, None)
+                    with patch.object(platform, "machine", return_value="aarch64"):
+                        with self.assertRaisesRegex(Refused, "target"):
+                            session._CheckerSession(image, held)
+                    # A second launch must keep the original open directory.
+                    for turn in range(2):
+                        with session._CheckerSession(image, held) as client:
+                            reply = client.request("check", b"")
+                            self.assertEqual(reply["body"], f"{expected.st_dev} {expected.st_ino}".encode())
+                        if turn == 0:
+                            original.rename(area / "moved")
+                            original.mkdir(mode=0o700)
+                    (area / "moved").chmod(0o755)
+                    with self.assertRaisesRegex(Refused, "root"):
+                        session._CheckerSession(image, held)
+                    (area / "moved").chmod(0o700)
+                with patch.object(session, "_CHECKER_IMAGE_SHA256", sha256_bytes(b"#!/python -IS\n")):
+                    with self.assertRaisesRegex(Refused, "handoff"):
+                        session._CheckerSession(b"#!/python -IS\n", held)
+                self.assertEqual(list((area / "moved").iterdir()), [])
+                self.assertEqual(list(original.iterdir()), [])
+            with patch.object(session, "_CHECKER_IMAGE_SHA256", sha256_bytes(image)):
+                with self.assertRaisesRegex(Refused, "closed private checker root"):
+                    session._CheckerSession(image, held)
+
     def test_bwrap_session_isolates_candidate(self):
         elf = make_session_candidate("graph", 0, b"frame size 8\n")
         with tempfile.TemporaryDirectory() as tmp:
