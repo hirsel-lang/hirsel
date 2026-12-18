@@ -45,13 +45,16 @@ fn check_export(r: Recipe, export: Export, body: BodySummary, adapter: Option[u6
         }
         return Error(Binding("Publish adapter does not call its member"))
     }
-    let mut runner = false
-    for package in r.toolchain {
-        let (name, major) = view package
-        if name == "runner" && major == "1" { runner = true }
-    }
-    if !runner || !body.replay || decl.parameters != 0 || !list.is_empty(r.foreign_modules) {
+    if !trusted_runner(r) || !body.replay || decl.parameters != 0 || !list.is_empty(r.foreign_modules) {
         return Error(Binding("member does not fit its export role"))
+    }
+    if let Some(at) = adapter {
+        let offline = view bodies[at]
+        let Some(source) = offline.offline else { return Error(Binding("invalid offline Replay adapter")) }
+        for slot in offline.abi.slots {
+            if slot.function == Some(source) && same_id(slot.identity, export.target.identity) { return Ok(()) }
+        }
+        return Error(Binding("invalid offline Replay adapter"))
     }
     Ok(())
 }
@@ -85,7 +88,30 @@ fn add_group(mut marked: Bytes, mut pending: List[u64], i: u64) {
     }
 }
 
-fn export_walk(r: Recipe, g: GroupIndex, bodies: List[BodySummary], mut foreign: ForeignIndex, mut d: Debit) -> Result[List[List[u64]], AdmissionError] {
+type Projections {
+    exports: List[List[u64]],
+    place: Option[List[u64]],
+}
+
+fn project(out: List[List[u64]], first: u64, second: Option[u64], mut d: Debit) -> Result[List[u64], AdmissionError] {
+    let n = list.len(out)
+    charge(mut d, 9*n)?
+    let mut seen = filled(n, 0)
+    let mut pending: List[u64] = list.with_capacity(n)
+    let mut walk: List[u64] = list.new()
+    add_group(mut seen, mut pending, first)
+    if let Some(i) = second { add_group(mut seen, mut pending, i) }
+    while let Some(group) = list.pop(mut pending) {
+        row(mut d, list.len(walk), 8)?
+        list.push(mut walk, group)
+        for to in out[group] { add_group(mut seen, mut pending, to) }
+    }
+    list.sort_ordered(mut walk)
+    d.decoded -= 9*n
+    Ok(take walk)
+}
+
+fn export_walk(r: Recipe, g: GroupIndex, bodies: List[BodySummary], mut foreign: ForeignIndex, mut d: Debit) -> Result[Projections, AdmissionError] {
     let n = list.len(g.groups)
     let count = list.len(r.exports)
     charge(mut d, n*56 + count*56 + list.len(bodies))?
@@ -94,52 +120,40 @@ fn export_walk(r: Recipe, g: GroupIndex, bodies: List[BodySummary], mut foreign:
     let mut reached = filled(n, 0)
     let mut live = filled(list.len(bodies), 0)
     let mut out = adjacency(n)
-    let mut walks = adjacency(count)
-    let mut main: Option[u64] = None
+    let mut dispatch: List[u64] = list.new()
+    let mut pending: List[u64] = list.with_capacity(n)
+    let mut main: Option[(u64, u64, u64)] = None
     for i in 0u64 .. count {
         let export = view r.exports[i]
         if (export.name == "main") != serve(export.role) || (i > 0 && export.name == r.exports[i-1].name) {
             return Error(Conflict(clone(export.target.identity)))
         }
         let Some(loc) = map.get(g.members, export.target.address) else { return Error(Conflict(clone(export.target.identity))) }
-        let (root, _) = loc
-        let at = body_at(g, loc)?
-        if serve(export.role) { main = Some(at) }
-        list.push(mut root_ids, at)
-        let mut pending: List[u64] = list.with_capacity(n)
-        let mut seen = filled(n, 0)
-        add_group(mut seen, mut pending, root)
-        if let Some(dispatch) = adapter_for(g, bodies, export)? {
-            let (group, _) = dispatch
-            add_group(mut seen, mut pending, group)
-            list.push(mut adapters, Some(body_at(g, dispatch)?))
-        } else { list.push(mut adapters, None) }
-        if let Place(links) = view export.role {
-            for link in links {
-                let Some(endpoint) = map.get(g.members, link.address) else { return Error(Missing(link.address)) }
-                let (group, _) = endpoint
-                if !same_id(link.identity, bodies[body_at(g, endpoint)?].abi.identity) {
-                    return Error(Binding("export differs from its member"))
-                }
-                add_group(mut seen, mut pending, group)
-            }
-        }
-        while let Some(group) = list.pop(mut pending) {
-            row(mut d, list.len(walks[i]), 8)?
-            list.push(mut walks[i], group)
-            if reached[group] == 0 {
-                reached[group] = 1
-                for item in g.groups[group].items {
-                    let Some(k) = map.get(g.bodies, item.body) else { return Error(Missing(item.body)) }
-                    live[k] = 1
-                }
-                out[group] = group_edges(r, g, bodies, group, mut foreign, mut d)?
-            }
-            for to in out[group] { add_group(mut seen, mut pending, to) }
-        }
-        list.sort_ordered(mut walks[i])
+        let (root, ordinal) = loc
+        if serve(export.role) { main = Some((i, root, ordinal)) }
+        list.push(mut root_ids, body_at(g, loc)?)
+        add_group(mut reached, mut pending, root)
+        list.push(mut dispatch, root)
     }
-    let Some(entry) = main else { return Error(Binding("missing Serve export named main")) }
+    let Some((serve_row, root, ordinal)) = main else { return Error(Binding("missing Serve export named main")) }
+    let entry = root_ids[serve_row]
+    let place = activation(r, g, bodies, (root, ordinal), r.exports[serve_row].role)?
+    for i in 0u64 .. count {
+        if let Some(loc) = adapter_for(g, bodies, r.exports[i])? {
+            let (group, _) = loc
+            dispatch[i] = group
+            add_group(mut reached, mut pending, group)
+            list.push(mut adapters, Some(body_at(g, loc)?))
+        } else { list.push(mut adapters, None) }
+    }
+    while let Some(group) = list.pop(mut pending) {
+        for item in g.groups[group].items {
+            let Some(k) = map.get(g.bodies, item.body) else { return Error(Missing(item.body)) }
+            live[k] = 1
+        }
+        out[group] = group_edges(r, g, bodies, group, mut foreign, mut d)?
+        for to in out[group] { add_group(mut reached, mut pending, to) }
+    }
     for i in 0u64 .. n { if reached[i] == 0 { return Error(Extra(g.groups[i].hash)) } }
     for i in 0u64 .. list.len(live) { if live[i] == 0 { return Error(Extra(r.bodies[i].body.hash)) } }
     for leaf in r.foreign_modules {
@@ -152,12 +166,31 @@ fn export_walk(r: Recipe, g: GroupIndex, bodies: List[BodySummary], mut foreign:
     archive_grants(r, mut d)?
     check_launch(r, entry, bodies)?
     backend_support(r.launch.target, g, bodies)?
-    Ok(take walks)
+    let mut walks: List[List[u64]] = list.with_capacity(count)
+    for group in dispatch {
+        let walk = project(out, group, None, mut d)?
+        list.push(mut walks, take walk)
+    }
+    let mut activation_walk: Option[List[u64]] = None
+    if let Some((active, factory)) = place {
+        activation_walk = Some(project(out, active, Some(factory), mut d)?)
+    } else if trusted_runner(r) {
+        for group in walks[serve_row] {
+            for j in 0u64 .. list.len(g.groups[group].items) {
+                if bodies[body_at(g, (group, j))?].abi.identity.definition == "runner@1/runner/launch_factory" {
+                    return Error(Binding("Program reaches a named serving factory; use Place(binding)"))
+                }
+            }
+        }
+    }
+    Ok(Projections(exports: take walks, place: take activation_walk))
 }
 
 fn export_groups(c: Candidate, mut d: Debit) -> Result[List[List[u64]], AdmissionError] {
     let g = group_index(c, mut d)?
     let mut foreign = foreign_index(c.recipe, mut d)?
     let bodies = summaries(c, g, foreign, mut d)?
-    export_walk(c.recipe, g, bodies, mut foreign, mut d)
+    let checked = export_walk(c.recipe, g, bodies, mut foreign, mut d)?
+    let Projections(exports: take walks, ..) = take checked
+    Ok(take walks)
 }

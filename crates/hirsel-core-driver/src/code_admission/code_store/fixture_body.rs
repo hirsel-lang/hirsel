@@ -135,6 +135,7 @@ fn startup_getters_require_toolchain_runner() {
 fn replay_export_roles() {
     use hirsel_core_ir::release_recipe::Role::{Publish, Replay};
     let harness = Harness::new(LARGE);
+    publication::adapter_laws::check(&harness);
     let factory = |role, declaration, grants| {
         let mut fixture = Fixture::leaf();
         fixture.add_factory(role, declaration, grants);

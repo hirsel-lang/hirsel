@@ -1,5 +1,6 @@
 // Exercise the Hirsel readers with real writer output. No receipt or expected
 // result is obtained from the Rust admission path.
+pub(super) mod adapter_laws;
 mod archive_laws;
 pub(super) mod builtin_laws;
 pub(super) mod callback_laws;
