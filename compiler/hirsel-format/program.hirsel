@@ -645,3 +645,145 @@ pub fn program(
     }
     Ok(take result)
 }
+
+fn diagnostic_position(raw: Bytes, stop: u64) -> (u64, u64) {
+    let mut line = 1u64
+    let mut column = 1u64
+    for i in 0u64 .. stop {
+        let b = raw[i]
+        if b == b'\n' {
+            line += 1
+            column = 1
+        } else if b & 0xc0 != 0x80 && !(b == b'\r' && i + 1 < list.len(raw) && raw[i + 1] == b'\n') {
+            column += 1
+        }
+    }
+    (line, column)
+}
+
+fn diagnostic_line(raw: Bytes, span: source.lex.Span, rule: u8, message: String) -> String {
+    let (line, col) = diagnostic_position(raw, int.widen(span.start))
+    let (last, end) = diagnostic_position(raw, source.lex.end(span))
+    let suffix = if line != last {
+        "-\(last):\(end)"
+    } else if col != end {
+        "-\(end)"
+    } else {
+        ""
+    }
+    "<stdin>:\(line):\(col)\(suffix): LANG-\(rule): \(message)\n"
+}
+
+// The same refused scalar can be in a comment, a raw line, a format
+// specification or a quoted token. Only that line's prefix determines which.
+fn forbidden_message(raw: Bytes, at: u64) -> Option[String] {
+    let mut start = at
+    while start > 0 && raw[start - 1] != b'\n' { start -= 1 }
+    let prefix = list.slice(raw, start, at)
+    match source.lex.scan_source(prefix, list.len(prefix)) {
+        Ok(tokens) => {
+            if list.len(tokens) < 2 { return None }
+            let kind = tokens[list.len(tokens) - 2].kind
+            if comment(kind) { return Some("forbidden character in comment") }
+            if kind == source.lex.RAW_LINE { return Some("forbidden character in raw line") }
+            None
+        },
+        Error(r) => {
+            if r.code == source.lex.BLOCK_COMMENT { return Some("forbidden character in comment") }
+            if r.code != source.lex.UNTERMINATED { return None }
+            let i: u64 = int.widen(r.span.start)
+            if prefix[i] == b'\\' { return Some("forbidden bidi control in format specification") }
+            if prefix[i] == b'r' || prefix[i] == b'b' && i + 1 < list.len(prefix) && prefix[i + 1] == b'r' {
+                return Some("forbidden raw literal character")
+            }
+            Some("forbidden literal character")
+        },
+    }
+}
+
+fn lexical_message(raw: Bytes, r: source.lex.Refusal) -> Option[String] {
+    let code = r.code
+    if code == source.lex.INVALID_UTF8 { return Some("source is not UTF-8") }
+    if code == source.lex.INVALID_CHARACTER { return Some("invalid source character") }
+    if code == source.lex.BLOCK_COMMENT {
+        return Some("block comments are not Hirsel: every line tokenizes on its own, so use `//`")
+    }
+    if code == source.lex.RAW_NEWLINE {
+        return Some("a raw literal must close on its line: every line tokenizes on its own")
+    }
+    if code == source.lex.MALFORMED_NUMBER { return Some("malformed numeric literal or suffix") }
+    if code == source.lex.BAD_HEX_BYTES {
+        return Some("a hex literal contains pairs of hex digits on one line")
+    }
+    if code == source.lex.RAW_LINE_POSITION { return Some("a raw line must start after indentation") }
+    if code == source.lex.KEYWORD_LABEL {
+        return Some("a label requires a non-keyword name other than underscore")
+    }
+    let start: u64 = int.widen(r.span.start)
+    if start >= list.len(raw) { return None }
+    let first = raw[start]
+    if code == source.lex.BAD_ESCAPE {
+        if start + 1 == list.len(raw) { return Some("incomplete escape") }
+        let escape = raw[start + 1]
+        if escape == b'\r' || escape == b'\n' { return Some("escape line continuation is forbidden") }
+        if escape == b'x' { return Some("invalid hexadecimal escape") }
+        if escape == b'u' { return Some("invalid Unicode escape") }
+        return Some("unknown escape")
+    }
+    if code == source.lex.UNTERMINATED {
+        if first == b'\\' { return Some("a format field must close on its line") }
+        if first == b'r' || first == b'b' && start + 1 < list.len(raw) && raw[start + 1] == b'r' {
+            return Some("unterminated raw string or bytes literal")
+        }
+        return Some("unterminated string or bytes literal")
+    }
+    if code == source.lex.BAD_CHARACTER || code == source.lex.BIDI_CONTROL && (first == b'\'' || first == b'b') {
+        if first == b'b' { return Some("byte literal must denote exactly one byte with a valid escape") }
+        return Some("character literal must denote exactly one Unicode scalar with a valid escape")
+    }
+    if code == source.lex.BIDI_CONTROL || code == source.lex.FORBIDDEN_CHARACTER {
+        return forbidden_message(raw, start)
+    }
+    None
+}
+
+fn syntax_line(raw: Bytes, code: u8, span: source.lex.Span) -> Option[String] {
+    if source.lex.end(span) > list.len(raw) { return None }
+    if code == source.syntax.EXPECTED_NAME || code == source.syntax.EXPECTED_TYPE
+        || code == source.syntax.EXPECTED_EXPRESSION {
+        let token = list.slice(raw, int.widen(span.start), source.lex.end(span))
+        let Some(found) = string.view_utf8(token) else { return None }
+        if source.lex.keyword(raw, span) {
+            return Some(diagnostic_line(raw, span, 2, "`\(found)` is a reserved word and cannot be used as a name"))
+        }
+        return Some(diagnostic_line(raw, span, 5, "expected a name, found `\(found)`"))
+    }
+    if code == source.syntax.EXPECTED_LINE_END {
+        return Some(diagnostic_line(raw, span, 4, "expected newline or semicolon"))
+    }
+    if code == source.syntax.EXPECTED_ITEM { return Some(diagnostic_line(raw, span, 5, "expected `type`")) }
+    if code == source.syntax.CHAINED_COMPARISON {
+        return Some(diagnostic_line(raw, span, 5, "nonassociative operators do not chain"))
+    }
+    if code == source.syntax.MISPLACED_COLD || code == source.syntax.EXPECTED_PARAMETERS
+        || code == source.syntax.EXPECTED_COLON || code == source.syntax.UNCLOSED_PARAMETERS
+        || code == source.syntax.UNCLOSED_BLOCK || code == source.syntax.MISSING_BODY {
+        return Some(diagnostic_line(raw, span, 5, source.syntax.fault_text(code)))
+    }
+    None
+}
+
+/// Render the reader's first finding against the original stdin bytes. A layout
+/// failure or an incomplete finding supplies no source diagnostic.
+pub fn stdin_diagnostic(raw: Bytes, failure: Failure) -> Option[String] {
+    let r = match failure {
+        Invalid(issue) => issue,
+        Syntax(Lexical(issue)) => issue,
+        Syntax(Syntax(code: c, span: s)) => return syntax_line(raw, c, s),
+        Changed => return None,
+        TooLarge => return None,
+    }
+    if source.lex.end(r.span) > list.len(raw) { return None }
+    let Some(take message) = lexical_message(raw, r) else { return None }
+    Some(diagnostic_line(raw, r.span, source.lex.rule(r.code), message))
+}
