@@ -27,6 +27,8 @@ from registered_shell import (
 )
 
 
+COMPILER_WORKERS = ("archive_object", "diagnostic", "test_selection")
+
 WORKER_GROUPS = {
     "workers": (
         "app_image", "archive_object", "aws_endpoint", "compute_frame", "compute_map", "eval_replay",
@@ -137,10 +139,8 @@ def worker_units(work, root):
     sources = re.findall(r'\("([^"]+)\.hirsel", "(\w+)"\)', bootstrap._list(manifest, "sources"))
     declared = {module for file, module in sources
                 if re.search(r"^pub fn worker\(", (package / f"{file}.hirsel").read_text(), re.M)}
-    declared.update(("archive_object", "test_selection"))
+    declared.update(COMPILER_WORKERS)
     check_worker_inventory(declared, arms)
-    # Keep each published program inside the same 4 MiB output budget.
-    # Split only the wrapper dispatch. Compile each selected source verbatim.
     groups = {group: set(members) for group, members in WORKER_GROUPS.items()}
     (work / "worker-groups").write_text("\n".join(groups) + "\ngraph\n")
     floats = ["std.float float", "std.float float-ieee", "std.float float-math"]
@@ -167,7 +167,7 @@ def worker_units(work, root):
             units.append("std.sha256 sha256")
         if group in ("reports", "requests", "audits", "plans", "documents", "testing", "preview", "dns"):
             units.append("std.cursor cursor")
-        units.extend(f"eval.{n} compiler/{n}" for n in ("archive_object", "test_selection") if n in members)
+        units.extend(f"eval.{n} compiler/{n}" for n in COMPILER_WORKERS if n in members)
         if "release_manifest" in members:
             units.extend(lock)
         if "dns_providers" in members:
@@ -195,11 +195,10 @@ def worker_reference(driver, work):
         'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-registry-check", "hirsel-guest-eval", "worker-shell"])\n')
     for package in ("hirsel-source", "hirsel-registry-check", "hirsel-guest-eval"):
         shutil.copytree(Path("compiler") / package, root / package, copy_function=shutil.copyfile)
-    # Match the closed package projection in evaluator.bzl.
     guest = root / "hirsel-guest-eval"
-    for n in ("archive_object", "test_selection"):
+    for n in COMPILER_WORKERS:
         shutil.copyfile(f"compiler/hirsel-compiler/{n}.hirsel", guest / f"{n}.hirsel")
-    add = "".join(f'\n        ("{n}.hirsel", "{n}"),' for n in ("archive_object", "test_selection"))
+    add = "".join(f'\n        ("{n}.hirsel", "{n}"),' for n in COMPILER_WORKERS)
     (guest / "hirsel.hcfg").write_text((guest / "hirsel.hcfg").read_text().replace("sources: [", "sources: [" + add, 1))
     source = Path("tools/self-hosting/worker-shell")
     shutil.copyfile(source / "package.hcfg", wrapper / "hirsel.hcfg")

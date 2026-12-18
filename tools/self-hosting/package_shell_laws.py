@@ -147,8 +147,17 @@ def exercise(compiler, kit, standard=None):
         request("library cannot emit", base, member="lib", refuse=b"missing member program")
         checked = request("library", base, mode="check", member="lib")
         assert checked["body"] == b"accepted: 1 files, 3 checked definitions\n"
-        request("library broken", change("lib/lib.hirsel", b"41", b"false"), mode="check", member="lib",
-                refuse=b"lib/lib.hirsel:2:37: expected u8, found bool\n")
+        mismatch = (b"lib/lib.hirsel:2:37-42: LANG-11 expected `u8`, found `bool`\n"
+                    b"  2 | pub fn make() -> Number { Number(n: false) }\n"
+                    b"    | " + b" " * 36 + b"^~~~~\n"
+                    b"  declared: bool\n  required: u8\n  hint: hirsel explain LANG-11\n")
+        bad = change("lib/lib.hirsel", b"41", b"false")
+        assert request("library broken", bad, mode="check", member="lib", refuse=mismatch)["body"] == mismatch
+        shifted = FILES["lib/lib.hirsel"].replace(b"Number(n: 41", b"\n\tNumber(n: false")
+        shifted = shifted.replace(b"\n", b"\r\n")
+        request("CRLF tab site", capture({**FILES, "lib/lib.hirsel": shifted}), mode="check",
+                refuse=b"lib/lib.hirsel:3:12-17: LANG-11 expected `u8`, found `bool`\n"
+                       b"  3 |     Number(n: false) }\n    |               ^~~~~\n")
         request("library hidden stream", change("lib/lib.hirsel", b"pub type Number",
                 b"fn unused(out: Stdout) {}\npub type Number"), mode="check", member="lib",
                 refuse=b"member capability")
@@ -182,7 +191,7 @@ def exercise(compiler, kit, standard=None):
         request("cycle", capture(cycle), refuse=b"member dependency cycle")
         request("bad descriptor", edit, desc="0" * 64, status=70, refuse=b"layout refused")
         request("private", change("lib/lib.hirsel", b"pub fn code", b"pkg fn code"), refuse=b"app/other.hirsel")
-        request("broken", change("lib/lib.hirsel", b"41", b"false"), refuse=b"lib/lib.hirsel")
+        assert request("broken", bad, refuse=mismatch)["body"] == mismatch
         repaired = execute("repaired", edit, 42)
         assert repaired["body"] == second["body"] and repaired["meta"]["checked"] == 0
         assert execute("revert", base, 41)["body"] == first["body"]
