@@ -11,6 +11,9 @@ def byte_literal(data):
 
 root = Path(__file__).resolve().parents[2]
 source = Path(__file__).with_name("linux-x86_64.s").read_text()
+# The same held-handle checks serve both the scoped host and the untaped
+# empty shell. The latter must contain no calls or external relocations.
+source += "\n.set EMPTY_SHELL, 1\n" + Path(__file__).with_name("git-credential-x86_64.s").read_text()
 # The independent decoder accepts near branches and full frame displacements.
 source = re.sub(r"^    (j\w+ |.*\[rbp-)", r"    {disp32} \1", source, flags=re.M)
 members = re.findall(r"^\.section \.text\.(\w+)", source, re.M)

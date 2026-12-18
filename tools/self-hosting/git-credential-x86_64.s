@@ -1,91 +1,219 @@
 .intel_syntax noprefix
-.section .rodata.live_metadata,"a",@progbits
-.Lfd: .ascii "/proc/self/fd/"
-.set PREFIX_LEN, . - .Lfd
+
+# Project the first six words of a 144-byte Linux stat scratch area to
+# the checker_stat ABI. Only the private object host calls the external
+# checker. Direct members must be self-contained and independently decodable.
+.macro metadata_stat
+.ifdef EMPTY_SHELL
+    mov eax, 5                      # fstat
+    syscall
+    test rax, rax
+    jnz .Lmeta_stat_done\@
+    mov eax, 107                    # geteuid
+    syscall
+    test rax, rax
+    js .Lmeta_stat_done\@
+    mov edx, [rsi+28]               # st_uid before widening st_mode
+    mov [rsi+32], rdx
+    mov edx, [rsi+24]
+    mov [rsi+24], rdx
+    mov [rsi+40], rax
+    xor eax, eax
+.Lmeta_stat_done\@:
+.else
+    call checker_stat
+.endif
+.endm
 
 .section .text.live_metadata,"ax",@progbits
+.ifndef EMPTY_SHELL
 .hidden checker_stat
-
-# rdi borrows a read-only Direct handle. rsi receives four Direct words
-# (owned_by_caller, mode, device, inode) only on success. rcx is null for
-# mut HostFile, or an empty mut Bytes header with PATH_MAX bytes for Dir.
-# The host supplies rdx from the pinned run, never from a guest argument.
-# 0 = unavailable, 1 = live, 2 = recording, 3 = replay. Unknown runs refuse.
 .globl live_metadata
 .hidden live_metadata
 .type live_metadata,@function
 live_metadata:
+    # Scoped host only. 0 unavailable, 1 live, 2 record, 3 replay.
     cmp rdx, 1
-    jne .Ldenied
+    jne .Lmeta_denied
+.else
+    # The compiler links this section only for a verified untaped empty
+    # shell. Its third operand is the buffer. No operand selects a run.
+    mov rcx, rdx
+.endif
+    # rdi borrows a read-only Direct handle. rsi receives four Direct
+    # words (owned_by_caller, mode, device, inode) only on success.
+    # rcx is null for a regular file or an empty mut Bytes for a directory.
     mov rax, rdi
     shr rax, 32
-    cmp eax, 1
-    jne .Ldenied
+    cmp rax, 1
+    jne .Lmeta_denied
     test rcx, rcx
-    jz .Linspect
-    cmp qword ptr [rcx + 8], 0
-    jne .Ldenied
-    cmp qword ptr [rcx + 16], 4096
-    jb .Lshort
-    cmp qword ptr [rcx], 0
-    je .Ldenied
-.Linspect:
-    push rbx
-    push r12
-    push r13
-    sub rsp, 48
+    jz .Lmeta_inspect
+    mov rax, [rcx+8]
+    test rax, rax
+    jnz .Lmeta_denied
+    mov rax, [rcx+16]
+    mov r8d, 4096
+    cmp rax, r8
+    jb .Lmeta_short
+    mov rax, [rcx]
+    test rax, rax
+    jz .Lmeta_denied
+.Lmeta_inspect:
+    push rbp
+    mov rbp, rsp
+    # Saved registers and fd, two stat buffers, then PATH_MAX bytes.
+    sub rsp, 4464
+    mov [rbp-8], rbx
+    mov [rbp-16], r12
+    mov [rbp-24], r13
+    mov [rbp-32], r15
     mov rbx, rsi
     mov r12, rcx
     mov r13d, edi
     mov edi, edi
-    mov rsi, rsp
-    call checker_stat
+    lea rsi, [rbp-224]
+    metadata_stat
     test rax, rax
-    jnz .Ldone
-    mov edx, [rsp + 24]
+    jnz .Lmeta_done
+    mov edx, [rbp-200]
     and edx, 0xf000
     test r12, r12
-    jnz .Ldir
-    cmp edx, 0x8000              # S_IFREG
-    jne .Lwrong_kind
-    jmp .Lcommit
-.Ldir:
-    cmp edx, 0x4000              # S_IFDIR
-    jne .Lwrong_kind
-    mov edi, r13d
-    mov rsi, r12
-    mov rdx, rsp
-    call .Lcanonical
+    jnz .Lmeta_dir
+    cmp edx, 0x8000                 # S_IFREG
+    jne .Lmeta_wrong
+    jmp .Lmeta_commit
+.Lmeta_dir:
+    cmp edx, 0x4000                 # S_IFDIR
+    jne .Lmeta_wrong
+    mov rax, [rbp-208]              # st_nlink
     test rax, rax
-    jnz .Ldone
-.Lcommit:
-    mov edx, [rsp + 24]
-    and edx, 0xfff               # permissions and special bits only
-    mov rcx, [rsp + 32]
-    cmp rcx, [rsp + 40]
-    sete cl
-    movzx ecx, cl
-    mov [rbx], rcx
-    mov [rbx + 8], rdx
-    mov rcx, [rsp]
-    mov [rbx + 16], rcx
-    mov rcx, [rsp + 8]
-    mov [rbx + 24], rcx
-.Ldone:
-    add rsp, 48
-    pop r13
-    pop r12
-    pop rbx
+    jz .Lmeta_stale
+
+    # Format /proc/self/fd/<decimal> backwards in the second stat buffer.
+    mov eax, r13d
+    lea rsi, [rbp-225]
+    xor edx, edx
+    mov [rsi], dl
+    mov ecx, 10
+.Lmeta_digit:
+    xor edx, edx
+    div rcx
+    add edx, 48
+    sub rsi, 1
+    mov [rsi], dl
+    test rax, rax
+    jnz .Lmeta_digit
+    lea rdi, [rsi-14]
+    movabs rax, 0x65732f636f72702f  # /proc/se
+    mov [rdi], rax
+    movabs rax, 0x2f64662f666c6573  # self/fd/
+    mov [rdi+6], rax
+    mov rsi, rsp
+    mov edx, 4096
+    mov eax, 89                     # readlink
+    syscall
+    test rax, rax
+    js .Lmeta_done
+    jz .Lmeta_stale
+    mov r8d, 4096
+    cmp rax, r8
+    jae .Lmeta_long
+    movzx edx, BYTE PTR [rsp]
+    cmp edx, 47
+    jne .Lmeta_stale
+    cmp rax, 1
+    je .Lmeta_absolute
+    movzx edx, BYTE PTR [rsp+rax-1]
+    cmp edx, 47
+    je .Lmeta_stale
+.Lmeta_absolute:
+    mov r15, rax
+    xor edx, edx
+    mov [rsp+rax], dl
+    # Reopen only the kernel spelling for this fd. Never use a caller
+    # path. Reject stale or substituted directories before committing.
+    lea rdx, [rbp-368]
+    mov QWORD PTR [rdx], 0x290000   # O_PATH | O_DIRECTORY | O_CLOEXEC
+    mov QWORD PTR [rdx+8], 0
+    mov QWORD PTR [rdx+16], 4       # RESOLVE_NO_SYMLINKS
+    mov rdi, -100
+    mov rsi, rsp
+    mov r10d, 24
+    mov eax, 437                    # openat2
+    syscall
+    test rax, rax
+    js .Lmeta_done
+    mov [rbp-40], rax
+    mov edi, eax
+    lea rsi, [rbp-368]
+    metadata_stat
+    mov r13, rax
+    mov rdi, [rbp-40]
+    mov eax, 3                      # close only the temporary lookup
+    syscall
+    mov rax, r13
+    test rax, rax
+    jnz .Lmeta_done
+    mov rcx, [rbp-368]
+    mov rdx, [rbp-224]
+    cmp rcx, rdx
+    jne .Lmeta_stale
+    mov rcx, [rbp-360]
+    mov rdx, [rbp-216]
+    cmp rcx, rdx
+    jne .Lmeta_stale
+    mov rdi, [r12]
+    xor ecx, ecx
+.Lmeta_copy:
+    movzx edx, BYTE PTR [rsp+rcx]
+    mov [rdi+rcx], dl
+    add rcx, 1
+    cmp rcx, r15
+    jb .Lmeta_copy
+    mov [r12+8], r15
+.Lmeta_commit:
+    mov edx, [rbp-200]
+    and edx, 0xfff
+    mov rcx, [rbp-192]
+    mov rdi, [rbp-184]
+    xor esi, esi
+    mov r8d, 1
+    cmp rcx, rdi
+    cmove rsi, r8
+    mov [rbx], rsi
+    mov [rbx+8], rdx
+    mov rcx, [rbp-224]
+    mov [rbx+16], rcx
+    mov rcx, [rbp-216]
+    mov [rbx+24], rcx
+    xor eax, eax
+.Lmeta_done:
+    mov rbx, [rbp-8]
+    mov r12, [rbp-16]
+    mov r13, [rbp-24]
+    mov r15, [rbp-32]
+    leave
+    xor edx, edx
     ret
-.Lwrong_kind:
+.Lmeta_wrong:
     mov rax, -13
-    jmp .Ldone
-.Ldenied:
+    jmp .Lmeta_done
+.Lmeta_stale:
+    mov rax, -116
+    jmp .Lmeta_done
+.Lmeta_long:
+    mov rax, -36
+    jmp .Lmeta_done
+.Lmeta_denied:
     mov rax, -13
+    xor edx, edx
     ret
-.Lshort:
-    mov rax, -34                  # ERANGE
+.Lmeta_short:
+    mov rax, -34
+    xor edx, edx
     ret
+.ifndef EMPTY_SHELL
 .size live_metadata, .-live_metadata
 
 # Keep the scoped Git file borrow's original two-word destination.
@@ -110,98 +238,5 @@ git_credential_metadata:
     pop rbx
     ret
 .size git_credential_metadata, .-git_credential_metadata
-
-# Read the kernel spelling for this fd, never a caller path. A stale
-# spelling (including a deleted directory) must not name a different
-# object. Keep both the bytes and the second lookup private until verified.
-.Lcanonical:
-    push rbx
-    push r12
-    push r13
-    sub rsp, 4160                 # PATH_MAX, scratch for name/how/stat, fd
-    mov rbx, rsi
-    mov r12, rdx
-    cmp qword ptr [r12 + 16], 0
-    je .Lstale
-    mov eax, edi
-    lea rsi, [rsp + 4143]
-    mov byte ptr [rsi], 0
-    mov ecx, 10
-.Ldigit:
-    xor edx, edx
-    div ecx
-    add dl, '0'
-    dec rsi
-    mov [rsi], dl
-    test eax, eax
-    jnz .Ldigit
-    lea rdi, [rsi - PREFIX_LEN]
-    mov r8, rdi
-    lea rsi, [rip + .Lfd]
-    mov ecx, PREFIX_LEN
-    rep movsb
-    mov rdi, r8
-    mov rsi, rsp
-    mov edx, 4096
-    mov eax, 89                   # readlink
-    syscall
-    test rax, rax
-    js .Lpath_done
-    jz .Lstale
-    cmp rax, 4096
-    jae .Llong
-    cmp byte ptr [rsp], '/'
-    jne .Lstale
-    cmp rax, 1
-    je .Labsolute
-    cmp byte ptr [rsp + rax - 1], '/'
-    je .Lstale
-.Labsolute:
-    mov r13, rax
-    mov byte ptr [rsp + rax], 0
-    lea rdx, [rsp + 4096]
-    mov qword ptr [rdx], 0x290000 # O_PATH | O_DIRECTORY | O_CLOEXEC
-    mov qword ptr [rdx + 8], 0
-    mov qword ptr [rdx + 16], 4   # RESOLVE_NO_SYMLINKS
-    mov rdi, -100
-    mov rsi, rsp
-    mov r10d, 24
-    mov eax, 437                  # openat2
-    syscall
-    test rax, rax
-    js .Lpath_done
-    mov [rsp + 4144], eax
-    mov edi, eax
-    lea rsi, [rsp + 4096]
-    call checker_stat
-    mov [rsp + 4152], rax
-    mov edi, [rsp + 4144]
-    mov eax, 3                    # close only the temporary lookup
-    syscall
-    mov rax, [rsp + 4152]
-    test rax, rax
-    jnz .Lpath_done
-    mov rcx, [rsp + 4096]
-    cmp rcx, [r12]
-    jne .Lstale
-    mov rcx, [rsp + 4104]
-    cmp rcx, [r12 + 8]
-    jne .Lstale
-    mov rdi, [rbx]
-    mov rsi, rsp
-    mov rcx, r13
-    rep movsb
-    mov [rbx + 8], r13
-.Lpath_done:
-    add rsp, 4160
-    pop r13
-    pop r12
-    pop rbx
-    ret
-.Lstale:
-    mov rax, -116                 # ESTALE
-    jmp .Lpath_done
-.Llong:
-    mov rax, -36                  # ENAMETOOLONG
-    jmp .Lpath_done
+.endif
 .section .note.GNU-stack,"",@progbits

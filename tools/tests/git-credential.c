@@ -1,4 +1,6 @@
-/* Linux x86-64. From the repository root in bash:
+/* Linux x86-64. Both the standalone and scoped cases:
+   python3 -B tools/tests/live_metadata.py
+   Scoped cases alone, from the repository root in bash:
    tmp=$(mktemp -d)
    cc -Wl,--wrap=checker_stat tools/tests/git-credential.c \
       tools/self-hosting/{git-credential,checker-files,checker-stat}-x86_64.s -o "$tmp/law"
@@ -14,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define READ (1UL << 32)
@@ -159,9 +162,62 @@ static void directories(int root, long file) {
     long_path(root);
 }
 
-int main(void) {
+static void oracle(const char *path, const struct facts *actual) {
+    struct stat s;
+    assert(!stat(path, &s));
+    assert(actual->owned_by_caller == (s.st_uid == geteuid()));
+    assert(actual->mode == (s.st_mode & 07777));
+    assert(actual->device == s.st_dev && actual->inode == s.st_ino);
+}
+
+static void standalone(const char *program) {
+    int channel[2];
+    assert(!pipe2(channel, O_CLOEXEC));
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(dup2(channel[1], STDOUT_FILENO) == STDOUT_FILENO);
+        execl(program, program, (char *)NULL);
+        _exit(127);
+    }
+    assert(!close(channel[1]));
+    struct { struct facts dir, file; char path[4096]; } reply;
+    size_t used = 0;
+    for (;;) {
+        assert(used < sizeof(reply));
+        ssize_t n = read(channel[0], (char *)&reply + used, sizeof(reply) - used);
+        assert(n >= 0);
+        if (!n) break;
+        used += n;
+    }
+    int status;
+    assert(!close(channel[0]) && waitpid(child, &status, 0) == child);
+    if (status) fprintf(stderr, "empty shell wait status %d\n", status);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    char path[4096];
+    assert(realpath(".hirsel-dev", path));
+    assert(used == 2 * sizeof(struct facts) + strlen(path));
+    oracle(".hirsel-dev", &reply.dir);
+    oracle(".hirsel-dev/telemetry.json", &reply.file);
+    assert(!memcmp(reply.path, path, strlen(path)));
+}
+
+static void standalone_cases(const char *program) {
+    const char *leaf = ".hirsel-dev/telemetry.json";
+    assert(*program == '/' && !mkdir(".hirsel-dev", 0700));
+    int fd = open(leaf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    assert(fd >= 0 && write(fd, "x", 1) == 1 && !close(fd));
+    standalone(program);
+    assert(!chmod(".hirsel-dev", 0750) && !chmod(leaf, 0644));
+    standalone(program);
+    assert(!unlink(leaf) && !rmdir(".hirsel-dev"));
+}
+
+int main(int argc, char **argv) {
     char scratch[] = "metadata.XXXXXX";
     assert(mkdtemp(scratch) && !chdir(scratch));
+    assert(argc == 1 || argc == 2);
+    if (argc == 2) standalone_cases(argv[1]);
     int root = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     assert(root > 0);
     int made = open("held", O_CREAT | O_EXCL | O_WRONLY, 0600);
