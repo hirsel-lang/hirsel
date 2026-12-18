@@ -1,4 +1,4 @@
-"""Private, offline Direct laws for registry and depot launches.
+"""Private, offline Direct laws for shared network client launches.
 
 Execute the selectors and refused scheduler installation with a parsed policy.
 The full paid entry is checked up to the live Direct publication refusal.
@@ -53,6 +53,8 @@ CASES = (
     "net_host/registry_refuses_substitution_before_issuance",
     "net_host/registry_shares_the_issuer_and_keeps_the_connected_port",
     "net_host/depot_launch_keeps_its_paid_scope_separate",
+    "net_host/release_binds_each_hop_before_issuance",
+    "net_host/catalog_requires_owned_profile_system_and_no_proxy",
 )
 
 
@@ -63,7 +65,7 @@ def registry_probe(laws):
     calls = "".join(f"    let Ok(()) = {name}() else {{ return {code} }}\n"
                     for code, name in enumerate(names, 11))
     return (b"\npub fn test_registry() -> i64 {\n" + calls.encode()
-            + b"    let Ok(()) = refused_depot_install() else { return 14 }\n    exercise()\n}\n")
+            + b"    let Ok(()) = refused_depot_install() else { return 16 }\n    exercise()\n}\n")
 
 
 def verify(cache, work):
@@ -108,6 +110,8 @@ def verify(cache, work):
         execute("missing", b"", None)
         execute("changed", owner.replace(b"fn activate_registry(", b"fn changed_registry("), None)
         execute("changed_depot", owner.replace(b"fn activate_depot(", b"fn changed_depot("), None)
+        execute("changed_release", owner.replace(b"fn activate_release(", b"fn changed_release("), None)
+        execute("changed_place", owner.replace(b"fn activate_place(", b"fn changed_place("), None)
         # Reach the real paid dispatch with a scheduler that refuses installation.
         # This checks the capability tuple and Job layout without issuing a grant.
         typed = b"\n".join((bundle, owner, laws, paid, paid_laws))
@@ -117,7 +121,7 @@ def verify(cache, work):
         result = session.lay_out([*units, ("net_host", typed), ("main", entry)], dest)
         assert result["rc"] == 70 and not dest.exists(), result
         assert "Direct client requires authenticated net_rules" in result["stderr"], result
-        print(f"registry and depot preflight passed driver={pin.digest} image={cold['candidate_sha256']} "
+        print(f"client preflight passed driver={pin.digest} image={cold['candidate_sha256']} "
               f"warm={warm['work']['compile']} edit={edit['work']['compile']}")
 
 
