@@ -1,9 +1,11 @@
 """Lay programs out on the registered Linux target shells with the compiler's
 standalone writer and check them, the self-laid-out compiler included."""
+import ctypes
 import fcntl
 import hashlib
 import io
 import json
+import mmap
 import os
 from pathlib import Path
 import resource
@@ -830,6 +832,48 @@ def check_process(compiler, kit, work):
         raise SystemExit(f"process parent did not stop cleanly: {parent.returncode} {stdout!r} {stderr!r}")
 
 
+def linked_move_bytes(compiler, kit, work):
+    # Use the linked member so the law can pass overlapping ranges that source loans forbid.
+    units = [(unit, path.read_bytes()) for path, unit in bootstrap.package_units(
+        Path("compiler/hirsel-compiler")) if unit != "main"]
+    units.append(("main", Path("compiler/hirsel-compiler/tests/move_bytes_fixture.hirsel").read_bytes()))
+    probe = standalone(compiler, kit, units, [], work / "move-bytes-member", 16 << 20)
+    return subprocess.check_output([probe])
+
+
+def check_move_bytes(body):
+    if not body:
+        raise SystemExit("linked move_bytes member was empty")
+
+    class MoveResult(ctypes.Structure):
+        _fields_ = [("value", ctypes.c_uint64), ("status", ctypes.c_uint64)]
+
+    signature = ctypes.CFUNCTYPE(MoveResult, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64)
+    with mmap.mmap(-1, len(body), prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC) as code:
+        code.write(body)
+        move = signature(ctypes.addressof(ctypes.c_char.from_buffer(code)))
+        for n in (*range(18), 24, 4096, 4103):
+            disjoint = n + 19
+            cases = [(3, disjoint), (disjoint, 3), (3, 3)]
+            for gap in range(1, 8):
+                cases.extend(((3, 3 + gap), (3 + gap, 3)))
+            for dst, src in cases:
+                data = bytearray((i * 37 + i // 251) % 256 for i in range(disjoint + n + 2))
+                data[dst - 1] = 0xA5
+                data[dst + n] = 0x5A
+                expected = data.copy()
+                for i in range(n):
+                    expected[dst + i] = data[src + i]
+                actual = (ctypes.c_ubyte * len(data)).from_buffer(data)
+                case = f"move_bytes(dst={dst}, src={src}, n={n})"
+                result = move(ctypes.byref(actual, dst), ctypes.byref(actual, src), n)
+                if result.value or result.status:
+                    raise SystemExit(f"{case} returned nonzero")
+                if data != expected:
+                    i = next(i for i, (got, want) in enumerate(zip(data, expected)) if got != want)
+                    raise SystemExit(f"{case} byte {i}: got {data[i]:#04x}, expected {expected[i]:#04x}")
+
+
 def check_self_compiled(compiler, kit, work):
     """Lay the compiler out with itself, then require the fixpoint and its behaviour."""
     inputs = bootstrap.freeze_input(Path("compiler/hirsel-compiler"), work)
@@ -843,6 +887,7 @@ def check_self_compiled(compiler, kit, work):
     c3 = standalone(c2, kit, units, [], work / "compiler-c3", 16 << 20)
     if c2.read_bytes() != c3.read_bytes():
         raise SystemExit("the self-laid-out compiler does not reproduce itself")
+    check_move_bytes(linked_move_bytes(c2, kit, work))
 
     def invoke(mode, text):
         return subprocess.run([c2, mode], input=text, capture_output=True)
