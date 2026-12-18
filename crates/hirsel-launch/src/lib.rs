@@ -251,6 +251,11 @@ pub fn execute(command: &mut Command, image: &Path) -> io::Result<ExitStatus> {
     signals::status(command)
 }
 
+pub fn execute_file(command: &mut Command, image: &std::fs::File) -> io::Result<ExitStatus> {
+    read_services(image)?.direct(command)?;
+    signals::status(command)
+}
+
 pub fn status(command: &mut Command) -> io::Result<ExitStatus> {
     signals::status(command)
 }

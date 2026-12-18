@@ -393,24 +393,30 @@ fn profiler(job: &Job) -> Result<Command> {
     Ok(command)
 }
 
-fn prof_image(arguments: &[&OsStr]) -> Result<Command> {
+fn prof_image(arguments: &[&OsStr]) -> Result<(Option<std::fs::File>, Command)> {
     #[cfg(test)]
-    let path = PathBuf::from(
-        std::env::var_os("HIRSEL_PROF_IMAGE_HELPER").expect("the profile reader helper"),
+    let (keep, mut command) = (
+        None,
+        helper_command(PathBuf::from(
+            std::env::var_os("HIRSEL_PROF_IMAGE_HELPER").expect("the profile reader helper"),
+        )),
     );
     #[cfg(not(test))]
-    let path = crate::installed_helper(
-        &crate::toolchain::require_installation(
-            &hirsel_host_tools::compiler_executable()?,
-            "prof export",
-            "",
-        )?,
-        "prof-image",
-        "profile reader",
-    )?;
-    let mut command = helper_command(path);
+    let (keep, mut command) = {
+        let helper = crate::installed_helper(
+            &crate::toolchain::require_installation(
+                &hirsel_host_tools::compiler_executable()?,
+                "prof export",
+                "",
+            )?,
+            "prof-image",
+            "profile reader",
+        )?;
+        let command = helper.command();
+        (helper.file, command)
+    };
     command.args(arguments);
-    Ok(command)
+    Ok((keep, command))
 }
 
 fn hand_off(job: &Job) -> Result<()> {
@@ -591,7 +597,7 @@ pub(crate) fn export(invocation: Request<ProfileExportOption>) -> Result<()> {
     let out_path = Path::new(&out);
     let scratch = tempfile::NamedTempFile::new_in(raw_observation_dir(out_path))?;
     let stdout_file = scratch.as_file().try_clone()?;
-    let mut command = prof_image(&[OsStr::new("export-pprof"), input_name])?;
+    let (_helper_fd, mut command) = prof_image(&[OsStr::new("export-pprof"), input_name])?;
     command
         .current_dir(input_dir)
         .stdout(Stdio::from(stdout_file));

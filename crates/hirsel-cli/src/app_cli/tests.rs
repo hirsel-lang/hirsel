@@ -330,6 +330,7 @@ fn run_delivers_only_the_foregrounds_inputs_to_the_selected_program() {
             ],
             reserved: hirsel_core_net::ReservedEnv::EMPTY,
             image: "/bin/sh".into(),
+            image_file: None,
             mode: Default::default(),
             keep: None,
             json_helper: None,

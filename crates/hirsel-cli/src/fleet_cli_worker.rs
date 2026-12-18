@@ -51,13 +51,14 @@ struct ControllerPlan {
 }
 
 fn launch_helper(
-    helper: PathBuf,
+    helper: crate::InstalledHelper,
     arguments: Vec<String>,
     json_helper: Option<(&'static str, hirsel_envelope::ContractMode)>,
 ) -> Launch {
     Launch {
-        image: helper.clone(),
-        argv: std::iter::once(helper.into_os_string())
+        image: helper.path.clone(),
+        image_file: helper.file,
+        argv: std::iter::once(helper.path.into_os_string())
             .chain(arguments.into_iter().map(Into::into))
             .collect(),
         env: Vec::new(),
@@ -65,6 +66,16 @@ fn launch_helper(
         mode: crate::tape_cli::outputs::Mode::Run,
         keep: None,
         json_helper,
+    }
+}
+
+fn execute_helper(
+    command: &mut std::process::Command,
+    helper: &crate::InstalledHelper,
+) -> std::io::Result<std::process::ExitStatus> {
+    match &helper.file {
+        Some(file) => hirsel_launch::execute_file(command, file),
+        None => hirsel_launch::execute(command, &helper.path),
     }
 }
 
@@ -197,22 +208,27 @@ fn dev(invocation: Request<FleetOption>) -> Result<Outcome, Error> {
     };
     let canonical = state.canonicalize().unwrap_or_else(|_| state.clone());
     let status = plan.arguments[0] == "status";
-    let mut argv: Vec<std::ffi::OsString> = vec![helper.clone().into_os_string()];
+    let mut argv: Vec<std::ffi::OsString> = vec![helper.path.clone().into_os_string()];
     argv.extend(plan.arguments.into_iter().map(Into::into));
     argv.extend([
         state.into_os_string(),
         canonical.into_os_string(),
         std::process::id().to_string().into(),
     ]);
-    let mut command = Launch::command(&argv, &[], &hirsel_core_net::ReservedEnv::EMPTY);
+    let mut command = Launch::command_for(
+        helper.file.as_ref(),
+        &argv,
+        &[],
+        &hirsel_core_net::ReservedEnv::EMPTY,
+    );
     hirsel_cli_launcher::host::kill_with_parent(&mut command);
     if !plan.json {
-        let exit = hirsel_launch::execute(&mut command, &helper)?;
+        let exit = execute_helper(&mut command, &helper)?;
         return Ok(Outcome::Exit(hirsel_launch::guest_exit(exit)));
     }
     let mut out = tempfile::tempfile()?;
     command.stdout(out.try_clone()?);
-    let exit = hirsel_launch::execute(&mut command, &helper)?;
+    let exit = execute_helper(&mut command, &helper)?;
     std::io::Seek::rewind(&mut out)?;
     let reply: DevReply = serde_json::from_reader(std::io::BufReader::new(out))
         .map_err(|_| hirsel_launch::outcome_text(exit))?;

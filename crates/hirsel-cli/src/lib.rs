@@ -79,16 +79,53 @@ use hirsel_cli_launcher::sealed_store;
 #[cfg(test)]
 mod front_laws;
 
+/// An installed helper executable. In a managed generation `file` holds the
+/// already-verified open descriptor so launch metadata reads and exec use it
+/// without re-resolving `path`. Outside a managed generation `file` is `None`
+/// and selection stays on the presence check.
+pub(crate) struct InstalledHelper {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) file: Option<std::fs::File>,
+}
+
+impl InstalledHelper {
+    pub(crate) fn command(&self) -> std::process::Command {
+        match &self.file {
+            Some(file) => hirsel_host_tools::release_command(file, &self.path),
+            None =>
+            {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the unmanaged helper runs in the operator's own session"
+                )]
+                std::process::Command::new(&self.path)
+            }
+        }
+    }
+}
+
 /// The installed helper `name`. In a managed generation it is admitted only as
-/// the executable its authenticated inventory records.
+/// the open executable descriptor its authenticated inventory records.
 pub(crate) fn installed_helper(
     installed: &hirsel_core_driver::installation::Installed,
     name: &str,
     input: &str,
-) -> std::io::Result<std::path::PathBuf> {
+) -> std::io::Result<InstalledHelper> {
     match hirsel_distribution::startup::generation_helper(&installed.root, name) {
-        Ok(Some(image)) => Ok(image),
-        Ok(None) => toolchain::installed_input(installed.libexec(name), input),
-        Err(failure) => Err(std::io::Error::other(format!("{input}: {}", failure.detail))),
+        Ok(Some(helper)) => {
+            let (path, file) = helper.into_parts();
+            Ok(InstalledHelper {
+                path,
+                file: Some(file),
+            })
+        }
+        Ok(None) => Ok(InstalledHelper {
+            path: toolchain::installed_input(installed.libexec(name), input)?,
+            file: None,
+        }),
+        Err(failure) => Err(std::io::Error::other(format!(
+            "{input}: {}",
+            failure.detail
+        ))),
     }
 }

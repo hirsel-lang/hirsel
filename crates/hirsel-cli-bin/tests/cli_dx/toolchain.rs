@@ -84,12 +84,12 @@ fn toolchain_diagnostics_corpus() {
     );
     // Runtime selection precedes link selection. Supply the actual archive so
     // both link failures below exercise the link path.
-    let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let core_runtime = workspace
         .join(std::env::var_os("HIRSEL_CORE_RT_ARCHIVE").unwrap())
         .canonicalize()
         .unwrap();
-    let link_args = ["build", ".", "--runtime", runtime.to_str().unwrap()];
+    let link_args = ["build", ".", "--runtime", core_runtime.to_str().unwrap()];
     refuse(
         &compiler,
         &link_args,
@@ -247,7 +247,51 @@ fn toolchain_diagnostics_corpus() {
 
     // The generation starts a CLI helper only as the executable regular file
     // its authenticated inventory records; any other image never runs.
+    let helper_src = prefix.join("helper-src");
+    fs::create_dir(&helper_src).unwrap();
+    fs::write(
+        helper_src.join("hirsel.hcfg"),
+        r#"pkg_v1.Package(
+            name: "local/verified_helper",
+            version: "1.0.0",
+            min_hirsel: "0.6.0",
+            charge: ChargeV1,
+            sources: [("main.hirsel", "main")],
+            dependencies: [],
+            program: Some(Program(module: Some("main"), function: Some("main"), grants: Some([Stdout]))),
+        )"#,
+    )
+    .unwrap();
+    fs::write(
+        helper_src.join("main.hirsel"),
+        "pub fn main(out: Stdout) -> Result[(), Exit] waits {\n    let _ = stdout.write(out, \"verified-helper\\n\")\n    Ok(())\n}\n",
+    )
+    .unwrap();
+    let built_helper = prefix.join("verified-helper");
+    let libraries = workspace.join("core").canonicalize().unwrap();
+    let build_helper = Command::new(hirsel_bin())
+        .current_dir(&helper_src)
+        .env("HIRSEL_NO_RESIDENT", "1")
+        .env("XDG_CONFIG_HOME", prefix.join("helper-config"))
+        .env("XDG_RUNTIME_DIR", prefix.join("helper-run"))
+        .args([
+            "build",
+            ".",
+            "--backend",
+            "cranelift",
+            "--runtime",
+            core_runtime.to_str().unwrap(),
+            "--libraries",
+            libraries.to_str().unwrap(),
+            "-o",
+            built_helper.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(build_helper.status.success(), "{}", stderr(&build_helper));
+    let recorded = fs::read(&built_helper).unwrap();
     let canary = prefix.join("fleet-sim-ran");
+    let swap_canary = prefix.join("fleet-sim-swapped");
     let libexec = generation.join("libexec/hirsel");
     fs::DirBuilder::new()
         .mode(0o700)
@@ -255,15 +299,14 @@ fn toolchain_diagnostics_corpus() {
         .create(&libexec)
         .unwrap();
     let helper = libexec.join("fleet_sim");
-    let place = |image: &str| {
+    let place = |image: &[u8]| {
         let _ = fs::remove_file(&helper);
         fs::write(&helper, image).unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
     };
-    let recorded = format!("#!/bin/sh\ntouch '{}'\n", canary.display());
     let inventory = serde_json::to_vec(&json!([{
         "path": "libexec/hirsel/fleet_sim", "kind": "file", "executable": 0o100,
-        "sha256": hirsel_distribution::Digest::of(recorded.as_bytes()),
+        "sha256": hirsel_distribution::Digest::of(&recorded),
     }]))
     .unwrap();
     fs::DirBuilder::new()
@@ -287,7 +330,8 @@ fn toolchain_diagnostics_corpus() {
         }),
     );
     let simulator = "fleet simulator: helper fleet_sim";
-    place(&format!("{recorded}# changed\n"));
+    let changed = format!("#!/bin/sh\ntouch '{}'\n", canary.display());
+    place(changed.as_bytes());
     refuse(
         &installed,
         &["fleet", "sim"],
@@ -307,7 +351,41 @@ fn toolchain_diagnostics_corpus() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(canary.exists(), "the recorded helper did not run");
+    assert_eq!(output.stdout, b"verified-helper\n");
+
+    // Swap the member file after generation_helper hashes it and before exec:
+    // the verified descriptor must run, never the swapped image at the path.
+    let checked = hirsel_distribution::startup::generation_helper(&generation, "fleet_sim")
+        .unwrap()
+        .expect("managed generation helper");
+    let swapped = format!(
+        "#!/bin/sh\ntouch '{}'\nprintf 'swapped-helper\\n'\n",
+        swap_canary.display()
+    );
+    place(swapped.as_bytes());
+    let after_swap = checked.command().output().unwrap();
+    assert!(after_swap.status.success(), "{}", stderr(&after_swap));
+    assert!(
+        !swap_canary.exists(),
+        "swapped helper executed after hash validation"
+    );
+    assert_eq!(after_swap.stdout, b"verified-helper\n");
+    let release_after_swap = hirsel_host_tools::release_command(checked.file(), checked.path())
+        .output()
+        .unwrap();
+    assert!(
+        release_after_swap.status.success(),
+        "{}",
+        stderr(&release_after_swap)
+    );
+    assert!(
+        !swap_canary.exists(),
+        "swapped helper executed via release_command after hash validation"
+    );
+    assert_eq!(release_after_swap.stdout, b"verified-helper\n");
+    let control = Command::new(&helper).output().unwrap();
+    assert!(control.status.success(), "{}", stderr(&control));
+    assert!(swap_canary.exists(), "swap control did not create canary");
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 

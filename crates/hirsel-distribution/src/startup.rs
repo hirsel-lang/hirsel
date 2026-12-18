@@ -4,13 +4,13 @@ use crate::{
     install::{RECEIPT, STATE, valid_hex, validate_receipt},
     statements::Trust,
 };
+use hirsel_config_schema::install_layout;
 use rustix::{
     fd::OwnedFd,
     fs::{FlockOperation, Mode, OFlags, flock, openat},
     io::Errno,
 };
 use serde::{Deserialize, Serialize};
-use hirsel_config_schema::install_layout;
 use std::{
     ffi::OsStr,
     os::unix::fs::MetadataExt,
@@ -212,11 +212,40 @@ pub(crate) fn observed(executable: &Path, version: &str, target: &str) -> Result
     Ok(Some(r))
 }
 
+/// A helper executable opened from a managed generation and verified against
+/// its authenticated inventory. Keep this handle alive through exec so callers
+/// read launch metadata and execute the verified descriptor without
+/// re-resolving `path`.
+pub struct GenerationHelper {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl GenerationHelper {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn file(&self) -> &std::fs::File {
+        &self.file
+    }
+
+    pub fn into_parts(self) -> (PathBuf, std::fs::File) {
+        (self.path, self.file)
+    }
+
+    /// Build a command that executes the already-verified open descriptor.
+    /// Keep `self` alive until the command spawns.
+    pub fn command(&self) -> std::process::Command {
+        crate::host::exec_command(&self.file, &self.path)
+    }
+}
+
 /// The checked helper `name` of the managed generation at `root`, admitted only
 /// as the executable regular file its authenticated inventory records. `None`
 /// when `root` is no managed generation: a development build or an extracted
 /// archive has no inventory, and its helpers stay selected by presence.
-pub fn generation_helper(root: &Path, name: &str) -> Result<Option<PathBuf>> {
+pub fn generation_helper(root: &Path, name: &str) -> Result<Option<GenerationHelper>> {
     let executable = root.join("hirsel");
     let Some((home, root, generation, state)) = managed(&executable)? else {
         return Ok(None);
@@ -263,7 +292,11 @@ pub fn generation_helper(root: &Path, name: &str) -> Result<Option<PathBuf>> {
     if !crate::tree::matches(&found, expected) {
         return Err(refused("differs from its generation inventory"));
     }
-    Ok(Some(root.join(path)))
+    std::io::Seek::rewind(&mut image).map_err(fsx::io_failure("rewind generation helper"))?;
+    Ok(Some(GenerationHelper {
+        path: root.join(path),
+        file: image,
+    }))
 }
 
 pub fn compiler_lease(executable: &Path) -> Result<Option<OwnedFd>> {

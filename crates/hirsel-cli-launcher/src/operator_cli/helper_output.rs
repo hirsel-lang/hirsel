@@ -35,13 +35,35 @@ pub(super) fn refusal(exit: i32, detail: &str) -> Failure {
 pub fn capture(
     name: &'static str,
     contract: ContractMode,
-    mut command: Command,
+    command: Command,
     image: &std::path::Path,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    capture_with(name, contract, command, |command| {
+        hirsel_launch::execute(command, image)
+    })
+}
+
+pub fn capture_file(
+    name: &'static str,
+    contract: ContractMode,
+    command: Command,
+    image: &File,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    capture_with(name, contract, command, |command| {
+        hirsel_launch::execute_file(command, image)
+    })
+}
+
+fn capture_with(
+    name: &'static str,
+    contract: ContractMode,
+    mut command: Command,
+    run: impl FnOnce(&mut Command) -> io::Result<std::process::ExitStatus>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let mut out = tempfile::tempfile()?;
     let mut err = tempfile::tempfile()?;
     command.stdout(out.try_clone()?).stderr(err.try_clone()?);
-    let status = hirsel_launch::execute(&mut command, image)?;
+    let status = run(&mut command)?;
     let exit = hirsel_launch::guest_exit(status);
     let mut env = envelope(name);
     env.contract = contract;

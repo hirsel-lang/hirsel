@@ -686,6 +686,7 @@ pub(super) fn finish(
                 };
                 launch = Some(Launch {
                     image: path,
+                    image_file: None,
                     argv,
                     env,
                     reserved: hirsel_core_net::ReservedEnv::EMPTY,
