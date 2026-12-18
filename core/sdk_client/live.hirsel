@@ -1,0 +1,332 @@
+pub const READ_CHUNK: u64 = 65536
+
+// The decoder's power-of-two ceiling covers every negotiated u32 limit.
+// incoming applies the current, possibly smaller, budget before allocation.
+const MAX_INBOUND: u64 = 1u64 << 32
+
+const MAX_OUTBOUND: u64 = 1u64 << 63
+
+type Stage: key = Dormant | Resolving | Upgrading | Streaming | Stopping
+
+pub opaque type WebSocket {
+    address: std.websocket.Endpoint,
+    protocol: String,
+    patience_us: u64,
+    attempt: u64,
+    deadline: u64,
+    stage: Stage,
+    offer: Option[std.websocket.Offer],
+    failure: Option[std.websocket.Error],
+    input: Bytes,
+    cursor: u64,
+    reading: bool,
+    decoder: std.websocket.Decoder,
+    output: Writes,
+}
+
+/// Connect starts one dial. Transfer requests read and write readiness independently.
+/// Shutdown permits a final nonblocking flush before closing or cancelling that attempt.
+pub type Io: key = Connect(u64, u64) | Transfer(u64, bool, bool) | Shutdown(u64) | Idle
+
+pub fn websocket(
+    url: String,
+    protocol: String,
+    patience_us: u64,
+) -> Result[WebSocket, std.websocket.Error] {
+    let mut address = std.websocket.endpoint(url)?
+    if address.secure {
+        return Error(InvalidUrl)
+    }
+    let Ok(uri) = std.uri.parse(url) else {
+        return Error(InvalidUrl)
+    }
+    if uri.port == None {
+        string.push(mut address.authority, ":80")
+    }
+    Ok(WebSocket(
+        address: take address,
+        protocol: clone(protocol),
+        patience_us,
+        attempt: 0,
+        deadline: 0,
+        stage: Dormant,
+        offer: None,
+        failure: None,
+        input: list.new(),
+        cursor: 0,
+        reading: false,
+        decoder: std.websocket.decoder(Client, MAX_INBOUND),
+        output: writes(MAX_OUTBOUND),
+    ))
+}
+
+pub fn endpoint(socket: WebSocket) -> View[std.websocket.Endpoint] in socket {
+    view socket.address
+}
+
+pub fn dial_error(socket: WebSocket) -> Option[std.websocket.Error] {
+    clone(socket.failure)
+}
+
+pub fn dialed(mut socket: WebSocket, attempt: u64) {
+    if socket.stage == Resolving && socket.attempt == attempt {
+        socket.stage = Upgrading
+    }
+}
+
+pub fn output(socket: WebSocket) -> View[Bytes] in socket {
+    unsent(socket.output)
+}
+
+pub fn written(mut socket: WebSocket, attempt: u64, count: u64) {
+    if attempt == socket.attempt && socket.stage != Dormant && socket.stage != Resolving {
+        wrote(mut socket.output, count)
+    }
+}
+
+/// A read belongs to the attempt and readiness request that started it.
+pub fn feed(mut socket: WebSocket, attempt: u64, chunk: Bytes) -> bool {
+    if attempt != socket.attempt
+        || !socket.reading
+        || list.is_empty(chunk)
+        || list.len(chunk) > READ_CHUNK {
+        return false
+    }
+    list.append(mut socket.input, chunk)
+    socket.reading = false
+    true
+}
+
+fn stop(mut socket: WebSocket) -> Io {
+    socket.stage = Stopping
+    socket.offer = None
+    socket.reading = false
+    socket.input = list.new()
+    socket.cursor = 0
+    Shutdown(socket.attempt)
+}
+
+pub fn failed[T](
+    mut socket: WebSocket,
+    mut d: Session[T],
+    attempt: u64,
+    take reason: std.websocket.Error,
+    now_us: u64,
+) -> Io {
+    if attempt != socket.attempt || socket.stage == Dormant || socket.stage == Stopping {
+        return Idle
+    }
+    let peer = socket.stage == Streaming
+    if !peer {
+        socket.failure = Some(take reason)
+    }
+    socket.output = writes(MAX_OUTBOUND)
+    lost(mut d, attempt, 1006, peer, now_us)
+    stop(mut socket)
+}
+
+fn begin[T](
+    mut socket: WebSocket,
+    mut d: Session[T],
+    id: u64,
+    credential: Option[Bytes],
+    now_us: u64,
+    random: scoped fn(u64) -> Option[Bytes],
+) -> Io {
+    let Some(nonce) = random(16) else {
+        socket.failure = Some(Network(Exhausted))
+        lost(mut d, id, 1006, false, now_us)
+        return Idle
+    }
+    let offer = upgrade(
+        socket.address.authority,
+        socket.address.target,
+        socket.protocol,
+        nonce,
+        credential,
+    )
+    match offer {
+        Error(take error) => {
+            socket.failure = Some(take error)
+            lost(mut d, id, 1006, false, now_us)
+            Idle
+        },
+        Ok(take request) => {
+            socket.attempt = id
+            socket.deadline = int.saturating_add(now_us, socket.patience_us)
+            socket.stage = Resolving
+            let head = clone(std.websocket.request(request))
+            result.unwrap(std.wsock.offer(mut socket.output.active, take head))
+            socket.offer = Some(take request)
+            Connect(id, socket.deadline)
+        },
+    }
+}
+
+fn send_frame(
+    mut socket: WebSocket,
+    kind: Outgoing,
+    data: Bytes,
+    random: scoped fn(u64) -> Option[Bytes],
+) -> Result[(), u16] {
+    let Some(key) = random(4) else {
+        return Error(1006)
+    }
+    if list.len(key) != 4 {
+        return Error(1006)
+    }
+    enqueue(mut socket.output, kind, data, [key[0], key[1], key[2], key[3]])
+}
+
+fn handshake[T](mut socket: WebSocket, mut d: Session[T], now_us: u64) -> Io {
+    let progress = if let Some(mut offer) = socket.offer {
+        upgrade_response(mut offer, socket.input)
+    } else {
+        fail("missing WebSocket offer")
+    }
+    match progress {
+        Pending => {
+            socket.reading = true
+            Transfer(socket.attempt, true, false)
+        },
+        Refused(take reason) => {
+            let code = match reason {
+                UnexpectedProtocol => 1007u32,
+                _ => 1006u32,
+            }
+            socket.failure = Some(take reason)
+            lost(mut d, socket.attempt, code, false, now_us)
+            stop(mut socket)
+        },
+        Accepted(offset, _) => {
+            socket.offer = None
+            socket.cursor = offset
+            socket.stage = Streaming
+            socket.failure = None
+            connected(mut d, socket.attempt, now_us)
+            Idle
+        },
+    }
+}
+
+pub fn poll[T](
+    mut socket: WebSocket,
+    mut d: Session[T],
+    now_us: u64,
+    wall_ms: u64,
+    random: scoped fn(u64) -> Option[Bytes],
+) -> Io {
+    if socket.stage == Stopping {
+        socket.stage = Dormant
+        socket.output = writes(MAX_OUTBOUND)
+        socket.decoder = std.websocket.decoder(Client, MAX_INBOUND)
+    }
+    wake(mut d, now_us)
+    loop {
+        let id = socket.attempt
+        if let Some(take next) = action(mut d, now_us, wall_ms) {
+            match next {
+                Dial(
+                    attempt,
+                    token,
+                ) => return begin(mut socket, mut d, attempt, token, now_us, random),
+                Write(op, data) => {
+                    if let Error(code) = send_frame(mut socket, Binary, data, random) {
+                        lost(mut d, id, int.widen(code), false, now_us)
+                        return stop(mut socket)
+                    }
+                    completed(mut d, op, now_us)
+                },
+                Disconnect(operation) => {
+                    if socket.stage == Streaming {
+                        let _ = send_frame(mut socket, Close, b"\x03\xe8", random)
+                    } else {
+                        socket.output = writes(MAX_OUTBOUND)
+                    }
+                    if let Some(op) = operation {
+                        completed(mut d, op, now_us)
+                    }
+                    if socket.stage != Dormant {
+                        return stop(mut socket)
+                    }
+                },
+            }
+            continue
+        }
+        let writing = !list.is_empty(output(socket))
+        if socket.stage == Resolving || socket.stage == Upgrading {
+            if now_us >= socket.deadline {
+                return failed(mut socket, mut d, id, Network(TimedOut), now_us)
+            }
+            if socket.stage == Resolving {
+                return Idle
+            }
+            if writing {
+                return Transfer(id, false, true)
+            }
+            let progress = handshake(mut socket, mut d, now_us)
+            if progress != Idle {
+                return progress
+            }
+            continue
+        }
+        if socket.stage != Streaming {
+            return Idle
+        }
+        if !kernel.can_receive(d.state) {
+            socket.reading = false
+            if writing {
+                return Transfer(id, false, true)
+            }
+            return Idle
+        }
+        let event = incoming(
+            mut socket.decoder,
+            socket.input,
+            mut socket.cursor,
+            kernel.receive_limit(d.state),
+        )
+        match event {
+            NeedInput => {
+                list.clear(mut socket.input)
+                socket.cursor = 0
+                socket.reading = true
+                return Transfer(id, true, writing)
+            },
+            Payload(data) => receive(mut d, id, data, now_us),
+            AnswerPing(data) => {
+                if let Error(code) = send_frame(mut socket, Pong, data, random) {
+                    lost(mut d, id, int.widen(code), false, now_us)
+                    return stop(mut socket)
+                }
+            },
+            PeerClosed(code, echo) => {
+                let _ = send_frame(mut socket, Close, echo, random)
+                lost(mut d, id, code, true, now_us)
+                return stop(mut socket)
+            },
+            LocalClose(code) => {
+                lost(mut d, id, code, false, now_us)
+                return stop(mut socket)
+            },
+        }
+    }
+}
+
+pub fn delay_us[T](socket: WebSocket, d: Session[T], now_us: u64, limit: u64) -> u64 {
+    let delay = wait_us(d, now_us, limit)
+    match socket.stage {
+        Resolving | Upgrading => order.min(delay, int.saturating_sub(socket.deadline, now_us)),
+        Streaming => if kernel.can_receive(d.state) {
+            delay
+        } else {
+            0
+        },
+        Stopping => 0,
+        Dormant => if d.retry_us == None && list.is_empty(d.timers) {
+            0
+        } else {
+            delay
+        },
+    }
+}

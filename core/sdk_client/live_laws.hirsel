@@ -1,0 +1,215 @@
+fn entropy(n: u64) -> Option[Bytes] {
+    if n == 16 {
+        return Some(b"the sample nonce")
+    }
+    assert(n == 4)
+    Some(b"\x01\x02\x03\x04")
+}
+
+fn client() -> Driver {
+    observed((), ignore)
+}
+
+fn observed[T](
+    take data: T,
+    observe: fn(mut T, wire.StepInput, wire.StepOutput, u64),
+) -> Session[T] {
+    let mut d = session(
+        kernel.PlaceConfiguration(digest: b"", target: "test", allowance: 1, entries: list.new()),
+        1,
+        take data,
+        observe,
+    )
+    let config = wire.Open(
+        required: [SessionMemory, Live],
+        hard: wire.Budget(bytes: 1000000, work: 10000),
+        reserve: wire.Budget(bytes: 1024, work: 32),
+    )
+    assert(submit(mut d, Open(take config), 0) == None)
+    take d
+}
+
+fn upgrading[T](mut d: Session[T]) -> WebSocket {
+    let mut s = result.unwrap(websocket("ws://example.com/hirsel", "hirsel.17", 500))
+    assert(poll(mut s, mut d, 4, 0, entropy) == Connect(2, 504))
+    assert(endpoint(s).host == "example.com" && endpoint(s).port == 80)
+    dialed(mut s, 1)
+    assert(poll(mut s, mut d, 5, 0, entropy) == Idle)
+    dialed(mut s, 2)
+    assert(poll(mut s, mut d, 8, 0, entropy) == Transfer(2, false, true))
+    let request = clone(output(s))
+    let expected = b"GET /hirsel HTTP/1.1\r\nHost: example.com:80\r\n"
+    assert(list.slice(request, 0, list.len(expected)) == expected)
+    written(mut s, 2, 11)
+    assert(poll(mut s, mut d, 10, 0, entropy) == Transfer(2, false, true))
+    assert(output(s) == list.slice(request, 11, list.len(request)))
+    written(mut s, 2, list.len(request) - 11)
+    assert(poll(mut s, mut d, 15, 0, entropy) == Transfer(2, true, false))
+    assert(!feed(mut s, 1, b"stale"))
+    assert(feed(mut s, 2, accepted_head()))
+    assert(poll(mut s, mut d, 20, 0, entropy) == Transfer(2, true, false))
+    take s
+}
+
+@test
+fn live_upgrade_deadline_and_retired_attempt() -> Result[(), ()] {
+    let mut d = client()
+    reconnecting(mut d)
+    let mut s = upgrading(mut d)
+    assert(delay_us(s, d, 503, 5000) == 1)
+    assert(poll(mut s, mut d, 504, 0, entropy) == Shutdown(2))
+    let Some(Network(TimedOut)) = dial_error(s) else {
+        fail("missing absolute timeout")
+    }
+    assert(kernel.phase(state(d)) == Offline && kernel.last_close_code(state(d)) == None)
+    assert(poll(mut s, mut d, 505, 0, entropy) == Idle)
+    assert(delay_us(s, d, 505, 500000) == 99999)
+    assert(poll(mut s, mut d, 100504, 0, entropy) == Connect(4, 101004))
+    assert(failed(mut s, mut d, 2, UnexpectedEof, 100505) == Idle)
+    dialed(mut s, 4)
+    assert(poll(mut s, mut d, 100506, 0, entropy) == Transfer(4, false, true))
+    assert(!feed(mut s, 2, b"\x88\x02\x11\x35"))
+    assert(submit(mut d, Close, 100507) == None)
+    assert(poll(mut s, mut d, 100508, 0, entropy) == Shutdown(4))
+    assert(list.is_empty(output(s)))
+    Ok(())
+}
+
+@test
+fn live_upgrade_refusals_do_not_send_hello() -> Result[(), ()] {
+    for url in ["wss://example.com", "ws://example.com/#fragment", "ws://user@example.com"] {
+        let Error(InvalidUrl) = websocket(url, "hirsel.17", 500) else {
+            fail("invalid plaintext address")
+        }
+    }
+    let mut d = client()
+    credential(mut d, Some(b"x\r\nInjected: yes"))
+    let mut s = result.unwrap(websocket("ws://example.com", "hirsel.17", 500))
+    assert(poll(mut s, mut d, 4, 0, entropy) == Idle)
+    let Some(InvalidRequest) = dial_error(s) else {
+        fail("invalid header")
+    }
+    assert(list.is_empty(output(s)) && kernel.phase(state(d)) == Offline)
+    let mut other = client()
+    let mut rejected = upgrading(mut other)
+    assert(feed(mut rejected, 2, b"Sec-WebSocket-Protocol: wrong\r\n\r\n"))
+    assert(poll(mut rejected, mut other, 30, 0, entropy) == Shutdown(2))
+    let Some(UnexpectedProtocol) = dial_error(rejected) else {
+        fail("unexpected subprotocol")
+    }
+    assert(kernel.phase(state(other)) == Terminated && list.is_empty(output(rejected)))
+    assert(kernel.last_close_code(state(other)) == None)
+    Ok(())
+}
+
+@test
+fn live_neutral_close_drains_hello_and_pong_in_order() -> Result[(), ()] {
+    let mut d = client()
+    let mut s = upgrading(mut d)
+    assert(feed(mut s, 2, b"Sec-WebSocket-Protocol: hirsel\r\n\r\n\x89\x01p\x88\x02\x11"))
+    assert(poll(mut s, mut d, 30, 0, entropy) == Transfer(2, true, true))
+    assert(kernel.phase(state(d)) == AwaitWelcome)
+    assert(list.slice(output(s), 0, 6) == b"\x82\xa0\x01\x02\x03\x04")
+    written(mut s, 2, 37)
+    assert(feed(mut s, 2, b"\x35"))
+    assert(poll(mut s, mut d, 31, 0, entropy) == Shutdown(2))
+    assert(kernel.last_close_code(state(d)) == Some(4405))
+    assert(kernel.phase(state(d)) == Terminated)
+    assert(output(s) == b"\x04")
+    written(mut s, 2, 1)
+    assert(output(s) == b"\x8a\x81\x01\x02\x03\x04\x71\x88\x82\x01\x02\x03\x04\x10\x37")
+    written(mut s, 2, 15)
+    assert(poll(mut s, mut d, 32, 0, entropy) == Idle)
+    Ok(())
+}
+
+fn loss(mut codes: List[u32], input: wire.StepInput, _out: wire.StepOutput, _now: u64) {
+    if let Lost(2, code) = input {
+        list.push(mut codes, code)
+    }
+}
+
+fn server_message(mut data: Bytes, frame: wire.Frame) {
+    let mut body: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut body, frame))
+    let mut encoder = std.websocket.server_encoder(262144)
+    result.unwrap(std.websocket.encode_server(mut encoder, mut data, true, 2, body))
+}
+
+@test
+fn live_held_page_stops_read_ahead_at_negotiated_limit() -> Result[(), ()] {
+    let mut d = observed(list.new(), loss)
+    let mut s = upgrading(mut d)
+    let mut input = b"Sec-WebSocket-Protocol: hirsel.17\r\n\r\n"
+    server_message(
+        mut input,
+        Welcome(
+            wire.Caller(issuer: 2, subject: b"one"),
+            2,
+            wire.CallCredit(calls: 1, byte_count: 1000, share_calls: 1, share_bytes: 1000),
+            64,
+            4194304,
+            b"",
+            "test",
+            1,
+            0,
+            100000,
+            wire.StoreId(hi: 2, lo: 3),
+            4,
+            wire.QueueLimits(item_bytes: 8388608, positions: 64, retained_bytes: 262144),
+        ),
+    )
+    server_message(
+        mut input,
+        Batch(7, Holder, 0, list.new(), list.new(), list.new(), list.new(), None, None),
+    )
+    list.append(mut input, b"\x82\x41")
+    assert(feed(mut s, 2, input))
+    assert(poll(mut s, mut d, 30, 0, entropy) == Transfer(2, false, true))
+    assert(kernel.receive_limit(state(d)) == 64 && kernel.version(state(d)) == Some(7))
+    let size = list.len(output(s))
+    written(mut s, 2, size)
+    assert(poll(mut s, mut d, 31, 0, entropy) == Idle)
+    let Page(page) = pull(mut d, wire.Budget(bytes: 48, work: 0), 32) else {
+        fail("missing batch")
+    }
+    assert(delay_us(s, d, 32, 500) == 0)
+    assert(!feed(mut s, 2, b"extra"))
+    assert(poll(mut s, mut d, 33, 0, entropy) == Idle)
+    assert(list.is_empty(observer(d)))
+    assert(submit(mut d, Release(page.id), 34) == None)
+    assert(poll(mut s, mut d, 35, 0, entropy) == Shutdown(2))
+    assert(observer(d) == [1009] && kernel.last_close_code(state(d)) == None)
+    assert(kernel.phase(state(d)) == Terminated)
+    assert(
+        kernel.bookmark(state(d))
+            == Some(wire.StorePosition(store: wire.StoreId(hi: 2, lo: 3), branch: 4, version: 7)),
+    )
+    Ok(())
+}
+
+@test
+fn live_local_protocol_failures_never_become_peer_codes() -> Result[(), ()] {
+    for (
+        bad,
+        expected,
+    ) in [
+        (b"\x81\x01x", 1003u32),
+        (b"\x82\x80", 1002u32),
+        (b"\x82\x04\xff\xff\xff\xff", 1007u32),
+        (b"\x82\x7f\x00\x00\x00\x00\x00\x04\x00\x01", 1009u32),
+    ] {
+        let mut d = observed(list.new(), loss)
+        let mut s = upgrading(mut d)
+        let mut chunk = b"Sec-WebSocket-Protocol: hirsel.17\r\n\r\n"
+        list.append(mut chunk, bad)
+        assert(feed(mut s, 2, chunk))
+        assert(poll(mut s, mut d, 30, 0, entropy) == Shutdown(2))
+        assert(observer(d) == [expected])
+        assert(kernel.last_close_code(state(d)) == None)
+        assert(kernel.phase(state(d)) == Terminated)
+        assert(poll(mut s, mut d, 31, 0, entropy) == Idle)
+        assert(list.is_empty(output(s)))
+    }
+    Ok(())
+}
