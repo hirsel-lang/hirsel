@@ -2,7 +2,6 @@
 import ctypes
 import fcntl
 import hashlib
-import io
 import json
 import mmap
 import os
@@ -280,6 +279,8 @@ pub fn main(d: Dir) -> Result[(), Exit] waits {
 
 def check_entry_targets(driver, compiler, x86, arm, work, arm_runner):
     from entry_laws import check_cleanup, check_direct_entries
+    from registered_targets import check_target_constants
+    check_target_constants(compiler, x86, arm, work, arm_runner)
 
     def paired(name, source, authority, grants, cases, wrapper=b""):
         reference = task_program(driver, work, name, source + wrapper, authority,
@@ -360,43 +361,6 @@ def check_task_targets(driver, compiler, work, arm_runner):
     x86, arm = registered_shell(work), registered_shell(work, "aarch64")
     check_entry_targets(driver, compiler, x86, arm, work, arm_runner)
     check_task_graphs(driver, compiler, x86, work, arm=arm, arm_runner=arm_runner)
-
-
-def check_task_session(compiler, units, x86, arm, x86_image, arm_image):
-    """A refused foreign pin preserves the prior link. Switching target rebuilds every member."""
-    requests = bytearray(b"session v1\n")
-    expected = []
-    for (shell, pin), foreign, image in ((x86, arm[1], x86_image), (arm, x86[1], arm_image),
-                                          (x86, arm[1], x86_image)):
-        payload = shell + b"".join(text for _, text in units)
-        names = " ".join(f"{name}:{len(text)}" for name, text in units)
-        for descriptor, reuse in ((pin, False), (foreign, None), (pin, True)):
-            header = (f"request standalone {len(payload)} --shell {len(shell)} "
-                      f"--descriptor {descriptor} --grant Tasks {names}\n")
-            requests.extend(header.encode())
-            requests.extend(payload)
-            expected.append((image, reuse))
-    result = subprocess.run([compiler], input=requests, capture_output=True)
-    expect(result, 0, result.stdout)
-    stream = io.BytesIO(result.stdout)
-    for image, reuse in expected:
-        verb, status, meta_size, body_size = stream.readline().split()
-        meta = json.loads(stream.read(int(meta_size)))
-        body = stream.read(int(body_size))
-        if verb != b"response":
-            raise SystemExit("invalid task session response")
-        if reuse is None:
-            if status != b"70" or body != b"standalone layout refused: shell descriptor differs from pin\n":
-                raise SystemExit(f"foreign target pin passed or gave the wrong refusal: {meta}")
-            continue
-        if status != b"0" or body != image.read_bytes():
-            raise SystemExit(f"resident and fresh task images differ for {image.name}: {meta}")
-        counts = meta["compile"]
-        if (counts["reused" if reuse else "compiled"] < 2 or counts["compiled" if reuse else "reused"]
-                or meta["relink"] != ("repaired" if reuse else "full")):
-            raise SystemExit(f"wrong reuse for {image.name}: {meta}")
-    if stream.read():
-        raise SystemExit("extra task session response")
 
 
 def std_sources(driver):
@@ -512,7 +476,8 @@ fn exercise(t: Tasks) waits {
             expect(subprocess.run([*arm_runner, other], capture_output=True),
                    observed.returncode, observed.stdout, observed.stderr)
             if name == "live_tasks":
-                check_task_session(compiler, units, kit, arm, image, other)
+                from registered_targets import check_target_session
+                check_target_session(compiler, units, kit, arm, image, other, ["--grant", "Tasks"])
 
     paired("live_tasks", active)
     expect(direct("check", active), 0, b"accepted: 11 functions\n")
