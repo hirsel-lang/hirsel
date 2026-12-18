@@ -697,17 +697,53 @@ def proof_fixture(cache, work, name, units):
     return launch
 
 
+def publication_sources(repo, units):
+    import bootstrap
+    from tools.compiler_cycle.build_cache import _read_regular_nofollow
+    from tools.compiler_cycle.errors import Refused
+
+    owner = [(name, _read_regular_nofollow(src) if isinstance(src, Path) else src) for name, src in units]
+    library = [unit for unit in owner if unit[0] == "std.json"]
+    if not library:
+        return owner
+    expected = [_read_regular_nofollow(path) for path, module in bootstrap.package_units(repo / "core/std")
+                if module == "json"]
+    if [src for _, src in library] != expected:
+        raise Refused("publication std.json differs from its manifest inventory")
+    return [unit for unit in owner if unit[0] != "std.json"] + library
+
+
+def publication_library_law(repo, cache, work, owner):
+    import bootstrap
+    from tools.compiler_cycle.errors import Refused
+
+    library = [("std.json", path.read_bytes()) for path, module in bootstrap.package_units(repo / "core/std")
+               if module == "json"]
+    program = publication_sources(repo, owner)
+    assert publication_sources(repo, owner[:1] + library + owner[1:]) == program + library, "std.json before main"
+    changed = [("std.json", library[0][1] + b"\n"), *library[1:]]
+    for invalid in [library[:-1], library[::-1], changed]:
+        try:
+            stage_proof(cache, work, owner[:1] + invalid + owner[1:])
+        except Refused as e:
+            assert str(e) == "publication std.json differs from its manifest inventory", e
+        else:
+            raise AssertionError("unverified std.json entered publication library")
+        assert not (work / "builder").exists() and not (work / "proof").exists()
+
+
 def stage_proof(cache, work, units):
     from cli_dev_loop import component
     from prepared_build import constant, metadata
     from tools.compiler_cycle import development, seed
     from tools.compiler_cycle.build_cache import ComponentSpec
     from tools.compiler_cycle.errors import Refused
+    from tools.lib.atomic import atomic_write_bytes
 
     repo = Path(__file__).resolve().parents[2]
+    owner = publication_sources(repo, units)
     compiler = seed.read_sources(repo / "compiler")
     shell, descriptor = development.open_development(work)["kit"]
-    owner = [(name, src.read_bytes() if isinstance(src, Path) else src) for name, src in units]
     raw = shell + b"".join(source for _, source in owner)
     entry = (metadata(owner) + constant("source_pin", sha256(raw).hexdigest())
              + constant("descriptor_pin", descriptor)
@@ -726,10 +762,14 @@ def stage_proof(cache, work, units):
             raise Refused(f"publication layout refused ({run.returncode}): {run.stderr[:500]!r}")
         return run.stdout
 
-    spec = ComponentSpec("publication-leased", tuple(units), deps=(("builder", digest),))
-    result = cache.build_component(spec, materialize=work / "proof", mode=0o500, builder=layout)
-    if compiler != seed.read_sources(repo / "compiler"):
-        raise Refused("publication compiler changed")
+    spec = ComponentSpec("publication-leased", tuple(owner), deps=(("builder", digest),))
+    result = cache.build_component(spec, builder=layout)
+    if compiler != seed.read_sources(repo / "compiler") or owner != publication_sources(repo, units):
+        raise Refused("publication sources changed during build or reuse")
+    proof = work / "proof"
+    if proof.is_symlink():
+        raise Refused(f"refusing to materialize over symlink: {proof}")
+    atomic_write_bytes(proof, result.data, mode=0o500)
     print("leased proof", result.digest, len(result.data), flush=True)
 
 
@@ -748,6 +788,7 @@ def leased_law():
              publication_entry(repo, standard, sources / "cli_publish_plan_laws.hirsel")]
     with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
         work = Path(tmp)
+        publication_library_law(repo, cache, work, owner)
         stage_proof(cache, work, owner)
         anchor = work / "scratch"
         anchor.mkdir(mode=0o700)
