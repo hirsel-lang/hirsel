@@ -89,9 +89,26 @@ class CaseHost:
             env |= extra_env
         return subprocess.run(cmd, cwd=self.path(cwd), env=env, text=True, capture_output=True)
 
-    def raw_cli(self, *args: str, cwd: str = "") -> subprocess.CompletedProcess:
+    def raw_cli(self, *args: str, cwd: str = "", stdin: str | None = None) -> subprocess.CompletedProcess:
         env = self.base_env | scratch_xdg(self.path("cache"), self.path("state"))
-        return subprocess.run([self.compiler, *args], cwd=self.path(cwd), env=env, text=True, capture_output=True)
+        return subprocess.run([self.compiler, *args], cwd=self.path(cwd), env=env,
+                              input=stdin, text=True, capture_output=True)
+
+    def vis_invoke(self, cwd: str, *args: str) -> subprocess.CompletedProcess:
+        cmd = [self.compiler, *args, "--package-store", str(self.path("packages"))]
+        sub = args[0]
+        if sub in ("inspect", "check"):
+            cmd += ["--libraries", self.libraries, "--store", str(self.path("checks"))]
+        elif sub == "pack":
+            cmd += ["--libraries", self.libraries]
+        env = self.base_env | scratch_xdg(self.path("cache"), self.path("state"))
+        return subprocess.run(cmd, cwd=self.path(cwd), env=env, text=True, capture_output=True)
+
+    def vis_pass(self, cwd: str, *args: str) -> str:
+        res = self.vis_invoke(cwd, *args)
+        if res.returncode != 0:
+            raise AssertionError(f"{args} exited {res.returncode}\n{res.stdout}{res.stderr}")
+        return res.stdout
 
     def cli_pass(self, *args: str, store: str = "packages", cwd: str = "",
                  extra_env: dict[str, str] | None = None) -> str:
@@ -304,11 +321,215 @@ def run_archives(law, law_bytes, make_host) -> None:
     print("package_l6_archive_closure_and_atomic_refusal: PASS", flush=True)
 
 
+def run_class_policy(law, law_bytes, make_host) -> None:
+    # 1. class_policy_literals_match_the_compiled_value_codec
+    host = make_host("class-policy-codec")
+    inputs = [
+        (ROOT / "crates/hirsel-config-schema/fixtures/class-policy.tsv").read_bytes(),
+        (ROOT / "crates/hirsel-config-schema/schemas/pkg_v1.hirsel").read_bytes(),
+        (ROOT / "crates/hirsel-config-schema/schemas/grants.hirsel").read_bytes(),
+        (ROOT / "core/programs/runner/edge-policy-schema.hirsel").read_bytes(),
+        (ROOT / "core/programs/runner/runner-describe.hirsel").read_bytes(),
+        (ROOT / "core/core/launch_grant.hirsel").read_bytes(),
+        (ROOT / "core/programs/platform/operator.hirsel").read_bytes(),
+    ]
+    write(host.path("app/hirsel.hcfg"), law("cp-file", "policy.app.hcfg"))
+    write(host.path("app/main.hirsel"), law_bytes("cp-generate-app", stdin=frame_bytes(*inputs)).decode("utf-8"))
+    host.cli_pass("run", "app", "--backend", "cranelift")
+    for grant_name in ("Hub", "ChildCall"):
+        res = host.cli("run", "app", "--backend", "cranelift", "--grant", grant_name)
+        law_bytes("cp-check-unmasked", grant_name, stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    print("class_policy_literals_match_the_compiled_value_codec: PASS", flush=True)
+
+    # 2. child_call_authority_on_core_only_dependency_survives_record_reuse
+    host = make_host("class-policy-reuse")
+    write(host.path("w/hirsel.hcfg"), law("cp-file", "reuse.ws.hcfg"))
+    write(host.path("w/calls/hirsel.hcfg"), law("cp-file", "reuse.calls.hcfg"))
+    write(host.path("w/calls/calls.hirsel"), law("cp-file", "reuse.calls.hirsel"))
+    write(host.path("w/app/main.hirsel"), law("cp-file", "reuse.app.main"))
+
+    write(host.path("w/app/hirsel.hcfg"), law("cp-file", "reuse.app.hcfg", "Hub"))
+    res = host.cli("check", "w/app")
+    law_bytes("cp-check-refused", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+
+    write(host.path("w/app/hirsel.hcfg"), law("cp-file", "reuse.app.hcfg", "ChildCall"))
+    host.cli_pass("check", "w/app")
+
+    write(host.path("w/app/hirsel.hcfg"), law("cp-file", "reuse.app.hcfg", "Places, Seed"))
+    res = host.cli("check", "w/app")
+    law_bytes("cp-check-refused", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    print("child_call_authority_on_core_only_dependency_survives_record_reuse: PASS", flush=True)
+
+
+def setup_visibility(law, host: CaseHost) -> None:
+    write(host.path("workspace/hirsel.hcfg"), law("vis-file", "workspace"))
+    write(host.path("workspace/provider/hirsel.hcfg"), law("vis-file", "provider.hcfg"))
+    write(host.path("workspace/consumer/hirsel.hcfg"), law("vis-file", "consumer.hcfg"))
+    write(host.path("workspace/provider/types.hirsel"), law("vis-file", "types"))
+    write(host.path("workspace/provider/helpers.hirsel"), law("vis-file", "helpers"))
+    write(host.path("workspace/provider/scope.hirsel"), law("vis-file", "scope"))
+    write(host.path("workspace/provider/owner-test.hirsel"), law("vis-file", "owner-test"))
+    write(host.path("workspace/provider/sibling-test.hirsel"), law("vis-file", "sibling-test"))
+    for name in ("pkg-item", "private-item", "test-item"):
+        write(host.path(f"workspace/provider/refusals/{name}.hirsel"), law("vis-file", f"refusal.{name}"))
+    write(host.path("workspace/consumer/reader.hirsel"), law("vis-file", "reader"))
+
+
+def run_visibility(law, law_bytes, make_host) -> None:
+    # 1. formatter_keeps_pkg_and_refuses_misplaced_modifiers
+    host = make_host("vis-fmt")
+    valid_src = law("vis-file", "fmt.valid")
+    first = host.raw_cli("fmt", "--stdin", stdin=valid_src)
+    second = host.raw_cli("fmt", "--stdin", stdin=first.stdout)
+    items = [str(first.returncode), first.stdout, first.stderr, second.stdout]
+    for bad in law("vis-file", "fmt.invalid").splitlines():
+        res = host.raw_cli("fmt", "--stdin", stdin=bad)
+        items.append(str(res.returncode))
+    law_bytes("vis-check-fmt", stdin=frame_strs(*items))
+    print("formatter_keeps_pkg_and_refuses_misplaced_modifiers: PASS", flush=True)
+
+    # 2. refusal_evidence_tracks_module_sites_and_repeated_expectations
+    host = make_host("vis-refusal-evidence")
+    setup_visibility(law, host)
+    write(host.path("workspace/provider/refusals/pkg-item.hirsel"), law("vis-file", "refusal.pkg-item.extra"))
+    res = host.cli("test", "workspace/provider", "--failed", "--json")
+    law_bytes("vis-check-refusal-evidence", "pass", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    write(host.path("workspace/provider/refusals/pkg-item.hirsel"), law("vis-file", "refusal.pkg-item.dup"))
+    res = host.cli("test", "workspace/provider", "--failed", "--json")
+    law_bytes("vis-check-refusal-evidence", "fail", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    print("refusal_evidence_tracks_module_sites_and_repeated_expectations: PASS", flush=True)
+
+    # 3. package_visibility_across_workspace_edges
+    host = make_host("vis-edges")
+    setup_visibility(law, host)
+    host.vis_pass("", "check", "workspace/consumer", "--source-core")
+    host.vis_pass("", "check", "workspace/consumer")
+    res = host.cli("test", "workspace/provider", "--json", "--test-timeout", "300")
+    law_bytes("vis-check-provider-tests", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    write(host.path("workspace/provider/helpers.hirsel"), law("vis-file", "helpers.pub_probe_pkg"))
+    res = host.cli("test", "workspace/provider", "--failed", "--json")
+    law_bytes("vis-check-mutated-fail", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    write(host.path("workspace/provider/helpers.hirsel"), law("vis-file", "helpers"))
+    reader_probe = law("vis-file", "reader.probe")
+    write(host.path("workspace/consumer/reader.hirsel"), reader_probe)
+    for mod, expect_err in (("pub ", False), ("pkg ", True), ("", True), ("pub ", False)):
+        write(host.path("workspace/provider/helpers.hirsel"), law("vis-file", "helpers.probe_mod", mod))
+        if not expect_err:
+            host.vis_pass("", "check", "workspace/consumer", "--json")
+        else:
+            res = host.vis_invoke("", "check", "workspace/consumer", "--json")
+            law_bytes("vis-check-probe-sites", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr, reader_probe))
+    print("package_visibility_across_workspace_edges: PASS", flush=True)
+
+    # 4. package_visibility_keeps_owner_only_representation
+    host = make_host("vis-owner-rep")
+    setup_visibility(law, host)
+    for snippet, rule in (
+        ("fn bad() -> u64 { nest.pkg.secret().n }", "PROG-2"),
+        ("fn bad() -> nest.pkg.Secret { nest.pkg.Secret(n: 1) }", "PROG-2"),
+        ("fn bad(take t: nest.pkg.Ticket) -> u64 { let nest.pkg.Ticket(n: n) = take t; n }", "OWN-14"),
+    ):
+        write(host.path("workspace/provider/scope.hirsel"), law("vis-file", "scope.extra", snippet))
+        res = host.vis_invoke("", "check", "workspace/provider", "--json")
+        law_bytes("vis-check-owner-rep", rule, stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    print("package_visibility_keeps_owner_only_representation: PASS", flush=True)
+
+    # 5. package_visibility_refuses_leaking_signatures
+    host = make_host("vis-leaks")
+    setup_visibility(law, host)
+    for sig in law("vis-file", "leaks").splitlines():
+        src = law("vis-file", "helpers.leak", sig)
+        write(host.path("workspace/provider/helpers.hirsel"), src)
+        res = host.vis_invoke("", "check", "workspace/provider", "--json")
+        law_bytes("vis-check-leak", sig, stdin=frame_strs(str(res.returncode), res.stdout, res.stderr, src))
+    print("package_visibility_refuses_leaking_signatures: PASS", flush=True)
+
+    # 6. package_visibility_refuses_non_pub_program_exports
+    host = make_host("vis-non-pub-exports")
+    setup_visibility(law, host)
+    write(host.path("workspace/provider/helpers.hirsel"), law("vis-file", "helpers.entry"))
+    write(
+        host.path("workspace/provider/hirsel.hcfg"),
+        law("vis-file", "provider.hcfg", 'program: Some(Program(module: Some("nest.pkg"), function: Some("entry"))),'),
+    )
+    res = host.vis_invoke("", "check", "workspace/provider")
+    law_bytes("vis-check-fail", "entry requires a pub fn", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    for role in ("Replay", "Publish"):
+        write(
+            host.path("workspace/provider/hirsel.hcfg"),
+            law(
+                "vis-file",
+                "provider.hcfg",
+                f'program: Some(Program(exports: Some([("hidden", Export(role: {role}, module: Some("nest.pkg"), function: "entry"))]))),',
+            ),
+        )
+        res = host.vis_invoke("", "check", "workspace/provider")
+        law_bytes("vis-check-fail", "export requires a pub fn", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    print("package_visibility_refuses_non_pub_program_exports: PASS", flush=True)
+
+    # 7. package_visibility_survives_archives_and_authority_cards
+    host = make_host("vis-archives-cards")
+    setup_visibility(law, host)
+    archive = str(host.path("installed/scope.hpkg"))
+    write(host.path("installed/reader.hirsel"), law("vis-file", "reader.first"))
+
+    def pack_provider() -> str:
+        return host.vis_pass("", "pack", "workspace/provider", "--output", archive).split()[-1]
+
+    write(host.path("workspace/provider/helpers.hirsel"), law("vis-file", "helpers.probe_mod", "pub "))
+    root_pub = pack_provider()
+    src_pub = host.vis_pass("", "inspect", "workspace/provider", "--interface", "--json", "--source-core")
+    arch_pub = host.vis_pass("", "inspect", archive, "--interface", "--json")
+    write(host.path("installed/hirsel.hcfg"), law("vis-published-manifest", root_pub, ""))
+    host.vis_pass("installed", "check", ".")
+    first_pub = host.vis_pass("installed", "inspect", "first", "--interface", "--json")
+    ws_audit_pub = host.vis_pass("", "audit", "workspace/consumer", "--json")
+    inst_audit_pub = host.vis_pass("installed", "audit", ".", "--json")
+
+    write(host.path("workspace/provider/helpers.hirsel"), law("vis-file", "helpers.probe_mod", "pkg "))
+    root_pkg = pack_provider()
+    src_pkg = host.vis_pass("", "inspect", "workspace/provider", "--interface", "--json", "--source-core")
+    arch_pkg = host.vis_pass("", "inspect", archive, "--interface", "--json")
+    plan_pkg = host.vis_pass("installed", "update", "first", "--plan", "--json")
+    write(host.path("installed/hirsel.hcfg"), law("vis-published-manifest", root_pkg, ""))
+    host.vis_pass("installed", "check", ".")
+    first_pkg = host.vis_pass("installed", "inspect", "first", "--interface", "--json")
+    ws_audit_pkg = host.vis_pass("", "audit", "workspace/consumer", "--json")
+    inst_audit_pkg = host.vis_pass("installed", "audit", ".", "--json")
+
+    write(host.path("workspace/provider/helpers.hirsel"), law("vis-file", "helpers.probe_dir"))
+    res = host.vis_invoke("", "check", "workspace/consumer")
+    law_bytes("vis-check-fail", "reaches Dir", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    write(host.path("workspace/consumer/hirsel.hcfg"), law("vis-file", "consumer.dir.hcfg"))
+    write(host.path("workspace/consumer/reader.hirsel"), law("vis-file", "reader.first"))
+    root_dir = pack_provider()
+    arch_dir = host.vis_pass("", "inspect", archive, "--interface", "--json")
+    write(host.path("installed/hirsel.hcfg"), law("vis-published-manifest", root_dir, ""))
+    res = host.vis_invoke("installed", "check", ".")
+    law_bytes("vis-check-fail", "reaches Dir", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    write(host.path("installed/hirsel.hcfg"), law("vis-published-manifest", root_dir, "Dir"))
+    ws_audit_dir = host.vis_pass("", "audit", "workspace/consumer", "--json")
+    inst_audit_dir = host.vis_pass("installed", "audit", ".", "--json")
+    first_dir = host.vis_pass("installed", "inspect", "first", "--interface", "--json")
+
+    law_bytes(
+        "vis-check-archive-cards",
+        stdin=frame_strs(
+            root_pub, src_pub, arch_pub, first_pub, ws_audit_pub, inst_audit_pub,
+            root_pkg, src_pkg, arch_pkg, plan_pkg, first_pkg, ws_audit_pkg, inst_audit_pkg,
+            root_dir, arch_dir, ws_audit_dir, inst_audit_dir, first_dir,
+        ),
+    )
+    print("package_visibility_survives_archives_and_authority_cards: PASS", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--runtime", type=Path, default=os.environ.get("HIRSEL_CORE_RT_ARCHIVE"))
-    parser.add_argument("--case", action="append", choices=["codec_source", "codec_projection", "workspace", "archives"])
+    parser.add_argument("--case", action="append", choices=[
+        "codec_source", "codec_projection", "workspace", "archives", "class_policy", "visibility",
+    ])
     args = parser.parse_args()
     if args.runtime is None:
         parser.error("missing --runtime or HIRSEL_CORE_RT_ARCHIVE")
@@ -317,7 +538,9 @@ def main() -> int:
     contained = os.environ.get("HIRSEL_CORE_RT_CONTAINED_ARCHIVE")
     contained_flags = ["--contained-runtime", str((Path(contained) if Path(contained).is_absolute() else ROOT / contained).resolve())] if contained else []
     libraries = str((ROOT / "core").resolve())
-    selected = args.case or ["codec_source", "codec_projection", "workspace", "archives"]
+    selected = args.case or [
+        "codec_source", "codec_projection", "workspace", "archives", "class_policy", "visibility",
+    ]
 
     with tempfile.TemporaryDirectory(prefix="hirsel-package-codec-") as tmp:
         work = Path(tmp)
@@ -351,6 +574,10 @@ def main() -> int:
             run_workspace(law, law_bytes, make_host)
         if "archives" in selected:
             run_archives(law, law_bytes, make_host)
+        if "class_policy" in selected:
+            run_class_policy(law, law_bytes, make_host)
+        if "visibility" in selected:
+            run_visibility(law, law_bytes, make_host)
     return 0
 
 

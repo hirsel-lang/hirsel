@@ -4,9 +4,7 @@ use hirsel_driver_fixtures::{
     package_frame, package_frames,
 };
 
-mod class_policy;
 mod guest_closure;
-mod visibility;
 
 #[test]
 fn package_store_requires_persistent_cache_root() {
