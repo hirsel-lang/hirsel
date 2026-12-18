@@ -21,3 +21,276 @@ fn virtual_deadline() -> bool waits {
     let expected: List[u64] = [11, 13, 15]
     seen == expected && host.mono_ns(c) == 17
 }
+
+type FsGateSrv: send {
+    port: Served[DirOp],
+    gates: Receiver[Sender[Sender[()]]],
+    clock: Clock
+}
+
+fn fs_gate_srv(take j: FsGateSrv) -> sim.fs.Fs waits {
+    let FsGateSrv(port: take port, gates: take gates, clock: c) = take j
+    let mut fs = sim.fs.new()
+    let mut plan = sim.world.plan(0)
+    sim.fs.serve_with_write_gate(mut fs, mut plan, c, take port, take gates)
+    take fs
+}
+
+type FsParkSrv: send {
+    tasks: Tasks,
+    wake: Dir,
+    port: Served[DirOp],
+    write_gates: Receiver[Sender[Sender[()]]],
+    gates: Option[Receiver[sim.fs.ServeGate]],
+    clock: Clock
+}
+
+fn fs_park_srv(take j: FsParkSrv) -> sim.fs.Fs waits {
+    let FsParkSrv(
+        tasks,
+        wake,
+        port: take port,
+        write_gates: take write_gates,
+        gates: take gates,
+        clock: c,
+    ) = take j
+    let mut fs = sim.fs.new()
+    let mut plan = sim.world.plan(0)
+    sim.fs.serve_with_parked_writes(
+        mut fs,
+        mut plan,
+        c,
+        tasks,
+        wake,
+        take port,
+        take write_gates,
+        None,
+        take gates,
+        None,
+    )
+    take fs
+}
+
+fn fs_settle(c: Clock, mut hand: ClockHand, tasks: Tasks) waits {
+    let at = host.mono_ns(c) + 1u64
+    let t = task.spawn(
+        tasks,
+        bytes 0u64,
+        (c, at),
+        fn(take x: (Clock, u64)) waits { host.sleep_until(x.0, x.1) },
+    )
+    let _ = clock.idle(mut hand)
+    clock.advance_to(mut hand, at)
+    let _ = task.join(take t)
+}
+
+fn fs_read_after_crash(tasks: Tasks, c: Clock, take image: sim.fs.Fs, name: String) -> Bytes waits {
+    let mut img = take image
+    let mut plan = sim.world.plan(0)
+    sim.fs.crash(mut img, mut plan)
+    let (d, srv) = sim.fs.mount(tasks, c, take img, 65536, bytes 2097152)
+    let mut out: Bytes = list.new()
+    if let Ok(take f0) = host.open(d, name, Read) {
+        let mut f = take f0
+        let mut buf: Bytes = list.with_capacity(8192)
+        loop {
+            match host.read(mut f, mut buf) {
+                Ok(0u64) => break,
+                Ok(_) => (),
+                Error(_) => break
+            }
+        }
+        let _ = host.close(take f)
+        out = take buf
+    }
+    let mut s = take srv
+    task.cancel(mut s)
+    let _ = task.join(take s)
+    take out
+}
+
+fn fs_stop_srv(
+    d: Dir,
+    cmd_tx: Sender[sim.fs.ServeGate],
+    take srv: Task[sim.fs.Fs],
+) -> Option[sim.fs.Fs] waits {
+    let _ = channel.send(cmd_tx, Unmount)
+    let _ = host.stat(d, "__wake_unmount__")
+    match task.join(take srv) {
+        Ok(take img) => Some(take img),
+        Error(_) => None
+    }
+}
+
+// expect: run sim_fs_legacy_gate_drop_no_panic(tasks) = true
+fn sim_fs_legacy_gate_drop_no_panic(tasks: Tasks) -> bool waits {
+    let (c, hand0) = provide.clock(1, 0)
+    let mut hand = take hand0
+    let (d, port) = provide.dir(bytes 65536)
+    let (arm, gates): (Sender[Sender[Sender[()]]], Receiver[Sender[Sender[()]]]) = channel.new(2)
+    let srv = task.spawn(
+        tasks,
+        bytes 2097152,
+        FsGateSrv(port: take port, gates: take gates, clock: c),
+        fs_gate_srv,
+    )
+    let (obs, held): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1)
+    let _ = channel.send(arm, take obs)
+    let w = task.spawn(
+        tasks,
+        bytes 65536,
+        d,
+        fn(take dir: Dir) -> Result[(), WriteError] waits {
+            let mut f = result.unwrap(host.open(dir, "j", Durable))
+            let r = host.write_at(mut f, 4096, b"payload")
+            let _ = host.close(take f)
+            r
+        },
+    )
+    let resume = result.unwrap(channel.receive(held))
+    drop(take resume)
+    fs_settle(c, mut hand, tasks)
+    let closed = match task.join(take w) {
+        Ok(Error(WriteError(written: 0u64, error: Closed))) => true,
+        _ => false
+    }
+    let alive = match task.try_join(take srv) {
+        Ok(Ok(_)) => true,
+        Ok(Error(_)) => false,
+        Error(take s0) => {
+            let mut s = take s0
+            task.cancel(mut s)
+            let _ = task.join(take s)
+            true
+        }
+    }
+    closed && alive
+}
+
+// expect: run sim_fs_park_allows_other_ops(tasks) = true
+fn sim_fs_park_allows_other_ops(tasks: Tasks) -> bool waits {
+    let (c, hand0) = provide.clock(1, 0)
+    let mut hand = take hand0
+    let (d, port) = provide.dir(bytes 65536)
+    let (arm, wg): (Sender[Sender[Sender[()]]], Receiver[Sender[Sender[()]]]) = channel.new(4)
+    let (cmd_tx, cmd_rx): (Sender[sim.fs.ServeGate], Receiver[sim.fs.ServeGate]) = channel.new(4)
+    let srv = task.spawn(
+        tasks,
+        bytes 4194304,
+        FsParkSrv(tasks, wake: d, port: take port, write_gates: take wg, gates: Some(take cmd_rx), clock: c),
+        fs_park_srv,
+    )
+    let (obs, held): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1)
+    let _ = channel.send(arm, take obs)
+    let w = task.spawn(
+        tasks,
+        bytes 65536,
+        d,
+        fn(take dir: Dir) -> Result[(), WriteError] waits {
+            let mut f = result.unwrap(host.open(dir, "a", Write))
+            let r = host.write(mut f, b"parked-bytes")
+            let _ = host.close(take f)
+            r
+        },
+    )
+    let resume = result.unwrap(channel.receive(held))
+    let other = task.spawn(
+        tasks,
+        bytes 65536,
+        d,
+        fn(take dir: Dir) -> bool waits {
+            let mut f = result.unwrap(host.open(dir, "b", Write))
+            result.unwrap(host.write(mut f, b"side"))
+            let _ = host.close(take f)
+            match host.stat(dir, "b") {
+                Ok(st) => st.size == 4u64,
+                Error(_) => false
+            }
+        },
+    )
+    fs_settle(c, mut hand, tasks)
+    let other_ok = match task.try_join(take other) {
+        Ok(Ok(v)) => v,
+        _ => false
+    }
+    let before_zero = match host.stat(d, "a") {
+        Ok(st) => st.size == 0u64,
+        Error(_) => true
+    }
+    let _ = channel.send(resume, ())
+    let wrote = match task.join(take w) {
+        Ok(Ok(())) => true,
+        _ => false
+    }
+    let after_ok = match host.stat(d, "a") {
+        Ok(st) => st.size == 12u64,
+        Error(_) => false
+    }
+    let stopped = match fs_stop_srv(d, cmd_tx, take srv) {
+        Some(_) => true,
+        None => false
+    }
+    other_ok && before_zero && wrote && after_ok && stopped
+}
+
+// expect: run sim_fs_park_drop_and_cancel_discard(tasks) = true
+fn sim_fs_park_drop_and_cancel_discard(tasks: Tasks) -> bool waits {
+    let (c, hand0) = provide.clock(1, 0)
+    let mut hand = take hand0
+    let (d, port) = provide.dir(bytes 65536)
+    let (arm, wg): (Sender[Sender[Sender[()]]], Receiver[Sender[Sender[()]]]) = channel.new(4)
+    let (cmd_tx, cmd_rx): (Sender[sim.fs.ServeGate], Receiver[sim.fs.ServeGate]) = channel.new(4)
+    let _ = channel.send(cmd_tx, Record(scope: WriteOrBarrier))
+    let srv = task.spawn(
+        tasks,
+        bytes 4194304,
+        FsParkSrv(tasks, wake: d, port: take port, write_gates: take wg, gates: Some(take cmd_rx), clock: c),
+        fs_park_srv,
+    )
+    let (obs1, held1): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1)
+    let _ = channel.send(arm, take obs1)
+    let w1 = task.spawn(
+        tasks,
+        bytes 65536,
+        d,
+        fn(take dir: Dir) -> Result[(), WriteError] waits {
+            let mut f = result.unwrap(host.open(dir, "drop", Durable))
+            let r = host.write_at(mut f, 4096, b"killed")
+            let _ = host.close(take f)
+            r
+        },
+    )
+    let r1 = result.unwrap(channel.receive(held1))
+    let (obs2, held2): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1)
+    let _ = channel.send(arm, take obs2)
+    let mut w2 = task.spawn(
+        tasks,
+        bytes 65536,
+        d,
+        fn(take dir: Dir) -> Result[(), WriteError] waits {
+            let mut f = result.unwrap(host.open(dir, "cancel", Durable))
+            let r = host.write_at(mut f, 4096, b"cancelled")
+            let _ = host.close(take f)
+            r
+        },
+    )
+    let r2 = result.unwrap(channel.receive(held2))
+    drop(take r1)
+    task.cancel(mut w2)
+    let _ = task.join(take w2)
+    let _ = channel.send(r2, ())
+    let _ = task.join(take w1)
+    fs_settle(c, mut hand, tasks)
+    let Some(take img) = fs_stop_srv(d, cmd_tx, take srv) else {
+        return false
+    }
+    let mut any_write = false
+    for op in sim.fs.served_ops(img) {
+        if op.stop.op == "write" {
+            any_write = true
+        }
+    }
+    let d1 = fs_read_after_crash(tasks, c, clone(img), "drop")
+    let d2 = fs_read_after_crash(tasks, c, take img, "cancel")
+    !any_write && list.len(d1) == 0u64 && list.len(d2) == 0u64
+}

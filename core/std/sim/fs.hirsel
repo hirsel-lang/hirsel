@@ -74,7 +74,9 @@ type Session {
     tap: Option[Sender[sim.world.Receipt]],
     io_trace: Option[List[IoEvent]],
     // Per inode, the version whose damaged read was last reported.
-    reported: Map[u64, u64]
+    reported: Map[u64, u64],
+    // When true, a withdrawn write reply skips pend()/undelivered().
+    refuse_cancelled: bool
 }
 
 fn inode(directory: bool) -> Inode {
@@ -928,10 +930,12 @@ fn write(
     }
     list.reserve(mut fs.nodes[f.node].history, 1)
     if !answer(mut s, take c, Done) {
-        if damaging {
-            undelivered(mut fs, mut session, f.node, "write")
-        } else if f.durable {
-            pend(mut fs, session, f.node, take v, at, n)
+        if !session.refuse_cancelled {
+            if damaging {
+                undelivered(mut fs, mut session, f.node, "write")
+            } else if f.durable {
+                pend(mut fs, session, f.node, take v, at, n)
+            }
         }
     } else {
         fs.sequence = v.sequence
@@ -1762,87 +1766,6 @@ pub fn power_cut(
     Ok(take image)
 }
 
-/// Runs a mounted filesystem until quiescence. Fault sites are the zero-based
-/// order in which operations are taken from this port, excluding releases.
-pub fn serve(mut fs: Fs, mut plan: sim.world.Plan, c: Clock, take port: Served[DirOp]) waits {
-    let _ = serve_with(mut fs, mut plan, c, take port, None, None, None, None, None)
-}
-
-/// Serves as `serve` does and also sends a `Receipt` on `tap` before it
-/// replies with a fault or a damaged read. The receipts draw nothing from the
-/// plan, so a tapped serve takes the same decisions as an untapped one.
-pub fn serve_tapped(
-    mut fs: Fs,
-    mut plan: sim.world.Plan,
-    c: Clock,
-    take port: Served[DirOp],
-    take tap: Sender[sim.world.Receipt],
-) waits {
-    let _ = serve_with(mut fs, mut plan, c, take port, Some(take tap), None, None, None, None)
-}
-
-/// Serves like `serve_tapped`, also accepting `ServeGate` commands on `gates`
-/// to stop the mount before served op `k` within the command's `GateScope`,
-/// and publishing cumulative served operation counts to `ops`.
-pub fn serve_tapped_gated(
-    mut fs: Fs,
-    mut plan: sim.world.Plan,
-    c: Clock,
-    take port: Served[DirOp],
-    take tap: Sender[sim.world.Receipt],
-    take gates: Receiver[ServeGate],
-    take ops: Latest[GateCounts],
-) waits {
-    let _ = serve_with(
-        mut fs,
-        mut plan,
-        c,
-        take port,
-        Some(take tap),
-        None,
-        None,
-        Some(take gates),
-        Some(take ops),
-    )
-}
-
-/// Appends successful file changes and barriers to `out` as they happen and
-/// returns when the mount closes.
-pub fn serve_observed(
-    mut fs: Fs,
-    mut out: List[IoEvent],
-    mut plan: sim.world.Plan,
-    c: Clock,
-    take port: Served[DirOp],
-) waits {
-    let trace = replace(mut out, list.new())
-    out = option
-        .unwrap(serve_with(
-        mut fs,
-        mut plan,
-        c,
-        take port,
-        None,
-        Some(take trace),
-        None,
-        None,
-        None,
-    ))
-}
-
-/// Pauses the next Direct write or nonzero-offset Durable write (a Store
-/// journal append) after a permit is supplied. The request is
-/// still outstanding when the observer receives its release sender.
-pub fn serve_with_write_gate(
-    mut fs: Fs,
-    mut plan: sim.world.Plan,
-    c: Clock,
-    take port: Served[DirOp],
-    take gates: Receiver[Sender[Sender[()]]],
-) waits {
-    let _ = serve_with(mut fs, mut plan, c, take port, None, None, Some(take gates), None, None)
-}
-
 fn serve_with(
     mut fs: Fs,
     mut plan: sim.world.Plan,
@@ -1853,6 +1776,7 @@ fn serve_with(
     take write_gates: Option[Receiver[Sender[Sender[()]]]],
     take op_gates: Option[Receiver[ServeGate]],
     take ops: Option[Latest[GateCounts]],
+    take parker: Option[Parker],
 ) -> Option[List[IoEvent]] waits {
     fs.mounts += 1
     fs.stop = None
@@ -1867,19 +1791,27 @@ fn serve_with(
         tap: take tap,
         io_trace: take io_trace,
         reported: map.new(),
+        refuse_cancelled: false,
     )
-    let mut stop_at: Option[(u64, GateScope)] = None
-    let mut stop_fired: Option[Sender[bool]] = None
-    let mut armed_ops = 0u64
-    let mut record: Option[GateScope] = None
-    let mut recorded = 0u64
-    let mut counts = GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)
-    let mut stopped = false
+    let mut st = ServeState(
+        stop_at: None,
+        stop_fired: None,
+        armed_ops: 0u64,
+        record: None,
+        recorded: 0u64,
+        counts: GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0),
+        ops: take ops,
+        stopped: false,
+    )
+    let mut parked = take parker
     while let Some(take call) = provide.next(mut s) {
         let op = provide.dir_op(call)
-        let is_release = match op {
-            Released(..) => true,
-            _ => false,
+        if let Some(mut p) = parked {
+            if p.next_id > 0u64 && is_park_wake(call, op) {
+                refuse(mut s, take call, NotFound)
+                drain_parked(mut fs, mut session, mut plan, c, mut s, mut st, mut p)
+                continue
+            }
         }
         let mut unmount = false
         if let Some(gate) = view op_gates {
@@ -1890,27 +1822,27 @@ fn serve_with(
                         break
                     },
                     ArmStop(after, scope, fired: take fired) => {
-                        if let Some(take prev) = replace(mut stop_fired, None) {
+                        if let Some(take prev) = replace(mut st.stop_fired, None) {
                             // try_send-drop-ok: armer's one-shot result; failure means it gave up
                             let _ = channel.try_send(prev, false)
                         }
-                        stop_at = Some((after, scope))
-                        stop_fired = Some(take fired)
-                        armed_ops = 0
+                        st.stop_at = Some((after, scope))
+                        st.stop_fired = Some(take fired)
+                        st.armed_ops = 0
                     },
                     BeginObservation => map.clear(mut session.reported),
                     Record(scope) => {
-                        record = Some(scope)
-                        recorded = 0
+                        st.record = Some(scope)
+                        st.recorded = 0
                         fs.served = list.new()
                     },
                     Disarm => {
-                        if let Some(take prev) = replace(mut stop_fired, None) {
+                        if let Some(take prev) = replace(mut st.stop_fired, None) {
                             // try_send-drop-ok: armer's one-shot result; failure means it gave up
                             let _ = channel.try_send(prev, false)
                         }
-                        stop_at = None
-                        armed_ops = 0
+                        st.stop_at = None
+                        st.armed_ops = 0
                     },
                 }
             }
@@ -1918,75 +1850,67 @@ fn serve_with(
         if unmount {
             break
         }
-        if stopped {
+        if let Some(mut p) = parked {
+            drain_parked(mut fs, mut session, mut plan, c, mut s, mut st, mut p)
+        }
+        let is_release = match op {
+            Released(..) => true,
+            _ => false,
+        }
+        if st.stopped {
             if !is_release {
-                let r: DirReply = match op {
-                    Write(..) => written_error(Closed),
-                    WriteAt(..) => written_error(Closed),
-                    _ => Failed(Closed),
-                }
-                let _ = answer(mut s, take call, r)
+                answer_closed(mut s, op, take call)
             }
             continue
         }
-        if !is_release {
-            if let Some((stop_target, scope)) = stop_at {
-                if op_in_scope(op, scope) {
-                    if armed_ops == stop_target {
-                        fs.stop = Some(gate_stop(fs, session, call, op, armed_ops))
-                        stopped = true
-                        if let Some(take fired) = replace(mut stop_fired, None) {
-                            // try_send-drop-ok: armer's one-shot result; failure means it gave up
-                            let _ = channel.try_send(fired, true)
-                        }
-                        let r: DirReply = match op {
-                            Write(..) => written_error(Closed),
-                            WriteAt(..) => written_error(Closed),
-                            _ => Failed(Closed),
-                        }
-                        let _ = answer(mut s, take call, r)
+        let mut refuse_cancelled = false
+        if let Some(mut p) = parked {
+            if let Some(armed) = view write_gates {
+                if let Some(_) = write_file_id(op) {
+                    if let Ok(take observer) = channel.try_receive(armed) {
+                        park_write(mut p, mut s, take observer, op, take call)
                         continue
                     }
-                    armed_ops += 1
                 }
             }
-            counts.all += 1
-            if op_in_scope(op, WriteOrBarrier) {
-                counts.writes += 1
-            }
-            if op_in_scope(op, BarriersAndRenames) {
-                counts.barriers += 1
-            }
-            if op_in_scope(op, SyncDirs) {
-                counts.sync_dirs += 1
-            }
-            if let Some(counter) = view ops {
-                latest.publish(counter, arc.new(counts))
-            }
-        }
-        if let Some(armed) = view write_gates {
+        } else if let Some(armed) = view write_gates {
             if let WriteAt(file: id, at: at, ..) = op {
                 let file = file_handle(session, id)
                 if file.direct || (file.durable && at != 0) {
                     if let Ok(take observer) = channel.try_receive(armed) {
                         let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
-                        result.unwrap(channel.send(observer, take resume))
-                        result.unwrap(channel.receive(wait))
+                        // try_send-drop-ok: observer is a one-shot release receiver
+                        if let Ok(()) = channel.try_send(observer, take resume) {
+                            let apply = match channel.receive(wait) {
+                                Ok(()) => write_call_live(call, op),
+                                Error(_) => false,
+                            }
+                            if !apply {
+                                let _ = answer(mut s, take call, written_error(Closed))
+                                continue
+                            }
+                            refuse_cancelled = true
+                        }
                     }
                 }
             }
         }
-        if let Some(scope) = record {
-            if op_in_scope(op, scope) {
-                let served = served_op(fs, session, call, op, recorded)
-                list.push(mut fs.served, take served)
-                recorded += 1
-            }
-        }
-        let modified: i64 = int.truncate(order.min(host.mono_ns(c), 9223372036854775807))
-        request(mut fs, mut session, mut plan, modified, mut s, take call)
+        dispatch_call(
+            mut fs,
+            mut session,
+            mut plan,
+            c,
+            mut s,
+            mut st,
+            op,
+            take call,
+            refuse_cancelled,
+        )
     }
-    if let Some(take prev) = replace(mut stop_fired, None) {
+    if let Some(mut p) = parked {
+        finish_parker(mut s, mut p)
+    }
+    if let Some(take prev) = replace(mut st.stop_fired, None) {
         // try_send-drop-ok: armer's one-shot result; failure means it gave up
         let _ = channel.try_send(prev, false)
     }

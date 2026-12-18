@@ -126,6 +126,20 @@ returns its image before applying that operation. Old handles see a sealed
 port. Other nodes and their clocks keep running. Apply `crash` to the returned
 image before mounting it again to simulate power loss.
 
+`serve_with_write_gate` pauses the next `Direct` or nonzero-offset `Durable`
+write when `gates` holds a permit; dropping the release sender or cancelling
+the caller before release refuses the write with `Closed` instead of applying
+it or panicking.
+
+`serve_with_parked_writes(mut fs, mut plan, c, tasks, wake, take port, take
+write_gates, take tap, take gates, take ops)` parks each `Write` or `WriteAt`
+when `write_gates` holds a permit while continuing to serve all other
+operations concurrently (`wake` is the root `Dir` paired with `port`). Sending
+`()` on the release sender applies, counts, and records the write only if the
+caller is still live, its file handle is open, and the mount has not stopped;
+dropping the release sender or cancelling the caller before release refuses
+the write with `Closed` without applying, counting, or recording it.
+
 ## Cross-Unit simulated world (`hirsel test --sim`)
 
 When `d` is a world-level simulated `Dir` bound by `hirsel test --sim`,
