@@ -231,7 +231,10 @@ class Capped(unittest.TestCase):
         self.assertEqual(refused.returncode, 2, refused.stderr)
         self.assertIn('only `apple_check.py` touches Cargo', refused.stderr)
         self.assertFalse(ran.exists())
-        peer = run('cargo', 'build', '--manifest-path', str(ROOT / 'bench/wire/Cargo.toml'), cwd=ROOT)
+        manifest = self.root / 'peer/Cargo.toml'
+        manifest.parent.mkdir()
+        manifest.write_text('[workspace]\n')
+        peer = run('cargo', 'build', '--manifest-path', str(manifest), cwd=ROOT)
         self.assertEqual(peer.returncode, 0, peer.stderr)
         self.assertTrue(ran.exists())
 

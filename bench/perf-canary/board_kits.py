@@ -88,15 +88,17 @@ def vendor(rust, inputs):
 
 
 def checkbox_kit(kit, work, source, artifacts, cargo, inputs):
+    sys.path.insert(0, str(source))
+    from bench.wire.control import stage_control
     from checkbox_perf import prepare
     from measurement_artifacts import sha256
 
+    rust = stage_control(inputs / "wire-control", work / "wire-source")
     kit.mkdir()
     from library_root import library_root
 
     libraries = library_root(work / "libraries", ("checkbox", "checkbox_rules", "wasm_numbers", "runner", "store", "claim_rule"), {})
     executable, wants = prepare(work / "checkbox", artifacts, libraries=libraries)
-    rust = source / "bench/wire"
     vendor(rust, inputs)
     target = work / "wire-target"
     subprocess.run([cargo, "build", "--offline", "--release", "--locked", "--target-dir", target, "-j2",

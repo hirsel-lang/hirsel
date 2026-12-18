@@ -1,6 +1,7 @@
 """Buck runners for Python tool unit suites."""
 
 import ast
+import json
 import tomllib
 
 from runner_gates import RUNNER_PLACES_ENV, WORKSPACE
@@ -86,18 +87,24 @@ def python_gates(out, reads, root):
         "link-kit": "//tools/buck2/native-toolchain:kit",
         "llvm": "toolchains//:llvm",
     }))
+    wire = json.loads(reads.text(root / "bench/wire/control.json"))
+    sources = {}
+    for path, digest in wire["sha256"].items():
+        target = "wire-peer-" + path.removeprefix("bench/wire/").replace("/", "-")
+        url = f"https://raw.githubusercontent.com/hirsel-lang/hirsel/{wire['revision']}/{path}"
+        out.append("\n" + call("http_file", name=target, urls=[url], sha256=digest))
+        sources[path] = ":" + target
+    out.append("\n" + call("filegroup", name="wire-peer", copy=False, srcs=sources,
+                            visibility=["//bench/perf-canary:"]))
     arena = reads.text(root / "core/langarena/rust/crates.tsv").splitlines()
-    crates = {f"{name}-{version}": (name, version, checksum)
-              for name, version, checksum in (row.split("\t") for row in arena)}
-    for lock in ("bench/wire/Cargo.lock", "bench/core-std/rust/Cargo.lock"):
-        packages = tomllib.loads(reads.text(root / lock))["package"]
-        for package in packages:
-            if package.get("source") != "registry+https://github.com/rust-lang/crates.io-index":
-                continue
-            name, version, checksum = (package[key] for key in ("name", "version", "checksum"))
-            key = f"{name}-{version}"
-            if crates.setdefault(key, (name, version, checksum)) != (name, version, checksum):
-                raise ValueError(f"perf peer lock checksums disagree for {key}")
+    packages = tomllib.loads(reads.text(root / "bench/core-std/rust/Cargo.lock"))["package"]
+    crates = {}
+    registry = [(p["name"], p["version"], p["checksum"]) for p in packages
+                if p.get("source") == "registry+https://github.com/rust-lang/crates.io-index"]
+    for name, version, checksum in [*(row.split("\t") for row in arena), *wire["registry"], *registry]:
+        key = f"{name}-{version}"
+        if crates.setdefault(key, (name, version, checksum)) != (name, version, checksum):
+            raise ValueError(f"perf peer lock checksums disagree for {key}")
     for key, (name, version, checksum) in sorted(crates.items()):
         out.append("\n" + call("http_archive", name="perf-peer-crate-" + key,
                    urls=[f"https://static.crates.io/crates/{name}/{name}-{version}.crate"],
@@ -134,7 +141,7 @@ def python_gates(out, reads, root):
                                     "core/programs/store/refusals/*.hirsel", "core/programs/claim_rule/*.hirsel",
                                     "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/**/*.hirsel",
                                     "core/programs/runner/hirsel.hcfg", "core/programs/runner/fixtures/**",
-                                    "core/programs/runner/tests/**", "core/vendor/**", "crates/hirsel-client/src/**",
+                                    "core/programs/runner/tests/**", "core/programs/runner/frame-vectors.json", "core/vendor/**", "crates/hirsel-client/src/**",
                                     "crates/hirsel-sdk/client/**", "tools/perf_board/*.py",
                                 ],
                                 excludes=["crates/hirsel-sdk/client/node_modules/**"],
@@ -494,7 +501,7 @@ def python_gates(out, reads, root):
                          '"crates/hirsel-sdk/client/tests/packed-counts.json"]')
     for target, script, data in [
         ("test-capped", "tools/tests/capped.py",
-         ["tools/capped", "//tools/buck2:stall_watch.py", "core/tools/timing_shield.py", "core/tools/bench_cpus.py", "bench/wire/Cargo.toml"]),
+         ["tools/capped", "//tools/buck2:stall_watch.py", "core/tools/timing_shield.py", "core/tools/bench_cpus.py"]),
         ("test-event-logs", "tools/tests/event_logs.py", [event_log_source, "//tools/buck2:stall_watch.py"]),
         ("test-stall-watch", "tools/tests/stall_watch.py",
          ["tools/capped", "tools/test-filter", "tools/consumers", event_log_source, "//tools/buck2:stall_watch.py"]),

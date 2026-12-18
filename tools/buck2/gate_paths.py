@@ -32,7 +32,8 @@ def workspace_paths(root):
 
 def build_graph(path):
     file = Path(path)
-    return (file.name in BUILD_FILES or file.suffix == '.bzl'
+    return (path in ('bench/wire/control.json', 'core/langarena/rust/crates.tsv')
+            or file.name in BUILD_FILES or file.suffix == '.bzl'
             or under(path, *BUILD_ROOTS, 'third-party/reindeer.toml')
             or (file.parent == Path('tools/buck2') and (file.name in GENERATORS or file.suffix == '.json'))
             or (under(path, 'tools/native-toolchain') and file.name != 'README.md')

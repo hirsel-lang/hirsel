@@ -188,6 +188,7 @@ def perf_board_kits():
             "undici-types": "//tools/buck2:sdk-undici-types",
         },
         "checkbox": rust | {
+            "wire-control": "//:wire-peer",
             "node": "//tools/buck2:sdk-node",
             "git-f3e855fa55d6c1cc3e7a28e115a421b8ee5860bd": ":board-tokio",
             "git-76e10f08c488eb0032f136c7c56a437cd30164c2": ":board-tokio-tungstenite",

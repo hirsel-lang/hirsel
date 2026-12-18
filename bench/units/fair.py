@@ -144,6 +144,10 @@ def checked_peers(suites, cases, control):
         from bench.http import controls
         controls.verified(control, "multicore")
         peers["regimes"] = {"revision": controls.REVISION, "sha256": controls.pins("multicore")}
+    if "regimes" in suites and "checkbox" in cases:
+        from bench.wire import control as wire
+        wire.verified(control)
+        peers["checkbox"] = {key: wire.PINS[key] for key in ("revision", "sha256")}
     return peers
 
 
@@ -184,7 +188,8 @@ def prepare(cache, commit, suites, cases, cargo_scratch=None, *, control=None):
             bins = cache / "regimes"
             bins.mkdir(exist_ok=True)
             if family == "checkbox":
-                entries = ("b.build_wire(out, prefix=(), jobs=4, target=scratch / 'wire' if scratch else None)",
+                entries = ("b.build_wire(out, control=Path(sys.argv[5]), prefix=(), jobs=4, "
+                           "target=scratch / 'wire' if scratch else None)",
                            "b.build_checkbox(out, cc, rt, prefix=(), jobs=4, wire=False)")
             else:
                 entries = ("b.build_rust(out, None, False, regimes=True, control=Path(sys.argv[5]), prefix=(), "

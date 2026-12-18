@@ -11,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 
 BENCH = Path(__file__).resolve().parent
 ROOT = BENCH.parents[1]
@@ -274,10 +275,16 @@ def build_hirsel(out, compiler, runtime, engine, s0=False, regimes=False, *,
     return succeeded
 
 
-def build_wire(out, *, prefix=(ROOT / "tools/capped",), jobs=2, target=None):
+def build_wire(out, *, control, prefix=(ROOT / "tools/capped",), jobs=2, target=None):
+    sys.path.insert(0, str(ROOT))
+    from bench.wire.control import stage_control
+
     env = os.environ | {"HIRSEL_MEMORY_LIMIT": "2G", "HIRSEL_JOBS": str(jobs)}
-    run([*prefix, "cargo", "build", f"-j{jobs}", "--release", "--locked", "--bins",
-         "--manifest-path", ROOT / "bench/wire/Cargo.toml", "--target-dir", target or out / "wire"], env=env)
+    with tempfile.TemporaryDirectory() as work:
+        crate = stage_control(control, Path(work) / "wire-source")
+        run([*prefix, "rustup", "run", "1.99.0", "cargo", "build", f"-j{jobs}",
+             "--release", "--offline", "--locked", "--bins",
+             "--manifest-path", crate / "Cargo.toml", "--target-dir", target or out / "wire"], env=env)
     if target is not None:
         binaries = out / "wire/release"
         binaries.mkdir(parents=True, exist_ok=True)
@@ -285,15 +292,16 @@ def build_wire(out, *, prefix=(ROOT / "tools/capped",), jobs=2, target=None):
             shutil.copy2(target / "release" / name, binaries / name)
 
 
-def build_checkbox(out, compiler, runtime, *, prefix=(ROOT / "tools/capped",), jobs=2, wire=True):
+def build_checkbox(out, compiler, runtime, *, prefix=(ROOT / "tools/capped",), jobs=2, wire=True, control=None):
     if wire:
-        build_wire(out, prefix=prefix, jobs=jobs)
+        build_wire(out, control=control, prefix=prefix, jobs=jobs)
     env = os.environ | {"HIRSEL_MEMORY_LIMIT": "2G", "HIRSEL_JOBS": str(jobs)}
     spec = importlib.util.spec_from_file_location(
         "checkbox_qualify", ROOT / "core/programs/checkbox/qualify.py")
     checkbox = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(checkbox)
     work = out / "checkbox"
+    work.mkdir(parents=True, exist_ok=True)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -339,6 +347,12 @@ def main():
     selection.add_argument("--standard-rust", action="store_true", help="build published Rust data inputs and phase timings")
     options = parser.parse_args()
     if options.regimes:
+        sys.path.insert(0, str(ROOT))
+        from bench.wire.control import verified
+        try:
+            verified(options.rust_control)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         languages = ["rust", "go", "hirsel"]
     elif options.s0:
         languages = ["rust", "hirsel"]
@@ -371,7 +385,7 @@ def main():
         elif language == "goose":
             build_goose(out, options.goose.resolve())
     if options.regimes:
-        build_checkbox(out, options.hirsel.resolve(), options.runtime.resolve())
+        build_checkbox(out, options.hirsel.resolve(), options.runtime.resolve(), control=options.rust_control)
     return 0 if succeeded else 1
 
 

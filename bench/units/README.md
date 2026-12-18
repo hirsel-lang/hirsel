@@ -4,7 +4,9 @@ Run from a clean checkout on the benchmark host. Supply an offline clone of
 `https://github.com/hirsel-lang/hirsel.git` in `$upstream`. For A1 the runner
 checks every input below before building or accepting a cached executable.
 It stages the original crate with the local load generator and tool server.
-The cache and fair report record the source revision and hashes.
+The cache and fair report record the source revision and hashes. Regimes use
+the [multicore peer](../multicore/README.md) and Checkbox uses the
+[frozen wire peer](../wire/README.md). Extract the selected families into one root.
 
 ```sh
 set -e
@@ -12,6 +14,8 @@ control=$(mktemp -d)
 rev=1163d25ed7fd1151459fc48aa21dac0392a6eb7f
 git -C "$upstream" archive "$rev" bench/units/rust/Cargo.toml bench/units/rust/Cargo.lock \
   bench/units/rust/rust-toolchain.toml bench/units/rust/src/lib.rs bench/units/rust/src/bin/twin.rs | tar -x -C "$control"
+git -C "$upstream" archive "$rev" bench/wire bench/multicore/rust \
+  core/langarena/rust-matched/matmul.rs core/langarena/rust-matched/support.rs | tar -x -C "$control"
 taskset -c 26-27 bench/units/fair.py --rust-control "$control" --cells a1,regimes --quick --out "$results/quick-1"
 taskset -c 26-27 bench/units/fair.py --rust-control "$control" --cells a1,regimes --quick --out "$results/quick-2" --reverse
 taskset -c 26-27 bench/units/fair.py --rust-control "$control" --cells a1,regimes --full --out "$results/full"

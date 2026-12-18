@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 import arena
@@ -263,9 +264,17 @@ def measure_comparison_compile(evidence, out, recipe, prepared, args, modes):
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
                 samples[side] = samples.get(side, meta) | {"status": str(error)}
 
-def prepare_checkbox(out, artifacts, env, *, wire_tools=None, jobs=2):
+def prepare_checkbox(out, artifacts, env, *, rust_control, wire_tools=None, jobs=2):
     checkbox = load("checkbox_qualify", ROOT / "core/programs/checkbox/qualify.py")
     out.mkdir()
+    if wire_tools is None:
+        from bench.wire.control import stage_control
+        target = out / "wire-target"
+        with tempfile.TemporaryDirectory(dir=out) as tmp:
+            rust = stage_control(rust_control, Path(tmp) / "wire-source")
+            run(cargo("build", "--release", "--locked", "--offline", f"-j{jobs}", "--target-dir", target),
+                cwd=rust, env=cargo_scope(env))
+        wire_tools = target / "release"
     with socket.socket() as spare:
         spare.bind(("127.0.0.1", 0))
         port = spare.getsockname()[1]
@@ -277,11 +286,6 @@ def prepare_checkbox(out, artifacts, env, *, wire_tools=None, jobs=2):
     sdk = checkbox.generate(artifacts["compiler"], executable, out, env=env)
     wants = out / "wants.bin"
     checkbox.write_wants(sdk, wants, prefix=(CAP,), env=env)
-    if wire_tools is None:
-        target = out / "wire-target"
-        run(cargo("build", "--release", "--locked", f"-j{jobs}", "--target-dir", target),
-            cwd=ROOT / "bench/wire", env=cargo_scope(env))
-        wire_tools = target / "release"
     return checkbox, executable, address, wants, wire_tools
 
 def checkbox_rows(board, out, prepared, server_cpu, loader_cpu):
@@ -528,7 +532,7 @@ def measure_comparison_board(evidence, out, args, selected):
     arena_ready = attempt_comparison(evidence, "LangArena build", prepare_arena,
                                      arena_dir, args, goose, artifacts, env, jobs=4) if runtime else None
     checkbox = attempt_comparison(evidence, "Checkbox build", prepare_checkbox,
-                                  checkbox_dir, artifacts, env, jobs=4) if "checkbox" in selected else None
+                                  checkbox_dir, artifacts, env, rust_control=args.rust_control, jobs=4) if "checkbox" in selected else None
     if "checkbox" in selected:
         evidence["checkbox_anchor_present"] = anchor_present(evidence["commit"], "83faae1e")
     recipes = {}
@@ -628,6 +632,8 @@ def main():
         parser.error("select each family once")
     if (args.units_receipt or args.units_deadline_seconds is not None) and "units" not in families:
         parser.error("units options require the units family")
+    if "checkbox" in families and not args.rust_control:
+        parser.error("--rust-control is required to build the Checkbox peer")
     if "units" in families and not args.units_receipt and not args.rust_control:
         parser.error("--rust-control is required to run units")
     if args.weekly_units and (not args.units_receipt or families != ["units"]):

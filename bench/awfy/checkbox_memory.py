@@ -67,7 +67,7 @@ def collect(args, work):
     hashes = receipt.release_tools(artifacts)
     prepared = prepare_checkbox(work, artifacts, build.capped_env(work, "8G", "2") | {
         "LD_LIBRARY_PATH": str(build.llvm_path() / "lib"),
-    }, wire_tools=args.wire_tools)
+    }, rust_control=args.rust_control, wire_tools=args.wire_tools)
     _, executable, _, wants, tools = prepared
     report = {
         **hashes,
@@ -111,7 +111,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=lambda path: Path(path).resolve())
     parser.add_argument("--artifacts", type=Path, required=True)
-    parser.add_argument("--wire-tools", type=lambda path: Path(path).resolve(), help="prebuilt wire release directory")
+    peer = parser.add_mutually_exclusive_group(required=True)
+    peer.add_argument("--rust-control", type=lambda path: Path(path).resolve(), help="offline peer source root")
+    peer.add_argument("--wire-tools", type=lambda path: Path(path).resolve(), help="prebuilt wire release directory")
     parser.add_argument("--mode", nargs="+", choices=MODES, default=MODES)
     parser.add_argument("--clients", type=positive_int, nargs="+", default=POINTS)
     add_cpu_sets(parser)

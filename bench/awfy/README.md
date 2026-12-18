@@ -206,8 +206,9 @@ reuse their own cold application state. Cargo primes dependencies before
 measurement and clears application artifacts. Goose performs a full build
 or check for the edit.
 
-For a live Units run, pass the offline control root containing
-`bench/units/rust` at Hirsel revision `1163d25ed7fd1151459fc48aa21dac0392a6eb7f`.
+Pass the offline control root containing `bench/wire` for Checkbox. For live Units,
+extract all three [Units controls](../units/README.md) into that root at Hirsel
+revision `1163d25ed7fd1151459fc48aa21dac0392a6eb7f`.
 The units owner runs outside the board's lock holds. Supply
 `--units-receipt /path/to/fair.json` with the producer's raw pair and trial
 files beside it. The board requires a full same-revision export with the

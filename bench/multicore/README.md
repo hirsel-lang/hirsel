@@ -211,6 +211,7 @@ taskset -c "$build_cpus" python3 tools/buck2/prepare.py
 taskset -c "$build_cpus" .buck2/bin/buck2 build -j2 \
   --target-platforms //tools/buck2:release --show-full-output \
   //:hirsel-cli-bin-hirsel //:hirsel-core-rt-archives
+git archive 1163d25ed7fd1151459fc48aa21dac0392a6eb7f bench/wire | tar -x -C "$control"
 taskset -c "$build_cpus" ./bench/multicore/build.py --regimes --rust-control "$control" \
   --out "$benchmark_bins" --hirsel "$release_driver" --runtime "$shipping_archive" --go "$go"
 
