@@ -158,16 +158,20 @@ class _Issuer:
         self.serial = self.boot = 0
         self.path_gen = 1
         self.pending = self.local = None
-        self.closed = self.lost = self.written = self.sent = False
+        self.connected = self.closed = self.lost = self.written = self.sent = False
 
     def observe(self, ctx, key, tag, data):
-        if tag == 'Connected':
+        if tag == 'Bound':
             if self.local is not None or data.keys() != {'local'}:
                 raise ValueError('missing or duplicate endpoint binding')
             _endpoint(ctx, data['local'], ('client',))
             self.local = data['local']
         elif self.local is None:
             raise ValueError('missing endpoint binding')
+        elif tag == 'Connected':
+            if self.connected or self.closed or self.lost or data != {'local': self.local}:
+                raise ValueError('stale or changed endpoint binding')
+            self.connected = True
         elif tag in ('Moved', 'Lost'):
             _fields(data, 'path_id path_gen')
             if self.lost or data['path_gen'] != self.path_gen + (tag == 'Moved'):
@@ -217,7 +221,7 @@ class _Issuer:
         hub = _endpoint(ctx, data['leg'], HUBS)
         self.written = True
         if count:
-            self.sent = True
+            self.sent |= self.connected
             port = ctx.hosts['client']['port']
             route = {'from': 'client', 'to': hub, 'ports': [port, ctx.hosts[hub]['port']]}
             return dict(route=route, switch=ctx.prefix + '-sw', actual_send=dict(port=port, datagrams=count))
@@ -226,7 +230,8 @@ class _Issuer:
 def network(ctx, phase):
     """Read flushed client-network JSON lines {context, conn_gen, event, data}.
 
-    Connected projects the winning endpoint and its udp_local_addr. Moved/Lost
+    Bound precedes guarded handshake traffic. Connected confirms the same
+    socket after the endpoint proves its pinned identity. Moved/Lost
     project path_id and path_gen. The other four events carry the issuer's
     records verbatim, using the outcome tag for LegWrite. No grant is inferred.
     """
@@ -254,7 +259,7 @@ def network(ctx, phase):
                 if key not in ctx._issuers:
                     ctx._issuers[key] = _Issuer()
                 issuer = ctx._issuers[key]
-                if issuer.local is None and (event['event'] != 'Connected' or not event['data'].get('local')):
+                if issuer.local is None and (event['event'] != 'Bound' or not event['data'].get('local')):
                     records.append(dict(entry, observation='packet_path', kind='open', outcome='open',
                                         detail=dict(reason='missing client endpoint binding')))
                     continue
@@ -273,7 +278,7 @@ def network(ctx, phase):
         elif any(i.pending or not i.closed for i in issuers):
             reason = 'missing LegWrite, SendResult or ShutdownBegun'
         elif not any(i.sent for i in issuers):
-            reason = 'no accepted datagram in client LegWrite'
+            reason = 'no accepted datagram after an authenticated connection'
         if reason:
             records.append(dict(entry, observation='packet_path', kind='open', outcome='open',
                                 detail=dict(reason=reason)))

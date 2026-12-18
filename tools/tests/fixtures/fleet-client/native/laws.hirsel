@@ -1,0 +1,167 @@
+type Listener: send {
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    expected: Bytes,
+    info: Sender[(Addr, Bytes)],
+}
+
+fn listener(take job: Listener) waits {
+    let (socket, addr) = result.unwrap(host.udp_bind(job.net, std.net.localhost(0), options()))
+    let mut sock = take socket
+    let mut ep = result.unwrap(iroh.create(job.random, iroh.edge.ALPN))
+    result.unwrap(iroh.allow(mut ep, job.expected))
+    result.unwrap(channel.send(job.info, (addr, iroh.id(ep))))
+    accept_wire(mut ep, mut sock, job.clock, job.tasks, job.expected, std.net.localhost(0).ip)
+}
+
+@test
+fn native_wire(net: Net, clock: Clock, random: Random, tasks: Tasks, out: Stdout) waits {
+    let ep = result.unwrap(iroh.create(random, iroh.edge.ALPN))
+    let (info, address): (Sender[(Addr, Bytes)], Receiver[(Addr, Bytes)]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 67108864,
+        Listener(net, clock, random, tasks, expected: iroh.id(ep), info: take info),
+        listener,
+    )
+    let (peer, pin) = result.unwrap(channel.receive(address))
+    let b = binding(clock, peer, pin)
+    let (route, requests) = result.unwrap(route(b))
+    let client = task.spawn(
+        tasks,
+        bytes 134217728,
+        OpenJob(route: take route, tasks, clock, random),
+        open_client,
+    )
+    let due = host.mono_ns(clock) + 6000000000
+    let request = result.unwrap(conn.receive_until(requests, At(clock, due)))
+    let acquire: scoped[view] fn(
+        path_driver.Scope,
+        u64,
+    ) -> Option[()] waits = scoped fn(s: path_driver.Scope, size: u64) -> Option[()] waits {
+        if s == b.scope && size > 0 && size <= b.reserved {
+            Some(())
+        } else {
+            None
+        }
+    }
+    result
+        .unwrap(serve_on(
+        take ep,
+        net,
+        clock,
+        out,
+        std.net.localhost(0),
+        b,
+        take request,
+        due,
+        acquire,
+    ))
+    assert(result.unwrap(task.join(take client)))
+    match task.join(take server) {
+        Ok(()) => (),
+        Error(Failed(causes)) => {
+            for cause in causes {
+                if let Fail(detail) = cause.kind {
+                    fail(string.from(detail))
+                }
+            }
+            fail("listener failed")
+        },
+        Error(_) => fail("listener cancelled"),
+    }
+}
+
+@test
+fn guard_denies_before_socket_write(
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    out: Stdout,
+) waits {
+    let ep = result.unwrap(iroh.create(random, iroh.edge.ALPN))
+    let remote = result.unwrap(iroh.create(random, iroh.edge.ALPN))
+    let (sock, peer) = result.unwrap(host.udp_bind(net, std.net.localhost(0), options()))
+    let mut receiver = take sock
+    let b = binding(clock, peer, iroh.id(remote))
+    let (route, requests) = result.unwrap(route(b))
+    let client = task.spawn(
+        tasks,
+        bytes 134217728,
+        OpenJob(route: take route, tasks, clock, random),
+        open_client,
+    )
+    let due = host.mono_ns(clock) + 6000000000
+    let request = result.unwrap(conn.receive_until(requests, At(clock, due)))
+    let revoked: scoped[view] fn(
+        path_driver.Scope,
+        u64,
+    ) -> Option[()] waits = scoped fn(_s: path_driver.Scope, _size: u64) -> Option[()] waits {
+        None
+    }
+    let Error(
+        Unsent,
+    ) = serve_on(
+        take ep,
+        net,
+        clock,
+        out,
+        std.net.localhost(0),
+        b,
+        take request,
+        due,
+        revoked,
+    ) else {
+        fail("withdrawn grant issued a write")
+    }
+    assert(!result.unwrap(task.join(take client)))
+    let mut buf: Bytes = list.with_capacity(2048)
+    let mut rx: List[UdpPacket] = list.with_capacity(1)
+    let Error(
+        TimedOut,
+    ) = host.udp_recv(
+        mut receiver,
+        mut buf,
+        mut rx,
+        At(clock, host.mono_ns(clock) + 10000000),
+    ) else {
+        fail("receiver observed a datagram")
+    }
+}
+
+@test
+fn wrong_target_before_lease(
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    out: Stdout,
+) waits {
+    let ep = result.unwrap(iroh.create(random, iroh.edge.ALPN))
+    let peer = result.unwrap(iroh.create(random, iroh.edge.ALPN))
+    let mut b = binding(clock, Addr(ip: V4(10, 77, 0, 1), port: 7339), iroh.id(peer))
+    let (route, requests) = result.unwrap(route(b))
+    let client = task.spawn(
+        tasks,
+        bytes 134217728,
+        OpenJob(route: take route, tasks, clock, random),
+        open_client,
+    )
+    let due = host.mono_ns(clock) + 6000000000
+    let request = result.unwrap(conn.receive_until(requests, At(clock, due)))
+    let other = result.unwrap(iroh.create(random, iroh.edge.ALPN))
+    b.pin = iroh.id(other)
+    let never: scoped[view] fn(
+        path_driver.Scope,
+        u64,
+    ) -> Option[()] waits = scoped fn(_s: path_driver.Scope, _size: u64) -> Option[()] waits {
+        fail("foreign target requested a lease")
+    }
+    let Error(BindingMismatch) = serve(take ep, net, clock, out, b, take request, due, never) else {
+        fail("foreign target reached the socket")
+    }
+    assert(!result.unwrap(task.join(take client)))
+}

@@ -1,0 +1,190 @@
+// Isolated fixture only. No application rights and no persisted pairing.
+fn binding(clock: Clock, peer: Addr, pin: Bytes) -> Binding {
+    let now = std.clock.boot_ns(clock)
+    Binding(
+        scope: path_driver.Scope(
+            context: 3,
+            path_id: 0,
+            leg_id: 4,
+            grant_epoch: 7,
+            purpose: 2,
+            transfer_id: 8,
+            session_id: 9,
+            path_gen: 1,
+            conn_gen: 10,
+            reservation_id: 11,
+        ),
+        peer,
+        local_port: 7340,
+        pin: clone(pin),
+        pairing: b"synthetic",
+        first_send: now,
+        expires: now + 10000000000,
+        reserved: 1048576,
+    )
+}
+
+type OpenJob: send {
+    route: runner.wire_client.Route,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+}
+
+fn open_client(take job: OpenJob) -> bool waits {
+    let OpenJob(route: take r, tasks, clock, random) = take job
+    let opened = client.connect(client.Environment(tasks, clock, random), r, None)
+    let Ok(take client) = take opened else {
+        return false
+    }
+    let who = place_sdk.place.resume_at(client)
+    assert(who.caller.subject == b"native")
+    place_sdk.place.close(take client)
+    true
+}
+
+fn welcome(take job: (std.wsock.Dial, Clock)) waits {
+    let (take dial, clock) = take job
+    let config = std.wsock.defaults(std.http_origin.native_origin())
+    let pool = result.unwrap(std.wsock.pending(config))
+    let slot = option.unwrap(result.unwrap(std.wsock.acquire(pool)))
+    let std.wsock.Upgraded(
+        reader: take incoming,
+        writer: take outgoing,
+        pending: take opening,
+        ..,
+    ) = result.unwrap(std.wsock.local_server(take dial, take slot, config, clock))
+    let mut input = take incoming
+    let mut writer = take outgoing
+    let mut out = result.unwrap(std.wsock.outbound(Server, config, None))
+    let Hello(
+        take wants,
+        _,
+        None,
+        _,
+    ) = result
+        .unwrap(runner.wire_client.receive(
+        mut input,
+        mut writer,
+        mut out,
+        clock,
+        At(clock, host.mono_ns(clock) + 5000000000),
+    )) else {
+        fail("missing Wire Hello")
+    }
+    let expected = runner.wire_client.wants(place_sdk.place.entry_keys())
+    assert(list.len(wants) == 1 && list.len(expected) == 1)
+    assert(wants[0].identity == expected[0].identity)
+    assert(wants[0].args_fp == expected[0].args_fp && wants[0].result_fp == expected[0].result_fp)
+    let Some(Recovered) = wants[0].recovery else {
+        fail("expected recovered work")
+    }
+    std.wsock.hello_accepted(take opening)
+    let frame: runner.Frame = Welcome(
+        store.Caller(issuer: 2, subject: b"native"),
+        1,
+        runner.CallCredit(calls: 0, byte_count: 0, share_calls: 0, share_bytes: 0),
+        65536,
+        65536,
+        b"",
+        "native",
+        1048576,
+        1,
+        10000,
+        store.StoreId(hi: 44, lo: 23),
+        7,
+        runner.QueueLimits(item_bytes: 4096, positions: 64, retained_bytes: 16777216),
+    )
+    let placed: runner.Frame = Placed(Ready(0u32))
+    for reply in [take frame, take placed] {
+        let mut buf: Bytes = list.new()
+        result
+            .unwrap(std.codec.encode(
+            (std.codec.of() : std.codec.Codec[runner.Frame]),
+            mut buf,
+            reply,
+        ))
+        result.unwrap(runner.wire_client.send(mut writer, mut out, 2, buf, clock))
+    }
+    let Ok(
+        Closed(_),
+    ) = std.wsock.read(mut input, At(clock, host.mono_ns(clock) + 5000000000)) else {
+        fail("missing Wire close")
+    }
+}
+
+fn current(
+    expected: Bytes,
+    peer: Bytes,
+    pairing: Bytes,
+    field: Bytes,
+) -> Option[iroh.edge.Selection] waits {
+    if peer != expected || pairing != b"synthetic" || list.len(field) != 0 {
+        return None
+    }
+    Some((clone(b"isolated"), iroh.digest(b"hello")))
+}
+
+fn accept_wire(
+    mut ep: iroh.Endpoint,
+    mut sock: UdpSocket,
+    clock: Clock,
+    tasks: Tasks,
+    expected: Bytes,
+    client_ip: Ip,
+) waits {
+    let due = host.mono_ns(clock) + 7000000000
+    let mut events: List[quic.Event] = list.new()
+    let mut incoming: Option[iroh.edge.Incoming] = None
+    let mut routes = iroh.edge.Routes(direct: list.new(), relay: None)
+    let mut finished = false
+    let mut worker: Option[Task[()]] = None
+    while host.mono_ns(clock) < due {
+        list.clear(mut events)
+        result
+            .unwrap(iroh.drive(mut ep, clock, mut sock, mut events, host.mono_ns(clock) + 1000000))
+        for event in events {
+            if let Opened(c: c, s: s, ..) = event {
+                assert(iroh.peer(ep, c) == Some(clone(expected)))
+                assert(option.is_none(incoming))
+                let peer = option.unwrap(iroh.route(ep, c))
+                assert(peer.ip == client_ip)
+                list.push(mut routes.direct, peer)
+                incoming = Some(result.unwrap(iroh.edge.incoming(ep, c, s, due)))
+            }
+        }
+        if let Some(mut pending) = incoming {
+            match result
+                .unwrap(iroh.edge.incoming_step(
+                mut ep,
+                mut pending,
+                routes,
+                host.mono_ns(clock),
+                expected,
+                current,
+            )) {
+                Offer(take offer) => {
+                    assert(offer.path == Direct && option.is_none(worker))
+                    let iroh.edge.Opening(dial: take request, ..) = take offer
+                    worker = Some(task.spawn(tasks, bytes 8388608, (take request, clock), welcome))
+                },
+                Finished => {
+                    // The edge just queued its FIN. Commit it before dropping the endpoint.
+                    result
+                        .unwrap(iroh.drive(
+                        mut ep,
+                        clock,
+                        mut sock,
+                        mut events,
+                        host.mono_ns(clock) + 1000000,
+                    ))
+                    finished = true
+                    break
+                },
+                Pending => (),
+            }
+        }
+    }
+    assert(finished)
+    result.unwrap(task.join(option.unwrap(take worker)))
+}

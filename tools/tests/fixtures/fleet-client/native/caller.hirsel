@@ -1,0 +1,305 @@
+/// A single owner supplies one admitted direct route, a fresh endpoint and a
+/// reservation. Only acquire can lease a write. Neither a dial nor its pin
+/// grants authority to use a service.
+pub type Binding {
+    scope: path_driver.Scope,
+    peer: Addr,
+    local_port: u16,
+    pin: Bytes,
+    pairing: Bytes,
+    first_send: u64,
+    expires: u64,
+    reserved: u64,
+}
+
+pub type Stop = BindingMismatch | Deadline | Transport | Trace | Unsent | Closed
+
+fn valid_target(b: Binding) -> bool {
+    list.len(b.pin) == iroh.ID_BYTES
+        && list.len(b.pairing) > 0
+        && list.len(b.pairing) <= std.wsock.DIAL_CREDENTIAL_MAX
+}
+
+pub fn route(
+    b: Binding,
+) -> Result[(runner.wire_client.Route, Inbox[runner.wire_client.IrohDial]), Stop] {
+    if !valid_target(b) {
+        return Error(BindingMismatch)
+    }
+    let (port, inbox) = iroh.edge.dials(1) ?=> |_| Transport
+    Ok((Iroh(take port, clone(b.pin), clone(b.pairing)), take inbox))
+}
+
+fn options() -> UdpOptions {
+    iroh.udp_options(
+        UdpOptions(
+            slots: 64,
+            slot_bytes: 2048,
+            recv_bytes: 0,
+            send_bytes: 0,
+            busy_poll_us: 0,
+            stamps: None,
+        ),
+        iroh.defaults().max_mtu,
+    )
+}
+
+type Session {
+    endpoint: iroh.Endpoint,
+    handle: quic.ConnectionHandle,
+    socket: UdpSocket,
+    local: Addr,
+    guard: path_driver.Guard,
+    intent: u64,
+    request: Option[runner.wire_client.IrohDial],
+    stream: Option[iroh.edge.Outgoing],
+    routes: iroh.edge.Routes,
+    events: List[quic.Event],
+    buf: Bytes,
+    packets: List[UdpPacket],
+    data: Bytes,
+    tx: List[quic.Output],
+    clock: Clock,
+    out: Stdout,
+}
+
+fn transmit[G](
+    mut x: Session,
+    b: Binding,
+    due: u64,
+    acquire: scoped[view] fn(path_driver.Scope, u64) -> Option[G] waits,
+) -> Result[u64, Stop] waits {
+    let now = host.mono_ns(x.clock)
+    list.clear(mut x.data)
+    list.clear(mut x.tx)
+    let (next, origins) = iroh.transmit_with_origins(mut x.endpoint, now, mut x.data, mut x.tx)
+    let mut wake = match next {
+        Some(at) => order.min(at, due),
+        None => due,
+    }
+    if list.len(x.tx) != list.len(origins) {
+        iroh.committed(mut x.endpoint, now, 0)
+        return Error(BindingMismatch)
+    }
+    let mut batch: List[UdpTx] = list.with_capacity(path_driver.BATCH)
+    let mut paced = false
+    for i in 0u64 .. list.len(x.tx) {
+        if let Transmit(to: to, at: at, len: size, ecn: ecn, send_at: send_at) = x.tx[i] {
+            if origins[i] != ConnectionPacket(x.handle) || to != b.peer {
+                iroh.committed(mut x.endpoint, now, 0)
+                return Error(BindingMismatch)
+            }
+            if !paced && send_at > now {
+                wake = order.min(wake, send_at)
+                paced = true
+            } else if !paced {
+                list.push(mut batch, UdpTx(to, at, len: size, ecn, dscp: 0))
+            }
+        } else if origins[i] != WakeTimer {
+            iroh.committed(mut x.endpoint, now, 0)
+            return Error(BindingMismatch)
+        }
+    }
+    if list.len(batch) == 0 {
+        iroh.committed(mut x.endpoint, now, 0)
+        return Ok(wake)
+    }
+    x.intent += 1
+    match path_driver.send(
+        mut x.guard,
+        mut x.socket,
+        x.clock,
+        b.scope,
+        x.intent,
+        x.data,
+        batch,
+        At(x.clock, due),
+        acquire,
+    ) {
+        Error(refused) => {
+            iroh.committed(mut x.endpoint, now, 0)
+            result_record(x.out, b.scope, refused)?
+            Error(Unsent)
+        },
+        Ok(take w) => {
+            iroh.committed(mut x.endpoint, host.mono_ns(x.clock), w.datagrams)
+            let a = path_driver.pending(x.guard) ?=> |_| Trace
+            let result = path_driver.finish(mut x.guard, x.intent, w.admission) ?=> |_| Trace
+            write_records(x.out, a, w)?
+            result_record(x.out, b.scope, result)?
+            if let Failed(_) = w.outcome {
+                return Error(Transport)
+            }
+            Ok(now)
+        },
+    }
+}
+
+fn receive(mut x: Session, b: Binding, wake: u64) -> Result[(), Stop] waits {
+    list.clear(mut x.buf)
+    list.clear(mut x.packets)
+    match host.udp_recv(
+        mut x.socket,
+        mut x.buf,
+        mut x.packets,
+        At(x.clock, order.max(wake, host.mono_ns(x.clock) + 1)),
+    ) {
+        Error(TimedOut) => return Ok(()),
+        Error(_) => return Error(Transport),
+        Ok(_) => (),
+    }
+    let now = host.mono_ns(x.clock)
+    for p in x.packets {
+        let UdpPacket(peer, at, len, truncated, ecn, ..) = p
+        if !truncated && peer == b.peer {
+            iroh.deliver(mut x.endpoint, now, peer, ecn, mut x.buf, at, len, mut x.events)
+        }
+    }
+    Ok(())
+}
+
+fn drive[G](
+    mut x: Session,
+    b: Binding,
+    deadline: u64,
+    acquire: scoped[view] fn(path_driver.Scope, u64) -> Option[G] waits,
+) -> Result[(), Stop] waits {
+    let local = address(x.local)
+    record(x.out, b.scope, "Bound", "{\"local\":\(local)}")?
+    while true {
+        let now = host.mono_ns(x.clock)
+        if now >= deadline || std.clock.boot_ns(x.clock) >= b.expires {
+            return Error(Deadline)
+        }
+        iroh.tick(mut x.endpoint, now, mut x.events)
+        for event in x.events {
+            if let Closed(c, _) = event {
+                if c == x.handle {
+                    record(x.out, b.scope, "Lost", "{\"path_id\":0,\"path_gen\":1}")?
+                    return Error(Closed)
+                }
+            }
+            if let Connected(c: c, ..) = event {
+                if c != x.handle
+                    || iroh.peer(x.endpoint, c) != Some(clone(b.pin))
+                    || iroh.route(x.endpoint, c) != Some(b.peer) {
+                    return Error(BindingMismatch)
+                }
+                let request = replace(mut x.request, None) ?=> |_| BindingMismatch
+                record(x.out, b.scope, "Connected", "{\"local\":\(local)}")?
+                x
+                    .stream = Some(
+                    iroh.edge.begin(mut x.endpoint, c, x.routes, now, take request) ?=> |_| Closed,
+                )
+            }
+        }
+        list.clear(mut x.events)
+        let done = if let Some(mut stream) = x.stream {
+            iroh.edge.outgoing_step(mut x.endpoint, mut stream, x.routes, now) ?=> |_| Closed
+        } else {
+            false
+        }
+        let until = match x.request {
+            Some(request) => order.min(request.2, deadline),
+            None => deadline,
+        }
+        if now >= until {
+            return Error(Deadline)
+        }
+        let wake = transmit(mut x, b, until, acquire)?
+        if done {
+            return Ok(())
+        }
+        receive(mut x, b, order.min(wake, now + 1000000))?
+    }
+    Error(Deadline)
+}
+
+fn serve_on[G](
+    take endpoint: iroh.Endpoint,
+    net: Net,
+    clock: Clock,
+    out: Stdout,
+    local: Addr,
+    b: Binding,
+    take request: runner.wire_client.IrohDial,
+    deadline: u64,
+    acquire: scoped[view] fn(path_driver.Scope, u64) -> Option[G] waits,
+) -> Result[(), Stop] waits {
+    let now = host.mono_ns(clock)
+    if !valid_target(b)
+        || iroh.alpn(endpoint) != iroh.edge.ALPN
+        || iroh.connections(endpoint) != 0
+        || b.scope.path_id != 0
+        || b.scope.path_gen != 1
+        || b.peer.port == 0
+        || request.0 != b.pin
+        || request.1 != b.pairing
+        || request.2 <= now
+        || b.first_send > std.clock.boot_ns(clock)
+        || b.first_send >= b.expires
+        || b.expires <= std.clock.boot_ns(clock)
+        || deadline <= now {
+        return Error(BindingMismatch)
+    }
+    let (socket, bound) = host.udp_bind(net, local, options()) ?=> |_| Transport
+    let observed = host.udp_local_addr(socket) ?=> |_| Transport
+    if observed != bound
+        || observed.ip != local.ip
+        || observed.port == 0
+        || (local.port != 0 && observed.port != local.port) {
+        return Error(BindingMismatch)
+    }
+    let mut ep = take endpoint
+    let handle = iroh.dial(mut ep, now, b.peer, b.pin) ?=> |_| Transport
+    let mut x = Session(
+        endpoint: take ep,
+        handle,
+        socket: take socket,
+        local: observed,
+        guard: path_driver.guard(b.scope, b.peer, b.first_send, b.expires, b.reserved),
+        intent: 0,
+        request: Some(take request),
+        stream: None,
+        buf: list.with_capacity(64 * 2048),
+        packets: list.with_capacity(64),
+        data: list.with_capacity(path_driver.BATCH * int.widen(iroh.defaults().max_mtu)),
+        tx: list.with_capacity(path_driver.BATCH),
+        routes: iroh.edge.Routes(direct: [b.peer], relay: None),
+        events: list.new(),
+        clock,
+        out,
+    )
+    let result = drive(mut x, b, deadline, acquire)
+    if let Some(close) = path_driver.shutdown(mut x.guard, b.scope.session_id, b.scope.conn_gen) {
+        shutdown_record(out, b.scope, close)?
+    }
+    take result
+}
+
+/// No wildcard bind, relay, discovery or fallback. A reconnect needs a new binding.
+pub fn serve[G](
+    take endpoint: iroh.Endpoint,
+    net: Net,
+    clock: Clock,
+    out: Stdout,
+    b: Binding,
+    take request: runner.wire_client.IrohDial,
+    deadline: u64,
+    acquire: scoped[view] fn(path_driver.Scope, u64) -> Option[G] waits,
+) -> Result[(), Stop] waits {
+    if b.local_port == 0 || (b.peer.ip != V4(10, 77, 0, 1) && b.peer.ip != V4(10, 77, 0, 2)) {
+        return Error(BindingMismatch)
+    }
+    serve_on(
+        take endpoint,
+        net,
+        clock,
+        out,
+        Addr(ip: V4(10, 77, 0, 3), port: b.local_port),
+        b,
+        take request,
+        deadline,
+        acquire,
+    )
+}

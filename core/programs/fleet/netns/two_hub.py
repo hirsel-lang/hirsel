@@ -3,10 +3,12 @@
 
 two_hub.py run OUT [--timeout S] [--memory 2G]
 two_hub.py selftest OUT
+two_hub.py selftest OUT --case native --native-probe EXE
 
 `run` drives the receipt's section 6 and P3 session through the owner hooks
 in observers.py and writes OUT/records.jsonl and OUT/summary.json. It reports
-OPEN for every observation whose owner hook is still a stub. `selftest`
+OPEN for every observation whose owner hook is still a stub. The native
+selftest uses synthetic Wire peers. The default selftest
 builds the same namespaces with no Hirsel workload: once on the success path,
 once killed by SIGTERM with processes live. It checks that the switch
 counters see the traffic and that cleanup leaves no namespace, process or host
@@ -265,11 +267,12 @@ def check_network(fixture, log):
     log.write_text('client-ready session\nclient-answer {}\n')
     if observers.network(ctx, 'collect')[0]['kind'] != 'open':
         raise AssertionError('client barrier or answer supplied a packet path')
+    emit('Bound', local=dict(ip='10.77.0.3', port=50000))
     emit('Connected', local=dict(ip='10.77.0.3', port=50000))
     emit('SendResult', intent=11, admission=None)
     emit('WriteAdmitted', id=1, intent=12, scope=scope, bytes=300, boot_time=9)
     before = observers.network(ctx, 'work')
-    if len(before) != 3 or any(r['observation'] for r in before):
+    if len(before) != 4 or any(r['observation'] for r in before):
         raise AssertionError(before)
     emit('ShutdownBegun', session_id=7, conn_gen=8, pending_admitted=1)
     emit('LegWrite', scope=scope, admission=1, leg=dict(ip='10.77.0.2', port=7339),
@@ -291,7 +294,26 @@ def check_network(fixture, log):
     else:
         raise AssertionError('admitted after shutdown')
     observers.network(ctx, 'launch')
-    emit('Connected', local=dict(ip='0.0.0.0', port=50000))
+    emit('Bound', local=dict(ip='10.77.0.3', port=50000))
+    emit('WriteAdmitted', id=1, intent=1, scope=scope, bytes=1200, boot_time=9)
+    emit('LegWrite', scope=scope, admission=1, leg=dict(ip='10.77.0.1', port=7339),
+         attempted=1200, written=1200, datagrams=1, outcome='Complete')
+    emit('SendResult', intent=1, admission=1)
+    emit('ShutdownBegun', session_id=7, conn_gen=8, pending_admitted=0)
+    if observers.network(ctx, 'collect')[-1]['kind'] != 'open':
+        raise AssertionError('unauthenticated handshake established a session')
+    observers.network(ctx, 'launch')
+    emit('Bound', local=dict(ip='10.77.0.3', port=50000))
+    emit('Connected', local=dict(ip='10.77.0.3', port=50001))
+    try:
+        observers.network(ctx, 'session')
+    except ValueError as error:
+        if 'changed endpoint' not in str(error):
+            raise
+    else:
+        raise AssertionError('the endpoint changed sockets')
+    observers.network(ctx, 'launch')
+    emit('Bound', local=dict(ip='0.0.0.0', port=50000))
     try:
         observers.network(ctx, 'session')
     except ValueError as error:
@@ -299,6 +321,53 @@ def check_network(fixture, log):
             raise
     else:
         raise AssertionError('wildcard bind supplied an endpoint')
+
+
+def native_probe(fixture, executable):
+    """Network control only. The two listeners are synthetic Wire peers, not launchers."""
+    peers = {host: fixture.spawn(host, [executable, host], phased=True) for host in HOSTS}
+    client = peers['client']
+    observers.network(fixture, 'launch')
+    counts = {}
+    for host in ('hub-a', 'hub-b'):
+        # Exchange only fresh public IDs, directly between private pipes.
+        peer = peers[host]
+        for src, dst in ((peer, client), (client, peer)):
+            pin = src.stdout.read(32)
+            if len(pin) != 32:
+                raise RuntimeError(f'missing endpoint ID for {host}')
+            dst.stdin.write(pin)
+            dst.stdin.flush()
+        with fixture.log('client').open('ab') as log:
+            for line in client.stdout:
+                log.write(line)
+                if line == f'client-ready {host}\n'.encode():
+                    break
+            else:
+                raise RuntimeError(f'client did not complete {host}')
+        if peer.wait() or peer.stdout.read():
+            raise RuntimeError(f'{host} failed its Wire exchange')
+        counts[host] = 0
+        for record in observers.network(fixture, host):
+            fixture.record(host, observers.NETWORK, **record)
+            if record['observation'] == 'packet_path':
+                detail = record['detail']
+                if detail['route']['to'] != host or detail['data']['leg']['port'] != 7339:
+                    raise AssertionError(detail)
+                counts[host] += detail['actual_send']['datagrams']
+    if client.wait() or client.stdout.read():
+        raise RuntimeError('client did not exit cleanly')
+    for record in observers.network(fixture, 'collect'):
+        fixture.record('collect', observers.NETWORK, **record)
+    fixture.counters('collect')
+    verdict = evaluate(fixture.records)['packet_path']
+    carried = {r['host'] for r in fixture.records if r['kind'] == 'counter'
+               and r['detail']['rx_packets'] and r['detail']['tx_packets']}
+    if (verdict['status'] != 'PASS' or carried != set(HOSTS) or not all(counts.values())
+            or len(fixture._issuers) != 2 or not all(i.sent and i.connected and i.closed
+                                                    for i in fixture._issuers.values())):
+        raise AssertionError((verdict, carried, counts))
+    return dict(verdict, datagrams=counts)
 
 
 def fixture_run(out, timeout, memory, body):
@@ -344,6 +413,12 @@ def check_open_receipt():
 
 def selftest(args):
     check_open_receipt()
+    if args.case == 'native':
+        path, error, prefix, left = fixture_run(
+            args.out / 'native', 20, '512M', lambda fixture: native_probe(fixture, args.native_probe.resolve()))
+        print(json.dumps(dict(case='native', prefix=prefix, packet_path=path,
+                              error=repr(error) if error else None, residue=left)))
+        return 0 if path and not error and not any(left.values()) else 2
     if args.case == 'success':
         _, error, prefix, left = fixture_run(args.out / 'success', 20, '256M', probe)
         print(json.dumps(dict(case='success', prefix=prefix, error=repr(error) if error else None, residue=left)))
@@ -384,8 +459,11 @@ def main():
     r.add_argument('--memory', default='2G')
     s = modes.add_parser('selftest')
     s.add_argument('out', type=Path)
-    s.add_argument('--case', choices=['all', 'success', 'signal'], default='all')
+    s.add_argument('--case', choices=['all', 'success', 'signal', 'native'], default='all')
+    s.add_argument('--native-probe', type=Path)
     args = parser.parse_args()
+    if args.mode == 'selftest' and (args.case == 'native') != bool(args.native_probe):
+        parser.error('--case native and --native-probe must be supplied together')
     args.out = args.out.resolve()
     if 'HIRSEL_CAPPED_SLOT' not in os.environ:
         env = dict(os.environ, HIRSEL_MEMORY_LIMIT=os.environ.get('HIRSEL_MEMORY_LIMIT', '8G'))

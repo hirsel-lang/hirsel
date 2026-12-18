@@ -48,3 +48,46 @@ The client writes a `client-attempt` JSON line before each call and a
 `client-answer` only for a terminal application reply. A barrier establishes
 ordering only. The holder supplies independent session and reconnect decisions,
 and Store rows establish application.
+
+## Direct Wire control
+
+The native caller accepts an owner-provided endpoint, paired target, direct
+address, reservation and lease callback. For each of the two bindings call
+`native.route`, pass the routes to `client.run_iroh` and serve the corresponding
+inboxes concurrently. Each dial needs a fresh `native.serve` call with a current
+binding, a fresh endpoint and a monotonic deadline. Select distinct client ports
+for simultaneous sockets. The callback must keep the scoped lease alive through
+the write. Neither the route nor the SDK supplies a grant.
+
+The standalone network control uses the generated holder SDK and two synthetic
+Wire listeners with no call credit. It exchanges fresh public IDs through pipes,
+checks the requested recovered entry, opens each session, then closes it. The
+listeners have no holder or Store. The test only measures transport. Its
+synthetic bindings must never be used for the launcher run.
+
+Use a local Iroh checkout containing the commit pinned in `native/stage.py`,
+the matching generated SDK directory and a fresh workspace path. Run from the
+repository root. Here `hirsel` denotes the matching CLI with its libraries and
+runtime available.
+
+```sh
+python3 tools/tests/fixtures/fleet-client/native/stage.py "$IROH" "$BUILD/workspace/place_sdk" "$WS"
+hirsel lock "$WS" --offline --package-store "$PWD/core/vendor"
+hirsel build "$WS/native" --offline --frozen --package-store "$PWD/core/vendor" \
+  --backend cranelift --entry local/fleet_native@1/native/main \
+  --grant Clock --grant Random --grant Tasks --grant Stdin --grant Stdout \
+  --grant 'Net=UdpBind 10.77.0.3/32 7340-7340;UdpBind 10.77.0.1/32 7339-7339;UdpBind 10.77.0.2/32 7339-7339;UdpSend 10.77.0.1/32 7339-7339;UdpSend 10.77.0.2/32 7339-7339;UdpSend 10.77.0.3/32 7340-7340' \
+  -o "$WS/wire-probe"
+python3 core/programs/fleet/netns/two_hub.py selftest "$OUT" --case native --native-probe "$WS/wire-probe"
+```
+
+Look in `$OUT/native/records.jsonl`. A `Bound` row records the actual socket
+before the handshake. `Connected` confirms the pinned peer on that socket.
+Only accepted datagrams in `LegWrite` count as sends. A handshake alone leaves
+the path open. Switch counters independently identify the active ports.
+
+Run `python3 core/programs/fleet/netns/two_hub.py run "$STAGED_OUT"` for the
+two launchers. The executable built by `build.py` still takes the TLS arguments
+above. Native launcher coverage requires the receiving Wire service and the
+owner's scoped bindings, including withdrawal, in the staged client and Hubs.
+Keep the kit, holder, identity checks and independent receipt in place.
