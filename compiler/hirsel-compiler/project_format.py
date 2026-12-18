@@ -10,6 +10,10 @@ def main():
     groups = [
         ("ADDRESS_CLASS", [(core, "core", "AddressClass")]),
         ("NET_CLASS", [(core, "net", "class V4_CLASSES class_v4")]),
+        ("TLS_TYPES", [(core, "tls", """
+            PskKind BinderKey BinderFinishedKey EarlyTraffic TicketKey EarlySecret ResumptionMaster
+            SendFailure TlsProfile Authentication PeerEvidence Validation CredentialAlgorithms
+        """)]),
         ("STRING_TYPES", [(core, "string", "IntegerField Utf8Error")]),
         ("UTF8_TAIL", [(core, "string", "utf8_tail")]),
         ("FORMAT_STRING", [(core, "string", """
