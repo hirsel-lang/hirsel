@@ -107,6 +107,7 @@ def traces():
     yield "FleetTopology", "Migration", "one-way-loss", {"accepted-as-delivered": 2}
     yield "FleetEvidence", "Answers", "watched-answers", {"timeout-votes": 14}
     yield "FleetTopology", "Pressure", "writer-pressure", {"retry-as-beat": 6}
+    yield "FleetTopology", "Selection", "path-selection", {"early-promotion": 30}
 
 
 def trace_rows(path):

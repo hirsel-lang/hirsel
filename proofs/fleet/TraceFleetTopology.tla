@@ -190,4 +190,77 @@ PressureRow ==
            /\ Row.state = <<"Ok", 2, 0, 0, "Stale", "Stale", refund, refund, 0, spent, 0>>
 
 PressureSpec == (Init /\ matched = 0) /\ [][Consume /\ PressureRow /\ UNCHANGED vars]_<<vars, matched>>
+
+\* Milliseconds plus residual nanoseconds, relative to validation. Each
+\* promotion time is the first eligible decision on the scripted inputs.
+Ms(n) == <<n, 0>>
+JustBefore(n) == <<n-1, 999999>>
+Measured(seed, at, path, rtt, ppm, losses) ==
+    LET eligible == <<4000, 2500, 2400, 16500, 25500, 2500>>[seed-1400]
+        mandatory == seed = 1402 /\ at = Ms(eligible + 15000)
+        move == IF mandatory THEN <<<<"Moved", 0, 3>>>>
+                ELSE IF at = Ms(eligible) THEN <<<<"Moved", path, 2>>>> ELSE <<>>
+    IN /\ Observed("Progress", <<seed, at, path, rtt, ppm, losses>>, move)
+       /\ Row.state = <<>>
+
+Sample(seed, at, path, rtt) == Measured(seed, at, path, rtt*1000000, 0, 0)
+StreamEcho(seed, bytes) ==
+    LET at == Row.event.value[2]
+        previous == TraceLog[matched]
+    IN /\ Observed("Echo", <<seed, at>>, <<>>)
+       /\ Len(previous.actions) = 1 /\ previous.actions[1][1] = "Moved"
+       /\ at[1] > previous.event.value[2][1] /\ at[2] \in 0..999999
+       /\ Row.state = <<bytes>>
+
+SelectionRow ==
+    LET i == matched
+    IN CASE i = 0 -> Sample(1401, Ms(0), 0, 20)
+    [] i \in 1..9 ->
+        Measured(1401, Ms(500*(i-1)), 1,
+                 IF i <= 2 THEN 40000000 ELSE IF i \in {4,6} THEN 14000001 ELSE 14000000, 0, 0)
+    [] i = 10 -> StreamEcho(1401, 4096)
+    [] i = 11 -> Sample(1402, Ms(0), 0, 20)
+    [] i \in 12..18 ->
+        LET at == CASE i = 17 -> JustBefore(2500) [] i = 18 -> Ms(2500) [] OTHER -> Ms(500*(i-12))
+        IN Measured(1402, at, 1, IF i < 15 THEN 19000000 ELSE 18999999, 0, 0)
+    [] i = 19 -> StreamEcho(1402, 4096)
+    [] i \in 20..21 -> Sample(1402, IF i = 20 THEN JustBefore(17500) ELSE Ms(17500), 0, 50)
+    [] i = 22 -> StreamEcho(1402, 8192) /\ Row.event.value[2] = <<17503, 145829>>
+    [] i = 23 -> Sample(1403, Ms(0), 0, 700)
+    [] i \in 24..25 -> Sample(1403, Ms(500*(i-24)), 1, 600)
+    [] i = 26 -> Observed("Short", <<1403, Ms(750), 1, 1199>>, <<"NoProgress">>) /\ Row.state = <<>>
+    [] i \in 27..31 ->
+        Sample(1403, <<Ms(1200), Ms(1700), Ms(2200), JustBefore(2400), Ms(2400)>>[i-26], 1, 600)
+    [] i = 32 -> Sample(1404, Ms(0), 0, 20)
+    [] i \in 33..34 -> Sample(1404, Ms(14500*(i-33)), 1, 10)
+    [] i = 35 -> Observed("Duplicate", <<1404, Ms(14500), 1>>, <<"Stale">>) /\ Row.state = <<>>
+    [] i = 36 -> Sample(1404, JustBefore(15000), 0, 20)
+    [] i \in 37..40 -> Sample(1404, Ms(15000+500*(i-37)), IF i = 37 THEN 1 ELSE 2, 10)
+    [] i = 41 -> StreamEcho(1404, 4096)
+    [] i = 42 -> Sample(1405, Ms(0), 0, 150)
+    [] i \in 43..58 ->
+        LET phase == (i-43) % 4
+        IN Measured(1405, Ms(500*(i-43)), 1, 10000000,
+                    IF phase = 1 THEN 100000 ELSE 99999, IF phase = 3 THEN 5 ELSE 4)
+    [] i = 59 -> Sample(1405, Ms(8000), 0, 20)
+    [] i \in 60..63 ->
+        Measured(1405, Ms(8000+500*(i-60)), 1, 10000000, <<3999,4001,3999,4000>>[i-59], 0)
+    [] i = 64 -> Observed("Expired", <<1405, Ms(24500), 1, Ms(9500)>>, <<"Stale">>) /\ Row.state = <<>>
+    [] i = 65 -> Sample(1405, Ms(24500), 0, 20)
+    [] i \in 66..68 -> Measured(1405, Ms(24500+500*(i-66)), 1, 10000000, 4000, 0)
+    [] i = 69 -> StreamEcho(1405, 4096)
+    [] i = 71 -> Observed("TransitEcho", 1406, <<>>) /\ Row.state = <<4096>>
+    [] i = 70 \/ i \in 72..81 ->
+        LET n == IF i = 70 THEN 1 ELSE i-70
+            us == <<0,33300,66600,133200,266400,532800,1065600,2131200,4131200,6131200,10000000>>[n]
+        IN /\ Observed("Attempt", <<1406, <<us \div 1000, (us % 1000)*1000>>>>, <<>>)
+           /\ Row.state = IF n <= 9 THEN <<n, n, 1200*n>> ELSE <<>>
+    [] i \in 82..90 ->
+        LET at == <<0,0,500,600,700,1000,1500,2000,2500>>[i-81]
+            incumbent == i \in {82,85,86,88}
+        IN Sample(1406, Ms(at), IF incumbent THEN 0 ELSE 1,
+                  IF i = 85 THEN 9 ELSE IF incumbent THEN 20 ELSE 10)
+    [] i = 91 -> StreamEcho(1406, 8192)
+
+SelectionSpec == (Init /\ matched = 0) /\ [][Consume /\ SelectionRow /\ UNCHANGED vars]_<<vars, matched>>
 =============================================================================
