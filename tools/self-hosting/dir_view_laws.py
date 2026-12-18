@@ -131,7 +131,8 @@ def probe(work):
     subprocess.run(["ld", "-r", "-b", "binary", "app", "-o", "app.o"], cwd=work, check=True)
     subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2", "-Wl,-z,noexecstack,--gc-sections",
                     "-Wa,-I," + str(HERE), ROOT / "tools/tests/dir-view-probe.s",
-                    ROOT / "tools/tests/dir-view.c", "app.o", "-o", "probe"], cwd=work, check=True)
+                    ROOT / "tools/tests/dir-view.c", HERE / "checker-files-x86_64.s",
+                    HERE / "checker-stat-x86_64.s", "app.o", "-o", "probe"], cwd=work, check=True)
     sandbox = work / "sandbox"
     sandbox.mkdir()
     proc = subprocess.run([work / "probe"], cwd=sandbox, env={}, stdin=subprocess.DEVNULL, capture_output=True)

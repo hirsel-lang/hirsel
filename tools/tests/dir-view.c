@@ -75,7 +75,51 @@ static int exists(const char *path) {
     return lstat(path, &st) == 0;
 }
 
+extern u64 probe_proof_root(const List *path, u64 rights);
+extern void probe_proof_dir(u64 result[3], u64 dir, const List *path);
+extern void probe_proof_regular(u64 result[3], u64 dir, const List *name);
+
+static void proof_reads(void) {
+    // The verified entry gets its own fresh registry. An outside fd is not a view.
+    int outside = open(".", O_PATH | O_DIRECTORY);
+    assert(outside >= 0);
+    assert(mkdir("scratch", 0700) == 0 && chdir("scratch") == 0);
+    assert(mkdir("inner", 0700) == 0);
+    int f = open("inner/value", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(f >= 0 && write(f, "X", 1) == 1 && close(f) == 0);
+    assert(link("inner/value", "../value") == 0);
+    assert(symlink("../value", "link") == 0);
+    assert(symlink("..", "out") == 0);
+    u64 d = probe_proof_root(&(List){".", 1, 1}, 0), r[3];
+    probe_proof_dir(r, d, &(List){"inner", 5, 5});
+    assert(!r[0] && (r[1] >> 32) == 1);
+    List value = {"value", 5, 5};
+    probe_proof_regular(r, r[1], &value);
+    assert(!r[0] && (r[1] >> 32) == 1);
+    char c = 0;
+    assert(read((int)r[1], &c, 1) == 1 && c == 'X' && close((int)r[1]) == 0);
+    probe_proof_regular(r, (u64)outside, &value);
+    assert(r[0] == 1 && r[1] == 1);
+    probe_proof_regular(r, d, &(List){"../value", 8, 8});
+    assert(r[0] == 1 && r[1] == 1);
+    probe_proof_regular(r, d, &(List){"link", 4, 4});
+    assert(r[0] == 1 && r[1] == 1);
+    probe_proof_regular(r, d, &(List){"inner", 5, 5});
+    assert(r[0] == 1 && r[1] == 1);
+    for (const char **p = (const char *[]){"..", "inner/../..", "/", "out", NULL}; *p; ++p) {
+        probe_proof_dir(r, d, &(List){*p, strlen(*p), strlen(*p)});
+        assert(r[0] == 1 && r[1] == 1);
+    }
+    u64 file, written;
+    assert(dir_view_create_executable(DYNAMIC_GRANT | 1, "x", 1, &file, &written) == -EACCES);
+}
+
 int main(void) {
+    pid_t proof = fork();
+    assert(proof >= 0);
+    if (!proof) { proof_reads(); _exit(0); }
+    int status;
+    assert(waitpid(proof, &status, 0) == proof && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     const unsigned char *app = _binary_app_start;
     u64 app_len = (u64)(_binary_app_end - _binary_app_start);
     assert(app_len > 64 && memcmp(app, "\x7f""ELF", 4) == 0);

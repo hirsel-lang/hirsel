@@ -54,9 +54,14 @@ def metadata(owner):
             f"fn unit_ends() -> List[u64] {{ [{ends}] }}\n").encode()
 
 
-def bind(work, obj, sources):
+def bind(work, obj, sources, *, publication=False):
     first, end, size = struct.unpack_from("<3Q", obj)
-    targets = (".Lseal", ".Lissue", ".Ltest", "prepared_time", ".Loutput", ".Lcreate", ".Lrestrict", ".Ldescend", ".Lreplace")
+    if publication:
+        targets = (".Lproof_root", ".Lproof_regular", ".Lproof_dir", ".Lproof_dir")
+        objects = ("prepared_entry", "checker-files-x86_64", "checker-stat-x86_64")
+    else:
+        objects = ("prepared_entry", "prepared-run-x86_64", "checker-stat-x86_64", "dir-view-x86_64")
+        targets = (".Lseal", ".Lissue", ".Ltest", "prepared_time", ".Loutput", ".Lcreate", ".Lrestrict", ".Ldescend", ".Lreplace")
     if not (first and first + 64 * len(targets) == end and end < size < len(obj) - 24):
         raise Refused("invalid launcher slot layout")
     code = obj[24:24 + size]
@@ -71,10 +76,11 @@ def bind(work, obj, sources):
     (work / "program.s").write_text("\n".join(lines) + "\n")
     for name, data in sources:
         (work / name).write_bytes(data)
-    for name in ("prepared_entry", "prepared-run-x86_64", "checker-stat-x86_64", "dir-view-x86_64"):
-        subprocess.run(["as", "--64", "-o", name + ".o", name + ".s"], cwd=work, check=True)
-    subprocess.run(["ld", "-static", "--gc-sections", "-z", "noexecstack", "-o", "cli", "prepared_entry.o",
-                    "prepared-run-x86_64.o", "checker-stat-x86_64.o", "dir-view-x86_64.o"], cwd=work, check=True)
+    for name in objects:
+        flags = ["--defsym", "PUBLICATION=1"] if publication and name == "prepared_entry" else []
+        subprocess.run(["as", "--64", *flags, "-o", name + ".o", name + ".s"], cwd=work, check=True)
+    subprocess.run(["ld", "-static", "--gc-sections", "-z", "noexecstack", "-o", "cli",
+                    *(name + ".o" for name in objects)], cwd=work, check=True)
     return (work / "cli").read_bytes()
 
 

@@ -793,7 +793,20 @@ def publication_library_law(repo, cache, work, owner):
             raise AssertionError("unverified std.json entered publication library")
         assert not (work / "builder").exists() and not (work / "proof").exists()
 
-    graph = publication_sources(repo, minimum_profile.proof_units(repo))
+    proof = minimum_profile.proof_units(repo)
+    other = proof[-1][1].replace(b"pub fn main(", b"fn original(") + (
+        b"\npub fn main(d: Dir, e: Exec) -> Result[(), Exit] waits { "
+        b"let _ = host.open_regular(d, result.unwrap(host.component(b\"root.pub\"))) "
+        b"Ok(()) }\n")
+    try:
+        stage_proof(cache, work, [*proof[:-1], ("main", other)], publication=True)
+    except Refused as e:
+        assert str(e) == "scratch view requires the verified publication entry", e
+    else:
+        raise AssertionError("scratch view reached an unrelated entry")
+    assert not (work / "builder").exists() and not (work / "proof").exists()
+
+    graph = publication_sources(repo, proof)
     kit = development.open_development(work)["kit"]
     raw, entry = publication_builder(graph, kit)
     law = Path(__file__).with_name("cli_publish_staging_laws.hirsel").read_bytes()
@@ -804,46 +817,76 @@ def publication_library_law(repo, cache, work, owner):
     print("checked publication library ownership, source offsets and compact document types")
 
 
-def publication_builder(owner, kit):
+def publication_builder(owner, kit, *, publication=False):
     from prepared_build import constant, metadata
 
     shell, descriptor = kit
     raw = shell + b"".join(source for _, source in owner)
-    entry = (metadata(owner) + constant("source_pin", sha256(raw).hexdigest())
+    signatures = "[true, true]" if publication else "[true]"
+    entry = (metadata(owner) + f"fn unit_signatures() -> List[bool] {{ {signatures} }}\n".encode()
+             + constant("source_pin", sha256(raw).hexdigest())
              + constant("descriptor_pin", descriptor)
              + f"fn shell_size() -> u64 {{ {len(shell)} }}\n".encode()
              + Path(__file__).with_name("cli_publish_builder.hirsel").read_bytes())
     return raw, entry
 
 
-def stage_proof(cache, work, units):
+def stage_proof(cache, work, units, *, publication=False):
     from cli_dev_loop import component
     from tools.compiler_cycle import development, seed
     from tools.compiler_cycle.build_cache import ComponentSpec
     from tools.compiler_cycle.errors import Refused
     from tools.lib.atomic import atomic_write_bytes
 
+    import prepared_build
+
     repo = Path(__file__).resolve().parents[2]
-    owner = publication_sources(repo, units)
+    sources = repo / "tools/self-hosting"
+
+    def verified_graph():
+        owner = publication_sources(repo, units)
+        if publication:
+            import minimum_profile
+            if owner != publication_sources(repo, minimum_profile.proof_units(repo)):
+                raise Refused("scratch view requires the verified publication entry")
+            contract = (sources / "proof_view_contract.hirsel").read_bytes()
+            if sha256(contract).hexdigest() != "e9f6eedf985e2af9cec492e919d475bc27b283441fa7fae3f2f5ab03748d68d8":
+                raise Refused("private proof view ABI changed")
+            owner.insert(1, ("proof_view", contract))
+        return owner
+
+    owner = verified_graph()
     compiler = seed.read_sources(repo / "compiler")
-    _, entry = publication_builder(owner, development.open_development(work)["kit"])
+    _, entry = publication_builder(owner, development.open_development(work)["kit"], publication=publication)
     build_units = [(name, data) for name, data in compiler[1] if name != "main"]
-    build_units.append(("main", entry + Path(__file__).with_name("cli_publish_layout.hirsel").read_bytes()))
+    assembly = []
+    deps = []
+    if publication:
+        build_units.extend(("native", sources / name) for name in ("prepared_link.hirsel", "prepared_publication.hirsel"))
+        assembly = [(n, sources / n) for n in ("prepared_entry.s", "prepared_proof.s", "dir-view-x86_64.s",
+                                               "checker-stat-x86_64.s", "checker-files-x86_64.s")]
+        deps.append(("linker", sha256(Path(prepared_build.__file__).read_bytes()).hexdigest()))
+    emitter = "cli_publish_prepared.hirsel" if publication else "cli_publish_layout.hirsel"
+    grants = (sources / "cli_publish_grants.hirsel").read_bytes()
+    build_units.append(("main", entry + grants + (sources / emitter).read_bytes()))
     builder = component(cache, "publication-builder", build_units, (), 16 << 20, work / "builder")
     digest = sha256(builder.read_bytes()).hexdigest()
 
     def layout(producer, resolved, tmp):
         if sha256(builder.read_bytes()).hexdigest() != digest:
             raise Refused("publication builder changed")
-        data = producer["kit"][0] + b"".join(src for _, src in resolved)
+        data = producer["kit"][0] + b"".join(src for _, src in resolved[:len(owner)])
         run = subprocess.run(isolated_command(builder), input=data, capture_output=True, env={})
-        if run.returncode or run.stderr or not run.stdout.startswith(b"\x7fELF"):
+        if run.returncode or run.stderr:
             raise Refused(f"publication layout refused ({run.returncode}): {run.stderr[:500]!r}")
-        return run.stdout
+        image = prepared_build.bind(tmp, run.stdout, resolved[len(owner):], publication=True) if publication else run.stdout
+        if not image.startswith(b"\x7fELF") or len(image) > 16 << 20:
+            raise Refused("invalid publication image")
+        return image
 
-    spec = ComponentSpec("publication-leased", tuple(owner), deps=(("builder", digest),))
+    spec = ComponentSpec("publication-leased", (*owner, *assembly), deps=(("builder", digest), *deps))
     result = cache.build_component(spec, builder=layout)
-    if compiler != seed.read_sources(repo / "compiler") or owner != publication_sources(repo, units):
+    if compiler != seed.read_sources(repo / "compiler") or owner != verified_graph():
         raise Refused("publication sources changed during build or reuse")
     proof = work / "proof"
     if proof.is_symlink():

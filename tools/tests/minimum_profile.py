@@ -180,7 +180,7 @@ def joint(cache, work):
 
     anchor = work / "scratch"
     image = fixture(anchor, cache)
-    law.stage_proof(cache, work, proof_units(install.ROOT))
+    law.stage_proof(cache, work, proof_units(install.ROOT), publication=True)
     program = work / "proof"
     files = {path: data.replace(b"local/", b"fixture.test/") for path, data in law.FILES.items()}
 

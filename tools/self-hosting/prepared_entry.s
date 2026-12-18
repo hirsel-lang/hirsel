@@ -13,6 +13,10 @@ _start:
     mov r12, rsi
 .include "program.s"
 
+.ifdef PUBLICATION
+.include "dir-view-x86_64.s"
+.include "prepared_proof.s"
+.else
 .section .text.seal,"ax",@progbits
 .Lseal:
     push rsi
@@ -160,3 +164,4 @@ _start:
     mov qword ptr [rdi], 0
     xor edx, edx
     ret
+.endif
