@@ -516,6 +516,35 @@ b0:
   return
 }
 "#;
+    let variant = |cases: &str| source.replace("{ a: u8, b: u64, c: u8 }", cases);
+    let direct = variant("| None { } | Some { x: u64 }");
+    let unit = variant("| No { } | Yes { }").replace("const 16", "const 1");
+    let boolean = variant("| None { } | Some { x: bool }").replace("const 16", "const 1");
+    let sequence = variant("| None { } | Some { x: seq u8 }").replace("const 16", "const 24");
+    let shared = variant("| Pair { x: u64, v: bool } | Single { x: u64 }");
+    let inner = variant("| None { } | Some { x: t1 }").replace(
+        "pointee p0",
+        "type t1 = own \"app@1/main/Inner\" { x: u64, v: bool }\npointee p0",
+    );
+    let too_small = "f0: alloc Own { edge: Box(TypeRef(0)) }: size 15 align 8 does not cover its 16 bytes aligned to 8";
+    let too_small_bit = "f0: alloc Own { edge: Box(TypeRef(0)) }: size 0 align 8 does not cover its 1 bytes aligned to 1";
+    parity_laws(&[
+        (&direct, ""),
+        (&direct.replace("const 16", "const 15"), too_small),
+        (&unit, ""),
+        (&unit.replace("const 1", "const 0"), too_small_bit),
+        (&boolean, ""),
+        (&boolean.replace("const 1", "const 0"), too_small_bit),
+        (&sequence, ""),
+        (
+            &sequence.replace("const 24", "const 23"),
+            "f0: alloc Own { edge: Box(TypeRef(0)) }: size 23 align 8 does not cover its 24 bytes aligned to 8",
+        ),
+        (&shared, ""),
+        (&shared.replace("const 16", "const 15"), too_small),
+        (&inner, ""),
+        (&inner.replace("const 16", "const 15"), too_small),
+    ]);
     let size = source.replace("const 16", "held_size t0");
     let constant = source
         .replace("const 16", "const 8")
@@ -642,6 +671,10 @@ b3:
 "#;
     let refused = "b1: element repeat lacks matching MEM-30 precharge";
     let wider = source.replace("a: u8", "a: u64");
+    // Physical size is one byte. Logical work includes an eight-byte
+    // case tag and the largest active payload, even with a spare bit pattern.
+    let optional = source.replace("{ a: u8, b: u64 }", "| None { } | Some { v: bool }");
+    parity_laws(&[(&optional, ""), (&optional.replace("4617", "513"), refused)]);
     parity_laws(&[
         (source, ""),
         (&source.replace("4617", "4616"), refused),

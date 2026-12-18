@@ -87,10 +87,15 @@ fn evaluate(source: &str, law: &str, grant: Option<hirsel_core_eval::CompilerGra
         product.incomplete
     );
     let entry = identity("check_inventory");
-    let units = product
-        .units([entry.clone()], crate::InstanceLimit::fixed(65536))
-        .unwrap();
+    // Libtest already runs several independent verifiers. Do not start a
+    // machine-wide specialization pool for each one under the shared guard.
+    let units = hirsel_guard::with_one_job(|| {
+        product.units([entry.clone()], crate::InstanceLimit::fixed(65536))
+    })
+    .unwrap();
+    drop(product);
     let (module, function) = units.joined(&entry).unwrap();
+    drop(units);
     let report = if let Some(grant) = grant {
         hirsel_core_eval::run_entry_with_grants(
             std::borrow::Cow::Borrowed(&module),

@@ -1,0 +1,130 @@
+// Spare encodings can carry a case tag. Their offset matters when a
+// second payload must fit on one side of the tag, or a parent reuses it.
+type Niche: key {
+    offset: u64,
+    width: u64,
+    count: u64,
+}
+
+fn no_niche() -> Niche {
+    Niche(offset: 0, width: 0, count: 0)
+}
+
+type CaseLayout: key {
+    end: u64,
+    niche: Niche,
+    field: u64,
+}
+
+fn own_order(a: SizeAlign, b: SizeAlign) -> Order {
+    if a.align != b.align { return order.compare(b.align, a.align) }
+    order.compare(b.size, a.size)
+}
+
+// Reorder only the field that carries the tag. A zero direction keeps
+// the normal field order. The other two try the field first and last.
+fn place_case(fields: List[SizeAlign], start: u64, move_field: u64, direction: u64, pin: bool) -> Option[CaseLayout] {
+    let mut end = start
+    let mut best = no_niche()
+    let mut field = 0u64
+    for i in 0u64 .. list.len(fields) {
+        let j = if direction == 1 && i <= move_field { if i == 0 { move_field } else { i-1 } }
+            else if direction == 2 && i >= move_field { if i+1 == list.len(fields) { move_field } else { i+1 } }
+            else { i }
+        let item = view fields[j]
+        let Some(at) = pad_to(end, item.align) else { return None }
+        let Some(next) = int.checked_add(at, item.size) else { return None }
+        end = next
+        let n = item.niche
+        let better = n.count > best.count || (n.count == best.count && n.count > 0 && at+n.offset < best.offset)
+        if (pin && j == move_field) || (!pin && better) {
+            best = Niche(offset: at+n.offset, width: n.width, count: n.count)
+            field = j
+        }
+    }
+    Some(CaseLayout(end: end, niche: best, field: field))
+}
+
+fn payloads_fit(rows: List[List[SizeAlign]], largest: u64, size: u64, niche: Niche) -> bool {
+    for i in 0u64 .. list.len(rows) {
+        if i == largest { continue }
+        let Some(before) = place_case(rows[i], 0, 0, 0, false) else { return false }
+        if before.end <= niche.offset { continue }
+        let Some(after) = place_case(rows[i], niche.offset+niche.width, 0, 0, false) else { return false }
+        if after.end > size { return false }
+    }
+    true
+}
+
+fn variant_size(rows: List[List[SizeAlign]], own: bool, align: u64, logical: u64, zero_drop: bool) -> Option[SizeAlign] {
+    let n = list.len(rows)
+    let mut largest = 0u64
+    let mut payloads = 0u64
+    let mut big = CaseLayout(end: 0, niche: no_niche(), field: 0)
+    for i in 0u64 .. n {
+        let Some(ordinary) = place_case(rows[i], 0, 0, 0, false) else { return None }
+        if ordinary.end > 0 { payloads += 1 }
+        if ordinary.end > big.end {
+            largest = i
+            big = ordinary
+        }
+    }
+    let width = if n <= 256 { 1u64 } else if n <= 65536 { 2u64 } else { 4u64 }
+    let direct_align = if width > align { width } else { align }
+    let mut direct: Option[u64] = None
+    if let Some(end) = int.checked_add(direct_align, big.end) { direct = pad_to(end, direct_align) }
+    let mut winner: Option[SizeAlign] = None
+    if let Some(size) = direct {
+        let spare = (1u64 << (8*width))-n
+        winner = Some(SizeAlign(size: size, align: direct_align, logical: logical,
+            niche: Niche(offset: 0, width: width, count: spare)))
+    }
+    if n < 2 || payloads == 0 || (payloads == 1 && zero_drop) { return winner }
+    let used = if largest == 0 || largest+1 == n { n-1 } else { n }
+    if big.niche.count < used { return winner }
+    let trials = if payloads == 1 { 1u64 } else { 3u64 }
+    for k in 0u64 .. trials {
+        let order = if own || k == 0 { k } else { 3-k }
+        let Some(placed) = place_case(rows[largest], 0, big.field, order, own) else { continue }
+        let Some(size) = pad_to(placed.end, align) else { continue }
+        if let Some(current) = winner { if payloads > 1 && size >= current.size { continue } }
+        let tag = placed.niche
+        if payloads > 1 && !payloads_fit(rows, largest, size, tag) { continue }
+        let rest = Niche(offset: tag.offset, width: tag.width, count: tag.count-used)
+        winner = Some(SizeAlign(size: size, align: align, logical: logical, niche: rest))
+    }
+    winner
+}
+
+fn fixed_row(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], row: TableRow, seen: Bytes) -> Result[Option[SizeAlign], AdmissionError] {
+    let repr = row_repr(raw, row)?
+    if repr == 3 { return Ok(None) }
+    let mut rows: List[List[SizeAlign]] = list.with_capacity(list.len(row.cases))
+    let mut logical = 0u64
+    let mut align = 1u64
+    let mut zero_drop = false
+    for span in row.cases {
+        let mut fields: List[SizeAlign] = list.with_capacity(span.end-span.start)
+        let mut work = if row.is_variant { 8u64 } else { 0u64 }
+        let mut empty = true
+        let mut drops = false
+        for j in span.start .. span.end {
+            let field = view row.field_ranges[j]
+            let Some(item) = field_layout(raw, m, layouts, field)? else { return Ok(None) }
+            let Some(sum) = int.checked_add(work, item.logical) else { return Ok(None) }
+            work = sum
+            if item.align > align { align = item.align }
+            if item.size > 0 { empty = false }
+            else if field_drops(raw, field, seen)? { drops = true }
+            list.push(mut fields, item)
+        }
+        if empty && drops { zero_drop = true }
+        if work > logical { logical = work }
+        if repr == 0 && list.len(fields) > 1 { list.sort_stable(mut fields, own_order) }
+        list.push(mut rows, take fields)
+    }
+    if row.is_variant { return Ok(variant_size(rows, repr == 0, align, logical, zero_drop)) }
+    let Some(placed) = place_case(rows[0], 0, 0, 0, false) else { return Ok(None) }
+    let Some(size) = pad_to(placed.end, align) else { return Ok(None) }
+    Ok(Some(SizeAlign(size: size, align: align, logical: logical, niche: placed.niche)))
+}
