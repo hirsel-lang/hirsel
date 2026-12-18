@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tomllib
 
 from store_tests import ROOT, inputs, place_fixture
 
@@ -268,18 +269,54 @@ let package = Package(
 RUST_TAP = ('hirsel.tap.v1', 'hirsel.repro.v1', 'TapRecorder', 'install_tap')
 
 
+def check_rust_packages(root, consumer, kernel):
+    """Check the graph a customer gets. Explicit --extern flags bypass the manifests."""
+    def manifest(directory):
+        with (directory / 'Cargo.toml').open('rb') as src:
+            return tomllib.load(src)
+
+    workspace = manifest(root)['workspace']['package']
+
+    def package(directory, name, dependency):
+        doc = manifest(directory)
+        expected = {'name': name, 'edition': workspace['edition'], 'version': workspace['version']}
+        if doc['package'] != expected:
+            raise SystemExit(f'{name}: incorrect package name, edition or version')
+        dependencies = {} if dependency is None else {'hirsel-client': {'path': dependency}}
+        if doc['dependencies'] != dependencies or doc.keys() - {'package', 'dependencies', 'lints'}:
+            raise SystemExit(f'{name}: expected only offline dependencies {dependencies}')
+        return doc
+
+    for name in ('remote_place', 'second_place'):
+        package(consumer / name, name, f'../{kernel.name}')
+    for name, directory, dependency in (('hirsel-client', kernel, None),
+                                        ('hirsel-client-tap', kernel / 'tap', '..')):
+        published = package(directory, name, dependency)
+        source = root / 'crates' / name
+        original = manifest(source)
+        if original['package']['edition'] != {'workspace': True}:
+            raise SystemExit(f'{name}: expected the workspace edition')
+        if published['lints'] != original['lints']:
+            raise SystemExit(f'{name}: published lints differ from the workspace')
+
+        def files(path):
+            return {file.relative_to(path) for file in (path / 'src').rglob('*') if file.is_file()}
+
+        paths = files(source)
+        if files(directory) != paths:
+            raise SystemExit(f'{name}: published source inventory differs from the workspace')
+        for path in sorted(paths):
+            if (directory / path).read_bytes() != (source / path).read_bytes():
+                hint = ' Regenerate protocol.rs with hirsel sdk rust-protocol.' if path.name == 'protocol.rs' else ''
+                raise SystemExit(f'crates/{name}/{path} is stale.{hint}')
+
+
 def rust_clients(root, compiler, runtime, rustc, work, variants, client, *, release=False, directory=None):
     executable, consumer, schema = remote_bindings(root, compiler, runtime, work, 'rust-remote',
                                                    ('remote_place', 'second_place'), release=release,
                                                    directory=directory)
     kernel, = consumer.glob('hirsel-client-*')
-    shipped = root / 'crates/hirsel-client/src'
-    for source in sorted((kernel / 'src').iterdir()):
-        if source.read_bytes() != (shipped / source.name).read_bytes():
-            raise SystemExit(f'crates/hirsel-client/src/{source.name} is stale. Regenerate protocol.rs with '
-                             'hirsel sdk rust-protocol.')
-    if sorted(path.name for path in shipped.iterdir()) != sorted(path.name for path in (kernel / 'src').iterdir()):
-        raise SystemExit('hirsel sdk rust-remote did not publish every kernel source')
+    check_rust_packages(root, consumer, kernel)
     prefix = Path(os.environ.get('LLVM_SYS_231_PREFIX', root / 'tools/buck2/toolchains/llvm-files'))
     linker = next((tool for tool in (prefix / 'bin/hirsel-clang', prefix / 'bin/clang') if tool.is_file()), 'cc')
     subprocess.run([rustc, '--version'], check=True)

@@ -227,11 +227,7 @@ TEST_DATA = {
         "core/programs/runner/**", "core/programs/store/**", "core/programs/claim_rule/**",
     ],
     "hirsel-driver-tests-test-record": ["core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**"],
-    "hirsel-sdk-unittest": [
-        "Cargo.toml", "crates/hirsel-sdk/client/protocol/**",
-        "crates/hirsel-client/Cargo.toml", "crates/hirsel-client/src/**/*.rs",
-        "crates/hirsel-client-tap/Cargo.toml", "crates/hirsel-client-tap/src/**/*.rs",
-    ],
+    "hirsel-sdk-unittest": ["crates/hirsel-sdk/client/protocol/**"],
     "hirsel-core-ir-unittest": ["proofs/core-ir/OwnSoundness/ProgFixture.lean"],
     "hirsel-core-syntax-unittest": [
         "core/core/**", "core/std/**", "core/front/cases/**", "core/front/fixtures/**",
