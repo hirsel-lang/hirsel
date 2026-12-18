@@ -5,6 +5,7 @@ use crate::host::exec_supervisor::Birth;
 pub use crate::host::exec_supervisor::{
     Process, SetupStep, Signal, SpawnError, SpawnInput, Spawned, Supervisor, Termination,
 };
+use crate::host::linux::{hs_syscall6, raw_result};
 use hirsel_rt_reactor::ready::Selector;
 use std::{
     ffi::CString,
@@ -89,11 +90,11 @@ pub(crate) fn start_thread(probe: fn() -> io::Result<()>) -> io::Result<()> {
     // SAFETY: the integer-only signal structures are initialized before use.
     unsafe {
         let all = u64::MAX;
-        check(libc::syscall(
+        raw_result(hs_syscall6(
             libc::SYS_rt_sigprocmask,
             libc::SIG_BLOCK,
             &raw const all,
-            std::ptr::null::<u8>(),
+            0usize,
             8usize,
         ))?;
         let mut action: libc::sigaction = mem::zeroed();
@@ -150,7 +151,7 @@ fn check_credentials() -> Result<(), &'static str> {
     // SAFETY: the version-3 capabilities ABI reads and writes the header and two data rows.
     let ok = unsafe {
         libc::getresuid(&mut real, &mut effective, &mut saved) == 0
-            && libc::syscall(libc::SYS_capget, &mut header, caps.as_mut_ptr()) == 0
+            && hs_syscall6(libc::SYS_capget, &mut header, caps.as_mut_ptr()) == 0
     };
     if !ok
         || !crate::exec::unprivileged(
@@ -173,16 +174,12 @@ fn probe_clone() -> bool {
     // SAFETY: clone3 uses the Linux v2 clone_args layout and writes the pidfd to pidfd.
     // The probe child owns its descriptor table and makes only syscalls before exiting.
     unsafe {
-        let result = libc::syscall(
-            libc::SYS_clone3,
-            args.as_ptr(),
-            std::mem::size_of_val(&args),
-        );
+        let result = hs_syscall6(libc::SYS_clone3, args.as_ptr(), mem::size_of_val(&args));
         if result < 0 {
             return false;
         }
         if result == 0 {
-            let ok = libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) == 0
+            let ok = hs_syscall6(libc::SYS_close_range, 3u32, u32::MAX, 0u32) == 0
                 && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0;
             libc::_exit(i32::from(!ok));
         }

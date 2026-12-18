@@ -5,6 +5,7 @@
 use super::{
     Backend, PollEvents, PollOperations, Poller, ReadinessBatch, TIMER, Turn, WAKE, checked,
 };
+use crate::host::linux::{hs_syscall6, raw_result};
 use crate::ready::{Event, Trigger};
 use std::{
     io,
@@ -115,20 +116,10 @@ fn drain_timer(fd: RawFd) {
 }
 
 fn wait_pwait2(epoll: RawFd, events: &mut [Event], max: i32, timeout_ns: u64) -> io::Result<usize> {
-    let ts = timespec(timeout_ns);
+    let (ts, ptr) = (timespec(timeout_ns), events.as_mut_ptr());
     // SAFETY: Event is a transparent epoll_event, and the timespec lives through the syscall.
-    let count = unsafe {
-        libc::syscall(
-            libc::SYS_epoll_pwait2,
-            epoll,
-            events.as_mut_ptr().cast::<libc::epoll_event>(),
-            max,
-            &raw const ts,
-            std::ptr::null::<libc::sigset_t>(),
-            0usize,
-        ) as i32
-    };
-    Ok(checked(count)? as usize)
+    let rc = unsafe { hs_syscall6(libc::SYS_epoll_pwait2, epoll, ptr, max, &ts, 0usize, 0usize) };
+    Ok(raw_result(rc)? as usize)
 }
 
 #[inline(always)]

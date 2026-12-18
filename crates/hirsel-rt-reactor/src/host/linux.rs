@@ -245,3 +245,14 @@ fn probed_tcp_queue_bytes() -> io::Result<(u64, u64)> {
     }
     Ok((recv as u64, send as u64))
 }
+
+use hirsel_core_layout as _;
+unsafe extern "C" {
+    pub(crate) fn hs_syscall6(nr: libc::c_long, ...) -> libc::c_long;
+}
+
+pub fn raw_result(rc: libc::c_long) -> io::Result<i32> {
+    (rc >= 0)
+        .then_some(rc as i32)
+        .ok_or_else(|| io::Error::from_raw_os_error(-rc as i32))
+}

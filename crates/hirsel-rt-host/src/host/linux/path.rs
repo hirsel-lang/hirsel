@@ -3,6 +3,7 @@
 //! weaker fallback; a host without openat2 refuses with ENOSYS.
 #[cfg(hirsel_fault_laws)]
 use super::super::disk_fault;
+use crate::host::linux::{hs_syscall6, raw_result};
 use std::{
     ffi::CStr,
     io,
@@ -65,12 +66,9 @@ pub(crate) fn open_beneath(fd: RawFd, path: &CStr, how: &How) -> io::Result<Owne
         unsafe { hirsel_rt_kernel::units::file_request(entry) }?
     } else {
         // SAFETY: openat2 reads the pinned path and open_how for the call only.
-        let raw =
-            unsafe { libc::syscall(libc::SYS_openat2, fd, path.as_ptr(), how, size_of::<How>()) };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        raw as i32
+        raw_result(unsafe {
+            hs_syscall6(libc::SYS_openat2, fd, path.as_ptr(), how, size_of::<How>())
+        })?
     };
     // SAFETY: a successful open transfers a fresh descriptor.
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
@@ -153,8 +151,8 @@ pub(crate) fn rename_at(
         return result.map(drop);
     }
     // SAFETY: pinned parents and NUL-terminated leaves.
-    let rc = unsafe {
-        libc::syscall(
+    let result = raw_result(unsafe {
+        hs_syscall6(
             libc::SYS_renameat2,
             from,
             from_name.as_ptr(),
@@ -162,10 +160,10 @@ pub(crate) fn rename_at(
             to_name.as_ptr(),
             flags,
         )
-    };
+    });
     #[cfg(hirsel_fault_laws)]
-    disk_fault::raw(fault, rc as i64);
-    checked(rc as libc::c_int).map(drop)
+    disk_fault::cqe(fault, &result);
+    result.map(drop)
 }
 
 /// `mkdirat` of one validated component in its confined parent.

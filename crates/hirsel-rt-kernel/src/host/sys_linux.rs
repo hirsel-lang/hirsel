@@ -287,7 +287,7 @@ pub fn exit_with_parent(expected: libc::pid_t) -> io::Result<()> {
 #[inline]
 pub fn thread_id() -> u64 {
     // SAFETY: gettid has no operands.
-    unsafe { libc::syscall(libc::SYS_gettid) as u64 }
+    unsafe { hs_syscall6(libc::SYS_gettid) as u64 }
 }
 
 /// This thread's stack as `(lowest address, one past the highest)`.
@@ -311,7 +311,7 @@ pub fn stack_bounds() -> Option<(usize, usize)> {
 
 pub fn is_initial_thread() -> bool {
     // SAFETY: both syscalls query the calling thread or its process.
-    unsafe { libc::syscall(libc::SYS_gettid) == libc::c_long::from(libc::getpid()) }
+    unsafe { hs_syscall6(libc::SYS_gettid) == libc::c_long::from(libc::getpid()) }
 }
 
 #[cfg(feature = "record")]
@@ -715,4 +715,8 @@ pub fn shared_memory_fixed(fd: RawFd) -> bool {
     let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
     let fixed = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK;
     seals >= 0 && seals & fixed == fixed
+}
+
+unsafe extern "C" {
+    pub(crate) fn hs_syscall6(nr: libc::c_long, ...) -> libc::c_long;
 }

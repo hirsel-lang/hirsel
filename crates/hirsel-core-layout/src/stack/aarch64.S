@@ -110,6 +110,37 @@ entry hs_pidfd_send_signal, 0
     svc #0
     ret
 end hs_pidfd_send_signal
+
+.section .text.hs_syscall6,"ax",%progbits
+entry hs_syscall6, 0
+    lsr x9, x0, #16
+    cbnz x9, 2f
+    adr x9, .Lsyscalls
+    mov w10, #13
+0:
+    ldrh w11, [x9], #2
+    cmp w0, w11
+    b.eq 1f
+    subs w10, w10, #1
+    b.ne 0b
+2:
+    mov x0, #-38
+    ret
+1:
+    mov x8, x0
+    mov x0, x1
+    mov x1, x2
+    mov x2, x3
+    mov x3, x4
+    mov x4, x5
+    mov x5, x6
+    svc #0
+    ret
+.Lsyscalls:
+    // capget, futex, rt_sigaction, rt_sigprocmask, gettid, renameat2,
+    // io_uring_setup/enter/register, clone3, close_range, openat2, epoll_pwait2.
+    .short 90, 98, 134, 135, 178, 276, 425, 426, 427, 435, 436, 437, 441
+end hs_syscall6
 #endif
 
 #ifndef __APPLE__

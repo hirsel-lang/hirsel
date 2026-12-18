@@ -4,6 +4,7 @@ use super::{
     Backend, COMPLETION_READY, PollEvents, Poller, REGISTER_SEND_MSG_RING, REMOVED, ReactorPlan,
     Turn, WAKE, sys::INTEREST, transmit,
 };
+use crate::host::linux::{hs_syscall6, raw_result};
 use crate::ready::{Event, Ready};
 use std::{
     collections::VecDeque,
@@ -36,19 +37,15 @@ pub(super) fn msg_ring_wake(fd: i32) -> io::Result<()> {
     let entry = io_uring::opcode::MsgRingData::new(io_uring::types::Fd(fd), 0, WAKE, None).build();
     // SAFETY: the kernel reads one initialized submission entry.
     let rc = unsafe {
-        libc::syscall(
+        hs_syscall6(
             libc::SYS_io_uring_register,
             -1,
             REGISTER_SEND_MSG_RING,
-            (&raw const entry).cast::<libc::c_void>(),
+            &raw const entry,
             1,
         )
     };
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    raw_result(rc).map(drop)
 }
 
 /// Set once the process has verified blind `IORING_REGISTER_SEND_MSG_RING`

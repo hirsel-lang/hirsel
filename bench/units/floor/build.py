@@ -58,7 +58,7 @@ def instrument(directory):
         ('rt-kernel/mailbox.rs', 'pub fn post(&self, pending: &AtomicBool, refund: Refund) -> bool {', 'count(6)'),
         ('rt-reactor/reactor/uring.rs', 'let Some(cqe) = (unsafe { self.ring.next() }) else {', 'look()'),
         ('rt-reactor/reactor/uring.rs', 'let entry = io_uring::opcode::MsgRingData', 'count(5)'),
-        ('rt-reactor/reactor/uring/ring.rs', 'let rc = unsafe {\n            libc::syscall(\n                libc::SYS_io_uring_enter,', 'count(0)'),
+        ('rt-reactor/reactor/uring/ring.rs', 'let rc = unsafe {\n            hs_syscall6(\n                libc::SYS_io_uring_enter,', 'count(0)'),
         ('rt-host/os_net.rs', 'send_pair(fd, b, tail)', 'count(2)'),
         ('rt-host/os_net.rs', 'libc::recv(fd, b.data.add(b.len).cast()', 'count(1)'),
         ('core-rt/standalone_allocator.rs', 'if pointer.is_null() {', 'allocated()'),

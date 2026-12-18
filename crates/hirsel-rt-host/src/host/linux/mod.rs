@@ -13,3 +13,8 @@ pub mod wsl_mount;
 pub const HOST_TARGET: hirsel_core_layout::Target = hirsel_core_layout::Target::X86_64Linux;
 #[cfg(all(feature = "unit-check", target_arch = "aarch64"))]
 pub const HOST_TARGET: hirsel_core_layout::Target = hirsel_core_layout::Target::Aarch64Linux;
+
+pub(crate) use hirsel_rt_reactor::raw_result;
+unsafe extern "C" {
+    pub(crate) fn hs_syscall6(nr: libc::c_long, ...) -> libc::c_long;
+}

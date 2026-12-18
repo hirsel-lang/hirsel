@@ -73,7 +73,7 @@ fn wait(state: &AtomicU32, deadline: Option<u64>) {
     });
     // SAFETY: a live futex word and an optional live timespec.
     let r = unsafe {
-        libc::syscall(
+        super::sys::hs_syscall6(
             libc::SYS_futex,
             state.as_ptr(),
             libc::FUTEX_WAIT_BITSET | libc::FUTEX_PRIVATE_FLAG,
@@ -83,13 +83,7 @@ fn wait(state: &AtomicU32, deadline: Option<u64>) {
             !0u32,
         )
     };
-    // SAFETY: this thread's errno.
-    if r < 0
-        && !matches!(
-            unsafe { *super::sys::errno() },
-            libc::EAGAIN | libc::EINTR | libc::ETIMEDOUT
-        )
-    {
+    if r < 0 && !matches!(-r as i32, libc::EAGAIN | libc::EINTR | libc::ETIMEDOUT) {
         crate::run_stop::stop_static(b"HostPark");
     }
 }
@@ -97,14 +91,8 @@ fn wait(state: &AtomicU32, deadline: Option<u64>) {
 #[cfg(target_os = "linux")]
 fn wake(state: &AtomicU32) {
     // SAFETY: a live futex word; waking one waiter never fails.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            state.as_ptr(),
-            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-            1,
-        )
-    };
+    let op = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
+    unsafe { super::sys::hs_syscall6(libc::SYS_futex, state.as_ptr(), op, 1) };
 }
 
 #[cfg(target_vendor = "apple")]

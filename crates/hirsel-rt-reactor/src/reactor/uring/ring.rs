@@ -10,6 +10,7 @@
 //!
 //! Only the owner of a ring pushes submissions and pops completions; the
 //! kernel is the other side of each queue.
+use crate::host::linux::{hs_syscall6, raw_result};
 use io_uring::{cqueue, squeue};
 use std::{
     io, mem,
@@ -195,14 +196,6 @@ struct GetEventsArg {
     ts: u64,
 }
 
-fn result(rc: libc::c_long) -> io::Result<i32> {
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(rc as i32)
-    }
-}
-
 /// A private anonymous mapping of order-0 pages, not inherited by children.
 pub(super) struct Mapping {
     pub(super) base: *mut u8,
@@ -331,7 +324,7 @@ impl Ring {
         p.cq_off.user_addr = rings.base as u64;
         p.sq_off.user_addr = sqes.base as u64;
         // SAFETY: the kernel reads and fills `p` and pins both mappings.
-        let fd = result(unsafe { libc::syscall(libc::SYS_io_uring_setup, sq, &raw mut p) })?;
+        let fd = raw_result(unsafe { hs_syscall6(libc::SYS_io_uring_setup, sq, &raw mut p) })?;
         // SAFETY: setup returned a fresh descriptor that we now own.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         if p.features & (FEAT_NODROP | FEAT_EXT_ARG) != FEAT_NODROP | FEAT_EXT_ARG {
@@ -495,7 +488,7 @@ impl Ring {
         };
         // SAFETY: `arg` and its timespec outlive the call.
         let rc = unsafe {
-            libc::syscall(
+            hs_syscall6(
                 libc::SYS_io_uring_enter,
                 self.fd.as_raw_fd(),
                 self.sq_len() as u32,
@@ -505,20 +498,21 @@ impl Ring {
                 size,
             )
         };
-        result(rc).map(|n| n as usize)
+        raw_result(rc).map(|n| n as usize)
     }
 
     fn register(&self, op: u32, arg: *const libc::c_void, nr: u32) -> io::Result<i32> {
         // SAFETY: each caller passes the argument layout `op` defines.
-        result(unsafe {
-            libc::syscall(
+        let rc = unsafe {
+            hs_syscall6(
                 libc::SYS_io_uring_register,
                 self.fd.as_raw_fd(),
                 op,
                 arg,
                 nr,
             )
-        })
+        };
+        raw_result(rc)
     }
 
     pub(super) fn notify_via(&self, fd: RawFd) -> io::Result<()> {

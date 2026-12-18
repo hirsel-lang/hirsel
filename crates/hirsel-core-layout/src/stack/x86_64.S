@@ -92,6 +92,37 @@ entry hs_pidfd_send_signal, 0
     syscall
     ret
 end hs_pidfd_send_signal
+
+.section .text.hs_syscall6,"ax",@progbits
+entry hs_syscall6, 0
+    mov rax, rdi
+    shr rax, 16
+    jnz 2f
+    lea r11, [rip + .Lsyscalls - 2]
+    mov r10d, 13
+0:
+    cmp [r11 + r10 * 2], di
+    je 1f
+    dec r10d
+    jnz 0b
+2:
+    mov rax, -38
+    ret
+1:
+    mov eax, edi
+    mov rdi, rsi
+    mov rsi, rdx
+    mov rdx, rcx
+    mov r10, r8
+    mov r8, r9
+    mov r9, [rsp + 8]
+    syscall
+    ret
+.Lsyscalls:
+    // rt_sigaction, rt_sigprocmask, capget, gettid, futex, renameat2,
+    // io_uring_setup/enter/register, clone3, close_range, openat2, epoll_pwait2.
+    .short 13, 14, 125, 186, 202, 316, 425, 426, 427, 435, 436, 437, 441
+end hs_syscall6
 #endif
 
 .section .note.GNU-stack,"",@progbits

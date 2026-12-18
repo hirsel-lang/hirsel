@@ -11,6 +11,8 @@ pub mod ready;
 mod tcp_allowance;
 pub mod udp;
 
+#[cfg(target_os = "linux")]
+pub use host::linux::raw_result;
 pub use host::tcp_info::{TcpInfoError, tcp_info_fd};
 pub use reactor::{
     Choice, Fallback, FileEntry, FileRequest, Here, LibraryInputSocket, Poller, RESERVED_UNIT,

@@ -545,12 +545,12 @@ fn io_uring_features() -> Option<u32> {
     // struct io_uring_params: 120 bytes, `features` at byte 20.
     let mut params = [0u32; 30];
     // SAFETY: io_uring_setup writes only into the 120-byte params.
-    let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1u32, params.as_mut_ptr()) };
-    if fd < 0 {
-        return None;
-    }
+    let fd = crate::host::linux::raw_result(unsafe {
+        crate::host::linux::hs_syscall6(libc::SYS_io_uring_setup, 1u32, params.as_mut_ptr())
+    })
+    .ok()?;
     // SAFETY: the ring descriptor was just created and is owned here.
-    drop(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+    drop(unsafe { OwnedFd::from_raw_fd(fd) });
     Some(params[5])
 }
 

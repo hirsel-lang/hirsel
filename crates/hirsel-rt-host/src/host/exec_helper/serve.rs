@@ -4,6 +4,8 @@
 use super::spawn::SOCKET_FD;
 use super::wire::{self, Fields, Frame, Inbox};
 use crate::host::exec::{Process, Signal, SpawnInput, Supervisor, Termination};
+#[cfg(target_os = "linux")]
+use crate::host::linux::hs_syscall6;
 use hirsel_core_net::exec::ImagePin;
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -31,7 +33,7 @@ pub fn main() -> ! {
     #[cfg(target_os = "linux")]
     // SAFETY: closes every descriptor past the socket. Darwin's spawn already
     // closed them (POSIX_SPAWN_CLOEXEC_DEFAULT).
-    if unsafe { libc::syscall(libc::SYS_close_range, SOCKET_FD as u32 + 1, u32::MAX, 0u32) } != 0 {
+    if unsafe { hs_syscall6(libc::SYS_close_range, SOCKET_FD as u32 + 1, u32::MAX, 0u32) } != 0 {
         end(UNUSABLE);
     }
     if !is_stream_socket() {
