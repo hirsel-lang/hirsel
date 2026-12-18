@@ -84,6 +84,18 @@ free of invitation bytes, secrets and application data.
   Intern full candidate pages separately from refusal reasons and plan digests.
   A replay has no new page.
 * [Authority and admission](oracle.hirsel) check complete observations at use.
+  Within one context and connection generation, join `WriteAdmitted` by
+  `(id, intent)`. Match the intent at issue and the admission ID and full
+  scope on `LegWrite`. Advance the serial for each admission, including retries.
+  Match a later `SendResult` on both fields. An unsent refusal has no admission.
+  Supply the ordered datagram lengths, address and independent charge at issue.
+  Only the accepted prefix counts as written. Even a failed write with zero
+  accepted datagrams consumes the full attempted charge.
+  Match the queued nomination and its terminal event on all five fields.
+  A refusal has no admission. Join a switch to an associated admission by
+  context, session, connection generation and path generation. Use that
+  admission to correlate the leg and result. A loss reports only context
+  and the two generations from this tuple.
   Capture the generation from the actual effect. A late send result cannot
   supply a missing synchronous admission or prove how many bytes crossed a leg.
   For Catalog admission, pass the reviewed parent independently of the ordered

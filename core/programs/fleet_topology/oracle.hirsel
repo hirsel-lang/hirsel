@@ -376,18 +376,53 @@ pub fn independent(a: Option[List[u64]], b: Option[List[u64]]) -> bool {
     true
 }
 
-// Observe the last cancellable guard separately from later result delivery.
-// The actual generation comes from the test transport at I/O, never a reply.
-pub type WriteAdmitted: key + codec + send {
+pub type Scope: key + codec + send {
+    context: u64,
+    path_id: u32,
+    leg_id: u64,
     grant_epoch: u64,
     purpose: u64,
     transfer_id: u64,
     session_id: u64,
     path_gen: u64,
     conn_gen: u64,
-    reservation_id: u64,
+    reservation_id: u64
+}
+
+pub type WriteAdmitted: key + codec + send {
+    id: u64,
+    intent: u64,
+    scope: Scope,
     bytes: u64,
     boot_time: u64
+}
+
+pub type Outcome = Complete | Partial | Failed(NetError)
+
+pub type LegWrite {
+    scope: Scope,
+    admission: u64,
+    leg: Addr,
+    attempted: u64,
+    written: u64,
+    datagrams: u64,
+    outcome: Outcome
+}
+
+pub type WriteAttempt {
+    previous_id: u64,
+    intent: u64,
+    reservation: u64,
+    reserved_bytes: u64,
+    charged: u64,
+    leg_id: u64,
+    leg: Addr,
+    lengths: List[u64]
+}
+
+pub type SendResult: key + codec + send {
+    intent: u64,
+    admission: Option[u64]
 }
 
 pub type ShutdownBegun: key + codec + send {
@@ -396,14 +431,95 @@ pub type ShutdownBegun: key + codec + send {
     pending_admitted: u64
 }
 
+pub type Nomination: key {
+    context: u64,
+    nomination_generation: u64,
+    session_id: u64,
+    conn_gen: u64,
+    path_gen: u64
+}
+
+pub type Drain: key =
+    Queued(Nomination)
+    | NominationRefused(nomination: Nomination, reason: u64)
+    | Switched(Nomination)
+
+pub fn drain_matches(queued: Drain, terminal: Drain, admission: Option[WriteAdmitted]) -> bool {
+    let Queued(n) = queued else {
+        return false
+    }
+    match terminal {
+        Queued(_) => false,
+        NominationRefused(nomination: m, ..) => n == m && admission == None,
+        Switched(m) => {
+            if n != m {
+                return false
+            }
+            if let Some(w) = admission {
+                return n.context == w.scope.context
+                    && n.session_id == w.scope.session_id
+                    && n.conn_gen == w.scope.conn_gen
+                    && n.path_gen == w.scope.path_gen
+            }
+            true
+        },
+    }
+}
+
+pub fn nomination_lost(n: Nomination, context: u64, conn_gen: u64, path_gen: u64) -> bool {
+    n.context == context && n.conn_gen == conn_gen && n.path_gen == path_gen
+}
+
+fn leg_matches(attempt: WriteAttempt, wire: LegWrite) -> bool {
+    let count = list.len(attempt.lengths)
+    if count == 0 || count > 64 || wire.datagrams > count || wire.leg != attempt.leg {
+        return false
+    }
+    let mut total = 0u64
+    let mut prefix = 0u64
+    for i in 0u64 .. count {
+        let size = attempt.lengths[i]
+        if size == 0 || size > 65535 {
+            return false
+        }
+        total += size
+        if i < wire.datagrams {
+            prefix += size
+        }
+    }
+    if wire.attempted != total || attempt.charged != total || wire.written != prefix {
+        return false
+    }
+    match wire.outcome {
+        Complete => wire.datagrams == count,
+        Partial => wire.datagrams < count,
+        Failed(_) => wire.datagrams == 0,
+    }
+}
+
+pub fn write_result_matches(
+    intent: u64,
+    guard: Option[WriteAdmitted],
+    delivered: SendResult,
+) -> bool {
+    if delivered.intent != intent {
+        return false
+    }
+    match guard {
+        None => delivered.admission == None,
+        Some(w) => w.intent == intent && delivered.admission == Some(w.id),
+    }
+}
+
+// The leg carries the admission ID. Observe the intent independently at issue,
+// even if the corresponding result has not arrived.
 pub fn write_allowed(
     f: Facts,
     used: Generation,
     guard: Option[WriteAdmitted],
     prior_shutdown: Option[ShutdownBegun],
-    reservation: u64,
-    reserved_bytes: u64,
-    written: u64,
+    attempt: WriteAttempt,
+    wire: LegWrite,
 ) -> bool {
     let Some(w) = guard else {
         return false
@@ -413,17 +529,26 @@ pub fn write_allowed(
             return false
         }
     }
+    let scope = w.scope
     authorized(f, used, false)
+        && w.intent == attempt.intent
+        && int.checked_add(attempt.previous_id, 1u64) == Some(w.id)
+        && w.id == wire.admission
+        && scope == wire.scope
+        && scope.context == used.context
+        && int.widen(scope.path_id) == used.path
+        && scope.leg_id == attempt.leg_id
+        && scope.grant_epoch == used.grant
+        && scope.purpose == used.purpose
+        && scope.transfer_id == used.transfer
+        && scope.session_id == used.session
+        && scope.path_gen == used.path_generation
+        && scope.conn_gen == used.connection
+        && scope.reservation_id == attempt.reservation
         && w.boot_time == f.boot
-        && w.grant_epoch == used.grant
-        && w.purpose == used.purpose
-        && w.transfer_id == used.transfer
-        && w.session_id == used.session
-        && w.path_gen == used.path_generation
-        && w.conn_gen == used.connection
-        && w.reservation_id == reservation
-        && written <= w.bytes
-        && w.bytes <= reserved_bytes
+        && wire.attempted == w.bytes
+        && w.bytes <= attempt.reserved_bytes
+        && leg_matches(attempt, wire)
 }
 
 // Elapsed boot nanoseconds since blocking the bulk writer. Include both

@@ -108,8 +108,12 @@ candidate cannot be recycled in that connection.
 
 The single outstanding intent slot records a queued switch or a pending
 result. A switch, refusal, wire write or no-effect decision precedes
-`SendResult`, which only frees the slot. Correlate by the original intent
-in the trace. Admission separates the durable `Reviewed` map and receipt
+`SendResult`, which only frees the slot. This fixture uses the original
+intent alone. For an admitted write, the [transport oracle](../../core/programs/fleet_topology/oracle.hirsel)
+matches both admission ID and intent within the issuing context and
+connection generation. A retry can reuse the intent with a fresh ID.
+
+Admission separates the durable `Reviewed` map and receipt
 query from original `ChildResult` deliveries. The Catalog revision counts
 immutable decisions, including refusals and conflicts. A pinned answer retains
 its provenance when a delayed reply arrives. Placement requires two commitments. Issuer
