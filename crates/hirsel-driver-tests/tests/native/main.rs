@@ -1,7 +1,6 @@
 hirsel_guard::install!();
 
 mod authority;
-mod callable;
 mod case_runs;
 mod contracts;
 mod entries;

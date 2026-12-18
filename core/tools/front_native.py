@@ -23,6 +23,8 @@ build and its observable result in `// program:` lines:
     // program: std                      the program also depends on the std package
     // program: core add                 core/front/runtime/core/<name>/<module>.hirsel are new core modules
     // program: core replace             ... or is the whole core package
+    // program: core-append map path     append a repo-relative file to a copy of core.<module>
+    // program: refuse                   expect build refusal matching the file's // expect: refuse rules
     // program: also-release llvm        on that backend also build and run the release profile
 """
 import argparse
@@ -44,7 +46,8 @@ ROOT = Path(__file__).resolve().parents[2]
 def spec(path):
     found = dict(limit=1_048_576, instances=None, grants=[], dir=False, dir_input=None, argv=[], exit=0,
                  stdout=b'', stderr=b'', stderr_prefix=None, stdout_lines=None, close=None,
-                 stdout_read=None, repeat=[], prepend=[], std=False, core=None, also_release=None)
+                 stdout_read=None, repeat=[], prepend=[], std=False, core=None, core_append=[],
+                 refuse=False, also_release=None)
     declared = False
     for line, text in enumerate(path.read_text().splitlines(), 1):
         match = re.fullmatch(r'// program: ([a-z-]+)(?: (.*))?', text)
@@ -53,7 +56,9 @@ def spec(path):
         declared = True
         key, value = match.groups()
         where = f'{path}:{line}'
-        if key == 'run' and value is None:
+        if key in ('run', 'refuse') and value is None:
+            if key == 'refuse':
+                found['refuse'] = True
             continue
         if value is None:
             if key in ('dir', 'std'):
@@ -83,6 +88,9 @@ def spec(path):
             found['prepend'].append(value)
         elif key == 'core' and value in ('add', 'replace'):
             found['core'] = value
+        elif key == 'core-append':
+            module, rel = value.split(' ', 1)
+            found['core_append'].append((module, rel))
         elif key == 'also-release' and value in ('llvm', 'cranelift'):
             found['also_release'] = value
         else:
@@ -97,15 +105,25 @@ def fixtures(root):
         if (declared := spec(path)) is None:
             raise ValueError(f'{path}: every runtime fixture declares // program: lines')
         found[name] = (path, declared)
-    for path in sorted((root / 'core/front/cases/body').glob('*.hirsel')):
-        if (declared := spec(path)) is not None:
-            found['body/' + path.stem] = (path, declared)
+    for folder, prefix in (('core/front/cases/body', 'body/'), ('core/front/fixtures', 'fixtures/')):
+        for path in sorted((root / folder).glob('*.hirsel')):
+            if (declared := spec(path)) is not None:
+                found[prefix + path.stem] = (path, declared)
     return found
 
 
-def core_sources(root, name, declared):
+def core_sources(root, name, declared, scratch):
     sources = [{'file': str(p.resolve()), 'modules': [p.stem], 'signatures': True}
                for p in sorted((root / 'core/core').glob('*.hirsel'))]
+    for module, rel in declared['core_append']:
+        for entry in sources:
+            if entry['modules'] == [module]:
+                merged = scratch / f'core-{module}.hirsel'
+                merged.write_text(Path(entry['file']).read_text() + (root / rel).read_text())
+                entry['file'] = str(merged)
+                break
+        else:
+            raise ValueError(f'{name}: core has no module {module} to append')
     if declared['core'] is None:
         return sources
     extra = sorted((root / 'core/front/runtime/core' / name).glob('*.hirsel'))
@@ -207,11 +225,13 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                     for token, text in declared['repeat']:
                         source = ''.join(line if line.startswith('// program:') else line.replace(token, text)
                                          for line in source.splitlines(keepends=True))
+                    if declared['refuse']:
+                        source += '\npub fn main() -> Result[(), Exit] { Ok(()) }\n'
                     program = scratch / 'main.hirsel'
                     program.write_text(source)
                     core = {'name': 'core', 'version': '1'}
                     packages = [{'package': core, 'dependencies': [],
-                                 'sources': core_sources(root, name, declared)}]
+                                 'sources': core_sources(root, name, declared, scratch)}]
                     if declared['std']:
                         sys.path.insert(0, str(ROOT))
                         from tools.lib.hcfg import library_sources
@@ -243,20 +263,36 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                         built = progress.run(command, cwd=root, capture_output=True)
                         reply = json.loads(built.stdout)
                         product = reply['result'] or {}
-                        if built.returncode or not product.get('accepted') or not product.get('native'):
-                            stop = (product.get('reachable') or {}).get('first_stops') or reply.get('error')
-                            raise ValueError(f'build exit {built.returncode}: {stop}; '
-                                             f'{built.stderr.decode(errors="replace")}')
-                        row['built'] = True
-                        run_command = (([str(emulator), '-L', str(sysroot)] if emulator else [])
-                                       + [str(binary), *declared['argv']])
-                        result = run_program(run_command, scratch, declared, progress)
+                        if declared['refuse']:
+                            want_rules = [line.removeprefix('// expect: refuse ').split(' ')[0]
+                                          for line in path.read_text().splitlines()
+                                          if line.startswith('// expect: refuse ')]
+                            if not want_rules:
+                                raise ValueError('refuse fixture needs at least one // expect: refuse line')
+                            if built.returncode == 0 or product.get('accepted') or product.get('native') or binary.exists():
+                                raise ValueError('expected build refusal, but build succeeded')
+                            got_rules = [d['rule'] for d in reply.get('diagnostics') or [] if d.get('kind') == 'refusal']
+                            if got_rules != want_rules:
+                                raise ValueError(f'refusal rules {got_rules!r} != {want_rules!r}')
+                            incomplete = [d for d in reply.get('diagnostics') or [] if d.get('kind') != 'refusal']
+                            if incomplete or (reply.get('error') or {}).get('code') != 'build_refused':
+                                raise ValueError(f'unexpected refusal outcome: {incomplete!r} {reply.get("error")!r}')
+                        else:
+                            if built.returncode or not product.get('accepted') or not product.get('native'):
+                                stop = (product.get('reachable') or {}).get('first_stops') or reply.get('error')
+                                raise ValueError(f'build exit {built.returncode}: {stop}; '
+                                                 f'{built.stderr.decode(errors="replace")}')
+                            row['built'] = True
+                            run_command = (([str(emulator), '-L', str(sysroot)] if emulator else [])
+                                           + [str(binary), *declared['argv']])
+                            result = run_program(run_command, scratch, declared, progress)
                     row['ran'] = True
-                    check(result, declared)
-                    if declared['dir_input'] is not None:
-                        assert (grant / 'input').read_bytes() == declared['dir_input'], 'granted input changed'
-                    else:
-                        assert not list(grant.iterdir()), 'granted directory has unexpected contents'
+                    if not declared['refuse']:
+                        check(result, declared)
+                        if declared['dir_input'] is not None:
+                            assert (grant / 'input').read_bytes() == declared['dir_input'], 'granted input changed'
+                        else:
+                            assert not list(grant.iterdir()), 'granted directory has unexpected contents'
                     row['passed'] = True
                 except (OSError, ValueError, AssertionError) as error:
                     row['failure'] = str(error)

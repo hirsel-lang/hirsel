@@ -116,28 +116,3 @@ pub(super) fn ordered_case(backend: Backend, source: &str) {
     let dir = tempfile::tempdir().unwrap();
     run_clean(&build(backend, false, source, dir.path()), 0);
 }
-
-pub(super) fn refused_case(backend: Backend, case: &str) {
-    let rules: Vec<&str> = case
-        .lines()
-        .filter_map(|l| l.strip_prefix("// expect: refuse ")?.split(' ').next())
-        .collect();
-    assert!(!rules.is_empty(), "a refuse line");
-    let dir = tempfile::tempdir().unwrap();
-    let source = format!("{case}\npub fn main() -> Result[(), Exit] {{ Ok(()) }}\n");
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(case_request(&source, dir.path()), &mut Meter::new(false))
-        .unwrap();
-    let found: Vec<&str> = product
-        .diagnostics
-        .iter()
-        .map(|d| d.rule.as_str())
-        .collect();
-    assert_eq!(found, rules);
-    assert!(product.incomplete.is_empty());
-    let entry = DefPath::from_full("app@1/main/main").unwrap();
-    assert!(matches!(
-        product.build(&entry, &native_options(backend, dir.path())),
-        Err(hirsel_core_driver::NativeStop::Check(message)) if message.contains(rules[0])
-    ));
-}
