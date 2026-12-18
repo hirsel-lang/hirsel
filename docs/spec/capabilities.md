@@ -341,6 +341,7 @@ pub fn ensure(p: Places, key: Bytes, seed: Bytes) -> Result[Ensured, Refused] wa
 pub fn inspect(p: Places, key: Bytes) -> Result[Inspection, Refused] waits
 pub fn ensure_from(p: Places, key: Bytes, seed: Bytes, parent_key: Bytes, expected_source: PlaceKey, at: ForkAt, request_id: Bytes) -> Result[Forked, ForkRefused] waits
 pub fn resolve_cut(p: Places, parent_key: Bytes, expected_source: PlaceKey, at: ForkAt, mode: CutMode, request_id: Bytes) -> Result[CutId, ForkRefused] waits
+pub fn append_cut_id_prefix(mut out: Bytes, store_hi: u64, store_lo: u64, branch: u32, boundary: CutBoundary) -> bool noalloc
 pub fn cut_id_bytes(id: CutId) -> Bytes
 pub fn cut_id_of_bytes(raw: Bytes) -> Result[CutId, ForkRefused]
 pub fn remove(p: Places, key: Bytes, expected: PlaceKey) -> Result[(), Refused] waits
@@ -353,6 +354,12 @@ pub fn seed_bytes(s: Seed) -> Bytes
 pub fn seed_key(s: Seed) -> Bytes
 pub fn seed_place(s: Seed) -> PlaceKey
 ```
+
+`append_cut_id_prefix` appends the first 69 bytes of the 101-byte little-endian
+`cut_id_bytes` encoding, through `frame_end`. It returns `false` without changing
+`out` if fewer than 69 bytes of spare capacity remain. The full ID ends in its
+32-byte root. The root commitment uses the same prefix followed by the 48-byte
+base manifest digest.
 
 `Places` and `Seed` are plain and `send`. `PlaceKey` is `codec + key + send` and has no
 constructor: a program gets one only inside a `Reach` or from its own `Seed`
