@@ -91,6 +91,23 @@ pkg fn hidden() -> u32 { 7 }
 pub fn generic[T](take x: T) -> T { take x }
 '''
 
+TARGET_ARMS = ROOT / 'tools/tests/native_compute/fixtures/digest/targets.hirsel'
+
+# The native compute laws select the other arm of this source.
+TARGETS_CONSUMER = '''
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {load} from './targets-sdk/index.js';
+const bytes = await readFile(new URL('./targets-sdk/compute.wasm', import.meta.url));
+const descriptor = JSON.parse(new TextDecoder().decode(
+    WebAssembly.Module.customSections(new WebAssembly.Module(bytes), 'hirsel.compute.v2')[0])).descriptor;
+assert.equal(descriptor.target, 'wasm32-unknown-unknown');
+assert.equal(descriptor.layout, 'form-wasm32-v1');
+const binding = await load(bytes);
+assert.deepEqual(binding.call.modules.targets.entries.needs_freestanding({bytes: 1_000_000n, steps: 10_000_000n}),
+    {tag: 'Returned', value: 23n});
+'''
+
 CONSUMER = '''
 import assert from 'node:assert/strict';
 import {webcrypto} from 'node:crypto';
@@ -229,12 +246,13 @@ def check_dx(compiler, scratch, node, tsc):
         (package / 'hirsel.hcfg').write_text(
             'pkg_v1.Package(name: "app.example/compute_dx", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, '
             'sources: [("ledger.hirsel", "ledger"), ("labels.hirsel", "labels"), '
-            '("overlap.hirsel", "labels.apply")], '
+            '("overlap.hirsel", "labels.apply"), ("targets.hirsel", "targets")], '
             f'dependencies: [{STD}], compute_exports: Some({json.dumps(entries)}){profile})\n')
 
     aborts = (ROOT / 'core/front/fixtures/unwrap-abort.hirsel').read_text()
     (package / 'ledger.hirsel').write_text(LEDGER + '\n' + aborts)
     (package / 'overlap.hirsel').write_text('pub fn leaf() -> u32 { 41 }\n')
+    (package / 'targets.hirsel').write_text(TARGET_ARMS.read_text())
     labels = package / 'labels.hirsel'
     source = '''pub fn apply(shard: u32, debit: u32, credit: u32, limits: u32, class: u32) -> u32 {
         shard + debit * 2u32 + credit * 3u32 + limits * 5u32 + class * 7u32
@@ -318,6 +336,7 @@ def check_dx(compiler, scratch, node, tsc):
         (['ledger.hidden'], 'compute requires a public function'),
         (['ledger.generic'], 'compute requires a closed synchronous function'),
         (['ledger.echo', 'ledger.echo'], 'DuplicateStubName'),
+        (['targets.needs_host'], f'{identity}/targets/needs_host'),
     ):
         manifest(entries)
         for command in (build, sdk):
@@ -327,6 +346,14 @@ def check_dx(compiler, scratch, node, tsc):
             assert declared.stderr == flags.stderr and diagnostic in declared.stderr.decode(), (entries, declared, flags)
             if entries == ['ledger.refused_host']:
                 assert b'runtime.root_limit' in declared.stderr, declared.stderr
+            if entries == ['targets.needs_host']:
+                assert b'target.unsupported' in declared.stderr and b'needs host' in declared.stderr, declared.stderr
+                assert b'needs freestanding' not in declared.stderr, declared.stderr
+    manifest(['targets.needs_freestanding'])
+    arms = run(sdk, 'targets-sdk')
+    assert arms.returncode == 0, arms.stderr.decode()
+    (scratch / 'targets-consumer.mjs').write_text(TARGETS_CONSUMER)
+    subprocess.run([node, scratch / 'targets-consumer.mjs'], check=True)
     # 16 pages are 1 MiB: the declared 1 MiB stack and the 1 MiB wire buffer cannot both fit.
     manifest(selected, ', compute: Some(Compute(memory_pages: 16, stack_bytes: 1048576))')
     for command in (build, sdk):

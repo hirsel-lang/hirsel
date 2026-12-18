@@ -52,7 +52,7 @@ TALLY_ROLES = [
     ('probe', 'view'), ('push', 'step'), ('restore', 'open'), ('scale', 'call'),
     ('snapshot', 'view'), ('sum', 'view'),
 ]
-DIGEST_ROLES = [(name, 'call') for name in ('divide', 'echo', 'fill', 'fold', 'hog', 'ordered')]
+DIGEST_ROLES = [(name, 'call') for name in ('divide', 'echo', 'fill', 'fold', 'hog', 'ordered', 'needs_host')]
 
 
 # SEM-10, by hand.
@@ -250,6 +250,18 @@ class Laws:
             self.assertEqual((int(abi), size_ok), (2, '1'))
             self.assertEqual(int(memory_bytes), MEMORY_PAGES * 65536)
             self.assertEqual(bytes.fromhex(descriptor), BUILD.descriptor[product])
+
+    def test_target_arms_select_one_source(self):
+        descriptor = json.loads(BUILD.descriptor['digest'])['descriptor']
+        self.assertEqual(descriptor['target'], BUILD.target)
+        self.assertEqual(descriptor['layout'], 'form-wasm32-v1')
+        self.assertEqual(self.digest().frame('needs_host', b''), (OK, u64(11)))
+        refused = BUILD.unsupported
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn('local/native_digest@1/targets/needs_freestanding', refused.stderr)
+        self.assertIn('target.unsupported', refused.stderr)
+        self.assertIn('needs freestanding', refused.stderr)
+        self.assertNotIn('needs host', refused.stderr)
 
     # --- preflight and phase refusals ------------------------------------------------------
 
@@ -649,10 +661,26 @@ class Build:
             if len(found) != 1:
                 raise AssertionError(f'{product}: header names no single HC_PRODUCT symbol')
             self.symbol[product] = found[0]
+        self.target = args.target
+        self.unsupported = self.refused_arm(args, runner, hirsel, env)
         if self.symbol['tally'] == self.symbol['digest']:
             raise AssertionError('two products share the symbol ' + self.symbol['tally'])
         self.audit_archives(args, out)
         self.link(args, out)
+
+    def refused_arm(self, args, runner, hirsel, env):
+        """Build the digest source with only its freestanding arm exported; return the refusal."""
+        package = self.dir / 'digest-freestanding'
+        shutil.copytree(HERE / 'fixtures' / 'digest', package)
+        config = package / 'hirsel.hcfg'
+        config.chmod(0o644)
+        text = config.read_text()
+        start, end = text.index('compute_exports: Some(['), text.index(']),', text.index('compute_exports'))
+        config.write_text(text[:start] + 'compute_exports: Some(["targets.needs_freestanding"' + text[end:])
+        return subprocess.run([*runner, str(hirsel), 'build', str(package), '--product', 'compute',
+                               '--emit', 'staticlib', '--target', args.target,
+                               '--output', str(self.dir / 'digest-freestanding-out')],
+                              cwd=self.dir, env=env, capture_output=True, text=True)
 
     def audit_archives(self, args, out):
         """Separate archives must not define a common global, and neither may hold writable data."""
