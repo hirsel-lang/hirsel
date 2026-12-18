@@ -310,6 +310,7 @@ fn admission_rejects_double_drop_before_codegen() {
     parity::owner_and_writer_modes();
     held::payload_authority();
     aliases::repeated_holder();
+    aliases::enclosing_holders();
     held::view_authority();
     let valid_entry = r#"core v1
 type t0 = resource "app@1/main/R" drop f2 { id: u64 }
@@ -428,6 +429,7 @@ fn admission_rejects_use_after_drop_before_codegen() {
     held::retag();
     held::held_words();
     aliases::captured_words();
+    aliases::copied_fields();
     held::region_storage();
     let uad_entry = r#"core v1
 type t0 = resource "app@1/main/R" drop f3 { id: u64 }

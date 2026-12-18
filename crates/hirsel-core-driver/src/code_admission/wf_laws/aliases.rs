@@ -122,3 +122,129 @@ fn f1 = n1 g1 extern
         (&writable(&copied), ""),
     ]);
 }
+
+pub(super) fn enclosing_holders() {
+    let source = r#"core v1
+type t0 = own "Data" { value: u64 }
+type t1 = own "Holder" { item: rc t0 }
+type t2 = own "Pair" { left: t1, right: t1 }
+pointee p0 = node rc t0
+sig g0 = (&mut t2, u64) -> ()
+sig g1 = (&view t1) -> ()
+inst n0 = app@1/main/update [] []
+inst n1 = app@1/main/inspect [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 field 0 : ptr p0
+  addr a1 = v0 field 0 : t1
+  addr a2 = a1 field 0 : ptr p0
+  addr a3 = v3 field 1 field 0 : u64
+b0(v0: ptr(place t2), v1: u64):
+  address a0
+  v2: ptr p0 = read a0
+  address a1
+  address a2
+  v3: ptr p0 = read a2
+  v4: bool = try_unwrap v2 rc
+  branch v4, b1, b2
+b1:
+  BEFORE
+  address a3
+  store a3, v1
+  AFTER
+  return
+b2:
+  return
+}
+fn f1 = n1 g1 extern
+"#;
+    let call = "call f1 g1 (&a1)";
+    let before = |s: &str| s.replace("BEFORE", call).replace("AFTER", "");
+    let after = |s: &str| s.replace("AFTER", call).replace("BEFORE", "");
+    let sibling = |s: &str| s.replace("a1 = v0 field 0", "a1 = v0 field 1");
+    let direct = source.replace("a3 = v3", "a3 = v2");
+    let indirect = source
+        .replace("a2 = a1", "a2 = v3")
+        .replace("a3 = v3", "a3 = v4")
+        .replace("address a2", "v3: ptr(place t1) = pointer a1\n  address a2")
+        .replace("v3: ptr p0", "v4: ptr p0")
+        .replace("v4: bool", "v5: bool")
+        .replace("branch v4", "branch v5");
+    let edge = source
+        .replace("a3 = v3", "a3 = v5")
+        .replace("branch v4, b1,", "branch v4, b1(v3),")
+        .replace("b1:", "b1(v5: ptr p0):");
+    let bad = "f0: b1: a3: a counted payload whose node may have another holder";
+    parity_laws(&[
+        (&before(&direct), bad),
+        (&after(&direct), ""),
+        (&before(&sibling(&direct)), ""),
+        (&after(source), ""),
+        (&after(&sibling(source)), bad),
+        (&after(&indirect), ""),
+        (&after(&sibling(&indirect)), bad),
+        (&after(&edge), ""),
+        (&after(&sibling(&edge)), bad),
+        (&before(&edge), bad),
+    ]);
+}
+
+pub(super) fn copied_fields() {
+    let source = r#"core v1
+type t0 = own "Item" { x: u64 }
+pointee p0 = place t0
+type t1 = scoped "Env" { slot: view ptr p0 }
+type t2 = scoped "Pair" { a: ptr p0, b: ptr p0 }
+sig g0 = (borrow mut(place t1), borrow mut p0) -> ()
+sig g1 = (borrow mut p0) -> ()
+inst n0 = app@1/main/copy [] []
+inst n1 = app@1/main/change [] []
+fn f0 = n0 g0 {
+  slot s0 = t2
+  slot s1 = t2
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = s0 : t2
+  addr a2 = a1 field 0 : ptr p0
+  addr a3 = a1 field 1 : ptr p0
+  addr a4 = s1 : t2
+  addr a5 = s1 field 0 : ptr p0
+b0(v0: ptr(place t1), v1: ptr p0):
+  live s0
+  live s1
+  address a0
+  v2: ptr p0 = read a0
+  address a1
+  address a2
+  address a3
+  store a2, v2
+  store a3, v1
+  address a4
+  copy a4, a1, whole
+  address a5
+  v3: ptr p0 = read a5
+  call f1 g1 (v3)
+  dead s1
+  dead s0
+  return
+}
+fn f1 = n1 g1 extern
+"#;
+    let sibling = |s: &str| s.replace("a5 = s1 field 0", "a5 = s1 field 1");
+    let moved = source.replace("whole", "whole move");
+    let reversed = source.replace(
+        "store a2, v2\n  store a3, v1",
+        "store a2, v1\n  store a3, v2",
+    );
+    let bad = "f0: v3: a mutable argument through a read-only capture";
+    parity_laws(&[
+        (source, bad),
+        (&sibling(source), ""),
+        (&moved, bad),
+        (&sibling(&moved), ""),
+        (&reversed, ""),
+        (&sibling(&reversed), bad),
+        (
+            &source.replace("borrow mut p0) -> ()\ninst", "borrow view p0) -> ()\ninst"),
+            "",
+        ),
+    ]);
+}
