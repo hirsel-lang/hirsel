@@ -1103,8 +1103,11 @@ A **static string literal constant** has type `String` and its
 computed constant, above. Any other `e` is refused: never a concatenation or a byte
 string. Each use of a static string literal constant is its literal,
 under the literal's contract ([core](core.md)): static, allocating nothing and never
-charged. A `String` appears in no other constant's type, so `(String, u64)` and a record
-with a `String` field are refused here, at the type, and so is every other non-plain type.
+charged. A manifest constant's initialiser may hold static string literals, or static string
+literal constants, inside tuples, `Inline` arrays and owning records that are neither
+resources nor scoped, nested to any depth, as in `const PAIR: (String, u64) = ("a", 1)`. Its
+every other part is plain. A string computed in such an aggregate, an `Option[String]`, a
+variant that is not plain and any other owning value are refused.
 
 **Toolchain constants**. The constants of core module `target`, `os` and
 `arch`, end at their type, by the core library's power to leave a declaration to the
