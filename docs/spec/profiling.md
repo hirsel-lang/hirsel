@@ -856,8 +856,12 @@ of a turn outside a batch, until a sealed journal group takes it. While a
 cut runs on the Head, `cut_wait` covers each batch staged since the last
 seal other than the batch whose commit owns the cut, so a request held back
 by another commit's cut joins that cut explicitly rather than by
-overlapping it. `release_wait` on a sync runs from the Log Unit's
-acknowledgement until the Head takes it.
+overlapping it. `log_issue` starts before the Head publishes the final group
+message and ends when the Log Unit takes it. `release_wait` runs from the
+Log Unit's acknowledgement until the Head takes it. For a single group the
+wait belongs to the sync. When groups share a sync, each group links to
+that sync and directly to its own durable prefix. Each acknowledgement's
+wait belongs to its prefix so the other group cannot inherit its release.
 
 `stage_busy` holds each stage's busy time as the union of its closed
 intervals, so overlapping intervals of one stage count once, with their
