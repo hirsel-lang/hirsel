@@ -164,3 +164,167 @@ b0(v0: ptr(place t0)):
         ),
     ]);
 }
+
+pub(super) fn runtime_words() {
+    let bad = r#"core v1
+sig g0 = () -> ()
+inst n0 = app@1/main/arity [] []
+fn f0 = n0 g0 {
+b0:
+  call rt.ARG g0 ()
+  return
+}
+"#;
+    let state = r#"core v1
+type t0 = scoped "State" { words: array 4 u64 }
+pointee p0 = place t0
+sig g0 = (borrow mut p0) -> ()
+inst n0 = app@1/main/state [] []
+fn f0 = n0 g0 {
+b0(v0: ptr p0):
+  call rt.map_hash_start g0 (v0)
+  return
+}
+"#;
+    let read = r#"core v1
+pointee p0 = storage seq u8
+sig g0 = (borrow view p0, u64) -> (u64)
+inst n0 = app@1/main/data [] []
+fn f0 = n0 g0 {
+b0(v0: ptr p0, v1: u64):
+  v2: u64 = call rt.map_hash_bytes g0 (v0, v1)
+  return v2
+}
+"#;
+    let carrier = r#"core v1
+type t0 = scoped "Bytes" { data: view seq u8 }
+pointee p0 = place t0
+sig g0 = (borrow view p0) -> (bool)
+inst n0 = app@1/main/output [] []
+fn f0 = n0 g0 {
+b0(v0: ptr p0):
+  v1: bool = call rt.describe_emit g0 (v0)
+  return v1
+}
+"#;
+    let bind = r#"core v1
+pointee p0 = descriptor g1
+pointee p1 = pack g1
+sig g0 = (borrow view p0) -> (own p1)
+sig g1 = () -> ()
+sig g2 = (u64) -> ()
+inst n0 = app@1/main/pack [] []
+fn f0 = n0 g0 {
+b0(v0: ptr p0):
+  v1: ptr p1 = call rt.code_bind g0 (v0)
+  return v1
+}
+"#;
+    let guest = r#"core v1
+pointee p0 = place u64
+sig g0 = (borrow mut p0, u32, u64) -> ()
+inst n0 = app@1/main/store [] []
+fn f0 = n0 g0 {
+b0(v0: ptr p0, v1: u32, v2: u64):
+  call rt.store_u64 g0 (v0, v1, v2)
+  return
+}
+"#;
+    let hash = "f0: b0: MapHashStart through another signature";
+    let input = "f0: b0: MapHashBytes through another signature";
+    let output = "f0: b0: DescribeEmit through another signature";
+    let code = "f0: b0: CodeBind through another signature";
+    let store = "f0: b0: GuestMemory(StoreU64) through another signature";
+    parity_laws(&[
+        (&state.replace("array 4", "array 3"), hash),
+        (state, ""),
+        (&state.replace("borrow mut", "borrow view"), hash),
+        (&state.replace("array 4 u64", "seq u64"), hash),
+        (&state.replace("array 4 u64", "array 32 u8"), ""),
+        (read, ""),
+        (&read.replace("storage seq u8", "place u64"), ""),
+        (&read.replace("storage seq u8", "storage seq u16"), input),
+        (&read.replace("borrow view", "borrow mut"), input),
+        (carrier, ""),
+        (&carrier.replace("view seq u8", "frozen_bytes"), ""),
+        (&carrier.replace("view seq u8", "view seq u16"), output),
+        (&carrier.replace("borrow view", "borrow mut"), output),
+        (bind, ""),
+        (&bind.replace("pack g1", "pack g2"), code),
+        (&bind.replace("descriptor g1", "fn g1"), code),
+        (guest, ""),
+        (&guest.replace("borrow mut", "borrow view"), store),
+        (&guest.replace("place u64", "place u32"), store),
+        (
+            &guest.replace("store_u64", "store_u32"),
+            "f0: b0: GuestMemory(StoreU32) through another signature",
+        ),
+    ]);
+    let cases: Vec<_> = [
+        ("compare_bytes", "CompareBytes"),
+        ("map_hash_bytes", "MapHashBytes"),
+        ("map_strong_bytes", "MapStrongBytes"),
+        ("map_place_bytes", "MapPlaceBytes"),
+        ("map_hash_start", "MapHashStart"),
+        ("map_strong_start", "MapStrongStart"),
+        ("map_hash_add_word", "MapHashAddWord"),
+        ("map_hash_add_bytes", "MapHashAddBytes"),
+        ("map_hash_finish", "MapHashFinish"),
+        ("sha1_blocks", "Sha1Blocks"),
+        ("sha1_compress", "Sha1Compress"),
+        ("sha256_blocks", "Sha256Blocks"),
+        ("sha512_blocks", "Sha512Blocks"),
+        ("xxh3_short", "Xxh3Short"),
+        ("xxh3_stripes", "Xxh3Stripes"),
+        ("xxh3_blocks", "Xxh3Blocks"),
+        ("crc32", "Crc32"),
+        ("crc32c", "Crc32c"),
+        ("crc64nvme", "Crc64Nvme"),
+        ("try_aes_round", "TryAesRound"),
+        ("try_clmul", "TryClmul"),
+        ("mldsa65_verify", "Mldsa65Verify"),
+        ("argon2id", "Argon2id"),
+        ("telemetry_emit", "TelemetryEmit"),
+        ("telemetry_close", "TelemetryClose"),
+        ("telemetry_drain", "TelemetryDrain"),
+        ("args_get", "ArgsGet"),
+        ("describe_emit", "DescribeEmit"),
+        ("class_install_reply", "ClassInstallReply"),
+        ("static_string", "StaticString"),
+        ("static_frozen", "StaticFrozen"),
+        ("code_bind", "CodeBind"),
+        ("code_load", "CodeLoad"),
+        ("code_share", "CodeShare"),
+        ("code_slot_new", "CodeSlotNew"),
+        ("code_activate", "CodeActivate"),
+        ("code_dispatch_begin", "CodeDispatchBegin"),
+        ("code_identity", "CodeIdentity"),
+        ("code_revision", "CodeRevision"),
+        ("guest_size", "GuestMemory(Size)"),
+        ("guest_read", "GuestMemory(Read)"),
+        ("guest_read_into", "GuestMemory(ReadInto)"),
+        ("guest_write", "GuestMemory(Write)"),
+        ("load_u32", "GuestMemory(LoadU32)"),
+        ("load_u64", "GuestMemory(LoadU64)"),
+        ("store_u32", "GuestMemory(StoreU32)"),
+        ("store_u64", "GuestMemory(StoreU64)"),
+        ("reserve_enter", "IsolateEnter { reserve: true }"),
+        ("reserve_leave", "IsolateLeave { reserve: true }"),
+        ("reserve_catch", "IsolateCatch { reserve: true }"),
+        ("isolate_enter", "IsolateEnter { reserve: false }"),
+        ("isolate_catch", "IsolateCatch { reserve: false }"),
+    ]
+    .into_iter()
+    .map(|(op, name)| {
+        (
+            bad.replace("ARG", op),
+            format!("f0: b0: {name} through another signature"),
+        )
+    })
+    .collect();
+    let inputs: Vec<_> = cases
+        .iter()
+        .map(|(s, e)| (s.as_str(), e.as_str()))
+        .collect();
+    parity_laws(&inputs);
+}
