@@ -151,36 +151,38 @@ fn main() -> io::Result<()> {
             Some(OPERATOR_WIRE),
             &["hirsel.ai/operator_wire@1/wire/worker"],
         )
-    } else if program == "edge_policy" {
+    } else if let Some((files, domain, root)) = match program.to_str() {
+        Some("edge_policy") => Some((
+            &[
+                ("edge-policy-schema", "runner"),
+                ("edge-policy-wire", "runner"),
+            ][..],
+            "hirsel.edge-policy.v1",
+            &["runner@1/runner/encode_edge_policies"][..],
+        )),
+        Some("dev_front") => Some((
+            &[("dev-front", "runner")][..],
+            "hirsel.dev-front.v1",
+            &["runner@1/runner/dev_front"][..],
+        )),
+        Some("dns_grant") => Some((
+            &[("dns-grant-schema", "runner"), ("dns-grant-wire", "runner")][..],
+            "hirsel.dns-grant.v1",
+            &["runner@1/runner/encode_dns_wire"][..],
+        )),
+        _ => None,
+    } {
         packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
         packages.insert(
             0,
             modules(
                 &sources.join("core/programs/runner"),
                 "runner",
-                &[
-                    ("edge-policy-schema", "runner"),
-                    ("edge-policy-wire", "runner"),
-                ],
+                files,
                 &["core", "std"],
             ),
         );
-        (
-            Some("hirsel.edge-policy.v1"),
-            &["runner@1/runner/encode_edge_policies"],
-        )
-    } else if program == "dev_front" {
-        packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
-        packages.insert(
-            0,
-            modules(
-                &sources.join("core/programs/runner"),
-                "runner",
-                &[("dev-front", "runner")],
-                &["core", "std"],
-            ),
-        );
-        (Some("hirsel.dev-front.v1"), &["runner@1/runner/dev_front"])
+        (Some(domain), root)
     } else if program == "evaluator" {
         packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
         packages.insert(
