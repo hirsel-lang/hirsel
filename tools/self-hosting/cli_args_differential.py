@@ -1,11 +1,12 @@
-"""Compare the Hirsel command line against the installed `hirsel` on help and refusals."""
+"""Compare the Hirsel command line against the installed `hirsel` on help, refusals and supplied fmt input."""
 from concurrent.futures import ThreadPoolExecutor
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tempfile
 
+from bootstrap import package_units
 from registered_shell import standalone
 
 UNSERVED = 70
@@ -15,6 +16,16 @@ MALFORMED = ("store/" + HEX.upper(), "store/1", "@", f"host/{HEX}/{HEX[:-1]}", f
 BARE = ("one", "one_or_pair", "many", "guest_tail")
 SERVED = ("help", "toolchain", "lock inspect")
 SUPPLIED = "--stdin"
+READ_LIMIT = 1 << 20
+MODES = {"source": (), "signatures": ("--signatures",), "data": ("--data",)}
+CORPUS = (("source", "compiler/hirsel-cli-args/render.hirsel"), ("source", "compiler/hirsel-format/program.hirsel"),
+          ("source", "compiler/hirsel-source/syntax.hirsel"), ("source", "core/std/lock-schema.hirsel"),
+          ("source", "tools/self-hosting/format_laws.hirsel"), ("signatures", "core/core/string.hirsel"),
+          ("signatures", "core/core/char.hirsel"), ("data", "compiler/hirsel-cli-args/hirsel.hcfg"),
+          ("data", "compiler/hirsel.hcfg"), ("data", "compiler/hirsel.lock"))
+REFUSED = (("source", b"\xff\n"), ("source", b"fn main( {\n"), ("source", b"fn f() {}\x00\n"),
+           ("signatures", b"fn f() {\n"), ("data", b""), ("data", b"\n"), ("data", b"a: [1,2\n"), ("data", b"pkg_v1.Package(\n"))
+FMT_PATHS = ("x", "a.hcfg", "a.hcfg/", "x.hcfg/.", ".hcfg", "dir/.", "a..hcfg")
 PACKAGE = Path("compiler/hirsel-cli-args")
 STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
        "float", "float-ieee", "float-math", "cursor")
@@ -25,17 +36,18 @@ def layout(compiler, kit, work):
     units = [(f"std.{stem.partition('-')[0]}", Path(f"core/std/{stem}.hirsel").read_bytes()) for stem in STD]
     for module in ("docs_library", "environment_plan"):
         units.append((f"evaluator.{module}", Path(f"compiler/hirsel-guest-eval/{module}.hirsel").read_bytes()))
+    units.extend((unit, path.read_bytes()) for path, unit in package_units(Path("compiler/hirsel-format")))
     manifest = (PACKAGE / "hirsel.hcfg").read_text()
     units.extend((module, (PACKAGE / file).read_bytes())
                  for file, module in re.findall(r'\("([^"]+\.hirsel)", "(\w+)"\)', manifest))
     return standalone(compiler, kit, units, [], work / "cli-args", 8 << 20)
 
 
-def run(program, argv, timeout=60):
+def run(program, argv, data=b"", timeout=60):
     with tempfile.TemporaryDirectory() as home:
         env = {"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": home,
                "HIRSEL_OFFLINE": "1", "HIRSEL_NO_RESIDENT": "1"}
-        result = subprocess.run([program, *argv], cwd=home, env=env, stdin=subprocess.DEVNULL,
+        result = subprocess.run([program, *argv], cwd=home, env=env, input=data,
                                 capture_output=True, timeout=timeout)
         return result.returncode, result.stdout, result.stderr
 
@@ -164,9 +176,48 @@ def cases(commands):
                         yield [*words, short + "=v", "--zz"]
 
 
+def fmt_served(argv):
+    """fmt answers without the filesystem: mode conflicts, paths beside --stdin, and formatting supplied bytes."""
+    words = argv[1:]
+    data, signatures = "--data" in words, "--signatures" in words
+    if data and signatures:
+        return True
+    for path in (word for word in words if not word.startswith("--")):
+        hcfg = PurePosixPath(path).suffix == ".hcfg"
+        if hcfg and signatures:
+            return True
+        if hcfg or data:
+            return False
+    return SUPPLIED in words
+
+
 def served(name, argv):
-    """Requests the Direct command line dispatches, so they must match hirsel; reading supplied input is not yet served."""
+    """Requests the Direct command line dispatches, so they must match hirsel; reading supplied input is served only by fmt."""
+    if name == "fmt":
+        return fmt_served(argv)
     return (name.split(" ")[0] in SERVED or name in SERVED) and SUPPLIED not in argv
+
+
+def fmt_requests():
+    for flags in ((), ("--signatures",), ("--data",), ("--data", "--signatures")):
+        for stdin in ((), (SUPPLIED,)):
+            for path in ((), *((p,) for p in FMT_PATHS)):
+                yield ("fmt", *stdin, *flags, *path)
+
+
+def supplied():
+    """fmt input per mode: tracked files as written and unindented, the other mode's files, refused bytes, and input past the read bound."""
+    for mode, path in CORPUS:
+        text = Path(path).read_bytes()
+        loose = b"\n".join(line.lstrip() for line in text.split(b"\n"))
+        other = MODES["source" if mode == "data" else "data"]
+        for flags, data, refused in ((MODES[mode], text, False), (MODES[mode], loose, False), (other, text, True)):
+            for check in ((), ("--check",)):
+                yield ("fmt", SUPPLIED, *flags, *check), data, refused
+    for mode, data in REFUSED:
+        for check in ((), ("--check",)):
+            yield ("fmt", SUPPLIED, *MODES[mode], *check), data, True
+    yield ("fmt", SUPPLIED), b"fn f() {}\n" * 120000, False
 
 
 def invocations(commands):
@@ -202,17 +253,26 @@ def invocations(commands):
 
 
 def plan(commands):
-    """Map each request to the command it must report unserved, or None when it must match."""
-    compared = dict.fromkeys(tuple(case) for case in cases(commands))
-    unserved = {}
-    for argv, name in invocations(commands):
+    """Map each (argv, stdin) request to the command it must report unserved, or None when it must match,
+    with the requests hirsel must refuse."""
+    compared = dict.fromkeys((tuple(case), b"") for case in cases(commands))
+    unserved, refusals = {}, set()
+    for argv, name in [*invocations(commands), *((argv, "fmt") for argv in fmt_requests())]:
         if served(name, argv):
-            compared[argv] = None
+            compared[argv, b""] = None
         else:
-            unserved[argv] = name
+            unserved[argv, b""] = name
+    for argv, data, refused in supplied():
+        compared.pop((argv, data), None)
+        if refused or len(data) > READ_LIMIT:
+            unserved[argv, data] = "fmt"
+        else:
+            compared[argv, data] = None
+        if refused:
+            refusals.add((argv, data))
     if both := compared.keys() & unserved.keys():
         raise SystemExit(f"requests both compared and unserved: {sorted(both)[:5]}")
-    return {**compared, **unserved}
+    return {**compared, **unserved}, refusals
 
 
 def marker(name):
@@ -230,39 +290,48 @@ def faults(rows):
 
 
 def compare(candidate, oracle, workers=8):
-    planned = plan(declarations(oracle))
+    planned, refusals = plan(declarations(oracle))
     with ThreadPoolExecutor(workers) as pool:
-        ours = dict(zip(planned, pool.map(lambda argv: run(candidate, argv), planned)))
-        asked = [argv for argv, name in planned.items() if name is None and ours[argv][0] != UNSERVED]
-        theirs = dict(zip(asked, pool.map(lambda argv: run(oracle, argv), asked)))
-    return [(argv, name, ours[argv], theirs.get(argv)) for argv, name in planned.items()]
+        ours = dict(zip(planned, pool.map(lambda key: run(candidate, *key), planned)))
+        asked = [key for key, name in planned.items()
+                 if key in refusals or name is None and ours[key][0] != UNSERVED]
+        theirs = dict(zip(asked, pool.map(lambda key: run(oracle, *key), asked)))
+    accepted = [key for key in refusals if theirs[key][0] != 1 or theirs[key][1] or not theirs[key][2]]
+    if accepted:
+        raise SystemExit(f"hirsel does not refuse {len(accepted)} planned refusals, first {accepted[0][0]}")
+    return [(key, name, ours[key], theirs.get(key)) for key, name in planned.items()]
 
 
 def controls(rows):
     """Require the gate to reject an unserved claim on each request that must match or name another command."""
-    index = {argv: position for position, (argv, *_) in enumerate(rows)}
-    refused = next(argv for argv, name, mine, _ in rows
-                   if name is None and len(argv) == 2 and argv[1] == "--zz" and mine[0] != UNSERVED)
-    other = next(argv for argv, name, *_ in rows if name not in (None, "--version"))
-    setup = ("toolchain", "setup", "install", "--json")
-    swaps = [(("help", "--json"), (UNSERVED, b"", marker("help --json"))),
-             (("--json", "--help"), (UNSERVED, b"", marker("help"))),
-             (("--version", "x"), (UNSERVED, b"", marker("--version"))),
-             (refused, (UNSERVED, b"", marker(refused[0]))),
-             (("--version",), (UNSERVED, b"", marker("foo"))),
-             (("--version",), (UNSERVED, b"", repr(b"unknown exit 70\n").encode())),
-             (("--version",), (UNSERVED, b"hirsel\n", marker("--version"))),
-             (("--version",), (2, b"", b"hirsel: --version failed\n")),
+    index = {key: position for position, (key, *_) in enumerate(rows)}
+    refused = next(key for key, name, mine, _ in rows
+                   if name is None and len(key[0]) == 2 and key[0][1] == "--zz" and mine[0] != UNSERVED)
+    other = next(key for key, name, *_ in rows if name not in (None, "--version"))
+    loose = next(key for key, name, mine, _ in rows if name is None and key[1] and mine[1] != key[1])
+    rejected = next(key for key, name, _, actual in rows if name == "fmt" and actual is not None)
+    setup = (("toolchain", "setup", "install", "--json"), b"")
+    swaps = [((("help", "--json"), b""), (UNSERVED, b"", marker("help --json"))),
+             ((("--json", "--help"), b""), (UNSERVED, b"", marker("help"))),
+             ((("--version", "x"), b""), (UNSERVED, b"", marker("--version"))),
+             (refused, (UNSERVED, b"", marker(refused[0][0]))),
+             ((("--version",), b""), (UNSERVED, b"", marker("foo"))),
+             ((("--version",), b""), (UNSERVED, b"", repr(b"unknown exit 70\n").encode())),
+             ((("--version",), b""), (UNSERVED, b"hirsel\n", marker("--version"))),
+             ((("--version",), b""), (2, b"", b"hirsel: --version failed\n")),
              (other, (UNSERVED, b"", marker("help"))),
-             (("toolchain", "list"), (UNSERVED, b"", marker("toolchain list"))),
-             (("lock", "inspect"), (UNSERVED, b"", marker("lock inspect"))),
-             (("lock", "inspect", SUPPLIED), rows[index[("lock", "inspect")]][3]),
+             ((("toolchain", "list"), b""), (UNSERVED, b"", marker("toolchain list"))),
+             ((("lock", "inspect"), b""), (UNSERVED, b"", marker("lock inspect"))),
+             ((("lock", "inspect", SUPPLIED), b""), rows[index[("lock", "inspect"), b""]][3]),
+             (loose, (0, loose[1], b"")),
+             (rejected, rows[index[rejected]][3]),
+             ((("fmt", SUPPLIED, "a.hcfg"), b""), (2, b"", b"hirsel: fmt --stdin takes no paths\n")),
              (setup, (2, rows[index[setup]][3][1].replace(b'"contract":"read"', b'"contract":"submit"'), b""))]
-    for argv, mine in swaps:
-        row = rows[index[argv]]
-        changed = [*rows[:index[argv]], (argv, row[1], mine, row[3]), *rows[index[argv] + 1:]]
-        if [fault[0] for fault in faults(changed)] != [argv]:
-            raise SystemExit(f"gate accepts {mine!r} for {list(argv)}")
+    for key, mine in swaps:
+        row = rows[index[key]]
+        changed = [*rows[:index[key]], (key, row[1], mine, row[3]), *rows[index[key] + 1:]]
+        if [fault[0] for fault in faults(changed)] != [key]:
+            raise SystemExit(f"gate accepts {mine!r} for {list(key[0])}")
     return len(swaps)
 
 
@@ -270,8 +339,8 @@ def check(compiler, kit, work, oracle):
     """Require the Direct command line to answer every help and refusal case as `oracle` does."""
     rows = compare(layout(compiler, kit, work), oracle)
     failed = list(faults(rows))
-    for argv, name, mine, actual in failed[:20]:
-        print("argv", list(argv), "\n  hirsel:", name or actual, "\n  direct:", mine)
+    for (argv, data), name, mine, actual in failed[:20]:
+        print("argv", list(argv), f"stdin {len(data)} bytes", "\n  hirsel:", name or actual, "\n  direct:", mine)
     if failed:
         raise SystemExit(f"command line differs on {len(failed)} of {len(rows)} cases")
     rejected = controls(rows)
