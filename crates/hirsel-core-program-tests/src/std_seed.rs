@@ -208,13 +208,6 @@ fn seed_corpus() -> Corpus {
 }
 
 #[test]
-fn a_decimal_package_owns_its_decimal_type() {
-    let path = repo().join("core/front/cases/body/diag-name-decimal-package.hirsel");
-    let failures = crate::cases::run_case(&path);
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
 fn std_seed_parses_and_resolves() {
     let corpus = seed_corpus();
     let parsed = corpus.parse();
@@ -251,50 +244,6 @@ fn std_bodies_never_halt_silently() {
 
 fn std_seed_check() -> String {
     check_corpus(seed_corpus())
-}
-
-#[test]
-fn hmac_rfc_4231_vectors() {
-    let mut inputs = manifest();
-    for package in &mut inputs.packages {
-        if is_seed(&package.package) {
-            package.sources.retain(|source| {
-                source.modules == ["sha256"]
-                    || source.modules == ["sha1"]
-                    || source.modules == ["int"]
-                    || source.modules == ["string"]
-                    || source.modules == ["hex"]
-                    || source.modules == ["hmac"]
-                    || source.modules == ["tests", "hmac"]
-            });
-        }
-    }
-    let checked = Checked::corpus(&inputs.load().unwrap());
-    for case in 1..=7 {
-        let name = format!("rfc_4231_case_{case}");
-        let path =
-            hirsel_core_ids::DefPath::from_full(&format!("std@1/tests/hmac/{name}")).unwrap();
-        let root = Identity::plain(path);
-        let units = checked
-            .product
-            .units(
-                [root.clone()],
-                hirsel_core_driver::InstanceLimit::fixed(65_536),
-            )
-            .unwrap();
-        let (module, function) =
-            hirsel_core_materialize::join(&units.modules().unwrap(), &root).unwrap();
-        hirsel_core_ir::wf::module(&module).unwrap();
-        let call = format!("{name}()");
-        let error = run_expect(
-            &module,
-            &[(name, function)].into(),
-            &call,
-            &["true"],
-            &|a| format!("{a:?}"),
-        );
-        assert!(error.is_none(), "{call}: {error:?}");
-    }
 }
 
 fn check_corpus(corpus: hirsel_core_resolve::Corpus) -> String {

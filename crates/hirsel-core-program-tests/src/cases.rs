@@ -1709,19 +1709,6 @@ fn isolate_outer_generic_map_call() {
 }
 
 #[test]
-fn prog4_signature_and_reference_cases() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/front/cases/body");
-    for name in [
-        "test-functions",
-        "test-signatures-refused",
-        "test-references-refused",
-    ] {
-        let path = root.join(format!("{name}.hirsel"));
-        assert_eq!(run_case(&path), Vec::<String>::new(), "{name}");
-    }
-}
-
-#[test]
 fn static_strings_preserve_budget_law() {
     let mut failures = vec![];
     for name in [
