@@ -299,6 +299,20 @@ class FlowTests(unittest.TestCase):
                     row = r.measure(r.WASM, self.opts)
                 self.assert_blocked(row)
 
+    def test_node_from_a_mise_shim_or_mise_alone_is_the_installed_binary(self):
+        # A shim needs the user's HOME, which flows replace; systemd units have only mise on PATH.
+        installed = self.root / "installs/node/9.9.9/bin/node"
+        mise = self.root / "bin/mise"
+        mise.parent.mkdir()
+        mise.write_text(f'#!/bin/sh\n[ "$1 $2" = "which node" ] && echo {installed}\n')
+        mise.chmod(0o755)
+        shims = self.root / "shims"
+        shims.mkdir()
+        (shims / "node").symlink_to(mise)
+        for label, path in [("shim", shims), ("mise", mise.parent)]:
+            with self.subTest(path=label), patch.dict(os.environ, {"PATH": str(path)}, clear=True):
+                self.assertEqual(p.node_executable(), str(installed))
+
     def test_wasm_blocks_when_no_hirsel_node_and_node_absent_from_path(self):
         empty_path = self.root / "empty-bin"
         empty_path.mkdir()

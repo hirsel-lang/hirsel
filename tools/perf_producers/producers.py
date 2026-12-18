@@ -51,11 +51,25 @@ def environment(root):
 
 
 def node_executable():
-    if "HIRSEL_NODE" not in os.environ:
-        return "node"
-    node = os.environ["HIRSEL_NODE"].strip()
-    require(node, "HIRSEL_NODE is set but empty")
-    return os.path.abspath(node) if os.sep in node else node
+    """HIRSEL_NODE, else a real node on PATH, else the node mise selects for this checkout.
+
+    A mise shim is never returned: flows run Node under a private HOME, where the shim cannot read the
+    user's mise configuration. systemd user units carry no mise activation, so mise resolves it here."""
+    if "HIRSEL_NODE" in os.environ:
+        node = os.environ["HIRSEL_NODE"].strip()
+        require(node, "HIRSEL_NODE is set but empty")
+        return os.path.abspath(node) if os.sep in node else node
+    node = shutil.which("node")
+    shim = node and Path(node).resolve()
+    if shim and shim.name != "mise":
+        return node
+    mise = shim or shutil.which("mise")
+    if mise:
+        found = subprocess.run([mise, "which", "node"], cwd=HERE, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=30)
+        if found.returncode == 0 and os.path.isabs(found.stdout.strip()):
+            return found.stdout.strip()
+    raise FileNotFoundError("node: set HIRSEL_NODE, put node on PATH or install it with mise")
 
 
 def command(cwd, env, *args, expected=0, timeout=120):
