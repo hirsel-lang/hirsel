@@ -128,10 +128,156 @@ def client_argv(ctx):
     return list(argv)
 
 
-@stub(NETWORK, ['packet_path'])
+_SCOPE = 'context path_id leg_id grant_epoch purpose transfer_id session_id path_gen conn_gen reservation_id'
+
+
+def _uint(n, bits=64):
+    return type(n) is int and 0 <= n < 1 << bits
+
+
+def _fields(row, names):
+    if row.keys() != set(names.split()) or any(
+            not _uint(n, 32 if field == 'path_id' else 64) for field, n in row.items()):
+        raise ValueError('invalid path driver fields')
+
+
+def _endpoint(ctx, addr, hosts):
+    if addr.keys() != {'ip', 'port'} or not _uint(addr['port'], 16) or not addr['port']:
+        raise ValueError('invalid socket address')
+    for host in hosts:
+        place = ctx.hosts[host]
+        if addr['ip'] == place['address'] and place['ns'] == f'{ctx.prefix}-{host}':
+            return host
+    raise ValueError('socket outside the isolated route')
+
+
+class _Issuer:
+    """One path_driver guard per (context, conn_gen). Only LegWrite measures output."""
+
+    def __init__(self):
+        self.serial = self.boot = 0
+        self.path_gen = 1
+        self.pending = self.local = None
+        self.closed = self.lost = self.written = self.sent = False
+
+    def observe(self, ctx, key, tag, data):
+        if tag == 'Connected':
+            if self.local is not None or data.keys() != {'local'}:
+                raise ValueError('missing or duplicate endpoint binding')
+            _endpoint(ctx, data['local'], ('client',))
+            self.local = data['local']
+        elif self.local is None:
+            raise ValueError('missing endpoint binding')
+        elif tag in ('Moved', 'Lost'):
+            _fields(data, 'path_id path_gen')
+            if self.lost or data['path_gen'] != self.path_gen + (tag == 'Moved'):
+                raise ValueError('stale endpoint generation')
+            self.path_gen, self.lost = data['path_gen'], tag == 'Lost'
+        elif tag == 'ShutdownBegun':
+            _fields(data, 'session_id conn_gen pending_admitted')
+            if (self.closed or key[1] != data['conn_gen']
+                    or data['pending_admitted'] != int(self.pending is not None)):
+                raise ValueError('shutdown disagrees with issuer')
+            self.closed = True
+        elif tag == 'WriteAdmitted':
+            scope = data['scope']
+            _fields(scope, _SCOPE)
+            _fields({k: v for k, v in data.items() if k != 'scope'}, 'id intent bytes boot_time')
+            if (self.pending or self.closed or self.lost or data['id'] != self.serial + 1
+                    or not 0 < data['bytes'] <= 64 * 65535 or data['boot_time'] < self.boot
+                    or (scope['context'], scope['conn_gen']) != key or scope['path_gen'] != self.path_gen):
+                raise ValueError('stale or unmatched write admission')
+            self.serial, self.boot = data['id'], data['boot_time']
+            self.pending, self.written = data, False
+        elif tag == 'LegWrite':
+            return self.leg_write(ctx, data)
+        elif tag == 'SendResult':
+            if data.keys() != {'intent', 'admission'} or not _uint(data['intent']):
+                raise ValueError('invalid send result')
+            if data['admission'] is not None:
+                if (not self.written or not self.pending or not _uint(data['admission'])
+                        or data['admission'] != self.serial or data['intent'] != self.pending['intent']):
+                    raise ValueError('unmatched send result')
+                self.pending = None
+        else:
+            raise ValueError('unknown path driver event')
+
+    def leg_write(self, ctx, data):
+        _fields(data['scope'], _SCOPE)
+        _fields({k: v for k, v in data.items() if k not in ('leg', 'scope', 'outcome')},
+                'admission attempted written datagrams')
+        size, count, outcome = data['written'], data['datagrams'], data['outcome']
+        if (not self.pending or self.written or data['admission'] != self.serial
+                or data['scope'] != self.pending['scope'] or data['attempted'] != self.pending['bytes']
+                or count > 64 or not count <= size <= count * 65535
+                or not ((outcome == 'Complete' and size == data['attempted'])
+                        or (outcome == 'Partial' and size < data['attempted'] and count < 64)
+                        or (outcome == 'Failed' and not size))):
+            raise ValueError('inconsistent datagram prefix')
+        hub = _endpoint(ctx, data['leg'], HUBS)
+        self.written = True
+        if count:
+            self.sent = True
+            port = ctx.hosts['client']['port']
+            route = {'from': 'client', 'to': hub, 'ports': [port, ctx.hosts[hub]['port']]}
+            return dict(route=route, switch=ctx.prefix + '-sw', actual_send=dict(port=port, datagrams=count))
+
+
 def network(ctx, phase):
-    """Route, switch and actual-send records (observation 'packet_path')."""
-    return []
+    """Read flushed client-network JSON lines {context, conn_gen, event, data}.
+
+    Connected projects the winning endpoint and its udp_local_addr. Moved/Lost
+    project path_id and path_gen. The other four events carry the issuer's
+    records verbatim, using the outcome tag for LegWrite. No grant is inferred.
+    """
+    path = ctx.log('client')
+    if phase == 'launch' or not hasattr(ctx, '_issuers'):
+        # The harness appends after launch, starting at the first phase barrier.
+        ctx._issuers = {}
+        ctx._network_offset = path.stat().st_size if phase == 'launch' and path.exists() else 0
+    entry = dict(host='client', attempt=None, grant=None, outcome=None, observation=None, kind='process')
+    records = []
+    if path.exists():
+        with path.open('rb') as stream:
+            if os.fstat(stream.fileno()).st_size < ctx._network_offset:
+                raise ValueError('client log truncated')
+            stream.seek(ctx._network_offset)
+            for line in stream:
+                if not line.startswith(b'client-network '):
+                    continue
+                if not line.endswith(b'\n'):
+                    raise ValueError('incomplete path driver record')
+                event = json.loads(line.split(b' ', 1)[1])
+                key = event['context'], event['conn_gen']
+                if not all(map(_uint, key)) or event.keys() != {'context', 'conn_gen', 'event', 'data'}:
+                    raise ValueError('invalid issuer identity')
+                if key not in ctx._issuers:
+                    ctx._issuers[key] = _Issuer()
+                issuer = ctx._issuers[key]
+                if issuer.local is None and (event['event'] != 'Connected' or not event['data'].get('local')):
+                    records.append(dict(entry, observation='packet_path', kind='open', outcome='open',
+                                        detail=dict(reason='missing client endpoint binding')))
+                    continue
+                send = issuer.observe(ctx, key, event['event'], event['data'])
+                record = dict(entry, detail=event)
+                if send:
+                    record.update(observation='packet_path')
+                    event.update(send)
+                records.append(record)
+            ctx._network_offset = stream.tell()
+    if phase == 'collect':
+        issuers = ctx._issuers.values()
+        reason = None
+        if not issuers:
+            reason = 'native client has no path_driver Connected event and UDP socket binding'
+        elif any(i.pending or not i.closed for i in issuers):
+            reason = 'missing LegWrite, SendResult or ShutdownBegun'
+        elif not any(i.sent for i in issuers):
+            reason = 'no accepted datagram in client LegWrite'
+        if reason:
+            records.append(dict(entry, observation='packet_path', kind='open', outcome='open',
+                                detail=dict(reason=reason)))
+    return records
 
 
 @stub(RUNTIME, ['live_withdrawal', 'delayed_delivery_after_withdrawal', 'surviving_sibling'])

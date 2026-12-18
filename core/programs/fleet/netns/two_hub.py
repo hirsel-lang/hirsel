@@ -22,6 +22,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -228,10 +229,11 @@ def probe(fixture):
     for h in ('hub-a', 'hub-b'):
         fixture.spawn(h, [sys.executable, '-I', '-c', echo, fixture.hosts[h]['address']])
     send = ('import socket,sys,time\ns=socket.socket(type=socket.SOCK_DGRAM);s.settimeout(0.2)\n'
-            'for a in sys.argv[1:]:\n for _ in range(50):\n  try:\n   s.sendto(b"x",(a,7339));s.recvfrom(64);break\n'
+            's.bind((sys.argv[1],0))\n'
+            'for a in sys.argv[2:]:\n for _ in range(50):\n  try:\n   s.sendto(b"x",(a,7339));s.recvfrom(64);break\n'
             '  except OSError:\n   time.sleep(0.1)\n else:\n  sys.exit(a)')
-    done = fixture.exec('client', [sys.executable, '-I', '-c', send, fixture.hosts['hub-a']['address'],
-                                   fixture.hosts['hub-b']['address']], 10)
+    addresses = [fixture.hosts[h]['address'] for h in ('client', 'hub-a', 'hub-b')]
+    done = fixture.exec('client', [sys.executable, '-I', '-c', send, *addresses], 10)
     if done.returncode:
         raise RuntimeError(f'probe failed: {done.stderr}')
     for h in ('hub-a', 'hub-b'):
@@ -245,6 +247,58 @@ def probe(fixture):
     carried = {r['detail']['port'] for r in fixture.records if r['kind'] == 'counter' and r['detail']['tx_packets']}
     if carried != {'p0', 'p1', 'p2'}:
         raise RuntimeError(f'switch counters saw {sorted(carried)}')
+    with tempfile.TemporaryDirectory(dir=fixture.out) as tmp:
+        check_network(fixture, Path(tmp) / 'client.log')
+
+
+def check_network(fixture, log):
+    """Synthetic issuer log only. Never add these records to the namespace receipt."""
+    ctx = argparse.Namespace(hosts=fixture.hosts, prefix=fixture.prefix, log=lambda host: log)
+    scope = dict(context=3, path_id=0, leg_id=1, grant_epoch=4, purpose=5, transfer_id=6,
+                 session_id=7, path_gen=1, conn_gen=8, reservation_id=9)
+
+    def emit(tag, **data):
+        with log.open('a') as out:
+            print('client-network', json.dumps(dict(context=3, conn_gen=8, event=tag, data=data)), file=out)
+
+    observers.network(ctx, 'launch')
+    log.write_text('client-ready session\nclient-answer {}\n')
+    if observers.network(ctx, 'collect')[0]['kind'] != 'open':
+        raise AssertionError('client barrier or answer supplied a packet path')
+    emit('Connected', local=dict(ip='10.77.0.3', port=50000))
+    emit('SendResult', intent=11, admission=None)
+    emit('WriteAdmitted', id=1, intent=12, scope=scope, bytes=300, boot_time=9)
+    before = observers.network(ctx, 'work')
+    if len(before) != 3 or any(r['observation'] for r in before):
+        raise AssertionError(before)
+    emit('ShutdownBegun', session_id=7, conn_gen=8, pending_admitted=1)
+    emit('LegWrite', scope=scope, admission=1, leg=dict(ip='10.77.0.2', port=7339),
+         attempted=300, written=100, datagrams=1, outcome='Partial')
+    emit('SendResult', intent=12, admission=1)
+    shutdown, write, result = observers.network(ctx, 'settle')
+    detail = write['detail']
+    if (shutdown['detail']['event'] != 'ShutdownBegun' or result['detail']['event'] != 'SendResult'
+            or write['observation'] != 'packet_path' or detail['switch'] != fixture.prefix + '-sw'
+            or detail['route'] != {'from': 'client', 'to': 'hub-b', 'ports': ['p2', 'p1']}
+            or detail['actual_send'] != dict(port='p2', datagrams=1) or observers.network(ctx, 'collect')):
+        raise AssertionError((shutdown, write, result))
+    emit('WriteAdmitted', id=2, intent=13, scope=scope, bytes=1, boot_time=9)
+    try:
+        observers.network(ctx, 'collect')
+    except ValueError as error:
+        if 'write admission' not in str(error):
+            raise
+    else:
+        raise AssertionError('admitted after shutdown')
+    observers.network(ctx, 'launch')
+    emit('Connected', local=dict(ip='0.0.0.0', port=50000))
+    try:
+        observers.network(ctx, 'session')
+    except ValueError as error:
+        if 'isolated route' not in str(error):
+            raise
+    else:
+        raise AssertionError('wildcard bind supplied an endpoint')
 
 
 def fixture_run(out, timeout, memory, body):
