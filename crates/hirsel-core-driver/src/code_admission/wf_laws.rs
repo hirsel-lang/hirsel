@@ -733,6 +733,7 @@ fn f2 = n2 g2 extern
 #[test]
 fn admission_requires_a_charge_in_a_counted_guest_loop() {
     parity::nested_drops();
+    host::spawn_and_flow();
     host::host_calls();
     descriptors::competing_rows();
     descriptors::carriers();
