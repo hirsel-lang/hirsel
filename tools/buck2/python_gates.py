@@ -244,7 +244,7 @@ def python_gates(out, reads, root):
                                       "HIRSEL_UPGRADE_TEST_FAULT_WORKER": "//:hirsel-distribution-example-fault-worker"}))
     out.append("\n" + call("hirsel_script_test", name="test-buck2-client", script="tools/tests/buck2_client.py",
                            files_env=exporter, data=["tools/tests/llvm_projection_fixture.py",
-                                 "tools/compiler_cycle/__init__.py", "tools/compiler_cycle/baseline_fma.py",
+                                 "tools/compiler_cycle/__init__.py",
                                  "tools/compiler_cycle/cache.py", "tools/compiler_cycle/errors.py",
                                  "//tools/buck2:bootstrap.py", "//tools/buck2:bootstrap_store.py", "//tools/buck2:bootstrap_llvm.py",
                                  "//tools/buck2:client.py", "//tools/buck2:generated.py", "//tools/buck2:merging.py",

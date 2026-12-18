@@ -1,4 +1,4 @@
-"""Produce the closed x86-64-v2 FMA object outside Buck and pin the Rust input."""
+"""Build or reopen the checked x86-64-v2 FMA object in Hirsel's development cache."""
 
 import argparse
 from pathlib import Path
@@ -6,46 +6,14 @@ import subprocess
 import sys
 import tempfile
 
-from .cache import cache_root
+from .cache import fma_object, read_fma
 from .errors import Refused
 from tools.lib.atomic import atomic_write_bytes
-from tools.lib.hashutil import sha256_bytes
+from tools.lib.hashutil import sha256_bytes, sha256_file, sha256_json
 
 ROOT = Path(__file__).resolve().parents[2]
-TOOLCHAINS = ROOT / "tools/buck2/toolchains"
 OBJECT = "baseline-fma.o"
-
-
-def pin():
-    digest = (TOOLCHAINS / "baseline-fma.sha256").read_text().strip()
-    if len(digest) != 64 or not all(c in "0123456789abcdef" for c in digest):
-        raise Refused("invalid baseline FMA pin")
-    return digest
-
-
-def cached(digest):
-    return cache_root() / "baseline-fma" / digest / OBJECT
-
-
-def publish(path, data, digest):
-    if sha256_bytes(data) != digest:
-        raise Refused("baseline FMA object differs from the verified pin")
-    atomic_write_bytes(path, data, mode=0o444)
-
-
-def stage():
-    """Copy only verified bytes into the checkout. Unrelated targets need no object."""
-    dest = TOOLCHAINS / OBJECT
-    digest = pin()
-    if dest.is_symlink():
-        raise Refused("symlinked baseline FMA object")
-    if dest.is_file() and sha256_bytes(dest.read_bytes()) == digest:
-        return
-    source = cached(digest)
-    if source.is_symlink():
-        raise Refused("symlinked baseline FMA cache entry")
-    if source.is_file():
-        publish(dest, source.read_bytes(), digest)
+SHA256 = "3685f6163f7978fb9b6a201104e9f34c860457c85d600f9a41c17f5c4f7e27eb"
 
 
 def leaf_sources():
@@ -59,49 +27,74 @@ def leaf_sources():
     return leaf
 
 
-def emit(work):
-    from .development import open_development
+def emit(work, producer, leaf):
+    from .development import check_image
     from .producer import fresh_layout
     from .session import isolated_command
 
-    producer = open_development(work)
-    # The producer's fixed source manifest and the leaf's current inputs are distinct.
-    leaf = leaf_sources()
     writer = work / "writer"
     result = fresh_layout(producer["path"], producer["kit"], leaf, writer,
                           expected_sha256=producer["record"]["producer_sha256"])
     if result["rc"]:
         raise Refused(f"fused leaf compiler: {result['stderr']}")
+    check_image(producer["kit"], writer, "fused leaf writer")
+    if sha256_file(writer) != result["candidate_sha256"]:
+        raise Refused("fused leaf writer changed")
     run = subprocess.run(isolated_command(writer), input=b"", capture_output=True)
     if run.returncode or run.stderr:
         raise Refused(f"fused leaf writer exited {run.returncode}: {run.stderr!r}")
+    if sha256_bytes(run.stdout) != SHA256:
+        raise Refused("baseline FMA object differs from the verified pin")
     obj = work / OBJECT
     obj.write_bytes(run.stdout)
     symbols = subprocess.check_output(["/usr/bin/llvm-nm", "--format=posix", obj], text=True)
     if sorted(line.split()[:2] for line in symbols.splitlines()) != [["fma", "T"], ["fmaf", "T"]]:
         raise Refused(f"unexpected fused leaf symbol table: {symbols}")
-    if leaf != leaf_sources():
-        raise Refused("fused leaf sources changed during generation")
     return run.stdout
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--install", type=Path, help="import an already produced object with the exact pin")
-    args = parser.parse_args()
-    digest = pin()
-    if args.install is not None:
-        data = args.install.read_bytes()
-    else:
-        with tempfile.TemporaryDirectory() as tmp:
-            data = emit(Path(tmp))
-    path = cached(digest)
-    publish(path, data, digest)
-    print(path)
+def build(work):
+    from .development import PIN, open_development
+
+    producer = open_development(work)
+    leaf = leaf_sources()
+    # Commit to the exact ordered layout request. The declared pin binds the
+    # compiler, its stages, shell and descriptor. The replaced CLI main is absent.
+    key = sha256_json(["hirsel.baseline-fma.x86-64-v2.sysv.v1", PIN, SHA256,
+                       [(name, sha256_bytes(data)) for name, data in leaf]], compact=True)
+    path = fma_object(SHA256)
+    receipt = path.with_suffix(".inputs")
+    present = path.exists() or path.is_symlink()
+    if present:
+        read_fma(SHA256)
+    if receipt.is_symlink():
+        raise Refused("symlinked baseline FMA inputs")
+    if receipt.exists():
+        if not present or not receipt.is_file() or receipt.stat().st_mode & 0o222:
+            raise Refused("incomplete or writable baseline FMA entry")
+        previous = receipt.read_bytes()
+        if len(previous) != 64 or previous.strip(b"0123456789abcdef"):
+            raise Refused("invalid baseline FMA input digest")
+        if previous == key.encode("ascii"):
+            return path, "reused"
+    data = emit(work, producer, leaf)
+    if leaf != leaf_sources():
+        raise Refused("fused leaf sources changed during generation")
+    # There is only one output for this pin. Revalidating an edited writer
+    # must not touch the object if its output is identical.
+    if not present:
+        atomic_write_bytes(path, data, mode=0o444)
+    read_fma(SHA256)
+    atomic_write_bytes(receipt, key.encode("ascii"), mode=0o444)
+    return path, "built"
 
 
 if __name__ == "__main__":
+    argparse.ArgumentParser(description=__doc__).parse_args()
     try:
-        main()
+        with tempfile.TemporaryDirectory() as tmp:
+            output, action = build(Path(tmp))
+            print(f"baseline fma: {action}", file=sys.stderr)
+            print(output)
     except (OSError, Refused, subprocess.CalledProcessError) as exc:
         sys.exit(f"baseline fma: {exc}")

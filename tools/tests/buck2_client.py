@@ -37,7 +37,7 @@ class ClientCheckout(unittest.TestCase):
                 shutil.copy(SCRIPTS / name, scripts / name)
         cycle = scripts.parent / 'compiler_cycle'
         cycle.mkdir()
-        for name in ('__init__.py', 'baseline_fma.py', 'cache.py', 'errors.py'):
+        for name in ('__init__.py', 'cache.py', 'errors.py'):
             shutil.copy(SCRIPTS.parent / 'compiler_cycle' / name, cycle / name)
         self.object_bytes = b'pinned external object'
         digest = hashlib.sha256(self.object_bytes).hexdigest()
@@ -112,16 +112,23 @@ class BuckClient(ClientCheckout):
     def test_native_fma_is_staged_only_from_the_pinned_bytes(self):
         self.cached.parent.mkdir(parents=True)
         self.cached.write_bytes(self.object_bytes + b'!')
+        self.cached.chmod(0o444)
         refused = self.run_client('build', 'toolchains//:baseline-fma')
         self.assertIn('differs from the verified pin', refused.stderr)
         self.assertFalse(self.called.exists())
         self.assertFalse(self.staged.exists())
+        self.cached.unlink()
         self.cached.write_bytes(self.object_bytes)
+        self.cached.chmod(0o444)
         result = self.run_client('test', '//:target')
         self.assertEqual(result.returncode, 17, result.stderr)
         self.assertEqual(self.staged.read_bytes(), self.object_bytes)
         self.assertFalse(self.staged.samefile(self.cached))
-
+        self.called.unlink()
+        self.cached.unlink()
+        refused = self.run_client('build', 'toolchains//:baseline-fma')
+        self.assertIn('missing, writable or symlinked', refused.stderr)
+        self.assertFalse(self.called.exists())
 
     def test_stale_graph_must_be_repaired_before_buck(self):
         script = self.root / 'tools/buck2/sync.py'

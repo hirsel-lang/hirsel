@@ -41,15 +41,17 @@ No lane commits a generated file, so no rebase can conflict on one
 On Linux x86-64, install the declared development compiler once with
 `python3 -B -m tools.compiler_cycle.development --inputs DIR` as described in
 [development.py](../compiler_cycle/development.py). Run
-`python3 -B -m tools.compiler_cycle.baseline_fma` outside Buck to compile the
-checked FMA leaf from the checkout. To import the same object on a consumer
-host, use `python3 -B -m tools.compiler_cycle.baseline_fma --install FILE`.
-Both commands require the exact digest in [baseline-fma.sha256](toolchains/baseline-fma.sha256).
+`python3 -B -m tools.compiler_cycle.baseline_fma` outside Buck. The command
+reopens the verified producer, checks the exact ordered source inputs and
+reuses the pinned object in the Hirsel cache when they match. An edit to the
+writer requires a fresh check. Identical output leaves the object untouched.
 
-The client copies the verified object from the Hirsel cache into ignored
-checkout state. The `toolchains//:baseline-fma` rule checks the copied bytes
-again before the Rust driver, Cranelift and LLVM use them. A missing object
-blocks those targets. Other Rust targets need no development compiler.
+The Rust client reads only the verified bytes. It checks the [consumer
+pin](toolchains/baseline-fma.sha256) before staging them in ignored checkout
+state. The `toolchains//:baseline-fma` rule checks the copied bytes again for
+the driver, Cranelift and LLVM. A staged copy cannot replace a missing cache
+entry. Run `python3 -B tools/tests/baseline_fma.py --inputs DIR` to exercise
+cold production, fresh-process reuse, edits and refusals without Buck or Cargo.
 
 ## Setup per checkout or worktree
 

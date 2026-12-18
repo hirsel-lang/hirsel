@@ -347,6 +347,23 @@ def llvm_bootstrap(offline):
     return bootstrap_llvm
 
 
+def stage_fma():
+    """Only copy the pinned native output. Its producer never runs from this client."""
+    from tools.compiler_cycle.cache import fma_object, read_fma
+    from tools.lib.atomic import atomic_write_bytes
+
+    dest = ROOT / 'tools/buck2/toolchains/baseline-fma.o'
+    digest = dest.with_suffix('.sha256').read_text().strip()
+    source = fma_object(digest)
+    if dest.is_symlink():
+        raise ValueError('symlinked baseline FMA object')
+    if not source.exists() and not source.is_symlink() and not dest.exists():
+        return  # The graph refuses only targets which require the missing object.
+    data = read_fma(digest)
+    if not dest.exists() or dest.read_bytes() != data:
+        atomic_write_bytes(dest, data, mode=0o444)
+
+
 def main():
     if sys.argv[1:2] == ['reattach']:
         sys.exit(reattach(sys.argv[1:]))
@@ -358,11 +375,11 @@ def main():
         sys.exit('buck2: the pinned Buck2 release is not installed; run python3 tools/buck2/prepare.py')
     if command(sys.argv[1:]) in ('build', 'test'):
         import generated
-        from tools.compiler_cycle import baseline_fma
+        from tools.compiler_cycle import Refused
 
         try:
-            baseline_fma.stage()
-        except (OSError, baseline_fma.Refused) as error:
+            stage_fma()
+        except (OSError, Refused, ValueError) as error:
             sys.exit(f'buck2: {error}')
         generated.for_build(ROOT, sys.argv[1:])
         offline = generated.offline(sys.argv[1:])
