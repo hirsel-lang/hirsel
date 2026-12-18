@@ -241,12 +241,15 @@ fn append_entry[T](mut out: Bytes, c: std.codec.Codec[T]) {
             0xd1, 0x68, 0xda, 0x5b,
         ]
     );
-    let startup = DefPath::from_full("local/app@1/main/startup").unwrap();
+    let startup = Identity::plain(DefPath::from_full("local/app@1/main/startup").unwrap());
     let (wire, entry) = checked
-        .evaluate_code(
-            &startup,
-            hirsel_core_layout::BuildTarget::Native(hirsel_core_driver::host::HOST_TARGET),
+        .units_for(
+            [startup.clone()],
+            hirsel_core_driver::InstanceLimit::fixed(hirsel_core_driver::DEFAULT_INSTANCE_LIMIT),
+            hirsel_core_driver::host::HOST_TARGET,
         )
+        .unwrap()
+        .joined(&startup)
         .unwrap();
     for function in &wire.functions {
         let Some(body) = &function.body else { continue };
@@ -265,15 +268,15 @@ fn append_entry[T](mut out: Bytes, c: std.codec.Codec[T]) {
             );
         }
     }
-    let frozen = hirsel_core_eval::run_pure(
-        &hirsel_core_eval::PureModule::new(&wire),
+    let frozen = hirsel_core_check::dev_config::evaluate_startup_frozen_bytes(
+        &wire,
         entry,
-        &[],
-        hirsel_core_eval::PureInput::constant(Default::default()),
-    );
+        Default::default(),
+    )
+    .unwrap();
     let mut expected = std_results["nested_via"].0.clone();
     expected.extend_from_slice(b"\x04\0\0\0\0\x12\x02\0\0\0\x03\x01");
-    assert_eq!(frozen.held_bytes, Some(expected), "{:?}", frozen.outcome);
+    assert_eq!(frozen.bytes, expected);
     assert_eq!(vendor.argument, std_results["sum"].0);
     assert_eq!(vendor.result, std_results["rec"].0);
 

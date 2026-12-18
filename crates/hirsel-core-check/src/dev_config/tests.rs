@@ -415,12 +415,17 @@ pub fn startup() -> FrozenBytes {
         product.diagnostics,
         product.incomplete
     );
-    let path = hirsel_core_ids::DefPath::from_full("local/app@1/main/startup").unwrap();
+    let id = hirsel_core_ir::Identity::plain(
+        hirsel_core_ids::DefPath::from_full("local/app@1/main/startup").unwrap(),
+    );
     let (module, entry) = product
-        .evaluate_code(
-            &path,
-            hirsel_core_layout::BuildTarget::Native(crate::host::HOST_TARGET),
+        .units_for(
+            [id.clone()],
+            crate::instances::InstanceLimit::fixed(crate::instances::DEFAULT_INSTANCE_LIMIT),
+            crate::host::HOST_TARGET,
         )
+        .unwrap()
+        .joined(&id)
         .unwrap();
     let expected = b"\x03\x02\0\0\0\
         \x12\0\0\0local/app.main.Row\0\0\0\0\0\x01\0\0\0\
