@@ -477,26 +477,26 @@ def exercise(compiler, kit, standard=None):
         client.close()
 
 
+def archive_units(repo):
+    std = repo / "core/std"
+    units = [("std." + p.stem.partition("-")[0], p) for p in sorted(std.glob("*.hirsel"))
+             if p.stem.partition("-")[0] in {"sha256", "zstd", "zstd_encode", "crc32", "flate"}]
+    return [*units, ("content", repo / "compiler/hirsel-read-source/content.hirsel"),
+            ("package_archive", repo / "compiler/hirsel-read-source/archive.hirsel")]
+
+
 def publication_units(repo):
     import bootstrap
 
-    sources = repo / "tools/self-hosting"
-    std = repo / "core/std"
-    units = list(bootstrap.guest_producer().units)
-    # Direct needs the library bodies for these two core operations.
-    bytebuf = (repo / "core/core/bytebuf.hirsel").read_bytes()
-    uleb = bytebuf[bytebuf.index(b"fn encode_uleb("):bytebuf.index(b"/// Writes a shortest-form unsigned LEB128")]
-    units.append(("publication_bytes", uleb.replace(b"view_inline(", b"bytebuf.view_inline(")))
-    units.extend(("std." + p.stem.partition("-")[0], p) for p in sorted(std.glob("*.hirsel"))
-                 if p.stem.partition("-")[0] in {"sha256", "zstd", "zstd_encode", "crc32", "flate"})
-    units.extend([("content", repo / "compiler/hirsel-read-source/content.hirsel"),
-                  ("package_archive", repo / "compiler/hirsel-read-source/archive.hirsel"),
-                  ("check", sources / "cli_publish_plan.hirsel")])
-    return units
+    sys.path.insert(0, str(repo / "compiler/hirsel-compiler"))
+    from project_codec import declarations
+    uleb = declarations("bytebuf", "encode_uleb append_uleb", repo / "core/core")
+    return [*bootstrap.guest_producer().units, *archive_units(repo),
+            ("publication_bytes", "\n".join(uleb).replace("view_inline(", "bytebuf.view_inline(").encode()),
+            ("check", repo / "tools/self-hosting/cli_publish_plan.hirsel")]
 
 
 def publication_law():
-    from cli_dev_loop import component
     from tools.compiler_cycle.build_cache import NativeBuildCache
 
     repo = Path(__file__).resolve().parents[2]
@@ -518,10 +518,10 @@ def publication_law():
 
     leaf = (header(b"math") + b"\0\x01\x0alib.hirsel\x01\x04math" + field(files["lib/lib.hirsel"]) + b"\0\0")
     with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
-        program = component(cache, "publication-plan", units, (), 16 << 20, Path(tmp) / "plan")
+        launch = proof_fixture(cache, Path(tmp), "publication-plan", units)
 
         def run(rows, mode="single"):
-            return subprocess.run([*isolated_command(program), mode], input=capture(rows), env={}, capture_output=True)
+            return launch([mode], capture(rows))
 
         for mode, edge in (("single", b"\x01" + root(leaf)), ("all", b"\x02" + root(leaf) + b"\0\0")):
             child = field(b"fixture.test/math") + b"\x01" + edge
@@ -548,6 +548,9 @@ def publication_law():
             assert at == len(data)
 
         for rows, why in (
+            ({**files, "lib/lib.hirsel": files["lib/lib.hirsel"].replace(b"n: 41", b"n: 42")},
+             b"publish: app/hirsel.hcfg: cannot prove min_hirsel 0.6.0 for fixture.test/app@1: "
+             b"check under v0.6.0-pre exited 2\ninvalid closure"),
             (FILES, b"local/app@1"),
             ({**files, "hirsel.lock": b""}, b"frozen member lock mismatch"),
             ({**files, "lib/lib.hirsel": b"pub fn bad() -> bool { 7u8 }"}, b"lib/lib.hirsel"),
@@ -555,7 +558,38 @@ def publication_law():
         ):
             refused = run(rows)
             assert refused.returncode == 2 and not refused.stdout and why in refused.stderr, refused
-        print("checked publication closure, exact and floor roots, four preflight refusals")
+        print("checked publication closure, exact and floor roots, four preflight refusals and a failed independent check")
+
+
+def proof_fixture(cache, work, name, units):
+    from cli_dev_loop import component
+
+    repo = Path(__file__).resolve().parents[2]
+    sources = repo / "tools/self-hosting"
+    anchor = work / "scratch"
+    anchor.mkdir(mode=0o700)
+    names = "XDG_CONFIG_HOME,HIRSEL_NO_RESIDENT,HIRSEL_TOOLCHAIN,HIRSEL_COMPILER_SELECTED_BY"
+    import bootstrap
+    reader = [("source." + unit, path) for path, unit in bootstrap.package_units(repo / "compiler/hirsel-source")]
+    reader.extend(archive_units(repo))
+    child = component(cache, "minimum-child", [*reader, ("main", sources / "cli_publish_child.hirsel")],
+                      ("--dir", ".", "--grant", f"Env={names}"), 8 << 20, work / "checker")
+    pin = sha256(child.read_bytes()).hexdigest().upper()
+    profile = f"minimum-{'ab'*32}:{pin}:hirsel:=check,=proof.hpkg,=--store,=compiler,=--offline:{names}:work"
+    common = [("std.hex", repo / "core/std/hex.hirsel"), ("minimum", sources / "cli_publish_minimum.hirsel")]
+    program = component(cache, name, [*common, *units], ("--dir", ".", "--grant", "Exec=" + profile),
+                        16 << 20, work / "proof", deps=(("checker", pin.lower()),))
+
+    def launch(args, data, wrong=False):
+        image = program if wrong else child
+        run = subprocess.run([*isolated_command(program)[:-2], "--dev", "/dev", "--proc", "/proc",
+                              "--ro-bind", "/usr/bin/dash", "/setup", "--ro-bind", image, "/checker",
+                              "--bind", anchor, "/work", "--", "/setup", "-c",
+                              'cd /work && exec 3</checker 4</work && exec /candidate "$@"', "proof", *args],
+                             env={}, input=data, capture_output=True)
+        assert not list(anchor.iterdir())
+        return run
+    return launch
 
 
 def minimum_law(record=None):
@@ -569,33 +603,14 @@ def minimum_law(record=None):
         tag = json.loads(base64.b64decode(json.loads(envelope)["payload"], validate=True))["tag"]
         print("pinned record", tag, flush=True)
     core = tag.removeprefix("v").split("-", 1)[0].split(".")
-    repo = Path(__file__).resolve().parents[2]
-    sources = repo / "tools/self-hosting"
-    from cli_dev_loop import component
     from tools.compiler_cycle.build_cache import NativeBuildCache
 
     with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
-        work = Path(tmp)
-        anchor = work / "scratch"
-        anchor.mkdir(mode=0o700)
-        names = "XDG_CONFIG_HOME,HIRSEL_NO_RESIDENT,HIRSEL_TOOLCHAIN,HIRSEL_COMPILER_SELECTED_BY"
-        child = component(cache, "minimum-child", [("main", sources / "cli_publish_child.hirsel")],
-                          ("--dir", ".", "--grant", f"Env={names}"), 8 << 20, work / "checker")
-        pin = sha256(child.read_bytes()).hexdigest().upper()
-        profile = f"minimum-{'ab'*32}:{pin}:hirsel:=check,=proof.hpkg,=--store,=compiler,=--offline:{names}:work"
-        units = [("std.hex", repo / "core/std/hex.hirsel"),
-                 ("minimum", sources / "cli_publish_minimum.hirsel"),
-                 ("main", sources / "cli_publish_minimum_laws.hirsel")]
-        program = component(cache, "minimum-law", units, ("--dir", ".", "--grant", "Exec=" + profile),
-                            8 << 20, work / "proof", deps=(("checker", pin.lower()),))
-        for image, expected in ((program, (103, b"")), (child, (0, b"checked\n"))):
-            run = subprocess.run([*isolated_command(program)[:-2], "--dev", "/dev", "--proc", "/proc",
-                                  "--ro-bind", "/usr/bin/dash", "/setup", "--ro-bind", image, "/checker",
-                                  "--bind", anchor, "/work", "--", "/setup", "-c",
-                                  'cd /work && exec 3</checker 4</work && exec /candidate "$@"', "proof", *core],
-                                 env={}, capture_output=True)
+        law = Path(__file__).with_name("cli_publish_minimum_laws.hirsel")
+        launch = proof_fixture(cache, Path(tmp), "minimum-law", [("main", law)])
+        for wrong, expected in ((True, (103, b"")), (False, (0, b"checked\n"))):
+            run = launch(core, b"", wrong)
             assert (run.returncode, run.stdout) == expected and not run.stderr, run
-            assert not list(anchor.iterdir())
         print("minimum check passed, exact offline arguments and closure, refused image, record and child error")
 
 
