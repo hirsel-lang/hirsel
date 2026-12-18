@@ -3,13 +3,13 @@ use hirsel_core_ir::source::SourceMap;
 use hirsel_core_layout::Row;
 use std::collections::HashSet;
 
-pub(super) fn assemble_in_order<T: Send, R: Send>(
+pub(crate) fn assemble_in_order<T: Send, R: Send>(
     options: &NativeOptions,
     units: Vec<T>,
     emit: impl Fn(T) -> Result<R, NativeStop> + Sync,
 ) -> Result<Vec<R>, NativeStop> {
     use crate::meter::law_report;
-    if options.backend != Backend::Cranelift || options.remote.is_some() {
+    if options.backend != Backend::Cranelift || crate::remote::exchanges_objects(options) {
         return units.into_iter().map(emit).collect();
     }
     let pool = hirsel_guard::Pool {

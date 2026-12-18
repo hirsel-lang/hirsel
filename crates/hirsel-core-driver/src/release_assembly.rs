@@ -750,7 +750,7 @@ impl Publication {
                 )
                 .collect::<Vec<_>>();
             all.sort_by_key(|(_, unit)| unit.as_ref().ok().and_then(|(unit, _)| unit.pack()));
-            let results = unit::assemble_in_order(&options, all, |(identity, unit)| {
+            let results = assemble_in_order(&options, all, |(identity, unit)| {
                 match unit {
                     Ok((
                         Unit {

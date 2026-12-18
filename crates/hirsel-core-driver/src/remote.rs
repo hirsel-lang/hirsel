@@ -372,6 +372,11 @@ pub(crate) fn for_build(options: &crate::native::NativeOptions) -> Option<Arc<Re
     options.remote.clone()
 }
 
+pub(crate) fn exchanges_objects(options: &crate::native::NativeOptions) -> bool {
+    for_build(options)
+        .is_some_and(|r| !r.trusted.is_empty() || r.signer.is_some() && !r.has_tester_signer())
+}
+
 /// `key`, a link's key, kept apart from every link over no remote content
 /// when this session used a listed builder's records: a release link's key
 /// names no object, so the host would otherwise run an executable linked

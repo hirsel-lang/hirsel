@@ -1,30 +1,64 @@
 use crate::remote::Remote;
-use hirsel_config_schema::user_v1::{Tester, Tier};
+use hirsel_compiler_id::IDENTITY;
+use hirsel_config_schema::user_v1::{Remote as Config, Tester, Tier};
 use hirsel_pkg::package_store::Transport;
+use std::path::Path;
+
+fn reader(url: &str, extra: &str) -> Config {
+    hirsel_config_schema::user_config::decode(format!(
+        r#"user_v1.Config(routes: [], cache: Some(Remote(
+            url: {url:?}, trusted: [], trusted_checkers: [], trusted_testers: [], verdict_epochs: [],
+            {extra} settings: Some(RemoteSettings(connect_s: Some(1), read_s: Some(1), down_s: Some(1),
+                record_bytes: Some(4096), blob_bytes: Some(4096), work_bytes: Some(65536))))))"#
+    ).as_bytes()).unwrap().cache.unwrap()
+}
+
+fn session(config: Config, transport: &Transport, cache: &Path) -> Result<Option<Remote>, String> {
+    Remote::new(config, transport, Default::default(), IDENTITY, cache)
+}
+
+#[test]
+fn verdict_reader_preserves_local_recipe_job_shares_and_unit_order() {
+    use crate::native::{Backend, recipe_build::assemble_in_order};
+    let cache = tempfile::tempdir().unwrap();
+    let mut config = reader(&format!("file://{}", cache.path().display()), "");
+    config.trusted_testers.push(Tester {
+        key: "ab".repeat(32),
+        tier: Tier::Sentinel,
+    });
+    hirsel_guard::with_job_share(2, || {
+        let jobs = hirsel_guard::jobs();
+        for (builder, foreign, share) in [(false, false, 1), (true, false, jobs), (true, true, 1)] {
+            let mut config = config.clone();
+            let mut options =
+                crate::test_fixtures::native_options(IDENTITY, Backend::Cranelift, cache.path());
+            if builder {
+                config.trusted.push("cd".repeat(32));
+            }
+            if foreign {
+                options.foreign_grants.insert("local/law@1/m/Calls".into());
+            }
+            let remote = session(config, &Transport::offline(), cache.path())
+                .unwrap()
+                .unwrap();
+            options.remote = Some(remote.into());
+            let units =
+                assemble_in_order(&options, vec![7, 3], |n| Ok((n, hirsel_guard::jobs()))).unwrap();
+            assert_eq!(units, [(7, share), (3, share)]);
+        }
+    });
+}
 
 #[test]
 fn sealed_bearer_binding_refuses_the_depot_session() {
     let cache = tempfile::tempdir().unwrap();
     for field in ["read_auth", "write_auth"] {
-        let config = hirsel_config_schema::user_config::decode(
-            format!(
-                r#"user_v1.Config(routes: [], cache: Some(Remote(
-                    url: "https://cache.invalid", trusted: ["{}"], trusted_checkers: [], trusted_testers: [], verdict_epochs: [],
-                    {field}: Some(Bearer(Sealed("depot-token"))),
-                    settings: Some(RemoteSettings(record_bytes: Some(4096),
-                        blob_bytes: Some(4096), work_bytes: Some(65536))))))"#,
-                "01".repeat(32),
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        let result = Remote::new(
-            config.cache.unwrap(),
-            &Transport::online(),
-            Default::default(),
-            hirsel_compiler_id::IDENTITY,
-            cache.path(),
+        let mut config = reader(
+            "https://cache.invalid",
+            &format!(r#"{field}: Some(Bearer(Sealed("depot-token"))),"#),
         );
+        config.trusted.push("01".repeat(32));
+        let result = session(config, &Transport::online(), cache.path());
         assert_eq!(
             result.err().as_deref(),
             Some("sealed depot tokens are not supported; use env or file binding"),
@@ -36,10 +70,7 @@ fn sealed_bearer_binding_refuses_the_depot_session() {
 #[test]
 fn depot_reader_refuses_key_reuse_across_all_three_roles() {
     let cache = tempfile::tempdir().unwrap();
-    let config = hirsel_config_schema::user_config::decode(r#"user_v1.Config(routes: [],
-        cache: Some(Remote(url: "https://cache.invalid", trusted: [], trusted_checkers: [], trusted_testers: [], verdict_epochs: [],
-            settings: Some(RemoteSettings(record_bytes: Some(4096), blob_bytes: Some(4096), work_bytes: Some(65536))))))"#.as_bytes())
-        .unwrap().cache.unwrap();
+    let config = reader("https://cache.invalid", "");
     let key = "ab".repeat(32);
     for (a, b) in [(0, 1), (0, 2), (1, 2)] {
         let mut config = config.clone();
@@ -54,13 +85,7 @@ fn depot_reader_refuses_key_reuse_across_all_three_roles() {
             }
         }
         for transport in [Transport::offline(), Transport::online()] {
-            let result = Remote::new(
-                config.clone(),
-                &transport,
-                Default::default(),
-                hirsel_compiler_id::IDENTITY,
-                cache.path(),
-            );
+            let result = session(config.clone(), &transport, cache.path());
             assert!(
                 result
                     .err()
@@ -85,31 +110,18 @@ fn verdict_domain_rejects_leading_zero_versions() {
         "tool:lean-v1"
     );
     let cache = tempfile::tempdir().unwrap();
-    let config = hirsel_config_schema::user_config::decode(
-        format!(
-            r#"user_v1.Config(routes: [], cache: Some(Remote(
-                url: "https://cache.invalid", trusted: [], trusted_checkers: [],
-                trusted_testers: [Tester(key: "{}", tier: Sentinel)],
-                verdict_epochs: [VerdictEpoch(domain: "tool:lean-v01", epoch: 5)],
-                settings: Some(RemoteSettings(record_bytes: Some(4096),
-                    blob_bytes: Some(4096), work_bytes: Some(65536))))))"#,
-            "01".repeat(32),
-        )
-        .as_bytes(),
-    )
-    .unwrap()
-    .cache
-    .unwrap();
-    assert!(
-        Remote::new(
-            config,
-            &Transport::online(),
-            Default::default(),
-            hirsel_compiler_id::IDENTITY,
-            cache.path(),
-        )
-        .is_err()
-    );
+    let mut config = reader("https://cache.invalid", "");
+    config.trusted_testers.push(Tester {
+        key: "01".repeat(32),
+        tier: Tier::Sentinel,
+    });
+    config
+        .verdict_epochs
+        .push(hirsel_config_schema::user_v1::VerdictEpoch {
+            domain: "tool:lean-v01".into(),
+            epoch: 5,
+        });
+    assert!(session(config, &Transport::online(), cache.path()).is_err());
 }
 
 #[test]
@@ -144,27 +156,9 @@ fn remote_status_distinguishes_miss_from_unreachable_and_http_403() {
     let dir = tempfile::tempdir().unwrap();
     let trusted = "22".repeat(32);
     let open = |url: &str, transport: &Transport, name: &str| {
-        let config = hirsel_config_schema::user_config::decode(
-            format!(
-                r#"user_v1.Config(routes: [], cache: Some(Remote(
-                    url: {url:?}, trusted: [{trusted:?}], trusted_checkers: [], trusted_testers: [], verdict_epochs: [],
-                    settings: Some(RemoteSettings(
-                        connect_s: Some(1), read_s: Some(1), down_s: Some(1),
-                        record_bytes: Some(4096), blob_bytes: Some(4096), work_bytes: Some(65536))))))"#,
-            )
-            .as_bytes(),
-        )
-        .unwrap()
-        .cache
-        .unwrap();
-        Remote::new(
-            config,
-            transport,
-            Default::default(),
-            hirsel_compiler_id::IDENTITY,
-            &dir.path().join(name),
-        )
-        .unwrap()
+        let mut config = reader(url, "");
+        config.trusted.push(trusted.clone());
+        session(config, transport, &dir.path().join(name)).unwrap()
     };
 
     let key = ContentHash::of_bytes(b"missing-key");
