@@ -88,3 +88,9 @@ uint8_t hsm_child_cpu(uint64_t *out, uint64_t len) { return sample(CHILD, out, l
 uint8_t hsm_cycles(uint64_t *out, uint64_t len) { return sample(CYCLE, out, len); }
 uint8_t hsm_instructions(uint64_t *out, uint64_t len) { return sample(INSTRUCTION, out, len); }
 uint8_t hsm_self_ticks(uint64_t *out, uint64_t len) { return sample(SELF, out, len); }
+
+uint64_t hsm_mono_ns(void) {
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time)) return 0;
+    return (uint64_t)time.tv_sec * 1000000000ULL + (uint64_t)time.tv_nsec;
+}

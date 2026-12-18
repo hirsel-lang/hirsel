@@ -15,8 +15,8 @@ TARGET = 'x86_64-unknown-linux-gnu'
 def stage(out, main, compiler, runtime, installed=False):
     package = out / 'generator'
     package.mkdir(parents=True)
-    for name in ('native.hirsel', 'samples.hirsel'):
-        shutil.copyfile(HERE / name, package / name)
+    for src, dst in (('native.in', 'native.hirsel'), ('samples.hirsel', 'samples.hirsel')):
+        shutil.copyfile(HERE / src, package / dst)
     shutil.copyfile(main, package / 'main.hirsel')
     manifest = package / 'hirsel.hcfg'
     archive = package / 'libsample.a'

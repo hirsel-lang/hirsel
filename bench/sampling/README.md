@@ -32,7 +32,9 @@ echo process scope. Pass the child object returned by that scope. The launcher
 uses the owner's existing listener and meter checks and pins the generator to
 CPU 17. It creates the channels itself. For Wire use `launch.wire(argv, mode="run")`
 or `launch.wire(argv, mode="echo")`. Both calls wait for exit, inherit the
-controller's streams and raise on failure. For the Units load generator use
+controller's streams and raise on failure; pass `cwd=` to set the child's
+working directory and `capture_stdout=True` to capture and return stdout as
+`bytes` (also attached to `CalledProcessError.output`). For the Units load generator use
 `launch.units(argv)` (with `taskset -c 24` or `taskset -c 24,25` in `argv`); it
 sets `HIRSEL_UDP_MEASURE_CLOCK=1`, reads the pre-user-code `UDP_CLOCK_EPOCH <ns>`
 line from stderr, writes `<ns>\n` to stdin, and returns `(epoch, stdout, stderr)`.
@@ -50,6 +52,7 @@ single caller. No call takes an identity, descriptor or channel number.
 | `native.cycles(s, mut row)` | 1 | Raw owner cycles |
 | `native.instructions(s, mut row)` | 1 | Raw owner instructions |
 | `native.self_ticks(s, mut row)` | 2 | Self user + system ticks, then positive ticks per second |
+| `native.mono_ns(s)` | — | Raw Linux `CLOCK_MONOTONIC` nanoseconds (does not consume a launcher ticket; returns `0` on clock failure) |
 | `native.dispatch_start(s, params)` | 11 | Starts the private dispatcher thread sharing the inherited CPU mask; returns `1u8` or `0u8` |
 | `native.dispatch_poll(s, mut out)` | `1 + 5*k` | Non-blocking drain; returns event count `n`, `0` (empty, `out[0]` = next target ns), or `u64::MAX` (EOF, `out[0]` = `0` clean / `1` OOM) |
 | `native.dispatch_stop(s)` | — | Signals stop, joins the dispatcher thread, frees its queue, and returns total `Turn` count issued |
