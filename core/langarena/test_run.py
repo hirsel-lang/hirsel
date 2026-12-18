@@ -1,7 +1,9 @@
 import argparse
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,7 @@ import run
 
 REAL_RUN = subprocess.run
 CONTROL = Path(os.environ["HIRSEL_LANGARENA"]) / "rust"
+MATCHED = Path(os.environ["HIRSEL_LANGARENA_MATCHED"])
 
 
 def fixture_version(command, **kwargs):
@@ -37,7 +40,7 @@ class BuildDenominatorTests(unittest.TestCase):
             resume.write_text(json.dumps(dict(module='base64', backend='llvm', toolchain=tools,
                                               source_lines=counts, rows=rows)))
             args = argparse.Namespace(rust_control=CONTROL, out=root / 'new', backend='llvm', module='base64', suite=False,
-                                      matched_source=run.ROOT / 'core/langarena/rust-matched/base64.rs',
+                                      matched_source=MATCHED / 'base64.rs',
                                       matched_author='langs-numeric-920', compiler=root / 'compiler',
                                       runtime=root / 'runtime', resume=resume, diagnostic=False, toolchain=tools,
                                       limit=64 << 20)
@@ -71,7 +74,7 @@ class BuildDenominatorTests(unittest.TestCase):
             resume = root / 'previous.json'
             resume.write_text(json.dumps(previous))
             args = argparse.Namespace(rust_control=CONTROL, out=root / 'new', backend='llvm', module='base64', suite=False,
-                                      matched_source=run.ROOT / 'core/langarena/rust-matched/base64.rs',
+                                      matched_source=MATCHED / 'base64.rs',
                                       matched_author='langs-numeric-920', compiler=root / 'unused', runtime=root / 'unused',
                                       resume=resume, diagnostic=False, toolchain=tools, limit=64 << 20)
             with patch.object(run.subprocess, 'check_output', side_effect=fixture_version), patch.object(
@@ -96,6 +99,31 @@ class ReviewTests(unittest.TestCase):
             self.assertFalse(run.reviewed(source, 'langs-text-921'))
 
 
+class MatchedControlTests(unittest.TestCase):
+    def test_altered_or_missing_sibling_is_refused_before_output(self):
+        for case in ['altered', 'missing']:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for name in ['base64.rs', 'support.rs']:
+                    shutil.copyfile(MATCHED / name, root / name)
+                sibling = root / 'support.rs'
+                if case == 'missing':
+                    sibling.unlink()
+                else:
+                    data = sibling.read_bytes()
+                    sibling.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+                argv = ['run.py', '--rust-control', str(CONTROL), '--compiler', str(root / 'compiler'),
+                        '--runtime', str(root / 'runtime'), '--module', 'base64', '--task', 'Base64::Encode',
+                        '--backend', 'llvm', '--idiomatic', str(root / 'rust'), '--matched-source', str(root / 'base64.rs'),
+                        '--out', str(root / 'out')]
+                with patch.object(sys, 'argv', argv), patch.object(run, 'vendor_check'), patch(
+                        'sys.stderr', new_callable=io.StringIO) as stderr, self.assertRaises(SystemExit) as refusal:
+                    run.main()
+                self.assertEqual(refusal.exception.code, 2)
+                self.assertIn(str(sibling), stderr.getvalue())
+                self.assertFalse((root / 'out').exists())
+
+
 class ProfileResumeTests(unittest.TestCase):
     def test_resume_runs_only_sides_whose_inputs_changed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -104,10 +132,9 @@ class ProfileResumeTests(unittest.TestCase):
             config.write_text('[{"name":"Fixture::Run","checksum":7,"iterations":1}]')
             idiomatic = root / 'rust'
             matched = root / 'matched'
-            source = root / 'matched.rs'
+            source = MATCHED / 'base64.rs'
             idiomatic.write_bytes(b'first Rust binary')
             matched.write_bytes(b'matched binary')
-            source.write_text('// Reviewed-by: core-regions-pools-922\n')
             tools = {'runtime_archive_sha256': 'first'}
             calls = []
 
@@ -163,11 +190,10 @@ class ProfileResumeTests(unittest.TestCase):
                 sample = {'status': 'ok', 'instructions': 100, 'seconds': 1, 'max_rss_kib': 1}
                 (root / 'rust').write_bytes(b'idiomatic binary')
                 (root / 'matched').write_bytes(b'matched binary')
-                (root / 'matched.rs').write_text('// Reviewed-by: core-regions-pools-922\n')
                 argv = ['run.py', '--rust-control', str(CONTROL), '--compiler', str(root / 'compiler'), '--runtime', str(root / 'runtime'),
                         '--module', 'base64', '--task', 'Fixture::Run', '--backend', 'llvm',
                         '--idiomatic', str(root / 'rust'), '--matched', str(root / 'matched'),
-                        '--matched-source', str(root / 'matched.rs'), '--config', str(root / 'config.json')]
+                        '--matched-source', str(MATCHED / 'base64.rs'), '--config', str(root / 'config.json')]
                 calls = []
 
                 def execute(command, **kwargs):

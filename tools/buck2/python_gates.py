@@ -531,7 +531,8 @@ def python_gates(out, reads, root):
     ]:
         out.append("\n" + call("hirsel_script_test", name=target, script=script, host=True, data=data))
     out.append("\n" + call("hirsel_script_test", name="test-langarena", script="core/langarena/test_run.py",
-                            data=arena, host=True, files_env={"HIRSEL_LANGARENA": "//bench/perf-canary:arena-peer"}))
+                            data=arena, host=True, files_env={"HIRSEL_LANGARENA": "//bench/perf-canary:arena-peer",
+                                                         "HIRSEL_LANGARENA_MATCHED": "//:langarena-matched"}))
     out.append("\n" + call("hirsel_script_test", name="bench-http-services", script="bench/http/test_services.py",
                             data=["bench/http/services.py", "bench/http/b1.py", "bench/http/allocations.py"],
                             needs_llvm=False))

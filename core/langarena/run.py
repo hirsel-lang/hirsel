@@ -26,6 +26,25 @@ _measure = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_measure)
 
 POPULATE = 'cargo vendor --offline --locked vendor in the external control directory'
+MATCHED_PINS = ROOT / 'core/langarena/rust-matched/sources.tsv'
+
+
+def matched_control(source):
+    """Return the matched twin and its `mod` siblings with their pins; refuse any unpinned, missing or altered file."""
+    pins = {name: (revision, sha256) for revision, name, sha256 in
+            (line.split('\t') for line in MATCHED_PINS.read_text().splitlines())}
+    files = [source] + [source.with_name(name + '.rs') for name in
+                        re.findall(r'(?m)^\s*(?:pub\s+)?mod\s+(\w+)\s*;', source.read_text())]
+    record = {}
+    for path in files:
+        if path.name not in pins:
+            raise ValueError(f'{path}: not a pinned matched twin in {MATCHED_PINS.relative_to(ROOT)}')
+        revision, expected = pins[path.name]
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        if actual != expected:
+            raise ValueError(f'{path}: SHA-256 {actual}, expected {expected} from upstream {revision}')
+        record[path.name] = {'revision': revision, 'sha256': expected}
+    return files, record
 
 
 def vendor_check(rust):
@@ -231,10 +250,8 @@ def build_samples(args):
         counts = {'hirsel': sum(_measure.source_lines(p) for p in hirsel_sources),
                   'idiomatic': sum(_measure.source_lines(p) for p in (rust / 'src').rglob('*.rs'))}
         matched = args.matched_source.resolve() if args.matched_source else None
-        matched_files = [matched] if matched else []
-        if matched:
-            matched_files += [matched.with_name(name + '.rs') for name in re.findall(r'(?m)^\s*(?:pub\s+)?mod\s+(\w+)\s*;', matched.read_text())]
-        counts['matched'] = sum(_measure.source_lines(p) for p in matched_files if p.is_file())
+        matched_files, report['matched_pins'] = matched_control(matched) if matched else ([], {})
+        counts['matched'] = sum(_measure.source_lines(p) for p in matched_files)
         report['source_lines'] = counts
         report['source_sets'] = {'hirsel': [str(p) for p in hirsel_sources], 'idiomatic': [str(p) for p in (rust / 'src').rglob('*.rs')], 'matched': [str(p) for p in matched_files]}
         edited = scratch / 'edited.hirsel'
@@ -357,6 +374,7 @@ def main():
     try:
         rust_control(args.rust_control)
         vendor_check(args.rust_control)
+        args.matched_pins = matched_control(args.matched_source.resolve())[1] if args.matched_source else {}
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
     try:
@@ -395,7 +413,8 @@ def main():
               'root': f'root: {args.limit / 1048576:g} MiB (default 64)', 'samples': {}, 'ratios': {},
               'platform': dict(system=os.uname().sysname, release=os.uname().release, machine=os.uname().machine),
               'profiles': 'rustc1.99.0; x86-64; overflow-checks=on; codegen-units=1; no LTO; upstream edition2021, matched2024',
-              'hirsel_compiler': str(args.compiler.resolve()), 'runtime': str(args.runtime.resolve())}
+              'hirsel_compiler': str(args.compiler.resolve()), 'runtime': str(args.runtime.resolve()),
+              'matched_pins': args.matched_pins}
     previous = None
     if args.resume:
         previous = json.loads(args.resume.read_text())

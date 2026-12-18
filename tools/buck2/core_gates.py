@@ -280,15 +280,22 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
         "launcher::laws::cgroup_lifecycle",
         "launcher::laws::workload_exit_counters_survive_group_removal",
     ]))
-    matched = "core/langarena/rust-matched"
-    for suite, sources in [
-        ("json_tests", ["json.rs", "text_support.rs"]),
-        ("compress_merge_tests", ["compress_merge.rs"]),
-        ("support", []),
+    # The reviewed matched twins are a frozen external control: each libtest compiles the pinned bytes.
+    pins = [row.split("\t") for row in reads.text(reads.root / "core/langarena/rust-matched/sources.tsv").splitlines()]
+    for revision, path, sha256 in pins:
+        out.append("\n" + call("http_file", name="langarena-matched-" + path, out=path, sha256=sha256,
+                                urls=[f"https://raw.githubusercontent.com/hirsel-lang/hirsel/{revision}/core/langarena/rust-matched/{path}"]))
+    out.append("\n" + call("filegroup", name="langarena-matched", visibility=["PUBLIC"],
+                            srcs={path: ":langarena-matched-" + path for _, path, _ in pins}))
+    # support.rs stays in tree while bench/multicore s0.rs includes it; its libtest compiles that copy until the joint cut.
+    for suite, entry, srcs in [
+        ("json_tests", "json_tests.rs", [":langarena-matched-" + path for path in ["json_tests.rs", "json.rs", "text_support.rs"]]),
+        ("compress_merge_tests", "compress_merge_tests.rs",
+         [":langarena-matched-" + path for path in ["compress_merge_tests.rs", "compress_merge.rs"]]),
+        ("support", "core/langarena/rust-matched/support.rs", ["core/langarena/rust-matched/support.rs"]),
     ]:
-        entry = f"{matched}/{suite}.rs"
         out.append("\n" + call("hirsel_test", name="langarena-rust-" + suite.replace("_", "-"),
-                                crate=suite, crate_root=entry, srcs=[entry, *[f"{matched}/{path}" for path in sources]],
+                                crate=suite, crate_root=entry, srcs=srcs,
                                 features=[], deps=[], manifest_dir=".", package_name="langarena-rust",
                                 version="0.0.0", edition="2024"))
     out.append("\n" + call("hirsel_library", name="core-embed-stop-fixture",
