@@ -3232,3 +3232,487 @@
 .Lwsl_ret:
     leave
     finish
+
+.macro idg_put8 val
+    movabs rax, \val
+    mov [rdi], rax
+    add rdi, 8
+.endm
+
+.macro idg_put1 byte
+    mov eax, \byte
+    mov [rdi], al
+    add rdi, 1
+.endm
+
+.macro idg_copy
+.Lidg_cp\@:
+    test rcx, rcx
+    jz .Lidg_cp_done\@
+    movzx eax, BYTE PTR [rsi]
+    mov [rdi], al
+    add rsi, 1
+    add rdi, 1
+    sub rcx, 1
+    jmp .Lidg_cp\@
+.Lidg_cp_done\@:
+.endm
+
+# installed_dir_grant(path_string, rights) opens a read-only InstalledDir grant
+# beneath the running executable's verified installation root (launch.md:218-247).
+# Never consults cwd, argv, or env; refuses with stderr + exit 103 before main.
+.section .text.installed_dir_grant,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 21504
+    mov r12, [rdi]
+    mov r13, [rdi+8]
+    mov [rbp-8], r12
+    mov [rbp-16], r13
+    mov [rbp-24], rsi
+    mov QWORD PTR [rbp-32], 0
+    mov QWORD PTR [rbp-40], -1
+
+    # Validate path: "." or /-separated non-empty components, none "." or "..", not absolute, no NUL.
+    test r13, r13
+    jz .Lidg_bad_path
+    mov ecx, 4096
+    cmp r13, rcx
+    jae .Lidg_bad_path
+    cmp r13, 1
+    jne .Lidg_val_multi
+    movzx eax, BYTE PTR [r12]
+    cmp eax, 46
+    jne .Lidg_val_multi
+    lea rdi, [rbp-8576]
+    idg_put1 46
+    idg_put1 0
+    jmp .Lidg_resolve_exe
+
+.Lidg_val_multi:
+    movzx eax, BYTE PTR [r12]
+    cmp eax, 47
+    je .Lidg_bad_path
+    xor ecx, ecx
+    xor r8d, r8d
+    lea rdi, [rbp-8576]
+.Lidg_val_loop:
+    cmp rcx, r13
+    jae .Lidg_val_end
+    mov r10, r12
+    add r10, rcx
+    movzx eax, BYTE PTR [r10]
+    test eax, eax
+    jz .Lidg_bad_path
+    mov [rdi], al
+    add rdi, 1
+    cmp eax, 47
+    jne .Lidg_val_next
+    mov rdx, rcx
+    sub rdx, r8
+    test rdx, rdx
+    jz .Lidg_bad_path
+    cmp rdx, 1
+    jne .Lidg_val_chk2
+    mov r10, r12
+    add r10, r8
+    movzx eax, BYTE PTR [r10]
+    cmp eax, 46
+    je .Lidg_bad_path
+    jmp .Lidg_val_sep_ok
+.Lidg_val_chk2:
+    cmp rdx, 2
+    jne .Lidg_val_sep_ok
+    mov r10, r12
+    add r10, r8
+    movzx eax, BYTE PTR [r10]
+    cmp eax, 46
+    jne .Lidg_val_sep_ok
+    movzx eax, BYTE PTR [r10+1]
+    cmp eax, 46
+    je .Lidg_bad_path
+.Lidg_val_sep_ok:
+    mov r8, rcx
+    add r8, 1
+.Lidg_val_next:
+    add rcx, 1
+    jmp .Lidg_val_loop
+
+.Lidg_val_end:
+    mov rdx, r13
+    sub rdx, r8
+    test rdx, rdx
+    jz .Lidg_bad_path
+    cmp rdx, 1
+    jne .Lidg_val_end2
+    mov r10, r12
+    add r10, r8
+    movzx eax, BYTE PTR [r10]
+    cmp eax, 46
+    je .Lidg_bad_path
+    jmp .Lidg_val_done
+.Lidg_val_end2:
+    cmp rdx, 2
+    jne .Lidg_val_done
+    mov r10, r12
+    add r10, r8
+    movzx eax, BYTE PTR [r10]
+    cmp eax, 46
+    jne .Lidg_val_done
+    movzx eax, BYTE PTR [r10+1]
+    cmp eax, 46
+    je .Lidg_bad_path
+.Lidg_val_done:
+    xor eax, eax
+    mov [rdi], al
+
+.Lidg_resolve_exe:
+    # Build "/proc/self/exe\0" on stack.
+    lea rdi, [rbp-384]
+    idg_put8 0x65732f636f72702f
+    idg_put1 108
+    idg_put1 102
+    idg_put1 47
+    idg_put1 101
+    idg_put1 120
+    idg_put1 101
+    idg_put1 0
+
+    # stat("/proc/self/exe") -> running image (st_dev, st_ino).
+    mov rdi, -100
+    lea rsi, [rbp-384]
+    lea rdx, [rbp-208]
+    xor r10d, r10d
+    mov eax, 262
+    syscall
+    test rax, rax
+    js .Lidg_no_root
+
+    # readlinkat(AT_FDCWD, "/proc/self/exe", exe_buf, 4096).
+    mov rdi, -100
+    lea rsi, [rbp-384]
+    lea rdx, [rbp-4480]
+    mov r10d, 4096
+    mov eax, 267
+    syscall
+    test rax, rax
+    jle .Lidg_no_root
+    mov ecx, 4096
+    cmp rax, rcx
+    jae .Lidg_no_root
+    mov r8, rax
+    lea rdi, [rbp-4480]
+    movzx eax, BYTE PTR [rdi]
+    cmp eax, 47
+    jne .Lidg_no_root
+    mov r10, rdi
+    add r10, r8
+    xor eax, eax
+    mov [r10], al
+
+    # Scan backwards for last '/'.
+    mov rcx, r8
+    sub rcx, 1
+.Lidg_slash_loop:
+    mov r10, rdi
+    add r10, rcx
+    movzx eax, BYTE PTR [r10]
+    cmp eax, 47
+    je .Lidg_slash_found
+    test rcx, rcx
+    jz .Lidg_no_root
+    sub rcx, 1
+    jmp .Lidg_slash_loop
+
+.Lidg_slash_found:
+    mov r9, rcx
+    mov rdx, r9
+    add rdx, 1
+    cmp rdx, r8
+    jae .Lidg_no_root
+    mov r15, rdi
+    add r15, rdx
+    test r9, r9
+    jnz .Lidg_root_subdir
+    mov QWORD PTR [rbp-32], 1
+    lea rsi, [rbp-368]
+    mov eax, 47
+    mov [rsi], al
+    xor eax, eax
+    mov [rsi+1], al
+    jmp .Lidg_open_root
+
+.Lidg_root_subdir:
+    mov [rbp-32], r9
+    mov r10, rdi
+    add r10, r9
+    xor eax, eax
+    mov [r10], al
+    lea rsi, [rbp-4480]
+
+.Lidg_open_root:
+    mov QWORD PTR [rbp-64], 0x290000
+    mov QWORD PTR [rbp-56], 0
+    mov QWORD PTR [rbp-48], 4
+    mov rdi, -100
+    lea rdx, [rbp-64]
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    test rax, rax
+    js .Lidg_no_root
+    mov [rbp-40], rax
+
+    # Verify root still holds the exact running executable (st_dev, st_ino), no symlink follow.
+    mov rdi, rax
+    mov rsi, r15
+    lea rdx, [rbp-352]
+    mov r10d, 256
+    mov eax, 262
+    syscall
+    test rax, rax
+    jnz .Lidg_no_root
+    mov rax, [rbp-352]
+    mov rdx, [rbp-208]
+    cmp rax, rdx
+    jne .Lidg_no_root
+    mov rax, [rbp-344]
+    mov rdx, [rbp-200]
+    cmp rax, rdx
+    jne .Lidg_no_root
+
+    # Open target beneath root_fd with RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS.
+    mov QWORD PTR [rbp-64], 0x290000
+    mov QWORD PTR [rbp-56], 0
+    mov QWORD PTR [rbp-48], 12
+    mov rdi, [rbp-40]
+    lea rsi, [rbp-8576]
+    lea rdx, [rbp-64]
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    mov r15, rax
+
+    mov rdi, [rbp-40]
+    mov eax, 3
+    syscall
+    mov QWORD PTR [rbp-40], -1
+
+    test r15, r15
+    js .Lidg_open_err
+    mov rax, r15
+    mov rdx, [rbp-24]
+    or rax, rdx
+    leave
+    finish
+
+.Lidg_bad_path:
+    mov QWORD PTR [rbp-32], 0
+    xor ebx, ebx
+    jmp .Lidg_refuse
+
+.Lidg_no_root:
+    mov QWORD PTR [rbp-32], 0
+    mov ebx, 1
+    jmp .Lidg_refuse
+
+.Lidg_open_err:
+    cmp r15, -2
+    je .Lidg_err_enoent
+    cmp r15, -40
+    je .Lidg_err_symlink
+    cmp r15, -18
+    je .Lidg_err_symlink
+    cmp r15, -20
+    je .Lidg_err_enotdir
+    mov ebx, 5
+    jmp .Lidg_refuse
+.Lidg_err_enoent:
+    mov ebx, 2
+    jmp .Lidg_refuse
+.Lidg_err_symlink:
+    mov ebx, 3
+    jmp .Lidg_refuse
+.Lidg_err_enotdir:
+    mov ebx, 4
+
+.Lidg_refuse:
+    mov rdi, [rbp-40]
+    test rdi, rdi
+    js .Lidg_fmt
+    mov eax, 3
+    syscall
+    mov QWORD PTR [rbp-40], -1
+
+.Lidg_fmt:
+    lea rdi, [rbp-21504]
+    idg_put8 0x7261747320746f6e
+    idg_put8 0x736e69203a646574
+    idg_put8 0x642064656c6c6174
+    idg_put8 0x79726f7463657269
+    idg_put8 0x6020746e61726720
+    mov rsi, [rbp-8]
+    mov rcx, [rbp-16]
+    mov edx, 4096
+    cmp rcx, rdx
+    jbe .Lidg_path1_ok
+    mov rcx, rdx
+.Lidg_path1_ok:
+    idg_copy
+    idg_put1 96
+    idg_put1 32
+    idg_put1 40
+    mov r8, [rbp-32]
+    test r8, r8
+    jnz .Lidg_fmt_has_root
+    idg_put1 47
+    jmp .Lidg_fmt_join
+
+.Lidg_fmt_has_root:
+    lea rsi, [rbp-4480]
+    mov rcx, r8
+    idg_copy
+
+.Lidg_fmt_join:
+    mov rsi, [rbp-8]
+    mov rcx, [rbp-16]
+    test rcx, rcx
+    jz .Lidg_fmt_close
+    cmp rcx, 1
+    jne .Lidg_fmt_append_path
+    movzx eax, BYTE PTR [rsi]
+    cmp eax, 46
+    je .Lidg_fmt_close
+.Lidg_fmt_append_path:
+    cmp r8, 1
+    jbe .Lidg_fmt_no_sep
+    idg_put1 47
+    jmp .Lidg_fmt_copy_path2
+.Lidg_fmt_no_sep:
+    movzx eax, BYTE PTR [rsi]
+    cmp eax, 47
+    jne .Lidg_fmt_copy_path2
+    add rsi, 1
+    sub rcx, 1
+.Lidg_fmt_copy_path2:
+    mov edx, 4096
+    cmp rcx, rdx
+    jbe .Lidg_path2_ok
+    mov rcx, rdx
+.Lidg_path2_ok:
+    idg_copy
+
+.Lidg_fmt_close:
+    idg_put1 41
+    idg_put1 58
+    idg_put1 32
+    test ebx, ebx
+    jz .Lidg_msg_bad_path
+    cmp ebx, 1
+    je .Lidg_msg_no_root
+    cmp ebx, 2
+    je .Lidg_msg_enoent
+    cmp ebx, 3
+    je .Lidg_msg_symlink
+    cmp ebx, 4
+    je .Lidg_msg_enotdir
+
+    idg_put8 0x6f20746f6e6e6163
+    idg_put8 0x65726964206e6570
+    idg_put8 0x65622079726f7463
+    idg_put8 0x687420687461656e
+    idg_put8 0x6c6174736e692065
+    idg_put8 0x72206e6f6974616c
+    idg_put1 111
+    idg_put1 111
+    idg_put1 116
+    jmp .Lidg_msg_nl
+
+.Lidg_msg_bad_path:
+    idg_put8 0x6174736e69206e61
+    idg_put8 0x7269642064656c6c
+    idg_put8 0x672079726f746365
+    idg_put8 0x6d616e20746e6172
+    idg_put8 0x6176206f6e207365
+    idg_put8 0x687461702064696c
+    jmp .Lidg_msg_nl
+
+.Lidg_msg_no_root:
+    idg_put8 0x74736e6920656874
+    idg_put8 0x6e6f6974616c6c61
+    idg_put8 0x736920746f6f7220
+    idg_put8 0x6c696176616e7520
+    idg_put8 0x6874203a656c6261
+    idg_put8 0x6e696e6e75722065
+    idg_put8 0x206567616d692067
+    idg_put8 0x65676e6f6c206f6e
+    idg_put8 0x69207365696c2072
+    idg_put8 0x6e6920737469206e
+    idg_put8 0x6974616c6c617473
+    idg_put1 111
+    idg_put1 110
+    jmp .Lidg_msg_nl
+
+.Lidg_msg_enoent:
+    idg_put8 0x726f746365726964
+    idg_put8 0x6e2073656f642079
+    idg_put8 0x747369786520746f
+    idg_put8 0x687461656e656220
+    idg_put8 0x736e692065687420
+    idg_put8 0x6f6974616c6c6174
+    idg_put1 110
+    idg_put1 32
+    idg_put1 114
+    idg_put1 111
+    idg_put1 111
+    idg_put1 116
+    jmp .Lidg_msg_nl
+
+.Lidg_msg_symlink:
+    idg_put8 0x742073657661656c
+    idg_put8 0x6174736e69206568
+    idg_put8 0x206e6f6974616c6c
+    idg_put8 0x206867756f726874
+    idg_put8 0x6c6f626d79732061
+    idg_put1 105
+    idg_put1 99
+    idg_put1 32
+    idg_put1 108
+    idg_put1 105
+    idg_put1 110
+    idg_put1 107
+    jmp .Lidg_msg_nl
+
+.Lidg_msg_enotdir:
+    idg_put8 0x6120746f6e207369
+    idg_put8 0x6f74636572696420
+    idg_put8 0x61656e6562207972
+    idg_put8 0x6920656874206874
+    idg_put8 0x74616c6c6174736e
+    idg_put8 0x69207361206e6f69
+    idg_put8 0x64656c6c6174736e
+
+.Lidg_msg_nl:
+    idg_put1 10
+    lea r13, [rbp-21504]
+    mov r12, rdi
+    sub r12, r13
+.Lidg_write_loop:
+    test r12, r12
+    jz .Lidg_exit
+    mov edi, 2
+    mov rsi, r13
+    mov rdx, r12
+    mov eax, 1
+    syscall
+    cmp rax, -4
+    je .Lidg_write_loop
+    test rax, rax
+    jle .Lidg_exit
+    add r13, rax
+    sub r12, rax
+    jmp .Lidg_write_loop
+.Lidg_exit:
+    mov edi, 103
+    mov eax, 231
+    syscall
