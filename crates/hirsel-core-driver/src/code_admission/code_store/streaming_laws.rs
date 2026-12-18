@@ -2,7 +2,6 @@ use super::*;
 use std::sync::Arc;
 
 fn compressed_leaf(fixture: &Fixture) -> Vec<u8> {
-    let fixture = Fixture::leaf();
     let pair = fixture.recipe.bodies[0];
     let body = &fixture.objects[&ObjectKey {
         kind: ObjectKind::Body,
