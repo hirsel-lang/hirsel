@@ -174,7 +174,7 @@ def evaluator_packages(scratch_sh):
         sources = native.glob(common + std + ["core/programs/runner/dns-grant-schema.hirsel", "core/programs/runner/dns-grant-wire.hirsel"], exclude = tests),
     )
     for name, source in workers.items():
-        inputs = common + [source] + (std if name in ["ci_oidc", "package_consent", "sizing_evidence", "dns_providers", "dev_classes", "dev_history_desk", "dev_history_image", "lean_syntax", "compute_descriptor", "interface_view", "request_envelope", "mcp_schema", "saved_plan", "show_settings", "suggestions", "operator_preview", "tape_report", "tape_verdict", "test_report", "test_session_row", "package_report", "release_manifest"] else [])
+        inputs = common + [source] + (std if name in ["ci_oidc", "package_consent", "sizing_evidence", "dns_providers", "docs_library", "dev_classes", "dev_history_desk", "dev_history_image", "lean_syntax", "compute_descriptor", "interface_view", "request_envelope", "mcp_schema", "saved_plan", "show_settings", "suggestions", "operator_preview", "tape_report", "tape_verdict", "test_report", "test_session_row", "package_report", "release_manifest"] else [])
         _eval_package(
             name = name.replace("_", "-") + "-package",
             program = name,

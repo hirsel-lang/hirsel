@@ -2,9 +2,6 @@ use crate::launch_settings;
 use hirsel_cli_args::{FrontOption as Opt, Request};
 use hirsel_cli_launcher::operator_cli::config::Declaration;
 use hirsel_config_schema::host_v1::{DnsEntry, DnsProviderSpec, Host};
-use hirsel_core_net::host_envelope::PrivateBytes;
-use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 type Error = Box<dyn std::error::Error>;
@@ -12,24 +9,6 @@ type Error = Box<dyn std::error::Error>;
 const DEFAULT_HOST_SETTINGS: &str = "/etc/hirsel/host.hcfg";
 const CLOUDFLARE_API_BASE: &str = "https://api.cloudflare.com/client/v4";
 const ROUTE53_API_BASE: &str = "https://route53.amazonaws.com";
-const DEFAULT_TTL: u32 = 60;
-const CLOUDFLARE_PROXIED_TTL: u32 = 1;
-const MAX_TTL: u32 = 86_400;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RecordKind {
-    A,
-    Aaaa,
-}
-
-impl RecordKind {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::A => "A",
-            Self::Aaaa => "AAAA",
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UpsertAction {
@@ -49,58 +28,9 @@ impl UpsertAction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Addresses {
-    pub ipv4: Option<Ipv4Addr>,
-    pub ipv6: Option<Ipv6Addr>,
-}
-
-impl Addresses {
-    fn parse(raw: &str) -> Result<Self, Error> {
-        let mut ipv4 = None;
-        let mut ipv6 = None;
-        for part in raw.split(',') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                return Err("--address expects non-empty IPv4 and/or IPv6 addresses".into());
-            }
-            let ip: IpAddr = trimmed
-                .parse()
-                .map_err(|_| format!("invalid IP address in --address: {trimmed:?}"))?;
-            match ip {
-                IpAddr::V4(v4) => {
-                    if ipv4.replace(v4).is_some() {
-                        return Err("--address accepts at most one IPv4 (A) address".into());
-                    }
-                }
-                IpAddr::V6(v6) => {
-                    if ipv6.replace(v6).is_some() {
-                        return Err("--address accepts at most one IPv6 (AAAA) address".into());
-                    }
-                }
-            }
-        }
-        if ipv4.is_none() && ipv6.is_none() {
-            return Err("--address requires at least one IPv4 or IPv6 address".into());
-        }
-        Ok(Self { ipv4, ipv6 })
-    }
-
-    fn targets(&self) -> Vec<(RecordKind, IpAddr)> {
-        let mut out = Vec::with_capacity(2);
-        if let Some(v4) = self.ipv4 {
-            out.push((RecordKind::A, IpAddr::V4(v4)));
-        }
-        if let Some(v6) = self.ipv6 {
-            out.push((RecordKind::Aaaa, IpAddr::V6(v6)));
-        }
-        out
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RecordOutcome {
     pub name: String,
-    pub record_type: RecordKind,
+    pub record_type: String,
     pub address: String,
     pub ttl: u32,
     pub proxied: Option<bool>,
@@ -184,13 +114,8 @@ pub(crate) fn run_with_base_url(
             names
         }
     };
-    let names = normalize_names(&raw_names)?;
-    let addresses = Addresses::parse(
-        address_raw
-            .as_deref()
-            .ok_or("--address A[,AAAA] is required")?,
-    )?;
-    let explicit_ttl = ttl_raw.as_deref().map(parse_ttl).transpose()?;
+    let (names, targets, explicit_ttl): (Vec<String>, Vec<(String, String)>, Option<u32>) =
+        dns_worker((6u8, raw_names, address_raw, ttl_raw))?;
     let state = resolve_state(state_arg, context_arg)?;
     let (settings_file, host) = load_host_settings(settings_path.as_deref(), state.as_deref())?;
     let certs = host.certs.as_ref().ok_or_else(|| {
@@ -209,27 +134,41 @@ pub(crate) fn run_with_base_url(
         .into());
     }
     let relative_to = settings_file.parent();
-    let targets = addresses.targets();
+    let kinds: Vec<(&str, u8)> = entries
+        .iter()
+        .map(|entry| {
+            let kind = match entry.provider {
+                DnsProviderSpec::Cloudflare { .. } => 0u8,
+                DnsProviderSpec::Route53 { .. } => 1u8,
+            };
+            (entry.name.as_str(), kind)
+        })
+        .collect();
     let mut outcomes = Vec::with_capacity(names.len() * targets.len());
     for name in &names {
-        let entry = select_dns_entry(entries, name, provider_name.as_deref())?;
-        let (ttl, effective_proxied) =
-            validate_provider_options(&entry.provider, explicit_ttl, proxied)?;
+        let (index, ttl, effective_proxied): (u64, u32, Option<bool>) = dns_worker((
+            7u8,
+            name,
+            provider_name.as_deref(),
+            &kinds,
+            explicit_ttl,
+            proxied,
+        ))?;
+        let entry: &DnsEntry = &entries[index as usize];
         let credential =
             launch_settings::resolve_dns_credential(state.as_deref(), &entry.provider, relative_to)
                 .map_err(|e| format!("DNS provider {:?} credential: {e}", entry.name))?;
-        let secret = credential_str(&credential)?;
-        for &(kind, ip) in &targets {
+        for (kind, ip) in &targets {
             let (action, record_id) = match &entry.provider {
                 DnsProviderSpec::Cloudflare { zone_id, .. } => upsert_cloudflare(
                     api_base_override.unwrap_or(CLOUDFLARE_API_BASE),
                     zone_id,
-                    secret,
+                    &credential,
                     name,
                     kind,
                     ip,
                     ttl,
-                    effective_proxied.expect("cloudflare proxied flag"),
+                    effective_proxied == Some(true),
                 )?,
                 DnsProviderSpec::Route53 {
                     hosted_zone,
@@ -239,7 +178,7 @@ pub(crate) fn run_with_base_url(
                     api_base_override.unwrap_or(ROUTE53_API_BASE),
                     hosted_zone,
                     access_key_id,
-                    secret,
+                    &credential,
                     name,
                     kind,
                     ip,
@@ -248,8 +187,8 @@ pub(crate) fn run_with_base_url(
             };
             outcomes.push(RecordOutcome {
                 name: name.clone(),
-                record_type: kind,
-                address: ip.to_string(),
+                record_type: kind.clone(),
+                address: ip.clone(),
                 ttl,
                 proxied: effective_proxied,
                 provider: entry.name.clone(),
@@ -260,89 +199,6 @@ pub(crate) fn run_with_base_url(
     }
     render_outcomes(&outcomes, json);
     Ok(0)
-}
-
-fn parse_ttl(raw: &str) -> Result<u32, Error> {
-    let ttl: u32 = raw
-        .parse()
-        .map_err(|_| format!("invalid --ttl {raw:?}: expected integer seconds 1..={MAX_TTL}"))?;
-    if ttl == 0 || ttl > MAX_TTL {
-        return Err(format!("invalid --ttl {ttl}: expected 1..={MAX_TTL} seconds").into());
-    }
-    Ok(ttl)
-}
-
-fn validate_provider_options(
-    provider: &DnsProviderSpec,
-    explicit_ttl: Option<u32>,
-    proxied: bool,
-) -> Result<(u32, Option<bool>), Error> {
-    match provider {
-        DnsProviderSpec::Cloudflare { .. } => {
-            if proxied {
-                if let Some(ttl) = explicit_ttl
-                    && ttl != CLOUDFLARE_PROXIED_TTL
-                {
-                    return Err(
-                        "--proxied requires automatic TTL on Cloudflare (omit --ttl or pass --ttl 1)"
-                            .into(),
-                    );
-                }
-                Ok((CLOUDFLARE_PROXIED_TTL, Some(true)))
-            } else {
-                Ok((explicit_ttl.unwrap_or(DEFAULT_TTL), Some(false)))
-            }
-        }
-        DnsProviderSpec::Route53 { .. } => {
-            if proxied {
-                return Err("Route 53 does not support --proxied".into());
-            }
-            Ok((explicit_ttl.unwrap_or(DEFAULT_TTL), None))
-        }
-    }
-}
-
-fn normalize_names(raw: &[String]) -> Result<Vec<String>, Error> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::with_capacity(raw.len());
-    for candidate in raw {
-        let canonical = validate_front_name(candidate)?;
-        if seen.insert(canonical.clone()) {
-            out.push(canonical);
-        }
-    }
-    Ok(out)
-}
-
-fn validate_front_name(raw: &str) -> Result<String, Error> {
-    let trimmed = raw.trim().trim_end_matches('.');
-    if trimmed.is_empty() || trimmed.len() > 253 {
-        return Err(format!("invalid front DNS name: {raw:?}").into());
-    }
-    if trimmed.parse::<IpAddr>().is_ok() {
-        return Err(format!("front DNS name {raw:?} must be a hostname, not an IP address").into());
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let bare = lower.strip_prefix("*.").unwrap_or(&lower);
-    let labels: Vec<&str> = bare.split('.').collect();
-    if labels.len() < 2 {
-        return Err(
-            format!("invalid front DNS name {raw:?}: expected a qualified domain name").into(),
-        );
-    }
-    for label in labels {
-        if label.is_empty()
-            || label.len() > 63
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return Err(format!("invalid front DNS name: {raw:?}").into());
-        }
-    }
-    Ok(lower)
 }
 
 fn resolve_state(
@@ -403,61 +259,6 @@ fn load_host_settings(
     Ok((path, host))
 }
 
-fn select_dns_entry<'a>(
-    entries: &'a [DnsEntry],
-    front_name: &str,
-    explicit: Option<&str>,
-) -> Result<&'a DnsEntry, Error> {
-    let available = || {
-        entries
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    if let Some(wanted) = explicit {
-        return entries
-            .iter()
-            .find(|entry| entry.name == wanted)
-            .ok_or_else(|| {
-                format!(
-                    "DNS provider {wanted:?} not found in host.certs.dns (available: {})",
-                    available()
-                )
-                .into()
-            });
-    }
-    let bare = front_name.trim_end_matches('.').to_ascii_lowercase();
-    let bare = bare.strip_prefix("*.").unwrap_or(&bare);
-    let mut best: Option<(usize, &DnsEntry)> = None;
-    for entry in entries {
-        let zone = entry.name.trim_end_matches('.').to_ascii_lowercase();
-        let matches = bare == zone || bare.ends_with(&format!(".{zone}"));
-        if matches && best.is_none_or(|(len, _)| zone.len() > len) {
-            best = Some((zone.len(), entry));
-        }
-    }
-    if let Some((_, entry)) = best {
-        return Ok(entry);
-    }
-    if entries.len() == 1 {
-        return Ok(&entries[0]);
-    }
-    Err(format!(
-        "no host.certs.dns entry matches {front_name:?} by zone suffix; pass --provider NAME (available: {})",
-        available()
-    )
-    .into())
-}
-
-fn credential_str(bytes: &PrivateBytes) -> Result<&str, Error> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "DNS credential must be valid UTF-8")?;
-    if text.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-        return Err("DNS credential contains invalid control characters".into());
-    }
-    Ok(text)
-}
-
 fn render_outcomes(outcomes: &[RecordOutcome], json: bool) {
     let created = outcomes
         .iter()
@@ -483,7 +284,7 @@ fn render_outcomes(outcomes: &[RecordOutcome], json: bool) {
             },
             "records": outcomes.iter().map(|r| serde_json::json!({
                 "name": r.name,
-                "type": r.record_type.as_str(),
+                "type": r.record_type,
                 "address": r.address,
                 "ttl": r.ttl,
                 "proxied": r.proxied,
@@ -521,7 +322,7 @@ fn render_outcomes(outcomes: &[RecordOutcome], json: bool) {
         println!(
             "{:<name_w$}  {:<4}  {:<addr_w$}  {:<5}  {:<9}  {}",
             row.name,
-            row.record_type.as_str(),
+            row.record_type,
             row.address,
             row.ttl,
             row.action.as_str(),
@@ -614,39 +415,19 @@ fn send_dns_http(agent: &ureq::Agent, req: &DnsHttpReq) -> Result<(u16, Vec<u8>)
 fn upsert_cloudflare(
     api_base: &str,
     zone_id: &str,
-    token: &str,
+    token: &[u8],
     name: &str,
-    kind: RecordKind,
-    ip: IpAddr,
+    kind: &str,
+    ip: &str,
     ttl: u32,
     proxied: bool,
 ) -> Result<(UpsertAction, Option<String>), Error> {
-    let ip_s = ip.to_string();
-    let (secure, get_req): (bool, DnsHttpReq) = dns_worker((
-        0u8,
-        api_base,
-        zone_id,
-        token,
-        name,
-        kind.as_str(),
-        ip_s.as_str(),
-        ttl,
-        proxied,
-    ))?;
+    let (secure, get_req): (bool, DnsHttpReq) =
+        dns_worker((0u8, api_base, zone_id, token, name, kind, ip, ttl, proxied))?;
     let agent = hirsel_http::dns_update_agent(secure)?;
     let (status, body) = send_dns_http(&agent, &get_req)?;
     let plan: CfPlan = dns_worker((
-        1u8,
-        api_base,
-        zone_id,
-        token,
-        name,
-        kind.as_str(),
-        ip_s.as_str(),
-        ttl,
-        proxied,
-        status,
-        body,
+        1u8, api_base, zone_id, token, name, kind, ip, ttl, proxied, status, body,
     ))?;
     match plan {
         CfPlan::Unchanged(id) => Ok((UpsertAction::Unchanged, id)),
@@ -670,17 +451,16 @@ fn upsert_route53(
     api_base: &str,
     hosted_zone: &str,
     access_key_id: &str,
-    secret_key: &str,
+    secret_key: &[u8],
     name: &str,
-    kind: RecordKind,
-    ip: IpAddr,
+    kind: &str,
+    ip: &str,
     ttl: u32,
 ) -> Result<(UpsertAction, Option<String>), Error> {
     let unix_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "system clock precedes Unix epoch")?
         .as_secs();
-    let ip_s = ip.to_string();
     let (secure, get_req): (bool, DnsHttpReq) = dns_worker((
         3u8,
         api_base,
@@ -688,8 +468,8 @@ fn upsert_route53(
         access_key_id,
         secret_key,
         name,
-        kind.as_str(),
-        ip_s.as_str(),
+        kind,
+        ip,
         ttl,
         unix_secs,
     ))?;
@@ -706,8 +486,8 @@ fn upsert_route53(
         access_key_id,
         secret_key,
         name,
-        kind.as_str(),
-        ip_s.as_str(),
+        kind,
+        ip,
         ttl,
         now_secs,
         status,

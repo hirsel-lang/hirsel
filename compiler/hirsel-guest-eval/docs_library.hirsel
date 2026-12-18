@@ -18,6 +18,10 @@
 //           path validation, guide catalog, record scoring, search ranking,
 //           miss suggestions, selector parsing and human rendering, in the
 //           CLI fixed encoding.
+//   16 = loopback registry origin(bytes raw)
+//        Reply: opt_bytes canonical http://authority
+//   17 = registry discovery status(u64 status, bytes body)
+//        Reply: [u8 0 ok | 1 missing | 2 rejected | 3 unavailable, bytes message]
 //
 // Verdict tags: 0 = Pure, 1 = Kinds, 2 = Conditional, 3 = Unknown.
 // Origin tags:  0 = builtin, 1 = locked.
@@ -1241,6 +1245,105 @@ fn render_human_op(input: Bytes, mut at: u64, mut out: Bytes) {
     put_bytes(mut out, text)
 }
 
+fn loopback_host(host: View[Bytes]) -> bool {
+    let n = list.len(host)
+    let bracketed = n >= 2 && host[0] == b'[' && host[n - 1] == b']'
+    let literal = if bracketed { list.slice(host, 1, n - 1) } else { host }
+    let Some(text) = string.view_utf8(literal) else {
+        return false
+    }
+    let Ok(ip) = std.net.parse_ip(text) else {
+        return false
+    }
+    if let Some(bits) = std.net.v4_bits(ip) {
+        !bracketed && bits >> 24u32 == 127u32
+    } else if let Some((high, low)) = std.net.v6_bits(ip) {
+        bracketed && high == 0u64 && low == 1u64
+    } else {
+        false
+    }
+}
+
+fn explicit_port(port: View[Bytes]) -> bool {
+    let mut value = 0u64
+    for b in port {
+        if b < b'0' || b > b'9' {
+            return false
+        }
+        value = value * 10u64 + int.widen::[u8, u64](b - b'0')
+        if value > 65535u64 {
+            return false
+        }
+    }
+    list.len(port) != 0 && value != 0u64
+}
+
+fn loopback_origin(raw: View[Bytes], mut out: Bytes) {
+    let scheme = string.as_bytes("http://")
+    let mut end = list.len(raw)
+    let mut admitted = end > 7u64
+    if admitted {
+        for i in 0u64 .. 7u64 {
+            let b = raw[i]
+            let lower = if b >= b'A' && b <= b'Z' { b + 32u8 } else { b }
+            admitted = admitted && lower == scheme[i]
+        }
+    }
+    if admitted && raw[end - 1] == b'/' {
+        end -= 1
+    }
+    let mut colon = end
+    while admitted && colon > 7u64 && raw[colon - 1] != b':' {
+        colon -= 1
+    }
+    admitted = admitted
+        && colon > 8u64
+        && loopback_host(list.slice(raw, 7, colon - 1))
+        && explicit_port(list.slice(raw, colon, end))
+    if admitted {
+        list.push(mut out, 1u8)
+        let mut origin = clone(scheme)
+        list.append(mut origin, list.slice(raw, 7, end))
+        put_bytes(mut out, origin)
+    } else {
+        list.push(mut out, 0u8)
+    }
+}
+
+fn discovery_status(status: u64, body: View[Bytes], mut out: Bytes) {
+    let mut message = string.new()
+    let class = if status == 200u64 {
+        0u8
+    } else if status == 404u64 {
+        string.push(mut message, "registry target was not found")
+        1u8
+    } else if status == 400u64 || status == 422u64 {
+        let mut decoded = false
+        if let Some(text) = string.view_utf8(body) {
+            region r {
+                if let Ok(doc) = std.json.parse(r, clone(text)) {
+                    if let Some(s) = std.json.as_text(doc) {
+                        string.push(mut message, s)
+                        decoded = true
+                    }
+                }
+            }
+        }
+        if !decoded {
+            string.push(mut message, "registry rejected the request (HTTP ")
+            string.push_uint(mut message, status, 10, 0, '0')
+            string.push(mut message, ")")
+        }
+        2u8
+    } else {
+        string.push(mut message, "registry returned HTTP ")
+        string.push_uint(mut message, status, 10, 0, '0')
+        3u8
+    }
+    list.push(mut out, class)
+    put_bytes(mut out, string.as_bytes(message))
+}
+
 fn document(op: u8, input: Bytes, mut at: u64) -> Bytes {
     let mut out: Bytes = list.new()
     match op {
@@ -1259,6 +1362,11 @@ fn document(op: u8, input: Bytes, mut at: u64) -> Bytes {
         13 => suggest_ids_op(input, mut at, mut out),
         14 => parse_selector_op(input, mut at, mut out),
         15 => render_human_op(input, mut at, mut out),
+        16 => loopback_origin(field(input, mut at), mut out),
+        17 => {
+            let status = read_u64(input, mut at)
+            discovery_status(status, field(input, mut at), mut out)
+        },
         _ => fail("unknown docs library op"),
     }
     if at != list.len(input) { fail("trailing docs document input") }

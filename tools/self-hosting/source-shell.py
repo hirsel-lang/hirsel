@@ -189,6 +189,8 @@ def worker_units(work):
             units.extend(lock)
         if "dns_providers" in members:
             units.extend([*hmac, "std.net net"])
+        if "docs_library" in members:
+            units.append("std.net net")
         units.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module in selected)
         (work / f"{group}.units").write_text("\n".join(units) + "\n")
         main = arm.sub(lambda match: match[0] if match[1] in members else "", shell)

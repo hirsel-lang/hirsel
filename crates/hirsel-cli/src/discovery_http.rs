@@ -1,9 +1,7 @@
 use hirsel_cli_output::{ExitClass, Failure, RefusalCode, RetryPolicy};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::net::IpAddr;
 use std::time::Duration;
-use ureq::http::Uri;
 
 const DEFAULT_ORIGIN: &str = "https://pkg.hirsel.ai";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
@@ -17,25 +15,12 @@ impl RegistryOrigin {
         if let Ok(origin) = hirsel_pkg::origin::Origin::parse(raw) {
             return Ok(Self(origin.to_string()));
         }
-        if let Ok(uri) = raw.parse::<Uri>()
-            && uri.scheme_str() == Some("http")
-            && uri.path() == "/"
-            && uri.query().is_none()
-            && !raw.contains(['@', '#', '\\'])
-            && let Some(host) = uri.host()
-            && host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-            && let Some(authority) = uri.authority()
-            && authority.port_u16().is_some_and(|port| port != 0)
-        {
-            return Ok(Self(format!("http://{authority}")));
-        }
-        Err(Failure::input(
-            "registry_origin",
-            "expected an HTTPS registry origin or a loopback HTTP origin with a port",
-        ))
+        crate::docs::loopback_origin(raw).map(Self).ok_or_else(|| {
+            Failure::input(
+                "registry_origin",
+                "expected an HTTPS registry origin or a loopback HTTP origin with a port",
+            )
+        })
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -94,21 +79,15 @@ impl RegistryOrigin {
             .limit(MAX_RESPONSE_BYTES)
             .read_to_vec()
             .map_err(network)?;
-        match status {
-            200 => {
+        let (class, message): (u8, String) = crate::docs::discovery_status(status, &bytes);
+        match class {
+            0 => {
                 let body = serde_json::from_slice(&bytes).map_err(network)?;
                 Ok(Reply { body, release_head })
             }
-            404 => Err(Failure::negative(
-                RefusalCode::MissingFile,
-                "registry target was not found",
-            )),
-            400 | 422 => {
-                let message = serde_json::from_slice::<String>(&bytes)
-                    .unwrap_or_else(|_| format!("registry rejected the request (HTTP {status})"));
-                Err(Failure::input("registry", message))
-            }
-            _ => Err(network(format!("registry returned HTTP {status}"))),
+            1 => Err(Failure::negative(RefusalCode::MissingFile, &message)),
+            2 => Err(Failure::input("registry", message)),
+            _ => Err(network(message)),
         }
     }
 }

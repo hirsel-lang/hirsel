@@ -438,6 +438,157 @@ fn front_add_cloudflare_idempotent_a_aaaa_upsert_and_refusals() {
 }
 
 #[test]
+fn front_add_refuses_names_ttls_addresses_and_credentials_before_any_provider_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_dir = temp.path().join("state");
+    init_sealed_state(&state_dir, "cf_zone", CLOUDFLARE_SECRET.as_bytes());
+    let vault = Vault::at(&state_dir);
+    let recipient = vault.recipient().unwrap();
+    let injected = format!("{CLOUDFLARE_SECRET}\r\nX-Injected: 1");
+    let blob =
+        crate::sealed_store::encrypt("cf_subzone", 1, &recipient, injected.as_bytes()).unwrap();
+    vault.install("cf_subzone", &blob, false).unwrap();
+    fs::write(
+        state_dir.join("host.hcfg"),
+        r#"host_v1.Host(
+    certs: Some(CertSettings(
+        dns: Some([
+            DnsEntry(name: "example.org", provider: Cloudflare(zone_id: "zone-a", token: Sealed("cf_zone"))),
+            DnsEntry(name: "app.example.org.", provider: Cloudflare(zone_id: "zone-b", token: Sealed("cf_subzone"))),
+        ]),
+    )),
+)"#,
+    )
+    .unwrap();
+    let cf_state = Arc::new(Mutex::new(MockCloudflareState {
+        expected_token: CLOUDFLARE_SECRET.into(),
+        expected_zone: "zone-a".into(),
+        records: Vec::new(),
+        next_id: 0,
+        calls: Vec::new(),
+        fail_next: None,
+    }));
+    let server = start_mock_cloudflare(Arc::clone(&cf_state));
+    let state_arg = state_dir.to_str().unwrap();
+    let refused = |extra: &[&str]| {
+        let mut args = vec!["front", "add"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--state", state_arg]);
+        run_front(&args, &server.base_url).0.unwrap_err()
+    };
+    for (extra, message) in [
+        (
+            &["203.0.113.5", "--address", "203.0.113.10"][..],
+            "front DNS name \"203.0.113.5\" must be a hostname, not an IP address",
+        ),
+        (
+            &["localhost.", "--address", "203.0.113.10"][..],
+            "invalid front DNS name \"localhost.\": expected a qualified domain name",
+        ),
+        (
+            &["app-.example.org", "--address", "203.0.113.10"][..],
+            "invalid front DNS name: \"app-.example.org\"",
+        ),
+        (
+            &["app..example.org", "--address", "203.0.113.10"][..],
+            "invalid front DNS name: \"app..example.org\"",
+        ),
+        (&["app.example.org"][..], "--address A[,AAAA] is required"),
+        (
+            &["app.example.org", "--address", "203.0.113.10,198.51.100.1"][..],
+            "--address accepts at most one IPv4 (A) address",
+        ),
+        (
+            &["app.example.org", "--address", "203.0.113.10,"][..],
+            "--address expects non-empty IPv4 and/or IPv6 addresses",
+        ),
+        (
+            &["app.example.org", "--address", "203.0.113.010"][..],
+            "invalid IP address in --address: \"203.0.113.010\"",
+        ),
+        (
+            &["app.example.org", "--address", "203.0.113.10", "--ttl", "0"][..],
+            "invalid --ttl 0: expected 1..=86400 seconds",
+        ),
+        (
+            &[
+                "app.example.org",
+                "--address",
+                "203.0.113.10",
+                "--ttl",
+                "86401",
+            ][..],
+            "invalid --ttl 86401: expected 1..=86400 seconds",
+        ),
+        (
+            &[
+                "app.example.org",
+                "--address",
+                "203.0.113.10",
+                "--ttl",
+                "6O",
+            ][..],
+            "invalid --ttl \"6O\": expected integer seconds 1..=86400",
+        ),
+        (
+            &[
+                "app.example.org",
+                "--address",
+                "203.0.113.10",
+                "--proxied",
+                "--ttl",
+                "60",
+            ][..],
+            "--proxied requires automatic TTL on Cloudflare (omit --ttl or pass --ttl 1)",
+        ),
+        (
+            &[
+                "app.example.org",
+                "--address",
+                "203.0.113.10",
+                "--provider",
+                "example",
+            ][..],
+            "DNS provider \"example\" not found in host.certs.dns (available: example.org, app.example.org.)",
+        ),
+        (
+            &[
+                "*.svc.APP.example.org",
+                "--address",
+                "203.0.113.10",
+                "--ttl",
+                "+60",
+            ][..],
+            "DNS provider \"app.example.org.\" credential: DNS credential is malformed: contains embedded newline",
+        ),
+    ] {
+        assert_eq!(refused(extra), message, "for {extra:?}");
+    }
+    assert!(cf_state.lock().unwrap().calls.is_empty());
+
+    let (res, out, _) = run_front(
+        &[
+            "front",
+            "add",
+            "edge.example.org",
+            "--address",
+            "203.0.113.10",
+            "--ttl",
+            "+60",
+            "--state",
+            state_arg,
+            "--json",
+        ],
+        &server.base_url,
+    );
+    assert_eq!(res.unwrap(), 0);
+    let doc: Value = serde_json::from_str::<Value>(&out).unwrap()["result"].clone();
+    assert_eq!(doc["records"][0]["provider"], "example.org");
+    assert_eq!(doc["records"][0]["ttl"], 60);
+    assert_eq!(doc["records"][0]["action"], "created");
+}
+
+#[test]
 fn front_add_route53_upsert_and_provider_selection_refusals() {
     let temp = tempfile::tempdir().unwrap();
     let token_file = temp.path().join("r53.key");

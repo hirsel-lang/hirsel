@@ -12,6 +12,10 @@
 //         -> 0u8 + R53Plan | 1u8 + err
 //   Op 5: (5u8, existed: bool, status: u16, body: Bytes)
 //         -> 0u8 + (action: u8, Option<String>) | 1u8 + err
+//   Op 6: (6u8, names: Vec<String>, address: Option<String>, ttl: Option<String>)
+//         -> 0u8 + (names: Vec<String>, targets: Vec<(kind, ip)>, ttl: Option<u32>) | 1u8 + err
+//   Op 7: (7u8, name, provider: Option<String>, entries: Vec<(name, 0 Cloudflare | 1 Route53)>, ttl: Option<u32>, proxied: bool)
+//         -> 0u8 + (entry: u64, ttl: u32, proxied: Option<bool>) | 1u8 + err
 
 fn read_u8(mut c: std.cursor.Cursor) -> u8 {
     let Ok(v) = std.cursor.take_le::[u8](mut c) else { fail("truncated dns provider input") }
@@ -1269,6 +1273,364 @@ fn handle_r53_reply(mut c: std.cursor.Cursor) -> Bytes {
     ok_raw(take out)
 }
 
+const MAX_TTL: u32 = 86400u32
+
+fn push_hex_lower(mut out: String, v: u32) {
+    let mut digits: Bytes = list.new()
+    let mut n = v
+    loop {
+        let d: u8 = int.truncate(n & 15u32)
+        list.push(mut digits, if d < 10u8 { b'0' + d } else { b'a' + d - 10u8 })
+        n = n >> 4u32
+        if n == 0u32 {
+            break
+        }
+    }
+    push_rev_ascii(mut out, digits)
+}
+
+fn debug_quote(s: String) -> String {
+    let mut out = clone("\"")
+    let mut at = 0u64
+    while let Some((ch, next)) = string.next_scalar(s, at) {
+        let code = char.to_u32(ch)
+        if code == 9u32 {
+            string.push(mut out, "\\t")
+        } else if code == 10u32 {
+            string.push(mut out, "\\n")
+        } else if code == 13u32 {
+            string.push(mut out, "\\r")
+        } else if code == 0u32 {
+            string.push(mut out, "\\0")
+        } else if code == 34u32 {
+            string.push(mut out, "\\\"")
+        } else if code == 92u32 {
+            string.push(mut out, "\\\\")
+        } else {
+            let escaped = match char.category(ch) {
+                Cc | Cf | Co | Cn | Zl | Zp => true,
+                Zs => code != 32u32,
+                Mn | Me => at == 0u64,
+                _ => false,
+            }
+            if escaped {
+                string.push(mut out, "\\u{")
+                push_hex_lower(mut out, code)
+                string.push_char(mut out, '}')
+            } else {
+                string.push_char(mut out, ch)
+            }
+        }
+        at = next
+    }
+    string.push_char(mut out, '"')
+    take out
+}
+
+fn read_opt_text(mut c: std.cursor.Cursor) -> Option[String] {
+    if read_bool(mut c) {
+        Some(read_str(mut c))
+    } else {
+        None
+    }
+}
+
+fn read_opt_u32(mut c: std.cursor.Cursor) -> Option[u32] {
+    if read_bool(mut c) {
+        Some(read_u32_le(mut c))
+    } else {
+        None
+    }
+}
+
+fn invalid_name(raw: String) -> String {
+    let mut m = clone("invalid front DNS name: ")
+    string.push(mut m, debug_quote(raw))
+    m
+}
+
+fn front_name(raw: String) -> Result[String, String] {
+    let trimmed = trim_end_byte(clone(string.trim(raw)), b'.')
+    let n = string.byte_len(trimmed)
+    if n == 0u64 || n > 253u64 {
+        return Error(invalid_name(raw))
+    }
+    if let Ok(_) = std.net.parse_ip(trimmed) {
+        let mut m = clone("front DNS name ")
+        string.push(mut m, debug_quote(raw))
+        string.push(mut m, " must be a hostname, not an IP address")
+        return Error(take m)
+    }
+    let mut lower = clone(trimmed)
+    string.make_ascii_lower(mut lower)
+    let bare = match string.strip_prefix(lower, "*.") {
+        Some(rest) => clone(rest),
+        None => clone(lower),
+    }
+    let b = string.as_bytes(bare)
+    let mut labels = 1u64
+    let mut start = 0u64
+    for i in 0u64 .. list.len(b) + 1u64 {
+        if i < list.len(b) && b[i] != b'.' {
+            continue
+        }
+        let len = i - start
+        if len == 0u64 || len > 63u64 || b[start] == b'-' || b[i - 1u64] == b'-' {
+            return Error(invalid_name(raw))
+        }
+        for j in start .. i {
+            let x = b[j]
+            if !((x >= b'a' && x <= b'z') || (x >= b'0' && x <= b'9') || x == b'-') {
+                return Error(invalid_name(raw))
+            }
+        }
+        if i < list.len(b) {
+            labels += 1u64
+        }
+        start = i + 1u64
+    }
+    if labels < 2u64 {
+        let mut m = clone("invalid front DNS name ")
+        string.push(mut m, debug_quote(raw))
+        string.push(mut m, ": expected a qualified domain name")
+        return Error(take m)
+    }
+    Ok(take lower)
+}
+
+fn front_addresses(raw: String) -> Result[List[(String, String)], String] {
+    let mut v4: Option[String] = None
+    let mut v6: Option[String] = None
+    let mut at = 0u64
+    let total = string.byte_len(raw)
+    while at <= total {
+        let end = match string.find(raw, at, ",") {
+            Some(i) => i,
+            None => total,
+        }
+        let part = clone(string.trim(string.slice(raw, at, end)))
+        at = end + 1u64
+        if string.byte_len(part) == 0u64 {
+            return Error(clone("--address expects non-empty IPv4 and/or IPv6 addresses"))
+        }
+        let Ok(ip) = std.net.parse_ip(part) else {
+            let mut m = clone("invalid IP address in --address: ")
+            string.push(mut m, debug_quote(part))
+            return Error(take m)
+        }
+        let mut text = string.new()
+        std.net.push_ip(mut text, ip)
+        if std.net.v4_bits(ip) != None {
+            if v4 != None {
+                return Error(clone("--address accepts at most one IPv4 (A) address"))
+            }
+            v4 = Some(take text)
+        } else {
+            if v6 != None {
+                return Error(clone("--address accepts at most one IPv6 (AAAA) address"))
+            }
+            v6 = Some(take text)
+        }
+    }
+    let mut out: List[(String, String)] = list.new()
+    if let Some(a) = v4 {
+        list.push(mut out, (clone("A"), clone(a)))
+    }
+    if let Some(a) = v6 {
+        list.push(mut out, (clone("AAAA"), clone(a)))
+    }
+    if list.len(out) == 0u64 {
+        return Error(clone("--address requires at least one IPv4 or IPv6 address"))
+    }
+    Ok(take out)
+}
+
+fn front_ttl(raw: String) -> Result[u32, String] {
+    let b = string.as_bytes(raw)
+    let digits = if list.len(b) > 0u64 && b[0] == b'+' {
+        clone(string.slice(raw, 1u64, list.len(b)))
+    } else {
+        clone(raw)
+    }
+    let Some(ttl) = parse_u32_dec(digits) else {
+        let mut m = clone("invalid --ttl ")
+        string.push(mut m, debug_quote(raw))
+        string.push(mut m, ": expected integer seconds 1..=86400")
+        return Error(take m)
+    }
+    if ttl == 0u32 || ttl > MAX_TTL {
+        let mut m = clone("invalid --ttl ")
+        push_u64_dec(mut m, int.widen(ttl))
+        string.push(mut m, ": expected 1..=86400 seconds")
+        return Error(take m)
+    }
+    Ok(ttl)
+}
+
+fn handle_front_request(mut c: std.cursor.Cursor) -> Bytes {
+    let count = read_u64_le(mut c)
+    let mut names: List[String] = list.new()
+    for _ in 0u64 .. count {
+        let raw = read_str(mut c)
+        let canonical = match front_name(raw) {
+            Ok(v) => take v,
+            Error(e) => return err_msg(e),
+        }
+        let mut seen = false
+        for n in names {
+            if n == canonical {
+                seen = true
+            }
+        }
+        if !seen {
+            list.push(mut names, take canonical)
+        }
+    }
+    let address = read_opt_text(mut c)
+    let ttl_raw = read_opt_text(mut c)
+    let Some(address) = address else {
+        return err_msg("--address A[,AAAA] is required")
+    }
+    let targets = match front_addresses(address) {
+        Ok(v) => take v,
+        Error(e) => return err_msg(e),
+    }
+    let ttl = match ttl_raw {
+        None => None,
+        Some(raw) => match front_ttl(raw) {
+            Ok(v) => Some(v),
+            Error(e) => return err_msg(e),
+        },
+    }
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, list.len(names))
+    for n in names {
+        put_str(mut out, n)
+    }
+    list.put_word_le(mut out, list.len(targets))
+    for (kind, ip) in targets {
+        put_str(mut out, kind)
+        put_str(mut out, ip)
+    }
+    match ttl {
+        None => list.push(mut out, 0u8),
+        Some(v) => {
+            list.push(mut out, 1u8)
+            list.put_word_le(mut out, v)
+        },
+    }
+    ok_raw(take out)
+}
+
+fn zone_key(name: String) -> String {
+    let mut out = trim_end_byte(name, b'.')
+    string.make_ascii_lower(mut out)
+    out
+}
+
+fn available(entries: List[(String, u8)]) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(entries) {
+        if i != 0u64 {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, entries[i].0)
+    }
+    out
+}
+
+fn handle_front_provider(mut c: std.cursor.Cursor) -> Bytes {
+    let name = read_str(mut c)
+    let wanted = read_opt_text(mut c)
+    let count = read_u64_le(mut c)
+    let mut entries: List[(String, u8)] = list.new()
+    for _ in 0u64 .. count {
+        let entry = read_str(mut c)
+        let kind = read_u8(mut c)
+        if kind > 1u8 {
+            fail("invalid dns provider kind")
+        }
+        list.push(mut entries, (take entry, kind))
+    }
+    let explicit_ttl = read_opt_u32(mut c)
+    let proxied = read_bool(mut c)
+    let mut chosen: Option[u64] = None
+    match wanted {
+        Some(w) => {
+            for i in 0u64 .. list.len(entries) {
+                if chosen == None && entries[i].0 == w {
+                    chosen = Some(i)
+                }
+            }
+            if chosen == None {
+                let mut m = clone("DNS provider ")
+                string.push(mut m, debug_quote(w))
+                string.push(mut m, " not found in host.certs.dns (available: ")
+                string.push(mut m, available(entries))
+                string.push_char(mut m, ')')
+                return err_msg(m)
+            }
+        },
+        None => {
+            let lowered = zone_key(name)
+            let bare = match string.strip_prefix(lowered, "*.") {
+                Some(rest) => clone(rest),
+                None => clone(lowered),
+            }
+            let mut best_len = 0u64
+            for i in 0u64 .. list.len(entries) {
+                let zone = zone_key(entries[i].0)
+                let mut dotted = clone(".")
+                string.push(mut dotted, zone)
+                let hit = bare == zone || string.ends_with(bare, dotted)
+                if hit && (chosen == None || string.byte_len(zone) > best_len) {
+                    chosen = Some(i)
+                    best_len = string.byte_len(zone)
+                }
+            }
+            if chosen == None && list.len(entries) == 1u64 {
+                chosen = Some(0u64)
+            }
+            if chosen == None {
+                let mut m = clone("no host.certs.dns entry matches ")
+                string.push(mut m, debug_quote(name))
+                string.push(mut m, " by zone suffix; pass --provider NAME (available: ")
+                string.push(mut m, available(entries))
+                string.push_char(mut m, ')')
+                return err_msg(m)
+            }
+        },
+    }
+    let index = option.unwrap(chosen)
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, index)
+    if entries[index].1 == 0u8 {
+        if proxied {
+            if let Some(ttl) = explicit_ttl {
+                if ttl != 1u32 {
+                    return err_msg(
+                        "--proxied requires automatic TTL on Cloudflare (omit --ttl or pass --ttl 1)",
+                    )
+                }
+            }
+            list.put_word_le(mut out, 1u32)
+            list.push(mut out, 1u8)
+            list.push(mut out, 1u8)
+        } else {
+            list.put_word_le(mut out, option.unwrap_or(explicit_ttl, 60u32))
+            list.push(mut out, 1u8)
+            list.push(mut out, 0u8)
+        }
+    } else {
+        if proxied {
+            return err_msg("Route 53 does not support --proxied")
+        }
+        list.put_word_le(mut out, option.unwrap_or(explicit_ttl, 60u32))
+        list.push(mut out, 0u8)
+    }
+    ok_raw(take out)
+}
+
 pub fn worker(input: Bytes) -> Bytes {
     let mut c = std.cursor.new(input)
     let op = read_u8(mut c)
@@ -1279,6 +1641,8 @@ pub fn worker(input: Bytes) -> Bytes {
         3u8 => handle_r53_start(mut c),
         4u8 => handle_r53_plan(mut c),
         5u8 => handle_r53_reply(mut c),
+        6u8 => handle_front_request(mut c),
+        7u8 => handle_front_provider(mut c),
         _ => err_msg("unknown dns provider operation"),
     }
 }

@@ -1,5 +1,7 @@
 use super::*;
+use crate::discovery_http::RegistryOrigin;
 use hirsel_cli_args::{Action, Invocation, parse};
+use hirsel_cli_output::RefusalCode;
 use hirsel_pkg::package_lock::Mode;
 use hirsel_pkg::package_workspace::Workspace;
 use hirsel_pkg_registry::package_lock::Lock;
@@ -333,6 +335,91 @@ fn library_discovery_post_selectors_and_server_filters() {
     assert_eq!(text, "pub type Client\n");
 }
 
+#[test]
+fn registry_origin_admits_only_loopback_http_with_an_explicit_port() {
+    for (raw, origin) in [
+        ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+        ("HTTP://127.255.0.9:1/", "http://127.255.0.9:1"),
+        ("http://[::1]:65535", "http://[::1]:65535"),
+    ] {
+        let admitted = RegistryOrigin::parse(Some(raw)).ok().expect(raw);
+        assert_eq!(admitted.as_str(), origin);
+    }
+    for raw in [
+        "http://127.0.0.1",
+        "http://127.0.0.1:",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1:+80",
+        "http://127.0.0.1:8080/v1",
+        "http://127.0.0.1:8080//",
+        "http://127.0.0.1:8080/?",
+        "http://127.0.0.1:8080#top",
+        "http://user@127.0.0.1:8080",
+        "http://127.0.0.1:8080\\",
+        "http://:8080",
+        "http://localhost:8080",
+        "http://10.0.0.1:8080",
+        "http://127.0.0.01:8080",
+        "http://[::ffff:127.0.0.1]:8080",
+        "http://[127.0.0.1]:8080",
+        "http://::1:8080",
+        "ftp://127.0.0.1:21",
+    ] {
+        let failure = RegistryOrigin::parse(Some(raw)).err().expect(raw);
+        assert_eq!(failure.refusal.code, RefusalCode::InvalidInput, "{raw}");
+        assert_eq!(failure.refusal.field.as_deref(), Some("registry_origin"));
+    }
+}
+
+#[test]
+fn registry_discovery_maps_status_to_refusals() {
+    for (status, body, code, message) in [
+        (
+            "404 Not Found",
+            "{}",
+            RefusalCode::MissingFile,
+            "registry target was not found",
+        ),
+        (
+            "422 Unprocessable Entity",
+            r#""query is \"\u00e9\"""#,
+            RefusalCode::InvalidInput,
+            "query is \"é\"",
+        ),
+        ("400 Bad Request", r#""""#, RefusalCode::InvalidInput, ""),
+        (
+            "400 Bad Request",
+            "rejected",
+            RefusalCode::InvalidInput,
+            "registry rejected the request (HTTP 400)",
+        ),
+        (
+            "503 Service Unavailable",
+            r#""busy""#,
+            RefusalCode::Network,
+            "registry discovery unavailable: registry returned HTTP 503",
+        ),
+    ] {
+        let (origin, server) = serve_status(status, move |route, _| {
+            assert_eq!(route, "/v1/discovery/search");
+            body.to_owned()
+        });
+        let failure = RegistryOrigin::parse(Some(&origin))
+            .ok()
+            .unwrap()
+            .post::<Value>("search", &json!({"query": "pg"}))
+            .err()
+            .expect(status);
+        server.join().unwrap();
+        assert_eq!(
+            (failure.refusal.code, failure.refusal.message.as_str()),
+            (code, message),
+            "{status} {body}"
+        );
+    }
+}
+
 fn signed_sidecar(dir: &Path) -> VerifiedSidecar {
     let (root_pair, _) = write_keypair(dir, "root.der", [41; 32]);
     let (signer_pair, signer_der) = write_keypair(dir, "signer.der", [42; 32]);
@@ -473,6 +560,15 @@ fn registry_card(identity: &str, version: &str) -> Value {
 fn serve(
     respond: impl FnOnce(&str, Value) -> Value + Send + 'static,
 ) -> (String, thread::JoinHandle<()>) {
+    serve_status("200 OK", |route, arguments| {
+        respond(route, arguments).to_string()
+    })
+}
+
+fn serve_status(
+    status: &'static str,
+    respond: impl FnOnce(&str, Value) -> String + Send + 'static,
+) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
@@ -500,8 +596,8 @@ fn serve(
         }
         let mut body = vec![0; length.expect("JSON request has a content length")];
         reader.read_exact(&mut body).unwrap();
-        let reply = respond(request_line[1], serde_json::from_slice(&body).unwrap()).to_string();
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nHirsel-Release-Head: 184 a1b2000000000000000000000000000000000000000000000000000000000000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+        let reply = respond(request_line[1], serde_json::from_slice(&body).unwrap());
+        write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nHirsel-Release-Head: 184 a1b2000000000000000000000000000000000000000000000000000000000000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
     });
     (origin, server)
 }

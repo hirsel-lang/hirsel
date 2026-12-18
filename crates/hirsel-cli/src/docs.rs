@@ -146,6 +146,14 @@ pub(crate) fn extract_keywords(parts: &[&str], limit: usize) -> Vec<String> {
     project((7u8, limit, parts))
 }
 
+pub(crate) fn loopback_origin(raw: &str) -> Option<String> {
+    project((16u8, raw))
+}
+
+pub(crate) fn discovery_status(status: u16, body: &[u8]) -> (u8, String) {
+    project((17u8, u64::from(status), body))
+}
+
 pub(crate) fn truncate_chars(text: &str, max: usize) -> String {
     project((8u8, max, text))
 }
