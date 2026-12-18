@@ -132,11 +132,7 @@ pub(super) fn start(image: &CStr, socket: &OwnedFd, arg: Option<&CStr>) -> io::R
     drop(high);
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: pidfd_open takes a pid and flags; the result is owned below.
-        // The helper is unreaped here, so its pid names it.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) } as RawFd;
-        // A host that reaps every child itself may have taken it already.
-        let pidfd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
+        let pidfd = crate::host::exec::child_fd(pid);
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let registration = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         helpers.push((pid, registration));
@@ -154,16 +150,7 @@ impl Started {
     pub(super) fn kill(&self) {
         #[cfg(target_os = "linux")]
         if let Some(pidfd) = &self.pidfd {
-            // SAFETY: the pidfd pins this child; a reaped one gives ESRCH.
-            unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    pidfd.as_raw_fd(),
-                    libc::SIGKILL,
-                    std::ptr::null::<libc::siginfo_t>(),
-                    0u32,
-                )
-            };
+            let _ = crate::host::exec::send(pidfd, crate::host::exec::Signal::Kill);
         }
         #[cfg(target_vendor = "apple")]
         // SAFETY: the helper stays unreaped until `reap`, so its pid names it

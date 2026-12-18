@@ -93,6 +93,25 @@ entry hs_ct_barrier, 0
     ret
 end hs_ct_barrier
 
+#ifdef __linux__
+.section .text.hs_pidfd_open,"ax",%progbits
+entry hs_pidfd_open, 0
+    mov x8, #434
+    mov x1, xzr
+    svc #0
+    ret
+end hs_pidfd_open
+
+.section .text.hs_pidfd_send_signal,"ax",%progbits
+entry hs_pidfd_send_signal, 0
+    mov x8, #424
+    mov x2, xzr
+    mov x3, xzr
+    svc #0
+    ret
+end hs_pidfd_send_signal
+#endif
+
 #ifndef __APPLE__
 .section .note.GNU-stack,"",%progbits
 #endif

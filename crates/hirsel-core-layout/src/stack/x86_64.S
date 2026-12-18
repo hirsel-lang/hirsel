@@ -75,4 +75,23 @@ entry hs_ct_barrier, 0
     ret
 end hs_ct_barrier
 
+#ifdef __linux__
+.section .text.hs_pidfd_open,"ax",@progbits
+entry hs_pidfd_open, 0
+    mov eax, 434
+    xor esi, esi
+    syscall
+    ret
+end hs_pidfd_open
+
+.section .text.hs_pidfd_send_signal,"ax",@progbits
+entry hs_pidfd_send_signal, 0
+    mov eax, 424
+    xor edx, edx
+    xor r10d, r10d
+    syscall
+    ret
+end hs_pidfd_send_signal
+#endif
+
 .section .note.GNU-stack,"",@progbits

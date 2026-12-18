@@ -26,7 +26,7 @@ impl Identity {
         wait(self.fd.as_raw_fd(), options)
     }
     pub(crate) fn kill_direct(&self) -> io::Result<()> {
-        send(self.fd.as_raw_fd(), Signal::Kill)
+        send(&self.fd, Signal::Kill)
     }
 }
 
@@ -264,17 +264,31 @@ fn wait(fd: RawFd, options: i32) -> io::Result<Option<Termination>> {
     }
 }
 
-fn send(fd: RawFd, signal: Signal) -> io::Result<()> {
-    // SAFETY: the fd pins the process identity. Null siginfo requests standard user signalling.
-    check(unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            fd,
-            signal.number(),
-            std::ptr::null::<libc::siginfo_t>(),
-            0u32,
-        )
-    })
+unsafe extern "C" {
+    fn hs_pidfd_open(pid: i32) -> i32;
+    fn hs_pidfd_send_signal(pidfd: i32, signal: i32) -> i32;
+}
+
+pub(in crate::host) fn child_fd(pid: libc::pid_t) -> Option<OwnedFd> {
+    // SAFETY: only a candidate until waitid verifies child custody on the pinned fd.
+    let raw = unsafe { hs_pidfd_open(pid) };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: a successful open transfers a new descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    wait(fd.as_raw_fd(), libc::WNOHANG | libc::WNOWAIT).ok()?;
+    Some(fd)
+}
+
+pub(in crate::host) fn send(fd: &OwnedFd, signal: Signal) -> io::Result<()> {
+    // SAFETY: the live child descriptor pins the verified identity.
+    let rc = unsafe { hs_pidfd_send_signal(fd.as_raw_fd(), signal.number()) };
+    if rc < 0 {
+        Err(io::Error::from_raw_os_error(-rc))
+    } else {
+        Ok(())
+    }
 }
 
 fn errno() -> libc::c_int {
@@ -439,16 +453,8 @@ impl Adopted {
                     {
                         continue;
                     }
-                    // SAFETY: the untrusted listing supplies only a candidate pidfd.
-                    let Ok(fd) =
-                        owned(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) } as i32)
-                    else {
-                        continue;
-                    };
+                    let Some(fd) = child_fd(pid) else { continue };
                     let identity = Identity { pid, fd };
-                    if identity.wait(libc::WNOHANG | libc::WNOWAIT).is_err() {
-                        continue;
-                    }
                     #[cfg(feature = "unit-check")]
                     self.checks.push((pid, true));
                     #[expect(
