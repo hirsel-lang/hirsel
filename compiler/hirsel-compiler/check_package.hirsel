@@ -233,16 +233,27 @@ fn stream_bit(t: u32) -> u32 {
     0
 }
 
-fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, authority: bool) -> Result[u32, String] {
+type CapabilitySite: key = PathAuthority | SelectedProgram | OtherProgram
+
+fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: CapabilitySite) -> Result[u32, String] {
     let n = source.hcfg.node(doc, id)
     if n.kind != source.hcfg.LIST { return Error("expected capability list") }
     let mut mask = 0u32
     for i in 0u32 .. n.count {
         let v = source.hcfg.child(doc, id, i)
+        if site == OtherProgram && cfg_is(doc, v, source.hcfg.CALL, "Dir") {
+            if source.hcfg.node(doc, v).count != 1 { return Error("invalid directory grant") }
+            let path = cfg_text(doc, source.hcfg.child(doc, v, 0))?
+            if string.is_empty(path) { return Error("invalid directory grant") }
+            for b in string.as_bytes(path) {
+                if b == 0 { return Error("invalid directory grant") }
+            }
+            continue
+        }
         let t = if cfg_is(doc, v, source.hcfg.NAME, "Stdin") { types.STDIN }
             else if cfg_is(doc, v, source.hcfg.NAME, "Stdout") { types.STDOUT }
             else if cfg_is(doc, v, source.hcfg.NAME, "Stderr") { types.STDERR }
-            else if authority && cfg_is(doc, v, source.hcfg.NAME, "Args") { types.ARGS }
+            else if site == PathAuthority && cfg_is(doc, v, source.hcfg.NAME, "Args") { types.ARGS }
             else { return Error("unsupported member capability") }
         let bit = stream_bit(t)
         if mask & bit != 0 { return Error("duplicate member capability") }
@@ -251,17 +262,18 @@ fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, authority: bool
     Ok(mask)
 }
 
-fn member_program(doc: source.hcfg.Document) -> Result[Option[(List[String], String, u32)], String] {
+fn member_program(doc: source.hcfg.Document, selected: bool) -> Result[Option[(List[String], String, u32)], String] {
     let Some(id) = cfg_option(doc, source.hcfg.root(), "program")? else { return Ok(None) }
     if !cfg_is(doc, id, source.hcfg.CALL, "Program") { return Error("expected Program") }
     cfg_fields(doc, id, ["module", "function", "grants"])?
-    let grants = if let Some(g) = cfg_option(doc, id, "grants")? { stream_set(doc, g, false)? } else { 0u32 }
+    let site: CapabilitySite = if selected { SelectedProgram } else { OtherProgram }
+    let grants = if let Some(g) = cfg_option(doc, id, "grants")? { stream_set(doc, g, site)? } else { 0u32 }
     let name = if let Some(v) = cfg_option(doc, id, "module")? { cfg_text(doc, v)? } else { "main" }
     let function = if let Some(v) = cfg_option(doc, id, "function")? { cfg_text(doc, v)? } else { "main" }
     Ok(Some((member_module(name)?, take function, grants)))
 }
 
-fn local_member(dir: String, take data: Bytes) -> Result[LocalMember, String] {
+fn local_member(dir: String, take data: Bytes, selected: bool) -> Result[LocalMember, String] {
     let doc = cfg_document(take data, "Package", [
         "name", "version", "min_hirsel", "charge", "sources", "dependencies", "program", "tests", "build", "comptime",
     ])?
@@ -317,7 +329,7 @@ fn local_member(dir: String, take data: Bytes) -> Result[LocalMember, String] {
             if string.is_empty(path) { return Error("empty Path binding") }
             take path
         }
-        let auth = stream_set(doc, cfg_get(doc, v, "authority")?, true)?
+        let auth = stream_set(doc, cfg_get(doc, v, "authority")?, PathAuthority)?
         let package = cfg_text(doc, cfg_get(doc, v, "package")?)?
         let major = cfg_uint(doc, cfg_get(doc, v, "major")?, source.number.U32)?
         if std && (package != "std" || major != 1 || auth != 0) { return Error("unsupported toolchain binding") }
@@ -327,7 +339,7 @@ fn local_member(dir: String, take data: Bytes) -> Result[LocalMember, String] {
     Ok(LocalMember(
         dir: clone(dir), root: take module, id: "\(name)@\(parts[0])", name: take name,
         version: take version, sources: take sources, edges: take edges, restricted: restricted,
-        program: member_program(doc)?, root_limit: root_limit, comptime: member_comptime(doc)?,
+        program: member_program(doc, selected)?, root_limit: root_limit, comptime: member_comptime(doc)?,
     ))
 }
 
@@ -348,12 +360,12 @@ fn workspace_dirs(take data: Bytes) -> Result[List[String], String] {
     Ok(take names)
 }
 
-fn workspace_members(dirs: List[String], mut files: Map[String, Bytes]) -> Result[List[LocalMember], String] {
+fn workspace_members(dirs: List[String], mut files: Map[String, Bytes], selected: String) -> Result[List[LocalMember], String] {
     let mut rows: List[LocalMember] = list.new()
     let mut by_name: Map[String, bool] = map.new()
     for dir in dirs {
         let path = "\(dir)/hirsel.hcfg"
-        let row = local_member(dir, captured_file(mut files, path)?) ?=> |why| "\(path):1: \(why)"
+        let row = local_member(dir, captured_file(mut files, path)?, dir == selected) ?=> |why| "\(path):1: \(why)"
         if option.is_some(map.get(by_name, row.name)) { return Error("\(path):1: duplicate package name") }
         map.insert(mut by_name, clone(row.name), true)
         list.push(mut rows, take row)
@@ -470,7 +482,7 @@ fn member_dirs(mut files: Map[String, Bytes]) -> Result[List[String], String] {
 }
 
 fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String) -> Result[MemberPlan, String] {
-    let rows = workspace_members(dirs, mut files)?
+    let rows = workspace_members(dirs, mut files, dir)?
     let packages = frozen_members(rows, captured_file(mut files, "hirsel.lock")?) ?=> |why| "hirsel.lock:1: \(why)"
     let mut selected: Option[u64] = None
     for i in 0u64 .. list.len(rows) {

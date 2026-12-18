@@ -296,8 +296,16 @@ def exercise(compiler, kit, standard=None):
 )
 ''')
         paths = b"app/entry.hirsel\napp/main.hirsel\napp/other.hirsel\nlib/lib.hirsel\nmore-tools/util.hirsel\n"
+        sibling = "more-tools/hirsel.hcfg"
+        wide[sibling] = wide[sibling].replace(b"    sources:", b'    program: Some(Program(grants: Some([Dir(".")]))),\n    sources:')
         assert plan(cmd, {p: b for p, b in wide.items() if not p.endswith(".hirsel")}) == b"sources\n" + paths
         assert execute("separate toolchain member", capture(wide), 41)["body"] == first["body"]
+        request("malformed sibling grant", capture({**wide, sibling: wide[sibling].replace(b'Dir(".")', b'Dir("")')}),
+                refuse=b"invalid directory grant")
+        request("selected directory", change(config, b"grants: Some([])", b'grants: Some([Dir(".")])'),
+                refuse=b"unsupported member capability")
+        request("directory in authority", change(config, b"authority: []", b'authority: [Dir(".")]'),
+                refuse=b"unsupported member capability")
         request("test-only alias", capture({
             **wide, "app/entry.hirsel": wide["app/entry.hirsel"].replace(b"value()", b"util.value()"),
         }), refuse=b"app/entry.hirsel")
