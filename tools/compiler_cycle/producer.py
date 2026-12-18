@@ -121,6 +121,7 @@ class ProducerSession:
 
     def lay_out(self, units: list[tuple[str, bytes]], dest: Path) -> dict:
         """Lay `units` out on the registered shell; publish `dest` read-only on success."""
+        _verified_compiler(self.compiler, self.sha256)
         args, payload = _standalone_args(self.kit, units)
         started = time.monotonic_ns()
         try:
@@ -146,6 +147,7 @@ class ProducerSession:
             "work": {key: meta.get(key) for key in ("checked", "reused", "relink", "compile", "layout", "retained")},
         }
         if reply["status"] == 0:
+            _verified_compiler(self.compiler, self.sha256)
             result.update(_publish(reply["body"], dest))
         return result
 
@@ -154,8 +156,10 @@ class ProducerSession:
 
     def close(self) -> dict:
         exit_info = self._client.close()
-        if sha256_file(self.compiler) != self.sha256:
-            raise Refused(f"producer {self.compiler} changed while it served layouts")
+        try:
+            _verified_compiler(self.compiler, self.sha256)
+        except Refused as exc:
+            raise Refused(f"producer {self.compiler} changed while it served layouts") from exc
         return {"pid": self.pid, "requests": self.requests, "exit_rc": exit_info["exit_rc"]}
 
 

@@ -595,7 +595,11 @@ def _check_unchanged(base: dict, repeat: dict) -> None:
             or repeat["last_good_after"] != first["candidate_sha256"] or repeat["last_good_promoted"]):
         raise Refused("unchanged repeat changed inputs, executable, answer or last working compiler")
 
-    cold, warm = first["work"], second["work"]
+    check_reuse(first["work"], second["work"])
+
+
+def check_reuse(cold: dict, warm: dict) -> None:
+    """Require an empty initial session and complete reuse on an unchanged request."""
     if not cold or not warm or not cold.get("compile") or not cold.get("retained"):
         raise Refused("missing producer reuse evidence")
     bodies = cold["checked"]

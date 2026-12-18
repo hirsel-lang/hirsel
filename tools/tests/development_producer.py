@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 from tools.compiler_cycle import development as dev
 from tools.compiler_cycle.producer import ProducerSession, fresh_layout
+from tools.compiler_cycle.runner import check_reuse
 from tools.compiler_cycle.session import isolated_command
 
 
@@ -51,6 +52,59 @@ def refusals(test, inputs, state, root):
             saved.replace(path)
         test.assertEqual(dev.install(source), cached)
 
+    # A native builder can supply the shell separately. Neither choice falls
+    # back to the other, even after the verified stages have been installed.
+    selected = root / "native-shell"
+    (source / "shell").rename(selected)
+    state = root / "native" / dev.PIN
+    with patch.object(dev, "state_path", return_value=state):
+        test.assertEqual(dev.install(source, shell=selected), state)
+        test.assertEqual((state / "producer/record.json").read_bytes(), (source / "binding.json").read_bytes())
+        with test.assertRaisesRegex(dev.Refused, "read-only regular"):
+            dev.install(source)
+        selected.rename(source / "shell")
+        with test.assertRaisesRegex(dev.Refused, "read-only regular"):
+            dev.install(source, shell=selected)
+        selected.write_bytes((source / "shell").read_bytes() + b"x")
+        selected.chmod(0o400)
+        with test.assertRaisesRegex(dev.Refused, "shell differs"):
+            dev.install(source, shell=selected)
+        test.assertEqual(dev.install(source), state)
+
+
+def refuse_replacement(test, session, units, root):
+    image = session.compiler
+    saved = root / "saved"
+    request = session._client.request
+
+    def replace_after_request(*args):
+        answer = request(*args)
+        image.rename(saved)
+        image.write_bytes(b"changed")
+        image.chmod(0o555)
+        return answer
+
+    try:
+        with patch.object(session._client, "request", replace_after_request):
+            with test.assertRaisesRegex(dev.Refused, "no longer matches"):
+                session.lay_out(units, root / "changed")
+        test.assertFalse((root / "changed").exists())
+        image.unlink()
+        with test.assertRaisesRegex(dev.Refused, "missing"):
+            session.lay_out(units, root / "missing")
+        test.assertFalse((root / "missing").exists())
+    finally:
+        if saved.exists():
+            saved.replace(image)
+
+
+def changed_window(test, cold, changed):
+    test.assertEqual(changed["relink"], "repaired")
+    members = cold["compile"]["compiled"]
+    generated = cold["compile"]["generated"]
+    test.assertEqual(changed["compile"], {"compiled": 1, "reused": members - 1, "generated": generated})
+    test.assertEqual(changed["layout"], {"rewritten": 1, "kept": members + generated - 1})
+
 
 def edit(test, root):
     producer = dev.open_development(root)
@@ -64,24 +118,44 @@ def edit(test, root):
     reference = subprocess.run(isolated_command(producer["path"]), input=graph, capture_output=True, check=True)
     test.assertEqual(reference.stdout.count(b"frame size "), 1)
     test.assertFalse(reference.stderr)
-    first = None
     with closing(ProducerSession(producer["path"], producer["kit"], dev.SEED)) as session:
-        for label in ("frame", "edited"):
-            main.write_bytes(original.replace(b'"frame size ', f'"{label} size '.encode()))
+        def build(label, word):
+            main.write_bytes(original.replace(b'"frame size ', b'"' + word + b' size '))
             manifest, units = dev.read_sources(current)
             dest = root / label
             result = session.lay_out(units, dest)
             test.assertEqual(result["rc"], 0, result["stderr"])
             run = subprocess.run(isolated_command(dest), input=graph, capture_output=True)
-            expected = reference.stdout.replace(b"frame size ", f"{label} size ".encode())
+            expected = reference.stdout.replace(b"frame size ", word + b" size ")
             test.assertEqual((run.returncode, run.stdout, run.stderr), (0, expected, b""))
             identity = manifest["manifest_sha256"], result["candidate_sha256"]
-            print(label, *identity, result["work"]["reused"], flush=True)
-            if first:
-                test.assertNotEqual(first[0], identity[0])
-                test.assertNotEqual(first[1], identity[1])
-                test.assertGreater(result["work"]["reused"], 0)
-            first = identity
+            print(label, *identity, result["work"], flush=True)
+            return identity, result["work"]
+
+        base, cold = build("cold", b"frame")
+        same, warm = build("warm", b"frame")
+        test.assertEqual(same, base)
+        check_reuse(cold, warm)
+
+        # A same-width literal leaves the byte offsets fixed. Require the
+        # entire image outside this one literal to stay byte-identical.
+        edited, change = build("change", b"other")
+        test.assertNotEqual(edited[0], base[0])
+        test.assertNotEqual(edited[1], base[1])
+        changed_window(test, cold, change)
+        before, after = (root / "cold").read_bytes(), (root / "change").read_bytes()
+        start = next(i for i, (a, b) in enumerate(zip(before, after)) if a != b)
+        test.assertEqual(before[start:start + 5], b"frame")
+        test.assertTrue(after == before[:start] + b"other" + before[start + 5:])
+
+        restored, revert = build("restore", b"frame")
+        test.assertEqual(restored, base)
+        changed_window(test, cold, revert)
+        longer, resize = build("resize", b"edited")
+        test.assertNotEqual(longer[0], base[0])
+        test.assertNotEqual(longer[1], base[1])
+        test.assertGreater(resize["reused"], 0)
+        refuse_replacement(test, session, dev.read_sources(current)[1], root)
     with test.assertRaisesRegex(dev.Refused, "unsupported standalone layout flags"):
         fresh_layout(producer["path"], producer["kit"], [], root / "bad", expected_sha256=dev.SEED,
                      flags=("--grant", "ReadOnlyDir=/"))
@@ -96,5 +170,5 @@ if __name__ == "__main__":
     test = unittest.TestCase()
     with tempfile.TemporaryDirectory() as tmp:
         refusals(test, inputs, state, Path(tmp))
-        print("24 input and cache refusals passed", flush=True)
+        print("24 input and cache refusals plus 3 shell selection refusals passed", flush=True)
         edit(test, Path(tmp))

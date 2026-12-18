@@ -2,6 +2,7 @@
 
 Run python3 -B -m tools.compiler_cycle.development --inputs DIR. DIR contains
 seed, shell, binding.json and the frozen compiler/ sources from 91bc1543.
+Use --shell PATH to select an independently built shell instead of DIR/shell.
 Consumers open a private snapshot with open_development(work). Supply the
 current checkout's sources separately to fresh_layout or ProducerSession.
 """
@@ -65,10 +66,10 @@ def _check_tree(root: Path) -> None:
             _immutable(path)
 
 
-def _inputs(root: Path) -> dict:
+def _inputs(root: Path, shell: Path) -> dict:
     _directory(root)
-    for name, digest in (("binding.json", PIN), ("seed", SEED), ("shell", SHELL)):
-        path = root / name
+    for name, path, digest in (("binding.json", root / "binding.json", PIN),
+                               ("seed", root / "seed", SEED), ("shell", shell, SHELL)):
         _immutable(path)
         if sha256_file(path) != digest:
             raise Refused(f"development {name} differs from its independent pin")
@@ -94,20 +95,22 @@ def open_development(work: Path) -> dict:
     return loaded
 
 
-def install(inputs: Path) -> Path:
+def install(inputs: Path, *, shell: Path | None = None) -> Path:
+    if shell is None:
+        shell = inputs / "shell"
     state = state_path()
     state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _directory(state.parent)
     guard = os.open(state.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(guard, fcntl.LOCK_EX)
-        manifest = _inputs(inputs)
+        manifest = _inputs(inputs, shell)
         with tempfile.TemporaryDirectory(dir=state.parent) as tmp:
             work = Path(tmp)
             if state.exists() or state.is_symlink():
                 open_development(work)
                 return state
-            check_image(((inputs / "shell").read_bytes(), DESCRIPTOR), inputs / "seed", "development seed")
+            check_image((shell.read_bytes(), DESCRIPTOR), inputs / "seed", "development seed")
             # Freeze only the ordered baseline's source and manifest inputs.
             root = inputs / "compiler"
             frozen = work / "compiler"
@@ -118,13 +121,13 @@ def install(inputs: Path) -> Path:
                 dest.write_bytes(source.read_bytes())
                 dest.chmod(0o400)
             stage = work / "stage"
-            establish_declared(stage, frozen, inputs / "seed", inputs / "shell", inputs / "binding.json", PIN)
+            establish_declared(stage, frozen, inputs / "seed", shell, inputs / "binding.json", PIN)
             frozen.rename(stage / "compiler")
             (stage / "producer/record.json").chmod(0o400)
             loaded = open_declared(stage, PIN, stage / "compiler", work)
             if loaded["kit"][1] != DESCRIPTOR or loaded["record"]["producer_sha256"] != SEED:
                 raise Refused("unexpected development fixed point")
-            _inputs(inputs)
+            _inputs(inputs, shell)
             stage.rename(state)
     finally:
         os.close(guard)
@@ -134,7 +137,9 @@ def install(inputs: Path) -> Path:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument("--shell", type=Path, help="read-only native empty shell (default: INPUTS/shell)")
+    args = parser.parse_args()
     try:
-        print(install(parser.parse_args().inputs))
+        print(install(args.inputs, shell=args.shell))
     except (OSError, Refused) as exc:
         sys.exit(f"development producer: {exc}")
