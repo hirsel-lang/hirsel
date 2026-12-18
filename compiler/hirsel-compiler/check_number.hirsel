@@ -451,8 +451,14 @@ fn size_of(
     Ok(types.U64)
 }
 
-const CT_MAX_STEPS: u64 = 65536
+// MEM-34's default budget for one computed constant's run, and for its package's runs.
+const CT_STEPS: u64 = 16777216
 
+const CT_ACTIVATIONS: u64 = 4096
+
+pub const CT_PACKAGE_STEPS: u64 = 33554432
+
+// This evaluator's own host limits. Passing one is host exhaustion, not a budget refusal.
 const CT_MAX_DEPTH: u64 = 256
 
 const CT_MAX_POOL: u64 = 65536
@@ -476,7 +482,10 @@ type CtStep: plain =
     | CtOverflow
     | CtUnwrap
     | CtBounds
-    | CtBudget
+    | CtOutOfTime
+    | CtActivations
+    | CtHost
+    | CtDeep
 
 type CtEval {
     unknown_text: bool,
@@ -487,16 +496,57 @@ type CtEval {
     pool: List[CtVal],
     shared: List[bool],
     steps: u64,
+    limit: u64,
+    active: u64,
+    activations: u64,
     depth: u64,
     frame: u64
 }
 
+// Take one reference step (MEM-30), or refuse the step past the run's bound.
 fn ct_tick(mut ev: CtEval) -> bool {
-    if ev.steps >= CT_MAX_STEPS {
+    if ev.steps >= ev.limit {
         return false
     }
     ev.steps += 1
     true
+}
+
+// Take the work steps of `units` at `quantum` (MEM-30), or refuse past the bound.
+fn ct_work(mut ev: CtEval, units: u64, quantum: u64) -> bool {
+    let n = units / quantum + if units % quantum == 0 { 0 } else { 1 }
+    if n > ev.limit - ev.steps {
+        return false
+    }
+    ev.steps += n
+    true
+}
+
+// Enter a call (MEM-34): one step, then one activation past those not yet returned.
+fn ct_enter(mut ev: CtEval) -> CtStep {
+    if !ct_tick(mut ev) {
+        return CtOutOfTime
+    }
+    if ev.active >= ev.activations {
+        return CtActivations
+    }
+    CtOk(CtUnit)
+}
+
+// Run an initializer: its entry takes one step and is its first activation.
+fn ct_run(
+    m: source.syntax.Module,
+    c: Ctx,
+    local_base: List[u32],
+    mut ev: CtEval,
+    e: source.syntax.ExprId,
+) -> CtStep {
+    match ct_enter(mut ev) {
+        CtOk(_) => {}
+        other => return other,
+    }
+    ev.active = 1
+    ct_eval(m, c, local_base, mut ev, e)
 }
 
 fn ct_bind(mut ev: CtEval, local: u32, val: CtVal) {
@@ -651,13 +701,24 @@ fn ct_eval_const(
     }
     let at: u64 = int.widen(e.index)
     if ev.depth >= CT_MAX_DEPTH {
-        return CtBudget
+        return CtDeep
     }
+    let k: u64 = int.widen(c.target[at])
     let saved_frame = ev.frame
+    let (steps, active) = (ev.steps, ev.active)
+    ev.steps = 0
+    ev.active = 0
     ev.frame = list.len(ev.locals)
     ev.depth += 1
-    let res = ct_eval(m, c, local_base, mut ev, m.constants[int.widen(c.target[at])].value)
+    let value = m.constants[k].value
+    let res = if c.const_state[k] == DEFERRED {
+        ct_run(m, c, local_base, mut ev, value)
+    } else {
+        ct_eval(m, c, local_base, mut ev, value)
+    }
     ev.depth -= 1
+    ev.steps = steps
+    ev.active = active
     list.truncate(mut ev.locals, ev.frame)
     list.truncate(mut ev.vals, ev.frame)
     ev.frame = saved_frame
@@ -668,7 +729,7 @@ fn ct_eval_const(
 // copying so a growing builder cannot allocate past the evaluation budget.
 fn ct_buffer(mut ev: CtEval, take data: Bytes) -> CtStep {
     ev.byte_count += list.len(data)
-    if ev.byte_count > CT_MAX_POOL { return CtBudget }
+    if ev.byte_count > CT_MAX_POOL { return CtHost }
     let i = list.len(ev.buffers)
     list.push(mut ev.buffers, take data)
     CtOk(CtBuffer(i))
@@ -697,14 +758,15 @@ fn ct_append(
         CtBuffer(j) if !push => list.len(ev.buffers[j]),
         _ => return CtNonConst,
     }
-    if ev.byte_count + n + extra > CT_MAX_POOL { return CtBudget }
+    if !push && !ct_work(mut ev, extra, 4096) { return CtOutOfTime }
+    if ev.byte_count + n + extra > CT_MAX_POOL { return CtHost }
     let mut next = clone(ev.buffers[i])
     match value {
         CtBits(x) => list.push(mut next, int.narrow(x)),
         CtBuffer(j) => list.append(mut next, ev.buffers[j]),
         _ => return CtNonConst,
     }
-    let CtOk(v) = ct_buffer(mut ev, take next) else { return CtBudget }
+    let CtOk(v) = ct_buffer(mut ev, take next) else { return CtHost }
     if !ct_set(mut ev, local, v) { return CtNonConst }
     CtOk(CtUnit)
 }
@@ -720,6 +782,12 @@ fn ct_eval_call(
     let at: u64 = int.widen(e.index)
     let kind = c.kind[at]
     let target = c.target[at]
+    if kind != FUNCTION && kind != RECORD && kind != VARIANT {
+        match ct_enter(mut ev) {
+            CtOk(_) => {}
+            other => return other,
+        }
+    }
     if kind == ASSERT {
         match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
             CtOk(CtBits(b)) => if b == 0 {
@@ -771,8 +839,12 @@ fn ct_eval_call(
                 list.push(mut mut_locals, NONE)
             }
         }
+        match ct_enter(mut ev) {
+            CtOk(_) => {}
+            other => return other,
+        }
         if ev.depth >= CT_MAX_DEPTH {
-            return CtBudget
+            return CtDeep
         }
         let saved_frame = ev.frame
         let base = list.len(ev.locals)
@@ -783,7 +855,9 @@ fn ct_eval_call(
             ct_bind(mut ev, p_local, arg_vals[i])
         }
         ev.depth += 1
+        ev.active += 1
         let res = ct_eval(m, c, local_base, mut ev, f.body)
+        ev.active -= 1
         ev.depth -= 1
         let mut out_muts: List[CtVal] = list.new()
         for i in 0u64 .. list.len(mut_locals) {
@@ -829,7 +903,7 @@ fn ct_eval_call(
             }
         }
         let Some((start, len)) = ct_pool_push(mut ev, vals) else {
-            return CtBudget
+            return CtHost
         }
         if kind == RECORD { return CtOk(CtGroup(start: start, len: len)) }
         return CtOk(CtTag(tag: target, start: start, len: len))
@@ -863,7 +937,20 @@ fn ct_eval_call(
         return ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value)
     }
     if kind == CLONE {
-        return ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value)
+        let x = arg(m, args, 0).value
+        let v = match ct_eval(m, c, local_base, mut ev, x) {
+            CtOk(v) => v,
+            other => return other,
+        }
+        let Some(size) = types.logical_size(m, c.tys, c.field_ty, c.types[int.widen(x.index)]) else {
+            return CtNonConst
+        }
+        let rows = match v {
+            CtBuffer(i) => list.len(ev.buffers[i]),
+            _ => 0,
+        }
+        if !ct_work(mut ev, size, 4096) || !ct_work(mut ev, rows, 4096) { return CtOutOfTime }
+        return CtOk(v)
     }
     if kind == NARROW {
         let v = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
@@ -887,7 +974,7 @@ fn ct_eval_call(
         }
         if ct_fits_from(target, to, v) {
             let Some((start, len)) = ct_pool_push(mut ev, [CtBits(v)]) else {
-                return CtBudget
+                return CtHost
             }
             return CtOk(CtTag(tag: 1, start: start, len: len))
         }
@@ -917,7 +1004,7 @@ fn ct_eval_call(
         return match evaluate(op, ty, a, b) {
             Some(r) => match ct_pool_push(mut ev, [CtBits(r)]) {
                 Some((start, len)) => CtOk(CtTag(tag: 1, start: start, len: len)),
-                None => CtBudget,
+                None => CtHost,
             },
             None => CtOk(CtTag(tag: 0, start: 0, len: 0)),
         }
@@ -970,7 +1057,7 @@ fn ct_eval_call(
             if masked == 0 { return CtOk(CtTag(tag: 0, start: 0, len: 0)) }
             let log = 63u64 - int.widen(int.leading_zeros(masked))
             let Some((start, len)) = ct_pool_push(mut ev, [CtBits(log)]) else {
-                return CtBudget
+                return CtHost
             }
             return CtOk(CtTag(tag: 1, start: start, len: len))
         }
@@ -1092,7 +1179,7 @@ fn ct_eval_call(
         }
         if x <= 1114111 && !(x >= 55296 && x <= 57343) {
             let Some((start, len)) = ct_pool_push(mut ev, [CtBits(x)]) else {
-                return CtBudget
+                return CtHost
             }
             return CtOk(CtTag(tag: 1, start: start, len: len))
         }
@@ -1201,7 +1288,7 @@ fn ct_store(mut ev: CtEval, group: CtVal, path: List[u64], depth: u64, value: Ct
     let mut dst = start
     if ct_shared(ev, start) {
         dst = list.len(ev.pool)
-        if dst + len > CT_MAX_POOL { return CtBudget }
+        if dst + len > CT_MAX_POOL { return CtHost }
         for j in start .. start + len {
             let v = ev.pool[j]
             list.push(mut ev.pool, v)
@@ -1218,9 +1305,6 @@ fn ct_read(
     mut ev: CtEval,
     e: source.syntax.ExprId,
 ) -> CtStep {
-    if !ct_tick(mut ev) {
-        return CtBudget
-    }
     let at: u64 = int.widen(e.index)
     let ty = c.types[at]
     match source.syntax.expr(m, e) {
@@ -1235,12 +1319,12 @@ fn ct_read(
         } else if types.static_buffer(c.tys, ty) {
             let at = static_offset(c.bits[at])
             let n: u64 = int.widen(list.word_le::[u32](c.statics, at))
-            if ev.byte_count + n > CT_MAX_POOL { return CtBudget }
+            if ev.byte_count + n > CT_MAX_POOL { return CtHost }
             ct_buffer(mut ev, clone(list.slice(c.statics, at + 8, at + 8 + n)))
         } else if source.syntax.token(m, t).kind == source.lex.BYTES {
             let mut data: Bytes = list.new()
             if !source.lex.decode(m.source, source.syntax.token(m, t), mut data, CT_MAX_POOL - ev.byte_count) {
-                return CtBudget
+                return CtHost
             }
             ct_buffer(mut ev, take data)
         } else {
@@ -1335,6 +1419,12 @@ fn ct_read(
             let order = op >= source.syntax.LT && op <= source.syntax.GE
             let equal = op == source.syntax.EQ || op == source.syntax.NE
             if equal {
+                if let CtBuffer(i) = vl {
+                    if let CtBuffer(j) = vr {
+                        let units = list.len(ev.buffers[i]) + list.len(ev.buffers[j])
+                        if !ct_work(mut ev, units, 4096) { return CtOutOfTime }
+                    }
+                }
                 let Some(eq) = ct_equal(ev, vl, vr) else {
                     return CtNonConst
                 }
@@ -1466,9 +1556,6 @@ fn ct_read(
             }
             let mut count = 0u64
             loop {
-                if !ct_tick(mut ev) {
-                    return CtBudget
-                }
                 if let Some(n) = max_iters {
                     if count >= n {
                         return CtFail
@@ -1479,6 +1566,9 @@ fn ct_read(
                     CtOk(_) | CtContinue => {}
                     CtBreak(val) => return CtOk(val),
                     other => return other,
+                }
+                if !ct_tick(mut ev) {
+                    return CtOutOfTime
                 }
             }
         }
@@ -1493,9 +1583,6 @@ fn ct_read(
             }
             let mut count = 0u64
             loop {
-                if !ct_tick(mut ev) {
-                    return CtBudget
-                }
                 let cond = match ct_eval(m, c, local_base, mut ev, x) {
                     CtOk(CtBits(v)) => v,
                     CtOk(_) => return CtNonConst,
@@ -1514,6 +1601,9 @@ fn ct_read(
                     CtOk(_) | CtContinue => {}
                     CtBreak(_) => return CtOk(CtUnit),
                     other => return other,
+                }
+                if !ct_tick(mut ev) {
+                    return CtOutOfTime
                 }
             }
         }
@@ -1551,9 +1641,6 @@ fn ct_read(
                     if done {
                         return CtOk(CtUnit)
                     }
-                    if !ct_tick(mut ev) {
-                        return CtBudget
-                    }
                     if !ct_match_pat(m, c, mut ev, pt, CtBits(cur)) {
                         return CtFail
                     }
@@ -1561,6 +1648,9 @@ fn ct_read(
                         CtOk(_) | CtContinue => {}
                         CtBreak(_) => return CtOk(CtUnit),
                         other => return other,
+                    }
+                    if !ct_tick(mut ev) {
+                        return CtOutOfTime
                     }
                     if inc && cur == end {
                         return CtOk(CtUnit)
@@ -1576,9 +1666,6 @@ fn ct_read(
                 return CtNonConst
             }
             for i in 0u64 .. int.widen(len) {
-                if !ct_tick(mut ev) {
-                    return CtBudget
-                }
                 let item = ev.pool[int.widen(start) + i]
                 if !ct_match_pat(m, c, mut ev, pt, item) {
                     return CtFail
@@ -1587,6 +1674,9 @@ fn ct_read(
                     CtOk(_) | CtContinue => {}
                     CtBreak(_) => return CtOk(CtUnit),
                     other => return other,
+                }
+                if !ct_tick(mut ev) {
+                    return CtOutOfTime
                 }
             }
             CtOk(CtUnit)
@@ -1653,7 +1743,7 @@ fn ct_read(
                 }
             }
             let Some((start, len)) = ct_pool_push(mut ev, vals) else {
-                return CtBudget
+                return CtHost
             }
             CtOk(CtGroup(start: start, len: len))
         }
@@ -1665,8 +1755,14 @@ fn ct_read(
                 CtOk(v) => v,
                 other => return other,
             }
+            if ev.active > 1 {
+                let Some(size) = types.logical_size(m, c.tys, c.field_ty, c.types[int.widen(x.index)]) else {
+                    return CtNonConst
+                }
+                if !ct_work(mut ev, n * size, 4096) { return CtOutOfTime }
+            }
             if list.len(ev.pool) + n > CT_MAX_POOL {
-                return CtBudget
+                return CtHost
             }
             if n > 1 { ct_share(mut ev, val) }
             let start: u32 = int.narrow(list.len(ev.pool))
@@ -1712,23 +1808,54 @@ fn ct_read(
     }
 }
 
+// Charge a returned run of `def` to its package; the first past its budget is refused (MEM-34).
+fn charged(
+    m: source.syntax.Module, mut spent: List[u64], def: source.syntax.Constant, ev: CtEval, at: u32,
+) -> Result[(), Refusal] {
+    let p: u64 = int.widen(m.units[int.widen(def.unit)].package)
+    if ev.steps > CT_PACKAGE_STEPS - spent[p] {
+        let cause = "it exceeds its package's budget (OutOfTime, MEM-34, package_steps=\(CT_PACKAGE_STEPS))"
+        let what = if at == def.name { "constant" } else { "assertion `const _`" }
+        return Error(refuse(m, at, "\(what) is refused: \(cause)"))
+    }
+    spent[p] += ev.steps
+    Ok(())
+}
+
+// Why the budget or the host stopped the run of `what` (MEM-34), or None. Host exhaustion
+// is an implementation limit, not a language refusal.
+fn ct_stop(ev: CtEval, r: CtStep, what: String) -> Option[String] {
+    match r {
+        CtOutOfTime => Some("\(what) is refused: it exceeds its budget (OutOfTime, MEM-34, steps=\(ev.limit))"),
+        CtActivations =>
+            Some("\(what) is refused: it exceeds its budget (Activations, MEM-34, activations=\(ev.activations))"),
+        CtHost => Some("host exhausted memory for this initializer"),
+        CtDeep => Some("host exhausted its call depth for this initializer"),
+        _ => None,
+    }
+}
+
+// Run assertion `def`, charging its steps to its package's `spent`.
 fn asserted(
     m: source.syntax.Module,
     c: Ctx,
     local_base: List[u32],
     def: source.syntax.Constant,
+    mut spent: List[u64],
 ) -> Result[(), Refusal] {
     let mut ev = evaluator()
-    let answer = ct_eval(m, c, local_base, mut ev, def.value)
+    let answer = ct_run(m, c, local_base, mut ev, def.value)
     if ev.unknown_text { return Error(refuse(m, def.name, "constant needs a value known before run time")) }
+    if let Some(take why) = ct_stop(ev, answer, "assertion `const _`") {
+        return Error(refuse(m, def.name - 1, take why))
+    }
     match answer {
-        CtOk(_) => Ok(()),
+        CtOk(_) => charged(m, mut spent, def, ev, def.name - 1),
         CtFail => Error(refuse(m, def.name - 1, "assertion `const _` is refused: it fails with Fail")),
         CtDivZero => Error(refuse(m, def.name - 1, "assertion `const _` is refused: it fails with Division")),
         CtOverflow => Error(refuse(m, def.name - 1, "assertion `const _` is refused: it fails with Overflow")),
         CtUnwrap => Error(refuse(m, def.name - 1, "assertion `const _` is refused: it fails with Unwrap")),
         CtBounds => Error(refuse(m, def.name - 1, "assertion `const _` is refused: it fails with Bounds")),
-        CtBudget => Error(refuse(m, def.name - 1, "assertion `const _` is refused: it exceeds its budget")),
         _ => Error(refuse(m, def.name, "constant needs a value known before run time")),
     }
 }
@@ -1743,6 +1870,9 @@ fn evaluator() -> CtEval {
         pool: list.new(),
         shared: list.new(),
         steps: 0,
+        limit: CT_STEPS,
+        active: 0,
+        activations: CT_ACTIVATIONS,
         depth: 0,
         frame: 0,
     )
@@ -1750,36 +1880,47 @@ fn evaluator() -> CtEval {
 
 // Only word-valued leaves and products have this untagged representation.
 // Never substitute a run-time call or a guessed layout for an unknown value.
-fn ct_words(mut ev: CtEval, v: CtVal, mut out: List[u64]) -> bool {
-    // Repeats can share a subtree. Charge each visit, including empty groups.
-    if !ct_tick(mut ev) { return false }
+// Repeats can share a subtree, so each visit, empty groups included, spends one
+// of the host's `visits`.
+fn ct_words(ev: CtEval, v: CtVal, mut out: List[u64], mut visits: u64) -> CtStep {
+    if visits == 0 { return CtHost }
+    visits -= 1
     match v {
         CtBits(x) => {
-            if list.len(out) >= CT_MAX_POOL { return false }
+            if list.len(out) >= CT_MAX_POOL { return CtHost }
             list.push(mut out, x)
-            true
+            CtOk(CtUnit)
         }
         CtGroup(start: s, len: n) => {
             let start: u64 = int.widen(s)
             for i in start .. start + int.widen(n) {
                 let item = ev.pool[i]
-                if !ct_words(mut ev, item, mut out) { return false }
+                match ct_words(ev, item, mut out, mut visits) {
+                    CtOk(_) => {}
+                    other => return other,
+                }
             }
-            true
+            CtOk(CtUnit)
         }
-        _ => false,
+        _ => CtNonConst,
     }
 }
 
+// Run computed constant `k` for its words, charging its steps to its package's `spent`.
 fn computed_words(
     m: source.syntax.Module,
     mut c: Ctx,
     local_base: List[u32],
     k: u64,
+    mut spent: List[u64],
 ) -> Result[List[u64], Refusal] {
     let def = m.constants[k]
     let mut ev = evaluator()
-    if let CtOk(v) = ct_eval(m, c, local_base, mut ev, def.value) {
+    let answer = ct_run(m, c, local_base, mut ev, def.value)
+    if let Some(take why) = ct_stop(ev, answer, "constant") {
+        return Error(refuse(m, def.name, take why))
+    }
+    if let CtOk(v) = answer {
         if ev.unknown_text { return Error(refuse(m, def.name, "constant needs a value known before run time")) }
         let ty = c.const_ty[k]
         if types.static_buffer(c.tys, ty) {
@@ -1787,12 +1928,20 @@ fn computed_words(
                 return Error(refuse(m, def.name, "constant needs a value known before run time"))
             }
             let capacity = if ty == types.STRING { 0u64 } else { list.len(ev.buffers[i]) }
+            charged(m, mut spent, def, ev, def.name)?
             return Ok([store_buffer(m, mut c, def.name, ev.buffers[i], capacity)?])
         }
         let mut words: List[u64] = list.new()
-        if ct_words(mut ev, v, mut words) && list.len(words) > 0
-            && list.len(words) == types.words(m, c.tys, c.field_ty, c.const_ty[k]) {
-            return Ok(take words)
+        let mut visits = 4 * CT_MAX_POOL
+        let walked = ct_words(ev, v, mut words, mut visits)
+        if let Some(take why) = ct_stop(ev, walked, "constant") {
+            return Error(refuse(m, def.name, take why))
+        }
+        if let CtOk(_) = walked {
+            if list.len(words) > 0 && list.len(words) == types.words(m, c.tys, c.field_ty, c.const_ty[k]) {
+                charged(m, mut spent, def, ev, def.name)?
+                return Ok(take words)
+            }
         }
     }
     Error(refuse(m, def.name, "constant needs a value known before run time"))
@@ -1808,11 +1957,10 @@ fn inline_values(m: source.syntax.Module, mut c: Ctx, local_base: List[u32], k: 
     let CtOk(CtGroup(start: first, len: n)) = ct_eval(m, c, local_base, mut ev, m.constants[k].value) else {
         return None
     }
-    if ev.unknown_text || count != int.widen(n) || !ct_tick(mut ev) { return None }
+    if ev.unknown_text || count != int.widen(n) { return None }
     let mut bits: List[u64] = list.new()
     let start: u64 = int.widen(first)
     for i in start .. start + count {
-        if !ct_tick(mut ev) { return None }
         let CtBits(x) = ev.pool[i] else { return None }
         list.push(mut bits, x)
     }
