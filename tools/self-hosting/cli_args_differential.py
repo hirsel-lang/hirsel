@@ -23,7 +23,8 @@ STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
 def layout(compiler, kit, work):
     """Lay the command line package out as one Direct program."""
     units = [(f"std.{stem.partition('-')[0]}", Path(f"core/std/{stem}.hirsel").read_bytes()) for stem in STD]
-    units.append(("evaluator.docs_library", Path("compiler/hirsel-guest-eval/docs_library.hirsel").read_bytes()))
+    for module in ("docs_library", "environment_plan"):
+        units.append((f"evaluator.{module}", Path(f"compiler/hirsel-guest-eval/{module}.hirsel").read_bytes()))
     manifest = (PACKAGE / "hirsel.hcfg").read_text()
     units.extend((module, (PACKAGE / file).read_bytes())
                  for file, module in re.findall(r'\("([^"]+\.hirsel)", "(\w+)"\)', manifest))
