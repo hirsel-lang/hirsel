@@ -86,4 +86,4 @@ def arm_members():
 with (root / "compiler/hirsel-compiler/native_linux.hirsel").open("a") as out:
     print("\nfn arm_linux(name: String) -> Option[(Bytes, u64)] {\n    match name {", file=out)
     print(*arm_members(), sep="\n", file=out)
-    print("        _ => None,\n    }\n}", file=out)
+    print("        _ => arm_xxh3(name),\n    }\n}", file=out)

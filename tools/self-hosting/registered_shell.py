@@ -279,6 +279,8 @@ pub fn main(d: Dir) -> Result[(), Exit] waits {
 
 
 def check_entry_targets(driver, compiler, x86, arm, work, arm_runner):
+    from entry_laws import check_direct_entries
+
     def paired(name, source, authority, grants, cases, wrapper=b""):
         reference = task_program(driver, work, name, source + wrapper, authority,
                                  function="run" if wrapper else "main")
@@ -350,11 +352,7 @@ pub fn main() -> Result[(), Exit] {
     if (root / "value").read_bytes() != b"registered\n" or (work / "outside").read_bytes() != b"private\n":
         raise SystemExit("read-only access changed a file")
 
-    shell, pin = arm
-    source = b"fn main(c: Clock) -> Result[(), Exit] { Ok(()) }\n"
-    refused = subprocess.run([compiler, "standalone", "--shell", str(len(shell)), "--descriptor", pin,
-                              "--grant", "Clock", f"main:{len(source)}"], input=shell + source, capture_output=True)
-    expect(refused, 70, b"", b"unsupported AArch64 entry capability\n")
+    check_direct_entries(compiler, x86, arm, work, arm_runner)
 
 
 def check_task_targets(driver, compiler, work, arm_runner):
