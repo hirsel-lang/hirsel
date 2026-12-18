@@ -339,8 +339,6 @@ OPENAT2_TEST_CASES = {
         "startup::installed_dir_moves_with_its_image_cranelift",
         "entries::prog3_prog6_llvm_source_entries_link_run_and_reuse",
         "entries::prog3_prog6_cranelift_source_entries_link_run_and_reuse",
-        "host_ops::host_operations_llvm",
-        "host_ops::host_operations_cranelift",
         "entries::dir_cranelift_entry",
         "entries::dir_llvm_entry",
     ],

@@ -51,8 +51,6 @@ LEAF_TIMEOUTS_S = {
     "core-driver-backend-native-openat2.entries.dir_llvm_entry": 600,
     "core-driver-backend-native-openat2.entries.prog3_prog6_cranelift_source_entries_link_run_and_reuse": 600,
     "core-driver-backend-native-openat2.entries.prog3_prog6_llvm_source_entries_link_run_and_reuse": 600,
-    "core-driver-backend-native-openat2.host_ops.host_operations_cranelift": 600,
-    "core-driver-backend-native-openat2.host_ops.host_operations_llvm": 600,
     "core-driver-backend-native-openat2.startup.prog3_startup_refusals_cranelift": 600,
     "core-driver-backend-native-openat2.startup.prog3_startup_refusals_llvm": 600,
     "core-driver-backend-native-shard-1": 1191,

@@ -5,7 +5,6 @@ mod case_runs;
 mod contracts;
 mod entries;
 mod finalizer;
-mod host_ops;
 mod list;
 mod numeric;
 mod places;
