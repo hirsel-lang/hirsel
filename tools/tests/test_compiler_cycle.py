@@ -13,13 +13,13 @@ import struct
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.compiler_cycle import cases, cli, construction, minimum, producer, runner, scoped, seed, session  # noqa: E402
+from tools.compiler_cycle import cases, cli, construction, declared, minimum, producer, runner, scoped, seed, session  # noqa: E402
 from tools.compiler_cycle.errors import Refused  # noqa: E402
 from tools.lib.hashutil import sha256_bytes, sha256_file  # noqa: E402
 
@@ -339,6 +339,103 @@ class FixturesAndParsersTest(unittest.TestCase):
 
 
 class SeedAndManifestTest(unittest.TestCase):
+    def test_declared_producer_rechecks_the_source_and_independent_pin_after_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            compiler = make_fake_compiler_root(root)
+            state = root / "state"
+            folder = state / "producer"
+            folder.mkdir(parents=True)
+            image = make_static_x86_64_elf(rc=42)
+            (folder / "compiler").write_bytes(image)
+            (folder / "compiler").chmod(0o555)
+            (folder / "shell").write_bytes(FAKE_SHELL)
+            digest = sha256_bytes(image)
+            manifest, _ = seed.read_sources(compiler)
+            record = {
+                "version": 2, "descriptor": FAKE_DESCRIPTOR, "isolation": "bwrap-unshare-all",
+                "baseline_manifest_sha256": manifest["manifest_sha256"], "baseline_unit_count": 3,
+                "producer_sha256": digest, "producer_bytes": len(image),
+                "seed_sha256": digest, "shell_sha256": sha256_bytes(FAKE_SHELL),
+                "stages": {k: {"input_sha256": digest, "sha256": digest, "bytes": len(image)}
+                           for k in ("c1", "c2", "c3")},
+            }
+            lock = folder / "record.json"
+            lock.write_text(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+            pin = sha256_file(lock)
+
+            def reopen():
+                with tempfile.TemporaryDirectory(dir=root) as work:
+                    loaded = declared.open_declared(state, pin, compiler, Path(work))
+                    return loaded["path"].read_bytes(), loaded["kit"]
+
+            self.assertEqual(reopen(), (image, (FAKE_SHELL, FAKE_DESCRIPTOR)))
+            for path, replacement, reason in (
+                (compiler / "hirsel-compiler/main.hirsel", b"pub fn main() -> u64 { 2 }", "source manifest"),
+                (lock, lock.read_bytes().replace(FAKE_DESCRIPTOR.encode(), b"b" * 64), "independent pin"),
+                (folder / "compiler", make_static_x86_64_elf(rc=1), "no longer matches"),
+                (folder / "shell", b"another registered shell", "no longer matches"),
+            ):
+                with self.subTest(path=path):
+                    saved = path.read_bytes()
+                    mode = path.stat().st_mode
+                    path.unlink()
+                    with self.assertRaises((Refused, FileNotFoundError)):
+                        reopen()
+                    path.write_bytes(replacement)
+                    path.chmod(mode)
+                    with self.assertRaisesRegex(Refused, reason):
+                        reopen()
+                    path.unlink()
+                    path.write_bytes(saved)
+                    path.chmod(mode)
+            self.assertEqual(reopen(), (image, (FAKE_SHELL, FAKE_DESCRIPTOR)))
+
+    def test_declared_producer_does_not_publish_when_an_input_changes_during_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            compiler = make_fake_compiler_root(root)
+            manifest, _ = seed.read_sources(compiler)
+            inputs = direct_inputs(root)
+            shell = root / "shell"
+            shell.write_bytes(FAKE_SHELL)
+            image = make_static_x86_64_elf(rc=42)
+            digest = sha256_bytes(image)
+            stages = {k: {"input_sha256": digest, "sha256": digest, "bytes": len(image)}
+                      for k in ("c1", "c2", "c3")}
+            stages["c1"]["input_sha256"] = inputs["seed_sha256"]
+            lock = root / "lock"
+            lock.write_text(json.dumps({
+                "version": 2, "descriptor": FAKE_DESCRIPTOR, "isolation": "bwrap-unshare-all",
+                "baseline_manifest_sha256": manifest["manifest_sha256"], "baseline_unit_count": 3,
+                "producer_sha256": digest, "producer_bytes": len(image), "stages": stages,
+                "seed_sha256": inputs["seed_sha256"], "shell_sha256": inputs["shell_sha256"],
+            }, sort_keys=True, separators=(",", ":")) + "\n")
+            pin = sha256_file(lock)
+
+            def layout(previous, kit, units, dest, **kwargs):
+                if dest.name == "c3" and change:
+                    shell.write_bytes(b"replaced after verification")
+                dest.write_bytes(image)
+                dest.chmod(0o555)
+                return {"rc": 0, "candidate_sha256": digest, "candidate_bytes": len(image), "layout_ms": 1}
+
+            def publish(out):
+                declared.establish_declared(out, compiler, inputs["seed"], shell, lock, pin)
+
+            with patch.object(producer, "fresh_layout", side_effect=layout):
+                change = False
+                publish(root / "good")
+                self.assertEqual((root / "good/producer/compiler").read_bytes(), image)
+                self.assertEqual((root / "good/producer/record.json").read_bytes(), lock.read_bytes())
+                change = True
+                with self.assertRaisesRegex(Refused, "changed during bootstrap"):
+                    publish(root / "changed")
+                self.assertFalse((root / "changed").exists())
+                with self.assertRaisesRegex(Refused, "shell differs"):
+                    publish(root / "stale")
+                self.assertFalse((root / "stale").exists())
+
     def test_guest_producer_needs_only_its_declared_sources(self):
         bootstrap = seed.load_bootstrap()
         with tempfile.TemporaryDirectory() as tmp:
