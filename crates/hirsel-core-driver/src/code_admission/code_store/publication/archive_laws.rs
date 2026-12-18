@@ -94,10 +94,15 @@ pub(super) fn cases(recipe: &Recipe) -> String {
     law.push_str("    0\n}\n");
     object_cases(&recipe.foreign_modules[0], &mut law);
     link_cases(&mut law);
+    versioned_link(&mut law);
     law
 }
 
 fn elf_member(weak: bool, stack: bool, extra: bool) -> Vec<u8> {
+    elf_symbols(weak, stack, extra, false)
+}
+
+fn elf_symbols(weak: bool, stack: bool, extra: bool, versions: bool) -> Vec<u8> {
     use object::write::{Object, StandardSection, Symbol, SymbolSection};
     use object::{
         Architecture, BinaryFormat, Endianness, SectionKind, SymbolFlags, SymbolKind, SymbolScope,
@@ -120,6 +125,21 @@ fn elf_member(weak: bool, stack: bool, extra: bool) -> Vec<u8> {
     define(b"hfl_f");
     if extra {
         define(b"alien");
+    }
+    if versions {
+        define(b"hfl_g@@v");
+        for name in [b"hfl_g".as_slice(), b"hfl_g@v", b"hfl_g@w"] {
+            elf.add_symbol(Symbol {
+                name: name.to_vec(),
+                value: 0,
+                size: 0,
+                kind: SymbolKind::Text,
+                scope: SymbolScope::Dynamic,
+                weak: false,
+                section: SymbolSection::Undefined,
+                flags: SymbolFlags::None,
+            });
+        }
     }
     if stack {
         elf.add_section(vec![], b".note.GNU-stack".to_vec(), SectionKind::Note);
@@ -319,6 +339,92 @@ fn link_cases(law: &mut String) {
         "fn link_laws(leaf: ForeignLeaf) -> bool {{ link_case(leaf, {}, {}, {expected:?}) }}",
         bytes_literal(&a),
         bytes_literal(&b)
+    )
+    .unwrap();
+}
+
+fn versioned_link(law: &mut String) {
+    use hirsel_code_admission::foreign::{ArchiveOrigin, check_distinct_definitions};
+    use hirsel_code_admission::{AdmissionError, Limit};
+    use hirsel_core_ir::decode::DecodeLimits;
+    let mut raw = indexed("/", b"\0\0\0\x01\0\0\0\x52hfl_f\0");
+    member(
+        &mut raw,
+        "version.o/",
+        &elf_symbols(false, true, false, true),
+    );
+    let object = ObjectRef {
+        hash: ObjectKind::ForeignArchive.hash(&raw),
+        len: raw.len() as u64,
+    };
+    let module = DefPath::from_full("app@1/native").unwrap();
+    let origin = ArchiveOrigin {
+        object,
+        module: &module,
+        path: None,
+    };
+    let archive = SealedArchive::open(
+        raw.clone(),
+        object,
+        &module,
+        TARGET,
+        None,
+        &DecodeBudget::fixture().debit(),
+    )
+    .unwrap();
+    // Two definitions, three provided names (default and qualified),
+    // one unresolved import. Re-selecting this pin consumes no slots.
+    let rows = || vec![(&archive, origin, &[] as &[String]); 2];
+    let limits = |bytes, slots| {
+        DecodeBudget::new(DecodeLimits {
+            bytes,
+            members: 8,
+            slots,
+            depth: 8,
+            deadline: None,
+        })
+    };
+    for (cap, used, held) in [
+        (63, 64, 0),
+        (143, 144, 0),
+        (207, 208, 80),
+        (271, 272, 80),
+        (351, 352, 80),
+        (383, 384, 160),
+    ] {
+        let budget = limits(cap, 3);
+        let debit = budget.debit();
+        let Err(AdmissionError::Limit(Limit::DecodeBytes, ctx)) =
+            check_distinct_definitions(rows(), &debit)
+        else {
+            panic!("expected link byte limit {cap}");
+        };
+        assert_eq!((ctx.used, ctx.limit), (Some(used), Some(cap as u64)));
+        assert_eq!(debit.held_bytes(), held);
+    }
+    let short = limits(384, 2);
+    let Err(AdmissionError::Limit(Limit::Edges, ctx)) =
+        check_distinct_definitions(rows(), &short.debit())
+    else {
+        panic!("expected unresolved import to exceed two slots");
+    };
+    assert_eq!((ctx.used, ctx.limit), (Some(3), Some(2)));
+    let exact = limits(384, 3);
+    let debit = exact.debit();
+    let link = check_distinct_definitions(rows(), &debit).unwrap();
+    assert_eq!(link.defined.len(), 2);
+    assert_eq!(
+        link.unresolved.into_iter().collect::<Vec<_>>(),
+        [b"hfl_g@w".as_slice()]
+    );
+    assert_eq!(
+        (exact.peak_bytes(), debit.held_bytes(), exact.used_slots()),
+        (384, 192, 3)
+    );
+    writeln!(
+        law,
+        "fn versioned_object() -> Bytes {{ {} }}",
+        bytes_literal(&raw)
     )
     .unwrap();
 }
