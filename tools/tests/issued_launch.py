@@ -1,5 +1,7 @@
 """Stage the private launcher with the checked net host and no live grants."""
+from contextlib import closing
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -30,7 +32,96 @@ def stage(dest):
 ''')
 
 
+def direct_inputs(root):
+    from tools.tests.resolver_build_cache import STD
+
+    stage(root)
+    files = re.findall(r'\("([^"]+\.hirsel)", "net_host"\)', (root / "hirsel.hcfg").read_text())
+    inputs = [("std." + n.partition("-")[0], ROOT / "core/std" / (n + ".hirsel")) for n in (*STD, "dns", "order", "rand")]
+    laws = []
+    for name in files:
+        path = root / name
+        text = path.read_text()
+        if name == "laws.hirsel":
+            text = "".join(re.findall(r"(?ms)^fn (?:entry|loopback_rule)\(.*?^}\n", text))
+            assert text.count("fn ") == 2
+        elif name == "launch_laws.hirsel":
+            text = text.partition("@test")[0]
+        elif name in ("issued_launch_laws.hirsel", "producer_laws.hirsel"):
+            laws.extend(re.findall(r"@test\nfn (\w+)\(", text))
+        path.write_text(text.replace("@test\n", ""))
+        inputs.append(("net_host", path))
+    assert len(laws) == 6, laws
+    probe = "pub fn exercise() -> i64 {\n" + "".join(
+        f"    let Ok(()) = {name}() else {{ return {i + 1} }}\n" for i, name in enumerate(laws)
+    ) + "    42\n}\n"
+    (root / "probe.hirsel").write_text(probe)
+    (root / "main.hirsel").write_text("fn main() -> i64 { net_host.exercise() }\n")
+    inputs.extend([("net_host", root / "probe.hirsel"), ("main", root / "main.hirsel")])
+    bundle = b"\n".join(path.read_bytes() for mod, path in inputs if mod == "net_host")
+    bundled = [(mod, path) for mod, path in inputs if mod.startswith("std.")] + [
+        ("net_host", None),
+        inputs[-1],
+    ]
+    return bundled, bundle, laws
+
+
+def run_direct():
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from tools.compiler_cycle.build_cache import NativeBuildCache
+    from tools.compiler_cycle.development import open_development
+    from tools.compiler_cycle.producer import ProducerSession, cached_driver
+    from tools.compiler_cycle.session import isolated_command
+
+    with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
+        work = Path(tmp)
+        compiler = work / "compiler"
+        auth = open_development(work)
+        comp = cached_driver(cache, ROOT / "compiler", compiler)
+        src_root = work / "src"
+        src_root.mkdir()
+        inputs, bundle, laws = direct_inputs(src_root)
+        with closing(ProducerSession(compiler, auth["kit"], comp.digest)) as session:
+            def build(label, data, expect=42):
+                dest = work / label
+                units = [(mod, data if mod == "net_host" else path.read_bytes()) for mod, path in inputs]
+                result = session.lay_out(units, dest)
+                if expect is None:
+                    assert result["rc"] == 65 and not dest.exists(), (label, result)
+                    return result
+                assert result["rc"] == 0, (label, result)
+                proc = subprocess.run(isolated_command(dest), capture_output=True, env={})
+                assert (proc.returncode, proc.stdout, proc.stderr) == (expect, b"", b""), (label, proc)
+                return result
+
+            cold = build("cold", bundle)
+            warm = build("warm", bundle)
+            assert cold["candidate_sha256"] == warm["candidate_sha256"]
+            assert warm["work"]["checked"] == 0
+            assert warm["work"]["compile"]["compiled"] == 0
+            assert warm["work"]["layout"]["rewritten"] == 0
+            edit = bundle.replace(b"    42\n}\n", b"    43\n}\n")
+            assert edit != bundle and edit.count(b"    43\n}\n") == 1
+            changed = build("edit", edit, 43)
+            assert changed["candidate_sha256"] != cold["candidate_sha256"]
+            assert changed["work"]["compile"]["compiled"] == 1
+            join = (src_root / "u18_launch_producer.hirsel").read_bytes()
+            assert bundle.count(join) == 1
+            build("missing", bundle.replace(join, b""), None)
+            build("renamed", bundle.replace(b"fn activate_issued_program(", b"fn changed_issued_program("), None)
+            print(
+                f"direct issued_launch passed: driver={comp.digest[:8]} image={cold['candidate_sha256'][:8]} "
+                f"bytes={cold['candidate_bytes']} laws={len(laws)} reused={warm['work']['reused']} "
+                f"compiled_reused={warm['work']['compile']['reused']}",
+                flush=True,
+            )
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--direct"]:
+        run_direct()
+        sys.exit(0)
     with tempfile.TemporaryDirectory() as tmp:
         stage(Path(tmp))
         subprocess.run([sys.argv[1], "test", tmp, *sys.argv[2:], "--rerun",
