@@ -1,7 +1,7 @@
-use super::case_runs::ordered_case;
+use super::case_runs::{ordered_case, refused_case};
 use crate::support::{native_options, source_request};
 use hirsel_core_driver::prelude::*;
-use hirsel_core_driver::{Driver, Meter, NativeStop, native::Backend, package};
+use hirsel_core_driver::{Driver, Meter, native::Backend, package};
 use hirsel_core_ids::DefPath;
 use hirsel_core_resolve::PackageManifest;
 use hirsel_driver_fixtures::run_clean;
@@ -293,42 +293,11 @@ fn scoped_callback_mutation(backend: Backend) {
         backend,
         include_str!("../../../../core/front/cases/body/callable-mut-reset.hirsel"),
     );
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for (source, rule, call) in [
-        (
-            include_str!("../../../../core/front/cases/body/callable-mut-replace-refused.hirsel"),
-            "OWN-11",
-            "replace_cb(mut cb,fn(x:u64)->u64{x})",
-        ),
-        (
-            include_str!("../../../../core/front/cases/body/callable-mut-wrap-refused.hirsel"),
-            "OWN-21",
-            "wrap_cb(mut cb)",
-        ),
+    for case in [
+        include_str!("../../../../core/front/cases/body/callable-mut-replace-refused.hirsel"),
+        include_str!("../../../../core/front/cases/body/callable-mut-wrap-refused.hirsel"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let source = format!(
-            "{source}\npub fn main()->Result[(),Exit] {{let mut cb:scoped fn(u64)->u64=fn(x:u64)->u64{{x}};{call};Ok(())}}\n"
-        );
-        let mut request = source_request(&source, dir.path());
-        request.inputs.packages[1] =
-            PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-        let product = Driver::new(hirsel_compiler_id::IDENTITY)
-            .check(request, &mut Meter::new(false))
-            .unwrap();
-        assert_eq!(
-            product
-                .diagnostics
-                .iter()
-                .map(|d| d.rule.as_str())
-                .collect::<Vec<_>>(),
-            [rule]
-        );
-        assert!(product.incomplete.is_empty());
-        let entry = DefPath::from_full("app@1/main/main").unwrap();
-        assert!(
-            matches!(product.build(&entry,&native_options(backend,dir.path())),Err(NativeStop::Check(message)) if message.contains(rule))
-        );
+        refused_case(backend, case);
     }
 }
 #[test]
@@ -436,34 +405,13 @@ fn scoped_callable_returns(backend: Backend) {
         backend,
         include_str!("../../../../core/front/cases/body/callable-outer-environment.hirsel"),
     );
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for source in [
+    for case in [
         include_str!(
             "../../../../core/front/cases/body/callable-returned-environment-refused.hirsel"
         ),
         include_str!("../../../../core/front/cases/body/callable-returned-call-refused.hirsel"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let source =
-            format!("{source}\npub fn main()->Result[(),Exit] {{let _ = make(1u64); Ok(())}}\n");
-        let mut request = source_request(&source, dir.path());
-        request.inputs.packages[1] =
-            PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-        let product = Driver::new(hirsel_compiler_id::IDENTITY)
-            .check(request, &mut Meter::new(false))
-            .unwrap();
-        assert_eq!(
-            product
-                .diagnostics
-                .iter()
-                .map(|d| d.rule.as_str())
-                .collect::<Vec<_>>(),
-            ["OWN-21"]
-        );
-        assert!(product.incomplete.is_empty());
-        assert!(
-            matches!(product.build(&DefPath::from_full("app@1/main/main").unwrap(),&native_options(backend,dir.path())),Err(NativeStop::Check(message)) if message.contains("OWN-21"))
-        );
+        refused_case(backend, case);
     }
 }
 #[test]
@@ -507,42 +455,11 @@ fn current_callback_descriptors(backend: Backend) {
         backend,
         include_str!("../../../../core/front/cases/body/callable-captured-current.hirsel"),
     );
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = tempfile::tempdir().unwrap();
-    for (source, call) in [
-        (
-            include_str!(
-                "../../../../core/front/cases/body/callable-captured-replaced-refused.hirsel"
-            ),
-            "checked()",
-        ),
-        (
-            include_str!(
-                "../../../../core/front/cases/body/callable-local-nested-mode-refused.hirsel"
-            ),
-            "f()",
-        ),
+    for case in [
+        include_str!("../../../../core/front/cases/body/callable-captured-replaced-refused.hirsel"),
+        include_str!("../../../../core/front/cases/body/callable-local-nested-mode-refused.hirsel"),
     ] {
-        let source = format!("{source}\npub fn main()->Result[(),Exit] {{{call};Ok(())}}\n");
-        let mut request = source_request(&source, dir.path());
-        request.inputs.packages[1] =
-            PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-        let product = Driver::new(hirsel_compiler_id::IDENTITY)
-            .check(request, &mut Meter::new(false))
-            .unwrap();
-        assert_eq!(
-            product
-                .diagnostics
-                .iter()
-                .map(|d| d.rule.as_str())
-                .collect::<Vec<_>>(),
-            ["OWN-9"]
-        );
-        assert!(product.incomplete.is_empty());
-        let entry = DefPath::from_full("app@1/main/main").unwrap();
-        assert!(
-            matches!(product.build(&entry,&native_options(backend,dir.path())),Err(NativeStop::Check(message)) if message.contains("OWN-9"))
-        );
+        refused_case(backend, case);
     }
 }
 #[test]
@@ -565,44 +482,13 @@ fn marked_scoped_parameters(backend: Backend) {
         backend,
         include_str!("../../../../core/front/cases/body/callable-scoped-parameters.hirsel"),
     );
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for (source, rule, call) in [
-        (
-            include_str!("../../../../core/front/cases/body/callable-region-store-refused.hirsel"),
-            "OWN-11",
-            "swap(mut alias,r)",
-        ),
-        (
-            include_str!(
-                "../../../../core/front/cases/body/callable-region-local-store-refused.hirsel"
-            ),
-            "MEM-7",
-            "replace(mut alias)",
+    for case in [
+        include_str!("../../../../core/front/cases/body/callable-region-store-refused.hirsel"),
+        include_str!(
+            "../../../../core/front/cases/body/callable-region-local-store-refused.hirsel"
         ),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let source = format!(
-            "{source}\npub fn main()->Result[(),Exit] {{region r {{let mut alias=r;{call};Ok(())}}}}\n"
-        );
-        let mut request = source_request(&source, dir.path());
-        request.inputs.packages[1] =
-            PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-        let product = Driver::new(hirsel_compiler_id::IDENTITY)
-            .check(request, &mut Meter::new(false))
-            .unwrap();
-        assert_eq!(
-            product
-                .diagnostics
-                .iter()
-                .map(|d| d.rule.as_str())
-                .collect::<Vec<_>>(),
-            [rule]
-        );
-        assert!(product.incomplete.is_empty());
-        let entry = DefPath::from_full("app@1/main/main").unwrap();
-        assert!(
-            matches!(product.build(&entry,&native_options(backend,dir.path())),Err(NativeStop::Check(message)) if message.contains(rule))
-        );
+        refused_case(backend, case);
     }
 }
 #[test]

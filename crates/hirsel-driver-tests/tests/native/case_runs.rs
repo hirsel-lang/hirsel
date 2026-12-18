@@ -17,11 +17,21 @@ pub(super) fn run_lines_native(backend: Backend, case: &str) {
     });
     for (i, line) in runs.enumerate() {
         let (call, want) = line.split_once(" = ").expect("a run line");
+        let name = call.split_once('(').map_or(call, |(n, _)| n);
+        let call = if case.contains(&format!("fn {name}(tasks: Tasks)")) {
+            format!("{name}(tasks)")
+        } else {
+            call.to_owned()
+        };
         let want = want.split_once(" trace ").map_or(want, |(v, _)| v);
         let want = want.split_once(" used ").map_or(want, |(v, _)| v);
         if let Some(cause) = want.strip_prefix("fail ") {
+            let cause = cause.split_once(',').map_or(cause, |(first, _)| first);
+            arms += &format!(
+                "    {} => {{ let _ = {call}; Ok(()) }},\n",
+                failures.len() + 1
+            );
             failures.push((call, cause));
-            arms += &format!("    {} => {{ let _ = {call}; Ok(()) }},\n", failures.len());
         } else {
             checks += &format!(
                 "      if {call} != {want} {{ return Error(Exit(status: {})) }}\n",
@@ -29,11 +39,18 @@ pub(super) fn run_lines_native(backend: Backend, case: &str) {
             );
         }
     }
+    let tasks = case.contains("(tasks: Tasks)");
+    let (params, waits) = if tasks {
+        (", tasks: Tasks", " waits")
+    } else {
+        ("", "")
+    };
     let dir = tempfile::tempdir().unwrap();
     let executable = build(
         backend,
+        tasks,
         &format!(
-            "{case}\npub fn main(a: Args) -> Result[(), Exit] {{\n  match args.len(a) {{\n    0 => {{\n{checks}      Ok(())\n    }},\n{arms}    _ => Error(Exit(status: 255)),\n  }}\n}}\n"
+            "{case}\npub fn main(a: Args{params}) -> Result[(), Exit]{waits} {{\n  match args.len(a) {{\n    0 => {{\n{checks}      Ok(())\n    }},\n{arms}    _ => Error(Exit(status: 255)),\n  }}\n}}\n"
         ),
         dir.path(),
     );
@@ -83,18 +100,44 @@ pub(super) fn case_request(source: &str, dir: &Path) -> CheckRequest {
     request
 }
 
-fn build(backend: Backend, source: &str, dir: &Path) -> std::path::PathBuf {
+fn build(backend: Backend, tasks: bool, source: &str, dir: &Path) -> std::path::PathBuf {
     let product = Driver::new(hirsel_compiler_id::IDENTITY)
         .check(case_request(source, dir), &mut Meter::new(false))
         .unwrap();
     let entry = DefPath::from_full("app@1/main/main").unwrap();
-    product
-        .build(&entry, &native_options(backend, dir))
-        .unwrap()
-        .executable
+    let mut options = native_options(backend, dir);
+    if tasks {
+        options.grant_mask = 1 << hirsel_pkg::grant::kind("Tasks").unwrap();
+    }
+    product.build(&entry, &options).unwrap().executable
 }
 
 pub(super) fn ordered_case(backend: Backend, source: &str) {
     let dir = tempfile::tempdir().unwrap();
-    run_clean(&build(backend, source, dir.path()), 0);
+    run_clean(&build(backend, false, source, dir.path()), 0);
+}
+
+pub(super) fn refused_case(backend: Backend, case: &str) {
+    let rules: Vec<&str> = case
+        .lines()
+        .filter_map(|l| l.strip_prefix("// expect: refuse ")?.split(' ').next())
+        .collect();
+    assert!(!rules.is_empty(), "a refuse line");
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!("{case}\npub fn main() -> Result[(), Exit] {{ Ok(()) }}\n");
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(case_request(&source, dir.path()), &mut Meter::new(false))
+        .unwrap();
+    let found: Vec<&str> = product
+        .diagnostics
+        .iter()
+        .map(|d| d.rule.as_str())
+        .collect();
+    assert_eq!(found, rules);
+    assert!(product.incomplete.is_empty());
+    let entry = DefPath::from_full("app@1/main/main").unwrap();
+    assert!(matches!(
+        product.build(&entry, &native_options(backend, dir.path())),
+        Err(hirsel_core_driver::NativeStop::Check(message)) if message.contains(rules[0])
+    ));
 }
