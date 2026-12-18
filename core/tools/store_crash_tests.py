@@ -15,11 +15,8 @@ from case_progress import run_case
 
 SCENARIOS = ('checkpoint', 'gap', 'oversize', 'schema', 'refusal', 'genesis', 'branches', 'migrate', 'install', 'read-only', 'index-build', 'catch-up',
              'publication-retain', 'publication-release')
-TIERED_SCENARIOS = ('hot-index-build',)
 CRASH_LIMIT = 64 * 1024 * 1024
 DECODE_COMPONENT = 'libhirsel_data_decode_component.a'
-TIERED_CRASH_LIMIT = 512 * 1024 * 1024
-CUT_SHARDS = 4
 JOURNAL_SCENARIOS = ('journal', 'journal-group', 'journal-rotate', 'journal-place-split',
                      'journal-place-idle', 'journal-fork', 'journal-tail')
 SMOKE_KINDS = ('first-append', 'later-append', 'straddle', 'create', 'rename', 'unlink')
@@ -104,21 +101,15 @@ def expected_refusal(command, env, engine):
                        capture_output=True, text=True, env=env)
 
 
-def cut_range(total, shard):
-    if not 1 <= shard <= CUT_SHARDS or total < CUT_SHARDS:
-        raise ValueError(f'cannot select cut shard {shard}/{CUT_SHARDS} from {total} cuts')
-    return range(total * (shard - 1) // CUT_SHARDS, total * shard // CUT_SHARDS)
-
-
-def run_cuts(executable, engine, env=None, scenarios=SCENARIOS, receipts=False, *, traces=None, shard=None):
+def run_cuts(executable, engine, env=None, scenarios=SCENARIOS, receipts=False):
     rows = []
     for scenario in scenarios:
-        count, trace = traces[scenario] if traces is not None else count_cuts(
+        count, trace = count_cuts(
             executable, scenario, engine, dict(env or os.environ, HIRSEL_W2_TRACE_CUTS='1') if receipts else env)
         steps = re.findall(r'^w2-cut ([0-9]+) (.+)$', trace, re.M)
         if receipts and [int(step) for step, _ in steps] != list(range(1, count + 1)):
             raise RuntimeError(f'{scenario}: trace does not name steps 1 through {count} exactly once in order')
-        cuts = range(count + 1) if shard is None else cut_range(count + 1, shard)
+        cuts = range(count + 1)
         for cut in cuts:
             result = checked([str(executable), scenario, str(cut)], env, engine=engine, fixture=True)
             if not receipts:
@@ -127,13 +118,13 @@ def run_cuts(executable, engine, env=None, scenarios=SCENARIOS, receipts=False, 
             want = [steps[cut]] if cut < count else []
             if got != want:
                 raise RuntimeError(f'{scenario} cut {cut}: receipt {got}, uncut trace {want}')
-        if receipts and count in cuts:
+        if receipts:
             beyond = [str(executable), scenario, str(count + 1)]
             ran = expected_refusal(beyond, env, engine)
             if ran.returncode != 120 or f'W2 cut {count + 1} was not reached' not in ran.stderr:
                 raise RuntimeError(f'{scenario} cut {count + 1} past the end passed: {ran.returncode}\n{ran.stderr}')
         rows.append(dict(scenario=scenario, mutations=count, cuts=len(cuts), passed=True))
-        print(f'{engine} crash {scenario}: cuts {cuts.start}–{cuts.stop - 1} of 0–{count} passed', flush=True)
+        print(f'{engine} crash {scenario}: cuts 0–{count} passed', flush=True)
     return rows
 
 
@@ -248,9 +239,8 @@ def run_crashes(root, compiler, runtime, cc, manifest, work, engine,
                           count_only=count_only, sectors=sectors, receipts=receipts)
 
 
-def replay_crashes(executable, engine, env, scenarios, *, count_only=(), sectors=(), receipts=False,
-                   traces=None, shard=None):
-    rows = run_cuts(executable, engine, env, scenarios, receipts, traces=traces, shard=shard)
+def replay_crashes(executable, engine, env, scenarios, *, count_only=(), sectors=(), receipts=False):
+    rows = run_cuts(executable, engine, env, scenarios, receipts)
     for scenario in count_only:
         checked([str(executable), scenario, 'count'], env, engine=engine, fixture=True)
         rows.append(dict(scenario=scenario, passed=True))

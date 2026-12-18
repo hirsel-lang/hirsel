@@ -2,7 +2,6 @@
 """Verify 100% coverage partition (zero omissions, zero duplicates) of split Buck2 runner/store/observe gates."""
 
 from collections import Counter
-import json
 import os
 from pathlib import Path
 import re
@@ -268,15 +267,6 @@ class RunnerPartitionTest(unittest.TestCase):
         self.assertEqual(len(s3_eval_covered), len(set(s3_eval_covered)), "duplicate store-s3 eval laws")
         self.assertEqual(set(s3_eval_covered), set(s3_eval_expected), "store-s3 eval parts mismatch LAW_GROUPS")
 
-    def test_store_disk_cut_ranges_own_every_cut_and_the_last_boundary(self):
-        for last_cut in range(3, 80):
-            ranges = [store_crash_tests.cut_range(last_cut + 1, shard)
-                      for shard in range(1, store_crash_tests.CUT_SHARDS + 1)]
-            self.assertTrue(all(ranges))
-            self.assertEqual([cut for cuts in ranges for cut in cuts], list(range(last_cut + 1)))
-            self.assertIn(0, ranges[0])
-            self.assertIn(last_cut, ranges[-1])
-
     def test_store_s1_native_targets_partition_the_inventory_for_each_backend(self):
         with patch.object(starlark_emit, "emit") as emit:
             starlark_emit.emit_core_and_tool_script_gates([], "", lambda: None, lambda: None)
@@ -419,16 +409,6 @@ class RunnerPartitionTest(unittest.TestCase):
             self.assertIn(f'name = "core-store-s1-eval-{shard}"', text)
         self.assertNotIn('name = "core-store-s1"', text)
         self.assertIn('name = "core-store-s2-eval"', text)
-        for backend in ("cranelift", "llvm", "llvm-release"):
-            artifact = f"//:core-store-disk-crash-{backend}-tiered"
-            for shard in range(1, store_crash_tests.CUT_SHARDS + 1):
-                rule, = [rule for rule in emitted if f'name = "core-store-s2-{backend}-tiered-{shard}"' in rule]
-                self.assertIn(f'"HIRSEL_STORE_CRASH_EXECUTABLE": "{artifact}"', rule)
-                self.assertIn(f'"HIRSEL_STORE_CRASH_TRACE": "{artifact}[trace]"', rule)
-                self.assertIn(f'"--cut-shard",\n        "{shard}"', rule)
-            tiered, = [rule for rule in emitted if f'name = "core-store-disk-crash-{backend}-tiered"' in rule]
-            scenarios = re.search(r'trace_scenarios = (\[.*?\]),', tiered, re.S)[1]
-            self.assertEqual(tuple(json.loads(scenarios)), store_crash_tests.TIERED_SCENARIOS)
         self.assertNotIn('name = "core-store-s2"', text)
         for part in store_journal_tests.S3_EVAL_PARTS:
             self.assertIn(f'name = "core-store-s3-{part}"', text)

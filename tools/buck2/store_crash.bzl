@@ -1,9 +1,9 @@
-"""Compile each Store crash entry once and share its executable and uncut trace."""
+"""Compile each Store crash entry once and share its executable."""
 
 load(":rust_rules.bzl", "SCRATCH_SH", "request", "test_platform")
 load(":platforms.bzl", "test_memory_limit")
 
-def _action(ctx, category, output, args, data = [], env = {}):
+def _action(ctx, category, output, args, data, env):
     cpus, memory, _ = ctx.attrs.request
     limit = test_memory_limit(None, int(memory))
     llvm = ctx.attrs.llvm[DefaultInfo].default_outputs[0]
@@ -24,23 +24,15 @@ def _action(ctx, category, output, args, data = [], env = {}):
 def _impl(ctx):
     executable = ctx.actions.declare_output("store-crash")
     _action(ctx, "store_crash_build", executable, [
-        "build", "--compiler", ctx.attrs.compiler, "--runtime", ctx.attrs.runtime,
+        "--compiler", ctx.attrs.compiler, "--runtime", ctx.attrs.runtime,
         "--entry", ctx.attrs.entry, "--corpus", ctx.attrs.corpus, "--limit", str(ctx.attrs.limit),
     ], ctx.attrs.data, {"HIRSEL_CONFIG_EXPORTER": cmd_args(ctx.attrs.exporter)})
-    subtargets = {}
-    if ctx.attrs.trace_scenarios:
-        trace = ctx.actions.declare_output("uncut.json")
-        _action(ctx, "store_crash_trace", trace, ["trace", executable, ctx.attrs.trace_scenarios],
-                [ctx.attrs.crash_tests, ctx.attrs.case_progress])
-        subtargets["trace"] = [DefaultInfo(default_output = trace)]
-    return [DefaultInfo(default_output = executable, sub_targets = subtargets)]
+    return [DefaultInfo(default_output = executable)]
 
 _store_crash = rule(impl = _impl, attrs = {
     "backend": attrs.string(),
-    "case_progress": attrs.source(),
     "compiler": attrs.source(),
     "corpus": attrs.string(),
-    "crash_tests": attrs.source(),
     "data": attrs.list(attrs.source()),
     "entry": attrs.string(),
     "exporter": attrs.source(),
@@ -50,10 +42,9 @@ _store_crash = rule(impl = _impl, attrs = {
     "request": attrs.list(attrs.string()),
     "runtime": attrs.source(),
     "script": attrs.source(),
-    "trace_scenarios": attrs.list(attrs.string()),
 })
 
-def hirsel_store_crash(name, backend, entry, limit, data, corpus = "disk", trace_scenarios = []):
+def hirsel_store_crash(name, backend, entry, limit, data, corpus = "disk"):
     crash_tests = "core/tools/store_crash_tests.py"
     case_progress = "core/tools/case_progress.py"
     _store_crash(
@@ -62,15 +53,12 @@ def hirsel_store_crash(name, backend, entry, limit, data, corpus = "disk", trace
         corpus = corpus,
         entry = entry,
         limit = limit,
-        trace_scenarios = trace_scenarios,
         data = data + native.glob(["core/vendor/**", "core/std/**", "core/core/**", "crates/hirsel-core-rt/include/**"]) + [
             "core/tools/store_crash.c", "core/tools/fault_fixture.h", crash_tests, case_progress,
             "core/tools/store_tests.py", "core/tools/std_native.py", "core/tools/contract_exec.py",
             "core/tools/std_contracts.py", "tools/loopback_peer.py", "//tools/lib:hcfg.py", "//tools/lib:__init__.py",
             "//tools/toolchain-dist:hcfg.py",
         ],
-        case_progress = case_progress,
-        crash_tests = crash_tests,
         script = "core/tools/store_crash_artifact.py",
         compiler = "//:hirsel-cli-bin-hirsel",
         runtime = "//:core-store-crash-runtime",

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Run disk Store evaluator laws, native crash count scenarios and the native Tiered cuts.
+"""Run disk Store evaluator laws and native crash count scenarios.
 
-The other disk crash cuts run in the simulator (store_w2_cut_laws.hirsel)."""
+The disk crash cuts run in the simulator (store_w2_cut_laws.hirsel)."""
 import argparse
 import contextlib
 import json
@@ -12,8 +12,7 @@ import tempfile
 
 from std_native import ROOT, Evaluator
 from store_tests import inputs
-from store_crash_tests import (CUT_SHARDS, TIERED_CRASH_LIMIT, TIERED_SCENARIOS, replay_crashes,
-                               run_crashes)
+from store_crash_tests import replay_crashes, run_crashes
 
 INSTRUCTION_ALLOWANCES = {'pack_bound': 1_622_341_249}
 
@@ -43,32 +42,20 @@ def main():
     p.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     p.add_argument('--cc', type=Path)
     p.add_argument('--backend', action='append', choices=['evaluator', 'cranelift', 'llvm', 'llvm-release'])
-    p.add_argument('--crash-scenario', choices=DISK_COUNTS + TIERED_SCENARIOS)
+    p.add_argument('--crash-scenario', choices=DISK_COUNTS)
     p.add_argument('--executable', type=Path, default=os.environ.get('HIRSEL_STORE_CRASH_EXECUTABLE'))
-    p.add_argument('--trace', type=Path, default=os.environ.get('HIRSEL_STORE_CRASH_TRACE'))
-    p.add_argument('--cut-shard', type=int, choices=range(1, CUT_SHARDS + 1))
     p.add_argument('--report', type=Path)
     p.add_argument('--test-threads', type=int, choices=[1], default=1)
     args = p.parse_args()
     if args.executable:
-        if not (args.backend and len(args.backend) == 1 and args.backend[0] != 'evaluator'
-                and bool(args.trace) == bool(args.cut_shard)):
-            p.error('an executable requires one native backend, and a Tiered cut shard requires its trace')
+        if not (args.backend and len(args.backend) == 1 and args.backend[0] != 'evaluator'):
+            p.error('an executable requires one native backend')
         engine, = args.backend
-        if args.trace:
-            traces = json.loads(args.trace.read_text())
-            if set(traces) != set(TIERED_SCENARIOS):
-                p.error('trace scenarios do not match the Tiered scenarios')
-            crashes = replay_crashes(args.executable.resolve(), engine, dict(os.environ), TIERED_SCENARIOS,
-                                     receipts=True, traces=traces, shard=args.cut_shard)
-        else:
-            counts = (args.crash_scenario,) if args.crash_scenario else DISK_COUNTS
-            crashes = replay_crashes(args.executable.resolve(), engine, dict(os.environ), (), count_only=counts)
+        counts = (args.crash_scenario,) if args.crash_scenario else DISK_COUNTS
+        crashes = replay_crashes(args.executable.resolve(), engine, dict(os.environ), (), count_only=counts)
         if args.report:
             args.report.write_text(json.dumps([dict(engine=engine, passed=True, crashes=crashes)], indent=2) + '\n')
         return 0
-    if args.trace or args.cut_shard:
-        p.error('a cut shard requires a declared executable and trace')
     rows = []
     with tempfile.TemporaryDirectory(prefix='hirsel-store-disk-laws-') as tmp, contextlib.ExitStack() as resources:
         work = Path(tmp)
@@ -97,17 +84,9 @@ def main():
                 if args.compiler is None or args.runtime is None:
                     p.error('native backends require --compiler, --runtime')
                 try:
-                    tiered = args.crash_scenario in (None, *TIERED_SCENARIOS)
-                    count_only = (() if args.crash_scenario in TIERED_SCENARIOS
-                                  else (args.crash_scenario,) if args.crash_scenario else DISK_COUNTS)
-                    cuts = []
-                    if count_only:
-                        cuts += run_crashes(args.root.resolve(), args.compiler, args.runtime, args.cc, crash_manifest,
-                                            work, engine, scenarios=(), count_only=count_only)
-                    if tiered:
-                        cuts += run_crashes(args.root.resolve(), args.compiler, args.runtime, args.cc, crash_manifest,
-                                            work, engine, scenarios=TIERED_SCENARIOS, receipts=True,
-                                            limit=TIERED_CRASH_LIMIT)
+                    count_only = (args.crash_scenario,) if args.crash_scenario else DISK_COUNTS
+                    cuts = run_crashes(args.root.resolve(), args.compiler, args.runtime, args.cc, crash_manifest,
+                                       work, engine, scenarios=(), count_only=count_only)
                     rows.append(dict(engine=engine, passed=True, crashes=cuts))
                 except RuntimeError as error:
                     rows.append(dict(engine=engine, passed=False, crash_failure=str(error)))
