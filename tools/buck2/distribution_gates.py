@@ -307,6 +307,9 @@ def distribution_gates(out, call, Raw, reads, slots):
                        HIRSEL_DIRECT_KIT="//:hirsel-cli-launcher-example-direct-kit")
     out.append("\n" + call("hirsel_script_test", name="direct-source-shell",
                             script="tools/self-hosting/source-shell.py", needs_llvm=False, files_env=shell_files,
+                            # The cli_args step sandboxes in bwrap: the pool image has none, and bwrap cannot nest
+                            # in the launcher's loopback namespace. CI runners install bubblewrap.
+                            host=True, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1"},
                             data=Raw('glob(["compiler/hirsel*.hcfg", "compiler/*.lock", "compiler/*/hirsel.hcfg", '
                                      '"compiler/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg", "core/core/**/*.hirsel", '
                                      '"core/front/cases/**", "docs/*.md", "docs/spec/**"]) + '

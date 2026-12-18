@@ -7,7 +7,7 @@ import re
 import subprocess
 import tempfile
 
-from bootstrap import package_units
+from bootstrap import BWRAP, package_units
 from diag_catalogue import build_generator, diag_units, run_generator
 from registered_shell import standalone
 
@@ -443,6 +443,17 @@ def controls(rows):
         if [fault[0] for fault in faults(changed)] != [key]:
             raise SystemExit(f"gate accepts {mine[:3]!r} for {list(key[0])}")
     return len(swaps)
+
+
+def require_bwrap():
+    """Refuse when the generator's sandbox cannot run; callers check before building, never skip the step."""
+    try:
+        probe = subprocess.run([BWRAP, "--unshare-all", "--ro-bind", "/", "/", "true"], capture_output=True, timeout=30)
+    except OSError as error:
+        raise SystemExit(f"the command line differential needs {BWRAP}: {error}")
+    if probe.returncode:
+        raise SystemExit(f"the command line differential needs a working {BWRAP}: rc {probe.returncode} "
+                         f"{probe.stderr.decode(errors='replace').strip()}")
 
 
 def check(compiler, kit, work, oracle):

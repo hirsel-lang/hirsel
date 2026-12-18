@@ -966,6 +966,7 @@ def check_reader_protocol(reader):
 
 
 def run():
+    cli_args_differential.require_bwrap()
     with tempfile.TemporaryDirectory() as work:
         work = Path(work).resolve()
         compiler = work / "compiler"
