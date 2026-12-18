@@ -33,8 +33,8 @@ def main():
             add_digit trim shift_right shift_left new_digits parts exact digits_of fixed_scaled
             coefficient round_fixed nonfinite fixed prepare prefix_size size
         """)]),
-        ("DECIMAL_FIELD_BYTE", [(core, "core_decimal", "whole_digits Runs runs ZEROS reserved_zero field_byte")]),
-        ("COMPILER_TYPES", [(core, "compiler", "Coverage Origin CauseRole Cause RowKind RowFacts SourceText Span Applicability Edit Fix Related Diagnostic Report MemberResult")]),
+        ("DECIMAL_FIELD_BYTE", [(core, "core_decimal", "whole_digits Runs runs ZEROS reserved_zero field_byte write_zeros")]),
+        ("COMPILER_TYPES", [(core, "compiler", "Coverage Origin CauseRole Cause RowKind Introduced FixCheck FixFacts RowFacts SourceText Span Applicability Edit Fix Related Diagnostic Report MemberResult")]),
         ("COMPLETION_CHOICES", [(core, "compiler", "completion_choices")]),
         ("STD_ZSTD_TYPES", [
             (STD, "zstd", "Fse Huffman Tables DictionaryState Xxh64 Phase ZstdError Frame Scratch DecodeState Decoder"),
