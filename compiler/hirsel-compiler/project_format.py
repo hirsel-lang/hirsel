@@ -28,6 +28,7 @@ def main():
         """)]),
         ("DECIMAL_FIELD_BYTE", [(core, "core_decimal", "whole_digits Runs runs ZEROS reserved_zero field_byte")]),
         ("COMPILER_TYPES", [(core, "compiler", "Coverage Span Applicability Edit Fix Related Diagnostic Report MemberResult")]),
+        ("COMPLETION_CHOICES", [(core, "compiler", "completion_choices")]),
         ("STD_ZSTD_TYPES", [
             (STD, "zstd", "Fse Huffman Tables DictionaryState Xxh64 Phase ZstdError Frame Scratch DecodeState Decoder"),
             (STD, "zstd-encoder", "Encoder"),
