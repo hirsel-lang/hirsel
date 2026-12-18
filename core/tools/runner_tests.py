@@ -300,33 +300,42 @@ def l10_holds(values):
     return None not in (bi, br, ei, er) and 0 not in (bi, br, ei, er) and bi == ei and br != er
 
 
-CRASHES = {'runner-cross': 'runner_cross_cuts', 'runner-order': 'runner_order_cuts',
-           'runner-activation': 'runner_activation_cuts', 'runner-activation-genesis': 'runner_activation_genesis_cuts',
-           'runner-stop-early': 'runner_stop_early'}
-POISON = 'runner_poison_segment'
+STORE_CRASH_LAWS = ('core/programs/store-crash', 'hirsel.ai/store_crash@1/runner_crash')
+RUNNER_LAWS = ('core/programs/runner', 'runner@1/runner')
+CRASHES = {'runner-cross': (STORE_CRASH_LAWS, 'runner_cross_cuts'), 'runner-order': (STORE_CRASH_LAWS, 'runner_order_cuts'),
+           'runner-activation': (STORE_CRASH_LAWS, 'runner_activation_cuts'),
+           'runner-activation-genesis': (STORE_CRASH_LAWS, 'runner_activation_genesis_cuts'),
+           'runner-stop-early': (STORE_CRASH_LAWS, 'runner_stop_early'),
+           'l61-before-flush': (RUNNER_LAWS, 'l61_before_flush_kill'),
+           'event': (RUNNER_LAWS, 'l61_event_cuts'), 'session': (RUNNER_LAWS, 'l61_session_cuts')}
+POISON = 'runner-poison'
+CRASHES[POISON] = (STORE_CRASH_LAWS, 'runner_poison_segment')
 STOP_CASES = ('runner-deadline', 'runner-stop-twice')
-HIRSEL_CRASH_PARTS = {'activation': ('runner-activation', 'runner-activation-genesis'), 'deadline': ('runner-stop-early',)}
+HIRSEL_CRASH_PARTS = {'activation': ('runner-activation', 'runner-activation-genesis'), 'deadline': ('runner-stop-early',),
+                      'l61-staged': ('l61-before-flush',), 'l61-events': ('event',), 'l61-sessions': ('session',)}
 
 
-def crashes(args, root, engine, scenarios=CRASHES, include_poison=True):
-    laws = [CRASHES[s] for s in scenarios] + ([POISON] if include_poison else [])
-    definitions = [f'hirsel.ai/store_crash@1/runner_crash/{law}' for law in laws]
-    with tempfile.TemporaryDirectory(prefix='hirsel-runner-crash-', dir=os.environ.get('HIRSEL_OPERATOR_TEST_ROOT')) as tmp:
-        command = [str(args.compiler.resolve()), 'test', str(root / 'core/programs/store-crash'),
-                   '--libraries', str(root / 'core'), '--source-core', '--source-std', '--backend', engine,
-                   '--store', tmp, '--json', '--test-timeout', '600']
-        if args.runtime:
-            command += ['--runtime', str(args.runtime.resolve())]
-        for definition in definitions:
-            command += ['--exact', definition]
-        result = run_case('runner crash laws', engine, command, capture_output=True, text=True)
-    tests = executed_tests(result)
+def crashes(args, root, engine, scenarios, include_poison=False):
+    keys = list(scenarios) + ([POISON] if include_poison else [])
     rows = []
-    for law, definition in zip(laws, definitions):
-        test = tests.get(definition)
-        if test is None or test.get('source') != 'executed' or test.get('passed') is not True:
-            raise RuntimeError(f'{law}: {test or (result.stdout[-2000:] + result.stderr[-2000:])}')
-        rows.append(dict(law=law, passed=True))
+    for package in dict.fromkeys(CRASHES[k][0] for k in keys):
+        laws = [CRASHES[k][1] for k in keys if CRASHES[k][0] == package]
+        definitions = [f'{package[1]}/{law}' for law in laws]
+        with tempfile.TemporaryDirectory(prefix='hirsel-runner-crash-', dir=os.environ.get('HIRSEL_OPERATOR_TEST_ROOT')) as tmp:
+            command = [str(args.compiler.resolve()), 'test', str(root / package[0]),
+                       '--libraries', str(root / 'core'), '--source-core', '--source-std', '--backend', engine,
+                       '--store', tmp, '--json', '--test-timeout', '600']
+            if args.runtime:
+                command += ['--runtime', str(args.runtime.resolve())]
+            for definition in definitions:
+                command += ['--exact', definition]
+            result = run_case('runner crash laws', engine, command, capture_output=True, text=True)
+        tests = executed_tests(result)
+        for law, definition in zip(laws, definitions):
+            test = tests.get(definition)
+            if test is None or test.get('source') != 'executed' or test.get('passed') is not True:
+                raise RuntimeError(f'{law}: {test or (result.stdout[-2000:] + result.stderr[-2000:])}')
+            rows.append(dict(law=law, passed=True))
     return rows
 
 def drain_deadline(args, root, work, engine, name, runner=None, part='deadline'):

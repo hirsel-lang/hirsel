@@ -1,5 +1,49 @@
-fn staged_crash_cut(out: Stdout) waits {
-    result.unwrap(stdout.write(out, "CUT L61"))
+/// Where a crash fixture reports: its process's stdout, or a simulated run's
+/// marks, with the gate that unmounts the run's disk and the run's kill switch.
+pub type CrashOut: send =
+    Real(Stdout)
+    | Sim(Sender[String], Sender[std.sim.fs.ServeGate], Sender[bool])
+
+fn crash_out_copy(out: CrashOut) -> CrashOut {
+    match out {
+        Real(o) => Real(o),
+        Sim(
+            marks,
+            gates,
+            kill,
+        ) => Sim(channel.sender(marks), channel.sender(gates), channel.sender(kill)),
+    }
+}
+
+fn crash_say(out: CrashOut, take text: String) -> Result[(), ()] waits {
+    match out {
+        Real(o) => match stdout.write(o, text) {
+            Ok(()) => Ok(()),
+            Error(_) => Error(()),
+        },
+        Sim(marks, _, _) => {
+            let _ = channel.send(marks, take text)
+            Ok(())
+        },
+    }
+}
+
+// A cut is a kill: a simulated run's disk takes no operation after the mark.
+fn crash_cut(out: CrashOut, take text: String) waits {
+    match out {
+        Real(o) => result.unwrap(stdout.write(o, text)),
+        Sim(marks, gates, kill) => {
+            let _ = channel.send(gates, Unmount)
+            let _ = channel.send(marks, take text)
+            let _ = channel.send(kill, true)
+            let (_held, never): (Sender[()], Receiver[()]) = channel.new(1u64)
+            let _ = channel.receive(never)
+        },
+    }
+}
+
+fn staged_crash_cut(out: CrashOut) waits {
+    crash_cut(out, "CUT L61")
     fail("L61: host returned from the crash cut")
 }
 
@@ -7,25 +51,18 @@ fn staged_crash_addr(port: u16) -> Addr {
     std.net.localhost(port)
 }
 
-fn staged_crash_accept(n: Net, out: Stdout) -> WriteHalf waits {
+fn staged_crash_accept(n: Net, out: CrashOut) -> WriteHalf waits {
     let (take bound_socket, at) = result.unwrap(host.listen(n, staged_crash_addr(0), 1u16))
     let mut listener = take bound_socket
     let mut port = string.from("PORT ")
     string.push(mut port, "\((int.widen(at.port): u64))")
-    result.unwrap(stdout.write(out, port))
+    result.unwrap(crash_say(out, take port))
     let (take socket, _) = result.unwrap(host.accept(mut listener, Never))
     let (_, take write) = net.split(take socket)
     take write
 }
 
-fn staged_crash_client(n: Net, argv: Args, staged: bool) waits {
-    let Some(port_text) = args.get(argv, 3u64) else {
-        fail("L61: missing port")
-    }
-    let Some(mode) = args.get(argv, 2u64) else {
-        fail("L61: missing mode")
-    }
-    let port = result.unwrap(std.int.parse_uint(port_text, 10u32))
+pub fn staged_crash_client(n: Net, port: u64, reading: bool, staged: bool) waits {
     let (
         take incoming,
         _,
@@ -50,7 +87,7 @@ fn staged_crash_client(n: Net, argv: Args, staged: bool) waits {
             fail("L61: host closed before the first round")
         }
     }
-    let new = mode == "read" && !staged
+    let new = reading && !staged
     let expected = if new {
         5u64
     } else {
@@ -118,11 +155,32 @@ pub fn staged_crash_main(
     let Some(scenario) = args.get(argv, 1u64) else {
         fail("L61: missing scenario")
     }
-    let staged = scenario == "l61-before-release"
     if phase == "client" {
-        staged_crash_client(n, argv, staged)
+        let Some(port_text) = args.get(argv, 3u64) else {
+            fail("L61: missing port")
+        }
+        let Some(mode) = args.get(argv, 2u64) else {
+            fail("L61: missing mode")
+        }
+        let port = result.unwrap(std.int.parse_uint(port_text, 10u32))
+        staged_crash_client(n, port, mode == "read", scenario == "l61-before-release")
         return Ok(())
     }
+    staged_crash_run(d, c, r, tasks, Real(out), n, trace_sink, phase, scenario)
+}
+
+pub fn staged_crash_run(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: CrashOut,
+    n: Net,
+    trace_sink: Telemetry,
+    phase: View[String],
+    scenario: View[String],
+) -> Result[(), Exit] waits {
+    let staged = scenario == "l61-before-release"
     let mut settings = store.writer_opening(Directory, 48 * 1048576u64, store.default_settings())
     settings.settings.create = Some(phase == "init")
     settings.settings.group_commits = Some(1)
@@ -200,7 +258,7 @@ pub fn staged_crash_main(
         return Ok(())
     }
     if staged {
-        result.unwrap(stdout.write(out, "FREEZE WRITE"))
+        result.unwrap(crash_say(out, "FREEZE WRITE"))
     }
     let Committed(
         store.Done(ticket: ticket, ..),
@@ -247,7 +305,7 @@ pub fn staged_crash_main(
     result.unwrap(send_input(to, Staged(take next)))
     if staged {
         let watchdog = host.mono_ns(c) + 5000000000u64
-        while let Error(_) = stdout.write(out, "FROZEN?") {
+        while let Error(_) = crash_say(out, "FROZEN?") {
             let now = host.mono_ns(c)
             if now >= watchdog {
                 fail("L61: journal write did not park at the durability gate")
@@ -348,12 +406,12 @@ fn crash_session_open(
     done.value
 }
 
-fn session_crash_cut(out: Stdout) waits {
-    result.unwrap(stdout.write(out, "CUT SESSION"))
+fn session_crash_cut(out: CrashOut) waits {
+    crash_cut(out, "CUT SESSION")
     fail("session crash cut returned")
 }
 
-fn cut_submitted_session(take observing: (Receiver[u32], Sender[()], Stdout)) waits {
+fn cut_submitted_session(take observing: (Receiver[u32], Sender[()], CrashOut)) waits {
     if result.unwrap(channel.receive(observing.0)) != 1u32 {
         fail("wrong session journal group")
     }
@@ -370,6 +428,27 @@ pub fn session_crash_main(
 ) -> Result[(), Exit] waits {
     let phase = option.unwrap(args.get(argv, 0u64))
     let scenario = option.unwrap(args.get(argv, 1u64))
+    let completed = if phase == "read" {
+        let Some(text) = args.get(argv, 3u64) else {
+            fail("missing W2 acknowledgements")
+        }
+        result.unwrap(std.int.parse_uint(text, 10u32))
+    } else {
+        0u64
+    }
+    session_crash_run(dir, time, random, tasks, Real(out), phase, scenario, completed)
+}
+
+pub fn session_crash_run(
+    dir: Dir,
+    time: Clock,
+    random: Random,
+    tasks: Tasks,
+    out: CrashOut,
+    phase: View[String],
+    scenario: View[String],
+    completed: u64,
+) -> Result[(), Exit] waits {
     let before = scenario == "session-before-connect"
     let during_close = scenario == "session-during-disconnect"
     let after_close = scenario == "session-after-disconnect"
@@ -408,10 +487,6 @@ pub fn session_crash_main(
         None => fail("missing session hooks")
     }
     if phase == "read" {
-        let Some(text) = args.get(argv, 3u64) else {
-            fail("missing W2 acknowledgements")
-        }
-        let completed = result.unwrap(std.int.parse_uint(text, 10u32))
         let clean = after_close && completed == 2u64
         let two_orphans = recovering && completed == 2u64
         let table = result.unwrap(session_table(db))
@@ -518,12 +593,12 @@ pub fn session_crash_main(
         None
     } else {
         let opened = crash_session_open(mut db, h, hooks)
-        result.unwrap(stdout.write(out, "ACK 1"))
+        result.unwrap(crash_say(out, "ACK 1"))
         Some(opened)
     }
     if recovering {
         let _ = crash_session_open(mut db, h, hooks)
-        result.unwrap(stdout.write(out, "ACK 2"))
+        result.unwrap(crash_say(out, "ACK 2"))
     }
     let mut observer: Option[Task[()]] = None
     let mut forwarder: Option[Task[()]] = None
@@ -536,7 +611,7 @@ pub fn session_crash_main(
         observer = Some(task.spawn(
             tasks,
             bytes 65536u64,
-            (take submitted, take release, out),
+            (take submitted, take release, crash_out_copy(out)),
             cut_submitted_session,
         ))
         forwarder = Some(take forward)
@@ -548,7 +623,7 @@ pub fn session_crash_main(
         let hook: DisconnectHook[Qh] = option.unwrap(clone(hooks.disconnect))
         let ticket = result.unwrap(run_session_cleanup(mut db, h, hook, option.unwrap(id), Clean))
         result.unwrap(store.durable(mut db, ticket))
-        result.unwrap(stdout.write(out, "ACK 2"))
+        result.unwrap(crash_say(out, "ACK 2"))
     }
     if recovering {
         result.unwrap(recover_sessions(mut db, reg, h))

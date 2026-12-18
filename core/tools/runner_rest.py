@@ -118,8 +118,8 @@ def crash_part(args, root, work, engine, name, inputs_path, stop_cases, part):
                      tuple(c for c in ((args.stop_case,) if args.stop_case else stop_cases) if c in stop_cases)),
         'activation': ('hirsel.ai/store_crash@1/runner_crash/main', (),
                        ('runner-unavailable-genesis', 'runner-unavailable-install')),
-        'l61-crash': ('runner@1/runner/staged_crash_main', (), ('l61-before-release', 'l61-before-flush')),
-        'l61-staged': ('runner@1/runner/staged_crash_main', (), ('l61-before-release', 'l61-before-flush')),
+        'l61-crash': ('runner@1/runner/staged_crash_main', (), ('l61-before-release',)),
+        'l61-staged': ('runner@1/runner/staged_crash_main', (), ('l61-before-release',)),
     }
     rows = []
     if part in cases and (cases[part][1] or cases[part][2]):
@@ -127,21 +127,6 @@ def crash_part(args, root, work, engine, name, inputs_path, stop_cases, part):
         limit = 128 * 1024 * 1024 if part in ('activation', 'deadline') else CRASH_LIMIT
         rows.extend(run_crashes(root, args.compiler, args.crash_runtime, args.cc, inputs_path, build, engine,
                                 entry=entry, adapter='runner_crash.c', scenarios=scenarios, count_only=count_only, limit=limit))
-    if part in ('l61-crash', 'l61-events'):
-        event_build = build / 'events'
-        event_build.mkdir()
-        rows.extend(run_crashes(root, args.compiler, args.crash_runtime, args.cc, inputs_path,
-                                event_build, engine, entry='runner@1/runner/event_crash_main',
-                                adapter='runner_crash.c', receipts=True, scenarios=('event-before-ack', 'event-after-ack')))
-    if part in ('l61-crash', 'l61-sessions'):
-        sessions = build / 'sessions'
-        sessions.mkdir()
-        rows.extend(run_crashes(root, args.compiler, args.crash_runtime, args.cc, inputs_path,
-                                sessions, engine, entry='runner@1/runner/session_crash_main',
-                                adapter='runner_crash.c', receipts=True,
-                                scenarios=('session-before-connect', 'session-after-connect',
-                                           'session-during-disconnect', 'session-after-disconnect',
-                                           'session-during-orphan')))
     return rows
 
 

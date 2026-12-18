@@ -1,0 +1,409 @@
+// The L61 publication crash laws over std.sim.fs: each write phase runs until
+// its crash mark kills it (or a cut stops its disk first), the disk loses what
+// was not durable, and the read phase checks what the acknowledgements promised.
+
+const L61_PORT_BYTES: u64 = 262144
+
+const L61_MOUNT_BYTES: u64 = 67108864
+
+const L61_SERVER_BYTES: u64 = 134217728
+
+const L61_CLIENT_BYTES: u64 = 67108864
+
+type L61Mount: send {
+    image: std.sim.fs.Fs,
+    plan: std.sim.world.Plan,
+    clock: Clock,
+    ready: Sender[Dir],
+    tap: Sender[std.sim.world.Receipt],
+    gates: Receiver[std.sim.fs.ServeGate],
+    ops: Latest[std.sim.fs.GateCounts]
+}
+
+fn l61_serve(take m: L61Mount) -> std.sim.fs.Fs waits {
+    let L61Mount(
+        image: take saved,
+        plan: take decisions,
+        clock,
+        ready: take ready,
+        tap: take tap,
+        gates: take gates,
+        ops: take ops,
+    ) = take m
+    let (d, port) = provide.dir(bytes L61_PORT_BYTES)
+    let _ = channel.try_send(ready, d)
+    drop(take ready)
+    let mut image = take saved
+    let mut plan = take decisions
+    std.sim.fs.serve_tapped_gated(
+        mut image,
+        mut plan,
+        clock,
+        take port,
+        take tap,
+        take gates,
+        take ops,
+    )
+    take image
+}
+
+type L61Server: send {
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    out: CrashOut,
+    trace_sink: Telemetry,
+    phase: String,
+    scenario: String,
+    floor: u64
+}
+
+fn l61_server(take j: L61Server) -> () waits {
+    let L61Server(
+        d: d,
+        clock: c,
+        random: r,
+        tasks: tasks,
+        net: n,
+        out: take out,
+        trace_sink: trace_sink,
+        phase: take phase,
+        scenario: take scenario,
+        floor: floor,
+    ) = take j
+    let p = string.slice(phase, 0u64, string.byte_len(phase))
+    let s = string.slice(scenario, 0u64, string.byte_len(scenario))
+    let ran = if string.starts_with(scenario, "event-") {
+        event_crash_run(d, c, r, tasks, out, n, trace_sink, p, s, floor == 1u64)
+    } else if string.starts_with(scenario, "session-") {
+        session_crash_run(d, c, r, tasks, out, p, s, floor)
+    } else {
+        staged_crash_run(d, c, r, tasks, out, n, trace_sink, p, s)
+    }
+    if let Error(_) = ran {
+        fail("the crash server exited with an error")
+    }
+}
+
+// The server runs as a child that a fired cut or its crash mark cancels at
+// once, as a process dies at a power cut or a kill.
+type L61Supervised: send {
+    job: L61Server,
+    tasks: Tasks,
+    kill: Receiver[bool],
+    marks: Sender[String]
+}
+
+fn l61_supervise(take s: L61Supervised) -> () waits {
+    let L61Supervised(job: take job, tasks: tasks, kill: take kill, marks: take marks) = take s
+    let mut child = task.spawn(tasks, bytes L61_SERVER_BYTES, take job, l61_server)
+    while let Ok(killed) = channel.receive(kill) {
+        if killed {
+            task.cancel(mut child)
+            let _ = task.join(take child)
+            let _ = channel.send(marks, "END CUT")
+            return
+        }
+    }
+    let line = match task.join(take child) {
+        Ok(()) => string.from("END OK"),
+        Error(Failed(causes)) => "END FAILED \(std.task.causes_text(causes))",
+        Error(Cancelled(causes)) => "END CANCELLED \(std.task.causes_text(causes))",
+    }
+    let _ = channel.send(marks, take line)
+}
+
+type L61Client: send {
+    net: Net,
+    tasks: Tasks,
+    scenario: String,
+    reading: bool,
+    port: u64,
+    floor: u64,
+    marks: Sender[String]
+}
+
+fn l61_client_job(take j: L61Client) -> () waits {
+    if string.starts_with(j.scenario, "event-") {
+        event_crash_client(j.net, j.port, j.reading && j.floor == 1u64)
+    } else {
+        staged_crash_client(j.net, j.port, j.reading, j.scenario == "l61-before-release")
+    }
+}
+
+fn l61_client(take j: L61Client) -> () waits {
+    let marks = channel.sender(j.marks)
+    let tasks = j.tasks
+    let child = task.spawn(tasks, bytes L61_CLIENT_BYTES, take j, l61_client_job)
+    let line = match task.join(take child) {
+        Ok(()) => string.from("CLIENT OK"),
+        Error(Failed(causes)) => "CLIENT FAILED \(std.task.causes_text(causes))",
+        Error(Cancelled(causes)) => "CLIENT CANCELLED \(std.task.causes_text(causes))",
+    }
+    let _ = channel.send(marks, take line)
+}
+
+type L61Rig {
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry
+}
+
+type L61Phase {
+    image: std.sim.fs.Fs,
+    writes: u64,
+    cut: bool,
+    marked: bool,
+    floor: u64
+}
+
+// Runs one phase over `image`; `stop` arms a cut before that write or barrier.
+fn l61_phase(
+    rig: L61Rig,
+    take image: std.sim.fs.Fs,
+    seed: u64,
+    phase: String,
+    scenario: String,
+    floor: u64,
+    stop: Option[u64],
+) -> Result[L61Phase, String] waits {
+    let (marks_tx, marks): (Sender[String], Receiver[String]) = channel.new(256u64)
+    let (
+        gate_tx,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(4u64)
+    let (
+        tap_tx,
+        _taps,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(4096u64)
+    let ops = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let (ready, wait_ready): (Sender[Dir], Receiver[Dir]) = channel.new(1u64)
+    let mount = task.spawn(
+        rig.tasks,
+        bytes L61_MOUNT_BYTES + L61_PORT_BYTES,
+        L61Mount(
+            image: take image,
+            plan: std.sim.world.plan(seed),
+            clock: rig.clock,
+            ready: take ready,
+            tap: take tap_tx,
+            gates: take gates,
+            ops: latest.handle(ops),
+        ),
+        l61_serve,
+    )
+    let d = channel.receive(wait_ready) ?=> |_| "the mount did not start"
+    let (kill_tx, kill): (Sender[bool], Receiver[bool]) = channel.new(4u64)
+    if let Some(k) = stop {
+        let _ = channel.try_send(
+            gate_tx,
+            ArmStop(after: k, scope: WriteOrBarrier, fired: channel.sender(kill_tx)),
+        )
+    }
+    let server = task.spawn(
+        rig.tasks,
+        bytes L61_SERVER_BYTES + 1048576u64,
+        L61Supervised(
+            job: L61Server(
+                d: take d,
+                clock: rig.clock,
+                random: rig.random,
+                tasks: rig.tasks,
+                net: rig.net,
+                out: Sim(channel.sender(marks_tx), take gate_tx, take kill_tx),
+                trace_sink: rig.trace_sink,
+                phase: clone(phase),
+                scenario: clone(scenario),
+                floor,
+            ),
+            tasks: rig.tasks,
+            kill: take kill,
+            marks: channel.sender(marks_tx),
+        ),
+        l61_supervise,
+    )
+    let mut client: Option[Task[()]] = None
+    let mut server_end: Option[String] = None
+    let mut client_end: Option[String] = None
+    let mut bad = string.from("")
+    let mut marked = false
+    let mut acked = 0u64
+    loop {
+        if let Some(_) = server_end {
+            match client {
+                None => break,
+                Some(_) => if let Some(_) = client_end {
+                    break
+                },
+            }
+        }
+        let line = channel.receive(marks) ?=> |_| "the marks channel closed"
+        if string.starts_with(line, "PORT ") {
+            let text = string.slice(line, 5u64, string.byte_len(line))
+            let port = std.int.parse_uint(text, 10u32) ?=> |_| "a bad server port"
+            if let Some(_) = client {
+                bad = "a second server port"
+                continue
+            }
+            client = Some(task.spawn(
+                rig.tasks,
+                bytes L61_CLIENT_BYTES + 1048576u64,
+                L61Client(
+                    net: rig.net,
+                    tasks: rig.tasks,
+                    scenario: clone(scenario),
+                    reading: phase == "read",
+                    port,
+                    floor,
+                    marks: channel.sender(marks_tx),
+                ),
+                l61_client,
+            ))
+        } else if string.starts_with(line, "ACK ") {
+            let text = string.slice(line, 4u64, string.byte_len(line))
+            let version = std.int.parse_uint(text, 10u32) ?=> |_| "a bad acknowledgement"
+            if version < acked {
+                bad = "durability acknowledgements regressed"
+            }
+            acked = version
+        } else if string.starts_with(line, "CUT ") {
+            marked = true
+        } else if string.starts_with(line, "END ") {
+            server_end = Some(take line)
+        } else if string.starts_with(line, "CLIENT ") {
+            client_end = Some(take line)
+        }
+    }
+    drop(take marks_tx)
+    let _ = task.join(take server)
+    if let Some(take running) = take client {
+        let _ = task.join(take running)
+    }
+    let image = task.join(take mount) ?=> |_| "the mount failed"
+    if bad != "" {
+        return Error(take bad)
+    }
+    let ended = option.unwrap(take server_end)
+    let cut = ended == "END CUT"
+    if !cut && ended != "END OK" {
+        return Error("\(scenario) \(phase) server: \(ended)")
+    }
+    if let Some(take said) = take client_end {
+        if said != "CLIENT OK" {
+            return Error("\(scenario) \(phase) client: \(said)")
+        }
+    }
+    Ok(L61Phase(image: take image, writes: latest.read(ops).writes, cut, marked, floor: acked))
+}
+
+// One write phase that a crash mark kills (or a cut stops first), then the
+// read over what the kill leaves. A kill at the mark comes after exactly
+// `floor` acknowledgements. Returns the writes ahead of the mark, or None when
+// the cut stopped the disk first.
+fn l61_killed(
+    rig: L61Rig,
+    base: std.sim.fs.Fs,
+    scenario: String,
+    floor: u64,
+    stop: Option[u64],
+    seed: u64,
+) -> Result[Option[u64], String] waits {
+    let wrote = l61_phase(rig, clone(base), seed, "write", scenario, 0u64, stop)?
+    let L61Phase(image: take written, writes, cut, marked, floor: acked) = take wrote
+    if !cut {
+        return Error("\(scenario): the write phase outlived its crash mark")
+    }
+    if !marked && option.is_none(stop) {
+        return Error("\(scenario): the write phase did not reach its crash mark")
+    }
+    if marked && acked != floor {
+        return Error("\(scenario): killed after \(acked) acknowledgements, not \(floor)")
+    }
+    let mut image = take written
+    let mut cut_plan = std.sim.world.plan(seed + 1000000u64)
+    std.sim.fs.crash(mut image, mut cut_plan)
+    let _ = l61_phase(rig, take image, seed + 2000000u64, "read", scenario, acked, None)?
+    if marked {
+        Ok(Some(writes))
+    } else {
+        Ok(None)
+    }
+}
+
+// Kills the write phase at its crash mark and, with `sweep`, also cuts it
+// before each write and barrier ahead of the mark: each of those cuts is
+// reached, the one past the last is not, and every kill or cut recovers what
+// its acknowledgements promised.
+fn l61_sweep(rig: L61Rig, scenario: String, floor: u64, sweep: bool) -> Result[(), String] waits {
+    let init = l61_phase(rig, std.sim.fs.new(), 0u64, "init", scenario, 0u64, None)?
+    let L61Phase(image: take base, ..) = take init
+    let Some(total) = l61_killed(rig, base, scenario, floor, None, 1u64)? else {
+        return Error("\(scenario): the uncut write phase was cut")
+    }
+    if !sweep {
+        return Ok(())
+    }
+    if total == 0u64 {
+        return Error("\(scenario): the write phase wrote nothing before its crash mark")
+    }
+    for k in 0u64 .. total + 1u64 {
+        let reached = l61_killed(rig, base, scenario, floor, Some(k), 3u64 + k)
+            ?=> |e| "cut \(k) of \(total): \(e)"
+        if k < total && option.is_some(reached) {
+            return Error("\(scenario): cut \(k) of \(total) writes was not reached")
+        }
+        if k == total && option.is_none(reached) {
+            return Error("\(scenario): cut \(k) past the last write fired")
+        }
+    }
+    Ok(())
+}
+
+fn l61_rig(clock: Clock, random: Random, tasks: Tasks, net: Net, trace_sink: Telemetry) -> L61Rig {
+    L61Rig(clock: clock, random: random, tasks: tasks, net: net, trace_sink: trace_sink)
+}
+
+@test
+fn l61_before_flush_kill(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    l61_sweep(l61_rig(clock, random, tasks, net, trace_sink), "l61-before-flush", 0u64, false)
+}
+
+@test
+fn l61_event_cuts(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let rig = l61_rig(clock, random, tasks, net, trace_sink)
+    l61_sweep(rig, "event-before-ack", 0u64, true)?
+    l61_sweep(rig, "event-after-ack", 1u64, true)
+}
+
+@test
+fn l61_session_cuts(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let rig = l61_rig(clock, random, tasks, net, trace_sink)
+    l61_sweep(rig, "session-before-connect", 0u64, true)?
+    l61_sweep(rig, "session-after-connect", 1u64, true)?
+    l61_sweep(rig, "session-during-disconnect", 1u64, true)?
+    l61_sweep(rig, "session-after-disconnect", 2u64, true)?
+    l61_sweep(rig, "session-during-orphan", 2u64, true)
+}
