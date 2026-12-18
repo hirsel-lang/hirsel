@@ -108,7 +108,11 @@ def fixtures(root):
         if (declared := spec(path)) is None:
             raise ValueError(f'{path}: every runtime fixture declares // program: lines')
         found[name] = (path, declared)
-    for folder, prefix in (('core/front/cases/body', 'body/'), ('core/front/fixtures', 'fixtures/')):
+    for folder, prefix in (
+        ('core/front/cases', 'cases/'),
+        ('core/front/cases/body', 'body/'),
+        ('core/front/fixtures', 'fixtures/'),
+    ):
         base = root / folder
         for path in sorted(base.rglob('*.hirsel') if folder.endswith('fixtures') else base.glob('*.hirsel')):
             if (declared := spec(path)) is not None:
@@ -374,7 +378,8 @@ def main():
     parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'),
                         required='HIRSEL_CORE_RT_ARCHIVE' not in os.environ)
     parser.add_argument('--cc', type=Path)
-    parser.add_argument('--backend', choices=['llvm', 'cranelift'], default='llvm')
+    parser.add_argument('--backend', default='llvm',
+                        help='llvm, cranelift, or a comma-separated list of both')
     parser.add_argument('--dev', action='store_true')
     parser.add_argument('--target')
     parser.add_argument('--emulator', type=Path)
@@ -384,11 +389,18 @@ def main():
     args = parser.parse_args()
     if bool(args.emulator) != bool(args.sysroot):
         parser.error('--emulator and --sysroot must be supplied together')
+    backends = args.backend.split(',')
+    if not backends or any(b not in ('llvm', 'cranelift') for b in backends):
+        parser.error(f'invalid --backend {args.backend!r}: expected llvm, cranelift, or comma-separated list')
     runtime = args.runtime if args.runtime.is_absolute() else args.root / args.runtime
-    rows = run(args.compiler.resolve(), runtime.resolve(), args.root.resolve(),
-               args.cc.resolve() if args.cc else None, args.target,
-               args.emulator.resolve() if args.emulator else None,
-               args.sysroot.resolve() if args.sysroot else None, args.only, args.report, args.backend, not args.dev)
+    rows = []
+    for backend in backends:
+        rows.extend(run(args.compiler.resolve(), runtime.resolve(), args.root.resolve(),
+                        args.cc.resolve() if args.cc else None, args.target,
+                        args.emulator.resolve() if args.emulator else None,
+                        args.sysroot.resolve() if args.sysroot else None, args.only, None, backend, not args.dev))
+    if args.report:
+        args.report.write_text(json.dumps(rows, indent=2) + '\n')
     print(f'{sum(r["ran"] for r in rows)} ran; {sum(r["passed"] for r in rows)}/{len(rows)} passed')
     return int(not all(r['passed'] for r in rows))
 

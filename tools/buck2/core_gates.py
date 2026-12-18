@@ -243,7 +243,7 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                                 args=["--backend", engine, "--dev", "--compiler", "buck-out/tmp/cargo-bin-exe/core-front-native-" + engine + "/hirsel"],
                                 bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
                                 files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
-                                data=Raw('glob(["core/core/**", "core/std/**", "core/front/runtime/**", "core/front/cases/body/**", "core/front/fixtures/**"]) + ["core/tools/case_progress.py", "//tools/lib:__init__.py", "//tools/lib:hcfg.py"]')))
+                                data=Raw('glob(["core/core/**", "core/std/**", "core/front/runtime/**", "core/front/cases/*.hirsel", "core/front/cases/body/**", "core/front/fixtures/**"]) + ["core/tools/case_progress.py", "//tools/lib:__init__.py", "//tools/lib:hcfg.py"]')))
     # core-m2b-host runs the workloads with a spool directory on the invoking host.
     for name, host in (("core-m2b", False), ("core-m2b-host", True)):
         out.append("\n" + call("hirsel_script_test", name=name, script="core/tools/m2b.py",
@@ -275,7 +275,6 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
     out.append("\n" + call("hirsel_script_test", name="core-check-cost-unit", script="crates/hirsel-core-front/test-check-cost.py", host=True,
                             data=["crates/hirsel-core-front/test-check-cost.py", "crates/hirsel-core-front/check-cost.py", "crates/hirsel-core-front/front-cost.py", "core/tools/request_cost.py", "core/tools/measure.py"]))
     out.append("\n" + call("hirsel_core_driver_native_test", name="core-driver-backend-native", case_filter="",
-                           exclude=["contracts::computed_static_bytes_on_both_native_engines"],
                            harness="hirsel-driver-tests-test-native", cwd="crates/hirsel-driver-tests",
                            files_env=TEST_FILES_ENV["hirsel-driver-tests-test-native"],
                            data=Raw('glob(["crates/hirsel-driver-tests/Cargo.toml", "core/core/**", "core/std/**", "core/front/runtime/**", "core/front/fixtures/numeric-generics/oracle/**"])')))
@@ -287,9 +286,12 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                            owner="hirsel-test-runner", case_filter="test_run::tests::",
                            files_env=TEST_FILES_ENV["hirsel-test-runner-unittest"],
                            data=Raw('glob(["crates/hirsel-test-runner/Cargo.toml", "core/core/**", "core/std/**", "core/front/cases/rules/FAIL-17-stack.hirsel"])')))
-    out.append("\n" + call("hirsel_core_driver_native_test", name="core-driver-comptime-native", case_filter="contracts::computed_static_bytes_on_both_native_engines", harness="hirsel-driver-tests-test-native", cwd="crates/hirsel-driver-tests",
-                           files_env=TEST_FILES_ENV["hirsel-driver-tests-test-native"],
-                           data=Raw('glob(["crates/hirsel-core-rt/include/**", "crates/hirsel-driver-tests/Cargo.toml", "core/core/**", "core/std/**"]) + ["core/front/cases/body/constant-computed-static.hirsel"]')))
+    out.append("\n" + call("hirsel_script_test", name="core-driver-comptime-native", script="core/tools/front_native.py",
+                           args=["--backend", "cranelift,llvm", "--dev", "--only", "body/constant-computed-static",
+                                 "--compiler", "buck-out/tmp/cargo-bin-exe/core-driver-comptime-native/hirsel"],
+                           bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+                           files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
+                           data=Raw('glob(["core/core/**"]) + ["core/front/cases/body/constant-computed-static.hirsel", "core/tools/case_progress.py"]')))
     # The exact laws that need a delegated cgroup; CI's launcher-cgroup job runs this target.
     out.append("\n" + call("hirsel_core_driver_native_test", name="core-driver-cgroup", owner="hirsel-cli-launcher", data=[], delegated_cgroup=[
         "launcher::laws::cgroup_lifecycle",
