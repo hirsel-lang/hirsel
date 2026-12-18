@@ -74,19 +74,28 @@ fn unheld(c: Ctx, t: u32) -> u32 {
 pub fn unshared(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> Result[(), Refusal] {
     match source.syntax.expr(m, x) {
         Field(base: b, name: n) => {
-            let mut through = c.types[int.widen(b.index)]
-            while true {
-                match c.tys[int.widen(through)] {
-                    types.ArcOf(_) => return Error(refuse(m, n, "a field reached through an Arc is not a writable place")),
-                    types.BoxOf(t) => { through = t }
-                    _ => break,
-                }
-            }
+            unshared_step(m, c, b, n, "a field reached through an Arc is not a writable place")?
             unshared(m, c, b)
         }
-        Index(base: b, ..) => unshared(m, c, b),
+        Index(base: b, token: t, ..) => {
+            unshared_step(m, c, b, t, "an element reached through an Arc is not a writable place")?
+            unshared(m, c, b)
+        }
         _ => Ok(()),
     }
+}
+
+// Refuse a step on base `b` whose Box payloads, outermost first, reach an Arc.
+fn unshared_step(m: source.syntax.Module, c: Ctx, b: source.syntax.ExprId, at: u32, take why: String) -> Result[(), Refusal] {
+    let mut through = c.types[int.widen(b.index)]
+    while true {
+        match c.tys[int.widen(through)] {
+            types.ArcOf(_) => return Error(refuse(m, at, take why)),
+            types.BoxOf(t) => { through = t }
+            _ => break,
+        }
+    }
+    Ok(())
 }
 
 fn field(
@@ -375,7 +384,49 @@ pub fn integer_hint(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) ->
             if ty != types.NO_TYPE || op == source.syntax.SHL || op == source.syntax.SHR { return ty }
             return integer_hint(m, c, r)
         }
+        Call(callee: f, args: a, ..) => return call_hint(m, c, f, a),
         _ => {}
+    }
+    types.NO_TYPE
+}
+
+// The integer type a call to a function whose result is one of its type parameters takes
+// from an argument written at that parameter, through nested calls (LANG-12), or a
+// wrapping or saturating `int` operation from its operands.
+fn call_hint(m: source.syntax.Module, c: Ctx, f: source.syntax.ExprId, a: source.syntax.Range) -> u32 {
+    let found = match source.syntax.expr(m, f) {
+        Name(token: n) if local_of(m, c, n) == None => function_in(m, c.unit, n),
+        Field(base: b, name: n) => match namespace(m, c, b) {
+            Some(q) if q.0 == q.1 && spelled(m, q.0, "int") && same_type_operation(m, n) && a.len == 2 => {
+                let ty = integer_hint(m, c, arg(m, a, 0).value)
+                return if ty != types.NO_TYPE { ty } else { integer_hint(m, c, arg(m, a, 1).value) }
+            }
+            Some(q) => match unit_named(m, c.unit, q) {
+                Some(u) => function_in(m, u, n),
+                None => None,
+            },
+            None => None,
+        },
+        _ => None,
+    }
+    let Some(index) = found else { return types.NO_TYPE }
+    let def = m.functions[int.widen(index)]
+    let Some(rt) = def.result else { return types.NO_TYPE }
+    let Named(name: t, args: ra) = source.syntax.type_expr_of(m, rt) else { return types.NO_TYPE }
+    if ra.len != 0 || def.params.len != a.len { return types.NO_TYPE }
+    let mut generic = false
+    for k in low(def.generics) .. high(def.generics) {
+        generic = generic || same_name(m, m.generics[k].name, t)
+    }
+    if !generic { return types.NO_TYPE }
+    for j in 0u64 .. int.widen(a.len) {
+        let p = m.params[low(def.params) + j]
+        if let Named(name: n, args: r) = source.syntax.type_expr_of(m, p.ty) {
+            if r.len == 0 && same_name(m, t, n) {
+                let ty = integer_hint(m, c, arg(m, a, j).value)
+                if ty != types.NO_TYPE { return ty }
+            }
+        }
     }
     types.NO_TYPE
 }
@@ -734,7 +785,6 @@ fn call_with(
             return Ok(types.NEVER)
         }
         if spelled(m, n, "clone") && function_in(m, unit, n) == None {
-            no_alloc(m, c, n)?
             arity(m, n, args, 1)?
             let a = arg(m, args, 0)
             let hint = if root_local(m, c, a.value) != None { types.NO_TYPE } else { want }
@@ -754,6 +804,9 @@ fn call_with(
             }
             if unique_storage(m, c, selected, true) {
                 return Error(refuse(m, n, "cannot clone a resource or scoped value"))
+            }
+            if !types.plain(m, c.tys, c.field_ty, selected) {
+                no_alloc(m, c, n)?
             }
             c.kind[at] = if got == selected { CLONE } else { HANDLE_CALL }
             return Ok(selected)
@@ -802,6 +855,11 @@ fn call_with(
     match record_in(m, unit, n) {
         Some(r) => return record_value(m, mut c, e, r, n, args, want),
         None => {}
+    }
+    let unit = if qualified == None && function_in(m, unit, n) == None {
+        option.unwrap_or(prelude_function(m, n), unit)
+    } else {
+        unit
     }
     let Some(index) = function_in(m, unit, n) else {
         if qualified == None {
@@ -1219,4 +1277,19 @@ fn cleaned_elements(m: source.syntax.Module, c: Ctx, args: source.syntax.Range, 
         if has_bound(m, c, el, "noalloc_drop", mut seen) { return Ok(()) }
     }
     Error(refuse(m, n, "a `noalloc` function calls one that may allocate"))
+}
+
+// The staged prelude unit when it declares a public function named `n` (LANG-7).
+fn prelude_function(m: source.syntax.Module, n: u32) -> Option[u32] {
+    let u = staged_prelude(m)?
+    let i = function_in(m, u, n)?
+    if m.functions[int.widen(i)].visibility == source.syntax.PUBLIC { Some(u) } else { None }
+}
+
+// Whether `int.n` is a wrapping or saturating operation, whose result has its operands' type.
+fn same_type_operation(m: source.syntax.Module, n: u32) -> bool {
+    for op in ["wrapping_add", "wrapping_sub", "wrapping_mul", "saturating_add", "saturating_sub", "saturating_mul"] {
+        if spelled(m, n, op) { return true }
+    }
+    false
 }
