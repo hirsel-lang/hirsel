@@ -100,7 +100,7 @@ pub(crate) fn prepare(invocation: &mut Request<Opt>) -> Result<Option<Launch>, E
         if !kept.is_empty() {
             return Err("fleet sim build options require an explicit package directory".into());
         }
-        let helper = toolchain::installed_input(installed.libexec("fleet_sim"), "fleet simulator")?;
+        let helper = crate::installed_helper(&installed, "fleet_sim", "fleet simulator")?;
         return Ok(Some(launch_helper(
             helper,
             invocation.arguments.drain(..).collect(),
@@ -183,7 +183,7 @@ fn dev(invocation: Request<FleetOption>) -> Result<Outcome, Error> {
         .collect();
     let plan: DevPlan = call((2u8, words, options))?;
     let installed = toolchain::require_installation(&compiler_executable()?, "fleet dev", "")?;
-    let helper = toolchain::installed_input(installed.libexec("fleet_dev"), "fleet dev")?;
+    let helper = crate::installed_helper(&installed, "fleet_dev", "fleet dev")?;
     let state = dev_state(plan.state)?;
     // Only start creates STATE; the other commands find a missing one stopped.
     let _empty = if plan.arguments[0] == "start" || state.is_dir() {
@@ -288,7 +288,7 @@ pub(crate) fn controller(invocation: Request<FleetOption>) -> Result<Outcome, Er
         .collect();
     let plan: ControllerPlan = call((1u8, name, invocation.positional.as_deref(), options))?;
     let installed = toolchain::require_installation(&compiler_executable()?, name, "")?;
-    let helper = toolchain::installed_input(installed.libexec(&plan.helper), &plan.input)?;
+    let helper = crate::installed_helper(&installed, &plan.helper, &plan.input)?;
     std::env::set_current_dir(&plan.state).map_err(|e| format!("--state {}: {e}", plan.state))?;
     crate::operator::check_state(std::path::Path::new("."))?;
     if name == "fleet control" {

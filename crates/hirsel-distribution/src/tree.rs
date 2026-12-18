@@ -157,7 +157,7 @@ pub(crate) fn check_contents(tree: &OwnedFd, members: &[Member]) -> Result<()> {
     host.check(&index, &registration)
 }
 
-fn matches(found: &MemberKind, expected: &MemberKind) -> bool {
+pub(crate) fn matches(found: &MemberKind, expected: &MemberKind) -> bool {
     match (found, expected) {
         (MemberKind::Directory { .. }, MemberKind::Directory { .. }) => true,
         (

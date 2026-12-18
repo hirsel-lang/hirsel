@@ -394,8 +394,13 @@ fn prof_image(arguments: &[&OsStr]) -> Result<Command> {
         std::env::var_os("HIRSEL_PROF_IMAGE_HELPER").expect("the profile reader helper"),
     );
     #[cfg(not(test))]
-    let path = crate::toolchain::installed_input(
-        hirsel_cli_launcher::operator_cli::installed("prof-image")?,
+    let path = crate::installed_helper(
+        &crate::toolchain::require_installation(
+            &hirsel_host_tools::compiler_executable()?,
+            "prof export",
+            "",
+        )?,
+        "prof-image",
         "profile reader",
     )?;
     let mut command = helper_command(path);

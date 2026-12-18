@@ -42,11 +42,16 @@ def stage_helper(compiler, sources, work, package, members, source_package):
         shutil.copytree(sources.parent / source_package, staged)
         manifest = hcfg.package(staged, compiler)
         bound, major = manifest['name'], manifest['version'].split('.')[0]
+        # A source package that declares its program grants or root limit is
+        # their one authority; its product row leaves them out.
+        build = hcfg.option(manifest['build']) or {}
+        own = {'grants': bool(manifest['program'].get('grants')),
+               'root_limit': hcfg.option(build.get('root_limit', {'case': 'None'})) is not None}
         libraries = []
     elif members is None:
         staged = work / package
         bound, major = place(compiler, sources / package, staged)
-        libraries = []
+        libraries, own = [], {}
     else:
         root = work / 'source-workspaces' / package
         workspace = root / 'programs'
@@ -59,8 +64,8 @@ def stage_helper(compiler, sources, work, package, members, source_package):
         staged = workspace / package
         manifest = hcfg.package(staged, compiler)
         bound, major = manifest['name'], manifest['version'].split('.')[0]
-        libraries = ['--libraries', root]
-    return staged, f'{bound}@{major}', libraries
+        libraries, own = ['--libraries', root], {}
+    return staged, f'{bound}@{major}', libraries, own
 
 
 def helper_args(grants, values):
@@ -182,19 +187,23 @@ class Helpers:
         if key not in self.staged:
             self.staged[key] = stage_helper(self.root / 'hirsel', self.source.parent, self.work,
                                             package_name, members, source_package)
-        staged, identity, libraries = self.staged[key]
+        staged, identity, libraries, own = self.staged[key]
+        restated = [field for field in ('grants', 'root_limit') if own.get(field) and helper.get(field)]
+        if restated:
+            raise ValueError(f'helpers.{name}: {", ".join(restated)} restate what its source package declares')
         grants = helper_args(helper['grants'], self.values)
         default_limit = (self.store_root
                          if name in ('store_tool', 'store_seal', 'store_open', 'store_desk',
                                      'bucket_tool', 'bucket_open')
                          else 1 << 30)
         limit = helper.get('root_limit', default_limit)
+        settings = [] if own.get('root_limit') else ['--set', f'build.root_limit={limit}']
         # Installed helpers ship the executable and its detached DWARF.
         subprocess.run([self.root / 'hirsel', 'build', staged, '--entry', f"{identity}/{helper['entry']}",
                         '--no-debug-bundle',
                         *(['--target', self.target] if self.target else []),
                         *(['--frozen'] if source_package is not None else []),
-                        *libraries, *grants, '--set', f'build.root_limit={limit}', '-o', image],
+                        *libraries, *grants, *settings, '-o', image],
                        stdout=subprocess.DEVNULL, check=True)
 
 

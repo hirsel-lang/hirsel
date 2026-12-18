@@ -49,6 +49,7 @@ Code Hirsel adapts into its own sources is listed in [third-party/NOTICES.md](th
 | `libexec/hirsel/store_control` | the Runner's cold cutover Store owner, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/store_retain` | the permitted Store publication receiver and statically linked Hirsel Store entry | Hirsel |
 | `libexec/hirsel/prof` | the profiler `hirsel prof` runs, which alone reads and writes SQLite profiles | Hirsel; the Rust standard library; crates linked into `libexec/hirsel/prof`, below |
+| `libexec/hirsel/prof-image` | the Hirsel profile reader `hirsel prof export` runs, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/.hirsel-debug/*.debug` | detached debug information for the platform executables | Hirsel |
 | `libexec/hirsel/darwin-foreign/*` | Hirsel's Darwin foreign archive scripts, input pins and link stubs | Hirsel |
 | `bin/ld.lld` | the linker, a static PIE (tools/native-toolchain/build-static-lld) | native component `static_lld`, below |
@@ -3143,6 +3144,10 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
    "crates": "root//:hirsel-prof-bin-hirsel-prof",
    "package": "hirsel-prof",
    "path": "libexec/hirsel/prof"
+  },
+  {
+   "contents": "the Hirsel profile reader `hirsel prof export` runs, linked with the shipped runtime archive",
+   "path": "libexec/hirsel/prof-image"
   },
   {
    "contents": "detached debug information for the platform executables",

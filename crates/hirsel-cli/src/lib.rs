@@ -78,3 +78,17 @@ pub fn enable_wake_phases() {
 use hirsel_cli_launcher::sealed_store;
 #[cfg(test)]
 mod front_laws;
+
+/// The installed helper `name`. In a managed generation it is admitted only as
+/// the executable its authenticated inventory records.
+pub(crate) fn installed_helper(
+    installed: &hirsel_core_driver::installation::Installed,
+    name: &str,
+    input: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    match hirsel_distribution::startup::generation_helper(&installed.root, name) {
+        Ok(Some(image)) => Ok(image),
+        Ok(None) => toolchain::installed_input(installed.libexec(name), input),
+        Err(failure) => Err(std::io::Error::other(format!("{input}: {}", failure.detail))),
+    }
+}

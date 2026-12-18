@@ -1,5 +1,5 @@
 use crate::{
-    Code, Digest, Failure, Owner, Receipt, Result, Tag, fsx,
+    Code, Digest, Failure, MemberKind, Owner, Receipt, Result, Tag, fsx,
     host::HOST,
     install::{RECEIPT, STATE, valid_hex, validate_receipt},
     statements::Trust,
@@ -10,8 +10,10 @@ use rustix::{
     io::Errno,
 };
 use serde::{Deserialize, Serialize};
+use hirsel_config_schema::install_layout;
 use std::{
     ffi::OsStr,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -208,6 +210,60 @@ pub(crate) fn observed(executable: &Path, version: &str, target: &str) -> Result
         ));
     }
     Ok(Some(r))
+}
+
+/// The checked helper `name` of the managed generation at `root`, admitted only
+/// as the executable regular file its authenticated inventory records. `None`
+/// when `root` is no managed generation: a development build or an extracted
+/// archive has no inventory, and its helpers stay selected by presence.
+pub fn generation_helper(root: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let executable = root.join("hirsel");
+    let Some((home, root, generation, state)) = managed(&executable)? else {
+        return Ok(None);
+    };
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(Failure::integrity(format!("invalid helper name {name:?}")));
+    }
+    let dir = rustix::fs::open(root, fsx::DIR, Mode::empty())
+        .map_err(fsx::fs("open managed compiler"))?;
+    read_receipt(
+        &dir,
+        &owned_id(&state)?,
+        home,
+        &generation.tag,
+        generation.archive,
+    )?;
+    let members = crate::inventory::read(&state, generation.archive, generation.inventory)?;
+    let path = Path::new(install_layout::LIBEXEC).join(name);
+    let refused = |why: &str| Failure::integrity(format!("helper {name} {why}"));
+    let Some(expected @ MemberKind::File { executable, .. }) = members
+        .iter()
+        .find(|member| member.path == path)
+        .map(|member| &member.kind)
+    else {
+        return Err(refused("is not a file in its generation inventory"));
+    };
+    if executable & 0o100 == 0 {
+        return Err(refused("is not executable in its generation inventory"));
+    }
+    let libexec = crate::tree::open_relative(&dir, Path::new(install_layout::LIBEXEC))?;
+    let mut image = fsx::open_owned_file(&libexec, name)?
+        .ok_or_else(|| refused("is missing from its generation"))?;
+    let mode = image
+        .metadata()
+        .map_err(fsx::io_failure("inspect generation helper"))?
+        .mode();
+    let (_, sha256) =
+        crate::tree::hash_reader(&mut image).map_err(fsx::io_failure("hash generation helper"))?;
+    let found = MemberKind::File {
+        executable: mode & 0o111,
+        sha256,
+        group_other_write: 0,
+    };
+    if !crate::tree::matches(&found, expected) {
+        return Err(refused("differs from its generation inventory"));
+    }
+    Ok(Some(root.join(path)))
 }
 
 pub fn compiler_lease(executable: &Path) -> Result<Option<OwnedFd>> {

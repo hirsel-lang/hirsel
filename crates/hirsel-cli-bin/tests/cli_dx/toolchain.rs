@@ -244,6 +244,70 @@ fn toolchain_diagnostics_corpus() {
             generation.display()
         ),
     );
+
+    // The generation starts a CLI helper only as the executable regular file
+    // its authenticated inventory records; any other image never runs.
+    let canary = prefix.join("fleet-sim-ran");
+    let libexec = generation.join("libexec/hirsel");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&libexec)
+        .unwrap();
+    let helper = libexec.join("fleet_sim");
+    let place = |image: &str| {
+        let _ = fs::remove_file(&helper);
+        fs::write(&helper, image).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let recorded = format!("#!/bin/sh\ntouch '{}'\n", canary.display());
+    let inventory = serde_json::to_vec(&json!([{
+        "path": "libexec/hirsel/fleet_sim", "kind": "file", "executable": 0o100,
+        "sha256": hirsel_distribution::Digest::of(recorded.as_bytes()),
+    }]))
+    .unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(state.join("inventories"))
+        .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(state.join("inventories").join(format!("{digest}.json")))
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &inventory))
+        .unwrap();
+    let history = state.join(format!("generation-{key}.json"));
+    fs::remove_file(&history).unwrap();
+    write(
+        history,
+        json!({
+            "tag": tag, "archive": digest, "record": "32".repeat(32),
+            "inventory": hirsel_distribution::Digest::of(&inventory), "compiler_leases": true,
+        }),
+    );
+    let simulator = "fleet simulator: helper fleet_sim";
+    place(&format!("{recorded}# changed\n"));
+    refuse(
+        &installed,
+        &["fleet", "sim"],
+        format!("{simulator} differs from its generation inventory"),
+    );
+    fs::remove_file(&helper).unwrap();
+    refuse(
+        &installed,
+        &["fleet", "sim"],
+        format!("{simulator} is missing from its generation"),
+    );
+    assert!(!canary.exists(), "a refused helper ran");
+    place(&recorded);
+    let output = Command::new(&installed)
+        .current_dir(&app)
+        .args(["fleet", "sim"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(canary.exists(), "the recorded helper did not run");
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
