@@ -272,8 +272,16 @@ impl Toolchain {
                     checked(dir);
                     let mut facts = empty(limit);
                     let snapshot = BTreeSet::new();
-                    let result = project(&mut facts, product, check, id, Some(dir), &snapshot)
-                        .map(|()| facts.bytes);
+                    let result = project(
+                        &mut facts,
+                        product,
+                        check,
+                        id,
+                        Some(dir),
+                        &snapshot,
+                        &mut |_, _| {},
+                    )
+                    .map(|()| facts.bytes);
                     self.projections.insert(key, result);
                 },
             )

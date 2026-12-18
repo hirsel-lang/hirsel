@@ -15,8 +15,9 @@ use std::path::Path;
 
 mod inputs;
 mod report;
+use hirsel_core_check::diagnostics::{Diagnostic, verify};
 use inputs::{Manifests, Toolchain};
-use report::{report, unavailable};
+use report::{Probe, report, unavailable};
 
 type Files = BTreeMap<String, Vec<u8>>;
 type Inventory = BTreeMap<String, Files>;
@@ -326,6 +327,12 @@ pub fn run_request(
     out.write(&[tests])?;
     out.text(host)?;
     out.count(inventory.len())?;
+    let never = || false;
+    let mut budget = verify::Budget {
+        probes: 16,
+        obsolete: &never,
+        pass: verify::Pass::Candidates,
+    };
     for (directory, files) in &inventory {
         let dir = directory.as_str();
         let pinned = members
@@ -410,9 +417,16 @@ pub fn run_request(
             };
             checked(dir);
             let mut check = editor_cache::Check::default();
+            let base = request.clone();
             let product = driver
                 .check_for_workspace(request, &mut check)
                 .map_err(|e| e.to_string())?;
+            let mut probe = |product: &hirsel_core_check::CheckProduct, rows: &mut [Diagnostic]| {
+                for pass in [verify::Pass::Candidates, verify::Pass::Singles] {
+                    budget.pass = pass;
+                    let _ = driver.verify(&base, product, rows, None, &mut budget);
+                }
+            };
             let mut rows = empty(caps.output);
             let result = project(
                 &mut rows,
@@ -421,6 +435,7 @@ pub fn run_request(
                 &member.content.id.compiler_id(),
                 None,
                 &paths,
+                &mut probe,
             )
             .map(|()| rows.bytes);
             Ok(result)
@@ -794,6 +809,7 @@ fn project(
     owner: &hirsel_core_ids::PackageId,
     pin: Option<&str>,
     snapshot: &BTreeSet<String>,
+    probe: &mut Probe<'_>,
 ) -> Result<(), Refusal> {
     use hirsel_core_check::analysis::{self, Key};
     use hirsel_core_check::reachability::authority::card::{carried_names, names};
@@ -823,7 +839,7 @@ fn project(
         }
     };
     let mut rows = empty(out.limit);
-    report(product, &mut rows, &rename, snapshot)?;
+    report(product, &mut rows, &rename, snapshot, probe)?;
     out.count(rows.bytes.len())?;
     out.write(&rows.bytes)?;
     let references = analysis::member_references(product, check, owner);

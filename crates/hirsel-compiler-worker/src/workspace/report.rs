@@ -1,5 +1,6 @@
 use super::*;
-use hirsel_core_check::diagnostics::SecondaryRole;
+use hirsel_core_check::CheckProduct;
+use hirsel_core_check::diagnostics::{Diagnostic, Fix, SecondaryRole, apply, verify};
 use hirsel_core_resolve::Site;
 
 fn span(out: &mut Reply, file: &str, positions: [usize; 4]) -> Result<(), Refusal> {
@@ -28,6 +29,8 @@ pub(super) fn unavailable(out: &mut Reply, dir: &str, error: &str) -> Result<(),
     origin(&mut report, &format!("{dir}/{MANIFEST}"), 0, 0)?;
     report.count(0)?;
     report.optional(None)?;
+    report.count(0)?;
+    report.write(&[0])?;
     report.count(0)?;
     out.count(report.bytes.len())?;
     out.write(&report.bytes)?;
@@ -115,6 +118,7 @@ fn facts(
     out: &mut Reply,
     rename: &dyn Fn(&str) -> String,
     snapshot: &BTreeSet<String>,
+    rows: &[Diagnostic],
 ) -> Result<(), Refusal> {
     let mut origins = Origins {
         product,
@@ -122,8 +126,8 @@ fn facts(
         snapshot,
         sources: BTreeMap::new(),
     };
-    let rows = product.diagnostics.len() + product.resources.len() + product.incomplete.len();
-    out.count(rows)?;
+    out.count(rows.len())?;
+    let mut fixes = rows.iter().map(|row| row.fixes.as_slice());
     for row in &product.diagnostics {
         let (sites, comparison) = product.diagnostic_sites(row).map_err(internal)?;
         out.write(&[0])?;
@@ -143,12 +147,14 @@ fn facts(
         let data = serde_json::json!({"primary": primary, "rule": row.rule, "secondary": secondary,
             "comparison": comparison, "declared": row.declared, "required": row.required});
         out.optional(Some(&data.to_string()))?;
+        offers(out, rename, fixes.next().unwrap_or_default())?;
     }
     for row in &product.resources {
         out.write(&[2])?;
         origins.write(out, &row.primary)?;
         out.count(0)?;
         out.optional(None)?;
+        offers(out, rename, fixes.next().unwrap_or_default())?;
     }
     for gap in &product.incomplete {
         out.write(&[1])?;
@@ -162,6 +168,7 @@ fn facts(
         out.count(located)?;
         out.write(&causes.bytes)?;
         out.optional(None)?;
+        offers(out, rename, fixes.next().unwrap_or_default())?;
     }
     out.count(origins.sources.len())?;
     for (path, (package, text)) in &origins.sources {
@@ -174,19 +181,63 @@ fn facts(
     Ok(())
 }
 
+/// Each fix's edits as origins, its signature and probe verdict, then the
+/// sole clean fix of the row.
+fn offers(out: &mut Reply, rename: &dyn Fn(&str) -> String, fixes: &[Fix]) -> Result<(), Refusal> {
+    out.count(fixes.len())?;
+    for fix in fixes {
+        out.count(fix.edits.len())?;
+        for edit in &fix.edits {
+            origin(out, &rename(&edit.module), edit.span.start, edit.span.end)?;
+        }
+        out.optional(fix.signature.as_deref())?;
+        let Some(verdict) = &fix.verified else {
+            out.write(&[0])?;
+            continue;
+        };
+        out.write(&[1, u8::from(verdict.answered)])?;
+        out.count(verdict.introduced.len())?;
+        for row in &verdict.introduced {
+            out.text(row.rule.as_deref().unwrap_or_default())?;
+            out.text(&row.message)?;
+        }
+    }
+    let sole = apply::sole_clean(fixes);
+    match fixes
+        .iter()
+        .position(|fix| sole.is_some_and(|sole| std::ptr::eq(sole, fix)))
+    {
+        None => out.write(&[0]),
+        Some(index) => {
+            out.write(&[1])?;
+            out.write(&(index as u64).to_le_bytes())
+        }
+    }
+}
+
+/// Probes a member's rows in the editor's verification order.
+pub(super) type Probe<'a> = dyn FnMut(&CheckProduct, &mut [Diagnostic]) + 'a;
+
 pub(super) fn report(
-    product: &hirsel_core_check::CheckProduct,
+    product: &CheckProduct,
     out: &mut Reply,
     rename: &dyn Fn(&str) -> String,
     snapshot: &BTreeSet<String>,
+    probe: &mut Probe<'_>,
 ) -> Result<(), Refusal> {
     use hirsel_core_check::Applicability;
-    let mut diagnostics = product.machine_diagnostics().map_err(internal)?;
-    diagnostics.extend(product.machine_resources().map_err(internal)?);
-    diagnostics.extend(product.machine_incomplete().map_err(internal)?);
+    let mut diagnostics = verify::rows(product).map_err(internal)?;
+    probe(product, &mut diagnostics);
+    let refusals = product.diagnostics.len();
+    let gaps = refusals + product.incomplete.len();
+    diagnostics.truncate(gaps + product.resources.len());
+    let resources = diagnostics.split_off(gaps);
+    let incomplete = diagnostics.split_off(refusals);
+    diagnostics.extend(resources);
+    diagnostics.extend(incomplete);
     out.write(&0u64.to_le_bytes())?;
     out.count(diagnostics.len())?;
-    for row in diagnostics {
+    for row in &diagnostics {
         out.text(row.rule.as_deref().unwrap_or("workspace"))?;
         if let Some(primary) = &row.primary {
             let (path, positions) = crate::module::span(product, primary);
@@ -198,20 +249,20 @@ pub(super) fn report(
         out.optional(row.declared.as_deref())?;
         out.optional(row.required.as_deref())?;
         out.count(row.secondary.len())?;
-        for related in row.secondary {
+        for related in &row.secondary {
             let (path, positions) = crate::module::span(product, &related.site);
             span(out, path, positions)?;
             out.text(related.role.label())?;
         }
         out.count(row.fixes.len())?;
-        for fix in row.fixes {
+        for fix in &row.fixes {
             out.write(&[match fix.applicability {
                 Applicability::Safe => 0,
                 Applicability::Maybe => 1,
                 Applicability::Placeholder => 2,
             }])?;
             out.count(fix.edits.len())?;
-            for edit in fix.edits {
+            for edit in &fix.edits {
                 span(
                     out,
                     &edit.module,
@@ -223,5 +274,5 @@ pub(super) fn report(
             }
         }
     }
-    facts(product, out, rename, snapshot)
+    facts(product, out, rename, snapshot, &diagnostics)
 }
