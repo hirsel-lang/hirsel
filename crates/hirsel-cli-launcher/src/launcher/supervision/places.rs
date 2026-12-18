@@ -642,12 +642,12 @@ fn request_param(body: &[u8]) -> Option<Option<u64>> {
             field(&mut at)?;
             field(&mut at)?;
         }
-        2 | 5 | 14..=20 => field(&mut at)?,
+        5 | 14..=20 => field(&mut at)?,
         129 => {
             field(&mut at)?;
             word(&mut at)?;
         }
-        6 | 128 | 133 => {
+        2 | 6 | 128 | 133 => {
             field(&mut at)?;
             field(&mut at)?;
         }

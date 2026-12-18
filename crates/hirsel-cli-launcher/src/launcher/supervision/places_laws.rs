@@ -399,6 +399,8 @@ fn request_param_follows_each_request_kind() {
     let five = 5u64.to_le_bytes();
     let ensure = frame(&[&[1], &one, b"k", &two, b"sd", &five, &0u64.to_le_bytes()]);
     assert_eq!(request_param(&ensure), Some(Some(5)));
+    let remove = frame(&[&[2], &one, b"k", &41u64.to_le_bytes(), &[b'b'; 41], &five]);
+    assert_eq!(request_param(&remove), Some(Some(5)));
     let list = frame(&[&[3], &[1], &one, b"a", &two, &five]);
     assert_eq!(request_param(&list), Some(Some(5)));
     let retire_none = frame(&[&[7], &one, b"k", &[0], &five]);
