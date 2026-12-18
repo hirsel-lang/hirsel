@@ -23,6 +23,15 @@ def workspace(root, binding, digest):
     separation, entry and grants come from the captured documents in Direct.
     This subset admits direct member directories and direct source files.
     """
+    return _files(root, binding, digest, False)
+
+
+def standard_library(root, binding, digest):
+    """Capture the full explicitly supplied std package in manifest order."""
+    return _files(root, binding, digest, True)
+
+
+def _files(root, binding, digest, standard):
     files = {}
     remaining = 16 << 20  # Direct still checks the total request including its shell.
 
@@ -64,6 +73,20 @@ def workspace(root, binding, digest):
         directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         base = os.open(root, directory_flags)
         try:
+            if standard:
+                package = project("Package", read(base, "hirsel.hcfg", "hirsel.hcfg"))
+                for path, _ in package["sources"]:
+                    *parents, leaf = path.split("/")
+                    directory = os.dup(base)
+                    try:
+                        for part in parents:
+                            child = os.open(component(part), directory_flags, dir_fd=directory)
+                            os.close(directory)
+                            directory = child
+                        read(directory, path, leaf)
+                    finally:
+                        os.close(directory)
+                return files
             manifest = project("Workspace", read(base, "hirsel.hcfg", "hirsel.hcfg"))
             project("Lock", read(base, "hirsel.lock", "hirsel.lock"))
             for name in manifest["members"]:

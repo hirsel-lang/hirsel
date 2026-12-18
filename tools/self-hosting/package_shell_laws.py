@@ -1,4 +1,6 @@
-"""Private Direct package consumer. Pass a pinned compiler-cycle baseline state directory."""
+"""Direct package laws. Supply a pinned producer directory and optionally
+the std directory, P9 binding, P9 digest and frozen std capture digest.
+"""
 
 from hashlib import sha256
 from pathlib import Path
@@ -7,7 +9,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from package_capture import capture
+from package_capture import capture, standard_library
 from tools.compiler_cycle.producer import load_producer
 from tools.compiler_cycle.session import SessionV1Client, isolated_command
 
@@ -68,13 +70,18 @@ def change(path, before, after):
     return capture({**FILES, path: FILES[path].replace(before, after)})
 
 
-def exercise(compiler, kit):
+def exercise(compiler, kit, standard=None):
     shell, descriptor = kit
     cmd = isolated_command(compiler)
     client = SessionV1Client(cmd, cwd=str(compiler.parent), env={"LC_ALL": "C"})
 
-    def request(label, data, *, mode="standalone", pin=None, refuse=None, status=65, desc=descriptor):
+    def request(label, data, *, mode="standalone", pin=None, refuse=None, status=65, desc=descriptor,
+                library=None):
         args = ("--package", "app", pin or sha256(data).hexdigest())
+        if library is not None:
+            raw, std_pin = library
+            args += ("--std", str(len(raw)), std_pin)
+            data = raw + data
         if mode == "standalone":
             args += ("--shell", str(len(shell)), "--descriptor", desc)
             data = shell + data
@@ -89,8 +96,8 @@ def exercise(compiler, kit):
             assert not fresh.stderr and fresh.stdout == warm["body"]
         return warm
 
-    def execute(label, capture_bytes, expected):
-        reply = request(label, capture_bytes)
+    def execute(label, capture_bytes, expected, library=None):
+        reply = request(label, capture_bytes, library=library)
         with tempfile.TemporaryDirectory() as tmp:
             image = Path(tmp) / "program"
             image.write_bytes(reply["body"])
@@ -172,6 +179,25 @@ def exercise(compiler, kit):
         request("foreign file", capture({**FILES, "lib/extra.hirsel": b""}), refuse=b"unclaimed captured file")
         assert execute("restore", base, 41)["body"] == first["body"]
 
+        # MEM-24 pays the initial 288 bytes before entry. Only the limit
+        # changes on this warm transition. The start member must change.
+        bounded = dict(FILES)
+        bounded["app/entry.hirsel"] = b"""pub fn run() -> Result[(), Exit] {
+    let Ok(value) = (bound bytes 64 { 41u8 }) else { return Error(Exit(status: 42)) }
+    Error(Exit(status: value))
+}
+"""
+
+        def root(n):
+            build = f"    build: Some(Build(root_limit: Some({n}))),\n".encode()
+            return capture({**bounded, config: bounded[config].replace(b"    program:", build + b"    program:")})
+
+        request("below startup charge", root(287), refuse=b"below entry charge")
+        enough = execute("exact root", root(352), 41)
+        short = execute("one byte short", root(351), 42)
+        assert short["body"] != enough["body"] and short["meta"]["compile"]["compiled"] == 0
+        assert execute("restore root", root(352), 41)["body"] == enough["body"]
+
         # A disconnected member still binds the production lock. Its sources
         # and the application's test-only bindings never enter this program.
         wide = dict(FILES)
@@ -210,10 +236,44 @@ def exercise(compiler, kit):
         }), refuse=b"app/entry.hirsel")
         request("missing peer source", capture({p: b for p, b in wide.items() if p != "more-tools/util.hirsel"}),
                 refuse=b"missing captured file")
+        # Bind the actual toolchain under an alias in the selected closure.
+        # The disconnected edge already established the std row in the lock.
+        active = dict(wide)
+        active[config] = active[config].replace(b'        ("answer",', (
+            b'        ("toolkit", Toolchain(package: "std", major: 1, authority: [])),\n        ("answer",'))
+        active["hirsel.lock"] = active["hirsel.lock"].replace(
+            b'edges: ["local/math@1"]', b'edges: ["local/math@1", "std@1"]')
+        active["app/entry.hirsel"] = b"""pub fn run() -> Result[(), Exit] {
+    let digest = toolkit.sha256.hash(b"abc")
+    Error(Exit(status: digest[0]))
+}
+"""
+        data = capture(active)
+        request("missing std", data, refuse=b"missing frozen std@1")
+        request("wrong std digest", data, library=(b"x", "0" * 64), refuse=b"std capture digest")
+        if standard is not None:
+            lib, pin = standard
+            raw = capture(lib)
+            assert sha256(raw).hexdigest() == pin
+            request("unused std", base, library=(raw, pin), refuse=b"unused frozen std")
+            request("changed std", data, library=(raw + b"x", pin), refuse=b"std capture digest")
+            incomplete = capture({k: v for k, v in lib.items() if k != "sha256.hirsel"})
+            request("missing std file", data, library=(incomplete, sha256(incomplete).hexdigest()),
+                    refuse=b"missing captured file")
+            hashed = execute("aliased std", data, 0xba, (raw, pin))
+            assert execute("reuse std", data, 0xba, (raw, pin))["meta"]["checked"] == 0
+            broken = capture({**lib, "sha256.hirsel": lib["sha256.hirsel"] + b"\nfn bad() -> bool { 7u8 }\n"})
+            request("changed std body", data, library=(broken, sha256(broken).hexdigest()),
+                    refuse=b"std@1/sha256.hirsel")
+            assert execute("repair std", data, 0xba, (raw, pin))["body"] == hashed["body"]
     finally:
         client.close()
 
 
 if __name__ == "__main__":
     producer = load_producer(Path(sys.argv[1]))
-    exercise(producer["path"], producer["kit"])
+    standard = None
+    if len(sys.argv) > 2:
+        root, binding, projection_pin, std_pin = sys.argv[2:]
+        standard = standard_library(root, Path(binding), projection_pin), std_pin
+    exercise(producer["path"], producer["kit"], standard)
