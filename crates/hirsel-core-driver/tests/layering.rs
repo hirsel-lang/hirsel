@@ -457,10 +457,7 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                     | "hirsel-code-admission-host"
             ) && kind == Kind::Production
         }
-        _ if from == "hirsel-bundled" => matches!(
-            (to, kind),
-            ("hirsel-config-schema", Kind::Build) | ("hirsel-core-ids", Kind::Production)
-        ),
+        _ if from == "hirsel-bundled" => to == "hirsel-config-schema" && kind == Kind::Build,
         _ if to == "hirsel-bundled" => {
             from == "hirsel-core-driver" && matches!(kind, Kind::Production | Kind::Build)
                 || matches!(

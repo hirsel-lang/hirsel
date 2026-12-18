@@ -3,7 +3,15 @@
 use super::*;
 use crate::image::ImageInput;
 use hirsel_bundled::LibrarySource;
+use hirsel_core_ids::ComptimeEnvelope;
 use hirsel_core_resolve::ModuleSource;
+
+const STD_COMPTIME: ComptimeEnvelope = ComptimeEnvelope {
+    steps: hirsel_bundled::STD_COMPTIME_STEPS,
+    bytes: hirsel_bundled::STD_COMPTIME_BYTES,
+    activations: hirsel_bundled::STD_COMPTIME_ACTIVATIONS,
+    package_steps: hirsel_bundled::STD_COMPTIME_PACKAGE_STEPS,
+};
 
 /// The ordinary package-image mechanism accepts core today and core+std unchanged.
 /// Explicit source manifests use their content digest; bundled core has a build-time
@@ -35,7 +43,7 @@ impl PackageProduct {
     ) -> PackageManifest {
         PackageManifest {
             comptime: if name == "std" {
-                hirsel_bundled::STD_COMPTIME
+                STD_COMPTIME
             } else {
                 Default::default()
             },
@@ -383,7 +391,7 @@ fn bundled_std_selection(
 ) -> Option<Vec<LibrarySource>> {
     if input.package != package("std")
         || input.dependencies != [package("core")]
-        || input.comptime != hirsel_bundled::STD_COMPTIME
+        || input.comptime != STD_COMPTIME
     {
         return None;
     }
@@ -509,11 +517,11 @@ mod tests {
             true,
             vec![package("core")],
         );
-        manifest.comptime = hirsel_bundled::STD_COMPTIME;
+        manifest.comptime = STD_COMPTIME;
         manifest.sources[0].file = file.clone();
         assert!(bundled_std_selection(&manifest, hirsel_bundled::STD_SOURCES).is_some());
         std::fs::write(dir.path().join(path), text).unwrap();
-        let changed = hirsel_bundled::STD_COMPTIME.steps ^ 1;
+        let changed = STD_COMPTIME.steps ^ 1;
         std::fs::write(dir.path().join("hirsel.hcfg"), format!(
             "pkg_v1.Package(name: \"std\", version: \"1.0.0\", charge: ChargeV1, sources: [({path:?}, {name:?})], dependencies: [], comptime: Some(Comptime(steps: {changed})))"
         )).unwrap();

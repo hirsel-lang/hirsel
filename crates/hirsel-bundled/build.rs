@@ -225,7 +225,7 @@ fn main() {
     let std_manifest = hirsel_config_schema::std_package(&std_root)
         .unwrap_or_else(|error| panic!("{}: {error}", std_root.display()));
     let policy = std_manifest.comptime_envelope();
-    writeln!(generated, "pub const STD_COMPTIME: hirsel_core_ids::ComptimeEnvelope = hirsel_core_ids::ComptimeEnvelope {{ steps: {}, bytes: {}, activations: {}, package_steps: {} }};", policy.steps, policy.bytes, policy.activations, policy.package_steps).unwrap();
+    writeln!(generated, "pub const STD_COMPTIME_STEPS: u64 = {};\npub const STD_COMPTIME_BYTES: u64 = {};\npub const STD_COMPTIME_ACTIVATIONS: u32 = {};\npub const STD_COMPTIME_PACKAGE_STEPS: u64 = {};", policy.steps, policy.bytes, policy.activations, policy.package_steps).unwrap();
     let mut std_sources = std_manifest.sources;
     for (_, module) in &mut std_sources {
         *module = module.replace('.', "/");
