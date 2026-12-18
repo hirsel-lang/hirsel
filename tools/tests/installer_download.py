@@ -476,12 +476,16 @@ def mirror(run, partial, first, other):
     resume = reply(206, TAIL, interval)
     streamed(resume, "integrity checksum mismatch", stale)
     streamed(reply(206, TAIL[:-1] + bytes([TAIL[-1] ^ 1]), interval), "integrity checksum mismatch")
-    interrupted = "interrupted integrity truncated or invalid body"
+    interrupted = "interrupted integrity truncated body"
     streamed(reply(206, TAIL[:-1], interval, f"Content-Length: {len(TAIL)}", length=False), interrupted)
     assert partial.read_bytes() == BODY[:-1]
     check(reply(206, BODY[-1:], f"Content-Range: bytes {size-1}-{size-1}/{size}"), "accepted", None)
-    streamed(reply(200, chunks(BODY[:-1]), chunked, length=False), "interrupted integrity truncated body")
+    streamed(reply(200, chunks(BODY[:-1]), chunked, length=False), interrupted)
+    assert partial.read_bytes() == BODY[:-1]
     streamed(reply(200, chunks(BODY, b""), chunked, length=False), interrupted)
+    assert partial.read_bytes() == BODY
+    streamed(reply(200, chunks(PREFIX, b"Z\r\n"), chunked, length=False), "integrity invalid body framing", stale)
+    assert partial.read_bytes() == PREFIX
     streamed(reply(200, chunks(BODY, b"1\r\n!\r\n0\r\n\r\n"), chunked, length=False),
              "integrity body exceeds limit")
     check(reply(200, BODY), "accepted", b"")
