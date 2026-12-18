@@ -511,6 +511,8 @@ fn source_ok_meta(
     req_id: u64,
     diag: check.RevisionDiagnosis,
     code: native.Session,
+    with_reach: bool,
+    m: source.syntax.Module,
 ) -> String {
     let mut out = string.new()
     string.push(mut out, "{")
@@ -566,11 +568,20 @@ fn source_ok_meta(
     string.push(mut out, "],")
     json_key(mut out, "retained")
     sem_retained_json(mut out, diag.retained)
+    if with_reach {
+        if let Some(r) = view code.inputs.reach { reach_json(mut out, m, r) }
+    }
     string.push(mut out, "}")
     take out
 }
 
 fn source_err_meta(mode: String, req_id: u64, why: String, r: check.Retained) -> String {
+    let mut out = source_error_fields(mode, req_id, why, r)
+    string.push(mut out, "}")
+    take out
+}
+
+fn source_error_fields(mode: String, req_id: u64, why: String, r: check.Retained) -> String {
     let mut out = string.new()
     string.push(mut out, "{")
     json_key(mut out, "mode")
@@ -583,7 +594,6 @@ fn source_err_meta(mode: String, req_id: u64, why: String, r: check.Retained) ->
     string.push(mut out, ",")
     json_key(mut out, "retained")
     sem_retained_json(mut out, r)
-    string.push(mut out, "}")
     take out
 }
 
@@ -678,6 +688,219 @@ fn parse_request_header(line: String) -> Result[(String, u64, List[String]), Str
     Ok((clone(words[1]), payload_len, take extra))
 }
 
+// Private native session requests can supply a small, closed package graph.
+// --scope entry lost-or-dash, then --package id root, --bind from alias to,
+// --unit id module bytes. IDs and single-component modules are identifiers.
+// Only the explicit bindings and std are visible. Display names grant nothing.
+fn scope_part(s: String) -> bool {
+    let b = string.as_bytes(s)
+    if list.is_empty(b) || list.len(b) > 64 { return false }
+    for i in 0u64 .. list.len(b) {
+        let c = b[i]
+        if (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_' { continue }
+        if i == 0 || c < b'0' || c > b'9' { return false }
+    }
+    true
+}
+
+fn scope_row(packages: List[source.syntax.Package], id: String) -> Option[u32] {
+    for i in 2u64 .. list.len(packages) {
+        if packages[i].id == id { return Some(int.narrow(i)) }
+    }
+    None
+}
+
+type Scope {
+    packages: List[source.syntax.Package],
+    names: List[String],
+    owners: List[source.syntax.Owner],
+    ends: List[u64]
+}
+
+fn scope_args(args: List[String], total: u64) -> Option[Scope] {
+    if list.len(args) < 3 || list.len(args) > 512 { return None }
+    let mut packages = check.toolchain()
+    let mut i = 3u64
+    while i + 2 < list.len(args) && args[i] == "--package" {
+        let id = view args[i + 1]
+        let root = view args[i + 2]
+        if !scope_part(id) || !scope_part(root) || id == "core" || id == "std"
+            || scope_row(packages, id) != None { return None }
+        let bound = source.syntax.Binding(alias: "std", package: check.STD_PACKAGE)
+        list.push(mut packages, source.syntax.Package(id: clone(id), root: clone(root), aliases: [bound]))
+        i += 3
+    }
+    while i + 3 < list.len(args) && args[i] == "--bind" {
+        let p: u64 = int.widen(scope_row(packages, args[i + 1])?)
+        let alias = view args[i + 2]
+        let target = scope_row(packages, args[i + 3])?
+        if !scope_part(alias) || alias == "core" || p == int.widen(target) { return None }
+        for b in packages[p].aliases {
+            if b.alias == alias { return None }
+        }
+        list.push(mut packages[p].aliases, source.syntax.Binding(alias: clone(alias), package: target))
+        i += 4
+    }
+    let mut names: List[String] = list.new()
+    let mut owners: List[source.syntax.Owner] = list.new()
+    let mut ends: List[u64] = list.new()
+    let mut end = 0u64
+    while i + 3 < list.len(args) && args[i] == "--unit" {
+        let id = view args[i + 1]
+        let p = scope_row(packages, id)?
+        let path = view args[i + 2]
+        let n = parse_u64(args[i + 3], MAX_REQUEST_BYTES)?
+        if n == 0 || n > total - end || !scope_part(path) { return None }
+        let label = "\(id).\(path)"
+        for name in names {
+            if name == label { return None }
+        }
+        end += n
+        list.push(mut ends, end)
+        list.push(mut names, take label)
+        list.push(mut owners, source.syntax.Owner(package: p, module: [clone(path)]))
+        i += 4
+    }
+    if i != list.len(args) || end != total || list.is_empty(names) { return None }
+    for p in 2u64 .. list.len(packages) {
+        let mut found = false
+        for o in owners {
+            if int.widen(o.package) == p && o.module[0] == packages[p].root { found = true }
+        }
+        if !found { return None }
+    }
+    Some(Scope(packages: take packages, names: take names, owners: take owners, ends: take ends))
+}
+
+fn scope_function(m: source.syntax.Module, name: String) -> Option[u32] {
+    for i in 0u64 .. list.len(m.functions) {
+        let f = m.functions[i]
+        let u = view m.units[int.widen(f.unit)]
+        if u.package > check.STD_PACKAGE && f.generics.len == 0
+            && "\(u.name).\(check.token_text(m, f.name))" == name {
+            return Some(int.narrow(i))
+        }
+    }
+    None
+}
+
+fn scope_ids(mut out: String, ids: List[u32]) {
+    string.push(mut out, "[")
+    for i in 0u64 .. list.len(ids) {
+        if i > 0 { string.push(mut out, ",") }
+        string.push(mut out, "\(ids[i])")
+    }
+    string.push(mut out, "]")
+}
+
+// These are observations of the successful native transaction, including
+// discovery replay separately from reusing a member after lowering it.
+fn reach_json(mut out: String, m: source.syntax.Module, r: native.Reach) {
+    string.push(mut out, ",\"reach\":{\"root\":\(r.root),\"units\":[")
+    for i in 0u64 .. list.len(m.units) {
+        if i > 0 { string.push(mut out, ",") }
+        let u = view m.units[i]
+        let p = view m.packages[int.widen(u.package)]
+        string.push(mut out, "{\"package\":")
+        json_quoted(mut out, p.id)
+        string.push(mut out, ",\"root\":")
+        json_quoted(mut out, p.root)
+        string.push(mut out, ",\"path\":[")
+        for j in 0u64 .. list.len(u.module) {
+            if j > 0 { string.push(mut out, ",") }
+            json_quoted(mut out, u.module[j])
+        }
+        string.push(mut out, "]}")
+    }
+    string.push(mut out, "],\"declarations\":[")
+    for i in 0u64 .. list.len(r.declarations) {
+        if i > 0 { string.push(mut out, ",") }
+        let d = view r.declarations[i]
+        string.push(mut out, "{\"id\":\(d.id),\"unit\":\(d.unit),\"name\":")
+        json_quoted(mut out, d.name)
+        string.push(mut out, ",\"specialized\":\(d.specialized),\"available\":\(d.available),\"checked\":\(d.checked)}")
+    }
+    string.push(mut out, "],\"members\":[")
+    for i in 0u64 .. list.len(r.members) {
+        if i > 0 { string.push(mut out, ",") }
+        let d = view r.members[i]
+        string.push(mut out, "{\"id\":\(d.id),\"definition\":")
+        match view d.definition {
+            native.Named(unit: u, name: n) => {
+                string.push(mut out, "{\"unit\":")
+                json_quoted(mut out, u)
+                string.push(mut out, ",\"name\":")
+                json_quoted(mut out, n)
+                string.push(mut out, "}")
+            }
+            native.Lifted(k) => string.push(mut out, "{\"lifted\":\(k)}"),
+            native.Helper(action: a, ty: t) => string.push(mut out, "{\"action\":\(a),\"ty\":\(t)}"),
+            native.EntryWrapper => json_quoted(mut out, "entry"),
+        }
+        string.push(mut out, ",\"reused\":\(d.reused),\"replayed\":\(d.replayed),\"start\":\(d.start),\"cells\":\(d.cells),\"edges\":")
+        scope_ids(mut out, d.edges)
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "],\"link\":[")
+    for i in 0u64 .. 8 {
+        if i > 0 { string.push(mut out, ",") }
+        string.push(mut out, "\(r.link[i])")
+    }
+    string.push(mut out, "]}")
+}
+
+fn scope_error(rs: ResidentSession, status: u8, why: String) -> Reply {
+    Reply(status: status, meta: source_err_meta("native", rs.requests, why, check.retained(rs.sem)),
+        body: string.into_bytes("\(why)\n"))
+}
+
+fn scope_native(mut rs: ResidentSession, args: List[String], take raw: Bytes) -> Reply {
+    let Some(take scope) = scope_args(args, list.len(raw)) else {
+        return scope_error(rs, 64, "invalid native scope")
+    }
+    let Scope(packages: take packages, names: take names, owners: take owners, ends: take ends) = take scope
+    let mut m = match check.read_graph(take raw, names, owners, ends, take packages, MAX_REQUEST_BYTES) {
+        Ok(take m) => m,
+        Error(_) => return scope_error(rs, 65, "invalid scoped source"),
+    }
+    // Select only supplied declarations, before checking adds any instances.
+    let Some(root) = scope_function(m, args[1]) else {
+        return scope_error(rs, 64, "unknown entry")
+    }
+    let lost = scope_function(m, args[2])
+    if args[2] != "-" && lost == None {
+        return scope_error(rs, 64, "unknown withheld body")
+    }
+    let mut sem = clone(rs.sem)
+    let (checked, diag) = match check.check_session(mut sem, mut m) {
+        Ok(take x) => x,
+        Error(r) => {
+            let at = position(m.source, m.units, int.widen(r.span.start))
+            return scope_error(rs, 65, "\(at): \(r.message)")
+        }
+    }
+    let mut c = take checked
+    let sig = view c.signatures[int.widen(root)]
+    if !list.is_empty(sig.params) || sig.result != types.I64 {
+        return scope_error(rs, 64, "expected a no-argument i64 entry")
+    }
+    c.entry = Some(root)
+    let body = match native.scoped_executable(mut rs.code, m, c, diag, lost) {
+        Ok(take b) => b,
+        Error(f) => {
+            let mut meta = source_error_fields("native", rs.requests, f.reason, check.retained(rs.sem))
+            if let Some(id) = f.missing {
+                string.push(mut meta, ",\"missing\":\(id),\"pending\":")
+                scope_ids(mut meta, f.pending)
+            }
+            string.push(mut meta, "}")
+            return Reply(status: 70, meta: take meta, body: string.into_bytes("\(f.reason)\n"))
+        }
+    }
+    rs.sem = take sem
+    Reply(status: 0, meta: source_ok_meta("native", rs.requests, diag, rs.code, true, m), body: take body)
+}
+
 fn handle_source(
     mut rs: ResidentSession,
     mode: String,
@@ -725,7 +948,7 @@ fn handle_source(
             )
         }
     }
-    Reply(status: 0, meta: source_ok_meta(mode, req_id, diag, rs.code), body: take body)
+    Reply(status: 0, meta: source_ok_meta(mode, req_id, diag, rs.code, false, req.module), body: take body)
 }
 
 /// Handle one framed resident request against `rs`, preserving session state on refusal.
@@ -749,6 +972,9 @@ pub fn handle_request(mut rs: ResidentSession, header: String, take payload: Byt
             meta: plain_err_meta(mode, req_id, why),
             body: string.into_bytes("\(why)\n"),
         )
+    }
+    if mode == "native" && !list.is_empty(extra) && extra[0] == "--scope" {
+        return scope_native(mut rs, extra, take payload)
     }
     if is_source_mode(mode) {
         return handle_source(mut rs, mode, extra, take payload)
