@@ -17,7 +17,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "core/tools"))
 from scratch_xdg import scratch_xdg  # noqa: E402
 
-FIXTURE = ROOT / "tools/tests/fixtures/command-laws"
 CHILD_MARK = b"\x01request-child\n"
 
 
@@ -458,8 +457,15 @@ def main() -> int:
     all_cases = ["models", "refusals", "libraries", "report_killed", "report_cached", "http_assets", "registry", "panic_trace"]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, required=True)
+    parser.add_argument("--tool", type=Path, default=os.environ.get("HIRSEL_COMMAND_LAWS_TOOL"))
     parser.add_argument("--case", action="append", choices=all_cases)
     args = parser.parse_args()
+    if args.tool is None:
+        parser.error("missing --tool or HIRSEL_COMMAND_LAWS_TOOL")
+    tool_path = Path(resolve_input(str(args.tool)))
+    if not tool_path.is_file() or not os.access(tool_path, os.X_OK):
+        raise SystemExit(f"command_laws: missing or non-executable tool {tool_path}")
+    tool = str(tool_path)
     compiler = str(args.compiler.resolve())
     base_env = dict(os.environ)
     runtime = resolve_input(base_env["HIRSEL_CORE_RT_ARCHIVE"])
@@ -469,27 +475,12 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="hirsel-command-laws-") as tmp:
         work = Path(tmp)
-        build_env = base_env | scratch_xdg(work / "tool-cache", work / "tool-state")
-        (work / "tool-packages").mkdir()
-        tool = str(work / "command-laws")
-        law_src = work / "law"
-        shutil.copytree(FIXTURE, law_src, copy_function=shutil.copyfile)
-        build_cmd = [
-            compiler, "build", str(law_src), "--backend", "cranelift",
-            "--package-store", str(work / "tool-packages"),
-            "--code-store", str(work / "tool-code-store"),
-            "--libraries", libraries, "--runtime", runtime,
-            "-o", tool,
-        ]
-        if "HIRSEL_CORE_RT_CONTAINED_ARCHIVE" in base_env:
-            build_cmd += ["--contained-runtime", resolve_input(base_env["HIRSEL_CORE_RT_CONTAINED_ARCHIVE"])]
-        run_checked(build_cmd, cwd=ROOT, env=build_env)
 
         def law(*law_args: str, stdin: str | None = None) -> str:
-            return run_checked([tool, *law_args], env=build_env, stdin=stdin)
+            return run_checked([tool, *law_args], env={}, stdin=stdin)
 
         def law_bytes(*law_args: str, stdin: bytes | None = None) -> None:
-            run_checked_bytes([tool, *law_args], env=build_env, stdin=stdin)
+            run_checked_bytes([tool, *law_args], env={}, stdin=stdin)
 
         def make_host(name: str) -> Host:
             return Host(work / name, compiler, runtime, record_runtime, libraries, base_env)

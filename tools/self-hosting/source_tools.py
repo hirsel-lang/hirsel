@@ -18,7 +18,13 @@ READER = "hirsel-read-source"
 BINDER = "hirsel-pin-source"
 PACKAGE_CODEC = "package-codec-law"
 PACKAGE_CODEC_DIR = Path("tools/tests/fixtures/package-codec")
-TOOLS = (READER, BINDER, PACKAGE_CODEC)
+COMMAND_LAWS = "command-laws-law"
+COMMAND_LAWS_DIR = Path("tools/tests/fixtures/command-laws")
+FIXTURE_PACKAGES: dict[str, tuple[Path, str]] = {
+    PACKAGE_CODEC: (PACKAGE_CODEC_DIR, "package-codec"),
+    COMMAND_LAWS: (COMMAND_LAWS_DIR, "command-laws"),
+}
+TOOLS = (READER, BINDER, *FIXTURE_PACKAGES)
 TOOL_LIMIT = 16 << 20
 RECEIPT_VERSION = "hirsel-source-tool-v1"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -92,11 +98,13 @@ def inputs_fingerprint(root: Path = ROOT, tool: str = READER) -> str:
     h.update(f"hirsel.source-tool.inputs.v1\0{tool}\0".encode("ascii"))
     _hash_tree(h, root / "compiler", "compiler")
     _hash_tree(h, root / "core/std", "std")
-    if tool == PACKAGE_CODEC:
-        pkg_dir = root / PACKAGE_CODEC_DIR
+    fixture = FIXTURE_PACKAGES.get(tool)
+    if fixture is not None:
+        pkg_rel, label = fixture
+        pkg_dir = root / pkg_rel
         if pkg_dir.is_symlink():
-            raise Refused(f"symlinked {PACKAGE_CODEC} source tree: {pkg_dir}")
-        _hash_tree(h, pkg_dir, "package-codec")
+            raise Refused(f"symlinked {tool} source tree: {pkg_dir}")
+        _hash_tree(h, pkg_dir, label)
     return h.hexdigest()
 
 
@@ -298,9 +306,7 @@ def build_all(root: Path = ROOT, *, cache_root: Path | None = None) -> dict[str,
 
     compiler_manifest, _ = read_sources(root / "compiler")
     compiler_hex = compiler_manifest["manifest_sha256"]
-    reader_inputs = inputs_fingerprint(root, READER)
-    binder_inputs = inputs_fingerprint(root, BINDER)
-    codec_inputs = inputs_fingerprint(root, PACKAGE_CODEC)
+    expected_inputs = {name: inputs_fingerprint(root, name) for name in TOOLS}
 
     with NativeBuildCache.open(cache_root) as cache, tempfile.TemporaryDirectory(prefix="hirsel-source-tools-") as tmp:
         work = Path(tmp)
@@ -331,34 +337,39 @@ def build_all(root: Path = ROOT, *, cache_root: Path | None = None) -> dict[str,
 
         def emit_reader(_seed: dict, _units: list[tuple[str, bytes]], _work: Path) -> bytes:
             driver, _ = ensure_driver()
-            return _build_package(root, loaded["kit"], driver, root / "compiler", READER, READER, reader_inputs)
+            return _build_package(
+                root, loaded["kit"], driver, root / "compiler", READER, READER, expected_inputs[READER]
+            )
 
         def emit_binder(_seed: dict, _units: list[tuple[str, bytes]], build_work: Path) -> bytes:
             driver, driver_digest = ensure_driver()
-            return _build_binder(root, loaded["kit"], driver, driver_digest, build_work, binder_inputs)
+            return _build_binder(root, loaded["kit"], driver, driver_digest, build_work, expected_inputs[BINDER])
 
-        def emit_codec(_seed: dict, _units: list[tuple[str, bytes]], _work: Path) -> bytes:
-            driver, _ = ensure_driver()
-            return _build_package(
-                root, loaded["kit"], driver, root / PACKAGE_CODEC_DIR, ".", PACKAGE_CODEC, codec_inputs
+        def build_fixture(name: str, pkg_rel: Path):
+            def emit(_seed: dict, _units: list[tuple[str, bytes]], _work: Path) -> bytes:
+                driver, _ = ensure_driver()
+                return _build_package(
+                    root, loaded["kit"], driver, root / pkg_rel, ".", name, expected_inputs[name]
+                )
+            return emit
+
+        results = {
+            READER: cache.build_component(tool_spec(READER, expected_inputs[READER]), producer=loaded, builder=emit_reader),
+            BINDER: cache.build_component(tool_spec(BINDER, expected_inputs[BINDER]), producer=loaded, builder=emit_binder),
+        }
+        for name, (pkg_rel, _label) in FIXTURE_PACKAGES.items():
+            results[name] = cache.build_component(
+                tool_spec(name, expected_inputs[name]), producer=loaded, builder=build_fixture(name, pkg_rel)
             )
 
-        reader_res = cache.build_component(tool_spec(READER, reader_inputs), producer=loaded, builder=emit_reader)
-        binder_res = cache.build_component(tool_spec(BINDER, binder_inputs), producer=loaded, builder=emit_binder)
-        codec_res = cache.build_component(tool_spec(PACKAGE_CODEC, codec_inputs), producer=loaded, builder=emit_codec)
-
-    for role, expected, res in (
-        (READER, reader_inputs, reader_res),
-        (BINDER, binder_inputs, binder_res),
-        (PACKAGE_CODEC, codec_inputs, codec_res),
-    ):
-        if inputs_fingerprint(root, role) != expected:
+    for role in TOOLS:
+        res = results[role]
+        if inputs_fingerprint(root, role) != expected_inputs[role]:
             raise Refused(f"{role} inputs changed during lookup")
         validate_binary(res.data, role=role, expected_sha256=res.digest, require_abi=True)
     return {
-        READER: (reader_res.data, reader_res.digest, reader_inputs, reader_res.hit),
-        BINDER: (binder_res.data, binder_res.digest, binder_inputs, binder_res.hit),
-        PACKAGE_CODEC: (codec_res.data, codec_res.digest, codec_inputs, codec_res.hit),
+        role: (results[role].data, results[role].digest, expected_inputs[role], results[role].hit)
+        for role in TOOLS
     }
 
 
@@ -483,6 +494,27 @@ def verify(root: Path = ROOT, *, cache_root: Path | None = None) -> dict[str, di
         bad_seed = subprocess.run([codec_path, "first", "not-a-seed"], env={}, capture_output=True)
         if bad_seed.returncode == 0:
             raise SystemExit(f"{PACKAGE_CODEC} accepted invalid seed")
+
+        cmd_laws_path = work / COMMAND_LAWS
+        atomic_write_bytes(cmd_laws_path, results[COMMAND_LAWS][0], mode=0o500)
+        manifest = subprocess.run([cmd_laws_path, "model-manifest"], env={}, capture_output=True)
+        if manifest.returncode != 0 or manifest.stderr or b"std" not in manifest.stdout:
+            raise SystemExit(f"{COMMAND_LAWS} model-manifest failed: rc={manifest.returncode} err={manifest.stderr!r}")
+        refusals = subprocess.run([cmd_laws_path, "refusal-list"], env={}, capture_output=True)
+        if refusals.returncode != 0 or refusals.stderr or len(refusals.stdout.decode("utf-8").splitlines()) != 13:
+            raise SystemExit(f"{COMMAND_LAWS} refusal-list failed: rc={refusals.returncode} err={refusals.stderr!r}")
+        preloads = "".join(f'<link rel="modulepreload" href="/m{i}.js">' for i in range(8))
+        imports = ",".join(f'"m{i}":"/m{i}.js"' for i in range(8))
+        valid_html = f'{preloads}<script type="importmap">{{"imports":{{{imports}}}}}</script>'.encode("utf-8")
+        bad_html = f'{preloads}<script type="importmap">{{"imports":{{"m0":"/m0.js",bad}}}}</script>'.encode("utf-8")
+        want_urls = [f"/m{i}.js" for i in range(8)]
+        for step, html, expect_ok in (("valid-1", valid_html, True), ("bad", bad_html, False), ("valid-2", valid_html, True)):
+            check = subprocess.run([cmd_laws_path, "assets-check-html", "root"], input=html, env={}, capture_output=True)
+            if expect_ok:
+                if check.returncode != 0 or check.stderr or check.stdout.decode("utf-8").splitlines() != want_urls:
+                    raise SystemExit(f"{COMMAND_LAWS} importmap {step} failed: rc={check.returncode} out={check.stdout!r} err={check.stderr!r}")
+            elif check.returncode == 0:
+                raise SystemExit(f"{COMMAND_LAWS} accepted invalid importmap JSON")
 
     return {
         name: {"bytes": len(data), "sha256": digest, "hit": hit}

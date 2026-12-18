@@ -190,6 +190,8 @@ class BuckClient(ClientCheckout):
         (self.root / 'compiler/hirsel-pin-source/main.hirsel').write_text('pub fn main() {}\n')
         (self.root / 'tools/tests/fixtures/package-codec').mkdir(parents=True)
         (self.root / 'tools/tests/fixtures/package-codec/main.hirsel').write_text('pub fn main() {}\n')
+        (self.root / 'tools/tests/fixtures/command-laws').mkdir(parents=True)
+        (self.root / 'tools/tests/fixtures/command-laws/main.hirsel').write_text('pub fn main() {}\n')
         (self.root / 'core/std').mkdir(parents=True)
         (self.root / 'core/std/sha256.hirsel').write_text('pub fn hash() {}\n')
 
@@ -200,6 +202,7 @@ class BuckClient(ClientCheckout):
             reader_in = source_tools.inputs_fingerprint(self.root, source_tools.READER)
             binder_in = source_tools.inputs_fingerprint(self.root, source_tools.BINDER)
             codec_in = source_tools.inputs_fingerprint(self.root, source_tools.PACKAGE_CODEC)
+            cmd_laws_in = source_tools.inputs_fingerprint(self.root, source_tools.COMMAND_LAWS)
         finally:
             sys.path.pop(0)
 
@@ -241,51 +244,58 @@ class BuckClient(ClientCheckout):
         self.assertIn('missing package-codec-law artifact', refused.stderr)
         self.assertFalse(self.called.exists())
 
+        # Half-staged (missing command-laws-law) is refused.
+        write_pair('package-codec-law', elf, codec_in)
+        refused = self.run_client('build', '//:core-command-laws')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('missing command-laws-law artifact', refused.stderr)
+        self.assertFalse(self.called.exists())
+
         # Bogus receipt is refused.
-        write_pair('package-codec-law', elf, codec_in, receipt_override=b'bogus\n')
-        refused = self.run_client('build', '//:core-package-codec')
+        write_pair('command-laws-law', elf, cmd_laws_in, receipt_override=b'bogus\n')
+        refused = self.run_client('build', '//:core-command-laws')
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('malformed source tool receipt', refused.stderr)
         self.assertFalse(self.called.exists())
 
         # Stale inputs digest is refused.
-        write_pair('package-codec-law', elf, '0' * 64)
-        refused = self.run_client('build', '//:core-package-codec')
+        write_pair('command-laws-law', elf, '0' * 64)
+        refused = self.run_client('build', '//:core-command-laws')
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('stale source tool receipt', refused.stderr)
         self.assertFalse(self.called.exists())
 
         # Mismatched binary digest is refused.
-        write_pair('package-codec-law', elf, codec_in)
-        (tc / 'package-codec-law').chmod(0o644)
-        (tc / 'package-codec-law').write_bytes(elf + b'!')
-        refused = self.run_client('build', '//:core-package-codec')
+        write_pair('command-laws-law', elf, cmd_laws_in)
+        (tc / 'command-laws-law').chmod(0o644)
+        (tc / 'command-laws-law').write_bytes(elf + b'!')
+        refused = self.run_client('build', '//:core-command-laws')
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('differs from receipt', refused.stderr)
         self.assertFalse(self.called.exists())
 
         # Non-ELF binary with matching digest is refused.
-        write_pair('package-codec-law', b'#!/bin/sh\n' + b'0' * 64, codec_in)
-        refused = self.run_client('build', '//:core-package-codec')
+        write_pair('command-laws-law', b'#!/bin/sh\n' + b'0' * 64, cmd_laws_in)
+        refused = self.run_client('build', '//:core-command-laws')
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('expected an x86-64 ELF executable', refused.stderr)
         self.assertFalse(self.called.exists())
 
         # Symlinked binary is refused.
-        other = self.root / 'elsewhere-codec'
+        other = self.root / 'elsewhere-command-laws'
         other.write_bytes(elf)
-        write_pair('package-codec-law', elf, codec_in)
-        (tc / 'package-codec-law').unlink()
-        (tc / 'package-codec-law').symlink_to(other)
-        refused = self.run_client('build', '//:core-package-codec')
+        write_pair('command-laws-law', elf, cmd_laws_in)
+        (tc / 'command-laws-law').unlink()
+        (tc / 'command-laws-law').symlink_to(other)
+        refused = self.run_client('build', '//:core-command-laws')
         self.assertNotEqual(refused.returncode, 0)
-        self.assertIn('symlinked package-codec-law artifact', refused.stderr)
+        self.assertIn('symlinked command-laws-law artifact', refused.stderr)
         self.assertFalse(self.called.exists())
 
-        # Valid triple passes through to Buck.
-        write_pair('package-codec-law', elf, codec_in)
+        # Valid quadruple passes through to Buck.
+        write_pair('command-laws-law', elf, cmd_laws_in)
         self.assertEqual(hashlib.sha256((tc / 'hirsel-read-source').read_bytes()).hexdigest(), elf_hex)
-        ok = self.run_client('build', '//:core-package-codec')
+        ok = self.run_client('build', '//:core-command-laws')
         self.assertEqual(ok.returncode, 17, ok.stderr)
         self.assertTrue(self.called.exists())
 

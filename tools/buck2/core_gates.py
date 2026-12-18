@@ -221,6 +221,7 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                             files_env={
                                 "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
                                 "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
+                                "HIRSEL_COMMAND_LAWS_TOOL": "toolchains//:command-laws-law",
                                 "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
                                 "HIRSEL_PROF_IMAGE_HELPER": "//:toolchain-helpers[prof-image]",
                                 "HIRSEL_PANIC_FIXTURE": "//:panic-fixture",
@@ -229,8 +230,7 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                                 "HIRSEL_PANIC_LONG_ID": "//:panic-long-id",
                             },
                             data=Raw('glob(["core/core/**", "core/std/**", "core/vendor/**", '
-                                     '"core/programs/runner/**", "core/programs/store/**", "core/programs/claim_rule/**", '
-                                     '"tools/tests/fixtures/command-laws/**"]) + '
+                                     '"core/programs/runner/**", "core/programs/store/**", "core/programs/claim_rule/**"]) + '
                                      '["core/tools/http_assets.py", "core/tools/http_assets_js.py"]')))
     # The compiler workspace laws (source, source-laws, read-source, format, core-diag, registry-check).
     compiler_members = [
