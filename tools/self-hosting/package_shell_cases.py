@@ -231,9 +231,72 @@ def dir_build_cases(request, files_base):
         assert r_sub.returncode == 41 and (w / "sub/note.txt").read_bytes() == b"ok", r_sub
     request("standalone malformed dir refused", make(b'Dir("")'), refuse=b"invalid directory grant")
     request("standalone malformed readonly dir refused", make(b'ReadOnlyDir("")'), refuse=b"invalid directory grant")
+    request("standalone malformed installed dir refused", make(b'InstalledDir("/abs")'), refuse=b"invalid directory grant")
     request("standalone duplicate dir refused", make(b'Dir("."), Dir(".")'), refuse=b"duplicate directory grant")
     request("standalone conflated dir + readonly refused", make(b'Dir("."), ReadOnlyDir(".")'),
             refuse=b"duplicate directory grant")
+    request("standalone conflated dir + installed refused", make(b'Dir("."), InstalledDir(".")'),
+            refuse=b"duplicate directory grant")
     request("standalone undeclared dir param refused", capture({**files_base, "app/entry.hirsel": probe}),
             refuse=b"do not match declared stream grants")
+
+    # Standalone Dir(".") + InstalledDir("std@1") keeps the installed root distinct from cwd,
+    # opens it read-only, and refuses missing/symlinked installed paths before main (status 103).
+    inst_probe = (
+        b"pub fn run(work: Dir, tools: Dir) -> Result[(), Exit] waits {\n"
+        b'    let Ok(mut f) = host.open(tools, "hello.txt", Read) else { return Error(Exit(status: 50)) }\n'
+        b"    let mut buf: Bytes = list.with_capacity(16)\n"
+        b"    let Ok(n) = host.read(mut f, mut buf) else { return Error(Exit(status: 51)) }\n"
+        b"    drop(take f)\n"
+        b'    if list.slice(buf, 0, n) != b"hi" { return Error(Exit(status: 52)) }\n'
+        b'    let Error(_) = host.open(tools, "deny.txt", Write) else { return Error(Exit(status: 53)) }\n'
+        b'    let Ok(mut w) = host.open(work, "note.txt", Write) else { return Error(Exit(status: 54)) }\n'
+        b'    let _ = host.write(mut w, b"ok")\n'
+        b"    drop(take w)\n"
+        b"    Error(Exit(status: 41))\n"
+        b"}\n"
+    )
+    inst_img = request("standalone dir + installed dir build", capture({
+        **files_base,
+        config: files_base[config].replace(b"grants: Some([])", b'grants: Some([Dir("."), InstalledDir("std@1")])'),
+        "app/entry.hirsel": inst_probe,
+    }))["body"]
+
+    def run_installed(image, instdir, workdir):
+        exe = instdir / "program"
+        if exe.exists():
+            exe.unlink()
+        exe.write_bytes(image)
+        exe.chmod(0o500)
+        return subprocess.run([
+            "bwrap", "--unshare-all", "--clearenv", "--die-with-parent", "--new-session",
+            "--proc", "/proc",
+            "--bind", str(instdir), "/install", "--bind", str(workdir), "/work", "--chdir", "/work",
+            "--setenv", "HOME", "/work", "--setenv", "TMPDIR", "/work", "--setenv", "LC_ALL", "C",
+            "--ro-bind", "/usr/lib", "/usr/lib", "--ro-bind", "/lib", "/lib",
+            "--ro-bind", "/lib64", "/lib64", "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",
+            "--", "/install/program",
+        ], capture_output=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        base_dir = Path(tmp)
+        inst = base_dir / "install"
+        work = base_dir / "work"
+        inst.mkdir()
+        work.mkdir()
+        r_miss = run_installed(inst_img, inst, work)
+        assert r_miss.returncode == 103 and b"not started: installed directory grant `std@1`" in r_miss.stderr, r_miss
+        outside = base_dir / "outside"
+        outside.mkdir()
+        (outside / "hello.txt").write_bytes(b"hi")
+        (inst / "std@1").symlink_to(outside)
+        r_sym = run_installed(inst_img, inst, work)
+        assert r_sym.returncode == 103 and b"leaves the installation through a symbolic link" in r_sym.stderr, r_sym
+        (inst / "std@1").unlink()
+        (inst / "std@1").mkdir()
+        (inst / "std@1" / "hello.txt").write_bytes(b"hi")
+        r_ok = run_installed(inst_img, inst, work)
+        assert r_ok.returncode == 41 and (work / "note.txt").read_bytes() == b"ok", r_ok
+        assert not (inst / "std@1" / "deny.txt").exists()
+
 

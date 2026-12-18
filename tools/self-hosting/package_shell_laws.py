@@ -231,8 +231,8 @@ def exercise(compiler, kit, standard=None):
         assert switched["meta"]["checked"] == 2
         default = change("app/hirsel.hcfg", b'module: Some("app.start"), function: Some("run"), ', b'')
         assert execute("default", default, 38)["meta"]["checked"] == 2
-        request("authority", change("app/hirsel.hcfg", b"authority: []", b"authority: [Stdout]"),
-                refuse=b"nonempty Path authority")
+        request("authority", change("app/hirsel.hcfg", b"authority: []", b"authority: [Net]"),
+                refuse=b"unsupported member capability")
         request("grant", change("app/hirsel.hcfg", b"grants: Some([])", b"grants: Some([Stdout])"),
                 refuse=b"do not match declared stream grants")
         request("missing entry", change("app/hirsel.hcfg", b'"run"', b'"missing"'), refuse=b"missing program entry")
@@ -376,7 +376,11 @@ def exercise(compiler, kit, standard=None):
                 refuse=b"invalid directory grant")
         installed = {**wide, sibling: wide[sibling].replace(b'Dir(".")', b'Dir("."), InstalledDir("std@1")')}
         assert execute("sibling installed directory", capture(installed), 41)["body"] == first["body"]
-        request("selected installed directory", change(config, b"grants: Some([])", b'grants: Some([InstalledDir("std@1")])'),
+        request("selected installed directory without param",
+                change(config, b"grants: Some([])", b'grants: Some([InstalledDir("std@1")])'),
+                refuse=b"do not match declared stream grants")
+        request("installed directory in authority",
+                change(config, b"authority: []", b'authority: [InstalledDir("std@1")]'),
                 refuse=b"unsupported member capability")
         for value, reason in [(b"Compiler, Compiler", b"duplicate member capability"),
                               (b"Compiler(1)", b"unsupported member capability")]:
@@ -414,8 +418,7 @@ def exercise(compiler, kit, standard=None):
                 b"run()", b"run(i: Stdin, o: Stdout, e: Stderr, root: Dir, tools: Dir)"),
         }
         request("check selected dir + installed dir", capture(lsp_dir_checked), mode="check")
-        request("standalone selected dir + installed dir refused", capture(lsp_dir_checked),
-                refuse=b"unsupported member capability")
+        request("standalone selected dir + installed dir", capture(lsp_dir_checked))
         request("check missing second dir binding refused", capture({
             **lsp_dir_checked, "app/entry.hirsel": dir_checked["app/entry.hirsel"],
         }), mode="check", refuse=b"do not match declared stream grants")
@@ -451,7 +454,19 @@ def exercise(compiler, kit, standard=None):
             "lib/lib.hirsel": FILES["lib/lib.hirsel"] + b'\npub fn say(o: Stdout) waits { let _ = stdout.write(o, "x") }\n',
         }
         request("check authorized path dep", capture(auth_checked), mode="check")
-        request("standalone path dep still refused", capture(auth_checked), refuse=b"nonempty Path authority")
+        request("standalone authorized path dep", capture({
+            **auth_checked,
+            config: auth_checked[config].replace(b"grants: Some([])", b"grants: Some([Stdout])"),
+            "app/entry.hirsel": b"pub fn run(o: Stdout) -> Result[(), Exit] waits { answer.say(o); Error(Exit(status: 41)) }\n",
+        }))
+        request("standalone narrower second edge not widened", capture({
+            **auth_checked,
+            config: FILES[config].replace(b"authority: []", b"authority: [Stdout]", 1),
+        }), refuse=b"member capability unsupported")
+        request("standalone path dep exceeds authority", capture({
+            **auth_checked,
+            "lib/lib.hirsel": FILES["lib/lib.hirsel"] + b"\npub fn bad_in(i: Stdin) {}\n",
+        }), refuse=b"member capability unsupported")
         request("check narrower second edge not widened", capture({
             **auth_checked,
             config: FILES[config].replace(b"authority: []", b"authority: [Stdout]", 1),
