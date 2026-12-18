@@ -432,7 +432,6 @@ LEAF_TIMEOUTS_S = {
     "fleet-host-seat": 692,
     "gate-distribution-notices": 600,
     "gate-native-toolchain-pin": 600,
-    "hirsel-build-inputs-unittest": 600,
     "hirsel-check-tests-test-check": 600,
     "hirsel-check-tests-test-link": 600,
     "hirsel-cli-args-unittest": 600,

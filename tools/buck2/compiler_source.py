@@ -29,7 +29,7 @@ except ModuleNotFoundError:
     else:
         hcfg = None
 
-LISTS = "crates/hirsel-build-inputs/src/compiler_source.toml"
+LISTS = "tools/buck2/compiler_source.toml"
 PRODUCT = "tools/toolchain-dist/product.hcfg"
 TOOLCHAIN_MANIFEST = "core/programs/toolchain-packages.hcfg"
 SOURCE_DOMAIN = b"hirsel.compiler-source.v1"

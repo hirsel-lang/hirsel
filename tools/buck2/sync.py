@@ -301,8 +301,7 @@ def sources(root_dir: pathlib.Path, crate_root: pathlib.Path, test: bool = True)
     dirs = [own] + sorted({p.removeprefix("dir:") for p in found if p.startswith("dir:")})
     dirs = [d for d in dirs if not any(d.startswith(o + "/") for o in dirs if o != d)]
     extra = sorted(p for p in found if not p.startswith("dir:") and not any(p.startswith(d + "/") for d in dirs))
-    exclude = [compiler_source.LISTS] if own == "crates/hirsel-build-inputs/src" else []
-    exclude += sorted([relative(p) for p in files] + [relative(d) + "/**" for d in test_dirs if READS.glob(d, "**/*")])
+    exclude = sorted([relative(p) for p in files] + [relative(d) + "/**" for d in test_dirs if READS.glob(d, "**/*")])
     if exclude:
         expression = f"glob({starlark([d + '/**' for d in dirs], 4)}, exclude = {starlark(exclude, 4)})"
     else:
@@ -352,8 +351,6 @@ def test_data(binary: str, package: str, package_dir: pathlib.Path, src: pathlib
     if own != package_dir / "tests" and binary != "hirsel-pack-test-pack_export_abi":
         directory = relative(own)
         excluded = [directory + "/**/*.rs"]
-        if directory == "crates/hirsel-build-inputs/src":
-            excluded.append(compiler_source.LISTS)
         expression += f" + glob([{json.dumps(directory + '/**')}], exclude = {starlark(excluded, 4)})"
     return Raw(expression)
 
@@ -537,7 +534,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
         inputs=Raw(f"glob({starlark(id_globs, 4)}, exclude = {starlark(id_exclude, 4)})"),
         input_files=id_files,
         input_groups=id_groups,
-        lists=compiler_source.LISTS,
+        lists="//tools/buck2:compiler_source.toml",
         operator_wire="//:operator-wire",
         bundled=render_platform(resolution.build_script_of("hirsel-cli-bin-hirsel", "hirsel-bundled")),
         foreign_x86_closure="//:foreign-x86-closure",

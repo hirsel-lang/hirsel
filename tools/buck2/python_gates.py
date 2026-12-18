@@ -58,11 +58,11 @@ def python_gates(out, reads, root):
                             data=sync_test_sources, needs_llvm=False))
     out.append("\n" + call("hirsel_script_test", name="test-compiler-source-identity", script="tools/tests/compiler_source_identity.py",
                             data=["//tools/buck2:compiler_source.py", "//tools/buck2:generated.py",
-                                  "crates/hirsel-build-inputs/src/compiler_source.toml"], needs_llvm=False))
+                                  "//tools/buck2:compiler_source.toml"], needs_llvm=False))
     out.append("\n" + call("hirsel_script_test", name="test-native-scratch-tools", script="tools/tests/buck2_sync.py",
                             args=["AtomicScratch", "ProductionFeatures", "CargoUnits", "ExecutorConfiguration", "ProjectionStamp", "AppleTargetRecords"],
                             data=sync_test_sources + ["tools/native-toolchain/apple-targets.json",
-                                                      "crates/hirsel-build-inputs/src/compiler_source.toml",
+                                                      "//tools/buck2:compiler_source.toml",
                                                       "//third-party:reindeer.toml"], files_env=exporter))
     out.append("\n" + call("hirsel_script_test", name="test-toolchain-std-closure", script="tools/tests/buck2_toolchain.py",
                             args=["ToolchainStdClosure.test_only_the_bundle_targets_contribute_release_std"], needs_llvm=False,

@@ -202,7 +202,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-meter"
                         | "hirsel-store"
                 )
-                || kind == Kind::Build && to == "hirsel-build-inputs"
         }
         _ if from == "hirsel-cli-operator" => {
             kind == Kind::Production
@@ -266,7 +265,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-tape-format"
                         | "hirsel-tls"
                 )
-                || kind == Kind::Build && to == "hirsel-build-inputs"
         }
         _ if from == "hirsel-cli-package" => {
             kind == Kind::Production
@@ -460,10 +458,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                     | "hirsel-code-admission-host"
             ) && kind == Kind::Production
         }
-        _ if from == "hirsel-build-inputs" => {
-            to == "hirsel-core-syntax" && kind == Kind::Production
-        }
-        _ if to == "hirsel-build-inputs" => from == "hirsel-core-driver" && kind == Kind::Build,
         _ if from == "hirsel-bundled" => matches!(
             (to, kind),
             ("hirsel-config-schema", Kind::Build) | ("hirsel-core-ids", Kind::Production)
