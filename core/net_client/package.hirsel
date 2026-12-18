@@ -174,6 +174,7 @@ pub type Credential: send =
     Anonymous
     | WorkspaceBearer(String, Secret[Bytes])
     | WorkspaceBasic(String, Secret[Bytes])
+    | Workspace(git_custody.Custody)
 
 type Operation: send =
     Discover
@@ -243,24 +244,24 @@ fn git_request(
     op: Operation,
 ) -> Result[(std.http_client.Fetch, git.Request), client.Error] {
     let mut headers: List[std.http_client.Header] = [field("Git-Protocol", b"version=2")]
-    match auth {
-        Anonymous => {},
-        WorkspaceBearer(bound, key) | WorkspaceBasic(bound, key) => {
-            if binding(bound)? != binding(repository)? {
-                return Error(Denied)
-            }
-            let prefix: Bytes = match auth {
-                WorkspaceBasic(..) => b"Basic ",
-                _ => b"Bearer "
-            }
-            list.push(
-                mut headers,
-                std.http_client.Header(
-                    name: "Authorization",
-                    value: Protected(take prefix, secret.share(key)),
-                ),
-            )
+    let field_value: Option[git_custody.TransportAuth] = match auth {
+        Anonymous => None,
+        Workspace(custody) => Some(git_custody.transport(custody)),
+        WorkspaceBearer(bound, key) => Some(Bearer(clone(bound), secret.share(key))),
+        WorkspaceBasic(bound, key) => Some(Basic(clone(bound), secret.share(key))),
+    }
+    if let Some(take value) = take field_value {
+        let (take bound, take key, take prefix) = match take value {
+            Bearer(take url, take key) => (take url, take key, b"Bearer "),
+            Basic(take url, take key) => (take url, take key, b"Basic "),
         }
+        if binding(bound)? != binding(repository)? {
+            return Error(Denied)
+        }
+        list.push(
+            mut headers,
+            std.http_client.Header(name: "Authorization", value: Protected(take prefix, take key)),
+        )
     }
     let (take data, take parser) = match op {
         Discover => return Ok((get("\(repository)\(DISCOVERY)", take headers), git.Discover)),
@@ -300,6 +301,23 @@ fn git_failure(take e: client.Error, auth: bool, body: bool) -> client.Error {
     take e
 }
 
+fn git_result(auth: Credential, take parser: git.Response) -> Result[git.Reply, client.Error] {
+    let answer = git.finish(take parser) ?=> Protocol
+    match auth {
+        Anonymous => Ok(take answer),
+        _ => match take answer {
+            Advertised(caps) => Ok(Advertised(caps)),
+            Listed(take rows) => {
+                let Workspace(custody) = auth else {
+                    return Error(Denied)
+                }
+                Ok(Listed(git_custody.release_listing(custody, take rows) ?=> Protocol))
+            },
+            Received(_) => Error(Denied),
+        },
+    }
+}
+
 fn git_hop(
     s: client.Session,
     repository: String,
@@ -321,10 +339,9 @@ fn git_hop(
         Anonymous => false,
         _ => true
     }
-    if authenticated {
-        let Discover = op else {
-            return Error(Denied)
-        }
+    match (view auth, view op) {
+        (Anonymous, _) | (_, Discover) | (Workspace(_), ListRefs(..)) => {},
+        _ => return Error(Denied),
     }
     let (take req, take request) = git_request(repository, auth, op)?
     let mut r = client.issue(s, req, hops, deadline_ns, connect_ns, silence_ns)
@@ -378,7 +395,7 @@ fn git_hop(
             break
         }
     }
-    let answer = git.finish(take parser) ?=> Protocol
+    let answer = git_result(auth, take parser)?
     if let Upload(_, rev) = op {
         let Received(pack) = view answer else {
             return Error(Protocol("the server sent a malformed fetch response"))
