@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path("tools/self-hosting").resolve()))
 import bootstrap
 from registered_shell import (
     check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
-    check_source_reader, check_uncaught, expect, paired_program, publish_workers, registered_shell,
+    check_source_reader, check_uncaught, expect, paired_program, publish_workers, registered_shell, std_sources,
 )
 
 
@@ -859,6 +859,39 @@ pub fn main(err: Stderr) -> Result[(), Exit] waits {
     expect(result, 70, b"", b"main:2:3: an element read through its Box or Arc payload is outside the native subset\n")
 
 
+def check_utf8_tail(driver, compiler, kit, work):
+    paired_program(driver, compiler, kit, work, "utf8_tail", b"""fn tail(data: Bytes) -> Result[(), Option[u64]] noalloc {
+    let Some(head) = string.utf8_head(data[0]) else { fail("lead") }
+    string.utf8_tail(head, list.len(data), fn(i: u64) -> u8 { data[i] })
+}
+pub fn main() -> Result[(), Exit] {
+    let Ok(()) = tail([65u8]) else { fail("ascii") }
+    let Ok(()) = tail([0xc2u8, 0x80]) else { fail("two") }
+    let Ok(()) = tail([0xe0u8, 0xa0, 0x80]) else { fail("three") }
+    let Ok(()) = tail([0xf4u8, 0x8f, 0xbf, 0xbf]) else { fail("four") }
+    let Error(None) = tail([0xf0u8, 0x90, 0x80]) else { fail("short") }
+    let Error(Some(1)) = tail([0xe0u8, 0x9f]) else { fail("overlong") }
+    let Error(Some(1)) = tail([0xedu8, 0xa0]) else { fail("surrogate") }
+    let Error(Some(1)) = tail([0xf4u8, 0x90]) else { fail("past end") }
+    let Error(Some(2)) = tail([0xe1u8, 0x80, 65]) else { fail("third") }
+    let Error(Some(3)) = tail([0xf0u8, 0x90, 0x80, 0xc0]) else { fail("fourth") }
+    Error(Exit(status: 42))
+}
+""")
+    std = std_sources(driver)
+    units = [(f"std.{name}", (std / f"{name}.hirsel").read_bytes()) for name in ("int", "net", "uri")]
+    paired_program(driver, compiler, kit, work, "uri_scalar", b"""pub fn main() -> Result[(), Exit] {
+    let mut out = string.new()
+    let span = std.http1.Span(start: 0, end: 9)
+    let Ok(()) = std.uri.decode_text(b"%E2%82%AC", span, mut out) else { fail("scalar") }
+    assert(string.as_bytes(out) == b"\\xe2\\x82\\xac")
+    let Error(NotUtf8(0)) = std.uri.decode_text(b"%ED%A0%80", span, mut out) else { fail("surrogate") }
+    assert(string.as_bytes(out) == b"\\xe2\\x82\\xac")
+    Error(Exit(status: 42))
+}
+""", units=units)
+
+
 def run():
     with tempfile.TemporaryDirectory() as work:
         work = Path(work).resolve()
@@ -885,6 +918,7 @@ def run():
         check_uncaught(driver, compiler, kit, work)
         check_list_get(driver, compiler, kit, work)
         check_box(driver, compiler, kit, work)
+        check_utf8_tail(driver, compiler, kit, work)
         check_process(compiler, kit, work)
         c2 = check_self_compiled(compiler, kit, work)
         check_source_pin(c2, kit, work, check_source_reader(c2, kit, work))

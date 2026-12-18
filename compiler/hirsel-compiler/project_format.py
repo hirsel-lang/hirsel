@@ -9,6 +9,7 @@ def main():
     core = HERE.parents[1] / "core/core"
     groups = [
         ("STRING_TYPES", [(core, "string", "IntegerField Utf8Error")]),
+        ("UTF8_TAIL", [(core, "string", "utf8_tail")]),
         ("FORMAT_STRING", [(core, "string", """
             with_capacity bool_text pay_copy integer_field hex_field_digits integer_size integer_byte
         """)]),

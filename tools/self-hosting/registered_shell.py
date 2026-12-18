@@ -408,11 +408,11 @@ def std_sources(driver):
     return driver.parent / manifest["products"]["std"] / "sources/std"
 
 
-def paired_program(driver, compiler, kit, work, name, source, authority="", stderr=b""):
+def paired_program(driver, compiler, kit, work, name, source, authority="", stderr=b"", units=()):
     reference = task_program(driver, work, name, source, authority)
     oracle = subprocess.run([reference], capture_output=True)
     expect(oracle, 42, b"", stderr)
-    image = standalone(compiler, kit, [("main", source)], [], work / (name + "-direct"))
+    image = standalone(compiler, kit, [*units, ("main", source)], [], work / (name + "-direct"))
     expect(subprocess.run([image], capture_output=True), oracle.returncode, oracle.stdout, oracle.stderr)
 
 
