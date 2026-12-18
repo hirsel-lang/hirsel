@@ -57,16 +57,21 @@ library directly to write.
 Foreign modules, plus HCFG files. Full mode also checks unchanged tracked cases.
 Refusal, gap and resource fixtures retain their original bytes for coordinate checks.
 
-Build `//:hirsel-core-syntax-bin-hirsel-core-syntax` with Buck2 for the syntax oracle.
-Supply the self-produced compiler, verified shell and package-edit outputs to
-the formatter differential to retain its Direct printer. Pass the independently
-recorded compiler and shell hashes. Keep the printed pin separately for the audit.
-It covers the executable, the ordered source units, the entry and both manifests.
+Without Buck, `tools/format_printer.py check|write [FILE...]` lays out the Direct printer with the
+declared producer state from `tools/compiler_cycle/declared.py` and selects the same cases from the
+pinned corpus projections. Check prints differing paths. Write prepares every case first and writes
+nothing when any case refuses. Both refuse a producer binding whose pin or compiled sources differ.
+
+Build `//:hirsel-core-syntax-bin-hirsel-core-syntax` with Buck2 for the syntax oracle. The formatter
+differential lays out the same printer and keeps it with `--output`. Keep the printed pin separately
+for the audit. It covers the executable, the ordered source units, the entry and both manifests.
 
 ```sh
 python3 tools/self-hosting/config_export.py corpus --binding BINDING --binding-sha256 BINDING_SHA --output PROJECTIONS
-python3 tools/self-hosting/format_laws.py COMPILER SHELL DESCRIPTOR ORACLE EDIT.hcfg \
-    --compiler-sha256 COMPILER_SHA --shell-sha256 SHELL_SHA --output PRINTER \
+python3 tools/format_printer.py check --producer-state STATE --producer-sha256 BINDING_PIN \
+    --config-projections PROJECTIONS --config-projections-sha256 PROJECTIONS_SHA
+python3 tools/self-hosting/format_laws.py ORACLE EDIT.hcfg --output PRINTER \
+    --producer-state STATE --producer-sha256 BINDING_PIN \
     --config-projections PROJECTIONS --config-projections-sha256 PROJECTIONS_SHA
 python3 tools/fmt_corpus.py REVISION --formatter ORACLE --printer PRINTER --printer-pin PIN --output REPORT.json \
     --config-projections PROJECTIONS --config-projections-sha256 PROJECTIONS_SHA

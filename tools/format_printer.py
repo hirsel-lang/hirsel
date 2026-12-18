@@ -1,4 +1,6 @@
-"""Run both Direct passes against the independent syntax and anchor oracle."""
+"""Build the Direct printer from a declared producer, check or write cases, and audit both passes."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import json
@@ -11,6 +13,7 @@ import tempfile
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import format_cases
 
 
 def printer_inputs(root):
@@ -68,6 +71,91 @@ def verified_printer(root, path, pin):
             raise ValueError(f'{path}: printer or formatter inputs changed during use')
 
 
+def layout_printer(root, compiler, kit, compiler_sha256, program):
+    from tools.compiler_cycle.producer import fresh_layout
+
+    units, inputs = printer_inputs(root)
+    result = fresh_layout(compiler, kit, units, program, expected_sha256=compiler_sha256)
+    if result['rc']:
+        raise ValueError(f"formatter layout failed ({result['rc']}): {result['stderr']}")
+    image = read_printer(program)
+    if hashlib.sha256(image).hexdigest() != result['candidate_sha256']:
+        raise ValueError('formatter changed after layout')
+    return printer_pin(inputs, image)
+
+
+@contextmanager
+def declared_printer(root, state, producer_sha256, *, output=None):
+    """Lay out the printer with the declared producer and recheck that producer after use."""
+    from tools.compiler_cycle.declared import open_declared
+    from tools.compiler_cycle.errors import Refused
+
+    try:
+        with tempfile.TemporaryDirectory(prefix='hirsel-case-printer-',
+                                         dir=output.parent if output else None) as scratch:
+            work = Path(scratch)
+            producer = open_declared(state, producer_sha256, root / 'compiler', work)
+            program = work / 'format'
+            pin = layout_printer(root, producer['path'], producer['kit'],
+                                 producer['record']['producer_sha256'], program)
+            with verified_printer(root, program, pin) as printer:
+                yield printer, pin
+            with tempfile.TemporaryDirectory(dir=work) as verify:
+                open_declared(state, producer_sha256, root / 'compiler', Path(verify))
+            if output:
+                os.link(program, output)
+    except Refused as error:
+        raise ValueError(str(error)) from error
+
+
+def workspace_cases(root, paths, project):
+    listed = subprocess.check_output(['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+                                     cwd=root).decode().split('\0')
+    present = sorted({p for p in listed if p and (root / p).is_file() and not (root / p).is_symlink()})
+    selected = present
+    if paths:
+        selected = []
+        for path in paths:
+            name = Path(path).absolute().relative_to(root).as_posix()
+            if name not in present:
+                raise ValueError(f'{path}: not a workspace file')
+            selected.append(name)
+    return format_cases.checked(selected, lambda path: (root / path).read_bytes(), project, present)
+
+
+def render(printer, mode, data):
+    run = subprocess.run([printer] if mode == 'data' else [printer, mode], input=data, capture_output=True)
+    if run.returncode or run.stderr:
+        return None, run.stderr.decode(errors='replace').strip() or f'exit {run.returncode}'
+    return run.stdout, None
+
+
+def format_cases_with(root, printer, cases, write):
+    """Check prints differing paths. Write prepares every case first and writes nothing after a refusal."""
+    originals = {path: (root / path).read_bytes() for path in cases}
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        rendered = dict(zip(cases, pool.map(lambda path: render(printer, cases[path], originals[path]), cases)))
+    refused = {path: reason for path, (_, reason) in rendered.items() if reason}
+    for path, reason in sorted(refused.items()):
+        print(f'{path}: {cases[path]} formatter refused: {reason}', file=sys.stderr)
+    differing = sorted(path for path, (text, _) in rendered.items() if text is not None and text != originals[path])
+    if refused:
+        return 1
+    if not write:
+        for path in differing:
+            print(path)
+        return 1 if differing else 0
+    for path in differing:
+        target = root / path
+        if target.read_bytes() != originals[path]:
+            raise ValueError(f'{path}: changed during formatting')
+        temporary = target.with_name(f'.{target.name}.fmt')
+        temporary.write_bytes(rendered[path][0])
+        temporary.chmod(stat.S_IMODE(target.stat().st_mode))
+        os.replace(temporary, target)
+    return 0
+
+
 def audit_batch(formatter, mode, action, args, expected, *, cwd=None):
     records = subprocess.check_output([formatter, action, f'--{mode}', *args], cwd=cwd).split(b'\0')
     if records.pop() != b'' or len(records) % 3:
@@ -111,3 +199,30 @@ def _render(formatter, printer, mode, files, scratch, cwd):
         args = [path for paths in triples.values() for path in paths]
         outcomes.update(audit_batch(formatter, mode, '--audit-rendered', args, triples, cwd=cwd))
     return outcomes
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('check', 'write'))
+    parser.add_argument('paths', nargs='*', help='Workspace files; all selected cases when omitted')
+    parser.add_argument('--producer-state', type=Path, required=True,
+                        help='Declared Direct producer state from tools/compiler_cycle/declared.py')
+    parser.add_argument('--producer-sha256', required=True, help='Independent pin of the producer binding')
+    parser.add_argument('--config-projections', type=Path, required=True,
+                        help=f'Corpus projections from {format_cases.PRODUCER}')
+    parser.add_argument('--config-projections-sha256', required=True)
+    args = parser.parse_intermixed_args(argv)
+    root = format_cases.ROOT
+    try:
+        with format_cases.declared_projection(args.config_projections, args.config_projections_sha256) as project:
+            cases = workspace_cases(root, args.paths, project)
+        if not cases:
+            return 0
+        with declared_printer(root, args.producer_state.absolute(), args.producer_sha256) as (printer, _):
+            return format_cases_with(root, printer, cases, args.action == 'write')
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f'format: {error}')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

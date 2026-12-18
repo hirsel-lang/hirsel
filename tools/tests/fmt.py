@@ -826,6 +826,29 @@ sys.stdout.buffer.write(data.replace(b'( ', b'('))
         with self.assertRaises(FileNotFoundError):
             format_cases.declared_projection(self.root / 'absent.json', digest).__enter__()
 
+    def test_direct_write_prepares_every_case_and_writes_nothing_after_any_refusal(self):
+        import format_printer
+        printer = self.write('printer', '#!/bin/sh\nread -r line\n'
+                             'case "$line" in *broken*) echo refused >&2; exit 65;; esac\n'
+                             'printf "%s\\n" "$line" | tr a-z A-Z\n')
+        printer.chmod(0o755)
+        cases = {'core/std/a.hirsel': 'source', 'core/std/b.hirsel': 'source'}
+        self.write('core/std/a.hirsel', 'fn a\n')
+        self.write('core/std/b.hirsel', 'broken\n')
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(format_printer.format_cases_with(self.root, printer, cases, write=True), 1)
+        self.assertIn('core/std/b.hirsel: source formatter refused: refused', stderr.getvalue())
+        self.assertEqual((self.root / 'core/std/a.hirsel').read_text(), 'fn a\n')
+        self.write('core/std/b.hirsel', 'FN B\n')
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(format_printer.format_cases_with(self.root, printer, cases, write=False), 1)
+        self.assertEqual(stdout.getvalue(), 'core/std/a.hirsel\n')
+        self.assertEqual((self.root / 'core/std/a.hirsel').read_text(), 'fn a\n')
+        self.assertEqual(format_printer.format_cases_with(self.root, printer, cases, write=True), 0)
+        self.assertEqual((self.root / 'core/std/a.hirsel').read_text(), 'FN A\n')
+        self.assertEqual(format_printer.format_cases_with(self.root, printer, cases, write=False), 0)
 
 if __name__ == '__main__':
     unittest.main()

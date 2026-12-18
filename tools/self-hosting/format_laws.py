@@ -1,8 +1,6 @@
 """Differential for a self-produced compiler, verified shell, format oracle and edited manifests."""
 import argparse
 from collections import Counter
-import hashlib
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,8 +10,7 @@ from registered_shell import expect
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import format_cases
-from format_printer import printer_inputs, printer_pin, read_printer, verified_printer
-from tools.compiler_cycle.producer import fresh_layout, Refused
+from format_printer import declared_printer
 
 
 def compare(program, oracle, path, mode, invalid=False):
@@ -147,11 +144,9 @@ def check(program, oracle, work, edits, sources):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("compiler", type=Path)
-    parser.add_argument("--compiler-sha256", required=True)
-    parser.add_argument("--shell-sha256", required=True)
-    parser.add_argument("shell", type=Path)
-    parser.add_argument("descriptor")
+    parser.add_argument("--producer-state", type=Path, required=True,
+                        help="Declared Direct producer state from tools/compiler_cycle/declared.py")
+    parser.add_argument("--producer-sha256", required=True, help="Independent pin of the producer binding")
     parser.add_argument("oracle")
     parser.add_argument("edits", nargs="+", type=Path)
     parser.add_argument("--config-projections", type=Path, required=True,
@@ -162,27 +157,11 @@ if __name__ == "__main__":
     try:
         with format_cases.declared_projection(args.config_projections, args.config_projections_sha256) as project:
             sources = list(source_files(project))
+        with tempfile.TemporaryDirectory(dir=args.output.parent if args.output else None) as directory:
+            with declared_printer(format_cases.ROOT, args.producer_state.absolute(), args.producer_sha256,
+                                  output=args.output) as (printer, pin):
+                check(printer, args.oracle, Path(directory), args.edits, sources)
+        if args.output:
+            print(f"Printer pin {pin}")
     except (OSError, ValueError) as error:
         sys.exit(f"format_laws: {error}")
-    with tempfile.TemporaryDirectory(dir=args.output.parent if args.output else None) as directory:
-        shell = args.shell.read_bytes()
-        if hashlib.sha256(shell).hexdigest() != args.shell_sha256:
-            sys.exit("registered shell digest mismatch")
-        units, inputs = printer_inputs(format_cases.ROOT)
-        program = Path(directory) / "format"
-        try:
-            result = fresh_layout(args.compiler.absolute(), (shell, args.descriptor), units,
-                                  program, expected_sha256=args.compiler_sha256)
-            if result["rc"]:
-                sys.exit(f"formatter layout failed ({result['rc']}): {result['stderr']}")
-            image = read_printer(program)
-            if hashlib.sha256(image).hexdigest() != result["candidate_sha256"]:
-                sys.exit("formatter changed after layout")
-            pin = printer_pin(inputs, image)
-            with verified_printer(format_cases.ROOT, program, pin) as printer:
-                check(printer, args.oracle, Path(directory), args.edits, sources)
-            if args.output:
-                os.link(program, args.output)
-                print(f"Printer pin {pin}")
-        except (OSError, ValueError, Refused) as error:
-            sys.exit(f"format_laws: {error}")
