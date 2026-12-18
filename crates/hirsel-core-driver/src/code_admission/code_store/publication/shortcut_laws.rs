@@ -5,10 +5,11 @@ use hirsel_core_ir::normal::MemberAbi;
 use hirsel_pkg::installed::registration::{PreparedSelection, Registration};
 
 pub(super) fn check() {
-    for (requirement, expected) in [
-        (1283, ""),
-        (1537, "startup getter requires the toolchain Runner"),
-        (1540, "prepared engine requirement"),
+    for (requirement, expected, missing) in [
+        (1283, "", false),
+        (1537, "startup getter requires the toolchain Runner", false),
+        (1540, "prepared engine requirement", false),
+        (1537, "", true),
     ] {
         let mut fixture = Fixture::new("entry");
         let leaf = fixture.body("leaf", "()", "", "return");
@@ -58,6 +59,24 @@ pub(super) fn check() {
         let compiler = COMPILER.0;
         let image = ContentHash([77; 32]);
         let package = hirsel_core_ids::PackageId::v1("app");
+        let mut groups = vec![index::GroupRow {
+            hash: group.hash,
+            len: group.len,
+            members: vec![leaf.body.hash],
+            projection: vec![group.hash],
+        }];
+        let absent = ContentHash([99; 32]);
+        if missing {
+            // A covered projection still requires its groups from the
+            // candidate. Missing wins over the installed engine error.
+            groups[0].projection.push(absent);
+            groups.push(index::GroupRow {
+                hash: absent,
+                len: group.len,
+                members: vec![leaf.body.hash],
+                projection: vec![absent],
+            });
+        }
         let raw = index::encode(
             image,
             compiler,
@@ -74,12 +93,7 @@ pub(super) fn check() {
                 supplier: Some(&package),
                 record: member,
             }],
-            vec![index::GroupRow {
-                hash: group.hash,
-                len: group.len,
-                members: vec![leaf.body.hash],
-                projection: vec![group.hash],
-            }],
+            groups,
         )
         .unwrap();
         let digest = index::digest(compiler, TARGET, &raw);
@@ -120,8 +134,9 @@ pub(super) fn check() {
             |_, _| Ok(()),
         );
         match result.err() {
-            None => assert_eq!(expected, ""),
-            Some(AdmissionError::Binding(reason)) => assert_eq!(reason, expected),
+            None => assert!(expected.is_empty() && !missing),
+            Some(AdmissionError::Missing(pin)) if missing => assert_eq!(pin, absent),
+            Some(AdmissionError::Binding(reason)) if !missing => assert_eq!(reason, expected),
             Some(other) => panic!("unexpected prepared refusal: {other:?}"),
         }
         let worker = prefix.path().join("bin/hirsel");
@@ -140,7 +155,7 @@ pub(super) fn check() {
             &fixture,
             "tests/shortcut",
             &format!(
-                "fn compiler_pin() -> String {{ \"{compiler}\" }}\nfn expected() -> String {{ {expected:?} }}\nfn leaf_hash() -> Inline[u8, 32] {{ {:?} }}",
+                "fn missing_projection() -> bool {{ {missing} }}\nfn compiler_pin() -> String {{ \"{compiler}\" }}\nfn expected() -> String {{ {expected:?} }}\nfn leaf_hash() -> Inline[u8, 32] {{ {:?} }}",
                 leaf.body.hash.0
             ),
             Some(provider),
