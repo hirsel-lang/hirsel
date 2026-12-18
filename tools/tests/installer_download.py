@@ -63,7 +63,7 @@ def build(driver, root, units, grants, entry="main", client=None):
     return binary
 
 
-def offline(binary, work, *args):
+def offline(binary, work, *args, env=None):
     trace = work.parent / "trace"
     cmd = ["bwrap", "--unshare-net", "--die-with-parent", "--clearenv", "--proc", "/proc",
            "--dev", "/dev", "--tmpfs", "/tmp", "--setenv", "HOME", "/tmp",
@@ -72,6 +72,8 @@ def offline(binary, work, *args):
     for path in ("/lib", "/lib64", "/usr/lib", "/etc/ld.so.cache"):
         if Path(path).exists():
             cmd.extend(["--ro-bind", path, path])
+    for key, value in (env or {}).items():
+        cmd.extend(["--setenv", key, value])
     trace.touch()
     cmd.extend(["--bind", trace, "/trace", "--", "/strace", "-qq", "-f",
                 "-e", "trace=network,execve,execveat", "-o", "/trace", "/install-consumer", *args])

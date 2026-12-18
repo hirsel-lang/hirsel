@@ -136,6 +136,13 @@ def run_worker_suite(install, driver, root, client):
     )))
     run_off(["tagged", "1", "2", "3", "leased"],
             f"leased v1.2.3 0 /work/home/toolchains/v1.2.3/{TARGET}/{install.SHA}/hirsel {image}", ok=True)
+    # A generation installed from another signed record of the same tag is not this release.
+    good_history = history.read_text()
+    history.write_text(json.dumps(dict(tag="v1.2.3", archive=install.SHA,
+                                       inventory=hashlib.sha256(inventory).hexdigest(),
+                                       record=d1, compiler_leases=True)))
+    run_off(["tagged", "1", "2", "3", "leased"], "integrity generation history names another record")
+    history.write_text(good_history)
     # An inventory edited after install no longer hashes to the history's digest.
     inventory_file.write_bytes(inventory.replace(image.encode(), b"78" * 32))
     run_off(["tagged", "1", "2", "3", "leased"], "integrity generation inventory changed")
@@ -253,14 +260,24 @@ def run_worker_suite(install, driver, root, client):
     old_sources = install.SOURCES
     try:
         install.SOURCES = psrc
-        pbin = install.build(driver, pdir, punits, "Stdout, Clock, Random, Tasks", client=client)
+        pbin = install.build(driver, pdir, punits,
+                             'Stdout, Env(["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", '
+                             '"NO_PROXY", "no_proxy"]), Clock, Random, Tasks', client=client)
     finally:
         install.SOURCES = old_sources
     pwork = pdir / "cold"
     pwork.mkdir()
     prun = install.offline(pbin, pwork)
     assert (prun.returncode, prun.stdout, prun.stderr) == (0, b"installer parent scopes verified\n", b""), prun
-    print("worker parent scopes: OfflineInstaller and OnlineInstaller(Tagged|Rolling|Mirror) verified", flush=True)
+    # The proxy_env mixed case end to end: github.com (archive and launcher first hops) goes through
+    # proxy.test:8080, NO_PROXY sends the release-assets redirect direct. Peers are hand-derived.
+    prun = install.offline(pbin, pwork, env={"HTTPS_PROXY": "http://proxy.test:8080",
+                                             "NO_PROXY": "release-assets.githubusercontent.com"})
+    assert (prun.returncode, prun.stdout, prun.stderr) == (
+        0, b"proxied proxy.test:8080 proxy.test release-assets.githubusercontent.com\n"
+           b"installer parent scopes verified\n", b""), prun
+    print("worker parent scopes: OfflineInstaller, OnlineInstaller(Tagged|Rolling|Mirror) and "
+          "env-selected ProxiedInstaller verified", flush=True)
 
     # Trusted online proxy_from_env binding: direct, NO_PROXY bypass, and fail-closed on malformed proxy.
     xdir = root / "worker-proxy"
