@@ -476,20 +476,32 @@ fn await_serve_ready(
     }
 }
 
-fn start_root_relays(
+fn finish_serve_launch(
     tasks: Tasks,
     pub_to: PublisherPost,
-    take to_serve: core.Client[HeadToServe],
-    take serve_ctrl: core.Client[ServeControl],
+    take launched: ServeHandle,
+    ready: Inbox[ServeReady],
     take s2p_inbox: Inbox[CrossPubIn],
     take life_inbox: Inbox[ServeLifeEvent],
     to: Sender[LifeEvent],
     first_write: Option[Sender[u64]],
     root_call_grant: u64,
-    ingress_bytes: u64,
-    pub_relay_bytes: u64,
+    wire_config: WireConfig,
+    announce: scoped fn() -> bool waits,
     ingress: scoped fn(u64, core.Client[HeadToServe]) -> Task[()],
-) -> Result[RootServeRelays, StartError] waits {
+) -> Result[(ServeHandle, RootServeRelays, Option[Addr]), StartError] waits {
+    let (
+        take handle,
+        take to_serve,
+        take serve_ctrl,
+        addr,
+    ) = await_serve_ready(take launched, ready)?
+    if !announce() {
+        cancel_join_serve_handle(take handle)
+        return Error(Missing("Serve generations"))
+    }
+    let ingress_bytes = serve_head_ingress_bytes(wire_config.socket.max_frame, wire_config.n_pool)
+    let pub_relay_bytes = serve_pub_relay_bytes(wire_config.socket.max_frame)
     let _ = send_input(pub_to, SetCrossServe(conn.client(to_serve)))
     let (
         measure_ask,
@@ -529,7 +541,92 @@ fn start_root_relays(
         measure_ask: take measure_ask,
         workers_ask: take workers_ask,
     )
-    Ok(RelayedServe(take relays))
+    Ok((take handle, RelayedServe(take relays), addr))
+}
+
+fn watch_serving_worker(
+    take worker_exit: Option[Receiver[()]],
+    tasks: Tasks,
+    to: Sender[LifeEvent],
+) -> Result[Option[Task[()]], StartError] {
+    Ok(
+        match take worker_exit {
+            Some(take exited) => {
+                if let Ok(()) = channel.try_receive(exited) {
+                    return Error(Missing("serving background task"))
+                }
+                let job = (take exited, channel.sender(to))
+                Some(
+                    task.try_spawn(tasks, bytes 4096u64, take job, watch_worker_exit)
+                        ?=> |(cap, _)| hosting_shortage(cap),
+                )
+            },
+            None => None,
+        },
+    )
+}
+
+fn reserve_head_operations(
+    base_head: u64,
+    rooms: RoomPlan,
+    dev_triggers: bool,
+    attempting: bool,
+    head_extra: u64,
+) -> Result[(u64, Option[u64]), StartError] {
+    let dev_ops = head_base_operation_bytes(rooms, dev_triggers) ?=> hosting_shortage
+    let funded = add_place_bytes(base_head, dev_ops) ?=> hosting_shortage
+    let head = add_place_bytes(funded, head_extra) ?=> hosting_shortage
+    let operation_budget = if attempting || dev_triggers {
+        let base_ops = head_base_operation_bytes(rooms, true) ?=> hosting_shortage
+        Some(add_place_bytes(base_ops, head_extra) ?=> hosting_shortage)
+    } else {
+        None
+    }
+    Ok((head, operation_budget))
+}
+
+fn settle_head_launch(
+    take launched: Result[Task[()], Capacity],
+    mut loan: Option[WorkspaceLoan[()]],
+) -> Result[Option[Task[()]], StartError] {
+    match take launched {
+        Ok(take running) => Ok(Some(take running)),
+        Error(cap) => {
+            if let Some(mut debit) = loan {
+                settle_workspace(mut debit)?
+            }
+            Error(hosting_shortage(cap))
+        },
+    }
+}
+
+fn dial_serve_grant(
+    limit: u64,
+    max_frame: u64,
+    wire_total: u64,
+    slots: u64,
+) -> Result[u64, StartError] {
+    let front = place_front_bytes(limit, 0u64, max_frame) ?=> hosting_shortage
+    serve_task_grant(
+        wire_total,
+        option.unwrap(charge.channel(bytes[ServeInput], slots)),
+        front,
+        0u64,
+    )
+}
+
+fn reserve_serve_unit(
+    wire_config: WireConfig,
+    n_place: u64,
+    limit: u64,
+    app_sockets: u64,
+    bind_bytes_each: u64,
+) -> Result[(u64, u64, u64), StartError] {
+    let root_call_grant = limit * (wire_config.n_granted + bind_bytes_each)
+    let front_reserve = place_front_bytes(limit, app_sockets, wire_config.socket.max_frame)
+        ?=> hosting_shortage
+    let unit_extra = serve_unit_grant_extra(wire_config, n_place) ?=> hosting_shortage
+    Ok((root_call_grant, front_reserve, unit_extra))
 }
 
 fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send](
@@ -654,19 +751,7 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         observer,
         take startup,
     )?
-    let _worker_watch = match take worker_exit {
-        Some(take exited) => {
-            if let Ok(()) = channel.try_receive(exited) {
-                return Error(Missing("serving background task"))
-            }
-            let job = (take exited, channel.sender(to))
-            Some(
-                task.try_spawn(tasks, bytes 4096u64, take job, watch_worker_exit)
-                    ?=> |(cap, _)| hosting_shortage(cap),
-            )
-        },
-        None => None,
-    }
+    let _worker_watch = watch_serving_worker(take worker_exit, tasks, to)?
     let routes_to_readers = option.is_some(stream)
     let (
         stage_to,
@@ -737,16 +822,16 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         None => false,
     }
     let base_head = hosted_head_bytes(n_publisher, place_grants, rooms, supplied_wire, park)?
-    let dev_ops = head_base_operation_bytes(rooms, option.is_some(head_registry.dev_triggers))
-        ?=> hosting_shortage
-    let funded = add_place_bytes(base_head, dev_ops) ?=> hosting_shortage
-    let head = add_place_bytes(funded, head_extra) ?=> hosting_shortage
-    let operation_budget = if attempting || option.is_some(head_registry.dev_triggers) {
-        let base_ops = head_base_operation_bytes(rooms, true) ?=> hosting_shortage
-        Some(add_place_bytes(base_ops, head_extra) ?=> hosting_shortage)
-    } else {
-        None
-    }
+    let (
+        head,
+        operation_budget,
+    ) = reserve_head_operations(
+        base_head,
+        rooms,
+        option.is_some(head_registry.dev_triggers),
+        attempting,
+        head_extra,
+    )?
     let granting = place_grant_start(take place_grants, supplied_wire)
     let session_grants = match granting {
         Some(starting) => grant_calls(starting),
@@ -888,17 +973,11 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
     let head_run: fn(take ManagedHead[G, H, S, A]) -> () waits = head_ended
     // The head is the place's largest task; a root limit too small for it is a resource
     // failure that names the bytes, not a fault at this line.
-    let heading: Option[
-        Task[()],
-    ] = match task.try_spawn(tasks, bytes opening, take head_job, head_run) {
-        Ok(take running) => Some(take running),
-        Error((cap, _)) => {
-            if let Some(mut debit) = loan {
-                settle_workspace(mut debit)?
-            }
-            return Error(hosting_shortage(cap))
-        },
+    let launched = match task.try_spawn(tasks, bytes opening, take head_job, head_run) {
+        Ok(take running) => Ok(take running),
+        Error((cap, _)) => Error(cap),
     }
+    let heading = settle_head_launch(take launched, mut loan)?
     let mut unused_serve_inputs = Some((
         take proxies,
         take session_binds,
@@ -1002,14 +1081,7 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
                 report,
                 released: latest.handle(released),
             )
-            let front = place_front_bytes(limit, 0u64, wire_config.socket.max_frame)
-                ?=> hosting_shortage
-            let grant = serve_task_grant(
-                wire_total,
-                option.unwrap(charge.channel(bytes[ServeInput], slots)),
-                front,
-                0u64,
-            )?
+            let grant = dial_serve_grant(limit, wire_config.socket.max_frame, wire_total, slots)?
             let run: fn(take DialServe[G, H]) -> () waits = run_dial_serve
             let task_handle = task.try_spawn(tasks, bytes grant, take job, run)
                 ?=> |(cap, _)| hosting_shortage(cap)
@@ -1074,11 +1146,17 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
             app_to_root: None,
             ready: take ready_client,
         )
-        let bind_bytes_each = bind_owner_bytes(session_wire)
-        let root_call_grant = limit * (wire_config.n_granted + bind_bytes_each)
-        let front_reserve = place_front_bytes(limit, app_sockets, wire_config.socket.max_frame)
-            ?=> hosting_shortage
-        let unit_extra = serve_unit_grant_extra(wire_config, n_place) ?=> hosting_shortage
+        let (
+            root_call_grant,
+            front_reserve,
+            unit_extra,
+        ) = reserve_serve_unit(
+            wire_config,
+            n_place,
+            limit,
+            app_sockets,
+            bind_owner_bytes(session_wire),
+        )?
         let (
             grants_to,
             grants_from,
@@ -1087,19 +1165,7 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
             || option.is_some(serve_http)
             || option.is_some(local_handles)
             || option.is_some(charge_probe)
-        let (
-            take serve_handle,
-            take to_serve,
-            take serve_ctrl,
-            bound_addr,
-            take ingress_reg,
-        ): (
-            ServeHandle,
-            core.Client[HeadToServe],
-            core.Client[ServeControl],
-            Option[Addr],
-            Registry[G, H],
-        ) = if !needs_in_root {
+        let (take launched, take announcement, take ingress_reg) = if !needs_in_root {
             let unit_grant = serve_task_grant(
                 wire_total,
                 root_call_grant,
@@ -1137,23 +1203,7 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
                 Ok(take h) => take h,
                 Error((cap, _)) => return Error(hosting_shortage(cap)),
             }
-            let (
-                take handle,
-                take h2s,
-                take ctrl,
-                addr,
-            ) = await_serve_ready(UnitServe(take unit_task), ready_inbox)?
-            if hosted {
-                let Ok(take prepare) = conn.receive(announced) else {
-                    cancel_join_serve_handle(take handle)
-                    return Error(Missing("Serve generations"))
-                }
-                let _ = channel.send(
-                    unit_to,
-                    UnitPool(prepare: take prepare, grants: take grants_to),
-                )
-            }
-            (take handle, take h2s, take ctrl, addr, take for_sessions)
+            (UnitServe(take unit_task), Some(take announced), take for_sessions)
         } else {
             let root_reg = placed(place_fn, n_place) ?=> |_| Missing("Serve registration")
             let local_grant = serve_task_grant(
@@ -1178,14 +1228,10 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
                 Ok(take h) => take h,
                 Error((cap, _)) => return Error(hosting_shortage(cap)),
             }
-            let (
-                take handle,
-                take h2s,
-                take ctrl,
-                addr,
-            ) = await_serve_ready(LocalServe(take local_task), ready_inbox)?
-            (take handle, take h2s, take ctrl, addr, take root_reg)
+            (LocalServe(take local_task), None, take root_reg)
         }
+        let mut announced = take announcement
+        let mut grant_sender = Some(take grants_to)
         let mut pending = Some((
             take s2h_inbox,
             take session_wire,
@@ -1193,18 +1239,32 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
             take ingress_reg,
             take grants_from,
         ))
-        let relays = start_root_relays(
+        finish_serve_launch(
             tasks,
             pub_to,
-            take to_serve,
-            take serve_ctrl,
+            take launched,
+            ready_inbox,
             take s2p_inbox,
             take life_inbox,
             to,
             first_write,
             root_call_grant,
-            serve_head_ingress_bytes(wire_config.socket.max_frame, wire_config.n_pool),
-            serve_pub_relay_bytes(wire_config.socket.max_frame),
+            wire_config,
+            scoped fn() -> bool waits {
+                if let Some(take ready) = replace(mut announced, None) {
+                    if hosted {
+                        let Ok(take prepare) = conn.receive(ready) else {
+                            return false
+                        }
+                        let grants = option.unwrap(replace(mut grant_sender, None))
+                        let _ = channel.send(
+                            unit_to,
+                            UnitPool(prepare: take prepare, grants: take grants),
+                        )
+                    }
+                }
+                true
+            },
             scoped fn(ingress_budget: u64, to_serve: core.Client[HeadToServe]) -> Task[()] {
                 let (
                     take s2h_inbox,
@@ -1228,8 +1288,7 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
                 let ingress_run: fn(take RootHeadIngressJob[G, H]) -> () waits = root_head_ingress
                 task.spawn(tasks, bytes ingress_budget, take ingress_job, ingress_run)
             },
-        )?
-        Ok((take serve_handle, take relays, bound_addr))
+        )
     }
     let start_staging = scoped fn(take asked: Box[StageRequest]) -> Option[Task[()]] {
         let mut publication: Option[Receiver[UnitPublication]] = None

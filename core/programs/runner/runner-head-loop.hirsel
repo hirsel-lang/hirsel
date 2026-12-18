@@ -303,6 +303,34 @@ fn head_await_finish(inbox: Receiver[HeadInput], orders: Latest[PlaceOrder]) -> 
     }
 }
 
+fn next_head_turn(
+    inbox: Receiver[HeadInput],
+    mut input: Option[HeadInput],
+    mut state: HeadLoop,
+) -> (bool, Option[HeadInput]) waits {
+    let mut turn = false
+    let next: Option[HeadInput] = if state.take_waiter && deque.len(state.waiting) != 0u64 {
+        turn = true
+        None
+    } else {
+        match replace(mut input, None) {
+            Some(take next) => Some(take next),
+            None => match head_next(inbox, false) {
+                Some(take next) => Some(take next),
+                None => {
+                    turn = deque.len(state.waiting) != 0u64
+                    None
+                },
+            },
+        }
+    }
+    state.take_waiter = !state.take_waiter
+    if state.absorbing && (turn || option.is_some(next)) {
+        state.absorb = int.saturating_sub(state.absorb, 1u64)
+    }
+    (turn, take next)
+}
+
 fn head_until_wait[G: send, H: shareable + inert + send, A: send](
     timeline: bool,
     mut head: Head[G, H],
@@ -321,47 +349,34 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
     loop {
         let upkeep_ran = state.upkeep_due
         if upkeep_ran {
-            if list.len(head.ports.hub_flights) != 0u64 {
-                let held_flights = replace(mut head.ports.hub_flights, list.new())
-                for take mark in take held_flights {
-                    if let Error(Empty) = channel.try_receive(mark) {
-                        list.push(mut head.ports.hub_flights, take mark)
-                    }
-                }
-            }
-            store.healthy(head.db)?
-            report_mailbox_depth(inbox, mailbox_to, mut state)
-            if head.desk.pins_active {
-                store.desk_pins_sweep(mut head.desk.pins, head.db)
-            }
-            if timeline {
-                if let Some(mut history) = head.desk.history {
-                    store.desk_timeline_record(mut history.outbox, head.db)
-                }
-            }
-            report_attention(head.db, head.upkeep, drain, mut state.reported)
+            head_upkeep(
+                head.db,
+                mut head.ports.hub_flights,
+                mut head.desk,
+                timeline,
+                head.upkeep,
+                inbox,
+                mailbox_to,
+                drain,
+                mut state,
+            )?
         }
         if head.cut {
             return Ok(HeadDone(false))
         }
-        let mut credit_pending = false
-        if state.clocked
-            && can_seal(head.last, head.held, state)
-            && !absorb_ready(inbox, input, mut state) {
-            let open = option.is_some(head.last)
-            // With no older submission there may be no further wake to
-            // retry a missed credit. Wait for receipt only, never for sync.
-            let wait = list.len(head.held) == 0u64
-                || ticket_frame(option.unwrap(held_ticket(head.held[0u64]))) > state.submitted
-            if seal_open(mut head, wait)? {
-                state.previous = state.submitted
-                state.submitted = ticket_frame(option.unwrap(newest_held_ticket(head.held)))
-                state.closed_group = state.closed_group || open
-            } else {
-                credit_pending = true
-            }
-            state.absorbing = false
-        }
+        let credit_pending = journal_credit_pending(
+            mut head.db,
+            head.out,
+            head.publish_images,
+            mut head.publisher_funded,
+            head.r.event_width,
+            mut head.last,
+            mut head.group,
+            mut head.held,
+            inbox,
+            input,
+            mut state,
+        )?
         let mut trigger_progress = false
         if upkeep_ran {
             let ordered = latest.read(orders)
@@ -390,24 +405,12 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                         let _ = channel.send(control.events, HeadIdle(state.idle))
                     }
                 }
-                if option.is_some(state.pause)
-                    && pause_expires(state.pause, host.mono_ns(control.clock)) {
-                    end_write_pause(mut head.db, mut state.pause, control, Expired)
-                    refresh_waiting(mut head, true)
-                    state.resuming = true
-                }
+                expire_head_pause(mut head.db, mut head.waiting, control, mut state)
                 if !state.closed && closing_at(control.window, control.clock) {
                     state.closed = true
                     close_head_admission(mut head)?
                 }
-                if state.closed
-                    && !state.settled
-                    && state.live_sessions == 0u64
-                    && list.len(head.group) == 0u64
-                    && list.len(head.held) == 0u64 {
-                    let _ = channel.send(control.events, Settled)
-                    state.settled = true
-                }
+                report_head_settled(head.group, head.held, control, mut state)
             }
             // A continuously ready inbox must not starve a staged cut or its refusal.
             if option.is_some(staged)
@@ -448,43 +451,19 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                     continue
                 }
             }
-            let version = store.main_commit_version(head.db)
-            let since = int.saturating_sub(version, head.upkeep.project_checked)
-            state.project_left = int.saturating_sub(head.upkeep.policy.project_commits, since)
-            state
-                .upkeep_due = state.closed
-                || option.is_some(state.pause)
-                || state.resuming
-                || state.clock_due
-                || state.idle
-                || drain_active
-                || option.is_some(head.trigger_drive)
-                || head.desk.pins_active
-                || timeline
-                || list.len(head.ports.hub_flights) != 0u64
-                || state.project_left == 0u64
-                || trigger_progress
+            schedule_head_upkeep(
+                head.db,
+                head.upkeep,
+                head.desk.pins_active,
+                head.ports.hub_flights,
+                timeline,
+                drain_active,
+                option.is_some(head.trigger_drive),
+                trigger_progress,
+                mut state,
+            )
         }
-        let mut turn = false
-        let next: Option[HeadInput] = if state.take_waiter && deque.len(state.waiting) != 0u64 {
-            turn = true
-            None
-        } else {
-            match replace(mut input, None) {
-                Some(take next) => Some(take next),
-                None => match head_next(inbox, false) {
-                    Some(take next) => Some(take next),
-                    None => {
-                        turn = deque.len(state.waiting) != 0u64
-                        None
-                    },
-                },
-            }
-        }
-        state.take_waiter = !state.take_waiter
-        if state.absorbing && (turn || option.is_some(next)) {
-            state.absorb = int.saturating_sub(state.absorb, 1u64)
-        }
+        let (turn, take next) = next_head_turn(inbox, mut input, mut state)
         if head.r.event_width != 0u64 && held_events(head.held) != 0u64 {
             match next {
                 Some(RunRequests(_)) | Some(HistoryCommand(_)) => (),
@@ -619,7 +598,7 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
             Some(OwnerLeft(owner)) => {
                 reclaim_queue_claims_with_ports(mut head.db, mut head.ports, Some(owner))?
                 forget_port(mut head.ports, owner)
-                refresh_waiting(mut head, false)
+                refresh_waiting(mut head.waiting, false)
                 continue
             },
             Some(StartCutover(take boxed)) => {
@@ -673,7 +652,7 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                     }
                     if current {
                         end_write_pause(mut head.db, mut state.pause, control, AttemptBusy)
-                        refresh_waiting(mut head, true)
+                        refresh_waiting(mut head.waiting, true)
                         state.resuming = true
                     }
                 }
@@ -1227,7 +1206,7 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                     return Ok(HeadDone(true))
                 }
                 if option.is_none(state.pause) {
-                    refresh_waiting(mut head, true);
+                    refresh_waiting(mut head.waiting, true);
                     state.resuming = true
                 }
                 continue
@@ -1387,14 +1366,21 @@ fn can_seal(last: Option[store.Ticket], held: List[Held], state: HeadLoop) -> bo
     }
 }
 
-fn seal_open[G: send, H: shareable + inert + send](
-    mut head: Head[G, H],
+fn seal_open(
+    mut db: store.Db,
+    out: PublisherPost,
+    images: bool,
+    mut funded: bool,
+    event_width: u64,
+    mut last: Option[store.Ticket],
+    mut group: List[GroupReply],
+    mut held: List[Held],
     wait: bool,
 ) -> Result[bool, store.Error] waits {
-    if !store.submit_journal_group(mut head.db, wait)? {
+    if !store.submit_journal_group(mut db, wait)? {
         return Ok(false)
     }
-    close_group(mut head)?
+    stage_head_group(db, out, images, mut funded, event_width, mut last, mut group, mut held)?
     Ok(true)
 }
 
@@ -1566,7 +1552,7 @@ fn run_requests_turn_item[G: send, H: shareable + inert + send](
     }
     see_anonymous(mut head.anonymous, req.caller)
     if list.len(head.waiting) != 0u64 {
-        refresh_waiting(mut head, true)
+        refresh_waiting(mut head.waiting, true)
     }
     let owner = if option.is_none(req.seed) && cached_owner.number != 0u64 {
         let cur = latest.read(req.identity).number
@@ -1631,23 +1617,15 @@ fn run_requests_turn_body[G: send, H: shareable + inert + send, M](
             break
         }
         let item = next_head_item(mut batch)
-        if !store.turn_batch_active(head.db) {
-            cached_owner.queue = None
-            // A send-once item flushes the batch, so one Requested right before it
-            // runs alone, as a single-item turn does.
-            if next_head_requested(batch) && (!ran_any || state.project_left > 1u64) {
-                if let Requested(_) = view item {
-                    if !ran_any {
-                        let cap = order.min(
-                            list.len(batch.items) + 1u64,
-                            order.max(1u64, state.project_left),
-                        )
-                        queued_batch = list.with_capacity(cap)
-                    }
-                    let _ = store.begin_turn_batch(mut head.db)?
-                }
-            }
-        }
+        prepare_turn_batch(
+            mut head.db,
+            mut cached_owner,
+            batch,
+            item,
+            ran_any,
+            state.project_left,
+            mut queued_batch,
+        )?
         let start = if bytes[M] != bytes[()] {
             history_start(mut head, mut batch.to, item)
         } else {
@@ -1891,7 +1869,7 @@ fn resume_row_writes[G: send, H: shareable + inert + send](
     }
     let _ = task.cancel_join(take timer)
     let _ = channel.send(control.events, WritesResumed)
-    refresh_waiting(mut head, true)
+    refresh_waiting(mut head.waiting, true)
     state.resuming = true
     true
 }

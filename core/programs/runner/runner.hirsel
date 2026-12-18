@@ -796,6 +796,182 @@ type Head[G: send, H: shareable + inert + send] {
     tel: HeadTelemetry,
 }
 
+fn head_upkeep(
+    db: store.Db,
+    mut flights: List[Receiver[()]],
+    mut desk: HeadDesk,
+    timeline: bool,
+    upkeep: Upkeep,
+    inbox: Receiver[HeadInput],
+    mailbox_to: Option[(Clock, Sender[HostOut])],
+    drain: Option[HeadDrain],
+    mut state: HeadLoop,
+) -> Result[(), store.Error] {
+    if list.len(flights) != 0u64 {
+        let held_flights = replace(mut flights, list.new())
+        for take mark in take held_flights {
+            if let Error(Empty) = channel.try_receive(mark) {
+                list.push(mut flights, take mark)
+            }
+        }
+    }
+    store.healthy(db)?
+    report_mailbox_depth(inbox, mailbox_to, mut state)
+    if desk.pins_active {
+        store.desk_pins_sweep(mut desk.pins, db)
+    }
+    if timeline {
+        if let Some(mut history) = desk.history {
+            store.desk_timeline_record(mut history.outbox, db)
+        }
+    }
+    report_attention(db, upkeep, drain, mut state.reported)
+    Ok(())
+}
+
+fn journal_credit_pending(
+    mut db: store.Db,
+    out: PublisherPost,
+    images: bool,
+    mut funded: bool,
+    event_width: u64,
+    mut last: Option[store.Ticket],
+    mut group: List[GroupReply],
+    mut held: List[Held],
+    inbox: Receiver[HeadInput],
+    input: Option[HeadInput],
+    mut state: HeadLoop,
+) -> Result[bool, store.Error] waits {
+    let mut credit_pending = false
+    if state.clocked && can_seal(last, held, state) && !absorb_ready(inbox, input, mut state) {
+        let open = option.is_some(last)
+        // With no older submission there may be no further wake to
+        // retry a missed credit. Wait for receipt only, never for sync.
+        let wait = list.len(held) == 0u64
+            || ticket_frame(option.unwrap(held_ticket(held[0u64]))) > state.submitted
+        if seal_open(
+            mut db,
+            out,
+            images,
+            mut funded,
+            event_width,
+            mut last,
+            mut group,
+            mut held,
+            wait,
+        )? {
+            state.previous = state.submitted
+            state.submitted = ticket_frame(option.unwrap(newest_held_ticket(held)))
+            state.closed_group = state.closed_group || open
+        } else {
+            credit_pending = true
+        }
+        state.absorbing = false
+    }
+    Ok(credit_pending)
+}
+
+fn schedule_head_upkeep(
+    db: store.Db,
+    upkeep: Upkeep,
+    pins_active: bool,
+    flights: List[Receiver[()]],
+    timeline: bool,
+    drain_active: bool,
+    triggers_active: bool,
+    trigger_progress: bool,
+    mut state: HeadLoop,
+) {
+    let version = store.main_commit_version(db)
+    let since = int.saturating_sub(version, upkeep.project_checked)
+    state.project_left = int.saturating_sub(upkeep.policy.project_commits, since)
+    state
+        .upkeep_due = state.closed
+        || option.is_some(state.pause)
+        || state.resuming
+        || state.clock_due
+        || state.idle
+        || drain_active
+        || triggers_active
+        || pins_active
+        || timeline
+        || list.len(flights) != 0u64
+        || state.project_left == 0u64
+        || trigger_progress
+}
+
+fn prepare_turn_batch(
+    mut db: store.Db,
+    mut cached_owner: TurnOwner,
+    batch: HeadBatch,
+    item: HeadIn,
+    ran_any: bool,
+    left: u64,
+    mut queued_batch: List[QueueDelivery],
+) -> Result[(), store.Error] waits {
+    if !store.turn_batch_active(db) {
+        cached_owner.queue = None
+        // A send-once item flushes the batch, so one Requested right before it
+        // runs alone, as a single-item turn does.
+        if next_head_requested(batch) && (!ran_any || left > 1u64) {
+            if let Requested(_) = view item {
+                if !ran_any {
+                    let cap = order.min(list.len(batch.items) + 1u64, order.max(1u64, left))
+                    queued_batch = list.with_capacity(cap)
+                }
+                let _ = store.begin_turn_batch(mut db)?
+            }
+        }
+    }
+    Ok(())
+}
+
+fn expire_head_pause(
+    mut db: store.Db,
+    mut waiting: List[Waiting],
+    control: HeadDrain,
+    mut state: HeadLoop,
+) waits {
+    if option.is_some(state.pause) && pause_expires(state.pause, host.mono_ns(control.clock)) {
+        end_write_pause(mut db, mut state.pause, control, Expired)
+        refresh_waiting(mut waiting, true)
+        state.resuming = true
+    }
+}
+
+fn report_head_settled(
+    group: List[GroupReply],
+    held: List[Held],
+    control: HeadDrain,
+    mut state: HeadLoop,
+) waits {
+    if state.closed
+        && !state.settled
+        && state.live_sessions == 0u64
+        && list.len(group) == 0u64
+        && list.len(held) == 0u64 {
+        let _ = channel.send(control.events, Settled)
+        state.settled = true
+    }
+}
+
+fn refresh_waiting(mut waiting: List[Waiting], unpark: bool) {
+    let mut i = 0u64
+    while i < list.len(waiting) {
+        if !latest.read(waiting[i].req.live).active {
+            let dropped = list.remove(mut waiting, i)
+            if prof.enabled() {
+                request_dropped(call_prof_id(dropped.req))
+            }
+        } else {
+            if unpark {
+                waiting[i].parked = false
+            }
+            i += 1u64
+        }
+    }
+}
+
 fn route_admission[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     take q: Request,

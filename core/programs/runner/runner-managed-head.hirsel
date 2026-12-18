@@ -321,6 +321,38 @@ type ManagedHeadPorts[G: send, H: shareable + inert + send, A: send] {
     settle_for_fork: Option[SettleForkFn],
 }
 
+fn publish_head_start(
+    initial_v: u64,
+    mut ports: HeadPorts,
+    take recorder: Option[FlightRecorder],
+    settle_fork: Option[SettleForkFn],
+    take released: Latest[u64],
+    take posted_w: Option[WatermarkPublisher],
+) {
+    ports.recorder = take recorder
+    ports.settle_for_fork = settle_fork
+    latest.publish(released, arc.new(initial_v))
+    ports.released = Some(take released)
+    if let Some(take w) = take posted_w {
+        let mut pw = take w
+        watermark_publish_version(mut pw, initial_v)
+        ports.posted_watermark = Some(take pw)
+    }
+}
+
+fn release_managed_backing(
+    take temporary: Option[BackingGuard],
+    take workspace: Option[Task[()]],
+    take ended: Result[Option[u64], OpenError],
+) -> Result[Option[u64], StartError] {
+    let _ = take temporary
+    let _ = take workspace
+    match take ended {
+        Ok(due) => Ok(due),
+        Error(take problem) => Error(managed_head_error(take problem)),
+    }
+}
+
 fn head_ended[G: send, H: shareable + inert + send, S: send, A: send](
     take job: ManagedHead[G, H, S, A],
 ) -> () waits {
@@ -367,16 +399,14 @@ fn head_ended[G: send, H: shareable + inert + send, S: send, A: send](
             ) = take ports
             let mut generations = take starting
             let mut head = take hd
-            head.ports.recorder = take recorder
-            head.ports.settle_for_fork = settle_fork
-            let initial_v = store.main_commit_version(head.db)
-            latest.publish(released, arc.new(initial_v))
-            head.ports.released = Some(released)
-            if let Some(take w) = take posted_w {
-                let mut pw = take w
-                watermark_publish_version(mut pw, initial_v)
-                head.ports.posted_watermark = Some(take pw)
-            }
+            publish_head_start(
+                store.main_commit_version(head.db),
+                mut head.ports,
+                take recorder,
+                settle_fork,
+                take released,
+                take posted_w,
+            )
             if let Some(take ports) = replace(mut generations, None) {
                 let mut binding = take ports
                 binding.http = take http
@@ -400,12 +430,7 @@ fn head_ended[G: send, H: shareable + inert + send, S: send, A: send](
                 order_parks(orders),
             )
             stop_grants(take grants)
-            let _ = take temporary
-            let _ = take workspace
-            match take ended {
-                Ok(due) => Ok(due),
-                Error(take problem) => Error(managed_head_error(take problem)),
-            }
+            release_managed_backing(take temporary, take workspace, take ended)
         },
     }
     let _ = channel.send(to, HeadEnded(take ended))
@@ -723,10 +748,13 @@ fn recover_managed_store(
     random: Random,
     fields: ServingFields,
     telemetry: Option[Telemetry],
-    wake: Wake,
+    take wake: Wake,
     to: Sender[LifeEvent],
+    inbox: Receiver[HeadInput],
+    orders: Latest[PlaceOrder],
+    drain: Latest[Option[DrainWindow]],
     discard_registration: scoped fn(),
-) -> Result[(store.Db, Option[BackingGuard], Option[Task[()]]), StartError] waits {
+) -> Result[Option[(store.Db, Option[BackingGuard], Option[Task[()]], Wake)], StartError] waits {
     if let Some(sink) = telemetry {
         note_wake_phase(sink, DIAG_PHASE_STORE_OPEN_START)
     }
@@ -781,7 +809,16 @@ fn recover_managed_store(
         },
     }
     mark_wake(wake, WAKE_STORE_OPEN)
-    Ok((take db, take temporary, take workspace))
+    if !head_advance(
+        to,
+        inbox,
+        HeadStartWait(orders: latest.handle(orders), window: latest.handle(drain)),
+        Recovered,
+    ) {
+        close_unserved_store(take db, take wake, false)?
+        return Ok(None)
+    }
+    Ok(Some((take db, take temporary, take workspace, take wake)))
 }
 
 fn accept_managed_store(
@@ -840,6 +877,71 @@ fn accept_managed_store(
         return Error(Open(Store(take problem)))
     }
     Ok(Some(version))
+}
+
+fn close_unserved_store(
+    take db: store.Db,
+    take wake: Wake,
+    migrated: bool,
+) -> Result[(), StartError] waits {
+    close_store(take db) ?=> Open
+    end_wake(take wake, migrated, false)
+    Ok(())
+}
+
+fn settle_store_acceptance(
+    take accepted: Result[Option[u64], StartError],
+    take db: store.Db,
+    take wake: Wake,
+    migrated: bool,
+) -> Result[Option[(u64, store.Db, Wake)], StartError] waits {
+    match take accepted {
+        Ok(Some(version)) => Ok(Some((version, take db, take wake))),
+        Ok(None) => {
+            close_unserved_store(take db, take wake, migrated)?
+            Ok(None)
+        },
+        Error(take problem) => {
+            let _ = close_store(take db)
+            Error(take problem)
+        },
+    }
+}
+
+fn managed_head_drain(
+    take fields: ServingFields,
+    at_genesis: bool,
+    version: u64,
+    take to: Sender[LifeEvent],
+    take drain: Latest[Option[DrainWindow]],
+    clock: Clock,
+    tasks: Tasks,
+    take head_to: Sender[HeadInput],
+    n_place: u64,
+    take cut: CutActivity,
+    idle: Option[u64],
+) -> HeadDrain {
+    let mut serving_fields = take fields
+    if at_genesis {
+        if let Some(take table) = replace(mut serving_fields.hub_bindings, None) {
+            let mut installed = take table
+            if installed.activation == 0u64 {
+                installed.activation = version
+            }
+            serving_fields.hub_bindings = Some(take installed)
+        }
+    }
+    HeadDrain(
+        events: take to,
+        window: take drain,
+        clock: clock,
+        tasks: tasks,
+        head_to: take head_to,
+        n_place: n_place,
+        cut: take cut,
+        idle: idle,
+        fields: take serving_fields,
+    )
 }
 
 fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
@@ -911,10 +1013,8 @@ fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
     )?
     let mut tel = take initial_telemetry
     let mut pending = Some((take head_registry, take activation))
-    let (
-        take opened,
-        take temporary,
-        take workspace,
+    let Some(
+        (take opened, take temporary, take workspace, take recovered_wake),
     ) = recover_managed_store(
         take backing,
         opening,
@@ -924,24 +1024,19 @@ fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
         random,
         fields,
         telemetry,
-        wake,
+        take wake,
         to,
+        inbox,
+        orders,
+        drain,
         scoped fn() {
             let _ = replace(mut pending, None)
         },
-    )?
-    let mut db = take opened
-    let mut migrated = false
-    if !head_advance(
-        to,
-        inbox,
-        HeadStartWait(orders: latest.handle(orders), window: latest.handle(drain)),
-        Recovered,
-    ) {
-        close_store(take db) ?=> Open
-        end_wake(take wake, migrated, false)
+    )? else {
         return Ok(None)
     }
+    let mut db = take opened
+    let mut migrated = false
     let (take reg_source, take prepared_release) = option.unwrap(take pending)
     let prepared = head_prepare_for(
         mut db,
@@ -964,7 +1059,7 @@ fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
         },
     }
     let mut reg = take prepared_reg
-    let version = match accept_managed_store(
+    let accepted = accept_managed_store(
         mut db,
         persistent,
         take reopened,
@@ -972,7 +1067,7 @@ fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
         fields,
         random,
         telemetry,
-        wake,
+        recovered_wake,
         inbox,
         orders,
         drain,
@@ -980,18 +1075,13 @@ fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
         scoped fn() -> Result[(Bytes, String), OpenError] {
             opened_description(reg, clock, schema, n_place, fields, hosted)
         },
-    ) {
-        Ok(Some(version)) => version,
-        Ok(None) => {
-            close_store(take db) ?=> Open
-            end_wake(take wake, migrated, false)
-            return Ok(None)
-        },
-        Error(take problem) => {
-            let _ = close_store(take db)
-            return Error(take problem)
-        },
+    )
+    let Some(
+        (version, take accepted_db, take wake),
+    ) = settle_store_acceptance(take accepted, take db, take recovered_wake, migrated)? else {
+        return Ok(None)
     }
+    let mut db = take accepted_db
     let running_grants = match take granting {
         Some(take starting) => {
             let reading = match watch_reading(mut db, starting) {
@@ -1112,26 +1202,18 @@ fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
             return Error(hosting_shortage(cap))
         },
     }
-    let mut serving_fields = take fields
-    if at_genesis {
-        if let Some(take table) = replace(mut serving_fields.hub_bindings, None) {
-            let mut installed = take table
-            if installed.activation == 0u64 {
-                installed.activation = version
-            }
-            serving_fields.hub_bindings = Some(take installed)
-        }
-    }
-    let closing = Some(HeadDrain(
-        events: take to,
-        window: take drain,
-        clock: clock,
-        tasks: tasks,
-        head_to: take head_to,
-        n_place: n_place,
-        cut: take cut,
-        idle: idle,
-        fields: take serving_fields,
+    let closing = Some(managed_head_drain(
+        take fields,
+        at_genesis,
+        version,
+        take to,
+        take drain,
+        clock,
+        tasks,
+        take head_to,
+        n_place,
+        take cut,
+        idle,
     ))
     match publish_head(
         take db,
@@ -1171,8 +1253,7 @@ fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
                 let _ = task.cancel_join(take publishing)
                 let Head(db: take owned, ..) = take hd
                 stop_grants(take running_grants)
-                close_store(take owned) ?=> Open
-                end_wake(take wake, migrated, false)
+                close_unserved_store(take owned, take wake, migrated)?
                 return Ok(None)
             }
             let head = box.new(take hd)
@@ -1512,7 +1593,7 @@ fn finish_head[G: send, H: shareable + inert + send](
     ) = take head
     let mut head_ports_end = take head_ports_end0
     fence_queue_claims(head_ports_end)
-    let mut posted_w = replace(mut head_ports_end.posted_watermark, None)
+    let posted_w = replace(mut head_ports_end.posted_watermark, None)
     let (take tables, due_fn) = match take drive {
         Some(take scheduled) => {
             let stop_fn = scheduled.stop_fn
@@ -1527,6 +1608,31 @@ fn finish_head[G: send, H: shareable + inert + send](
             },
         ),
     }
+    finish_head_store(
+        take kept,
+        last_word,
+        take publishing,
+        take served,
+        cut,
+        take tables,
+        due_fn,
+        take posted_w,
+        parks,
+    )
+}
+
+fn finish_head_store(
+    take kept: store.Db,
+    last_word: PublisherPost,
+    take publishing: Task[()],
+    take served: Result[bool, store.Error],
+    cut: bool,
+    take tables: Option[triggers.Tables],
+    due_fn: Option[fn(store.Db, triggers.Tables) -> Result[Option[u64], store.Error] waits],
+    take watermark: Option[WatermarkPublisher],
+    parks: bool,
+) -> Result[Option[u64], OpenError] waits {
+    let mut posted_w = take watermark
     if let Ok(true) = served {} else {
         let _ = send_input(last_word, Halt)
     }

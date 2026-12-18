@@ -29,11 +29,21 @@ fn serving_probe(take input: (ServingProbe, ServingObserver)) waits {
     result.unwrap(channel.send(probe.cleaned, ready))
 }
 
-fn serving_cleanup(take input: (Sender[bool], ServingObserver)) waits {
-    let (take cleaned, take observer) = take input
+resource type ServingCleanup: send {
+    cleaned: Sender[bool],
+    finished: bool,
+} drop(worker) {
+    if let Error(_) = channel.try_send(worker.cleaned, worker.finished) {
+        fail("lost serving cleanup")
+    }
+}
+
+fn serving_cleanup(take input: (ServingCleanup, ServingObserver)) waits {
+    let (take owned, take observer) = take input
+    let mut worker = take owned
     assert(!wait_execution_change(observer))
     wait_serving_end(observer)
-    result.unwrap(channel.send(cleaned, true))
+    worker.finished = true
 }
 
 type ServingChecks: send {
@@ -48,6 +58,20 @@ fn observe_serving(
     tasks: Tasks,
     clock: Clock,
 ) -> ServingChecks waits {
+    let (rejected, drops): (Sender[bool], Receiver[bool]) = channel.new(2u64)
+    let unused = result.unwrap(ServingCleanup(cleaned: take rejected, finished: false))
+    let Error(
+        cap,
+    ) = serve_background(mut config, tasks, 268435456u64, take unused, serving_cleanup) else {
+        fail("admitted a worker beyond the entire serving budget")
+    }
+    assert(cap.requested > cap.available)
+    let Ok(false) = channel.try_receive(drops) else {
+        fail("failed spawn ran or retained the worker")
+    }
+    let Error(Closed) = channel.try_receive(drops) else {
+        fail("failed spawn repeated cleanup or retained the sender")
+    }
     let observer = result.unwrap(serve_observer(mut config))
     let (start, started): (Sender[()], Receiver[()]) = channel.new(1u64)
     let (go, ready): (Sender[()], Receiver[()]) = channel.new(1u64)
@@ -55,7 +79,8 @@ fn observe_serving(
     let (also, other): (Sender[bool], Receiver[bool]) = channel.new(2u64)
     let probe = ServingProbe(clock, starting: take start, ready: take go, cleaned: take done)
     result.unwrap(serve_background(mut config, tasks, 65536u64, take probe, serving_probe))
-    result.unwrap(serve_background(mut config, tasks, 65536u64, take also, serving_cleanup))
+    let cleanup = result.unwrap(ServingCleanup(cleaned: take also, finished: false))
+    result.unwrap(serve_background(mut config, tasks, 65536u64, take cleanup, serving_cleanup))
     result.unwrap(channel.receive(started))
     ServingChecks(
         observer: take observer,
@@ -85,6 +110,7 @@ fn check_serving_end(checks: ServingChecks, served: bool) {
 type ServingTrial: send =
     BeforeStartup
     | DuringStartup
+    | CancelAtAcceptance
     | WhileReady
     | WrongRegistration
     | EarlyReturn
@@ -141,13 +167,6 @@ fn launch_serving_trial(take launch: ServingLaunch) -> ServingResult waits {
     serve_session(mut config, take session)
     serve_max_sessions(mut config, 1u64)
     serve_publisher_bytes(mut config, Some(1048576u64))
-    let (to_unused, unused): (Sender[bool], Receiver[bool]) = channel.new(1u64)
-    if let Ok(
-        (),
-    ) = serve_background(mut config, side.tasks, 268435456u64, take unused, exit_serving_worker) {
-        fail("admitted a worker beyond the entire serving budget")
-    }
-    drop(take to_unused)
     let checks = observe_serving(mut config, side.tasks, side.clock)
     if let Some(take quit) = take trigger {
         result
@@ -272,6 +291,7 @@ fn serving_trial(d: Dir, c: Clock, r: Random, tasks: Tasks, n: Net, trial: Servi
     match trial {
         WhileReady
             | DuringStartup
+            | CancelAtAcceptance
             | EarlyReturn
             | ReadyReturn
             | ReadyFailure
@@ -289,6 +309,13 @@ fn serving_trial(d: Dir, c: Clock, r: Random, tasks: Tasks, n: Net, trial: Servi
                 fail("ready before store acceptance")
             }
             assert(opening.n_place == 262144u64)
+            if let CancelAtAcceptance = trial {
+                let Error(Cancelled(_)) = task.cancel_join(take running) else {
+                    fail("serving task escaped cancellation before acceptance")
+                }
+                check_serving_end(checks, false)
+                return
+            }
             if online {
                 deploy_law_send(mut commands, HostStoreAccepted)
                 result.unwrap(channel.receive(checks.ready))
@@ -362,6 +389,7 @@ fn serving_application_lifecycle(d: Dir, c: Clock, r: Random, tasks: Tasks, n: N
     serving_trial(d, c, r, tasks, n, WhileReady)
     serving_trial(d, c, r, tasks, n, BeforeStartup)
     serving_trial(d, c, r, tasks, n, DuringStartup)
+    serving_trial(d, c, r, tasks, n, CancelAtAcceptance)
     serving_trial(d, c, r, tasks, n, WrongRegistration)
     serving_trial(d, c, r, tasks, n, EarlyReturn)
     serving_trial(d, c, r, tasks, n, ReadyReturn)
