@@ -18,11 +18,10 @@ pub type Plan: send {
 pub type Base: send = Tagged | Rolling | Mirror(String)
 
 pub type Network: send {
-    net: Net,
-    clock: Clock,
-    tasks: Tasks,
-    trust: Trust,
+    scope: client_scope.Scope,
     base: Base,
+    authority: client_scope.Route,
+    authorize: fn(client.Route, String) -> Option[client.Route],
 }
 
 pub type Source: send = Directory(Dir) | Online(Network)
@@ -161,7 +160,7 @@ fn segment(value: String) -> Result[String, Refusal] {
     Ok(take encoded)
 }
 
-fn asset_url(base: Base, tag: String, name: String) -> Result[String, Refusal] {
+pub fn asset_url(base: Base, tag: String, name: String) -> Result[String, Refusal] {
     let mut url = match base {
         Tagged => string.from("https://github.com/hirsel-lang/hirsel/releases/download"),
         Rolling => string.from("https://dl.hirsel.ai/assets"),
@@ -284,18 +283,71 @@ fn request_failure(take error: client.Error) -> Refusal {
     }
 }
 
-fn open_release(network: Network, url: String) -> Result[client.Session, Refusal] {
-    Ok(
-        client.open(
-            network.net,
-            network.clock,
-            network.tasks,
-            clone(network.trust),
-            Release(clone(url)),
-            1,
+type Hop: send = First(Option[Secret]) | Redirect(client.Response)
+
+type Input: send {
+    hop: Hop,
+    range: Option[(u64, u64)],
+}
+
+fn issue(take job: client_scope.Job[Input]) -> Result[client.Response, Refusal] waits {
+    let client_scope.Job(
+        network,
+        clock,
+        tasks,
+        deadline,
+        route: take route,
+        input: take input,
+        ..,
+    ) = take job
+    let client_scope.Route(target: take target, trust: take trust, ..) = take route
+    let Release(url) = clone(target) else {
+        return Error(Unavailable("release route refused"))
+    }
+    let session = client.open(network, clock, tasks, take trust, take target, 1)
+        ?=> |_| Unavailable("release pool unavailable")
+    let Input(hop: take hop, range) = take input
+    let mut headers: List[
+        std.http_client.Header,
+    ] = [std.http_client.Header(name: "Accept-Encoding", value: Public(b"identity"))]
+    if let Some((start, _)) = range {
+        list.push(
+            mut headers,
+            std.http_client.Header(
+                name: "Range",
+                value: Public(string.into_bytes("bytes=\(start)-")),
+            ),
         )
-            ?=> |_| Unavailable("release pool unavailable"),
+    }
+    if let First(Some(token)) = hop {
+        list.push(
+            mut headers,
+            std.http_client.Header(
+                name: "Authorization",
+                value: Protected(b"Bearer ", secret.share(token)),
+            ),
+        )
+    }
+    let req = std.http_client.Fetch(method: "GET", url: take url, headers: take headers, body: [])
+    let until = order.min(deadline, int.saturating_add(host.mono_ns(clock), 60000000000))
+    Ok(
+        match take hop {
+            First(_) => client.release(session, req, until),
+            Redirect(take previous) => client.release_redirect(session, take previous, req, until),
+        }
+            ?=> request_failure,
     )
+}
+
+fn denied(take failure: (client_scope.Refusal, Input)) -> Refusal {
+    let (reason, _) = take failure
+    match reason {
+        Reservation(_) => Unavailable("release task capacity unavailable"),
+        Lookup(TimedOut) => Unavailable("request timed out"),
+        Lookup(Aborted) => Interrupted,
+        Lookup(_) | NoAddress => Unavailable("could not resolve release host"),
+        WrongRoute | NoConnect => Unavailable("release route refused"),
+    }
 }
 
 fn fetch(
@@ -305,49 +357,40 @@ fn fetch(
     range: Option[(u64, u64)],
     limit: u64,
 ) -> Result[Body, Refusal] waits {
+    let _ = https(url)?
+    if network.authority.proxy != None {
+        return Error(Unavailable("release proxy or authentication failed"))
+    }
+    let mut authority = clone(network.authority)
     let mut current = clone(url)
-    let _ = https(current)?
-    let mut session = open_release(network, current)?
-    let mut previous: Option[client.Response] = None
+    let mut hop: Hop = First(
+        match bearer {
+            Some(token) => Some(secret.share(token)),
+            None => None,
+        },
+    )
     let mut hops = 0u64
     loop {
-        let mut headers: List[std.http_client.Header] = list.new()
-        list.push(
-            mut headers,
-            std.http_client.Header(name: "Accept-Encoding", value: Public(b"identity")),
+        let requested = client_scope.Route(
+            target: Release(take current),
+            trust: clone(network.authority.trust),
+            proxy: None,
         )
-        if let Some((start, _)) = range {
-            list.push(
-                mut headers,
-                std.http_client.Header(
-                    name: "Range",
-                    value: Public(string.into_bytes("bytes=\(start)-")),
-                ),
-            )
-        }
-        if hops == 0 {
-            if let Some(token) = bearer {
-                list.push(
-                    mut headers,
-                    std.http_client.Header(
-                        name: "Authorization",
-                        value: Protected(b"Bearer ", secret.share(token)),
-                    ),
-                )
-            }
-        }
-        let req = std.http_client.Fetch(
-            method: "GET",
-            url: clone(current),
-            headers: take headers,
-            body: list.new(),
+        let input = Input(hop: take hop, range)
+        let child = client_scope.start_install(
+            network.scope,
+            authority,
+            take requested,
+            take input,
+            issue,
         )
-        let deadline = int.saturating_add(host.mono_ns(network.clock), 60000000000)
-        let response = match replace(mut previous, None) {
-            None => client.release(session, req, deadline),
-            Some(take last) => client.release_redirect(session, take last, req, deadline),
+            ?=> denied
+        let result = match task.join(take child) {
+            Ok(take answer) => take answer,
+            Error(Cancelled(_)) => return Error(Interrupted),
+            Error(Failed(_)) => return Error(Unavailable("release task failed")),
         }
-            ?=> request_failure
+        let response = (result ?=> denied)?
         let code = std.http_client.status(client.head(response))
         if code == 301 || code == 302 || code == 303 || code == 307 || code == 308 {
             if let Mirror(_) = network.base {
@@ -357,13 +400,13 @@ fn fetch(
                 return Error(Unavailable("exceeded five redirects"))
             }
             current = client.location(response) ?=> |_| Unavailable("invalid redirect")
-            let destination = client.endpoint(Release(clone(current)))
+            let _ = client.endpoint(Release(clone(current)))
                 ?=> |_| Unavailable("refused redirect outside HTTPS")
-            let origin = client.endpoint(client.authority(session)) ?=> request_failure
-            if destination != origin {
-                session = open_release(network, current)?
+            let Some(take approved) = network.authorize(network.authority.target, current) else {
+                return Error(Unavailable("release route refused"))
             }
-            previous = Some(take response)
+            authority.target = take approved
+            hop = Redirect(take response)
             hops += 1
             continue
         }

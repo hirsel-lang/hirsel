@@ -196,13 +196,47 @@ fn listen(n: Net) -> (Listener, String) waits {
 
 type CertificateCase: key + send = Good | WrongName | Expired | Stranger
 
+type Fixture: send {
+    scope: client_scope.Scope,
+    trust: Trust,
+}
+
+fn loopback_redirect(_initial: client.Route, url: String) -> Option[client.Route] {
+    let target: client.Route = Release(clone(url))
+    if result.unwrap(client.endpoint(target)).name == "127.0.0.1" {
+        return Some(take target)
+    }
+    None
+}
+
+fn online(setup: Fixture, url: String) -> Network {
+    Network(
+        scope: clone(setup.scope),
+        base: Tagged,
+        authority: client_scope.Route(
+            target: Release(clone(url)),
+            proxy: None,
+            trust: clone(setup.trust),
+        ),
+        authorize: loopback_redirect,
+    )
+}
+
+fn pinned(setup: Fixture, base: String) -> Network {
+    let plan = fixture_plan()
+    let mirror_base: Base = Mirror(clone(base))
+    let mut network = online(setup, result.unwrap(asset_url(mirror_base, plan.tag, plan.name)))
+    network.base = take mirror_base
+    take network
+}
+
 fn peer(
     n: Net,
     c: Clock,
     tasks: Tasks,
     take site: Listener,
     take script: List[Exchange],
-) -> (Network, Task[()]) {
+) -> (Fixture, Task[()]) {
     peer_certificate(n, c, tasks, take site, take script, Good)
 }
 
@@ -213,7 +247,7 @@ fn peer_certificate(
     take site: Listener,
     take script: List[Exchange],
     certificate: CertificateCase,
-) -> (Network, Task[()]) {
+) -> (Fixture, Task[()]) {
     let rng = provide.random(
         if let Stranger = certificate {
             6456
@@ -266,7 +300,15 @@ fn peer_certificate(
         chain: [take leaf],
         script: take script,
     )
-    let network = Network(net: n, clock: c, tasks, trust: Roots(take roots), base: Tagged)
+    let scope = client_scope.Scope(
+        network: n,
+        clock: c,
+        tasks,
+        random: provide.random(1337),
+        budget: 4194304,
+        deadline: host.mono_ns(c) + 20000000000,
+    )
+    let network = Fixture(scope: take scope, trust: Roots(take roots))
     (take network, task.spawn(tasks, bytes 1048576, take job, serve))
 }
 
@@ -296,7 +338,7 @@ fn redirect_credentials(c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits 
         exchange("/pinned", false, "302 Found\r\nLocation: /denied\r\nContent-Length: 0\r\n\r\n"),
     ]
     let (take endpoints, take origin) = peer(n, c, tasks, take first, take script)
-    let mut network = take endpoints
+    let mut network = online(endpoints, "\(base)/start")
     let sealed = result.unwrap(secret.seal(b"pencil", "tls_send(127.0.0.1)"))
     let token = Some(take sealed)
     let Error(InvalidInput) = request(network, "http://127.0.0.1/no", token, 3) else {
@@ -304,11 +346,13 @@ fn redirect_credentials(c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits 
     }
     assert(result.unwrap(request(network, "\(base)/start", token, 3)) == b"abc")
     result.unwrap(task.join(take destination))
+    network.authority.target = Release("\(base)/downgrade")
     let Error(Unavailable(reason)) = request(network, "\(base)/downgrade", None, 3) else {
         fail("downgrade")
     }
     assert(reason == "refused redirect outside HTTPS")
     network.base = Mirror(clone(base))
+    network.authority.target = Release("\(base)/pinned")
     let Error(Unavailable(why)) = request(network, "\(base)/pinned", None, 3) else {
         fail("mirror redirect")
     }
@@ -378,8 +422,7 @@ fn restart_resume_and_refusals(root: Dir, c: Clock, tasks: Tasks, n: Net) -> Res
         ),
     )
     let (take endpoints, take server) = peer(n, c, tasks, take site, take script)
-    let mut network = take endpoints
-    network.base = Mirror(take base)
+    let network = pinned(endpoints, base)
     let source = Online(take network)
     let mut file = partial(root, "first", b"a")
     let mut interrupted = false
@@ -464,20 +507,16 @@ fn transport_authentication(root: Dir, c: Clock, tasks: Tasks, n: Net) -> Result
         take control,
         [exchange("/ok", false, "200 OK\r\nContent-Length: 3\r\n\r\nabc")],
     )
-    assert(result.unwrap(request(authorized, "\(base)/ok", None, 3)) == b"abc")
+    assert(
+        result.unwrap(request(online(authorized, "\(base)/ok"), "\(base)/ok", None, 3)) == b"abc",
+    )
     result.unwrap(task.join(take accepted))
     let mut file = partial(root, "unchanged", b"a")
     let mut interrupted = false
     for case in [WrongName, Expired, Stranger] {
         let (take site, url) = listen(n)
         let (_, take refused) = peer_certificate(n, c, tasks, take site, list.new(), case)
-        let source = Online(Network(
-            net: n,
-            clock: c,
-            tasks,
-            trust: clone(authorized.trust),
-            base: Mirror(take url),
-        ))
+        let source = Online(pinned(authorized, url))
         let Error(
             Unavailable(reason),
         ) = download_to(source, fixture_plan(), mut file, mut interrupted, no_restart) else {
@@ -516,12 +555,14 @@ fn redirect_limit(c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits {
             "206 Partial Content\r\nContent-Range: bytes 0-2/3\r\nContent-Length: 3\r\n\r\nabc",
         ),
     )
-    let (network, take server) = peer(n, c, tasks, take site, take script)
+    let (setup, take server) = peer(n, c, tasks, take site, take script)
+    let mut network = online(setup, "\(base)/0")
     assert(result.unwrap(request(network, "\(base)/0", None, 3)) == b"abc")
     let Error(Unavailable(reason)) = request(network, "\(base)/0", None, 3) else {
         fail("sixth redirect")
     }
     assert(reason == "exceeded five redirects")
+    network.authority.target = Release("\(base)/partial")
     let Error(Integrity(detail)) = request(network, "\(base)/partial", None, 3) else {
         fail("unsolicited partial")
     }
@@ -533,7 +574,8 @@ fn redirect_limit(c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits {
 @test
 fn wrong_authority(root: Dir, c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits {
     let (take site, base) = listen(n)
-    let (network, take server) = peer(n, c, tasks, take site, list.new())
+    let (setup, take server) = peer(n, c, tasks, take site, list.new())
+    let network = online(setup, "\(base)/start")
     let token = result.unwrap(secret.seal(b"pencil", "tls_send(127.0.0.2)"))
     let Error(Unavailable(reason)) = request(network, "\(base)/start", Some(take token), 3) else {
         fail("wrong bearer authority")
@@ -555,11 +597,11 @@ fn wrong_authority(root: Dir, c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] 
             ),
         ],
     )
-    let mut allowed = take setup
-    allowed.base = Mirror(take address)
+    let allowed = pinned(setup, address)
     let mut denied = clone(allowed)
     denied
-        .net = result
+        .scope
+        .network = result
         .unwrap(net.narrow(
         n,
         [Rule(dir: Connect, prefix: V4(127, 0, 0, 2), bits: 32, ports: (1, 65535), reach: Any)],
@@ -621,8 +663,7 @@ fn cancel_releases_transfer(root: Dir, c: Clock, tasks: Tasks, n: Net) -> Result
     let mut reply = archive_reply("200 OK\r\nContent-Length: 3\r\n\r\n")
     reply.stall = true
     let (take setup, take server) = peer(n, c, tasks, take site, [take reply])
-    let mut network = take setup
-    network.base = Mirror(take base)
+    let network = pinned(setup, base)
     let (started, ready): (Sender[()], Receiver[()]) = channel.new(1)
     let old = partial(root, "old", b"a")
     let mut fresh = partial(root, "new", b"")
@@ -658,8 +699,7 @@ fn resume_across_buffers(root: Dir, c: Clock, tasks: Tasks, n: Net) -> Result[()
     string.push(mut reply.reply, result.unwrap(string.from_utf8(list.filled(100000, b'a'))))
     let (take site, base) = listen(n)
     let (take setup, take server) = peer(n, c, tasks, take site, [take reply])
-    let mut network = take setup
-    network.base = Mirror(take base)
+    let network = pinned(setup, base)
     let mut interrupted = false
     result.unwrap(download_to(Online(take network), plan, mut file, mut interrupted, no_restart))
     assert(!interrupted && result.unwrap(file_size(mut file)) == 1000000)
@@ -690,5 +730,79 @@ fn local_image_and_export(root: Dir) -> Result[(), ()] waits {
     assert(content(mut output) == b"")
     result.unwrap(copy_archive(mut opened, mut output, 3, plan.sha256))
     assert(content(mut output) == b"abc")
+    Ok(())
+}
+
+@test
+fn scoped_release_redirect(c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits {
+    let (take first, base) = listen(n)
+    let (take second, other) = listen(n)
+    let initial = "\(base)/start"
+    let mut redirect = exchange(
+        "/start",
+        true, "307 Temporary Redirect\r\nLocation: \(other)/end\r\nContent-Length: 0\r\n\r\n",
+    )
+    redirect.range = b"bytes=1-"
+    let (
+        setup,
+        take origin,
+    ) = peer(
+        n,
+        c,
+        tasks,
+        take first,
+        [clone(redirect), clone(redirect), clone(redirect), take redirect],
+    )
+    let token = Some(result.unwrap(secret.seal(b"pencil", "tls_send(127.0.0.1)")))
+    let mut network = online(setup, initial)
+    let mut trap = take second
+    let range = Some((1u64, 3u64))
+    let Error(Unavailable(wrong)) = request(network, "\(other)/start", token, 3) else {
+        fail("unapproved initial URL")
+    }
+    assert(wrong == "release route refused")
+    let mut proxy = clone(network)
+    proxy.authority.proxy = Some(result.unwrap(client.endpoint(Release(clone(other)))))
+    let Error(Unavailable(detail)) = request(proxy, initial, token, 3) else {
+        fail("proxy bypass")
+    }
+    assert(detail == "release proxy or authentication failed")
+    network.authorize = fn(first: client.Route, _url: String) -> Option[client.Route] {
+        Some(clone(first))
+    }
+    let Error(Unavailable(stale)) = fetch(network, initial, token, range, 3) else {
+        fail("stale origin authority")
+    }
+    assert(stale == "release route refused")
+    network.authorize = fn(_first: client.Route, url: String) -> Option[client.Route] {
+        Some(Release("\(url)/different"))
+    }
+    let Error(Unavailable(path)) = fetch(network, initial, token, range, 3) else {
+        fail("same peer with wrong path")
+    }
+    assert(path == "release route refused")
+    network.authorize = fn(_first: client.Route, _url: String) -> Option[client.Route] {
+        None
+    }
+    let Error(Unavailable(rejected)) = fetch(network, initial, token, range, 3) else {
+        fail("unauthorized redirect")
+    }
+    assert(rejected == "release route refused")
+    let Error(TimedOut) = host.accept(mut trap, At(c, host.mono_ns(c) + 10000000)) else {
+        fail("connected without exact authority")
+    }
+    let mut reply = exchange(
+        "/end",
+        false,
+        "206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nbc",
+    )
+    reply.range = b"bytes=1-"
+    let (_, take destination) = peer(n, c, tasks, take trap, [take reply])
+    network.authorize = loopback_redirect
+    let response = result.unwrap(fetch(network, initial, token, range, 3))
+    assert(response.offset == 1 && response.length == Some(2))
+    assert(result.unwrap(metadata(take response, 2)) == b"bc")
+    result.unwrap(task.join(take destination))
+    result.unwrap(task.join(take origin))
     Ok(())
 }
