@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path("tools/self-hosting").resolve()))
 import bootstrap
 from registered_shell import (
     check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
-    check_source_reader, check_uncaught, publish_workers, registered_shell,
+    check_source_reader, check_uncaught, expect, paired_program, publish_workers, registered_shell,
 )
 
 
@@ -789,6 +789,76 @@ def check_workers(work, workers):
     print(f"registered Direct: {len(workers)} guest workers, evaluator, SHAKE and verifier, {comparisons} matches")
 
 
+def check_list_get(driver, compiler, kit, work):
+    paired_program(driver, compiler, kit, work, "list_lookup", b"""type Row { name: String, data: Bytes }
+fn at(rows: List[Row], i: u64) -> Option[View[Row]] in rows noalloc {
+    list.get(rows, i)
+}
+pub fn main() -> Result[(), Exit] {
+    let xs = b"abc"
+    let Some(kind) = list.get(xs, 0u64) else { fail("missing") }
+    assert(kind == 97u8)
+    let None = list.get(xs, 3) else { fail("end") }
+    let None = list.get(xs, 18446744073709551615u64) else { fail("wrapped") }
+    let mut rows: List[Row] = list.new()
+    let None = at(rows, 0) else { fail("empty") }
+    list.push(mut rows, Row(name: string.from("one"), data: [41u8]))
+    let Some(row) = at(rows, 0) else { fail("element") }
+    assert(row.name == "one" && row.data[0] == 41u8)
+    assert(rows[0].name == "one")
+    Error(Exit(status: 42))
+}
+""")
+
+
+def check_box(driver, compiler, kit, work):
+    paired_program(driver, compiler, kit, work, "box_node", b"""resource type Note { err: Stderr } drop(n) {
+    let _ = stderr.write(n.err, "cleanup\\n")
+}
+fn wrap(take data: Bytes) -> Box[Bytes] { box.new(take data) }
+fn unwrap(take b: Box[Bytes]) -> Bytes noalloc { box.unbox(take b) }
+pub fn main(err: Stderr) -> Result[(), Exit] waits {
+    let Ok(Error(take cause)) = isolate(fn() {
+        let _ = bound bytes 7 { drop(box.new(1u8)) }
+    }) else { fail("small") }
+    drop(take cause)
+    let Ok(()) = (bound bytes 8 {
+        let a = box.new(1u8)
+        drop(take a)
+        let b: Box[u64] = box.new(42)
+        assert(box.unbox(take b) == 42)
+        drop(box.new(2u8))
+    }) else { fail("refund") }
+    let Ok(Error(take cause)) = isolate(fn() {
+        let _ = bound bytes 15 { drop(box.new((1u64, 2u8))) }
+    }) else { fail("round") }
+    drop(take cause)
+    let Ok(()) = (bound bytes 16 {
+        let pair = box.new((42u64, 2u8))
+        let (x, y) = box.unbox(take pair)
+        assert(x == 42 && y == 2)
+    }) else { fail("pair") }
+    let data = unwrap(wrap([42u8]))
+    assert(data[0] == 42)
+    let Ok(Error(take cause)) = isolate(fn() {
+        let Ok(first) = Note(err: err) else { fail("first") }
+        let _ = bound bytes 0 { drop(box.new(take first)) }
+    }) else { fail("accepted") }
+    drop(take cause)
+    let Ok(last) = Note(err: err) else { fail("last") }
+    let nested = box.new(box.new(take last))
+    drop(take nested)
+    Error(Exit(status: 42))
+}
+""", "Stderr", b"cleanup\ncleanup\n")
+    source = b"fn main() -> i64 { let b = box.new([42i64])\n b[0] }\n"
+    shell, pin = kit
+    result = subprocess.run([compiler, "standalone", "--shell", str(len(shell)),
+                             "--descriptor", pin, f"main:{len(source)}"],
+                            input=shell + source, capture_output=True)
+    expect(result, 70, b"", b"main:2:3: an element read through its Box or Arc payload is outside the native subset\n")
+
+
 def run():
     with tempfile.TemporaryDirectory() as work:
         work = Path(work).resolve()
@@ -813,6 +883,8 @@ def run():
         check_source_map(compiler, kit, work)
         check_capabilities(compiler, kit, work)
         check_uncaught(driver, compiler, kit, work)
+        check_list_get(driver, compiler, kit, work)
+        check_box(driver, compiler, kit, work)
         check_process(compiler, kit, work)
         c2 = check_self_compiled(compiler, kit, work)
         check_source_pin(c2, kit, work, check_source_reader(c2, kit, work))

@@ -408,34 +408,12 @@ def std_sources(driver):
     return driver.parent / manifest["products"]["std"] / "sources/std"
 
 
-def paired_program(driver, compiler, kit, work, name, source):
-    reference = task_program(driver, work, name, source)
+def paired_program(driver, compiler, kit, work, name, source, authority="", stderr=b""):
+    reference = task_program(driver, work, name, source, authority)
     oracle = subprocess.run([reference], capture_output=True)
-    expect(oracle, 42, b"")
+    expect(oracle, 42, b"", stderr)
     image = standalone(compiler, kit, [("main", source)], [], work / (name + "-direct"))
     expect(subprocess.run([image], capture_output=True), oracle.returncode, oracle.stdout, oracle.stderr)
-
-
-def check_list_get(driver, compiler, kit, work):
-    paired_program(driver, compiler, kit, work, "list_lookup", b"""type Row { name: String, data: Bytes }
-fn at(rows: List[Row], i: u64) -> Option[View[Row]] in rows noalloc {
-    list.get(rows, i)
-}
-pub fn main() -> Result[(), Exit] {
-    let xs = b"abc"
-    let Some(kind) = list.get(xs, 0u64) else { fail("missing") }
-    assert(kind == 97u8)
-    let None = list.get(xs, 3) else { fail("end") }
-    let None = list.get(xs, 18446744073709551615u64) else { fail("wrapped") }
-    let mut rows: List[Row] = list.new()
-    let None = at(rows, 0) else { fail("empty") }
-    list.push(mut rows, Row(name: string.from("one"), data: [41u8]))
-    let Some(row) = at(rows, 0) else { fail("element") }
-    assert(row.name == "one" && row.data[0] == 41u8)
-    assert(rows[0].name == "one")
-    Error(Exit(status: 42))
-}
-""")
 
 
 def check_zstd(compiler, kit, std, work):
@@ -795,7 +773,6 @@ pub fn main(t: Tasks, e: Exec, c: Clock) -> Result[(), Exit] waits {
 
 def check_process(compiler, kit, work):
     driver = Path(os.environ["HIRSEL_PREPARED_INSTALL"]).resolve() / "hirsel"
-    check_list_get(driver, compiler, kit, work)
     check_zstd(compiler, kit, std_sources(driver), work)
     check_task_graphs(driver, compiler, kit, work)
     tool = standalone(compiler, kit, [("main", Path("tools/target-shell/child.hirsel").read_bytes())],
