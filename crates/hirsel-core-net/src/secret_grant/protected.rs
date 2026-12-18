@@ -123,7 +123,10 @@ impl SecretPolicy {
 }
 
 const DERIVED_LENGTHS: std::ops::RangeInclusive<u64> = 16..=8160;
-const ORDINARY: u32 = SecretUse::MAC.0 | SecretUse::KDF.0 | SecretUse::DIGEST.0 | SecretUse::AEAD.0;
+// Finite policy from tools/self-hosting/protected_policy.hirsel. Regenerate
+// with python3 -m tools.compiler_cycle.protected_policy --write.
+const FORMS: &[[u64; 7]] = &include!("protected/forms.json");
+const DERIVED: &[u32] = &include!("protected/derived.json");
 
 /// No text or carrier survives admission. Nonce rights occupy separate high bits
 /// so an empty use set can never stand in for a sealed nonce.
@@ -142,15 +145,15 @@ pub fn requested_uses(bytes: &[u8]) -> Result<u64, ProtectedDeny> {
     let mut mask = 0u32;
     for token in text.split(' ') {
         let word = SecretUse::word(token).ok_or(Invalid)?.0;
-        if word & !ORDINARY != 0
-            || mask & word != 0
-            || (mask & SecretUse::AEAD.0 != 0 && word & SecretUse::AEAD.0 != 0)
-        {
+        if mask & word != 0 {
             return Err(Invalid);
         }
         mask |= word;
     }
-    Ok(mask.into())
+    DERIVED
+        .binary_search(&mask)
+        .map(|_| mask.into())
+        .map_err(|_| Invalid)
 }
 
 fn output_policy(mask: u64) -> Option<SecretPolicy> {
@@ -158,23 +161,7 @@ fn output_policy(mask: u64) -> Option<SecretPolicy> {
         return AeadAlg::from_case(u64::from(mask.trailing_zeros() - 32)).map(SecretPolicy::Nonce);
     }
     let bits = u32::try_from(mask).ok()?;
-    if bits == 0 || bits & !ORDINARY != 0 {
-        return None;
-    }
-    // Require canonical implication bits and at most one AEAD construction.
-    let mut rest = bits;
-    let mut aead = false;
-    for (_, word) in SecretUse::WORDS {
-        if rest & word.0 == word.0 {
-            if word.0 & SecretUse::AEAD.0 != 0 && std::mem::replace(&mut aead, true) {
-                return None;
-            }
-            rest &= !word.0;
-        }
-    }
-    if rest != 0 {
-        return None;
-    }
+    DERIVED.binary_search(&bits).ok()?;
     static EMPTY: OnceLock<Arc<[crate::Pattern]>> = OnceLock::new();
     let empty = EMPTY.get_or_init(|| Arc::from([]));
     Some(SecretPolicy::Uses {
@@ -404,51 +391,42 @@ impl Inventory {
             if (record == 1) != matches!(roles.as_slice(), [right] if right.class == "existing") {
                 return None;
             }
-            let mut public_len = 0;
-            match (form, record) {
-                (0, 0 | 1)
-                    if count > 0
-                        && witness == 0
-                        && disclosure == "-"
-                        && (rule == "inherit_narrowed"
-                            || rule.starts_with("exact:")
-                            || rule.starts_with("exact_uses:")) => {}
-                (1 | 2, 0)
-                    if count > 0
-                        && result != 0
-                        && (witness != 0) == (form == 1)
-                        && label(disclosure)
-                        && rule == "-" =>
-                {
-                    public_len = result
+            let (visibility, public_len) = if disclosure == "-" {
+                (0, 0)
+            } else if label(disclosure) {
+                (1, result)
+            } else {
+                let (name, width) = disclosure.split_once(':')?;
+                let width = number(width)?;
+                if !label(name) || width == 0 || width >= result {
+                    return None;
                 }
-                (5 | 6, 0) if count > 0 && witness == 0 => {
-                    let (name, width) = disclosure.split_once(':')?;
-                    public_len = number(width)?;
-                    if !label(name) || public_len == 0 || public_len >= result {
-                        return None;
-                    }
-                    match form {
-                        5 if rule.starts_with("exact:") => {}
-                        6 if rule == "-"
-                            && roles[0].len == result - public_len
-                            && roles[0].class.starts_with("child-only") => {}
-                        _ => return None,
-                    }
-                }
-                (3, 0)
-                    if count == 0
-                        && result != 0
-                        && witness == result
-                        && disclosure == "-"
-                        && rule == "-" => {}
-                (4, 2)
-                    if count == 0
-                        && result != 0
-                        && witness == 0
-                        && disclosure == "-"
-                        && rule == "kdf_restricted" => {}
+                (2, width)
+            };
+            let child = match rule {
+                "-" => 0,
+                "kdf_restricted" => 1,
+                "inherit_narrowed" => 2,
+                _ if rule.starts_with("exact_uses:") => 3,
+                _ if rule.starts_with("exact:") => 4,
                 _ => return None,
+            };
+            let shape = [
+                form,
+                record,
+                (count > 0) as u64,
+                (witness != 0) as u64,
+                (result != 0) as u64,
+                visibility,
+                child,
+            ];
+            if !FORMS.contains(&shape)
+                || (form == 3 && witness != result)
+                || (form == 6
+                    && (roles.first()?.len != result - public_len
+                        || !roles[0].class.starts_with("child-only")))
+            {
+                return None;
             }
             inventory.contracts.push(Contract {
                 id,
@@ -468,21 +446,15 @@ impl Inventory {
         for (i, rule) in rules.into_iter().enumerate() {
             let output = inventory.rule(rule)?;
             let contract = &mut inventory.contracts[i];
-            match (&output, contract.record) {
-                (Rule::Inherit, 1) if contract.result == 0 => inherited = true,
-                (
-                    Rule::Exact {
-                        policy: SecretPolicy::Uses { .. },
-                        min,
-                        max,
-                        ..
-                    },
-                    1,
-                ) if *min == contract.result && min == max && DERIVED_LENGTHS.contains(min) => {
+            if contract.record == 1 {
+                if let Rule::Exact { min, max, .. } = &output {
+                    if *min != contract.result || min != max || !DERIVED_LENGTHS.contains(min) {
+                        return None;
+                    }
                     restricted = true;
+                } else {
+                    inherited = true;
                 }
-                (Rule::Inherit, _) | (_, 1) => return None,
-                _ => {}
             }
             if let Rule::Exact {
                 min, max, policy, ..
