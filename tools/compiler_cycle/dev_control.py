@@ -15,14 +15,14 @@ import subprocess
 import sys
 import tempfile
 
-from . import empty_shell, producer
+from . import darwin_link, empty_shell, producer
 from .build_cache import BuildResult, ComponentSpec, NativeBuildCache
 from .errors import Refused
 from .session import isolated_command
 from tools.lib.hashutil import sha256_bytes, sha256_file
 
 ROOT = Path(__file__).resolve().parents[2]
-TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", darwin_link.TRIPLE)
 IMAGE_LIMIT = 4 << 20
 
 DEV_CONTROL_UNITS = (
@@ -77,6 +77,71 @@ def verify_elf(image: bytes, target: str) -> None:
                 raise Refused(f"dev-control contains unexpected hirsel_core_* symbol: {line.strip()}")
 
 
+def _build_darwin(
+    root: Path,
+    flags: tuple[str, ...],
+    materialize: Path | None,
+    cache: NativeBuildCache | None,
+) -> BuildResult:
+    kit = darwin_link.ensure_darwin_kit()
+    tbd_bytes: bytes = kit["tbd_bytes"]
+    tbd_sha256: str = kit["tbd_sha256"]
+    lld_path: Path = kit["lld"]
+    lld_sha256: str = kit["lld_sha256"]
+
+    def run_with_cache(active_cache: NativeBuildCache) -> BuildResult:
+        with tempfile.TemporaryDirectory(prefix="hirsel-dev-control-driver-") as tmp:
+            driver_path = Path(tmp) / "driver"
+            built_driver = producer.cached_driver(active_cache, root / "compiler", driver_path)
+            driver_sha256 = built_driver.digest
+            spec = ComponentSpec(
+                name="dev-control",
+                units=tuple((module, root / rel) for module, rel in DEV_CONTROL_UNITS),
+                flags=flags,
+                deps=(
+                    ("driver", driver_sha256),
+                    ("darwin-libsystem-tbd", tbd_sha256),
+                    ("darwin-lld", lld_sha256),
+                ),
+                target=darwin_link.TRIPLE,
+            )
+
+            def layout(_seed: dict, resolved: list[tuple[str, bytes]], _work: Path) -> bytes:
+                if sha256_file(driver_path) != driver_sha256:
+                    raise Refused("compiler driver changed during Darwin dev-control layout")
+                args = [
+                    "standalone",
+                    "--shell",
+                    str(len(tbd_bytes)),
+                    "--descriptor",
+                    tbd_sha256,
+                    *flags,
+                    *(f"{name}:{len(text)}" for name, text in resolved),
+                ]
+                proc = subprocess.run(
+                    [*isolated_command(driver_path), *args],
+                    input=tbd_bytes + b"".join(text for _, text in resolved),
+                    capture_output=True,
+                )
+                if sha256_file(driver_path) != driver_sha256:
+                    raise Refused("compiler driver changed after Darwin dev-control layout")
+                if proc.returncode != 0 or proc.stderr or not proc.stdout:
+                    err = proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise Refused(f"Darwin dev-control object layout failed ({proc.returncode}): {err}")
+                linked = darwin_link.link_macho(proc.stdout, tbd_bytes, lld_path)
+                darwin_link.verify_macho(linked, image_limit=IMAGE_LIMIT)
+                return linked
+
+            result = active_cache.build_component(spec, materialize=materialize, mode=0o555, builder=layout)
+            darwin_link.verify_macho(result.data, image_limit=IMAGE_LIMIT)
+            return result
+
+    if cache is not None:
+        return run_with_cache(cache)
+    with NativeBuildCache.open() as opened:
+        return run_with_cache(opened)
+
+
 def build(
     root: Path = ROOT,
     *,
@@ -84,8 +149,10 @@ def build(
     materialize: Path | None = None,
     cache: NativeBuildCache | None = None,
 ) -> BuildResult:
-    """Build and cache the Direct empty-shell `dev-control` executable for `target`."""
+    """Build and cache the Direct `dev-control` executable for `target`."""
     flags = grant_flags(target)
+    if target == darwin_link.TRIPLE:
+        return _build_darwin(root, flags, materialize, cache)
     shell_info = empty_shell.ensure_empty_shell(target=target)
     shell_path: Path = shell_info["shell"]
     receipt = shell_info["receipt"]
@@ -161,6 +228,11 @@ def main() -> None:
         print(f"{args.target} {result.digest} {len(result.data)} hit={int(result.hit)} key={result.key}")
         if args.check:
             assert dest is not None
+            if args.target == darwin_link.TRIPLE:
+                raise Refused(
+                    "--check executes natively on x86_64-unknown-linux-gnu; "
+                    "run tools/tests/dev_control_fd.py on an Apple Silicon macOS 26 host"
+                )
             if args.target != empty_shell.TRIPLE:
                 raise Refused("--check executes natively on x86_64-unknown-linux-gnu; use tools/tests/arm_metadata.py for aarch64")
             proc = subprocess.run(

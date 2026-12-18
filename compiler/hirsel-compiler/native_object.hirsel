@@ -126,7 +126,8 @@ pub fn shell_target(
 ) -> Result[Bytes, String] {
     let room = check.STATIC_ROOM - check.static_size(list.len(c.statics), c.static_count)
     let mut pool: Bytes = list.new()
-    let args = grant_data(mut pool, grants, room)?
+    let shift = if target == member.Aarch64Darwin { DARWIN_SHIFT } else { 0u64 }
+    let args = grant_data(mut pool, grants, room, shift)?
     linked(mut s, m, c, Some((list.len(pool), target, live)), args)?
     Ok(rodata(c, pool))
 }
@@ -217,6 +218,75 @@ fn write_object(code: Bytes, data_bytes: Bytes) -> Bytes {
     section(mut b, sym, 2, 0, sym_at, 72, 5, 2, 8, 24)
     section(mut b, strings, 3, 0, strings_at, list.len(names), 0, 0, 1, 0)
     take b
+}
+
+fn bytes_contains(haystack: Bytes, needle: Bytes) -> bool {
+    let n = list.len(needle)
+    if n == 0 || n > list.len(haystack) { return n == 0 }
+    for i in 0u64 .. list.len(haystack) - n + 1 {
+        if list.slice(haystack, i, i + n) == needle { return true }
+    }
+    false
+}
+
+/// Emit a 16 KiB-aligned macOS 26 arm64 MH_OBJECT for the checked Darwin link
+/// in `s`, validating every imported symbol against the curated libSystem.tbd.
+pub fn darwin_object(s: Session, data: Bytes, tbd: Bytes) -> Result[Bytes, String] {
+    if !bytes_contains(tbd, b"--- !tapi-tbd\n")
+        || !bytes_contains(tbd, b"targets: [ arm64-macos ]")
+        || !bytes_contains(tbd, b"install-name: '/usr/lib/libSystem.B.dylib'")
+        || bytes_contains(tbd, b"hirsel_core_") {
+        return Error("invalid Darwin libSystem.tbd stub")
+    }
+    let Some(link) = checked_link(s) else { return Error("missing native image") }
+    if list.is_empty(link.members) || link.members[0].header.target != member.Aarch64Darwin {
+        return Error("Darwin object requires Aarch64Darwin members")
+    }
+    let mut code = clone(link.image)
+    while list.len(code) % 8 != 0 { list.push(mut code, 0) }
+    let rodata_off = list.len(code)
+    list.append(mut code, data)
+    while list.len(code) % 4 != 0 { list.push(mut code, 0) }
+    if list.len(code) < 8
+        || list.word_le::[u32](code, 0) != 0xD4200040u32
+        || list.word_le::[u32](code, 4) != 0x91000210u32 {
+        return Error("missing Darwin entry rodata placeholder")
+    }
+    let Ok(page_word) = aarch64.patch(aarch64.Page21, 0x90000010u32, 0, rodata_off) else {
+        return Error("Darwin rodata page out of range")
+    }
+    let Ok(lo_word) = aarch64.patch(aarch64.Low12, 0x91000210u32, 4, rodata_off) else {
+        return Error("Darwin rodata offset out of range")
+    }
+    list.set_word_le(mut code, 0, page_word)
+    list.set_word_le(mut code, 4, lo_word)
+    let allowed = darwin_imports()
+    let mut names: List[archive_object.Name] = [
+        archive_object.Name(name: "main", location: archive_object.Text(0)),
+    ]
+    let mut refs: List[archive_object.Fixup] = []
+    for i in 0u64 .. list.len(link.members) {
+        let member.Runtime(id) = link.members[i].header.origin else { continue }
+        if id < DARWIN_IMPORT_FIRST { continue }
+        let idx: u64 = int.widen(id - DARWIN_IMPORT_FIRST)
+        if idx >= list.len(allowed) { return Error("invalid Darwin import id \(id)") }
+        let sym = clone(allowed[idx])
+        let needle = string.into_bytes("\"_\(sym)\"")
+        if !bytes_contains(tbd, needle) {
+            return Error("Darwin import _\(sym) absent from libSystem.tbd")
+        }
+        let at = link.starts[i]
+        if at + 4 > list.len(code) || list.word_le::[u32](code, at) != 0x14000000u32 {
+            return Error("invalid Darwin import stub at \(at)")
+        }
+        let sym_index = list.len(names)
+        list.push(mut names, archive_object.Name(name: take sym, location: archive_object.Import))
+        list.push(mut refs, archive_object.Fixup(at: at, kind: archive_object.Jump26, symbol: sym_index))
+    }
+    match archive_object.object_aligned("aarch64-apple-darwin", take code, [], take names, take refs, 14) {
+        Ok(take obj) => Ok(take obj),
+        Error(_) => Error("Darwin MH_OBJECT emission failed"),
+    }
 }
 
 fn entry_exit(program: bool) -> Bytes {

@@ -1,0 +1,124 @@
+fn darwin_u32(b: Bytes, at: u64) -> u32 {
+    list.word_le(b, at)
+}
+
+fn darwin_tbd(extra: String) -> Bytes {
+    let text = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\ncurrent-version: 1\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [\"___error\", \"__exit\", \"_clock_gettime\", \"_close\", \"_connect\", \"_fcntl\", \"_fstat\", \"_getentropy\", \"_geteuid\", \"_getpeereid\", \"_getsockopt\", \"_mmap\", \"_mprotect\", \"_nanosleep\", \"_openat\", \"_poll\", \"_pthread_fchdir_np\", \"_read\", \"_shutdown\", \"_signal\", \"_socket\", \"_write\", \"_writev\"\(extra)]\n...\n"
+    string.into_bytes(take text)
+}
+
+@test
+fn darwin_direct_emits_macos26_mach_o_for_dev_control_grants() -> Result[(), ()] {
+    let src =
+        #|pub fn main(
+        #|    project: Dir,
+        #|    client: UnixClient,
+        #|    clk: Clock,
+        #|) -> Result[(), Exit] waits {
+        #|    let mut m: Map[String, u64] = map.new()
+        #|    map.insert(mut m, "k", 1u64)
+        #|    let now = host.mono_ns(clk)
+        #|    let _ = host.wait_until(clk, now)
+        #|    let mut buf: Bytes = list.with_capacity(4096)
+        #|    let _ = host.live_metadata(host.read_only(project), mut buf)
+        #|    let _ = host.open_dir(host.read_only(project), ".hirsel-dev")
+        #|    let deadline = At(clk, now + 1000u64)
+        #|    match host.connect_unix_client(client, "dev.sock", deadline) {
+        #|        Ok((mut r, mut w)) => {
+        #|            let _ = host.send_pair(mut w, b"hi", b"", deadline)
+        #|            let _ = host.shutdown_write(take w)
+        #|            let mut reply: Bytes = list.with_capacity(64)
+        #|            let _ = host.recv_bounded(mut r, mut reply, 64, deadline)
+        #|        }
+        #|        Error(_) => {}
+        #|    }
+        #|    Ok(())
+        #|}
+        #|
+    let Ok(take parsed) = check.read(clone(string.as_bytes(src)), 65536) else { fail("darwin src parse") }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take ok) => take ok,
+        Error(r) => fail("darwin src check: \(r.message)"),
+    }
+    let grants: List[native.Grant] = [
+        option.unwrap(native.grant("ReadOnlyDir=.")),
+        option.unwrap(native.grant("UnixClient=/proc/self/fd/8")),
+        option.unwrap(native.grant("Clock")),
+    ]
+    let tbd = darwin_tbd("")
+    assert(standalone.shell_target(tbd) == member.Aarch64Darwin)
+    assert(st_shell_fault(standalone.read_shell(member.Aarch64Darwin, tbd)) == Some(standalone.ShellHeader))
+
+    // Non-live Darwin compilation must refuse live_metadata.
+    let mut s_nonlive = native.session()
+    let Error(why_nonlive) = native.shell_target(mut s_nonlive, m, c, clone(grants), member.Aarch64Darwin, false) else {
+        fail("non-live Aarch64Darwin admitted live_metadata")
+    }
+    assert(why_nonlive == "live_metadata requires the untaped empty shell")
+
+    // Wrong descriptor pin must be refused.
+    let mut wrong_pin = standalone.Pin(
+        target: member.Aarch64Darwin,
+        shell_digest: Some(standalone.sha256_bytes(b"wrong")),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: 16777216,
+    )
+    let mut s_bad = native.session()
+    assert(standalone.compile_standalone(mut s_bad, m, c, clone(grants), clone(tbd), wrong_pin)
+        == Error(standalone.PinShellDigest))
+
+    // A TBD containing hirsel_core_ or missing a required symbol must be refused.
+    let poisoned = darwin_tbd(", \"_hirsel_core_main\"")
+    wrong_pin.shell_digest = Some(standalone.sha256_bytes(poisoned))
+    let Error(standalone.CompileFailed(reason: why_poison)) =
+        standalone.compile_standalone(mut s_bad, m, c, clone(grants), poisoned, wrong_pin) else {
+        fail("poisoned Darwin TBD accepted")
+    }
+    assert(string.contains(why_poison, "invalid Darwin libSystem.tbd"))
+
+    let short_tbd = string.into_bytes("--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [\"__exit\"]\n...\n")
+    wrong_pin.shell_digest = Some(standalone.sha256_bytes(short_tbd))
+    let Error(standalone.CompileFailed(reason: why_missing)) =
+        standalone.compile_standalone(mut s_bad, m, c, clone(grants), short_tbd, wrong_pin) else {
+        fail("incomplete Darwin TBD accepted")
+    }
+    assert(string.contains(why_missing, "absent from libSystem.tbd"))
+
+    // Authenticated macOS 26 libSystem.tbd emits a 16 KiB-aligned arm64 MH_OBJECT.
+    let pin = standalone.Pin(
+        target: member.Aarch64Darwin,
+        shell_digest: Some(standalone.sha256_bytes(tbd)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: 16777216,
+    )
+    let mut s_ok = native.session()
+    let Ok(take obj) = standalone.compile_standalone(mut s_ok, m, c, grants, tbd, pin) else {
+        fail("authenticated Aarch64Darwin compile_standalone failed")
+    }
+    assert(list.len(obj) >= 64)
+    assert(darwin_u32(obj, 0) == 0xfeedfacfu32 && darwin_u32(obj, 4) == 0x0100000cu32 && darwin_u32(obj, 12) == 1u32)
+    let mut pos = 32u64
+    let mut text = 0u64
+    let mut version = 0u64
+    let mut sym_count = 0u64
+    for _ in 0u64 .. int.widen(darwin_u32(obj, 16)) {
+        let cmd = darwin_u32(obj, pos)
+        if cmd == 25u32 { text = pos + 72 }
+        if cmd == 50u32 { version = pos }
+        if cmd == 2u32 { sym_count = int.widen(darwin_u32(obj, pos + 12)) }
+        pos += int.widen(darwin_u32(obj, pos + 4))
+    }
+    assert(text != 0 && version != 0 && sym_count > 1)
+    assert(darwin_u32(obj, version + 8) == 1u32 && darwin_u32(obj, version + 12) == 0x1a0000u32)
+    assert(darwin_u32(obj, text + 52) == 14u32)
+    let code_off: u64 = int.widen(darwin_u32(obj, text + 48))
+    // Entry rodata placeholder must be patched to ADRP x16 + ADD x16, x16, #imm12.
+    assert(darwin_u32(obj, code_off) & 0x9F00001Fu32 == 0x90000010u32)
+    assert(darwin_u32(obj, code_off + 4) & 0xFFC003FFu32 == 0x91000210u32)
+    Ok(())
+}

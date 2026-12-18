@@ -39,6 +39,7 @@ fn grant_data(
     mut data: Bytes,
     grants: List[Grant],
     room: u64,
+    static_shift: u64,
 ) -> Result[List[(u32, u64, bool)], String] {
     let mut args: List[(u32, u64, bool)] = list.new()
     let mut exec = false
@@ -56,7 +57,7 @@ fn grant_data(
             continue
         }
         let value = view g.value
-        let start = check.STATIC + list.len(data)
+        let start = check.STATIC + static_shift + list.len(data)
         let raw = string.as_bytes(value)
         if list.len(raw) == 0 || list.len(data) + 32 + list.len(raw) > room {
             return Error("invalid grant size")
@@ -142,4 +143,178 @@ fn arm_routines(mut out: List[member.Member], live: bool) -> Result[(), String] 
         list.push(mut out, arm_member(id, take code, call, literal)?)
     }
     append_decimal(mut out, take decimal)
+}
+
+fn darwin_import_id(name: String) -> Option[u32] {
+    let allowed = darwin_imports()
+    for i in 0u64 .. list.len(allowed) {
+        if allowed[i] == name { return Some(DARWIN_IMPORT_FIRST + int.narrow(i)) }
+    }
+    None
+}
+
+fn is_arm_pure_cpu(name: String) -> bool {
+    name == "list_at"
+        || name == "narrow"
+        || name == "same_bytes"
+        || name == "utf8_valid"
+        || name == "move_bytes"
+        || name == "hex_bytes"
+        || name == "sha256_blocks"
+        || name == "xxh3_short"
+        || name == "xxh3_stripes"
+        || name == "xxh3_blocks"
+        || name == "ct_barrier"
+        || name == "ct_eq_fixed"
+        || name == "aes_round"
+        || name == "clmul"
+}
+
+fn arm_darwin_member(
+    id: u32,
+    take code: Bytes,
+    internal: Option[member.Symbol],
+    literal: u64,
+    sites: List[(u64, String)],
+) -> Result[member.Member, String] {
+    let n = list.len(code) - literal
+    let mut insns: List[u64] = []
+    let mut calls: List[u64] = []
+    let mut returns: List[u64] = []
+    let mut refs: List[member.Reference] = []
+    let mut next_site = 0u64
+    let mut saw_internal = 0u64
+    for k in 0u64 .. n / 4 {
+        let off = k * 4
+        list.push(mut insns, off)
+        let word: u32 = list.word_le(code, off)
+        if word & 0xFFE0001Fu32 == 0xD4000001u32 {
+            return Error("Darwin runtime member cannot contain raw svc")
+        }
+        if word == 0xD65F03C0u32 { list.push(mut returns, off) }
+        if word == 0xD63F0200u32 { list.push(mut calls, off) }
+        if word & 0xFC000000u32 == 0x94000000u32 {
+            if word != 0x94000000u32 { return Error("nonzero Darwin runtime call displacement") }
+            if next_site >= list.len(sites) || sites[next_site].0 != off {
+                return Error("unaccounted Darwin runtime call")
+            }
+            let sym_name = view sites[next_site].1
+            next_site += 1
+            let dest = if sym_name == "__hirsel_entry" || sym_name == "__hirsel_sha256_blocks" {
+                let Some(sym) = internal else { return Error("unexpected internal Darwin call") }
+                saw_internal += 1
+                sym
+            } else {
+                let Some(imp_id) = darwin_import_id(sym_name) else {
+                    return Error("disallowed Darwin import \(sym_name)")
+                }
+                member.Runtime(imp_id)
+            }
+            list.push(mut calls, off)
+            list.push(mut refs, direct_aarch64.call_ref(off, dest))
+        }
+    }
+    if next_site != list.len(sites) || saw_internal != (if internal == None { 0u64 } else { 1u64 }) {
+        return Error("invalid Darwin runtime call count")
+    }
+    let mut sections: List[member.Section] = [member.Section(role: member.Code, align: 16, start: 0, len: n, zero: 0)]
+    if literal != 0 {
+        list.push(mut sections, member.Section(role: member.Data, align: 4, start: n, len: literal, zero: 0))
+    }
+    let origin = member.Runtime(id)
+    Ok(member.Member(
+        header: member.Header(schema: member.SCHEMA, target: member.Aarch64Darwin,
+            backend: member.DIRECT, origin: origin, revision: 0, sections: list.len(sections), limit: 4096),
+        bytes: take code,
+        sections: take sections,
+        defs: [member.Def(symbol: origin, revision: 0, visibility: member.Exported,
+            section: 0, offset: 0, extent: n, role: member.Code)],
+        refs: take refs,
+        exec: member.Exec(entry: 0, frame: 0, status: 0, insns: take insns,
+            calls: take calls, returns: take returns, fails: []),
+    ))
+}
+
+fn darwin_import_stub(imp_id: u32) -> member.Member {
+    let origin = member.Runtime(imp_id)
+    member.Member(
+        header: member.Header(schema: member.SCHEMA, target: member.Aarch64Darwin,
+            backend: member.DIRECT, origin: origin, revision: 0, sections: 1, limit: 4096),
+        bytes: b"\x00\x00\x00\x14",
+        sections: [member.Section(role: member.Code, align: 4, start: 0, len: 4, zero: 0)],
+        defs: [member.Def(symbol: origin, revision: 0, visibility: member.Exported,
+            section: 0, offset: 0, extent: 4, role: member.Code)],
+        refs: [],
+        exec: member.Exec(entry: 0, frame: 0, status: 0, insns: [0], calls: [], returns: [], fails: []),
+    )
+}
+
+fn arm_darwin_routines(mut out: List[member.Member], live: bool) -> Result[(), String] {
+    let core = direct.runtime_names()
+    let host = direct.host_names()
+    let (core_need, decimal) = needed_routines(out)?
+    let mut need = take core_need
+    let first = list.len(core)
+    let end = first + list.len(ir.decimal_ops())
+    list.fill(mut need, list.len(host), false)
+    for m in out {
+        for r in m.refs {
+            let member.Runtime(id) = r.target else { continue }
+            if id >= DARWIN_IMPORT_FIRST { continue }
+            if id >= direct.HOST_FIRST && int.widen(id - direct.HOST_FIRST) < list.len(host) {
+                need[first + int.widen(id - direct.HOST_FIRST)] = true
+            } else if id < direct.FIRST_RUNTIME || int.widen(id - direct.FIRST_RUNTIME) >= end {
+                return Error("unsupported AArch64 Darwin runtime member \(id)")
+            }
+        }
+    }
+    for i in 0u64 .. list.len(need) {
+        if !need[i] { continue }
+        let (id, name) = if i < first {
+            (direct.FIRST_RUNTIME + int.narrow(i), clone(core[i]))
+        } else {
+            (direct.HOST_FIRST + int.narrow(i - first), clone(host[i - first]))
+        }
+        if name == "live_metadata" && !live {
+            return Error("live_metadata requires the untaped empty shell")
+        }
+        let call = if i == SHA256_ROUTINE {
+            Some(member.Runtime(direct.FIRST_RUNTIME + int.narrow(SHA256_BLOCKS_ROUTINE)))
+        } else { None }
+        if name == "live_metadata" {
+            let Some((take code, literal, calls)) = arm_darwin_live_metadata() else {
+                return Error("missing Darwin live_metadata member")
+            }
+            list.push(mut out, arm_darwin_member(id, take code, None, literal, calls)?)
+        } else if let Some((take code, literal, calls)) = arm_darwin(name) {
+            list.push(mut out, arm_darwin_member(id, take code, call, literal, calls)?)
+        } else if is_arm_pure_cpu(name) {
+            let Some((take code, literal)) = arm_linux(name) else {
+                return Error("unsupported AArch64 Darwin runtime operation \(name)")
+            }
+            list.push(mut out, arm_darwin_member(id, take code, None, literal, [])?)
+        } else {
+            return Error("unsupported AArch64 Darwin runtime operation \(name)")
+        }
+    }
+    append_decimal(mut out, take decimal)?
+    let allowed = darwin_imports()
+    let mut used: List[bool] = []
+    list.fill(mut used, list.len(allowed), false)
+    for m in out {
+        for r in m.refs {
+            let member.Runtime(id) = r.target else { continue }
+            if id >= DARWIN_IMPORT_FIRST {
+                let idx: u64 = int.widen(id - DARWIN_IMPORT_FIRST)
+                if idx >= list.len(allowed) { return Error("invalid Darwin import id \(id)") }
+                used[idx] = true
+            }
+        }
+    }
+    for i in 0u64 .. list.len(used) {
+        if used[i] {
+            list.push(mut out, darwin_import_stub(DARWIN_IMPORT_FIRST + int.narrow(i)))
+        }
+    }
+    Ok(())
 }
