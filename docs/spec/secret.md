@@ -25,6 +25,8 @@ designation on its last release. Erase owned storage, cached expanded keys and
 private staging before reuse or return to the allocator. Release each retained
 charge once, after its final owner releases it.
 
+### SECRET-1: Payload layouts
+
 The admitted layouts are byte strings and closed nominal records with exactly
 two owned `Bytes` fields. For example, a record with fields `left` and `right`
 owns both spans, even when their lengths differ. The layout identity binds the
@@ -43,6 +45,8 @@ recursive records, custom finalizers, and any shape whose size, lifetime or
 cleanup cannot be established before access.
 
 ## Invocation
+
+### SECRET-2: Protected invocation
 
 A `secret fn` wrapper has one checked invocation. For two inputs its body
 uses `protected.combine2(kernel, CONTRACT, left, right, a, b, mut out)` or
