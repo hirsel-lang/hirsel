@@ -1,22 +1,53 @@
-// The binding selects the entry and authority before admitting a paid session.
-// A proxy route must never fall back to a direct connection.
-pub fn package_open[X: send](
-    job: client_scope.Job[X],
+// The issuer resolves the policy for the requested route before scope admission.
+// Keep proxy credentials out of the endpoint and any route diagnostics.
+pub type Request[X: send]: send {
+    proxy: std.http_client.ProxyPolicy,
+    input: X
+}
+
+fn package_open[X: send](
+    take job: client_scope.Job[Request[X]],
     connections: u16,
-) -> Result[client.Session, client.Error] {
-    match job.route.target {
+) -> (Result[client.Session, client.Error], X, u64) {
+    let client_scope.Job(
+        network,
+        clock,
+        tasks,
+        deadline,
+        route: take route,
+        input: take request,
+        ..,
+    ) = take job
+    let Request(proxy: take policy, input: take input) = take request
+    match route.target {
         Registry(_) | Archive(_) | Git(_) => {},
-        _ => return Error(Denied),
+        _ => return (Error(Denied), take input, deadline),
     }
-    client.open_proxy(
-        job.network,
-        job.clock,
-        job.tasks,
-        clone(job.route.trust),
-        clone(job.route.target),
-        clone(job.route.proxy),
-        connections,
-    )
+    // A changed bypass or proxy must never silently select another peer.
+    let pool: Result[
+        client.Session,
+        client.Error,
+    ] = match client.resolve_proxy(policy, route.target) {
+        Error(take why) => Error(take why),
+        Ok(peer) => if let Some(client.Endpoint(secure: true, ..)) = view route.proxy {
+            Error(ProxyOrAuth)
+        } else if peer != route.proxy {
+            Error(Denied)
+        } else {
+            let client_scope.Route(target: take target, trust: take trust, ..) = take route
+            client.open_with_proxy(
+                network,
+                clock,
+                tasks,
+                take trust,
+                take target,
+                take policy,
+                connections,
+                0xffffffffffffffff,
+            )
+        },
+    }
+    (take pool, take input, deadline)
 }
 
 pub type Object: send {
@@ -33,21 +64,23 @@ pub type Batch: send {
 }
 
 pub fn registry_session(
-    take job: client_scope.Job[Batch],
+    take job: client_scope.Job[Request[Batch]],
 ) -> Result[List[Option[Bytes]], client.Error] waits {
-    let Registry(origin) = view job.route.target else {
+    let workers = job.input.input.workers
+    let (take opened, take batch, deadline) = package_open(take job, workers)
+    let pool = (take opened)?
+    let Registry(origin) = client.authority(pool) else {
         return Error(Denied)
     }
-    let pool = package_open(job, job.input.workers)?
     let mut results: List[Option[Bytes]] = list.new()
-    for item in job.input.objects {
+    for item in batch.objects {
         task.check_cancel()
         let response = registry(
             pool,
             origin,
             item.path,
             item.revalidate,
-            job.deadline,
+            deadline,
             item.connect_ns,
             item.silence_ns,
         )?
@@ -68,12 +101,12 @@ pub type ArchiveJob: send {
 }
 
 pub fn archive_session(
-    take job: client_scope.Job[ArchiveJob],
+    take job: client_scope.Job[Request[ArchiveJob]],
 ) -> Result[Download, client.Error] waits {
-    let pool = package_open(job, 1)?
-    let client_scope.Job(route: take route, input: take input, deadline, ..) = take job
+    let (take opened, take input, deadline) = package_open(take job, 1)
+    let pool = (take opened)?
     let ArchiveJob(previous: take previous, connect_ns, silence_ns) = take input
-    let Archive(url) = view route.target else {
+    let Archive(url) = client.authority(pool) else {
         return Error(Denied)
     }
     match take previous {
@@ -156,10 +189,9 @@ fn acquire(
 }
 
 pub fn git_session(
-    take job: client_scope.Job[GitJob],
+    take job: client_scope.Job[Request[GitJob]],
 ) -> (Result[Outcome, client.Error], git.Budget) waits {
-    let session = package_open(job, 1)
-    let client_scope.Job(route: take route, input: take input, deadline, ..) = take job
+    let (take session, take input, deadline) = package_open(take job, 1)
     let GitJob(
         auth: take auth,
         goal: take goal,
@@ -168,12 +200,12 @@ pub fn git_session(
         connect_ns,
         silence_ns,
     ) = take input
-    let Git(repository) = view route.target else {
-        return (Error(Denied), take initial)
-    }
     let pool = match take session {
         Ok(take opened) => take opened,
         Error(take e) => return (Error(take e), take initial)
+    }
+    let Git(repository) = client.authority(pool) else {
+        return (Error(Denied), take initial)
     }
     let mut budget = take initial
     let answer = acquire(
@@ -193,23 +225,24 @@ pub fn git_session(
 // A frame decoder needs the body as it arrives, before materializing any
 // decompressed bytes. Its lease and size bound follow it out of the task.
 pub fn registry_stream(
-    take job: client_scope.Job[Object],
+    take job: client_scope.Job[Request[Object]],
 ) -> Result[Option[client.Response], client.Error] waits {
-    let Registry(origin) = view job.route.target else {
+    let (take opened, take object, deadline) = package_open(take job, 1)
+    let pool = (take opened)?
+    let Registry(origin) = client.authority(pool) else {
         return Error(Denied)
     }
-    let pool = package_open(job, 1)?
     let response = registry(
         pool,
         origin,
-        job.input.path,
-        job.input.revalidate,
-        job.deadline,
-        job.input.connect_ns,
-        job.input.silence_ns,
+        object.path,
+        object.revalidate,
+        deadline,
+        object.connect_ns,
+        object.silence_ns,
     )?
     let Some(take body) = take response else {
         return Ok(None)
     }
-    Ok(Some(client.bounded(take body, job.input.limit)?))
+    Ok(Some(client.bounded(take body, object.limit)?))
 }
