@@ -11,7 +11,7 @@ type LocalMember {
     id: String,
     version: String,
     sources: List[(String, List[String])],
-    edges: List[(String, String, String)],
+    edges: List[(String, String, String, u32)],
     restricted: bool,
     root_limit: Option[u64],
     comptime: Comptime,
@@ -19,7 +19,7 @@ type LocalMember {
     test_sources: List[(String, List[String])],
     test_root_limit: Option[u64],
     test_streams: u32,
-    test_edges: List[(String, String, String)]
+    test_edges: List[(String, String, String, u32)]
 }
 
 // The MEM-34 budget `doc` declares, each omitted field and an omitted record taking the default.
@@ -241,27 +241,44 @@ fn stream_bit(t: u32) -> u32 {
     0
 }
 
-type CapabilitySite: key = PathAuthority | SelectedProgram | OtherProgram
+fn cap_bit(t: u32) -> u32 {
+    if t == types.DIR || t == types.HOST_ENTRIES { return 16 }
+    if t == types.TASKS || t == types.CAUSES || t == types.STOP_TRIGGER { return 32 }
+    if t == types.COMPILER { return 64 }
+    stream_bit(t)
+}
+
+type CapabilitySite: key = PathAuthority | SelectedProgram | CheckProgram | OtherProgram
 
 fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: CapabilitySite) -> Result[u32, String] {
     let n = source.hcfg.node(doc, id)
     if n.kind != source.hcfg.LIST { return Error("expected capability list") }
     let mut mask = 0u32
     let mut seen_compiler = false
+    let mut seen_tasks = false
+    let allow_check = site == CheckProgram || site == OtherProgram
     for i in 0u32 .. n.count {
         let v = source.hcfg.child(doc, id, i)
-        if site == OtherProgram && cfg_is(doc, v, source.hcfg.NAME, "Compiler") {
+        if allow_check && cfg_is(doc, v, source.hcfg.NAME, "Compiler") {
             if seen_compiler { return Error("duplicate member capability") }
             seen_compiler = true
+            if site == CheckProgram { mask = mask | 64 }
             continue
         }
-        if site == OtherProgram && cfg_is(doc, v, source.hcfg.CALL, "Dir") {
+        if allow_check && cfg_is(doc, v, source.hcfg.NAME, "Tasks") {
+            if seen_tasks { return Error("duplicate member capability") }
+            seen_tasks = true
+            if site == CheckProgram { mask = mask | 32 }
+            continue
+        }
+        if allow_check && cfg_is(doc, v, source.hcfg.CALL, "Dir") {
             if source.hcfg.node(doc, v).count != 1 { return Error("invalid directory grant") }
             let path = cfg_text(doc, source.hcfg.child(doc, v, 0))?
             if string.is_empty(path) { return Error("invalid directory grant") }
             for b in string.as_bytes(path) {
                 if b == 0 { return Error("invalid directory grant") }
             }
+            if site == CheckProgram { mask = mask | 16 }
             continue
         }
         let t = if cfg_is(doc, v, source.hcfg.NAME, "Stdin") { types.STDIN }
@@ -276,18 +293,22 @@ fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: Capabilit
     Ok(mask)
 }
 
-fn member_program(doc: source.hcfg.Document, selected: bool) -> Result[Option[(List[String], String, u32)], String] {
+fn member_program(doc: source.hcfg.Document, selected: bool, check_only: bool) -> Result[Option[(List[String], String, u32)], String] {
     let Some(id) = cfg_option(doc, source.hcfg.root(), "program")? else { return Ok(None) }
     if !cfg_is(doc, id, source.hcfg.CALL, "Program") { return Error("expected Program") }
     cfg_fields(doc, id, ["module", "function", "grants"])?
-    let site: CapabilitySite = if selected { SelectedProgram } else { OtherProgram }
+    let site: CapabilitySite = if selected {
+        if check_only { CheckProgram } else { SelectedProgram }
+    } else {
+        OtherProgram
+    }
     let grants = if let Some(g) = cfg_option(doc, id, "grants")? { stream_set(doc, g, site)? } else { 0u32 }
     let name = if let Some(v) = cfg_option(doc, id, "module")? { cfg_text(doc, v)? } else { "main" }
     let function = if let Some(v) = cfg_option(doc, id, "function")? { cfg_text(doc, v)? } else { "main" }
     Ok(Some((member_module(name)?, take function, grants)))
 }
 
-fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool) -> Result[LocalMember, String] {
+fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool, check_only: bool) -> Result[LocalMember, String] {
     let doc = cfg_document(take data, "Package", [
         "name", "version", "min_hirsel", "charge", "sources", "dependencies", "program", "tests", "build", "comptime",
     ])?
@@ -303,7 +324,7 @@ fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool) 
     let mut test_sources: List[(String, List[String])] = list.new()
     let mut test_root_limit: Option[u64] = None
     let mut test_streams = 0u32
-    let mut test_edges: List[(String, String, String)] = list.new()
+    let mut test_edges: List[(String, String, String, u32)] = list.new()
     let mut test_restricted = false
     if let Some(tests) = cfg_option(doc, root, "tests")? {
         if !cfg_is(doc, tests, source.hcfg.CALL, "Tests") { return Error("expected Tests") }
@@ -326,7 +347,8 @@ fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool) 
                 test_root_limit = Some(n)
             }
             if let Some(g) = cfg_given(doc, tests, "grants")? {
-                test_streams = stream_set(doc, g, SelectedProgram)?
+                let test_site: CapabilitySite = if check_only { CheckProgram } else { SelectedProgram }
+                test_streams = stream_set(doc, g, test_site)?
             }
             if let Some(r) = cfg_given(doc, tests, "runs")? {
                 let pairs = cfg_pairs_of(doc, r, "tests.runs")?
@@ -358,8 +380,8 @@ fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool) 
     }
     if list.is_empty(sources) { return Error("missing sources") }
     let (edges, production_restricted) = member_edges(doc, cfg_pairs(doc, "dependencies")?)?
-    for (alias, _, _) in test_edges {
-        for (bound, _, _) in edges {
+    for (alias, _, _, _) in test_edges {
+        for (bound, _, _, _) in edges {
             if alias == bound { return Error("duplicate test dependency alias") }
         }
     }
@@ -372,7 +394,7 @@ fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool) 
     Ok(LocalMember(
         dir: clone(dir), root: take module, id: "\(name)@\(parts[0])", name: take name,
         version: take version, sources: take sources, edges: take edges, restricted: restricted,
-        program: member_program(doc, selected && !test_mode)?, root_limit: root_limit, comptime: member_comptime(doc)?,
+        program: member_program(doc, selected && !test_mode, check_only)?, root_limit: root_limit, comptime: member_comptime(doc)?,
         test_sources: take test_sources, test_root_limit: test_root_limit, test_streams: test_streams,
         test_edges: take test_edges,
     ))
@@ -381,8 +403,8 @@ fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool) 
 // The bindings `pairs` declares, each an alias, its `name@major` and its member path (empty
 // for the toolchain), and whether any of them passes a nonempty Path authority.
 fn member_edges(doc: source.hcfg.Document, pairs: List[(String, source.hcfg.NodeId)])
-    -> Result[(List[(String, String, String)], bool), String] {
-    let mut edges: List[(String, String, String)] = list.new()
+    -> Result[(List[(String, String, String, u32)], bool), String] {
+    let mut edges: List[(String, String, String, u32)] = list.new()
     let mut restricted = false
     for (alias, v) in pairs {
         let std = cfg_is(doc, v, source.hcfg.CALL, "Toolchain")
@@ -403,7 +425,7 @@ fn member_edges(doc: source.hcfg.Document, pairs: List[(String, source.hcfg.Node
         let major = cfg_uint(doc, cfg_get(doc, v, "major")?, source.number.U32)?
         if std && (package != "std" || major != 1 || auth != 0) { return Error("unsupported toolchain binding") }
         if auth != 0 { restricted = true }
-        list.push(mut edges, (clone(alias), "\(package)@\(major)", take path))
+        list.push(mut edges, (clone(alias), "\(package)@\(major)", take path, auth))
     }
     Ok((take edges, restricted))
 }
@@ -425,12 +447,12 @@ fn workspace_dirs(take data: Bytes) -> Result[List[String], String] {
     Ok(take names)
 }
 
-fn workspace_members(dirs: List[String], mut files: Map[String, Bytes], selected: String, test_mode: bool) -> Result[List[LocalMember], String] {
+fn workspace_members(dirs: List[String], mut files: Map[String, Bytes], selected: String, test_mode: bool, check_only: bool) -> Result[List[LocalMember], String] {
     let mut rows: List[LocalMember] = list.new()
     let mut by_name: Map[String, bool] = map.new()
     for dir in dirs {
         let path = "\(dir)/hirsel.hcfg"
-        let row = local_member(dir, captured_file(mut files, path)?, dir == selected, test_mode) ?=> |why| "\(path):1: \(why)"
+        let row = local_member(dir, captured_file(mut files, path)?, dir == selected, test_mode, check_only) ?=> |why| "\(path):1: \(why)"
         if option.is_some(map.get(by_name, row.name)) { return Error("\(path):1: duplicate package name") }
         map.insert(mut by_name, clone(row.name), true)
         list.push(mut rows, take row)
@@ -452,12 +474,12 @@ fn frozen_members(rows: List[LocalMember], by_id: Map[String, u64], head: u64, t
     let mut packages = toolchain()
     for i in 0u64 .. list.len(rows) {
         let mut aliases: List[source.syntax.Binding] = list.new()
-        for (alias, id, path) in rows[i].edges {
+        for (alias, id, path, _) in rows[i].edges {
             let (_, p) = edge_target(rows, by_id, id, path)?
             list.push(mut aliases, source.syntax.Binding(alias: clone(alias), package: p))
         }
         if test && i == head {
-            for (alias, id, path) in rows[i].test_edges {
+            for (alias, id, path, _) in rows[i].test_edges {
                 let (_, p) = edge_target(rows, by_id, id, path)?
                 list.push(mut aliases, source.syntax.Binding(alias: clone(alias), package: p))
             }
@@ -479,7 +501,7 @@ fn lock_text(rows: List[LocalMember], by_id: Map[String, u64], file: String, tes
         }
         let mut targets: List[String] = list.new()
         let mut edges: Map[String, String] = map.new()
-        for (_, id, path) in all {
+        for (_, id, path, _) in all {
             let (name, _) = edge_target(rows, by_id, id, path)?
             if string.is_empty(path) { needs_std = true }
             if !option.is_some(map.get(edges, name)) {
@@ -560,7 +582,8 @@ pub type MemberInput {
     function: String,
     streams: u32,
     root_limit: Option[u64],
-    comptime: List[Comptime]
+    comptime: List[Comptime],
+    authority: List[u32]
 }
 
 type MemberPlan {
@@ -569,7 +592,8 @@ type MemberPlan {
     order: List[u64],
     head: u64,
     needs_std: bool,
-    tested: bool
+    tested: bool,
+    authority: List[u32]
 }
 
 fn member_dirs(mut files: Map[String, Bytes]) -> Result[List[String], String] {
@@ -578,8 +602,8 @@ fn member_dirs(mut files: Map[String, Bytes]) -> Result[List[String], String] {
 
 // The selected closure of the workspace. In `test_mode` a member's test edges need
 // `hirsel.test.lock`, checked here when `test_lock` holds, and only `dir`'s tests bind them.
-fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String, test_mode: bool, test_lock: bool) -> Result[MemberPlan, String] {
-    let rows = workspace_members(dirs, mut files, dir, test_mode)?
+fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String, test_mode: bool, test_lock: bool, check_only: bool) -> Result[MemberPlan, String] {
+    let rows = workspace_members(dirs, mut files, dir, test_mode, check_only)?
     let mut by_id: Map[String, u64] = map.new()
     for i in 0u64 .. list.len(rows) { map.insert(mut by_id, clone(rows[i].id), i) }
     frozen_lock(rows, by_id, mut files, "hirsel.lock", false)?
@@ -595,23 +619,35 @@ fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String, t
     let Some(head) = selected else { return Error("hirsel.hcfg:1: missing selected member") }
     let packages = frozen_members(rows, by_id, head, test_mode) ?=> |why| "hirsel.lock:1: \(why)"
     let order = member_order(packages, head + 2)?
+    let mut authority: List[u32] = list.new()
+    for _ in 0u64 .. list.len(packages) { list.push(mut authority, 0u32) }
     let mut needs_std = false
     for p in order {
         let row = view rows[p - 2]
-        if row.restricted { return Error("\(row.dir)/hirsel.hcfg:1: nonempty Path authority in closure") }
+        if !check_only && row.restricted { return Error("\(row.dir)/hirsel.hcfg:1: nonempty Path authority in closure") }
         for edge in row.edges {
             if string.is_empty(edge.2) { needs_std = true }
+            else if check_only && edge.3 != 0 {
+                if let Some(j) = map.get(by_id, edge.1) {
+                    authority[j + 2] = authority[j + 2] | edge.3
+                }
+            }
         }
         if p == head + 2 {
             if test_mode {
                 for edge in row.test_edges {
                     if string.is_empty(edge.2) { needs_std = true }
+                    else if check_only && edge.3 != 0 {
+                        if let Some(j) = map.get(by_id, edge.1) {
+                            authority[j + 2] = authority[j + 2] | edge.3
+                        }
+                    }
                 }
             }
             break
         }
     }
-    Ok(MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, tested: tested))
+    Ok(MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, tested: tested, authority: take authority))
 }
 
 /// Plan the next capture from the workspace alone or from all manifests and the lock.
@@ -623,7 +659,7 @@ pub fn capture_paths(raw: Bytes, dir: String, test_mode: bool) -> Result[String,
     if map.len(files) == 0 {
         for name in dirs { list.push(mut paths, "\(name)/hirsel.hcfg") }
     } else {
-        let plan = member_plan(dirs, mut files, dir, test_mode, false)?
+        let plan = member_plan(dirs, mut files, dir, test_mode, false, true)?
         if map.len(files) != 0 { return Error("unclaimed captured file") }
         out = if plan.needs_std { "sources std@1\n" } else { "sources\n" }
         if test_mode && plan.tested { list.push(mut paths, "hirsel.test.lock") }
@@ -641,18 +677,26 @@ pub fn capture_paths(raw: Bytes, dir: String, test_mode: bool) -> Result[String,
 }
 
 pub fn member_input(raw: Bytes, dir: String, standard: Bytes) -> Result[MemberInput, String] {
-    read_member_input(raw, dir, standard, false)
+    read_member_input(raw, dir, standard, false, false)
+}
+
+pub fn member_check_input(raw: Bytes, dir: String, standard: Bytes) -> Result[MemberInput, String] {
+    read_member_input(raw, dir, standard, false, true)
 }
 
 pub fn member_test_input(raw: Bytes, dir: String, standard: Bytes) -> Result[MemberInput, String] {
-    read_member_input(raw, dir, standard, true)
+    read_member_input(raw, dir, standard, true, false)
 }
 
-fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool) -> Result[MemberInput, String] {
+pub fn member_test_list_input(raw: Bytes, dir: String, standard: Bytes) -> Result[MemberInput, String] {
+    read_member_input(raw, dir, standard, true, true)
+}
+
+fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool, check_only: bool) -> Result[MemberInput, String] {
     let mut files = capture_files(raw)?
     let dirs = member_dirs(mut files)?
-    let MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, ..) =
-        member_plan(dirs, mut files, dir, test_mode, test_mode)?
+    let MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, authority: take authority, ..) =
+        member_plan(dirs, mut files, dir, test_mode, test_mode, check_only)?
     let (module, function, streams, root_limit) = if test_mode {
         let empty: List[String] = list.new()
         (take empty, string.new(), rows[head].test_streams, rows[head].test_root_limit)
@@ -699,6 +743,7 @@ fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool) 
         root_limit: root_limit, comptime: take comptime, frozen_std: needs_std,
         text: take text, units: take units, packages: take packages,
         selected: int.narrow(head + 2), module: take module, function: take function, streams: streams,
+        authority: take authority,
     ))
 }
 
@@ -722,7 +767,8 @@ pub type MemberEntry: key {
     streams: u32,
     root_limit: Option[u64],
     // The MEM-34 budget of each package row of the closure.
-    comptime: List[Comptime]
+    comptime: List[Comptime],
+    authority: List[u32]
 }
 
 fn check_frozen_std(input: MemberInput, m: source.syntax.Module) -> Result[(), String] {
@@ -796,7 +842,7 @@ fn member_select_tests(
 pub fn prepare_test_list(input: MemberInput, m: source.syntax.Module) -> Result[(MemberEntry, TestScope), (u8, String)] {
     let scope = test_scope(input, m)?
     Ok((MemberEntry(
-        suite: [], row: NONE, library: false, streams: input.streams, root_limit: input.root_limit, comptime: clone(input.comptime),
+        suite: [], row: NONE, library: false, streams: input.streams, root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority),
     ), scope))
 }
 
@@ -835,7 +881,7 @@ fn test_selection_entry(
     }
     Ok(MemberEntry(
         suite: take suite, row: picked[0].1, library: false, streams: input.streams,
-        root_limit: input.root_limit, comptime: clone(input.comptime),
+        root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority),
     ))
 }
 
@@ -873,7 +919,7 @@ pub fn member_entry(input: MemberInput, m: source.syntax.Module, check_only: boo
     if list.is_empty(input.module) {
         if !check_only { return Error("missing member program") }
         return Ok(MemberEntry(
-            suite: [], row: NONE, library: true, streams: 0, root_limit: None, comptime: clone(input.comptime),
+            suite: [], row: NONE, library: true, streams: 0, root_limit: None, comptime: clone(input.comptime), authority: clone(input.authority),
         ))
     }
     for i in 0u64 .. list.len(m.functions) {
@@ -884,7 +930,7 @@ pub fn member_entry(input: MemberInput, m: source.syntax.Module, check_only: boo
                 return Error("expected a public nongeneric program entry")
             }
             return Ok(MemberEntry(
-                suite: [], row: int.narrow(i), library: false, streams: input.streams, root_limit: input.root_limit, comptime: clone(input.comptime),
+                suite: [], row: int.narrow(i), library: false, streams: input.streams, root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority),
             ))
         }
     }
@@ -913,7 +959,7 @@ fn check_test_signature(m: source.syntax.Module, c: Ctx, i: u64, streams: u32) -
         if pt == types.ARGS {
             return Error(refuse(m, m.params[low(f.params) + j].name, "a test cannot take `Args`"))
         }
-        let bit = stream_bit(pt)
+        let bit = cap_bit(pt)
         if sig.modes[j] != source.syntax.PLAIN || bit == 0 || used & bit != 0 {
             return Error(refuse(m, m.params[low(f.params) + j].name, "unsupported or repeated entry capability"))
         }
@@ -935,7 +981,7 @@ fn entry_mask(m: source.syntax.Module, c: Ctx, entry: MemberEntry) -> Result[u32
     }
     let mut used = 0u32
     for j in 0u64 .. list.len(sig.params) {
-        let bit = stream_bit(sig.params[j])
+        let bit = cap_bit(sig.params[j])
         if sig.modes[j] != source.syntax.PLAIN || bit == 0 || used & bit != 0 {
             return Error(refuse(m, m.params[low(f.params) + j].name, "unsupported or repeated entry capability"))
         }
@@ -947,7 +993,19 @@ fn entry_mask(m: source.syntax.Module, c: Ctx, entry: MemberEntry) -> Result[u32
     Ok(used)
 }
 
-// The input concatenates dependency units first, then the selected member.
+fn pkg_allowed(entry: MemberEntry, pkg: u32, owner: u32, mask: u32) -> u32 {
+    if pkg == owner { return mask }
+    let idx: u64 = int.widen(pkg)
+    if idx < list.len(entry.authority) { entry.authority[idx] } else { 0u32 }
+}
+
+fn span_pkg(m: source.syntax.Module, pos: u64) -> Option[u32] {
+    for i in 0u64 .. int.widen(program_units(m)) {
+        let u = view m.units[i]
+        if pos >= u.start && pos < u.start + u.len { return Some(u.package) }
+    }
+    None
+}
 // Use syntax ownership for locals, including generic instances, and the
 // original source span for operations. No dependency inherits entry grants.
 fn member_authority(
@@ -1018,7 +1076,13 @@ fn member_authority(
         while next < list.len(local_base) && int.widen(local_base[next]) <= j { next += 1 }
         if next == 0 { return Error(refuse(m, 0, "member capability unsupported")) }
         let f = view m.functions[next - 1]
-        if m.units[int.widen(f.unit)].package != owner || (if is_test && !f.test { false } else { stream_bit(t) & mask == 0 }) {
+        let fpkg = m.units[int.widen(f.unit)].package
+        let allowed = pkg_allowed(entry, fpkg, owner, mask)
+        if fpkg != owner {
+            if cap_bit(t) & allowed == 0 {
+                return Error(refuse(m, f.name, "member capability unsupported"))
+            }
+        } else if !(is_test && !f.test) && cap_bit(t) & allowed == 0 {
             return Error(refuse(m, f.name, "member capability unsupported"))
         }
     }
@@ -1030,11 +1094,18 @@ fn member_authority(
         } else if k == STDIN_READ { stream_bit(types.STDIN) }
         else if k == ARGS_LEN || k == ARGS_GET { stream_bit(types.ARGS) }
         else if k == STREAM_PROVIDER || k == HANDLE_CALL || k == HANDLE_TAKE || k == HOST_CALL || k == ENV_CALL { 0u32 }
-        else if types.is_grant(t) || types.is_owned_handle(t) { stream_bit(t) }
+        else if types.is_grant(t) || types.is_owned_handle(t) { cap_bit(t) }
         else { continue }
         let at = token_of(m, source.syntax.ExprId(index: int.narrow(i)))
         let pos: u64 = int.widen(source.syntax.token(m, at).span.start)
-        if pos < start || pos >= end || bit & mask == 0 {
+        let allowed = if pos >= start && pos < end {
+            mask
+        } else if let Some(epkg) = span_pkg(m, pos) {
+            pkg_allowed(entry, epkg, owner, mask)
+        } else {
+            0u32
+        }
+        if bit & allowed == 0 {
             return Error(refuse(m, at, "member operation exceeds authority"))
         }
     }

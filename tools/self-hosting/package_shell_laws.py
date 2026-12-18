@@ -435,6 +435,33 @@ def exercise(compiler, kit, standard=None):
                 refuse=b"unsupported member capability")
         request("directory in authority", change(config, b"authority: []", b'authority: [Dir(".")]'),
                 refuse=b"unsupported member capability")
+        # Check-only admits declared Dir/Tasks and nonempty Path authority while still refusing absent/overbroad grants.
+        dir_checked = {
+            **FILES,
+            config: FILES[config].replace(b"grants: Some([])", b'grants: Some([Stdin, Stdout, Stderr, Dir(".")])'),
+            "app/entry.hirsel": FILES["app/entry.hirsel"].replace(
+                b"run()", b"run(i: Stdin, o: Stdout, e: Stderr, root: Dir)"),
+        }
+        request("check selected dir", capture(dir_checked), mode="check")
+        request("standalone selected dir still refused", capture(dir_checked), refuse=b"unsupported member capability")
+        request("check undeclared dir refused", capture({
+            **dir_checked, config: FILES[config].replace(b"grants: Some([])", b"grants: Some([Stdin, Stdout, Stderr])"),
+        }), mode="check", refuse=b"do not match declared stream grants")
+        request("check malformed dir refused", change(config, b"grants: Some([])", b'grants: Some([Dir("")])'),
+                mode="check", refuse=b"invalid directory grant")
+        request("check unknown cap refused", change(config, b"grants: Some([])", b"grants: Some([Clock])"),
+                mode="check", refuse=b"unsupported member capability")
+        auth_checked = {
+            **FILES,
+            config: FILES[config].replace(b"authority: []", b"authority: [Stdout]", 1),
+            "lib/lib.hirsel": FILES["lib/lib.hirsel"] + b'\npub fn say(o: Stdout) waits { let _ = stdout.write(o, "x") }\n',
+        }
+        request("check authorized path dep", capture(auth_checked), mode="check")
+        request("standalone path dep still refused", capture(auth_checked), refuse=b"nonempty Path authority")
+        request("check path dep exceeds authority", capture({
+            **auth_checked,
+            "lib/lib.hirsel": FILES["lib/lib.hirsel"] + b"\npub fn bad_in(i: Stdin) {}\n",
+        }), mode="check", refuse=b"member capability unsupported")
         request("test-only alias", capture({
             **wide, "app/entry.hirsel": wide["app/entry.hirsel"].replace(b"value()", b"util.value()"),
         }), refuse=b"app/entry.hirsel")
