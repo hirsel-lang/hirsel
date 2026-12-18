@@ -1,0 +1,168 @@
+// FFI-13 fuel-to-step ledger and v4 instance manager (Task, PerCall, Owned).
+// Replaces crates/hirsel-core-contained/src/ledger.rs and the instance table
+// in crates/hirsel-rt-contained/src/{lib,owned}.rs.
+type WasmLedger: plain {
+    armed: u64,
+    bounded: bool,
+    used: u64,
+    paid: u64,
+}
+
+fn wasm_ledger_new(bounded: bool, remaining: u64) -> WasmLedger {
+    let mut l = WasmLedger(armed: 0xffffffffffffffff, bounded: bounded, used: 0, paid: 0)
+    if bounded { let _ = wasm_ledger_resume(mut l, remaining) }
+    l
+}
+
+fn wasm_ledger_exhausted(l: WasmLedger, left: u64, handoff: bool) -> bool {
+    left == 0 && (l.bounded || handoff)
+}
+
+fn wasm_ledger_settle(mut l: WasmLedger, left: u64, trap: bool) -> Option[u64] {
+    if left > l.armed { return None }
+    let delta = l.armed-left
+    if delta > 0xffffffffffffffff-l.used { return None }
+    l.used += delta
+    l.armed = left
+    let total = if trap { int.saturating_add(l.used, 16384) } else { l.used }
+    let steps = wasm_ceil_div(total, 16)
+    if steps < l.paid { return None }
+    let debit = steps-l.paid
+    l.paid = steps
+    Some(debit)
+}
+
+fn wasm_ledger_resume(mut l: WasmLedger, remaining: u64) -> u64 {
+    if l.bounded {
+        let cap = 0xfffffffffffffffdu64
+        let limit = if l.used >= cap { 0u64 } else { cap-l.used }
+        // Exact modulo 2^64 even when paid == 2^60 because paid*16 - used <= 16399.
+        let credit = int.wrapping_sub(int.wrapping_mul(l.paid, 16), l.used)
+        let clamped = if credit >= limit {
+            limit
+        } else {
+            let room = limit-credit
+            if remaining > room/16 { limit } else { remaining*16+credit }
+        }
+        l.armed = 1+clamped
+    }
+    l.armed
+}
+
+type WasmLive {
+    module_id: u64,
+    machine: WasmMachine,
+}
+
+type WasmTaskInstances {
+    active: bool,
+    release: bool,
+    next_id: u64,
+    generation: u64,
+    idle_max: u64,
+    live: Map[WasmInstanceKey, WasmLive],
+    pinned: Map[u64, WasmInstanceKey],
+    idle: Map[u64, List[WasmMachine]],
+    handles: WasmHandles,
+    slot: WasmGuestSlot,
+}
+
+type WasmTarget = TargetTask | TargetPerCall | TargetOwned(WasmInstanceKey)
+
+fn wasm_task_new(generation: u64, idle_max: u64) -> WasmTaskInstances {
+    WasmTaskInstances(active: false, release: false, next_id: 1, generation: generation, idle_max: idle_max,
+        live: map.new(), pinned: map.new(), idle: map.new(), handles: wasm_handles_new(), slot: wasm_guest_slot_new())
+}
+
+fn wasm_select_target(mode: u8, has_instance: bool, key: WasmInstanceKey) -> Result[WasmTarget, String] {
+    if mode == 0 && !has_instance { return Ok(TargetTask) }
+    if mode == 1 && !has_instance { return Ok(TargetPerCall) }
+    if mode == 2 && has_instance { return Ok(TargetOwned(key)) }
+    Error("contained instance mode mismatch")
+}
+
+fn wasm_enter_guard(mut t: WasmTaskInstances, release: bool) -> Result[(), String] {
+    if t.active { return Error("contained trap: reentrant guest call") }
+    t.active = true
+    t.release = release
+    Ok(())
+}
+
+fn wasm_leave_guard(mut t: WasmTaskInstances) {
+    t.active = false
+    t.release = false
+}
+
+fn wasm_next_key(mut t: WasmTaskInstances) -> WasmInstanceKey {
+    let id = t.next_id
+    t.next_id += 1
+    WasmInstanceKey(id: id, generation: t.generation)
+}
+
+fn wasm_park_machine(mut t: WasmTaskInstances, module_id: u64, take machine: WasmMachine) {
+    if t.idle_max == 0 { return }
+    let have = match map.get(t.idle, module_id) { Some(xs) => list.len(xs), None => 0u64 }
+    if have >= t.idle_max { return }
+    if option.is_some(map.get(t.idle, module_id)) {
+        let Some(take bucket0) = map.remove(mut t.idle, module_id) else { return }
+        let mut bucket = take bucket0
+        list.push(mut bucket, take machine)
+        map.insert(mut t.idle, module_id, take bucket)
+    } else {
+        map.insert(mut t.idle, module_id, [take machine])
+    }
+}
+
+fn wasm_acquire(mut t: WasmTaskInstances, module_id: u64, raw: Bytes, m: WasmModule,
+                allowance: u64, mut d: Debit) -> Result[WasmMachine, AdmissionError] {
+    let removed = map.remove(mut t.idle, module_id)
+    if let Some(take bucket0) = removed {
+        let mut bucket = take bucket0
+        let popped = list.pop(mut bucket)
+        if !list.is_empty(bucket) { map.insert(mut t.idle, module_id, take bucket) }
+        if let Some(take cached) = popped {
+            let mut w = take cached
+            w.allowance = allowance
+            wasm_reset(mut w, raw, m, mut d)?
+            return Ok(take w)
+        }
+    }
+    wasm_machine(raw, m, allowance, mut d)
+}
+
+fn wasm_remove_instance(mut t: WasmTaskInstances, key: WasmInstanceKey) {
+    if let Some(entry) = map.remove(mut t.live, key) {
+        let WasmLive(module_id, machine) = take entry
+        let pinned_same = match map.get(t.pinned, module_id) {
+            Some(k) => k.id == key.id && k.generation == key.generation,
+            None => false,
+        }
+        if pinned_same { let _ = map.remove(mut t.pinned, module_id) }
+        wasm_park_machine(mut t, module_id, take machine)
+    }
+}
+
+fn wasm_close_instance(mut t: WasmTaskInstances, key: WasmInstanceKey) {
+    wasm_handle_consume_instance(mut t.handles, key)
+    wasm_remove_instance(mut t, key)
+}
+
+fn wasm_discard_instance(mut t: WasmTaskInstances, key: WasmInstanceKey) {
+    wasm_handle_orphan(mut t.handles, key)
+    wasm_remove_instance(mut t, key)
+}
+
+fn wasm_drop_owned(mut t: WasmTaskInstances, module_id: u64, mode: u8, key: WasmInstanceKey) -> Result[(), String] {
+    if t.active { return Error("contained trap: reentrant guest call") }
+    let owned = mode == 2
+    let state = match map.get(t.live, key) {
+        None => 0u8,
+        Some(entry) => if entry.module_id == module_id { 1u8 } else { 2u8 },
+    }
+    if state == 0 && owned { return Ok(()) }
+    if state == 1 && owned {
+        wasm_close_instance(mut t, key)
+        return Ok(())
+    }
+    Error("contained instance mode mismatch")
+}
