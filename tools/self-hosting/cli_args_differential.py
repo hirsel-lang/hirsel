@@ -50,7 +50,8 @@ FILES = ((("a.hcfg", "ok.hcfg", "sub/b.hcfg"), True), (("./a.hcfg", "a.hcfg", "s
          (("empty", "missing.hcfg"), False), (("sig",), False), (("--signatures", "sig/n", "sig/../sig"), False))
 PACKAGE = Path("compiler/hirsel-cli-args")
 STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
-       "float", "float-ieee", "float-math", "cursor", "path_pattern", "path", "file", "dir", "io")
+       "float", "float-ieee", "float-math", "cursor", "path_pattern", "path", "file", "dir", "io",
+       "sha256")
 
 
 def units():

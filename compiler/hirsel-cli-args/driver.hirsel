@@ -1,0 +1,286 @@
+type Answer {
+    status: u8,
+    out: Bytes,
+    err: Bytes
+}
+
+type Standard {
+    data: Bytes,
+    pin: String
+}
+
+type Planned {
+    capture: Bytes,
+    standard: bool
+}
+
+type Goal = Check | Build(String)
+
+const CHUNK: u64 = 65536
+
+fn text(take data: Bytes) -> String {
+    match string.from_utf8(take data) {
+        Ok(take s) => s,
+        Error(_) => "hirsel: the development driver wrote invalid UTF-8\n",
+    }
+}
+
+fn failed(message: String) -> render.Output {
+    render.Output(status: 70, out: "", err: "hirsel: \(message)\n")
+}
+
+fn hex(digest: Inline[u8, 32]) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = string.with_capacity(64)
+    for i in 0u64 .. 32 {
+        string.push(mut out, string.slice(digits, int.widen(digest[i] >> 4), int.widen(digest[i] >> 4) + 1))
+        string.push(mut out, string.slice(digits, int.widen(digest[i] & 15), int.widen(digest[i] & 15) + 1))
+    }
+    out
+}
+
+fn word(mut out: Bytes, n: u64) {
+    for i in 0u64 .. 4 { list.push(mut out, int.truncate(n >> (i * 8))) }
+}
+
+fn record(mut capture: Bytes, path: String, data: Bytes) {
+    word(mut capture, string.byte_len(path))
+    list.append(mut capture, string.as_bytes(path))
+    word(mut capture, list.len(data))
+    list.append(mut capture, data)
+}
+
+fn relative(path: String) -> bool {
+    let b = string.as_bytes(path)
+    if list.len(b) == 0 || b[0] == b'/' { return false }
+    let mut start = 0u64
+    for i in 0u64 .. list.len(b) + 1 {
+        if i == list.len(b) || b[i] == b'/' {
+            let part = string.slice(path, start, i)
+            if string.is_empty(part) || part == "." || part == ".." { return false }
+            start = i + 1
+        }
+    }
+    true
+}
+
+fn feed(take half: Option[WriteHalf], data: Bytes) -> bool waits {
+    let Some(take h) = take half else { return list.is_empty(data) }
+    let mut pipe = take h
+    let mut at = 0u64
+    while at < list.len(data) {
+        let Ok(n) = host.send_pair(mut pipe, list.slice(data, at, list.len(data)), b"", Never) else { return false }
+        at += n
+    }
+    true
+}
+
+fn drain(take half: Option[ReadHalf], mut data: Bytes) -> bool waits {
+    let Some(take h) = take half else { return true }
+    let mut pipe = take h
+    loop {
+        list.reserve(mut data, CHUNK)
+        match host.recv_bounded(mut pipe, mut data, CHUNK, Never) {
+            Ok(0) => return true,
+            Ok(_) => (),
+            Error(_) => return false,
+        }
+    }
+}
+
+fn call(e: Exec, words: List[String], data: Bytes) -> Result[Answer, render.Output] waits {
+    let mut argv: List[Bytes] = list.new()
+    for w in words { list.push(mut argv, clone(string.as_bytes(w))) }
+    let launch = Launch(program: "driver", args: take argv, env: list.new(), dir: "work", path: "",
+                        io: Streams(stdin: Piped, stdout: Piped, stderr: Piped))
+    let spawned = match exec.spawn(e, launch) {
+        Ok(take s) => take s,
+        Error(Denied) => return Error(failed("the development driver is not granted to this command line")),
+        Error(_) => return Error(failed("cannot start the development driver")),
+    }
+    let Spawned(take child, take input, take output, take errors) = take spawned
+    let mut p = take child
+    let fed = feed(take input, data)
+    let mut out: Bytes = list.new()
+    let mut err: Bytes = list.new()
+    let read = drain(take output, mut out) && drain(take errors, mut err)
+    let status = match exec.wait(mut p, Never) {
+        Ok(Exited(code)) => code,
+        Ok(Signalled(n)) => return Error(failed("the development driver stopped on signal \(n)")),
+        Error(_) => return Error(failed("cannot wait for the development driver")),
+    }
+    if !fed || !read { return Error(failed("lost the development driver's streams")) }
+    Ok(Answer(status: status, out: take out, err: take err))
+}
+
+fn refused(take answer: Answer) -> render.Output {
+    let Answer(status, out: _, err: take err) = take answer
+    let shown = text(take err)
+    if status == 65 { return render.Output(status: 1, out: "", err: take shown) }
+    failed("the development driver exited \(status): \(string.trim(shown))")
+}
+
+fn paths(take answer: Answer, head: String) -> Result[(String, List[String]), render.Output] {
+    let Answer(status: _, out: take out, err: _) = take answer
+    let raw = text(take out)
+    let b = string.as_bytes(raw)
+    let mut lines: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'\n' {
+            list.push(mut lines, clone(string.slice(raw, start, i)))
+            start = i + 1
+        }
+    }
+    if start != list.len(b) || list.is_empty(lines) || !string.starts_with(lines[0], head) {
+        return Error(failed("the development driver planned an unreadable capture"))
+    }
+    let mut out: List[String] = list.new()
+    for i in 1u64 .. list.len(lines) {
+        if !relative(lines[i]) { return Error(failed("the development driver planned \(lines[i]) outside the workspace")) }
+        list.push(mut out, clone(lines[i]))
+    }
+    Ok((clone(lines[0]), take out))
+}
+
+fn round(d: Dir, e: Exec, member: String, mut capture: Bytes, head: String) -> Result[String, render.Output] waits {
+    let pin = hex(std.sha256.hash(capture))
+    let answer = call(e, ["capture-paths", "--package", clone(member), pin], capture)?
+    if answer.status != 0 { return Error(refused(take answer)) }
+    let (got, wanted) = paths(take answer, head)?
+    for path in wanted {
+        let mut data: Bytes = list.new()
+        if let Error(_) = std.file.read(d, mut data, clone(path)) {
+            return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read \(path)\n"))
+        }
+        record(mut capture, path, data)
+    }
+    Ok(got)
+}
+
+fn plan(d: Dir, e: Exec, member: String) -> Result[Planned, render.Output] waits {
+    let mut root: Bytes = list.new()
+    if let Error(_) = std.file.read(d, mut root, "hirsel.hcfg") {
+        return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read hirsel.hcfg\n"))
+    }
+    let mut capture: Bytes = list.new()
+    record(mut capture, "hirsel.hcfg", root)
+    let manifests = round(d, e, member, mut capture, "manifests")?
+    if manifests != "manifests" { return Error(failed("the development driver planned an unreadable capture")) }
+    let sources = round(d, e, member, mut capture, "sources")?
+    if sources == "sources" { return Ok(Planned(capture: take capture, standard: false)) }
+    if sources == "sources std@1" { return Ok(Planned(capture: take capture, standard: true)) }
+    Error(failed("the development driver planned an unreadable capture"))
+}
+
+fn toolchain(t: Dir, name: String) -> Result[Bytes, render.Output] waits {
+    let mut data: Bytes = list.new()
+    if let Error(_) = std.file.read(t, mut data, clone(name)) {
+        return Error(failed("the development toolchain has no \(name)"))
+    }
+    Ok(take data)
+}
+
+fn digest(t: Dir, name: String) -> Result[String, render.Output] waits {
+    let raw = text(toolchain(t, name)?)
+    let pin = string.trim(raw)
+    if string.byte_len(pin) != 64 { return Error(failed("the development toolchain's \(name) is not a SHA-256")) }
+    Ok(clone(pin))
+}
+
+fn standard(t: Dir, wanted: bool) -> Result[Option[Standard], render.Output] waits {
+    if !wanted { return Ok(None) }
+    Ok(Some(Standard(data: toolchain(t, "std@1.capture")?, pin: digest(t, "std@1.sha256")?)))
+}
+
+fn member(request: parse.Request) -> Option[String] {
+    let Some(given) = request.positional else { return None }
+    let mut name = clone(given)
+    if string.starts_with(name, "./") { name = clone(string.slice(name, 2, string.byte_len(name))) }
+    while string.ends_with(name, "/") { name = clone(string.slice(name, 0, string.byte_len(name) - 1)) }
+    if !relative(name) { return None }
+    for b in string.as_bytes(name) {
+        if b == b'/' { return None }
+    }
+    Some(take name)
+}
+
+fn goal(commands: List[table.Command], request: parse.Request) -> Option[Goal] {
+    let name = view commands[request.command].name
+    if !list.is_empty(request.arguments) { return None }
+    if name == "check" && list.is_empty(request.options) { return Some(Check) }
+    if name != "build" { return None }
+    let mut output = "program"
+    for option in request.options {
+        if commands[request.command].options[option.option].names[0] != "-o" { return None }
+        let Some(path) = option.value else { return None }
+        output = clone(path)
+    }
+    Some(Build(take output))
+}
+
+fn compile(d: Dir, t: Dir, e: Exec, name: String, goal: Goal) -> render.Output waits {
+    let planned = match plan(d, e, name) {
+        Ok(take p) => take p,
+        Error(take o) => return take o,
+    }
+    let library = match standard(t, planned.standard) {
+        Ok(take s) => take s,
+        Error(take o) => return take o,
+    }
+    let mut words: List[String] = list.new()
+    let mut data: Bytes = list.new()
+    let mode = match goal {
+        Check => "check",
+        Build(_) => "standalone",
+    }
+    list.push(mut words, mode)
+    list.push(mut words, "--package")
+    list.push(mut words, clone(name))
+    list.push(mut words, hex(std.sha256.hash(planned.capture)))
+    if let Some(s) = library {
+        list.push(mut words, "--std")
+        list.push(mut words, "\(list.len(s.data))")
+        list.push(mut words, clone(s.pin))
+    }
+    if let Build(_) = goal {
+        let shell = match toolchain(t, "shell") {
+            Ok(take b) => take b,
+            Error(take o) => return take o,
+        }
+        let descriptor = match digest(t, "descriptor") {
+            Ok(take s) => take s,
+            Error(take o) => return take o,
+        }
+        list.push(mut words, "--shell")
+        list.push(mut words, "\(list.len(shell))")
+        list.push(mut words, "--descriptor")
+        list.push(mut words, take descriptor)
+        list.append(mut data, shell)
+    }
+    if let Some(s) = library { list.append(mut data, s.data) }
+    list.append(mut data, planned.capture)
+    let answer = match call(e, words, data) {
+        Ok(take a) => take a,
+        Error(take o) => return take o,
+    }
+    if answer.status != 0 { return refused(take answer) }
+    let Answer(status: _, out: take out, err: take err) = take answer
+    match goal {
+        Check => render.Output(status: 0, out: text(take out), err: text(take err)),
+        Build(path) => {
+            if list.is_empty(out) { return failed("the development driver built no executable") }
+            if let Error(_) = std.file.write(d, clone(path), out) {
+                return render.Output(status: 1, out: "", err: "hirsel: cannot write \(path)\n")
+            }
+            render.Output(status: 0, out: "", err: text(take err))
+        },
+    }
+}
+
+pub fn serve(d: Dir, t: Dir, e: Exec, commands: List[table.Command], request: parse.Request) -> render.Output waits {
+    let name = clone(commands[request.command].name)
+    let Some(chosen) = goal(commands, request) else { return render.unserved(name) }
+    let Some(selected) = member(request) else { return render.unserved(name) }
+    compile(d, t, e, selected, chosen)
+}
