@@ -1,7 +1,8 @@
-"""Lay programs out on the registered x86-64 target shell with the compiler's
+"""Lay programs out on the registered Linux target shells with the compiler's
 standalone writer and check them, the self-laid-out compiler included."""
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,15 +19,15 @@ def words(*values):
     return struct.pack(f"<{len(values)}Q", *values)
 
 
-def registered_shell(work):
-    """Compose the private dev kit and read its verified x86-64 target shell back."""
-    tool = [os.environ["HIRSEL_DIRECT_KIT"], "x86_64-unknown-linux-gnu"]
+def registered_shell(work, arch="x86_64"):
+    """Compose the private dev kit and read its verified target shell back."""
+    tool = [os.environ["HIRSEL_DIRECT_KIT"], f"{arch}-unknown-linux-gnu"]
     origins = [hashlib.sha256(side).hexdigest() for side in (b"producer", b"target")]
     files = [os.environ["HIRSEL_KIT_" + name] for name in
-             ("KERNEL", "PROVIDER", "SUPERVISOR", "LOADER", "PROVIDER_X86_64")]
-    inputs = [*origins, *files, os.environ["HIRSEL_TARGET_SHELL_X86_64"]]
+             ("KERNEL", "PROVIDER", "SUPERVISOR", "LOADER", "PROVIDER_" + arch.upper())]
+    inputs = [*origins, *files, os.environ["HIRSEL_TARGET_SHELL_" + arch.upper()]]
     edge = subprocess.check_output([*tool, "pin", *inputs]).strip()
-    root = work / "kit"
+    root = work / ("kit" if arch == "x86_64" else f"kit-{arch}")
     subprocess.run([*tool, "compose", root, edge, *inputs], check=True)
     shell = subprocess.check_output([*tool, "shell", root, edge])
     row, = json.loads((root / "hirsel-core-toolchain.json").read_text())["native_kits"]
@@ -278,7 +279,51 @@ pub fn main(d: Dir) -> Result[(), Exit] waits {
         raise SystemExit("\n".join(differences))
 
 
-def check_task_graphs(driver, compiler, kit, work):
+def check_task_targets(driver, compiler, work, arm_runner):
+    """Run the same Cranelift laws against both registered Linux shell images."""
+    x86 = registered_shell(work)
+    arm = registered_shell(work, "aarch64")
+    check_task_graphs(driver, compiler, x86, work, arm=arm, arm_runner=arm_runner)
+
+
+def check_task_session(compiler, units, x86, arm, x86_image, arm_image):
+    """A refused foreign pin preserves the prior link. Switching target rebuilds every member."""
+    requests = bytearray(b"session v1\n")
+    expected = []
+    for (shell, pin), foreign, image in ((x86, arm[1], x86_image), (arm, x86[1], arm_image),
+                                          (x86, arm[1], x86_image)):
+        payload = shell + b"".join(text for _, text in units)
+        names = " ".join(f"{name}:{len(text)}" for name, text in units)
+        for descriptor, reuse in ((pin, False), (foreign, None), (pin, True)):
+            header = (f"request standalone {len(payload)} --shell {len(shell)} "
+                      f"--descriptor {descriptor} --grant Tasks {names}\n")
+            requests.extend(header.encode())
+            requests.extend(payload)
+            expected.append((image, reuse))
+    result = subprocess.run([compiler], input=requests, capture_output=True)
+    expect(result, 0, result.stdout)
+    stream = io.BytesIO(result.stdout)
+    for image, reuse in expected:
+        verb, status, meta_size, body_size = stream.readline().split()
+        meta = json.loads(stream.read(int(meta_size)))
+        body = stream.read(int(body_size))
+        if verb != b"response":
+            raise SystemExit("invalid task session response")
+        if reuse is None:
+            if status != b"70" or body != b"standalone layout refused: shell descriptor differs from pin\n":
+                raise SystemExit(f"foreign target pin passed or gave the wrong refusal: {meta}")
+            continue
+        if status != b"0" or body != image.read_bytes():
+            raise SystemExit(f"resident and fresh task images differ for {image.name}: {meta}")
+        counts = meta["compile"]
+        if (counts["reused" if reuse else "compiled"] < 2 or counts["compiled" if reuse else "reused"]
+                or meta["relink"] != ("repaired" if reuse else "full")):
+            raise SystemExit(f"wrong reuse for {image.name}: {meta}")
+    if stream.read():
+        raise SystemExit("extra task session response")
+
+
+def check_task_graphs(driver, compiler, kit, work, *, arm=None, arm_runner=()):
     """Check the whole module and compare live, isolated Tasks roots."""
     manifest = json.loads((driver.parent / "hirsel-core-toolchain.json").read_text())
     std = driver.parent / manifest["products"]["std"] / "sources/std"
@@ -339,19 +384,27 @@ fn exercise(t: Tasks) waits {
         oracle = subprocess.run([reference], capture_output=True)
         expect(oracle, status, b"", failure)
         logical = f"local/{name}@1/main.hirsel"
-        image = standalone(compiler, kit, [("std.exec", library), (logical, source)],
-                           ["--grant", "Tasks"], work / (name + "-direct"))
-        expect(subprocess.run([image], capture_output=True), oracle.returncode, oracle.stdout, oracle.stderr)
+        units = [("std.exec", library), (logical, source)]
+        image = standalone(compiler, kit, units, ["--grant", "Tasks"], work / (name + "-direct"))
+        observed = subprocess.run([image], capture_output=True)
+        expect(observed, oracle.returncode, oracle.stdout, oracle.stderr)
+        if arm is not None:
+            other = standalone(compiler, arm, units, ["--grant", "Tasks"], work / (name + "-aarch64"))
+            expect(subprocess.run([*arm_runner, other], capture_output=True),
+                   observed.returncode, observed.stdout, observed.stderr)
+            if name == "live_tasks":
+                check_task_session(compiler, units, kit, arm, image, other)
 
     paired("live_tasks", active)
     expect(direct("check", active), 0, b"accepted: 11 functions\n")
     expect(direct("native", active), 70, b"", b"unsupported entry capability\n")
 
-    def refuse(source, grants, reason, descriptor=kit[1]):
-        result = subprocess.run([compiler, "standalone", "--shell", str(len(kit[0])),
-                                 "--descriptor", descriptor, *grants, f"main:{len(source)}"],
-                                input=kit[0] + source, capture_output=True)
-        expect(result, 70, b"", reason + b"\n")
+    def refuse(source, grants, reason, descriptor=None):
+        for shell, pin in ([kit] if arm is None else [kit, arm]):
+            result = subprocess.run([compiler, "standalone", "--shell", str(len(shell)),
+                                     "--descriptor", descriptor or pin, *grants, f"main:{len(source)}"],
+                                    input=shell + source, capture_output=True)
+            expect(result, 70, b"", reason + b"\n")
 
     grant = ["--grant", "Tasks"]
     for grants in ([], ["--grant", "Clock"], grant * 2):

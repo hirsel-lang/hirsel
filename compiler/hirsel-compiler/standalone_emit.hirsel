@@ -549,6 +549,30 @@ fn place(
                 }
                 set_u32_le(mut out, t + site, int.truncate(narrow))
             }
+            Aarch64TaskAddress(site: site, data_offset: off, load: load) => {
+                // A trap reserves the page instruction until both halves
+                // of the import or static data address can be bound together.
+                let marker = if load { 0xD4200020u32 } else { 0xD4200040u32 }
+                let low = if load { 0xF9400210u32 } else { 0x91000210u32 }
+                if shell.target != member.Aarch64Linux || list.len(shell.exports) != 54
+                    || shell.exec_binding != None || pin.shell_digest == None || prog.relro_growth != shell.page
+                    || site % 4 != 0 || site > text_len
+                    || text_len - site < 8 || off >= capacity || u32_le(out, t + site) != marker
+                    || u32_le(out, t + site + 4) != low
+                    || (load && (off >= import_bytes || text_len - site < 12
+                        || u32_le(out, t + site + 8) != 0xD63F0200))
+                    || (!load && (site != 0 || off != prog.relro_growth)) {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                let Ok(page_word) = aarch64.patch(aarch64.Page21, 0x90000010, t + site, d + off) else {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                let Ok(lo_word) = aarch64.patch(aarch64.Low12, low, t + site + 4, d + off) else {
+                    return Error(FixupOutOfRange(index: i))
+                }
+                set_u32_le(mut out, t + site, page_word)
+                set_u32_le(mut out, t + site + 4, lo_word)
+            }
             Aarch64AdrpData(site: site, data_offset: off) => {
                 if shell.target != member.Aarch64Linux
                     || site % 4 != 0
@@ -1581,20 +1605,26 @@ pub fn compile_standalone(
         return Error(ExecClosed)
     }
     let tasks = lower.task_root(c)
-    if tasks && (shell.target != member.X86_64Linux || list.len(shell.exports) != 54
+    if tasks && (list.len(shell.exports) != 54
         || pin.shell_digest == None) {
         return Error(ShellSection(what: TASK_ABI))
     }
-    let data = match native.standalone_link(mut s, m, c, grants) {
+    let data = match native.standalone_target(mut s, m, c, grants, shell.target) {
         Ok(take d) => take d,
         Error(why) => return Error(CompileFailed(reason: why)),
     }
-    let prefix = native.entry_prefix()
+    let arm = shell.target == member.Aarch64Linux
+    // Keep the linker's page-relative pool references aligned on ARM.
+    let prefix: Bytes = if arm { [] } else { native.entry_prefix() }
     let mut imports: List[String] = []
     let mut fixups: List[CodeFixup] = []
     let mut payload: Bytes = []
     let growth = if tasks { shell.page } else { 0u64 }
-    list.push(mut fixups, Pc32Data(site: 3, data_offset: growth, addend: -4))
+    if arm {
+        list.push(mut fixups, Aarch64TaskAddress(site: 0, data_offset: growth, load: false))
+    } else {
+        list.push(mut fixups, Pc32Data(site: 3, data_offset: growth, addend: -4))
+    }
     if tasks {
         let Some(link) = view s.link else { return Error(EmptyMembers) }
         let sites = match native.task_imports(link) {
@@ -1603,7 +1633,11 @@ pub fn compile_standalone(
         }
         for (off, name) in sites {
             let at = list.len(imports) * 8
-            list.push(mut fixups, Pc32Data(site: list.len(prefix) + off, data_offset: at, addend: -4))
+            if arm {
+                list.push(mut fixups, Aarch64TaskAddress(site: off, data_offset: at, load: true))
+            } else {
+                list.push(mut fixups, Pc32Data(site: list.len(prefix) + off, data_offset: at, addend: -4))
+            }
             list.push(mut imports, clone(name))
         }
         if list.len(imports) * 8 > growth { return Error(GeometryOverflow) }
@@ -1614,7 +1648,7 @@ pub fn compile_standalone(
     let prog = Program(
         entry: member.Runtime(native.START),
         prefix: take prefix,
-        enter_prefix: true,
+        enter_prefix: !arm,
         text_align: 16,
         code_fixups: take fixups,
         imports: take imports,
