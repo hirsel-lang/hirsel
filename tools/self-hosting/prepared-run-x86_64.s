@@ -128,12 +128,20 @@ prepared_seal_run:
 .hidden prepared_issue_run
 .type prepared_issue_run,@function
 prepared_issue_run:
+    xor edx, edx
+    jmp .Lissue
+.globl prepared_issue_test
+.hidden prepared_issue_test
+prepared_issue_test:
+    mov edx, 1
+.Lissue:
     push rbx
     push r12
     push r13
     push r14
     push r15
     sub rsp, 160
+    mov r15, rdx
     mov r12, rdi
     mov r13, rsi
     mov qword ptr [r13], 1
@@ -171,6 +179,8 @@ prepared_issue_run:
     xor eax, eax
     mov ecx, 20
     rep stosq
+    mov [rsp + 40], r15
+    mov [rsp + 48], r15
     mov [rsp], r14
     mov eax, [r12 + 24]
     mov [rsp + 8], rax
@@ -186,6 +196,15 @@ prepared_issue_run:
     mov qword ptr [r13], 0
     mov rax, [rsp + 96]
     mov [r13 + 8], rax
+    cmp qword ptr [rsp + 48], 0
+    je .Lissue_close
+    mov rcx, 0x100000000
+    mov rax, [rsp + 128]
+    or rax, rcx
+    mov [r13 + 16], rax
+    mov rax, [rsp + 144]
+    or rax, rcx
+    mov [r13 + 24], rax
     jmp .Lissue_close
 .Lissue_error:
     mov rax, [rsp + 88]
@@ -205,4 +224,7 @@ prepared_issue_run:
     pop rbx
     finish
 .size prepared_issue_run, .-prepared_issue_run
+.globl prepared_time
+.hidden prepared_time
+.set prepared_time, .text.mono_ns
 .section .note.GNU-stack,"",@progbits

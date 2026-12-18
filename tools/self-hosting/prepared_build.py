@@ -1,0 +1,130 @@
+"""Private Linux x86-64 checked launcher build."""
+
+from hashlib import sha256
+from itertools import accumulate
+from pathlib import Path
+import subprocess
+import sys
+import struct
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT))
+
+import cli_args_differential
+import cli_dev_loop
+from tools.compiler_cycle import development, producer, seed, session
+from tools.compiler_cycle.build_cache import ComponentSpec
+from tools.compiler_cycle.errors import Refused
+from tools.lib.atomic import atomic_write_bytes
+
+
+def constant(name, digest):
+    literal = "".join(f"\\x{byte:02x}" for byte in bytes.fromhex(digest))
+    return f'fn {name}() -> Bytes {{ b"{literal}" }}\n'.encode()
+
+
+def owner_units(compiler, pin, standard, cli):
+    pins = (constant("compiler_pin", pin) + constant("standard_pin", standard)
+            + constant("shell_pin", development.SHELL) + constant("descriptor_pin", development.DESCRIPTOR))
+    return [
+        ("prepared_run", (HERE / "prepared_contract.hirsel").read_bytes()),
+        ("dir_view", (HERE / "dir_view_contract.hirsel").read_bytes()),
+        ("dir_view", (HERE / "dir_view.hirsel").read_bytes()),
+        ("prepared_run", (HERE / "prepared_run.hirsel").read_bytes()),
+        ("prepared_run", (HERE / "prepared_driver.hirsel").read_bytes()),
+        ("prepared_run", (HERE / "prepared_results.hirsel").read_bytes()),
+        ("prepared_run", pins),
+        ("check", (HERE / "prepared_capture.hirsel").read_bytes()),
+        *(u for u in compiler if u[0] != "main"),
+        *(("driver_call", data) for name, data in compiler if name == "main"),
+        ("driver_call", (HERE / "prepared_call.hirsel").read_bytes()),
+        ("driver_call", pins),
+        *(u for u in cli if u not in compiler and u[0] not in ("pinned", "driver_call")),
+        ("evaluator.test_report", (ROOT / "compiler/hirsel-guest-eval/test_report.hirsel").read_bytes()),
+        ("pinned", (HERE / "prepared_cli.hirsel").read_bytes()),
+    ]
+
+
+def metadata(owner):
+    names = ", ".join(f'"{name}"' for name, _ in owner)
+    ends = ", ".join(map(str, accumulate(len(source) for _, source in owner)))
+    return (f"fn unit_names() -> List[String] {{ [{names}] }}\n"
+            f"fn unit_ends() -> List[u64] {{ [{ends}] }}\n").encode()
+
+
+def bind(work, obj, sources):
+    first, end, size = struct.unpack_from("<3Q", obj)
+    targets = (".Lseal", ".Lissue", ".Ltest", "prepared_time", ".Loutput", ".Lcreate", ".Lrestrict", ".Ldescend")
+    if not (first and first + 64 * len(targets) == end and end < size < len(obj) - 24):
+        raise Refused("invalid launcher slot layout")
+    code = obj[24:24 + size]
+    if code[first:end] != (b"\x0f\x0b" + b"\xcc" * 62) * len(targets):
+        raise Refused("invalid launcher import slot")
+    (work / "program").write_bytes(obj)
+    lines = [f'.incbin "program",24,{first}']
+    for label in targets:
+        lines.extend([f"    jmp {label}", "    .fill 59,1,0xcc"])
+    lines.extend([f'.incbin "program",{24 + end},{size - end}', '.section .rodata,"a",@progbits',
+                  '.Lpool:', f'.incbin "program",{24 + size}'])
+    (work / "program.s").write_text("\n".join(lines) + "\n")
+    for name, data in sources:
+        (work / name).write_bytes(data)
+    for name in ("prepared_entry", "prepared-run-x86_64", "checker-stat-x86_64", "dir-view-x86_64"):
+        subprocess.run(["as", "--64", "-o", name + ".o", name + ".s"], cwd=work, check=True)
+    subprocess.run(["ld", "-static", "--gc-sections", "-z", "noexecstack", "-o", "cli", "prepared_entry.o",
+                    "prepared-run-x86_64.o", "checker-stat-x86_64.o", "dir-view-x86_64.o"], cwd=work, check=True)
+    return (work / "cli").read_bytes()
+
+
+def launcher(cache, work):
+    compiler = seed.read_sources(ROOT / "compiler")
+    driver = work / "driver"
+    built = producer.cached_driver(cache, ROOT / "compiler", driver)
+    loaded = development.open_development(work)
+    if seed.read_sources(ROOT / "compiler") != compiler:
+        raise Refused("compiler changed during launcher build")
+    cli = cli_args_differential.units(cli_args_differential.explain_data(driver, loaded["kit"], work))
+    tools = cli_dev_loop.toolchain(work, loaded["kit"])
+    standard = sha256((tools / "std@1.capture").read_bytes()).hexdigest()
+    owner = owner_units(compiler[1], built.digest, standard, cli)
+    # The assembly wrappers below implement exactly these two ordered signatures.
+    if (sha256(owner[0][1]).hexdigest(), sha256(owner[1][1]).hexdigest()) != (
+        "245c8accaf78b3ecfa7d0d06600217d395c9cfab9e40f7ca9e178d2344a385c7",
+        "4d51c6e7d7e0443bc3d9cee65922fbc5f71be2ac0ed9bd803c379418e939d3cd",
+    ):
+        raise Refused("private launcher ABI changed")
+    raw = b"".join(source for _, source in owner)
+    meta = metadata(owner) + constant("source_pin", sha256(raw).hexdigest())
+    units = [u for u in compiler[1] if u[0] != "main"]
+    units += [("native", HERE / "prepared_link.hirsel"), ("main", meta), ("main", HERE / "prepared_builder.hirsel")]
+    spec = ComponentSpec("launcher-builder", tuple(units), deps=(("compiler", built.digest),))
+
+    def build_tool(seed, resolved, tmp):
+        dest = tmp / "builder"
+        resolved = [*resolved[:-2], ("main", resolved[-1][1] + resolved[-2][1])]
+        r = producer.fresh_layout(driver, seed["kit"], resolved, dest, expected_sha256=built.digest)
+        if r["rc"]:
+            raise Refused(f"private launcher builder refused: {r['stderr']}")
+        return dest.read_bytes()
+
+    builder = work / "builder"
+    tool = cache.build_component(spec, materialize=builder, builder=build_tool)
+    assembly = [(n, HERE / n) for n in ("prepared_entry.s", "prepared-run-x86_64.s", "checker-stat-x86_64.s", "linux-x86_64.s", "dir-view-x86_64.s")]
+    spec = ComponentSpec("private-launcher", (*owner, *assembly), deps=(("builder", tool.digest),
+                         ("linker", sha256(Path(__file__).read_bytes()).hexdigest())))
+
+    def layout(_seed, resolved, tmp):
+        if sha256(builder.read_bytes()).hexdigest() != tool.digest:
+            raise Refused("private launcher builder changed")
+        r = subprocess.run(session.isolated_command(builder), input=raw, env={}, capture_output=True)
+        if r.returncode or r.stderr:
+            raise Refused(f"private launcher refused ({r.returncode}): {r.stderr[:500]}")
+        return bind(tmp, r.stdout, resolved[len(owner):])
+
+    result = cache.build_component(spec, builder=layout)
+    if compiler != seed.read_sources(ROOT / "compiler") or owner != owner_units(
+            compiler[1], built.digest, standard, cli_args_differential.units(dict(cli)["diag_data"])):
+        raise Refused("launcher sources changed during build or reuse")
+    atomic_write_bytes(work / "hirsel", result.data, mode=0o500)
+    return result, owner

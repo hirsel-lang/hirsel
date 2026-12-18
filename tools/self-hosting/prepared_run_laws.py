@@ -1,6 +1,6 @@
 """Private Linux x86-64 custody laws on freshly emitted Direct members."""
 from hashlib import sha256
-from itertools import accumulate
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -10,29 +10,29 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
 
-import cli_args_differential
+import cli_dev_loop
+import prepared_build
+from tools.compiler_cycle.build_cache import NativeBuildCache
 from package_capture import capture
 from package_shell_laws import FILES
 from tools.compiler_cycle import development, producer, seed, session
 
 
-def check_owner(driver, kit, compiler_units, pin, work):
-    contract = (HERE / "prepared_contract.hirsel").read_bytes()
-    owner = [("prepared_run", contract), ("prepared_run", (HERE / "prepared_run.hirsel").read_bytes()),
-             ("driver", (HERE / "prepared_driver.hirsel").read_bytes()),
-             *cli_args_differential.units(cli_args_differential.explain_data(driver, kit, work))]
+def check_owner(driver, kit, compiler_units, pin, owner, work):
+    contract = owner[0][1]
     data = b"".join(source for _, source in owner)
-    names = ", ".join(f'"{name}"' for name, _ in owner)
-    ends = ", ".join(map(str, accumulate(len(source) for _, source in owner)))
-    metadata = (f"fn unit_names() -> List[String] {{ [{names}] }}\n"
-                f"fn unit_ends() -> List[u64] {{ [{ends}] }}\n").encode()
+    for invalid in [data[:-1], data.replace(b"seal_run", b"seal_bad", 1)]:
+        r = subprocess.run(session.isolated_command(work / "builder"), input=invalid, env={}, capture_output=True)
+        assert (r.returncode, r.stdout, r.stderr) == (64, b"", b""), r
+    metadata = prepared_build.metadata(owner)
     checker = work / "check-owner"
     units = [u for u in compiler_units if u[0] != "main"]
     units.append(("main", (HERE.parent / "tests/prepared-run-check.hirsel").read_bytes() + metadata))
     result = producer.fresh_layout(driver, kit, units, checker, expected_sha256=pin)
     assert result["rc"] == 0, result["stderr"]
-    replay = (b"fn replay(take p: prepared_run.Prepared) -> Result[u8, ExecError] waits {\n"
-              b"    let _ = prepared_run.run(take p)?\n    prepared_run.run(take p)\n}\n")
+    replay = (b"fn replay(take p: prepared_run.Prepared, streams: prepared_run.Stdio) "
+              b"-> Result[prepared_run.Outcome, ExecError] waits {\n"
+              b"    let _ = prepared_run.run(take p, streams)?\n    prepared_run.run(take p, streams)\n}\n")
     read = b"fn read(p: prepared_run.Prepared) -> u64 { p.inode }\n"
     for extra, error in [(b"", b""), (replay, b"`p` was moved"), (read, b"type is opaque outside its module")]:
         r = subprocess.run(session.isolated_command(checker), input=data + extra, capture_output=True)
@@ -89,18 +89,79 @@ def probe(work):
     print("prepared run passed: member 41, exact pass 0, exact failure 1, seal, stale, replay, cancellation, reap")
 
 
+def exercise(work):
+    workspace = work / "workspace"
+    files = cli_dev_loop.workspace()
+    files["app/tests/laws.hirsel"] += b"@test\nfn ordinary_error() -> Result[(), ()] { Error(()) }\n"
+    cli_dev_loop.write(workspace, files)
+
+    def invoke(*args):
+        r = subprocess.run(["/usr/bin/dash", "-c", 'exec 3<"$1/toolchain"; exe="$1/hirsel"; shift; exec "$exe" "$@"',
+                            "hirsel", work, *args], input=b"", cwd=workspace, env={}, capture_output=True)
+        print(args, r.returncode, r.stdout[:1024], r.stderr[:512], flush=True)
+        return r.returncode, r.stdout, r.stderr
+
+    assert invoke("run", "app") == (41, b"", b"")
+    assert invoke("build", "app", "-o", "program") == (0, b"", b"")
+    image = workspace / "program"
+    assert image.stat().st_mode & 0o777 == 0o700
+    assert subprocess.run([image], cwd=workspace, env={}).returncode == 41
+    stale = image.read_bytes()
+    (workspace / "out").mkdir()
+    assert invoke("build", "app", "-o", "out/member") == (0, b"", b"")
+    assert (workspace / "out/member").read_bytes() == stale
+    cli_dev_loop.write(workspace, {cli_dev_loop.LIB: files[cli_dev_loop.LIB].replace(b"Number(n: 41)", b"Number(n: 42)")})
+    assert invoke("run", "app") == (42, b"", b"")
+    assert image.read_bytes() == stale
+    cli_dev_loop.write(workspace, {cli_dev_loop.LIB: files[cli_dev_loop.LIB]})
+    prefix = "local/app@1/laws/"
+    names = [prefix + n for n in ("fail_answer", "ordinary_error", "pass_answer")]
+    assert invoke("test", "app", "--list") == (0, ("\n".join(names) + "\n").encode(), b"")
+    code, out, err = invoke("test", "app")
+    assert code == 1 and not err
+    assert re.findall(rb"^(?:pass|fail) executed ([^:\s]+)", out, re.M) == [n.encode() for n in names]
+    assert b"exit status 101" in out and b"app/tests/laws.hirsel:8:5" in out and b"differ: 41 vs 0" in out
+    assert b"returned an error, exit status 1" in out
+    assert b"test result: 1 passed, 2 failed, 0 timed out, 0 cached, 0 not run" in out
+    for name in names[:2]:
+        assert f"  repro: hirsel test app --exact {name}".encode() in out
+    code, out, err = invoke("test", "app", "--exact", names[2])
+    assert code == 0 and not err and b"test result: 1 passed, 0 failed" in out
+    assert re.search(rb"pass executed local/app@1/laws/pass_answer \([0-9]+\.[0-9]{3} ms\)", out)
+    code, out, err = invoke("test", "app", "--filter", "pass", "--filter", "absent")
+    assert code == 2 and not out and b"absent" in err
+    shell = work / "toolchain/shell"
+    saved = shell.read_bytes()
+    shell.write_bytes(saved + b"!")
+    assert invoke("run", "app") == (1, b"", b"hirsel: the launcher refused app\n")
+    shell.write_bytes(saved)
+    assert invoke("run", "app") == (41, b"", b"")
+    cli_dev_loop.write(workspace, {
+        "app/hirsel.hcfg": files["app/hirsel.hcfg"].replace(b"grants: Some([])", b"grants: Some([Stdin, Stdout, Stderr])"),
+        "app/entry.hirsel": b'''pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let Some(arg) = args.get(argv, 0) else { return Error(Exit(status: 9)) }
+    let _ = stdout.write(out, arg)
+    let _ = stderr.write(err, "diagnostic")
+    Error(Exit(status: 37))
+}
+''',
+    })
+    assert invoke("run", "app", "--", "one word") == (37, b"one word", b"diagnostic")
+    print("checked run, stale output, executable build, ordered suite, exact selection and input refusals passed")
+
+
 def main():
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
         work = Path(tmp)
-        loaded = development.open_development(work)
-        _, units = seed.read_sources(ROOT / "compiler")
+        built, owner = prepared_build.launcher(cache, work)
+        print("private launcher", built.digest, "hit" if built.hit else "built")
         driver = work / "driver"
-        result = producer.fresh_layout(loaded["path"], loaded["kit"], units, driver,
-                                       expected_sha256=development.SEED)
-        assert result["rc"] == 0, result["stderr"]
-        check_owner(driver, loaded["kit"], units, result["candidate_sha256"], work)
-        emit(driver, loaded["kit"], work)
+        kit = ((work / "toolchain/shell").read_bytes(), development.DESCRIPTOR)
+        _, units = seed.read_sources(ROOT / "compiler")
+        check_owner(driver, kit, units, sha256(driver.read_bytes()).hexdigest(), owner, work)
+        emit(driver, kit, work)
         probe(work)
+        exercise(work)
 
 
 if __name__ == "__main__":

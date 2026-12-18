@@ -560,8 +560,23 @@
 .endm
 .macro stream mode, parent, child, input
 .ifdef PREPARED_RUN
-    # The private CLI entry lends its three standard streams only.
     mov edi, (\mode - 32) / 8
+.if \mode != 32
+    # Tests need independently drained output even when both streams exceed pipe capacity.
+    mov rax, [rbp-16]
+    cmp qword ptr [rax + \mode], 0
+    je .Lcopy_stream\@
+    mov dword ptr [rbp-128], 0x74756f
+    lea rdi, [rbp-128]
+    mov esi, 9                     # MFD_CLOEXEC | MFD_NOEXEC_SEAL
+    mov eax, 319
+    syscall
+    test rax, rax
+    js .Lsetup_failed
+    mov [rbp-\parent], rax
+    mov rdi, rax
+.Lcopy_stream\@:
+.endif
     mov esi, 1030                  # F_DUPFD_CLOEXEC
     mov edx, 3
     mov eax, 72
