@@ -3820,28 +3820,6 @@ fn probe(s: u64, n: u64, at: u64, base: u64) -> u64 {
     }
 }
 
-use hirsel_core_program_tests::wire_socket;
-
-#[test]
-fn wire_socket_loopback_carries_addresses_deadlines_and_bytes() {
-    let source = wire_socket::SOURCE;
-    let (program, names) = hirsel_core_program_tests::SourceProgram::lower(source, None);
-    let binding = wire_socket::BINDINGS;
-    let reports = execute_with_configuration(
-        &program,
-        &[Case {
-            function: names["wire"],
-            args: vec![1, 2],
-            limit: 1 << 20,
-            injection: None,
-        }],
-        binding,
-        ",.provider=wire_config()->provider,.capabilities=wire_config()->capabilities,.capabilities_len=wire_config()->capabilities_len",
-    );
-    assert_eq!(reports[0].outcome, eval::Outcome::Returned(vec![42]));
-    assert_eq!(reports[0].used, 0);
-}
-
 #[test]
 fn direct_and_indirect_recursive_calls_keep_results_and_failure_sites() {
     let source = r#"

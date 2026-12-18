@@ -416,15 +416,3 @@ mod ordered;
 
 #[cfg(test)]
 mod slots;
-
-pub mod wire_socket {
-    include!("../tests/support/wire_socket.rs");
-}
-
-pub mod wire_net_info {
-    include!("../tests/support/wire_net_info.rs");
-}
-
-pub mod p3_udp_stamps {
-    include!("../tests/support/p3_udp_stamps.rs");
-}

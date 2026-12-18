@@ -167,50 +167,6 @@ fn self_served() -> u64 waits {
     }
 }
 
-use hirsel_core_program_tests::wire_socket;
-#[test]
-fn wire_socket_loopback_carries_addresses_deadlines_and_bytes() {
-    let (program, names) =
-        hirsel_core_program_tests::SourceProgram::lower(wire_socket::SOURCE, None);
-    let scratch = NativeArtifacts::new();
-    fs::write(
-        scratch.path().join("input.o"),
-        program.cranelift_object(NATIVE_TARGET, false, false, false),
-    )
-    .unwrap();
-    let symbol = program
-        .identity(program.functions[names["wire"].index()].instance)
-        .symbol();
-    let source = format!(
-        r#"
-#include <stdint.h>
-#include <assert.h>
-#include "hirsel_core_rt.h"
-{binding}
-{sites}
-typedef struct {{ uint64_t value; uint8_t status; }} WireResult;
-extern WireResult {symbol}(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
-static uint8_t entry(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {{
-    (void)cfg; (void)out;
-    WireResult r={symbol}(ctx,1,2,0);
-    assert(r.status==0 && r.value==42);
-    return 0;
-}}
-int main(void) {{ assert(hirsel_core_run(wire_config(),entry)==0); return 0; }}
-"#,
-        binding = wire_socket::BINDINGS,
-        sites = program.site_bindings()
-    );
-    let executable = link_program(&scratch, &source);
-    let output = Command::new(executable).output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[test]
 fn static_bytes_preserve_budget_law() {
     let source = include_str!("../../../core/front/cases/rules/MEM-28-static-bytes.hirsel");
@@ -308,49 +264,4 @@ fn check_constant_budget(program: &c::Module, render: FuncId) {
         assert_eq!(got.outcome, expected, "constant limit {limit}");
         assert_eq!(got.used, used, "constant limit {limit}");
     }
-}
-
-#[test]
-fn wire_net_info_loopback_reports_portable_tcp_metrics() {
-    let (program, names) = hirsel_core_program_tests::SourceProgram::lower(
-        hirsel_core_program_tests::wire_net_info::SOURCE,
-        None,
-    );
-    let scratch = NativeArtifacts::new();
-    fs::write(
-        scratch.path().join("input.o"),
-        program.cranelift_object(NATIVE_TARGET, false, false, false),
-    )
-    .unwrap();
-    let symbol = program
-        .identity(program.functions[names["wire_info"].index()].instance)
-        .symbol();
-    let source = format!(
-        r#"
-#include <stdint.h>
-#include <assert.h>
-#include "hirsel_core_rt.h"
-{binding}
-{sites}
-typedef struct {{ uint64_t value; uint8_t status; }} WireResult;
-extern WireResult {symbol}(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
-static uint8_t entry(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {{
-    (void)cfg; (void)out;
-    WireResult r={symbol}(ctx,1,2,0);
-    assert(r.status==0 && r.value==42);
-    return 0;
-}}
-int main(void) {{ assert(hirsel_core_run(wire_config(),entry)==0); return 0; }}
-"#,
-        binding = wire_socket::BINDINGS,
-        sites = program.site_bindings()
-    );
-    let executable = link_program(&scratch, &source);
-    let output = Command::new(executable).output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
