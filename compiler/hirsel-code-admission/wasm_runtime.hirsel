@@ -50,28 +50,128 @@ fn wasm_ledger_resume(mut l: WasmLedger, remaining: u64) -> u64 {
 }
 
 type WasmLive {
+    key: WasmInstanceKey,
     module_id: u64,
     machine: WasmMachine,
 }
 
-type WasmTaskInstances {
+type WasmPinned: plain {
+    module_id: u64,
+    key: WasmInstanceKey,
+}
+
+type WasmIdleBucket {
+    module_id: u64,
+    machines: List[WasmMachine],
+}
+
+type WasmComputeSlot {
+    id: u64,
+    guest: WasmComputeGuest,
+}
+
+pub type WasmTaskInstances {
     active: bool,
     release: bool,
+    suspended: bool,
+    reclaimed: bool,
+    suspended_reason: u8,
+    suspended_mode: u8,
+    suspended_result_tag: u8,
+    suspended_id: u64,
+    suspended_gen: u64,
+    suspended_import: u64,
+    suspended_token: u64,
     next_id: u64,
+    next_token: u64,
+    next_compute_id: u64,
     generation: u64,
     idle_max: u64,
-    live: Map[WasmInstanceKey, WasmLive],
-    pinned: Map[u64, WasmInstanceKey],
-    idle: Map[u64, List[WasmMachine]],
+    live: List[WasmLive],
+    pinned: List[WasmPinned],
+    idle: List[WasmIdleBucket],
+    computes: List[WasmComputeSlot],
     handles: WasmHandles,
     slot: WasmGuestSlot,
 }
 
 type WasmTarget = TargetTask | TargetPerCall | TargetOwned(WasmInstanceKey)
 
-fn wasm_task_new(generation: u64, idle_max: u64) -> WasmTaskInstances {
-    WasmTaskInstances(active: false, release: false, next_id: 1, generation: generation, idle_max: idle_max,
-        live: map.new(), pinned: map.new(), idle: map.new(), handles: wasm_handles_new(), slot: wasm_guest_slot_new())
+pub fn wasm_task_new(generation: u64, idle_max: u64) -> WasmTaskInstances {
+    WasmTaskInstances(active: false, release: false, suspended: false, reclaimed: false,
+        suspended_reason: 0, suspended_mode: 0, suspended_result_tag: 0,
+        suspended_id: 0, suspended_gen: 0, suspended_import: 0, suspended_token: 0,
+        next_id: 1, next_token: 1, next_compute_id: 1, generation: generation, idle_max: idle_max,
+        live: list.new(), pinned: list.new(), idle: list.new(), computes: list.new(),
+        handles: wasm_handles_new(), slot: wasm_guest_slot_new())
+}
+
+fn wasm_mint_token(mut t: WasmTaskInstances) -> u64 {
+    let tok = t.next_token
+    t.next_token += 1
+    tok
+}
+
+fn wasm_live_find(live: List[WasmLive], key: WasmInstanceKey) -> Option[u64] {
+    for i in 0u64 .. list.len(live) {
+        let k = live[i].key
+        if k.id == key.id && k.generation == key.generation { return Some(i) }
+    }
+    None
+}
+
+fn wasm_live_take(mut live: List[WasmLive], key: WasmInstanceKey) -> Option[WasmLive] {
+    let Some(idx) = wasm_live_find(live, key) else { return None }
+    let last = list.len(live)-1
+    if idx != last { list.swap(mut live, idx, last) }
+    list.pop(mut live)
+}
+
+fn wasm_live_put(mut live: List[WasmLive], key: WasmInstanceKey, module_id: u64, take machine: WasmMachine) {
+    if let Some(idx) = wasm_live_find(live, key) {
+        let _ = list.set(mut live, idx, WasmLive(key: key, module_id: module_id, machine: take machine))
+    } else {
+        list.push(mut live, WasmLive(key: key, module_id: module_id, machine: take machine))
+    }
+}
+
+fn wasm_pinned_get(pinned: List[WasmPinned], module_id: u64) -> Option[WasmInstanceKey] {
+    for i in 0u64 .. list.len(pinned) {
+        if pinned[i].module_id == module_id { return Some(pinned[i].key) }
+    }
+    None
+}
+
+fn wasm_pinned_set(mut pinned: List[WasmPinned], module_id: u64, key: WasmInstanceKey) {
+    for i in 0u64 .. list.len(pinned) {
+        if pinned[i].module_id == module_id {
+            pinned[i].key = key
+            return
+        }
+    }
+    list.push(mut pinned, WasmPinned(module_id: module_id, key: key))
+}
+
+fn wasm_pinned_remove(mut pinned: List[WasmPinned], module_id: u64) {
+    for i in 0u64 .. list.len(pinned) {
+        if pinned[i].module_id == module_id {
+            let last = list.len(pinned)-1
+            if i != last { list.swap(mut pinned, i, last) }
+            let _ = list.pop(mut pinned)
+            return
+        }
+    }
+}
+
+fn wasm_compute_take(mut computes: List[WasmComputeSlot], id: u64) -> Option[WasmComputeSlot] {
+    for i in 0u64 .. list.len(computes) {
+        if computes[i].id == id {
+            let last = list.len(computes)-1
+            if i != last { list.swap(mut computes, i, last) }
+            return list.pop(mut computes)
+        }
+    }
+    None
 }
 
 fn wasm_select_target(mode: u8, has_instance: bool, key: WasmInstanceKey) -> Result[WasmTarget, String] {
@@ -99,27 +199,34 @@ fn wasm_next_key(mut t: WasmTaskInstances) -> WasmInstanceKey {
     WasmInstanceKey(id: id, generation: t.generation)
 }
 
+fn wasm_idle_find(idle: List[WasmIdleBucket], module_id: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(idle) {
+        if idle[i].module_id == module_id { return Some(i) }
+    }
+    None
+}
+
 fn wasm_park_machine(mut t: WasmTaskInstances, module_id: u64, take machine: WasmMachine) {
     if t.idle_max == 0 { return }
-    let have = match map.get(t.idle, module_id) { Some(xs) => list.len(xs), None => 0u64 }
-    if have >= t.idle_max { return }
-    if option.is_some(map.get(t.idle, module_id)) {
-        let Some(take bucket0) = map.remove(mut t.idle, module_id) else { return }
-        let mut bucket = take bucket0
-        list.push(mut bucket, take machine)
-        map.insert(mut t.idle, module_id, take bucket)
+    if let Some(idx) = wasm_idle_find(t.idle, module_id) {
+        if list.len(t.idle[idx].machines) >= t.idle_max { return }
+        list.push(mut t.idle[idx].machines, take machine)
     } else {
-        map.insert(mut t.idle, module_id, [take machine])
+        let mut ms: List[WasmMachine] = list.new()
+        list.push(mut ms, take machine)
+        list.push(mut t.idle, WasmIdleBucket(module_id: module_id, machines: take ms))
     }
 }
 
 fn wasm_acquire(mut t: WasmTaskInstances, module_id: u64, raw: Bytes, m: WasmModule,
                 allowance: u64, mut d: Debit) -> Result[WasmMachine, AdmissionError] {
-    let removed = map.remove(mut t.idle, module_id)
-    if let Some(take bucket0) = removed {
-        let mut bucket = take bucket0
-        let popped = list.pop(mut bucket)
-        if !list.is_empty(bucket) { map.insert(mut t.idle, module_id, take bucket) }
+    if let Some(idx) = wasm_idle_find(t.idle, module_id) {
+        let popped = list.pop(mut t.idle[idx].machines)
+        if list.is_empty(t.idle[idx].machines) {
+            let last = list.len(t.idle)-1
+            if idx != last { list.swap(mut t.idle, idx, last) }
+            let _ = list.pop(mut t.idle)
+        }
         if let Some(take cached) = popped {
             let mut w = take cached
             w.allowance = allowance
@@ -131,13 +238,13 @@ fn wasm_acquire(mut t: WasmTaskInstances, module_id: u64, raw: Bytes, m: WasmMod
 }
 
 fn wasm_remove_instance(mut t: WasmTaskInstances, key: WasmInstanceKey) {
-    if let Some(entry) = map.remove(mut t.live, key) {
-        let WasmLive(module_id, machine) = take entry
-        let pinned_same = match map.get(t.pinned, module_id) {
+    if let Some(take entry) = wasm_live_take(mut t.live, key) {
+        let WasmLive(key: _, module_id, machine: take machine) = take entry
+        let pinned_same = match wasm_pinned_get(t.pinned, module_id) {
             Some(k) => k.id == key.id && k.generation == key.generation,
             None => false,
         }
-        if pinned_same { let _ = map.remove(mut t.pinned, module_id) }
+        if pinned_same { wasm_pinned_remove(mut t.pinned, module_id) }
         wasm_park_machine(mut t, module_id, take machine)
     }
 }
@@ -155,9 +262,9 @@ fn wasm_discard_instance(mut t: WasmTaskInstances, key: WasmInstanceKey) {
 fn wasm_drop_owned(mut t: WasmTaskInstances, module_id: u64, mode: u8, key: WasmInstanceKey) -> Result[(), String] {
     if t.active { return Error("contained trap: reentrant guest call") }
     let owned = mode == 2
-    let state = match map.get(t.live, key) {
+    let state = match wasm_live_find(t.live, key) {
         None => 0u8,
-        Some(entry) => if entry.module_id == module_id { 1u8 } else { 2u8 },
+        Some(idx) => if t.live[idx].module_id == module_id { 1u8 } else { 2u8 },
     }
     if state == 0 && owned { return Ok(()) }
     if state == 1 && owned {

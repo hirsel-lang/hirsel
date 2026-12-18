@@ -12,15 +12,22 @@ type WasmLoanLayout: plain {
     last_offset: u64,
 }
 
-type WasmInstanceKey: key {
+type WasmInstanceKey: plain {
     id: u64,
     generation: u64,
 }
 
-type WasmPtrKey: key {
+type WasmPtrEntry: plain {
     id: u64,
     generation: u64,
     pointer: u64,
+    ordinal: u64,
+}
+
+type WasmOwnedBucket {
+    id: u64,
+    generation: u64,
+    ordinals: List[u64],
 }
 
 type WasmHandleEntry: plain {
@@ -28,14 +35,15 @@ type WasmHandleEntry: plain {
     kind: u64,
     inst_id: u64,
     inst_gen: u64,
+    alive: bool,
     orphaned: bool,
     in_flight: bool,
 }
 
 type WasmHandles {
-    entries: Map[u64, WasmHandleEntry],
-    pointers: Map[WasmPtrKey, u64],
-    owned: Map[WasmInstanceKey, List[u64]],
+    entries: List[WasmHandleEntry],
+    pointers: List[WasmPtrEntry],
+    owned: List[WasmOwnedBucket],
     next_ordinal: u64,
 }
 
@@ -191,11 +199,55 @@ fn wasm_loans_copy_back(memory: Bytes, area: u64, mut loans: List[WasmLoanBuf]) 
 }
 
 fn wasm_handles_new() -> WasmHandles {
-    WasmHandles(entries: map.new(), pointers: map.new(), owned: map.new(), next_ordinal: 1)
+    WasmHandles(entries: list.new(), pointers: list.new(), owned: list.new(), next_ordinal: 1)
 }
 
-fn wasm_ptr_key(instance: WasmInstanceKey, pointer: u64) -> WasmPtrKey {
-    WasmPtrKey(id: instance.id, generation: instance.generation, pointer: pointer)
+fn wasm_ptr_find(ps: List[WasmPtrEntry], id: u64, generation: u64, pointer: u64) -> (bool, u64) {
+    let mut lo = 0u64
+    let mut hi = list.len(ps)
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        let e = ps[mid]
+        let less = e.id < id || (e.id == id && (e.generation < generation || (e.generation == generation && e.pointer < pointer)))
+        if less { lo = mid+1 } else { hi = mid }
+    }
+    if lo < list.len(ps) {
+        let e = ps[lo]
+        if e.id == id && e.generation == generation && e.pointer == pointer { return (true, lo) }
+    }
+    (false, lo)
+}
+
+fn wasm_ptr_insert(mut ps: List[WasmPtrEntry], idx: u64, entry: WasmPtrEntry) {
+    let n = list.len(ps)
+    list.push(mut ps, entry)
+    if idx < n {
+        list.copy_within(mut ps, idx, idx+1, n-idx)
+        let _ = list.set(mut ps, idx, entry)
+    }
+}
+
+fn wasm_ptr_remove(mut ps: List[WasmPtrEntry], instance: WasmInstanceKey, pointer: u64) {
+    let (found, idx) = wasm_ptr_find(ps, instance.id, instance.generation, pointer)
+    if !found { return }
+    let n = list.len(ps)
+    if idx+1 < n { list.copy_within(mut ps, idx+1, idx, n-idx-1) }
+    let _ = list.pop(mut ps)
+}
+
+fn wasm_owned_find(owned: List[WasmOwnedBucket], instance: WasmInstanceKey) -> Option[u64] {
+    for i in 0u64 .. list.len(owned) {
+        let b = view owned[i]
+        if b.id == instance.id && b.generation == instance.generation { return Some(i) }
+    }
+    None
+}
+
+fn wasm_owned_take(mut owned: List[WasmOwnedBucket], instance: WasmInstanceKey) -> Option[WasmOwnedBucket] {
+    let Some(idx) = wasm_owned_find(owned, instance) else { return None }
+    let last = list.len(owned)-1
+    if idx != last { list.swap(mut owned, idx, last) }
+    list.pop(mut owned)
 }
 
 fn wasm_handle_prepare(mut h: WasmHandles, ordinals: List[u64], kinds: List[u64],
@@ -204,36 +256,44 @@ fn wasm_handle_prepare(mut h: WasmHandles, ordinals: List[u64], kinds: List[u64]
     let mut resolved: List[u64] = list.new()
     for i in 0u64 .. list.len(ordinals) {
         let ord = ordinals[i]
-        let (ptr, kind, inst_id, inst_gen, orphaned, in_flight) = {
-            let Some(entry) = map.get(h.entries, ord) else { return Error("foreign handle released") }
-            (entry.pointer, entry.kind, entry.inst_id, entry.inst_gen, entry.orphaned, entry.in_flight)
+        if ord == 0 || ord > list.len(h.entries) || !h.entries[ord-1].alive {
+            return Error("foreign handle released")
         }
-        if orphaned {
-            if release { let _ = map.remove(mut h.entries, ord) }
+        let entry = h.entries[ord-1]
+        if entry.orphaned {
+            if release {
+                h.entries[ord-1].alive = false
+                h.entries[ord-1].orphaned = false
+                h.entries[ord-1].in_flight = false
+            }
             return Error("foreign instance discarded")
         }
-        if in_flight { return Error("foreign handle in use") }
-        if kind != kinds[i] { return Error("foreign handle wrong kind") }
-        if inst_id != instance.id || inst_gen != instance.generation { return Error("foreign instance discarded") }
-        list.push(mut resolved, ptr)
+        if entry.in_flight { return Error("foreign handle in use") }
+        if entry.kind != kinds[i] { return Error("foreign handle wrong kind") }
+        if entry.inst_id != instance.id || entry.inst_gen != instance.generation { return Error("foreign instance discarded") }
+        list.push(mut resolved, entry.pointer)
     }
     for i in 0u64 .. list.len(ordinals) {
-        let ord = ordinals[i]
-        let _ = map.update(mut h.entries, ord, fn(mut e: WasmHandleEntry) { e.in_flight = true })
+        h.entries[ordinals[i]-1].in_flight = true
     }
     Ok(take resolved)
 }
 
 fn wasm_handle_rollback(mut h: WasmHandles, ordinals: List[u64]) {
     for i in 0u64 .. list.len(ordinals) {
-        let _ = map.update(mut h.entries, ordinals[i], fn(mut e: WasmHandleEntry) { e.in_flight = false })
+        let ord = ordinals[i]
+        if ord != 0 && ord <= list.len(h.entries) && h.entries[ord-1].alive {
+            h.entries[ord-1].in_flight = false
+        }
     }
 }
 
 fn wasm_handle_issue(mut h: WasmHandles, ordinals: List[u64], instance: WasmInstanceKey, release: bool) {
     if release && !list.is_empty(ordinals) {
-        if let Some(entry) = map.get(h.entries, ordinals[0]) {
-            let _ = map.remove(mut h.pointers, wasm_ptr_key(instance, entry.pointer))
+        let ord = ordinals[0]
+        if ord != 0 && ord <= list.len(h.entries) && h.entries[ord-1].alive {
+            let ptr = h.entries[ord-1].pointer
+            wasm_ptr_remove(mut h.pointers, instance, ptr)
         }
     }
 }
@@ -241,55 +301,64 @@ fn wasm_handle_issue(mut h: WasmHandles, ordinals: List[u64], instance: WasmInst
 fn wasm_handle_deliver(mut h: WasmHandles, ordinals: List[u64], instance: WasmInstanceKey,
                        release: bool, new_kind: Option[u64], bits: u64) -> Result[u64, String] {
     if release && !list.is_empty(ordinals) {
-        let _ = map.remove(mut h.entries, ordinals[0])
+        let ord = ordinals[0]
+        if ord != 0 && ord <= list.len(h.entries) {
+            h.entries[ord-1].alive = false
+            h.entries[ord-1].orphaned = false
+            h.entries[ord-1].in_flight = false
+        }
     } else {
         wasm_handle_rollback(mut h, ordinals)
     }
     let Some(kind) = new_kind else { return Ok(bits) }
     if bits == 0 { return Ok(0) }
-    let pk = wasm_ptr_key(instance, bits)
-    if option.is_some(map.get(h.pointers, pk)) { return Error("foreign pointer already held") }
+    let (exists, ins) = wasm_ptr_find(h.pointers, instance.id, instance.generation, bits)
+    if exists { return Error("foreign pointer already held") }
     let ord = h.next_ordinal
     h.next_ordinal += 1
-    map.insert(mut h.entries, ord, WasmHandleEntry(pointer: bits, kind: kind, inst_id: instance.id, inst_gen: instance.generation, orphaned: false, in_flight: false))
-    map.insert(mut h.pointers, take pk, ord)
-    let updated = map.update(mut h.owned, instance, fn(mut ids: List[u64]) { list.push(mut ids, ord) })
-    if !option.is_some(updated) { map.insert(mut h.owned, clone(instance), [ord]) }
+    list.push(mut h.entries, WasmHandleEntry(pointer: bits, kind: kind, inst_id: instance.id, inst_gen: instance.generation, alive: true, orphaned: false, in_flight: false))
+    wasm_ptr_insert(mut h.pointers, ins, WasmPtrEntry(id: instance.id, generation: instance.generation, pointer: bits, ordinal: ord))
+    if let Some(bi) = wasm_owned_find(h.owned, instance) {
+        list.push(mut h.owned[bi].ordinals, ord)
+    } else {
+        let ids: List[u64] = [ord]
+        list.push(mut h.owned, WasmOwnedBucket(id: instance.id, generation: instance.generation, ordinals: take ids))
+    }
     Ok(ord)
 }
 
 fn wasm_handle_orphan(mut h: WasmHandles, instance: WasmInstanceKey) {
-    let Some(ids) = map.remove(mut h.owned, instance) else { return }
-    for i in 0u64 .. list.len(ids) {
-        let ord = ids[i]
-        let ptr = {
-            let Some(entry) = map.get(h.entries, ord) else { continue }
-            entry.pointer
-        }
-        let _ = map.remove(mut h.pointers, wasm_ptr_key(instance, ptr))
-        let _ = map.update(mut h.entries, ord, fn(mut e: WasmHandleEntry) {
-            e.orphaned = true
-            e.in_flight = false
-        })
+    let Some(take bucket) = wasm_owned_take(mut h.owned, instance) else { return }
+    for i in 0u64 .. list.len(bucket.ordinals) {
+        let ord = bucket.ordinals[i]
+        if ord == 0 || ord > list.len(h.entries) || !h.entries[ord-1].alive { continue }
+        let ptr = h.entries[ord-1].pointer
+        wasm_ptr_remove(mut h.pointers, instance, ptr)
+        h.entries[ord-1].orphaned = true
+        h.entries[ord-1].in_flight = false
     }
 }
 
 fn wasm_handle_consume_instance(mut h: WasmHandles, instance: WasmInstanceKey) {
-    let Some(ids) = map.remove(mut h.owned, instance) else { return }
-    for i in 0u64 .. list.len(ids) {
-        if let Some(entry) = map.remove(mut h.entries, ids[i]) {
-            let _ = map.remove(mut h.pointers, wasm_ptr_key(instance, entry.pointer))
-        }
+    let Some(take bucket) = wasm_owned_take(mut h.owned, instance) else { return }
+    for i in 0u64 .. list.len(bucket.ordinals) {
+        let ord = bucket.ordinals[i]
+        if ord == 0 || ord > list.len(h.entries) || !h.entries[ord-1].alive { continue }
+        let ptr = h.entries[ord-1].pointer
+        h.entries[ord-1].alive = false
+        h.entries[ord-1].orphaned = false
+        h.entries[ord-1].in_flight = false
+        wasm_ptr_remove(mut h.pointers, instance, ptr)
     }
 }
 
 fn wasm_handle_consume_orphan(mut h: WasmHandles, ord: u64) -> bool {
-    let orphaned = {
-        let Some(entry) = map.get(h.entries, ord) else { return false }
-        entry.orphaned
+    if ord == 0 || ord > list.len(h.entries) || !h.entries[ord-1].alive || !h.entries[ord-1].orphaned {
+        return false
     }
-    if !orphaned { return false }
-    let _ = map.remove(mut h.entries, ord)
+    h.entries[ord-1].alive = false
+    h.entries[ord-1].orphaned = false
+    h.entries[ord-1].in_flight = false
     true
 }
 
@@ -379,6 +448,14 @@ fn wasm_guest_open(mut slot: WasmGuestSlot) -> Result[u64, WasmGuestError] {
     if slot.active { return Error(GuestInvalid) }
     let tok = slot.next_token
     slot.next_token += 1
+    slot.token = tok
+    slot.active = true
+    slot.bounds = false
+    Ok(tok)
+}
+
+fn wasm_guest_open_token(mut slot: WasmGuestSlot, tok: u64) -> Result[u64, WasmGuestError] {
+    if slot.active || tok == 0 { return Error(GuestInvalid) }
     slot.token = tok
     slot.active = true
     slot.bounds = false

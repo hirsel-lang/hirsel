@@ -1,0 +1,579 @@
+// Private closed-component contract (`contained_wasm/1`) between the host
+// runtime and the bounded Hirsel Wasm interpreter.
+//
+// Invariants:
+// 1. Every entry is a synchronous step returning a status code so no exclusive
+//    `mut session` borrow ever spans a `STEP_*` yield or guest-memory reentry.
+// 2. Trailing `input: Bytes` (`(src, len, len)`) and `mut output: Bytes`
+//    (`(dst, 0, cap)`) are disjoint per call. Neither backing is grown, freed,
+//    or retained; room is checked before writing and only initialized bytes are
+//    committed on success.
+// 3. Every suspension mints a fresh monotonic token and binds the original
+//    `mode` and `result_tag`. Resume validates the active token before removing
+//    the machine or closing the guest slot, even when bounds are latched.
+// 4. `OP_ABANDON` / `OP_END_TASK` reclaims the session (both contained and
+//    compute instances) exactly once.
+
+pub const OP_CALL: u32 = 1
+pub const OP_INSTANTIATE: u32 = 2
+pub const OP_DROP_OWNED: u32 = 3
+pub const OP_RESUME_FUEL: u32 = 4
+pub const OP_RESUME_ADMIT: u32 = 5
+pub const OP_RESUME_IMPORT: u32 = 6
+pub const OP_GUEST_SIZE: u32 = 7
+pub const OP_GUEST_LOAD_U32: u32 = 8
+pub const OP_GUEST_STORE_U32: u32 = 9
+pub const OP_GUEST_LOAD_U64: u32 = 10
+pub const OP_GUEST_STORE_U64: u32 = 11
+pub const OP_END_TASK: u32 = 12
+pub const OP_ABANDON: u32 = 13
+pub const OP_GUEST_READ: u32 = 14
+pub const OP_GUEST_WRITE: u32 = 15
+
+pub const OP_COMPUTE_NEW: u32 = 100
+pub const OP_COMPUTE_REST: u32 = 101
+pub const OP_COMPUTE_INVOKE: u32 = 102
+pub const OP_COMPUTE_CLOSE: u32 = 103
+pub const OP_COMPUTE_RETIRE: u32 = 104
+pub const OP_COMPUTE_DROP: u32 = 105
+
+pub const STATUS_OK: u8 = 0
+pub const STATUS_FAIL: u8 = 1
+pub const STATUS_GUEST_STOP: u8 = 2
+pub const STEP_CHECKPOINT: u8 = 3
+pub const STEP_ADMIT: u8 = 4
+pub const STEP_INVOKE: u8 = 5
+pub const STATUS_HOST_MEMORY: u8 = 6
+
+pub const ERR_NONE: u8 = 0
+pub const ERR_REENTRANT: u8 = 1
+pub const ERR_MODE_MISMATCH: u8 = 2
+pub const ERR_DISCARDED: u8 = 3
+pub const ERR_INVALID_GUEST_MEM: u8 = 4
+pub const ERR_GUEST_BOUNDS: u8 = 5
+pub const ERR_NOT_SUSPENDED: u8 = 6
+pub const ERR_OUT_OF_FUEL: u8 = 7
+pub const ERR_IMPORT_FAILED: u8 = 8
+pub const ERR_INVALID_OP: u8 = 9
+pub const ERR_RECLAIMED: u8 = 10
+pub const ERR_INVALID_TOKEN: u8 = 11
+pub const ERR_OUTPUT_TOO_SMALL: u8 = 12
+pub const ERR_INVALID_MODULE: u8 = 13
+pub const ERR_COMPUTE_STATE: u8 = 14
+
+const WAIT_FUEL: u8 = 1
+const WAIT_ADMIT: u8 = 2
+const WAIT_IMPORT: u8 = 3
+
+// Fixed 240-byte, 8-aligned plain call/reply frame shared by `contained_wasm`
+// and `compute_wasm`. No heap pointers are owned by the component.
+pub type WasmHostFrame: plain {
+    op: u32,
+    mode: u8,
+    flags: u8,
+    result_tag: u8,
+    error_code: u8,
+    module_id: u64,
+    inst_id: u64,
+    inst_gen: u64,
+    token: u64,
+    fuel: u64,
+    steps: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    count: u64,
+    words: Inline[u64, 16],
+    out: u64,
+    reserved: u64,
+}
+
+pub fn wasm_host_frame_zero(op: u32) -> WasmHostFrame {
+    WasmHostFrame(op: op, mode: 0, flags: 0, result_tag: 0, error_code: 0,
+        module_id: 0, inst_id: 0, inst_gen: 0, token: 0, fuel: 0, steps: 0,
+        a: 0, b: 0, c: 0, d: 0, count: 0, words: [0; 16], out: 0, reserved: 0)
+}
+
+fn frame_fail(mut frame: WasmHostFrame, code: u8) -> u8 {
+    frame.error_code = code
+    STATUS_FAIL
+}
+
+fn write_output(mut output: Bytes, src: Bytes) -> bool {
+    let n = list.len(src)
+    if n == 0 { return true }
+    let len = list.len(output)
+    if list.capacity(output)-len < n { return false }
+    if !list.fill_within(mut output, n, 0) { return false }
+    list.copy_from_slice(mut output, len, src)
+    true
+}
+
+fn component_debit(raw: Bytes, requested: u64) -> Debit {
+    let cap = if requested != 0 {
+        requested
+    } else {
+        let scaled = int.saturating_mul(list.len(raw), 16)
+        if scaled < 1048576 { 1048576u64 } else { scaled }
+    }
+    let limits = Limits(recipe_bytes: cap, closure_objects: 64, object_bytes: cap,
+        decoded_bytes: cap, members: 64, edges: 64, nesting: 1024)
+    debit(limits, [0; 32])
+}
+
+fn suspend_key(session: WasmTaskInstances) -> WasmInstanceKey {
+    WasmInstanceKey(id: session.suspended_id, generation: session.suspended_gen)
+}
+
+fn suspend_machine(mut session: WasmTaskInstances, key: WasmInstanceKey, reason: u8,
+                   mode: u8, result_tag: u8, import_slot: u64, token: u64) {
+    session.suspended = true
+    session.suspended_reason = reason
+    session.suspended_mode = mode
+    session.suspended_result_tag = result_tag
+    session.suspended_id = key.id
+    session.suspended_gen = key.generation
+    session.suspended_import = import_slot
+    session.suspended_token = token
+}
+
+fn clear_suspended(mut session: WasmTaskInstances) {
+    session.suspended = false
+    session.suspended_reason = 0
+    session.suspended_mode = 0
+    session.suspended_result_tag = 0
+    session.suspended_id = 0
+    session.suspended_gen = 0
+    session.suspended_import = 0
+    session.suspended_token = 0
+}
+
+fn drop_pinned(mut session: WasmTaskInstances, module_id: u64, key: WasmInstanceKey) {
+    let same = match wasm_pinned_get(session.pinned, module_id) {
+        Some(k) => k.id == key.id && k.generation == key.generation,
+        None => false,
+    }
+    if same { wasm_pinned_remove(mut session.pinned, module_id) }
+}
+
+fn settle_event(mut session: WasmTaskInstances, module_id: u64, key: WasmInstanceKey,
+                mode: u8, result_tag: u8, take machine: WasmMachine, ev: WasmEvent,
+                mut frame: WasmHostFrame) -> u8 {
+    frame.fuel = wasm_fuel(machine)
+    match ev {
+        WasmReturned(vs) => {
+            clear_suspended(mut session)
+            if mode == 1 {
+                wasm_handle_consume_instance(mut session.handles, key)
+                wasm_park_machine(mut session, module_id, take machine)
+            } else {
+                wasm_live_put(mut session.live, key, module_id, take machine)
+            }
+            frame.out = if list.is_empty(vs) { 0u64 } else { wasm_unpack_result(result_tag, vs[0]) }
+            wasm_leave_guard(mut session)
+            STATUS_OK
+        },
+        WasmTrapped(t) => {
+            clear_suspended(mut session)
+            wasm_handle_orphan(mut session.handles, key)
+            drop_pinned(mut session, module_id, key)
+            wasm_park_machine(mut session, module_id, take machine)
+            wasm_leave_guard(mut session)
+            match wasm_trap_word(t) {
+                BoundaryGuest(word) => {
+                    frame.out = word
+                    STATUS_GUEST_STOP
+                },
+                BoundaryFail(_) => frame_fail(mut frame, ERR_OUT_OF_FUEL),
+            }
+        },
+        WasmCheckpoint(left) => {
+            let tok = wasm_mint_token(mut session)
+            wasm_live_put(mut session.live, key, module_id, take machine)
+            suspend_machine(mut session, key, WAIT_FUEL, mode, result_tag, 0, tok)
+            frame.token = tok
+            frame.fuel = left
+            STEP_CHECKPOINT
+        },
+        WasmAdmit(n) => {
+            let tok = wasm_mint_token(mut session)
+            wasm_live_put(mut session.live, key, module_id, take machine)
+            suspend_machine(mut session, key, WAIT_ADMIT, mode, result_tag, 0, tok)
+            frame.token = tok
+            frame.a = n
+            STEP_ADMIT
+        },
+        WasmHostMemory => {
+            clear_suspended(mut session)
+            wasm_handle_orphan(mut session.handles, key)
+            drop_pinned(mut session, module_id, key)
+            wasm_leave_guard(mut session)
+            STATUS_HOST_MEMORY
+        },
+        WasmCalled(f, args) => {
+            let n = list.len(args)
+            if n > 16 {
+                clear_suspended(mut session)
+                wasm_handle_orphan(mut session.handles, key)
+                drop_pinned(mut session, module_id, key)
+                wasm_leave_guard(mut session)
+                return frame_fail(mut frame, ERR_IMPORT_FAILED)
+            }
+            for i in 0u64 .. n { frame.words[i] = args[i] }
+            frame.count = n
+            frame.a = f
+            let tok = wasm_mint_token(mut session)
+            let Ok(_) = wasm_guest_open_token(mut session.slot, tok) else {
+                clear_suspended(mut session)
+                wasm_handle_orphan(mut session.handles, key)
+                drop_pinned(mut session, module_id, key)
+                wasm_leave_guard(mut session)
+                return frame_fail(mut frame, ERR_INVALID_GUEST_MEM)
+            }
+            frame.token = tok
+            wasm_live_put(mut session.live, key, module_id, take machine)
+            suspend_machine(mut session, key, WAIT_IMPORT, mode, result_tag, f, tok)
+            STEP_INVOKE
+        },
+    }
+}
+
+fn guest_access(mut session: WasmTaskInstances, mut frame: WasmHostFrame,
+                input: Bytes, mut output: Bytes) -> u8 {
+    if !session.suspended || session.suspended_reason != WAIT_IMPORT {
+        return frame_fail(mut frame, ERR_INVALID_GUEST_MEM)
+    }
+    if frame.token == 0 || !session.slot.active || session.slot.token != frame.token || session.slot.bounds {
+        return frame_fail(mut frame, ERR_INVALID_GUEST_MEM)
+    }
+    if frame.op == OP_GUEST_READ && list.capacity(output)-list.len(output) < frame.b {
+        return frame_fail(mut frame, ERR_OUTPUT_TOO_SMALL)
+    }
+    let key = suspend_key(session)
+    let Some(take entry) = wasm_live_take(mut session.live, key) else {
+        return frame_fail(mut frame, ERR_INVALID_GUEST_MEM)
+    }
+    let WasmLive(key: _, module_id, machine: take w0) = take entry
+    let mut w = take w0
+    let status = if frame.op == OP_GUEST_SIZE {
+        match wasm_guest_size(mut session.slot, frame.token, w.memory) {
+            Ok(sz) => { frame.out = sz; frame.steps = 0; STATUS_OK },
+            Error(GuestBounds) => frame_fail(mut frame, ERR_GUEST_BOUNDS),
+            Error(GuestInvalid) => frame_fail(mut frame, ERR_INVALID_GUEST_MEM),
+        }
+    } else if frame.op == OP_GUEST_LOAD_U32 || frame.op == OP_GUEST_LOAD_U64 {
+        let width = if frame.op == OP_GUEST_LOAD_U32 { 4u64 } else { 8u64 }
+        match wasm_guest_check(mut session.slot, frame.token, list.len(w.memory), frame.a, width) {
+            Ok(st) => {
+                frame.steps = st
+                frame.out = if width == 4 {
+                    let v: u32 = list.word_le(w.memory, frame.a)
+                    int.widen(v)
+                } else {
+                    list.word_le(w.memory, frame.a)
+                }
+                STATUS_OK
+            },
+            Error(GuestBounds) => frame_fail(mut frame, ERR_GUEST_BOUNDS),
+            Error(GuestInvalid) => frame_fail(mut frame, ERR_INVALID_GUEST_MEM),
+        }
+    } else if frame.op == OP_GUEST_STORE_U32 || frame.op == OP_GUEST_STORE_U64 {
+        let width = if frame.op == OP_GUEST_STORE_U32 { 4u64 } else { 8u64 }
+        match wasm_guest_check(mut session.slot, frame.token, list.len(w.memory), frame.a, width) {
+            Ok(st) => {
+                frame.steps = st
+                if width == 4 {
+                    let v: u32 = int.truncate(frame.b)
+                    list.set_word_le(mut w.memory, frame.a, v)
+                } else {
+                    list.set_word_le(mut w.memory, frame.a, frame.b)
+                }
+                STATUS_OK
+            },
+            Error(GuestBounds) => frame_fail(mut frame, ERR_GUEST_BOUNDS),
+            Error(GuestInvalid) => frame_fail(mut frame, ERR_INVALID_GUEST_MEM),
+        }
+    } else if frame.op == OP_GUEST_READ {
+        match wasm_guest_check(mut session.slot, frame.token, list.len(w.memory), frame.a, frame.b) {
+            Ok(st) => {
+                if !write_output(mut output, list.slice(w.memory, frame.a, frame.a+frame.b)) {
+                    frame_fail(mut frame, ERR_OUTPUT_TOO_SMALL)
+                } else {
+                    frame.steps = st
+                    frame.count = frame.b
+                    STATUS_OK
+                }
+            },
+            Error(GuestBounds) => frame_fail(mut frame, ERR_GUEST_BOUNDS),
+            Error(GuestInvalid) => frame_fail(mut frame, ERR_INVALID_GUEST_MEM),
+        }
+    } else if frame.op == OP_GUEST_WRITE {
+        match wasm_guest_write(mut session.slot, frame.token, mut w.memory, frame.a, input) {
+            Ok(st) => {
+                frame.steps = st
+                frame.count = list.len(input)
+                STATUS_OK
+            },
+            Error(GuestBounds) => frame_fail(mut frame, ERR_GUEST_BOUNDS),
+            Error(GuestInvalid) => frame_fail(mut frame, ERR_INVALID_GUEST_MEM),
+        }
+    } else {
+        frame_fail(mut frame, ERR_INVALID_OP)
+    }
+    wasm_live_put(mut session.live, key, module_id, take w)
+    status
+}
+
+fn abandon_once(mut session: WasmTaskInstances, mut frame: WasmHostFrame) -> u8 {
+    if session.reclaimed {
+        frame.count = 0
+        return STATUS_OK
+    }
+    session.reclaimed = true
+    let _ = wasm_guest_close(mut session.slot)
+    clear_suspended(mut session)
+    wasm_leave_guard(mut session)
+    let live_count = list.len(session.live)+list.len(session.computes)
+    session.live = list.new()
+    session.pinned = list.new()
+    session.idle = list.new()
+    session.computes = list.new()
+    session.handles = wasm_handles_new()
+    frame.count = live_count
+    STATUS_OK
+}
+
+// Primary `contained_wasm/1` closed-component entry.
+pub fn contained_wasm(mut session: WasmTaskInstances, mut frame: WasmHostFrame,
+                      input: Bytes, mut output: Bytes) -> u8 {
+    frame.error_code = ERR_NONE
+    if frame.op == OP_ABANDON || frame.op == OP_END_TASK {
+        return abandon_once(mut session, mut frame)
+    }
+    if session.reclaimed { return frame_fail(mut frame, ERR_RECLAIMED) }
+    if (frame.op >= OP_GUEST_SIZE && frame.op <= OP_GUEST_STORE_U64) ||
+        frame.op == OP_GUEST_READ || frame.op == OP_GUEST_WRITE {
+        return guest_access(mut session, mut frame, input, mut output)
+    }
+    if frame.op == OP_INSTANTIATE {
+        if session.active { return frame_fail(mut frame, ERR_REENTRANT) }
+        if frame.mode > 2 { return frame_fail(mut frame, ERR_MODE_MISMATCH) }
+        if frame.mode == 0 && option.is_some(wasm_pinned_get(session.pinned, frame.module_id)) {
+            return frame_fail(mut frame, ERR_MODE_MISMATCH)
+        }
+        let mut d = component_debit(input, frame.a)
+        let Ok(m) = wasm_module(input, mut d) else {
+            return frame_fail(mut frame, ERR_INVALID_MODULE)
+        }
+        let allowance = if frame.b == 0 { 1048576u64 } else { frame.b }
+        let Ok(take w) = wasm_acquire(mut session, frame.module_id, input, m, allowance, mut d) else {
+            return frame_fail(mut frame, ERR_INVALID_MODULE)
+        }
+        let key = wasm_next_key(mut session)
+        wasm_live_put(mut session.live, key, frame.module_id, take w)
+        if frame.mode == 0 { wasm_pinned_set(mut session.pinned, frame.module_id, key) }
+        frame.inst_id = key.id
+        frame.inst_gen = key.generation
+        frame.out = wasm_initial_bytes(m)
+        return STATUS_OK
+    }
+    if frame.op == OP_DROP_OWNED {
+        if session.active { return frame_fail(mut frame, ERR_REENTRANT) }
+        let key = WasmInstanceKey(id: frame.inst_id, generation: frame.inst_gen)
+        return match wasm_drop_owned(mut session, frame.module_id, frame.mode, key) {
+            Ok(()) => STATUS_OK,
+            Error(_) => frame_fail(mut frame, ERR_MODE_MISMATCH),
+        }
+    }
+    if frame.op == OP_RESUME_FUEL || frame.op == OP_RESUME_ADMIT || frame.op == OP_RESUME_IMPORT {
+        let want = if frame.op == OP_RESUME_FUEL { WAIT_FUEL }
+            else if frame.op == OP_RESUME_ADMIT { WAIT_ADMIT }
+            else { WAIT_IMPORT }
+        if !session.suspended || session.suspended_reason != want {
+            return frame_fail(mut frame, ERR_NOT_SUSPENDED)
+        }
+        // Validate the active token before removing the machine or closing the
+        // guest slot, even when a bounds violation is already latched.
+        if frame.token == 0 || session.suspended_token != frame.token {
+            return frame_fail(mut frame, ERR_INVALID_TOKEN)
+        }
+        if want == WAIT_IMPORT && (!session.slot.active || session.slot.token != frame.token) {
+            return frame_fail(mut frame, ERR_INVALID_TOKEN)
+        }
+        let key = suspend_key(session)
+        let mode = session.suspended_mode
+        let result_tag = session.suspended_result_tag
+        let Some(take entry) = wasm_live_take(mut session.live, key) else {
+            return frame_fail(mut frame, ERR_DISCARDED)
+        }
+        let WasmLive(key: _, module_id, machine: take w0) = take entry
+        let mut w = take w0
+        clear_suspended(mut session)
+        let ev = if frame.op == OP_RESUME_FUEL {
+            wasm_grant(mut w, frame.fuel)
+        } else if frame.op == OP_RESUME_ADMIT {
+            wasm_admit(mut w, frame.a != 0)
+        } else {
+            let hit_bounds = wasm_guest_close(mut session.slot)
+            if hit_bounds {
+                wasm_trap(mut w, TrapMemory)
+            } else if frame.a == 0 {
+                let mut reply: List[u64] = list.new()
+                if frame.count != 0 { list.push(mut reply, frame.b) }
+                wasm_reply(mut w, take reply, frame.fuel)
+            } else if frame.a == 2 {
+                wasm_handle_orphan(mut session.handles, key)
+                drop_pinned(mut session, module_id, key)
+                wasm_park_machine(mut session, module_id, take w)
+                wasm_leave_guard(mut session)
+                frame.out = frame.b
+                return STATUS_GUEST_STOP
+            } else {
+                wasm_handle_orphan(mut session.handles, key)
+                drop_pinned(mut session, module_id, key)
+                wasm_park_machine(mut session, module_id, take w)
+                wasm_leave_guard(mut session)
+                return frame_fail(mut frame, ERR_IMPORT_FAILED)
+            }
+        }
+        return settle_event(mut session, module_id, key, mode, result_tag, take w, ev, mut frame)
+    }
+    if frame.op == OP_CALL {
+        if let Error(_) = wasm_enter_guard(mut session, (frame.flags & 1) != 0) {
+            return frame_fail(mut frame, ERR_REENTRANT)
+        }
+        let mode = frame.mode
+        let result_tag = frame.result_tag
+        let key = WasmInstanceKey(id: frame.inst_id, generation: frame.inst_gen)
+        if let Error(_) = wasm_select_target(mode, (frame.flags & 2) != 0, key) {
+            wasm_leave_guard(mut session)
+            return frame_fail(mut frame, ERR_MODE_MISMATCH)
+        }
+        let resolved = if mode == 0 {
+            let Some(k) = wasm_pinned_get(session.pinned, frame.module_id) else {
+                wasm_leave_guard(mut session)
+                return frame_fail(mut frame, ERR_DISCARDED)
+            }
+            k
+        } else {
+            key
+        }
+        let Some(take entry) = wasm_live_take(mut session.live, resolved) else {
+            wasm_leave_guard(mut session)
+            return frame_fail(mut frame, ERR_DISCARDED)
+        }
+        let WasmLive(key: _, module_id, machine: take w0) = take entry
+        if module_id != frame.module_id {
+            wasm_live_put(mut session.live, resolved, module_id, take w0)
+            wasm_leave_guard(mut session)
+            return frame_fail(mut frame, ERR_DISCARDED)
+        }
+        let mut w = take w0
+        if frame.count > 16 {
+            wasm_live_put(mut session.live, resolved, module_id, take w)
+            wasm_leave_guard(mut session)
+            return frame_fail(mut frame, ERR_INVALID_OP)
+        }
+        let mut args: List[u64] = list.new()
+        for i in 0u64 .. frame.count { list.push(mut args, frame.words[i]) }
+        wasm_set_fuel(mut w, frame.fuel)
+        let ev = wasm_call(mut w, frame.a, take args)
+        return settle_event(mut session, module_id, resolved, mode, result_tag, take w, ev, mut frame)
+    }
+    frame_fail(mut frame, ERR_INVALID_OP)
+}
+
+// Companion `compute_wasm` entry sharing the `contained_wasm/1` archive and session.
+pub fn compute_wasm(mut session: WasmTaskInstances, mut frame: WasmHostFrame,
+                    input: Bytes, mut output: Bytes) -> u8 {
+    frame.error_code = ERR_NONE
+    if frame.op == OP_ABANDON || frame.op == OP_END_TASK {
+        return abandon_once(mut session, mut frame)
+    }
+    if session.reclaimed { return frame_fail(mut frame, ERR_RECLAIMED) }
+    if frame.op == OP_COMPUTE_NEW {
+        let mut d = component_debit(input, frame.a)
+        let Ok(take g) = wasm_compute_new(input, mut d) else {
+            return frame_fail(mut frame, ERR_INVALID_MODULE)
+        }
+        let id = session.next_compute_id
+        session.next_compute_id += 1
+        list.push(mut session.computes, WasmComputeSlot(id: id, guest: take g))
+        frame.inst_id = id
+        return STATUS_OK
+    }
+    if frame.op == OP_COMPUTE_DROP {
+        if let Some(take slot) = wasm_compute_take(mut session.computes, frame.inst_id) {
+            let WasmComputeSlot(id: _, guest: take g0) = take slot
+            let mut g = take g0
+            wasm_compute_retire(mut g)
+        }
+        return STATUS_OK
+    }
+    let Some(take slot) = wasm_compute_take(mut session.computes, frame.inst_id) else {
+        return frame_fail(mut frame, ERR_DISCARDED)
+    }
+    let WasmComputeSlot(id, guest: take g0) = take slot
+    let mut g = take g0
+    let status = if frame.op == OP_COMPUTE_REST {
+        match wasm_compute_rest(g) {
+            Ok((phase, held)) => {
+                frame.a = int.widen(phase)
+                frame.b = held
+                STATUS_OK
+            },
+            Error(_) => frame_fail(mut frame, ERR_COMPUTE_STATE),
+        }
+    } else if frame.op == OP_COMPUTE_INVOKE {
+        match wasm_compute_invoke(mut g, int.truncate(frame.a), input, frame.b, frame.c, frame.words[0], frame.words[1]) {
+            Ok(ComputeReturned(take bytes_out)) => {
+                let n = list.len(bytes_out)
+                frame.count = n
+                if !write_output(mut output, bytes_out) {
+                    frame_fail(mut frame, ERR_OUTPUT_TOO_SMALL)
+                } else {
+                    frame.out = 0
+                    STATUS_OK
+                }
+            },
+            Ok(ComputeRefused(cause)) => {
+                frame.out = 1
+                frame.a = int.widen(cause.kind)
+                frame.b = int.widen(cause.site)
+                frame.c = cause.a
+                frame.d = cause.b
+                STATUS_OK
+            },
+            Ok(ComputeFailed(causes)) => {
+                frame.out = 2
+                frame.count = list.len(causes)
+                if !list.is_empty(causes) {
+                    frame.a = int.widen(causes[0].kind)
+                    frame.b = int.widen(causes[0].site)
+                    frame.c = causes[0].a
+                    frame.d = causes[0].b
+                }
+                STATUS_OK
+            },
+            Ok(ComputeWireLimit) => { frame.out = 5; STATUS_OK },
+            Ok(ComputeHeld(held)) => { frame.out = 4; frame.a = held; STATUS_OK },
+            Ok(ComputeHostMemory) => { frame.out = 32; STATUS_HOST_MEMORY },
+            Ok(ComputeNull) => { frame.out = 33; STATUS_OK },
+            Ok(ComputeTrap(t)) => { frame.out = int.widen(wasm_compute_trap_code(t)); STATUS_GUEST_STOP },
+            Error(_) => frame_fail(mut frame, ERR_COMPUTE_STATE),
+        }
+    } else if frame.op == OP_COMPUTE_CLOSE {
+        match wasm_compute_close(mut g) {
+            Ok(()) => STATUS_OK,
+            Error(_) => frame_fail(mut frame, ERR_COMPUTE_STATE),
+        }
+    } else if frame.op == OP_COMPUTE_RETIRE {
+        wasm_compute_retire(mut g)
+        STATUS_OK
+    } else {
+        frame_fail(mut frame, ERR_INVALID_OP)
+    }
+    list.push(mut session.computes, WasmComputeSlot(id: id, guest: take g))
+    status
+}

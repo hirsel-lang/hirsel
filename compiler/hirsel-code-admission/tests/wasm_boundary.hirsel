@@ -7,7 +7,7 @@ fn boundary_box_rows() -> List[WasmImportRow] {
 
 fn boundary_exec(mut w: WasmMachine, m: WasmModule, rows: List[WasmImportRow], mut slot: WasmGuestSlot,
                  name: String, args: List[u64], fuel: u64, mut clock_checked: bool) -> Result[u64, WasmBoundaryStop] {
-    let Some((0, func)) = map.get(m.exports, name) else { return Error(BoundaryFail("missing export \(name)")) }
+    let Some((0, func)) = wasm_export_get(m, name) else { return Error(BoundaryFail("missing export \(name)")) }
     wasm_set_fuel(mut w, fuel)
     let mut ev = wasm_call(mut w, func, args)
     loop {
@@ -361,11 +361,11 @@ fn boundary_runtime(raw: Bytes, m: WasmModule) -> Result[(), String] {
     let mut d = box_debit()
     let Ok(take w0) = wasm_acquire(mut rt, 42, raw, m, 1048576, mut d) else { return Error("acquire 1") }
     let mut w = take w0
-    let Some((0, count_fn)) = map.get(m.exports, "hwl_count") else { return Error("count") }
+    let Some((0, count_fn)) = wasm_export_get(m, "hwl_count") else { return Error("count") }
     wasm_set_fuel(mut w, 1000000)
     let _ = wasm_call(mut w, count_fn, list.new())
     let key = wasm_next_key(mut rt)
-    map.insert(mut rt.live, clone(key), WasmLive(module_id: 42, machine: take w))
+    wasm_live_put(mut rt.live, key, 42, take w)
     if let Ok(_) = wasm_drop_owned(mut rt, 99, 2, clone(key)) { return Error("drop wrong module") }
     wasm_drop_owned(mut rt, 42, 2, clone(key))?
     wasm_drop_owned(mut rt, 42, 2, clone(key))?
@@ -406,11 +406,249 @@ fn boundary_runtime(raw: Bytes, m: WasmModule) -> Result[(), String] {
     Ok(())
 }
 
+fn boundary_component(raw: Bytes, m: WasmModule) -> Result[(), String] {
+    let empty: Bytes = list.new()
+    let mut out: Bytes = list.with_capacity(64)
+    // Duplicate export name must be rejected by wasm_module (sorted-list check).
+    let dup_mod = engine_build([
+        (1, b"\x01\x60\x00\x00"),
+        (3, b"\x02\x00\x00"),
+        (7, b"\x03\x01b\x00\x00\x01a\x00\x00\x01b\x00\x01"),
+        (10, engine_code([b"\x00\x0b", b"\x00\x0b"])),
+    ])
+    engine_refuses_module(dup_mod, "duplicate export")?
+    let mut s = wasm_task_new(1, 2)
+    // OP_INSTANTIATE rejects invalid module and returns initial bytes for box.wasm.
+    let mut bad_inst = wasm_host_frame_zero(OP_INSTANTIATE)
+    bad_inst.module_id = 7
+    if contained_wasm(mut s, mut bad_inst, b"\x00\x01\x02", mut out) != STATUS_FAIL || bad_inst.error_code != ERR_INVALID_MODULE {
+        return Error("comp instantiate bad module")
+    }
+    let mut inst = wasm_host_frame_zero(OP_INSTANTIATE)
+    inst.module_id = 7
+    inst.mode = 0
+    if contained_wasm(mut s, mut inst, raw, mut out) != STATUS_OK || inst.out != 131104 || inst.inst_id != 1 || inst.inst_gen != 1 {
+        return Error("comp instantiate box")
+    }
+    // Second mode-0 instantiate for same module is refused while pinned.
+    let mut inst_dup = wasm_host_frame_zero(OP_INSTANTIATE)
+    inst_dup.module_id = 7
+    inst_dup.mode = 0
+    if contained_wasm(mut s, mut inst_dup, raw, mut out) != STATUS_FAIL || inst_dup.error_code != ERR_MODE_MISMATCH {
+        return Error("comp instantiate dup pinned")
+    }
+    let Some((0, clock_fn)) = wasm_export_get(m, "hwl_clock") else { return Error("comp clock") }
+    let Some((0, spin_fn)) = wasm_export_get(m, "hwl_spin") else { return Error("comp spin") }
+    let Some((0, grow_fn)) = wasm_export_get(m, "hwl_grow") else { return Error("comp grow") }
+    // Call hwl_clock: suspends with STEP_INVOKE and fresh monotonic token, releasing session borrow.
+    let mut f = wasm_host_frame_zero(OP_CALL)
+    f.module_id = 7
+    f.mode = 0
+    f.result_tag = 1
+    f.fuel = 1000000
+    f.a = clock_fn
+    if contained_wasm(mut s, mut f, empty, mut out) != STEP_INVOKE || f.a != 1 || f.token != 1 { return Error("comp invoke suspend") }
+    if !s.suspended || !s.active { return Error("comp not suspended") }
+    let at = f.words[2]
+    let tok = f.token
+    // Reentrant OP_CALL and OP_INSTANTIATE while suspended must be refused.
+    let mut re = wasm_host_frame_zero(OP_CALL)
+    re.module_id = 7
+    re.a = clock_fn
+    if contained_wasm(mut s, mut re, empty, mut out) != STATUS_FAIL || re.error_code != ERR_REENTRANT { return Error("comp reentrant call") }
+    // Guest-memory reentry while suspended (no borrow held across call).
+    let mut gm = wasm_host_frame_zero(OP_GUEST_SIZE)
+    gm.token = tok
+    if contained_wasm(mut s, mut gm, empty, mut out) != STATUS_OK || gm.out != 131072 { return Error("comp guest size") }
+    let mut bad_gm = wasm_host_frame_zero(OP_GUEST_SIZE)
+    bad_gm.token = tok+99
+    if contained_wasm(mut s, mut bad_gm, empty, mut out) != STATUS_FAIL || bad_gm.error_code != ERR_INVALID_GUEST_MEM { return Error("comp wrong token") }
+    let mut st = wasm_host_frame_zero(OP_GUEST_STORE_U32)
+    st.token = tok
+    st.a = at+1
+    st.b = 0x11223344
+    if contained_wasm(mut s, mut st, empty, mut out) != STATUS_OK || st.steps != 1 { return Error("comp guest store") }
+    let mut ld = wasm_host_frame_zero(OP_GUEST_LOAD_U32)
+    ld.token = tok
+    ld.a = at+1
+    if contained_wasm(mut s, mut ld, empty, mut out) != STATUS_OK || ld.out != 0x11223344 { return Error("comp guest load") }
+    // OP_GUEST_WRITE / OP_GUEST_READ via disjoint input/output loans.
+    let mut gw = wasm_host_frame_zero(OP_GUEST_WRITE)
+    gw.token = tok
+    gw.a = at+1
+    if contained_wasm(mut s, mut gw, b"\xaa\xbb\xcc\xdd", mut out) != STATUS_OK || gw.count != 4 { return Error("comp guest write") }
+    let mut tiny: Bytes = list.with_capacity(2)
+    let mut gr = wasm_host_frame_zero(OP_GUEST_READ)
+    gr.token = tok
+    gr.a = at+1
+    gr.b = 4
+    if contained_wasm(mut s, mut gr, empty, mut tiny) != STATUS_FAIL || gr.error_code != ERR_OUTPUT_TOO_SMALL || !list.is_empty(tiny) || list.capacity(tiny) != 2 {
+        return Error("comp guest read too small")
+    }
+    list.clear(mut out)
+    if contained_wasm(mut s, mut gr, empty, mut out) != STATUS_OK || out != b"\xaa\xbb\xcc\xdd" { return Error("comp guest read") }
+    // Wrong token on OP_RESUME_IMPORT leaves the suspended machine and slot untouched.
+    let mut bad_res = wasm_host_frame_zero(OP_RESUME_IMPORT)
+    bad_res.token = tok+99
+    bad_res.a = 0
+    bad_res.count = 1
+    bad_res.b = 99
+    bad_res.fuel = f.fuel
+    if contained_wasm(mut s, mut bad_res, empty, mut out) != STATUS_FAIL || bad_res.error_code != ERR_INVALID_TOKEN || !s.suspended {
+        return Error("comp resume import wrong token")
+    }
+    // Resume import with valid token and reply 52; duplicate resume is rejected; token revoked.
+    let mut res = wasm_host_frame_zero(OP_RESUME_IMPORT)
+    res.token = tok
+    res.a = 0
+    res.count = 1
+    res.b = 52
+    res.fuel = f.fuel
+    if contained_wasm(mut s, mut res, empty, mut out) != STATUS_OK || res.out != 52 { return Error("comp resume import") }
+    if s.suspended || s.active { return Error("comp still active") }
+    if contained_wasm(mut s, mut res, empty, mut out) != STATUS_FAIL || res.error_code != ERR_NOT_SUSPENDED { return Error("comp resume import dup") }
+    if contained_wasm(mut s, mut gm, empty, mut out) != STATUS_FAIL || gm.error_code != ERR_INVALID_GUEST_MEM { return Error("comp revoked token") }
+    // OP_RESUME_FUEL: wrong/stale token refused, valid token resumes to completion.
+    let mut sf = wasm_host_frame_zero(OP_CALL)
+    sf.module_id = 7
+    sf.mode = 0
+    sf.result_tag = 1
+    sf.fuel = 1000000
+    sf.a = spin_fn
+    sf.count = 1
+    sf.words[0] = 10000
+    if contained_wasm(mut s, mut sf, empty, mut out) != STEP_CHECKPOINT || sf.token != 2 { return Error("comp fuel suspend") }
+    let mut bad_rf = wasm_host_frame_zero(OP_RESUME_FUEL)
+    bad_rf.token = 1
+    bad_rf.fuel = sf.fuel
+    if contained_wasm(mut s, mut bad_rf, empty, mut out) != STATUS_FAIL || bad_rf.error_code != ERR_INVALID_TOKEN || !s.suspended {
+        return Error("comp fuel stale token")
+    }
+    loop {
+        let mut rf = wasm_host_frame_zero(OP_RESUME_FUEL)
+        rf.token = sf.token
+        rf.fuel = sf.fuel
+        let rc = contained_wasm(mut s, mut rf, empty, mut out)
+        if rc == STATUS_OK {
+            if rf.out != 10000 { return Error("comp fuel result") }
+            break
+        }
+        if rc != STEP_CHECKPOINT { return Error("comp fuel step") }
+        sf.token = rf.token
+        sf.fuel = rf.fuel
+    }
+    // OP_RESUME_ADMIT: wrong token refused, valid token resumes.
+    let mut gf = wasm_host_frame_zero(OP_CALL)
+    gf.module_id = 7
+    gf.mode = 0
+    gf.result_tag = 1
+    gf.fuel = 1000000
+    gf.a = grow_fn
+    gf.count = 1
+    gf.words[0] = 1
+    if contained_wasm(mut s, mut gf, empty, mut out) != STEP_ADMIT || gf.a != 65536 { return Error("comp admit suspend") }
+    let mut bad_ra = wasm_host_frame_zero(OP_RESUME_ADMIT)
+    bad_ra.token = gf.token+1
+    bad_ra.a = 1
+    if contained_wasm(mut s, mut bad_ra, empty, mut out) != STATUS_FAIL || bad_ra.error_code != ERR_INVALID_TOKEN || !s.suspended {
+        return Error("comp admit wrong token")
+    }
+    let mut ra = wasm_host_frame_zero(OP_RESUME_ADMIT)
+    ra.token = gf.token
+    ra.a = 1
+    if contained_wasm(mut s, mut ra, empty, mut out) != STATUS_OK || ra.out != 2 { return Error("comp admit resume") }
+    // Latched bounds: wrong token on OP_RESUME_IMPORT must still fail with ERR_INVALID_TOKEN without closing slot.
+    let mut bf = wasm_host_frame_zero(OP_CALL)
+    bf.module_id = 7
+    bf.mode = 0
+    bf.result_tag = 1
+    bf.fuel = 1000000
+    bf.a = clock_fn
+    if contained_wasm(mut s, mut bf, empty, mut out) != STEP_INVOKE { return Error("comp bounds invoke") }
+    let mut oob = wasm_host_frame_zero(OP_GUEST_LOAD_U64)
+    oob.token = bf.token
+    oob.a = 1048576
+    if contained_wasm(mut s, mut oob, empty, mut out) != STATUS_FAIL || oob.error_code != ERR_GUEST_BOUNDS { return Error("comp bounds latch") }
+    let mut br_bad = wasm_host_frame_zero(OP_RESUME_IMPORT)
+    br_bad.token = bf.token+5
+    br_bad.fuel = bf.fuel
+    if contained_wasm(mut s, mut br_bad, empty, mut out) != STATUS_FAIL || br_bad.error_code != ERR_INVALID_TOKEN || !s.suspended {
+        return Error("comp bounds wrong token")
+    }
+    let mut br_ok = wasm_host_frame_zero(OP_RESUME_IMPORT)
+    br_ok.token = bf.token
+    br_ok.fuel = bf.fuel
+    if contained_wasm(mut s, mut br_ok, empty, mut out) != STATUS_GUEST_STOP || br_ok.out != 1 { return Error("comp bounds trap") }
+    // Spoofed mode/result_tag on resume cannot flip PerCall (mode 1) to Task (mode 0).
+    let mut pc_inst = wasm_host_frame_zero(OP_INSTANTIATE)
+    pc_inst.module_id = 7
+    pc_inst.mode = 1
+    if contained_wasm(mut s, mut pc_inst, raw, mut out) != STATUS_OK { return Error("comp percall inst") }
+    let mut pc_call = wasm_host_frame_zero(OP_CALL)
+    pc_call.module_id = 7
+    pc_call.mode = 1
+    pc_call.result_tag = 1
+    pc_call.inst_id = pc_inst.inst_id
+    pc_call.inst_gen = pc_inst.inst_gen
+    pc_call.fuel = 1000000
+    pc_call.a = clock_fn
+    if contained_wasm(mut s, mut pc_call, empty, mut out) != STEP_INVOKE { return Error("comp percall suspend") }
+    let mut pc_res = wasm_host_frame_zero(OP_RESUME_IMPORT)
+    pc_res.token = pc_call.token
+    pc_res.mode = 0
+    pc_res.result_tag = 2
+    pc_res.a = 0
+    pc_res.count = 1
+    pc_res.b = 0x100000005
+    pc_res.fuel = pc_call.fuel
+    if contained_wasm(mut s, mut pc_res, empty, mut out) != STATUS_OK || pc_res.out != 5 { return Error("comp percall spoof tag") }
+    if !list.is_empty(s.live) { return Error("comp percall spoof mode kept live") }
+    // compute_wasm entry sharing the same session.
+    let mut cty = b"\x03\x60\x00\x01\x7f\x60\x06\x7f\x7f\x7e\x7e\x7e\x7e\x01\x7f\x60\x01\x7f\x01\x7f"
+    let mut cex = b"\x06\x0ahc_control\x00\x00\x08hc_begin\x00\x01\x06hc_run\x00\x02\x09hc_detail\x00\x03\x0ahc_release\x00\x04\x08hc_close\x00\x05"
+    let mut cdat = b"\x01\x00\x41\x00\x0b\x01\x02"
+    let cmod = engine_build([
+        (1, take cty),
+        (3, b"\x06\x00\x01\x00\x02\x00\x00"),
+        (5, b"\x01\x00\x01"),
+        (7, take cex),
+        (10, engine_code([
+            b"\x00\x41\x00\x0b",
+            b"\x00\x20\x01\x41\x08\x4b\x04\x7f\x41\x05\x05\x41\x04\x41\x01\x36\x02\x00\x41\x08\x41\xc0\x00\x36\x02\x00\x41\x0c\x20\x01\x36\x02\x00\x41\x00\x0b\x0b",
+            b"\x00\x41\x04\x41\x02\x36\x02\x00\x41\x08\x41\x00\x36\x02\x00\x41\x0c\x41\x00\x36\x02\x00\x41\x10\x41\xc0\x00\x36\x02\x00\x41\x14\x41\x04\x36\x02\x00\x41\x00\x0b",
+            b"\x00\x41\x06\x0b",
+            b"\x00\x41\x04\x41\x00\x36\x02\x00\x41\x10\x41\x00\x36\x02\x00\x41\x14\x41\x00\x36\x02\x00\x41\x00\x0b",
+            b"\x00\x41\x04\x0b",
+        ])),
+        (11, take cdat),
+    ])
+    let mut cn = wasm_host_frame_zero(OP_COMPUTE_NEW)
+    if compute_wasm(mut s, mut cn, cmod, mut out) != STATUS_OK || cn.inst_id != 1 { return Error("comp compute new") }
+    let mut ci = wasm_host_frame_zero(OP_COMPUTE_INVOKE)
+    ci.inst_id = cn.inst_id
+    ci.b = 1024
+    ci.c = 1000
+    list.clear(mut out)
+    if compute_wasm(mut s, mut ci, b"wxyz", mut out) != STATUS_OK || ci.out != 0 || out != b"wxyz" { return Error("comp compute echo") }
+    list.clear(mut tiny)
+    if compute_wasm(mut s, mut ci, b"wxyz", mut tiny) != STATUS_FAIL || ci.error_code != ERR_OUTPUT_TOO_SMALL || !list.is_empty(tiny) {
+        return Error("comp compute too small")
+    }
+    // Abandon twice: reclaims the remaining compute slot (1) once.
+    let mut ab = wasm_host_frame_zero(OP_ABANDON)
+    if contained_wasm(mut s, mut ab, empty, mut out) != STATUS_OK || ab.count != 1 { return Error("comp abandon 1") }
+    if contained_wasm(mut s, mut ab, empty, mut out) != STATUS_OK || ab.count != 0 { return Error("comp abandon 2") }
+    if contained_wasm(mut s, mut f, empty, mut out) != STATUS_FAIL || f.error_code != ERR_RECLAIMED { return Error("comp use after abandon") }
+    if compute_wasm(mut s, mut ci, empty, mut out) != STATUS_FAIL || ci.error_code != ERR_RECLAIMED { return Error("comp compute after abandon") }
+    Ok(())
+}
+
 fn boundary_laws(raw: Bytes, m: WasmModule) -> Result[(), String] {
     boundary_imports(raw, m)?
     boundary_loans(raw, m)?
     boundary_handles(raw, m)?
     boundary_runtime(raw, m)?
+    boundary_component(raw, m)?
     Ok(())
 }
 
