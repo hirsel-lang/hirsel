@@ -22,6 +22,23 @@ int64_t hs_net_peer(int fd);
 int64_t hs_net_send_pair(int fd, const void *a, uint64_t an, const void *b, uint64_t bn);
 int64_t hs_net_recv(int fd, void *out, uint64_t room);
 int64_t hs_net_shutdown_write(int fd);
+struct hs_net_address {
+    uint64_t hi, lo;
+    uint16_t port;
+    uint8_t family;
+    uint8_t reserved[5];
+};
+
+int64_t hs_net_udp4(void);
+int64_t hs_net_udp6(void);
+int64_t hs_net_reuse_address(int fd);
+int64_t hs_net_bind4(int fd, uint32_t ip, uint16_t port);
+int64_t hs_net_bind6(int fd, uint64_t hi, uint64_t lo, uint16_t port);
+int64_t hs_net_listen(int fd, uint16_t backlog);
+int64_t hs_net_accept(int fd, struct hs_net_address *out);
+int64_t hs_net_local_address(int fd, struct hs_net_address *out);
+int64_t hs_net_peer_address(int fd, struct hs_net_address *out);
+
 int64_t hs_net_poller(void);
 int64_t hs_net_watch(int ep, int fd, uint64_t tag);
 int64_t hs_net_forget(int ep, int fd);

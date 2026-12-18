@@ -1,0 +1,158 @@
+// The private owner O carries the socket and its charge together. The
+// scheduler borrows it only for a watch with this generation.
+type Registered[O] {
+    owner: O,
+    tag: u64,
+}
+
+fn retire[O](
+    take live: Registered[O],
+    forget: scoped fn(O, u64) -> i64,
+    release: scoped fn(take O, u64) -> i64,
+) {
+    let _ = forget(live.owner, live.tag)
+    let Registered(owner: take owner, tag) = take live
+    let _ = release(take owner, tag)
+}
+
+fn linux_error(code: i64) -> NetError noalloc {
+    if code == 13 {
+        return Denied
+    }
+    if code == 111 {
+        return Refused
+    }
+    if code == 101 || code == 113 || code == 110 {
+        return Unreachable
+    }
+    Other(int.narrow(code))
+}
+
+fn connected[O](
+    owner: O,
+    pending_error: scoped fn(O) -> i64,
+    peer: scoped fn(O) -> i64,
+) -> Result[bool, NetError] {
+    let mut status = pending_error(owner)
+    while status == -4 {
+        status = pending_error(owner)
+    }
+    if status < 0 {
+        return Error(linux_error(-status))
+    }
+    if status == 115 || status == 114 {
+        return Ok(false)
+    }
+    if status != 0 {
+        return Error(linux_error(status))
+    }
+    let mut result = peer(owner)
+    while result == -4 {
+        result = peer(owner)
+    }
+    if result == -107 {
+        return Ok(false)
+    }
+    if result < 0 {
+        return Error(linux_error(-result))
+    }
+    Ok(true)
+}
+
+fn complete_connect[O](
+    live: Registered[O],
+    address: Addr,
+    deadline: u64,
+    start: scoped fn(O, Addr) -> i64,
+    pending_error: scoped fn(O) -> i64,
+    peer: scoped fn(O) -> i64,
+    ready_arm: scoped fn(u64, u8) -> u64,
+    ready_park: scoped fn(u64, u64) -> u8 waits,
+    ready_disarm: scoped fn(u64),
+) -> Result[(), NetError] waits {
+    let mut status = start(live.owner, address)
+    while status == -4 {
+        status = start(live.owner, address)
+    }
+    if status == 0 {
+        return Ok(())
+    }
+    if status != -115 {
+        return Error(linux_error(-status))
+    }
+    loop {
+        let token = ready_arm(live.tag, 2)
+        if token == 0 {
+            return Error(Aborted)
+        }
+        // A writable edge can race the arm. Park consumes its token, but
+        // resolution before park must withdraw it on both success and error.
+        match connected(live.owner, pending_error, peer) {
+            Ok(false) => (),
+            Ok(true) => {
+                ready_disarm(token)
+                return Ok(())
+            },
+            Error(e) => {
+                ready_disarm(token)
+                return Error(e)
+            },
+        }
+        let wake = ready_park(token, deadline)
+        if wake != 0 && wake != 2 && wake != 3 {
+            return Error(Aborted)
+        }
+        if connected(live.owner, pending_error, peer)? {
+            return Ok(())
+        }
+        if wake == 3 {
+            return Error(Aborted)
+        }
+        if wake == 2 {
+            return Error(TimedOut)
+        }
+    }
+}
+
+fn dial[O](
+    grant: Grant,
+    address: Addr,
+    deadline: u64,
+    local: scoped fn(Ip) -> Result[bool, ()],
+    open: scoped fn(Addr) -> Result[Registered[O], NetError],
+    ready_watch: scoped fn(O, u64) -> i64,
+    ready_forget: scoped fn(O, u64) -> i64,
+    release: scoped fn(take O, u64) -> i64,
+    start: scoped fn(O, Addr) -> i64,
+    pending_error: scoped fn(O) -> i64,
+    peer: scoped fn(O) -> i64,
+    ready_arm: scoped fn(u64, u8) -> u64,
+    ready_park: scoped fn(u64, u64) -> u8 waits,
+    ready_disarm: scoped fn(u64),
+) -> Result[Registered[O], NetError] waits {
+    let live = connect(grant, address, local, open)?
+    let registered = ready_watch(live.owner, live.tag)
+    if registered != 0 {
+        let Registered(owner: take owner, tag) = take live
+        let _ = release(take owner, tag)
+        return Error(linux_error(-registered))
+    }
+    let outcome = complete_connect(
+        live,
+        address,
+        deadline,
+        start,
+        pending_error,
+        peer,
+        ready_arm,
+        ready_park,
+        ready_disarm,
+    )
+    match outcome {
+        Ok(()) => Ok(take live),
+        Error(e) => {
+            retire(take live, ready_forget, release)
+            Error(e)
+        },
+    }
+}

@@ -79,8 +79,54 @@ static void loopback(int family) {
     close(ep);
 }
 
+static void bound_endpoints(int v6) {
+    int listener = v6 ? hs_net_tcp6() : hs_net_tcp4();
+    int udp = v6 ? hs_net_udp6() : hs_net_udp4();
+    assert(listener >= 0 && udp >= 0);
+    assert(fcntl(udp, F_GETFD) == FD_CLOEXEC && (fcntl(udp, F_GETFL) & O_NONBLOCK));
+    if (v6) assert(!hs_net_v6only(listener) && !hs_net_v6only(udp));
+    assert(!hs_net_reuse_address(listener));
+    enabled(listener, SOL_SOCKET, SO_REUSEADDR);
+    assert(!(v6 ? hs_net_bind6(listener, 0, 1, 0) : hs_net_bind4(listener, 0x7f000001, 0)));
+    assert(!(v6 ? hs_net_bind6(udp, 0, 1, 0) : hs_net_bind4(udp, 0x7f000001, 0)));
+    struct hs_net_address server, client, datagram;
+    assert(!hs_net_local_address(listener, &server) && !hs_net_local_address(udp, &datagram));
+    assert(server.family == v6 && server.port && !server.hi && server.lo == (v6 ? 1 : 0x7f000001));
+    assert(datagram.family == v6 && datagram.port && !datagram.hi && datagram.lo == server.lo);
+    assert(hs_net_peer_address(udp, &client) == -ENOTCONN);
+    assert(!hs_net_listen(listener, 2));
+    assert(hs_net_accept(listener, &client) == -EAGAIN);
+
+    int peer = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+    assert(peer >= 0);
+    struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                             .sin_port = htons(server.port)};
+    struct sockaddr_in6 addr6 = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT,
+                                 .sin6_port = htons(server.port)};
+    assert(!connect(peer, v6 ? (struct sockaddr *)&addr6 : (struct sockaddr *)&v4,
+                    v6 ? sizeof addr6 : sizeof v4));
+    int accepted = hs_net_accept(listener, &client);
+    assert(accepted >= 0 && fcntl(accepted, F_GETFD) == FD_CLOEXEC);
+    assert(fcntl(accepted, F_GETFL) & O_NONBLOCK);
+    struct hs_net_address readback;
+    assert(!hs_net_peer_address(accepted, &readback));
+    assert(client.port && client.family == v6 && !client.hi && client.lo == server.lo);
+    assert(!memcmp(&readback, &client, sizeof client));
+    socklen_t len = v6 ? sizeof addr6 : sizeof v4;
+    assert(!getsockname(peer, v6 ? (struct sockaddr *)&addr6 : (struct sockaddr *)&v4, &len));
+    assert(client.port == ntohs(v6 ? addr6.sin6_port : v4.sin_port));
+    assert(!hs_net_local_address(accepted, &readback));
+    assert(!memcmp(&readback, &server, sizeof server));
+    close(accepted);
+    close(peer);
+    close(udp);
+    close(listener);
+}
+
 int main(void) {
     alarm(10);
     loopback(AF_INET);
     loopback(AF_INET6);
+    bound_endpoints(0);
+    bound_endpoints(1);
 }

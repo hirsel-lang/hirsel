@@ -1,0 +1,171 @@
+type Scenario: key =
+    Immediate
+    | WatchFailed
+    | RaceWon
+    | Refusal
+    | DelayedRefusal
+    | Cancel
+    | DeadlineWon
+    | Expired
+    | Spurious
+    | NoToken
+
+fn connect_case(scenario: Scenario) -> Result[(), ()] waits {
+    let grant = admitted([loopback_rule()])
+    let address = Addr(ip: V4(127, 0, 0, 1), port: 443)
+    let active = cell.new(0u64)
+    let registered = cell.new(false)
+    let closed = cell.new(false)
+    let started = cell.new(false)
+    let parked = cell.new(0u64)
+    let probed = cell.new(0u64)
+    let tag = 0x812345abcd000017u64
+    let fd_zero = 0x100000000u64
+    let open: scoped fn(
+        Addr,
+    ) -> Result[Registered[u64], NetError] = fn(a: Addr) -> Result[Registered[u64], NetError] {
+        assert(a == address)
+        Ok(Registered(owner: fd_zero, tag))
+    }
+    let register: scoped fn(u64, u64) -> i64 = fn(owner: u64, id: u64) -> i64 {
+        assert(owner == fd_zero && id == tag && !cell.get(registered))
+        if scenario == WatchFailed {
+            return -17
+        }
+        cell.set(registered, true)
+        0
+    }
+    let forget: scoped fn(u64, u64) -> i64 = fn(owner: u64, id: u64) -> i64 {
+        assert(owner == fd_zero && id == tag && cell.get(registered))
+        assert(cell.get(active) == 0 && !cell.get(closed))
+        cell.set(registered, false)
+        -2
+    }
+    let release: scoped fn(take u64, u64) -> i64 = fn(take owner: u64, id: u64) -> i64 {
+        assert(id == tag)
+        assert(owner == fd_zero && !cell.get(registered) && !cell.get(closed))
+        cell.set(closed, true)
+        -4
+    }
+    let start: scoped fn(u64, Addr) -> i64 = fn(owner: u64, a: Addr) -> i64 {
+        assert(owner == fd_zero && a == address && cell.get(registered) && !cell.get(started))
+        cell.set(started, true)
+        if scenario == Immediate {
+            0
+        } else {
+            -115
+        }
+    }
+    let pending: scoped fn(u64) -> i64 = fn(owner: u64) -> i64 {
+        assert(owner == fd_zero && cell.get(started) && !cell.get(closed))
+        cell.set(probed, cell.get(probed) + 1)
+        if scenario == Refusal || (scenario == DelayedRefusal && cell.get(parked) == 1) {
+            return 111
+        }
+        if scenario == Spurious {
+            if cell.get(probed) == 1 {
+                return -4
+            }
+            if cell.get(probed) == 2 {
+                return 114
+            }
+        }
+        0
+    }
+    let peer: scoped fn(u64) -> i64 = fn(owner: u64) -> i64 {
+        assert(owner == fd_zero && scenario != Refusal && cell.get(registered))
+        if scenario == RaceWon
+            || (scenario == DeadlineWon && cell.get(parked) == 1)
+            || (scenario == Spurious && cell.get(parked) == 2) {
+            return 0
+        }
+        -107
+    }
+    let publish: scoped fn(u64, u8) -> u64 = fn(id: u64, direction: u8) -> u64 {
+        assert(id == tag && direction == 2 && cell.get(active) == 0)
+        if scenario == NoToken {
+            return 0
+        }
+        let token = 101 + cell.get(parked)
+        cell.set(active, token)
+        token
+    }
+    let park: scoped fn(u64, u64) -> u8 waits = fn(token: u64, deadline: u64) -> u8 waits {
+        assert(token == cell.get(active) && deadline == 7000 && cell.get(parked) < 2)
+        cell.set(active, 0)
+        cell.set(parked, cell.get(parked) + 1)
+        match scenario {
+            Cancel => 1,
+            DelayedRefusal => 3,
+            Expired | DeadlineWon => 2,
+            Spurious => 0,
+            _ => fail("unexpected park"),
+        }
+    }
+    let withdraw: scoped fn(u64) = fn(token: u64) {
+        assert(token == cell.get(active) && (scenario == RaceWon || scenario == Refusal))
+        cell.set(active, 0)
+    }
+    let outcome = dial(
+        grant,
+        address,
+        7000,
+        fn(_ip: Ip) -> Result[bool, ()] {
+            fail("unexpected probe")
+        },
+        open,
+        register,
+        forget,
+        release,
+        start,
+        pending,
+        peer,
+        publish,
+        park,
+        withdraw,
+    )
+    match take outcome {
+        Ok(take live) => {
+            assert(!cell.get(closed) && cell.get(registered) && cell.get(active) == 0)
+            match scenario {
+                Immediate => assert(cell.get(probed) == 0),
+                RaceWon => assert(cell.get(parked) == 0),
+                DeadlineWon => assert(cell.get(parked) == 1),
+                Spurious => assert(cell.get(parked) == 2),
+                _ => fail("unexpected connection"),
+            }
+            retire(take live, forget, release)
+        },
+        Error(Other(17)) => assert(scenario == WatchFailed && !cell.get(started)),
+        Error(Refused) => assert(scenario == Refusal || scenario == DelayedRefusal),
+        Error(TimedOut) => assert(scenario == Expired && cell.get(probed) == 2),
+        Error(
+            Aborted,
+        ) => assert(
+            (scenario == Cancel && cell.get(probed) == 1)
+                || (scenario == NoToken && cell.get(probed) == 0),
+        ),
+        Error(_) => return Error(()),
+    }
+    assert(cell.get(closed) && !cell.get(registered) && cell.get(active) == 0)
+    Ok(())
+}
+
+@test
+fn connect_checks_the_peer_and_retires_each_wait_once() -> Result[(), ()] waits {
+    for scenario in [
+        Immediate,
+        WatchFailed,
+        RaceWon,
+        Refusal,
+        DelayedRefusal,
+        Cancel,
+        DeadlineWon,
+        Expired,
+        Spurious,
+        NoToken,
+    ] {
+        connect_case(scenario)?
+    }
+    Ok(())
+}
