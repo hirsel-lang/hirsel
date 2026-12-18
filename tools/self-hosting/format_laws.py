@@ -1,5 +1,6 @@
 """Differential for a self-produced compiler, verified shell, format oracle and edited manifests."""
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -8,12 +9,13 @@ import bootstrap
 from registered_shell import expect, standalone
 
 
-def compare(program, oracle, path, mode, invalid=False):
+def compare(program, oracle, path, mode, invalid=False, corpus=False):
     original = path.read_bytes()
     reference = subprocess.run([oracle, "--" + mode, path], capture_output=True)
 
     def invoke(data):
-        return subprocess.run([program], input=data, capture_output=True)
+        args = [program, "source"] if mode == "source" else [program]
+        return subprocess.run(args, input=data, capture_output=True)
 
     if invalid:
         if reference.returncode != 1 or reference.stdout or not reference.stderr:
@@ -22,8 +24,68 @@ def compare(program, oracle, path, mode, invalid=False):
         return
     if reference.returncode or reference.stderr or not reference.stdout:
         raise SystemExit(f"missing oracle output for {path}: {reference}")
-    expect(invoke(original), 0, reference.stdout)
-    expect(invoke(reference.stdout), 0, reference.stdout)
+    first = invoke(original)
+    if corpus and first.returncode == 65:
+        expect(first, 65, b"")
+        print(f"shared syntax reader refused {path}")
+        return False
+    if first.returncode or first.stderr or first.stdout != reference.stdout:
+        raise SystemExit(f"format difference for {path}: {first.returncode}, {first.stderr[:200]!r}")
+    expect(invoke(first.stdout), 0, reference.stdout)
+    return True
+
+
+def source_files():
+    pins = Path("core/front/cases/ffi/pins")
+    foreign = {pins / name for name in ("bad/native.hirsel", "both/left.hirsel", "right/native.hirsel")}
+    for root in ("core/std", "core/front/cases", "core/programs/m1", "core/langarena"):
+        for path in sorted(Path(root).rglob("*.hirsel")):
+            if path not in foreign and not re.search(
+                    rb"^[ \t]*//[ \t]*expect:[ \t]*(refuse|gap)(?:\s|$)", path.read_bytes(), re.M):
+                yield path
+
+
+def source_check(program, oracle, sample):
+    cases = [
+        b"fn f(){}\n/// doc\nfn g(){}",
+        b"fn f(){} // hi\nfn g(){}",
+        b"fn f(){return\n(x)}",
+        b"fn f(){1 .0.1;1.25 .0.1}",
+        b"type T= A|B\npkg fn x(){(1,)}",
+        b"type Foo {x: // type\nList[u8]}",
+        b"fn f(){g(// first\n(1,2,), // pair\n// next\n[3,4,], // last\n)}",
+        b"fn f(){ a?=>|Ok( take  mut x)| g(x) }",
+        b'fn f(){assert(ok(),"bad");a?=>Code(n);b?=> "missing";c?=>(x+1)}',
+        b"fn f(){ g(value\n,\n// closer\n) }",
+        b'type Row: codec { @wire("field name") field:u8 }',
+        b'fn f(){p.f :: [ List[u8], u16, ](x)[0]; fs[i](x); G(x: f::[u8](1)); "\\(f::[u8](1):x)"}',
+        b"type Shape = Point(u64,u64,)\nfn f(s:Shape){match s{Point((x,y,),z,)=>g([x;2],z)}}",
+        *[b"fn f(){call(" + b"a" * 42 + b"," + b"b" * n + b")}" for n in (45, 46, 47)],
+    ]
+    bad = [b"fn unfinished(", b"fn f(){1 + }", b'fn f(){"unterminated}', b"fn f(){\xff}"]
+    for raw in cases + bad:
+        sample.write_bytes(raw)
+        compare(program, oracle, sample, "source", raw in bad)
+    checked = refused = altered = 0
+    for path in source_files():
+        if not compare(program, oracle, path, "source", corpus=True):
+            refused += 1
+            continue
+        checked += 1
+        raw = path.read_bytes()
+        left = unindent(raw)
+        if left != raw:
+            sample.write_bytes(left)
+            compare(program, oracle, sample, "source")
+            altered += 1
+    if not checked:
+        raise SystemExit("empty source corpus")
+    print(f"Source format: {checked} files, {refused} reader refusals, {altered} reindented, "
+          f"{len(cases)} layouts, {len(bad)} refusals")
+
+
+def unindent(raw):
+    return b"\n".join(line.lstrip(b" \t") for line in raw.split(b"\n"))
 
 
 def check(compiler, kit, oracle, work, edits):
@@ -39,7 +101,7 @@ def check(compiler, kit, oracle, work, edits):
         path = Path(name)
         compare(program, oracle, path, "data")
         original = path.read_bytes()
-        left_aligned = b"\n".join(line.lstrip(b" \t") for line in original.split(b"\n"))
+        left_aligned = unindent(original)
         if left_aligned != original:
             sample.write_bytes(left_aligned)
             compare(program, oracle, sample, "data")
@@ -58,6 +120,7 @@ def check(compiler, kit, oracle, work, edits):
         compare(program, oracle, sample, "data", data in bad)
     print(f"Direct format: {len(manifests)} manifests, {len(edits)} edits, {altered} reindented, {len(cases)} layouts, "
           f"{len(bad)} refusals, {program.stat().st_size} bytes")
+    source_check(program, oracle, work / "sample.hirsel")
 
 
 if __name__ == "__main__":

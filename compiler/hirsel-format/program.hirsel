@@ -1,0 +1,584 @@
+// The syntax reader numbers only significant tokens. Keep its indices while
+// restoring comments, and anchor a whole interpolated string verbatim.
+type File {
+    tokens: List[source.lex.Token],
+    index: List[u64]
+}
+
+fn file(m: source.syntax.Module, limit: u64) -> Result[File, Failure] {
+    let all = source.lex.scan_source(m.source, limit) ?=> |r| Invalid(r)
+    let mut ts: List[source.lex.Token] = list.new()
+    let mut index: List[u64] = list.new()
+    let mut depth = 0u64
+    for t in all {
+        let i = list.len(ts)
+        if !comment(t.kind) {
+            list.push(
+                mut index,
+                if depth == 0 {
+                    i
+                } else {
+                    i - 1
+                },
+            )
+        }
+        if depth == 0 {
+            list.push(mut ts, t)
+        }
+        if t.kind == source.lex.FORMAT_START {
+            depth += 1
+        }
+        if t.kind == source.lex.FORMAT_END {
+            depth -= 1
+            if depth == 0 {
+                let start: u64 = int.widen(ts[i - 1].span.start)
+                ts[
+                    i - 1
+                ] = source.lex.Token(
+                    kind: source.lex.FORMAT_START,
+                    span: source.lex.span(start, source.lex.end(t.span)),
+                )
+            }
+        }
+    }
+    Ok(File(tokens: take ts, index: take index))
+}
+
+fn spelling(text: Bytes, t: source.lex.Token, word: String) -> bool {
+    source.lex.spelled(text, t.span, word)
+}
+
+fn source_gap(text: Bytes, a: source.lex.Token, b: source.lex.Token) -> u8 {
+    if b.kind == source.lex.COMMA
+        || b.kind == source.lex.COLON
+        || b.kind == source.lex.SEMICOLON
+        || b.kind == source.lex.RPAREN
+        || b.kind == source.lex.RBRACKET
+        || b.kind == source.lex.DOT
+        || a.kind == source.lex.DOT
+        || a.kind == source.lex.LPAREN
+        || a.kind == source.lex.LBRACKET
+        || (a.kind == source.lex.LBRACE && b.kind == source.lex.RBRACE)
+        || spelling(text, a, "@")
+        || spelling(text, b, "::")
+        || spelling(text, b, "?")
+        || b.kind == source.lex.LBRACKET
+        || (
+            b.kind == source.lex.LPAREN && (a.kind == source.lex.IDENT || spelling(text, a, "fn"))
+        ) {
+        return TIGHT
+    }
+    SPACE
+}
+
+fn separate(
+    text: Bytes,
+    ts: List[source.lex.Token],
+    mut plan: List[Row],
+    mut separators: List[u64],
+    i: u64,
+) {
+    if i == 0 {
+        return
+    }
+    let left = previous(ts, i)
+    let mut start = left + 1
+    if start < i && lines(text, ts[left], ts[start]) == 0 {
+        start += 1
+    }
+    for j in start .. i + 1 {
+        if lines(text, ts[j - 1], ts[j]) == 2 {
+            return
+        }
+    }
+    plan[start].gap = BLANK
+    list.push(mut separators, start)
+}
+
+fn after_value(
+    m: source.syntax.Module,
+    ts: List[source.lex.Token],
+    mut plan: List[Row],
+    id: source.syntax.ExprId,
+) {
+    let span = source.syntax.expr_span(m, id)
+    if ts[boundary(ts, int.widen(span.start))].span.start != span.start {
+        return
+    }
+    let end = boundary(ts, source.lex.end(span))
+    let mut i = next(ts, end)
+    if ts[i].kind == source.lex.SEMICOLON || ts[i].kind == source.lex.COMMA {
+        i = next(ts, i + 1)
+    }
+    if ts[i].kind != source.lex.RBRACE && ts[i].kind != source.lex.EOF {
+        plan[i].gap = LINE
+        if ts[i].kind == source.lex.LPAREN && plan[i].close != 0 {
+            let k = previous(ts, plan[i].close)
+            plan[k].insert = false
+            plan[k].optional = false
+        }
+    }
+}
+
+fn source_groups(
+    m: source.syntax.Module,
+    f: File,
+    mut separators: List[u64],
+) -> Result[List[Row], Failure] {
+    let ts = view f.tokens
+    let text = view m.source
+    let mut plan = rows(ts)
+    let mut stack: List[u64] = list.new()
+    let mut first = true
+    let mut attribute = false
+    for i in 0u64 .. list.len(ts) - 1 {
+        let t = ts[i]
+        if comment(t.kind) {
+            continue
+        }
+        let left = if first {
+            i
+        } else {
+            previous(ts, i)
+        }
+        let a = ts[left]
+        let top = list.is_empty(stack)
+        if !first {
+            plan[i].gap = source_gap(text, a, t)
+            if a.kind == source.lex.COMMA && t.kind != source.lex.FORMAT_START {
+                plan[i].gap = if top {
+                    SPACE
+                } else {
+                    SOFT_SPACE
+                }
+            }
+            if a.kind == source.lex.SEMICOLON
+                && !top
+                && ts[stack[list.len(stack) - 1]].kind == source.lex.LBRACE {
+                plan[i].gap = LINE
+            }
+            if t.kind == source.lex.DOT
+                && (a.kind == source.lex.INTEGER || a.kind == source.lex.FLOAT)
+                && ts[previous(ts, left)].kind != source.lex.DOT {
+                plan[i].gap = SPACE
+            }
+            if top
+                && (
+                    a.kind == source.lex.RBRACE
+                        || a.kind == source.lex.SEMICOLON
+                        || (
+                            lines(text, a, t) > 0
+                                && (
+                                    spelling(text, t, "fn")
+                                        || spelling(text, t, "type")
+                                        || spelling(text, t, "const")
+                                        || spelling(text, t, "pub")
+                                        || spelling(text, t, "pkg")
+                                        || spelling(text, t, "resource")
+                                        || spelling(text, t, "opaque")
+                                        || spelling(text, t, "@")
+                                )
+                        )
+                ) {
+                if !attribute && !spelling(text, t, "drop") && t.kind != source.lex.SEMICOLON {
+                    separate(text, ts, mut plan, mut separators, i)
+                }
+            }
+            if top
+                && attribute
+                && t.kind != source.lex.LPAREN
+                && (a.kind == source.lex.RPAREN || a.kind == source.lex.IDENT) {
+                plan[i].gap = LINE
+                attribute = false
+            }
+        }
+        first = false
+        if top
+            && spelling(text, t, "@")
+            && (left == i || (!spelling(text, a, "=") && !spelling(text, a, "|"))) {
+            attribute = true
+        }
+        if t.kind == source.lex.LPAREN
+            || t.kind == source.lex.LBRACKET
+            || t.kind == source.lex.LBRACE {
+            list.push(mut stack, i)
+        } else if t.kind == source.lex.RPAREN
+            || t.kind == source.lex.RBRACKET
+            || t.kind == source.lex.RBRACE {
+            let Some(open) = list.pop(mut stack) else {
+                return Error(Changed)
+            }
+            if t.kind == source.lex.RBRACKET && open != 0 && left > open {
+                let prior = ts[previous(ts, open)]
+                if (spelling(text, prior, "scoped") && spelling(text, ts[left], "view"))
+                    || (spelling(text, prior, "own") && spelling(text, ts[left], "send")) {
+                    continue
+                }
+            }
+            if t.kind == source.lex.RPAREN && open >= 2 && spelling(text, ts[open - 2], "@") {
+                continue
+            }
+            let vertical = t.kind == source.lex.RBRACE
+            let prior = ts[previous(ts, open)]
+            let call = t.kind == source.lex.RPAREN
+                && plan[open].gap == TIGHT
+                && (prior.kind == source.lex.IDENT || spelling(text, prior, "fn"))
+            delimit(
+                mut plan,
+                ts,
+                open,
+                i,
+                vertical,
+                (call || t.kind == source.lex.RBRACKET) && left > open,
+            )
+        }
+    }
+    Ok(take plan)
+}
+
+fn declarations(m: source.syntax.Module, f: File, mut plan: List[Row]) {
+    let ts = view f.tokens
+    for fun in m.functions {
+        if fun.generics.len > 0 {
+            let open = next(ts, f.index[int.widen(fun.name)] + 1)
+            plan[open].prefer = true
+            let params = next(ts, plan[open].close + 1)
+            plan[params].gap = TIGHT
+            if plan[params].close != 0 {
+                let end = plan[params].close
+                delimit(mut plan, ts, params, end, false, true)
+            }
+        }
+    }
+    for c in m.constants {
+        continuation(m, f, mut plan, c.value)
+    }
+    for record in m.records {
+        let start: u64 = int.widen(record.fields.start)
+        let mut k = start + int.widen(record.fields.len)
+        while k > start {
+            k -= 1
+            let field = m.fields[k]
+            let i = if field.wire == source.syntax.NO_TOKEN {
+                f.index[int.widen(field.name)]
+            } else {
+                f.index[int.widen(field.wire) - 3]
+            }
+            plan[i].gap = LINE
+            let colon = next(ts, f.index[int.widen(field.name)] + 1)
+            if comment(ts[colon + 1].kind) {
+                let mut end = next(ts, colon + 1)
+                while ts[end].kind != source.lex.COMMA
+                    && ts[end].kind != source.lex.RBRACE
+                    && ts[end].kind != source.lex.EOF {
+                    if plan[end].close != 0 {
+                        end = plan[end].close
+                    }
+                    end += 1
+                    if plan[end].gap == LINE {
+                        break
+                    }
+                }
+                plan[colon + 1].indent += INDENT
+                plan[end].dedent += INDENT
+            }
+        }
+    }
+    for ty in m.types {
+        if let TupleType(items: r, token: t) = ty {
+            let i = f.index[int.widen(t)]
+            let close = plan[i].close
+            if close != 0 {
+                delimit(mut plan, ts, i, close, false, r.len > 1)
+            }
+        }
+    }
+    for field in m.fields {
+        if field.default_value != source.syntax.NO_TOKEN {
+            let i = f.index[int.widen(field.default_value)]
+            if ts[i].kind == source.lex.MINUS {
+                plan[i + 1].gap = TIGHT
+            }
+        }
+    }
+}
+
+fn statements(m: source.syntax.Module, f: File, mut plan: List[Row]) {
+    let ts = view f.tokens
+    for pattern in m.patterns {
+        match pattern {
+            Alt(items: r) => pattern_group(m, f, mut plan, r),
+            Scalar(token: t, negative: true) => {
+                plan[f.index[int.widen(t)]].gap = TIGHT
+            },
+            ScalarRange(low: lo, high: hi, low_negative: x, high_negative: y) => {
+                if x {
+                    plan[f.index[int.widen(lo)]].gap = TIGHT
+                }
+                if y {
+                    plan[f.index[int.widen(hi)]].gap = TIGHT
+                }
+            },
+            TuplePattern(items: r, token: t) => {
+                let i = f.index[int.widen(t)]
+                let close = plan[i].close
+                if close != 0 {
+                    delimit(mut plan, ts, i, close, false, r.len > 1)
+                }
+            },
+            _ => {}
+        }
+    }
+    for stmt in m.stmts {
+        if let Let(last_anchor: t, ..) = stmt {
+            if t != source.syntax.NO_TOKEN {
+                let i = f.index[int.widen(t)]
+                if ts[i].kind != source.lex.FORMAT_START
+                    && ts[previous(ts, i)].kind == source.lex.COMMA {
+                    plan[i].gap = SPACE
+                }
+            }
+        }
+        let id = match stmt {
+            Let(value: v, ..) | Assign(value: v, ..) => {
+                continuation(m, f, mut plan, v)
+                v
+            },
+            Eval(v) => v,
+        }
+        after_value(m, ts, mut plan, id)
+    }
+}
+
+fn expressions(m: source.syntax.Module, f: File, mut plan: List[Row]) {
+    let ts = view f.tokens
+    let text = view m.source
+    for j in 0u64 .. source.syntax.expr_count(m) {
+        let id = source.syntax.ExprId(index: int.narrow(j))
+        match source.syntax.expr(m, id) {
+            Update(source: base, token: t, ..) => {
+                let i = f.index[int.widen(t)]
+                if ts[i].kind == source.lex.FORMAT_START {
+                    continue
+                }
+                let with_at = next(
+                    ts,
+                    boundary(ts, source.lex.end(source.syntax.expr_span(m, base))),
+                )
+                let open = next(ts, with_at + 1)
+                if plan[open].close != 0 {
+                    let close = plan[open].close
+                    delimit(mut plan, ts, open, close, false, true)
+                    plan[open + 1].gap = SOFT_SPACE
+                    plan[close].gap = SOFT_SPACE
+                }
+            },
+            Ascribe(token: t, value: v, ..) => {
+                let i = f.index[int.widen(t)]
+                if ts[i].kind == source.lex.LPAREN {
+                    let colon = next(
+                        ts,
+                        boundary(ts, source.lex.end(source.syntax.expr_span(m, v))),
+                    )
+                    if ts[colon].kind == source.lex.COLON {
+                        plan[colon].gap = SPACE
+                    }
+                }
+            },
+            Unary(token: t, ..) => {
+                let i = f.index[int.widen(t)]
+                if ts[i].kind != source.lex.FORMAT_START {
+                    plan[i + 1].gap = TIGHT
+                }
+            },
+            Repeat(token: t, ..) | Elements(token: t, ..) => {
+                let i = f.index[int.widen(t)]
+                if ts[i].kind != source.lex.LBRACKET {
+                    continue
+                }
+                if plan[i].gap == TIGHT {
+                    plan[i].gap = SPACE
+                }
+                if let Repeat(..) = source.syntax.expr(m, id) {
+                    let close = plan[i].close
+                    if close != 0 {
+                        plan[previous(ts, close)].insert = false
+                    }
+                }
+            },
+            SizeOf(token: t, ..) => {
+                let k = f.index[int.widen(t)]
+                if ts[k].kind != source.lex.FORMAT_START {
+                    let i = next(ts, k + 1)
+                    if plan[i].close != 0 {
+                        plan[previous(ts, plan[i].close)].insert = false
+                    }
+                }
+            },
+            Index(token: t, base: base, ..) => {
+                let i = f.index[int.widen(t)]
+                if plan[i].close != 0 {
+                    plan[previous(ts, plan[i].close)].insert = false
+                    plan[i].begin = boundary(ts, int.widen(source.syntax.expr_span(m, base).start))
+                }
+            },
+            Tuple(items: r, token: t) => {
+                let i = f.index[int.widen(t)]
+                if plan[i].close != 0 {
+                    let close = plan[i].close
+                    delimit(mut plan, ts, i, close, false, r.len > 1)
+                }
+            },
+            Call(token: t, args: r, callee: base) => {
+                let i = f.index[int.widen(t)]
+                if ts[i].kind != source.lex.LPAREN {
+                    continue
+                }
+                plan[i].gap = TIGHT
+                let close = plan[i].close
+                if close != 0 {
+                    plan[i].begin = boundary(ts, int.widen(source.syntax.expr_span(m, base).start))
+                    if r.len > 0 {
+                        delimit(mut plan, ts, i, close, false, true)
+                    }
+                }
+                if close != 0 && r.len == 1 {
+                    let arg = m.args[int.widen(r.start)]
+                    let span = source.syntax.expr_span(m, arg.value)
+                    let stop = boundary(ts, source.lex.end(span))
+                    if ts[i + 1].span.start == span.start
+                        && (
+                            stop == close
+                                || (stop + 1 == close && ts[stop].kind == source.lex.COMMA)
+                        )
+                        && lines(text, ts[i], ts[i + 1]) < 2
+                        && lines(text, ts[close - 1], ts[close]) < 2 {
+                        let inner = match source.syntax.expr(m, arg.value) {
+                            Call(token: k, ..)
+                                | Elements(token: k, ..)
+                                | Tuple(token: k, ..)
+                                | Block(token: k, ..)
+                                | Repeat(token: k, ..) => f.index[int.widen(k)],
+                            _ => 0u64,
+                        }
+                        if inner > i && plan[inner].close + 1 == stop {
+                            plan[i].inner = inner
+                        }
+                    }
+                }
+            },
+            Match(token: t, arms: r, subject: x) => {
+                let i = f.index[int.widen(t)]
+                let start: u64 = int.widen(r.start)
+                if spelling(text, ts[i], "match") {
+                    for k in start .. start + int.widen(r.len) {
+                        after_value(m, ts, mut plan, m.arms[k].body)
+                        continuation(m, f, mut plan, m.arms[k].body)
+                    }
+                } else if spelling(text, ts[i], "let") {
+                    let value = if r.len == 2 {
+                        m.arms[start + 1].body
+                    } else {
+                        x
+                    }
+                    after_value(m, ts, mut plan, value)
+                }
+            },
+            TryMap(token: t, param: p, ..) => {
+                let i = f.index[int.widen(t)]
+                if p != source.syntax.NO_TOKEN && ts[i].kind == source.lex.OPERATOR {
+                    let open = next(ts, i + 1)
+                    plan[open + 1].gap = TIGHT
+                    let mut close = open + 1
+                    while close < list.len(ts) && !spelling(text, ts[close], "|") {
+                        close += 1
+                    }
+                    if close < list.len(ts) {
+                        plan[close].gap = TIGHT
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+fn program_rows(
+    m: source.syntax.Module,
+    f: File,
+    mut separators: List[u64],
+) -> Result[List[Row], Failure] {
+    let mut plan = source_groups(m, f, mut separators)?
+    declarations(m, f, mut plan)
+    statements(m, f, mut plan)
+    expressions(m, f, mut plan)
+    chains(m, f, mut plan)
+    for i in 0u64 .. list.len(plan) {
+        let r = plan[i]
+        if r.begin != 0 && r.close > plan[r.begin].through {
+            plan[r.begin].through = r.close
+        }
+    }
+    Ok(take plan)
+}
+
+fn parsed(take raw: Bytes, limit: u64) -> Result[source.syntax.Module, Failure] {
+    Ok(source.syntax.read(take raw, limit) ?=> |r| Syntax(r))
+}
+
+fn ranks(ts: List[source.lex.Token]) -> List[u64] {
+    let mut rank = 0u64
+    let mut result: List[u64] = list.new()
+    for i in 0u64 .. list.len(ts) {
+        list.push(mut result, rank)
+        if !trailing(ts, i) {
+            rank += 1
+        }
+    }
+    take result
+}
+
+fn extent(m: source.syntax.Module, rank: List[u64], id: source.syntax.ExprId) -> (u64, u64) {
+    let s = source.syntax.expr_span(m, id)
+    (rank[boundary(m.tokens, int.widen(s.start))], rank[boundary(m.tokens, source.lex.end(s))])
+}
+
+fn verify_program(
+    m: source.syntax.Module,
+    f: File,
+    separators: List[u64],
+    take candidate: Bytes,
+    limit: u64,
+) -> Result[(), Failure] {
+    let after = parsed(take candidate, limit) ?=> |_| Changed
+    let other = file(after, limit)?
+    if !same_tokens(m.source, f.tokens, after.source, other.tokens, separators)
+        || source.syntax.expr_count(m) != source.syntax.expr_count(after)
+        || list.len(m.types) != list.len(after.types)
+        || list.len(m.patterns) != list.len(after.patterns)
+        || list.len(m.args) != list.len(after.args)
+        || list.len(m.stmts) != list.len(after.stmts)
+        || list.len(m.arms) != list.len(after.arms) {
+        return Error(Changed)
+    }
+    let left = ranks(m.tokens)
+    let right = ranks(after.tokens)
+    for j in 0u64 .. source.syntax.expr_count(m) {
+        let id = source.syntax.ExprId(index: int.narrow(j))
+        if extent(m, left, id) != extent(after, right, id) {
+            return Error(Changed)
+        }
+    }
+    Ok(())
+}
+
+pub fn program(take raw: Bytes, limit: u64) -> Result[Formatted, Failure] {
+    let m = parsed(take raw, limit)?
+    let f = file(m, limit)?
+    let mut separators: List[u64] = list.new()
+    let result = render(m.source, f.tokens, program_rows(m, f, mut separators)?, limit)?
+    if result.text != m.source {
+        verify_program(m, f, separators, clone(result.text), limit)?
+    }
+    Ok(take result)
+}
