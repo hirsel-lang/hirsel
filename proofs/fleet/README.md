@@ -174,3 +174,32 @@ python3 proofs/fleet/check_proofs.py --module FleetControl
 python3 proofs/fleet/check_proofs.py --module FleetTopology
 python3 proofs/fleet/check_proofs.py --module Veil
 ```
+
+### Reducer observations
+
+For the five Fleet laws with captured standard output, reproduce the input
+rows from the directory passed to `hirsel test --test-outputs` and compare
+them with the replay inputs.
+
+```sh
+rows=$(mktemp -d)
+python3 proofs/fleet/project_observations.py "$outputs" "$rows"
+for row in "$rows"/*.ndjson; do
+    diff -u "proofs/fleet/traces/$(basename "$row")" "$row" || exit 1
+done
+```
+
+The `topology_observed_*` laws in `fleet_topology` check the typed observations
+against the authority, service, dependency and batch oracles. The corresponding
+TraceFleet configurations check the ordered captures in `--trace-only`.
+Seeds 31–35 identify scenarios. They are independent of simulator draws.
+Each row consumes one stdout record. Clock pairs preserve seconds and residual
+nanoseconds. Decimal strings preserve both words of a Store or holder identity.
+Digest aliases refer to the full hash on the preceding row. An unknown
+decision has no observed barrier and permits zero signatures.
+
+These projections check only what each reducer exposed. They advance the
+trace cursor without inventing steps of the smaller finite worlds. For
+example, losing a connection gives no evidence of guest loss, and a
+confirmation gives no observation of a conditional head write. The
+full-transition fixtures and their safety configurations run separately.

@@ -54,4 +54,37 @@ TraceNext ==
     /\ Row.state = Snapshot'
 
 TraceSpec == (Init /\ matched = 0) /\ [][TraceNext]_<<vars, matched>>
+
+\* Clock pairs are (whole seconds, nanoseconds). No batch or wire event
+\* can be inferred from a local confirmation observation.
+Seconds(t) == <<t, 0>>
+RenewalRow ==
+    IF matched < 10
+    THEN LET q == matched + 1
+             start == 10 * matched
+         IN /\ Observed("Challenge", <<q, Seconds(start), Seconds(start + 9), 1, q>>, <<>>)
+            /\ Row.state = Seconds(start + Lease)
+            /\ IF matched = 0 THEN TRUE ELSE Row.event.value[3][1] < TraceLog[matched].state[1]
+    ELSE /\ Observed("Expired", <<matched, matched + 1>>, <<>>)
+         /\ Row.state = TraceLog[matched].state
+
+StallRow ==
+    CASE matched = 0 ->
+        /\ Observed("Challenge", <<1, Seconds(0), Seconds(15), Seconds(29)>>, <<>>)
+        /\ Row.state = Seconds(Lease)
+    [] matched \in 1..3 ->
+        LET boot == <<<<Lease - 1, 999999999>>, Seconds(Lease), <<Lease, 1>>>>[matched]
+        IN /\ Observed("Sample", <<boot, <<0, 1000000>>>>, <<>>)
+           /\ Row.state = IF boot[1] < Lease THEN TraceLog[1].state ELSE Seconds(0)
+    [] matched \in 4..7 ->
+        /\ Observed("Control", Seconds(matched - 3), <<>>)
+        /\ Row.state = <<>>
+    [] OTHER ->
+        /\ Observed("SharedWriter", Seconds(5), <<>>)
+        /\ Row.state = "ObserverLag"
+        /\ \A i \in 6..8 : TraceLog[i].event.value[1] <= TraceLog[i-1].event.value[1] + 2
+        /\ Row.event.value[1] <= TraceLog[8].event.value[1] + 2
+
+RenewalsSpec == (Init /\ matched = 0) /\ [][Consume /\ RenewalRow /\ UNCHANGED vars]_<<vars, matched>>
+StallSpec == (Init /\ matched = 0) /\ [][Consume /\ StallRow /\ UNCHANGED vars]_<<vars, matched>>
 =============================================================================

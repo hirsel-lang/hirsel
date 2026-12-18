@@ -93,6 +93,11 @@ def traces():
     yield "FleetIssuer", "", "successor", {}
     yield "FleetIssuer", "Refused", "deposed", {}
     yield "FleetIssuer", "Lost", "reply-lost", {}
+    yield "FleetTopology", "Renewals", "renewals", {"receipt-extension": 9}
+    yield "FleetTopology", "Stall", "control-stall", {"missed-lag": 8}
+    yield "FleetEvidence", "Transit", "transit", {"reroute-suspicion": 9}
+    yield "FleetIssuer", "Takeover", "takeover", {"unknown-signed": 3}
+    yield "FleetIssuer", "Tenure", "tenure", {"lost-value": 2}
 
 
 def trace_rows(path):
