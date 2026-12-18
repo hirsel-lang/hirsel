@@ -1,3 +1,67 @@
+type JournalAckTrace: send {
+    segment: u64,
+    locked: bool,
+    appends: u64,
+    contiguous: bool,
+    complete: bool,
+}
+
+// Check the live segment before checkpoint can replace it with a valid snapshot.
+fn journal_ack_next(
+    mut s: core.Served[DirOp],
+    mut files: Map[u64, HostFile],
+    next_id: u64,
+    mut trace: JournalAckTrace,
+) -> Option[Call[DirOp]] waits {
+    while let Some(take call) = provide.next(mut s) forever {
+        match provide.dir_op(call) {
+            Open(path: n, mode: Durable, ..) => {
+                let mut raw: Bytes = list.with_capacity(n)
+                provide.payload(call, 1, mut raw)
+                if csim_journal_segment(result.unwrap(string.from_utf8(take raw))) {
+                    trace.segment = next_id
+                    trace.locked = false
+                }
+            },
+            TryLock(file: id) => if id == trace.segment {
+                let mut file = option.unwrap(map.remove(mut files, id))
+                trace.locked = result.unwrap(host.try_lock(mut file))
+                map.insert(mut files, id, take file)
+                fd_proxy_reply(mut s, take call, Locked(trace.locked))
+                continue
+            },
+            Unlock(file: id) | TryLockShared(file: id) => if id == trace.segment {
+                trace.locked = false
+            },
+            WriteAt(file: id, at: at, len: n) => if id == trace.segment {
+                assert(trace.locked)
+                let mut file = option.unwrap(map.remove(mut files, id))
+                let eof = result.unwrap(host.stat_file(mut file)).size
+                map.insert(mut files, id, take file)
+                if at == 0 {
+                    assert(n == 72 && eof <= n)
+                } else {
+                    trace.contiguous = trace.contiguous && at == eof
+                    let mut frame: Bytes = list.with_capacity(n)
+                    provide.payload(call, 2, mut frame)
+                    trace.complete = trace.complete && n >= 16 && format.read_le(frame, 0, 2) == 17
+                        && format.read_le(frame, 4, 4) + 16 == n
+                    trace.appends += 1
+                }
+            },
+            _ => (),
+        }
+        return Some(take call)
+    }
+    None
+}
+
+fn journal_ack_observe(take proxy: FdCountProxy) -> JournalAckTrace waits {
+    let mut trace = JournalAckTrace(segment: 0, locked: false, appends: 0, contiguous: true, complete: true)
+    serve_fd_proxy_with(take proxy, false, mut trace, journal_ack_next)
+    take trace
+}
+
 fn journal_release_appends(take pending: List[Receiver[Sender[()]]]) -> u64 waits {
     let mut held = 0u64
     for event in pending {
@@ -32,7 +96,17 @@ fn journal_scheduled_ack(r: Random, tasks: Tasks) -> Result[(), Error] waits {
     drop(take arm)
     let observer = task.spawn(tasks, bytes 4096, take pending, journal_release_appends)
     clock.set_wall(mut time, 1)
-    journal_ack_held(d, c, r, tasks)?
+    let (writer, port) = provide.dir(bytes 262144)
+    let proxy = FdCountProxy(backing: d, port: take port, counts: latest.new(arc.new((0u64, 0u64))))
+    let watching = task.spawn(tasks, bytes 2097152, take proxy, journal_ack_observe)
+    let ran = journal_ack_held(writer, c, r, tasks)
+    drop(take writer)
+    let trace = result.unwrap(task.join(take watching))
+    if !trace.contiguous {
+        fail("journal append must start at EOF")
+    }
+    assert(trace.complete && trace.appends == 4)
+    ran?
     drop(take d)
     let image = result.unwrap(std.sim.fs.power_cut(take disk, l66_cut(0)))
     assert(result.unwrap(task.join(take observer)) == 4)
