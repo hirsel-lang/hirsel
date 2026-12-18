@@ -296,14 +296,16 @@ def exercise_workers(observe, compare):
 
     schema = {"root": [19, 0], "definitions": [{"kind": 0, "body": [
         {"name": name, "type": [3], "removed": False} for name in ('z', 'a"', 'a')]}]}
-    observe(b"\0" + document({"root": [0], "definitions": []}),
-            b'\0{"type":"object","properties":{},"required":[],"additionalProperties":false}', "mcp_schema")
-    compare("mcp_schema", b"\0" + document(schema))
+    unit = {"kind": "call", "path": "demo/run", "root": [0], "definitions": []}
+    empty = '{"type":"object","properties":{},"required":[],"additionalProperties":false}'
+    observe(b"\4" + document(unit), b"\0" + document(["call demo/run -> ", empty]), "mcp_schema")
+    observe(b"\0" + document(unit), b"\1invalid mcp schema request", "mcp_schema")
+    compare("mcp_schema", b"\4" + document({**schema, "kind": "call", "path": "demo/run"}))
     compare("mcp_schema", b"\1" + document({**schema, "arguments": {"a": [1, False, None, "猫😀"]}}))
     observe(b'\1{"root":[3],"definitions":[],"arguments":{"arg":[1.20e-2,{"x":true,"x":null}]}}',
             b'\0[1.20e-2,{"x":true,"x":null}]', "mcp_schema")
     for bad in (b'[0,]', b'"\\ud800"', b'"\\udfff"', b'1e999', b'01', b'{}x', b'[' * 129 + b']' * 129):
-        observe(b"\0" + bad, b"\1invalid mcp schema request", "mcp_schema")
+        observe(b"\4" + bad, b"\1invalid mcp schema request", "mcp_schema")
     facts = dict.fromkeys(("manifest recipe_root positional libraries core_product installed_cache image_path "
                            "workspace target codegen entry grants store package_store workers instance_limit "
                            "n_place stack_reserve recording_build schema_limits").split())
