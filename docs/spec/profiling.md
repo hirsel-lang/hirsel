@@ -670,12 +670,16 @@ has a scheduler-local runtime ID and a profile-wide ID. A causal edge records
 the witnessed source, destination and object. Timer, external and unresolved
 wakes end the measured chain. Latest reads and publishes do not park.
 
-In ordinary capture, each worker appends to two preallocated host chunks outside the program's
+In ordinary capture, each worker starts with two preallocated host chunks outside the program's
 memory budget. `HIRSEL_PROFILE_CHUNK_BYTES` sets each chunk's size in
 bytes for ordinary runtime streams, from 65,536 bytes to 67,108,864 bytes.
 Live memory defaults to 524,288 bytes. Other streams default to 65,536 bytes.
-A drain thread writes sealed chunks, and sealing a chunk wakes it. A full
-buffer drops the new record, and so does a record emitted while its
+A drain thread writes sealed chunks, and sealing a chunk wakes it. A finite
+task writer without memory tracing can splice another chunk into its ring
+when the next one is still sealed. It reuses these chunks until retirement.
+Growth is limited to 32 additional chunks per writer and 64 MiB of extra
+payload across the run. The writer never waits for the drain. If it cannot
+obtain space it drops the new record, and so does a record emitted while its
 thread's writer is already in use, such as from an allocation inside it.
 Each registration receives a zero-based sequence number. The drain writes
 one LOSS footer for each retired writer. It carries the producer loss total,
@@ -955,14 +959,14 @@ done. The Unit ID is its pool key; a task's `unit_id` is its scheduler.
 the time spent with eligible work pending. `counter_rate` gives each counter
 per second of the join window and per completed request.
 
-Writers keep separate gap windows by cause and category. `lost` means both
-chunks await the drain or a rolling slot is unavailable. `omitted` covers
+Writers keep separate gap windows by cause and category. `lost` means all
+available chunks await the drain or a rolling slot is unavailable. `omitted` covers
 oversized and reentrant writes. `evicted` counts stored events
 removed by reuse. The category tag is the kind number of Task, Wake, Mark,
 Link, Counter, UnitState, Alloc or CpuSample. A missing Link can withhold
 attribution while leaving elapsed time intact.
 Ordinary capture writes pending gaps before the next record. At retirement the drain writes any
-remaining gaps before LOSS, even when both chunks were full. `runtime_gap`
+remaining gaps before LOSS, even when all chunks were full. `runtime_gap`
 holds the windows. `loss_ledger` lists located gaps, interval boundaries,
 open waits and Unit observations, `unlocated` drops per footer,
 `missing_worker` counts and `truncated` streams. Ordinary capture never overwrites stored records. Any non-empty `loss_ledger` degrades `quality.verdict`

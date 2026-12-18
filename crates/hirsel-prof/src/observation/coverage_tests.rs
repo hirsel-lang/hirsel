@@ -708,3 +708,75 @@ fn sorted_spills_preserve_closed_intervals_links_and_spans() {
         assert_eq!(hirsel_core_ids::hex::encode(&digest.finalize()), expected);
     }
 }
+
+#[test]
+fn finite_workers_survive_stalled_drain_and_report_exhaustion() {
+    use hirsel_observation_format::{Edge, Entity, RECORD_BYTES, Stage};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Stream::new(RECORD_BYTES);
+    // Two writers continue making progress while the sink misses several passes.
+    let mut expected = 0;
+    for (round, count) in [609, 7301, 4060, 295].into_iter().enumerate() {
+        let tid = [2, 1, 2, 2][round];
+        for i in 0..count {
+            let id = (round as u64 + 1) * 10000 + i;
+            let at = id * 4;
+            for (offset, edge) in [(0, Edge::Begin), (2, Edge::End)] {
+                s.record(
+                    tid,
+                    at + offset,
+                    Kind::Mark,
+                    &[
+                        Stage::Request as u64,
+                        edge as u64,
+                        Entity::Request as u64,
+                        id,
+                        1,
+                        0,
+                        0,
+                    ],
+                );
+            }
+            s.record(tid, at + 3, Kind::State, &[1, id, 4, 0, 0]);
+            expected += 1;
+        }
+        if round != 1 {
+            s.drain();
+        }
+    }
+    let path = profile(&dir, "burst.hprof", Some(s.finish()));
+    let q = Profile::open(&path).unwrap().quality().unwrap();
+    assert_eq!(q["runtime_events_lost"], 0);
+    assert_eq!(q["runtime_events_attempted"], 3 * expected);
+    assert_eq!(q["runtime_events_retained"], 3 * expected);
+    assert_eq!(
+        rows(
+            &path,
+            "SELECT count(*),sum(duration_ns) FROM stage_interval WHERE boundary IS NULL"
+        ),
+        json!([[expected, 2 * expected]])
+    );
+    assert_eq!(
+        rows(&path, "SELECT count(*) FROM runtime_gap"),
+        json!([[0]])
+    );
+
+    let mut stalled = Stream::new(RECORD_BYTES);
+    for id in 1..=50000 {
+        stalled.record(1, id, Kind::Mark, &[1, 0, 1, id, 1, 0, 0]);
+    }
+    let path = profile(&dir, "exhausted.hprof", Some(stalled.finish()));
+    let q = Profile::open(&path).unwrap().quality().unwrap();
+    let lost = q["runtime_events_lost"].as_u64().unwrap();
+    assert!(lost > 0);
+    assert_eq!(q["verdict"], "degraded");
+    assert_eq!(q["runtime_joins_lost"], lost);
+    assert_eq!(q["runtime_events_retained"].as_u64().unwrap() + lost, 50000);
+    assert_eq!(
+        rows(
+            &path,
+            "SELECT cause,category,sum(count),min(first_ns),max(last_ns) FROM runtime_gap GROUP BY cause,category"
+        ),
+        json!([["lost", "mark", lost, 50001 - lost, 50000]])
+    );
+}

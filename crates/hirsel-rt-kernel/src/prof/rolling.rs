@@ -524,6 +524,7 @@ pub(super) fn start(
     let shared = Arc::new(Shared {
         tasks: true,
         chunk_bytes: 0,
+        burst_bytes: 0.into(),
         live_memory: false,
         memory: false,
         new_threads: Mutex::default(),

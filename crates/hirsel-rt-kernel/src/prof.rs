@@ -2,12 +2,11 @@
 pub(crate) use hirsel_observation_format::Kind;
 use hirsel_observation_format::{GapCause, HEADER_BYTES, MAGIC, RECORD_BYTES, payload_bytes};
 use std::{
-    cell::{Cell, RefCell, UnsafeCell},
+    cell::{Cell, RefCell},
     fs::File,
     io::{self, BufWriter, Write},
-    mem::MaybeUninit,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -18,10 +17,14 @@ use {
     crate::tasks::State,
 };
 
+mod chunks;
 mod coverage;
 mod rolling;
 use coverage::{Gaps, end, loss_footer, nested};
 
+// Only the two base chunks allocate at registration. Extra slots are
+// populated on demand, with a separate run-wide charge for their payload.
+const BURST_SLOTS: usize = 32;
 const DEFAULT_CHUNK_BYTES: usize = RECORD_BYTES;
 const LIVE_MEMORY_CHUNK_BYTES: usize = 512 * 1024;
 
@@ -41,71 +44,24 @@ fn install(writer: Option<Writer>) {
 }
 static RUN: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 
-pub struct Chunk {
-    data: UnsafeCell<Box<[MaybeUninit<u8>]>>,
-    /// Zero gives the producer custody. Publishing a length passes custody to
-    /// the drain thread until it has copied the prefix and reset the length.
-    len: AtomicUsize,
-}
-
-// SAFETY: after publishing len the one producer leaves the bytes untouched
-// until the one consumer hands them back with a release store of zero.
-unsafe impl Sync for Chunk {}
-
-impl Chunk {
-    fn new(bytes: usize) -> Result<Self, std::collections::TryReserveError> {
-        let mut data = Vec::new();
-        data.try_reserve_exact(bytes)?;
-        data.resize_with(bytes, MaybeUninit::uninit);
-        Ok(Self {
-            data: UnsafeCell::new(data.into_boxed_slice()),
-            len: AtomicUsize::new(0),
-        })
-    }
-
-    pub fn drain(&self, output: &mut impl Write) -> io::Result<bool> {
-        let len = self.len.load(Ordering::Acquire);
-        if len != 0 {
-            // SAFETY: the acquire takes the published prefix before releasing
-            // this chunk back to the producer.
-            output.write_all(unsafe {
-                std::slice::from_raw_parts((&*self.data.get()).as_ptr().cast::<u8>(), len)
-            })?;
-            self.len.store(0, Ordering::Release);
-        }
-        Ok(len != 0)
-    }
-}
+pub use chunks::Chunk;
 
 pub struct Thread {
     pub chunks: [Chunk; 2],
+    extra: [OnceLock<Chunk>; BURST_SLOTS],
     dead: AtomicBool,
     pub lost: AtomicU64,
     memory_emitted: AtomicU64,
     tid: u32,
     sequence: u64,
     attempts: AtomicU64,
-    tail: std::sync::OnceLock<Gaps>,
-}
-
-impl Thread {
-    pub fn new(tid: u32, bytes: usize) -> Result<Self, std::collections::TryReserveError> {
-        Ok(Self {
-            chunks: [Chunk::new(bytes)?, Chunk::new(bytes)?],
-            dead: AtomicBool::new(false),
-            lost: 0.into(),
-            memory_emitted: 0.into(),
-            tid,
-            sequence: 0,
-            attempts: 0.into(),
-            tail: Default::default(),
-        })
-    }
+    tail: OnceLock<Gaps>,
 }
 
 pub struct Writer {
     thread: Arc<Thread>,
     index: usize,
+    added: usize,
     used: usize,
     capacity: usize,
     tasks: bool,
@@ -122,6 +78,7 @@ impl Writer {
         Self {
             thread,
             index: 0,
+            added: 0,
             used: 0,
             capacity,
             tasks,
@@ -130,18 +87,6 @@ impl Writer {
             gaps: Gaps::default(),
             attempts: 0,
             drain: None,
-        }
-    }
-
-    fn seal(&mut self) {
-        if self.used != 0 {
-            let chunk = &self.thread.chunks[self.index];
-            chunk.len.store(self.used, Ordering::Release);
-            self.used = 0;
-            self.index ^= 1;
-            if let Some(shared) = &self.drain {
-                shared.drain.unpark();
-            }
         }
     }
 
@@ -177,9 +122,9 @@ impl Writer {
             return Err(GapCause::Omitted);
         }
         if needed > self.capacity - self.used {
-            self.seal();
+            self.seal(true);
         }
-        let chunk = &self.thread.chunks[self.index];
+        let chunk = self.thread.chunk(self.index);
         if self.used == 0 && chunk.len.load(Ordering::Acquire) != 0 {
             return Err(GapCause::Lost);
         }
@@ -210,7 +155,7 @@ impl Drop for Writer {
         if self.gaps.pending {
             let _ = self.thread.tail.set(self.gaps);
         }
-        self.seal();
+        self.seal(false);
         self.thread.attempts.store(self.attempts, Ordering::Relaxed);
         self.thread.lost.store(self.lost, Ordering::Relaxed);
         self.thread
@@ -287,6 +232,7 @@ struct Shared {
     rolling: Option<Arc<rolling::Recorder>>,
     tasks: bool,
     chunk_bytes: usize,
+    burst_bytes: AtomicUsize,
     live_memory: bool,
     memory: bool,
     /// Workers publish their buffers at startup. Hooks access only TLS.
@@ -542,6 +488,7 @@ impl Run {
             rolling: None,
             tasks,
             chunk_bytes,
+            burst_bytes: MAX_CHUNK_BYTES.into(),
             live_memory,
             memory,
             registered: AtomicU64::new(0),
@@ -621,15 +568,18 @@ fn drain(shared: &Shared, mut output: impl Write, rss_ns: u64) -> io::Result<()>
         while index < threads.len() {
             let (worker, next) = &mut threads[index];
             let dead = worker.dead.load(Ordering::Acquire);
-            for _ in 0..2 {
-                if !worker.chunks[*next].drain(&mut output)? {
-                    break;
-                }
-                *next ^= 1;
-            }
+            worker.drain(next, &mut output)?;
             if dead {
                 loss_footer(&mut output, worker)?;
+                let added = worker
+                    .extra
+                    .iter()
+                    .take_while(|slot| slot.get().is_some())
+                    .count();
                 threads.swap_remove(index);
+                shared
+                    .burst_bytes
+                    .fetch_add(added * shared.chunk_bytes, Ordering::Relaxed);
             } else {
                 index += 1;
             }
@@ -826,7 +776,7 @@ pub mod testing {
     /// and END as the drain thread writes them.
     pub struct Stream {
         chunk_bytes: usize,
-        workers: Vec<(Arc<Thread>, Option<Writer>)>,
+        workers: Vec<(Arc<Thread>, Option<Writer>, usize)>,
         bytes: Vec<u8>,
     }
 
@@ -844,7 +794,7 @@ pub mod testing {
             let index = match self
                 .workers
                 .iter()
-                .position(|(thread, _)| thread.tid == tid)
+                .position(|(thread, ..)| thread.tid == tid)
             {
                 Some(index) => index,
                 None => {
@@ -852,7 +802,7 @@ pub mod testing {
                     thread.sequence = self.workers.len() as u64;
                     let thread = Arc::new(thread);
                     let writer = Writer::new(thread.clone(), self.chunk_bytes, true);
-                    self.workers.push((thread, Some(writer)));
+                    self.workers.push((thread, Some(writer), 0));
                     self.workers.len() - 1
                 }
             };
@@ -863,10 +813,10 @@ pub mod testing {
         pub fn on_this_thread(&mut self, tid: u32, emit: impl FnOnce()) {
             self.writer(tid);
             #[expect(clippy::unwrap_used, reason = "writer(tid) registered it")]
-            let (_, slot) = self
+            let (_, slot, _) = self
                 .workers
                 .iter_mut()
-                .find(|(thread, _)| thread.tid == tid)
+                .find(|(thread, ..)| thread.tid == tid)
                 .unwrap();
             install(slot.take());
             emit();
@@ -881,20 +831,18 @@ pub mod testing {
         /// Copy each sealed chunk of every worker, as one drain pass does.
         #[expect(clippy::unwrap_used, reason = "test helper: failure fails the test")]
         pub fn drain(&mut self) {
-            for (thread, _) in &self.workers {
-                for chunk in &thread.chunks {
-                    chunk.drain(&mut self.bytes).unwrap();
-                }
+            for (thread, _, next) in &mut self.workers {
+                thread.drain(next, &mut self.bytes).unwrap();
             }
         }
 
         #[expect(clippy::unwrap_used, reason = "test helper: failure fails the test")]
         pub fn finish(mut self) -> Vec<u8> {
-            for (_, writer) in &mut self.workers {
+            for (_, writer, _) in &mut self.workers {
                 drop(writer.take());
             }
             self.drain();
-            for (thread, _) in &self.workers {
+            for (thread, ..) in &self.workers {
                 loss_footer(&mut self.bytes, thread).unwrap();
             }
             end(&mut self.bytes, self.workers.len() as u64, true, false).unwrap();
