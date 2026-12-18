@@ -1,0 +1,433 @@
+pub type Config {
+    max_payload: u64,
+    protocols: List[String],
+    headers: List[Header]
+}
+
+pub type Received: send = Text(Bytes) | Binary(Bytes) | Pong(Bytes) | PeerClose(Bytes)
+
+pub type Kind: key = TextFrame | BinaryFrame | PingFrame | PongFrame | CloseFrame
+
+/// A stream after its 101: the halves, the bytes read with the response, the
+/// first frame byte's offset in them, and the server's selected subprotocol.
+pub type Opened: send {
+    input: ReadHalf,
+    output: WriteHalf,
+    read_ahead: Bytes,
+    cursor: u64,
+    protocol: Option[String]
+}
+
+type Transport: send {
+    input: ReadHalf,
+    output: WriteHalf
+}
+
+type Frames: send {
+    decoder: Decoder,
+    limit: u64,
+    read_ended: bool,
+    close_written: bool
+}
+
+pub opaque type Session: send {
+    transport: Option[Transport],
+    input: Bytes,
+    cursor: u64,
+    frames: Frames
+}
+
+const READ_BYTES: u64 = 8192
+
+fn check_deadline(c: Clock, deadline: u64) -> Result[(), Error] noalloc {
+    if host.mono_ns(c) >= deadline {
+        Error(Network(TimedOut))
+    } else {
+        Ok(())
+    }
+}
+
+/// Writes the offer's request and reads the 101 under one absolute deadline. A
+/// refused or failed opening releases both halves. Read-ahead past the response
+/// stays in `read_ahead` from `cursor`. An `offer_sealed` offer is `InvalidRequest`
+/// before any byte. Alloc: http1.HEAD_MAX + 8192 bytes.
+/// Ex: `websocket.open(take r, take w, take offer, clock, deadline)?`.
+pub fn open(
+    take input: ReadHalf,
+    take output: WriteHalf,
+    take opening: Offer,
+    clock: Clock,
+    deadline: u64,
+) -> Result[Opened, Error] waits {
+    let mut writer = take output
+    if opening.sealed_at != None {
+        return Error(InvalidRequest)
+    }
+    check_deadline(clock, deadline)?
+    if let Error(e) = http.write_wire(mut writer, request(opening), b"", clock, deadline) {
+        return Error(Network(e))
+    }
+    answered(take input, take writer, take opening, clock, deadline)
+}
+
+/// As `open` for an `offer_sealed` offer: `tls.send_secret` writes the request as one
+/// message with `token` in its `Authorization` field, built outside program memory
+/// (TLS-5). A half that is not TLS, or whose verified name the secret's `tls_send`
+/// patterns do not cover, is `Network(Denied)` before any byte.
+/// Ex: `websocket.open_sealed(take r, take w, take offer, take token, clock, deadline)?`.
+pub fn open_sealed(
+    take input: ReadHalf,
+    take output: WriteHalf,
+    take opening: Offer,
+    take token: Secret,
+    clock: Clock,
+    deadline: u64,
+) -> Result[Opened, Error] waits {
+    let mut writer = take output
+    let Some(at) = opening.sealed_at else {
+        return Error(InvalidRequest)
+    }
+    check_deadline(clock, deadline)?
+    let mut secrets: List[Secret] = list.with_capacity(1)
+    list.push(mut secrets, take token)
+    let mut marks: List[u64] = list.with_capacity(4)
+    list.push(mut marks, at)
+    list.push(mut marks, 0)
+    list.push(mut marks, 0)
+    list.push(mut marks, 0)
+    if let Error(
+        f,
+    ) = tls.send_secret(mut writer, opening.request, secrets, marks, At(clock, deadline)) {
+        return Error(Network(f.cause))
+    }
+    answered(take input, take writer, take opening, clock, deadline)
+}
+
+fn answered(
+    take input: ReadHalf,
+    take output: WriteHalf,
+    take opening: Offer,
+    clock: Clock,
+    deadline: u64,
+) -> Result[Opened, Error] waits {
+    let mut reader = take input
+    let mut writer = take output
+    let mut o = take opening
+    let mut buffer: Bytes = list.with_capacity(http1.HEAD_MAX + READ_BYTES)
+    loop {
+        check_deadline(clock, deadline)?
+        match host.recv_bounded(mut reader, mut buffer, READ_BYTES, At(clock, deadline)) {
+            Ok(0) => return Error(UnexpectedEof),
+            Ok(_) => {},
+            Error(e) => return Error(Network(e)),
+        }
+        match response(mut o, buffer) {
+            Pending => {},
+            Refused(take error) => return Error(take error),
+            Accepted(
+                cursor,
+                take protocol,
+            ) => return Ok(Opened(
+                input: take reader,
+                output: take writer,
+                read_ahead: take buffer,
+                cursor,
+                protocol: take protocol,
+            )),
+        }
+    }
+}
+
+fn dial(n: Net, peer: Endpoint, c: Clock, deadline: u64) -> Result[Socket, Error] waits {
+    check_deadline(c, deadline)?
+    let until = At(c, deadline)
+    if let Ok(ip) = net.parse_ip(peer.host) {
+        return result.map_err(
+            host.connect(n, Addr(ip, port: peer.port), until),
+            fn(take error: NetError) -> Error {
+                Network(error)
+            },
+        )
+    }
+    let mut peers: List[Ip] = list.new()
+    match net.lookup(n, mut peers, peer.host, until) {
+        Ok(()) => {},
+        Error(NoAddress) => return Error(NoAddress),
+        Error(Network(e)) => return Error(Network(e)),
+    }
+    let mut failure: NetError = Denied
+    for ip in peers {
+        check_deadline(c, deadline)?
+        match host.connect(n, Addr(ip, port: peer.port), until) {
+            Ok(take s) => return Ok(take s),
+            Error(TimedOut) => return Error(Network(TimedOut)),
+            Error(Aborted) => return Error(Network(Aborted)),
+            Error(Denied) => {},
+            Error(e) => {
+                failure = e
+            },
+        }
+    }
+    Error(Network(failure))
+}
+
+fn open_transport(
+    n: Net,
+    peer: Endpoint,
+    trust: Option[Trust],
+    c: Clock,
+    deadline: u64,
+) -> Result[(ReadHalf, WriteHalf), Error] waits {
+    if !peer.secure {
+        let stream = dial(n, peer, c, deadline)?
+        return Ok(net.split(take stream))
+    }
+    let Some(roots) = view trust else {
+        return Error(MissingTrust)
+    }
+    let stream = dial(n, peer, c, deadline)?
+    let mut alpn: List[String] = list.with_capacity(1)
+    list.push(mut alpn, "http/1.1")
+    match tls.connect(n, take stream, peer.host, roots, alpn, At(c, deadline)) {
+        Ok((take input, take output, _)) => Ok((take input, take output)),
+        Error(e) => Error(Network(e)),
+    }
+}
+
+/// max_payload bounds both a frame and a reassembled message. It must be a power
+/// of two of at least 128 so that every RFC 6455 control frame fits.
+fn client_frames(max_payload: u64) -> Result[Frames, u16] noalloc {
+    if max_payload < 128 || max_payload & (max_payload - 1) != 0 {
+        return Error(1009)
+    }
+    Ok(Frames(
+        decoder: decoder(Client, max_payload),
+        limit: max_payload,
+        read_ended: false,
+        close_written: false,
+    ))
+}
+
+/// Opens TCP or verified TLS, sends the upgrade and preserves the first frame
+/// bytes. One absolute monotonic deadline covers DNS, TCP, TLS and the 101.
+/// `wss` needs `trust`; a `Net` needs Resolve for a name, Connect, and Tls for wss.
+/// Ex: `websocket.connect(n, Some(System), c, r, "wss://feed.example/s", take config, deadline)?`.
+pub fn connect(
+    n: Net,
+    trust: Option[Trust],
+    clock: Clock,
+    random: Random,
+    url: String,
+    take config: Config,
+    deadline: u64,
+) -> Result[(Session, Option[String]), Error] waits {
+    check_deadline(clock, deadline)?
+    let peer = endpoint(url)?
+    let Config(max_payload, protocols: take protocols, headers: take headers) = take config
+    let state = client_frames(max_payload) ?=> InvalidFrame
+    let mut nonce: Bytes = list.with_capacity(16)
+    host.random(random, mut nonce)
+    let opening = offer(peer.authority, peer.target, take protocols, headers, nonce)?
+    let (take input, take output) = open_transport(n, peer, trust, clock, deadline)?
+    let Opened(
+        input: take reader,
+        output: take writer,
+        read_ahead: take buffer,
+        cursor,
+        protocol: take protocol,
+    ) = open(take input, take output, take opening, clock, deadline)?
+    Ok((
+        Session(
+            transport: Some(Transport(input: take reader, output: take writer)),
+            input: take buffer,
+            cursor,
+            frames: take state,
+        ),
+        take protocol,
+    ))
+}
+
+fn clear_input(mut session: Session) noalloc {
+    let _ = replace(mut session.input, list.new())
+    session.cursor = 0
+    discard(mut session.frames.decoder)
+    session.frames.read_ended = true
+}
+
+fn retire(mut session: Session) noalloc {
+    let _ = replace(mut session.transport, None)
+    clear_input(mut session)
+}
+
+pkg fn fresh_mask(random: Random) -> Inline[u8, 4] {
+    let mut scratch: Bytes = list.with_capacity(4)
+    host.random(random, mut scratch)
+    [scratch[0], scratch[1], scratch[2], scratch[3]]
+}
+
+// A Pong can still answer a Ping after a local Close and before the peer's Close.
+fn client_frame(
+    mut state: Frames,
+    kind: Kind,
+    payload: Bytes,
+    mask: Inline[u8, 4],
+) -> Result[Bytes, u16] {
+    if state.close_written && (kind != PongFrame || state.read_ended)
+        || state.read_ended && kind != CloseFrame {
+        return Error(1002)
+    }
+    let opcode: u8 = match kind {
+        TextFrame => 1,
+        BinaryFrame => 2,
+        CloseFrame => 8,
+        PingFrame => 9,
+        PongFrame => 10,
+    }
+    let mut writer = client_encoder(state.limit)
+    let mut wire: Bytes = list.new()
+    encode_client(mut writer, mut wire, true, opcode, payload, mask)?
+    if kind == CloseFrame {
+        state.close_written = true
+    }
+    Ok(take wire)
+}
+
+/// Sends one complete masked frame with four fresh bytes from `random`, closing
+/// the stream on write failure. Ex: `websocket.send(mut s, TextFrame, b"hi", c, r, deadline)?`.
+pub fn send(
+    mut session: Session,
+    kind: Kind,
+    payload: Bytes,
+    clock: Clock,
+    random: Random,
+    deadline: u64,
+) -> Result[(), Error] waits {
+    let result = if let Some(mut transport) = session.transport {
+        check_deadline(clock, deadline)?
+        let wire = client_frame(mut session.frames, kind, payload, fresh_mask(random))
+            ?=> InvalidFrame
+        http.write_wire(mut transport.output, wire, b"", clock, deadline)
+    } else {
+        return Error(Closed)
+    }
+    match result {
+        Ok(()) => Ok(()),
+        Error(e) => {
+            retire(mut session)
+            Error(Network(e))
+        },
+    }
+}
+
+fn session_read(mut session: Session, clock: Clock, deadline: u64) -> Result[(), Error] waits {
+    check_deadline(clock, deadline)?
+    let result = if let Some(mut transport) = session.transport {
+        list.clear(mut session.input)
+        session.cursor = 0
+        host.recv_bounded(mut transport.input, mut session.input, READ_BYTES, At(clock, deadline))
+    } else {
+        return Error(Closed)
+    }
+    match result {
+        Ok(0) => {
+            retire(mut session)
+            Error(UnexpectedEof)
+        },
+        Ok(_) => Ok(()),
+        Error(TimedOut) => Error(Network(TimedOut)),
+        Error(e) => {
+            retire(mut session)
+            Error(Network(e))
+        },
+    }
+}
+
+fn session_finish(mut session: Session, clock: Clock, deadline: u64) -> Result[(), Error] waits {
+    if let Some(take transport) = replace(mut session.transport, None) {
+        let Transport(input: take input, output: take output) = take transport
+        clear_input(mut session)
+        match net.finish(take output, take input, clock, deadline) {
+            Ok(()) => {},
+            Error(Network(TimedOut)) => {},
+            // Both WebSocket Close frames are authenticated at this point.
+            // TLS truncation before the Close exchange is still a read error.
+            Error(Network(Tls(Truncated))) => {},
+            Error(Network(e)) => return Error(Network(e)),
+        }
+    }
+    Ok(())
+}
+
+fn control_bytes(value: Control) -> Bytes {
+    let mut out: Bytes = list.new()
+    control(value, mut out)
+    take out
+}
+
+fn close_payload(code: u16) -> Bytes {
+    let mut out: Bytes = list.with_capacity(2)
+    list.push(mut out, int.narrow(code >> 8))
+    list.push(mut out, int.truncate(code))
+    take out
+}
+
+/// Returns one data, Pong or Close event. Ping replies are sent immediately.
+/// A read timeout preserves partial input. A protocol failure sends Close
+/// under the same deadline, then releases both halves.
+/// Ex: `websocket.receive(mut s, c, r, deadline)?`.
+pub fn receive(
+    mut session: Session,
+    clock: Clock,
+    random: Random,
+    deadline: u64,
+) -> Result[Received, Error] waits {
+    if let None = session.transport {
+        return Error(Closed)
+    }
+    loop {
+        match next(mut session.frames.decoder, session.input, mut session.cursor) {
+            Need => session_read(mut session, clock, deadline)?,
+            Text(take b) => return Ok(Text(take b)),
+            Message(take b) => return Ok(Binary(take b)),
+            Ping(c) => {
+                if let Error(
+                    take error,
+                ) = send(mut session, PongFrame, control_bytes(c), clock, random, deadline) {
+                    retire(mut session)
+                    return Error(take error)
+                }
+            },
+            Pong(c) => return Ok(Pong(control_bytes(c))),
+            Closed(c) => {
+                session.frames.read_ended = true
+                let b = control_bytes(c)
+                if !session.frames.close_written {
+                    if let Error(
+                        take error,
+                    ) = send(mut session, CloseFrame, b, clock, random, deadline) {
+                        retire(mut session)
+                        return Error(take error)
+                    }
+                }
+                session_finish(mut session, clock, deadline)?
+                return Ok(PeerClose(take b))
+            },
+            Reject(code) => {
+                session.frames.read_ended = true
+                if !session.frames.close_written {
+                    let _ = send(
+                        mut session,
+                        CloseFrame,
+                        close_payload(code),
+                        clock,
+                        random,
+                        deadline,
+                    )
+                }
+                retire(mut session)
+                return Error(Protocol(code))
+            },
+            Ended => return Error(Closed),
+        }
+    }
+}

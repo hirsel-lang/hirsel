@@ -1,0 +1,112 @@
+type OutboundEncoder: send =
+    ServerFrames(websocket.ServerEncoder)
+    | ClientFrames(websocket.ClientEncoder, Random)
+
+pub opaque type Outbound: send {
+    encoder: OutboundEncoder,
+    max: u64
+}
+
+/// Owner-side encoder. Client role needs a granted Random, consumed fresh on
+/// every frame, including control frames. Encoded buffers stay owner-funded.
+pub fn outbound(
+    role: websocket.Role,
+    config: Config,
+    random: Option[Random],
+) -> Result[Outbound, Error] noalloc {
+    if !valid(config) {
+        return Error(Configuration)
+    }
+    let encoder = match role {
+        Server => ServerFrames(websocket.server_encoder(config.max_frame)),
+        Client => match random {
+            None => return Error(Configuration),
+            Some(r) => ClientFrames(websocket.client_encoder(config.max_frame), r),
+        }
+    }
+    Ok(Outbound(encoder, max: config.max_frame))
+}
+
+/// Appends exactly one frame to out. Reserves payload+14 bytes, so a fresh
+/// buffer stays within WIRE's round8(max_frame+14) writer-buffer bound.
+/// An Error leaves out at its entry length.
+/// Ex: `wsock.encode(mut o, mut out, true, 2, payload)?`.
+pub fn encode(
+    mut o: Outbound,
+    mut out: Bytes,
+    fin: bool,
+    opcode: u8,
+    payload: Bytes,
+) -> Result[(), Error] {
+    let n = list.len(payload)
+    if n > o.max {
+        return Error(Protocol(1009))
+    }
+    let encoded = match o.encoder {
+        ServerFrames(mut server_frames) => {
+            list.reserve(mut out, n + 14)
+            websocket.encode_server(mut server_frames, mut out, fin, opcode, payload)
+        },
+        ClientFrames(mut client_frames, random) => {
+            let mask = websocket.fresh_mask(random)
+            list.reserve(mut out, n + 14)
+            websocket.encode_client(mut client_frames, mut out, fin, opcode, payload, mask)
+        }
+    }
+    encoded ?=> Protocol
+    Ok(())
+}
+
+/// Appends x as one whole binary frame, writing its codec bytes straight
+/// behind the header so the payload is built once. n is x's exact encoded
+/// length. A length mismatch returns Protocol(1011). Server role only.
+/// Reserves n+14 bytes. An Error leaves out at its entry length.
+/// Ex: `wsock.encode_with(o, mut out, codec, frame, size)?`.
+pub fn encode_with[T](
+    o: Outbound,
+    mut out: Bytes,
+    coding: codec.Codec[T],
+    x: T,
+    n: u64,
+) -> Result[(), Error] {
+    encode_parts(
+        o,
+        mut out,
+        n,
+        scoped fn(mut bytes_out: Bytes) -> Result[(), u16] {
+            codec.encode(coding, mut bytes_out, x) ?=> |_| 1011u16
+            Ok(())
+        },
+    )
+}
+
+/// Appends one binary frame whose payload append writes after the header. n
+/// is the payload's exact length; a mismatch returns Protocol(1011). Server
+/// role only. Reserves n+14 bytes. An Error leaves out at its entry length.
+/// Ex: `wsock.encode_parts(o, mut out, n, scoped fn(mut b: Bytes) -> Result[(), u16] { ... })?`.
+pub fn encode_parts(
+    o: Outbound,
+    mut out: Bytes,
+    n: u64,
+    append: scoped fn(mut Bytes) -> Result[(), u16],
+) -> Result[(), Error] {
+    if n > o.max {
+        return Error(Protocol(1009))
+    }
+    let ServerFrames(server_frames) = o.encoder else {
+        return Error(Configuration)
+    }
+    let entry = list.len(out)
+    list.reserve(mut out, n + 14)
+    websocket.binary_head(server_frames, mut out, n) ?=> Protocol
+    let start = list.len(out)
+    if let Error(code) = append(mut out) {
+        list.truncate(mut out, entry)
+        return Error(Protocol(code))
+    }
+    if list.len(out) - start != n {
+        list.truncate(mut out, entry)
+        return Error(Protocol(1011))
+    }
+    Ok(())
+}

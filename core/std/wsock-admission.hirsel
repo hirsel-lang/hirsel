@@ -1,0 +1,242 @@
+pub type Config: send {
+    /// Maximum WebSocket message size. For Hirsel framing the Place sends this value to the Front and funds a link frame limit at least 128 bytes larger.
+    max_frame: u64,
+    upgrade_ms: u64,
+    /// Time allowed for Hello. The serving session task schedules expiry in its session heap.
+    hello_ms: u64,
+    /// Maximum pending handshakes. A pending handshake also occupies a Place admission slot.
+    pending_max: u64,
+    /// Time allowed for the close handshake. The Place sends it with the framed upgrade and the Front schedules the transport linger.
+    close_ms: u64,
+    /// Absolute interval for an incomplete message, including intervening control frames.
+    assembly_ms: u64,
+    /// Idle interval for a WebSocket. The serving session task schedules the idle probe and subsequent timeout for that session.
+    idle_ms: u64,
+    origin: http_origin.OriginPolicy,
+    /// Optional canonical HTTPS Origin for this client's network upgrades.
+    client_origin: Option[String],
+}
+
+pub const DEFAULT_ASSEMBLY_MS: u64 = 30000u64
+
+pub const MAX_ASSEMBLY_MS: u64 = 18446744073709u64
+
+/// WIRE 2.3 defaults. Limits are validated before any connection allocation.
+pub fn defaults(take origin: http_origin.OriginPolicy) -> Config noalloc {
+    Config(
+        max_frame: 262144,
+        upgrade_ms: 5000,
+        hello_ms: 10000,
+        pending_max: 1024,
+        close_ms: 5000,
+        assembly_ms: DEFAULT_ASSEMBLY_MS,
+        idle_ms: 30000,
+        origin: take origin,
+        client_origin: None,
+    )
+}
+
+pub type Error: send =
+    Allocation(Capacity)
+    | Network(NetError)
+    | Http(u16)
+    | Protocol(u16)
+    | Eof
+    | Configuration
+    | Busy
+
+fn valid(config: Config) -> bool noalloc {
+    config.max_frame != 0
+        && config.max_frame & (config.max_frame - 1) == 0
+        && config.max_frame <= 0xfffffffffffffff1
+        && config.pending_max != 0
+        && config.upgrade_ms <= 18446744073709
+        && config.hello_ms <= 18446744073709
+        && config.close_ms <= 18446744073709
+        && config.assembly_ms != 0u64
+        && config.assembly_ms <= MAX_ASSEMBLY_MS
+        && config.idle_ms != 0
+        && config.idle_ms <= 18446744073709
+}
+
+fn after(now: u64, ms: u64) -> u64 noalloc {
+    now + ms * 1000000
+}
+
+pub opaque type PendingPool {
+    free: Receiver[()],
+    returned: Sender[()]
+}
+
+pub opaque resource type Pending: send {
+    returned: Sender[()]
+} drop(slot) {
+    // try_send-drop-ok: capacity is reserved for every outstanding return
+    let _ = channel.try_send(slot.returned, ())
+}
+
+/// Bounded pending allowance. Tokens return on every exit, including cancellation
+/// and deadline, through Pending's finalizer. O(pending_max) initial channel storage.
+pub fn pending(config: Config) -> Result[PendingPool, Error] {
+    if !valid(config) {
+        return Error(Configuration)
+    }
+    let (tx, rx): (Sender[()], Receiver[()]) = channel.new(config.pending_max)
+    for i in 0 .. config.pending_max {
+        // try_send-drop-ok: fresh channel prefilled before any receiver runs
+        let _ = channel.try_send(tx, ())
+    }
+    Ok(PendingPool(free: take rx, returned: take tx))
+}
+
+/// None means HTTP 503 before creating session state. Allocation refusal also
+/// returns the token. A successful Hello consumes the returned Pending lease.
+pub fn acquire(pool: PendingPool) -> Result[Option[Pending], Error] {
+    match channel.try_receive(pool.free) {
+        Ok(_) => {},
+        Error(_) => return Ok(None)
+    }
+    match Pending(returned: channel.sender(pool.returned)) {
+        Ok(take slot) => Ok(Some(take slot)),
+        Error((c, take tx)) => {
+            // try_send-drop-ok: fresh channel prefilled before any receiver runs
+            let _ = channel.try_send(tx, ())
+            Error(Allocation(c))
+        }
+    }
+}
+
+/// Releases the pending slot after the application has decoded and accepted Hello.
+pub fn hello_accepted(take slot: Pending) {}
+
+pub opaque type Timers: send {
+    idle_ms: u64,
+    close_ms: u64,
+    hello: Option[u64],
+    idle: u64,
+    probing: bool,
+    close: Option[u64],
+    peer_closed: bool,
+    close_sent: bool
+}
+
+pub type Due: key + send = Wait | SendPing | SendClose | Expired
+
+/// Absolute Hello and idle deadlines begin at completion of the 101 response.
+pub fn timers(config: Config, now: u64) -> Timers noalloc {
+    Timers(
+        idle_ms: config.idle_ms,
+        close_ms: config.close_ms,
+        hello: Some(after(now, config.hello_ms)),
+        idle: after(now, config.idle_ms),
+        probing: false,
+        close: None,
+        peer_closed: false,
+        close_sent: false,
+    )
+}
+
+/// Called only after Hello is accepted; unrelated frames never extend Hello.
+pub fn welcomed(mut t: Timers) noalloc {
+    t.hello = None
+}
+
+/// Every received frame, including Pong, restarts idle observation.
+pub fn activity(mut t: Timers, now: u64) noalloc {
+    t.idle = after(now, t.idle_ms)
+    t.probing = false
+}
+
+/// Starts one absolute deadline for either direction. Repeated close events
+/// never extend it. The owner passes this same state to both child operations.
+pub fn closing(mut t: Timers, now: u64, peer: bool) noalloc {
+    if t.close == None {
+        t.close = Some(after(now, t.close_ms))
+    }
+    t.peer_closed = t.peer_closed || peer
+}
+
+/// Marks the Close flushed by the sole writer, independently of peer receipt.
+pub fn close_sent(mut t: Timers) noalloc {
+    t.close_sent = true
+}
+
+/// A complete handshake may release immediately; otherwise expiry cancels and
+/// joins both children. Pure time decision, also exercised under virtual time.
+pub fn due(mut t: Timers, now: u64) -> Due noalloc {
+    if let Some(end) = t.close {
+        if now >= end || t.peer_closed && t.close_sent {
+            return Expired
+        }
+        return Wait
+    }
+    if let Some(end) = t.hello {
+        if now >= end {
+            closing(mut t, now, false)
+            return SendClose
+        }
+    }
+    if now >= t.idle {
+        if t.probing {
+            closing(mut t, now, false)
+            return SendClose
+        }
+        t.probing = true
+        t.idle = after(now, t.idle_ms)
+        return SendPing
+    }
+    Wait
+}
+
+/// Minimum of the caller's operation deadline and every applicable protocol
+/// deadline. Try-first host I/O may still commit immediately at this instant.
+pub fn until(t: Timers, c: Clock, outer: Until) -> Until noalloc {
+    let mut end = match t.close {
+        Some(deadline) => deadline,
+        None => {
+            let mut deadline = t.idle
+            if let Some(hello) = t.hello {
+                if hello < deadline {
+                    deadline = hello
+                }
+            }
+            deadline
+        }
+    }
+    match outer {
+        At(_, deadline) => if deadline < end {
+            end = deadline
+        },
+        Never => {}
+    }
+    At(c, end)
+}
+
+fn expired(deadline: Until) -> bool noalloc {
+    match deadline {
+        At(c, end) => host.mono_ns(c) >= end,
+        Never => false
+    }
+}
+
+/// The two transports under a Reader and a Writer. `Local` is Hirsel's in-process
+/// transport (RUNNER-SPEC §14.11): each item is the bytes of one write, the same
+/// bytes a socket would carry, so framing, limits and masks are unchanged.
+pub type In: send = Stream(ReadHalf) | Local(Inbox[Bytes])
+
+pub type Out: send = Stream(WriteHalf) | Local(Client[Bytes])
+
+pub opaque type Reader: send {
+    half: In,
+    input: Bytes,
+    cursor: u64,
+    decoder: websocket.Decoder,
+    clock: Clock,
+    assembly_ns: u64,
+    message_end: Option[u64]
+}
+
+pub opaque type Writer: send {
+    half: Out,
+    buffer: WriteBuffer
+}
