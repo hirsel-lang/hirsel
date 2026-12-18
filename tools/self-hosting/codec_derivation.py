@@ -10,7 +10,7 @@ def check_codec_derivation(driver, compiler, kit, work):
 
     The bytes follow std/api/codec.md's format by hand: integers little-endian at their width,
     String and Bytes as a u32 count then their bytes, a sum as its u32 declared index then its
-    payload, a record as its fields in order."""
+    payload, a record or tuple as its fields in order. Tuples of any arity are codecs."""
     std = std_sources(driver)
     modules = {"crc64avro", "hex", "int", "key_sink", "list", "map", "result", "sha256", "string",
                "utf8"}
@@ -24,6 +24,8 @@ def check_codec_derivation(driver, compiler, kit, work):
 }
 
 type Shape: codec = Dot | Circle(u32) | Box(Point)
+
+type Context = (u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)
 
 fn bytes_of(c: std.codec.Codec[Shape], s: Shape) -> Bytes {
     let mut out: Bytes = list.new()
@@ -47,6 +49,14 @@ pub fn main() -> Result[(), Exit] {
     let Ok(shape) = std.codec.decode(shapes, boxed) else { fail("decode box") }
     assert(bytes_of(shapes, shape) == boxed)
     let Error(Invalid(0)) = std.codec.decode(shapes, b"\x03\x00\x00\x00") else { fail("tag") }
+    let contexts: std.codec.Codec[Option[Context]] = std.codec.of()
+    let context: Context = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25)
+    let wide = b"\x01\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19"
+    let mut framed: Bytes = list.new()
+    let Ok(()) = std.codec.encode(contexts, mut framed, Some(context)) else { fail("context") }
+    assert(framed == wide)
+    let Ok(Some(read)) = std.codec.decode(contexts, wide) else { fail("decode context") }
+    assert(read.0 == 1 && read.12 == 13 && read.24 == 25)
     Error(Exit(status: 42))
 }
 """))
