@@ -124,17 +124,6 @@ def install(options, fixture):
             yield dict(install_ms=install_ms, first_run_ms=first_run_ms, total_ms=install_ms + first_run_ms)
 
 
-class MissingSupplier(ValueError):
-    hook = dict(
-        owner="compiler",
-        crate="hirsel-cli-launcher",
-        path="crates/hirsel-cli-launcher/src/launcher/pack_host.rs",
-        detail=("Missing generation authorization for local dev staging: wire the admitted "
-                "startup supplier and resident issuer lifetime bridge into run_worker "
-                "(AdmittedCache.dev) so the launcher authorizes candidate generations."),
-    )
-
-
 def live(options, fixture):
     compiler = options.hirsel
     with sandbox(fixture) as (root, app, env):
@@ -180,8 +169,6 @@ def live(options, fixture):
             # Only include the failure line. The dev log can contain a sign-in URL.
             lines = log.read_text(errors="replace").splitlines()
             failure = next((line for line in reversed(lines) if "refused" in line or "failed" in line), "")
-            if "stage refused" in failure and "no authorized supplier for this generation" in failure:
-                raise MissingSupplier(failure) from error
             message = str(error).partition("\n")[0]
             raise ValueError(f"{message} {failure}".strip()) from error
         finally:

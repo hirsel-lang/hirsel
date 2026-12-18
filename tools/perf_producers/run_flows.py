@@ -85,7 +85,7 @@ def measure(name, options):
     run, keys, producer = FLOWS[name]
     inputs = dict(flow=name, command=producer, runs=options.runs)
     row = dict(status="blocked", unit="ms", runs=0, metrics={key: summary([]) for key in keys},
-               reused_producer=producer, blocked_reason=None, upstream_hook_needed=None)
+               reused_producer=producer, blocked_reason=None)
     try:
         with tempfile.TemporaryDirectory(prefix="hf-input-") as directory:
             root = Path(directory)
@@ -110,8 +110,6 @@ def measure(name, options):
             ratios = [sample["cold_ms"] / sample["warm_after_noop_ms"] for sample in samples]
             row["cache_speedup_ratio"] = dict(samples=ratios, median=statistics.median(ratios))
         row.update(status="measured", runs=options.runs, metrics=metrics)
-    except p.MissingSupplier as error:
-        row.update(blocked_reason=str(error), upstream_hook_needed=error.hook)
     except (AssertionError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError,
             tarfile.TarError) as error:
         row["blocked_reason"] = f"{type(error).__name__}: {error}"[:800]

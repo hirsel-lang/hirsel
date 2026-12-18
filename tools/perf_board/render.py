@@ -191,8 +191,7 @@ FLOW_METRICS = {"cold_install_first_runnable": ("install_ms", "first_run_ms", "t
                 "wasm_fresh_vs_reused": ("fresh_ms", "reused_ms"),
                 "compile_test_cache_hits": ("cold_ms", "warm_after_noop_ms", "warm_after_edit_ms")}
 FLOW_NAME = re.compile(r"(\d{4}-\d\d-\d\dT\d{6}Z)\.json")
-FLOW_FIELDS = {"status", "unit", "runs", "metrics", "input_digest", "reused_producer", "blocked_reason",
-               "upstream_hook_needed"}
+FLOW_FIELDS = {"status", "unit", "runs", "metrics", "input_digest", "reused_producer", "blocked_reason"}
 
 
 def _positive(value):

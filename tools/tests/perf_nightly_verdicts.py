@@ -478,10 +478,10 @@ class FlowIntakeTest(unittest.TestCase):
     def flow(self, metrics, samples):
         if samples is None:
             return {"status": "blocked", "unit": "ms", "runs": 0, "input_digest": "3" * 64, "reused_producer": "x",
-                    "blocked_reason": "no hook for live reply", "upstream_hook_needed": None,
+                    "blocked_reason": "no hook for live reply",
                     "metrics": {name: {"samples_ms": [], "median_ms": None, "p95_ms": None} for name in metrics}}
         return {"status": "measured", "unit": "ms", "runs": len(samples), "input_digest": "3" * 64,
-                "reused_producer": "x", "blocked_reason": None, "upstream_hook_needed": None,
+                "reused_producer": "x", "blocked_reason": None,
                 "metrics": {name: {"samples_ms": samples, "median_ms": sorted(samples)[len(samples) // 2],
                                    "p95_ms": max(samples)} for name in metrics}}
 
