@@ -11,12 +11,6 @@ type Pattern: key = Every | Exact(Bytes) | Below(Bytes) | Literal(Ip)
 
 type Refusal: key = Deny | Protocol | CloseChannel
 
-const NET: u8 = 1
-
-const STS: u8 = 2
-
-const MAX_PAYLOAD: u64 = 16 + 8 + 1 + 255
-
 // Match on the normalized spelling. Only ASCII DNS labels can be sent
 // to the worker. A numeric last label, including a hexadecimal component,
 // could otherwise let the system interpret the input as an IPv4 address.
@@ -98,7 +92,7 @@ fn permits(patterns: List[Pattern], key: Bytes) -> bool noalloc {
 
 // The tagged right precedes this frame. A broken length poisons the
 // shared channel. A complete but invalid request only fails its own reply.
-fn request(ceiling: Ceiling, service: u8, frame: Bytes) -> Result[Lookup, Refusal] {
+fn check_frame(frame: Bytes, instance: Bytes) -> Result[(), Refusal] {
     let end = list.len(frame)
     if end < 2 || end > MAX_PAYLOAD + 2 || int.widen(list.word_le::[u16](frame, 0)) != end - 2 {
         return Error(CloseChannel)
@@ -106,9 +100,15 @@ fn request(ceiling: Ceiling, service: u8, frame: Bytes) -> Result[Lookup, Refusa
     if end < 18 {
         return Error(Protocol)
     }
-    if list.slice(frame, 2, 18) != bytebuf.view_inline(ceiling.instance, 0, 16) {
+    if list.slice(frame, 2, 18) != instance {
         return Error(Deny)
     }
+    Ok(())
+}
+
+fn request(ceiling: Ceiling, service: u8, frame: Bytes) -> Result[Lookup, Refusal] {
+    check_frame(frame, bytebuf.view_inline(ceiling.instance, 0, 16))?
+    let end = list.len(frame)
     if service == STS {
         if end != 50 {
             return Error(Protocol)
@@ -134,15 +134,19 @@ fn request(ceiling: Ceiling, service: u8, frame: Bytes) -> Result[Lookup, Refusa
     Ok(Lookup(name: take name, capacity: list.word_le(frame, 18)))
 }
 
+fn frame_prefix(instance: Bytes, length: u16) -> Bytes {
+    let mut frame: Bytes = list.with_capacity(2 + int.widen(length))
+    list.put_word_le(mut frame, length)
+    list.append(mut frame, instance)
+    take frame
+}
+
 fn net_frame(instance: Inline[u8, 16], name: String, capacity: u64) -> Result[Bytes, Refusal] {
     let n = string.byte_len(name)
     if n > 255 {
         return Error(Protocol)
     }
-    let mut frame: Bytes = list.with_capacity(27 + n)
-    let length: u16 = int.narrow(25 + n)
-    list.put_word_le(mut frame, length)
-    list.append(mut frame, bytebuf.view_inline(instance, 0, 16))
+    let mut frame = frame_prefix(bytebuf.view_inline(instance, 0, 16), int.narrow(25 + n))
     list.put_word_le(mut frame, capacity)
     list.push(mut frame, int.narrow(n))
     list.append(mut frame, string.as_bytes(name))
@@ -150,10 +154,10 @@ fn net_frame(instance: Inline[u8, 16], name: String, capacity: u64) -> Result[By
 }
 
 fn sts_frame(instance: Inline[u8, 16], binding: Inline[u8, 32]) -> Bytes {
-    let mut frame: Bytes = list.with_capacity(50)
-    list.put_word_le(mut frame, 48u16)
-    list.append(mut frame, bytebuf.view_inline(instance, 0, 16))
-    list.append(mut frame, bytebuf.view_inline(binding, 0, 32))
+    let mut frame = frame_prefix(bytebuf.view_inline(instance, 0, 16), 48)
+    for byte in binding {
+        list.push(mut frame, byte)
+    }
     take frame
 }
 
@@ -164,12 +168,14 @@ type Action[S] = Start(Job[S]) | Pending | Reject(S, Failure) | Disconnect
 fn dispatch[S](
     ceiling: Ceiling,
     mut workers: Pool[Job[S]],
-    service: u8,
-    frame: Bytes,
-    take stream: S,
+    take incoming: Result[Frame[S], i32],
     protocol_error: i32,
     busy_error: i32,
 ) -> Action[S] {
+    let Ok(take received) = incoming else {
+        return Disconnect
+    }
+    let Frame(service: service, reply: take stream, bytes: take frame) = take received
     let query = match request(ceiling, service, frame) {
         Ok(take lookup) => take lookup,
         Error(CloseChannel) => return Disconnect,

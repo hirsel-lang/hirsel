@@ -1,0 +1,117 @@
+const LIFECYCLE: u8 = 0
+
+const NET: u8 = 1
+
+const STS: u8 = 2
+
+const FRONT_REATTACH: u8 = 3
+
+const MAX_PAYLOAD: u64 = 16 + 8 + 1 + 255
+
+// The channel lock covers the tagged right and the entire frame. Drop
+// the local reply endpoint before waiting on its peer outside the lock.
+fn send_request[C, S](
+    channel: C,
+    service: u8,
+    take pair: Result[(S, S), i32],
+    frame: Bytes,
+    send_right: scoped fn(C, u8, S) -> Result[(), i32] waits,
+    write_all: scoped fn(C, Bytes) -> Result[(), i32] waits,
+    shutdown: scoped fn(C),
+) -> Result[S, Failure] waits {
+    let (take call, take stream) = pair ?=> Transport
+    send_right(channel, service, stream) ?=> Transport
+    if let Error(code) = write_all(channel, frame) {
+        shutdown(channel)
+        return Error(Transport(code))
+    }
+    Ok(take call)
+}
+
+type Frame[S] {
+    service: u8,
+    reply: S,
+    bytes: Bytes,
+}
+
+// Reserve before receiving a right. Never leave a partial frame for
+// another reader or hold the worker queue lock across a blocking read.
+fn receive_frame[C, S](
+    channel: C,
+    receive_right: scoped fn(C) -> Result[(u8, S), i32] waits,
+    read_exact: scoped fn(C, mut Bytes, u64) -> Result[(), i32] waits,
+    shutdown: scoped fn(C),
+    protocol_error: i32,
+) -> Result[Frame[S], i32] waits {
+    let mut frame: Bytes = list.with_capacity(MAX_PAYLOAD + 2)
+    let (tag, take endpoint) = receive_right(channel)?
+    if let Error(code) = read_exact(channel, mut frame, 2) {
+        shutdown(channel)
+        return Error(code)
+    }
+    if list.len(frame) != 2 {
+        shutdown(channel)
+        return Error(protocol_error)
+    }
+    let count: u64 = int.widen(list.word_le::[u16](frame, 0))
+    if count > MAX_PAYLOAD {
+        shutdown(channel)
+        return Error(protocol_error)
+    }
+    if count != 0 {
+        if let Error(code) = read_exact(channel, mut frame, count) {
+            shutdown(channel)
+            return Error(code)
+        }
+    }
+    if list.len(frame) != 2 + count {
+        shutdown(channel)
+        return Error(protocol_error)
+    }
+    Ok(Frame(service: tag, reply: take endpoint, bytes: take frame))
+}
+
+fn take_lifecycle[S](take received: Result[(u8, S), i32], protocol_error: i32) -> Result[S, i32] {
+    let (tag, take endpoint) = received?
+    if tag != LIFECYCLE {
+        return Error(protocol_error)
+    }
+    Ok(take endpoint)
+}
+
+type FrontError: key = NoControl | WrongService | ControlIo(i32)
+
+type FrontRights[C] {
+    control: Option[C],
+}
+
+fn capture_front[C](
+    writer: bool,
+    declared_parent: Option[i32],
+    parent: i32,
+    control: Option[C],
+    duplicate: scoped fn(C) -> Result[C, i32],
+) -> Result[FrontRights[C], i32] {
+    if writer && declared_parent == Some(parent) {
+        if let Some(stream) = control {
+            return Ok(FrontRights(control: Some(duplicate(stream)?)))
+        }
+    }
+    Ok(FrontRights(control: None))
+}
+
+fn receive_front[C, S](
+    rights: FrontRights[C],
+    receive_right: scoped fn(C) -> Result[(u8, S), i32] waits,
+    nonblocking: scoped fn(S) -> Result[(), i32],
+) -> Result[S, FrontError] waits {
+    let Some(control) = rights.control else {
+        return Error(NoControl)
+    }
+    let (tag, take endpoint) = receive_right(control) ?=> ControlIo
+    if tag != FRONT_REATTACH {
+        return Error(WrongService)
+    }
+    nonblocking(endpoint) ?=> ControlIo
+    Ok(take endpoint)
+}
