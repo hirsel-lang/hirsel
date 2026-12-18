@@ -1,5 +1,5 @@
-// Link with resolver_worker.c and -pthread -Wl,--wrap=pthread_create.
 #define _POSIX_C_SOURCE 200809L
+#undef NDEBUG
 #include <assert.h>
 #include <errno.h>
 #include <netdb.h>
@@ -12,6 +12,8 @@ struct hs_resolver_job {
     int gate, ready;
 };
 
+extern int hs_getaddrinfo(const char *, struct addrinfo **);
+extern void hs_freeaddrinfo(struct addrinfo *);
 extern int hs_resolver_start(struct hs_resolver_job *);
 
 static int refuse;
@@ -28,10 +30,9 @@ void *hs_resolver_worker(void *owned) {
     assert(write(ready, "B", 1) == 1);
     char c;
     assert(read(job->gate, &c, 1) == 1 && c == 'G');
-    struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICHOST};
     struct addrinfo *head = NULL;
-    assert(getaddrinfo("127.0.0.1", NULL, &hints, &head) == 0 && head);
-    freeaddrinfo(head);
+    assert(hs_getaddrinfo("127.0.0.1", &head) == 0 && head);
+    hs_freeaddrinfo(head);
     free(job);
     assert(write(ready, "F", 1) == 1);
     return NULL;

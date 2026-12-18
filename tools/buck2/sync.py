@@ -416,6 +416,25 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                             headers={"resolver_stream.h": stack + "resolver_stream.h"}))
     out.append("\n" + call("hirsel_script_test", name="test-resolver-stream", script=":resolver-stream-law",
                             data=[], needs_llvm=False))
+    out.append("\n" + call("cxx_library", name="native-resolver-slot", preferred_linkage="static",
+                            target_compatible_with=["prelude//os:linux"], srcs=[stack + "resolver_slot.c"],
+                            headers={"resolver_stream.h": stack + "resolver_stream.h"}, header_namespace="",
+                            compiler_flags=["-Oz", "-fvisibility=hidden"]))
+    out.append("\n" + call("cxx_library", name="native-resolver-worker", preferred_linkage="static",
+                            srcs=[stack + "resolver_worker.c"], compiler_flags=["-Oz", "-fvisibility=hidden"]))
+    out.append("\n" + call("cxx_library", name="native-resolver-spawn", preferred_linkage="static",
+                            target_compatible_with=["prelude//os:macos", "prelude//cpu:arm64"],
+                            srcs=[stack + "resolver_spawn.c"], compiler_flags=["-Oz", "-fvisibility=hidden"]))
+    for law, deps, flags in (
+        ("resolver-slot", [":native-resolver-slot"], []),
+        ("resolver-worker", [":native-resolver-worker", ":native-resolver"], ["-pthread", "-Wl,--wrap=pthread_create"]),
+        ("spawn-resolver", [":native-spawn"], []),
+    ):
+        out.append("\n" + call("cxx_binary", name=law + "-law", deps=deps,
+                                target_compatible_with=["prelude//os:linux"],
+                                srcs=["tools/tests/" + law.replace("-", "_") + ".c"], linker_flags=flags))
+        out.append("\n" + call("hirsel_script_test", name="test-" + law, script=":" + law + "-law",
+                                data=[], needs_llvm=False))
     out.append("\n" + call("cxx_library", name="native-stack", preferred_linkage="static",
                             srcs=Raw('select({"prelude//cpu:arm64": ["crates/hirsel-core-layout/src/stack/aarch64.S"], '
                                      '"prelude//cpu:x86_64": ["crates/hirsel-core-layout/src/stack/x86_64.S"]})')))
