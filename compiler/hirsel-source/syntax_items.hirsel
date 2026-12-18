@@ -171,20 +171,24 @@ fn declared(
         p.at += 1
         result = Some(type_expr(mut p)?)
     }
-    let mut waits = false
-    if keyword_is(p, "waits") || word_is(p, lex.IDENT, "waits") {
-        waits = true
+    let waits = keyword_is(p, "waits") || word_is(p, lex.IDENT, "waits")
+    if waits {
         p.at += 1
     }
-    let mut noalloc = false
-    if word_is(p, lex.IDENT, "noalloc") {
-        noalloc = true
+    let noalloc = word_is(p, lex.IDENT, "noalloc")
+    if noalloc {
         p.at += 1
     }
     let outlives = outlives_clause(mut p)?
-    let body = if signature && !test && (starts_line(p) || kind_is(p, lex.EOF)) {
+    let header = starts_line(p) || kind_is(p, lex.EOF)
+    let optional = if p.document {
+        !kind_is(p, lex.LBRACE)
+    } else {
+        !test
+    }
+    let body = if signature && header && optional {
         ExprId(index: NO_BODY)
-    } else if discard && kind_is(p, lex.LBRACE) {
+    } else if discard && !p.document && kind_is(p, lex.LBRACE) {
         // Staging reads a private kernel or clone hook by its signature: admitting its body
         // is CT-1's.
         skip_body(mut p)?
@@ -332,7 +336,10 @@ fn type_item(
         r.is_resource = is_resource
         r.grant_bytes = grant
         r.is_scoped = is_scoped
-        if is_resource && word_is(p, lex.IDENT, "drop") {
+        if word_is(p, lex.IDENT, "drop") {
+            if !is_resource && !p.document {
+                return Error(refuse(p, UNSUPPORTED))
+            }
             p.at += 1
             expect_kind(mut p, lex.LPAREN)?
             let owner = name(mut p)?
@@ -734,7 +741,7 @@ pub fn read_cached(
         signatures,
         prior,
         mut next,
-        false,
+        None,
     )? else {
         fail("expected compiler module")
     }
@@ -751,7 +758,7 @@ fn parse_units(
     signatures: List[bool],
     prior: Reads,
     mut next: Reads,
-    document: bool,
+    mode: Option[DocumentMode],
 ) -> Result[Parsed, Fault] {
     next = reads(next.keep)
     let mut hits: List[bool] = list.new()
@@ -818,7 +825,7 @@ fn parse_units(
         begin = stop
     }
     let mut p = Parser(
-        document: document,
+        document: mode != None,
         details: list.new(),
         src: take source,
         toks: take toks,
@@ -851,7 +858,8 @@ fn parse_units(
         rows: [ModulePath(first: None, staged: None, longer: false)],
     )
     for u in 0u64 .. list.len(ends) {
-        let unit = index_unit(mut paths, int.narrow(u), units[u], u < list.len(signatures) && signatures[u])
+        let staged = u < list.len(signatures) && signatures[u]
+        let unit = index_unit(mut paths, int.narrow(u), units[u], staged)
         let before = bases(p, functions, clones, constants, items)
         if hits[u] {
             let Some(saved) = view prior.units[u] else { fail("missing parse") }
@@ -870,9 +878,13 @@ fn parse_units(
             if !starts_line(p) {
                 return Error(refuse(p, EXPECTED_LINE_END))
             }
+            if mode == Some(Foreign)
+                && !(keyword_is(p, "pub") && next_word_is(p, lex.KEYWORD, "fn")) {
+                return Error(refuse(p, UNSUPPORTED))
+            }
             let mut test = false
             let mut codec_value = false
-            let mut private_kernel = false
+            let mut kernel = false
             let mut compact = NO_TOKEN
             let mut validate = NO_TOKEN
             while word_is(p, lex.OPERATOR, "@") {
@@ -887,8 +899,8 @@ fn parse_units(
                 } else if !codec_value && word_is(p, lex.IDENT, "codec_value") {
                     codec_value = true
                     p.at += 1
-                } else if !private_kernel && word_is(p, lex.IDENT, "private_kernel") {
-                    private_kernel = true
+                } else if !kernel && word_is(p, lex.IDENT, "private_kernel") {
+                    kernel = true
                     p.at += 1
                 } else if !test && word_is(p, lex.IDENT, "test") {
                     test = true
@@ -900,10 +912,17 @@ fn parse_units(
                     return Error(refuse(p, UNSUPPORTED))
                 }
             }
-            let staged = u < list.len(signatures) && signatures[u]
-            if staged && !test && !codec_value && !private_kernel && compact == NO_TOKEN && validate == NO_TOKEN
+            if !test && !codec_value && !kernel && compact == NO_TOKEN && validate == NO_TOKEN
                 && word_is(p, lex.IDENT, "clone") && (next_is(p, lex.LBRACKET) || next_is(p, lex.LPAREN)) {
-                list.push(mut clones, clone_hook(mut p, unit)?)
+                if p.document {
+                    let n = name(mut p)?
+                    let hook = declared(mut p, n, MODULE, false, false, false, unit, false, false)?
+                    list.push(mut functions, take hook)
+                } else if staged {
+                    list.push(mut clones, clone_hook(mut p, unit)?)
+                } else {
+                    return Error(refuse(p, UNSUPPORTED))
+                }
                 continue
             }
             let mut visibility = MODULE
@@ -936,9 +955,12 @@ fn parse_units(
                 return Error(refuse(p, UNSUPPORTED))
             }
             if keyword_is(p, "fn") {
-                let signature = u < list.len(signatures) && signatures[u]
-                list.push(mut functions, function(mut p, visibility, test, codec_value, private_kernel, unit, signature)?)
-            } else if test || codec_value || private_kernel {
+                let f = function(mut p, visibility, test, codec_value, kernel, unit, staged)?
+                if mode == Some(Foreign) && f.body.index != NO_BODY {
+                    return Error(refuse(p, UNSUPPORTED))
+                }
+                list.push(mut functions, take f)
+            } else if test || codec_value || kernel {
                 return Error(refuse(p, UNSUPPORTED))
             } else if word_is(p, lex.IDENT, "bound") {
                 bound_alias(mut p)?
@@ -954,7 +976,7 @@ fn parse_units(
                     compact,
                     is_resource,
                     is_scoped,
-                    u < list.len(signatures) && signatures[u],
+                    staged,
                     mut items,
                 )?
                 if validate != NO_TOKEN {
@@ -974,7 +996,6 @@ fn parse_units(
         }
         p.at += 1
         if next.keep {
-            let staged = u < list.len(signatures) && signatures[u]
             let row = save_unit(units[u], staged, max_bytes, before, p, functions, clones, constants, items)
             list.push(mut next.units, Some(take row))
         }
@@ -1003,8 +1024,9 @@ fn parse_units(
         outlives: take outlives,
     ) = take p
     let Items(records: take records, sums: take sums, aliases: take aliases) = take items
-    if document {
+    if let Some(kind) = mode {
         return Ok(Surface(Document(
+            mode: kind,
             source: take src,
             tokens: take toks,
             details: take details,

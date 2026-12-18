@@ -672,13 +672,18 @@ class CursorSourcePins(Fixture):
 
 class CorpusInventory(Fixture):
     @unittest.skipUnless('HIRSEL_TEST_CASE_FORMATTER' in os.environ, 'requires the Buck syntax oracle')
-    def test_data_printer_uses_stdin_twice_and_never_falls_back_to_oracle_printing(self):
+    def test_corpus_printer_uses_each_mode_twice_without_oracle_printing(self):
         import fmt_corpus
 
-        printer = self.write('.buck2/bin/data', """#!/usr/bin/env python3
+        printer = self.write('.buck2/bin/printer', """#!/usr/bin/env python3
 import sys
-assert len(sys.argv) == 1
 data = sys.stdin.buffer.read()
+if data.startswith(b'pub fn'):
+    assert sys.argv[1:] == ['foreign']
+elif data.startswith(b'fn'):
+    assert sys.argv[1:] == ['signatures' if b'header' in data else 'source']
+else:
+    assert not sys.argv[1:]
 if b'refuse' in data:
     sys.exit(65)
 if b'changed' in data:
@@ -694,20 +699,29 @@ sys.stdout.buffer.write(data.replace(b'( ', b'('))
             'refuse.hcfg': b'a.B("refuse")\n',
             'unstable.hcfg': b'a.B("unstable")\n',
             'original.hcfg': b'// expect: refuse\na.B("refuse")\n',
+            'app.hirsel': b'fn f() {}\n',
+            'core/core/lib.hirsel': b'fn header()\n',
+            'native.hirsel': b'pub fn native()\n',
+            'invalid.hirsel': b'// expect: refuse\nfn f(\n',
         }
         paths = {name: b'blob' for name in blobs}
         oracle = self.root / '.buck2/bin/case-formatter'
-        rows = fmt_corpus.audit_rows(oracle, paths, blobs, printer, printer=oracle)
+        with patch.object(fmt_corpus.ci_gates, 'declared_foreign_sources', return_value={'native.hirsel'}):
+            rows = fmt_corpus.audit_rows(oracle, paths, blobs, printer)
         self.assertEqual({r['path']: r['outcome'] for r in rows}, {
             'clean.hcfg': 'canonical-drift', 'changed.hcfg': 'oracle-mismatch',
             'refuse.hcfg': 'formatter-refusal', 'unstable.hcfg': 'non-idempotent',
-            'original.hcfg': 'original-only',
+            'original.hcfg': 'original-only', 'invalid.hirsel': 'syntax-refusal',
+            'app.hirsel': 'stable', 'core/core/lib.hirsel': 'stable', 'native.hirsel': 'stable',
         })
         calls = self.formatter_invocations()
-        self.assertEqual([args[:2] for args in calls], [
-            ['--audit-original', '--data'], ['--audit-rendered', '--data'], ['--audit-original', '--data'],
-        ])
-        self.assertEqual(len(calls[1][2:]), 3 * 3)
+        self.assertCountEqual([tuple(args[:2]) for args in calls], [
+            (action, '--' + mode) for mode in fmt_corpus.MODES
+            for action in ('--audit-original', '--audit-rendered')
+        ] + [('--audit-original', '--data'), ('--audit-original', '--source')])
+        for action, mode, *paths in calls:
+            if action == '--audit-rendered':
+                self.assertEqual(len(paths), 9 if mode == '--data' else 3)
 
     def test_inventory_reads_one_exact_git_tree_and_its_original_blobs(self):
         import fmt_corpus

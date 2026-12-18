@@ -59,17 +59,17 @@ Refusal, gap and resource fixtures retain their original bytes for coordinate ch
 
 Build `//:hirsel-core-syntax-bin-hirsel-core-syntax` with Buck2 for the syntax oracle.
 Supply the self-produced compiler, verified shell and package-edit outputs to
-the formatter differential to retain its Direct HCFG printer.
+the formatter differential to retain its Direct printer.
 
 ```sh
 python3 tools/self-hosting/format_laws.py COMPILER SHELL DESCRIPTOR ORACLE EDIT.hcfg --output PRINTER
-python3 tools/fmt_corpus.py REVISION --formatter ORACLE --data-printer PRINTER --output REPORT.json
+python3 tools/fmt_corpus.py REVISION --formatter ORACLE --printer PRINTER --output REPORT.json
 ```
 
 This audit reads regular `.hirsel` and `.hcfg` blobs from the named commit and uses
 the prepared config projections for those same manifest bytes. The Direct printer
-reads HCFG on stdin for both passes. The oracle checks the original and both outputs.
-Use `--printer FILE` to test a separate candidate for `.hirsel` files. The audit records
+reads both passes on stdin in the mode selected by the manifest and source root.
+The oracle checks the original and both outputs independently. The audit records
 per-file parser mode, refusals, contract failures and canonical drift. Every admitted
 file must preserve the syntax, comments and documentation and produce exact bytes
 on the second pass. Generator and original-byte contracts stay with their owners.

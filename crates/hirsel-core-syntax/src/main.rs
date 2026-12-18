@@ -18,7 +18,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut paths = vec![];
     let mut action = None;
     let mut mode = None;
-    const USAGE: &str = "usage: hirsel-core-syntax [--check|--write|--audit|--audit-original|--audit-rendered] [--foreign|--signatures|--source|--data] FILE...";
+    const USAGE: &str = "usage: hirsel-core-syntax [--check|--write|--audit-original|--audit-rendered] [--foreign|--signatures|--source|--data] FILE...";
 
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
@@ -36,13 +36,12 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     return Err("choose one parse mode".into());
                 }
             }
-            "--check" | "--write" | "--audit" | "--audit-original" | "--audit-rendered" => {
+            "--check" | "--write" | "--audit-original" | "--audit-rendered" => {
                 let selected = match arg.as_str() {
                     "--check" => Action::Format(FormatAction::Check),
                     "--write" => Action::Format(FormatAction::Write),
                     "--audit-original" => Action::Audit(Audit::Original),
-                    "--audit-rendered" => Action::Audit(Audit::Rendered),
-                    _ => Action::Audit(Audit::Format),
+                    _ => Action::Audit(Audit::Rendered),
                 };
                 if action.replace(selected).is_some() {
                     return Err("choose one formatter action".into());

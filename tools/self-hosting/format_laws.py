@@ -1,13 +1,17 @@
 """Differential for a self-produced compiler, verified shell, format oracle and edited manifests."""
 import argparse
+from collections import Counter
 import os
 from pathlib import Path
-import re
 import subprocess
+import sys
 import tempfile
 
 import bootstrap
 from registered_shell import expect, standalone
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "buck2"))
+import ci_gates
 
 
 def compare(program, oracle, path, mode, invalid=False):
@@ -15,7 +19,7 @@ def compare(program, oracle, path, mode, invalid=False):
     reference = subprocess.run([oracle, "--" + mode, path], capture_output=True)
 
     def invoke(data):
-        args = [program, "source"] if mode == "source" else [program]
+        args = [program] if mode == "data" else [program, mode]
         return subprocess.run(args, input=data, capture_output=True)
 
     if invalid:
@@ -32,13 +36,16 @@ def compare(program, oracle, path, mode, invalid=False):
 
 
 def source_files():
-    pins = Path("core/front/cases/ffi/pins")
-    foreign = {pins / name for name in ("bad/native.hirsel", "both/left.hirsel", "right/native.hirsel")}
-    for root in ("core/std", "core/front/cases", "core/programs/m1", "core/langarena"):
-        for path in sorted(Path(root).rglob("*.hirsel")):
-            if path not in foreign and not re.search(
-                    rb"^[ \t]*//[ \t]*expect:[ \t]*(refuse|gap)(?:\s|$)", path.read_bytes(), re.M):
-                yield path
+    files = subprocess.check_output(["git", "ls-files", "-z", "*.hirsel", "*.hcfg"]).decode().split("\0")[:-1]
+    manifests = [name for name in files if Path(name).name == "hirsel.hcfg"]
+    foreign = ci_gates.declared_foreign_sources(manifests, ci_gates.config_projection)
+    for name in files:
+        path = Path(name)
+        if path.suffix != ".hirsel" or path.is_symlink():
+            continue
+        fixture = ci_gates.FIXTURE_EXPECTATION.search(path.read_text(errors="replace"))
+        if not fixture or fixture.group().endswith("resource"):
+            yield path, ci_gates.case_mode(name, foreign)
 
 
 def source_check(program, oracle, sample):
@@ -46,6 +53,8 @@ def source_check(program, oracle, sample):
         b"fn f(){}\n/// doc\nfn g(){}",
         b"fn f(){} // hi\nfn g(){}",
         b"fn f(){return\n(x)}",
+        b"clone[T](x: X[T]){X(v:clone(x.v))}",
+        b"type K:key{id:u64}drop(k)noalloc{let _=k.id}",
         b"type R:codec{removed id:u64,removed:String,word:u8}",
         b"type S:codec=removed Missing(u8)|Here|removed Gone",
         b"type Renamed:codec was Old{current:u8 was previous}",
@@ -68,23 +77,39 @@ def source_check(program, oracle, sample):
             b"fn f(){let _:u64}", b"fn f(){let (x,y):Pair}", b"bound Alias=unknown",
             b"type Row:codec{removed old:}", b"type Row:codec{old:String was}",
             b"type T:codec=removed Old(u8)|", b"fn f(){let None|=x}"]
+    bad += [b"fn f(x:u64)->u64", b"pub clone(x: X){x}", b"clone(x: X)", b"clone(x: X){x+}",
+            b"type X{}drop(x){x+}"]
     for raw in cases + bad:
         sample.write_bytes(raw)
         compare(program, oracle, sample, "source", raw in bad)
-    checked = altered = 0
-    for path in source_files():
-        compare(program, oracle, path, "source")
-        checked += 1
+    headers = [
+        b"pub fn f(x:u64)->u64",
+        b"pub fn f[T](x:T)->T\npub fn g()->u8",
+    ]
+    bodies = [b"pub fn f(x:u64)->u64{x}", b"pub fn g()\n{}", b"pub const N:u64", b"type X{x:u8}"]
+    for mode in ("signatures", "foreign"):
+        for raw in headers + bodies:
+            sample.write_bytes(raw)
+            compare(program, oracle, sample, mode, mode == "foreign" and raw in bodies)
+    for mode, raw in [("foreign", b"@test\npub fn f()"), ("foreign", b"fn f()"),
+                      ("signatures", b"clone(x:X)"), ("signatures", b"@private_kernel\nfn f(){x+}")]:
+        sample.write_bytes(raw)
+        compare(program, oracle, sample, mode, True)
+    checked = Counter()
+    altered = 0
+    for path, mode in source_files():
+        compare(program, oracle, path, mode)
+        checked[mode] += 1
         raw = path.read_bytes()
         left = unindent(raw)
         if left != raw:
             sample.write_bytes(left)
-            compare(program, oracle, sample, "source")
+            compare(program, oracle, sample, mode)
             altered += 1
-    if not checked:
-        raise SystemExit("empty source corpus")
-    print(f"Source format: {checked} files, {altered} reindented, "
-          f"{len(cases)} layouts, {len(bad)} refusals")
+    if not all(checked[mode] for mode in ("source", "signatures", "foreign")):
+        raise SystemExit(f"missing source cohort: {checked}")
+    print(f"Source format: {dict(checked)}, {altered} reindented, "
+          f"{len(cases)} layouts, {len(bad)} refusals, 16 mode controls")
 
 
 def unindent(raw):
