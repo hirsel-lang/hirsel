@@ -1,0 +1,1518 @@
+// S3 sector-image, tail-block subset, and late-write laws over std.sim.fs.
+// Covers sector_images (journal, journal-rotate, journal-tail), tail_subsets
+// (journal-tail), and all six late-write scenarios (late-group,
+// late-group-failed, late-follow, late-follow-failed, late-cut, late-genesis).
+
+fn s3_sector_cut_mask(mode: u64, sectors: u64, mask: u64) -> std.sim.world.Plan {
+    let top = 0xffffffffffffffffu64
+    let mut words: List[u64] = list.new()
+    list.push(mut words, top)
+    list.push(
+        mut words,
+        match mode {
+            0 => 0u64,
+            1 => 0x8000000000000000u64,
+            _ => top,
+        },
+    )
+    for i in 0u64 .. sectors {
+        let bit = (mask >> i) & 1u64
+        list.push(mut words, if bit == 1u64 { top } else { 0u64 })
+    }
+    let mut streams: List[List[u64]] = list.new()
+    list.push(mut streams, take words)
+    std.sim.world.plan_from(std.sim.world.Script(tail: Some(0), streams: take streams), 0)
+}
+
+type S3WriteSite: send {
+    site: u64,
+    kind: u64, // 0=first-append, 1=later-append, 2=straddle
+    first_offset: u64
+}
+
+fn s3_record_write_sites(
+    tasks: Tasks,
+    initial: std.sim.fs.Fs,
+    scenario: String,
+) -> Result[List[S3WriteSite], String] waits {
+    let (c, _) = provide.clock(0, 1)
+    let (d, server) = w2_mount(tasks, c, clone(initial), std.sim.world.plan(42), S3_ROOM, None)
+    let (out, sport) = provide.stdout(bytes 256, None)
+    let drain = task.spawn(tasks, bytes 16384, (d, take sport), s3_markers_noop)
+    let r = provide.random(W2_SEED)
+    let (_, cadence_spec) = journal_crash_cadence(view scenario)
+    let ran = journal_crash_write(d, c, r, tasks, out, scenario, cadence_spec, false)
+    drop(take out)
+    let _ = task.join(take drain)
+    let image = sim_disk_unmount(take d, take server)
+    ran ?=> |e| s3_text(scenario, "sector record", e)
+    let _ = image
+    Ok(list.new())
+}
+
+fn s3_markers_noop(take job: (Dir, core.Served[StreamOp])) waits {
+    let (d, take port) = take job
+    let _ = d
+    let mut stream = take port
+    while let Some(take call) = provide.next(mut stream) forever {
+        result.unwrap(provide.reply(mut stream, take call, provide.stream_reply(Done)))
+    }
+}
+
+type S3SiteScanState: send {
+    next_site: u64,
+    floor: u64,
+    fail_after_site: Option[u64],
+    crashed: bool,
+    sites: List[S3WriteSite]
+}
+
+type S3SiteScanJob: send {
+    backing: Dir,
+    port: core.Served[DirOp],
+    state: S3SiteScanState
+}
+
+fn s3_site_scan_run(take job: S3SiteScanJob) -> S3SiteScanState waits {
+    let S3SiteScanJob(backing, port: take port, state: take init) = take job
+    let mut s = take port
+    let mut st = take init
+    let mut dirs: Map[u64, Dir] = map.new()
+    let mut files: Map[u64, HostFile] = map.new()
+    let mut meta: Map[u64, S3FileMeta] = map.new()
+    let mut entries_map: Map[u64, HostEntries] = map.new()
+    map.insert(mut dirs, 0u64, backing)
+    let mut next_id = 1u64
+    while let Some(take call) = provide.next(mut s) forever {
+        let op = provide.dir_op(call)
+        if let Released(id) = op {
+            let _ = map.remove(mut meta, id)
+            if let Some(take f) = map.remove(mut files, id) {
+                let _ = host.close(take f)
+            }
+            if id != 0u64 {
+                let _ = map.remove(mut dirs, id)
+            }
+            let _ = map.remove(mut entries_map, id)
+            continue
+        }
+        if let Open(dir: 0u64, path: plen, ..) = op {
+            let mut raw: Bytes = list.with_capacity(plen)
+            provide.payload(call, 1, mut raw)
+            let path = result.unwrap(string.from_utf8(take raw))
+            if let Some(msg) = string.strip_prefix(path, S3_MARKER_PREFIX) {
+                if let Some(rest) = string.strip_prefix(msg, "ACK ") {
+                    let version: u64 = result.unwrap(int.parse(rest))
+                    assert(version >= st.floor)
+                    st.floor = version
+                }
+                fd_proxy_reply(mut s, take call, Failed(NotFound))
+                continue
+            }
+        }
+        if st.crashed {
+            s3_fail_op(mut s, take call, 0u64)
+            continue
+        }
+        let site = st.next_site
+        st.next_site += 1u64
+        let is_refused_site = st.fail_after_site == Some(site)
+        match op {
+            Open(dir: did, path: plen, mode) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                match host.open(parent, path, mode) {
+                    Ok(take f) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut files, id, take f)
+                        map.insert(
+                            mut meta,
+                            id,
+                            S3FileMeta(
+                                name: clone(path),
+                                durable: s3_is_durable(mode),
+                                direct: s3_is_direct(mode),
+                            ),
+                        )
+                        fd_proxy_reply(mut s, take call, File(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take call, Failed(e)),
+                }
+            },
+            OpenDir(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = clone(option.unwrap(map.get(dirs, did)))
+                match host.open_dir(parent, path) {
+                    Ok(child) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut dirs, id, child)
+                        fd_proxy_reply(mut s, take call, Dir(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take call, Failed(e)),
+                }
+            },
+            Mkstemp(dir: did, prefix: plen, room) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let mut name = string.with_capacity(plen + room)
+                string.push(mut name, result.unwrap(string.from_utf8(take raw)))
+                let parent = option.unwrap(map.get(dirs, did))
+                let mut c = take call
+                match host.mkstemp(parent, mut name) {
+                    Ok(take f) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut files, id, take f)
+                        map.insert(
+                            mut meta,
+                            id,
+                            S3FileMeta(name: clone(name), durable: false, direct: false),
+                        )
+                        let full = string.as_bytes(name)
+                        let _ = provide.fill(mut s, mut c, list.slice(full, plen, list.len(full)))
+                        fd_proxy_reply(mut s, take c, File(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take c, Failed(e)),
+                }
+            },
+            Mkdir(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.mkdir(parent, path) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Stat(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.stat(parent, path) {
+                    Ok(info) => Stat(info),
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Remove(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.remove(parent, path) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            RemoveTree(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.remove_tree(parent, path) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Rename(dir: did, from: flen, to: tlen) => {
+                let mut fraw: Bytes = list.with_capacity(flen)
+                provide.payload(call, 1, mut fraw)
+                let mut traw: Bytes = list.with_capacity(tlen)
+                provide.payload(call, 2, mut traw)
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.rename(
+                    parent,
+                    result.unwrap(string.from_utf8(take fraw)),
+                    result.unwrap(string.from_utf8(take traw)),
+                ) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            RenameDir(dir: did, from: flen, to: tlen) => {
+                let mut fraw: Bytes = list.with_capacity(flen)
+                provide.payload(call, 1, mut fraw)
+                let mut traw: Bytes = list.with_capacity(tlen)
+                provide.payload(call, 2, mut traw)
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.rename_dir(
+                    parent,
+                    result.unwrap(string.from_utf8(take fraw)),
+                    result.unwrap(string.from_utf8(take traw)),
+                ) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            SyncDir(dir: did) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.sync_dir(parent) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Entries(dir: did, path: plen) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let target: Option[String] = if plen == 0 {
+                    None
+                } else {
+                    let mut raw: Bytes = list.with_capacity(plen)
+                    provide.payload(call, 1, mut raw)
+                    Some(result.unwrap(string.from_utf8(take raw)))
+                }
+                match host.entries(parent, target) {
+                    Ok(take h) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut entries_map, id, take h)
+                        fd_proxy_reply(mut s, take call, Entries(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take call, Failed(e)),
+                }
+            },
+            NextEntries(entries: eid, room) => {
+                let mut h = option.unwrap(map.remove(mut entries_map, eid))
+                let mut buf: Bytes = list.with_capacity(room)
+                let mut c = take call
+                let reply: DirReply = match host.next_entries(mut h, mut buf) {
+                    Ok(n) => {
+                        let _ = provide.fill(mut s, mut c, buf)
+                        Count(n)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut entries_map, eid, take h)
+                fd_proxy_reply(mut s, take c, reply)
+            },
+            Read(file: fid, room) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let mut buf: Bytes = list.with_capacity(room)
+                let mut c = take call
+                let reply: DirReply = match host.read(mut f, mut buf) {
+                    Ok(n) => {
+                        let _ = provide.fill(mut s, mut c, buf)
+                        Count(n)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take c, reply)
+            },
+            ReadAt(file: fid, at, room) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let mut buf: Bytes = list.with_capacity(room)
+                let mut c = take call
+                let reply: DirReply = match host.read_at(mut f, at, mut buf) {
+                    Ok(n) => {
+                        let _ = provide.fill(mut s, mut c, buf)
+                        Count(n)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take c, reply)
+            },
+            Write(file: fid, len) => {
+                let mut raw: Bytes = list.with_capacity(len)
+                provide.payload(call, 1, mut raw)
+                let info = clone(option.unwrap(map.get(meta, fid)))
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                if option.is_none(st.fail_after_site) && info.durable && s3_is_end(info.name) && len % 512 != 0 {
+                    list.push(mut st.sites, S3WriteSite(site, kind: 2u64, first_offset: 0u64))
+                }
+                let reply: DirReply = match host.write(mut f, raw) {
+                    Ok(()) => Done,
+                    Error(e) => WriteFailed(e),
+                }
+                map.insert(mut files, fid, take f)
+                if is_refused_site {
+                    st.crashed = true
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            WriteAt(file: fid, at, len) => {
+                let mut raw: Bytes = list.with_capacity(len)
+                provide.payload(call, 2, mut raw)
+                let info = clone(option.unwrap(map.get(meta, fid)))
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                if option.is_none(st.fail_after_site) && info.durable && len > 0 {
+                    if s3_is_segment(info.name) && at >= 72u64 {
+                        let kind = if at == 72u64 { 0u64 } else { 1u64 }
+                        list.push(mut st.sites, S3WriteSite(site, kind, first_offset: at))
+                    } else if s3_is_end(info.name) && len % 512 != 0 {
+                        list.push(mut st.sites, S3WriteSite(site, kind: 2u64, first_offset: at))
+                    }
+                }
+                let reply: DirReply = match host.write_at(mut f, at, raw) {
+                    Ok(()) => Done,
+                    Error(e) => WriteFailed(e),
+                }
+                map.insert(mut files, fid, take f)
+                if is_refused_site {
+                    st.crashed = true
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            ZeroAt(file: fid, at, len) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.zero_at(mut f, at, len) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            StatFile(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.stat_file(mut f) {
+                    Ok(info) => Stat(info),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Sync(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.sync(mut f) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            TryLock(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.try_lock(mut f) {
+                    Ok(held) => Locked(held),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            TryLockShared(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.try_lock_shared(mut f) {
+                    Ok(held) => Locked(held),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Unlock(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.unlock(mut f) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Close(file: fid) => {
+                let _ = map.remove(mut meta, fid)
+                let reply: DirReply = match map.remove(mut files, fid) {
+                    Some(take f) => match host.close(take f) {
+                        Ok(()) => Done,
+                        Error(e) => Failed(e),
+                    },
+                    None => Done,
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            ZeroExtension(dir: did) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.zero_extension(parent) {
+                    Ok(v) => ZeroExtensionSupported(v),
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            DirWindowsBacked(dir: did) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.dir_windows_backed(parent) {
+                    Ok(v) => WindowsBacked(v),
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            _ => fd_proxy_reply(mut s, take call, Failed(Other(125))),
+        }
+    }
+    take st
+}
+
+fn s3_scan_run(
+    tasks: Tasks,
+    initial: std.sim.fs.Fs,
+    scenario: String,
+    script_site: Option[u64],
+) -> Result[(std.sim.fs.Fs, S3SiteScanState), String] waits {
+    let (c, _) = provide.clock(0, 1)
+    let mut plan = std.sim.world.plan(42)
+    if let Some(site) = script_site {
+        std.sim.world.script(mut plan, site, Eio)
+    }
+    let (backing, server) = w2_mount(tasks, c, clone(initial), take plan, S3_ROOM, None)
+    let (d, port) = provide.dir(bytes SIM_DISK_PORT_BYTES)
+    let init_st = S3SiteScanState(
+        next_site: 0u64,
+        floor: 0u64,
+        fail_after_site: script_site,
+        crashed: false,
+        sites: list.new(),
+    )
+    let proxy = task.spawn(
+        tasks,
+        bytes 4194304,
+        S3SiteScanJob(backing, port: take port, state: take init_st),
+        s3_site_scan_run,
+    )
+    let (out, sport) = provide.stdout(bytes 256, None)
+    let markers = task.spawn(tasks, bytes 16384, (d, take sport), s3_markers)
+    let r = provide.random(W2_SEED)
+    let (_, cadence_spec) = journal_crash_cadence(view scenario)
+    let ran = journal_crash_write(d, c, r, tasks, out, scenario, cadence_spec, false)
+    drop(take out)
+    let _ = result.unwrap(task.join(take markers))
+    drop(take d)
+    let st = result.unwrap(task.join(take proxy))
+    let image = sim_disk_unmount(take backing, take server)
+    if option.is_none(script_site) {
+        ran ?=> |e| s3_text(scenario, "sector scan", e)
+    }
+    Ok((take image, take st))
+}
+
+@test
+fn test_s3_sector_images(tasks: Tasks) -> Result[(), String] waits {
+    let scenarios: Inline[String, 3] = ["journal", "journal-rotate", "journal-tail"]
+    let mut seen_first_partial = false
+    let mut seen_later_partial = false
+    let mut seen_straddle_old = false
+    for scenario in scenarios {
+        let initial = s3_init(tasks, scenario)?
+        let (_, scan) = s3_scan_run(tasks, initial, scenario, None)?
+        for entry in scan.sites {
+            let (stopped, st) = s3_scan_run(tasks, initial, scenario, Some(entry.site))?
+            for seed in 0u64 .. 5u64 {
+                let mut crashed = clone(stopped)
+                let mut cut_plan = if seed < 3u64 {
+                    s3_sector_cut_mask(seed, 64u64, 0x5555555555555555u64)
+                } else {
+                    std.sim.world.plan(1000u64 + seed)
+                }
+                std.sim.fs.crash(mut crashed, mut cut_plan)
+                let mut torn: List[std.sim.world.Receipt] = list.new()
+                std.sim.fs.torn_writes(crashed, mut torn)
+                for rec in torn {
+                    if let Torn(tear) = rec.outcome {
+                        let cand = list.len(st_sectors(tear.candidates))
+                        let kept = list.len(st_sectors(tear.kept))
+                        if entry.kind == 0u64 && kept > 0u64 && kept < cand {
+                            seen_first_partial = true
+                        }
+                        if entry.kind == 1u64 && kept > 0u64 && kept < cand {
+                            seen_later_partial = true
+                        }
+                        if entry.kind == 2u64 && kept == 0u64 && cand > 0u64 {
+                            seen_straddle_old = true
+                        }
+                    }
+                }
+                s3_read_phase(tasks, crashed, scenario, st.floor)
+                    ?=> |e| "\(e) at sector site \(entry.site) seed \(seed)"
+            }
+        }
+    }
+    if !seen_first_partial || !seen_later_partial {
+        return Error(
+            "S3 sector_images vacuous: first_partial=\(seen_first_partial) later_partial=\(seen_later_partial) straddle_old=\(seen_straddle_old)",
+        )
+    }
+    Ok(())
+}
+
+@test
+fn test_s3_tail_subsets(tasks: Tasks) -> Result[(), String] waits {
+    let scenario = "journal-tail"
+    let initial = s3_init(tasks, scenario)?
+    let (_, scan) = s3_scan_run(tasks, initial, scenario, None)?
+    let mut wide_fresh = 0u64
+    let mut wide_acked = 0u64
+    for entry in scan.sites {
+        if entry.kind == 2u64 || entry.first_offset % 4096u64 == 0u64 {
+            continue
+        }
+        let (stopped, st) = s3_scan_run(tasks, initial, scenario, Some(entry.site))?
+        let mut probe = clone(stopped)
+        let mut probe_plan = s3_sector_cut_mask(0u64, 64u64, 0u64)
+        std.sim.fs.crash(mut probe, mut probe_plan)
+        let mut torn: List[std.sim.world.Receipt] = list.new()
+        std.sim.fs.torn_writes(probe, mut torn)
+        if list.len(torn) != 1u64 {
+            return Error("S3 tail_subsets site \(entry.site): expected 1 torn receipt, got \(list.len(torn))")
+        }
+        let Torn(tear) = torn[0u64].outcome else {
+            return Error("S3 tail_subsets site \(entry.site): receipt was not Torn")
+        }
+        let sectors = list.len(st_sectors(tear.candidates))
+        if sectors == 0u64 || sectors > 12u64 {
+            return Error("S3 tail_subsets site \(entry.site): unexpected candidate sector count \(sectors)")
+        }
+        if sectors >= 3u64 {
+            if entry.first_offset == 72u64 {
+                wide_fresh += 1u64
+            } else {
+                wide_acked += 1u64
+            }
+        }
+        let total_masks = 1u64 << sectors
+        for mask in 0u64 .. total_masks {
+            s3_tail_one_mask(tasks, scenario, stopped, st.floor, entry.site, sectors, mask)?
+        }
+    }
+    if wide_fresh == 0u64 || wide_acked == 0u64 {
+        return Error("S3 tail_subsets: missing wide group (fresh=\(wide_fresh), acked=\(wide_acked))")
+    }
+    Ok(())
+}
+
+fn s3_tail_one_mask(
+    tasks: Tasks,
+    scenario: String,
+    stopped: std.sim.fs.Fs,
+    floor: u64,
+    site: u64,
+    sectors: u64,
+    mask: u64,
+) -> Result[(), String] waits {
+    let mut crashed = clone(stopped)
+    let mut cut_plan = s3_sector_cut_mask(2u64, sectors, mask)
+    std.sim.fs.crash(mut crashed, mut cut_plan)
+    s3_read_phase(tasks, crashed, scenario, floor)
+        ?=> |e| "\(e) at tail site \(site) mask \(mask)"
+    Ok(())
+}
+
+type S3PendingLate: send {
+    name: String,
+    at: u64,
+    data: Bytes,
+    direct: bool
+}
+
+type S3LateProxyState: send {
+    phase: u64,
+    creation: bool,
+    fails: bool,
+    readable: u64,
+    complete: u64,
+    power_cut: Option[u64],
+    armed: bool,
+    crashed: bool,
+    floor: u64,
+    point: u64,
+    pending: Option[S3PendingLate],
+    is_readable: bool,
+    completed: bool
+}
+
+type S3LateProxyJob: send {
+    backing: Dir,
+    port: core.Served[DirOp],
+    state: S3LateProxyState
+}
+
+fn s3_overlay_bytes(
+    mut buf: Bytes,
+    read_at: u64,
+    room: u64,
+    pending: S3PendingLate,
+) -> u64 {
+    let pend_start = pending.at
+    let pend_end = pending.at + list.len(pending.data)
+    let want_end = read_at + room
+    let orig_len = list.len(buf)
+    let target_end = order.min(want_end, order.max(read_at + orig_len, pend_end))
+    if target_end > read_at + orig_len {
+        let extra = target_end - (read_at + orig_len)
+        list.fill(mut buf, extra, 0u8)
+    }
+    let ov_start = order.max(read_at, pend_start)
+    let ov_end = order.min(read_at + list.len(buf), pend_end)
+    if ov_start < ov_end {
+        for pos in ov_start .. ov_end {
+            let b = pending.data[pos - pend_start]
+            let _ = list.set(mut buf, pos - read_at, b)
+        }
+    }
+    list.len(buf)
+}
+
+fn s3_late_advance(backing: Dir, mut st: S3LateProxyState) waits {
+    if st.phase != 3u64 {
+        return
+    }
+    st.point += 1u64
+    if st.power_cut == Some(st.point) {
+        st.pending = None
+        st.is_readable = false
+        st.crashed = true
+        return
+    }
+    if option.is_none(st.pending) {
+        return
+    }
+    if st.point == st.readable {
+        st.is_readable = true
+    }
+    if st.point == st.complete {
+        assert(st.is_readable)
+        let Some(take pend) = replace(mut st.pending, None) else {
+            return
+        }
+        if !st.fails {
+            let open_mode: core.OpenMode = ReadWrite
+            if let Ok(take opened) = host.open(backing, pend.name, open_mode) {
+                let mut f = take opened
+                let _ = host.write_at(mut f, pend.at, pend.data)
+                let _ = host.sync(mut f)
+                let _ = host.close(take f)
+            }
+        }
+        st.is_readable = false
+        st.completed = true
+    }
+}
+
+fn s3_late_proxy_run(take job: S3LateProxyJob) -> S3LateProxyState waits {
+    let S3LateProxyJob(backing, port: take port, state: take init) = take job
+    let mut s = take port
+    let mut st = take init
+    let mut dirs: Map[u64, Dir] = map.new()
+    let mut files: Map[u64, HostFile] = map.new()
+    let mut meta: Map[u64, S3FileMeta] = map.new()
+    let mut cursors: Map[u64, u64] = map.new()
+    let mut entries_map: Map[u64, HostEntries] = map.new()
+    let mut held_locks: Map[String, bool] = map.new()
+    map.insert(mut dirs, 0u64, backing)
+    let mut next_id = 1u64
+    while let Some(take call) = provide.next(mut s) forever {
+        let op = provide.dir_op(call)
+        if let Released(id) = op {
+            if let Some(info) = map.remove(mut meta, id) {
+                let _ = map.remove(mut held_locks, info.name)
+            }
+            let _ = map.remove(mut cursors, id)
+            if let Some(take f) = map.remove(mut files, id) {
+                let _ = host.close(take f)
+            }
+            if id != 0u64 {
+                let _ = map.remove(mut dirs, id)
+            }
+            let _ = map.remove(mut entries_map, id)
+            continue
+        }
+        if let Open(dir: 0u64, path: plen, ..) = op {
+            let mut raw: Bytes = list.with_capacity(plen)
+            provide.payload(call, 1, mut raw)
+            let path = result.unwrap(string.from_utf8(take raw))
+            if let Some(msg) = string.strip_prefix(path, S3_MARKER_PREFIX) {
+                if msg == "ARM" {
+                    st.armed = true
+                } else if let Some(rest) = string.strip_prefix(msg, "ACK ") {
+                    let version: u64 = result.unwrap(int.parse(rest))
+                    assert(version >= st.floor)
+                    st.floor = version
+                }
+                fd_proxy_reply(mut s, take call, Failed(NotFound))
+                continue
+            }
+        }
+        if st.phase == 3u64 {
+            s3_late_advance(backing, mut st)
+        }
+        if st.crashed {
+            s3_fail_op(mut s, take call, 0u64)
+            continue
+        }
+        match op {
+            Open(dir: did, path: plen, mode) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                match host.open(parent, path, mode) {
+                    Ok(take f) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut files, id, take f)
+                        map.insert(mut cursors, id, 0u64)
+                        map.insert(
+                            mut meta,
+                            id,
+                            S3FileMeta(
+                                name: clone(path),
+                                durable: s3_is_durable(mode),
+                                direct: s3_is_direct(mode),
+                            ),
+                        )
+                        fd_proxy_reply(mut s, take call, File(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take call, Failed(e)),
+                }
+            },
+            OpenDir(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = clone(option.unwrap(map.get(dirs, did)))
+                match host.open_dir(parent, path) {
+                    Ok(child) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut dirs, id, child)
+                        fd_proxy_reply(mut s, take call, Dir(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take call, Failed(e)),
+                }
+            },
+            Mkstemp(dir: did, prefix: plen, room) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let mut name = string.with_capacity(plen + room)
+                string.push(mut name, result.unwrap(string.from_utf8(take raw)))
+                let parent = option.unwrap(map.get(dirs, did))
+                let mut c = take call
+                match host.mkstemp(parent, mut name) {
+                    Ok(take f) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut files, id, take f)
+                        map.insert(mut cursors, id, 0u64)
+                        map.insert(
+                            mut meta,
+                            id,
+                            S3FileMeta(name: clone(name), durable: false, direct: false),
+                        )
+                        let full = string.as_bytes(name)
+                        let _ = provide.fill(mut s, mut c, list.slice(full, plen, list.len(full)))
+                        fd_proxy_reply(mut s, take c, File(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take c, Failed(e)),
+                }
+            },
+            Mkdir(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.mkdir(parent, path) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Stat(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.stat(parent, path) {
+                    Ok(info0) => {
+                        let mut info = info0
+                        if st.is_readable {
+                            if let Some(pend) = view st.pending {
+                                if pend.name == path {
+                                    let pend_end = pend.at + list.len(pend.data)
+                                    if pend_end > info.size {
+                                        info.size = pend_end
+                                    }
+                                }
+                            }
+                        }
+                        Stat(info)
+                    },
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Remove(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.remove(parent, path) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            RemoveTree(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.remove_tree(parent, path) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Rename(dir: did, from: flen, to: tlen) => {
+                let mut fraw: Bytes = list.with_capacity(flen)
+                provide.payload(call, 1, mut fraw)
+                let mut traw: Bytes = list.with_capacity(tlen)
+                provide.payload(call, 2, mut traw)
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.rename(
+                    parent,
+                    result.unwrap(string.from_utf8(take fraw)),
+                    result.unwrap(string.from_utf8(take traw)),
+                ) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            RenameDir(dir: did, from: flen, to: tlen) => {
+                let mut fraw: Bytes = list.with_capacity(flen)
+                provide.payload(call, 1, mut fraw)
+                let mut traw: Bytes = list.with_capacity(tlen)
+                provide.payload(call, 2, mut traw)
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.rename_dir(
+                    parent,
+                    result.unwrap(string.from_utf8(take fraw)),
+                    result.unwrap(string.from_utf8(take traw)),
+                ) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            SyncDir(dir: did) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.sync_dir(parent) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Entries(dir: did, path: plen) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let target: Option[String] = if plen == 0 {
+                    None
+                } else {
+                    let mut raw: Bytes = list.with_capacity(plen)
+                    provide.payload(call, 1, mut raw)
+                    Some(result.unwrap(string.from_utf8(take raw)))
+                }
+                match host.entries(parent, target) {
+                    Ok(take h) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut entries_map, id, take h)
+                        fd_proxy_reply(mut s, take call, Entries(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take call, Failed(e)),
+                }
+            },
+            NextEntries(entries: eid, room) => {
+                let mut h = option.unwrap(map.remove(mut entries_map, eid))
+                let mut buf: Bytes = list.with_capacity(room)
+                let mut c = take call
+                let reply: DirReply = match host.next_entries(mut h, mut buf) {
+                    Ok(n) => {
+                        let _ = provide.fill(mut s, mut c, buf)
+                        Count(n)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut entries_map, eid, take h)
+                fd_proxy_reply(mut s, take c, reply)
+            },
+            Read(file: fid, room) => {
+                let cur: u64 = match map.get(cursors, fid) {
+                    Some(v) => v + 0u64,
+                    None => 0u64,
+                }
+                let info = clone(option.unwrap(map.get(meta, fid)))
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let mut buf: Bytes = list.with_capacity(room)
+                let mut c = take call
+                let reply: DirReply = match host.read(mut f, mut buf) {
+                    Ok(n0) => {
+                        let mut n = n0
+                        if st.is_readable {
+                            if let Some(pend) = view st.pending {
+                                if pend.name == info.name {
+                                    n = s3_overlay_bytes(mut buf, cur, room, pend)
+                                }
+                            }
+                        }
+                        map.insert(mut cursors, fid, cur + n)
+                        let _ = provide.fill(mut s, mut c, buf)
+                        Count(n)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take c, reply)
+            },
+            ReadAt(file: fid, at, room) => {
+                let info = clone(option.unwrap(map.get(meta, fid)))
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let mut buf: Bytes = list.with_capacity(room)
+                let mut c = take call
+                let reply: DirReply = match host.read_at(mut f, at, mut buf) {
+                    Ok(n0) => {
+                        let mut n = n0
+                        if st.is_readable {
+                            if let Some(pend) = view st.pending {
+                                if pend.name == info.name {
+                                    n = s3_overlay_bytes(mut buf, at, room, pend)
+                                }
+                            }
+                        }
+                        let _ = provide.fill(mut s, mut c, buf)
+                        Count(n)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take c, reply)
+            },
+            Write(file: fid, len) => {
+                let mut raw: Bytes = list.with_capacity(len)
+                provide.payload(call, 1, mut raw)
+                let cur: u64 = match map.get(cursors, fid) {
+                    Some(v) => v + 0u64,
+                    None => 0u64,
+                }
+                let info = clone(option.unwrap(map.get(meta, fid)))
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                if st.phase == 1u64 && st.armed && info.durable && s3_is_segment(info.name) {
+                    let eof = match host.stat_file(mut f) {
+                        Ok(si) => si.size,
+                        Error(_) => 0u64,
+                    }
+                    if st.creation == (eof == 0u64) {
+                        st.pending = Some(S3PendingLate(
+                            name: clone(info.name),
+                            at: cur,
+                            data: take raw,
+                            direct: info.direct,
+                        ))
+                        st.crashed = true
+                        map.insert(mut files, fid, take f)
+                        fd_proxy_reply(mut s, take call, WriteFailed(WriteError(written: 0u64, error: Other(125))))
+                        continue
+                    }
+                }
+                let reply: DirReply = match host.write(mut f, raw) {
+                    Ok(()) => {
+                        map.insert(mut cursors, fid, cur + len)
+                        Done
+                    },
+                    Error(e) => WriteFailed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            WriteAt(file: fid, at, len) => {
+                let mut raw: Bytes = list.with_capacity(len)
+                provide.payload(call, 2, mut raw)
+                let info = clone(option.unwrap(map.get(meta, fid)))
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                if st.phase == 1u64 && st.armed && info.durable && s3_is_segment(info.name) {
+                    let eof = match host.stat_file(mut f) {
+                        Ok(si) => si.size,
+                        Error(_) => 0u64,
+                    }
+                    if st.creation == (eof == 0u64) {
+                        st.pending = Some(S3PendingLate(
+                            name: clone(info.name),
+                            at,
+                            data: take raw,
+                            direct: info.direct,
+                        ))
+                        st.crashed = true
+                        map.insert(mut files, fid, take f)
+                        fd_proxy_reply(mut s, take call, WriteFailed(WriteError(written: 0u64, error: Other(125))))
+                        continue
+                    }
+                }
+                let reply: DirReply = match host.write_at(mut f, at, raw) {
+                    Ok(()) => Done,
+                    Error(e) => WriteFailed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            ZeroAt(file: fid, at, len) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.zero_at(mut f, at, len) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            StatFile(file: fid) => {
+                let info = clone(option.unwrap(map.get(meta, fid)))
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.stat_file(mut f) {
+                    Ok(si0) => {
+                        let mut si = si0
+                        if st.is_readable {
+                            if let Some(pend) = view st.pending {
+                                if pend.name == info.name {
+                                    let pend_end = pend.at + list.len(pend.data)
+                                    if pend_end > si.size {
+                                        si.size = pend_end
+                                    }
+                                }
+                            }
+                        }
+                        Stat(si)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Sync(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.sync(mut f) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            TryLock(file: fid) => {
+                let info = clone(option.unwrap(map.get(meta, fid)))
+                let blocked_by_pending = if let Some(pend) = view st.pending {
+                    st.phase == 3u64 && pend.name == info.name
+                } else {
+                    false
+                }
+                if blocked_by_pending || map.contains(held_locks, info.name) {
+                    fd_proxy_reply(mut s, take call, Locked(false))
+                    continue
+                }
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.try_lock(mut f) {
+                    Ok(held) => {
+                        if held {
+                            map.insert(mut held_locks, clone(info.name), true)
+                        }
+                        Locked(held)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            TryLockShared(file: fid) => {
+                let info = clone(option.unwrap(map.get(meta, fid)))
+                let blocked_by_pending = if let Some(pend) = view st.pending {
+                    st.phase == 3u64 && pend.name == info.name
+                } else {
+                    false
+                }
+                if blocked_by_pending {
+                    fd_proxy_reply(mut s, take call, Locked(false))
+                    continue
+                }
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.try_lock_shared(mut f) {
+                    Ok(held) => Locked(held),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Unlock(file: fid) => {
+                let info = clone(option.unwrap(map.get(meta, fid)))
+                let _ = map.remove(mut held_locks, info.name)
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.unlock(mut f) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Close(file: fid) => {
+                if let Some(info) = map.remove(mut meta, fid) {
+                    let _ = map.remove(mut held_locks, info.name)
+                }
+                let _ = map.remove(mut cursors, fid)
+                let reply: DirReply = match map.remove(mut files, fid) {
+                    Some(take f) => match host.close(take f) {
+                        Ok(()) => Done,
+                        Error(e) => Failed(e),
+                    },
+                    None => Done,
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            ZeroExtension(dir: did) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.zero_extension(parent) {
+                    Ok(v) => ZeroExtensionSupported(v),
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            DirWindowsBacked(dir: did) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.dir_windows_backed(parent) {
+                    Ok(v) => WindowsBacked(v),
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            _ => fd_proxy_reply(mut s, take call, Failed(Other(125))),
+        }
+    }
+    take st
+}
+
+fn s3_late_clock_pump(take hand: ClockHand) waits {
+    let mut held = take hand
+    loop forever {
+        let Some(due) = clock.idle_armed(mut held) else {
+            return
+        }
+        clock.advance_to(mut held, due)
+    }
+}
+
+fn s3_late_run_scenario(
+    tasks: Tasks,
+    scenario: String,
+    creation: bool,
+    fails: bool,
+    follow: bool,
+    genesis: bool,
+) -> Result[(), String] waits {
+    let initial = if genesis {
+        std.sim.fs.new()
+    } else {
+        s3_init(tasks, scenario)?
+    }
+    let (c1, h1) = provide.clock(0, 1)
+    let mut p1_init = S3LateProxyState(
+        phase: 1u64,
+        creation,
+        fails,
+        readable: 1u64,
+        complete: 2u64,
+        power_cut: None,
+        armed: false,
+        crashed: false,
+        floor: 0u64,
+        point: 0u64,
+        pending: None,
+        is_readable: false,
+        completed: false,
+    )
+    let (b1, s1) = w2_mount(tasks, c1, clone(initial), std.sim.world.plan(42), S3_ROOM, None)
+    let (d1, port1) = provide.dir(bytes SIM_DISK_PORT_BYTES)
+    let proxy1 = task.spawn(
+        tasks,
+        bytes 4194304,
+        S3LateProxyJob(backing: b1, port: take port1, state: take p1_init),
+        s3_late_proxy_run,
+    )
+    let (out1, sp1) = provide.stdout(bytes 256, None)
+    let mk1 = task.spawn(tasks, bytes 16384, (d1, take sp1), s3_markers)
+    let r1 = provide.random(W2_SEED)
+    let ran1 = if genesis {
+        journal_late_genesis(d1, c1, r1, tasks, out1)
+    } else {
+        journal_late_write(d1, c1, r1, tasks, out1, scenario == "late-cut")
+    }
+    drop(take out1)
+    let _ = result.unwrap(task.join(take mk1))
+    drop(take d1)
+    let st1 = result.unwrap(task.join(take proxy1))
+    let post_write = sim_disk_unmount(take b1, take s1)
+    drop(take h1)
+    match take ran1 {
+        Error(Io(_)) | Error(Poisoned(_)) => (),
+        Ok(()) => return Error("S3 \(scenario): phase 1 did not fail with held write"),
+        Error(e) => return Error(s3_text(scenario, "late phase 1", e)),
+    }
+    let Some(take held_write) = clone(st1.pending) else {
+        return Error("S3 \(scenario): phase 1 held no pending write")
+    }
+    let (_, st_cnt) = s3_late_phase3(
+        tasks,
+        post_write,
+        held_write,
+        st1.floor,
+        creation,
+        fails,
+        follow,
+        genesis,
+        1u64,
+        2u64,
+        None,
+    )?
+    let points = st_cnt.point
+    if points < 2u64 {
+        return Error("S3 \(scenario): expected >= 2 late points, got \(points)")
+    }
+    let (c2, h2) = provide.clock(0, 2)
+    let r2 = provide.random(W2_SEED)
+    for readable in 1u64 .. points + 1u64 {
+        let mut comp_count = 2u64
+        if readable + 1u64 == points + 1u64 {
+            comp_count = 1u64
+        }
+        for ci in 0u64 .. comp_count {
+            let complete = if ci == 0u64 { readable + 1u64 } else { points + 1u64 }
+            let total_pc = (points + 2u64) - readable + 1u64
+            for offset in 0u64 .. total_pc {
+                let pc_val = readable + offset
+                let power_cut: Option[u64] = if pc_val <= points + 1u64 {
+                    Some(pc_val)
+                } else {
+                    None
+                }
+                let sched_task = task.spawn(
+                    tasks,
+                    bytes 33554432,
+                    S3LateSchedJob(
+                        tasks,
+                        c2,
+                        r2,
+                        scenario: clone(scenario),
+                        post_write: clone(post_write),
+                        held_write: clone(held_write),
+                        floor: st1.floor,
+                        creation,
+                        fails,
+                        follow,
+                        genesis,
+                        readable,
+                        complete,
+                        power_cut,
+                    ),
+                    s3_late_one_schedule_task,
+                )
+                result.unwrap(task.join(take sched_task))?
+            }
+        }
+    }
+    drop(take h2)
+    Ok(())
+}
+
+type S3LateSchedJob: send {
+    tasks: Tasks,
+    c2: Clock,
+    r2: Random,
+    scenario: String,
+    post_write: std.sim.fs.Fs,
+    held_write: S3PendingLate,
+    floor: u64,
+    creation: bool,
+    fails: bool,
+    follow: bool,
+    genesis: bool,
+    readable: u64,
+    complete: u64,
+    power_cut: Option[u64]
+}
+
+fn s3_late_one_schedule_task(take job: S3LateSchedJob) -> Result[(), String] waits {
+    let S3LateSchedJob(
+        tasks,
+        c2,
+        r2,
+        scenario: take scenario,
+        post_write: take post_write,
+        held_write: take held_write,
+        floor,
+        creation,
+        fails,
+        follow,
+        genesis,
+        readable,
+        complete,
+        power_cut,
+    ) = take job
+    s3_late_one_schedule(
+        tasks,
+        c2,
+        r2,
+        take scenario,
+        post_write,
+        held_write,
+        floor,
+        creation,
+        fails,
+        follow,
+        genesis,
+        readable,
+        complete,
+        power_cut,
+    )
+}
+
+fn s3_late_one_schedule(
+    tasks: Tasks,
+    c2: Clock,
+    r2: Random,
+    scenario: String,
+    post_write: std.sim.fs.Fs,
+    held_write: S3PendingLate,
+    floor: u64,
+    creation: bool,
+    fails: bool,
+    follow: bool,
+    genesis: bool,
+    readable: u64,
+    complete: u64,
+    power_cut: Option[u64],
+) -> Result[(), String] waits {
+    let (img3, st3) = s3_late_phase3(
+        tasks,
+        post_write,
+        held_write,
+        floor,
+        creation,
+        fails,
+        follow,
+        genesis,
+        readable,
+        complete,
+        power_cut,
+    ) ?=> |e| "\(e) at \(readable):\(complete)"
+    let (d2, s2) = w2_mount(
+        tasks,
+        c2,
+        csim_persist(img3, false),
+        std.sim.world.plan(2),
+        8388608u64,
+        None,
+    )
+    let ok = journal_late_read(d2, c2, r2, tasks, st3.floor)
+    let _ = sim_disk_unmount(take d2, take s2)
+    match take ok {
+        Ok(true) => Ok(()),
+        Ok(false) => Error(
+            "S3 \(scenario) read failed at \(readable):\(complete) floor=\(st3.floor)",
+        ),
+        Error(e) => Error(
+            "S3 \(scenario) read error \(csim_error_name(e)) at \(readable):\(complete)",
+        ),
+    }
+}
+
+fn s3_late_phase3(
+    tasks: Tasks,
+    post_write: std.sim.fs.Fs,
+    held: S3PendingLate,
+    floor: u64,
+    creation: bool,
+    fails: bool,
+    follow: bool,
+    genesis: bool,
+    readable: u64,
+    complete: u64,
+    power_cut: Option[u64],
+) -> Result[(std.sim.fs.Fs, S3LateProxyState), String] waits {
+    let (c, hand) = provide.clock(0, 3)
+    let (b, s) = w2_mount(tasks, c, clone(post_write), std.sim.world.plan(43), 8388608u64, None)
+    let (d, port) = provide.dir(bytes SIM_DISK_PORT_BYTES)
+    let init_st = S3LateProxyState(
+        phase: 3u64,
+        creation,
+        fails,
+        readable,
+        complete,
+        power_cut,
+        armed: false,
+        crashed: false,
+        floor,
+        point: 0u64,
+        pending: Some(clone(held)),
+        is_readable: false,
+        completed: false,
+    )
+    let proxy = task.spawn(
+        tasks,
+        bytes 2097152,
+        S3LateProxyJob(backing: b, port: take port, state: take init_st),
+        s3_late_proxy_run,
+    )
+    let (out, sp) = provide.stdout(bytes 256, None)
+    let mk = task.spawn(tasks, bytes 16384, (d, take sp), s3_markers)
+    let mut pump = task.spawn(tasks, bytes 16384, take hand, s3_late_clock_pump)
+    let r = provide.random(W2_SEED)
+    let ran = if follow {
+        journal_late_follow(d, c, out)
+    } else {
+        journal_late_owner(d, c, r, tasks, out, genesis)
+    }
+    drop(take out)
+    let _ = result.unwrap(task.join(take mk))
+    drop(take d)
+    let st = result.unwrap(task.join(take proxy))
+    let img = sim_disk_unmount(take b, take s)
+    task.cancel(mut pump)
+    let _ = task.join(take pump)
+    match take ran {
+        Ok(()) | Error(Io(_)) | Error(Poisoned(_)) => Ok((take img, take st)),
+        Error(e) => Error("S3 late phase 3 returned \(csim_error_name(e))"),
+    }
+}
+
+@test
+fn test_s3_late_group(tasks: Tasks) -> Result[(), String] waits {
+    s3_late_run_scenario(tasks, "late-group", false, false, false, false)
+}
+
+@test
+fn test_s3_late_group_failed(tasks: Tasks) -> Result[(), String] waits {
+    s3_late_run_scenario(tasks, "late-group-failed", false, true, false, false)
+}
+
+@test
+fn test_s3_late_follow(tasks: Tasks) -> Result[(), String] waits {
+    s3_late_run_scenario(tasks, "late-follow", false, false, true, false)
+}
+
+@test
+fn test_s3_late_follow_failed(tasks: Tasks) -> Result[(), String] waits {
+    s3_late_run_scenario(tasks, "late-follow-failed", false, true, true, false)
+}
+
+@test
+fn test_s3_late_cut(tasks: Tasks) -> Result[(), String] waits {
+    s3_late_run_scenario(tasks, "late-cut", true, false, false, false)
+}
+
+@test
+fn test_s3_late_genesis(tasks: Tasks) -> Result[(), String] waits {
+    s3_late_run_scenario(tasks, "late-genesis", true, false, false, true)
+}

@@ -1,0 +1,1193 @@
+// S3 journal crash-cut, named I/O failure, fork-image, orphan-end, sync-count,
+// and sector-tear laws over std.sim.fs.
+
+const S3_ROOM: u64 = 16777216
+
+const S3_MARKER_PREFIX: String = "s3-law-"
+
+type S3PoisonKind: key =
+    S3PoisonSegment
+    | S3PoisonEnd
+    | S3PoisonPack
+    | S3PoisonWrite
+    | S3PoisonCut
+
+type S3Mode: key =
+    S3Plain
+    | S3Split
+    | S3Short
+    | S3Poison(S3PoisonKind)
+    | S3Fork(u64)
+    | S3OrphanEnd
+    | S3OrphanEndRecoverySync
+    | S3SyncCount
+
+type S3FileMeta {
+    name: String,
+    durable: bool,
+    direct: bool
+}
+
+type S3ProxyState: send {
+    phase: u64,
+    mode: S3Mode,
+    cut: Option[u64],
+    armed: bool,
+    crashed: bool,
+    floor: u64,
+    failed_syncs: u64,
+    split_syncs: u64,
+    short_syncs: u64,
+    segment_syncs: u64,
+    end_opens: u64,
+    end_syncs: u64,
+    other_syncs: u64,
+    fork_synced: bool,
+    orphan_path: Option[String],
+    events: u64,
+    intercepted: bool
+}
+
+type S3ProxyJob: send {
+    backing: Dir,
+    port: core.Served[DirOp],
+    state: S3ProxyState
+}
+
+fn s3_is_segment(name: String) -> bool {
+    string.starts_with(name, "j-") && !string.ends_with(name, ".end")
+}
+
+fn s3_is_end(name: String) -> bool {
+    string.starts_with(name, "j-") && string.ends_with(name, ".end")
+}
+
+fn s3_is_durable(mode: OpenMode) -> bool {
+    match mode {
+        Durable | Direct => true,
+        _ => false,
+    }
+}
+
+fn s3_is_direct(mode: OpenMode) -> bool {
+    match mode {
+        Direct => true,
+        _ => false,
+    }
+}
+
+fn s3_text(scenario: String, what: String, e: Error) -> String {
+    "S3 \(scenario) \(what) returned \(csim_error_name(e))"
+}
+
+fn s3_fail_op(mut s: core.Served[DirOp], take call: Call[DirOp], written: u64) {
+    let reply: DirReply = match provide.dir_op(call) {
+        Write(..) | WriteAt(..) => WriteFailed(WriteError(written, error: Other(125))),
+        _ => Failed(Other(125)),
+    }
+    fd_proxy_reply(mut s, take call, reply)
+}
+
+fn s3_is_mutating(op: DirOp) -> bool {
+    match op {
+        Write(..)
+        | WriteAt(..)
+        | ZeroAt(..)
+        | Sync(..)
+        | SyncDir(..)
+        | Rename(..)
+        | RenameDir(..)
+        | Remove(..)
+        | RemoveTree(..) => true,
+        Open(mode: CreateNew, ..) | Mkstemp(..) | Mkdir(..) => true,
+        _ => false,
+    }
+}
+
+// Checks the FORK frame fields (parent=0? branch=1, forked_at=2, name="beta",
+// watermark next_stamp=18) matching store_crash_staged.rs::fork_frame_start.
+fn s3_fork_frame_start(frames: Bytes) -> Option[u64] {
+    let mut offset = 0u64
+    let total = list.len(frames)
+    while total - offset >= 16 forever {
+        let kind: u16 = list.word_le(frames, offset)
+        let len: u64 = format.read_le(frames, offset + 4, 4)
+        if offset + 16 + len > total {
+            return None
+        }
+        if kind == 19u16 {
+            assert(frames[offset + 2] == 1u8 && frames[offset + 3] == 0u8)
+            assert(len == 30u64)
+            assert(format.read_le(frames, offset + 16, 8) == 1u64)
+            assert(format.read_le(frames, offset + 24, 8) == 2u64)
+            assert(format.read_le(frames, offset + 32, 2) == 4u64)
+            assert(list.slice(frames, offset + 34, offset + 38) == b"beta")
+            assert(format.read_le(frames, offset + 38, 8) == 18u64)
+            return Some(offset)
+        }
+        offset += 16 + len
+    }
+    None
+}
+
+fn s3_markers(take job: (Dir, core.Served[StreamOp])) waits {
+    let (d, take port) = take job
+    let mut stream = take port
+    while let Some(take call) = provide.next(mut stream) forever {
+        let Write(len: n) = provide.stream_op(call)
+        let mut raw: Bytes = list.with_capacity(n)
+        provide.payload(call, 0, mut raw)
+        let message = result.unwrap(string.from_utf8(take raw))
+        let Error(NotFound) = host.open(d, "\(S3_MARKER_PREFIX)\(message)", Read) else {
+            fail("S3 marker lost")
+        }
+        result.unwrap(provide.reply(mut stream, take call, provide.stream_reply(Done)))
+    }
+}
+
+fn s3_handle_marker(mut st: S3ProxyState, msg: String) {
+    if msg == "ARM" {
+        st.armed = true
+    } else if msg == "SCHEDULE" || msg == "CHILD RETURNED" || msg == "DONE" {
+        ()
+    } else if let Some(rest) = string.strip_prefix(msg, "ACK ") {
+        let version: u64 = result.unwrap(int.parse(rest))
+        if let S3Fork(_) = st.mode {
+            if version == 3u64 {
+                assert(st.fork_synced)
+            }
+        }
+        assert(version >= st.floor)
+        st.floor = version
+    }
+}
+
+fn s3_count_sync(mut st: S3ProxyState, name: String) {
+    if st.phase == 1 && st.armed {
+        if s3_is_end(name) {
+            st.end_syncs += 1
+        } else if s3_is_segment(name) {
+            st.segment_syncs += 1
+        } else {
+            st.other_syncs += 1
+        }
+    }
+}
+
+fn s3_poison_matches(kind: S3PoisonKind, name: String) -> bool {
+    match kind {
+        S3PoisonSegment | S3PoisonCut => s3_is_segment(name),
+        S3PoisonEnd => s3_is_end(name),
+        S3PoisonPack => string.starts_with(name, "p-"),
+        S3PoisonWrite => false,
+    }
+}
+
+fn s3_check_sync_failure(mut st: S3ProxyState, name: String) -> bool {
+    if st.phase != 1 || !st.armed {
+        return false
+    }
+    if st.mode == S3Short && s3_is_segment(name) {
+        assert(st.failed_syncs == 0)
+        st.short_syncs += 1
+        return false
+    }
+    match st.mode {
+        S3Poison(kind) => s3_poison_matches(kind, name),
+        S3Split if s3_is_segment(name) && !st.crashed => {
+            st.split_syncs += 1
+            st.split_syncs == 2
+        },
+        _ => false,
+    }
+}
+
+fn s3_proxy_run(take job: S3ProxyJob) -> S3ProxyState waits {
+    let S3ProxyJob(backing, port: take port, state: take init_state) = take job
+    let mut s = take port
+    let mut st = take init_state
+    let mut dirs: Map[u64, Dir] = map.new()
+    let mut files: Map[u64, HostFile] = map.new()
+    let mut meta: Map[u64, S3FileMeta] = map.new()
+    let mut entries_map: Map[u64, HostEntries] = map.new()
+    map.insert(mut dirs, 0u64, backing)
+    let mut next_id = 1u64
+    while let Some(take call) = provide.next(mut s) forever {
+        let op = provide.dir_op(call)
+        if let Released(id) = op {
+            let _ = map.remove(mut meta, id)
+            if let Some(take f) = map.remove(mut files, id) {
+                let _ = host.close(take f)
+            }
+            if id != 0u64 {
+                let _ = map.remove(mut dirs, id)
+            }
+            let _ = map.remove(mut entries_map, id)
+            continue
+        }
+        if let Open(dir: 0u64, path: plen, ..) = op {
+            let mut raw: Bytes = list.with_capacity(plen)
+            provide.payload(call, 1, mut raw)
+            let path = result.unwrap(string.from_utf8(take raw))
+            if let Some(msg) = string.strip_prefix(path, S3_MARKER_PREFIX) {
+                s3_handle_marker(mut st, msg)
+                fd_proxy_reply(mut s, take call, Failed(NotFound))
+                continue
+            }
+        }
+        if st.crashed {
+            s3_fail_op(mut s, take call, 0u64)
+            continue
+        }
+        if st.phase == 1 && s3_is_mutating(op) {
+            if let Some(target) = st.cut {
+                if st.events == target {
+                    st.crashed = true
+                    st.intercepted = true
+                    s3_fail_op(mut s, take call, 0u64)
+                    continue
+                }
+            }
+            st.events += 1
+        }
+        match op {
+            Open(dir: did, path: plen, mode) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                if st.phase == 1 && st.armed && s3_is_end(path) {
+                    st.end_opens += 1
+                }
+                let parent = option.unwrap(map.get(dirs, did))
+                match host.open(parent, path, mode) {
+                    Ok(take f) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut files, id, take f)
+                        map.insert(
+                            mut meta,
+                            id,
+                            S3FileMeta(
+                                name: clone(path),
+                                durable: s3_is_durable(mode),
+                                direct: s3_is_direct(mode),
+                            ),
+                        )
+                        fd_proxy_reply(mut s, take call, File(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take call, Failed(e)),
+                }
+            },
+            OpenDir(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = clone(option.unwrap(map.get(dirs, did)))
+                match host.open_dir(parent, path) {
+                    Ok(child) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut dirs, id, child)
+                        fd_proxy_reply(mut s, take call, Dir(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take call, Failed(e)),
+                }
+            },
+            Mkstemp(dir: did, prefix: plen, room) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let mut name = string.with_capacity(plen + room)
+                string.push(mut name, result.unwrap(string.from_utf8(take raw)))
+                let parent = option.unwrap(map.get(dirs, did))
+                let mut c = take call
+                match host.mkstemp(parent, mut name) {
+                    Ok(take f) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut files, id, take f)
+                        map.insert(
+                            mut meta,
+                            id,
+                            S3FileMeta(name: clone(name), durable: false, direct: false),
+                        )
+                        let full = string.as_bytes(name)
+                        let _ = provide.fill(mut s, mut c, list.slice(full, plen, list.len(full)))
+                        fd_proxy_reply(mut s, take c, File(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take c, Failed(e)),
+                }
+            },
+            Mkdir(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.mkdir(parent, path) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Stat(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.stat(parent, path) {
+                    Ok(info) => Stat(info),
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Remove(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.remove(parent, path) {
+                    Ok(()) => {
+                        if st.phase == 3
+                            && st.mode == S3OrphanEndRecoverySync
+                            && st.failed_syncs == 0
+                            && st.orphan_path == Some(path) {
+                            st.armed = true
+                        }
+                        Done
+                    },
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            RemoveTree(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.remove_tree(parent, path) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Rename(dir: did, from: flen, to: tlen) => {
+                let mut fraw: Bytes = list.with_capacity(flen)
+                provide.payload(call, 1, mut fraw)
+                let mut traw: Bytes = list.with_capacity(tlen)
+                provide.payload(call, 2, mut traw)
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.rename(
+                    parent,
+                    result.unwrap(string.from_utf8(take fraw)),
+                    result.unwrap(string.from_utf8(take traw)),
+                ) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            RenameDir(dir: did, from: flen, to: tlen) => {
+                let mut fraw: Bytes = list.with_capacity(flen)
+                provide.payload(call, 1, mut fraw)
+                let mut traw: Bytes = list.with_capacity(tlen)
+                provide.payload(call, 2, mut traw)
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.rename_dir(
+                    parent,
+                    result.unwrap(string.from_utf8(take fraw)),
+                    result.unwrap(string.from_utf8(take traw)),
+                ) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            SyncDir(dir: did) => {
+                if st.phase == 3 && st.armed && st.mode == S3OrphanEndRecoverySync {
+                    st.armed = false
+                    st.failed_syncs += 1
+                    fd_proxy_reply(mut s, take call, Failed(Other(125)))
+                    continue
+                }
+                if st.phase == 1 && st.armed {
+                    st.other_syncs += 1
+                }
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.sync_dir(parent) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Entries(dir: did, path: plen) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let target: Option[String] = if plen == 0 {
+                    None
+                } else {
+                    let mut raw: Bytes = list.with_capacity(plen)
+                    provide.payload(call, 1, mut raw)
+                    Some(result.unwrap(string.from_utf8(take raw)))
+                }
+                match host.entries(parent, target) {
+                    Ok(take h) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut entries_map, id, take h)
+                        fd_proxy_reply(mut s, take call, Entries(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take call, Failed(e)),
+                }
+            },
+            NextEntries(entries: eid, room) => {
+                let mut h = option.unwrap(map.remove(mut entries_map, eid))
+                let mut buf: Bytes = list.with_capacity(room)
+                let mut c = take call
+                let reply: DirReply = match host.next_entries(mut h, mut buf) {
+                    Ok(n) => {
+                        let _ = provide.fill(mut s, mut c, buf)
+                        Count(n)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut entries_map, eid, take h)
+                fd_proxy_reply(mut s, take c, reply)
+            },
+            Read(file: fid, room) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let mut buf: Bytes = list.with_capacity(room)
+                let mut c = take call
+                let reply: DirReply = match host.read(mut f, mut buf) {
+                    Ok(n) => {
+                        let _ = provide.fill(mut s, mut c, buf)
+                        Count(n)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take c, reply)
+            },
+            ReadAt(file: fid, at, room) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let mut buf: Bytes = list.with_capacity(room)
+                let mut c = take call
+                let reply: DirReply = match host.read_at(mut f, at, mut buf) {
+                    Ok(n) => {
+                        let _ = provide.fill(mut s, mut c, buf)
+                        Count(n)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take c, reply)
+            },
+            Write(file: fid, len) => {
+                let mut raw: Bytes = list.with_capacity(len)
+                provide.payload(call, 1, mut raw)
+                let info = clone(option.unwrap(map.get(meta, fid)))
+                let reply = s3_proxy_write(
+                    backing,
+                    mut st,
+                    mut files,
+                    fid,
+                    info,
+                    None,
+                    raw,
+                )
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            WriteAt(file: fid, at, len) => {
+                let mut raw: Bytes = list.with_capacity(len)
+                provide.payload(call, 2, mut raw)
+                let info = clone(option.unwrap(map.get(meta, fid)))
+                let reply = s3_proxy_write(
+                    backing,
+                    mut st,
+                    mut files,
+                    fid,
+                    info,
+                    Some(at),
+                    raw,
+                )
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            ZeroAt(file: fid, at, len) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let info = clone(option.unwrap(map.get(meta, fid)))
+                let reply: DirReply = match host.zero_at(mut f, at, len) {
+                    Ok(()) => {
+                        if info.durable {
+                            s3_count_sync(mut st, info.name)
+                        }
+                        Done
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            StatFile(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.stat_file(mut f) {
+                    Ok(info) => Stat(info),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Sync(file: fid) => {
+                let info = clone(option.unwrap(map.get(meta, fid)))
+                s3_count_sync(mut st, info.name)
+                if s3_check_sync_failure(mut st, info.name) {
+                    st.failed_syncs += 1
+                    assert(st.failed_syncs == 1)
+                    fd_proxy_reply(mut s, take call, Failed(Other(125)))
+                    continue
+                }
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.sync(mut f) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            TryLock(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.try_lock(mut f) {
+                    Ok(held) => Locked(held),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            TryLockShared(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.try_lock_shared(mut f) {
+                    Ok(held) => Locked(held),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Unlock(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.unlock(mut f) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Close(file: fid) => {
+                let _ = map.remove(mut meta, fid)
+                let reply: DirReply = match map.remove(mut files, fid) {
+                    Some(take f) => match host.close(take f) {
+                        Ok(()) => Done,
+                        Error(e) => Failed(e),
+                    },
+                    None => Done,
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            ZeroExtension(dir: did) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.zero_extension(parent) {
+                    Ok(v) => ZeroExtensionSupported(v),
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            DirWindowsBacked(dir: did) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.dir_windows_backed(parent) {
+                    Ok(v) => WindowsBacked(v),
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            _ => fd_proxy_reply(mut s, take call, Failed(Other(125))),
+        }
+    }
+    take st
+}
+
+fn s3_proxy_write(
+    backing: Dir,
+    mut st: S3ProxyState,
+    mut files: Map[u64, HostFile],
+    fid: u64,
+    info: S3FileMeta,
+    offset: Option[u64],
+    raw: Bytes,
+) -> DirReply waits {
+    let len = list.len(raw)
+    if st.phase == 1 && st.armed && st.mode == S3Poison(S3PoisonWrite) && s3_is_segment(info.name) {
+        st.failed_syncs += 1
+        assert(st.failed_syncs == 1)
+        return WriteFailed(WriteError(written: 0u64, error: Other(125)))
+    }
+    if st.mode == S3OrphanEnd && st.phase == 3 && s3_is_segment(info.name) {
+        let mut f = option.unwrap(map.remove(mut files, fid))
+        let prefix = list.slice(raw, 0, order.min(len, 24u64))
+        let _ = match offset {
+            Some(at) => host.write_at(mut f, at, prefix),
+            None => host.write(mut f, prefix),
+        }
+        let _ = host.sync(mut f)
+        let _ = host.sync_dir(backing)
+        map.insert(mut files, fid, take f)
+        st.crashed = true
+        return WriteFailed(WriteError(written: 0u64, error: Other(125)))
+    }
+    if st.phase == 1
+        && st.armed
+        && st.mode == S3Short
+        && s3_is_segment(info.name)
+        && st.short_syncs == 1 {
+        st.failed_syncs += 1
+        assert(st.failed_syncs == 1)
+        let prefix = if info.direct { 512u64 } else { 7u64 }
+        assert(len > prefix)
+        let mut f = option.unwrap(map.remove(mut files, fid))
+        let _ = match offset {
+            Some(at) => host.write_at(mut f, at, list.slice(raw, 0, prefix)),
+            None => host.write(mut f, list.slice(raw, 0, prefix)),
+        }
+        map.insert(mut files, fid, take f)
+        return WriteFailed(WriteError(written: prefix, error: Other(125)))
+    }
+    if info.durable && s3_is_segment(info.name) && s3_check_sync_failure(mut st, info.name) {
+        s3_count_sync(mut st, info.name)
+        st.failed_syncs += 1
+        assert(st.failed_syncs == 1)
+        if st.mode == S3Split {
+            let mut f = option.unwrap(map.remove(mut files, fid))
+            let prefix = if info.direct { 512u64 } else { 7u64 }
+            let slice = list.slice(raw, 0, order.min(len, prefix))
+            let _ = match offset {
+                Some(at) => host.write_at(mut f, at, slice),
+                None => host.write(mut f, slice),
+            }
+            let _ = host.sync(mut f)
+            map.insert(mut files, fid, take f)
+        }
+        return WriteFailed(WriteError(written: 0u64, error: Other(125)))
+    }
+    if info.durable && s3_is_end(info.name) && s3_check_sync_failure(mut st, info.name) {
+        s3_count_sync(mut st, info.name)
+        st.failed_syncs += 1
+        assert(st.failed_syncs == 1)
+        return WriteFailed(WriteError(written: 0u64, error: Other(125)))
+    }
+    if let S3Fork(image) = st.mode {
+        if st.phase == 1 && !st.fork_synced && s3_is_segment(info.name) {
+            let mut check_bytes = clone(raw)
+            let mut fork_at: Option[u64] = None
+            if let Some(at) = offset {
+                if at >= 72u64 {
+                    fork_at = s3_fork_frame_start(check_bytes)
+                }
+            }
+            if let Some(start) = fork_at {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                if image == 3u64 {
+                    let torn = list.slice(raw, 0, start + 7u64)
+                    let _ = match offset {
+                        Some(at) => host.write_at(mut f, at, torn),
+                        None => host.write(mut f, torn),
+                    }
+                    let _ = host.sync(mut f)
+                    map.insert(mut files, fid, take f)
+                    st.crashed = true
+                    return WriteFailed(WriteError(written: 0u64, error: Other(125)))
+                }
+                if image == 2u64 || image == 4u64 {
+                    let _ = match offset {
+                        Some(at) => host.write_at(mut f, at, raw),
+                        None => host.write(mut f, raw),
+                    }
+                    let _ = host.sync(mut f)
+                    map.insert(mut files, fid, take f)
+                    if image == 4u64 {
+                        let end_name = "\(info.name).end"
+                        let mut ef = result.unwrap(host.open(backing, end_name, Write))
+                        let _ = host.write(mut ef, b"bad END")
+                        let _ = host.sync(mut ef)
+                        let _ = host.close(take ef)
+                    }
+                    st.crashed = true
+                    return WriteFailed(WriteError(written: 0u64, error: Other(125)))
+                }
+                let _ = match offset {
+                    Some(at) => host.write_at(mut f, at, raw),
+                    None => host.write(mut f, raw),
+                }
+                let _ = host.sync(mut f)
+                map.insert(mut files, fid, take f)
+                st.fork_synced = true
+                st.floor = 3u64
+                if image == 1u64 {
+                    st.crashed = true
+                    return WriteFailed(WriteError(written: 0u64, error: Other(125)))
+                }
+                if info.durable {
+                    s3_count_sync(mut st, info.name)
+                }
+                return Done
+            }
+        }
+    }
+    let mut f = option.unwrap(map.remove(mut files, fid))
+    let wrote = match offset {
+        Some(at) => host.write_at(mut f, at, raw),
+        None => host.write(mut f, raw),
+    }
+    let reply: DirReply = match take wrote {
+        Ok(()) => {
+            if info.durable {
+                s3_count_sync(mut st, info.name)
+                let orphan_mode = st.mode == S3OrphanEnd || st.mode == S3OrphanEndRecoverySync
+                if orphan_mode && st.phase == 1 && s3_is_end(info.name) {
+                    let _ = host.sync(mut f)
+                    if let Some(seg) = string.strip_suffix(info.name, ".end") {
+                        let _ = host.remove(backing, seg)
+                    }
+                    let _ = host.sync_dir(backing)
+                    st.orphan_path = Some(clone(info.name))
+                    st.crashed = true
+                }
+            }
+            Done
+        },
+        Error(e) => WriteFailed(e),
+    }
+    map.insert(mut files, fid, take f)
+    reply
+}
+
+fn s3_blank_state(phase: u64, mode: S3Mode, cut: Option[u64]) -> S3ProxyState {
+    S3ProxyState(
+        phase,
+        mode,
+        cut,
+        armed: false,
+        crashed: false,
+        floor: 0u64,
+        failed_syncs: 0u64,
+        split_syncs: 0u64,
+        short_syncs: 0u64,
+        segment_syncs: 0u64,
+        end_opens: 0u64,
+        end_syncs: 0u64,
+        other_syncs: 0u64,
+        fork_synced: false,
+        orphan_path: None,
+        events: 0u64,
+        intercepted: false,
+    )
+}
+
+fn s3_init(tasks: Tasks, scenario: String) -> Result[std.sim.fs.Fs, String] waits {
+    let (c, _) = provide.clock(0, 0)
+    let (d, server) = w2_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), S3_ROOM, None)
+    let r = provide.random(W2_SEED)
+    let ran: Result[(), String] = if scenario == "journal-keyed" {
+        let mut db = open(tasks, d, c, r, claim_crash_opening(true)) ?=> |e| s3_text(scenario, "init open", e)
+        let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())
+            ?=> |e| s3_text(scenario, "init table", e)
+        close(take db) ?=> |e| s3_text(scenario, "init close", e)
+        Ok(())
+    } else {
+        let mut db = open_funded(tasks, d, c, r, journal_crash_options())
+            ?=> |e| s3_text(scenario, "init open", e)
+        let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())
+            ?=> |e| s3_text(scenario, "init table", e)
+        if scenario == "orphan-end" || scenario == "orphan-end-recovery-sync" {
+            let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())
+                ?=> |e| s3_text(scenario, "init lookup", e)
+            let Committed(
+                done,
+            ) = run(
+                mut db,
+                None,
+                t,
+                fn(mut tx: Tx, call_env: Table[u64, u64]) -> Result[(), Error] {
+                    put(mut tx, call_env, 0, 10)
+                },
+            ) ?=> |e| s3_text(scenario, "init put", e) else {
+                return Error("S3 orphan-end init did not commit")
+            }
+            durable(mut db, done.ticket) ?=> |e| s3_text(scenario, "init durable", e)
+        }
+        close(take db) ?=> |e| s3_text(scenario, "init close", e)
+        Ok(())
+    }
+    let image = sim_disk_unmount(take d, take server)
+    ran?
+    Ok(take image)
+}
+
+fn s3_write_phase(
+    tasks: Tasks,
+    initial: std.sim.fs.Fs,
+    raw_scenario: String,
+    mode: S3Mode,
+    cut: Option[u64],
+) -> Result[(std.sim.fs.Fs, S3ProxyState, bool), String] waits {
+    let (c, hand0) = provide.clock(0, 1)
+    let mut keeper: Option[(Task[()], Task[()])] = if raw_scenario == "journal-place-idle" {
+        let sleeper = task.spawn(
+            tasks,
+            bytes 0,
+            (c, 1000000000u64),
+            fn(take wait_for: (Clock, u64)) waits {
+                host.sleep_until(wait_for.0, wait_for.1)
+            },
+        )
+        let guard = task.spawn(
+            tasks,
+            bytes 0,
+            take hand0,
+            fn(take h0: ClockHand) waits {
+                let mut h = take h0
+                let _ = clock.idle(mut h)
+            },
+        )
+        Some((take sleeper, take guard))
+    } else {
+        drop(take hand0)
+        None
+    }
+    let (backing, server) = w2_mount(tasks, c, clone(initial), std.sim.world.plan(42), S3_ROOM, None)
+    let (d, port) = provide.dir(bytes SIM_DISK_PORT_BYTES)
+    let proxy = task.spawn(
+        tasks,
+        bytes 4194304,
+        S3ProxyJob(backing, port: take port, state: s3_blank_state(1u64, mode, cut)),
+        s3_proxy_run,
+    )
+    let (out, sport) = provide.stdout(bytes 256, None)
+    let markers = task.spawn(tasks, bytes 16384, (d, take sport), s3_markers)
+    let r = provide.random(W2_SEED)
+    let (scenario, cadence_spec) = journal_crash_cadence(view raw_scenario)
+    let ran = if scenario == "journal-keyed" {
+        claim_crash_phase(d, c, r, tasks, out, "write", 0u64)
+    } else if scenario == "orphan-end" || scenario == "orphan-end-recovery-sync" {
+        match open_funded(tasks, d, c, r, journal_crash_options()) {
+            Error(Io(Other(125))) => Ok(()),
+            Error(take e) => Error(take e),
+            Ok(take opened) => {
+                let mut db = take opened
+                allow_unverified_teardown(mut db)
+                let _ = close(take db)
+                Error(Missing("orphan-end did not fail"))
+            },
+        }
+    } else {
+        journal_crash_write(d, c, r, tasks, out, scenario, cadence_spec, false)
+    }
+    let acked = match take ran {
+        Ok(()) => true,
+        Error(Io(e)) | Error(Poisoned(e)) if option.is_some(cut) || mode != S3Plain => {
+            let _ = e
+            false
+        },
+        Error(e) => {
+            if let Some((take s_task, take g_task)) = take keeper {
+                let mut st_task = take s_task
+                let mut gt_task = take g_task
+                task.cancel(mut gt_task)
+                let _ = task.join(take gt_task)
+                task.cancel(mut st_task)
+                let _ = task.join(take st_task)
+            }
+            drop(take out)
+            let _ = task.join(take markers)
+            drop(take d)
+            let _ = task.join(take proxy)
+            let _ = sim_disk_unmount(take backing, take server)
+            return Error(s3_text(raw_scenario, "write", e))
+        },
+    }
+    if let Some((take s_task, take g_task)) = take keeper {
+        let mut st_task = take s_task
+        let mut gt_task = take g_task
+        task.cancel(mut gt_task)
+        let _ = task.join(take gt_task)
+        task.cancel(mut st_task)
+        let _ = task.join(take st_task)
+    }
+    drop(take out)
+    let _ = result.unwrap(task.join(take markers))
+    drop(take d)
+    let st = result.unwrap(task.join(take proxy))
+    let image = sim_disk_unmount(take backing, take server)
+    Ok((take image, take st, acked))
+}
+
+fn s3_read_phase(
+    tasks: Tasks,
+    image: std.sim.fs.Fs,
+    raw_scenario: String,
+    floor: u64,
+) -> Result[(), String] waits {
+    let (c, _) = provide.clock(0, 2)
+    let (d, server) = w2_mount(tasks, c, clone(image), std.sim.world.plan(2), S3_ROOM, None)
+    let r = provide.random(W2_SEED)
+    let (scenario, _) = journal_crash_cadence(view raw_scenario)
+    let ran: Result[(), String] = if scenario == "journal-keyed" {
+        let (out, sport) = provide.stdout(bytes 256, None)
+        let markers = task.spawn(tasks, bytes 16384, (d, take sport), s3_markers)
+        let res = claim_crash_phase(d, c, r, tasks, out, "read", floor)
+        drop(take out)
+        let _ = task.join(take markers)
+        match take res {
+            Ok(()) => Ok(()),
+            Error(e) => Error(s3_text(raw_scenario, "read", e)),
+        }
+    } else {
+        match journal_crash_read(d, c, r, tasks, floor, scenario) {
+            Ok(true) => Ok(()),
+            Ok(false) => Error("S3 \(raw_scenario) read: recovered store violated prefix (floor \(floor))"),
+            Error(e) => Error(s3_text(raw_scenario, "read", e)),
+        }
+    }
+    let _ = sim_disk_unmount(take d, take server)
+    ran
+}
+
+fn s3_sweep(tasks: Tasks, scenario: String, mode: S3Mode) -> Result[(), String] waits {
+    let initial = s3_init(tasks, scenario)?
+    let (uncut_img, uncut_st, uncut_acked) = s3_write_phase(tasks, initial, scenario, mode, None)?
+    if !uncut_acked {
+        return Error("S3 \(scenario): uncut write did not acknowledge")
+    }
+    if mode == S3Split && (uncut_st.failed_syncs != 1 || uncut_st.floor != 2) {
+        return Error("S3 \(scenario): uncut split sync_fail=\(uncut_st.failed_syncs) floor=\(uncut_st.floor)")
+    }
+    let total = uncut_st.events
+    if total == 0 {
+        return Error("S3 \(scenario): uncut write emitted zero mutating ops")
+    }
+    s3_read_phase(tasks, csim_persist(uncut_img, false), scenario, uncut_st.floor)?
+    for k in 0u64 .. total + 1u64 {
+        let (img, st, acked) = s3_write_phase(tasks, initial, scenario, mode, Some(k))?
+        if k == total && !acked && !st.intercepted {
+            return Error("S3 \(scenario): past-end cut \(k) neither intercepted nor acked")
+        }
+        if mode == S3Split && st.failed_syncs > 0 && (st.floor != 2 || !acked) {
+            return Error("S3 \(scenario) cut \(k): split did not settle A durable and B failed")
+        }
+        s3_read_phase(tasks, csim_persist(img, false), scenario, st.floor)
+            ?=> |e| "\(e) after cut \(k)"
+    }
+    Ok(())
+}
+
+fn s3_single_failure(tasks: Tasks, scenario: String, mode: S3Mode) -> Result[(), String] waits {
+    let initial = s3_init(tasks, scenario)?
+    let (img, st, acked) = s3_write_phase(tasks, initial, scenario, mode, None)?
+    if !acked {
+        return Error("S3 \(scenario): failure scenario did not exit cleanly")
+    }
+    if st.failed_syncs != 1 {
+        return Error("S3 \(scenario): expected 1 injected failure, got \(st.failed_syncs)")
+    }
+    if mode == S3Short && st.floor != 2 {
+        return Error("S3 \(scenario): expected floor 2 after short write, got \(st.floor)")
+    }
+    s3_read_phase(tasks, csim_persist(img, false), scenario, st.floor)
+}
+
+fn s3_fork_image_case(tasks: Tasks, scenario: String, image_kind: u64) -> Result[(), String] waits {
+    let initial = s3_init(tasks, scenario)?
+    let (img, st, _) = s3_write_phase(tasks, initial, scenario, S3Fork(image_kind), None)?
+    if !st.crashed {
+        return Error("S3 \(scenario): write phase did not trigger fork crash")
+    }
+    let floor = if image_kind == 1u64 { 3u64 } else { 2u64 }
+    s3_read_phase(tasks, csim_persist(img, false), scenario, floor)
+}
+
+fn s3_orphan_case(tasks: Tasks, recovery_sync: bool) -> Result[(), String] waits {
+    let scenario = if recovery_sync { "orphan-end-recovery-sync" } else { "orphan-end" }
+    let mode = if recovery_sync { S3OrphanEndRecoverySync } else { S3OrphanEnd }
+    let initial = s3_init(tasks, scenario)?
+    let (img1, st1, acked1) = s3_write_phase(tasks, initial, scenario, mode, None)?
+    if !acked1 || !st1.crashed || option.is_none(st1.orphan_path) {
+        return Error("S3 \(scenario): phase 1 did not crash on orphan END")
+    }
+    let after1 = csim_persist(img1, false)
+    let (c, _) = provide.clock(0, 3)
+    let (backing, server) = w2_mount(tasks, c, clone(after1), std.sim.world.plan(43), S3_ROOM, None)
+    let (d, port) = provide.dir(bytes SIM_DISK_PORT_BYTES)
+    let mut p3_init = s3_blank_state(3u64, mode, None)
+    p3_init.orphan_path = clone(st1.orphan_path)
+    let proxy = task.spawn(
+        tasks,
+        bytes 4194304,
+        S3ProxyJob(backing, port: take port, state: take p3_init),
+        s3_proxy_run,
+    )
+    let r = provide.random(W2_SEED)
+    if recovery_sync {
+        let mut opts = journal_crash_options()
+        opts.create = false
+        match open_funded(tasks, d, c, r, opts) {
+            Error(Io(Other(125))) => (),
+            Ok(take opened) => {
+                let mut db = take opened
+                let _ = close(take db)
+                return Error("S3 orphan-end-recovery-sync: phase 3 open succeeded unexpectedly (orphan=\(option.is_some(st1.orphan_path)))")
+            },
+            Error(e) => return Error("S3 orphan-end-recovery-sync: phase 3 open returned \(csim_error_name(e))"),
+        }
+        match journal_crash_read(d, c, r, tasks, 2u64, "orphan-end") {
+            Ok(true) => (),
+            Ok(false) => return Error("S3 orphan-end-recovery-sync: retry read returned false"),
+            Error(e) => return Error("S3 orphan-end-recovery-sync: retry read returned \(csim_error_name(e))"),
+        }
+    } else {
+        match open_funded(tasks, d, c, r, journal_crash_options()) {
+            Error(Io(Other(125))) => (),
+            _ => return Error("S3 orphan-end phase 3 did not fail with Other(125)"),
+        }
+    }
+    drop(take d)
+    let st3 = result.unwrap(task.join(take proxy))
+    let img3 = sim_disk_unmount(take backing, take server)
+    if recovery_sync {
+        if st3.failed_syncs != 1 {
+            return Error("S3 orphan-end-recovery-sync: expected 1 sync_dir failure, got \(st3.failed_syncs)")
+        }
+        return Ok(())
+    }
+    if !st3.crashed {
+        return Error("S3 orphan-end phase 3 did not crash on successor write")
+    }
+    s3_read_phase(tasks, csim_persist(img3, false), "orphan-end", 2u64)
+}
+
+@test
+fn test_s3_cuts_journal(tasks: Tasks) -> Result[(), String] waits {
+    s3_sweep(tasks, "journal", S3Plain)
+}
+
+@test
+fn test_s3_cuts_journal_group(tasks: Tasks) -> Result[(), String] waits {
+    s3_sweep(tasks, "journal-group", S3Plain)
+}
+
+@test
+fn test_s3_cuts_journal_rotate(tasks: Tasks) -> Result[(), String] waits {
+    s3_sweep(tasks, "journal-rotate", S3Plain)
+}
+
+@test
+fn test_s3_cuts_journal_place_split(tasks: Tasks) -> Result[(), String] waits {
+    s3_sweep(tasks, "journal-place-split", S3Split)
+}
+
+@test
+fn test_s3_cuts_journal_place_idle(tasks: Tasks) -> Result[(), String] waits {
+    s3_sweep(tasks, "journal-place-idle", S3Plain)
+}
+
+@test
+fn test_s3_cuts_journal_fork(tasks: Tasks) -> Result[(), String] waits {
+    s3_sweep(tasks, "journal-fork", S3Fork(0u64))
+}
+
+@test
+fn test_s3_cuts_journal_tail(tasks: Tasks) -> Result[(), String] waits {
+    s3_sweep(tasks, "journal-tail", S3Plain)
+}
+
+@test
+fn test_s3_cuts_journal_keyed(tasks: Tasks) -> Result[(), String] waits {
+    s3_sweep(tasks, "journal-keyed", S3Plain)
+}
+
+@test
+fn test_s3_cuts_journal_group_cadence(tasks: Tasks) -> Result[(), String] waits {
+    s3_sweep(tasks, "journal-group-cadence", S3Plain)
+}
+
+@test
+fn test_s3_cuts_journal_rotate_cadence(tasks: Tasks) -> Result[(), String] waits {
+    s3_sweep(tasks, "journal-rotate-cadence", S3Plain)
+}
+
+@test
+fn test_s3_orphan_end(tasks: Tasks) -> Result[(), String] waits {
+    s3_orphan_case(tasks, false)
+}
+
+@test
+fn test_s3_orphan_end_recovery_sync(tasks: Tasks) -> Result[(), String] waits {
+    s3_orphan_case(tasks, true)
+}
+
+@test
+fn test_s3_journal_fork_ack_cut(tasks: Tasks) -> Result[(), String] waits {
+    s3_fork_image_case(tasks, "journal-fork-ack-cut", 1u64)
+}
+
+@test
+fn test_s3_journal_fork_complete(tasks: Tasks) -> Result[(), String] waits {
+    s3_fork_image_case(tasks, "journal-fork-complete", 2u64)
+}
+
+@test
+fn test_s3_journal_fork_torn(tasks: Tasks) -> Result[(), String] waits {
+    s3_fork_image_case(tasks, "journal-fork-torn", 3u64)
+}
+
+@test
+fn test_s3_journal_fork_bad_end(tasks: Tasks) -> Result[(), String] waits {
+    s3_fork_image_case(tasks, "journal-fork-bad-end", 4u64)
+}
+
+@test
+fn test_s3_poison_segment(tasks: Tasks) -> Result[(), String] waits {
+    s3_single_failure(tasks, "poison-segment", S3Poison(S3PoisonSegment))
+}
+
+@test
+fn test_s3_poison_end(tasks: Tasks) -> Result[(), String] waits {
+    s3_single_failure(tasks, "poison-end", S3Poison(S3PoisonEnd))
+}
+
+@test
+fn test_s3_poison_pack(tasks: Tasks) -> Result[(), String] waits {
+    s3_single_failure(tasks, "poison-pack", S3Poison(S3PoisonPack))
+}
+
+@test
+fn test_s3_poison_write(tasks: Tasks) -> Result[(), String] waits {
+    s3_single_failure(tasks, "poison-write", S3Poison(S3PoisonWrite))
+}
+
+@test
+fn test_s3_poison_cut(tasks: Tasks) -> Result[(), String] waits {
+    s3_single_failure(tasks, "poison-cut", S3Poison(S3PoisonCut))
+}
+
+@test
+fn test_s3_journal_place_short(tasks: Tasks) -> Result[(), String] waits {
+    s3_single_failure(tasks, "journal-place-short", S3Short)
+}
+
+@test
+fn test_s3_journal_sync_count(tasks: Tasks) -> Result[(), String] waits {
+    let initial = s3_init(tasks, "journal-sync-count")?
+    let (img, st, acked) = s3_write_phase(tasks, initial, "journal-sync-count", S3SyncCount, None)?
+    if !acked {
+        return Error("S3 journal-sync-count: write did not finish")
+    }
+    if st.end_opens != 0 || st.end_syncs != 1 || st.segment_syncs != 1 || st.other_syncs != 0 {
+        return Error(
+            "S3 journal-sync-count: got \(st.end_opens) \(st.end_syncs) \(st.segment_syncs) \(st.other_syncs), want 0 1 1 0",
+        )
+    }
+    s3_read_phase(tasks, csim_persist(img, false), "journal-sync-count", st.floor)
+}
