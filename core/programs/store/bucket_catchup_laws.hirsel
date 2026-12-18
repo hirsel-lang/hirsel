@@ -45,12 +45,8 @@ fn bucket_catchup_ship(
     Ok(digest)
 }
 
-fn bucket_catchup_setup_ev6(
-    mut writer: Db,
-) -> Result[(Table[u64, u64], Table[u64, EvOne], Bytes), DeployError] waits {
-    let mut old = deploy_result(declare(writer, Migrate))?
-    let (orgs, users) = deploy_result(rd_rows_before(mut old))?
-    let mut initial = deploy_result(finish_migration(writer, take old))?
+fn bucket_catchup_activate(mut writer: Db, take dec: Declare) -> Result[Bytes, DeployError] waits {
+    let mut initial = deploy_result(finish_migration(writer, take dec))?
     let description = install_fixture_bytes(32, 65)
     deploy_result(stage_activation(
         mut initial,
@@ -65,6 +61,15 @@ fn bucket_catchup_setup_ev6(
         ActivationSelection(activation: 1, generation: [0; 32], recipe: [0; 32]),
     ))?
     deploy_result(install_bound_activation(mut writer, take initial, 1, description))?
+    Ok(take description)
+}
+
+fn bucket_catchup_setup_ev6(
+    mut writer: Db,
+) -> Result[(Table[u64, u64], Table[u64, EvOne], Bytes), DeployError] waits {
+    let mut old = deploy_result(declare(writer, Migrate))?
+    let (orgs, users) = deploy_result(rd_rows_before(mut old))?
+    let description = bucket_catchup_activate(mut writer, take old)?
     deploy_result(ev_put(mut writer, orgs, 1, 100))?
     let Committed(
         _,
@@ -208,7 +213,92 @@ fn bucket_test_se_r5b_prepared_catchup_and_install(
     let sim = s3.bucket.start(tasks, c, s3.bucket.spec(7301))
     let outcome = bucket_se_r5b_catchup_law(d, c, r, tasks, sim)
     let _ = bucket_law_finish(take sim)
-    outcome
+    outcome?
+    let sequences = s3.bucket.start(tasks, c, s3.bucket.spec(7304))
+    let installed = bucket_seq_conversion(d, c, r, tasks, sequences)
+    let _ = bucket_law_finish(take sequences)
+    installed
+}
+
+fn bucket_seq_conversion(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    sim: s3.bucket.Bucket,
+) -> Result[(), DeployError] waits {
+    let scratch = disk_test_directory(d)
+    let mut writer = bucket_catchup_open(sim, tasks, c, r, 1, true, 2)?
+    let mut dec = deploy_result(declare(writer, Migrate))?
+    let old = deploy_result(seq_old(mut dec))?
+    let prices = deploy_result(ev4_named(mut dec, "prices"))?
+    let description = bucket_catchup_activate(mut writer, take dec)?
+    deploy_result(seq_price_populate(mut writer, old, prices))?
+    let before = snapshot(writer)
+    let attempt = install_fixture_bytes(16, 47)
+    let exported = export_copy(begin_export_copy(mut writer, scratch, clone(attempt), 1)?)?
+    let mut options = disk_crash_options("install")
+    options.resident_limit = bucket_catchup_target().resident_limit
+    let mut source = open_export_funded(exported.dir, c, attempt, options)?
+    let mut plan = deploy_result(declare_export(source))?
+    let target = deploy_result(seq_converted(mut plan))?
+    let mut staged = deploy_result(finish_export_declaration(
+        source,
+        take plan,
+        install_fixture_bytes(32, 4),
+    ))?
+    let digest = bucket_catchup_ship(mut writer, mut source, staged, exported.dir)?
+    deploy_result(seq_late(mut writer, old, prices))?
+    ev6_round(mut writer, scratch, exported.dir, attempt, mut source, mut staged, 4)?
+    deploy_result(seq_erase_last(mut writer, old))?
+    ev6_round(mut writer, scratch, exported.dir, attempt, mut source, mut staged, 1)?
+    let expected = version(snapshot(writer)) + 1
+    let installed = perform_bound_cutover(
+        mut writer,
+        Cutover(attempt: take attempt, digest, deadline: 0xffffffffffffffffu64),
+        1,
+        description,
+        std.codec.of_bytes(),
+        prepared_release_witness,
+        [66; 32],
+        fn() -> bool {
+            true
+        },
+    )?
+    assert(installed == expected && lcu_no_import_pin(writer))
+    let rd = deploy_result(reader(writer))?
+    let Some(prior) = deploy_result(seq_get(rd, before, old, 4))? else {
+        fail("lost the old Bucket sequence snapshot")
+    }
+    assert(prior.a == 4 && prior.b == 5)
+    deploy_result(seq_check_counter(rd, before, old, 17))?
+    deploy_result(check_rewrite_observers(
+        rd,
+        before,
+        snapshot(writer),
+        old.rows.id,
+        target.rows.rows.id,
+    ))?
+    deploy_result(close(take writer))?
+    let mut reopened = bucket_catchup_open(sim, tasks, c, r, 2, false, 2)?
+    assert(lcu_no_import_pin(reopened))
+    let converted = deploy_result(bind_declaration(mut reopened, Open, seq_converted))?
+    assert(
+        converted.rows.rows.id == target.rows.rows.id
+            && converted.by_price.id == target.by_price.id,
+    )
+    deploy_result(seq_price_check(mut reopened, converted, old, false))?
+    deploy_result(close(take reopened))?
+    let mut continued = bucket_catchup_open(sim, tasks, c, r, 3, false, 2)?
+    let current = deploy_result(bind_declaration(mut continued, Open, seq_converted))?
+    let read = deploy_result(reader(continued))?
+    let at = snapshot(continued)
+    deploy_result(seq_check_counter(read, at, current.rows, 19))?
+    let Some(row) = deploy_result(seq_get(read, at, current.rows, 18))? else {
+        fail("lost the first post-upgrade Bucket sequence allocation")
+    }
+    assert(row.a == 18 && row.b == 19 && row.c == 118)
+    deploy_result(close(take continued))
 }
 
 // SE-R5b law 2: Multiple checkpoints + active reclaim under retain=1 mid-catch-up,

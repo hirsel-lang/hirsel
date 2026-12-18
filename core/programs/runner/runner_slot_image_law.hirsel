@@ -893,7 +893,16 @@ fn seq_shorthand_row(collection: u8, id: u64, value: Option[u64]) -> Row {
     Row(slot: 0u16, key: image_law_key(collection, Some(id)), value: take row_value)
 }
 
-fn image_law_seq_shorthand(clock: Clock, random: Random) -> Result[(), String] waits {
+type SeqImageCut {
+    db: store.Db,
+    before: store.Snapshot,
+    original: store.SeqTable[u64],
+    converted: store.SeqTable[String],
+    released: u64,
+    client: Client,
+}
+
+fn image_law_seq_shorthand(clock: Clock, random: Random) -> Result[SeqImageCut, String] waits {
     let (take opened, take h) = image_law_db(clock, random)
     let mut db = take opened
     let (_, journal_id) = store.seq_table_identity(h.journal)
@@ -918,13 +927,10 @@ fn image_law_seq_shorthand(clock: Clock, random: Random) -> Result[(), String] w
         newest: None,
         subs: subscriptions(),
     )
-    image_law_expect(
-        at_base(mut board, 1u64, 1u32, clone(key), list.new()),
-        list.new(),
-        None,
-        true,
-        "seq_slot/seq_answer empty initial image",
-    )?
+    let mut client = Client(caches: list.new(), last: list.new())
+    let initial = at_base(mut board, 1u64, 1u32, clone(key), list.new())
+    image_law_expect(initial, list.new(), None, true, "seq_slot/seq_answer empty initial image")?
+    assert(apply(mut client, take initial))
     let written: Inline[u64, 4] = [81u64, 23u64, 12u64, 77u64]
     for value in written {
         image_law_write(mut db, h, AppendJournal(value))
@@ -932,13 +938,9 @@ fn image_law_seq_shorthand(clock: Clock, random: Random) -> Result[(), String] w
     let mut want: List[Row] = list.new()
     list.push(mut want, seq_shorthand_row(collection, 1u64, Some(23u64)))
     list.push(mut want, seq_shorthand_row(collection, 2u64, Some(12u64)))
-    image_law_expect(
-        image_law_one(image_law_cover_round(mut board, db)),
-        want,
-        None,
-        false,
-        "seq_answer append cover diff",
-    )?
+    let appended = image_law_one(image_law_cover_round(mut board, db))
+    image_law_expect(appended, want, None, false, "seq_answer append cover diff")?
+    assert(apply(mut client, take appended))
     image_law_expect(
         at_base(mut board, 2u64, 1u32, clone(key), list.new()),
         want,
@@ -951,14 +953,18 @@ fn image_law_seq_shorthand(clock: Clock, random: Random) -> Result[(), String] w
     want = list.new()
     list.push(mut want, seq_shorthand_row(collection, 1u64, Some(99u64)))
     list.push(mut want, seq_shorthand_row(collection, 2u64, None))
-    image_law_expect(
-        image_law_one(image_law_cover_round(mut board, db)),
-        want,
-        None,
-        false,
-        "seq_answer replacement and deletion diff",
-    )?
+    let edited = image_law_one(image_law_cover_round(mut board, db))
+    image_law_expect(edited, want, None, false, "seq_answer replacement and deletion diff")?
+    assert(apply(mut client, take edited))
     let old = store.snapshot(db)
+    let last = store.version(old)
+    assert(list.len(client.last) == 1 && client.last[0] == (1u64, last))
+    let held = option.unwrap(cached(client, 1, 1))
+    assert(map.len(client.caches[held].rows) == 1)
+    assert(
+        option.unwrap(map.get(client.caches[held].rows, image_law_key(collection, Some(1))))
+            == image_law_number(99),
+    )
     let mut dec = result.unwrap(store.declare(db, Migrate))
     let _ = result.unwrap(image_law_tables(mut dec))
     result
@@ -982,18 +988,28 @@ fn image_law_seq_shorthand(clock: Clock, random: Random) -> Result[(), String] w
         fail("could not plan the sequence incarnation reset")
     }
     let mut fenced = Fenced(sessions: map.new())
+    let released = store.version(newest)
     let owes = install_staged(mut board, mut fenced, take newest, take plans)
-    assert(list.len(owes.rows) == 1 && map.len(fenced.sessions) == 1)
-    if let Reset(_) = owes.rows[0].body {} else {
-        fail("sequence subscriber received row changes across incarnations")
-    }
-    result.unwrap(store.close(take db))
-    Ok(())
+    assert(map.len(fenced.sessions) == 1 && map.contains(fenced.sessions, 1))
+    let reset = image_law_one(owe_rows(take owes))
+    assert(
+        owe_is_reset(reset) && reset.session == 1 && reset.version == released && released > last,
+    )
+    assert(apply(mut client, take reset) && option.is_none(cached(client, 1, 1)))
+    Ok(SeqImageCut(
+        db: take db,
+        before: take old,
+        original: clone(h.journal),
+        converted: take journal,
+        released,
+        client: take client,
+    ))
 }
 
 fn image_law_cases(clock: Clock, random: Random) -> Result[(), String] waits {
     image_law_sequence(clock, random)?
-    image_law_seq_shorthand(clock, random)?
+    let SeqImageCut(db: take db, ..) = image_law_seq_shorthand(clock, random)?
+    result.unwrap(store.close(take db))
     image_law_groups(clock, random)?
     image_law_cover_only(clock, random)?
     image_law_resize(clock, random)?
@@ -1006,9 +1022,141 @@ fn test_slot_images(clock: Clock, random: Random) -> Result[(), String] waits {
     image_law_cases(clock, random)
 }
 
+fn converted_journal(rows: store.SeqTable[String]) -> store.SeqTable[String] {
+    clone(rows)
+}
+
+fn converted_image(
+    _tx: store.Tx,
+    rows: store.SeqTable[String],
+    take _arg: (),
+) -> Result[Answer[()], Capacity] {
+    seq_answer("journal", rows, Unbounded, Unbounded)
+}
+
+fn converted_place(mut r: Registry[(), store.SeqTable[String]]) -> Result[(), RegisterError] {
+    query(mut r, converted_image, seq_slot("journal", converted_journal)?, 131072, DEFAULT_STEPS)
+}
+
+fn seq_publication(to: PublisherPost, events: Receiver[WireEvent]) -> Result[Owe, String] waits {
+    let (asked, rounds): (Sender[Latest[RoundAt]], Receiver[Latest[RoundAt]]) = channel.new(1)
+    result.unwrap(send_input(to, RoomRounds(take asked)))
+    let _ = result.unwrap(channel.receive(rounds))
+    let Ok(take event) = channel.try_receive(events) else {
+        return Error("missing sequence publication")
+    }
+    if let Ok(_) = channel.try_receive(events) {
+        return Error("unexpected extra sequence publication")
+    }
+    slot_law_content(slot_law_update(take event)?)
+}
+
+fn converted_row(collection: u8, id: u64, text: String) -> Row {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of_string(), mut raw, text))
+    Row(slot: 0, key: image_law_key(collection, Some(id)), value: Some(take raw))
+}
+
 @test
-fn test_seq_slot_and_answer(clock: Clock, random: Random) -> Result[(), String] waits {
-    image_law_seq_shorthand(clock, random)
+fn test_seq_slot_and_answer(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let SeqImageCut(
+        db: take opened,
+        before: take before,
+        original: take original,
+        converted: take converted,
+        released,
+        client: take prior,
+    ) = image_law_seq_shorthand(clock, random)?
+    let mut db = take opened
+    let mut client = take prior
+    let (_, id) = store.seq_table_identity(converted)
+    let (_, retired) = store.seq_table_identity(original)
+    assert(id != retired)
+    let collection: u8 = int.truncate(id)
+    let reg = result.unwrap(placed(converted_place, 1048576))
+    let key = {
+        let entry = view reg.t.exported[0]
+        entry_key(
+            entry.described.identity,
+            entry.args_fp,
+            entry.result_fp,
+            entry.described.recovery,
+        )
+    }
+    let (
+        take to,
+        take publishing,
+    ) = result
+        .unwrap(start_publisher(
+        db,
+        true,
+        take reg,
+        arc.new(clone(converted)),
+        result.unwrap(mailbox(8, RowsOnly)),
+        tasks,
+        8388608,
+        None,
+        None,
+    ))
+    let (port, events): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(8)
+    let session = join_as(to, wire_port(take port), None)
+    assert(session != 0)
+    result.unwrap(send_input(to, Subscribed(session, 3, law_caller(session), take key, list.new())))
+    let complete = seq_publication(to, events)?
+    assert(complete.version == released && complete.session == session)
+    let mut want: List[Row] = list.new()
+    list.push(mut want, converted_row(collection, 0, "row 81"))
+    list.push(mut want, converted_row(collection, 1, "row 99"))
+    list.push(mut want, converted_row(collection, 3, "row 77"))
+    image_law_expect(complete, want, None, true, "fresh converted journal image")?
+    assert(apply(mut client, take complete))
+    let slot = option.unwrap(cached(client, session, 3))
+    assert(map.len(client.caches[slot].rows) == 3)
+    let Committed(
+        done,
+    ) = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        store.copy_env(converted),
+        fn(mut tx, journal) -> Result[u64, store.Error] {
+            store.put_next(mut tx, journal, "new row")
+        },
+    )) else {
+        fail("converted sequence append refused")
+    }
+    assert(done.value == 4)
+    result.unwrap(store.durable(mut db, done.ticket))
+    let after = store.snapshot(db)
+    let published = store.version(after)
+    result.unwrap(send_input(to, Released(durable_release(RowsAt(take after), no_owed()))))
+    let delta = seq_publication(to, events)?
+    assert(delta.version == published && published > released && delta.session == session)
+    let fresh = converted_row(collection, 4, "new row")
+    let mut addition: List[Row] = list.new()
+    list.push(mut addition, take fresh)
+    image_law_expect(delta, addition, None, false, "first converted sequence allocation")?
+    assert(apply(mut client, take delta))
+    let current = option.unwrap(cached(client, session, 3))
+    list.push(mut want, converted_row(collection, 4, "new row"))
+    assert(map.len(client.caches[current].rows) == list.len(want))
+    for row in want {
+        assert(
+            option.unwrap(map.get(client.caches[current].rows, row.key))
+                == option.unwrap(clone(row.value)),
+        )
+    }
+    let rd = result.unwrap(store.reader(db))
+    assert(result.unwrap(store.seq_get(rd, before, original, 1)) == Some(99u64))
+    assert(result.unwrap(store.seq_get(rd, before, original, 4)) == None)
+    result.unwrap(send_input(to, Halt))
+    result.unwrap(task.join(take publishing))
+    result.unwrap(store.close(take db))
+    Ok(())
 }
 
 pub fn law_slot_images(clock: Clock, random: Random) -> bool waits {
