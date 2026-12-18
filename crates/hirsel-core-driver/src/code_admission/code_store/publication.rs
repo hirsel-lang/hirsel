@@ -5,6 +5,7 @@ mod archive_laws;
 pub(super) mod builtin_laws;
 pub(super) mod callback_laws;
 pub(super) mod launch_laws;
+pub(super) mod precedence_laws;
 mod shortcut_laws;
 
 use super::*;

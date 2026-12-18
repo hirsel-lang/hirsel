@@ -160,6 +160,7 @@ fn m1_hashes_every_frame() {
 fn m2_requires_exact_closure() {
     publication::exact_inventory();
     let harness = Harness::new(LARGE);
+    publication::precedence_laws::precedence(&harness);
     let fixture = Fixture::leaf();
     for kind in [ObjectKind::Body, ObjectKind::Group] {
         let error = failure(harness.run(limits(), &NativeSemantics, |peer| {
@@ -318,6 +319,7 @@ fn m5_requires_coherent_identities_and_signatures() {
         matches!(error, AdmissionError::Conflict(ref id) if **id == identity("f")),
         "M5 one address per full identity: {error:?}"
     );
+    publication::precedence_laws::conflict(&fixture);
 
     let mut fixture = Fixture::new("entry");
     let f = fixture.body("f", "(u64)", "", "return");
@@ -329,6 +331,7 @@ fn m5_requires_coherent_identities_and_signatures() {
         matches!(error, AdmissionError::Conflict(ref id) if **id == identity("f")),
         "M5 slot ABI agrees with target: {error:?}"
     );
+    publication::precedence_laws::conflict(&fixture);
 }
 
 fn annex(fixture: &Fixture, row: BodyRef) -> Annex {
