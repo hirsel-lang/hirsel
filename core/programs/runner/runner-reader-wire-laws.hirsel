@@ -390,3 +390,101 @@ fn test_reader_hint(
     let _ = s3.bucket.finish(take s)
     Ok(())
 }
+
+// Decide head operations immediately. Fetching two entries keeps fresh in flight
+// while the holder publishes a newer head.
+@test
+fn test_bounded_stale_slow_head(real: Clock, rnd: Random, tasks: Tasks) waits {
+    let mut spec = s3.bucket.spec(70)
+    spec
+        .cut = Some(s3.sim.Cut(
+        after: int.U64_MAX,
+        apply: false,
+        spare: Addr(ip: V4(127, 0, 0, 2), port: 8080),
+    ))
+    spec.latency_ns = 20000000
+    for method in ["GET", "PUT"] {
+        list.push(
+            mut spec.holds,
+            s3.sim.Hold(
+                method: clone(method),
+                key: "head",
+                from: 1,
+                count: int.U64_MAX,
+                until: At(0),
+                then: Apply,
+            ),
+        )
+    }
+    let s = s3.bucket.start(tasks, real, take spec)
+    let mut model = ReaderLawModel(values: list.new(), head: 0)
+    let mut hd = reader_law_holder(s, rnd, tasks, true, mut model)
+    let rd = reader_law_start(s, rnd, tasks, 86400000)
+    let line = store.main_branch(hd.db)
+    let initial = hint_law_position(rd, s.time)
+    assert(
+        initial.store == line.store && initial.branch == line.id && initial.version == model.head,
+    )
+    let _ = reader_law_commit(mut hd, 1, Some(11))
+    let prior = reader_law_commit(mut hd, 2, Some(22))
+
+    let began = host.mono_ns(s.time)
+    result.unwrap(channel.send(rd.to, Observe))
+    let newer = reader_law_commit(mut hd, 1, Some(33))
+    let durable = host.mono_ns(s.time)
+    assert(newer == prior + 1 && prior == initial.version + 2)
+    // Queue behind Observe to sample the snapshot at release.
+    let Serve(
+        ReadServed(at: old, by: Reader, age_ms: old_age),
+    ) = reader_law_ask(rd, s.time, Some(BoundedStale(100)), None, 30000) else {
+        fail("the in-bound snapshot was refused")
+    }
+    let returned = host.mono_ns(s.time)
+    assert(old.store == line.store && old.branch == line.id && old.version == prior)
+    if durable != began + 40000000 || returned != began + 80000000 {
+        fail("commit +\(durable - began) ns, fresh returned +\(returned - began) ns")
+    }
+    host.sleep_until(s.time, began + 150000000)
+    let asked = host.mono_ns(s.time)
+    assert(asked == began + 150000000)
+    assert(durable < asked - 100000000 && returned > asked - 100000000)
+
+    let expired = reader_law_ask(rd, s.time, Some(BoundedStale(100)), None, 0)
+    match expired {
+        Behind(at) => assert(at.store == line.store && at.branch == line.id && at.version == prior),
+        Serve(
+            read,
+        ) => fail(
+            "served v\(read.at.version) age \(read.age_ms) ms at +150 ms despite durable v\(newer) at +40 ms",
+        ),
+        _ => fail("expected Behind(applied)"),
+    }
+    assert(old_age == 80 && host.mono_ns(s.time) == asked)
+    let refreshed = reader_law_ask(rd, s.time, Some(BoundedStale(100)), None, 30000)
+    assert(reader_law_bounded(refreshed, asked, 100, [(newer, durable)]) == Some(newer))
+    let Serve(ReadServed(at: now, by: Reader, age_ms: age)) = refreshed else {
+        fail("missed the refreshed head")
+    }
+    assert(now.store == line.store && now.branch == line.id && age <= 100)
+    assert(age == (host.mono_ns(s.time) - asked) / 1000000)
+    reader_law_stop(take rd)
+    reader_law_retire(take hd)
+    let report = s3.bucket.finish(take s)
+    let mut fetched: List[u64] = list.new()
+    let mut puts: List[u64] = list.new()
+    for request in report.requests {
+        if request.key == "head" && request.at_ns >= began && request.at_ns <= asked {
+            if request.method == "GET" {
+                if request.status == 200 {
+                    list.push(mut fetched, request.at_ns)
+                } else {
+                    assert(request.status == 304)
+                }
+            } else if request.method == "PUT" && request.at_ns > began && request.applied {
+                list.push(mut puts, request.at_ns)
+            }
+        }
+    }
+    assert(fetched == [began, asked])
+    assert(puts == [durable])
+}
