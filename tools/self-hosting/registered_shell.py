@@ -353,7 +353,8 @@ def check_zstd(compiler, kit, std, work):
     42
 }
 """))
-    program = standalone(compiler, kit, units, [], work / "zstd-direct")
+    # The registered Linux shell plus decoder occupies 4,716,744 bytes. Allow 64 KiB of growth.
+    program = standalone(compiler, kit, units, [], work / "zstd-direct", limit=4_716_744 + 64 * 1024)
     expect(subprocess.run([program], capture_output=True), 42, b"")
 
 
