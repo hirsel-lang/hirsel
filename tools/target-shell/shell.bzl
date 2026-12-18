@@ -42,6 +42,8 @@ _TASK_FUNCTIONS = {
     "free_box": "void(ctx,ptr,u64)",
     "free_value": "void(ctx,ptr,u64)",
     "host_clock": "Outcome(ctx,u8,u64,ptr,u8,u64)",
+    "host_dir_entry": "Outcome(ctx,u8,u64,ptr,ptr,u64)",
+    "host_dir_restrict": "Outcome(ctx,u64,u8,u64)",
     "host_recv_bounded": "Outcome(ctx,u64,ptr,u64,u8,u64,u64,u64)",
     "join": "Join(ctx,ptr,ptr,u64)",
     "limit_enter": "Allocation(ctx,u64)",

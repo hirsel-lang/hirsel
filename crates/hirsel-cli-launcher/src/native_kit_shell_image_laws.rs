@@ -21,7 +21,7 @@ const X86: Target = Target::X86_64Linux;
 const ARM: Target = Target::Aarch64Linux;
 const STANDALONE: Role = Role::DirectLayout { standalone: true };
 /// The shared runtime surface exported by both Linux startup objects.
-const EXPORTS: [&str; 55] = [
+const EXPORTS: [&str; 57] = [
     "hirsel_core_alloc",
     "hirsel_core_cancel",
     "hirsel_core_cause_next",
@@ -40,6 +40,8 @@ const EXPORTS: [&str; 55] = [
     "hirsel_core_free_box",
     "hirsel_core_free_value",
     "hirsel_core_host_clock",
+    "hirsel_core_host_dir_entry",
+    "hirsel_core_host_dir_restrict",
     "hirsel_core_host_recv_bounded",
     "hirsel_core_join",
     "hirsel_core_limit_enter",
@@ -688,13 +690,12 @@ fn task_shell_requires_the_live_abi_before_placement() {
         assert_ne!(base.abi, shell.abi);
         assert_ne!(base.digest(), shell.digest());
         let base_kit = admitted_bound(&base);
-        for unauthorized in ["hirsel_core_spawn", "hirsel_core_data_decode"] {
+        for suffix in "spawn data_decode host_dir_entry host_dir_restrict".split(' ') {
+            let unauthorized = format!("hirsel_core_{suffix}");
             let mut task = plan(&base);
-            task.imports = [unauthorized.to_owned()].into();
-            assert_eq!(
-                validate_target_shell(&base, &base_kit, &task),
-                Err(ShellRefusal::UnauthorizedImport(unauthorized.into()))
-            );
+            task.imports = [unauthorized.clone()].into();
+            let err = Err(ShellRefusal::UnauthorizedImport(unauthorized));
+            assert_eq!(validate_target_shell(&base, &base_kit, &task), err);
         }
         validate_target_shell(&shell, &kit, &layout).unwrap();
         assert_eq!(shell.exports, layout.imports);
@@ -756,13 +757,13 @@ fn task_shell_rejects_stale_signatures_and_context_offsets_at_inventory() {
             "map_strong_key@96",
             "Body,Layout,u64)",
             "data_decode u8(ctx,ptr,ptr,u64,u64,u64,u64,u64,u64,u64,u64,u64,ptr,u64)",
+            "host_dir_entry Outcome(ctx,u8,u64,ptr,ptr,u64)",
+            "host_dir_restrict Outcome(ctx,u64,u8,u64)",
         ] {
             let mut stale = bytes.clone();
             stale[find(&bytes, field.as_bytes()) + field.len() - 1] ^= 1;
-            assert_eq!(
-                read_shell_image(target, &stale),
-                Err(ShellImageRefusal::Section(".hirsel_task_abi"))
-            );
+            let err = Err(ShellImageRefusal::Section(".hirsel_task_abi"));
+            assert_eq!(read_shell_image(target, &stale), err);
         }
     }
 }
@@ -809,7 +810,7 @@ fn exec_shell_requires_the_exact_relro_pair_and_loader_writes() {
             .find(|&at| {
                 word(at) != object
                     && word(at) != slot
-                    && !(table..table + 8 * 55).contains(&word(at))
+                    && !(table..table + 8 * 57).contains(&word(at))
             })
             .unwrap();
         let ph = |kind: u32| {
@@ -944,8 +945,8 @@ fn exec_shell_pins_the_variant_but_refuses_placement() {
             .target
             .unwrap();
         let expected = match target {
-            X86 => "ab24b4de922e90cab475411521f108249e29e5c08365909e156240a691a0f486",
-            _ => "896583e2530776d294269823851be08320e8399d1e898f28caebbf0a7a7f72e1",
+            X86 => "32a1653e759a266d63b6d9c179a6ecf1d50fb880c2f5bb1c4b909f419d07ffcb",
+            _ => "3738fd842c474c45d1caa88160c9f40966aed91068918c3e4683482bf344c2b2",
         };
         assert_eq!(hex(&shell.abi), expected);
         assert_eq!(shell.exports, live.exports);
