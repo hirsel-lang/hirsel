@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
+use std::io::Read as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -298,7 +299,7 @@ impl Run {
             sampling: self.sampling.job(),
             outcome: outcome.path().as_os_str().to_owned(),
         };
-        let mut profiler = profiler(&job)?;
+        let (_helper_fd, mut profiler) = profiler(&job)?;
         // The profiler passes its environment and inherited descriptors to the
         // program, so the program gets the services its image declares, as under
         // `hirsel run`.
@@ -365,35 +366,44 @@ pub(crate) fn attach(invocation: Request<AttachOption>) -> Result<()> {
     })
 }
 
+#[cfg(test)]
 fn helper_command(path: PathBuf) -> Command {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the installed profiler runs in the operator's own session"
-    )]
     Command::new(path)
 }
 
-fn profiler(job: &Job) -> Result<Command> {
+fn profiler(job: &Job) -> Result<(Option<File>, Command)> {
     // The request test harness is no installation; its parent passes the
     // built profiler.
     #[cfg(test)]
-    let path = PathBuf::from(std::env::var_os("HIRSEL_PROF_HELPER").expect("the profiler helper"));
+    let (keep, mut command) = (
+        None,
+        helper_command(PathBuf::from(
+            std::env::var_os("HIRSEL_PROF_HELPER").expect("the profiler helper"),
+        )),
+    );
     #[cfg(not(test))]
-    let path = crate::installed_helper(
-        &crate::toolchain::require_installation(
-            &hirsel_host_tools::compiler_executable()?,
+    let (keep, mut command) = {
+        let helper = crate::installed_helper(
+            &crate::toolchain::require_installation(
+                &hirsel_host_tools::compiler_executable()?,
+                "prof",
+                "",
+            )?,
             "prof",
-            "",
-        )?,
-        "prof",
-        "profiler",
-    )?;
-    let mut command = helper_command(path);
+            "profiler",
+        )?;
+        let command = helper.command();
+        (helper.file, command)
+    };
     command.arg(serde_json::to_string(job)?);
-    Ok(command)
+    Ok((keep, command))
 }
 
-fn prof_image(arguments: &[&OsStr]) -> Result<(Option<std::fs::File>, Command)> {
+const MAX_PANIC_LOG_BYTES: u64 = 64 * 1024;
+
+fn prof_image(request: &str, arguments: &[&OsStr]) -> Result<(Option<File>, Command)> {
+    #[cfg(test)]
+    let _ = request;
     #[cfg(test)]
     let (keep, mut command) = (
         None,
@@ -406,7 +416,7 @@ fn prof_image(arguments: &[&OsStr]) -> Result<(Option<std::fs::File>, Command)> 
         let helper = crate::installed_helper(
             &crate::toolchain::require_installation(
                 &hirsel_host_tools::compiler_executable()?,
-                "prof export",
+                request,
                 "",
             )?,
             "prof-image",
@@ -419,8 +429,29 @@ fn prof_image(arguments: &[&OsStr]) -> Result<(Option<std::fs::File>, Command)> 
     Ok((keep, command))
 }
 
+fn read_bounded_panic_log(path: &Path) -> Result<String> {
+    let file = File::open(path)?;
+    let recorded_len = file.metadata().ok().map(|meta| meta.len());
+    let mut bytes = Vec::new();
+    file.take(MAX_PANIC_LOG_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PANIC_LOG_BYTES {
+        let reported = recorded_len
+            .filter(|&len| len > MAX_PANIC_LOG_BYTES)
+            .unwrap_or(bytes.len() as u64);
+        return Err(
+            format!("panic log exceeds {MAX_PANIC_LOG_BYTES} bytes ({reported} bytes)").into(),
+        );
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "panic log is not valid UTF-8")?;
+    if text.contains('\0') {
+        return Err("panic log contains a NUL byte".into());
+    }
+    Ok(text)
+}
+
 fn hand_off(job: &Job) -> Result<()> {
-    let error = profiler(job)?.exec();
+    let (_helper_fd, mut command) = profiler(job)?;
+    let error = command.exec();
     Err(format!("cannot start the profiler: {error}").into())
 }
 
@@ -455,14 +486,27 @@ pub(crate) fn snapshot(out: Option<&str>) -> Result<()> {
 }
 
 pub(crate) fn symbolize(trace: Option<&str>, arguments: &[String]) -> Result<()> {
-    let trace = trace.ok_or("prof symbolize requires a panic log file")?;
+    let trace_path = trace.ok_or("prof symbolize requires a panic log file")?;
     let executable = arguments
         .first()
         .ok_or("prof symbolize requires an executable")?;
-    hand_off(&Job::Symbolize {
-        trace: trace.into(),
-        executable: executable.into(),
-    })
+    let exec_path = Path::new(executable);
+    let exec_name = exec_path
+        .file_name()
+        .ok_or("prof symbolize executable must be a file path")?;
+    let exec_dir = raw_observation_dir(exec_path);
+    let trace_text = read_bounded_panic_log(Path::new(trace_path))?;
+    let (_helper_fd, mut command) = prof_image(
+        "prof symbolize",
+        &[
+            OsStr::new("symbolize-text"),
+            exec_name,
+            OsStr::new(&trace_text),
+        ],
+    )?;
+    command.current_dir(exec_dir);
+    let error = command.exec();
+    Err(format!("cannot start the profile reader: {error}").into())
 }
 
 pub(crate) fn query(invocation: Request<ProfileQueryOption>) -> Result<()> {
@@ -597,7 +641,8 @@ pub(crate) fn export(invocation: Request<ProfileExportOption>) -> Result<()> {
     let out_path = Path::new(&out);
     let scratch = tempfile::NamedTempFile::new_in(raw_observation_dir(out_path))?;
     let stdout_file = scratch.as_file().try_clone()?;
-    let (_helper_fd, mut command) = prof_image(&[OsStr::new("export-pprof"), input_name])?;
+    let (_helper_fd, mut command) =
+        prof_image("prof export", &[OsStr::new("export-pprof"), input_name])?;
     command
         .current_dir(input_dir)
         .stdout(Stdio::from(stdout_file));
@@ -630,7 +675,10 @@ mod tests {
     use hirsel_cli_args::{Action, Invocation, ProfileQueryOption, parse};
     use hirsel_core_ids::prof_job::Mode;
 
-    use super::{Run, attach, raw_observation_dir, raw_observation_file};
+    use super::{
+        MAX_PANIC_LOG_BYTES, Run, attach, raw_observation_dir, raw_observation_file,
+        read_bounded_panic_log,
+    };
 
     fn invoke(args: &[&str]) -> Invocation {
         let Action::Invoke(invocation) = parse(args.iter().map(|arg| (*arg).to_owned()))
@@ -861,5 +909,41 @@ mod tests {
             let error = super::export(request).unwrap_err().to_string();
             assert!(error.contains(expected), "{args:?}: {error}");
         }
+    }
+
+    #[test]
+    fn panic_log_reader_enforces_size_utf8_and_nul_bounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let exact = dir.path().join("exact.log");
+        let exact_bytes = vec![b'a'; MAX_PANIC_LOG_BYTES as usize];
+        std::fs::write(&exact, &exact_bytes).expect("write exact log");
+        assert_eq!(
+            read_bounded_panic_log(&exact)
+                .expect("64 KiB log fits")
+                .len(),
+            MAX_PANIC_LOG_BYTES as usize
+        );
+
+        let too_big = dir.path().join("oversized.log");
+        std::fs::write(&too_big, vec![b'a'; MAX_PANIC_LOG_BYTES as usize + 1])
+            .expect("write oversized log");
+        let err = read_bounded_panic_log(&too_big).expect_err("oversized log refused");
+        assert!(
+            err.to_string().contains(&format!(
+                "exceeds {MAX_PANIC_LOG_BYTES} bytes (65537 bytes)"
+            )),
+            "{err}"
+        );
+
+        let nul = dir.path().join("nul.log");
+        std::fs::write(&nul, b"stack backtrace:\0").expect("write nul log");
+        let err = read_bounded_panic_log(&nul).expect_err("NUL log refused");
+        assert!(err.to_string().contains("NUL byte"), "{err}");
+
+        let bad_utf8 = dir.path().join("bad-utf8.log");
+        std::fs::write(&bad_utf8, [0xff, 0xfe]).expect("write invalid utf8");
+        let err = read_bounded_panic_log(&bad_utf8).expect_err("invalid UTF-8 refused");
+        assert!(err.to_string().contains("valid UTF-8"), "{err}");
     }
 }

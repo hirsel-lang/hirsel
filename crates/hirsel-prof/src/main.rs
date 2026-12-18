@@ -181,19 +181,6 @@ fn run(job: Job) -> Result<()> {
             }
             Ok(())
         }
-        Job::Symbolize { trace, executable } => {
-            let path = Path::new(&executable);
-            let trace = std::fs::read_to_string(trace)?;
-            let image = std::fs::read(path)?;
-            let frames = hirsel_prof::symbolize_panic(&trace, &image, || {
-                resolve_symbols(path, &image, None)
-            })?;
-            let mut out = hirsel_guard::output::stdout().lock();
-            for frame in frames {
-                writeln!(out, "{frame}")?;
-            }
-            Ok(())
-        }
     }
 }
 

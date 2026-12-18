@@ -29,7 +29,7 @@ TEST_FILES_ENV = {
         "HIRSEL_PANIC_NO_ID": "//:panic-no-id",
         "HIRSEL_PANIC_LONG_ID": "//:panic-long-id",
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
-        "HIRSEL_PROF_HELPER": "//:hirsel-prof-bin-hirsel-prof",
+        "HIRSEL_PROF_IMAGE_HELPER": "//:toolchain-helpers[prof-image]",
         "HIRSEL_PLACE_TEST_PACKAGES": "//:place-starter-packages",
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
         "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",

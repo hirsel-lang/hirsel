@@ -2,6 +2,7 @@
 //
 // Commands:
 //   symbolize <panic-log> <executable> [--debug <sidecar>]
+//   symbolize-text <executable> <panic-log-text> [--debug <sidecar>]
 //   frames <executable> [--debug <sidecar>] <hex-pc>...
 //   unwind <executable> <pc> <sp> <fp> <link> <sampled:0|1> <stack-hex> [--probe <hex>]
 //   classify <symbol|source> <value>
@@ -66,6 +67,20 @@ fn join_rel(dir: String, rel: String) -> String {
     out
 }
 
+fn base_name(path: String) -> String {
+    let b = string.as_bytes(path)
+    let mut slash: Option[u64] = None
+    for i in 0u64 .. list.len(b) {
+        if b[i] == 47 {
+            slash = Some(i)
+        }
+    }
+    match slash {
+        Some(pos) => clone(string.slice(path, pos + 1, list.len(b))),
+        None => clone(path),
+    }
+}
+
 fn resolve_symbols_in_dir(
     d: Dir,
     image_path: String,
@@ -82,30 +97,50 @@ fn resolve_symbols_in_dir(
         list.push(mut candidates, clone(dbg_path))
     } else {
         let dir = parent_dir(image_path)
+        let mut recorded = false
         if obj.format == object.Elf {
             if let Some(bid) = obj.build_id {
-                if list.len(bid) > 1 {
-                    let hex = bytes_io.hex_encode(bid)
-                    let mut rel = clone(".build-id/")
-                    string.push(mut rel, clone(string.slice(hex, 0, 2)))
-                    string.push_char(mut rel, '/')
-                    string.push(mut rel, clone(string.slice(hex, 2, string.byte_len(hex))))
-                    string.push(mut rel, ".debug")
-                    list.push(mut candidates, join_rel(dir, take rel))
+                if list.len(bid) > 0 {
+                    recorded = true
+                    if list.len(bid) > 1 {
+                        let hex = bytes_io.hex_encode(bid)
+                        let mut rel = clone(".build-id/")
+                        string.push(mut rel, clone(string.slice(hex, 0, 2)))
+                        string.push_char(mut rel, '/')
+                        string.push(mut rel, clone(string.slice(hex, 2, string.byte_len(hex))))
+                        string.push(mut rel, ".debug")
+                        list.push(mut candidates, join_rel(dir, take rel))
+                    }
+                }
+            }
+        } else if obj.format == object.MachO {
+            if let Some(uuid) = obj.build_id {
+                if list.len(uuid) == 16 {
+                    recorded = true
+                    let name = base_name(image_path)
+                    if string.byte_len(name) > 0 {
+                        let mut dsym = clone(name)
+                        string.push(mut dsym, ".dSYM/Contents/Resources/DWARF/")
+                        string.push(mut dsym, name)
+                        list.push(mut candidates, join_rel(dir, take dsym))
+                    }
                 }
             }
         }
-        let digest = bytes_io.hex_encode(image.detached_image_digest(img_bytes))
-        let mut hrel = clone(".hirsel-debug/")
-        string.push(mut hrel, digest)
-        string.push(mut hrel, ".debug")
-        list.push(mut candidates, join_rel(dir, take hrel))
+        if !recorded {
+            let digest = bytes_io.hex_encode(image.detached_image_digest(img_bytes))
+            let mut hrel = clone(".hirsel-debug/")
+            string.push(mut hrel, digest)
+            string.push(mut hrel, ".debug")
+            list.push(mut candidates, join_rel(dir, take hrel))
+        }
     }
     for i in 0u64 .. list.len(candidates) {
         let mut buf: Bytes = list.new()
         if let Ok(()) = std.file.read(d, mut buf, candidates[i]) {
-            if image.verify_detached_debug(obj, img_bytes, buf)? {
-                return Ok(image.DetachedDwarf(take buf))
+            let dbg_bytes = image.unwrap_debug_bundle(take buf)?
+            if image.verify_detached_debug(obj, img_bytes, dbg_bytes)? {
+                return Ok(image.DetachedDwarf(take dbg_bytes))
             }
         }
     }
@@ -120,6 +155,25 @@ fn resolve_symbols_in_dir(
     }
 }
 
+fn symbolize_trace_with_dir(
+    d: Dir,
+    exec_path: String,
+    trace: String,
+    dbg_path: Option[String],
+) -> Result[String, String] waits {
+    let img_bytes = read_file_bytes(d, exec_path)?
+    let obj = object.parse(img_bytes)?
+    let raw = panic_trace.parse_panic_trace(trace, obj)?
+    let source = resolve_symbols_in_dir(d, exec_path, img_bytes, dbg_path)?
+    let frames = panic_trace.symbolize_parsed(raw, obj, img_bytes, source)?
+    let mut out = string.new()
+    for i in 0u64 .. list.len(frames) {
+        string.push(mut out, panic_trace.format_frame(frames[i]))
+        string.push_char(mut out, '\n')
+    }
+    Ok(take out)
+}
+
 fn run_symbolize(d: Dir, argv: List[String]) -> Result[String, String] waits {
     if list.len(argv) < 3 {
         return Error("usage: prof-image symbolize <panic-log> <executable> [--debug <sidecar>]")
@@ -131,15 +185,20 @@ fn run_symbolize(d: Dir, argv: List[String]) -> Result[String, String] waits {
         dbg_path = Some(clone(argv[4]))
     }
     let trace = read_file_string(d, trace_path)?
-    let img_bytes = read_file_bytes(d, exec_path)?
-    let source = resolve_symbols_in_dir(d, exec_path, img_bytes, dbg_path)?
-    let frames = panic_trace.symbolize_panic(trace, img_bytes, source)?
-    let mut out = string.new()
-    for i in 0u64 .. list.len(frames) {
-        string.push(mut out, panic_trace.format_frame(frames[i]))
-        string.push_char(mut out, '\n')
+    symbolize_trace_with_dir(d, exec_path, trace, dbg_path)
+}
+
+fn run_symbolize_text(d: Dir, argv: List[String]) -> Result[String, String] waits {
+    if list.len(argv) < 3 {
+        return Error("usage: prof-image symbolize-text <executable> <panic-log-text> [--debug <sidecar>]")
     }
-    Ok(take out)
+    let exec_path = clone(argv[1])
+    let trace = clone(argv[2])
+    let mut dbg_path: Option[String] = None
+    if list.len(argv) >= 5 && argv[3] == "--debug" {
+        dbg_path = Some(clone(argv[4]))
+    }
+    symbolize_trace_with_dir(d, exec_path, trace, dbg_path)
 }
 
 fn run_frames(d: Dir, argv: List[String]) -> Result[String, String] waits {
@@ -748,9 +807,11 @@ pub fn main(argv: Args, out: Stdout, err: Stderr, d: Dir) -> Result[(), Exit] wa
         }
     }
     let res = if list.len(words) == 0 {
-        Error("usage: prof-image <symbolize|frames|unwind|classify|query|timeline|view|export-pprof|self-test> ...")
+        Error("usage: prof-image <symbolize|symbolize-text|frames|unwind|classify|query|timeline|view|export-pprof|self-test> ...")
     } else if words[0] == "symbolize" {
         run_symbolize(d, words)
+    } else if words[0] == "symbolize-text" {
+        run_symbolize_text(d, words)
     } else if words[0] == "frames" {
         run_frames(d, words)
     } else if words[0] == "unwind" {

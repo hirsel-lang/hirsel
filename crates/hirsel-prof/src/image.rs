@@ -171,7 +171,7 @@ impl Image {
         Self::from_object(&file, bytes, source, main)
     }
 
-    pub(crate) fn from_object(
+    fn from_object(
         file: &object::File<'_>,
         bytes: &[u8],
         source: SymbolSource,
@@ -407,14 +407,6 @@ impl Image {
             }
             let delta = i128::from(mapping.offset) - i128::from(segment.offset);
             u64::try_from(i128::from(segment.address) + delta).ok()
-        })
-    }
-
-    pub(crate) fn contains_code(&self, address: u64) -> bool {
-        self.segments.iter().any(|segment| {
-            address
-                .checked_sub(segment.address)
-                .is_some_and(|offset| offset < segment.len)
         })
     }
 

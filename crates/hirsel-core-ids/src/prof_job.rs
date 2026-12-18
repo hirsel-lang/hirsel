@@ -35,10 +35,6 @@ pub enum Job {
         selection: Selection,
         html: Option<OsString>,
     },
-    Symbolize {
-        trace: OsString,
-        executable: OsString,
-    },
 }
 
 /// How a launched program is observed.
