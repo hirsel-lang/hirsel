@@ -53,6 +53,11 @@ def main():
     for name, parts in groups:
         items = [item for root, module, names in parts for item in declarations(module, names, root)]
         blocks.append(constant(name, items))
+    # The checker pins core.sha3 by its digest, so its projection is the whole file.
+    sha3 = (core / "sha3.hirsel").read_text()
+    if not sha3.endswith("}\n"):
+        raise ValueError("core.sha3 must end in one newline")
+    blocks.append(constant("CORE_SHA3", [sha3[:-1]]))
     text = "\n".join(blocks)
     return emit(HERE / "check_format_core.hirsel", text, "project_format.py")
 
