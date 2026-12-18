@@ -87,4 +87,31 @@ StallRow ==
 
 RenewalsSpec == (Init /\ matched = 0) /\ [][Consume /\ RenewalRow /\ UNCHANGED vars]_<<vars, matched>>
 StallSpec == (Init /\ matched = 0) /\ [][Consume /\ StallRow /\ UNCHANGED vars]_<<vars, matched>>
+
+\* Separate process pairs per allocation and cut. Each route identifies
+\* boot, mapping, owner, pair, profile and input frame size. Forward is a
+\* service issue, with no inference about the downstream socket.
+ServiceRoute(boot, m) == <<boot, m, 9, m, 999, 5, 37>>
+SettlementRow ==
+    LET pool == IF matched < 4 THEN "Relay(7)" ELSE "Transit(7)"
+        returned == matched % 4 >= 2
+        n == 2 * 37 * (IF returned THEN 2 ELSE 1)
+        funded == <<n, n, 0, 0, 0>>
+        stranded == <<n, 0, 0, 0, n>>
+        hold == <<"Hold", 1, n>>
+    IN IF matched % 2 = 0
+       THEN /\ Observed("Writer", <<pool, IF returned THEN "return" ELSE "hold", funded,
+                                   <<ServiceRoute(1, 1), ServiceRoute(1, 2)>>,
+                                   <<"Denied", "Denied", "Busy", "Exhausted">>>>,
+                        IF returned THEN <<hold, <<"Cancel", 1, n>>, "Stale">> ELSE <<hold>>)
+            /\ Row.state = <<>>
+       ELSE LET crash == IF returned THEN <<>> ELSE <<<<"Crash", 1, n>>>>
+                recovery == IF returned THEN funded ELSE stranded
+                issues == <<<<"Hold", 2, n>>, "Stale", <<"Forward", 2, n>>,
+                             <<2, 0, 37, 37>>, <<2, 1, 37, 37>>>>
+            IN /\ Observed("Successor", <<pool, "SIGKILL", "Storage", crash, recovery, ServiceRoute(2, 2)>>,
+                           IF returned THEN issues ELSE <<"Exhausted", "Stale">>)
+               /\ Row.state = IF returned THEN <<n, 0, 0, n, 0>> ELSE stranded
+
+SettlementSpec == (Init /\ matched = 0) /\ [][Consume /\ SettlementRow /\ UNCHANGED vars]_<<vars, matched>>
 =============================================================================

@@ -1,6 +1,6 @@
 // Project the owner codec directly. The observer retains independent funding,
 // exact reservation identities and the amounts originally charged.
-type Policy: key = SingleUse | Transit
+type Policy: key = SingleUse | Transit | Placement
 
 type Ledger[P: key + shareable, R: key + shareable] {
     policy: Policy,
@@ -41,6 +41,11 @@ fn delta[P: key + shareable, R: key + shareable, C](
                 }
                 if d.to_state == Available {
                     return proven_unused
+                }
+            },
+            Placement => {
+                if old != None || d.units != 1 || d.to_state != Spent {
+                    return false
                 }
             },
             Transit => {
@@ -98,7 +103,16 @@ fn reconciled[P: key + shareable, R: key + shareable](
             },
         }
     }
-    recovered == counted
+    // Every owner reconciles against its own funding, never another
+    // namespace's surplus. Reject excess before subtracting each bucket.
+    let mut left = l.funded
+    for units in [counted.available, counted.reserved, counted.spent, counted.stranded] {
+        if units > left {
+            return false
+        }
+        left -= units
+    }
+    left == 0 && recovered == counted
 }
 
 type RelayAllocation: key = TransitQuota(u64) | RelayQuota(u64)
@@ -371,5 +385,131 @@ fn topology_worker_pool() -> Result[(), ()] {
     assert(!worker_conserved(pool, funding, missing_debit))
     let _ = list.remove(mut log.rows, 2)
     assert(!worker_conserved(pool, funding, log.rows))
+    Ok(())
+}
+
+// Two process cuts in each service namespace. Hold and Cancel are
+// projections of committed deltas. Only Forward has measured issue legs.
+fn service_cut(
+    pool: RelayAllocation,
+    funded: u64,
+    first: (u64, u64, u64, u64),
+    next: Option[u64],
+    charged: List[u64],
+    last: (u64, u64, u64, u64),
+) {
+    let mut book: Ledger[RelayAllocation, u64] = ledger(pool, funded, Transit)
+    let mut row: RelayDelta = compute.pool.PoolDelta(
+        pool,
+        reservation_id: 1,
+        from_state: Available,
+        to_state: Reserved,
+        units: funded,
+        cause: Hold,
+    )
+    let returned = option.is_some(next)
+    let budget: List[u64] = if returned {
+        [37, 37, 37, 37]
+    } else {
+        [37, 37]
+    }
+    assert(relay_step(mut book, row, Hold, budget))
+    row.reservation_id = 2
+    assert(!relay_step(mut book, row, Hold, budget))
+    row.reservation_id = 1
+    row.from_state = Reserved
+    row.to_state = if returned {
+        Available
+    } else {
+        Stranded
+    }
+    row.cause = if returned {
+        Cancel
+    } else {
+        Crash
+    }
+    assert(relay_step(mut book, row, row.cause, budget))
+    let recovered = compute.pool.PoolReconciled(
+        pool,
+        funded,
+        available: first.0,
+        reserved: first.1,
+        spent: first.2,
+        stranded: first.3,
+    )
+    assert(reconciled(book, recovered))
+    row.to_state = Available
+    row.cause = Cancel
+    assert(!relay_step(mut book, row, Cancel, budget))
+    let stale = row
+    row.reservation_id = option.unwrap_or(next, 2)
+    row.from_state = Available
+    row.to_state = Reserved
+    row.cause = Hold
+    assert(relay_step(mut book, row, Hold, budget) == returned)
+    assert(!relay_step(mut book, stale, Cancel, budget))
+    if returned {
+        assert(charged == budget)
+        row.from_state = Reserved
+        row.to_state = Spent
+        row.cause = Forward
+        assert(relay_step(mut book, row, Forward, charged))
+    } else {
+        assert(list.len(charged) == 0)
+        assert(!relay_step(mut book, row, Hold, budget))
+    }
+    assert(reconciled(
+        book,
+        compute.pool.PoolReconciled(
+            pool,
+            funded,
+            available: last.0,
+            reserved: last.1,
+            spent: last.2,
+            stranded: last.3,
+        ),
+    ))
+}
+
+@test
+fn topology_observed_service_cuts() -> Result[(), ()] {
+    // Relay(7) and Transit(7) each begin with an empty journal. The two
+    // experiments per owner have independent funding and reservation IDs.
+    for pool in [RelayQuota(7), TransitQuota(7)] {
+        service_cut(pool, 74, (0, 0, 0, 74), None, [], (0, 0, 0, 74))
+        service_cut(pool, 148, (148, 0, 0, 0), Some(2), [37, 37, 37, 37], (0, 0, 148, 0))
+    }
+    Ok(())
+}
+
+// The placement fixture funds two slots per node. A PlaceWrite spends
+// directly, unlike a worker grant or service debit. Reopen adds no debit.
+@test
+fn topology_observed_place_pools() -> Result[(), ()] {
+    let places: List[(u64, u64)] = [(1, 8), (2, 1)]
+    for (node, place) in places {
+        let mut book: Ledger[u64, u64] = ledger(node, 2, Placement)
+        let write = compute.pool.PoolDelta(
+            pool: node,
+            reservation_id: place,
+            from_state: Available,
+            to_state: Spent,
+            units: 1u64,
+            cause: "PlaceWrite",
+        )
+        assert(delta(mut book, write, false))
+        assert(!delta(mut book, write, false))
+        assert(reconciled(
+            book,
+            compute.pool.PoolReconciled(
+                pool: node,
+                funded: 2,
+                available: 1,
+                reserved: 0,
+                spent: 1,
+                stranded: 0,
+            ),
+        ))
+    }
     Ok(())
 }
