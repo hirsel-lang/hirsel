@@ -1,0 +1,549 @@
+// Fixed-capacity, pre-reserved total noalloc readiness core for C6 kernel lowering.
+// Zero heap allocation, zero list.push, zero scoped callbacks.
+const BOUNDED_CAP: u64 = 64
+
+const ERR_ENOMEM: i64 = -12
+
+type BoundedPark: key =
+    BoundedComplete(WakeReason)
+    | BoundedNeedFinalPoll(u64)
+    | BoundedSuspend(u64)
+
+type BoundedBatch: key {
+    count: u64,
+    items: Inline[ReadyArm, 2],
+}
+
+type BoundedForget: key {
+    status: i64,
+    count: u64,
+    woken: Inline[WakeTarget, 2],
+}
+
+type BoundedRegistry {
+    watches: Inline[WatchSlot, 64],
+    watch_count: u64,
+    arms: Inline[WaitReg, 64],
+    arm_count: u64,
+    next_token: u64,
+    next_identity: u64,
+    turn: u64,
+}
+
+fn empty_watch() -> WatchSlot noalloc {
+    WatchSlot(
+        fd: -1,
+        tag: 0,
+        reader: None,
+        writer: None,
+        latched_read: false,
+        latched_write: false,
+        terminal: false,
+        failed: false,
+        active: false,
+    )
+}
+
+fn empty_arm() -> WaitReg noalloc {
+    WaitReg(
+        run: 0,
+        task: 0,
+        tag: 0,
+        direction: Reading,
+        token: 0,
+        identity: 0,
+        deadline_ns: 0,
+        state: Armed,
+        last_turn: 0,
+    )
+}
+
+fn empty_ready_arm() -> ReadyArm noalloc {
+    ReadyArm(token: 0, identity: 0, reason: Invalid)
+}
+
+fn empty_wake_target() -> WakeTarget noalloc {
+    WakeTarget(run: 0, task: 0, token: 0, reason: Invalid)
+}
+
+fn bounded_new() -> BoundedRegistry noalloc {
+    BoundedRegistry(
+        watches: [empty_watch(); 64],
+        watch_count: 0,
+        arms: [empty_arm(); 64],
+        arm_count: 0,
+        next_token: 1,
+        next_identity: 1,
+        turn: 0,
+    )
+}
+
+fn bounded_find_watch_by_tag(reg: BoundedRegistry, tag: u64) -> Option[u64] noalloc {
+    for i in 0u64 .. reg.watch_count {
+        if reg.watches[i].active && reg.watches[i].tag == tag {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn bounded_find_watch_by_fd(reg: BoundedRegistry, fd: i32) -> Option[u64] noalloc {
+    for i in 0u64 .. reg.watch_count {
+        if reg.watches[i].active && reg.watches[i].fd == fd {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn bounded_find_arm_by_token(reg: BoundedRegistry, token: u64) -> Option[u64] noalloc {
+    for i in 0u64 .. reg.arm_count {
+        if reg.arms[i].token == token {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn bounded_clear_watch_token(
+    mut reg: BoundedRegistry,
+    tag: u64,
+    dir: Direction,
+    token: u64,
+) noalloc {
+    let Some(wi) = bounded_find_watch_by_tag(reg, tag) else {
+        return
+    }
+    match dir {
+        Reading => {
+            if reg.watches[wi].reader == Some(token) {
+                reg.watches[wi].reader = None
+            }
+        }
+        Writing => {
+            if reg.watches[wi].writer == Some(token) {
+                reg.watches[wi].writer = None
+            }
+        }
+    }
+}
+
+fn bounded_remove_arm_at(mut reg: BoundedRegistry, idx: u64) noalloc {
+    if reg.arm_count == 0 || idx >= reg.arm_count {
+        return
+    }
+    let last = reg.arm_count - 1
+    if idx < last {
+        reg.arms[idx] = reg.arms[last]
+    }
+    reg.arms[last] = empty_arm()
+    reg.arm_count = last
+}
+
+fn bounded_remove_watch_at(mut reg: BoundedRegistry, idx: u64) noalloc {
+    if reg.watch_count == 0 || idx >= reg.watch_count {
+        return
+    }
+    let last = reg.watch_count - 1
+    if idx < last {
+        reg.watches[idx] = reg.watches[last]
+    }
+    reg.watches[last] = empty_watch()
+    reg.watch_count = last
+}
+
+fn bounded_watch_admit(reg: BoundedRegistry, fd: i32, tag: u64) -> i64 noalloc {
+    if fd < 0 || !valid_watch_tag(tag) {
+        return ERR_EINVAL
+    }
+    if bounded_find_watch_by_tag(reg, tag) != None || bounded_find_watch_by_fd(reg, fd) != None {
+        return ERR_EEXIST
+    }
+    if reg.watch_count >= BOUNDED_CAP {
+        return ERR_ENOMEM
+    }
+    0
+}
+
+fn bounded_watch_commit(mut reg: BoundedRegistry, fd: i32, tag: u64) -> i64 noalloc {
+    let admit = bounded_watch_admit(reg, fd, tag)
+    if admit != 0 {
+        return admit
+    }
+    let idx = reg.watch_count
+    reg.watches[
+        idx
+    ] = WatchSlot(
+        fd: fd,
+        tag: tag,
+        reader: None,
+        writer: None,
+        latched_read: false,
+        latched_write: false,
+        terminal: false,
+        failed: false,
+        active: true,
+    )
+    reg.watch_count = idx + 1
+    0
+}
+
+fn bounded_forget_commit(mut reg: BoundedRegistry, fd: i32, tag: u64) -> BoundedForget noalloc {
+    let mut woken = [empty_wake_target(); 2]
+    let Some(wi) = bounded_find_watch_by_tag(reg, tag) else {
+        return BoundedForget(status: ERR_ENOENT, count: 0, woken: woken)
+    }
+    if reg.watches[wi].fd != fd {
+        return BoundedForget(status: ERR_ENOENT, count: 0, woken: woken)
+    }
+    let reader = reg.watches[wi].reader
+    let writer = reg.watches[wi].writer
+    bounded_remove_watch_at(mut reg, wi)
+    let mut count = 0u64
+    if let Some(rtok) = reader {
+        if let Some(ai) = bounded_find_arm_by_token(reg, rtok) {
+            let a = reg.arms[ai]
+            if a.state == Parked {
+                woken[
+                    count
+                ] = WakeTarget(run: a.run, task: a.task, token: a.token, reason: ClosedOrError)
+                count += 1
+            }
+            bounded_remove_arm_at(mut reg, ai)
+        }
+    }
+    if let Some(wtok) = writer {
+        if let Some(ai) = bounded_find_arm_by_token(reg, wtok) {
+            let a = reg.arms[ai]
+            if a.state == Parked {
+                woken[
+                    count
+                ] = WakeTarget(run: a.run, task: a.task, token: a.token, reason: ClosedOrError)
+                count += 1
+            }
+            bounded_remove_arm_at(mut reg, ai)
+        }
+    }
+    BoundedForget(status: 0, count: count, woken: woken)
+}
+
+fn bounded_arm(
+    mut reg: BoundedRegistry,
+    run: u64,
+    task: u64,
+    tag: u64,
+    dir_code: u8,
+) -> u64 noalloc {
+    let Some(dir) = parse_direction(dir_code) else {
+        return 0
+    }
+    let Some(wi) = bounded_find_watch_by_tag(reg, tag) else {
+        return 0
+    }
+    if reg.arm_count >= BOUNDED_CAP || reg.next_token == MAX_U64 || reg.next_identity == MAX_U64 {
+        return 0
+    }
+    match dir {
+        Reading => {
+            if reg.watches[wi].reader != None {
+                return 0
+            }
+        }
+        Writing => {
+            if reg.watches[wi].writer != None {
+                return 0
+            }
+        }
+    }
+    let token = reg.next_token
+    reg.next_token += 1
+    let identity = reg.next_identity
+    reg.next_identity += 1
+    let state = match dir {
+        Reading => {
+            if reg.watches[wi].failed || reg.watches[wi].terminal {
+                reg.watches[wi].latched_read = false
+                LatchedClosed
+            } else if reg.watches[wi].latched_read {
+                reg.watches[wi].latched_read = false
+                LatchedReady
+            } else {
+                reg.watches[wi].reader = Some(token)
+                Armed
+            }
+        }
+        Writing => {
+            if reg.watches[wi].failed {
+                reg.watches[wi].latched_write = false
+                LatchedClosed
+            } else if reg.watches[wi].latched_write {
+                reg.watches[wi].latched_write = false
+                LatchedReady
+            } else {
+                reg.watches[wi].writer = Some(token)
+                Armed
+            }
+        }
+    }
+    let idx = reg.arm_count
+    reg.arms[
+        idx
+    ] = WaitReg(
+        run: run,
+        task: task,
+        tag: tag,
+        direction: dir,
+        token: token,
+        identity: identity,
+        deadline_ns: 0,
+        state: state,
+        last_turn: 0,
+    )
+    reg.arm_count = idx + 1
+    token
+}
+
+fn bounded_park(
+    mut reg: BoundedRegistry,
+    run: u64,
+    task: u64,
+    token: u64,
+    deadline_ns: u64,
+    cancel_pending: bool,
+    now_ns: u64,
+) -> BoundedPark noalloc {
+    let Some(ai) = bounded_find_arm_by_token(reg, token) else {
+        return BoundedComplete(Invalid)
+    }
+    let arm = reg.arms[ai]
+    if arm.run != run || arm.task != task || arm.state == Parked {
+        return BoundedComplete(Invalid)
+    }
+    if cancel_pending {
+        bounded_clear_watch_token(mut reg, arm.tag, arm.direction, token)
+        bounded_remove_arm_at(mut reg, ai)
+        return BoundedComplete(Cancelled)
+    }
+    match arm.state {
+        LatchedClosed => {
+            bounded_clear_watch_token(mut reg, arm.tag, arm.direction, token)
+            bounded_remove_arm_at(mut reg, ai)
+            return BoundedComplete(ClosedOrError)
+        }
+        LatchedReady => {
+            bounded_clear_watch_token(mut reg, arm.tag, arm.direction, token)
+            bounded_remove_arm_at(mut reg, ai)
+            return BoundedComplete(Ready)
+        }
+        _ => (),
+    }
+    if deadline_ns != 0 && now_ns >= deadline_ns {
+        return BoundedNeedFinalPoll(token)
+    }
+    reg.arms[ai].deadline_ns = deadline_ns
+    reg.arms[ai].state = Parked
+    BoundedSuspend(token)
+}
+
+fn bounded_park_after_final(
+    mut reg: BoundedRegistry,
+    run: u64,
+    task: u64,
+    token: u64,
+) -> WakeReason noalloc {
+    let Some(ai) = bounded_find_arm_by_token(reg, token) else {
+        return ClosedOrError
+    }
+    let arm = reg.arms[ai]
+    if arm.run != run || arm.task != task {
+        return Invalid
+    }
+    bounded_clear_watch_token(mut reg, arm.tag, arm.direction, token)
+    bounded_remove_arm_at(mut reg, ai)
+    match arm.state {
+        LatchedClosed => ClosedOrError,
+        LatchedReady => Ready,
+        _ => Deadline,
+    }
+}
+
+fn bounded_disarm(mut reg: BoundedRegistry, run: u64, task: u64, token: u64) -> bool noalloc {
+    let Some(ai) = bounded_find_arm_by_token(reg, token) else {
+        return false
+    }
+    let arm = reg.arms[ai]
+    if arm.run != run || arm.task != task {
+        return false
+    }
+    bounded_clear_watch_token(mut reg, arm.tag, arm.direction, token)
+    bounded_remove_arm_at(mut reg, ai)
+    true
+}
+
+fn bounded_begin_turn(mut reg: BoundedRegistry) noalloc {
+    if reg.turn < MAX_U64 {
+        reg.turn += 1
+    }
+}
+
+fn bounded_deliver_edge(
+    mut reg: BoundedRegistry,
+    token: u64,
+    closed: bool,
+) -> Option[ReadyArm] noalloc {
+    let Some(ai) = bounded_find_arm_by_token(reg, token) else {
+        return None
+    }
+    match reg.arms[ai].state {
+        Armed => {
+            reg.arms[ai].state = if closed {
+                LatchedClosed
+            } else {
+                LatchedReady
+            }
+            None
+        }
+        LatchedReady => {
+            if closed {
+                reg.arms[ai].state = LatchedClosed
+            }
+            None
+        }
+        Parked => {
+            if reg.arms[ai].last_turn != reg.turn {
+                reg.arms[ai].last_turn = reg.turn
+                let reason = if closed {
+                    ClosedOrError
+                } else {
+                    Ready
+                }
+                Some(ReadyArm(token: token, identity: reg.arms[ai].identity, reason: reason))
+            } else {
+                None
+            }
+        }
+        LatchedClosed => None,
+    }
+}
+
+fn bounded_dispatch(
+    mut reg: BoundedRegistry,
+    tag: u64,
+    events: u32,
+    stamps_only: bool,
+) -> BoundedBatch noalloc {
+    let mut items = [empty_ready_arm(); 2]
+    let mut count = 0u64
+    if !valid_watch_tag(tag) {
+        return BoundedBatch(count: 0, items: items)
+    }
+    let Some(wi) = bounded_find_watch_by_tag(reg, tag) else {
+        return BoundedBatch(count: 0, items: items)
+    }
+    let failed = (events & EV_HUP) != 0 || ((events & EV_ERR) != 0 && !stamps_only)
+    let terminal = failed || (events & EV_RDHUP) != 0
+    if failed {
+        reg.watches[wi].failed = true
+    }
+    if terminal {
+        reg.watches[wi].terminal = true
+    }
+    if terminal || (events & EV_IN) != 0 {
+        match reg.watches[wi].reader {
+            Some(rtok) => {
+                if let Some(ra) = bounded_deliver_edge(mut reg, rtok, terminal) {
+                    items[count] = ra
+                    count += 1
+                }
+            }
+            None => {
+                reg.watches[wi].latched_read = true
+            }
+        }
+    }
+    if failed || (events & EV_OUT) != 0 {
+        match reg.watches[wi].writer {
+            Some(wtok) => {
+                if let Some(wa) = bounded_deliver_edge(mut reg, wtok, failed) {
+                    items[count] = wa
+                    count += 1
+                }
+            }
+            None => {
+                reg.watches[wi].latched_write = true
+            }
+        }
+    }
+    BoundedBatch(count: count, items: items)
+}
+
+fn bounded_take_captured(mut reg: BoundedRegistry, ready: ReadyArm) -> Option[WakeTarget] noalloc {
+    let Some(ai) = bounded_find_arm_by_token(reg, ready.token) else {
+        return None
+    }
+    let arm = reg.arms[ai]
+    if arm.identity != ready.identity || arm.state != Parked {
+        return None
+    }
+    bounded_clear_watch_token(mut reg, arm.tag, arm.direction, arm.token)
+    bounded_remove_arm_at(mut reg, ai)
+    Some(WakeTarget(run: arm.run, task: arm.task, token: arm.token, reason: ready.reason))
+}
+
+fn bounded_wake_cancel(
+    mut reg: BoundedRegistry,
+    run: u64,
+    task: u64,
+) -> Option[WakeTarget] noalloc {
+    for i in 0u64 .. reg.arm_count {
+        let arm = reg.arms[i]
+        if arm.run == run && arm.task == task && arm.state == Parked {
+            bounded_clear_watch_token(mut reg, arm.tag, arm.direction, arm.token)
+            bounded_remove_arm_at(mut reg, i)
+            return Some(WakeTarget(
+                run: arm.run,
+                task: arm.task,
+                token: arm.token,
+                reason: Cancelled,
+            ))
+        }
+    }
+    None
+}
+
+fn bounded_nearest_deadline(reg: BoundedRegistry) -> Option[u64] noalloc {
+    let mut best: Option[u64] = None
+    for i in 0u64 .. reg.arm_count {
+        let arm = reg.arms[i]
+        if arm.state == Parked && arm.deadline_ns != 0 {
+            best = match best {
+                None => Some(arm.deadline_ns),
+                Some(cur) => Some(
+                    if arm.deadline_ns < cur {
+                        arm.deadline_ns
+                    } else {
+                        cur
+                    },
+                ),
+            }
+        }
+    }
+    best
+}
+
+fn bounded_take_due_timer(mut reg: BoundedRegistry, now_ns: u64) -> Option[WakeTarget] noalloc {
+    for i in 0u64 .. reg.arm_count {
+        let arm = reg.arms[i]
+        if arm.state == Parked && arm.deadline_ns != 0 && arm.deadline_ns <= now_ns {
+            bounded_clear_watch_token(mut reg, arm.tag, arm.direction, arm.token)
+            bounded_remove_arm_at(mut reg, i)
+            return Some(WakeTarget(
+                run: arm.run,
+                task: arm.task,
+                token: arm.token,
+                reason: Deadline,
+            ))
+        }
+    }
+    None
+}

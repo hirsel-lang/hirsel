@@ -7,9 +7,15 @@ const WAKE_TAG: u64 = 0xffffff0000000001
 
 const TIMER_TAG: u64 = 0xffffff0000000002
 
+const ERR_EBUSY: i64 = -16
+
 type ReactorMode: key = Epoll | IoUring
 
 type ParkState: key = Empty | Notified | Parked
+
+type ParkEnter: key = NotifiedWake | EnteredPark | AlreadyParked
+
+type ParkStep: key = PollNow | ParkForever | ParkWithTimer(u64) | ParkRefused
 
 type Parker {
     state: ParkState,
@@ -25,19 +31,19 @@ fn parker_new() -> Parker noalloc {
     Parker(state: Empty)
 }
 
-// Consumes a pre-existing wake token without sleeping; otherwise transitions
-// Empty -> Parked so the caller may enter the single blocking poll.
-fn park_enter(mut p: Parker) -> bool noalloc {
+// Consumes a pre-existing wake token without sleeping; transitions Empty -> Parked;
+// refuses repeated entry while already Parked so state never wraps to 0xfffffffe.
+fn park_enter(mut p: Parker) -> ParkEnter noalloc {
     match p.state {
         Notified => {
             p.state = Empty
-            false
+            NotifiedWake
         }
         Empty => {
             p.state = Parked
-            true
+            EnteredPark
         }
-        Parked => true,
+        Parked => AlreadyParked,
     }
 }
 
@@ -77,6 +83,46 @@ fn decide_park(
     }
 }
 
+// Callback-free total noalloc park entry transition for the kernel profile.
+fn begin_idle_park(
+    mut p: Parker,
+    has_runnable: bool,
+    has_cancels: bool,
+    has_latched: bool,
+    deadline_ns: Option[u64],
+    now_ns: u64,
+) -> ParkStep noalloc {
+    let action = decide_park(
+        has_runnable,
+        p.state == Notified,
+        has_cancels,
+        has_latched,
+        deadline_ns,
+        now_ns,
+    )
+    let timer_ns = match action {
+        DrainNow | TakeTimersNow => {
+            if p.state == Notified {
+                p.state = Empty
+            }
+            return PollNow
+        }
+        BlockForever => 0u64,
+        BlockUntil(at) => at,
+    }
+    match park_enter(mut p) {
+        NotifiedWake => PollNow,
+        AlreadyParked => ParkRefused,
+        EnteredPark => {
+            if timer_ns == 0 {
+                ParkForever
+            } else {
+                ParkWithTimer(timer_ns)
+            }
+        }
+    }
+}
+
 // The scheduler's sole wait point. Uses non-blocking poll(0) whenever work,
 // wakes, cancels, latched edges, or due timers exist; blocks in poll(-1) only
 // when genuinely idle, after arming/disarming timerfd and rechecking races.
@@ -91,26 +137,18 @@ fn idle_park(
     poll_once: scoped fn(bool) -> Result[u64, i64],
     recheck_pending: scoped fn() -> bool,
 ) -> Result[u64, i64] {
-    let action = decide_park(
+    let timer_ns = match begin_idle_park(
+        mut p,
         has_runnable,
-        p.state == Notified,
         has_cancels,
         has_latched,
         deadline_ns,
         now_ns,
-    )
-    let timer_ns = match action {
-        DrainNow | TakeTimersNow => {
-            if p.state == Notified {
-                p.state = Empty
-            }
-            return poll_once(false)
-        }
-        BlockForever => 0u64,
-        BlockUntil(at) => at,
-    }
-    if !park_enter(mut p) {
-        return poll_once(false)
+    ) {
+        PollNow => return poll_once(false),
+        ParkRefused => return Error(ERR_EBUSY),
+        ParkForever => 0u64,
+        ParkWithTimer(at) => at,
     }
     if recheck_pending() {
         park_leave(mut p)

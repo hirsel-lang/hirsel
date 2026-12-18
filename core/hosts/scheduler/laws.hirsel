@@ -162,7 +162,8 @@ fn no_lost_wake_across_arm_park_and_thread_unpark() -> Result[(), ()] {
     assert(cell.get(blocking) == 0 && cell.get(nonblocking) == 1)
 
     // Case D: unpark AFTER park_enter must signal eventfd exactly once.
-    assert(park_enter(mut parker))
+    assert(park_enter(mut parker) == EnteredPark)
+    assert(park_enter(mut parker) == AlreadyParked)
     assert(unpark(mut parker))
     assert(!unpark(mut parker))
     park_leave(mut parker)
@@ -742,5 +743,92 @@ fn forget_wakes_parked_waiters_once_and_errors_roll_back_state() -> Result[(), (
         return Error(())
     }
     assert(cell.get(polled) == 0 && parker.state == Empty)
+    Ok(())
+}
+
+@test
+fn bounded_noalloc_kernel_core_and_double_park_refusal() -> Result[(), ()] {
+    // 1. Callback-free begin_idle_park refuses repeated entry while already Parked.
+    let mut p = parker_new()
+    assert(begin_idle_park(mut p, false, false, false, Some(5000), 1000) == ParkWithTimer(5000))
+    assert(begin_idle_park(mut p, false, false, false, Some(5000), 1000) == ParkRefused)
+    assert(p.state == Parked)
+    assert(unpark(mut p))
+    park_leave(mut p)
+    assert(begin_idle_park(mut p, false, false, false, None, 1000) == ParkForever)
+    park_leave(mut p)
+
+    // 2. Fixed-capacity pre-reserved BoundedRegistry: zero list.push, zero callbacks.
+    let mut reg = bounded_new()
+    let Some(tag_a) = make_watch_tag(1, 0, 1) else {
+        return Error(())
+    }
+    let Some(tag_b) = make_watch_tag(1, 0, 2) else {
+        return Error(())
+    }
+    assert(bounded_watch_admit(reg, 0, tag_a) == 0)
+    assert(bounded_watch_commit(mut reg, 0, tag_a) == 0)
+    assert(bounded_watch_admit(reg, 0, tag_b) == ERR_EEXIST)
+
+    // Arm Writing, suspend, receive duplicate EPOLLOUT in one turn -> wake exactly once.
+    let tok1 = bounded_arm(mut reg, 1, 901, tag_a, DIR_WRITING)
+    assert(tok1 != 0)
+    assert(bounded_park(mut reg, 1, 901, tok1, 0, false, 100) == BoundedSuspend(tok1))
+    bounded_begin_turn(mut reg)
+    let b1 = bounded_dispatch(mut reg, tag_a, EV_OUT, false)
+    let b2 = bounded_dispatch(mut reg, tag_a, EV_OUT, false)
+    assert(b1.count == 1 && b2.count == 0)
+    let Some(w1) = bounded_take_captured(mut reg, b1.items[0]) else {
+        return Error(())
+    }
+    assert(w1 == WakeTarget(run: 1, task: 901, token: tok1, reason: Ready))
+    assert(bounded_take_captured(mut reg, b1.items[0]) == None)
+
+    // Expired deadline returns BoundedNeedFinalPoll (callback-free); final try resolves to Ready.
+    let tok2 = bounded_arm(mut reg, 1, 902, tag_a, DIR_READING)
+    assert(bounded_park(mut reg, 1, 902, tok2, 500, false, 500) == BoundedNeedFinalPoll(tok2))
+    bounded_begin_turn(mut reg)
+    let _ = bounded_dispatch(mut reg, tag_a, EV_IN, false)
+    assert(bounded_park_after_final(mut reg, 1, 902, tok2) == Ready)
+    assert(reg.arm_count == 0)
+
+    // Cancel while parked wakes once; subsequent epoll edge & disarm do nothing.
+    let tok3 = bounded_arm(mut reg, 1, 903, tag_a, DIR_READING)
+    assert(bounded_park(mut reg, 1, 903, tok3, 9000, false, 600) == BoundedSuspend(tok3))
+    assert(bounded_nearest_deadline(reg) == Some(9000))
+    let Some(wc) = bounded_wake_cancel(mut reg, 1, 903) else {
+        return Error(())
+    }
+    assert(wc == WakeTarget(run: 1, task: 903, token: tok3, reason: Cancelled))
+    assert(bounded_wake_cancel(mut reg, 1, 903) == None)
+    assert(!bounded_disarm(mut reg, 1, 903, tok3))
+    assert(bounded_nearest_deadline(reg) == None)
+
+    // Forget checks (fd, tag): stale tag_b on fd 0 fails; matching (0, tag_a) succeeds.
+    assert(bounded_forget_commit(mut reg, 0, tag_b).status == ERR_ENOENT)
+    let fg = bounded_forget_commit(mut reg, 0, tag_a)
+    assert(fg.status == 0 && fg.count == 0 && reg.watch_count == 0)
+
+    // Fill all 64 watch slots, confirm 65th returns -ENOMEM, free one, confirm reuse succeeds.
+    for i in 0u64 .. BOUNDED_CAP {
+        let slot: u32 = int.narrow(i)
+        let fd: i32 = int.narrow(i + 10)
+        let Some(t) = make_watch_tag(2, slot, 1) else {
+            return Error(())
+        }
+        assert(bounded_watch_admit(reg, fd, t) == 0)
+        assert(bounded_watch_commit(mut reg, fd, t) == 0)
+    }
+    let Some(extra_tag) = make_watch_tag(2, 100, 1) else {
+        return Error(())
+    }
+    assert(bounded_watch_admit(reg, 99, extra_tag) == ERR_ENOMEM)
+    assert(bounded_watch_commit(mut reg, 99, extra_tag) == ERR_ENOMEM)
+    let Some(first_tag) = make_watch_tag(2, 0, 1) else {
+        return Error(())
+    }
+    assert(bounded_forget_commit(mut reg, 10, first_tag).status == 0)
+    assert(bounded_watch_admit(reg, 99, extra_tag) == 0)
+    assert(bounded_watch_commit(mut reg, 99, extra_tag) == 0)
     Ok(())
 }

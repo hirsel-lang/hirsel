@@ -406,6 +406,16 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                             headers={"net_linux.h": stack + "net_linux.h"}))
     out.append("\n" + call("hirsel_script_test", name="test-net-linux", script=":net-linux-law",
                             data=[], needs_llvm=False))
+    out.append("\n" + call("cxx_library", name="native-sched-linux", preferred_linkage="static",
+                            target_compatible_with=["prelude//os:linux", "prelude//cpu:x86_64"],
+                            srcs=[stack + "sched_linux.c"], headers={"sched_linux.h": stack + "sched_linux.h"},
+                            header_namespace="", compiler_flags=["-Oz", "-fvisibility=hidden"]))
+    out.append("\n" + call("cxx_binary", name="sched-linux-law", deps=[":native-sched-linux", ":native-net-linux"],
+                            srcs=["tools/tests/sched_linux.c"], header_namespace="",
+                            headers={"sched_linux.h": stack + "sched_linux.h", "net_linux.h": stack + "net_linux.h"},
+                            linker_flags=["-pthread"]))
+    out.append("\n" + call("hirsel_script_test", name="test-sched-linux", script=":sched-linux-law",
+                            data=[], needs_llvm=False))
     out.append("\n" + call("cxx_library", name="native-resolver-stream", preferred_linkage="static",
                             target_compatible_with=["prelude//os:linux"],
                             srcs=[stack + "resolver_stream.c", stack + "resolver_right.S"],
