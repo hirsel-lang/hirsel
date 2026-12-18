@@ -8,7 +8,7 @@ fn build_refuses_unreached_declarations_after_disk_reuse() {
     let source = "fn helper() -> u8 { 7u8 }\nfn answer() -> u8 { helper() }\nfn unused[T](take x: T) -> T { x }\ntype Broken = Missing\n";
     let entry = DefPath::from_full("app@1/main/answer").unwrap();
     for stored in [false, true] {
-        let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        let product = Driver::new(crate::TEST_COMPILER)
             .check(request(source, dir.path()), &mut Meter::new(false))
             .unwrap();
         assert_eq!(product.rechecked.is_empty(), stored);
@@ -32,7 +32,7 @@ fn instance_limit_refusal_is_per_build_and_never_served_from_the_store() {
     let dir = tempfile::tempdir().unwrap();
     let source = "fn helper() -> u8 { 7u8 }\nfn answer() -> u8 { helper() }\n";
     let entry = DefPath::from_full("app@1/main/answer").unwrap();
-    let first = Driver::new(hirsel_compiler_id::IDENTITY)
+    let first = Driver::new(crate::TEST_COMPILER)
         .check(request(source, dir.path()), &mut Meter::new(false))
         .unwrap();
     assert!(first.resources.is_empty());
@@ -51,7 +51,7 @@ fn instance_limit_refusal_is_per_build_and_never_served_from_the_store() {
             .message
             .contains("needs instance 2 past the limit of 1")
     );
-    let stored = Driver::new(hirsel_compiler_id::IDENTITY)
+    let stored = Driver::new(crate::TEST_COMPILER)
         .check(request(source, dir.path()), &mut Meter::new(false))
         .unwrap();
     assert!(stored.rechecked.is_empty());

@@ -12,3 +12,8 @@ pub mod operator_cli;
 hirsel_guard::install!();
 #[cfg(test)]
 use hirsel_test_platform::openat2_required;
+
+/// A compiler identity for tests that pass one through without checking it.
+#[cfg(test)]
+const TEST_COMPILER: hirsel_core_ids::CompilerIdentity =
+    hirsel_core_ids::CompilerIdentity::new(hirsel_core_ids::ContentHash([0xc1; 32]));

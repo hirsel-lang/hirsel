@@ -450,7 +450,7 @@ fn run_lowered(
     // objects across 1 and 4 workers for identical bytes and observations.
     let traced = ModuleBuild {
         trace: true,
-        ..hirsel_core_driver::compute::module_build(hirsel_compiler_id::IDENTITY.0)
+        ..hirsel_core_driver::compute::module_build(crate::TEST_COMPILER.0)
     };
     let release = link_module(module, exports, kit, profile, &traced)?;
     engine_census(module, &release.lowered, &release.depths);

@@ -243,3 +243,7 @@ fn span_residue_wasm_parity() {
         assert!(want.matches(&got), "{}: {want:?} vs {got:?}", call.label);
     }
 }
+
+/// A compiler identity for builds that pass one through without checking it.
+const TEST_COMPILER: hirsel_core_ids::CompilerIdentity =
+    hirsel_core_ids::CompilerIdentity::new(hirsel_core_ids::ContentHash([0xc1; 32]));

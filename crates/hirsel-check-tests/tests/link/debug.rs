@@ -268,7 +268,7 @@ fn native_fiber_boundary_has_no_caller() {
     )
     .unwrap();
     let request = CheckRequest::program(app, &core, &app.join("store")).unwrap();
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+    let product = Driver::new(crate::TEST_COMPILER)
         .check(request, &mut Meter::new(false))
         .unwrap();
     let entry = hirsel_core_ids::DefPath::from_full("local/app@1/main/main").unwrap();
@@ -276,7 +276,7 @@ fn native_fiber_boundary_has_no_caller() {
         .join("..")
         .join(std::env::var_os("HIRSEL_CORE_RT_ARCHIVE").expect("native runtime archive"));
     let mut options = NativeOptions::development(
-        hirsel_compiler_id::IDENTITY,
+        crate::TEST_COMPILER,
         super::host_target().triple().into(),
         runtime,
         Link::Driver(test_cc()),

@@ -355,7 +355,7 @@ fn resumed_member_refuses_permissions_outside_the_checked_declarations() {
         panic!("expected an App");
     };
     let dir = tempfile::tempdir().unwrap();
-    let compiler = hirsel_compiler_id::IDENTITY;
+    let compiler = crate::TEST_COMPILER;
     let mut evaluator = Evaluator::new(compiler, dir.path()).unwrap();
     let selection = Selection {
         command: Command::Deploy,

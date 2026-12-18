@@ -20,7 +20,7 @@ fn prog8_unrelated_parse_failure_does_not_suppress_other_results() {
             modules: vec!["broken".into()],
             signatures: false,
         });
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+    let product = Driver::new(crate::TEST_COMPILER)
         .check(req, &mut Meter::new(false))
         .unwrap();
     assert!(!product.accepted());
@@ -50,7 +50,7 @@ fn prog7_invalid_utf8_diagnostics_keep_raw_byte_spans() {
     let dir = tempfile::tempdir().unwrap();
     let req = request("", dir.path());
     std::fs::write(dir.path().join("main.hirsel"), [0xf0, 0x28, 0x8c, 0x28]).unwrap();
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+    let product = Driver::new(crate::TEST_COMPILER)
         .check(req, &mut Meter::new(false))
         .unwrap();
     let diagnostics = product.machine_diagnostics().unwrap();
@@ -70,7 +70,7 @@ fn parser_nesting_exhaustion_keeps_its_file_site_and_limit() {
         "]".repeat(limit)
     );
     let at = source.find("u64").unwrap() as u32;
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+    let product = Driver::new(crate::TEST_COMPILER)
         .check(request(&source, dir.path()), &mut Meter::new(false))
         .unwrap();
     assert!(!product.accepted());

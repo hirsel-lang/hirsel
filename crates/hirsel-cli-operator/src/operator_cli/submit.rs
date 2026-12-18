@@ -320,7 +320,7 @@ pub fn deploy(compiler: hirsel_core_ids::CompilerIdentity, req: Request<O>) -> i
 }
 #[cfg(test)]
 pub(super) fn submit_for_test(req: Request<O>, env: &mut Envelope) -> Result<(), Failure> {
-    submit(hirsel_compiler_id::IDENTITY, req, env)
+    submit(crate::TEST_COMPILER, req, env)
 }
 
 fn submit(

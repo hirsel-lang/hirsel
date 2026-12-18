@@ -57,7 +57,7 @@ fn open(root: &Path, offline: bool, recipes: &[&str], settings: &[&str]) -> Resu
     let settings = settings.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let bindings = Bindings::parse(&recipes).map_err(|f| format!("{f:?}"))?;
     Review::open(
-        hirsel_compiler_id::IDENTITY,
+        crate::TEST_COMPILER,
         store.path(),
         root,
         offline,

@@ -222,7 +222,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
 
     {
         let (evaluator, mut plan) = super::config::open_release(
-            hirsel_compiler_id::IDENTITY,
+            crate::TEST_COMPILER,
             &root.join("review-store"),
             &app_dir,
             false,

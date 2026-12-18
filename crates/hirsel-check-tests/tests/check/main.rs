@@ -19,3 +19,7 @@ fn request(source: &str, dir: &Path) -> CheckRequest {
         entry: None,
     }
 }
+
+/// A compiler identity for tests that pass one through without checking it.
+const TEST_COMPILER: hirsel_core_ids::CompilerIdentity =
+    hirsel_core_ids::CompilerIdentity::new(hirsel_core_ids::ContentHash([0xc1; 32]));

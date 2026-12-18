@@ -6,7 +6,7 @@ use hirsel_core_resolve::{CorpusManifest, PackageManifest};
 #[test]
 fn warm_and_body_edits_reuse_signature_readers_on_disk() {
     let dir = tempfile::tempdir().unwrap();
-    let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
+    let mut driver = Driver::new(crate::TEST_COMPILER);
     let a = "fn callee() -> u64 { 1 }\nfn caller() -> u64 { callee() }\nfn independent() -> u64 { 42 }\n";
     let first = driver
         .check(request(a, dir.path()), &mut Meter::new(false))
@@ -36,11 +36,11 @@ fn warm_and_body_edits_reuse_signature_readers_on_disk() {
         .outcome,
         eval::Outcome::Returned(vec![2])
     );
-    let disk_warm = Driver::new(hirsel_compiler_id::IDENTITY)
+    let disk_warm = Driver::new(crate::TEST_COMPILER)
         .check(request(&b, dir.path()), &mut Meter::new(false))
         .unwrap();
     assert!(disk_warm.rechecked.is_empty());
-    let disk_edit = Driver::new(hirsel_compiler_id::IDENTITY)
+    let disk_edit = Driver::new(crate::TEST_COMPILER)
         .check(request(a, dir.path()), &mut Meter::new(false))
         .unwrap();
     assert!(disk_edit.rechecked.is_empty(), "{:?}", disk_edit.rechecked);
@@ -74,7 +74,7 @@ fn names(product: &CheckProduct) -> Vec<&str> {
 #[test]
 fn actual_name_reads_invalidate_on_new_names_but_shadowed_ones_do_not() {
     let dir = tempfile::tempdir().unwrap();
-    let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
+    let mut driver = Driver::new(crate::TEST_COMPILER);
     let a = "fn local() -> u64 { let invented = 42u64; invented }\nfn missing() -> u64 { future() }\nfn bad() -> u64 { let n = 7; 0 }\n";
     let old = driver
         .check(request(a, dir.path()), &mut Meter::new(false))
@@ -109,7 +109,7 @@ fn actual_name_reads_invalidate_on_new_names_but_shadowed_ones_do_not() {
         std::fs::write(dir.join("core.hirsel"), prelude).unwrap();
         driver.check(req, &mut Meter::new(false)).unwrap()
     };
-    let mut resident = Driver::new(hirsel_compiler_id::IDENTITY);
+    let mut resident = Driver::new(crate::TEST_COMPILER);
     let local = "fn local() -> u64 { let n = 42u64; n }";
     let with_constant = format!("{local}\nconst n: u64 = 7u64\n");
     let mut baseline = None;
@@ -122,7 +122,7 @@ fn actual_name_reads_invalidate_on_new_names_but_shadowed_ones_do_not() {
         for product in [
             check(&mut resident, dir.path(), source, prelude),
             check(
-                &mut Driver::new(hirsel_compiler_id::IDENTITY),
+                &mut Driver::new(crate::TEST_COMPILER),
                 cold_dir.path(),
                 source,
                 prelude,
@@ -146,7 +146,7 @@ fn actual_name_reads_invalidate_on_new_names_but_shadowed_ones_do_not() {
 #[test]
 fn adding_a_definition_rebinds_cached_refusal_sites_without_checking_again() {
     let dir = tempfile::tempdir().unwrap();
-    let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
+    let mut driver = Driver::new(crate::TEST_COMPILER);
     let old = "fn first() -> u64 { 1 }\nfn bad() -> u64 { let n = 7; 0 }\n";
     driver
         .check(request(old, dir.path()), &mut Meter::new(false))
@@ -168,7 +168,7 @@ fn adding_a_definition_rebinds_cached_refusal_sites_without_checking_again() {
 fn session_id_changes_reuse_and_rebind_cached_refusals() {
     let dir = tempfile::tempdir().unwrap();
     let source = "fn bad() -> u64 { let n = 7; 0 }\n";
-    let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
+    let mut driver = Driver::new(crate::TEST_COMPILER);
     let old = driver
         .check(request(source, dir.path()), &mut Meter::new(false))
         .unwrap();
@@ -194,7 +194,7 @@ fn session_id_changes_reuse_and_rebind_cached_refusals() {
         old.diagnostics[0].primary.module,
         edited.diagnostics[0].primary.module
     );
-    let disk = Driver::new(hirsel_compiler_id::IDENTITY)
+    let disk = Driver::new(crate::TEST_COMPILER)
         .check(configured(), &mut Meter::new(false))
         .unwrap();
     assert!(disk.rechecked.is_empty());
@@ -224,7 +224,7 @@ fn directory_source_file_symlinks_are_checked_instead_of_skipped() {
         core: package("core"),
         packages: vec![PackageManifest::directory(&package_dir, package("app"), false).unwrap()],
     };
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+    let product = Driver::new(crate::TEST_COMPILER)
         .check(
             CheckRequest {
                 manifest: None,

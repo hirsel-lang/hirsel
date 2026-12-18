@@ -749,7 +749,7 @@ pub fn run_source_batch(
             pkg.toolchain = true;
         }
     }
-    let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
+    let mut driver = Driver::new(crate::TEST_COMPILER);
     let mut meter = Meter::new(false);
 
     let (_, module) =
@@ -849,7 +849,7 @@ pub fn run_source_batch(
         }
     }
     if let Some(dir) = &env.emit {
-        let build = hirsel_core_driver::compute::module_build(hirsel_compiler_id::IDENTITY.0);
+        let build = hirsel_core_driver::compute::module_build(crate::TEST_COMPILER.0);
         let wasm = link_module(&module, &identities, &env.kit, profile, &build)?.wasm;
         let mut hc = Hc::new(&wasm, None, Vec::new())?;
         let mut timed = Vec::new();

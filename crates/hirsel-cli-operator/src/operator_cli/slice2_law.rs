@@ -175,7 +175,7 @@ fn placement_regions_lower_and_offline_plan_needs_no_context() {
     };
     let group = |dir: &std::path::Path| -> Result<config::GroupPlan, String> {
         let recipes = bound.iter().cloned().collect();
-        config::Declaration::open(hirsel_compiler_id::IDENTITY, dir, &[], &recipes, None)
+        config::Declaration::open(crate::TEST_COMPILER, dir, &[], &recipes, None)
             .map_err(|f| f.to_string())?
             .group("web")
             .map_err(|e| e.to_string())

@@ -191,3 +191,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+/// A compiler identity for builds that pass one through without checking it.
+const TEST_COMPILER: hirsel_core_ids::CompilerIdentity =
+    hirsel_core_ids::CompilerIdentity::new(hirsel_core_ids::ContentHash([0xc1; 32]));

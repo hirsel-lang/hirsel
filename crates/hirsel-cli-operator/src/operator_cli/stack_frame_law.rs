@@ -281,7 +281,7 @@ fn held_decision_reopens_the_pinned_recipe_under_current_limits() {
     bounds.recipe_bytes = size;
     assert_eq!(
         inputs
-            .reopen(hirsel_compiler_id::IDENTITY, &bounds, None, Some(&packages))
+            .reopen(crate::TEST_COMPILER, &bounds, None, Some(&packages))
             .unwrap()
             .upload
             .unwrap()
@@ -290,7 +290,7 @@ fn held_decision_reopens_the_pinned_recipe_under_current_limits() {
     );
     bounds.recipe_bytes = size - 1;
     let refused = inputs
-        .reopen(hirsel_compiler_id::IDENTITY, &bounds, None, Some(&packages))
+        .reopen(crate::TEST_COMPILER, &bounds, None, Some(&packages))
         .err()
         .unwrap();
     assert_eq!(refused.field(), Some("template"));
@@ -300,7 +300,7 @@ fn held_decision_reopens_the_pinned_recipe_under_current_limits() {
     fs::remove_file(&template).unwrap();
     fs::copy(store.path(ObjectKind::Recipe, root), &template).unwrap();
     let refused = inputs
-        .reopen(hirsel_compiler_id::IDENTITY, &bounds, None, Some(&packages))
+        .reopen(crate::TEST_COMPILER, &bounds, None, Some(&packages))
         .err()
         .unwrap();
     assert_eq!(refused.field(), Some("template"));

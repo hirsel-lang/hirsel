@@ -468,7 +468,7 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
             install.decision,
             hirsel_core_driver::app::distribution::review_digest(
                 host.try_into().unwrap(),
-                hirsel_compiler_id::IDENTITY,
+                crate::TEST_COMPILER,
                 hirsel_core_driver::host::HOST_TARGET.triple(),
             )
         );
@@ -593,7 +593,7 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
         .unwrap() else {
             panic!()
         };
-        super::decision::decide(hirsel_compiler_id::IDENTITY, req)
+        super::decision::decide(crate::TEST_COMPILER, req)
     };
     let mut wrong_id = original.clone();
     wrong_id["operation"]["id"] = serde_json::json!("app/foreign");

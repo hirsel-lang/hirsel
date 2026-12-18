@@ -169,7 +169,7 @@ fn dogfood_offline_resolves_default_store_and_names_missing_recipe() {
     assert_eq!(env.result_ref()["unchecked"], serde_json::json!([]));
     assert_eq!(env.outcome.phase, None);
 
-    let identity = hirsel_compiler_id::IDENTITY;
+    let identity = crate::TEST_COMPILER;
     let options = NativeOptions::development(
         identity,
         HOST_TARGET.triple().into(),
@@ -780,14 +780,8 @@ fn pinned_and_published_classes_lower_the_same_valued_ceiling() {
     let recipes = [("hub", &recipe), ("worker", &recipe)]
         .map(|(k, v)| (k.to_owned(), v.clone()))
         .into();
-    let declaration = config::Declaration::open(
-        hirsel_compiler_id::IDENTITY,
-        temp.path(),
-        &[],
-        &recipes,
-        None,
-    )
-    .unwrap();
+    let declaration =
+        config::Declaration::open(crate::TEST_COMPILER, temp.path(), &[], &recipes, None).unwrap();
     let plan = declaration.group("hub").unwrap();
     let [published, pinned] = plan.registration.classes.as_slice() else {
         panic!("expected both classes");
@@ -867,14 +861,8 @@ fn unbound_pinned_template_plans_unresolved_and_refuses_delivery() {
     );
 
     let recipes = hub.into();
-    let declaration = config::Declaration::open(
-        hirsel_compiler_id::IDENTITY,
-        temp.path(),
-        &[],
-        &recipes,
-        None,
-    )
-    .unwrap();
+    let declaration =
+        config::Declaration::open(crate::TEST_COMPILER, temp.path(), &[], &recipes, None).unwrap();
     assert_eq!(
         declaration.group("hub").err().unwrap().to_string(),
         "Places `fixed`: missing required recipe worker"
