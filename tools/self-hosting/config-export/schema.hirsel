@@ -3,6 +3,8 @@ type Rows {
     names: List[String],
     canonical: List[String],
     descriptors: List[String],
+    hooked: bool,
+    nodes: u64,
 }
 
 type Encoding {
@@ -21,7 +23,57 @@ fn name(m: source.syntax.Module, token: u32) -> String {
     s
 }
 
-fn shape(m: source.syntax.Module, mut rows: Rows, ty: source.syntax.TypeId) -> Encoding {
+fn charge(mut rows: Rows, depth: u64) {
+    if depth >= 64 { fail("host.data.schema_depth") }
+    if rows.nodes >= 65536 { fail("host.data.schema_nodes") }
+    rows.nodes += 1
+}
+
+fn unique(mut seen: Map[String, bool], n: String) -> Result[(), String] {
+    if option.is_some(map.get(seen, n)) { return Error("duplicate schema declaration: \(n)") }
+    map.insert(mut seen, clone(n), true)
+    Ok(())
+}
+
+fn unique_fields(m: source.syntax.Module, fs: source.syntax.Range) -> Result[(), String] {
+    let mut names: Map[String, bool] = map.new()
+    for i in 0u32 .. fs.len {
+        let f = m.fields[int.widen(fs.start + i)]
+        if f.name != source.syntax.NO_TOKEN { unique(mut names, name(m, f.name))? }
+    }
+    Ok(())
+}
+
+fn declarations(m: source.syntax.Module) -> Result[(), String] {
+    let mut types: Map[String, bool] = map.new()
+    for r in m.records {
+        unique(mut types, name(m, r.name))?
+        unique_fields(m, r.fields)?
+    }
+    for s in m.sums {
+        unique(mut types, name(m, s.name))?
+        let mut cases: Map[String, bool] = map.new()
+        for i in 0u32 .. s.variants.len {
+            let v = m.variants[int.widen(s.variants.start + i)]
+            unique(mut cases, name(m, v.name))?
+            unique_fields(m, v.fields)?
+        }
+    }
+    for a in m.aliases { unique(mut types, name(m, a.name))? }
+    Ok(())
+}
+
+fn codec(m: source.syntax.Module, bounds: source.syntax.Range) -> bool {
+    for i in 0u32 .. bounds.len {
+        let t = m.type_args[int.widen(bounds.start + i)]
+        let source.syntax.Named(name: token, ..) = source.syntax.type_expr_of(m, t) else { fail("schema bound") }
+        if name(m, token) == "codec" { return true }
+    }
+    false
+}
+
+fn shape(m: source.syntax.Module, mut rows: Rows, ty: source.syntax.TypeId, depth: u64) -> Encoding {
+    charge(mut rows, depth)
     let source.syntax.Named(name: token, args: args) = source.syntax.type_expr_of(m, ty) else {
         fail("unsupported built-in field type")
     }
@@ -35,6 +87,7 @@ fn shape(m: source.syntax.Module, mut rows: Rows, ty: source.syntax.TypeId) -> E
         }
         if tag == 3 {
             assert(args.len == 2)
+            charge(mut rows, depth + 1)
             let key = m.type_args[int.widen(args.start)]
             let source.syntax.Named(name: k, args: a) = source.syntax.type_expr_of(m, key) else {
                 fail("expected String key")
@@ -43,7 +96,7 @@ fn shape(m: source.syntax.Module, mut rows: Rows, ty: source.syntax.TypeId) -> E
         } else {
             assert(args.len == 1)
         }
-        let item = shape(m, mut rows, m.type_args[int.widen(args.start + args.len - 1)])
+        let item = shape(m, mut rows, m.type_args[int.widen(args.start + args.len - 1)], depth + 1)
         return Encoding(json: "{\"\(n)\":\(item.json)}", wire: "\(tag)\n\(item.wire)")
     }
     let scalar = match n {
@@ -58,12 +111,14 @@ fn shape(m: source.syntax.Module, mut rows: Rows, ty: source.syntax.TypeId) -> E
     if !string.is_empty(scalar) {
         return Encoding(json: "{\"Scalar\":\"\(scalar)\"}", wire: "0\n\(text(n))")
     }
-    let i = nominal(m, mut rows, n)
+    let i = nominal(m, mut rows, n, depth + 1)
     Encoding(json: "{\"Named\":\(i)}", wire: "6\n\(i)\n")
 }
 
 fn declared(m: source.syntax.Module, f: source.syntax.FieldDef, empty: bool) -> Encoding {
     if empty {
+        let source.syntax.Named(name: t, ..) = source.syntax.type_expr_of(m, f.ty) else { fail("git_auth type") }
+        assert(name(m, t) == "List")
         assert(f.default_value == source.syntax.NO_TOKEN)
         return Encoding(json: "[]", wire: "1\n3\n0\n")
     }
@@ -75,6 +130,9 @@ fn declared(m: source.syntax.Module, f: source.syntax.FieldDef, empty: bool) -> 
         fail("expected a scalar default")
     }
     let kind = name(m, t)
+    if kind == "Option" && name(m, f.default_value) == "None" {
+        return Encoding(json: "null", wire: "0\n")
+    }
     if kind == "String" {
         let mut b: Bytes = list.new()
         assert(token.kind == source.lex.STRING && source.lex.decode(m.source, token, mut b, 1048576))
@@ -102,16 +160,20 @@ fn declared(m: source.syntax.Module, f: source.syntax.FieldDef, empty: bool) -> 
     }
 }
 
-fn fields(m: source.syntax.Module, mut rows: Rows, fs: source.syntax.Range, labelled: bool, config: bool) -> Encoding {
+fn fields(m: source.syntax.Module, mut rows: Rows, fs: source.syntax.Range, labelled: bool,
+          config: bool, defaults: bool, depth: u64) -> Encoding {
+    let mut has_git_auth = false
     let mut json = string.new()
     let mut wire = "\(fs.len)\n"
     for i in 0u32 .. fs.len {
         let f = m.fields[int.widen(fs.start + i)]
-        let ty = shape(m, mut rows, f.ty)
+        let ty = shape(m, mut rows, f.ty, depth)
         if i > 0 { string.push(mut json, ",") }
         assert(labelled == (f.name != source.syntax.NO_TOKEN))
         if labelled {
             let n = name(m, f.name)
+            if n == "git_auth" { has_git_auth = true }
+            if !defaults && f.default_value != source.syntax.NO_TOKEN { fail("field default requires codec") }
             let d = declared(m, f, config && n == "git_auth")
             string.push(mut json, "{\"name\":\"\(n)\",\"shape\":\(ty.json),\"default\":\(d.json)}")
             string.push(mut wire, "\(text(n))\(ty.wire)\(d.wire)")
@@ -120,14 +182,17 @@ fn fields(m: source.syntax.Module, mut rows: Rows, fs: source.syntax.Range, labe
             string.push(mut wire, ty.wire)
         }
     }
+    if config && !has_git_auth { fail("missing git_auth") }
     Encoding(json: "[\(json)]", wire: take wire)
 }
 
-fn body(m: source.syntax.Module, mut rows: Rows, n: String) -> (Encoding, String) {
+fn body(m: source.syntax.Module, mut rows: Rows, n: String, depth: u64) -> (Encoding, String) {
     for record in m.records {
         if name(m, record.name) == n {
+            assert(!record.is_resource && !record.is_scoped && !record.sealed && record.generics.len == 0)
+            assert(record.compact == source.syntax.NO_TOKEN && option.is_none(record.via))
             let config = rows.module == "user_v1" && n == "Config"
-            let fs = fields(m, mut rows, record.fields, true, config)
+            let fs = fields(m, mut rows, record.fields, true, config, codec(m, record.bounds), depth)
             let hook = if record.validate == source.syntax.NO_TOKEN {
                 ""
             } else {
@@ -138,13 +203,16 @@ fn body(m: source.syntax.Module, mut rows: Rows, n: String) -> (Encoding, String
     }
     for sum in m.sums {
         if name(m, sum.name) != n { continue }
+        if depth == 1 { fail("root must be a concrete record") }
+        assert(!sum.is_scoped && !sum.sealed && sum.generics.len == 0)
+        assert(sum.compact == source.syntax.NO_TOKEN && option.is_none(sum.via))
         let mut json = string.new()
         let mut wire = "1\n\(sum.variants.len)\n"
         for i in 0u32 .. sum.variants.len {
             let v = m.variants[int.widen(sum.variants.start + i)]
             let label = name(m, v.name)
             let labelled = v.fields.len > 0 && m.fields[int.widen::[u32, u64](v.fields.start)].name != source.syntax.NO_TOKEN
-            let fs = fields(m, mut rows, v.fields, labelled, false)
+            let fs = fields(m, mut rows, v.fields, labelled, false, false, depth)
             let kind = if labelled { "Labelled" } else { "Positional" }
             let tag = if labelled { "0" } else { "1" }
             if i > 0 { string.push(mut json, ",") }
@@ -156,7 +224,8 @@ fn body(m: source.syntax.Module, mut rows: Rows, n: String) -> (Encoding, String
     fail("unknown built-in schema type")
 }
 
-fn nominal(m: source.syntax.Module, mut rows: Rows, n: String) -> u64 {
+fn nominal(m: source.syntax.Module, mut rows: Rows, n: String, depth: u64) -> u64 {
+    charge(mut rows, depth)
     let index = list.len(rows.names)
     for i in 0u64 .. index {
         if rows.names[i] == n { return i }
@@ -164,16 +233,33 @@ fn nominal(m: source.syntax.Module, mut rows: Rows, n: String) -> u64 {
     list.push(mut rows.names, clone(n))
     list.push(mut rows.canonical, "")
     list.push(mut rows.descriptors, "")
-    let (b, hook) = body(m, mut rows, n)
+    let (b, hook) = body(m, mut rows, n, depth + 1)
+    if !string.is_empty(hook) { rows.hooked = true }
     let module = clone(rows.module)
     rows.canonical[index] = "{\"module\":\"\(module)\",\"name\":\"\(n)\",\"body\":\(b.json)\(hook)}"
     rows.descriptors[index] = "\(text(module))\(text(n))\(b.wire)0\n"
     index
 }
 
-fn generate(m: source.syntax.Module, module: String, root: String) -> String {
-    let mut rows = Rows(module: clone(module), names: list.new(), canonical: list.new(), descriptors: list.new())
-    let _ = nominal(m, mut rows, root)
+type Built {
+    names: List[String],
+    digest: String,
+    canonical: String,
+    plan: String,
+    hooked: bool,
+}
+
+fn contains_name(names: List[String], n: String) -> bool {
+    for existing in names {
+        if existing == n { return true }
+    }
+    false
+}
+
+fn generate(m: source.syntax.Module, module: String, root: String) -> Built {
+    let mut rows = Rows(module: clone(module), names: list.new(), canonical: list.new(), descriptors: list.new(), hooked: false, nodes: 0)
+    let _ = nominal(m, mut rows, root, 0)
+    if module == "user_v1" && root == "Config" { assert(!rows.hooked) }
     let mut canonical = "[1,\"\(module)\",["
     let mut result = "\(text(module))\(list.len(rows.names))\n"
     for i in 0u64 .. list.len(rows.names) {
@@ -182,19 +268,17 @@ fn generate(m: source.syntax.Module, module: String, root: String) -> String {
         string.push(mut result, rows.descriptors[i])
     }
     string.push(mut canonical, "]]")
-    let hash = std.sha256.hash(string.as_bytes(canonical))
-    let digits = "0123456789abcdef"
-    let mut digest = string.new()
-    for i in 0u64 .. 32 {
-        let hi: u64 = int.widen(hash[i] >> 4)
-        let lo: u64 = int.widen(hash[i] & 15)
-        string.push(mut digest, string.slice(digits, hi, hi + 1))
-        string.push(mut digest, string.slice(digits, lo, lo + 1))
-    }
-    "\(text(digest))\(result)"
+    let digest = hex_digest(string.as_bytes(canonical))
+    let plan = "\(text(digest))\(result)"
+    Built(names: clone(rows.names), digest: take digest, canonical: take canonical, plan: take plan, hooked: rows.hooked)
 }
 
 pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let mode = clone(option.unwrap(args.get(argv, 0)))
+    if mode == "--catalog" {
+        stdout.write(out, inventory(argv)) ?=> |_| Exit(status: 74)
+        return Ok(())
+    }
     let mut raw: Bytes = list.new()
     while list.len(raw) <= 1048576 {
         let mut chunk: Bytes = list.with_capacity(65536)
@@ -206,8 +290,21 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Ex
         let _ = stderr.write(err, "invalid built-in schema\n")
         return Error(Exit(status: 65))
     }
-    let module = clone(option.unwrap(args.get(argv, 0)))
-    let root = clone(option.unwrap(args.get(argv, 1)))
-    stdout.write(out, generate(m, module, root)) ?=> |_| Exit(status: 74)
+    if mode == "--syntax" {
+        stdout.write(out, syntax_identity(m)) ?=> |_| Exit(status: 74)
+        return Ok(())
+    }
+    if let Error(message) = declarations(m) {
+        let _ = stderr.write(err, "\(message)\n")
+        return Error(Exit(status: 65))
+    }
+    let result = if mode == "--module" {
+        products(m, argv)
+    } else {
+        let root = clone(option.unwrap(args.get(argv, 1)))
+        let built = generate(m, mode, root)
+        clone(built.plan)
+    }
+    stdout.write(out, result) ?=> |_| Exit(status: 74)
     Ok(())
 }

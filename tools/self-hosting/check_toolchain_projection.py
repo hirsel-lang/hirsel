@@ -25,9 +25,9 @@ def build(args):
         units.append(('main', source('input') + main))
         return export.compile_units(work, name, args.seed, digest, shell, runtime, units)
 
-    *reader, (_, generator) = export.GENERATOR
-    stage = compile_entry('generator', reader, [('schema', (export.ROOT / generator).read_bytes()),
-                                               ('schema', source('schema'))], source('generate'))
+    stage = compile_entry('generator', export.GENERATOR,
+                          [('schema', (export.ROOT / path).read_bytes()) for path in export.SCHEMA_ENTRY]
+                          + [('schema', source('schema'))], source('generate'))
     raw = b'\n'.join((export.ROOT / path).read_bytes() for path in export.SCHEMAS['pkg_v1'][1])
 
     def generate(root, data, name):

@@ -1,0 +1,162 @@
+type Projection {
+    decl: String,
+    value: String,
+}
+
+fn rust_shape(m: source.syntax.Module, ty: source.syntax.TypeId, v: String) -> Projection {
+    let source.syntax.Named(name: token, args: a) = source.syntax.type_expr_of(m, ty) else {
+        fail("unsupported built-in field type")
+    }
+    let n = name(m, token)
+    if a.len != 0 {
+        let last = m.type_args[int.widen(a.start + a.len - 1)]
+        let inner = rust_shape(m, last, "x")
+        let (decl, function) = match n {
+            "List" => ("Vec<\(inner.decl)>", "sequence"),
+            "Option" => ("Option<\(inner.decl)>", "optional"),
+            "Map" => ("Vec<(String,\(inner.decl))>", "pairs"),
+            _ => fail("unsupported collection"),
+        }
+        return Projection(decl: take decl, value: "\(function)(\(v),|x|\(inner.value))")
+    }
+    let value = match n {
+        "String" => "\(v).as_str().map(str::to_owned)",
+        "Bytes" => "sequence(\(v),|x|x.as_u64()?.try_into().ok())",
+        "bool" => "\(v).as_bool()",
+        "u64" => "\(v).as_str()?.parse().ok()",
+        "u8" | "u16" | "u32" => "\(v).as_u64()?.try_into().ok()",
+        _ => "\(n)::project(\(v))",
+    }
+    Projection(decl: if n == "Bytes" { "Vec<u8>" } else { clone(n) }, value: take value)
+}
+
+fn rust_fields(m: source.syntax.Module, fs: source.syntax.Range, record: bool) -> Projection {
+    let mut decl = string.new()
+    let mut value = string.new()
+    let labelled = fs.len > 0 && m.fields[int.widen::[u32, u64](fs.start)].name != source.syntax.NO_TOKEN
+    for i in 0u32 .. fs.len {
+        let f = m.fields[int.widen(fs.start + i)]
+        if labelled {
+            let n = name(m, f.name)
+            let field = rust_shape(m, f.ty, "v.get(\"\(n)\")?")
+            if record { string.push(mut decl, "pub") }
+            string.push(mut decl, " r#\(n):\(field.decl),")
+            string.push(mut value, "r#\(n):\(field.value)?,")
+        } else {
+            let field = rust_shape(m, f.ty, "p.get(\(i))?")
+            if i > 0 {
+                string.push(mut decl, ",")
+                string.push(mut value, ",")
+            }
+            string.push(mut decl, field.decl)
+            string.push(mut value, "\(field.value)?")
+        }
+    }
+    if record || labelled {
+        Projection(decl: "{\(decl)}", value: "{\(value)}")
+    } else if fs.len != 0 {
+        Projection(decl: "(\(decl))", value: "(\(value))")
+    } else {
+        Projection(decl: "", value: "")
+    }
+}
+
+fn rust_nominal(m: source.syntax.Module, n: String) -> String {
+    let derive = "#[derive(Clone,Debug,PartialEq)]"
+    let indent = "                            "
+    for r in m.records {
+        if name(m, r.name) != n { continue }
+        let fields = rust_fields(m, r.fields, true)
+        return "\(derive) pub struct \(n) \(fields.decl)\n\(indent)impl \(n) {pub(super) fn project(v:&Value)->Option<Self>{ Some(Self\(fields.value)) } }\n"
+    }
+    for s in m.sums {
+        if name(m, s.name) != n { continue }
+        let mut decl = string.new()
+        let mut arms = string.new()
+        for i in 0u32 .. s.variants.len {
+            let variant = m.variants[int.widen(s.variants.start + i)]
+            let label = name(m, variant.name)
+            let fields = rust_fields(m, variant.fields, false)
+            string.push(mut decl, "\(label)\(fields.decl),\n")
+            string.push(mut arms, "\"\(label)\"=>Self::\(label)\(fields.value),\n")
+        }
+        let mut out = "\(derive) pub enum \(n) {\(decl)}\n\(indent)impl \(n) {fn project(v:&Value)->Option<Self>{ "
+        string.push(mut out, "let v_case=v.get(\"case\")?.as_str()?; let p=v.get(\"fields\")?; let v=p;\n")
+        string.push(mut out, "\(indent)let _=v; Some(match v_case { \(arms) _=>return None }) } }\n")
+        return take out
+    }
+    fail("unknown nominal")
+}
+
+fn constants(m: source.syntax.Module, mut out: String) {
+    for c in m.constants {
+        if c.visibility != source.syntax.PUBLIC { continue }
+        let source.syntax.Named(name: t, args: a) = source.syntax.type_expr_of(m, c.ty) else {
+            fail("expected public u64 constant")
+        }
+        assert(name(m, t) == "u64" && a.len == 0)
+        let source.syntax.Literal(token: token) = source.syntax.expr(m, c.value) else {
+            fail("expected literal constant")
+        }
+        for b in source.syntax.spelling(m, token) { assert(b >= b'0' && b <= b'9') }
+        let Ok(value) = source.number.integer(m.source, source.syntax.token(m, token), source.number.U64, false) else {
+            fail("u64 constant out of range")
+        }
+        string.push(mut out, "pub const \(name(m, c.name)): u64 = \(source.number.word(value));\n")
+    }
+}
+
+fn rust_config(module: String, root: String, digest: String, hooked: bool) -> String {
+    let path = "include_bytes!(concat!(env!(\"OUT_DIR\"),\"/\(module).\(root)"
+    let load = if hooked {
+        "Descriptor::validated(\(path).witness\")))"
+    } else {
+        "Descriptor::embedded(\(path).json\")),\"\(digest)\")"
+    }
+    let mut out = "impl crate::Config for \(root) {\n                fn schema()->&'static Descriptor {\n"
+    string.push(mut out, "                    static S:std::sync::OnceLock<Descriptor>=std::sync::OnceLock::new();\n")
+    string.push(mut out, "                    S.get_or_init(||\(load).unwrap())\n                }\n")
+    string.push(mut out, "                fn from_value(v:&Value)->Option<Self>{Self::project(v)}\n            }\n")
+    take out
+}
+
+fn products(m: source.syntax.Module, argv: Args) -> String {
+    let module = clone(option.unwrap(args.get(argv, 1)))
+    let mut seen: List[String] = list.new()
+    let mut records = string.new()
+    let mut rust = "pub mod \(module) {use super::*;\n"
+    if module == "host_v1" || module == "registry" { constants(m, mut rust) }
+    for i in 2u64 .. args.len(argv) {
+        let root = clone(option.unwrap(args.get(argv, i)))
+        let built = generate(m, module, root)
+        string.push(mut records, "\(built.digest) \(built.canonical)\n")
+        for n in built.names {
+            if contains_name(seen, n) { continue }
+            list.push(mut seen, clone(n))
+            if module == "pkg_v1" && root == "EdgePolicy" {
+                string.push(mut rust, "#[derive(serde::Serialize)]\n")
+            }
+            string.push(mut rust, rust_nominal(m, n))
+        }
+        string.push(mut rust, rust_config(module, root, built.digest, built.hooked))
+    }
+    string.push(mut records, rust)
+    string.push(mut records, "}\n")
+    take records
+}
+
+fn inventory(argv: Args) -> String {
+    let mut out = "pub fn schema(root:&str)->Option<&'static Descriptor>{match root{"
+    let mut all = "pub fn catalog() -> Vec<&'static Descriptor> { vec!["
+    let mut i = 1u64
+    while i < args.len(argv) {
+        let module = clone(option.unwrap(args.get(argv, i)))
+        let root = clone(option.unwrap(args.get(argv, i + 1)))
+        let load = "<\(module)::\(root) as Config>::schema()"
+        string.push(mut out, "\"\(module).\(root)\"=>Some(\(load)),\n")
+        if i > 1 { string.push(mut all, ",") }
+        string.push(mut all, load)
+        i += 2
+    }
+    "\(out)_=>None}}\n\(all)] }\n"
+}

@@ -56,7 +56,8 @@ SCHEMAS = {
     'workloads_v1': (('Config',), (f'{BASE}/workloads_v1.hirsel', GRANTS)),
 }
 GENERATOR = READER + [('source.syntax', f'compiler/hirsel-source/{file}.hirsel')
-                      for file in ('syntax', 'syntax_items', 'syntax_copy')] + [('main', f'{EXPORT}/schema.hirsel')]
+                      for file in ('syntax', 'syntax_items', 'syntax_copy')]
+SCHEMA_ENTRY = [f'{EXPORT}/schema.hirsel', f'{EXPORT}/typed.hirsel', f'{EXPORT}/identity.hirsel']
 EXPORTER = READER + [
     ('std.float', f'core/std/{file}.hirsel') for file in ('float-ieee', 'float-math', 'float')
 ] + [('core.sha3', 'core/core/sha3.hirsel')] + [
@@ -139,7 +140,7 @@ def catalog(plans):
 
 
 def inventory():
-    return dict.fromkeys([path for _, path in GENERATOR + EXPORTER] + ENTRY
+    return dict.fromkeys([path for _, path in GENERATOR + EXPORTER] + SCHEMA_ENTRY + ENTRY
                          + [path for _, paths in SCHEMAS.values() for path in paths])
 
 
@@ -149,8 +150,9 @@ def build(args):
     work = args.work.resolve()
     work.mkdir(mode=0o700)
     runtime = binding.freeze(work / 'runtime')
-    generator = compile_units(work, 'generator', args.seed, digest, shell, runtime,
-                              [(unit, files[path]) for unit, path in GENERATOR])
+    units = [(unit, files[path]) for unit, path in GENERATOR]
+    units.append(('main', b'\n'.join(files[path] for path in SCHEMA_ENTRY)))
+    generator = compile_units(work, 'generator', args.seed, digest, shell, runtime, units)
     plans = generate(work, generator, runtime, files)
     units = [(unit, files[path]) for unit, path in EXPORTER]
     units.append(('main', catalog(plans) + b'\n'.join(files[path] for path in ENTRY)))
