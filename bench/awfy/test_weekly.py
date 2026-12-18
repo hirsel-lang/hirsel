@@ -172,3 +172,7 @@ class WeeklyBoard(unittest.TestCase):
             result = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(result.returncode, 2)
             self.assertIn("incomplete A/A pairs", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
