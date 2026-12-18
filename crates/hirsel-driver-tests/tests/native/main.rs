@@ -7,7 +7,6 @@ mod contracts;
 mod entries;
 mod finalizer;
 mod host_ops;
-mod instances;
 mod list;
 mod numeric;
 mod places;
