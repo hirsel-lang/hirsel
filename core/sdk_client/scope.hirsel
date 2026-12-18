@@ -1,0 +1,272 @@
+pub type SlotKind: key = Table | Log | Cell
+
+pub type SlotDescriptor {
+    kind: SlotKind,
+    disclosed: bool,
+}
+
+type Item {
+    key: Bytes,
+    value: Bytes,
+}
+
+type SlotImage {
+    descriptor: SlotDescriptor,
+    table: Option[Bytes],
+    items: List[Item],
+    spans: List[wire.KeySpan],
+    suffix: u64,
+}
+
+pub opaque type ImageScope {
+    slots: List[SlotImage],
+}
+
+fn collection(rows: Option[Bytes], spans: List[wire.KeySpan]) -> Option[Bytes] {
+    if rows != None {
+        return clone(rows)
+    }
+    for span in spans {
+        if let Some(lo) = span.lo {
+            if list.len(lo) >= 4 {
+                return Some(clone(list.slice(lo, 0, 4)))
+            }
+        }
+    }
+    for span in spans {
+        if let Some(hi) = span.hi {
+            if list.len(hi) > 4 {
+                return Some(clone(list.slice(hi, 0, 4)))
+            }
+        }
+    }
+    None
+}
+
+fn clip(span: wire.KeySpan, table: Option[Bytes]) -> Option[wire.KeySpan] {
+    let mut lo: Option[Bytes] = None
+    let mut hi: Option[Bytes] = None
+    if let Some(bound) = span.lo {
+        let Some(id) = table else {
+            return None
+        }
+        let side = list.compare_bytes(list.slice(bound, 0, order.min(4u64, list.len(bound))), id)
+        if side == Greater {
+            return None
+        }
+        if side == Equal && list.len(bound) > 4 {
+            lo = Some(clone(list.slice(bound, 4, list.len(bound))))
+        }
+    }
+    if let Some(bound) = span.hi {
+        let Some(id) = table else {
+            return None
+        }
+        if list.compare_bytes(bound, id) != Greater {
+            return None
+        }
+        if list.len(bound) > 4 && list.slice(bound, 0, 4) == id {
+            hi = Some(clone(list.slice(bound, 4, list.len(bound))))
+        }
+    }
+    Some(wire.KeySpan(lo: take lo, hi: take hi))
+}
+
+fn clipped(table: Option[Bytes], spans: List[wire.KeySpan]) -> List[wire.KeySpan] {
+    let id = collection(table, spans)
+    let mut out: List[wire.KeySpan] = list.new()
+    for span in spans {
+        let Some(take current) = clip(span, id) else {
+            continue
+        }
+        let n = list.len(out)
+        if n > 0 && out[n - 1].hi == current.lo {
+            out[n - 1].hi = clone(current.hi)
+        } else {
+            list.push(mut out, take current)
+        }
+    }
+    take out
+}
+
+pub fn open(
+    image: kernel.Image,
+    slots: List[SlotDescriptor],
+) -> Result[ImageScope, kernel.ImageError] {
+    let mut scope = ImageScope(slots: list.new())
+    for descriptor in slots {
+        list.push(
+            mut scope.slots,
+            SlotImage(
+                descriptor: clone(descriptor),
+                table: None,
+                items: list.new(),
+                spans: list.new(),
+                suffix: 0,
+            ),
+        )
+    }
+    for row in image.rows {
+        let i: u64 = int.widen(row.slot)
+        if i >= list.len(slots) {
+            return Error(UnknownSlot(row.slot))
+        }
+        let Some(value) = row.value else {
+            return Error(RowValue)
+        }
+        if list.len(row.key) < 4 {
+            return Error(RowKey)
+        }
+        let prefix = list.slice(row.key, 0, 4)
+        if let Some(id) = scope.slots[i].table {
+            if id != prefix {
+                return Error(RowKey)
+            }
+        } else {
+            scope.slots[i].table = Some(clone(prefix))
+        }
+        let key = clone(list.slice(row.key, 4, list.len(row.key)))
+        list.push(mut scope.slots[i].items, Item(key: take key, value: clone(value)))
+    }
+    if !kernel.valid_covers(image.covers) {
+        return Error(InvalidCoverage)
+    }
+    for cover in image.covers {
+        let i: u64 = int.widen(cover.slot)
+        if i >= list.len(slots) {
+            return Error(UnknownSlot(cover.slot))
+        }
+        if let Covered(spans, tail) = cover.cover {
+            if !slots[i].disclosed {
+                return Error(CoverOnOpaqueSlot(cover.slot))
+            }
+            if let Some(count) = tail {
+                if count != 0 && slots[i].kind != Log {
+                    return Error(TailOnNonLog(cover.slot))
+                }
+                scope.slots[i].suffix = count
+            }
+            scope.slots[i].spans = clipped(scope.slots[i].table, spans)
+        }
+    }
+    Ok(take scope)
+}
+
+fn below(key: Bytes, end: Option[Bytes]) -> bool {
+    match end {
+        Some(hi) => list.compare_bytes(key, hi) == Less,
+        None => true,
+    }
+}
+
+fn covered(slot: SlotImage, mut cursor: u64, start: Bytes, end: Option[Bytes]) -> bool {
+    if !below(start, end) {
+        return true
+    }
+    while cursor < list.len(slot.spans) && !below(start, slot.spans[cursor].hi) {
+        cursor += 1
+    }
+    if cursor == list.len(slot.spans) {
+        return false
+    }
+    if let Some(lo) = slot.spans[cursor].lo {
+        if list.compare_bytes(lo, start) == Greater {
+            return false
+        }
+    }
+    if let Some(hi) = slot.spans[cursor].hi {
+        return !below(hi, end)
+    }
+    true
+}
+
+fn after(key: Bytes) -> Bytes {
+    let mut next = clone(key)
+    list.push(mut next, 0)
+    take next
+}
+
+fn lower_bound(slot: SlotImage, key: Bytes) -> u64 {
+    let mut lo = 0u64
+    let mut hi = list.len(slot.items)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if list.compare_bytes(slot.items[mid].key, key) == Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn point_index(slot: SlotImage, key: Bytes) -> Option[Option[u64]] {
+    if !slot.descriptor.disclosed || slot.descriptor.kind == Cell {
+        return None
+    }
+    let i = lower_bound(slot, key)
+    if i < list.len(slot.items) && slot.items[i].key == key {
+        return Some(Some(i))
+    }
+    let mut cursor = 0u64
+    if covered(slot, mut cursor, key, Some(after(key))) {
+        return Some(None)
+    }
+    None
+}
+
+fn range_indices(slot: SlotImage, lo: Bytes, hi: Option[Bytes]) -> Option[(u64, u64)] {
+    if !slot.descriptor.disclosed || slot.descriptor.kind == Cell {
+        return None
+    }
+    let start = lower_bound(slot, lo)
+    let mut i = start
+    let mut cursor = 0u64
+    let mut at = clone(lo)
+    while i < list.len(slot.items) && below(slot.items[i].key, hi) {
+        if !covered(slot, mut cursor, at, Some(clone(slot.items[i].key))) {
+            return None
+        }
+        at = after(slot.items[i].key)
+        i += 1
+    }
+    if !covered(slot, mut cursor, at, hi) {
+        return None
+    }
+    Some((start, i))
+}
+
+fn tail_indices(slot: SlotImage, n: u64) -> Option[(u64, u64)] {
+    if !slot.descriptor.disclosed || slot.descriptor.kind != Log {
+        return None
+    }
+    let size = list.len(slot.items)
+    let start = int.saturating_sub(size, n)
+    if n <= slot.suffix {
+        return Some((start, size))
+    }
+    for span in slot.spans {
+        if span.hi == None {
+            if let Some(lo) = span.lo {
+                if size - lower_bound(slot, lo) < n {
+                    return None
+                }
+            }
+            return Some((start, size))
+        }
+    }
+    None
+}
+
+fn cell_index(slot: SlotImage) -> Option[Option[u64]] {
+    if !slot.descriptor.disclosed || slot.descriptor.kind != Cell {
+        return None
+    }
+    if list.len(slot.items) > 0 {
+        return Some(Some(0))
+    }
+    if list.len(slot.spans) > 0 {
+        return Some(None)
+    }
+    None
+}
