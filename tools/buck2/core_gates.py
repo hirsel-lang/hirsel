@@ -16,14 +16,22 @@ NATIVE_RUNTIME_FIXTURES = {
 
 def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests):
     panic_source = "crates/hirsel-driver-tests/fixtures/panic_fixture.rs"
-    out.append("\n" + call(
-        "rust_binary", name="panic-fixture-bin", crate_root=panic_source, srcs=[panic_source],
-        edition="2024", rustc_flags=["-Cpanic=abort", "-Copt-level=2", "-Cdebuginfo=2",
-                                    "-Cforce-unwind-tables=yes", "-Clink-arg=-Wl,--build-id=sha1"],
-        exec_compatible_with=Raw("[default_budget()]"),
-    ))
-    out.append("\n" + call("configured_alias", name="panic-fixture", actual=":panic-fixture-bin",
-                            platform="//tools/buck2:runtime-x86_64"))
+    for target, build_id, prof in (
+        ("panic-fixture", "sha1", True),
+        ("panic-ordinary", "sha1", False),
+        ("panic-no-id", "none", True),
+        ("panic-long-id", "0x" + "ab" * 65, True),
+    ):
+        platform = "//tools/buck2:runtime-x86_64" + ("-prof" if prof else "")
+        out.append("\n" + call(
+            "rust_binary", name=target + "-bin", crate_root=panic_source, srcs=[panic_source],
+            edition="2024", rustc_flags=["-Cpanic=abort", "-Copt-level=2", "-Cdebuginfo=2",
+                                        "-Cforce-unwind-tables=yes", f"-Clink-arg=-Wl,--build-id={build_id}",
+                                        "-Clink-arg=-Wl,--wrap=dl_iterate_phdr"] + (["--cfg=hirsel_prof"] if prof else []),
+            exec_compatible_with=Raw("[default_budget()]"),
+        ))
+        out.append("\n" + call("configured_alias", name=target, actual=":" + target + "-bin",
+                                platform=platform))
 
     out.append("\n" + call(
         "hirsel_binary", name="foreign-kit-key", bin_name="foreign-kit-key", crate="foreign_kit",

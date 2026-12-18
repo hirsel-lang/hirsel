@@ -11,7 +11,7 @@ def _trace_std(ctx):
     std = ctx.actions.declare_output("libstd-hirsel-trace.rlib")
     ctx.actions.run(cmd_args(
         "python3", ctx.attrs.script, tree, ctx.attrs.std_sources,
-        ctx.attrs.panic_image, ctx.attrs.target_triple, std.as_output(),
+        ctx.attrs.panic_image, ctx.attrs.target_triple, std.as_output(), ctx.attrs.flags,
     ), category = "rust_trace_only_std", env = ctx.attrs.deployment_env)
     return [DefaultInfo(default_output = std)]
 
@@ -25,6 +25,7 @@ trace_std = rule(
         "target_std": attrs.dict(attrs.string(), attrs.source(), default = {}),
         "script": attrs.source(),
         "panic_image": attrs.source(),
+        "flags": attrs.list(attrs.string()),
     },
 )
 

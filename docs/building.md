@@ -402,6 +402,12 @@ and prints functions and source locations, including inline calls when DWARF
 records them. It leaves PCs outside the executable unresolved. The native
 unwind can stop at the first generated Hirsel frame.
 
+On Linux, startup saves the main executable's load bias and up to 64 bytes
+of GNU build ID. If the ID is absent or larger, the panic log contains
+only the bias and raw PCs. This includes Direct images without an ID.
+`prof symbolize` refuses these logs and any executable with a missing or
+mismatched ID.
+
 For symbolization, keep the detached DWARF alongside the executable
 (`.build-id/` on Linux, `.dSYM` on macOS). On ELF, `--debug-lines on` also
 stores the DWARF in the executable for use by the symbolizer.

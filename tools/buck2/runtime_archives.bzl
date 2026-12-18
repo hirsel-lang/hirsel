@@ -135,7 +135,7 @@ def hirsel_pic_staticlib(name, library, fault_laws = False, fixture = None, fixt
     _pic_staticlib(name = name, library = ":" + configured,
                    fixture = fixture, visibility = ["PUBLIC"])
 
-def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = True, embed = False, host_bundle = False, darwin_program = None, linux_dwarf = False, fault_laws = False, fixture = None):
+def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = True, embed = False, host_bundle = False, darwin_program = None, linux_dwarf = False, profiling = False, fault_laws = False, fixture = None):
     """The Core runtime, in its own archive namespace on every runtime target.
 
     `role` is "program" for a runtime included in Hirsel executables or embed
@@ -168,6 +168,8 @@ def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = Tr
     archives = {}
     fixtures = {}
     for triple, platform in platforms.items():
+        if profiling and triple.endswith("-unknown-linux-gnu"):
+            platform += "-prof"
         configured = name + "-" + runtime_target_key(triple)
         native.configured_alias(name = configured, actual = library, platform = platform)
         archives[triple] = ":" + configured

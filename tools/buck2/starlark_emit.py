@@ -122,7 +122,8 @@ def static_archive_rule(name: str, attrs: dict, runtime_deps, fixture_deps, slot
         shipped = suffix not in tests and suffix not in bases
         rules.append(call("hirsel_core_runtime_archives", name=f"{name}{suffix}-archives",
                           library=f"//:{library}", archive_name=archive, role="program",
-                          linux_dwarf=bool(standalone), host_bundle=shipped, shipped=shipped))
+                          linux_dwarf=bool(standalone), profiling="prof" in features,
+                          host_bundle=shipped, shipped=shipped))
     return "\n".join(rules)
 
 

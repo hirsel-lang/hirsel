@@ -1,23 +1,22 @@
 use crate::backtrace_rs::{self, PrintFmt};
-use crate::{fmt, ptr, slice};
+use crate::sync::atomic::{AtomicU8, AtomicUsize, Ordering::*};
+use crate::{fmt, ptr::with_exposed_provenance, slice};
 
-// Linux's trace-only output needs the PCs and no symbol or filename callbacks.
+#[optimize(size)]
 pub(super) unsafe fn write(out: &mut fmt::Formatter<'_>, format: PrintFmt) -> fmt::Result {
     out.write_str("stack backtrace:\n")?;
     write_image(out)?;
     let short = format == PrintFmt::Short;
     let mut index = 0;
     let mut result = Ok(());
-    // SAFETY: std's BacktraceLock serializes this trace just as it does the
-    // symbolizing formatter.
+    // SAFETY: the caller holds std's backtrace lock.
     unsafe {
         backtrace_rs::trace_unsynchronized(|frame| {
             if short && index > super::MAX_NB_FRAMES {
                 return false;
             }
-            const HEX_WIDTH: usize = 2 + 2 * size_of::<usize>();
             let pc = frame.ip();
-            result = writeln!(out, "{index:4}: {pc:HEX_WIDTH$?}");
+            result = writeln!(out, "{index:4}: {pc:18?}");
             index += 1;
             result.is_ok()
         });
@@ -32,78 +31,105 @@ pub(super) unsafe fn write(out: &mut fmt::Formatter<'_>, format: PrintFmt) -> fm
     Ok(())
 }
 
+static BIAS: AtomicUsize = AtomicUsize::new(0);
+static LEN: AtomicUsize = AtomicUsize::new(0);
+static ID: [AtomicU8; 64] = [const { AtomicU8::new(0) }; 64];
+
+#[optimize(size)]
 fn write_image(out: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let mut image = Image::default();
-    // SAFETY: the callback borrows this live stack value synchronously.
-    unsafe { libc::dl_iterate_phdr(Some(main_image), (&raw mut image).cast()) };
-    if image.id.is_empty() {
-        return writeln!(out, "executable load bias: {:#x}", image.bias);
+    let len = LEN.load(Acquire);
+    out.write_str("executable")?;
+    if len != 0 {
+        out.write_str(" build-id: ")?;
+        for byte in ID.iter().take(len) {
+            write!(out, "{:02x}", byte.load(Relaxed))?;
+        }
     }
-    out.write_str("executable build-id: ")?;
-    for byte in image.id {
-        write!(out, "{byte:02x}")?;
-    }
-    writeln!(out, " load bias: {:#x}", image.bias)
+    writeln!(out, " load bias: {:#x}", BIAS.load(Acquire))
 }
 
-#[derive(Default)]
-struct Image {
-    bias: usize,
-    id: &'static [u8],
+#[used]
+#[unsafe(link_section = ".init_array.00099")]
+static INIT: extern "C" fn() = init;
+
+#[cfg(hirsel_prof)]
+extern "C" fn init() {
+    unsafe extern "C" fn first(
+        info: *mut libc::dl_phdr_info,
+        _: usize,
+        _: *mut libc::c_void,
+    ) -> libc::c_int {
+        // SAFETY: the loader lends the main executable's headers on its first call.
+        unsafe {
+            let i = &*info;
+            capture(
+                i.dlpi_addr as usize,
+                slice::from_raw_parts(i.dlpi_phdr, i.dlpi_phnum as usize),
+            );
+        }
+        1
+    }
+    // SAFETY: first ignores the context and stops iteration immediately.
+    unsafe { libc::dl_iterate_phdr(Some(first), crate::ptr::null_mut()) };
 }
 
-unsafe extern "C" fn main_image(
-    info: *mut libc::dl_phdr_info,
-    _size: usize,
-    opaque: *mut libc::c_void,
-) -> libc::c_int {
-    // SAFETY: the loader lends its first record, the main executable, for
-    // this call. The caller lends its unique output slot.
-    let (info, image) = unsafe { (&*info, &mut *opaque.cast::<Image>()) };
-    image.bias = info.dlpi_addr as usize;
-    // SAFETY: the executable's program headers are loaded for process life.
-    let headers = unsafe { slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize) };
-    for note in headers
-        .iter()
-        .filter(|header| header.p_type == libc::PT_NOTE)
-    {
-        let start = note.p_vaddr as usize;
-        let Some(end) = start.checked_add(note.p_filesz as usize) else {
+#[cfg(not(hirsel_prof))]
+#[optimize(size)]
+extern "C" fn init() {
+    // SAFETY: Linux passes the main executable's mapped header table and count.
+    unsafe {
+        let addr = libc::getauxval(libc::AT_PHDR) as usize;
+        let n = libc::getauxval(libc::AT_PHNUM) as usize;
+        if addr != 0 && n != 0 {
+            let headers: &[libc::Elf64_Phdr] = slice::from_raw_parts(with_exposed_provenance(addr), n);
+            if let Some(h) = headers
+                .iter()
+                .find(|h| h.p_type == libc::PT_PHDR && h.p_vaddr <= addr as u64)
+            {
+                capture(addr - h.p_vaddr as usize, headers);
+            }
+        }
+    }
+}
+
+#[optimize(size)]
+unsafe fn capture(bias: usize, headers: &[libc::Elf64_Phdr]) {
+    BIAS.store(bias, Release);
+    for note in headers.iter().filter(|h| h.p_type == libc::PT_NOTE) {
+        let start = note.p_vaddr;
+        let Some(end) = start.checked_add(note.p_filesz) else {
             continue;
         };
-        if !headers.iter().any(|load| {
-            load.p_type == libc::PT_LOAD
-                && load.p_flags & libc::PF_R != 0
-                && load.p_vaddr <= note.p_vaddr
-                && load
-                    .p_vaddr
-                    .checked_add(load.p_filesz)
-                    .is_some_and(|limit| end as u64 <= limit)
-        }) {
+        if !headers.iter().any(|h| {
+            h.p_type == libc::PT_LOAD
+                && h.p_flags & libc::PF_R != 0
+                && h.p_vaddr <= start
+                && end - h.p_vaddr <= h.p_filesz
+        }) || bias.checked_add(end as usize).is_none()
+        {
             continue;
         }
-        // SAFETY: the note lies inside a readable, permanently mapped load
-        // segment of the executable. Its ELF bytes have no alignment contract.
-        let Some(address) = image.bias.checked_add(start) else {
-            continue;
-        };
-        let bytes =
-            unsafe { slice::from_raw_parts(ptr::with_exposed_provenance(address), end - start) };
+        // SAFETY: the note is inside a readable file-backed executable mapping.
+        let ptr = with_exposed_provenance(bias + start as usize);
+        let bytes = unsafe { slice::from_raw_parts(ptr, note.p_filesz as usize) };
         if let Some(id) = build_id(bytes) {
-            image.id = id;
+            if id.len() <= ID.len() {
+                for (slot, &byte) in ID.iter().zip(id) {
+                    slot.store(byte, Relaxed);
+                }
+                LEN.store(id.len(), Release);
+            }
             break;
         }
     }
-    1
 }
 
 fn build_id(mut notes: &[u8]) -> Option<&[u8]> {
     while let Some((header, payload)) = notes.split_first_chunk::<12>() {
-        let names = u32::from_ne_bytes(header[..4].try_into().ok()?) as usize;
-        let bytes = u32::from_ne_bytes(header[4..8].try_into().ok()?) as usize;
-        let tag = u32::from_ne_bytes(header[8..].try_into().ok()?);
+        let word = |i: usize| u32::from_ne_bytes(header[i..i + 4].try_into().unwrap()) as usize;
+        let (names, bytes) = (word(0), word(4));
         let description = payload.get(names.next_multiple_of(4)..)?;
-        if tag == 3 && payload.get(..names) == Some(b"GNU\0") {
+        if word(8) == 3 && payload.get(..names) == Some(b"GNU\0") {
             return description.get(..bytes);
         }
         notes = description.get(bytes.next_multiple_of(4)..)?;

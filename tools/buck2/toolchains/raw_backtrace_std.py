@@ -10,7 +10,7 @@ import tempfile
 
 def main():
     sysroot, sources, image = map(lambda name: Path(name).resolve(), sys.argv[1:4])
-    target, output = sys.argv[4:]
+    target, output, *flags = sys.argv[4:]
     rustc = sysroot / "bin/rustc"
     libraries = sysroot / "lib/rustlib" / target / "lib"
     dependencies = (
@@ -60,7 +60,7 @@ def main():
             "-Cembed-bitcode=yes", "-Aunfulfilled-lint-expectations",
             "--cfg", "backtrace_in_libstd", "--cfg", 'feature="backtrace"',
             "--cfg", 'feature="backtrace-trace-only"', "--cfg", 'feature="panic-unwind"',
-            "-L", f"dependency={libraries}", *externs, "-o", output,
+            "-L", f"dependency={libraries}", *externs, *flags, "-o", output,
         ], env={**os.environ, "RUSTC_BOOTSTRAP": "1", "STD_ENV_ARCH": target.split("-")[0]},
             check=True)
 
