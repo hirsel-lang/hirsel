@@ -287,15 +287,14 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                                 urls=[f"https://raw.githubusercontent.com/hirsel-lang/hirsel/{revision}/core/langarena/rust-matched/{path}"]))
     out.append("\n" + call("filegroup", name="langarena-matched", visibility=["PUBLIC"],
                             srcs={path: ":langarena-matched-" + path for _, path, _ in pins}))
-    # support.rs stays in tree while bench/multicore s0.rs includes it; its libtest compiles that copy until the joint cut.
-    for suite, entry, srcs in [
-        ("json_tests", "json_tests.rs", [":langarena-matched-" + path for path in ["json_tests.rs", "json.rs", "text_support.rs"]]),
-        ("compress_merge_tests", "compress_merge_tests.rs",
-         [":langarena-matched-" + path for path in ["compress_merge_tests.rs", "compress_merge.rs"]]),
-        ("support", "core/langarena/rust-matched/support.rs", ["core/langarena/rust-matched/support.rs"]),
+    for suite, sources in [
+        ("json_tests", ["json.rs", "text_support.rs"]),
+        ("compress_merge_tests", ["compress_merge.rs"]),
+        ("support", []),
     ]:
+        entry = suite + ".rs"
         out.append("\n" + call("hirsel_test", name="langarena-rust-" + suite.replace("_", "-"),
-                                crate=suite, crate_root=entry, srcs=srcs,
+                                crate=suite, crate_root=entry, srcs=[":langarena-matched-" + path for path in [entry, *sources]],
                                 features=[], deps=[], manifest_dir=".", package_name="langarena-rust",
                                 version="0.0.0", edition="2024"))
     out.append("\n" + call("hirsel_library", name="core-embed-stop-fixture",
