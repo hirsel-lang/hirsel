@@ -152,6 +152,9 @@ pub(crate) fn run_source_case(path: &Path, source: String) -> Vec<String> {
         .map(|d| index.definition_path(d));
     let checked = Checked::source(&source, p.entry.clone());
     let product = &checked.product;
+    if case_source::expectations(&source).any(|e| e.starts_with("machine ")) {
+        return refusals::machine(&source, product);
+    }
     let relevant = |site: &Site| {
         let path = product.index.module_path(site.module);
         crate::case_package(&source, &path.package.name)
@@ -1699,14 +1702,8 @@ fn expected_site(source: &str, at: &str) -> usize {
     let column: usize = column.parse().unwrap();
     let mut rows = source.split_inclusive('\n');
     let offset = rows.by_ref().take(line - 1).map(str::len).sum::<usize>();
-    offset
-        + rows
-            .next()
-            .unwrap()
-            .char_indices()
-            .nth(column - 1)
-            .unwrap()
-            .0
+    let row = rows.next().unwrap();
+    offset + row.char_indices().nth(column - 1).unwrap().0
 }
 
 include!("cases/float_contract.rs");

@@ -51,6 +51,62 @@ pub(super) struct Compared<'a> {
     pub(super) rest: Vec<&'a str>,
 }
 
+pub(super) fn machine(source: &str, product: &crate::CheckProduct) -> Vec<String> {
+    use hirsel_core_driver::diagnostics::DiagnosticKind;
+    let mut failures = Vec::new();
+    let mut rows = product.machine_diagnostics().unwrap();
+    if expectations(source).any(|e| e.starts_with("machine gap ")) {
+        rows.extend(product.machine_incomplete().unwrap());
+    }
+    for e in expectations(source) {
+        let mut parts = e.split(" | ");
+        let words = parts.next().unwrap().split_whitespace().collect::<Vec<_>>();
+        let ["machine", rule, "at", at] = words.as_slice() else {
+            panic!("unexpected machine case assertion {e}");
+        };
+        let text = parts.next().expect("expected primary source text");
+        let start = super::expected_site(source, at);
+        let hit = rows.iter().position(|row| {
+            let Some(site) = &row.primary else {
+                return false;
+            };
+            let label = match row.kind {
+                DiagnosticKind::Gap => "gap",
+                DiagnosticKind::Refusal => row.rule.as_deref().unwrap(),
+                _ => return false,
+            };
+            if label != *rule
+                || !super::matches_site(Some(site), at)
+                || site.span.start as usize != start
+                || source.get(start..site.span.end as usize) != Some(text)
+            {
+                return false;
+            }
+            let json = serde_json::to_value(row).unwrap();
+            parts.clone().all(|field| {
+                if let Some(key) = field.strip_prefix('!') {
+                    json.get(key).is_none()
+                } else {
+                    let (key, value) = field.split_once('=').expect("expected key=value");
+                    json.get(key).and_then(|v| v.as_str()) == Some(value)
+                }
+            })
+        });
+        if let Some(i) = hit {
+            rows.swap_remove(i);
+        } else {
+            failures.push(format!("missing {e}"));
+        }
+    }
+    for row in rows {
+        failures.push(format!(
+            "unexpected {:?} at {:?}: {}",
+            row.rule, row.primary, row.message
+        ));
+    }
+    failures
+}
+
 pub(super) fn compare<'a>(source: &'a str, found: &[Found]) -> Compared<'a> {
     let mut want_refusals = vec![];
     let mut want_causes = vec![];
@@ -186,7 +242,21 @@ fn shaped_example_refuses_with_its_asserted_detail() {
 
 #[test]
 fn call_comparison_examples_assert_their_shapes() {
+    let path = super::root().join("cases/body/diag-machine-comparison.hirsel");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let shifted = source.replace("at 3:35", "at 3:36");
+    let errors = super::run_source_case(&path, shifted);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("missing machine LANG-11 at 3:36")),
+        "{errors:?}"
+    );
     for case in [
+        "diag-machine-comparison",
+        "diag-codec-calls",
+        "diag-codec-declarations",
+        "diag-event-limits",
         "diag-call-comparison",
         "diag-call-signature",
         "diag-parameter-determined-twice",
