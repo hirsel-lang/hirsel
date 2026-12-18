@@ -13,6 +13,7 @@ HEX = "0123456789abcdef" * 2
 WELL_FORMED = ("store/" + HEX, "@r", f"host/{HEX}/{HEX.upper()}")
 MALFORMED = ("store/" + HEX.upper(), "store/1", "@", f"host/{HEX}/{HEX[:-1]}", f"x/{HEX}/{HEX}")
 BARE = ("one", "one_or_pair", "many", "guest_tail")
+SERVED = ("help", "toolchain")
 PACKAGE = Path("compiler/hirsel-cli-args")
 STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
        "float", "float-ieee", "float-math", "cursor")
@@ -161,12 +162,24 @@ def cases(commands):
                         yield [*words, short + "=v", "--zz"]
 
 
+def served(name):
+    """Commands the Direct command line dispatches, so their well-formed requests must match hirsel."""
+    return name.split(" ")[0] in SERVED
+
+
 def invocations(commands):
-    """Well-formed requests that reach a command this command line does not dispatch yet."""
+    """Well-formed requests and the command each reaches."""
     known = {command["name"]: command for command in commands}
     yield ("--version",), "--version"
     for command in commands:
         words = command["name"].split(" ")
+        if command["operands"] not in ("namespace", "one_or_pair") and not command["operands"].startswith("host/"):
+            yield tuple(words), command["name"]
+            if "--json" in declared(command):
+                yield (*words, "--json"), command["name"]
+                yield ("--json", *words), command["name"]
+        if command["operands"] == "one_or_pair":
+            yield (*words, "a"), command["name"]
         if command["operands"] == "guest_tail":
             yield (*words, "--", "--zz"), command["name"]
         if command["operands"].startswith("host/"):
@@ -184,7 +197,12 @@ def invocations(commands):
 def plan(commands):
     """Map each request to the command it must report unserved, or None when it must match."""
     compared = dict.fromkeys(tuple(case) for case in cases(commands))
-    unserved = dict(invocations(commands))
+    unserved = {}
+    for argv, name in invocations(commands):
+        if served(name):
+            compared[argv] = None
+        else:
+            unserved[argv] = name
     if both := compared.keys() & unserved.keys():
         raise SystemExit(f"requests both compared and unserved: {sorted(both)[:5]}")
     return {**compared, **unserved}
@@ -219,6 +237,7 @@ def controls(rows):
     refused = next(argv for argv, name, mine, _ in rows
                    if name is None and len(argv) == 2 and argv[1] == "--zz" and mine[0] != UNSERVED)
     other = next(argv for argv, name, *_ in rows if name not in (None, "--version"))
+    setup = ("toolchain", "setup", "install", "--json")
     swaps = [(("help", "--json"), (UNSERVED, b"", marker("help --json"))),
              (("--json", "--help"), (UNSERVED, b"", marker("help"))),
              (("--version", "x"), (UNSERVED, b"", marker("--version"))),
@@ -227,7 +246,9 @@ def controls(rows):
              (("--version",), (UNSERVED, b"", repr(b"unknown exit 70\n").encode())),
              (("--version",), (UNSERVED, b"hirsel\n", marker("--version"))),
              (("--version",), (2, b"", b"hirsel: --version failed\n")),
-             (other, (UNSERVED, b"", marker("help")))]
+             (other, (UNSERVED, b"", marker("help"))),
+             (("toolchain", "list"), (UNSERVED, b"", marker("toolchain list"))),
+             (setup, (2, rows[index[setup]][3][1].replace(b'"contract":"read"', b'"contract":"submit"'), b""))]
     for argv, mine in swaps:
         row = rows[index[argv]]
         changed = [*rows[:index[argv]], (argv, row[1], mine, row[3]), *rows[index[argv] + 1:]]
