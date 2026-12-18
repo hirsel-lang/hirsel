@@ -4,6 +4,71 @@
 // A fresh subject that owns storage is held in slots for the enclosing scope, and its
 // bindings take their parts out of it; a subject that is an owning local gives up only
 // the parts its `take` bindings name.
+fn takes_mut_bind(m: source.syntax.Module, name: u32, mutable: bool) -> bool {
+    mutable && name >= 2 && check.spelled(m, name - 2, "take")
+}
+
+fn explicit_take_bind(m: source.syntax.Module, name: u32, mutable: bool) -> bool {
+    takes_mut_bind(m, name, mutable) || name > 0 && check.spelled(m, name - 1, "take")
+}
+
+fn pattern_lends_mut(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
+    match source.syntax.pattern_of(m, p) {
+        source.syntax.Bind(
+            name: name,
+            mutable: true,
+        ) => c.pat_kind[int.widen(p.index)] == patterns.P_BIND && !takes_mut_bind(m, name, true),
+        source.syntax.Ctor(fields: fs, ..)
+            | source.syntax.TuplePattern(items: fs, ..)
+            | source.syntax.Alt(items: fs) => {
+            for f in check.low(fs) .. check.high(fs) {
+                if pattern_lends_mut(m, c, m.pat_fields[f].pattern) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn arms_lend_mut(m: source.syntax.Module, c: check.Checked, arms: source.syntax.Range) -> bool {
+    for i in 0u64 .. int.widen(arms.len) {
+        if pattern_lends_mut(m, c, m.arms[int.widen(arms.start) + i].pattern) {
+            return true
+        }
+    }
+    false
+}
+
+fn pattern_lends_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: source.syntax.PatId,
+    local: u64,
+) -> bool {
+    let at: u64 = int.widen(p.index)
+    match source.syntax.pattern_of(m, p) {
+        source.syntax.Bind(
+            name: name,
+            mutable: true,
+        ) => c.pat_kind[at] == patterns.P_BIND
+            && int.widen(c.pat_target[at]) == local
+            && !takes_mut_bind(m, name, true),
+        source.syntax.Ctor(fields: fs, ..)
+            | source.syntax.TuplePattern(items: fs, ..)
+            | source.syntax.Alt(items: fs) => {
+            for f in check.low(fs) .. check.high(fs) {
+                if pattern_lends_local(m, c, m.pat_fields[f].pattern, local) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn match_expr(
     m: source.syntax.Module,
     c: check.Checked,
@@ -16,19 +81,60 @@ fn match_expr(
     tail: u64,
 ) -> Result[Values, String] {
     let kind = c.kind[int.widen(x.index)]
-    let subject_value = if kind == check.VIEW_BINDING {
-        let Tuple(items: r, ..) = source.syntax.expr(m, x) else { return refuse(m, x, "expected a tuple of views") }
+    let st = type_at(c, x)
+    let tok = check.token_of(m, e)
+    let split = (kind == check.SPLIT_BYTE || kind == check.NEXT_LINE) && l.returns != ANCHORED
+    let mut origin: Option[Place] = None
+    let lend_root = if arms_lend_mut(m, c, arms)
+        && !check.spelled(m, tok, "let")
+        && !check.spelled(m, tok, "|")
+        && kind != check.VIEW_BINDING
+        && !split {
+        if let Some(root) = place_root(m, c, x) {
+            c.local_mut[root] && has_home(l, root)
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let subject_value = if lend_root {
+        let Some(base) = place(m, c, mut l, x)? else {
+            return Ok(None)
+        }
+        if base.byte {
+            return Error(outside(m, x))
+        }
+        let mut loaded: List[ir.ValueId] = list.new()
+        for j in 0u64 .. words(m, c, st) {
+            let a = spot(mut l, base, j)
+            list.push(mut loaded, load(mut l, a))
+        }
+        keep_headers(m, c, mut l, st, mut loaded)
+        l.owned = false
+        origin = Some(base)
+        Some(take loaded)
+    } else if kind == check.VIEW_BINDING {
+        let Tuple(items: r, ..) = source.syntax.expr(m, x) else {
+            return refuse(m, x, "expected a tuple of views")
+        }
         let mut parts: List[ir.ValueId] = list.new()
         for i in check.low(r) .. check.high(r) {
-            let Some(v) = value_at(m, c, mut l, m.args[i].value, PASS)? else { return Ok(None) }
+            let Some(v) = value_at(m, c, mut l, m.args[i].value, PASS)? else {
+                return Ok(None)
+            }
             list.append(mut parts, v)
         }
         l.owned = false
         Some(take parts)
-    } else if (kind == check.SPLIT_BYTE || kind == check.NEXT_LINE) && l.returns != ANCHORED {
+    } else if split {
         split_subject(m, c, mut l, x)?
     } else {
-        let mode = if check.spelled(m, check.token_of(m, e), "|") { MOVE } else { PASS }
+        let mode = if check.spelled(m, tok, "|") {
+            MOVE
+        } else {
+            PASS
+        }
         value_at(m, c, mut l, x, mode)?
     }
     let Some(held) = subject_value else {
@@ -37,16 +143,20 @@ fn match_expr(
     let Some(start) = l.cur else {
         return Ok(None)
     }
-    let st = type_at(c, x)
     let mut v = held
     let mut own = 0u8
     let mut spilled = check.NONE
     let mut subject = 0u64
     if resource_of(m, c, st) != None {
-        let (fields, o, s) = resource_subject(m, c, mut l, st, v[0], l.owned)
+        let handle = v[0]
+        let (fields, o, s) = resource_subject(m, c, mut l, st, handle, l.owned)
         v = fields
         own = o
         spilled = s
+        if let Some(p) = origin {
+            let data = read_word(mut l, handle, 0)
+            origin = Some(Place(local: p.local, at: Some(data), offset: 0, byte: false))
+        }
     } else if needs_drop(m, c, mut l, st) {
         if l.owned {
             spilled = spill(mut l, v, st)
@@ -95,7 +205,7 @@ fn match_expr(
         let p = a.pattern
         let keyed = key_of(c, p, st)
         l.taken = list.new()
-        test(m, c, mut l, p, v, retry[i + 1], keyed, own, 0)?
+        test_place(m, c, mut l, p, v, retry[i + 1], keyed, own, 0, origin)?
         let taken = replace(mut l.taken, list.new())
         match a.guard {
             Some(g) => {
@@ -133,8 +243,12 @@ fn match_expr(
 }
 
 fn try_map(
-    m: source.syntax.Module, c: check.Checked, mut l: Lower,
-    e: source.syntax.ExprId, v: source.syntax.ExprId, f: source.syntax.ExprId,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    v: source.syntax.ExprId,
+    f: source.syntax.ExprId,
 ) -> Result[Values, String] {
     let vt = type_at(c, v)
     let Some(r) = value_at(m, c, mut l, v, OWN)? else {
@@ -291,6 +405,21 @@ fn test(
     own: u8,
     offset: u64,
 ) -> Result[(), String] {
+    test_place(m, c, mut l, p, v, fail, decided, own, offset, None)
+}
+
+fn test_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    p: source.syntax.PatId,
+    v: List[ir.ValueId],
+    fail: u32,
+    decided: bool,
+    own: u8,
+    offset: u64,
+    origin: Option[Place],
+) -> Result[(), String] {
     if l.cur == None {
         return Ok(())
     }
@@ -306,11 +435,33 @@ fn test(
                 }
             } else {
                 let local: u64 = int.widen(c.pat_target[at])
-                if mutable && needs_drop(m, c, mut l, ty) && !(own == 1 && name >= 2 && check.spelled(m, name - 2, "take")) {
-                    return Error("mutable owning pattern bindings are outside the native subset")
+                let explicit_take = explicit_take_bind(m, name, mutable)
+                let taking = own == 1 || own == 2 && explicit_take
+                let lending = mutable && !explicit_take
+                if lending {
+                    if let Some(base) = origin {
+                        if words(m, c, ty) == 0 {
+                            let s = slots_for(mut l, 0)
+                            let row = bind_local(mut l, local)
+                            l.locals[row].slot = s
+                        } else {
+                            let addr = spot(mut l, base, offset)
+                            let ptr = value(mut l)
+                            emit(mut l, ir.Locate(result: ptr, address: addr))
+                            let row = bind_local(mut l, local)
+                            l.locals[row].ptr = ptr.id
+                        }
+                        return Ok(())
+                    }
+                    if needs_drop(m, c, mut l, ty) {
+                        return Error(
+                            "mutable owning pattern bindings are outside the native subset",
+                        )
+                    }
                 }
-                let taking = own == 1 || own == 2 && name > 0 && check.spelled(m, name - 1, "take")
-                if taking && !l.program.captured[local] && needs_drop(m, c, mut l, c.local_ty[local]) {
+                if taking
+                    && !l.program.captured[local]
+                    && needs_drop(m, c, mut l, c.local_ty[local]) {
                     if binding(l, local).slot != check.NONE {
                         for j in 0u64 .. list.len(v) {
                             let a = home(mut l, local, j)
@@ -369,7 +520,7 @@ fn test(
                 if fs.len != 0 {
                     let q = m.pat_fields[check.low(fs)].pattern
                     let pos = compact_add(mut l, v[1], 1)
-                    test(m, c, mut l, q, [v[0], pos, v[2]], fail, false, 0, 0)?
+                    test_place(m, c, mut l, q, [v[0], pos, v[2]], fail, false, 0, 0, None)?
                 }
                 return Ok(())
             }
@@ -387,29 +538,45 @@ fn test(
                 }
                 let part = slice(v, at, words(m, c, ps[index]))
                 let q = m.pat_fields[f].pattern
-                test(m, c, mut l, q, part, fail, false, own, offset + at)?
+                test_place(m, c, mut l, q, part, fail, false, own, offset + at, origin)?
             }
         }
         source.syntax.Alt(items: is) => {
             let mut held: List[u32] = list.new()
             patterns.bound(m, c, p, mut held)
+            let mut lent: List[u64] = list.new()
             for i in 0u64 .. list.len(held) {
                 let local: u64 = int.widen(held[i])
-                if binding(l, local).slot == check.NONE {
+                if option.is_some(origin)
+                    && words(m, c, c.local_ty[local]) > 0
+                    && pattern_lends_local(m, c, p, local) {
+                    list.push(mut lent, local)
+                } else if binding(l, local).slot == check.NONE {
                     let s = slots_for(mut l, words(m, c, c.local_ty[local]))
                     let row = bind_local(mut l, local)
                     l.locals[row].slot = s
                 }
             }
-            let matched = block(mut l, 0)
+            let matched = block(mut l, list.len(lent))
             for i in int.widen(is.start) .. ir.end(ir.Range(start: is.start, len: is.len)) {
                 let next = block(mut l, 0)
-                test(m, c, mut l, m.pat_fields[i].pattern, v, next, false, 0, 0)?
-                jump(mut l, matched, list.new())
+                test_place(m, c, mut l, m.pat_fields[i].pattern, v, next, false, 0, offset, origin)?
+                if l.cur != None {
+                    let mut ptrs: List[ir.ValueId] = list.new()
+                    for k in 0u64 .. list.len(lent) {
+                        list.push(mut ptrs, ir.ValueId(id: binding(l, lent[k]).ptr))
+                    }
+                    jump(mut l, matched, take ptrs)
+                }
                 l.cur = Some(next)
             }
             jump(mut l, fail, list.new())
             l.cur = Some(matched)
+            let ps = params_of(l, matched)
+            for k in 0u64 .. list.len(lent) {
+                let row = bind_local(mut l, lent[k])
+                l.locals[row].ptr = ps[k].id
+            }
         }
         source.syntax.TuplePattern(items: fs, ..) => {
             let ps = types.items(c.tys, ty)
@@ -421,7 +588,7 @@ fn test(
                 }
                 let part = slice(v, at, words(m, c, ps[index]))
                 let q = m.pat_fields[f].pattern
-                test(m, c, mut l, q, part, fail, false, own, offset + at)?
+                test_place(m, c, mut l, q, part, fail, false, own, offset + at, origin)?
             }
         }
     }

@@ -1066,3 +1066,171 @@ fn a_field_of_a_view_result_views_the_place_the_call_lends() -> Result[(), ()] {
     assert(twins(swap(source, "        list.len(names)\n    }\n    list.clear(mut fs.nodes)\n", early), source, "`fs.nodes[dir]` is viewed"))
     Ok(())
 }
+
+
+@test
+fn mutable_owning_pattern_binding_mutates_in_place_without_allocating() -> Result[(), ()] {
+    let source =
+        #|type Cap { used: u64, cap: u64, slab: Bytes }
+        #|type Scan { capture: Option[Cap] }
+        #|fn add_byte(mut scan: Scan, c: u8) -> u64 noalloc {
+        #|    if let Some(mut cap) = scan.capture {
+        #|        if cap.used == cap.cap { return 431 }
+        #|        cap.used += 1
+        #|        let _ = list.push_within(mut cap.slab, c)
+        #|        return 1
+        #|    }
+        #|    0
+        #|}
+        #|fn trim(mut scan: Scan, keep: u64) noalloc {
+        #|    if let Some(mut cap) = scan.capture {
+        #|        list.truncate(mut cap.slab, keep)
+        #|    }
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut empty = Scan(capture: None)
+        #|    let r0 = add_byte(mut empty, 9)
+        #|    let mut s = Scan(capture: Some(Cap(used: 0, cap: 2, slab: list.with_capacity(4))))
+        #|    let r1 = add_byte(mut s, 10)
+        #|    let r2 = add_byte(mut s, 20)
+        #|    let r3 = add_byte(mut s, 30)
+        #|    trim(mut s, 1)
+        #|    let seen = match s.capture {
+        #|        Some(cap) => cap.used * 1000 + list.len(cap.slab) * 100 + int.widen(cap.slab[0]),
+        #|        None => 0,
+        #|    }
+        #|    let mut plain: Option[u64] = Some(4)
+        #|    if let Some(mut n) = plain { n += 3 }
+        #|    let p = match plain { Some(v) => v, None => 0 }
+        #|    (r0 + r1 + r2 + r3 + seen) * 10 + p
+        #|}
+        #|
+    // r0=0, r1=1, r2=1, r3=431, seen=2*1000+1*100+10=2110 => 2543; p=7 => 25437.
+    assert(rn_gave(clone(source), 25437, ""))
+    let ro =
+        "type Cap { slab: Bytes }\ntype Scan { capture: Option[Cap] }\nfn f(mut s: Scan) { if let Some(mut c) = s.capture { let _ = list.len(c.slab) } }\n"
+    assert(twins(swap(ro, "mut s:", "s:"), ro, "a pattern cannot borrow a view mutably"))
+    let steal =
+        "type Cap { slab: Bytes }\ntype Scan { capture: Option[Cap] }\nfn sink(take c: Cap) -> u64 { list.len(c.slab) }\nfn f(mut s: Scan) -> u64 { if let Some(mut c) = s.capture { return list.len(c.slab) }\n 0 }\n"
+    assert(twins(
+        swap(steal, "return list.len(c.slab)", "return sink(take c)"),
+        steal,
+        "cannot move out of a view",
+    ))
+    Ok(())
+}
+
+@test
+fn mutable_owning_pattern_binding_releases_once_on_every_path() -> Result[(), ()] {
+    let hdr = "\(rn_note())type Boxed { n: Note, v: u64 }\n"
+    let normal_early =
+        #|fn touch(out: Stdout, mut o: Option[Boxed], stop: bool) -> u64 waits {
+        #|    let g = note(out, "g")
+        #|    if let Some(mut b) = o {
+        #|        b.v += 5
+        #|        mark(out, "m")
+        #|        if stop { return b.v }
+        #|    }
+        #|    mark(out, "a")
+        #|    1
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut o = Some(Boxed(n: note(out, "X"), v: 10))
+        #|    let r1 = touch(out, mut o, false)
+        #|    let r2 = touch(out, mut o, true)
+        #|    let after = match o { Some(b) => b.v, None => 0 }
+        #|    mark(out, "|")
+        #|    r1 + r2 + after
+        #|}
+        #|
+    assert(rn_gave("\(hdr)\(normal_early)", 41, "magmg|X"))
+    let overwrite =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut o = Some(Boxed(n: note(out, "A"), v: 1))
+        #|    if let Some(mut b) = o {
+        #|        b.n = note(out, "B")
+        #|        mark(out, "1")
+        #|        let old = replace(mut b.n, note(out, "C"))
+        #|        mark(out, "2")
+        #|        b = Boxed(n: note(out, "D"), v: 9)
+        #|        mark(out, "3")
+        #|    }
+        #|    mark(out, "4")
+        #|    match o { Some(b) => b.v, None => 0 }
+        #|}
+        #|
+    assert(rn_gave("\(hdr)\(overwrite)", 9, "A12C3B4D"))
+    let unwind =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut o = Some(Boxed(n: note(out, "A"), v: 1))
+        #|    if let Some(mut b) = o {
+        #|        let t = note(out, "T")
+        #|        b.n = { core.fail("boom") }
+        #|    }
+        #|    0
+        #|}
+        #|
+    let ran = rn_run("\(hdr)\(unwind)")
+    assert(ran.result == None && ran.out == "TA" && ran.leaked == 0)
+    let shapes =
+        #|type Outer { item: Option[Boxed] }
+        #|type Two = L(u64, Boxed) | R(Boxed)
+        #|fn next_idx(mut calls: u64) -> u64 { calls += 1; 0 }
+        #|fn bump_two(mut t: Two) {
+        #|    match t {
+        #|        L(_, mut b) | R(mut b) => { b.v += 10 },
+        #|    }
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut calls = 0u64
+        #|    let mut xs: List[Option[Boxed]] = list.new()
+        #|    list.push(mut xs, Some(Boxed(n: note(out, "I"), v: 2)))
+        #|    if let Some(mut b) = xs[next_idx(mut calls)] { b.v += 3 }
+        #|    let mut w: Option[Outer] = Some(Outer(item: Some(Boxed(n: note(out, "N"), v: 4))))
+        #|    while let Some(mut outer) = w {
+        #|        if let Some(mut inner) = outer.item {
+        #|            inner.v += 1
+        #|            if inner.v == 6 { break }
+        #|        }
+        #|    }
+        #|    let mut t1: Two = L(99, Boxed(n: note(out, "L"), v: 1))
+        #|    let mut t2: Two = R(Boxed(n: note(out, "R"), v: 2))
+        #|    bump_two(mut t1)
+        #|    bump_two(mut t2)
+        #|    let mut g: Option[Boxed] = Some(Boxed(n: note(out, "G"), v: 12))
+        #|    match g {
+        #|        Some(mut b) if b.v < 10 => { b.v = 99 },
+        #|        Some(mut b) => { b.v = 50 },
+        #|        None => {},
+        #|    }
+        #|    let xi = match xs[0] { Some(b) => b.v, None => 0 }
+        #|    let wi = match w { Some(o) => match o.item { Some(b) => b.v, None => 0 }, None => 0 }
+        #|    let l1 = match t1 { L(_, b) => b.v, R(b) => b.v }
+        #|    let l2 = match t2 { L(_, b) => b.v, R(b) => b.v }
+        #|    let gv = match g { Some(b) => b.v, None => 0 }
+        #|    calls * 1000 + xi * 100 + wi * 10 + l1 + l2 + gv
+        #|}
+        #|
+    // calls=1, xi=5, wi=6, l1=11, l2=12, gv=50 => 1000+500+60+73 = 1633.
+    // Reverse drop order of locals: g(G), t2(R), t1(L), w(N), xs(I) => "GRLNI".
+    assert(rn_gave("\(hdr)\(shapes)", 1633, "GRLNI"))
+    let take_sep =
+        #|fn run(out: Stdout, start: u64) -> u64 waits {
+        #|    let mut o = Some(Boxed(n: note(out, "A"), v: start))
+        #|    let got = match o {
+        #|        Some(mut b) if b.v == 0 => { b.v = 3; mark(out, "l"); 3u64 },
+        #|        Some(take mut b) => { b.v += 1; mark(out, "t"); b.v },
+        #|        None => 0,
+        #|    }
+        #|    mark(out, "|")
+        #|    got
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let a = run(out, 7)
+        #|    let b = run(out, 0)
+        #|    a * 10 + b
+        #|}
+        #|
+    assert(rn_gave("\(hdr)\(take_sep)", 83, "tA|l|A"))
+    Ok(())
+}
