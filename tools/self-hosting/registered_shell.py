@@ -835,6 +835,24 @@ def check_move_bytes(body):
                     raise SystemExit(f"{case} byte {i}: got {data[i]:#04x}, expected {expected[i]:#04x}")
 
 
+def check_heap_lifetime(compiler, kit, work):
+    source = Path("compiler/hirsel-compiler/tests/heap_lifetime_fixture.hirsel").read_bytes()
+    limit = 256 << 20
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    if hard != resource.RLIM_INFINITY and hard < limit or soft != resource.RLIM_INFINITY and soft < limit:
+        raise SystemExit(f"RLIMIT_AS already below {limit}: {(soft, hard)}")
+    def bound():
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    image = standalone(compiler, kit, [("main", source)], [], work / "heap-lifetime")
+    expect(subprocess.run([image], capture_output=True, preexec_fn=bound), 0, b"")
+    raw = subprocess.run([compiler, "native", f"main:{len(source)}"], input=source, capture_output=True)
+    expect(raw, 0, raw.stdout)
+    elf = work / "heap-lifetime-raw"
+    elf.write_bytes(raw.stdout)
+    elf.chmod(0o700)
+    expect(subprocess.run([elf], capture_output=True, preexec_fn=bound), 0, b"")
+
+
 def check_self_compiled(compiler, kit, work):
     """Lay the compiler out with itself, then require the fixpoint and its behaviour."""
     inputs = bootstrap.freeze_input(Path("compiler/hirsel-compiler"), work)
@@ -849,6 +867,7 @@ def check_self_compiled(compiler, kit, work):
     if c2.read_bytes() != c3.read_bytes():
         raise SystemExit("the self-laid-out compiler does not reproduce itself")
     check_move_bytes(linked_move_bytes(c2, kit, work))
+    check_heap_lifetime(c2, kit, work)
 
     def invoke(mode, text):
         return subprocess.run([c2, mode], input=text, capture_output=True)

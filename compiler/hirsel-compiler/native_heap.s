@@ -4,6 +4,8 @@
 .equ BOUND, STATE+32
 .equ EPOCH, STATE+40
 .equ FREE, STATE+64
+.equ LARGE_LIMIT, 262144
+.equ DIRECT_CLASS, 255
 
 # rsi is the payload size. rbx and r12..r15 survive.
 .macro allocate charge, denied
@@ -15,6 +17,8 @@
     mov r11, [rcx]
     add r11, \charge
     jc \denied
+    cmp rsi, LARGE_LIMIT
+    ja .Ldirect\@
     mov r8, rsi
     mov r9, rsi
     shr r9, 4
@@ -57,10 +61,7 @@
     cmp r10, rdx
     jbe .Lfit\@
     mov [rcx + 16], rsi
-    lea rsi, [r8 + 16]
-    mov eax, 67108864
-    cmp rsi, rax
-    cmovb rsi, rax
+    mov esi, 67108864
     xor edi, edi
     mov edx, 3
     mov r10d, 0x4022
@@ -79,6 +80,34 @@
     jmp .Ladmit\@
 .Lfit\@:
     mov [rcx], r10
+    jmp .Lcommit\@
+.Ldirect\@:
+    mov r8, rsi
+    add r8, 4127
+    jc \denied
+    and r8, -4096
+    mov ecx, STATE
+    mov [rcx + 16], rsi
+    mov [rcx + 48], r8
+    mov rsi, r8
+    xor edi, edi
+    mov edx, 3
+    mov r10d, 0x4022
+    movabs r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    movabs rcx, -4096
+    cmp rax, rcx
+    ja \denied
+    mov ecx, STATE
+    mov r8, [rcx + 48]
+    mov rsi, [rcx + 16]
+    mov [rax], r8
+    add rax, 16
+    mov r11, [rcx + 24]
+    add r11, \charge
+    mov r9d, DIRECT_CLASS
 .Lcommit\@:
     mov ecx, EPOCH
     mov rdx, [rcx]
@@ -121,12 +150,21 @@
     xor r8d, r8d
 .Lstore\@:
     mov [rdx], r8
+    mov r10d, DIRECT_CLASS
+    cmp rax, r10
+    je .Lunmap\@
     mov [rdi], rax
     mov r10d, FREE
     lea r10, [r10 + 8*rax]
     mov rax, [r10]
     mov [rdi + 8], rax
     mov [r10], rdi
+    jmp .Ldone\@
+.Lunmap\@:
+    sub rdi, 16
+    mov rsi, [rdi]
+    mov eax, 11
+    syscall
 .Ldone\@:
 .endm
 
