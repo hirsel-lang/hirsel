@@ -1,0 +1,124 @@
+type Record {
+    id: u64,
+    total: u64,
+    data: Bytes,
+}
+
+fn carries_complete(frame: wire.Frame) -> bool {
+    if let Batch(_, _, _, groups, _, _, _, _, _) = frame {
+        for group in groups {
+            if let Complete(_, _, _, _) = group {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn piece(
+    mut s: ClientState,
+    mut out: wire.StepOutput,
+    id: u64,
+    total: u64,
+    offset: u64,
+    data: Bytes,
+) {
+    if total > (int.widen(s.offer) : u64)
+        || offset >= total
+        || list.len(data) == 0
+        || list.len(data) > total - offset {
+        end(mut s, mut out, Malformed)
+        return
+    }
+    let mut record = match replace(mut s.partial, None) {
+        Some(take held) => take held,
+        None => Record(id, total, data: list.new()),
+    }
+    if record.id != id || record.total != total || list.len(record.data) != offset {
+        end(mut s, mut out, Malformed)
+        return
+    }
+    list.append(mut record.data, data)
+    if list.len(record.data) != total {
+        s.partial = Some(take record)
+        return
+    }
+    let decoded: Result[
+        wire.Frame,
+        std.codec.DecodeError,
+    ] = std.codec.decode(std.codec.of(), record.data)
+    if let Ok(frame) = decoded {
+        if carries_complete(frame) {
+            deliver(mut s, mut out, frame, total)
+            return
+        }
+    }
+    end(mut s, mut out, Malformed)
+}
+
+fn deliver(mut s: ClientState, mut out: wire.StepOutput, frame: wire.Frame, width: u64) {
+    match frame {
+        Batch(version, _, _, groups, stored, local, queued, credit, _) => {
+            if !advance(s, version, stored, local, queued) {
+                end(mut s, mut out, Malformed)
+                return
+            }
+            let Some((take mapped, work)) = map_groups(mut s, groups) else {
+                end(mut s, mut out, Malformed)
+                return
+            }
+            let batch = wire.PublishedBatch(
+                version: Some(version),
+                groups: take mapped,
+                fates: list.new(),
+            )
+            enqueue(mut s, mut out, Batch(take batch), budget(width, work))
+            if s.phase != Active {
+                return
+            }
+            if let Some(grant) = credit {
+                if grant.calls >= s.credit.calls && grant.byte_count >= s.credit.byte_count {
+                    s.credit = grant
+                }
+            }
+            remember(mut s, version)
+        },
+        Reset(version, _, _, stored, local, queued) => {
+            if !advance(s, version, stored, local, queued) {
+                end(mut s, mut out, Malformed)
+                return
+            }
+            let handles = invalidate(mut s, mut out)
+            let gap = wire.PublishedGap(after: s.version, handles: take handles, fates: list.new())
+            enqueue(mut s, mut out, Gap(take gap), budget(width, 0))
+            if s.phase == Active {
+                remember(mut s, version)
+            }
+        },
+        _ => end(mut s, mut out, Malformed),
+    }
+}
+
+fn advance(
+    s: ClientState,
+    version: u64,
+    stored: List[wire.Done],
+    local: List[wire.LocalDone],
+    queued: List[wire.QueueReply],
+) -> bool {
+    if let Some(old) = s.version {
+        if version < old {
+            return false
+        }
+    }
+    list.len(stored) == 0 && list.len(local) == 0 && list.len(queued) == 0
+}
+
+fn remember(mut s: ClientState, version: u64) {
+    s.version = Some(version)
+    s.bookmark = Some(wire.StorePosition(store: s.store, branch: s.branch, version))
+}
+
+pub fn bookmark(s: ClientState) -> Option[wire.StorePosition] {
+    s.bookmark
+}

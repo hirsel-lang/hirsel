@@ -1,0 +1,188 @@
+pub type Validation = fn(Bytes) -> bool
+
+pub type SlotValidation {
+    key: Validation,
+    value: Validation,
+}
+
+pub type EntryRole =
+    Compute
+    | Granted
+    | Query
+    | Event(Validation)
+    | RoomEntry(Validation, Validation)
+
+pub type EntryValidation {
+    want: wire.Want,
+    arguments: Validation,
+    result: Validation,
+    slots: List[SlotValidation],
+    role: EntryRole,
+}
+
+type Interest {
+    handle: u32,
+    entry: u64,
+    arg: Bytes,
+    instance: Option[u32],
+    established: bool,
+}
+
+fn wants(place: PlaceConfiguration) -> List[wire.Want] {
+    let mut keys: List[wire.Want] = list.new()
+    for entry in place.entries {
+        list.push(mut keys, clone(entry.want))
+    }
+    take keys
+}
+
+fn entry_index(place: PlaceConfiguration, want: wire.Want) -> Option[u64] {
+    for i in 0 .. list.len(place.entries) {
+        if place.entries[i].want == want {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn accepts_call(role: EntryRole) -> bool {
+    match role {
+        Compute => true,
+        Granted => true,
+        _ => false,
+    }
+}
+
+fn subscribe(
+    mut s: ClientState,
+    mut out: wire.StepOutput,
+    handle: u32,
+    want: wire.Want,
+    arg: Bytes,
+) {
+    let Some(entry) = entry_index(s.place, want) else {
+        out.refusal = Some(Malformed)
+        return
+    }
+    if accepts_call(s.place.entries[entry].role) {
+        out.refusal = Some(Malformed)
+        return
+    }
+    let mut width = list.len(arg)
+    for sub in s.subs {
+        if sub.handle == handle {
+            out.refusal = Some(Malformed)
+            return
+        }
+        width += list.len(sub.arg)
+    }
+    if width > s.room.bytes || list.len(s.subs) >= s.hard.work {
+        out.refusal = Some(capacity(s, budget(width, list.len(s.subs) + 1)))
+        return
+    }
+    let check = s.place.entries[entry].arguments
+    if !check(arg) {
+        end(mut s, mut out, Malformed)
+        return
+    }
+    list.push(
+        mut s.subs,
+        Interest(handle, entry, arg: clone(arg), instance: None, established: false),
+    )
+    activate(mut s, mut out)
+}
+
+fn unsubscribe(mut s: ClientState, mut out: wire.StepOutput, handle: u32) {
+    for i in 0 .. list.len(s.subs) {
+        if s.subs[i].handle == handle {
+            let removed = std.list.remove(mut s.subs, i)
+            if let Some(id) = removed.instance {
+                emit(mut s, mut out, Send(Unsubscribe(id)))
+            }
+            return
+        }
+    }
+}
+
+fn place_interests(mut s: ClientState, mut out: wire.StepOutput) {
+    for i in 0 .. list.len(s.subs) {
+        if s.subs[i].instance == None {
+            if let Ready(_) = s.entries[s.subs[i].entry] {
+                continue
+            }
+            end(mut s, mut out, Malformed)
+            return
+        }
+    }
+    for i in 0 .. list.len(s.subs) {
+        if s.subs[i].instance != None {
+            continue
+        }
+        if s.next_wire > 4294967295 {
+            end(mut s, mut out, Fenced)
+            return
+        }
+        let Ready(slot) = s.entries[s.subs[i].entry] else {
+            return
+        }
+        let id: u32 = int.narrow(s.next_wire)
+        s.next_wire += 1
+        s.subs[i].instance = Some(id)
+        let arg = clone(s.subs[i].arg)
+        emit(mut s, mut out, Send(Subscribe(id, slot, take arg, None, None, None)))
+    }
+}
+
+fn invalidate(mut s: ClientState, mut out: wire.StepOutput) -> List[u32] {
+    let mut handles: List[u32] = list.new()
+    for i in 0 .. list.len(s.subs) {
+        if s.subs[i].established {
+            if let Event(_) = s.place.entries[s.subs[i].entry].role {
+                list.push(mut handles, s.subs[i].handle)
+            }
+        }
+        if let Some(id) = s.subs[i].instance {
+            if s.attempt != None {
+                emit(mut s, mut out, Send(Unsubscribe(id)))
+            }
+        }
+        s.subs[i].instance = None
+        s.subs[i].established = false
+    }
+    take handles
+}
+
+fn instance(s: ClientState, id: u32) -> Option[u64] {
+    for i in 0 .. list.len(s.subs) {
+        if s.subs[i].instance == Some(id) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn issued(s: ClientState, id: u32) -> bool {
+    id != 0 && (int.widen(id) : u64) < s.next_wire
+}
+
+fn ended(mut s: ClientState, mut out: wire.StepOutput, id: u32, outcome: wire.Outcome, width: u64) {
+    if !issued(s, id) {
+        end(mut s, mut out, Malformed)
+        return
+    }
+    if let Some(at) = instance(s, id) {
+        let sub = std.list.remove(mut s.subs, at)
+        if let Returned(value) = outcome {
+            let check = s.place.entries[sub.entry].result
+            if !check(value) {
+                end(mut s, mut out, Malformed)
+                return
+            }
+        }
+        let info = wire.PublishedEnd(
+            reason: Subscription(sub.handle, clone(outcome)),
+            fates: list.new(),
+        )
+        enqueue(mut s, mut out, Ended(take info), budget(width, 0))
+    }
+}

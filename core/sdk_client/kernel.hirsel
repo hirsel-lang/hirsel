@@ -2,7 +2,7 @@ pub type PlaceConfiguration {
     digest: Bytes,
     target: String,
     allowance: u64,
-    wants: List[wire.Want],
+    entries: List[EntryValidation],
 }
 
 pub type Phase: key = Idle | Dialing | AwaitWelcome | Placing | Active | Offline | Terminated
@@ -49,6 +49,9 @@ pub opaque type ClientState {
     offer: u32,
     caller: Option[wire.Caller],
     entries: List[wire.Entry],
+    subs: List[Interest],
+    next_wire: u64,
+    partial: Option[Record],
     store: wire.StoreId,
     branch: u32,
     version: Option[u64],
@@ -65,9 +68,9 @@ fn budget(width: u64, work: u64) -> wire.Budget {
     wire.Budget(bytes: width, work)
 }
 
-pub fn new(place: PlaceConfiguration, nonce: u64) -> ClientState {
+pub fn new(take place: PlaceConfiguration, nonce: u64) -> ClientState {
     ClientState(
-        place: clone(place),
+        place: take place,
         nonce,
         phase: Idle,
         hard: budget(0, 0),
@@ -85,6 +88,9 @@ pub fn new(place: PlaceConfiguration, nonce: u64) -> ClientState {
         offer: 0,
         caller: None,
         entries: list.new(),
+        subs: list.new(),
+        next_wire: 1,
+        partial: None,
         store: wire.StoreId(hi: 0, lo: 0),
         branch: 0,
         version: None,
@@ -158,6 +164,8 @@ fn retire(mut s: ClientState, mut out: wire.StepOutput) {
     s.phase = Terminated
     s.flight = list.new()
     s.latest = None
+    s.partial = None
+    s.subs = list.new()
     if s.attempt != None {
         s.attempt = None
         emit(mut s, mut out, Hangup)
@@ -226,6 +234,7 @@ fn lost(mut s: ClientState, mut out: wire.StepOutput, code: u32, from_peer: bool
     s.attempt = None
     s.flight = list.new()
     s.asked = false
+    s.partial = None
     if code == 1002
         || code == 1003
         || code == 1007
@@ -241,7 +250,8 @@ fn lost(mut s: ClientState, mut out: wire.StepOutput, code: u32, from_peer: bool
     }
     s.phase = Offline
     s.entries = list.new()
-    let gap = wire.PublishedGap(after: s.version, handles: list.new(), fates: list.new())
+    let handles = invalidate(mut s, mut out)
+    let gap = wire.PublishedGap(after: s.version, handles: take handles, fates: list.new())
     s.version = None
     enqueue(mut s, mut out, Gap(take gap), budget(0, 0))
 }
@@ -269,7 +279,7 @@ fn open_session(mut s: ClientState, mut out: wire.StepOutput, config: wire.Open)
     list.reserve(mut s.queued, slots)
     list.reserve(mut s.held, slots)
     list.reserve(mut s.flight, order.min(slots, reserve.work) + 8)
-    list.reserve(mut s.entries, list.len(s.place.wants))
+    list.reserve(mut s.entries, list.len(s.place.entries))
     s.hard = hard
     s.room = budget(hard.bytes - reserve.bytes, hard.work - reserve.work)
     s.phase = Dialing
@@ -277,6 +287,10 @@ fn open_session(mut s: ClientState, mut out: wire.StepOutput, config: wire.Open)
 }
 
 fn activate(mut s: ClientState, mut out: wire.StepOutput) {
+    if s.phase != Active {
+        return
+    }
+    place_interests(mut s, mut out)
     if s.phase == Active && !s.asked {
         if let Some(stream) = s.latest {
             s.asked = true
@@ -308,6 +322,14 @@ fn command(mut s: ClientState, mut out: wire.StepOutput, cmd: wire.HostCommand) 
                 out.refusal = Some(Closed)
                 return
             }
+            if let Subscribe(handle, want, arg) = cmd {
+                subscribe(mut s, mut out, handle, want, arg)
+                return
+            }
+            if let Unsubscribe(handle) = cmd {
+                unsubscribe(mut s, mut out, handle)
+                return
+            }
             if let Latest(stream) = cmd {
                 if s.latest == None {
                     s.latest = Some(stream)
@@ -333,7 +355,7 @@ fn complete(mut s: ClientState, mut out: wire.StepOutput, id: u64, done: wire.Co
                     s.phase = AwaitWelcome
                     s.offer = record_offer(s.room.bytes)
                     let window = wire.WindowWant(calls: 1, byte_count: s.frame_limit, head_bytes: 0)
-                    let frame: wire.Frame = Hello(clone(s.place.wants), window, s.bookmark, s.offer)
+                    let frame: wire.Frame = Hello(wants(s.place), window, s.bookmark, s.offer)
                     emit(mut s, mut out, Send(take frame))
                 },
                 (NeedWrite, Done) => {},

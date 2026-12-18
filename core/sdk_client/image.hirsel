@@ -1,0 +1,245 @@
+fn valid_spans(spans: List[wire.KeySpan]) -> bool {
+    for i in 0 .. list.len(spans) {
+        if i > 0 {
+            let Some(floor) = spans[i - 1].hi else {
+                return false
+            }
+            let Some(lo) = spans[i].lo else {
+                return false
+            }
+            if list.compare_bytes(lo, floor) == Less {
+                return false
+            }
+        }
+        if let Some(lo) = spans[i].lo {
+            if let Some(hi) = spans[i].hi {
+                if list.compare_bytes(lo, hi) != Less {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn valid_covers(covers: List[wire.SlotCover]) -> bool {
+    for i in 0 .. list.len(covers) {
+        for j in 0 .. i {
+            if covers[j].slot == covers[i].slot {
+                return false
+            }
+        }
+        if let Covered(spans, _) = covers[i].cover {
+            if !valid_spans(spans) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn valid_rows(entry: EntryValidation, rows: List[wire.Row], complete: bool) -> bool {
+    for row in rows {
+        let slot: u64 = int.widen(row.slot)
+        if slot >= list.len(entry.slots) || list.len(row.key) < 4 {
+            return false
+        }
+        let check_key = entry.slots[slot].key
+        if !check_key(list.slice(row.key, 4, list.len(row.key))) {
+            return false
+        }
+        if let Some(value) = row.value {
+            let check_value = entry.slots[slot].value
+            if !check_value(value) {
+                return false
+            }
+        } else if complete {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_events(entry: EntryValidation, events: List[wire.GroupEvent]) -> bool {
+    if list.len(events) == 0 {
+        return true
+    }
+    let Event(check) = entry.role else {
+        return false
+    }
+    for i in 0 .. list.len(events) {
+        if i > 0 && events[i].order <= events[i - 1].order {
+            return false
+        }
+        if !check(events[i].payload) {
+            return false
+        }
+    }
+    true
+}
+
+fn group_id(group: wire.Group) -> u32 {
+    match group {
+        Complete(id, _, _, _) => id,
+        Delta(id, _, _, _, _) => id,
+    }
+}
+
+fn map_groups(mut s: ClientState, groups: List[wire.Group]) -> Option[(List[wire.Group], u64)] {
+    let mut order: List[(u32, u64)] = list.new()
+    for i in 0 .. list.len(groups) {
+        list.push(mut order, (group_id(groups[i]), i))
+    }
+    list.sort_ordered(mut order)
+    let mut mapped: List[wire.Group] = list.new()
+    let mut work = 0u64
+    for (id, index) in order {
+        if !issued(s, id) {
+            return None
+        }
+        let Some(at) = instance(s, id) else {
+            continue
+        }
+        let handle = s.subs[at].handle
+        let entry = s.subs[at].entry
+        let check = s.place.entries[entry].result
+        match groups[index] {
+            Complete(_, value, rows, covers) => {
+                if !valid_covers(covers)
+                    || !check(value)
+                    || !valid_rows(s.place.entries[entry], rows, true) {
+                    return None
+                }
+                s.subs[at].established = true
+                work += 1 + list.len(rows)
+                list.push(mut mapped, Complete(handle, clone(value), clone(rows), clone(covers)))
+            },
+            Delta(_, value, rows, events, covers) => {
+                if !s.subs[at].established
+                    || !valid_covers(covers)
+                    || !valid_rows(s.place.entries[entry], rows, false)
+                    || !valid_events(s.place.entries[entry], events) {
+                    return None
+                }
+                if let Some(data) = value {
+                    if !check(data) {
+                        return None
+                    }
+                }
+                work += 1 + list.len(rows) + list.len(events)
+                list.push(
+                    mut mapped,
+                    Delta(handle, clone(value), clone(rows), clone(events), clone(covers)),
+                )
+            },
+        }
+    }
+    Some((take mapped, work))
+}
+
+pub type Image: key {
+    version: u64,
+    value: Bytes,
+    rows: List[wire.Row],
+    covers: List[wire.SlotCover],
+}
+
+pub type ImageError: key =
+    DeltaBeforeComplete
+    | RowKey
+    | RowValue
+    | DuplicateRow(u16)
+    | InvalidCoverage
+
+fn patch(
+    mut image: Image,
+    rows: List[wire.Row],
+    covers: List[wire.SlotCover],
+    complete: bool,
+) -> Result[(), ImageError] {
+    if !valid_covers(covers) {
+        return Error(InvalidCoverage)
+    }
+    for cover in covers {
+        let mut found = false
+        for i in 0 .. list.len(image.covers) {
+            if image.covers[i].slot == cover.slot {
+                image.covers[i] = clone(cover)
+                found = true
+                break
+            }
+        }
+        if !found {
+            list.push(mut image.covers, clone(cover))
+        }
+    }
+    for row in rows {
+        if list.len(row.key) < 4 {
+            return Error(RowKey)
+        }
+        let mut at = 0u64
+        let mut hi = list.len(image.rows)
+        while at < hi {
+            let mid = at + (hi - at) / 2
+            if image.rows[mid].slot < row.slot
+                || (
+                    image.rows[mid].slot == row.slot
+                        && list.compare_bytes(image.rows[mid].key, row.key) == Less
+                ) {
+                at = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let found = at < list.len(image.rows)
+            && image.rows[at].slot == row.slot
+            && image.rows[at].key == row.key
+        if complete && found {
+            return Error(DuplicateRow(row.slot))
+        }
+        if row.value == None {
+            if complete {
+                return Error(RowValue)
+            }
+            if found {
+                let _ = std.list.remove(mut image.rows, at)
+            }
+        } else if found {
+            image.rows[at] = clone(row)
+        } else {
+            std.list.insert(mut image.rows, at, clone(row))
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_image(
+    previous: Option[Image],
+    version: u64,
+    group: wire.Group,
+) -> Result[Image, ImageError] {
+    match group {
+        Complete(_, value, rows, covers) => {
+            let mut image = Image(
+                version,
+                value: clone(value),
+                rows: list.new(),
+                covers: list.new(),
+            )
+            patch(mut image, rows, covers, true)?
+            Ok(take image)
+        },
+        Delta(_, value, rows, _, covers) => {
+            let Some(old) = previous else {
+                return Error(DeltaBeforeComplete)
+            }
+            let mut image = clone(old)
+            image.version = version
+            if let Some(data) = value {
+                image.value = clone(data)
+            }
+            patch(mut image, rows, covers, false)?
+            Ok(take image)
+        },
+    }
+}
