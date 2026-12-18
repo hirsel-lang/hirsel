@@ -45,7 +45,7 @@ type ClaimWriter: send {
     auth: Option[store.ClaimAuth]
 }
 
-fn claim_writer(take w: ClaimWriter) -> store.Claim waits {
+fn open_claim_writer(take w: ClaimWriter) -> Result[store.Db, store.Refusal] waits {
     let client = claim_client(w.endpoint, w.clock, w.tasks, w.node)
     let mut opening = store.writer_opening(
         Bucket(Lanes(s3.LaneConfig(requested_lanes: 1, lane_bytes: 1048576))),
@@ -61,14 +61,17 @@ fn claim_writer(take w: ClaimWriter) -> store.Claim waits {
     opening.settings.head_poll_ms = Some(600000)
     opening.expect = w.expect
     opening.claim_auth = clone(w.auth)
-    let db = result
-        .unwrap(store.open_authority(
+    store.open_authority(
         w.tasks,
         store.object_authority(take client, runner.FLEET_BUCKET_LEVEL, CLAIM_MS),
         w.clock,
         provide.random(200 + w.node),
         opening,
-    ))
+    )
+}
+
+fn claim_writer(take w: ClaimWriter) -> store.Claim waits {
+    let db = result.unwrap(open_claim_writer(take w))
     let claim = result.unwrap(store.claim_of(db))
     result.unwrap(store.close(take db))
     take claim
@@ -370,5 +373,143 @@ fn claim_occurrence(report: s3.sim.Report, claim: u64, target: Option[u64]) -> u
 fn move_claim_applied_before_reconciliation(c: Clock, tasks: Tasks) -> Result[(), ()] waits {
     let nth = claim_schedule(c, tasks, None)
     let _ = claim_schedule(c, tasks, Some(nth))
+    Ok(())
+}
+
+fn recovery_cell(mut db: store.Db, mode: store.Mode) -> store.Cell[u64] waits {
+    let mut decl = result.unwrap(store.declare(db, mode))
+    let cell = result.unwrap(store.declare_cell(mut decl, "work", std.codec.of_u64()))
+    let _ = result.unwrap(store.seal(mut db, take decl))
+    take cell
+}
+
+fn write_work(
+    mut db: store.Db,
+    cell: store.Cell[u64],
+    value: u64,
+) -> Result[(), store.Error] waits {
+    let ran = store.run(
+        mut db,
+        None,
+        (store.copy_env(cell), value),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            store.cell_set(mut tx, e.0, e.1)
+        },
+    )?
+    let Committed(done) = ran else {
+        fail("work did not commit")
+    }
+    store.durable(mut db, done.ticket)
+}
+
+fn read_work(db: store.Db, cell: store.Cell[u64]) -> u64 waits {
+    let reader = result.unwrap(store.reader(db))
+    option.unwrap(result.unwrap(store.cell_get(reader, store.snapshot(db), cell)))
+}
+
+@test
+fn fleet_recovery_fences_the_source(c: Clock, tasks: Tasks, out: Stdout) -> Result[(), ()] waits {
+    let bucket = s3.bucket.start(tasks, c, claim_bucket_spec(None))
+    for node in 1u64 .. 4 {
+        result
+            .unwrap(s3.sim_node.join(bucket.network, std.net.localhost(int.narrow(8080u64 + node))))
+    }
+    let mut source = result
+        .unwrap(open_claim_writer(ClaimWriter(
+        endpoint: bucket.endpoint,
+        clock: bucket.time,
+        tasks,
+        node: 1,
+        expect: None,
+        auth: None,
+    )))
+    let cell = recovery_cell(mut source, Migrate)
+    result.unwrap(write_work(mut source, cell, 41))
+    let mut observer = claim_client(bucket.endpoint, bucket.time, tasks, 0)
+    let (id, prior) = result.unwrap(live.place_head(mut observer, None, CLAIM_MS))
+    let initial = fleet_kernel.move_kernel.init_state(CLAIM_PLACE, 1, 1, 6, prior)
+    let tenure = fleet_kernel.survival.Tenure(
+        store_id: (id.hi, id.lo),
+        head: prior.pair,
+        holder: fleet_kernel.survival.Target(node: 1, incarnation: 1),
+    )
+    let mut path = fleet_kernel.survival.StorePath(
+        tenure,
+        peer: tenure.holder,
+        connection: Connected(12),
+    )
+    fleet_kernel.survival.lost(mut path, 12)
+    assert(path.connection == Lost(12) && path.tenure == tenure)
+    let (_, unchanged) = result.unwrap(live.place_head(mut observer, Some(id), CLAIM_MS))
+    assert(unchanged == prior && read_work(source, cell) == 41)
+    result.unwrap(write_work(mut source, cell, 42))
+    let (_, after_write) = result.unwrap(live.place_head(mut observer, Some(id), CLAIM_MS))
+    assert(after_write.pair == prior.pair)
+    result
+        .unwrap(stdout.write(
+        out, "TenureChanged store=\(id.hi)/\(id.lo) place=\(CLAIM_PLACE) epoch=\(prior.pair.epoch) holder=\(prior.pair.holder.hi)/\(prior.pair.holder.lo)\nLost 12 durable=42\n",
+    ))
+
+    let (moving, first) = fleet_kernel.move_kernel.step(initial, RequestMove(2, 7, 11, 0))
+    let old = option.unwrap(find_issued_claim(first))
+    let (pending, second) = fleet_kernel.move_kernel.step(moving, RequestRecovery(3, 8, 12, 0))
+    let auth = option.unwrap(find_issued_claim(second))
+    assert(old.expect == auth.expect && old.attempt != auth.attempt)
+    let mut winner = result
+        .unwrap(open_claim_writer(ClaimWriter(
+        endpoint: bucket.endpoint,
+        clock: bucket.time,
+        tasks,
+        node: 3,
+        expect: Some(id),
+        auth: Some(live.head_auth(auth)),
+    )))
+    let recovered = recovery_cell(mut winner, Open)
+    assert(read_work(winner, recovered) == 42)
+    let (_, actual) = result.unwrap(live.place_head(mut observer, Some(id), CLAIM_MS))
+    assert(actual.pair.epoch == prior.pair.epoch + 1 && actual.pair.holder != prior.pair.holder)
+    let (settled, _) = fleet_kernel.move_kernel.step(pending, HeadRead(actual))
+    assert(
+        settled.incumbent_node == 3
+            && settled.incumbent_incarnation == 8
+            && list.len(settled.open_permits) == 0,
+    )
+    result
+        .unwrap(stdout.write(
+        out, "TenureChanged store=\(id.hi)/\(id.lo) place=\(CLAIM_PLACE) epoch=\(actual.pair.epoch) holder=\(actual.pair.holder.hi)/\(actual.pair.holder.lo) recovered=42\n",
+    ))
+    let before = read_claim_head(mut observer)
+    let Error(
+        store.Refusal(error: Superseded(current, _, _), ..),
+    ) = open_claim_writer(ClaimWriter(
+        endpoint: bucket.endpoint,
+        clock: bucket.time,
+        tasks,
+        node: 2,
+        expect: Some(id),
+        auth: Some(live.head_auth(old)),
+    )) else {
+        fail("old permit was not superseded by recovery")
+    }
+    assert(live.claim_pair(current) == Some(actual.pair))
+    match write_work(mut source, cell, 99) {
+        Error(
+            Superseded(..),
+        ) => result.unwrap(stdout.write(out, "permit=Superseded source=Superseded\n")),
+        Error(Fenced(_)) => result.unwrap(stdout.write(out, "permit=Superseded source=Fenced\n")),
+        _ => fail("old writer did not receive a fencing error"),
+    }
+    let after = read_claim_head(mut observer)
+    assert(
+        before.tag == after.tag
+            && before.bytes == after.bytes
+            && read_work(winner, recovered) == 42,
+    )
+    result.unwrap(write_work(mut winner, recovered, 43))
+    assert(read_work(winner, recovered) == 43)
+    let _ = store.close(take source)
+    result.unwrap(store.close(take winner))
+    let _ = take observer
+    let _ = s3.bucket.finish(take bucket)
     Ok(())
 }
