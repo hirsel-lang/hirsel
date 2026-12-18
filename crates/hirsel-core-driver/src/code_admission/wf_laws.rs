@@ -5,6 +5,7 @@ mod held;
 mod host;
 mod parity;
 mod regions;
+mod writer;
 
 use super::code_store::publication::body_laws;
 use super::{
@@ -311,6 +312,7 @@ fn f1 = n1 g1 extern
 #[test]
 fn admission_rejects_double_drop_before_codegen() {
     parity::frames();
+    writer::writer_words();
     parity::owner_and_writer_modes();
     held::payload_authority();
     aliases::repeated_holder();
