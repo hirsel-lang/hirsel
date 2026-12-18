@@ -104,12 +104,6 @@ def hirsel_compiler_identity(name, x86_closure_name, inputs, input_files, input_
         visibility = ["PUBLIC"],
     )
 
-EVAL_MAPPED_SRCS = {
-    "//:eval-package": "crates/hirsel-core-eval/evaluator.ir",
-    "//:eval-package[seal]": "crates/hirsel-core-eval/evaluator.seal",
-    "//:eval-package[verifier]": "crates/hirsel-core-eval/evaluator.verifier",
-}
-
 def _eval_package_impl(ctx):
     inputs = {src.short_path: src for src in ctx.attrs.sources}
     if ctx.attrs.program == "archive_object":

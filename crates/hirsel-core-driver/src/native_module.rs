@@ -40,7 +40,7 @@ pub fn source_module<F: From<io::Error>>(
 
 pub(in crate::native) fn baseline_fma(target: Target) -> Option<&'static [u8]> {
     match target.arch() {
-        Arch::X86_64 => Some(include_bytes!(concat!(env!("OUT_DIR"), "/baseline-fma.o"))),
+        Arch::X86_64 => Some(include_bytes!(concat!("../baseline-fma.", "o"))),
         Arch::Aarch64 => None,
     }
 }

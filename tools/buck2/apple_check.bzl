@@ -103,7 +103,6 @@ def apple_metadata_checks(targets):
         "tools/native-toolchain/native.lock.json",
         "tools/native-toolchain/wasm32/rt/compute-rt.json",
         "//tools/decoder-fuzz:host_target.rs",
-        "//tools/buck2/native-toolchain:private_fma.py",
         "//tools/toolchain-dist:product.hcfg",
         "//tools/toolchain-dist:release-trust/root.pub",
         "//tools/toolchain-dist:release-trust/keys.json",

@@ -12,11 +12,11 @@ names the crate from any package directory, locally or on the pool, and so do
 CARGO_TARGET_TMPDIR and CARGO_BIN_EXE_<name>.
 """
 
-load("@root//compiler/hirsel-operator-wire:operator_wire.bzl", "OPERATOR_WIRE_MAPPED_SRCS", "operator_wire")
+load("@root//compiler/hirsel-operator-wire:operator_wire.bzl", "operator_wire")
 load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST")
 load(":platforms.bzl", "CLIPPY_REQUEST", "PROBE_CPUS", "budget_constraint", "compile_request", "doctest_properties", "dist_compile_request", "floor_exec", "pool_budget_name", "test_budget_name", "test_executor", "test_request", "test_memory_limit")
 load(":test_requirements.bzl", "FILE_RING_TEST_CASES", "GATE_TEST_CASES", "HOST_TEST_BINARIES", "NAMESPACE_TEST_CASES", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "OPERATOR_ROOT_TEST_CASES", "host_case_target", "PACK_CASE_FILES", "PACK_SOURCE_RECIPE", "PACK_SUITE", "PARALLEL_TEST_SHARDS", "PERF_TEST_CASES", "PLACE_INSTALL_CASES", "POOL_TEST_CASES", "USER_SCOPE_TEST_CASES", "without_dev_caches")
-load(":evaluator.bzl", "evaluator_packages", _EVAL_MAPPED_SRCS = "EVAL_MAPPED_SRCS")
+load(":evaluator.bzl", "evaluator_packages")
 load(":exec_sizes.bzl", "COMPILE_CLASSES", "COMPILE_REQUESTS")
 load(":leaf_timeouts.bzl", "LEAF_TIMEOUTS_S", "LEAF_TIMEOUT_DEFAULT_S")
 load(":pool_execution.bzl", "POOL_LEAF_TIMEOUT_CEILING_S")
@@ -35,12 +35,6 @@ def cargo_platforms(values):
 # Cargo gives integration tests an existing, private scratch directory; this is
 # its repository-relative stand-in, created by the test launcher.
 TEST_TMPDIR = "buck-out/tmp/cargo-target-tmpdir"
-# Work files of an action go in Buck's per-action scratch directory, never in a
-# declared output: remote execution uploads every output, and the toolchain
-# packages action's work tree alone was 420,500 files and 5.5 GiB, which took
-# the worker 431 s to upload. Buck creates the directory empty for each run,
-# locally and on RE, and uploads nothing from it. The prefix sets $scratch;
-# mkdir covers a worker that drops empty input directories.
 SCRATCH_SH = (
     'mkdir -p "$BUCK_SCRATCH_PATH"; scratch="$(cd "$BUCK_SCRATCH_PATH" && pwd)"; ' +
     'export XDG_CACHE_HOME="$scratch/cache" XDG_STATE_HOME="$scratch/state"; '
@@ -281,14 +275,24 @@ _COMPILER_ID_MAPPED_SRCS = {
     "//:compiler-x86-closure": "crates/hirsel-compiler-id/x86-closure.digest",
 }
 
+_EVAL_MAPPED_SRCS = {
+    "//:eval-package": "crates/hirsel-core-eval/evaluator.ir",
+    "//:eval-package[seal]": "crates/hirsel-core-eval/evaluator.seal",
+    "//:eval-package[verifier]": "crates/hirsel-core-eval/evaluator.verifier",
+}
+
+_EXTRA_MAPPED_SRCS = {
+    "crates/hirsel-core-driver/src/lib.rs": {"toolchains//:baseline-fma": "crates/hirsel-core-driver/baseline-fma.o"},
+    "crates/hirsel-cli-launcher/src/lib.rs": {"//:operator-wire[source]": "crates/hirsel-cli-launcher/operator_wire.rs"},
+}
+
 GENERATED_MAPPED_SRCS = {
     root.split("/src/")[0] + "/" + program + extension: "//:" + program + "-package" + suffix
     for root, programs in _PACKAGE_PROGRAMS.items()
     for program in programs
     for suffix, extension in [("", ".ir"), ("[digest]", ".digest")]
-} | {dest: target for target, dest in _EVAL_MAPPED_SRCS.items()} | {
-    dest: target
-    for target, dest in (_COMPILER_ID_MAPPED_SRCS | OPERATOR_WIRE_MAPPED_SRCS).items()
+} | {dest: target for target, dest in (_COMPILER_ID_MAPPED_SRCS | _EVAL_MAPPED_SRCS).items()} | {
+    dest: target for mapping in _EXTRA_MAPPED_SRCS.values() for target, dest in mapping.items()
 }
 
 def _rust(rule, name, component = None, **attrs):
@@ -311,8 +315,9 @@ def _rust(rule, name, component = None, **attrs):
             for program in programs
             for suffix, extension in [("", ".ir"), ("[digest]", ".digest")]
         }
-    if root == "crates/hirsel-cli-launcher/src/lib.rs":
-        attrs["mapped_srcs"] = attrs.get("mapped_srcs", {}) | OPERATOR_WIRE_MAPPED_SRCS
+    extra = _EXTRA_MAPPED_SRCS.get(root)
+    if extra:
+        attrs["mapped_srcs"].update(extra)
     if attrs.get("crate_root") == "crates/hirsel-data/src/lib.rs":
         attrs["srcs"] = attrs["srcs"] + ["compiler/hirsel-guest-eval/witness.hirsel"]
     if attrs.get("crate_root") == "crates/hirsel-compiler-id/src/lib.rs":
