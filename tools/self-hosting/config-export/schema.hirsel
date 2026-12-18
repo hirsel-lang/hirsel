@@ -1,0 +1,213 @@
+type Rows {
+    module: String,
+    names: List[String],
+    canonical: List[String],
+    descriptors: List[String],
+}
+
+type Encoding {
+    json: String,
+    wire: String,
+}
+
+fn text(s: String) -> String {
+    "\(string.byte_len(s))\n\(s)"
+}
+
+fn name(m: source.syntax.Module, token: u32) -> String {
+    let Ok(s) = string.from_utf8(clone(source.syntax.spelling(m, token))) else {
+        fail("schema identifier")
+    }
+    s
+}
+
+fn shape(m: source.syntax.Module, mut rows: Rows, ty: source.syntax.TypeId) -> Encoding {
+    let source.syntax.Named(name: token, args: args) = source.syntax.type_expr_of(m, ty) else {
+        fail("unsupported built-in field type")
+    }
+    let n = name(m, token)
+    if args.len != 0 {
+        let tag = match n {
+            "List" => 2u64,
+            "Map" => 3u64,
+            "Option" => 4u64,
+            _ => fail("unsupported built-in collection"),
+        }
+        if tag == 3 {
+            assert(args.len == 2)
+            let key = m.type_args[int.widen(args.start)]
+            let source.syntax.Named(name: k, args: a) = source.syntax.type_expr_of(m, key) else {
+                fail("expected String key")
+            }
+            assert(name(m, k) == "String" && a.len == 0)
+        } else {
+            assert(args.len == 1)
+        }
+        let item = shape(m, mut rows, m.type_args[int.widen(args.start + args.len - 1)])
+        return Encoding(json: "{\"\(n)\":\(item.json)}", wire: "\(tag)\n\(item.wire)")
+    }
+    let scalar = match n {
+        "bool" => "Bool",
+        "u8" => "U8",
+        "u16" => "U16",
+        "u32" => "U32",
+        "u64" => "U64",
+        "String" | "Bytes" => clone(n),
+        _ => "",
+    }
+    if !string.is_empty(scalar) {
+        return Encoding(json: "{\"Scalar\":\"\(scalar)\"}", wire: "0\n\(text(n))")
+    }
+    let i = nominal(m, mut rows, n)
+    Encoding(json: "{\"Named\":\(i)}", wire: "6\n\(i)\n")
+}
+
+fn declared(m: source.syntax.Module, f: source.syntax.FieldDef, empty: bool) -> Encoding {
+    if empty {
+        assert(f.default_value == source.syntax.NO_TOKEN)
+        return Encoding(json: "[]", wire: "1\n3\n0\n")
+    }
+    if f.default_value == source.syntax.NO_TOKEN {
+        return Encoding(json: "null", wire: "0\n")
+    }
+    let token = source.syntax.token(m, f.default_value)
+    let source.syntax.Named(name: t, ..) = source.syntax.type_expr_of(m, f.ty) else {
+        fail("expected a scalar default")
+    }
+    let kind = name(m, t)
+    if kind == "String" {
+        let mut b: Bytes = list.new()
+        assert(token.kind == source.lex.STRING && source.lex.decode(m.source, token, mut b, 1048576))
+        let Ok(s) = string.from_utf8(take b) else { fail("schema string") }
+        return Encoding(json: std.json.quote(s), wire: "1\n2\n\(text(s))")
+    }
+    if kind == "bool" {
+        assert(token.kind == source.lex.BOOL)
+        let s = name(m, f.default_value)
+        return Encoding(json: clone(s), wire: if s == "true" { "1\n0\n1\n" } else { "1\n0\n0\n" })
+    }
+    let width = match kind {
+        "u32" => source.number.U32,
+        "u64" => source.number.U64,
+        _ => fail("unsupported built-in default"),
+    }
+    let Ok(v) = source.number.integer(m.source, token, width, false) else {
+        fail("invalid numeric default")
+    }
+    let s = "\(source.number.word(v))"
+    if kind == "u64" {
+        Encoding(json: std.json.quote(s), wire: "1\n2\n\(text(s))")
+    } else {
+        Encoding(json: clone(s), wire: "1\n1\n\(s)\n")
+    }
+}
+
+fn fields(m: source.syntax.Module, mut rows: Rows, fs: source.syntax.Range, labelled: bool, config: bool) -> Encoding {
+    let mut json = string.new()
+    let mut wire = "\(fs.len)\n"
+    for i in 0u32 .. fs.len {
+        let f = m.fields[int.widen(fs.start + i)]
+        let ty = shape(m, mut rows, f.ty)
+        if i > 0 { string.push(mut json, ",") }
+        assert(labelled == (f.name != source.syntax.NO_TOKEN))
+        if labelled {
+            let n = name(m, f.name)
+            let d = declared(m, f, config && n == "git_auth")
+            string.push(mut json, "{\"name\":\"\(n)\",\"shape\":\(ty.json),\"default\":\(d.json)}")
+            string.push(mut wire, "\(text(n))\(ty.wire)\(d.wire)")
+        } else {
+            string.push(mut json, ty.json)
+            string.push(mut wire, ty.wire)
+        }
+    }
+    Encoding(json: "[\(json)]", wire: take wire)
+}
+
+fn body(m: source.syntax.Module, mut rows: Rows, n: String) -> (Encoding, String) {
+    for record in m.records {
+        if name(m, record.name) == n {
+            let config = rows.module == "user_v1" && n == "Config"
+            let fs = fields(m, mut rows, record.fields, true, config)
+            let hook = if record.validate == source.syntax.NO_TOKEN {
+                ""
+            } else {
+                ",\"validate\":\"\(name(m, record.validate))\""
+            }
+            return (Encoding(json: "{\"Record\":\(fs.json)}", wire: "0\n\(fs.wire)"), hook)
+        }
+    }
+    for sum in m.sums {
+        if name(m, sum.name) != n { continue }
+        let mut json = string.new()
+        let mut wire = "1\n\(sum.variants.len)\n"
+        for i in 0u32 .. sum.variants.len {
+            let v = m.variants[int.widen(sum.variants.start + i)]
+            let label = name(m, v.name)
+            let labelled = v.fields.len > 0 && m.fields[int.widen::[u32, u64](v.fields.start)].name != source.syntax.NO_TOKEN
+            let fs = fields(m, mut rows, v.fields, labelled, false)
+            let kind = if labelled { "Labelled" } else { "Positional" }
+            let tag = if labelled { "0" } else { "1" }
+            if i > 0 { string.push(mut json, ",") }
+            string.push(mut json, "{\"name\":\"\(label)\",\"fields\":{\"\(kind)\":\(fs.json)}}")
+            string.push(mut wire, "\(text(label))\(tag)\n\(fs.wire)")
+        }
+        return (Encoding(json: "{\"Sum\":[\(json)]}", wire: take wire), "")
+    }
+    fail("unknown built-in schema type")
+}
+
+fn nominal(m: source.syntax.Module, mut rows: Rows, n: String) -> u64 {
+    let index = list.len(rows.names)
+    for i in 0u64 .. index {
+        if rows.names[i] == n { return i }
+    }
+    list.push(mut rows.names, clone(n))
+    list.push(mut rows.canonical, "")
+    list.push(mut rows.descriptors, "")
+    let (b, hook) = body(m, mut rows, n)
+    let module = clone(rows.module)
+    rows.canonical[index] = "{\"module\":\"\(module)\",\"name\":\"\(n)\",\"body\":\(b.json)\(hook)}"
+    rows.descriptors[index] = "\(text(module))\(text(n))\(b.wire)0\n"
+    index
+}
+
+fn generate(m: source.syntax.Module, module: String, root: String) -> String {
+    let mut rows = Rows(module: clone(module), names: list.new(), canonical: list.new(), descriptors: list.new())
+    let _ = nominal(m, mut rows, root)
+    let mut canonical = "[1,\"\(module)\",["
+    let mut result = "\(text(module))\(list.len(rows.names))\n"
+    for i in 0u64 .. list.len(rows.names) {
+        if i > 0 { string.push(mut canonical, ",") }
+        string.push(mut canonical, rows.canonical[i])
+        string.push(mut result, rows.descriptors[i])
+    }
+    string.push(mut canonical, "]]")
+    let hash = std.sha256.hash(string.as_bytes(canonical))
+    let digits = "0123456789abcdef"
+    let mut digest = string.new()
+    for i in 0u64 .. 32 {
+        let hi: u64 = int.widen(hash[i] >> 4)
+        let lo: u64 = int.widen(hash[i] & 15)
+        string.push(mut digest, string.slice(digits, hi, hi + 1))
+        string.push(mut digest, string.slice(digits, lo, lo + 1))
+    }
+    "\(text(digest))\(result)"
+}
+
+pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let mut raw: Bytes = list.new()
+    while list.len(raw) <= 1048576 {
+        let mut chunk: Bytes = list.with_capacity(65536)
+        let n = stdin.read(input, mut chunk, Never) ?=> |_| Exit(status: 74)
+        if n == 0 { break }
+        list.append(mut raw, list.slice(chunk, 0, n))
+    }
+    let Ok(m) = source.syntax.read(take raw, 1048576) else {
+        let _ = stderr.write(err, "invalid built-in schema\n")
+        return Error(Exit(status: 65))
+    }
+    let module = clone(option.unwrap(args.get(argv, 0)))
+    let root = clone(option.unwrap(args.get(argv, 1)))
+    stdout.write(out, generate(m, module, root)) ?=> |_| Exit(status: 74)
+    Ok(())
+}
