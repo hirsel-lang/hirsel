@@ -21,6 +21,12 @@ build and its observable result in `// program:` lines:
     // program: repeat-each CALLS "f({i})\n" 3   ... by the string once for each i in 0..N, {i} replaced by i
     // program: prepend core/front/cases/body/x.hirsel   put that file's text before this fixture's
     // program: std                      the program also depends on the std package
+    // program: std-test path mod/path   add a repo-relative test module to std (implies std)
+    // program: entry pkg@1/mod/fn       build this entry instead of app@1/main/main
+    // program: net-rule <rule>          add one Net grant rule (joined into --grant Net=...)
+    // program: grant-refuse arg "msg"   assert --grant <arg> is refused with msg before building
+    // program: no-grant-refuse "msg"    assert building without grants is refused with msg
+    // program: relink-net 3 <rules>     rebuild into the same store with new Net rules, assert relink & exit
     // program: core add                 core/front/runtime/core/<name>/<module>.hirsel are new core modules
     // program: core replace             ... or is the whole core package
     // program: core-append map path     append a repo-relative file to a copy of core.<module>
@@ -47,8 +53,9 @@ ROOT = Path(__file__).resolve().parents[2]
 def spec(path):
     found = dict(limit=1_048_576, instances=None, grants=[], dir=False, dir_input=None, argv=[], exit=0,
                  stdout=b'', stderr=b'', stderr_prefix=None, stdout_lines=None, close=None,
-                 stdout_read=None, repeat=[], prepend=[], std=False, core=None, core_append=[],
-                 run_lines=False, refuse=False, also_release=None)
+                 stdout_read=None, repeat=[], prepend=[], std=False, std_test=[], entry='app@1/main/main',
+                 net_rules=[], grant_refuse=[], no_grant_refuse=None, relink_net=[],
+                 core=None, core_append=[], run_lines=False, refuse=False, also_release=None)
     declared = False
     for line, text in enumerate(path.read_text().splitlines(), 1):
         match = re.fullmatch(r'// program: ([a-z-]+)(?: (.*))?', text)
@@ -89,6 +96,22 @@ def spec(path):
             found['repeat'].append((token, ''.join(unit.replace('{i}', str(i)) for i in range(int(count)))))
         elif key == 'prepend':
             found['prepend'].append(value)
+        elif key == 'std-test':
+            rel, mod = value.split(' ', 1)
+            found['std'] = True
+            found['std_test'].append((rel, mod.split('/')))
+        elif key == 'entry':
+            found['entry'] = value
+        elif key == 'net-rule':
+            found['net_rules'].append(value)
+        elif key == 'grant-refuse':
+            grant_arg, expected = re.fullmatch(r'(\S+) ("[^"]*")', value).groups()
+            found['grant_refuse'].append((grant_arg, json.loads(expected)))
+        elif key == 'no-grant-refuse':
+            found['no_grant_refuse'] = json.loads(value)
+        elif key == 'relink-net':
+            code, rules = value.split(' ', 1)
+            found['relink_net'].append((int(code), rules))
         elif key == 'core' and value in ('add', 'replace'):
             found['core'] = value
         elif key == 'core-append':
@@ -286,33 +309,67 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                         sys.path.insert(0, str(ROOT))
                         from tools.lib.hcfg import library_sources
                         std = {'name': 'std', 'version': '1'}
-                        packages.append({'package': std, 'dependencies': [core], 'sources': library_sources(
-                            root / 'core/std', False, compiler=compiler)})
+                        std_sources = library_sources(root / 'core/std', False, compiler=compiler)
+                        for rel, mods in declared['std_test']:
+                            std_sources.append({'file': str((root / rel).resolve()), 'modules': mods,
+                                                'signatures': False})
+                        packages.append({'package': std, 'dependencies': [core], 'sources': std_sources})
                     inputs = scratch / 'inputs.json'
-                    inputs.write_text(json.dumps({'core': core, 'packages': packages + [
-                        {'package': {'name': 'app', 'version': '1'}, 'dependencies': [p['package'] for p in packages],
-                         'sources': [{'file': str(program), 'modules': ['main'], 'signatures': False}]}]}))
+                    if declared['entry'].startswith('app@1/'):
+                        all_packages = packages + [
+                            {'package': {'name': 'app', 'version': '1'}, 'dependencies': [p['package'] for p in packages],
+                             'sources': [{'file': str(program), 'modules': ['main'], 'signatures': False}]}]
+                    else:
+                        all_packages = packages
+                    inputs.write_text(json.dumps({'core': core, 'packages': all_packages}))
                     binary = scratch / 'program'
-                    command = [str(compiler), 'build', '--source-core', '--inputs', str(inputs),
-                               '--entry', 'app@1/main/main', '--backend', backend,
-                               '--runtime', str(runtime), '--store', str(work / 'store'),
-                               '--set', f'build.root_limit={declared["limit"]}', '--json', '-o', str(binary)]
+                    base_command = [str(compiler), 'build', '--source-core', '--inputs', str(inputs),
+                                    '--entry', declared['entry'], '--backend', backend,
+                                    '--runtime', str(runtime), '--store', str(work / 'store'),
+                                    '--set', f'build.root_limit={declared["limit"]}', '--json']
                     if declared['instances'] is not None:
-                        command += ['--set', f'build.native.instance_limit={declared["instances"]}']
+                        base_command += ['--set', f'build.native.instance_limit={declared["instances"]}']
                     if release:
-                        command.append('--release')
+                        base_command.append('--release')
                     if declared['dir'] or declared['dir_input'] is not None:
-                        command += ['--dir', str(grant)]
+                        base_command += ['--dir', str(grant)]
+                    if target:
+                        base_command += ['--target', target]
+                    if cc:
+                        base_command += ['--cc', str(cc)]
                     grants = list(declared['grants'])
                     if run_tasks and 'Tasks' not in grants:
                         grants.append('Tasks')
-                    for capability in grants:
-                        command += ['--grant', capability]
-                    if target:
-                        command += ['--target', target]
-                    if cc:
-                        command += ['--cc', str(cc)]
+
+                    def build_cmd(cmd_grants, cmd_net_rules, out_path):
+                        cmd = list(base_command)
+                        for capability in cmd_grants:
+                            cmd += ['--grant', capability]
+                        if cmd_net_rules:
+                            cmd += ['--grant', 'Net=' + ';'.join(cmd_net_rules)]
+                        cmd += ['-o', str(out_path)]
+                        return cmd
+
+                    command = build_cmd(grants, declared['net_rules'], binary)
                     with Case(case, backend) as progress:
+                        for bad_grant, want_msg in declared['grant_refuse']:
+                            refused_bin = scratch / 'refused-grant'
+                            bad = progress.run(build_cmd([bad_grant], [], refused_bin), cwd=root, capture_output=True)
+                            combined = (bad.stdout + bad.stderr).decode(errors='replace')
+                            if bad.returncode == 0 or refused_bin.exists():
+                                raise ValueError(f'--grant {bad_grant} unexpectedly succeeded')
+                            if want_msg not in combined:
+                                raise ValueError(f'--grant {bad_grant} output {combined!r} missing {want_msg!r}')
+                        if declared['no_grant_refuse'] is not None:
+                            refused_bin = scratch / 'refused-no-grant'
+                            no_built = progress.run(build_cmd([], [], refused_bin), cwd=root, capture_output=True)
+                            no_reply = json.loads(no_built.stdout)
+                            no_err = (no_reply.get('error') or {}).get('message', '')
+                            if no_built.returncode == 0 or refused_bin.exists():
+                                raise ValueError('no-grant build unexpectedly succeeded')
+                            if declared['no_grant_refuse'] not in no_err:
+                                raise ValueError(
+                                    f'no-grant error {no_err!r} missing {declared["no_grant_refuse"]!r}')
                         built = progress.run(command, cwd=root, capture_output=True)
                         reply = json.loads(built.stdout)
                         product = reply['result'] or {}
@@ -335,6 +392,9 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                 stop = (product.get('reachable') or {}).get('first_stops') or reply.get('error')
                                 raise ValueError(f'build exit {built.returncode}: {stop}; '
                                                  f'{built.stderr.decode(errors="replace")}')
+                            if declared['relink_net'] and not product['native'].get('linked'):
+                                raise ValueError('primary build before relink-net did not link')
+                            prev_identity = product['native']['identity']
                             row['built'] = True
                             run_command = (([str(emulator), '-L', str(sysroot)] if emulator else [])
                                            + [str(binary), *declared['argv']])
@@ -354,6 +414,23 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                         raise AssertionError(f'{call}: stderr {fail_res.stderr!r} != {want_err!r}')
                                 elif not fail_res.stderr.startswith(cause.encode()):
                                     raise AssertionError(f'{call}: stderr {fail_res.stderr!r} does not start with {cause!r}')
+                            for relink_exit, relink_rules in declared['relink_net']:
+                                re_built = progress.run(build_cmd(grants, [relink_rules], binary), cwd=root, capture_output=True)
+                                re_reply = json.loads(re_built.stdout)
+                                re_product = re_reply['result'] or {}
+                                if re_built.returncode or not re_product.get('accepted') or not re_product.get('native'):
+                                    raise ValueError(f'relink-net build exit {re_built.returncode}: {re_reply.get("error")}')
+                                if not re_product['native'].get('linked'):
+                                    raise ValueError('the executable key did not relink on changed Net rules')
+                                if re_product['native']['identity'] == prev_identity:
+                                    raise ValueError('the executable identity did not change on changed Net rules')
+                                prev_identity = re_product['native']['identity']
+                                re_cmd = (([str(emulator), '-L', str(sysroot)] if emulator else [])
+                                          + [str(binary), *declared['argv']])
+                                re_res = progress.run(re_cmd, cwd=scratch, capture_output=True)
+                                if re_res.returncode != relink_exit or re_res.stdout or re_res.stderr:
+                                    raise AssertionError(
+                                        f'relink-net run: exit {re_res.returncode}, out={re_res.stdout!r}, err={re_res.stderr!r}')
                     row['ran'] = True
                     if not declared['refuse']:
                         check(result, declared)
