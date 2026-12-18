@@ -210,7 +210,7 @@ pub(super) fn offline_plan(
         let mut desired = None;
         for member in declaration.members() {
             let group = declaration
-                .plan_group(member)
+                .preview_group(member)
                 .map_err(|why| Failure::input("manifest", why))?;
             let unbound = group.unbound.clone();
             let job = group.job;
@@ -324,7 +324,7 @@ pub(super) fn offline_plan(
         _ => return Err(Failure::input("group", "select a root")),
     };
     let group = declaration
-        .plan_group(single)
+        .preview_group(single)
         .map_err(|why| Failure::input("manifest", why))?;
     let desired = hex::encode(&group.desired_digest);
     let spread = group.spread.clone();

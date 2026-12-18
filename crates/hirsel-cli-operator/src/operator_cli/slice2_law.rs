@@ -203,6 +203,10 @@ fn placement_regions_lower_and_offline_plan_needs_no_context() {
     let error = group(&release("multi", &["fr-par", "nl-ams"]))
         .err()
         .unwrap();
+    assert!(error.contains("multi-region spread"), "{error}");
+    let error = group(&release("twice", &["fr-par", "fr-par"]))
+        .err()
+        .unwrap();
     assert!(error.contains("conflicting destination web"), "{error}");
 
     let run_submit = |args: &[&str]| -> (Result<(), super::finite::Failure>, Envelope) {

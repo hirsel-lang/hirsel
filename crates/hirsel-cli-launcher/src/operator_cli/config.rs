@@ -592,8 +592,24 @@ impl Declaration {
     }
 
     /// Lower one root for a plan. A Pinned class template with no bound recipe is checked
-    /// like any other class, then listed in `unbound` instead of the registration.
+    /// like any other class, then listed in `unbound` instead of the registration. One host
+    /// seats a Place on itself, so a root eligible in more than one region is refused here,
+    /// before any caller can reach the host.
     pub fn plan_group(&self, selected: &str) -> Result<GroupPlan, Error> {
+        let plan = self.preview_group(selected)?;
+        if let Some(regions) = plan.spread.as_ref().filter(|r| r.len() > 1) {
+            return Err(format!(
+                "root `{selected}`: declares spread over {} regions; the host cannot apply multi-region spread; declare one region or deploy through a multi-region Fleet",
+                regions.len()
+            )
+            .into());
+        }
+        Ok(plan)
+    }
+
+    /// Lower one root for an offline preview, which seats nothing: `spread` lists every
+    /// eligible region for the root's one writer.
+    pub fn preview_group(&self, selected: &str) -> Result<GroupPlan, Error> {
         let root = self
             .roots
             .iter()
@@ -723,13 +739,6 @@ impl Declaration {
             args.extend(serde_json::from_str::<Vec<String>>(raw)?);
         }
         settings.finish()?;
-        if let Some(regions) = root.spread.as_ref().filter(|r| r.len() > 1) {
-            return Err(format!(
-                "root `{name}`: declares spread over {} regions; the host cannot apply multi-region spread; declare one region or deploy through a multi-region Fleet",
-                regions.len()
-            )
-            .into());
-        }
         let mut dependencies = root.dependencies.clone();
         let physical = match &self.installation {
             Some(install) => {

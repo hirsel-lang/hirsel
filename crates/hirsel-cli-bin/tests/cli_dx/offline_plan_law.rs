@@ -225,3 +225,109 @@ fn offline_preview_reads_the_recorded_parent_and_never_restarts_an_unresolved_on
     assert_ne!(standalone.status.code(), Some(0), "{}", stdout(&standalone));
     assert_eq!(json(&standalone)["error"]["field"], "request-id");
 }
+
+/// Two Places in `root/NAME`: `web` placed in each of `web`, `api` in `nl-ams` only.
+fn placed(root: &Path, name: &str, web: &[&str]) -> std::path::PathBuf {
+    let app = root.join(name);
+    write(
+        &app,
+        "hirsel.hcfg",
+        r#"pkg_v1.Workspace(members: ["web", "api"])"#,
+    );
+    for member in ["web", "api"] {
+        write(
+            &app,
+            &format!("{member}/hirsel.hcfg"),
+            &format!(
+                r#"pkg_v1.Package(name: "local/{member}", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program(grants: Some([]))))"#
+            ),
+        );
+        write(
+            &app,
+            &format!("{member}/main.hirsel"),
+            "pub fn main() -> Result[(), ()] { Ok(()) }",
+        );
+    }
+    let mut decls = vec![
+        "app.host(web)".to_owned(),
+        "app.host(api)".to_owned(),
+        r#"app.placement(api, "nl-ams")"#.to_owned(),
+    ];
+    decls.extend(web.iter().map(|r| format!("app.placement(web, {r:?})")));
+    write(
+        &app,
+        "app.hirsel",
+        &format!(
+            "pub fn compose() -> app.App {{\n    let web = app.place(\"web\", \"web\")\n    let api = app.place(\"api\", \"api\")\n    app.new(\"release\", [{}])\n}}\n",
+            decls.join(", ")
+        ),
+    );
+    app
+}
+
+/// `hirsel deploy DIR` for both Places with network and child processes denied.
+fn deploy(root: &Path, app: &Path, args: &[&str]) -> (std::process::Output, Value) {
+    let hash = "a".repeat(64);
+    let output = hirsel_test_platform::offline::offline_editor(&hirsel_bin())
+        .current_dir(root)
+        .env("HOME", root.join("home"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_RUNTIME_DIR", root.join("run"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .arg("deploy")
+        .arg(app)
+        .args([
+            "--recipe",
+            &format!("web={hash}"),
+            "--recipe",
+            &format!("api={hash}"),
+        ])
+        .args(args)
+        .args(["--json"])
+        .output()
+        .unwrap();
+    let doc = serde_json::from_str(&stdout(&output)).unwrap_or(Value::Null);
+    (output, doc)
+}
+
+/// Multi-region intent describes the eligible locations of each distinct placement; one
+/// writer still occupies one host. Offline the preview lists them with every runtime fact
+/// unknown, and a static conflict or invalid region is refused.
+#[test]
+fn offline_multi_region_intent_lists_eligible_locations_per_placement() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let spread = placed(root, "spread", &["fr-par", "nl-ams"]);
+    let (output, doc) = deploy(root, &spread, &["--plan", "--offline"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(doc["outcome"]["effect"], "none");
+    let topology = &doc["result"]["topology"];
+    assert!(topology["snapshot_revision"].is_null(), "{topology}");
+    let roots = topology["roots"].as_array().unwrap();
+    let root_of = |group: &str| roots.iter().find(|r| r["group"] == group).unwrap();
+    assert_eq!(
+        root_of("web")["regions"],
+        serde_json::json!(["fr-par", "nl-ams"])
+    );
+    assert_eq!(root_of("api")["regions"], serde_json::json!(["nl-ams"]));
+    for r in roots {
+        assert!(r["target"].is_string(), "one writer on one host: {r}");
+        for fact in ["catalog", "contact", "store", "headroom"] {
+            assert_eq!(r["facts"][fact]["state"], "Unknown", "{fact}: {r}");
+        }
+    }
+
+    let twice = placed(root, "twice", &["fr-par", "fr-par"]);
+    let (output, doc) = deploy(root, &twice, &["--plan", "--offline"]);
+    assert_eq!(output.status.code(), Some(2), "{doc}");
+    assert!(doc["error"]["message"].is_string(), "{doc}");
+
+    let invalid = placed(root, "invalid", &["fr-par", "eu\u{2028}west"]);
+    let (output, doc) = deploy(root, &invalid, &["--plan", "--offline"]);
+    assert_ne!(output.status.code(), Some(0));
+    let message = doc["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("spread region"), "{doc}");
+
+    assert!(!root.join("state/hirsel/operations").exists());
+}
