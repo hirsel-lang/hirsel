@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,8 @@ def stage(dest: Path | None = None) -> dict:
         for item in sorted((work / "build/toolchain").iterdir()):
             shutil.copyfile(item, new / "toolchain" / item.name)
             (new / "toolchain" / item.name).chmod(0o400)
+        (new / "hirsel").write_bytes(built.data)
+        (new / "hirsel").chmod(0o500)
         record = {
             "inputs": inputs, "scope": built.scope, "key": built.key, "digest": built.digest,
             "hit": built.hit, "diag_data_sha256": diag_data_sha,
@@ -105,21 +108,42 @@ def launcher_image(dest: Path) -> bytes:
     return found[0]
 
 
+def verified_executable(dest: Path, image: bytes) -> int:
+    fd = os.open(dest / "hirsel", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o500 or info.st_nlink != 1 or info.st_size != len(image)):
+            raise Refused(f"the staged development launcher image is invalid; run {STAGE}")
+        chunks = []
+        offset = 0
+        while offset < len(image):
+            chunk = os.pread(fd, min(1 << 20, len(image) - offset), offset)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            offset += len(chunk)
+        if b"".join(chunks) != image:
+            raise Refused(f"the staged development launcher image changed; run {STAGE}")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def serve(args: list[str], dest: Path | None = None) -> None:
     dest = staged_dir() if dest is None else dest
     try:
         image = launcher_image(dest)
         toolchain = os.open(dest / "toolchain", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        if toolchain != 3:
+            os.dup2(toolchain, 3)
+            os.close(toolchain)
+        os.set_inheritable(3, True)
+        executable = verified_executable(dest, image)
     except (Refused, OSError, ValueError, KeyError) as error:
         sys.stderr.write(f"hirsel: {error}\n")
         sys.exit(UNAVAILABLE)
-    if toolchain != 3:
-        os.dup2(toolchain, 3)
-    os.set_inheritable(3, True)
-    executable = os.memfd_create("hirsel")
-    view = memoryview(image)
-    while view:
-        view = view[os.write(executable, view):]
     os.execve(executable, ["hirsel", *args], {})
 
 

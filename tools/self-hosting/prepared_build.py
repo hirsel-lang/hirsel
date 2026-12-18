@@ -28,9 +28,17 @@ def constant(name, digest):
 def owner_units(compiler, pin, standard, cli):
     pins = (constant("compiler_pin", pin) + constant("standard_pin", standard)
             + constant("shell_pin", development.SHELL) + constant("descriptor_pin", development.DESCRIPTOR))
+    startup_std = [("std." + name, (ROOT / "core/std" / f"{name}.hirsel").read_bytes())
+                   for name in ("hex", "map", "order")]
+    pinned = b"\n".join([
+        *((HERE / f"cli_{name}.hirsel").read_bytes()
+          for name in ("registration", "version", "version_request", "startup", "version_dispatch")),
+        (HERE / "prepared_cli.hirsel").read_bytes(),
+    ])
     return [
         ("prepared_run", (HERE / "prepared_contract.hirsel").read_bytes()),
         ("dir_view", (HERE / "dir_view_contract.hirsel").read_bytes()),
+        ("generation_platform", (HERE / "generation_contract.hirsel").read_bytes()),
         ("dir_view", (HERE / "dir_view.hirsel").read_bytes()),
         ("prepared_run", (HERE / "prepared_run.hirsel").read_bytes()),
         ("prepared_run", (HERE / "prepared_driver.hirsel").read_bytes()),
@@ -43,8 +51,11 @@ def owner_units(compiler, pin, standard, cli):
         ("driver_call", pins),
         *(u for u in cli if u not in compiler),
         ("driver", (ROOT / "compiler/hirsel-cli-args/driver.hirsel").read_bytes()),
+        *startup_std,
+        ("generation", (HERE / "cli_generation.hirsel").read_bytes()),
+        ("generation_platform", (HERE / "generation_platform.hirsel").read_bytes()),
         ("evaluator.test_report", (ROOT / "compiler/hirsel-guest-eval/test_report.hirsel").read_bytes()),
-        ("pinned", (HERE / "prepared_cli.hirsel").read_bytes()),
+        ("pinned", pinned),
     ]
 
 
@@ -55,14 +66,20 @@ def metadata(owner):
             f"fn unit_ends() -> List[u64] {{ [{ends}] }}\n").encode()
 
 
-def bind(work, obj, sources, *, publication=False):
+def bind(work, obj, sources, *, publication=False, compiler_id=None):
     first, end, size = struct.unpack_from("<3Q", obj)
     if publication:
         targets = (".Lproof_root", ".Lproof_regular", ".Lproof_dir", ".Lproof_dir")
         objects = ("prepared_entry", "checker-files-x86_64", "checker-stat-x86_64")
     else:
-        objects = ("prepared_entry", "prepared-run-x86_64", "checker-stat-x86_64", "dir-view-x86_64")
-        targets = (".Lseal", ".Lissue", ".Ltest", "prepared_time", ".Loutput", ".Lcreate", ".Lrestrict", ".Ldescend", ".Lreplace")
+        objects = ("prepared_entry", "prepared-run-x86_64", "checker-stat-x86_64",
+                   "dir-view-x86_64", "generation-x86_64", "checker-files-x86_64")
+        targets = (".Lseal", ".Lissue", ".Ltest", "prepared_time", ".Loutput",
+                   ".Lcreate", ".Lrestrict", ".Ldescend", ".Lreplace",
+                   ".Lgen_image", ".Lgen_named", ".Lgen_slot", ".Lgen_compiler",
+                   ".Lgen_home", ".Lgen_open", ".Lgen_dir_meta", ".Lgen_file_meta", ".Lgen_inherit")
+        if compiler_id is None or len(compiler_id) != 32:
+            raise Refused("invalid launcher compiler identity")
     if not (first and first + 64 * len(targets) == end and end < size < len(obj) - 24):
         raise Refused("invalid launcher slot layout")
     code = obj[24:24 + size]
@@ -74,6 +91,12 @@ def bind(work, obj, sources, *, publication=False):
         lines.extend([f"    jmp {label}", "    .fill 59,1,0xcc"])
     lines.extend([f'.incbin "program",{24 + end},{size - end}', '.section .rodata,"a",@progbits',
                   '.Lpool:', f'.incbin "program",{24 + size}'])
+    if not publication:
+        octets = ", ".join(f"0x{b:02x}" for b in compiler_id)
+        lines.extend(['.section .rodata.compiler_identity,"a",@progbits',
+                      '.globl generation_compiler_identity',
+                      '.hidden generation_compiler_identity',
+                      'generation_compiler_identity:', f'    .byte {octets}'])
     (work / "program.s").write_text("\n".join(lines) + "\n")
     for name, data in sources:
         (work / name).write_bytes(data)
@@ -96,10 +119,11 @@ def launcher(cache, work):
     tools = cli_dev_loop.toolchain(work, loaded["kit"])
     standard = sha256((tools / "std@1.capture").read_bytes()).hexdigest()
     owner = owner_units(compiler[1], built.digest, standard, cli)
-    # The assembly wrappers below implement exactly these two ordered signatures.
-    if (sha256(owner[0][1]).hexdigest(), sha256(owner[1][1]).hexdigest()) != (
+    # The assembly wrappers below implement exactly these three ordered signatures.
+    if (sha256(owner[0][1]).hexdigest(), sha256(owner[1][1]).hexdigest(), sha256(owner[2][1]).hexdigest()) != (
         "245c8accaf78b3ecfa7d0d06600217d395c9cfab9e40f7ca9e178d2344a385c7",
         "f44364bab39479c8b0eb9e4c7d669eebbc751de19d7ac03427d8797d971ac441",
+        "26544751dcf0968982c5f1e30bdb63680fac0ade341a4095e63f4d1e2ea97eba",
     ):
         raise Refused("private launcher ABI changed")
     raw = b"".join(source for _, source in owner)
@@ -118,7 +142,9 @@ def launcher(cache, work):
 
     builder = work / "builder"
     tool = cache.build_component(spec, materialize=builder, builder=build_tool)
-    assembly = [(n, HERE / n) for n in ("prepared_entry.s", "prepared-run-x86_64.s", "checker-stat-x86_64.s", "linux-x86_64.s", "dir-view-x86_64.s")]
+    assembly = [(n, HERE / n) for n in ("prepared_entry.s", "prepared-run-x86_64.s", "checker-stat-x86_64.s",
+                                        "linux-x86_64.s", "dir-view-x86_64.s",
+                                        "generation-x86_64.s", "checker-files-x86_64.s")]
     spec = ComponentSpec("private-launcher", (*owner, *assembly), deps=(("builder", tool.digest),
                          ("linker", sha256(Path(__file__).read_bytes()).hexdigest())))
 
@@ -128,7 +154,7 @@ def launcher(cache, work):
         r = subprocess.run(session.isolated_command(builder), input=raw, env={}, capture_output=True)
         if r.returncode or r.stderr:
             raise Refused(f"private launcher refused ({r.returncode}): {r.stderr[:500]}")
-        return bind(tmp, r.stdout, resolved[len(owner):])
+        return bind(tmp, r.stdout, resolved[len(owner):], compiler_id=bytes.fromhex(built.digest))
 
     result = cache.build_component(spec, builder=layout)
     if compiler != seed.read_sources(ROOT / "compiler") or owner != owner_units(

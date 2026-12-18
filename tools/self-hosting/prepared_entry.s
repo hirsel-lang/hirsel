@@ -164,4 +164,251 @@ _start:
     mov qword ptr [rdi], 0
     xor edx, edx
     ret
+
+.section .bss.generation,"aw",@nobits
+.align 8
+.equ GEN_LEASE_SLOTS, 8
+.equ GEN_LEASE_STRIDE, 48
+.Lgen_lease_next:
+    .zero 8
+.Lgen_leases:
+    .zero GEN_LEASE_SLOTS * GEN_LEASE_STRIDE
+
+.section .text.generation_entry,"ax",@progbits
+.hidden generation_image
+.hidden generation_named
+.hidden generation_slot
+.hidden generation_compiler
+.hidden generation_home
+.hidden generation_open
+.hidden generation_metadata
+.hidden generation_inherit
+
+.Lgen_io_result:
+    pop rdi
+    xor edx, edx
+    mov [rdi + 16], rdx
+    test rax, rax
+    js .Lgen_io_err
+    mov [rdi], rdx
+    mov [rdi + 8], rax
+    ret
+.Lgen_io_err:
+    neg rax
+    mov qword ptr [rdi], 1
+    cmp rax, 2
+    je .Lgen_err_not_found
+    cmp rax, 1
+    je .Lgen_err_denied
+    cmp rax, 13
+    je .Lgen_err_denied
+    cmp rax, 18
+    je .Lgen_err_denied
+    cmp rax, 20
+    je .Lgen_err_denied
+    cmp rax, 40
+    je .Lgen_err_denied
+    cmp rax, 17
+    je .Lgen_err_exists
+    cmp rax, 9
+    je .Lgen_err_closed
+    cmp rax, 32
+    je .Lgen_err_closed
+    cmp rax, 28
+    je .Lgen_err_nospace
+    mov qword ptr [rdi + 8], 4
+    mov [rdi + 16], rax
+    ret
+.Lgen_err_not_found:
+    mov [rdi + 8], rdx
+    ret
+.Lgen_err_denied:
+    mov qword ptr [rdi + 8], 1
+    ret
+.Lgen_err_exists:
+    mov qword ptr [rdi + 8], 2
+    ret
+.Lgen_err_closed:
+    mov qword ptr [rdi + 8], 3
+    ret
+.Lgen_err_nospace:
+    mov qword ptr [rdi + 8], 5
+    ret
+
+.Lgen_image:
+    push rdi
+    mov rax, [rsi]
+    mov rdi, [rax]
+    mov rsi, [rax + 8]
+    call generation_image
+    jmp .Lgen_io_result
+
+.Lgen_named:
+    push rdi
+    mov rdi, rsi
+    call generation_named
+    jmp .Lgen_io_result
+
+.Lgen_slot:
+    mov rax, [rdi]
+    cmp qword ptr [rax + 8], 128
+    jb .Lgen_short
+    sub rsp, 8
+    mov rdi, [rax]
+    call generation_slot
+    add rsp, 8
+    mov eax, 128
+    xor edx, edx
+    ret
+
+.Lgen_compiler:
+    mov rax, [rdi]
+    cmp qword ptr [rax + 8], 32
+    jb .Lgen_short
+    sub rsp, 8
+    mov rdi, [rax]
+    call generation_compiler
+    add rsp, 8
+    mov eax, 32
+    xor edx, edx
+    ret
+.Lgen_short:
+    xor eax, eax
+    xor edx, edx
+    ret
+
+.Lgen_home:
+    push rdi
+    mov rdi, rsi
+    call generation_home
+    jmp .Lgen_io_result
+
+.Lgen_open:
+    push rdi
+    mov rdi, rsi
+    mov rsi, rdx
+    call generation_open
+    jmp .Lgen_io_result
+
+.Lgen_dir_meta:
+    push rdi
+    push rbx
+    sub rsp, 40
+    mov rbx, [rsi]
+    cmp qword ptr [rbx + 8], 3
+    jb .Lgen_meta_denied
+    mov rdi, rdx
+    mov rsi, rsp
+    call generation_metadata
+    test rax, rax
+    jnz .Lgen_dir_meta_done
+    mov rdx, [rbx]
+    mov rcx, [rsp]
+    mov [rdx], rcx
+    mov rcx, [rsp + 8]
+    mov [rdx + 8], rcx
+    mov rcx, [rsp + 16]
+    mov [rdx + 16], rcx
+.Lgen_dir_meta_done:
+    add rsp, 40
+    pop rbx
+    jmp .Lgen_io_result
+.Lgen_meta_denied:
+    mov rax, -13
+    jmp .Lgen_dir_meta_done
+
+.Lgen_file_meta:
+    push rdi
+    push rbx
+    push r12
+    sub rsp, 48
+    mov r12, [rsi]
+    mov rbx, [rdx]
+    cmp qword ptr [rbx + 8], 3
+    jb .Lgen_file_meta_denied
+    mov rdi, r12
+    mov rsi, rsp
+    call generation_metadata
+    test rax, rax
+    jnz .Lgen_file_meta_done
+    mov rdx, [rbx]
+    mov rcx, [rsp]
+    mov [rdx], rcx
+    mov rcx, [rsp + 8]
+    mov [rdx + 8], rcx
+    mov rcx, [rsp + 16]
+    mov [rdx + 16], rcx
+    lea r8, [rip + .Lgen_leases]
+    xor ecx, ecx
+.Lgen_find_slot:
+    cmp [r8], r12
+    je .Lgen_store_slot
+    add r8, GEN_LEASE_STRIDE
+    inc ecx
+    cmp ecx, GEN_LEASE_SLOTS
+    jb .Lgen_find_slot
+    mov rax, [rip + .Lgen_lease_next]
+    mov rcx, rax
+    inc rax
+    and eax, GEN_LEASE_SLOTS - 1
+    mov [rip + .Lgen_lease_next], rax
+    imul rcx, rcx, GEN_LEASE_STRIDE
+    lea r8, [rip + .Lgen_leases]
+    add r8, rcx
+.Lgen_store_slot:
+    mov [r8], r12
+    mov rcx, [rsp]
+    mov [r8 + 8], rcx
+    mov rcx, [rsp + 8]
+    mov [r8 + 16], rcx
+    mov rcx, [rsp + 16]
+    mov [r8 + 24], rcx
+    mov rcx, [rsp + 24]
+    mov [r8 + 32], rcx
+    mov rcx, [rsp + 32]
+    mov [r8 + 40], rcx
+    xor eax, eax
+.Lgen_file_meta_done:
+    add rsp, 48
+    pop r12
+    pop rbx
+    jmp .Lgen_io_result
+.Lgen_file_meta_denied:
+    mov rax, -13
+    jmp .Lgen_file_meta_done
+
+.Lgen_inherit:
+    push rdi
+    push rbx
+    sub rsp, 8
+    mov rax, [rsi]
+    test rax, rax
+    jz .Lgen_inherit_denied
+    lea rbx, [rip + .Lgen_leases]
+    xor ecx, ecx
+.Lgen_inherit_scan:
+    cmp [rbx], rax
+    je .Lgen_inherit_found
+    add rbx, GEN_LEASE_STRIDE
+    inc ecx
+    cmp ecx, GEN_LEASE_SLOTS
+    jb .Lgen_inherit_scan
+.Lgen_inherit_denied:
+    mov rax, -13
+    add rsp, 8
+    pop rbx
+    jmp .Lgen_io_result
+.Lgen_inherit_found:
+    mov rdi, rax
+    mov rsi, rbx
+    call generation_inherit
+    mov qword ptr [rbx], 0
+    mov qword ptr [rbx + 8], 0
+    mov qword ptr [rbx + 16], 0
+    mov qword ptr [rbx + 24], 0
+    mov qword ptr [rbx + 32], 0
+    mov qword ptr [rbx + 40], 0
+    add rsp, 8
+    pop rbx
+    jmp .Lgen_io_result
 .endif

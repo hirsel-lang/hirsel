@@ -2,6 +2,7 @@
 across its own outputs and refuses missing, stale or changed staging. Usage: dev_entry_laws.py."""
 
 from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -65,6 +66,314 @@ def changed(path, data):
             path.write_bytes(saved)
 
 
+STAMP_MARKER = b"HIRSEL-REL-TAG\x00\x01"
+TARGET = "x86_64-unknown-linux-gnu"
+
+
+def stamp_binary(raw: bytes, text: str) -> bytes:
+    encoded = text.encode("utf-8")
+    assert len(encoded) < 128
+    assert raw.count(STAMP_MARKER) == 1
+    at = raw.index(STAMP_MARKER) + len(STAMP_MARKER)
+    assert raw[at:at + 128] == bytes(128)
+    slot = encoded + bytes(128 - len(encoded))
+    return raw[:at] + slot + raw[at + 128:]
+
+
+def write_stamped(path: Path, raw: bytes, stamp: str = "") -> Path:
+    data = stamp_binary(raw, stamp) if stamp else raw
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.chmod(0o600)
+    path.write_bytes(data)
+    path.chmod(0o500)
+    return path
+
+
+def run_elf(binary: Path, toolchain: Path, args: list[str], cwd: Path, data: bytes = b"") -> tuple[int, bytes, bytes]:
+    fd = os.open(toolchain, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if fd != 3:
+            saved = os.dup(3) if _fd_open(3) else None
+            os.dup2(fd, 3)
+            os.close(fd)
+            fd = 3
+        else:
+            saved = None
+        os.set_inheritable(3, True)
+        try:
+            r = subprocess.run([binary, *args], input=data, cwd=cwd, env={}, pass_fds=(3,),
+                               capture_output=True, timeout=120)
+            return r.returncode, r.stdout, r.stderr
+        finally:
+            if saved is not None:
+                os.dup2(saved, 3)
+                os.close(saved)
+                fd = -1
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _fd_open(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+        return True
+    except OSError:
+        return False
+
+
+def registration_doc(runtimes: list[dict]) -> dict:
+    targets = [
+        ("x86_64-unknown-linux-gnu", "Linux", "X86_64"),
+        ("aarch64-unknown-linux-gnu", "Linux", "Aarch64"),
+        ("aarch64-apple-darwin", "Macos", "Aarch64"),
+        ("aarch64-apple-ios", "Ios", "Aarch64"),
+        ("aarch64-apple-ios-sim", "Ios", "Aarch64"),
+        ("wasm32-unknown-unknown", "Freestanding", "Wasm32"),
+    ]
+    source_targets = [dict(triple=triple, os=os_, arch=arch,
+                           layout="form-wasm32-v1" if arch == "Wasm32" else "form-le64-v1")
+                      for triple, os_, arch in targets]
+    return dict(version=12, platform={}, prepared={}, source_targets=source_targets,
+                products={}, runtimes=runtimes, exec_helpers={}, links={})
+
+
+def check_version_and_generation(staged: Path, invoke, project: Path) -> None:
+    raw = (staged / "hirsel").read_bytes()
+    toolchain = staged / "toolchain"
+    status, out, err = invoke("--version")
+    assert status == 0 and err == b"", (status, out, err)
+    lines = out.decode().splitlines()
+    assert len(lines) == 3 and lines[0] == "hirsel 0.0.0-dev" and lines[2] == "docs https://hirsel.ai", lines
+    assert lines[1].startswith("compiler ") and len(lines[1].split()[1]) == 64, lines
+    compiler_line = lines[1] + "\ndocs https://hirsel.ai\n"
+
+    # Tampered or wrong-mode staged launcher binary must be refused before exec.
+    staged_bin = staged / "hirsel"
+    staged_bin.chmod(0o700)
+    refused(invoke("--version"), b"image is invalid")
+    staged_bin.chmod(0o600)
+    with changed(staged_bin, raw[:-1] + bytes([raw[-1] ^ 1])):
+        staged_bin.chmod(0o500)
+        refused(invoke("--version"), b"image changed")
+        staged_bin.chmod(0o600)
+    staged_bin.chmod(0o500)
+    assert invoke("--version") == (0, out, b"")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        # Standalone stamps, bad stamp, literal "hirsel (deleted)", and anonymous memfd refusal.
+        standalone = write_stamped(root / "solo/hirsel", raw, "1.2.3-rc+7")
+        assert run_elf(standalone, toolchain, ["--version"], root) == (
+            0, f"hirsel 1.2.3-rc+7\n{compiler_line}".encode(), b"")
+        bad_solo = write_stamped(root / "bad-solo/hirsel", raw, "bad")
+        assert run_elf(bad_solo, toolchain, ["--version"], root) == (
+            2, b"", b"hirsel: invalid embedded Hirsel release version\n")
+        named_deleted = write_stamped(root / "named/hirsel (deleted)", raw, "1.0.0")
+        assert run_elf(named_deleted, toolchain, ["--version"], root) == (
+            0, f"hirsel 1.0.0\n{compiler_line}".encode(), b"")
+        anon = os.memfd_create("hirsel")
+        try:
+            view = memoryview(raw)
+            while view:
+                view = view[os.write(anon, view):]
+            tfd = os.open(toolchain, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                r = subprocess.run(
+                    [sys.executable, "-c",
+                     "import os, sys; tc=int(sys.argv[1]); ex=os.dup(int(sys.argv[2])); "
+                     "os.dup2(tc, 3) if tc != 3 else None; os.set_inheritable(3, True); "
+                     "os.execve(ex, ['hirsel', '--version'], {})",
+                     str(tfd), str(anon)],
+                    cwd=root, pass_fds=(tfd, anon), capture_output=True, timeout=60)
+                assert (r.returncode, r.stdout, r.stderr) == (
+                    2, b"", b"hirsel: compiler was launched from an anonymous file with no install prefix\n"), r
+            finally:
+                os.close(tfd)
+        finally:
+            os.close(anon)
+
+        # Installed prefix (bin/ and libexec/hirsel/), scrambled runtime ordering, stamps,
+        # registration-before-stamp error order, and zero discovery on non-ShowVersion invocations.
+        prefix = root / "prefix"
+        scrambled = [
+            dict(target=TARGET, observation="observed", record=False, embedded=False,
+                 path=f"runtime/{TARGET}/{'05' * 32}/libhirsel_core_rt.a"),
+            dict(target=TARGET, observation="none", record=True, embedded=False,
+                 path=f"runtime/{TARGET}/{'03' * 32}/libhirsel_core_rt.a"),
+            dict(target=TARGET, observation="none", record=False, embedded=False,
+                 path=f"runtime/{TARGET}/{'01' * 32}/libhirsel_core_rt.a"),
+            dict(target=TARGET, observation="prof", record=True, embedded=False,
+                 path=f"runtime/{TARGET}/{'04' * 32}/libhirsel_core_rt.a"),
+            dict(target="aarch64-apple-ios", observation="none", record=False, embedded=True,
+                 path=f"runtime/aarch64-apple-ios/{'02' * 32}/libhirsel_core_rt.a"),
+            dict(target="aarch64-unknown-linux-gnu", observation="none", record=False, embedded=False,
+                 path=f"runtime/aarch64-unknown-linux-gnu/{'00' * 32}/libhirsel_core_rt.a"),
+        ]
+        expected_rows = (
+            f"runtime aarch64-unknown-linux-gnu {'00' * 32}\n"
+            f"runtime {TARGET} {'01' * 32}\n"
+            f"embed runtime aarch64-apple-ios {'02' * 32}\n"
+            f"recording runtime {TARGET} {'03' * 32}\n"
+            f"profiling recording runtime {TARGET} {'04' * 32}\n"
+            f"charge observation runtime {TARGET} {'05' * 32}\n"
+        )
+        prefix.mkdir()
+        reg_path = prefix / "hirsel-core-toolchain.json"
+        rec_path = prefix / "hirsel-build.json"
+        reg_path.write_text(json.dumps(registration_doc(scrambled)))
+        bin_exe = write_stamped(prefix / "bin/hirsel", raw)
+        libexec_exe = write_stamped(prefix / "libexec/hirsel/hirsel", raw)
+        for exe in (bin_exe, libexec_exe):
+            assert run_elf(exe, toolchain, ["--version"], root) == (
+                0, f"hirsel 0.0.0-dev\n{compiler_line}{expected_rows}".encode(), b"")
+        write_stamped(bin_exe, raw, "1.2.3")
+        assert run_elf(bin_exe, toolchain, ["--version"], root) == (
+            2, b"", f"hirsel: {rec_path}: No such file or directory (os error 2)\n".encode())
+        rec_path.write_text('{"version":"1.0.0"}')
+        assert run_elf(bin_exe, toolchain, ["--version"], root) == (
+            2, b"", f"hirsel: embedded Hirsel version 1.2.3 differs from {rec_path} version 1.0.0\n".encode())
+        write_stamped(bin_exe, raw, "1.0.0")
+        assert run_elf(bin_exe, toolchain, ["--version"], root) == (
+            0, f"hirsel 1.0.0\n{compiler_line}{expected_rows}".encode(), b"")
+        write_stamped(bin_exe, raw)
+        rec_path.write_text('{"version":"v1.0.0"}')
+        assert run_elf(bin_exe, toolchain, ["--version"], root) == (
+            2, b"", f"hirsel: {rec_path} does not stamp a version MAJOR.MINOR.PATCH[-PRE][+BUILD]\n".encode())
+
+        # Registration error before stamp error, and zero discovery on non-ShowVersion invocations.
+        local_reg = bin_exe.parent / "hirsel-core-toolchain.json"
+        local_reg.write_text('{"version":11}')
+        write_stamped(bin_exe, raw, "bad")
+        assert run_elf(bin_exe, toolchain, ["--version"], root) == (
+            2, b"",
+            f"hirsel: unsupported core toolchain registration version 11 in {local_reg}; "
+            f"reinstall the toolchain in a fresh prefix\n".encode())
+        local_reg.write_text(json.dumps(registration_doc(scrambled) | dict(source_targets=[])))
+        assert run_elf(bin_exe, toolchain, ["--version"], root) == (
+            2, b"", b"hirsel: installed source target table differs from the compiler\n")
+        for args, want_rc, needle in (
+            (["--version", "x"], 2, b"--version takes no arguments"),
+            (["--json", "--version"], 2, b'"message":"--version takes no arguments"'),
+            (["--version", "--json"], 2, b'"message":"--version takes no arguments"'),
+            (["--help"], 0, b"Usage:"),
+            (["help"], 0, b"Usage:"),
+            (["version"], 70, b"version is not served"),
+            (["version", "--json"], 70, b"version is not served"),
+            (["explain", "index"], 0, b"#"),
+        ):
+            st, o, e = run_elf(bin_exe, toolchain, args, root)
+            assert st == want_rc and needle in (o + e), (args, st, o[:160], e[:160])
+
+        # Managed generation admission, lease held through dispatch & inherited by child,
+        # busy refusal, and stale/foreign/unowned refusals before dispatch.
+        home = root / "home"
+        home.mkdir(mode=0o700)
+        state = home / ".install"
+        state.mkdir(mode=0o700)
+        tag = "v1.2.3"
+        archive = "ab" * 32
+        install_id = "12" * 16
+        gen_dir = home / "toolchains" / tag / TARGET / archive
+        gen_exe = write_stamped(gen_dir / "hirsel", raw, "1.2.3")
+        (gen_dir / "hirsel-core-toolchain.json").write_text(json.dumps(registration_doc([scrambled[2]])))
+        (gen_dir / "hirsel-build.json").write_text('{"version":"1.2.3"}')
+        owner_path = state / "owner.json"
+        hist_path = state / f"generation-{hashlib.sha256(tag.encode()).hexdigest()}.json"
+        receipt_path = gen_dir / "install-receipt.json"
+        lease_path = state / f"lease-{archive}"
+        owner_doc = dict(v=2, install_id=install_id)
+        hist_doc = dict(tag=tag, archive=archive, record="34" * 32, inventory="56" * 32, compiler_leases=True)
+        receipt_doc = dict(v=1, product="hirsel", install_id=install_id, method="standalone",
+                           installed_by="hirsel toolchain", version="1.2.3", target=TARGET,
+                           archive_sha256=archive, prefix=str(home),
+                           path=dict(policy="no-modify", status="skipped"))
+        for p, doc in ((owner_path, owner_doc), (hist_path, hist_doc), (receipt_path, receipt_doc)):
+            p.write_text(json.dumps(doc))
+            p.chmod(0o600)
+        lease_path.touch(mode=0o400)
+        one_row = f"runtime {TARGET} {'01' * 32}\n"
+        assert run_elf(gen_exe, toolchain, ["--version"], root) == (
+            0, f"hirsel 1.2.3\n{compiler_line}{one_row}".encode(), b"")
+
+        # Hold lease across real dispatched child (`run app` waiting on stdin), then release on exit.
+        wait_proj = root / "wait-proj"
+        cli_dev_loop.write(wait_proj, {
+            "hirsel.hcfg": (
+                b'pkg_v1.Package(\n    name: "local/waiter",\n    version: "1.0.0",\n    min_hirsel: "0.6.0",\n'
+                b'    charge: ChargeV1,\n    sources: [("main.hirsel", "main")],\n    dependencies: [],\n'
+                b'    program: Some(Program(module: Some("main"), grants: Some([Stdin, Stdout]))),\n)\n'
+            ),
+            "hirsel.lock": (
+                b'// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n'
+                b'        ("local/waiter@1", LockRow(\n            kind: Member(\n'
+                b'                version: "1.0.0",\n                dir: ".",\n            ),\n'
+                b'            edges: [],\n        )),\n    ],\n)\n'
+            ),
+            "main.hirsel": (
+                b'pub fn main(input: Stdin, out: Stdout) -> Result[(), Exit] waits {\n'
+                b'    stdout.write(out, "ready\\n") ?=> |_| Exit(status: 74)\n'
+                b'    let mut buf: Bytes = list.with_capacity(1)\n'
+                b'    let _ = stdin.read(input, mut buf, Never)\n'
+                b'    Ok(())\n}\n'
+            ),
+        })
+        tfd = os.open(toolchain, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-c",
+                 "import os, sys; tc=int(sys.argv[1]); "
+                 "os.dup2(tc, 3) if tc != 3 else None; os.set_inheritable(3, True); "
+                 "os.execve(sys.argv[2], ['hirsel', 'run'], {})",
+                 str(tfd), str(gen_exe)],
+                cwd=wait_proj, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                pass_fds=(tfd,))
+            line = proc.stdout.readline()
+            assert line == b"ready\n", (line, proc.stderr.read(), proc.poll())
+            with lease_path.open("rb") as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError("generation lease was not held during dispatched child")
+            out_b, err_b = proc.communicate(b"!", timeout=60)
+            assert (proc.returncode, out_b, err_b) == (0, b"", b""), (proc.returncode, out_b, err_b)
+            with lease_path.open("rb") as probe:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe, fcntl.LOCK_UN)
+        finally:
+            os.close(tfd)
+
+        # Busy collector lock refused before dispatch (both --version and help).
+        with lease_path.open("rb") as collector:
+            fcntl.flock(collector, fcntl.LOCK_EX)
+            for args in (["--version"], ["help"]):
+                assert run_elf(gen_exe, toolchain, args, root) == (
+                    75, b"", b"hirsel: busy: generation is being collected\n")
+
+        # Stale/foreign/invalid generation refusals before dispatch.
+        wrong_arch = write_stamped(home / "toolchains" / tag / TARGET / ("cd" * 32) / "hirsel", raw, "1.2.3")
+        assert run_elf(wrong_arch, toolchain, ["--version"], root) == (
+            1, b"", b"hirsel: integrity_failure: physical compiler differs from generation history\n")
+        bad_tag = write_stamped(home / "toolchains/v1.2.3-01" / TARGET / archive / "hirsel", raw, "1.2.3")
+        assert run_elf(bad_tag, toolchain, ["--version"], root) == (
+            2, b"", b"hirsel: invalid_input: invalid generation tag\n")
+        receipt_path.write_text(json.dumps(receipt_doc | dict(install_id="78" * 16)))
+        assert run_elf(gen_exe, toolchain, ["--version"], root) == (
+            1, b"", b"hirsel: integrity_failure: installer receipt does not bind this installation, generation and host\n")
+        receipt_path.write_text(json.dumps(receipt_doc))
+        state.chmod(0o720)
+        try:
+            assert run_elf(gen_exe, toolchain, ["--version"], root) == (
+                1, b"", b"hirsel: unowned_prefix: .install has an unexpected owner or is group/world writable\n")
+        finally:
+            state.chmod(0o700)
+    print("tools/hirsel --version: dev, installed order, stamps, malformed, zero-discovery and generation lease passed",
+          flush=True)
+
+
 def main():
     staged = dev_entry.staged_dir()
     first = dev_entry.stage()
@@ -76,6 +385,7 @@ def main():
         project = Path(tmp) / "project"
         cli_dev_loop.write(project, cli_dev_loop.workspace())
         invoke = entry(project)
+        check_version_and_generation(staged, invoke, project)
         assert invoke("explain", "index") == (0, (ROOT / "docs/index.md").read_bytes(), b"")
         status, out, err = invoke("check", "app")
         assert status == 0 and out.startswith(b"accepted: ") and err == b"", (status, out, err)
