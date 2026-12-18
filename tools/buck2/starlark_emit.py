@@ -369,7 +369,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
     store_s1_data = Raw(store_common_data + ' + glob(["core/programs/**/hirsel.hcfg", '
                         '"core/programs/**/*.hirsel", "core/programs/hirsel.test.lock", "core/programs/ffi_laws/*.a", "core/programs/wasm_laws/*.wasm", '
                         '"core/vendor/**"]) + ["core/programs/hirsel.lock", "core/tools/store_crash_tests.py"]')
-    store_s1_exporter = {"HIRSEL_CONFIG_EXPORTER": "//:hirsel-config-export-bin-hirsel-config-export"}
+    store_s1_exporter = {"HIRSEL_CONFIG_EXPORTER": "//:config-exporter"}
     emit(out, "hirsel_script_test", name="core-store-s1-checker", script="core/tools/store_tests.py",
          args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-store-s1-checker/hirsel", "--checker-only"],
          bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},

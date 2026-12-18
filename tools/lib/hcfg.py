@@ -60,13 +60,18 @@ def projected(path, root='--auto', *, projections=None, input_bytes=None):
 
 
 def project(path, root='--auto', compiler=None, *, input_bytes=None):
+    cwd = None
     if compiler:
         command = [compiler, 'config', 'export', path, '--json']
     elif exporter := os.environ.get('HIRSEL_CONFIG_EXPORTER'):
-        command = [Path(exporter).resolve(), root, path]
+        source = Path(path)
+        if str(source) != '/dev/stdin':
+            source = source.resolve()
+            cwd, source = source.parent, source.name
+        command = [Path(exporter).resolve(), root, source]
     else:
         return projected(path, root, input_bytes=input_bytes)
-    data = json.loads(subprocess.check_output(command, input=input_bytes))
+    data = json.loads(subprocess.check_output(command, input=input_bytes, cwd=cwd))
     if compiler and data.get('v') == 2 and 'result' in data:
         data = data['result']
     return validate(path, root, data)

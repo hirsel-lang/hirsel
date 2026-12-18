@@ -1,8 +1,5 @@
-"""Send preparation to Kiln as three actions, each keyed on what it reads.
+"""Send preparation to Kiln as two actions, each keyed on what it reads.
 
-    exporter      Cargo builds the config exporter from its crate closure
-                  (bootstrap_config_exporter.exporter_sources) and the locked
-                  packages that closure names.
     projections   the exporter runs over the manifests project_config.inputs
                   collects.
     build inputs  sync.py sees raw inputs, Rust inventory observations and
@@ -129,30 +126,6 @@ def sync_sources():
     return {name: ROOT / name for name in contents}, sorted(paths - contents)
 
 
-def locked_closure(lock, name):
-    """Cargo.lock cut down to one package and everything the lock says it
-    depends on. Cargo resolves the crate closure's smaller workspace within
-    these versions, so the exporter's build is keyed on them alone."""
-    header, *blocks = lock.split('\n[[package]]\n')
-    packages = [tomllib.loads(block) for block in blocks]
-
-    def named(reference):
-        name, version, source = (reference.split(' ') + [None, None])[:3]
-        return [index for index, package in enumerate(packages) if package['name'] == name
-                and version in (None, package['version'])
-                and (source is None or source == f'({package.get("source")})')]
-
-    pending, kept = named(name), set()
-    while pending:
-        index = pending.pop()
-        if index not in kept:
-            kept.add(index)
-            for reference in packages[index].get('dependencies', ()):
-                pending.extend(named(reference))
-    return ''.join([header, *('\n[[package]]\n' + blocks[index] for index in sorted(kept))]), [
-        packages[index] for index in sorted(kept) if 'source' in packages[index]]
-
-
 def registry_files(env, packages):
     registry = rust_environment.cargo_home(ROOT, env) / 'registry'
     index_roots = sorted((registry / 'index').glob('index.crates.io-*'))
@@ -179,14 +152,6 @@ def rust_files():
     ] if path.is_file()}
 
 
-def exporter_sources():
-    """The checkout files the exporter action is sent: its crate closure and the build script."""
-    sources = {os.path.relpath(path, ROOT): path
-               for path in bootstrap_config_exporter.exporter_sources(ROOT)}
-    sources['tools/buck2/bootstrap_config_exporter.py'] = HERE / 'bootstrap_config_exporter.py'
-    return sources
-
-
 def tool_input(path):
     path = Path(path)
     try:
@@ -197,41 +162,31 @@ def tool_input(path):
     return target, mode, project_config.file_digest(path)
 
 
-def projection_identity(env, local_execution):
-    """The digest of everything the projections are computed from: the exporter's sources (whose
-    Cargo.lock names the registry inputs), the actions' own code, the pinned Rust toolchain, Cargo,
-    the manifests, and the execution configuration with the pool's worker fingerprint."""
+def projection_identity(exporter, local_execution):
+    """Bind the projection stamp to the verified artifact, actions, manifests and worker."""
+    binary, pin = exporter
     digest = project_config.file_digest
-    override = env.get('HIRSEL_CONFIG_EXPORTER')
     code = [*HERE.glob('preparation/*'), HERE / 'project_config.py', HERE / 'remote_prepare.py',
-            HERE / 'pool_execution.bzl', ROOT / 'tools/lib/hcfg.py',
-            RUST / '.hirsel-toolchain.json', ROOT / '.buckconfig', ROOT / '.buckconfig.local']
+            HERE / 'bootstrap_config_exporter.py', HERE / 'pool_execution.bzl', ROOT / 'tools/lib/hcfg.py',
+            ROOT / '.buckconfig', ROOT / '.buckconfig.local']
     return hashlib.sha256(json.dumps({
         'execution': 'local' if local_execution else 'remote',
         'host': (sys.platform, platform.machine(), sys.version),
         'buck2': bootstrap.PIN['executable_sha256'],
-        'exporter': {name: digest(path) for name, path in exporter_sources().items()},
-        'exporter_override': tool_input(override) if override else None,
-        'cargo': tool_input(env['CARGO']),
-        'rust': {name: tool_input(path) for name, path in rust_files().items()},
+        'exporter': (pin, tool_input(binary)),
         'code': {os.path.relpath(path, ROOT): digest(path) for path in code if path.is_file()},
         'manifests': sorted(project_config.inputs(ROOT)),
     }, sort_keys=True).encode()).hexdigest()
 
 
-def write_exporter(scratch, env, lock):
-    sources = exporter_sources()
-    # An include_bytes! fixture can create a crates/* directory without
-    # bringing that crate's manifest into the exporter closure.
-    members = sorted(str(PurePosixPath(name).parent) for name in sources
-                     if PurePosixPath(name).match('crates/*/Cargo.toml'))
-    manifest = sources['Cargo.toml'].read_text().replace(
-        'members = ["crates/*"]', 'members = ' + json.dumps(members))
-    sources['Cargo.toml'] = manifest.encode()
-    closure, packages = locked_closure(lock, bootstrap_config_exporter.EXPORTER)
-    sources['Cargo.lock'] = closure.encode()
-    archive(scratch / 'exporter/source.tar', sources)
-    archive(scratch / 'exporter/registry.tar', registry_files(env, packages))
+def write_projections(scratch, exporter):
+    binary, pin = exporter
+    target = scratch / 'exporter'
+    shutil.copyfile(bootstrap_config_exporter.checked(binary, pin['sha256']), target)
+    target.chmod(0o755)
+    bootstrap_config_exporter.checked(target, pin['sha256'])
+    request = {'exporter': pin, 'manifests': project_config.inputs(ROOT)}
+    (scratch / 'projections.json').write_text(json.dumps(request, sort_keys=True))
 
 
 def write_sync(scratch, env, lock, arguments):
@@ -290,7 +245,7 @@ def install_sync(root, output, observations):
     generated.save(root, parts)
 
 
-def run(executable, env, *, destination=None, sync=None):
+def run(executable, env, exporter, *, destination=None, sync=None):
     """Write the config projections to `destination` and, given sync.py's
     arguments, regenerate the build inputs."""
     # The checkout preparation lock owns this directory. Its stable path
@@ -300,12 +255,11 @@ def run(executable, env, *, destination=None, sync=None):
         shutil.rmtree(scratch)
     scratch.mkdir()
     try:
-        lock = (ROOT / 'Cargo.lock').read_text()
-        shutil.copy2(env['CARGO'], scratch / 'cargo')
-        archive(scratch / 'rust.tar', rust_files())
-        write_exporter(scratch, env, lock)
-        (scratch / 'projections.json').write_text(json.dumps(project_config.inputs(ROOT), sort_keys=True))
+        write_projections(scratch, exporter)
         if sync is not None:
+            lock = (ROOT / 'Cargo.lock').read_text()
+            shutil.copy2(env['CARGO'], scratch / 'cargo')
+            archive(scratch / 'rust.tar', rust_files())
             observations = write_sync(scratch, env, lock, sync)
         target = PROJECTIONS if sync is None else BUILD_INPUTS
         outputs = json.loads(subprocess.check_output([

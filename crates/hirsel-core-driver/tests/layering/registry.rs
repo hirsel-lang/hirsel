@@ -108,7 +108,6 @@ pub(super) const CRATES: &[(&str, Class)] = &[
     ("hirsel-exec-helper", Class::Wiring),
     ("hirsel-pack", Class::Wiring),
     ("hirsel-native-host", Class::Wiring),
-    ("hirsel-config-export", Class::Tool),
     ("hirsel-core-contract-eval", Class::Tool),
     ("hirsel-core-program-tests", Class::Tool),
     ("hirsel-store-retain", Class::Tool),

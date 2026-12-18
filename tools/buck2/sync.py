@@ -44,6 +44,7 @@ import ast
 import collections
 import functools
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -473,6 +474,8 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                             srcs=["tools/native-toolchain/wasm32/rt/abort.c"],
                             compiler_flags=["-std=c11", "-ffreestanding", "-Oz", "-ffunction-sections",
                                             "-fdata-sections"], preferred_linkage="static"))
+    out.append("\n" + call("export_file", name="config-exporter", mode="reference", visibility=["PUBLIC"],
+                            src=".buck2/hirsel-config-export/hirsel-config-export"))
     out.append("\n" + call("export_file", name="reviewed-http1-bundle", src="core/tests/decoder-corpus/http1.json", visibility=["PUBLIC"]))
     out.append("\n" + call("hirsel_core_image", name="hirsel-core-image", srcs=Raw('glob(["core/core/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"], exclude = ["core/std/tests/**"])')))
     out.append("\n" + call("hirsel_script_test", name="test-filter", script="tools/tests/test_filter.py",
@@ -674,6 +677,7 @@ def generate(out_root: pathlib.Path, parts=tuple(generated.PARTS)) -> dict[str, 
     bytes change; returns what each part read."""
     found = {}
     product_inputs = generated.Reads(ROOT)
+    product_inputs.bytes(os.environ.get("HIRSEL_CONFIG_EXPORTER") or compiler_source.hcfg.projection_path())
     slots = archive_slots(product_inputs)
     runtime_features = [slot["features"] for slot in slots.values()]
     # Each slot's base twin leaves out the contained Wasm runtime.

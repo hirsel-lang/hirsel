@@ -60,22 +60,28 @@ python3 tools/buck2/prepare.py --local  # or: no pool, every action on this host
 
 
 
-A new worktree needs `prepare.py`: unlike `sync.py`, it installs the pinned
-client, prelude, Rust, LLVM (including the hermetic C++ headers) and Reindeer,
-and configures execution. On RE, preparation is three actions, each keyed on
-what it reads (`remote_prepare.py`): the config exporter built from its crate
-closure, the projections that exporter writes for the config manifests, and
-the build files `sync.py` generates from the Cargo manifests, Rust sources and
-tool pins. For inventory scans under `crates/`, the sync archive uses a
+Before reading any checkout config, `prepare.py` builds the structural
+exporter with the installed Linux x86-64 zero-import development producer
+(`python3 -B -m tools.compiler_cycle.development --inputs DIR`, cached under
+`$HIRSEL_CACHE_DIR/development/<pin>` or the default user cache). Keep those
+inputs outside the checkout. The builder rechecks them even on cache hits.
+`bootstrap_config_exporter.py --projections` works offline before Buck.
+Without `--projections` it prints the executable for standalone consumers.
+Preparation ignores `HIRSEL_CONFIG_EXPORTER`.
+
+A new worktree needs `prepare.py` to install the pinned client, prelude,
+Rust, LLVM (including the hermetic C++ headers) and Reindeer, and configure
+execution. On RE, preparation uses two actions. The first takes only the
+materialized exporter, its digest and build keys, the manifest bytes and the
+action script. The second runs `sync.py` on those projections, the Cargo
+manifests, Rust sources and tool pins. For inventory scans under `crates/`, the sync archive uses a
 short source only when it scans identically to the original. File names,
 the raw Apple record, macro-literal sources and undecodable files stay exact.
-The exporter still builds from the full bytes of its crate closure. A fresh
-checkout can therefore reuse sync after a function edit. Before saving a
+A fresh checkout can therefore reuse sync after a function edit. Before saving a
 local stamp, preparation checks the returned source digests and observations,
-then rechecks the checkout and all generated outputs. The actions use the
+then rechecks the checkout and all generated outputs. Sync uses the
 pinned Rust toolchain and locked crate archives. If the Cargo registry is
-missing those inputs, run `cargo fetch --locked` once. Building the exporter
-requests 2 CPUs and 1 GiB, with bursts to 4 CPUs on Kiln. Running it requests
+missing those inputs, run `cargo fetch --locked` once. Running the exporter requests
 1 CPU and 768 MiB. Generating build files requests 2 CPUs and 768 MiB.
 Preparation writes the projections before installing LLVM. The wrapper directs you to preparation when the LLVM
 receipt or a required file is missing or stale.

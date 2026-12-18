@@ -274,7 +274,7 @@ class RunnerPartitionTest(unittest.TestCase):
                  if call.kwargs.get("script") == "core/tools/store_tests.py"]
         for gate in gates:
             self.assertEqual(gate["files_env"]["HIRSEL_CONFIG_EXPORTER"],
-                             "//:hirsel-config-export-bin-hirsel-config-export", gate["name"])
+                             "//:config-exporter", gate["name"])
         targets = [gate for gate in gates if "--compiler" in gate["args"] and "--checker-only" not in gate["args"]]
         definitions = [f"store@1/store/test_{i:02}" for i in range(34)] + ["store@1/store/follow_schedules"]
         inventory = {"tests": [{"definition": name} for name in reversed(definitions)]}

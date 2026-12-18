@@ -5,7 +5,8 @@ files, and the execution configuration.
     prepare.py           the remote-execution pool, or fail saying why
     prepare.py --local   every action on this host (`hirsel.execution = local`)
 
-Sets up the client and remote execution, then generates config projections
+Verifies the predecessor and provisions the exporter before the client,
+then configures remote execution and generates config projections
 and stale build files on RE before installing LLVM. Each step runs only when
 its own fingerprint says it is stale: the pinned tools' receipts, the
 generated build inputs' stamp (generated.py) and the projections' stamp
@@ -26,13 +27,13 @@ Buck2 itself is installed at `.buck2/bin/buck2`, not on PATH; on success
 prepare.py prints that path and an example invocation.
 """
 from pathlib import Path
-import json
 import os
 import re
 import subprocess
 import sys
 
 import bootstrap
+import bootstrap_config_exporter
 import bootstrap_store
 import generated
 import merging
@@ -108,7 +109,10 @@ def main(arguments=None, *, projection_output=None):
 
 
 def configure(state, lock_fd, local_execution, projection_output):
-    env = rust_environment.environment(ROOT)
+    exporter = bootstrap_config_exporter.prepare_exporter()
+    full = projection_output is None
+    env = rust_environment.environment(ROOT) if full else dict(os.environ)
+    env.pop('HIRSEL_CONFIG_EXPORTER', None)
     executable = bootstrap.prepare_client(state, lock_fd)
     local = ROOT / '.buckconfig.local'
     before = local.read_bytes() if local.is_file() else None
@@ -118,21 +122,17 @@ def configure(state, lock_fd, local_execution, projection_output):
     if local.read_bytes() != before or prelude_replaced:
         subprocess.run([executable, 'kill'], cwd=ROOT, capture_output=True)
 
-    rust_replaced = bootstrap.prepare_tool('bootstrap_rust_toolchain.py', lock_fd, env)
-    full = projection_output is None
     destination = ROOT / project_config.PROJECTIONS if full else projection_output
-    needs_sync = full and not generated.current(ROOT)
-    sync = ['--if-stale'] if needs_sync else None
     if full:
+        rust_replaced = bootstrap.prepare_tool('bootstrap_rust_toolchain.py', lock_fd, env)
         bootstrap.prepare_tool('bootstrap_reindeer.py', lock_fd, env)
         if local_execution:
             import supply_chain
 
             supply_chain.install(ROOT, bootstrap_store.host_pin(bootstrap.PINS, 'cargo-deny'))
-    project(executable, env, destination, local_execution, sync)
+    needs_sync = project(executable, env, exporter, destination, local_execution, full=full)
     if not full:
         return
-    env.pop('HIRSEL_CONFIG_EXPORTER', None)
     env['HIRSEL_CONFIG_PROJECTIONS'] = str(destination)
     llvm_replaced = bootstrap.prepare_tool('bootstrap_llvm.py', lock_fd, env)
     if local_execution and needs_sync:
@@ -144,46 +144,47 @@ def configure(state, lock_fd, local_execution, projection_output):
     merging.install(ROOT)
 
 
-def project(executable, env, destination, local_execution, sync=None):
-    identity = remote_prepare.projection_identity(env, local_execution)
+def project(executable, env, exporter, destination, local_execution, *, full=False):
+    identity = remote_prepare.projection_identity(exporter, local_execution)
     projections = project_config.Stamp(ROOT, destination, identity)
-    if sync is not None or not projections.current():
+    current = projections.current()
+    needs_sync = full and (not current or not generated.current(ROOT))
+    if needs_sync or not current:
         if local_execution:
-            from bootstrap_config_exporter import write_projections
-
-            write_projections(destination)
+            bootstrap_config_exporter.write_projections(destination, exporter)
         else:
-            remote_prepare.run(executable, env, destination=destination, sync=sync)
-        if remote_prepare.projection_identity(env, local_execution) != identity:
+            remote_prepare.run(executable, env, exporter, destination=destination,
+                               sync=['--if-stale'] if needs_sync else None)
+        if (bootstrap_config_exporter.prepare_exporter() != exporter
+                or remote_prepare.projection_identity(exporter, local_execution) != identity):
             raise ValueError('config projection inputs changed during preparation. Run prepare.py again.')
         projections.record()
+    return needs_sync
 
 
 def refresh_projections(*, offline=False):
     """Called under the preparation lock, only for the default prepared checkout."""
-    if any(os.environ.get(key) for key in ('CI', 'HIRSEL_CONFIG_PROJECTIONS', 'HIRSEL_CONFIG_EXPORTER')):
+    if any(os.environ.get(key) for key in ('CI', 'HIRSEL_CONFIG_PROJECTIONS')):
         return
     destination = ROOT / project_config.PROJECTIONS
     if not (ROOT / project_config.STAMP).is_file():
         return
-    if destination.is_file():
-        records = json.loads(destination.read_bytes())
-        if not isinstance(records, dict):
-            raise ValueError(f'{destination}: malformed config projections')
-        if project_config.inputs(ROOT).keys() <= records.keys():
-            return
     local = ROOT / '.buckconfig.local'
     executable = ROOT / '.buck2/bin' / ('buck2-' + bootstrap.PIN['executable_sha256'])
     if not local.is_file() or not executable.is_file():
         raise ValueError('incomplete Buck2 setup. Run python3 tools/buck2/prepare.py.')
     remote = is_remote(local)
+    exporter = bootstrap_config_exporter.prepare_exporter()
+    identity = remote_prepare.projection_identity(exporter, not remote)
+    if project_config.Stamp(ROOT, destination, identity).current():
+        return
     if remote and (offline or generated.offline()):
         raise ValueError('stale config projections in offline mode. Run python3 tools/buck2/project_config.py.')
     if not remote and 'execution = local' not in local.read_text():
         raise ValueError('unknown Buck2 execution configuration. Run python3 tools/buck2/prepare.py.')
     route = 'on the configured RE pool' if remote else 'locally'
     print(f'buck2: refreshing stale config projections {route}', file=sys.stderr, flush=True)
-    project(executable, rust_environment.environment(ROOT), destination, not remote)
+    project(executable, {}, exporter, destination, not remote)
 
 
 def configure_execution(local, local_execution, env):

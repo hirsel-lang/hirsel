@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the inventory action boundary using independent, initially empty checkouts."""
 
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -13,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'buck2'))
 import apple_records
 import generated
 import remote_prepare as remote
+from preparation import action
 
 
 RUST = 'crates/app/src/lib.rs'
@@ -146,27 +148,53 @@ class Preparation(unittest.TestCase):
                     remote.install_sync(root, output, observations)
                 self.assertFalse((root / generated.STAMP).exists())
 
-    def test_identity_tracks_execution_toolchain_exporter_and_manifests(self):
+    def test_identity_tracks_execution_exporter_plan_and_manifests(self):
         root = self.checkout()
         here = root / 'tools/buck2'
-        files = ['.buckconfig', '.buckconfig.local', 'cargo', 'rustc', 'exporter.rs',
+        files = ['.buckconfig', '.buckconfig.local', 'exporter', 'tools/buck2/bootstrap_config_exporter.py',
                  'tools/buck2/preparation/action.py', 'tools/buck2/pool_execution.bzl']
         for name in files:
             generated.write(root / name, 'original')
-        with patch.multiple(remote, ROOT=root, HERE=here, RUST=here), \
-             patch.object(remote, 'rust_files', return_value={'bin/rustc': root / 'rustc'}), \
-             patch.object(remote, 'exporter_sources', return_value={'exporter.rs': root / 'exporter.rs'}), \
-             patch.object(remote.project_config, 'inputs', return_value={'--auto/one': '01'}) as inputs:
-            env = {'CARGO': str(root / 'cargo')}
-            identity = remote.projection_identity(env, False)
-            self.assertNotEqual(identity, remote.projection_identity(env, True))
+        with patch.multiple(remote, ROOT=root, HERE=here), patch.object(
+                remote.project_config, 'inputs', return_value={'--auto/one': '01'}) as inputs:
+            binary = root / 'exporter'
+            exporter = binary, {'key': 'plan'}
+            identity = remote.projection_identity(exporter, False)
+            self.assertNotEqual(identity, remote.projection_identity(exporter, True))
+            self.assertNotEqual(identity, remote.projection_identity((binary, {'key': 'changed'}), False))
             for name in files:
                 with self.subTest(name=name):
-                    (root / name).write_text('kiln_executor_runtime=changed')
-                    self.assertNotEqual(identity, remote.projection_identity(env, False))
+                    (root / name).write_text('changed')
+                    self.assertNotEqual(identity, remote.projection_identity(exporter, False))
                     (root / name).write_text('original')
             inputs.return_value = {'--auto/two': '02'}
-            self.assertNotEqual(identity, remote.projection_identity(env, False))
+            self.assertNotEqual(identity, remote.projection_identity(exporter, False))
+
+    def test_projection_action_requires_declared_binary_and_preserves_refusals(self):
+        root = self.checkout()
+        binary = root / 'exporter'
+        binary.write_text('#!/bin/sh\necho refused >&2\nexit 1\n')
+        binary.chmod(0o755)
+        scratch = self.directory()
+        pin = {'sha256': hashlib.sha256(binary.read_bytes()).hexdigest(), 'key': 'plan', 'inputs': 'sources'}
+        manifests = {'--auto/one': '01'}
+        with patch.object(remote.project_config, 'inputs', return_value=manifests):
+            remote.write_projections(scratch, (binary, pin))
+        request = scratch / 'projections.json'
+        tool = scratch / 'exporter'
+        self.assertEqual(set(scratch.iterdir()), {request, tool})
+        self.assertEqual(json.loads(request.read_bytes()), {'exporter': pin, 'manifests': manifests})
+        output = root / 'records'
+        action.projections(output, tool, request)
+        self.assertEqual(json.loads(output.read_bytes()), {
+            '--auto/one': {'status': 1, 'stdout': '', 'stderr': 'refused\n'}})
+        output.unlink()
+        tool.write_text('#!/bin/sh\nexit 74\n')
+        with self.assertRaisesRegex(ValueError, 'differs from build receipt'):
+            action.projections(output, tool, request)
+        with self.assertRaisesRegex(ValueError, 'exit 74'):
+            action.emit(tool, manifests)
+        self.assertFalse(output.exists())
 
     def test_cold_request_starts_without_outputs_or_stamps_and_keeps_checks(self):
         root = self.checkout()

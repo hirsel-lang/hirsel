@@ -1,6 +1,5 @@
-"""The three preparation actions that run on RE (rules.bzl).
+"""The two preparation actions that run on RE (rules.bzl).
 
-    exporter     build the config exporter from its crate closure
     projections  run the exporter over the requested manifests
     sync         generate the Buck build inputs from the files sync.py reads
 
@@ -8,6 +7,7 @@ Each action's inputs are only what it reads, so a commit that changes none of
 them takes its result from the action cache (remote_prepare.py).
 """
 
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -27,6 +27,8 @@ def emit(exporter, request):
         expected, _ = key.split('/', 1)
         result = subprocess.run([exporter, expected, '/dev/stdin'], input=bytes.fromhex(contents),
                                 capture_output=True)
+        if result.returncode not in (0, 1):
+            raise ValueError(f'{key}: exporter failed with exit {result.returncode}: {result.stderr!r}')
         records[key] = {'status': result.returncode, 'stdout': result.stdout.decode(),
                         'stderr': result.stderr.decode()}
     return records
@@ -59,17 +61,11 @@ def checkout(work, source, registry, rust, cargo):
     }
 
 
-def exporter(output, source, registry, rust, cargo):
-    with tempfile.TemporaryDirectory(prefix='hirsel-prepare-') as scratch:
-        root, env = checkout(Path(scratch), source, registry, rust, cargo)
-        sys.path.insert(0, str(root / 'tools/buck2'))
-        from bootstrap_config_exporter import build_exporter
-
-        shutil.copy2(build_exporter(root, env, lock=None), output)
-
-
 def projections(output, binary, request):
-    records = emit(binary, json.loads(request.read_bytes()))
+    job = json.loads(request.read_bytes())
+    if hashlib.sha256(binary.read_bytes()).hexdigest() != job['exporter']['sha256']:
+        raise ValueError('exporter differs from build receipt')
+    records = emit(binary, job['manifests'])
     output.write_text(json.dumps(records, sort_keys=True) + '\n')
 
 
@@ -104,5 +100,5 @@ def sync(output, source, registry, rust, cargo, request, projected, *tools):
 
 
 if __name__ == '__main__':
-    {'exporter': exporter, 'projections': projections, 'sync': sync}[sys.argv[1]](
+    {'projections': projections, 'sync': sync}[sys.argv[1]](
         *(Path(argument).absolute() for argument in sys.argv[2:]))

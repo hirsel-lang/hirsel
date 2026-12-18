@@ -41,7 +41,7 @@ def python_gates(out, reads, root):
                                 data=Raw('glob(["core/core/**", "core/std/**", "core/vendor/**", '
                                          '"core/programs/runner/tests/http_*_trace.c", '
                                          '"crates/hirsel-core-rt/include/**", ' + WORKSPACE + '])')))
-    exporter = {"HIRSEL_CONFIG_EXPORTER": "//:hirsel-config-export-bin-hirsel-config-export"}
+    exporter = {"HIRSEL_CONFIG_EXPORTER": "//:config-exporter"}
     perf_feed = ["tools/perf-board", "tools/perf_board/catalog.py", "tools/perf_board/store.py", "tools/perf_board/wire.py",
                  "tools/perf_board/projection.py", "tools/perf_board/reader.py",
                  "tools/perf_board/retention.py", "bench/awfy/receipt_identity.py"]
@@ -56,7 +56,7 @@ def python_gates(out, reads, root):
         "pins.json",
     )] + product + ["tools/native-toolchain/llvm_lock.py", "tools/check_boundaries.py", "tools/check_file_lengths.py"]
     out.append("\n" + call("hirsel_script_test", name="test-buck2-preparation", script="tools/tests/buck2_preparation.py",
-                            data=sync_test_sources, needs_llvm=False))
+                            data=sync_test_sources + ["//tools/buck2/preparation:action.py"], needs_llvm=False))
     out.append("\n" + call("hirsel_script_test", name="test-compiler-source-identity", script="tools/tests/compiler_source_identity.py",
                             data=["//tools/buck2:compiler_source.py", "//tools/buck2:generated.py",
                                   "//tools/buck2:compiler_source.toml"], needs_llvm=False))
@@ -118,7 +118,7 @@ def python_gates(out, reads, root):
         f"tools/lib/{name}": f"//tools/lib:{name}"
         for name in ("__init__.py", "atomic.py", "hashutil.py", "hcfg.py")
     }
-    std_inventory_tools = tools_lib_map | {"config-exporter": ":hirsel-config-export-bin-hirsel-config-export"}
+    std_inventory_tools = tools_lib_map | {"config-exporter": ":config-exporter"}
     core_std_globs = ["core/core/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     core_std_exclude = ["core/std/tests/**"]
 
@@ -261,9 +261,8 @@ def python_gates(out, reads, root):
            "tools/perf_core_lease.py", "tools/perf-i9-lease"])
     python_units = [
         ("test-config-exporter-cache", "tools/tests/config_exporter_cache.py",
-         ["//tools/buck2:bootstrap_config_exporter.py", "//tools/buck2:bootstrap_store.py", "//tools/buck2:rust_environment.py",
-          "//tools/buck2:build_script_inputs.py", "//tools/buck2:compiler_source.py",
-          *(tools_lib_map[f"tools/lib/{name}"] for name in ("__init__.py", "hashutil.py", "hcfg.py"))]),
+         ["//tools/buck2:bootstrap_config_exporter.py", "//tools/buck2:bootstrap_store.py",
+          *(tools_lib_map[f"tools/lib/{name}"] for name in ("__init__.py", "hashutil.py"))]),
         ("test-merging", "tools/tests/merging.py", ["//tools/buck2:merging.py"]),
         ("test-native-toolchain", "tools/tests/native_toolchain.py",
          ["//tools/buck2/native-toolchain:unpack-source", "tools/native-toolchain/engine_llvm.py", "//tools/buck2:runtime_parts.py",

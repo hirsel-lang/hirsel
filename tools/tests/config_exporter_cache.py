@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise exporter reuse across checkouts with a fixture Cargo command."""
+"""Exercise shared preparation and input checks with a fixture bootstrap driver."""
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -11,115 +11,106 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-EXPORTER = 'crates/hirsel-config-export'
-SOURCE = Path('crates/leaf/value')
-BUILD_INPUT = Path('core/programs/platform/host-settings.hirsel')
+SOURCE = 'compiler/source.hirsel'
+SCHEMA = 'core/programs/platform/host-settings.hirsel'
 TOOLS = ('tools/buck2/bootstrap_config_exporter.py', 'tools/buck2/bootstrap_store.py',
-         'tools/buck2/rust_environment.py', 'tools/buck2/build_script_inputs.py',
-         'tools/buck2/compiler_source.py', 'tools/lib/__init__.py',
-         'tools/lib/hashutil.py', 'tools/lib/hcfg.py')
+         'tools/lib/__init__.py', 'tools/lib/hashutil.py')
+DRIVER = '''import argparse, hashlib, json, os, sys
+from pathlib import Path
 
-CARGO = '''import json, os, pathlib, sys
-
-assert {'build', '--offline', '--locked'} <= set(sys.argv[1:]), sys.argv
-checkout = pathlib.Path.cwd()
-target = pathlib.Path(os.environ.get('CARGO_TARGET_DIR', checkout / 'target'))
-store = os.environ['HIRSEL_BUCK2_STORE']
-if store != 'off':
-    assert target.is_relative_to(pathlib.Path(store) / 'v1/tmp'), target
-exe = target / 'debug/hirsel-config-export'
-exe.parent.mkdir(parents=True, exist_ok=True)
-value = (checkout / 'crates/leaf/value').read_text()
-settings = checkout / 'core/programs/platform/host-settings.hirsel'
-value += settings.read_text() if settings.is_file() else ''
-data = json.dumps({'version': 1, 'root': 'fixture.Root', 'value': value})
-exe.write_text('#!/bin/sh\\nprintf "%s\\\\n" ' + repr(data) + '\\n')
-exe.chmod(0o755)
-print(json.dumps({'executable': str(exe), 'target': {'name': exe.name}}))
+assert sys.argv[1] == 'development', sys.argv
+parser = argparse.ArgumentParser()
+parser.add_argument('--work', type=Path)
+parser.add_argument('--fingerprint', action='store_true')
+args = parser.parse_args(sys.argv[2:])
+cache = os.environ.get('HIRSEL_CACHE_DIR', '')
+if not cache:
+    sys.exit('config export: missing development producer cache')
+marker = Path(cache) / 'seed'
+if marker.read_bytes() != b'seed':
+    sys.exit('config export: seed differs from pin')
+value = Path('compiler/source.hirsel').read_text() + Path('core/programs/platform/host-settings.hirsel').read_text()
+key = hashlib.sha256(value.encode()).hexdigest()
+if args.fingerprint:
+    print(key)
+else:
+    assert not os.environ.get('NO_BUILD')
+    args.work.mkdir()
+    exe = args.work / 'out'
+    exe.write_text('#!/bin/sh\\necho ' + value + '\\n')
+    exe.chmod(0o755)
+    receipt = dict(key=key, exporter=dict(produced=hashlib.sha256(exe.read_bytes()).hexdigest()))
+    (args.work / 'receipt.json').write_text(json.dumps(receipt))
+    print(exe)
 '''
 
 
 class ConfigExporterCache(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.scratch = Path(temporary.name).resolve()
+        self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.store = self.scratch / 'store'
-        self.cargo = self.script('cargo', CARGO)
-        self.disabled_cargo = self.script('disabled-cargo', 'raise SystemExit("unexpected Cargo invocation")\n')
-
-    def script(self, name, body):
-        path = self.scratch / name
-        path.write_text(f'#!{sys.executable}\n{body}')
-        path.chmod(0o755)
-        return path
+        self.cache = self.scratch / 'cache'
+        self.cache.mkdir()
+        (self.cache / 'seed').write_bytes(b'seed')
 
     def checkout(self, name):
         root = self.scratch / name
-        files = {
-            'Cargo.toml': '[workspace]\n[workspace.dependencies]\nrenamed = {path = "crates/bridge"}\n',
-            'Cargo.lock': 'version = 4\n',
-            'rust-toolchain.toml': '[toolchain]\nchannel = "1.99.0"\n',
-            'tools/buck2/toolchain-lock.json': '{"rust_version": "1.99.0"}\n',
-            'tools/buck2/toolchains/rust-files/bin/rustc': '#!/bin/sh\nexit 1\n',
-            f'{EXPORTER}/Cargo.toml': '[dependencies]\nrenamed.workspace = true\n',
-            'crates/bridge/Cargo.toml': "[target.'cfg(unix)'.build-dependencies]\nleaf = {path = '../leaf'}\n",
-            'crates/leaf/Cargo.toml': '[package]\nname = "hirsel-config-schema"\n',
-            SOURCE: 'old',
-        }
-        for path, content in files.items():
+        for path, content in {SOURCE: 'old', SCHEMA: '', 'tools/self-hosting/config_export.py': DRIVER,
+                              'seed': 'seed'}.items():
             output = root / path
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(content)
-        (root / 'tools/buck2/toolchains/rust-files/bin/rustc').chmod(0o755)
         for path in TOOLS:
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, root / path)
         return root
 
-    def projection(self, root, *, cargo=None, store=None):
+    def prepare(self, root, **changes):
         env = os.environ | {
-            'CARGO': str(cargo or self.cargo),
-            'HIRSEL_BUCK2_STORE': str(self.store if store is None else store),
-            'HOME': str(self.scratch),
-            'PYTHONPATH': str(root / 'tools/buck2'),
-        }
-        for name in ('HIRSEL_CONFIG_EXPORTER', 'CARGO_TARGET_DIR'):
-            env.pop(name, None)
-        return subprocess.run(
-            [sys.executable, '-c', 'from bootstrap_config_exporter import bootstrap_exporter; '
-             'import json, subprocess; print(json.loads(subprocess.check_output('
-             '[bootstrap_exporter(), "fixture.Root", "fixture.hcfg"]))["value"])'],
-            cwd=root, env=env, capture_output=True, text=True,
-        )
+            'HIRSEL_BUCK2_STORE': str(self.store), 'HOME': str(self.scratch),
+            'HIRSEL_CACHE_DIR': str(self.cache), 'HIRSEL_CONFIG_EXPORTER': '/unused',
+        } | changes
+        return subprocess.run([sys.executable, TOOLS[0]], cwd=root, env=env, capture_output=True, text=True)
 
-    def assert_projection(self, result, value):
+    def verify(self, result, value):
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, value + '\n')
+        binary = Path(result.stdout.strip())
+        self.assertEqual(subprocess.check_output([binary], text=True), value + '\n')
+        return binary
 
     def test_shared_build_reuse_and_invalidation(self):
         first = self.checkout('first')
         second = self.checkout('second')
-        self.assert_projection(self.projection(first), 'old')
-        self.assertFalse((first / 'target').exists())
+        self.verify(self.prepare(first), 'old')
         with ThreadPoolExecutor(max_workers=2) as pool:
-            runs = [pool.submit(self.projection, second, cargo=self.disabled_cargo) for _ in range(2)]
+            runs = [pool.submit(self.prepare, second, NO_BUILD='1') for _ in range(2)]
             for run in runs:
-                self.assert_projection(run.result(), 'old')
-        self.assertFalse((second / 'target').exists())
+                self.verify(run.result(), 'old')
         (second / SOURCE).write_text('odd')
-        self.assert_projection(self.projection(second), 'odd')
-        self.assertFalse((second / 'target').exists())
+        self.verify(self.prepare(second), 'odd')
+        (second / SCHEMA).write_text('new')
+        self.verify(self.prepare(second), 'oddnew')
+        self.verify(self.prepare(first, NO_BUILD='1'), 'old')
 
-    def test_build_script_input_outside_its_crate_invalidates(self):
-        root = self.checkout('schema')
-        self.assert_projection(self.projection(root), 'old')
-        (root / BUILD_INPUT).parent.mkdir(parents=True)
-        (root / BUILD_INPUT).write_text('new')
-        self.assert_projection(self.projection(root), 'oldnew')
+    def test_warm_cache_requires_seed_and_intact_artifact(self):
+        root = self.checkout('warm')
+        binary = self.verify(self.prepare(root), 'old')
+        for change, reason in [({'HIRSEL_CACHE_DIR': ''}, 'missing development producer cache'),
+                               ({'HIRSEL_CACHE_DIR': str(self.scratch / 'absent')}, 'No such file')]:
+            refused = self.prepare(root, **change)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn(reason, refused.stderr)
+            self.assertFalse(refused.stdout)
+        binary.unlink()
+        binary.write_text('broken')
+        binary.chmod(0o755)
+        self.assertIn('differs from build receipt', self.prepare(root).stderr)
+        binary.unlink()
+        self.assertIn('missing executable exporter', self.prepare(root).stderr)
 
     def test_disabled_store_builds_locally(self):
-        self.assert_projection(self.projection(self.checkout('local'), store='off'), 'old')
+        self.verify(self.prepare(self.checkout('local'), HIRSEL_BUCK2_STORE='off'), 'old')
+        self.assertFalse(self.store.exists())
 
 
 if __name__ == '__main__':

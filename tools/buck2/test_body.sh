@@ -156,9 +156,8 @@ native_input_materializer=""
 # Each test also gets its own empty HOME and config and state directories, so
 # the host's ~/.config/hirsel/config.hcfg (schema limits, foreign arguments,
 # remote cache and registry routes), git config and operation receipts never
-# decide a result. A test that needs configuration writes its own. Host tests
-# that build the config exporter still find the Rust toolchain: name its homes
-# explicitly before HOME moves.
+# decide a result. A test that needs configuration writes its own. Keep the Rust toolchain available to host
+# tests by naming its homes before HOME moves.
 if [ -n "${HOME:-}" ]; then
   [ -n "${CARGO_HOME:-}" ] || [ ! -d "$HOME/.cargo" ] || export CARGO_HOME="$HOME/.cargo"
   [ -n "${RUSTUP_HOME:-}" ] || [ ! -d "$HOME/.rustup" ] || export RUSTUP_HOME="$HOME/.rustup"

@@ -363,7 +363,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                        "HIRSEL_PACK_PROGRAMS": "//tools/toolchain-dist:toolchain_programs.py",
                                        # runner_driver's closed toolchain inputs, for its closed-example stage.
                                        "HIRSEL_DRIVER_INPUTS": "//:place-starter-packages",
-                                       "HIRSEL_CONFIG_EXPORTER": "//:hirsel-config-export-bin-hirsel-config-export"},
+                                       "HIRSEL_CONFIG_EXPORTER": "//:config-exporter"},
                             extra_env={"HIRSEL_JOBS": "1"}))
     runtimes = {flag: "//:hirsel-core-rt" + slot["buck_suffix"] + "-archives"
                 for flag, slot in slots.items()}
@@ -584,7 +584,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                   "tools/tests/store_object_server.py", "//tools/toolchain-dist:hcfg.py",
                                   "//tools/toolchain-dist:product.hcfg"],
                             files_env={"HIRSEL_COMPUTE_INSTALL": "//:wasm32-compute-install",
-                                       "HIRSEL_CONFIG_EXPORTER": "//:hirsel-config-export-bin-hirsel-config-export",
+                                       "HIRSEL_CONFIG_EXPORTER": "//:config-exporter",
                                        "HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
     out.append("\n" + call("hirsel_script_test", name="fleet-journal", script="tools/tests/fleet_journal_law.py", host=True,
                             data=["core/tools/operator_fixture.py",
@@ -671,7 +671,7 @@ def distribution_gates(out, call, Raw, reads, slots):
     out.append("\n" + call("hirsel_script_test", name="check-installer", script="//tools/toolchain-dist:check-installer",
                             # The installer's transport is the host's curl; the pool has none.
                             args=["sh"], host=True,
-                            files_env={"HIRSEL_CONFIG_EXPORTER":"//:hirsel-config-export-bin-hirsel-config-export"},
+                            files_env={"HIRSEL_CONFIG_EXPORTER":"//:config-exporter"},
                             data=["//tools/toolchain-dist:install.sh.in", "//tools/toolchain-dist:installer_transport.py", "//tools/toolchain-dist:product.py", "//tools/toolchain-dist:hcfg.py",
                                   "//tools/toolchain-dist:product.hcfg", "crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg", "tools/native-toolchain/apple-targets.json"]))
     out.append("\n" + call("hirsel_script_test", name="test-host-dist-inventory", script="tools/tests/host_dist_inventory.py",
@@ -679,7 +679,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                             data=["//tools/toolchain-dist:archive_members.py", "//tools/toolchain-dist:product.py",
                                   "//tools/toolchain-dist:hcfg.py", "//tools/toolchain-dist:product.hcfg", "crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg",
                                   "//tools/toolchain-dist:release_queue.py", "//tools/toolchain-dist:release_record.py", "//tools/toolchain-dist:release_version.py", "//tools/toolchain-dist:fixtures/synthetic_releases.py"],
-                            files_env={"HIRSEL_CONFIG_EXPORTER": "//:hirsel-config-export-bin-hirsel-config-export"}))
+                            files_env={"HIRSEL_CONFIG_EXPORTER": "//:config-exporter"}))
     out.append("\n" + call("hirsel_script_test", name="gate-distribution-notices", script="tools/tests/distribution_notices.py",
                             args=["--present", *adapted_citations_present(reads)],
                             data=["tools/tests/distribution_notices.py", TOOLCHAIN_MANIFEST,
@@ -700,7 +700,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                   *("tools/tests/fixtures/glibc-gate/" + name for name in ("strong-glibc239", "weak-dynsym", "weak-symtab")),
                                   "//third-party:NOTICES.md", "tools/native-toolchain/llvm-23.lock", "//tools/toolchain-dist:notice-sources.json",
                                   *("//tools/toolchain-dist:" + path.removeprefix("tools/toolchain-dist/") for path in distribution_license_paths(reads))],
-                            files_env={"HIRSEL_CONFIG_EXPORTER": "//:hirsel-config-export-bin-hirsel-config-export",
+                            files_env={"HIRSEL_CONFIG_EXPORTER": "//:config-exporter",
                                        "HIRSEL_DISTRIBUTION_NOTICES": "//tools/toolchain-dist:notices.py",
                                        "HIRSEL_DISTRIBUTION_LLVM": "//tools/buck2/native-toolchain:llvm",
                                        "HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain-linux-dist"}))

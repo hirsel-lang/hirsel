@@ -1,10 +1,9 @@
 load("//tools/buck2:pool_execution.bzl", "PRIORITY", "pool_properties")
 
-# Kiln scheduler trace, 2026-12-15. Sustained cores for sync (10 misses),
-# exporter build (8) and projections (8) were 1.33, 2.35 and 0.19.
+# Kiln scheduler trace, 2026-12-15. Sustained cores for sync (10 misses)
+# and projections (8) were 1.33 and 0.19.
 # Kiln allows bursts to twice the request. Retain the measured memory budgets.
 SYNC_REQUEST = (2, 786432)
-COMPILE_REQUEST = (2, 1048576)
 PROJECT_REQUEST = (1, 786432)
 
 def _platform(label, constraints, request):
@@ -22,7 +21,6 @@ def _platform(label, constraints, request):
     )
 
 def _executor(ctx):
-    compile = ctx.attrs.compile[ConstraintValueInfo]
     project = ctx.attrs.project[ConstraintValueInfo]
 
     # The first platform is what an action without a request resolves to.
@@ -30,13 +28,11 @@ def _executor(ctx):
         DefaultInfo(),
         ExecutionPlatformRegistrationInfo(platforms = [
             _platform(ctx.label.raw_target(), {}, SYNC_REQUEST),
-            _platform(compile.label.raw_target(), {compile.setting.label: compile}, COMPILE_REQUEST),
             _platform(project.label.raw_target(), {project.setting.label: project}, PROJECT_REQUEST),
         ]),
     ]
 
 preparation_executor = rule(impl = _executor, attrs = {
-    "compile": attrs.dep(providers = [ConstraintValueInfo]),
     "project": attrs.dep(providers = [ConstraintValueInfo]),
 })
 
@@ -47,10 +43,6 @@ def _action(ctx, mode, output, *inputs):
     )
     return [DefaultInfo(default_output = output)]
 
-def _exporter(ctx):
-    output = ctx.actions.declare_output("hirsel-config-export")
-    return _action(ctx, "exporter", output, ctx.attrs.source, ctx.attrs.registry, ctx.attrs.rust, ctx.attrs.cargo)
-
 _CHECKOUT = {
     "cargo": attrs.source(),
     "registry": attrs.source(),
@@ -58,8 +50,6 @@ _CHECKOUT = {
     "script": attrs.source(),
     "source": attrs.source(),
 }
-
-config_exporter = rule(impl = _exporter, attrs = _CHECKOUT)
 
 def _projections(ctx):
     output = ctx.actions.declare_output("config-projections.json")
@@ -93,21 +83,12 @@ build_inputs = rule(impl = _build_inputs, attrs = _CHECKOUT | {
 })
 
 def preparation(request):
-    """The request directory remote_prepare.py wrote, as three cached actions."""
+    """The request directory remote_prepare.py wrote, as two cached actions."""
     if not request:
         return
-    config_exporter(
-        name = "exporter",
-        source = request + "/exporter/source.tar",
-        registry = request + "/exporter/registry.tar",
-        rust = request + "/rust.tar",
-        cargo = request + "/cargo",
-        script = "action.py",
-        exec_compatible_with = [":compile"],
-    )
     config_projections(
         name = "projections",
-        exporter = ":exporter",
+        exporter = request + "/exporter",
         request = request + "/projections.json",
         script = "action.py",
         exec_compatible_with = [":project"],
