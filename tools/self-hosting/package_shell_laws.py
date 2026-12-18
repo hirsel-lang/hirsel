@@ -11,7 +11,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from package_capture import capture, standard_library
-from package_shell_cases import dir_build_cases, suite_cases
+from package_shell_cases import dir_build_cases, ordered_key_case, suite_cases
 from tools.compiler_cycle.producer import load_producer
 from tools.compiler_cycle.session import SessionV1Client, isolated_command
 
@@ -536,6 +536,7 @@ def exercise(compiler, kit, standard=None):
             request("changed std body", data, library=(broken, sha256(broken).hexdigest()),
                     refuse=b"std@1/sha256.hirsel")
             assert execute("repair std", data, 0xba, (raw, pin))["body"] == hashed["body"]
+            ordered_key_case(execute, active, (raw, pin))
         suite_cases(request, FILES)
     finally:
         client.close()

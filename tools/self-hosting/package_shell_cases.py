@@ -8,6 +8,31 @@ from package_capture import capture
 from tools.compiler_cycle.session import isolated_command
 
 
+def ordered_key_case(execute, files, standard):
+    # Use the pinned std through its dependency alias. A local namesake must
+    # never be selected as the maker for the generic key_of marker.
+    entry = br'''fn key_u64() -> u64 { 99 }
+fn emit[K](mut data: Bytes, k: toolkit.codec.Key[K], x: K) {
+    toolkit.codec.encode_key(k, mut data, x)
+}
+pub fn run() -> Result[(), Exit] {
+    let word: toolkit.codec.Key[u64] = toolkit.codec.key_of()
+    let unit: toolkit.codec.Key[()] = toolkit.codec.key_of()
+    let text: toolkit.codec.Key[String] = toolkit.codec.key_of()
+    let mut data: Bytes = list.new()
+    emit(mut data, unit, ())
+    emit(mut data, word, 0x0102030405060708u64)
+    assert(data == b"\x01\x02\x03\x04\x05\x06\x07\x08")
+    let Ok(value) = toolkit.codec.decode_key(word, data) else { return Error(Exit(status: 1)) }
+    assert(value == 0x0102030405060708u64)
+    emit(mut data, text, "z")
+    assert(data == b"\x01\x02\x03\x04\x05\x06\x07\x08z\x00\x00")
+    Error(Exit(status: 42))
+}
+'''
+    execute("ordered key makers", capture({**files, "app/entry.hirsel": entry}), 42, standard)
+
+
 def suite_cases(request, files_base):
     files = dict(files_base)
     files["app/hirsel.hcfg"] = files["app/hirsel.hcfg"].replace(
