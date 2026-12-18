@@ -38,6 +38,12 @@ use crate::launch_settings as settings;
 fn call_timeout(mut settings: settings::Assignments) -> Result<Duration, String> {
     let field = settings::CALL_TIMEOUT;
     let ms = settings.number(field)?.or(field.default).unwrap();
+    if settings.keys().next() == Some(settings::STACK_RESERVE.key) {
+        return Err(format!(
+            "--set {} is fixed at build time. Pass it to `hirsel build` when building the executable.",
+            settings::STACK_RESERVE.key
+        ));
+    }
     settings.finish()?;
     settings::duration(field, ms)
 }

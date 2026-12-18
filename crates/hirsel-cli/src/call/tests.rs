@@ -733,10 +733,26 @@ fn call_each_refuses_lost_history_without_submitting_more_work() {
 
 #[test]
 fn call_and_mcp_reject_invalid_settings_before_connecting() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("ws://{}/place", listener.local_addr().unwrap());
+    let stack = "build.stack.reserve_bytes=16777216";
+    let build_only = "--set build.stack.reserve_bytes is fixed at build time. Pass it to `hirsel build` when building the executable.";
     for command in ["call", "mcp"] {
         let numeric = "cli.call_timeout_ms requires a u64 in milliseconds";
         let cases: &[(&[&str], &str)] = &[
             (&["cli.call_timeout_ms"], "--set requires KEY=VALUE"),
+            (&[stack], build_only),
+            (&["cli.timeout=10", stack], build_only),
+            (
+                &[stack, "a.unknown=1"],
+                "unknown setting for this command: a.unknown",
+            ),
+            (&[stack, "cli.call_timeout_ms=-1"], numeric),
+            (
+                &[stack, stack],
+                "build.stack.reserve_bytes: repeated setting",
+            ),
             (
                 &["cli.timeout=10"],
                 "unknown setting for this command: cli.timeout",
@@ -758,10 +774,22 @@ fn call_and_mcp_reject_invalid_settings_before_connecting() {
         ];
         for &(values, error) in cases {
             let result = std::process::Command::new(driver())
-                .arg(command)
+                .env("TEST_CREDENTIAL", "aa")
+                .args([
+                    command,
+                    "--url",
+                    &url,
+                    "--credential-env",
+                    "TEST_CREDENTIAL",
+                ])
                 .args(values.iter().flat_map(|&value| ["--set", value]))
                 .output()
                 .unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "{command} {values:?}"
+            );
             let stderr = String::from_utf8_lossy(&result.stderr);
             assert!(
                 !result.status.success() && stderr.contains(error),
@@ -803,6 +831,9 @@ fn call_and_mcp_send_one_deadline_and_report_missing_replies() {
             let (url, peer) = serve_stream_place(Arc::clone(&place), None);
             let mut cmd = Command::new(driver());
             cmd.args([command, "--url", &format!("{url}place?from=test")]);
+            if command == "call" {
+                cmd.args(["--set", "build.place_timeout_ms=7500"]);
+            }
             if let Some(ms) = setting {
                 cmd.args(["--set", &format!("cli.call_timeout_ms={ms}")]);
             }

@@ -67,6 +67,30 @@ fn build_root_budget_refusal_has_a_checked_manifest_edit() {
 }
 
 #[test]
+fn build_preserves_an_explicit_default_stack_reserve() {
+    use crate::launch_settings::{PLACE_TIMEOUT, STACK_RESERVE};
+
+    let bytes = STACK_RESERVE.default.unwrap();
+    let stack = Opt::Setting(format!("{}={bytes}", STACK_RESERVE.key));
+    let timeout = Opt::Setting(format!("{}=7500", PLACE_TIMEOUT.key));
+    let flags = CompilerFlags::read(vec![stack.clone(), timeout], "build").unwrap();
+    assert_eq!(flags.stack_reserve, Some(bytes));
+    assert_eq!(flags.place_timeout, Duration::from_millis(7500));
+    assert_eq!(
+        CompilerFlags::read(vec![], "build").unwrap().stack_reserve,
+        None
+    );
+
+    let error = CompilerFlags::read(vec![stack, Opt::Setting("cli.timeout=10".into())], "build")
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "unknown setting for this command: cli.timeout"
+    );
+}
+
+#[test]
 fn test_timeout_is_accepted_with_eval_and_mixed_backends() {
     for backend in ["eval", "eval,cranelift", "cranelift,eval"] {
         let flags = CompilerFlags::read(
