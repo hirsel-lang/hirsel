@@ -85,6 +85,92 @@ fn test_compiler() -> CompilerIdentity {
 }
 
 #[test]
+fn eval_replay_schema_plan_supplies_store_fields() {
+    use hirsel_core_syntax::{NodeId, NodeKind, ParseMode, Symbols, parse};
+
+    let mut head = super::PackageManifest::mapped(
+        std::path::Path::new("."),
+        hirsel_core_ids::PackageId::v1("app"),
+        vec![("api.hirsel".into(), "api".into())],
+        false,
+        vec![],
+    );
+    head.sources[0].captured = Some(super::CapturedSource {
+        bytes: "fn schema(mut d: store.Declare) -> Result[(), store.Error] { Ok(()) }".into(),
+        name: None,
+        on_disk: false,
+        test: false,
+    });
+    let spec = super::EvalReplaySpec {
+        entry_path: "app@1/api/read".into(),
+        entry_kind: "Query".into(),
+        args_hex: String::new(),
+        caller_issuer: 0,
+        caller_subject_hex: String::new(),
+        history: Some(super::EvalHistory {
+            token: 1,
+            version: 1,
+            at: 0,
+            seed: 0,
+            trace_hex: String::new(),
+        }),
+        event_meta_hex: None,
+        event_meta_error: None,
+    };
+    let (_, _, helper, _) = super::plan_eval_replay(&head, &spec, true).unwrap();
+    let store =
+        std::fs::read_to_string("../../core/programs/store/store-api-migration.hirsel").unwrap();
+    let syntax = |text: &str| {
+        let parsed = parse(text, ParseMode::Source, &mut Symbols::default());
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        parsed.syntax
+    };
+    let store_file = syntax(&store);
+    let declaration = &store_file.tree;
+    let plan = store_file
+        .items()
+        .find(|item| {
+            let node = declaration.node(item.root);
+            node.kind == NodeKind::TypeDecl
+                && declaration.token_text(&store, node.token.unwrap()) == "SchemaPlan"
+        })
+        .expect("Store SchemaPlan");
+    let mut expected = declaration
+        .children(plan.root)
+        .iter()
+        .copied()
+        .filter(|&id| declaration.node(id).kind == NodeKind::Fields)
+        .flat_map(|id| declaration.children(id))
+        .map(|&id| declaration.token_text(&store, declaration.node(id).token.unwrap()))
+        .collect::<Vec<_>>();
+    assert!(!expected.is_empty());
+    expected.sort_unstable();
+
+    let generated = syntax(&helper).tree;
+    let mut plans = generated.nodes.iter().enumerate().filter_map(|(i, node)| {
+        if node.kind != NodeKind::Call {
+            return None;
+        }
+        let (callee, args) = generated.children(NodeId(i as u32)).split_first()?;
+        let name = generated.token_text(&helper, generated.node(*callee).token?);
+        (name == "SchemaPlan").then_some(args)
+    });
+    let mut supplied = plans
+        .next()
+        .expect("replay SchemaPlan")
+        .iter()
+        .map(|&id| {
+            let arg = generated.node(id);
+            assert_eq!(arg.kind, NodeKind::LabelledArgument);
+            generated.token_text(&helper, arg.token.unwrap())
+        })
+        .collect::<Vec<_>>();
+    assert!(plans.next().is_none());
+    supplied.sort_unstable();
+    assert_eq!(supplied, expected);
+}
+
+#[test]
 fn eval_pure_expression_and_module_and_json() {
     let compiler = test_compiler();
     let req = EvalWireRequest {
