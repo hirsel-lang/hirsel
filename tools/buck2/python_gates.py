@@ -409,7 +409,7 @@ def python_gates(out, reads, root):
                                       "HIRSEL_CHECKER_FILES": "//:checker-files-law",
                                       "HIRSEL_GENERATION_PLATFORM": "//:generation-platform-law"},
                            data=["tools/self-hosting/bootstrap.py", "tools/self-hosting/registered_shell.py",
-                                 "tools/tests/checker_custody.py"]
+                                 "tools/tests/checker_custody.py", "tools/tests/generation_platform.py"]
                                 + [f"tools/compiler_cycle/{name}" for name in (
                                     "__init__.py", "cases.py", "cli.py", "errors.py", "producer.py", "runner.py", "seed.py",
                                     "construction.py", "declared.py", "fixtures/e1_construction.graph",

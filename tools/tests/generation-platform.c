@@ -20,6 +20,12 @@ struct facts { unsigned long owner, mode, links, device, inode; };
 struct lease { long handle; struct facts facts; };
 extern const char generation_host[];
 extern long generation_image(char *, long);
+extern long generation_named(const struct bytes *);
+extern void generation_slot(unsigned char *);
+extern void generation_compiler(unsigned char *);
+__attribute__((visibility("hidden"))) const unsigned char generation_compiler_identity[32] = {
+    [0] = 0xfe, [15] = 0x37, [31] = 0xbc
+};
 extern long generation_home(const struct bytes *);
 extern long generation_open(long, const struct bytes *);
 extern long generation_metadata(long, struct facts *);
@@ -43,7 +49,55 @@ static void contention(int collector) {
     assert(flock(collector, LOCK_EX | LOCK_NB) < 0 && errno == EWOULDBLOCK);
 }
 
+static void check_root(const char *path) {
+    long root = generation_home(&(struct bytes){path, strlen(path)});
+    struct facts facts = inspect(root, S_IFDIR);
+    struct stat expected;
+    assert(!stat(path, &expected));
+    assert(facts.inode == expected.st_ino && facts.device == expected.st_dev);
+    assert(!close((int)root));
+}
+
+static void image_facts(const char *path, const char *prefix, const char *denied) {
+    char image[4096];
+    long length = generation_image(image, sizeof(image));
+    assert(length == strlen(path) && !memcmp(path, image, length));
+    assert(generation_named(&(struct bytes){image, length}) == 1);
+    assert(generation_named(&(struct bytes){image, length - 1}) == -EACCES);
+    image[1] ^= 1;
+    assert(generation_named(&(struct bytes){image, length}) == -EACCES);
+    assert(generation_named(NAME("/another (deleted)")) == -EACCES);
+    char *parent = strndup(path, strrchr(path, '/') - path);
+    check_root(*parent ? parent : "/");
+    free(parent);
+    if (*prefix) check_root(prefix);
+    assert(generation_home(&(struct bytes){denied, strlen(denied)}) == -EACCES);
+    assert(generation_home(NAME("")) == -EACCES);
+    unsigned char slot[128], id[32];
+    memset(slot, 0x91, sizeof(slot));
+    memset(id, 0x91, sizeof(id));
+    generation_slot(slot);
+    generation_compiler(id);
+    assert(!memcmp(id, generation_compiler_identity, sizeof(id)));
+    assert(fwrite(slot, 1, sizeof(slot), stdout) == sizeof(slot));
+    if (!strcmp(path, "/devroot/unlink")) {
+        assert(!unlink(path));
+        length = generation_image(image, sizeof(image));
+        assert(length == strlen("/devroot/unlink (deleted)"));
+        assert(generation_named(&(struct bytes){image, length}) == 0);
+        assert(generation_named(NAME("/devroot/unlink")) == -EACCES);
+        int other = open("/devroot/unlink (deleted)", O_CREAT|O_EXCL|O_RDWR, 0600);
+        assert(other >= 0);
+        assert(generation_named(&(struct bytes){image, length}) == 0);
+        assert(!close(other));
+    }
+}
+
 int main(int argc, char **argv) {
+    if (argc == 5 && !strcmp(argv[1], "facts")) {
+        image_facts(argv[2], argv[3], argv[4]);
+        return 0;
+    }
     if (argc == 5) {
         int lease = atoi(argv[1]);
         struct stat expected, actual;

@@ -4,6 +4,13 @@
 .globl generation_host
 .hidden generation_host
 generation_host: .asciz "x86_64-unknown-linux-gnu"
+.Ldeleted: .ascii " (deleted)"
+.Lbin: .ascii "bin/"
+.Llibexec: .ascii "libexec/hirsel/"
+.Ltools: .ascii "toolchains/"
+.Lcompiler_name: .ascii "hirsel"
+.ascii "HIRSEL-REL-TAG\0\1"
+.Lslot: .zero 128
 
 .section .text.generation,"ax",@progbits
 .hidden checker_stat
@@ -25,8 +32,100 @@ generation_image:
     ret
 .size generation_image, .-generation_image
 
-# The checked owner passes the prefix slice selected by generation.admit.
-# Only open the kernel's own physical spelling, even if the image moved.
+# Read the mapped record at call time, including malformed stamped bytes.
+.globl generation_slot
+.hidden generation_slot
+.type generation_slot,@function
+generation_slot:
+    lea rsi, [rip + .Lslot]
+    mov ecx, 16
+    rep movsq
+    ret
+.size generation_slot, .-generation_slot
+
+# The private link supplies exactly the compiler's host identity.
+.hidden generation_compiler_identity
+.globl generation_compiler
+.hidden generation_compiler
+.type generation_compiler,@function
+generation_compiler:
+    lea rsi, [rip + generation_compiler_identity]
+    mov ecx, 4
+    rep movsq
+    ret
+.size generation_compiler, .-generation_compiler
+
+# Reject a stale or substituted spelling before stat. Linux can append
+# " (deleted)" to an image, or the suffix can be part of a live filename.
+.globl generation_named
+.hidden generation_named
+.type generation_named,@function
+generation_named:
+    push rbx
+    sub rsp, 4096 + 288
+    mov rbx, rdi
+    mov rdi, rsp
+    mov esi, 4096
+    call generation_image
+    test rax, rax
+    js .Lnamed_done
+    cmp rax, [rbx + 8]
+    jne .Lnot_image
+    mov rcx, rax
+    mov rdi, rsp
+    mov rsi, [rbx]
+    repe cmpsb
+    jne .Lnot_image
+    cmp rax, 10
+    jb .Lnamed
+    mov byte ptr [rdi], 0
+    sub rdi, 10
+    lea rsi, [rip + .Ldeleted]
+    mov ecx, 10
+    repe cmpsb
+    jne .Lnamed
+    mov rdi, rsp
+    lea rsi, [rsp + 4096]
+    mov eax, 4                  # stat
+    syscall
+    test rax, rax
+    js .Lunnamed
+    lea rdi, [rip + .Limage]
+    lea rsi, [rsp + 4096 + 144]
+    mov eax, 4
+    syscall
+    test rax, rax
+    js .Lnamed_done
+    lea rdi, [rsp + 4096]
+    mov ecx, 2                  # st_dev, st_ino
+    repe cmpsq
+    jne .Lunnamed
+.Lnamed:
+    mov eax, 1
+    jmp .Lnamed_done
+.Lnot_image:
+    mov rax, -13
+    jmp .Lnamed_done
+.Lunnamed:
+    xor eax, eax
+.Lnamed_done:
+    add rsp, 4096 + 288
+    pop rbx
+    ret
+.size generation_named, .-generation_named
+
+# Match only a complete physical prefix. Never open the supplied bytes.
+.macro match_part part, length, miss
+    cmp rcx, \length
+    jb \miss
+    lea rsi, [rip + \part]
+    mov r8, rcx
+    mov ecx, \length
+    repe cmpsb
+    jne \miss
+    lea rcx, [r8 - \length]
+.endm
+
 .globl generation_home
 .hidden generation_home
 .type generation_home,@function
@@ -39,27 +138,65 @@ generation_home:
     call generation_image
     test rax, rax
     js .Lhome_done
-    mov ecx, 5
-.Lslash:
-    test rax, rax
+    mov rdx, [rbx + 8]
+    test rdx, rdx
     jz .Lwrong
-    dec rax
-    cmp byte ptr [rsp + rax], '/'
-    jne .Lslash
-    dec ecx
-    jnz .Lslash
-    test rax, rax
-    jnz .Lprefix
-    inc rax
-.Lprefix:
-    cmp [rbx + 8], rax
+    cmp rdx, rax
+    jae .Lwrong
+    cmp byte ptr [rsp], '/'
     jne .Lwrong
-    mov rcx, rax
     mov rdi, rsp
     mov rsi, [rbx]
+    mov rcx, rdx
     repe cmpsb
     jne .Lwrong
-    mov byte ptr [rdi], 0
+    mov rcx, rax
+    sub rcx, rdx
+    cmp rdx, 1
+    je .Lrelative
+    cmp byte ptr [rdi], '/'
+    jne .Lwrong
+    inc rdi
+    dec rcx
+.Lrelative:
+    mov r9, rdi
+    mov r10, rcx
+    mov al, '/'
+    repne scasb
+    jne .Lprefix                # image parent
+    mov rdi, r9
+    mov rcx, r10
+    match_part .Lbin, 4, .Ltry_libexec
+    jmp .Lleaf
+.Ltry_libexec:
+    mov rdi, r9
+    mov rcx, r10
+    match_part .Llibexec, 15, .Ltry_managed
+.Lleaf:
+    mov al, '/'
+    repne scasb
+    je .Lwrong
+    jmp .Lprefix
+.Ltry_managed:
+    mov rdi, r9
+    mov rcx, r10
+    match_part .Ltools, 11, .Lwrong
+    mov al, '/'
+    repne scasb                 # version tag
+    jne .Lwrong
+    match_part generation_host, 24, .Lwrong
+    cmp rcx, 1
+    jbe .Lwrong
+    scasb
+    jne .Lwrong
+    dec rcx
+    repne scasb                 # archive
+    jne .Lwrong
+    cmp rcx, 6
+    jne .Lwrong
+    match_part .Lcompiler_name, 6, .Lwrong
+.Lprefix:
+    mov byte ptr [rsp + rdx], 0
     mov rdi, -100
     mov rsi, rsp
     mov edx, 0x2b0000            # O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
