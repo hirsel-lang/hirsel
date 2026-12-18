@@ -1,5 +1,6 @@
 """Direct package laws. Supply a pinned producer directory and optionally
 the std directory, P9 binding, P9 digest and frozen std capture digest.
+--publish-plan and --minimum [RECORD] run against the pinned development producer.
 """
 
 from hashlib import sha256
@@ -476,6 +477,87 @@ def exercise(compiler, kit, standard=None):
         client.close()
 
 
+def publication_units(repo):
+    import bootstrap
+
+    sources = repo / "tools/self-hosting"
+    std = repo / "core/std"
+    units = list(bootstrap.guest_producer().units)
+    # Direct needs the library bodies for these two core operations.
+    bytebuf = (repo / "core/core/bytebuf.hirsel").read_bytes()
+    uleb = bytebuf[bytebuf.index(b"fn encode_uleb("):bytebuf.index(b"/// Writes a shortest-form unsigned LEB128")]
+    units.append(("publication_bytes", uleb.replace(b"view_inline(", b"bytebuf.view_inline(")))
+    units.extend(("std." + p.stem.partition("-")[0], p) for p in sorted(std.glob("*.hirsel"))
+                 if p.stem.partition("-")[0] in {"sha256", "zstd", "zstd_encode", "crc32", "flate"})
+    units.extend([("content", repo / "compiler/hirsel-read-source/content.hirsel"),
+                  ("package_archive", repo / "compiler/hirsel-read-source/archive.hirsel"),
+                  ("check", sources / "cli_publish_plan.hirsel")])
+    return units
+
+
+def publication_law():
+    from cli_dev_loop import component
+    from tools.compiler_cycle.build_cache import NativeBuildCache
+
+    repo = Path(__file__).resolve().parents[2]
+    units = [*publication_units(repo), ("main", repo / "tools/self-hosting/cli_publish_plan_laws.hirsel")]
+    files = {path: data.replace(b"local/", b"fixture.test/") for path, data in FILES.items()}
+
+    # packages §1 production files in byte order, default MEM-34 values, two aliases of one library.
+    def field(data):
+        assert len(data) < 128
+        return bytes([len(data)]) + data
+
+    def root(data):
+        domain = b"hirsel.library-root.v1"
+        return sha256(len(domain).to_bytes(8, "little") + domain + len(data).to_bytes(8, "little") + data).digest()
+
+    def header(name):
+        return (b"\x07\0\x06\0" + field(b"fixture.test/" + name) + b"\x01\0\0\0\x09charge-v1"
+                b"\x80\x80\x80\x08\x80\x80\x80\x20\x80\x20\x80\x80\x80\x10")
+
+    leaf = (header(b"math") + b"\0\x01\x0alib.hirsel\x01\x04math" + field(files["lib/lib.hirsel"]) + b"\0\0")
+    with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
+        program = component(cache, "publication-plan", units, (), 16 << 20, Path(tmp) / "plan")
+
+        def run(rows, mode="single"):
+            return subprocess.run([*isolated_command(program), mode], input=capture(rows), env={}, capture_output=True)
+
+        for mode, edge in (("single", b"\x01" + root(leaf)), ("all", b"\x02" + root(leaf) + b"\0\0")):
+            child = field(b"fixture.test/math") + b"\x01" + edge
+            head = (header(b"app") + b"\x02\x06answer" + child + b"\x04same" + child
+                    + b"\x03\x0centry.hirsel\x02\x03app\x05start" + field(files["app/entry.hirsel"])
+                    + b"\x0bmain.hirsel\x01\x04main" + field(files["app/main.hirsel"])
+                    + b"\x0cother.hirsel\x02\x03app\x05start" + field(files["app/other.hirsel"]) + b"\0\0")
+            result = run(files, mode)
+            assert result.returncode == 0 and not result.stderr, result
+            data = result.stdout
+            assert data[:43] == b"HIRSCLOS\x01\x06" + root(head) + b"\x02", data[:43]
+            at = 43
+            for digest, expected in sorted(((root(head), head), (root(leaf), leaf))):
+                assert data[at:at+33] == b"\x06" + digest
+                at += 33
+                size = data[at]
+                at += 1
+                if size >= 128:
+                    assert 0 < data[at] < 128
+                    size = size - 128 + (data[at] << 7)
+                    at += 1
+                assert subprocess.check_output(["zstd", "-qd"], input=data[at:at+size]) == expected
+                at += size
+            assert at == len(data)
+
+        for rows, why in (
+            (FILES, b"local/app@1"),
+            ({**files, "hirsel.lock": b""}, b"frozen member lock mismatch"),
+            ({**files, "lib/lib.hirsel": b"pub fn bad() -> bool { 7u8 }"}, b"lib/lib.hirsel"),
+            ({**files, "app/hirsel.hcfg": files["app/hirsel.hcfg"].replace(b"0.6.0", b"0.5.0")}, b"min_hirsel"),
+        ):
+            refused = run(rows)
+            assert refused.returncode == 2 and not refused.stdout and why in refused.stderr, refused
+        print("checked publication closure, exact and floor roots, four preflight refusals")
+
+
 def minimum_law(record=None):
     import base64
     import json
@@ -518,6 +600,9 @@ def minimum_law(record=None):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--publish-plan"]:
+        publication_law()
+        sys.exit(0)
     if sys.argv[1:2] == ["--minimum"]:
         minimum_law(*sys.argv[2:])
         sys.exit(0)
