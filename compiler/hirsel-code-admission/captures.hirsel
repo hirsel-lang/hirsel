@@ -1,0 +1,144 @@
+// Word reads use the interned slot paths. For caller storage, use the
+// canonical base and all projection steps, excluding the declared type.
+// Two distinct fields behind the same argument must stay distinct.
+fn word_ids(raw: Bytes, b: LocalBody, p: Places, mut d: Debit) -> Result[List[u64], AdmissionError] {
+    charge(mut d, list.len(b.addresses)*8)?
+    let mut ids = zeros(list.len(b.addresses))
+    let held = d.decoded
+    let mut names: Map[Bytes, u64] = map.new()
+    for i in 0u64 .. list.len(b.addresses) {
+        if let Some(node) = p.addresses[i].node {
+            ids[i] = node
+            continue
+        }
+        let a = view b.addresses[i]
+        let key = list.slice(raw, a.start, a.place_at)
+        if let Some(id) = map.get(names, key) {
+            ids[i] = id
+        } else {
+            charge(mut d, 40+list.len(key))?
+            let id = list.len(p.paths)+i
+            map.insert(mut names, clone(key), id)
+            ids[i] = id
+        }
+    }
+    d.decoded = held
+    Ok(take ids)
+}
+
+fn captured_word(raw: Bytes, b: LocalBody, p: Places, a: u64) -> bool {
+    let place = view p.addresses[a]
+    if place.storage != ViewStorage || place.holder { return false }
+    let at = b.addresses[a].place_at
+    raw[at] == 0 && raw[at+1] == 1
+}
+
+fn freeze_word(mut flags: Bytes, id: u64) -> bool {
+    if flags[id] != 0 { return false }
+    flags[id] = 1
+    true
+}
+
+// The address index is temporary. Keep the counted readers only if
+// two reads could share a node, and the capture bits only for views.
+fn index_words(raw: Bytes, m: Module, b: LocalBody, mut p: Places, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    let mut active = false
+    let mut reads = 0u64
+    for inst in b.instructions {
+        if inst.opcode != 12 && inst.opcode != 22 && inst.opcode != 44 { continue }
+        let r = view inst.operands.refs
+        let a: u64 = int.widen(r[1].id)
+        if captured_word(raw, b, p, a) { active = true }
+        if inst.opcode == 12 && p.addresses[a].holder && counted_node(raw, m, b, r[0].id) { reads += 1 }
+    }
+    if !active && reads < 2 { return Ok(()) }
+    let ids = word_ids(raw, b, p, mut d)?
+    if reads >= 2 {
+        charge(mut d, reads*24)?
+        let mut readers: List[HolderRead] = list.with_capacity(reads)
+        for inst in b.instructions {
+            if inst.opcode != 12 { continue }
+            let r = view inst.operands.refs
+            let a: u64 = int.widen(r[1].id)
+            if !p.addresses[a].holder || !counted_node(raw, m, b, r[0].id) { continue }
+            let v: u64 = int.widen(r[0].id)
+            let pt: u64 = int.widen(b.values[v].refs[0].id)
+            list.push(mut readers, HolderRead(value: v, word: ids[a], layout: m.tables.pointees[pt].refs[0].id))
+        }
+        p.readers = take readers
+    }
+    if active { p.captures = capture_words(raw, m, b, p, ids, f, mut d)? }
+    d.decoded -= list.len(ids)*8
+    Ok(())
+}
+
+// Read-only permission belongs to the captured pointer even if the
+// environment is mutable. It follows all definitions and spilled
+// words, independent of block order.
+fn capture_words(raw: Bytes, m: Module, b: LocalBody, p: Places, ids: List[u64], f: u64, mut d: Debit) -> Result[Bytes, AdmissionError] {
+    charge(mut d, list.len(b.values))?
+    let mut pointers = filled(list.len(b.values), 0)
+    let held = d.decoded
+    let count = list.len(p.paths)+list.len(b.addresses)
+    charge(mut d, count)?
+    let mut spilled = filled(count, 0)
+    let mut changed = true
+    while changed {
+        changed = false
+        for inst in b.instructions {
+            let r = view inst.operands.refs
+            let t = inst.opcode
+            if t == 12 || t == 18 {
+                let v: u64 = int.widen(r[0].id)
+                if b.lanes[v] != 12 || pointers[v] != 0 { continue }
+                let a: u64 = int.widen(r[1].id)
+                let place = view p.addresses[a]
+                if t == 12 && place.holder { continue }
+                let mut frozen = t == 12 && (captured_word(raw, b, p, a) || spilled[ids[a]] != 0)
+                if let Some(base) = place.base {
+                    if pointers[int.widen(base)] != 0 { frozen = true }
+                }
+                if frozen {
+                    pointers[v] = 1
+                    changed = true
+                }
+            } else if t == 13 {
+                if pointers[int.widen(r[1].id)] != 0 && freeze_word(mut spilled, ids[int.widen(r[0].id)]) {
+                    changed = true
+                }
+            } else if t == 22 || t == 44 {
+                let a: u64 = int.widen(r[1].id)
+                if (captured_word(raw, b, p, a) || spilled[ids[a]] != 0) && freeze_word(mut spilled, ids[int.widen(r[0].id)]) {
+                    changed = true
+                }
+            }
+        }
+        for edge in b.edges {
+            let r = view edge.refs
+            let params = view b.blocks[int.widen(r[0].id)].params.refs
+            if list.len(r) != list.len(params)+1 { continue }
+            for i in 0u64 .. list.len(params) {
+                if pointers[int.widen(r[i+1].id)] != 0 && freeze_word(mut pointers, int.widen(params[i].id)) {
+                    changed = true
+                }
+            }
+        }
+    }
+    for inst in b.instructions {
+        if inst.opcode != 17 { continue }
+        let c = view b.calls[int.widen(inst.operands.refs[0].id)]
+        let sig = call_sig(m, c)
+        let first = c.args + if option.is_some(sig.dest) { 1u64 } else { 0u64 }
+        let skip = if raw[c.row.start] == 4 { 1u64 } else { 0u64 }
+        for i in first .. c.results.start {
+            let arg = view c.row.refs[i]
+            if arg.kind != ValueRef || pointers[int.widen(arg.id)] == 0 { continue }
+            let param = view sig.params[i-first+skip]
+            if param.mode != 3 || param.loan != 1 {
+                return Error(InvalidCoreIr("f\(f): v\(arg.id): a mutable argument through a read-only capture"))
+            }
+        }
+    }
+    d.decoded = held
+    Ok(take pointers)
+}
