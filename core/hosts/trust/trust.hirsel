@@ -6,8 +6,8 @@
 // SSL_CERT_FILE / SSL_CERT_DIR override suppresses default OS paths with no
 // fallback.
 //
-// Generic `A` holds the opaque immutable `std.x509_key.AnchorSet` built once
-// by `anchors_from_der` / `anchors_from_pem`.
+// Anchor parsing and validation delegate to `std.x509_key` (`AnchorSet`,
+// `anchors_from_pem`, `anchors_from_der_parsable`, `verify_chain`).
 
 pub const MAX_CERT_DER: u64 = 65535
 
@@ -36,28 +36,28 @@ pub type LoadPlan {
     dirs: List[String],
 }
 
-pub type SystemRoots[A] {
-    anchors: A,
+pub type SystemRoots {
+    anchors: std.x509_key.AnchorSet,
     loaded: u64,
     skipped: u64,
     io_errors: u64,
 }
 
-pub type PinnedRoots[A] {
-    anchors: A,
+pub type PinnedRoots {
+    anchors: std.x509_key.AnchorSet,
     digest: Inline[u8, 32],
 }
 
-pub type CacheEntry[A] {
+pub type CacheEntry {
     pem: Bytes,
     digest: Inline[u8, 32],
-    anchors: A,
+    anchors: std.x509_key.AnchorSet,
     size: u64,
 }
 
-pub type RootCache[A] {
-    system: Option[SystemRoots[A]],
-    custom: List[CacheEntry[A]],
+pub type RootCache {
+    system: Option[SystemRoots],
+    custom: List[CacheEntry],
     limit: u64,
     used: u64,
     refused: u64,
@@ -156,10 +156,10 @@ fn line_end(data: Bytes, start: u64, n: u64) -> (u64, u64) noalloc {
     }
 }
 
-/// Parses RFC 7468 CERTIFICATE blocks for a system trust store. Unparsable PEM
-/// envelopes, non-CERTIFICATE labels, oversized blocks and invalid DER framing
-/// are skipped and counted in `skipped`. Duplicate DER certificates are ignored
-/// without incrementing `skipped`.
+/// Extracts RFC 7468 CERTIFICATE DER blocks for cross-file deduplication.
+/// Unparsable PEM envelopes, non-CERTIFICATE labels and oversized blocks are
+/// skipped and counted in `skipped`. Authoritative X.509 anchor validation runs
+/// once via `std.x509_key.anchors_from_der_parsable`.
 pub fn parse_system_pem(
     bundle: Bytes,
     mut skipped: u64,
@@ -202,10 +202,6 @@ pub fn parse_system_pem(
             skipped += 1
             continue
         }
-        let Some(_) = std.x509_key.spki_range(der) else {
-            skipped += 1
-            continue
-        }
         let id = sha256.hash(der)
         if let Some(_) = map.get(seen_der, id) {
             continue
@@ -213,34 +209,6 @@ pub fn parse_system_pem(
         map.insert(mut seen_der, id, ())
         list.push(mut out, take der)
     }
-}
-
-/// Parses custom Roots(PEM) fail-closed. Refuses empty input, malformed PEM,
-/// any non-CERTIFICATE label, oversized certificates and invalid DER framing.
-/// Returns the DER certificates and the SHA-256 digest of the raw PEM bytes.
-pub fn parse_custom_pem(bundle: Bytes) -> Result[(List[Bytes], Inline[u8, 32]), TrustError] {
-    let digest = sha256.hash(bundle)
-    let mut reader = std.pem.reader(clone(bundle))
-    let mut out: List[Bytes] = list.new()
-    loop {
-        let block = match std.pem.next(mut reader, MAX_CERT_DER) {
-            Ok(Some(take b)) => take b,
-            Ok(None) => break,
-            Error(_) => return Error(InvalidRoots),
-        }
-        let std.pem.Block(label, der: take der) = take block
-        let std.pem.Certificate = label else {
-            return Error(InvalidRoots)
-        }
-        let Some(_) = std.x509_key.spki_range(der) else {
-            return Error(InvalidRoots)
-        }
-        list.push(mut out, take der)
-    }
-    if list.len(out) == 0 {
-        return Error(InvalidRoots)
-    }
-    Ok((take out, digest))
 }
 
 fn ingest_file(
@@ -321,12 +289,11 @@ fn ingest_dir(
     }
 }
 
-pub fn load_system[A](
+pub fn load_system(
     plan: LoadPlan,
     read_file: scoped fn(String) -> ReadOutcome,
     list_dir: scoped fn(String) -> DirOutcome,
-    build_anchors: scoped fn(take List[Bytes]) -> A,
-) -> SystemRoots[A] {
+) -> SystemRoots {
     let mut seen_files: Map[FileId, ()] = map.new()
     let mut seen_der: Map[Inline[u8, 32], ()] = map.new()
     let mut out: List[Bytes] = list.new()
@@ -394,24 +361,28 @@ pub fn load_system[A](
             }
         }
     }
-    let loaded = list.len(out)
-    SystemRoots(anchors: build_anchors(take out), loaded, skipped, io_errors)
+    let (take anchors, der_skipped) = std.x509_key.anchors_from_der_parsable(out)
+    let loaded = std.x509_key.anchor_count(anchors)
+    SystemRoots(anchors: take anchors, loaded, skipped: skipped + der_skipped, io_errors)
 }
 
-pub fn load_custom[A](
-    pem: Bytes,
-    build_anchors: scoped fn(take List[Bytes]) -> Result[A, TrustError],
-) -> Result[PinnedRoots[A], TrustError] {
-    let (take ders, digest) = parse_custom_pem(pem)?
-    let anchors = build_anchors(take ders)?
+/// Parses custom Roots(PEM) fail-closed via `std.x509_key.anchors_from_pem`.
+/// Rejects empty bundles (zero parsed anchors) and returns the raw PEM SHA-256
+/// digest pin for `TlsTrust::Roots`.
+pub fn load_custom(pem: Bytes) -> Result[PinnedRoots, TrustError] {
+    let digest = sha256.hash(pem)
+    let anchors = std.x509_key.anchors_from_pem(pem) ?=> |_| InvalidRoots
+    if std.x509_key.anchor_count(anchors) == 0 {
+        return Error(InvalidRoots)
+    }
     Ok(PinnedRoots(anchors: take anchors, digest))
 }
 
-pub fn cache_new[A](limit: u64) -> RootCache[A] {
+pub fn cache_new(limit: u64) -> RootCache {
     RootCache(system: None, custom: list.new(), limit, used: 0, refused: 0)
 }
 
-pub fn cache_find_custom[A](cache: RootCache[A], pem: Bytes) -> Option[u64] noalloc {
+pub fn cache_find_custom(cache: RootCache, pem: Bytes) -> Option[u64] noalloc {
     let n = list.len(cache.custom)
     for i in 0u64 .. n {
         if cache.custom[i].pem == pem {
@@ -421,11 +392,11 @@ pub fn cache_find_custom[A](cache: RootCache[A], pem: Bytes) -> Option[u64] noal
     None
 }
 
-pub fn cache_remember_custom[A](
-    mut cache: RootCache[A],
+pub fn cache_remember_custom(
+    mut cache: RootCache,
     take pem: Bytes,
     digest: Inline[u8, 32],
-    take anchors: A,
+    take anchors: std.x509_key.AnchorSet,
     size: u64,
 ) -> bool {
     if let Some(_) = cache_find_custom(cache, pem) {
@@ -461,26 +432,35 @@ pub fn unix_ms_to_cf_seconds(now_ms: u64) -> f64 noalloc {
     secs - UNIX_TO_CF_SECONDS
 }
 
-/// Runs `verify` against an explicit Unix-ms timestamp (no ambient clock read).
-pub fn verify_at[A](
+/// Verifies `chain` against an explicit Unix-ms timestamp (no ambient clock read).
+pub fn verify_at(
     chain: List[Bytes],
-    anchors: A,
+    anchors: std.x509_key.AnchorSet,
     purpose: std.x509_key.ChainPurpose,
     now_ms: u64,
-    verify: scoped fn(List[Bytes], A, std.x509_key.ChainPurpose, u64) -> Result[(), CertFailure],
 ) -> Result[(), CertFailure] {
-    verify(chain, anchors, purpose, now_ms)
+    std.x509_key.verify_chain(chain, anchors, purpose, now_ms)
 }
 
-/// Reads the granted/simulated runtime clock and delegates to `verify`.
-pub fn verify_with_clock[A](
+/// Reads the granted/simulated runtime clock and verifies `chain`.
+pub fn verify_with_clock(
     chain: List[Bytes],
-    anchors: A,
+    anchors: std.x509_key.AnchorSet,
     purpose: std.x509_key.ChainPurpose,
     c: Clock,
-    verify: scoped fn(List[Bytes], A, std.x509_key.ChainPurpose, u64) -> Result[(), CertFailure],
 ) -> Result[(), CertFailure] {
-    verify(chain, anchors, purpose, host.wall_ms(c))
+    std.x509_key.verify_chain(chain, anchors, purpose, host.wall_ms(c))
+}
+
+/// Maps `verify_with_clock` success to `tls.VerifiedCertificate`.
+pub fn verify_validation(
+    chain: List[Bytes],
+    anchors: std.x509_key.AnchorSet,
+    purpose: std.x509_key.ChainPurpose,
+    c: Clock,
+) -> Result[tls.Validation, CertFailure] {
+    verify_with_clock(chain, anchors, purpose, c)?
+    Ok(tls.VerifiedCertificate)
 }
 
 /// Maps `hs_trust_apple_evaluate` return codes to `CertFailure`.

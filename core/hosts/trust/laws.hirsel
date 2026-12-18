@@ -26,10 +26,6 @@ fn ed_ca() -> Bytes {
     )
 }
 
-fn identity_anchors(take ders: List[Bytes]) -> List[Bytes] {
-    take ders
-}
-
 @test
 fn platform_contract_paths() {
     let Ok(linux) = system_paths_for(target.Linux) else {
@@ -99,12 +95,23 @@ fn system_roots_skip_bad_and_dedup_inodes() {
             assert(dir == "/d")
             Entries([".", "..", "link.0", "fifo", "dangling", "err"])
         },
-        identity_anchors,
     )
     assert(reads == 5)
-    assert(roots.loaded == 1)
+    assert(roots.loaded == 1 && std.x509_key.anchor_count(roots.anchors) == 1)
     assert(roots.skipped == 3)
     assert(roots.io_errors == 1)
+
+    let chain: List[Bytes] = [ed_leaf()]
+    let Ok(
+        (),
+    ) = verify_at(
+        chain,
+        roots.anchors,
+        std.x509_key.ServerName("alpha.test"),
+        1798761600000u64,
+    ) else {
+        fail("loaded system AnchorSet failed to verify valid chain")
+    }
 }
 
 @test
@@ -127,7 +134,6 @@ fn default_stops_at_first_existing_file_and_falls_to_dir_only_when_missing() {
             dir_called = true
             NotFound
         },
-        identity_anchors,
     )
     assert(!dir_called && r1.loaded == 0 && r1.skipped == 0 && r1.io_errors == 0)
 
@@ -146,7 +152,6 @@ fn default_stops_at_first_existing_file_and_falls_to_dir_only_when_missing() {
             }
             fail("must not scan second default dir")
         },
-        identity_anchors,
     )
     assert(r2.loaded == 1)
 }
@@ -154,12 +159,12 @@ fn default_stops_at_first_existing_file_and_falls_to_dir_only_when_missing() {
 @test
 fn custom_roots_fail_closed_and_pin_digest() {
     let ca_pem = to_pem(ed_ca())
-    let Ok((ders, digest)) = parse_custom_pem(ca_pem) else {
+    let Ok(pinned) = load_custom(ca_pem) else {
         fail("valid custom PEM failed")
     }
-    assert(list.len(ders) == 1 && ders[0] == ed_ca())
+    assert(std.x509_key.anchor_count(pinned.anchors) == 1)
     let want = decode(b"2e1f8afb791f59e1ba23deb58433fef1b15d67121034aaf671870a9f7c08a898")
-    assert(bytebuf.view_inline(digest, 0, 32) == want)
+    assert(bytebuf.view_inline(pinned.digest, 0, 32) == want)
 
     for bad in [
         b"",
@@ -169,14 +174,14 @@ fn custom_roots_fail_closed_and_pin_digest() {
         b"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n",
         b"-----BEGIN CERTIFICATE-----\nAAEC\n-----END CERTIFICATE-----\n",
     ] {
-        let Error(InvalidRoots) = parse_custom_pem(bad) else {
+        let Error(InvalidRoots) = load_custom(bad) else {
             fail("invalid custom PEM accepted")
         }
     }
 }
 
 @test
-fn injected_clock_and_verify_chain() {
+fn injected_clock_and_verify_chain_boundaries() {
     let Error(Unavailable) = check_wall_ms(None) else {
         fail("None must fail")
     }
@@ -188,55 +193,64 @@ fn injected_clock_and_verify_chain() {
     }
     assert(float.eq(unix_ms_to_cf_seconds(978307200000u64), 0.0))
 
-    let (c, hand0) = provide.clock(0, 1798761600000u64)
+    let Ok(pinned) = load_custom(to_pem(ed_ca())) else {
+        fail("load_custom failed")
+    }
+    let (c, hand0) = provide.clock(0, 1795289194000u64)
     let mut hand = hand0
     let chain: List[Bytes] = [ed_leaf()]
-    let roots: List[Bytes] = [ed_ca()]
     let purpose: std.x509_key.ChainPurpose = std.x509_key.ServerName("alpha.test")
 
-    let Ok(()) = verify_with_clock(chain, roots, purpose, c, std.x509_key.verify_chain) else {
-        fail("valid chain failed")
+    // Exact notBefore second (inclusive) -> VerifiedCertificate.
+    let Ok(tls.VerifiedCertificate) = verify_validation(chain, pinned.anchors, purpose, c) else {
+        fail("expected ok at exact notBefore")
     }
-    clock.set_wall(mut hand, 1795289193000u64)
-    let Error(
-        NotYetValid,
-    ) = verify_with_clock(chain, roots, purpose, c, std.x509_key.verify_chain) else {
+    // 1 ms before notBefore (floors to notBefore - 1s) -> NotYetValid.
+    clock.set_wall(mut hand, 1795289193999u64)
+    let Error(NotYetValid) = verify_with_clock(chain, pinned.anchors, purpose, c) else {
         fail("expected NotYetValid before notBefore")
     }
+    // 999 ms into notAfter second (floors to notAfter, inclusive) -> Ok.
+    clock.set_wall(mut hand, 4948889194999u64)
+    let Ok(()) = verify_with_clock(chain, pinned.anchors, purpose, c) else {
+        fail("expected ok at notAfter + 999ms")
+    }
+    // 1000 ms past notAfter (floors to notAfter + 1s) -> Expired.
     clock.set_wall(mut hand, 4948889195000u64)
-    let Error(
-        Expired,
-    ) = verify_with_clock(chain, roots, purpose, c, std.x509_key.verify_chain) else {
-        fail("expected Expired after notAfter")
+    let Error(Expired) = verify_with_clock(chain, pinned.anchors, purpose, c) else {
+        fail("expected Expired at notAfter + 1s")
     }
     clock.set_wall(mut hand, 1798761600000u64)
     let Error(
         NameMismatch,
-    ) = verify_with_clock(
-        chain,
-        roots,
-        std.x509_key.ServerName("beta.test"),
-        c,
-        std.x509_key.verify_chain,
-    ) else {
+    ) = verify_with_clock(chain, pinned.anchors, std.x509_key.ServerName("beta.test"), c) else {
         fail("expected NameMismatch")
     }
-    let empty: List[Bytes] = list.new()
-    let Error(
-        UnknownIssuer,
-    ) = verify_with_clock(chain, empty, purpose, c, std.x509_key.verify_chain) else {
+    let Ok(empty) = std.x509_key.anchors_from_der([]) else {
+        fail("empty anchors_from_der failed")
+    }
+    let Error(UnknownIssuer) = verify_with_clock(chain, empty, purpose, c) else {
         fail("expected UnknownIssuer on missing root")
     }
 }
 
 @test
 fn cache_budget_and_apple_mapping() {
-    let mut cache: RootCache[u64] = cache_new(100)
-    let d = sha256.hash(b"pem1")
-    assert(cache_remember_custom(mut cache, b"pem1", d, 1u64, 60))
-    assert(cache_find_custom(cache, b"pem1") == Some(0u64))
-    assert(cache_remember_custom(mut cache, b"pem1", d, 2u64, 60))
-    assert(!cache_remember_custom(mut cache, b"pem2", d, 3u64, 50))
+    let ca_pem = to_pem(ed_ca())
+    let Ok(PinnedRoots(anchors: take a1, digest: d1)) = load_custom(ca_pem) else {
+        fail("load_custom a1")
+    }
+    let Ok(PinnedRoots(anchors: take a2, digest: d2)) = load_custom(ca_pem) else {
+        fail("load_custom a2")
+    }
+    let Ok(PinnedRoots(anchors: take a3, digest: d3)) = load_custom(ca_pem) else {
+        fail("load_custom a3")
+    }
+    let mut cache = cache_new(100)
+    assert(cache_remember_custom(mut cache, clone(ca_pem), d1, take a1, 60))
+    assert(cache_find_custom(cache, ca_pem) == Some(0u64))
+    assert(cache_remember_custom(mut cache, clone(ca_pem), d2, take a2, 60))
+    assert(!cache_remember_custom(mut cache, b"pem2", d3, take a3, 50))
     assert(cache.refused == 1 && cache.used == 60 && list.len(cache.custom) == 1)
 
     let None = apple_failure(0) else {
