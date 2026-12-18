@@ -1,0 +1,186 @@
+fn lost_peer(platform: Platform, code: i64) -> bool noalloc {
+    if platform == Darwin {
+        return code == 53 || code == 54 || code == 100
+    }
+    match code {
+        1 | 64 | 71 | 92 | 95 | 100 | 101 | 103 | 104 | 112 | 113 => true,
+        _ => false,
+    }
+}
+
+fn accept_error(platform: Platform, code: i64) -> NetError noalloc {
+    if code == 12
+        || code == 23
+        || code == 24
+        || (platform == Darwin && code == 55)
+        || (platform == Linux && code == 105) {
+        return Exhausted
+    }
+    net_error(platform, code)
+}
+
+type Accepted[O, C, A] {
+    owner: O,
+    charge: C,
+    address: A,
+}
+
+// Reserve before dequeue. The peer must stay in the listen queue if the
+// process cannot fund its buffers, and no reservation survives an empty queue.
+fn take_peer[L, O, C, A](
+    listener: Registered[L],
+    deadline: u64,
+    fund: scoped fn() -> Result[C, NetError],
+    refund: scoped fn(take C),
+    accept: scoped fn(L) -> Result[(O, A), i64],
+    apply: scoped fn(O) -> Result[(), NetError],
+    close: scoped fn(take O),
+    arm: scoped fn(u64, u8) -> u64,
+    park: scoped fn(u64, u64) -> u8 waits,
+    disarm: scoped fn(u64),
+) -> Result[Accepted[O, C, A], NetError] waits {
+    let mut retries = 0u32
+    let mut token = 0u64
+    let mut reason = 0u8
+    let platform = listener.platform
+    loop {
+        let reservation = match fund() {
+            Ok(take charge) => take charge,
+            Error(e) => {
+                if token != 0 {
+                    disarm(token)
+                }
+                return Error(e)
+            },
+        }
+        match accept(listener.owner) {
+            Error(code) => {
+                refund(take reservation)
+                if code == 4 {
+                    continue
+                }
+                if would_block(platform, -code) {
+                    if reason == 2 {
+                        return Error(TimedOut)
+                    }
+                    if reason == 3 {
+                        return Error(Aborted)
+                    }
+                    if token == 0 {
+                        token = arm(listener.tag, 1)
+                        if token == 0 {
+                            return Error(Aborted)
+                        }
+                        continue
+                    }
+                    reason = park(token, deadline)
+                    token = 0
+                    if reason != 0 && reason != 2 && reason != 3 {
+                        return Error(Aborted)
+                    }
+                    continue
+                }
+                if lost_peer(platform, code) && retries < 1024 {
+                    retries += 1
+                    continue
+                }
+                if token != 0 {
+                    disarm(token)
+                }
+                return Error(accept_error(platform, code))
+            },
+            Ok((take owner, take address)) => {
+                if let Error(e) = apply(owner) {
+                    close(take owner)
+                    refund(take reservation)
+                    if let Other(code) = e {
+                        if code != net.OPTION_UNSUPPORTED && retries < 1024 {
+                            retries += 1
+                            continue
+                        }
+                    }
+                    if token != 0 {
+                        disarm(token)
+                    }
+                    return Error(e)
+                }
+                if token != 0 {
+                    disarm(token)
+                }
+                return Ok(Accepted(
+                    owner: take owner,
+                    charge: take reservation,
+                    address: take address,
+                ))
+            },
+        }
+    }
+}
+
+type Listening[O] {
+    live: Registered[O],
+    options: TcpOptions,
+    address: Addr,
+}
+
+fn open_listener[O](
+    mut unit: NetUnit,
+    grant: GrantRef,
+    take options: TcpOptions,
+    recording: bool,
+    address: Addr,
+    backlog: u16,
+    open: scoped fn(bool, TcpOptions) -> Result[O, NetError],
+    seed: scoped fn() -> u64,
+    bind_one: scoped fn(O, Addr) -> Result[(), NetError],
+    listen: scoped fn(O, u16) -> Result[Addr, NetError],
+    watch: scoped fn(O, u64) -> i64,
+    close: scoped fn(take O),
+) -> Result[Listening[O], NetError] {
+    if !present(unit, grant) {
+        return Error(Denied)
+    }
+    check_tcp(unit.grants[grant.ordinal], options, recording)?
+    if preflight(unit.grants[grant.ordinal].rules, Listen, address) != Permit {
+        return Error(Denied)
+    }
+    let Some(tag) = reserve_tag(mut unit.sockets) else {
+        return Error(Exhausted)
+    }
+    let owner = match open(ipv6(address.ip), options) {
+        Ok(take socket) => take socket,
+        Error(e) => {
+            let _ = release_tag(mut unit.sockets, tag)
+            return Error(e)
+        },
+    }
+    let bound = {
+        let issue: scoped fn(
+            Addr,
+        ) -> Result[(), NetError] = fn(peer: Addr) -> Result[(), NetError] {
+            bind_one(owner, peer)
+        }
+        bind_address(unit.grants[grant.ordinal], Listen, address, seed, issue)
+    }
+    let result = match bound {
+        Ok(()) => listen(owner, backlog),
+        Error(e) => Error(e),
+    }
+    let failure = match result {
+        Error(e) => e,
+        Ok(local) => {
+            let rc = watch(owner, tag)
+            if rc == 0 {
+                return Ok(Listening(
+                    live: Registered(platform: Linux, owner: take owner, tag),
+                    options: take options,
+                    address: local,
+                ))
+            }
+            net_error(Linux, -rc)
+        },
+    }
+    close(take owner)
+    let _ = release_tag(mut unit.sockets, tag)
+    Error(failure)
+}

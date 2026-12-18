@@ -1,0 +1,269 @@
+const RECV_BYTES: u8 = 0
+
+const SEND_BYTES: u8 = 1
+
+const NODELAY: u8 = 2
+
+const KEEPALIVE: u8 = 3
+
+const KEEP_INTERVAL: u8 = 4
+
+const KEEP_COUNT: u8 = 5
+
+const LOWAT: u8 = 6
+
+const KEEP_IDLE: u8 = 7
+
+const QUICK_ACK: u8 = 8
+
+const USER_TIMEOUT: u8 = 9
+
+const BUSY_POLL: u8 = 10
+
+type TcpBudget: key {
+    recv_default: u64,
+    send_default: u64,
+    busy_poll_us: u32,
+    hardware: bool,
+}
+
+fn tcp_charge(
+    opts: TcpOptions,
+    budget: TcpBudget,
+    platform: Platform,
+) -> Result[u64, NetError] noalloc {
+    let recv = if opts.recv_bytes == 0 {
+        budget.recv_default
+    } else {
+        int.widen(opts.recv_bytes)
+    }
+    let send = if opts.send_bytes == 0 {
+        budget.send_default
+    } else {
+        int.widen(opts.send_bytes)
+    }
+    if recv > 0xffffffffffffffffu64 - send
+        || recv + send == 0
+        || opts.busy_poll_us > budget.busy_poll_us {
+        return Error(Exhausted)
+    }
+    if let Some(s) = opts.stamps {
+        if s.domain == Hardware && !budget.hardware {
+            return Error(Exhausted)
+        }
+        if platform == Darwin {
+            return Error(Other(net.OPTION_UNSUPPORTED))
+        }
+    }
+    Ok(recv + send)
+}
+
+fn setting_error(platform: Platform, option: u8, code: i64) -> NetError noalloc {
+    if option == RECV_BYTES || option == SEND_BYTES || (option == BUSY_POLL && code == 1) {
+        return Exhausted
+    }
+    if option == LOWAT || option >= QUICK_ACK {
+        if (platform == Linux && (code == 92 || code == 95))
+            || (platform == Darwin && (code == 42 || code == 102)) {
+            return Other(net.OPTION_UNSUPPORTED)
+        }
+    }
+    Other(int.narrow(code))
+}
+
+fn configure(
+    platform: Platform,
+    option: u8,
+    value: u32,
+    set: scoped fn(u8, u32) -> i64,
+) -> Result[(), NetError] {
+    if platform == Darwin && option >= QUICK_ACK {
+        return Error(Other(net.OPTION_UNSUPPORTED))
+    }
+    let mut rc = set(option, value)
+    while rc == -4 {
+        rc = set(option, value)
+    }
+    if rc < 0 {
+        return Error(setting_error(platform, option, -rc))
+    }
+    Ok(())
+}
+
+fn readback(platform: Platform, option: u8, get: scoped fn(u8) -> i64) -> Result[u32, NetError] {
+    if platform == Darwin && option >= QUICK_ACK {
+        return Ok(0)
+    }
+    let mut rc = get(option)
+    while rc == -4 {
+        rc = get(option)
+    }
+    if rc < 0 {
+        if option == RECV_BYTES || option == SEND_BYTES {
+            return Error(Other(int.narrow(-rc)))
+        }
+        return Error(setting_error(platform, option, -rc))
+    }
+    if rc > 0x7fffffff && (option != LOWAT || rc == 0xffffffff) {
+        return Ok(0)
+    }
+    Ok(int.narrow(rc))
+}
+
+fn capacity_setting(
+    platform: Platform,
+    option: u8,
+    requested: u32,
+    set: scoped fn(u8, u32) -> i64,
+    get: scoped fn(u8) -> i64,
+) -> Result[(), NetError] {
+    if requested == 0 {
+        return Ok(())
+    }
+    configure(platform, option, requested, set)?
+    let Ok(value) = readback(platform, option, get) else {
+        return Error(Exhausted)
+    }
+    let scale = if option != BUSY_POLL && platform == Linux {
+        2u64
+    } else {
+        1u64
+    }
+    if (int.widen(value) : u64) < scale * (int.widen(requested) : u64) {
+        return Error(Exhausted)
+    }
+    Ok(())
+}
+
+fn keepalive(
+    platform: Platform,
+    value: Option[TcpKeepalive],
+    set: scoped fn(u8, u32) -> i64,
+) -> Result[(), NetError] {
+    let Some(k) = value else {
+        return configure(platform, KEEPALIVE, 0, set)
+    }
+    configure(platform, KEEP_IDLE, k.idle_s, set)?
+    configure(platform, KEEP_INTERVAL, k.interval_s, set)?
+    configure(platform, KEEP_COUNT, k.count, set)?
+    configure(platform, KEEPALIVE, 1, set)
+}
+
+fn apply_tcp(
+    platform: Platform,
+    opts: TcpOptions,
+    accepted: bool,
+    set: scoped fn(u8, u32) -> i64,
+    get: scoped fn(u8) -> i64,
+) -> Result[(), NetError] {
+    capacity_setting(platform, RECV_BYTES, opts.recv_bytes, set, get)?
+    capacity_setting(platform, SEND_BYTES, opts.send_bytes, set, get)?
+    configure(
+        platform,
+        NODELAY,
+        if opts.nodelay {
+            1
+        } else {
+            0
+        },
+        set,
+    )?
+    if accepted || opts.keepalive != None {
+        keepalive(platform, opts.keepalive, set)?
+    }
+    if opts.user_timeout_ms != 0 {
+        configure(platform, USER_TIMEOUT, opts.user_timeout_ms, set)?
+    }
+    if accepted || opts.notsent_lowat != 0 {
+        configure(platform, LOWAT, opts.notsent_lowat, set)?
+    }
+    if opts.quick_ack {
+        configure(platform, QUICK_ACK, 1, set)?
+    }
+    capacity_setting(platform, BUSY_POLL, opts.busy_poll_us, set, get)
+}
+
+fn live_update(
+    platform: Platform,
+    mut stored: TcpOptions,
+    change: TcpOptionUpdate,
+    set: scoped fn(u8, u32) -> i64,
+) -> Result[(), NetError] {
+    match change {
+        Nodelay(on) => {
+            configure(
+                platform,
+                NODELAY,
+                if on {
+                    1
+                } else {
+                    0
+                },
+                set,
+            )?
+            stored.nodelay = on
+        },
+        Keepalive(value) => {
+            if !valid_keepalive(value) {
+                return Error(Other(22))
+            }
+            keepalive(platform, value, set)?
+            stored.keepalive = value
+        },
+        UserTimeoutMs(n) => {
+            if n > MAX_SOCKET_VALUE {
+                return Error(Other(22))
+            }
+            if platform == Linux || n != 0 {
+                configure(platform, USER_TIMEOUT, n, set)?
+            }
+            stored.user_timeout_ms = n
+        },
+        QuickAck => {
+            configure(platform, QUICK_ACK, 1, set)?
+            stored.quick_ack = true
+        },
+        NotsentLowat(n) => {
+            if n > MAX_SOCKET_VALUE {
+                return Error(Other(22))
+            }
+            configure(platform, LOWAT, n, set)?
+            stored.notsent_lowat = n
+        },
+    }
+    Ok(())
+}
+
+fn effective(
+    platform: Platform,
+    stored: TcpOptions,
+    get: scoped fn(u8) -> i64,
+) -> Result[TcpEffectiveOptions, NetError] {
+    let nodelay = readback(platform, NODELAY, get)? != 0
+    let alive = if readback(platform, KEEPALIVE, get)? == 0 {
+        None
+    } else {
+        Some(TcpKeepalive(
+            idle_s: readback(platform, KEEP_IDLE, get)?,
+            interval_s: readback(platform, KEEP_INTERVAL, get)?,
+            count: readback(platform, KEEP_COUNT, get)?,
+        ))
+    }
+    let stamps: Option[TimestampConfig] = match stored.stamps {
+        None => None,
+        Some(s) => Some(TimestampConfig(domain: s.domain, mask: s.mask)),
+    }
+    Ok(TcpEffectiveOptions(
+        nodelay,
+        quick_ack_supported: platform == Linux,
+        keepalive: alive,
+        user_timeout_ms: readback(platform, USER_TIMEOUT, get)?,
+        notsent_lowat: readback(platform, LOWAT, get)?,
+        recv_bytes_requested: stored.recv_bytes,
+        recv_bytes_actual: readback(platform, RECV_BYTES, get)?,
+        send_bytes_requested: stored.send_bytes,
+        send_bytes_actual: readback(platform, SEND_BYTES, get)?,
+        busy_poll_us: readback(platform, BUSY_POLL, get)?,
+        stamps,
+    ))
+}
