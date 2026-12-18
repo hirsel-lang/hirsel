@@ -75,14 +75,20 @@ def cases(commands):
     yield []
     yield ["--help"]
     yield ["-h"]
+    yield ["--version"]
     yield ["--version", "x"]
     yield ["--version", "--json"]
     yield ["help", "--json", "nowhere"]
+    yield ["help", "--json"]
+    yield ["--json", "--help"]
     for command in commands:
         words = command["name"].split(" ")
         yield [*words, "--help"]
         yield [*words, "-h"]
         yield ["help", *words]
+        yield ["help", *words, "--json"]
+        yield ["--json", "help", *words]
+        yield [*words, "--help", "--json"]
         yield ["help", *words[:-1], "zz" + words[-1]]
         for refusal in (["--zz"], ["--zz", "--json"], ["--", "--zz"], ["-"], ["--mem", "--help"],
                         ["--mem=exact", "--help"], ["--mem=bad"], ["--seed", "--help"],
@@ -142,14 +148,22 @@ def compare(candidate, oracle, workers=8):
         compared = [(argv, mine) for argv, mine in zip(unique, ours) if mine[0] != UNSERVED]
         theirs = list(pool.map(lambda pair: run(oracle, pair[0]), compared))
     failures = [(argv, mine, actual) for (argv, mine), actual in zip(compared, theirs) if mine != actual]
-    return len(unique), len(compared), failures
+    unserved = {}
+    for argv, (code, _, err) in zip(unique, ours):
+        if code == UNSERVED:
+            name = re.fullmatch(rb"hirsel: (.+) is not served by the Hirsel command line yet\n", err)
+            unserved.setdefault(name.group(1).decode() if name else repr(err), []).append(argv)
+    return len(unique), len(compared), failures, unserved
 
 
 def check(compiler, kit, work, oracle):
     """Require the Direct command line to answer every help and refusal case as `oracle` does."""
-    total, compared, failures = compare(layout(compiler, kit, work), oracle)
+    total, compared, failures, unserved = compare(layout(compiler, kit, work), oracle)
     for argv, mine, actual in failures[:20]:
         print("argv", list(argv), "\n  hirsel:", actual, "\n  direct:", mine)
     if failures or compared < total // 2:
         raise SystemExit(f"command line differs: {compared} of {total} cases compared, {len(failures)} differ")
-    print(f"command line: {compared} of {total} cases match hirsel")
+    if "help" in unserved or any(name.startswith("'") or name.startswith('"') for name in unserved):
+        raise SystemExit(f"help or an unnamed request is unserved: {sorted(unserved)[:5]}")
+    rows = sum(map(len, unserved.values()))
+    print(f"command line: {compared} of {total} cases match hirsel; {rows} unserved over {len(unserved)} requests")
