@@ -195,12 +195,11 @@ def worker_reference(driver, work):
     (root / "hirsel.hcfg").write_text(
         'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-registry-check", "hirsel-guest-eval", "worker-shell"])\n')
     for package in ("hirsel-source", "hirsel-registry-check", "hirsel-guest-eval"):
-        shutil.copytree(Path("compiler") / package, root / package)
+        shutil.copytree(Path("compiler") / package, root / package, copy_function=shutil.copyfile)
     # Match the closed package projection in evaluator.bzl.
     guest = root / "hirsel-guest-eval"
     shutil.copyfile("compiler/hirsel-compiler/archive_object.hirsel", guest / "archive_object.hirsel")
-    manifest = guest / "hirsel.hcfg"
-    manifest.write_text(manifest.read_text().replace(
+    (guest / "hirsel.hcfg").write_text((guest / "hirsel.hcfg").read_text().replace(
         "sources: [", 'sources: [\n        ("archive_object.hirsel", "archive_object"),', 1))
     source = Path("tools/self-hosting/worker-shell")
     shutil.copyfile(source / "package.hcfg", wrapper / "hirsel.hcfg")
