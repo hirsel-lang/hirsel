@@ -188,6 +188,7 @@ fn returned_bytes(m: source.syntax.Module, c: check.Checked, body: source.syntax
 // A returned Bytes local owns the caller's destination from its
 // initialization until the return. Unwinding a call must drop it there.
 fn cleanup_target(mut w: Writer) -> u32 {
+    if w.call_cleanup != check.NONE { return w.call_cleanup }
     if !list.is_empty(w.owned_text) || w.erased_drops != 0 {
         let target = block(mut w)
         list.push(mut w.unwinds, (target, clone(w.owned_text), w.output_live, w.erased_drops))
@@ -274,7 +275,10 @@ fn finish(w: Writer, signature: u32) -> Result[Bytes, Issue] {
 // Only the checker's appended core library can omit source steps. A
 // similarly named file in a submission remains an ordinary source unit.
 fn source_body(m: source.syntax.Module, number: u32, ids: Indices) -> bool {
-    let unit = ids.units[int.widen(number)]
+    unit_steps(m, ids.units[int.widen(number)])
+}
+
+fn unit_steps(m: source.syntax.Module, unit: u32) -> bool {
     if unit < check.program_units(m) {
         return true
     }
@@ -287,6 +291,10 @@ fn source_body(m: source.syntax.Module, number: u32, ids: Indices) -> bool {
 
 fn own_bytes(mut w: Writer, key: u32, value: u32) -> Result[(), Issue] {
     let _ = declared_place(mut w, 1, value, 0)
+    mark_owned(mut w, key)
+}
+
+fn mark_owned(mut w: Writer, key: u32) -> Result[(), Issue] {
     let flag = slot(mut w, types.BOOL)?
     let set = literal(mut w, types.BOOL, 1)?
     write(mut w, flag, set)
@@ -309,7 +317,11 @@ fn drop_temporary(mut w: Writer, value: u32) {
         Some(id) => clone(id),
         None => w.text_row,
     }
-    let at = declared_place(mut w, 1, value, row)
+    let at = if let Some(home) = map.get(w.byte_locals, value) {
+        clone(home)
+    } else {
+        declared_place(mut w, 1, value, row)
+    }
     op(mut w, 33)
     id(mut w, at)
     let ty = if w.compact {
@@ -356,6 +368,41 @@ fn local(w: Writer, key: u32) -> Result[u32, Issue] {
     Ok(w.locals[int.widen(key - w.base)])
 }
 
+fn only_lent(ids: Indices, key: u32) -> bool {
+    let Some(n) = map.get(ids.byte_uses, key) else { return false }
+    n == 0
+}
+
+// Track mutable byte owners whose every occurrence is a direct loan.
+// Expressions precede their enclosing call in the checked traversal.
+// Unclassified uses (including a move or a return) stay outstanding.
+fn byte_uses(m: source.syntax.Module, c: check.Checked, mut uses: Map[u32, u64], i: u64) {
+    if c.kind[i] == check.LOCAL && octets(c, c.types[i]) && c.local_mut[int.widen(c.target[i])] {
+        let n = match map.get(uses, c.target[i]) { Some(v) => v + 1, None => 1u64 }
+        map.insert(mut uses, c.target[i], n)
+        return
+    }
+    if c.kind[i] != check.FUNCTION && c.kind[i] != check.LIST_LEN && c.kind[i] != check.LIST_CAPACITY {
+        return
+    }
+    let Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: int.narrow(i))) else { return }
+    for k in check.low(args) .. check.high(args) {
+        let a = m.args[k]
+        let site: u64 = int.widen(a.value.index)
+        if c.kind[site] != check.LOCAL || a.mode == source.syntax.TAKE { continue }
+        if c.kind[i] == check.FUNCTION && c.signatures[int.widen(c.target[i])].modes[k - check.low(args)] == source.syntax.TAKE {
+            continue
+        }
+        let remaining = match map.get(uses, c.target[site]) { Some(v) => clone(v), None => continue }
+        if remaining > 0 { map.insert(mut uses, c.target[site], remaining - 1) }
+    }
+}
+
+fn scoped_record(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    let types.RecordOf(r) = c.tys[int.widen(t)] else { return false }
+    m.records[int.widen(r)].is_scoped
+}
+
 fn statement(
     m: source.syntax.Module,
     c: check.Checked,
@@ -366,8 +413,9 @@ fn statement(
     match m.stmts[s] {
         Let(mutable: mutable, value: x, ty: written, ..) => {
             let key = c.binds[s]
-            if let Some(ty) = written {
-                if option.is_some(map.get(ids.templates, w.function)) {
+            if option.is_some(map.get(ids.templates, w.function)) {
+                map.insert(mut w.initializers, key, x)
+                if let Some(ty) = written {
                     map.insert(mut w.written, key, ty)
                 }
             }
@@ -392,7 +440,16 @@ fn statement(
                 let Some(layout) = declared(c, ids, t) else {
                     return Error(Layout(t))
                 }
-                if option.is_some(types.inline_parts(c.tys, t))
+                if octets(c, t) && c.kind[int.widen(x.index)] == check.LIST_NEW && only_lent(ids, key) {
+                    let dst = declared_slot(mut w, layout.row, layout.size)
+                    let src = declared_place(mut w, 1, v, layout.row)
+                    transfer(mut w, dst, src)
+                    mark_owned(mut w, key)?
+                    map.insert(mut w.owned_rows, v, layout.row)
+                    map.insert(mut w.byte_locals, v, dst)
+                    list.push(mut w.owned_text, v)
+                    dst
+                } else if scoped_record(m, c, t) || option.is_some(types.inline_parts(c.tys, t))
                     || (types.is_product(c.tys, t) || types.tags(m, c.tys, t) != 0)
                         && types.plain(m, c.tys, c.field_ty, t) {
                     let dst = declared_slot(mut w, layout.row, layout.size)
