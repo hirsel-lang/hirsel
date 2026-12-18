@@ -554,32 +554,42 @@ def archive_units(repo):
 def publication_units(repo):
     import bootstrap
 
-    sys.path.insert(0, str(repo / "compiler/hirsel-compiler"))
-    from project_codec import declarations
-    uleb = declarations("bytebuf", "encode_uleb append_uleb", repo / "core/core")
     return [*bootstrap.guest_producer().units, *archive_units(repo),
-            ("publication_bytes", "\n".join(uleb).replace("view_inline(", "bytebuf.view_inline(").encode()),
             ("publish_driver", repo / "tools/self-hosting/cli_publish_driver.hirsel"),
             ("check", repo / "tools/self-hosting/cli_publish_plan.hirsel")]
 
 
+def publication_component(cache, name, units, grants, limit, dest, deps=()):
+    from registered_shell import standalone
+    from tools.compiler_cycle import producer
+    from tools.compiler_cycle.build_cache import ComponentSpec
+
+    driver = dest.with_name("compiler")
+    built = producer.cached_driver(cache, Path(__file__).resolve().parents[2] / "compiler", driver)
+
+    def layout(seed, resolved, work):
+        producer._verified_compiler(driver, built.digest)
+        image = standalone(driver, seed["kit"], resolved, list(grants), work / name, limit)
+        producer._verified_compiler(driver, built.digest)
+        return image.read_bytes()
+
+    spec = ComponentSpec(name, tuple(units), flags=tuple(grants), deps=(*deps, ("compiler", built.digest)))
+    cache.build_component(spec, materialize=dest, mode=0o500, builder=layout)
+    return dest
+
+
 def publication_driver_law():
-    from cli_dev_loop import component
     from tools.compiler_cycle.build_cache import NativeBuildCache
 
     repo = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(repo / "compiler/hirsel-compiler"))
-    from project_codec import declarations
-    uleb = declarations("bytebuf", "encode_uleb append_uleb", repo / "core/core")
     units = [
         ("source.lex", repo / "compiler/hirsel-source/lex.hirsel"),
         *archive_units(repo),
-        ("publication_bytes", "\n".join(uleb).replace("view_inline(", "bytebuf.view_inline(").encode()),
         ("publish_driver", repo / "tools/self-hosting/cli_publish_driver.hirsel"),
         ("main", repo / "tools/self-hosting/cli_publish_driver_laws.hirsel"),
     ]
     with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
-        program = component(cache, "publication-driver", units, (), 8 << 20, Path(tmp) / "driver")
+        program = publication_component(cache, "publication-driver", units, (), 8 << 20, Path(tmp) / "driver")
         result = subprocess.run(isolated_command(program), env={}, capture_output=True)
         assert result.returncode == 0 and not result.stdout and not result.stderr, result
         print("checked publication driver closure, opaque history, route trust, single-member path proof and floor/diamond refusals")
@@ -587,6 +597,7 @@ def publication_driver_law():
 
 def publication_entry(repo, standard, issuer):
     from prepared_build import constant
+    sys.path.insert(0, str(repo / "compiler/hirsel-compiler"))
     from project_codec import declarations
     helpers = declarations("main", "MAX_REQUEST_BYTES parse_u64 hex_digest", repo / "compiler/hirsel-compiler")
     entry = repo / "tools/self-hosting/cli_publish_main.hirsel"
@@ -627,7 +638,7 @@ def publication_law(destination=None):
     leaf = (header(b"math") + b"\0\x01\x0alib.hirsel\x01\x04math" + field(files["lib/lib.hirsel"]) + b"\0\0")
     with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
         work = Path(tmp)
-        launch = proof_fixture(cache, work, "publication-plan", units)
+        launch = proof_fixture(cache, work, "publication-plan", units, publication_component)
 
         def run(rows, mode="single"):
             raw = capture(rows)
@@ -679,6 +690,14 @@ def publication_law(destination=None):
                 at += size
             assert at == len(data)
 
+        for member, mode in (("app", "single"), ("lib", "all")):
+            path = f"{member}/hirsel.hcfg"
+            too_old = {**files, path: files[path].replace(b"0.6.0", b"0.5.0")}
+            refused = run(too_old, mode)
+            expected = (f'{path}: min_hirsel: this Hirsel writes package encoding 7, '
+                        'which Hirsel 0.6.0 first reads; declare at least "0.6.0"\n')
+            assert (refused.returncode, refused.stdout, refused.stderr) == (2, b"", expected.encode()), refused
+
         changed = {**files, "lib/lib.hirsel": files["lib/lib.hirsel"].replace(b"n: 41", b"n: 42")}
         refused = run(changed, "all")
         assert refused.returncode == 2 and not refused.stdout and (
@@ -689,7 +708,6 @@ def publication_law(destination=None):
             (FILES, b"local/app@1"),
             ({**files, "hirsel.lock": b""}, b"frozen member lock mismatch"),
             ({**files, "lib/lib.hirsel": b"pub fn bad() -> bool { 7u8 }"}, b"lib/lib.hirsel"),
-            ({**files, "app/hirsel.hcfg": files["app/hirsel.hcfg"].replace(b"0.6.0", b"0.5.0")}, b"min_hirsel"),
         ):
             refused = run(rows)
             assert refused.returncode == 2 and not refused.stdout and why in refused.stderr, refused
@@ -702,10 +720,10 @@ def publication_law(destination=None):
             (dest / "scratch").mkdir(mode=0o700)
             (dest / "capture").write_bytes(raw)
             print("private proof", dest, *args)
-        print("checked publication closure, exact and floor roots, five preflight refusals and a failed dependency check")
+        print("checked publication closure, exact and floor roots, minimum and preflight refusals and a failed dependency check")
 
 
-def proof_fixture(cache, work, name, units):
+def proof_fixture(cache, work, name, units, build):
     from cli_dev_loop import component
 
     repo = Path(__file__).resolve().parents[2]
@@ -721,8 +739,8 @@ def proof_fixture(cache, work, name, units):
     pin = sha256(child.read_bytes()).hexdigest().upper()
     profile = f"minimum-{'ab'*32}:{pin}:hirsel:=check,=proof.hpkg,=--store,=compiler,=--offline:{names}:work"
     common = [("std.hex", repo / "core/std/hex.hirsel"), ("minimum", sources / "cli_publish_minimum.hirsel")]
-    program = component(cache, name, [*common, *units], ("--dir", ".", "--grant", "Exec=" + profile),
-                        16 << 20, work / "proof", deps=(("checker", pin.lower()),))
+    program = build(cache, name, [*common, *units], ("--dir", ".", "--grant", "Exec=" + profile),
+                    16 << 20, work / "proof", deps=(("checker", pin.lower()),))
 
     def launch(args, data, wrong=False):
         image = program if wrong else child
@@ -869,6 +887,7 @@ def leased_law():
 def minimum_law(record=None):
     import base64
     import json
+    from cli_dev_loop import component
 
     tag = "v0.5.0-pre"
     if record is not None:
@@ -881,7 +900,7 @@ def minimum_law(record=None):
 
     with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
         law = Path(__file__).with_name("cli_publish_minimum_laws.hirsel")
-        launch = proof_fixture(cache, Path(tmp), "minimum-law", [("main", law)])
+        launch = proof_fixture(cache, Path(tmp), "minimum-law", [("main", law)], component)
         for wrong, expected in ((True, (103, b"")), (False, (0, b"checked\n"))):
             run = launch(core, b"", wrong)
             assert (run.returncode, run.stdout) == expected and not run.stderr, run
