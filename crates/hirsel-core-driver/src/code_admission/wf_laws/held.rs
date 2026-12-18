@@ -124,3 +124,78 @@ b0(v0: u64):
         ),
     ]);
 }
+
+pub(super) fn payload_authority() {
+    let source = r#"core v1
+type t0 = own "app@1/main/Data" { value: u64 }
+type t1 = own "app@1/main/Holder" { item: rc t0 }
+pointee p0 = node rc t0
+sig g0 = (&mut t1, u64) -> ()
+inst n0 = app@1/main/write [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = v2 field 1 field 0 : u64
+b0(v0: ptr(place t1), v1: u64):
+  address a0
+  v2: ptr p0 = read a0
+  ORDER
+  return
+}
+"#;
+    let write = "address a1\n  store a1, v1";
+    let guard = "v3: bool = try_unwrap v2 rc\n  branch v3, b1, b2\nb1:";
+    let share = "v4: ptr p0 = share v2 rc";
+    let release = "release v4 rc t0";
+    let guarded =
+        |work: &str| source.replace("ORDER", &format!("{guard}\n  {work}\n  return\nb2:"));
+    let bad = "a1: a counted payload whose node may have another holder";
+    let unique = guarded(write);
+    let joined = source.replace("ORDER", &format!("{guard}\n  jump b2\nb2:\n  {write}"));
+    let other = source.replace("ORDER", &format!("{guard}\n  return\nb2:\n  {write}"));
+    parity_laws(&[
+        (&source.replace("ORDER", write), &format!("f0: b0: {bad}")),
+        (&unique, ""),
+        (&other, &format!("f0: b2: {bad}")),
+        (&joined, &format!("f0: b2: {bad}")),
+        (
+            &guarded(&format!("{share}\n  {write}\n  {release}")),
+            &format!("f0: b1: {bad}"),
+        ),
+        (&guarded(&format!("{write}\n  {share}\n  {release}")), ""),
+        (
+            &source.replace("ORDER", write).replace(" rc ", " arc "),
+            &format!("f0: b0: {bad}"),
+        ),
+        (&unique.replace(" rc", " arc"), ""),
+    ]);
+}
+
+pub(super) fn view_authority() {
+    let source = r#"core v1
+type t0 = scoped "app@1/main/View" { word: ptr p0 }
+pointee p0 = place u64
+sig g0 = (&view t0, u64) -> ()
+inst n0 = app@1/main/write [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = v2 : u64
+b0(v0: ptr(place t0), v1: u64):
+  address a0
+  v2: ptr p0 = read a0
+  address a1
+  store a1, v1
+  return
+}
+"#;
+    let edge = source.replace("v2 : u64", "v3 : u64").replace(
+        "  address a1",
+        "  jump b1(v2)\nb1(v3: ptr p0):\n  address a1",
+    );
+    parity_laws(&[
+        (source, "f0: b0: a1: writes through shared storage"),
+        (&source.replace("store a1, v1", "v3: u64 = read a1"), ""),
+        (&source.replace("&view", "&mut"), ""),
+        (&edge, "f0: b1: a1: writes through shared storage"),
+        (&edge.replace("&view", "&mut"), ""),
+    ]);
+}
