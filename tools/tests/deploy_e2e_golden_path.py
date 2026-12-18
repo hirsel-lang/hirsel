@@ -2,10 +2,10 @@
 
 Exercises the real `hirsel` CLI end-to-end through public commands:
   1. Scaffold a Place and run its printed dev command from a path with a space.
-  2. Validate and offline-plan a Stack, then boot and pair with a local host.
+  2. Validate and offline-plan an App release, then boot and pair with a local host.
   3. Observe pending Creation under --approve held, then refuse both roots.
   4. Approve both roots with public op decisions and call the live Places.
-  5. Check Store identity and data after restart, both upgrades, and Stack rollback.
+  5. Check Store identity and data after restart, both upgrades, and deployment revision rollback.
   6. Retire both roots with public op decisions.
 """
 
@@ -575,7 +575,7 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
                 assert_unpublished(hirsel, env, group, addr)
             return pending["result"]["revision"], roots
 
-        mark("submitting v1 Stack with --approve held")
+        mark("submitting v1 App release with --approve held")
         refused_revision, refusals = pending_creation()
         for group, addr in (("hub", hub_addr), ("sidecar", sidecar_addr)):
             held = refusals[group]

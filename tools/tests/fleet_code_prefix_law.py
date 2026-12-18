@@ -1,7 +1,7 @@
 """Law release_is_recorded_only_over_a_complete_closure.
 
 On an enrolled Fleet bucket host, denying PUT under `fleet/code/` causes a packed deploy
-(both initial and upgrade), a source deploy (`--source`), and a stack with a pinned class to fail
+(both initial and upgrade), a source deploy (`--source`), and an App release with a pinned class to fail
 `CodeMissing` (`store`) without recording a release or writing a recipe key. Lifting the denial
 records each release and passes the independent emitted-code-store walk.
 """
@@ -408,7 +408,7 @@ def _submit_op(hirsel, pin, env, command, *, expect_failed=False, placed=False):
     return output
 
 
-def _approve_stack_roots(hirsel, pin, env, command, expect_failed=False):
+def _approve_member_roots(hirsel, pin, env, command, expect_failed=False):
     result = subprocess.run(command, env=env, text=True, capture_output=True)
     output = json.loads(result.stdout)
     assert result.returncode == 75, (result.returncode, output, result.stderr)
@@ -471,11 +471,11 @@ def law_8c_code_prefix_record(hirsel, work):
     recipe_hub = _emit_cp_recipe(hirsel, pkg_hub, code_hub, env)
     recipe_item = _emit_cp_recipe(hirsel, pkg_item, code_item, env)
 
-    code_stack = work / "code-stack"
-    shutil.copytree(code_hub, code_stack)
+    code_app = work / "code-app"
+    shutil.copytree(code_hub, code_app)
     shutil.copytree(
         code_item,
-        code_stack,
+        code_app,
         dirs_exist_ok=True,
         copy_function=lambda s, d: d if os.path.exists(d) else shutil.copy2(s, d),
     )
@@ -627,14 +627,14 @@ def law_8c_code_prefix_record(hirsel, work):
                 f')\n'
             )
             (member_dir / "main.hirsel").write_text("pub fn main() {}\n")
-        stack_cmd = [str(hirsel), "deploy", str(cp_app),
+        app_cmd = [str(hirsel), "deploy", str(cp_app),
                      "--recipe", f"cp_hub={recipe_hub}", "--recipe", f"cp_item={recipe_item}",
-                     "--code-store", str(code_stack), "--context", str(pin),
+                     "--code-store", str(code_app), "--context", str(pin),
                      "--set", "deploy.trusted.cp_hub=true",
                      "--set", f"deploy.listen.cp_hub={hub_addr}",
                      "--approve", "held", "--wait", "--json"]
         objects.deny_code_put = True
-        denied_rev, denied_hub = _approve_stack_roots(hirsel, pin, env, stack_cmd, expect_failed=True)
+        denied_rev, denied_hub = _approve_member_roots(hirsel, pin, env, app_cmd, expect_failed=True)
         assert_code_missing(denied_hub)
         assert f"fleet/code/objects/recipe/{recipe_item}" not in objects.objects
         assert f"fleet/code/objects/recipe/{recipe_hub}" not in objects.objects
@@ -642,9 +642,9 @@ def law_8c_code_prefix_record(hirsel, work):
 
         objects.deny_code_put = False
         objects.denied.clear()
-        _approve_stack_roots(
+        _approve_member_roots(
             hirsel, pin, env,
-            [*stack_cmd, "--set", f"deploy.stack.previous={denied_rev}"],
+            [*app_cmd, "--set", f"deploy.stack.previous={denied_rev}"],
             expect_failed=False,
         )
         status_group("cp_hub")

@@ -418,19 +418,19 @@ fn submit(
         if name.is_some() {
             return Err(Failure::input(
                 "group",
-                "--revision rolls back every root of the stack and takes no --group",
+                "--revision rolls back every member of the deployment revision and takes no --group",
             ));
         }
         if offline {
             return Err(Failure::input(
                 "offline",
-                "--revision queries the host for the saved stack revision and takes no --offline",
+                "--revision queries the host for the saved deployment revision and takes no --offline",
             ));
         }
         if !inputs.settings.is_empty() {
             return Err(Failure::input(
                 "set",
-                "--revision restores the host's saved stack state and takes no --set",
+                "--revision restores the host's saved deployment revision and takes no --set",
             ));
         }
         if !bindings.is_absent() || inputs.source.is_some() || inputs.code.is_some() {
@@ -454,15 +454,15 @@ fn submit(
             ));
         }
         let target = Target::resolve(context.as_deref())?;
-        super::stack::rollback(
+        super::revision::rollback(
             compiler,
             &rev,
             &target,
             &d,
             if plan {
-                super::stack::Rollback::Plan
+                super::revision::Rollback::Plan
             } else {
-                super::stack::Rollback::Submit(approve.as_ref())
+                super::revision::Rollback::Submit(approve.as_ref())
             },
             wait.as_ref(),
             env,

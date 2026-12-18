@@ -162,7 +162,7 @@ def submit_fixture(command, *, run=subprocess.run, placed=True, exit=0, single_r
 
 def check_deploy_plans(command):
     pin = Path(command[command.index("--context") + 1])
-    check_stack_plan(command[0], pin, command[command.index("--recipe") + 1],
+    check_app_plan(command[0], pin, command[command.index("--recipe") + 1],
                      command[command.index("--code-store") + 1], pin.parent)
     state = pin.parent / "operator-state"
     env = dict(os.environ, **scratch_xdg(pin.parent / "operator-cache", state))
@@ -189,8 +189,8 @@ def check_deploy_plans(command):
     assert observed["result"]["phase"] == "failed", observed
 
 
-def render_stack_plan_app():
-    """Render the two-root `control` + `media` App composition for `check_stack_plan`."""
+def render_app_plan():
+    """Render the two-root `control` + `media` App composition for `check_app_plan`."""
     return (
         'pub fn compose() -> app.App {\n'
         '    let control = app.place("control", "control")\n'
@@ -209,13 +209,13 @@ def render_stack_plan_app():
     )
 
 
-def check_stack_plan(compiler, pin, recipe, code_store, work):
-    stack = work / "stack"
-    stack.mkdir()
-    (stack / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["control", "media"])\n')
-    (stack / "app.hirsel").write_text(render_stack_plan_app())
+def check_app_plan(compiler, pin, recipe, code_store, work):
+    app_dir = work / "app"
+    app_dir.mkdir()
+    (app_dir / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["control", "media"])\n')
+    (app_dir / "app.hirsel").write_text(render_app_plan())
     for name in ("control", "media"):
-        member_dir = stack / name
+        member_dir = app_dir / name
         member_dir.mkdir()
         (member_dir / "hirsel.hcfg").write_text(
             f'pkg_v1.Package(name: "local/{name}", version: "1.0.0", min_hirsel: "0.6.0", '
@@ -224,7 +224,7 @@ def check_stack_plan(compiler, pin, recipe, code_store, work):
         (member_dir / "main.hirsel").write_text("pub fn main() {}\n")
     env = dict(os.environ, **scratch_xdg(work / "operator-cache", work / "operator-state"))
     command = [
-        compiler, "deploy", str(stack),
+        compiler, "deploy", str(app_dir),
         "--recipe", f"control={recipe}", "--recipe", f"media={recipe}",
         "--context", str(pin), "--code-store", str(code_store),
         "--set", "deploy.trusted=true", "--request-id", "ca" * 16, "--json", "--plan",
@@ -236,7 +236,7 @@ def check_stack_plan(compiler, pin, recipe, code_store, work):
         assert output["outcome"]["kind"] == "StackSaved", output
         return output["result"]
     first = plan()
-    assert plan() == first, "repeating a saved stack changed the plan"
+    assert plan() == first, "repeating a saved deployment revision changed the plan"
     roots = {row["group"]: row for row in first["roots"]}
     assert roots["control"]["blocked"] == ["media"], roots
     observed = roots["media"]["result"]

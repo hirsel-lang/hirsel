@@ -117,7 +117,7 @@ the dev terminal to stop it. To extend the starter, [add a recovered transaction
 
 ## Deploy a Place
 
-Follow [Deploy a Place](DEPLOY.md) to package the web assets and set the HTTPS route. On `main` (upcoming `v0.6.0`), deployment declarations and Stacks live in `app.hirsel` (`deploy` and `Stack` declarations in `hirsel.hcfg` are refused). Use a running host and set `HIRSEL_CONTEXT` to the context name or absolute pin file.
+Follow [Deploy a Place](DEPLOY.md) to package the web assets and set the HTTPS route. On `main` (upcoming `v0.6.0`), `app.hirsel` declares an App release and its members. Deploy saves each App release on the host as a deployment revision. Use a running host and set `HIRSEL_CONTEXT` to the context name or absolute pin file.
 
 ```sh
 hirsel data check hirsel.hcfg --json

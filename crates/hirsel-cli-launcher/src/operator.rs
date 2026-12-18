@@ -14,12 +14,12 @@ pub use wire::{InlineBytes, StoreClaim};
 include!(concat!("../operator_wire.", "rs"));
 
 impl InstallPlan {
-    pub fn stack_name(&self) -> String {
+    pub fn revision_name(&self) -> String {
         format!("app-{}", hirsel_core_ids::hex::encode(&self.install_id))
     }
 
     pub fn group_name(&self, member: &str) -> Result<String, &'static str> {
-        let group = format!("{}-{member}", self.stack_name());
+        let group = format!("{}-{member}", self.revision_name());
         let leaf_len: usize = group
             .bytes()
             .map(|b| {

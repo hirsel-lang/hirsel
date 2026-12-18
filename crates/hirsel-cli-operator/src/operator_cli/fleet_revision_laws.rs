@@ -24,7 +24,7 @@ fn blocker(mut env: Envelope, failure: Failure, reason: &str, action: &str) {
 fn fleet_refusal_distinguishes_contact_and_operator_from_recovery() {
     use crate::operator::{Answer, Ask, Class};
     let host = MockHost::new();
-    let app = host.stack(&[("seat".into(), host.recipe("seat", 0).to_string())]);
+    let app = host.app_release(&[("seat".into(), host.recipe("seat", 0).to_string())]);
     for (before_save, answer, reason, action) in [
         (
             false,
@@ -79,7 +79,7 @@ fn fleet_refusal_distinguishes_contact_and_operator_from_recovery() {
 #[test]
 fn fleet_preview_never_submits_and_changed_review_cannot_apply() {
     let host = MockHost::new();
-    let mut app = host.stack(&[("seat".into(), host.recipe("seat", 0).to_string())]);
+    let mut app = host.app_release(&[("seat".into(), host.recipe("seat", 0).to_string())]);
     let path = host.root.join("plan.json");
     let preview = || {
         std::thread::scope(|scope| {
@@ -158,8 +158,9 @@ fn fleet_lost_child_reconciles_before_another_submission() {
     use hirsel_core_ids::hex;
     use sha2::{Digest, Sha256};
     let host = MockHost::new();
-    let app =
-        host.stack(&["alpha", "beta"].map(|name| (name.into(), host.recipe(name, 0).to_string())));
+    let app = host.app_release(
+        &["alpha", "beta"].map(|name| (name.into(), host.recipe(name, 0).to_string())),
+    );
     let request = hex::encode(&crate::operator_cli::request_id(None).unwrap());
     let (published, publications) = std::sync::mpsc::channel();
     let deploy = || {
@@ -197,7 +198,7 @@ fn fleet_lost_child_reconciles_before_another_submission() {
         let mut reviewed =
             crate::operator_cli::receipt::fleet::Review::new(&hex::decode(&request).unwrap());
         let issuer = (u128::from(host.hi) << 64) | u128::from(host.lo);
-        reviewed.stack(issuer, &bounds, &plan).unwrap();
+        reviewed.revision(issuer, &bounds, &plan).unwrap();
         assert_eq!(
             publication,
             serde_json::to_value(reviewed.finish()).unwrap()
@@ -209,8 +210,8 @@ fn fleet_lost_child_reconciles_before_another_submission() {
         let review = |catalog: u128, bounds_b: &Bounds, second: &StackPlan| {
             let mut review =
                 crate::operator_cli::receipt::fleet::Review::new(&hex::decode(&request).unwrap());
-            review.stack(41, &bounds, &a).unwrap();
-            review.stack(catalog, bounds_b, second).unwrap();
+            review.revision(41, &bounds, &a).unwrap();
+            review.revision(catalog, bounds_b, second).unwrap();
             review.finish()
         };
         let approved = review(42, &bounds, &b);
@@ -237,7 +238,7 @@ fn fleet_lost_child_reconciles_before_another_submission() {
             panic!()
         };
         subject.predecessor = Some(2);
-        changed.roots[0] = crate::operator_cli::stack::stack_root(&begin, vec![], false);
+        changed.roots[0] = crate::operator_cli::revision::member_root(&begin, vec![], false);
         assert_ne!(
             approved.review_digest,
             review(42, &bounds, &changed).review_digest
@@ -383,11 +384,11 @@ fn fleet_lost_child_reconciles_before_another_submission() {
 }
 
 #[test]
-fn recording_and_replay_refuse_before_stack_effects() {
+fn recording_and_replay_refuse_before_revision_effects() {
     const CHILD: &str = "HIRSEL_TEST_STACK_RECORDING";
     if std::env::var_os(CHILD).is_some() {
         let host = MockHost::new();
-        let app = host.stack(&[("seat".into(), host.recipe("seat", 0).to_string())]);
+        let app = host.app_release(&[("seat".into(), host.recipe("seat", 0).to_string())]);
         let path = host.root.join("plan.json");
         std::thread::scope(|scope| {
             let client = scope.spawn(|| {

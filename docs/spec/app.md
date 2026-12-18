@@ -246,7 +246,7 @@ publication resources.
 
 ## APP-9: Single authoring surface
 
-`app.hirsel` is the sole public authoring surface for multi-member development, packaging, and hosted releases. No dual readers, converters, or compatibility flags exist.
+`app.hirsel` is the sole public authoring surface for multi-member development, packaging, and hosted releases.
 
 | Authoring concern | Current surface |
 |---|---|
@@ -256,7 +256,7 @@ publication resources.
 | Release artifact binding | Direct build output consumption and repeatable `--recipe MEMBER=HASH` on `hirsel deploy`. |
 | Requested authority and operator settings | `Program.grants` in `hirsel.hcfg` for requested authority; operator settings for sealed secret names, tenancy, trusted publisher approval, and target selection. |
 
-**Identity and saved-record recovery.** Standalone Places keep their package-name group identity. Multi-member Apps use the App key as the revision name and exact member keys as host group names. Existing host group names are catalog-wide: accidental adoption is refused and omission never implies deletion. Durable host reconciliation and saved operator records (`StackSave`, `StackStatus`, `StackDecide`, `StackJobResult`) remain inspectable and recoverable independently of the authoring reader.
+**Identity and saved-record recovery.** Standalone Places keep their package-name group identity. Multi-member Apps use the App key as the revision name and exact member keys as host group names. Existing host group names are catalog-wide: accidental adoption is refused and omission never implies deletion. Durable host reconciliation and saved operator records (`StackSave`, `StackStatus`, `StackDecide`, `StackJobResult`) remain inspectable and recoverable independently of the authoring reader. The `Stack` prefix of these record names, the `deploy.stack.previous` setting and the `stack` keys in operator JSON are the wire and settings identifiers of a deployment revision.
 
 ### Portable App archives
 
@@ -286,7 +286,7 @@ Review the JSON and its unresolved checks. Only a host review marked
 `reviewable` can proceed. For an installed App, submit the saved plan with
 `hirsel op decide @review.json --wait`. The command checks the qualified
 operation ID, installation digest, compiler, host target and limits before
-submitting the stack. Even a narrower limit requires a fresh review.
+submitting the deployment revision. Even a narrower limit requires a fresh review.
 Creation and admission can each
 hold a member for its own decision. Reuse the same review after a lost
 response. The host checks the original operation before comparing the head.

@@ -42,14 +42,14 @@ mod receipt;
 pub mod repair;
 mod restore_decision;
 pub mod retire;
+mod revision;
+#[cfg(test)]
+mod revision_rollback_law;
 #[cfg(test)]
 mod scalar_law;
 #[cfg(test)]
 mod slice2_law;
 mod source;
-mod stack;
-#[cfg(test)]
-mod stack_rollback_law;
 mod submit;
 pub mod tail;
 pub mod tape_capture;

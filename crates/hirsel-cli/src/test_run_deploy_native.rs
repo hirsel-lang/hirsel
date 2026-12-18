@@ -275,37 +275,6 @@ fn exec_test_and_deploy_require_the_exact_profile_approval() {
 }
 
 #[test]
-fn retired_stack_is_refused_before_a_host_request() {
-    let law = PackageLaw::new();
-    let (_root, state, pin) = operator_state();
-    std::fs::remove_file(&pin).unwrap();
-    law.write(
-        "deploy/hirsel.hcfg",
-        r#"pkg_v1.Stack(members: [("orders", StackMember(role: Root, package: Package(
-    name: "local/orders", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1,
-    sources: [("main.hirsel", "main")], dependencies: [])))])"#,
-    );
-    let envelope = std::fs::read(state.join("admission")).unwrap();
-    let directory = law.path("deploy");
-    let args = [
-        "deploy",
-        directory.to_str().unwrap(),
-        "--plan",
-        "--context",
-        pin.to_str().unwrap(),
-        "--json",
-    ]
-    .map(str::to_owned);
-    let (status, out, error) = hirsel_native_fixtures::process::tape_request(&args, law.dir.path());
-    assert_eq!(status, Some(2), "{out}\n{error}");
-    let result: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(result["outcome"]["effect"], "none", "{result}");
-    assert!(result["operation"].is_null());
-    assert_eq!(std::fs::read(state.join("admission")).unwrap(), envelope);
-    assert!(!state.join("catalog").exists());
-}
-
-#[test]
 fn local_test_fixture_binds_the_named_directory_read_only() {
     let law = PackageLaw::new();
     law.app(

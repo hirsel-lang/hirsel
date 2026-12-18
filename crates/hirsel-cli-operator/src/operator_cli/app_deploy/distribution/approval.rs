@@ -1,5 +1,5 @@
 use super::{Bindings, Envelope, Failure, Inputs, Install, Target, hex};
-use crate::operator_cli::{finite::ContractMode, request_id, stack, wait::Wait};
+use crate::operator_cli::{finite::ContractMode, request_id, revision, wait::Wait};
 use hirsel_cli_args::{DecideOption, Request};
 use hirsel_cli_launcher::operator_cli::receipt::{operations_dir, persist};
 use hirsel_core_ids::CompilerIdentity;
@@ -163,14 +163,14 @@ pub(in crate::operator_cli) fn decide(
         if json!(host) != reply["target"] {
             return Err(stale());
         }
-        return stack::rollback(
+        return revision::rollback(
             compiler,
             operation["rolled_back_revision"]
                 .as_str()
                 .ok_or_else(stale)?,
             &host,
             &id,
-            stack::Rollback::Decide(&reply),
+            revision::Rollback::Decide(&reply),
             wait.as_ref(),
             env,
         );
@@ -224,7 +224,7 @@ pub(super) fn archive(host: &Target, id: &[u8]) -> Result<PathBuf, Failure> {
     Ok(file(host.authority()?, id)?.with_extension("hpkg"))
 }
 
-// A member can resume independently of the original stack decision. Check the
+// A member can resume independently of the original deployment revision decision. Check the
 // saved rows against the archive on both paths, including offers on publications.
 pub(super) fn check_declarations(
     report: &Value,

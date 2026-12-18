@@ -1,5 +1,5 @@
 #[test]
-fn stack_rollback_cli_grammar_and_validation() {
+fn revision_rollback_cli_grammar_and_validation() {
     use super::{finite::Envelope, submit};
     use hirsel_cli_args::{Action, Invocation, parse};
 
@@ -64,7 +64,7 @@ fn stack_rollback_cli_grammar_and_validation() {
 }
 
 #[test]
-fn stack_rollback_revision_end_to_end_without_manifest() {
+fn revision_rollback_end_to_end_without_manifest() {
     use super::{finite::Envelope, submit};
     use crate::{
         launcher::session::{Group, Wire},
@@ -434,7 +434,7 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
         };
         let name = install.group_name("api").unwrap();
         let rollback = Answer::StackRollback(StackRollbackPlan {
-            stack: install.stack_name(),
+            stack: install.revision_name(),
             installation: Some(install),
             revision: target_rev_s.clone(),
             current_head: current_head_s,

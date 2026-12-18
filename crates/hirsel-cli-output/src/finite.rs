@@ -624,10 +624,10 @@ pub fn invalid_parse(name: &str, error: ParseError, json: bool) -> i32 {
         ParseError::UnknownCommand(command) => {
             let (detail, suggestion) = unknown_command(&command);
             let mut f = Failure::input("arguments", detail);
-            if let Some(diag) = f.diagnostics.first_mut() {
+            if let (Some(diag), Some(suggestion)) = (f.diagnostics.first_mut(), suggestion) {
                 diag.repair = Some(RepairFact::UnknownCommand {
                     written: command,
-                    suggestion: suggestion.map(str::to_owned),
+                    suggestion: Some(suggestion.to_owned()),
                 });
             }
             env.fail(f);
@@ -673,23 +673,28 @@ fn unknown_command(name: &str) -> (String, Option<&'static str>) {
     use hirsel_envelope::spelling_distance;
 
     let qualified = name.contains(' ');
-    let nearest = cli::COMMANDS.iter().min_by_key(|command| {
-        let spelling = if qualified {
-            command.name
-        } else {
-            command.name.rsplit(' ').next().unwrap_or(command.name)
-        };
-        (
-            spelling_distance(spelling, name),
-            command.name.contains(' '),
-            command.name,
-        )
-    });
+    let limit = (name.chars().count() / 3).max(1);
+    let nearest = cli::COMMANDS
+        .iter()
+        .map(|command| {
+            let spelling = if qualified {
+                command.name
+            } else {
+                command.name.rsplit(' ').next().unwrap_or(command.name)
+            };
+            (
+                spelling_distance(spelling, name),
+                command.name.contains(' '),
+                command.name,
+            )
+        })
+        .min()
+        .filter(|&(distance, _, _)| distance <= limit);
     let mut detail = format!("unknown command `{name}`");
-    let suggestion = nearest.map(|command| {
+    let suggestion = nearest.map(|(_, _, command)| {
         use std::fmt::Write as _;
-        write!(detail, ". Did you mean `hirsel {}`?", command.name).unwrap();
-        command.name
+        write!(detail, ". Did you mean `hirsel {command}`?").unwrap();
+        command
     });
     (detail, suggestion)
 }

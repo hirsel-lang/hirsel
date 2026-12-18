@@ -270,7 +270,7 @@ impl Review {
         }
     }
 
-    pub fn stack(
+    pub fn revision(
         &mut self,
         authority: u128,
         bounds: &Bounds,
@@ -330,7 +330,7 @@ impl Review {
     }
 }
 
-// platform-stack.stack_save hashes (String, CatalogStore, StackPlan).
+// platform-revision.stack_save hashes (String, CatalogStore, StackPlan).
 pub fn revision(authority: u128, plan: &StackPlan) -> Vec<u8> {
     let mut bytes = Writer::default();
     bytes.bytes(b"hirsel.host.stack.plan.v1");

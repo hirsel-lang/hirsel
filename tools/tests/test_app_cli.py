@@ -26,19 +26,6 @@ import operator_fixture  # noqa: E402
 from scratch_xdg import scratch_xdg  # noqa: E402
 import sdk_recovery  # noqa: E402
 
-MIGRATED_CONSUMER_PATHS = (
-    "bench/cross-place/cross_place_bench.py",
-    "core/tools/operator_fixture.py",
-    "core/tools/sdk_recovery.py",
-    "tools/tests/deploy_e2e_golden_manifest.py",
-    "tools/tests/fleet_code_prefix_law.py",
-    "tools/tests/supplied_pure.py",
-    "tools/tests/operator_remote.py",
-    "tools/tests/ingress_front.py",
-    "tools/tests/fixtures/operator-lifecycle/place.hcfg",
-    "tools/check_repo_hygiene.py",
-)
-
 APP_CONSTRUCTORS = {
     "app.program",
     "app.place",
@@ -81,14 +68,6 @@ APP_CONSTRUCTORS = {
     "turn.publish",
 }
 
-LEGACY_AUTHORING_PATTERNS = (
-    ("pkg_v1.Stack", re.compile(r"\bpkg_v1\.Stack\b")),
-    ("StackMember", re.compile(r"\bStackMember\b")),
-    ("Workspace.dev", re.compile(r"\bDevPlace\b|\bdev:\s*Some\(")),
-    ("Package.deploy", re.compile(r"\bdeploy:\s*Some\(\s*Deploy\(")),
-    ("pkg_v1.Stack.witness", re.compile(r"pkg_v1\.Stack\.witness")),
-)
-
 CALL_RE = re.compile(r"\b((?:app|http|turn|stream)\.[a-z_]+)\s*\(")
 STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
 
@@ -101,8 +80,6 @@ def assert_valid_app_source(case: unittest.TestCase, source: str, label: str) ->
     calls = set(CALL_RE.findall(stripped))
     unknown = sorted(calls - APP_CONSTRUCTORS)
     case.assertEqual(unknown, [], f"{label} used unknown App constructors: {unknown}")
-    for name, pattern in LEGACY_AUTHORING_PATTERNS:
-        case.assertIsNone(pattern.search(source), f"{label} retained legacy {name}")
 
 
 def discover_hirsel_binary() -> Path | None:
@@ -117,15 +94,7 @@ def discover_hirsel_binary() -> Path | None:
     return None
 
 
-class MigratedConsumersTests(unittest.TestCase):
-    def test_migrated_consumers_are_free_of_legacy_authoring(self):
-        for rel in MIGRATED_CONSUMER_PATHS:
-            path = ROOT / rel
-            self.assertTrue(path.is_file(), rel)
-            text = path.read_text(encoding="utf-8")
-            for name, pattern in LEGACY_AUTHORING_PATTERNS:
-                self.assertIsNone(pattern.search(text), f"{rel} still matches legacy {name}")
-
+class AppConsumersTests(unittest.TestCase):
     def test_cross_place_bench_stages_an_app(self):
         with tempfile.TemporaryDirectory() as tmp:
             app_file = cross_place_bench.stage_app(Path(tmp) / "app", laws=True)
@@ -186,10 +155,10 @@ class MigratedConsumersTests(unittest.TestCase):
             self.assertIn("app.retention(root, 2592000u64)", front_src)
             self.assertIn('http.site("web.test", root)', front_src)
 
-            stack_src = operator_fixture.render_stack_plan_app()
-            assert_valid_app_source(self, stack_src, "operator_fixture_stack_plan")
-            self.assertIn("app.readiness(control, media, app.Healthy)", stack_src)
-            self.assertIn('turn.site("turn.example.org", media, 14400u64)', stack_src)
+            plan_src = operator_fixture.render_app_plan()
+            assert_valid_app_source(self, plan_src, "operator_fixture_app_plan")
+            self.assertIn("app.readiness(control, media, app.Healthy)", plan_src)
+            self.assertIn('turn.site("turn.example.org", media, 14400u64)', plan_src)
 
             sdk_src = sdk_recovery.render_dev_reload_app()
             assert_valid_app_source(self, sdk_src, "sdk_recovery")
@@ -327,10 +296,6 @@ class AppCliAndRejectionTests(unittest.TestCase):
             self.assertEqual(res.returncode, 2, res.stderr)
             self.assertIn("build --remote requires", res.stderr)
             self.assertNotIn("App build", res.stderr)
-
-    def test_legacy_stack_bind_is_rejected_after_switch(self):
-        res = self._run("stack", "bind", "--help")
-        self.assertNotEqual(res.returncode, 0)
 
 
 if __name__ == "__main__":

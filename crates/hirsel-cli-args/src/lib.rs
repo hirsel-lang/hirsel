@@ -216,7 +216,7 @@ commands! {
             Json;
         exits Finite [Interrupted] forwards;
     #[first_day]
-    "deploy", "deploy [DIR|FILE|REF --as NAME [--root sha256:HEX]] [--package-store DIR] [--code-store DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--set KEY=VALUE]... [--context NAME|/FILE] [--group NAME] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D] [--json]", "Submit a release to a pinned group, or propose its creation. --plan reports its topology evidence, review digest and child operations with no effect.";
+    "deploy", "deploy [DIR|FILE|REF --as NAME [--root sha256:HEX]] [--package-store DIR] [--code-store DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--set KEY=VALUE]... [--context NAME|/FILE] [--group NAME] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D] [--json]", "Deploy the App release that app.hirsel declares to all its members, or submit a single package release to its pinned group (--group), or propose its creation. --plan reports its topology evidence, review digest and child operations with no effect.";
         [Deploy] Deploy(DeployOption), One: HELP, AppAlias as Once, AppRoot as Once, MemberRecipe as Repeatable, SourceDir as Once, PackageStore as Once, CodeStore as Once, Setting as Repeatable, Plan as Once, PlanOut as Once, DeployApprove as Once, Offline as Once, Wait as Once, RequestId as Once, Context as Once, GroupName as Once, Json as Once;
         exits Finite [NeedsFlag];
     #[first_day]
@@ -474,7 +474,7 @@ commands! {
     "launcher run", "launcher run IMAGE [-- arguments...]", "Run a built Hirsel executable with its declared host services.";
         Simple(NoOption), Tail: HELP;
         exits Finite [] forwards;
-    "rollback", "rollback (ACTIVATION --group NAME[@INCARNATION] | --revision REV) [--context NAME|/FILE] [--plan] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D] [--json]", "Deploy a retained release to its current group, or roll back a saved stack revision across all its roots.";
+    "rollback", "rollback (ACTIVATION --group NAME[@INCARNATION] | --revision REV) [--context NAME|/FILE] [--plan] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D] [--json]", "Deploy a retained release to its current group, or roll back a saved deployment revision across all its members.";
         [Deploy] Deploy(DeployOption), One: HELP, Setting as Repeatable, Revision as Once, Plan as Once, PlanOut as Once, DeployApprove as Once, Wait as Once, RequestId as Once, Context as Once, GroupName as Once, Json as Once;
         exits Finite [NeedsFlag];
     "ps", "ps [--context NAME|/FILE] [--group NAME[@INCARNATION]] [--after NAME] [--json]", "List observed workloads without starting them.";

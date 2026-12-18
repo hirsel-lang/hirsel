@@ -290,6 +290,7 @@ fn first_day_errors_name_the_correction() {
             "arguments",
             "unknown command `toolchain lst`. Did you mean `hirsel toolchain list`?",
         ),
+        (&["zzzzzz"], "arguments", "unknown command `zzzzzz`"),
     ];
     let mut failures = Vec::new();
     for &(args, field, detail) in cases {
@@ -314,10 +315,13 @@ fn first_day_errors_name_the_correction() {
             || reply["error"]["code"] != "invalid_input"
             || reply["error"]["field"] != field
             || reply["error"]["message"] != detail
+            || detail.contains("Did you mean") != reply.to_string().contains("\"repair\"")
         {
             failures.push(format!("{args:?} --json: {}\n{reply}", machine.status));
         }
     }
+    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert!(left.is_empty(), "a refused command wrote {left:?}");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

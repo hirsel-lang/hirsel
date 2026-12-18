@@ -1,4 +1,4 @@
-//! StackSave frame laws: an over-frame Stack is refused permanently, live and in the plan.
+//! StackSave frame laws: an over-frame deployment revision is refused permanently, live and in the plan.
 
 use super::offline_release;
 use crate::operator_cli::finite::{Envelope, Failure};
@@ -125,7 +125,7 @@ impl MockHost {
     }
 
     /// Write a release whose hosted Places `(name, recipe)` each deploy an attested recipe.
-    fn stack(&self, roots: &[(String, String)]) -> Release {
+    fn app_release(&self, roots: &[(String, String)]) -> Release {
         use crate::operator_cli::app_fixture::{Member, workspace};
         let dir = self.root.join("release");
         let members = roots
@@ -312,7 +312,7 @@ fn dogfood_stack_save_over_frame_is_a_permanent_refusal() {
     let recipe = host.recipe("app", 0).to_string();
     let names = (0..48).map(|i| format!("root{i:02}")).collect::<Vec<_>>();
     let arguments = format!(r#"deploy.arguments=["{}"]"#, "a".repeat(400_000));
-    let manifest = host.stack(
+    let manifest = host.app_release(
         &names
             .iter()
             .map(|name| (name.clone(), recipe.clone()))
@@ -331,7 +331,7 @@ fn dogfood_stack_save_over_frame_is_a_permanent_refusal() {
         assert_eq!(error["retry"], serde_json::json!({"kind": "none"}));
         let detail = error["message"].as_str().unwrap();
         assert!(
-            detail.contains("StackSave") && detail.contains("48 roots"),
+            detail.contains("StackSave") && detail.contains("48 members"),
             "{detail}"
         );
         let bytes: usize = detail
@@ -414,7 +414,7 @@ fn dogfood_stack_save_over_frame_is_a_permanent_refusal() {
 }
 
 #[test]
-fn dogfood_stack_over_frame_uploads_recipes_on_demand() {
+fn dogfood_revision_over_frame_uploads_recipes_on_demand() {
     use crate::{
         launcher::session::{Attempt, Group, Wire},
         operator::*,
@@ -434,7 +434,7 @@ fn dogfood_stack_over_frame_uploads_recipes_on_demand() {
         bytes
     });
     assert!(stored.iter().map(Vec::len).sum::<usize>() > crate::operator::MAX_FRAME);
-    let manifest = host.stack(
+    let manifest = host.app_release(
         &roots
             .each_ref()
             .map(|(name, root)| (name.clone(), root.to_string())),
@@ -585,7 +585,7 @@ fn stack_save_refusal_reports_no_effect() {
     let host = MockHost::new();
     let recipe = host.recipe("app", 0).to_string();
     let names = ["control", "integrations"].map(str::to_owned);
-    let manifest = host.stack(&names.each_ref().map(|name| (name.clone(), recipe.clone())));
+    let manifest = host.app_release(&names.each_ref().map(|name| (name.clone(), recipe.clone())));
     for (class, code) in [
         (Class::BucketRequired, "bucket_required"),
         (Class::LifecycleUnknown, "lifecycle_unknown"),
@@ -626,7 +626,8 @@ fn live_release_refuses_unresolved_and_stale_inputs_before_effects() {
     let host = MockHost::new();
     let recipe = host.recipe("app", 0).to_string();
     let names = ["control", "integrations"].map(str::to_owned);
-    let mut manifest = host.stack(&names.each_ref().map(|name| (name.clone(), recipe.clone())));
+    let mut manifest =
+        host.app_release(&names.each_ref().map(|name| (name.clone(), recipe.clone())));
     let bound = std::mem::take(&mut manifest.bound);
     let (_, result) = host.deploy_and_wake(&manifest, &[]);
     let error = format!("{:?}", result.expect_err("an unbound slot refuses"));
@@ -665,7 +666,7 @@ fn explicit_package_store_binds_review_and_staging_without_default_fallback() {
     }
     let host = MockHost::new();
     let recipe = host.recipe("web", 0).to_string();
-    let release = host.stack(&[("web".into(), recipe.clone())]);
+    let release = host.app_release(&[("web".into(), recipe.clone())]);
     let first = host.root.join("first");
     let second = host.root.join("second");
     let root = hirsel_core_driver::test_fixtures::pin_library(&release.dir, "web", &first);
@@ -741,5 +742,5 @@ fn explicit_package_store_binds_review_and_staging_without_default_fallback() {
     assert_eq!(fs::read(&lock).unwrap(), b"invalid");
 }
 
-#[path = "fleet_stack_laws.rs"]
+#[path = "fleet_revision_laws.rs"]
 mod fleet_laws;

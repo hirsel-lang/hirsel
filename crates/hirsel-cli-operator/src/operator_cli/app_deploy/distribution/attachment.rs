@@ -9,7 +9,7 @@ use crate::operator::{
     AppPermissions, AppSelection, ClassLine, ClassRoom, Code, Fates, HeldFate, HubAttachment,
     HubTarget, Phase, Precondition, StackPlan,
 };
-use crate::operator_cli::{finite::Effect, plan_render, stack};
+use crate::operator_cli::{finite::Effect, plan_render, revision};
 use hirsel_core_driver::app::distribution::{
     PermissionKind, PermissionOffer, PermissionRecovery, review_digest,
 };
@@ -278,7 +278,7 @@ impl Request {
         };
         report["attachment"] = describe(&install.tenant, &binding);
         install.attachment = Some(binding);
-        let name = install.stack_name();
+        let name = install.revision_name();
         let plan = StackPlan {
             name,
             previous: previous.map(|p| p.revision.to_vec()),
@@ -412,7 +412,7 @@ impl Decision {
         report["reviewable"] = true.into();
         let result = json!({"installation_decision":hex::encode(&digest),"install_id":hex::encode(&install.install_id),
             "previous":self.plan.previous.as_deref().map(hex::encode),"members":[],"stack":self.plan.name,"distribution":report});
-        stack::fits_frame(&self.plan)?;
+        revision::fits_frame(&self.plan)?;
         let Some(saved) = saved else {
             env.set_outcome("Planned", Effect::None);
             env.set_result(result);

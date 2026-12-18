@@ -377,7 +377,7 @@ impl Declaration {
             .map(|raw| {
                 hex::decode(&raw)
                     .filter(|b| b.len() == 32)
-                    .ok_or("invalid previous stack revision digest")
+                    .ok_or("invalid previous deployment revision digest")
             })
             .transpose()?;
         let mut challenges = std::collections::BTreeMap::new();
@@ -477,7 +477,7 @@ impl Declaration {
         })
     }
 
-    pub fn is_stack(&self) -> bool {
+    pub fn saves_revision(&self) -> bool {
         self.revision.is_some()
     }
 

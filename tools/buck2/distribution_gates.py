@@ -539,7 +539,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                             data=Raw('glob(["core/programs/store/corpus/format-25/directory/*"]) + ["core/tools/operator_fixture.py"]'),
                             files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
     out.append("\n" + call(
-        "hirsel_script_test", name="app-cli-and-migrations", script="tools/tests/test_app_cli_and_migrations.py",
+        "hirsel_script_test", name="app-cli", script="tools/tests/test_app_cli.py",
         host=True,
         data=["bench/cross-place/cross_place_bench.py", "bench/cross-place/journal_gate.py",
               "bench/cross-place/hirsel.hcfg", "bench/cross-place/link_laws.hirsel", "bench/cross-place/place.hirsel",

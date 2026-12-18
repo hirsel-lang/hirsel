@@ -241,7 +241,7 @@ fn dogfood_wildcard_fronts_keep_only_literal_origin_arguments() {
 }
 
 #[test]
-fn deploy_already_at_single_and_mixed_stack() {
+fn deploy_already_at_single_and_mixed_members() {
     use crate::{
         launcher::session::{Attempt, Group, Wire},
         operator::*,
@@ -400,11 +400,11 @@ fn deploy_already_at_single_and_mixed_stack() {
     };
 
     let hub_digest = vec![0xaa; 32];
-    let stack_digest = vec![0xbb; 32];
+    let revision_digest = vec![0xbb; 32];
     let hub_hash_bytes = hub_hash.0.to_vec();
     let int_hash_bytes = int_hash.0.to_vec();
     let hub_digest_server = hub_digest.clone();
-    let stack_digest_server = stack_digest.clone();
+    let revision_digest_server = revision_digest.clone();
 
     let server = thread::spawn(move || {
         let (mut s, req) = accept_pinned(&listener);
@@ -572,7 +572,7 @@ fn deploy_already_at_single_and_mixed_stack() {
             &mut s,
             Answer::AlreadyAt {
                 recipe: vec![],
-                desired_digest: stack_digest_server,
+                desired_digest: revision_digest_server,
             },
         );
         drop(s);
@@ -680,7 +680,7 @@ fn deploy_already_at_single_and_mixed_stack() {
         env.text
             .iter()
             .any(|line| line.contains("front") && line.contains("already at")),
-        "missing stack member already at text: {:?}",
+        "missing member already at text: {:?}",
         env.text
     );
 
@@ -708,7 +708,7 @@ fn deploy_already_at_single_and_mixed_stack() {
     assert_eq!(env.result_ref()["already_at"], true);
     assert_eq!(
         env.result_ref()["desired_digest"],
-        hex::encode(&stack_digest)
+        hex::encode(&revision_digest)
     );
     let roots = env.result_ref()["roots"].as_array().unwrap();
     assert_eq!(roots.len(), 2);
@@ -750,8 +750,8 @@ fn deploy_already_at_single_and_mixed_stack() {
     server.join().unwrap();
 }
 
-#[path = "stack_frame_law.rs"]
-mod stack_frame;
+#[path = "revision_frame_law.rs"]
+mod revision_frame;
 
 /// A pinned and a published class of one template lower to the same ceiling, and only the
 /// pinned one carries the template's recipe.

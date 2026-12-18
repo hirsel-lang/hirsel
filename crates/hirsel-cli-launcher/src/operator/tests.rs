@@ -688,7 +688,7 @@ fn installation_review_binds_authority_and_complete_member_identity() {
     assert!(install.group_name(&"a".repeat(92)).is_err());
     assert!(install.group_name("a/b").is_err());
     let mut plan = StackPlan {
-        name: install.stack_name(),
+        name: install.revision_name(),
         previous: None,
         parallel: 1,
         roots: vec![StackRoot {

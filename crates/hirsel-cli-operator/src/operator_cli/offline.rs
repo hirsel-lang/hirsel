@@ -126,13 +126,13 @@ fn local_blocker(member: &str, root: &Value) -> Option<String> {
     ))
 }
 
-fn mark_unchecked(env: &mut Envelope, unchecked: &[String], stack: bool) {
+fn mark_unchecked(env: &mut Envelope, unchecked: &[String], revision: bool) {
     env.result_mut()["unchecked"] = json!(unchecked);
     if unchecked.is_empty() {
         return;
     }
-    let frame = if stack {
-        ", sizing and the stack frame"
+    let frame = if revision {
+        ", sizing and the StackSave frame"
     } else {
         " and sizing"
     };
@@ -195,16 +195,16 @@ pub(super) fn offline_plan(
     env.set_outcome("Planned", super::finite::Effect::None);
     let mut preflight = OfflinePreflight::new(compiler);
     let mut unchecked = Vec::new();
-    if declaration.is_stack() {
+    if declaration.saves_revision() {
         if selected.is_some() {
             return Err(Failure::input(
                 "group",
-                "a stack deployment requires a whole-host context and includes every root",
+                "an App release deploys every member and requires a whole-host context",
             ));
         }
         let mut roots = Vec::new();
         let mut unresolved = Vec::new();
-        let mut stack_roots = Some(Vec::new());
+        let mut revision_roots = Some(Vec::new());
         let mut topology = Vec::new();
         let mut blocker = None;
         let mut desired = None;
@@ -214,7 +214,7 @@ pub(super) fn offline_plan(
                 .map_err(|why| Failure::input("manifest", why))?;
             let unbound = group.unbound.clone();
             let job = group.job;
-            let stack_dependencies = group.dependencies.clone();
+            let member_dependencies = group.dependencies.clone();
             let secrets = sealed_json(&group.sealed);
             desired = Some(hex::encode(&group.desired_digest));
             let spread = group.spread.clone();
@@ -274,8 +274,8 @@ pub(super) fn offline_plan(
             if input.is_none() {
                 unchecked.push(member.to_owned());
             }
-            stack_roots = match (stack_roots, input) {
-                (Some(mut stack_roots), Some((input, approvals))) => {
+            revision_roots = match (revision_roots, input) {
+                (Some(mut revision_roots), Some((input, approvals))) => {
                     let ask = intent(
                         &[0; 16],
                         widest_subject(&registration.name),
@@ -284,30 +284,34 @@ pub(super) fn offline_plan(
                         approvals,
                         true,
                     )?;
-                    stack_roots.push(super::stack::stack_root(&ask, stack_dependencies, job));
-                    Some(stack_roots)
+                    revision_roots.push(super::revision::member_root(
+                        &ask,
+                        member_dependencies,
+                        job,
+                    ));
+                    Some(revision_roots)
                 }
                 _ => None,
             };
         }
-        let stack_name = declaration
+        let revision_name = declaration
             .installation
             .as_ref()
-            .map(|i| i.stack_name())
+            .map(|i| i.revision_name())
             .or_else(|| declaration.revision.clone())
             .expect("a release names its revision");
-        if let Some(stack_roots) = stack_roots {
-            super::stack::fits_frame(&crate::operator::StackPlan {
+        if let Some(revision_roots) = revision_roots {
+            super::revision::fits_frame(&crate::operator::StackPlan {
                 installation: declaration.installation.clone(),
-                name: stack_name.clone(),
+                name: revision_name.clone(),
                 previous: Some(vec![0; 32]),
-                parallel: stack_roots.len() as u64,
-                roots: stack_roots,
+                parallel: revision_roots.len() as u64,
+                roots: revision_roots,
             })?;
         }
         env.set_result(json!({
             "mode": "offline",
-            "stack": stack_name,
+            "stack": revision_name,
             "desired_digest": desired,
             "roots": roots,
             "unresolved": unresolved,

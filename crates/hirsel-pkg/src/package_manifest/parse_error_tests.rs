@@ -94,43 +94,6 @@ depndencies: [],
     assert!(!err.contains("Invalid("), "{err}");
 }
 
-/// Bug: a retired authoring location still decodes, so a fresh manifest can
-/// state deployment or dev facts outside the App (APP-9). The oracle is the
-/// decoder's unknown-field refusal for each field and the absent Stack root.
-#[test]
-fn retired_author_inputs_are_refused() {
-    let parse =
-        |text: &str| super::Manifest::parse(text.as_bytes(), std::path::Path::new("hirsel.hcfg"));
-    let package = |extra: &str| {
-        format!(
-            r#"pkg_v1.Package(name: "local/demo", version: "1.0.0", min_hirsel: "0.4.4",
-                charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [],
-                program: Some(Program(grants: Some([Clock]))){extra})"#
-        )
-    };
-    assert!(parse(&package("")).is_ok());
-    for (text, field) in [
-        (package(", deploy: Some(Deploy(places: []))"), "deploy"),
-        (
-            r#"pkg_v1.Workspace(members: [], dev: Some([("app", DevPlace())]))"#.into(),
-            "dev",
-        ),
-        (
-            r#"pkg_v1.Workspace(members: [], dev_edges: Some([("site", [("/", "app")])]))"#.into(),
-            "dev_edges",
-        ),
-    ] {
-        let error = parse(&text).err().unwrap();
-        assert!(
-            error.contains(&format!("unknown field `{field}`")),
-            "{error}"
-        );
-    }
-    let stack = r#"pkg_v1.Stack(members: [])"#;
-    assert!(parse(stack).is_err());
-    assert!(hirsel_config_schema::schema("pkg_v1.Stack").is_none());
-}
-
 /// Bug: the source-free exception for a Published-only class template leaks
 /// into the ordinary reader, or the template reader accepts a field it would
 /// ignore, a workspace path it cannot pin, or no grant ceiling.

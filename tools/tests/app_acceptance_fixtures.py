@@ -28,7 +28,6 @@ import json
 import os
 from pathlib import Path
 import pty
-import re
 import select
 import shutil
 import signal
@@ -496,98 +495,3 @@ def verify_movable_bundle(install_root: Path) -> tuple[bool, list[str]]:
         check_entry(f"asset:{rel}", rel, expected)
 
     return not errors, errors
-
-
-LEGACY_AUTHOR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("pkg_v1.Stack", re.compile(r"\bpkg_v1\.Stack\b")),
-    ("StackMember", re.compile(r"\bStackMember\b")),
-    ("StackRole", re.compile(r"\bStackRole\b")),
-    (
-        "Workspace.dev",
-        re.compile(r"(?:\bWorkspace\s*\((?:[^()]|\([^()]*\))*\bdev\s*:|\bWorkspace\.dev\b)"),
-    ),
-    ("Workspace.dev_edges", re.compile(r"\bdev_edges\b")),
-    ("DevPlace", re.compile(r"\bDevPlace\b")),
-    ("DevArgument", re.compile(r"\bDevArgument\b")),
-    ("DevSdk", re.compile(r"\bDevSdk\b")),
-    ("hirsel_stack_bind", re.compile(r"\bstack\s+bind\b")),
-    ("Deploy.serve", re.compile(r"\bDeploy\s*\((?:[^()]|\([^()]*\))*\bserve\s*:")),
-    (
-        "Package.deploy_places",
-        re.compile(r"\bdeploy\s*:\s*Some\s*\(\s*Deploy\s*\((?:[^()]|\([^()]*\))*\bplaces\s*:"),
-    ),
-)
-
-LEGACY_FILES_TO_REMOVE: tuple[str, ...] = (
-    "crates/hirsel-config-schema/rules/pkg_v1.Stack.witness",
-    "crates/hirsel-config-schema/fixtures/stack.hcfg",
-    "crates/hirsel-config-schema/fixtures/front-stack.hcfg",
-    "crates/hirsel-cli-operator/src/operator_cli/stack_bind.rs",
-    "crates/hirsel-cli-operator/src/operator_cli/stack_bind_law.rs",
-)
-
-DEFAULT_REMOVAL_SCAN_PATHS: tuple[str, ...] = (
-    "bench",
-    "tools",
-    "core/tools",
-    "core/programs",
-    "crates",
-    "editors",
-    "docs",
-)
-
-
-def scan_removal_sweep(
-    repo_root: Path,
-    *,
-    scan_paths: tuple[str, ...] = DEFAULT_REMOVAL_SCAN_PATHS,
-    exclude_files: frozenset[str] = frozenset({
-        "tools/tests/app_acceptance_fixtures.py",
-        "tools/tests/app_acceptance_workspaces.py",
-        "tools/tests/test_app_acceptance_fixtures.py",
-    }),
-) -> dict[str, object]:
-    """Return a structured report of remaining legacy public author inputs and files.
-
-    Covers `bench`, `tools`, `core/tools`, `core/programs`, `crates` (including generated
-    help text such as `crates/hirsel-cli-args/src/help_text.rs`), `editors`, and `docs`
-    (including `docs/` top-level guides, specs, and generated `.txt`/`.json` help files).
-    """
-    repo_root = Path(repo_root)
-    existing_legacy_files = [
-        rel for rel in LEGACY_FILES_TO_REMOVE if (repo_root / rel).exists()
-    ]
-    pattern_hits: dict[str, list[str]] = {name: [] for name, _ in LEGACY_AUTHOR_PATTERNS}
-    for rel_root in scan_paths:
-        base = repo_root / rel_root
-        if not base.exists():
-            continue
-        for file in sorted(base.rglob("*")):
-            if not file.is_file() or file.is_symlink():
-                continue
-            rel = file.relative_to(repo_root).as_posix()
-            if rel in exclude_files:
-                continue
-            if file.suffix not in (
-                ".rs",
-                ".py",
-                ".hirsel",
-                ".hcfg",
-                ".md",
-                ".txt",
-                ".json",
-                ".mjs",
-                ".sh",
-            ):
-                continue
-            try:
-                text = file.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            for name, regex in LEGACY_AUTHOR_PATTERNS:
-                if regex.search(text):
-                    pattern_hits[name].append(rel)
-    return {
-        "existing_legacy_files": existing_legacy_files,
-        "pattern_hits": {k: sorted(set(v)) for k, v in pattern_hits.items()},
-    }

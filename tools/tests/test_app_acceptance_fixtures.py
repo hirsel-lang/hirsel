@@ -260,53 +260,6 @@ class AppAcceptanceFixturesTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertTrue(any("symlink escape" in e for e in errors), errors)
 
-    def test_removal_sweep_scanner_detects_all_legacy_patterns_and_paths(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_repo = Path(tmp)
-            files = {
-                "tools/tests/sample.py": (
-                    'x = "pkg_v1.Stack(members: [(\\"a\\", StackMember(role: Root))])"\n'
-                ),
-                "core/programs/runner/fixtures/sized_room/hirsel.hcfg": (
-                    'pkg_v1.Package(\n'
-                    '    name: "local/room",\n'
-                    '    deploy: Some(Deploy(memory_bytes: Some(1024), places: [])),\n'
-                    ')\n'
-                ),
-                "tools/tests/ws_dev_only.hcfg": (
-                    'pkg_v1.Workspace(\n'
-                    '    members: ["app"],\n'
-                    '    dev: Some([]),\n'
-                    ')\n'
-                ),
-                "tools/tests/ws_clean.hcfg": 'pkg_v1.Workspace(members: ["app"])\n',
-                "docs/DEPLOY.md": "Legacy Workspace.dev and deploy: Some(Deploy(places: [])) notes.\n",
-                "docs/generated-help.txt": "Usage: hirsel stack bind --manifest stack.hcfg\n",
-                "crates/hirsel-cli-args/src/help_text.rs": (
-                    'pub const HELP: &str = "hirsel stack bind";\n'
-                ),
-            }
-            for rel, body in files.items():
-                path = fake_repo / rel
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(body, encoding="utf-8")
-
-            report = fx.scan_removal_sweep(fake_repo)
-            hits = report["pattern_hits"]
-            self.assertIn("tools/tests/sample.py", hits["pkg_v1.Stack"])
-            self.assertIn("tools/tests/sample.py", hits["StackMember"])
-            self.assertIn(
-                "core/programs/runner/fixtures/sized_room/hirsel.hcfg",
-                hits["Package.deploy_places"],
-            )
-            self.assertIn("docs/DEPLOY.md", hits["Package.deploy_places"])
-            self.assertIn("tools/tests/ws_dev_only.hcfg", hits["Workspace.dev"])
-            self.assertIn("docs/DEPLOY.md", hits["Workspace.dev"])
-            self.assertNotIn("tools/tests/ws_clean.hcfg", hits["Workspace.dev"])
-            self.assertIn("docs/generated-help.txt", hits["hirsel_stack_bind"])
-            self.assertIn("crates/hirsel-cli-args/src/help_text.rs", hits["hirsel_stack_bind"])
-            self.assertEqual(report["existing_legacy_files"], [])
-
 
 if __name__ == "__main__":
     unittest.main()

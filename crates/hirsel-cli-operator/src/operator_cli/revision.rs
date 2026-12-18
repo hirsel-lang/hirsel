@@ -26,14 +26,14 @@ use sha2::{Digest, Sha256};
 pub(super) fn fits_frame(revision: &StackPlan) -> Result<(), Failure> {
     let ask = Ask::Pinned(0, 0, Ask::StackSave(revision.clone()).encode());
     let object = format!(
-        "the StackSave of stack `{}` ({} roots)",
+        "the StackSave of deployment revision `{}` ({} members)",
         revision.name,
         revision.roots.len()
     );
     crate::operator::fits_frame(&object, ask.encode().len()).map_err(Failure::io)
 }
 
-pub(super) fn stack_root(begin: &Ask, dependencies: Vec<StackDependency>, job: bool) -> StackRoot {
+pub(super) fn member_root(begin: &Ask, dependencies: Vec<StackDependency>, job: bool) -> StackRoot {
     let begin = begin.encode();
     StackRoot {
         intent_digest: Sha256::digest(&begin).to_vec(),
@@ -135,7 +135,7 @@ pub(super) fn submit(
     compiler: hirsel_core_ids::CompilerIdentity,
     inputs: Inputs,
     declaration: Declaration,
-    stack_name: String,
+    revision_name: String,
     target: &Target,
     request: &[u8],
     plan: bool,
@@ -149,7 +149,7 @@ pub(super) fn submit(
         .bounds(authority, wait.map(Wait::observer))
         .map_err(|e| fleet::catalog(e, Effect::None))?;
     let distributed = declaration.installation.is_some();
-    let mut stack_name = stack_name;
+    let mut revision_name = revision_name;
     if let Some(install) = &declaration.installation {
         if install.operation != request
             || install.members != declaration.members()
@@ -160,7 +160,7 @@ pub(super) fn submit(
                 "StalePlan: expected the reviewed operation and complete member set without automatic approvals",
             ));
         }
-        stack_name = install.stack_name();
+        revision_name = install.revision_name();
     }
     let prior_parent = Parent::load(request)?;
     let approved = fleet::approval(approve)?;
@@ -265,7 +265,7 @@ pub(super) fn submit(
             prepared.approvals,
             false,
         )?;
-        let root = stack_root(&ask, dependencies, job);
+        let root = member_root(&ask, dependencies, job);
         receipts.push((
             children.len(),
             Receipt {
@@ -288,7 +288,7 @@ pub(super) fn submit(
     }
     let revision = StackPlan {
         installation: declaration.installation,
-        name: stack_name,
+        name: revision_name,
         previous: declaration.previous,
         parallel: roots.len() as u64,
         roots,
@@ -297,7 +297,7 @@ pub(super) fn submit(
     env.set_operation(json!({"kind":"stack","request_id":hex::encode(request)}));
     fits_frame(&revision)?;
     let mut review = Review::new(request);
-    review.stack(authority, &bounds, &revision)?;
+    review.revision(authority, &bounds, &revision)?;
     let parent = review.finish();
     if let Some(reply) = &approved {
         parent.approve(reply, &revision.name, desired.as_deref())?;
@@ -358,7 +358,7 @@ pub(super) fn submit(
     if resume {
         env.outcome.effect = Effect::Possible;
     }
-    eprintln!("stack request {}", hex::encode(request));
+    eprintln!("deployment revision request {}", hex::encode(request));
     env.operation_mut()["revision"] = json!(hex::encode(&expected));
     env.operation_mut()["reconciling"] = json!(resume);
     let reconciled = if resume {
@@ -378,7 +378,7 @@ pub(super) fn submit(
             Answer::Error(c, v) => return Err(refused(c, v)),
             _ => {
                 return Err(Failure::damaged(
-                    "OutcomeUnknown: expected the original current stack revision",
+                    "OutcomeUnknown: expected the original current deployment revision",
                 ));
             }
         }
@@ -452,7 +452,7 @@ pub(super) fn submit(
             }
             _ => {
                 return Err(Failure::damaged(
-                    "OutcomeUnknown: expected stack revision digest",
+                    "OutcomeUnknown: expected deployment revision digest",
                 ));
             }
         };
@@ -472,7 +472,7 @@ pub(super) fn submit(
             Answer::Error(c, v) => return Err(refused(c, v)),
             _ => {
                 return Err(Failure::damaged(
-                    "OutcomeUnknown: expected the current stack revision",
+                    "OutcomeUnknown: expected the current deployment revision",
                 ));
             }
         };
@@ -485,7 +485,7 @@ pub(super) fn submit(
             || hex::encode(&row.intent_digest) != intent.intent_digest
         {
             return Err(Failure::damaged(
-                "OutcomeUnknown: stack receipt differs from the saved intent",
+                "OutcomeUnknown: deployment revision receipt differs from the saved intent",
             ));
         }
     }
@@ -584,14 +584,14 @@ pub(super) fn rollback(
         .ok_or_else(|| {
             Failure::input(
                 "revision",
-                "stack revision must be 64 hexadecimal characters",
+                "deployment revision must be 64 hexadecimal characters",
             )
         })?;
     let authority = target.authority()?;
     let rb_plan = match target.query(authority, &Ask::StackRollback(rev_digest.clone()), wait)? {
         Answer::StackRollback(plan) if plan.revision == rev_digest => plan,
         Answer::Error(c, v) => return Err(Failure::authority(c, v)),
-        _ => return Err(Failure::damaged("expected stack rollback plan")),
+        _ => return Err(Failure::damaged("expected deployment rollback plan")),
     };
     let distributed = rb_plan.installation.is_some();
     let plan = matches!(mode, Rollback::Plan);
@@ -627,7 +627,7 @@ pub(super) fn rollback(
     let mut cached_bounds: Option<crate::operator::Bounds> = None;
     let total = rb_plan.roots.len();
     let mut results: Vec<Option<serde_json::Value>> = vec![None; total];
-    let mut stack_roots = Vec::new();
+    let mut revision_roots = Vec::new();
     let mut release_children = Vec::new();
     let mut retire_children = Vec::new();
 
@@ -714,7 +714,7 @@ pub(super) fn rollback(
                     },
                     plan && !distributed,
                 )?;
-                stack_roots.push(stack_root(&ask, Vec::new(), false));
+                revision_roots.push(member_root(&ask, Vec::new(), false));
                 release_children.push((idx, name, activation, id, loc, ask, upload));
             }
             StackRollbackAction::RollbackRetire(subject) => {
@@ -763,10 +763,10 @@ pub(super) fn rollback(
         return Ok(());
     }
 
-    eprintln!("stack rollback request {}", hex::encode(request));
+    eprintln!("deployment rollback request {}", hex::encode(request));
     let mut new_revision_hex: Option<String> = None;
 
-    if !stack_roots.is_empty() {
+    if !revision_roots.is_empty() {
         let mut installation = rb_plan.installation;
         if let Some(install) = &mut installation {
             install.operation = request.to_vec();
@@ -775,8 +775,8 @@ pub(super) fn rollback(
             installation,
             name: rb_plan.stack.clone(),
             previous: Some(rb_plan.current_head),
-            parallel: stack_roots.len() as u64,
-            roots: stack_roots,
+            parallel: revision_roots.len() as u64,
+            roots: revision_roots,
         };
         if let Some(decision) =
             revision.installation_decision((authority >> 64) as u64, authority as u64)
@@ -852,7 +852,7 @@ pub(super) fn rollback(
                 env.outcome.effect = super::finite::Effect::None;
                 return Err(Failure::authority(c, v));
             }
-            _ => return Err(Failure::damaged("expected stack revision digest")),
+            _ => return Err(Failure::damaged("expected deployment revision digest")),
         };
         if let Some(new_digest) = saved {
             let new_hex = hex::encode(&new_digest);
@@ -866,7 +866,7 @@ pub(super) fn rollback(
                         rows
                     }
                     Answer::Error(c, v) => return Err(Failure::authority(c, v)),
-                    _ => return Err(Failure::damaged("expected the current stack revision")),
+                    _ => return Err(Failure::damaged("expected the current deployment revision")),
                 };
             for ((idx, name, activation, id, loc, ask, upload), row) in
                 release_children.into_iter().zip(status)
@@ -874,7 +874,7 @@ pub(super) fn rollback(
                 if row.request != id || row.intent_digest != Sha256::digest(ask.encode()).as_slice()
                 {
                     return Err(Failure::damaged(
-                        "stack receipt differs from the saved intent",
+                        "deployment revision receipt differs from the saved intent",
                     ));
                 }
                 loc.announce()?;

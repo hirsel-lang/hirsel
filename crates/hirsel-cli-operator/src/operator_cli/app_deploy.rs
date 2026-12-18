@@ -188,7 +188,7 @@ impl Review {
         }
         let declaration = self.declaration(&inputs.settings)?;
         let revision = self.plan.key.clone();
-        super::stack::submit(
+        super::revision::submit(
             self.compiler,
             inputs,
             declaration,

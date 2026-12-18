@@ -395,18 +395,18 @@ fn secret_status_manifest_reconciliation() {
     run_ok(&["set", "edge.4", "--encrypted"], edge_blob.as_bytes());
     run_ok(&["set", "fleet_bucket"], FIRST);
 
-    let stack_dir = root.join("deploy-dir");
+    let app_dir = root.join("deploy-dir");
     let member = |key: &str, grants: &str| {
-        fs::create_dir_all(stack_dir.join(key)).unwrap();
+        fs::create_dir_all(app_dir.join(key)).unwrap();
         fs::write(
-            stack_dir.join(key).join("hirsel.hcfg"),
+            app_dir.join(key).join("hirsel.hcfg"),
             format!(
                 r#"pkg_v1.Package(name: "local/{key}", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program(grants: Some([{grants}]))))"#
             ),
         )
         .unwrap();
         fs::write(
-            stack_dir.join(key).join("main.hirsel"),
+            app_dir.join(key).join("main.hirsel"),
             "pub fn main() -> Result[(), ()] { Ok(()) }",
         )
         .unwrap();
@@ -423,12 +423,12 @@ fn secret_status_manifest_reconciliation() {
         r#"Secret(parameter: "api", source: Sealed("api_token"), policy: "mac")"#,
     );
     fs::write(
-        stack_dir.join("hirsel.hcfg"),
+        app_dir.join("hirsel.hcfg"),
         r#"pkg_v1.Workspace(members: ["web", "worker"])"#,
     )
     .unwrap();
     fs::write(
-        stack_dir.join("app.hirsel"),
+        app_dir.join("app.hirsel"),
         r#"pub fn compose() -> app.App {
     let web = app.place("web", "web")
     let worker = app.place("worker", "worker")
@@ -437,13 +437,13 @@ fn secret_status_manifest_reconciliation() {
 "#,
     )
     .unwrap();
-    let direct_manifest = stack_dir.join("app.hirsel");
+    let direct_manifest = app_dir.join("app.hirsel");
 
     run_ok(&["set", "api_token"], FIRST);
     let missing_out = invoke(
         &host,
         &state,
-        &["status", "--manifest", stack_dir.to_str().unwrap()],
+        &["status", "--manifest", app_dir.to_str().unwrap()],
         b"",
     );
     assert_eq!(missing_out.status.code(), Some(1));
@@ -492,10 +492,7 @@ fn secret_status_manifest_reconciliation() {
 
     run_ok(&["set", "signing_key"], SECOND);
     run_ok(&["rotate", "api_token"], SECOND);
-    for target in [
-        stack_dir.to_str().unwrap(),
-        direct_manifest.to_str().unwrap(),
-    ] {
+    for target in [app_dir.to_str().unwrap(), direct_manifest.to_str().unwrap()] {
         let ok_json = run_ok(&["status", "--manifest", target, "--json"], b"");
         let env: Value = serde_json::from_str(&ok_json).unwrap();
         assert_eq!(env["exit"], 0, "{target}: {env}");
@@ -781,7 +778,7 @@ fn secret_status_manifest_reconciliation() {
     assert!(!missing_settings.status.success());
 
     let packages = root.join("packages");
-    hirsel_core_driver::test_fixtures::pin_library(&stack_dir, "web", &packages);
+    hirsel_core_driver::test_fixtures::pin_library(&app_dir, "web", &packages);
     let path = packages.to_str().unwrap();
     let status = |args: &[&str]| {
         let out = Command::new(&binary)

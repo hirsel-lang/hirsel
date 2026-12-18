@@ -570,7 +570,7 @@ store path to the host nor saves it in a plan or operation receipt. Identical re
 inputs give the same desired and decision digests across stores. Standalone manifests
 and `--source` do not accept this option.
 
-When `DIR` holds an `app.hirsel` composition, deploy checks it once for the deploy selection (every hosted member; it takes no `--group`) and plans from that checked plan. Each hosted root, job and Pinned template is a required recipe slot. `--recipe MEMBER=HASH` repeats over that one namespace; a bare `--recipe HASH` binds the only slot of a one-slot release. Deploy refuses a duplicate, unknown or ambiguous binding and a malformed hash. A bound slot is reported `unverified recipe KEY` and an unbound one `missing required recipe KEY` in `unresolved`; neither is verified until its object is checked. The operator's `--set` assignments form the reviewed inputs of `operator_decision_digest`; they leave `desired_state_digest` unchanged. Immediately before any effect deploy reopens the reviewed inputs and refuses with `APP-STALE` if the composition, a package, its lock or an asset changed. An offline result is the checked plan with `mode: "offline"`; `ship.artifact_digest` stays empty because an offline plan builds nothing. A live deploy checks each bound recipe object against the selected host's target, then refuses while any slot is still unresolved; it saves the release as a Stack revision named by the release key.
+When `DIR` holds an `app.hirsel` composition, deploy checks it once for the deploy selection (every hosted member; it takes no `--group`) and plans from that checked plan. Each hosted root, job and Pinned template is a required recipe slot. `--recipe MEMBER=HASH` repeats over that one namespace; a bare `--recipe HASH` binds the only slot of a one-slot release. Deploy refuses a duplicate, unknown or ambiguous binding and a malformed hash. A bound slot is reported `unverified recipe KEY` and an unbound one `missing required recipe KEY` in `unresolved`; neither is verified until its object is checked. The operator's `--set` assignments form the reviewed inputs of `operator_decision_digest`; they leave `desired_state_digest` unchanged. Immediately before any effect deploy reopens the reviewed inputs and refuses with `APP-STALE` if the composition, a package, its lock or an asset changed. An offline result is the checked plan with `mode: "offline"`; `ship.artifact_digest` stays empty because an offline plan builds nothing. A live deploy checks each bound recipe object against the selected host's target, then refuses while any slot is still unresolved; it saves the App release as a deployment revision named by the release key.
 Pass `--plan --offline` (optionally with `--code-store DIR` and `--plan-out FILE`) to lower and validate a declaration locally with no host context or network calls. A Place may declare several distinct `app.placement` regions. Each one is an eligible location for that Place's one writer, and the offline plan lists them in the root's `create.spread` and `topology` `regions`. Stating the same region twice, or giving an invalid region, fails the plan. A deploy to a host refuses a Place with more than one eligible region before it contacts the host, because the host seats each Place on itself. A Pinned class template with no bound recipe does not fail the plan: its root lists it in `unbound_templates`, the root is reported in `unresolved` and the release in `app.unresolved`, and a live deploy refuses it.
 Every plan reports `result.topology`. It has `policy_digest`, `snapshot_revision`, `sample_age_seconds`, `reasons` and `failure_scenarios`, plus one entry per root in `roots`. Each root entry lists `required_capabilities`, eligible `regions`, the evaluated `target`, `profile`, `carrier`, `dependencies`, `headroom`, the state of each fact in `facts` and the facts not yet `Verified` in `missing_evidence`. A fact is `Verified`, `Declared` or `Unknown`. A declaration or a supplied digest whose object is not local is `Declared`, never `Verified`. An offline plan reads no snapshot and measures nothing. It reports `catalog`, `contact`, `store` and `headroom` as `Unknown`, and leaves `policy_digest`, `snapshot_revision` and `sample_age_seconds` null. The text output adds one `blocker` line: the first actionable local blocker, or `no local blocker` followed by how to plan against the Catalog. An offline plan opens no socket, starts no process and saves no operation receipt.
 An app release plan with `--offline --request-id D` also reads the parent operation this machine recorded for `D` and writes nothing. If no parent was recorded, `operation.recorded` is `false`. Otherwise `operation` carries the recorded `review_digest` and `children`, and `dispatch` is `none` before the first child could have been sent or `possible` after. When `dispatch` is `possible`, the `blocker` line is `OutcomeUnknown`, and a new plan never replaces the recorded children. If a child could have been sent but the recovery record is missing, the plan refuses with `OutcomeUnknown` and recreates nothing. A standalone package has no parent operation, so `--offline --request-id` refuses it.
@@ -583,8 +583,8 @@ A release deploy uses a whole-host context. It saves the complete revision, then
 the roots and jobs whose dependencies the catalog has satisfied. The reply includes
 each child operation ID and the names of any dependencies still blocking submission.
 Resume with the same arguments and `--request-id` after a dependency becomes ready.
-The revision is named by the release key. A replacement supplies the last revision digest as
-`deploy.stack.previous`. Decisions use the individual child operation IDs.
+The deployment revision is named by the release key. A replacement supplies the last deployment revision
+digest as `deploy.stack.previous`, a fixed settings key. Decisions use the individual child operation IDs.
 The desired catalog digest in `desired_digest` covers the checked rows of the whole declaration.
 The host's `plan_digest` also binds the decision to its catalog, request and observed predecessor.
 
@@ -626,7 +626,7 @@ of it or sends its tapes elsewhere.
 For members serving `Stream` or `Turn`, `deploy.stream_listen` selects a separate loopback
 TCP listener (default `127.0.0.1:0`). The serving Place needs its own `Net(Listen)` grant
 covering the bound endpoint. HTTP continues to use `deploy.listen`.
-Use `--set deploy.memory_bytes.MEMBER=BYTES` to set the release allowance for a stack member or a
+Use `--set deploy.memory_bytes.MEMBER=BYTES` to set the release allowance for an App member or a
 standalone package's full name. Dev uses the same setting and checked declaration. `deploy.target` selects an explicit
 target triple. `deploy.arguments` takes a JSON array of additional host-local arguments.
 
@@ -655,11 +655,11 @@ Both `hirsel op get` and `hirsel op decide` accept `@PLAN.json` in place of a ho
 
 A wait ends on install, failure, decision, ambiguity, deadline or local interruption. Duration suffixes are `ms`, `s`, `m` and `h`. Interruption leaves the host operation running.
 
-### Stack operator requests
+### Deployment revision requests
 
-Host-side multi-member releases retain the durable operator wire records
-(`StackSave`, `StackStatus`, `StackDecide`, and `StackJobResult`) independently
-of `app.hirsel` authoring. The client submits `StackSave` to the same pinned
+A deployment revision travels in the durable operator wire records
+(`StackSave`, `StackStatus`, `StackDecide`, and `StackJobResult`), which stay
+readable independently of `app.hirsel`. The client submits `StackSave` to the same pinned
 Operator socket as a single-group deploy. The server returns the desired revision
 digest. The client keeps each root's ordinary deploy receipt and original input.
 It can submit independent roots concurrently and use `StackStatus` to discover
@@ -668,13 +668,13 @@ ordinary Begin or Register exchange against the saved revision without
 re-evaluating changed `app.hirsel` source.
 
 Operators review a held root with `hirsel op get OP` and can still decide it with
-`hirsel op decide OP`. A stack client can send one `StackDecide` request containing
+`hirsel op decide OP`. A client can send one `StackDecide` request containing
 the revision digest and the reviewed `(request ID, plan digest, fates)` for each
 approved child. All entries must match. A later hold requires another review. The
-stack status keeps the child's request ID alongside its old, candidate and selected
+`StackStatus` reply keeps the child's request ID alongside its old, candidate and selected
 release so the operator can tell what took effect after a partial failure.
 
-See [Stack reconciliation](launch.md#stack-reconciliation) for dependency predicates,
+See [Deployment revision reconciliation](launch.md#deployment-revision-reconciliation) for dependency predicates,
 the job result receipt and catalog persistence.
 
 ## Output paths
@@ -2036,15 +2036,15 @@ plan"). Its headline, `SE101 accounts Account.bonus`, is the one the deploying r
 rehearsal printed in its `rollback:` line.
 
 `hirsel rollback --revision REV [--plan] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--context NAME|/FILE] [--request-id D] [--json]`
-rolls back an entire saved stack revision identified by its 64-character hexadecimal
-digest `REV`, without requiring `hirsel.hcfg` on disk. If `REV` is the stack's current
-head revision, each non-job root reverts to the predecessor release it held before `REV`
-(or proposes retiring a genesis root with its store kept); if `REV` is an earlier
-revision, each non-job root targets the candidate release `REV` installed. Roots are
-ordered in reverse dependency order, saved as a successor stack revision linked to the
+rolls back an entire saved deployment revision identified by its 64-character hexadecimal
+digest `REV`, without requiring `app.hirsel` on disk. If `REV` is the App release's current
+head revision, each non-job member reverts to the predecessor release it held before `REV`
+(or proposes retiring a genesis member with its store kept); if `REV` is an earlier
+revision, each non-job member targets the candidate release `REV` installed. Members are
+ordered in reverse dependency order, saved as a successor deployment revision linked to the
 current head, and executed through the standard deploy and migration-refusal gates.
-Roots already at the target activation and release jobs are reported as unchanged; if
-every root is already at its target, the command exits 0 with `AlreadyAt`.
+Members already at the target activation and release jobs are reported as unchanged; if
+every member is already at its target, the command exits 0 with `AlreadyAt`.
 
 For an installed App, save and review the rollback with
 `hirsel rollback --revision REV --plan --plan-out rollback.json`.

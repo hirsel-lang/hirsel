@@ -2125,18 +2125,19 @@ retained release binding, genesis claim pair and claim attempt before issuing th
 Route selection waits for a matching `PlaceOpened`, including the successor claim and its attempt.
 The caller supplies the launcher's Bucket backing.
 
-### Stack reconciliation
+### Deployment revision reconciliation
 
-A hosted [`app.hirsel`](app.md#app-8-hosted-release-and-durable-identity) release lowers to a
-stack revision named by the App key, with declared `app.host` and `app.job` members as roots
-and `app.readiness` edges as dependencies; the host's durable `Stack*` operator records remain
-inspectable and recoverable independently of `app.hirsel`
-([APP-9](app.md#app-9-single-authoring-surface)). A stack revision names an ordered set of root
+A hosted [`app.hirsel`](app.md#app-8-hosted-release-and-durable-identity) App release lowers to a
+deployment revision named by the App key, with declared `app.host` and `app.job` members as roots
+and `app.readiness` edges as dependencies. The host keeps each revision in its durable `Stack*`
+operator records, with the `hirsel.operator.stack.*` and `hirsel.host.stack.*` digest domains
+and the `deploy.stack.previous` setting; the records remain inspectable and recoverable
+independently of `app.hirsel` ([APP-9](app.md#app-9-single-authoring-surface)). A deployment revision names an ordered set of root
 group operations and their dependency graph. Each root names the original canonical Begin or
 Register request and its SHA-256 intent digest. A class child still has its class identity and
-enters through its Hub's Places grant. A stack cannot list it as a root.
+enters through its Hub's Places grant. A deployment revision cannot list it as a root.
 
-A live App Stack preview reads the pinned Catalog's bounds and group
+A live App release preview reads the pinned Catalog's bounds and group
 preconditions. It stops before `StackSave`, Begin, Register or upload. The
 operator saves the parent and child intents privately for later approval.
 The review digest is SHA-256 over the operator codec for the string
@@ -2147,7 +2148,7 @@ request in the inner Ask and recompute its intent digest. This binds the
 target, limits, group precondition, registration, grants, captured artifacts,
 roles and dependencies independently of the connection or fresh request IDs.
 The saved operation separately binds the actual requests and inner Ask
-digests. The review authorizes submission of exactly this Stack. Each later
+digests. The review authorizes submission of exactly this deployment revision. Each later
 held decision still needs its own review.
 
 Before first submission the operator durably publishes a private parent map
@@ -2157,14 +2158,14 @@ group, full predecessor, input and intent digests. A retained installation
 member keeps its existing committed identity. A conflicting map, missing
 child receipt or orphaned marker prevents dispatch. On resume the operator
 queries the pinned `StackStatus` for the expected revision first. Only an
-explicit unknown revision permits resubmission of the original Stack.
+explicit unknown revision permits resubmission of the original deployment revision.
 Check every ordered receipt against its group, request and exact intent
 before dispatching any child. Report installed children without submitting
-them again. A held sibling leaves the operation partial. A Stack receipt
+them again. A held sibling leaves the operation partial. A deployment revision receipt
 alone proves neither a remote placement nor live origin authority.
 
 On the Operator socket, `StackSave` compares the supplied predecessor revision with the
-catalog's current revision for the stack name. The catalog checks the child preconditions,
+catalog's current revision for the App release name. The catalog checks the child preconditions,
 unique names and request IDs, dependency types and acyclicity, listener and hostname
 ownership, Store directories, and the combined tenant group and edge route limits.
 The protocol accepts up to 64 roots and 256 dependencies. The plan supplies a positive
@@ -2180,7 +2181,7 @@ the digest of the whole desired state. A revision with a release job goes throug
 ordinary submission so each new job request can record its own completion.
 
 The client submits each child on its own ordinary deploy exchange with the original
-request bytes. The host checks the active stack revision before opening an operation or
+request bytes. The host checks the active deployment revision before opening an operation or
 acting on a held approval. Open admission, preparation and cut operations count against
 the parallel limit. The regular tenant and host budgets still apply. The host checks
 dependencies when admitting a child. A `started` dependency requires a launched serving
@@ -2195,7 +2196,7 @@ job's durable result with `StackJobResult`, tied to the exact installed candidat
 digest of its completion receipt. Repeating the same receipt is idempotent. Another
 result for that job request conflicts. A required job needs success. An optional
 dependency with a failed terminal operation or a recorded failed job result may be
-skipped. A failed or uncertain job can be located by its stack revision and child
+skipped. A failed or uncertain job can be located by its deployment revision and child
 request ID. The operator owns the job invocation and recovery of uncertain external effects.
 
 Each root retains its own grant and entry review. The operator can inspect or decide
@@ -3191,7 +3192,7 @@ The launcher still receives a whole `launcher.Tree`, which the host assembles.
   declaring package's direct alias to its published name, major and pinned root.
   A selection must agree. For source input the captured lock must identify the
   member, its edge and that published root. Only the captured workspace can
-  supply an inherited alias. Attested input, including a stack member, requires
+  supply an inherited alias. Attested input, including an App member, requires
   an explicit published pin in that package and the exact read-only target grant
   in both the program and the recipe. The operator reads verified package
   content offline under the normal locator rules. A missing entry, mismatched

@@ -397,7 +397,7 @@ impl Install<'_> {
                         .decision = stage.to_vec();
                     self.wait.map(super::Wait::restart).transpose()?;
                 }
-                super::super::stack::submit(
+                super::super::revision::submit(
                     compiler,
                     inputs,
                     declaration,
