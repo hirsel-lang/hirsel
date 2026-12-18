@@ -1,5 +1,4 @@
-"""Lay programs out on the registered Linux target shells with the compiler's
-standalone writer and check them, the self-laid-out compiler included."""
+"""Build and check Direct programs on the registered Linux shells."""
 import ctypes
 import fcntl
 import hashlib
@@ -16,13 +15,14 @@ import subprocess
 
 import bootstrap
 
+WORKER_LIMIT = 4 << 20
+
 
 def words(*values):
     return struct.pack(f"<{len(values)}Q", *values)
 
 
 def registered_shell(work, arch="x86_64"):
-    """Compose the private dev kit and read its verified target shell back."""
     tool = [os.environ["HIRSEL_DIRECT_KIT"], f"{arch}-unknown-linux-gnu"]
     origins = [hashlib.sha256(side).hexdigest() for side in (b"producer", b"target")]
     files = [os.environ["HIRSEL_KIT_" + name] for name in
@@ -37,8 +37,7 @@ def registered_shell(work, arch="x86_64"):
     return shell, bytes(dict(row["target"]["inputs"])[10]).hex()
 
 
-def standalone(compiler, kit, units, grants, dest, limit=4 << 20):
-    """Lay out one program on the registered shell and publish it whole as `dest`."""
+def standalone(compiler, kit, units, grants, dest, limit=WORKER_LIMIT):
     shell, descriptor = kit
     result = subprocess.run(
         [compiler, "standalone", "--shell", str(len(shell)), "--descriptor", descriptor, *grants,
@@ -65,17 +64,14 @@ def unit_file(name, file):
 
 
 SOURCE_UNITS = [
-    ("source.lex", "source/lex"), ("source.number", "source/number"),
-    ("source.hcfg", "source/hcfg"), ("source.hcfg", "source/keys"),
-    ("source.syntax", "source/syntax"), ("source.syntax", "source/syntax_items"),
-    ("source.syntax", "source/syntax_copy"),
+    ("source.lex", "source/lex"), ("source.number", "source/number"), ("source.hcfg", "source/hcfg"), ("source.hcfg", "source/keys"), ("source.syntax", "source/syntax"),
+    ("source.syntax", "source/syntax_items"), ("source.syntax", "source/syntax_copy"),
 ]
 
 
-def with_source(compiler, kit, worker, main, dest):
-    # The path dependency first, then the worker, in manifest order.
-    units = [(name, unit_file(name, file).read_bytes()) for name, file in [*SOURCE_UNITS, *worker]]
-    return standalone(compiler, kit, [*units, ("main", main)], [], dest)
+def with_source(compiler, kit, worker, main, dest, *, root, layout):
+    units = [(name, (root / unit_file(name, file)).read_bytes()) for name, file in [*SOURCE_UNITS, *worker]]
+    return layout(compiler, kit, [*units, ("main", main)], [], dest, WORKER_LIMIT)
 
 
 def expect(result, code, stdout, stderr=b""):
@@ -918,9 +914,8 @@ def check_source_reader(compiler, kit, work):
     worker = [("content", "read-source/content"), ("exports", "read-source/exports"),
               ("query", "read-source/query")]
     reader = with_source(compiler, kit, worker, Path("compiler/hirsel-read-source/main.hirsel").read_bytes(),
-                         work / "source-reader")
+                         work / "source-reader", root=Path.cwd(), layout=standalone)
 
-    # Encoding 7, two ordered members sharing a directory. Only the second has text.
     text = "// 猫\n// α\n".encode()
     archive = (b"\x07\x00\x06\x00\x17github.com/example/leaf\x01\x00\x00\x00\x09charge-v1"
                b"\0\0\0\0\0\x02\x10src/empty.hirsel\x01\x05empty\0"
@@ -991,7 +986,7 @@ def check_source_pin(compiler, kit, work, reader):
     observe(b"", b"", 1, 64, b"", b"")
 
 
-def publish_workers(compiler, kit, work):
+def publish_workers(compiler, kit, work, *, root, layout):
     registry = [("registry.manifest", "registry-check/manifest"),
                 ("registry.manifest", "registry-check/closure"),
                 ("registry.manifest", "registry-check/reply")]
@@ -1002,4 +997,4 @@ def publish_workers(compiler, kit, work):
                 names.append(["std.net", "net"])
             names = [*registry, *names]
         with_source(compiler, kit, names, (work / f"{group}.hirsel").read_bytes(),
-                    work / f"published-{group}")
+                    work / f"published-{group}", root=root, layout=layout)

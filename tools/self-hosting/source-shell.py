@@ -13,7 +13,7 @@ import sys
 import tempfile
 import zlib
 
-sys.path.insert(0, str(Path("tools/self-hosting").resolve()))
+sys.path.insert(0, str(Path(__file__).absolute().parent))
 import bootstrap
 from registered_shell import (
     check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
@@ -37,15 +37,9 @@ WORKER_GROUPS = {
         "dev_history_desk", "remote_build_plan", "package_consent",
         "dev_history_image", "environment_plan", "package_add_options", "elf_strip",
     ),
-    "audits": (
-        "lean_audit", "test_report", "lean_syntax", "request_envelope", "eval_desk_package",
-    ),
-    "plans": (
-        "dev_session_plan", "graph_delta", "rebind_plan", "dev_classes",
-    ),
-    "documents": (
-        "ci_oidc", "mcp_schema", "show_settings",
-    ),
+    "audits": ("lean_audit", "test_report", "lean_syntax", "request_envelope", "eval_desk_package"),
+    "plans": ("dev_session_plan", "graph_delta", "rebind_plan", "dev_classes"),
+    "documents": ("ci_oidc", "mcp_schema", "show_settings"),
     "runtime": (
         "compute_operations", "compute_signature", "foreign_imports", "foreign_late_load",
         "sim_boundary", "source_tree", "std_partition",
@@ -58,12 +52,8 @@ WORKER_GROUPS = {
         "cache_cli", "compiler_flags_plan", "compute_parity_plan", "fleet_cli",
         "recipe_grants", "request_output_plan",
     ),
-    "lean_emit": (
-        "lean_expr_emit", "lean_extract", "lean_stmt_emit",
-    ),
-    "preview": (
-        "interface_view", "tape_verdict", "operator_preview", "saved_plan",
-    ),
+    "lean_emit": ("lean_expr_emit", "lean_extract", "lean_stmt_emit"),
+    "preview": ("interface_view", "tape_verdict", "operator_preview", "saved_plan"),
     "dns": ("dns_providers",),
 }
 
@@ -148,15 +138,15 @@ def check_worker_inventory(declared, arms):
         raise SystemExit("worker inventory drift:\n  " + "\n  ".join(errors))
 
 
-def worker_units(work):
-    shell = Path("tools/self-hosting/worker-shell/main.hirsel").read_text()
+def worker_units(work, root):
+    shell = (root / "tools/self-hosting/worker-shell/main.hirsel").read_text()
     arm = re.compile(r'^        "(\w+)" => eval\.\1\.worker\(frame\),$', re.M)
     arms = arm.findall(shell)
-    manifest = Path("compiler/hirsel-guest-eval/hirsel.hcfg").read_text()
+    package = root / "compiler/hirsel-guest-eval"
+    manifest = (package / "hirsel.hcfg").read_text()
     sources = re.findall(r'\("([^"]+)\.hirsel", "(\w+)"\)', bootstrap._list(manifest, "sources"))
-    root = Path("compiler/hirsel-guest-eval")
     declared = {module for file, module in sources
-                if re.search(r"^pub fn worker\(", (root / f"{file}.hirsel").read_text(), re.M)}
+                if re.search(r"^pub fn worker\(", (package / f"{file}.hirsel").read_text(), re.M)}
     check_worker_inventory(declared, arms)
     # Keep each published program inside the same 4 MiB output budget.
     # Split only the wrapper dispatch. Compile each selected source verbatim.
@@ -180,7 +170,7 @@ def worker_units(work):
         units = ["core.sha3 sha3"]
         if group == "documents":
             units.extend([*floats, "std.base64 base64-decode"])
-        if group in ("preview", "dns"):
+        if group in ("requests", "preview", "dns"):
             units.extend(floats)
         if "dev_classes" in members or group in ("reports", "requests"):
             units.append("std.sha256 sha256")
@@ -295,6 +285,10 @@ def exercise_workers(observe, compare):
             + fields(b"scope") + b"\0" + words(0, 0) + b"\0" + words(0, 60, 90)
             + fields(b"active") + words(0, 1) + fields(b"dem0") + b"\1")
     compare("package_consent", b"\0")
+    consent = fields(b'[{"repair":{"kind":"needs_consent_flag","values":["Clock"]}}]')
+    reply = tags(1, 5) + b"Clock"
+    observe(b"\5" + words(len(reply)) + consent, b"\0\1" + words(len(reply)) + reply, "package_consent")
+    observe(b"\5" + words(len(reply) - 1) + consent, b"\0\0", "package_consent")
     desk = "dev_history_desk"
     observe(b"\0" + words(0) + b"\0", b"\1" + tags(2), desk)
     observe(b"\0" + words(1) + b"\0" + words(1, 4, 17) + b"\1" + tags(0) + words(4),
@@ -978,7 +972,7 @@ def run():
         subprocess.run([driver, "build", "compiler/hirsel-read-source", "-o", reference],
                        env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
         worker_reference(driver, work)
-        workers = worker_units(work)
+        workers = worker_units(work, Path.cwd())
         kit = registered_shell(work)
         check_source_map(compiler, kit, work)
         check_capabilities(compiler, kit, work)
@@ -990,7 +984,7 @@ def run():
         c2 = check_self_compiled(compiler, kit, work)
         check_else_if(c2, kit, work)
         check_source_pin(c2, kit, work, check_source_reader(c2, kit, work))
-        publish_workers(c2, kit, work)
+        publish_workers(c2, kit, work, root=Path.cwd(), layout=standalone)
         check_workers(work, workers)
         print("registered Direct: C2 reproduces itself through the registered shell")
 
