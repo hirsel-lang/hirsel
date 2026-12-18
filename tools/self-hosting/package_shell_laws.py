@@ -144,31 +144,28 @@ def exercise(compiler, kit, standard=None):
     try:
         base = planning(cmd)
         edit = change("lib/lib.hirsel", b"41", b"42")
-        request("library cannot emit", base, member="lib", refuse=b"missing member program")
-        checked = request("library", base, mode="check", member="lib")
-        assert checked["body"] == b"accepted: 1 files, 3 checked definitions\n"
         mismatch = (b"lib/lib.hirsel:2:37-42: LANG-11 expected `u8`, found `bool`\n"
                     b"  2 | pub fn make() -> Number { Number(n: false) }\n"
                     b"    | " + b" " * 36 + b"^~~~~\n"
                     b"  declared: bool\n  required: u8\n  hint: hirsel explain LANG-11\n")
         bad = change("lib/lib.hirsel", b"41", b"false")
-        assert request("library broken", bad, mode="check", member="lib", refuse=mismatch)["body"] == mismatch
-        shifted = FILES["lib/lib.hirsel"].replace(b"Number(n: 41", b"\n\tNumber(n: false")
-        shifted = shifted.replace(b"\n", b"\r\n")
-        request("CRLF tab site", capture({**FILES, "lib/lib.hirsel": shifted}), mode="check",
-                refuse=b"lib/lib.hirsel:3:12-17: LANG-11 expected `u8`, found `bool`\n"
-                       b"  3 |     Number(n: false) }\n    |               ^~~~~\n")
-        request("library hidden stream", change("lib/lib.hirsel", b"pub type Number",
-                b"fn unused(out: Stdout) {}\npub type Number"), mode="check", member="lib",
-                refuse=b"member capability")
-        assert request("library repair", base, mode="check", member="lib")["body"] == checked["body"]
+        # Six source functions. Only run -> value -> make, code are reachable.
+        def work(reply, checked, compiled):
+            meta = reply["meta"]
+            assert (meta["checked"], meta["reused"]) == (checked, 6 - checked)
+            code = meta["compile"]
+            assert (code["compiled"], code["reused"]) == (compiled, 4 - compiled)
+
         first = execute("cold", base, 41)
-        assert execute("unchanged", base, 41)["meta"]["checked"] == 0
+        work(first, 6, 4)
+        warm = execute("unchanged", base, 41)
+        work(warm, 0, 0)
+        assert warm["body"] == first["body"]
         summary = b"accepted: 4 files, 7 checked definitions\n"
         assert request("check", base, mode="check")["body"] == summary
         second = execute("dependency edit", edit, 42)
         assert second["body"] != first["body"]
-        assert second["meta"]["checked"] == 1 and second["meta"]["reused"] > 0
+        work(second, 1, 1)
         request("stale pin", edit, pin=sha256(base).hexdigest(), refuse=b"capture digest")
         request("wrong member", change("lib/hirsel.hcfg", b"local/math", b"local/other"),
                 refuse=b"missing frozen dependency")
@@ -193,7 +190,8 @@ def exercise(compiler, kit, standard=None):
         request("private", change("lib/lib.hirsel", b"pub fn code", b"pkg fn code"), refuse=b"app/other.hirsel")
         assert request("broken", bad, refuse=mismatch)["body"] == mismatch
         repaired = execute("repaired", edit, 42)
-        assert repaired["body"] == second["body"] and repaired["meta"]["checked"] == 0
+        work(repaired, 0, 0)
+        assert repaired["body"] == second["body"]
         assert execute("revert", base, 41)["body"] == first["body"]
         switched = execute("entry only", change("app/hirsel.hcfg", b'"run"', b'"other"'), 39)
         assert switched["meta"]["checked"] == 2
@@ -232,6 +230,20 @@ def exercise(compiler, kit, standard=None):
         assert recovered["body"] == connected["body"] and recovered["meta"]["checked"] == 0
         request("foreign file", capture({**FILES, "lib/extra.hirsel": b""}), refuse=b"unclaimed captured file")
         assert execute("restore", base, 41)["body"] == first["body"]
+
+        request("library cannot emit", base, member="lib", refuse=b"missing member program")
+        checked = request("library", base, mode="check", member="lib")
+        assert checked["body"] == b"accepted: 1 files, 3 checked definitions\n"
+        assert request("library broken", bad, mode="check", member="lib", refuse=mismatch)["body"] == mismatch
+        shifted = FILES["lib/lib.hirsel"].replace(b"Number(n: 41", b"\n\tNumber(n: false")
+        shifted = shifted.replace(b"\n", b"\r\n")
+        request("CRLF tab site", capture({**FILES, "lib/lib.hirsel": shifted}), mode="check",
+                refuse=b"lib/lib.hirsel:3:12-17: LANG-11 expected `u8`, found `bool`\n"
+                       b"  3 |     Number(n: false) }\n    |               ^~~~~\n")
+        request("library hidden stream", change("lib/lib.hirsel", b"pub type Number",
+                b"fn unused(out: Stdout) {}\npub type Number"), mode="check", member="lib",
+                refuse=b"member capability")
+        assert request("library repair", base, mode="check", member="lib")["body"] == checked["body"]
 
         # MEM-24 pays the initial 288 bytes before entry. Only the limit
         # changes on this warm transition. The start member must change.
