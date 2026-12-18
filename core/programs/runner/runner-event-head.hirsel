@@ -9,6 +9,7 @@ fn group_answers(
     ports: HeadPorts,
     db: store.Db,
     take group: List[GroupReply],
+    prefix: prof.Word,
     mut calls: List[TriggerAnswer],
 ) -> Owed {
     if list.len(group) == 1u64 {
@@ -16,7 +17,7 @@ fn group_answers(
         match list.pop(mut single) {
             Some(QueuedBatch(take deliveries)) => {
                 if prof.enabled() {
-                    queued_released(deliveries)
+                    queued_released(deliveries, prefix)
                 }
                 return Owed(
                     spans: list.new(),
@@ -28,12 +29,12 @@ fn group_answers(
             },
             Some(take only) => {
                 list.push(mut single, take only)
-                return group_answers_slow(mut busy, ports, db, take single, mut calls)
+                return group_answers_slow(mut busy, ports, db, take single, prefix, mut calls)
             },
             None => return no_owed(),
         }
     }
-    group_answers_slow(mut busy, ports, db, take group, mut calls)
+    group_answers_slow(mut busy, ports, db, take group, prefix, mut calls)
 }
 
 fn group_answers_slow(
@@ -41,6 +42,7 @@ fn group_answers_slow(
     ports: HeadPorts,
     db: store.Db,
     take group: List[GroupReply],
+    prefix: prof.Word,
     mut calls: List[TriggerAnswer],
 ) -> Owed {
     let mut answers = Owed(
@@ -54,7 +56,7 @@ fn group_answers_slow(
         let stream = match take answer {
             StreamReply(take stream) => take stream,
             LocalReply(take row) => {
-                owe_answer(mut answers, ports, take row)
+                owe_group_answer(mut answers, ports, take row, prefix)
                 continue
             },
             TriggerReply(take call) => {
@@ -63,7 +65,7 @@ fn group_answers_slow(
             },
             QueuedBatch(take deliveries) => {
                 if prof.enabled() {
-                    queued_released(deliveries)
+                    queued_released(deliveries, prefix)
                 }
                 if list.len(answers.queued) == 0u64 {
                     answers.queued = take deliveries
@@ -99,13 +101,13 @@ fn group_answers_slow(
             if prof.enabled() {
                 stamp_answer(mut answer, request)
             }
-            owe_answer(mut answers, ports, take answer)
+            owe_group_answer(mut answers, ports, take answer, prefix)
         }
         let mut answer = call_answer(take last, stream, p, take outcome, false)
         if prof.enabled() {
             stamp_answer(mut answer, request)
         }
-        owe_answer(mut answers, ports, take answer)
+        owe_group_answer(mut answers, ports, take answer, prefix)
     }
     take answers
 }
@@ -396,39 +398,38 @@ fn handoff_confirmed[G: send, H: shareable + inert + send](
 
 fn handoff_first[G: send, H: shareable + inert + send](mut hd: Head[G, H]) waits {
     let mut calls: List[TriggerAnswer] = list.new()
-    match list.remove(mut hd.held, 0u64) {
-        Loose(take release) => publish_release(mut hd, take release),
-        Sealed(ticket, take at, take group) => {
-            let mut prefix = prof.word(0u64)
-            let mut width = prof.word(0u64)
-            if prof.enabled() {
-                // The released prefix is keyed by its journal frame, as the Log Unit's
-                // Sync and DurablePrefix are.
-                prefix = prof.word(ticket_frame(ticket))
-                width = prof.word(list.len(group))
-                prof.mark(
-                    prof.STAGE_DURABLE_RELEASE,
-                    prof.EDGE_BEGIN,
-                    prof.ENTITY_DURABLE_PREFIX,
-                    prof.value(prefix),
-                    prof.value(width),
-                    0u64,
-                    prof.REASON_NONE,
-                )
-            }
-            let answers = group_answers(mut hd.busy, hd.ports, hd.db, take group, mut calls)
+    let held = list.remove(mut hd.held, 0u64)
+    let mut prefix = prof.word(0u64)
+    let mut width = prof.word(0u64)
+    if prof.enabled() {
+        if let Some(ticket) = held_ticket(held) {
+            prefix = prof.word(ticket_frame(ticket))
+            width = prof.word(
+                match held {
+                    Sealed(_, _, group) => list.len(group),
+                    EventSealed(pending) => list.len(pending.group),
+                    Loose(_) => 0u64,
+                },
+            )
+            prof.mark(
+                prof.STAGE_DURABLE_RELEASE,
+                prof.EDGE_BEGIN,
+                prof.ENTITY_DURABLE_PREFIX,
+                prof.value(prefix),
+                prof.value(width),
+                0u64,
+                prof.REASON_NONE,
+            )
+        }
+    }
+    match take held {
+        Loose(take release) => {
+            publish_release(mut hd, take release)
+            return
+        },
+        Sealed(_, take at, take group) => {
+            let answers = group_answers(mut hd.busy, hd.ports, hd.db, take group, prefix, mut calls)
             publish_release(mut hd, durable_release(take at, take answers))
-            if prof.enabled() {
-                prof.mark(
-                    prof.STAGE_DURABLE_RELEASE,
-                    prof.EDGE_END,
-                    prof.ENTITY_DURABLE_PREFIX,
-                    prof.value(prefix),
-                    prof.value(width),
-                    0u64,
-                    prof.REASON_COMMIT,
-                )
-            }
         },
         EventSealed(take retained) => {
             let PendingEvent(
@@ -439,7 +440,14 @@ fn handoff_first[G: send, H: shareable + inert + send](mut hd: Head[G, H]) waits
             ) = box.unbox(take retained)
             let version = store.version(image)
             watermark_released(mut hd, version)
-            let mut owed = group_answers(mut hd.busy, hd.ports, hd.db, take group, mut calls)
+            let mut owed = group_answers(
+                mut hd.busy,
+                hd.ports,
+                hd.db,
+                take group,
+                prefix,
+                mut calls,
+            )
             if list.len(owed.queued) != 0u64 {
                 let _ = pre_issue_queue_deliveries(mut hd.db, mut hd.ports, mut owed.queued)
             }
@@ -450,6 +458,17 @@ fn handoff_first[G: send, H: shareable + inert + send](mut hd: Head[G, H]) waits
                 hint_released(hd, version)
             }
         },
+    }
+    if prof.enabled() {
+        prof.mark(
+            prof.STAGE_DURABLE_RELEASE,
+            prof.EDGE_END,
+            prof.ENTITY_DURABLE_PREFIX,
+            prof.value(prefix),
+            prof.value(width),
+            0u64,
+            prof.REASON_COMMIT,
+        )
     }
     if !hd.cut {
         for take call in calls {
