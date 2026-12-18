@@ -232,3 +232,294 @@ fn git_custody_ipv6_and_validated_clean_release() -> Result[(), ()] {
     assert(result.is_err(secret.narrow(key, "tls_send(127.0.0.1)")))
     Ok(())
 }
+
+type FakeFilePlan: send {
+    deny_open: bool,
+    payload: Bytes,
+}
+
+type FakeFileCounts: key + send {
+    opens: u64,
+    reads: u64,
+    last_room: u64,
+    closes: u64,
+}
+
+fn serve_fake_file(take input: (Served[DirOp], FakeFilePlan)) -> FakeFileCounts waits {
+    let (take served0, take plan) = take input
+    let mut served = take served0
+    let mut opens = 0u64
+    let mut reads = 0u64
+    let mut last_room = 0u64
+    let mut closes = 0u64
+    while let Some(take call) = provide.next(mut served) {
+        let reply: DirReply = match provide.dir_op(call) {
+            OpenRegular(..) => {
+                opens += 1
+                if plan.deny_open {
+                    Failed(Denied)
+                } else {
+                    File(7)
+                }
+            },
+            Read(file, room) => {
+                assert(file == 7)
+                reads += 1
+                last_room = room
+                let mut c = take call
+                let n = provide.fill(mut served, mut c, plan.payload)
+                let _ = provide.reply(mut served, take c, provide.dir_reply(Count(n)))
+                continue
+            },
+            Close(file) => {
+                assert(file == 7)
+                closes += 1
+                Done
+            },
+            Released(..) => Done,
+            _ => Failed(Denied),
+        }
+        let _ = provide.reply(mut served, take call, provide.dir_reply(take reply))
+    }
+    FakeFileCounts(opens, reads, last_room, closes)
+}
+
+fn leaf(raw: Bytes) -> host.Component {
+    result.unwrap(host.component(custody_bytes(raw)))
+}
+
+@test
+fn git_custody_file_refuses_symlink(tasks: Tasks) -> Result[(), ()] waits {
+    let (d, take served) = provide.dir(bytes 32768)
+    let plan = FakeFilePlan(deny_open: true, payload: b"tok\n")
+    let server = task.spawn(tasks, bytes 65536, (take served, take plan), serve_fake_file)
+    let mut inspects = 0u64
+    let outcome = git_custody.open_bearer_file(
+        Workspace,
+        CUSTODY_REPO,
+        d,
+        leaf(b"link"),
+        fn(mut f: HostFile) -> Result[git_custody.CredentialMetadata, IoError] waits {
+            inspects += 1
+            Ok(git_custody.CredentialMetadata(owned_by_caller: true, mode: 384u32))
+        },
+    )
+    let Error(why) = take outcome else {
+        fail("expected symlink refusal")
+    }
+    assert(why == "cannot open Git credential file without following links")
+    assert(inspects == 0)
+    core.drop(d)
+    let counts = result.unwrap(task.join(take server))
+    assert(counts == FakeFileCounts(opens: 1, reads: 0, last_room: 0, closes: 0))
+    Ok(())
+}
+
+@test
+fn git_custody_file_refuses_group_or_world_access(tasks: Tasks) -> Result[(), ()] waits {
+    for bad_mode in [416u32, 388u32, 400u32, 386u32, 392u32, 385u32, 439u32] {
+        let (d, take served) = provide.dir(bytes 32768)
+        let plan = FakeFilePlan(deny_open: false, payload: b"tok\n")
+        let server = task.spawn(tasks, bytes 65536, (take served, take plan), serve_fake_file)
+        let mut inspects = 0u64
+        let outcome = git_custody.open_bearer_file(
+            Workspace,
+            CUSTODY_REPO,
+            d,
+            leaf(b"token"),
+            fn(mut f: HostFile) -> Result[git_custody.CredentialMetadata, IoError] waits {
+                inspects += 1
+                Ok(git_custody.CredentialMetadata(owned_by_caller: true, mode: bad_mode))
+            },
+        )
+        let Error(why) = take outcome else {
+            fail("expected mode refusal")
+        }
+        assert(
+            why
+                == "Git credential file must be a regular file owned by the operator with no group or other access",
+        )
+        assert(inspects == 1)
+        core.drop(d)
+        let counts = result.unwrap(task.join(take server))
+        assert(counts == FakeFileCounts(opens: 1, reads: 0, last_room: 0, closes: 1))
+    }
+    Ok(())
+}
+
+@test
+fn git_custody_file_refuses_wrong_owner(tasks: Tasks) -> Result[(), ()] waits {
+    let (d, take served) = provide.dir(bytes 32768)
+    let plan = FakeFilePlan(deny_open: false, payload: b"tok\n")
+    let server = task.spawn(tasks, bytes 65536, (take served, take plan), serve_fake_file)
+    let mut inspects = 0u64
+    let outcome = git_custody.open_bearer_file(
+        Workspace,
+        CUSTODY_REPO,
+        d,
+        leaf(b"token"),
+        fn(mut f: HostFile) -> Result[git_custody.CredentialMetadata, IoError] waits {
+            inspects += 1
+            Ok(git_custody.CredentialMetadata(owned_by_caller: false, mode: 384u32))
+        },
+    )
+    let Error(why) = take outcome else {
+        fail("expected owner refusal")
+    }
+    assert(
+        why
+            == "Git credential file must be a regular file owned by the operator with no group or other access",
+    )
+    assert(inspects == 1)
+    core.drop(d)
+    let counts = result.unwrap(task.join(take server))
+    assert(counts == FakeFileCounts(opens: 1, reads: 0, last_room: 0, closes: 1))
+    Ok(())
+}
+
+@test
+fn git_custody_file_reads_valid_once_and_enforces_origin(tasks: Tasks) -> Result[(), ()] waits {
+    // Valid Basic file is inspected once and read exactly once with room = 16385.
+    let (d, take served) = provide.dir(bytes 32768)
+    let plan = FakeFilePlan(deny_open: false, payload: b"s3\r\n")
+    let server = task.spawn(tasks, bytes 65536, (take served, take plan), serve_fake_file)
+    let mut inspects = 0u64
+    let Ok(
+        take custody,
+    ) = git_custody.open_basic_file(
+        Workspace,
+        CUSTODY_REPO,
+        "bot",
+        d,
+        leaf(b"token"),
+        fn(mut f: HostFile) -> Result[git_custody.CredentialMetadata, IoError] waits {
+            inspects += 1
+            Ok(git_custody.CredentialMetadata(owned_by_caller: true, mode: 256u32))
+        },
+    ) else {
+        fail("expected valid basic file")
+    }
+    assert(inspects == 1)
+    assert(
+        git_custody.release_app_diagnostic(custody, "leak Ym90OnMz")
+            == "authenticated Git snapshot refused",
+    )
+    core.drop(d)
+    let counts = result.unwrap(task.join(take server))
+    assert(counts == FakeFileCounts(opens: 1, reads: 1, last_room: 16385, closes: 1))
+
+    // Non-workspace origins never open the file.
+    for origin in [git_custody.LocalSnapshot, git_custody.DownloadedSnapshot] {
+        let (d2, take served2) = provide.dir(bytes 32768)
+        let plan2 = FakeFilePlan(deny_open: false, payload: b"tok\n")
+        let server2 = task.spawn(tasks, bytes 65536, (take served2, take plan2), serve_fake_file)
+        let mut seen = 0u64
+        let outcome = git_custody.open_bearer_file(
+            origin,
+            CUSTODY_REPO,
+            d2,
+            leaf(b"token"),
+            fn(mut f: HostFile) -> Result[git_custody.CredentialMetadata, IoError] waits {
+                seen += 1
+                Ok(git_custody.CredentialMetadata(owned_by_caller: true, mode: 384u32))
+            },
+        )
+        assert(result.is_err(outcome) && seen == 0)
+        core.drop(d2)
+        assert(
+            result.unwrap(task.join(take server2))
+                == FakeFileCounts(opens: 0, reads: 0, last_room: 0, closes: 0),
+        )
+    }
+
+    // Invalid repository and inspect error refuse without reading.
+    let (d3, take served3) = provide.dir(bytes 32768)
+    let server3 = task.spawn(
+        tasks,
+        bytes 65536,
+        (take served3, FakeFilePlan(deny_open: false, payload: b"tok\n")),
+        serve_fake_file,
+    )
+    let bad_repo = git_custody.open_bearer_file(
+        Workspace,
+        "http://bad.test/a/b",
+        d3,
+        leaf(b"token"),
+        fn(mut f: HostFile) -> Result[git_custody.CredentialMetadata, IoError] waits {
+            Ok(git_custody.CredentialMetadata(owned_by_caller: true, mode: 384u32))
+        },
+    )
+    assert(result.is_err(bad_repo))
+    let bad_stat = git_custody.open_bearer_file(
+        Workspace,
+        CUSTODY_REPO,
+        d3,
+        leaf(b"token"),
+        fn(mut f: HostFile) -> Result[git_custody.CredentialMetadata, IoError] waits {
+            Error(Denied)
+        },
+    )
+    let Error(stat_why) = take bad_stat else {
+        fail("expected inspect refusal")
+    }
+    assert(stat_why == "cannot inspect Git credential file")
+    core.drop(d3)
+    assert(
+        result.unwrap(task.join(take server3))
+            == FakeFileCounts(opens: 1, reads: 0, last_room: 0, closes: 1),
+    )
+    Ok(())
+}
+
+@test
+fn git_custody_file_refuses_non_regular_and_oversized(root: Dir) -> Result[(), ()] waits {
+    result.unwrap(std.dir.create_dir(root, "sub"))
+    let mut inspects = 0u64
+    let non_reg = git_custody.open_bearer_file(
+        Workspace,
+        CUSTODY_REPO,
+        root,
+        leaf(b"sub"),
+        fn(mut f: HostFile) -> Result[git_custody.CredentialMetadata, IoError] waits {
+            inspects += 1
+            Ok(git_custody.CredentialMetadata(owned_by_caller: true, mode: 384u32))
+        },
+    )
+    let Error(why) = take non_reg else {
+        fail("expected non-regular refusal")
+    }
+    assert(why == "cannot open Git credential file without following links" && inspects == 0)
+
+    let mut exact: Bytes = list.with_capacity(16384)
+    for _ in 0u64 .. 16384 {
+        list.push(mut exact, b'z')
+    }
+    result.unwrap(std.file.write(root, "exact", exact))
+    let ok_exact = git_custody.open_bearer_file(
+        Workspace,
+        CUSTODY_REPO,
+        root,
+        leaf(b"exact"),
+        fn(mut f: HostFile) -> Result[git_custody.CredentialMetadata, IoError] waits {
+            Ok(git_custody.CredentialMetadata(owned_by_caller: true, mode: 448u32))
+        },
+    )
+    assert(result.is_ok(ok_exact))
+
+    list.push(mut exact, b'z')
+    result.unwrap(std.file.write(root, "over", exact))
+    let err_over = git_custody.open_bearer_file(
+        Workspace,
+        CUSTODY_REPO,
+        root,
+        leaf(b"over"),
+        fn(mut f: HostFile) -> Result[git_custody.CredentialMetadata, IoError] waits {
+            Ok(git_custody.CredentialMetadata(owned_by_caller: true, mode: 384u32))
+        },
+    )
+    let Error(over_why) = take err_over else {
+        fail("expected oversized refusal")
+    }
+    assert(over_why == "Git credential file exceeds 16 KiB")
+    Ok(())
+}

@@ -18,6 +18,17 @@ const ERR_TOKEN: String =
 
 const ERR_ENCODE: String = "cannot encode Git credential"
 
+const ERR_OPEN: String = "cannot open Git credential file without following links"
+
+const ERR_STAT: String = "cannot inspect Git credential file"
+
+const ERR_MODE: String =
+    "Git credential file must be a regular file owned by the operator with no group or other access"
+
+const ERR_READ: String = "cannot read Git credential file"
+
+const ERR_ORIGIN: String = "Git credentials are only permitted for workspace acquisitions"
+
 const REFUSE_LISTING: String = "the server sent a malformed reference listing"
 
 const REFUSE_APP: String = "authenticated Git snapshot refused"
@@ -41,6 +52,15 @@ pub opaque type Custody: send {
 
 /// Sealed Authorization field value (without the Bearer or Basic scheme prefix).
 pkg type TransportAuth: send = Bearer(String, Secret[Bytes]) | Basic(String, Secret[Bytes])
+
+/// Ownership and permission bits inspected on a held read-only regular credential file.
+pkg type CredentialMetadata: key + send {
+    owned_by_caller: bool,
+    mode: u32,
+}
+
+/// Acquisition origin. Only `Workspace` may read operator Git credentials.
+pkg type Origin: key + send = Workspace | LocalSnapshot | DownloadedSnapshot
 
 fn wipe(mut buf: Bytes) noalloc {
     for i in 0u64 .. list.len(buf) {
@@ -331,4 +351,81 @@ pkg fn release_locator(c: Custody, take locator: String) -> Result[String, Strin
     } else {
         Ok(take locator)
     }
+}
+
+fn read_credential_file(
+    dir: Dir,
+    take name: host.Component,
+    inspect: scoped fn(mut HostFile) -> Result[CredentialMetadata, IoError] waits,
+) -> Result[Bytes, String] waits {
+    // `host.open_regular` refuses recorded/replayed runs before opening,
+    // opens with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC beneath `dir`, and
+    // rejects symlinks and non-regular files without opening them for data.
+    let mut file = host.open_regular(dir, name) ?=> |_| ERR_OPEN
+    let meta = match inspect(mut file) {
+        Ok(take m) => take m,
+        Error(_) => {
+            let _ = host.close(take file)
+            return Error(ERR_STAT)
+        },
+    }
+    if !meta.owned_by_caller || (meta.mode & 63u32) != 0 {
+        let _ = host.close(take file)
+        return Error(ERR_MODE)
+    }
+    // One bounded read of TOKEN_LIMIT + 1 bytes detects oversized files in a single read.
+    let mut buf: Bytes = list.with_capacity(TOKEN_LIMIT + 1)
+    let got = match host.read(mut file, mut buf) {
+        Ok(n) => n,
+        Error(_) => {
+            wipe(mut buf)
+            let _ = host.close(take file)
+            return Error(ERR_READ)
+        },
+    }
+    if let Error(_) = host.close(take file) {
+        wipe(mut buf)
+        return Error(ERR_READ)
+    }
+    if got > TOKEN_LIMIT {
+        wipe(mut buf)
+        return Error(ERR_SIZE)
+    }
+    Ok(take buf)
+}
+
+/// Opens, inspects, reads once, and binds a workspace Bearer credential file.
+pkg fn open_bearer_file(
+    origin: Origin,
+    repository: String,
+    dir: Dir,
+    take name: host.Component,
+    inspect: scoped fn(mut HostFile) -> Result[CredentialMetadata, IoError] waits,
+) -> Result[Custody, String] waits {
+    let Workspace = origin else {
+        core.drop(take name)
+        return Error(ERR_ORIGIN)
+    }
+    let _ = validate_repository(repository)?
+    let raw = read_credential_file(dir, take name, inspect)?
+    open_bearer(repository, take raw)
+}
+
+/// Opens, inspects, reads once, and binds a workspace Basic credential file.
+pkg fn open_basic_file(
+    origin: Origin,
+    repository: String,
+    user: String,
+    dir: Dir,
+    take name: host.Component,
+    inspect: scoped fn(mut HostFile) -> Result[CredentialMetadata, IoError] waits,
+) -> Result[Custody, String] waits {
+    let Workspace = origin else {
+        core.drop(take name)
+        return Error(ERR_ORIGIN)
+    }
+    let _ = validate_repository(repository)?
+    validate_basic_user(user)?
+    let raw = read_credential_file(dir, take name, inspect)?
+    open_basic(repository, user, take raw)
 }
