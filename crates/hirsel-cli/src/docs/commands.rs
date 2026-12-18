@@ -586,8 +586,8 @@ fn human_search(output: &SearchOutput) -> String {
     project((15u8, 0u8, output.query.as_str(), rows))
 }
 
-pub(crate) fn render_discovery(input: impl Serialize) -> String {
-    project((15u8, 3u8, input))
+pub(crate) fn render_human(sub: u8, input: impl Serialize) -> String {
+    project((15u8, sub, input))
 }
 
 fn human_show(output: &ShowOutput) -> String {

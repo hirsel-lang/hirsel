@@ -92,15 +92,6 @@ impl Authority {
         }
         auth_of(&worker(i))
     }
-
-    pub(crate) fn label(&self) -> String {
-        let mut i = vec![2, self.verdict as u8];
-        put_ss(&mut i, &self.kinds);
-        let (r, mut at) = (worker(i), 0);
-        let s = get_s(&r, &mut at);
-        assert_eq!(at, r.len());
-        s
-    }
 }
 
 impl PackageFacts {

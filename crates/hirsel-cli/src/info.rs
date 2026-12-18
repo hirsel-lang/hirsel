@@ -1,9 +1,9 @@
 use crate::discovery_http::{RegistryOrigin, network};
-use crate::docs::cli::attach_overlay_warnings;
+use crate::docs::cli::{attach_overlay_warnings, render_human};
 use crate::docs::library::{Authority, LocalLibraries, LocalModule, PackageFacts};
 use crate::docs::overlay::{DocOrigin, LockedDependency, load_dependencies};
 use crate::docs::store::{DocsError, VerifiedSidecar};
-use crate::search::{compact_signature, docs_failure, line, refused, render};
+use crate::search::{docs_failure, refused, render};
 use hirsel_cli_args::{InfoOption, Request};
 use hirsel_cli_output::{Diagnostic, DiagnosticKind, Envelope, Failure, RefusalCode};
 use hirsel_core_driver::{CheckRequest, Driver, PackageProduct};
@@ -17,7 +17,6 @@ use hirsel_pkg_registry::package_lock::Lock;
 use hirsel_pkg_registry::package_resolve::Resolution;
 use hirsel_pkg_registry::package_sources::PackageSources;
 use serde_json::{Value, json};
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 struct Options<'a> {
@@ -547,94 +546,52 @@ fn missing(message: &str) -> Failure {
 }
 
 fn format_info(options: &Options<'_>, card: &Value) -> String {
-    if let Some(source) = card["source"].as_str() {
-        let mut out: String = source
-            .chars()
-            .flat_map(|ch| {
-                if ch.is_control() && !matches!(ch, '\n' | '\t') {
-                    ch.escape_default().collect::<Vec<_>>()
-                } else {
-                    vec![ch]
-                }
-            })
-            .collect();
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        return out;
+    fn strings(value: &Value) -> Vec<&str> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect()
     }
-    let mut out = format!(
-        "{}  {}\n",
-        line(card["identity"].as_str().unwrap_or(options.target)),
-        line(card["version"].as_str().unwrap_or(""))
-    );
-    if let Some(description) = card["description"].as_str() {
-        writeln!(out, "  {}", line(description)).unwrap();
-    }
-    if options.authority || !options.deps && !options.interface {
-        let authority = &card["authority"];
-        let verdict = &authority["verdict"];
-        let label = verdict.as_str().unwrap_or("unknown");
-        let kinds = if verdict.is_array() {
-            strings(verdict, "+")
-        } else {
-            strings(&authority["kinds"], "+")
-        };
-        let label = if kinds.is_empty() || matches!(label, "conditional" | "pure") {
-            line(label)
-        } else {
-            kinds
-        };
-        writeln!(out, "  authority: {label}").unwrap();
-    }
-    if let Some(install) = card["install"].as_str() {
-        writeln!(out, "  install: {}", line(install)).unwrap();
-    }
-    if options.deps {
-        if let Some(count) = card["deps_count"].as_u64() {
-            let dependencies = strings(&card["dependencies"], ", ");
-            if dependencies.is_empty() {
-                writeln!(out, "  dependencies: {count}").unwrap();
-            } else {
-                writeln!(out, "  dependencies ({count}): {dependencies}").unwrap();
-            }
-        }
-        if let Some(count) = card["dependents_count"].as_u64() {
-            writeln!(out, "  dependents: {count}").unwrap();
-        }
-    }
-    if options.interface || options.module.is_some() || !options.authority && !options.deps {
-        let modules = strings(&card["modules"], ", ");
-        if !modules.is_empty() {
-            writeln!(out, "  modules: {modules}").unwrap();
-        }
-        if let Some(interface) = card["checked_interface"].as_array() {
-            let cap = if options.interface {
-                interface.len()
-            } else {
-                6
-            };
-            writeln!(out, "  exports ({}):", interface.len()).unwrap();
-            for export in interface.iter().take(cap) {
-                if let Some(signature) = export["signature"].as_str() {
-                    writeln!(out, "    {}", compact_signature(signature)).unwrap();
-                }
-            }
-        }
-        if card["interface_truncated"] == true {
-            out.push_str("  interface truncated by the registry\n");
-        }
-    }
-    out
-}
-
-fn strings(value: &Value, glue: &str) -> String {
-    value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(line)
-        .collect::<Vec<_>>()
-        .join(glue)
+    let authority = &card["authority"];
+    let verdict = &authority["verdict"];
+    let kinds = if verdict.is_array() {
+        verdict
+    } else {
+        &authority["kinds"]
+    };
+    let interface = card["checked_interface"].as_array().map(|exports| {
+        exports
+            .iter()
+            .map(|export| export["signature"].as_str())
+            .collect::<Vec<_>>()
+    });
+    render_human(
+        4,
+        (
+            (
+                card["source"].as_str(),
+                card["identity"].as_str().unwrap_or(options.target),
+            ),
+            (
+                card["version"].as_str().unwrap_or(""),
+                card["description"].as_str(),
+            ),
+            (
+                options.authority || !options.deps && !options.interface,
+                verdict.as_str(),
+            ),
+            (strings(kinds), card["install"].as_str(), options.deps),
+            (card["deps_count"].as_u64(), strings(&card["dependencies"])),
+            (
+                card["dependents_count"].as_u64(),
+                options.interface
+                    || options.module.is_some()
+                    || !options.authority && !options.deps,
+            ),
+            (strings(&card["modules"]), options.interface, interface),
+            card["interface_truncated"] == true,
+        ),
+    )
 }

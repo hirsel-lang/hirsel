@@ -1,8 +1,7 @@
 use crate::discovery_http::{RegistryOrigin, Reply};
-use crate::docs::cli::{attach_overlay_warnings, rank_local, render_discovery};
+use crate::docs::cli::{attach_overlay_warnings, rank_local, render_human};
 use crate::docs::library::{Authority, LocalLibraries, LocalModule, Verdict};
 use crate::docs::store::{DocsError, VerifiedSidecar};
-use crate::docs::truncate_chars;
 use hirsel_cli_args::{Request, SearchOption};
 use hirsel_cli_output::{
     Diagnostic, DiagnosticKind, Envelope, Failure, NextAction, RefusalCode, RetryPolicy,
@@ -624,35 +623,16 @@ fn format_search(result: &ResultCard<'_>, origin: &RegistryOrigin) -> String {
         })
         .collect();
     let sources = &result.sources.registry;
-    render_discovery((
-        local,
-        origin.authority(),
-        sources.release_head.as_deref(),
-        sources.status,
-        registry,
-    ))
-}
-
-pub(crate) fn compact_signature(signature: &str) -> String {
-    let signature = signature.strip_prefix("pub ").unwrap_or(signature);
-    truncate_chars(&line(signature), 160)
-}
-
-pub(crate) fn line(value: &str) -> String {
-    let mut out = String::new();
-    for word in value.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        for ch in word.chars() {
-            if ch.is_control() {
-                out.extend(ch.escape_default());
-            } else {
-                out.push(ch);
-            }
-        }
-    }
-    out
+    render_human(
+        3,
+        (
+            local,
+            origin.authority(),
+            sources.release_head.as_deref(),
+            sources.status,
+            registry,
+        ),
+    )
 }
 
 pub(crate) fn docs_failure(error: &DocsError) -> Failure {
@@ -675,14 +655,20 @@ pub(crate) fn render(env: &mut Envelope, machine: bool, human: String) -> i32 {
         return env.render(true);
     }
     hirsel_cli_args::exits::admit(&env.command, env.exit);
-    for diagnostic in &env.diagnostics {
-        if diagnostic.severity == hirsel_cli_output::DiagnosticSeverity::Warning {
-            eprintln!("warning: {}", line(&diagnostic.message));
-        }
+    let warnings: Vec<_> = env
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == hirsel_cli_output::DiagnosticSeverity::Warning)
+        .map(|diagnostic| &diagnostic.message)
+        .collect();
+    let error = env
+        .error
+        .as_ref()
+        .map(|error| (error.code.to_string(), &error.message));
+    if !warnings.is_empty() || error.is_some() {
+        eprint!("{}", render_human(5, (warnings, &error)));
     }
-    if let Some(error) = &env.error {
-        eprintln!("hirsel: {}: {}", error.code, line(&error.message));
-    } else {
+    if error.is_none() {
         print!("{human}");
     }
     env.exit
