@@ -1,0 +1,193 @@
+// NET-11. The launcher owns the channel instance, parsed Resolve patterns
+// and endpoints from its bound Cred sources. A request never supplies an
+// endpoint for STS. IP literals are handled locally by the Place.
+type Ceiling {
+    instance: Inline[u8, 16],
+    patterns: List[Pattern],
+    endpoints: Map[Bytes, String],
+}
+
+type Pattern: key = Every | Exact(Bytes) | Below(Bytes) | Literal(Ip)
+
+type Lookup: key {
+    name: String,
+    capacity: u64,
+}
+
+type Refusal: key = Deny | Protocol | CloseChannel
+
+const NET: u8 = 1
+
+const STS: u8 = 2
+
+const MAX_PAYLOAD: u64 = 16 + 8 + 1 + 255
+
+// Match on the normalized spelling. Only ASCII DNS labels can be sent
+// to the worker. A numeric last label, including a hexadecimal component,
+// could otherwise let the system interpret the input as an IPv4 address.
+fn labels(raw: Bytes, endpoint: bool) -> Option[Bytes] {
+    let n = list.len(raw)
+    if n == 0 || n > 254 {
+        return None
+    }
+    let end = if !endpoint && raw[n - 1] == b'.' {
+        n - 1
+    } else {
+        n
+    }
+    if end == 0 || end > 253 {
+        return None
+    }
+    let mut key: Bytes = list.with_capacity(end)
+    let mut start = 0u64
+    let mut decimal = true
+    for i in 0u64 .. end {
+        let c = std.int.to_ascii_lower(raw[i])
+        let digit = std.int.is_ascii_digit(c)
+        if c == b'.' {
+            if i == start || raw[i - 1] == b'-' {
+                return None
+            }
+            start = i + 1
+            decimal = true
+        } else {
+            if i - start >= 63
+                || !((c >= b'a' && c <= b'z') || digit || (c == b'-' && i != start)) {
+                return None
+            }
+            decimal = decimal && digit
+        }
+        list.push(mut key, c)
+    }
+    if start == end || key[end - 1] == b'-' {
+        return None
+    }
+    if endpoint {
+        return Some(take key)
+    }
+    if decimal {
+        return None
+    }
+    if end - start >= 2 && key[start] == b'0' && key[start + 1] == b'x' {
+        for i in start + 2 .. end {
+            if (key[i] < b'0' || key[i] > b'9') && !(key[i] >= b'a' && key[i] <= b'f') {
+                return Some(take key)
+            }
+        }
+        return None
+    }
+    Some(take key)
+}
+
+fn descendant(key: Bytes, suffix: Bytes) -> bool noalloc {
+    let end = list.len(key)
+    let n = list.len(suffix)
+    end > n && key[end - n - 1] == b'.' && list.slice(key, end - n, end) == suffix
+}
+
+fn permits(patterns: List[Pattern], key: Bytes) -> bool noalloc {
+    for pattern in patterns {
+        match pattern {
+            Every => return true,
+            Literal(_) => {},
+            Exact(name) => if name == key {
+                return true
+            },
+            Below(suffix) => if descendant(key, suffix) {
+                return true
+            },
+        }
+    }
+    false
+}
+
+// The tagged right precedes this frame. A broken length poisons the
+// shared channel. A complete but invalid request only fails its own reply.
+fn request(ceiling: Ceiling, service: u8, frame: Bytes) -> Result[Lookup, Refusal] {
+    let end = list.len(frame)
+    if end < 2 || end > MAX_PAYLOAD + 2 || int.widen(list.word_le::[u16](frame, 0)) != end - 2 {
+        return Error(CloseChannel)
+    }
+    if end < 18 {
+        return Error(Protocol)
+    }
+    if list.slice(frame, 2, 18) != bytebuf.view_inline(ceiling.instance, 0, 16) {
+        return Error(Deny)
+    }
+    if service == STS {
+        if end != 50 {
+            return Error(Protocol)
+        }
+        let Some(host) = map.get(ceiling.endpoints, list.slice(frame, 18, end)) else {
+            return Error(Deny)
+        }
+        return Ok(Lookup(name: clone(host), capacity: int.U64_MAX))
+    }
+    if service != NET || end < 27 || int.widen(frame[26]) != end - 27 {
+        return Error(Protocol)
+    }
+    let raw = list.slice(frame, 27, end)
+    let Some(take key) = labels(raw, false) else {
+        return Error(Deny)
+    }
+    if !permits(ceiling.patterns, key) {
+        return Error(Deny)
+    }
+    let Ok(take name) = string.from_utf8(clone(raw)) else {
+        return Error(Deny)
+    }
+    Ok(Lookup(name: take name, capacity: list.word_le(frame, 18)))
+}
+
+fn net_frame(instance: Inline[u8, 16], name: String, capacity: u64) -> Result[Bytes, Refusal] {
+    let n = string.byte_len(name)
+    if n > 255 {
+        return Error(Protocol)
+    }
+    let mut frame: Bytes = list.with_capacity(27 + n)
+    let length: u16 = int.narrow(25 + n)
+    list.put_word_le(mut frame, length)
+    list.append(mut frame, bytebuf.view_inline(instance, 0, 16))
+    list.put_word_le(mut frame, capacity)
+    list.push(mut frame, int.narrow(n))
+    list.append(mut frame, string.as_bytes(name))
+    Ok(take frame)
+}
+
+fn sts_frame(instance: Inline[u8, 16], binding: Inline[u8, 32]) -> Bytes {
+    let mut frame: Bytes = list.with_capacity(50)
+    list.put_word_le(mut frame, 48u16)
+    list.append(mut frame, bytebuf.view_inline(instance, 0, 16))
+    list.append(mut frame, bytebuf.view_inline(binding, 0, 32))
+    take frame
+}
+
+// Ownership of the received reply stream follows the authenticated job.
+// No refused frame reserves a worker or supplies a name to the OS.
+type Action[S] = Start(Job[S]) | Pending | Reject(S, Failure) | Disconnect
+
+fn dispatch[S](
+    ceiling: Ceiling,
+    mut workers: Pool[Job[S]],
+    service: u8,
+    frame: Bytes,
+    take stream: S,
+    protocol_error: i32,
+    busy_error: i32,
+) -> Action[S] {
+    let query = match request(ceiling, service, frame) {
+        Ok(take lookup) => take lookup,
+        Error(CloseChannel) => return Disconnect,
+        Error(Deny) => return Reject(take stream, Refused),
+        Error(Protocol) => return Reject(take stream, Transport(protocol_error)),
+    }
+    let job = Job(query: take query, reply: take stream)
+    match submit(mut workers, take job) {
+        Run(take next) => Start(take next),
+        Queued => Pending,
+        Busy(take rejected) => {
+            let Job(reply: take destination, ..) = take rejected
+            Reject(take destination, Transport(busy_error))
+        },
+    }
+}

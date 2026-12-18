@@ -1,0 +1,368 @@
+fn launch() -> Ceiling {
+    let mut endpoints: Map[Bytes, String] = map.new()
+    map.insert(mut endpoints, b"0123456789abcdef0123456789abcdef", "sts.test")
+    Ceiling(
+        instance: [42; 16],
+        patterns: [Below(b"a.test"), Exact(b"relative")],
+        endpoints: take endpoints,
+    )
+}
+
+@test
+fn broker_checks_authority_before_work() -> Result[(), ()] {
+    let c = launch()
+    let expected = Lookup(name: "Deep.X.A.TEST.", capacity: 0x0102)
+    let query = result.unwrap(net_frame(c.instance, expected.name, expected.capacity))
+    assert(query == b"\x27\x00****************\x02\x01\x00\x00\x00\x00\x00\x00\x0eDeep.X.A.TEST.")
+    assert(request(c, NET, query) == Ok(expected))
+    let mut other = launch()
+    other.instance[15] = 43
+    assert(request(other, NET, query) == Error(Deny))
+    for name in ["a.test", "xa.test", "y.test", "sts.test", "relative.x"] {
+        let q = result.unwrap(net_frame(c.instance, name, 1))
+        assert(request(c, NET, q) == Error(Deny))
+    }
+    let short = result.unwrap(net_frame(c.instance, "Relative", 0))
+    assert(request(c, NET, short) == Ok(Lookup(name: "Relative", capacity: 0)))
+    let token: Inline[
+        u8,
+        32,
+    ] = option.unwrap(inline.from_bytes(b"0123456789abcdef0123456789abcdef"))
+    let mut sts = sts_frame(c.instance, token)
+    assert(request(c, STS, sts) == Ok(Lookup(name: "sts.test", capacity: int.U64_MAX)))
+    assert(request(other, STS, sts) == Error(Deny))
+    sts[49] = 0
+    assert(request(c, STS, sts) == Error(Deny))
+    assert(request(c, 0, query) == Error(Protocol))
+    assert(request(c, 3, query) == Error(Protocol))
+    Ok(())
+}
+
+@test
+fn malformed_frames_cannot_issue_lookups() -> Result[(), ()] {
+    let mut c = launch()
+    c.patterns = [Every]
+    for name in [
+        "",
+        ".",
+        "..",
+        "a..b",
+        "x..",
+        "-a.test",
+        "b-.test",
+        "x\x00.test",
+        "x.0X",
+        "x.0x3f",
+        "127.0.0.1.",
+        "::1",
+        "x.12",
+        "*.test",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.test",
+    ] {
+        let query = result.unwrap(net_frame(c.instance, name, 4))
+        assert(request(c, NET, query) == Error(Deny))
+    }
+    let mut frame = result.unwrap(net_frame(c.instance, "relative", 1))
+    for i in 0u64 .. list.len(frame) {
+        assert(request(c, NET, list.slice(frame, 0, i)) == Error(CloseChannel))
+    }
+    frame[26] = 7
+    assert(request(c, NET, frame) == Error(Protocol))
+    frame[26] = 9
+    assert(request(c, NET, frame) == Error(Protocol))
+    let mut large: Bytes = list.new()
+    list.put_word_le(mut large, 281u16)
+    list.fill(mut large, 281, 0)
+    assert(request(c, NET, large) == Error(CloseChannel))
+    Ok(())
+}
+
+@test
+fn resolver_order_and_reply_bytes() -> Result[(), ()] {
+    let a: Ip = V6(0, 0, 0, 0, 0, 0, 0, 1)
+    let b: Ip = V4(192, 0, 2, 17)
+    let mut none = addresses(0)
+    assert(!accept(mut none, a))
+    assert(reply(Ok(clone(none.ordered))) == b"\x00\x00")
+    let mut both = addresses(2)
+    assert(accept(mut both, a))
+    assert(accept(mut both, a))
+    assert(!accept(mut both, b))
+    assert(!accept(mut both, V4(127, 0, 0, 1)))
+    assert(both.ordered == [a, b])
+    let body = reply(Ok(clone(both.ordered)))
+    assert(
+        body
+            == b"\x00\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x04\xc0\x00\x02\x11\x00",
+    )
+    assert(reply(Error(Refused)) == b"\x02")
+    assert(reply(Error(Resolver(-3))) == b"\x01\xfd\xff\xff\xff")
+    assert(reply(Error(Transport(11))) == b"\x03\x0b\x00\x00\x00")
+    Ok(())
+}
+
+@test
+fn pool_hands_off_queued_jobs_in_order() -> Result[(), ()] {
+    let mut p: Pool[u64] = pool()
+    for i in 0u64 .. 8 {
+        let Run(value) = submit(mut p, i) else {
+            return Error(())
+        }
+        assert(value == i)
+    }
+    for i in 8u64 .. 72 {
+        let Queued = submit(mut p, i) else {
+            return Error(())
+        }
+    }
+    let Busy(id) = submit(mut p, 72) else {
+        return Error(())
+    }
+    assert(id == 72)
+    for i in 8u64 .. 136 {
+        assert(finish(mut p) == Some(i))
+        let Queued = submit(mut p, i + 64) else {
+            return Error(())
+        }
+    }
+    for i in 136u64 .. 200 {
+        assert(finish(mut p) == Some(i))
+    }
+    for i in 0u64 .. 8 {
+        assert(finish(mut p) == None)
+    }
+    assert(p.running == 0 && p.waiting == 0)
+    Ok(())
+}
+
+@test
+fn only_authorized_work_claims_a_slot_and_a_reply_stream() -> Result[(), ()] {
+    let c = launch()
+    let mut p: Pool[Job[u64]] = pool()
+    let denied = result.unwrap(net_frame(c.instance, "sts.test", 2))
+    let Reject(9, Refused) = dispatch(c, mut p, NET, denied, 9, 71, 11) else {
+        return Error(())
+    }
+    let Disconnect = dispatch(c, mut p, NET, b"\x80", 10, 71, 11) else {
+        return Error(())
+    }
+    let query = result.unwrap(net_frame(c.instance, "X.A.Test.", 3))
+    assert(p.running == 0 && p.waiting == 0)
+    for i in 0u64 .. 8 {
+        let Start(take job) = dispatch(c, mut p, NET, query, i, 71, 11) else {
+            return Error(())
+        }
+        assert(job.reply == i && job.query.name == "X.A.Test." && job.query.capacity == 3)
+    }
+    for i in 8u64 .. 72 {
+        let Pending = dispatch(c, mut p, NET, query, i, 71, 11) else {
+            return Error(())
+        }
+    }
+    let Reject(72, Transport(11)) = dispatch(c, mut p, NET, query, 72, 71, 11) else {
+        return Error(())
+    }
+    let Reject(73, Refused) = dispatch(c, mut p, NET, denied, 73, 71, 11) else {
+        return Error(())
+    }
+    let Some(take first) = finish(mut p) else {
+        return Error(())
+    }
+    assert(first.reply == 8 && p.waiting == 63)
+    Ok(())
+}
+
+@test
+fn system_rows_and_errors_are_target_specific() -> Result[(), ()] {
+    let v4 = b"\x02\x00\x00\x00\xc0\x00\x02\x11abcdefgh"
+    let v6 = b"12345678\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01abcd"
+    let ip: Ip = V6(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)
+    assert(address_row(Linux, 2, v4) == Some(V4(192, 0, 2, 17)))
+    assert(address_row(Apple, 2, list.slice(v4, 0, 15)) == None)
+    assert(address_row(Linux, 10, v6) == Some(ip))
+    assert(address_row(Apple, 30, v6) == Some(ip))
+    assert(address_row(Apple, 10, v6) == None)
+    assert(address_row(Linux, 30, v6) == None)
+    assert(address_row(Linux, 10, list.slice(v6, 0, 27)) == None)
+    assert(acquired(Linux, 0) == Ok(true))
+    assert(acquired(Linux, -2) == Ok(false) && acquired(Linux, -5) == Ok(false))
+    assert(acquired(Apple, 8) == Ok(false) && acquired(Apple, 7) == Ok(false))
+    assert(acquired(Apple, -2) == Error(Resolver(-2)))
+    let Unreachable = network_error(Linux, Resolver(-3)) else {
+        return Error(())
+    }
+    let Unreachable = network_error(Apple, Resolver(2)) else {
+        return Error(())
+    }
+    let Other(2) = network_error(Apple, Transport(2)) else {
+        return Error(())
+    }
+    let Other(4294967292) = network_error(Linux, Resolver(-4)) else {
+        return Error(())
+    }
+    let Denied = network_error(Linux, Refused) else {
+        return Error(())
+    }
+    Ok(())
+}
+
+@test
+fn client_never_delivers_a_partial_or_overfull_answer() -> Result[(), ()] {
+    let mut r = reader(1)
+    assert(receive(mut r, b"\x00", 71) == Ok(None))
+    assert(receive(mut r, b"\x04", 71) == Ok(None) && needed(r) == 4)
+    assert(receive(mut r, b"\xc0\x00\x02\x11", 71) == Ok(None))
+    assert(receive(mut r, b"\x06", 71) == Error(Transport(71)))
+    assert(needed(r) == 0 && receive(mut r, b"\x00", 71) == Error(Transport(71)))
+    r = reader(int.U64_MAX)
+    assert(receive(mut r, b"\x00", 71) == Ok(None))
+    assert(receive(mut r, b"\x06", 71) == Ok(None) && needed(r) == 16)
+    assert(receive(mut r, b"\x01\x02", 71) == Error(Transport(71)))
+    r = reader(1)
+    assert(receive(mut r, b"\x00", 71) == Ok(None))
+    assert(receive(mut r, b"\x04", 71) == Ok(None))
+    assert(receive(mut r, b"\xc0\x00\x02\x11", 71) == Ok(None))
+    assert(receive(mut r, b"\x00", 71) == Ok(Some([V4(192, 0, 2, 17)])))
+    r = reader(1)
+    assert(receive(mut r, b"\x01", 71) == Ok(None))
+    assert(receive(mut r, b"\xfd\xff\xff\xff", 71) == Error(Resolver(-3)))
+    r = reader(0)
+    assert(receive(mut r, b"\x02", 71) == Error(Refused))
+    Ok(())
+}
+
+@test
+fn narrowed_rules_cover_only_shared_names_and_literals() -> Result[(), ()] {
+    let a = option.unwrap(patterns("*.a.test,127.0.0.1"))
+    let b = option.unwrap(patterns("*.test,127.0.0.2,127.0.0.1"))
+    for rules in [intersect(a, b), intersect(b, a)] {
+        for (
+            text,
+            shared,
+        ) in [
+            ("x.a.test", true),
+            ("X.A.TEST.", true),
+            ("deep.x.a.test", true),
+            ("a.test", false),
+            ("xa.test", false),
+            ("x.test", false),
+            ("127.0.0.1", true),
+            ("127.0.0.2", false),
+        ] {
+            assert(covered(option.unwrap(pattern(text)), rules) == shared)
+        }
+    }
+    let every = option.unwrap(patterns("*"))
+    assert(intersect(a, every) == a && intersect(every, a) == a)
+    assert(covered(option.unwrap(pattern("2001:db8::1")), every))
+    assert(intersect(a, [Exact(b"xa.test")]) == [])
+    assert(patterns("x.test,,y.test") == None)
+    assert(patterns("*.127.0.0.1") == None)
+    Ok(())
+}
+
+@test
+fn bound_source_owns_the_sts_endpoint() -> Result[(), ()] {
+    let source = "sts:arn:role at:sts.test:444 roots:trust file:token"
+    let digest = binding(source)
+    let id_bytes = bytebuf.view_inline(digest, 0, 32)
+    assert("\(id_bytes:x)" == "162e015c78cf79ff5f1e0c1deb736fa7af6c2a364064603318f51abaf27df499")
+    assert(endpoint("sts:arn:role file:token") == Some("sts.amazonaws.com"))
+    let mut c = launch()
+    c.endpoints = map.new()
+    for bad in [
+        "sts:arn:role at:LOCALHOST:444 file:token",
+        "sts:arn:role at:127.0.0.1:444 file:token",
+        "sts:arn:role at:sts.amazonaws.com:443 file:token",
+        "sts:arn:role at:sts.test:0444 file:token",
+        "sts:arn:role at:sts.test:0 file:token",
+        "sts:arn:role at:sts.test:65536 file:token",
+        "sts:arn:role at:sts.test.:444 file:token",
+        "sts:arn:role at:sts.test:444 roots: file:token",
+        "sts:arn:role at:sts.test:444 file:",
+    ] {
+        credential(mut c, bad)
+    }
+    assert(map.len(c.endpoints) == 0)
+    credential(mut c, source)
+    assert(map.len(c.endpoints) == 1)
+    let query = sts_frame(c.instance, digest)
+    assert(request(c, STS, query) == Ok(Lookup(name: "sts.test", capacity: int.U64_MAX)))
+    for changed in [
+        "sts:arn:role at:sts.test:444 roots:other file:token",
+        "sts:arn:role at:sts.test:444 roots:trust file:other",
+        "sts:arn:role at:sts.test:443 roots:trust file:token",
+    ] {
+        let q = sts_frame(c.instance, binding(changed))
+        assert(request(c, STS, q) == Error(Deny))
+    }
+    Ok(())
+}
+
+@test
+fn preflight_keeps_ip_literals_local_and_preserves_original_dns() -> Result[(), ()] {
+    let parent = option.unwrap(patterns("localhost,*.a.test,127.0.0.1"))
+    let child = intersect(parent, option.unwrap(patterns("*.test")))
+    assert(authorize(parent, "xa.test", 1) == Error(Refused))
+    assert(authorize(parent, "bad..a.test", 1) == Error(Refused))
+    assert(authorize(child, "other.test", 1) == Error(Refused))
+    assert(authorize(child, "127.0.0.1", 1) == Error(Refused))
+    assert(authorize(parent, "127.0.0.1.", 1) == Ok(Local(Some(V4(127, 0, 0, 1)))))
+    assert(authorize(parent, "127.0.0.1", 0) == Ok(Local(None)))
+    let Ok(Query(take q)) = authorize(child, "HOST.A.TEST.", 1) else {
+        return Error(())
+    }
+    let c = launch()
+    let frame = result.unwrap(net_frame(c.instance, q.name, q.capacity))
+    assert(request(c, NET, frame) == Ok(Lookup(name: "HOST.A.TEST.", capacity: 1)))
+    Ok(())
+}
+
+@test
+fn only_a_partial_frame_shuts_down_the_channel() -> Result[(), ()] {
+    let closed = cell.new(0u64)
+    let writes = cell.new(0u64)
+    let frame = result.unwrap(net_frame(launch().instance, "relative", 1))
+    for channel in 1u64 .. 4 {
+        let outcome = send_request(
+            channel,
+            NET,
+            7,
+            frame,
+            fn(source: u64, service: u8, stream: u64) -> Result[(), i32] {
+                assert(service == 1 && stream == 7)
+                if source == 1 {
+                    Error(9)
+                } else {
+                    Ok(())
+                }
+            },
+            scoped fn(source: u64, data: Bytes) -> Result[(), i32] {
+                cell.set(writes, cell.get(writes) * 10 + source)
+                assert(list.len(data) == 35)
+                if source == 2 {
+                    Error(32)
+                } else {
+                    Ok(())
+                }
+            },
+            scoped fn(source: u64) {
+                cell.set(closed, cell.get(closed) * 10 + source)
+            },
+        )
+        if channel == 1 {
+            assert(outcome == Error(Transport(9)))
+        }
+        if channel == 2 {
+            assert(outcome == Error(Transport(32)))
+        }
+        if channel == 3 {
+            assert(outcome == Ok(()))
+        }
+    }
+    assert(cell.get(writes) == 23 && cell.get(closed) == 2)
+    assert(take_lifecycle(0, "life") == Ok("life"))
+    assert(take_lifecycle(3, "front") == Error(Protocol))
+    assert(take_lifecycle(1, "reply") == Error(Protocol))
+    Ok(())
+}

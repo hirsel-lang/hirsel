@@ -1,0 +1,178 @@
+// One reply stream per call. The launcher transfers a job only after it
+// authenticates the frame. A congested queue returns the same owned job so
+// the launcher can reply with the platform's EAGAIN on that stream.
+type Job[S] {
+    query: Lookup,
+    reply: S,
+}
+
+type Pool[J] {
+    running: u64,
+    head: u64,
+    waiting: u64,
+    slots: List[Option[J]],
+}
+
+type Dispatch[J] = Run(J) | Queued | Busy(J)
+
+const WORKERS: u64 = 8
+
+const QUEUE: u64 = 64
+
+fn pool[J]() -> Pool[J] {
+    let mut slots: List[Option[J]] = list.with_capacity(QUEUE)
+    for i in 0u64 .. QUEUE {
+        list.push(mut slots, None)
+    }
+    Pool(running: 0, head: 0, waiting: 0, slots: take slots)
+}
+
+// The pool owner serializes admission and return. A failed worker start
+// returns its reservation through the same finish operation as a live one.
+fn submit[J](mut p: Pool[J], take job: J) -> Dispatch[J] {
+    if p.running < WORKERS {
+        p.running += 1
+        return Run(take job)
+    }
+    if p.waiting == QUEUE {
+        return Busy(take job)
+    }
+    p.slots[(p.head + p.waiting) % QUEUE] = Some(take job)
+    p.waiting += 1
+    Queued
+}
+
+fn finish[J](mut p: Pool[J]) -> Option[J] {
+    if p.waiting == 0 {
+        p.running -= 1
+        return None
+    }
+    let job = replace(mut p.slots[p.head], None)
+    p.head = (p.head + 1) % QUEUE
+    p.waiting -= 1
+    take job
+}
+
+// Consume one supported address at a time in OS order. The capacity is
+// the caller's spare count, never an allocation size supplied by a peer.
+type Addresses {
+    capacity: u64,
+    seen: Map[Ip, ()],
+    ordered: List[Ip],
+}
+
+fn addresses(capacity: u64) -> Addresses {
+    Addresses(capacity: capacity, seen: map.new(), ordered: list.new())
+}
+
+fn accept(mut out: Addresses, ip: Ip) -> bool {
+    if list.len(out.ordered) == out.capacity {
+        return false
+    }
+    if option.is_none(map.get(out.seen, ip)) {
+        map.insert(mut out.seen, ip, ())
+        list.push(mut out.ordered, ip)
+    }
+    list.len(out.ordered) < out.capacity
+}
+
+type Failure: key = Refused | Resolver(i32) | Transport(i32)
+
+fn reply(answer: Result[List[Ip], Failure]) -> Bytes {
+    let mut body: Bytes = list.new()
+    match answer {
+        Error(Refused) => list.push(mut body, 2),
+        Error(Resolver(code)) => {
+            list.push(mut body, 1)
+            list.put_word_le(mut body, code)
+        },
+        Error(Transport(code)) => {
+            list.push(mut body, 3)
+            list.put_word_le(mut body, code)
+        },
+        Ok(items) => {
+            list.push(mut body, 0)
+            for address in items {
+                match address {
+                    V4(a, b, c, d) => list.append(mut body, [4u8, a, b, c, d]),
+                    V6(a, b, c, d, e, f, g, h) => {
+                        list.push(mut body, 6)
+                        for part in [a, b, c, d, e, f, g, h] {
+                            list.put_word_be(mut body, part)
+                        }
+                    },
+                }
+            }
+            list.push(mut body, 0)
+        },
+    }
+    take body
+}
+
+// Fixed at link time by the private platform binding. The wire carries
+// signed system errors unchanged. Only the issuer translates to NetError.
+type Platform: key = Linux | Apple
+
+fn acquired(target: Platform, code: i32) -> Result[bool, Failure] noalloc {
+    if code == 0 {
+        return Ok(true)
+    }
+    let empty = match target {
+        Linux => code == -2 || code == -5,
+        Apple => code == 8 || code == 7,
+    }
+    if empty {
+        Ok(false)
+    } else {
+        Error(Resolver(code))
+    }
+}
+
+fn network_error(target: Platform, error: Failure) -> NetError noalloc {
+    match error {
+        Refused => Denied,
+        Transport(code) => Other(int.truncate(code)),
+        Resolver(code) => {
+            let again = if target == Linux {
+                -3i32
+            } else {
+                2i32
+            }
+            if code == again {
+                Unreachable
+            } else {
+                Other(int.truncate(code))
+            }
+        },
+    }
+}
+
+// The scoped borrow of one non-null ai_addr has exactly ai_addrlen
+// bytes. No address or offset from an OS node escapes into the result.
+fn address_row(target: Platform, family: i32, data: Bytes) -> Option[Ip] noalloc {
+    if family == 2 && list.len(data) == 16 {
+        return Some(V4(data[4], data[5], data[6], data[7]))
+    }
+    let v6 = if target == Linux {
+        10i32
+    } else {
+        30i32
+    }
+    if family != v6 || list.len(data) != 28 {
+        return None
+    }
+    Some(ipv6(data, 8))
+}
+
+fn ipv6(data: Bytes, at: u64) -> Ip noalloc {
+    V6(
+        list.word_be(data, at),
+        list.word_be(data, at + 2),
+        list.word_be(data, at + 4),
+        list.word_be(data, at + 6),
+        list.word_be(data, at + 8),
+        list.word_be(data, at + 10),
+        list.word_be(data, at + 12),
+        list.word_be(data, at + 14),
+    )
+}

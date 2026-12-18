@@ -82,17 +82,10 @@ mod tests {
                 .env("LD_LIBRARY_PATH", std::env::join_paths(paths).unwrap())
                 .output()
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(
-                String::from_utf8_lossy(&output.stderr)
-                    .matches("resolver called\n")
-                    .count(),
-                7
-            );
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{log}");
+            // Two oracle lookups, four Net calls and one bound STS call.
+            assert_eq!(log.matches("resolver called\n").count(), 7, "{log}");
             return;
         }
         hirsel_test_platform::resolver::configure_nss_oracle();
@@ -105,26 +98,19 @@ mod tests {
             &[GrantRule::parse("Resolve *").unwrap()],
             [&credential].into_iter(),
         );
-        let connect = || {
+        let connect = |ceiling: &Ceiling| {
             let mut cmd = Command::new("child");
             let peer = ceiling.start(&mut cmd, None).unwrap();
-            let token = cmd
-                .get_envs()
-                .find(|(key, _)| *key == wire::INSTANCE_ENV)
-                .unwrap()
-                .1
-                .unwrap();
-            (
-                peer,
-                hirsel_core_ids::hex::decode(token.to_str().unwrap())
-                    .unwrap()
-                    .try_into()
-                    .unwrap(),
-            )
+            let Some((_, Some(token))) = cmd.get_envs().find(|(key, _)| *key == wire::INSTANCE_ENV)
+            else {
+                panic!("launcher did not designate its resolver instance");
+            };
+            let bytes = hirsel_core_ids::hex::decode(token.to_str().unwrap()).unwrap();
+            (peer, wire::Instance::try_from(bytes).unwrap())
         };
-        let (peer, token) = connect();
+        let (peer, token) = connect(&ceiling);
         let client = Client::new(peer, token);
-        let (other, _) = connect();
+        let (other, _) = connect(&ceiling);
         assert_eq!(
             Client::new(other, token).lookup(Query::Net(endpoint, 2)),
             Err(Failure::Denied)
@@ -138,18 +124,29 @@ mod tests {
         } else {
             ["localhost.", "localhost"]
         };
+        let mut ordered = Vec::new();
         for name in names {
             let oracle = getaddrinfo(&CString::new(name).unwrap(), usize::MAX).unwrap();
             assert!(!oracle.is_empty());
             assert_eq!(client.lookup(Query::Net(name, 8)), Ok(oracle.clone()));
             assert_eq!(client.lookup(Query::Net(name, 1)), Ok(oracle[..1].to_vec()));
+            ordered = oracle;
         }
-        let addresses = client
+        // A valid instance with a bound STS endpoint cannot query that
+        // endpoint as a Net name. The same spelling succeeds through Cred.
+        let (peer, token) = connect(&from_grants(&[], [&credential].into_iter()));
+        let sts = Client::new(peer, token);
+        assert_eq!(sts.lookup(Query::Net(endpoint, 2)), Err(Failure::Denied));
+        let addresses = sts
             .lookup(Query::Sts(&wire::cred_binding(&source)))
             .unwrap();
         if fixture {
-            let expected: [IpAddr; 2] = ["::1".parse().unwrap(), "192.0.2.17".parse().unwrap()];
-            assert_eq!(addresses, expected);
+            // The fixture supplies the same tuples for all three names.
+            // libc sorts them according to the host's address selection policy.
+            assert_eq!(addresses, ordered);
+            assert_eq!(addresses.len(), 2);
+            assert!(addresses.contains(&IpAddr::from([192, 0, 2, 17])));
+            assert!(addresses.contains(&IpAddr::from(std::net::Ipv6Addr::LOCALHOST)));
             assert_eq!(client.lookup(Query::Net("no-record.test", 4)), Ok(vec![]));
         } else {
             assert_eq!(addresses, getaddrinfo(c"localhost", usize::MAX).unwrap());
