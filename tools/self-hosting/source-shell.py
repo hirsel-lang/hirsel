@@ -15,6 +15,7 @@ import zlib
 
 sys.path.insert(0, str(Path(__file__).absolute().parent))
 import bootstrap
+import cli_args_differential
 from discovery_frames import exercise_discovery
 from registered_shell import (
     check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
@@ -987,6 +988,7 @@ def run():
         check_source_pin(c2, kit, work, reader)
         publish_workers(c2, kit, work, root=Path.cwd(), layout=standalone)
         check_workers(work, workers)
+        cli_args_differential.check(c2, kit, work, driver)
         print("registered Direct: C2 reproduces itself through the registered shell")
 
 

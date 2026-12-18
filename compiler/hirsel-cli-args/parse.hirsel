@@ -1,0 +1,354 @@
+pub type Given {
+    option: u64,
+    value: Option[String],
+}
+
+pub type Request {
+    command: u64,
+    options: List[Given],
+    positional: Option[String],
+    arguments: List[String],
+}
+
+pub type Refusal = UnknownCommand(String) | Arguments(String) | Duplicate(option: String, positional: Option[String], wait: bool)
+
+pub type Action = ShowHelp(Option[u64]) | ShowVersion() | Invoke(Request) | Refused(Refusal)
+
+pub fn detail(refusal: Refusal) -> String {
+    match refusal {
+        UnknownCommand(name) => "unknown command `\(name)`",
+        Arguments(text) => clone(text),
+        Duplicate(option: flag, positional: _, wait: _) => "\(flag) given twice",
+    }
+}
+
+fn has(names: List[String], word: String) -> bool {
+    for name in names {
+        if name == word { return true }
+    }
+    false
+}
+
+fn before_equals(word: String) -> Option[View[String]] in word {
+    match string.split_once(word, "=") {
+        Some((name, _)) => Some(name),
+        None => None,
+    }
+}
+
+fn after_equals(word: String) -> Option[View[String]] in word {
+    match string.split_once(word, "=") {
+        Some((_, value)) => Some(value),
+        None => None,
+    }
+}
+
+fn digits(b: Bytes, mut at: u64) -> u64 {
+    let start = at
+    while at < list.len(b) && b[at] >= b'0' && b[at] <= b'9' {
+        at += 1
+    }
+    at - start
+}
+
+fn is_float(word: String) -> bool {
+    let b = string.as_bytes(word)
+    let mut at = 0u64
+    if at < list.len(b) && (b[at] == b'+' || b[at] == b'-') { at += 1 }
+    let mut rest = string.new()
+    string.push_lower(mut rest, string.slice(word, at, list.len(b)))
+    if rest == "inf" || rest == "infinity" || rest == "nan" { return true }
+    let whole = digits(b, mut at)
+    let mut fraction = 0u64
+    if at < list.len(b) && b[at] == b'.' {
+        at += 1
+        fraction = digits(b, mut at)
+    }
+    if whole + fraction == 0 { return false }
+    if at < list.len(b) && (b[at] == b'e' || b[at] == b'E') {
+        at += 1
+        if at < list.len(b) && (b[at] == b'+' || b[at] == b'-') { at += 1 }
+        if digits(b, mut at) == 0 { return false }
+    }
+    at == list.len(b)
+}
+
+fn takes_value(word: String) -> bool {
+    !string.starts_with(word, "-") || word == "-" || is_float(word)
+}
+
+pub fn wait_duration(text: String) -> Result[u64, String] {
+    let suffixes: List[(String, u64)] = [("ms", 1), ("s", 1000), ("m", 60000), ("h", 3600000)]
+    for (suffix, scale) in suffixes {
+        let Some(number) = string.strip_suffix(text, suffix) else { continue }
+        let b = string.as_bytes(number)
+        let mut at = 0u64
+        if list.len(b) == 0 || digits(b, mut at) != list.len(b) {
+            return Error("invalid --wait duration")
+        }
+        let mut n = 0u64
+        for d in b {
+            let Some(next) = int.checked_mul(n, 10u64) else { return Error("wait duration too large") }
+            let Some(sum) = int.checked_add(next, int.widen(d - b'0')) else { return Error("wait duration too large") }
+            n = sum
+        }
+        let Some(ms) = int.checked_mul(n, scale) else { return Error("wait duration too large") }
+        return Ok(ms)
+    }
+    Error("--wait requires a duration in ms, s, m or h")
+}
+
+fn is_hex_id(text: String, lower: bool) -> bool {
+    let b = string.as_bytes(text)
+    if list.len(b) != 32 { return false }
+    for c in b {
+        let digit = c >= b'0' && c <= b'9'
+        let small = c >= b'a' && c <= b'f'
+        let large = !lower && c >= b'A' && c <= b'F'
+        if !digit && !small && !large { return false }
+    }
+    true
+}
+
+fn operation(positional: Option[String]) -> Result[(), String] {
+    let invalid = "expected host/CATALOG/REQUEST with two 32-digit hexadecimal IDs"
+    let Some(op) = positional else { return Error(invalid) }
+    if let Some(attempt) = string.strip_prefix(op, "store/") {
+        if is_hex_id(attempt, true) { return Ok(()) }
+        return Error("expected store/ATTEMPT with a 32-digit hexadecimal attempt")
+    }
+    if string.starts_with(op, "@") && string.byte_len(op) > 1 { return Ok(()) }
+    let mut fields: List[String] = list.new()
+    let mut at = 0u64
+    loop {
+        match string.next_split(op, at, "/") {
+            Some((field, next)) => {
+                list.push(mut fields, clone(field))
+                at = next
+            },
+            None => break,
+        }
+    }
+    if list.len(fields) != 3 || fields[0] != "host" || !is_hex_id(fields[1], false) || !is_hex_id(fields[2], false) {
+        return Error(invalid)
+    }
+    Ok(())
+}
+
+fn has_whitespace(word: String) -> bool {
+    for c in table.scalars(word) {
+        if char.is_whitespace(c) { return true }
+    }
+    false
+}
+
+fn lookup(options: List[table.Arg], word: String) -> Option[(u64, Option[String])] {
+    for i in 0u64 .. list.len(options) {
+        let arg = options[i]
+        if has(arg.names, word) { return Some((i, None)) }
+        let equals = match arg.kind {
+            OptionalWait(_) | OptionalMem(_) | Refuse(_) => true,
+            _ => false,
+        }
+        if equals {
+            if let Some(name) = before_equals(word) {
+                if has(arg.names, name) { return Some((i, None)) }
+            }
+        }
+    }
+    let b = string.as_bytes(word)
+    if string.starts_with(word, "--") || list.len(b) <= 2 || !string.is_boundary(word, 2) { return None }
+    let prefix = string.slice(word, 0, 2)
+    for i in 0u64 .. list.len(options) {
+        let arg = options[i]
+        let Value(_) = arg.kind else { continue }
+        if has(arg.names, prefix) { return Some((i, Some(clone(string.slice(word, 2, list.len(b)))))) }
+    }
+    None
+}
+
+fn command_line(commands: List[table.Command], index: u64, words: List[String], mut at: u64) -> Result[Action, Refusal] {
+    let command = commands[index]
+    let name = command.name
+    let mut request = Request(command: index, options: list.new(), positional: None, arguments: list.new())
+    let mut seen: List[String] = list.new()
+    let mut duplicate: Option[(String, bool)] = None
+    let mut saw_wait = false
+    let tail = match command.operands { Tail() => true, _ => false }
+    let sql = match command.operands { Sql() => true, _ => false }
+    while at < list.len(words) {
+        let word = words[at]
+        at += 1
+        if word == "--" && tail {
+            while at < list.len(words) {
+                list.push(mut request.arguments, clone(words[at]))
+                at += 1
+            }
+            break
+        }
+        let sql_comment = sql && string.starts_with(word, "--") && has_whitespace(word)
+            && option.is_some(request.positional) && list.len(request.arguments) == 0
+        if string.starts_with(word, "-") && !sql_comment {
+            let Some((slot, attached)) = lookup(command.options, word) else {
+                return Error(Arguments("unknown option `\(word)` for \(name); use help \(name)"))
+            }
+            let arg = command.options[slot]
+            let value: Option[String] = match arg.kind {
+                Switch() => None,
+                Value(metavar) => match attached {
+                    Some(text) => Some(clone(text)),
+                    None => {
+                        if at < list.len(words) && takes_value(words[at]) {
+                            at += 1
+                            Some(clone(words[at - 1]))
+                        } else {
+                            return Error(Arguments("\(word) requires \(metavar)"))
+                        }
+                    },
+                },
+                OptionalWait(erased) => {
+                    match after_equals(word) {
+                        Some(limit) => {
+                            if !(erased && limit == "erased") {
+                                let Ok(_) = wait_duration(limit) else {
+                                    let Error(reason) = wait_duration(limit) else { fail("wait") }
+                                    return Error(Arguments(reason))
+                                }
+                            }
+                        },
+                        None => {},
+                    }
+                    Some(clone(word))
+                },
+                HelpFlag() => return Ok(ShowHelp(Some(index))),
+                Refuse(reason) => return Error(Arguments(clone(reason))),
+                OptionalMem(_) => {
+                    let mode = match after_equals(word) {
+                        Some(mode) => clone(mode),
+                        None => {
+                            if at < list.len(words) && (words[at] == "exact" || words[at] == "sampled") {
+                                at += 1
+                                clone(words[at - 1])
+                            } else {
+                                clone("sampled")
+                            }
+                        },
+                    }
+                    if mode != "exact" && mode != "sampled" {
+                        return Error(Arguments("--mem requires exact or sampled"))
+                    }
+                    Some(take mode)
+                },
+            }
+            let canonical = arg.names[0]
+            if let OptionalWait(_) = arg.kind { saw_wait = true }
+            let once = match arg.count { Once() => true, _ => false }
+            if once {
+                if has(seen, canonical) {
+                    let first = option.is_none(duplicate)
+                    if first || (name == "op get" && canonical == "--context") {
+                        duplicate = Some((clone(canonical), saw_wait))
+                    }
+                } else {
+                    list.push(mut seen, clone(canonical))
+                }
+            }
+            list.push(mut request.options, Given(option: slot, value: take value))
+            continue
+        }
+        let open = match command.operands { Bare() | Namespace() => false, _ => true }
+        if option.is_none(request.positional) && open {
+            request.positional = Some(clone(word))
+            continue
+        }
+        let more = match command.operands {
+            Many() => true,
+            Pair() | OneOrPair() | Sql() => list.len(request.arguments) == 0,
+            _ => false,
+        }
+        if !more {
+            return Error(Arguments("unexpected argument `\(word)` for \(name)"))
+        }
+        list.push(mut request.arguments, clone(word))
+    }
+    if let OneOrPair() = command.operands {
+        if option.is_none(request.positional) {
+            return Error(Arguments("\(name) requires an operand"))
+        }
+    }
+    if let OperationId() = command.operands {
+        let Ok(()) = operation(request.positional) else {
+            let Error(reason) = operation(request.positional) else { fail("operation") }
+            return Error(Arguments(reason))
+        }
+    }
+    if let Some((flag, wait_before)) = duplicate {
+        let wait = if name == "op get" { saw_wait } else { wait_before }
+        return Error(Duplicate(option: clone(flag), positional: clone(request.positional), wait: wait))
+    }
+    Ok(Invoke(take request))
+}
+
+fn select(commands: List[table.Command], first: u64, words: List[String], mut at: u64) -> u64 {
+    let mut index = first
+    while at < list.len(words) {
+        let Some(next) = table.child(commands, index, words[at]) else { break }
+        index = next
+        at += 1
+    }
+    index
+}
+
+pub fn parse(commands: List[table.Command], words: List[String]) -> Action {
+    match parse_words(commands, words) {
+        Ok(action) => action,
+        Error(refusal) => Refused(refusal),
+    }
+}
+
+fn parse_words(commands: List[table.Command], words: List[String]) -> Result[Action, Refusal] {
+    if list.len(words) == 0 || table.is_help(words[0]) { return Ok(ShowHelp(None)) }
+    if words[0] == "--version" {
+        if list.len(words) == 1 { return Ok(ShowVersion()) }
+        return Error(Arguments("--version takes no arguments"))
+    }
+    let Some(first) = table.find(commands, words[0]) else { return Error(UnknownCommand(clone(words[0]))) }
+    let secret = commands[first].name == "secret"
+    let mut at = 1u64
+    let index = select(commands, first, words, mut at)
+    at = 1u64 + depth(commands, first, index)
+    let command = commands[index]
+    if let Namespace() = command.operands {
+        if at >= list.len(words) || table.is_help(words[at]) { return Ok(ShowHelp(Some(index))) }
+        let word = words[at]
+        if !string.starts_with(word, "-") {
+            if secret { return Error(Arguments("unknown secret command; use help secret")) }
+            return Error(UnknownCommand("\(command.name) \(word)"))
+        }
+    }
+    let result = command_line(commands, index, words, mut at)
+    if secret {
+        if let Error(_) = result {
+            return Error(Arguments("invalid arguments for \(command.name); use help \(command.name)"))
+        }
+    }
+    result
+}
+
+fn depth(commands: List[table.Command], first: u64, index: u64) -> u64 {
+    let mut spaces = 0u64
+    for b in string.as_bytes(commands[index].name) {
+        if b == b' ' { spaces += 1 }
+    }
+    for b in string.as_bytes(commands[first].name) {
+        if b == b' ' { spaces -= 1 }
+    }
+    spaces
+}
+
+pub fn command_path(commands: List[table.Command], words: List[String]) -> String {
+    if list.len(words) == 0 { return "help" }
+    let Some(first) = table.find(commands, words[0]) else { return clone(words[0]) }
+    let mut at = 1u64
+    clone(commands[select(commands, first, words, mut at)].name)
+}
