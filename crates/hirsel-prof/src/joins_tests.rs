@@ -833,3 +833,30 @@ fn truncated_stream_is_surfaced_in_loss_ledger_and_quality() {
 
 #[path = "joins_wait_tests.rs"]
 mod waits;
+
+#[test]
+fn equal_finish_times_keep_edge_order_and_exact_unsigned_ownership() {
+    let mut s = Stream::new(64 * 1024);
+    let at = i64::MAX as u64;
+    let a = request(u64::MAX);
+    let b = request(at + 1);
+    mark(&mut s, 1, at - 10, Stage::Request, Edge::Begin, a);
+    mark(&mut s, 1, at - 5, Stage::Request, Edge::Begin, b);
+    mark(&mut s, 1, at + 7, Stage::Request, Edge::End, b);
+    mark(&mut s, 1, at + 7, Stage::Request, Edge::End, a);
+    let unit = (Entity::Unit, 8);
+    let batch = (Entity::Batch, 2);
+    link(&mut s, at + 1, unit, a);
+    link(&mut s, at + 1, unit, batch);
+    link(&mut s, at + 1, batch, unit);
+    interval(&mut s, (1, 1), (at - 12, at + 9), Stage::Store, batch);
+    interval(&mut s, (1, 1), (at - 11, at + 10), Stage::HeadRun, unit);
+    let capture = Capture::import(s);
+    assert_eq!(
+        capture.rows("SELECT request_id,stage,duration_ns FROM request_stage_span ORDER BY id"),
+        [
+            "9223372036854775808|unattributed|12",
+            "18446744073709551615|head_run|17"
+        ]
+    );
+}

@@ -1,6 +1,10 @@
 //! Stage intervals, entity membership, Unit states and time, counters and drop gaps of
 //! the profiling runtime, and the non-overlapping summaries derived from them.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
+
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
+use std::path::Path;
 
 use hirsel_observation_format::{
     Counter, Edge, Entity, GapCause, Kind, MarkReason, Stage, UnitCause, UnitState,
@@ -144,39 +148,80 @@ impl JoinRecord {
 
 struct Interval {
     id: i64,
-    stage: Stage,
-    entity: EntityKey,
+    stage: String,
     start: u64,
     end: u64,
-    width: u64,
-    bytes: u64,
 }
 
-#[derive(Default)]
-pub(crate) struct Joins {
+pub(crate) struct Joins<'a> {
+    db: &'a Connection,
+    closed: BufWriter<File>,
+    stages: HashMap<&'static str, Stage>,
+    begin: rusqlite::Statement<'a>,
+    reopen: rusqlite::Statement<'a>,
+    end: rusqlite::Statement<'a>,
+    link: rusqlite::Statement<'a>,
+    unit_end: rusqlite::Statement<'a>,
+    unit_start: rusqlite::Statement<'a>,
+    counter: rusqlite::Statement<'a>,
+    gap: rusqlite::Statement<'a>,
     open: HashMap<(Stage, EntityKey), (i64, u64)>,
     units: HashMap<u64, (i64, u64)>,
     /// The latest cumulative total per unit, state and cause: ts, tid, ns
     /// and entries.
     unit_times: BTreeMap<(u64, UnitState, UnitCause), (u64, u32, u64, u64)>,
-    /// Windows in which a writer lost records.
-    lost: Vec<(u64, u64)>,
-    intervals: Vec<Interval>,
-    links: BTreeSet<(EntityKey, EntityKey)>,
 }
 
 fn reason(reason: MarkReason) -> Option<&'static str> {
     (reason != MarkReason::None).then(|| reason.name())
 }
 
-impl Joins {
-    pub(crate) fn record(
-        &mut self,
-        db: &Connection,
-        ts: u64,
-        tid: u32,
-        record: &JoinRecord,
-    ) -> Result<()> {
+impl<'a> Joins<'a> {
+    pub(crate) fn new(db: &'a Connection) -> Result<Self> {
+        let directory = db
+            .path()
+            .and_then(|path| Path::new(path).parent())
+            .unwrap_or(Path::new("."));
+        Ok(Self {
+            db,
+            open: HashMap::new(),
+            units: HashMap::new(),
+            unit_times: BTreeMap::new(),
+            // The interval ID orders begins. Span IDs must follow closing edges, including ties.
+            closed: BufWriter::new(tempfile::tempfile_in(directory)?),
+            stages: HashMap::new(),
+            begin: db.prepare(
+                "INSERT INTO stage_interval(stage,entity_kind,entity_id,begin_tid,end_tid,
+                 start_ns,end_ns,duration_ns,width,bytes,reason,boundary)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            )?,
+            reopen: db.prepare("UPDATE stage_interval SET boundary='reopened' WHERE id=?1")?,
+            end: db.prepare(
+                "UPDATE stage_interval SET end_tid=?2,end_ns=?3,duration_ns=?4,width=?5,
+                 bytes=?6,reason=?7,boundary=NULL WHERE id=?1",
+            )?,
+            link: db.prepare(
+                "INSERT INTO entity_link(member_kind,member_id,container_kind,container_id,ts_ns)
+                 VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
+            )?,
+            unit_end: db
+                .prepare("UPDATE unit_state_slice SET end_ns=?2,duration_ns=?3 WHERE id=?1")?,
+            unit_start: db.prepare(
+                "INSERT INTO unit_state_slice(unit_id,tid,state,cause,pending,start_ns)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+            )?,
+            counter: db.prepare(
+                "INSERT INTO runtime_counter(tid,ts_ns,counter,entity_kind,entity_id,value)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+            )?,
+            gap: db.prepare(
+                "INSERT INTO runtime_gap(tid,cause,count,first_ns,last_ns,sequence,category)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            )?,
+        })
+    }
+
+    pub(crate) fn record(&mut self, ts: u64, tid: u32, record: &JoinRecord) -> Result<()> {
         let time = Timestamp(ts);
         match *record {
             JoinRecord::Mark {
@@ -187,16 +232,14 @@ impl Joins {
                 bytes,
                 reason: why,
             } => {
-                let insert = |begin: Option<u32>,
-                              end: Option<u32>,
-                              start: Option<Timestamp>,
-                              stop: Option<Timestamp>,
-                              boundary: Option<&str>| {
-                    db.execute(
-                        "INSERT INTO stage_interval(stage,entity_kind,entity_id,begin_tid,end_tid,
-                             start_ns,end_ns,duration_ns,width,bytes,reason,boundary)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-                        rusqlite::params![
+                self.stages.insert(stage.name(), stage);
+                let mut insert = |begin: Option<u32>,
+                                  end: Option<u32>,
+                                  start: Option<Timestamp>,
+                                  stop: Option<Timestamp>,
+                                  boundary: Option<&str>| {
+                    self.begin
+                        .execute(rusqlite::params![
                             stage.name(),
                             kind.name(),
                             Unsigned(id),
@@ -209,57 +252,37 @@ impl Joins {
                             Unsigned(bytes),
                             reason(why),
                             boundary
-                        ],
-                    )
-                    .map(|_| db.last_insert_rowid())
+                        ])
+                        .map(|_| self.db.last_insert_rowid())
                 };
                 match edge {
                     Edge::Point => {
                         let id = insert(Some(tid), Some(tid), Some(time), Some(time), None)?;
-                        self.intervals.push(Interval {
-                            id,
-                            stage,
-                            entity: key,
-                            start: ts,
-                            end: ts,
-                            width,
-                            bytes,
-                        });
+                        if stage == Stage::Request && kind == Entity::Request {
+                            self.closed.write_all(&id.to_le_bytes())?;
+                        }
                     }
                     Edge::Begin => {
                         if let Some((previous, _)) = self.open.remove(&(stage, key)) {
-                            db.execute(
-                                "UPDATE stage_interval SET boundary='reopened' WHERE id=?1",
-                                [previous],
-                            )?;
+                            self.reopen.execute([previous])?;
                         }
                         let id = insert(Some(tid), None, Some(time), None, Some("open"))?;
                         self.open.insert((stage, key), (id, ts));
                     }
                     Edge::End => match self.open.remove(&(stage, key)) {
                         Some((id, start)) => {
-                            db.execute(
-                                "UPDATE stage_interval SET end_tid=?2,end_ns=?3,duration_ns=?4,width=?5,
-                                     bytes=?6,reason=?7,boundary=NULL WHERE id=?1",
-                                rusqlite::params![
-                                    id,
-                                    tid,
-                                    time,
-                                    Unsigned(ts - start),
-                                    Unsigned(width),
-                                    Unsigned(bytes),
-                                    reason(why)
-                                ],
-                            )?;
-                            self.intervals.push(Interval {
+                            self.end.execute(rusqlite::params![
                                 id,
-                                stage,
-                                entity: key,
-                                start,
-                                end: ts,
-                                width,
-                                bytes,
-                            });
+                                tid,
+                                time,
+                                Unsigned(ts - start),
+                                Unsigned(width),
+                                Unsigned(bytes),
+                                reason(why)
+                            ])?;
+                            if stage == Stage::Request && kind == Entity::Request {
+                                self.closed.write_all(&id.to_le_bytes())?;
+                            }
                         }
                         None => {
                             insert(None, Some(tid), None, Some(time), Some("missing_begin"))?;
@@ -268,19 +291,13 @@ impl Joins {
                 }
             }
             JoinRecord::Link { member, container } => {
-                if self.links.insert((member, container)) {
-                    db.execute(
-                        "INSERT INTO entity_link(member_kind,member_id,container_kind,container_id,ts_ns)
-                         VALUES (?1,?2,?3,?4,?5)",
-                        (
-                            member.0.name(),
-                            Unsigned(member.1),
-                            container.0.name(),
-                            Unsigned(container.1),
-                            time,
-                        ),
-                    )?;
-                }
+                self.link.execute((
+                    member.0.name(),
+                    Unsigned(member.1),
+                    container.0.name(),
+                    Unsigned(container.1),
+                    time,
+                ))?;
             }
             JoinRecord::UnitState {
                 unit,
@@ -289,25 +306,19 @@ impl Joins {
                 pending,
             } => {
                 if let Some((previous, start)) = self.units.remove(&unit) {
-                    db.execute(
-                        "UPDATE unit_state_slice SET end_ns=?2,duration_ns=?3 WHERE id=?1",
-                        (previous, time, Unsigned(ts - start)),
-                    )?;
+                    self.unit_end
+                        .execute((previous, time, Unsigned(ts - start)))?;
                 }
                 if state != UnitState::Ended {
-                    db.execute(
-                        "INSERT INTO unit_state_slice(unit_id,tid,state,cause,pending,start_ns)
-                         VALUES (?1,?2,?3,?4,?5,?6)",
-                        (
-                            Unsigned(unit),
-                            tid,
-                            state.name(),
-                            (cause != UnitCause::None).then(|| cause.name()),
-                            Unsigned(pending),
-                            time,
-                        ),
-                    )?;
-                    self.units.insert(unit, (db.last_insert_rowid(), ts));
+                    self.unit_start.execute((
+                        Unsigned(unit),
+                        tid,
+                        state.name(),
+                        (cause != UnitCause::None).then(|| cause.name()),
+                        Unsigned(pending),
+                        time,
+                    ))?;
+                    self.units.insert(unit, (self.db.last_insert_rowid(), ts));
                 }
             }
             JoinRecord::UnitTime {
@@ -325,18 +336,14 @@ impl Joins {
                 entity: (kind, id),
                 value,
             } => {
-                db.execute(
-                    "INSERT INTO runtime_counter(tid,ts_ns,counter,entity_kind,entity_id,value)
-                     VALUES (?1,?2,?3,?4,?5,?6)",
-                    (
-                        tid,
-                        time,
-                        counter.name(),
-                        kind.name(),
-                        Unsigned(id),
-                        Unsigned(value),
-                    ),
-                )?;
+                self.counter.execute((
+                    tid,
+                    time,
+                    counter.name(),
+                    kind.name(),
+                    Unsigned(id),
+                    Unsigned(value),
+                ))?;
             }
             JoinRecord::Gap {
                 sequence,
@@ -346,20 +353,15 @@ impl Joins {
                 first,
                 last,
             } => {
-                if category == "mark" {
-                    self.lost.push((first, last));
-                }
-                db.execute(
-                    "INSERT INTO runtime_gap(tid,cause,count,first_ns,last_ns,sequence,category) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                    (
-                        tid,
-                        cause.name(),
-                        Unsigned(count),
-                        Timestamp(first),
-                        Timestamp(last),
-                        super::observation::writer_id(sequence)?, category,
-                    ),
-                )?;
+                self.gap.execute((
+                    tid,
+                    cause.name(),
+                    Unsigned(count),
+                    Timestamp(first),
+                    Timestamp(last),
+                    super::observation::writer_id(sequence)?,
+                    category,
+                ))?;
             }
         }
         Ok(())
@@ -367,7 +369,8 @@ impl Joins {
 
     /// Busy time per stage as the union of its closed intervals, and each
     /// request's lifetime split among the intervals of the entities it joins.
-    pub(crate) fn finish(mut self, db: &Connection) -> Result<()> {
+    pub(crate) fn finish(self) -> Result<()> {
+        let db = self.db;
         for (&(unit, state, cause), &(ts, tid, ns, entries)) in &self.unit_times {
             db.execute(
                 "INSERT INTO unit_time(unit_id,state,cause,ns,entries,tid,ts_ns)
@@ -383,165 +386,179 @@ impl Joins {
                 ],
             )?;
         }
-        // An interval spanning lost records may pair edges of different
-        // intervals: its duration is unknown.
-        let lost = std::mem::take(&mut self.lost);
-        if !lost.is_empty() {
-            let mut gap_update = db
-                .prepare("UPDATE stage_interval SET duration_ns=NULL,boundary='gap' WHERE id=?1")?;
-            let mut write = 0;
-            for read in 0..self.intervals.len() {
-                let interval = &self.intervals[read];
-                let overlaps = interval.start < interval.end
-                    && lost
-                        .iter()
-                        .any(|&(first, last)| interval.start <= last && first <= interval.end);
-                if overlaps {
-                    gap_update.execute([interval.id])?;
-                } else {
-                    if write != read {
-                        self.intervals.swap(write, read);
-                    }
-                    write += 1;
-                }
-            }
-            self.intervals.truncate(write);
-        }
-        let mut by_stage: BTreeMap<u64, Vec<&Interval>> = BTreeMap::new();
-        for interval in &self.intervals {
-            by_stage
-                .entry(interval.stage as u64)
-                .or_default()
-                .push(interval);
-        }
-        let mut window: Option<(u64, u64)> = None;
-        for intervals in by_stage.values() {
-            let stage = intervals[0].stage;
-            let mut spans: Vec<(u64, u64)> = intervals.iter().map(|i| (i.start, i.end)).collect();
-            spans.sort_unstable();
-            let mut busy = 0u64;
-            let mut current: Option<(u64, u64)> = None;
-            for (start, end) in spans {
-                window = Some(window.map_or((start, end), |(lo, hi)| (lo.min(start), hi.max(end))));
-                match &mut current {
-                    Some((_, hi)) if start <= *hi => *hi = (*hi).max(end),
-                    _ => {
-                        if let Some((lo, hi)) = current.replace((start, end)) {
-                            busy += hi - lo;
-                        }
-                    }
-                }
-            }
-            if let Some((lo, hi)) = current {
-                busy += hi - lo;
-            }
-            let items = intervals.iter().map(|i| i.width).sum::<u64>();
-            let bytes = intervals.iter().map(|i| i.bytes).sum::<u64>();
-            db.execute(
-                "INSERT INTO stage_busy(stage,busy_ns,intervals,items,bytes) VALUES (?1,?2,?3,?4,?5)",
-                (stage.name(), Unsigned(busy), intervals.len() as i64, Unsigned(items), Unsigned(bytes)),
-            )?;
-        }
-        db.execute(
-            "INSERT INTO run_meta VALUES ('join_window_ns', ?1)",
-            [Unsigned(window.map_or(0, |(lo, hi)| hi - lo))],
-        )?;
+        let Self {
+            closed,
+            stages,
+            open,
+            units,
+            unit_times,
+            ..
+        } = self;
+        drop((open, units, unit_times));
+        stage_totals(db, &stages)?;
         db.execute_batch(
             "UPDATE unit_state_slice SET end_ns=NULL,duration_ns=NULL
             WHERE EXISTS(SELECT 1 FROM runtime_gap g WHERE g.category='unit'
             AND g.first_ns<=unit_state_slice.end_ns AND g.last_ns>=unit_state_slice.start_ns)",
         )?;
-        self.request_spans(db)
+        request_spans(db, closed.into_inner().map_err(|e| e.into_error())?)
     }
+}
 
-    fn request_spans(&self, db: &Connection) -> Result<()> {
-        if !self
-            .intervals
-            .iter()
-            .any(|i| i.stage == Stage::Request && i.entity.0 == Entity::Request)
-        {
-            return Ok(());
+#[derive(Default)]
+struct Busy {
+    through: u64,
+    duration: u64,
+    intervals: i64,
+    items: u64,
+    bytes: u64,
+}
+
+fn stage_totals(db: &Connection, codes: &HashMap<&str, Stage>) -> Result<()> {
+    // IDs follow the sorted begin (or point) edge. A gap can be reported
+    // after either edge, and its endpoints count as possible lost marks.
+    let mut gaps = db.prepare(
+        "SELECT first_ns,last_ns FROM runtime_gap WHERE category='mark' ORDER BY first_ns",
+    )?;
+    let mut gaps = gaps.query_map([], |r| {
+        Ok((r.get::<_, Timestamp>(0)?.0, r.get::<_, Timestamp>(1)?.0))
+    })?;
+    let mut gap = gaps.next().transpose()?;
+    let mut invalidate =
+        db.prepare("UPDATE stage_interval SET duration_ns=NULL,boundary='gap' WHERE id=?1")?;
+    let mut stages = BTreeMap::<Stage, Busy>::new();
+    let mut first = u64::MAX;
+    let mut last = 0;
+    let mut scan = db.prepare(
+        "SELECT id,stage,start_ns,end_ns,width,bytes FROM stage_interval
+         WHERE boundary IS NULL ORDER BY id",
+    )?;
+    let mut rows = scan.query([])?;
+    while let Some(row) = rows.next()? {
+        let start = row.get::<_, Timestamp>(2)?.0;
+        let end = row.get::<_, Timestamp>(3)?.0;
+        while gap.is_some_and(|(_, hi)| hi < start) {
+            gap = gaps.next().transpose()?;
         }
-        let mut containers: HashMap<EntityKey, Vec<EntityKey>> = HashMap::new();
-        let mut members: HashMap<EntityKey, Vec<EntityKey>> = HashMap::new();
-        for &(member, container) in &self.links {
-            containers.entry(member).or_default().push(container);
-            members.entry(container).or_default().push(member);
+        if start < end && gap.is_some_and(|(lo, _)| lo <= end) {
+            invalidate.execute([row.get::<_, i64>(0)?])?;
+            continue;
         }
-        let mut owned: HashMap<EntityKey, Vec<&Interval>> = HashMap::new();
-        for interval in &self.intervals {
-            owned.entry(interval.entity).or_default().push(interval);
-        }
-        let mut insert = db.prepare(
-            "INSERT INTO request_stage_span(request_id,stage,interval_id,start_ns,end_ns,duration_ns)
-             VALUES (?1,?2,?3,?4,?5,?6)",
-        )?;
-        for request in self
-            .intervals
-            .iter()
-            .filter(|i| i.stage == Stage::Request && i.entity.0 == Entity::Request)
-        {
-            let uncertain: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runtime_gap WHERE category='link' AND first_ns<=?1)",
-                [Timestamp(request.end)],
-                |r| r.get(0),
-            )?;
-            if uncertain {
-                continue;
-            }
-            let root = request.entity;
-            let mut related = vec![root];
-            related.extend(members.get(&root).into_iter().flatten().copied());
-            let mut index = 0;
-            while index < related.len() {
-                for &container in containers.get(&related[index]).into_iter().flatten() {
-                    if !related.contains(&container) {
-                        related.push(container);
-                    }
-                }
-                index += 1;
-            }
-            let (lo, hi) = (request.start, request.end);
-            let covering: Vec<&Interval> = related
-                .iter()
-                .flat_map(|key| owned.get(key).into_iter().flatten().copied())
-                .filter(|i| i.id != request.id && i.start < hi && i.end > lo)
-                .collect();
-            let mut points: Vec<u64> = covering
-                .iter()
-                .flat_map(|i| [i.start.max(lo), i.end.min(hi)])
-                .chain([lo, hi])
-                .collect();
-            points.sort_unstable();
-            points.dedup();
-            let mut spans: Vec<(Option<&Interval>, u64, u64)> = Vec::new();
-            for pair in points.windows(2) {
-                let (start, end) = (pair[0], pair[1]);
-                let owner = covering
-                    .iter()
-                    .filter(|i| i.start <= start && end <= i.end)
-                    .max_by_key(|i| (i.start, std::cmp::Reverse(i.end), i.id))
-                    .copied();
-                match spans.last_mut() {
-                    Some((last, _, stop)) if last.map(|i| i.id) == owner.map(|i| i.id) => {
-                        *stop = end
-                    }
-                    _ => spans.push((owner, start, end)),
-                }
-            }
-            for (owner, start, end) in spans {
-                insert.execute(rusqlite::params![
-                    Unsigned(root.1),
-                    owner.map_or("unattributed", |i| i.stage.name()),
-                    owner.map(|i| i.id),
-                    Timestamp(start),
-                    Timestamp(end),
-                    Unsigned(end - start)
-                ])?;
-            }
-        }
-        Ok(())
+        first = first.min(start);
+        last = last.max(end);
+        let name = row.get_ref(1)?.as_str()?;
+        let stage = stages.entry(codes[name]).or_default();
+        stage.duration += end.saturating_sub(stage.through.max(start));
+        stage.through = stage.through.max(end);
+        stage.intervals += 1;
+        stage.items += row.get::<_, Unsigned>(4)?.0;
+        stage.bytes += row.get::<_, Unsigned>(5)?.0;
     }
+    for (code, stage) in stages {
+        db.execute(
+            "INSERT INTO stage_busy(stage,busy_ns,intervals,items,bytes) VALUES (?1,?2,?3,?4,?5)",
+            (
+                code.name(),
+                Unsigned(stage.duration),
+                stage.intervals,
+                Unsigned(stage.items),
+                Unsigned(stage.bytes),
+            ),
+        )?;
+    }
+    db.execute(
+        "INSERT INTO run_meta VALUES ('join_window_ns', ?1)",
+        [Unsigned(last.saturating_sub(first))],
+    )?;
+    Ok(())
+}
+
+fn request_spans(db: &Connection, mut closed: File) -> Result<()> {
+    let first_loss: Option<Timestamp> = db.query_row(
+        "SELECT min(first_ns) FROM runtime_gap WHERE category='link'",
+        [],
+        |r| r.get(0),
+    )?;
+    let size = closed.stream_position()?;
+    closed.rewind()?;
+    let mut closed = BufReader::new(closed);
+    let mut requests = db.prepare(
+        "SELECT entity_id,start_ns,end_ns FROM stage_interval WHERE id=?1 AND boundary IS NULL",
+    )?;
+    // Only the root's direct members join from below. Follow containers
+    // transitively, using UNION for cycles and the profile's two link indexes.
+    let mut related = db.prepare(
+        "WITH RECURSIVE related(kind,entity) AS (
+           VALUES ('request',?1)
+           UNION SELECT member_kind,member_id FROM entity_link
+                 WHERE container_kind='request' AND container_id=?1
+           UNION SELECT l.container_kind,l.container_id FROM related r
+                 CROSS JOIN entity_link l ON l.member_kind=r.kind AND l.member_id=r.entity
+         )
+         SELECT i.id,i.stage,i.start_ns,i.end_ns FROM related r
+         CROSS JOIN stage_interval i ON i.entity_kind=r.kind AND i.entity_id=r.entity
+         WHERE i.boundary IS NULL AND i.id<>?2 AND i.start_ns<?3 AND i.end_ns>?4",
+    )?;
+    let mut insert = db.prepare(
+        "INSERT INTO request_stage_span(request_id,stage,interval_id,start_ns,end_ns,duration_ns)
+         VALUES (?1,?2,?3,?4,?5,?6)",
+    )?;
+
+    let mut covering = Vec::new();
+    let mut points = Vec::new();
+    for _ in (0..size).step_by(size_of::<i64>()) {
+        let mut bytes = [0; size_of::<i64>()];
+        closed.read_exact(&mut bytes)?;
+        let id = i64::from_le_bytes(bytes);
+        let mut request = requests.query([id])?;
+        let Some(row) = request.next()? else { continue };
+        let root = row.get::<_, Unsigned>(0)?;
+        let Timestamp(lo) = row.get(1)?;
+        let Timestamp(hi) = row.get(2)?;
+        if lo == hi || first_loss.is_some_and(|ts| ts.0 <= hi) {
+            continue;
+        }
+        covering.clear();
+        points.clear();
+        points.extend([lo, hi]);
+        let mut intervals = related.query((root, id, Timestamp(hi), Timestamp(lo)))?;
+        while let Some(r) = intervals.next()? {
+            let start = r.get::<_, Timestamp>(2)?.0;
+            let end = r.get::<_, Timestamp>(3)?.0;
+            points.extend([start.max(lo), end.min(hi)]);
+            covering.push(Interval {
+                id: r.get(0)?,
+                stage: r.get(1)?,
+                start,
+                end,
+            });
+        }
+        points.sort_unstable();
+        points.dedup();
+        let mut spans: Vec<(Option<&Interval>, u64, u64)> = Vec::new();
+        for pair in points.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            let owner = covering
+                .iter()
+                .filter(|i| i.start <= start && end <= i.end)
+                .max_by_key(|i| (i.start, std::cmp::Reverse(i.end), i.id));
+            match spans.last_mut() {
+                Some((last, _, stop)) if last.map(|i| i.id) == owner.map(|i| i.id) => *stop = end,
+                _ => spans.push((owner, start, end)),
+            }
+        }
+        for (owner, start, end) in spans {
+            insert.execute(rusqlite::params![
+                root,
+                owner.map_or("unattributed", |i| i.stage.as_str()),
+                owner.map(|i| i.id),
+                Timestamp(start),
+                Timestamp(end),
+                Unsigned(end - start)
+            ])?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

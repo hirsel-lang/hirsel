@@ -168,3 +168,29 @@ fn join_records_refuse_codes_outside_their_vocabulary() {
         assert_eq!(error.as_deref(), Some(message));
     }
 }
+
+#[test]
+fn crossed_gaps_touch_closed_edges_but_leave_points_observed() {
+    let mut s = Stream::new(2 * MARK_BYTES);
+    for (i, start, end) in [(1, 1, 10), (2, 8, 42), (3, 40, 50), (4, 41, 52)] {
+        interval(&mut s, (1, 1), (start, end), Stage::HeadRun, request(i));
+        s.drain();
+    }
+    mark(&mut s, 1, 20, Stage::HeadRun, Edge::Point, request(5));
+    for (tid, lo, hi) in [(2, 20, 40), (3, 10, 30)] {
+        for t in [1, 2, 3, 4, lo, hi] {
+            mark(&mut s, tid, t, Stage::Serve, Edge::Point, request(t));
+        }
+    }
+    let capture = Capture::import(s);
+    assert_eq!(
+        capture.rows("SELECT first_ns,last_ns,count FROM runtime_gap ORDER BY tid"),
+        ["20|40|2", "10|30|2"]
+    );
+    assert_eq!(capture.rows("SELECT entity_id,duration_ns,boundary FROM stage_interval WHERE stage='head_run' ORDER BY entity_id"),
+        ["1|-|gap", "2|-|gap", "3|-|gap", "4|11|-", "5|0|-"]);
+    assert_eq!(
+        capture.rows("SELECT busy_ns,intervals FROM stage_busy WHERE stage='head_run'"),
+        ["11|2"]
+    );
+}

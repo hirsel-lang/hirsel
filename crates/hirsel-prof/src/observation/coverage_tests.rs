@@ -557,3 +557,154 @@ fn empty_census_and_interrupted_sink_keep_coverage_separate() {
         json!([[4, 1], [5, 0]])
     );
 }
+
+fn transfers(path: &Path, count: u64) {
+    use hirsel_observation_format::{Edge, Entity, Stage};
+    use std::io::{BufWriter, Write};
+    let mut out = BufWriter::new(File::create(path).unwrap());
+    out.write_all(&MAGIC).unwrap();
+    let mut record = |ts: u64, kind: Kind, words: &[u64]| {
+        let end = kind == Kind::End;
+        out.write_all(&ts.to_le_bytes()).unwrap();
+        out.write_all(&(if end { 0u32 } else { 1 }).to_le_bytes())
+            .unwrap();
+        out.write_all(&(kind as u16).to_le_bytes()).unwrap();
+        out.write_all(&(words.len() as u16).to_le_bytes()).unwrap();
+        out.write_all(&0u32.to_le_bytes()).unwrap();
+        out.write_all(&(if end { u64::MAX } else { 0 }).to_le_bytes())
+            .unwrap();
+        for word in words {
+            out.write_all(&word.to_le_bytes()).unwrap();
+        }
+    };
+    for i in 1..=count {
+        let t = i * 16;
+        let r = Entity::Request as u64;
+        let b = Entity::Batch as u64;
+        let s = Entity::Sync as u64;
+        record(t, Kind::Task, &[1, i, 0, 0]);
+        record(t, Kind::Link, &[r, i, b, i]);
+        record(t + 1, Kind::Link, &[b, i, s, i]);
+        for (stage, kind, start, stop) in [
+            (Stage::Request, r, 0, 12),
+            (Stage::HeadQueue, r, 0, 3),
+            (Stage::HeadRun, r, 3, 5),
+            (Stage::LogSync, s, 5, 9),
+            (Stage::DurableRelease, s, 10, 12),
+        ] {
+            for (at, edge) in [(start, Edge::Begin), (stop, Edge::End)] {
+                record(
+                    t + at,
+                    Kind::Mark,
+                    &[stage as u64, edge as u64, kind, i, 1, 64, 1],
+                );
+            }
+        }
+        record(t + 13, Kind::State, &[1, i, 4, 0, 0]);
+    }
+    record(count * 16 + 14, Kind::Loss, &[0, 0, 0, 14 * count, 1]);
+    record(count * 16 + 15, Kind::End, &[1, 1, 0]);
+    out.flush().unwrap();
+}
+
+#[test]
+fn completed_requests_do_not_accumulate_in_the_import_heap() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("input");
+    let count = 8192;
+    transfers(&raw, count);
+    let stream = Observation::read_with_budget(&raw, 256 * 1024, 8).unwrap();
+    let target = ProfileWriter::create(&dir.path().join("profile")).unwrap();
+    let db = target.connection();
+    let peak = crate::allocations::peak(|| stream.store(db).unwrap());
+    let result: (u64, u64) = db
+        .query_row(
+            "SELECT count(DISTINCT request_id),sum(duration_ns) FROM request_stage_span",
+            [],
+            |row| Ok((row.get::<_, Unsigned>(0)?.0, row.get::<_, Unsigned>(1)?.0)),
+        )
+        .unwrap();
+    assert_eq!(result, (count, count * 12));
+    assert!(peak < 1 << 20, "import retained {peak} bytes");
+}
+
+#[test]
+fn sorted_spills_preserve_closed_intervals_links_and_spans() {
+    use rusqlite::types::ValueRef;
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("input");
+    // Hash ordered column values, including row IDs and null boundaries.
+    for (count, expected) in [
+        (
+            8192,
+            "d264ec9dc6ebf8cd9d3e6e3e6a41dc77591e3db4c635be2720f6fbda305ea61d",
+        ),
+        (
+            32768,
+            "3135ccc2bcfb183b15c33309d127c7b81df71f9527ef8cb60c30defff7910706",
+        ),
+    ] {
+        transfers(&raw, count);
+        let path = dir.path().join(count.to_string());
+        let target = ProfileWriter::create(&path).unwrap();
+        Observation::read(&raw)
+            .unwrap()
+            .store(target.connection())
+            .unwrap();
+        target
+            .finish(&RunMeta {
+                capture_mode: crate::CaptureMode::Run,
+                target: "x86_64-unknown-linux-gnu",
+                cmdline: "[]",
+                build_id: "",
+                image_digest: "",
+                symbol_tier: "offsets_only",
+                clock: "CLOCK_MONOTONIC",
+                primary_event: "cycles",
+                primary_unit: "cycles",
+                freq_hz: 99,
+                fallback_reason: "",
+                start_ns: 0,
+                duration_ns: count * 16 + 16,
+                samples_lost: 0,
+            })
+            .unwrap();
+        let profile = Profile::open(&path).unwrap();
+        let mut digest = Sha256::new();
+        for table in [
+            "stage_interval",
+            "entity_link",
+            "request_stage_span",
+            "stage_busy",
+            "task",
+            "runtime_loss_footer",
+            "runtime_gap",
+            "run_meta",
+        ] {
+            let order = match table {
+                "entity_link" => "1,2,3,4",
+                "runtime_loss_footer" => "1,2",
+                _ => "1",
+            };
+            let mut query = profile
+                .connection()
+                .prepare(&format!("SELECT * FROM {table} ORDER BY {order}"))
+                .unwrap();
+            let columns = query.column_count();
+            let mut rows = query.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for i in 0..columns {
+                    match row.get_ref(i).unwrap() {
+                        ValueRef::Null => digest.update(b"-"),
+                        ValueRef::Integer(n) => digest.update(n.to_string()),
+                        ValueRef::Text(s) => digest.update(s),
+                        other => panic!("unexpected field: {other:?}"),
+                    }
+                    digest.update([0]);
+                }
+            }
+        }
+        assert_eq!(hirsel_core_ids::hex::encode(&digest.finalize()), expected);
+    }
+}

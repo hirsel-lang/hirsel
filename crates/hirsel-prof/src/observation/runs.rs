@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 use hirsel_observation_format::{HEADER_BYTES, payload_bytes};
 
@@ -22,7 +23,8 @@ struct RunEntry {
     len: u32,
 }
 
-pub(super) struct RunWriter {
+pub(super) struct RunWriter<'a> {
+    directory: &'a Path,
     budget_bytes: usize,
     max_fanin: usize,
     bytes: Vec<u8>,
@@ -32,9 +34,10 @@ pub(super) struct RunWriter {
     peak_buffer_bytes: usize,
 }
 
-impl RunWriter {
-    pub(super) fn new(budget_bytes: usize, max_fanin: usize) -> Self {
+impl<'a> RunWriter<'a> {
+    pub(super) fn new(budget_bytes: usize, max_fanin: usize, directory: &'a Path) -> Self {
         Self {
+            directory,
             budget_bytes: budget_bytes.max(1),
             max_fanin: max_fanin.max(2),
             bytes: Vec::new(),
@@ -76,7 +79,8 @@ impl RunWriter {
     fn spill(&mut self) -> Result<()> {
         self.entries
             .sort_unstable_by_key(|entry| (entry.ts, entry.seq));
-        let mut writer = BufWriter::with_capacity(IO_BUFFER_BYTES, tempfile::tempfile()?);
+        let mut writer =
+            BufWriter::with_capacity(IO_BUFFER_BYTES, tempfile::tempfile_in(self.directory)?);
         for entry in &self.entries {
             writer.write_all(&entry.seq.to_le_bytes())?;
             let start = entry.offset as usize;
@@ -97,7 +101,8 @@ impl RunWriter {
 
     fn compact(&mut self) -> Result<()> {
         let inputs = std::mem::take(&mut self.files);
-        let mut writer = BufWriter::with_capacity(IO_BUFFER_BYTES, tempfile::tempfile()?);
+        let mut writer =
+            BufWriter::with_capacity(IO_BUFFER_BYTES, tempfile::tempfile_in(self.directory)?);
         merge_raw_files(&inputs, |seq, header, payload| {
             writer.write_all(&seq.to_le_bytes())?;
             writer.write_all(header)?;

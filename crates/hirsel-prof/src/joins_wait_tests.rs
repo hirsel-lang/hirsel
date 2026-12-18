@@ -204,3 +204,29 @@ fn linked_waits_keep_all_latest_ends_and_charge_shared_work_once() {
         );
     }
 }
+
+#[test]
+fn closing_order_and_tied_owners_survive_late_duplicate_links() {
+    let mut s = Stream::new(64 * 1024);
+    let batch = (Entity::Batch, 9);
+    interval(&mut s, (1, 1), (10, 70), Stage::Request, request(1));
+    interval(&mut s, (1, 1), (20, 50), Stage::Request, request(2));
+    interval(&mut s, (1, 1), (25, 45), Stage::SealWait, batch);
+    interval(&mut s, (1, 1), (25, 45), Stage::CutWait, batch);
+    interval(&mut s, (1, 1), (30, 40), Stage::HeadRun, request(2));
+    link(&mut s, 80, request(2), batch);
+    link(&mut s, 90, request(2), batch);
+    let capture = Capture::import(s);
+    assert_eq!(capture.rows("SELECT ts_ns FROM entity_link"), ["80"]);
+    assert_eq!(
+        capture.rows("SELECT request_id,stage,start_ns,end_ns FROM request_stage_span ORDER BY id"),
+        [
+            "2|unattributed|20|25",
+            "2|cut_wait|25|30",
+            "2|head_run|30|40",
+            "2|cut_wait|40|45",
+            "2|unattributed|45|50",
+            "1|unattributed|10|70",
+        ]
+    );
+}

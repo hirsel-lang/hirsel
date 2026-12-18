@@ -338,7 +338,11 @@ impl Observation {
         if magic != MAGIC {
             return Err("unsupported runtime observation header, expected HIRSOBS5".into());
         }
-        let mut writer = RunWriter::new(budget_bytes, max_fanin);
+        // Keep the external sort with the capture. A process temp directory
+        // backed by shared memory would charge every spill to the heap budget.
+        let directory = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+        let mut writer =
+            RunWriter::new(budget_bytes, max_fanin, directory.unwrap_or(Path::new(".")));
         let mut evidence = Evidence::default();
         let mut runtime_events = 0u64;
         let mut has_mappings = false;
@@ -508,7 +512,7 @@ impl Observation {
     }
 
     pub(crate) fn import_into(
-        &self,
+        self,
         import: &mut crate::import::Import<'_>,
         options: ImportOptions,
     ) -> Result<()> {
@@ -537,8 +541,8 @@ impl Observation {
         } else {
             None
         };
-        let mut runtime = Import::new(db);
-        let mut joins = Joins::default();
+        let mut runtime = Import::new(db)?;
+        let mut joins = Joins::new(db)?;
         let replay_memory = memory_state.as_ref().is_some_and(|&(_, live, _, _)| !live);
         let mut pending_maps: Option<(u64, Vec<u8>)> = None;
 
@@ -576,7 +580,7 @@ impl Observation {
                         memory.record(record.ts, event, site)?;
                     }
                 }
-                RecordKind::Join(join) => joins.record(db, record.ts, record.tid, join)?,
+                RecordKind::Join(join) => joins.record(record.ts, record.tid, join)?,
                 _ => runtime.record(&record)?,
             }
             Ok(())
@@ -603,32 +607,27 @@ impl Observation {
                 live,
             )?;
         }
-        self.finish_runtime(
-            db,
-            runtime,
-            joins,
-            Some((options.tasks, options.memory.is_some())),
-        )
+        let totals = self.fold_evidence(db, Some((options.tasks, options.memory.is_some())))?;
+        drop(self);
+        runtime.finish(joins, totals)
     }
 
     pub(crate) fn store(&self, db: &Connection) -> Result<()> {
         self.store_loss_footers(db)?;
-        let mut import = Import::new(db);
-        let mut joins = Joins::default();
+        let mut import = Import::new(db)?;
+        let mut joins = Joins::new(db)?;
         self.for_each_record(|record| match &record.kind {
-            RecordKind::Join(join) => joins.record(db, record.ts, record.tid, join),
+            RecordKind::Join(join) => joins.record(record.ts, record.tid, join),
             _ => import.record(&record),
         })?;
-        self.finish_runtime(db, import, joins, None)
+        import.finish(joins, self.fold_evidence(db, None)?)
     }
 
-    fn finish_runtime(
+    fn fold_evidence(
         &self,
         db: &Connection,
-        mut import: Import<'_>,
-        joins: Joins,
         settings: Option<(bool, bool)>,
-    ) -> Result<()> {
+    ) -> Result<[(&'static str, u64); 3]> {
         if let Some(meta) = self.coverage {
             db.execute(
                 "INSERT INTO run_meta VALUES ('runtime_workers_expected',?1)",
@@ -651,24 +650,11 @@ impl Observation {
              INSERT INTO run_meta SELECT 'open_waits',count(*) FROM task_slice
                WHERE state IN ('waiting','provider') AND end_ns IS NULL;"
         )?;
-        joins.finish(db)?;
-        for (token, timing) in std::mem::take(&mut import.io) {
-            import.io_timing(token, timing)?;
-        }
-        for (key, value) in [
+        Ok([
             ("runtime_events", self.runtime_events),
             ("runtime_events_lost", self.lost),
             ("runtime_trace_complete", u64::from(self.complete)),
-            ("runtime_unpaired_events", import.unpaired),
-        ] {
-            db.execute(
-                "INSERT INTO run_meta VALUES (?1,?2)",
-                (key, Unsigned(value)),
-            )?;
-        }
-        evidence::qualify_timings(db)?;
-        attribute_host_samples(db)?;
-        Ok(())
+        ])
     }
 
     pub(crate) fn store_loss_footers(&self, db: &Connection) -> Result<()> {
@@ -720,8 +706,22 @@ struct Timing {
 }
 
 struct Import<'a> {
+    insert_task: rusqlite::Statement<'a>,
+    find_task: rusqlite::Statement<'a>,
+    end_slice: rusqlite::Statement<'a>,
+    start_task: rusqlite::Statement<'a>,
+    end_task: rusqlite::Statement<'a>,
+    state: rusqlite::Statement<'a>,
+    dispatch: rusqlite::Statement<'a>,
+    wake: rusqlite::Statement<'a>,
+    host_begin: rusqlite::Statement<'a>,
+    host_end: rusqlite::Statement<'a>,
+    io_begin: rusqlite::Statement<'a>,
+    io_end: rusqlite::Statement<'a>,
+    set_timing: rusqlite::Statement<'a>,
     db: &'a Connection,
-    tasks: HashMap<Task, i64>,
+    // A late reference still resolves through the unique task key.
+    last_task: Option<(Task, i64)>,
     // The most recent non-running scheduler state and the active dispatch
     // have different end points. Dispatch is paired on its actual OS thread.
     states: HashMap<Task, i64>,
@@ -732,37 +732,93 @@ struct Import<'a> {
 }
 
 impl<'a> Import<'a> {
-    fn new(db: &'a Connection) -> Self {
-        Self {
+    fn new(db: &'a Connection) -> Result<Self> {
+        Ok(Self {
+            insert_task: db.prepare(
+                "INSERT INTO task(unit_id,runtime_id) VALUES (?1,?2) ON CONFLICT DO NOTHING",
+            )?,
+            find_task: db.prepare("SELECT id FROM task WHERE unit_id=?1 AND runtime_id=?2")?,
+            end_slice: db.prepare("UPDATE task_slice SET end_ns=?2 WHERE id=?1")?,
+            start_task: db.prepare("UPDATE task SET start_ns=?2,parent_id=?3 WHERE id=?1")?,
+            end_task: db.prepare("UPDATE task SET end_ns=?2 WHERE id=?1")?,
+            state: db.prepare(
+                "INSERT INTO task_slice(task_id,tid,state,wait_reason,object_id,start_ns,writer_sequence)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            )?,
+            dispatch: db.prepare(
+                "INSERT INTO task_slice(task_id,tid,worker_id,state,start_ns,writer_sequence)
+                 VALUES (?1,?2,?3,'running',?4,?5)",
+            )?,
+            wake: db.prepare(
+                "INSERT INTO causal_edge(src_kind,src_id,dst_task_id,object_id,ts_ns)
+                 VALUES (?1,?2,?3,?4,?5)",
+            )?,
+            host_begin: db.prepare(
+                "INSERT INTO host_stack_interval(tid,task_id,site,start_ns) VALUES (?1,?2,?3,?4)",
+            )?,
+            host_end: db.prepare("UPDATE host_stack_interval SET end_ns=?2 WHERE id=?1")?,
+            io_begin: db.prepare(
+                "INSERT INTO io_op(token,task_id,operation,site,start_ns) VALUES (?1,?2,?3,?4,?5)",
+            )?,
+            io_end: db.prepare(
+                "UPDATE io_op SET end_ns=?2,bytes=?3,error_tag=?4,error_code=?5,status=?6 WHERE token=?1",
+            )?,
+            set_timing: db.prepare(
+                "UPDATE io_op SET wait_callback_ns=?2,issue_callback_ns=?3,resume_callback_ns=?4,
+                 deliver_callback_ns=?5,abort_callback_ns=?6,callback_ns=?7,pending_ns=?8 WHERE token=?1",
+            )?,
             db,
-            tasks: HashMap::new(),
+            last_task: None,
             states: HashMap::new(),
             dispatches: HashMap::new(),
             host: HashMap::new(),
             io: HashMap::new(),
             unpaired: 0,
+        })
+    }
+
+    fn finish(mut self, joins: Joins<'_>, totals: [(&str, u64); 3]) -> Result<()> {
+        let db = self.db;
+        joins.finish()?;
+        for (token, timing) in std::mem::take(&mut self.io) {
+            self.io_timing(token, timing)?;
         }
+        for (key, value) in totals
+            .into_iter()
+            .chain([("runtime_unpaired_events", self.unpaired)])
+        {
+            db.execute(
+                "INSERT INTO run_meta VALUES (?1,?2)",
+                (key, Unsigned(value)),
+            )?;
+        }
+        evidence::qualify_timings(db)?;
+        attribute_host_samples(db)?;
+        Ok(())
     }
 
     fn task(&mut self, key: Task) -> Result<Option<i64>> {
         if key.0 == 0 {
             return Ok(None);
         }
-        if let Some(&id) = self.tasks.get(&key) {
+        if let Some((task, id)) = self.last_task
+            && task == key
+        {
             return Ok(Some(id));
         }
-        self.db.execute(
-            "INSERT INTO task(unit_id,runtime_id) VALUES (?1,?2)",
-            (Unsigned(key.0), Unsigned(key.1)),
-        )?;
-        let id = self.db.last_insert_rowid();
-        self.tasks.insert(key, id);
+        let args = (Unsigned(key.0), Unsigned(key.1));
+        let inserted = self.insert_task.execute(args)?;
+        let id = if inserted != 0 {
+            self.db.last_insert_rowid()
+        } else {
+            self.find_task.query_row(args, |r| r.get(0))?
+        };
+        self.last_task = Some((key, id));
         Ok(Some(id))
     }
 
     fn close_slice(&mut self, id: i64, end: Timestamp) -> Result<()> {
-        self.db
-            .execute("UPDATE task_slice SET end_ns=?2 WHERE id=?1", (id, end))?;
+        self.end_slice.execute((id, end))?;
         Ok(())
     }
 
@@ -773,10 +829,7 @@ impl<'a> Import<'a> {
             RecordKind::Task { task, parent } => {
                 let id = self.task(task)?;
                 let parent = self.task(parent)?;
-                self.db.execute(
-                    "UPDATE task SET start_ns=?2,parent_id=?3 WHERE id=?1",
-                    (id, time, parent),
-                )?;
+                self.start_task.execute((id, time, parent))?;
             }
             RecordKind::State {
                 task: key,
@@ -789,15 +842,18 @@ impl<'a> Import<'a> {
                 }
                 let id = self.task(key)?;
                 if state == "ended" {
-                    self.db
-                        .execute("UPDATE task SET end_ns=?2 WHERE id=?1", (id, time))?;
+                    self.end_task.execute((id, time))?;
                 } else if state != "running" {
                     let object = (object != 0).then_some(Unsigned(object));
-                    self.db.execute(
-                        "INSERT INTO task_slice(task_id,tid,state,wait_reason,object_id,start_ns,writer_sequence)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                        (id, tid, state, reason, object, time,writer_id(record.sequence)?),
-                    )?;
+                    self.state.execute((
+                        id,
+                        tid,
+                        state,
+                        reason,
+                        object,
+                        time,
+                        writer_id(record.sequence)?,
+                    ))?;
                     self.states.insert(key, self.db.last_insert_rowid());
                 }
             }
@@ -806,11 +862,8 @@ impl<'a> Import<'a> {
                     self.close_slice(previous, time)?;
                 }
                 let id = self.task(key)?;
-                self.db.execute(
-                    "INSERT INTO task_slice(task_id,tid,worker_id,state,start_ns,writer_sequence)
-                     VALUES (?1,?2,?3,'running',?4,?5)",
-                    (id, tid, worker, time, writer_id(record.sequence)?),
-                )?;
+                self.dispatch
+                    .execute((id, tid, worker, time, writer_id(record.sequence)?))?;
                 if self
                     .dispatches
                     .insert((key, record.sequence, worker), self.db.last_insert_rowid())
@@ -834,18 +887,11 @@ impl<'a> Import<'a> {
                 let from = self.task(from)?;
                 let to = self.task(task)?;
                 let object = (object != 0).then_some(Unsigned(object));
-                self.db.execute(
-                    "INSERT INTO causal_edge(src_kind,src_id,dst_task_id,object_id,ts_ns)
-                     VALUES (?1,?2,?3,?4,?5)",
-                    (source, from, to, object, time),
-                )?;
+                self.wake.execute((source, from, to, object, time))?;
             }
             RecordKind::HostBegin { task: key, site } => {
                 let id = self.task(key)?;
-                self.db.execute(
-                    "INSERT INTO host_stack_interval(tid,task_id,site,start_ns) VALUES (?1,?2,?3,?4)",
-                    (tid, id, Unsigned(site), time),
-                )?;
+                self.host_begin.execute((tid, id, Unsigned(site), time))?;
                 if self
                     .host
                     .insert(record.sequence, (self.db.last_insert_rowid(), key, site))
@@ -856,10 +902,7 @@ impl<'a> Import<'a> {
             }
             RecordKind::HostEnd { task, site } => match self.host.remove(&record.sequence) {
                 Some((id, key, at)) if key == task && at == site => {
-                    self.db.execute(
-                        "UPDATE host_stack_interval SET end_ns=?2 WHERE id=?1",
-                        (id, time),
-                    )?;
+                    self.host_end.execute((id, time))?;
                 }
                 _ => self.unpaired += 1,
             },
@@ -870,10 +913,8 @@ impl<'a> Import<'a> {
                 site,
             } => {
                 let id = self.task(task)?;
-                self.db.execute(
-                    "INSERT INTO io_op(token,task_id,operation,site,start_ns) VALUES (?1,?2,?3,?4,?5)",
-                    (Unsigned(token), id, operation, Unsigned(site), time),
-                )?;
+                self.io_begin
+                    .execute((Unsigned(token), id, operation, Unsigned(site), time))?;
                 self.io.insert(token, Timing::default());
             }
             RecordKind::IoCallback {
@@ -909,10 +950,14 @@ impl<'a> Import<'a> {
             } => {
                 if let Some(timing) = self.io.remove(&token) {
                     self.io_timing(token, timing)?;
-                    self.db.execute(
-                        "UPDATE io_op SET end_ns=?2,bytes=?3,error_tag=?4,error_code=?5,status=?6 WHERE token=?1",
-                        (Unsigned(token), time, Unsigned(bytes), tag, code, status),
-                    )?;
+                    self.io_end.execute((
+                        Unsigned(token),
+                        time,
+                        Unsigned(bytes),
+                        tag,
+                        code,
+                        status,
+                    ))?;
                 } else {
                     self.unpaired += 1;
                 }
@@ -929,25 +974,21 @@ impl<'a> Import<'a> {
         Ok(())
     }
 
-    fn io_timing(&self, token: u64, timing: Timing) -> Result<()> {
+    fn io_timing(&mut self, token: u64, timing: Timing) -> Result<()> {
         let total = timing.callbacks.iter().try_fold(0u64, |total, &part| {
             total.checked_add(part).ok_or("callback time overflows")
         })?;
         let [wait, issue, resume, deliver, abort] = timing.callbacks.map(Unsigned);
-        self.db.execute(
-            "UPDATE io_op SET wait_callback_ns=?2,issue_callback_ns=?3,resume_callback_ns=?4,
-                   deliver_callback_ns=?5,abort_callback_ns=?6,callback_ns=?7,pending_ns=?8 WHERE token=?1",
-            params![
-                Unsigned(token),
-                wait,
-                issue,
-                resume,
-                deliver,
-                abort,
-                Unsigned(total),
-                Unsigned(timing.pending)
-            ],
-        )?;
+        self.set_timing.execute(params![
+            Unsigned(token),
+            wait,
+            issue,
+            resume,
+            deliver,
+            abort,
+            Unsigned(total),
+            Unsigned(timing.pending)
+        ])?;
         Ok(())
     }
 }
