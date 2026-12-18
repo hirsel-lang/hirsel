@@ -1273,6 +1273,43 @@ pub fn comptime_rows(m: source.syntax.Module, selected: Option[MemberEntry]) -> 
     Some(take rows)
 }
 
+// Only a function under diagnostic inspection can recover at a written
+// annotation. A new context discards provisional findings on instantiation.
+pub type Inspection {
+    active: Option[u64],
+    refusals: List[(u64, Refusal)]
+}
+
+// A rejected program has reference columns for the driver, never a Checked
+// value. No body from a rejected round enters the accepted session.
+pkg type SessionProduct =
+    Accepted(Checked)
+    | Rejected(
+        refusals: List[(u64, Refusal)],
+        kind: List[u8],
+        target: List[u32],
+        formats: Map[u32, FormatPlan],
+        bodies: List[Option[BodyNodes]],
+    )
+
+// The next body starts a new scope. An early return can bypass the closing
+// loop, closure and borrow scopes of the refused body. Its node and local
+// ranges stay private to that body and are never captured or move-checked.
+fn abandon_body(mut c: Ctx) {
+    list.clear(mut c.breaks)
+    list.clear(mut c.break_want)
+    list.clear(mut c.floors)
+    list.clear(mut c.captures)
+    list.clear(mut c.writes)
+    list.clear(mut c.frozen)
+    for i in 0u64 .. list.len(c.alias_state) { c.alias_state[i] = 0 }
+    c.loops = 0
+    c.arg = NONE
+    c.column = NONE
+    c.generic.schema = false
+    c.generic.in_type_argument = false
+}
+
 type LookupWork {
     keys: List[Option[RoundKey]],
     built: u64,
@@ -1290,6 +1327,7 @@ fn round_with_session(
     mut s: Session,
     mut bodies: List[Option[BodyNodes]],
     mut work: LookupWork,
+    inspect: bool,
 ) -> Result[(Option[u32], List[u32], RevisionDiagnosis), Refusal] {
     let (entry, constant_end) = round_headers(m, mut c, schemas, selected)?
     work.rounds += 1
@@ -1305,7 +1343,7 @@ fn round_with_session(
     let same_bindings = s.lookup_context == Some(bindings)
     let mut refreshed: List[(u64, Digest)] = list.new()
     let mut local_base: List[u32] = list.new()
-    let mut reused_flags: List[bool] = list.new()
+    let mut skip_moves: List[bool] = list.new()
     let mut body_diags: List[BodyDiagnosis] = list.new()
     let mut live_names: List[String] = list.new()
     let mut captures: List[PendingCapture] = list.new()
@@ -1320,7 +1358,7 @@ fn round_with_session(
         let base = list.len(c.local_ty)
         list.push(mut local_base, int.narrow(base))
         if f.generics.len > 0 && !f.codec_value {
-            list.push(mut reused_flags, false)
+            list.push(mut skip_moves, false)
             continue
         }
         let prior = replace(mut bodies[i], None)
@@ -1355,7 +1393,7 @@ fn round_with_session(
         }
         let label = fn_canonical_name(m, c, labels, int.narrow(i))
         list.push(mut body_diags, BodyDiagnosis(name: label, checked: !did_reuse, cause: cause))
-        list.push(mut reused_flags, did_reuse)
+        list.push(mut skip_moves, did_reuse)
         if did_reuse {
             bodies[i] = Some(take nodes)
             reused_count += 1
@@ -1368,7 +1406,18 @@ fn round_with_session(
         let inst_start = list.len(c.generic.instances.rows)
         let pre_res_before = c.prelude_resource
         let box_before = c.program_box
-        check_function_body(m, mut c, i, entry)?
+        let before = list.len(c.inspection.refusals)
+        if inspect { c.inspection.active = Some(i) }
+        if let Error(take r) = check_function_body(m, mut c, i, entry) {
+            if !inspect { return Error(take r) }
+            list.push(mut c.inspection.refusals, (i, take r))
+        }
+        c.inspection.active = None
+        if before != list.len(c.inspection.refusals) {
+            abandon_body(mut c)
+            skip_moves[i] = true
+            continue
+        }
         let pre_res = if pre_res_before == NONE && c.prelude_resource != NONE {
             c.prelude_resource
         } else {
@@ -1397,18 +1446,35 @@ fn round_with_session(
     }
     if !requested(c) {
         for i in 0u64 .. list.len(m.functions) {
-            if (m.functions[i].generics.len == 0 || m.functions[i].codec_value) && !reused_flags[i] {
+            if (m.functions[i].generics.len == 0 || m.functions[i].codec_value) && !skip_moves[i] {
                 c.unit = m.functions[i].unit
                 let end: u64 = if i + 1 == list.len(local_base) {
                     list.len(c.local_ty)
                 } else {
                     int.widen(local_base[i + 1])
                 }
-                moves(m, mut c, i, int.widen(local_base[i]), end)?
+                if let Error(take r) = moves(m, mut c, i, int.widen(local_base[i]), end) {
+                    if !inspect { return Error(take r) }
+                    list.push(mut c.inspection.refusals, (i, take r))
+                }
+            }
+        }
+        // Never run an initializer or a finalizer against a partial body.
+        // Keep the ordinary refusal when global checking cannot settle.
+        if !list.is_empty(c.inspection.refusals) {
+            if selected != None { return Error(clone(c.inspection.refusals[0u64].1)) }
+            for k in 0u64 .. list.len(m.constants) {
+                if c.const_state[k] == DEFERRED || c.const_ty[k] == types.UNIT
+                    || types.inline_parts(c.tys, c.const_ty[k]) != None {
+                    return Error(clone(c.inspection.refusals[0u64].1))
+                }
+            }
+            for record in m.records {
+                if record.finalizer != None { return Error(clone(c.inspection.refusals[0u64].1)) }
             }
         }
         round_tail(m, mut c, local_base, constant_end, selected)?
-        if !requested(c) {
+        if !requested(c) && list.is_empty(c.inspection.refusals) {
             if let Some(row) = selected { member_authority(m, c, row, local_base)? }
             commit_session(mut s, m, c, rev_idx, live_names, captures, bindings, refreshed)
         }
@@ -1445,7 +1511,20 @@ pub fn check_session_entry(
     mut m: source.syntax.Module,
     selected: Option[MemberEntry],
 ) -> Result[(Checked, RevisionDiagnosis), Refusal] {
-    if selected != None { check_declarations(m)? }
+    let (take product, take diag) = session_product(mut s, mut m, selected, false)?
+    match take product {
+        Accepted(take checked) => Ok((take checked, take diag)),
+        Rejected(refusals: take rows, ..) => Error(clone(rows[0u64].1)),
+    }
+}
+
+pkg fn session_product(
+    mut s: Session,
+    mut m: source.syntax.Module,
+    selected: Option[MemberEntry],
+    inspect: bool,
+) -> Result[(SessionProduct, RevisionDiagnosis), Refusal] {
+    if selected != None || inspect { check_declarations(m)? }
     payload_anchors(mut m)
     env_types(mut m)?
     let schemas = schema_variants(mut m)?
@@ -1467,12 +1546,20 @@ pub fn check_session_entry(
             replace(mut generic, no_instances()),
             own,
         )
-        let outcome = round_with_session(selected, m, mut c, schemas, mut s, mut bodies, mut work)
+        let outcome = round_with_session(selected, m, mut c, schemas, mut s, mut bodies, mut work, inspect)
         if !requested(c) {
             let (entry, local_base, diag) = outcome?
+            if !list.is_empty(c.inspection.refusals) {
+                let Ctx(inspection: take report, kind: take kind, target: take target, formats: take formats, ..) = take c
+                let Inspection(refusals: take rows, ..) = take report
+                return Ok((Rejected(
+                    refusals: take rows, kind: take kind, target: take target,
+                    formats: take formats, bodies: take bodies,
+                ), diag))
+            }
             let mut checked = finish(take c, entry, take local_base, selected)
             checked.body_nodes = take bodies
-            return Ok((take checked, diag))
+            return Ok((Accepted(take checked), diag))
         }
         instantiate(mut m, mut c.generic.instances)?
         tys = replace(mut c.tys, list.new())
