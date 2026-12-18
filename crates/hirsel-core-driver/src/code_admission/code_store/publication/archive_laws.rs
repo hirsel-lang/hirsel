@@ -93,7 +93,7 @@ pub(super) fn cases(recipe: &Recipe) -> String {
     }
     law.push_str("    0\n}\n");
     object_cases(&recipe.foreign_modules[0], &mut law);
-    link_cases(&mut law);
+    link_cases(&recipe.foreign_modules[0], &mut law);
     versioned_link(&mut law);
     law
 }
@@ -291,7 +291,7 @@ fn object_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, law: &mut St
     law.push_str("    0\n}\n");
 }
 
-fn link_cases(law: &mut String) {
+fn link_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, law: &mut String) {
     use hirsel_code_admission::foreign::{ArchiveOrigin, check_distinct_definitions};
     let unit = elf_member(false, true, false);
     let build = |name| {
@@ -305,6 +305,7 @@ fn link_cases(law: &mut String) {
     };
     let (a, first) = build("one.o/");
     let (b, second) = build("two.o/");
+    shared_pin(leaf, &a, first);
     let left = DefPath::from_full("app@1/a").unwrap();
     let right = DefPath::from_full("app@1/b").unwrap();
     let origin = ArchiveOrigin {
@@ -427,4 +428,71 @@ fn versioned_link(law: &mut String) {
         bytes_literal(&raw)
     )
     .unwrap();
+}
+
+fn shared_pin(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, raw: &[u8], object: ObjectRef) {
+    use hirsel_code_admission::{AdmissionError, foreign::ArchiveInputs};
+    use hirsel_core_ir::release_recipe::ForeignCode;
+    let budget = DecodeBudget::fixture();
+    let debit = budget.debit();
+    let mut inputs = ArchiveInputs::default();
+    let mut first = leaf.clone();
+    let ForeignCode::Native { targets, .. } = &mut first.code else {
+        unreachable!()
+    };
+    targets[0].archive = object;
+    inputs
+        .admit(object, &first, TARGET, None, &debit, || Ok(raw.to_vec()))
+        .unwrap();
+    // 308 archive bytes plus 112 for the module row and 30 for "vulkan".
+    assert_eq!(debit.held_bytes(), 450);
+    let mut next = first.clone();
+    next.module = DefPath::from_full("app@1/other").unwrap();
+    inputs
+        .admit(object, &next, TARGET, None, &debit, || {
+            panic!("reopened pin")
+        })
+        .unwrap();
+    assert_eq!(debit.held_bytes(), 592);
+    assert_eq!(inputs.native_pins().count(), 1);
+    let context = format!(
+        "FFI-3: archive object {} of app@1/other for {TARGET}",
+        object.hash
+    );
+    let mut missing = next.clone();
+    missing.symbols = "other_".into();
+    let Err(AdmissionError::Refused(why)) =
+        inputs.admit(object, &missing, TARGET, None, &debit, || {
+            panic!("reopened pin")
+        })
+    else {
+        panic!("cached object must still supply the selected symbol");
+    };
+    assert_eq!(
+        why,
+        format!("{context} does not define other_f, declared at app@1/native/f")
+    );
+    for (mode, spelling) in [
+        (hirsel_core_ids::ForeignThread::Own, "own"),
+        (hirsel_core_ids::ForeignThread::Initial, "initial"),
+    ] {
+        let ForeignCode::Native { thread, .. } = &mut next.code else {
+            unreachable!()
+        };
+        *thread = mode;
+        let Err(AdmissionError::Refused(why)) =
+            inputs.admit(object, &next, TARGET, None, &debit, || {
+                panic!("reopened pin")
+            })
+        else {
+            panic!("cached object must still match the selected thread");
+        };
+        assert_eq!(
+            why,
+            format!(
+                "{context}: the ABI of hfl_f is hfl_f stack () -> (), but its header declares hfl_f {spelling} () -> (), declared at app@1/native/f"
+            )
+        );
+    }
+    assert_eq!(debit.held_bytes(), 592);
 }
