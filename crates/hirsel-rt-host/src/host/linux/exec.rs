@@ -57,42 +57,27 @@ impl Platform {
             streams.child[1].as_raw_fd(),
             streams.child[2].as_raw_fd(),
         ];
-        let program = input.image.as_ptr();
-        let run = std::process::id() as libc::pid_t;
-        let mut pidfd = -1i32;
-        // Linux clone_args version 0 (Linux 5.3).
-        let mut args = [0u64; 8];
-        args[0] = libc::CLONE_PIDFD as u64;
-        args[1] = (&raw mut pidfd) as u64;
-        args[4] = libc::SIGCHLD as u64;
-        // SAFETY: clone3 copies the caller's descriptor table and uses the
-        // inherited stack. The child never returns to Rust's runtime.
-        let pid =
-            unsafe { libc::syscall(libc::SYS_clone3, args.as_ptr(), mem::size_of_val(&args)) };
-        if pid == 0 {
-            // SAFETY: fork-like clone child, with private fds, pinned C strings
-            // and pointer tables, and signals blocked until dispositions reset.
-            unsafe {
-                execute(
-                    fds,
-                    run,
-                    program,
-                    argv.as_ptr(),
-                    envp.as_ptr(),
-                    matches!(input.io, hirsel_core_net::exec::ChildIo::Terminal { .. }),
-                    failure,
-                )
-            }
+        let plan = SpawnPlan {
+            fds,
+            parent: std::process::id() as i32,
+            terminal: matches!(input.io, hirsel_core_net::exec::ChildIo::Terminal { .. }) as i32,
+            failure: failure.map_or(0, |step| step as i32),
+            program: input.image.as_ptr(),
+            argv: argv.as_ptr(),
+            envp: envp.as_ptr(),
+        };
+        let mut pidfd = -1;
+        // SAFETY: the descriptors and C strings are pinned through clone3.
+        // Signals are blocked. Only the parent returns to Rust.
+        let pid = unsafe { hs_spawn(&plan, &raw mut pidfd) };
+        if pid < 0 {
+            return Err(io::Error::from_raw_os_error(-pid).into());
         }
-        check(pid)?;
         // SAFETY: CLONE_PIDFD transfers a fresh descriptor to the parent.
         let fd = unsafe { OwnedFd::from_raw_fd(pidfd) };
         drop(writer);
         Ok(Birth {
-            identity: Identity {
-                pid: pid as libc::pid_t,
-                fd,
-            },
+            identity: Identity { pid, fd },
             pipes: mem::take(&mut streams.parent),
             report: reader,
         })
@@ -291,11 +276,6 @@ pub(in crate::host) fn send(fd: &OwnedFd, signal: Signal) -> io::Result<()> {
     }
 }
 
-fn errno() -> libc::c_int {
-    // SAFETY: this thread owns its errno.
-    unsafe { *libc::__errno_location() }
-}
-
 fn check<N: Into<i64>>(status: N) -> io::Result<()> {
     if status.into() < 0 {
         Err(io::Error::last_os_error())
@@ -409,9 +389,22 @@ pub(crate) fn read_report(reader: OwnedFd) -> io::Result<Option<SpawnError>> {
     }))
 }
 
-#[path = "exec_child.rs"]
-mod child_setup;
-use child_setup::execute;
+#[repr(C)]
+struct SpawnPlan {
+    fds: [RawFd; 5],
+    parent: i32,
+    terminal: i32,
+    failure: i32,
+    program: *const libc::c_char,
+    argv: *const *const libc::c_char,
+    envp: *const *const libc::c_char,
+}
+
+const _: () = assert!(size_of::<SpawnPlan>() == 56);
+
+unsafe extern "C" {
+    fn hs_spawn(plan: *const SpawnPlan, pidfd: *mut RawFd) -> i32;
+}
 
 struct Orphan {
     identity: Identity,
