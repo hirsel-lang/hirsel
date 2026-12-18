@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
 """Emit offline fixtures. Refresh with --reference pointing at libzstd 1.5.7 linked with programs/datagen.c."""
 import argparse
 import ctypes as c
@@ -15,7 +17,7 @@ def base_dictionary():
     return bytes.fromhex(corpus["dictionaries"][0])
 
 
-def reference_frames(ref, rdg):
+def reference_frames(ref, rdg, workers):
     ptr, size = c.c_void_p, c.c_size_t
 
     def bind(name, result, *args):
@@ -86,6 +88,106 @@ def reference_frames(ref, rdg):
     free_dict = bind("freeCDict", size, ptr)
     use_dict = bind("CCtx_refCDict", size, ptr, ptr)
 
+    if workers:
+        class Params(c.Structure):
+            _fields_ = [("window_log", c.c_uint), ("rest", c.c_uint * 6)]
+
+        class Memory(c.Structure):
+            _fields_ = [("alloc", ptr), ("free", ptr), ("opaque", ptr)]
+
+        class Progress(c.Structure):
+            _fields_ = [("ingested", c.c_ulonglong), ("consumed", c.c_ulonglong),
+                        ("produced", c.c_ulonglong), ("flushed", c.c_ulonglong),
+                        ("jobs", c.c_uint), ("active", c.c_uint)]
+
+        train = ref.ZDICT_trainFromBuffer
+        train.argtypes = ptr, size, ptr, c.POINTER(size), c.c_uint
+        train.restype = size
+        params = bind("getCParams", Params, c.c_int, c.c_ulonglong, size)
+        advanced = bind("createCDict_advanced", ptr, ptr, size, c.c_int, c.c_int, Params, Memory)
+        progress = bind("getFrameProgression", Progress, ptr)
+        init = bind("initDStream_usingDict", size, ptr, ptr, size)
+        step = bind("decompressStream", size, ptr, c.POINTER(Buffer), c.POINTER(Buffer))
+
+        corpus = rdg(10 << 20, 50, 0, 0)
+        count, tail = divmod(len(corpus) // 3, 16384)
+        lengths = (size * (count + 1))(*([16384] * count), tail)
+        trained = c.create_string_buffer(48 << 10)
+        n = checked(train(trained, len(trained), corpus, lengths, len(lengths)))
+        dictionary = trained.raw[:n]
+        job, distance = 4 << 20, 600 << 10
+        config = params(1, 4096, n)
+        if n != len(trained) or 1 << config.window_log >= distance:
+            raise ValueError("expected a full dictionary targeting a short window")
+
+        # Keep the full jobs sparse except for dictionary history and a long repeat
+        # straddling the worker boundary. The first job ends after its first byte.
+        plain = bytearray(rdg(2 * job, 100, 0, 0))
+        plain[:4096] = dictionary[-4096:]
+        start = job + distance - 1
+        plain[start:start + 2048] = rdg(2048, 0, 0, 0)
+        plain[job - 1:job - 1 + 2048] = plain[start:start + 2048]
+        plain = bytes(plain)
+        cd = advanced(dictionary, n, 1, 2, config, Memory())
+        ctx, dc = create(), create_decoder()
+        if not cd or not ctx or not dc:
+            raise ValueError("context creation failed")
+        try:
+            checked(param(ctx, 100, 3))  # compressionLevel
+            checked(param(ctx, 400, 2))  # nbWorkers
+            checked(param(ctx, 401, job))  # jobSize
+            checked(use_dict(ctx, cd))
+            buf = c.create_string_buffer(2 * len(plain))
+            src = Buffer(c.cast(c.c_char_p(plain), ptr), len(plain), 0)
+            dst = Buffer(c.addressof(buf), len(buf), 0)
+            pending = checked(stream(ctx, c.byref(dst), c.byref(src), 2))
+            state = progress(ctx)
+            if pending or src.pos != len(plain) or state.jobs != 2 or state.consumed != len(plain):
+                raise ValueError("expected two complete compression jobs")
+            wire = buf.raw[:dst.pos]
+            checked(init(dc, dictionary, n))
+            out = c.create_string_buffer(len(plain))
+            src = Buffer(c.addressof(buf), 1, 0)
+            dst = Buffer(c.addressof(out), len(out), 0)
+            if not checked(step(dc, c.byref(dst), c.byref(src))) or src.pos != 1 or dst.pos:
+                raise ValueError("unexpected first-byte result")
+            src.size = len(wire)
+            if (checked(step(dc, c.byref(dst), c.byref(src))) or src.pos != len(wire)
+                    or dst.pos != len(plain) or out.raw != plain):
+                raise ValueError("incorrect dictionary decode")
+
+            def flip(data, index):
+                changed = bytearray(data)
+                changed[index] ^= 1
+                return bytes(changed)
+
+            for data, history, room, reason in (
+                (wire, b"", len(out), b"Dictionary mismatch"),
+                (wire, flip(dictionary, 4), len(out), b"Dictionary mismatch"),
+                (wire[:-1], dictionary, len(out), b"Src size is incorrect"),
+                (wire, dictionary, len(out) - 1, b"Destination buffer is too small"),
+            ):
+                got = with_dict(dc, out, room, data, len(data), history, len(history))
+                if error_name(got) != reason:
+                    raise ValueError("unexpected dictionary refusal")
+
+            # With no checksum, mutations show exactly which history bytes are read.
+            probe = wire.index(plain[start + 15:start + 31])
+            for data, history, expected in (
+                (wire, flip(dictionary, n - 4096 + 128), flip(plain, 128)),
+                (flip(wire, probe), dictionary, flip(flip(plain, job + 14), start + 15)),
+            ):
+                got = checked(with_dict(dc, out, len(out), data, len(data), history, len(history)))
+                if got != len(expected) or out.raw != expected:
+                    raise ValueError("missing dictionary or distant match")
+            (HERE / "jobs.zst").write_bytes(wire)
+            (HERE / "jobs.dict").write_bytes(dictionary)
+        finally:
+            free_decoder(dc)
+            free(ctx)
+            free_dict(cd)
+        return
+
     def six_byte_blocks(dictionary):
         ctx = create()
         dctx = create_decoder()
@@ -144,7 +246,7 @@ def reference_frames(ref, rdg):
                 unsized_frame=frame(rdg(1024, 50, 0, 0), content_size=False))
 
 
-def refresh(library):
+def refresh(library, workers):
     ref = c.CDLL(str(library.resolve()))
     if ref.ZSTD_versionNumber() != 10507:
         raise ValueError("expected Zstandard 1.5.7")
@@ -156,6 +258,10 @@ def refresh(library):
         ref.RDG_genBuffer(buf, size, match / 100, literal / 100, seed)
         return buf.raw
 
+    frames = reference_frames(ref, rdg, workers)
+    if workers:
+        return
+
     recipes = [
         (1, 50, 0, 0), (4096, 0, 0, 0), (8192, 5, 0, 0),
         (131073, 0, 0, 0), (131073, 50, 0, 0), (131073, 95, 0, 0),
@@ -163,7 +269,7 @@ def refresh(library):
         (4096, 10, 50, 1), (8193, 50, 50, 0xcafebabe),
     ]
     rows = [[*r, hashlib.sha256(rdg(*r)).hexdigest()] for r in recipes]
-    FIXTURES.write_text(json.dumps(dict(samples=rows, **reference_frames(ref, rdg)), indent=2) + "\n")
+    FIXTURES.write_text(json.dumps(dict(samples=rows, **frames), indent=2) + "\n")
 
 
 def literal(raw):
@@ -176,7 +282,8 @@ def emit():
     print(f"fn formatted_base() -> Bytes {{ {literal(base_dictionary())} }}")
     for name in ("dictionary_frame", "unsized_frame", "raw_header", "small_header", "small_tail"):
         print(f"fn {name}() -> Bytes {{ {literal(bytes.fromhex(fixtures[name]))} }}")
-    for name, file in (("negative_frame", "negative.zst"), ("second_block", "second-block.bin")):
+    for name, file in (("negative_frame", "negative.zst"), ("second_block", "second-block.bin"),
+                       ("job_frame", "jobs.zst"), ("job_dictionary", "jobs.dict")):
         print(f"fn {name}() -> Bytes {{")
         print("    let mut wire: Bytes = list.new()")
         data = (HERE / file).read_bytes()
@@ -193,8 +300,12 @@ def emit():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--workers", action="store_true",
+                        help="refresh only the two-job frame using a ZSTD_MULTITHREAD build")
     args = parser.parse_args()
+    if args.workers and not args.reference:
+        parser.error("--workers requires --reference")
     if args.reference:
-        refresh(args.reference)
+        refresh(args.reference, args.workers)
     else:
         emit()
