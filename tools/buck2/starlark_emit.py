@@ -305,6 +305,8 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
     emit_distribution_gates()
     # The evaluator laws run as 8 shards (gate_evaluator.SHARDS); the compiler-worker laws stay one leaf.
     evaluator_leaves = [(f"core-evaluator-{shard}", ["--shard", f"{shard}/8"]) for shard in range(1, 9)]
+    emit(out, "hirsel_guest_check", name="hirsel-guest-check", hirsel="//:hirsel-cli-bin-hirsel",
+         base_runtime="//:core-driver-base-runtime-pic")
     emit(out, "hirsel_read_source_worker", name="hirsel-read-source", hirsel="//:hirsel-cli-bin-hirsel",
          base_runtime="//:core-driver-base-runtime-pic",
          visibility=["PUBLIC"])
