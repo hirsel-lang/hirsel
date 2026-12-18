@@ -146,7 +146,7 @@ def exercise(compiler, kit, standard=None):
         edit = change("lib/lib.hirsel", b"41", b"42")
         request("library cannot emit", base, member="lib", refuse=b"missing member program")
         checked = request("library", base, mode="check", member="lib")
-        assert checked["body"] == b"accepted: 2 functions\n"
+        assert checked["body"] == b"accepted: 1 files, 3 checked definitions\n"
         request("library broken", change("lib/lib.hirsel", b"41", b"false"), mode="check", member="lib",
                 refuse=b"lib/lib.hirsel:2:37: expected u8, found bool\n")
         request("library hidden stream", change("lib/lib.hirsel", b"pub type Number",
@@ -155,7 +155,8 @@ def exercise(compiler, kit, standard=None):
         assert request("library repair", base, mode="check", member="lib")["body"] == checked["body"]
         first = execute("cold", base, 41)
         assert execute("unchanged", base, 41)["meta"]["checked"] == 0
-        request("check", base, mode="check")
+        summary = b"accepted: 4 files, 7 checked definitions\n"
+        assert request("check", base, mode="check")["body"] == summary
         second = execute("dependency edit", edit, 42)
         assert second["body"] != first["body"]
         assert second["meta"]["checked"] == 1 and second["meta"]["reused"] > 0
@@ -347,6 +348,7 @@ def exercise(compiler, kit, standard=None):
             incomplete = capture({k: v for k, v in lib.items() if k != "sha256.hirsel"})
             request("missing std file", data, library=(incomplete, sha256(incomplete).hexdigest()),
                     refuse=b"missing captured file")
+            assert request("workspace without toolchain counts", data, mode="check", library=(raw, pin))["body"] == summary
             hashed = execute("aliased std", data, 0xba, (raw, pin))
             assert execute("reuse std", data, 0xba, (raw, pin))["meta"]["checked"] == 0
             broken = capture({**lib, "sha256.hirsel": lib["sha256.hirsel"] + b"\nfn bad() -> bool { 7u8 }\n"})
