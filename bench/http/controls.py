@@ -71,6 +71,82 @@ INCLUDED = {"multicore": {
 IN_TREE = {"objstore": ("Cargo.toml", "crates")}
 
 
+# Frozen external Wasmtime differential reference (pinned outside the repo build
+# and Cargo graph; supplied explicitly via `--wasm-reference`).
+WASM_REFERENCE_VERSION = "wasmtime 48.0.10"
+WASM_REFERENCE_REVISION = "d91a377412a786f9e35f1477c9329ea29980796a"
+WASM_REFERENCE = {
+    "crates/hirsel-core-contained/Cargo.toml": "dd5a0a91d64d07d90ba85ef52f94f7a98859f20e9261919a51bfc1fab01857a2",
+    "crates/hirsel-core-contained/src/compute_run.rs": "e787f7b5e0708da6ff0e6029029ab852c0a35142eea1434a374df2736d4cb448",
+    "crates/hirsel-core-driver/examples/wasm_compute.rs": "d11c6ce2b255de896ee1b911c83882261faa0960c970d3fc3b5bdd713b447ed0",
+    "crates/hirsel-core-driver/examples/wasm_compute/abi.mjs": "1fd8145647e3da9db44905982c60be7a5f6f8686a59be329869852ceda6677c4",
+    "crates/hirsel-core-driver/examples/wasm_compute/bench.mjs": "a77d2cdc1f06c9d0f45655fbabcf4b8a4692dcee6a61168d819b90b80c8dbe0b",
+    "crates/hirsel-core-driver/examples/wasm_compute/bounds.rs": "742f3c8bf02712ff456d790cf7966c615bb5e1ab85dcdac926d30878e98337da",
+    "crates/hirsel-core-driver/examples/wasm_compute/browser.mjs": "66484a5873013edc6fa18635881130a7ff3ce1696aae54a5d8037f93b701881c",
+    "crates/hirsel-core-driver/examples/wasm_compute/consumer.mts": "bc7df1dcfa41cc3f5e382f568930931643cf798652bb0e6144df93f0d1d1675b",
+    "crates/hirsel-core-driver/examples/wasm_compute/digests.rs": "651950b3a5d0c43521b476dbcf4ac5ec6b36037ae7fc64e8b341b6ab998256eb",
+    "crates/hirsel-core-driver/examples/wasm_compute/doc_law.hirsel": "d0131ad8d880b607b8e423d1a0f599b44c5ec9eb26cc0bd5e5f9737cd74e7163",
+    "crates/hirsel-core-driver/examples/wasm_compute/docs.hirsel": "bf7e8344e61c6aa1aa150ba591c8285d7fe4b81b6f05a0228f35271d0be20434",
+    "crates/hirsel-core-driver/examples/wasm_compute/fixtures.mjs": "1fbe12892130740f83136acfcc6bd71c2670715c796ece16ebd2436bac34625b",
+    "crates/hirsel-core-driver/examples/wasm_compute/frame.hirsel": "187f81ae3d3532b5a816831923b9820971438f7ce748dc6c8c7e503444995c74",
+    "crates/hirsel-core-driver/examples/wasm_compute/instance.rs": "05df7ae205d0493176f0b264c345421882849d109d78f69b2878e7c185a7603a",
+    "crates/hirsel-core-driver/examples/wasm_compute/machine.mts": "176d6c4ad63d92813641d8205286f29f219d08d0a40802eca91754f464b3b590",
+    "crates/hirsel-core-driver/examples/wasm_compute/map-expected.json": "f59898fc931f73e0dc63edefff813d73a289fac3cd287e65f889be9d51e25ed6",
+    "crates/hirsel-core-driver/examples/wasm_compute/matrix.mjs": "aae6731f74862136e9810b037b0fe09d32abd4927ebc9018f88f234ba162bacc",
+    "crates/hirsel-core-driver/examples/wasm_compute/matrix.rs": "5337c86a2bffe97bdf5c5b922dcac7ee954cd0c7eb3f356e651e8c015c3e3e40",
+    "crates/hirsel-core-driver/examples/wasm_compute/numeric.rs": "3001dc80a4f96a8393a068b19ef376917a467f84fc21088dbddf428b8c09031f",
+    "crates/hirsel-core-driver/examples/wasm_compute/scale.rs": "12bd62ba31c59719d08896dc2d58245a02cc6a044e8c11991f0f52b2248482b6",
+    "crates/hirsel-core-driver/examples/wasm_compute/simd.rs": "e1b8ec92322d77aabb3c46b365068a4ce8f903bfd00aad0c0b771089487f9f82",
+    "crates/hirsel-core-driver/examples/wasm_compute/stage-doc-matrix.py": "00de8ed2869920768acc561d3db3241cde8ae601db9fd79de33c509dfb6341b7",
+    "crates/hirsel-core-driver/examples/wasm_compute/steps.rs": "f2aeb5532f620173ddbd46690969333c117b70694acad06c4ae12322600a31df",
+    "crates/hirsel-core-driver/examples/wasm_packet.rs": "6787bb0e4ac0304796305887e693e98880101cfdb9cbf387062e48b8aa3499eb",
+    "crates/hirsel-core-driver/examples/wasm_packet/lifecycle.rs": "864d9d8a5ab6139dadc33e89f65fbeb20ecf676a689a252e837bc9b44a31b400",
+    "crates/hirsel-core-driver/examples/wasm_packet/native.rs": "1275a608396584cace6aaf5118d8de02acd1091b88d5017f8e1728ebee2fd9f7",
+    "crates/hirsel-core-driver/examples/wasm_packet/payer.rs": "7338bdfac068f024cb14f8552e00061cd3972ebf15f6075967e8e68e3dd81f85",
+    "crates/hirsel-core-driver/examples/wasm_packet/vectors.py": "ccd4838302ddb7bfcfb80ce40a8f426b2c1aeb23d452f5ce0a3031b010b9d5aa",
+    "crates/hirsel-core-driver/examples/wasm_packet/vectors.rs": "9c7052e83f728b94b029753fc3d174a3986e3922f2ddfb76b5c9f90533fc797a",
+    "crates/hirsel-core-driver/examples/wasm_parity.rs": "2841fee9264aa70e97ee4085f4a033d66e9094d9f51d5e0bfdcd884529153d8e",
+    "crates/hirsel-core-driver/examples/wasm_parity/classify.rs": "8dd21b0d04efb8e1a272c597e68fd35df818d568a3c1068c1fea3f3d3b535c90",
+    "crates/hirsel-core-driver/examples/wasm_parity/corpora.rs": "c61079b7cd6bbff18e75f79ee9a5cd4699988f069ac67bf3c70defaca3488695",
+    "crates/hirsel-core-driver/examples/wasm_parity/exclusions.json": "85e2fa26428e631e18e9155d32156f8ce0a322ed82d5ddd351de4648922bea52",
+    "crates/hirsel-core-driver/examples/wasm_parity/exec.rs": "0434af4d07c409fce28fcae3f350d555714a6328b2ed3d5703c07c0eab3d2729",
+    "crates/hirsel-core-driver/examples/wasm_parity/packets.rs": "2455062aff2008a4f38a551fc88a365b4cdcdc87349135fe08d20dd1d9164699",
+    "crates/hirsel-core-driver/examples/wasm_parity/programs.rs": "2a99676d83a21cb707c9b551b6c7ed1d4ddac7842a20a26f1ebac8c2c872ffa7",
+    "crates/hirsel-core-driver/examples/wasm_parity/wasm.rs": "48b588748ca09b6d6355f5049329bb68ed5c3bbc842ff054568d1e5b13aeebfd",
+    "crates/hirsel-core-program-tests-wasm/Cargo.toml": "213a4d2fd390062f61f3c83bad30c366fddbadd2225c899be8ab82fd397d8a72",
+    "crates/hirsel-core-program-tests-wasm/tests/differential.rs": "da384d367a3ab25245130a447df1d84a0afa38e0b06ed4a6a57307e0fa5f8a85",
+}
+
+
+def verified_wasm_reference(control):
+    """Read every pinned file of the frozen Wasmtime reference from CONTROL."""
+    if control is None:
+        raise ValueError("--wasm-reference is required for the frozen Wasmtime parity control")
+    root = Path(control).resolve()
+    if root.is_relative_to(ROOT):
+        raise ValueError("--wasm-reference must point outside this checkout")
+    sources = {}
+    for name, digest in WASM_REFERENCE.items():
+        path = root / name
+        sources[name] = path.read_bytes()
+        if hashlib.sha256(sources[name]).hexdigest() != digest:
+            raise ValueError(f"{path}: expected SHA-256 {digest} at {WASM_REFERENCE_REVISION}")
+    return sources
+
+
+def stage_wasm_reference(control, destination):
+    """Copy the verified Wasmtime reference files into a new external DESTINATION."""
+    destination = Path(destination).resolve()
+    if destination.is_relative_to(ROOT):
+        raise ValueError("wasm-reference destination must point outside this checkout")
+    sources = verified_wasm_reference(control)
+    destination.mkdir(parents=True)
+    for name, data in sources.items():
+        (destination / name).parent.mkdir(parents=True, exist_ok=True)
+        (destination / name).write_bytes(data)
+    return destination
+
+
 def pins(crate):
     """Every pinned file of CRATE as {repository-relative path: SHA-256}."""
     base, files = CRATES[crate]
@@ -108,6 +184,12 @@ def stage(control, crate, destination):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4 or sys.argv[1] not in CRATES:
-        sys.exit(f"usage: controls.py {{{','.join(CRATES)}}} CONTROL DESTINATION")
-    print(stage(sys.argv[2], sys.argv[1], sys.argv[3]))
+    if len(sys.argv) == 4 and sys.argv[1] == "--wasm-reference":
+        print(stage_wasm_reference(sys.argv[2], sys.argv[3]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--wasm-reference":
+        count = len(verified_wasm_reference(sys.argv[2]))
+        print(f"{count} files verified for {WASM_REFERENCE_VERSION} at {WASM_REFERENCE_REVISION}")
+    elif len(sys.argv) == 4 and sys.argv[1] in CRATES:
+        print(stage(sys.argv[2], sys.argv[1], sys.argv[3]))
+    else:
+        sys.exit(f"usage: controls.py {{{','.join(CRATES)} | --wasm-reference}} CONTROL [DESTINATION]")

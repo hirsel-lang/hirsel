@@ -187,8 +187,8 @@ fingerprints in the custom section and with the fingerprint returned by Wasm.
 For the SDK law, select the ten `compute/abi*` and seven `compute/m*`
 definitions and `--state hirsel.ai/wasm_laws@1/compute/Tally` with both
 `hirsel build` and `hirsel sdk ts` for `wasm32-unknown-unknown`. Compare
-the built module byte for byte with the SDK's `compute.wasm`. Run
-`node crates/hirsel-core-driver/examples/wasm_compute/abi.mjs MODULE NATIVE SDK`
+the built module byte for byte with the SDK's `compute.wasm`. Run `abi.mjs`
+from the frozen external control (`bench/http/controls.py --wasm-reference`)
 with a TypeScript compiler on PATH or in `TSC`. This also compiles the strict
 consumer and the typed machine driver `machine.mts`, and counts bulk copies of a 64 KiB subarray across the guest boundary.
 Its machine cases check that each machine owns an instance, that a budget

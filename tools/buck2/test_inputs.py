@@ -49,9 +49,6 @@ TEST_FILES_ENV = {
     "hirsel-core-program-tests-test-native_differential": {
         "HIRSEL_CONTRACT_EVAL": "//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval",
     },
-    "hirsel-core-program-tests-wasm-test-differential": {
-        "HIRSEL_COMPUTE_INSTALL": "//:wasm32-compute-install",
-    },
     "hirsel-sdk-unittest": {
         "HIRSEL_SDK_NODE": "//tools/buck2:sdk-node[bin/node]",
         "HIRSEL_SDK_TYPESCRIPT": "//tools/buck2:sdk-typescript",
@@ -254,7 +251,6 @@ TEST_DATA = {
     ],
     "hirsel-core-program-tests-test-llvm_source": ["core/front/**", "core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**"],
     "hirsel-core-program-tests-test-native_differential": ["core/core/**", "crates/hirsel-core-rt/include/**", "compiler/hirsel-source-laws/**"],
-    "hirsel-core-program-tests-wasm-test-differential": ["core/core/**", "crates/hirsel-core-program-tests/Cargo.toml", "compiler/hirsel-source-laws/**"],
     "hirsel-pkg-unittest": ["crates/hirsel-reviewed-corpus/fixtures/archive.json"],
     "hirsel-pkg-registry-unittest": ["crates/hirsel-reviewed-corpus/fixtures/registry.json"],
     "hirsel-test-runner-unittest": ["core/core/**", "core/std/**", "core/front/cases/rules/FAIL-17-stack.hirsel", "core/programs/wasm_laws/**", "core/programs/ffi_laws/**"],

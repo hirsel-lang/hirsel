@@ -38,7 +38,7 @@ FLOWS = {
             "+ hirsel test --frozen -j1 --json"),
     WASM: (p.wasm, ("fresh_ms", "reused_ms"),
            "tools/toolchain-dist/compute_smoke.py:check_sizes scalar + "
-           "crates/hirsel-core-driver/examples/wasm_compute/bench.mjs ABI via node tools/perf_producers/wasm.mjs"),
+           "framed compute ABI via node tools/perf_producers/wasm.mjs"),
 }
 
 
