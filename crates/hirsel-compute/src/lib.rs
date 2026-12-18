@@ -651,6 +651,9 @@ mod descriptor_tests {
         let expected_hash =
             hirsel_core_ids::hex::encode(&Sha256::digest(serde_json::to_vec(descriptor).unwrap()));
         assert_eq!(outer["sha256"].as_str(), Some(expected_hash.as_str()));
+        assert_eq!(descriptor["target"], json!("wasm32"));
+        assert_eq!(descriptor["layout"], json!("compute-v2"));
+        assert_eq!(descriptor["features"], json!(["simd128"]));
         assert_eq!(descriptor["maxNodes"], json!(1));
         assert_eq!(descriptor["privateMemory"], json!(true));
         assert_eq!(descriptor["mapKey"], json!(true));
@@ -685,74 +688,6 @@ mod descriptor_tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("missing compute export revision"));
-    }
-
-    #[test]
-    fn sealed_compute_descriptor_preserves_native_target_with_wasm32_arena_layout() {
-        let def = DefPath::from_full("local/app@1/main/entry").unwrap();
-        let export = ComputeExport {
-            definition: def.clone(),
-            key: hirsel_sdk::ExportKey::from_components(vec!["main".into(), "entry".into()])
-                .unwrap(),
-            role: Role::Call,
-            packet_grants: false,
-            parameters: vec![],
-            parameter_names: vec![],
-            modes: vec![],
-            result: Schema::value(json!([5]), vec![]),
-            codecs: BTreeSet::new(),
-        };
-        let mut revisions = BTreeMap::new();
-        revisions.insert(Identity::plain(def), ContentHash([0x33; 32]));
-        let mut pair = [0u8; 80];
-        pair[..32].fill(0x11);
-        pair[40..72].fill(0x22);
-        let profile = ComputeProfile {
-            memory_pages: 4,
-            stack_bytes: 16384,
-            cleanup_bytes: 4096,
-        };
-        let module = Module::default();
-
-        for (triple, features) in [
-            ("x86_64-unknown-linux-gnu", Vec::<String>::new()),
-            ("aarch64-unknown-linux-gnu", Vec::new()),
-            ("wasm32-unknown-unknown", vec!["simd128".into()]),
-        ] {
-            let admission = ComputeDescriptor {
-                abi: 2,
-                target: triple.into(),
-                layout: "form-wasm32-v1".into(),
-                features: features.clone(),
-                compiler: ContentHash([0x44; 32]),
-                state: None,
-                exports: vec![export.clone()],
-                indirect: vec![],
-                bodies: vec![],
-            };
-            let section = descriptor_section(
-                &admission,
-                &module,
-                &revisions,
-                profile,
-                4096,
-                vec![pair],
-                false,
-            )
-            .unwrap();
-            let mut wasm = b"\0asm\x01\0\0\0".to_vec();
-            wasm.extend_from_slice(&section);
-            let extracted = hirsel_core_contained::compile::compute_descriptor(&wasm).unwrap();
-            let outer: Value = serde_json::from_slice(extracted).unwrap();
-            let descriptor = &outer["descriptor"];
-            let expected_hash = hirsel_core_ids::hex::encode(&Sha256::digest(
-                serde_json::to_vec(descriptor).unwrap(),
-            ));
-            assert_eq!(outer["sha256"].as_str(), Some(expected_hash.as_str()));
-            assert_eq!(descriptor["target"], json!(triple));
-            assert_eq!(descriptor["layout"], json!("form-wasm32-v1"));
-            assert_eq!(descriptor["features"], json!(features));
-        }
     }
 }
 

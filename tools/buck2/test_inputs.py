@@ -306,4 +306,5 @@ TEST_DATA["hirsel-core-driver-unittest"] = [
     *TEST_DATA["hirsel-core-driver-unittest"], "crates/hirsel-cli/src/testdata/dev_place.hirsel",
     "compiler/hirsel-source/lex.hirsel", "compiler/hirsel-read-source/content.hirsel", "compiler/hirsel-read-source/archive.hirsel",
     "compiler/hirsel-code-admission/*.hirsel", "compiler/hirsel-code-admission/tests/*.hirsel",
+    "tools/tests/native_compute/fixtures/digest/targets.hirsel",
 ]

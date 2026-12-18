@@ -1,32 +1,33 @@
 use super::*;
 use hirsel_core_layout::Target;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 #[test]
-fn native_and_wasm32_compute_admission_invert_target_unsupported_with_wasm32_arena_layout() {
+fn compute_target_selection_keeps_wasm32_arena_layout_across_native_and_wasm32() {
     let dir = tempfile::tempdir().unwrap();
-    let libraries = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
+    let root_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let libraries = root_dir.join("core");
+    let fixture = root_dir.join("tools/tests/native_compute/fixtures/digest/targets.hirsel");
+
     let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
     let mut meter = Meter::new(false);
     let library = CheckRequest::libraries(&libraries, &dir.path().join("image")).unwrap();
     let (checked, image) = driver.produce_image(library, &mut meter).unwrap();
     let image = image.unwrap_or_else(|| panic!("{:?}", checked.diagnostics));
+
+    let app = dir.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::copy(&fixture, app.join("targets.hirsel")).unwrap();
     let root_package = crate::package("local/app");
-    let make_request = |label: &str, source: &str| {
-        let app = dir.path().join(label);
-        std::fs::create_dir(&app).unwrap();
-        std::fs::write(app.join("main.hirsel"), source).unwrap();
-        let mut request =
-            CheckRequest::program(&app, &libraries, &dir.path().join(format!("{label}-store")))
-                .unwrap();
-        request
-            .inputs
-            .packages
-            .retain(|p| p.package == root_package);
-        request.entry = None;
-        request.library = crate::LibraryInput::Image(image.clone());
-        request
-    };
+    let mut request = CheckRequest::program(&app, &libraries, &dir.path().join("store")).unwrap();
+    request
+        .inputs
+        .packages
+        .retain(|p| p.package == root_package);
+    request.entry = None;
+    request.library = crate::LibraryInput::Image(image);
+
     let profile = ComputeProfile {
         memory_pages: 4,
         stack_bytes: 16 * 1024,
@@ -34,7 +35,6 @@ fn native_and_wasm32_compute_admission_invert_target_unsupported_with_wasm32_are
     };
 
     let admit = |driver: &mut Driver,
-                 request: &CheckRequest,
                  root: &DefPath,
                  target: BuildTarget,
                  meter: &mut Meter|
@@ -126,100 +126,58 @@ fn native_and_wasm32_compute_admission_invert_target_unsupported_with_wasm32_are
             None,
         )
         .0;
-        let returned = match report.outcome {
-            hirsel_core_eval::Outcome::Returned(values) => {
-                assert_eq!(values.len(), 1);
-                values[0]
-            }
-            other => panic!("expected returned u64, got {other:?}"),
+        let hirsel_core_eval::Outcome::Returned(values) = report.outcome else {
+            panic!("expected returned u64, got {:?}", report.outcome);
         };
-        Ok((descriptor, body, returned))
+        assert_eq!(values.len(), 1);
+        Ok((descriptor, body, values[0]))
     };
 
-    let needs_host = make_request(
-        "needs-host",
-        r#"
-pub fn unsupported_op() -> u64 {
-    if target.os == (Freestanding : target.Os) {
-        target.unsupported("needs host")
-    } else {
-        0
-    }
-}
-"#,
-    );
-    let host_root = DefPath::from_full("local/app@1/main/unsupported_op").unwrap();
-    let wasm_err = admit(
-        &mut driver,
-        &needs_host,
-        &host_root,
-        BuildTarget::Wasm32,
-        &mut meter,
-    )
-    .unwrap_err()
-    .to_string();
+    let host_root = DefPath::from_full("local/app@1/targets/needs_host").unwrap();
+    let free_root = DefPath::from_full("local/app@1/targets/needs_freestanding").unwrap();
+
+    let wasm_err = admit(&mut driver, &host_root, BuildTarget::Wasm32, &mut meter)
+        .unwrap_err()
+        .to_string();
     assert!(
         wasm_err.contains(&host_root.to_string())
-            && wasm_err.contains("target.unsupported: needs host"),
+            && wasm_err.contains("target.unsupported: needs host")
+            && !wasm_err.contains("needs freestanding"),
         "{wasm_err}"
     );
+
+    let wasm_features = ["sign-ext", "bulk-memory", "nontrapping-fptoint", "simd128"];
+    let (descriptor, section, value) =
+        admit(&mut driver, &free_root, BuildTarget::Wasm32, &mut meter).unwrap();
+    assert_eq!(value, 23);
+    assert_eq!(descriptor.target, "wasm32-unknown-unknown");
+    assert_eq!(descriptor.layout, "form-wasm32-v1");
+    assert_eq!(descriptor.features, wasm_features);
+    assert_eq!(section["target"], json!("wasm32-unknown-unknown"));
+    assert_eq!(section["layout"], json!("form-wasm32-v1"));
+    assert_eq!(section["features"], json!(wasm_features));
+
     for (native_target, expected_triple) in [
         (Target::X86_64Linux, "x86_64-unknown-linux-gnu"),
         (Target::Aarch64Linux, "aarch64-unknown-linux-gnu"),
     ] {
         let (descriptor, section, value) = admit(
             &mut driver,
-            &needs_host,
             &host_root,
             BuildTarget::Native(native_target),
             &mut meter,
         )
         .unwrap();
-        assert_eq!(value, 0);
+        assert_eq!(value, 11);
         assert_eq!(descriptor.target, expected_triple);
         assert_eq!(descriptor.layout, "form-wasm32-v1");
         assert!(descriptor.features.is_empty());
-        assert_eq!(section["target"], serde_json::json!(expected_triple));
-        assert_eq!(section["layout"], serde_json::json!("form-wasm32-v1"));
-        assert_eq!(section["features"], serde_json::json!([]));
-    }
+        assert_eq!(section["target"], json!(expected_triple));
+        assert_eq!(section["layout"], json!("form-wasm32-v1"));
+        assert_eq!(section["features"], json!([]));
 
-    let needs_freestanding = make_request(
-        "needs-freestanding",
-        r#"
-pub fn freestanding_only() -> u64 {
-    if target.os == (Linux : target.Os) {
-        target.unsupported("needs freestanding")
-    } else {
-        0
-    }
-}
-"#,
-    );
-    let free_root = DefPath::from_full("local/app@1/main/freestanding_only").unwrap();
-    let (descriptor, section, value) = admit(
-        &mut driver,
-        &needs_freestanding,
-        &free_root,
-        BuildTarget::Wasm32,
-        &mut meter,
-    )
-    .unwrap();
-    assert_eq!(value, 0);
-    assert_eq!(descriptor.target, "wasm32-unknown-unknown");
-    assert_eq!(descriptor.layout, "form-wasm32-v1");
-    let expected_features = ["sign-ext", "bulk-memory", "nontrapping-fptoint", "simd128"];
-    assert_eq!(descriptor.features, expected_features);
-    assert_eq!(
-        section["target"],
-        serde_json::json!("wasm32-unknown-unknown")
-    );
-    assert_eq!(section["layout"], serde_json::json!("form-wasm32-v1"));
-    assert_eq!(section["features"], serde_json::json!(expected_features));
-    for native_target in [Target::X86_64Linux, Target::Aarch64Linux] {
         let native_err = admit(
             &mut driver,
-            &needs_freestanding,
             &free_root,
             BuildTarget::Native(native_target),
             &mut meter,
@@ -228,7 +186,8 @@ pub fn freestanding_only() -> u64 {
         .to_string();
         assert!(
             native_err.contains(&free_root.to_string())
-                && native_err.contains("target.unsupported: needs freestanding"),
+                && native_err.contains("target.unsupported: needs freestanding")
+                && !native_err.contains("needs host"),
             "{native_target:?}: {native_err}"
         );
     }
