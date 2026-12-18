@@ -13,8 +13,14 @@ export function tapLaws({runtime, setup, ready, settle, want, bytes, returned}) 
     const h = await setup(undefined, {tap: {capture: 'payload'}, credential: async () => secret, prepare: answerAll});
     await ready(h);
     assert.deepEqual(await h.client.call(want, bytes(7), x => x), returned(7));
-    const recording = h.tap.recording(), text = JSON.stringify(recording);
-    assert(!text.includes(hex(secret)), 'the recording holds no credential bytes');
+    const recording = h.tap.recording();
+    const marker = Buffer.from(secret);
+    const leaks = value => {
+      const text = JSON.stringify(value, (_, v) => typeof v === 'bigint' ? String(v) : v);
+      return [hex(secret), marker.toString('base64'), marker.toString('base64url'),
+        JSON.stringify(secret), JSON.stringify([...secret])].some(form => text.includes(form));
+    };
+    assert(!leaks(recording), 'the recording holds credential bytes');
     assert(recording.redactions.some(({field}) => field === 'Completed.Credential'), 'the withheld credential is listed');
     assert.equal(recording.scope.place, 'ws://scripted');
 
@@ -32,6 +38,19 @@ export function tapLaws({runtime, setup, ready, settle, want, bytes, returned}) 
     assert.equal(tap.exportRepro(recording, {world: {...world, verdict: ''}}).grade, 1, 'no sim.world verdict, no Grade 2');
     assert.equal(tap.exportRepro(recording, {serving: {tape: 'tape-1', verdict: 'Match'}}).grade, 3);
     assert.equal(tap.exportRepro(recording, {serving: {tape: 'tape-1', verdict: ''}}).grade, 1, 'a tape without its replay verdict is not Grade 3');
+
+    h.server.close(h.server.sockets[0], 4401, hex(secret));
+    await settle();
+    assert(h.diagnostics.some(message => message.includes('CredentialNeeded')));
+    for (const output of [h.tap.recording(), whole, scenario, h.diagnostics, h.storage.raw]) {
+      assert(!leaks(output), 'a credential escaped after refusal');
+      for (const planted of [hex(secret), marker.toString('base64'), marker.toString('base64url'), secret, [...secret]])
+        assert(leaks({output, planted}), 'credential scanner missed an exposed value');
+    }
+    const control = await setup(undefined, {tap: {capture: 'payload'}, prepare: answerAll});
+    await ready(control);
+    await control.client.call(want, secret, x => x);
+    assert(leaks(control.tap.recording()), 'an ordinary argument was invisible to the credential scanner');
 
     const dropped = recording.entries[Math.floor(recording.entries.length / 2)].sequence;
     const cut = tap.exportRepro({...recording, entries: recording.entries.filter(entry => entry.sequence !== dropped)}, {world});
