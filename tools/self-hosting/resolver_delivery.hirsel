@@ -1,0 +1,116 @@
+// The pool lock covers admission, publication, cancellation and collection.
+// Only the detached work leaves it. A token is local to its issuing waiter.
+type Calls[O, W: send] {
+    serial: u64,
+    slots: Map[u64, Completion[O, Result[List[Ip], Failure]]],
+    workers: Pool[Work[W]],
+}
+
+type Work[W: send]: send {
+    id: u64,
+    query: Lookup,
+    charge: W,
+}
+
+fn calls[O, W: send]() -> Calls[O, W] {
+    Calls(serial: 0, slots: map.new(), workers: pool())
+}
+
+type Admission = NoRoom(Capacity) | StartFailed(i32)
+
+fn cancel_lookup[O, W: send](mut calls: Calls[O, W], id: u64) {
+    if let Some(take removed) = map.remove(mut calls.slots, id) {
+        let mut slot = take removed
+        abandon(mut slot)
+    }
+}
+
+fn queue_lookup[O, W: send](
+    mut calls: Calls[O, W],
+    take slot: Completion[O, Result[List[Ip], Failure]],
+    take query: Lookup,
+    take charge: W,
+    start: scoped fn(mut Option[Work[W]]) -> Result[(), i32],
+) -> Result[u64, Admission] {
+    if calls.serial == int.U64_MAX {
+        return Error(NoRoom(Capacity(requested: 1, available: 0)))
+    }
+    map.try_reserve(mut calls.slots, 1) ?=> NoRoom
+    calls.serial += 1
+    let id = calls.serial
+    let work = Work(id, query: take query, charge: take charge)
+    map.insert(mut calls.slots, id, take slot)
+    match submit(mut calls.workers, take work) {
+        Run(take first) => {
+            let mut offer = Some(take first)
+            if let Error(code) = start(mut offer) {
+                cancel_lookup(mut calls, id)
+                // No other submitter can queue behind a failed start.
+                let _ = finish(mut calls.workers)
+                return Error(StartFailed(code))
+            }
+            assert(option.is_none(offer))
+        },
+        Queued => {},
+        Busy(_) => {
+            cancel_lookup(mut calls, id)
+            return Error(NoRoom(Capacity(requested: 1, available: 0)))
+        },
+    }
+    Ok(id)
+}
+
+fn take_answer[O, W: send](mut calls: Calls[O, W], id: u64) -> Option[Result[List[Ip], Failure]] {
+    match map.get(calls.slots, id) {
+        Some(slot) if option.is_some(slot.result) => {},
+        _ => return None,
+    }
+    let mut ready = option.unwrap(map.remove(mut calls.slots, id))
+    answer(mut ready)
+}
+
+type Outcome = System(Issuer, i32) | Broker(Result[List[Ip], Failure])
+
+type Returned {
+    id: u64,
+    outcome: Result[Outcome, Capacity],
+}
+
+fn execute[W: send](
+    take work: Work[W],
+    lookup: scoped fn(take W, Lookup) -> Result[Outcome, Capacity] waits,
+) -> Returned waits {
+    let Work(id, query: take query, charge: take charge) = take work
+    Returned(id, outcome: lookup(take charge, query))
+}
+
+fn deliver[O, W: send](
+    mut calls: Calls[O, W],
+    take returned: Returned,
+    wake: scoped fn(take O, u64),
+) -> Option[Work[W]] {
+    let Returned(id, outcome: take outcome) = take returned
+    let mut pending = Some(take outcome)
+    let _ = map.update(
+        mut calls.slots,
+        id,
+        scoped fn(mut slot: Completion[O, Result[List[Ip], Failure]]) {
+            let result = match option.unwrap(replace(mut pending, None)) {
+                Ok(
+                    System(take state, code),
+                ) => released(take state, code, option.is_some(slot.active)),
+                Ok(Broker(take received)) => Some(take received),
+                Error(_) => Some(Error(Transport(ENOMEM))),
+            }
+            if let Some(take value) = take result {
+                complete(mut slot, take value, wake)
+            }
+        },
+    )
+    while let Some(take next) = finish(mut calls.workers) {
+        if option.is_some(map.get(calls.slots, next.id)) {
+            return Some(take next)
+        }
+    }
+    None
+}
