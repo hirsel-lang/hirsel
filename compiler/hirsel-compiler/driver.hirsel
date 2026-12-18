@@ -1,0 +1,224 @@
+pub type Definition: key {
+    package: String,
+    module: List[String],
+    name: String
+}
+
+pub type Identity: key {
+    definition: Definition,
+    dictionaries: List[String],
+    closures: List[Inline[u32, 8]]
+}
+
+pub type InstanceLimit: key {
+    count: u64,
+    setting: Option[String]
+}
+
+pub type InstanceStop: key =
+    Resource(limit: InstanceLimit, next: Identity)
+    | Recursive(Identity)
+    | Incomplete(Identity)
+    | Invalid(String)
+
+fn strings(a: List[String], b: List[String]) -> Order {
+    for i in 0u64 .. list.len(a) {
+        if i >= list.len(b) { return Greater }
+        let cmp = order.compare(a[i], b[i])
+        if cmp != Equal { return cmp }
+    }
+    order.compare(list.len(a), list.len(b))
+}
+
+fn compare(a: Identity, b: Identity) -> Order {
+    let x = view a.definition
+    let y = view b.definition
+    if x.package != y.package { return order.compare(x.package, y.package) }
+    if x.module != y.module { return strings(x.module, y.module) }
+    if x.name != y.name { return order.compare(x.name, y.name) }
+    if a.dictionaries != b.dictionaries { return strings(a.dictionaries, b.dictionaries) }
+    for i in 0u64 .. list.len(a.closures) {
+        if i >= list.len(b.closures) { return Greater }
+        for j in 0u64 .. 8 {
+            let cmp = order.compare(a.closures[i][j], b.closures[i][j])
+            if cmp != Equal { return cmp }
+        }
+    }
+    order.compare(list.len(a.closures), list.len(b.closures))
+}
+
+fn part(mut out: Bytes, s: String) {
+    list.put_word_le(mut out, string.byte_len(s))
+    list.append(mut out, string.as_bytes(s))
+}
+
+fn fields(mut out: Bytes, values: List[String]) {
+    list.put_word_le(mut out, list.len(values))
+    for value in values { part(mut out, value) }
+}
+
+fn identity_key(key: Identity) -> Bytes {
+    let mut out: Bytes = list.new()
+    part(mut out, key.definition.package)
+    fields(mut out, key.definition.module)
+    part(mut out, key.definition.name)
+    fields(mut out, key.dictionaries)
+    for hash in key.closures {
+        for j in 0u64 .. 8 { list.put_word_be(mut out, hash[j]) }
+    }
+    take out
+}
+
+type Walk {
+    seen: Map[Bytes, u64],
+    keys: List[Identity],
+    parents: List[u64],
+    frontier: List[u64]
+}
+
+fn discover(mut w: Walk, children: List[Identity], parent: u64) {
+    for child in children {
+        let k = identity_key(child)
+        if map.get(w.seen, k) == None {
+            let i = list.len(w.keys)
+            map.insert(mut w.seen, take k, i)
+            list.push(mut w.keys, clone(child))
+            list.push(mut w.parents, parent)
+            list.push(mut w.frontier, i)
+        }
+    }
+}
+
+fn recursive(w: Walk, id: u64) -> bool {
+    if list.is_empty(w.keys[id].closures) { return false }
+    let mut at = w.parents[id]
+    let mut child = id
+    let mut changes = 0u64
+    while at < id {
+        if w.keys[at].definition == w.keys[id].definition {
+            for arg in w.keys[child].closures {
+                let mut kept = false
+                for prior in w.keys[at].closures {
+                    if arg == prior { kept = true }
+                }
+                if !kept {
+                    changes += 1
+                    if changes > 12 { return true }
+                    break
+                }
+            }
+            child = at
+        }
+        at = w.parents[at]
+    }
+    false
+}
+
+pub fn collect_instances(
+    roots: List[Identity],
+    limit: InstanceLimit,
+    dependencies: scoped fn(Identity) -> Result[List[Identity], InstanceStop],
+) -> Result[List[Identity], InstanceStop] {
+    let mut w = Walk(seen: map.new(), keys: list.new(), parents: list.new(), frontier: list.new())
+    discover(mut w, roots, 0xffffffffffffffff)
+    let mut reached = 0u64
+    while !list.is_empty(w.frontier) {
+        let mut level = replace(mut w.frontier, list.new())
+        list.sort_stable(mut level, scoped fn(a: u64, b: u64) -> Order {
+            compare(w.keys[a], w.keys[b])
+        })
+        // Admit the entire level before expanding any of it. The first
+        // parent in this order owns a shared child's recursion chain.
+        for id in level {
+            if reached == limit.count {
+                return Error(Resource(limit: clone(limit), next: clone(w.keys[id])))
+            }
+            if recursive(w, id) { return Error(Recursive(clone(w.keys[id]))) }
+            reached += 1
+        }
+        for id in level {
+            let reads = dependencies(w.keys[id])?
+            discover(mut w, reads, id)
+        }
+    }
+    let Walk(keys: take keys, ..) = take w
+    let mut out = take keys
+    list.sort_stable(mut out, compare)
+    Ok(take out)
+}
+
+fn definition(m: source.syntax.Module, i: u64) -> Definition {
+    let f = m.functions[i]
+    let unit = view m.units[int.widen(f.unit)]
+    Definition(
+        package: clone(m.packages[int.widen(unit.package)].id),
+        module: clone(unit.module),
+        name: check.token_text(m, f.name),
+    )
+}
+
+fn references(c: check.Checked, nodes: check.BodyNodes) -> List[u32] {
+    let mut targets: List[u32] = list.new()
+    for expr in nodes.exprs {
+        let j: u64 = int.widen(expr)
+        if c.kind[j] == check.FUNCTION || c.kind[j] == check.FUNCTION_VALUE {
+            list.push(mut targets, c.target[j])
+        }
+        if let Some(plan) = map.get(c.formats, expr) {
+            list.append(mut targets, pack_export.format_helpers(plan))
+        }
+    }
+    take targets
+}
+
+pub fn instances(
+    m: source.syntax.Module,
+    c: check.Checked,
+    root: u32,
+    limit: InstanceLimit,
+) -> Result[List[Identity], InstanceStop] {
+    if list.len(c.body_nodes) != list.len(m.functions) || int.widen(root) >= list.len(m.functions) {
+        return Error(Invalid("expected a checked entry"))
+    }
+    let mut keys: List[Option[Identity]] = list.new()
+    let mut rows: Map[Bytes, u64] = map.new()
+    for i in 0u64 .. list.len(m.functions) {
+        let Some(nodes) = view c.body_nodes[i] else {
+            list.push(mut keys, None)
+            continue
+        }
+        let key = Identity(
+            definition: definition(m, i),
+            dictionaries: list.new(),
+            closures: clone(nodes.arguments),
+        )
+        let k = identity_key(key)
+        if let Some(_) = map.get(rows, k) { return Error(Invalid("conflicting instance identity")) }
+        map.insert(mut rows, take k, i)
+        list.push(mut keys, Some(take key))
+    }
+    let index = take rows
+    let Some(entry) = view keys[int.widen(root)] else { return Error(Invalid("unknown entry")) }
+    collect_instances([clone(entry)], limit, scoped fn(key: Identity) -> Result[List[Identity], InstanceStop] {
+        let Some(i) = map.get(index, identity_key(key)) else { return Error(Incomplete(clone(key))) }
+        let Some(nodes) = view c.body_nodes[i] else { return Error(Incomplete(clone(key))) }
+        if m.functions[i].body.index == source.syntax.NO_BODY { return Error(Incomplete(clone(key))) }
+        let mut children: List[Identity] = list.new()
+        for target in references(c, nodes) {
+            let j: u64 = int.widen(target)
+            if j >= list.len(keys) { return Error(Invalid("unknown function reference")) }
+            let Some(child) = view keys[j] else { return Error(Incomplete(clone(key))) }
+            list.push(mut children, clone(child))
+        }
+        Ok(take children)
+    })
+}
+
+pub fn site(m: source.syntax.Module, d: Definition) -> Option[source.lex.Span] {
+    for i in 0u64 .. list.len(m.functions) {
+        if definition(m, i) == d {
+            return Some(source.syntax.token(m, m.functions[i].name).span)
+        }
+    }
+    None
+}

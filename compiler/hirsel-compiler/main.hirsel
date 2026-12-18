@@ -1007,6 +1007,70 @@ fn scope_native(mut rs: ResidentSession, args: List[String], take raw: Bytes) ->
     Reply(status: 0, meta: source_ok_meta("native", rs.requests, diag, rs.code, true, m), body: take body)
 }
 
+fn instance_error(rs: ResidentSession, why: String) -> Reply {
+    Reply(status: 64, meta: source_err_meta("check", rs.requests, why, check.retained(rs.sem)),
+        body: string.into_bytes("\(why)\n"))
+}
+
+fn identity_json(mut out: String, key: driver.Identity) {
+    let d = view key.definition
+    string.push(mut out, "{\"package\":")
+    json_quoted(mut out, d.package)
+    string.push(mut out, ",\"module\":[")
+    for j in 0u64 .. list.len(d.module) {
+        if j != 0 { string.push(mut out, ",") }
+        json_quoted(mut out, d.module[j])
+    }
+    string.push(mut out, "],\"name\":")
+    json_quoted(mut out, d.name)
+    string.push(mut out, ",\"closures\":[")
+    for j in 0u64 .. list.len(key.closures) {
+        if j != 0 { string.push(mut out, ",") }
+        let mut digest: Bytes = list.new()
+        for k in 0u64 .. 8 { list.put_word_be(mut digest, key.closures[j][k]) }
+        json_quoted(mut out, "\(digest:x)")
+    }
+    string.push(mut out, "]}")
+}
+
+fn instance_report(m: source.syntax.Module, c: check.Checked, root: u32, count: u64) -> Bytes {
+    let mut out = string.new()
+    let limit = driver.InstanceLimit(count: count, setting: None)
+    match driver.instances(m, c, root, limit) {
+        Ok(keys) => {
+            string.push(mut out, "{\"accepted\":true,\"instances\":[")
+            for i in 0u64 .. list.len(keys) {
+                if i != 0 { string.push(mut out, ",") }
+                identity_json(mut out, keys[i])
+            }
+            string.push(mut out, "]")
+        }
+        Error(driver.Resource(next: next, ..)) => {
+            string.push(mut out, "{\"accepted\":false,\"resource\":")
+            identity_json(mut out, next)
+            string.push(mut out, ",\"limit\":\(count),\"message\":")
+            json_quoted(mut out, "`\(next.definition.name)` needs instance \(count + 1) past the limit of \(count)")
+            if let Some(span) = driver.site(m, next.definition) {
+                string.push(mut out, ",\"start\":\(span.start),\"len\":\(span.len)")
+            }
+        }
+        Error(driver.Incomplete(key)) => {
+            string.push(mut out, "{\"accepted\":false,\"incomplete\":")
+            identity_json(mut out, key)
+        }
+        Error(driver.Recursive(key)) => {
+            string.push(mut out, "{\"accepted\":false,\"recursive\":")
+            identity_json(mut out, key)
+        }
+        Error(driver.Invalid(why)) => {
+            string.push(mut out, "{\"accepted\":false,\"error\":")
+            json_quoted(mut out, why)
+        }
+    }
+    string.push(mut out, "}\n")
+    string.into_bytes(take out)
+}
+
 fn handle_source(
     mut rs: ResidentSession,
     mode: String,
@@ -1015,7 +1079,21 @@ fn handle_source(
 ) -> Reply {
     let req_id = rs.requests
     let mut next = check.source_reads(true)
-    let mut req = match source_request(rs.sources, mut next, mode, extra, take raw) {
+    let instances = mode == "check" && !list.is_empty(extra) && extra[0] == "--instances"
+    let mut count = 0u64
+    let mut first = 0u64
+    if instances {
+        if list.len(extra) < 3 {
+            return instance_error(rs, "expected --instances LIMIT ENTRY")
+        }
+        let Some(n) = parse_u64(extra[1], 0xffffffffffffffff) else {
+            return instance_error(rs, "invalid instance limit")
+        }
+        count = n
+        first = 3
+    }
+    let args = list.slice(extra, first, list.len(extra))
+    let mut req = match source_request(rs.sources, mut next, mode, args, take raw) {
         Ok(take r) => r,
         Error((status, why)) => {
             return Reply(
@@ -1024,6 +1102,13 @@ fn handle_source(
                 body: string.into_bytes("\(why)\n"),
             )
         }
+    }
+    let mut root = check.NONE
+    if instances {
+        let Some(id) = scope_function(req.module, extra[2]) else {
+            return instance_error(rs, "unknown entry")
+        }
+        root = id
     }
     let previous: Option[check.Session] = if mode == "check" {
         None
@@ -1041,6 +1126,11 @@ fn handle_source(
                 body: string.into_bytes("\(why)\n"),
             )
         }
+    }
+    if instances {
+        let report = instance_report(req.module, c, root, count)
+        check.commit_reads(mut rs.sources, take next)
+        return Reply(status: 0, meta: source_ok_meta(mode, req_id, diag, rs.code, false, req.module), body: take report)
     }
     let body = match emit_source(mut rs.code, mode, c, req) {
         Ok(take b) => b,
