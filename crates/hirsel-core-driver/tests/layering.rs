@@ -356,7 +356,7 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
             matches!(from, "hirsel-code-admission" | "hirsel-core-contained")
                 && kind == Kind::Production
         }
-        _ if to == "hirsel-cli" => from == "hirsel-core-contract-eval" && kind == Kind::Production,
+        _ if to == "hirsel-cli" => false,
         _ if from == "hirsel-compiler-id" => kind == Kind::Production && to == "hirsel-core-ids",
         _ if from == "hirsel-native-fixtures" => {
             kind == Kind::Production
@@ -912,6 +912,7 @@ fn layering_controls() {
         ("hirsel-prof", "hirsel-host-tools"),
         ("hirsel-sdk", "hirsel-host-tools"),
         ("hirsel-durable-publish", "hirsel-host-tools"),
+        ("hirsel-core-contract-eval", "hirsel-cli"),
     ] {
         assert!(check_edge(from, to, Kind::Production).is_err());
     }

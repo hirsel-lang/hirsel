@@ -356,7 +356,24 @@ fn main() {
     if let [arg] = args.as_slice()
         && arg == hirsel_compiler::grant::module::WORKER
     {
-        hirsel_cli::request::main(compiler, args);
+        use hirsel_compiler_worker::module::{Failure, Program, Serve, serve};
+        std::process::exit(serve(
+            compiler,
+            Program {
+                code: include_bytes!(concat!("../submission.", "ir")),
+                digest: include_bytes!(concat!("../submission.", "digest")),
+            },
+            Serve::Build(|compiler, product, selection, meter| {
+                hirsel_core_driver::native::source_module(
+                    compiler,
+                    product,
+                    selection,
+                    meter,
+                    Failure::Unsupported,
+                    Failure::Service,
+                )
+            }),
+        ));
     }
     std::panic::set_hook(Box::new(|_| {}));
     let store = tempfile::tempdir().expect("evaluator store");

@@ -24,6 +24,7 @@ mod link;
 pub(crate) mod link_input;
 #[path = "native_module.rs"]
 pub(super) mod module;
+pub use module::source_module;
 #[path = "object_product.rs"]
 mod object_product;
 #[path = "release_publication.rs"]

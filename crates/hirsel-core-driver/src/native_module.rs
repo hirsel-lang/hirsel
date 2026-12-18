@@ -14,6 +14,30 @@ use std::sync::Arc;
 #[path = "native_module/activation.rs"]
 pub(in crate::native) mod activation;
 
+/// A native source submission's module for this host, against the user's
+/// compiler store. An unsupported release or entry is the module worker's typed
+/// refusal; every other stop is a service failure.
+pub fn source_module<F: From<io::Error>>(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    product: &CheckProduct,
+    selection: &crate::ExportSelection,
+    meter: &mut crate::Meter,
+    unsupported: fn(String) -> F,
+    service: fn(String) -> F,
+) -> Result<Vec<u8>, F> {
+    let options = NativeOptions::module(
+        compiler,
+        crate::host::HOST_TARGET.triple().into(),
+        hirsel_store::collect::user()?,
+    );
+    product
+        .build_pack_module(std::slice::from_ref(selection), &options, meter)
+        .map_err(|stop| match stop {
+            NativeStop::Module(reason) | NativeStop::Entry(reason) => unsupported(reason),
+            other => service(format!("{other:?}")),
+        })
+}
+
 pub(in crate::native) fn baseline_fma(target: Target) -> Option<&'static [u8]> {
     match target.arch() {
         Arch::X86_64 => Some(include_bytes!(concat!(env!("OUT_DIR"), "/baseline-fma.o"))),

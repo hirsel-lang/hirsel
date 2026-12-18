@@ -183,18 +183,14 @@ pub(super) fn compile_source(compiler: hirsel_core_ids::CompilerIdentity) -> i32
             digest: include_bytes!(concat!("../../submission.", "digest")),
         },
         Serve::Build(|compiler, product, selection, meter| {
-            let options = NativeOptions::module(
+            hirsel_core_driver::native::source_module(
                 compiler,
-                hirsel_core_driver::host::HOST_TARGET.triple().into(),
-                hirsel_store::collect::user()?,
-            );
-            product
-                .build_pack_module(std::slice::from_ref(selection), &options, meter)
-                .map_err(|err| match err {
-                    hirsel_core_driver::NativeStop::Module(reason)
-                    | hirsel_core_driver::NativeStop::Entry(reason) => Failure::Unsupported(reason),
-                    other => Failure::Service(format!("{other:?}")),
-                })
+                product,
+                selection,
+                meter,
+                Failure::Unsupported,
+                Failure::Service,
+            )
         }),
     )
 }

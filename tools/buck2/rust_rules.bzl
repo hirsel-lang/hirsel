@@ -242,11 +242,10 @@ def _compile_env(package_name, crate, version, build_script):
 
 # `-c hirsel.clippy=true` (tools/buck2/clippy.py) declares every Rust target's
 # Clippy twin `<name>-clippy`: the same rule and attributes on a measured 1 CPU
-# platform. Buck2 gives a target one execution platform, so Clippy
-# on the target itself reserves its whole compile request. The twin shares its
-# target's dependencies and sources: building its `[clippy.txt]` runs Clippy
-# and nothing the build has not already run. Without the option the twins do
-# not exist, so `buck2 build //...` never compiles them.
+# platform. Buck2 gives a target one execution platform, so Clippy on the
+# target itself reserves its whole compile request. The twin shares its
+# target's dependencies and sources: its `[clippy.txt]` runs Clippy and nothing
+# the build has not already run. Unset, `buck2 build //...` sees no twins.
 CLIPPY_TWINS = read_root_config("hirsel", "clippy", "false") == "true"
 
 # The runtime crates take calls from C: a panic there unwinds into a foreign
@@ -271,6 +270,7 @@ _PACKAGE_PROGRAMS = {
     "crates/hirsel-cli-launcher/src/lib.rs": ["aws-endpoint", "edge-policy", "fleet-settings", "net-allowances", "saved-plan", "sizing-evidence", "source-tree", "suggestions", "operator-preview", "tape-report", "tape-verdict"],
     "crates/hirsel-cli/src/lib.rs": ["app-image", "cache-cli", "submission", "dev-classes", "dev-history-desk", "dev-history-image", "dev-session-plan", "diagnostic", "dns-providers", "doc-examples", "docs-library", "eval-desk-package", "eval-replay", "fleet-cli", "lean-bindings", "lean-audit", "lean-syntax", "lean-stmt-emit", "lean-expr-emit", "lean-extract", "foreign-header", "interface-view", "internal-route", "request-envelope", "request-fix", "request-output-plan", "rebind-plan", "remote-build-plan", "remote-test-client-plan", "remote-test-snapshot-plan", "remote-test-worker-plan", "environment-plan", "compute-parity-plan", "compiler-flags-plan", "lsp-format", "mcp-schema", "place-url", "resident-route", "show-settings", "sim-flags", "release-manifest", "test-report"],
     "crates/hirsel-cli/src/lsp/unit_tests.rs": ["lsp-format"],
+    "crates/hirsel-core-contract-eval/src/main.rs": ["submission"],
     "crates/hirsel-worker/src/main.rs": ["submission", "registry"],
 }
 
