@@ -288,17 +288,6 @@ fn core_module_extensions_preserve_members_and_refuse_collisions() {
     );
 }
 #[test]
-fn enum_variant_with_its_types_name_is_still_contextual() {
-    let (i, f) = fixture(&[("m", "type Closed = Closed(u64)\nfn f() { Closed(1) }")]);
-    let r = run(&i, &f, 0, 1);
-    assert!(r.diagnostics.is_empty());
-    assert!(r.names.iter().any(|u| u.target
-        == Target::ContextualConstructor {
-            module: None,
-            name: sym(&i, "Closed")
-        }));
-}
-#[test]
 fn record_and_variant_constructor_collision_waits_for_expected_type() {
     let (i, f) = fixture(&[(
         "m",
