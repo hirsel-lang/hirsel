@@ -731,6 +731,7 @@ fn admission_requires_a_charge_in_a_counted_guest_loop() {
     parity::nested_drops();
     descriptors::carriers();
     descriptors::runtime_words();
+    descriptors::runtime_rows();
     parity::operations();
     let entry = "app@1/main/entry";
     let source = r#"core v1
