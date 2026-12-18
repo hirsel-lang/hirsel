@@ -18,6 +18,7 @@ mod query;
 mod session;
 pub(crate) use catalog::url;
 use catalog::{Catalog, Entry, Launch};
+use mcp::{entry_help, listing};
 
 pub struct Options {
     pub server: Option<PathBuf>,
@@ -150,18 +151,18 @@ fn run_with(
     };
     let (name, flags) = match options.call.split_first() {
         None => {
-            print!("{}", listing(&catalog));
+            print!("{}", listing(&catalog)?);
             return Ok(0);
         }
         Some((name, _)) if name == "--help" || name == "-h" => {
-            print!("{}", listing(&catalog));
+            print!("{}", listing(&catalog)?);
             return Ok(0);
         }
         Some(call) => call,
     };
     let entry = catalog.select(name)?;
     if flags.iter().any(|f| f == "--help" || f == "-h") {
-        print!("{}", entry_help(entry));
+        print!("{}", entry_help(entry)?);
         return Ok(0);
     }
     use catalog::Kind;
@@ -257,7 +258,7 @@ fn short(name: &str) -> &str {
     name.rsplit(['/', '.']).next().unwrap_or(name)
 }
 
-fn type_name(t: &Value, defs: &[Value]) -> String {
+fn expected_type(t: &Value, defs: &[Value]) -> String {
     let op = t[0].as_u64().unwrap_or(u64::MAX);
     let names = [
         "()", "bool", "char", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
@@ -267,22 +268,25 @@ fn type_name(t: &Value, defs: &[Value]) -> String {
         0..=13 => names[op as usize].into(),
         20 => "Never".into(),
         14 if t[1] == json!([3]) => "Bytes".into(),
-        14 => format!("List[{}]", type_name(&t[1], defs)),
+        14 => format!("List[{}]", expected_type(&t[1], defs)),
         15 => format!(
             "Map[{}, {}]",
-            type_name(&t[1], defs),
-            type_name(&t[2], defs)
+            expected_type(&t[1], defs),
+            expected_type(&t[2], defs)
         ),
-        16 => format!("Option[{}]", type_name(&t[1], defs)),
+        16 => format!("Option[{}]", expected_type(&t[1], defs)),
         17 => format!(
             "Result[{}, {}]",
-            type_name(&t[1], defs),
-            type_name(&t[2], defs)
+            expected_type(&t[1], defs),
+            expected_type(&t[2], defs)
         ),
         18 => format!(
             "({})",
             t[1].as_array()
-                .map(|parts| parts.iter().map(|p| type_name(p, defs)).collect::<Vec<_>>())
+                .map(|parts| parts
+                    .iter()
+                    .map(|p| expected_type(p, defs))
+                    .collect::<Vec<_>>())
                 .unwrap_or_default()
                 .join(", ")
         ),
@@ -292,49 +296,6 @@ fn type_name(t: &Value, defs: &[Value]) -> String {
                 .and_then(|d| d["name"].as_str())
                 .map_or_else(|| "?".into(), |n| short(n).to_owned())
         }
-    }
-}
-
-fn definition_text(d: &Value, defs: &[Value]) -> String {
-    let body = &d["body"];
-    let live = |item: &&Value| item["removed"] != true;
-    match d["kind"].as_u64() {
-        Some(0) => format!(
-            "{{ {} }}",
-            body.as_array()
-                .into_iter()
-                .flatten()
-                .filter(live)
-                .map(|f| format!(
-                    "{}: {}",
-                    f["name"].as_str().unwrap_or("?"),
-                    type_name(&f["type"], defs)
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        Some(1) => body
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(live)
-            .map(|v| {
-                let fields: Vec<String> = v["fields"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|f| type_name(f, defs))
-                    .collect();
-                let name = v["name"].as_str().unwrap_or("?");
-                if fields.is_empty() {
-                    name.to_owned()
-                } else {
-                    format!("{name}({})", fields.join(", "))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" | "),
-        _ => format!("via {}", type_name(body, defs)),
     }
 }
 
@@ -354,98 +315,6 @@ fn resolve_ref<'a>(t: &Value, defs: &'a [Value]) -> Option<&'a Value> {
     (t[0] == 19).then(|| defs.get(t[1].as_u64()? as usize))?
 }
 
-fn flag_lines(schema: &Schema) -> Vec<String> {
-    let defs = schema.definitions();
-    match record_fields(schema) {
-        Some(fields) => fields
-            .iter()
-            .filter(|f| f["type"] != json!([0]))
-            .map(|f| {
-                format!(
-                    "--{} {}",
-                    f["name"].as_str().unwrap_or("?"),
-                    type_name(&f["type"], defs)
-                )
-            })
-            .collect(),
-        None if *schema.root() == json!([0]) => Vec::new(),
-        None => vec![format!("--arg {}", type_name(schema.root(), defs))],
-    }
-}
-
-fn listing(catalog: &Catalog) -> String {
-    let mut out = format!(
-        "Entries (target {}, n_place {}):\n",
-        catalog.launch.target, catalog.launch.n_place
-    );
-    for entry in &catalog.entries {
-        let (result, _) = result_types(entry);
-        let flags = flag_lines(&entry.args).join(" ");
-        out.push_str(&format!(
-            "  {} ({}) {}{}-> {}\n",
-            entry.path(),
-            entry.kind.name(),
-            flags,
-            if flags.is_empty() { "" } else { " " },
-            result
-        ));
-    }
-    out.push_str("\nUse -- MODULE/NAME --help for one entry's flags and types.\n");
-    out
-}
-
-fn result_types(entry: &Entry) -> (String, Vec<&Schema>) {
-    let name = |schema: &Schema| type_name(schema.root(), schema.definitions());
-    let mut result = name(&entry.result);
-    let mut schemas = vec![&entry.result];
-    for slot in &entry.slots {
-        result.push_str(&format!(
-            ", {}: rows[{}, {}]",
-            slot.name,
-            name(&slot.key),
-            name(&slot.value)
-        ));
-        schemas.extend([&slot.key, &slot.value]);
-    }
-    if let Some(room) = &entry.room {
-        result.push_str(&format!(
-            ", state: {}, message: {}",
-            name(&room.state),
-            name(&room.message)
-        ));
-        schemas.extend([&room.state, &room.message]);
-    }
-    if let Some(event) = &entry.event {
-        result.push_str(&format!(", event: {}", name(&event.payload)));
-        schemas.push(&event.payload);
-    }
-    (result, schemas)
-}
-
-fn entry_help(entry: &Entry) -> String {
-    let mut out = format!("{} ({})\n", entry.path(), entry.kind.name());
-    let flags = flag_lines(&entry.args);
-    if flags.is_empty() {
-        out.push_str("  (no flags)\n");
-    }
-    for flag in flags {
-        out.push_str(&format!("  {flag}\n"));
-    }
-    let (result, result_schemas) = result_types(entry);
-    out.push_str(&format!("returns {result}\n"));
-    for schema in std::iter::once(&entry.args).chain(result_schemas) {
-        for d in schema.definitions() {
-            out.push_str(&format!(
-                "  {} = {}\n",
-                short(d["name"].as_str().unwrap_or("?")),
-                definition_text(d, schema.definitions())
-            ));
-        }
-    }
-    out.push_str("Composite values are JSON; see docs/spec/sdk.md, \"Calling an entry from the terminal\".\n");
-    out
-}
-
 fn primitive(t: &Value, defs: &[Value]) -> bool {
     match resolve_ref(t, defs) {
         Some(d) if d["kind"] == 2 => primitive(&d["body"], defs),
@@ -455,8 +324,7 @@ fn primitive(t: &Value, defs: &[Value]) -> bool {
 }
 
 fn flag_value(flag: &str, text: &str, t: &Value, defs: &[Value]) -> Result<Value, String> {
-    let wanted = type_name(t, defs);
-    let refuse = |why: String| format!("{flag} expects {wanted}: {why}");
+    let refuse = |why: String| format!("{flag} expects {}: {why}", expected_type(t, defs));
     let t = match resolve_ref(t, defs) {
         Some(d) if d["kind"] == 2 => &d["body"],
         _ => t,
@@ -553,7 +421,7 @@ pub fn arguments(schema: &Schema, flags: &[String]) -> Result<Vec<u8>, Error> {
                     let (_, text) = given
                         .iter()
                         .find(|(n, _)| *n == name)
-                        .ok_or_else(|| format!("missing --{name} {}", type_name(t, defs)))?;
+                        .ok_or_else(|| format!("missing --{name} {}", expected_type(t, defs)))?;
                     flag_value(&format!("--{name}"), text, t, defs)?
                 };
                 object.insert(name.into(), value);
@@ -578,7 +446,7 @@ pub fn arguments(schema: &Schema, flags: &[String]) -> Result<Vec<u8>, Error> {
             }
             let (_, text) = given
                 .first()
-                .ok_or_else(|| format!("missing --arg {}", type_name(schema.root(), defs)))?;
+                .ok_or_else(|| format!("missing --arg {}", expected_type(schema.root(), defs)))?;
             flag_value("--arg", text, schema.root(), defs)?
         }
     };
@@ -630,7 +498,7 @@ fn write(
         format!(
             "{} expected {}, got {value}",
             if at.is_empty() { "value" } else { at },
-            type_name(t, defs)
+            expected_type(t, defs)
         )
     };
     match op {

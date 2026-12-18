@@ -25,12 +25,13 @@ fn call_wrong_typed_flags_refuse_before_any_connection() {
     describe.extend(0u32.to_le_bytes());
     blob(&mut describe, identity);
     blob(&mut describe, &args);
-    blob(&mut describe, &[3, 0, 0, 0, 0, 6]);
+    let result = [3, 0, 0, 0, 0, 6];
+    blob(&mut describe, &result);
     describe.extend(0u32.to_le_bytes());
     describe.extend(48u64.to_le_bytes());
     describe.extend(0u32.to_le_bytes());
-    describe.extend(1u64.to_le_bytes());
-    describe.extend(2u64.to_le_bytes());
+    describe.extend(hirsel_sdk::codec_fingerprint(&args).to_le_bytes());
+    describe.extend(hirsel_sdk::codec_fingerprint(&result).to_le_bytes());
     blob(&mut describe, &[]);
     describe.extend(0u32.to_le_bytes());
     describe.extend(0u32.to_le_bytes());
@@ -418,7 +419,7 @@ fn call_catalog_lists_and_selects_canonical_export_keys() {
                     row(&["a.b"], "c/d", literal)],
     });
     let catalog = Catalog::read(manifest.to_string().as_bytes()).unwrap();
-    let listing = listing(&catalog);
+    let listing = listing(&catalog).unwrap();
     assert_eq!(
         listing
             .lines()

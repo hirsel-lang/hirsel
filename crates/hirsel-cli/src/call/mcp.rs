@@ -299,11 +299,10 @@ impl Drive {
     fn tool_list(&self) -> Result<Vec<Value>, Error> {
         self.tools()
             .map(|tool| {
-                Ok(json!({
-                    "name": tool.name,
-                    "description": format!("{} {} -> {}", tool.entry.kind.name(), tool.entry.path(), result_types(tool.entry).0),
-                    "inputSchema": input_schema(&tool.entry.args)?,
-                }))
+                let (description, schema): (String, String) =
+                    run_mcp_schema(4, public_entry(tool.entry))?;
+                let input: Value = serde_json::from_str(&schema)?;
+                Ok(json!({"name": tool.name, "description": description, "inputSchema": input}))
             })
             .collect()
     }
@@ -524,15 +523,41 @@ impl Output {
     }
 }
 
-fn run_mcp_schema(mode: u8, payload: Value) -> Result<Value, Error> {
+fn public_entry(entry: &Entry) -> Value {
+    json!({
+        "path": entry.path(), "kind": entry.kind,
+        "root": entry.args.root(), "definitions": entry.args.definitions(),
+        "result": entry.result,
+        "slots": entry.slots.iter().map(|s| json!({"name": s.name, "key": s.key, "value": s.value})).collect::<Vec<_>>(),
+        "room": entry.room.as_ref().map(|r| json!({"state": r.state, "message": r.message})),
+        "event": entry.event.as_ref().map(|e| &e.payload)
+    })
+}
+
+pub(super) fn listing(catalog: &Catalog) -> Result<String, Error> {
+    let mut doc = json!({"target": catalog.launch.target, "n_place": catalog.launch.n_place});
+    doc["entries"] = Value::Array(catalog.entries.iter().map(public_entry).collect());
+    run_mcp_schema(2, doc)
+}
+
+pub(super) fn entry_help(entry: &Entry) -> Result<String, Error> {
+    run_mcp_schema(3, public_entry(entry))
+}
+
+type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
+
+fn run_mcp_schema<T: serde::de::DeserializeOwned>(mode: u8, payload: Value) -> Result<T, Error> {
+    static PROGRAM: std::sync::LazyLock<Result<Box<Program>, String>> =
+        std::sync::LazyLock::new(|| {
+            Ok(Box::new(hirsel_core_eval::validate::prepare_program(
+                "hirsel.mcp-schema.v1",
+                include_bytes!(concat!("../../mcp-schema.", "ir")),
+                include_bytes!(concat!("../../mcp-schema.", "digest")),
+            )?))
+        });
     let mut input = vec![mode];
     serde_json::to_writer(&mut input, &payload)?;
-    let reply = hirsel_core_eval::validate::run_program(
-        "hirsel.mcp-schema.v1",
-        include_bytes!(concat!("../../mcp-schema.", "ir")),
-        include_bytes!(concat!("../../mcp-schema.", "digest")),
-        input,
-    )?;
+    let reply = PROGRAM.as_ref().map_err(Clone::clone)?(input)?;
     match reply.split_first() {
         Some((0, body)) => Ok(serde_json::from_slice(body)?),
         Some((1, reason)) => Err(String::from_utf8_lossy(reason).into_owned().into()),
@@ -540,6 +565,7 @@ fn run_mcp_schema(mode: u8, payload: Value) -> Result<Value, Error> {
     }
 }
 
+#[cfg(test)]
 fn input_schema(schema: &Schema) -> Result<Value, Error> {
     run_mcp_schema(
         0,
@@ -565,6 +591,91 @@ fn schema_arguments(schema: &Schema, arguments: Value) -> Result<Vec<u8>, Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_catalog_and_tool_descriptions() {
+        let args = Schema::read(
+            b"\x03\x03\0\0\0\
+              \x06\0\0\0m.Args\0\0\0\0\0\x04\0\0\0\
+              \0\x04\0\0\0pick\x13\x01\0\0\0\
+              \x01\x04\0\0\0gone\x06\
+              \0\x04\0\0\0unit\0\
+              \0\x03\0\0\0raw\x0e\x03\
+              \x08\0\0\0m/Choice\0\0\0\0\x01\x04\0\0\0\
+              \0\x05\0\0\0Empty\0\0\0\0\
+              \x01\x04\0\0\0Drop\x01\0\0\0\x06\
+              \0\x03\0\0\0One\x01\0\0\0\x13\x02\0\0\0\
+              \0\x04\0\0\0Pair\x02\0\0\0\x10\x01\x11\x0d\x07\
+              \x06\0\0\0m/Code\0\0\0\0\x02\x05\
+              \x13\0\0\0\0",
+        )
+        .unwrap();
+        let unit = Schema::read(&[3, 0, 0, 0, 0, 0]).unwrap();
+        let result = Schema::read(b"\x03\0\0\0\0\x12\x02\0\0\0\x0f\x0d\x0e\x06\x14").unwrap();
+        let code =
+            Schema::read(b"\x03\x01\0\0\0\x06\0\0\0m/Code\0\0\0\0\x02\x05\x13\0\0\0\0").unwrap();
+        let row = |name: &str, kind: &str, args: &Schema, result: &Schema| {
+            json!({
+                "kind":kind,"module":["a.b"],"name":name,
+                "identity":format!("\x03app@1/a%2Eb/{}(take A)->B",name.replace('/',"%2F")).as_bytes(),
+                "args":args,"result":result,"args_fp":"1","result_fp":"2","slots":[]
+            })
+        };
+        let mut query = row("read", "query", &unit, &unit);
+        query["slots"] = json!([{"name":"rows","kind":"table","disclosure":"opaque",
+            "key":Schema::read(&[4,0,0,0,0,21,3]).unwrap(),"value":code}]);
+        let mut room = row("room", "room", &code, &unit);
+        room["room"] = json!({"state":code,"message":result});
+        let mut event = row("event", "event", &unit, &unit);
+        event["event"] = json!({"payload":code});
+        let manifest = json!({
+            "version":2,"launch":{"digest":[],"target":"test","n_place":"17"},
+            "entries":[row("c/d","compute",&args,&result), query, room, event, row("ping","compute",&unit,&code)]
+        });
+        let catalog = Catalog::read(manifest.to_string().as_bytes()).unwrap();
+        let list = listing(&catalog).unwrap();
+        let drive = Drive::new(
+            catalog,
+            Url::parse("ws://127.0.0.1:1/").unwrap(),
+            vec![],
+            Duration::from_secs(1),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let tools = drive.tool_list().unwrap();
+        assert_eq!(
+            list,
+            concat!(
+                "Entries (target test, n_place 17):\n",
+                "  a%2Eb/c%2Fd (compute) --pick Choice --raw Bytes -> (Map[String, List[u64]], Never)\n",
+                "  a%2Eb/read (query) -> (), rows: rows[?, Code]\n",
+                "  a%2Eb/room (room) --arg Code -> (), state: Code, message: (Map[String, List[u64]], Never)\n",
+                "  a%2Eb/event (event) -> (), event: Code\n",
+                "  a%2Eb/ping (compute) -> Code\n",
+                "\n",
+                "Use -- MODULE/NAME --help for one entry's flags and types.\n",
+            )
+        );
+        let footer = "Composite values are JSON; see docs/spec/sdk.md, \"Calling an entry from the terminal\".\n";
+        let expected = [
+            "a%2Eb/c%2Fd (compute)\n  --pick Choice\n  --raw Bytes\nreturns (Map[String, List[u64]], Never)\n  Args = { pick: Choice, unit: (), raw: Bytes }\n  Choice = Empty | One(Code) | Pair(Option[bool], Result[String, i8])\n  Code = via u32\n",
+            "a%2Eb/read (query)\n  (no flags)\nreturns (), rows: rows[?, Code]\n  Code = via u32\n",
+            "a%2Eb/room (room)\n  --arg Code\nreturns (), state: Code, message: (Map[String, List[u64]], Never)\n  Code = via u32\n  Code = via u32\n",
+            "a%2Eb/event (event)\n  (no flags)\nreturns (), event: Code\n  Code = via u32\n",
+            "a%2Eb/ping (compute)\n  (no flags)\nreturns Code\n  Code = via u32\n",
+        ];
+        for (entry, text) in drive.entries.iter().zip(expected) {
+            assert_eq!(entry_help(entry).unwrap(), format!("{text}{footer}"));
+        }
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "a%2Eb.c%2Fd");
+        assert_eq!(
+            tools[0]["description"],
+            "compute a%2Eb/c%2Fd -> (Map[String, List[u64]], Never)"
+        );
+        assert_eq!(tools[1]["name"], "a%2Eb.ping");
+        assert_eq!(tools[1]["description"], "compute a%2Eb/ping -> Code");
+    }
 
     #[test]
     fn mcp_schema_projects_unit_scalar_and_record_inputs() {
@@ -651,7 +762,7 @@ mod tests {
                 "args_fp": "1", "result_fp": "2", "slots": []
             }]
         });
-        let drive = Drive::new(
+        let mut drive = Drive::new(
             Catalog::read(manifest.to_string().as_bytes()).unwrap(),
             Url::parse("ws://127.0.0.1:1/").unwrap(),
             vec![],
@@ -739,6 +850,11 @@ mod tests {
         let bad = Schema::value(json!([99]), vec![]);
         assert_eq!(
             input_schema(&bad).unwrap_err().to_string(),
+            "unsupported codec type"
+        );
+        drive.entries[0].args = bad;
+        assert_eq!(
+            drive.tool_list().unwrap_err().to_string(),
             "unsupported codec type"
         );
     }
