@@ -35,7 +35,7 @@ pub(super) fn libraries(explicit: Option<&Path>, checkout_sources: bool) -> Opti
 
 fn store_path(explicit: Option<PathBuf>, install: Option<&Path>) -> io::Result<PathBuf> {
     match (explicit, install) {
-        (Some(path), _) => Ok(path),
+        (Some(path), _) => std::path::absolute(path),
         (_, Some(install)) => Ok(install.join(install_layout::PACKAGES)),
         _ => hirsel_config_schema::user_config::compiler_store(),
     }
