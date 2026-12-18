@@ -723,7 +723,12 @@ def publication_sources(repo, units):
 
 def publication_library_law(repo, cache, work, owner):
     import bootstrap
+    from cli_dev_loop import component
+    from tools.compiler_cycle import development
     from tools.compiler_cycle.errors import Refused
+
+    sys.path.insert(0, str(repo / "tools/tests"))
+    import minimum_profile
 
     library = [("std.json", path.read_bytes()) for path, module in bootstrap.package_units(repo / "core/std")
                if module == "json"]
@@ -739,10 +744,31 @@ def publication_library_law(repo, cache, work, owner):
             raise AssertionError("unverified std.json entered publication library")
         assert not (work / "builder").exists() and not (work / "proof").exists()
 
+    graph = publication_sources(repo, minimum_profile.proof_units(repo))
+    kit = development.open_development(work)["kit"]
+    raw, entry = publication_builder(graph, kit)
+    law = Path(__file__).with_name("cli_publish_staging_laws.hirsel").read_bytes()
+    units = [*bootstrap.guest_producer().units, ("main", entry + law)]
+    checker = component(cache, "publication-staging", units, (), 16 << 20, work / "staging")
+    result = subprocess.run(isolated_command(checker), env={}, input=raw, capture_output=True)
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"std.json library checked\n", b""), result
+    print("checked publication library ownership, source offsets and compact document types")
+
+
+def publication_builder(owner, kit):
+    from prepared_build import constant, metadata
+
+    shell, descriptor = kit
+    raw = shell + b"".join(source for _, source in owner)
+    entry = (metadata(owner) + constant("source_pin", sha256(raw).hexdigest())
+             + constant("descriptor_pin", descriptor)
+             + f"fn shell_size() -> u64 {{ {len(shell)} }}\n".encode()
+             + Path(__file__).with_name("cli_publish_builder.hirsel").read_bytes())
+    return raw, entry
+
 
 def stage_proof(cache, work, units):
     from cli_dev_loop import component
-    from prepared_build import constant, metadata
     from tools.compiler_cycle import development, seed
     from tools.compiler_cycle.build_cache import ComponentSpec
     from tools.compiler_cycle.errors import Refused
@@ -751,13 +777,9 @@ def stage_proof(cache, work, units):
     repo = Path(__file__).resolve().parents[2]
     owner = publication_sources(repo, units)
     compiler = seed.read_sources(repo / "compiler")
-    shell, descriptor = development.open_development(work)["kit"]
-    raw = shell + b"".join(source for _, source in owner)
-    entry = (metadata(owner) + constant("source_pin", sha256(raw).hexdigest())
-             + constant("descriptor_pin", descriptor)
-             + f"fn shell_size() -> u64 {{ {len(shell)} }}\n".encode()
-             + Path(__file__).with_name("cli_publish_builder.hirsel").read_bytes())
-    build_units = [(name, data) for name, data in compiler[1] if name != "main"] + [("main", entry)]
+    _, entry = publication_builder(owner, development.open_development(work)["kit"])
+    build_units = [(name, data) for name, data in compiler[1] if name != "main"]
+    build_units.append(("main", entry + Path(__file__).with_name("cli_publish_layout.hirsel").read_bytes()))
     builder = component(cache, "publication-builder", build_units, (), 16 << 20, work / "builder")
     digest = sha256(builder.read_bytes()).hexdigest()
 
@@ -796,7 +818,9 @@ def leased_law():
              publication_entry(repo, standard, sources / "cli_publish_plan_laws.hirsel")]
     with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
         work = Path(tmp)
-        publication_library_law(repo, cache, work, owner)
+        staging = work / "library"
+        staging.mkdir()
+        publication_library_law(repo, cache, staging, owner)
         stage_proof(cache, work, owner)
         anchor = work / "scratch"
         anchor.mkdir(mode=0o700)
