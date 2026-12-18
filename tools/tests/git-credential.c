@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -19,18 +20,29 @@
 enum { UNAVAILABLE, LIVE, RECORD, REPLAY };
 struct bytes { const char *data; long len; };
 struct metadata { uint64_t owned_by_caller, mode; };
+struct facts { uint64_t owned_by_caller, mode, device, inode; };
+struct buffer { unsigned char *data; uint64_t len, cap; };
 extern long generation_open(long, const struct bytes *);
 extern long git_credential_metadata(uint64_t, struct metadata *, uint64_t);
+extern long live_metadata(uint64_t, struct facts *, uint64_t, struct buffer *);
 extern long __real_checker_stat(int, uint64_t *);
 
 static unsigned calls;
 static int other_owner;
+static enum { MATCH, WRONG_DEVICE, WRONG_INODE, STAT_ERROR } second;
+static int temporary;
 
 long __wrap_checker_stat(int fd, uint64_t *facts) {
     ++calls;
     long rc = __real_checker_stat(fd, facts);
     if (!rc && other_owner) {
         facts[4] ^= 0x80000000u;
+    }
+    if (!rc && calls == 2) {
+        temporary = fd;
+        if (second == STAT_ERROR) return -EIO;
+        if (second == WRONG_DEVICE) facts[0]++;
+        if (second == WRONG_INODE) facts[1]++;
     }
     return rc;
 }
@@ -48,8 +60,103 @@ static void inspect(uint64_t file, unsigned mode, unsigned owner) {
     calls = 0;
     assert(!git_credential_metadata(file, &out, LIVE));
     assert(calls == 1 && out.owned_by_caller == owner && out.mode == mode);
+    struct facts full;
+    struct stat s;
+    assert(!fstat((int)file, &s));
+    calls = 0;
+    assert(!live_metadata(file, &full, LIVE, NULL));
+    assert(calls == 1 && full.owned_by_caller == owner && full.mode == mode);
+    assert(full.device == s.st_dev && full.inode == s.st_ino);
     assert(fcntl((int)file, F_GETFD) == FD_CLOEXEC);
     assert(lseek((int)file, 0, SEEK_CUR) == 0);
+}
+
+static void directory(uint64_t handle, uint64_t run, unsigned len, unsigned cap,
+                      long expected, unsigned issues, const char *path) {
+    unsigned char data[4096];
+    memset(data, 0xa5, sizeof(data));
+    struct buffer buf = {data, len, cap};
+    struct facts out = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+    calls = 0;
+    temporary = -1;
+    assert(live_metadata(handle, &out, run, &buf) == expected);
+    assert(calls == issues && buf.data == data && buf.cap == cap);
+    if (temporary >= 0) {
+        assert(fcntl(temporary, F_GETFD) == -1 && errno == EBADF);
+    }
+    if (expected) {
+        assert(out.owned_by_caller == UINT64_MAX && out.mode == UINT64_MAX);
+        assert(out.device == UINT64_MAX && out.inode == UINT64_MAX && buf.len == len);
+    } else {
+        struct stat s;
+        assert(!fstat((int)handle, &s) && S_ISDIR(s.st_mode));
+        assert(out.device == s.st_dev && out.inode == s.st_ino);
+        assert(out.mode == (s.st_mode & 07777));
+        assert(out.owned_by_caller == ((s.st_uid == geteuid()) != other_owner));
+        char canonical[4096];
+        assert(realpath(path, canonical));
+        assert(buf.len == strlen(canonical) && !memcmp(data, canonical, buf.len));
+    }
+    // Neither a NUL nor any partial path may escape.
+    for (size_t i = expected ? 0 : buf.len; i < sizeof(data); ++i) assert(data[i] == 0xa5);
+}
+
+static void long_path(int root) {
+    char name[251];
+    memset(name, 'x', sizeof(name) - 1);
+    name[sizeof(name) - 1] = 0;
+    int dirs[18] = {root};
+    for (int i = 1; i < 18; ++i) {
+        assert(!mkdirat(dirs[i - 1], name, 0700));
+        dirs[i] = openat(dirs[i - 1], name, O_PATH | O_DIRECTORY | O_CLOEXEC);
+        assert(dirs[i] >= 0);
+    }
+    directory(READ | dirs[17], LIVE, 0, 4096, -ENAMETOOLONG, 1, NULL);
+    for (int i = 17; i; --i) {
+        assert(!close(dirs[i]) && !unlinkat(dirs[i - 1], name, AT_REMOVEDIR));
+    }
+}
+
+static void directories(int root, long file) {
+    directory(file, LIVE, 0, 4096, -EACCES, 1, NULL);
+    directory(root, LIVE, 0, 4096, -EACCES, 0, NULL);
+    uint64_t dir = READ | root;
+    directory(dir, RECORD, 0, 4096, -EACCES, 0, NULL);
+    directory(dir, REPLAY, 0, 4096, -EACCES, 0, NULL);
+    directory(dir, UNAVAILABLE, 0, 4096, -EACCES, 0, NULL);
+    directory(dir, LIVE, 1, 4096, -EACCES, 0, NULL);
+    directory(dir, LIVE, 0, 4095, -ERANGE, 0, NULL);
+    directory(dir, LIVE, 0, 4096, 0, 2, ".");
+    other_owner = 1;
+    directory(dir, LIVE, 0, 4096, 0, 2, ".");
+    other_owner = 0;
+    second = WRONG_DEVICE;
+    directory(dir, LIVE, 0, 4096, -ESTALE, 2, NULL);
+    second = WRONG_INODE;
+    directory(dir, LIVE, 0, 4096, -ESTALE, 2, NULL);
+    second = STAT_ERROR;
+    directory(dir, LIVE, 0, 4096, -EIO, 2, NULL);
+    second = MATCH;
+    int slash = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    assert(slash >= 0);
+    directory(READ | slash, LIVE, 0, 4096, 0, 2, "/");
+    assert(!close(slash));
+
+    assert(!mkdir("project", 0700) && !symlink("project", "alias"));
+    int fd = open("alias", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    assert(fd >= 0);
+    int alias = fcntl(fd, F_DUPFD_CLOEXEC, 100);
+    assert(alias >= 100 && !close(fd));
+    dir = READ | alias;
+    directory(dir, LIVE, 0, 4096, 0, 2, "alias");
+    // A real name may end like the kernel's deletion marker and need not be UTF-8.
+    const char *moved = "moved-\xff (deleted)";
+    assert(!rename("project", moved) && !mkdir("project", 0700));
+    directory(dir, LIVE, 0, 4096, 0, 2, moved);
+    assert(!rmdir(moved));
+    directory(dir, LIVE, 0, 4096, -ESTALE, 1, NULL);
+    assert(!close(alias) && !unlink("alias") && !rmdir("project"));
+    long_path(root);
 }
 
 int main(void) {
@@ -64,6 +171,7 @@ int main(void) {
     const struct bytes name = {"held", 4};
     long held = generation_open(READ | root, &name);
     assert(held == READ);
+    directories(root, held);
     inspect(held, 0600, 1);
     refused(held, RECORD, -EACCES, 0);
     refused(held, REPLAY, -EACCES, 0);
