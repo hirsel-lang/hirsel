@@ -20,7 +20,6 @@ import observe_model_tests
 import runner_gates
 import runner_tests
 import starlark_emit
-import store_crash_tests
 import store_journal_tests
 import store_tests
 
@@ -390,25 +389,12 @@ class RunnerPartitionTest(unittest.TestCase):
         for part in store_journal_tests.S3_EVAL_PARTS:
             self.assertIn(f'name = "core-store-s3-{part}"', text)
         for backend in ("cranelift", "llvm", "llvm-release"):
-            for part in store_journal_tests.S3_NATIVE_PARTS:
-                self.assertIn(f'name = "core-store-s3-{backend}-{part}"', text)
             prefix = f"core-store-s3-{backend}"
-            artifact = f"//:core-store-journal-crash-{backend}"
-            self.assertNotIn(f'name = "{prefix}-late"', text)
-            journal, = [rule for rule in emitted if f'name = "{artifact.removeprefix("//:")}"' in rule]
-            self.assertIn('entry = "store@1/store/journal_crash_main"', journal)
-            self.assertIn('corpus = "journal"', journal)
-            late_leaves = [rule for rule in emitted if f'name = "{prefix}-late-' in rule]
-            selected = []
-            for rule in late_leaves:
-                scenario = re.search(r'"--late-scenario",\n\s+"([^"]+)"', rule)[1]
-                selected.append(scenario)
-                self.assertIn(f'name = "{prefix}-{scenario}"', rule)
-            self.assertEqual(Counter(selected), Counter(store_crash_tests.LATE_SCENARIOS))
-            cuts, = [rule for rule in emitted if f'name = "{prefix}-cuts"' in rule]
-            for rule in [cuts, *late_leaves]:
-                self.assertIn(f'"HIRSEL_STORE_CRASH_EXECUTABLE": "{artifact}"', rule)
-                self.assertNotIn('HIRSEL_STORE_CRASH_BRIDGE', rule)
+            self.assertEqual(store_journal_tests.S3_NATIVE_PARTS, ("steps",))
+            self.assertIn(f'name = "{prefix}-steps"', text)
+            self.assertNotIn(f'name = "core-store-journal-crash-{backend}"', text)
+            self.assertNotIn(f'name = "{prefix}-cuts"', text)
+            self.assertNotIn(f'name = "{prefix}-late', text)
         self.assertNotIn('name = "core-store-s3"', text)
         for shard in range(1, len(starlark_emit.OBSERVE_DRIVE_GROUPS) + 1):
             self.assertIn(f'name = "core-observe-drive-{shard}"', text)

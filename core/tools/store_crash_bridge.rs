@@ -7,17 +7,14 @@ use hirsel_native_host as _;
 const ORPHAN_END_SYNC_FAILURE: u8 = 6;
 const SECOND_SEGMENT_SYNC_FAILURE: u8 = 7;
 const SECOND_SEGMENT_SHORT_WRITE: u8 = 9;
-#[path = "store_crash_late.rs"]
-mod late;
 #[path = "store_crash_reach.rs"]
 mod reach;
 #[path = "store_crash_snapshot.rs"]
 mod snapshot;
-#[path = "store_crash_sync.rs"]
-mod sync;
-use late::LateWriteSchedule;
 #[path = "store_crash_staged.rs"]
 mod staged;
+#[path = "store_crash_sync.rs"]
+mod sync;
 use staged::{ForkObservation, fork_frame_start};
 
 #[repr(C)]
@@ -75,7 +72,6 @@ struct Bridge {
     armed_io: [u64; 4],
     reader_syncs: [u64; 2],
     reader_segment_reads: u64,
-    late: Option<LateWriteSchedule>,
     split_at: usize,
     random: u8,
     orphan_end: bool,
@@ -117,9 +113,7 @@ impl Bridge {
         }
         if op == 3 {
             if let Some(file) = self.files.remove(&handle) {
-                if !self.late_write_holds(handle) {
-                    self.locks.remove(&(file.inode, handle));
-                }
+                self.locks.remove(&(file.inode, handle));
             }
             // Even a failed close consumes the descriptor.
             return Outcome::default();
@@ -133,7 +127,7 @@ impl Bridge {
             {
                 self.floor = u64::from_le_bytes(raw.try_into().expect("publication account width"));
             }
-            if self.phase == 1 || (self.phase == 3 && self.late.is_some()) {
+            if self.phase == 1 {
                 if &data[..len] == b"DONE" {
                     self.acked = true;
                 } else if &data[..len] == b"ARM" {
@@ -166,9 +160,6 @@ impl Bridge {
                 written: len as u64,
                 ..Outcome::default()
             };
-        }
-        if self.phase == 3 {
-            self.advance_late_write();
         }
         // A cut ends the filesystem, not the clocks or entropy source: those
         // readings cannot fail and MonoNs never moves back, so the next file
@@ -310,13 +301,6 @@ impl Bridge {
                 }
                 if mode == DIRECT {
                     assert_eq!((cursor | len) % 4096, 0);
-                }
-                if self.phase == 1
-                    && self.armed
-                    && segment_write
-                    && self.hold_late_write(inode, handle, cursor, &data[..len])
-                {
-                    return Self::error(5);
                 }
                 if self.phase == 1
                     && self.armed
@@ -548,7 +532,6 @@ pub extern "C" fn store_crash_new(cut: u64) -> *mut c_void {
         armed_io: [0; 4],
         reader_syncs: [0; 2],
         reader_segment_reads: 0,
-        late: None,
         split_at: 0,
         random: 1,
         orphan_end: false,
@@ -605,10 +588,7 @@ pub unsafe extern "C" fn store_crash_phase(p: *mut c_void, phase: u64) {
     let bridge = unsafe { &mut *p.cast::<Bridge>() };
     bridge.assert_no_leaked_handles();
     if phase >= 2 {
-        if phase == 3 && bridge.late.is_some() {
-            assert!(bridge.crashed);
-            assert!(bridge.late.as_ref().unwrap().pending.is_some());
-        } else if let Some(seed) = bridge.damage_seed.take() {
+        if let Some(seed) = bridge.damage_seed.take() {
             assert_eq!(bridge.events, bridge.cut, "damage cut was not reached");
             for (image, candidates) in bridge.fs.restart_damaged(bridge.cut, seed) {
                 eprintln!("w2-image {image:?}");
@@ -619,16 +599,7 @@ pub unsafe extern "C" fn store_crash_phase(p: *mut c_void, phase: u64) {
         } else {
             bridge.fs.restart();
         }
-        if phase != 3 || bridge.late.is_none() {
-            bridge.locks.clear();
-        }
-        // The read phase starts after a power cut: a group write still in
-        // flight is lost with the page cache.
-        if phase == 2 {
-            if let Some(late) = &mut bridge.late {
-                late.pending = None;
-            }
-        }
+        bridge.locks.clear();
         bridge.crashed = false;
         if phase == 2 {
             bridge.maybe_dump_snapshot();

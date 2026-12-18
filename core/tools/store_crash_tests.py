@@ -17,8 +17,6 @@ CRASH_LIMIT = 64 * 1024 * 1024
 DECODE_COMPONENT = 'libhirsel_data_decode_component.a'
 JOURNAL_SCENARIOS = ('journal', 'journal-group', 'journal-rotate', 'journal-place-split',
                      'journal-place-idle', 'journal-fork', 'journal-tail')
-SECTOR_KINDS = {'first-append': 'Partial', 'later-append': 'Partial', 'straddle': 'Old'}
-SECTOR_SEEDS = range(5)
 NIGHTLY_SEEDS = 4
 
 
@@ -31,31 +29,6 @@ def run_cuts(executable, engine, env=None, scenarios=SCENARIOS):
             checked([str(executable), scenario, str(cut)], env, engine=engine, fixture=True)
         rows.append(dict(scenario=scenario, mutations=count, cuts=len(cuts), passed=True))
         print(f'{engine} crash {scenario}: cuts 0–{count} passed', flush=True)
-    return rows
-
-
-LATE_SCENARIOS = ('late-group', 'late-group-failed', 'late-follow', 'late-follow-failed', 'late-cut', 'late-genesis')
-NO_CUT = 2**64 - 1
-
-
-def late_writes(executable, engine, env, scenarios=LATE_SCENARIOS):
-    rows = []
-    for scenario in scenarios:
-        result = checked([str(executable), scenario, 'count'], env, engine=engine, fixture=True)
-        match = re.fullmatch(r'points ([0-9]+)\n', result.stdout)
-        if match is None or int(match[1]) < 2:
-            raise RuntimeError(f'{scenario}: no schedule points: {result.stdout!r}')
-        points = int(match[1])
-        schedules = 0
-        for readable in range(1, points + 1):
-            expected = len({readable + 1, points + 1}) * (points - readable + 3)
-            ran = checked([str(executable), scenario, f'sweep:{readable}:{points}'], env, engine=engine, fixture=True)
-            count = re.fullmatch(r'schedules ([0-9]+)\n', ran.stdout)
-            if count is None or int(count[1]) != expected:
-                raise RuntimeError(f'{scenario} sweep:{readable}:{points}: expected {expected} schedules, got {ran.stdout!r}')
-            schedules += expected
-        rows.append(dict(scenario=scenario, points=points, schedules=schedules, passed=True))
-        print(f'{engine} {scenario}: {schedules} schedules over {points} points passed', flush=True)
     return rows
 
 
@@ -138,22 +111,18 @@ def build_crash(root, compiler, runtime, cc, manifest, work, engine, entry, envi
 
 def run_crashes(root, compiler, runtime, cc, manifest, work, engine,
                 entry="store@1/store/disk_crash_main", scenarios=SCENARIOS, environment=None, adapter="store_crash.c",
-                count_only=(), sectors=(), limit=CRASH_LIMIT):
+                count_only=(), limit=CRASH_LIMIT):
     executable = build_crash(root, compiler, runtime, cc, manifest, work, engine, entry, environment, adapter,
                              limit)
     return replay_crashes(executable, engine, dict(os.environ) if environment is None else environment, scenarios,
-                          count_only=count_only, sectors=sectors)
+                          count_only=count_only)
 
 
-def replay_crashes(executable, engine, env, scenarios, *, count_only=(), sectors=()):
+def replay_crashes(executable, engine, env, scenarios, *, count_only=()):
     rows = run_cuts(executable, engine, env, scenarios)
     for scenario in count_only:
         checked([str(executable), scenario, 'count'], env, engine=engine, fixture=True)
         rows.append(dict(scenario=scenario, passed=True))
-    if sectors:
-        if sector_images(executable, sectors, engine, env):
-            raise RuntimeError(f'{engine}: sector images broke the commit law or were vacuous')
-        rows.append(dict(scenario='sector-images', passed=True))
     return rows
 
 
@@ -173,67 +142,6 @@ def run_damage(executable, scenario, cuts, seeds, env):
                 failed += 1
     total = len(cuts) * len(seeds)
     print(f'{scenario}: {total - failed}/{total} damaged cuts passed, seeds {seeds[0]}–{seeds[-1]}', flush=True)
-    return failed
-
-
-def sector_images(executable, scenarios, engine, env):
-    failed = 0
-    seen = {kind: set() for kind in SECTOR_KINDS}
-    for scenario in scenarios:
-        _, trace = count_cuts(executable, scenario, engine, dict(env, HIRSEL_W2_TRACE_CUTS='1'))
-        cuts = [(int(cut), kind) for cut, kind in re.findall(r'^w2-cut ([0-9]+) ([a-z-]+) ', trace, re.M)
-                if kind in SECTOR_KINDS]
-        for seed in SECTOR_SEEDS:
-            for cut, kind in cuts:
-                command = [str(executable), scenario, str(cut), '0', str(seed)]
-                ran = run_fixture(command, env=env, capture_output=True, text=True, timeout=300)
-                if ran.returncode:
-                    print(f'{shlex.join(command)} exited {ran.returncode}\n{ran.stdout}{ran.stderr}', flush=True)
-                    failed += 1
-                seen[kind].update(re.findall(r'^w2-image ([A-Za-z]+)$', ran.stderr, re.M))
-        print(f'{engine} {scenario}: {len(cuts) * len(SECTOR_SEEDS)} sector cuts', flush=True)
-    for kind, wanted in SECTOR_KINDS.items():
-        if wanted not in seen[kind]:
-            print(f'{engine} {kind}: no {wanted} image in {sorted(seen[kind])}', flush=True)
-            failed += 1
-    return failed
-
-
-SECTOR_SUBSET = 1 << 62
-TAIL_MAX_SECTORS = 12
-
-
-def tail_subsets(executable, scenario, engine, env):
-    _, trace = count_cuts(executable, scenario, engine, dict(env, HIRSEL_W2_TRACE_CUTS='1'))
-    writes = [(int(cut), int(first)) for cut, _, first in
-              re.findall(r'^w2-append ([0-9]+) (\S+) ([0-9]+)$', trace, re.M) if int(first) % 4096]
-    failed = 0
-    wide = {'fresh': 0, 'acked': 0}
-    runs = 0
-    for cut, first in writes:
-        probe = run_fixture([str(executable), scenario, str(cut), '0', '0'], env=env, capture_output=True,
-                               text=True, timeout=300)
-        counts = re.findall(r'^w2-candidates ([0-9]+)$', probe.stderr, re.M)
-        if probe.returncode or len(counts) != 1 or not 1 <= int(counts[0]) <= TAIL_MAX_SECTORS:
-            print(f'{scenario} cut {cut}: candidate sectors {counts} (exit {probe.returncode})\n{probe.stderr}',
-                  flush=True)
-            failed += 1
-            continue
-        sectors = int(counts[0])
-        if sectors >= 3:
-            wide['fresh' if first == 72 else 'acked'] += 1
-        for mask in range(1 << sectors):
-            command = [str(executable), scenario, str(cut), '0', str(SECTOR_SUBSET | mask)]
-            ran = run_fixture(command, env=env, capture_output=True, text=True, timeout=300)
-            runs += 1
-            if ran.returncode:
-                print(f'{shlex.join(command)} exited {ran.returncode}\n{ran.stdout}{ran.stderr}', flush=True)
-                failed += 1
-    print(f'{engine} {scenario}: {runs} tail-block subsets over {len(writes)} group writes, wide {wide}',
-          flush=True)
-    if not all(wide.values()):
-        print(f'{engine} {scenario}: no wide group over a fresh and an acked tail block {wide}', flush=True)
-        failed += 1
     return failed
 
 

@@ -34,9 +34,6 @@ impl Bridge {
         if is_segment(&name) && reader {
             self.reader_syncs[0] += 1;
         }
-        if range.is_none() && self.sync_late_write(inode) {
-            return Outcome::default();
-        }
         if self.phase == 1
             && self.armed
             && self.sync_failure == SECOND_SEGMENT_SHORT_WRITE

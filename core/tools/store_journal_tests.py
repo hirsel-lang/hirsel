@@ -5,11 +5,9 @@ import contextlib
 import json
 import os
 from pathlib import Path
-import re
 import tempfile
 
-from store_crash_tests import (JOURNAL_SCENARIOS as SCENARIOS, LATE_SCENARIOS, build_crash,
-                               checked, late_writes, replay_crashes, run_crashes, sector_images, tail_subsets)
+from store_crash_tests import run_crashes
 
 INSTRUCTION_ALLOWANCES = {'frame_size_boundary': 1_892_798_149}
 
@@ -36,43 +34,7 @@ S3_EVAL_PARTS = {
     'eval-frame': (('store', S3_EVAL_FRAME),),
     'eval-runner': (('triggers', LAW_GROUPS['triggers']), ('runner', LAW_GROUPS['runner']), ('steps', LAW_GROUPS['steps'])),
 }
-S3_NATIVE_PARTS = ('cuts', 'steps')
-FORK_IMAGES = ('journal-fork-ack-cut', 'journal-fork-complete', 'journal-fork-torn', 'journal-fork-bad-end')
-FAILURES = ('poison-segment', 'poison-end', 'poison-pack', 'poison-write', 'poison-cut',
-            'orphan-end-recovery-sync', 'journal-place-short')
-CADENCE_CUTS = ('journal-group-cadence', 'journal-rotate-cadence')
-
-
-def provider_checks(executable, engine, env):
-    rows = []
-    for scenario in FAILURES:
-        checked([str(executable), scenario, 'count'], env, engine=engine, fixture=True)
-        rows.append(dict(scenario=scenario, passed=True))
-    print(f'{engine}: {len(FAILURES)} named I/O failure laws passed', flush=True)
-    if sector_images(executable, ('journal', 'journal-rotate', 'journal-tail'), engine, env):
-        raise RuntimeError(f'{engine}: sector images broke the commit law or were vacuous')
-    if tail_subsets(executable, 'journal-tail', engine, env):
-        raise RuntimeError(f'{engine}: a tail-block sector subset broke the commit law or none was wide')
-    rows.append(dict(scenario='sector-images', passed=True))
-    checked([str(executable), 'journal-sync-count', 'count'], env, engine=engine, fixture=True)
-    rows.append(dict(scenario='journal-sync-count', passed=True))
-    count = checked([str(executable), 'journal-cancel', 'count'], env, engine=engine, fixture=True)
-    match = re.fullmatch(r'cuts ([0-9]+)\n', count.stdout)
-    if match is None or int(match[1]) == 0:
-        raise RuntimeError('cancellation inventory executed no wait entries')
-    waits = int(match[1])
-    for cut in range(waits):
-        checked([str(executable), 'journal-cancel', str(cut)], env, engine=engine, fixture=True)
-    rows.append(dict(cancellation_wait_entries=waits, passed=True))
-    print(f'{engine}: {waits}/{waits} cancellation wait entries passed', flush=True)
-    return rows
-
-
-def journal_cuts(executable, engine, env):
-    cuts = replay_crashes(executable, engine, env, (*SCENARIOS, 'journal-keyed', *CADENCE_CUTS),
-                          count_only=('orphan-end', *FORK_IMAGES))
-    return [dict(engine=engine, passed=True, crashes=cuts),
-            dict(engine=engine, passed=True, providers=provider_checks(executable, engine, env))]
+S3_NATIVE_PARTS = ('steps',)
 
 
 def main():
@@ -83,31 +45,11 @@ def main():
     parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     parser.add_argument('--cc', type=Path)
     parser.add_argument('--backend', action='append', choices=['evaluator', 'cranelift', 'llvm', 'llvm-release'])
-    selection = parser.add_mutually_exclusive_group()
-    selection.add_argument('--part', choices=(*S3_EVAL_PARTS, *S3_NATIVE_PARTS),
-                           help='balanced evaluator or native journal test partition')
-    selection.add_argument('--late-scenario', choices=LATE_SCENARIOS)
-    parser.add_argument('--executable', type=Path, default=os.environ.get('HIRSEL_STORE_CRASH_EXECUTABLE'))
+    parser.add_argument('--part', choices=(*S3_EVAL_PARTS, *S3_NATIVE_PARTS),
+                        help='balanced evaluator or native journal test partition')
     parser.add_argument('--report', type=Path)
     parser.add_argument('--test-threads', type=int, choices=[1], default=1)
     args = parser.parse_args()
-    if args.executable:
-        if not (args.backend and len(args.backend) == 1 and args.backend[0] != 'evaluator'
-                and (args.part == 'cuts' or args.late_scenario)):
-            parser.error('an executable requires one native backend and cuts or one late scenario')
-        engine, = args.backend
-        executable = args.executable.resolve()
-        env = dict(os.environ)
-        if args.late_scenario:
-            late = late_writes(executable, engine, env, (args.late_scenario,))
-            rows = [dict(engine=engine, passed=True, late_writes=late)]
-        else:
-            rows = journal_cuts(executable, engine, env)
-        if args.report:
-            args.report.write_text(json.dumps(rows, indent=2) + '\n')
-        return 0
-    if args.late_scenario:
-        parser.error('a late scenario requires a declared executable')
 
     from std_native import Evaluator
     from store_tests import crash_inputs
@@ -145,14 +87,6 @@ def main():
             if args.compiler is None or args.runtime is None:
                 parser.error('native backends require compiler, and runtime')
             try:
-                if args.part in (None, 'cuts'):
-                    executable = build_crash(root, args.compiler, args.runtime, args.cc,
-                                             manifest, work, engine, 'store@1/store/journal_crash_main',
-                                             env, 'store_crash.c')
-                    rows.extend(journal_cuts(executable, engine, env))
-                if args.part is None:
-                    late = late_writes(executable, engine, env)
-                    rows.append(dict(engine=engine, passed=True, late_writes=late))
                 if args.part in (None, 'steps'):
                     step_work = work / 'steps'
                     step_work.mkdir(exist_ok=True)
