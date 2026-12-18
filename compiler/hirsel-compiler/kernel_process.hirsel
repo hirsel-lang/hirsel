@@ -155,24 +155,59 @@ fn preparation_loan(m: source.syntax.Module, c: check.Checked) -> Result[Prepara
 }
 
 type FlagOrder: key = Relaxed | Acquire | Release | SeqCst
-type CustodyOp: key = PublishFlag(FlagOrder) | ObserveFlag(FlagOrder) | WakeOwner
-type CustodyStep: key = FlagLeaf(Bytes) | NotifyOwner
+type CustodyOp: key =
+    PublishFlag(FlagOrder)
+    | ObserveFlag(FlagOrder)
+    | WakeOwner
+    | MarkClosing(FlagOrder)
+    | ReadClosing(FlagOrder)
+    | ShutdownHelper
+    | NextRegistration(FlagOrder)
+type CustodyStep: key = FlagLeaf(Bytes) | NotifyOwner | ShutdownSocket | RegistrationLeaf(Bytes)
 
-// The wake belongs to the task. It cannot be folded into the noalloc
-// leaf or moved ahead of publishing the reserved cleanup record.
+// The Linux helper registry holds its own aligned AtomicU64. Only the
+// existing fetch_add(1, Relaxed) is available, returning the old registration.
+fn next_registration(target: member.Target) -> Result[Bytes, String] {
+    if target == member.X86_64Linux {
+        // mov eax, 1; lock xadd [rdi], rax; ret
+        return Ok(b"\xb8\x01\x00\x00\x00\xf0\x48\x0f\xc1\x07\xc3")
+    }
+    // Base Armv8-A. On a lost reservation, reload before recomputing the sum.
+    let mut arm: Bytes = list.new()
+    let add = aarch64.ArithImm(op: aarch64.Add, width: aarch64.X64, rd: 2, rn: 0, imm: 1)
+    let retry = aarch64.CompareBranch(nonzero: true, width: aarch64.W32, rt: 3, offset: -12)
+    let ret = aarch64.Return(rn: aarch64.LR)
+    list.put_word_le(mut arm, aarch64.encode(aarch64.mov(1, 0)) ?=> |_| "invalid registry base")
+    list.put_word_le(mut arm, 0xc85f7c20u32) // ldxr x0, [x1]
+    list.put_word_le(mut arm, aarch64.encode(add) ?=> |_| "invalid registration increment")
+    list.put_word_le(mut arm, 0xc8037c22u32) // stxr w3, x2, [x1]
+    list.put_word_le(mut arm, aarch64.encode(retry) ?=> |_| "invalid registration retry")
+    list.put_word_le(mut arm, aarch64.encode(ret) ?=> |_| "invalid registration return")
+    Ok(take arm)
+}
+
+// The task owns both wake and shutdown. Neither belongs in a noalloc leaf.
+// Only the registered cleanup and closing sequences may produce these steps.
 fn custody_steps(target: member.Target, ops: List[CustodyOp]) -> Result[List[CustodyStep], String] {
-    if ops == [ObserveFlag(Acquire)] {
+    if ops == [NextRegistration(Relaxed)] {
+        return Ok([RegistrationLeaf(next_registration(target)?)])
+    }
+    if ops == [ObserveFlag(Acquire)] || ops == [ReadClosing(SeqCst)] {
         let code: Bytes = match target {
             member.X86_64Linux => b"\x0f\xb6\x07\xc3",
             member.Aarch64Linux => b"\x00\xfc\xdf\x08\xc0\x03\x5f\xd6", // ldarb w0, [x0]; ret
         }
         return Ok([FlagLeaf(take code)])
     }
-    if ops != [PublishFlag(Release), WakeOwner] {
+    let closing = ops == [MarkClosing(SeqCst), ShutdownHelper]
+    if !closing && ops != [PublishFlag(Release), WakeOwner] {
         return Error("invalid custody publication")
     }
     let code: Bytes = match target {
-        member.X86_64Linux => b"\xc6\x07\x01\xc3",
+        member.X86_64Linux => {
+            if closing { b"\xb0\x01\x86\x07\xc3" } // xchg al, [rdi] is implicitly locked
+            else { b"\xc6\x07\x01\xc3" }
+        }
         member.Aarch64Linux => {
             let mut arm: Bytes = list.new()
             let one = aarch64.MoveWide(op: aarch64.Movz, width: aarch64.W32, rd: 1, imm: 1, shift: 0)
@@ -182,5 +217,5 @@ fn custody_steps(target: member.Target, ops: List[CustodyOp]) -> Result[List[Cus
             take arm
         }
     }
-    Ok([FlagLeaf(take code), NotifyOwner])
+    Ok([FlagLeaf(take code), if closing { ShutdownSocket } else { NotifyOwner }])
 }
