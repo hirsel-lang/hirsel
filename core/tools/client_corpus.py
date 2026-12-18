@@ -86,6 +86,56 @@ PLACE_ALLOWANCE = ('--set', 'place.n_place=1048576')
 RUSTC_FLAGS = ('--edition=2024', '-Copt-level=3', '-Dwarnings')
 
 
+def check_transport_projection(state, pin, compiler_root, rustc):
+    """Qualify the private Direct projection before switching the public SDK."""
+    import sys
+
+    sys.path[:0] = [str(ROOT), str(ROOT / 'tools/self-hosting')]
+    try:
+        from sdk_transport import Transport
+    finally:
+        del sys.path[:2]
+
+    with tempfile.TemporaryDirectory(prefix='hirsel-transport-') as directory:
+        work = Path(directory)
+        projection = Transport(ROOT, state, pin, compiler_root, work)
+        files = projection.files
+        checked = projection.project(files)
+        if not checked or projection.project(files) != checked:
+            raise SystemExit('transport projection refused or changed across identical inputs')
+        output = projection.render(files, checked, work / 'current')
+        if not output:
+            raise SystemExit('checked transport declarations refused')
+        source = work / 'transport.rs'
+        source.write_bytes(output)
+        subprocess.run([rustc, *RUSTC_FLAGS, '--crate-type=rlib', '--out-dir', work, source],
+                       check=True, cwd=work)
+
+        # A change to a value, leaving every field and variant untouched,
+        # must invalidate the old unit even though its declarations still fit.
+        path, module, data = files[-1]
+        edit = data.replace(b'8192', b'8191', 1)
+        changed = (*files[:-1], (path, module, edit))
+        fresh = projection.project(changed)
+        if not fresh or fresh == checked:
+            raise SystemExit('edited upgrade limit did not change the checked module')
+        if projection.render(changed, checked, work / 'stale') is not None:
+            raise SystemExit('transport emitter admitted stale checked declarations')
+        if projection.render(changed, fresh, work / 'refreshed') != output:
+            raise SystemExit('refreshed transport refused or changed unrelated declarations')
+        # These are both valid client declarations. The transport projection
+        # only represents unsigned close codes. Keep the same input boundaries.
+        signed = b'pub type Reply = Closed(i32)\n'.ljust(len(data))
+        unsigned = signed.replace(b'i32', b'u32')
+        if not projection.project((*files[:-1], (path, module, unsigned))):
+            raise SystemExit('transport projection refused an unsigned close code')
+        if projection.project((*files[:-1], (path, module, signed))) is not None:
+            raise SystemExit('transport projection silently changed a signed close code')
+        print(f'PASS {len(files)} transport units, {len(output)} external Rust bytes, '
+              f'{(work / "current").stat().st_size} emitter bytes, deterministic regeneration, '
+              'stale and unsupported type refusals')
+
+
 def place_flags(release, directory):
     return [*(('--release',) if release else ()), '--source-core', '--source-std', '--dir', str(directory),
             '--set', 'build.root_limit=268435456', *PLACE_ALLOWANCE]
