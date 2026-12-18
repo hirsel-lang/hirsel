@@ -566,6 +566,40 @@ class HostedShards(unittest.TestCase):
                 joined = [entry["law"] for entry in json.loads((night / "manifest.json").read_text())]
                 self.assertEqual(sorted(joined), sorted(["a", "b", CANARY] + ([] if lost == 1 else ["c"])))
 
+    def test_a_failed_shard_step_names_itself_in_the_receipt_not_the_build_tail(self):
+        # 18 Dec night: the build succeeded, every shard's inventory `hirsel lock` failed, and the
+        # receipt carried only the build log's "BUILD SUCCEEDED" tail.
+        tool = Path(__file__).with_name("vopr_nightly_shards.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            failing = root / "vopr-shard-0"
+            failing.mkdir()
+            command = [sys.executable, "-c",
+                       "import sys; print('listing laws', file=sys.stderr); "
+                       "print('hirsel: media_record@1 pins sha256:f0 exactly', file=sys.stderr); sys.exit(2)"]
+            ran = subprocess.run([sys.executable, tool, "step", failing, "inventory", "--", *command],
+                                 capture_output=True, text=True)
+            self.assertEqual(ran.returncode, 2)
+            self.assertIn("pins sha256:f0 exactly", ran.stderr)
+            (failing / "shard.json").write_text(json.dumps({"shard": 0, "phase": "inventory", "status": 2}))
+            shards = [failing, shard_night(root, 1, ["c"], 2 << 32)]
+            log = root / "build.log"
+            log.write_text("Commands: 3687 (cached: 0, remote: 0, local: 3687)\nBUILD SUCCEEDED\n")
+            night = root / "nights" / "2026-12-18T012134Z-2db4ff"
+            night.parent.mkdir()
+            self.assertEqual(verdict(night, shards, 2, "commit", log, True), 2)
+            receipt = json.loads((night.parent / "receipts.ndjson").read_text())
+            failure, = receipt["failures"]
+            self.assertEqual((receipt["phase"], failure["shard"], failure["phase"], failure["exit_status"]),
+                             ("inventory", 0, "inventory", 2))
+            self.assertEqual(failure["command"][0], sys.executable)
+            self.assertIn("pins sha256:f0 exactly", receipt["stderr_tail"])
+            self.assertNotIn("BUILD SUCCEEDED", receipt["stderr_tail"])
+            store = Store(root / "store")
+            ingest(store, [receipt | {"commit": "a" * 40}], "evidence/vopr")
+            current, = store.check_status(job="vopr")
+            self.assertIn("pins sha256:f0 exactly", current["first_error"])
+
     def test_a_packed_shard_keeps_only_the_recordings_its_tapes_replay_on(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

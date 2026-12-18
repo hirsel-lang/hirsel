@@ -84,6 +84,8 @@ shard() {
   night=$(basename "$run")
   mkdir -p "$run"
   phase=inventory
+  # Each step that can fail the night keeps its command, exit status and stderr in failures.jsonl.
+  step=(python3 "$checkout/core/tools/vopr_nightly_shards.py" step "$run")
   manifest=
   scratch=$(mktemp -d)
   trap shard_end EXIT
@@ -108,10 +110,10 @@ shard() {
   # inventory and the preparation read the pinset of this commit. Their fetched
   # manifests have no RE projection, so the built compiler reads them.
   local external=(--external-workspace core/programs/realtime_cohort)
-  python3 core/tools/sim_campaign.py --list --compiler "$compiler" --nightly-results "$run" \
-    "${external[@]}" "${law_filter[@]}" > "$scratch/listed"
+  "${step[@]}" inventory -- python3 core/tools/sim_campaign.py --list --compiler "$compiler" \
+    --nightly-results "$run" "${external[@]}" "${law_filter[@]}" > "$scratch/listed"
   local laws law_args=()
-  python3 core/tools/vopr_nightly_shards.py slice "$scratch/listed" "${night:0:10}" \
+  "${step[@]}" inventory -- python3 core/tools/vopr_nightly_shards.py slice "$scratch/listed" "${night:0:10}" \
     "$shard" "$shards" --inventory "$run/inventory" > "$scratch/laws"
   readarray -t laws < "$scratch/laws"
   if (( ${#laws[@]} == 0 )); then
@@ -127,7 +129,7 @@ shard() {
     seed_budget=(--seeds "$HIRSEL_VOPR_SEEDS")
   fi
   phase=prepare
-  python3 core/tools/sim_campaign.py --compiler "$compiler" \
+  "${step[@]}" prepare -- python3 core/tools/sim_campaign.py --compiler "$compiler" \
     --runtime "$runtime" --recording-runtime "$recording" --work "$scratch/prepared" \
     --nightly-results "$run" "${external[@]}" "${seed_budget[@]}" "${law_args[@]}"
   manifest="$scratch/prepared/manifest.json"
@@ -144,10 +146,10 @@ shard() {
   if [[ -f $scratch/failure-history.jsonl ]]; then
     mv -- "$scratch/failure-history.jsonl" "$nights/previous/failure-groups.jsonl"
   fi
-  python3 tools/sim-campaign reds-first "$manifest" "$run" --inventory "$run/inventory" || status=$?
+  "${step[@]}" "$phase" -- python3 tools/sim-campaign reds-first "$manifest" "$run" --inventory "$run/inventory" || status=$?
 
   if (( shard == 0 && ${#law_filter[@]} == 0 )); then
-    python3 core/tools/vopr_nightly_negative.py "$compiler" "$runtime" \
+    "${step[@]}" "$phase" -- python3 core/tools/vopr_nightly_negative.py "$compiler" "$runtime" \
       "$manifest" "$scratch/negative" "$run/negative.jsonl" \
       --crash-runtime "$crash_runtime" || status=$?
     fetch_asset last-green-w2.tar.zst "$scratch"
@@ -155,22 +157,22 @@ shard() {
     if [[ -f $scratch/last-green-w2.tar.zst ]]; then
       tar -C "$scratch/last-green-w2" --zstd -xf "$scratch/last-green-w2.tar.zst"
     fi
-    python3 core/tools/store_cross_build.py reopen \
+    "${step[@]}" "$phase" -- python3 core/tools/store_cross_build.py reopen \
       --compiler "$compiler" --runtime "$crash_runtime" \
       --stage-bins "$scratch/w2-bins" --saved "$scratch/last-green-w2" \
       --output "$run/cross-build.jsonl" || status=$?
     if [[ -x "$scratch/w2-bins/disk" && -x "$scratch/w2-bins/journal" ]]; then
-      python3 core/tools/store_cross_build.py capture \
+      "${step[@]}" "$phase" -- python3 core/tools/store_cross_build.py capture \
         --disk-bin "$scratch/w2-bins/disk" --journal-bin "$scratch/w2-bins/journal" \
         --commit "$(git rev-parse HEAD)" \
         --stage "$run/cross-build-stage" || status=$?
     fi
-    python3 core/tools/store_ace_tests.py \
+    "${step[@]}" "$phase" -- python3 core/tools/store_ace_tests.py \
       --compiler "$compiler" --runtime "$crash_runtime" \
       --max-len 3 --workers "$(nproc)" --report "$run/ace.json" || status=$?
-    python3 core/tools/vopr_second_witness.py "$compiler" "$recording" \
+    "${step[@]}" "$phase" -- python3 core/tools/vopr_second_witness.py "$compiler" "$recording" \
       "$scratch/second-witness" "$run/second-witness.jsonl" || status=$?
-    python3 core/tools/vopr_second_witness.py "$compiler" "$recording" \
+    "${step[@]}" "$phase" -- python3 core/tools/vopr_second_witness.py "$compiler" "$recording" \
       "$scratch/runner-events-witness" "$run/runner-events-witness.jsonl" --runner-events || status=$?
   fi
 
@@ -180,7 +182,7 @@ shard() {
   local minutes=$(( ${HIRSEL_VOPR_MINUTES:-45} - SECONDS / 60 ))
   (( minutes >= 1 )) || minutes=1
   # The sweep writes each batch's coverage in its working directory; only it runs there.
-  (cd "$scratch" && exec python3 "$checkout/tools/sim-campaign" sweep "$manifest" --nightly "$run" \
+  (cd "$scratch" && exec "${step[@]}" "$phase" -- python3 "$checkout/tools/sim-campaign" sweep "$manifest" --nightly "$run" \
     --prefix "nightly-s$shard" --minutes "$minutes" \
     --first-seed "$first" --stop-seed "$(( first + (1 << 32) - 1 ))") || sweep_status=$?
   # Each batch merged one coverage profile per law group; fold them into the shard's.
@@ -215,6 +217,11 @@ shard_end() {
   local status=$?
   if [[ -n $manifest && -s $manifest ]]; then
     python3 "$checkout/core/tools/vopr_nightly_shards.py" pack "$run" "$manifest" || (( status )) || status=2
+  fi
+  if (( status )) && [[ ! -s $run/failures.jsonl ]]; then
+    # A failure outside a step (a fetch, an unpack, a missing manifest) still names its phase.
+    printf '{"phase": "%s", "command": null, "exit_status": %d, "stderr_tail": ""}\n' \
+      "$phase" "$status" >> "$run/failures.jsonl"
   fi
   printf '{"shard": %d, "phase": "%s", "status": %d}\n' "$shard" "$phase" "$status" > "$run/shard.json"
   rm -rf -- "$scratch"

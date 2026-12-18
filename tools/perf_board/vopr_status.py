@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import re
 from uuid import NAMESPACE_URL, uuid5
 
 from perf_board import wire
@@ -11,6 +12,7 @@ from perf_board import wire
 # The owner writes one receipt a night. A newest receipt older than this is not the latest night's: the owner
 # stopped delivering here (its timer moved or was disabled), and its status is history.
 STALE_AFTER = timedelta(hours=26)
+DIAGNOSIS = re.compile(r"^hirsel:|\berror\b", re.IGNORECASE)
 
 
 def stale_since(records, now):
@@ -53,6 +55,12 @@ def status_record(receipt, evidence_prefix):
             reason = f"{red['law']} {red['script']}" if "script" in red else f"{red['law']} seed {red['seed']}"
         elif reds := receipt.get("deterministic_reds"):
             reason = f"{reds[0]} seed 0"
+        elif failures := receipt.get("failures"):
+            failure = failures[0]
+            lines = [line for line in failure["stderr_tail"].splitlines() if line.strip()]
+            # The diagnosis, not the progress before it nor the traceback after it.
+            said = next((line for line in lines if DIAGNOSIS.search(line)), lines[0] if lines else "")
+            reason = " ".join(f"shard {failure['shard']} {failure['phase']} (exit {failure['exit_status']}): {said}".split())
         elif errors := receipt.get("evidence_errors"):
             reason = " ".join(errors[0].split())
         else:

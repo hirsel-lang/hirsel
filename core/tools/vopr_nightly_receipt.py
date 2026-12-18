@@ -290,8 +290,12 @@ def write_coverage_summary(path, evidence):
                   f"{row['decision']} at {row['floor']:.0%} |", file=summary)
 
 
-def finish(run, manifest, commit, phase, status, scratch=None):
+def finish(run, manifest, commit, phase, status, scratch=None, failures=()):
     evidence = summarize(run, manifest, commit)
+    # Past the build, the build log's tail is a success; the failing step's own stderr is the evidence.
+    evidence["failures"] = list(failures)
+    if phase != "build":
+        evidence["stderr_tail"] = evidence["failures"][0]["stderr_tail"] if failures else None
     focused = (run / "focused").exists()
     negative_passed = {row["oracle"] for row in evidence["negative_controls"] if row["rejected"] is True}
     negatives_missing = [] if focused else sorted(set(CONTROL_NAMES) - negative_passed)

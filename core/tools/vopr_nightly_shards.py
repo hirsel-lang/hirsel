@@ -1,10 +1,12 @@
 """Split nightly VOPR across shards and join evidence into one receipt."""
 
 import argparse
+from collections import deque
 from datetime import date
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 from sim_campaign import CANARY
@@ -34,6 +36,33 @@ def pack(run, manifest):
     (run / "manifest.json").write_text(json.dumps(entries, indent=2) + "\n")
 
 
+def excerpt(head, tail, keep=4000):
+    """A failing command's first lines (its diagnosis) and last lines (its traceback)."""
+    text = b"".join(head + tail).decode(errors="replace").strip()
+    if len(text) <= keep:
+        return text
+    first = b"".join(head).decode(errors="replace").strip()[:keep // 2]
+    return f"{first}\n...\n{text[-(keep - len(first)):]}"
+
+
+def step(run, phase, command):
+    """Run one shard command, passing its stderr through; on failure append it to failures.jsonl."""
+    head, tail = [], deque(maxlen=200)
+    with subprocess.Popen(command, stderr=subprocess.PIPE) as process:
+        for line in process.stderr:
+            sys.stderr.buffer.write(line)
+            sys.stderr.buffer.flush()
+            (head if len(head) < 50 else tail).append(line)
+    # As bash reports it: a signal N is 128 + N.
+    status = 128 - process.returncode if process.returncode < 0 else process.returncode
+    if status:
+        run.mkdir(parents=True, exist_ok=True)
+        with (run / "failures.jsonl").open("a") as failures:
+            print(json.dumps({"phase": phase, "command": command, "exit_status": status,
+                              "stderr_tail": excerpt(head, list(tail))}), file=failures)
+    return status
+
+
 def copy(source, target):
     if target.exists():
         raise ValueError(f"two shards wrote {target.name}")
@@ -42,6 +71,7 @@ def copy(source, target):
 
 def join(night, directories, shards):
     states = {}
+    failures = []
     inventory = {}
     declarations = {}
     entries = {}
@@ -70,6 +100,8 @@ def join(night, directories, shards):
                     # Workflow artifacts drop the mode; a replay hint runs these.
                     for recording in (night / name / tag).iterdir():
                         recording.chmod(0o755)
+            elif name == "failures.jsonl":
+                failures += [{"shard": shard, **json.loads(line)} for line in path.read_text().splitlines()]
             elif name == "inventory":
                 inventory.update(dict.fromkeys(path.read_text().splitlines()))
             elif name == "probe-declarations.json":
@@ -96,19 +128,23 @@ def join(night, directories, shards):
         if PHASES.index(state["phase"]) < PHASES.index(phase):
             phase = state["phase"]
         status = status or state["status"]
-    return phase, status
+    # The earliest phase's failures first: they are the ones that stopped the night.
+    failures.sort(key=lambda failure: (PHASES.index(failure["phase"]) if failure["phase"] in PHASES
+                                       else len(PHASES), failure["shard"]))
+    return phase, status, failures
 
 
 def verdict(night, directories, shards, commit, build_log, built):
     night.mkdir()
     if build_log is not None and build_log.is_file():
         shutil.copy2(build_log, night / "build.log")
+    failures = []
     try:
-        phase, status = join(night, directories, shards) if built else ("build", 2)
+        phase, status, failures = join(night, directories, shards) if built else ("build", 2, [])
     except (OSError, KeyError, TypeError, ValueError) as error:
         print(f"{night}: could not join the shards: {error}", file=sys.stderr)
         phase, status = "shard-lost", 2
-    return finish(night, night / "manifest.json", commit, phase, status, night)
+    return finish(night, night / "manifest.json", commit, phase, status, night, failures=failures)
 
 
 def history(previous, tonight, night):
@@ -145,6 +181,10 @@ def main():
     joined.add_argument("directories", type=Path, nargs="*", help="the shards' uploaded directories")
     joined.add_argument("--build-log", type=Path)
     joined.add_argument("--build-failed", action="store_true")
+    stepped = commands.add_parser("step", help="run one shard command and keep its failure")
+    stepped.add_argument("run", type=Path, help="the shard's night directory")
+    stepped.add_argument("phase", choices=PHASES)
+    stepped.add_argument("command_line", metavar="command", nargs=argparse.REMAINDER, help="-- COMMAND [ARG]...")
     kept = commands.add_parser("history", help="print the failure history after tonight")
     kept.add_argument("previous", type=Path)
     kept.add_argument("tonight", type=Path)
@@ -160,6 +200,11 @@ def main():
     if args.command == "pack":
         pack(args.run, args.manifest)
         return 0
+    if args.command == "step":
+        command = args.command_line[1:] if args.command_line[:1] == ["--"] else args.command_line
+        if not command:
+            parser.error("step needs a command after --")
+        return step(args.run, args.phase, command)
     if args.command == "history":
         sys.stdout.write(history(args.previous, args.tonight, args.night))
         return 0
