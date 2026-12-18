@@ -171,6 +171,20 @@ fn eval_replay_schema_plan_supplies_store_fields() {
 }
 
 #[test]
+fn eval_guest_fail_cannot_claim_a_replay_refusal() {
+    let req = EvalWireRequest {
+        source: r#"pub fn main() -> u64 { fail("replay event budget exhausted") }"#.into(),
+        is_module: true,
+        ..EvalWireRequest::default()
+    };
+    let reply = execute_standalone(test_compiler(), &req);
+    assert_eq!(reply.exit_code, 2, "{reply:?}");
+    assert_eq!(reply.receipt.status, "failed");
+    assert_eq!(reply.causes, ["Fail"]);
+    assert!(reply.value.is_none() && reply.diff.is_empty() && reply.events.is_empty());
+}
+
+#[test]
 fn eval_pure_expression_and_module_and_json() {
     let compiler = test_compiler();
     let req = EvalWireRequest {

@@ -661,7 +661,7 @@ pub(crate) struct DeskHost<'a> {
     pub(crate) sink_def: DefPath,
     pub(crate) event_sink_def: Option<DefPath>,
     pub(crate) captured: Option<(String, Value)>,
-    pub(crate) events: Vec<ReplayEventEntry>,
+    pub(crate) events: Result<Vec<ReplayEventEntry>, String>,
     pub(crate) desk: Option<DeskState<'a>>,
 }
 
@@ -671,7 +671,7 @@ impl<'a> DeskHost<'a> {
             sink_def,
             event_sink_def: None,
             captured: None,
-            events: Vec::new(),
+            events: Ok(Vec::new()),
             desk: None,
         }
     }
@@ -685,35 +685,16 @@ impl<'a> DeskHost<'a> {
             sink_def,
             event_sink_def,
             captured: None,
-            events: Vec::new(),
+            events: Ok(Vec::new()),
             desk: Some(desk),
         }
     }
 }
 
-fn decode_replay_event_frame(frame: &[u8]) -> Option<ReplayEventEntry> {
-    let mut at = 0usize;
-    let take_u64 = |at: &mut usize| -> Option<u64> {
-        let bytes: [u8; 8] = frame.get(*at..*at + 8)?.try_into().ok()?;
-        *at += 8;
-        Some(u64::from_le_bytes(bytes))
-    };
-    let feed_id = u32::try_from(take_u64(&mut at)?).ok()?;
-    let topic_len = usize::try_from(take_u64(&mut at)?).ok()?;
-    let topic = frame.get(at..at + topic_len)?;
-    at += topic_len;
-    let payload_len = usize::try_from(take_u64(&mut at)?).ok()?;
-    let payload = frame.get(at..at + payload_len)?;
-    at += payload_len;
-    if at != frame.len() {
-        return None;
-    }
-    Some(ReplayEventEntry {
-        feed_id,
-        topic_hex: hex::encode(topic),
-        payload_hex: hex::encode(payload),
-        payload_bytes: payload.len(),
-    })
+#[derive(serde::Deserialize)]
+enum ReplayFrame {
+    Event(u32, Vec<u8>, Vec<u8>),
+    Refused(String),
 }
 
 impl EvalHost for DeskHost<'_> {
@@ -740,9 +721,19 @@ impl EvalHost for DeskHost<'_> {
         }
         if self.event_sink_def.as_ref() == Some(call.def) {
             let frame = call.read_bytes(0).ok_or(PureStop::WorldOperation)?;
-            let entry = decode_replay_event_frame(&frame).ok_or(PureStop::WorldOperation)?;
+            let events = self.events.as_mut().map_err(|_| PureStop::WorldOperation)?;
+            match hirsel_core_ids::encoding::read_fixed(&frame)
+                .map_err(|_| PureStop::WorldOperation)?
+            {
+                ReplayFrame::Event(feed_id, topic, payload) => events.push(ReplayEventEntry {
+                    feed_id,
+                    topic_hex: hex::encode(&topic),
+                    payload_hex: hex::encode(&payload),
+                    payload_bytes: payload.len(),
+                }),
+                ReplayFrame::Refused(why) => self.events = Err(why),
+            }
             let steps = 1u64.saturating_add(frame.len() as u64);
-            self.events.push(entry);
             return Ok((EvalHostResult::Unit, steps));
         }
         let def_name = call.def.to_string();

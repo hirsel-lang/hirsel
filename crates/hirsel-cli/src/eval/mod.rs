@@ -537,7 +537,10 @@ fn execute_at_head(
         None => (0, 0, 0, 0, None, Vec::new(), Vec::new()),
     };
     let (kind, causes, stop, reached) = match outcome.status {
-        EvalStatus::Returned => (0u8, vec![], None, None),
+        EvalStatus::Returned => match &host.events {
+            Ok(_) => (0u8, vec![], None, None),
+            Err(why) => (7, vec![why.clone()], None, None),
+        },
         EvalStatus::OutOfTime => (1, vec![], None, None),
         EvalStatus::Capacity => (2, vec![], None, None),
         EvalStatus::Activations => (3, vec![], None, None),
@@ -585,7 +588,7 @@ fn execute_at_head(
         reply.value = Some(value);
         reply.json = Some(json);
         reply.diff = diff;
-        reply.events = host.events;
+        reply.events = host.events.expect("successful replay");
     }
     reply
 }
@@ -956,38 +959,13 @@ fn plan_eval_replay(
         input,
     )
     .map_err(|err| format!("eval replay planner failed: {err}"))?;
+    use hirsel_core_ids::encoding::read_fixed;
     let bad = || "malformed eval replay reply".to_owned();
-    let mut at = 0usize;
-    let take_str = |at: &mut usize| -> Result<String, String> {
-        let len_bytes: [u8; 8] = reply
-            .get(*at..*at + 8)
-            .ok_or_else(bad)?
-            .try_into()
-            .map_err(|_| bad())?;
-        *at += 8;
-        let len = usize::try_from(u64::from_le_bytes(len_bytes)).map_err(|_| bad())?;
-        let text = std::str::from_utf8(reply.get(*at..*at + len).ok_or_else(bad)?)
-            .map_err(|_| bad())?
-            .to_owned();
-        *at += len;
-        Ok(text)
-    };
-    let status = *reply.first().ok_or_else(bad)?;
-    at += 1;
-    if status == 1 {
-        return Err(take_str(&mut at)?);
+    match reply.split_first() {
+        Some((0, data)) => read_fixed(data).map_err(|_| bad()),
+        Some((1, data)) => Err(read_fixed(data).map_err(|_| bad())?),
+        _ => Err(bad()),
     }
-    if status != 0 {
-        return Err(bad());
-    }
-    let module = take_str(&mut at)?;
-    let wrapper = take_str(&mut at)?;
-    let store_helper = take_str(&mut at)?;
-    let runner_helper = take_str(&mut at)?;
-    if at != reply.len() {
-        return Err(bad());
-    }
-    Ok((module, wrapper, store_helper, runner_helper))
 }
 
 #[cfg(test)]
