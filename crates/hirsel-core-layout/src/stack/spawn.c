@@ -11,7 +11,10 @@ enum { PIDFD_FLAG = 0x1000 }; // Linux CLONE_PIDFD
 #pragma GCC visibility push(hidden)
 struct hs_spawn_plan {
     int fds[5];
-    int parent, terminal, failure;
+    int parent;
+    // Bit 0 selects a terminal. Bits 1..31 hold the resolver fd plus one, or zero.
+    uint32_t options;
+    int failure;
     const char *program;
     const char *const *argv, *const *envp;
 };
@@ -51,19 +54,35 @@ int hs_spawn(const struct hs_spawn_plan *plan, int *pidfd) {
 
     int report = plan->fds[0], fd[5];
     if (plan->failure == STDIO) failed(report, STDIO, EIO);
-    for (int i = 0; i < 5; ++i) {
+    int resolver = (int)(plan->options >> 1) - 1;
+    if (resolver >= 0 && resolver == report) failed(report, STDIO, EINVAL);
+    if (resolver >= 0) check(report, STDIO, hs_child_fcntl(resolver, F_GETFD, 0));
+    if (report <= 2 || (resolver >= 0 && report == 4))
+        report = check(report, STDIO, hs_child_fcntl(report, F_DUPFD_CLOEXEC, resolver >= 0 ? 5 : 3));
+    if (resolver >= 0 && resolver <= 2)
+        resolver = check(report, STDIO, hs_child_fcntl(resolver, F_DUPFD_CLOEXEC, 5));
+    for (int i = 1; i < 5; ++i) {
         fd[i] = plan->fds[i];
         if (fd[i] <= 2)
             fd[i] = check(report, STDIO, hs_child_fcntl(fd[i], F_DUPFD_CLOEXEC, 3));
-        if (i == 0) report = fd[i];
     }
     for (int i = 0; i < 3; ++i)
         check(report, STDIO, hs_child_dup3(fd[i + 2], i, 0));
     if (plan->failure == CWD) failed(report, CWD, EIO);
     check(report, CWD, hs_child_fchdir(fd[1]));
     if (plan->failure == CLOSE) failed(report, CLOSE, EIO);
-    if (report > 3) check(report, CLOSE, hs_child_close_range(3, report - 1, 0));
-    check(report, CLOSE, hs_child_close_range((unsigned)report + 1, UINT32_MAX, 0));
+    unsigned first = report, last = report;
+    if (resolver >= 0) {
+        if (resolver == 4)
+            check(report, CLOSE, hs_child_fcntl(4, F_SETFD, 0));
+        else
+            check(report, CLOSE, hs_child_dup3(resolver, 4, 0));
+        if (report < 4) last = 4;
+        else first = 4;
+    }
+    if (first > 3) check(report, CLOSE, hs_child_close_range(3, first - 1, 0));
+    if (last > first + 1) check(report, CLOSE, hs_child_close_range(first + 1, last - 1, 0));
+    check(report, CLOSE, hs_child_close_range(last + 1, UINT32_MAX, 0));
 
     if (plan->failure == SIGNALS) failed(report, SIGNALS, EIO);
     check(report, SIGNALS, hs_child_setsid());
@@ -79,7 +98,7 @@ int hs_spawn(const struct hs_spawn_plan *plan, int *pidfd) {
     check(report, SIGNALS, hs_child_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
     check(report, SIGNALS, hs_child_prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0));
     if (hs_child_getppid() != plan->parent) failed(report, SIGNALS, ECHILD);
-    if (plan->terminal) {
+    if (plan->options & 1) {
         if (plan->failure == TERMINAL) failed(report, TERMINAL, EIO);
         check(report, TERMINAL, hs_child_ioctl(0, TIOCSCTTY, 0));
     }
