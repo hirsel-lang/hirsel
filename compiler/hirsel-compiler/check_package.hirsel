@@ -574,7 +574,7 @@ fn member_edges(doc: source.hcfg.Document, pairs: List[(String, source.hcfg.Node
         let is_tc = cfg_is(doc, v, source.hcfg.CALL, "Toolchain")
         let is_path = cfg_is(doc, v, source.hcfg.CALL, "Path")
         let is_pub = cfg_is(doc, v, source.hcfg.CALL, "Published")
-        if !is_tc && !is_path && (!is_pub || selected) {
+        if !is_tc && !is_path && !is_pub {
             return Error("expected Path or Toolchain binding")
         }
         let mut kind = EDGE_PATH
@@ -1036,6 +1036,27 @@ pub type MemberInput {
     authority: List[u32]
 }
 
+pub type PublishedArchive: key {
+    id: String,
+    root: String,
+    path: String
+}
+
+pub type VerifiedArchiveUnit {
+    name: String,
+    module: List[String],
+    content: Bytes
+}
+
+pub type VerifiedArchive {
+    id: String,
+    root: String,
+    root_module: String,
+    aliases: List[(String, String)],
+    units: List[VerifiedArchiveUnit],
+    comptime: Comptime
+}
+
 type MemberPlan {
     rows: List[LocalMember],
     packages: List[source.syntax.Package],
@@ -1043,7 +1064,9 @@ type MemberPlan {
     head: u64,
     needs_std: bool,
     tested: bool,
-    authority: List[u32]
+    authority: List[u32],
+    published: List[PublishedArchive],
+    pub_auth: Map[String, u32]
 }
 
 fn is_pkg_v1_kind(data: Bytes, kind: String) -> bool {
@@ -1075,10 +1098,28 @@ fn read_root_manifest(mut files: Map[String, Bytes]) -> Result[RootManifest, Str
     Ok(WorkspaceRoot(workspace_dirs(take data) ?=> |why| "hirsel.hcfg:1: \(why)"))
 }
 
+fn record_published(
+    edge: MemberEdge,
+    mut required: List[PublishedArchive],
+    mut idx: Map[String, u64],
+    mut pub_auth: Map[String, u32],
+) -> Result[(), String] {
+    if let Some(k) = option.copied(map.get(idx, edge.id)) {
+        if required[k].root != edge.root { return Error("conflicting published root") }
+        let prev = option.unwrap_or(option.copied(map.get(pub_auth, edge.id)), 0u32)
+        map.insert(mut pub_auth, clone(edge.id), prev & edge.auth)
+        return Ok(())
+    }
+    map.insert(mut idx, clone(edge.id), list.len(required))
+    map.insert(mut pub_auth, clone(edge.id), edge.auth)
+    list.push(mut required, PublishedArchive(id: clone(edge.id), root: clone(edge.root), path: clone(edge.path)))
+    Ok(())
+}
+
 // The selected closure of the workspace (or single root pkg_v1.Package at `.`).
 // In `test_mode` a member's test edges need `hirsel.test.lock`, checked here when
 // `test_lock` holds, and only `dir`'s tests bind them.
-fn member_plan(take root: RootManifest, mut files: Map[String, Bytes], dir: String, test_mode: bool, test_lock: bool, check_only: bool) -> Result[MemberPlan, String] {
+fn member_plan(take root: RootManifest, mut files: Map[String, Bytes], dir: String, test_mode: bool, test_lock: bool, check_only: bool, allow_published: bool) -> Result[MemberPlan, String] {
     let rows = match take root {
         WorkspaceRoot(take dirs) => workspace_members(dirs, mut files, dir, test_mode, check_only)?,
         PackageRoot(take data) => [
@@ -1107,13 +1148,25 @@ fn member_plan(take root: RootManifest, mut files: Map[String, Bytes], dir: Stri
         list.push(mut seen_auth, false)
     }
     let mut needs_std = false
+    let mut published: List[PublishedArchive] = list.new()
+    let mut pub_idx: Map[String, u64] = map.new()
+    let mut pub_auth: Map[String, u32] = map.new()
     for p in order {
         let row = view rows[p - 2]
         let cfg = member_file(row.dir, "hirsel.hcfg")
         if !check_only && row.restricted { return Error("\(cfg):1: nonempty Path authority in closure") }
-        for edge in row.edges {
-            if edge.kind == EDGE_PUBLISHED { return Error("\(cfg):1: expected Path or Toolchain binding") }
-            if edge.kind == EDGE_TOOLCHAIN {
+        let mut all_edges = clone(row.edges)
+        if p == head + 2 && test_mode {
+            for e in row.test_edges { list.push(mut all_edges, clone(e)) }
+        }
+        for edge in all_edges {
+            if edge.kind == EDGE_PUBLISHED {
+                if !allow_published || string.is_empty(edge.path) {
+                    return Error("\(cfg):1: expected Path or Toolchain binding")
+                }
+                if edge.unsupported_auth { return Error("\(cfg):1: unsupported member capability") }
+                record_published(edge, mut published, mut pub_idx, mut pub_auth) ?=> |why| "\(cfg):1: \(why)"
+            } else if edge.kind == EDGE_TOOLCHAIN {
                 if edge.id != "std@1" { return Error("\(cfg):1: unsupported toolchain binding") }
                 needs_std = true
             } else {
@@ -1127,37 +1180,17 @@ fn member_plan(take root: RootManifest, mut files: Map[String, Bytes], dir: Stri
                 }
             }
         }
-        if p == head + 2 {
-            if test_mode {
-                for edge in row.test_edges {
-                    if edge.kind == EDGE_PUBLISHED { return Error("\(cfg):1: expected Path or Toolchain binding") }
-                    if edge.kind == EDGE_TOOLCHAIN {
-                        if edge.id != "std@1" { return Error("\(cfg):1: unsupported toolchain binding") }
-                        needs_std = true
-                    } else {
-                        if edge.unsupported_auth { return Error("\(cfg):1: unsupported member capability") }
-                        if check_only {
-                            if let Some(j) = map.get(by_id, edge.id) {
-                                let k = j + 2
-                                authority[k] = if seen_auth[k] { authority[k] & edge.auth } else { edge.auth }
-                                seen_auth[k] = true
-                            }
-                        }
-                    }
-                }
-            }
-            break
-        }
+        if p == head + 2 { break }
     }
-    Ok(MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, tested: tested, authority: take authority))
+    Ok(MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, tested: tested, authority: take authority, published: take published, pub_auth: take pub_auth))
 }
 
-/// Plan the next capture from the root manifest alone or from all manifests and the lock.
-pub fn capture_paths(raw: Bytes, dir: String, test_mode: bool) -> Result[String, String] {
+fn plan_capture(raw: Bytes, dir: String, test_mode: bool, allow_published: bool) -> Result[(String, List[PublishedArchive]), String] {
     let mut files = capture_files(raw)?
     let root = read_root_manifest(mut files)?
     let mut paths: List[String] = list.new()
     let mut out = "manifests\nhirsel.lock\n"
+    let mut archives: List[PublishedArchive] = list.new()
     if map.len(files) == 0 {
         match take root {
             WorkspaceRoot(take dirs) => {
@@ -1168,7 +1201,7 @@ pub fn capture_paths(raw: Bytes, dir: String, test_mode: bool) -> Result[String,
             }
         }
     } else {
-        let plan = member_plan(take root, mut files, dir, test_mode, false, true)?
+        let plan = member_plan(take root, mut files, dir, test_mode, false, true, allow_published)?
         if map.len(files) != 0 { return Error("unclaimed captured file") }
         out = if plan.needs_std { "sources std@1\n" } else { "sources\n" }
         if test_mode && plan.tested { list.push(mut paths, "hirsel.test.lock") }
@@ -1179,33 +1212,146 @@ pub fn capture_paths(raw: Bytes, dir: String, test_mode: bool) -> Result[String,
             let head_row = view plan.rows[plan.head]
             for (path, _) in head_row.test_sources { list.push(mut paths, member_file(head_row.dir, path)) }
         }
+        archives = clone(plan.published)
     }
     list.sort_ordered(mut paths)
     for path in paths { string.push(mut out, "\(path)\n") }
-    Ok(take out)
+    Ok((take out, take archives))
+}
+
+/// Plan the next capture from the root manifest alone or from all manifests and the lock.
+pub fn capture_paths(raw: Bytes, dir: String, test_mode: bool) -> Result[String, String] {
+    let (take text, _) = plan_capture(raw, dir, test_mode, false)?
+    Ok(take text)
+}
+
+/// Like `capture_paths`, also returning verified-lock Published Archive dependencies for check-only callers.
+pub fn capture_paths_with_published(raw: Bytes, dir: String, test_mode: bool) -> Result[(String, List[PublishedArchive]), String] {
+    plan_capture(raw, dir, test_mode, true)
+}
+
+/// Return the Published Archive dependencies in the selected closure after validating the lock.
+pub fn published_archives(raw: Bytes, dir: String, test_mode: bool) -> Result[List[PublishedArchive], String] {
+    let (_, take archives) = plan_capture(raw, dir, test_mode, true)?
+    Ok(take archives)
 }
 
 pub fn member_input(raw: Bytes, dir: String, standard: Bytes) -> Result[MemberInput, String] {
-    read_member_input(raw, dir, standard, false, false)
+    read_member_input(raw, dir, standard, false, false, false, list.new())
 }
 
 pub fn member_check_input(raw: Bytes, dir: String, standard: Bytes) -> Result[MemberInput, String] {
-    read_member_input(raw, dir, standard, false, true)
+    read_member_input(raw, dir, standard, false, true, false, list.new())
+}
+
+pub fn member_check_input_with_published(raw: Bytes, dir: String, standard: Bytes, published: List[VerifiedArchive]) -> Result[MemberInput, String] {
+    read_member_input(raw, dir, standard, false, true, true, published)
 }
 
 pub fn member_test_input(raw: Bytes, dir: String, standard: Bytes) -> Result[MemberInput, String] {
-    read_member_input(raw, dir, standard, true, false)
+    read_member_input(raw, dir, standard, true, false, false, list.new())
 }
 
 pub fn member_test_list_input(raw: Bytes, dir: String, standard: Bytes) -> Result[MemberInput, String] {
-    read_member_input(raw, dir, standard, true, true)
+    read_member_input(raw, dir, standard, true, true, false, list.new())
 }
 
-fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool, check_only: bool) -> Result[MemberInput, String] {
+fn attach_published(
+    rows: List[LocalMember], order: List[u64], head: u64, test_mode: bool,
+    required: List[PublishedArchive], pub_auth: Map[String, u32],
+    supplied: List[VerifiedArchive],
+    mut packages: List[source.syntax.Package], mut comptime: List[Comptime],
+    mut authority: List[u32], mut units: List[source.syntax.Unit],
+    mut text: Bytes, mut needs_std: bool,
+) -> Result[(), String] {
+    if list.is_empty(required) && list.is_empty(supplied) { return Ok(()) }
+    let mut by_id: Map[String, u64] = map.new()
+    for k in 0u64 .. list.len(supplied) {
+        if option.is_some(map.get(by_id, supplied[k].id)) { return Error("duplicate published archive") }
+        map.insert(mut by_id, clone(supplied[k].id), k)
+    }
+    let n = list.len(supplied)
+    let mut state: List[u8] = list.new()
+    list.fill(mut state, n, 0u8)
+    for req in required {
+        let Some(k) = option.copied(map.get(by_id, req.id)) else {
+            return Error("missing verified published archive \(req.id)")
+        }
+        if supplied[k].root != req.root { return Error("published archive root mismatch for \(req.id)") }
+        if state[k] != 0 { continue }
+        let mut stack: List[(u64, u64)] = [(k, 0)]
+        while let Some((i, ei)) = list.pop(mut stack) {
+            state[i] = 1
+            if ei == list.len(supplied[i].aliases) {
+                state[i] = 2
+            } else {
+                let target = view supplied[i].aliases[ei].1
+                list.push(mut stack, (i, ei + 1))
+                if target == "std@1" {
+                    needs_std = true
+                } else {
+                    let Some(j) = option.copied(map.get(by_id, target)) else {
+                        return Error("missing published dependency \(target)")
+                    }
+                    if state[j] == 1 { return Error("member dependency cycle") }
+                    if state[j] == 0 { list.push(mut stack, (j, 0)) }
+                }
+            }
+        }
+    }
+    for k in 0u64 .. n {
+        if state[k] == 0 { return Error("unused published archive \(supplied[k].id)") }
+    }
+    let base = list.len(packages)
+    for k in 0u64 .. n {
+        let a = view supplied[k]
+        let mut aliases: List[source.syntax.Binding] = list.new()
+        for (alias, target) in a.aliases {
+            let pkg: u32 = if target == "std@1" { STD_PACKAGE } else { int.narrow(base + option.unwrap(option.copied(map.get(by_id, target)))) }
+            list.push(mut aliases, source.syntax.Binding(alias: clone(alias), package: pkg))
+        }
+        list.push(mut packages, source.syntax.Package(id: clone(a.id), root: clone(a.root_module), aliases: take aliases))
+        list.push(mut comptime, a.comptime)
+        list.push(mut authority, option.unwrap_or(option.copied(map.get(pub_auth, a.id)), 0u32))
+        for u in a.units {
+            list.push(mut units, source.syntax.Unit(
+                name: clone(u.name), package: int.narrow(base + k), module: clone(u.module),
+                start: list.len(text), len: list.len(u.content),
+            ))
+            list.append(mut text, u.content)
+        }
+    }
+    for p in order {
+        let row = view rows[p - 2]
+        for e in row.edges {
+            if e.kind == EDGE_PUBLISHED {
+                let pkg: u32 = int.narrow(base + option.unwrap(option.copied(map.get(by_id, e.id))))
+                list.push(mut packages[p].aliases, source.syntax.Binding(alias: clone(e.alias), package: pkg))
+            }
+        }
+        if p == head + 2 {
+            if test_mode {
+                for e in row.test_edges {
+                    if e.kind == EDGE_PUBLISHED {
+                        let pkg: u32 = int.narrow(base + option.unwrap(option.copied(map.get(by_id, e.id))))
+                        list.push(mut packages[p].aliases, source.syntax.Binding(alias: clone(e.alias), package: pkg))
+                    }
+                }
+            }
+            break
+        }
+    }
+    Ok(())
+}
+
+fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool, check_only: bool, allow_published: bool, supplied: List[VerifiedArchive]) -> Result[MemberInput, String] {
     let mut files = capture_files(raw)?
     let root = read_root_manifest(mut files)?
-    let MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, authority: take authority, ..) =
-        member_plan(take root, mut files, dir, test_mode, test_mode, check_only)?
+    let MemberPlan(rows: take rows, packages: take base_packages, order: take order, head: head, needs_std: init_std, authority: take base_authority, published: take required, pub_auth: take pub_auth, ..) =
+        member_plan(take root, mut files, dir, test_mode, test_mode, check_only, allow_published)?
+    let mut packages = take base_packages
+    let mut authority = take base_authority
+    let mut needs_std = init_std
     let (module, function, streams, root_limit) = if test_mode {
         let empty: List[String] = list.new()
         (take empty, string.new(), rows[head].test_streams, rows[head].test_root_limit)
@@ -1242,12 +1388,13 @@ fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool, 
         if p == head + 2 { active = false }
     }
     if map.len(files) != 0 { return Error("unclaimed captured file") }
+    let mut comptime: List[Comptime] = [default_comptime(), default_comptime()]
+    for row in rows { list.push(mut comptime, row.comptime) }
+    attach_published(rows, order, head, test_mode, required, pub_auth, supplied, mut packages, mut comptime, mut authority, mut units, mut text, mut needs_std)?
     if needs_std {
         if list.is_empty(standard) { return Error("missing frozen std@1") }
         standard_units(standard, packages, mut units, mut text)?
     } else if !list.is_empty(standard) { return Error("unused frozen std@1") }
-    let mut comptime: List[Comptime] = [default_comptime(), default_comptime()]
-    for row in rows { list.push(mut comptime, row.comptime) }
     Ok(MemberInput(
         root_limit: root_limit, comptime: take comptime, frozen_std: needs_std,
         text: take text, units: take units, packages: take packages,
@@ -1513,9 +1660,10 @@ const CLOCK_USE: u32 = 128
 const CLOCK_PROVIDER: u32 = 256
 
 fn memory_handle_call(m: source.syntax.Module, e: u32) -> bool {
-    let source.syntax.Call(callee: mut f, ..) = source.syntax.expr(m, source.syntax.ExprId(index: e)) else {
+    let source.syntax.Call(callee: f0, ..) = source.syntax.expr(m, source.syntax.ExprId(index: e)) else {
         return false
     }
+    let mut f = f0
     if let source.syntax.Explicit(callee: inner, ..) = source.syntax.expr(m, f) { f = inner }
     let source.syntax.Field(base: b, ..) = source.syntax.expr(m, f) else { return false }
     let q = match source.syntax.expr(m, b) {
