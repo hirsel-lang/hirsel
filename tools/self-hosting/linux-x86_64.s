@@ -2915,3 +2915,320 @@
     mov edi, 103
     mov eax, 231
     syscall
+
+# host_random(buf): fill buf.data[0..buf.cap] via getrandom and set buf.len = buf.cap.
+# Caller enforces cap > 0 before calling. Returns status 5 on OS failure.
+.section .text.host_random,"ax"
+    mov r8, rdi
+    mov r9, [r8]
+    mov r10, [r8+16]
+    xor r12d, r12d
+.Lrand_loop:
+    mov rdi, r9
+    add rdi, r12
+    mov rsi, r10
+    sub rsi, r12
+    xor edx, edx
+    mov eax, 318                      # getrandom
+    syscall
+    cmp rax, -4                       # EINTR
+    je .Lrand_loop
+    test rax, rax
+    jle .Lrand_err
+    add r12, rax
+    cmp r12, r10
+    jb .Lrand_loop
+    mov [r8+8], r10
+    xor eax, eax
+    finish
+.Lrand_err:
+    xor eax, eax
+    mov edx, 5
+    ret
+
+# dir_windows_backed(dir_handle, out_buf, tag_hdr):
+# - When tag_hdr != 0: readlink("/run/wsl/virtiofs/<tag>", out_buf, 4096), returning byte count or 0.
+# - When tag_hdr == 0: fstatfs(fd); returns -errno on failure, 0 on ext4/xfs/tmpfs fast path or
+#   missing procfs/mountinfo match, or the matching /proc/self/mountinfo line length (> 0) in out_buf.
+.section .text.dir_windows_backed,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4800
+    test rdx, rdx
+    jz .Lwsl_stat
+    # readlink("/run/wsl/virtiofs/<tag>", out_buf, 4096)
+    mov r13, rsi
+    mov r8, [rdx]
+    mov r9, [rdx+8]
+    test r9, r9
+    jz .Lwsl_zero
+    cmp r9, 128
+    ja .Lwsl_zero
+    movabs rax, 0x6c73772f6e75722f    # "/run/wsl"
+    mov [rbp-192], rax
+    movabs rax, 0x666f69747269762f    # "/virtiof"
+    mov [rbp-184], rax
+    mov eax, 115                      # 's'
+    mov [rbp-176], al
+    mov eax, 47                       # '/'
+    mov [rbp-175], al
+    lea rdi, [rbp-174]
+    mov rsi, r8
+    mov rcx, r9
+.Lwsl_tag_copy:
+    movzx eax, BYTE PTR [rsi]
+    test eax, eax
+    jz .Lwsl_zero
+    cmp eax, 47
+    je .Lwsl_zero
+    mov [rdi], al
+    add rsi, 1
+    add rdi, 1
+    sub rcx, 1
+    jnz .Lwsl_tag_copy
+    xor eax, eax
+    mov [rdi], al
+    mov rdi, -100                     # AT_FDCWD
+    lea rsi, [rbp-192]
+    mov rdx, r13
+    mov r10d, 4096
+    mov eax, 267                      # readlinkat
+    syscall
+    test rax, rax
+    jle .Lwsl_zero
+    leave
+    finish
+.Lwsl_stat:
+    mov r12d, edi
+    mov r13, rsi
+    mov edi, r12d
+    lea rsi, [rbp-128]
+    mov eax, 138                      # fstatfs
+    syscall
+    test rax, rax
+    js .Lwsl_ret
+    mov rax, [rbp-128]                # f_type
+    mov ecx, 0xef53                   # EXT4_SUPER_MAGIC
+    cmp rax, rcx
+    je .Lwsl_zero
+    mov ecx, 0x58465342               # XFS_SUPER_MAGIC
+    cmp rax, rcx
+    je .Lwsl_zero
+    mov ecx, 0x01021994               # TMPFS_MAGIC
+    cmp rax, rcx
+    je .Lwsl_zero
+    # Open /proc/self/fdinfo/<fd>
+    movabs rax, 0x65732f636f72702f    # "/proc/se"
+    mov [rbp-192], rax
+    movabs rax, 0x666e6964662f666c    # "lf/fdinf"
+    mov [rbp-184], rax
+    mov eax, 111                      # 'o'
+    mov [rbp-176], al
+    mov eax, 47                       # '/'
+    mov [rbp-175], al
+    mov eax, r12d
+    lea rsi, [rbp-160]
+    mov ecx, 10
+.Lwsl_digits:
+    xor edx, edx
+    div rcx
+    add edx, 48
+    mov [rsi], dl
+    add rsi, 1
+    test rax, rax
+    jnz .Lwsl_digits
+    lea rdi, [rbp-174]
+    lea r11, [rbp-160]
+.Lwsl_copy_fd:
+    sub rsi, 1
+    movzx eax, BYTE PTR [rsi]
+    mov [rdi], al
+    add rdi, 1
+    cmp rsi, r11
+    jne .Lwsl_copy_fd
+    xor eax, eax
+    mov [rdi], al
+    mov rdi, -100
+    lea rsi, [rbp-192]
+    mov edx, 0x80000                  # O_RDONLY | O_CLOEXEC
+    xor r10d, r10d
+    mov eax, 257                      # openat
+    syscall
+    test rax, rax
+    js .Lwsl_zero
+    mov r12, rax
+    mov edi, r12d
+    lea rsi, [rbp-704]
+    mov edx, 511
+    xor eax, eax                      # read
+    syscall
+    mov r14, rax
+    mov edi, r12d
+    mov eax, 3                        # close
+    syscall
+    test r14, r14
+    jle .Lwsl_zero
+    # Find "mnt_id:" at start of a line in fdinfo buffer
+    lea r8, [rbp-704]
+    mov r9, r8
+    add r9, r14
+.Lwsl_fdi_line:
+    mov rax, r9
+    sub rax, r8
+    cmp rax, 7
+    jb .Lwsl_zero
+    mov eax, DWORD PTR [r8]
+    mov ecx, 0x5f746e6d               # "mnt_"
+    cmp eax, ecx
+    jne .Lwsl_fdi_skip
+    movzx eax, BYTE PTR [r8+4]
+    cmp eax, 105                      # 'i'
+    jne .Lwsl_fdi_skip
+    movzx eax, BYTE PTR [r8+5]
+    cmp eax, 100                      # 'd'
+    jne .Lwsl_fdi_skip
+    movzx eax, BYTE PTR [r8+6]
+    cmp eax, 58                       # ':'
+    je .Lwsl_fdi_found
+.Lwsl_fdi_skip:
+    cmp r8, r9
+    jae .Lwsl_zero
+    movzx eax, BYTE PTR [r8]
+    add r8, 1
+    cmp eax, 10
+    jne .Lwsl_fdi_skip
+    jmp .Lwsl_fdi_line
+.Lwsl_fdi_found:
+    add r8, 7
+.Lwsl_fdi_ws:
+    cmp r8, r9
+    jae .Lwsl_zero
+    movzx eax, BYTE PTR [r8]
+    cmp eax, 32
+    je .Lwsl_fdi_ws_next
+    cmp eax, 9
+    jne .Lwsl_fdi_id
+.Lwsl_fdi_ws_next:
+    add r8, 1
+    jmp .Lwsl_fdi_ws
+.Lwsl_fdi_id:
+    mov r14, r8                       # id_ptr
+.Lwsl_fdi_id_end:
+    cmp r8, r9
+    jae .Lwsl_fdi_id_done
+    movzx eax, BYTE PTR [r8]
+    cmp eax, 32
+    jbe .Lwsl_fdi_id_done
+    add r8, 1
+    jmp .Lwsl_fdi_id_end
+.Lwsl_fdi_id_done:
+    mov r15, r8
+    sub r15, r14                      # id_len
+    test r15, r15
+    jz .Lwsl_zero
+    # Open /proc/self/mountinfo
+    movabs rax, 0x65732f636f72702f    # "/proc/se"
+    mov [rbp-192], rax
+    movabs rax, 0x746e756f6d2f666c    # "lf/mount"
+    mov [rbp-184], rax
+    movabs rax, 0x000000006f666e69    # "info\0"
+    mov [rbp-176], rax
+    mov rdi, -100
+    lea rsi, [rbp-192]
+    mov edx, 0x80000
+    xor r10d, r10d
+    mov eax, 257
+    syscall
+    test rax, rax
+    js .Lwsl_zero
+    mov r12, rax
+    xor ebx, ebx                      # out_buf line len
+.Lwsl_mi_read:
+    mov edi, r12d
+    lea rsi, [rbp-4800]
+    mov edx, 4096
+    xor eax, eax                      # read
+    syscall
+    test rax, rax
+    js .Lwsl_mi_close_zero
+    jz .Lwsl_mi_eof
+    lea r8, [rbp-4800]
+    mov r9, r8
+    add r9, rax
+.Lwsl_mi_byte:
+    cmp r8, r9
+    jae .Lwsl_mi_read
+    movzx eax, BYTE PTR [r8]
+    add r8, 1
+    cmp eax, 10
+    je .Lwsl_mi_check
+    cmp rbx, 4096
+    jae .Lwsl_mi_byte
+    mov rcx, r13
+    add rcx, rbx
+    mov [rcx], al
+    add rbx, 1
+    jmp .Lwsl_mi_byte
+.Lwsl_mi_check:
+    cmp rbx, r15
+    jbe .Lwsl_mi_reset
+    mov rcx, r13
+    add rcx, r15
+    movzx eax, BYTE PTR [rcx]
+    cmp eax, 32
+    jne .Lwsl_mi_reset
+    xor ecx, ecx
+.Lwsl_mi_cmp:
+    cmp rcx, r15
+    jae .Lwsl_mi_match
+    mov r10, r13
+    add r10, rcx
+    movzx eax, BYTE PTR [r10]
+    mov r11, r14
+    add r11, rcx
+    movzx edx, BYTE PTR [r11]
+    cmp eax, edx
+    jne .Lwsl_mi_reset
+    add rcx, 1
+    jmp .Lwsl_mi_cmp
+.Lwsl_mi_reset:
+    xor ebx, ebx
+    jmp .Lwsl_mi_byte
+.Lwsl_mi_eof:
+    cmp rbx, r15
+    jbe .Lwsl_mi_close_zero
+    mov rcx, r13
+    add rcx, r15
+    movzx eax, BYTE PTR [rcx]
+    cmp eax, 32
+    jne .Lwsl_mi_close_zero
+    xor ecx, ecx
+.Lwsl_mi_eof_cmp:
+    cmp rcx, r15
+    jae .Lwsl_mi_match
+    mov r10, r13
+    add r10, rcx
+    movzx eax, BYTE PTR [r10]
+    mov r11, r14
+    add r11, rcx
+    movzx edx, BYTE PTR [r11]
+    cmp eax, edx
+    jne .Lwsl_mi_close_zero
+    add rcx, 1
+    jmp .Lwsl_mi_eof_cmp
+.Lwsl_mi_match:
+    mov edi, r12d
+    mov eax, 3
+    syscall
+    mov rax, rbx
+    leave
+    finish
+.Lwsl_mi_close_zero:
+    mov edi, r12d
+    mov eax, 3
+    syscall
+.Lwsl_zero:
+    xor eax, eax
+.Lwsl_ret:
+    leave
+    finish

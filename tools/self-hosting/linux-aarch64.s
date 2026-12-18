@@ -1323,3 +1323,296 @@
     str x9, [x19, #8]
 .Lusw_ok:
     finish
+
+.section .text.host_random,"ax"
+    mov x19, x0
+    ldr x20, [x19]
+    ldr x21, [x19, #16]
+    mov x22, #0
+.Lrand_loop:
+    add x0, x20, x22
+    sub x1, x21, x22
+    mov x2, #0
+    mov x8, #278                     // getrandom
+    svc #0
+    cmn x0, #4                       // EINTR
+    b.eq .Lrand_loop
+    cmp x0, #0
+    b.le .Lrand_err
+    add x22, x22, x0
+    cmp x22, x21
+    b.lo .Lrand_loop
+    str x21, [x19, #8]
+    mov x0, #0
+    finish
+.Lrand_err:
+    mov x0, #0
+    mov x1, #5
+    ret
+
+.section .text.dir_windows_backed,"ax"
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    sub sp, sp, #4096
+    sub sp, sp, #704
+    cbz x2, .Lwsl_stat
+    // readlinkat(AT_FDCWD, "/run/wsl/virtiofs/<tag>", out_buf, 4096)
+    mov x20, x1
+    ldp x9, x10, [x2]
+    cbz x10, .Lwsl_zero
+    cmp x10, #128
+    b.hi .Lwsl_zero
+    add x11, sp, #64
+    movz x12, #0x722f
+    movk x12, #0x6e75, lsl #16
+    movk x12, #0x772f, lsl #32
+    movk x12, #0x6c73, lsl #48
+    str x12, [x11]
+    movz x12, #0x762f
+    movk x12, #0x7269, lsl #16
+    movk x12, #0x6974, lsl #32
+    movk x12, #0x666f, lsl #48
+    str x12, [x11, #8]
+    movz w12, #0x2f73
+    strh w12, [x11, #16]
+    add x13, x11, #18
+    mov x14, x9
+    mov x15, x10
+.Lwsl_tag_copy:
+    ldrb w16, [x14], #1
+    cbz w16, .Lwsl_zero
+    cmp w16, #47
+    b.eq .Lwsl_zero
+    strb w16, [x13], #1
+    subs x15, x15, #1
+    b.ne .Lwsl_tag_copy
+    strb wzr, [x13]
+    mov x0, #-100
+    mov x1, x11
+    mov x2, x20
+    mov x3, #4096
+    mov x8, #78                      // readlinkat
+    svc #0
+    cmp x0, #0
+    b.le .Lwsl_zero
+    b .Lwsl_ret
+.Lwsl_stat:
+    mov w19, w0
+    mov x20, x1
+    mov w0, w19
+    add x1, sp, #256
+    mov x8, #44                      // fstatfs
+    svc #0
+    tbnz x0, #63, .Lwsl_ret
+    ldr x9, [sp, #256]
+    movz x10, #0xef53
+    cmp x9, x10
+    b.eq .Lwsl_zero
+    movz x10, #0x5342
+    movk x10, #0x5846, lsl #16
+    cmp x9, x10
+    b.eq .Lwsl_zero
+    movz x10, #0x1994
+    movk x10, #0x0102, lsl #16
+    cmp x9, x10
+    b.eq .Lwsl_zero
+    // Open /proc/self/fdinfo/<fd>
+    add x11, sp, #64
+    movz x12, #0x702f
+    movk x12, #0x6f72, lsl #16
+    movk x12, #0x2f63, lsl #32
+    movk x12, #0x6573, lsl #48
+    str x12, [x11]
+    movz x12, #0x666c
+    movk x12, #0x662f, lsl #16
+    movk x12, #0x6964, lsl #32
+    movk x12, #0x666e, lsl #48
+    str x12, [x11, #8]
+    movz w12, #0x2f6f
+    strh w12, [x11, #16]
+    mov w12, w19
+    add x13, sp, #32
+    mov x14, #10
+.Lwsl_digits:
+    udiv x15, x12, x14
+    msub x16, x15, x14, x12
+    add w16, w16, #48
+    strb w16, [x13], #1
+    mov x12, x15
+    cbnz x12, .Lwsl_digits
+    add x14, x11, #18
+    add x15, sp, #32
+.Lwsl_copy_fd:
+    ldrb w16, [x13, #-1]!
+    strb w16, [x14], #1
+    cmp x13, x15
+    b.ne .Lwsl_copy_fd
+    strb wzr, [x14]
+    mov x0, #-100
+    mov x1, x11
+    mov x2, #0x80000
+    mov x3, #0
+    mov x8, #56                      // openat
+    svc #0
+    tbnz x0, #63, .Lwsl_zero
+    mov x19, x0
+    mov x0, x19
+    add x1, sp, #384
+    mov x2, #319
+    mov x8, #63                      // read
+    svc #0
+    mov x21, x0
+    mov x0, x19
+    mov x8, #57                      // close
+    svc #0
+    cmp x21, #0
+    b.le .Lwsl_zero
+    add x9, sp, #384
+    add x10, x9, x21
+.Lwsl_fdi_line:
+    sub x11, x10, x9
+    cmp x11, #7
+    b.lo .Lwsl_zero
+    ldr w12, [x9]
+    movz w13, #0x6e6d
+    movk w13, #0x5f74, lsl #16
+    cmp w12, w13
+    b.ne .Lwsl_fdi_skip
+    ldrb w12, [x9, #4]
+    cmp w12, #105
+    b.ne .Lwsl_fdi_skip
+    ldrb w12, [x9, #5]
+    cmp w12, #100
+    b.ne .Lwsl_fdi_skip
+    ldrb w12, [x9, #6]
+    cmp w12, #58
+    b.eq .Lwsl_fdi_found
+.Lwsl_fdi_skip:
+    cmp x9, x10
+    b.hs .Lwsl_zero
+    ldrb w12, [x9], #1
+    cmp w12, #10
+    b.ne .Lwsl_fdi_skip
+    b .Lwsl_fdi_line
+.Lwsl_fdi_found:
+    add x9, x9, #7
+.Lwsl_fdi_ws:
+    cmp x9, x10
+    b.hs .Lwsl_zero
+    ldrb w12, [x9]
+    cmp w12, #32
+    b.eq .Lwsl_fdi_ws_next
+    cmp w12, #9
+    b.ne .Lwsl_fdi_id
+.Lwsl_fdi_ws_next:
+    add x9, x9, #1
+    b .Lwsl_fdi_ws
+.Lwsl_fdi_id:
+    mov x21, x9                      // id_ptr
+.Lwsl_fdi_id_end:
+    cmp x9, x10
+    b.hs .Lwsl_fdi_id_done
+    ldrb w12, [x9]
+    cmp w12, #32
+    b.ls .Lwsl_fdi_id_done
+    add x9, x9, #1
+    b .Lwsl_fdi_id_end
+.Lwsl_fdi_id_done:
+    sub x22, x9, x21                 // id_len
+    cbz x22, .Lwsl_zero
+    // Open /proc/self/mountinfo
+    add x11, sp, #64
+    movz x12, #0x702f
+    movk x12, #0x6f72, lsl #16
+    movk x12, #0x2f63, lsl #32
+    movk x12, #0x6573, lsl #48
+    str x12, [x11]
+    movz x12, #0x666c
+    movk x12, #0x6d2f, lsl #16
+    movk x12, #0x756f, lsl #32
+    movk x12, #0x746e, lsl #48
+    str x12, [x11, #8]
+    movz x12, #0x6e69
+    movk x12, #0x6f66, lsl #16
+    str x12, [x11, #16]
+    mov x0, #-100
+    mov x1, x11
+    mov x2, #0x80000
+    mov x3, #0
+    mov x8, #56
+    svc #0
+    tbnz x0, #63, .Lwsl_zero
+    mov x19, x0
+    mov x23, #0
+.Lwsl_mi_read:
+    mov x0, x19
+    add x1, sp, #704
+    mov x2, #4096
+    mov x8, #63
+    svc #0
+    tbnz x0, #63, .Lwsl_mi_close_zero
+    cbz x0, .Lwsl_mi_eof
+    add x9, sp, #704
+    add x10, x9, x0
+.Lwsl_mi_byte:
+    cmp x9, x10
+    b.hs .Lwsl_mi_read
+    ldrb w12, [x9], #1
+    cmp w12, #10
+    b.eq .Lwsl_mi_check
+    cmp x23, #4096
+    b.hs .Lwsl_mi_byte
+    strb w12, [x20, x23]
+    add x23, x23, #1
+    b .Lwsl_mi_byte
+.Lwsl_mi_check:
+    cmp x23, x22
+    b.ls .Lwsl_mi_reset
+    ldrb w12, [x20, x22]
+    cmp w12, #32
+    b.ne .Lwsl_mi_reset
+    mov x13, #0
+.Lwsl_mi_cmp:
+    cmp x13, x22
+    b.hs .Lwsl_mi_match
+    ldrb w14, [x20, x13]
+    ldrb w15, [x21, x13]
+    cmp w14, w15
+    b.ne .Lwsl_mi_reset
+    add x13, x13, #1
+    b .Lwsl_mi_cmp
+.Lwsl_mi_reset:
+    mov x23, #0
+    b .Lwsl_mi_byte
+.Lwsl_mi_eof:
+    cmp x23, x22
+    b.ls .Lwsl_mi_close_zero
+    ldrb w12, [x20, x22]
+    cmp w12, #32
+    b.ne .Lwsl_mi_close_zero
+    mov x13, #0
+.Lwsl_mi_eof_cmp:
+    cmp x13, x22
+    b.hs .Lwsl_mi_match
+    ldrb w14, [x20, x13]
+    ldrb w15, [x21, x13]
+    cmp w14, w15
+    b.ne .Lwsl_mi_close_zero
+    add x13, x13, #1
+    b .Lwsl_mi_eof_cmp
+.Lwsl_mi_match:
+    mov x0, x19
+    mov x8, #57
+    svc #0
+    mov x0, x23
+    b .Lwsl_ret
+.Lwsl_mi_close_zero:
+    mov x0, x19
+    mov x8, #57
+    svc #0
+.Lwsl_zero:
+    mov x0, #0
+.Lwsl_ret:
+    mov sp, x29
+    ldp x29, x30, [sp], #16
+    finish

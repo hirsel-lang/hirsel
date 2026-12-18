@@ -1228,3 +1228,53 @@
 .section .text.static_base,"ax"
     load_static x0
     finish
+
+.section .text.host_random,"ax"
+    stp x29, x30, [sp, #-16]!
+    mov x19, x0
+    ldr x20, [x19]
+    ldr x21, [x19, #16]
+    mov x22, #0
+.Lrand_loop:
+    sub x1, x21, x22
+    cmp x1, #256
+    b.ls .Lrand_chunk
+    mov x1, #256
+.Lrand_chunk:
+    mov x23, x1
+    add x0, x20, x22
+    bl getentropy
+    cbnz w0, .Lrand_err
+    add x22, x22, x23
+    cmp x22, x21
+    b.lo .Lrand_loop
+    str x21, [x19, #8]
+    mov x0, #0
+    ldp x29, x30, [sp], #16
+    finish
+.Lrand_err:
+    mov x0, #0
+    mov x1, #5
+    ldp x29, x30, [sp], #16
+    ret
+
+// macOS has no WSL; validate the descriptor with fstat and return 0 (false) or -errno.
+.section .text.dir_windows_backed,"ax"
+    stp x29, x30, [sp, #-16]!
+    sub sp, sp, #160
+    cbnz x2, .Lwsl_false
+    mov w0, w0
+    mov x1, sp
+    bl fstat
+    cbz w0, .Lwsl_false
+    bl __error
+    ldr w9, [x0]
+    neg x0, x9
+    add sp, sp, #160
+    ldp x29, x30, [sp], #16
+    finish
+.Lwsl_false:
+    mov x0, #0
+    add sp, sp, #160
+    ldp x29, x30, [sp], #16
+    finish
