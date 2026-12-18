@@ -106,7 +106,7 @@ package root. The profiler includes a snippet only when the file's content
 digest matches the build. Unavailable or stale sources leave the logical
 site in the profile. Attach prints a single count of those sites.
 
-`tools/prof-image/hprof_format.hirsel` defines the 13 typed sections and their
+`core/hosts/prof_image/hprof_format.hirsel` defines the 13 typed sections and their
 record layouts: `run_meta` (1), `mapping` (2), `thread` (3), `function` (4),
 `frame` (5), `callsite` (6), `cpu_sample` (7), `source_snippet` (8),
 `fn_cpu_summary` and `line_cpu_summary` (9), `codegen_remark` (10),

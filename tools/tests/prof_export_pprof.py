@@ -1,5 +1,6 @@
 """Byte-exact parity and refusal checks for the checked Hirsel `prof-image export-pprof` reader."""
 
+import argparse
 import pathlib
 import sqlite3
 import struct
@@ -259,10 +260,19 @@ def _base_meta(duration_ns: int, samples_total: int) -> list[tuple[str, str, boo
 
 
 def main() -> None:
-    binary, digest = prof_image.build(ROOT)
-    print(f"prof-image {digest[:12]}")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=pathlib.Path, help="pre-materialized prof-image executable")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="hirsel-pprof-parity-") as tmp:
         d = pathlib.Path(tmp)
+        if args.binary is not None:
+            binary = args.binary
+            digest = "provided"
+        else:
+            binary = d / "prof-image"
+            built = prof_image.build(ROOT, materialize=binary)
+            digest = built.digest[:12]
+        print(f"prof-image {digest}")
 
         # Case 1: exact pprof.rs unit test fixture (ordered inline frames sharing one Location)
         m1 = _base_meta(25, 1)

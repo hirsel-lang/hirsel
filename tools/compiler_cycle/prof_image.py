@@ -1,18 +1,15 @@
-"""Build and cache the checked Hirsel native image/debug reader outside Buck."""
+"""Build and cache the checked Hirsel native image/debug reader via NativeBuildCache (no Buck)."""
 
 import argparse
-import hashlib
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-from .cache import cache_root
+from .build_cache import BuildResult, ComponentSpec, NativeBuildCache
 from .development import open_development
 from .errors import Refused
 from .producer import fresh_layout
-from tools.lib.atomic import atomic_write_bytes
-from tools.lib.hashutil import sha256_bytes, sha256_file
 
 ROOT = Path(__file__).resolve().parents[2]
 STD_UNITS = (
@@ -43,91 +40,54 @@ STD_UNITS = (
     ("std.io", "core/std/io.hirsel"),
 )
 PROF_IMAGE_UNITS = (
-    ("zlib_inflate", "tools/prof-image/zlib_inflate.hirsel"),
-    ("bytes_io", "tools/prof-image/bytes_io.hirsel"),
-    ("demangle", "tools/prof-image/demangle.hirsel"),
-    ("object", "tools/prof-image/object.hirsel"),
-    ("dwarf_line", "tools/prof-image/dwarf_line.hirsel"),
-    ("dwarf_info", "tools/prof-image/dwarf_info.hirsel"),
-    ("cfi", "tools/prof-image/cfi.hirsel"),
-    ("image", "tools/prof-image/image.hirsel"),
-    ("panic_trace", "tools/prof-image/panic_trace.hirsel"),
-    ("record", "tools/prof-image/record.hirsel"),
-    ("procfs", "tools/prof-image/procfs.hirsel"),
-    ("perf_policy", "tools/prof-image/perf_policy.hirsel"),
-    ("hprof_format", "tools/prof-image/hprof_format.hirsel"),
-    ("prof_import", "tools/prof-image/prof_import.hirsel"),
-    ("prof_export", "tools/prof-image/prof_export.hirsel"),
-    ("prof_query_joins", "tools/prof-image/prof_query_joins.hirsel"),
-    ("prof_query", "tools/prof-image/prof_query.hirsel"),
-    ("main", "tools/prof-image/main.hirsel"),
+    ("zlib_inflate", "core/hosts/prof_image/zlib_inflate.hirsel"),
+    ("bytes_io", "core/hosts/prof_image/bytes_io.hirsel"),
+    ("demangle", "core/hosts/prof_image/demangle.hirsel"),
+    ("object", "core/hosts/prof_image/object.hirsel"),
+    ("dwarf_line", "core/hosts/prof_image/dwarf_line.hirsel"),
+    ("dwarf_info", "core/hosts/prof_image/dwarf_info.hirsel"),
+    ("cfi", "core/hosts/prof_image/cfi.hirsel"),
+    ("image", "core/hosts/prof_image/image.hirsel"),
+    ("panic_trace", "core/hosts/prof_image/panic_trace.hirsel"),
+    ("record", "core/hosts/prof_image/record.hirsel"),
+    ("procfs", "core/hosts/prof_image/procfs.hirsel"),
+    ("perf_policy", "core/hosts/prof_image/perf_policy.hirsel"),
+    ("hprof_format", "core/hosts/prof_image/hprof_format.hirsel"),
+    ("prof_import", "core/hosts/prof_image/prof_import.hirsel"),
+    ("prof_export", "core/hosts/prof_image/prof_export.hirsel"),
+    ("prof_query_joins", "core/hosts/prof_image/prof_query_joins.hirsel"),
+    ("prof_query", "core/hosts/prof_image/prof_query.hirsel"),
+    ("main", "core/hosts/prof_image/main.hirsel"),
 )
 GRANT_FLAGS = ("--grant", "ReadOnlyDir=.")
 
 
-def read_units(root: Path = ROOT) -> list[tuple[str, bytes]]:
-    return [(module, (root / rel).read_bytes()) for module, rel in (*STD_UNITS, *PROF_IMAGE_UNITS)]
+def component_spec(root: Path = ROOT) -> ComponentSpec:
+    return ComponentSpec(
+        name="prof-image",
+        units=tuple((module, root / rel) for module, rel in (*STD_UNITS, *PROF_IMAGE_UNITS)),
+        flags=GRANT_FLAGS,
+    )
 
 
-def input_digest(producer_sha256: str, units: list[tuple[str, bytes]]) -> str:
-    h = hashlib.sha256()
-    h.update(b"hirsel.prof-image.v1\0")
-    h.update(producer_sha256.encode("ascii"))
-    for flag in GRANT_FLAGS:
-        h.update(b"\0")
-        h.update(flag.encode("utf-8"))
-    for module, text in units:
-        h.update(b"\0")
-        h.update(module.encode("utf-8"))
-        h.update(b":")
-        h.update(sha256_bytes(text).encode("ascii"))
-    return h.hexdigest()
-
-
-def cached_path(key: str) -> Path:
-    return cache_root() / "prof-image" / key / "prof-image"
-
-
-def build(root: Path = ROOT) -> tuple[Path, str]:
-    """Ensure the checked Hirsel prof-image executable is built and cached."""
-    with tempfile.TemporaryDirectory(prefix="hirsel-prof-image-") as tmp:
-        work = Path(tmp)
-        producer = open_development(work)
-        producer_sha = producer["record"]["producer_sha256"]
-        units = read_units(root)
-        key = input_digest(producer_sha, units)
-        cached = cached_path(key)
-        sha_file = cached.with_suffix(".sha256")
-        if cached.is_file() and not cached.is_symlink() and sha_file.is_file():
-            expected = sha_file.read_text(encoding="ascii").strip()
-            if len(expected) == 64 and sha256_file(cached) == expected:
-                return cached, expected
-        dest = work / "prof-image"
-        result = fresh_layout(
-            producer["path"],
-            producer["kit"],
-            units,
-            dest,
-            expected_sha256=producer_sha,
-            flags=GRANT_FLAGS,
-        )
-        if result["rc"]:
-            raise Refused(f"prof-image layout failed ({result['rc']}): {result['stderr']}")
-        if units != read_units(root):
-            raise Refused("prof-image sources changed during layout")
-        image = dest.read_bytes()
-        digest = result["candidate_sha256"]
-        if sha256_bytes(image) != digest:
-            raise Refused("prof-image bytes changed after layout")
-        atomic_write_bytes(cached, image, mode=0o555)
-        atomic_write_bytes(sha_file, (digest + "\n").encode("ascii"), mode=0o444)
-        return cached, digest
+def build(
+    root: Path = ROOT,
+    *,
+    materialize: Path | None = None,
+    cache: NativeBuildCache | None = None,
+) -> BuildResult:
+    """Build and cache the checked Hirsel prof-image executable via NativeBuildCache."""
+    spec = component_spec(root)
+    if cache is not None:
+        return cache.build_component(spec, materialize=materialize, mode=0o555)
+    with NativeBuildCache.open() as opened:
+        return opened.build_component(spec, materialize=materialize, mode=0o555)
 
 
 def run_laws(root: Path = ROOT) -> str:
-    """Compile and execute tools/prof-image/tests/image_laws.hirsel via the dev producer."""
+    """Compile and execute core/hosts/prof_image/image_laws.hirsel via the dev producer."""
     units = [(m, (root / p).read_bytes()) for m, p in (*STD_UNITS, *PROF_IMAGE_UNITS) if m != "main"]
-    laws_src = (root / "tools/prof-image/tests/image_laws.hirsel").read_text(encoding="utf-8")
+    laws_src = (root / "core/hosts/prof_image/image_laws.hirsel").read_text(encoding="utf-8")
     laws_pub = laws_src.replace("@test\nfn ", "pub fn ")
     runner = (
         "pub fn main(out: Stdout) -> Result[(), Exit] waits {\n"
@@ -168,29 +128,33 @@ def run_laws(root: Path = ROOT) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="run real-image self-tests and laws after building")
+    parser.add_argument("--output", type=Path, help="materialize the verified executable at this path")
     args = parser.parse_args()
-    path, digest = build(ROOT)
-    print(f"{path} {digest}")
-    if args.check:
-        run = subprocess.run(
-            [str(path), "self-test", "crates/hirsel-prof/testdata"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-        )
-        if run.returncode != 0:
-            raise Refused(run.stderr.strip() or f"self-test exited {run.returncode}")
-        print(run.stdout, end="")
-        print(run_laws(ROOT), end="")
-        parity = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "tools/tests/prof_export_pprof.py")],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-        )
-        if parity.returncode != 0:
-            raise Refused(parity.stderr.strip() or f"prof_export_pprof exited {parity.returncode}")
-        print(parity.stdout, end="")
+    with tempfile.TemporaryDirectory(prefix="hirsel-prof-image-") as tmp:
+        dest = args.output if args.output is not None else (Path(tmp) / "prof-image" if args.check else None)
+        result = build(ROOT, materialize=dest)
+        print(f"{result.digest} hit={int(result.hit)} scope={result.scope} key={result.key}")
+        if args.check:
+            assert dest is not None
+            run = subprocess.run(
+                [str(dest), "self-test", "crates/hirsel-prof/testdata"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            if run.returncode != 0:
+                raise Refused(run.stderr.strip() or f"self-test exited {run.returncode}")
+            print(run.stdout, end="")
+            print(run_laws(ROOT), end="")
+            parity = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "tools/tests/prof_export_pprof.py"), "--binary", str(dest)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            if parity.returncode != 0:
+                raise Refused(parity.stderr.strip() or f"prof_export_pprof exited {parity.returncode}")
+            print(parity.stdout, end="")
 
 
 if __name__ == "__main__":
