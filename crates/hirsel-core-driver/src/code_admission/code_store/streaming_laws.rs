@@ -1,24 +1,10 @@
 use super::*;
+use crate::test_fixtures::admission::run_law;
 use std::sync::Arc;
-
-fn compressed_leaf(fixture: &Fixture) -> Vec<u8> {
-    let pair = fixture.recipe.bodies[0];
-    let body = &fixture.objects[&ObjectKey {
-        kind: ObjectKind::Body,
-        hash: pair.body.hash,
-    }];
-    let annex = &fixture.objects[&ObjectKey {
-        kind: ObjectKind::Annex,
-        hash: pair.annex.hash,
-    }];
-    let mut builder = hirsel_core_ir::normal::PackedClosureBuilder::default();
-    builder.add_body(pair.body.hash, body, annex).unwrap();
-    packed::compress_pack(&builder.encode()).unwrap()
-}
 
 #[test]
 fn concurrent_pack_readers_share_one_decoded_chunk() {
-    let compressed = compressed_leaf(&Fixture::leaf());
+    let compressed = Fixture::leaf().packed_bytes();
     let kind = ObjectKind::Body;
     let hash = kind.hash(&compressed);
     let len = compressed.len() as u64;
@@ -54,7 +40,7 @@ fn dev_request_keeps_verified_bytes_not_decoded_packs_between_phases() {
         kind: ObjectKind::Annex,
         hash: pair.annex.hash,
     }];
-    let compressed = compressed_leaf(&fixture);
+    let compressed = fixture.packed_bytes();
     let dir = tempfile::tempdir().unwrap();
     let store = CodeStore::new(dir.path());
     let kind = ObjectKind::Body;
@@ -93,7 +79,7 @@ fn dev_request_keeps_verified_bytes_not_decoded_packs_between_phases() {
 #[test]
 fn retained_serve_entry_releases_its_wire_debit() {
     let mut fixture = Fixture::leaf();
-    let compressed = compressed_leaf(&fixture);
+    let compressed = fixture.packed_bytes();
 
     let retained_bytes = |fixture: &Fixture| {
         let limits = crate::code_admission::limits::control_limits();
@@ -740,7 +726,7 @@ impl StreamLaw {
 
     fn run(&self, generate: bool, input: &[u8]) -> Vec<u8> {
         let args = [self.kind as u64, generate.into(), 0, 0];
-        publication::run_law(&self.module, self.entry, "streaming_chain", &args, input)
+        run_law(&self.module, self.entry, "streaming_chain", &args, input)
     }
 
     fn check(&self, observations: &[u8]) {

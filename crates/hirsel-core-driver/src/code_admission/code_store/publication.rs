@@ -9,6 +9,7 @@ pub(super) mod precedence_laws;
 mod shortcut_laws;
 
 use super::*;
+use crate::test_fixtures::admission::{checked_law, run_law};
 
 fn bytes_literal(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -24,7 +25,7 @@ pub(in crate::code_admission) fn law_module(
     source: &str,
     laws: &[&str],
 ) -> (hirsel_core_ir::Module, hirsel_core_ir::FuncId) {
-    use crate::{CheckRequest, Driver, Meter, package};
+    use crate::{CheckRequest, package};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempfile::tempdir().unwrap();
     let mut req = CheckRequest::libraries(&root.join("core"), &dir.path().join("store")).unwrap();
@@ -79,45 +80,12 @@ pub(in crate::code_admission) fn law_module(
         ));
     }
     req.inputs.packages.push(app);
-    let product = Driver::new(COMPILER)
-        .check(req, &mut Meter::new(false))
-        .unwrap();
-    assert!(
-        product.accepted(),
-        "{:?} {:?}",
-        product.diagnostics,
-        product.incomplete
-    );
-    let entry = identity("check_inventory");
-    // Libtest already runs several independent verifiers. Do not start a
-    // machine-wide specialization pool for each one under the shared guard.
-    let units = hirsel_guard::with_one_job(|| {
-        product.units([entry.clone()], crate::InstanceLimit::fixed(65536))
-    })
-    .unwrap();
-    drop(product);
-    units.joined(&entry).unwrap()
+    checked_law(req, COMPILER)
 }
 
 fn law_output(source: &str, laws: &[&str]) -> Vec<u8> {
     let (module, entry) = law_module(source, laws);
     run_law(&module, entry, &laws.join(" "), &[0], &[])
-}
-
-pub(in crate::code_admission) fn run_law(
-    module: &hirsel_core_ir::Module,
-    entry: hirsel_core_ir::FuncId,
-    law: &str,
-    args: &[u64],
-    input: &[u8],
-) -> Vec<u8> {
-    let report = hirsel_core_eval::run_stdio(module, entry, args, 32 << 20, input, None);
-    assert!(
-        matches!(&report.outcome, hirsel_core_eval::Outcome::Returned(v) if v.as_slice() == [0]),
-        "{law}: {:?}",
-        report.outcome
-    );
-    report.stdout
 }
 
 // Hirsel supplies the fixture inputs and exact expected result in the last

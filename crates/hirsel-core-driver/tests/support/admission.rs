@@ -7,7 +7,7 @@ use hirsel_core_ir::{
     FuncId, Identity,
     address::{Binding, Group, Member},
     normal,
-    release_recipe::{Backend, BodyRef, Export, Launch, ObjectRef, Recipe},
+    release_recipe::{BodyRef, Export, ObjectRef, Recipe},
 };
 use std::{
     collections::BTreeMap,
@@ -32,6 +32,93 @@ pub fn limits() -> AdmissionLimits {
     }
 }
 
+pub(crate) fn checked_law(
+    req: crate::CheckRequest,
+    compiler: hirsel_core_ids::CompilerIdentity,
+) -> (hirsel_core_ir::Module, FuncId) {
+    let product = crate::Driver::new(compiler)
+        .check(req, &mut crate::Meter::new(false))
+        .unwrap();
+    assert!(
+        product.accepted(),
+        "{:?} {:?}",
+        product.diagnostics,
+        product.incomplete
+    );
+    let entry = identity("check_inventory");
+    // Libtest already runs several independent verifiers. Do not start a
+    // machine-wide specialization pool for each one under the shared guard.
+    let units = hirsel_guard::with_one_job(|| {
+        product.units([entry.clone()], crate::InstanceLimit::fixed(65536))
+    })
+    .unwrap();
+    drop(product);
+    units.joined(&entry).unwrap()
+}
+
+pub(crate) fn run_law(
+    module: &hirsel_core_ir::Module,
+    entry: hirsel_core_ir::FuncId,
+    law: &str,
+    args: &[u64],
+    input: &[u8],
+) -> Vec<u8> {
+    let report = hirsel_core_eval::run_stdio(module, entry, args, 32 << 20, input, None);
+    assert!(
+        matches!(&report.outcome, hirsel_core_eval::Outcome::Returned(v) if v.as_slice() == [0]),
+        "{law}: {:?}",
+        report.outcome
+    );
+    report.stdout
+}
+
+#[derive(Clone, Copy)]
+enum Part {
+    Recipe,
+    Body,
+    Factory,
+    Constant,
+    Caller,
+    Frame,
+    Header,
+}
+
+fn write_part(part: Part, kind: u8, input: &[u8]) -> Vec<u8> {
+    use crate::{CheckRequest, PackageManifest, package};
+    use hirsel_core_ids::CompilerIdentity;
+    use hirsel_core_resolve::ModuleSource;
+    static WRITER: std::sync::OnceLock<(hirsel_core_ir::Module, FuncId)> =
+        std::sync::OnceLock::new();
+    let (module, entry) = WRITER.get_or_init(|| {
+        let source = include_bytes!("admission.hirsel");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.hirsel");
+        std::fs::write(&path, source).unwrap();
+        let mut req = CheckRequest::library_request(None, &dir.path().join("store")).unwrap();
+        req.inputs.packages.push(PackageManifest {
+            package: package("app"),
+            sources: vec![ModuleSource::disk(path, vec!["main".into()], false)],
+            dependencies: vec![package("core"), package("std")],
+            comptime: Default::default(),
+            namespace: None,
+            toolchain: false,
+        });
+        checked_law(req, CompilerIdentity::new(ContentHash::of_bytes(source)))
+    });
+    let args = [part as u64, kind.into(), 0, 0];
+    run_law(module, *entry, "admission fixture", &args, input)
+}
+
+fn fixture_module(part: Part, fields: &[&str]) -> hirsel_core_ir::Module {
+    let source = write_part(part, 0, fields.join("\0").as_bytes());
+    hirsel_core_ir::text::parse(std::str::from_utf8(&source).unwrap()).unwrap()
+}
+
+fn frame(kind: ObjectKind, hash: ContentHash, bytes: &[u8]) -> Vec<u8> {
+    let input = [hash.0.as_slice(), bytes].concat();
+    write_part(Part::Frame, kind.code(), &input)
+}
+
 pub struct Fixture {
     pub recipe: Recipe,
     pub objects: BTreeMap<ObjectKey, Vec<u8>>,
@@ -39,38 +126,15 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(entry: &str) -> Self {
+        let bytes = write_part(Part::Recipe, 0, entry.as_bytes());
+        let recipe = Recipe::decode(
+            &bytes,
+            &hirsel_core_ir::decode::DecodeBudget::fixture().debit(),
+        )
+        .unwrap();
+        assert_eq!(recipe.exports[0].identity, identity(entry));
         Self {
-            recipe: Recipe {
-                exports: vec![Export::serve(
-                    identity(entry),
-                    ContentHash::default(),
-                    ContentHash::default(),
-                    hirsel_core_ir::release_recipe::Serve::Program,
-                )],
-                groups: vec![],
-                inline_groups: vec![],
-                packs: vec![],
-                bodies: vec![],
-                foreign_modules: vec![],
-                foreign_archives: vec![],
-                root_reaches_native: false,
-                opaque_spawns: vec![],
-                toolchain: vec![],
-                prepared: vec![],
-                sources: Vec::new(),
-                values: vec![],
-                launch: Launch {
-                    backend: Backend::Cranelift,
-                    target: TARGET.into(),
-                    root_limit: 1024,
-                    n_place: 0,
-                    unit: false,
-                    exit_status: false,
-                    accepts_place_links: false,
-                    sizing: None,
-                    grants: vec![],
-                },
-            },
+            recipe,
             objects: BTreeMap::new(),
         }
     }
@@ -114,8 +178,7 @@ impl Fixture {
     }
 
     pub fn send(&self, peer: &mut UnixStream) {
-        let bytes = self.recipe.encode();
-        request(peer, Recipe::hash(&bytes), &bytes);
+        peer.write_all(&self.request().1).unwrap();
         if let Some(need) = read_need(peer) {
             self.send_objects(peer, &need);
         }
@@ -124,18 +187,14 @@ impl Fixture {
     pub fn request(&self) -> (ContentHash, Vec<u8>) {
         let bytes = self.recipe.encode();
         let root = Recipe::hash(&bytes);
-        let mut frame = root.0.to_vec();
-        frame.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        frame.extend_from_slice(&bytes);
-        (root, frame)
+        (root, frame(ObjectKind::Recipe, root, &bytes))
     }
 
     pub fn objects(&self, need: &[ObjectKey]) -> Vec<u8> {
         let mut frames = Vec::new();
         for key in need {
-            frames.extend(object_header(*key));
-            frames.extend_from_slice(&(self.objects[key].len() as u64).to_le_bytes());
-            frames.extend_from_slice(&self.objects[key]);
+            assert_ne!(key.kind, ObjectKind::Recipe);
+            frames.extend(frame(key.kind, key.hash, &self.objects[key]));
         }
         frames.push(0);
         frames
@@ -154,10 +213,8 @@ pub fn identity(name: &str) -> Identity {
 }
 
 pub fn request(peer: &mut UnixStream, root: ContentHash, recipe: &[u8]) {
-    let mut frame = root.0.to_vec();
-    frame.extend_from_slice(&(recipe.len() as u64).to_le_bytes());
-    frame.extend_from_slice(recipe);
-    peer.write_all(&frame).unwrap();
+    peer.write_all(&frame(ObjectKind::Recipe, root, recipe))
+        .unwrap();
 }
 
 pub fn read_need(peer: &mut UnixStream) -> Option<Vec<ObjectKey>> {
@@ -193,23 +250,13 @@ pub fn read_need(peer: &mut UnixStream) -> Option<Vec<ObjectKey>> {
 }
 
 pub fn object_header(key: ObjectKey) -> Vec<u8> {
-    let mut bytes = vec![match key.kind {
-        ObjectKind::Group => 1,
-        ObjectKind::Body => 2,
-        ObjectKind::Annex => 3,
-        ObjectKind::ForeignArchive => 4,
-        ObjectKind::Value => 5,
-        ObjectKind::Recipe => panic!("recipe object frame"),
-    }];
-    bytes.extend_from_slice(&key.hash.0);
-    bytes
+    assert_ne!(key.kind, ObjectKind::Recipe);
+    write_part(Part::Header, key.kind.code(), &key.hash.0)
 }
 
 pub fn send_object(peer: &mut UnixStream, key: ObjectKey, bytes: &[u8]) {
-    let mut frame = object_header(key);
-    frame.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-    frame.extend_from_slice(bytes);
-    peer.write_all(&frame).unwrap();
+    assert_ne!(key.kind, ObjectKind::Recipe);
+    peer.write_all(&frame(key.kind, key.hash, bytes)).unwrap();
 }
 
 use hirsel_core_ir::normal::EntryParameter;
@@ -229,11 +276,7 @@ impl Fixture {
         code: &str,
         entry_parameters: Vec<EntryParameter>,
     ) -> BodyRef {
-        let block_params = if params == "(u64)" { "(v0: u64)" } else { "" };
-        let module = hirsel_core_ir::text::parse(&format!(
-            "core v1\nsig g0 = {params} -> ()\ninst n0 = app@1/main/{name} [] []\n             fn f0 = n0 g0 {{\nb0{block_params}:\n{code}\n}}\n{externs}"
-        ))
-        .unwrap();
+        let module = fixture_module(Part::Body, &[name, params, externs, code]);
         self.module_body(name, module, entry_parameters)
     }
 
@@ -250,9 +293,13 @@ impl Fixture {
             annex.1 = Some(entry_parameters);
             annex.2 = Some(U8_ERROR_DESCRIPTION.to_vec());
         }
+        self.insert_pair(body.bytes, annex.encode())
+    }
+
+    fn insert_pair(&mut self, body: Vec<u8>, annex: Vec<u8>) -> BodyRef {
         let row = BodyRef::loose(
-            self.object(ObjectKind::Body, body.bytes),
-            self.object(ObjectKind::Annex, annex.encode()),
+            self.object(ObjectKind::Body, body),
+            self.object(ObjectKind::Annex, annex),
         );
         self.recipe.bodies.push(row);
         self.recipe.bodies.sort_by_key(|row| row.body.hash);
@@ -265,30 +312,14 @@ impl Fixture {
         declaration: normal::ExportDeclaration,
         grants: bool,
     ) {
-        let module = hirsel_core_ir::text::parse(
-            r#"core v1
-type t0 = own "runner@1/runner/ReplayEntry[(), ()]" { bytes: u64 }
-sig g0 = () -> () dest t0
-inst n0 = app@1/main/factory [] []
-fn f0 = n0 g0 {
-b0(v0: ptr(place t0)):
-  return
-}
-"#,
-        )
-        .unwrap();
+        let module = fixture_module(Part::Factory, &[]);
         let sources = hirsel_core_ir::source::SourceMap::default();
         let (body, mut annex) = normal::encode_with_annex(&module, FuncId(0), &sources.positions());
         let signature =
             Export::signature(normal::signature(&module, FuncId(0)), Some(&declaration));
         annex.3 = Some(declaration);
         annex.1 = grants.then(Vec::new);
-        let row = BodyRef::loose(
-            self.object(ObjectKind::Body, body.bytes),
-            self.object(ObjectKind::Annex, annex.encode()),
-        );
-        self.recipe.bodies.push(row);
-        self.recipe.bodies.sort_unstable_by_key(|row| row.body.hash);
+        let row = self.insert_pair(body.bytes, annex.encode());
         let address = self.group(&[(row, vec![])], 0);
         self.recipe.exports.insert(
             0,
@@ -321,7 +352,7 @@ impl Fixture {
 }
 
 impl Fixture {
-    pub fn pack(&mut self) {
+    pub(crate) fn packed_bytes(&self) -> Vec<u8> {
         let bytes = |kind, hash| &self.objects[&ObjectKey { kind, hash }];
 
         let mut builder = hirsel_core_ir::normal::PackedClosureBuilder::default();
@@ -334,10 +365,11 @@ impl Fixture {
                 )
                 .unwrap();
         }
-        let pack = self.object(
-            ObjectKind::Body,
-            crate::code_admission::packed::compress_pack(&builder.encode()).unwrap(),
-        );
+        crate::code_admission::packed::compress_pack(&builder.encode()).unwrap()
+    }
+
+    pub fn pack(&mut self) {
+        let pack = self.object(ObjectKind::Body, self.packed_bytes());
         self.recipe.packs.push(pack);
         for pair in &mut self.recipe.bodies {
             pair.pack = Some(0);
@@ -346,7 +378,7 @@ impl Fixture {
 
     pub fn constant(bits: u64, claimed: Option<ContentHash>) -> (Self, ContentHash) {
         use hirsel_core_ir::{Static, StaticValue, static_data};
-        let module = hirsel_core_ir::text::parse("core v1\nstatic d0 = computed u64 app@1/main/limit\nsig g0 = () -> ()\ninst n0 = app@1/main/entry [] []\nfn f0 = n0 g0 {\nb0:\n v0: ptr(static d0) = static d0\n return\n}").unwrap();
+        let module = fixture_module(Part::Constant, &[]);
         let Static::Computed { ty, .. } = &module.statics[0] else {
             unreachable!()
         };
@@ -395,12 +427,7 @@ impl Fixture {
         let mut fixture = Self::new("entry");
         let leaf = fixture.body("leaf", "()", "", "return");
         let target = fixture.group(&[(leaf, vec![])], 0);
-        let entry = fixture.body(
-            "entry",
-            "()",
-            "inst n1 = app@1/main/leaf [] []\nfn f1 = n1 g0 extern\n",
-            "call f1 g0 ()\nreturn",
-        );
+        let entry = fixture.module_body("entry", fixture_module(Part::Caller, &[]), vec![]);
         fixture.recipe.exports[0].address =
             fixture.group(&[(entry, vec![Binding::External(target)])], 0);
         fixture.pack();

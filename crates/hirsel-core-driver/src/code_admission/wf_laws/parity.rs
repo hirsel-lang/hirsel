@@ -1,5 +1,6 @@
-use super::super::code_store::publication::{law_module, run_law};
+use super::super::code_store::publication::law_module;
 use super::*;
+use crate::test_fixtures::admission::run_law;
 
 // Fix expected refusals independently. Both verifiers see the same
 // canonical body, including its writer-assigned local numbers.
