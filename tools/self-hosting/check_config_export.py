@@ -14,10 +14,7 @@ import config_export as export
 
 ROOT = export.ROOT
 HOST = export.HOST
-DRIVER = ('tools/self-hosting/config_export.py', 'tools/self-hosting/bootstrap.py',
-          'tools/self-hosting/bootstrap_kit.py', 'tools/self-hosting/empty_shell_laws.py',
-          'tools/lib/deb_unpack.py',
-          'tools/lib/__init__.py', 'tools/lib/hcfg.py', 'tools/native-toolchain/native.lock.json')
+DRIVER = export.DRIVER
 
 
 def checked(path, expected):
@@ -256,17 +253,274 @@ def cold(args):
     print(corpus_count, 'offline projections', corpus_digest)
 
 
+def check_host_controls(source, work, portable, repeat_portable, binding_digest, files):
+    missing = work / 'absent'
+    cold_inventory = work / 'host-inventory-v1.hcfg'
+    shutil.copyfile(ROOT / HOST, cold_inventory)
+    cold_inventory.chmod(0o444)
+    poisoned_env = {
+        'PATH': '/nonexistent',
+        'HIRSEL_CONFIG_EXPORTER': '/nonexistent',
+        'HIRSEL_CONFIG_PROJECTIONS': '/nonexistent',
+    }
+
+    def run_cli(*cli_args):
+        return subprocess.run([sys.executable, '-B', source / DRIVER[0], *cli_args],
+                              cwd=source, capture_output=True, text=True, env=poisoned_env)
+
+    host_output = work / 'host-projection.json'
+    repeat_host = work / 'host-projection-repeat.json'
+    res = run_cli('host', '--binding', str(portable), '--binding-sha256', binding_digest,
+                  '--inventory', str(cold_inventory), '--output', str(host_output))
+    if res.returncode or res.stderr:
+        raise ValueError(f'cold host projection failed: {res}')
+    host_digest = res.stdout.strip()
+    if host_digest != export.bootstrap.sha256(host_output):
+        raise ValueError('printed host projection digest differs from file')
+
+    res2 = run_cli('host', '--binding', str(repeat_portable), '--binding-sha256', binding_digest,
+                   '--inventory', str(cold_inventory), '--output', str(repeat_host))
+    if res2.returncode or host_output.read_bytes() != repeat_host.read_bytes():
+        raise ValueError('host projection differs on repeat')
+
+    verify = run_cli('verify-host', '--projection', str(host_output), '--projection-sha256', host_digest,
+                     '--inventory', str(cold_inventory), '--binding', str(portable),
+                     '--binding-sha256', binding_digest)
+    if verify.returncode or verify.stdout.strip() != host_digest or verify.stderr:
+        raise ValueError(f'cold host projection verification failed: {verify}')
+
+    floor = export.kit.host_abi(host_output, inventory=cold_inventory)
+    if floor['interpreter'] != export.kit.LOADER or floor['glibc'] != '2.28':
+        raise ValueError('wrong projected host ABI')
+
+    def refuse_host(name, reason, *cli_args):
+        out = run_cli(*cli_args)
+        if out.returncode != 1 or reason not in out.stderr or out.stdout:
+            raise ValueError(f'{name}: expected {reason!r}, got {out}')
+        print(name, out.stderr.strip())
+
+    refuse_host('host-exists', 'File exists', 'host', '--binding', str(portable),
+                '--binding-sha256', binding_digest, '--inventory', str(cold_inventory),
+                '--output', str(host_output))
+    refuse_host('host-missing-binding', 'missing bootstrap projection binding', 'host',
+                '--binding', str(missing), '--binding-sha256', binding_digest,
+                '--inventory', str(cold_inventory), '--output', str(work / 'out-mb.json'))
+    refuse_host('host-wrong-binding', 'binding differs', 'host', '--binding', str(portable),
+                '--binding-sha256', '0' * 64, '--inventory', str(cold_inventory),
+                '--output', str(work / 'out-wb.json'))
+    refuse_host('host-missing-inventory', 'missing or redirected host inventory', 'host',
+                '--binding', str(portable), '--binding-sha256', binding_digest,
+                '--inventory', str(missing), '--output', str(work / 'out-mi.json'))
+    inv_link = work / 'inv-link.hcfg'
+    inv_link.symlink_to(cold_inventory)
+    refuse_host('host-symlink-inventory', 'missing or redirected host inventory', 'host',
+                '--binding', str(portable), '--binding-sha256', binding_digest,
+                '--inventory', str(inv_link), '--output', str(work / 'out-si.json'))
+    bad_inv = work / 'bad-inventory.hcfg'
+    bad_inv.write_bytes(cold_inventory.read_bytes().replace(b'hosts:', b'unrelated:', 1))
+    refuse_host('host-invalid-inventory', 'host projection failed', 'host', '--binding', str(portable),
+                '--binding-sha256', binding_digest, '--inventory', str(bad_inv),
+                '--output', str(work / 'out-bi.json'))
+
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        tamper = Path(tmp) / 'package-projection'
+        for name in ['binding.json', *files]:
+            dest = tamper / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(portable.parent / name, dest)
+        t_binding = tamper / 'binding.json'
+        for name in files:
+            victim = tamper / name
+            saved = victim.read_bytes()
+            victim.unlink()
+            refuse_host(f'host-missing-{name}', 'missing bootstrap projection input', 'host',
+                        '--binding', str(t_binding), '--binding-sha256', binding_digest,
+                        '--inventory', str(cold_inventory), '--output', str(Path(tmp) / 'o1'))
+            victim.write_bytes(saved[:-1])
+            refuse_host(f'host-changed-{name}', 'changed bootstrap projection input', 'host',
+                        '--binding', str(t_binding), '--binding-sha256', binding_digest,
+                        '--inventory', str(cold_inventory), '--output', str(Path(tmp) / 'o2'))
+            victim.write_bytes(saved)
+        meta = json.loads(t_binding.read_bytes())
+        if meta.get('version') == 2:
+            wrong_abi = (json.dumps({**meta, 'abi': 'full'}, sort_keys=True) + '\n').encode()
+            t_binding.write_bytes(wrong_abi)
+            refuse_host('host-wrong-abi', 'invalid bootstrap projection binding', 'host',
+                        '--binding', str(t_binding), '--binding-sha256', export.sha(wrong_abi),
+                        '--inventory', str(cold_inventory), '--output', str(Path(tmp) / 'o3'))
+
+    proj_link = work / 'proj-link.json'
+    proj_link.symlink_to(host_output)
+    refuse_host('verify-missing', 'missing or redirected host projection', 'verify-host',
+                '--projection', str(missing), '--projection-sha256', host_digest,
+                '--inventory', str(cold_inventory))
+    refuse_host('verify-relative', 'missing or redirected host projection', 'verify-host',
+                '--projection', 'host-projection.json', '--projection-sha256', host_digest,
+                '--inventory', str(cold_inventory))
+    refuse_host('verify-symlink', 'missing or redirected host projection', 'verify-host',
+                '--projection', str(proj_link), '--projection-sha256', host_digest,
+                '--inventory', str(cold_inventory))
+    refuse_host('verify-wrong-digest', 'differs from pin', 'verify-host',
+                '--projection', str(host_output), '--projection-sha256', '0' * 64,
+                '--inventory', str(cold_inventory))
+    refuse_host('verify-changed-inventory', 'does not match', 'verify-host',
+                '--projection', str(host_output), '--projection-sha256', host_digest,
+                '--inventory', str(bad_inv))
+    refuse_host('verify-half-binding', 'missing package projection binding', 'verify-host',
+                '--projection', str(host_output), '--projection-sha256', host_digest,
+                '--inventory', str(cold_inventory), '--binding', str(portable))
+
+    orig_records = json.loads(host_output.read_bytes())
+    orig_key = next(iter(orig_records))
+    for label, raw, reason, with_binding in [
+        ('verify-noncanonical', host_output.read_bytes() + b' ', 'invalid host projection', False),
+        ('verify-extra-key', (json.dumps({**orig_records, '--auto/x': orig_records[orig_key]},
+                                         sort_keys=True) + '\n').encode(), 'does not match', False),
+        ('verify-nonzero', (json.dumps({orig_key: {**orig_records[orig_key], 'status': 1}},
+                                       sort_keys=True) + '\n').encode(), 'invalid host projection record', False),
+        ('verify-forged', (json.dumps({orig_key: {
+            **orig_records[orig_key],
+            'stdout': orig_records[orig_key]['stdout'].replace('"2.28"', '"2.99"', 1),
+        }}, sort_keys=True) + '\n').encode(), 'differs from verified exporter', True),
+    ]:
+        bad_proj = work / f'{label}.json'
+        bad_proj.write_bytes(raw)
+        extra = ['--binding', str(portable), '--binding-sha256', binding_digest] if with_binding else []
+        refuse_host(label, reason, 'verify-host', '--projection', str(bad_proj),
+                    '--projection-sha256', export.sha(raw), '--inventory', str(cold_inventory), *extra)
+
+    output = work / 'config-projections.json'
+    corpus_digest, corpus_count = export.project_corpus(portable, binding_digest, output, root=ROOT)
+    corpus_records = json.loads(output.read_bytes())
+    data = (ROOT / HOST).read_bytes()
+    auto_key = export.kit.hcfg.projection_key('--auto', data)
+    if orig_records[orig_key] != corpus_records[auto_key]:
+        raise ValueError('host projection differs from corpus --auto record')
+    print('host projection', host_digest)
+    print(corpus_count, 'offline projections', corpus_digest)
+    return host_digest
+
+
+def development(args):
+    work = args.work.resolve()
+    work.mkdir(mode=0o700)
+    source = work / 'source'
+    for name in (*export.DEVELOPMENT_DRIVER, *export.inventory()):
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, path)
+
+    cache_env = {}
+    for key in ('HIRSEL_CACHE_DIR', 'XDG_CACHE_HOME', 'HOME'):
+        if key in os.environ:
+            cache_env[key] = os.environ[key]
+
+    def run_dev(*cli_args, env=None):
+        return subprocess.run([sys.executable, '-B', source / DRIVER[0], 'development', *cli_args],
+                              cwd=source, capture_output=True, text=True,
+                              env=cache_env if env is None else env)
+
+    def refuse(name, reason, *cli_args, env=None):
+        res = run_dev(*cli_args, env=env)
+        if res.returncode != 1 or reason not in res.stderr or res.stdout:
+            raise ValueError(f'{name}: expected {reason!r}, got {res}')
+        print(name, res.stderr.strip())
+
+    refuse('missing-cache-env', 'absolute HIRSEL_CACHE_DIR', '--fingerprint', env={})
+    empty_cache = work / 'empty-cache'
+    empty_cache.mkdir()
+    refuse('empty-cache', 'missing or symlinked development directory', '--fingerprint',
+           env={'HIRSEL_CACHE_DIR': str(empty_cache)})
+
+    missing = work / 'absent'
+    for name, file in [('missing-schema', export.GRANTS), ('missing-unit', export.ENTRY[0])]:
+        path = source / file
+        path.rename(missing)
+        refuse(name, str(path), '--work', str(work / name))
+        if (work / name).exists():
+            raise ValueError(f'{name}: work directory created on refusal')
+        missing.rename(path)
+
+    fp = run_dev('--fingerprint')
+    if fp.returncode or fp.stderr:
+        raise ValueError(f'fingerprint failed: {fp}')
+    baseline_fp = fp.stdout.strip()
+    print('fingerprint', baseline_fp)
+
+    records = []
+    for name in ('first', 'repeat'):
+        res = run_dev('--work', str(work / name))
+        if res.returncode or res.stderr:
+            raise ValueError(f'{name}: {res}')
+        receipt = json.loads((work / name / 'receipt.json').read_bytes())
+        records.append(receipt)
+        print(name, receipt['key'], receipt['exporter']['produced'])
+    first, repeat = records
+    if first['key'] != repeat['key'] or first['identity'] != repeat['identity']:
+        raise ValueError('input or structural plan changed on repeat')
+    for stage in ('generator', 'exporter'):
+        outputs = [checked(Path(r[stage]['output']), r[stage]['produced']) for r in records]
+        if not export.bootstrap.identical(*outputs):
+            raise ValueError(f'{stage} differs on repeat')
+        export.kit.check_abi(outputs[0].read_bytes(), 'empty', stage)
+        try:
+            export.kit.check_abi(outputs[0].read_bytes(), 'full', stage)
+        except ValueError:
+            pass
+        else:
+            raise ValueError(f'{stage}: zero-import binary accepted under full ABI')
+    if (work / 'first/binding.json').read_bytes() != (work / 'repeat/binding.json').read_bytes():
+        raise ValueError('binding.json differs on repeat')
+
+    files = ('exporter/out',)
+    def stage_binding(build_dir, dest):
+        for name in ('binding.json', *files):
+            target = dest / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(build_dir / name, target)
+        return dest / 'binding.json'
+
+    portable = stage_binding(work / 'first', work / 'inputs/package-projection')
+    repeat_portable = stage_binding(work / 'repeat', work / 'repeat-inputs/package-projection')
+    binding_digest = export.bootstrap.sha256(portable)
+    check_host_controls(source, work, portable, repeat_portable, binding_digest, files)
+    shutil.copyfile(work / 'host-projection.json', work / 'inputs/host-projection.json')
+
+    edited = source / export.ENTRY[1]
+    original_src = edited.read_bytes()
+    edited.write_bytes(original_src + b'\n// edit\n')
+    try:
+        edited_fp = run_dev('--fingerprint').stdout.strip()
+        if edited_fp == baseline_fp:
+            raise ValueError('fingerprint did not change on source edit')
+        edited_res = run_dev('--work', str(work / 'edited'))
+        if edited_res.returncode:
+            raise ValueError(f'edited build failed: {edited_res}')
+        edited_receipt = json.loads((work / 'edited/receipt.json').read_bytes())
+        if edited_receipt['key'] == first['key']:
+            raise ValueError('build key did not change on source edit')
+        print('source-edit', edited_fp, edited_receipt['key'])
+    finally:
+        edited.write_bytes(original_src)
+    restored_fp = run_dev('--fingerprint').stdout.strip()
+    if restored_fp != baseline_fp:
+        raise ValueError('fingerprint did not recover after restoring source')
+    print('source-restored', restored_fp)
+
+
 def check_packages(work, reference):
     """Use one cold build's digest with only the other build's portable package files."""
     digest = export.bootstrap.sha256(work / 'first/binding.json')
+    meta = json.loads((work / 'first/binding.json').read_bytes())
+    files = list(meta['files'])
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
-        for name in ['binding.json', *export.bootstrap.PROJECTION_FILES]:
+        for name in ['binding.json', *files]:
             (base / name).parent.mkdir(exist_ok=True)
             shutil.copyfile(work / 'repeat' / name, base / name)
 
         def command(directory, pin=digest):
-            return export.bootstrap.projection_command(Path(directory), base / 'binding.json', pin)
+            return export._exporter_command(Path(directory), base / 'binding.json', pin)
 
         with tempfile.TemporaryDirectory() as directory:
             reader = command(directory)
@@ -297,7 +551,7 @@ def check_packages(work, reference):
                     raise ValueError(f'expected refusal: {reason}')
 
         refuse('differs from pin', '0' * 64)
-        for name in export.bootstrap.PROJECTION_FILES:
+        for name in files:
             path = base / name
             data = path.read_bytes()
             path.unlink()
@@ -384,6 +638,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(required=True)
     sub.add_parser('cold', parents=[export.arguments()], add_help=False).set_defaults(run=cold)
+    dev = sub.add_parser('development')
+    dev.add_argument('--work', type=Path, required=True)
+    dev.set_defaults(run=development)
     comparison = sub.add_parser('compare')
     comparison.add_argument('--work', type=Path, required=True)
     comparison.add_argument('--reference', type=Path, required=True)

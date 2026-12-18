@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,20 @@ import bootstrap_kit as kit
 ROOT = bootstrap.ROOT
 HOST = 'crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg'
 HOST_ROOT = 'product_v1.HostInventoryV1'
+ZERO_IMPORT_ABI = 'linux-x86_64-libc-only'
 HEX64 = re.compile('[0-9a-f]{64}')
+DRIVER = ('tools/self-hosting/config_export.py', 'tools/self-hosting/bootstrap.py',
+          'tools/self-hosting/bootstrap_kit.py', 'tools/self-hosting/empty_shell_laws.py',
+          'tools/lib/deb_unpack.py', 'tools/lib/__init__.py', 'tools/lib/hcfg.py',
+          'tools/native-toolchain/native.lock.json')
+DEVELOPMENT_DRIVER = ('tools/self-hosting/config_export.py', 'tools/self-hosting/bootstrap.py',
+                      'tools/self-hosting/bootstrap_kit.py', 'tools/self-hosting/empty_shell_laws.py',
+                      'tools/lib/deb_unpack.py', 'tools/lib/__init__.py', 'tools/lib/atomic.py',
+                      'tools/lib/hashutil.py', 'tools/lib/hcfg.py',
+                      'tools/compiler_cycle/__init__.py', 'tools/compiler_cycle/cache.py',
+                      'tools/compiler_cycle/declared.py', 'tools/compiler_cycle/development.py',
+                      'tools/compiler_cycle/errors.py', 'tools/compiler_cycle/producer.py',
+                      'tools/compiler_cycle/seed.py', 'tools/compiler_cycle/session.py')
 EXPORT = 'tools/self-hosting/config-export'
 BASE = 'crates/hirsel-config-schema/schemas'
 READER = [('source.lex', 'compiler/hirsel-source/lex.hirsel'),
@@ -212,11 +226,155 @@ def _canonical(records):
     return (json.dumps(records, sort_keys=True, allow_nan=False) + '\n').encode()
 
 
+def _check_empty_abi(data, role):
+    try:
+        kit.check_abi(data, 'empty', role)
+    except ValueError as exc:
+        raise bootstrap.Refused(str(exc)) from None
+
+
+def _layout_development(work, name, loaded, units, flags=()):
+    from tools.compiler_cycle import producer
+    from tools.compiler_cycle.errors import Refused as CycleRefused
+
+    stage = Path(work) / name
+    stage.mkdir()
+    dest = stage / 'out'
+    digest = loaded['record']['producer_sha256']
+    try:
+        row = producer.fresh_layout(loaded['path'], loaded['kit'], units, dest,
+                                    expected_sha256=digest, flags=flags)
+    except CycleRefused as exc:
+        raise bootstrap.Refused(f'stage {name}: {exc}') from None
+    (stage / 'stderr').write_text(row['stderr'], encoding='utf-8')
+    if row['rc']:
+        raise bootstrap.Refused(f'stage {name}: exit {row["rc"]}: {row["stderr"].strip()}')
+    _check_empty_abi(dest.read_bytes(), name)
+    return dict(stage=name, ran=digest, rc=0, produced=row['candidate_sha256'],
+                bytes=row['candidate_bytes'], output=str(dest), flags=list(flags))
+
+
+def _generate_isolated(generator, files):
+    from tools.compiler_cycle.session import isolated_command
+
+    plans = {}
+    binary = Path(generator['output'])
+    expected = generator['produced']
+    for module, (roots, paths) in SCHEMAS.items():
+        source = b'\n'.join(files[path] for path in paths)
+        for root in roots:
+            name = f'{module}.{root}'
+            if bootstrap.sha256(binary) != expected:
+                raise bootstrap.Refused(f'{name}: generator changed')
+            result = subprocess.run([*isolated_command(binary), module, root], input=source,
+                                    capture_output=True, env={})
+            if result.returncode or result.stderr or not result.stdout:
+                raise bootstrap.Refused(
+                    f'{name}: generator exit {result.returncode}: {result.stderr.decode(errors="replace").strip()}')
+            plans[name] = result.stdout
+    return plans
+
+
+def fingerprint_development():
+    from tools.compiler_cycle import development
+    from tools.compiler_cycle.errors import Refused as CycleRefused
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            loaded = development.open_development(Path(tmp))
+            shell, descriptor = loaded['kit']
+            if kit.shell_abi(shell, descriptor) != 'empty':
+                raise bootstrap.Refused('development shell is not the empty-import profile')
+    except (CycleRefused, ValueError) as exc:
+        raise bootstrap.Refused(str(exc)) from None
+    return sha(json.dumps([development.PIN, [(p, bootstrap.sha256(ROOT / p))
+                                             for p in (*DEVELOPMENT_DRIVER, *inventory())]]).encode())
+
+
+def build_development(work):
+    from tools.compiler_cycle import development
+    from tools.compiler_cycle.errors import Refused as CycleRefused
+
+    work = Path(work).resolve()
+    files = {path: (ROOT / path).read_bytes() for path in inventory()}
+    parent = work.parent if work.parent.is_dir() else None
+    with tempfile.TemporaryDirectory(dir=parent) as snap:
+        try:
+            loaded = development.open_development(Path(snap))
+            shell, descriptor = loaded['kit']
+            if kit.shell_abi(shell, descriptor) != 'empty':
+                raise bootstrap.Refused('development shell is not the empty-import profile')
+        except (CycleRefused, ValueError) as exc:
+            raise bootstrap.Refused(str(exc)) from None
+        _check_empty_abi(loaded['path'].read_bytes(), 'producer compiler')
+        work.mkdir(mode=0o700)
+        try:
+            gen_units = [(unit, files[path]) for unit, path in GENERATOR]
+            gen_units.append(('main', b'\n'.join(files[path] for path in SCHEMA_ENTRY)))
+            generator = _layout_development(work, 'generator', loaded, gen_units)
+            plans = _generate_isolated(generator, files)
+            exp_units = [(unit, files[path]) for unit, path in EXPORTER]
+            exp_units.append(('main', catalog(plans) + b'\n'.join(files[path] for path in ENTRY)))
+            exporter = _layout_development(work, 'exporter', loaded, exp_units, ('--grant', 'ReadOnlyDir=.'))
+        except BaseException:
+            if work.exists():
+                shutil.rmtree(work)
+            raise
+    digest = loaded['record']['producer_sha256']
+    identity = dict(protocol='standalone.config-export.v2', abi=ZERO_IMPORT_ABI,
+                    producer_pin=development.PIN, shell=sha(shell), descriptor=descriptor, seed=digest,
+                    sources=[(p, sha(b)) for p, b in files.items()], plans=[(p, sha(b)) for p, b in plans.items()],
+                    stages=[(s['stage'], s['flags'], s['produced']) for s in (generator, exporter)])
+    result = dict(identity=identity, key=sha(_canonical(identity)), generator=generator, exporter=exporter)
+    manifest = dict(version=2, abi=ZERO_IMPORT_ABI, producer_sha256=result['key'],
+                    files={'exporter/out': exporter['produced']})
+    (work / 'binding.json').write_bytes(_canonical(manifest))
+    (work / 'receipt.json').write_text(json.dumps(result, indent=2) + '\n')
+    return result
+
+
+def _exporter_command(scratch, binding_path, binding_sha256):
+    path = Path(binding_path)
+    if not path.is_absolute() or path.is_symlink() or not path.is_file() or path.resolve() != path:
+        raise bootstrap.Refused(f'missing bootstrap projection binding: {path}')
+    data = path.read_bytes()
+    if sha(data) != binding_sha256:
+        raise bootstrap.Refused('bootstrap projection binding differs from pin')
+    try:
+        record = json.loads(data)
+    except ValueError as exc:
+        raise bootstrap.Refused('invalid bootstrap projection binding') from exc
+    if not isinstance(record, dict) or type(record.get('version')) is not int:
+        raise bootstrap.Refused('invalid bootstrap projection binding')
+    if record['version'] == 1:
+        return bootstrap.projection_command(scratch, path, binding_sha256)
+    if (record['version'] != 2 or set(record) != {'version', 'abi', 'producer_sha256', 'files'}
+            or record['abi'] != ZERO_IMPORT_ABI
+            or not isinstance(record['files'], dict) or set(record['files']) != {'exporter/out'}
+            or any(not isinstance(h, str) or not HEX64.fullmatch(h)
+                   for h in (record['producer_sha256'], *record['files'].values()))
+            or data != _canonical(record)):
+        raise bootstrap.Refused('invalid bootstrap projection binding')
+    source = path.parent / 'exporter/out'
+    if source.parent.is_symlink() or source.is_symlink() or not source.is_file():
+        raise bootstrap.Refused(f'missing bootstrap projection input: {source}')
+    image = source.read_bytes()
+    if sha(image) != record['files']['exporter/out']:
+        raise bootstrap.Refused(f'changed bootstrap projection input: {source}')
+    _check_empty_abi(image, 'exporter')
+    private = Path(scratch) / 'out'
+    with private.open('xb') as handle:
+        handle.write(image)
+    private.chmod(0o555)
+    from tools.compiler_cycle.session import isolated_command
+    return isolated_command(private)
+
+
 def _host_bytes(binding, binding_sha256, inventory):
     source = _regular_file(inventory, 'host inventory').read_bytes()
     key = kit.hcfg.projection_key(HOST_ROOT, source)
     with tempfile.TemporaryDirectory() as scratch:
-        command = bootstrap.projection_command(Path(scratch), Path(binding), binding_sha256)
+        command = _exporter_command(Path(scratch), Path(binding), binding_sha256)
         row = emit(command, {key: source.hex()})[key]
     if row['status'] or row['stderr']:
         raise bootstrap.Refused(f'{inventory}: host projection failed: {row["stderr"].strip()}')
@@ -278,7 +436,7 @@ def check_host_projection(path, expected_sha256, *, inventory=None, binding=None
 def project_corpus(binding, binding_sha256, output, *, root=ROOT):
     request = corpus_inputs(root)
     with tempfile.TemporaryDirectory() as scratch:
-        command = bootstrap.projection_command(Path(scratch), Path(binding), binding_sha256)
+        command = _exporter_command(Path(scratch), Path(binding), binding_sha256)
         records = emit(command, request)
     raw = _canonical(records)
     output = Path(output)
@@ -309,7 +467,14 @@ def arguments():
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
-    if argv[:1] == ['host']:
+    if argv[:1] == ['development']:
+        parser = argparse.ArgumentParser(description='Build the zero-import exporter from the development producer.')
+        mode = parser.add_mutually_exclusive_group(required=True)
+        mode.add_argument('--work', type=Path, help='fresh output directory')
+        mode.add_argument('--fingerprint', action='store_true', help='verify producer and print input fingerprint')
+        args = parser.parse_args(argv[1:])
+        print(fingerprint_development() if args.fingerprint else build_development(args.work)['exporter']['output'])
+    elif argv[:1] == ['host']:
         parser = argparse.ArgumentParser(description='Emit the canonical host inventory projection.')
         _add_binding(parser)
         parser.add_argument('--output', required=True, type=Path, help='new host projection path')
