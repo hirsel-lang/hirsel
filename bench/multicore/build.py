@@ -116,11 +116,21 @@ def time_rust_kernel(text, case):
 ''' + after)
 
 
-def build_rust(out, game, standard, s0=False, regimes=False, *,
+def rust_crate(control, out):
+    """Stage the frozen Rust peer crate from the offline control root (bench/http/controls.py)."""
+    spec = importlib.util.spec_from_file_location("rust_controls", ROOT / "bench/http/controls.py")
+    controls = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(controls)
+    staged = out / "rust-control"
+    shutil.rmtree(staged, ignore_errors=True)
+    return controls.stage(control, "multicore", staged)
+
+
+def build_rust(out, game, standard, s0=False, regimes=False, *, control,
                prefix=(ROOT / "tools/capped",), jobs=2, target=None):
     path = out / "rust"
     path.mkdir(exist_ok=True)
-    crate = BENCH / "rust"
+    crate = rust_crate(control, out)
     target = target or out / "cargo"
     if regimes:
         binaries = ["--bin", "regimes"]
@@ -314,6 +324,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--cargo-target", type=lambda path: Path(path).resolve())
+    parser.add_argument("--rust-control", type=lambda path: Path(path).resolve(),
+                        help="offline extraction of the frozen Rust peers (see README.md)")
     parser.add_argument("--game", type=Path, help=f"Benchmarks Game clone containing {GAME_REV}")
     parser.add_argument("--go", default="go")
     parser.add_argument("--goose", type=Path, help="Goose compiler built from d5ae5bbd")
@@ -341,12 +353,14 @@ def main():
     ]:
         if for_languages.intersection(languages) and getattr(options, needed) is None:
             parser.error(f"--{needed} is required for {', '.join(sorted(for_languages))}")
+    if "rust" in languages and options.rust_control is None:
+        parser.error("--rust-control is required for rust")
     out.mkdir(parents=True, exist_ok=True)
     succeeded = True
     for language in dict.fromkeys(languages):
         if language == "rust":
             build_rust(out, options.game, options.standard_rust, options.s0, options.regimes,
-                       target=options.cargo_target)
+                       control=options.rust_control, target=options.cargo_target)
         elif language == "go":
             build_go(out, options.game.resolve() if options.game else None, options.go)
         elif language == "hirsel":

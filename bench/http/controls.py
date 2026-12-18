@@ -1,4 +1,4 @@
-"""Frozen external Rust peers for the HTTP benchmarks.
+"""Frozen external Rust peers for the network and multicore benchmarks.
 
 Each crate is the original source at REVISION of UPSTREAM, extracted offline to a
 directory that keeps repository-relative paths (see README.md). Every pinned file is
@@ -37,34 +37,60 @@ CRATES = {
         "src/socket.rs": "05de86f4bff01211b7871a13b0de39e3a1af313577302daf5865b65660a7fb37",
         "src/tls.rs": "d22aec2af2a9b3c03c68a8ecee140a208004913e361d2bb04e44a2b885850a0e",
     }),
+    "multicore": ("bench/multicore/rust", {
+        "Cargo.toml": "12b892e0bef6a02ec5105770a4da08bea8638e640899388b7f7800619df9be92",
+        "Cargo.lock": "59873923eb62f3e7b81f725df43b00f92beb6d063ebbf9d808e8b07ff3d38fe6",
+        "rust-toolchain.toml": "da74f15d4ea22066934e0bfe22c80c56f370325f9cbec579de66f080046cca1c",
+        "src/bin/regimes.rs": "abe574a0e807bc92272e31ca237749102e9963db41b9896c28bcd2eea68dfbbf",
+        "src/bin/runtime.rs": "697fde6a6e0e210067eede4d6fedfbcf2ff94f5b11eae1cd6a241ac2175bcc65",
+        "src/bin/s0.rs": "90205de12002baf6de11c701f9e66167f7353afbee2d54fede3f2975f2297047",
+    }),
 }
+# Pinned files outside a crate's directory that its sources include by relative path,
+# by repository-relative path. The langarena pair is shared with the langarena peers.
+INCLUDED = {"multicore": {
+    "core/langarena/rust-matched/matmul.rs": "8a8f464ce600faff28f6eb40c8777859696cf78cc5878ebdbd4d0581aa2d31f1",
+    "core/langarena/rust-matched/support.rs": "8ac2bd5d91a1953f47f66b412d48521eb7ca5a8953b84e3a28be2f2788d343ca",
+}}
 # This checkout's paths that a crate's in-tree path dependencies resolve through: the
 # dependency and the workspace root it inherits package fields from.
 IN_TREE = {"objstore": ("Cargo.toml", "crates")}
 
 
-def stage(control, crate, destination):
-    """Copy the verified crate from the extraction root CONTROL into a new DESTINATION.
+def pins(crate):
+    """Every pinned file of CRATE as {repository-relative path: SHA-256}."""
+    base, files = CRATES[crate]
+    return {f"{base}/{name}": digest for name, digest in files.items()} | INCLUDED.get(crate, {})
 
-    The crate lands at its repository-relative path under DESTINATION, which is returned.
-    """
-    base, pins = CRATES[crate]
+
+def verified(control, crate):
+    """Read every pinned file of CRATE from the extraction root CONTROL, checking each."""
+    if control is None:
+        raise ValueError(f"--rust-control is required to build the {crate} Rust peer")
     sources = {}
-    for name, digest in pins.items():
-        path = Path(control) / base / name
+    for name, digest in pins(crate).items():
+        path = Path(control) / name
         sources[name] = path.read_bytes()
         if hashlib.sha256(sources[name]).hexdigest() != digest:
             raise ValueError(f"{path}: expected SHA-256 {digest} at {REVISION}")
+    return sources
+
+
+def stage(control, crate, destination):
+    """Copy the verified crate from the extraction root CONTROL into a new DESTINATION.
+
+    Files land at their repository-relative paths under DESTINATION. Returns the crate root.
+    """
+    sources = verified(control, crate)
     destination = Path(destination)
     destination.mkdir(parents=True)
-    root = destination / base
     for name, data in sources.items():
-        (root / name).parent.mkdir(parents=True, exist_ok=True)
-        (root / name).write_bytes(data)
+        (destination / name).parent.mkdir(parents=True, exist_ok=True)
+        (destination / name).write_bytes(data)
     for path in IN_TREE.get(crate, ()):
         (destination / path).parent.mkdir(parents=True, exist_ok=True)
         (destination / path).symlink_to(ROOT / path, target_is_directory=(ROOT / path).is_dir())
-    return root
+    return destination / CRATES[crate][0]
 
 
 if __name__ == "__main__":

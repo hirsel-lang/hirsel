@@ -4,7 +4,12 @@ Build from the repository root after `python3 tools/buck2/prepare.py`. Use the
 release driver and shipping archive paths printed by the following command.
 Build Goose at revision `d5ae5bbda990923fa4129f969c7f853c20d4d1e6` with a real C
 compiler. The Go reference used Go 1.26.4. The Rust reference uses the standalone
-benchmark crate's pinned Rust 1.99.0 and its lockfile.
+benchmark crate's pinned Rust 1.99.0 and its lockfile. That crate, with the
+langarena matmul sources it includes, is the original at
+`1163d25ed7fd1151459fc48aa21dac0392a6eb7f`, kept outside the tree as a frozen
+offline control. `build.py` checks each pinned file with
+`bench/http/controls.py`, refuses a missing or altered file, and builds only
+the checked bytes. Every Rust build needs `--rust-control`.
 
 ```sh
 taskset -c 0-11,16-27 .buck2/bin/buck2 build \
@@ -12,7 +17,11 @@ taskset -c 0-11,16-27 .buck2/bin/buck2 build \
   //:hirsel-cli-bin-hirsel //:hirsel-core-rt-archives
 
 git clone https://salsa.debian.org/benchmarksgame-team/benchmarksgame.git /tmp/benchmarks-game
-taskset -c 0-1 ./bench/multicore/build.py --out "$benchmark_bins" \
+control=$(mktemp -d)
+git archive 1163d25ed7fd1151459fc48aa21dac0392a6eb7f bench/multicore/rust \
+  core/langarena/rust-matched/matmul.rs core/langarena/rust-matched/support.rs |
+  tar -x -C "$control"
+taskset -c 0-1 ./bench/multicore/build.py --out "$benchmark_bins" --rust-control "$control" \
   --game /tmp/benchmarks-game --hirsel "$release_driver" \
   --runtime "$shipping_archive" --go /path/to/go --goose /path/to/goose
 ```
@@ -68,7 +77,7 @@ completed iterations and checksum. Both fields must match the hand-derived
 oracle independently on each side.
 
 ```sh
-taskset -c 0-1 ./bench/multicore/build.py --s0 --out "$benchmark_bins" \
+taskset -c 0-1 ./bench/multicore/build.py --s0 --out "$benchmark_bins" --rust-control "$control" \
   --hirsel "$release_driver" --runtime "$shipping_archive"
 ./bench/multicore/run.py --s0 \
   --build-cpus "$build_cpus" --measure-cpus "$measure_cpus" \
@@ -110,7 +119,7 @@ build directory. This keeps the FASTA input at n=25000000 distinct
 from the compact shared FASTA fixture.
 
 ```sh
-taskset -c 0-1 ./bench/multicore/build.py --standard-rust \
+taskset -c 0-1 ./bench/multicore/build.py --standard-rust --rust-control "$control" \
   --out "$rust_scale_bins" --game /tmp/benchmarks-game
 ./bench/multicore/run.py --standard-rust \
   --build-cpus "$build_cpus" --measure-cpus "$measure_cpus" \
@@ -202,7 +211,7 @@ taskset -c "$build_cpus" python3 tools/buck2/prepare.py
 taskset -c "$build_cpus" .buck2/bin/buck2 build -j2 \
   --target-platforms //tools/buck2:release --show-full-output \
   //:hirsel-cli-bin-hirsel //:hirsel-core-rt-archives
-taskset -c "$build_cpus" ./bench/multicore/build.py --regimes \
+taskset -c "$build_cpus" ./bench/multicore/build.py --regimes --rust-control "$control" \
   --out "$benchmark_bins" --hirsel "$release_driver" --runtime "$shipping_archive" --go "$go"
 
 rounds=(0 64 640 6400 64000)

@@ -140,6 +140,10 @@ def checked_peers(suites, cases, control):
         from bench.units.rust import control as a1
         a1.verified(control)
         peers["a1"] = {"revision": a1.REVISION, "sha256": a1.PINS}
+    if "regimes" in suites and any(case != "checkbox" for case in cases):
+        from bench.http import controls
+        controls.verified(control, "multicore")
+        peers["regimes"] = {"revision": controls.REVISION, "sha256": controls.pins("multicore")}
     return peers
 
 
@@ -183,15 +187,16 @@ def prepare(cache, commit, suites, cases, cargo_scratch=None, *, control=None):
                 entries = ("b.build_wire(out, prefix=(), jobs=4, target=scratch / 'wire' if scratch else None)",
                            "b.build_checkbox(out, cc, rt, prefix=(), jobs=4, wire=False)")
             else:
-                entries = ("b.build_rust(out, None, False, regimes=True, prefix=(), jobs=4, "
-                           "target=scratch / 'regimes' if scratch else None)",
+                entries = ("b.build_rust(out, None, False, regimes=True, control=Path(sys.argv[5]), prefix=(), "
+                           "jobs=4, target=scratch / 'regimes' if scratch else None)",
                            "sys.exit(not b.build_hirsel(out, cc, rt, 'llvm', regimes=True, prefix=(), jobs=4))")
             for entry in entries:
                 build_command([sys.executable, "-c",
                                "import sys; from pathlib import Path; from bench.multicore import build as b; "
                                "out, cc, rt = map(Path, sys.argv[1:4]); "
                                f"scratch = Path(sys.argv[4]) if sys.argv[4] else None; {entry}",
-                               bins, compiler, runtime, str(cargo_scratch) if cargo_scratch else ""], local=True)
+                               bins, compiler, runtime, str(cargo_scratch) if cargo_scratch else "",
+                               control or ""], local=True)
         if family in peers:
             manifest.setdefault("rust_controls", {})[family] = peers[family]
         recorded.update(hashes(cache, names))

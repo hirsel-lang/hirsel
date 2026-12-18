@@ -54,7 +54,7 @@ def commands(out, peers, go, scratch, *, rust_control):
                  "a1,regimes", "--regimes", ",".join(WEEKLY_REGIMES), "--repeats", "3", "--out", out / "fair",
                  "--rust-control", rust_control, "--cargo-scratch", scratch / "fair")],
         "game-build": python("multicore/build.py", "--out", out / "game-bins",
-                             "--cargo-target", scratch / "game",
+                             "--rust-control", rust_control, "--cargo-target", scratch / "game",
                              "--game", peers / "benchmarks-game", "--go", go,
                              "--goose", out / "goose-build/goose"),
     }
