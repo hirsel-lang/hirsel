@@ -87,6 +87,19 @@ _ARC_FUNCTIONS = {
 }
 
 def _import_startup(ctx, triple, source):
+    if ctx.attrs.variant == "empty":
+        lines = [
+            ".set HIRSEL_TASKS, 1",
+            cmd_args(source, format = '.include "{}"'),
+            '.section .data.rel.ro.hirsel_host_imports,"awR",%progbits',
+            ".p2align 3",
+            "__hirsel_atom_host_imports:",
+            ".size __hirsel_atom_host_imports, 0",
+            '.section .hirsel_host_names,"R",%progbits',
+            '.section .hirsel_task_abi,"R",%progbits',
+            '.ascii "hirsel-direct-empty-v1 linux-lp64 empty\\n"',
+        ]
+        return ctx.actions.write(triple + "/empty.s", lines + [""], with_inputs = True)
     arc = ctx.attrs.variant == "arc"
     signatures = _ARC_FUNCTIONS if arc else _TASK_FUNCTIONS
     layout = ["hirsel-direct-arc-v1 linux-lp64 unobserved"] if arc else _TASK_LAYOUT
@@ -125,6 +138,9 @@ def _import_startup(ctx, triple, source):
 def _target_shells_impl(ctx):
     kit = ctx.attrs._kit[DefaultInfo].default_outputs[0]
     llvm = ctx.attrs._llvm[DefaultInfo].default_outputs[0]
+    empty = ctx.attrs.variant == "empty"
+    if empty and ctx.attrs.runtimes:
+        fail("empty target shell must not take a runtime archive")
     outputs = {}
     views = {}
     for triple, source in ctx.attrs.startup.items():
@@ -137,12 +153,17 @@ def _target_shells_impl(ctx):
             category = "target_shell_assemble",
             identifier = triple,
         )
-        runtime = ctx.attrs.runtimes[triple][DefaultInfo].default_outputs[0]
+        runtime = "-" if empty else ctx.attrs.runtimes[triple][DefaultInfo].default_outputs[0]
         name = triple + "/hirsel-target-shell"
         shell = ctx.actions.declare_output(name)
         # LLD pads RELRO to the common page, while the data reservation starts
         # on MAXPAGESIZE. The two must meet even on a 64 KiB Linux target.
         options = ["-z", "common-page-size=65536"] if triple == "aarch64-unknown-linux-gnu" else []
+        if empty:
+            link_map = ctx.actions.declare_output(triple + "/link.map")
+            options.append(cmd_args(link_map.as_output(), format = "-Map={}"))
+            outputs[triple + "/link.map"] = link_map
+            views[triple + ".map"] = [DefaultInfo(default_output = link_map)]
         ctx.actions.run(
             cmd_args("python3", ctx.attrs._link, kit, triple, runtime, shell.as_output(), startup, ctx.attrs.layout, options),
             category = "target_shell_link",
@@ -155,9 +176,9 @@ def _target_shells_impl(ctx):
 hirsel_target_shells = rule(
     impl = _target_shells_impl,
     attrs = {
-        "variant": attrs.enum(["base", "live", "exec", "arc"]),
+        "variant": attrs.enum(["base", "live", "exec", "arc", "empty"]),
         "startup": attrs.dict(attrs.string(), attrs.source()),
-        "runtimes": attrs.dict(attrs.string(), attrs.dep()),
+        "runtimes": attrs.dict(attrs.string(), attrs.dep(), default = {}),
         "layout": attrs.source(),
         "_kit": attrs.dep(default = "root//tools/buck2/native-toolchain:kit"),
         "_link": attrs.source(default = "root//tools/toolchain-dist:link_exec_helper.py"),
