@@ -4,16 +4,16 @@ use std::cell::UnsafeCell;
 use std::collections::HashSet;
 use std::hint;
 use std::process;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Barrier, Mutex};
 use std::thread;
 use std::time::Instant;
 
 use workload::{
     generate_mixed_keys, generate_mode_keys, key_hash1, key_hash2, make_skew_pool, mix64,
     parse_args, percentile, pin_current_thread, recv_with_policy, shard_hash, skew_wave_indices,
-    CallerStats, ClaimReply, Config, FutexGate, MultiWaveBarrier, POLL_ADAPT_INIT, MAX_KEY_LEN,
+    CallerStats, ClaimReply, Config, Sample, MAX_KEY_LEN, POLL_ADAPT_INIT,
 };
 
 #[repr(C, align(64))]
@@ -309,564 +309,318 @@ impl AtomicClaimTable {
     }
 }
 
+#[derive(Default)]
+struct Service {
+    requests: u64,
+    replies: u64,
+    wins: u64,
+    repeats: u64,
+    refused: u64,
+    rotations: u64,
+}
+
 enum OwnerMsg {
     Claim { caller: usize, key: Vec<u8> },
-    Reset(SyncSender<()>),
-    Stop(SyncSender<u64>),
+    Reset(SyncSender<Service>),
+    Stop,
 }
 
-fn run_atomic(cfg: &Config, origin: Instant, epoch_salt: u64) -> (Vec<CallerStats>, u64) {
-    let table = Arc::new(AtomicClaimTable::new(cfg.max_keys, cfg.refuse_at, cfg.callers));
-    let warm_arrived = Arc::new(AtomicUsize::new(0));
-    let gate_warm = Arc::new(FutexGate::new());
-    let gate_go = Arc::new(FutexGate::new());
-    let ep2_arrived = Arc::new(AtomicUsize::new(0));
-    let gate_ep2_ready = Arc::new(FutexGate::new());
-    let gate_ep2_go = Arc::new(FutexGate::new());
-    let skew_barrier = Arc::new(MultiWaveBarrier::new(cfg.callers, 8));
-    let warm_salt = mix64(cfg.seed ^ 0x1111111111111111);
-    let reset_phase = cfg.mode == "reset";
-    let skew_phase = cfg.mode == "skew";
-    let skew_pool = if skew_phase {
-        Arc::new(make_skew_pool(cfg.max_keys * 3, epoch_salt))
-    } else {
-        Arc::new(Vec::new())
-    };
-
-    let mut handles = Vec::with_capacity(cfg.callers);
-    for c in 0..cfg.callers {
-        let table = Arc::clone(&table);
-        let warm_arrived = Arc::clone(&warm_arrived);
-        let gate_warm = Arc::clone(&gate_warm);
-        let gate_go = Arc::clone(&gate_go);
-        let ep2_arrived = Arc::clone(&ep2_arrived);
-        let gate_ep2_ready = Arc::clone(&gate_ep2_ready);
-        let gate_ep2_go = Arc::clone(&gate_ep2_go);
-        let skew_barrier = Arc::clone(&skew_barrier);
-        let skew_pool = Arc::clone(&skew_pool);
-        let mode = cfg.mode.clone();
-        let callers = cfg.callers;
-        let ops = cfg.ops;
-        let warmup = cfg.warmup;
-        let seed = cfg.seed;
-        let w = cfg.max_keys;
-        handles.push(thread::spawn(move || {
-            let warm_keys = generate_mixed_keys(c as u64, callers as u64, warmup, seed, warm_salt);
-            let timed_keys =
-                generate_mode_keys(&mode, c as u64, callers as u64, ops, seed, epoch_salt);
-            let mut first_lat_ns = Vec::with_capacity(ops);
-            let mut repeat_lat_ns = Vec::with_capacity(ops);
-            for k in &warm_keys {
-                let _ = table.claim(c, k);
-            }
-            if warm_arrived.fetch_add(1, Ordering::AcqRel) + 1 == callers {
-                gate_warm.open(1);
-            }
-            gate_go.wait_for(1);
-
-            let mut first_wins = 0u64;
-            let mut repeats = 0u64;
-            let mut refused = 0u64;
-            let mut win_xor = 0u64;
-            let mut win_sum = 0u64;
-
-            let first_start_ns = origin.elapsed().as_nanos() as u64;
-            if skew_phase {
-                for wave in 0..7 {
-                    let idxs = skew_wave_indices(wave, w, c);
-                    let mut wf = 0u64;
-                    let mut wr = 0u64;
-                    let mut wref = 0u64;
-                    let mut wxor = 0u64;
-                    let mut wsum = 0u64;
-                    for &idx in &idxs {
-                        let k = &skew_pool[idx];
-                        let t0 = Instant::now();
-                        let rep = table.claim(c, k);
-                        let dt = t0.elapsed().as_nanos() as u64;
-                        match rep {
-                            ClaimReply::FirstWin => {
-                                wf += 1;
-                                first_wins += 1;
-                                let h1 = key_hash1(k);
-                                let h2 = key_hash2(k);
-                                wxor ^= h1;
-                                wsum = wsum.wrapping_add(h2);
-                                win_xor ^= h1;
-                                win_sum = win_sum.wrapping_add(h2);
-                                first_lat_ns.push(dt);
-                            }
-                            ClaimReply::Repeat => {
-                                wr += 1;
-                                repeats += 1;
-                                repeat_lat_ns.push(dt);
-                            }
-                            ClaimReply::Refused => {
-                                wref += 1;
-                                refused += 1;
-                            }
-                        }
-                    }
-                    eprintln!(
-                        "SKEW_CALLER id={} wave={} first={} rep={} ref={} xor={} sum={}",
-                        c, wave, wf, wr, wref, wxor, wsum
-                    );
-                    skew_barrier.wait(wave);
-                }
-            } else {
-                for k in &timed_keys {
-                    let t0 = Instant::now();
-                    let rep = table.claim(c, k);
-                    let dt = t0.elapsed().as_nanos() as u64;
-                    match rep {
-                        ClaimReply::FirstWin => {
-                            first_wins += 1;
-                            win_xor ^= key_hash1(k);
-                            win_sum = win_sum.wrapping_add(key_hash2(k));
-                            first_lat_ns.push(dt);
-                        }
-                        ClaimReply::Repeat => {
-                            repeats += 1;
-                            repeat_lat_ns.push(dt);
-                        }
-                        ClaimReply::Refused => refused += 1,
-                    }
-                }
-            }
-            let finish_ns = origin.elapsed().as_nanos() as u64;
-
-            if reset_phase {
-                if ep2_arrived.fetch_add(1, Ordering::AcqRel) + 1 == callers {
-                    gate_ep2_ready.open(1);
-                }
-                gate_ep2_go.wait_for(1);
-                let mut ep2_first = 0u64;
-                let mut ep2_rep = 0u64;
-                let mut ep2_xor = 0u64;
-                let mut ep2_sum = 0u64;
-                for k in &timed_keys {
-                    match table.claim(c, k) {
-                        ClaimReply::FirstWin => {
-                            ep2_first += 1;
-                            ep2_xor ^= key_hash1(k);
-                            ep2_sum = ep2_sum.wrapping_add(key_hash2(k));
-                        }
-                        ClaimReply::Repeat => ep2_rep += 1,
-                        ClaimReply::Refused => refused += 1,
-                    }
-                }
-                let mut ep2_second_first = 0u64;
-                let mut ep2_second_rep = 0u64;
-                for k in &timed_keys {
-                    match table.claim(c, k) {
-                        ClaimReply::FirstWin => ep2_second_first += 1,
-                        ClaimReply::Repeat => ep2_second_rep += 1,
-                        ClaimReply::Refused => refused += 1,
-                    }
-                }
-                eprintln!(
-                    "RESET_CALLER id={} ep1_first={} ep2_first={} ep2_rep={} ep2_xor={} ep2_sum={} ep2_wave2_first={} ep2_wave2_rep={}",
-                    c, first_wins, ep2_first, ep2_rep, ep2_xor, ep2_sum, ep2_second_first, ep2_second_rep
-                );
-            }
-
-            CallerStats {
-                first_start_ns,
-                finish_ns,
-                first_wins,
-                repeats,
-                refused,
-                errors: 0,
-                win_xor,
-                win_sum,
-                first_lat_ns,
-                repeat_lat_ns,
-            }
-        }));
+fn serve(
+    cfg: &Config,
+    owner_rx: mpsc::Receiver<OwnerMsg>,
+    replies: Vec<SyncSender<ClaimReply>>,
+) -> Service {
+    if cfg.dedicated_owner {
+        pin_current_thread(&[cfg.owner_cpu]);
     }
-
-    gate_warm.wait_for(1);
-    table.reset();
-    gate_go.open(1);
-    if reset_phase {
-        gate_ep2_ready.wait_for(1);
-        table.reset();
-        gate_ep2_go.open(1);
-    }
-
-    let stats: Vec<CallerStats> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    let rots = table.rotations();
-    (stats, rots)
-}
-
-fn run_owner(cfg: &Config, origin: Instant, epoch_salt: u64) -> (Vec<CallerStats>, u64) {
-    let mut reply_txs = Vec::with_capacity(cfg.callers);
-    let mut reply_rxs = Vec::with_capacity(cfg.callers);
-    for _ in 0..cfg.callers {
-        let (tx, rx) = mpsc::sync_channel::<ClaimReply>(2);
-        reply_txs.push(tx);
-        reply_rxs.push(Some(rx));
-    }
-
-    let (owner_tx, owner_rx) = mpsc::sync_channel::<OwnerMsg>(256);
-    let replies = reply_txs.clone();
     let owner_policy = cfg.owner_policy;
-    let dedicated = cfg.dedicated_owner;
-    let owner_cpu = cfg.owner_cpu;
     let max_keys = cfg.max_keys;
     let refuse_at = cfg.refuse_at;
-    let owner_handle = thread::spawn(move || {
-        if dedicated {
-            pin_current_thread(&[owner_cpu]);
-        }
-        let mut current: HashSet<Vec<u8>> = HashSet::with_capacity(max_keys.min(262144));
-        let mut previous: HashSet<Vec<u8>> = HashSet::new();
-        let mut admitted: usize = 0;
-        let mut rotations: u64 = 0;
-        let mut budget = POLL_ADAPT_INIT;
-        while let Some(msg) = recv_with_policy(&owner_rx, owner_policy, &mut budget) {
-            match msg {
-                OwnerMsg::Claim { caller, key } => {
-                    let reply = if current.contains(&key)
-                        || (!previous.is_empty() && previous.contains(&key))
-                    {
-                        ClaimReply::Repeat
-                    } else if refuse_at > 0 && admitted >= refuse_at {
-                        ClaimReply::Refused
-                    } else {
-                        if current.len() >= max_keys {
-                            previous = std::mem::take(&mut current);
-                            rotations += 1;
-                        }
-                        current.insert(key);
-                        admitted += 1;
-                        ClaimReply::FirstWin
-                    };
-                    let _ = replies[caller].send(reply);
-                }
-                OwnerMsg::Reset(ack) => {
-                    current.clear();
-                    previous.clear();
-                    admitted = 0;
-                    rotations = 0;
-                    let _ = ack.send(());
-                }
-                OwnerMsg::Stop(ack) => {
-                    let _ = ack.send(rotations);
-                    break;
+    let mut current: HashSet<Vec<u8>> = HashSet::with_capacity(max_keys.min(262144));
+    let mut previous: HashSet<Vec<u8>> = HashSet::new();
+    let mut admitted: usize = 0;
+    let mut service = Service::default();
+    let mut budget = POLL_ADAPT_INIT;
+    while let Some(msg) = recv_with_policy(&owner_rx, owner_policy, &mut budget) {
+        match msg {
+            OwnerMsg::Claim { caller, key } => {
+                service.requests += 1;
+                let reply = if current.contains(&key)
+                    || (!previous.is_empty() && previous.contains(&key))
+                {
+                    ClaimReply::Repeat
+                } else if refuse_at > 0 && admitted >= refuse_at {
+                    ClaimReply::Refused
+                } else {
+                    if current.len() >= max_keys {
+                        previous = std::mem::take(&mut current);
+                        service.rotations += 1;
+                    }
+                    current.insert(key);
+                    admitted += 1;
+                    ClaimReply::FirstWin
+                };
+                replies[caller].send(reply).unwrap();
+                service.replies += 1;
+                match reply {
+                    ClaimReply::FirstWin => service.wins += 1,
+                    ClaimReply::Repeat => service.repeats += 1,
+                    ClaimReply::Refused => service.refused += 1,
                 }
             }
-        }
-    });
 
-    let warm_arrived = Arc::new(AtomicUsize::new(0));
-    let gate_warm = Arc::new(FutexGate::new());
-    let gate_go = Arc::new(FutexGate::new());
-    let ep2_arrived = Arc::new(AtomicUsize::new(0));
-    let gate_ep2_ready = Arc::new(FutexGate::new());
-    let gate_ep2_go = Arc::new(FutexGate::new());
-    let skew_barrier = Arc::new(MultiWaveBarrier::new(cfg.callers, 8));
+            OwnerMsg::Reset(ack) => {
+                current.clear();
+                previous.clear();
+                admitted = 0;
+                ack.send(std::mem::take(&mut service)).unwrap();
+            }
+            OwnerMsg::Stop => return service,
+        }
+    }
+    panic!("owner disconnected")
+}
+
+const STRIDE: usize = 1024;
+
+fn run_caller(
+    c: usize,
+    cfg: &Config,
+    origin: Instant,
+    phase: &Barrier,
+    progress: &Barrier,
+    mut claim: impl FnMut(&mut Vec<u8>) -> ClaimReply,
+) -> CallerStats {
+    if cfg.dedicated_owner {
+        pin_current_thread(&cfg.caller_cpus);
+    }
+    let salt = mix64(cfg.seed ^ 0x2222222222222222);
     let warm_salt = mix64(cfg.seed ^ 0x1111111111111111);
-    let reset_phase = cfg.mode == "reset";
-    let skew_phase = cfg.mode == "skew";
-    let skew_pool = if skew_phase {
-        Arc::new(make_skew_pool(cfg.max_keys * 3, epoch_salt))
-    } else {
-        Arc::new(Vec::new())
+    let warm_keys = generate_mixed_keys(
+        c as u64,
+        cfg.callers as u64,
+        cfg.warmup,
+        cfg.seed,
+        warm_salt,
+    );
+    let generate = || {
+        generate_mode_keys(
+            &cfg.mode,
+            c as u64,
+            cfg.callers as u64,
+            cfg.ops,
+            cfg.seed,
+            salt,
+        )
     };
-
-    let mut handles = Vec::with_capacity(cfg.callers);
-    for c in 0..cfg.callers {
-        let tx = owner_tx.clone();
-        let rx = reply_rxs[c].take().unwrap();
-        let warm_arrived = Arc::clone(&warm_arrived);
-        let gate_warm = Arc::clone(&gate_warm);
-        let gate_go = Arc::clone(&gate_go);
-        let ep2_arrived = Arc::clone(&ep2_arrived);
-        let gate_ep2_ready = Arc::clone(&gate_ep2_ready);
-        let gate_ep2_go = Arc::clone(&gate_ep2_go);
-        let skew_barrier = Arc::clone(&skew_barrier);
-        let skew_pool = Arc::clone(&skew_pool);
-        let mode = cfg.mode.clone();
-        let callers = cfg.callers;
-        let ops = cfg.ops;
-        let warmup = cfg.warmup;
-        let seed = cfg.seed;
-        let w = cfg.max_keys;
-        let caller_policy = cfg.caller_policy;
-        let dedicated = cfg.dedicated_owner;
-        let caller_cpus = cfg.caller_cpus.clone();
-        handles.push(thread::spawn(move || {
-            if dedicated {
-                pin_current_thread(&caller_cpus);
-            }
-            let warm_keys = generate_mixed_keys(c as u64, callers as u64, warmup, seed, warm_salt);
-            let timed_keys =
-                generate_mode_keys(&mode, c as u64, callers as u64, ops, seed, epoch_salt);
-            let mut first_lat_ns = Vec::with_capacity(ops);
-            let mut repeat_lat_ns = Vec::with_capacity(ops);
-            let mut budget = POLL_ADAPT_INIT;
-            for k in warm_keys {
-                tx.send(OwnerMsg::Claim { caller: c, key: k }).unwrap();
-                let _ = recv_with_policy(&rx, caller_policy, &mut budget).unwrap();
-            }
-            if warm_arrived.fetch_add(1, Ordering::AcqRel) + 1 == callers {
-                gate_warm.open(1);
-            }
-            gate_go.wait_for(1);
-
-            let mut first_wins = 0u64;
-            let mut repeats = 0u64;
-            let mut refused = 0u64;
-            let mut errors = 0u64;
-            let mut win_xor = 0u64;
-            let mut win_sum = 0u64;
-
-            let mut timed_keys_opt = if reset_phase || skew_phase {
-                None
-            } else {
-                Some(timed_keys)
-            };
-            let saved_keys = if reset_phase {
-                generate_mode_keys(&mode, c as u64, callers as u64, ops, seed, epoch_salt)
-            } else {
-                Vec::new()
-            };
-
-            let first_start_ns = origin.elapsed().as_nanos() as u64;
-            if skew_phase {
-                for wave in 0..7 {
-                    let idxs = skew_wave_indices(wave, w, c);
-                    let mut wf = 0u64;
-                    let mut wr = 0u64;
-                    let mut wref = 0u64;
-                    let mut wxor = 0u64;
-                    let mut wsum = 0u64;
-                    for &idx in &idxs {
-                        let k = &skew_pool[idx];
-                        let h1 = key_hash1(k);
-                        let h2 = key_hash2(k);
-                        let t0 = Instant::now();
-                        if tx
-                            .send(OwnerMsg::Claim {
-                                caller: c,
-                                key: k.clone(),
-                            })
-                            .is_err()
-                        {
-                            errors += 1;
-                            continue;
-                        }
-                        let rep = match recv_with_policy(&rx, caller_policy, &mut budget) {
-                            Some(r) => r,
-                            None => {
-                                errors += 1;
-                                continue;
-                            }
-                        };
-                        let dt = t0.elapsed().as_nanos() as u64;
-                        match rep {
-                            ClaimReply::FirstWin => {
-                                wf += 1;
-                                first_wins += 1;
-                                wxor ^= h1;
-                                wsum = wsum.wrapping_add(h2);
-                                win_xor ^= h1;
-                                win_sum = win_sum.wrapping_add(h2);
-                                first_lat_ns.push(dt);
-                            }
-                            ClaimReply::Repeat => {
-                                wr += 1;
-                                repeats += 1;
-                                repeat_lat_ns.push(dt);
-                            }
-                            ClaimReply::Refused => {
-                                wref += 1;
-                                refused += 1;
-                            }
-                        }
-                    }
-                    eprintln!(
-                        "SKEW_CALLER id={} wave={} first={} rep={} ref={} xor={} sum={}",
-                        c, wave, wf, wr, wref, wxor, wsum
-                    );
-                    skew_barrier.wait(wave);
+    let mut keys = generate();
+    let skew = cfg.mode == "skew";
+    let pool = if skew {
+        make_skew_pool(cfg.max_keys * 3, salt)
+    } else {
+        Vec::new()
+    };
+    for mut key in warm_keys {
+        claim(&mut key);
+    }
+    let mut stats = CallerStats {
+        samples: Vec::with_capacity(if skew { 9 * cfg.max_keys } else { cfg.ops }),
+        first_lat_ns: Vec::with_capacity(cfg.ops),
+        repeat_lat_ns: Vec::with_capacity(cfg.ops),
+        ..Default::default()
+    };
+    phase.wait();
+    phase.wait();
+    for wave in 0..if skew { 7 } else { 1 } {
+        if skew {
+            keys = skew_wave_indices(wave, cfg.max_keys, c)
+                .into_iter()
+                .map(|idx| pool[idx].clone())
+                .collect();
+        }
+        let (mut wf, mut wr, mut wref, mut wxor, mut wsum) = (0, 0, 0, 0, 0u64);
+        for (i, key) in keys.iter_mut().enumerate() {
+            let (h1, h2) = hint::black_box((key_hash1(key), key_hash2(key)));
+            let t0 = Instant::now();
+            let reply = claim(key);
+            let t1 = Instant::now();
+            let dt = (t1 - t0).as_nanos() as u64;
+            stats.samples.push(Sample {
+                start_ns: (t0 - origin).as_nanos() as u64,
+                end_ns: (t1 - origin).as_nanos() as u64,
+                won: reply == ClaimReply::FirstWin,
+            });
+            match reply {
+                ClaimReply::FirstWin => {
+                    wf += 1;
+                    wxor ^= h1;
+                    wsum = wsum.wrapping_add(h2);
+                    stats.first_lat_ns.push(dt);
                 }
-            } else if let Some(owned_keys) = timed_keys_opt.take() {
-                for k in owned_keys {
-                    let h1 = key_hash1(&k);
-                    let h2 = key_hash2(&k);
-                    let t0 = Instant::now();
-                    if tx.send(OwnerMsg::Claim { caller: c, key: k }).is_err() {
-                        errors += 1;
-                        continue;
-                    }
-                    let rep = match recv_with_policy(&rx, caller_policy, &mut budget) {
-                        Some(r) => r,
-                        None => {
-                            errors += 1;
-                            continue;
-                        }
-                    };
-                    let dt = t0.elapsed().as_nanos() as u64;
-                    match rep {
-                        ClaimReply::FirstWin => {
-                            first_wins += 1;
-                            win_xor ^= h1;
-                            win_sum = win_sum.wrapping_add(h2);
-                            first_lat_ns.push(dt);
-                        }
-                        ClaimReply::Repeat => {
-                            repeats += 1;
-                            repeat_lat_ns.push(dt);
-                        }
-                        ClaimReply::Refused => refused += 1,
-                    }
+                ClaimReply::Repeat => {
+                    wr += 1;
+                    stats.repeat_lat_ns.push(dt);
                 }
+                ClaimReply::Refused => wref += 1,
+            }
+            if !skew && cfg.callers > 1 && i + 1 < cfg.ops && (i + 1) % STRIDE == 0 {
+                progress.wait();
+            }
+        }
+        stats.first_wins += wf;
+        stats.repeats += wr;
+        stats.refused += wref;
+        stats.win_xor ^= wxor;
+        stats.win_sum = stats.win_sum.wrapping_add(wsum);
+        if skew {
+            eprintln!("SKEW_CALLER id={c} wave={wave} first={wf} rep={wr} ref={wref} xor={wxor} sum={wsum}");
+            progress.wait();
+        }
+    }
+    if cfg.mode == "reset" {
+        phase.wait();
+        phase.wait();
+        let (mut first, mut rep, mut xor, mut sum) = (0, 0, 0, 0u64);
+        let mut second = generate();
+        for mut key in generate() {
+            let (h1, h2) = (key_hash1(&key), key_hash2(&key));
+            match claim(&mut key) {
+                ClaimReply::FirstWin => {
+                    first += 1;
+                    xor ^= h1;
+                    sum = sum.wrapping_add(h2);
+                }
+                ClaimReply::Repeat => rep += 1,
+                ClaimReply::Refused => panic!("reset refused"),
+            }
+        }
+        let (mut w2_first, mut w2_rep) = (0, 0);
+        for key in &mut second {
+            match claim(key) {
+                ClaimReply::FirstWin => w2_first += 1,
+                ClaimReply::Repeat => w2_rep += 1,
+                ClaimReply::Refused => panic!("reset refused"),
+            }
+        }
+        eprintln!("RESET_CALLER id={c} ep1_first={} ep2_first={first} ep2_rep={rep} ep2_xor={xor} ep2_sum={sum} ep2_wave2_first={w2_first} ep2_wave2_rep={w2_rep}", stats.first_wins);
+    }
+    stats
+}
+
+fn run(cfg: &Config, origin: Instant) -> (Vec<CallerStats>, Service) {
+    let phase = &Barrier::new(cfg.callers + 1);
+    let progress = &Barrier::new(cfg.callers);
+    let table = match cfg.arm.as_str() {
+        "atomic" => {
+            assert!(!cfg.dedicated_owner);
+            Some(AtomicClaimTable::new(
+                cfg.max_keys,
+                cfg.refuse_at,
+                cfg.callers,
+            ))
+        }
+        "owner" => None,
+        _ => process::exit(2),
+    };
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let (tx, rx) = mpsc::sync_channel(256);
+        let mut replies = Vec::new();
+        for c in 0..cfg.callers {
+            handles.push(if let Some(table) = table.as_ref() {
+                scope.spawn(move || {
+                    run_caller(c, cfg, origin, phase, progress, |key| table.claim(c, key))
+                })
             } else {
-                for k in &saved_keys {
-                    let h1 = key_hash1(k);
-                    let h2 = key_hash2(k);
-                    let t0 = Instant::now();
-                    if tx
-                        .send(OwnerMsg::Claim {
+                let (reply_tx, reply_rx) = mpsc::sync_channel(2);
+                replies.push(reply_tx);
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let mut budget = POLL_ADAPT_INIT;
+                    run_caller(c, cfg, origin, phase, progress, |key| {
+                        tx.send(OwnerMsg::Claim {
                             caller: c,
-                            key: k.clone(),
+                            key: std::mem::take(key),
                         })
-                        .is_err()
-                    {
-                        errors += 1;
-                        continue;
-                    }
-                    let rep = match recv_with_policy(&rx, caller_policy, &mut budget) {
-                        Some(r) => r,
-                        None => {
-                            errors += 1;
-                            continue;
-                        }
-                    };
-                    let dt = t0.elapsed().as_nanos() as u64;
-                    match rep {
-                        ClaimReply::FirstWin => {
-                            first_wins += 1;
-                            win_xor ^= h1;
-                            win_sum = win_sum.wrapping_add(h2);
-                            first_lat_ns.push(dt);
-                        }
-                        ClaimReply::Repeat => {
-                            repeats += 1;
-                            repeat_lat_ns.push(dt);
-                        }
-                        ClaimReply::Refused => refused += 1,
-                    }
-                }
-            }
-            let finish_ns = origin.elapsed().as_nanos() as u64;
-
-            if reset_phase {
-                if ep2_arrived.fetch_add(1, Ordering::AcqRel) + 1 == callers {
-                    gate_ep2_ready.open(1);
-                }
-                gate_ep2_go.wait_for(1);
-                let mut ep2_first = 0u64;
-                let mut ep2_rep = 0u64;
-                let mut ep2_xor = 0u64;
-                let mut ep2_sum = 0u64;
-                for k in &saved_keys {
-                    let h1 = key_hash1(k);
-                    let h2 = key_hash2(k);
-                    tx.send(OwnerMsg::Claim {
-                        caller: c,
-                        key: k.clone(),
+                        .unwrap();
+                        recv_with_policy(&reply_rx, cfg.caller_policy, &mut budget).unwrap()
                     })
-                    .unwrap();
-                    match recv_with_policy(&rx, caller_policy, &mut budget).unwrap() {
-                        ClaimReply::FirstWin => {
-                            ep2_first += 1;
-                            ep2_xor ^= h1;
-                            ep2_sum = ep2_sum.wrapping_add(h2);
-                        }
-                        ClaimReply::Repeat => ep2_rep += 1,
-                        ClaimReply::Refused => refused += 1,
-                    }
+                })
+            });
+        }
+        let owner = table
+            .is_none()
+            .then(|| scope.spawn(move || serve(cfg, rx, replies)));
+        let reset = || {
+            phase.wait();
+            let result = if let Some(table) = &table {
+                let rotations = table.rotations();
+                table.reset();
+                Service {
+                    rotations,
+                    ..Default::default()
                 }
-                let mut ep2_second_first = 0u64;
-                let mut ep2_second_rep = 0u64;
-                for k in &saved_keys {
-                    tx.send(OwnerMsg::Claim {
-                        caller: c,
-                        key: k.clone(),
-                    })
-                    .unwrap();
-                    match recv_with_policy(&rx, caller_policy, &mut budget).unwrap() {
-                        ClaimReply::FirstWin => ep2_second_first += 1,
-                        ClaimReply::Repeat => ep2_second_rep += 1,
-                        ClaimReply::Refused => refused += 1,
-                    }
-                }
-                eprintln!(
-                    "RESET_CALLER id={} ep1_first={} ep2_first={} ep2_rep={} ep2_xor={} ep2_sum={} ep2_wave2_first={} ep2_wave2_rep={}",
-                    c, first_wins, ep2_first, ep2_rep, ep2_xor, ep2_sum, ep2_second_first, ep2_second_rep
-                );
+            } else {
+                let (ack, done) = mpsc::sync_channel(1);
+                tx.send(OwnerMsg::Reset(ack)).unwrap();
+                done.recv().unwrap()
+            };
+            phase.wait();
+            result
+        };
+        let warm = reset();
+        if owner.is_some() {
+            assert_eq!(warm.requests, (cfg.callers * cfg.warmup) as u64);
+            assert_eq!(warm.replies, warm.requests);
+        }
+        let timed = (cfg.mode == "reset").then(reset);
+        let stats: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let last = if let Some(owner) = owner {
+            tx.send(OwnerMsg::Stop).unwrap();
+            let last = owner.join().unwrap();
+            if let Some(epoch) = &timed {
+                assert_eq!(last.requests, (2 * cfg.callers * cfg.ops) as u64);
+                assert_eq!(last.replies, last.requests);
+                assert_eq!(last.wins, epoch.wins);
+                assert_eq!(last.repeats, epoch.repeats + epoch.requests);
             }
-
-            CallerStats {
-                first_start_ns,
-                finish_ns,
-                first_wins,
-                repeats,
-                refused,
-                errors,
-                win_xor,
-                win_sum,
-                first_lat_ns,
-                repeat_lat_ns,
+            last
+        } else {
+            Service {
+                rotations: table.as_ref().unwrap().rotations(),
+                ..Default::default()
             }
-        }));
-    }
-
-    gate_warm.wait_for(1);
-    {
-        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
-        owner_tx.send(OwnerMsg::Reset(ack_tx)).unwrap();
-        ack_rx.recv().unwrap();
-    }
-    gate_go.open(1);
-
-    if reset_phase {
-        gate_ep2_ready.wait_for(1);
-        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
-        owner_tx.send(OwnerMsg::Reset(ack_tx)).unwrap();
-        ack_rx.recv().unwrap();
-        gate_ep2_go.open(1);
-    }
-
-    let stats: Vec<CallerStats> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    let (stop_tx, stop_rx) = mpsc::sync_channel::<u64>(1);
-    let _ = owner_tx.send(OwnerMsg::Stop(stop_tx));
-    let rots = stop_rx.recv().unwrap_or(0);
-    owner_handle.join().unwrap();
-    (stats, rots)
+        };
+        (stats, timed.unwrap_or(last))
+    })
 }
 
 fn main() {
     let cfg = parse_args();
     let origin = Instant::now();
-    let epoch_salt = mix64(cfg.seed ^ 0x2222222222222222);
-
-    let (stats, rotations) = match cfg.arm.as_str() {
-        "atomic" => run_atomic(&cfg, origin, epoch_salt),
-        "owner" => run_owner(&cfg, origin, epoch_salt),
-        _ => {
-            eprintln!("unknown arm: {}", cfg.arm);
-            process::exit(2);
-        }
-    };
-
-    let min_start = stats.iter().map(|s| s.first_start_ns).min().unwrap_or(0);
-    let max_start = stats.iter().map(|s| s.first_start_ns).max().unwrap_or(0);
-    let min_end = stats.iter().map(|s| s.finish_ns).min().unwrap_or(0);
-    let max_end = stats.iter().map(|s| s.finish_ns).max().unwrap_or(0);
+    assert!(cfg.ops > 0 && cfg.callers > 0 && cfg.max_keys > 0);
+    let (stats, service) = run(&cfg, origin);
+    let rotations = service.rotations;
+    let min_start = stats
+        .iter()
+        .map(|s| s.samples.first().unwrap().start_ns)
+        .min()
+        .unwrap_or(0);
+    let max_start = stats
+        .iter()
+        .map(|s| s.samples.first().unwrap().start_ns)
+        .max()
+        .unwrap_or(0);
+    let min_end = stats
+        .iter()
+        .map(|s| s.samples.last().unwrap().end_ns)
+        .min()
+        .unwrap_or(0);
+    let max_end = stats
+        .iter()
+        .map(|s| s.samples.last().unwrap().end_ns)
+        .max()
+        .unwrap_or(0);
     let span_ns = max_end.saturating_sub(min_start);
     let overlap_ok = if max_start < min_end { 1 } else { 0 };
     let overlap_ns = min_end.saturating_sub(max_start);
@@ -874,7 +628,7 @@ fn main() {
     let first_wins: u64 = stats.iter().map(|s| s.first_wins).sum();
     let repeats: u64 = stats.iter().map(|s| s.repeats).sum();
     let refused: u64 = stats.iter().map(|s| s.refused).sum();
-    let errors: u64 = stats.iter().map(|s| s.errors).sum();
+    let errors = 0;
     let total_ops = first_wins + repeats + refused + errors;
     let win_xor = stats.iter().fold(0u64, |acc, s| acc ^ s.win_xor);
     let win_sum = stats
@@ -883,7 +637,20 @@ fn main() {
 
     let mut first_all = Vec::with_capacity(first_wins as usize);
     let mut repeat_all = Vec::with_capacity(repeats as usize);
-    for s in &stats {
+    let mut common_replies = 0;
+    let mut common_wins = 0;
+    for (id, s) in stats.iter().enumerate() {
+        let mut inside = 0;
+        let mut wins = 0;
+        for sample in &s.samples {
+            if sample.end_ns >= max_start && sample.end_ns <= min_end {
+                inside += 1;
+                wins += u64::from(sample.won);
+            }
+        }
+        common_replies += inside;
+        common_wins += wins;
+        eprintln!("CALLER id={id} start={} finish={} replies={} wins={} common_replies={inside} common_wins={wins}", s.samples[0].start_ns, s.samples.last().unwrap().end_ns, s.samples.len(), s.first_wins);
         first_all.extend_from_slice(&s.first_lat_ns);
         repeat_all.extend_from_slice(&s.repeat_lat_ns);
     }
@@ -904,8 +671,10 @@ fn main() {
 
     let owners = if cfg.arm == "atomic" { 0 } else { 1 };
     println!(
-        "RESULT arm=rust-{} mode={} callers={} ops={} warmup={} seed={} max_keys={} refuse_at={} rotations={} shards=1 owners={} dedicated={} owner_policy={} caller_policy={} total_ops={} first_wins={} repeats={} refused={} errors={} win_xor={} win_sum={} min_start_ns={} max_start_ns={} min_end_ns={} max_end_ns={} span_ns={} overlap_ok={} overlap_ns={} first_p50_ns={} first_p95_ns={} first_p99_ns={} first_p999_ns={} first_max_ns={} repeat_p50_ns={} repeat_p95_ns={} repeat_p99_ns={} repeat_p999_ns={} repeat_max_ns={}",
+        "RESULT arm=rust-{} path={} service_requests={} service_replies={} service_wins={} service_repeats={} service_refused={} common_replies={common_replies} common_wins={common_wins} mode={} callers={} ops={} warmup={} seed={} max_keys={} refuse_at={} rotations={} shards=1 owners={} dedicated={} owner_policy={} caller_policy={} total_ops={} first_wins={} repeats={} refused={} errors={} win_xor={} win_sum={} min_start_ns={} max_start_ns={} min_end_ns={} max_end_ns={} span_ns={} overlap_ok={} overlap_ns={} first_p50_ns={} first_p95_ns={} first_p99_ns={} first_p999_ns={} first_max_ns={} repeat_p50_ns={} repeat_p95_ns={} repeat_p99_ns={} repeat_p999_ns={} repeat_max_ns={}",
         cfg.arm,
+        if owners == 0 { "direct" } else { "owner" },
+        service.requests, service.replies, service.wins, service.repeats, service.refused,
         cfg.mode,
         cfg.callers,
         cfg.ops,

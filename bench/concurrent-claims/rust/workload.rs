@@ -1,7 +1,6 @@
 use std::env;
 use std::hint;
 use std::process;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 pub const MAX_KEY_LEN: usize = 48;
@@ -13,60 +12,6 @@ pub const POLL_ADAPT_MAX: u32 = 256;
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
-    fn syscall(num: i64, ...) -> i64;
-}
-
-#[cfg(target_os = "linux")]
-pub struct FutexGate {
-    val: AtomicU32,
-}
-
-#[cfg(target_os = "linux")]
-impl FutexGate {
-    pub fn new() -> Self {
-        Self {
-            val: AtomicU32::new(0),
-        }
-    }
-
-    pub fn wait_for(&self, target: u32) {
-        const SYS_FUTEX: i64 = 202;
-        const FUTEX_WAIT_PRIVATE: i32 = 128;
-        loop {
-            let cur = self.val.load(Ordering::Acquire);
-            if cur >= target {
-                return;
-            }
-            unsafe {
-                syscall(
-                    SYS_FUTEX,
-                    self.val.as_ptr(),
-                    FUTEX_WAIT_PRIVATE,
-                    cur,
-                    std::ptr::null::<u8>(),
-                    std::ptr::null::<u8>(),
-                    0u32,
-                );
-            }
-        }
-    }
-
-    pub fn open(&self, target: u32) {
-        const SYS_FUTEX: i64 = 202;
-        const FUTEX_WAKE_PRIVATE: i32 = 129;
-        self.val.store(target, Ordering::Release);
-        unsafe {
-            syscall(
-                SYS_FUTEX,
-                self.val.as_ptr(),
-                FUTEX_WAKE_PRIVATE,
-                i32::MAX,
-                std::ptr::null::<u8>(),
-                std::ptr::null::<u8>(),
-                0u32,
-            );
-        }
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -123,13 +68,18 @@ pub enum ClaimReply {
     Refused,
 }
 
+pub struct Sample {
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub won: bool,
+}
+
+#[derive(Default)]
 pub struct CallerStats {
-    pub first_start_ns: u64,
-    pub finish_ns: u64,
+    pub samples: Vec<Sample>,
     pub first_wins: u64,
     pub repeats: u64,
     pub refused: u64,
-    pub errors: u64,
     pub win_xor: u64,
     pub win_sum: u64,
     pub first_lat_ns: Vec<u64>,
@@ -333,9 +283,8 @@ pub fn generate_mixed_keys(
             ) % wave_width;
             make_key(1, epoch_salt, wave, slot)
         } else if r < 65 {
-            let u = mix64(
-                seed ^ caller.wrapping_mul(1315423911) ^ i.wrapping_mul(2654435761),
-            ) % 100;
+            let u =
+                mix64(seed ^ caller.wrapping_mul(1315423911) ^ i.wrapping_mul(2654435761)) % 100;
             let slot = if u < 60 { u % 8 } else { 8 + (u % 56) };
             make_key(2, epoch_salt, 0, slot)
         } else {
@@ -396,36 +345,6 @@ pub fn generate_mode_keys(
         _ => {
             eprintln!("unknown mode: {}", mode);
             process::exit(2);
-        }
-    }
-}
-
-pub struct MultiWaveBarrier {
-    callers: usize,
-    arrived: Vec<AtomicUsize>,
-    gates: Vec<FutexGate>,
-}
-
-impl MultiWaveBarrier {
-    pub fn new(callers: usize, waves: usize) -> Self {
-        let mut arrived = Vec::with_capacity(waves);
-        let mut gates = Vec::with_capacity(waves);
-        for _ in 0..waves {
-            arrived.push(AtomicUsize::new(0));
-            gates.push(FutexGate::new());
-        }
-        Self {
-            callers,
-            arrived,
-            gates,
-        }
-    }
-
-    pub fn wait(&self, wave: usize) {
-        if self.arrived[wave].fetch_add(1, Ordering::AcqRel) + 1 == self.callers {
-            self.gates[wave].open(1);
-        } else {
-            self.gates[wave].wait_for(1);
         }
     }
 }

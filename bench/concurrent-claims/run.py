@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-"""Concurrent first-claim benchmark: build, verify, measure, and profile."""
+"""Concurrent first-claim benchmark: build, verify and measure."""
 import argparse
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 import statistics
 import subprocess
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "core/tools"))
-from std_native import library_sources
 from timing_shield import BOARD, REGIMES, hold, in_timing_slice, local_host, scoped_command
+from results import RESET, SKEW, parse_result_line, records, validate
 
 DEFAULT_CALLERS = (1, 2, 4, 8, 16, 32)
 DEFAULT_OPS_BY_CALLERS = {1: 20000, 2: 20000, 4: 24000, 8: 48000, 16: 48000, 32: 48000}
@@ -154,6 +155,7 @@ def oracle_keys(mode: str, callers: int, ops: int, seed: int) -> set[bytes]:
     return distinct
 
 
+@lru_cache(maxsize=32)
 def oracle_summary(mode: str, callers: int, ops: int, seed: int) -> dict:
     keys = oracle_keys(mode, callers, ops, seed)
     win_xor = 0
@@ -173,27 +175,6 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def write_hirsel_manifest(hirsel_src: Path, out: Path) -> Path:
-    core = {"name": "core", "version": "1"}
-    std = {"name": "std", "version": "1"}
-    app = {"name": "concurrent_claims", "version": "1"}
-    manifest = {
-        "core": core,
-        "packages": [
-            {"package": core, "dependencies": [], "sources": library_sources(ROOT / "core/core", True)},
-            {"package": std, "dependencies": [core], "sources": library_sources(ROOT / "core/std", True)},
-            {
-                "package": app,
-                "dependencies": [core, std],
-                "sources": [{"file": str(hirsel_src.resolve()), "modules": ["main"], "signatures": False}],
-            },
-        ],
-    }
-    path = out / "inputs.json"
-    path.write_text(json.dumps(manifest, indent=2) + "\n")
-    return path
-
-
 def run_checked(cmd, **kwargs):
     res = subprocess.run([str(x) for x in cmd], text=True, capture_output=True, **kwargs)
     if res.returncode != 0:
@@ -206,19 +187,15 @@ def run_checked(cmd, **kwargs):
 def build_binaries(out: Path, hirsel_bin: Path, hirsel_src: Path, rust_src: Path, store: Path,
                    runtime: Path | None, cc: Path | None, label: str):
     out.mkdir(parents=True, exist_ok=True)
-    rust_out = out / "rust-claims"
-    run_checked(["rustc", "--edition=2021", "-C", "opt-level=3", "-C", "codegen-units=1", rust_src, "-o", rust_out])
-
-    manifest = write_hirsel_manifest(hirsel_src, out)
     env = os.environ | {"HIRSEL_CACHE_DIR": str(store.parent)}
-    llvm_lib = ROOT / "tools/buck2/toolchains/llvm-files/lib"
+    llvm_lib = hirsel_bin.resolve().parent / "lib"
     if llvm_lib.is_dir():
         env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [str(llvm_lib), env.get("LD_LIBRARY_PATH")]))
 
     def build_one(name: str, cores_grant: str, extra: list[str]):
         target = out / name
         cmd = [
-            hirsel_bin, "build", "--inputs", manifest, "--entry", "concurrent_claims@1/main/main",
+            hirsel_bin, "build", package,
             "--backend", "llvm", "--release", "--opt-goal", "speed",
             "--grant", "Stdout", "--grant", "Stderr", "--grant", "Tasks", "--grant", "Clock",
             "--grant", cores_grant, "--set", "build.root_limit=1610612736",
@@ -231,14 +208,20 @@ def build_binaries(out: Path, hirsel_bin: Path, hirsel_src: Path, rust_src: Path
         run_checked(cmd, env=env)
         return target
 
-    h_shared = build_one(f"{label}-shared", "Cores=0", [])
-    h_ded = build_one(f"{label}-dedicated", "Cores=1", ["--set", "build.workers=3"])
+    with tempfile.TemporaryDirectory(dir=out) as package:
+        (Path(package) / "main.hirsel").write_bytes(hirsel_src.read_bytes())
+        h_shared = build_one(f"{label}-shared", "Cores=0", [])
+        h_ded = build_one(f"{label}-dedicated", "Cores=1", ["--set", "build.workers=3"])
+
+    rust_out = out / "rust-claims"
+    run_checked(["rustc", "--edition=2021", "-C", "opt-level=3", "-C", "codegen-units=1", rust_src, "-o", rust_out])
 
     meta = {
         "label": label,
         "git_head": subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip(),
         "hirsel_bin": str(hirsel_bin.resolve()),
         "hirsel_src": str(hirsel_src.resolve()),
+        "source_sha256": sha256_file(hirsel_src),
         "rust_src": str(rust_src.resolve()),
         "binaries": {
             "rust": {"path": str(rust_out), "sha256": sha256_file(rust_out)},
@@ -251,29 +234,6 @@ def build_binaries(out: Path, hirsel_bin: Path, hirsel_src: Path, rust_src: Path
     return meta
 
 
-def parse_result_line(stdout: str) -> dict:
-    for line in stdout.splitlines():
-        if line.startswith("RESULT "):
-            row = {}
-            for tok in line.split()[1:]:
-                k, v = tok.split("=", 1)
-                row[k] = int(v) if re.fullmatch(r"-?\d+", v) else v
-            return row
-    raise RuntimeError(f"missing RESULT line in stdout:\n{stdout[-2000:]}")
-
-
-def parse_prefixed_stderr(stderr: str, prefix: str) -> list[dict]:
-    rows = []
-    for line in stderr.splitlines():
-        if line.startswith(prefix):
-            row = {}
-            for tok in line.split()[1:]:
-                k, v = tok.split("=", 1)
-                row[k] = int(v)
-            rows.append(row)
-    return rows
-
-
 def check_skew_oracle(row: dict, callers: int, seed: int, max_keys: int, refuse_at: int,
                       stderr: str) -> tuple[bool, str]:
     epoch_salt = mix64(seed ^ 0x2222222222222222)
@@ -282,7 +242,7 @@ def check_skew_oracle(row: dict, callers: int, seed: int, max_keys: int, refuse_
     g1_xor, g1_sum = pool_checksum(pool[max_keys : 2 * max_keys])
     g2_xor, g2_sum = pool_checksum(pool[2 * max_keys : 3 * max_keys])
 
-    skew_rows = parse_prefixed_stderr(stderr, "SKEW_CALLER ")
+    skew_rows = records(stderr, "SKEW_CALLER", SKEW)
     if len(skew_rows) != callers * 7:
         return False, f"skew rows {len(skew_rows)} != {callers * 7}"
 
@@ -317,7 +277,9 @@ def check_skew_oracle(row: dict, callers: int, seed: int, max_keys: int, refuse_
 
     for wave, (ef, er, eref, ex, es) in enumerate(expected):
         wrows = by_wave.get(wave, [])
-        if len(wrows) != callers:
+        if sorted(r["id"] for r in wrows) != list(range(callers)) or any(
+            r["first"] + r["rep"] + r["ref"] != (ef + er + eref) // callers for r in wrows
+        ):
             return False, f"wave {wave} rows {len(wrows)} != {callers}"
         wf = sum(r["first"] for r in wrows)
         wr = sum(r["rep"] for r in wrows)
@@ -333,6 +295,14 @@ def check_skew_oracle(row: dict, callers: int, seed: int, max_keys: int, refuse_
                 f"wave {wave} got=({wf},{wr},{wref},{wx},{ws}) exp=({ef},{er},{eref},{ex},{es})",
             )
 
+    wx = 0
+    for *_, x, _ in expected:
+        wx ^= x
+    if row["win_xor"] != wx or row["win_sum"] != sum(e[4] for e in expected) & MASK64:
+        return False, "skew winner checksum mismatch"
+    for i, key in enumerate(("first_wins", "repeats", "refused")):
+        if row[key] != sum(e[i] for e in expected):
+            return False, f"skew {key} mismatch"
     if row.get("rotations") != expected_rotations:
         return False, f"rotations {row.get('rotations')} != {expected_rotations}"
     expected_total = callers * 9 * max_keys
@@ -367,6 +337,8 @@ def check_oracle(row: dict, mode: str, callers: int, ops: int, seed: int, max_ke
 
     if row["refused"] != 0:
         return False, f"unexpected refused={row['refused']}"
+    if exp["distinct_keys"] > max_keys and mode == "reset":
+        return False, "reset requires a window large enough to retain the replay"
     if exp["distinct_keys"] > max_keys and refuse_at == 0:
         if row["first_wins"] < exp["distinct_keys"]:
             return False, f"rotating first_wins {row['first_wins']} < distinct {exp['distinct_keys']}"
@@ -386,8 +358,10 @@ def check_oracle(row: dict, mode: str, callers: int, ops: int, seed: int, max_ke
         return False, f"winner checksum mismatch got=({row['win_xor']},{row['win_sum']}) exp=({exp['win_xor']},{exp['win_sum']})"
 
     if mode == "reset":
-        reset_rows = parse_prefixed_stderr(stderr, "RESET_CALLER ")
-        if len(reset_rows) != callers:
+        reset_rows = records(stderr, "RESET_CALLER", RESET)
+        if sorted(r["id"] for r in reset_rows) != list(range(callers)) or any(
+            r["ep2_first"] + r["ep2_rep"] != ops or r["ep2_wave2_rep"] != ops for r in reset_rows
+        ) or sum(r["ep1_first"] for r in reset_rows) != row["first_wins"]:
             return False, f"reset stderr rows {len(reset_rows)} != callers {callers}"
         ep2_first = sum(r["ep2_first"] for r in reset_rows)
         ep2_rep = sum(r["ep2_rep"] for r in reset_rows)
@@ -432,6 +406,7 @@ def run_verify(bins: Path, hirsel_label: str, seed: int, only_hirsel: bool = Fal
         ("mixed", 8, 1000, 100, 512, 0),
         ("collision", 8, 512, 64, 131072, 0),
         ("pressure", 8, 600, 64, 512, 512),
+        ("pressure", 8, 600, 64, 512, 256),
         ("storm", 32, 200, 32, 131072, 0),
         ("reset", 8, 256, 32, 131072, 0),
         ("skew", 1, 256, 32, 16, 0),
@@ -457,9 +432,12 @@ def run_verify(bins: Path, hirsel_label: str, seed: int, only_hirsel: bool = Fal
                 max_keys=max_keys, refuse_at=refuse_at, dedicated=dedicated,
                 owner_policy=opol, caller_policy=cpol, hirsel_label=hirsel_label,
             )
-            full_cmd = ["taskset", "-c", SHIELD_CPUS, *cmd] if dedicated else cmd
+            full_cmd = ["taskset", "-c", SHIELD_CPUS, *cmd]
             res = run_checked(full_cmd)
             row = parse_result_line(res.stdout)
+            validate(row, res.stderr, arm=arm, mode=mode, callers=callers, ops=ops, warmup=warmup,
+                     seed=seed, max_keys=max_keys, refuse_at=refuse_at, dedicated=dedicated,
+                     owner_policy=opol, caller_policy=cpol, scored=False)
             ok, msg = check_oracle(
                 row, mode, callers, ops, seed, max_keys, refuse_at=refuse_at, stderr=res.stderr,
             )
@@ -486,48 +464,66 @@ def parse_perf_csv(path: Path) -> dict:
     return out
 
 
-def measure_one(cmd: list[str], work: Path) -> tuple[dict, str]:
+def measure_one(cmd: list[str], work: Path, **spec) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     perf_csv = work / "perf.csv"
     time_txt = work / "time.txt"
     wrapped = [
         "perf", "stat", "-x", ";", "-e", "instructions:u,cycles:u,duration_time", "-o", str(perf_csv),
         "--", "/usr/bin/time", "-f", "%U %S %M", "-o", str(time_txt),
-        "taskset", "-c", SHIELD_CPUS, *cmd,
+        *cmd,
     ]
-    if local_host() and in_timing_slice():
-        launch = scoped_command(wrapped, memory_bytes=MEMORY_LIMIT_BYTES, runtime_seconds=120)
-    else:
-        launch = [str(ROOT / "tools/capped"), *wrapped]
+    if not local_host() or not in_timing_slice():
+        raise RuntimeError("measurement requires the timing shield")
+    launch = scoped_command(
+        ["taskset", "-c", SHIELD_CPUS, sys.executable, str(HERE / "cell.py"), *wrapped],
+        memory_bytes=MEMORY_LIMIT_BYTES, runtime_seconds=120,
+    )
     env = os.environ | {"HIRSEL_MEMORY_LIMIT": "2G", "LC_ALL": "C"}
-    res = run_checked(launch, env=env)
+    res = subprocess.run(launch, env=env, text=True, capture_output=True)
+    (work / "stdout").write_text(res.stdout)
+    (work / "stderr").write_text(res.stderr)
+    res.check_returncode()
     row = parse_result_line(res.stdout)
+    row["caller_reports"] = validate(row, res.stderr, scored=True, **spec)
+    ok, msg = check_oracle(row, spec["mode"], spec["callers"], spec["ops"], spec["seed"],
+                           spec["max_keys"], spec["refuse_at"], res.stderr)
+    if not ok:
+        raise ValueError(msg)
     perf = parse_perf_csv(perf_csv)
-    t_parts = time_txt.read_text().strip().splitlines()[-1].split()
-    user_s, sys_s, rss_kib = float(t_parts[0]), float(t_parts[1]), int(t_parts[2])
-    cpu_total_s = user_s + sys_s
-    span_s = row["span_ns"] / 1e9 if row["span_ns"] > 0 else 0.0
+    if any(perf.get(k, 0) <= 0 for k in ("instructions:u", "cycles:u", "duration_time")):
+        raise ValueError(f"incomplete process counters {perf}")
+    user, system, rss = time_txt.read_text().split()
+    user_s, sys_s, rss_kib = float(user), float(system), int(rss)
+    if not (0 <= user_s < float("inf") and 0 <= sys_s < float("inf") and rss_kib > 0):
+        raise ValueError("invalid process time or peak RSS")
+    process_cpu_total_s = user_s + sys_s
+    span_s = row["span_ns"] / 1e9
     row.update(
         cpus=SHIELD_CPUS,
         cpu_count=SHIELD_CPU_COUNT,
         oversubscribed=(row["callers"] + row["owners"] > SHIELD_CPU_COUNT),
-        overlap_ratio=(row["overlap_ns"] / row["span_ns"]) if row["span_ns"] > 0 else 0.0,
-        throughput_ops_s=(row["total_ops"] / span_s) if span_s > 0 else 0.0,
-        wins_per_s=(row["first_wins"] / span_s) if span_s > 0 else 0.0,
-        cpu_user_s=user_s,
-        cpu_sys_s=sys_s,
-        cpu_total_s=cpu_total_s,
-        cpu_us_per_op=(cpu_total_s * 1e6 / row["total_ops"]) if row["total_ops"] > 0 else 0.0,
-        cpu_us_per_win=(cpu_total_s * 1e6 / row["first_wins"]) if row["first_wins"] > 0 else 0.0,
-        instructions_u=perf.get("instructions:u", 0),
-        cycles_u=perf.get("cycles:u", 0),
-        duration_ns=perf.get("duration_time", 0),
-        max_rss_kib=rss_kib,
+        overlap_ratio=row["overlap_ns"] / row["span_ns"],
+        throughput_ops_s=row["total_ops"] / span_s,
+        wins_per_s=row["first_wins"] / span_s,
+        process_cpu_user_s=user_s,
+        process_cpu_sys_s=sys_s,
+        process_cpu_total_s=process_cpu_total_s,
+        process_cpu_us_per_op=process_cpu_total_s * 1e6 / row["total_ops"],
+        process_cpu_us_per_win=process_cpu_total_s * 1e6 / row["first_wins"],
+        process_instructions_u=perf["instructions:u"],
+        process_cycles_u=perf["cycles:u"],
+        process_duration_ns=perf["duration_time"],
+        process_max_rss_kib=rss_kib,
     )
-    return row, res.stderr
+    return row
 
 
-def summarize_group(samples: list[dict]) -> dict:
+def summarize_group(samples: list[dict], repeats: int) -> dict:
+    if (not samples or sorted(s["repeat"] for s in samples) != list(range(1, repeats + 1))
+            or not all(s["oracle_ok"] and s["overlap_ok"] for s in samples)):
+        raise ValueError("incomplete or invalid repeat group")
+
     def med(key):
         vals = [s[key] for s in samples]
         return statistics.median(vals)
@@ -542,6 +538,13 @@ def summarize_group(samples: list[dict]) -> dict:
     first = samples[0]
     return {
         "arm": first["arm"],
+        "path": first["path"],
+        "common_replies_min": min(s["common_replies"] for s in samples),
+        "common_wins_min": min(s["common_wins"] for s in samples),
+        "overlap_ratio_min": min(s["overlap_ratio"] for s in samples),
+        "service_requests": int(med("service_requests")),
+        "service_replies": int(med("service_replies")),
+        "rotations": int(med("rotations")),
         "label": first.get("arm_label", first["arm"]),
         "regime": first["regime"],
         "callers": first["callers"],
@@ -573,17 +576,17 @@ def summarize_group(samples: list[dict]) -> dict:
         "repeat_p99_ns": int(med("repeat_p99_ns")),
         "repeat_p999_ns": int(med("repeat_p999_ns")),
         "repeat_max_ns": int(med("repeat_max_ns")),
-        "cpu_us_per_op": round(med("cpu_us_per_op"), 3),
-        "cpu_us_per_win": round(med("cpu_us_per_win"), 3),
-        "instructions_u": int(med("instructions_u")),
-        "cycles_u": int(med("cycles_u")),
-        "max_rss_kib": int(med("max_rss_kib")),
+        "process_cpu_us_per_op": round(med("process_cpu_us_per_op"), 3),
+        "process_cpu_us_per_win": round(med("process_cpu_us_per_win"), 3),
+        "process_instructions_u": int(med("process_instructions_u")),
+        "process_cycles_u": int(med("process_cycles_u")),
+        "process_max_rss_kib": int(med("process_max_rss_kib")),
     }
 
 
 def run_measure(args) -> int:
     out = args.out.resolve()
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=False)
     callers_list = args.callers or list(DEFAULT_CALLERS)
     raw_rows = []
 
@@ -617,68 +620,63 @@ def run_measure(args) -> int:
 
     if args.only_arms:
         wanted = set(args.only_arms)
+        if wanted - {name for s in arm_specs for name in s[:2]}:
+            raise ValueError("unknown requested arm")
         arm_specs = [s for s in arm_specs if s[0] in wanted or s[1] in wanted]
 
-    with hold(REGIMES, BOARD):
-        for callers in callers_list:
-            ops = args.ops or DEFAULT_OPS_BY_CALLERS.get(callers, 4000)
+    if not arm_specs or len({s[1] for s in arm_specs}) != len(arm_specs):
+        raise ValueError("expected distinct, nonempty arm labels")
+    if len(set(callers_list)) != len(callers_list) or min(callers_list) <= 0 or args.repeats <= 0:
+        raise ValueError("invalid callers or repeats")
+    if args.max_keys <= 0 or args.warmup < 0 or (args.ops is not None and args.ops <= 0):
+        raise ValueError("invalid window, warmup or operation count")
+    for callers in callers_list:
+        ops = args.ops or DEFAULT_OPS_BY_CALLERS.get(callers, 48000)
+        if args.mode != "skew":
+            oracle_summary(args.mode, callers, ops, args.seed)
+        with hold(REGIMES, BOARD, memory_bytes=MEMORY_LIMIT_BYTES):
             for rep in range(1, args.repeats + 1):
-                order = list(arm_specs)
-                if rep % 2 == 0:
-                    order.reverse()
-                for arm_kind, arm_label, dedicated, opol, cpol in order:
-                    actual_arm = "hirsel" if arm_kind.startswith("hirsel") else arm_kind
-                    h_label = arm_label if arm_kind in ("hirsel-a", "hirsel-b") else args.hirsel_label
-                    cmd = arm_command(
-                        args.bins.resolve(), actual_arm, mode=args.mode, callers=callers, ops=ops,
-                        warmup=args.warmup, seed=args.seed, max_keys=args.max_keys,
-                        refuse_at=args.refuse_at, dedicated=dedicated, owner_policy=opol,
-                        caller_policy=cpol, hirsel_label=h_label,
-                    )
-                    work = out / f"{arm_label}-c{callers}-r{rep}"
-                    row, stderr = measure_one(cmd, work)
-                    ok, msg = check_oracle(
-                        row, args.mode, callers, ops, args.seed, args.max_keys,
-                        refuse_at=args.refuse_at, stderr=stderr,
-                    )
-                    row.update(
-                        arm_label=arm_label,
-                        regime=args.regime,
-                        repeat=rep,
-                        oracle_ok=ok,
-                        oracle_msg=msg,
-                    )
+                order = arm_specs if rep % 2 else reversed(arm_specs)
+                for kind, label, dedicated, opol, cpol in order:
+                    arm = "hirsel" if kind.startswith("hirsel") else kind
+                    h_label = label if args.regime == "compare" else args.hirsel_label
+                    spec = dict(arm=arm, mode=args.mode, callers=callers, ops=ops, warmup=args.warmup,
+                                seed=args.seed, max_keys=args.max_keys, refuse_at=args.refuse_at,
+                                dedicated=dedicated, owner_policy=opol, caller_policy=cpol)
+                    cmd = arm_command(args.bins.resolve(), hirsel_label=h_label, **spec)
+                    work = out / f"{label}-c{callers}-r{rep}"
+                    try:
+                        row = measure_one(cmd, work, **spec)
+                    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                        raw_rows.append(dict(**spec, arm_label=label, repeat=rep, regime=args.regime,
+                                             oracle_ok=False, failure=str(error), command=cmd))
+                        (out / "raw.json").write_text(json.dumps(raw_rows, indent=2) + "\n")
+                        print(f"REJECT {work}: {error}", file=sys.stderr)
+                        return 1
+                    row.update(arm_label=label, regime=args.regime, repeat=rep, oracle_ok=True)
                     raw_rows.append(row)
-                    print(
-                        f"[{args.regime}] {arm_label} C={callers} r={rep}: "
-                        f"{row['throughput_ops_s']:,.0f} ops/s | "
-                        f"1st p50/p99/p999={row['first_p50_ns']}/{row['first_p99_ns']}/{row['first_p999_ns']}ns | "
-                        f"rep p50/p99={row['repeat_p50_ns']}/{row['repeat_p99_ns']}ns | "
-                        f"cpu/win={row['cpu_us_per_win']:.2f}us | ov={row['overlap_ok']}({row['overlap_ratio']:.2f}) | "
-                        f"oracle={msg}",
-                        flush=True,
-                    )
                     (out / "raw.json").write_text(json.dumps(raw_rows, indent=2) + "\n")
+                    print(f"validated {label} C={callers} r={rep}", flush=True)
 
     grouped: dict[tuple, list[dict]] = {}
     for r in raw_rows:
         key = (r["arm_label"], r["callers"], r["owner_policy"], r["caller_policy"], r["dedicated"], r["shards"])
         grouped.setdefault(key, []).append(r)
-    summaries = [summarize_group(v) for v in grouped.values()]
+    summaries = [summarize_group(v, args.repeats) for v in grouped.values()]
     (out / "summary.json").write_text(json.dumps(summaries, indent=2) + "\n")
 
-    print("\n| Arm | C | Over | OvOK | OvRatio | Ops/s | CV% | 1st p50/p99/p999/max (ns) | Rep p50/p99/p999/max (ns) | CPU us/win | Insns | Cycles |")
+    print("\n| Arm (path) | C | Over | OvOK | OvRatio | Ops/s | CV% | 1st p50/p99/p999/max (ns) | Rep p50/p99/p999/max (ns) | Process CPU us/win | Process insns | Process cycles |")
     print("|---|---:|:---:|:---:|---:|---:|---:|---|---|---:|---:|---:|")
     for s in summaries:
         print(
-            f"| {s['label']} | {s['callers']} | {'Y' if s['oversubscribed'] else 'N'} | "
+            f"| {s['label']} ({s['path']}) | {s['callers']} | {'Y' if s['oversubscribed'] else 'N'} | "
             f"{'Y' if s['overlap_all_ok'] else 'N'} | {s['overlap_ratio_med']:.3f} | "
             f"{s['throughput_ops_s']:,.0f} | {s['throughput_cv_pct']:.1f} | "
             f"{s['first_p50_ns']}/{s['first_p99_ns']}/{s['first_p999_ns']}/{s['first_max_ns']} | "
             f"{s['repeat_p50_ns']}/{s['repeat_p99_ns']}/{s['repeat_p999_ns']}/{s['repeat_max_ns']} | "
-            f"{s['cpu_us_per_win']:.2f} | {s['instructions_u']:,} | {s['cycles_u']:,} |"
+            f"{s['process_cpu_us_per_win']:.2f} | {s['process_instructions_u']:,} | {s['process_cycles_u']:,} |"
         )
-    return 0 if all(r["oracle_ok"] for r in raw_rows) else 1
+    return 0
 
 
 def main() -> int:
@@ -712,7 +710,7 @@ def main() -> int:
     p_meas.add_argument("--seed", type=int, default=42)
     p_meas.add_argument("--max-keys", type=int, default=1048576)
     p_meas.add_argument("--refuse-at", type=int, default=0)
-    p_meas.add_argument("--repeats", type=int, default=3)
+    p_meas.add_argument("--repeats", type=int, default=5)
     p_meas.add_argument("--hirsel-label", default="hirsel-base")
     p_meas.add_argument("--owner-policy", default="parked", choices=["parked", "fixed-poll", "adaptive-poll"])
     p_meas.add_argument("--caller-policy", default="parked", choices=["parked", "fixed-poll", "adaptive-poll"])
