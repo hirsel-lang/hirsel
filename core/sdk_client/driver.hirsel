@@ -19,7 +19,11 @@ type Timer {
 
 type Link = Down | Closing | Dialing(u64) | Up(u64, u64)
 
-pub opaque type Driver {
+pub type Driver = Session[()]
+
+pub opaque type Session[T] {
+    observer: T,
+    observe: fn(mut T, wire.StepInput, wire.StepOutput, u64),
     state: kernel.ClientState,
     credential: Option[Bytes],
     link: Link,
@@ -33,7 +37,20 @@ pub opaque type Driver {
 pub type Action: key = Dial(u64, Option[Bytes]) | Write(u64, Bytes) | Disconnect(Option[u64])
 
 pub fn new(take place: kernel.PlaceConfiguration, nonce: u64) -> Driver {
-    Driver(
+    session(take place, nonce, (), ignore)
+}
+
+fn ignore(mut _state: (), _input: wire.StepInput, _output: wire.StepOutput, _at: u64) {}
+
+pub fn session[T](
+    take place: kernel.PlaceConfiguration,
+    nonce: u64,
+    take observer: T,
+    observe: fn(mut T, wire.StepInput, wire.StepOutput, u64),
+) -> Session[T] {
+    Session(
+        observer: take observer,
+        observe,
         state: kernel.new(take place, nonce),
         credential: None,
         link: Down,
@@ -45,26 +62,32 @@ pub fn new(take place: kernel.PlaceConfiguration, nonce: u64) -> Driver {
     )
 }
 
-pub fn credential(mut d: Driver, take token: Option[Bytes]) {
+pub fn credential[T](mut d: Session[T], take token: Option[Bytes]) {
     d.credential = take token
 }
 
-pub fn reconnecting(mut d: Driver) {
+pub fn reconnecting[T](mut d: Session[T]) {
     d.backoff_ms = Some(INITIAL_BACKOFF_MS)
 }
 
-pub fn state(d: Driver) -> View[kernel.ClientState] in d {
+pub fn state[T](d: Session[T]) -> View[kernel.ClientState] in d {
     view d.state
 }
 
-fn apply(
-    mut d: Driver,
+pub fn observer[T](d: Session[T]) -> View[T] in d {
+    view d.observer
+}
+
+fn apply[T](
+    mut d: Session[T],
     input: wire.StepInput,
     now_us: u64,
     size: u64,
     peer: bool,
 ) -> wire.StepOutput {
     let mut out = kernel.step(mut d.state, input, now_us, size, peer)
+    let observe = d.observe
+    observe(mut d.observer, input, out, now_us)
     if kernel.phase(d.state) != Offline {
         d.retry_us = None
     }
@@ -76,12 +99,16 @@ fn apply(
     take out
 }
 
-pub fn submit(mut d: Driver, take cmd: wire.HostCommand, now_us: u64) -> Option[wire.EndReason] {
+pub fn submit[T](
+    mut d: Session[T],
+    take cmd: wire.HostCommand,
+    now_us: u64,
+) -> Option[wire.EndReason] {
     let wire.StepOutput(refusal: take refusal, ..) = apply(mut d, Host(take cmd), now_us, 0, true)
     take refusal
 }
 
-pub fn pull(mut d: Driver, budget: wire.Budget, now_us: u64) -> wire.PullResult {
+pub fn pull[T](mut d: Session[T], budget: wire.Budget, now_us: u64) -> wire.PullResult {
     let wire.StepOutput(pull: take pulled, ..) = apply(mut d, Host(Pull(budget)), now_us, 0, true)
     match pulled {
         Some(take result) => take result,
@@ -89,7 +116,7 @@ pub fn pull(mut d: Driver, budget: wire.Budget, now_us: u64) -> wire.PullResult 
     }
 }
 
-pub fn connected(mut d: Driver, attempt: u64, now_us: u64) {
+pub fn connected[T](mut d: Session[T], attempt: u64, now_us: u64) {
     if let Dialing(id) = d.link {
         if id == attempt {
             d.link = Up(id, now_us)
@@ -98,7 +125,7 @@ pub fn connected(mut d: Driver, attempt: u64, now_us: u64) {
     }
 }
 
-pub fn lost(mut d: Driver, attempt: u64, code: u32, peer: bool, now_us: u64) {
+pub fn lost[T](mut d: Session[T], attempt: u64, code: u32, peer: bool, now_us: u64) {
     match d.link {
         Down | Closing => return,
         Dialing(id) => {
@@ -125,17 +152,22 @@ pub fn lost(mut d: Driver, attempt: u64, code: u32, peer: bool, now_us: u64) {
     }
 }
 
-pub fn receive(mut d: Driver, attempt: u64, data: Bytes, now_us: u64) {
+pub fn receive[T](mut d: Session[T], attempt: u64, data: Bytes, now_us: u64) {
     let Up(id, _) = d.link else {
         return
     }
     if attempt != id {
         return
     }
-    let decoded: Result[wire.Frame, std.codec.DecodeError] = std.codec.decode(std.codec.of(), data)
-    match decoded {
-        Ok(take frame) => {
-            let _ = apply(mut d, Received(id, take frame), now_us, list.len(data), true)
+    if list.len(data) > kernel.receive_limit(d.state) {
+        lost(mut d, id, 1009, false, now_us)
+        d.link = Closing
+        return
+    }
+    match kernel.message(mut d.state, data) {
+        Ok(None) => {},
+        Ok(Some((take frame, width))) => {
+            let _ = apply(mut d, Received(id, take frame), now_us, width, true)
         },
         Error(_) => {
             lost(mut d, id, 1007, false, now_us)
@@ -144,7 +176,7 @@ pub fn receive(mut d: Driver, attempt: u64, data: Bytes, now_us: u64) {
     }
 }
 
-pub fn wake(mut d: Driver, now_us: u64) {
+pub fn wake[T](mut d: Session[T], now_us: u64) {
     let mut i = 0u64
     while i < list.len(d.timers) {
         if d.timers[i].due_us <= now_us {
@@ -162,7 +194,7 @@ pub fn wake(mut d: Driver, now_us: u64) {
     }
 }
 
-pub fn wait_us(d: Driver, now_us: u64, limit: u64) -> u64 {
+pub fn wait_us[T](d: Session[T], now_us: u64, limit: u64) -> u64 {
     let mut delay = limit
     if let Some(due) = d.retry_us {
         delay = order.min(delay, int.saturating_sub(due, now_us))
@@ -173,11 +205,11 @@ pub fn wait_us(d: Driver, now_us: u64, limit: u64) -> u64 {
     delay
 }
 
-pub fn completed(mut d: Driver, id: u64, now_us: u64) {
+pub fn completed[T](mut d: Session[T], id: u64, now_us: u64) {
     let _ = apply(mut d, Completed(id, Done), now_us, 0, true)
 }
 
-pub fn action(mut d: Driver, now_us: u64, wall_ms: u64) -> Option[Action] {
+pub fn action[T](mut d: Session[T], now_us: u64, wall_ms: u64) -> Option[Action] {
     if let Closing = d.link {
         d.link = Down
         return Some(Disconnect(None))
