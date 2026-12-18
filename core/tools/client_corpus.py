@@ -126,7 +126,7 @@ def check_transport_projection(rustc):
                 raise SystemExit('SDK checker accepted the renderer in place of its own image')
         finally:
             original.replace(projection.checker)
-        if projection.project(files) != checked:
+        if projection.project(files, regenerate=True) != checked:
             raise SystemExit('restored SDK checker did not reproduce its module')
 
         def edited(name, old, new):
@@ -166,6 +166,17 @@ def check_transport_projection(rustc):
             raise SystemExit('transport projection silently changed a signed close code')
         emitter_bytes = (work / 'current').stat().st_size
 
+    # Reopen from an empty workspace after closing the resident. No SDK
+    # component should need to be rebuilt to recover these exact bytes.
+    with (tempfile.TemporaryDirectory(prefix='hirsel-transport-warm-') as directory,
+          Transport(ROOT, Path(directory)) as warm):
+        if warm.project(warm.files) != checked:
+            raise SystemExit('warm SDK projection changed the checked module')
+        if warm.render(warm.files, checked, Path(directory) / 'warm') != output:
+            raise SystemExit('warm SDK renderer changed the customer output')
+        if warm.misses:
+            raise SystemExit(f'unchanged SDK components rebuilt: {warm.misses}')
+
     # External validation receives the finished output only after the native
     # producer has closed and verified the session.
     with tempfile.TemporaryDirectory(prefix='hirsel-transport-rust-') as directory:
@@ -175,7 +186,7 @@ def check_transport_projection(rustc):
         subprocess.run([rustc, *RUSTC_FLAGS, '--crate-type=rlib', '--out-dir', work, source],
                        check=True, cwd=work)
     print(f'PASS {len(files)} transport units, WebSocket upgrade state, {len(output)} external Rust bytes, '
-          f'{emitter_bytes} emitter bytes, deterministic regeneration, '
+          f'{emitter_bytes} emitter bytes, deterministic regeneration, warm native reuse, '
           'image substitution, stale and unsupported type refusals')
 
 

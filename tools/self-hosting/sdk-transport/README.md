@@ -1,8 +1,9 @@
 # SDK transport declarations
 
 The private build opens the pinned Linux x86-64 development producer from
-Hirsel's cache. One native session compiles the guest checker and transport
-projection and reuses unchanged work. The checker reads whole Hirsel
+Hirsel's cache. The shared native build cache authenticates and reuses the
+checker image, checked declarations, renderer image and emitted source.
+Only image misses start the SDK producer session. The checker reads whole Hirsel
 files in manifest order, including all production units of the SDK client
 and its Tap member. Its output is a typed Hirsel module containing
 record fields, variant payloads and the source digest. The renderer recomputes
@@ -14,7 +15,10 @@ the empty-import ABI and verifies each image against its producer digest.
 Replacing the checker with another valid image, using a stale module or
 requesting an unsupported transport field produces no customer output.
 
-The corpus check edits the live read limit, Tap format and upgrade limit
+The corpus check reruns the checker to verify deterministic generation.
+It also closes the session and opens an empty workspace to verify that all
+four components can be reused with byte-identical results.
+It edits the live read limit, Tap format and upgrade limit
 independently. Each edit must invalidate the old module and reproduce the
 same socket declarations after regeneration. The check also exercises a
 signed field the projection cannot represent. It compiles the live WebSocket

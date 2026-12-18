@@ -13,6 +13,7 @@ import bootstrap
 from guest_worker import GUEST_MODULES, package_inputs
 from registered_shell import WORKER_LIMIT
 from tools.compiler_cycle import development
+from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.producer import ProducerSession
 from tools.compiler_cycle.session import isolated_command
@@ -56,12 +57,8 @@ def transport_sources(root):
                 yield (folder / path).relative_to(root).as_posix(), prefix + module, data
 
 
-def _layout(session, units, dest):
-    result = session.lay_out(units, dest)
-    if result['rc']:
-        raise Refused(f"{dest.name} layout failed: {result['stderr']}")
-    development.check_image(session.kit, dest, dest.name)
-    return result['candidate_sha256']
+class _Unsupported(Exception):
+    """A clean exit 65 produces no artifact to publish."""
 
 
 def _verify(program, digest):
@@ -75,7 +72,7 @@ def _run(program, digest, data):
     result = subprocess.run(isolated_command(program), input=data, capture_output=True)
     _verify(program, digest)
     if result.returncode == 65 and not result.stdout and not result.stderr:
-        return None
+        raise _Unsupported
     if result.returncode or result.stderr or not result.stdout:
         raise Refused(f'{program.name} exited {result.returncode}: {result.stderr[:200]!r}')
     return result.stdout
@@ -85,7 +82,7 @@ class Transport:
     """One checked inventory. Bind module boundaries, paths, source bytes and producer."""
 
     def __init__(self, root, work):
-        producer = development.open_development(work)
+        self.producer = development.open_development(work)
         checker = bootstrap.guest_producer(root / 'compiler/hirsel-compiler')
         target = (SOURCE / 'target.hirsel').read_bytes()
         project = (SOURCE / 'project.hirsel').read_bytes()
@@ -100,27 +97,80 @@ class Transport:
                      + 'fn build_identity() -> Bytes { b"' + literal + '" }\n')
         self.checker = work / 'check-transport'
         main = b'\n'.join((inventory.encode(), project, entry))
-        self.session = ProducerSession(producer['path'], producer['kit'], producer['record']['producer_sha256'])
+        self.session = None
+        self.misses = []
+        self.cache = NativeBuildCache.open()
         try:
-            units = [*checker.units, ('closed', target), ('main', main)]
-            self.checker_digest = _layout(self.session, units, self.checker)
+            units = (*checker.units, ('closed', target), ('main', main))
+            self.checker_digest = self._layout(ComponentSpec('sdk-check-transport', units), self.checker)
         except BaseException:
-            self.session.abort()
+            self._close(abort=True)
             raise
 
     def __enter__(self):
         return self
 
     def __exit__(self, kind, value, traceback):
-        if kind is not None:
+        self._close(abort=kind is not None)
+
+    def _close(self, *, abort):
+        self.cache.close()
+        if self.session is None:
+            return
+        if abort:
             self.session.abort()
         elif self.session.close()['exit_rc'] != 0:
             raise Refused('SDK producer session failed to close')
 
-    def project(self, files):
+    def _component(self, spec, builder, dest=None):
+        result = self.cache.build_component(spec, producer=self.producer, builder=builder, materialize=dest)
+        if not result.hit:
+            self.misses.append(spec.name)
+        return result
+
+    def _layout(self, spec, dest, *, limit=None):
+        def validate(image):
+            if limit is not None and image.stat().st_size > limit:
+                raise Refused(f'SDK transport emitter exceeds {limit} bytes')
+            development.check_image(self.producer['kit'], image, spec.name)
+
+        def compile_image(producer, units, work):
+            if self.session is None:
+                self.session = ProducerSession(producer['path'], producer['kit'],
+                                               producer['record']['producer_sha256'])
+            image = work / spec.name
+            result = self.session.lay_out(units, image)
+            if result['rc']:
+                raise Refused(f"{spec.name} layout failed: {result['stderr']}")
+            validate(image)
+            data = image.read_bytes()
+            if sha256(data).hexdigest() != result['candidate_sha256']:
+                raise Refused(f'{spec.name} changed after layout')
+            return data
+
+        result = self._component(spec, compile_image, dest)
+        validate(dest)
+        _verify(dest, result.digest)
+        return result.digest
+
+    def project(self, files, *, regenerate=False):
         if [(p, m, len(d)) for p, m, d in files] != [(p, m, len(d)) for p, m, d in self.files]:
             raise Refused('SDK transport source inventory changed')
-        return _run(self.checker, self.checker_digest, b''.join(data for _, _, data in files))
+        _verify(self.checker, self.checker_digest)
+        units = tuple((module, data) for _, module, data in files)
+        spec = ComponentSpec('sdk-transport-declarations', units,
+                             flags=tuple(path for path, _, _ in files),
+                             deps=(('sdk-check-transport', self.checker_digest),))
+
+        def check(inputs):
+            return _run(self.checker, self.checker_digest, b''.join(data for _, data in inputs))
+
+        try:
+            if regenerate:
+                return check(units)
+            return self._component(spec, lambda _, inputs, work: check(inputs)).data
+        except _Unsupported:
+            return None
 
     def render(self, files, checked, dest):
         # Recompute independently of the generated module, even on a cache hit.
@@ -133,7 +183,12 @@ class Transport:
         renderer = [(SOURCE / f'{name}.hirsel').read_bytes()
                     for name in ('names', 'data', 'render', 'external')]
         main = b'\n'.join((expected, checked, *renderer))
-        image_digest = _layout(self.session, [('main', main)], dest)
-        if dest.stat().st_size > WORKER_LIMIT:
-            raise Refused(f'SDK transport emitter exceeds {WORKER_LIMIT} bytes')
-        return _run(dest, image_digest, b'')
+        image = ComponentSpec('sdk-render-transport', (('main', main),),
+                              deps=(('sdk-transport-declarations', sha256(checked).hexdigest()),))
+        image_digest = self._layout(image, dest, limit=WORKER_LIMIT)
+        output = ComponentSpec('sdk-transport-rust', (('main', expected),),
+                               deps=((image.name, image_digest),))
+        try:
+            return self._component(output, lambda *_: _run(dest, image_digest, b'')).data
+        except _Unsupported:
+            return None
