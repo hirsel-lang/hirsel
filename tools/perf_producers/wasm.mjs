@@ -1,4 +1,4 @@
-// Framed compute ABI v2 loop for V8 timing.
+// Adapt the compute ABI loop in crates/hirsel-core-driver/examples/wasm_compute/bench.mjs.
 // Compile once. Compare instantiation + first call with another call on that same instance.
 import { readFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';

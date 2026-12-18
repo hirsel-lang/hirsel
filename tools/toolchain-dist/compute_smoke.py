@@ -3,7 +3,6 @@
 import argparse
 from pathlib import Path
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -912,7 +911,7 @@ def check_sizes(compiler, work):
     with tempfile.TemporaryDirectory(prefix='compute-size-', dir=work) as temporary:
         scratch = Path(temporary)
         env = {'PATH': '', 'HOME': str(scratch), 'TMPDIR': str(scratch), 'HIRSEL_JOBS': '1'}
-        documents = ('docs', 'tools/toolchain-dist/fixtures/compute-docs.hirsel',
+        documents = ('docs', 'crates/hirsel-core-driver/examples/wasm_compute/docs.hirsel',
                      'apply_patch', (doc_binding().strip().removesuffix(','), STD), 726)
         for name, source, entry, deps, kib in (*FIXTURES, documents):
             package = scratch / name
@@ -946,18 +945,7 @@ def check_sizes(compiler, work):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--case', choices=['packet_sdk', 'exports', 'parity'])
-    parser.add_argument('--wasm-reference', type=Path,
-                        help='frozen external Wasmtime control root verified via bench/http/controls.py')
-    args = parser.parse_args()
-    case = args.case
-    if args.wasm_reference is not None:
-        spec = importlib.util.spec_from_file_location('rust_controls', ROOT / 'bench/http/controls.py')
-        controls = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(controls)
-        try:
-            controls.verified_wasm_reference(args.wasm_reference)
-        except (OSError, ValueError) as error:
-            parser.error(str(error))
+    case = parser.parse_args().case
     with tempfile.TemporaryDirectory(prefix='compute-dx-') as temporary:
         scratch = Path(temporary)
         root = scratch / 'toolchain'
@@ -973,9 +961,8 @@ if __name__ == '__main__':
             parity(root / 'hirsel', scratch, env)
             check_machine_sdk(root / 'hirsel', scratch, env, node)
             raise SystemExit(0)
-        if args.wasm_reference is not None and 'HIRSEL_WASM_PACKET_ORACLE' in os.environ:
-            packet_oracle = Path(os.environ['HIRSEL_WASM_PACKET_ORACLE']).resolve()
-            subprocess.run([packet_oracle, root / 'compute'], env=env, check=True)
+        packet_oracle = Path(os.environ['HIRSEL_WASM_PACKET_ORACLE']).resolve()
+        subprocess.run([packet_oracle, root / 'compute'], env=env, check=True)
         packet_fixture = Path(os.environ['HIRSEL_COMPUTE_PACKET_FIXTURE']).resolve()
         fixture = subprocess.run([packet_fixture, '--exact', 'packet_fixture::packet_boundary',
                                   '--ignored', '--nocapture'],

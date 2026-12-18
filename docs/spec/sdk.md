@@ -1607,9 +1607,9 @@ bytes it returns on an idle instance.
 The laws below hold for every compute artifact. A trace may consist of call
 entries only, on an artifact with or without a state type, so one artifact
 can be exercised and measured both through its machine and through its call
-entries. Their historical Wasmtime cases are frozen as an external
-offline parity control in `bench/http/controls.py` (`WASM_REFERENCE`).
-A *twin* is a second instance of the same module
+entries. Their cases live in
+the `matrix` and `abi` selectors of the `wasm_compute` example of
+`crates/hirsel-core-driver`. A *twin* is a second instance of the same module
 opened by a restore from a snapshot of the machine under test.
 
 | Law | Statement | Bug it catches | Oracle |
@@ -1620,7 +1620,8 @@ opened by a restore from a snapshot of the machine under test.
 | **M4** `failed_step_retires` | After a failed step and its release, the phase is retired and `hc_begin`, `hc_run`, `hc_detail`, `hc_release` and `hc_close` each answer status 4. | A torn state observed by a later call. | The transition table. |
 | **M5** `restore_replays` | For a snapshot view and a restore open of one artifact, a twin followed by a list of steps gives the same view bytes as the original machine followed by the same steps. | A snapshot that loses state the steps depend on. | The machine that was never snapshotted. |
 
-M5 runs on the document machine in `tools/toolchain-dist/fixtures/compute-docs.hirsel`.
+M4 is driven through the raw exports by `abi.mjs`. M5 runs on the document
+machine in `docs.hirsel`.
 
 **The tolerance of M2 is zero.** Held bytes are charges, and no allocator
 rounding enters a charge, so every comparison in M2 and M3 is equality of two
