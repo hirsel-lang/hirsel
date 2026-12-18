@@ -19,7 +19,7 @@ type LocalMember {
     test_sources: List[(String, List[String])],
     test_root_limit: Option[u64],
     test_streams: u32,
-    has_test_deps: bool
+    test_edges: List[(String, String, String)]
 }
 
 // The MEM-34 budget `doc` declares, each omitted field and an omitted record taking the default.
@@ -303,18 +303,22 @@ fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool) 
     let mut test_sources: List[(String, List[String])] = list.new()
     let mut test_root_limit: Option[u64] = None
     let mut test_streams = 0u32
-    let mut has_test_deps = false
+    let mut test_edges: List[(String, String, String)] = list.new()
+    let mut test_restricted = false
     if let Some(tests) = cfg_option(doc, root, "tests")? {
         if !cfg_is(doc, tests, source.hcfg.CALL, "Tests") { return Error("expected Tests") }
         cfg_fields(doc, tests, ["sources", "dependencies", "root_limit", "grants", "runs"])?
+        if test_mode {
+            if let Some(deps) = cfg_option(doc, tests, "dependencies")? {
+                let (edges, restricted) = member_edges(doc, cfg_pairs_of(doc, deps, "tests.dependencies")?)?
+                test_edges = edges
+                test_restricted = restricted
+            }
+        }
         if selected && test_mode {
             for (path, v) in cfg_pairs_of(doc, cfg_get(doc, tests, "sources")?, "tests.sources")? {
                 if !standard_path(path) { return Error("expected a direct member test source file") }
                 list.push(mut test_sources, (clone(path), member_module(cfg_text(doc, v)?)?))
-            }
-            if let Some(deps) = cfg_option(doc, tests, "dependencies")? {
-                let pairs = cfg_pairs_of(doc, deps, "tests.dependencies")?
-                if !list.is_empty(pairs) { has_test_deps = true }
             }
             if let Some(limit) = cfg_option(doc, tests, "root_limit")? {
                 let n = cfg_uint(doc, limit, source.number.U64)?
@@ -330,7 +334,6 @@ fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool) 
             }
         }
     }
-    let mut restricted = false
     let mut root_limit: Option[u64] = None
     if let Some(build) = cfg_option(doc, root, "build")? {
         if !cfg_is(doc, build, source.hcfg.CALL, "Build") { return Error("expected Build") }
@@ -354,8 +357,34 @@ fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool) 
         list.push(mut sources, (clone(path), member_module(cfg_text(doc, v)?)?))
     }
     if list.is_empty(sources) { return Error("missing sources") }
+    let (edges, production_restricted) = member_edges(doc, cfg_pairs(doc, "dependencies")?)?
+    for (alias, _, _) in test_edges {
+        for (bound, _, _) in edges {
+            if alias == bound { return Error("duplicate test dependency alias") }
+        }
+    }
+    let restricted = production_restricted || selected && test_restricted
+    for (tp, _) in test_sources {
+        for (sp, _) in sources {
+            if tp == sp { return Error("duplicate test source path") }
+        }
+    }
+    Ok(LocalMember(
+        dir: clone(dir), root: take module, id: "\(name)@\(parts[0])", name: take name,
+        version: take version, sources: take sources, edges: take edges, restricted: restricted,
+        program: member_program(doc, selected && !test_mode)?, root_limit: root_limit, comptime: member_comptime(doc)?,
+        test_sources: take test_sources, test_root_limit: test_root_limit, test_streams: test_streams,
+        test_edges: take test_edges,
+    ))
+}
+
+// The bindings `pairs` declares, each an alias, its `name@major` and its member path (empty
+// for the toolchain), and whether any of them passes a nonempty Path authority.
+fn member_edges(doc: source.hcfg.Document, pairs: List[(String, source.hcfg.NodeId)])
+    -> Result[(List[(String, String, String)], bool), String] {
     let mut edges: List[(String, String, String)] = list.new()
-    for (alias, v) in cfg_pairs(doc, "dependencies")? {
+    let mut restricted = false
+    for (alias, v) in pairs {
         let std = cfg_is(doc, v, source.hcfg.CALL, "Toolchain")
         if !local_word(alias) || alias == "core" || !std && !cfg_is(doc, v, source.hcfg.CALL, "Path") {
             return Error("expected Path or Toolchain binding")
@@ -376,18 +405,7 @@ fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool) 
         if auth != 0 { restricted = true }
         list.push(mut edges, (clone(alias), "\(package)@\(major)", take path))
     }
-    for (tp, _) in test_sources {
-        for (sp, _) in sources {
-            if tp == sp { return Error("duplicate test source path") }
-        }
-    }
-    Ok(LocalMember(
-        dir: clone(dir), root: take module, id: "\(name)@\(parts[0])", name: take name,
-        version: take version, sources: take sources, edges: take edges, restricted: restricted,
-        program: member_program(doc, selected && !test_mode)?, root_limit: root_limit, comptime: member_comptime(doc)?,
-        test_sources: take test_sources, test_root_limit: test_root_limit, test_streams: test_streams,
-        has_test_deps: has_test_deps,
-    ))
+    Ok((take edges, restricted))
 }
 
 fn workspace_dirs(take data: Bytes) -> Result[List[String], String] {
@@ -420,33 +438,55 @@ fn workspace_members(dirs: List[String], mut files: Map[String, Bytes], selected
     Ok(take rows)
 }
 
-fn frozen_members(rows: List[LocalMember], lock: Bytes) -> Result[List[source.syntax.Package], String] {
+// The lock name and package row edge `id` at member path `path` binds among `rows`.
+fn edge_target(rows: List[LocalMember], by_id: Map[String, u64], id: String, path: String) -> Result[(String, u32), String] {
+    if string.is_empty(path) { return Ok(("std", STD_PACKAGE)) }
+    let Some(j) = map.get(by_id, id) else { return Error("missing frozen dependency \(id)") }
+    if path != "../\(rows[j].dir)" { return Error("wrong member path for \(id)") }
+    Ok((clone(rows[j].name), int.narrow(j + 2)))
+}
+
+// The package rows of `rows` after the toolchain. Each binds its production edges, and
+// the selected member `head` also its test edges when `test` holds.
+fn frozen_members(rows: List[LocalMember], by_id: Map[String, u64], head: u64, test: bool) -> Result[List[source.syntax.Package], String] {
     let mut packages = toolchain()
-    let mut by_id: Map[String, u64] = map.new()
-    for i in 0u64 .. list.len(rows) { map.insert(mut by_id, clone(rows[i].id), i) }
+    for i in 0u64 .. list.len(rows) {
+        let mut aliases: List[source.syntax.Binding] = list.new()
+        for (alias, id, path) in rows[i].edges {
+            let (_, p) = edge_target(rows, by_id, id, path)?
+            list.push(mut aliases, source.syntax.Binding(alias: clone(alias), package: p))
+        }
+        if test && i == head {
+            for (alias, id, path) in rows[i].test_edges {
+                let (_, p) = edge_target(rows, by_id, id, path)?
+                list.push(mut aliases, source.syntax.Binding(alias: clone(alias), package: p))
+            }
+        }
+        list.push(mut packages, source.syntax.Package(id: clone(rows[i].id), root: clone(rows[i].root), aliases: take aliases))
+    }
+    Ok(take packages)
+}
+
+// The lock `file` hirsel writes for `rows`, with every member's test edges when `test` holds.
+fn lock_text(rows: List[LocalMember], by_id: Map[String, u64], file: String, test: bool) -> Result[String, String] {
     let mut names: List[String] = list.new()
     let mut encoded: Map[String, String] = map.new()
     let mut needs_std = false
     for row in rows {
-        let mut aliases: List[source.syntax.Binding] = list.new()
+        let mut all = clone(row.edges)
+        if test {
+            for e in row.test_edges { list.push(mut all, clone(e)) }
+        }
         let mut targets: List[String] = list.new()
         let mut edges: Map[String, String] = map.new()
-        for (alias, id, path) in row.edges {
-            let (name, p) = if string.is_empty(path) {
-                needs_std = true
-                ("std", STD_PACKAGE)
-            } else {
-                let Some(j) = map.get(by_id, id) else { return Error("missing frozen dependency \(id)") }
-                if path != "../\(rows[j].dir)" { return Error("wrong member path for \(id)") }
-                (clone(rows[j].name), int.narrow(j + 2))
-            }
-            list.push(mut aliases, source.syntax.Binding(alias: clone(alias), package: p))
+        for (_, id, path) in all {
+            let (name, _) = edge_target(rows, by_id, id, path)?
+            if string.is_empty(path) { needs_std = true }
             if !option.is_some(map.get(edges, name)) {
                 list.push(mut targets, clone(name))
                 map.insert(mut edges, take name, clone(id))
             }
         }
-        list.push(mut packages, source.syntax.Package(id: clone(row.id), root: clone(row.root), aliases: take aliases))
         let mut line = "        (\"\(row.id)\", LockRow(\n            kind: Member(\n"
         string.push(mut line, "                version: \"\(row.version)\",\n                dir: \"\(row.dir)\",\n")
         string.push(mut line, "            ),\n            edges: [")
@@ -465,14 +505,21 @@ fn frozen_members(rows: List[LocalMember], lock: Bytes) -> Result[List[source.sy
         map.insert(mut encoded, "std", "        (\"std@1\", LockRow(\n            kind: Toolchain,\n            edges: [],\n        )),\n")
     }
     list.sort_ordered(mut names)
-    let mut text = "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n"
+    let mut text = "// \(file): written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n"
     for name in names {
         let Some(line) = map.get(encoded, name) else { return Error("missing lock row") }
         string.push(mut text, line)
     }
     string.push(mut text, "    ],\n)\n")
-    if string.as_bytes(text) != lock { return Error("frozen member lock mismatch") }
-    Ok(take packages)
+    Ok(take text)
+}
+
+// Refuse a captured lock `file` that differs from the one `rows` give.
+fn frozen_lock(rows: List[LocalMember], by_id: Map[String, u64], mut files: Map[String, Bytes], file: String, test: bool) -> Result[(), String] {
+    let lock = captured_file(mut files, file)?
+    let text = lock_text(rows, by_id, file, test) ?=> |why| "\(file):1: \(why)"
+    if string.as_bytes(text) != lock { return Error("\(file):1: frozen member lock mismatch") }
+    Ok(())
 }
 
 // Only the selected production closure is a build input. No recursion on
@@ -521,21 +568,32 @@ type MemberPlan {
     packages: List[source.syntax.Package],
     order: List[u64],
     head: u64,
-    needs_std: bool
+    needs_std: bool,
+    tested: bool
 }
 
 fn member_dirs(mut files: Map[String, Bytes]) -> Result[List[String], String] {
     Ok(workspace_dirs(captured_file(mut files, "hirsel.hcfg")?) ?=> |why| "hirsel.hcfg:1: \(why)")
 }
 
-fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String, test_mode: bool) -> Result[MemberPlan, String] {
+// The selected closure of the workspace. In `test_mode` a member's test edges need
+// `hirsel.test.lock`, checked here when `test_lock` holds, and only `dir`'s tests bind them.
+fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String, test_mode: bool, test_lock: bool) -> Result[MemberPlan, String] {
     let rows = workspace_members(dirs, mut files, dir, test_mode)?
-    let packages = frozen_members(rows, captured_file(mut files, "hirsel.lock")?) ?=> |why| "hirsel.lock:1: \(why)"
+    let mut by_id: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(rows) { map.insert(mut by_id, clone(rows[i].id), i) }
+    frozen_lock(rows, by_id, mut files, "hirsel.lock", false)?
+    let mut tested = false
+    for row in rows {
+        if !list.is_empty(row.test_edges) { tested = true }
+    }
+    if tested && test_lock { frozen_lock(rows, by_id, mut files, "hirsel.test.lock", true)? }
     let mut selected: Option[u64] = None
     for i in 0u64 .. list.len(rows) {
         if rows[i].dir == dir { selected = Some(i) }
     }
     let Some(head) = selected else { return Error("hirsel.hcfg:1: missing selected member") }
+    let packages = frozen_members(rows, by_id, head, test_mode) ?=> |why| "hirsel.lock:1: \(why)"
     let order = member_order(packages, head + 2)?
     let mut needs_std = false
     for p in order {
@@ -544,9 +602,16 @@ fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String, t
         for edge in row.edges {
             if string.is_empty(edge.2) { needs_std = true }
         }
-        if p == head + 2 { break }
+        if p == head + 2 {
+            if test_mode {
+                for edge in row.test_edges {
+                    if string.is_empty(edge.2) { needs_std = true }
+                }
+            }
+            break
+        }
     }
-    Ok(MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std))
+    Ok(MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, tested: tested))
 }
 
 /// Plan the next capture from the workspace alone or from all manifests and the lock.
@@ -558,12 +623,10 @@ pub fn capture_paths(raw: Bytes, dir: String, test_mode: bool) -> Result[String,
     if map.len(files) == 0 {
         for name in dirs { list.push(mut paths, "\(name)/hirsel.hcfg") }
     } else {
-        let plan = member_plan(dirs, mut files, dir, test_mode)?
+        let plan = member_plan(dirs, mut files, dir, test_mode, false)?
         if map.len(files) != 0 { return Error("unclaimed captured file") }
-        if test_mode && plan.rows[plan.head].has_test_deps {
-            return Error("\(plan.rows[plan.head].dir)/hirsel.hcfg:1: test-only dependencies require hirsel.test.lock")
-        }
         out = if plan.needs_std { "sources std@1\n" } else { "sources\n" }
+        if test_mode && plan.tested { list.push(mut paths, "hirsel.test.lock") }
         for row in plan.rows {
             for (path, _) in row.sources { list.push(mut paths, "\(row.dir)/\(path)") }
         }
@@ -588,11 +651,8 @@ pub fn member_test_input(raw: Bytes, dir: String, standard: Bytes) -> Result[Mem
 fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool) -> Result[MemberInput, String] {
     let mut files = capture_files(raw)?
     let dirs = member_dirs(mut files)?
-    let MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std) =
-        member_plan(dirs, mut files, dir, test_mode)?
-    if test_mode && rows[head].has_test_deps {
-        return Error("test-only dependencies require hirsel.test.lock")
-    }
+    let MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, ..) =
+        member_plan(dirs, mut files, dir, test_mode, test_mode)?
     let (module, function, streams, root_limit) = if test_mode {
         let empty: List[String] = list.new()
         (take empty, string.new(), rows[head].test_streams, rows[head].test_root_limit)
