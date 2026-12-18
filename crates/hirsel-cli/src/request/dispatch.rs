@@ -559,7 +559,7 @@ pub(super) fn run(
             conclude(Outcome::Exit(exit))
         }
         Invocation::LockInspect(request) => {
-            conclude(Outcome::Exit(crate::lock_inspect::run(request)))
+            conclude(Outcome::Exit(release::run_lock_inspect(request)?))
         }
         Invocation::ConfigVectorPackage(request) => {
             let (Some(package), [vector, directory]) =

@@ -22,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT)]
 import diag_catalogue
+import lock_witness
 import prepared_build
 from tools.compiler_cycle.build_cache import NativeBuildCache
 from tools.compiler_cycle.cache import cache_root
@@ -40,6 +41,7 @@ INPUTS = (
     "core/core/**/*.hirsel", "core/core/**/*.hcfg", "core/std/**", "core/front/cases/**",
     "docs/spec/**/*.md", "docs/index.md", "docs/PRIMER.md", "docs/FIRST-DAY.md", "docs/COOKBOOK.md",
     "tools/self-hosting/*", "tools/compiler_cycle/**/*.py", "tools/lib/*.py",
+    "crates/hirsel-config-schema/rules/pkg_v1.Lock.witness",
 )
 
 
@@ -69,6 +71,7 @@ def stage(dest: Path | None = None) -> dict:
         work = Path(tmp)
         built, _ = prepared_build.launcher(cache, work / "build")
         diag_data_sha, rule_links_sha = diag_catalogue.stage_units(ROOT, cache=cache)
+        _, lock_witness_sha = lock_witness.stage_unit(ROOT)
         if launcher_inputs() != inputs:
             raise Refused("launcher inputs changed during staging")
         new = work / "staged"
@@ -81,6 +84,7 @@ def stage(dest: Path | None = None) -> dict:
         record = {
             "inputs": inputs, "scope": built.scope, "key": built.key, "digest": built.digest,
             "hit": built.hit, "diag_data_sha256": diag_data_sha, "rule_links_sha256": rule_links_sha,
+            "lock_witness_sha256": lock_witness_sha,
         }
         (new / "record.json").write_text(json.dumps(record, sort_keys=True))
         (new / "record.json").chmod(0o400)
@@ -119,6 +123,7 @@ def launcher_image(dest: Path) -> bytes:
     for rel, key, label in (
         (diag_catalogue.UNIT_STAGED_REL, "diag_data_sha256", "diagnostic unit"),
         (diag_catalogue.LINKS_STAGED_REL, "rule_links_sha256", "rule links unit"),
+        (lock_witness.UNIT_STAGED_REL, "lock_witness_sha256", "lock witness unit"),
     ):
         expected = record.get(key)
         if not isinstance(expected, str) or _read_regular_sha256(ROOT / rel) != expected:

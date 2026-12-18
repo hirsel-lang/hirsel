@@ -450,6 +450,47 @@ pub(crate) fn run_manifest(input: Vec<u8>) -> Result<Vec<u8>, String> {
     )
 }
 
+pub(super) fn run_lock_inspect(
+    request: hirsel_cli_args::Request<hirsel_cli_args::LockInspectOption>,
+) -> Result<i32, ManifestError> {
+    use hirsel_cli_args::LockInspectOption;
+    use hirsel_config_schema::{Config, pkg_v1};
+    use std::io::{self, Write};
+
+    let stdin = request.options.contains(&LockInspectOption::LockStdin);
+    let json = request.options.contains(&LockInspectOption::Json);
+    let (raw, io_error) = if stdin {
+        match hirsel_config_schema::read_bounded(io::stdin().lock()) {
+            Ok(bytes) => (bytes, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        }
+    } else {
+        (Vec::new(), None)
+    };
+    let witness = pkg_v1::Lock::schema()
+        .validation_witness()
+        .ok_or("missing lock validation witness")?;
+    let reply = manifest_program((
+        7u8,
+        stdin,
+        json,
+        witness,
+        raw.as_slice(),
+        io_error.as_deref(),
+    ))?;
+    let (status, out, err): (u8, String, String) = hirsel_core_ids::encoding::read_fixed(&reply)?;
+    if !matches!(status, 0..=3) {
+        return Err(format!("unknown lock inspection status {status}").into());
+    }
+    if !out.is_empty() {
+        hirsel_guard::output::stdout().write_all(out.as_bytes())?;
+    }
+    if !err.is_empty() {
+        hirsel_guard::output::stderr().write_all(err.as_bytes())?;
+    }
+    Ok(i32::from(status))
+}
+
 fn manifest_suffix(
     grants: &[GrantBinding],
     limit: u64,

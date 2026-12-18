@@ -16,6 +16,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT)]
 import check_build_json_laws
+import cli_args_differential
 import cli_dev_loop
 import dev_entry
 
@@ -703,6 +704,9 @@ def main():
     assert checkout("test", "hirsel-lsp", "--list", "--json") == lsp_listed
     assert checkout("explain", "index") == (0, (ROOT / "docs/index.md").read_bytes(), b"")
     check_build_json_laws.verify_all("hirsel-cli-args")
+
+    # End-to-end lock inspect --stdin [--json] laws directly through tools/hirsel.
+    cli_args_differential.check_lock_inspect_contracts(str(ROOT / "tools/hirsel"), base_env=iso)
 
     for path, data in ((ROOT / "compiler/hirsel-cli-args/dev_entry_probe.hirsel", b"fn probe() {}\n"),
                        (ROOT / "core/core/string.hirsel", (ROOT / "core/core/string.hirsel").read_bytes() + b"\n"),

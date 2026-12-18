@@ -117,6 +117,10 @@ def configure(state, lock_fd, local_execution, projection_output):
 
             if diag_catalogue.stage(ROOT) is not None and (ROOT / 'compiler/hirsel-cli-args').is_dir():
                 diag_catalogue.stage_unit(ROOT)
+            if (ROOT / 'compiler/hirsel-cli-args').is_dir() and (ROOT / 'tools/self-hosting/lock_witness.py').is_file():
+                import lock_witness
+
+                lock_witness.stage_unit(ROOT)
         finally:
             sys.path.pop(0)
     if (ROOT / 'compiler/hirsel-read-source').is_dir() and (ROOT / 'tools/self-hosting/source_tools.py').is_file():

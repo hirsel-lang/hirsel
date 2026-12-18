@@ -156,7 +156,7 @@ def evaluator_packages(scratch_sh):
     _eval_package(
         name = "eval-package",
         scratch_sh = scratch_sh,
-        sources = native.glob(common + std + ["compiler/hirsel-guest-eval/*.hirsel"], exclude = tests + ["compiler/**/*_laws.hirsel"] + workers.values()),
+        sources = native.glob(common + std + ["compiler/hirsel-guest-eval/*.hirsel"], exclude = tests + ["compiler/**/*_laws.hirsel", "compiler/hirsel-guest-eval/lock_inspect.hirsel"] + workers.values()),
     )
     _eval_package(
         name = "operator-wire-package",
@@ -188,8 +188,17 @@ def evaluator_packages(scratch_sh):
         scratch_sh = scratch_sh,
         sources = native.glob(common + std + ["crates/hirsel-prof/src/query/post_release/*.hirsel"], exclude = tests),
     )
+    lock_guest = [
+        "compiler/hirsel-guest-eval/" + f + ".hirsel"
+        for f in [
+            "lock_inspect", "crypto", "digests", "ml_verify", "argon2_kernel", "argon2_blake",
+            "argon2_block", "meter", "exec", "guest", "hook_ops", "signatures", "storage",
+            "machine", "guest_image", "cleanup", "packed", "stream", "maps", "scalar", "vectors",
+            "sink", "origins", "validate", "plan", "witness", "decode",
+        ]
+    ]
     for name, source in workers.items():
-        inputs = common + [source] + (std if name in ["ci_oidc", "package_consent", "sizing_evidence", "dns_providers", "docs_library", "dev_classes", "dev_history_desk", "dev_history_image", "lean_syntax", "compute_descriptor", "interface_view", "request_envelope", "mcp_schema", "saved_plan", "show_settings", "suggestions", "operator_preview", "tape_report", "tape_verdict", "test_report", "test_session_row", "package_report", "release_manifest"] else [])
+        inputs = common + [source] + (lock_guest if name == "release_manifest" else []) + (std if name in ["ci_oidc", "package_consent", "sizing_evidence", "dns_providers", "docs_library", "dev_classes", "dev_history_desk", "dev_history_image", "lean_syntax", "compute_descriptor", "interface_view", "request_envelope", "mcp_schema", "saved_plan", "show_settings", "suggestions", "operator_preview", "tape_report", "tape_verdict", "test_report", "test_session_row", "package_report", "release_manifest"] else [])
         _eval_package(
             name = name.replace("_", "-") + "-package",
             program = name,

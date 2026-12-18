@@ -331,16 +331,52 @@ fn main() -> io::Result<()> {
         let std = sources.join("core/std");
         let deps: &[&str] = if std.try_exists()? {
             packages.push(CheckRequest::source_std(&std)?);
-            &["core", "std"]
+            if name == "release_manifest" {
+                &["core", "std", "hirsel.ai/source"]
+            } else {
+                &["core", "std"]
+            }
         } else {
             &["core"]
         };
+        let mut files: Vec<(&str, &str)> = vec![(name, name)];
+        if name == "release_manifest" {
+            files.extend([
+                ("lock_inspect", "release_manifest"),
+                ("crypto", "hook_ops"),
+                ("digests", "hook_ops"),
+                ("ml_verify", "ml_verify"),
+                ("argon2_kernel", "hook_kernel"),
+                ("argon2_blake", "hook_blake"),
+                ("argon2_block", "hook_block"),
+                ("meter", "meter"),
+                ("exec", "exec"),
+                ("guest", "guest"),
+                ("hook_ops", "hook_ops"),
+                ("signatures", "hook_ops"),
+                ("storage", "hook_ops"),
+                ("machine", "hook_ops"),
+                ("guest_image", "hook_ops"),
+                ("cleanup", "hook_ops"),
+                ("packed", "hook_ops"),
+                ("stream", "hook_ops"),
+                ("maps", "hook_ops"),
+                ("scalar", "hook_ops"),
+                ("vectors", "hook_ops"),
+                ("sink", "hook_ops"),
+                ("origins", "validate"),
+                ("validate", "validate"),
+                ("plan", "plan"),
+                ("witness", "witness"),
+                ("decode", "decode"),
+            ]);
+        }
         packages.insert(
             0,
             modules(
                 &sources.join("compiler/hirsel-guest-eval"),
                 "hirsel.ai/guest_eval",
-                &[(name, name)],
+                &files,
                 deps,
             ),
         );

@@ -1,0 +1,986 @@
+// Bounded stdin lockfile inspection built directly on the sealed pkg_v1.Lock
+// witness, `source.hcfg`, `validate.validate`, and `release_manifest`'s graph
+// closure and report renderer.
+
+pub const LOCK_INPUT_LIMIT: u64 = 1048576
+
+const LOCK_STDIN_LABEL: String = "<stdin>"
+
+const LOCK_MISSING_STDIN: String =
+    "lock inspect requires --stdin; supply hirsel.lock bytes on standard input"
+
+const LOCK_LEGACY_TOML: String =
+    "hirsel.lock uses the retired TOML format. Delete hirsel.lock and run `hirsel lock`."
+
+pub type LockCliOutput {
+    status: u8,
+    out: String,
+    err: String,
+}
+
+pub fn default_lock_limits() -> validate.Limits {
+    validate.Limits(
+        input_bytes: LOCK_INPUT_LIMIT,
+        depth: 64,
+        nodes: 131072,
+        collection: 65536,
+        decoded_bytes: 4194304,
+        comparison_bytes: 16777216,
+        diagnostics: 1,
+        validation_steps: 4194304,
+        validation_bytes: 4194304,
+    )
+}
+
+fn lock_is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' || b == 11u8 || b == 12u8
+}
+
+fn lock_trim_bytes(raw: Bytes, from: u64, to: u64) -> (u64, u64) {
+    let mut a = from
+    let mut b = to
+    while a < b && lock_is_ws(raw[a]) {
+        a += 1
+    }
+    while b > a && lock_is_ws(raw[b - 1]) {
+        b -= 1
+    }
+    (a, b)
+}
+
+fn lock_slice_eq(raw: Bytes, a: u64, b: u64, want: String) -> bool {
+    let target = string.as_bytes(want)
+    let n = list.len(target)
+    if b - a != n {
+        return false
+    }
+    for i in 0u64 .. n {
+        if raw[a + i] != target[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn lock_slice_starts(raw: Bytes, a: u64, b: u64, want: String) -> bool {
+    let target = string.as_bytes(want)
+    let n = list.len(target)
+    if b - a < n {
+        return false
+    }
+    for i in 0u64 .. n {
+        if raw[a + i] != target[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn lock_slice_contains(raw: Bytes, a: u64, b: u64, want: String) -> bool {
+    let target = string.as_bytes(want)
+    let n = list.len(target)
+    if n == 0 {
+        return true
+    }
+    if b - a < n {
+        return false
+    }
+    let stop = b - n + 1
+    for i in a .. stop {
+        let mut ok = true
+        for j in 0u64 .. n {
+            if raw[i + j] != target[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+fn lock_is_legacy_toml(raw: Bytes) -> bool {
+    let Some(_) = source.lex.utf8_error(raw) else {
+        let n = list.len(raw)
+        let mut pos = 0u64
+        let mut saw_comment = false
+        while pos < n {
+            let mut end = pos
+            while end < n && raw[end] != b'\n' {
+                end += 1
+            }
+            let (a, b) = lock_trim_bytes(raw, pos, end)
+            pos = if end < n {
+                end + 1
+            } else {
+                n
+            }
+            if a == b {
+                continue
+            }
+            if raw[a] == b'#' {
+                saw_comment = true
+                continue
+            }
+            if lock_slice_eq(raw, a, b, "[[package]]") || lock_slice_eq(raw, a, b, "[packages]") {
+                return true
+            }
+            if lock_slice_starts(raw, a, b, "version") {
+                let mut eq = a + 7
+                while eq < b && lock_is_ws(raw[eq]) {
+                    eq += 1
+                }
+                if eq < b && raw[eq] == b'=' {
+                    let (ra, rb) = lock_trim_bytes(raw, eq + 1, b)
+                    if ra < rb {
+                        let mut digits = true
+                        for i in ra .. rb {
+                            if raw[i] < b'0' || raw[i] > b'9' {
+                                digits = false
+                                break
+                            }
+                        }
+                        if digits {
+                            return true
+                        }
+                    }
+                }
+            }
+            return saw_comment && lock_slice_contains(raw, a, b, " = ")
+        }
+        return false
+    }
+    false
+}
+
+fn lock_lossy(raw: Bytes, from: u64, to: u64) -> String {
+    let mut at = from
+    let mut out: Bytes = list.new()
+    while at < to {
+        let rest = list.slice(raw, at, to)
+        match source.lex.utf8_error(rest) {
+            None => {
+                list.append(mut out, rest)
+                break
+            },
+            Some(e) => {
+                list.append(mut out, list.slice(rest, 0, int.widen(e.start)))
+                list.append(mut out, [239u8, 191u8, 189u8])
+                at += source.lex.end(e)
+            },
+        }
+    }
+    match string.from_utf8(take out) {
+        Ok(take s) => take s,
+        Error(_) => "",
+    }
+}
+
+fn lock_scalar_count(s: String) -> u64 {
+    let b = string.as_bytes(s)
+    let mut n = 0u64
+    for ch in b {
+        if ch & 192u8 != 128u8 {
+            n += 1
+        }
+    }
+    n
+}
+
+fn lock_line_col(raw: Bytes, offset: u64) -> (u64, u64, u64) {
+    let at = order.min(offset, list.len(raw))
+    let mut line = 1u64
+    let mut start = 0u64
+    for i in 0u64 .. at {
+        if raw[i] == b'\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    let col_chars = lock_scalar_count(lock_lossy(raw, start, at))
+    (line, col_chars, start)
+}
+
+fn lock_line_text(raw: Bytes, start: u64, offset: u64) -> String {
+    let n = list.len(raw)
+    let mut end = order.min(offset, n)
+    while end < n && raw[end] != b'\n' {
+        end += 1
+    }
+    let stop = if end < n && end > start && raw[end - 1] == b'\r' {
+        end - 1
+    } else {
+        end
+    }
+    lock_lossy(raw, start, stop)
+}
+
+fn lock_span_caret_len(
+    raw: Bytes,
+    span: source.lex.Span,
+    line_text: String,
+    col_chars: u64,
+) -> u64 {
+    let n = list.len(raw)
+    let start = order.min(int.widen(span.start), n)
+    let end = order.min(source.lex.end(span), n)
+    if end <= start {
+        return 1
+    }
+    let mut line_end = start
+    while line_end < end && raw[line_end] != b'\n' {
+        line_end += 1
+    }
+    let chars = lock_scalar_count(lock_lossy(raw, start, line_end))
+    let line_chars = lock_scalar_count(line_text)
+    let avail = if line_chars > col_chars {
+        line_chars - col_chars
+    } else {
+        1
+    }
+    order.min(order.max(chars, 1u64), avail)
+}
+
+fn lock_span_slice(raw: Bytes, span: source.lex.Span) -> Option[String] {
+    let n = list.len(raw)
+    let start: u64 = int.widen(span.start)
+    let end = source.lex.end(span)
+    if start >= end || end > n {
+        return None
+    }
+    let part = list.slice(raw, start, end)
+    if let Some(_) = source.lex.utf8_error(part) {
+        return None
+    }
+    let Ok(take s) = string.from_utf8(clone(part)) else {
+        return None
+    }
+    if string.is_empty(s) || string.contains(s, "\n") {
+        return None
+    }
+    Some(take s)
+}
+
+fn lock_limit_label(kind: validate.LimitKind) -> String {
+    match kind {
+        InputBytes => "input bytes",
+        Depth => "depth",
+        Nodes => "nodes",
+        Collection => "collection length",
+        DecodedBytes => "decoded bytes",
+        ComparisonBytes => "key comparisons",
+        Diagnostics => "diagnostics",
+        ValidationSteps => "validation_steps",
+        ValidationBytes => "validation_bytes",
+        Activations => "activations",
+    }
+}
+
+fn lock_describe_issue(found: validate.Issue) -> (String, String) {
+    match found.code {
+        Syntax(_) => ("data.syntax", "data syntax"),
+        WrongRoot => ("data.root", "wrong nominal root"),
+        Unlabelled => ("data.field", "expected a labelled field"),
+        UnknownField => ("data.unknown_field", "unknown field"),
+        DuplicateField => ("data.duplicate_field", "duplicate field"),
+        MissingField => ("data.missing_field", "missing required field"),
+        NotScalar => ("data.scalar", "expected scalar literal"),
+        Structure(wrong) => (
+            "data.structure",
+            match wrong {
+                Constructor => "expected constructor",
+                OptionConstructor => "expected an option constructor",
+                RecordConstructor => "wrong record constructor",
+                UnexpectedCase => "unexpected data case",
+                BareCase => "expected bare case",
+                LabelledCase => "expected labelled case arguments",
+                Arity => "wrong positional arity",
+                Literal => "expected literal data",
+            },
+        ),
+        MapPair => ("data.map_pair", "expected a string-key pair"),
+        BadKey => ("data.map_key", "expected string key"),
+        DuplicateKey => ("data.duplicate_key", "duplicate map key"),
+        Rule => {
+            let Some((code, msg)) = found.detail else {
+                fail("missing rule finding")
+            }
+            (clone(code), clone(msg))
+        },
+    }
+}
+
+fn lock_role_info(r: validate.Role) -> (String, String) {
+    match r {
+        Value => ("related_value", "related value"),
+        Label => ("related_field", "related field"),
+        MapKey => ("related_key", "related key"),
+        Omitted => ("omitted_field", "omitted field"),
+        DeclaredDefault => ("declared_default", "declared default"),
+    }
+}
+
+fn lock_issue_message(found: validate.Issue) -> String {
+    let (_, msg) = lock_describe_issue(found)
+    if list.is_empty(found.path) {
+        return msg
+    }
+    let mut out = string.new()
+    string.join(mut out, found.path, ".")
+    string.push(mut out, ": ")
+    string.push(mut out, msg)
+    take out
+}
+
+fn lock_edit_distance(a_bytes: Bytes, b_bytes: Bytes) -> u64 {
+    let m = list.len(a_bytes)
+    let n = list.len(b_bytes)
+    let mut prev2: List[u64] = list.new()
+    let mut prev1: List[u64] = list.new()
+    let mut curr: List[u64] = list.new()
+    list.fill(mut prev2, n + 1, 0u64)
+    for j in 0u64 .. n + 1 {
+        list.push(mut prev1, j)
+    }
+    list.fill(mut curr, n + 1, 0u64)
+    for i in 1u64 .. m + 1 {
+        curr[0] = i
+        for j in 1u64 .. n + 1 {
+            let cost: u64 = if a_bytes[i - 1] == b_bytes[j - 1] {
+                0
+            } else {
+                1
+            }
+            let mut best = order.min(prev1[j] + 1, curr[j - 1] + 1)
+            best = order.min(best, prev1[j - 1] + cost)
+            if i > 1
+                && j > 1
+                && a_bytes[i - 1] == b_bytes[j - 2]
+                && a_bytes[i - 2] == b_bytes[j - 1] {
+                best = order.min(best, prev2[j - 2] + 1)
+            }
+            curr[j] = best
+        }
+        let tmp = take prev2
+        prev2 = take prev1
+        prev1 = take curr
+        curr = take tmp
+    }
+    prev1[n]
+}
+
+fn lock_node_spelled(doc: source.hcfg.Document, node: source.hcfg.Node, want: String) -> bool {
+    node.token.index != source.hcfg.NONE
+        && source.lex.spelled(doc.source, source.hcfg.token(doc, node.token).span, want)
+}
+
+fn lock_unknown_advice(
+    doc_opt: Option[source.hcfg.Document],
+    schema: validate.Schema,
+    span: source.lex.Span,
+) -> (Option[String], Option[String]) {
+    let Some(doc) = doc_opt else {
+        return (None, None)
+    }
+    let label = list.slice(doc.source, int.widen(span.start), source.lex.end(span))
+    for arg in doc.nodes {
+        if arg.kind != source.hcfg.LABELLED || source.hcfg.token(doc, arg.token).span != span {
+            continue
+        }
+        let call = source.hcfg.node(doc, arg.parent)
+        let mut matched: Option[List[validate.Field]] = None
+        for i in 0u64 .. list.len(schema.nominals) {
+            let nom = view schema.nominals[i]
+            match nom.body {
+                Product(fs) => {
+                    if (call.kind == source.hcfg.ROOT && i == 0)
+                        || lock_node_spelled(doc, call, nom.name) {
+                        matched = Some(clone(fs))
+                        break
+                    }
+                },
+                Sum(cases) => {
+                    for case in cases {
+                        if case.labelled && lock_node_spelled(doc, call, case.name) {
+                            matched = Some(clone(case.fields))
+                            break
+                        }
+                    }
+                },
+            }
+            if option.is_some(matched) {
+                break
+            }
+        }
+        let Some(fields) = matched else {
+            return (None, None)
+        }
+        if list.is_empty(fields) {
+            return (None, None)
+        }
+        let mut legal = string.new()
+        for i in 0u64 .. list.len(fields) {
+            if i > 0 {
+                string.push(mut legal, ", ")
+            }
+            string.push(mut legal, fields[i].name)
+        }
+        let len = list.len(label)
+        let mut best: Option[(u64, u64)] = None
+        if len >= 2 {
+            let most: u64 = if len <= 4 {
+                1
+            } else if len <= 8 {
+                2
+            } else {
+                3
+            }
+            for i in 0u64 .. list.len(fields) {
+                let d = lock_edit_distance(clone(label), clone(string.as_bytes(fields[i].name)))
+                let better = match best {
+                    None => true,
+                    Some((_, prev)) => d < prev,
+                }
+                if d > 0 && d <= most && better {
+                    best = Some((i, d))
+                }
+            }
+        }
+        match best {
+            Some((idx, _)) => {
+                let cand = clone(fields[idx].name)
+                let hint = Some("did you mean `\(cand)`? legal fields: \(legal)")
+                let mut present = false
+                for k in 0u32 .. call.count {
+                    let child = source.hcfg.node(doc, source.hcfg.child(doc, arg.parent, k))
+                    if child.kind == source.hcfg.LABELLED && lock_node_spelled(doc, child, cand) {
+                        present = true
+                        break
+                    }
+                }
+                return (
+                    hint,
+                    if present {
+                        None
+                    } else {
+                        Some(take cand)
+                    },
+                )
+            },
+            None => return (Some("legal fields: \(legal)"), None),
+        }
+    }
+    (None, None)
+}
+
+fn lock_push_site(mut out: String, raw: Bytes, span: source.lex.Span, with_line_text: bool) {
+    let start: u64 = int.widen(span.start)
+    let end = source.lex.end(span)
+    let (line, col_chars, line_start) = lock_line_col(raw, start)
+    let (end_line, end_col_chars, _) = lock_line_col(raw, end)
+    string.push(mut out, "{\"module\":")
+    string.push(mut out, json_string(LOCK_STDIN_LABEL))
+    string.push(
+        mut out, ",\"span\":{\"start\":\(start),\"end\":\(end)},\"line\":\(line),\"column\":\(col_chars + 1),\"end_line\":\(end_line),\"end_column\":\(end_col_chars + 1)",
+    )
+    if with_line_text {
+        string.push(mut out, ",\"line_text\":")
+        string.push(mut out, json_string(lock_line_text(raw, line_start, start)))
+    }
+    string.push(mut out, "}")
+}
+
+fn lock_envelope(
+    status: u8,
+    exit_class: String,
+    outcome_kind: String,
+    result_json: String,
+    diags_json: String,
+    error_json: String,
+) -> LockCliOutput {
+    let line = "{\"v\":2,\"command\":\"lock inspect\",\"contract\":\"read\",\"exit\":\(status),\"exit_class\":\"\(exit_class)\",\"outcome\":{\"kind\":\"\(outcome_kind)\",\"effect\":\"none\"},\"result\":\(result_json),\"diagnostics\":\(diags_json),\"error\":\(error_json),\"next\":[]}\n"
+    LockCliOutput(status: status, out: take line, err: "")
+}
+
+fn lock_simple_failure(
+    status: u8,
+    exit_class: String,
+    outcome_kind: String,
+    diag_kind: String,
+    code: String,
+    msg: String,
+    result_json: String,
+    json: bool,
+) -> LockCliOutput {
+    if !json {
+        return LockCliOutput(status: status, out: "", err: "hirsel: \(msg)\n")
+    }
+    let mq = json_string(msg)
+    let diag = "[{\"severity\":\"error\",\"kind\":\"\(diag_kind)\",\"code\":\"\(code)\",\"message\":\(mq),\"field\":\"stdin\"}]"
+    let err = "{\"code\":\"\(code)\",\"exit_class\":\"\(exit_class)\",\"message\":\(mq),\"retry\":{\"kind\":\"none\"},\"field\":\"stdin\"}"
+    lock_envelope(status, exit_class, outcome_kind, result_json, take diag, take err)
+}
+
+fn lock_graph_error(kind: String, msg: String, json: bool) -> LockCliOutput {
+    let result = "{\"error\":\(json_string(kind)),\"inert\":true,\"source\":\"stdin\",\"valid\":false}"
+    lock_simple_failure(1, "negative", "Refused", "refusal", "data_invalid", msg, result, json)
+}
+
+fn lock_incomplete(msg: String, json: bool) -> LockCliOutput {
+    lock_simple_failure(3, "refused", "Refused", "refusal", "data_incomplete", msg, "null", json)
+}
+
+fn lock_verdict_prose(verdict: validate.Verdict, rules: List[hook_ops.Rule]) -> Option[String] {
+    match verdict {
+        Valid | Invalid => None,
+        Limit(kind) => Some("the \(lock_limit_label(kind)) limit was reached"),
+        ValidatorFault(idx) => {
+            let src = if int.widen::[u32, u64](idx) < list.len(rules) {
+                clone(rules[int.widen(idx)].source)
+            } else {
+                "unknown"
+            }
+            Some("validation rule \(src) faulted")
+        },
+        Refused | Witness | Workspace | Cancelled => Some("host memory was refused"),
+    }
+}
+
+fn lock_status_text(rep: validate.Report, rules: List[hook_ops.Rule]) -> Option[String] {
+    match rep.verdict {
+        Invalid => if rep.truncated {
+            Some("additional diagnostics omitted")
+        } else {
+            None
+        },
+        Valid => None,
+        _ => match lock_verdict_prose(rep.verdict, rules) {
+            Some(prose) => Some("incomplete check: \(prose)"),
+            None => None,
+        },
+    }
+}
+
+fn lock_document_error(
+    rep: validate.Report,
+    schema: validate.Schema,
+    rules: List[hook_ops.Rule],
+    raw: Bytes,
+    limits: validate.Limits,
+    json: bool,
+) -> LockCliOutput {
+    let mut need_doc = false
+    for found in rep.issues {
+        if found.code == validate.UnknownField {
+            need_doc = true
+            break
+        }
+    }
+    let doc_opt: Option[source.hcfg.Document] = if need_doc {
+        let bounds = source.hcfg.Limits(
+            bytes: limits.input_bytes,
+            depth: limits.depth,
+            nodes: limits.nodes,
+        )
+        match source.hcfg.read(clone(raw), bounds) {
+            Ok(take d) => Some(take d),
+            Error(_) => None,
+        }
+    } else {
+        None
+    }
+    let is_invalid = rep.verdict == validate.Invalid
+    let status: u8 = if is_invalid {
+        1
+    } else {
+        3
+    }
+    if !json {
+        let mut out = string.new()
+        if let Some(prose) = lock_verdict_prose(rep.verdict, rules) {
+            string.push(mut out, "\(LOCK_STDIN_LABEL): \(prose)")
+        }
+        for found in rep.issues {
+            if !string.is_empty(out) {
+                string.push(mut out, "\n")
+            }
+            let (line, col_chars, line_start) = lock_line_col(raw, int.widen(found.primary.start))
+            let ltext = lock_line_text(raw, line_start, int.widen(found.primary.start))
+            string.push(mut out, "\(LOCK_STDIN_LABEL):\(line):\(col_chars + 1): ")
+            if !list.is_empty(found.path) {
+                string.join(mut out, found.path, ".")
+                string.push(mut out, ": ")
+            }
+            let (code, msg) = lock_describe_issue(found)
+            let wrote_unknown = if code == "data.unknown_field" {
+                match lock_span_slice(raw, found.primary) {
+                    Some(lbl) => {
+                        string.push(mut out, "unknown field `\(lbl)`")
+                        true
+                    },
+                    None => false,
+                }
+            } else {
+                false
+            }
+            if !wrote_unknown {
+                string.push(mut out, msg)
+            }
+            if !string.is_empty(ltext) {
+                let carets = lock_span_caret_len(raw, found.primary, ltext, col_chars)
+                string.push(mut out, "\n  \(ltext)\n  ")
+                for _ in 0u64 .. col_chars {
+                    string.push(mut out, " ")
+                }
+                for _ in 0u64 .. carets {
+                    string.push(mut out, "^")
+                }
+            }
+            if code == "data.unknown_field" {
+                let (hint, _) = lock_unknown_advice(doc_opt, schema, found.primary)
+                if let Some(h) = hint {
+                    string.push(mut out, "\n  hint: \(h)")
+                }
+            }
+        }
+        if rep.truncated {
+            if !string.is_empty(out) {
+                string.push(mut out, "\n")
+            }
+            string.push(mut out, "additional diagnostics omitted")
+        }
+        return LockCliOutput(status: status, out: "", err: take out)
+    }
+    let code_str = if is_invalid {
+        "data_invalid"
+    } else {
+        "data_incomplete"
+    }
+    let exit_class = if is_invalid {
+        "negative"
+    } else {
+        "refused"
+    }
+    let mut diags = "["
+    let mut first = true
+    for found in rep.issues {
+        if !first {
+            string.push(mut diags, ",")
+        }
+        first = false
+        let (rule_code, _) = lock_describe_issue(found)
+        let full_msg = lock_issue_message(found)
+        string.push(
+            mut diags,
+            "{\"severity\":\"error\",\"kind\":\"input\",\"code\":\"data_invalid\",\"rule\":",
+        )
+        string.push(mut diags, json_string(rule_code))
+        string.push(mut diags, ",\"message\":")
+        string.push(mut diags, json_string(full_msg))
+        string.push(mut diags, ",\"primary\":")
+        lock_push_site(mut diags, raw, found.primary, true)
+        if let Some(rel) = found.related {
+            let (rname, rlabel) = lock_role_info(found.related_role)
+            string.push(mut diags, ",\"secondary\":[{\"site\":")
+            lock_push_site(mut diags, raw, rel, true)
+            string.push(mut diags, ",\"role\":\"\(rname)\",\"label\":\"\(rlabel)\"}]")
+        }
+        if rule_code == "data.unknown_field" {
+            let (_, fix) = lock_unknown_advice(doc_opt, schema, found.primary)
+            if let Some(repl) = fix {
+                let fs: u64 = int.widen(found.primary.start)
+                let fe = source.lex.end(found.primary)
+                let old_text = lock_lossy(raw, fs, fe)
+                let (fl, fc, _) = lock_line_col(raw, fs)
+                let (fel, fec, _) = lock_line_col(raw, fe)
+                string.push(
+                    mut diags,
+                    ",\"fixes\":[{\"applicability\":\"maybe\",\"edits\":[{\"module\":",
+                )
+                string.push(mut diags, json_string(LOCK_STDIN_LABEL))
+                string.push(
+                    mut diags, ",\"span\":{\"start\":\(fs),\"end\":\(fe)},\"line\":\(fl),\"column\":\(fc + 1),\"end_line\":\(fel),\"end_column\":\(fec + 1),\"old\":",
+                )
+                string.push(mut diags, json_string(old_text))
+                string.push(mut diags, ",\"text\":")
+                string.push(mut diags, json_string(repl))
+                string.push(mut diags, "}]}]")
+            }
+        }
+        string.push(mut diags, "}")
+    }
+    let st = lock_status_text(rep, rules)
+    if !is_invalid {
+        if let Some(why) = st {
+            if !first {
+                string.push(mut diags, ",")
+            }
+            let dkind = match rep.verdict {
+                ValidatorFault(_) => "runtime",
+                _ => "resource",
+            }
+            string.push(
+                mut diags, "{\"severity\":\"error\",\"kind\":\"\(dkind)\",\"code\":\"data_incomplete\",\"message\":",
+            )
+            string.push(mut diags, json_string(why))
+            string.push(mut diags, "}")
+        }
+    }
+    string.push(mut diags, "]")
+    let detail = if !is_invalid {
+        match st {
+            Some(why) => clone(why),
+            None => "lock document invalid",
+        }
+    } else if !list.is_empty(rep.issues) {
+        lock_issue_message(rep.issues[0])
+    } else {
+        "lock document invalid"
+    }
+    let err = "{\"code\":\"\(code_str)\",\"exit_class\":\"\(exit_class)\",\"message\":\(json_string(detail)),\"retry\":{\"kind\":\"none\"},\"field\":\"stdin\"}"
+    let res = "{\"inert\":true,\"source\":\"stdin\",\"valid\":false}"
+    lock_envelope(status, exit_class, "Refused", res, take diags, take err)
+}
+
+fn lock_unwrap(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> source.hcfg.NodeId {
+    let mut cur = id
+    while source.hcfg.node(doc, cur).kind == source.hcfg.GROUP {
+        cur = source.hcfg.child(doc, cur, 0)
+    }
+    cur
+}
+
+fn lock_field(
+    doc: source.hcfg.Document,
+    id: source.hcfg.NodeId,
+    name: String,
+) -> Option[source.hcfg.NodeId] {
+    let n = source.hcfg.node(doc, id)
+    for k in 0u32 .. n.count {
+        let child_id = source.hcfg.child(doc, id, k)
+        let child = source.hcfg.node(doc, child_id)
+        if child.kind == source.hcfg.LABELLED && lock_node_spelled(doc, child, name) {
+            return Some(lock_unwrap(doc, source.hcfg.child(doc, child_id, 0)))
+        }
+    }
+    None
+}
+
+fn lock_str(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> String {
+    let u = lock_unwrap(doc, id)
+    let Some(read) = validate.literal(doc, u, validate.Str) else {
+        fail("validated string literal")
+    }
+    let Some(raw) = view read.bytes else {
+        fail("validated string bytes")
+    }
+    let Ok(take s) = string.from_utf8(clone(raw)) else {
+        fail("validated utf-8 string")
+    }
+    take s
+}
+
+fn lock_opt_str(doc: source.hcfg.Document, id: Option[source.hcfg.NodeId]) -> Option[String] {
+    let Some(at) = id else {
+        return None
+    }
+    let u = lock_unwrap(doc, at)
+    let n = source.hcfg.node(doc, u)
+    if n.kind == source.hcfg.NAME {
+        return None
+    }
+    Some(lock_str(doc, source.hcfg.child(doc, u, 0)))
+}
+
+fn lock_extract_source(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> std.lock.LockSource {
+    let u = lock_unwrap(doc, id)
+    let n = source.hcfg.node(doc, u)
+    if lock_node_spelled(doc, n, "Store") {
+        return Store
+    }
+    if lock_node_spelled(doc, n, "Via") {
+        return Via(lock_str(doc, source.hcfg.child(doc, u, 0)))
+    }
+    if lock_node_spelled(doc, n, "Registry") {
+        return Registry(lock_str(doc, source.hcfg.child(doc, u, 0)))
+    }
+    if lock_node_spelled(doc, n, "Archive") {
+        return Archive(lock_str(doc, source.hcfg.child(doc, u, 0)))
+    }
+    if lock_node_spelled(doc, n, "Url") {
+        return Url(lock_str(doc, source.hcfg.child(doc, u, 0)))
+    }
+    if lock_node_spelled(doc, n, "Git") {
+        let url = lock_str(doc, option.unwrap(lock_field(doc, u, "url")))
+        let rev = lock_str(doc, option.unwrap(lock_field(doc, u, "rev")))
+        let dir = lock_opt_str(doc, lock_field(doc, u, "dir"))
+        return Git(url: take url, rev: take rev, dir: take dir)
+    }
+    fail("validated LockSource")
+}
+
+fn lock_extract_tested(
+    doc: source.hcfg.Document,
+    id: Option[source.hcfg.NodeId],
+) -> Option[List[std.lock.TestedOverride]] {
+    let Some(at) = id else {
+        return None
+    }
+    let u = lock_unwrap(doc, at)
+    let n = source.hcfg.node(doc, u)
+    if n.kind == source.hcfg.NAME {
+        return None
+    }
+    let list_id = lock_unwrap(doc, source.hcfg.child(doc, u, 0))
+    let ln = source.hcfg.node(doc, list_id)
+    let mut items: List[std.lock.TestedOverride] = list.new()
+    for k in 0u32 .. ln.count {
+        let item_id = lock_unwrap(doc, source.hcfg.child(doc, list_id, k))
+        let edge = lock_str(doc, option.unwrap(lock_field(doc, item_id, "edge")))
+        let root = lock_str(doc, option.unwrap(lock_field(doc, item_id, "root")))
+        list.push(mut items, std.lock.TestedOverride(edge: take edge, root: take root))
+    }
+    Some(take items)
+}
+
+fn lock_extract_rows(doc: source.hcfg.Document) -> List[LockPackage] {
+    let root = source.hcfg.root()
+    let pkgs_id = option.unwrap(lock_field(doc, root, "packages"))
+    let pkgs = source.hcfg.node(doc, pkgs_id)
+    let mut rows: List[LockPackage] = list.new()
+    for k in 0u32 .. pkgs.count {
+        let pair_id = lock_unwrap(doc, source.hcfg.child(doc, pkgs_id, k))
+        let id = lock_str(doc, source.hcfg.child(doc, pair_id, 0))
+        let row_id = lock_unwrap(doc, source.hcfg.child(doc, pair_id, 1))
+        let edges_id = option.unwrap(lock_field(doc, row_id, "edges"))
+        let en = source.hcfg.node(doc, edges_id)
+        let mut edges: List[String] = list.new()
+        for j in 0u32 .. en.count {
+            list.push(mut edges, lock_str(doc, source.hcfg.child(doc, edges_id, j)))
+        }
+        let kind_id = lock_unwrap(doc, option.unwrap(lock_field(doc, row_id, "kind")))
+        let kn = source.hcfg.node(doc, kind_id)
+        let kind: std.lock.LockRowKind = if lock_node_spelled(doc, kn, "Toolchain") {
+            Toolchain
+        } else if lock_node_spelled(doc, kn, "Member") {
+            let version = lock_str(doc, option.unwrap(lock_field(doc, kind_id, "version")))
+            let dir = lock_str(doc, option.unwrap(lock_field(doc, kind_id, "dir")))
+            let exact = lock_opt_str(doc, lock_field(doc, kind_id, "exact_root"))
+            Member(version: take version, dir: take dir, exact_root: take exact)
+        } else {
+            let version = lock_str(doc, option.unwrap(lock_field(doc, kind_id, "version")))
+            let r = lock_str(doc, option.unwrap(lock_field(doc, kind_id, "root")))
+            let src = lock_extract_source(doc, option.unwrap(lock_field(doc, kind_id, "source")))
+            let tested = lock_extract_tested(doc, lock_field(doc, kind_id, "tested"))
+            Published(version: take version, root: take r, source: take src, tested: take tested)
+        }
+        list.push(mut rows, LockPackage(id: take id, edges: take edges, kind: take kind))
+    }
+    take rows
+}
+
+fn lock_allow(_: u64) -> bool {
+    true
+}
+
+fn lock_never_cancel(_: u64) -> bool {
+    false
+}
+
+fn lock_noop_mirror(_: u64) {}
+
+pub fn inspect_lock_cli(
+    witness_envelope: Bytes,
+    raw: Bytes,
+    has_stdin: bool,
+    json: bool,
+    io_error: Option[String],
+    limits: validate.Limits,
+) -> LockCliOutput {
+    if !has_stdin {
+        return lock_simple_failure(
+            2,
+            "invalid",
+            "Invalid",
+            "input",
+            "invalid_input",
+            LOCK_MISSING_STDIN,
+            "null",
+            json,
+        )
+    }
+    if let Some(err) = io_error {
+        return lock_incomplete("failed reading lock bytes from stdin: \(err)", json)
+    }
+    if lock_is_legacy_toml(raw) {
+        return lock_graph_error("legacy_toml", LOCK_LEGACY_TOML, json)
+    }
+    let Ok(opened) = witness.open(witness_envelope) else {
+        return lock_incomplete("invalid lock witness envelope", json)
+    }
+    let Ok(p) = plan.open(opened.plan) else {
+        return lock_incomplete("invalid lock witness plan", json)
+    }
+    let Ok(rules) = hook_ops.open(opened.ops) else {
+        return lock_incomplete("invalid lock witness rules", json)
+    }
+    let checked = validate.validate(
+        p,
+        opened.ops,
+        rules,
+        list.len(opened.plan),
+        limits,
+        raw,
+        lock_allow,
+        lock_never_cancel,
+        lock_noop_mirror,
+    )
+    if checked.report.verdict != validate.Valid {
+        return lock_document_error(checked.report, p.schema, rules, raw, limits, json)
+    }
+    let Some(doc) = view checked.document else {
+        return lock_incomplete("missing validated lock document", json)
+    }
+    let rows = lock_extract_rows(doc)
+    match lock_reach(rows) {
+        Ok(reached) => {
+            let rendered = lock_report(rows, reached, json)
+            if json {
+                lock_envelope(0, "ok", "Observed", rendered, "[]", "null")
+            } else {
+                LockCliOutput(status: 0, out: take rendered, err: "")
+            }
+        },
+        Error(
+            Malformed(detail),
+        ) => lock_graph_error("malformed_graph", "malformed lock graph: \(detail)", json),
+        Error(
+            Duplicate(detail),
+        ) => lock_graph_error("duplicate", "duplicate lock entry: \(detail)", json),
+        Error(
+            Missing(detail),
+        ) => lock_graph_error("missing", "missing lock target: \(detail)", json),
+    }
+}
+
+fn inspect_lock(mut c: std.cursor.Cursor) -> Bytes {
+    let has_stdin = tag(mut c) != 0
+    let json = tag(mut c) != 0
+    let witness_envelope = blob(mut c)
+    let raw = blob(mut c)
+    let io_error = lock_optional(mut c)
+    let res = inspect_lock_cli(
+        witness_envelope,
+        raw,
+        has_stdin,
+        json,
+        io_error,
+        default_lock_limits(),
+    )
+    let mut out: Bytes = [res.status]
+    field(mut out, res.out)
+    field(mut out, res.err)
+    take out
+}

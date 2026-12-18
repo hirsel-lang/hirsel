@@ -10,6 +10,7 @@ import threading
 
 from bootstrap import BWRAP, package_units
 from diag_catalogue import build_generator, diag_units, run_generator
+import lock_witness
 from registered_shell import standalone
 
 UNSERVED = 70
@@ -77,24 +78,48 @@ def explain_data(compiler, kit, work):
     return run_generator(build_generator(compiler, kit, work / "diag-generator"))
 
 
+LOCK_GUEST_UNITS = (
+    ("release_manifest", ("release_manifest", "lock_inspect")),
+    ("hook_ops", ("crypto", "digests", "hook_ops", "signatures", "storage", "machine",
+                  "guest_image", "cleanup", "packed", "stream", "maps", "scalar", "vectors", "sink")),
+    ("ml_verify", ("ml_verify",)),
+    ("hook_kernel", ("argon2_kernel",)),
+    ("hook_blake", ("argon2_blake",)),
+    ("hook_block", ("argon2_block",)),
+    ("meter", ("meter",)),
+    ("exec", ("exec",)),
+    ("guest", ("guest",)),
+    ("validate", ("origins", "validate")),
+    ("plan", ("plan",)),
+    ("witness", ("witness",)),
+    ("decode", ("decode",)),
+)
+
+
 def units(data):
     """The (module, source) units of the command line package and everything it uses, with the generated
     diag_data unit `data`, entry module last."""
-    units = [(f"std.{stem.partition('-')[0]}", Path(f"core/std/{stem}.hirsel").read_bytes()) for stem in STD]
+    units = [("core.sha3", Path("core/core/sha3.hirsel").read_bytes())]
+    units.extend((f"std.{stem.partition('-')[0]}", Path(f"core/std/{stem}.hirsel").read_bytes()) for stem in STD)
+    units.append(("std.data", Path("core/std/data.hirsel").read_bytes()))
+    units.append(("std.lock", Path("core/std/lock-schema.hirsel").read_bytes()))
     for module in ("docs_library", "environment_plan"):
         units.append((f"evaluator.{module}", Path(f"compiler/hirsel-guest-eval/{module}.hirsel").read_bytes()))
+    for module, files in LOCK_GUEST_UNITS:
+        for stem in files:
+            units.append((f"evaluator.{module}", Path(f"compiler/hirsel-guest-eval/{stem}.hirsel").read_bytes()))
     units.extend((unit, path.read_bytes()) for path, unit in package_units(Path("compiler/hirsel-format")))
-    units.extend([*diag_units(), ("diag_data", data)])
+    units.extend([*diag_units(), ("diag_data", data), ("lock_witness_data", lock_witness.unit_bytes())])
     manifest = (PACKAGE / "hirsel.hcfg").read_text()
     units.extend((module, (PACKAGE / file).read_bytes())
                  for file, module in re.findall(r'\("([^"]+\.hirsel)", "(\w+)"\)', manifest)
-                 if file != "diag_data.hirsel")
+                 if file not in ("diag_data.hirsel", "lock_witness_data.hirsel"))
     return units
 
 
 def layout(compiler, kit, work):
     """Lay the command line package out as one Direct program."""
-    return standalone(compiler, kit, units(explain_data(compiler, kit, work)), ["--dir", "."], work / "cli-args", 12 << 20)
+    return standalone(compiler, kit, units(explain_data(compiler, kit, work)), ["--dir", "."], work / "cli-args", 16 << 20)
 
 
 def fixture():
@@ -261,9 +286,11 @@ def fmt_served(argv):
 
 
 def served(name, argv):
-    """Requests the Direct command line dispatches, so they must match hirsel; reading supplied input is served only by fmt."""
+    """Requests the Direct command line dispatches, so they must match hirsel; reading supplied input is served by fmt and lock inspect."""
     if name == "fmt":
         return fmt_served(argv)
+    if name == "lock inspect":
+        return True
     return (name.split(" ")[0] in SERVED or name in SERVED) and SUPPLIED not in argv
 
 
@@ -447,7 +474,7 @@ def controls(rows):
              (other, unserved("help")),
              (plain(("toolchain", "list")), unserved("toolchain list")),
              (plain(("lock", "inspect")), unserved("lock inspect")),
-             (plain(("lock", "inspect", SUPPLIED)), rows[index[plain(("lock", "inspect"))]][3]),
+             (plain(("lock", "inspect", SUPPLIED)), unserved("lock inspect")),
              (loose, (0, loose[1], b"", None)),
              (rejected, rows[index[rejected]][3]),
              (plain(("fmt", "--data", "a.hcfg")), (2, b"", b"hirsel: data formatting requires files or --stdin\n", None)),
@@ -478,8 +505,10 @@ def require_bwrap():
 def check_fmt_contracts(candidate, oracle):
     """Preserve the four retired command/format.rs checks across the Direct CLI and live installed hirsel."""
     def invoke(program, cwd, argv, data=b""):
-        env = {"PATH": "/usr/bin:/bin", "HOME": str(cwd), "TMPDIR": str(cwd),
-               "HIRSEL_OFFLINE": "1", "HIRSEL_NO_RESIDENT": "1"}
+        env = dict(base_env) if base_env is not None else {
+            "PATH": "/usr/bin:/bin", "HOME": str(cwd), "TMPDIR": str(cwd),
+            "HIRSEL_OFFLINE": "1", "HIRSEL_NO_RESIDENT": "1",
+        }
         r = subprocess.run([program, *argv], cwd=cwd, env=env, input=data, capture_output=True, timeout=60)
         return r.returncode, r.stdout, r.stderr
 
@@ -576,6 +605,191 @@ def check_fmt_contracts(candidate, oracle):
         assert rc == 0, (rc, err)
 
 
+def check_lock_inspect_contracts(candidate, oracle=None, base_env=None):
+    """Preserve all six retired lock_stdin/tests.rs laws across Direct CLI / tools/hirsel and live hirsel."""
+    root_sub = "a" * 64
+    root_lib = "b" * 64
+    root_shared = "c" * 64
+    root_tool_only = "d" * 64
+    realistic = (
+        "// hirsel.lock: written by hirsel; do not edit.\n"
+        "pkg_v1.Lock(\n"
+        "    packages: [\n"
+        '        ("example.test/lib@1", LockRow(\n'
+        '            kind: Published(\n'
+        '                version: "1.2.0",\n'
+        f'                root: "sha256:{root_lib}",\n'
+        '                source: Registry("https://pkg.example.test"),\n'
+        "            ),\n"
+        '            edges: ["example.test/shared@1"],\n'
+        "        )),\n"
+        '        ("example.test/shared@1", LockRow(\n'
+        "            kind: Published(\n"
+        '                version: "1.0.0",\n'
+        f'                root: "sha256:{root_shared}",\n'
+        '                source: Via("example.test/lib@1"),\n'
+        "            ),\n"
+        "            edges: [],\n"
+        "        )),\n"
+        '        ("example.test/toolchain_only@1", LockRow(\n'
+        "            kind: Published(\n"
+        '                version: "1.3.0",\n'
+        f'                root: "sha256:{root_tool_only}",\n'
+        '                source: Via("toolhost@1"),\n'
+        "            ),\n"
+        "            edges: [],\n"
+        "        )),\n"
+        '        ("local/app@1", LockRow(\n'
+        '            kind: Member(version: "1.0.0", dir: "."),\n'
+        '            edges: ["example.test/lib@1", "local/sub@1", "std@1", "toolhost@1"],\n'
+        "        )),\n"
+        '        ("local/sub@1", LockRow(\n'
+        f'            kind: Member(version: "1.0.0", dir: "sub", exact_root: Some("sha256:{root_sub}")),\n'
+        '            edges: ["std@1"],\n'
+        "        )),\n"
+        '        ("std@1", LockRow(kind: Toolchain, edges: [])),\n'
+        '        ("toolhost@1", LockRow(kind: Toolchain, edges: ["example.test/shared@1", "example.test/toolchain_only@1"])),\n'
+        "    ],\n"
+        ")\n"
+    )
+    no_root = (
+        "pkg_v1.Lock(\n"
+        "    packages: [\n"
+        '        ("local/sub@1", LockRow(kind: Member(version: "1.0.0", dir: "sub"), edges: ["std@1"])),\n'
+        '        ("std@1", LockRow(kind: Toolchain, edges: [])),\n'
+        "    ],\n"
+        ")\n"
+    )
+    archived = (
+        "pkg_v1.Lock(\n"
+        "    packages: [\n"
+        '        ("example.test/archived@1", LockRow(\n'
+        f'            kind: Published(version: "1.0.0", root: "sha256:{root_lib}", source: Archive("does/not/exist.hpkg")),\n'
+        "            edges: [],\n"
+        "        )),\n"
+        '        ("local/app@1", LockRow(kind: Member(version: "1.0.0", dir: "missing_member_dir"), edges: ["example.test/archived@1"])),\n'
+        "    ],\n"
+        ")\n"
+    )
+    orphan = (
+        'pkg_v1.Lock(packages: [("example.test/orphan@1", LockRow('
+        f'kind: Published(version: "1.0.0", root: "sha256:{root_lib}", source: Store), edges: []))])\n'
+    )
+    programs = (candidate, oracle) if oracle is not None else (candidate,)
+
+    def invoke(program, cwd, argv, data=b""):
+        env = dict(base_env) if base_env is not None else {
+            "PATH": "/usr/bin:/bin", "HOME": str(cwd), "TMPDIR": str(cwd),
+            "HIRSEL_OFFLINE": "1", "HIRSEL_NO_RESIDENT": "1",
+        }
+        r = subprocess.run([program, *argv], cwd=cwd, env=env, input=data, capture_output=True, timeout=60)
+        return r.returncode, r.stdout, r.stderr
+
+    def both(cwd, argv, data=b""):
+        results = [invoke(p, cwd, argv, data) for p in programs]
+        if len(results) == 2:
+            assert results[0] == results[1], (argv, results[0], results[1])
+        return results[0]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        assert not any(cwd.iterdir())
+        # 1. Reject positional lock path and missing --stdin.
+        rc, _, _ = both(cwd, ["lock", "inspect", "hirsel.lock"])
+        assert rc == 2
+        rc, out, err = both(cwd, ["lock", "inspect", "--json"])
+        assert rc == 2 and err == b""
+        env = json.loads(out)
+        assert env["outcome"]["kind"] == "Invalid" and env["error"]["code"] == "invalid_input"
+
+        # 2. Distinguish member inventory from complete publication closure (JSON + text).
+        rc, out, err = both(cwd, ["lock", "inspect", "--stdin", "--json"], realistic.encode())
+        assert rc == 0 and err == b""
+        env = json.loads(out)
+        assert env["command"] == "lock inspect" and env["exit"] == 0 and env["outcome"]["kind"] == "Observed"
+        res = env["result"]
+        assert res["inert"] is True and res["source"] == "stdin"
+        assert res["inventory"] == {
+            "boundary": "toolchain",
+            "locals": [
+                {"directory": ".", "identity": "local/app@1", "exact_root": None},
+                {"directory": "sub", "identity": "local/sub@1", "exact_root": root_sub},
+            ],
+            "pins": [
+                {"identity": "example.test/lib@1", "root": root_lib},
+                {"identity": "example.test/shared@1", "root": root_shared},
+            ],
+        }
+        assert res["publication_closure"] == {
+            "boundary": "complete",
+            "toolchains": ["std@1", "toolhost@1"],
+            "pins": [
+                {"identity": "example.test/lib@1", "version": "1.2.0", "root": root_lib,
+                 "source": "registry:https://pkg.example.test", "toolchain_only": False},
+                {"identity": "example.test/shared@1", "version": "1.0.0", "root": root_shared,
+                 "source": "via:example.test/lib@1", "toolchain_only": False},
+                {"identity": "example.test/toolchain_only@1", "version": "1.3.0", "root": root_tool_only,
+                 "source": "via:toolhost@1", "toolchain_only": True},
+            ],
+            "toolchain_only_pins": [{"identity": "example.test/toolchain_only@1", "root": root_tool_only}],
+        }
+        rc, out, err = both(cwd, ["lock", "inspect", "--stdin"], realistic.encode())
+        assert rc == 0 and err == b""
+        text = out.decode()
+        assert "Member / compiler-query inventory (stops at Toolchain):" in text
+        assert "Complete frozen publication closure:" in text and "(toolchain-only)" in text
+
+        # 3. Workspace without root package emits "." with null identity.
+        rc, out, err = both(cwd, ["lock", "inspect", "--stdin", "--json"], no_root.encode())
+        assert rc == 0 and err == b""
+        res = json.loads(out)["result"]
+        assert res["inventory"]["locals"] == [
+            {"directory": ".", "identity": None, "exact_root": None},
+            {"directory": "sub", "identity": "local/sub@1", "exact_root": None},
+        ]
+        assert res["inventory"]["pins"] == [] and res["publication_closure"]["toolchains"] == ["std@1"]
+
+        # 4. Empty unrelated cwd with zero workspace resolution.
+        rc, out, err = both(cwd, ["lock", "inspect", "--stdin", "--json"], archived.encode())
+        assert rc == 0 and err == b""
+        assert json.loads(out)["result"]["publication_closure"]["pins"][0]["source"] == "archive:does/not/exist.hpkg"
+
+        # 5. Malformed, orphan, legacy TOML, unknown field with fix/hint, duplicate field, and oversized stdin.
+        for data, want_rc, want_code, want_err in (
+            (b"not a valid lockfile {{{", 1, "data_invalid", None),
+            (b"pkg_v1.Lock(packagez: [])\n", 1, "data_invalid", None),
+            (b"pkg_v1.Lock(packages: [], packages: [])\n", 1, "data_invalid", None),
+            (orphan.encode(), 1, "data_invalid", "malformed_graph"),
+            (b"version = 1\n[[package]]\n", 1, "data_invalid", "legacy_toml"),
+            (b" " * (CONFIG_BYTES + 16), 3, "data_incomplete", None),
+        ):
+            rc, out, err = both(cwd, ["lock", "inspect", "--stdin", "--json"], data)
+            assert rc == want_rc and err == b"", (rc, out, err)
+            env = json.loads(out)
+            assert env["outcome"]["kind"] == "Refused" and env["error"]["code"] == want_code
+            if want_err is not None:
+                assert env["result"]["error"] == want_err
+            both(cwd, ["lock", "inspect", "--stdin"], data)
+
+        # 6. Graph and schema refusals never emit a partial inventory.
+        for mutated, kind in (
+            (realistic.replace(root_tool_only, root_lib), "duplicate"),
+            (realistic.replace('Via("toolhost@1")', 'Via("missing@1")'), "missing"),
+            (realistic.replace('Via("toolhost@1")', 'Via("std@1")'), "malformed_graph"),
+            (realistic.replace('dir: "sub"', 'dir: "@sub"'), "malformed_graph"),
+            (realistic.replace('dir: "sub"', 'dir: "a/../b"'), "document"),
+        ):
+            rc, out, err = both(cwd, ["lock", "inspect", "--stdin", "--json"], mutated.encode())
+            assert rc == 1 and err == b""
+            env = json.loads(out)
+            assert env["error"]["code"] == "data_invalid"
+            want_res = {"inert": True, "source": "stdin", "valid": False}
+            if kind != "document":
+                want_res["error"] = kind
+            assert env["result"] == want_res
+        assert not any(cwd.iterdir())
+
+
 def check(compiler, kit, work, oracle):
     """Require the Direct command line to answer every help and refusal case as `oracle` does."""
     candidate = layout(compiler, kit, work)
@@ -587,6 +801,7 @@ def check(compiler, kit, work, oracle):
     if failed:
         raise SystemExit(f"command line differs on {len(failed)} of {len(rows)} cases")
     check_fmt_contracts(candidate, oracle)
+    check_lock_inspect_contracts(candidate, oracle)
     rejected = controls(rows)
     unserved = [name for _, name, _, _ in rows if name is not None]
     print(f"command line: {len(rows) - len(unserved)} of {len(rows)} cases match hirsel; "

@@ -169,7 +169,7 @@ def worker_units(work, root):
             units.append("std.cursor cursor")
         units.extend(f"eval.{n} compiler/{n}" for n in COMPILER_WORKERS if n in members)
         if "release_manifest" in members:
-            units.extend(lock)
+            units.extend(lock); selected |= {"hook_ops", "hook_kernel", "hook_blake", "hook_block", "validate", "plan", "witness", "decode"}
         if "dns_providers" in members:
             # DNS diagnostics use char.category and string.trim. Check all
             # three string units together with their list and int dependencies.

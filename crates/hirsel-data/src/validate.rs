@@ -112,6 +112,10 @@ impl Descriptor {
         Ok(schema)
     }
 
+    pub fn validation_witness(&self) -> Option<&[u8]> {
+        self.validation.as_deref().map(|v| v.witness.as_slice())
+    }
+
     pub(crate) fn unrunnable(&self) -> Option<&'static str> {
         self.hooked()?;
         if self.validation.is_none() {
