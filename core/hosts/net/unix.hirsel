@@ -1,0 +1,156 @@
+fn unix_leaf(path: String) -> Option[u64] noalloc {
+    let data = string.as_bytes(path)
+    let end = list.len(data)
+    let mut start = 0u64
+    for i in 0u64 .. end + 1 {
+        if i < end && data[i] == 0 {
+            return None
+        }
+        if i == end || data[i] == 47 {
+            if i == start
+                || (
+                    data[start] == 46
+                        && (i == start + 1 || (i == start + 2 && data[start + 1] == 46))
+                ) {
+                return None
+            }
+            if i == end {
+                return Some(start)
+            }
+            start = i + 1
+        }
+    }
+    None
+}
+
+fn unix_matches(row: Rule, direction: UnixDirection, root: String, path: String) -> bool noalloc {
+    let Unix(dir: dir, root: label, path: name) = row else {
+        return false
+    }
+    if label != root || name != path {
+        return false
+    }
+    match (dir, direction) {
+        (UnixConnect, UnixConnect)
+            | (UnixListen, UnixListen)
+            | (UnixSend, UnixSend)
+            | (UnixBind, UnixBind) => true,
+        _ => false,
+    }
+}
+
+fn unix_permit(
+    grant: Grant,
+    direction: UnixDirection,
+    root: String,
+    path: String,
+    max_path: u64,
+) -> Result[u64, NetError] noalloc {
+    if root == "" || string.byte_len(path) > max_path {
+        return Error(Denied)
+    }
+    let Some(offset) = unix_leaf(path) else {
+        return Error(Denied)
+    }
+    for row in grant.rules {
+        if unix_matches(row, direction, root, path) {
+            return Ok(offset)
+        }
+    }
+    Error(Denied)
+}
+
+fn unix_bound[O, P](
+    grant: Grant,
+    root: String,
+    path: String,
+    backlog: Option[u16],
+    parent: scoped fn(String, String, u64) -> Result[P, NetError],
+    release_parent: scoped fn(take P),
+    admit: scoped fn(bool) -> Result[Registered[O], NetError],
+    bind_slot: scoped fn(O, P, String) -> i64,
+    listen: scoped fn(O, u16) -> i64,
+    forget: scoped fn(O, u64) -> i64,
+    release: scoped fn(take O, u64) -> i64,
+) -> Result[Registered[O], NetError] {
+    let direction: UnixDirection = match backlog {
+        Some(_) => UnixListen,
+        None => UnixBind,
+    }
+    let offset = unix_permit(grant, direction, root, path, 107)?
+    let pin = parent(root, path, offset)?
+    let live = match admit(backlog != None) {
+        Ok(take opened) => take opened,
+        Error(e) => {
+            release_parent(take pin)
+            return Error(e)
+        },
+    }
+    let rc = bind_slot(live.owner, pin, string.slice(path, offset, string.byte_len(path)))
+    release_parent(take pin)
+    if rc < 0 {
+        retire(take live, forget, release)
+        if rc == -98 {
+            return Error(InUse)
+        }
+        return Error(linux_error(-rc))
+    }
+    if let Some(depth) = backlog {
+        let mut status = listen(live.owner, depth)
+        while status == -4 {
+            status = listen(live.owner, depth)
+        }
+        if status < 0 {
+            retire(take live, forget, release)
+            return Error(BoundNotListening(int.narrow(-status)))
+        }
+    }
+    Ok(take live)
+}
+
+fn unix_packet[O](
+    live: Registered[O],
+    bound: bool,
+    mut buffer: Bytes,
+    deadline: u64,
+    recv: scoped fn(O, mut Bytes, u64) -> i64,
+    arm: scoped fn(u64, u8) -> u64,
+    park: scoped fn(u64, u64) -> u8 waits,
+    disarm: scoped fn(u64),
+) -> Result[(u64, bool), NetError] waits {
+    if !bound {
+        return Error(Denied)
+    }
+    let used = list.len(buffer)
+    let room = list.capacity(buffer) - used
+    let read: scoped fn(mut Bytes) -> i64 = fn(mut out: Bytes) -> i64 {
+        recv(live.owner, mut out, room)
+    }
+    let length = transfer(mut buffer, live.tag, 1, deadline, read, arm, park, disarm)?
+    assert(list.len(buffer) == used + std.order.min(length, room))
+    Ok((length, length > room))
+}
+
+// Retries borrow the one resolved inode, including while a full backlog
+// sleeps. A later lookup of the same name could designate another socket.
+fn unix_destination[P, R](
+    grant: Grant,
+    stream: bool,
+    root: String,
+    path: String,
+    deadline: u64,
+    pin: scoped fn(String, String, u64) -> Result[P, NetError],
+    issue: scoped fn(P, u64) -> Result[R, NetError] waits,
+    release: scoped fn(take P),
+) -> Result[R, NetError] waits {
+    let dir: UnixDirection = if stream {
+        UnixConnect
+    } else {
+        UnixSend
+    }
+    let at = unix_permit(grant, dir, root, path, 107)?
+    let target = pin(root, path, at)?
+    let answer = issue(target, deadline)
+    release(take target)
+    take answer
+}

@@ -1,0 +1,181 @@
+@test
+fn unix_narrow_keeps_only_the_exact_direction_root_and_path() -> Result[(), ()] {
+    let source = Grant(
+        rules: [
+            Unix(dir: UnixConnect, root: "pg", path: "db/sock"),
+            Unix(dir: UnixListen, root: "pg", path: "db/sock"),
+            Unix(dir: UnixSend, root: "pg", path: "q"),
+        ],
+    )
+    let requested: List[
+        Rule,
+    ] = [
+        Unix(dir: UnixConnect, root: "other", path: "db/sock"),
+        Unix(dir: UnixSend, root: "pg", path: "q"),
+        Unix(dir: UnixBind, root: "pg", path: "q"),
+        Unix(dir: UnixListen, root: "pg", path: "db/other"),
+        Unix(dir: UnixConnect, root: "pg", path: "db/sock"),
+    ]
+    let Ok(take child) = narrow(
+        source,
+        requested,
+        fn(take g: Grant, charge: u64) -> Grant {
+            assert(charge == 40)
+            take g
+        },
+    ) else {
+        return Error(())
+    }
+    assert(list.len(child.rules) == 2)
+    let Unix(dir: UnixConnect, root: "pg", path: "db/sock") = child.rules[0] else {
+        return Error(())
+    }
+    let Unix(dir: UnixSend, root: "pg", path: "q") = child.rules[1] else {
+        return Error(())
+    }
+    for path in ["", "/", "/x", "x/", "x//q", "x/.", "..", "x/../y", "x\u{0}q"] {
+        let Error(
+            Invalid(),
+        ) = narrow(
+            source,
+            [Unix(dir: UnixSend, root: "pg", path: clone(path))],
+            fn(take _g: Grant, _charge: u64) {
+                fail("invalid endpoint installed")
+            },
+        ) else {
+            return Error(())
+        }
+    }
+    Ok(())
+}
+
+@test
+fn unix_listen_reports_only_a_committed_bind_and_closes_once() -> Result[(), ()] {
+    let source = Grant(rules: [Unix(dir: UnixListen, root: "app", path: "sub/service")])
+    let step = cell.new(0u64)
+    let parent: scoped fn(
+        String,
+        String,
+        u64,
+    ) -> Result[u64, NetError] = fn(label: String, path: String, at: u64) -> Result[u64, NetError] {
+        assert(label == "app" && path == "sub/service" && at == 4 && cell.get(step) == 0)
+        cell.set(step, 1)
+        Ok(11)
+    }
+    let drop_parent: scoped fn(take u64) = fn(take pin: u64) {
+        assert(pin == 11 && cell.get(step) == 3)
+        cell.set(step, 4)
+    }
+    let admit: scoped fn(
+        bool,
+    ) -> Result[Registered[u64], NetError] = fn(stream: bool) -> Result[Registered[u64], NetError] {
+        assert(stream && cell.get(step) == 1)
+        cell.set(step, 2)
+        Ok(Registered(owner: 0u64, tag: 0x1000000))
+    }
+    let bind_slot: scoped fn(u64, u64, String) -> i64 = fn(fd: u64, dir: u64, leaf: String) -> i64 {
+        assert(fd == 0 && dir == 11 && leaf == "service" && cell.get(step) == 2)
+        cell.set(step, 3)
+        0
+    }
+    let listen: scoped fn(u64, u16) -> i64 = fn(fd: u64, depth: u16) -> i64 {
+        assert(fd == 0 && depth == 42 && cell.get(step) == 4)
+        cell.set(step, 5)
+        -12
+    }
+    let forget: scoped fn(u64, u64) -> i64 = fn(fd: u64, tag: u64) -> i64 {
+        assert(fd == 0 && tag == 0x1000000 && cell.get(step) == 5)
+        cell.set(step, 6)
+        -2
+    }
+    let close: scoped fn(take u64, u64) -> i64 = fn(take fd: u64, tag: u64) -> i64 {
+        assert(fd == 0 && tag == 0x1000000 && cell.get(step) == 6)
+        cell.set(step, 7)
+        -4
+    }
+    for (
+        root,
+        path,
+        depth,
+    ) in [
+        ("app", "sub/other", Some(42u16)),
+        ("other", "sub/service", Some(42u16)),
+        ("app", "sub/service", (None : Option[u16])),
+    ] {
+        let Error(
+            Denied,
+        ) = unix_bound(
+            source,
+            root,
+            path,
+            depth,
+            parent,
+            drop_parent,
+            admit,
+            bind_slot,
+            listen,
+            forget,
+            close,
+        ) else {
+            return Error(())
+        }
+        assert(cell.get(step) == 0)
+    }
+    let Error(
+        BoundNotListening(12),
+    ) = unix_bound(
+        source,
+        "app",
+        "sub/service",
+        Some(42),
+        parent,
+        drop_parent,
+        admit,
+        bind_slot,
+        listen,
+        forget,
+        close,
+    ) else {
+        return Error(())
+    }
+    assert(cell.get(step) == 7)
+    Ok(())
+}
+
+@test
+fn unix_datagrams_keep_zero_length_and_zero_room_distinct() -> Result[(), ()] waits {
+    let calls = cell.new(0u64)
+    let receive: scoped fn(
+        u64,
+        mut Bytes,
+        u64,
+    ) -> i64 = fn(owner: u64, mut out: Bytes, room: u64) -> i64 {
+        assert(owner == 4 && list.len(out) == 0 && room == 0)
+        cell.set(calls, cell.get(calls) + 1)
+        if cell.get(calls) == 1 {
+            0
+        } else {
+            6
+        }
+    }
+    let live = Registered(owner: 4u64, tag: 0x1000000)
+    let mut buffer: Bytes = []
+    let Error(
+        Denied,
+    ) = unix_packet(live, false, mut buffer, 1, receive, no_arm, no_park, no_disarm) else {
+        return Error(())
+    }
+    assert(cell.get(calls) == 0)
+    let Ok(
+        (0, false),
+    ) = unix_packet(live, true, mut buffer, 1, receive, no_arm, no_park, no_disarm) else {
+        return Error(())
+    }
+    let Ok(
+        (6, true),
+    ) = unix_packet(live, true, mut buffer, 1, receive, no_arm, no_park, no_disarm) else {
+        return Error(())
+    }
+    assert(cell.get(calls) == 2 && list.len(buffer) == 0)
+    Ok(())
+}

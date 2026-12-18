@@ -39,6 +39,16 @@ int64_t hs_net_accept(int fd, struct hs_net_address *out);
 int64_t hs_net_local_address(int fd, struct hs_net_address *out);
 int64_t hs_net_peer_address(int fd, struct hs_net_address *out);
 
+int64_t hs_net_unix_stream(void);
+int64_t hs_net_unix_datagram(void);
+int64_t hs_net_unix_parent(int root, const void *path, uint64_t len);
+int64_t hs_net_unix_pin(int parent, const void *leaf, uint64_t len);
+int64_t hs_net_unix_bind(int fd, int parent, const void *leaf, uint64_t len);
+int64_t hs_net_unix_connect(int fd, int target);
+int64_t hs_net_unix_accept(int fd);
+int64_t hs_net_unix_send_to(int fd, int target, const void *data, uint64_t len);
+int64_t hs_net_unix_recv(int fd, void *out, uint64_t room);
+
 int64_t hs_net_poller(void);
 int64_t hs_net_watch(int ep, int fd, uint64_t tag);
 int64_t hs_net_forget(int ep, int fd);

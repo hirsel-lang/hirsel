@@ -6,7 +6,10 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -123,8 +126,86 @@ static void bound_endpoints(int v6) {
     close(listener);
 }
 
+static void unix_endpoints(void) {
+    char dir[] = "/tmp/hirsel-net-XXXXXX";
+    assert(mkdtemp(dir));
+    int root = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    assert(root >= 0 && !mkdirat(root, "sub", 0700));
+    assert(!symlinkat("sub", root, "alias"));
+    assert(hs_net_unix_parent(root, "alias/x", 7) == -EACCES);
+    assert(hs_net_unix_parent(root, "../x", 4) == -EACCES);
+    assert(hs_net_unix_parent(root, "/x", 2) == -EACCES);
+    assert(hs_net_unix_parent(root, "sub/./x", 7) == -EACCES);
+    assert(hs_net_unix_parent(root, "sub//x", 6) == -EACCES);
+    assert(hs_net_unix_parent(root, "sub/x\0y", 7) == -EACCES);
+    int parent = hs_net_unix_parent(root, "sub/service", 11);
+    assert(parent >= 0 && fcntl(parent, F_GETFD) == FD_CLOEXEC);
+    assert(!renameat(root, "sub", root, "moved"));
+    assert(!mkdirat(root, "sub", 0700));
+    int server = hs_net_unix_stream(), client = hs_net_unix_stream();
+    assert(server >= 0 && client >= 0);
+    assert(!symlinkat("outside", parent, "slot"));
+    assert(hs_net_unix_bind(server, parent, "slot", 4) == -EADDRINUSE);
+    assert(faccessat(parent, "outside", F_OK, 0) < 0 && errno == ENOENT);
+    assert(hs_net_unix_pin(parent, "slot", 4) == -EACCES);
+    assert(hs_net_unix_bind(server, parent, "../other", 8) == -EACCES);
+    assert(!hs_net_unix_bind(server, parent, "service", 7));
+    assert(faccessat(root, "sub/service", F_OK, 0) < 0 && errno == ENOENT);
+    assert(!hs_net_listen(server, 2));
+    int target = hs_net_unix_pin(parent, "service", 7);
+    assert(target >= 0 && fcntl(target, F_GETFD) == FD_CLOEXEC);
+    assert(!renameat(parent, "service", parent, "first"));
+    int other = hs_net_unix_stream();
+    assert(other >= 0 && !hs_net_unix_bind(other, parent, "service", 7));
+    assert(!hs_net_listen(other, 2));
+    assert(!hs_net_unix_connect(client, target));
+    int peer = hs_net_unix_accept(server);
+    assert(peer >= 0 && fcntl(peer, F_GETFD) == FD_CLOEXEC && (fcntl(peer, F_GETFL) & O_NONBLOCK));
+    assert(hs_net_unix_accept(other) == -EAGAIN);
+    char out[4] = {0};
+    assert(hs_net_send_pair(client, "a", 1, "b", 1) == 2);
+    assert(hs_net_recv(peer, out, 2) == 2 && !memcmp(out, "ab", 2));
+    close(peer);
+    close(target);
+    close(client);
+    close(server);
+    close(other);
+
+    int sender = hs_net_unix_datagram(), receiver = hs_net_unix_datagram();
+    assert(sender >= 0 && receiver >= 0);
+    char max[108];
+    memset(max, 'x', sizeof max);
+    assert(hs_net_unix_bind(receiver, root, max, 108) == -EACCES);
+    assert(!hs_net_unix_bind(receiver, root, max, 107));
+    int dest = hs_net_unix_pin(root, max, 107);
+    assert(dest >= 0 && (fcntl(sender, F_GETFL) & O_NONBLOCK));
+    assert(hs_net_unix_send_to(sender, dest, "hello", 5) == 5);
+    assert(hs_net_unix_recv(receiver, out, 2) == 5 && !memcmp(out, "he\0", 3));
+    assert(!hs_net_unix_connect(sender, dest));
+    assert(!hs_net_send_pair(sender, NULL, 0, NULL, 0));
+    assert(!hs_net_unix_recv(receiver, NULL, 0));
+    assert(hs_net_unix_send_to(sender, dest, "q", 1) == 1);
+    assert(hs_net_unix_recv(receiver, NULL, 0) == 1);
+    assert(hs_net_unix_recv(receiver, NULL, 0) == -EAGAIN);
+    close(dest);
+    close(receiver);
+    close(sender);
+    max[107] = 0;
+    assert(!unlinkat(root, max, 0));
+    assert(!unlinkat(parent, "slot", 0));
+    assert(!unlinkat(parent, "first", 0));
+    assert(!unlinkat(parent, "service", 0));
+    close(parent);
+    assert(!unlinkat(root, "alias", 0));
+    assert(!unlinkat(root, "sub", AT_REMOVEDIR));
+    assert(!unlinkat(root, "moved", AT_REMOVEDIR));
+    close(root);
+    assert(!rmdir(dir));
+}
+
 int main(void) {
     alarm(10);
+    unix_endpoints();
     loopback(AF_INET);
     loopback(AF_INET6);
     bound_endpoints(0);
