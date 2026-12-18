@@ -559,6 +559,17 @@
     syscall
 .endm
 .macro stream mode, parent, child, input
+.ifdef PREPARED_RUN
+    # The private CLI entry lends its three standard streams only.
+    mov edi, (\mode - 32) / 8
+    mov esi, 1030                  # F_DUPFD_CLOEXEC
+    mov edx, 3
+    mov eax, 72
+    syscall
+    test rax, rax
+    js .Lsetup_failed
+    mov [rbp-\child], rax
+.else
     mov rax, [rbp-16]
     add rax, \mode
     mov rax, [rax]
@@ -597,6 +608,7 @@
     js .Lsetup_failed
     mov [rbp-\child], rax
 .Lstream_done\@:
+.endif
 .endm
 .macro deliver offset
     mov rax, [rbp-\offset]
