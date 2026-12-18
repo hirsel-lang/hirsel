@@ -55,6 +55,7 @@ def place_runtime_debug(output):
 
 
 def unpack(kind, output, archives, linker=None):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
     from deb_unpack import unpack_deb
 
     with tempfile.TemporaryDirectory(prefix="hirsel-native-unpack-") as scratch:

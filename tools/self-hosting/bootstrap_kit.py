@@ -14,10 +14,10 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / 'tools/buck2/native-toolchain'))
-from deb_unpack import data_member
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 from tools.lib import hcfg
+from tools.lib.deb_unpack import data_member
 
 
 TRIPLE = 'x86_64-unknown-linux-gnu'
@@ -25,10 +25,17 @@ LOADER = '/lib64/ld-linux-x86-64.so.2'
 LIBRARIES = ('libc.so.6', 'libpthread.so.0', 'libdl.so.2')
 
 
-def host_abi():
-    inventory = ROOT / 'crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg'
-    hosts = hcfg.projected(inventory, 'product_v1.HostInventoryV1',
-                           projections=ROOT / hcfg.PROJECTIONS)['value']['hosts']
+def host_abi(projections, *, inventory=None):
+    if not projections:
+        raise ValueError('missing host projection')
+    path = Path(projections)
+    if not path.is_absolute() or path.is_symlink() or not path.is_file() or path.resolve() != path:
+        raise ValueError(f'missing or redirected host projection: {path}')
+    source = (ROOT / 'crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg'
+              if inventory is None else Path(inventory))
+    if source.is_symlink() or not source.is_file():
+        raise ValueError(f'missing or redirected host inventory: {source}')
+    hosts = hcfg.projected(source, 'product_v1.HostInventoryV1', projections=path)['value']['hosts']
     floor, = dict(hosts)[TRIPLE]['fields']
     if (os.uname().machine != 'x86_64' or sys.platform != 'linux' or floor['glibc'] != '2.28'
             or floor['interpreter'] != LOADER or not set(LIBRARIES) <= set(floor['shared_libraries'])):
@@ -126,7 +133,15 @@ class Kit:
 
 
 def load(args):
-    abi = host_abi()
+    import config_export
+
+    projection = getattr(args, 'host_projection', None)
+    digest = getattr(args, 'host_projection_sha256', None)
+    if not projection or not digest:
+        raise ValueError('missing host projection')
+    path = Path(projection).absolute()
+    config_export.check_host_projection(path, digest)
+    abi = host_abi(path)
     p, pi, t, ti = args.kit_edge.split(':')
     target = Binding(t, ti, *runtime(args.target_runtime))
     if args.producer_runtime == 'static':

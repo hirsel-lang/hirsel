@@ -276,7 +276,7 @@ def python_gates(out, reads, root):
           "core/langarena/layout/service.py", "core/langarena/layout/service_build.py"] + std_inputs + product),
         ("test-prelude-overlay", "tools/tests/prelude_overlay.py", ["//tools/buck2:prelude_overlay.py"]),
         ("test-deb-unpack", "tools/tests/deb_unpack.py",
-         ["//tools/buck2/native-toolchain:deb_unpack.py"]),
+         ["//tools/lib:deb_unpack.py"]),
         ("test-bootstrap-llvm", "tools/tests/bootstrap_llvm.py", ["tools/tests/llvm_projection_fixture.py",
          "//tools/buck2:bootstrap_llvm.py", "//tools/buck2:bootstrap_store.py", "//tools/buck2:pins.json",
          "//tools/buck2:llvm-cxx-headers-lock.json", "tools/native-toolchain/native.lock.json", "tools/native-toolchain/llvm-23.lock", "tools/native-toolchain/llvm_lock.py", *product]),
@@ -376,8 +376,10 @@ def python_gates(out, reads, root):
                            host=True, needs_llvm=False, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1"},
                            data=[f"tools/self-hosting/bootstrap{suffix}.py" for suffix in (
                                "", "_driver", "_evidence", "_kit", "_observe", "_release", "_seed")]
-                                + ["//tools/buck2/native-toolchain:deb_unpack.py",
+                                + ["tools/self-hosting/config_export.py",
+                                   "//tools/lib:deb_unpack.py",
                                    "//tools/lib:__init__.py", "//tools/lib:hcfg.py",
+                                   "crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg",
                                    "//tools/toolchain-dist:release_record.py", "//tools/toolchain-dist:product.py",
                                    "//tools/toolchain-dist:hcfg.py"]))
     out.append("\n" + call("filegroup", name="checker-right-include", copy=True,

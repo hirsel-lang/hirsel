@@ -59,7 +59,7 @@ def _peer_tools():
         name = "board-peer-tools",
         srcs = {
             "prepare.py": "board_kits.py",
-            "deb_unpack.py": "//tools/buck2/native-toolchain:deb_unpack.py",
+            "deb_unpack.py": "//tools/lib:deb_unpack.py",
             "llvm": "toolchains//:clang",
         } | {name + ".deb": ":board-deb-" + name for name in _SYSROOT},
         cmd = 'python3 "$SRCDIR/prepare.py" peer-tools "$SRCDIR" "$OUT"',

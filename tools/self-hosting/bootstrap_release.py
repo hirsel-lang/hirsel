@@ -66,6 +66,18 @@ def package_projection(inputs, lock):
     return path, expected
 
 
+def host_projection(inputs, lock, pair):
+    import config_export
+
+    path = inputs.absolute() / 'host-projection.json'
+    expected = lock.get('projection_sha256')
+    require(expected and re.fullmatch('[a-f0-9]{64}', expected), 'missing host projection digest')
+    require(path.is_file() and path.resolve() == path, 'missing or redirected host projection')
+    config_export.check_host_projection(path, expected, inventory=ROOT / config_export.HOST,
+                                        binding=pair[0], binding_sha256=pair[1])
+    return path
+
+
 @dataclass(frozen=True)
 class Release:
     record: Path
@@ -137,8 +149,8 @@ def source_digest(compiler=None):
     return digest(''.join(f'{name}\0{sha}\n' for name, sha in roots.items()).encode())
 
 
-def check_inputs(lock, inputs):
-    checked(ROOT / '.buck2/config-projections.json', lock['projection_sha256'])
+def check_inputs(lock, inputs, pair):
+    projection = host_projection(inputs, lock, pair)
     checked(ROOT / 'tools/native-toolchain/native.lock.json', lock['native_lock_sha256'])
     checked(Path(bootstrap.BWRAP), lock['bwrap_sha256'])
     checked(Path('/usr/bin/strace'), lock['strace_sha256'])
@@ -147,7 +159,7 @@ def check_inputs(lock, inputs):
     require(source_digest() == lock['source_sha256'], 'changed compiler, library or schema input')
     require((ROOT / 'compiler/hirsel.lock').is_file(), 'missing compiler lock')
     runtime = []
-    floor = bootstrap_kit.host_abi()
+    floor = bootstrap_kit.host_abi(projection)
     for name, sha in lock['runtime'].items():
         if name == Path(bootstrap_kit.LOADER).name:
             dest = bootstrap_kit.LOADER
@@ -156,7 +168,7 @@ def check_inputs(lock, inputs):
             dest = '/lib/x86_64-linux-gnu/' + name
         runtime.append((checked(inputs / 'runtime' / name, sha), dest))
     require(runtime, 'missing seed runtime')
-    return runtime
+    return projection, runtime
 
 
 def compiler_inputs(kit, scratch, stages, lock):
@@ -182,7 +194,7 @@ def run(args, evidence):
     pair = package_projection(args.inputs, lock)
     evidence['package_projection_sha256'] = pair[1]
     require(hasattr(bootstrap, 'bind_package_projection'), 'missing verified package projection reader')
-    runtime = check_inputs(lock, args.inputs)
+    projection, runtime = check_inputs(lock, args.inputs, pair)
     stages = args.work / 'stages'
     with tempfile.TemporaryDirectory(dir=args.work) as tmp:
         scratch = Path(tmp)
@@ -194,7 +206,8 @@ def run(args, evidence):
         kit = bootstrap.load_kit(argparse.Namespace(
             direct_kit=args.inputs / 'direct-kit', direct_kit_sha256=lock['direct_kit_sha256'],
             kit_root=args.inputs / 'kit', kit_edge=lock['kit_edge'], shell_descriptor=lock['shell_descriptor'],
-            producer_runtime=args.inputs / 'producer.deb', target_runtime=args.inputs / 'target.deb'))
+            producer_runtime=args.inputs / 'producer.deb', target_runtime=args.inputs / 'target.deb',
+            host_projection=projection, host_projection_sha256=lock['projection_sha256']))
         require(digest(kit.shell[0]) == lock['shell_sha256'], 'changed registered shell')
         with bootstrap.bind_package_projection(*pair):
             expected = compiler_inputs(kit, scratch, stages, lock)
@@ -204,7 +217,7 @@ def run(args, evidence):
         package_projection(args.inputs, lock)
         require(receipt == decode((stages / 'receipt.json').read_bytes()), 'changed stage receipt')
         evidence['payload_sha256'] = receipt['payload_sha256']
-        check_inputs(lock, args.inputs)
+        check_inputs(lock, args.inputs, pair)
         require(git('rev-parse', 'HEAD').decode().strip() == revision, 'changed source revision')
         evidence['bootstrap'] = receipt
 

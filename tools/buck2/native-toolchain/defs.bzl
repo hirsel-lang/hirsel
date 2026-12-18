@@ -20,7 +20,7 @@ DARWIN_SYMBOLS = {library: "root//:darwin-{}-symbols".format(library.lower()) fo
 IOS_SYMBOLS = {library: "root//:ios-{}-symbols".format(library.lower()) for library in APPLE_RUNTIME_LIBRARIES}
 LINUX_SYMBOLS = {library: "root//:linux-{}-symbols".format(library) for library in LINUX_LIBRARIES}
 
-DEB_UNPACK = "//tools/buck2/native-toolchain:deb_unpack.py"
+DEB_UNPACK = "//tools/lib:deb_unpack.py"
 
 def _unpack(ctx):
     output = ctx.actions.declare_output(ctx.label.name, dir = True)

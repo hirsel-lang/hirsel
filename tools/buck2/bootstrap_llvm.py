@@ -210,7 +210,7 @@ def build_darwin(stage: pathlib.Path) -> None:
 
 
 def install_headers(stage: pathlib.Path, target: str, scratch: pathlib.Path) -> None:
-    sys.path.insert(0, str(pathlib.Path(__file__).with_name("native-toolchain")))
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
     from deb_unpack import unpack_deb
 
     headers = scratch / "headers"

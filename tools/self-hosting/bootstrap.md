@@ -1,7 +1,7 @@
 # Offline compiler release check
 
-Run from the intended Linux x86-64 source revision with the prepared host
-projection and full local predecessor history. Supply a new work directory
+Run from the intended Linux x86-64 source revision with full local predecessor
+history and no prepared `.buck2` directory. Supply a new work directory
 outside the installation and checkout.
 
 ```sh
@@ -27,7 +27,7 @@ can be diagnosed without a new lock. The lock is a JSON object with these fields
 | `shell_descriptor`, `shell_sha256` | Registered target descriptor and exact extracted shell |
 | `runtime` | Map of loader and shared library names to SHA-256 for `runtime/<name>` under the offline inputs |
 | `native_lock_sha256` | Repository native lock, which pins the runtime packages `producer.deb` and `target.deb` |
-| `projection_sha256` | Prepared `.buck2/config-projections.json` |
+| `projection_sha256` | Exact offline `host-projection.json` bytes emitted by the pinned Hirsel config exporter for `crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg` |
 | `package_projection_sha256` | Exact offline `package-projection/binding.json` bytes, including producer identity, reader and four runtime hashes |
 | `bwrap_sha256`, `strace_sha256` | Isolation and observation tools |
 | `seed_tools` | Map of allowed helper paths relative to the signed kit to their executable SHA-256 |

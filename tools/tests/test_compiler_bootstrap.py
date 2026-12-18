@@ -2,18 +2,23 @@
 
 import copy
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'self-hosting'))
 import bootstrap
 from bootstrap_evidence import check_receipt
-from bootstrap_release import check_predecessor, package_projection
+import bootstrap_kit
+from bootstrap_release import check_inputs, check_predecessor, host_projection, package_projection
+import config_export
+from tools.lib import hcfg
 
 
 def sha(data):
@@ -129,6 +134,76 @@ class BootstrapEvidence(unittest.TestCase):
             with patch.dict(os.environ, HIRSEL_BOOTSTRAP_PROJECTION='/absent',
                             HIRSEL_BOOTSTRAP_PROJECTION_SHA256=sha(b'wrong')):
                 self.assertEqual(package_projection(inputs, lock), (path, sha(raw)))
+
+    def test_host_projection_rejects_buck2_and_missing_or_altered_inputs(self):
+        self.assertEqual(bootstrap_kit.data_member.__module__, 'tools.lib.deb_unpack')
+        self.assertNotIn('tools/buck2', Path(inspect.getfile(bootstrap_kit.data_member)).as_posix())
+        with self.assertRaisesRegex(ValueError, 'missing host projection'):
+            bootstrap_kit.host_abi(None)
+        with self.assertRaisesRegex(ValueError, 'missing or redirected host projection'):
+            bootstrap_kit.host_abi(Path('host-projection.json'))
+        with self.assertRaisesRegex(ValueError, 'missing host projection'):
+            bootstrap_kit.load(SimpleNamespace())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inventory = bootstrap.ROOT / config_export.HOST
+            doc = dict(
+                root=config_export.HOST_ROOT,
+                schema_digest=sha(b'schema'),
+                value=dict(hosts=[[bootstrap_kit.TRIPLE, dict(fields=[dict(
+                    glibc='2.28', interpreter=bootstrap_kit.LOADER,
+                    shared_libraries=list(bootstrap_kit.LIBRARIES))])]]),
+                version=1,
+            )
+            key = hcfg.projection_key(config_export.HOST_ROOT, inventory.read_bytes())
+            row = dict(status=0, stderr='', stdout=json.dumps(doc, sort_keys=True) + '\n')
+            raw = (json.dumps({key: row}, sort_keys=True) + '\n').encode()
+            inputs = root / 'inputs'
+            inputs.mkdir()
+            proj = inputs / 'host-projection.json'
+            proj.write_bytes(raw)
+            with patch.dict(os.environ, HIRSEL_CONFIG_PROJECTIONS='/nonexistent'):
+                floor = bootstrap_kit.host_abi(proj)
+            self.assertEqual(floor['glibc'], '2.28')
+            stale_inv = root / 'stale.hcfg'
+            stale_inv.write_bytes(inventory.read_bytes() + b'\n')
+            with self.assertRaisesRegex(hcfg.ProjectionUnavailable, 'stale config projections'):
+                bootstrap_kit.host_abi(proj, inventory=stale_inv)
+            with self.assertRaisesRegex(bootstrap.Refused, 'differs from pin'):
+                bootstrap_kit.load(SimpleNamespace(host_projection=proj, host_projection_sha256='0' * 64))
+            pair = (inputs / 'package-projection/binding.json', sha(b'binding'))
+            lock = dict(projection_sha256=sha(raw), package_projection_sha256=pair[1])
+            with self.assertRaisesRegex(ValueError, 'missing host projection digest'):
+                host_projection(inputs, dict(package_projection_sha256=sha(raw)), pair)
+            with self.assertRaisesRegex(bootstrap.Refused, 'differs from pin'):
+                host_projection(inputs, dict(lock, projection_sha256=pair[1]), pair)
+            # An ambient .buck2/config-projections.json cannot satisfy a missing offline host-projection.json.
+            fake_repo = root / 'repo'
+            (fake_repo / '.buck2').mkdir(parents=True)
+            (fake_repo / '.buck2/config-projections.json').write_bytes(raw)
+            proj.unlink()
+            with patch('bootstrap_release.ROOT', fake_repo), \
+                    self.assertRaisesRegex(ValueError, 'missing or redirected host projection'):
+                check_inputs(lock, inputs, pair)
+            link_target = root / 'elsewhere.json'
+            link_target.write_bytes(raw)
+            proj.symlink_to(link_target)
+            with self.assertRaisesRegex(ValueError, 'missing or redirected host projection'):
+                host_projection(inputs, lock, pair)
+            with self.assertRaisesRegex(ValueError, 'missing or redirected host projection'):
+                bootstrap_kit.host_abi(proj)
+            proj.unlink()
+            for label, content, reason in [
+                ('non-canonical', raw[:-1] + b' \n', 'invalid host projection'),
+                ('stale-key', (json.dumps({hcfg.projection_key(config_export.HOST_ROOT, b'old'): row},
+                                          sort_keys=True) + '\n').encode(), 'does not match'),
+                ('extra-key', (json.dumps({key: row, hcfg.projection_key(config_export.HOST_ROOT, b'x'): row},
+                                          sort_keys=True) + '\n').encode(), 'does not match'),
+            ]:
+                with self.subTest(case=label):
+                    proj.write_bytes(content)
+                    with self.assertRaisesRegex(bootstrap.Refused, reason):
+                        host_projection(inputs, dict(lock, projection_sha256=sha(content)), pair)
 
     def test_release_without_verified_inputs_cannot_run_a_standalone_seed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -288,6 +363,62 @@ class BootstrapExecution(unittest.TestCase):
             bootstrap.programs(self.root, self.program, sha(self.program.read_bytes()), kit, runtime,
                                '2G', 300, lambda _: None, release=True)
         self.assertFalse((self.root / 'pipe-legacy').exists())
+
+
+    def test_host_projection_verifies_against_pinned_sandboxed_exporter(self):
+        import subprocess
+
+        inputs = self.root / 'inputs'
+        pkg_dir = inputs / 'package-projection'
+        inventory = bootstrap.ROOT / config_export.HOST
+        doc = dict(
+            root=config_export.HOST_ROOT,
+            schema_digest=sha(b'schema'),
+            value=dict(hosts=[[bootstrap_kit.TRIPLE, dict(fields=[dict(
+                glibc='2.28', interpreter=bootstrap_kit.LOADER,
+                shared_libraries=list(bootstrap_kit.LIBRARIES))])]]),
+            version=1,
+        )
+        payload = (json.dumps(doc, sort_keys=True) + '\n').encode()
+        escaped = ''.join(f'\\x{b:02x}' for b in payload)
+        stub = (
+            'static long call(long n, long a, long b, long c) { long r; '
+            '__asm__ volatile ("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory"); '
+            'return r; }\n'
+            f'void _start(void) {{ static const char s[] = "{escaped}"; '
+            f'call(1, 1, (long)s, {len(payload)}); call(60, 0, 0, 0); }}\n'
+        )
+        exporter = pkg_dir / 'exporter/out'
+        exporter.parent.mkdir(parents=True)
+        subprocess.run(['cc', '-static', '-nostdlib', '-fno-stack-protector', '-x', 'c', '-o', exporter, '-'],
+                       input=stub.encode(), check=True)
+        files = {'exporter/out': sha(exporter.read_bytes())}
+        for name in ('runtime/ld-linux-x86-64.so.2', 'runtime/libc.so.6',
+                     'runtime/libdl.so.2', 'runtime/libpthread.so.0'):
+            target = pkg_dir / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(name.encode())
+            files[name] = sha(name.encode())
+        binding = pkg_dir / 'binding.json'
+        binding_raw = (json.dumps(dict(version=1, producer_sha256=sha(b'p'), files=files),
+                                  sort_keys=True) + '\n').encode()
+        binding.write_bytes(binding_raw)
+        key = hcfg.projection_key(config_export.HOST_ROOT, inventory.read_bytes())
+        raw = (json.dumps({key: dict(status=0, stderr='', stdout=payload.decode())}, sort_keys=True) + '\n').encode()
+        proj = inputs / 'host-projection.json'
+        proj.write_bytes(raw)
+        pair = (binding, sha(binding_raw))
+        lock = dict(projection_sha256=sha(raw), package_projection_sha256=pair[1])
+        with patch.dict(os.environ, HIRSEL_CONFIG_PROJECTIONS='/nonexistent',
+                        HIRSEL_CONFIG_EXPORTER='/nonexistent'):
+            self.assertEqual(host_projection(inputs, lock, pair), proj)
+        forged_doc = copy.deepcopy(doc)
+        forged_doc['value']['hosts'][0][1]['fields'][0]['shared_libraries'].append('libevil.so.1')
+        forged_raw = (json.dumps({key: dict(status=0, stderr='', stdout=json.dumps(forged_doc, sort_keys=True) + '\n')},
+                                 sort_keys=True) + '\n').encode()
+        proj.write_bytes(forged_raw)
+        with self.assertRaisesRegex(bootstrap.Refused, 'host projection differs from verified exporter'):
+            host_projection(inputs, dict(lock, projection_sha256=sha(forged_raw)), pair)
 
 
 if __name__ == '__main__':

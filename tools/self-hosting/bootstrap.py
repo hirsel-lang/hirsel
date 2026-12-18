@@ -696,13 +696,18 @@ def main(argv=None):
     parser.add_argument('--shell-descriptor', required=True, help='registered target shell descriptor')
     parser.add_argument('--producer-runtime', required=True, help='static or locked glibc:amd64 package for the seed')
     parser.add_argument('--target-runtime', required=True, type=Path, help='locked glibc:amd64 package for the output')
+    parser.add_argument('--host-projection', required=True, type=Path, help='offline host inventory projection JSON')
+    parser.add_argument('--host-projection-sha256', required=True,
+                        help='the SHA-256 the host projection bytes must have')
     parser.add_argument('--work', required=True, type=Path, help='a directory that does not exist yet')
     parser.add_argument('--package', type=Path, default=PACKAGE, help='the compiler package to build')
     parser.add_argument('--memory-max', default='2G', help='hard memory cap per stage (systemd MemoryMax)')
     parser.add_argument('--runtime-max', type=int, default=300, help='seconds per stage before it is stopped')
     args = parser.parse_args(argv)
-    if not re.fullmatch(r'[0-9a-f]{64}', args.seed_sha256):
-        parser.error('--seed-sha256 takes 64 lowercase hex digits')
+    for flag, value in (('--seed-sha256', args.seed_sha256),
+                        ('--host-projection-sha256', args.host_projection_sha256)):
+        if not re.fullmatch(r'[0-9a-f]{64}', value):
+            parser.error(f'{flag} takes 64 lowercase hex digits')
     try:
         kit = load_kit(args)
         if args.command == 'controls':
