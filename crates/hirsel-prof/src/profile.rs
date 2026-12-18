@@ -289,16 +289,6 @@ impl Profile {
         register_elapsed(&db)?;
         register_totals(&db)?;
         let capture_mode = CaptureMode::read(&db)?;
-        if capture_mode == CaptureMode::Rolling
-            && !db.query_row(include_str!("snapshot_valid.sql"), [], |row| {
-                row.get::<_, bool>(0)
-            })?
-        {
-            return Err("inconsistent rolling profile evidence".into());
-        }
-        if capture_mode == CaptureMode::Rolling {
-            crate::rolling_cpu::validate(&db)?;
-        }
         Ok(Self { db, capture_mode })
     }
 

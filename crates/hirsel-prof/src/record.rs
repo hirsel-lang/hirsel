@@ -148,4 +148,8 @@ impl Identity {
             inode: mapping.inode,
         })
     }
+
+    pub(crate) fn parts(self) -> (u32, u32, u64) {
+        (self.dev.0, self.dev.1, self.inode)
+    }
 }

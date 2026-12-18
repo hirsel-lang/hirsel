@@ -1,11 +1,18 @@
 use crate::host::linux::perf::{self, PerfSettings, Ring};
-use crate::import::Import;
 use crate::profile::Result;
-use crate::record::{CPU_CLOCK, Kind};
+use crate::record::CPU_CLOCK;
 use std::collections::VecDeque;
 
 const MAX_RECORD: usize = 1 << 16;
 const CONTROL: usize = 64 << 10;
+
+pub(crate) struct RawPerfRecord {
+    pub(crate) time: u64,
+    pub(crate) kind: u32,
+    pub(crate) misc: u16,
+    pub(crate) lifetime: bool,
+    pub(crate) payload: Vec<u8>,
+}
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -22,7 +29,6 @@ struct History {
     slots: VecDeque<Entry>,
     sideband: Vec<u8>,
     changes: Vec<Entry>,
-    order: Vec<Entry>,
     evicted: u64,
     evicted_until: u64,
 }
@@ -46,14 +52,12 @@ impl History {
             slots: reserved(index / 2)?.into(),
             sideband: reserved(sideband)?,
             changes: reserved(index - index / 2)?,
-            order: reserved(index)?,
             evicted: 0,
             evicted_until: 0,
         };
         let held = history.samples.capacity()
             + history.sideband.capacity()
-            + (history.slots.capacity() + history.changes.capacity() + history.order.capacity())
-                * size_of::<Entry>();
+            + (history.slots.capacity() + history.changes.capacity()) * size_of::<Entry>();
         if held > bytes {
             return Err("rolling CPU storage exceeds budget".into());
         }
@@ -131,43 +135,30 @@ impl History {
         self.evicted_until = live.evicted_until;
     }
 
-    fn store(&mut self, import: &mut Import<'_>, cut: u64) -> Result<u64> {
-        let mut lifetime_lost = 0u64;
-        self.order.clear();
-        self.order.extend(self.changes.iter().copied());
+    fn export_records(&mut self) -> Vec<RawPerfRecord> {
+        let samples = self.samples.make_contiguous();
+        let mut out = Vec::with_capacity(self.changes.len() + self.slots.len());
+        for entry in &self.changes {
+            out.push(RawPerfRecord {
+                time: entry.time,
+                kind: entry.kind,
+                misc: entry.misc,
+                lifetime: entry.lifetime,
+                payload: self.sideband[entry.offset..entry.offset + entry.len].to_vec(),
+            });
+        }
         let mut offset = 0;
         for entry in &self.slots {
-            self.order.push(Entry { offset, ..*entry });
+            out.push(RawPerfRecord {
+                time: entry.time,
+                kind: entry.kind,
+                misc: entry.misc,
+                lifetime: entry.lifetime,
+                payload: samples[offset..offset + entry.len].to_vec(),
+            });
             offset += entry.len;
         }
-        self.order
-            .sort_unstable_by_key(|e| (e.time, e.kind == 9, e.offset));
-        let samples = self.samples.make_contiguous();
-        for entry in self.order.iter().take_while(|e| e.time <= cut) {
-            let bytes = if entry.kind == 9 {
-                &samples[..]
-            } else {
-                &self.sideband[..]
-            };
-            if let Some(record) = perf::decode(
-                entry.kind,
-                entry.misc,
-                &bytes[entry.offset..entry.offset + entry.len],
-                CPU_CLOCK,
-            )? {
-                if let Kind::Lost(n) = record.kind
-                    && entry.lifetime
-                {
-                    lifetime_lost = lifetime_lost
-                        .checked_add(n)
-                        .ok_or("lifetime losses exceed u64")?;
-                    import.close(record.time)?;
-                    continue;
-                }
-                import.record(record)?;
-            }
-        }
-        Ok(lifetime_lost)
+        out
     }
 }
 
@@ -249,89 +240,11 @@ impl Producer {
         self.failure.clone().unwrap_or_default()
     }
 
-    pub(super) fn store(&mut self, import: &mut Import<'_>, cut: u64) -> Result<(u64, u64, u64)> {
-        let lost = self.pinned.store(import, cut)?;
-        Ok((self.pinned.evicted, self.pinned.evicted_until, lost))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::capture::{Provenance, SymbolSource};
-    use crate::{ProfileWriter, SourceRoots};
-    use std::fs::File;
-
-    #[test]
-    fn retained_records_replay_tid_reuse_replacement_and_loss_in_clock_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let writer = ProfileWriter::create(&dir.path().join("cut")).unwrap();
-        let db = writer.connection();
-        let exe = std::env::current_exe().unwrap();
-        let provenance = Provenance::load(&exe, &mut File::open(&exe).unwrap(), |_, _| {
-            Ok(SymbolSource::OffsetsOnly)
-        })
-        .unwrap();
-        let mut import = Import::new(
-            db,
-            2,
-            SourceRoots::default(),
-            provenance.main,
-            provenance.identity,
-        );
-        let mut history = History::new(1 << 19).unwrap();
-        let pair = (8u64 << 32) | 2;
-        let mut push = |kind, values: &[u64]| {
-            history
-                .push(
-                    kind,
-                    2,
-                    &values
-                        .iter()
-                        .flat_map(|x| x.to_ne_bytes())
-                        .collect::<Vec<_>>(),
-                    kind != 9,
-                )
-                .unwrap()
-        };
-        for t in 0..2000 {
-            push(9, &[0x1100, pair, t, 0, 9, 0, 0, 0]);
-        }
-        push(9, &[0x1100, pair, 2010, 0, 17, 0, 0, 0]);
-        push(9, &[0x1100, pair, 2040, 0, 19, 0, 0, 0]);
-        push(9, &[0x1100, pair, 2060, 0, 23, 0, 0, 0]);
-        push(9, &[0x1100, pair, 2100, 0, 29, 0, 0, 0]);
-        push(1, &[pair, 0x1000, 0x1000, 0, 65, pair, 2000, 0]);
-        push(4, &[2, 8, 2020, pair, 2020, 0]);
-        push(7, &[2, 8, 2030, pair, 2030, 0]);
-        push(1, &[pair, 0x1000, 0x1000, 0, 66, pair, 2035, 0]);
-        push(2, &[0, 7, pair, 2050, 0]);
-        assert!(history.evicted > 0);
-        let mut pinned = History::new(1 << 19).unwrap();
-        pinned.copy_from(&history);
-        for _ in 0..2000 {
-            history.push(9, 2, &[0; 64], false).unwrap();
-        }
-        let lost = [0u64, 3, pair, 2038, 0]
-            .into_iter()
-            .flat_map(u64::to_ne_bytes)
-            .collect::<Vec<_>>();
-        pinned.push(2, 2, &lost, false).unwrap();
-        assert_eq!(pinned.store(&mut import, 2090).unwrap(), 7);
-        import.close(2090).unwrap();
-        assert_eq!(import.samples_lost, 3);
-        let rows=db.prepare(
-            "SELECT s.period,t.start_ns,t.end_ns,m.path FROM cpu_sample s JOIN thread t ON t.id=s.thread_id
-             JOIN callsite c ON c.id=s.callsite_id JOIN frame f ON f.id=c.frame_id LEFT JOIN mapping m ON m.id=f.mapping_id
-             WHERE s.ts_ns>=2000 ORDER BY s.ts_ns"
-        ).unwrap().query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<String>>(3)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(
-            (rows[0].0, rows[0].2, rows[0].3.as_deref()),
-            (17, 2020, Some("A"))
-        );
-        assert_eq!(rows[1], (19, 2030, 2050, Some("B".into())));
-        assert_eq!(rows[2], (23, 2060, 2090, None));
-        assert!(history.push(9, 2, &[], false).is_err());
+    pub(super) fn export_pinned(&mut self) -> (u64, u64, Vec<RawPerfRecord>) {
+        (
+            self.pinned.evicted,
+            self.pinned.evicted_until,
+            self.pinned.export_records(),
+        )
     }
 }

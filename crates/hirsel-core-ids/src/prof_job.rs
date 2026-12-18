@@ -8,15 +8,21 @@ use serde::{Deserialize, Serialize};
 use crate::prof_settings::{MemMode, Memory};
 
 #[derive(Serialize, Deserialize)]
+pub struct ProfImageHelper {
+    pub path: OsString,
+    pub fd: Option<i32>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub enum Job {
     Capture {
         launch: Launch,
         mode: Mode,
         sampling: Sampling,
         outcome: OsString,
+        #[serde(default)]
+        prof_image: Option<ProfImageHelper>,
     },
-    /// Save the recent history of the rolling capture whose final profile is `out`.
-    Snapshot { out: OsString },
     Attach {
         pid: u32,
         duration: Option<Duration>,
@@ -74,18 +80,6 @@ pub struct Sources {
     pub explicit: Option<OsString>,
     pub workspace: BTreeMap<String, OsString>,
     pub foreign: Option<OsString>,
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub enum By {
-    SelfCost,
-    Inclusive,
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub enum Group {
-    DefPath,
-    Instance,
 }
 
 #[derive(Serialize, Deserialize)]

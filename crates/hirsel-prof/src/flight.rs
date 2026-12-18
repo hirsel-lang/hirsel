@@ -450,7 +450,122 @@ impl Drop for Observer {
     }
 }
 
+pub(crate) struct FlightEvent {
+    pub(crate) source: u64,
+    pub(crate) window: u64,
+    pub(crate) sequence: u64,
+    pub(crate) kind: String,
+    pub(crate) start_ns: u64,
+    pub(crate) end_ns: Option<u64>,
+    pub(crate) tid: u32,
+    pub(crate) thread_start_ns: u64,
+    pub(crate) correlation: Option<u64>,
+    pub(crate) unit_id: Option<u64>,
+    pub(crate) runtime_id: Option<u64>,
+    pub(crate) expected_ns: Option<u64>,
+    pub(crate) submitted_ns: Option<u64>,
+    pub(crate) presentation: &'static str,
+    pub(crate) presented_ns: Option<u64>,
+    pub(crate) callback_ns: Option<u64>,
+    pub(crate) clipped: bool,
+}
+
+pub(crate) struct FlightIncident {
+    pub(crate) source: u64,
+    pub(crate) window: u64,
+    pub(crate) sequence: u64,
+    pub(crate) crossing_ns: u64,
+    pub(crate) detected_ns: u64,
+    pub(crate) finalized_ns: u64,
+    pub(crate) tail_complete: bool,
+    pub(crate) replaced: u64,
+}
+
+pub(crate) struct FlightSnapshot {
+    pub(crate) session: String,
+    pub(crate) pid: u32,
+    pub(crate) evicted: u64,
+    pub(crate) rejected: u64,
+    pub(crate) late: u64,
+    pub(crate) overlaps: u64,
+    pub(crate) failures: u64,
+    pub(crate) published: u64,
+    pub(crate) observed_ns: u64,
+    pub(crate) events: Vec<FlightEvent>,
+    pub(crate) incident: Option<FlightIncident>,
+}
+
 impl Observer {
+    pub fn snapshot(&self, incident: bool) -> Result<FlightSnapshot> {
+        if self.worker.as_ref().unwrap().is_finished() {
+            return Err("producer observer stopped unexpectedly".into());
+        }
+        let s = self.session.lock().unwrap();
+        let now = monotonic_ns()?;
+        let counts = s.counts;
+        let session = s.id.clone();
+        let pid = s.pid;
+        let mut cut = if incident {
+            Some(s.pending.clone().ok_or("missing incident")?)
+        } else {
+            None
+        };
+        let raw_events = if let Some(c) = &mut cut {
+            std::mem::take(&mut c.events)
+        } else {
+            s.history.clone()
+        };
+        drop(s);
+        let observed_ns = cut
+            .as_ref()
+            .map_or(now, |c| now.min(c.detected.saturating_add(TAIL_NS)));
+        let events = raw_events
+            .into_iter()
+            .map(|e| FlightEvent {
+                source: e.key.source,
+                window: e.key.window,
+                sequence: e.key.sequence,
+                kind: e.kind,
+                start_ns: e.start,
+                end_ns: e.end,
+                tid: e.tid as u32,
+                thread_start_ns: e.thread_start,
+                correlation: e.correlation,
+                unit_id: e.unit,
+                runtime_id: e.task,
+                expected_ns: e.expected,
+                submitted_ns: e.submitted,
+                presentation: e.presentation,
+                presented_ns: e.presented,
+                callback_ns: e.callback,
+                clipped: e.clipped,
+            })
+            .collect();
+        let incident = cut.map(|c| FlightIncident {
+            source: c.key.source,
+            window: c.key.window,
+            sequence: c.key.sequence,
+            crossing_ns: c.crossing,
+            detected_ns: c.detected,
+            finalized_ns: now,
+            tail_complete: now >= c.detected.saturating_add(TAIL_NS),
+            replaced: counts.published,
+        });
+        Ok(FlightSnapshot {
+            session,
+            pid,
+            evicted: counts.evicted,
+            rejected: counts.rejected,
+            late: counts.late,
+            overlaps: counts.overlaps,
+            failures: counts.failures,
+            published: counts.published,
+            observed_ns,
+            events,
+            incident,
+        })
+    }
+
     pub fn pending(&self) -> bool {
         self.session.lock().unwrap().pending.is_some()
     }

@@ -26,7 +26,9 @@ use std::process::ExitCode;
 
 use hirsel_core_ids::prof_job::{self, Job, Outcome};
 use hirsel_native_link::native_debug::resolve_symbols;
-use hirsel_prof::{CaptureMode, CaptureOptions, Launch, ObservationOptions, Profile, SourceRoots};
+use hirsel_prof::{
+    CaptureOptions, Launch, ObservationOptions, ProfImageExec, Profile, SourceRoots,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -58,8 +60,9 @@ fn run(job: Job) -> Result<()> {
             mode,
             sampling,
             outcome,
+            prof_image,
         } => {
-            let ended = match capture(launch, mode, &sampling) {
+            let ended = match capture(launch, mode, &sampling, prof_image) {
                 Ok(status) => Outcome::Exited(status.into_raw()),
                 Err(error) => Outcome::Failed(error.to_string()),
             };
@@ -85,18 +88,6 @@ fn run(job: Job) -> Result<()> {
             eprintln!("hirsel: wrote {}", out.display());
             Ok(())
         }
-        Job::Snapshot { out } => {
-            let out = PathBuf::from(out);
-            let saved = hirsel_prof::snapshot(&out).map_err(|error| {
-                format!(
-                    "no snapshot of the rolling capture writing {}: {error}",
-                    out.display()
-                )
-            })?;
-            report_capture(&saved)?;
-            println!("{}", saved.display());
-            Ok(())
-        }
     }
 }
 
@@ -104,6 +95,7 @@ fn capture(
     launch: prof_job::Launch,
     mode: prof_job::Mode,
     sampling: &prof_job::Sampling,
+    prof_image: Option<prof_job::ProfImageHelper>,
 ) -> Result<std::process::ExitStatus> {
     let executable = PathBuf::from(launch.executable);
     let sources = source_roots(launch.sources);
@@ -132,21 +124,24 @@ fn capture(
             return hirsel_prof::replay(&launch, Path::new(&out), resolve);
         }
         prof_job::Mode::Run => hirsel_prof::run(&launch, &options, resolve)?,
-        prof_job::Mode::Rolling(recorder) => hirsel_prof::run_rolling(
-            &launch,
-            &options,
-            recorder.recorder_bytes,
-            recorder.snapshot_after_ns,
-            resolve,
-        )?,
+        prof_job::Mode::Rolling(recorder) => {
+            let helper =
+                prof_image.ok_or("rolling capture requires the verified prof-image helper")?;
+            let exec = ProfImageExec::from_helper(helper)?;
+            return hirsel_prof::run_rolling(
+                &launch,
+                &options,
+                recorder.recorder_bytes,
+                recorder.snapshot_after_ns,
+                &exec,
+                resolve,
+            );
+        }
     };
     report_capture(&out)?;
     Ok(status)
 }
 
-/// A rolling profile also reports its trigger, retained window and the
-/// disjoint fates of its runtime events, using the names in its quality JSON.
-/// Attempts are retained, evicted, dropped or omitted.
 fn report_capture(out: &Path) -> Result<()> {
     let profile = Profile::open(out)?;
     let quality = profile.quality()?;
@@ -171,25 +166,6 @@ fn report_capture(out: &Path) -> Result<()> {
         if let Some(advice) = quality["perf_loss_advice"].as_str() {
             eprintln!("hirsel: {} lost. {advice}", quality["samples_lost"]);
         }
-    }
-    if profile.capture_mode() == CaptureMode::Rolling {
-        eprintln!(
-            "hirsel: rolling snapshot_trigger={} snapshot_ns={} trigger_request={} retained_first_ns={} retained_last_ns={} runtime_events_attempted={} runtime_events_retained={} runtime_events_evicted={} runtime_events_dropped={} runtime_events_omitted={} runtime_workers_active={} runtime_workers_pooled={} trigger_tracking_gaps={} verdict={}",
-            quality["snapshot_trigger"],
-            quality["snapshot_ns"],
-            quality["trigger_request"],
-            quality["retained_first_ns"],
-            quality["retained_last_ns"],
-            quality["runtime_events_attempted"],
-            quality["runtime_events_retained"],
-            quality["runtime_events_evicted"],
-            quality["runtime_events_dropped"],
-            quality["runtime_events_omitted"],
-            quality["runtime_workers_active"],
-            quality["runtime_workers_pooled"],
-            quality["trigger_tracking_gaps"],
-            quality["verdict"],
-        );
     }
     Ok(())
 }

@@ -2,6 +2,8 @@ use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -282,6 +284,12 @@ impl Run {
         let mut sources = source_roots(&self.source_root, Some(self.source_root.clone()));
         sources.foreign = Some(self.source_root.clone().into_os_string());
         let outcome = tempfile::NamedTempFile::new()?;
+        let (prof_image_keep, prof_image_spec) = if self.sampling.rolling.is_some() {
+            let (keep, spec) = inherit_prof_image("prof run")?;
+            (keep, Some(spec))
+        } else {
+            (None, None)
+        };
         let job = Job::Capture {
             launch: prof_job::Launch {
                 executable: executable.as_os_str().to_owned(),
@@ -298,6 +306,7 @@ impl Run {
             mode: self.mode(),
             sampling: self.sampling.job(),
             outcome: outcome.path().as_os_str().to_owned(),
+            prof_image: prof_image_spec,
         };
         let (_helper_fd, mut profiler) = profiler(&job)?;
         // The profiler passes its environment and inherited descriptors to the
@@ -310,6 +319,7 @@ impl Run {
                 .stderr(Stdio::from(stderr.try_clone()?));
         }
         let ended = profiler.status()?;
+        drop(prof_image_keep);
         let status = match serde_json::from_slice(&std::fs::read(outcome.path())?) {
             Ok(Outcome::Exited(status)) => ExitStatus::from_raw(status),
             Ok(Outcome::Failed(error)) => return Err(error.into()),
@@ -490,9 +500,88 @@ fn source_roots(directory: &Path, explicit: Option<PathBuf>) -> prof_job::Source
     }
 }
 
+/// Resolve `prof-image` via generation inventory verification and duplicate any
+/// verified descriptor without `FD_CLOEXEC` so the child profiler execs that
+/// exact descriptor without re-resolving its path.
+fn inherit_prof_image(request: &str) -> Result<(Option<OwnedFd>, prof_job::ProfImageHelper)> {
+    #[cfg(test)]
+    {
+        let _ = request;
+        let path = std::env::var_os("HIRSEL_PROF_IMAGE_HELPER").expect("the profile reader helper");
+        return Ok((None, prof_job::ProfImageHelper { path, fd: None }));
+    }
+    #[cfg(not(test))]
+    {
+        let helper = crate::installed_helper(
+            &crate::toolchain::require_installation(
+                &hirsel_host_tools::compiler_executable()?,
+                request,
+                "",
+            )?,
+            "prof-image",
+            "profile reader",
+        )?;
+        let path = helper.path.into_os_string();
+        let Some(file) = helper.file else {
+            return Ok((None, prof_job::ProfImageHelper { path, fd: None }));
+        };
+        // SAFETY: `dup` copies the valid open descriptor without `O_CLOEXEC`.
+        let raw_fd = unsafe { libc::dup(file.as_raw_fd()) };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: `raw_fd` is a freshly duplicated owned descriptor.
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        Ok((
+            Some(owned),
+            prof_job::ProfImageHelper {
+                path,
+                fd: Some(raw_fd),
+            },
+        ))
+    }
+}
+
+fn sibling_path(out: &Path, suffix: &str) -> PathBuf {
+    let mut name = out.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn request_rolling_snapshot(out: &Path) -> Result<PathBuf> {
+    let target = std::fs::read_link(sibling_path(out, ".control").join("manual"))?;
+    let mut stream = UnixStream::connect(target)?;
+    let mut reply = [0u8; 8];
+    stream.read_exact(&mut reply)?;
+    match u64::from_le_bytes(reply) {
+        0 => Err("another snapshot is in progress".into()),
+        u64::MAX => Err("snapshot failed before publication".into()),
+        n => Ok(sibling_path(out, &format!(".{n}.hprof"))),
+    }
+}
+
 pub(crate) fn snapshot(out: Option<&str>) -> Result<()> {
     let out = out.ok_or("prof snapshot requires the running capture's --out profile")?;
-    hand_off(&Job::Snapshot { out: out.into() })
+    let out_path = Path::new(out);
+    let saved = request_rolling_snapshot(out_path).map_err(|error| {
+        format!(
+            "no snapshot of the rolling capture writing {}: {error}",
+            out_path.display()
+        )
+    })?;
+    let saved_name = saved
+        .file_name()
+        .ok_or("rolling snapshot path must have a file name")?;
+    let saved_dir = raw_observation_dir(&saved);
+    let (_helper_fd, mut command) =
+        prof_image("prof snapshot", &[OsStr::new("report-capture"), saved_name])?;
+    command.current_dir(saved_dir);
+    let status = command.status()?;
+    if !status.success() {
+        return Err(format!("prof snapshot report failed with status {status}").into());
+    }
+    println!("{}", saved.display());
+    Ok(())
 }
 
 pub(crate) fn symbolize(trace: Option<&str>, arguments: &[String]) -> Result<()> {

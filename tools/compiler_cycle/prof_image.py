@@ -65,6 +65,8 @@ PROF_IMAGE_UNITS = (
     ("prof_query_joins", "core/hosts/prof_image/prof_query_joins-units.hirsel"),
     ("prof_query", "core/hosts/prof_image/prof_query.hirsel"),
     ("prof_query", "core/hosts/prof_image/prof_query-annotate.hirsel"),
+    ("prof_rolling", "core/hosts/prof_image/prof_rolling.hirsel"),
+    ("prof_rolling", "core/hosts/prof_image/prof_rolling-cpu.hirsel"),
     ("main", "core/hosts/prof_image/main.hirsel"),
 )
 GRANT_FLAGS = ("--grant", "ReadOnlyDir=.")

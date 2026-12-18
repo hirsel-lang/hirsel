@@ -15,12 +15,8 @@ mod record;
 mod rolling;
 use host::rolling_cpu;
 mod runtime_names;
-pub use rolling::{run_rolling, snapshot};
+pub use rolling::{ProfImageExec, run_rolling};
 mod tail;
-#[cfg(test)]
-mod timeline;
-#[cfg(test)]
-pub(crate) use timeline::{Selection, timeline};
 mod unwind;
 
 pub use profile::{CaptureMode, Profile, ProfileWriter, RunMeta};

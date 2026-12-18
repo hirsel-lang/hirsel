@@ -1,17 +1,24 @@
-//! The target owns a bounded recorder. Only this observer opens SQLite files.
-use crate::capture::{
-    Capture, CaptureOptions, Launch, ObservationOptions, Provenance, SymbolSource, cmdline, finish,
-};
-use crate::observation::Observation;
-use crate::profile::{CaptureMode, ProfileWriter, Result};
-use crate::record::RUNTIME;
+//! Thin OS rolling capture supervisor. The target owns a bounded recorder;
+//! checked Hirsel `prof-image` decodes observations, unwinds CPU samples,
+//! validates rolling invariants and encodes framed `.hprof` v1 cuts.
+use crate::capture::{CaptureOptions, Launch, ObservationOptions, SymbolSource, cmdline};
+use crate::flight::{FlightSnapshot, Observer};
+use crate::profile::Result;
+use crate::record::Identity;
+use crate::rolling_cpu::{PinnedCpu, RollingCpu};
+use hirsel_core_ids::prof_job::ProfImageHelper;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
+
+const MAX_INCIDENT_BYTES: usize = 64 << 20;
 
 fn sibling(out: &Path, suffix: &str) -> PathBuf {
     let mut name = out.as_os_str().to_owned();
@@ -21,18 +28,6 @@ fn sibling(out: &Path, suffix: &str) -> PathBuf {
 
 fn numbered(out: &Path, n: u64) -> PathBuf {
     sibling(out, &format!(".{n}.hprof"))
-}
-
-/// Ask the running profiler to publish a snapshot and return its completed path.
-pub fn snapshot(out: &Path) -> Result<PathBuf> {
-    let mut stream = UnixStream::connect(fs::read_link(sibling(out, ".control").join("manual"))?)?;
-    let mut reply = [0; 8];
-    stream.read_exact(&mut reply)?;
-    match u64::from_le_bytes(reply) {
-        0 => Err("another snapshot is in progress".into()),
-        u64::MAX => Err("snapshot failed before publication".into()),
-        n => Ok(numbered(out, n)),
-    }
 }
 
 struct Control(PathBuf);
@@ -62,53 +57,282 @@ fn refuse_overlaps(listener: &UnixListener) -> io::Result<()> {
     Ok(())
 }
 
+/// Verified `prof-image` executable handle passed from `hirsel-cli`.
+/// Sets `FD_CLOEXEC` immediately so the profiled target never inherits it.
+pub struct ProfImageExec {
+    path: OsString,
+    fd: Option<OwnedFd>,
+}
+
+impl ProfImageExec {
+    pub fn from_helper(helper: ProfImageHelper) -> io::Result<Self> {
+        let fd = match helper.fd {
+            Some(raw) => {
+                // SAFETY: `hirsel-cli` duplicated a verified helper fd for this process.
+                let rc = unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: this process owns the inherited descriptor exclusively.
+                Some(unsafe { OwnedFd::from_raw_fd(raw) })
+            }
+            None => None,
+        };
+        Ok(Self {
+            path: helper.path,
+            fd,
+        })
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "spawns the inventory-verified prof-image helper with Stdio::null()"
+    )]
+    fn command(&self, args: &[&OsStr]) -> Command {
+        #[cfg(target_os = "linux")]
+        let mut cmd = if let Some(fd) = &self.fd {
+            let mut c = Command::new(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+            c.arg0(&self.path);
+            c
+        } else {
+            Command::new(&self.path)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut cmd = Command::new(&self.path);
+        cmd.args(args).stdin(Stdio::null());
+        cmd
+    }
+
+    pub fn report_capture(&self, profile_path: &Path) -> Result<()> {
+        let name = profile_path
+            .file_name()
+            .ok_or("rolling profile path must have a file name")?;
+        let dir = profile_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let status = self
+            .command(&[OsStr::new("report-capture"), name])
+            .current_dir(dir)
+            .status()?;
+        if !status.success() {
+            return Err(format!("prof-image report-capture failed with status {status}").into());
+        }
+        Ok(())
+    }
+}
+
+fn push_u8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
+}
+
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
+    match v {
+        Some(n) => {
+            push_u8(out, 1);
+            push_u64(out, n);
+        }
+        None => push_u8(out, 0),
+    }
+}
+
+fn push_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<()> {
+    let len = u32::try_from(b.len()).map_err(|_| "rolling bundle slice exceeds u32")?;
+    push_u32(out, len);
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+fn push_str(out: &mut Vec<u8>, s: &str) -> Result<()> {
+    push_bytes(out, s.as_bytes())
+}
+
+fn stage_readonly_file(src: &Path, dst: &Path) -> io::Result<()> {
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst)?;
+    Ok(())
+}
+
 struct Publisher<'a> {
-    provenance: &'a Provenance,
+    prof_image: &'a ProfImageExec,
+    scratch: &'a Path,
     command: &'a str,
+    pid: u32,
     start: u64,
-    observer: &'a crate::flight::Observer,
-    cpu: crate::rolling_cpu::RollingCpu,
-    roots: &'a crate::SourceRoots,
+    runtime_bytes: u64,
+    main_identity: Identity,
+    main_exe_file: &'a str,
+    sidecar_file: &'a str,
+    observer: &'a Observer,
+    cpu: RollingCpu,
 }
 
 impl Publisher<'_> {
+    fn encode_bundle(
+        &self,
+        final_cut: bool,
+        incident: bool,
+        flight: &FlightSnapshot,
+        pinned: &PinnedCpu,
+    ) -> Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(4096);
+        buf.extend_from_slice(b"HROLL001");
+        push_u8(&mut buf, u8::from(final_cut));
+        push_u8(&mut buf, u8::from(incident));
+        push_u32(&mut buf, self.pid);
+        push_u64(&mut buf, self.start);
+        push_u64(&mut buf, self.runtime_bytes);
+        push_u64(&mut buf, pinned.freq);
+        push_u64(&mut buf, pinned.bytes);
+        push_u8(&mut buf, u8::from(pinned.enabled));
+        push_u8(&mut buf, u8::from(pinned.is_linux));
+        push_u64(&mut buf, pinned.evicted);
+        push_u64(&mut buf, pinned.evicted_through_ns);
+        push_u64(&mut buf, pinned.pin_ns);
+        let (dev_major, dev_minor, inode) = self.main_identity.parts();
+        push_u64(&mut buf, u64::from(dev_major));
+        push_u64(&mut buf, u64::from(dev_minor));
+        push_u64(&mut buf, inode);
+        push_str(&mut buf, crate::host::TARGET)?;
+        push_str(&mut buf, crate::host::CLOCK)?;
+        push_str(&mut buf, self.command)?;
+        push_str(&mut buf, self.main_exe_file)?;
+        push_str(&mut buf, self.sidecar_file)?;
+        push_str(&mut buf, &pinned.fallback_reason)?;
+
+        // Flight observer snapshot
+        push_str(&mut buf, &flight.session)?;
+        push_u64(&mut buf, u64::from(flight.pid));
+        push_u64(&mut buf, flight.evicted);
+        push_u64(&mut buf, flight.rejected);
+        push_u64(&mut buf, flight.late);
+        push_u64(&mut buf, flight.overlaps);
+        push_u64(&mut buf, flight.failures);
+        push_u64(&mut buf, flight.published);
+        push_u64(&mut buf, flight.observed_ns);
+        push_u32(
+            &mut buf,
+            u32::try_from(flight.events.len()).map_err(|_| "flight event count overflow")?,
+        );
+        for e in &flight.events {
+            push_u64(&mut buf, e.source);
+            push_u64(&mut buf, e.window);
+            push_u64(&mut buf, e.sequence);
+            push_str(&mut buf, &e.kind)?;
+            push_u64(&mut buf, e.start_ns);
+            push_opt_u64(&mut buf, e.end_ns);
+            push_u32(&mut buf, e.tid);
+            push_u64(&mut buf, e.thread_start_ns);
+            push_opt_u64(&mut buf, e.correlation);
+            push_opt_u64(&mut buf, e.unit_id);
+            push_opt_u64(&mut buf, e.runtime_id);
+            push_opt_u64(&mut buf, e.expected_ns);
+            push_opt_u64(&mut buf, e.submitted_ns);
+            push_str(&mut buf, e.presentation)?;
+            push_opt_u64(&mut buf, e.presented_ns);
+            push_opt_u64(&mut buf, e.callback_ns);
+            push_u8(&mut buf, u8::from(e.clipped));
+        }
+        if let Some(inc) = &flight.incident {
+            push_u8(&mut buf, 1);
+            push_u64(&mut buf, inc.source);
+            push_u64(&mut buf, inc.window);
+            push_u64(&mut buf, inc.sequence);
+            push_u64(&mut buf, inc.crossing_ns);
+            push_u64(&mut buf, inc.detected_ns);
+            push_u64(&mut buf, inc.finalized_ns);
+            push_u8(&mut buf, u8::from(inc.tail_complete));
+            push_u64(&mut buf, inc.replaced);
+        } else {
+            push_u8(&mut buf, 0);
+        }
+
+        // Pinned raw perf records
+        push_u32(
+            &mut buf,
+            u32::try_from(pinned.records.len()).map_err(|_| "perf record count overflow")?,
+        );
+        for rec in &pinned.records {
+            push_u64(&mut buf, rec.time);
+            push_u32(&mut buf, rec.kind);
+            push_u16(&mut buf, rec.misc);
+            push_u8(&mut buf, u8::from(rec.lifetime));
+            push_bytes(&mut buf, &rec.payload)?;
+        }
+
+        // Auxiliary images (none staged in rolling cuts beyond main executable)
+        push_u32(&mut buf, 0);
+        Ok(buf)
+    }
+
+    fn build_cut_bytes(&mut self, raw: &Path, final_cut: bool, incident: bool) -> Result<Vec<u8>> {
+        let flight = self.observer.snapshot(incident)?;
+        let pinned = self.cpu.export_pinned();
+        let bundle = self.encode_bundle(final_cut, incident, &flight, &pinned)?;
+        let bundle_name = "bundle.bin";
+        let bundle_path = self.scratch.join(bundle_name);
+        fs::write(&bundle_path, &bundle)?;
+        let obs_name = raw
+            .file_name()
+            .ok_or("rolling observation path must have a file name")?;
+        let output = self
+            .prof_image
+            .command(&[
+                OsStr::new("build-rolling"),
+                OsStr::new(bundle_name),
+                obs_name,
+            ])
+            .current_dir(self.scratch)
+            .output()?;
+        let _ = fs::remove_file(&bundle_path);
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Err(if err.is_empty() {
+                format!(
+                    "prof-image build-rolling failed with status {}",
+                    output.status
+                )
+                .into()
+            } else {
+                err.into()
+            });
+        }
+        if incident && output.stdout.len() > MAX_INCIDENT_BYTES {
+            return Err("rolling incident profile exceeds 64 MiB limit".into());
+        }
+        Ok(output.stdout)
+    }
+
     fn publish(&mut self, raw: &Path, out: &Path, final_cut: bool, incident: bool) -> Result<()> {
-        let observation = Observation::read(raw)?;
-        if (observation.snapshot_trigger()? == "exit") != final_cut {
-            return Err("unexpected rolling snapshot trigger".into());
+        let bytes = self.build_cut_bytes(raw, final_cut, incident)?;
+        let stage = self.scratch.join("publish.tmp");
+        let _ = fs::remove_file(&stage);
+        fs::write(&stage, &bytes)?;
+        let result = hirsel_durable_publish::durable_publish_new(&stage, out);
+        if result.is_err() {
+            let _ = fs::remove_file(&stage);
         }
-        let writer = ProfileWriter::create(out)?;
-        if incident {
-            // Bound both the staged and last successful SQLite images to 64 MiB apiece.
-            let page_size: i64 =
-                writer
-                    .connection()
-                    .pragma_query_value(None, "page_size", |r| r.get(0))?;
-            writer
-                .connection()
-                .pragma_update(None, "max_page_count", (64 << 20) / page_size)?;
-        }
-        observation.store(writer.connection())?;
-        self.observer.store(writer.connection(), incident)?;
-        let mut capture = Capture {
-            mode: CaptureMode::Rolling,
-            cmdline: self.command.to_owned(),
-            start: self.start,
-            end: observation.snapshot_end()?,
-            samples_lost: 0,
-            freq: 0,
-            fallback: String::new(),
-            kernel_capture: None,
-            event: RUNTIME,
-            provenance: self.provenance.clone(),
-        };
-        self.cpu
-            .store(&writer, &mut capture, &observation, self.roots)?;
-        finish(writer, capture)
+        Ok(result?)
     }
 
     fn retain(&mut self, raw: &Path, stage: &Path, out: &Path, replace: bool) -> Result<()> {
-        self.publish(raw, stage, false, true)?;
+        let bytes = self.build_cut_bytes(raw, false, true)?;
+        let _ = fs::remove_file(stage);
+        fs::write(stage, &bytes)?;
         let result = if replace {
             hirsel_durable_publish::durable_publish(stage, out)
         } else {
@@ -121,12 +345,13 @@ impl Publisher<'_> {
     }
 }
 
-/// Launch an explicitly task-profiled executable and publish independent live cuts.
+/// Launch an explicitly task-profiled executable and publish independent `.hprof` v1 cuts.
 pub fn run_rolling(
     launch: &Launch<'_>,
     options: &CaptureOptions<'_>,
     recorder_bytes: u64,
     snapshot_after_ns: Option<u64>,
+    prof_image: &ProfImageExec,
     resolve: impl FnOnce(&Path, &[u8]) -> io::Result<SymbolSource>,
 ) -> Result<ExitStatus> {
     if !(1 << 20..=isize::MAX as u64).contains(&recorder_bytes) || snapshot_after_ns == Some(0) {
@@ -146,7 +371,17 @@ pub fn run_rolling(
     }
     let path = launch.executable.canonicalize()?;
     let program = hirsel_mod::slab::script_host_of(&path)?.unwrap_or_else(|| path.clone());
-    let provenance = Provenance::load(&program, &mut File::open(&program)?, resolve)?;
+    let mut exe_file = File::open(&program)?;
+    let main_identity = Identity::read(&exe_file)?;
+    let mut exe_bytes = Vec::new();
+    exe_file.read_to_end(&mut exe_bytes)?;
+    let sidecar_bytes = match resolve(&program, &exe_bytes)? {
+        SymbolSource::DetachedDwarf(bytes) => Some(bytes),
+        _ => None,
+    };
+    drop(exe_bytes);
+    drop(exe_file);
+
     let command = cmdline(&path, launch.arguments)?;
     let directory = sibling(out, ".control");
     fs::DirBuilder::new().mode(0o700).create(&directory)?;
@@ -166,6 +401,15 @@ pub fn run_rolling(
         return Err("incident destination already exists".into());
     }
     let scratch = tempfile::tempdir_in(&control.0)?;
+    let main_exe_file = "main.exe";
+    stage_readonly_file(&program, &scratch.path().join(main_exe_file))?;
+    let sidecar_file = if let Some(dbg) = sidecar_bytes {
+        fs::write(scratch.path().join("sidecar.debug"), &dbg)?;
+        "sidecar.debug"
+    } else {
+        ""
+    };
+
     let raw = scratch.path().join("capture");
     File::create_new(&raw)?;
     let idle = raw.with_extension("idle");
@@ -178,7 +422,7 @@ pub fn run_rolling(
         clippy::disallowed_methods,
         reason = "the profiled program runs in the caller's session with a fresh observation environment"
     )]
-    let mut child = std::process::Command::new(&program);
+    let mut child = Command::new(&program);
     if program != path {
         child.arg(&path);
     }
@@ -196,11 +440,9 @@ pub fn run_rolling(
         }
         .environment(false)?,
     );
-    let mut cpu = crate::rolling_cpu::RollingCpu::new(options, recorder_bytes)?;
-    child.env(
-        "HIRSEL_OBSERVER_RECORDER_BYTES",
-        cpu.runtime_bytes().to_string(),
-    );
+    let mut cpu = RollingCpu::new(options, recorder_bytes)?;
+    let runtime_bytes = cpu.runtime_bytes();
+    child.env("HIRSEL_OBSERVER_RECORDER_BYTES", runtime_bytes.to_string());
     if let Some(delay) = snapshot_after_ns {
         child.env("HIRSEL_OBSERVER_SNAPSHOT_AFTER_NS", delay.to_string());
     }
@@ -208,14 +450,20 @@ pub fn run_rolling(
     launch.redirect(&mut child)?;
     let start = crate::host::monotonic_ns()?;
     let mut child = cpu.spawn(child, launch, start)?;
-    let observer = endpoint.start(child.id(), start, true)?;
+    let pid = child.id();
+    let observer = endpoint.start(pid, start, true)?;
     let mut publisher = Publisher {
-        cpu,
-        roots: launch.source_roots,
-        provenance: &provenance,
+        prof_image,
+        scratch: scratch.path(),
         command: &command,
+        pid,
         start,
+        runtime_bytes,
+        main_identity,
+        main_exe_file,
+        sidecar_file,
         observer: &observer,
+        cpu,
     };
     let stage = scratch.path().join("incident");
     let mut pinned = false;
@@ -270,12 +518,10 @@ pub fn run_rolling(
             };
             let result = if failure {
                 Err("runtime snapshot write failed".into())
+            } else if incident {
+                publisher.retain(&pending, &stage, &name, replace)
             } else {
-                if incident {
-                    publisher.retain(&pending, &stage, &name, replace)
-                } else {
-                    publisher.publish(&pending, &name, false, false)
-                }
+                publisher.publish(&pending, &name, false, false)
             };
             pinned = false;
             if incident {
@@ -316,8 +562,6 @@ pub fn run_rolling(
     }
     publisher.cpu.pin();
     publisher.publish(&raw, out, true, false)?;
+    prof_image.report_capture(out)?;
     Ok(status)
 }
-
-#[cfg(test)]
-mod tests;

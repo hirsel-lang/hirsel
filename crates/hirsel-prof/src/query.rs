@@ -45,7 +45,17 @@ pub struct QueryResult {
     pub result: Value,
 }
 
-pub use hirsel_core_ids::prof_job::{By, Group};
+#[derive(Clone, Copy)]
+pub enum By {
+    SelfCost,
+    Inclusive,
+}
+
+#[derive(Clone, Copy)]
+pub enum Group {
+    DefPath,
+    Instance,
+}
 
 pub enum Query<'a> {
     Summary,
