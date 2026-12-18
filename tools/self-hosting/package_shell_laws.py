@@ -327,8 +327,12 @@ def exercise(compiler, kit, standard=None):
         request("CRLF tab site", capture({**FILES, "lib/lib.hirsel": shifted}), mode="check",
                 refuse=b"lib/lib.hirsel:3:12-17: LANG-11 expected `u8`, found `bool`\n"
                        b"  3 |     Number(n: false) }\n    |               ^~~~~\n")
-        request("library hidden stream", change("lib/lib.hirsel", b"pub type Number",
-                b"fn unused(out: Stdout) {}\npub type Number"), mode="check", member="lib",
+        # Per packages.md §11 a library signature grants nothing; checking `lib` directly accepts
+        # explicit capability parameters, while binding `lib` with `authority: []` still refuses it.
+        carried_lib = change("lib/lib.hirsel", b"pub type Number",
+                             b"fn unused(out: Stdout) {}\npub fn peek(d: Dir) {}\npub type Number")
+        request("library carried stream", carried_lib, mode="check", member="lib")
+        request("library carried stream refused via empty dep edge", carried_lib, mode="check",
                 refuse=b"member capability")
         assert request("library repair", base, mode="check", member="lib")["body"] == checked["body"]
 
@@ -453,11 +457,15 @@ def exercise(compiler, kit, standard=None):
                 mode="check", refuse=b"unsupported member capability")
         auth_checked = {
             **FILES,
-            config: FILES[config].replace(b"authority: []", b"authority: [Stdout]", 1),
+            config: FILES[config].replace(b"authority: []", b"authority: [Stdout]"),
             "lib/lib.hirsel": FILES["lib/lib.hirsel"] + b'\npub fn say(o: Stdout) waits { let _ = stdout.write(o, "x") }\n',
         }
         request("check authorized path dep", capture(auth_checked), mode="check")
         request("standalone path dep still refused", capture(auth_checked), refuse=b"nonempty Path authority")
+        request("check narrower second edge not widened", capture({
+            **auth_checked,
+            config: FILES[config].replace(b"authority: []", b"authority: [Stdout]", 1),
+        }), mode="check", refuse=b"member capability unsupported")
         request("check path dep exceeds authority", capture({
             **auth_checked,
             "lib/lib.hirsel": FILES["lib/lib.hirsel"] + b"\npub fn bad_in(i: Stdin) {}\n",

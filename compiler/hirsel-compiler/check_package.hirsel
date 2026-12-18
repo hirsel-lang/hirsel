@@ -242,7 +242,7 @@ fn stream_bit(t: u32) -> u32 {
 }
 
 fn cap_bit(t: u32) -> u32 {
-    if t == types.DIR || t == types.HOST_ENTRIES { return 16 }
+    if t == types.DIR || t == types.HOST_FILE || t == types.HOST_ENTRIES { return 16 }
     if t == types.TASKS || t == types.CAUSES || t == types.STOP_TRIGGER { return 32 }
     if t == types.COMPILER { return 64 }
     stream_bit(t)
@@ -620,16 +620,22 @@ fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String, t
     let packages = frozen_members(rows, by_id, head, test_mode) ?=> |why| "hirsel.lock:1: \(why)"
     let order = member_order(packages, head + 2)?
     let mut authority: List[u32] = list.new()
-    for _ in 0u64 .. list.len(packages) { list.push(mut authority, 0u32) }
+    let mut seen_auth: List[bool] = list.new()
+    for _ in 0u64 .. list.len(packages) {
+        list.push(mut authority, 0u32)
+        list.push(mut seen_auth, false)
+    }
     let mut needs_std = false
     for p in order {
         let row = view rows[p - 2]
         if !check_only && row.restricted { return Error("\(row.dir)/hirsel.hcfg:1: nonempty Path authority in closure") }
         for edge in row.edges {
             if string.is_empty(edge.2) { needs_std = true }
-            else if check_only && edge.3 != 0 {
+            else if check_only {
                 if let Some(j) = map.get(by_id, edge.1) {
-                    authority[j + 2] = authority[j + 2] | edge.3
+                    let k = j + 2
+                    authority[k] = if seen_auth[k] { authority[k] & edge.3 } else { edge.3 }
+                    seen_auth[k] = true
                 }
             }
         }
@@ -637,9 +643,11 @@ fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String, t
             if test_mode {
                 for edge in row.test_edges {
                     if string.is_empty(edge.2) { needs_std = true }
-                    else if check_only && edge.3 != 0 {
+                    else if check_only {
                         if let Some(j) = map.get(by_id, edge.1) {
-                            authority[j + 2] = authority[j + 2] | edge.3
+                            let k = j + 2
+                            authority[k] = if seen_auth[k] { authority[k] & edge.3 } else { edge.3 }
+                            seen_auth[k] = true
                         }
                     }
                 }
@@ -999,13 +1007,6 @@ fn pkg_allowed(entry: MemberEntry, pkg: u32, owner: u32, mask: u32) -> u32 {
     if idx < list.len(entry.authority) { entry.authority[idx] } else { 0u32 }
 }
 
-fn span_pkg(m: source.syntax.Module, pos: u64) -> Option[u32] {
-    for i in 0u64 .. int.widen(program_units(m)) {
-        let u = view m.units[i]
-        if pos >= u.start && pos < u.start + u.len { return Some(u.package) }
-    }
-    None
-}
 // Use syntax ownership for locals, including generic instances, and the
 // original source span for operations. No dependency inherits entry grants.
 fn member_authority(
@@ -1059,54 +1060,92 @@ fn member_authority(
     } else {
         entry_mask(m, c, entry)?
     }
-    let mut start = list.len(m.source)
-    let mut end = 0u64
-    // Derived application units can follow std. They cannot extend the grant span.
-    for i in 0u64 .. int.widen(program_units(m)) {
-        let u = view m.units[i]
-        if u.package == owner {
-            if u.start < start { start = u.start }
-            end = u.start + u.len
-        }
+    let n_fn = list.len(m.functions)
+    let mut bits: List[u32] = list.new()
+    let mut unsup: List[bool] = list.new()
+    for _ in 0u64 .. n_fn {
+        list.push(mut bits, 0u32)
+        list.push(mut unsup, false)
     }
     let mut next = 0u64
     for j in 0u64 .. list.len(c.local_ty) {
         let t = c.local_ty[j]
-        if !types.is_grant(t) && !types.is_owned_handle(t) { continue }
+        if !types.is_grant(t) && !types.is_owned_handle(t) && t != types.HOST_FILE { continue }
         while next < list.len(local_base) && int.widen(local_base[next]) <= j { next += 1 }
         if next == 0 { return Error(refuse(m, 0, "member capability unsupported")) }
-        let f = view m.functions[next - 1]
+        let fi = next - 1
+        let b = cap_bit(t)
+        if b == 0 { unsup[fi] = true } else { bits[fi] = bits[fi] | b }
+    }
+    let mut edges: List[(u32, u32)] = list.new()
+    let mut nodes = BodyNodes(
+        arguments: list.new(), structure: [0u32; 8], first_token: 0,
+        formats: list.new(), exprs: list.new(), stmts: list.new(),
+        pats: list.new(), pat_fields: list.new(), args: list.new(),
+    )
+    for fi in 0u64 .. n_fn {
+        let f = view m.functions[fi]
+        if signature_only(f) || (f.generics.len > 0 && !f.codec_value) { continue }
         let fpkg = m.units[int.widen(f.unit)].package
-        let allowed = pkg_allowed(entry, fpkg, owner, mask)
-        if fpkg != owner {
-            if cap_bit(t) & allowed == 0 {
-                return Error(refuse(m, f.name, "member capability unsupported"))
+        list.clear(mut nodes.exprs)
+        list.clear(mut nodes.stmts)
+        list.clear(mut nodes.pats)
+        list.clear(mut nodes.pat_fields)
+        list.clear(mut nodes.args)
+        list.clear(mut nodes.formats)
+        walk_expr_nodes(m, mut nodes, f.body)
+        for ei in nodes.exprs {
+            let i: u64 = int.widen(ei)
+            if i >= list.len(c.kind) { continue }
+            let k = c.kind[i]
+            let t = c.types[i]
+            if k == FUNCTION || k == FUNCTION_VALUE {
+                let ci: u64 = int.widen(c.target[i])
+                if ci < n_fn && ci != fi {
+                    let cpkg = m.units[int.widen(m.functions[ci].unit)].package
+                    let keep = if fpkg <= STD_PACKAGE { cpkg <= STD_PACKAGE }
+                        else if fpkg == owner { cpkg <= STD_PACKAGE || cpkg == owner }
+                        else { cpkg != owner }
+                    if keep { list.push(mut edges, (int.narrow(fi), c.target[i])) }
+                }
+            } else if k == WRITE_BYTES {
+                bits[fi] = bits[fi] | stream_bit(if c.target[i] == 1 { types.STDOUT } else { types.STDERR })
+            } else if k == STDIN_READ {
+                bits[fi] = bits[fi] | stream_bit(types.STDIN)
+            } else if k == ARGS_LEN || k == ARGS_GET {
+                bits[fi] = bits[fi] | stream_bit(types.ARGS)
+            } else if k == STREAM_PROVIDER || k == HANDLE_CALL || k == HANDLE_TAKE || k == ENV_CALL {
+                unsup[fi] = true
             }
-        } else if !(is_test && !f.test) && cap_bit(t) & allowed == 0 {
-            return Error(refuse(m, f.name, "member capability unsupported"))
+            if types.is_grant(t) || types.is_owned_handle(t) || t == types.HOST_FILE {
+                let b = cap_bit(t)
+                if b == 0 { unsup[fi] = true } else { bits[fi] = bits[fi] | b }
+            }
         }
     }
-    for i in 0u64 .. list.len(c.kind) {
-        let k = c.kind[i]
-        let t = c.types[i]
-        let bit = if k == WRITE_BYTES {
-            stream_bit(if c.target[i] == 1 { types.STDOUT } else { types.STDERR })
-        } else if k == STDIN_READ { stream_bit(types.STDIN) }
-        else if k == ARGS_LEN || k == ARGS_GET { stream_bit(types.ARGS) }
-        else if k == STREAM_PROVIDER || k == HANDLE_CALL || k == HANDLE_TAKE || k == HOST_CALL || k == ENV_CALL { 0u32 }
-        else if types.is_grant(t) || types.is_owned_handle(t) { cap_bit(t) }
-        else { continue }
-        let at = token_of(m, source.syntax.ExprId(index: int.narrow(i)))
-        let pos: u64 = int.widen(source.syntax.token(m, at).span.start)
-        let allowed = if pos >= start && pos < end {
-            mask
-        } else if let Some(epkg) = span_pkg(m, pos) {
-            pkg_allowed(entry, epkg, owner, mask)
-        } else {
-            0u32
+    let mut changed = true
+    while changed {
+        changed = false
+        for e in edges {
+            let a: u64 = int.widen(e.0)
+            let b: u64 = int.widen(e.1)
+            let nb = bits[a] | bits[b]
+            let nu = unsup[a] || unsup[b]
+            if nb != bits[a] || nu != unsup[a] {
+                bits[a] = nb
+                unsup[a] = nu
+                changed = true
+            }
         }
-        if bit & allowed == 0 {
-            return Error(refuse(m, at, "member operation exceeds authority"))
+    }
+    for fi in 0u64 .. n_fn {
+        let f = view m.functions[fi]
+        let fpkg = m.units[int.widen(f.unit)].package
+        if fpkg <= STD_PACKAGE { continue }
+        if fpkg == owner && (entry.library || (is_test && !f.test)) { continue }
+        let allowed = pkg_allowed(entry, fpkg, owner, mask)
+        if unsup[fi] || (bits[fi] & allowed) != bits[fi] {
+            return Error(refuse(m, f.name, "member capability unsupported"))
         }
     }
     Ok(())
