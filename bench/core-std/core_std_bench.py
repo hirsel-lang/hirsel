@@ -210,10 +210,12 @@ def kit_files(kit):
             if p.is_file() and p.name != 'kit.json'}
 
 
-def build_arms(source, identity, arms, work, cargo_build, cc):
+def build_arms(source, identity, arms, work, cargo_build, cc, control=None):
     arms.mkdir()
-    rust_dir = work / 'core-std-rust'
-    shutil.copytree(source / 'bench/core-std/rust', rust_dir)
+    if str(source) not in sys.path:
+        sys.path.insert(0, str(source))
+    from bench.http import controls
+    rust_dir = controls.stage(control, 'core-std', work / 'core-std-ctrl')
     sota = cargo_build(rust_dir, work / 'core-std-target')
     hirsel = work / 'core-std-hirsel' / ARMS['hirsel']
     build_hirsel(identity['compiler'], identity['runtime'], cc, hirsel.parent, hirsel)

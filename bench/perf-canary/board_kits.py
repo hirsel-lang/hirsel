@@ -161,7 +161,8 @@ def build_kit(name, inputs, kit, work):
                            cwd=project, check=True)
             return target / "release/core-std-sota"
 
-        build_arms(source, identity, kit, work, cargo_build, clang / "hirsel-clang")
+        build_arms(source, identity, kit, work, cargo_build, clang / "hirsel-clang",
+                   control=inputs / "core-std-control")
         return
     elif name == "frames":
         from pair_frames import prepare

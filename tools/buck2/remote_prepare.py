@@ -66,7 +66,8 @@ def reads_contents(name):
     code, pins and measurements. It only tests whether any other file exists."""
     path = PurePosixPath(name)
     return (name in (DOC_REGISTRY, LISTS, 'core/langarena/rust/crates.tsv',
-                     'core/langarena/rust-matched/sources.tsv', 'bench/wire/control.json')
+                     'core/langarena/rust-matched/sources.tsv', 'bench/wire/control.json',
+                     'bench/core-std/control.json')
             or path.name in CARGO_FILES or path.suffix in ('.rs', '.hcfg')
             or name.startswith(('.cargo/', 'third-party/'))
             or name.startswith('tools/') and path.suffix in ('.py', '.json', '.lock', '.bzl')

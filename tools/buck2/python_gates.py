@@ -2,7 +2,6 @@
 
 import ast
 import json
-import tomllib
 
 from runner_gates import RUNNER_PLACES_ENV, WORKSPACE
 from starlark_emit import Raw, call, starlark
@@ -97,21 +96,24 @@ def python_gates(out, reads, root):
         "link-kit": "//tools/buck2/native-toolchain:kit",
         "llvm": "toolchains//:llvm",
     }))
+    for peer_name, prefix, control_path in (
+        ("wire-peer", "bench/wire/", "bench/wire/control.json"),
+        ("core-std-peer", "bench/core-std/rust/", "bench/core-std/control.json"),
+    ):
+        peer = json.loads(reads.text(root / control_path))
+        sources = {}
+        for path, digest in peer["sha256"].items():
+            target = f"{peer_name}-" + path.removeprefix(prefix).replace("/", "-")
+            url = f"https://raw.githubusercontent.com/hirsel-lang/hirsel/{peer['revision']}/{path}"
+            out.append("\n" + call("http_file", name=target, urls=[url], sha256=digest))
+            sources[path] = ":" + target
+        out.append("\n" + call("filegroup", name=peer_name, copy=False, srcs=sources,
+                                visibility=["//bench/perf-canary:"]))
     wire = json.loads(reads.text(root / "bench/wire/control.json"))
-    sources = {}
-    for path, digest in wire["sha256"].items():
-        target = "wire-peer-" + path.removeprefix("bench/wire/").replace("/", "-")
-        url = f"https://raw.githubusercontent.com/hirsel-lang/hirsel/{wire['revision']}/{path}"
-        out.append("\n" + call("http_file", name=target, urls=[url], sha256=digest))
-        sources[path] = ":" + target
-    out.append("\n" + call("filegroup", name="wire-peer", copy=False, srcs=sources,
-                            visibility=["//bench/perf-canary:"]))
+    core_std = json.loads(reads.text(root / "bench/core-std/control.json"))
     arena = reads.text(root / "core/langarena/rust/crates.tsv").splitlines()
-    packages = tomllib.loads(reads.text(root / "bench/core-std/rust/Cargo.lock"))["package"]
     crates = {}
-    registry = [(p["name"], p["version"], p["checksum"]) for p in packages
-                if p.get("source") == "registry+https://github.com/rust-lang/crates.io-index"]
-    for name, version, checksum in [*(row.split("\t") for row in arena), *wire["registry"], *registry]:
+    for name, version, checksum in [*(row.split("\t") for row in arena), *wire["registry"], *core_std["registry"]]:
         key = f"{name}-{version}"
         if crates.setdefault(key, (name, version, checksum)) != (name, version, checksum):
             raise ValueError(f"perf peer lock checksums disagree for {key}")

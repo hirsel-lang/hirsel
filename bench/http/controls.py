@@ -85,6 +85,21 @@ CRATES = {
         "pool-ports/rust/linked_small.rs": "2a7fcb05edbc62d4865e9c0b84c5e2400b3e9c0ac460d5808936f56ac41b7544",
         "pool-ports/rust/trees_pool.rs": "315949c0b1b7d52b9041a335843080dbf52855bf3052f4103a6efa1a9b30c71d",
     }),
+    # Frozen core-std SOTA Rust comparator crate (bench/core-std/core_std_bench.py).
+    "core-std": ("bench/core-std/rust", {
+        "Cargo.lock": "67fcb261dc4f5a2f5eb8a667fb04b3a52fed1ed2250660ee4898426fe02b70ae",
+        "Cargo.toml": "3de5f05c1f96ab0acb0fe8686c538b55486ec19c3cb5c391f83d5022d683cce6",
+        "src/benchzstd.rs": "d7ede80612214691a62145a7afd91c79a6f073fb4ba8c6abc56871cf0b3346d5",
+        "src/bytes_codec.rs": "b1d1cb20297a795313095bc757364aa985fd5b800319dcd806257eae9839e579",
+        "src/collections.rs": "4fa46f79ba70b29fbc25c59e433ab69172eb983af5e51ab1d8a3884fd99303cd",
+        "src/compress.rs": "6764467a6c2f23c91d2e6bb75c98dce85a9e0d9a7c7e734b6c94f161b8d6bb65",
+        "src/crc.rs": "93951c2cb7bd2c115e3c51218773d7d32ffb212faf90de529e88f9bf7871dc4b",
+        "src/crc/folding.rs": "088c989ae9c817548bdd753e9814c52eff7f2805eeee7e79e5ab5044738e2d8e",
+        "src/crc32c.rs": "fbb17be8d862a820f8cbbe7af65edcbfedda1db9af7a6eea4f025fbf566165d8",
+        "src/hash_crypto.rs": "b72e20ae1dc678091444eb917333fccb2b1a328e39d899751bbeb54fa45b5a5d",
+        "src/main.rs": "6574b9b778eb7f4a342730f1dcbb21d5b88c9a83d4d99f0451a0067e71055201",
+        "src/text_parse.rs": "baae79af2af7b30acd431535f047cc82497fd3ef797cb650b2b8b17e5b3ea144",
+    }),
 }
 # Pinned files outside a crate's directory that its sources include by relative path,
 # by repository-relative path. The langarena pair is shared with the langarena peers.

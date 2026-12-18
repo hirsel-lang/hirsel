@@ -167,7 +167,7 @@ def perf_board_kits():
     rust = rustc | {"cargo": ":board-cargo", "crates": "//:perf-board-crates"}
     native.genrule(
         name = "core-std-arms",
-        srcs = common | rust,
+        srcs = common | rust | {"core-std-control": "//:core-std-peer"},
         cmd = 'python3 "$SRCDIR/prepare.py" core-std-arms "$SRCDIR" "$OUT"',
         out = "arms",
         exec_compatible_with = [_kit_budget("core-std")],

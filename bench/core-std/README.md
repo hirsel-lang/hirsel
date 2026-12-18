@@ -6,7 +6,9 @@ same corpus and the same fold over the outputs:
 
 - `hirsel/`: the Hirsel arm (`core-std-hirsel`), built `--backend llvm --release` by the pinned
   compiler.
-- `rust/`: the SOTA arm (`core-std-sota`), built with cargo from vendored crates. CRC32C and the
+- The SOTA Rust arm (`core-std-sota`) is a frozen offline control at
+  `1163d25ed7fd1151459fc48aa21dac0392a6eb7f` (pinned in `control.json` and
+  `bench/http/controls.py`), built with cargo from vendored crates. CRC32C and the
   WebSocket mask are short inline Rust, as the audit specifies.
 - `cases.json`: lists each case with its baseline, starting `iters`, target ratio, tradeoff tag
   and parity oracle.
