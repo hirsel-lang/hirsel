@@ -667,6 +667,10 @@ can request local founder placement, which also verifies its Catalog attestation
     slot floor, and take all removal scenarios and the optional host-loss scenario
     from the review. Measurements, reservations and current tenures stay outside
     the receipt. The projection neither verifies Catalog admission nor submits a command.
+    The controller looks up the receipt before projecting a supplied review and
+    observation page. A foreign binding or command on an uncommitted request returns
+    `InvalidRequest` without creating a receipt or issuing an assignment. A retry of
+    an exact committed command returns the saved verdict without projecting the page.
   - **Domain capacity.** When required by the reviewed policy, each mandatory site must
     have eligible residual capacity in its roster failure domain. Check the surviving slot
     floor after loss of any one domain by subtracting the largest domain from the total.
@@ -686,6 +690,10 @@ can request local founder placement, which also verifies its Catalog attestation
     bytes per second rounded up, queue unless already measured, service, Front and Store
     operations on the actual path. Weight each class by its observed request count.
     Saturate sums and products. Missing, stale, incomplete and saturated costs are unknown.
+    A supplied window must already be projected onto the controller boot clock.
+    Missing caller counts, a missing clock projection and missing timing are distinct
+    unavailable inputs. None provides a price. Never infer clock alignment from arrival
+    time or assume zero work from an absent report.
   - **Existing assignments.** Advice requires three consecutive complete 30-second
     windows with positive net benefit in each. Each window must save more than one third
     of the transfer, setup, expected interruption and transient duplication cost.
