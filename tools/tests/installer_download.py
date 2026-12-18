@@ -278,6 +278,11 @@ def online(driver, root, client, test):
     binary = download_binary(driver, root, client, roots)
     work = root / "isolated"
     work.mkdir()
+    if test is redirects:
+        url = f"https://github.com/hirsel-lang/hirsel/releases/download/{TAG}/{NAME}"
+        result = offline(binary, work, "published", url, str(len(BODY)), SHA)
+        assert (result.returncode, result.stdout, result.stderr) == (0, b"published\n", b""), result
+        print("published: exact GitHub archive and redirect query, no network or child exec", flush=True)
     (work / "ca.pem").write_bytes(roots)
     with socket.create_server(("127.0.0.1", 0)) as first, socket.create_server(("127.0.0.1", 0)) as other:
         def run(args, script, expected):
