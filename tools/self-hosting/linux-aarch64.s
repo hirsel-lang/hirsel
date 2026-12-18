@@ -1,6 +1,7 @@
 // Direct arguments x0..x5, results x0 and x2, status x1. x28 is the budget.
 // The immutable header range ends below 4 MiB. Keep writable state on
 // the next 64 KiB boundary even on kernels with smaller pages.
+.arch armv8-a+crypto
 .equ STATE, 0x400000
 .macro finish
     mov x1, #0
@@ -16,6 +17,27 @@
     b.ne .Lrefused
     mov x19, x16
     ldr x20, .Lconfig
+    lsr x9, x20, #62
+    cbz x9, .Lfeatures_ok
+    mrs x10, id_aa64isar0_el1
+    ubfx x10, x10, #4, #4
+    cmp x9, #1
+    cset x11, ne
+    add x11, x11, #1
+    cmp x10, x11
+    b.hs .Lfeatures_ok
+    adr x1, .Lcpu_msgs
+    sub x9, x9, #1
+1:  ldrb w2, [x1], #1
+    cbz x9, 2f
+    add x1, x1, x2
+    sub x9, x9, #1
+    b 1b
+2:  mov x0, #2
+    mov x8, #64
+    svc #0
+    b .Lrefused
+.Lfeatures_ok:
     mov x0, #0x100000
     mov x1, #0x310000
     mov x2, #3
@@ -42,7 +64,7 @@
     b .Lheaders
 .Lgrants:
     mov x9, #0x100000
-    and x10, x20, #-8
+    and x10, x20, #0x3ffffffffffffff8
     cbz x10, .Lseed
 1:  ldr x11, [x19], #8
     str x11, [x9], #8
@@ -136,9 +158,13 @@
     b .Lexit
 .Lcauses:
     .ascii "\010Overflow\011OutOfTime\006Bounds\006Unwrap\004Fail\016Fail(\"assert\")\010Capacity\010Division"
+.Lcpu_msgs:
+    .ascii "\030CpuFeature: missing aes\n"
+    .ascii "\032CpuFeature: missing pmull\n"
+    .ascii "\037CpuFeature: missing aes, pmull\n"
     .balign 8, 0
 .Lconfig:
-    // The aligned grant byte count, with program and seed flags in bits 0 and 1.
+    // Aligned grant byte count, program/seed in bits 0..1, AES/PMULL feature gate in bits 62..63.
     .quad 0
 
 // x0 = payload size, x1 = logical charge for maps. x19..x27 survive.
@@ -851,3 +877,25 @@
     mov x0, #0
     mov x1, #3
     ret
+
+.section .text.aes_round,"ax"
+    fmov d0, x0
+    ins v0.d[1], x1
+    fmov d1, x2
+    ins v1.d[1], x3
+    movi v2.16b, #0
+    aese v0.16b, v2.16b
+    cbnz x4, 1f
+    aesmc v0.16b, v0.16b
+1:  eor v0.16b, v0.16b, v1.16b
+    umov x0, v0.d[0]
+    umov x2, v0.d[1]
+    finish
+
+.section .text.clmul,"ax"
+    fmov d0, x0
+    fmov d1, x1
+    pmull v0.1q, v0.1d, v1.1d
+    umov x0, v0.d[0]
+    umov x2, v0.d[1]
+    finish

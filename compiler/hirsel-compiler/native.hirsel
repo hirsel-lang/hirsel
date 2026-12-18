@@ -139,6 +139,67 @@ fn routine(
     ))
 }
 
+const FEATURE_AES: u64 = 1
+const FEATURE_CLMUL: u64 = 2
+
+fn required_cpu_features(members: List[member.Member]) -> u64 {
+    let total = list.len(direct.runtime_names())
+    let aes_id = direct.FIRST_RUNTIME + int.narrow(total - 2)
+    let clmul_id = direct.FIRST_RUNTIME + int.narrow(total - 1)
+    let mut mask = 0u64
+    for m in members {
+        for r in m.refs {
+            if r.target == member.Runtime(aes_id) { mask = mask | FEATURE_AES }
+            if r.target == member.Runtime(clmul_id) { mask = mask | FEATURE_CLMUL }
+        }
+    }
+    mask
+}
+
+// Refuse at startup (exit 103) if required hardware AES-NI / PCLMULQDQ is absent.
+fn cpu_feature_gate(features: u64) -> Bytes {
+    let mask: u32 = (if (features & FEATURE_AES) != 0 { 0x02000000u32 } else { 0 })
+        | (if (features & FEATURE_CLMUL) != 0 { 0x00000002u32 } else { 0 })
+    let msg = if features == FEATURE_AES {
+        "CpuFeature: missing aes\n"
+    } else if features == FEATURE_CLMUL {
+        "CpuFeature: missing pclmulqdq\n"
+    } else {
+        "CpuFeature: missing aes, pclmulqdq\n"
+    }
+    let raw = string.as_bytes(msg)
+    let mut fail_body: Bytes = b"\x48\x83\xec\x30"
+    let mut off = 0u64
+    while off < list.len(raw) {
+        let mut word = 0u64
+        for j in 0u64 .. 8 {
+            if off + j < list.len(raw) {
+                word = word | (int.widen(raw[off + j]) << (j * 8))
+            }
+        }
+        list.append(mut fail_body, b"\x48\xb8")
+        list.put_word_le(mut fail_body, word)
+        if off == 0 {
+            list.append(mut fail_body, b"\x48\x89\x04\x24")
+        } else {
+            list.append(mut fail_body, b"\x48\x89\x44\x24")
+            list.push(mut fail_body, int.narrow(off))
+        }
+        off += 8
+    }
+    list.append(mut fail_body, b"\xbf\x02\x00\x00\x00\x48\x89\xe6\xba")
+    list.put_word_le(mut fail_body, int.narrow::[u64, u32](list.len(raw)))
+    list.append(mut fail_body, b"\xb8\x01\x00\x00\x00\x0f\x05\xbf\x67\x00\x00\x00\xb8\xe7\x00\x00\x00\x0f\x05")
+    let mut code: Bytes = b"\x53\xb8\x01\x00\x00\x00\x31\xc9\x0f\xa2\x5b\x81\xe1"
+    list.put_word_le(mut code, mask)
+    list.append(mut code, b"\x81\xf9")
+    list.put_word_le(mut code, mask)
+    list.append(mut code, b"\x0f\x84")
+    list.put_word_le(mut code, int.narrow::[u64, u32](list.len(fail_body)))
+    list.append(mut code, fail_body)
+    code
+}
+
 fn start(
     entry: u32,
     program: bool,
@@ -146,6 +207,7 @@ fn start(
     statics: Option[u64],
     target: member.Target,
     root_limit: Option[u64],
+    features: u64,
 ) -> Result[member.Member, String] {
     if target == member.Aarch64Linux {
         if root_limit != None { return Error("explicit root limit requires x86-64") }
@@ -153,7 +215,7 @@ fn start(
             return Error("missing AArch64 entry")
         }
         let mut code = take template
-        let config = option.unwrap(statics) + (if program { 1u64 } else { 0 }) + (if maps { 2u64 } else { 0 })
+        let config = option.unwrap(statics) + (if program { 1u64 } else { 0 }) + (if maps { 2u64 } else { 0 }) | (features << 62)
         let at = list.len(code) - 8
         list.set_word_le(mut code, at, config)
         return arm_member(START, take code, Some(member.Function(entry)), literal)
@@ -188,6 +250,9 @@ fn start(
         mut code,
         b"\x48\x83\xec\x20\x31\xc0\x48\x89\x44\x24\x08\x48\x89\x44\x24\x10\x48\x89\x44\x24\x18\xff\xc0\x48\x89\x04\x24\xbf\x0d\x00\x00\x00\x48\x89\xe6\x31\xd2\x41\xba\x08\x00\x00\x00\xb8\x0d\x00\x00\x00\x0f\x05\x48\x83\xc4\x20",
     )
+    if features != 0 {
+        list.append(mut code, cpu_feature_gate(features))
+    }
     if program {
         // Args receives the entry stack. Result[(), Exit] returns its tag in rax and status in r11.
         list.append(
@@ -391,7 +456,7 @@ fn routines(mut out: List[member.Member]) -> Result[(), String] {
     if need[18] {
         list.push(mut out, routine(direct.FIRST_RUNTIME + 18, heap_map_alloc(), None)?)
     }
-    let total = list.len(need) - 4
+    let total = list.len(need) - 6
     for i in total .. total + 2 {
         if need[i] {
             let mut item = fused_member(i == total)?
@@ -419,6 +484,28 @@ fn routines(mut out: List[member.Member]) -> Result[(), String] {
             routine(
                 direct.FIRST_RUNTIME + int.narrow(total + 3),
                 b"\x4c\x8b\x47\x08\x4c\x8b\x4e\x08\x4d\x39\xc8\x0f\x85\x42\x00\x00\x00\x48\x8b\x3f\x48\x8b\x36\x31\xc0\x4d\x85\xc0\x0f\x84\x1d\x00\x00\x00\x0f\xb6\x0f\x44\x0f\xb6\x16\x44\x31\xd1\x09\xc8\x48\x83\xc7\x01\x48\x83\xc6\x01\x49\x83\xe8\x01\xe9\xda\xff\xff\xff\x49\x89\xc0\x49\xf7\xd8\x4c\x09\xc0\x48\xc1\xe8\x3f\x48\x83\xe8\x01\x31\xd2\xc3\x31\xc0\xba\x03\x00\x00\x00\xc3",
+                None,
+            )?,
+        )
+    }
+    // aes_round(s0, s1, k0, k1, last) -> (out0, out1) via AES-NI aesenc/aesenclast.
+    if need[total + 4] {
+        list.push(
+            mut out,
+            routine(
+                direct.FIRST_RUNTIME + int.narrow(total + 4),
+                b"\x66\x48\x0f\x6e\xc7\x66\x48\x0f\x6e\xd6\x66\x0f\x6c\xc2\x66\x48\x0f\x6e\xca\x66\x48\x0f\x6e\xd1\x66\x0f\x6c\xca\x4d\x85\xc0\x0f\x85\x0a\x00\x00\x00\x66\x0f\x38\xdc\xc1\xe9\x05\x00\x00\x00\x66\x0f\x38\xdd\xc1\x66\x48\x0f\x7e\xc0\x66\x0f\x6d\xc0\x66\x49\x0f\x7e\xc3\x31\xd2\xc3",
+                None,
+            )?,
+        )
+    }
+    // clmul(x, y) -> (lo, hi) via PCLMULQDQ (branchless).
+    if need[total + 5] {
+        list.push(
+            mut out,
+            routine(
+                direct.FIRST_RUNTIME + int.narrow(total + 5),
+                b"\x66\x48\x0f\x6e\xc7\x66\x48\x0f\x6e\xce\x66\x0f\x3a\x44\xc1\x00\x66\x48\x0f\x7e\xc0\x66\x0f\x6d\xc0\x66\x49\x0f\x7e\xc3\x31\xd2\xc3",
                 None,
             )?,
         )
@@ -980,13 +1067,17 @@ fn linked_members(
         }
     }
     let mut batch = Batch(target: target, next: inputs(statics != None), shared: list.new())
+    let mut start_entry = entry
+    let mut start_program = program
     if is_test {
         if list.len(grants) != 0 {
             return Error("unused entry grant")
         }
         let wrapper = lower.test_entry(m, c, entry)?
         let id = 0xFFFFFFFEu32
-        list.push(mut members, start(id, true, maps, statics, target, c.root_limit)?)
+        start_entry = id
+        start_program = true
+        list.push(mut members, start(id, true, maps, statics, target, c.root_limit, 0)?)
         list.push(mut members, emit_member(s, mut batch, id, input(EntryWrapper, take wrapper))?)
     } else if tasks {
         if list.len(grants) != 1 || grants[0].0 != types.TASKS {
@@ -997,14 +1088,21 @@ fn linked_members(
         if list.len(grants) != 0 {
             return Error("unused entry grant")
         }
-        list.push(mut members, start(entry, program, maps, statics, target, c.root_limit)?)
+        list.push(mut members, start(entry, program, maps, statics, target, c.root_limit, 0)?)
     } else {
         let wrapper = lower.host_entry(m, c, entry, grants)?
         let id = 0xFFFFFFFEu32
-        list.push(mut members, start(id, program, maps, statics, target, c.root_limit)?)
+        start_entry = id
+        list.push(mut members, start(id, program, maps, statics, target, c.root_limit, 0)?)
         list.push(mut members, emit_member(s, mut batch, id, input(EntryWrapper, take wrapper))?)
     }
     compile_reachable(s, mut batch, m, c, entry, mut members, mut trace)?
+    if !tasks {
+        let features = required_cpu_features(members)
+        if features != 0 {
+            members[0] = start(start_entry, start_program, maps, statics, target, c.root_limit, features)?
+        }
+    }
     if tasks {
         task_routines(mut members, target)?
     } else if target == member.Aarch64Linux {
