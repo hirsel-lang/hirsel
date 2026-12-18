@@ -1,0 +1,237 @@
+fn store_tenure(
+    db: store.Db,
+    epoch: u64,
+    node: u64,
+    incarnation: u64,
+) -> fleet_kernel.survival.Tenure {
+    let id = store.identity(db)
+    let claim = result.unwrap(store.claim_of(db))
+    assert(claim.epoch == epoch && list.len(claim.holder) == 16)
+    // The Store head writes the high holder word first. ORIGIN uses the opposite order.
+    let holder = fleet_kernel.move_kernel.Id16(
+        hi: list.word_le(claim.holder, 0),
+        lo: list.word_le(claim.holder, 8),
+    )
+    fleet_kernel.survival.Tenure(
+        store_id: (id.hi, id.lo),
+        head: fleet_kernel.move_kernel.HeadPair(epoch, holder),
+        holder: fleet_kernel.survival.Target(node, incarnation),
+    )
+}
+
+fn saved_tenure(
+    control: live.Control,
+    mut db: store.Db,
+    id: store.StoreId,
+    state: fleet_kernel.move_kernel.State,
+) -> Option[fleet_kernel.survival.Tenure] waits {
+    assert(state.place_id == CLAIM_PLACE)
+    let row = live.PlaceRow(
+        kernel: clone(state),
+        head_store: Some(id),
+        scope: None,
+        pool: None,
+        room: Process,
+        affinity: None,
+        net_allowances: None,
+        core_allowances: None,
+    )
+    let written = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(control.tables.places), store.copy_env(row)),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            store.put(mut tx, e.0, CLAIM_PLACE, clone(e.1))
+        },
+    ))
+    let Committed(done) = written else {
+        fail("controller did not persist its Place and outbox")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+    assert(result.unwrap(live.settled_tenure(control, db, CLAIM_PLACE + 1)) == None)
+    result.unwrap(live.settled_tenure(control, db, CLAIM_PLACE))
+}
+
+fn issued_permit(
+    actions: List[fleet_kernel.move_kernel.Action],
+    state: fleet_kernel.move_kernel.State,
+    source: store.Claim,
+    target: u64,
+    incarnation: u64,
+    generation: u64,
+) -> store.ClaimAuth {
+    let mut found: Option[store.ClaimAuth] = None
+    for action in actions {
+        if let EmitOutbox(entry) = action {
+            let IssueClaim(node, boot, order, auth) = entry.cmd else {
+                fail("expected a claim")
+            }
+            assert(node == target && boot == incarnation && order == generation)
+            assert(found == None && entry == state.outbox[list.len(state.outbox) - 1])
+            let permit = live.head_auth(auth)
+            assert(
+                permit.class == Permit
+                    && permit.expect == Some(clone(source))
+                    && permit.expect_progress == None,
+            )
+            assert(list.len(permit.attempt) == 16)
+            assert(list.word_le(permit.attempt, 0) == auth.attempt.lo)
+            assert(list.word_le(permit.attempt, 8) == auth.attempt.hi)
+            found = Some(take permit)
+        }
+    }
+    option.unwrap(take found)
+}
+
+fn check_path_loss(tenure: fleet_kernel.survival.Tenure, generation: u64) {
+    let mut path = fleet_kernel.survival.StorePath(
+        tenure,
+        peer: tenure.holder,
+        connection: Connected(generation),
+    )
+    fleet_kernel.survival.lost(mut path, generation - 1)
+    assert(path.connection == Connected(generation) && path.tenure == tenure)
+    fleet_kernel.survival.lost(mut path, generation)
+    assert(
+        path.connection == Lost(generation) && path.tenure == tenure && path.peer == tenure.holder,
+    )
+}
+
+fn tenure_case(clock: Clock, tasks: Tasks, recovery_wins: bool) waits {
+    let bucket = s3.bucket.start(tasks, clock, claim_bucket_spec(None))
+    for node in 1u64 .. 4 {
+        result
+            .unwrap(s3.sim_node.join(bucket.network, std.net.localhost(int.narrow(8080u64 + node))))
+    }
+    let mut catalog = result
+        .unwrap(store.memory(
+        clock,
+        provide.random(47),
+        store.writer_opening(Memory, 16777216, store.default_settings()),
+    ))
+    let tables = result.unwrap(store.bind_declaration(mut catalog, Migrate, live.control_declare))
+    let settings = fleet_kernel.move_kernel.Settings(
+        max_outbox: None,
+        max_history: None,
+        barrier_window_ms: None,
+    )
+    let control = result
+        .unwrap(live.control_open(catalog, 1, take tables, settings, live.test_coordinates()))
+    let mut source = result
+        .unwrap(open_claim_writer(ClaimWriter(
+        endpoint: bucket.endpoint,
+        clock: bucket.time,
+        tasks,
+        node: 1,
+        expect: None,
+        auth: None,
+    )))
+    let cell = recovery_cell(mut source, Migrate)
+    result.unwrap(write_work(mut source, cell, 41))
+    let id = store.identity(source)
+    let old = result.unwrap(store.claim_of(source))
+    let before = store_tenure(source, 1, 1, 6)
+    let mut reader = claim_client(bucket.endpoint, bucket.time, tasks, 0)
+    let (observed, prior) = result.unwrap(live.place_head(mut reader, None, CLAIM_MS))
+    assert(observed == id && prior.pair == before.head && prior.origin == None)
+    let initial = fleet_kernel.move_kernel.init_state(CLAIM_PLACE, 1, 1, 6, prior)
+    let active = option.unwrap(saved_tenure(control, mut catalog, observed, initial))
+    assert(active == before)
+    check_path_loss(active, 12)
+    assert(result.unwrap(live.place_head(mut reader, Some(id), CLAIM_MS)) == (id, prior))
+    result.unwrap(write_work(mut source, cell, 42))
+
+    let (moving, first) = fleet_kernel.move_kernel.step(initial, RequestMove(2, 7, 11, 0))
+    assert(saved_tenure(control, mut catalog, id, moving) == None)
+    let primary = issued_permit(first, moving, old, 2, 7, 11)
+    let (pending, second) = fleet_kernel.move_kernel.step(moving, RequestRecovery(3, 8, 12, 0))
+    assert(saved_tenure(control, mut catalog, id, pending) == None)
+    let recovery = issued_permit(second, pending, old, 3, 8, 12)
+    assert(primary.attempt != recovery.attempt)
+    let (node, incarnation, loser, take win, take late) = if recovery_wins {
+        (3u64, 8u64, 2u64, take recovery, take primary)
+    } else {
+        (2u64, 7u64, 3u64, take primary, take recovery)
+    }
+    let mut successor = result
+        .unwrap(open_claim_writer(ClaimWriter(
+        endpoint: bucket.endpoint,
+        clock: bucket.time,
+        tasks,
+        node,
+        expect: Some(id),
+        auth: Some(clone(win)),
+    )))
+    let restored = recovery_cell(mut successor, Open)
+    assert(store.identity(successor) == id && read_work(successor, restored) == 42)
+    let expected = store_tenure(successor, old.epoch + 1, node, incarnation)
+    assert(expected.head.holder != before.head.holder)
+    let head = result.unwrap(store.head_view(mut reader, Some(id), CLAIM_MS))
+    let (same, actual) = result.unwrap(live.place_head(mut reader, Some(id), CLAIM_MS))
+    assert(
+        same == id
+            && actual.pair == expected.head
+            && head.claim == result.unwrap(store.claim_of(successor)),
+    )
+    let origin = option.unwrap(clone(head.origin))
+    assert(
+        origin.class == Permit
+            && origin.attempt == win.attempt
+            && origin.permit_attempt == win.attempt,
+    )
+    assert(origin.epoch == expected.head.epoch && origin.permit_epoch == expected.head.epoch)
+    let (unconfirmed, _) = fleet_kernel.move_kernel.step(pending, HeadRead(prior))
+    assert(unconfirmed == pending)
+    assert(saved_tenure(control, mut catalog, id, unconfirmed) == None)
+    let (settled, _) = fleet_kernel.move_kernel.step(unconfirmed, HeadRead(actual))
+    assert(list.len(settled.open_permits) == 0 && list.len(settled.outbox) == 0)
+    let current = option.unwrap(saved_tenure(control, mut catalog, same, settled))
+    assert(current == expected)
+    check_path_loss(current, 13)
+
+    let prior_bytes = read_claim_head(mut reader)
+    let Error(
+        store.Refusal(error: Superseded(pair, Some(record), progress), ..),
+    ) = open_claim_writer(ClaimWriter(
+        endpoint: bucket.endpoint,
+        clock: bucket.time,
+        tasks,
+        node: loser,
+        expect: Some(id),
+        auth: Some(take late),
+    )) else {
+        fail("losing permit did not return the successor head")
+    }
+    assert(pair == head.claim && clone(record) == origin && progress == head.progress)
+    match write_work(mut source, cell, 99) {
+        Error(Fenced(epoch)) => assert(epoch == old.epoch),
+        _ => fail("old writer did not return Fenced with its own epoch"),
+    }
+    let after = read_claim_head(mut reader)
+    assert(prior_bytes.tag == after.tag && prior_bytes.bytes == after.bytes)
+    assert(read_work(successor, restored) == 42)
+    result.unwrap(write_work(mut successor, restored, 43))
+    assert(read_work(successor, restored) == 43)
+    let _ = store.close(take source)
+    result.unwrap(store.close(take successor))
+    result.unwrap(store.close(take catalog))
+    let _ = take reader
+    let report = s3.bucket.finish(take bucket)
+    let mut read_head = false
+    for request in report.requests {
+        if claim_peer(report, request.request) == std.net.localhost(int.narrow(8080u64 + loser)) {
+            assert(request.method == "GET")
+            if request.key == CLAIM_HEAD {
+                read_head = true
+            }
+        }
+    }
+    assert(read_head)
+}
+
+@test
+fn store_tenure_tracks_the_winning_permit(clock: Clock, tasks: Tasks) waits {
+    tenure_case(clock, tasks, true)
+    tenure_case(clock, tasks, false)
+}
