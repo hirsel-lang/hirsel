@@ -53,7 +53,6 @@ def build(out):
     charge.write_text('#[path=' + json.dumps(str(ROOT / 'crates/hirsel-core-layout/src/charge.rs')) + ']\npub mod charge;\n')
     targets = [
         ('hirsel_core_layout', charge, '2024', [], []),
-        ('hirsel_stack', ROOT / 'crates/hirsel-stack/src/lib.rs', '2024', [], []),
         ('libc', source(VERSIONS[0]), '2021', [], []),
         ('pin_project_lite', source(VERSIONS[1]), '2018', [], []),
         ('bytes', source(VERSIONS[2]), '2021', ['std'], []),
@@ -61,7 +60,7 @@ def build(out):
         ('crossbeam_utils', source(VERSIONS[4]), '2021', ['std'], []),
         ('crossbeam_channel', source(VERSIONS[5]), '2021', ['std'], ['crossbeam_utils']),
         ('hirsel_rt_kernel', ROOT / 'crates/hirsel-rt-kernel/src/lib.rs', '2024', [], ['hirsel_core_layout', 'libc']),
-        ('hirsel_core_rt', CRATE / 'src/lib.rs', '2024', [], ['hirsel_core_layout', 'hirsel_stack', 'libc', 'hirsel_rt_kernel']),
+        ('hirsel_core_rt', CRATE / 'src/lib.rs', '2024', [], ['hirsel_core_layout', 'libc', 'hirsel_rt_kernel']),
     ]
     environment = dict(rustc=subprocess.check_output([rustc, '-vV'], text=True),
                        source_base=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),

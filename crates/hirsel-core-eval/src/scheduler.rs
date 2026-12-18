@@ -140,7 +140,7 @@ impl<'m> Fiber<'m> {
         unsafe {
             (*p).resume = Some(resume);
             (*p).locals.swap();
-            hirsel_stack::switch(&raw mut (*p).switch.driver, (*p).switch.sp);
+            task_stack::hs_switch(&raw mut (*p).switch.driver, (*p).switch.sp);
             task_stack::serve(&raw mut (*p).switch);
             (*p).locals.swap();
             (*p).reply.take()
@@ -181,7 +181,7 @@ unsafe extern "C" fn fiber_entry(first: *mut u8, _: *mut u8) -> ! {
     unsafe {
         task_body(p);
         (*p).done = true;
-        hirsel_stack::switch_abandon((*p).switch.driver)
+        task_stack::hs_switch_abandon((*p).switch.driver)
     }
 }
 
@@ -702,7 +702,7 @@ impl<'m> Machine<'m> {
         // parked; the driver reads the reply only after the switch.
         let resume = unsafe {
             (*p).reply = Some(Reply::Parked(Box::new(baton)));
-            hirsel_stack::switch(&raw mut (*p).switch.sp, (*p).switch.driver);
+            task_stack::hs_switch(&raw mut (*p).switch.sp, (*p).switch.driver);
             (*p).resume.take()
         };
         match resume.expect("the driver's resume") {

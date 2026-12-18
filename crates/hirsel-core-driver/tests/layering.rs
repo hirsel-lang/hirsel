@@ -512,7 +512,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                     | "hirsel-data"
                     | "hirsel-core-net"
                     | "hirsel-observation-format"
-                    | "hirsel-stack"
                     | "hirsel-tape-format"
             ) && kind == Kind::Production
         }

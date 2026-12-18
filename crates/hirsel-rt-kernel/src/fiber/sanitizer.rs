@@ -97,7 +97,7 @@ thread_local! {
 }
 
 /// # Safety
-/// Must be called immediately before [`crate::switch`] to `target`.
+/// Must be called immediately before `hs_switch` to `target`.
 #[inline(always)]
 pub unsafe fn asan_start_switch(target: StackBounds) -> AsanSave {
     #[cfg(feature = "sanitizer-asan")]
@@ -118,7 +118,7 @@ pub unsafe fn asan_start_switch(target: StackBounds) -> AsanSave {
 }
 
 /// # Safety
-/// Must be called immediately before [`crate::switch`] out of a dying fiber.
+/// Must be called immediately before `hs_switch` out of a dying fiber.
 #[inline(always)]
 pub unsafe fn asan_start_switch_exit(target: StackBounds) {
     #[cfg(feature = "sanitizer-asan")]
@@ -138,7 +138,7 @@ pub unsafe fn asan_start_switch_exit(target: StackBounds) {
 }
 
 /// # Safety
-/// Must be called immediately after [`crate::switch`] resumes or at fiber entry.
+/// Must be called immediately after `hs_switch` resumes or at fiber entry.
 #[inline(always)]
 pub unsafe fn asan_finish_switch(save: AsanSave) -> StackBounds {
     #[cfg(feature = "sanitizer-asan")]
@@ -159,7 +159,7 @@ pub unsafe fn asan_finish_switch(save: AsanSave) -> StackBounds {
 }
 
 /// # Safety
-/// Must be called on the caller/host stack immediately after [`crate::switch`] returns.
+/// Must be called on the caller/host stack immediately after `hs_switch` returns.
 #[inline(always)]
 pub unsafe fn asan_finish_switch_caller(save: AsanSave, caller_bounds: StackBounds) {
     #[cfg(feature = "sanitizer-asan")]
@@ -284,7 +284,7 @@ impl TsanFiber {
     }
 
     /// # Safety
-    /// `self` must be a live TSan fiber handle, called immediately before [`crate::switch`].
+    /// `self` must be a live TSan fiber handle, called immediately before `hs_switch`.
     #[inline(always)]
     pub unsafe fn switch_to(self) {
         #[cfg(feature = "sanitizer-tsan")]
@@ -407,7 +407,7 @@ impl FiberState {
     }
 
     /// # Safety
-    /// Same preconditions as [`crate::switch`]; `target_bounds` must describe
+    /// Same preconditions as `hs_switch`; `target_bounds` must describe
     /// this fiber's usable stack range.
     #[inline(always)]
     pub unsafe fn switch_in(&self, save: *mut *mut u8, to: *mut u8, target_bounds: StackBounds) {
@@ -417,7 +417,7 @@ impl FiberState {
         unsafe {
             let host_asan = asan_start_switch(target_bounds);
             self.tsan_fiber.get().switch_to();
-            crate::switch(save, to);
+            super::hs_switch(save, to);
             asan_finish_switch_caller(host_asan, self.asan_caller.get());
             caller_tsan.ensure_current();
         }
@@ -434,14 +434,14 @@ impl FiberState {
     }
 
     /// # Safety
-    /// Same preconditions as [`crate::switch`].
+    /// Same preconditions as `hs_switch`.
     #[inline(always)]
     pub unsafe fn switch_out(&self, save: *mut *mut u8, to: *mut u8) -> (StackBounds, TsanFiber) {
         // SAFETY: paired with `switch_in` on the caller stack.
         unsafe {
             let fiber_asan = asan_start_switch(self.asan_caller.get());
             self.tsan_caller.get().switch_to();
-            crate::switch(save, to);
+            super::hs_switch(save, to);
             let caller_asan = asan_finish_switch(fiber_asan);
             self.asan_caller.set(caller_asan);
             (caller_asan, self.tsan_caller.get())
@@ -449,7 +449,7 @@ impl FiberState {
     }
 
     /// # Safety
-    /// Same preconditions as [`crate::switch`]; the fiber must never be resumed.
+    /// Same preconditions as `hs_switch`; the fiber must never be resumed.
     #[inline(always)]
     pub unsafe fn switch_exit(&self, save: *mut *mut u8, to: *mut u8) {
         let asan = self.asan_caller.get();
@@ -459,12 +459,12 @@ impl FiberState {
         unsafe {
             asan_start_switch_exit(asan);
             tsan.switch_to();
-            crate::switch(save, to);
+            super::hs_switch(save, to);
         }
     }
 
     /// # Safety
-    /// Same preconditions as [`crate::switch_abandon`].
+    /// Same preconditions as `hs_switch_abandon`.
     #[inline(always)]
     pub unsafe fn switch_abandon(&self, to: *mut u8) -> ! {
         let asan = self.asan_caller.get();
@@ -473,7 +473,7 @@ impl FiberState {
         unsafe {
             asan_start_switch_exit(asan);
             tsan.switch_to();
-            crate::switch_abandon(to)
+            super::hs_switch_abandon(to)
         }
     }
 }

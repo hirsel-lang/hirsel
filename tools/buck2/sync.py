@@ -377,6 +377,9 @@ def first_party(meta: dict, resolution: Resolution) -> str:
         'load("//tools/buck2:store_crash.bzl", "hirsel_store_crash")\n',
     ]
     out.append(apple_metadata_gate(READS, starlark))
+    out.append("\n" + call("cxx_library", name="native-stack", preferred_linkage="static",
+                            srcs=Raw('select({"prelude//cpu:arm64": ["crates/hirsel-core-layout/src/stack/aarch64.S"], '
+                                     '"prelude//cpu:x86_64": ["crates/hirsel-core-layout/src/stack/x86_64.S"]})')))
     out.append("\n" + call("cxx_library", name="hirsel-abort-renderer",
                             srcs=["tools/native-toolchain/wasm32/rt/abort.c"],
                             compiler_flags=["-std=c11", "-ffreestanding", "-Oz", "-ffunction-sections",
@@ -690,7 +693,7 @@ def check_production_features(buck: str, policy: dict, strict: bool = False, pla
             if name in seen:
                 continue
             seen.add(name)
-            if name == "hirsel-abort-renderer":
+            if name in {"hirsel-abort-renderer", "native-stack"}:
                 continue
             if name not in rules:
                 raise SystemExit(f"production feature audit has no first-party target: {name}")

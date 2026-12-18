@@ -44,7 +44,10 @@ def executable_target_prefix(package):
 
 def native_deps(package, features):
     dep, feature = EXTRA_NATIVE_DEPS.get(package, (None, None))
-    return [dep] if dep and (feature is None or feature in features) else []
+    deps = [dep] if dep and (feature is None or feature in features) else []
+    if package == 'hirsel-core-layout' and 'native-stack' in features:
+        deps.append('//:native-stack')
+    return deps
 
 
 class PlatformValue:

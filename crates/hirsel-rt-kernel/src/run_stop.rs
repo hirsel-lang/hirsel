@@ -214,14 +214,14 @@ pub fn raise(stop: Stop) -> ! {
                 end.notify();
             }
             // SAFETY: `idle_ptr` points to the worker's saved host stack slot
-            // written by `hirsel_stack::switch` when entering this fiber.
+            // written by `hs_switch` when entering this fiber.
             unsafe {
                 let target = *idle_ptr;
                 if !target.is_null() {
                     let (asan, tsan) = slot.get_idle_sanitizer();
-                    hirsel_stack::sanitizer::asan_start_switch_exit(asan);
+                    crate::fiber::sanitizer::asan_start_switch_exit(asan);
                     tsan.switch_to();
-                    hirsel_stack::switch_abandon(target);
+                    crate::fiber::hs_switch_abandon(target);
                 }
             }
         }
@@ -245,9 +245,9 @@ pub fn leave_on_ended() -> ! {
                 let target = *idle_ptr;
                 if !target.is_null() {
                     let (asan, tsan) = slot.get_idle_sanitizer();
-                    hirsel_stack::sanitizer::asan_start_switch_exit(asan);
+                    crate::fiber::sanitizer::asan_start_switch_exit(asan);
                     tsan.switch_to();
-                    hirsel_stack::switch_abandon(target);
+                    crate::fiber::hs_switch_abandon(target);
                 }
             }
         }

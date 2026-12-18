@@ -29,7 +29,7 @@ pub struct WorkerFaultSlot {
     tid: AtomicUsize,
     guard: Guard,
     /// Pointer to the worker's `idle: *mut u8` stack pointer slot saved by
-    /// `hirsel_stack::switch`. Null when not running a recoverable fiber.
+    /// `hs_switch`. Null when not running a recoverable fiber.
     idle_ptr: AtomicPtr<*mut u8>,
     /// Sanitizer fiber metadata for returning to `idle_ptr` on abort/stop.
     idle_asan_bottom: AtomicPtr<u8>,
@@ -80,15 +80,15 @@ impl WorkerFaultSlot {
     pub fn get_idle_sanitizer(
         &self,
     ) -> (
-        hirsel_stack::sanitizer::StackBounds,
-        hirsel_stack::sanitizer::TsanFiber,
+        crate::fiber::sanitizer::StackBounds,
+        crate::fiber::sanitizer::TsanFiber,
     ) {
         let bottom = self.idle_asan_bottom.load(Ordering::Relaxed);
         let size = self.idle_asan_size.load(Ordering::Relaxed);
         let tsan = self.idle_tsan_fiber.load(Ordering::Relaxed);
         (
-            hirsel_stack::sanitizer::StackBounds::from_raw(bottom, size),
-            hirsel_stack::sanitizer::TsanFiber::from_raw(tsan),
+            crate::fiber::sanitizer::StackBounds::from_raw(bottom, size),
+            crate::fiber::sanitizer::TsanFiber::from_raw(tsan),
         )
     }
 }
@@ -360,8 +360,8 @@ pub unsafe fn set_idle_ptr(idle: *const *mut u8) -> *mut *mut u8 {
 pub(crate) struct SuspendedFault {
     guard: ((usize, usize, usize), StackKind),
     idle_ptr: *mut *mut u8,
-    idle_asan: hirsel_stack::sanitizer::StackBounds,
-    idle_tsan: hirsel_stack::sanitizer::TsanFiber,
+    idle_asan: crate::fiber::sanitizer::StackBounds,
+    idle_tsan: crate::fiber::sanitizer::TsanFiber,
 }
 
 impl SuspendedFault {
@@ -369,8 +369,8 @@ impl SuspendedFault {
         Self {
             guard: ((0, 0, 0), StackKind::None),
             idle_ptr: ptr::null_mut(),
-            idle_asan: hirsel_stack::sanitizer::StackBounds::EMPTY,
-            idle_tsan: hirsel_stack::sanitizer::TsanFiber::NULL,
+            idle_asan: crate::fiber::sanitizer::StackBounds::EMPTY,
+            idle_tsan: crate::fiber::sanitizer::TsanFiber::NULL,
         }
     }
 
@@ -389,8 +389,8 @@ impl SuspendedFault {
         let idle_ptr = slot.idle_ptr();
         let (idle_asan, idle_tsan) = if idle_ptr.is_null() {
             (
-                hirsel_stack::sanitizer::StackBounds::EMPTY,
-                hirsel_stack::sanitizer::TsanFiber::NULL,
+                crate::fiber::sanitizer::StackBounds::EMPTY,
+                crate::fiber::sanitizer::TsanFiber::NULL,
             )
         } else {
             slot.get_idle_sanitizer()
@@ -447,8 +447,8 @@ impl SuspendedFault {
 /// # Safety
 /// Both handles describe the saved host stack through the return switch.
 pub unsafe fn set_idle_sanitizer(
-    asan: hirsel_stack::sanitizer::StackBounds,
-    tsan: hirsel_stack::sanitizer::TsanFiber,
+    asan: crate::fiber::sanitizer::StackBounds,
+    tsan: crate::fiber::sanitizer::TsanFiber,
 ) {
     if let Some(slot) = current_slot() {
         let (bottom, size) = asan.into_raw();

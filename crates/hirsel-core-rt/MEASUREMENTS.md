@@ -115,7 +115,7 @@ Local admission, refund and scope entry use the task-local table. Growth admits 
 
 `hirsel_core_arc_shared(node)`, `hirsel_core_arc_released(last)` and `hirsel_core_arc_unwrapped(unique)` are the completion hooks LLVM needed, on main since22ef2b37. This slice adds `hirsel_core_arc_initialized()` and moves these memory ABI declarations into abi.rs/the base header. It has no status, allocation, admission or count mutation. Event codes NEW/SHARE/RELEASE/UNWRAP are frozen in abi_layout.rs and the C header. Rc uses ordinary u64 initialization/counts; Arc initializes aligned atomic u64 to 1 before publication, shares with checked relaxed CAS, releases with release decrement/acquire fence at zero, and tests uniqueness with acquire. The scheduler event turn covers inline count and hook; release publishes before last-release glue/refunds.
 
-Evidence: `task-local-compact-cost/` in the core-memory-900 evidence archive; reference `MEASUREMENTS.md` from core-tasks-provider-907. Reproduce with measure-tasks.py --models core --workloads spawn roundtrip pipeline. Optional memcheck acceptance builds and Rust tests register alternate stacks via the isolated Valgrind helpers moved to hirsel-stack; normal archives add no registration instructions.
+Evidence: `task-local-compact-cost/` in the core-memory-900 evidence archive; reference `MEASUREMENTS.md` from core-tasks-provider-907. Reproduce with measure-tasks.py --models core --workloads spawn roundtrip pipeline. Optional memcheck acceptance builds and Rust tests register alternate stacks via the kernel’s Valgrind helpers; normal archives add no registration instructions.
 
 ## Allocating bounds and emitted growth
 

@@ -87,23 +87,27 @@ impl UnitStack {
         unsafe { self.0.as_ref().fault.get() }
     }
 
-    pub(crate) fn sanitizer_bounds(&self) -> hirsel_stack::sanitizer::StackBounds {
+    pub(crate) fn sanitizer_bounds(&self) -> crate::fiber::sanitizer::StackBounds {
         let guard = crate::extent::page_bytes();
         // SAFETY: `guard` lies within this unit stack's mapping.
         let bottom = unsafe { self.base().add(guard) };
-        hirsel_stack::sanitizer::StackBounds::from_raw(bottom, self.len() - guard - HEADER_BYTES)
+        crate::fiber::sanitizer::StackBounds::from_raw(bottom, self.len() - guard - HEADER_BYTES)
     }
 
     /// Write an initial entry frame at the top of this unit stack and return its `sp`.
     /// # Safety
     /// The caller exclusively owns this idle stack.
-    pub(crate) unsafe fn prepare_frame(&self, entry: hirsel_stack::Entry, arg: *mut u8) -> *mut u8 {
-        let words = hirsel_stack::initial_frame(entry, arg, std::ptr::null_mut());
+    pub(crate) unsafe fn prepare_frame(
+        &self,
+        entry: hirsel_core_layout::stack::Entry,
+        arg: *mut u8,
+    ) -> *mut u8 {
+        let words = hirsel_core_layout::stack::initial_frame(entry, arg, std::ptr::null_mut());
         // SAFETY: the top of the unit stack is 16-aligned and writable.
         unsafe {
             *self.saved_fault() = crate::worker_fault::SuspendedFault::empty();
             let (bottom, size) = self.sanitizer_bounds().into_raw();
-            hirsel_stack::sanitizer::asan_unpoison(bottom, size);
+            crate::fiber::sanitizer::asan_unpoison(bottom, size);
             let start = self.0.as_ptr().cast::<u8>().sub(size_of_val(&words));
             std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), start, size_of_val(&words));
             start

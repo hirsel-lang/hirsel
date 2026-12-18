@@ -55,7 +55,7 @@ pub(crate) fn is_hardware_fault(signal: libc::c_int, info: *const libc::siginfo_
 ///
 /// # Safety
 /// `context` is the live `ucontext_t` passed by the kernel, and `resume_sp`
-/// points at a live frame saved by `hirsel_stack::switch`.
+/// points at a live frame saved by `hs_switch`.
 pub(crate) unsafe fn rewrite_ucontext(
     context: *mut libc::c_void,
     resume_sp: usize,

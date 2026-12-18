@@ -54,7 +54,10 @@ fn runtime_crate_paths_and_their_monomorphized_callers_are_runtime() {
         "<hirsel_rt_host::net::shared::Set>::settle_served",
         "hirsel_rt_contained::run",
         "hirsel_core_rt::process::run_plain",
-        "hirsel_stack::switch",
+        "hs_switch",
+        "hs_switch_abandon",
+        "hs_resume_saved",
+        "hs_fiber_start",
         "std::thread::spawn::<hirsel_rt_kernel::units::launch>",
         "_RNvMs_NtNtCs1mv9RgaWlfk_17hirsel_rt_reactor7reactor5uringNtB4_5Uring4wait",
     ] {

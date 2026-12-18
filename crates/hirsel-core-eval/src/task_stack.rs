@@ -5,6 +5,11 @@ use super::RunStop;
 use std::cell::Cell;
 use std::ptr::NonNull;
 
+unsafe extern "C" {
+    pub(super) fn hs_switch(save: *mut *mut u8, to: *mut u8);
+    pub(super) fn hs_switch_abandon(to: *mut u8) -> !;
+}
+
 pub(super) const RED: usize = 64 << 10;
 const GRAIN: usize = 16 << 10;
 pub(super) const RESERVE: usize = hirsel_core_layout::stack::RESERVATION as usize;
@@ -54,7 +59,7 @@ pub(super) fn on_host<R>(f: impl FnOnce() -> R) -> R {
             NonNull<dyn FnMut() + '_>,
             NonNull<dyn FnMut()>,
         >(call));
-        hirsel_stack::switch(&raw mut (*s).sp, (*s).driver);
+        hs_switch(&raw mut (*s).sp, (*s).driver);
     }
     match out.expect("the host ran the call") {
         Ok(r) => r,
@@ -77,7 +82,7 @@ pub(super) unsafe fn serve(s: *mut Switch) {
             call.as_mut()();
             COMMITTED.set(committed);
             CURRENT.set(current);
-            hirsel_stack::switch(&raw mut (*s).driver, (*s).sp);
+            hs_switch(&raw mut (*s).driver, (*s).sp);
         }
     }
 }
@@ -170,8 +175,12 @@ impl Stack {
     ///
     /// # Safety
     /// The stack is fresh, and `first` outlives the fiber.
-    pub(super) unsafe fn prepare(&self, entry: hirsel_stack::Entry, first: *mut u8) -> *mut u8 {
-        let words = hirsel_stack::initial_frame(entry, first, std::ptr::null_mut());
+    pub(super) unsafe fn prepare(
+        &self,
+        entry: hirsel_core_layout::stack::Entry,
+        first: *mut u8,
+    ) -> *mut u8 {
+        let words = hirsel_core_layout::stack::initial_frame(entry, first, std::ptr::null_mut());
         // A 16-byte gap below the top keeps the frame's stack pointer 16-aligned.
         let start = self.top() - 16 - size_of_val(&words);
         let start = std::ptr::with_exposed_provenance_mut::<u8>(start);

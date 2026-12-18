@@ -336,13 +336,13 @@ fn is_hardware_fault(signal: libc::c_int, info: *const libc::siginfo_t) -> bool 
 }
 
 /// Rewrite the interrupted `ucontext` so returning from the signal handler
-/// resumes at `hirsel_stack::resume_saved` on the worker's own host stack.
+/// resumes at `hs_resume_saved` on the worker's own host stack.
 ///
 /// # Safety
 /// `context` is the live `ucontext_t` passed by the kernel, and `resume_sp`
-/// points at a live frame saved by `hirsel_stack::switch`.
+/// points at a live frame saved by `hs_switch`.
 unsafe fn rewrite_ucontext(context: *mut libc::c_void, resume_sp: usize) -> bool {
-    let resume_pc = hirsel_stack::resume_saved as *const () as usize;
+    let resume_pc = super::hs_resume_saved as *const () as usize;
     // SAFETY: delegated to the host-seam ucontext helper.
     unsafe { crate::host::fault::rewrite_ucontext(context, resume_sp, resume_pc) }
 }

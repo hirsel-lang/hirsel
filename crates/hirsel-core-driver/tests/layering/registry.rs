@@ -30,7 +30,6 @@ pub(super) enum Class {
 
 pub(super) const CRATES: &[(&str, Class)] = &[
     ("hirsel-guard", Class::LeafUtility),
-    ("hirsel-stack", Class::LeafUtility),
     ("hirsel-http", Class::LeafUtility),
     ("hirsel-client", Class::LeafUtility),
     ("hirsel-zstd", Class::LeafUtility),

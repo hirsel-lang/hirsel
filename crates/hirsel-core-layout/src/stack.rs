@@ -13,3 +13,8 @@ pub const fn admits_reservation(bytes: u64, page: u64) -> bool {
 }
 
 const _: () = assert!(RESERVATION >= RESERVATION_FLOOR);
+
+#[cfg(feature = "native-stack")]
+mod frame;
+#[cfg(feature = "native-stack")]
+pub use frame::{Entry, initial_frame};

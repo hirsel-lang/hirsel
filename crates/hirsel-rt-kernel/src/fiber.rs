@@ -26,7 +26,17 @@ use std::{
 
 #[path = "fiber_fault.rs"]
 mod fault;
+pub mod sanitizer;
 pub mod stock;
+#[cfg(any(test, feature = "unit-check", feature = "memcheck"))]
+pub(crate) mod valgrind;
+
+unsafe extern "C" {
+    fn hs_switch(save: *mut *mut u8, to: *mut u8);
+    pub(crate) fn hs_switch_abandon(to: *mut u8) -> !;
+    fn hs_resume_saved() -> !;
+}
+
 pub use fault::arm_code;
 #[cfg(feature = "unit-check")]
 pub use fault::fault as check_fault;
@@ -235,7 +245,7 @@ impl Stack {
                 len,
                 guard_end: raw.addr() + page_bytes,
                 #[cfg(any(test, feature = "unit-check", feature = "memcheck"))]
-                valgrind: hirsel_stack::stack_register(
+                valgrind: valgrind::stack_register(
                     raw.cast::<u8>().add(page_bytes),
                     raw.cast::<u8>().add(len),
                 ),
@@ -247,11 +257,11 @@ impl Stack {
         (self.base.as_ptr().addr(), self.guard_end, self.top())
     }
 
-    pub fn sanitizer_bounds(&self) -> hirsel_stack::sanitizer::StackBounds {
+    pub fn sanitizer_bounds(&self) -> sanitizer::StackBounds {
         let guard = self.guard_bytes();
         // SAFETY: `guard` lies within this stack's mapping.
         let bottom = unsafe { self.base.as_ptr().add(guard) };
-        hirsel_stack::sanitizer::StackBounds::from_raw(bottom, self.len - guard - HEADER)
+        sanitizer::StackBounds::from_raw(bottom, self.len - guard - HEADER)
     }
 
     /// True when an `mprotect` growth failure retired this stack (EMB-3). A
@@ -278,7 +288,7 @@ impl Stack {
             previous: *mut u8,
             bounds: (usize, usize, usize),
             previous_guard: ((usize, usize, usize), StackKind),
-            sanitizer: hirsel_stack::sanitizer::FiberState,
+            sanitizer: sanitizer::FiberState,
             result: std::mem::MaybeUninit<T>,
         }
         unsafe extern "C" fn invoke<T, F: FnOnce() -> T>(first: *mut u8, _: *mut u8) -> ! {
@@ -304,7 +314,7 @@ impl Stack {
         // The switch saves registers on the caller's stack, which may cross
         // its commit edge: keep the caller's guard until `invoke` runs.
         let previous_guard = guarded_full();
-        let sanitizer = hirsel_stack::sanitizer::FiberState::new();
+        let sanitizer = sanitizer::FiberState::new();
         // SAFETY: freshly created fiber state has no active TSan fiber.
         unsafe { sanitizer.reset() };
         let mut frame = Frame {
@@ -336,15 +346,15 @@ impl Stack {
     /// Stack is idle, entry never returns, and its operands remain live until completion.
     pub unsafe fn prepare(
         &self,
-        entry: hirsel_stack::Entry,
+        entry: hirsel_core_layout::stack::Entry,
         first: *mut u8,
         second: *mut u8,
     ) -> *mut u8 {
-        let words = hirsel_stack::initial_frame(entry, first, second);
+        let words = hirsel_core_layout::stack::initial_frame(entry, first, second);
         // SAFETY: 16-aligned top and sufficient space for this architecture's frame.
         unsafe {
             let (bottom, size) = self.sanitizer_bounds().into_raw();
-            hirsel_stack::sanitizer::asan_unpoison(bottom, size);
+            sanitizer::asan_unpoison(bottom, size);
             let start = self
                 .base
                 .as_ptr()
@@ -371,7 +381,7 @@ impl Stack {
             let low = (*low_word(top)).max(sp.addr().saturating_sub(128));
             let ptr = std::ptr::with_exposed_provenance_mut::<u8>(low);
             let len = top - HEADER - low;
-            hirsel_stack::sanitizer::asan_unpoison(ptr, len);
+            sanitizer::asan_unpoison(ptr, len);
             std::ptr::write_bytes(ptr, 0xA5, len);
         }
     }
@@ -468,7 +478,7 @@ fn release(guard_end: usize, top: usize, committed: usize) -> Result<(), Stop> {
 impl Drop for Stack {
     fn drop(&mut self) {
         #[cfg(any(test, feature = "unit-check", feature = "memcheck"))]
-        hirsel_stack::stack_deregister(self.valgrind);
+        valgrind::stack_deregister(self.valgrind);
         // SAFETY: the scheduler unmaps only a stack whose fiber ended permanently.
         if unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) } != 0 {
             // A drop cannot leave the fiber; record the leaked reservation.

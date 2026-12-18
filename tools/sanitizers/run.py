@@ -463,7 +463,7 @@ SUITES: tuple[Suite, ...] = (
         ),
         exclusions=(
             Exclusion("region_tests::region_cache_retires_backing_after_two_smaller_uses", "miri-combinatorial-timeout", "Allocates and memsets 8 MiB region chunks across 11 iterations under Miri; covered by ASan+LSan and TSan."),
-            Exclusion("hirsel-stack/fiber/units/tasks/io_uring/tls/contained", "fiber-asm-syscall-ffi", "Naked assembly stack switches, sigaction/mprotect fault handlers, io_uring, ring/wasmtime FFI are unsupported by Miri."),
+            Exclusion("fiber/units/tasks/io_uring/tls/contained", "fiber-asm-syscall-ffi", "Assembly stack switches, sigaction/mprotect fault handlers, io_uring, ring/wasmtime FFI are unsupported by Miri."),
         ),
     ),
     Suite(

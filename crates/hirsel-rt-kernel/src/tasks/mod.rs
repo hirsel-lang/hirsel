@@ -205,7 +205,7 @@ pub struct Task {
     /// worker custody (PACK-14). Must be last so it drops after frame/result cleanup.
     pub code_pins: Vec<(u64, crate::code::CodePin)>,
     pub _recipe_pins: Box<[crate::code::ExecutionPin]>,
-    pub sanitizer: hirsel_stack::sanitizer::FiberState,
+    pub sanitizer: crate::fiber::sanitizer::FiberState,
 }
 /// A host timer with arm 0 is idle: the heap numbers arms from 1.
 enum WaitTimer {

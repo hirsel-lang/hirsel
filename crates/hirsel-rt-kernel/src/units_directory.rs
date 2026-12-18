@@ -635,7 +635,7 @@ impl Unit {
             note: Default::default(),
             #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
             observations: Default::default(),
-            sanitizer: hirsel_stack::sanitizer::FiberState::new(),
+            sanitizer: crate::fiber::sanitizer::FiberState::new(),
         }
     }
 }

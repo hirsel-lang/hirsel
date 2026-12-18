@@ -88,7 +88,7 @@ unsafe fn spawn_committed(
             cursor: 0,
             code_pins: Vec::new(),
             _recipe_pins: layout.pin_recipes(&*context, body),
-            sanitizer: hirsel_stack::sanitizer::FiberState::new(),
+            sanitizer: crate::fiber::sanitizer::FiberState::new(),
         });
         // The scheduler's published task now owns the allocation until retire.
         std::mem::forget(storage);

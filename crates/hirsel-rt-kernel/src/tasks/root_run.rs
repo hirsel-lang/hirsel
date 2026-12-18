@@ -440,7 +440,7 @@ unsafe fn dispatch_root<const VACATE: bool>(
         cursor: 0,
         code_pins: continuation.code_pins,
         _recipe_pins: Box::default(),
-        sanitizer: hirsel_stack::sanitizer::FiberState::new(),
+        sanitizer: crate::fiber::sanitizer::FiberState::new(),
     };
     let pointer = &raw mut root;
     root.running.context = context;

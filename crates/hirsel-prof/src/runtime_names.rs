@@ -41,7 +41,7 @@ pub(crate) fn is_runtime(raw: &str) -> bool {
     let name = addr2line::demangle_auto(Cow::Borrowed(raw), None);
     if !name.contains("::") {
         // Unmangled exported ABI entry points live in the runtime.
-        return name.starts_with("hirsel_");
+        return name.starts_with("hirsel_") || crate::image::fiber_boundary(&name);
     }
     // Rust can place a monomorphized runtime instantiation in std or alloc.
     name.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | ':'))

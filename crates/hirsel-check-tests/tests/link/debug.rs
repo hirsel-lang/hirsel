@@ -323,15 +323,16 @@ fn native_fiber_boundary_has_no_caller() {
         object::Architecture::Aarch64 => (Register(31), Register(30)),
         arch => panic!("unsupported test host {arch:?}"),
     };
-    for marker in ["fiber_start", "switch"] {
+    for marker in [
+        "hs_fiber_start",
+        "hs_switch",
+        "hs_switch_abandon",
+        "hs_resume_saved",
+    ] {
         let function = elf
-            .symbols()
-            .find(|s| {
-                s.kind() == object::SymbolKind::Text
-                    && s.name()
-                        .is_ok_and(|name| name.contains("hirsel_stack") && name.contains(marker))
-            })
+            .symbol_by_name(marker)
             .unwrap_or_else(|| panic!("missing {marker}"));
+        assert_eq!(function.kind(), object::SymbolKind::Text);
         let fde = eh
             .fde_for_address(&base, function.address(), EhFrame::cie_from_offset)
             .unwrap();

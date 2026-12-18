@@ -58,12 +58,10 @@ def build(out, env):
     charge_root.write_text('#[path = ' + json.dumps(str(ROOT/'crates/hirsel-core-layout/src/charge.rs')) + ']\npub mod charge;\n')
     layout = ['--extern', f'hirsel_core_layout={libs}/libhirsel_core_layout.rlib']
     libc = ['--extern', f'libc={libs}/liblibc.rlib']
-    runtime_deps = [*layout, *libc, '--extern', f'hirsel_stack={libs}/libhirsel_stack.rlib',
-                    '--extern', f'hirsel_rt_kernel={libs}/libhirsel_rt_kernel.rlib']
+    runtime_deps = [*layout, *libc, '--extern', f'hirsel_rt_kernel={libs}/libhirsel_rt_kernel.rlib']
     targets = [
         ('hirsel_core_layout', charge_root, '2024', []),
         ('libc', source('libc-0.2.190'), '2021', []),
-        ('hirsel_stack', ROOT/'crates/hirsel-stack/src/lib.rs', '2024', []),
         ('bumpalo', source('bumpalo-3.20.3'), '2021', []),
         ('libmimalloc_sys', source('libmimalloc-sys-0.1.49'), '2018', ['-l', 'dylib=mimalloc']),
         ('mimalloc', source('mimalloc-0.1.52'), '2018', ['--extern', f'libmimalloc_sys={libs}/liblibmimalloc_sys.rlib']),
@@ -117,7 +115,7 @@ def abi_smoke(out, env):
         extra = [] if allocator == 'system' else ['--cfg', 'feature="mimalloc"', '--extern', f'libmimalloc_sys={out}/lib/liblibmimalloc_sys.rlib']
         commands = [
             ['taskset','-c','16',rustc,str(CRATE/'src/lib.rs'),'--crate-name','hirsel_core_rt',
-             '--crate-type','staticlib','--edition=2024',*FLAGS,*extra,'--extern',f'hirsel_stack={out}/lib/libhirsel_stack.rlib','--extern',f'libc={out}/lib/liblibc.rlib','--extern',
+             '--crate-type','staticlib','--edition=2024',*FLAGS,*extra,'--extern',f'libc={out}/lib/liblibc.rlib','--extern',
              f'hirsel_core_layout={out}/lib/libhirsel_core_layout.rlib','--extern',
              f'hirsel_rt_kernel={out}/lib/libhirsel_rt_kernel.rlib','-L',f'dependency={out}/lib','-o',str(archive)],
             ['taskset','-c','16','cc','-std=c11','-O3','-Wall','-Wextra','-Werror','-pedantic',

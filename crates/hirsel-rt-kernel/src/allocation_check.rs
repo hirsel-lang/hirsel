@@ -1,5 +1,5 @@
 use crate::block::own_prefix;
-use hirsel_stack::valgrind_request;
+use crate::fiber::valgrind::valgrind_request;
 use std::ptr::NonNull;
 
 fn start(pointer: NonNull<u8>, kind: u8) -> usize {

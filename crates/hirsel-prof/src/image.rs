@@ -742,8 +742,10 @@ pub(crate) fn host_fiber_invocation(name: &str) -> bool {
 }
 
 pub(crate) fn fiber_boundary(name: &str) -> bool {
-    let name = addr2line::demangle_auto(Cow::Borrowed(name), None);
-    name.contains("hirsel_stack::fiber_start") || name.contains("hirsel_stack::switch")
+    matches!(
+        name,
+        "hs_fiber_start" | "hs_switch" | "hs_switch_abandon" | "hs_resume_saved"
+    )
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]

@@ -270,7 +270,7 @@ fn discarding_below_a_parked_stack_keeps_its_live_frames() {
         saved: *mut u8,
         caller: *mut u8,
         bottom: *mut u8,
-        sanitizer: hirsel_stack::sanitizer::FiberState,
+        sanitizer: hirsel_rt_kernel::fiber::sanitizer::FiberState,
         result: u64,
     }
     unsafe extern "C" fn body(first: *mut u8, _: *mut u8) -> ! {
@@ -301,7 +301,7 @@ fn discarding_below_a_parked_stack_keeps_its_live_frames() {
             .as_ptr()
             .add(stack.mapping().1 - hirsel_rt_kernel::fiber::COMMIT)
     };
-    let sanitizer = hirsel_stack::sanitizer::FiberState::new();
+    let sanitizer = hirsel_rt_kernel::fiber::sanitizer::FiberState::new();
     // SAFETY: fresh fiber state has no active TSan fiber.
     unsafe { sanitizer.reset() };
     let mut state = Parked {
@@ -359,7 +359,7 @@ fn commit_edge_call_child() {
     struct Edge {
         callee: *const hirsel_rt_kernel::fiber::Stack,
         caller: *mut u8,
-        sanitizer: hirsel_stack::sanitizer::FiberState,
+        sanitizer: hirsel_rt_kernel::fiber::sanitizer::FiberState,
         result: u64,
     }
     unsafe extern "C" fn body(first: *mut u8, _: *mut u8) -> ! {
@@ -376,7 +376,7 @@ fn commit_edge_call_child() {
     for offset in (0..16 << 10).step_by(16) {
         let caller = hirsel_rt_kernel::fiber::Stack::new();
         let callee = hirsel_rt_kernel::fiber::Stack::new();
-        let sanitizer = hirsel_stack::sanitizer::FiberState::new();
+        let sanitizer = hirsel_rt_kernel::fiber::sanitizer::FiberState::new();
         // SAFETY: fresh fiber state has no active TSan fiber.
         unsafe { sanitizer.reset() };
         let mut edge = Edge {
@@ -385,7 +385,11 @@ fn commit_edge_call_child() {
             sanitizer,
             result: 0,
         };
-        let words = hirsel_stack::initial_frame(body, (&raw mut edge).cast(), std::ptr::null_mut());
+        let words = hirsel_core_layout::stack::initial_frame(
+            body,
+            (&raw mut edge).cast(),
+            std::ptr::null_mut(),
+        );
         let edge_address = caller.top() - hirsel_rt_kernel::fiber::COMMIT;
         // SAFETY: the frame lies in the caller's writable part, 16-aligned.
         // Only one stack runs at a time, and the body switches back once.

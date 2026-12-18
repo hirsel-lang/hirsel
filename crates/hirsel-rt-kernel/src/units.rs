@@ -245,7 +245,7 @@ pub struct Unit {
     note: note::Marks,
     #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
     pub(crate) observations: crate::peak::Stack,
-    pub(super) sanitizer: hirsel_stack::sanitizer::FiberState,
+    pub(super) sanitizer: crate::fiber::sanitizer::FiberState,
 }
 // PACK-18: the plan charges every Unit this record, parked or not. Test,
 // observation and sanitizer builds add their own fields to it.
