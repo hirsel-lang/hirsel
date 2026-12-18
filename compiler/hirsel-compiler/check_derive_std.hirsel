@@ -462,14 +462,15 @@ fn reaches_itself(graph: List[(String, List[String])], name: String) -> bool {
 }
 
 // The derived codec source of unit `u`'s codec declarations.
-fn standard_codecs(m: source.syntax.Module, u: u32) -> String {
+fn standard_codecs(m: source.syntax.Module, u: u32, reached: Map[String, bool]) -> String {
     let mut out = string.new()
     let graph = codec_graph(m, u)
+    let core = m.units[int.widen(u)].package == CORE_PACKAGE
     for r in 0u64 .. list.len(m.records) {
         let rec = m.records[r]
         if rec.unit != u || rec.generics.len != 0 || rec.via != None || !declares(m, rec.bounds, "codec") { continue }
         let name = token_text(m, rec.name)
-        if reaches_itself(graph, name) { continue }
+        if core && option.is_none(map.get(reached, name)) || reaches_itself(graph, name) { continue }
         let path = definition_path(m, u, name)
         record_codec(m, mut out, r, name, path)
     }
@@ -479,15 +480,126 @@ fn standard_codecs(m: source.syntax.Module, u: u32) -> String {
             || sum.untagged != source.syntax.NO_TOKEN || sum.variants.len == 0
             || !declares(m, sum.bounds, "codec") { continue }
         let name = token_text(m, sum.name)
-        if reaches_itself(graph, name) { continue }
+        if core && option.is_none(map.get(reached, name)) || reaches_itself(graph, name) { continue }
         let path = definition_path(m, u, name)
         sum_codec(m, mut out, s, name, path)
     }
     out
 }
 
+// Every type name, local or qualified, that type `id` spells.
+fn spelled_types(m: source.syntax.Module, id: source.syntax.TypeId, mut into: List[String]) {
+    match source.syntax.type_expr_of(m, id) {
+        Named(name: t, args: a) | Qualified(name: t, args: a, ..) => {
+            list.push(mut into, token_text(m, t))
+            for i in low(a) .. high(a) { spelled_types(m, m.type_args[i], mut into) }
+        }
+        TupleType(items: a, ..) => for i in low(a) .. high(a) { spelled_types(m, m.type_args[i], mut into) },
+        _ => {}
+    }
+}
+
+// The names of the core codec declarations a program reaches: those whose name or variant
+// a program unit spells, qualified by the declaring module or, for the prelude, bare, closed
+// over the types core codec declarations and aliases name.
+fn reached_core(m: source.syntax.Module) -> Map[String, bool] {
+    let mut spelling: Map[String, List[String]] = map.new()
+    for r in m.records {
+        if !core_codec(m, r.unit, r.bounds) { continue }
+        let name = token_text(m, r.name)
+        spelled_as(m, mut spelling, r.unit, name, name)
+    }
+    for s in m.sums {
+        if !core_codec(m, s.unit, s.bounds) { continue }
+        let name = token_text(m, s.name)
+        spelled_as(m, mut spelling, s.unit, name, name)
+        for k in low(s.variants) .. high(s.variants) {
+            spelled_as(m, mut spelling, s.unit, token_text(m, m.variants[k].name), name)
+        }
+    }
+    let mut reached: Map[String, bool] = map.new()
+    let mut work: List[String] = list.new()
+    let mut at = 0u64
+    for i in 0u64 .. list.len(m.tokens) {
+        let t = m.tokens[i]
+        let start: u64 = int.widen(t.span.start)
+        while at < list.len(m.units) && start >= m.units[at].start + m.units[at].len { at += 1 }
+        if at == list.len(m.units) { break }
+        let unit = m.units[at]
+        if t.kind != source.lex.IDENT || unit.package == CORE_PACKAGE || unit.package == STD_PACKAGE
+            || unit.name == LIBRARY_START { continue }
+        let mut key = token_text(m, int.narrow(i))
+        if i >= 2 && m.tokens[i - 1].kind == source.lex.DOT && m.tokens[i - 2].kind == source.lex.IDENT {
+            key = "\(token_text(m, int.narrow(i - 2))).\(key)"
+        }
+        let Some(names) = map.get(spelling, key) else { continue }
+        for name in names {
+            if option.is_some(map.get(reached, name)) { continue }
+            map.insert(mut reached, clone(name), true)
+            list.push(mut work, clone(name))
+        }
+    }
+    let mut graph: Map[String, List[String]] = map.new()
+    for r in m.records {
+        if !core_codec(m, r.unit, r.bounds) { continue }
+        let mut named: List[String] = list.new()
+        for i in low(r.fields) .. high(r.fields) { spelled_types(m, m.fields[i].ty, mut named) }
+        add_reach(mut graph, token_text(m, r.name), take named)
+    }
+    for s in m.sums {
+        if !core_codec(m, s.unit, s.bounds) { continue }
+        let mut named: List[String] = list.new()
+        for k in low(s.variants) .. high(s.variants) {
+            let v = m.variants[k]
+            for i in low(v.fields) .. high(v.fields) { spelled_types(m, m.fields[i].ty, mut named) }
+        }
+        add_reach(mut graph, token_text(m, s.name), take named)
+    }
+    for a in m.aliases {
+        if m.units[int.widen(a.unit)].package != CORE_PACKAGE { continue }
+        let mut named: List[String] = list.new()
+        spelled_types(m, a.ty, mut named)
+        add_reach(mut graph, token_text(m, a.name), take named)
+    }
+    while let Some(name) = list.pop(mut work) {
+        let Some(next) = map.get(graph, name) else { continue }
+        for n in next {
+            if option.is_some(map.get(reached, n)) { continue }
+            map.insert(mut reached, clone(n), true)
+            list.push(mut work, clone(n))
+        }
+    }
+    reached
+}
+
+// Records that a program reaches core declaration `name` of unit `u` by spelling `word`
+// after the unit's module, or bare in the prelude.
+fn spelled_as(m: source.syntax.Module, mut spelling: Map[String, List[String]], u: u32, word: String, name: String) {
+    let module = m.units[int.widen(u)].module
+    if list.is_empty(module) { return }
+    let last = module[list.len(module) - 1]
+    add_reach(mut spelling, "\(last).\(word)", [clone(name)])
+    if module == ["core"] { add_reach(mut spelling, word, [clone(name)]) }
+}
+
+// Whether a declaration of unit `u` with `bounds` is a core codec one.
+fn core_codec(m: source.syntax.Module, u: u32, bounds: source.syntax.Range) -> bool {
+    m.units[int.widen(u)].package == CORE_PACKAGE && declares(m, bounds, "codec")
+}
+
+// Adds the `named` types to those declaration `name` reaches.
+fn add_reach(mut graph: Map[String, List[String]], name: String, named: List[String]) {
+    let mut known: List[String] = match map.get(graph, name) {
+        Some(k) => clone(k),
+        None => list.new(),
+    }
+    for n in named { list.push(mut known, clone(n)) }
+    map.insert(mut graph, clone(name), take known)
+}
+
 // Appends, as a further unit of each program and core unit, the codecs Rust derives for
-// its declarations against the program's own std.codec. std declares its own makers.
+// its declarations against the program's own std.codec. std declares its own makers, and a
+// core unit gets only those of the declarations the program reaches.
 fn derive_standard_units(
     m: source.syntax.Module,
     mut all: Bytes,
@@ -495,10 +607,11 @@ fn derive_standard_units(
     mut owners: List[source.syntax.Owner],
     mut ends: List[u64],
 ) {
+    let reached = reached_core(m)
     for u in 0u64 .. list.len(m.units) {
         let unit = m.units[u]
         if unit.name == LIBRARY_START || unit.package == STD_PACKAGE { continue }
-        let code = standard_codecs(m, int.narrow(u))
+        let code = standard_codecs(m, int.narrow(u), reached)
         if !string.is_empty(code) {
             list.append(mut all, string.as_bytes(code))
             list.push(mut names, clone(unit.name))
