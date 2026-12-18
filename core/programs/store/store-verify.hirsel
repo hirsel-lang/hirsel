@@ -89,7 +89,7 @@ pub fn walk_coverage(db: Db) -> Result[List[IndexCoverage], Error] {
 // (§3.5a). A Report walk never commits.
 pub fn verify_step(mut db: Db, mut walk: IndexWalk, limit: u64) -> Result[WalkReport, Error] waits {
     hydrate_checkpoint_holders(mut db)?
-    let (take report, demote) = verify_step_read(db, mut walk, limit, false, None)?
+    let (take report, demote) = verify_step_read(db, mut walk, limit, false, None, None)?
     if let Some((owner, id)) = demote {
         let mut seen: List[(u32, u32)] = list.new()
         list.push(mut seen, (owner, id))
@@ -104,6 +104,7 @@ fn verify_step_read(
     mut walk: IndexWalk,
     limit: u64,
     direct: bool,
+    direct_backend: Option[pager.TieredPageBackend],
     hydrated: Option[pages.PageTree],
 ) -> Result[(WalkReport, Option[(u32, u32)]), Error] waits {
     healthy(db)?
@@ -130,11 +131,42 @@ fn verify_step_read(
     let name = failure_result_from_rep(catalog.declaration_index_name(key))?
     let mut findings: List[WalkFinding] = list.new()
     if let Grouped(encoding) = catalog_index(record)?.form {
-        walk_sums(db, mut walk, record, encoding, name, limit, mut findings, direct, hydrated)?
+        walk_sums(
+            db,
+            mut walk,
+            record,
+            encoding,
+            name,
+            limit,
+            mut findings,
+            direct,
+            direct_backend,
+            hydrated,
+        )?
     } else if maintenance.walking_entries(walk.inner) {
-        walk_entries(db, mut walk, record, name, limit, mut findings, direct, hydrated)?
+        walk_entries(
+            db,
+            mut walk,
+            record,
+            name,
+            limit,
+            mut findings,
+            direct,
+            direct_backend,
+            hydrated,
+        )?
     } else {
-        walk_rows(db, mut walk, record, name, limit, mut findings, direct, hydrated)?
+        walk_rows(
+            db,
+            mut walk,
+            record,
+            name,
+            limit,
+            mut findings,
+            direct,
+            direct_backend,
+            hydrated,
+        )?
     }
     let demote = if maintenance.walk_repairs(walk.inner) && list.len(findings) != 0 {
         Some((record.owner, record.id))
@@ -187,6 +219,7 @@ fn walk_sums(
     limit: u64,
     mut findings: List[WalkFinding],
     direct: bool,
+    direct_backend: Option[pager.TieredPageBackend],
     hydrated: Option[pages.PageTree],
 ) -> Result[(), Error] waits {
     let head = pages.holder_heads(db.holders)[0].head
@@ -201,6 +234,7 @@ fn walk_sums(
             limit,
             mut findings,
             direct,
+            direct_backend,
             hydrated,
         )
     }
@@ -218,6 +252,7 @@ fn walk_sums(
         maintenance.copy_walk_cursor(walk.inner),
         limit,
         direct,
+        direct_backend,
         hydrated,
     )?
     failure_result_from_rep(maintenance.fold_sum_rows(mut walk.inner, extractor, rows, done))
@@ -229,6 +264,7 @@ fn open_verify_entries(
     cursor: Option[Bytes],
     limit: u64,
     direct: bool,
+    direct_backend: Option[pager.TieredPageBackend],
     hydrated: Option[pages.PageTree],
 ) -> Result[maintenance.VerifyEntries, Error] waits {
     let data = match hydrated {
@@ -236,7 +272,10 @@ fn open_verify_entries(
         None => pages.share_page_tree(pages.holder_heads(db.holders)[0].roots.collections),
     }
     if failure_result_from_rep(transfer.table_is_tiered(data, id))? {
-        let (take rows, _) = tiered_rows_after_with(db, id, clone(cursor), limit, direct, hydrated)?
+        let (
+            take rows,
+            _,
+        ) = tiered_rows_after_with(db, id, clone(cursor), limit, direct, direct_backend, hydrated)?
         return Ok(VerifyTieredEntries(take rows, 0))
     }
     let start = match cursor {
@@ -271,6 +310,7 @@ fn walk_point[R](
     db: Db,
     s: Snapshot,
     source: WalkPoint,
+    direct_backend: Option[pager.TieredPageBackend],
     key: Bytes,
     visit: scoped[view] fn(Option[View[Bytes]]) -> Result[R, Error],
 ) -> Result[R, Error] waits {
@@ -282,13 +322,26 @@ fn walk_point[R](
             let Some(inventory) = view tree.paging else {
                 return Error(Io(Closed))
             }
+            if let Some(backend) = direct_backend {
+                return read_tiered_point_direct(
+                    backend,
+                    s.open,
+                    s.branch,
+                    pager.pin_partition(db.pager),
+                    inventory,
+                    db.store,
+                    tree,
+                    key,
+                    visit,
+                )
+            }
             read_tiered_point_direct(
-                d,
-                db.store,
-                inventory,
+                PagerDirect(d, store_key_to_rep(db.store)),
                 s.open,
                 s.branch,
                 pager.pin_partition(db.pager),
+                inventory,
+                db.store,
                 tree,
                 key,
                 visit,
@@ -308,6 +361,7 @@ fn walk_sum_entries(
     limit: u64,
     mut findings: List[WalkFinding],
     direct: bool,
+    direct_backend: Option[pager.TieredPageBackend],
     hydrated: Option[pages.PageTree],
 ) -> Result[(), Error] waits {
     let mut groups = failure_result_from_rep(maintenance.sum_groups(walk.inner))?
@@ -319,7 +373,15 @@ fn walk_sum_entries(
         ),
         None => None,
     }
-    let mut indexed = open_verify_entries(db, record.id, after, limit, direct, hydrated)?
+    let mut indexed = open_verify_entries(
+        db,
+        record.id,
+        after,
+        limit,
+        direct,
+        direct_backend,
+        hydrated,
+    )?
     let mut expected = std.omap.next(mut groups)
     let mut actual = failure_result_from_rep(maintenance.next_verify_entry(mut indexed))?
     for step in 0 .. limit {
@@ -376,13 +438,14 @@ fn walk_rows(
     limit: u64,
     mut findings: List[WalkFinding],
     direct: bool,
+    direct_backend: Option[pager.TieredPageBackend],
     hydrated: Option[pages.PageTree],
 ) -> Result[(), Error] waits {
     let cursor = walk_resume(walk)?
     let (
         take rows,
         done,
-    ) = tiered_rows_after_with(db, record.owner, cursor, limit, direct, hydrated)?
+    ) = tiered_rows_after_with(db, record.owner, cursor, limit, direct, direct_backend, hydrated)?
     let mut s = snapshot(db)
     if let Some(ready) = hydrated {
         s.roots.collections = pages.share_page_tree(ready)
@@ -401,6 +464,7 @@ fn walk_rows(
                 db,
                 s,
                 source,
+                direct_backend,
                 entry_key,
                 scoped fn(found: Option[View[Bytes]]) -> Result[Option[WalkFault], Error] {
                     Ok(
@@ -433,6 +497,7 @@ fn walk_entries(
     limit: u64,
     mut findings: List[WalkFinding],
     direct: bool,
+    direct_backend: Option[pager.TieredPageBackend],
     hydrated: Option[pages.PageTree],
 ) -> Result[(), Error] waits {
     let mut s = snapshot(db)
@@ -448,6 +513,7 @@ fn walk_entries(
         maintenance.copy_walk_cursor(walk.inner),
         limit,
         direct,
+        direct_backend,
         hydrated,
     )?
     let source = walk_point_source(db, s, record.owner, direct)?
@@ -484,6 +550,7 @@ fn walk_entries(
             db,
             s,
             source,
+            direct_backend,
             logical,
             scoped fn(stored: Option[View[Bytes]]) -> Result[Option[WalkFault], Error] {
                 Ok(
@@ -686,9 +753,20 @@ fn verify_teardown(db: Db) waits {
     } else {
         None
     }
+    let direct_backend: Option[pager.TieredPageBackend] = match view db.disk {
+        Some(state) => match disk_directory(state) {
+            Some(d) => Some(PagerDirectCached(
+                d,
+                store_key_to_rep(db.store),
+                cell.new(Some(pager.new_tiered_cache(8388608u64))),
+            )),
+            None => None,
+        },
+        None => None,
+    }
     let mut walk = begin_verify(Report)
     loop forever {
-        match verify_step_read(db, mut walk, 128u64, true, hydrated) {
+        match verify_step_read(db, mut walk, 128u64, true, direct_backend, hydrated) {
             Ok((report, _)) => {
                 if list.len(report.findings) != 0 {
                     let found = view report.findings[0u64]
