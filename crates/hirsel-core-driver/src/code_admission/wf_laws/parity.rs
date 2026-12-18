@@ -564,6 +564,100 @@ b2:
   return
 }
 "#;
+    let guarded = r#"core v1
+type t0 = own "app@1/main/Frame" { words: array 19 u64 }
+pointee p0 = storage seq u64
+sig g0 = (u64) -> ()
+inst n0 = app@1/main/lend [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  addr a0 = s0 : t0
+b0(v0: u64):
+  live s0
+  address a0
+  v1: u64 = const 16
+  v2: bool = le v0, v1
+  branch v2, b1, b2
+b1:
+  v3: u64 = const 128
+  v4: ptr p0, v5: u64 = alloc for seq u64 capacity v0 align 8 charge v3 lent_frame a0
+  dead s0
+  return
+b2:
+  dead s0
+  return
+}
+"#;
+    let limit = "f0: b1: lent frame capacity v0 exceeds frame capacity 16";
+    let strict = guarded
+        .replace("le v0", "lt v0")
+        .replace("const 16", "const 17");
+    let inverted = guarded
+        .replace("le v0", "gt v0")
+        .replace("v2, b1, b2", "v2, b2, b1");
+    let dynamic = r#"core v1
+type t0 = own "app@1/main/Frame" { words: array 16 u64 }
+type t1 = scoped "app@1/main/Buf" { items: seq u64 }
+sig g0 = (u64, u64) -> ()
+inst n0 = app@1/main/bounded [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  slot s1 = t1
+  addr a0 = s0 : t0
+  addr a1 = s1 : t1
+b0(v0: u64, v1: u64):
+  v2: u64 = const 16
+  v3: bool = le v1, v2
+  branch v3, b1, b5
+b1:
+  v4: bool = le v0, v1
+  branch v4, b2, b5
+b2:
+  live s0
+  live s1
+  address a0
+  v5: u64 = const 128
+  v6: bool, v7: u64 = frame_admit a0 charge v5
+  branch v6, b3, b4
+b3:
+  address a1
+  carrier a1 frame a0, v0, v1
+  frame_refund a0
+  dead s1
+  dead s0
+  return
+b4:
+  dead s1
+  dead s0
+  return
+b5:
+  return
+}
+"#;
+    parity_laws(&[
+        (guarded, ""),
+        (&strict, ""),
+        (&inverted, ""),
+        (&guarded.replace("le v0, v1", "ge v1, v0"), ""),
+        (&guarded.replace("const 16", "const 17"), limit),
+        (&strict.replace("const 17", "const 18"), limit),
+        (&guarded.replace("le v0", "gt v0"), limit),
+        (
+            &guarded
+                .replace("branch v2, b1, b2", "branch v2, b1, b1")
+                .replace("b2:\n  dead s0\n  return\n", ""),
+            limit,
+        ),
+        (dynamic, ""),
+        (
+            &dynamic.replace("le v0, v1", "le v1, v0"),
+            "f0: b3: a1: carrier frame len v0 not proven <= capacity v1",
+        ),
+        (
+            &dynamic.replace("const 16", "const 17"),
+            "f0: b3: a1: carrier frame capacity v1 exceeds frame capacity 16",
+        ),
+    ]);
     parity_laws(&[
         (lent, ""),
         (
