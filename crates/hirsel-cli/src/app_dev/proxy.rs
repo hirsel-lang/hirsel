@@ -6,6 +6,7 @@
 //! response 101 status checks and chunk-size validation run in the sealed Hirsel
 //! `hirsel.dev-front.v1` program. Rust retains only OS socket/thread custody and byte relay.
 use super::ready::{Announcement, ReadyGate};
+use hirsel_client::codec::{self, Wire};
 use hirsel_core_driver::app::{CheckedPlan, Kind, Protocol};
 use hirsel_rt_kernel::Joined as _;
 use std::collections::BTreeMap;
@@ -28,6 +29,8 @@ const OP_CHUNK_SIZE: u8 = 3;
 const OP_READY_PARSE: u8 = 4;
 
 type FrontProgram = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
+type RequestReply = Result<(u64, bool, Option<u64>, Vec<u8>), u16>;
+type ReadyReply = Result<(String, String, u64, String, String), String>;
 
 static DEV_FRONT: LazyLock<Box<FrontProgram>> = LazyLock::new(|| {
     Box::new(
@@ -63,21 +66,20 @@ pub struct Front {
 
 impl Front {
     pub fn new(routes: Vec<Route>, private: Vec<(String, String)>) -> Self {
-        let mut table_wire = Vec::new();
-        put_u64(&mut table_wire, routes.len() as u64);
-        for r in &routes {
-            put_bytes(&mut table_wire, r.host.as_bytes());
-            put_bytes(&mut table_wire, r.prefix.as_bytes());
-        }
-        put_u64(&mut table_wire, private.len() as u64);
-        for (host, path) in &private {
-            put_bytes(&mut table_wire, host.as_bytes());
-            put_bytes(&mut table_wire, path.as_bytes());
-        }
+        let mut writer = codec::Writer::into(Vec::new(), false);
+        (|| -> Result<(), codec::CodecError> {
+            writer.count(routes.len())?;
+            for r in &routes {
+                r.host.write(&mut writer)?;
+                r.prefix.write(&mut writer)?;
+            }
+            private.write(&mut writer)
+        })()
+        .expect("route table fits in wire format");
         Self {
             table: Arc::new(Table {
                 routes,
-                table_wire,
+                table_wire: writer.finish(),
                 upstreams: Mutex::new(BTreeMap::new()),
             }),
         }
@@ -176,23 +178,16 @@ impl Front {
 
     /// The route for one request, or the status that refuses it.
     pub(super) fn route(&self, host: &str, target: &str) -> Result<&Route, u16> {
-        let mut input =
-            Vec::with_capacity(1 + self.table.table_wire.len() + 16 + host.len() + target.len());
-        input.push(OP_ROUTE);
-        input.extend_from_slice(&self.table.table_wire);
-        put_bytes(&mut input, host.as_bytes());
-        put_bytes(&mut input, target.as_bytes());
-        let reply = DEV_FRONT(input).map_err(|_| 503u16)?;
-        decode_route_reply(&reply).and_then(|idx| self.table.routes.get(idx).ok_or(503u16))
-    }
-
-    fn decide_request(&self, head: &[u8]) -> Result<RequestDecision, u16> {
-        let mut input = Vec::with_capacity(1 + self.table.table_wire.len() + 8 + head.len());
-        input.push(OP_REQUEST);
-        input.extend_from_slice(&self.table.table_wire);
-        put_bytes(&mut input, head);
-        let reply = DEV_FRONT(input).map_err(|_| 503u16)?;
-        decode_request_reply(&reply)
+        let idx = call_front::<Result<u64, u16>>(
+            OP_ROUTE,
+            &self.table.table_wire,
+            &[host.as_bytes(), target.as_bytes()],
+        )
+        .unwrap_or(Err(503))?;
+        usize::try_from(idx)
+            .ok()
+            .and_then(|i| self.table.routes.get(i))
+            .ok_or(503)
     }
 
     fn exchange(&self, mut client: TcpStream, held: &Held) -> io::Result<()> {
@@ -202,11 +197,16 @@ impl Front {
             Head::TooLarge => return refuse(&mut client, 431),
             Head::Closed => return Ok(()),
         };
-        let decision = match self.decide_request(&buf[..head]) {
-            Ok(decision) => decision,
-            Err(code) => return refuse(&mut client, code),
-        };
-        let Some(route) = self.table.routes.get(decision.route_index) else {
+        let (route_idx, upgrade, framing, sent_head) =
+            match call_front::<RequestReply>(OP_REQUEST, &self.table.table_wire, &[&buf[..head]]) {
+                Ok(Ok(decision)) => decision,
+                Ok(Err(code)) => return refuse(&mut client, code),
+                Err(_) => return refuse(&mut client, 503),
+            };
+        let Some(route) = usize::try_from(route_idx)
+            .ok()
+            .and_then(|i| self.table.routes.get(i))
+        else {
             return refuse(&mut client, 503);
         };
         let upstream = self
@@ -221,7 +221,7 @@ impl Front {
             return refuse(&mut client, 503);
         };
         held.hold(&up)?;
-        if decision.upgrade {
+        if upgrade {
             client.set_read_timeout(None)?;
             // Only the checked head goes ahead of the answer: bytes the client sent after it
             // are tunnel data after a 101 and are never sent at all otherwise.
@@ -236,15 +236,15 @@ impl Front {
                 return splice(client, up);
             }
         } else {
-            up.write_all(&decision.sent_head)?;
+            up.write_all(&sent_head)?;
             let mut body = BufReader::new(io::Cursor::new(&buf[head..]).chain(client.try_clone()?));
-            match decision.framing {
-                Framing::Length(n) => {
+            match framing {
+                Some(n) => {
                     if io::copy(&mut (&mut body).take(n), &mut up)? != n {
                         return Ok(());
                     }
                 }
-                Framing::Chunked => relay_chunked(&mut body, &mut up)?,
+                None => relay_chunked(&mut body, &mut up)?,
             }
         }
         // Nothing more from this client reaches the upstream, which closes after its answer.
@@ -255,19 +255,32 @@ impl Front {
     }
 }
 
-pub(super) fn parse_ready_announcement(line: &[u8]) -> Result<Announcement, String> {
-    let mut input = Vec::with_capacity(9 + line.len());
-    input.push(OP_READY_PARSE);
-    put_bytes(&mut input, line);
-    let reply = DEV_FRONT(input).map_err(|e| format!("ready parser failed: {e}"))?;
-    decode_ready_reply(&reply).unwrap_or_else(|| Err("malformed ready parser reply".into()))
+fn call_front<T: Wire>(op: u8, prefix: &[u8], parts: &[&[u8]]) -> Result<T, String> {
+    let extra = parts.iter().fold(0usize, |acc, p| {
+        acc.saturating_add(4).saturating_add(p.len())
+    });
+    let mut buf = Vec::with_capacity(1usize.saturating_add(prefix.len()).saturating_add(extra));
+    buf.push(op);
+    buf.extend_from_slice(prefix);
+    let mut writer = codec::Writer::into(buf, false);
+    for part in parts {
+        u8::write_list(part, &mut writer).map_err(|_| "request exceeds wire limit".to_owned())?;
+    }
+    let reply = DEV_FRONT(writer.finish())?;
+    codec::decode(&reply).map_err(|_| "malformed dev front reply".to_owned())
 }
 
-struct RequestDecision {
-    route_index: usize,
-    upgrade: bool,
-    framing: Framing,
-    sent_head: Vec<u8>,
+pub(super) fn parse_ready_announcement(line: &[u8]) -> Result<Announcement, String> {
+    let (channel, session, generation, input, endpoint) =
+        call_front::<ReadyReply>(OP_READY_PARSE, &[], &[line])
+            .map_err(|e| format!("ready parser failed: {e}"))??;
+    Ok(Announcement {
+        channel,
+        session,
+        generation,
+        input,
+        endpoint,
+    })
 }
 
 /// The sockets of one admitted connection, closed when the origin stops.
@@ -332,11 +345,6 @@ impl Drop for Live {
     }
 }
 
-enum Framing {
-    Length(u64),
-    Chunked,
-}
-
 enum Head {
     /// The bytes read and the length of the head, through its blank line.
     Complete(Vec<u8>, usize),
@@ -368,27 +376,15 @@ fn read_head(stream: &mut TcpStream) -> io::Result<Head> {
 }
 
 fn response_status(head: &[u8]) -> Option<u16> {
-    let mut input = Vec::with_capacity(9 + head.len());
-    input.push(OP_RESPONSE_STATUS);
-    put_bytes(&mut input, head);
-    let reply = DEV_FRONT(input).ok()?;
-    match reply.as_slice() {
-        [0] => None,
-        [1, lo, hi] => Some(u16::from_le_bytes([*lo, *hi])),
-        _ => None,
-    }
+    call_front::<Option<u16>>(OP_RESPONSE_STATUS, &[], &[head])
+        .ok()
+        .flatten()
 }
 
 fn parse_chunk_size(line: &[u8]) -> Option<u64> {
-    let mut input = Vec::with_capacity(9 + line.len());
-    input.push(OP_CHUNK_SIZE);
-    put_bytes(&mut input, line);
-    let reply = DEV_FRONT(input).ok()?;
-    if reply.len() == 9 && reply[0] == 0 {
-        Some(u64::from_le_bytes(reply[1..9].try_into().ok()?))
-    } else {
-        None
-    }
+    call_front::<Option<u64>>(OP_CHUNK_SIZE, &[], &[line])
+        .ok()
+        .flatten()
 }
 
 /// Copy one chunked body, chunk sizes and trailers included, and nothing after it.
@@ -468,130 +464,6 @@ fn refuse(client: &mut TcpStream, code: u16) -> io::Result<()> {
 /// A ready endpoint's socket address (`http://` or `tcp://`, loopback by the gate).
 fn endpoint_address(endpoint: &str) -> Option<SocketAddr> {
     endpoint.split_once("://")?.1.parse().ok()
-}
-
-fn put_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    put_u64(out, bytes.len() as u64);
-    out.extend_from_slice(bytes);
-}
-
-fn take_u8(data: &[u8], at: &mut usize) -> Option<u8> {
-    let v = *data.get(*at)?;
-    *at += 1;
-    Some(v)
-}
-
-fn take_u16(data: &[u8], at: &mut usize) -> Option<u16> {
-    let bytes: [u8; 2] = data.get(*at..*at + 2)?.try_into().ok()?;
-    *at += 2;
-    Some(u16::from_le_bytes(bytes))
-}
-
-fn take_u64(data: &[u8], at: &mut usize) -> Option<u64> {
-    let bytes: [u8; 8] = data.get(*at..*at + 8)?.try_into().ok()?;
-    *at += 8;
-    Some(u64::from_le_bytes(bytes))
-}
-
-fn take_bytes<'a>(data: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
-    let len = usize::try_from(take_u64(data, at)?).ok()?;
-    let slice = data.get(*at..*at + len)?;
-    *at += len;
-    Some(slice)
-}
-
-fn take_string(data: &[u8], at: &mut usize) -> Option<String> {
-    std::str::from_utf8(take_bytes(data, at)?)
-        .ok()
-        .map(str::to_owned)
-}
-
-fn decode_route_reply(reply: &[u8]) -> Result<usize, u16> {
-    let mut at = 0;
-    match take_u8(reply, &mut at) {
-        Some(0) => {
-            let idx = take_u64(reply, &mut at).and_then(|v| usize::try_from(v).ok());
-            match idx {
-                Some(idx) if at == reply.len() => Ok(idx),
-                _ => Err(503),
-            }
-        }
-        Some(1) => match take_u16(reply, &mut at) {
-            Some(code) if at == reply.len() => Err(code),
-            _ => Err(503),
-        },
-        _ => Err(503),
-    }
-}
-
-fn decode_request_reply(reply: &[u8]) -> Result<RequestDecision, u16> {
-    let mut at = 0;
-    match take_u8(reply, &mut at) {
-        Some(0) => {
-            let Some(route_index) = take_u64(reply, &mut at).and_then(|v| usize::try_from(v).ok())
-            else {
-                return Err(503);
-            };
-            let upgrade = match take_u8(reply, &mut at) {
-                Some(0) => false,
-                Some(1) => true,
-                _ => return Err(503),
-            };
-            let framing_tag = take_u8(reply, &mut at);
-            let length = take_u64(reply, &mut at);
-            let framing = match (framing_tag, length) {
-                (Some(0), Some(n)) => Framing::Length(n),
-                (Some(1), Some(0)) => Framing::Chunked,
-                _ => return Err(503),
-            };
-            let Some(sent_head) = take_bytes(reply, &mut at) else {
-                return Err(503);
-            };
-            if at != reply.len() {
-                return Err(503);
-            }
-            Ok(RequestDecision {
-                route_index,
-                upgrade,
-                framing,
-                sent_head: sent_head.to_vec(),
-            })
-        }
-        Some(1) => match take_u16(reply, &mut at) {
-            Some(code) if at == reply.len() => Err(code),
-            _ => Err(503),
-        },
-        _ => Err(503),
-    }
-}
-
-fn decode_ready_reply(reply: &[u8]) -> Option<Result<Announcement, String>> {
-    let mut at = 0;
-    match take_u8(reply, &mut at)? {
-        0 => {
-            let channel = take_string(reply, &mut at)?;
-            let session = take_string(reply, &mut at)?;
-            let generation = take_u64(reply, &mut at)?;
-            let input = take_string(reply, &mut at)?;
-            let endpoint = take_string(reply, &mut at)?;
-            (at == reply.len()).then_some(Ok(Announcement {
-                channel,
-                session,
-                generation,
-                input,
-                endpoint,
-            }))
-        }
-        1 => {
-            let msg = take_string(reply, &mut at)?;
-            (at == reply.len()).then_some(Err(msg))
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]

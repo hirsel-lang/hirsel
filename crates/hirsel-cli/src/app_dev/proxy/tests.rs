@@ -586,6 +586,46 @@ fn host_path_framing_longest_prefix_and_readiness_negatives() {
     );
     assert!(ready::parse(too_long.as_bytes()).is_err());
 
+    // Sealed program rejects empty, unknown-op, truncated, trailing, and oversized wire inputs.
+    for bad in [
+        vec![],
+        vec![99],
+        vec![super::OP_CHUNK_SIZE],
+        vec![super::OP_CHUNK_SIZE, 2, 0, 0, 0, b'0'],
+        vec![super::OP_CHUNK_SIZE, 0, 0, 0, 0, 0],
+        vec![super::OP_RESPONSE_STATUS, 0xff, 0xff, 0xff, 0xff],
+        vec![super::OP_READY_PARSE, 0xff, 0xff, 0xff, 0xff, 0],
+    ] {
+        assert!((super::DEV_FRONT)(bad.clone()).is_err(), "{bad:?}");
+    }
+
+    // Typed reply decoder rejects truncated, trailing, invalid-tag/bool, non-UTF-8, and u32::MAX lengths.
+    let valid_req = hirsel_client::codec::encode::<super::RequestReply>(&Ok((
+        0,
+        false,
+        Some(0),
+        b"ok".to_vec(),
+    )))
+    .unwrap();
+    let mut trailing_req = valid_req.clone();
+    trailing_req.push(0);
+    assert!(
+        hirsel_client::codec::decode::<super::RequestReply>(&valid_req[..valid_req.len() - 1])
+            .is_err()
+    );
+    assert!(hirsel_client::codec::decode::<super::RequestReply>(&trailing_req).is_err());
+    assert!(hirsel_client::codec::decode::<Result<u64, u16>>(&[2, 0, 0, 0]).is_err());
+    let mut bad_bool = valid_req;
+    bad_bool[12] = 2;
+    assert!(hirsel_client::codec::decode::<super::RequestReply>(&bad_bool).is_err());
+    assert!(
+        hirsel_client::codec::decode::<super::ReadyReply>(&[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff])
+            .is_err()
+    );
+    assert!(
+        hirsel_client::codec::decode::<super::ReadyReply>(&[1, 0, 0, 0, 1, 0, 0, 0, 0xff]).is_err()
+    );
+
     ui_tool.exit();
     sub_tool.exit();
 }
