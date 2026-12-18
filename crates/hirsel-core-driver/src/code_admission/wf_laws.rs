@@ -1,6 +1,7 @@
 mod aliases;
 mod held;
 mod parity;
+mod regions;
 
 use super::code_store::publication::body_laws;
 use super::{
@@ -431,6 +432,7 @@ fn admission_rejects_use_after_drop_before_codegen() {
     aliases::captured_words();
     aliases::copied_fields();
     held::region_storage();
+    regions::input_regions();
     let uad_entry = r#"core v1
 type t0 = resource "app@1/main/R" drop f3 { id: u64 }
 sig g0 = () -> ()
@@ -495,6 +497,7 @@ fn admission_rejects_escaping_borrow_and_dangling_view_before_codegen() {
     parity::allocations();
     held::copied_carrier();
     held::region_result();
+    regions::call_results();
     let dangling_view_entry = r#"core v1
 type t0 = resource "app@1/main/R" drop f4 { id: u64 }
 sig g0 = () -> ()
