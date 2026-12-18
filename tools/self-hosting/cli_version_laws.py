@@ -1,22 +1,15 @@
 """Run private launch laws on Direct with COMPILER HOST_SHELL HOST_PIN."""
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
 
-from cli_args_differential import PACKAGE, STD
+from cli_args_differential import units as cli_units
 from registered_shell import expect, standalone
 
 
 def check(compiler, kit, work):
-    units = [(f"std.{stem.partition('-')[0]}", Path(f"core/std/{stem}.hirsel").read_bytes())
-             for stem in STD]
-    for name in ("docs_library", "environment_plan"):
-        units.append((f"evaluator.{name}", Path(f"compiler/hirsel-guest-eval/{name}.hirsel").read_bytes()))
-    manifest = (PACKAGE / "hirsel.hcfg").read_text()
-    for file, module in re.findall(r'\("([^"]+\.hirsel)", "(\w+)"\)', manifest):
-        units.append(("cli" if module == "main" else module, (PACKAGE / file).read_bytes()))
+    units = [("cli" if module == "main" else module, source) for module, source in cli_units()]
     root = Path(__file__).parent
     sources = ("cli_version", "cli_version_request", "cli_version_request_laws", "cli_version_laws")
     units.append(("main", b"\n".join((root / f"{name}.hirsel").read_bytes() for name in sources)))
