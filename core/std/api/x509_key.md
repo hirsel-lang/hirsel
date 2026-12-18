@@ -32,3 +32,38 @@ Unsupported signatures, name constraints and unknown critical extensions
 fail closed. The trust decision rests on the direct issuer pin. This check
 does not establish public trust or check revocation. The caller must match
 the leaf SAN separately.
+
+## TLS certificate paths
+
+`verify_chain(chain, roots, purpose, now)` returns `Result[(), CertFailure]`.
+Pass a DER leaf followed by untrusted candidate intermediates in any order.
+Supply the trusted DER anchors separately. An anchor contributes its subject,
+public key and name constraints. Its self-signature and lifetime do not
+establish trust. A certificate sent by the peer never adds an anchor.
+
+Use `ServerName(name)` to check server authentication and a DNS or IP SAN.
+A wildcard covers one leftmost DNS label with at least two following labels.
+IP addresses must match an iPAddress SAN. There is no common-name fallback.
+`ClientAuth` checks the client purpose. The caller must separately select
+and authorize a client identity.
+
+The verifier checks every signature to an explicit anchor, validity at
+Unix millisecond `now` (inclusive endpoints), basic constraints, path length,
+key usage, EKU and DNS/IP name constraints over subordinate SANs. It rejects
+unknown critical extensions and unsupported constraints. The leaf must
+carry a P-256, P-384, Ed25519 or RSA encryption key in the supported
+encoding. This checks key framing only. The verifier supports the
+signature pairs of `verify_issuer` plus RSA PKCS#1 v1.5 and RSA-PSS with
+SHA-256, MGF1-SHA256 and a 32-byte PSS salt, using RSA encryption keys
+of 2048 to 8192 bits. Other signature pairs fail closed.
+
+The search admits up to six intermediates, 100 signature checks, 200000
+candidate visits and 250000 name-constraint comparisons. Certificates are
+limited to 65535 bytes. Exhaustion cannot establish a path. Missing leaf
+gives `Absent`, missing trust gives `UnknownIssuer`, time failures give
+`NotYetValid` or `Expired`, a server identity mismatch gives `NameMismatch`,
+and failed signature, purpose or path checks give `Invalid`.
+
+This offline check has no network or trust-store access. It does not check
+revocation, prove possession of a leaf key, issue TLS evidence or replace
+the platform verifier.

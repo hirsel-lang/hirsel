@@ -56,7 +56,8 @@ type Fields {
     spki: Body,
     range: SpkiRange,
     extensions: Body,
-    version: Body
+    version: Body,
+    unique_ids: bool
 }
 
 fn fields(data: Bytes) -> Result[Fields, ()] noalloc {
@@ -87,6 +88,7 @@ fn fields(data: Bytes) -> Result[Fields, ()] noalloc {
     let start = at
     let spki = field(data, mut at, tbs.end, 0x30)?
     let range = SpkiRange(start: start, end: at)
+    let unique_ids = at < tbs.end && (data[at] == 0x81 || data[at] == 0x82)
     optional_field(data, mut at, tbs.end, 0x81)? // issuerUniqueID
     optional_field(data, mut at, tbs.end, 0x82)? // subjectUniqueID
     let extensions = if at < tbs.end {
@@ -109,6 +111,7 @@ fn fields(data: Bytes) -> Result[Fields, ()] noalloc {
         range,
         extensions,
         version,
+        unique_ids,
     ))
 }
 
@@ -306,7 +309,7 @@ fn instant(data: Bytes, mut at: u64, end: u64) -> Result[u64, ()] noalloc {
     Ok(ms)
 }
 
-fn server_usage(value: Bytes) -> Result[(), ()] {
+fn tls_usage(value: Bytes, client: bool) -> Result[(), ()] {
     let mut at = 0u64
     let list_body = field(value, mut at, list.len(value), 0x30)?
     if at != list.len(value) {
@@ -316,7 +319,12 @@ fn server_usage(value: Bytes) -> Result[(), ()] {
     let mut allowed = false
     while at < list_body.end {
         let oid = field(value, mut at, list_body.end, 0x06)?
-        if body(value, oid) == b"\x2b\x06\x01\x05\x05\x07\x03\x01" {
+        let wanted = if client {
+            b"\x2b\x06\x01\x05\x05\x07\x03\x02"
+        } else {
+            b"\x2b\x06\x01\x05\x05\x07\x03\x01"
+        }
+        if body(value, oid) == wanted {
             allowed = true
         }
     }
@@ -353,9 +361,27 @@ fn constraints(value: Bytes, depth: u64) -> Result[(), ()] {
     Ok(())
 }
 
-fn usage(data: Bytes, cert: Fields, depth: u64) -> Result[(), ()] {
+type Role: key = Pinned | Anchor | Server | Client
+
+type Extensions {
+    san: Option[Body],
+    limits: Option[Body]
+}
+
+fn usage(data: Bytes, cert: Fields, depth: u64, role: Role) -> Result[Extensions, ()] {
+    let mut found = Extensions(san: None, limits: None)
+    if role == Anchor
+        && cert.version.start == cert.version.end
+        && cert.extensions.start == cert.extensions.end {
+        return Ok(found)
+    }
     if body(data, cert.version) != b"\x02\x01\x02" {
         return Error(())
+    }
+    if role != Pinned
+        && cert.extensions.start == cert.extensions.end
+        && (depth == 0 || role == Anchor) {
+        return Ok(found)
     }
     let mut at = cert.extensions.start
     let all = field(data, mut at, cert.extensions.end, 0x30)?
@@ -384,7 +410,23 @@ fn usage(data: Bytes, cert: Fields, depth: u64) -> Result[(), ()] {
             return Error(())
         }
         let value = body(data, content)
-        if id == b"\x55\x1d\x13" {
+        if role != Pinned && id == b"\x55\x1d\x11" {
+            let mut k = content.start
+            let names = field(data, mut k, content.end, 0x30)?
+            if k != content.end || names.start == names.end {
+                return Error(())
+            }
+            found.san = Some(names)
+        } else if role != Pinned && id == b"\x55\x1d\x1e" {
+            if depth == 0 {
+                return Error(())
+            }
+            found.limits = Some(content)
+        } else if role == Anchor {
+            if critical && id != b"\x55\x1d\x13" && id != b"\x55\x1d\x0f" && id != b"\x55\x1d\x25" {
+                return Error(())
+            }
+        } else if id == b"\x55\x1d\x13" {
             constraints(value, depth)?
         } else if id == b"\x55\x1d\x0f" {
             let mut k = 0u64
@@ -403,18 +445,18 @@ fn usage(data: Bytes, cert: Fields, depth: u64) -> Result[(), ()] {
                 return Error(())
             }
         } else if id == b"\x55\x1d\x25" {
-            server_usage(value)?
+            tls_usage(value, role == Client)?
         } else if id == b"\x55\x1d\x1e" || (critical && !(depth == 0 && id == b"\x55\x1d\x11")) {
             return Error(())
         }
     }
-    if depth > 0 && !set.contains(seen, b"\x55\x1d\x13") {
+    if role != Anchor && depth > 0 && !set.contains(seen, b"\x55\x1d\x13") {
         return Error(())
     }
-    Ok(())
+    Ok(found)
 }
 
-fn valid_signature(der: Bytes, cert: Fields, issuer: Bytes, ca: Fields) -> bool {
+fn valid_signature(der: Bytes, cert: Fields, issuer: Bytes, ca: Fields, allow_rsa: bool) -> bool {
     if body(der, cert.issuer) != body(issuer, ca.subject)
         || body(der, cert.signed_algorithm) != body(der, cert.algorithm)
         || cert.signature.end - cert.signature.start < 2
@@ -434,7 +476,7 @@ fn valid_signature(der: Bytes, cert: Fields, issuer: Bytes, ca: Fields) -> bool 
         ) => algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03"
             && p384.verify_der(point, msg, sig),
         Ed25519(key) => algorithm == b"\x06\x03\x2b\x65\x70" && ed25519.verify(key, msg, sig),
-        Invalid => false,
+        Invalid => allow_rsa && rsa_signature(issuer, ca.spki, algorithm, msg, sig),
     }
 }
 
@@ -482,7 +524,7 @@ pub fn verify_issuer(
             return Error(Expired)
         }
         expiry = order.min(expiry, end)
-        if result.is_err(usage(der, cert, i)) {
+        if result.is_err(usage(der, cert, i, Pinned)) {
             return Error(Invalid)
         }
         if i + 1 < list.len(chain) {
@@ -492,7 +534,7 @@ pub fn verify_issuer(
             }
             if list.slice(der, cert.range.start, cert.range.end)
                 == list.slice(issuer, ca.range.start, ca.range.end)
-                || !valid_signature(der, cert, issuer, ca) {
+                || !valid_signature(der, cert, issuer, ca, false) {
                 return Error(Invalid)
             }
         }

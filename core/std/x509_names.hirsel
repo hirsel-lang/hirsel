@@ -1,0 +1,273 @@
+fn dns_id(name: Bytes, wildcard: bool) -> bool noalloc {
+    let n = list.len(name)
+    if n == 0 || n > 253 {
+        return false
+    }
+    let star = wildcard && n > 2 && name[0] == b'*' && name[1] == b'.'
+    let mut start = if star {
+        2u64
+    } else {
+        0u64
+    }
+    let mut numeric = true
+    let mut labels = 0u64
+    for i in start .. n + 1 {
+        if i == n || name[i] == b'.' {
+            if i == start || i - start > 63 || name[start] == b'-' || name[i - 1] == b'-' {
+                return false
+            }
+            labels += 1
+            if i == n {
+                return !numeric && (!star || labels >= 2)
+            }
+            numeric = true
+            start = i + 1
+        } else {
+            let b = int.to_ascii_lower(name[i])
+            if b >= b'0' && b <= b'9' {
+                continue
+            }
+            if (b < b'a' || b > b'z') && b != b'-' && b != b'_' {
+                return false
+            }
+            numeric = false
+        }
+    }
+    false
+}
+
+fn valid_names(der: Bytes, names: Body) -> bool {
+    let mut at = names.start
+    while at < names.end {
+        let tag = der[at]
+        let Ok(value) = field(der, mut at, names.end, tag) else {
+            return false
+        }
+        let size = value.end - value.start
+        if tag == 0x82 {
+            if !dns_id(body(der, value), true) {
+                return false
+            }
+        } else if tag == 0x81 || tag == 0x86 {
+            if size == 0 {
+                return false
+            }
+            for i in value.start .. value.end {
+                if der[i] == 0 || der[i] >= 128 {
+                    return false
+                }
+            }
+        } else if tag != 0x87 || (size != 4 && size != 16) {
+            return false
+        }
+    }
+    true
+}
+
+fn matches_server(der: Bytes, san: Option[Body], name: String) -> bool {
+    let Some(names) = san else {
+        return false
+    }
+    let wanted = string.as_bytes(name)
+    let n = list.len(wanted)
+    let end = if n > 0 && wanted[n - 1] == b'.' {
+        n - 1
+    } else {
+        n
+    }
+    let host = list.slice(wanted, 0, end)
+    let ip = net.parse_ip(name)
+    if result.is_err(ip) && !dns_id(host, false) {
+        return false
+    }
+    let mut at = names.start
+    while at < names.end {
+        let tag = der[at]
+        let Ok(value) = field(der, mut at, names.end, tag) else {
+            return false
+        }
+        let id = body(der, value)
+        if let Ok(address) = ip {
+            if tag == 0x87 {
+                let found = if list.len(id) == 4 {
+                    net.from_v4_bits(list.word_be(id, 0))
+                } else {
+                    net.from_v6_bits(list.word_be(id, 0), list.word_be(id, 8))
+                }
+                if address == found {
+                    return true
+                }
+            }
+        } else if tag == 0x82 {
+            if http1.equal_ascii(id, host) {
+                return true
+            }
+            if id[0] == b'*' {
+                let mut dot = 0u64
+                while dot < end && host[dot] != b'.' {
+                    dot += 1
+                }
+                if http1.equal_ascii(list.slice(id, 1, list.len(id)), list.slice(host, dot, end)) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn in_dns_subtree(name: Bytes, base: Bytes, excluded: bool) -> bool noalloc {
+    let n = list.len(name)
+    let m = list.len(base)
+    if m == 0 {
+        return true
+    }
+    if n >= m
+        && (n == m || base[0] == b'.' || name[n - m - 1] == b'.')
+        && http1.equal_ascii(list.slice(name, n - m, n), base) {
+        return true
+    }
+    // A wildcard must not straddle an exclusion of one host.
+    if excluded && name[0] == b'*' && base[0] != b'.' {
+        let mut dot = 0u64
+        while dot < m && base[dot] != b'.' {
+            dot += 1
+        }
+        return http1.equal_ascii(list.slice(name, 1, n), list.slice(base, dot, m))
+    }
+    false
+}
+
+fn in_ip_subtree(name: Bytes, base: Bytes) -> bool noalloc {
+    let n = list.len(name)
+    if list.len(base) != n * 2 {
+        return false
+    }
+    for i in 0 .. n {
+        if ((name[i] ^ base[i]) & base[n + i]) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_base(tag: u8, base: Bytes) -> bool noalloc {
+    let n = list.len(base)
+    if tag == 0x82 {
+        return n == 0
+            || dns_id(base, false)
+            || (base[0] == b'.' && dns_id(list.slice(base, 1, n), false))
+    }
+    if tag != 0x87 || (n != 8 && n != 32) {
+        return false
+    }
+    let mut ended = false
+    for i in n / 2 .. n {
+        for bit in 0u64 .. 8 {
+            if base[i] & (0x80u8 >> int.narrow(bit)) == 0 {
+                ended = true
+            } else if ended {
+                return false
+            }
+        }
+    }
+    true
+}
+
+type Subtree {
+    tag: u8,
+    base: Body
+}
+
+fn subtrees(data: Bytes, mut at: u64, end: u64, tag: u8) -> Result[List[Subtree], ()] {
+    let mut out: List[Subtree] = list.new()
+    if at == end || data[at] != tag {
+        return Ok(take out)
+    }
+    let group = field(data, mut at, end, tag)?
+    let mut k = group.start
+    if k == group.end {
+        return Error(())
+    }
+    while k < group.end {
+        let tree = field(data, mut k, group.end, 0x30)?
+        let mut inner = tree.start
+        if inner == tree.end {
+            return Error(())
+        }
+        let kind = data[inner]
+        let base = field(data, mut inner, tree.end, kind)?
+        if inner != tree.end || !valid_base(kind, body(data, base)) {
+            return Error(())
+        }
+        list.push(mut out, Subtree(tag: kind, base))
+    }
+    Ok(take out)
+}
+
+fn allowed_by(
+    data: Bytes,
+    group: List[Subtree],
+    excluded: bool,
+    tag: u8,
+    name: Bytes,
+    mut budget: u64,
+) -> bool {
+    let mut restricted = false
+    for tree in group {
+        if budget == 0 {
+            return false
+        }
+        budget -= 1
+        if tree.tag != tag {
+            continue
+        }
+        restricted = true
+        let base = body(data, tree.base)
+        let inside = if tag == 0x82 {
+            in_dns_subtree(name, base, excluded)
+        } else {
+            in_ip_subtree(name, base)
+        }
+        if inside {
+            return !excluded
+        }
+    }
+    excluded || !restricted
+}
+
+fn constrain_path(
+    chain: List[Bytes],
+    path: List[Step],
+    data: Bytes,
+    limits: Body,
+    mut comparisons: u64,
+) -> Result[(), ()] {
+    let mut at = limits.start
+    let seq = field(data, mut at, limits.end, 0x30)?
+    if at != limits.end || seq.start == seq.end {
+        return Error(())
+    }
+    at = seq.start
+    let permitted = subtrees(data, mut at, seq.end, 0xa0)?
+    let excluded = subtrees(data, mut at, seq.end, 0xa1)?
+    if at != seq.end {
+        return Error(())
+    }
+    for step in path {
+        let Some(san) = step.san else {
+            continue
+        }
+        let der = view chain[step.index]
+        let mut k = san.start
+        while k < san.end {
+            let tag = der[k]
+            let name = field(der, mut k, san.end, tag)?
+            if !allowed_by(data, permitted, false, tag, body(der, name), mut comparisons)
+                || !allowed_by(data, excluded, true, tag, body(der, name), mut comparisons) {
+                return Error(())
+            }
+        }
+    }
+    Ok(())
+}
