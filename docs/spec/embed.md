@@ -831,8 +831,8 @@ applies its own local trust policy. That policy may include revocation and distr
 the system already holds, and its certificate-transparency requirements. A chain that
 policy rejects gets the mapped code above, usually `Invalid`.
 
-On macOS, `Trust.System` uses the Keychain roots read through
-`rustls-native-certs`, at `crates/hirsel-rt-host/src/os_tls.rs` (`system_roots`; the
+On macOS, `Trust.System` reads `SSL_CERT_FILE` / `SSL_CERT_DIR` when set, otherwise
+`/etc/ssl/cert.pem`, through `crates/hirsel-rt-host/src/host/trust.rs` (`system_roots`; the
 variant mapping is `protocol_error`).
 
 ## EMB-8: Refusals

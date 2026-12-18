@@ -29,6 +29,13 @@ fn main() {
         );
         compile("child", "src/stack/child.S", &[]);
     }
+    if cfg!(feature = "native-trust-roots") {
+        compile(
+            "trust_roots",
+            "src/stack/trust_roots.c",
+            &["-std=c11", "-Oz", "-fvisibility=hidden"],
+        );
+    }
     if cfg!(feature = "native-stack") {
         let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo target architecture");
         compile("stack", &format!("src/stack/{arch}.S"), &[]);
