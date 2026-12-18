@@ -114,14 +114,15 @@ def crash_part(args, root, work, engine, name, inputs_path, stop_cases, part):
     build = work / name
     build.mkdir()
     cases = {
-        'deadline': ('hirsel.ai/store_crash@1/runner_crash/stop_main', (), (args.stop_case,) if args.stop_case else stop_cases),
-        'activation': ('hirsel.ai/store_crash@1/runner_crash/main', ('runner-activation', 'runner-activation-genesis'),
+        'deadline': ('hirsel.ai/store_crash@1/runner_crash/stop_main', (),
+                     tuple(c for c in ((args.stop_case,) if args.stop_case else stop_cases) if c in stop_cases)),
+        'activation': ('hirsel.ai/store_crash@1/runner_crash/main', (),
                        ('runner-unavailable-genesis', 'runner-unavailable-install')),
         'l61-crash': ('runner@1/runner/staged_crash_main', (), ('l61-before-release', 'l61-before-flush')),
         'l61-staged': ('runner@1/runner/staged_crash_main', (), ('l61-before-release', 'l61-before-flush')),
     }
     rows = []
-    if part in cases:
+    if part in cases and (cases[part][1] or cases[part][2]):
         entry, scenarios, count_only = cases[part]
         limit = 128 * 1024 * 1024 if part in ('activation', 'deadline') else CRASH_LIMIT
         rows.extend(run_crashes(root, args.compiler, args.crash_runtime, args.cc, inputs_path, build, engine,

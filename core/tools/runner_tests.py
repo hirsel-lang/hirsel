@@ -300,9 +300,12 @@ def l10_holds(values):
     return None not in (bi, br, ei, er) and 0 not in (bi, br, ei, er) and bi == ei and br != er
 
 
-CRASHES = {'runner-cross': 'runner_cross_cuts', 'runner-order': 'runner_order_cuts'}
+CRASHES = {'runner-cross': 'runner_cross_cuts', 'runner-order': 'runner_order_cuts',
+           'runner-activation': 'runner_activation_cuts', 'runner-activation-genesis': 'runner_activation_genesis_cuts',
+           'runner-stop-early': 'runner_stop_early'}
 POISON = 'runner_poison_segment'
-STOP_CASES = ('runner-deadline', 'runner-stop-early', 'runner-stop-twice')
+STOP_CASES = ('runner-deadline', 'runner-stop-twice')
+HIRSEL_CRASH_PARTS = {'activation': ('runner-activation', 'runner-activation-genesis'), 'deadline': ('runner-stop-early',)}
 
 
 def crashes(args, root, engine, scenarios=CRASHES, include_poison=True):
@@ -628,7 +631,7 @@ def main():
     p.add_argument('--crash-runtime', type=Path, default=os.environ.get('HIRSEL_STORE_CRASH_RUNTIME'))
     p.add_argument('--cc', type=Path)
     p.add_argument('--backend', action='append', choices=['evaluator', 'cranelift', 'llvm'])
-    p.add_argument('--stop-case', choices=STOP_CASES)
+    p.add_argument('--stop-case', choices=(*STOP_CASES, 'runner-stop-early'))
     p.add_argument('--case', action='append', help='run only these laws of --part (`buck2 test -- --filter`)')
     p.add_argument('--host-law', choices=HOST_LAWS)
     p.add_argument('--report', type=Path)
@@ -755,8 +758,13 @@ def main():
         for crash_part_name, law in active_crashes.items():
             for engine in natives:
                 try:
-                    row(engine=engine, law=law, passed=True,
-                        result=drain_deadline(args, root, work, engine, f'{law}-{engine}', part=crash_part_name))
+                    hirsel_scenarios = HIRSEL_CRASH_PARTS.get(crash_part_name, ())
+                    if crash_part_name == 'deadline' and args.stop_case:
+                        hirsel_scenarios = tuple(s for s in hirsel_scenarios if s == args.stop_case)
+                    result = drain_deadline(args, root, work, engine, f'{law}-{engine}', part=crash_part_name)
+                    if hirsel_scenarios:
+                        result += crashes(args, root, engine, scenarios=hirsel_scenarios, include_poison=False)
+                    row(engine=engine, law=law, passed=True, result=result)
                 except RuntimeError as error:
                     row(engine=engine, law=law, passed=False, result=str(error))
         if part in (*R1_CRASH_LAWS, 'r1-crash', 'l61-crash'):
