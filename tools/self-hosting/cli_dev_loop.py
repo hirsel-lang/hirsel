@@ -1,6 +1,6 @@
 """Drive the pinned command line through a two-package workspace that uses the
 frozen std@1: check, build, test listing, a dependency edit, a broken edit and
-its repair. Usage: cli_dev_loop.py STATE_DIR (run from the checkout root).
+its repair. Usage: cli_dev_loop.py CACHE_DIR (run from the checkout root).
 """
 
 from hashlib import sha256
@@ -20,7 +20,7 @@ from package_capture import capture, standard_library
 from package_shell_laws import FILES
 from registered_shell import standalone
 from tools.compiler_cycle import development, producer
-from tools.compiler_cycle.seed import read_sources
+from tools.compiler_cycle.build_cache import NativeBuildCache
 from tools.compiler_cycle.session import isolated_command
 
 LIB = "lib/lib.hirsel"
@@ -60,19 +60,10 @@ def workspace():
     return files
 
 
-def driver(state):
-    manifest, _ = read_sources(ROOT / "compiler")
-    try:
-        record = producer.load_producer(state)
-        if record["record"]["baseline_manifest_sha256"] == manifest["manifest_sha256"]:
-            return record
-    except producer.Refused:
-        pass
-    with tempfile.TemporaryDirectory() as tmp:
-        seed = development.open_development(Path(tmp))
-        producer.establish_producer(state, seed["path"], ROOT / "compiler", seed["kit"],
-                                    seed_sha256=development.SEED, shell_sha256=development.SHELL)
-    return producer.load_producer(state)
+def driver(cache, destination):
+    built = producer.cached_driver(cache, ROOT / "compiler", destination)
+    print("driver", "hit" if built.hit else "built", built.digest, len(built.data), flush=True)
+    return built
 
 
 def toolchain(work, kit):
@@ -129,16 +120,16 @@ def write(src, files):
 
 
 def exercise(state):
-    built = driver(state)
-    with tempfile.TemporaryDirectory() as tmp:
+    with NativeBuildCache.open(state) as cache, tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        built = driver(cache, work / "driver")
         seed = development.open_development(work)
         tools = toolchain(work, seed["kit"])
-        cli = command_line(seed["path"], seed["kit"], built["record"]["producer_sha256"], work / "hirsel")
+        cli = command_line(seed["path"], seed["kit"], built.digest, work / "hirsel")
         files = workspace()
         src = work / "src"
         write(src, files)
-        invoke = launcher(cli, built["path"], tools, src)
+        invoke = launcher(cli, work / "driver", tools, src)
 
         checked = invoke("check", "app")
         assert checked[0] == 0 and checked[1].startswith(b"accepted: ") and checked[2] == b"", checked

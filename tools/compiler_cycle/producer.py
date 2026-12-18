@@ -163,6 +163,59 @@ class ProducerSession:
         return {"pid": self.pid, "requests": self.requests, "exit_rc": exit_info["exit_rc"]}
 
 
+def _fixed_point(work, previous, expected, kit, units, runner_cmd=None, expected_stages=None):
+    stages = {}
+    for stage in ("c1", "c2", "c3"):
+        dest = work / stage
+        result = fresh_layout(previous, kit, units, dest, expected_sha256=expected, runner_cmd=runner_cmd)
+        if result["rc"] != 0:
+            raise Refused(f"{stage} layout failed (rc {result['rc']}): {result['stderr'][-2000:]}")
+        identity = {"input_sha256": expected, "sha256": result["candidate_sha256"],
+                    "bytes": result["candidate_bytes"]}
+        if expected_stages is not None and expected_stages.get(stage) != identity:
+            raise Refused(f"{stage} differs from the declared stage before use")
+        stages[stage] = {**identity, "layout_ms": result["layout_ms"]}
+        previous, expected = dest, result["candidate_sha256"]
+
+    _verified_compiler(previous, expected)
+    if stages["c2"]["sha256"] != expected or (work / "c2").read_bytes() != previous.read_bytes():
+        raise Refused(f"no fixpoint: C2 {stages['c2']['sha256']} differs from C3 {expected}")
+    return previous, expected, stages
+
+
+def cached_driver(cache, compiler_root: Path, destination: Path):
+    """Materialize the verified Direct fixed point, keyed by its ordered sources and manifests."""
+    from .build_cache import ComponentSpec
+
+    def snapshot():
+        for name in ("hirsel.lock", "hirsel.hcfg"):
+            path = compiler_root / name
+            if path.is_symlink() or not path.is_file():
+                raise Refused(f"missing or symlinked workspace input: {path}")
+        return read_sources(compiler_root)
+
+    manifest, units = snapshot()
+    spec = ComponentSpec("hirsel-compiler-fixed-point", tuple(units),
+                         deps=(("compiler-manifest", manifest["manifest_sha256"]),))
+
+    def unchanged():
+        if snapshot() != (manifest, units):
+            raise Refused("compiler inputs changed during driver build or reuse")
+
+    def build(seed, resolved, work):
+        image, digest, _ = _fixed_point(work, seed["path"], seed["record"]["producer_sha256"], seed["kit"], resolved)
+        data = image.read_bytes()
+        if sha256_bytes(data) != digest:
+            raise Refused("compiler changed after convergence")
+        unchanged()
+        return data
+
+    result = cache.build_component(spec, builder=build)
+    unchanged()
+    _publish(result.data, destination)
+    return result
+
+
 def establish_producer(
     state_dir: Path,
     seed: Path,
@@ -195,23 +248,7 @@ def establish_producer(
         manifest, units = read_sources(compiler_root)
         previous = work / "seed"
         _publish(image, previous)
-        expected = seed_sha256
-        stages = {}
-        for stage in ("c1", "c2", "c3"):
-            dest = work / stage
-            result = fresh_layout(previous, kit, units, dest, expected_sha256=expected, runner_cmd=runner_cmd)
-            if result["rc"] != 0:
-                raise Refused(f"{stage} layout failed (rc {result['rc']}): {result['stderr'][-2000:]}")
-            identity = {"input_sha256": expected, "sha256": result["candidate_sha256"],
-                        "bytes": result["candidate_bytes"]}
-            if expected_stages is not None and expected_stages.get(stage) != identity:
-                raise Refused(f"{stage} differs from the declared stage before use")
-            stages[stage] = {**identity, "layout_ms": result["layout_ms"]}
-            previous, expected = dest, result["candidate_sha256"]
-
-        _verified_compiler(previous, expected)
-        if stages["c2"]["sha256"] != expected or (work / "c2").read_bytes() != previous.read_bytes():
-            raise Refused(f"no fixpoint: C2 {stages['c2']['sha256']} differs from C3 {expected}")
+        previous, expected, stages = _fixed_point(work, previous, seed_sha256, kit, units, runner_cmd, expected_stages)
         record = {
             "version": 2,
             "established_at": utc_now(),

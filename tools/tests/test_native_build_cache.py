@@ -7,7 +7,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from tools.compiler_cycle import producer
 from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.development import open_development
 from tools.compiler_cycle.errors import Refused
@@ -16,6 +18,51 @@ from tools.compiler_cycle.session import isolated_command
 
 
 class NativeBuildCacheLaws(unittest.TestCase):
+    def test_driver_reopens_the_fixed_point_and_rejects_changed_inputs(self) -> None:
+        compiler = Path(__file__).resolve().parents[2] / "compiler"
+        with tempfile.TemporaryDirectory(prefix="hirsel-driver-law-") as tmp:
+            base = Path(tmp)
+            root = base / "cache"
+            with patch.object(producer, "fresh_layout", wraps=fresh_layout) as layout:
+                with NativeBuildCache.open(root) as cache:
+                    cold = producer.cached_driver(cache, compiler, base / "cold")
+                self.assertFalse(cold.hit)
+                self.assertEqual(layout.call_count, 3)
+                with NativeBuildCache.open(root, create=False) as cache:
+                    warm = producer.cached_driver(cache, compiler, base / "warm")
+                self.assertTrue(warm.hit)
+                self.assertEqual(layout.call_count, 3)
+            self.assertEqual((base / "warm").read_bytes(), (base / "cold").read_bytes())
+            source = b"fn answer() -> u8 { 42 }\n"
+            run = subprocess.run([*isolated_command(base / "warm"), "check", f"main:{len(source)}"],
+                                 input=source, capture_output=True, env={})
+            self.assertEqual((run.returncode, run.stdout, run.stderr), (0, b"accepted: 1 functions\n", b""))
+
+            with NativeBuildCache.open(root, create=False) as cache:
+                edited = base / "compiler"
+                manifest, _ = producer.read_sources(compiler)
+                for entry in manifest["entries"]:
+                    dest = edited / entry["logical_path"]
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes((compiler / entry["logical_path"]).read_bytes())
+                lock = edited / "hirsel.lock"
+                lookup = cache.lookup
+
+                def change_lock(scope, key):
+                    hit = lookup(scope, key)
+                    self.assertIsNotNone(hit)
+                    lock.write_bytes(lock.read_bytes() + b"\n")
+                    return hit
+
+                with patch.object(cache, "lookup", side_effect=change_lock):
+                    with self.assertRaisesRegex(Refused, "compiler inputs changed"):
+                        producer.cached_driver(cache, edited, base / "changed")
+                self.assertFalse((base / "changed").exists())
+                lock.unlink()
+                with self.assertRaisesRegex(Refused, "hirsel.lock"):
+                    producer.cached_driver(cache, edited, base / "missing")
+                self.assertFalse((base / "missing").exists())
+
     def test_cold_warm_affected_only_invalidation_and_revert(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hirsel-nbc-law-") as tmp:
             base = Path(tmp)
