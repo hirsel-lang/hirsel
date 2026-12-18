@@ -13,13 +13,14 @@ import time
 from tools.lib.atomic import atomic_write_bytes, atomic_write_json, utc_now
 from tools.lib.hashutil import sha256_bytes, sha256_file
 
-from . import scoped
+from . import construction, scoped
 from .cases import (
     CaseSpec,
     RuntimeFailure,
     check_expectation,
     load_pinned_fixture,
     observe_case,
+    parse_lower_graphs,
     verify_source_witness,
 )
 from .errors import Refused
@@ -319,7 +320,7 @@ def run_cycle(
     subject_bytes, subject_sha = load_pinned_fixture(case.subject_fixture)
     witness_bytes: bytes | None = None
     witness_sha: str | None = None
-    if run_witness and case.witness_fixture is not None:
+    if (run_witness or case.kind == "construction") and case.witness_fixture is not None:
         witness_bytes, witness_sha = load_pinned_fixture(case.witness_fixture)
     if producer_session.sha256 != record["producer_sha256"] or producer_session.kit != producer["kit"]:
         raise Refused("producer session does not serve this state's producer and registered shell")
@@ -395,7 +396,7 @@ def run_cycle(
     if built["rc"] != 0:
         return finish("admission_refused" if built["rc"] in (75, 125) else "build_failed", [])
 
-    if case.kind == "scoped":
+    if case.kind in ("scoped", "construction"):
         receipt["build"]["checked_bodies"] = [c["name"] for c in producer_session.causes if c["checked"]]
 
     candidate_sha = built["candidate_sha256"]
@@ -442,7 +443,20 @@ def run_cycle(
         else:
             reply = session.request(case.session_mode, subject_bytes)
             receipt["intervals_ms"]["exec_ms"] = reply["exec_ms"]
-        if witness_bytes is not None:
+        if witness_bytes is not None and case.kind == "construction":
+            w_lower = session.request("lower", witness_bytes)
+            if w_lower["status"] != 0:
+                raise Refused(f"construction lower refused: {w_lower['body']!r}")
+            name, graph, first, second, target = construction.construction_calls(parse_lower_graphs(w_lower["body"]))
+            w_graph = session.request("graph", graph.encode())
+            witness_ms = w_lower["exec_ms"] + w_graph["exec_ms"]
+            receipt["witness"] = {
+                "fixture": case.witness_fixture, "sha256": witness_sha, "function": name,
+                "graph_sha256": sha256_bytes(graph.encode()), "graph": graph,
+                "first": first, "second": second, "failure": target,
+                "report": observe_case(case, w_graph["status"], w_graph["body"]),
+            }
+        elif witness_bytes is not None:
             w_lower = session.request("lower", witness_bytes)
             witness_ms += w_lower["exec_ms"]
             witness_check = verify_source_witness(w_lower["status"], w_lower["body"])
@@ -469,7 +483,7 @@ def run_cycle(
         receipt["launch"]["unanswered"] = session.unanswered
         return finish("candidate_exited", [str(exc)])
     except Refused as exc:
-        if case.kind == "scoped":
+        if case.kind in ("scoped", "construction"):
             receipt["launch"] = session.close()
             receipt["intervals_ms"]["witness_ms"] = _ms_since(started)
             return finish("observation_mismatch", [str(exc)])
@@ -494,6 +508,19 @@ def run_cycle(
         else:
             observed = observe_case(case, reply["status"], reply["body"])
         mismatches = check_expectation(case, observed, expected, case.name)
+        if case.kind == "construction" and receipt["witness"]:
+            witness = receipt["witness"]
+            try:
+                names = construction.cleanup_names(witness["graph"], witness["failure"])
+                if len(names) != 1:
+                    raise Refused(f"expected one cleanup input, got {sorted(names)}")
+                witness["cleanup_name"] = next(iter(names))
+                site = str(witness["second"])
+                for key in ("after", "sites"):
+                    if (witness["cleanup_name"] in witness["report"][key][site]) != (expected_override is None):
+                        raise Refused(f"wrong cleanup live set at i{site} in {key}")
+            except (Refused, KeyError) as exc:
+                mismatches.append(f"construction witness: {exc}")
     except Refused as exc:
         observed = {"rc": reply["status"]}
         if isinstance(reply["body"], str):
@@ -688,6 +715,11 @@ def run_control(
             raise Refused("lowering edit did not change the emitted executable")
         if case.kind == "scoped":
             scoped.verify_edit(case.name, base, mut)
+        if case.kind == "construction":
+            if mut["build"]["checked_bodies"] != ["liveness.record_sites"] or mut["build"]["work"]["checked"] != 1:
+                raise Refused("expected one recheck of liveness.record_sites")
+            if case.witness_fixture:
+                construction.check_source_edit(base["witness"], mut["witness"])
         if mut["last_good_after"] != base_bin_sha:
             raise Refused("mutated step unexpectedly altered last_good")
         # The resident answer must be the bytes a producer with no session state lays out.
@@ -732,6 +764,8 @@ def run_control(
             raise Refused(f"recovered step failed: {rec['status']} {rec['mismatches']}")
         if rec["build"]["candidate_sha256"] != mut["build"]["candidate_sha256"]:
             raise Refused("recovered edit did not lay out to the edited executable's bytes")
+        if case.kind == "construction" and rec["witness"] != mut["witness"]:
+            raise Refused("repair changed the construction witness")
         if rec["source_manifest"] != mut["source_manifest"] or rec["observed"] != mut["observed"]:
             raise Refused("repair did not reproduce the edited source and result")
 
@@ -746,6 +780,8 @@ def run_control(
             raise Refused("restored source manifest digest does not match baseline")
         if rest["build"]["candidate_sha256"] != base_bin_sha:
             raise Refused("restored sources did not lay out to the baseline executable byte for byte")
+        if case.kind == "construction" and rest["witness"] != base["witness"]:
+            raise Refused("revert changed the construction witness")
         if rest["observed"] != base["observed"]:
             raise Refused("restored candidate output does not match baseline")
 

@@ -170,7 +170,9 @@ USAGE = (
     "\nbaseline and control compose the registered shell from the Direct kit inputs\n"
     "HIRSEL_DIRECT_KIT, HIRSEL_KIT_{KERNEL,PROVIDER,SUPERVISOR,LOADER,PROVIDER_X86_64} and\n"
     "HIRSEL_TARGET_SHELL_X86_64; a cycle lays the edited compiler out with the baseline producer.\n"
-    "\ncases: e0 (control only), e1, e2 (alias e2-literal), e2-loan, e3, e4, e5, e6"
+    "\ne1-construction needs HIRSEL_COMPILER_CYCLE_CONSTRUCTION_SOURCE set to the pinned source file."
+    "\ne1-construction-graph checks the raw graph alone."
+    "\ncases: e0 (control only), e1, e1-construction, e1-construction-graph, e2 (alias e2-literal), e2-loan, e3, e4, e5, e6"
 )
 
 
@@ -202,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog=f"tools/compiler-cycle {mode}", allow_abbrev=False)
     if mode != "baseline":
-        parser.add_argument("case", help="Case to execute (e0 control only, e1, e2, e2-literal, e2-loan, e3, e4, e5, e6).")
+        parser.add_argument("case", help="Case to execute (e0 control only, e1, e1-construction, e1-construction-graph, e2, e2-literal, e2-loan, e3, e4, e5, e6).")
         _add_launch_args(parser)
     if mode != "cycle":
         _add_seed_args(parser)
@@ -231,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
 
         case = resolve_case(parsed.case)
         if mode == "cycle":
+            if parsed.skip_witness and case.kind == "construction":
+                raise Refused("use e1-construction-graph for the graph alone")
             if case.mutation is None:
                 raise Refused("unchanged work requires two revisions in one session: use 'control e0'")
             # One command is one cold resident session; `control` keeps one across its edits.

@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.compiler_cycle import cases, producer, runner, scoped, seed, session  # noqa: E402
+from tools.compiler_cycle import cases, construction, producer, runner, scoped, seed, session  # noqa: E402
 from tools.compiler_cycle.errors import Refused  # noqa: E402
 from tools.lib.hashutil import sha256_bytes, sha256_file  # noqa: E402
 
@@ -207,6 +207,40 @@ class FixturesAndParsersTest(unittest.TestCase):
             victim.write_bytes(victim.read_bytes() + b"\n")
             with self.assertRaisesRegex(Refused, "fixture digest mismatch"):
                 cases.load_pinned_fixture("e1_failure_edge.graph", copy)
+
+    def test_construction_keeps_earlier_flow_homes_and_resume(self):
+        case = cases.resolve_case("e1-construction")
+        raw, digest = cases.load_pinned_fixture(case.subject_fixture)
+        self.assertEqual(digest, "050d95cc561c9f8f61c5f7634f57183597fdcc4dda21b11e4feae3e148e0e4bf")
+        self.assertEqual(construction.cleanup_names(raw.decode(), "b1"), {"a3"})
+        self.assertEqual(case.mutation, cases.resolve_case("e1").mutation)
+        base, edit = case.baseline_expected, case.mutated_expected
+        for key in ("after", "sites", "resume"):
+            self.assertEqual([k for k in base[key] if base[key][k] != edit[key][k]], ["6"])
+            self.assertEqual(base[key]["6"], [*edit[key]["6"], "a3"])
+            self.assertIn("a3", edit[key]["4"])
+        self.assertEqual(edit["homes"]["a3"], 56)
+        for key in ("after", "sites", "resume"):
+            stale = dict(edit, **{key: {**edit[key], "4": edit[key]["4"][:-1]}})
+            self.assertTrue(cases.check_expectation(case, stale, edit, "lost flow"))
+
+    def test_construction_finds_calls_by_callee_and_refuses_bare_propagation(self):
+        make = "graph v1\nvalues 0\nb0:\n  raise unwrap\n"
+        duo = ("graph v1\nvalues 4\nb0(v0, v1):\n  v2 = call f8 (v0)\n  step fail b1\n"
+               "  v3 = call f8 (v1) fail b1\n  return v0\nb1:\n  propagate\n")
+        _, _, first, second, target = construction.construction_calls([("f8", make), ("f9", duo)])
+        self.assertEqual((first, second, target), (0, 2, "b1"))
+        with self.assertRaisesRegex(Refused, "0 drops"):
+            construction.cleanup_names(duo, target)
+        cleanup = duo.replace("  propagate", "  call f5 (v2)\n  propagate")
+        self.assertEqual(construction.cleanup_names(cleanup, target), {"v2"})
+        before = {"graph_sha256": "same", "second": second, "cleanup_name": "v2",
+                  "report": {"after": {"1": ["v2"], "2": ["v2"]}, "sites": {"1": ["v2"], "2": ["v2"]}}}
+        after = dict(before, report={"after": {"1": ["v2"], "2": []}, "sites": {"1": ["v2"], "2": []}})
+        construction.check_source_edit(before, after)
+        after["report"]["sites"]["1"] = []
+        with self.assertRaisesRegex(Refused, "sites delta"):
+            construction.check_source_edit(before, after)
 
     def test_graph_report_parser_and_e1_delta(self):
         baseline_out = (

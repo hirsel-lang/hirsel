@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import json
+import os
 from pathlib import Path
 import re
 
 from tools.lib.hashutil import sha256_bytes
 
+from .construction import graph_expectation
 from .errors import Refused
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
@@ -67,6 +69,10 @@ def load_pinned_fixture(name: str, fixtures_dir: Path = FIXTURES_DIR) -> tuple[b
     if not isinstance(entry, dict):
         raise Refused(f"unlisted fixture: {name}")
     path = fixtures_dir / name
+    if key := entry.get("external"):
+        if not os.environ.get(key):
+            raise Refused(f"set {key} to the pinned {name} file")
+        path = Path(os.environ[key])
     if not path.is_file() or path.is_symlink():
         raise Refused(f"missing or symlinked fixture: {path}")
     raw = path.read_bytes()
@@ -162,7 +168,7 @@ def parse_check_reply(status: int, body: str) -> dict:
 
 
 def observe_case(case: CaseSpec, status: int, body: str) -> dict:
-    if case.kind == "graph":
+    if case.kind in ("graph", "construction"):
         if status != 0:
             raise Refused(f"graph case {case.name} failed (status={status}): {body.strip()!r}")
         parsed = parse_graph_report(body)
@@ -170,6 +176,8 @@ def observe_case(case: CaseSpec, status: int, body: str) -> dict:
             "rc": status,
             "after": {str(k): v for k, v in sorted(parsed["after"].items())},
             "frame_size": parsed["frame_size"],
+            **({"homes": parsed["homes"], "resume": {str(k): v for k, v in parsed["resume"].items()}}
+               if case.kind == "construction" else {}),
             "sites": {str(k): v for k, v in sorted(parsed["sites"].items())},
             "resume_refused": [[s, a] for s, a in parsed["resume_refused"]],
         }
@@ -365,7 +373,22 @@ CASES: dict[str, CaseSpec] = {
     ),
 }
 
+CASES["e1-construction"] = replace(
+    CASES["e1"],
+    name="e1-construction",
+    kind="construction",
+    subject_fixture="e1_construction.graph",
+    witness_fixture="e1_failure_edge_source.hirsel",
+    baseline_expected=graph_expectation(False),
+    mutated_expected=graph_expectation(True),
+)
+CASES["e1-construction-graph"] = replace(
+    CASES["e1-construction"], name="e1-construction-graph", witness_fixture=None,
+)
+
 ALIASES: dict[str, str] = {
+    "e1-construction": "e1-construction",
+    "e1-construction-graph": "e1-construction-graph",
     "e0": "e0",
     "e1": "e1",
     "e2": "e2",
