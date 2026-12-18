@@ -37,6 +37,13 @@ type Script: send {
     reply: Bytes
 }
 
+fn verified(mut peer: Served[NetOp], mut call: Call[NetOp]) -> NetReply {
+    assert(provide.tls_profile(call) == Some(PublicWeb1))
+    let receipt = b"\x00\x01\x04\x03\x1d\x00\x02\x13\x01\x00"
+    assert(provide.fill(mut peer, mut call, receipt) == list.len(receipt))
+    Secured(Handshake(protocol: None, peer: (0, 0, 0, 0)))
+}
+
 fn serve_package(take job: (Served[NetOp], List[Script])) waits {
     let (take port, take steps) = take job
     let mut peer = take port
@@ -51,12 +58,7 @@ fn serve_package(take job: (Served[NetOp], List[Script])) waits {
                 sockets += 1
                 Socket(sockets, net.localhost(443))
             },
-            Handshake(..) => {
-                assert(provide.tls_profile(call) == Some(PublicWeb1))
-                let receipt = b"\x00\x01\x04\x03\x1d\x00\x02\x13\x01\x00"
-                assert(provide.fill(mut peer, mut call, receipt) == list.len(receipt))
-                Secured(Handshake(protocol: None, peer: (0, 0, 0, 0)))
-            },
+            Handshake(..) => verified(mut peer, mut call),
             Ready(..) => Failed(TimedOut),
             Released(..) => {
                 closed += 1
@@ -241,5 +243,78 @@ fn package_git_anonymous_redirects(tasks: Tasks) -> Result[(), ()] waits {
     }
     let _ = take s
     result.unwrap(task.join(take child))
+    Ok(())
+}
+
+const WANTED: String = "799860da91a0155c817c82e630aca82f8168c212dafd0bc776ab7b184679b949"
+
+fn upload_peer(take port: Served[NetOp]) -> Bytes waits {
+    let mut peer = take port
+    let mut payload = b"000dpackfile\n008c\x01"
+    list.append(mut payload, git.commit_fixture())
+    list.append(mut payload, b"0000")
+    let mut reply = string.into_bytes(
+        "HTTP/1.1 200 OK\r\nContent-Length: \(list.len(payload))\r\n\r\n",
+    )
+    list.append(mut reply, payload)
+    let mut sent: Bytes = list.with_capacity(8192)
+    while let Some(take next) = provide.next(mut peer) {
+        let mut call = take next
+        let answer: NetReply = match provide.net_op(call) {
+            Connect(..) => Socket(1, net.localhost(443)),
+            Handshake(..) => verified(mut peer, mut call),
+            Send(prefix: n, tail: m, ..) => {
+                provide.payload(call, 1, mut sent)
+                provide.payload(call, 2, mut sent)
+                Count(n + m)
+            },
+            Recv(..) => {
+                let written = provide.fill(mut peer, mut call, reply)
+                assert(written == list.len(reply))
+                Count(written)
+            },
+            Released(..) => Done,
+            _ => fail("unexpected operation")
+        }
+        result.unwrap(provide.reply(mut peer, take call, provide.net_reply(answer)))
+    }
+    take sent
+}
+
+@test
+fn package_git_upload_and_verify(tasks: Tasks) -> Result[(), ()] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let (n, take port) = provide.net(bytes 65536)
+    let worker = task.spawn(tasks, bytes 262144, take port, upload_peer)
+    let pool = result.unwrap(client.open(n, c, tasks, System, Git(REPO), 1))
+    let mut budget = git.budget(REPO)
+    let caps = git.Capabilities(format: Sha256, announced: true, shallow: true)
+    let exchange = git_exchange(
+        pool,
+        REPO,
+        Anonymous,
+        Upload(caps, WANTED),
+        mut budget,
+        1000,
+        no_echo,
+    )
+    let _ = take pool
+    let wire = match task.join(take worker) {
+        Ok(take data) => take data,
+        Error(Failed(causes)) => fail(task.causes_text(causes)),
+        _ => fail("peer cancelled"),
+    }
+    assert(std.list.starts_with(wire, b"POST /my.git/git-upload-pack HTTP/1.1\r\n"))
+    assert(std.list.find_slice(wire, b"application/x-git-upload-pack-request") != None)
+    assert(std.list.find_slice(wire, b"application/x-git-upload-pack-result") != None)
+    let body = option.unwrap(std.list.find_slice(wire, b"\r\n\r\n")) + 4
+    assert(list.slice(wire, body, list.len(wire)) == result.unwrap(git.fetch(caps, WANTED)))
+    let pack = match take exchange {
+        Ok(Answer(Received(take data))) => take data,
+        Error(Protocol(take why)) => fail(take why),
+        _ => fail("unverified upload"),
+    }
+    let tree = result.unwrap(git.root(pack, WANTED))
+    assert(git.metadata(pack, tree) == Some((Tree, 0)))
     Ok(())
 }
