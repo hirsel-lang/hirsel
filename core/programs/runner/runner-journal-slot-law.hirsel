@@ -505,6 +505,40 @@ fn check_selected_stream_budget(
     Ok(())
 }
 
+fn slot_law_source(mut service: store.JournalService, prefix: String) -> StreamedBacking waits {
+    StreamedBacking(
+        slot: result.unwrap(store.journal_slot(mut service, prefix)),
+        op_ms: 5000u64,
+        checkpoint: None,
+        claim_auth: Some(budget_adopt_auth()),
+    )
+}
+
+fn slot_law_selected(
+    mut service: store.JournalService,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+) -> (Backing, StreamLifetime, store.Settings) waits {
+    let source = slot_law_source(mut service, "p1/")
+    let mut sizes = store.default_settings()
+    sizes.create = Some(true)
+    let input = store.writer_opening(StreamedBucket(Relayed(false)), 134217728u64, sizes)
+    let (
+        take prepared,
+        open,
+        take lifetime,
+    ) = result.unwrap(select_streamed_bucket(take source, input, tasks, clock, random, false))
+    // Use the simulator's actual genesis witness to quote the seated transport.
+    // No remote open is attempted with this local slot.
+    let backing = Backing(
+        source: SelectedStream(true, take prepared, open),
+        share: None,
+        settle_for_fork: None,
+    )
+    (take backing, take lifetime, take sizes)
+}
+
 @test
 fn selected_stream_preserves_whole_floor(
     tasks: Tasks,
@@ -513,28 +547,12 @@ fn selected_stream_preserves_whole_floor(
 ) -> Result[(), String] waits {
     let bucket = s3.bucket.start(tasks, clock, s3.bucket.spec(942903u64))
     let mut service = slot_law_service(bucket, tasks, random, 4096u64, store.FRAME_LIMIT + 4096u64)
-    let slot = result.unwrap(store.journal_slot(mut service, "p1/"))
-    let source = StreamedBacking(
-        slot: take slot,
-        op_ms: 5000u64,
-        checkpoint: None,
-        claim_auth: Some(budget_adopt_auth()),
-    )
-    let mut sizes = store.default_settings()
-    sizes.create = Some(true)
-    let input = store.writer_opening(StreamedBucket(Relayed(false)), 134217728u64, sizes)
     let (
-        take prepared,
-        open,
+        take selected,
         take lifetime,
-    ) = result.unwrap(select_streamed_bucket(take source, input, tasks, bucket.time, random, false))
-    // Use the simulator's actual genesis witness to quote the seated transport.
-    // No remote open is attempted with this local slot.
-    let mut backing = Backing(
-        source: SelectedStream(true, take prepared, open),
-        share: None,
-        settle_for_fork: None,
-    )
+        take sizes,
+    ) = slot_law_selected(mut service, tasks, bucket.time, random)
+    let mut backing = take selected
     let outcome = result.unwrap(
         bound bytes 134217728u64 {
             check_selected_stream_budget(mut backing, bucket.time, sizes)
@@ -542,6 +560,103 @@ fn selected_stream_preserves_whole_floor(
     )
     drop(take backing)
     drop(take lifetime)
+    result.unwrap(store.close_journal_service(take service))
+    let _ = s3.bucket.finish(take bucket)
+    take outcome
+}
+
+fn check_streamed_startup_funding(
+    mut backing: Backing,
+    clock: Clock,
+    sizes: store.Settings,
+) -> Result[(), String] waits {
+    // At this seated share the default writer's cut costs 280,139,266 beyond
+    // write room including the reclaim page. The host offers 64 MiB less 16 MiB.
+    let share = 1107009629u64
+    let held = 1207959552u64 - 59041784u64 - 65536u64 - share
+    let Ok(
+        (opening, whole, debit, _, _, _),
+    ) = selected_stream_quote(backing, clock, sizes, held) else {
+        return Error("refused a fully funded automatic opening")
+    }
+    let ask = store.opening_phase_bytes(opening)
+    if ask != 0u64 || debit != share || whole != share || opening.share != share - 2346u64 {
+        return Error("automatic Store borrowed \(ask) with \(debit) of \(whole) charged locally")
+    }
+    // A caller asking for that share explicitly still requests its entire
+    // phase, and a one-byte shortage is fatal even with room in the root.
+    backing.share = Some(share)
+    let Ok((explicit, _, base, _, _, _)) = selected_stream_quote(backing, clock, sizes, held) else {
+        return Error("refused explicit Store share")
+    }
+    let phase = store.opening_phase_bytes(explicit)
+    if phase != 280139266u64 {
+        return Error("unexpected explicit phase \(phase)")
+    }
+    backing.share = None
+    let mut supplied = clone(sizes)
+    supplied.limits = Some(store.default_limits())
+    let Ok((bound, _, _, _, _, _)) = selected_stream_quote(backing, clock, supplied, held) else {
+        return Error("refused explicit Store limits")
+    }
+    if store.opening_phase_bytes(bound) != phase {
+        return Error("ignored explicit Store limits")
+    }
+    for available in [50331648u64, 280139265u64] {
+        let lender = scoped fn(n: u64) -> Result[bool, Capacity] {
+            if n > available {
+                Error(Capacity(requested: n, available))
+            } else {
+                Ok(true)
+            }
+        }
+        let Error(Open(Store(Full(Workspace(cap))))) = fund_open(base, phase, lender) else {
+            return Error("started despite a refused phase")
+        }
+        if cap.requested != phase || cap.available != available {
+            return Error("wrong workspace refusal")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn automatic_streamed_place_starts_with_default_workspace(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    network: Net,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let bucket = s3.bucket.start(tasks, clock, s3.bucket.spec(942904u64))
+    let mut service = slot_law_service(bucket, tasks, random, 4096u64, store.FRAME_LIMIT + 4096u64)
+    let (
+        take selected,
+        take lifetime,
+        take sizes,
+    ) = slot_law_selected(mut service, tasks, bucket.time, random)
+    let mut backing = take selected
+    let funding = result.unwrap(
+        bound bytes 1207959552u64 {
+            check_streamed_startup_funding(mut backing, bucket.time, sizes)
+        },
+    )
+    drop(take backing)
+    drop(take lifetime)
+    let outcome = match take funding {
+        Error(take why) => Error(take why),
+        Ok(()) => {
+            let source = slot_law_source(mut service, "p2/")
+            let backing = streamed_bucket_backing(take source)
+            let mut config = budget_config(take backing, bucket.time, random, tasks, network, sink)
+            config.sizes.create = Some(true)
+            config.session = wire_defaults(65536u64, std.http_origin.native_origin())
+            config.n_place = 8388608u64
+            config.max_sessions = 2u64
+            config.publisher_bytes = Some(8388608u64)
+            open_sized_place(take config, 0u64)
+        },
+    }
     result.unwrap(store.close_journal_service(take service))
     let _ = s3.bucket.finish(take bucket)
     take outcome
