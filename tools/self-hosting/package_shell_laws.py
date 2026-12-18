@@ -11,6 +11,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from package_capture import capture, standard_library
+from package_shell_cases import suite_cases
 from tools.compiler_cycle.producer import load_producer
 from tools.compiler_cycle.session import SessionV1Client, isolated_command
 
@@ -135,91 +136,6 @@ pkg_v1.Lock(
         "hirsel.lock": pkg_lock,
     }, member=".", error=b"hirsel.lock:1: missing frozen dependency local/x@1")
     return capture(files)
-
-
-def suite_cases(request):
-    files = dict(FILES)
-    files["app/hirsel.hcfg"] = files["app/hirsel.hcfg"].replace(
-        b"    program:", b'    tests: Some(Tests(sources: [("tests/laws.hirsel", "laws")], grants: [Stdout], runs: [])),\n    program:')
-    files["app/tests/laws.hirsel"] = b'''@test
-fn pass(out: Stdout) waits { let _ = stdout.write(out, "pass\\n") }
-@test
-fn fault() {
-    assert(answer.code(same.make()) == 0u8)
-}
-@test
-fn returned() -> Result[(), Exit] { Error(Exit(status: 0)) }
-@test
-fn omitted() { fail("not selected") }
-'''
-    fault, passed, returned, omitted = ("local/app@1/laws/" + n for n in ("fault", "pass", "returned", "omitted"))
-    exact = ("--exact", fault, "--exact", passed, "--exact", returned)
-
-    def build(flags, **kw):
-        return request("tests", capture(files), mode="test", flags=flags, **kw)["body"]
-
-    def listing(*flags, **kw):
-        return build(("--list", *flags), **kw)
-
-    def run(image, args, status, stdout=b"", stderr=b""):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "tests"
-            path.write_bytes(image)
-            path.chmod(0o500)
-            p = subprocess.run([*isolated_command(path), *args], input=b"", capture_output=True)
-            assert (p.returncode, p.stdout, p.stderr) == (status, stdout, stderr), p
-
-    def observe(image, number):
-        run(image, [fault], 101, stderr=(
-            f'Fail("assert") at app/tests/laws.hirsel:5:5: differ: {number} vs 0\n').encode())
-        run(image, [returned], 1)
-        run(image, [passed], 0, stdout=b"pass\n")
-
-    assert listing("--exact", passed, "--exact", passed) == (passed + "\n").encode()
-    for filters in [("--filter", "absent"), ("--filter", "/pass", "--filter", "absent")]:
-        listing(*filters, status=2, refuse=b'--filter "absent" matches no test of local/app@1\n')
-    listing("--exact", fault, "--filter", "/pass", status=2,
-            refuse=b'--filter "/pass" matches no test of local/app@1\n')
-    listing("--exact", "local/app@1/main/main", status=2,
-            refuse=b'--exact "local/app@1/main/main": that definition exists but is not a test')
-    listing("--filter", "absent", pin="0" * 64, refuse=b"capture digest mismatch")
-    first = build(exact)
-    observe(first, 41)
-    assert build(exact) == first
-    for args in ([], [passed, fault], [omitted], [passed[:-1]], [passed + "x"]):
-        run(first, args, 64)
-    run(build(("--filter", "/pass")), [], 0, stdout=b"pass\n")
-    filtered = build(("--filter", "/fault", "--filter", "/returned"))
-    run(filtered, [passed], 64)
-    run(filtered, [returned], 1)
-    build(("--filter", "absent"), refuse=b"matches no test")
-    build(exact + ("--exact", "local/math@1/math/make"), refuse=b"not a test")
-    build(exact + ("--exact", fault), refuse=b"duplicate")
-    build(("--exact", passed, "--exact", fault), refuse=b"selection differs from listing")
-    files["lib/lib.hirsel"] += b"@test\nfn foreign_test() {}\n"
-    listing("--exact", "local/math@1/math/foreign_test", status=2, refuse=b"belongs to local/math@1")
-    build(exact + ("--exact", "local/math@1/math/foreign_test"), refuse=b"belongs to local/math@1")
-    files["lib/lib.hirsel"] = FILES["lib/lib.hirsel"]
-    config = files["app/hirsel.hcfg"]
-    files["app/hirsel.hcfg"] = config.replace(b"grants: [Stdout]", b"grants: []")
-    build(exact, refuse=b"test parameters exceed declared test stream grants")
-    files["app/hirsel.hcfg"] = config
-    files["lib/lib.hirsel"] = FILES["lib/lib.hirsel"].replace(b"41", b"42")
-    edited = build(exact)
-    assert first != edited
-    observe(edited, 42)
-    files["lib/lib.hirsel"] = FILES["lib/lib.hirsel"].replace(b"41", b"false")
-    mismatch = b"lib/lib.hirsel:2:37-42: LANG-11 expected `u8`, found `bool`"
-    diagnostic = listing("--filter", "/pass", refuse=mismatch)
-    assert listing("--filter", "absent", refuse=mismatch) == diagnostic
-    assert listing("--exact", "local/app@1/laws/absent", refuse=mismatch) == diagnostic
-    build(exact, refuse=b"lib/lib.hirsel:2:37-42: LANG-11 expected `u8`, found `bool`")
-    files["lib/lib.hirsel"] = FILES["lib/lib.hirsel"]
-    listing("--filter", "absent", status=2, refuse=b'--filter "absent" matches no test of local/app@1\n')
-    assert build(exact) == first
-    files["app/tests/laws.hirsel"] = b""
-    assert listing() == b""
-    build((), refuse=b"no test selected")
 
 
 def exercise(compiler, kit, standard=None):
@@ -490,6 +406,47 @@ def exercise(compiler, kit, standard=None):
                 mode="check", refuse=b"invalid directory grant")
         request("check unknown cap refused", change(config, b"grants: Some([])", b"grants: Some([Clock])"),
                 mode="check", refuse=b"unsupported member capability")
+        lsp_dir_checked = {
+            **FILES,
+            config: FILES[config].replace(
+                b"grants: Some([])", b'grants: Some([Stdin, Stdout, Stderr, Dir("."), InstalledDir("std@1")])'),
+            "app/entry.hirsel": FILES["app/entry.hirsel"].replace(
+                b"run()", b"run(i: Stdin, o: Stdout, e: Stderr, root: Dir, tools: Dir)"),
+        }
+        request("check selected dir + installed dir", capture(lsp_dir_checked), mode="check")
+        request("standalone selected dir + installed dir refused", capture(lsp_dir_checked),
+                refuse=b"unsupported member capability")
+        request("check missing second dir binding refused", capture({
+            **lsp_dir_checked, "app/entry.hirsel": dir_checked["app/entry.hirsel"],
+        }), mode="check", refuse=b"do not match declared stream grants")
+        request("check extra dir binding refused", capture({
+            **dir_checked, "app/entry.hirsel": lsp_dir_checked["app/entry.hirsel"],
+        }), mode="check", refuse=b"do not match declared stream grants")
+        for bad_inst in (b"", b"/abs", b"a/../b", b"a/./b", b"a//b"):
+            request("check malformed installed dir " + bad_inst.decode(),
+                    change(config, b"grants: Some([])", b'grants: Some([InstalledDir("' + bad_inst + b'")])'),
+                    mode="check", refuse=b"invalid directory grant")
+        for dup_label, dup_grants in [
+            ("dup dir", b'Dir("."), Dir(".")'),
+            ("dup installed dir", b'InstalledDir("std@1"), InstalledDir("std@1")'),
+            ("conflated dir + installed dir", b'Dir("."), InstalledDir(".")'),
+            ("conflated dir + readonly dir", b'Dir("."), ReadOnlyDir(".")'),
+            ("conflated readonly + installed dir", b'ReadOnlyDir("std@1"), InstalledDir("std@1")'),
+        ]:
+            request("check " + dup_label,
+                    change(config, b"grants: Some([])", b"grants: Some([" + dup_grants + b"])"),
+                    mode="check", refuse=b"duplicate directory grant")
+        ro_dir_checked = {
+            **FILES,
+            config: FILES[config].replace(b"grants: Some([])", b'grants: Some([Stdin, Stdout, Stderr, ReadOnlyDir(".")])'),
+            "app/entry.hirsel": dir_checked["app/entry.hirsel"],
+        }
+        request("check selected readonly dir", capture(ro_dir_checked), mode="check")
+        request("standalone selected readonly dir refused", capture(ro_dir_checked),
+                refuse=b"unsupported member capability")
+        request("check malformed readonly dir refused",
+                change(config, b"grants: Some([])", b'grants: Some([ReadOnlyDir("")])'),
+                mode="check", refuse=b"invalid directory grant")
         auth_checked = {
             **FILES,
             config: FILES[config].replace(b"authority: []", b"authority: [Stdout]"),
@@ -568,7 +525,7 @@ def exercise(compiler, kit, standard=None):
             request("changed std body", data, library=(broken, sha256(broken).hexdigest()),
                     refuse=b"std@1/sha256.hirsel")
             assert execute("repair std", data, 0xba, (raw, pin))["body"] == hashed["body"]
-        suite_cases(request)
+        suite_cases(request, FILES)
     finally:
         client.close()
 

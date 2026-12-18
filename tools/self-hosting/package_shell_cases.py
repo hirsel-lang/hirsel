@@ -1,0 +1,131 @@
+"""Test-suite and directory-grant cases for Direct package laws."""
+
+from pathlib import Path
+import subprocess
+import tempfile
+
+from package_capture import capture
+from tools.compiler_cycle.session import isolated_command
+
+
+def suite_cases(request, files_base):
+    files = dict(files_base)
+    files["app/hirsel.hcfg"] = files["app/hirsel.hcfg"].replace(
+        b"    program:", b'    tests: Some(Tests(sources: [("tests/laws.hirsel", "laws")], grants: [Stdout], runs: [])),\n    program:')
+    files["app/tests/laws.hirsel"] = b'''@test
+fn pass(out: Stdout) waits { let _ = stdout.write(out, "pass\\n") }
+@test
+fn fault() {
+    assert(answer.code(same.make()) == 0u8)
+}
+@test
+fn returned() -> Result[(), Exit] { Error(Exit(status: 0)) }
+@test
+fn omitted() { fail("not selected") }
+'''
+    fault, passed, returned, omitted = ("local/app@1/laws/" + n for n in ("fault", "pass", "returned", "omitted"))
+    exact = ("--exact", fault, "--exact", passed, "--exact", returned)
+
+    def build(flags, **kw):
+        return request("tests", capture(files), mode="test", flags=flags, **kw)["body"]
+
+    def listing(*flags, **kw):
+        return build(("--list", *flags), **kw)
+
+    def run(image, args, status, stdout=b"", stderr=b""):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tests"
+            path.write_bytes(image)
+            path.chmod(0o500)
+            p = subprocess.run([*isolated_command(path), *args], input=b"", capture_output=True)
+            assert (p.returncode, p.stdout, p.stderr) == (status, stdout, stderr), p
+
+    def observe(image, number):
+        run(image, [fault], 101, stderr=(
+            f'Fail("assert") at app/tests/laws.hirsel:5:5: differ: {number} vs 0\n').encode())
+        run(image, [returned], 1)
+        run(image, [passed], 0, stdout=b"pass\n")
+
+    assert listing("--exact", passed, "--exact", passed) == (passed + "\n").encode()
+    for filters in [("--filter", "absent"), ("--filter", "/pass", "--filter", "absent")]:
+        listing(*filters, status=2, refuse=b'--filter "absent" matches no test of local/app@1\n')
+    listing("--exact", fault, "--filter", "/pass", status=2,
+            refuse=b'--filter "/pass" matches no test of local/app@1\n')
+    listing("--exact", "local/app@1/main/main", status=2,
+            refuse=b'--exact "local/app@1/main/main": that definition exists but is not a test')
+    listing("--filter", "absent", pin="0" * 64, refuse=b"capture digest mismatch")
+    first = build(exact)
+    observe(first, 41)
+    assert build(exact) == first
+    for args in ([], [passed, fault], [omitted], [passed[:-1]], [passed + "x"]):
+        run(first, args, 64)
+    run(build(("--filter", "/pass")), [], 0, stdout=b"pass\n")
+    filtered = build(("--filter", "/fault", "--filter", "/returned"))
+    run(filtered, [passed], 64)
+    run(filtered, [returned], 1)
+    build(("--filter", "absent"), refuse=b"matches no test")
+    build(exact + ("--exact", "local/math@1/math/make"), refuse=b"not a test")
+    build(exact + ("--exact", fault), refuse=b"duplicate")
+    build(("--exact", passed, "--exact", fault), refuse=b"selection differs from listing")
+    files["lib/lib.hirsel"] += b"@test\nfn foreign_test() {}\n"
+    listing("--exact", "local/math@1/math/foreign_test", status=2, refuse=b"belongs to local/math@1")
+    build(exact + ("--exact", "local/math@1/math/foreign_test"), refuse=b"belongs to local/math@1")
+    files["lib/lib.hirsel"] = files_base["lib/lib.hirsel"]
+    config = files["app/hirsel.hcfg"]
+    files["app/hirsel.hcfg"] = config.replace(b"grants: [Stdout]", b"grants: []")
+    build(exact, refuse=b"test parameters exceed declared test stream grants")
+    files["app/hirsel.hcfg"] = config
+    files["lib/lib.hirsel"] = files_base["lib/lib.hirsel"].replace(b"41", b"42")
+    edited = build(exact)
+    assert first != edited
+    observe(edited, 42)
+    files["lib/lib.hirsel"] = files_base["lib/lib.hirsel"].replace(b"41", b"false")
+    mismatch = b"lib/lib.hirsel:2:37-42: LANG-11 expected `u8`, found `bool`"
+    diagnostic = listing("--filter", "/pass", refuse=mismatch)
+    assert listing("--filter", "absent", refuse=mismatch) == diagnostic
+    assert listing("--exact", "local/app@1/laws/absent", refuse=mismatch) == diagnostic
+    build(exact, refuse=b"lib/lib.hirsel:2:37-42: LANG-11 expected `u8`, found `bool`")
+    files["lib/lib.hirsel"] = files_base["lib/lib.hirsel"]
+    listing("--filter", "absent", status=2, refuse=b'--filter "absent" matches no test of local/app@1\n')
+    assert build(exact) == first
+    files["app/tests/laws.hirsel"] = b""
+    assert listing() == b""
+    build((), refuse=b"no test selected")
+    # ReadOnlyDir in tests.grants and --fixture NAME contract.
+    ro_files = dict(files_base)
+    ro_files["app/hirsel.hcfg"] = files_base["app/hirsel.hcfg"].replace(
+        b"    program:", b'    tests: Some(Tests(sources: [("tests/laws.hirsel", "laws")], grants: [ReadOnlyDir(".")], runs: [])),\n    program:')
+    ro_files["app/tests/laws.hirsel"] = b"@test\nfn pure() {}\n@test\nfn needs_dir(d: Dir) {}\n"
+    pure_name, needs_dir_name = "local/app@1/laws/pure", "local/app@1/laws/needs_dir"
+    assert request("ro test list", capture(ro_files), mode="test", flags=("--list",))["body"] == (
+        f"{needs_dir_name}\n{pure_name}\n").encode()
+    run(request("ro pure test emit", capture(ro_files), mode="test", flags=("--exact", pure_name))["body"], [], 0)
+    request("ro dir test emit fails closed", capture(ro_files), mode="test", flags=("--exact", needs_dir_name),
+            status=70, refuse=b"unsupported test entry capability")
+
+    fx_files = dict(files_base)
+    fx_files["app/hirsel.hcfg"] = files_base["app/hirsel.hcfg"].replace(
+        b"    program:", b'    tests: Some(Tests(sources: [("tests/laws.hirsel", "laws")], grants: [Tasks], runs: [])),\n    program:')
+    fx_files["app/tests/laws.hirsel"] = (
+        b"@test\nfn pure() {}\n"
+        b"@test\nfn pinned(wasm_laws: Dir, extra_dir: Dir, t: Tasks) { let _ = wasm_laws; let _ = extra_dir; let _ = t }\n")
+    pinned_name = "local/app@1/laws/pinned"
+    request("fixture missing refused", capture(fx_files), mode="test", flags=("--list",),
+            refuse=b"test parameters exceed declared test stream grants")
+    fx_flags = ("--fixture", "wasm_laws", "--fixture", "extra_dir")
+    assert request("fixture list", capture(fx_files), mode="test", flags=("--list", *fx_flags))["body"] == (
+        f"{pinned_name}\n{pure_name}\n").encode()
+    run(request("fixture pure exact", capture(fx_files), mode="test", flags=("--exact", pure_name, *fx_flags))["body"], [], 0)
+    request("fixture unused refused", capture(fx_files), mode="test", flags=("--list", *fx_flags, "--fixture", "unused"),
+            refuse=b"unused test fixture")
+    request("fixture duplicate refused", capture(fx_files), mode="test",
+            flags=("--list", "--fixture", "wasm_laws", "--fixture", "wasm_laws"), status=64, refuse=b"duplicate --fixture")
+    for bad_name in (".", "..", "a/b", "../x"):
+        request("fixture bad name " + bad_name, capture(fx_files), mode="test",
+                flags=("--list", "--fixture", bad_name), status=64, refuse=b"invalid --fixture name")
+    sneaky = {**fx_files, "app/tests/laws.hirsel": fx_files["app/tests/laws.hirsel"] + b"@test\nfn sneaky() { let opt: Option[Dir] = None; if let Some(d) = opt { let _ = d } }\n"}
+    request("fixture does not widen non-matching test", capture(sneaky), mode="test", flags=("--list", *fx_flags),
+            refuse=b"member capability unsupported")
+    dep_dir = {**fx_files, "lib/lib.hirsel": files_base["lib/lib.hirsel"] + b"\npub fn dep_dir(d: Dir) {}\n"}
+    request("fixture does not widen dependency", capture(dep_dir), mode="test", flags=("--list", *fx_flags),
+            refuse=b"member capability unsupported")

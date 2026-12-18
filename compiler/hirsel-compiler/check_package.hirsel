@@ -30,10 +30,11 @@ type LocalMember {
     restricted: bool,
     root_limit: Option[u64],
     comptime: Comptime,
-    program: Option[(List[String], String, u32)],
+    program: Option[(List[String], String, u32, u32)],
     test_sources: List[(String, List[String])],
     test_root_limit: Option[u64],
     test_streams: u32,
+    test_dir_count: u32,
     test_edges: List[MemberEdge]
 }
 
@@ -406,14 +407,131 @@ fn validate_semver(v: String) -> Result[String, String] {
     Ok(clone(parts[0]))
 }
 
+fn valid_plain_dir(path: String) -> bool {
+    let b = string.as_bytes(path)
+    if list.is_empty(b) { return false }
+    for ch in b { if ch == 0 { return false } }
+    true
+}
+
+// Mirrors crates/hirsel-core-ids/src/launch/installed.rs:installed_path_problem.
+fn valid_installed_dir(path: String) -> bool {
+    if path == "." { return true }
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    if n == 0 || b[0] == b'/' { return false }
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            let len = i - start
+            if len == 0 || (len == 1 && b[start] == b'.') || (len == 2 && b[start] == b'.' && b[start + 1] == b'.') {
+                return false
+            }
+            start = i + 1
+        } else if b[i] == 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn dir_grant_key(path: String) -> String {
+    let b = string.as_bytes(path)
+    let mut start = 0u64
+    let mut end = list.len(b)
+    while end - start >= 2 && b[start] == b'.' && b[start + 1] == b'/' { start += 2 }
+    while end - start > 1 && b[end - 1] == b'/' { end -= 1 }
+    if start == end { "." } else { clone(string.slice(path, start, end)) }
+}
+
+// Mirrors docs/spec/packages.md §Path rules.
+fn valid_source_path(path: String) -> bool {
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    if n < 8 || n > 1024 || list.slice(b, n - 7, n) != b".hirsel" { return false }
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            if i == start || i - start > 255 { return false }
+            start = i + 1
+        } else {
+            let c = b[i]
+            let head = (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'_'
+            if i == start {
+                if !head { return false }
+            } else if !head && c != b'.' && c != b'-' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn ascii_lower(s: String) -> String {
+    let b = string.as_bytes(s)
+    let mut out: Bytes = list.with_capacity(list.len(b))
+    for ch in b { list.push(mut out, if ch >= b'A' && ch <= b'Z' { ch + 32 } else { ch }) }
+    let Ok(take lowered) = string.from_utf8(take out) else { return clone(s) }
+    take lowered
+}
+
+fn check_source_tree_paths(
+    paths: List[(String, List[String])], dup_err: String, mut files: Map[String, bool], mut dirs: Map[String, String],
+) -> Result[(), String] {
+    for (path, _) in paths {
+        let lower = ascii_lower(path)
+        if option.is_some(map.get(files, lower)) { return Error(clone(dup_err)) }
+        if option.is_some(map.get(dirs, lower)) { return Error("conflicting source path") }
+        map.insert(mut files, clone(lower), true)
+        let b = string.as_bytes(path)
+        for i in 0u64 .. list.len(b) {
+            if b[i] != b'/' { continue }
+            let orig = string.slice(path, 0, i)
+            let low = string.slice(lower, 0, i)
+            if option.is_some(map.get(files, low)) { return Error("conflicting source path") }
+            if let Some(prev) = map.get(dirs, low) {
+                if prev != orig { return Error("inconsistent directory case in source paths") }
+            } else {
+                map.insert(mut dirs, clone(low), clone(orig))
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn valid_fixture_name(name: String) -> bool {
+    let b = string.as_bytes(name)
+    let n = list.len(b)
+    if n == 0 || n > 255 || name == "." || name == ".." { return false }
+    for c in b { if c == 0 || c == b'/' || c == b'\\' { return false } }
+    true
+}
+
+fn has_string(xs: List[String], target: String) -> bool {
+    for x in xs { if x == target { return true } }
+    false
+}
+
+fn validate_fixture_names(fixtures: List[String]) -> Result[(), String] {
+    let mut seen: Map[String, bool] = map.new()
+    for name in fixtures {
+        if !valid_fixture_name(name) { return Error("invalid test fixture `\(name)`") }
+        if option.is_some(map.get(seen, name)) { return Error("duplicate test fixture `\(name)`") }
+        map.insert(mut seen, clone(name), true)
+    }
+    Ok(())
+}
+
 type CapabilitySite: key = PathAuthority | SelectedProgram | CheckProgram | OtherProgram
 
-fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: CapabilitySite) -> Result[u32, String] {
+fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: CapabilitySite) -> Result[(u32, u32), String] {
     let n = source.hcfg.node(doc, id)
     if n.kind != source.hcfg.LIST { return Error("expected capability list") }
     let mut mask = 0u32
+    let mut dir_count = 0u32
     let mut seen_compiler = false
     let mut seen_tasks = false
+    let mut seen_dirs: Map[String, bool] = map.new()
     let allow_check = site == CheckProgram || site == OtherProgram
     for i in 0u32 .. n.count {
         let v = source.hcfg.child(doc, id, i)
@@ -429,15 +547,24 @@ fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: Capabilit
             if site == CheckProgram { mask = mask | 32 }
             continue
         }
-        let installed = site == OtherProgram && cfg_is(doc, v, source.hcfg.CALL, "InstalledDir")
-        if installed || allow_check && cfg_is(doc, v, source.hcfg.CALL, "Dir") {
+        let is_dir = allow_check && cfg_is(doc, v, source.hcfg.CALL, "Dir")
+        let is_ro = allow_check && cfg_is(doc, v, source.hcfg.CALL, "ReadOnlyDir")
+        let is_inst = allow_check && cfg_is(doc, v, source.hcfg.CALL, "InstalledDir")
+        if is_dir || is_ro || is_inst {
             if source.hcfg.node(doc, v).count != 1 { return Error("invalid directory grant") }
             let path = cfg_text(doc, source.hcfg.child(doc, v, 0))?
-            if string.is_empty(path) { return Error("invalid directory grant") }
-            for b in string.as_bytes(path) {
-                if b == 0 { return Error("invalid directory grant") }
+            if is_inst {
+                if !valid_installed_dir(path) { return Error("invalid directory grant") }
+            } else if !valid_plain_dir(path) {
+                return Error("invalid directory grant")
             }
-            if site == CheckProgram { mask = mask | 16 }
+            let key = dir_grant_key(path)
+            if option.is_some(map.get(seen_dirs, key)) { return Error("duplicate directory grant") }
+            map.insert(mut seen_dirs, take key, true)
+            if site == CheckProgram {
+                mask = mask | 16
+                dir_count += 1
+            }
             continue
         }
         let t = if cfg_is(doc, v, source.hcfg.NAME, "Stdin") { types.STDIN }
@@ -449,10 +576,10 @@ fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: Capabilit
         if mask & bit != 0 { return Error("duplicate member capability") }
         mask = mask | bit
     }
-    Ok(mask)
+    Ok((mask, dir_count))
 }
 
-fn member_program(doc: source.hcfg.Document, at: source.hcfg.NodeId, selected: bool, check_only: bool) -> Result[Option[(List[String], String, u32)], String] {
+fn member_program(doc: source.hcfg.Document, at: source.hcfg.NodeId, selected: bool, check_only: bool) -> Result[Option[(List[String], String, u32, u32)], String] {
     let Some(id) = cfg_option(doc, at, "program")? else { return Ok(None) }
     if !cfg_is(doc, id, source.hcfg.CALL, "Program") { return Error("expected Program") }
     cfg_fields(doc, id, ["module", "function", "grants"])?
@@ -461,10 +588,10 @@ fn member_program(doc: source.hcfg.Document, at: source.hcfg.NodeId, selected: b
     } else {
         OtherProgram
     }
-    let grants = if let Some(g) = cfg_option(doc, id, "grants")? { stream_set(doc, g, site)? } else { 0u32 }
+    let (grants, dirs) = if let Some(g) = cfg_option(doc, id, "grants")? { stream_set(doc, g, site)? } else { (0u32, 0u32) }
     let name = if let Some(v) = cfg_option(doc, id, "module")? { cfg_text(doc, v)? } else { "main" }
     let function = if let Some(v) = cfg_option(doc, id, "function")? { cfg_text(doc, v)? } else { "main" }
-    Ok(Some((member_module(name)?, take function, grants)))
+    Ok(Some((member_module(name)?, take function, grants, dirs)))
 }
 
 fn package_fields() -> List[String] {
@@ -492,6 +619,7 @@ fn package_member(
     let mut test_sources: List[(String, List[String])] = list.new()
     let mut test_root_limit: Option[u64] = None
     let mut test_streams = 0u32
+    let mut test_dir_count = 0u32
     let mut test_edges: List[MemberEdge] = list.new()
     let mut test_restricted = false
     if let Some(tests) = cfg_option(doc, root, "tests")? {
@@ -506,7 +634,7 @@ fn package_member(
         }
         if selected && test_mode {
             for (path, v) in cfg_pairs_of(doc, cfg_get(doc, tests, "sources")?, "tests.sources")? {
-                if !standard_path(path) { return Error("expected a direct member test source file") }
+                if !valid_source_path(path) { return Error("expected a direct member test source file") }
                 list.push(mut test_sources, (clone(path), member_module(cfg_text(doc, v)?)?))
             }
             if let Some(limit) = cfg_option(doc, tests, "root_limit")? {
@@ -515,8 +643,9 @@ fn package_member(
                 test_root_limit = Some(n)
             }
             if let Some(g) = cfg_given(doc, tests, "grants")? {
-                let test_site: CapabilitySite = if check_only { CheckProgram } else { SelectedProgram }
-                test_streams = stream_set(doc, g, test_site)?
+                let (streams, dirs) = stream_set(doc, g, CheckProgram)?
+                test_streams = streams
+                test_dir_count = dirs
             }
             if let Some(r) = cfg_given(doc, tests, "runs")? {
                 let pairs = cfg_pairs_of(doc, r, "tests.runs")?
@@ -540,10 +669,7 @@ fn package_member(
     for part in parts { let _ = member_number(string.as_bytes(part))? }
     let mut sources: List[(String, List[String])] = list.new()
     for (path, v) in cfg_pairs_of(doc, cfg_get(doc, root, "sources")?, "sources")? {
-        let file = components(path)
-        if list.len(file) != 2 || !local_word(file[0]) || file[1] != "hirsel" {
-            return Error("expected a direct member source file")
-        }
+        if !valid_source_path(path) { return Error("expected a direct member source file") }
         list.push(mut sources, (clone(path), member_module(cfg_text(doc, v)?)?))
     }
     if list.is_empty(sources) { return Error("missing sources") }
@@ -555,18 +681,17 @@ fn package_member(
         }
     }
     let restricted = production_restricted || selected && test_restricted
-    for (tp, _) in test_sources {
-        for (sp, _) in sources {
-            if tp == sp { return Error("duplicate test source path") }
-        }
-    }
+    let mut tree_files: Map[String, bool] = map.new()
+    let mut tree_dirs: Map[String, String] = map.new()
+    check_source_tree_paths(sources, "duplicate source path", mut tree_files, mut tree_dirs)?
+    check_source_tree_paths(test_sources, "duplicate test source path", mut tree_files, mut tree_dirs)?
     Ok(LocalMember(
         dir: clone(dir), root: take module, id: "\(name)@\(parts[0])", name: take name,
         version: take version, sources: take sources, edges: take edges, restricted: restricted,
         program: member_program(doc, root, selected && !test_mode, check_only)?, root_limit: root_limit,
         comptime: member_comptime(doc, root)?,
         test_sources: take test_sources, test_root_limit: test_root_limit, test_streams: test_streams,
-        test_edges: take test_edges,
+        test_dir_count: test_dir_count, test_edges: take test_edges,
     ))
 }
 
@@ -621,7 +746,8 @@ fn member_edges(doc: source.hcfg.Document, pairs: List[(String, source.hcfg.Node
         }
         let auth_node = cfg_get(doc, v, "authority")?
         let (auth, unsupported_auth) = if selected || is_tc {
-            (stream_set(doc, auth_node, PathAuthority)?, false)
+            let (mask, _) = stream_set(doc, auth_node, PathAuthority)?
+            (mask, false)
         } else {
             sibling_authority_set(doc, auth_node)?
         }
@@ -793,6 +919,7 @@ pub type MemberInput {
     module: List[String],
     function: String,
     streams: u32,
+    dir_count: u32,
     root_limit: Option[u64],
     comptime: List[Comptime],
     authority: List[u32]
@@ -1117,14 +1244,14 @@ fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool, 
     let mut packages = take base_packages
     let mut authority = take base_authority
     let mut needs_std = init_std
-    let (module, function, streams, root_limit) = if test_mode {
+    let (module, function, streams, dir_count, root_limit) = if test_mode {
         let empty: List[String] = list.new()
-        (take empty, string.new(), rows[head].test_streams, rows[head].test_root_limit)
-    } else if let Some((module, function, streams)) = view rows[head].program {
-        (clone(module), clone(function), streams, rows[head].root_limit)
+        (take empty, string.new(), rows[head].test_streams, rows[head].test_dir_count, rows[head].test_root_limit)
+    } else if let Some((module, function, streams, dirs)) = view rows[head].program {
+        (clone(module), clone(function), streams, dirs, rows[head].root_limit)
     } else {
         let empty: List[String] = list.new()
-        (take empty, string.new(), 0u32, None)
+        (take empty, string.new(), 0u32, 0u32, None)
     }
     let mut text: Bytes = list.new()
     let mut units: List[source.syntax.Unit] = list.new()
@@ -1163,8 +1290,8 @@ fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool, 
     Ok(MemberInput(
         root_limit: root_limit, comptime: take comptime, frozen_std: needs_std,
         text: take text, units: take units, packages: take packages,
-        selected: int.narrow(head + 2), module: take module, function: take function, streams: streams,
-        authority: take authority,
+        selected: int.narrow(head + 2), module: take module, function: take function,
+        streams: streams, dir_count: dir_count, authority: take authority,
     ))
 }
 
@@ -1186,6 +1313,8 @@ pub type MemberEntry: key {
     row: u32,
     library: bool,
     streams: u32,
+    dir_count: u32,
+    fixtures: List[String],
     root_limit: Option[u64],
     // The MEM-34 budget of each package row of the closure.
     comptime: List[Comptime],
@@ -1260,11 +1389,19 @@ fn member_select_tests(
     Ok(take picked)
 }
 
-pub fn prepare_test_list(input: MemberInput, m: source.syntax.Module) -> Result[(MemberEntry, TestScope), (u8, String)] {
+pub fn prepare_test_list_with_fixtures(
+    input: MemberInput, m: source.syntax.Module, fixtures: List[String],
+) -> Result[(MemberEntry, TestScope), (u8, String)] {
+    validate_fixture_names(fixtures) ?=> |why| (65u8, clone(why))
     let scope = test_scope(input, m)?
     Ok((MemberEntry(
-        suite: [], row: NONE, library: false, streams: input.streams, root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority),
+        suite: [], row: NONE, library: false, streams: input.streams, dir_count: input.dir_count,
+        fixtures: clone(fixtures), root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority),
     ), scope))
+}
+
+pub fn prepare_test_list(input: MemberInput, m: source.syntax.Module) -> Result[(MemberEntry, TestScope), (u8, String)] {
+    prepare_test_list_with_fixtures(input, m, list.new())
 }
 
 pub fn member_test_list(
@@ -1296,24 +1433,25 @@ fn finish_member(
 }
 
 fn test_selection_entry(
-    input: MemberInput, picked: List[(String, u32)],
+    input: MemberInput, picked: List[(String, u32)], fixtures: List[String],
 ) -> Result[MemberEntry, (u8, String)] {
+    validate_fixture_names(fixtures) ?=> |why| (65u8, clone(why))
     if list.is_empty(picked) { return Error((65, "no test selected")) }
     let mut suite: List[u32] = list.new()
     if list.len(picked) > 1 {
         for (_, row) in picked { list.push(mut suite, row) }
     }
     Ok(MemberEntry(
-        suite: take suite, row: picked[0].1, library: false, streams: input.streams,
-        root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority),
+        suite: take suite, row: picked[0].1, library: false, streams: input.streams, dir_count: input.dir_count,
+        fixtures: clone(fixtures), root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority),
     ))
 }
 
 /// A selector refusal at listing (2) becomes invalid input at emission (65).
 /// A prepared launch names the exact ordered results of the earlier listing.
 /// An empty list must never acquire the selector's default of all tests.
-pub fn member_test_suite(
-    input: MemberInput, m: source.syntax.Module, exact: List[String],
+pub fn member_test_suite_with_fixtures(
+    input: MemberInput, m: source.syntax.Module, exact: List[String], fixtures: List[String],
 ) -> Result[MemberEntry, (u8, String)] {
     if list.is_empty(exact) { return Error((65, "no test selected")) }
     let scope = test_scope(input, m)?
@@ -1322,18 +1460,30 @@ pub fn member_test_suite(
     for i in 0u64 .. list.len(picked) {
         if picked[i].0 != exact[i] { return Error((65, "test selection differs from listing")) }
     }
-    test_selection_entry(input, picked)
+    test_selection_entry(input, picked, fixtures)
+}
+
+pub fn member_test_suite(
+    input: MemberInput, m: source.syntax.Module, exact: List[String],
+) -> Result[MemberEntry, (u8, String)] {
+    member_test_suite_with_fixtures(input, m, exact, list.new())
+}
+
+pub fn member_test_entry_with_fixtures(
+    input: MemberInput, m: source.syntax.Module, filters: List[String], exact: List[String], fixtures: List[String],
+) -> Result[MemberEntry, (u8, String)] {
+    if list.is_empty(filters) && !list.is_empty(exact) {
+        return member_test_suite_with_fixtures(input, m, exact, fixtures)
+    }
+    let scope = test_scope(input, m)?
+    let picked = member_select_tests(scope, m, filters, exact) ?=> |why| (65u8, clone(why.1))
+    test_selection_entry(input, picked, fixtures)
 }
 
 pub fn member_test_entry(
     input: MemberInput, m: source.syntax.Module, filters: List[String], exact: List[String],
 ) -> Result[MemberEntry, (u8, String)] {
-    if list.is_empty(filters) && !list.is_empty(exact) {
-        return member_test_suite(input, m, exact)
-    }
-    let scope = test_scope(input, m)?
-    let picked = member_select_tests(scope, m, filters, exact) ?=> |why| (65u8, clone(why.1))
-    test_selection_entry(input, picked)
+    member_test_entry_with_fixtures(input, m, filters, exact, list.new())
 }
 
 pub fn member_entry(input: MemberInput, m: source.syntax.Module, check_only: bool) -> Result[MemberEntry, String] {
@@ -1343,7 +1493,8 @@ pub fn member_entry(input: MemberInput, m: source.syntax.Module, check_only: boo
     if list.is_empty(input.module) {
         if !check_only { return Error("missing member program") }
         return Ok(MemberEntry(
-            suite: [], row: NONE, library: true, streams: 0, root_limit: None, comptime: clone(input.comptime), authority: clone(input.authority),
+            suite: [], row: NONE, library: true, streams: 0, dir_count: 0, fixtures: list.new(),
+            root_limit: None, comptime: clone(input.comptime), authority: clone(input.authority),
         ))
     }
     for i in 0u64 .. list.len(m.functions) {
@@ -1354,7 +1505,8 @@ pub fn member_entry(input: MemberInput, m: source.syntax.Module, check_only: boo
                 return Error("expected a public nongeneric program entry")
             }
             return Ok(MemberEntry(
-                suite: [], row: int.narrow(i), library: false, streams: input.streams, root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority),
+                suite: [], row: int.narrow(i), library: false, streams: input.streams, dir_count: input.dir_count,
+                fixtures: list.new(), root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority),
             ))
         }
     }
@@ -1363,8 +1515,8 @@ pub fn member_entry(input: MemberInput, m: source.syntax.Module, check_only: boo
 
 // The native shell carries streams directly and synthesizes Args from
 // argv. Neither consumes a host grant record. Match the declared streams
-// exactly against by-value entry parameters before committing a session.
-fn check_test_signature(m: source.syntax.Module, c: Ctx, i: u64, streams: u32) -> Result[(), Refusal] {
+// and directory bindings exactly against by-value entry parameters.
+fn check_test_signature(m: source.syntax.Module, c: Ctx, i: u64, entry: MemberEntry) -> Result[(), Refusal] {
     let f = view m.functions[i]
     if f.generics.len != 0 {
         return Error(refuse(m, f.name, "a test takes no type parameters"))
@@ -1378,17 +1530,31 @@ fn check_test_signature(m: source.syntax.Module, c: Ctx, i: u64, streams: u32) -
         return Error(refuse(m, f.name, "a test returns `()` or `Result[(), E]`"))
     }
     let mut used = 0u32
+    let mut dir_params = 0u32
     for j in 0u64 .. list.len(sig.params) {
         let pt = sig.params[j]
+        let pname = m.params[low(f.params) + j].name
         if pt == types.ARGS {
-            return Error(refuse(m, m.params[low(f.params) + j].name, "a test cannot take `Args`"))
+            return Error(refuse(m, pname, "a test cannot take `Args`"))
+        }
+        if pt == types.DIR {
+            if sig.modes[j] != source.syntax.PLAIN {
+                return Error(refuse(m, pname, "unsupported or repeated entry capability"))
+            }
+            if has_string(entry.fixtures, token_text(m, pname)) { continue }
+            dir_params += 1
+            if (16u32 & entry.streams) == 0 || dir_params > entry.dir_count {
+                return Error(refuse(m, pname, "test parameters exceed declared test stream grants"))
+            }
+            used = used | 16
+            continue
         }
         let bit = cap_bit(pt)
         if sig.modes[j] != source.syntax.PLAIN || bit == 0 || used & bit != 0 {
-            return Error(refuse(m, m.params[low(f.params) + j].name, "unsupported or repeated entry capability"))
+            return Error(refuse(m, pname, "unsupported or repeated entry capability"))
         }
-        if bit & streams == 0 {
-            return Error(refuse(m, m.params[low(f.params) + j].name, "test parameters exceed declared test stream grants"))
+        if bit & entry.streams == 0 {
+            return Error(refuse(m, pname, "test parameters exceed declared test stream grants"))
         }
         used = used | bit
     }
@@ -1404,14 +1570,16 @@ fn entry_mask(m: source.syntax.Module, c: Ctx, entry: MemberEntry) -> Result[u32
         return Error(refuse(m, f.name, "expected a process returning Result[(), Exit]"))
     }
     let mut used = 0u32
+    let mut dir_params = 0u32
     for j in 0u64 .. list.len(sig.params) {
         let bit = cap_bit(sig.params[j])
-        if sig.modes[j] != source.syntax.PLAIN || bit == 0 || used & bit != 0 {
+        if sig.modes[j] != source.syntax.PLAIN || bit == 0 || (bit != 16 && used & bit != 0) {
             return Error(refuse(m, m.params[low(f.params) + j].name, "unsupported or repeated entry capability"))
         }
+        if bit == 16 { dir_params += 1 }
         used = used | bit
     }
-    if used != (entry.streams | (used & stream_bit(types.ARGS))) {
+    if dir_params != entry.dir_count || used != (entry.streams | (used & stream_bit(types.ARGS))) {
         return Error(refuse(m, f.name, "entry parameters do not match declared stream grants"))
     }
     Ok(used)
@@ -1469,6 +1637,9 @@ fn member_authority(
         }
         m.units[int.widen(m.functions[int.widen(entry.row)].unit)].package
     }
+    if let Error(why) = validate_fixture_names(entry.fixtures) {
+        return Error(refuse(m, 0, take why))
+    }
     if !list.is_empty(entry.suite) {
         if !is_test || entry.row == NONE || entry.suite[0] != entry.row || list.len(entry.suite) < 2 {
             return Error(refuse(m, 0, "invalid test suite"))
@@ -1482,27 +1653,53 @@ fn member_authority(
             let name = def_path(m, i)
             if name <= previous { return Error(refuse(m, m.functions[i].name, "unordered test suite")) }
             previous = take name
-            check_test_signature(m, c, i, entry.streams)?
+            check_test_signature(m, c, i, entry)?
         }
     }
+    let n_fn = list.len(m.functions)
+    let mut fixture_dir: List[bool] = list.new()
+    list.fill(mut fixture_dir, n_fn, false)
     let mask = if entry.library {
-        if entry.row != NONE || entry.streams != 0 { return Error(refuse(m, 0, "unexpected library entry")) }
+        if entry.row != NONE || entry.streams != 0 || entry.dir_count != 0 || !list.is_empty(entry.fixtures) {
+            return Error(refuse(m, 0, "unexpected library entry"))
+        }
         0u32
     } else if is_test {
+        let mut matched: Map[String, bool] = map.new()
+        for i in 0u64 .. n_fn {
+            let f = view m.functions[i]
+            if f.test && m.units[int.widen(f.unit)].package == owner {
+                let sig = view c.signatures[i]
+                for j in 0u64 .. list.len(sig.params) {
+                    if sig.params[j] == types.DIR && sig.modes[j] == source.syntax.PLAIN {
+                        let pname = token_text(m, m.params[low(f.params) + j].name)
+                        if has_string(entry.fixtures, pname) {
+                            map.insert(mut matched, clone(pname), true)
+                            fixture_dir[i] = true
+                        }
+                    }
+                }
+            }
+        }
+        for name in entry.fixtures {
+            if !option.is_some(map.get(matched, name)) {
+                return Error(refuse(m, 0, "unused test fixture `\(name)`"))
+            }
+        }
         if entry.row == NONE {
-            for i in 0u64 .. list.len(m.functions) {
+            for i in 0u64 .. n_fn {
                 if m.functions[i].test && m.units[int.widen(m.functions[i].unit)].package == owner {
-                    check_test_signature(m, c, i, entry.streams)?
+                    check_test_signature(m, c, i, entry)?
                 }
             }
         } else if list.is_empty(entry.suite) {
-            check_test_signature(m, c, int.widen(entry.row), entry.streams)?
+            check_test_signature(m, c, int.widen(entry.row), entry)?
         }
-        15u32
+        15u32 | entry.streams
     } else {
+        if !list.is_empty(entry.fixtures) { return Error(refuse(m, 0, "unexpected test fixtures")) }
         entry_mask(m, c, entry)?
     }
-    let n_fn = list.len(m.functions)
     let mut bits: List[u32] = list.new()
     let mut unsup: List[bool] = list.new()
     for _ in 0u64 .. n_fn {
@@ -1593,6 +1790,9 @@ fn member_authority(
         // the cell, without granting Clock to any dependency.
         if is_test && fpkg == owner && bits[fi] & CLOCK_PROVIDER != 0 {
             allowed = allowed | CLOCK_USE | CLOCK_PROVIDER
+        }
+        if is_test && fpkg == owner && fixture_dir[fi] {
+            allowed = allowed | 16u32
         }
         if unsup[fi] || (bits[fi] & allowed) != bits[fi] {
             return Error(refuse(m, f.name, "member capability unsupported"))
