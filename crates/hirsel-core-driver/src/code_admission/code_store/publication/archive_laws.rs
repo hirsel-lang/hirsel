@@ -80,7 +80,7 @@ pub(super) fn cases(fixture: &Fixture) {
         assert_eq!(rejected, refused);
     }
     link_cases(leaf, &mut input);
-    versioned_link(field(&mut input).to_vec());
+    versioned_link(&mut input);
     assert!(input.is_empty());
 }
 
@@ -189,7 +189,7 @@ fn link_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, input: &mut &[
     let expected = std::str::from_utf8(field(input)).unwrap();
     let first = archive_ref(&a);
     let second = archive_ref(&b);
-    shared_pin(leaf, &a, first);
+    shared_pin(leaf, &a, first, input);
     let left = DefPath::from_full("app@1/a").unwrap();
     let right = DefPath::from_full("app@1/b").unwrap();
     let origin = ArchiveOrigin {
@@ -217,10 +217,11 @@ fn link_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, input: &mut &[
     assert_eq!(why, expected);
 }
 
-fn versioned_link(raw: Vec<u8>) {
+fn versioned_link(input: &mut &[u8]) {
     use hirsel_code_admission::foreign::{ArchiveOrigin, check_distinct_definitions};
     use hirsel_code_admission::{AdmissionError, Limit};
     use hirsel_core_ir::decode::DecodeLimits;
+    let raw = field(input).to_vec();
     let object = archive_ref(&raw);
     let module = DefPath::from_full("app@1/native").unwrap();
     let origin = ArchiveOrigin {
@@ -249,14 +250,10 @@ fn versioned_link(raw: Vec<u8>) {
             deadline: None,
         })
     };
-    for (cap, used, held) in [
-        (63, 64, 0),
-        (143, 144, 0),
-        (207, 208, 80),
-        (271, 272, 80),
-        (351, 352, 80),
-        (383, 384, 160),
-    ] {
+    for _ in 0..6 {
+        let used = u64::from_le_bytes(input.split_off(..8).unwrap().try_into().unwrap());
+        let held = u64::from_le_bytes(input.split_off(..8).unwrap().try_into().unwrap());
+        let cap = usize::try_from(used - 1).unwrap();
         let budget = limits(cap, 3);
         let debit = budget.debit();
         let Err(AdmissionError::Limit(Limit::DecodeBytes, ctx)) =
@@ -265,7 +262,7 @@ fn versioned_link(raw: Vec<u8>) {
             panic!("expected link byte limit {cap}");
         };
         assert_eq!((ctx.used, ctx.limit), (Some(used), Some(cap as u64)));
-        assert_eq!(debit.held_bytes(), held);
+        assert_eq!(debit.held_bytes() as u64, held);
     }
     let short = limits(384, 2);
     let Err(AdmissionError::Limit(Limit::Edges, ctx)) =
@@ -288,8 +285,14 @@ fn versioned_link(raw: Vec<u8>) {
     );
 }
 
-fn shared_pin(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, raw: &[u8], object: ObjectRef) {
+fn shared_pin(
+    leaf: &hirsel_core_ir::release_recipe::ForeignLeaf,
+    raw: &[u8],
+    object: ObjectRef,
+    input: &mut &[u8],
+) {
     use hirsel_code_admission::{AdmissionError, foreign::ArchiveInputs};
+    use hirsel_core_ids::ForeignThread;
     use hirsel_core_ir::release_recipe::ForeignCode;
     let budget = DecodeBudget::fixture();
     let debit = budget.debit();
@@ -313,44 +316,27 @@ fn shared_pin(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, raw: &[u8], ob
         .unwrap();
     assert_eq!(debit.held_bytes(), 592);
     assert_eq!(inputs.native_pins().count(), 1);
-    let context = format!(
-        "FFI-3: archive object {} of app@1/other for {TARGET}",
-        object.hash
-    );
-    let mut missing = next.clone();
-    missing.symbols = "other_".into();
-    let Err(AdmissionError::Refused(why)) =
-        inputs.admit(object, &missing, TARGET, None, &debit, || {
-            panic!("reopened pin")
-        })
-    else {
-        panic!("cached object must still supply the selected symbol");
-    };
-    assert_eq!(
-        why,
-        format!("{context} does not define other_f, declared at app@1/native/f")
-    );
-    for (mode, spelling) in [
-        (hirsel_core_ids::ForeignThread::Own, "own"),
-        (hirsel_core_ids::ForeignThread::Initial, "initial"),
+    for mode in [
+        ForeignThread::Any,
+        ForeignThread::Own,
+        ForeignThread::Initial,
     ] {
-        let ForeignCode::Native { thread, .. } = &mut next.code else {
+        let mut candidate = next.clone();
+        let ForeignCode::Native { thread, .. } = &mut candidate.code else {
             unreachable!()
         };
         *thread = mode;
+        if mode == ForeignThread::Any {
+            candidate.symbols = "other_".into();
+        }
         let Err(AdmissionError::Refused(why)) =
-            inputs.admit(object, &next, TARGET, None, &debit, || {
+            inputs.admit(object, &candidate, TARGET, None, &debit, || {
                 panic!("reopened pin")
             })
         else {
-            panic!("cached object must still match the selected thread");
+            panic!("expected cached archive refusal for {mode:?}");
         };
-        assert_eq!(
-            why,
-            format!(
-                "{context}: the ABI of hfl_f is hfl_f stack () -> (), but its header declares hfl_f {spelling} () -> (), declared at app@1/native/f"
-            )
-        );
+        assert_eq!(why.as_bytes(), field(input));
+        assert_eq!(debit.held_bytes(), 592);
     }
-    assert_eq!(debit.held_bytes(), 592);
 }
