@@ -1,0 +1,694 @@
+fn digest(text: Bytes) -> Inline[u8, 32] {
+    let mut raw: Bytes = list.new()
+    assert(std.hex.decode(mut raw, text) && list.len(raw) == 32)
+    let mut hash: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        hash[i] = raw[i]
+    }
+    hash
+}
+
+fn fixture_plan() -> Plan {
+    Plan(
+        target: "x86_64-unknown-linux-gnu",
+        tag: "v1.0.0+1",
+        name: "hirsel-v1.0.0+1-x86_64-unknown-linux-gnu.tar.gz",
+        size: 3,
+        sha256: digest(b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+    )
+}
+
+fn no_restart(mut _file: HostFile) -> Result[(), IoError] waits {
+    fail("unexpected restart")
+}
+
+fn content(mut file: HostFile) -> Bytes waits {
+    let mut result_bytes: Bytes = list.with_capacity(128)
+    while result.unwrap(host.read_at(mut file, list.len(result_bytes), mut result_bytes)) != 0 {}
+    take result_bytes
+}
+
+@test
+fn offline_mirror(root: Dir) -> Result[(), ()] waits {
+    let bad: List[
+        String,
+    ] = [
+        "",
+        "http://example.test",
+        "https://x@example.test",
+        "https://example.test:bad",
+        "https://example.test:70000",
+        "https://example.test/path?q",
+        "https://example.test/#q",
+        "https://example.test/../a",
+        "https://example.test//a",
+        "https://example.test/a%2Fb",
+        "https://example.test/%2e%2e/a",
+        "https://example.test/a%5cb",
+        "file://elsewhere/var",
+        "file://relative",
+        "file:////releases",
+        "file:///var/../a",
+        "file:///var/a?query",
+        "file:///var/a#fragment",
+        "file:///var/a%2fb",
+        "file:///var/a\\b",
+    ]
+    for base in bad {
+        let Error(InvalidInput) = mirror(base) else {
+            fail("accepted ambiguous base")
+        }
+    }
+    let Physical(path) = result.unwrap(mirror("file:///mirror")) else {
+        fail("file scheme")
+    }
+    result.unwrap(host.mkdir(root, "mirror"))
+    let source = result.unwrap(pinned_directory(root, path))
+    let plan = fixture_plan()
+    let mut file = result.unwrap(host.open(root, "out", ReadWrite))
+    let mut interrupted = false
+    let Error(
+        ReleaseMissing,
+    ) = download_to(source, plan, mut file, mut interrupted, no_restart) else {
+        fail("missing file")
+    }
+    assert(content(mut file) == b"")
+    result.unwrap(std.file.write(root, "mirror/\(plan.name)", b"abc"))
+    result.unwrap(host.rename_dir(root, "mirror", "moved"))
+    result.unwrap(host.mkdir(root, "mirror"))
+    result.unwrap(std.file.write(root, "mirror/\(plan.name)", b"bad"))
+    result.unwrap(download_to(source, plan, mut file, mut interrupted, no_restart))
+    assert(!interrupted && content(mut file) == b"abc")
+    let mut other = result.unwrap(host.open(root, "other", ReadWrite))
+    let substituted = result.unwrap(pinned_directory(root, path))
+    let Error(
+        Integrity(reason),
+    ) = download_to(substituted, plan, mut other, mut interrupted, no_restart) else {
+        fail("substituted bytes")
+    }
+    assert(reason == "checksum mismatch" && !interrupted)
+    Ok(())
+}
+
+type Exchange: send {
+    path: String,
+    bearer: bool,
+    range: Bytes,
+    reply: String,
+    stall: bool,
+}
+
+type Peer: send {
+    listener: Listener,
+    clock: Clock,
+    key: Secret,
+    chain: List[Bytes],
+    script: List[Exchange],
+    certificate: CertificateCase,
+}
+
+fn receive_request(mut input: ReadHalf, until: Until, expected: Exchange) waits {
+    let mut wire: Bytes = list.with_capacity(4096)
+    let mut head = std.http1.head()
+    loop {
+        match std.http1.request(wire, mut head) {
+            Complete => break,
+            Partial => (),
+            _ => fail("bad request"),
+        }
+        let room = 4096 - list.len(wire)
+        assert(room > 0 && result.unwrap(host.recv_bounded(mut input, mut wire, room, until)) > 0)
+    }
+    assert(list.slice(wire, head.method.start, head.method.end) == b"GET")
+    assert(list.slice(wire, head.target.start, head.target.end) == string.as_bytes(expected.path))
+    let mut authorization = false
+    let mut range = false
+    let mut identity = false
+    for i in 0u64 .. head.count {
+        let field = head.fields[i]
+        let key = list.slice(wire, field.name.start, field.name.end)
+        let value = list.slice(wire, field.value.start, field.value.end)
+        if std.http1.equal_ascii(key, b"authorization") {
+            assert(!authorization && value == b"Bearer pencil")
+            authorization = true
+        }
+        if std.http1.equal_ascii(key, b"range") {
+            assert(!range && value == expected.range)
+            range = true
+        }
+        if std.http1.equal_ascii(key, b"accept-encoding") {
+            assert(!identity && value == b"identity")
+            identity = true
+        }
+    }
+    assert(identity && authorization == expected.bearer && range == !list.is_empty(expected.range))
+}
+
+fn expect_disconnect(mut reader: ReadHalf, until: Until) waits {
+    let mut wire: Bytes = list.with_capacity(1)
+    match host.recv_bounded(mut reader, mut wire, 1, until) {
+        Ok(0) => (),
+        Error(Reset) => (),
+        Error(Tls(_)) => (),
+        _ => fail("expected disconnect with no further request bytes"),
+    }
+}
+
+fn serve(take peer: Peer) waits {
+    let mut server = take peer
+    let until = At(server.clock, host.mono_ns(server.clock) + 20000000000)
+    let alpn: List[String] = ["http/1.1"]
+    if list.len(server.script) == 0 {
+        let (take socket, _) = result.unwrap(host.accept(mut server.listener, until))
+        let hello = result.unwrap(tls.hello(take socket, until))
+        if let Ok(
+            (take input, _, _),
+        ) = tls.accept(take hello, server.chain, server.key, alpn, until) {
+            let mut reader = take input
+            expect_disconnect(mut reader, until)
+        } else {
+            assert(server.certificate != Good)
+        }
+        return
+    }
+    for exchange in server.script {
+        let (take socket, _) = result.unwrap(host.accept(mut server.listener, until))
+        let hello = result.unwrap(tls.hello(take socket, until))
+        let (
+            take rx,
+            take tx,
+            _,
+        ) = result.unwrap(tls.accept(take hello, server.chain, server.key, alpn, until))
+        let mut reader = take rx
+        let mut writer = take tx
+        receive_request(mut reader, until, exchange)
+        result.unwrap(net.send_all(mut writer, string.as_bytes(exchange.reply), b"", until))
+        if exchange.stall {
+            expect_disconnect(mut reader, until)
+        }
+    }
+}
+
+fn listen(n: Net) -> (Listener, String) waits {
+    let (take site, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 4))
+    (take site, "https://127.0.0.1:\(addr.port)")
+}
+
+type CertificateCase: key + send = Good | WrongName | Expired | Stranger
+
+fn peer(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    take site: Listener,
+    take script: List[Exchange],
+) -> (Network, Task[()]) {
+    peer_certificate(n, c, tasks, take site, take script, Good)
+}
+
+fn peer_certificate(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    take site: Listener,
+    take script: List[Exchange],
+    certificate: CertificateCase,
+) -> (Network, Task[()]) {
+    let rng = provide.random(
+        if let Stranger = certificate {
+            6456
+        } else {
+            6455
+        },
+    )
+    let start = option.unwrap(std.time.from_unix_ms(0))
+    let end = option.unwrap(std.time.from_unix_ms(4102444800000))
+    let mut public: Bytes = list.with_capacity(65)
+    let issuer_key = result.unwrap(secret.sign_key(P256, rng, "sign(p256)", mut public))
+    let issuer = std.x509_build.Issuer(
+        key: take issuer_key,
+        public: take public,
+        common_name: "wss law CA",
+    )
+    let mut ca: Bytes = list.new()
+    result.unwrap(std.x509_build.ca_p256(mut ca, issuer, rng, 1, start, end))
+    let mut roots: Bytes = list.new()
+    result.unwrap(std.pem.write(mut roots, Certificate, ca, 65536))
+    let mut point: Bytes = list.with_capacity(65)
+    let key = result.unwrap(secret.sign_key(P256, rng, "tls_serve sign(p256)", mut point))
+    let names: List[std.x509_build.San] = if let WrongName = certificate {
+        [Address(V4(127, 0, 0, 2))]
+    } else {
+        [Address(V4(127, 0, 0, 1))]
+    }
+    let mut leaf: Bytes = list.new()
+    result
+        .unwrap(std.x509_build.leaf_p256(
+        mut leaf,
+        issuer,
+        rng,
+        point,
+        2,
+        "loopback",
+        names,
+        start,
+        if let Expired = certificate {
+            option.unwrap(std.time.from_unix_ms(946684800000))
+        } else {
+            end
+        },
+    ))
+    let job = Peer(
+        certificate,
+        listener: take site,
+        clock: c,
+        key: take key,
+        chain: [take leaf],
+        script: take script,
+    )
+    let network = Network(net: n, clock: c, tasks, trust: Roots(take roots), base: Tagged)
+    (take network, task.spawn(tasks, bytes 1048576, take job, serve))
+}
+
+fn exchange(path: String, bearer: bool, response: String) -> Exchange {
+    Exchange(path: clone(path), bearer, range: b"", stall: false, reply: "HTTP/1.1 \(response)")
+}
+
+@test
+fn redirect_credentials(c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits {
+    let (take first, base) = listen(n)
+    let (take second, other) = listen(n)
+    let ok = "200 OK\r\nContent-Length: 3\r\n\r\nabc"
+    let (_, take destination) = peer(n, c, tasks, take second, [exchange("/end", false, ok)])
+    let script: List[
+        Exchange,
+    ] = [
+        exchange("/start", true, "302 Found\r\nLocation: /middle\r\nContent-Length: 0\r\n\r\n"),
+        exchange(
+            "/middle",
+            false, "307 Temporary Redirect\r\nLocation: \(other)/end\r\nContent-Length: 0\r\n\r\n",
+        ),
+        exchange(
+            "/downgrade",
+            false,
+            "308 Permanent Redirect\r\nLocation: http://127.0.0.1/no\r\nContent-Length: 0\r\n\r\n",
+        ),
+        exchange("/pinned", false, "302 Found\r\nLocation: /denied\r\nContent-Length: 0\r\n\r\n"),
+    ]
+    let (take endpoints, take origin) = peer(n, c, tasks, take first, take script)
+    let mut network = take endpoints
+    let sealed = result.unwrap(secret.seal(b"pencil", "tls_send(127.0.0.1)"))
+    let token = Some(take sealed)
+    let Error(InvalidInput) = request(network, "http://127.0.0.1/no", token, 3) else {
+        fail("plain HTTP")
+    }
+    assert(result.unwrap(request(network, "\(base)/start", token, 3)) == b"abc")
+    result.unwrap(task.join(take destination))
+    let Error(Unavailable(reason)) = request(network, "\(base)/downgrade", None, 3) else {
+        fail("downgrade")
+    }
+    assert(reason == "refused redirect outside HTTPS")
+    network.base = Mirror(clone(base))
+    let Error(Unavailable(why)) = request(network, "\(base)/pinned", None, 3) else {
+        fail("mirror redirect")
+    }
+    assert(why == "release mirror refused redirect")
+    result.unwrap(task.join(take origin))
+    Ok(())
+}
+
+fn archive_reply(response: String) -> Exchange {
+    Exchange(
+        path: "/v1.0.0%2B1/hirsel-v1.0.0%2B1-x86_64-unknown-linux-gnu.tar.gz",
+        bearer: false,
+        range: b"bytes=1-",
+        stall: false,
+        reply: "HTTP/1.1 \(response)",
+    )
+}
+
+fn partial(root: Dir, path: String, prefix: Bytes) -> HostFile waits {
+    let mut file = result.unwrap(host.open(root, path, ReadWrite))
+    result.unwrap(host.write_at(mut file, 0, prefix))
+    take file
+}
+
+@test
+fn restart_resume_and_refusals(root: Dir, c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits {
+    let plan = fixture_plan()
+    let (take site, base) = listen(n)
+    let good = "206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nbc"
+    let rejected: List[
+        String,
+    ] = [
+        "206 Partial Content\r\nContent-Range: bytes 0-1/3\r\nContent-Length: 2\r\n\r\nbc",
+        "206 Partial Content\r\nContent-Range: bytes 1-2/4\r\nContent-Length: 2\r\n\r\nbc",
+        "206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nbc",
+        "206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nbc",
+        "206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 02\r\n\r\nbc",
+        "206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 1\r\n\r\nb",
+        "206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nbc\r\n0\r\n\r\n",
+        "206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Type: Multipart/ByteRanges ; boundary=q\r\nContent-Length: 2\r\n\r\nbc",
+        "200 OK\r\nContent-Range: bytes 0-2/3\r\nContent-Length: 3\r\n\r\nabc",
+        "200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc",
+        "200 OK\r\nContent-Length: 4\r\n\r\nabcd",
+    ]
+    let mut script: List[Exchange] = list.new()
+    for reply in rejected {
+        list.push(mut script, archive_reply(reply))
+    }
+    list.push(mut script, archive_reply("404 Not Found\r\nContent-Length: 0\r\n\r\n"))
+    list.push(mut script, archive_reply("416 Unsatisfiable\r\nContent-Length: 0\r\n\r\n"))
+    list.push(
+        mut script,
+        archive_reply(
+            "206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nb",
+        ),
+    )
+    list.push(mut script, archive_reply(good))
+    list.push(mut script, archive_reply(good))
+    list.push(
+        mut script,
+        archive_reply("200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"),
+    )
+    list.push(
+        mut script,
+        archive_reply(
+            "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n1\r\nd\r\n0\r\n\r\n",
+        ),
+    )
+    let (take endpoints, take server) = peer(n, c, tasks, take site, take script)
+    let mut network = take endpoints
+    network.base = Mirror(take base)
+    let source = Online(take network)
+    let mut file = partial(root, "first", b"a")
+    let mut interrupted = false
+    for _reply in rejected {
+        let Error(
+            Integrity(_),
+        ) = download_to(source, plan, mut file, mut interrupted, no_restart) else {
+            fail("accepted malformed reply")
+        }
+        assert(!interrupted && content(mut file) == b"a")
+    }
+    let Error(
+        ReleaseMissing,
+    ) = download_to(source, plan, mut file, mut interrupted, no_restart) else {
+        fail("missing")
+    }
+    let Error(
+        Unavailable(status),
+    ) = download_to(source, plan, mut file, mut interrupted, no_restart) else {
+        fail("unexpected response")
+    }
+    assert(status == "HTTP 416" && content(mut file) == b"a")
+    let Error(
+        Integrity(_),
+    ) = download_to(source, plan, mut file, mut interrupted, no_restart) else {
+        fail("truncated")
+    }
+    assert(interrupted && content(mut file) == b"ab")
+    let mut corrupt = partial(root, "corrupt", b"x")
+    let Error(
+        Integrity(reason),
+    ) = download_to(source, plan, mut corrupt, mut interrupted, no_restart) else {
+        fail("bad prefix")
+    }
+    assert(reason == "checksum mismatch" && !interrupted && content(mut corrupt) == b"xbc")
+    let mut resume = partial(root, "resume", b"a")
+    result.unwrap(download_to(source, plan, mut resume, mut interrupted, no_restart))
+    assert(!interrupted && content(mut resume) == b"abc")
+    let mut restart = partial(root, "stale", b"x")
+    result
+        .unwrap(download_to(
+        source,
+        plan,
+        mut restart,
+        mut interrupted,
+        fn(mut f: HostFile) -> Result[(), IoError] waits {
+            f = host.open(root, "fresh", ReadWrite)?
+            Ok(())
+        },
+    ))
+    assert(!interrupted && content(mut restart) == b"abc")
+    let mut extra = partial(root, "last", b"x")
+    let Error(
+        Integrity(why),
+    ) = download_to(
+        source,
+        plan,
+        mut extra,
+        mut interrupted,
+        fn(mut f: HostFile) -> Result[(), IoError] waits {
+            f = host.open(root, "overflow", ReadWrite)?
+            Ok(())
+        },
+    ) else {
+        fail("missing EOF probe")
+    }
+    assert(why == "body exceeds limit" && !interrupted && result.unwrap(file_size(mut extra)) <= 3)
+    result.unwrap(task.join(take server))
+    Ok(())
+}
+
+@test
+fn transport_authentication(root: Dir, c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits {
+    let (take control, base) = listen(n)
+    let (
+        authorized,
+        take accepted,
+    ) = peer(
+        n,
+        c,
+        tasks,
+        take control,
+        [exchange("/ok", false, "200 OK\r\nContent-Length: 3\r\n\r\nabc")],
+    )
+    assert(result.unwrap(request(authorized, "\(base)/ok", None, 3)) == b"abc")
+    result.unwrap(task.join(take accepted))
+    let mut file = partial(root, "unchanged", b"a")
+    let mut interrupted = false
+    for case in [WrongName, Expired, Stranger] {
+        let (take site, url) = listen(n)
+        let (_, take refused) = peer_certificate(n, c, tasks, take site, list.new(), case)
+        let source = Online(Network(
+            net: n,
+            clock: c,
+            tasks,
+            trust: clone(authorized.trust),
+            base: Mirror(take url),
+        ))
+        let Error(
+            Unavailable(reason),
+        ) = download_to(source, fixture_plan(), mut file, mut interrupted, no_restart) else {
+            fail("accepted unverified server")
+        }
+        assert(reason == "TLS verification or handshake failed")
+        result.unwrap(task.join(take refused))
+        assert(content(mut file) == b"a" && !interrupted)
+    }
+    Ok(())
+}
+
+@test
+fn redirect_limit(c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits {
+    let (take site, base) = listen(n)
+    let mut script: List[Exchange] = list.new()
+    for count in 5u64 .. 7 {
+        for i in 0u64 .. count {
+            list.push(
+                mut script,
+                exchange(
+                    "/\(i)",
+                    false, "301 Moved\r\nLocation: /\(i + 1)\r\nContent-Length: 0\r\n\r\n",
+                ),
+            )
+        }
+        if count == 5 {
+            list.push(mut script, exchange("/5", false, "200 OK\r\nContent-Length: 3\r\n\r\nabc"))
+        }
+    }
+    list.push(
+        mut script,
+        exchange(
+            "/partial",
+            false,
+            "206 Partial Content\r\nContent-Range: bytes 0-2/3\r\nContent-Length: 3\r\n\r\nabc",
+        ),
+    )
+    let (network, take server) = peer(n, c, tasks, take site, take script)
+    assert(result.unwrap(request(network, "\(base)/0", None, 3)) == b"abc")
+    let Error(Unavailable(reason)) = request(network, "\(base)/0", None, 3) else {
+        fail("sixth redirect")
+    }
+    assert(reason == "exceeded five redirects")
+    let Error(Integrity(detail)) = request(network, "\(base)/partial", None, 3) else {
+        fail("unsolicited partial")
+    }
+    assert(detail == "invalid partial response")
+    result.unwrap(task.join(take server))
+    Ok(())
+}
+
+@test
+fn wrong_authority(root: Dir, c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits {
+    let (take site, base) = listen(n)
+    let (network, take server) = peer(n, c, tasks, take site, list.new())
+    let token = result.unwrap(secret.seal(b"pencil", "tls_send(127.0.0.2)"))
+    let Error(Unavailable(reason)) = request(network, "\(base)/start", Some(take token), 3) else {
+        fail("wrong bearer authority")
+    }
+    assert(reason == "release credential refused")
+    result.unwrap(task.join(take server))
+    let (take next, address) = listen(n)
+    let (
+        take setup,
+        take control,
+    ) = peer(
+        n,
+        c,
+        tasks,
+        take next,
+        [
+            archive_reply(
+                "206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nbc",
+            ),
+        ],
+    )
+    let mut allowed = take setup
+    allowed.base = Mirror(take address)
+    let mut denied = clone(allowed)
+    denied
+        .net = result
+        .unwrap(net.narrow(
+        n,
+        [Rule(dir: Connect, prefix: V4(127, 0, 0, 2), bits: 32, ports: (1, 65535), reach: Any)],
+    ))
+    let mut file = partial(root, "unchanged", b"a")
+    let mut interrupted = false
+    let Error(
+        Unavailable(route),
+    ) = download_to(
+        Online(take denied),
+        fixture_plan(),
+        mut file,
+        mut interrupted,
+        no_restart,
+    ) else {
+        fail("wrong route")
+    }
+    assert(route == "release route refused" && content(mut file) == b"a" && !interrupted)
+    result
+        .unwrap(download_to(
+        Online(take allowed),
+        fixture_plan(),
+        mut file,
+        mut interrupted,
+        no_restart,
+    ))
+    assert(content(mut file) == b"abc")
+    result.unwrap(task.join(take control))
+    Ok(())
+}
+
+fn stalled(take job: (Source, HostFile, HostFile, Sender[()])) waits {
+    let (take source, take held, take replacement, take started) = take job
+    let mut fresh = Some(take replacement)
+    let mut file = take held
+    let mut interrupted = false
+    let Error(
+        Interrupted,
+    ) = download_to(
+        source,
+        fixture_plan(),
+        mut file,
+        mut interrupted,
+        fn(mut f: HostFile) -> Result[(), IoError] waits {
+            f = option.unwrap(replace(mut fresh, None))
+            result.unwrap(channel.send(started, ()))
+            Ok(())
+        },
+    ) else {
+        fail("unexpected stalled transfer result")
+    }
+    assert(interrupted)
+    task.check_cancel()
+}
+
+@test
+fn cancel_releases_transfer(root: Dir, c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits {
+    let (take site, base) = listen(n)
+    let mut reply = archive_reply("200 OK\r\nContent-Length: 3\r\n\r\n")
+    reply.stall = true
+    let (take setup, take server) = peer(n, c, tasks, take site, [take reply])
+    let mut network = take setup
+    network.base = Mirror(take base)
+    let (started, ready): (Sender[()], Receiver[()]) = channel.new(1)
+    let old = partial(root, "old", b"a")
+    let mut fresh = partial(root, "new", b"")
+    assert(result.unwrap(host.try_lock(mut fresh)))
+    let transfer = task.spawn(
+        tasks,
+        bytes 8388608,
+        (Online(take network), take old, take fresh, take started),
+        stalled,
+    )
+    result.unwrap(channel.receive(ready))
+    match task.cancel_join(take transfer) {
+        Error(Cancelled(_)) => (),
+        Error(Failed(causes)) => fail(task.causes_text(causes)),
+        Ok(()) => fail("expected cancellation"),
+    }
+    result.unwrap(task.join(take server))
+    let mut reopened = result.unwrap(host.open(root, "new", ReadWrite))
+    assert(result.unwrap(host.try_lock(mut reopened)) && content(mut reopened) == b"")
+    Ok(())
+}
+
+@test
+fn resume_across_buffers(root: Dir, c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits {
+    let mut plan = fixture_plan()
+    plan.size = 1000000
+    plan.sha256 = digest(b"cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+    let mut file = partial(root, "large", list.filled(900000, b'a'))
+    let mut reply = archive_reply(
+        "206 Partial Content\r\nContent-Range: bytes 900000-999999/1000000\r\nContent-Length: 100000\r\n\r\n",
+    )
+    reply.range = b"bytes=900000-"
+    string.push(mut reply.reply, result.unwrap(string.from_utf8(list.filled(100000, b'a'))))
+    let (take site, base) = listen(n)
+    let (take setup, take server) = peer(n, c, tasks, take site, [take reply])
+    let mut network = take setup
+    network.base = Mirror(take base)
+    let mut interrupted = false
+    result.unwrap(download_to(Online(take network), plan, mut file, mut interrupted, no_restart))
+    assert(!interrupted && result.unwrap(file_size(mut file)) == 1000000)
+    let mut stored: Bytes = list.with_capacity(1000001)
+    while result.unwrap(host.read_at(mut file, list.len(stored), mut stored)) != 0 {}
+    assert(list.len(stored) == 1000000 && list.count_byte(stored, 0, 1000000, b'a') == 1000000)
+    result.unwrap(task.join(take server))
+    Ok(())
+}
+
+@test
+fn local_image_and_export(root: Dir) -> Result[(), ()] waits {
+    let plan = fixture_plan()
+    let source = Directory(root)
+    result.unwrap(std.file.write(root, "image", b"abc"))
+    assert(result.unwrap(image(source, plan.tag, "image", plan.sha256)) == b"abc")
+    let Error(Integrity(reason)) = image(source, plan.tag, "image", [0; 32]) else {
+        fail("launcher digest")
+    }
+    assert(reason == "launcher checksum mismatch")
+    let mut opened = result.unwrap(host.open(root, "image", Read))
+    let mut prefix: Bytes = list.with_capacity(1)
+    assert(result.unwrap(host.read(mut opened, mut prefix)) == 1)
+    let mut output = result.unwrap(host.open(root, "export", ReadWrite))
+    let Error(Integrity(_)) = copy_archive(mut opened, mut output, 2, plan.sha256) else {
+        fail("wrong supplied size")
+    }
+    assert(content(mut output) == b"")
+    result.unwrap(copy_archive(mut opened, mut output, 3, plan.sha256))
+    assert(content(mut output) == b"abc")
+    Ok(())
+}

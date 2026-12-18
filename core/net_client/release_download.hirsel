@@ -1,0 +1,650 @@
+pub type Refusal: send =
+    InvalidInput
+    | UnsupportedHost
+    | ReleaseMissing
+    | Integrity(String)
+    | Unavailable(String)
+    | Interrupted
+    | Filesystem(IoError)
+
+pub type Plan: send {
+    target: String,
+    tag: String,
+    name: String,
+    size: u64,
+    sha256: Inline[u8, 32],
+}
+
+pub type Base: send = Tagged | Rolling | Mirror(String)
+
+pub type Network: send {
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    trust: Trust,
+    base: Base,
+}
+
+pub type Source: send = Directory(Dir) | Online(Network)
+
+pub type MirrorBase = Physical(String) | Https(String)
+
+type Reader = Local(HostFile) | Remote(client.Response)
+
+type Body {
+    reader: Reader,
+    length: Option[u64],
+    offset: u64,
+}
+
+fn valid_path(path: String, local: bool) -> bool {
+    if string.contains(path, "//") {
+        return false
+    }
+    let raw = string.as_bytes(path)
+    let mut start = 0u64
+    let mut i = 0u64
+    while i <= list.len(raw) {
+        if i == list.len(raw) || raw[i] == b'/' {
+            let part = list.slice(raw, start, i)
+            if part == b"." || part == b".." {
+                return false
+            }
+            start = i + 1
+            i += 1
+            continue
+        }
+        let Ok((c, next)) = std.uri.decode_next(raw, i, list.len(raw)) else {
+            return false
+        }
+        if c < 32
+            || c == 127
+            || c == b'\\'
+            || c == b'?'
+            || c == b'#'
+            || c == b'/'
+            || c == b'%'
+            || raw[i] == b'%' && (local || c == b'.') {
+            return false
+        }
+        i = next
+    }
+    true
+}
+
+fn https(url: String) -> Result[std.uri.Uri, Refusal] {
+    let Ok(parts) = std.uri.parse(url) else {
+        return Error(InvalidInput)
+    }
+    let Some(scheme) = parts.scheme else {
+        return Error(InvalidInput)
+    }
+    let Some(hostname) = parts.host else {
+        return Error(InvalidInput)
+    }
+    let span = match hostname {
+        Name(s) => s,
+        Ip6(s) => s,
+    }
+    if !std.http1.equal_ascii(
+        string.as_bytes(string.slice(url, scheme.start, scheme.end)),
+        b"https",
+    )
+        || option.is_some(parts.userinfo)
+        || span.start == span.end
+        || string.contains(string.slice(url, span.start, span.end), "%")
+        || option.is_some(parts.port) && !option.is_some(std.uri.port_number(url, parts)) {
+        return Error(InvalidInput)
+    }
+    Ok(parts)
+}
+
+pub fn mirror(base: String) -> Result[MirrorBase, Refusal] {
+    if string.starts_with(base, "file://") {
+        let path = string.slice(base, 7, string.byte_len(base))
+        if !string.starts_with(path, "/") || !valid_path(path, true) {
+            return Error(InvalidInput)
+        }
+        return Ok(Physical(clone(path)))
+    }
+    let u = https(base)?
+    if option.is_some(u.query)
+        || option.is_some(u.fragment)
+        || !valid_path(string.slice(base, u.path.start, u.path.end), false) {
+        return Error(InvalidInput)
+    }
+    let end = string.byte_len(base)
+    Ok(Https(clone(string.slice(
+        base,
+        0,
+        if string.ends_with(base, "/") {
+            end - 1
+        } else {
+            end
+        },
+    ))))
+}
+
+pub fn pinned_directory(root: Dir, path: String) -> Result[Source, Refusal] waits {
+    if !string.starts_with(path, "/") || !valid_path(path, true) {
+        return Error(InvalidInput)
+    }
+    let mut dir = root
+    let mut at = 1u64
+    while at < string.byte_len(path) {
+        let Some((part, next)) = string.next_split(path, at, "/") else {
+            return Error(InvalidInput)
+        }
+        let component = host.component(clone(string.as_bytes(part))) ?=> |_| InvalidInput
+        dir = host.narrow_component(dir, component) ?=> Filesystem
+        at = next
+    }
+    Ok(Directory(dir))
+}
+
+fn segment(value: String) -> Result[String, Refusal] {
+    if value == "" || value == "." || value == ".." {
+        return Error(InvalidInput)
+    }
+    for c in string.as_bytes(value) {
+        if !int.is_ascii_alpha(c)
+            && !int.is_ascii_digit(c)
+            && c != b'-'
+            && c != b'+'
+            && c != b'.'
+            && c != b'_' {
+            return Error(InvalidInput)
+        }
+    }
+    let mut encoded = string.new()
+    string.push_replaced(mut encoded, value, "+", "%2B")
+    Ok(take encoded)
+}
+
+fn asset_url(base: Base, tag: String, name: String) -> Result[String, Refusal] {
+    let mut url = match base {
+        Tagged => string.from("https://github.com/hirsel-lang/hirsel/releases/download"),
+        Rolling => string.from("https://dl.hirsel.ai/assets"),
+        Mirror(text) => {
+            let Https(take url) = mirror(text)? else {
+                return Error(InvalidInput)
+            }
+            take url
+        },
+    }
+    string.push(mut url, "/")
+    string.push(mut url, segment(tag)?)
+    string.push(mut url, "/")
+    string.push(mut url, segment(name)?)
+    Ok(take url)
+}
+
+fn partial_error() -> Refusal {
+    Integrity("invalid partial response")
+}
+
+fn response_offset(
+    head: std.http_client.ResponseHead,
+    range: Option[(u64, u64)],
+) -> Result[u64, Refusal] {
+    let status = std.http_client.status(head)
+    if status == 404 {
+        return Error(ReleaseMissing)
+    }
+    if status != 200 && status != 206 {
+        return Error(Unavailable("HTTP \(status)"))
+    }
+    let mut ranges = 0u64
+    let mut lengths = 0u64
+    for i in 0u64 .. std.http_client.field_count(head) {
+        let (key, value) = option.unwrap(std.http_client.field_at(head, i))
+        if std.http1.equal_ascii(key, b"content-encoding")
+            && !std.http1.equal_ascii(value, b"identity") {
+            return Error(Integrity("unexpected content encoding"))
+        }
+        if std.http1.equal_ascii(key, b"content-range") {
+            if status == 200 {
+                return Error(Integrity("unexpected Content-Range"))
+            }
+            let Some((first, total)) = range else {
+                return Error(partial_error())
+            }
+            if first >= total || value != std.http_range.content_range(total, range) {
+                return Error(partial_error())
+            }
+            ranges += 1
+        }
+        if status != 206 {
+            continue
+        }
+        if std.http1.equal_ascii(key, b"content-length") {
+            let Some((first, total)) = range else {
+                return Error(partial_error())
+            }
+            if value != string.as_bytes("\(total - first)") {
+                return Error(partial_error())
+            }
+            lengths += 1
+        }
+        if std.http1.equal_ascii(key, b"transfer-encoding") {
+            return Error(partial_error())
+        }
+        if std.http1.equal_ascii(key, b"content-type") {
+            let end = option.unwrap_or(
+                list.find_byte(value, 0, list.len(value), b';'),
+                list.len(value),
+            )
+            for byte in value {
+                if byte > 126 || byte < 32 && byte != 9 {
+                    return Error(partial_error())
+                }
+            }
+            if std.http1.equal_ascii(
+                std.http1.trim_ows(list.slice(value, 0, end)),
+                b"multipart/byteranges",
+            ) {
+                return Error(partial_error())
+            }
+        }
+    }
+    if status == 200 {
+        return Ok(0)
+    }
+    let Some((start, _)) = range else {
+        return Error(partial_error())
+    }
+    if lengths != 1 || ranges != 1 {
+        return Error(partial_error())
+    }
+    Ok(start)
+}
+
+fn redirect(
+    url: String,
+    parts: std.uri.Uri,
+    head: std.http_client.ResponseHead,
+) -> Result[String, Refusal] {
+    let mut location: Option[String] = None
+    for i in 0u64 .. std.http_client.field_count(head) {
+        let (key, value) = option.unwrap(std.http_client.field_at(head, i))
+        if std.http1.equal_ascii(key, b"location") {
+            if option.is_some(location) || list.len(value) == 0 {
+                return Error(Unavailable("invalid redirect"))
+            }
+            let text = string.from_utf8(clone(value)) ?=> |_| Unavailable("invalid redirect")
+            location = Some(take text)
+        }
+    }
+    let Some(take reference) = take location else {
+        return Error(Unavailable("missing Location"))
+    }
+    let target = std.uri.parse(reference) ?=> |_| Unavailable("invalid redirect")
+    let mut next = string.new()
+    let _ = std.uri.resolve(url, parts, reference, target, mut next)
+        ?=> |_| Unavailable("invalid redirect")
+    Ok(take next)
+}
+
+fn request_failure(take error: client.Error) -> Refusal {
+    let e = match take error {
+        Denied => return Unavailable("release route refused"),
+        Limit => return Integrity("body exceeds limit"),
+        Protocol(_) => return Integrity("invalid response"),
+        ProxyOrAuth => return Unavailable("release proxy or authentication failed"),
+        Transport(take failure) => take failure,
+    }
+    match e {
+        Http(Deadline) => Unavailable("request timed out"),
+        Http(Cancelled) => Interrupted,
+        Uncertain(Cancelled) => Interrupted,
+        Uncertain(Deadline) => Unavailable("request timed out"),
+        Http(Write(Denied)) => Unavailable("release credential refused"),
+        Http(Connect(Denied)) => Unavailable("release route refused"),
+        Http(Connect(Tls(_))) => Unavailable("TLS verification or handshake failed"),
+        Resolve(_) => Unavailable("could not resolve release host"),
+        NoAddress => Unavailable("could not resolve release host"),
+        Http(TooLarge) => Integrity("body exceeds limit"),
+        Http(BodyFraming) => Integrity("truncated or invalid body"),
+        Http(MalformedHead) => Integrity("invalid response head"),
+        _ => Unavailable("release request failed"),
+    }
+}
+
+fn fetch(
+    network: Network,
+    url: String,
+    bearer: Option[Secret],
+    range: Option[(u64, u64)],
+    limit: u64,
+) -> Result[Body, Refusal] waits {
+    let mut current = clone(url)
+    let mut parts = https(current)?
+    let session = client.open(
+        network.net,
+        network.clock,
+        network.tasks,
+        clone(network.trust),
+        Release(clone(url)),
+        1,
+    )
+        ?=> |_| Unavailable("release pool unavailable")
+    let mut previous: Option[client.Response] = None
+    let mut hops = 0u64
+    loop {
+        let mut headers: List[std.http_client.Header] = list.new()
+        list.push(
+            mut headers,
+            std.http_client.Header(name: "Accept-Encoding", value: Public(b"identity")),
+        )
+        if let Some((start, _)) = range {
+            list.push(
+                mut headers,
+                std.http_client.Header(
+                    name: "Range",
+                    value: Public(string.into_bytes("bytes=\(start)-")),
+                ),
+            )
+        }
+        if hops == 0 {
+            if let Some(token) = bearer {
+                list.push(
+                    mut headers,
+                    std.http_client.Header(
+                        name: "Authorization",
+                        value: Protected(b"Bearer ", secret.share(token)),
+                    ),
+                )
+            }
+        }
+        let req = std.http_client.Fetch(
+            method: "GET",
+            url: clone(current),
+            headers: take headers,
+            body: list.new(),
+        )
+        let deadline = int.saturating_add(host.mono_ns(network.clock), 60000000000)
+        let response = match replace(mut previous, None) {
+            None => client.release(session, req, deadline),
+            Some(take last) => client.release_redirect(session, take last, req, deadline),
+        }
+            ?=> request_failure
+        let code = std.http_client.status(client.head(response))
+        if code == 301 || code == 302 || code == 303 || code == 307 || code == 308 {
+            if let Mirror(_) = network.base {
+                return Error(Unavailable("release mirror refused redirect"))
+            }
+            if hops == 5 {
+                return Error(Unavailable("exceeded five redirects"))
+            }
+            current = redirect(current, parts, client.head(response))?
+            parts = https(current) ?=> |_| Unavailable("refused redirect outside HTTPS")
+            previous = Some(take response)
+            hops += 1
+            continue
+        }
+        let offset = response_offset(client.head(response), range)?
+        let length = std.http_client.advertised_length(client.head(response))
+        if let Some(size) = length {
+            if size > limit {
+                return Error(Integrity("body exceeds limit"))
+            }
+        }
+        return Ok(Body(reader: Remote(take response), length, offset))
+    }
+}
+
+fn file_size(mut file: HostFile) -> Result[u64, Refusal] waits {
+    let stat = host.stat_file(mut file) ?=> Filesystem
+    let File = stat.kind else {
+        return Error(Integrity("expected regular file"))
+    }
+    Ok(stat.size)
+}
+
+fn fetch_asset(
+    source: Source,
+    tag: String,
+    name: String,
+    range: Option[(u64, u64)],
+    limit: u64,
+) -> Result[Body, Refusal] waits {
+    match source {
+        Directory(dir) => {
+            let component = host.component(clone(string.as_bytes(name))) ?=> |_| InvalidInput
+            let mut file = match host.open_regular(dir, component) {
+                Ok(take f) => take f,
+                Error(NotFound) => return Error(ReleaseMissing),
+                Error(e) => return Error(Filesystem(e)),
+            }
+            let size = file_size(mut file)?
+            Ok(Body(reader: Local(take file), length: Some(size), offset: 0))
+        },
+        Online(network) => fetch(network, asset_url(network.base, tag, name)?, None, range, limit),
+    }
+}
+
+fn read_chunk(
+    mut reader: Reader,
+    mut buffer: Bytes,
+    mut interrupted: bool,
+) -> Result[u64, Refusal] waits {
+    list.clear(mut buffer)
+    match reader {
+        Local(mut file) => Ok(host.read(mut file, mut buffer) ?=> Filesystem),
+        Remote(mut response) => match client.read(mut response, mut buffer) {
+            Ok(n) => Ok(n),
+            Error(Transport(Http(TooLarge))) => Error(Integrity("body exceeds limit")),
+            Error(Limit) => Error(Integrity("body exceeds limit")),
+            Error(take e) => {
+                interrupted = true
+                Error(request_failure(take e))
+            },
+        },
+    }
+}
+
+fn stream(
+    take input: Body,
+    limit: u64,
+    mut interrupted: bool,
+    write: scoped fn(u64, Bytes) -> Result[(), Refusal] waits,
+) -> Result[(), Refusal] waits {
+    let mut body = take input
+    if let Some(length) = body.length {
+        if length > limit {
+            return Error(Integrity("body exceeds limit"))
+        }
+    }
+    let mut buffer: Bytes = list.with_capacity(65536)
+    let mut count = 0u64
+    loop {
+        let n = read_chunk(mut body.reader, mut buffer, mut interrupted)?
+        if n == 0 {
+            break
+        }
+        if n > limit - count {
+            return Error(Integrity("body exceeds limit"))
+        }
+        write(body.offset + count, buffer)?
+        count += n
+    }
+    if let Some(length) = body.length {
+        if count != length {
+            interrupted = true
+            return Error(Integrity("truncated body"))
+        }
+    }
+    Ok(())
+}
+
+pub fn request(
+    network: Network,
+    url: String,
+    bearer: Option[Secret],
+    limit: u64,
+) -> Result[Bytes, Refusal] waits {
+    metadata(fetch(network, url, bearer, None, limit)?, limit)
+}
+
+fn metadata(take body: Body, limit: u64) -> Result[Bytes, Refusal] waits {
+    let mut data: Bytes = list.new()
+    let mut interrupted = false
+    stream(
+        take body,
+        limit,
+        mut interrupted,
+        fn(_at: u64, chunk: Bytes) -> Result[(), Refusal] waits {
+            list.extend(mut data, chunk)
+            Ok(())
+        },
+    )?
+    Ok(take data)
+}
+
+fn stream_hashed(
+    take body: Body,
+    limit: u64,
+    mut file: HostFile,
+    mut hash: std.sha256.Sha256,
+    mut interrupted: bool,
+) -> Result[Inline[u8, 32], Refusal] waits {
+    stream(
+        take body,
+        limit,
+        mut interrupted,
+        fn(at: u64, chunk: Bytes) -> Result[(), Refusal] waits {
+            host.write_at(mut file, at, chunk) ?=> |e| Filesystem(e.error)
+            std.sha256.add(mut hash, chunk, 0, list.len(chunk))
+            Ok(())
+        },
+    )?
+    Ok(std.sha256.finish(hash))
+}
+
+pub fn image(
+    source: Source,
+    tag: String,
+    name: String,
+    expected: Inline[u8, 32],
+) -> Result[Bytes, Refusal] waits {
+    let limit = 67108864u64
+    let data = metadata(fetch_asset(source, tag, name, None, limit)?, limit)?
+    if std.sha256.hash(data) != expected {
+        return Error(Integrity("launcher checksum mismatch"))
+    }
+    Ok(take data)
+}
+
+pub fn copy_archive(
+    mut input: HostFile,
+    mut output: HostFile,
+    size: u64,
+    expected: Inline[u8, 32],
+) -> Result[(), Refusal] waits {
+    if size == 0 || size > 2147483648 || file_size(mut input)? != size {
+        return Error(Integrity("length differs from signed size"))
+    }
+    if file_size(mut output)? != 0 {
+        return Error(InvalidInput)
+    }
+    let hash = hash_file(
+        mut input,
+        size,
+        fn(at: u64, chunk: Bytes) -> Result[(), Refusal] waits {
+            host.write_at(mut output, at, chunk) ?=> |e| Filesystem(e.error)
+            Ok(())
+        },
+    )?
+    if file_size(mut output)? != size || std.sha256.finish(hash) != expected {
+        return Error(Integrity("archive checksum or size mismatch"))
+    }
+    Ok(())
+}
+
+fn hash_file(
+    mut file: HostFile,
+    size: u64,
+    emit: scoped fn(u64, Bytes) -> Result[(), Refusal] waits,
+) -> Result[std.sha256.Sha256, Refusal] waits {
+    let mut hash = std.sha256.start()
+    let mut buffer: Bytes = list.with_capacity(65536)
+    let mut at = 0u64
+    loop {
+        list.clear(mut buffer)
+        let n = host.read_at(mut file, at, mut buffer) ?=> Filesystem
+        if n == 0 {
+            break
+        }
+        if n > size - at {
+            return Error(Integrity("archive changed during read"))
+        }
+        std.sha256.add(mut hash, buffer, 0, n)
+        emit(at, buffer)?
+        at += n
+    }
+    if at != size {
+        return Error(Integrity("archive changed during read"))
+    }
+    Ok(take hash)
+}
+
+/// Restart must leave an empty, exclusively held file under the install lease.
+pub fn download_to(
+    source: Source,
+    plan: Plan,
+    mut file: HostFile,
+    mut interrupted: bool,
+    restart: scoped fn(mut HostFile) -> Result[(), IoError] waits,
+) -> Result[(), Refusal] waits {
+    interrupted = false
+    if plan.target != "x86_64-unknown-linux-gnu"
+        && plan.target != "aarch64-unknown-linux-gnu"
+        && plan.target != "aarch64-apple-darwin" {
+        return Error(UnsupportedHost)
+    }
+    if plan.size == 0 || plan.size > 2147483648 {
+        return Error(Integrity("invalid signed archive size"))
+    }
+    if plan.name != "hirsel-\(plan.tag)-\(plan.target).tar.gz" {
+        return Error(Integrity("archive name differs from signed target"))
+    }
+    let prefix = file_size(mut file)?
+    let range = if prefix == 0 {
+        None
+    } else {
+        std.http_range.range_span(From(prefix), plan.size)
+    }
+    let mut body = fetch_asset(source, plan.tag, plan.name, range, plan.size)?
+    let remaining = plan.size - body.offset
+    if let Some(length) = body.length {
+        if length != remaining {
+            return Error(Integrity("length differs from signed size"))
+        }
+    }
+    body.length = Some(remaining)
+    if body.offset == 0 && prefix != 0 {
+        restart(mut file) ?=> Filesystem
+    }
+    if file_size(mut file)? != body.offset {
+        return Error(Integrity("partial archive changed"))
+    }
+    let mut hash = if body.offset == 0 {
+        std.sha256.start()
+    } else {
+        hash_file(
+            mut file,
+            body.offset,
+            fn(_at: u64, _chunk: Bytes) -> Result[(), Refusal] waits {
+                Ok(())
+            },
+        )?
+    }
+    let digest = stream_hashed(take body, remaining, mut file, mut hash, mut interrupted)?
+    if file_size(mut file)? != plan.size {
+        return Error(Integrity("archive size mismatch"))
+    }
+    if digest != plan.sha256 {
+        return Error(Integrity("checksum mismatch"))
+    }
+    Ok(())
+}
