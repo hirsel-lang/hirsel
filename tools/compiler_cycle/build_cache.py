@@ -42,6 +42,7 @@ _TOOL_SOURCES = (
     ("std.sha256", "core/std/sha256.hirsel"),
     ("std.check", "core/std/check.hirsel"),
     ("pack", "tools/compiler_cycle/hirsel-build-cache/pack.hirsel"),
+    ("checker_scope", "tools/compiler_cycle/hirsel-build-cache/checker_scope.hirsel"),
     ("main", "tools/compiler_cycle/hirsel-build-cache/cache_tool.hirsel"),
 )
 
@@ -65,6 +66,28 @@ class BuildResult:
     hit: bool
     pack_path: Path
     elapsed_ms: float
+
+
+@dataclass(frozen=True)
+class DevelopmentRequest:
+    member: str
+    profile: str
+    budgets: bytes
+    target: str = "x86_64-unknown-linux-gnu"
+    frozen: bool = True
+    offline: bool = True
+    test: str | None = None
+    producer_digest: bytes | None = None
+
+
+@dataclass(frozen=True)
+class CachedRecord:
+    scope: str
+    key: str
+    digest: str
+    data: bytes
+    hit: bool
+    pack_path: Path
 
 
 Builder = Callable[[dict, list[tuple[str, bytes]], Path], bytes]
@@ -373,6 +396,194 @@ class NativeBuildCache:
         if len(out) != 64:
             raise Refused("unexpected key reply length from cache_tool")
         return out[:32], out[32:]
+
+    def derive_request(
+        self,
+        req: DevelopmentRequest,
+        capture: bytes,
+        standard: bytes = b"",
+        *,
+        producer: dict | None = None,
+    ) -> tuple[bytes, bytes]:
+        """Compute (scope[32], query[32]) using Hirsel `checker_scope.request`."""
+        prod = req.producer_digest if req.producer_digest is not None else bytes.fromhex(PIN)
+        if len(prod) != 32:
+            raise Refused("producer_digest must be 32 bytes")
+        if len(req.budgets) != 32:
+            raise Refused("budgets digest must be 32 bytes")
+        parts = [
+            b"R",
+            prod,
+            _pack_bytes(req.member.encode("utf-8")),
+            _pack_bytes(req.profile.encode("utf-8")),
+            _pack_bytes(req.target.encode("utf-8")),
+            b"\x01" if req.frozen else b"\x00",
+            b"\x01" if req.offline else b"\x00",
+        ]
+        if req.test is None:
+            parts.append(b"\x00")
+        else:
+            parts.append(b"\x01")
+            parts.append(_pack_bytes(req.test.encode("utf-8")))
+        parts.append(req.budgets)
+        parts.append(_pack_bytes(capture))
+        parts.append(_pack_bytes(standard))
+        out = self._run_tool(b"".join(parts), producer=producer)
+        if len(out) != 64:
+            raise Refused("unexpected request key reply length from cache_tool")
+        return out[:32], out[32:]
+
+    def derive_executable(
+        self,
+        req: DevelopmentRequest,
+        query: bytes,
+        descriptor: bytes,
+        shell: bytes,
+        grants: tuple[tuple[int, str, bool], ...] = (),
+        *,
+        producer: dict | None = None,
+    ) -> tuple[bytes, bytes]:
+        """Compute (scope[32], exe_key[32]) using Hirsel `checker_scope.executable`."""
+        prod = req.producer_digest if req.producer_digest is not None else bytes.fromhex(PIN)
+        if len(prod) != 32 or len(query) != 32 or len(descriptor) != 32:
+            raise Refused("producer_digest, query and descriptor must each be 32 bytes")
+        if len(grants) > 4096:
+            raise Refused("too many layout grants")
+        parts = [
+            b"E",
+            prod,
+            _pack_bytes(req.target.encode("utf-8")),
+            query,
+            descriptor,
+            _pack_bytes(shell),
+            _pack_u64(len(grants)),
+        ]
+        for kind, value, read_only in grants:
+            if not (0 <= kind <= 0xFFFF_FFFF):
+                raise Refused(f"invalid grant kind: {kind}")
+            parts.append(struct.pack("<I", kind))
+            parts.append(b"\x01" if read_only else b"\x00")
+            parts.append(_pack_bytes(value.encode("utf-8")))
+        out = self._run_tool(b"".join(parts), producer=producer)
+        if len(out) != 64:
+            raise Refused("unexpected executable key reply length from cache_tool")
+        return out[:32], out[32:]
+
+    def read_request(
+        self,
+        req: DevelopmentRequest,
+        capture: bytes,
+        standard: bytes = b"",
+        *,
+        recheck: Callable[[], tuple[bytes, bytes]] | None = None,
+        producer: dict | None = None,
+    ) -> CachedRecord | None:
+        """Read an authenticated development-request record, rechecking inputs on hit."""
+        scope, query = self.derive_request(req, capture, standard, producer=producer)
+        found = self.lookup(scope, query)
+        if found is None:
+            return None
+        data, pack_path = found
+        if recheck is not None and recheck() != (capture, standard):
+            raise Refused(f"development request inputs changed during lookup for {req.member}")
+        return CachedRecord(
+            scope=scope.hex(),
+            key=query.hex(),
+            digest=sha256_bytes(data),
+            data=data,
+            hit=True,
+            pack_path=pack_path,
+        )
+
+    def publish_request(
+        self,
+        req: DevelopmentRequest,
+        capture: bytes,
+        standard: bytes,
+        data: bytes,
+        *,
+        recheck: Callable[[], tuple[bytes, bytes]] | None = None,
+        producer: dict | None = None,
+    ) -> CachedRecord:
+        """Publish an authenticated development-request record, rechecking inputs first."""
+        scope, query = self.derive_request(req, capture, standard, producer=producer)
+        if recheck is not None and recheck() != (capture, standard):
+            raise Refused(f"development request inputs changed before publish for {req.member}")
+        pack_path = self.store(scope, query, data, producer=producer)
+        return CachedRecord(
+            scope=scope.hex(),
+            key=query.hex(),
+            digest=sha256_bytes(data),
+            data=data,
+            hit=False,
+            pack_path=pack_path,
+        )
+
+    def read_executable(
+        self,
+        req: DevelopmentRequest,
+        query: bytes,
+        descriptor: bytes,
+        shell: bytes,
+        grants: tuple[tuple[int, str, bool], ...] = (),
+        *,
+        recheck: Callable[[], tuple[bytes, bytes]] | None = None,
+        materialize: Path | None = None,
+        mode: int = 0o555,
+        producer: dict | None = None,
+    ) -> CachedRecord | None:
+        """Read an authenticated executable record, rechecking (query, shell) before materializing."""
+        scope, exe_key = self.derive_executable(req, query, descriptor, shell, grants, producer=producer)
+        found = self.lookup(scope, exe_key)
+        if found is None:
+            return None
+        data, pack_path = found
+        if recheck is not None and recheck() != (query, shell):
+            raise Refused(f"executable inputs changed during lookup for {req.member}")
+        if materialize is not None:
+            if materialize.is_symlink():
+                raise Refused(f"refusing to materialize over symlink: {materialize}")
+            atomic_write_bytes(materialize, data, mode=mode)
+        return CachedRecord(
+            scope=scope.hex(),
+            key=exe_key.hex(),
+            digest=sha256_bytes(data),
+            data=data,
+            hit=True,
+            pack_path=pack_path,
+        )
+
+    def publish_executable(
+        self,
+        req: DevelopmentRequest,
+        query: bytes,
+        descriptor: bytes,
+        shell: bytes,
+        data: bytes,
+        grants: tuple[tuple[int, str, bool], ...] = (),
+        *,
+        recheck: Callable[[], tuple[bytes, bytes]] | None = None,
+        materialize: Path | None = None,
+        mode: int = 0o555,
+        producer: dict | None = None,
+    ) -> CachedRecord:
+        """Publish an authenticated executable record, rechecking (query, shell) first."""
+        scope, exe_key = self.derive_executable(req, query, descriptor, shell, grants, producer=producer)
+        if recheck is not None and recheck() != (query, shell):
+            raise Refused(f"executable inputs changed before publish for {req.member}")
+        pack_path = self.store(scope, exe_key, data, producer=producer)
+        if materialize is not None:
+            if materialize.is_symlink():
+                raise Refused(f"refusing to materialize over symlink: {materialize}")
+            atomic_write_bytes(materialize, data, mode=mode)
+        return CachedRecord(
+            scope=scope.hex(),
+            key=exe_key.hex(),
+            digest=sha256_bytes(data),
+            data=data,
+            hit=False,
+            pack_path=pack_path,
+        )
 
     def _read_verified_pack(self, pack_path: Path, scope: bytes, key: bytes) -> bytes:
         raw = _read_regular_nofollow(pack_path, max_bytes=MAX_PACK_BYTES, single_link=True)
