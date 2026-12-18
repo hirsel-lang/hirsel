@@ -89,8 +89,8 @@ impl Endpoints {
             &self.founder,
             &self.host,
             async || Ok(catalog),
-            async |key| {
-                self.enrolled.lock().unwrap().push(key);
+            async |enrollment| {
+                self.enrolled.lock().unwrap().push(enrollment.key);
                 Ok(())
             },
         )

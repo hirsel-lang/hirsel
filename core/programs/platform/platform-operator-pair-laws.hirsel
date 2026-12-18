@@ -1,0 +1,293 @@
+fn invitation_body(catalog: store.StoreId, n: u8, expiry: u64) -> Bytes {
+    let mut body: Bytes = list.new()
+    std.codec.put_u64(mut body, catalog.lo)
+    std.codec.put_u64(mut body, catalog.hi)
+    for i in 0u8 .. 16u8 {
+        list.push(mut body, n + i)
+    }
+    std.codec.put_u64(mut body, expiry)
+    take body
+}
+
+fn operator_unenrolled(mut r: Rig, key: Bytes) waits {
+    let ErrorAnswer(DeniedClass, detail) = observe_as(mut r, Key(clone(key)), IdentifyAsk) else {
+        fail("unconfirmed operator received a grant")
+    }
+    expect(detail == "operator key is not enrolled", "wrong operator refusal")
+}
+
+@test
+fn operator_pairing_pins_catalog(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut a = rig(c, rnd, 4)
+    let catalog = store.identity(a.h.db)
+    let now = a.now.wall_ms / 1000
+    let body = invitation_body(catalog, 17, now + 60)
+    let mut b = rig(c, rnd, 4)
+    let other = store.identity(b.h.db)
+    expect(catalog != other, "expected independent Catalogs")
+    let before = store.version(store.snapshot(b.h.db))
+    let Error(
+        Denied("operator invitation belongs to another Catalog"),
+    ) = pair_operator_offer(mut b.h, fleet_key(), body, now) else {
+        fail("substituted Catalog accepted the invitation")
+    }
+    expect(before == store.version(store.snapshot(b.h.db)), "substituted Catalog wrote a grant")
+    let before_a = store.version(store.snapshot(a.h.db))
+    let mut trailing = clone(body)
+    list.push(mut trailing, 0)
+    for invalid in [take trailing, bytes_of(39, 0)] {
+        let Error(
+            Invalid("invalid operator invitation"),
+        ) = pair_operator_offer(mut a.h, fleet_key(), invalid, now) else {
+            fail("malformed invitation accepted")
+        }
+    }
+    for at in [now + 60, now + 61] {
+        let Error(
+            Denied("operator invitation expired"),
+        ) = pair_operator_offer(mut a.h, fleet_key(), body, at) else {
+            fail("expired invitation accepted")
+        }
+    }
+    let Error(
+        Invalid("invalid Ed25519 operator key"),
+    ) = pair_operator_offer(mut a.h, bytes_of(32, 0), body, now) else {
+        fail("weak key accepted")
+    }
+    expect(before_a == store.version(store.snapshot(a.h.db)), "refused offer consumed the slot")
+    operator_unenrolled(mut a, fleet_key())
+    let mut expected = fleet_key()
+    list.append(mut expected, body)
+    let Ok(confirmed) = pair_operator_offer(mut a.h, fleet_key(), body, now + 59) else {
+        fail("the original invitation was not confirmed at its Catalog")
+    }
+    expect(confirmed == expected && option.is_none(a.h.unsynced), "wrong or unsynced key")
+    expect(store.version(store.snapshot(a.h.db)) == before_a + 1, "claim and grant split")
+    let CatalogAnswer(hi, lo) = observe_as(mut a, Key(fleet_key()), IdentifyAsk) else {
+        fail("the paired key has no authority at its own Catalog")
+    }
+    expect(hi == catalog.hi && lo == catalog.lo, "wrong issuer")
+    let ErrorAnswer(
+        ConflictClass,
+        "catalog identity changed",
+    ) = observe_as(
+        mut a,
+        Key(fleet_key()),
+        PinnedAsk(other.hi, other.lo, operator.ask_bytes(IdentifyAsk)),
+    ) else {
+        fail("accepted a different Catalog on a paired session")
+    }
+    operator_unenrolled(mut b, fleet_key())
+    expect(before == store.version(store.snapshot(b.h.db)), "A confirmation changed B")
+    unplug(mut b)
+    unplug(mut a)
+    Ok(())
+}
+
+@test
+fn operator_pairing_consumes_slot_once(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut first = rig(c, rnd, 4)
+    let catalog = store.identity(first.h.db)
+    let now = first.now.wall_ms / 1000
+    let body = invitation_body(catalog, 17, now + 60)
+    let _ = must(pair_operator_offer(mut first.h, fleet_key(), body, now), "first claim")
+    let mut r = restart(take first, 4)
+    let reader = result.unwrap(store.reader(r.h.db))
+    let snap = store.snapshot(r.h.db)
+    let slot = list.slice(body, 16, 32)
+    let Ok(
+        Some((stored_key, expiry_s)),
+    ) = store.get(reader, snap, r.h.t.operator_invitations, slot) else {
+        fail("reopened Catalog lost the invitation claim")
+    }
+    expect(stored_key == fleet_key() && expiry_s == now + 60, "wrong durable enrollment")
+    let before = store.version(store.snapshot(r.h.db))
+    for (key, expiry) in [(fleet_key(), now + 60), (foreign_key(), now + 61)] {
+        let Error(
+            Denied("operator invitation already claimed"),
+        ) = pair_operator_offer(mut r.h, key, invitation_body(catalog, 17, expiry), now) else {
+            fail("second use changed a durable claim")
+        }
+    }
+    operator_unenrolled(mut r, foreign_key())
+    expect(before == store.version(store.snapshot(r.h.db)), "second claimant changed the roster")
+    unplug(mut r)
+    Ok(())
+}
+
+@test
+fn operator_pairing_recovers_lost_ack(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut first = rig(c, rnd, 4)
+    let catalog = store.identity(first.h.db)
+    let now = first.now.wall_ms / 1000
+    let body = invitation_body(catalog, 41, now + 60)
+    let _ = must(pair_operator_offer(mut first.h, fleet_key(), body, now), "first claim")
+    expect(option.is_none(first.h.unsynced), "grant was not durable before acknowledgment")
+    let mut r = restart(take first, 4)
+    let CatalogAnswer(hi, lo) = observe_as(mut r, Key(fleet_key()), IdentifyAsk) else {
+        fail("lost acknowledgment rolled back the active grant")
+    }
+    expect(hi == catalog.hi && lo == catalog.lo, "wrong Catalog after restart")
+    let Error(
+        Denied("operator invitation already claimed"),
+    ) = pair_operator_offer(mut r.h, fleet_key(), body, now) else {
+        fail("lost acknowledgment restored the invitation")
+    }
+    let fresh = invitation_body(catalog, 42, now + 60)
+    let _ = must(pair_operator_offer(mut r.h, fleet_key(), fresh, now), "fresh invitation")
+    expect(option.is_none(r.h.unsynced), "recovery was not synced")
+    let mut live = restart(take r, 4)
+    let OperatorKeysAnswer(keys) = observe_answer(mut live, OperatorKeysAsk) else {
+        fail("could not inspect enrolled operators after recovery")
+    }
+    expect(list.len(keys) == 1 && keys[0] == fleet_key(), "fresh invitation duplicated the grant")
+    let CatalogAnswer(_, _) = observe_as(mut live, Key(fleet_key()), IdentifyAsk) else {
+        fail("fresh invitation did not recover")
+    }
+    let conn = live.conns
+    let OperatorKeyAnswer(
+        _,
+        false,
+    ) = observe_answer(mut live, SetOperatorKeyAsk(fleet_key(), false)) else {
+        fail("local revocation failed")
+    }
+    let before = store.version(store.snapshot(live.h.db))
+    let n = list.len(live.got)
+    let mut reqs = asked(mut live.h, conn, Key(fleet_key()), b"", live.now)
+    hang_ups(mut live, mut reqs)
+    let ErrorAnswer(DeniedClass, "operator key is not enrolled") = live.got[n].answer else {
+        fail("revoked key reached the decoder")
+    }
+    expect(
+        list.len(reqs) == 0 && before == store.version(store.snapshot(live.h.db)),
+        "revoked Ask had effects",
+    )
+    let Error(
+        Denied("operator invitation already claimed"),
+    ) = pair_operator_offer(mut live.h, fleet_key(), fresh, now) else {
+        fail("revocation restored the invitation")
+    }
+    operator_unenrolled(mut live, fleet_key())
+    unplug(mut live)
+    Ok(())
+}
+
+@test
+fn operator_pairing_requires_consumption_history(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut db = result
+        .unwrap(store.memory(
+        c,
+        rnd,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    ))
+    let mut decl = result.unwrap(store.declare_migrate(mut db))
+    let _meta: store.Table[
+        u64,
+        Meta,
+    ] = result.unwrap(declared(mut decl, "platform.meta", std.codec.key_u64(), std.codec.of()))
+    let _origins: store.Table[
+        Bytes,
+        operator.OriginReceipt,
+    ] = result
+        .unwrap(declared(
+        mut decl,
+        "platform.origin_receipts",
+        std.codec.key_bytes(),
+        std.codec.of(),
+    ))
+    let ticket = result.unwrap(store.seal(mut db, take decl))
+    result.unwrap(store.durable(mut db, ticket))
+    let before = store.snapshot(db)
+    let mut catalog = result.unwrap(store.declare_migrate(mut db))
+    let Error(Missing("platform.operator_invitations")) = declare_tables(mut catalog, before) else {
+        fail("opened a Catalog without invitation history")
+    }
+    expect(
+        store.version(store.snapshot(db)) == store.version(before)
+            && !result.unwrap(store.has_table(store.snapshot(db), "platform.operator_invitations")),
+        "refusal wrote an empty invitation history",
+    )
+    Ok(())
+}
+
+pub type BrokerLoss: send =
+    PartialOffer
+    | RefusedOffer
+    | LostEcho
+    | LostGrantReply
+    | CompletePairing
+
+fn check_claim(h: Host, body: Bytes, expected: Option[(Bytes, u64)]) waits {
+    let reader = result.unwrap(store.reader(h.db))
+    let snap = store.snapshot(h.db)
+    let slot = list.slice(body, 16, 32)
+    let actual = result.unwrap(store.get(reader, snap, h.t.operator_invitations, slot))
+    expect(actual == expected, "reopened Catalog has the wrong invitation claim")
+}
+
+pub fn check_operator_stream_loss(
+    d: Dir,
+    c: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    exchange: scoped fn(mut Host, Bytes, Bytes, BrokerLoss) waits,
+) waits {
+    let mut prefix = string.with_capacity(64u64)
+    string.push(mut prefix, "operator-pair-")
+    let directory = result.unwrap(host.mkdtemp(d, mut prefix))
+    let options = store.writer_opening(Directory, 1074790400u64, store.default_settings())
+    let db = result.unwrap(store.open(tasks, directory, c, rnd, options))
+    let now = Now(wall_ms: T0, mono_ns: SECOND_NS)
+    let mut first = rig_on(take db, rnd, launcher.fake(), settings(Some(8u64), Some(1000u64)), now)
+    let id = store.identity(first.h.db)
+    let expiry = host.wall_ms(c) / 1000 + 120
+    let key = fleet_key()
+    let before = store.version(store.snapshot(first.h.db))
+    let partial = invitation_body(id, 1, expiry)
+    let other = store.StoreId(hi: id.hi, lo: id.lo ^ 1)
+    let wrong = invitation_body(other, 5, expiry)
+    exchange(mut first.h, key, wrong, RefusedOffer)
+    exchange(mut first.h, key, partial, PartialOffer)
+    expect(before == store.version(store.snapshot(first.h.db)), "refused offer changed the Catalog")
+    let mut pending = reopen_rollout_catalog(take first, directory, c, tasks)
+    check_claim(pending.h, wrong, None)
+    check_claim(pending.h, partial, None)
+    operator_unenrolled(mut pending, key)
+    let slot = invitation_body(id, 2, expiry)
+    exchange(mut pending.h, key, invitation_body(id, 2, 0), RefusedOffer)
+    operator_unenrolled(mut pending, key)
+    check_claim(pending.h, slot, None)
+    exchange(mut pending.h, key, slot, LostEcho)
+    expect(option.is_none(pending.h.unsynced), "echo preceded slot sync")
+    let mut claimed = reopen_rollout_catalog(take pending, directory, c, tasks)
+    check_claim(claimed.h, slot, Some((clone(key), expiry)))
+    let CatalogAnswer(hi, lo) = observe_as(mut claimed, Key(clone(key)), IdentifyAsk) else {
+        fail("lost echo rolled back the active grant")
+    }
+    expect(hi == id.hi && lo == id.lo, "lost echo changed issuer")
+    let before_replay = store.version(store.snapshot(claimed.h.db))
+    exchange(mut claimed.h, foreign_key(), slot, RefusedOffer)
+    operator_unenrolled(mut claimed, foreign_key())
+    expect(before_replay == store.version(store.snapshot(claimed.h.db)), "replay wrote a grant")
+    let fresh = invitation_body(id, 3, expiry)
+    exchange(mut claimed.h, key, fresh, LostGrantReply)
+    expect(option.is_none(claimed.h.unsynced), "reply preceded key sync")
+    let mut live = reopen_rollout_catalog(take claimed, directory, c, tasks)
+    check_claim(live.h, slot, Some((clone(key), expiry)))
+    check_claim(live.h, fresh, Some((clone(key), expiry)))
+    let CatalogAnswer(hi, lo) = observe_as(mut live, Key(clone(key)), IdentifyAsk) else {
+        fail("lost reply rolled back a synced operator key")
+    }
+    expect(hi == id.hi && lo == id.lo, "lost reply changed issuer")
+    let before_retry = store.version(store.snapshot(live.h.db))
+    exchange(mut live.h, key, fresh, RefusedOffer)
+    expect(before_retry == store.version(store.snapshot(live.h.db)), "retry repeated a commit")
+    exchange(mut live.h, key, invitation_body(id, 4, expiry), CompletePairing)
+    let OperatorKeysAnswer(keys) = observe_answer(mut live, OperatorKeysAsk) else {
+        fail("could not inspect enrolled operators after recovery")
+    }
+    expect(list.len(keys) == 1 && keys[0] == key, "fresh invitation duplicated the grant")
+    check_claim(live.h, fresh, Some((clone(key), expiry)))
+    let Rig(h: take h, ..) = take live
+    result.unwrap(store.close(close(take h)))
+}

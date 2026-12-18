@@ -1,0 +1,126 @@
+type PairBroker: send {
+    port: Served[NetOp],
+    input: Bytes,
+    loss: platform.BrokerLoss,
+    writes: Sender[Bytes],
+}
+
+fn serve_pair_broker(take broker: PairBroker) waits {
+    let PairBroker(port: take incoming, input: take wire, loss, writes: take writes) = take broker
+    let mut port = take incoming
+    let mut at = 0u64
+    let mut echo = true
+    while let Some(take next) = provide.next(mut port) {
+        let mut call = take next
+        let reply: NetReply = match provide.net_op(call) {
+            ConnectUnix(..) => UnixSocket(1),
+            Recv(socket: 1, room, max) => {
+                let n = std.order.min(std.order.min(room, max), list.len(wire) - at)
+                let _ = provide.fill(mut port, mut call, list.slice(wire, at, at + n))
+                at += n
+                Count(n)
+            },
+            Send(socket: 1, prefix, tail) => {
+                let mut packet: Bytes = list.with_capacity(prefix + tail)
+                provide.payload(call, 1, mut packet)
+                provide.payload(call, 2, mut packet)
+                result.unwrap(channel.send(writes, take packet))
+                let drop_reply = match loss {
+                    LostEcho => echo,
+                    LostGrantReply => !echo,
+                    _ => false,
+                }
+                echo = false
+                if drop_reply {
+                    Failed(Reset)
+                } else {
+                    Count(prefix + tail)
+                }
+            },
+            Released(..) => continue,
+            _ => fail("unexpected pairing I/O"),
+        }
+        result.unwrap(provide.reply(mut port, take call, provide.net_reply(take reply)))
+    }
+}
+
+fn broker_exchange(
+    mut h: platform.Host,
+    key: Bytes,
+    body: Bytes,
+    loss: platform.BrokerLoss,
+    c: Clock,
+    tasks: Tasks,
+) waits {
+    let mut wire: Bytes = list.new()
+    std.codec.put_u32(mut wire, 40)
+    let partial = match loss {
+        PartialOffer => true,
+        _ => false,
+    }
+    if partial {
+        list.append(mut wire, list.slice(body, 0, 39))
+    } else {
+        list.append(mut wire, body)
+    }
+    let (network, take port) = provide.net(bytes 65536)
+    let (tx, rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(4)
+    let server = task.spawn(
+        tasks,
+        bytes 262144,
+        PairBroker(port: take port, input: take wire, loss, writes: take tx),
+        serve_pair_broker,
+    )
+    let socket = result.unwrap(host.connect_unix(network, "state", "launcher-operator.sock", Never))
+    let (take rd, take wr) = net.split(take socket)
+    let mut reader = take rd
+    let mut writer = take wr
+    pair_operator_stream(mut h, key, mut reader, mut writer, c, operator.MAX_FRAME)
+    let _ = task.cancel_join(take server)
+    let acknowledged = match loss {
+        PartialOffer | RefusedOffer => false,
+        _ => true,
+    }
+    if acknowledged {
+        let mut echo: Bytes = list.new()
+        std.codec.put_u32(mut echo, 72)
+        list.append(mut echo, key)
+        list.append(mut echo, body)
+        assert(result.unwrap(channel.try_receive(rx)) == echo)
+    }
+    let final_reply = match loss {
+        LostGrantReply | CompletePairing => true,
+        _ => false,
+    }
+    if final_reply {
+        let mut answer: Bytes = list.new()
+        std.codec.put_u32(mut answer, 41)
+        std.codec.put_u32(mut answer, 24)
+        std.codec.put_u32(mut answer, 32)
+        list.append(mut answer, key)
+        list.push(mut answer, 1)
+        assert(result.unwrap(channel.try_receive(rx)) == answer)
+    }
+    if let Ok(_) = channel.try_receive(rx) {
+        fail("unexpected reply after an interrupted handoff")
+    }
+}
+
+@test
+fn operator_handoff_distinguishes_interruption_and_lost_reply(
+    d: Dir,
+    c: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    platform.check_operator_stream_loss(
+        d,
+        c,
+        rnd,
+        tasks,
+        scoped fn(mut h: platform.Host, key: Bytes, body: Bytes, loss: platform.BrokerLoss) waits {
+            broker_exchange(mut h, key, body, loss, c, tasks)
+        },
+    )
+    Ok(())
+}

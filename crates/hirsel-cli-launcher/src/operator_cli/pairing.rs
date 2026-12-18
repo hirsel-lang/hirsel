@@ -215,6 +215,13 @@ impl Drop for ClaimReport<'_> {
     }
 }
 
+pub(crate) struct Enrollment {
+    pub(crate) key: [u8; 32],
+    pub(crate) catalog: u128,
+    pub(crate) slot: [u8; 16],
+    pub(crate) expires: u64,
+}
+
 pub async fn serve(
     conn: &quinn::Connection,
     peer_key: [u8; 32],
@@ -222,7 +229,7 @@ pub async fn serve(
     founder: &sign_key::Generated,
     host_key: &tls::Identity,
     catalog: impl AsyncFnOnce() -> io::Result<u128>,
-    enroll: impl AsyncFnOnce([u8; 32]) -> io::Result<()>,
+    enroll: impl AsyncFnOnce(Enrollment) -> io::Result<()>,
 ) -> io::Result<()> {
     let (send, recv) = tokio::time::timeout(CONNECT_TIMEOUT, conn.accept_bi())
         .await
@@ -272,7 +279,13 @@ pub async fn serve(
             claim.check_live()?;
             report.fingerprint = Some(super::operators::fingerprint(&peer_key));
             report.outcome = "enrollment-unconfirmed";
-            enroll(peer_key).await?;
+            enroll(Enrollment {
+                key: peer_key,
+                catalog: claim.catalog,
+                slot: *slot,
+                expires: claim.expires,
+            })
+            .await?;
             report.outcome = "enrolled";
             write(&mut socket, &sign(founder, &message(b'A'))?).await
         })

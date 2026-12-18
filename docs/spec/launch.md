@@ -2612,10 +2612,26 @@ is refused. A refusal sends a single zero byte in a frame or closes the exchange
 | Catalog refuses enrollment or the founder acknowledgment fails verification | Refuse login and leave the context untouched. |
 
 The launcher offers the authenticated transport key with `pairing = true`.
-The host commits and syncs enrollment and returns `OperatorKeyAnswer(key, true)`.
-Only then does the founder sign its acknowledgment of this transcript. The
-workstation verifies the acknowledgment before saving the context. A lost
-acknowledgment can be recovered by issuing a new invitation for the same keys.
+After the host claims the broker slot, the launcher sends one private 40-byte
+frame on that connection. It contains the invitation's little-endian u128
+Catalog StoreId (low word first), 16-byte invitation slot and little-endian
+u64 Unix expiry. The broker slot identifies the current handoff only. The
+launcher consumes the invitation at claim, even if enrollment later fails.
+
+The Catalog checks its identity and requires the current Unix second to be
+strictly before expiry. One transaction records the unused invitation slot
+with its key and expiry and enables the key. A repeated slot is refused even
+after restart or revocation. A Catalog missing the invitation history table
+refuses to open. Found a new Catalog with empty state.
+
+A refusal closes the handoff. After sync the host sends the 32-byte key
+followed by the exact 40-byte request body in one frame, then sends
+`OperatorKeyAnswer(key, true)` in a second frame. Each private frame has a
+little-endian u32 length. The founder checks both replies before signing its
+acknowledgment. The workstation verifies the acknowledgment before saving
+the context. A lost reply or acknowledgment leaves the synced grant active.
+Recover with a fresh invitation for the same keys. Each key has one roster
+entry regardless of how many invitations enrolled it.
 The invitation pin authenticates the founder's ML-DSA-65 key. The secret
 authorizes its holder to enroll. The workstation proves possession of its own
 ML-DSA-65 key. The catalog enrolls the workstation's Ed25519 key and the

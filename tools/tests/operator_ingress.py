@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 
 KEY = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
@@ -70,7 +71,7 @@ def tape_capture(name, duration_ms, incarnation=None):
 
 def registration_for(name, listen=b"127.0.0.1:0"):
     return (field(name) + field(b"tenant") + b"\x01"
-            + field(listen) + u32(0) * 6 + field(b"") + u32(0) * 5)
+            + field(listen) + u32(0) * 6 + field(b"") + u32(0) * 5 + field(b""))
 
 
 def tape_refusals(state, offered, pin):
@@ -217,13 +218,15 @@ def session(host, state, operator, control, ingress):
             write(ctl, u32(0) * 4)  # empty Inventory
             slot = 0
 
-            def offered(pairing=False, offered_key=KEY):
+            def offered(invitation=None, offered_key=KEY):
                 nonlocal slot
                 slot += 1
-                write(ctl, u32(29) + u64(slot) + field(offered_key) + bytes([pairing]))
+                write(ctl, u32(29) + u64(slot) + field(offered_key) + bytes([invitation is not None]))
                 conn = ingress.accept()[0]
                 conn.settimeout(30)
                 assert read(conn) == u64(slot)
+                if invitation is not None:
+                    write(conn, invitation)
                 return conn
             yield offered, ctl
         assert child.wait() == 75
@@ -236,14 +239,24 @@ def law(host, state, operator, control, ingress):
         denied = u32(4) + u32(1)
         with offered() as unknown:
             assert ask(unknown, identify).startswith(denied)
-        with offered(True, bytes(32)) as invalid:
-            assert read(invalid).startswith(u32(4) + u32(7))
-        with offered(True) as pairing:
+        with local(state) as uid:
+            catalog = ask(uid, identify)
+            assert catalog[:4] == u32(9)
+        hi, lo = struct.unpack("<QQ", catalog[4:])
+        expiry = u64(int(time.time()) + 300)
+        invitation = u64(lo) + u64(hi) + bytes(range(16)) + expiry
+        with offered(invitation, bytes(32)) as invalid:
+            assert invalid.recv(1) == b""
+        with offered(u64(lo ^ 1) + invitation[8:]) as wrong:
+            assert wrong.recv(1) == b""
+        with offered() as unknown:
+            assert ask(unknown, identify).startswith(denied)
+        with offered(invitation) as pairing:
+            assert read(pairing) == key + invitation
             assert read(pairing) == u32(24) + field(key) + b"\x01"
 
         with local(state) as uid, offered() as remote:
-            catalog = ask(uid, identify)
-            assert catalog[:4] == u32(9) and ask(remote, identify) == catalog
+            assert ask(remote, identify) == catalog
             pin = lambda req: u32(11) + catalog[4:] + field(req)
             # Creation has no launcher effects until a decision. The request's
             # receipt must survive disconnection, replay, and a change of principal.
@@ -284,12 +297,18 @@ def law(host, state, operator, control, ingress):
         with local(state) as owner:
             assert ask(owner, pin(u32(4) + field(request_id))) == receipt
         second_key = bytes.fromhex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
-        with offered(True, second_key) as pairing:
+        second = u64(lo) + u64(hi) + bytes(range(16, 32)) + expiry
+        with offered(second, second_key) as pairing:
+            assert read(pairing) == second_key + second
             assert read(pairing) == u32(24) + field(second_key) + b"\x01"
     # The launcher unlinks the previous host's fleet listener before a restart.
     (state / "fleet-link.sock").unlink(missing_ok=True)
     with session(host, state, operator, control, ingress) as (offered, _):
-        with offered(False, second_key) as enrolled:
+        with offered(invitation, second_key) as reused:
+            assert reused.recv(1) == b""
+        with offered(invitation) as reused:
+            assert reused.recv(1) == b""
+        with offered(offered_key=second_key) as enrolled:
             assert ask(enrolled, request) == receipt
         with offered() as revoked:
             assert ask(revoked, identify).startswith(denied)

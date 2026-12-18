@@ -89,6 +89,37 @@ impl Broker {
             .map_err(io::Error::other)
     }
 
+    async fn enroll(&self, session: Session, enrollment: pairing::Enrollment) -> io::Result<()> {
+        let pairing::Enrollment {
+            key,
+            catalog,
+            slot,
+            expires,
+        } = enrollment;
+        let mut handoff = self.offer(session, key, true).await?;
+        let mut body = [0; 40];
+        body[..16].copy_from_slice(&catalog.to_le_bytes());
+        body[16..32].copy_from_slice(&slot);
+        body[32..].copy_from_slice(&expires.to_le_bytes());
+        handoff.write_u32_le(body.len() as u32).await?;
+        handoff.write_all(&body).await?;
+
+        let mut echo = [0; 72];
+        if handoff.read_u32_le().await? as usize != echo.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        handoff.read_exact(&mut echo).await?;
+        if echo[..32] != key || echo[32..] != body {
+            return Err(io::Error::other(
+                "Catalog confirmed a different operator invitation",
+            ));
+        }
+        match read_answer(&mut handoff).await? {
+            Answer::OperatorKey(confirmed, true) if confirmed == key => Ok(()),
+            _ => Err(io::Error::other("Catalog refused operator enrollment")),
+        }
+    }
+
     async fn claim(&self, socket: UnixStream) -> io::Result<()> {
         let session = self.session.borrow().ok_or(io::ErrorKind::NotConnected)?;
         let socket = socket.into_std()?;
@@ -340,13 +371,15 @@ impl Server {
             .ok_or(io::ErrorKind::NotConnected)?;
         tokio::select! {
             _ = sessions.changed() => Err(io::ErrorKind::ConnectionAborted.into()),
-            result = pairing::serve(conn, key, invitations, &self.founder, &self.host, async || catalog(&self.state).await, async |key| {
-                let mut handoff = self.broker.offer(session, key, true).await?;
-                match read_answer(&mut handoff).await? {
-                    Answer::OperatorKey(confirmed, true) if confirmed == key => Ok(()),
-                    _ => Err(io::Error::other("Catalog refused operator enrollment")),
-                }
-            }) => result,
+            result = pairing::serve(
+                conn,
+                key,
+                invitations,
+                &self.founder,
+                &self.host,
+                async || catalog(&self.state).await,
+                async |enrollment| self.broker.enroll(session, enrollment).await,
+            ) => result,
         }
     }
 }
@@ -476,56 +509,197 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum Reply {
+        WrongCatalog,
+        WrongInvitation,
+        AnswerOnly,
+        AlterEcho(usize),
+        WrongLength,
+        WrongKey,
+        Disabled,
+        Interrupted,
+        LostAnswer,
+        Confirm,
+    }
+
     #[tokio::test]
     async fn pairing_only_acknowledges_the_confirmed_catalog_key() {
+        handoffs(&[
+            Reply::AnswerOnly,
+            Reply::WrongKey,
+            Reply::Disabled,
+            Reply::Confirm,
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pairing_refuses_wrong_invitation_or_catalog_before_offering() {
+        handoffs(&[Reply::WrongInvitation, Reply::WrongCatalog, Reply::Confirm]).await;
+    }
+
+    #[tokio::test]
+    async fn pairing_checks_the_echo_of_key_catalog_slot_and_expiry() {
+        handoffs(&[
+            Reply::AlterEcho(0),
+            Reply::AlterEcho(32),
+            Reply::AlterEcho(40),
+            Reply::AlterEcho(48),
+            Reply::AlterEcho(64),
+            Reply::WrongLength,
+            Reply::Confirm,
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pairing_interrupted_before_commit_consumes_the_invitation() {
+        handoffs(&[Reply::Interrupted, Reply::Confirm]).await;
+    }
+
+    #[tokio::test]
+    async fn pairing_recovers_a_lost_answer_only_with_a_fresh_invitation() {
+        handoffs(&[Reply::LostAnswer, Reply::Confirm]).await;
+    }
+
+    async fn respond(handoff: &mut UnixStream, reply: Reply, key: &[u8; 32], slot_expiry: &[u8]) {
+        let answer_key = if matches!(reply, Reply::WrongKey) {
+            &[7; 32]
+        } else {
+            key
+        };
+        let enabled = u8::from(!matches!(reply, Reply::Disabled));
+        let answer = [
+            &41u32.to_le_bytes()[..],
+            &24u32.to_le_bytes(),
+            &32u32.to_le_bytes(),
+            answer_key,
+            &[enabled],
+        ]
+        .concat();
+        if matches!(reply, Reply::AnswerOnly) {
+            handoff.write_all(&answer).await.unwrap();
+            return;
+        }
+
+        let mut request = [0; 44];
+        let expected = [
+            &40u32.to_le_bytes()[..],
+            &2u64.to_le_bytes(),
+            &1u64.to_le_bytes(),
+            slot_expiry,
+        ]
+        .concat();
+        let size = if matches!(reply, Reply::Interrupted) {
+            43
+        } else {
+            44
+        };
+        tokio::time::timeout(CONNECT_TIMEOUT, handoff.read_exact(&mut request[..size]))
+            .await
+            .unwrap()
+            .expect("missing framed invitation");
+        assert_eq!(request[..size], expected[..size], "{reply:?}");
+        if matches!(reply, Reply::Interrupted) {
+            return;
+        }
+
+        let mut echo = [&key[..], &expected[4..]].concat();
+        if let Reply::AlterEcho(at) = reply {
+            echo[at] ^= 1;
+        }
+        let size = if matches!(reply, Reply::WrongLength) {
+            71u32
+        } else {
+            72
+        };
+        let mut response = [&size.to_le_bytes()[..], &echo].concat();
+        if !matches!(reply, Reply::LostAnswer) {
+            response.extend_from_slice(&answer);
+        }
+        handoff.write_all(&response).await.unwrap();
+    }
+
+    async fn handoffs(replies: &[Reply]) {
         let state = operator_test_root();
         let poll = Readiness::new().unwrap();
-        let addr = std::net::UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let mut remote = Remote::start(&poll, addr, state.path()).unwrap();
-        remote.session(Some(std::process::id() as libc::pid_t));
+        let start = || {
+            let addr = std::net::UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let mut remote = Remote::start(&poll, addr, state.path()).unwrap();
+            remote.session(Some(std::process::id() as libc::pid_t));
+            (addr, remote)
+        };
+        let (addr, remote) = start();
         let local =
             tokio::net::UnixListener::bind(state.path().join(hirsel_bundled::OPERATOR_SOCKET))
                 .unwrap();
-        let identify = async || {
+        let identify = async |lo| {
             let (mut socket, _) = local.accept().await.unwrap();
             let ask = Ask::Identify.encode();
             assert_eq!(socket.read_u32_le().await.unwrap() as usize, ask.len());
             let mut observed = vec![0; ask.len()];
             socket.read_exact(&mut observed).await.unwrap();
             assert_eq!(observed, ask);
-            let reply = Answer::Catalog(1, 2).encode();
+            let reply = Answer::Catalog(1, lo).encode();
             socket.write_u32_le(reply.len() as u32).await.unwrap();
             socket.write_all(&reply).await.unwrap();
         };
         let workstation = operator_test_root();
         let key = context::identity(workstation.path()).unwrap().public_key;
-        for answer in [
-            None,
-            Some(Answer::OperatorKey(vec![7; 32], true)),
-            Some(Answer::OperatorKey(key.to_vec(), false)),
-            Some(Answer::OperatorKey(key.to_vec(), true)),
-        ] {
-            let expect_success = matches!(&answer, Some(Answer::OperatorKey(k,true)) if k == &key);
+        let redeem = |addr: SocketAddr, invite| {
             let dir = workstation.path().to_owned();
-            let path = state.path().join(pairing::LOCAL_SOCKET);
-            let client = tokio::task::spawn_blocking(move || {
-                let socket = std::os::unix::net::UnixStream::connect(path).unwrap();
-                socket.set_read_timeout(Some(CONNECT_TIMEOUT)).unwrap();
-                let invite = pairing::Invitation::read(socket).unwrap();
+            tokio::task::spawn_blocking(move || {
                 pairing::connect(
                     &addr.to_string(),
                     invite,
                     &context::pairing_identity(&dir).unwrap(),
                     &context::identity(&dir).unwrap(),
                 )
+            })
+        };
+        let mut slots = std::collections::BTreeSet::new();
+        let mut committed = None;
+        for &reply in replies {
+            let path = state.path().join(pairing::LOCAL_SOCKET);
+            let issuing = tokio::task::spawn_blocking(move || {
+                let socket = std::os::unix::net::UnixStream::connect(path).unwrap();
+                socket.set_read_timeout(Some(CONNECT_TIMEOUT)).unwrap();
+                pairing::Invitation::read(socket).unwrap()
             });
-            for _ in 0..2 {
-                tokio::time::timeout(CONNECT_TIMEOUT, identify())
-                    .await
-                    .unwrap();
+            tokio::time::timeout(CONNECT_TIMEOUT, identify(2))
+                .await
+                .unwrap();
+            let invite = issuing.await.unwrap();
+            let bytes = invite.encode();
+            assert_eq!(&bytes[..8], b"HOPAIR03");
+            assert!(slots.insert(bytes[8..24].to_vec()));
+            let invite = if matches!(reply, Reply::WrongInvitation) {
+                let mut altered = invite.encode();
+                *altered.last_mut().unwrap() ^= 1;
+                pairing::Invitation::read(&altered[..]).unwrap()
+            } else {
+                invite
+            };
+            let client = redeem(addr, invite);
+            let lo = if matches!(reply, Reply::WrongCatalog) {
+                3
+            } else {
+                2
+            };
+            tokio::time::timeout(CONNECT_TIMEOUT, identify(lo))
+                .await
+                .unwrap();
+            if matches!(reply, Reply::WrongCatalog | Reply::WrongInvitation) {
+                assert_eq!(
+                    client.await.unwrap().err().unwrap().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+                assert!(remote.offers.try_recv().is_err());
+                continue;
             }
             let offer = remote.offers.recv_timeout(CONNECT_TIMEOUT).unwrap();
             assert!(offer.pairing);
@@ -535,14 +709,14 @@ mod tests {
                 .unwrap();
             handoff.write_u32_le(8).await.unwrap();
             handoff.write_u64_le(offer.slot).await.unwrap();
-            if let Some(answer) = answer {
-                let bytes = answer.encode();
-                handoff.write_u32_le(bytes.len() as u32).await.unwrap();
-                handoff.write_all(&bytes).await.unwrap();
-            }
-            drop(handoff);
+            respond(&mut handoff, reply, &key, &bytes[8..32]).await;
+            handoff.shutdown().await.unwrap();
             let pair = client.await.unwrap();
-            if expect_success {
+            if matches!(reply, Reply::Confirm | Reply::LostAnswer) {
+                assert_eq!(handoff.read(&mut [0]).await.unwrap(), 0);
+            }
+            if matches!(reply, Reply::Confirm) {
+                committed = Some(pairing::Invitation::read(&bytes[..]).unwrap());
                 let paired = pair.unwrap();
                 assert_eq!(paired.catalog, (1 << 64) | 2);
                 assert_eq!(
@@ -550,9 +724,28 @@ mod tests {
                     context::identity(state.path()).unwrap().public_key
                 );
             } else {
-                assert_eq!(pair.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(
+                    pair.err().expect("unexpected signed acknowledgment").kind(),
+                    io::ErrorKind::PermissionDenied,
+                    "{reply:?}"
+                );
             }
+            let replay = redeem(addr, pairing::Invitation::read(&bytes[..]).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                replay.err().unwrap().kind(),
+                io::ErrorKind::PermissionDenied
+            );
             assert!(remote.offers.try_recv().is_err());
         }
+        drop(remote);
+        let (addr, restarted) = start();
+        let replay = redeem(addr, committed.unwrap()).await.unwrap();
+        assert_eq!(
+            replay.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(restarted.offers.try_recv().is_err());
     }
 }
