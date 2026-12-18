@@ -13,7 +13,7 @@ OWNERS = {
     "arena": ("core/langarena/", "bench/awfy/arena.py"),
     "awfy": tuple("bench/awfy/" + name + "/" for name in ("hirsel", "pool-ports", "fixtures", "goose")),
     "core-std": ("bench/core-std/", "bench/structures/"),
-    "frames": ("bench/awfy/pair_frames.py", "core/tools/client_corpus.py", "core/tools/frame_timing.py",
+    "frames": ("bench/awfy/pair_frames.py", "bench/http/controls.py", "core/tools/client_corpus.py", "core/tools/frame_timing.py",
                "core/programs/runner/", "crates/hirsel-client/src/", "crates/hirsel-sdk/client/"),
     "cross-place": ("bench/cross-place/",),
 }

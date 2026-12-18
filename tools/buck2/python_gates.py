@@ -139,6 +139,7 @@ def python_gates(out, reads, root):
                                 ],
                                 excludes=["crates/hirsel-sdk/client/node_modules/**"],
                                 extras=[
+                                    "bench/http/controls.py",
                                     "tools/capped", "tools/loopback_peer.py", "tools/perf_producer.py", "tools/perf_sr.py",
                                     "tools/perf_core_lease.py", "tools/tests/library_root.py", "tools/tests/wire_process.py",
                                 ],
