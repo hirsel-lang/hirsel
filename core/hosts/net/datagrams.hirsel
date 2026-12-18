@@ -1,0 +1,197 @@
+type PortIndex {
+    widths: List[u8],
+    prefixes: Map[std.net.Prefix, u64],
+    ports: List[List[Span]],
+}
+
+type DatagramRules {
+    v6: bool,
+    destination: PortIndex,
+    dscp: u64,
+}
+
+fn ipv6(ip: Ip) -> bool noalloc {
+    match ip {
+        V6(_, _, _, _, _, _, _, _) => true,
+        V4(_, _, _, _) => false,
+    }
+}
+
+fn datagram_rules(grant: Grant, v6: bool, configured: u64) -> DatagramRules {
+    let mut index = PortIndex(widths: [], prefixes: map.new(), ports: [])
+    let mut seen: Inline[bool, 129] = [false; 129]
+    for row in grant.rules {
+        let Rule(dir: UdpSend, prefix: ip, bits: bits, ports: ports, ..) = row else {
+            continue
+        }
+        if ipv6(ip) != v6 {
+            continue
+        }
+        let Some(p) = std.net.prefix(ip, bits) else {
+            fail("invalid grant prefix")
+        }
+        let width: u64 = int.widen(bits)
+        if !seen[width] {
+            seen[width] = true
+            list.push(mut index.widths, bits)
+        }
+        let at = match map.get(index.prefixes, p) {
+            Some(i) => (i : u64),
+            None => {
+                let i = list.len(index.ports)
+                list.push(mut index.ports, [])
+                map.insert(mut index.prefixes, p, i)
+                i
+            },
+        }
+        list.push(mut index.ports[at], Span(first: int.widen(ports.0), last: int.widen(ports.1)))
+    }
+    for i in 0u64 .. list.len(index.ports) {
+        let _ = port_union(mut index.ports[i])
+    }
+    DatagramRules(v6, destination: take index, dscp: allowed_dscp(grant, configured))
+}
+
+fn max_payload(v6: bool) -> u32 noalloc {
+    if v6 {
+        65527
+    } else {
+        65507
+    }
+}
+
+fn port_allowed(spans: List[Span], port: u64) -> bool noalloc {
+    let mut lo = 0u64
+    let mut hi = list.len(spans)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if port < spans[mid].first {
+            hi = mid
+        } else if port > spans[mid].last {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+fn datagram_peer(rules: DatagramRules, addr: Addr) -> bool noalloc {
+    if ipv6(addr.ip) != rules.v6
+        || !usable(UdpSend, addr.ip)
+        || addr.ip == std.net.UNSPECIFIED_V4
+        || addr.ip == std.net.UNSPECIFIED_V6 {
+        return false
+    }
+    for width in rules.destination.widths {
+        let Some(prefix) = std.net.prefix(addr.ip, width) else {
+            continue
+        }
+        let Some(at) = map.get(rules.destination.prefixes, prefix) else {
+            continue
+        }
+        if port_allowed(rules.destination.ports[at], int.widen(addr.port)) {
+            return true
+        }
+    }
+    false
+}
+
+fn rounded_steps(n: u64, unit: u64) -> u64 noalloc {
+    if n == 0 {
+        0
+    } else {
+        1 + (n - 1) / unit
+    }
+}
+
+fn receive_steps(room: u64, entries: u64, payload: u64) -> (u64, u64) noalloc {
+    let total = if entries == 0 || payload <= room / entries {
+        payload * entries
+    } else {
+        room
+    }
+    (rounded_steps(entries, 64), rounded_steps(total, 16384))
+}
+
+fn udp_send(
+    rules: DatagramRules,
+    data: Bytes,
+    packets: List[UdpTx],
+    deadline: u64,
+    charge: scoped fn(u64),
+    window: scoped fn(Bytes, List[UdpTx], u64, u64) -> Result[u64, NetError] waits,
+) -> Result[u64, NetError] waits {
+    charge(rounded_steps(list.len(packets), 64))
+    let max = max_payload(rules.v6)
+    let mut steps = 0u64
+    let mut remainder = 0u64
+    for packet in packets {
+        let UdpTx(to: addr, at: at, len: len, ecn: ecn, dscp: dscp) = packet
+        if ecn > 3 || !permits_dscp(rules.dscp, dscp) || !datagram_peer(rules, addr) {
+            return Error(Denied)
+        }
+        if len > int.widen(max) {
+            return Error(Oversize(max))
+        }
+        if at > list.len(data) || len > list.len(data) - at {
+            return Error(Denied)
+        }
+        // Keep the exact quotient and residual even if overlapping slices
+        // sum to more than a machine word.
+        remainder += len
+        steps += remainder / 16384
+        remainder = remainder % 16384
+    }
+    if remainder != 0 {
+        steps += 1
+    }
+    if steps != 0 {
+        charge(steps)
+    }
+    let mut sent = 0u64
+    while sent < list.len(packets) {
+        match window(data, packets, sent, deadline) {
+            Ok(count) => {
+                assert(count > 0 && count <= list.len(packets) - sent)
+                sent += count
+            },
+            Error(e) => {
+                if sent == 0 {
+                    return Error(e)
+                }
+                break
+            },
+        }
+    }
+    Ok(sent)
+}
+
+fn valid_receive(
+    rules: DatagramRules,
+    bound: bool,
+    payload: u64,
+    room: u64,
+    entries: u64,
+    packets: List[UdpStaged],
+    appended: u64,
+) -> bool noalloc {
+    if list.is_empty(packets) || list.len(packets) > entries {
+        return false
+    }
+    let mut left = room
+    for i in 0u64 .. list.len(packets) {
+        let UdpStaged(peer: peer, len: len, appended: used, ecn: ecn, ..) = packets[i]
+        let fit = std.order.min(std.order.min(left, payload), len)
+        if ipv6(peer.ip) != rules.v6
+            || ecn > 3
+            || (!bound && !datagram_peer(rules, peer))
+            || len > int.widen(max_payload(rules.v6))
+            || used != fit
+            || (i != 0 && len != fit) {
+            return false
+        }
+        left -= fit
+    }
+    appended == room - left
+}
