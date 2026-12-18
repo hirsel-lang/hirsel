@@ -1,4 +1,4 @@
-"""Project checked SDK transport declarations with the declared Direct producer.
+"""Project checked SDK transport declarations with the pinned development producer.
 
 The package checker emits a Hirsel data unit. Only the small renderer and that
 unit enter the customer emitter. No generator step invokes a Rust toolchain.
@@ -12,10 +12,11 @@ import subprocess
 import bootstrap
 from guest_worker import GUEST_MODULES, package_inputs
 from registered_shell import WORKER_LIMIT
-from tools.compiler_cycle.declared import open_declared
+from tools.compiler_cycle import development
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.producer import ProducerSession
 from tools.compiler_cycle.session import isolated_command
+from tools.lib.hashutil import sha256_file
 
 
 SOURCE = Path(__file__).with_name('sdk-transport')
@@ -59,11 +60,20 @@ def _layout(session, units, dest):
     result = session.lay_out(units, dest)
     if result['rc']:
         raise Refused(f"{dest.name} layout failed: {result['stderr']}")
-    return result['candidate_bytes']
+    development.check_image(session.kit, dest, dest.name)
+    return result['candidate_sha256']
 
 
-def _run(program, data):
+def _verify(program, digest):
+    if (program.is_symlink() or not program.is_file() or program.stat().st_mode & 0o222
+            or sha256_file(program) != digest):
+        raise Refused(f'{program.name} changed after layout')
+
+
+def _run(program, digest, data):
+    _verify(program, digest)
     result = subprocess.run(isolated_command(program), input=data, capture_output=True)
+    _verify(program, digest)
     if result.returncode == 65 and not result.stdout and not result.stderr:
         return None
     if result.returncode or result.stderr or not result.stdout:
@@ -74,13 +84,13 @@ def _run(program, data):
 class Transport:
     """One checked inventory. Bind module boundaries, paths, source bytes and producer."""
 
-    def __init__(self, root, state, pin, compiler_root, work):
-        producer = open_declared(state, pin, compiler_root, work)
+    def __init__(self, root, work):
+        producer = development.open_development(work)
         checker = bootstrap.guest_producer(root / 'compiler/hirsel-compiler')
         target = (SOURCE / 'target.hirsel').read_bytes()
         project = (SOURCE / 'project.hirsel').read_bytes()
         entry = (SOURCE / 'main.hirsel').read_bytes()
-        self.build = bytes.fromhex(pin) + checker.identity + b''.join(
+        self.build = bytes.fromhex(development.PIN) + checker.identity + b''.join(
             sha256(data).digest() for data in (target, project, entry))
         self.files = tuple(transport_sources(root))
         rows = ''.join(f'    ({json.dumps(path)}, {json.dumps(module)}, {len(data)}u64),\n'
@@ -92,7 +102,8 @@ class Transport:
         main = b'\n'.join((inventory.encode(), project, entry))
         self.session = ProducerSession(producer['path'], producer['kit'], producer['record']['producer_sha256'])
         try:
-            _layout(self.session, [*checker.units, ('closed', target), ('main', main)], self.checker)
+            units = [*checker.units, ('closed', target), ('main', main)]
+            self.checker_digest = _layout(self.session, units, self.checker)
         except BaseException:
             self.session.abort()
             raise
@@ -109,7 +120,7 @@ class Transport:
     def project(self, files):
         if [(p, m, len(d)) for p, m, d in files] != [(p, m, len(d)) for p, m, d in self.files]:
             raise Refused('SDK transport source inventory changed')
-        return _run(self.checker, b''.join(data for _, _, data in files))
+        return _run(self.checker, self.checker_digest, b''.join(data for _, _, data in files))
 
     def render(self, files, checked, dest):
         # Recompute independently of the generated module, even on a cache hit.
@@ -122,7 +133,7 @@ class Transport:
         renderer = [(SOURCE / f'{name}.hirsel').read_bytes()
                     for name in ('names', 'data', 'render', 'external')]
         main = b'\n'.join((expected, checked, *renderer))
-        size = _layout(self.session, [('main', main)], dest)
-        if size > WORKER_LIMIT:
+        image_digest = _layout(self.session, [('main', main)], dest)
+        if dest.stat().st_size > WORKER_LIMIT:
             raise Refused(f'SDK transport emitter exceeds {WORKER_LIMIT} bytes')
-        return _run(dest, b'')
+        return _run(dest, image_digest, b'')

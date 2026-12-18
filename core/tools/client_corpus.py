@@ -88,35 +88,46 @@ PLACE_ALLOWANCE = ('--set', 'place.n_place=1048576')
 RUSTC_FLAGS = ('--edition=2024', '-Copt-level=3', '-Dwarnings')
 
 
-def check_transport_projection(state, pin, compiler_root, rustc):
+def check_transport_projection(rustc):
     """Qualify the private Direct projection before switching the public SDK."""
     import sys
 
     sys.path[:0] = [str(ROOT), str(ROOT / 'tools/self-hosting')]
     try:
         from sdk_transport import Transport
+        from tools.compiler_cycle.errors import Refused
     finally:
         del sys.path[:2]
 
     with (tempfile.TemporaryDirectory(prefix='hirsel-transport-') as directory,
-          Transport(ROOT, state, pin, compiler_root, Path(directory)) as projection):
+          Transport(ROOT, Path(directory)) as projection):
         work = Path(directory)
         files = projection.files
         checked = projection.project(files)
-        if not checked or projection.project(files) != checked:
-            raise SystemExit('transport projection refused or changed across identical inputs')
+        if not checked:
+            raise SystemExit('transport projection refused current inputs')
 
-        def compile_transport(inputs, declarations, name):
-            output = projection.render(inputs, declarations, work / name)
-            if not output:
-                raise SystemExit(f'transport emitter refused {name} declarations')
-            source = work / f'{name}.rs'
-            source.write_bytes(output)
-            subprocess.run([rustc, *RUSTC_FLAGS, '--crate-type=rlib', '--out-dir', work, source],
-                           check=True, cwd=work)
-            return output
+        output = projection.render(files, checked, work / 'current')
+        if not output:
+            raise SystemExit('transport emitter refused current declarations')
 
-        output = compile_transport(files, checked, 'current')
+        # A second valid program from the same producer is still the wrong
+        # executable for checking these inputs. Restore and use the good one.
+        original = work / 'original'
+        projection.checker.rename(original)
+        try:
+            os.link(work / 'current', projection.checker)
+            try:
+                projection.project(files)
+            except Refused as error:
+                if 'check-transport changed' not in str(error):
+                    raise
+            else:
+                raise SystemExit('SDK checker accepted the renderer in place of its own image')
+        finally:
+            original.replace(projection.checker)
+        if projection.project(files) != checked:
+            raise SystemExit('restored SDK checker did not reproduce its module')
 
         def edited(name, old, new):
             path = f'core/sdk_client/{name}'
@@ -153,9 +164,19 @@ def check_transport_projection(state, pin, compiler_root, rustc):
             raise SystemExit('transport projection refused an unsigned close code')
         if projection.project(edited('transport.hirsel', comment, signed)) is not None:
             raise SystemExit('transport projection silently changed a signed close code')
-        print(f'PASS {len(files)} transport units, WebSocket upgrade state, {len(output)} external Rust bytes, '
-              f'{(work / "current").stat().st_size} emitter bytes, deterministic regeneration, '
-              'stale and unsupported type refusals')
+        emitter_bytes = (work / 'current').stat().st_size
+
+    # External validation receives the finished output only after the native
+    # producer has closed and verified the session.
+    with tempfile.TemporaryDirectory(prefix='hirsel-transport-rust-') as directory:
+        work = Path(directory)
+        source = work / 'transport.rs'
+        source.write_bytes(output)
+        subprocess.run([rustc, *RUSTC_FLAGS, '--crate-type=rlib', '--out-dir', work, source],
+                       check=True, cwd=work)
+    print(f'PASS {len(files)} transport units, WebSocket upgrade state, {len(output)} external Rust bytes, '
+          f'{emitter_bytes} emitter bytes, deterministic regeneration, '
+          'image substitution, stale and unsupported type refusals')
 
 
 def place_flags(release, directory):
