@@ -1,0 +1,183 @@
+fn check_wire(call: Call[NetOp], name: String, first: bool) -> u64 {
+    let path = if first {
+        "/hirsel-lang/hirsel/releases/download/v1.2.3/hirsel-v1.2.3-x86_64-unknown-linux-gnu.tar.gz"
+    } else {
+        "/asset?part=a%2Bb"
+    }
+    let mut wire: Bytes = list.with_capacity(4096)
+    provide.payload(call, 1, mut wire)
+    let mut head = std.http1.head()
+    let Complete = std.http1.request(wire, mut head) else {
+        fail("missing request")
+    }
+    assert(list.slice(wire, head.method.start, head.method.end) == b"GET")
+    assert(list.slice(wire, head.target.start, head.target.end) == string.as_bytes(path))
+    let mut host_seen = false
+    let mut range = false
+    let mut identity = false
+    for i in 0u64 .. head.count {
+        let field = head.fields[i]
+        let key = list.slice(wire, field.name.start, field.name.end)
+        let value = list.slice(wire, field.value.start, field.value.end)
+        assert(!std.http1.equal_ascii(key, b"Authorization"))
+        if std.http1.equal_ascii(key, b"Host") {
+            assert(!host_seen && value == string.as_bytes(name))
+            host_seen = true
+        }
+        if std.http1.equal_ascii(key, b"Range") {
+            assert(!range && value == b"bytes=1-")
+            range = true
+        }
+        if std.http1.equal_ascii(key, b"Accept-Encoding") {
+            assert(!identity && value == b"identity")
+            identity = true
+        }
+    }
+    assert(host_seen && range && identity)
+    list.len(wire)
+}
+
+fn serve_transfer(take job: (Served[NetOp], bool)) waits {
+    let (take port, changed) = take job
+    let mut peer = take port
+    let mut lookups = 0u64
+    let mut sockets = 0u64
+    let mut secured = 0u64
+    let mut sent = 0u64
+    let mut received = 0u64
+    let mut closed = 0u64
+    while let Some(take next) = provide.next(mut peer) {
+        let mut call = take next
+        let first = received == 0
+        let name = if first {
+            "github.com"
+        } else {
+            "release-assets.githubusercontent.com"
+        }
+        let mut raw: Bytes = list.with_capacity(64)
+        let answer: NetReply = match provide.net_op(call) {
+            Resolve(..) => {
+                provide.payload(call, 0, mut raw)
+                assert(raw == string.as_bytes(name) && lookups / 2 == received && lookups < 4)
+                lookups += 1
+                // The old address is permitted by the parent but outside the second hop.
+                let last: u8 = if first || (changed && lookups == 4) {
+                    1
+                } else {
+                    2
+                }
+                let row: Bytes = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 2, last]
+                assert(provide.fill(mut peer, mut call, row) == 17)
+                Count(1)
+            },
+            Connect(addr, ..) => {
+                assert(first || !changed)
+                assert(lookups == 2 * (sockets + 1) && sockets == received)
+                let expected: u8 = if first {
+                    1
+                } else {
+                    2
+                }
+                assert(addr == Addr(ip: V4(192, 0, 2, expected), port: 443))
+                sockets += 1
+                Socket(sockets, addr)
+            },
+            Handshake(socket, system: true, ..) => {
+                provide.payload(call, 1, mut raw)
+                assert(socket == sockets && secured + 1 == sockets && raw == string.as_bytes(name))
+                assert(provide.tls_profile(call) == Some(PublicWeb1))
+                let receipt = b"\x00\x01\x04\x03\x1d\x00\x02\x13\x01\x00"
+                assert(provide.fill(mut peer, mut call, receipt) == list.len(receipt))
+                secured += 1
+                Secured(Handshake(protocol: None, peer: (0, 0, 0, 0)))
+            },
+            Send(socket, ..) => {
+                assert(socket == secured && sent + 1 == secured)
+                sent += 1
+                Count(check_wire(call, name, first))
+            },
+            Recv(socket, ..) => {
+                assert(socket == sent && received + 1 == sent)
+                let reply = if first {
+                    b"HTTP/1.1 302 Found\r\nLocation: https://release-assets.githubusercontent.com/asset?part=a%2Bb\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\nConnection: close\r\n\r\nbc"
+                }
+                assert(provide.fill(mut peer, mut call, reply) == list.len(reply))
+                received += 1
+                Count(list.len(reply))
+            },
+            Released(..) => {
+                closed += 1
+                Done
+            },
+            _ => fail("unexpected network operation"),
+        }
+        result.unwrap(provide.reply(mut peer, take call, provide.net_reply(answer)))
+    }
+    let expected: u64 = if changed {
+        1
+    } else {
+        2
+    }
+    assert(lookups == 4 && received == expected)
+    assert(closed == 2 * received)
+}
+
+pub fn main(
+    dir: Dir,
+    out: Stdout,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), Exit] waits {
+    let selected = installer.Selection(
+        tag: "v1.2.3",
+        target: "x86_64-unknown-linux-gnu",
+        sha256: std.sha256.hash(b"abc"),
+        size: 3,
+    )
+    let mut file = result.unwrap(host.open(dir, "partial", ReadWrite))
+    assert(result.unwrap(host.try_lock(mut file)))
+    for changed in [true, false] {
+        let (ceiling, take port) = provide.net(bytes 65536)
+        let server = task.spawn(tasks, bytes 1048576, (take port, changed), serve_transfer)
+        let allowed: List[Ip] = [V4(192, 0, 2, 1), V4(192, 0, 2, 2)]
+        let parent = option
+            .unwrap(result.unwrap(installer_parent(OnlineInstaller(ceiling, Tagged, take allowed))))
+        let scope = client.client_scope.Scope(
+            network: parent,
+            clock,
+            random,
+            tasks,
+            budget: 16777216,
+            deadline: host.mono_ns(clock) + 60000000000,
+        )
+        let source = result.unwrap(installer.published(scope, selected, Tagged))
+        let mut interrupted = false
+        let answer = installer.download(
+            selected,
+            source,
+            mut file,
+            mut interrupted,
+            fn(mut _file: HostFile) -> Result[(), IoError] waits {
+                fail("unexpected restart")
+            },
+        )
+        result.unwrap(task.join(take server))
+        assert(!interrupted)
+        let mut stored: Bytes = list.with_capacity(4)
+        while result.unwrap(host.read_at(mut file, list.len(stored), mut stored)) != 0 {}
+        if changed {
+            let Error(Unavailable(reason)) = answer else {
+                fail("changed address accepted")
+            }
+            assert(reason == "release route refused" && stored == b"a")
+        } else {
+            result.unwrap(take answer)
+            assert(stored == b"abc")
+        }
+    }
+    result.unwrap(stdout.write(out, "verified transfer\n"))
+    Ok(())
+}
