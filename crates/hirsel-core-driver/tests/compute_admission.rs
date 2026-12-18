@@ -6,6 +6,8 @@ mod codec_parity;
 mod packet_fixture;
 #[path = "compute_admission/packet_grants.rs"]
 mod packet_grants;
+#[path = "compute_admission/target_selection.rs"]
+mod target_selection;
 
 use hirsel_core_driver::prelude::*;
 use hirsel_core_driver::{
@@ -324,6 +326,13 @@ pub fn unsupported_op() -> u64 {
         0
     }
 }
+pub fn freestanding_only() -> u64 {
+    if target.os == (Linux : target.Os) {
+        target.unsupported("needs freestanding")
+    } else {
+        0
+    }
+}
 "#;
 
 fn check_stateless(
@@ -402,9 +411,12 @@ fn only_selected_closed_compute_roots_are_admitted() {
         "core_run",
         "untimed_tick",
         "hold_handles_none",
+        "freestanding_only",
     ];
     let good = check(&request, &names, None).unwrap();
     assert_eq!(good.exports.len(), names.len());
+    assert_eq!(good.target, "wasm32-unknown-unknown");
+    assert_eq!(good.layout, "form-wasm32-v1");
     let invoke = Identity::plain(path("invoke")).digest();
     let adapter = Identity::plain(path("one$callable[fn() -> u64]")).digest();
     let indirect = good

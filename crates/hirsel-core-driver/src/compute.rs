@@ -11,6 +11,8 @@ use std::io;
 
 mod calls;
 mod native;
+#[cfg(test)]
+mod target_tests;
 use crate::codec_schema as schema;
 pub use native::{NativeCompute, link_compute_host, native_compute};
 mod walk;
