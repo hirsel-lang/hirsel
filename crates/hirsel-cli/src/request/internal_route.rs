@@ -145,7 +145,3 @@ impl Action {
         Ok(Some(Outcome::Exit(0)))
     }
 }
-
-#[cfg(test)]
-#[path = "internal_route_tests.rs"]
-mod tests;

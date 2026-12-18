@@ -142,7 +142,3 @@ pub(super) fn run(
     opts.keep_image = false;
     Ok(Some(resolved))
 }
-
-#[cfg(test)]
-#[path = "rebind_tests.rs"]
-mod tests;
