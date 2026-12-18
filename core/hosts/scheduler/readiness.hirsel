@@ -77,6 +77,11 @@ type WakeTarget: key {
 
 type ParkOutcome: key = Complete(WakeReason) | Suspend(u64)
 
+type ForgetOutcome: key {
+    woken: List[WakeTarget],
+    kernel_error: Option[i64],
+}
+
 type Registry {
     watches: List[WatchSlot],
     arms: List[WaitReg],
@@ -237,49 +242,45 @@ fn ready_watch(
 }
 
 // Verifies BOTH fd and generation-bearing tag before deleting from epoll.
-// A stale cleanup cannot unregister a new socket that reused the same fd.
+// A stale mismatch is side-effect free and never calls forget_fd.
+// A matched teardown ALWAYS retires the watch, wakes parked tokens once with
+// ClosedOrError, and removes every arm for that tag (including latched-but-unparked
+// arms not stored in reader/writer), even when forget_fd returns an error such as
+// -ENOENT, so the owner can safely close and reuse the descriptor.
 fn ready_forget(
     mut reg: Registry,
     fd: i32,
     tag: u64,
     forget_fd: scoped fn(i32) -> Result[(), i64],
-) -> Result[List[WakeTarget], i64] {
+) -> Result[ForgetOutcome, i64] {
     let Some(wi) = find_watch_by_tag(reg, tag) else {
         return Error(ERR_ENOENT)
     }
     if reg.watches[wi].fd != fd {
         return Error(ERR_ENOENT)
     }
-    forget_fd(fd)?
-    let reader = reg.watches[wi].reader
-    let writer = reg.watches[wi].writer
     remove_watch_at(mut reg, wi)
     let mut woken: List[WakeTarget] = []
-    if let Some(rtok) = reader {
-        if let Some(ai) = find_arm_by_token(reg, rtok) {
-            let a = reg.arms[ai]
+    let mut i = 0u64
+    while i < list.len(reg.arms) {
+        let a = reg.arms[i]
+        if a.tag == tag {
             if a.state == Parked {
                 list.push(
                     mut woken,
                     WakeTarget(run: a.run, task: a.task, token: a.token, reason: ClosedOrError),
                 )
             }
-            remove_arm_at(mut reg, ai)
+            remove_arm_at(mut reg, i)
+        } else {
+            i += 1
         }
     }
-    if let Some(wtok) = writer {
-        if let Some(ai) = find_arm_by_token(reg, wtok) {
-            let a = reg.arms[ai]
-            if a.state == Parked {
-                list.push(
-                    mut woken,
-                    WakeTarget(run: a.run, task: a.task, token: a.token, reason: ClosedOrError),
-                )
-            }
-            remove_arm_at(mut reg, ai)
-        }
+    let kernel_error = match forget_fd(fd) {
+        Ok(()) => None,
+        Error(err) => Some(err),
     }
-    Ok(take woken)
+    Ok(ForgetOutcome(woken: take woken, kernel_error: kernel_error))
 }
 
 // Arms a one-shot readiness wait for (run, task, tag, dir). Latches any edge

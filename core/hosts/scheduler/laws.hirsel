@@ -325,10 +325,10 @@ fn forget_checks_fd_and_generation_tag_preventing_fd0_reuse_bug() -> Result[(), 
     let Ok(()) = ready_watch(mut reg, 0, tag_a, ok_watch) else {
         return Error(())
     }
-    let Ok(woken_a) = ready_forget(mut reg, 0, tag_a, do_forget) else {
+    let Ok(out_a) = ready_forget(mut reg, 0, tag_a, do_forget) else {
         return Error(())
     }
-    assert(list.len(woken_a) == 0 && cell.get(forgets) == 1)
+    assert(list.len(out_a.woken) == 0 && out_a.kernel_error == None && cell.get(forgets) == 1)
     let Ok(()) = ready_watch(mut reg, 0, tag_b, ok_watch) else {
         return Error(())
     }
@@ -651,7 +651,12 @@ fn loopback_net_task_connect_parks_on_readiness_with_zero_spin() -> Result[(), (
     ) else {
         return Error(())
     }
-    assert(list.len(orphans) == 0 && cell.get(watched) == 1 && cell.get(forgotten) == 1)
+    assert(
+        list.len(orphans.woken) == 0
+            && orphans.kernel_error == None
+            && cell.get(watched) == 1
+            && cell.get(forgotten) == 1,
+    )
     Ok(())
 }
 
@@ -708,12 +713,17 @@ fn forget_wakes_parked_waiters_once_and_errors_roll_back_state() -> Result[(), (
     ) else {
         return Error(())
     }
-    let Ok(woken) = ready_forget(mut reg, 30, tag, ok_forget) else {
+    let Ok(fg) = ready_forget(mut reg, 30, tag, ok_forget) else {
         return Error(())
     }
-    assert(list.len(woken) == 2 && active_arm_count(reg) == 0 && active_watch_count(reg) == 0)
-    assert(woken[0] == WakeTarget(run: 1, task: 801, token: rtok, reason: ClosedOrError))
-    assert(woken[1] == WakeTarget(run: 1, task: 802, token: wtok, reason: ClosedOrError))
+    assert(
+        fg.kernel_error == None
+            && list.len(fg.woken) == 2
+            && active_arm_count(reg) == 0
+            && active_watch_count(reg) == 0,
+    )
+    assert(fg.woken[0] == WakeTarget(run: 1, task: 801, token: rtok, reason: ClosedOrError))
+    assert(fg.woken[1] == WakeTarget(run: 1, task: 802, token: wtok, reason: ClosedOrError))
     assert(!ready_disarm(mut reg, 1, 801, rtok))
     assert(!ready_disarm(mut reg, 1, 802, wtok))
 
@@ -830,5 +840,107 @@ fn bounded_noalloc_kernel_core_and_double_park_refusal() -> Result[(), ()] {
     assert(bounded_forget_commit(mut reg, 10, first_tag).status == 0)
     assert(bounded_watch_admit(reg, 99, extra_tag) == 0)
     assert(bounded_watch_commit(mut reg, 99, extra_tag) == 0)
+    Ok(())
+}
+
+@test
+fn forget_retires_on_kernel_error_and_clears_latched_unparked_arms() -> Result[(), ()] {
+    let Some(tag_a) = make_watch_tag(3, 7, 1) else {
+        return Error(())
+    }
+    let Some(tag_b) = make_watch_tag(3, 7, 2) else {
+        return Error(())
+    }
+
+    // 1. Registry: matched ready_forget MUST retire watch, wake parked writer once,
+    // and remove latched-but-unparked reader even when forget_fd fails with -ENOENT.
+    let mut reg = registry_new()
+    let Ok(()) = ready_watch(mut reg, 7, tag_a, ok_watch) else {
+        return Error(())
+    }
+    begin_poll_turn(mut reg)
+    let _ = dispatch_epoll_event(mut reg, tag_a, EV_IN, false)
+    let ltok = ready_arm(mut reg, 1, 941, tag_a, DIR_READING)
+    assert(ltok != 0 && has_latched_arms(reg))
+    let wtok = ready_arm(mut reg, 1, 942, tag_a, DIR_WRITING)
+    let Suspend(_) = ready_park(
+        mut reg,
+        1,
+        942,
+        wtok,
+        0,
+        false,
+        100,
+        fn(mut r: Registry) {
+            noop_poll(r)
+        },
+    ) else {
+        return Error(())
+    }
+    let forget_calls = cell.new(0u64)
+    let Ok(out) = ready_forget(
+        mut reg,
+        7,
+        tag_a,
+        fn(fd: i32) -> Result[(), i64] {
+            assert(fd == 7)
+            cell.set(forget_calls, cell.get(forget_calls) + 1)
+            Error(ERR_ENOENT)
+        },
+    ) else {
+        return Error(())
+    }
+    assert(out.kernel_error == Some(ERR_ENOENT) && cell.get(forget_calls) == 1)
+    assert(list.len(out.woken) == 1)
+    assert(out.woken[0] == WakeTarget(run: 1, task: 942, token: wtok, reason: ClosedOrError))
+    assert(active_watch_count(reg) == 0 && active_arm_count(reg) == 0)
+    // Latched-but-unparked arm must be retired (Invalid), never Ready.
+    let Complete(Invalid) = ready_park(
+        mut reg,
+        1,
+        941,
+        ltok,
+        0,
+        false,
+        100,
+        fn(mut r: Registry) {
+            noop_poll(r)
+        },
+    ) else {
+        return Error(())
+    }
+    // Descriptor 7 is immediately reusable by a new socket generation.
+    let Ok(()) = ready_watch(mut reg, 7, tag_b, ok_watch) else {
+        return Error(())
+    }
+    // Stale mismatch (7, tag_a) remains side-effect free and never invokes forget_fd.
+    let Error(e_stale) = ready_forget(
+        mut reg,
+        7,
+        tag_a,
+        fn(_fd: i32) -> Result[(), i64] {
+            cell.set(forget_calls, cell.get(forget_calls) + 1)
+            Ok(())
+        },
+    ) else {
+        return Error(())
+    }
+    assert(e_stale == ERR_ENOENT && cell.get(forget_calls) == 1 && active_watch_count(reg) == 1)
+
+    // 2. BoundedRegistry: latched-but-unparked arm (not in watch.reader) must be cleared on forget.
+    let mut breg = bounded_new()
+    assert(bounded_watch_commit(mut breg, 7, tag_a) == 0)
+    bounded_begin_turn(mut breg)
+    let _ = bounded_dispatch(mut breg, tag_a, EV_IN, false)
+    let bltok = bounded_arm(mut breg, 1, 951, tag_a, DIR_READING)
+    assert(bltok != 0)
+    let bwtok = bounded_arm(mut breg, 1, 952, tag_a, DIR_WRITING)
+    assert(bounded_park(mut breg, 1, 952, bwtok, 0, false, 100) == BoundedSuspend(bwtok))
+    let bfg = bounded_forget_commit(mut breg, 7, tag_a)
+    assert(bfg.status == 0 && bfg.count == 1)
+    assert(bfg.woken[0] == WakeTarget(run: 1, task: 952, token: bwtok, reason: ClosedOrError))
+    assert(breg.watch_count == 0 && breg.arm_count == 0)
+    assert(bounded_park(mut breg, 1, 951, bltok, 0, false, 100) == BoundedComplete(Invalid))
+    assert(bounded_watch_commit(mut breg, 7, tag_b) == 0)
     Ok(())
 }
