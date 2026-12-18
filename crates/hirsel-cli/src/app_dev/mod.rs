@@ -22,7 +22,7 @@ pub use supervise::{
     Build, Built, Event, Processes, ReadyChannel, Reservations, Restarts, Shared, TOOL_STARTS,
     command, turn,
 };
-pub use wire::{Catalog, DevReply, EndpointArg, ServiceArg};
+pub use wire::{Catalog, DevReply, EndpointArg};
 
 use hirsel_core_driver::app::{CheckedPlan, Protocol};
 

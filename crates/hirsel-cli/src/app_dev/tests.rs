@@ -152,7 +152,7 @@ struct Calls(Vec<String>);
 struct Fake<'a> {
     calls: &'a std::cell::RefCell<Calls>,
     places: Vec<u64>,
-    launches: Vec<(String, Vec<ServiceArg>)>,
+    launches: Vec<(String, Vec<EndpointArg>)>,
 }
 
 impl Catalog for Fake<'_> {
@@ -173,7 +173,7 @@ impl Catalog for Fake<'_> {
         &mut self,
         key: &str,
         _: &[u8; 32],
-        args: &[ServiceArg],
+        args: &[EndpointArg],
         _: &(),
     ) -> io::Result<DevReply<u64>> {
         self.calls.borrow_mut().0.push(format!("launch {key}"));
@@ -295,13 +295,7 @@ fn service_arguments_keep_declaration_order_after_argument_zero() {
     assert_eq!(fg.argv, ["http://127.0.0.1:40002", "127.0.0.1:40001"]);
     let (key, args) = &s.catalog.launches[0];
     assert_eq!(key, "svc");
-    let slots: Vec<_> = args
-        .iter()
-        .map(|a| match a {
-            ServiceArg::ArgEndpoint(e) => e.slot.as_str(),
-            ServiceArg::ArgText(_) => panic!("injected text"),
-        })
-        .collect();
+    let slots: Vec<_> = args.iter().map(|e| e.slot.as_str()).collect();
     assert_eq!(slots, ["z", "a"]);
 }
 

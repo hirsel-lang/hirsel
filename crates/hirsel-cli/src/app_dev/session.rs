@@ -3,7 +3,7 @@
 //! plain programs through the ordinary process path, which keeps argument zero, signals and
 //! the guest exit outcome.
 use super::ready::ReadyGate;
-use super::wire::{Catalog, EndpointArg, ServiceArg};
+use super::wire::{Catalog, EndpointArg};
 use hirsel_core_driver::app::{
     Binding, Capture, CheckedPlan, Command, Diagnostic, Evaluator, Kind, Protocol,
 };
@@ -329,20 +329,15 @@ impl<C: Catalog> DevSession<C> {
         &self,
         checked: &CheckedPlan,
         key: &str,
-        args: &[ServiceArg],
+        args: &[EndpointArg],
         env: &[(String, EnvValue)],
         channel: Vec<(String, String)>,
         foreground: bool,
     ) -> Result<ProgramLaunch, Error> {
         let mut argv = Vec::new();
-        for a in args {
-            match a {
-                ServiceArg::ArgText(t) => argv.push(t.clone()),
-                ServiceArg::ArgEndpoint(e) => {
-                    if let Some(v) = self.resolve(checked, key, e)? {
-                        argv.push(v)
-                    }
-                }
+        for e in args {
+            if let Some(v) = self.resolve(checked, key, e)? {
+                argv.push(v)
             }
         }
         crate::launcher::spawn::check_program_arguments(&argv)
@@ -467,7 +462,7 @@ pub struct Member {
     pub package: String,
     pub foreground: bool,
     pub exports: Vec<Export>,
-    pub args: Vec<ServiceArg>,
+    pub args: Vec<EndpointArg>,
     pub env: Vec<(String, EnvValue)>,
     pub waits: Vec<(String, Predicate)>,
 }
@@ -709,7 +704,7 @@ fn decode_session_plan(
                         })
                         .collect::<Option<Vec<_>>>()?;
                     let args = (0..word(&mut at)?)
-                        .map(|_| Some(ServiceArg::ArgEndpoint(ep(&mut at)?)))
+                        .map(|_| ep(&mut at))
                         .collect::<Option<Vec<_>>>()?;
                     let env = (0..word(&mut at)?)
                         .map(|_| {

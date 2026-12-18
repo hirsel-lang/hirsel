@@ -1,18 +1,5 @@
-//! The package dev Catalog's keyed request shapes (S&R 30757): `DevRegister(seq, key, listen)`,
-//! `DevLaunch(seq, key, assembly, List[ServiceArg], mode)` and `DevResult` carrying the member's
-//! durable Place. Field and variant order follow `platform/launcher.hirsel`. The Rust session
-//! wire in `hirsel-cli-launcher` implements [`Catalog`] once it carries these shapes.
-use hirsel_core_driver::app::{self, Binding, EndpointValue, Protocol};
+use hirsel_core_driver::app::{Binding, Protocol};
 
-/// A service argument: literal text, or a typed endpoint the Catalog resolves before launch.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ServiceArg {
-    ArgText(String),
-    ArgEndpoint(EndpointArg),
-}
-
-/// `launcher.EndpointValue`: W1's [`EndpointValue`] without `delivery`, which is always
-/// `Argument` for a service argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointArg {
     pub consumer: String,
@@ -23,22 +10,6 @@ pub struct EndpointArg {
     pub protocol: Protocol,
     pub required: bool,
     pub source: Binding,
-}
-
-impl EndpointArg {
-    /// Only `Argument` deliveries become service arguments.
-    pub fn of(v: &EndpointValue) -> Option<Self> {
-        (v.delivery == app::Kind::Argument).then(|| Self {
-            consumer: v.consumer.clone(),
-            slot: v.slot.clone(),
-            provider: v.provider.clone(),
-            export: v.export.clone(),
-            address: v.address.clone(),
-            protocol: v.protocol,
-            required: v.required,
-            source: v.source,
-        })
-    }
 }
 
 /// `DevResult(seq, Option[Child], String, Option[u64])`: the approved child, the refusal
@@ -61,7 +32,7 @@ pub trait Catalog {
         &mut self,
         key: &str,
         assembly: &[u8; 32],
-        args: &[ServiceArg],
+        args: &[EndpointArg],
         mode: &Self::Mode,
     ) -> std::io::Result<DevReply<Self::Child>>;
 }

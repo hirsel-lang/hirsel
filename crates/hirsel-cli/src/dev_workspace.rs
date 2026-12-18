@@ -341,21 +341,14 @@ fn app_plan(
     app: &CheckedPlan,
     capture: &Capture,
 ) -> Result<Served, Error> {
-    use crate::app_dev::{ServiceArg, SessionPlan};
+    use crate::app_dev::SessionPlan;
     let session = SessionPlan::from_checked(app, &BTreeSet::new())?;
     let workspace = fs::canonicalize(&app.workspace)?;
     let mut outputs: Vec<PathBuf> = Vec::new();
     let mut members = Vec::new();
     for m in &session.members {
         let mut member = lower_place(compiler, invocation, app, &workspace, m, &mut outputs)?;
-        for a in &m.args {
-            let e = match a {
-                ServiceArg::ArgText(text) => {
-                    member.arguments.push(PlaceArgument::Literal(text.clone()));
-                    continue;
-                }
-                ServiceArg::ArgEndpoint(e) => e,
-            };
+        for e in &m.args {
             let http = e.protocol == Protocol::Http;
             member.arguments.push(match e.source {
                 Binding::Absent if e.required => {

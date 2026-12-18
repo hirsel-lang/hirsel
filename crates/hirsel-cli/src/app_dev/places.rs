@@ -5,7 +5,7 @@
 //! `Started` and `Healthy` waits on a Place observe.
 use super::session::resolve;
 use super::supervise::Reservations;
-use super::wire::{Catalog, DevReply, ServiceArg};
+use super::wire::{Catalog, DevReply, EndpointArg};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::TcpListener;
@@ -77,7 +77,7 @@ impl<P: Places> Catalog for PlaceCatalog<P> {
         &mut self,
         key: &str,
         assembly: &[u8; 32],
-        args: &[ServiceArg],
+        args: &[EndpointArg],
         _: &(),
     ) -> io::Result<DevReply<P::Served>> {
         let Some(listener) = self.listeners.get(key) else {
@@ -87,14 +87,11 @@ impl<P: Places> Catalog for PlaceCatalog<P> {
         let mut text = Vec::new();
         {
             let shared = self.shared.lock().unwrap();
-            for a in args {
-                match a {
-                    ServiceArg::ArgText(t) => text.push(t.clone()),
-                    ServiceArg::ArgEndpoint(e) => match resolve(&shared.addresses, key, e) {
-                        Ok(Some(v)) => text.push(v),
-                        Ok(None) => {}
-                        Err(why) => return Ok(refused(why)),
-                    },
+            for e in args {
+                match resolve(&shared.addresses, key, e) {
+                    Ok(Some(v)) => text.push(v),
+                    Ok(None) => {}
+                    Err(why) => return Ok(refused(why)),
                 }
             }
         }
