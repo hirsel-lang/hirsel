@@ -1,0 +1,402 @@
+fn tls_hex(text: Bytes) -> Bytes {
+    let mut out: Bytes = list.new()
+    assert(std.hex.decode(mut out, text))
+    take out
+}
+
+// RFC 8448 §3, client Finished under the first client handshake key.
+@test
+fn client_finished_is_the_rfc8448_record() -> Result[(), ()] {
+    let scalar = tls_hex(b"49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005")
+    let mut point: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.key_share(provide.random_tape(take scalar), X25519, mut point))
+    let peer = tls_hex(b"c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f")
+    let digest = tls_hex(b"860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+    let mut keys = result
+        .unwrap(schedule.tls13(Tls13(Aes128GcmSha256), Client, take key, peer, digest))
+    let mut tx = result.unwrap(schedule.sealer(mut keys, Handshake, 0, 0))
+    let mut state = result.unwrap(std.tls_record.record_state(0x1301, true, false))
+    let msg = tls_hex(b"14000020a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61")
+    let sealed = result.unwrap(tls_seal(mut state, mut tx, std.tls_record.HANDSHAKE, msg))
+    assert(
+        sealed
+            == tls_hex(
+                b"170303003575ec4dc238cce60b298044a71e219c56cc77b0517fe9b93c7a4bfc44d87f38f80338ac98fc46deb384bd1caeacab6867d726c40546",
+            ),
+    )
+    Ok(())
+}
+
+type TlsCase: key + send = Success | WrongIdentity | WrongPort
+
+type TlsPeer: send {
+    scenario: TlsCase,
+    listener: Listener,
+    clock: Clock,
+    key: Secret[Bytes],
+    chain: List[Bytes],
+}
+
+const GET: String = "GET /object HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+
+const RESPONSE: String = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc"
+
+// Independent native TLS server is confined to this loopback test.
+fn tls_oracle(take peer: TlsPeer) waits {
+    let mut server = take peer
+    let until = At(server.clock, host.mono_ns(server.clock) + 20000000000)
+    let (take socket, _) = result.unwrap(host.accept(mut server.listener, until))
+    if server.scenario == WrongPort {
+        let (take input, _) = net.split(take socket)
+        let mut reader = take input
+        let mut data: Bytes = list.with_capacity(1)
+        assert(result.unwrap(host.recv_bounded(mut reader, mut data, 1, until)) == 0)
+        return
+    }
+    let hello = result.unwrap(tls.hello(take socket, until))
+    if server.scenario == WrongIdentity {
+        let Error(_) = tls.accept(take hello, server.chain, server.key, ["http/1.1"], until) else {
+            fail("client accepted the wrong identity")
+        }
+        return
+    }
+    let (
+        take rx,
+        take tx,
+        _,
+    ) = result.unwrap(tls.accept(take hello, server.chain, server.key, ["http/1.1"], until))
+    let mut reader = take rx
+    let mut writer = take tx
+    let mut request: Bytes = list.new()
+    assert(result.unwrap(std.net.read_exact(mut reader, mut request, string.byte_len(GET), until)))
+    assert(request == string.as_bytes(GET))
+    result.unwrap(std.net.send_all(mut writer, string.as_bytes(RESPONSE), b"", until))
+    list.clear(mut request)
+    assert(result.unwrap(host.recv_bounded(mut reader, mut request, 1, until)) == 0)
+}
+
+fn tls_law_unit(addr: Addr, pem: Bytes) -> NetUnit {
+    let hash = sha256.hash(pem)
+    let port = addr.port
+    let rules: List[
+        Rule,
+    ] = [
+        Rule(dir: Connect, prefix: addr.ip, bits: 32, ports: (port, port), reach: Any),
+        Tls(
+            names: "127.0.0.1",
+            ports: (port, port),
+            trust: Sha256(clone(bytebuf.view_inline(hash, 0, 32))),
+        ),
+    ]
+    result.unwrap(install_client(7, 0, take rules))
+}
+
+@test
+fn tls_pin_is_bound_to_the_run_and_connected_port() -> Result[(), ()] {
+    let addr = Addr(ip: V4(127, 0, 0, 1), port: 443)
+    let unit = tls_law_unit(addr, b"issuer")
+    let grant = root_grant(unit)
+    let Error(Denied) = tls_custom(unit, grant, 443, "127.0.0.1", b"other") else {
+        return Error(())
+    }
+    let Error(Denied) = tls_custom(unit, grant, 444, "127.0.0.1", b"issuer") else {
+        return Error(())
+    }
+    let Error(Denied) = tls_custom(unit, grant, 443, "127.0.0.2", b"issuer") else {
+        return Error(())
+    }
+    let stale = GrantRef(run: 6, unit: 0, ordinal: 0)
+    let Error(Denied) = tls_custom(unit, stale, 443, "127.0.0.1", b"issuer") else {
+        return Error(())
+    }
+    let Error(
+        Denied,
+    ) = tls_system(
+        unit,
+        grant,
+        443,
+        "127.0.0.1",
+        None,
+        None,
+        fn(_path: String) -> trust.ReadOutcome {
+            fail("unexpected root read")
+        },
+        fn(_path: String) -> trust.DirOutcome {
+            fail("unexpected directory read")
+        },
+    ) else {
+        return Error(())
+    }
+    let Error(Tls(Roots)) = tls_custom(unit, grant, 443, "127.0.0.1", b"issuer") else {
+        return Error(())
+    }
+    Ok(())
+}
+
+fn tls_loopback(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    scenario: TlsCase,
+) -> Result[(), ()] waits {
+    let (take site, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 4))
+    let rng = provide.random(6455)
+    let start = option.unwrap(std.time.from_unix_ms(0))
+    let end = option.unwrap(std.time.from_unix_ms(4102444800000))
+    let mut public: Bytes = list.with_capacity(65)
+    let issuer_key = result.unwrap(secret.sign_key(P256, rng, "sign(p256)", mut public))
+    let issuer = std.x509_build.Issuer(
+        key: take issuer_key,
+        public: take public,
+        common_name: "localhost CA",
+    )
+    let mut ca: Bytes = list.new()
+    result.unwrap(std.x509_build.ca_p256(mut ca, issuer, rng, 1, start, end))
+    let mut roots: Bytes = list.new()
+    result.unwrap(std.pem.write(mut roots, Certificate, ca, 65536))
+    let mut point: Bytes = list.with_capacity(65)
+    let key = result.unwrap(secret.sign_key(P256, rng, "tls_serve sign(p256)", mut point))
+    let mut leaf: Bytes = list.new()
+    result
+        .unwrap(std.x509_build.leaf_p256(
+        mut leaf,
+        issuer,
+        rng,
+        point,
+        2,
+        "loopback",
+        [
+            Address(
+                if scenario == WrongIdentity {
+                    V4(127, 0, 0, 2)
+                } else {
+                    addr.ip
+                },
+            ),
+        ],
+        start,
+        end,
+    ))
+    let binding = sha256.hash(leaf)
+    let peer = TlsPeer(scenario, listener: take site, clock: c, key: take key, chain: [take leaf])
+    let job = task.spawn(tasks, bytes 1048576, take peer, tls_oracle)
+    let until = At(c, host.mono_ns(c) + 20000000000)
+    let unit = tls_law_unit(addr, roots)
+    let grant = root_grant(unit)
+    assert(permits_connect(unit, grant, addr))
+    let socket = result.unwrap(host.connect(n, addr, until))
+    let connected = result.unwrap(net.peer_addr(socket))
+    assert(connected == addr)
+    let target = if scenario == WrongPort {
+        let other = Addr(
+            ip: addr.ip,
+            port: if addr.port == 443 {
+                444
+            } else {
+                443
+            },
+        )
+        let restricted = tls_law_unit(other, roots)
+        result
+            .unwrap(tls_custom(restricted, root_grant(restricted), other.port, "127.0.0.1", roots))
+    } else {
+        result.unwrap(tls_custom(unit, grant, connected.port, "127.0.0.1", roots))
+    }
+    {
+        let (take input, take output) = net.split(take socket)
+        let mut reader = take input
+        let mut writer = take output
+        let wire = TlsWire(
+            endpoint: TlsEndpoint(grant, tag: 0x1000000, port: connected.port),
+            read: scoped fn(mut out: Bytes, count: u64) -> Result[u64, NetError] waits {
+                host.recv_bounded(mut reader, mut out, std.order.min(count, 97), until)
+            },
+            write: scoped fn(data: Bytes) -> Result[u64, NetError] waits {
+                host.send_pair(
+                    mut writer,
+                    list.slice(data, 0, std.order.min(list.len(data), 31)),
+                    b"",
+                    until,
+                )
+            },
+        )
+        let opened = tls_start(wire, target, c, r)
+        match scenario {
+            WrongPort => {
+                let Error(Denied) = take opened else {
+                    fail("cross-port TLS binding")
+                }
+            },
+            WrongIdentity => {
+                let Error(Tls(Certificate(NameMismatch))) = take opened else {
+                    fail("expected name mismatch")
+                }
+            },
+            Success => {
+                let mut channel = result.unwrap(take opened)
+                assert(channel.binding == bytebuf.view_inline(binding, 0, 32))
+                result.unwrap(tls_write(wire, mut channel, string.as_bytes(GET)))
+                let mut response: Bytes = list.new()
+                while list.len(response) < string.byte_len(RESPONSE) {
+                    let data = result.unwrap(tls_read(wire, mut channel))
+                    list.append(mut response, data)
+                }
+                assert(response == string.as_bytes(RESPONSE))
+                result.unwrap(tls_close(wire, take channel))
+            },
+        }
+    }
+    result.unwrap(task.join(take job))
+    Ok(())
+}
+
+@test
+fn partial_tls_header_cancellation_uses_the_registered_watch() -> Result[(), ()] waits {
+    let live = Registered(platform: Linux, owner: 0x100000000u64, tag: 0x1000000u64)
+    let calls = cell.new(0u64)
+    let receive: scoped fn(
+        u64,
+        mut Bytes,
+        u64,
+    ) -> i64 = fn(fd: u64, mut data: Bytes, room: u64) -> i64 {
+        assert(fd == 0x100000000 && room == 5 - list.len(data))
+        cell.set(calls, cell.get(calls) + 1)
+        if cell.get(calls) == 1 {
+            list.append(mut data, b"\x17\x03")
+            return 2
+        }
+        assert(data == b"\x17\x03")
+        -11
+    }
+    let writes = cell.new(0u64)
+    let send: scoped fn(u64, Bytes, Bytes) -> i64 = fn(fd: u64, prefix: Bytes, tail: Bytes) -> i64 {
+        assert(fd == 0x100000000 && list.is_empty(tail))
+        assert(prefix == list.slice(b"abc", cell.get(writes), 3))
+        cell.set(writes, cell.get(writes) + 1)
+        1
+    }
+    let arm = fn(tag: u64, dir: u8) -> u64 {
+        assert(tag == 0x1000000 && dir == 1)
+        137
+    }
+    let park = fn(token: u64, deadline: u64) -> u8 waits {
+        assert(token == 137 && deadline == 123)
+        1
+    }
+    let run = fn(wire: TlsWire) -> Result[Bytes, NetError] waits {
+        tls_flush(wire, b"abc")?
+        tls_frame(wire, true)
+    }
+    let grant = GrantRef(run: 7, unit: 0, ordinal: 0)
+    let peer = fn(fd: u64) -> Result[Addr, NetError] {
+        assert(fd == 0x100000000)
+        Ok(Addr(ip: V4(127, 0, 0, 1), port: 443))
+    }
+    let mut cursor = 0u32
+    let Error(
+        Aborted,
+    ) = with_tls_wire(
+        live,
+        grant,
+        peer,
+        mut cursor,
+        123,
+        receive,
+        send,
+        arm,
+        park,
+        no_disarm,
+        run,
+    ) else {
+        return Error(())
+    }
+    assert(cursor == 3 && cell.get(writes) == 3 && cell.get(calls) == 3)
+    Ok(())
+}
+
+@test
+fn checked_tls_loopback_https(n: Net, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    tls_loopback(n, c, r, tasks, Success)
+}
+
+@test
+fn tls_refuses_a_trusted_leaf_for_another_address(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    tls_loopback(n, c, r, tasks, WrongIdentity)
+}
+
+@test
+fn tls_never_sends_a_hello_on_the_wrong_port(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    tls_loopback(n, c, r, tasks, WrongPort)
+}
+
+fn update_fixture(endpoint: TlsEndpoint) -> TlsChannel {
+    let scalar = tls_hex(b"49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005")
+    let mut point: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.key_share(provide.random_tape(take scalar), X25519, mut point))
+    let peer = tls_hex(b"c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f")
+    let digest = tls_hex(b"860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+    let mut keys = result
+        .unwrap(schedule.tls13(Tls13(Aes128GcmSha256), Client, take key, peer, digest))
+    let hash = tls_hex(b"9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")
+    result.unwrap(schedule.application(mut keys, hash))
+    result.unwrap(schedule.retire(mut keys, Handshake))
+    result.unwrap(tls_channel(endpoint, take keys, 0x1301, b""))
+}
+
+// RFC 8448 §3 traffic secrets. Python HMAC and OpenSSL AES-GCM derive
+// the peer's KeyUpdate(1), our KeyUpdate(0), and both new sequence-zero records.
+@test
+fn tls_update_replies_under_the_old_key_and_rejects_replay() -> Result[(), ()] waits {
+    let endpoint = TlsEndpoint(
+        grant: GrantRef(run: 1, unit: 0, ordinal: 1),
+        tag: 0x1000000,
+        port: 443,
+    )
+    let mut channel = update_fixture(endpoint)
+    let mut input = tls_hex(b"1703030016266b8f58405cb654e4f7957a38c59b1a09e291ebce57")
+    let fresh = tls_hex(b"170303001318c113ad9b691f47cd258a3feed3d2c7ccdbc7")
+    list.append(mut input, fresh)
+    list.append(mut input, fresh)
+    let at = cell.new(0u64)
+    let writes = cell.new(0u64)
+    let wire = TlsWire(
+        endpoint,
+        read: scoped fn(mut data: Bytes, room: u64) -> Result[u64, NetError] waits {
+            let from = cell.get(at)
+            assert(from + room <= list.len(input))
+            list.append(mut data, list.slice(input, from, from + room))
+            cell.set(at, from + room)
+            Ok(room)
+        },
+        write: scoped fn(data: Bytes) -> Result[u64, NetError] waits {
+            if cell.get(writes) == 0 {
+                assert(data == tls_hex(b"1703030016ba3e7256b23fff3fdc77dcd9e193f24a281aa4e936c8"))
+            } else {
+                assert(data == tls_hex(b"170303001367b0a6bffd50caf5a169365437264a26a54557"))
+            }
+            cell.set(writes, cell.get(writes) + 1)
+            Ok(list.len(data))
+        },
+    )
+    assert(result.unwrap(tls_read(wire, mut channel)) == b"ok")
+    result.unwrap(tls_write(wire, mut channel, b"ok"))
+    let Error(Tls(Protocol(20))) = tls_read(wire, mut channel) else {
+        return Error(())
+    }
+    let Error(Tls(Closed)) = tls_write(wire, mut channel, b"ok") else {
+        return Error(())
+    }
+    assert(cell.get(writes) == 2 && cell.get(at) == list.len(input))
+    Ok(())
+}

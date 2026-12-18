@@ -1,0 +1,310 @@
+// Private TLS 1.3 client. The scheduler resolves the grant and the connected
+// peer before releasing the registry borrow. No grant survives into a wait.
+type TlsTarget {
+    grant: GrantRef,
+    port: u16,
+    name: String,
+    sni: Option[Bytes],
+    anchors: std.x509_key.AnchorSet,
+}
+
+fn tls_name(
+    unit: NetUnit,
+    grant: GrantRef,
+    port: u16,
+    text: String,
+    pin: TlsPin,
+) -> Result[ExactName, NetError] {
+    if !present(unit, grant) || port == 0 {
+        return Error(Denied)
+    }
+    let Some(take name) = exact_name(text) else {
+        return Error(Tls(Name))
+    }
+    for row in unit.grants[grant.ordinal].rules {
+        if let Tls(names: pattern, ports: ports, trust: allowed) = row {
+            if ports == (port, port) && same_pin(allowed, pin) {
+                if let Some(allowed_name) = exact_name(pattern) {
+                    if allowed_name == name {
+                        return Ok(take name)
+                    }
+                }
+            }
+        }
+    }
+    Error(Denied)
+}
+
+fn tls_target(
+    grant: GrantRef,
+    port: u16,
+    name: ExactName,
+    take anchors: std.x509_key.AnchorSet,
+) -> TlsTarget {
+    match name {
+        Host(
+            dns,
+        ) => TlsTarget(
+            grant,
+            port,
+            name: clone(dns),
+            sni: Some(clone(string.as_bytes(dns))),
+            anchors: take anchors,
+        ),
+        Literal(ip) => {
+            let mut text = ""
+            std.net.push_ip(mut text, ip)
+            TlsTarget(grant, port, name: take text, sni: None, anchors: take anchors)
+        },
+    }
+}
+
+fn tls_custom(
+    unit: NetUnit,
+    grant: GrantRef,
+    port: u16,
+    text: String,
+    pem: Bytes,
+) -> Result[TlsTarget, NetError] {
+    let digest = sha256.hash(pem)
+    let pin: TlsPin = Sha256(clone(bytebuf.view_inline(digest, 0, 32)))
+    let name = tls_name(unit, grant, port, text, pin)?
+    let trust.PinnedRoots(anchors: take anchors, ..) = trust.load_custom(pem) ?=> |_| Tls(Roots)
+    Ok(tls_target(grant, port, name, take anchors))
+}
+
+fn tls_system(
+    unit: NetUnit,
+    grant: GrantRef,
+    port: u16,
+    text: String,
+    env_file: Option[String],
+    env_dir: Option[String],
+    read_file: scoped fn(String) -> trust.ReadOutcome,
+    list_dir: scoped fn(String) -> trust.DirOutcome,
+) -> Result[TlsTarget, NetError] {
+    let name = tls_name(unit, grant, port, text, SystemPin)?
+    let plan = trust.resolve_plan(env_file, env_dir) ?=> |_| Tls(Roots)
+    let trust.SystemRoots(
+        anchors: take anchors,
+        loaded,
+        ..,
+    ) = trust.load_system(plan, read_file, list_dir)
+    if loaded == 0 {
+        return Error(Tls(Roots))
+    }
+    Ok(tls_target(grant, port, name, take anchors))
+}
+
+fn tls_record_message(mut t: std.tls_handshake.Transcript, msg: std.tls_record.HandshakeMessage) {
+    let mut header: Bytes = list.with_capacity(4)
+    std.tls_handshake.encode_handshake_header(msg.msg_type, list.len(msg.body), mut header)
+    std.tls_handshake.transcript_record(mut t, header)
+    std.tls_handshake.transcript_record(mut t, msg.body)
+}
+
+fn tls_offer(
+    wire: TlsWire,
+    mut t: std.tls_handshake.Transcript,
+    target: TlsTarget,
+    rng: Random,
+) -> Result[secret.KeyShare, NetError] waits {
+    let mut random: Bytes = list.with_capacity(32)
+    host.random(rng, mut random)
+    list.truncate(mut random, 32)
+    let mut point: Bytes = list.with_capacity(32)
+    let key = secret.key_share(rng, X25519, mut point) ?=> |_| Tls(Key)
+    let hello = std.tls_handshake.ClientHello(
+        random: take random,
+        legacy_session_id: b"",
+        suites: [0x1301, 0x1302, 0x1303],
+        server_name: clone(target.sni),
+        groups: [29],
+        signature_algorithms: [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0807],
+        alpn: [b"http/1.1"],
+        key_shares: [std.tls_handshake.KeyShareEntry(group: 29, exchange: take point)],
+        cookie: None,
+        supports_tls13: true,
+    )
+    let mut body: Bytes = list.new()
+    std.tls_handshake.encode_client_hello(hello, mut body) ?=> |_| Tls(Protocol(47))
+    std.tls_handshake.transcript_record(mut t, body)
+    let mut frame: Bytes = list.new()
+    std.tls_record.encode_plaintext_record(std.tls_record.HANDSHAKE, body, mut frame)
+        ?=> |e| record_failure(e)
+    tls_flush(wire, frame)?
+    Ok(take key)
+}
+
+fn tls_server_hello(
+    wire: TlsWire,
+    mut t: std.tls_handshake.Transcript,
+    mut state: std.tls_record.RecordState,
+    take key: secret.KeyShare,
+) -> Result[(schedule.Schedule, u16), NetError] waits {
+    let mut pending = std.tls_record.handshake_buffer()
+    loop {
+        let data = tls_frame(wire, false)?
+        std.tls_record.note_control(mut state) ?=> |e| record_failure(e)
+        let body = list.slice(data, 5, list.len(data))
+        if data[0] == std.tls_record.ALERT {
+            return Error(peer_alert(body))
+        }
+        if data[0] == std.tls_record.CHANGE_CIPHER_SPEC {
+            if !std.tls_record.valid_ccs(body, true, std.tls_record.handshake_pending(pending)) {
+                return Error(Tls(Protocol(10)))
+            }
+            continue
+        }
+        std.tls_record.handshake_push(mut pending, body) ?=> |e| record_failure(e)
+        let next = std.tls_record.handshake_next(mut pending) ?=> |e| record_failure(e)
+        let Some(msg) = next else {
+            continue
+        }
+        if std.tls_record.handshake_pending(pending)
+            || msg.msg_type != std.tls_handshake.SERVER_HELLO {
+            return Error(Tls(Protocol(10)))
+        }
+        let hello = std.tls_handshake.decode_server_hello(msg.body) ?=> |_| Tls(Protocol(50))
+        if hello.is_retry || !list.is_empty(hello.legacy_session_id_echo) {
+            return Error(Tls(Protocol(47)))
+        }
+        let Some(peer) = view hello.key_share else {
+            return Error(Tls(Protocol(109)))
+        }
+        if peer.group != 29 || list.len(peer.exchange) != 32 {
+            return Error(Tls(Protocol(47)))
+        }
+        let profile: schedule.Profile13 = match hello.suite {
+            0x1301 => Tls13(Aes128GcmSha256),
+            0x1302 => Tls13(Aes256GcmSha384),
+            0x1303 => Tls13(ChaCha20Poly1305Sha256),
+            _ => return Error(Tls(Protocol(47))),
+        }
+        tls_record_message(mut t, msg)
+        let hash = std.tls_handshake.transcript_hash(t, hello.suite)
+        let Ok(take keys) = schedule.tls13(profile, Client, take key, peer.exchange, hash) else {
+            return Error(Tls(Key))
+        }
+        return Ok((take keys, hello.suite))
+    }
+}
+
+fn tls_authenticate(
+    wire: TlsWire,
+    target: TlsTarget,
+    clock: Clock,
+    mut t: std.tls_handshake.Transcript,
+    suite: u16,
+    keys: schedule.Schedule,
+    mut state: std.tls_record.RecordState,
+    rx: packet.Opener,
+) -> Result[Bytes, NetError] waits {
+    let mut pending = std.tls_record.handshake_buffer()
+    let mut stage: std.tls_handshake.ClientStage = AwaitEncryptedExtensions
+    let mut leaf: Bytes = list.new()
+    loop {
+        let next = std.tls_record.handshake_next(mut pending) ?=> |e| record_failure(e)
+        let Some(msg) = next else {
+            let fragment = tls_fragment(
+                wire,
+                mut state,
+                rx,
+                true,
+                std.tls_record.handshake_pending(pending),
+            )?
+            std.tls_record.handshake_push(mut pending, fragment.body) ?=> |e| record_failure(e)
+            continue
+        }
+        stage = std.tls_handshake.client_step(stage, msg.msg_type, false) ?=> |_| Tls(Protocol(10))
+        match stage {
+            AwaitCertOrRequest => {
+                let extensions = std.tls_handshake.decode_encrypted_extensions(msg.body)
+                    ?=> |_| Tls(Protocol(50))
+                if extensions.server_name_ack && option.is_none(target.sni) {
+                    return Error(Tls(Protocol(110)))
+                }
+                if let Some(selected) = extensions.alpn {
+                    if selected != b"http/1.1" {
+                        return Error(Tls(Alpn))
+                    }
+                }
+            },
+            AwaitCertVerify => {
+                let certificate = std.tls_handshake.decode_certificate(msg.body) ?=> |_| Tls(Chain)
+                if !list.is_empty(certificate.context) {
+                    return Error(Tls(Protocol(47)))
+                }
+                trust.verify_with_clock(
+                    certificate.chain,
+                    target.anchors,
+                    ServerName(clone(target.name)),
+                    clock,
+                )
+                    ?=> |e| Tls(Certificate(e))
+                leaf = clone(certificate.chain[0])
+            },
+            AwaitServerFinished => {
+                let cv = std.tls_handshake.decode_certificate_verify(msg.body)
+                    ?=> |_| Tls(Protocol(50))
+                let hash = std.tls_handshake.transcript_hash(t, suite)
+                if !std.tls_handshake.verify_certificate_verify(leaf, cv, hash, true) {
+                    return Error(Tls(Protocol(51)))
+                }
+            },
+            ClientComplete => {
+                if std.tls_record.handshake_pending(pending) {
+                    return Error(Tls(Protocol(10)))
+                }
+                let hash = std.tls_handshake.transcript_hash(t, suite)
+                if list.len(msg.body) != list.len(hash) {
+                    return Error(Tls(Protocol(50)))
+                }
+                let valid = schedule.verify_finished(keys, Server, hash, msg.body) ?=> |_| Tls(Key)
+                if !valid {
+                    return Error(Tls(Protocol(51)))
+                }
+                tls_record_message(mut t, msg)
+                let Some(take binding) = std.tls_record.channel_binding(leaf) else {
+                    return Error(Tls(Chain))
+                }
+                return Ok(take binding)
+            },
+            _ => return Error(Tls(Protocol(10))),
+        }
+        tls_record_message(mut t, msg)
+    }
+}
+
+fn tls_start(
+    wire: TlsWire,
+    target: TlsTarget,
+    clock: Clock,
+    rng: Random,
+) -> Result[TlsChannel, NetError] waits {
+    // A validated name and PEM must never authorize a different connection.
+    if wire.endpoint.grant != target.grant || wire.endpoint.port != target.port {
+        return Error(Denied)
+    }
+    let mut transcript = std.tls_handshake.transcript()
+    let key = tls_offer(wire, mut transcript, target, rng)?
+    // No protected sequence is consumed until the suite is known.
+    let mut state = std.tls_record.record_state(0x1301, true, false) ?=> |e| record_failure(e)
+    let (take schedule_keys, suite) = tls_server_hello(wire, mut transcript, mut state, take key)?
+    let mut keys = take schedule_keys
+    let rx = schedule.opener(keys, Handshake) ?=> |_| Tls(Key)
+    let binding = tls_authenticate(wire, target, clock, mut transcript, suite, keys, mut state, rx)?
+    std.tls_record.check_completion(PublicWeb1, 0x0304, Some(29), suite, false, false)
+        ?=> |_| Tls(UnsupportedProfile)
+    let hash = std.tls_handshake.transcript_hash(transcript, suite)
+    let mut tx = schedule.sealer(mut keys, Handshake, 0, 0) ?=> |_| Tls(Key)
+    schedule.application(mut keys, hash) ?=> |_| Tls(Key)
+    let mut finished: Bytes = list.with_capacity(list.len(hash))
+    let _ = schedule.finished(keys, Client, hash, mut finished) ?=> |_| Tls(Key)
+    let mut body: Bytes = list.new()
+    std.tls_handshake.encode_finished(finished, mut body) ?=> |_| Tls(Protocol(50))
+    let record = tls_seal(mut state, mut tx, std.tls_record.HANDSHAKE, body)?
+    tls_flush(wire, record)?
+    schedule.retire(mut keys, Handshake) ?=> |_| Tls(Key)
+    tls_channel(wire.endpoint, take keys, suite, take binding)
+}

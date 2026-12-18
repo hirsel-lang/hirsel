@@ -1,0 +1,133 @@
+// A failed write may have put part of a record on the stream. Any failure
+// consumes the channel, including a cancelled read after a partial header.
+type TlsChannel {
+    endpoint: TlsEndpoint,
+    keys: schedule.Schedule,
+    rx: packet.Opener,
+    tx: packet.Sealer,
+    state: std.tls_record.RecordState,
+    pending: std.tls_record.HandshakeBuffer,
+    binding: Bytes,
+    limit: u64,
+    remaining: u64,
+    failed: bool,
+}
+
+fn tls_channel(
+    endpoint: TlsEndpoint,
+    take keys: schedule.Schedule,
+    suite: u16,
+    take binding: Bytes,
+) -> Result[TlsChannel, NetError] {
+    let Some(limit) = std.tls_record.confidentiality_limit(suite) else {
+        return Error(Tls(UnsupportedProfile))
+    }
+    let mut schedule_keys = take keys
+    let rx = schedule.opener(schedule_keys, Application) ?=> |_| Tls(Key)
+    let tx = schedule.sealer(mut schedule_keys, Application, 0, 0) ?=> |_| Tls(Key)
+    let state = std.tls_record.record_state(suite, true, false) ?=> |e| record_failure(e)
+    Ok(TlsChannel(
+        endpoint,
+        keys: take schedule_keys,
+        rx: take rx,
+        tx: take tx,
+        state: take state,
+        pending: std.tls_record.handshake_buffer(),
+        binding: take binding,
+        limit,
+        remaining: limit,
+        failed: false,
+    ))
+}
+
+fn tls_rotate(wire: TlsWire, mut channel: TlsChannel) -> Result[(), NetError] waits {
+    let mut msg: Bytes = list.new()
+    std.tls_record.encode_key_update(UpdateNotRequested, mut msg)
+    let data = tls_seal(mut channel.state, mut channel.tx, std.tls_record.HANDSHAKE, msg)?
+    tls_flush(wire, data)?
+    schedule.key_update(mut channel.keys, true) ?=> |_| Tls(Key)
+    channel.tx = schedule.sealer(mut channel.keys, Application, 0, 0) ?=> |_| Tls(Key)
+    std.tls_record.rotate_send_key(mut channel.state)
+    channel.remaining = channel.limit
+    Ok(())
+}
+
+fn tls_write(wire: TlsWire, mut channel: TlsChannel, body: Bytes) -> Result[(), NetError] waits {
+    if wire.endpoint != channel.endpoint {
+        return Error(Denied)
+    }
+    if channel.failed {
+        return Error(Tls(Closed))
+    }
+    channel.failed = true
+    let mut at = 0u64
+    while at < list.len(body) {
+        // Reserve the last permitted record for KeyUpdate under the old key.
+        if channel.remaining == 1 {
+            tls_rotate(wire, mut channel)?
+        }
+        let end = at + std.order.min(list.len(body) - at, std.tls_record.MAX_PLAINTEXT)
+        let data = tls_seal(
+            mut channel.state,
+            mut channel.tx,
+            std.tls_record.APPLICATION_DATA,
+            list.slice(body, at, end),
+        )?
+        channel.remaining -= 1
+        tls_flush(wire, data)?
+        at = end
+    }
+    channel.failed = false
+    Ok(())
+}
+
+fn tls_read(wire: TlsWire, mut channel: TlsChannel) -> Result[Bytes, NetError] waits {
+    if wire.endpoint != channel.endpoint {
+        return Error(Denied)
+    }
+    if channel.failed {
+        return Error(Tls(Closed))
+    }
+    channel.failed = true
+    loop {
+        let next = std.tls_record.handshake_next(mut channel.pending) ?=> |e| record_failure(e)
+        let Some(msg) = next else {
+            let pending = std.tls_record.handshake_pending(channel.pending)
+            let TlsFragment(
+                kind,
+                body: take body,
+            ) = tls_fragment(wire, mut channel.state, channel.rx, false, pending)?
+            if kind == std.tls_record.APPLICATION_DATA {
+                channel.failed = false
+                return Ok(take body)
+            }
+            std.tls_record.handshake_push(mut channel.pending, body) ?=> |e| record_failure(e)
+            continue
+        }
+        let post = std.tls_record.parse_post_handshake(msg.msg_type, msg.body, true, false)
+            ?=> |e| record_failure(e)
+        if let KeyUpdateMsg(request) = post {
+            if std.tls_record.handshake_pending(channel.pending) {
+                return Error(Tls(Protocol(10)))
+            }
+            schedule.key_update(mut channel.keys, false) ?=> |_| Tls(Key)
+            channel.rx = schedule.opener(channel.keys, Application) ?=> |_| Tls(Key)
+            std.tls_record.rotate_recv_key(mut channel.state)
+            if let UpdateRequested = request {
+                tls_rotate(wire, mut channel)?
+            }
+        }
+    }
+}
+
+fn tls_close(wire: TlsWire, take channel: TlsChannel) -> Result[(), NetError] waits {
+    if wire.endpoint != channel.endpoint {
+        return Error(Denied)
+    }
+    if channel.failed {
+        return Error(Tls(Closed))
+    }
+    let mut closing = take channel
+    let data = tls_seal(mut closing.state, mut closing.tx, std.tls_record.ALERT, b"\x01\x00")?
+    tls_flush(wire, data)
+}
