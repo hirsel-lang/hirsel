@@ -74,26 +74,28 @@ impl GitRepository {
         {
             return None;
         }
-        let uri: http::Uri = input.parse().ok()?;
-        let host = uri.host()?;
-        let (host, port) =
-            if let Some(ip) = host.strip_prefix('[').and_then(|ip| ip.strip_suffix(']')) {
-                let ip: std::net::Ipv6Addr = ip.parse().ok()?;
-                (ip.to_string(), authority.strip_prefix(host)?)
-            } else {
-                if host.is_empty()
-                    || !host
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
-                {
-                    return None;
-                }
-                (host.to_ascii_lowercase(), authority.strip_prefix(host)?)
-            };
-        let port = if port.is_empty() {
-            443
+        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+            let (ip, port) = rest.split_once(']')?;
+            (ip.parse::<std::net::Ipv6Addr>().ok()?.to_string(), port)
         } else {
-            uri.port_u16()?
+            let (host, port) = authority
+                .find(':')
+                .map_or((authority, ""), |at| authority.split_at(at));
+            if host.is_empty()
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+            {
+                return None;
+            }
+            (host.to_ascii_lowercase(), port)
+        };
+        let port = match port.strip_prefix(':') {
+            None if port.is_empty() => 443,
+            Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+                digits.parse().ok()?
+            }
+            _ => return None,
         };
         Some(Self {
             host,
