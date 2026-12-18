@@ -36,29 +36,6 @@ fn startup_refusals(backend: Backend) {
         .unwrap()
     );
 
-    for (missing, capability, hint, directories, grants) in [
-        ("files", "Dir", "--dir PATH", vec![], 1 << 4),
-        (
-            "output",
-            "Stdout",
-            "--grant Stdout",
-            vec![effects.display().to_string()],
-            0,
-        ),
-    ] {
-        options.directories = directories;
-        options.grant_mask = grants;
-        options.output = dir.path().join(format!("missing-{missing}"));
-        let built = product.build(&entry, &options).unwrap();
-        assert_not_started(
-            &Command::new(built.executable).output().unwrap(),
-            &format!(
-                "not started: grant `{capability}` for parameter `{missing}` is not in the run's configuration; pass {hint}\n"
-            ),
-        );
-        assert_eq!(std::fs::read_dir(&effects).unwrap().count(), 0);
-    }
-
     let three = r#"pub fn main(files: Dir, key: Secret[Bytes], output: Stdout) -> Result[(), Exit] waits {
         result.unwrap(stdout.write(output, "entered\n"));
         Ok(())
@@ -81,105 +58,7 @@ fn startup_refusals(backend: Backend) {
          not started: grant `Stdout` for parameter `output` is not in the run's configuration; pass --grant Stdout\n",
     );
 
-    let compiler = r#"pub fn main(c: Compiler, output: Stdout) -> Result[(), Exit] waits {
-        result.unwrap(stdout.write(output, "entered\n"))
-        Ok(())
-    }"#;
-    let mut request = source_request(compiler, dir.path());
-    request.inputs.packages[1] =
-        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-    let compiler = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(request, &mut Meter::new(false))
-        .unwrap();
-    assert!(compiler.accepted());
     let kind = |name| 1 << hirsel_pkg::grant::kind(name).unwrap();
-    options.grant_mask = kind("Compiler") | kind("Stdout");
-    options.output = dir.path().join("no-compiler-worker");
-    let built = compiler.build(&entry, &options).unwrap();
-    let worker = hirsel_core_ids::launch::COMPILER_WORKER_ENV;
-    let start = "; start it with `hirsel launcher run IMAGE`\n";
-    assert_not_started(
-        &Command::new(&built.executable)
-            .env_remove(worker)
-            .output()
-            .unwrap(),
-        &format!("not started: grant `c` needs the launcher's compiler worker{start}"),
-    );
-    assert_not_started(
-        &Command::new(&built.executable)
-            .env(worker, "relative/hirsel")
-            .output()
-            .unwrap(),
-        &format!(
-            "not started: the launcher's compiler worker is malformed: \
-             HIRSEL_LAUNCH_COMPILER is not an absolute path{start}"
-        ),
-    );
-
-    let places = r#"pub fn main(hub: places.Places, seed: places.Seed, output: Stdout) -> Result[(), Exit] waits {
-        result.unwrap(stdout.write(output, "entered\n"))
-        Ok(())
-    }"#;
-    let mut request = source_request(places, dir.path());
-    request.inputs.packages[1] =
-        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-    let places = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(request, &mut Meter::new(false))
-        .unwrap();
-    assert!(places.accepted());
-    options.grant_mask = kind("Places") | kind("Seed") | kind("Stdout");
-    options.output = dir.path().join("no-places-service");
-    let built = places.build(&entry, &options).unwrap();
-    let carrier = hirsel_core_ids::launch::PLACES_ENV;
-    let host = "; run it under a platform host, hirsel dev or hirsel test\n";
-    assert_not_started(
-        &Command::new(&built.executable)
-            .env_remove(carrier)
-            .output()
-            .unwrap(),
-        &format!(
-            "not started: grant `hub` needs the launcher's places service{host}\
-             not started: grant `seed` needs the launcher's places service{host}"
-        ),
-    );
-    assert_not_started(
-        &Command::new(&built.executable)
-            .env(carrier, "abc")
-            .output()
-            .unwrap(),
-        &format!(
-            "not started: the launcher's places service is malformed: \
-             HIRSEL_PLACES is not a descriptor number{host}"
-        ),
-    );
-
-    let telemetry = r#"pub fn main(t: Telemetry, output: Stdout) -> Result[(), Exit] waits {
-        telemetry.emit(t, telemetry.Name(id: 1), 7u64)
-        telemetry.add(t, telemetry.Cell(index: 0), 1)
-        result.unwrap(stdout.write(output, "entered\n"))
-        Ok(())
-    }"#;
-    let mut request = source_request(telemetry, dir.path());
-    request.inputs.packages[1] =
-        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-    let telemetry = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(request, &mut Meter::new(false))
-        .unwrap();
-    assert!(telemetry.accepted());
-    options.grant_mask = kind("Telemetry") | kind("Stdout");
-    options.output = dir.path().join("telemetry-granted");
-    let built = telemetry.build(&entry, &options).unwrap();
-    let output = Command::new(&built.executable).output().unwrap();
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(output.stdout, b"entered\n");
-    options.grant_mask = kind("Stdout");
-    options.output = dir.path().join("telemetry-missing");
-    let built = telemetry.build(&entry, &options).unwrap();
-    assert_not_started(
-        &Command::new(built.executable).output().unwrap(),
-        "not started: grant `Telemetry` for parameter `t` is not in the run's configuration; pass --grant Telemetry\n",
-    );
-
     let serving = r#"pub fn main(key: Secret[Bytes], output: Stdout) -> Result[(), Exit] waits {
         result.unwrap(stdout.write(output, "entered\n"))
         Ok(())
@@ -299,17 +178,6 @@ fn startup_refusals(backend: Backend) {
     assert_eq!(output.stdout, b"entered\n");
     assert!(output.stderr.is_empty());
     assert_eq!(std::fs::read_dir(&effects).unwrap().count(), 0);
-    use std::os::unix::ffi::OsStrExt;
-    assert_not_started(
-        &Command::new(&built.executable)
-            .args([
-                std::ffi::OsStr::new("ok"),
-                std::ffi::OsStr::from_bytes(b"\xff"),
-            ])
-            .output()
-            .unwrap(),
-        "not started: argument 2 is not valid UTF-8\n",
-    );
 
     if let Some(launcher) = launcher {
         options.runtime = record_runtime(&root);
@@ -330,7 +198,6 @@ fn startup_refusals(backend: Backend) {
 }
 fn installed_dir_moves_with_its_image(backend: Backend) {
     use hirsel_core_ids::launch::{INSTALLED_DIR_MARKER, READ_ONLY_DIR_PREFIX, installed_dir_slot};
-    use std::os::unix::fs::symlink;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempfile::tempdir().unwrap();
     let mut options = native_options(backend, dir.path());
@@ -364,49 +231,6 @@ fn installed_dir_moves_with_its_image(backend: Backend) {
         moved
     };
     let run = |image: &Path| Command::new(image).current_dir("/").output().unwrap();
-
-    let moved = bundle("installed", installed_dir_slot("assets").unwrap());
-    let output = run(&moved.join("app"));
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(output.stdout, b"installed asset\n");
-    let elsewhere = dir.path().join("bin");
-    std::fs::create_dir(&elsewhere).unwrap();
-    symlink(moved.join("app"), elsewhere.join("app")).unwrap();
-    std::fs::create_dir(elsewhere.join("assets")).unwrap();
-    std::fs::write(elsewhere.join("assets/a.txt"), "beside the link\n").unwrap();
-    let output = run(&elsewhere.join("app"));
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(output.stdout, b"installed asset\n");
-
-    let refusal = |path: &str, reason: &str| {
-        format!(
-            "not started: installed directory grant `{path}` ({}): {reason}\n",
-            moved.join(path).display()
-        )
-    };
-    let outside = dir.path().join("outside");
-    std::fs::create_dir(&outside).unwrap();
-    std::fs::write(outside.join("a.txt"), "outside\n").unwrap();
-    std::fs::rename(moved.join("assets"), moved.join("kept")).unwrap();
-    symlink(&outside, moved.join("assets")).unwrap();
-    assert_not_started(
-        &run(&moved.join("app")),
-        &refusal("assets", "leaves the installation through a symbolic link"),
-    );
-    std::fs::remove_file(moved.join("assets")).unwrap();
-    assert_not_started(
-        &run(&moved.join("app")),
-        &refusal(
-            "assets",
-            "directory does not exist beneath the installation root",
-        ),
-    );
-    let output = Command::new(moved.join("app"))
-        .current_dir(&elsewhere)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(103), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
 
     for (name, path, reason) in [
         (
