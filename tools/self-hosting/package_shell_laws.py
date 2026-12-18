@@ -1,6 +1,6 @@
 """Direct package laws. Supply a pinned producer directory and optionally
 the std directory, P9 binding, P9 digest and frozen std capture digest.
---publish-plan and --minimum [RECORD] run against the pinned development producer.
+--publish-plan [NEW_FIXTURE_DIR] and --minimum [RECORD] run against the pinned development producer.
 """
 
 from hashlib import sha256
@@ -496,11 +496,25 @@ def publication_units(repo):
             ("check", repo / "tools/self-hosting/cli_publish_plan.hirsel")]
 
 
-def publication_law():
+def publication_entry(repo, standard, issuer):
+    from prepared_build import constant
+    from project_codec import declarations
+    helpers = declarations("main", "MAX_REQUEST_BYTES parse_u64 hex_digest", repo / "compiler/hirsel-compiler")
+    entry = repo / "tools/self-hosting/cli_publish_main.hirsel"
+    return ("main", b"\n".join([*(h.encode() for h in helpers), constant("standard_pin", sha256(standard).hexdigest()),
+                               issuer.read_bytes(), entry.read_bytes()]))
+
+
+
+def publication_law(destination=None):
+    import config_export
     from tools.compiler_cycle.build_cache import NativeBuildCache
 
     repo = Path(__file__).resolve().parents[2]
-    units = [*publication_units(repo), ("main", repo / "tools/self-hosting/cli_publish_plan_laws.hirsel")]
+    exporter = config_export.ensure_development()
+    standard = capture(standard_library(repo / "core/std", exporter["binding"], exporter["binding_sha256"]))
+    issuer = repo / "tools/self-hosting/cli_publish_plan_laws.hirsel"
+    units = [*publication_units(repo), publication_entry(repo, standard, issuer)]
     files = {path: data.replace(b"local/", b"fixture.test/") for path, data in FILES.items()}
 
     # packages §1 production files in byte order, default MEM-34 values, two aliases of one library.
@@ -518,10 +532,34 @@ def publication_law():
 
     leaf = (header(b"math") + b"\0\x01\x0alib.hirsel\x01\x04math" + field(files["lib/lib.hirsel"]) + b"\0\0")
     with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
-        launch = proof_fixture(cache, Path(tmp), "publication-plan", units)
+        work = Path(tmp)
+        launch = proof_fixture(cache, work, "publication-plan", units)
 
         def run(rows, mode="single"):
-            return launch([mode], capture(rows))
+            raw = capture(rows)
+            args = ["--package", "app", sha256(raw).hexdigest()]
+            return launch(args + (["--all"] if mode == "all" else []), raw)
+
+        raw = capture(files)
+        pin = sha256(raw).hexdigest()
+        args = ["--package", "app", pin]
+        usage = b"expected --package MEMBER SHA256 [--std N SHA256] [--all]"
+        for words, data, why in (
+            (["--package", "absent", pin], raw, b"hirsel.hcfg:1: missing selected member"),
+            (args + ["--offline"], raw, usage),
+            (args[:-1], raw, usage),
+            ([], raw, usage),
+            (args, raw[:-1], b"capture digest mismatch"),
+            (args, raw + raw, b"capture digest mismatch"),
+            (args + ["--std", "1", "0" * 64], b"!" + raw, b"std capture digest mismatch"),
+            (args + ["--std", "1", sha256(b"!").hexdigest()], b"!" + raw, b"untrusted standard library"),
+        ):
+            refused = launch(words, data)
+            assert (refused.returncode, refused.stdout, refused.stderr) == (2, b"", why + b"\n"), refused
+
+        with_std = args + ["--std", str(len(standard)), sha256(standard).hexdigest()]
+        unused = launch(with_std, standard + raw)
+        assert (unused.returncode, unused.stdout, unused.stderr) == (2, b"", b"unused frozen std@1\n"), unused
 
         for mode, edge in (("single", b"\x01" + root(leaf)), ("all", b"\x02" + root(leaf) + b"\0\0")):
             child = field(b"fixture.test/math") + b"\x01" + edge
@@ -558,6 +596,15 @@ def publication_law():
         ):
             refused = run(rows)
             assert refused.returncode == 2 and not refused.stdout and why in refused.stderr, refused
+        if destination:
+            import shutil
+            dest = Path(destination)
+            dest.mkdir(mode=0o700)
+            for image in ("proof", "checker"):
+                shutil.copy2(work / image, dest / image)
+            (dest / "scratch").mkdir(mode=0o700)
+            (dest / "capture").write_bytes(raw)
+            print("private proof", dest, *args)
         print("checked publication closure, exact and floor roots, four preflight refusals and a failed independent check")
 
 
@@ -615,8 +662,8 @@ def minimum_law(record=None):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--publish-plan"]:
-        publication_law()
+    if sys.argv[1:2] == ["--publish-plan"]:
+        publication_law(*sys.argv[2:])
         sys.exit(0)
     if sys.argv[1:2] == ["--minimum"]:
         minimum_law(*sys.argv[2:])
