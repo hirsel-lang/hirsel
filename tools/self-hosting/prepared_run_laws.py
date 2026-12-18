@@ -19,7 +19,8 @@ from tools.compiler_cycle import development, producer, seed, session
 def check_owner(driver, kit, compiler_units, pin, work):
     contract = (HERE / "prepared_contract.hirsel").read_bytes()
     owner = [("prepared_run", contract), ("prepared_run", (HERE / "prepared_run.hirsel").read_bytes()),
-             ("driver", (HERE / "prepared_driver.hirsel").read_bytes()), *cli_args_differential.units()]
+             ("driver", (HERE / "prepared_driver.hirsel").read_bytes()),
+             *cli_args_differential.units(cli_args_differential.explain_data(driver, kit, work))]
     data = b"".join(source for _, source in owner)
     names = ", ".join(f'"{name}"' for name, _ in owner)
     ends = ", ".join(map(str, accumulate(len(source) for _, source in owner)))
