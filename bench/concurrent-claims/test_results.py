@@ -234,16 +234,17 @@ class Policies(unittest.TestCase):
                 "os.write(1, b'DONE\\n')\n"
                 "assert os.read(0, 1) == b'\\x02'\n"
                 "print('finished')\n")
-        result, gate = run.gated([sys.executable, "-c", code], sys.executable)
+        python = str(Path("/proc/self/exe").resolve(strict=True))
+        result, gate = run.gated([python, "-c", code], python)
         result.check_returncode()
         self.assertEqual(result.stdout, "finished\n")
         self.assertGreater(gate["after_ns"], gate["before_ns"])
         for bad in (code.replace("READY", "DONE"), code.replace("DONE", "READY"),
                     code.split("sum(")[0]):
             with self.assertRaisesRegex(ValueError, "service gate"):
-                run.gated([sys.executable, "-c", bad], sys.executable)
+                run.gated([python, "-c", bad], python)
         with self.assertRaisesRegex(ValueError, "service executable"):
-            run.gated([sys.executable, "-c", code], __file__)
+            run.gated([python, "-c", code], __file__)
 
 
 if __name__ == "__main__":

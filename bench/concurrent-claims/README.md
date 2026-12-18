@@ -54,11 +54,19 @@ handoff. Its latency measures a direct call.
 
 Use an installed kit with LLVM, its matching core and std products, and Rust 2021.
 The driver stages the selected Hirsel source as a standalone package. Use a fresh
-seed for independent scoring after freezing binaries.
+seed for independent scoring after freezing binaries. Both controls use the same
+two original files from https://github.com/hirsel-lang/hirsel.git. From a full
+clone, extract them offline to a new directory outside the checkout. The build
+requires both SHA-256 pins and records them and the revision in its manifest.
 
 ```bash
+control=$(mktemp -d)
+rev=1163d25ed7fd1151459fc48aa21dac0392a6eb7f
+for file in concurrent_claims.rs workload.rs; do
+    git show "$rev:bench/concurrent-claims/rust/$file" > "$control/$file"
+done
 python3 bench/concurrent-claims/test_results.py
-python3 bench/concurrent-claims/run.py build --out /tmp/claims-bins --hirsel /path/to/kit/hirsel
+python3 bench/concurrent-claims/run.py build --out /tmp/claims-bins --hirsel /path/to/kit/hirsel --rust-src "$control/concurrent_claims.rs"
 python3 bench/concurrent-claims/run.py verify --bins /tmp/claims-bins --seed 101
 python3 bench/concurrent-claims/run.py measure --bins /tmp/claims-bins --out /tmp/claims-shared --regime shared --seed 42 --repeats 5
 python3 bench/concurrent-claims/run.py measure --bins /tmp/claims-bins --out /tmp/claims-ded --regime dedicated --seed 42 --repeats 5

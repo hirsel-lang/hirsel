@@ -19,6 +19,12 @@ from timing_shield import BOARD, REGIMES, hold, in_timing_slice, local_host, sco
 from results import RESET, SKEW, WAIT, parse_result_line, records, validate, wait_counts
 from service import gated, service_cost
 
+RUST_REVISION = "1163d25ed7fd1151459fc48aa21dac0392a6eb7f"
+RUST_SHA256 = {
+    "concurrent_claims.rs": "d94838ee3b7b5890b87536a6f7792167911133d8afb717762c4820684ad9d981",
+    "workload.rs": "df2d442803cb52fd96161b0e81d50e408d238e1166f88bd399d46c987b50a129",
+}
+
 DEFAULT_CALLERS = (1, 2, 4, 8, 16, 32)
 DEFAULT_OPS_BY_CALLERS = {1: 20000, 2: 20000, 4: 24000, 8: 48000, 16: 48000, 32: 48000}
 MASK64 = 0xFFFFFFFFFFFFFFFF
@@ -188,6 +194,12 @@ def run_checked(cmd, **kwargs):
 
 def build_binaries(out: Path, hirsel_bin: Path, hirsel_src: Path, rust_src: Path, store: Path,
                    runtime: Path | None, cc: Path | None, label: str):
+    sources = {}
+    for name, digest in RUST_SHA256.items():
+        path = rust_src if name == "concurrent_claims.rs" else rust_src.with_name(name)
+        sources[name] = path.read_bytes()
+        if hashlib.sha256(sources[name]).hexdigest() != digest:
+            raise ValueError(f"{path}: expected SHA-256 {digest} at {RUST_REVISION}")
     out.mkdir(parents=True, exist_ok=True)
     env = os.environ | {"HIRSEL_CACHE_DIR": str(store.parent)}
     llvm_lib = hirsel_bin.resolve().parent / "lib"
@@ -216,7 +228,11 @@ def build_binaries(out: Path, hirsel_bin: Path, hirsel_src: Path, rust_src: Path
         h_ded = build_one(f"{label}-dedicated", "Cores=1", ["--set", "build.workers=3"])
 
     rust_out = out / "rust-claims"
-    run_checked(["rustc", "--edition=2021", "-C", "opt-level=3", "-C", "codegen-units=1", rust_src, "-o", rust_out])
+    with tempfile.TemporaryDirectory() as control:
+        for name, data in sources.items():
+            (Path(control) / name).write_bytes(data)
+        run_checked(["rustc", "--edition=2021", "-C", "opt-level=3", "-C", "codegen-units=1",
+                     Path(control) / "concurrent_claims.rs", "-o", rust_out])
 
     meta = {
         "label": label,
@@ -225,6 +241,8 @@ def build_binaries(out: Path, hirsel_bin: Path, hirsel_src: Path, rust_src: Path
         "hirsel_src": str(hirsel_src.resolve()),
         "source_sha256": sha256_file(hirsel_src),
         "rust_src": str(rust_src.resolve()),
+        "rust_revision": RUST_REVISION,
+        "rust_sha256": RUST_SHA256,
         "binaries": {
             "rust": {"path": str(rust_out), "sha256": sha256_file(rust_out)},
             "hirsel_shared": {"path": str(h_shared), "sha256": sha256_file(h_shared)},
@@ -715,7 +733,7 @@ def main() -> int:
     p_build.add_argument("--out", type=Path, required=True)
     p_build.add_argument("--hirsel", type=Path, required=True)
     p_build.add_argument("--hirsel-src", type=Path, default=HERE / "hirsel/main.hirsel")
-    p_build.add_argument("--rust-src", type=Path, default=HERE / "rust/concurrent_claims.rs")
+    p_build.add_argument("--rust-src", type=Path, required=True, help="frozen concurrent_claims.rs beside workload.rs")
     p_build.add_argument("--store", type=Path, default=Path.home() / ".cache/hirsel/store")
     p_build.add_argument("--runtime", type=Path)
     p_build.add_argument("--cc", type=Path)
