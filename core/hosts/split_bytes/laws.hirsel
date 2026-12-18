@@ -1,0 +1,172 @@
+type Ledger {
+    key_balance: u64,
+    tail_balance: u64,
+    slot_releases: u64,
+}
+
+fn settle_owner(mut ledger: Ledger, payer: u64, charge: u64) {
+    if payer == 1001 {
+        ledger.key_balance += charge
+    } else if payer == 2002 {
+        ledger.tail_balance += charge
+    } else {
+        assert(false)
+    }
+}
+
+@test
+fn charges_stay_independent_across_payers_and_free_orders() -> Result[(), ()] {
+    // Order A: free key first, then tail. Each payer settles only its own charge,
+    // and only the last owner (tail) releases the physical slot.
+    let mut ledger_a = Ledger(key_balance: 1000 - 8, tail_balance: 2000 - 24, slot_releases: 0)
+    let mut slot_a = init_slot(1001)
+    assert(
+        slot_a.header.owners == KEY_OWNER
+            && slot_a.header.back == 0
+            && slot_a.tail_back == TAIL_OFFSET,
+    )
+    assert(resolve_payer(slot_a, 0) == Some(1001))
+    assert(resolve_payer(slot_a, TAIL_OFFSET) == None)
+    assert(claim_tail(mut slot_a, 2002))
+    assert(slot_a.header.owners == (KEY_OWNER | TAIL_OWNER | CLAIMED))
+    assert(resolve_payer(slot_a, 0) == Some(1001))
+    assert(resolve_payer(slot_a, TAIL_OFFSET) == Some(2002))
+
+    let Some(fk) = free_begin(slot_a, 0) else {
+        return Error(())
+    }
+    assert(fk == FreePlan(owner: KEY_OWNER, base_offset: 0, payer: 1001))
+    settle_owner(mut ledger_a, fk.payer, 8)
+    let release_k = free_commit(mut slot_a, fk.owner)
+    assert(!release_k && !slot_a.released)
+    assert(ledger_a.key_balance == 1000 && ledger_a.tail_balance == 2000 - 24)
+
+    let Some(ft) = free_begin(slot_a, TAIL_OFFSET) else {
+        return Error(())
+    }
+    assert(ft == FreePlan(owner: TAIL_OWNER, base_offset: TAIL_OFFSET, payer: 2002))
+    settle_owner(mut ledger_a, ft.payer, 24)
+    let release_t = free_commit(mut slot_a, ft.owner)
+    if release_t {
+        ledger_a.slot_releases += 1
+    }
+    assert(release_t && slot_a.released && ledger_a.slot_releases == 1)
+    assert(ledger_a.key_balance == 1000 && ledger_a.tail_balance == 2000)
+
+    // Order B: free tail first, then key. Last owner (key) releases the physical slot.
+    let mut ledger_b = Ledger(key_balance: 500 - 16, tail_balance: 900 - 160, slot_releases: 0)
+    let mut slot_b = init_slot(1001)
+    assert(claim_tail(mut slot_b, 2002))
+
+    let Some(ft2) = free_begin(slot_b, TAIL_OFFSET) else {
+        return Error(())
+    }
+    assert(ft2 == FreePlan(owner: TAIL_OWNER, base_offset: TAIL_OFFSET, payer: 2002))
+    settle_owner(mut ledger_b, ft2.payer, 160)
+    assert(!free_commit(mut slot_b, ft2.owner) && !slot_b.released)
+    assert(ledger_b.key_balance == 500 - 16 && ledger_b.tail_balance == 900)
+
+    let Some(fk2) = free_begin(slot_b, 0) else {
+        return Error(())
+    }
+    assert(fk2 == FreePlan(owner: KEY_OWNER, base_offset: 0, payer: 1001))
+    settle_owner(mut ledger_b, fk2.payer, 16)
+    let release_k2 = free_commit(mut slot_b, fk2.owner)
+    if release_k2 {
+        ledger_b.slot_releases += 1
+    }
+    assert(release_k2 && slot_b.released && ledger_b.slot_releases == 1)
+    assert(ledger_b.key_balance == 500 && ledger_b.tail_balance == 900)
+    Ok(())
+}
+
+@test
+fn unclaimed_key_releases_immediately_and_claimed_tail_never_reclaims() -> Result[(), ()] {
+    // Unclaimed key releases slot immediately on key free.
+    let mut s1 = init_slot(1001)
+    let Some(f1) = free_begin(s1, 0) else {
+        return Error(())
+    }
+    assert(f1 == FreePlan(owner: KEY_OWNER, base_offset: 0, payer: 1001))
+    assert(free_commit(mut s1, f1.owner) && s1.released)
+    assert(free_begin(s1, 0) == None)
+
+    // Claiming a live tail twice is refused; reclaiming after tail free is ALSO refused
+    // because CLAIMED stays sticky while key remains live.
+    let mut s2 = init_slot(1001)
+    assert(claim_tail(mut s2, 2002))
+    assert(!claim_tail(mut s2, 3003))
+    assert(resolve_payer(s2, TAIL_OFFSET) == Some(2002))
+
+    let Some(ft) = free_begin(s2, TAIL_OFFSET) else {
+        return Error(())
+    }
+    assert(!free_commit(mut s2, ft.owner) && !s2.released)
+    assert(s2.header.owners == (KEY_OWNER | CLAIMED))
+    assert(!claim_tail(mut s2, 3003))
+    assert(resolve_payer(s2, TAIL_OFFSET) == Some(2002))
+
+    let Some(fk) = free_begin(s2, 0) else {
+        return Error(())
+    }
+    assert(free_commit(mut s2, fk.owner) && s2.released)
+    assert(s2.header.owners == CLAIMED)
+    assert(free_begin(s2, 0) == None && free_begin(s2, TAIL_OFFSET) == None)
+    Ok(())
+}
+
+@test
+fn eligibility_and_allocation_size_boundaries_match_rust() -> Result[(), ()] {
+    assert(TAIL_OFFSET == 24 && SLOT_BYTES == 184 && SPLIT_BYTES_PREFIX == 24)
+    assert(key_plan(1, true) == AllocSplit(184))
+    assert(key_plan(16, true) == AllocSplit(184))
+    assert(key_plan(17, true) == AllocPlain(17))
+    assert(key_plan(8, false) == AllocPlain(8))
+
+    assert(tail_eligible(1, true, false, true, 0) == ClaimInSlot)
+    assert(tail_eligible(160, true, false, true, 0) == ClaimInSlot)
+    assert(tail_eligible(161, true, false, true, 0) == FallbackPlain)
+    assert(tail_eligible(24, false, false, true, 0) == FallbackPlain)
+    assert(tail_eligible(24, true, true, true, 0) == FallbackPlain)
+    assert(tail_eligible(24, true, false, false, 0) == FallbackPlain)
+    // A tail pointer (back == TAIL_OFFSET) can never host another tail.
+    assert(tail_eligible(24, true, false, true, TAIL_OFFSET) == FallbackPlain)
+    Ok(())
+}
+
+@test
+fn concurrent_release_interleavings_release_slot_exactly_once() -> Result[(), ()] {
+    // Both owners enter free_begin and settle their independent payers while both
+    // owner bits still pin the slot live, then commit in either atomic order.
+    for tail_last in [true, false] {
+        let mut slot = init_slot(1001)
+        assert(claim_tail(mut slot, 2002))
+        let Some(fk) = free_begin(slot, 0) else {
+            return Error(())
+        }
+        let Some(ft) = free_begin(slot, TAIL_OFFSET) else {
+            return Error(())
+        }
+        assert(fk.payer == 1001 && ft.payer == 2002)
+        let mut releases = 0u64
+        if tail_last {
+            if free_commit(mut slot, fk.owner) {
+                releases += 1
+            }
+            if free_commit(mut slot, ft.owner) {
+                releases += 1
+            }
+        } else {
+            if free_commit(mut slot, ft.owner) {
+                releases += 1
+            }
+            if free_commit(mut slot, fk.owner) {
+                releases += 1
+            }
+        }
+        assert(releases == 1 && slot.released)
+        assert(!free_commit(mut slot, KEY_OWNER))
+        assert(!free_commit(mut slot, TAIL_OWNER))
+    }
+    Ok(())
+}

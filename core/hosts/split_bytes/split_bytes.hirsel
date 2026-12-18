@@ -1,0 +1,137 @@
+// Two independently charged byte ranges in one short task-heap slot.
+// Total noalloc core matching crates/hirsel-rt-kernel/src/split_bytes.rs:
+//   [base - 24 .. base - 16): tail_payer (u64 Payer, uninit until claimed)
+//   [base - 16 .. base - 15): owners (AtomicU8: KEY=1, TAIL=2, CLAIMED=4)
+//   [base - 8  .. base):      back = 0 (key displacement)
+//   [base      .. base + 16): key bytes (KEY_BYTES = 16)
+//   [base + 16 .. base + 24): tail_back = 24 (tail displacement)
+//   [base + 24 .. base + 184): tail bytes (TAIL_BYTES = 160)
+const KEY_BYTES: u64 = 16
+
+const TAIL_BYTES: u64 = 160
+
+const WORD_BYTES: u64 = 8
+
+const TAIL_OFFSET: u64 = KEY_BYTES + WORD_BYTES
+
+const SLOT_BYTES: u64 = TAIL_OFFSET + TAIL_BYTES
+
+const SPLIT_BYTES_PREFIX: u64 = 24
+
+const KEY_OWNER: u8 = 1
+
+const TAIL_OWNER: u8 = 2
+
+const CLAIMED: u8 = 4
+
+const LIVE_OWNERS: u8 = 3
+
+type AllocPlan: key = AllocPlain(u64) | AllocSplit(u64)
+
+type TailEligibility: key = ClaimInSlot | FallbackPlain
+
+type SplitHeader: key {
+    tail_payer: Option[u64],
+    owners: u8,
+    back: u64,
+}
+
+type SplitSlot {
+    header: SplitHeader,
+    key_payer: u64,
+    tail_back: u64,
+    released: bool,
+}
+
+type FreePlan: key {
+    owner: u8,
+    base_offset: u64,
+    payer: u64,
+}
+
+fn key_plan(len: u64, split_enabled: bool) -> AllocPlan noalloc {
+    if len > KEY_BYTES || !split_enabled {
+        AllocPlain(len)
+    } else {
+        AllocSplit(SLOT_BYTES)
+    }
+}
+
+fn init_slot(key_payer: u64) -> SplitSlot noalloc {
+    SplitSlot(
+        header: SplitHeader(tail_payer: None, owners: KEY_OWNER, back: 0),
+        key_payer: key_payer,
+        tail_back: TAIL_OFFSET,
+        released: false,
+    )
+}
+
+fn tail_eligible(
+    len: u64,
+    has_key: bool,
+    in_frame_lists: bool,
+    is_split_kind: bool,
+    key_back: u64,
+) -> TailEligibility noalloc {
+    if len <= TAIL_BYTES && has_key && !in_frame_lists && is_split_kind && key_back == 0 {
+        ClaimInSlot
+    } else {
+        FallbackPlain
+    }
+}
+
+// Exclusive loan on the live key allows at most one tail claim.
+// Writes tail_payer before publishing TAIL_OWNER | CLAIMED via Release fetch_or.
+fn claim_tail(mut slot: SplitSlot, tail_payer: u64) -> bool noalloc {
+    if slot.header.owners != KEY_OWNER {
+        return false
+    }
+    slot.header.tail_payer = Some(tail_payer)
+    slot.header.owners = slot.header.owners | TAIL_OWNER | CLAIMED
+    true
+}
+
+fn resolve_payer(slot: SplitSlot, offset: u64) -> Option[u64] noalloc {
+    if offset == 0 {
+        Some(slot.key_payer)
+    } else if offset == TAIL_OFFSET {
+        slot.header.tail_payer
+    } else {
+        None
+    }
+}
+
+// Resolves this owner's independent payer while its bit still pins the slot
+// live; caller must settle (payer, charge) BEFORE calling free_commit.
+fn free_begin(slot: SplitSlot, offset: u64) -> Option[FreePlan] noalloc {
+    let owner = if offset == 0 {
+        KEY_OWNER
+    } else if offset == TAIL_OFFSET {
+        TAIL_OWNER
+    } else {
+        return None
+    }
+    if (slot.header.owners & owner) == 0 {
+        return None
+    }
+    let Some(payer) = resolve_payer(slot, offset) else {
+        return None
+    }
+    Some(FreePlan(owner: owner, base_offset: offset, payer: payer))
+}
+
+// Models head.owners.fetch_and(!owner, AcqRel) & LIVE_OWNERS == owner.
+// Returns true iff this caller was the last live owner and must release the slot.
+fn free_commit(mut slot: SplitSlot, owner: u8) -> bool noalloc {
+    if owner != KEY_OWNER && owner != TAIL_OWNER {
+        return false
+    }
+    let prev = slot.header.owners & LIVE_OWNERS
+    slot.header.owners = slot.header.owners & (255u8 ^ owner)
+    if prev == owner {
+        slot.released = true
+        true
+    } else {
+        false
+    }
+}
