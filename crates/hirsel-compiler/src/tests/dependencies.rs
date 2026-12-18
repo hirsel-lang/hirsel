@@ -10,37 +10,22 @@ use std::fs;
 const MANIFEST: &str = r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [])"#;
 const MAIN: &str = "pub fn main() -> Result[(), Exit] { Ok(()) }";
 
-fn component(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-    out.extend_from_slice(bytes);
-}
-
 fn request(
     files: &[(&str, &[u8])],
     pins: &[(ContentHash, &[u8])],
     edits: &[(u8, &str, ContentHash, &str)],
 ) -> Vec<u8> {
+    use hirsel_core_ids::encoding::write_fixed_vec;
     let mut out = MAGIC.to_vec();
-    out.push(0);
-    component(&mut out, b".");
-    out.extend_from_slice(&(files.len() as u64).to_le_bytes());
-    for (name, bytes) in files {
-        component(&mut out, name.as_bytes());
-        component(&mut out, bytes);
-    }
-    out.extend_from_slice(&(pins.len() as u64).to_le_bytes());
-    for (root, bytes) in pins {
-        component(&mut out, root.to_string().as_bytes());
-        component(&mut out, bytes);
-    }
-    out.extend_from_slice(&(edits.len() as u64).to_le_bytes());
+    let pins = pins
+        .iter()
+        .map(|(root, bytes)| (root.to_string(), bytes))
+        .collect::<Vec<_>>();
+    write_fixed_vec(&mut out, &(0u8, ".", files, pins, edits.len() as u64)).unwrap();
     for (tag, alias, root, origin) in edits {
-        out.push(*tag);
-        component(&mut out, alias.as_bytes());
-        component(&mut out, root.to_string().as_bytes());
+        write_fixed_vec(&mut out, &(tag, alias, root.to_string())).unwrap();
         if *tag < 2 {
-            component(&mut out, origin.as_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes());
+            write_fixed_vec(&mut out, &(origin, Vec::<String>::new())).unwrap();
         }
     }
     out.push(0);
@@ -174,6 +159,19 @@ fn offline_plan_matches_add_and_rejects_missing_warm_pin() {
     let input = request(&files, &pins, &edits);
     let (tag, answer) = service.check(&input);
     assert_eq!(tag, 0, "{}", String::from_utf8_lossy(&answer));
+    let mut exact = settings.clone();
+    exact.check.output_bytes = answer.len() as u64;
+    assert_eq!(
+        Designation::new(real_worker_path(), exact.clone())
+            .check(&input)
+            .1,
+        answer
+    );
+    exact.check.output_bytes -= 1;
+    assert_eq!(
+        Designation::new(real_worker_path(), exact).check(&input),
+        (7, vec![])
+    );
     let mut fields = Reader(&answer);
     assert_eq!(
         fields.byte().unwrap(),

@@ -658,6 +658,147 @@ fn authority(mut c: std.cursor.Cursor) -> Result[Bytes, String] {
     Ok(take out)
 }
 
+fn field(doc: std.json.Json, key: String) -> View[std.json.Json] in doc {
+    let Obj(fields) = doc else {
+        fail("expected package object")
+    }
+    let Some(value) = std.json.find(fields, key) else {
+        fail("missing package field")
+    }
+    value
+}
+
+fn reply_count(mut out: Bytes, count: u64) {
+    let n: u32 = int.narrow(count)
+    list.put_word_le(mut out, n)
+}
+
+fn reply_text(mut out: Bytes, value: String) {
+    reply_count(mut out, string.byte_len(value))
+    list.append(mut out, string.as_bytes(value))
+}
+
+fn reply_names(mut out: Bytes, values: std.json.Json) {
+    let Arr(items) = values else {
+        fail("expected capability names")
+    }
+    reply_count(mut out, seq.len(items))
+    for item in items {
+        let Str(name) = item else {
+            fail("expected capability name")
+        }
+        reply_text(mut out, text.as_string(name))
+    }
+}
+
+fn reply_version(mut out: Bytes, row: std.json.Json) {
+    if let Null = row {
+        reply_text(mut out, "")
+        reply_text(mut out, "")
+        return
+    }
+    if let Str(version) = field(row, "version") {
+        reply_text(mut out, text.as_string(version))
+    } else {
+        reply_text(mut out, "")
+    }
+    if let Str(root) = field(row, "root") {
+        let digest = text.as_string(root)
+        if !string.starts_with(digest, "sha256:") {
+            fail("invalid package root")
+        }
+        reply_text(mut out, string.slice(digest, 7, string.byte_len(digest)))
+    } else {
+        reply_text(mut out, "")
+    }
+}
+
+fn reply_changes(mut out: Bytes, doc: std.json.Json, limit: u64) {
+    let Arr(locks) = field(doc, "locks") else {
+        fail("expected lock changes")
+    }
+    reply_count(mut out, seq.len(locks))
+    for change in locks {
+        let Str(id) = field(change, "id") else {
+            fail("expected lock identity")
+        }
+        reply_text(mut out, text.as_string(id))
+        reply_version(mut out, field(change, "before"))
+        reply_version(mut out, field(change, "after"))
+    }
+    let Obj(cards) = field(doc, "authority") else {
+        fail("expected authority changes")
+    }
+    let at = list.len(out)
+    let mut count = 0u32
+    list.put_word_le(mut out, count)
+    for card in cards {
+        let Obj(exports) = field(card.value, "exports") else {
+            fail("expected export changes")
+        }
+        for item in exports {
+            if list.len(out) > limit {
+                return
+            }
+            reply_text(mut out, text.as_string(card.key))
+            reply_text(mut out, text.as_string(item.key))
+            let reach = field(item.value, "reached")
+            reply_names(mut out, field(reach, "added"))
+            reply_names(mut out, field(reach, "removed"))
+            count += 1
+        }
+    }
+    list.set_word_le(mut out, at, count)
+}
+
+fn reply_consent(mut out: Bytes, doc: std.json.Json) {
+    let Arr(diagnostics) = doc else {
+        fail("expected package diagnostics")
+    }
+    for diagnostic in diagnostics {
+        let Obj(parts) = diagnostic else {
+            fail("expected package diagnostic")
+        }
+        if let Some(repair) = std.json.find(parts, "repair") {
+            let Str(kind) = field(repair, "kind") else {
+                fail("expected repair kind")
+            }
+            if text.as_string(kind) == "needs_consent_flag" {
+                reply_names(mut out, field(repair, "values"))
+                return
+            }
+        }
+    }
+    reply_count(mut out, 0)
+}
+
+fn projection(mut c: std.cursor.Cursor) -> Result[Bytes, String] {
+    let limit = read_u64(mut c)?
+    let payload = read_str(mut c)?
+    if let Error(_) = std.cursor.end(c) {
+        return Error("trailing bytes in package report")
+    }
+    let mut out: Bytes = [0u8, 1u8]
+    list.put_word_le(mut out, 0u64)
+    let start = list.len(out)
+    region r {
+        let Ok(doc) = std.json.parse(r, payload) else {
+            return Error("invalid package report")
+        }
+        match doc {
+            Obj(_) => reply_changes(mut out, doc, limit + start),
+            Arr(_) => reply_consent(mut out, doc),
+            _ => return Error("invalid package report"),
+        }
+    }
+    let size = list.len(out) - start
+    if size > limit {
+        return Ok([0u8, 0u8])
+    }
+    list.set_word_le(mut out, start - 8, size)
+    Ok(take out)
+}
+
 pub fn worker(data: Bytes) -> Bytes {
     let mut c = std.cursor.new(data)
     let op = match read_u8(mut c) {
@@ -670,6 +811,7 @@ pub fn worker(data: Bytes) -> Bytes {
         2u8 => binding_literal(mut c),
         3u8 => authority(mut c),
         4u8 => signatures(mut c),
+        5u8 => projection(mut c),
         _ => return err_msg("unknown package consent operation"),
     }
     match take result {

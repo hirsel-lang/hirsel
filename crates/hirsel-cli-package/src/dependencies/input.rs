@@ -27,9 +27,18 @@ impl<'a> Input<'a> {
         std::str::from_utf8(self.bytes()?).map_err(|_| invalid())
     }
 
-    fn path(&mut self) -> Result<&'a str, Refusal> {
-        let path = self.text()?;
-        Self::validate_path(path)
+    fn files<K: From<&'a str> + Ord, V: From<&'a [u8]>>(
+        &mut self,
+        duplicate: &str,
+    ) -> Result<BTreeMap<K, V>, Refusal> {
+        let mut files = BTreeMap::new();
+        for _ in 0..self.fields.word()? {
+            let path = Self::validate_path(self.text()?)?;
+            if files.insert(path.into(), self.bytes()?.into()).is_some() {
+                return Err(Refusal::Rejected(duplicate.into()));
+            }
+        }
+        Ok(files)
     }
 
     fn validate_path(path: &str) -> Result<&str, Refusal> {
@@ -57,15 +66,8 @@ pub(super) fn read(bytes: &[u8], raw: u64, packages: u64) -> Result<Request, Ref
     } else {
         PathBuf::from(Input::validate_path(member)?)
     };
-    let mut files = Files::new();
-    let mut manifests = 0u64;
-    for _ in 0..input.fields.word()? {
-        let path = PathBuf::from(input.path()?);
-        manifests += u64::from(path.ends_with(MANIFEST));
-        if files.insert(path, input.bytes()?.into()).is_some() {
-            return Err(Refusal::Rejected("duplicate workspace path".into()));
-        }
-    }
+    let files: Files = input.files("duplicate workspace path")?;
+    let manifests = files.keys().filter(|p| p.ends_with(MANIFEST)).count() as u64;
     let count = input.fields.word()?;
     if count.saturating_add(manifests) > packages {
         return Err(Refusal::Limit(Limit::Input));
@@ -99,25 +101,27 @@ pub(super) fn read(bytes: &[u8], raw: u64, packages: u64) -> Result<Request, Ref
         let root = input.root()?;
         let binding = if tag < 2 {
             let origin = input.text()?;
-            let locator = if origin.is_empty() {
-                None
-            } else {
-                Some(SourceLocation::Registry(
-                    hirsel_pkg::origin::Origin::parse(origin).map_err(Refusal::Rejected)?,
-                ))
-            };
-            let mut allow = Vec::new();
-            for _ in 0..input.fields.word()? {
+            let locator = (!origin.is_empty())
+                .then(|| hirsel_pkg::origin::Origin::parse(origin))
+                .transpose()
+                .map_err(Refusal::Rejected)?
+                .map(SourceLocation::Registry);
+            let count = input.fields.word()?;
+            let mut names = String::new();
+            for i in 0..count {
                 let kind = input.text()?;
                 if kind.contains(',') {
                     return Err(invalid());
                 }
-                allow.push(kind);
+                if i != 0 {
+                    names.push(',');
+                }
+                names.push_str(kind);
             }
-            let mask = if allow.is_empty() {
+            let mask = if count == 0 {
                 0
             } else {
-                capability_mask(&allow.join(",")).map_err(Refusal::Rejected)?
+                capability_mask(&names).map_err(Refusal::Rejected)?
             };
             Some((locator, mask))
         } else {
@@ -148,15 +152,7 @@ pub(super) fn read(bytes: &[u8], raw: u64, packages: u64) -> Result<Request, Ref
             let now = input.fields.word()?;
             for _ in 0..input.fields.word()? {
                 let name = input.text()?.to_owned();
-                let mut objects = BTreeMap::new();
-                for _ in 0..input.fields.word()? {
-                    if objects
-                        .insert(input.path()?.to_owned(), input.bytes()?.to_vec())
-                        .is_some()
-                    {
-                        return Err(Refusal::Rejected("duplicate registry object".into()));
-                    }
-                }
+                let objects = input.files("duplicate registry object")?;
                 if proofs.insert(name, objects).is_some() {
                     return Err(Refusal::Rejected("duplicate registry proof".into()));
                 }

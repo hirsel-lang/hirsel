@@ -262,8 +262,24 @@ impl Request {
     }
 }
 
-fn json(value: &impl serde::Serialize) -> Result<String, Refusal> {
-    serde_json::to_string(value).map_err(|e| Refusal::Internal(e.to_string()))
+fn report(
+    out: &mut Reply,
+    value: &impl serde::Serialize,
+    expanded: Option<bool>,
+) -> Result<(), Refusal> {
+    let json = serde_json::to_string(value).map_err(|e| Refusal::Internal(e.to_string()))?;
+    let limit = out
+        .limit
+        .checked_sub(out.bytes.len() + json.len() + 4 + usize::from(expanded.is_some()))
+        .ok_or(Refusal::Limit(Limit::Output))?;
+    let projection = consent::run::<Option<Vec<u8>>>((5u8, limit as u64, &json))
+        .map_err(Refusal::Internal)?
+        .ok_or(Refusal::Limit(Limit::Output))?;
+    out.write(&projection)?;
+    if let Some(expanded) = expanded {
+        out.write(&[u8::from(expanded)])?;
+    }
+    out.text(&json)
 }
 
 pub fn plan(
@@ -304,9 +320,7 @@ pub fn plan(
             for item in locks {
                 out.text(item.path)?;
                 out.text(&item.lock)?;
-                item.plan.write_changes(&mut out)?;
-                out.write(&[u8::from(item.expanded)])?;
-                out.text(&json(&item.plan)?)?;
+                report(&mut out, &item.plan, Some(item.expanded))?;
             }
         }
         Err(error) => {
@@ -321,17 +335,7 @@ pub fn plan(
             out.write(&[1])?;
             out.text(code)?;
             out.text(&error.to_string())?;
-            let kinds = diagnostics
-                .iter()
-                .find_map(|d| match &d.repair {
-                    Some(hirsel_envelope::RepairFact::NeedsConsentFlag { values, .. }) => {
-                        Some(values.as_slice())
-                    }
-                    _ => None,
-                })
-                .unwrap_or_default();
-            out.strings(kinds.iter())?;
-            out.text(&json(diagnostics)?)?;
+            report(&mut out, diagnostics, None)?;
         }
     }
     Ok(out.bytes)

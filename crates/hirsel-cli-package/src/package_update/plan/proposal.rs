@@ -185,34 +185,4 @@ impl Plan {
             checks_authority,
         })
     }
-
-    pub(crate) fn write_changes(
-        &self,
-        out: &mut hirsel_compiler::grant::Reply,
-    ) -> Result<(), hirsel_compiler::Refusal> {
-        out.count(self.locks.len())?;
-        for change in &self.locks {
-            out.text(&change.id)?;
-            for row in [&change.before, &change.after] {
-                let selection = row.as_ref().map(|r| &r.selection);
-                let version = selection.and_then(|s| s.version.as_deref());
-                let root = selection.and_then(|s| s.root.as_deref());
-                out.text(version.unwrap_or_default())?;
-                out.text(
-                    root.and_then(|r| r.strip_prefix("sha256:"))
-                        .unwrap_or_default(),
-                )?;
-            }
-        }
-        out.count(self.authority.values().map(|diff| diff.exports.len()).sum())?;
-        for (id, diff) in &self.authority {
-            for (name, change) in &diff.exports {
-                out.text(id)?;
-                out.text(name)?;
-                out.strings(change.reached.added.iter())?;
-                out.strings(change.reached.removed.iter())?;
-            }
-        }
-        Ok(())
-    }
 }
