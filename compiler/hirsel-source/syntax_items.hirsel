@@ -687,6 +687,23 @@ pub fn read_staged_units(
     max_bytes: u64,
     signatures: List[bool],
 ) -> Result[Module, Fault] {
+    let mut next = reads(false)
+    read_cached(take source, names, owners, ends, take packages, max_bytes, signatures, reads(false), mut next)
+}
+
+pub fn read_cached(
+    take source: Bytes,
+    names: List[String],
+    owners: List[Owner],
+    ends: List[u64],
+    take packages: List[Package],
+    max_bytes: u64,
+    signatures: List[bool],
+    prior: Reads,
+    mut next: Reads,
+) -> Result[Module, Fault] {
+    next = reads(next.keep)
+    let mut hits: List[bool] = list.new()
     let mut toks: List[lex.Token] = list.new()
     let mut first: List[bool] = list.new()
     let mut units: List[Unit] = list.new()
@@ -694,38 +711,53 @@ pub fn read_staged_units(
     for u in 0u64 .. list.len(ends) {
         let stop = ends[u]
         let base: u32 = int.narrow(begin)
-        let piece = clone(list.slice(source, begin, stop))
-        let all = match lex.scan_source(piece, max_bytes) {
-            Ok(t) => t,
-            Error(
-                r,
-            ) => return Error(Lexical(lex.Refusal(
-                code: r.code,
-                span: lex.Span(start: r.span.start + base, len: r.span.len),
-            ))),
-        }
-        let mut last = begin
-        let mut fresh = true
-        for t in all {
-            if t.kind == lex.COMMENT || t.kind == lex.DOC {
-                continue
-            }
-            let start: u64 = int.widen(t.span.start) + begin
-            for i in last .. start {
-                if source[i] == b'\n' {
-                    fresh = true
+        let piece = list.slice(source, begin, stop)
+        let staged = u < list.len(signatures) && signatures[u]
+        let hit = unchanged(prior, u, names[u], piece, max_bytes, staged)
+        list.push(mut hits, hit)
+        if hit {
+            let Some(saved) = view prior.units[u] else { fail("missing parse") }
+            let at = list.len(toks)
+            list.append(mut toks, saved.tokens)
+            if base != saved.start {
+                for i in at .. list.len(toks) {
+                    toks[i].span.start = toks[i].span.start - saved.start + base
                 }
             }
-            list.push(
-                mut toks,
-                lex.Token(
-                    kind: t.kind,
-                    span: lex.Span(start: t.span.start + base, len: t.span.len),
-                ),
-            )
-            list.push(mut first, fresh)
-            fresh = t.kind == lex.EOF
-            last = start + int.widen(t.span.len)
+            list.append(mut first, saved.first)
+        } else {
+            let all = match lex.scan_source(piece, max_bytes) {
+                Ok(t) => t,
+                Error(
+                    r,
+                ) => return Error(Lexical(lex.Refusal(
+                    code: r.code,
+                    span: lex.Span(start: r.span.start + base, len: r.span.len),
+                ))),
+            }
+            let mut last = begin
+            let mut fresh = true
+            for t in all {
+                if t.kind == lex.COMMENT || t.kind == lex.DOC {
+                    continue
+                }
+                let start: u64 = int.widen(t.span.start) + begin
+                for i in last .. start {
+                    if source[i] == b'\n' {
+                        fresh = true
+                    }
+                }
+                list.push(
+                    mut toks,
+                    lex.Token(
+                        kind: t.kind,
+                        span: lex.Span(start: t.span.start + base, len: t.span.len),
+                    ),
+                )
+                list.push(mut first, fresh)
+                fresh = t.kind == lex.EOF
+                last = start + int.widen(t.span.len)
+            }
         }
         let owner = view owners[u]
         list.push(
@@ -767,6 +799,20 @@ pub fn read_staged_units(
     )
     for u in 0u64 .. list.len(ends) {
         let unit = index_unit(mut paths, int.narrow(u), units[u], u < list.len(signatures) && signatures[u])
+        let before = bases(p, functions, clones, constants, items)
+        if hits[u] {
+            let Some(saved) = view prior.units[u] else { fail("missing parse") }
+            // A bound uses the literal empty range (0, 0), indistinguishable from
+            // the first empty type argument list when that table started at zero.
+            if saved.base.type_args != 0 || before.type_args == 0 {
+                replay(saved, before, unit, int.narrow(units[u].start), mut p, mut functions, mut clones, mut constants, mut items)
+                if next.keep {
+                    list.push(mut next.units, None)
+                    next.reused += 1
+                }
+                continue
+            }
+        }
         while !kind_is(p, lex.EOF) {
             if !starts_line(p) {
                 return Error(refuse(p, EXPECTED_LINE_END))
@@ -872,6 +918,11 @@ pub fn read_staged_units(
             }
         }
         p.at += 1
+        if next.keep {
+            let staged = u < list.len(signatures) && signatures[u]
+            let row = save_unit(units[u], staged, max_bytes, before, p, functions, clones, constants, items)
+            list.push(mut next.units, Some(take row))
+        }
     }
     let Parser(
         src: take src,
@@ -1295,4 +1346,555 @@ fn type_with(
             None => Named(name: first, args: args),
         },
     )
+}
+
+pub opaque type Reads {
+    keep: bool,
+    units: List[Option[ParsedUnit]],
+    reused: u64
+}
+
+pub fn reads(keep: bool) -> Reads {
+    Reads(keep: keep, units: list.new(), reused: 0)
+}
+
+pub fn reused_units(r: Reads) -> u64 { r.reused }
+
+pub fn unchanged(r: Reads, u: u64, name: String, piece: Bytes, limit: u64, staged: bool) -> bool {
+    if u >= list.len(r.units) { return false }
+    let Some(old) = view r.units[u] else { return false }
+    old.limit == limit && old.staged == staged && old.name == name && old.text == piece
+}
+
+// Move the surviving rows only after the whole request has succeeded.
+pub fn commit_reads(mut prior: Reads, take next: Reads) {
+    let mut rows = take next
+    for i in 0u64 .. list.len(rows.units) {
+        if let None = view rows.units[i] {
+            let saved = list.set(mut prior.units, i, None)
+            rows.units[i] = take saved
+        }
+    }
+    prior = take rows
+}
+
+type Bases: plain + key {
+    tokens: u32,
+    exprs: u32,
+    stmts: u32,
+    args: u32,
+    generics: u32,
+    params: u32,
+    fields: u32,
+    types: u32,
+    type_args: u32,
+    variants: u32,
+    patterns: u32,
+    pat_fields: u32,
+    arms: u32,
+    outlives: u32,
+    functions: u32,
+    clones: u32,
+    constants: u32,
+    records: u32,
+    sums: u32,
+    aliases: u32
+}
+
+type ParsedUnit {
+    name: String,
+    text: Bytes,
+    start: u32,
+    limit: u64,
+    staged: bool,
+    base: Bases,
+    first: List[bool],
+    spans: List[lex.Span],
+    tokens: List[lex.Token],
+    exprs: List[Expr],
+    stmts: List[Stmt],
+    args: List[Arg],
+    generics: List[Generic],
+    params: List[Param],
+    fields: List[FieldDef],
+    types: List[TypeExpr],
+    type_args: List[TypeId],
+    variants: List[Variant],
+    patterns: List[Pattern],
+    pat_fields: List[PatField],
+    arms: List[Arm],
+    outlives: List[(u32, u32)],
+    functions: List[Function],
+    clones: List[Function],
+    constants: List[Constant],
+    records: List[Record],
+    sums: List[Sum],
+    aliases: List[Alias]
+}
+
+fn bases(p: Parser, functions: List[Function], clones: List[Function], constants: List[Constant], items: Items) -> Bases {
+    Bases(
+        tokens: int.narrow(p.at),
+        exprs: int.narrow(p.exprs.len),
+        stmts: int.narrow(list.len(p.stmts)),
+        args: int.narrow(list.len(p.args)),
+        generics: int.narrow(list.len(p.generics)),
+        params: int.narrow(list.len(p.params)),
+        fields: int.narrow(list.len(p.fields)),
+        types: int.narrow(list.len(p.types)),
+        type_args: int.narrow(list.len(p.type_args)),
+        variants: int.narrow(list.len(p.variants)),
+        patterns: int.narrow(list.len(p.patterns)),
+        pat_fields: int.narrow(list.len(p.pat_fields)),
+        arms: int.narrow(list.len(p.arms)),
+        outlives: int.narrow(list.len(p.outlives)),
+        functions: int.narrow(list.len(functions)),
+        clones: int.narrow(list.len(clones)),
+        constants: int.narrow(list.len(constants)),
+        records: int.narrow(list.len(items.records)),
+        sums: int.narrow(list.len(items.sums)),
+        aliases: int.narrow(list.len(items.aliases)),
+    )
+}
+
+fn save_unit(
+    unit: Unit, staged: bool, limit: u64, base: Bases, p: Parser,
+    functions: List[Function], clones: List[Function], constants: List[Constant], items: Items,
+) -> ParsedUnit {
+    let mut exprs: List[Expr] = list.new()
+    let mut spans: List[lex.Span] = list.new()
+    let mut i: u64 = int.widen(base.exprs)
+    while i < p.exprs.len {
+        let chunk = i >> EXPR_CHUNK_BITS
+        let first = i & (EXPR_CHUNK - 1)
+        let end = list.len(p.exprs.chunks[chunk])
+        list.append(mut exprs, list.slice(p.exprs.chunks[chunk], first, end))
+        list.append(mut spans, list.slice(p.exprs.spans[chunk], first, end))
+        i += end - first
+    }
+    ParsedUnit(
+        name: clone(unit.name), text: clone(list.slice(p.src, unit.start, unit.start + unit.len)),
+        start: int.narrow(unit.start), limit: limit, staged: staged, base: base,
+        first: clone(list.slice(p.first, int.widen(base.tokens), p.at)),
+        tokens: clone(list.slice(p.toks, int.widen(base.tokens), p.at)),
+        exprs: take exprs, spans: take spans,
+        stmts: clone(list.slice(p.stmts, int.widen(base.stmts), list.len(p.stmts))),
+        args: clone(list.slice(p.args, int.widen(base.args), list.len(p.args))),
+        generics: clone(list.slice(p.generics, int.widen(base.generics), list.len(p.generics))),
+        params: clone(list.slice(p.params, int.widen(base.params), list.len(p.params))),
+        fields: clone(list.slice(p.fields, int.widen(base.fields), list.len(p.fields))),
+        types: clone(list.slice(p.types, int.widen(base.types), list.len(p.types))),
+        type_args: clone(list.slice(p.type_args, int.widen(base.type_args), list.len(p.type_args))),
+        variants: clone(list.slice(p.variants, int.widen(base.variants), list.len(p.variants))),
+        patterns: clone(list.slice(p.patterns, int.widen(base.patterns), list.len(p.patterns))),
+        pat_fields: clone(list.slice(p.pat_fields, int.widen(base.pat_fields), list.len(p.pat_fields))),
+        arms: clone(list.slice(p.arms, int.widen(base.arms), list.len(p.arms))),
+        outlives: clone(list.slice(p.outlives, int.widen(base.outlives), list.len(p.outlives))),
+        functions: clone(list.slice(functions, int.widen(base.functions), list.len(functions))),
+        clones: clone(list.slice(clones, int.widen(base.clones), list.len(clones))),
+        constants: clone(list.slice(constants, int.widen(base.constants), list.len(constants))),
+        records: clone(list.slice(items.records, int.widen(base.records), list.len(items.records))),
+        sums: clone(list.slice(items.sums, int.widen(base.sums), list.len(items.sums))),
+        aliases: clone(list.slice(items.aliases, int.widen(base.aliases), list.len(items.aliases))),
+    )
+}
+
+type Shift: plain {
+    old: Bases,
+    now: Bases
+}
+
+fn moved_token(d: Shift, t: u32) -> u32 {
+    if t == NO_TOKEN { t } else { t - d.old.tokens + d.now.tokens }
+}
+
+fn moved_expr(d: Shift, e: ExprId) -> ExprId {
+    if e.index == NO_BODY { e } else { ExprId(index: e.index - d.old.exprs + d.now.exprs) }
+}
+
+fn moved_tail(d: Shift, e: Option[ExprId]) -> Option[ExprId] {
+    match e { Some(x) => Some(moved_expr(d, x)), None => None }
+}
+
+fn moved_type(d: Shift, t: TypeId) -> TypeId {
+    TypeId(index: t.index - d.old.types + d.now.types, anchor: moved_token(d, t.anchor))
+}
+
+fn moved_result(d: Shift, t: Option[TypeId]) -> Option[TypeId] {
+    match t { Some(x) => Some(moved_type(d, x)), None => None }
+}
+
+fn moved_pat(d: Shift, p: PatId) -> PatId {
+    PatId(index: p.index - d.old.patterns + d.now.patterns)
+}
+
+fn moved_range(r: Range, old: u32, now: u32) -> Range {
+    if r.start < old { r } else { Range(start: r.start - old + now, len: r.len) }
+}
+
+fn moved_via(d: Shift, v: Option[CodecVia]) -> Option[CodecVia] {
+    let Some(x) = v else { return None }
+    Some(CodecVia(token: moved_token(d, x.token), wire: moved_type(d, x.wire),
+        to: moved_token(d, x.to), from: moved_token(d, x.from)))
+}
+
+fn move_expr_row(d: Shift, x: Expr) -> Expr {
+    match x {
+        Literal(token: a) => Literal(token: moved_token(d, a)),
+        Name(token: a) => Name(token: moved_token(d, a)),
+        Unit(token: a) => Unit(token: moved_token(d, a)),
+        Unary(op: a, operand: b, token: c) => Unary(op: a, operand: moved_expr(d, b), token: moved_token(d, c)),
+        Binary(op: a, left: b, right: c, token: z) => Binary(
+            op: a,
+            left: moved_expr(d, b),
+            right: moved_expr(d, c),
+            token: moved_token(d, z),
+        ),
+        Call(callee: a, args: b, token: c) => Call(
+            callee: moved_expr(d, a),
+            args: moved_range(b, d.old.args, d.now.args),
+            token: moved_token(d, c),
+        ),
+        Field(base: a, name: b) => Field(base: moved_expr(d, a), name: moved_token(d, b)),
+        Index(base: a, index: b, token: c) => Index(
+            base: moved_expr(d, a),
+            index: moved_expr(d, b),
+            token: moved_token(d, c),
+        ),
+        If(condition: a, yes: b, no: c, token: z) => If(
+            condition: moved_expr(d, a),
+            yes: moved_expr(d, b),
+            no: moved_tail(d, c),
+            token: moved_token(d, z),
+        ),
+        Block(stmts: a, tail: b, token: c) => Block(
+            stmts: moved_range(a, d.old.stmts, d.now.stmts),
+            tail: moved_tail(d, b),
+            token: moved_token(d, c),
+        ),
+        Return(value: a, token: b) => Return(value: moved_tail(d, a), token: moved_token(d, b)),
+        Loop(body: a, limit: b, token: c) => Loop(body: moved_expr(d, a), limit: moved_tail(d, b), token: moved_token(d, c)),
+        While(condition: a, body: b, limit: c, token: z) => While(
+            condition: moved_expr(d, a),
+            body: moved_expr(d, b),
+            limit: moved_tail(d, c),
+            token: moved_token(d, z),
+        ),
+        For(pattern: a, iter: b, body: c, token: z) => For(
+            pattern: moved_pat(d, a),
+            iter: moved_expr(d, b),
+            body: moved_expr(d, c),
+            token: moved_token(d, z),
+        ),
+        Interval(low: a, high: b, inclusive: c, token: z) => Interval(
+            low: moved_expr(d, a),
+            high: moved_expr(d, b),
+            inclusive: c,
+            token: moved_token(d, z),
+        ),
+        Break(value: a, token: b) => Break(value: moved_tail(d, a), token: moved_token(d, b)),
+        Continue(token: a) => Continue(token: moved_token(d, a)),
+        Try(value: a, token: b) => Try(value: moved_expr(d, a), token: moved_token(d, b)),
+        TryMap(value: a, param: b, mapper: c, token: z) => TryMap(
+            value: moved_expr(d, a),
+            param: moved_token(d, b),
+            mapper: moved_expr(d, c),
+            token: moved_token(d, z),
+        ),
+        Match(subject: a, arms: b, token: c) => Match(
+            subject: moved_expr(d, a),
+            arms: moved_range(b, d.old.arms, d.now.arms),
+            token: moved_token(d, c),
+        ),
+        Elements(items: a, token: b) => Elements(items: moved_range(a, d.old.args, d.now.args), token: moved_token(d, b)),
+        Repeat(value: a, count: b, token: c) => Repeat(
+            value: moved_expr(d, a),
+            count: moved_token(d, b),
+            token: moved_token(d, c),
+        ),
+        Format(fields: a, token: b) => Format(fields: moved_range(a, d.old.args, d.now.args), token: moved_token(d, b)),
+        Tuple(items: a, token: b) => Tuple(items: moved_range(a, d.old.args, d.now.args), token: moved_token(d, b)),
+        Ascribe(value: a, ty: b, token: c) => Ascribe(
+            value: moved_expr(d, a),
+            ty: moved_type(d, b),
+            token: moved_token(d, c),
+        ),
+        Moved(mode: a, operand: b, token: c) => Moved(mode: a, operand: moved_expr(d, b), token: moved_token(d, c)),
+        Explicit(callee: a, types: b, token: c) => Explicit(
+            callee: moved_expr(d, a),
+            types: moved_range(b, d.old.type_args, d.now.type_args),
+            token: moved_token(d, c),
+        ),
+        Closure(scope: a, params: b, result: c, waits: z, noalloc: e, body: f, token: g) => Closure(
+            scope: a,
+            params: moved_range(b, d.old.params, d.now.params),
+            result: moved_result(d, c),
+            waits: z,
+            noalloc: e,
+            body: moved_expr(d, f),
+            token: moved_token(d, g),
+        ),
+        Bound(size: a, body: b, token: c) => Bound(size: moved_expr(d, a), body: moved_expr(d, b), token: moved_token(d, c)),
+        StepBound(size: a, body: b, at_most: c, token: z) => StepBound(
+            size: moved_expr(d, a),
+            body: moved_expr(d, b),
+            at_most: c,
+            token: moved_token(d, z),
+        ),
+        RegionBlock(name: a, body: b, token: c) => RegionBlock(
+            name: moved_token(d, a),
+            body: moved_expr(d, b),
+            token: moved_token(d, c),
+        ),
+        SizeOf(ty: a, token: b) => SizeOf(ty: moved_type(d, a), token: moved_token(d, b)),
+        Entered(body: a, token: b) => Entered(body: moved_expr(d, a), token: moved_token(d, b)),
+        Update(source: a, fields: b, token: c) => Update(
+            source: moved_expr(d, a),
+            fields: moved_range(b, d.old.args, d.now.args),
+            token: moved_token(d, c),
+        ),
+    }
+}
+
+fn move_pattern_row(d: Shift, x: Pattern) -> Pattern {
+    match x {
+        Wild(token: a) => Wild(token: moved_token(d, a)),
+        Bind(name: a, mutable: b) => Bind(name: moved_token(d, a), mutable: b),
+        Scalar(token: a, negative: b) => Scalar(token: moved_token(d, a), negative: b),
+        ScalarRange(low: a, high: b, low_negative: c, high_negative: z) => ScalarRange(
+            low: moved_token(d, a),
+            high: moved_token(d, b),
+            low_negative: c,
+            high_negative: z,
+        ),
+        Ctor(module: a, name: b, fields: c, rest: z) => Ctor(
+            module: moved_token(d, a),
+            name: moved_token(d, b),
+            fields: moved_range(c, d.old.pat_fields, d.now.pat_fields),
+            rest: z,
+        ),
+        Alt(items: a) => Alt(items: moved_range(a, d.old.pat_fields, d.now.pat_fields)),
+        TuplePattern(items: a, token: b) => TuplePattern(
+            items: moved_range(a, d.old.pat_fields, d.now.pat_fields),
+            token: moved_token(d, b),
+        ),
+    }
+}
+
+fn move_type_row(d: Shift, x: TypeExpr) -> TypeExpr {
+    match x {
+        Named(name: a, args: b) => Named(name: moved_token(d, a), args: moved_range(b, d.old.type_args, d.now.type_args)),
+        Qualified(module: a, name: b, args: c) => Qualified(
+            module: moved_token(d, a),
+            name: moved_token(d, b),
+            args: moved_range(c, d.old.type_args, d.now.type_args),
+        ),
+        UnitType(token: a) => UnitType(token: moved_token(d, a)),
+        Inferred(token: a) => Inferred(token: moved_token(d, a)),
+        TupleType(items: a, token: b) => TupleType(
+            items: moved_range(a, d.old.type_args, d.now.type_args),
+            token: moved_token(d, b),
+        ),
+        FnType(scope: a, params: b, result: c, waits: z, noalloc: e, token: f) => FnType(
+            scope: a,
+            params: moved_range(b, d.old.params, d.now.params),
+            result: moved_result(d, c),
+            waits: z,
+            noalloc: e,
+            token: moved_token(d, f),
+        ),
+    }
+}
+
+fn move_stmt_row(d: Shift, x: Stmt) -> Stmt {
+    match x {
+        Let(name: a, mutable: b, ty: c, last_anchor: z, value: e) => Let(
+            name: moved_token(d, a),
+            mutable: b,
+            ty: moved_result(d, c),
+            last_anchor: moved_token(d, z),
+            value: moved_expr(d, e),
+        ),
+        Eval(a) => Eval(moved_expr(d, a)),
+        Assign(op: a, target: b, value: c, token: z) => Assign(
+            op: a,
+            target: moved_expr(d, b),
+            value: moved_expr(d, c),
+            token: moved_token(d, z),
+        ),
+    }
+}
+
+fn append_exprs(mut table: ExprTable, exprs: List[Expr], spans: List[lex.Span]) {
+    let mut i = 0u64
+    while i < list.len(exprs) {
+        let _ = add_expr(mut table, exprs[i], spans[i])
+        i += 1
+        let last = list.len(table.chunks) - 1
+        let room = EXPR_CHUNK - list.len(table.chunks[last])
+        let end = if i + room < list.len(exprs) { i + room } else { list.len(exprs) }
+        list.append(mut table.chunks[last], list.slice(exprs, i, end))
+        list.append(mut table.spans[last], list.slice(spans, i, end))
+        table.len += end - i
+        i = end
+    }
+}
+
+fn replay_functions(d: Shift, unit: u32, rows: List[Function], mut functions: List[Function]) {
+    for x in rows {
+        let mut y = x
+        y.name = moved_token(d, x.name)
+        y.generics = moved_range(x.generics, d.old.generics, d.now.generics)
+        y.params = moved_range(x.params, d.old.params, d.now.params)
+        y.result = moved_result(d, x.result)
+        y.body = moved_expr(d, x.body)
+        y.outlives = moved_range(x.outlives, d.old.outlives, d.now.outlives)
+        y.unit = unit
+        list.push(mut functions, y)
+    }
+}
+
+fn replay(
+    row: ParsedUnit, now: Bases, unit: u32, start: u32, mut p: Parser,
+    mut functions: List[Function], mut clones: List[Function], mut constants: List[Constant], mut items: Items,
+) {
+    let d = Shift(old: row.base, now: now)
+    p.at += list.len(row.tokens)
+    let aligned = row.base == now
+    if aligned && start == row.start {
+        append_exprs(mut p.exprs, row.exprs, row.spans)
+    } else {
+        for i in 0u64 .. list.len(row.exprs) {
+            let span = row.spans[i]
+            let e = if aligned { row.exprs[i] } else { move_expr_row(d, row.exprs[i]) }
+            let _ = add_expr(mut p.exprs, e, lex.Span(start: span.start - row.start + start, len: span.len))
+        }
+    }
+    if aligned {
+        list.append(mut p.stmts, row.stmts)
+        list.append(mut p.args, row.args)
+        list.append(mut p.generics, row.generics)
+        list.append(mut p.params, row.params)
+        list.append(mut p.fields, row.fields)
+        list.append(mut p.types, row.types)
+        list.append(mut p.type_args, row.type_args)
+        list.append(mut p.variants, row.variants)
+        list.append(mut p.patterns, row.patterns)
+        list.append(mut p.pat_fields, row.pat_fields)
+        list.append(mut p.arms, row.arms)
+        list.append(mut p.outlives, row.outlives)
+    } else {
+        for x in row.stmts {
+            list.push(mut p.stmts, move_stmt_row(d, x))
+        }
+        for x in row.args {
+            let mut y = x
+            y.label = moved_token(d, x.label)
+            y.value = moved_expr(d, x.value)
+            list.push(mut p.args, y)
+        }
+        for x in row.generics {
+            let mut y = x
+            y.name = moved_token(d, x.name)
+            y.bounds = moved_range(x.bounds, d.old.type_args, d.now.type_args)
+            list.push(mut p.generics, y)
+        }
+        for x in row.params {
+            let mut y = x
+            y.name = moved_token(d, x.name)
+            y.ty = moved_type(d, x.ty)
+            list.push(mut p.params, y)
+        }
+        for x in row.fields {
+            let mut y = x
+            y.name = moved_token(d, x.name)
+            y.ty = moved_type(d, x.ty)
+            y.wire = moved_token(d, x.wire)
+            y.default_value = moved_token(d, x.default_value)
+            list.push(mut p.fields, y)
+        }
+        for x in row.types {
+            list.push(mut p.types, move_type_row(d, x))
+        }
+        for x in row.type_args {
+            list.push(mut p.type_args, moved_type(d, x))
+        }
+        for x in row.variants {
+            let mut y = x
+            y.name = moved_token(d, x.name)
+            y.fields = moved_range(x.fields, d.old.fields, d.now.fields)
+            y.wire = moved_token(d, x.wire)
+            y.previous = moved_token(d, x.previous)
+            y.removed = moved_token(d, x.removed)
+            list.push(mut p.variants, y)
+        }
+        for x in row.patterns {
+            list.push(mut p.patterns, move_pattern_row(d, x))
+        }
+        for x in row.pat_fields {
+            let mut y = x
+            y.label = moved_token(d, x.label)
+            y.pattern = moved_pat(d, x.pattern)
+            list.push(mut p.pat_fields, y)
+        }
+        for x in row.arms {
+            let mut y = x
+            y.pattern = moved_pat(d, x.pattern)
+            y.guard = moved_tail(d, x.guard)
+            y.body = moved_expr(d, x.body)
+            list.push(mut p.arms, y)
+        }
+        for x in row.outlives {
+            list.push(mut p.outlives, (moved_token(d, x.0), moved_token(d, x.1)))
+        }
+    }
+    replay_functions(d, unit, row.functions, mut functions)
+    replay_functions(d, unit, row.clones, mut clones)
+    for x in row.constants {
+        let mut y = x
+        y.name = moved_token(d, x.name)
+        y.ty = moved_type(d, x.ty)
+        y.value = moved_expr(d, x.value)
+        y.unit = unit
+        list.push(mut constants, y)
+    }
+    for x in row.records {
+        let mut y = x
+        y.grant_bytes = moved_token(d, x.grant_bytes)
+        y.name = moved_token(d, x.name)
+        y.generics = moved_range(x.generics, d.old.generics, d.now.generics)
+        y.fields = moved_range(x.fields, d.old.fields, d.now.fields)
+        y.unit = unit
+        y.plain = moved_token(d, x.plain)
+        y.bounds = moved_range(x.bounds, d.old.type_args, d.now.type_args)
+        y.compact = moved_token(d, x.compact)
+        y.via = moved_via(d, x.via)
+        y.validate = moved_token(d, x.validate)
+        if let Some(f) = x.finalizer {
+            y.finalizer = Some(Finalizer(name: moved_token(d, f.name), noalloc: f.noalloc, body: moved_expr(d, f.body)))
+        }
+        list.push(mut items.records, y)
+    }
+    for x in row.sums {
+        let mut y = x
+        y.previous = moved_result(d, x.previous)
+        y.untagged = moved_token(d, x.untagged)
+        y.name = moved_token(d, x.name)
+        y.generics = moved_range(x.generics, d.old.generics, d.now.generics)
+        y.variants = moved_range(x.variants, d.old.variants, d.now.variants)
+        y.unit = unit
+        y.plain = moved_token(d, x.plain)
+        y.bounds = moved_range(x.bounds, d.old.type_args, d.now.type_args)
+        y.compact = moved_token(d, x.compact)
+        y.via = moved_via(d, x.via)
+        list.push(mut items.sums, y)
+    }
+    for x in row.aliases {
+        let mut y = x
+        y.name = moved_token(d, x.name)
+        y.generics = moved_range(x.generics, d.old.generics, d.now.generics)
+        y.ty = moved_type(d, x.ty)
+        y.unit = unit
+        list.push(mut items.aliases, y)
+    }
 }

@@ -1679,3 +1679,127 @@ fn resident_references_never_publish_failed_bytes_or_execution_metadata() -> Res
     assert(back.body == cold.body && rs.code.work.rewritten == 0)
     Ok(())
 }
+
+fn equal_read(warm: source.syntax.Module, fresh: source.syntax.Module) {
+    assert(warm.source == fresh.source && warm.tokens == fresh.tokens)
+    assert(warm.staged == fresh.staged && list.len(warm.units) == list.len(fresh.units))
+    for i in 0u64 .. list.len(warm.units) {
+        let a = view warm.units[i]
+        let b = view fresh.units[i]
+        assert(a.name == b.name && a.module == b.module && a.package == b.package)
+        assert(a.start == b.start && a.len == b.len)
+    }
+    assert(warm.functions == fresh.functions && warm.clones == fresh.clones && warm.constants == fresh.constants)
+    assert(warm.records == fresh.records && warm.sums == fresh.sums && warm.aliases == fresh.aliases)
+    assert(warm.generics == fresh.generics && warm.params == fresh.params && warm.outlives == fresh.outlives)
+    assert(warm.fields == fresh.fields && warm.variants == fresh.variants)
+    assert(warm.types == fresh.types && warm.type_args == fresh.type_args)
+    assert(warm.exprs.chunks == fresh.exprs.chunks && warm.exprs.spans == fresh.exprs.spans)
+    assert(warm.stmts == fresh.stmts && warm.args == fresh.args && warm.arms == fresh.arms)
+    assert(warm.patterns == fresh.patterns && warm.pat_fields == fresh.pat_fields)
+}
+
+fn read_revision(mut prior: check.SourceReads, units: List[(String, String)]) -> u64 {
+    let mut names: List[String] = list.new()
+    let mut ends: List[u64] = list.new()
+    let mut raw: Bytes = list.new()
+    for u in units {
+        list.push(mut names, clone(u.0))
+        list.append(mut raw, string.as_bytes(u.1))
+        list.push(mut ends, list.len(raw))
+    }
+    let mut next = check.source_reads(true)
+    let Ok(take m) = check.read_resident(take raw, names, ends, 1048576, prior, mut next) else {
+        fail("read refused")
+    }
+    equal_read(m, inc_read_units(units))
+    check.commit_reads(mut prior, take next)
+    list.len(m.units) - check.reused_units(prior)
+}
+
+@test
+fn parsed_units_preserve_every_row_across_shifted_input_and_split_modules() -> Result[(), ()] {
+    let head = "type T = List[u64]\nfn first() -> u64 { 7 }\n"
+    let extra = "type A { x: T }\nfn second(v: T) { let a = A(x: v) }\n"
+    let body =
+        #|type Pair[T: plain]: key { a: T, b: T }
+        #|type Choice = Yes(Pair[u64]) | No
+        #|pub const BASE: u64 = 20
+        #|pub fn pick(x: Choice) -> u64 {
+        #|    let read = fn(p: Pair[u64]) -> u64 { p.a + p.b }
+        #|    match x { Yes(p) => read(p), No => BASE }
+        #|}
+        #|
+    let mut prior = check.source_reads(true)
+    let base: List[(String, String)] = [("a", clone(head)), ("a", clone(body))]
+    assert(read_revision(mut prior, base) > 2)
+    assert(read_revision(mut prior, base) == 0)
+    assert(read_revision(mut prior, [("a", swap(head, "7", "8")), ("a", clone(body))]) == 1)
+    assert(read_revision(mut prior, [("a", "\n\n\(head)\(extra)"), ("a", clone(body))]) == 1)
+    assert(read_revision(mut prior, [("b", clone(head)), ("a", clone(body))]) == 1)
+    assert(read_revision(mut prior, base) == 1)
+    assert(read_revision(mut prior, [("a", clone(body)), ("a", clone(head))]) == 2)
+    assert(read_revision(mut prior, base) == 2)
+    assert(read_revision(mut prior, [("a", "\(head)\(extra)"), ("a", clone(body))]) == 1)
+    assert(read_revision(mut prior, [("a", clone(head)), ("a", "\(extra)\(body)")]) == 2)
+    let lib = "fn join() { let s = string.join([], \"\") }\n"
+    assert(read_revision(mut prior, [("a", clone(head)), ("a", clone(lib))]) > 1)
+    assert(read_revision(mut prior, [("a", clone(head)), ("a", clone(lib))]) == 0)
+    assert(read_revision(mut prior, base) > 1)
+    Ok(())
+}
+
+@test
+fn resident_reads_publish_only_after_success_and_preserve_fault_order() -> Result[(), ()] {
+    let entry = "pub fn main() -> i64 { lib.answer() }\n"
+    let lib = "pub fn answer() -> i64 { 42 }\n"
+    let units: List[(String, String)] = [("lib", clone(lib)), ("main", clone(entry))]
+    let mut rs = main.resident_session()
+    let good = inc_call_source(mut rs, "native", units)
+    assert(good.status == 0 && check.reused_units(rs.sources) == 0)
+    let again = inc_call_source(mut rs, "native", units)
+    let all = check.reused_units(rs.sources)
+    assert(again.body == good.body && all == list.len(inc_read_units(units).units))
+    let cases: List[List[(String, String)]] = [
+        [("lib", "fn (\n"), ("main", "fn f() { \"\n")],
+        [("lib", clone(lib)), ("main", "fn f() { \"\n")],
+        [("lib", clone(lib)), ("main", "fn (\n")],
+        [("lib", "\n\npub fn answer() -> bool { true }\n"), ("main", clone(entry))],
+        [("lib", clone(lib)), ("main", "fn other() {}\n")],
+    ]
+    for bad in cases {
+        let mut fresh = main.resident_session()
+        let expected = inc_call_source(mut fresh, "native", bad)
+        let actual = inc_call_source(mut rs, "native", bad)
+        assert(actual.status != 0 && expected.status == actual.status && expected.body == actual.body)
+        assert(check.reused_units(rs.sources) == all)
+        let repaired = inc_call_source(mut rs, "native", units)
+        assert(repaired.status == 0 && repaired.body == good.body && check.reused_units(rs.sources) == all)
+    }
+    Ok(())
+}
+
+@test
+fn parsed_source_hits_still_authenticate_the_supplied_shell_and_descriptor() -> Result[(), ()] {
+    let src = "fn main() -> i64 { 42 }\n"
+    let mut rs = main.resident_session()
+    let baseline = standalone_revision(mut rs, src)
+    assert(baseline.status == 0)
+    let (args, piece) = inc_source_payload([("main", clone(src))])
+    for change_shell in [false, true] {
+        let mut shell = st_make_shell(member.X86_64Linux, 8192, true)
+        let Some(original) = standalone_pin(shell).shell_digest else { return Error(()) }
+        let mut digest = clone(original)
+        if change_shell { shell[0] = 0 } else { digest[0] = digest[0] ^ 1u8 }
+        let size = list.len(shell)
+        list.append(mut shell, piece)
+        let header = "request standalone \(list.len(shell)) --shell \(size) --descriptor \(digest:x)\(args)"
+        let mut fresh = main.resident_session()
+        let expected = main.handle_request(mut fresh, header, clone(shell))
+        let refused = main.handle_request(mut rs, header, take shell)
+        assert(refused.status == 70 && refused.status == expected.status && refused.body == expected.body)
+        let good = standalone_revision(mut rs, src)
+        assert(good.status == 0 && good.body == baseline.body && check.reused_units(rs.sources) > 0)
+    }
+    Ok(())
+}
