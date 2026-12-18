@@ -1,9 +1,7 @@
 use super::*;
-use std::fmt::Write as _;
 use std::sync::Arc;
 
-#[test]
-fn concurrent_pack_readers_share_one_decoded_chunk() {
+fn compressed_leaf(fixture: &Fixture) -> Vec<u8> {
     let fixture = Fixture::leaf();
     let pair = fixture.recipe.bodies[0];
     let body = &fixture.objects[&ObjectKey {
@@ -16,7 +14,12 @@ fn concurrent_pack_readers_share_one_decoded_chunk() {
     }];
     let mut builder = hirsel_core_ir::normal::PackedClosureBuilder::default();
     builder.add_body(pair.body.hash, body, annex).unwrap();
-    let compressed = packed::compress_pack(&builder.encode()).unwrap();
+    packed::compress_pack(&builder.encode()).unwrap()
+}
+
+#[test]
+fn concurrent_pack_readers_share_one_decoded_chunk() {
+    let compressed = compressed_leaf(&Fixture::leaf());
     let kind = ObjectKind::Body;
     let hash = kind.hash(&compressed);
     let len = compressed.len() as u64;
@@ -48,17 +51,11 @@ fn concurrent_pack_readers_share_one_decoded_chunk() {
 fn dev_request_keeps_verified_bytes_not_decoded_packs_between_phases() {
     let fixture = Fixture::leaf();
     let pair = fixture.recipe.bodies[0];
-    let body = &fixture.objects[&ObjectKey {
-        kind: ObjectKind::Body,
-        hash: pair.body.hash,
-    }];
     let annex = &fixture.objects[&ObjectKey {
         kind: ObjectKind::Annex,
         hash: pair.annex.hash,
     }];
-    let mut builder = hirsel_core_ir::normal::PackedClosureBuilder::default();
-    builder.add_body(pair.body.hash, body, annex).unwrap();
-    let compressed = packed::compress_pack(&builder.encode()).unwrap();
+    let compressed = compressed_leaf(&fixture);
     let dir = tempfile::tempdir().unwrap();
     let store = CodeStore::new(dir.path());
     let kind = ObjectKind::Body;
@@ -97,18 +94,7 @@ fn dev_request_keeps_verified_bytes_not_decoded_packs_between_phases() {
 #[test]
 fn retained_serve_entry_releases_its_wire_debit() {
     let mut fixture = Fixture::leaf();
-    let pair = fixture.recipe.bodies[0];
-    let body = &fixture.objects[&ObjectKey {
-        kind: ObjectKind::Body,
-        hash: pair.body.hash,
-    }];
-    let annex = &fixture.objects[&ObjectKey {
-        kind: ObjectKind::Annex,
-        hash: pair.annex.hash,
-    }];
-    let mut builder = hirsel_core_ir::normal::PackedClosureBuilder::default();
-    builder.add_body(pair.body.hash, body, annex).unwrap();
-    let compressed = packed::compress_pack(&builder.encode()).unwrap();
+    let compressed = compressed_leaf(&fixture);
 
     let retained_bytes = |fixture: &Fixture| {
         let limits = crate::code_admission::limits::control_limits();
@@ -150,94 +136,19 @@ fn retained_serve_entry_releases_its_wire_debit() {
     let pack = fixture.object(ObjectKind::Body, compressed);
     fixture.recipe.packs.push(pack);
     fixture.recipe.bodies[0].pack = Some(0);
-    assert_eq!(retained_bytes(&fixture), loose);
+    StreamLaw::new(ChainKind::Retained).measure(&[loose as u64, retained_bytes(&fixture) as u64]);
 }
 
 #[test]
 fn streaming_verify_bounds_live_decoded_bytes_and_formats_rich_limit_context() {
     publication::debit_limits();
-    let mut type_defs = String::from("type t0 = own \"app@1/main/T0\" { v: u64 }\n");
-    for i in 1..48 {
-        writeln!(
-            type_defs,
-            "type t{i} = own \"app@1/main/T{i}\" {{ inner: t{} }}",
-            i - 1
-        )
-        .unwrap();
-    }
-    let mut fixture = Fixture::new("entry");
-    let count = 40usize;
-    let mut prev_addr = None;
-    let mut one_body_bytes = 0usize;
-    for i in (0..count).rev() {
-        let name = if i == 0 {
-            "entry".to_owned()
-        } else {
-            format!("step_{i}")
-        };
-        let mut src = format!(
-            "core v1\n{type_defs}sig g0 = () -> ()\ninst n0 = app@1/main/{name} [t47] []\n"
-        );
-        let slots = if prev_addr.is_some() {
-            writeln!(src, "inst n1 = app@1/main/step_{} [t47] []", i + 1).unwrap();
-            writeln!(src, "fn f0 = n0 g0 {{\nb0:\n  call f1 g0 ()\n  return\n}}").unwrap();
-            writeln!(src, "fn f1 = n1 g0 extern").unwrap();
-            vec![Binding::External(prev_addr.unwrap())]
-        } else {
-            writeln!(src, "fn f0 = n0 g0 {{\nb0:\n  return\n}}").unwrap();
-            vec![]
-        };
-        let module = hirsel_core_ir::text::parse(&src).unwrap();
-        let sources = hirsel_core_ir::source::SourceMap::default();
-        let (encoded, mut annex) =
-            hirsel_core_ir::normal::encode_with_annex(&module, FuncId(0), &sources.positions());
-        if i == 0 {
-            annex.1 = Some(Vec::new());
-            annex.2 = Some(vec![0, 0, 0, 0, 1, 6]);
-            fixture.recipe.exports[0].identity = hirsel_core_ir::normal::decode(
-                &encoded.bytes,
-                &hirsel_core_ir::decode::DecodeBudget::fixture().debit(),
-            )
-            .unwrap()
-            .identity(
-                FuncId(0),
-                &hirsel_core_ir::decode::DecodeBudget::fixture().debit(),
-            )
-            .unwrap();
-            fixture.recipe.exports[0].signature = hirsel_core_ir::normal::decode(
-                &encoded.bytes,
-                &hirsel_core_ir::decode::DecodeBudget::fixture().debit(),
-            )
-            .unwrap()
-            .signature(
-                FuncId(0),
-                &hirsel_core_ir::decode::DecodeBudget::fixture().debit(),
-            )
-            .unwrap();
-            fixture.recipe.launch.exit_status = false;
-        }
-        if one_body_bytes == 0 {
-            let probe =
-                hirsel_core_ir::decode::DecodeBudget::new(hirsel_core_ir::decode::DecodeLimits {
-                    bytes: usize::MAX,
-                    members: usize::MAX,
-                    slots: usize::MAX,
-                    depth: usize::MAX,
-                    deadline: None,
-                });
-            let debit = probe.debit();
-            let decoded = hirsel_core_ir::normal::decode(&encoded.bytes, &debit).unwrap();
-            let _ = Annex::decode(&annex.encode(), &decoded.module, &debit).unwrap();
-            one_body_bytes = probe.peak_bytes();
-        }
-        let body_ref = fixture.object(ObjectKind::Body, encoded.bytes);
-        let annex_ref = fixture.object(ObjectKind::Annex, annex.encode());
-        let pair = BodyRef::loose(body_ref, annex_ref);
-        fixture.recipe.bodies.push(pair);
-        prev_addr = Some(fixture.group(&[(pair, slots)], 0));
-    }
-    fixture.recipe.exports[0].address = prev_addr.unwrap();
-    fixture.recipe.bodies.sort_by_key(|row| row.body.hash);
+    let Chain {
+        fixture,
+        one_body_bytes,
+        law,
+        ..
+    } = chain(ChainKind::Loose);
+    let count = 40;
 
     let streaming_cap = one_body_bytes * 12;
     assert!(
@@ -268,15 +179,10 @@ fn streaming_verify_bounds_live_decoded_bytes_and_formats_rich_limit_context() {
         .err()
         .expect("sub-single-body budget must refuse");
     let rendered = err.to_string();
-    assert!(
-        rendered.contains("Limit(DecodeBytes")
-            && rendered.contains(&format!("recipe={root}"))
-            && rendered.contains("object_kind=")
-            && rendered.contains("hash=")
-            && rendered.contains("used=")
-            && rendered.contains(&format!("limit={}", too_tight.decoded_bytes)),
-        "expected full C7 Limit context, got: {rendered}"
-    );
+    let mut observation = (too_tight.decoded_bytes as u64).to_le_bytes().to_vec();
+    observation.extend(root.0);
+    observation.extend(rendered.as_bytes());
+    law.check(&observation);
 }
 
 #[test]
@@ -296,7 +202,7 @@ fn an_edited_member_reencodes_only_its_pack_chunk() {
         .expect("a shared chunk");
     let (after, assignment) = pack_body_bytes(&store, items(edited)).unwrap();
     let kept = after.iter().filter(|pack| before.contains(pack)).count();
-    assert_eq!((after.len(), kept), (before.len(), before.len() - 1));
+    let mut measurements = vec![before.len() as u64, after.len() as u64, kept as u64];
 
     let durable = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
@@ -330,16 +236,15 @@ fn an_edited_member_reencodes_only_its_pack_chunk() {
         )
         .unwrap();
         assert_eq!(rebuilt, [current[edited].0]);
-        assert!(crate::meter::trace::work("recipe neighbours unpacked") > 0);
         let encoded = crate::meter::trace::work("recipe packs encoded");
         let probes = crate::meter::trace::work("recipe pack payload probes");
         let neighbours = crate::meter::trace::work("recipe neighbours unpacked");
-        assert_eq!(probes, neighbours + 1);
-        assert!(probes < current.len() as u64);
+        measurements.extend([encoded, probes, neighbours, current.len() as u64]);
         crate::meter::trace::finish();
         drop(request);
-        assert_eq!((&warm, &warm_assignment, encoded), (&after, &assignment, 1));
+        assert_eq!((&warm, &warm_assignment), (&after, &assignment));
     }
+    StreamLaw::new(ChainKind::Edited).measure(&measurements);
 }
 
 #[test]
@@ -347,112 +252,20 @@ fn resident_admission_replays_unchanged_packs_and_keeps_durable_refusals() {
     use crate::code_admission::DevFrames;
     use crate::code_admission::packed::{PackItem, pack_body_bytes};
     use crate::meter::trace;
-    use hirsel_core_ir::address::{Group, Member};
+    use hirsel_core_ir::address::Group;
     use hirsel_core_ir::release_recipe::InlineGroup;
     use hirsel_core_ir::{StaticValue, static_data};
 
-    let mut recipe = Fixture::new("entry").recipe;
-    let mut items: Vec<PackItem> = Vec::new();
-    let mut next = None;
-    let mut entry = None;
-    let mut leaf = None;
-    let mut constant = None;
-    let claim_of = |module: &hirsel_core_ir::Module, value: &StaticValue| {
-        let hirsel_core_ir::Static::Computed { ty, .. } = &module.statics[0] else {
-            unreachable!("the leaf's first static is its constant")
-        };
-        let recipes = hirsel_core_layout::compute(&module.types).unwrap();
-        let closure = static_data::value_closure(module, ty).unwrap();
-        static_data::value_hash(closure, ty, value, &module.types, &recipes)
-    };
-    for i in (0..40).rev() {
-        let is_leaf = next.is_none();
-        let name = if i == 0 {
-            "entry".to_owned()
-        } else {
-            format!("step_{i}")
-        };
-        let mut src = format!("core v1\nsig g0 = () -> ()\ninst n0 = app@1/main/{name} [] []\n");
-        let slots = if let Some(next) = next {
-            writeln!(src, "inst n1 = app@1/main/step_{} [] []", i + 1).unwrap();
-            writeln!(src, "fn f0 = n0 g0 {{\nb0:\n  call f1 g0 ()\n  return\n}}").unwrap();
-            writeln!(src, "fn f1 = n1 g0 extern").unwrap();
-            vec![Binding::External(next)]
-        } else {
-            src = src.replacen(
-                "core v1\n",
-                "core v1\nstatic d0 = computed u64 app@1/main/limit\n",
-                1,
-            );
-            writeln!(
-                src,
-                "fn f0 = n0 g0 {{\nb0:\n  v0: ptr(static d0) = static d0\n  return\n}}"
-            )
-            .unwrap();
-            vec![]
-        };
-        let module = hirsel_core_ir::text::parse(&src).unwrap();
-        let slots = if is_leaf {
-            let claim = claim_of(&module, &StaticValue::Bits(5));
-            constant = Some(claim);
-            vec![Binding::Value(claim)]
-        } else {
-            slots
-        };
-        let sources = hirsel_core_ir::source::SourceMap::default();
-        let (encoded, mut annex) =
-            hirsel_core_ir::normal::encode_with_annex(&module, FuncId(0), &sources.positions());
-        if i == 0 {
-            annex.1 = Some(Vec::new());
-            annex.2 = Some(vec![0, 0, 0, 0, 1, 6]);
-            let mut decoded = hirsel_core_ir::normal::decode(
-                &encoded.bytes,
-                &hirsel_core_ir::decode::DecodeBudget::fixture().debit(),
-            )
-            .unwrap();
-            recipe.exports[0].identity = decoded
-                .identity(
-                    FuncId(0),
-                    &hirsel_core_ir::decode::DecodeBudget::fixture().debit(),
-                )
-                .unwrap();
-            recipe.exports[0].signature = decoded
-                .signature(
-                    FuncId(0),
-                    &hirsel_core_ir::decode::DecodeBudget::fixture().debit(),
-                )
-                .unwrap();
-            recipe.launch.exit_status = false;
-            entry = Some(ObjectKind::Body.hash(&encoded.bytes));
-        }
-        let annex = annex.encode();
-        let body = ObjectRef {
-            hash: ObjectKind::Body.hash(&encoded.bytes),
-            len: encoded.bytes.len() as u64,
-        };
-        if is_leaf {
-            leaf = Some(body.hash);
-        }
-        let annex_ref = ObjectRef {
-            hash: ObjectKind::Annex.hash(&annex),
-            len: annex.len() as u64,
-        };
-        let group = Group {
-            members: vec![Member {
-                body: body.hash,
-                slots,
-            }],
-        };
-        let inline = InlineGroup::from_group(Group::hash(&group.encode()), &group).unwrap();
-        next = Some(Group::member_address(inline.hash, 0));
-        recipe.inline_groups.push(inline);
-        recipe.bodies.push(BodyRef::loose(body, annex_ref));
-        items.push((body, annex_ref, encoded.bytes.into(), annex.into()));
-    }
-    recipe.exports[0].address = next.unwrap();
-    recipe.inline_groups.sort_by_key(|g| g.hash);
-    recipe.bodies.sort_by_key(|b| b.body.hash);
-    items.sort_by_key(|item| item.0.hash);
+    let Chain {
+        fixture,
+        mut items,
+        entry,
+        leaf,
+        constant,
+        law,
+        ..
+    } = chain(ChainKind::Resident);
+    let mut recipe = fixture.recipe;
 
     let dir = tempfile::tempdir().unwrap();
     let store = CodeStore::new(dir.path());
@@ -501,7 +314,8 @@ fn resident_admission_replays_unchanged_packs_and_keeps_durable_refusals() {
             .map_err(|e| format!("{e:?}"))
     };
     let mut frames = DevFrames::default();
-    let mut resident = |root| {
+    let mut observations = Vec::new();
+    let mut resident = |root, measure: bool| {
         trace::begin();
         let verdict = frames
             .admit(compiler.get(), &store, root)
@@ -514,19 +328,22 @@ fn resident_admission_replays_unchanged_packs_and_keeps_durable_refusals() {
             "admission constant pairs replayed",
         ]
         .map(trace::work);
-        (verdict, work)
+        if measure {
+            observations.extend(work.into_iter().flat_map(u64::to_le_bytes));
+        }
+        verdict
     };
 
-    assert_eq!(resident(root), (Ok(40), [0, 4, 0, 0]));
-    assert_eq!(resident(root), (Ok(40), [4, 0, 0, 1]));
+    assert_eq!(resident(root, true), Ok(40));
+    assert_eq!(resident(root, true), Ok(40));
 
     let mut tampered = recipe.clone();
     tampered.bodies[0].annex.hash.0[0] ^= 1;
     let tampered = put(&tampered);
     let refusal = cold(tampered);
     assert!(refusal.is_err());
-    assert_eq!(resident(tampered).0, refusal);
-    assert_eq!(resident(root), (Ok(40), [4, 0, 0, 1]));
+    assert_eq!(resident(tampered, false), refusal);
+    assert_eq!(resident(root, true), Ok(40));
 
     // The entry's slot skips a hop to bind the next member's callee: resident
     // admission, holding every body's identity ids, refuses it as cold does.
@@ -572,8 +389,8 @@ fn resident_admission_replays_unchanged_packs_and_keeps_durable_refusals() {
             .is_err_and(|e| e.contains("slot identity differs")),
         "{refusal:?}"
     );
-    assert_eq!(resident(misbound).0, refusal);
-    assert_eq!(resident(root), (Ok(40), [4, 0, 0, 1]));
+    assert_eq!(resident(misbound, false), refusal);
+    assert_eq!(resident(root, true), Ok(40));
 
     let entry_pack = recipe
         .bodies
@@ -611,29 +428,28 @@ fn resident_admission_replays_unchanged_packs_and_keeps_durable_refusals() {
     let wrong_member = put(&edit);
     let refusal = cold(wrong_member);
     assert!(refusal.is_err());
-    assert_eq!(resident(wrong_member).0, refusal);
-    let work = [3, 1, 9, 1];
+    assert_eq!(resident(wrong_member, false), refusal);
     edit.bodies[index].annex = annex_ref;
     let edited_root = put(&edit);
     assert_eq!(cold(edited_root), Ok(40));
-    assert_eq!(resident(edited_root), (Ok(40), work));
-    assert_eq!(resident(root), (Ok(40), work));
+    assert_eq!(resident(edited_root, true), Ok(40));
+    assert_eq!(resident(root, true), Ok(40));
 
     let mut rebound = recipe.clone();
     rebound.values = vec![value_object(&StaticValue::Bits(6))];
     let rebound = put(&rebound);
     let refusal = cold(rebound);
     assert!(refusal.is_err());
-    assert_eq!(resident(rebound), (refusal, [4, 0, 0, 0]));
-    assert_eq!(resident(root), (Ok(40), [4, 0, 0, 1]));
+    assert_eq!(resident(rebound, true), refusal);
+    assert_eq!(resident(root, true), Ok(40));
     compiler.set(hirsel_core_ids::CompilerIdentity::new(
         ContentHash::of_bytes(b"another compiler"),
     ));
     assert_eq!(cold(root), Ok(40));
-    assert_eq!(resident(root), (Ok(40), [0, 4, 0, 0]));
+    assert_eq!(resident(root, true), Ok(40));
     compiler.set(COMPILER);
-    assert_eq!(resident(root), (Ok(40), [0, 4, 0, 0]));
-    assert_eq!(resident(root), (Ok(40), [4, 0, 0, 1]));
+    assert_eq!(resident(root, true), Ok(40));
+    assert_eq!(resident(root, true), Ok(40));
 
     let entry = recipe
         .bodies
@@ -651,7 +467,8 @@ fn resident_admission_replays_unchanged_packs_and_keeps_durable_refusals() {
     std::fs::write(&path, bytes).unwrap();
     let refusal = cold(root);
     assert_eq!(refusal, Err(format!("{:?}", AdmissionError::Hash(pack))));
-    assert_eq!(resident(root).0, refusal);
+    assert_eq!(resident(root, false), refusal);
+    law.check(&observations);
 }
 
 #[test]
@@ -705,124 +522,30 @@ fn packed_closure_and_inline_groups_collapse_objects_and_bytes_with_exact_refusa
     use hirsel_core_ir::normal::PackedClosureBuilder;
     use hirsel_core_ir::release_recipe::InlineGroup;
 
-    let mut type_defs = String::from("type t0 = own \"app@1/main/T0\" { v: u64 }\n");
-    for i in 1..48 {
-        writeln!(
-            type_defs,
-            "type t{i} = own \"app@1/main/T{i}\" {{ inner: t{} }}",
-            i - 1
-        )
-        .unwrap();
-    }
-    let count = 40usize;
-    let mut recipe = Fixture::new("entry").recipe;
-    let mut prev_addr = None;
-    let mut one_body_bytes = 0usize;
-    let mut loose_body_annex_bytes = 0usize;
-    let mut total_loose_bytes = 0usize;
-    let mut to_pack = Vec::new();
-
-    for i in (0..count).rev() {
-        let name = if i == 0 {
-            "entry".to_owned()
-        } else {
-            format!("step_{i}")
-        };
-        let mut src = format!(
-            "core v1\n{type_defs}sig g0 = () -> ()\ninst n0 = app@1/main/{name} [t47] []\n"
-        );
-        let slots = if let Some(next) = prev_addr {
-            writeln!(src, "inst n1 = app@1/main/step_{} [t47] []", i + 1).unwrap();
-            writeln!(src, "fn f0 = n0 g0 {{\nb0:\n  call f1 g0 ()\n  return\n}}").unwrap();
-            writeln!(src, "fn f1 = n1 g0 extern").unwrap();
-            vec![Binding::External(next)]
-        } else {
-            writeln!(src, "fn f0 = n0 g0 {{\nb0:\n  return\n}}").unwrap();
-            vec![]
-        };
-        let module = hirsel_core_ir::text::parse(&src).unwrap();
-        let sources = hirsel_core_ir::source::SourceMap::default();
-        let (encoded, mut annex) =
-            hirsel_core_ir::normal::encode_with_annex(&module, FuncId(0), &sources.positions());
-        if i == 0 {
-            annex.1 = Some(Vec::new());
-            annex.2 = Some(vec![0, 0, 0, 0, 1, 6]);
-            let mut decoded = hirsel_core_ir::normal::decode(
-                &encoded.bytes,
-                &hirsel_core_ir::decode::DecodeBudget::fixture().debit(),
-            )
-            .unwrap();
-            recipe.exports[0].identity = decoded
-                .identity(
-                    FuncId(0),
-                    &hirsel_core_ir::decode::DecodeBudget::fixture().debit(),
-                )
-                .unwrap();
-            recipe.exports[0].signature = decoded
-                .signature(
-                    FuncId(0),
-                    &hirsel_core_ir::decode::DecodeBudget::fixture().debit(),
-                )
-                .unwrap();
-            recipe.launch.exit_status = false;
-        }
-        let annex_bytes = annex.encode();
-        if one_body_bytes == 0 {
-            let probe =
-                hirsel_core_ir::decode::DecodeBudget::new(hirsel_core_ir::decode::DecodeLimits {
-                    bytes: usize::MAX,
-                    members: usize::MAX,
-                    slots: usize::MAX,
-                    depth: usize::MAX,
-                    deadline: None,
-                });
-            let debit = probe.debit();
-            let decoded = hirsel_core_ir::normal::decode(&encoded.bytes, &debit).unwrap();
-            let _ = Annex::decode(&annex_bytes, &decoded.module, &debit).unwrap();
-            one_body_bytes = probe.peak_bytes();
-        }
-        let body_hash = ObjectKind::Body.hash(&encoded.bytes);
-        let body_ref = ObjectRef {
-            hash: body_hash,
-            len: encoded.bytes.len() as u64,
-        };
-        let annex_ref = ObjectRef {
-            hash: ObjectKind::Annex.hash(&annex_bytes),
-            len: annex_bytes.len() as u64,
-        };
-        let group = Group {
-            members: vec![Member {
-                body: body_hash,
-                slots,
-            }],
-        };
-        let group_bytes = group.encode();
-        loose_body_annex_bytes += encoded.bytes.len() + annex_bytes.len();
-        total_loose_bytes += encoded.bytes.len() + annex_bytes.len() + group_bytes.len();
-        let inline = InlineGroup::from_group(Group::hash(&group_bytes), &group).unwrap();
-        prev_addr = Some(Group::member_address(inline.hash, 0));
-        recipe.inline_groups.push(inline);
-        recipe.bodies.push(BodyRef::loose(body_ref, annex_ref));
-        to_pack.push((
-            body_ref,
-            annex_ref,
-            encoded.bytes.into(),
-            annex_bytes.into(),
-        ));
-    }
-    recipe.exports[0].address = prev_addr.unwrap();
-    recipe.inline_groups.sort_by_key(|g| g.hash);
-    recipe.bodies.sort_by_key(|b| b.body.hash);
-
+    let Chain {
+        fixture,
+        items: mut to_pack,
+        one_body_bytes,
+        law,
+        ..
+    } = chain(ChainKind::Packed);
+    let count = 40;
+    let loose_body_annex_bytes: usize = to_pack
+        .iter()
+        .map(|(_, _, body, annex)| body.len() + annex.len())
+        .sum();
+    let total_loose_bytes = loose_body_annex_bytes
+        + fixture
+            .recipe
+            .inline_groups
+            .iter()
+            .map(|g| g.to_group().encode().len())
+            .sum::<usize>();
+    let mut recipe = fixture.recipe;
     let store_dir = tempfile::tempdir().unwrap();
     let store = CodeStore::new(store_dir.path());
     let (packs, assigned) =
         crate::code_admission::packed::pack_body_bytes(&store, to_pack.clone()).unwrap();
-    assert!(
-        !packs.is_empty() && packs.len() <= 4,
-        "40-body closure collapses into a handful of pack chunks (got {})",
-        packs.len()
-    );
     assert!(recipe.groups.is_empty(), "all 1-member groups are inline");
     assert_eq!(recipe.inline_groups.len(), count);
     assert_eq!(assigned.len(), recipe.bodies.len());
@@ -836,14 +559,14 @@ fn packed_closure_and_inline_groups_collapse_objects_and_bytes_with_exact_refusa
 
     let pack_bytes: usize = recipe.packs.iter().map(|p| p.len as usize).sum();
     let total_packed_bytes = recipe_bytes.len() + pack_bytes;
-    assert!(
-        pack_bytes * 15 <= loose_body_annex_bytes,
-        "expected >= 15x packed body+annex reduction (loose={loose_body_annex_bytes}, pack={pack_bytes})"
-    );
-    assert!(
-        total_packed_bytes * 6 <= total_loose_bytes,
-        "expected >= 6x total closure wire reduction incl. recipe (loose={total_loose_bytes}, packed={total_packed_bytes})"
-    );
+    let sizes = [
+        recipe.packs.len(),
+        pack_bytes,
+        total_packed_bytes,
+        loose_body_annex_bytes,
+        total_loose_bytes,
+    ];
+    law.measure(&sizes.map(|size| size as u64));
 
     let streaming_limits = AdmissionLimits {
         decoded_bytes: one_body_bytes * 12,
@@ -980,4 +703,199 @@ fn packed_closure_and_inline_groups_collapse_objects_and_bytes_with_exact_refusa
         ),
         Err(AdmissionError::Malformed(_))
     ));
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ChainKind {
+    Loose,
+    Packed,
+    Resident,
+    Retained,
+    Edited,
+}
+
+struct StreamLaw {
+    kind: ChainKind,
+    module: hirsel_core_ir::Module,
+    entry: FuncId,
+}
+
+impl StreamLaw {
+    fn new(kind: ChainKind) -> Self {
+        let (module, entry) = publication::law_module("", &["tests/body", "tests/streaming_chain"]);
+        Self {
+            kind,
+            module,
+            entry,
+        }
+    }
+
+    fn measure(&self, values: &[u64]) {
+        self.check(
+            &values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    fn run(&self, generate: bool, input: &[u8]) -> Vec<u8> {
+        let args = [self.kind as u64, generate.into(), 0, 0];
+        let report =
+            hirsel_core_eval::run_stdio(&self.module, self.entry, &args, 32 << 20, input, None);
+        assert!(
+            matches!(&report.outcome, hirsel_core_eval::Outcome::Returned(v) if v.as_slice() == [0]),
+            "streaming_chain: {:?}, observations: {input:?}",
+            report.outcome
+        );
+        report.stdout
+    }
+
+    fn check(&self, observations: &[u8]) {
+        assert!(self.run(false, observations).is_empty());
+    }
+}
+
+struct Chain {
+    law: StreamLaw,
+    fixture: Fixture,
+    items: Vec<packed::PackItem>,
+    one_body_bytes: usize,
+    entry: Option<ContentHash>,
+    leaf: Option<ContentHash>,
+    constant: Option<ContentHash>,
+}
+
+// The canonical writer and live storage readers remain the systems under test.
+// Assemble all three representations from the source produced by the same law.
+fn chain(kind: ChainKind) -> Chain {
+    use hirsel_core_ir::{
+        StaticValue,
+        address::{Group, Member},
+        decode::{DecodeBudget, DecodeLimits},
+        normal,
+        release_recipe::InlineGroup,
+        static_data,
+    };
+    let law = StreamLaw::new(kind);
+    let sources = String::from_utf8(law.run(true, &[])).unwrap();
+    let rows = sources.split_terminator('\0').collect::<Vec<_>>();
+    assert_eq!(rows.len(), 40);
+    let mut fixture = Fixture::new("entry");
+    let mut items = Vec::new();
+    let mut next = None;
+    let mut leaf = None;
+    let mut entry = None;
+    let mut constant = None;
+    let mut one_body_bytes = 0;
+    for (i, source) in rows.into_iter().enumerate().rev() {
+        let module = hirsel_core_ir::text::parse(source).unwrap();
+        let positions = hirsel_core_ir::source::SourceMap::default();
+        let (encoded, mut annex) =
+            normal::encode_with_annex(&module, FuncId(0), &positions.positions());
+        if i == 0 {
+            annex.1 = Some(Vec::new());
+            annex.2 = Some(vec![0, 0, 0, 0, 1, 6]);
+            let mut decoded =
+                normal::decode(&encoded.bytes, &DecodeBudget::fixture().debit()).unwrap();
+            let export = &mut fixture.recipe.exports[0];
+            export.identity = decoded
+                .identity(FuncId(0), &DecodeBudget::fixture().debit())
+                .unwrap();
+            export.signature = decoded
+                .signature(FuncId(0), &DecodeBudget::fixture().debit())
+                .unwrap();
+            fixture.recipe.launch.exit_status = false;
+        }
+        let annex = annex.encode();
+        let body = fixture.object(ObjectKind::Body, encoded.bytes);
+        let sites = fixture.object(ObjectKind::Annex, annex);
+        let pair = BodyRef::loose(body, sites);
+        fixture.recipe.bodies.push(pair);
+        if i == 0 {
+            entry = Some(body.hash);
+        }
+        let slots = if let Some(address) = next {
+            vec![Binding::External(address)]
+        } else if kind == ChainKind::Resident {
+            leaf = Some(body.hash);
+            let hirsel_core_ir::Static::Computed { ty, .. } = &module.statics[0] else {
+                unreachable!("the leaf's first static is its constant")
+            };
+            let recipes = hirsel_core_layout::compute(&module.types).unwrap();
+            let closure = static_data::value_closure(&module, ty).unwrap();
+            let claim = static_data::value_hash(
+                closure,
+                ty,
+                &StaticValue::Bits(5),
+                &module.types,
+                &recipes,
+            );
+            constant = Some(claim);
+            vec![Binding::Value(claim)]
+        } else {
+            let probe = DecodeBudget::new(DecodeLimits {
+                bytes: usize::MAX,
+                members: usize::MAX,
+                slots: usize::MAX,
+                depth: usize::MAX,
+                deadline: None,
+            });
+            let debit = probe.debit();
+            let data = &fixture.objects[&ObjectKey {
+                kind: ObjectKind::Body,
+                hash: body.hash,
+            }];
+            let decoded = normal::decode(data, &debit).unwrap();
+            let data = &fixture.objects[&ObjectKey {
+                kind: ObjectKind::Annex,
+                hash: sites.hash,
+            }];
+            Annex::decode(data, &decoded.module, &debit).unwrap();
+            one_body_bytes = probe.peak_bytes();
+            vec![]
+        };
+        next = Some(if kind == ChainKind::Loose {
+            fixture.group(&[(pair, slots)], 0)
+        } else {
+            let group = Group {
+                members: vec![Member {
+                    body: body.hash,
+                    slots,
+                }],
+            };
+            let inline = InlineGroup::from_group(Group::hash(&group.encode()), &group).unwrap();
+            let address = Group::member_address(inline.hash, 0);
+            fixture.recipe.inline_groups.push(inline);
+            let mut remove = |kind, hash| {
+                fixture
+                    .objects
+                    .remove(&ObjectKey { kind, hash })
+                    .unwrap()
+                    .into()
+            };
+            items.push((
+                body,
+                sites,
+                remove(ObjectKind::Body, body.hash),
+                remove(ObjectKind::Annex, sites.hash),
+            ));
+            address
+        });
+    }
+    fixture.recipe.exports[0].address = next.unwrap();
+    fixture.recipe.inline_groups.sort_by_key(|g| g.hash);
+    fixture.recipe.bodies.sort_by_key(|pair| pair.body.hash);
+    if kind == ChainKind::Resident {
+        items.sort_by_key(|item| item.0.hash);
+    }
+    Chain {
+        law,
+        fixture,
+        items,
+        one_body_bytes,
+        entry,
+        leaf,
+        constant,
+    }
 }
