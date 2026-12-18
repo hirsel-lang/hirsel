@@ -17,6 +17,17 @@ sys.path[:0] = [str(HERE), str(ROOT)]
 import cli_dev_loop
 import dev_entry
 
+# A tuple of std.json readers matches in place under the frozen std@1, as under the projected std.json.
+JSON_EQ = b"""
+pub fn json_eq(a: std.json.Json, b: std.json.Json) -> bool {
+    match (a, b) {
+        (Null, Null) => true,
+        (Str(x), Str(y)) => text.as_string(x) == text.as_string(y),
+        _ => false,
+    }
+}
+"""
+
 
 def entry(cwd, env=None):
     def invoke(*args, data=b""):
@@ -68,6 +79,13 @@ def main():
         assert invoke("explain", "index") == (0, (ROOT / "docs/index.md").read_bytes(), b"")
         status, out, err = invoke("check", "app")
         assert status == 0 and out.startswith(b"accepted: ") and err == b"", (status, out, err)
+        lib = project / cli_dev_loop.LIB
+        with changed(lib, lib.read_bytes() + JSON_EQ):
+            status, out, err = invoke("check", "app")
+            assert status == 0 and out.startswith(b"accepted: ") and err == b"", (status, out, err)
+        with changed(lib, lib.read_bytes() + JSON_EQ.replace(b"(a, b)", b"(take a, b)")):
+            status, out, err = invoke("check", "app")
+            assert status == 1 and b"cannot move out of a scoped reader" in err, (status, out, err)
         assert invoke("build", "app", "-o", "program") == (0, b"", b"")
         assert (project / "program").stat().st_mode & 0o777 == 0o700
         assert subprocess.run([project / "program"], cwd=project, env={}).returncode == 41
