@@ -8,7 +8,6 @@ use crate::{
 use hirsel_core_front::{CoreCheck, Emitter, Program};
 use hirsel_core_ids::{DefPath, published};
 use hirsel_core_resolve::Site;
-use hirsel_core_syntax::Span;
 use std::collections::{BTreeMap, BTreeSet};
 use std::{io, sync::Arc};
 
@@ -177,7 +176,7 @@ impl Lookup<'_> {
 pub(crate) struct Checked {
     pub(crate) product: DefinitionProduct,
     pub(crate) key_hash: ContentHash,
-    pub(crate) types: Option<Vec<(Span, String, Option<DefPath>)>>,
+    pub(crate) editor: Option<crate::editor_cache::BodyFacts>,
     pub(crate) pointer: Option<ContentHash>,
 }
 
@@ -213,8 +212,8 @@ pub(crate) fn check(
             let (check, types) = match (editing, body.refused) {
                 (_, true) => (CoreCheck::default(), None),
                 (true, false) => {
-                    let (check, types) = p.check_lower_editor(body.f, emitter);
-                    (check, Some(types))
+                    let (check, types, shadowed) = p.check_lower_editor(body.f, emitter);
+                    (check, Some((types, shadowed)))
                 }
                 (false, false) => (p.check_lower(body.f, emitter), None),
             };
@@ -262,7 +261,7 @@ pub(crate) fn check(
         Ok(Checked {
             product,
             key_hash: body.key_hash,
-            types,
+            editor: types,
             pointer,
         })
     })

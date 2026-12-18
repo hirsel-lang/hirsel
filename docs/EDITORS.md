@@ -29,6 +29,16 @@ PATH, `~/.local/bin`, `~/.cargo/bin`, then `~/.hirsel/bin` on Linux and macOS.
 To select a specific executable, set
 `hirsel.executable` to its absolute path in your user settings.
 
+A client may send `{"shadowedArms": true}` as `initializationOptions` to have the
+server warn about match arms that can never run. The server warns about an arm
+when an earlier unguarded arm has the same variant with only names or `_` inside
+it, or when an earlier unguarded arm is `_`. The warning points at both arms. It
+stays silent for guarded arms, ranges and literals compared with each other, and
+constructors that may have no values, such as `Error` on `Result[T, Never]` or a
+payload of a type parameter. It also stays silent in a definition with a refusal.
+The option is off by default and never changes what `hirsel check` accepts or
+reports.
+
 ## Neovim
 
 Use Neovim 0.11 or later. From a clone of

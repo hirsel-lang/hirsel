@@ -787,14 +787,14 @@ impl Driver {
                     }
                     None => {
                         let body = checked.next().expect("each body not held is checked once");
-                        if let (Some((cache, editor)), Some(types)) = (&mut editor, body.types) {
+                        if let (Some((cache, editor)), Some(facts)) = (&mut editor, body.editor) {
                             editor.checked(
                                 cache,
                                 &fd.path,
                                 body.key_hash,
                                 &modules[fd.at.module as usize],
                                 fd.at.item,
-                                types,
+                                facts,
                                 body.pointer.is_some(),
                             );
                         }

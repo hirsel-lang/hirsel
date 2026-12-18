@@ -40,8 +40,8 @@ pub use body::key_glue::{GLUE_OPERATIONS, is_glue};
 pub use body::pack_export::PackActivation;
 pub use body::pack_witness::{PackWitnessError, PackWitnessReason};
 pub use body::{
-    CoreCheck, Counts, Emitter, GenericTemplate, NamePart, import_instance, materialize,
-    materialize_glue,
+    CoreCheck, Counts, Emitter, GenericTemplate, NamePart, ShadowedArm, import_instance,
+    materialize, materialize_glue,
 };
 pub use decls::*;
 pub use types::*;

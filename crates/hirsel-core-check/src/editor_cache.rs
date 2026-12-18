@@ -7,6 +7,7 @@ pub struct Callable {
 pub mod completion;
 
 use crate::{ContentHash, ModuleInput, Resolution, parse_cache::ParseCache};
+use hirsel_core_front::ShadowedArm;
 use hirsel_core_ids::DefPath;
 use hirsel_core_resolve::{NameIndex, SourceId};
 use hirsel_core_syntax::{Item, Span};
@@ -17,12 +18,20 @@ pub type FieldTypes = BTreeMap<(DefPath, String), (Arc<str>, Option<DefPath>)>;
 
 type EditorType = (Span, String, Option<DefPath>);
 
+pub(crate) type BodyFacts = (Vec<EditorType>, Vec<ShadowedArm>);
+
+#[derive(Clone, Debug, PartialEq)]
+struct Retained {
+    types: Arc<[EditorType]>,
+    shadowed: Arc<[ShadowedArm]>,
+}
+
 const PARSE_BUDGET: usize = 32 << 20;
 const TYPE_BUDGET: usize = 16 << 20;
 
 pub struct Cache {
     pub parse: ParseCache,
-    bodies: BTreeMap<(DefPath, ContentHash), Arc<[EditorType]>>,
+    bodies: BTreeMap<(DefPath, ContentHash), Retained>,
     body_bytes: usize,
 }
 
@@ -33,7 +42,7 @@ impl Cache {
             self.body_bytes,
             self.bodies
                 .iter()
-                .map(|(key, value)| (key.clone(), Arc::clone(value)))
+                .map(|(key, value)| (key.clone(), value.clone()))
                 .collect::<BTreeMap<_, _>>(),
         )
     }
@@ -70,6 +79,7 @@ pub struct Check {
     stats: Stats,
     pub resolutions: Vec<Vec<Arc<Resolution>>>,
     pub types: BTreeMap<(SourceId, u32), Arc<[EditorType]>>,
+    pub shadowed: BTreeMap<(SourceId, u32), Arc<[ShadowedArm]>>,
     pub callables: BTreeMap<DefPath, Callable>,
     pub declared_types: BTreeMap<DefPath, Arc<str>>,
     pub field_types: FieldTypes,
@@ -131,20 +141,34 @@ impl Check {
         ordinal: u32,
         item: Item<'_>,
     ) -> bool {
-        let Some(rows) = cache.bodies.get(&(path.clone(), key)) else {
+        let Some(retained) = cache.bodies.get(&(path.clone(), key)) else {
             return false;
         };
         // The compiler body key includes these exact significant bytes. An
         // item can move between revisions, so rebind through its current
         // occurrence and ensure every retained byte range fits that item.
         let length = item.range.end - item.file_offset;
-        if rows.iter().any(|row| row.0.end > length) {
+        if retained.types.iter().any(|row| row.0.end > length)
+            || retained
+                .shadowed
+                .iter()
+                .any(|arm| arm.earlier.end.max(arm.later.end) > length)
+        {
             return false;
         }
-        self.types
-            .insert((module.source, ordinal), Arc::clone(rows));
+        self.bind(module, ordinal, retained.clone());
         self.stats.body_hits += 1;
         true
+    }
+
+    fn bind(&mut self, module: &ModuleInput, ordinal: u32, retained: Retained) {
+        let at = (module.source, ordinal);
+        if retained.shadowed.is_empty() {
+            self.shadowed.remove(&at);
+        } else {
+            self.shadowed.insert(at, retained.shadowed);
+        }
+        self.types.insert(at, retained.types);
     }
 
     pub(crate) fn checked(
@@ -154,27 +178,30 @@ impl Check {
         key: ContentHash,
         module: &ModuleInput,
         ordinal: u32,
-        rows: Vec<EditorType>,
+        (types, shadowed): BodyFacts,
         reusable: bool,
     ) {
         self.stats.body_checks += 1;
-        let rows: Arc<[_]> = rows.into();
-        let bytes = body_charge(path, &rows);
+        let retained = Retained {
+            types: types.into(),
+            shadowed: shadowed.into(),
+        };
+        let bytes = body_charge(path, &retained);
         if reusable && bytes <= TYPE_BUDGET {
             let key = (path.clone(), key);
             // An equal key may hold different capacities, so release the
             // retained pair's own charge and retain the key that was priced.
-            if let Some((old_key, old_rows)) = cache.bodies.remove_entry(&key) {
-                cache.body_bytes -= body_charge(&old_key.0, &old_rows);
+            if let Some((old_key, old)) = cache.bodies.remove_entry(&key) {
+                cache.body_bytes -= body_charge(&old_key.0, &old);
             }
             if cache.body_bytes + bytes > TYPE_BUDGET {
                 cache.bodies.clear();
                 cache.body_bytes = 0;
             }
-            cache.bodies.insert(key, Arc::clone(&rows));
+            cache.bodies.insert(key, retained.clone());
             cache.body_bytes += bytes;
         }
-        self.types.insert((module.source, ordinal), rows);
+        self.bind(module, ordinal, retained);
     }
 
     pub fn stats(&self, cache: &Cache) -> Stats {
@@ -194,13 +221,15 @@ impl Check {
     }
 }
 
-fn body_charge(path: &DefPath, rows: &[EditorType]) -> usize {
+fn body_charge(path: &DefPath, retained: &Retained) -> usize {
+    let rows = &*retained.types;
     std::mem::size_of_val(rows)
         + rows
             .iter()
             .map(|row| row.1.capacity() + row.2.as_ref().map_or(0, path_bytes))
             .sum::<usize>()
-        + std::mem::size_of::<(DefPath, ContentHash, Arc<[EditorType]>)>()
+        + std::mem::size_of_val(&*retained.shadowed)
+        + std::mem::size_of::<(DefPath, ContentHash, Retained)>()
         + path_bytes(path)
 }
 
@@ -242,7 +271,7 @@ mod tests {
             source: SourceId(0),
             syntax: Arc::new(SyntaxFile::default()),
         };
-        Check::default().checked(cache, path, KEY, &module, 0, rows(text), true);
+        Check::default().checked(cache, path, KEY, &module, 0, (rows(text), vec![]), true);
     }
 
     fn alone(path: &DefPath, text: usize) -> usize {
@@ -258,7 +287,7 @@ mod tests {
         let solo: usize = cache
             .bodies
             .iter()
-            .map(|((path, _), rows)| alone(path, rows[0].1.len()))
+            .map(|((path, _), retained)| alone(path, retained.types[0].1.len()))
             .sum();
         assert_eq!(cache.body_bytes, solo, "charge drifted from live entries");
     }

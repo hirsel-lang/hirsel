@@ -63,7 +63,7 @@ mod destinations;
 mod finish;
 use destinations::{Want, Wrapping, expect};
 mod editor;
-use editor::EditorType;
+pub use editor::{EditorType, ShadowedArm};
 mod exits;
 pub(crate) mod pack_export;
 mod pack_export_ops;
@@ -118,7 +118,7 @@ pub(crate) use source_signatures::SourceSignatures;
 #[derive(Default)]
 pub struct Emitter {
     pub module: Module,
-    editor_types: Option<Vec<EditorType>>,
+    editor_types: Option<(Vec<EditorType>, Vec<ShadowedArm>)>,
     funcs: hashbrown::HashTable<(u64, FuncId)>,
     callable_adapters: HashMap<(FuncId, SigId), (FuncId, Option<GenericTemplate>)>,
     #[cfg(test)]

@@ -28,6 +28,7 @@ use std::sync::Arc;
 pub(super) struct EditorInputs {
     pub(super) generation: u64,
     pub(super) related_information: bool,
+    pub(super) shadowed_arms: bool,
     pub(super) folders: Option<BTreeSet<PathBuf>>,
     pub(super) overlay: SourceOverlay,
     pub(super) detached: BTreeSet<PathBuf>,

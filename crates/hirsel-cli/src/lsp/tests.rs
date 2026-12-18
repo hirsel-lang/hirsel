@@ -10,6 +10,8 @@ mod hcfg_tests;
 mod image_navigation;
 #[path = "rename_tests.rs"]
 mod rename_tests;
+#[path = "shadow_tests.rs"]
+mod shadow_tests;
 #[path = "workspace_tests.rs"]
 mod workspace_tests;
 

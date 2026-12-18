@@ -331,6 +331,7 @@ impl State {
                 let text_document = &params["capabilities"]["textDocument"];
                 self.inputs.related_information =
                     text_document["publishDiagnostics"]["relatedInformation"] == true;
+                self.inputs.shadowed_arms = params["initializationOptions"]["shadowedArms"] == true;
                 self.signature_label_offsets = text_document
                     .pointer("/signatureHelp/signatureInformation/parameterInformation/labelOffsetSupport")
                     .and_then(Value::as_bool)

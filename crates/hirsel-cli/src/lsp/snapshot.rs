@@ -298,6 +298,10 @@ impl EditorSnapshot {
                 continue;
             };
             let authored = text.bytes.len();
+            let advise = self.inputs.shadowed_arms
+                && wanted.contains(&path)
+                && self.inputs.overlay.contains_key(&path)
+                && !self.immutable.contains(&path);
             let package = product.index.module_path(file.module).package;
             let mut facts = Vec::new();
             let mut completion_types = TypesAt::default();
@@ -309,6 +313,24 @@ impl EditorSnapshot {
                 let ordinal = ordinal as u32;
                 let invalid = Invalid::new(product, file.file, ordinal);
                 let types = item_types(check, file, ordinal);
+                if advise {
+                    for arm in check
+                        .shadowed
+                        .get(&(file.file, ordinal))
+                        .into_iter()
+                        .flat_map(|a| a.iter())
+                    {
+                        let at = |span: Span| Span {
+                            start: item.file_offset + span.start,
+                            end: item.file_offset + span.end,
+                        };
+                        let advice =
+                            Diagnostic::shadowed_arm(&path, at(arm.later), at(arm.earlier));
+                        if !self.diagnostics.contains(&advice) {
+                            self.diagnostics.push(advice);
+                        }
+                    }
+                }
                 context.item(
                     self, &mut facts, file, item, ordinal, &path, &package, resolution, &types,
                     &invalid,

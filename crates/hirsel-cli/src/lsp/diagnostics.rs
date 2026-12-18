@@ -24,11 +24,13 @@ pub(super) struct Diagnostic {
     message: String,
     causes: Vec<(Location, String)>,
     data: Option<Box<Value>>,
+    advice: bool,
 }
 
 impl Diagnostic {
     pub(super) fn configuration(path: &Path, message: String) -> Self {
         Self {
+            advice: false,
             primary: Location {
                 path: path.to_owned(),
                 span: Span::default(),
@@ -48,6 +50,7 @@ impl Diagnostic {
         causes: Vec<(PathBuf, Span, &'static str)>,
     ) -> Self {
         Self {
+            advice: false,
             primary: Location {
                 path: path.to_owned(),
                 span,
@@ -59,6 +62,21 @@ impl Diagnostic {
                 .into_iter()
                 .map(|(path, span, role)| (Location { path, span }, role.into()))
                 .collect(),
+        }
+    }
+
+    pub(super) fn shadowed_arm(path: &Path, later: Span, earlier: Span) -> Self {
+        let location = |span| Location {
+            path: path.to_owned(),
+            span,
+        };
+        Self {
+            primary: location(later),
+            code: Some("shadowed_arm".into()),
+            message: "this arm never runs: an earlier arm matches every value it could".into(),
+            causes: vec![(location(earlier), "the earlier arm matches first".into())],
+            data: None,
+            advice: true,
         }
     }
 
@@ -83,10 +101,13 @@ impl Diagnostic {
         let inputs = &snapshot.inputs;
         let mut diagnostic = json!({
             "range": self.primary.range(origins, encoding)?,
-            "severity": 1,
+            "severity": if self.advice { 2 } else { 1 },
             "source": "hirsel",
             "message": self.message,
         });
+        if self.advice {
+            diagnostic["tags"] = json!([1]);
+        }
         if let Some(code) = &self.code {
             diagnostic["code"] = json!(code);
             // `initialize` refused a toolchain whose version is unreadable, so
@@ -288,6 +309,7 @@ pub(super) fn checked(
         let data = json!({"primary":source,"rule":refusal.rule,"secondary":secondary,"comparison":comparison,
             "declared":refusal.declared,"required":refusal.required,"projected":projected});
         diagnostics.push(Diagnostic {
+            advice: false,
             primary,
             code: Some(refusal.rule.clone()),
             message: refusal.message.clone(),
@@ -304,6 +326,7 @@ pub(super) fn checked(
                 }
             }
             diagnostics.push(Diagnostic {
+                advice: false,
                 primary,
                 code: Some(RefusalCode::CompilerGap.as_str().into()),
                 message: format!("Incomplete: {}", gap.message),
@@ -315,6 +338,7 @@ pub(super) fn checked(
     for refusal in &product.resources {
         if let Some(primary) = locate(&refusal.primary)?.filter(&editable) {
             diagnostics.push(Diagnostic {
+                advice: false,
                 primary,
                 code: Some(RefusalCode::CompilerResourceRefused.as_str().into()),
                 message: refusal.message.clone(),
@@ -336,6 +360,7 @@ pub(super) fn syntax(path: &Path, text: &Text, mode: ParseMode) -> Vec<Diagnosti
         .diagnostics
         .into_iter()
         .map(|error| Diagnostic {
+            advice: false,
             primary: location(error.primary),
             code: Some(error.rule),
             message: error.message,
@@ -349,6 +374,7 @@ pub(super) fn syntax(path: &Path, text: &Text, mode: ParseMode) -> Vec<Diagnosti
         .collect();
     if let Some(refusal) = output.resource_refusal {
         diagnostics.push(Diagnostic {
+            advice: false,
             primary: location(refusal.site()),
             code: Some(RefusalCode::CompilerResourceRefused.as_str().into()),
             message: format!("parser resource refusal: {refusal}"),

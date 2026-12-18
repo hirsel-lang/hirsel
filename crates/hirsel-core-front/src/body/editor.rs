@@ -1,16 +1,32 @@
 use super::*;
 
-pub(super) type EditorType = (Span, String, Option<DefPath>);
+pub type EditorType = (Span, String, Option<DefPath>);
+
+/// A match arm that can never run, with the earlier arm that takes every input
+/// it could. Both spans are the arms' patterns, relative to the item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowedArm {
+    pub earlier: Span,
+    pub later: Span,
+}
 
 impl Program<'_> {
+    /// Checks body `f` as [`Program::check_lower`] does, and also returns the
+    /// editor's types and shadowed arms. A body with any refusal, gap or
+    /// resource refusal reports no shadowed arm.
     pub fn check_lower_editor(
         &self,
         f: usize,
         emitter: &mut Emitter,
-    ) -> (CoreCheck, Vec<EditorType>) {
-        emitter.editor_types = Some(Vec::new());
+    ) -> (CoreCheck, Vec<EditorType>, Vec<ShadowedArm>) {
+        emitter.editor_types = Some((Vec::new(), Vec::new()));
         let check = self.check_lower(f, emitter);
-        (check, emitter.editor_types.take().unwrap())
+        let (types, mut shadowed) = emitter.editor_types.take().unwrap();
+        if !check.refusals.is_empty() || !check.gaps.is_empty() || check.resource_refusal.is_some()
+        {
+            shadowed.clear();
+        }
+        (check, types, shadowed)
     }
 
     pub fn check_lower(&self, f: usize, e: &mut Emitter) -> CoreCheck {
@@ -94,6 +110,7 @@ impl Cx<'_, '_, '_> {
                 .editor_types
                 .as_mut()
                 .unwrap()
+                .0
                 .push((span, text, nominal));
         }
     }
@@ -129,7 +146,7 @@ fn run[M: plain + inert, I: plain + inert, O: plain + inert](
             .position(|f| f.path.0.name == "run")
             .unwrap();
         let mut emitter = Emitter::new();
-        let (check, editor_types) = program.check_lower_editor(f, &mut emitter);
+        let (check, editor_types, _) = program.check_lower_editor(f, &mut emitter);
         assert!(
             check.refusals.is_empty(),
             "unexpected refusals: {:?}",

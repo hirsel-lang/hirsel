@@ -216,6 +216,70 @@ impl Cx<'_, '_, '_> {
         }
     }
 
+    /// Pairs an arm with the earlier unguarded arm that already takes every
+    /// input it could: an identical variant pattern, or any arm after `_`.
+    /// An arm whose constructor may be uninhabited is skipped, because its
+    /// reachability depends on the type arguments.
+    fn shadowed_arms(&mut self, arms: &[(NodeId, u32, bool)]) {
+        let mut wildcard = None;
+        let mut variants: Vec<(TyId, u32, Span)> = Vec::new();
+        for &(node, id, plain) in arms {
+            if !plain {
+                continue;
+            }
+            let span = self.span(node);
+            let earlier = wildcard.or_else(|| {
+                let (ty, case) = self.whole_variant(id)?;
+                let earlier = variants
+                    .iter()
+                    .find(|&&(t, c, _)| t == ty && c == case)
+                    .map(|&(.., earlier)| earlier);
+                if earlier.is_none() {
+                    variants.push((ty, case, span));
+                }
+                earlier
+            });
+            if let Some(earlier) = earlier {
+                let arm = ShadowedArm {
+                    earlier,
+                    later: span,
+                };
+                let found = &mut self.e.editor_types.as_mut().unwrap().1;
+                if !found.contains(&arm) {
+                    found.push(arm);
+                }
+            } else if self.kind(node) == NodeKind::Wildcard && self.pat(id).ty != ERROR {
+                wildcard = Some(span);
+            }
+        }
+    }
+
+    fn whole_variant(&self, id: u32) -> Option<(TyId, u32)> {
+        let pat = self.pat(id);
+        match pat.head {
+            Head::Product(Some(case)) if pat.ty != ERROR && self.irrefutable_fields(pat.fields) => {
+                Some((pat.ty, case))
+            }
+            _ => None,
+        }
+    }
+
+    fn irrefutable_fields(&self, fields: PoolRange<u32>) -> bool {
+        (fields.start..fields.start + fields.len).all(|i| {
+            let id = self.patterns.fields[i as usize];
+            id == 0 || {
+                let pat = self.pat(id);
+                pat.ty != ERROR
+                    && match pat.head {
+                        Head::Any => true,
+                        Head::Bind(_, mode) => mode != Mode::Refused,
+                        Head::Product(None) => self.irrefutable_fields(pat.fields),
+                        _ => false,
+                    }
+            }
+        })
+    }
+
     pub(in crate::body) fn match_(
         &mut self,
         n: NodeId,
@@ -256,6 +320,7 @@ impl Cx<'_, '_, '_> {
             .filter(|w| self.fixed_want(*w) && !w.view)
             .map(|w| w.ty);
         let mut arms = Vec::new();
+        let mut advice = self.e.editor_types.is_some().then(Vec::new);
         if c.len() == 1 {
             self.end(Terminator::Unreachable, Some(n));
         }
@@ -295,8 +360,12 @@ impl Cx<'_, '_, '_> {
             let no =
                 (i + 2 < c.len() && self.live() && entries.is_none()).then(|| self.new_block(&[]));
             let mut constructors = Vec::new();
-            if self.live() {
+            let live = self.live();
+            if live {
                 self.erasure_constructors(id, &mut constructors);
+            }
+            if let Some(advice) = &mut advice {
+                advice.push((a[0], id, !guarded && live && constructors.is_empty()));
             }
             let gate = self.cur.filter(|_| !constructors.is_empty());
             if gate.is_some() {
@@ -355,6 +424,9 @@ impl Cx<'_, '_, '_> {
         }
         if arms.iter().any(|arm| arm.gate.is_some()) {
             self.patterns.erasures.push(MatchArms(arms));
+        }
+        if let Some(advice) = advice {
+            self.shadowed_arms(&advice);
         }
         if let Some(missing) = self.pattern_missing(matrix, subject.ty) {
             let mut r = refusal(
