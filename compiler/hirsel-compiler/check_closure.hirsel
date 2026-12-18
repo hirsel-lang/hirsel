@@ -339,8 +339,7 @@ fn field_value(
     Ok(got)
 }
 
-// Keep an exclusive loan within one local and its single use. Forwarded
-// immutable callbacks retain their caller's loans.
+// The immutable local a record literal is bound to, which tracks its callbacks' captures.
 fn callback_holder(m: source.syntax.Module, c: Ctx, record: source.syntax.ExprId) -> Option[u32] {
     for i in 0u64 .. list.len(m.stmts) {
         if let Let(value: x, ..) = m.stmts[i] {
@@ -376,6 +375,7 @@ fn stored_callback(
 ) -> Result[(), Refusal] {
     let at: u64 = int.widen(e.index)
     if c.kind[at] != CLOSURE { return Ok(()) }
+    if callback_holder(m, c, record) != None || record_argument(m, c, record) { return Ok(()) }
     let literal = view c.lifted[int.widen(c.target[at])]
     for local in literal.captures {
         let k: u64 = int.widen(local)
@@ -398,24 +398,7 @@ fn stored_callback(
             || !holds(literal.writes, local) || !list.is_empty(w.anchored) {
             return Error(refuse(m, literal.token, "a stored callback requires an exclusive mutable parameter"))
         }
-        let shared = "a stored callback shares its mutable capture"
-        let Some(holder) = callback_holder(m, c, record) else {
-            return Error(refuse(m, literal.token, take shared))
-        }
-        let mut used = false
-        for i in 0u64 .. list.len(c.kind) {
-            if c.kind[i] != LOCAL { continue }
-            if c.target[i] == holder {
-                if used { return Error(refuse(m, literal.token, take shared)) }
-                used = true
-            }
-            if c.target[i] == local {
-                let x = source.syntax.ExprId(index: int.narrow(i))
-                if i > int.widen(literal.body.index) || token_of(m, x) < literal.token {
-                    return Error(refuse(m, literal.token, take shared))
-                }
-            }
-        }
+        return Error(refuse(m, literal.token, "a stored callback shares its mutable capture"))
     }
     Ok(())
 }
@@ -820,16 +803,95 @@ fn closure_moves(
     Ok(true)
 }
 
-fn callback(c: Ctx, w: Flow, e: source.syntax.ExprId) -> Option[u32] {
+// The capturing scoped literals a value reaches: the literal itself, those a tracked local
+// holds, those of a record a tracked field reads, or the literal fields of a record literal.
+fn callbacks_of(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> List[u32] {
     let i: u64 = int.widen(e.index)
     if c.kind[i] == CLOSURE && types.scoped_callable(c.tys, c.types[i])
         && !list.is_empty(c.lifted[int.widen(c.target[i])].captures) {
-        return Some(c.target[i])
+        return [c.target[i]]
     }
     if c.kind[i] == LOCAL {
-        return Some(clone(map.get(w.callbacks, c.target[i])?))
+        return match map.get(w.callbacks, c.target[i]) {
+            Some(lifts) => clone(lifts),
+            None => [],
+        }
     }
-    None
+    match source.syntax.expr(m, e) {
+        Field(base: b, ..) if c.kind[int.widen(b.index)] == LOCAL => callbacks_of(m, c, w, b),
+        Call(args: fields, ..) if c.kind[i] == RECORD => {
+            let mut lifts: List[u32] = []
+            for j in 0u64 .. int.widen(fields.len) {
+                let x = arg(m, fields, j).value
+                if types.scoped_callable(c.tys, c.types[int.widen(x.index)]) {
+                    list.append(mut lifts, callbacks_of(m, c, w, x))
+                }
+            }
+            lifts
+        },
+        _ => [],
+    }
+}
+
+// Track a scoped callback local, or an immutable record built with capturing callback
+// fields, so each call it reaches activates the captures.
+pub fn hold_callbacks(m: source.syntax.Module, c: Ctx, mut w: Flow, local: u32, v: source.syntax.ExprId) {
+    if local == NONE { return }
+    let k: u64 = int.widen(local)
+    let holder = !c.local_mut[k] && c.kind[int.widen(v.index)] == RECORD
+    if !holder && !types.scoped_callable(c.tys, c.local_ty[k]) { return }
+    let lifts = callbacks_of(m, c, w, v)
+    if list.is_empty(lifts) { return }
+    map.insert(mut w.callbacks, local, take lifts)
+    w.callback_use = v.index
+}
+
+// Whether a field read of a tracked record may name the record: any read but one that
+// lifts a callback field out other than as the callee.
+pub fn through_holder(c: Ctx, w: Flow, e: source.syntax.ExprId, b: source.syntax.ExprId) -> bool {
+    let i: u64 = int.widen(b.index)
+    c.kind[i] == LOCAL && option.is_some(map.get(w.callbacks, c.target[i]))
+        && !types.scoped_callable(c.tys, c.local_ty[int.widen(c.target[i])])
+        && (w.callback_use == e.index || !types.scoped_callable(c.tys, c.types[int.widen(e.index)]))
+}
+
+// As Rust (MEM-30): inside a step bound, a call through a mutable scoped callback needs a known
+// literal that writes no place outside the bound.
+pub fn step_callback(m: source.syntax.Module, c: Ctx, w: Flow, f: source.syntax.ExprId) -> Result[(), Refusal] {
+    let Some(floor) = w.step_floor else { return Ok(()) }
+    if types.callable_scope(c.tys, c.types[int.widen(f.index)]) != Some(source.syntax.SCOPED) { return Ok(()) }
+    let lifts = callbacks_of(m, c, w, f)
+    let mut visible = !list.is_empty(lifts)
+    for lift in lifts {
+        for local in c.lifted[int.widen(lift)].writes {
+            if int.widen(local) < floor { visible = false }
+        }
+    }
+    if visible { return Ok(()) }
+    Error(refuse(m, token_of(m, f), "a step bound needs a visible callback descriptor without outer mutation"))
+}
+
+// Whether a call's callee or arguments reach a capturing callback.
+pub fn activates(m: source.syntax.Module, c: Ctx, w: Flow, args: source.syntax.Range) -> bool {
+    if !map.is_empty(w.callbacks) { return true }
+    for i in 0u64 .. int.widen(args.len) {
+        let x = arg(m, args, i).value
+        if c.kind[int.widen(x.index)] == RECORD && !list.is_empty(callbacks_of(m, c, w, x)) { return true }
+    }
+    false
+}
+
+// Whether a record literal is passed whole to a function or callback call.
+fn record_argument(m: source.syntax.Module, c: Ctx, record: source.syntax.ExprId) -> bool {
+    for i in 0u64 .. list.len(c.kind) {
+        if c.kind[i] != FUNCTION && c.kind[i] != CALL_VALUE { continue }
+        let Call(args: r, ..) = source.syntax.expr(m, source.syntax.ExprId(index: int.narrow(i))) else { continue }
+        for j in 0u64 .. int.widen(r.len) {
+            let a = arg(m, r, j)
+            if a.value == record && a.mode == source.syntax.PLAIN { return true }
+        }
+    }
+    false
 }
 
 fn capture_unfrozen(m: source.syntax.Module, c: Ctx, w: Flow, local: u32, at: u32) -> Result[(), Refusal] {
@@ -855,9 +917,9 @@ fn activate_callbacks(
     for i in 0u64 .. n + 1 {
         if i == n && kind != CALL_VALUE { break }
         let x = if i == n { f } else { arg(m, args, i).value }
-        let Some(lift) = callback(c, w, x) else { continue }
+        let mut pending = callbacks_of(m, c, w, x)
+        if list.is_empty(pending) { continue }
         let at = token_of(m, x)
-        let mut pending: List[u32] = [lift]
         let mut here: List[u32] = []
         let mut changed: List[u32] = []
         let mut next = 0u64
@@ -867,7 +929,7 @@ fn activate_callbacks(
             for local in literal.captures {
                 available(m, w, local, at)?
                 if let Some(inner) = map.get(w.callbacks, local) {
-                    note(mut pending, inner)
+                    for lift in inner { note(mut pending, lift) }
                 }
                 let write = holds(literal.writes, local)
                 if holds(writes, local) || write && holds(reads, local) {
