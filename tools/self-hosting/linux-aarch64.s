@@ -99,6 +99,11 @@
     mov x8, #134
     svc #0
     add sp, sp, #32
+    ldr x9, .Llimit
+    cbz x9, 1f
+    mov x10, #STATE
+    str x9, [x10, #24]
+1:
     mov x0, x25
     mov x28, #-1
     .inst 0x94000000
@@ -165,6 +170,9 @@
     .balign 8, 0
 .Lconfig:
     // Aligned grant byte count, program/seed in bits 0..1, AES/PMULL feature gate in bits 62..63.
+    .quad 0
+.Llimit:
+    // Complement of remaining root memory credit (0 keeps the default 64 MiB).
     .quad 0
 
 // x0 = payload size, x1 = logical charge for maps. x19..x27 survive.
@@ -1615,4 +1623,619 @@
 .Lwsl_ret:
     mov sp, x29
     ldp x29, x30, [sp], #16
+    finish
+
+// installed_dir_grant(path_string, rights) opens a read-only InstalledDir grant
+// beneath the running executable's verified installation root (launch.md:218-247).
+// Never consults cwd, argv, or env; refuses with stderr + exit 103 before main.
+.section .text.installed_dir_grant,"ax"
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    sub sp, sp, #20480
+    // Stack layout from sp:
+    //   [sp + 0..127]       st1 (128 B: st_dev @ +0, st_ino @ +8)
+    //   [sp + 128..255]     st2 (128 B: st_dev @ +128, st_ino @ +136)
+    //   [sp + 256..279]     open_how (24 B: flags @ +256, mode @ +264, resolve @ +272)
+    //   [sp + 288..4383]    exe_buf (4096 B)
+    //   [sp + 4384..8479]   path_buf (4096 B)
+    //   [sp + 8480..20479]  err_buf (12000 B)
+    ldp x19, x20, [x0]               // x19 = path_ptr, x20 = path_len
+    mov x21, x1                      // x21 = rights (READ_ONLY_DIR)
+    mov x22, #0                      // x22 = root_len (0 if unavailable)
+    mov x23, #-1                     // x23 = root_fd (-1 if not open)
+
+    // Validate path: "." or /-separated non-empty components, none "." or "..", not absolute, no NUL.
+    cbz x20, .Lidg_bad_path
+    cmp x20, #4096
+    b.hs .Lidg_bad_path
+    add x11, sp, #4096
+    add x11, x11, #288               // path_buf = sp + 4384
+    cmp x20, #1
+    b.ne .Lidg_val_multi
+    ldrb w9, [x19]
+    cmp w9, #46
+    b.ne .Lidg_val_multi
+    strb w9, [x11]
+    strb wzr, [x11, #1]
+    b .Lidg_resolve_exe
+
+.Lidg_val_multi:
+    ldrb w9, [x19]
+    cmp w9, #47
+    b.eq .Lidg_bad_path
+    mov x12, #0                      // i
+    mov x13, #0                      // start of current component
+.Lidg_val_loop:
+    cmp x12, x20
+    b.hs .Lidg_val_end
+    ldrb w9, [x19, x12]
+    cbz w9, .Lidg_bad_path
+    strb w9, [x11, x12]
+    cmp w9, #47
+    b.ne .Lidg_val_next
+    sub x14, x12, x13
+    cbz x14, .Lidg_bad_path
+    cmp x14, #1
+    b.ne .Lidg_val_chk2
+    ldrb w10, [x19, x13]
+    cmp w10, #46
+    b.eq .Lidg_bad_path
+    b .Lidg_val_sep_ok
+.Lidg_val_chk2:
+    cmp x14, #2
+    b.ne .Lidg_val_sep_ok
+    ldrb w10, [x19, x13]
+    cmp w10, #46
+    b.ne .Lidg_val_sep_ok
+    add x15, x13, #1
+    ldrb w10, [x19, x15]
+    cmp w10, #46
+    b.eq .Lidg_bad_path
+.Lidg_val_sep_ok:
+    add x13, x12, #1
+.Lidg_val_next:
+    add x12, x12, #1
+    b .Lidg_val_loop
+
+.Lidg_val_end:
+    sub x14, x20, x13
+    cbz x14, .Lidg_bad_path
+    cmp x14, #1
+    b.ne .Lidg_val_end2
+    ldrb w10, [x19, x13]
+    cmp w10, #46
+    b.eq .Lidg_bad_path
+    b .Lidg_val_done
+.Lidg_val_end2:
+    cmp x14, #2
+    b.ne .Lidg_val_done
+    ldrb w10, [x19, x13]
+    cmp w10, #46
+    b.ne .Lidg_val_done
+    add x15, x13, #1
+    ldrb w10, [x19, x15]
+    cmp w10, #46
+    b.eq .Lidg_bad_path
+.Lidg_val_done:
+    strb wzr, [x11, x20]
+
+.Lidg_resolve_exe:
+    // newfstatat(AT_FDCWD, "/proc/self/exe", &st1, 0)
+    mov x0, #-100
+    adr x1, .Lidg_proc_exe
+    mov x2, sp
+    mov x3, #0
+    mov x8, #79
+    svc #0
+    tbnz x0, #63, .Lidg_no_root
+
+    // readlinkat(AT_FDCWD, "/proc/self/exe", exe_buf, 4096)
+    mov x0, #-100
+    adr x1, .Lidg_proc_exe
+    add x2, sp, #288
+    mov x3, #4096
+    mov x8, #78
+    svc #0
+    cmp x0, #0
+    b.le .Lidg_no_root
+    cmp x0, #4096
+    b.hs .Lidg_no_root
+    mov x12, x0                      // exe_len
+    add x11, sp, #288                // exe_buf
+    ldrb w9, [x11]
+    cmp w9, #47
+    b.ne .Lidg_no_root
+    strb wzr, [x11, x12]
+
+    // Scan backwards for last '/'.
+    sub x13, x12, #1
+.Lidg_slash_loop:
+    ldrb w9, [x11, x13]
+    cmp w9, #47
+    b.eq .Lidg_slash_found
+    cbz x13, .Lidg_no_root
+    sub x13, x13, #1
+    b .Lidg_slash_loop
+
+.Lidg_slash_found:
+    add x14, x13, #1
+    cmp x14, x12
+    b.hs .Lidg_no_root
+    add x24, x11, x14                // x24 = exe_name
+    cbnz x13, .Lidg_root_subdir
+    mov x22, #1
+    adr x1, .Lidg_root_slash
+    b .Lidg_open_root
+
+.Lidg_root_subdir:
+    mov x22, x13
+    strb wzr, [x11, x13]
+    mov x1, x11
+
+.Lidg_open_root:
+    movz x9, #0x4000
+    movk x9, #0x28, lsl #16          // O_PATH | O_DIRECTORY | O_CLOEXEC = 0x284000
+    str x9, [sp, #256]
+    str xzr, [sp, #264]
+    mov x9, #4                       // RESOLVE_NO_SYMLINKS
+    str x9, [sp, #272]
+    mov x0, #-100
+    add x2, sp, #256
+    mov x3, #24
+    mov x8, #437                     // openat2
+    svc #0
+    tbnz x0, #63, .Lidg_no_root
+    mov x23, x0                      // root_fd
+
+    // Verify root_fd still holds the exact running executable (st_dev, st_ino), AT_SYMLINK_NOFOLLOW.
+    mov x0, x23
+    mov x1, x24
+    add x2, sp, #128                 // &st2
+    mov x3, #256                     // AT_SYMLINK_NOFOLLOW
+    mov x8, #79
+    svc #0
+    cbnz x0, .Lidg_no_root
+    ldp x9, x10, [sp]                // st1.st_dev, st1.st_ino
+    ldp x11, x12, [sp, #128]         // st2.st_dev, st2.st_ino
+    cmp x9, x11
+    b.ne .Lidg_no_root
+    cmp x10, x12
+    b.ne .Lidg_no_root
+
+    // Open target beneath root_fd with RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS.
+    movz x9, #0x4000
+    movk x9, #0x28, lsl #16
+    str x9, [sp, #256]
+    str xzr, [sp, #264]
+    mov x9, #12                      // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS
+    str x9, [sp, #272]
+    mov x0, x23
+    add x1, sp, #4096
+    add x1, x1, #288                 // path_buf
+    add x2, sp, #256
+    mov x3, #24
+    mov x8, #437
+    svc #0
+    mov x24, x0                      // save openat2 result
+
+    mov x0, x23
+    mov x8, #57                      // close(root_fd)
+    svc #0
+    mov x23, #-1
+
+    tbnz x24, #63, .Lidg_open_err
+    orr x0, x24, x21
+    mov sp, x29
+    ldp x29, x30, [sp], #16
+    finish
+
+.Lidg_bad_path:
+    mov x22, #0
+    mov x24, #0
+    b .Lidg_refuse
+
+.Lidg_no_root:
+    mov x22, #0
+    mov x24, #1
+    b .Lidg_refuse
+
+.Lidg_open_err:
+    cmn x24, #2                      // -ENOENT
+    b.eq .Lidg_err_enoent
+    cmn x24, #40                     // -ELOOP
+    b.eq .Lidg_err_symlink
+    cmn x24, #18                     // -EXDEV
+    b.eq .Lidg_err_symlink
+    cmn x24, #20                     // -ENOTDIR
+    b.eq .Lidg_err_enotdir
+    mov x24, #5
+    b .Lidg_refuse
+.Lidg_err_enoent:
+    mov x24, #2
+    b .Lidg_refuse
+.Lidg_err_symlink:
+    mov x24, #3
+    b .Lidg_refuse
+.Lidg_err_enotdir:
+    mov x24, #4
+
+.Lidg_refuse:
+    tbnz x23, #63, .Lidg_fmt
+    mov x0, x23
+    mov x8, #57
+    svc #0
+    mov x23, #-1
+
+.Lidg_fmt:
+    add x25, sp, #8192
+    add x25, x25, #288               // err_buf = sp + 8480
+    mov x11, x25                     // cursor
+
+    // Prefix: "not started: installed directory grant `" (40 B)
+    adr x12, .Lidg_prefix
+    mov x13, #40
+1:  ldrb w9, [x12], #1
+    strb w9, [x11], #1
+    subs x13, x13, #1
+    b.ne 1b
+
+    // Path (clamped to 4096)
+    mov x12, x19
+    mov x13, x20
+    cmp x13, #4096
+    b.ls 2f
+    mov x13, #4096
+2:  cbz x13, 3f
+    ldrb w9, [x12], #1
+    strb w9, [x11], #1
+    subs x13, x13, #1
+    b.ne 2b
+3:
+    mov w9, #96                      // '`'
+    strb w9, [x11], #1
+    mov w9, #32                      // ' '
+    strb w9, [x11], #1
+    mov w9, #40                      // '('
+    strb w9, [x11], #1
+
+    cbnz x22, .Lidg_fmt_has_root
+    mov w9, #47                      // '/'
+    strb w9, [x11], #1
+    b .Lidg_fmt_join
+
+.Lidg_fmt_has_root:
+    add x12, sp, #288
+    mov x13, x22
+4:  ldrb w9, [x12], #1
+    strb w9, [x11], #1
+    subs x13, x13, #1
+    b.ne 4b
+
+.Lidg_fmt_join:
+    cbz x20, .Lidg_fmt_close
+    cmp x20, #1
+    b.ne .Lidg_fmt_append_path
+    ldrb w9, [x19]
+    cmp w9, #46
+    b.eq .Lidg_fmt_close
+.Lidg_fmt_append_path:
+    mov x12, x19
+    mov x13, x20
+    cmp x22, #1
+    b.ls .Lidg_fmt_no_sep
+    mov w9, #47
+    strb w9, [x11], #1
+    b .Lidg_fmt_copy_path2
+.Lidg_fmt_no_sep:
+    ldrb w9, [x12]
+    cmp w9, #47
+    b.ne .Lidg_fmt_copy_path2
+    add x12, x12, #1
+    sub x13, x13, #1
+.Lidg_fmt_copy_path2:
+    cmp x13, #4096
+    b.ls 5f
+    mov x13, #4096
+5:  cbz x13, .Lidg_fmt_close
+    ldrb w9, [x12], #1
+    strb w9, [x11], #1
+    subs x13, x13, #1
+    b.ne 5b
+
+.Lidg_fmt_close:
+    mov w9, #41                      // ')'
+    strb w9, [x11], #1
+    mov w9, #58                      // ':'
+    strb w9, [x11], #1
+    mov w9, #32                      // ' '
+    strb w9, [x11], #1
+
+    adr x12, .Lidg_reasons
+    mov x14, x24
+.Lidg_reason_seek:
+    ldrb w13, [x12], #1
+    cbz x14, .Lidg_reason_copy
+    add x12, x12, x13
+    sub x14, x14, #1
+    b .Lidg_reason_seek
+.Lidg_reason_copy:
+    ldrb w9, [x12], #1
+    strb w9, [x11], #1
+    subs x13, x13, #1
+    b.ne .Lidg_reason_copy
+    mov w9, #10                      // '\n'
+    strb w9, [x11], #1
+
+    mov x19, x25
+    sub x20, x11, x25
+.Lidg_write_loop:
+    cbz x20, .Lidg_exit
+    mov x0, #2
+    mov x1, x19
+    mov x2, x20
+    mov x8, #64                      // write
+    svc #0
+    cmn x0, #4                       // -EINTR
+    b.eq .Lidg_write_loop
+    cmp x0, #0
+    b.le .Lidg_exit
+    add x19, x19, x0
+    sub x20, x20, x0
+    b .Lidg_write_loop
+.Lidg_exit:
+    mov x0, #103
+    mov x8, #94                      // exit_group
+    svc #0
+    brk #0
+
+.Lidg_proc_exe:
+    .asciz "/proc/self/exe"
+.Lidg_root_slash:
+    .asciz "/"
+.Lidg_prefix:
+    .ascii "not started: installed directory grant `"
+.Lidg_reasons:
+    .byte 48
+    .ascii "an installed directory grant names no valid path"
+    .byte 90
+    .ascii "the installation root is unavailable: the running image no longer lies in its installation"
+    .byte 54
+    .ascii "directory does not exist beneath the installation root"
+    .byte 47
+    .ascii "leaves the installation through a symbolic link"
+    .byte 56
+    .ascii "is not a directory beneath the installation as installed"
+    .byte 51
+    .ascii "cannot open directory beneath the installation root"
+    .balign 4, 0
+
+// dir_entries(dir, some, path) opens a listing cursor block (8192 B).
+.section .text.dir_entries,"ax"
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    sub sp, sp, #4096
+    sub sp, sp, #32
+    mov w19, w0                      // dir fd
+    cbnz x1, .Lde_path
+    mov w9, #46                      // '.'
+    strb w9, [sp]
+    strb wzr, [sp, #1]
+    b .Lde_open
+.Lde_path:
+    ldp x4, x5, [x2]
+    cmp x5, #4096
+    b.hs .Lde_long
+    mov x6, #0
+    mov x7, #0
+1:  cmp x6, x5
+    b.eq 4f
+    ldrb w3, [x4, x6]
+    cbz w3, .Lde_denied
+    strb w3, [sp, x6]
+    add x6, x6, #1
+    cmp w3, #47
+    b.eq 3f
+    cmp w3, #46
+    b.ne 2f
+    add x7, x7, #1
+    b 1b
+2:  mov x7, #3
+    b 1b
+3:  cmp x7, #3
+    b.lo .Lde_denied
+    mov x7, #0
+    b 1b
+4:  cmp x7, #3
+    b.lo .Lde_denied
+    strb wzr, [sp, x6]
+.Lde_open:
+    add x2, sp, #4096                // open_how (24 B)
+    movz x9, #0xc000
+    movk x9, #0x8, lsl #16           // O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC = 0x8c000
+    str x9, [x2]
+    str xzr, [x2, #8]
+    mov x9, #10                      // RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
+    str x9, [x2, #16]
+    mov w0, w19
+    mov x1, sp
+    mov x3, #24
+    mov x8, #437                     // openat2
+    svc #0
+    cmn x0, #20                      // -ENOTDIR -> -EACCES
+    b.eq .Lde_denied
+    tbnz x0, #63, .Lde_done
+    mov x20, x0                      // opened dir fd
+    mov x0, #0
+    mov x1, #8192
+    mov x2, #3                       // PROT_READ | PROT_WRITE
+    mov x3, #0x22                    // MAP_PRIVATE | MAP_ANONYMOUS
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222                     // mmap
+    svc #0
+    tbnz x0, #63, .Lde_unmapped
+    str x20, [x0]
+    b .Lde_done
+.Lde_unmapped:
+    mov x21, x0
+    mov x0, x20
+    mov x8, #57                      // close
+    svc #0
+    mov x0, x21
+    b .Lde_done
+.Lde_long:
+    mov x0, #-36
+    b .Lde_done
+.Lde_denied:
+    mov x0, #-13
+.Lde_done:
+    mov sp, x29
+    ldp x29, x30, [sp], #16
+    finish
+
+// entries_next(listing, buf) appends (kind: u8, len: u16 LE, name) records while spare holds them.
+.section .text.entries_next,"ax"
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    sub sp, sp, #144                 // 128 B struct stat at [sp]
+    mov x19, x0                      // listing
+    mov x20, x1                      // buf
+    mov x21, #0                      // appended count
+.Len_loop:
+    ldp x9, x10, [x20, #8]           // buf.len, buf.cap
+    sub x10, x10, x9
+    cmp x10, #4
+    b.lo .Len_end
+    ldr x0, [x19, #32]               // pending error
+    cbz x0, .Len_ready
+    cbnz x21, .Len_end
+    str xzr, [x19, #32]
+    b .Len_done
+.Len_ready:
+    ldp x9, x10, [x19, #16]          // pos, end
+    cmp x10, x9
+    b.hi .Len_entry
+    ldr x9, [x19, #8]                // eof
+    cbnz x9, .Len_end
+    ldr w0, [x19]                    // fd
+    add x1, x19, #64
+    mov x2, #4096
+    mov x8, #61                      // getdents64
+    svc #0
+    tbnz x0, #63, .Len_failed
+    cbz x0, .Len_exhausted
+    str x0, [x19, #24]
+    str xzr, [x19, #16]
+    b .Len_loop
+.Len_exhausted:
+    mov x9, #1
+    str x9, [x19, #8]
+    b .Len_end
+.Len_failed:
+    cbz x21, .Len_done
+    str x0, [x19, #32]
+    b .Len_end
+.Len_entry:
+    add x22, x19, #64
+    add x22, x22, x9                 // x22 = dirent64*
+    ldrh w23, [x22, #16]             // x23 = d_reclen
+    add x24, x22, #19                // x24 = d_name
+    mov x25, #0
+1:  ldrb w9, [x24, x25]
+    cbz w9, 2f
+    add x25, x25, #1
+    b 1b
+2:  cmp x25, #2
+    b.hi .Len_named
+    ldrb w9, [x24]
+    cmp w9, #46
+    b.ne .Len_named
+    cmp x25, #1
+    b.eq .Len_skip
+    ldrb w9, [x24, #1]
+    cmp w9, #46
+    b.eq .Len_skip
+.Len_named:
+    ldrb w9, [x22, #18]              // d_type
+    cbnz w9, .Len_typed
+    ldr w0, [x19]
+    mov x1, x24
+    mov x2, sp
+    mov x3, #256                     // AT_SYMLINK_NOFOLLOW
+    mov x8, #79                      // newfstatat
+    svc #0
+    cmn x0, #2                       // -ENOENT -> skip vanished entry
+    b.eq .Len_skip
+    tbnz x0, #63, .Len_stat_failed
+    ldr w10, [sp, #16]               // st_mode
+    and w10, w10, #0xf000
+    mov w9, #1
+    cmp w10, #0x8000
+    mov w11, #8
+    csel w9, w11, w9, eq
+    cmp w10, #0x4000
+    mov w11, #4
+    csel w9, w11, w9, eq
+    cmp w10, #0xa000
+    mov w11, #10
+    csel w9, w11, w9, eq
+    strb w9, [x22, #18]
+.Len_typed:
+    mov w10, #3                      // Other
+    cmp w9, #8
+    csel w10, wzr, w10, eq           // File = 0
+    cmp w9, #4
+    mov w11, #1
+    csel w10, w11, w10, eq           // Dir = 1
+    cmp w9, #10
+    mov w11, #2
+    csel w10, w11, w10, eq           // Symlink = 2
+    add x12, x25, #3                 // record bytes
+    ldp x13, x14, [x20]              // buf.data, buf.len
+    ldr x15, [x20, #16]              // buf.cap
+    sub x15, x15, x14
+    cmp x15, x12
+    b.lo .Len_end
+    add x13, x13, x14
+    strb w10, [x13], #1
+    strb w25, [x13], #1
+    lsr x15, x25, #8
+    strb w15, [x13], #1
+    mov x15, #0
+3:  cmp x15, x25
+    b.hs 4f
+    ldrb w9, [x24, x15]
+    strb w9, [x13, x15]
+    add x15, x15, #1
+    b 3b
+4:  add x14, x14, x12
+    str x14, [x20, #8]
+    add x21, x21, #1
+.Len_skip:
+    ldr x9, [x19, #16]
+    add x9, x9, x23
+    str x9, [x19, #16]
+    b .Len_loop
+.Len_stat_failed:
+    ldr x9, [x19, #16]
+    add x9, x9, x23
+    str x9, [x19, #16]
+    b .Len_failed
+.Len_end:
+    mov x0, x21
+.Len_done:
+    mov sp, x29
+    ldp x29, x30, [sp], #16
+    finish
+
+// entries_close(listing) closes the directory fd and unmaps the 8192 B cursor block.
+.section .text.entries_close,"ax"
+    mov x19, x0
+    ldr w0, [x19]
+    mov x8, #57                      // close
+    svc #0
+    mov x0, x19
+    mov x1, #8192
+    mov x8, #215                     // munmap
+    svc #0
     finish
