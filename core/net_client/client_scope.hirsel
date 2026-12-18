@@ -1,0 +1,236 @@
+pub type Route: send {
+    target: client.Route,
+    proxy: Option[client.Endpoint],
+    trust: Trust
+}
+
+pub type Scope: send {
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    budget: u64,
+    deadline: u64
+}
+
+pub type Job[X: send]: send {
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    deadline: u64,
+    route: Route,
+    input: X
+}
+
+pub type Refusal: send =
+    WrongRoute
+    | Reservation(Capacity)
+    | Lookup(NetError)
+    | NoAddress
+    | NoConnect
+
+type Pending[X: send, R: send]: send {
+    scope: Scope,
+    route: Route,
+    input: X,
+    entry: fn(take Job[X]) -> R waits
+}
+
+fn valid(e: client.Endpoint) -> bool {
+    e.port != 0
+        && e.name != "."
+        && (result.is_ok(std.net.parse_ip(e.name)) || result.is_ok(std.dns.name(e.name)))
+}
+
+fn matches(authority: Route, requested: Route) -> bool {
+    if authority.target != requested.target || authority.proxy != requested.proxy {
+        return false
+    }
+    match authority.trust {
+        System => match requested.trust {
+            System => true,
+            _ => false,
+        },
+        Roots(expected) => match requested.trust {
+            Roots(actual) => !list.is_empty(expected) && expected == actual,
+            _ => false,
+        },
+    }
+}
+
+fn pin(trust: Trust) -> TlsPin {
+    match trust {
+        System => SystemPin,
+        Roots(pem) => {
+            let mut digest: Bytes = list.with_capacity(32)
+            for byte in std.sha256.hash(pem) {
+                list.push(mut digest, byte)
+            }
+            Sha256(take digest)
+        },
+    }
+}
+
+fn narrow(scope: Scope, route: Route) -> Result[Net, Refusal] waits {
+    if host.mono_ns(scope.clock) >= scope.deadline {
+        return Error(Lookup(TimedOut))
+    }
+    let origin = client.endpoint(route.target) ?=> |_| WrongRoute
+    if !valid(origin) {
+        return Error(WrongRoute)
+    }
+    let peer = match route.proxy {
+        None => clone(origin),
+        Some(p) => {
+            if !valid(p) {
+                return Error(WrongRoute)
+            }
+            clone(p)
+        },
+    }
+    let mut rules: List[Rule] = list.new()
+    let mut peers: List[Ip] = list.with_capacity(64)
+    if let Ok(ip) = std.net.parse_ip(peer.name) {
+        list.push(mut peers, ip)
+    } else {
+        list.push(mut rules, Resolve(names: clone(peer.name)))
+        let resolver = net.narrow(scope.network, rules) ?=> |_| WrongRoute
+        let count = host.resolve(resolver, peer.name, mut peers, At(scope.clock, scope.deadline))
+            ?=> Lookup
+        if count == 0 {
+            return Error(NoAddress)
+        }
+    }
+    let ports = (peer.port, peer.port)
+    let mut admitted = false
+    for ip in peers {
+        if net.permits_connect(scope.network, Addr(ip, port: peer.port)) {
+            let bits: u8 = match ip {
+                V4(_, _, _, _) => 32,
+                V6(_, _, _, _, _, _, _, _) => 128,
+            }
+            list.push(mut rules, Rule(dir: Connect, prefix: ip, bits, ports, reach: Any))
+            admitted = true
+        }
+    }
+    if !admitted {
+        return Error(NoConnect)
+    }
+    // TLS checks the connected socket's port, including after CONNECT.
+    if origin.secure {
+        list.push(mut rules, Tls(names: clone(origin.name), ports, trust: pin(route.trust)))
+    }
+    if peer.secure && route.proxy != None {
+        list.push(mut rules, Tls(names: clone(peer.name), ports, trust: SystemPin))
+    }
+    Ok(net.narrow(scope.network, rules) ?=> |_| WrongRoute)
+}
+
+fn run[X: send, R: send](take pending: Pending[X, R]) -> Result[R, (Refusal, X)] waits {
+    let Pending(scope, route: take route, input: take input, entry) = take pending
+    task.check_cancel()
+    let network = match narrow(scope, route) {
+        Ok(grant) => grant,
+        Error(reason) => return Error((take reason, take input)),
+    }
+    task.check_cancel()
+    Ok(entry(Job(
+        network,
+        clock: scope.clock,
+        random: scope.random,
+        tasks: scope.tasks,
+        deadline: scope.deadline,
+        route: take route,
+        input: take input,
+    )))
+}
+
+type Consumer = Package | Installer | Depot | Place
+
+fn permits(owner: Consumer, route: Route) -> bool {
+    match owner {
+        Package => match route.target {
+            Git(_) | Registry(_) | Archive(_) => true,
+            _ => false,
+        },
+        Installer => match route.target {
+            Release(_) => true,
+            _ => false,
+        },
+        Depot => match route.target {
+            Depot(_) => true,
+            _ => false,
+        },
+        Place => match route.target {
+            Place(_, _) => route.proxy == None
+                && match route.trust {
+                    System => true,
+                    _ => false,
+                },
+            _ => false,
+        },
+    }
+}
+
+fn start[X: send, R: send](
+    owner: Consumer,
+    scope: Scope,
+    authority: Route,
+    take requested: Route,
+    take input: X,
+    entry: fn(take Job[X]) -> R waits,
+) -> Result[Task[Result[R, (Refusal, X)]], (Refusal, X)] {
+    if !permits(owner, requested) || !matches(authority, requested) {
+        return Error((WrongRoute, take input))
+    }
+    let pending = Pending(scope, route: take requested, input: take input, entry)
+    let launch: fn(take Pending[X, R]) -> Result[R, (Refusal, X)] waits = run
+    match task.try_spawn(scope.tasks, bytes scope.budget, take pending, launch) {
+        Ok(take child) => Ok(take child),
+        Error((cap, take job)) => {
+            let Pending(input: take original, ..) = take job
+            Error((Reservation(cap), take original))
+        },
+    }
+}
+
+pub fn start_package[X: send, R: send](
+    scope: Scope,
+    authority: Route,
+    take requested: Route,
+    take input: X,
+    entry: fn(take Job[X]) -> R waits,
+) -> Result[Task[Result[R, (Refusal, X)]], (Refusal, X)] {
+    start(Package, scope, authority, take requested, take input, entry)
+}
+
+pub fn start_install[X: send, R: send](
+    scope: Scope,
+    authority: Route,
+    take requested: Route,
+    take input: X,
+    entry: fn(take Job[X]) -> R waits,
+) -> Result[Task[Result[R, (Refusal, X)]], (Refusal, X)] {
+    start(Installer, scope, authority, take requested, take input, entry)
+}
+
+pub fn start_depot[X: send, R: send](
+    scope: Scope,
+    authority: Route,
+    take requested: Route,
+    take input: X,
+    entry: fn(take Job[X]) -> R waits,
+) -> Result[Task[Result[R, (Refusal, X)]], (Refusal, X)] {
+    start(Depot, scope, authority, take requested, take input, entry)
+}
+
+pub fn start_place[X: send, R: send](
+    scope: Scope,
+    authority: Route,
+    take requested: Route,
+    take input: X,
+    entry: fn(take Job[X]) -> R waits,
+) -> Result[Task[Result[R, (Refusal, X)]], (Refusal, X)] {
+    start(Place, scope, authority, take requested, take input, entry)
+}

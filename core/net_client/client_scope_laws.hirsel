@@ -1,0 +1,285 @@
+fn local(port: u16) -> Route {
+    Route(
+        target: Registry("https://127.0.0.1:\((int.widen(port): u64))"),
+        proxy: None,
+        trust: System,
+    )
+}
+
+fn send_probe(take job: Job[Addr]) -> Result[(), NetError] waits {
+    let end = At(job.clock, host.mono_ns(job.clock) + 2000000000)
+    let socket = host.connect(job.network, job.input, end)?
+    let (_, take writer) = net.split(take socket)
+    let mut w = take writer
+    let mut nonce: Bytes = list.with_capacity(1)
+    host.random(job.random, mut nonce)
+    assert(list.len(nonce) == 1)
+    let Ok(()) = std.net.send_all(mut w, b"probe", b"", end) else {
+        return Error(Reset)
+    }
+    Ok(())
+}
+
+fn wait_for_reply(take job: Job[Addr]) -> Result[u64, NetError] waits {
+    let end = At(job.clock, host.mono_ns(job.clock) + 2000000000)
+    let socket = host.connect(job.network, job.input, end)?
+    let (take reader, take writer) = net.split(take socket)
+    let mut w = take writer
+    let mut r = take reader
+    let Ok(()) = std.net.send_all(mut w, b"?", b"", end) else {
+        return Error(Reset)
+    }
+    let mut body: Bytes = list.with_capacity(1)
+    let answer = host.recv_bounded(mut r, mut body, 1, end)
+    task.check_cancel()
+    let _ = take w
+    take answer
+}
+
+@test
+fn package_scope(n: Net, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (take socket, target) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
+    let mut listener = take socket
+    let (take trap_socket, trap) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
+    let mut other = take trap_socket
+    let route = local(target.port)
+    let scope = Scope(
+        network: n,
+        clock: c,
+        random: r,
+        tasks,
+        budget: 1048576,
+        deadline: host.mono_ns(c) + 5000000000,
+    )
+    let refused = start_package(scope, route, local(trap.port), trap, send_probe)
+    let Error((WrongRoute, _)) = take refused else {
+        return Error(())
+    }
+    let denied = result.unwrap(start_package(scope, route, clone(route), trap, send_probe))
+    let Ok(Ok(Error(Denied))) = task.join(take denied) else {
+        return Error(())
+    }
+    let child = result.unwrap(start_package(scope, route, clone(route), target, send_probe))
+    let Ok(Ok(Ok(()))) = task.join(take child) else {
+        return Error(())
+    }
+    let until = At(c, scope.deadline)
+    let (take conn, _) = result.unwrap(host.accept(mut listener, until))
+    let (take source, _) = net.split(take conn)
+    let mut reader = take source
+    let mut request: Bytes = list.with_capacity(64)
+    let expected = b"probe"
+    assert(result.unwrap(std.net.read_exact(mut reader, mut request, list.len(expected), until)))
+    assert(request == expected)
+    let Error(TimedOut) = host.accept(mut other, At(c, host.mono_ns(c) + 10000000)) else {
+        return Error(())
+    }
+    Ok(())
+}
+
+@test
+fn package_cancel(n: Net, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (take socket, target) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
+    let mut listener = take socket
+    let route = local(target.port)
+    let scope = Scope(
+        network: n,
+        clock: c,
+        random: r,
+        tasks,
+        budget: 1048576,
+        deadline: host.mono_ns(c) + 5000000000,
+    )
+    let mut child = result.unwrap(start_package(scope, route, clone(route), target, wait_for_reply))
+    let until = At(c, scope.deadline)
+    let (take conn, _) = result.unwrap(host.accept(mut listener, until))
+    let (take source, take sink) = net.split(take conn)
+    let mut reader = take source
+    let mut request: Bytes = list.with_capacity(2)
+    assert(result.unwrap(host.recv_bounded(mut reader, mut request, 1, until)) == 1)
+    assert(request == b"?")
+    task.cancel(mut child)
+    let Error(Cancelled(_)) = task.join(take child) else {
+        return Error(())
+    }
+    assert(result.unwrap(host.recv_bounded(mut reader, mut request, 1, until)) == 0)
+    let _ = take sink
+    Ok(())
+}
+
+fn pooled(take job: Job[()]) -> Bytes waits {
+    let Depot(base) = clone(job.route.target) else {
+        fail("expected depot")
+    }
+    let session = result
+        .unwrap(client.open(
+        job.network,
+        job.clock,
+        job.tasks,
+        clone(job.route.trust),
+        clone(job.route.target),
+        1,
+    ))
+    let mut body: Bytes = list.with_capacity(64)
+    for path in ["one", "two"] {
+        let request = std.http_client.Fetch(
+            method: "GET",
+            url: "\(base)/\(path)",
+            headers: [],
+            body: [],
+        )
+        let mut response = result.unwrap(client.depot(session, request, job.deadline))
+        assert(std.http_client.status(client.head(response)) == 200)
+        while result.unwrap(client.read(mut response, mut body)) != 0 {}
+    }
+    take body
+}
+
+@test
+fn depot_pool(n: Net, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (take socket, target) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
+    let mut listener = take socket
+    let route = Route(
+        target: Depot("http://localhost:\((int.widen(target.port): u64))"),
+        proxy: None,
+        trust: System,
+    )
+    let scope = Scope(
+        network: n,
+        clock: c,
+        random: r,
+        tasks,
+        budget: 8388608,
+        deadline: host.mono_ns(c) + 5000000000,
+    )
+    let child = result.unwrap(start_depot(scope, route, clone(route), (), pooled))
+    let until = At(c, scope.deadline)
+    let (take conn, _) = result.unwrap(host.accept(mut listener, until))
+    let (take source, take sink) = net.split(take conn)
+    let mut reader = take source
+    let mut writer = take sink
+    for (path, body) in [(b"/one", b"A"), (b"/two", b"B")] {
+        let mut wire: Bytes = list.with_capacity(2048)
+        let mut head = std.http1.head()
+        loop {
+            match std.http1.request(wire, mut head) {
+                Complete => break,
+                Partial => (),
+                _ => return Error(()),
+            }
+            let room = 2048 - list.len(wire)
+            assert(
+                room > 0 && result.unwrap(host.recv_bounded(mut reader, mut wire, room, until)) > 0,
+            )
+        }
+        assert(list.slice(wire, head.target.start, head.target.end) == path)
+        result
+            .unwrap(std.net.send_all(
+            mut writer,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n",
+            body,
+            until,
+        ))
+    }
+    let body = result.unwrap(result.unwrap(task.join(take child)))
+    assert(body == b"AB")
+    let mut trailing: Bytes = list.with_capacity(1)
+    assert(result.unwrap(host.recv_bounded(mut reader, mut trailing, 1, until)) == 0)
+    Ok(())
+}
+
+@test
+fn route_authority(n: Net, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (take socket, target) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
+    let mut listener = take socket
+    let route = local(target.port)
+    let scope = Scope(
+        network: n,
+        clock: c,
+        random: r,
+        tasks,
+        budget: 1048576,
+        deadline: host.mono_ns(c) + 5000000000,
+    )
+    let mut wrong = local(target.port)
+    wrong.trust = Roots(b"another authority")
+    let Error((WrongRoute, _)) = start_package(scope, route, take wrong, target, send_probe) else {
+        return Error(())
+    }
+    let Error((WrongRoute, _)) = start_depot(scope, route, clone(route), target, send_probe) else {
+        return Error(())
+    }
+    let mut proxy = local(target.port)
+    proxy.proxy = Some(client.Endpoint(name: "127.0.0.1", port: target.port, secure: false))
+    let Error((WrongRoute, _)) = start_package(scope, route, take proxy, target, send_probe) else {
+        return Error(())
+    }
+    let mut limited = scope
+    limited.network = result.unwrap(net.narrow(n, [Resolve(names: "localhost")]))
+    let denied = result.unwrap(start_package(limited, route, clone(route), target, send_probe))
+    let Ok(Error((NoConnect, _))) = task.join(take denied) else {
+        return Error(())
+    }
+    let mut small = scope
+    small.budget = 0xffffffffffffffff
+    let Error(
+        (Reservation(_), _),
+    ) = start_package(small, route, clone(route), target, send_probe) else {
+        return Error(())
+    }
+    let Error(TimedOut) = host.accept(mut listener, At(c, host.mono_ns(c) + 10000000)) else {
+        return Error(())
+    }
+    Ok(())
+}
+
+fn scope_probe(take job: Job[(Addr, Addr)]) -> bool waits {
+    let (allowed, denied) = job.input
+    let mut hosts: List[Ip] = list.with_capacity(1)
+    let Error(
+        Denied,
+    ) = host.resolve(job.network, "localhost", mut hosts, At(job.clock, job.deadline)) else {
+        return false
+    }
+    let Error(Denied) = host.listen(job.network, std.net.localhost(0), 1) else {
+        return false
+    }
+    net.permits_connect(job.network, allowed) && !net.permits_connect(job.network, denied)
+}
+
+@test
+fn proxy_and_place(n: Net, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let scope = Scope(
+        network: n,
+        clock: c,
+        random: r,
+        tasks,
+        budget: 1048576,
+        deadline: host.mono_ns(c) + 5000000000,
+    )
+    let origin = std.net.localhost(443)
+    let peer = std.net.localhost(8443)
+    let proxy = client.Endpoint(name: "127.0.0.1", port: peer.port, secure: false)
+    let mut route = local(origin.port)
+    route.proxy = Some(clone(proxy))
+    let package = result
+        .unwrap(start_package(scope, route, clone(route), (peer, origin), scope_probe))
+    assert(result.unwrap(result.unwrap(task.join(take package))))
+    route.target = Place("https://127.0.0.1/path", BridgeHybrid1)
+    let Error(
+        (WrongRoute, _),
+    ) = start_place(scope, route, clone(route), (peer, origin), scope_probe) else {
+        return Error(())
+    }
+    route.proxy = None
+    let mut other = clone(route)
+    other.target = Place("https://127.0.0.1/path", BridgeMlKem1024)
+    let Error(
+        (WrongRoute, _),
+    ) = start_place(scope, route, take other, (origin, peer), scope_probe) else {
+        return Error(())
+    }
+    let place = result.unwrap(start_place(scope, route, clone(route), (origin, peer), scope_probe))
+    assert(result.unwrap(result.unwrap(task.join(take place))))
+    Ok(())
+}

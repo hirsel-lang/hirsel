@@ -1,0 +1,230 @@
+type WriteJob: send {
+    dir: Dir,
+    old: HostFile,
+    fresh: HostFile,
+    base: Base,
+    plan: Plan
+}
+
+fn write_asset(
+    take job: client_scope.Job[WriteJob],
+) -> (Result[(), Refusal], bool, HostFile) waits {
+    let client_scope.Job(network, clock, tasks, route: take route, input: take input, ..) = take job
+    let client_scope.Route(trust: take trust, ..) = take route
+    let WriteJob(
+        dir,
+        old: take old,
+        fresh: take fresh,
+        base: take base,
+        plan: take plan,
+    ) = take input
+    let source: Source = Online(Network(
+        net: network,
+        clock,
+        tasks,
+        trust: take trust,
+        base: take base,
+    ))
+    let mut replacement = Some(take fresh)
+    let mut held = take old
+    let mut interrupted = false
+    let answer = download_to(
+        source,
+        plan,
+        mut held,
+        mut interrupted,
+        fn(mut file: HostFile) -> Result[(), IoError] waits {
+            host.rename(dir, "new", "active")?
+            file = option.unwrap(replace(mut replacement, None))
+            Ok(())
+        },
+    )
+    (take answer, interrupted, take held)
+}
+
+@test
+fn install_scope(root: Dir, n: Net, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (take site, base) = listen(n)
+    let reply = archive_reply("200 OK\r\nContent-Length: 3\r\n\r\nabc")
+    let (take setup, take server) = peer(n, c, tasks, take site, [take reply])
+    let scope = client_scope.Scope(
+        network: n,
+        clock: c,
+        random: r,
+        tasks,
+        budget: 16777216,
+        deadline: host.mono_ns(c) + 5000000000,
+    )
+    let plan = fixture_plan()
+    let mirror_base: Base = Mirror(take base)
+    let url = result.unwrap(asset_url(mirror_base, plan.tag, plan.name))
+    let route = client_scope.Route(
+        target: Release(take url),
+        proxy: None,
+        trust: clone(setup.trust),
+    )
+    let mut wrong = clone(route)
+    wrong.trust = System
+    let mut old = partial(root, "active", b"a")
+    let mut fresh = partial(root, "new", b"")
+    assert(result.unwrap(host.try_lock(mut old)))
+    assert(result.unwrap(host.try_lock(mut fresh)))
+    let job = WriteJob(
+        dir: root,
+        old: take old,
+        fresh: take fresh,
+        base: take mirror_base,
+        plan: take plan,
+    )
+    let Error(
+        (WrongRoute, take saved),
+    ) = client_scope.start_install(scope, route, take wrong, take job, write_asset) else {
+        return Error(())
+    }
+    let mut before: Bytes = list.new()
+    result.unwrap(std.file.read(root, mut before, "active"))
+    assert(before == b"a")
+    let worker = result
+        .unwrap(client_scope.start_install(scope, route, clone(route), take saved, write_asset))
+    let (
+        take answer,
+        interrupted,
+        take active,
+    ) = result.unwrap(result.unwrap(task.join(take worker)))
+    result.unwrap(take answer)
+    result.unwrap(task.join(take server))
+    let mut file = take active
+    assert(!interrupted && content(mut file) == b"abc")
+    let mut reopened = result.unwrap(host.open(root, "active", ReadWrite))
+    assert(!result.unwrap(host.try_lock(mut reopened)) && content(mut reopened) == b"abc")
+    let _ = take file
+    assert(result.unwrap(host.try_lock(mut reopened)))
+    Ok(())
+}
+
+fn first_hop(take job: client_scope.Job[Secret]) -> client.Response waits {
+    let Release(url) = clone(job.route.target) else {
+        fail("expected release")
+    }
+    let session = result
+        .unwrap(client.open(
+        job.network,
+        job.clock,
+        job.tasks,
+        clone(job.route.trust),
+        clone(job.route.target),
+        1,
+    ))
+    let req = std.http_client.Fetch(
+        method: "GET",
+        url: take url,
+        headers: [
+            std.http_client.Header(name: "Accept-Encoding", value: Public(b"identity")),
+            std.http_client.Header(
+                name: "Authorization",
+                value: Protected(b"Bearer ", secret.share(job.input)),
+            ),
+        ],
+        body: [],
+    )
+    result.unwrap(client.release(session, req, job.deadline))
+}
+
+fn next_hop(take job: client_scope.Job[client.Response]) -> Bytes waits {
+    let Release(url) = clone(job.route.target) else {
+        fail("expected release")
+    }
+    let session = result
+        .unwrap(client.open(
+        job.network,
+        job.clock,
+        job.tasks,
+        clone(job.route.trust),
+        clone(job.route.target),
+        1,
+    ))
+    let req = std.http_client.Fetch(
+        method: "GET",
+        url: take url,
+        headers: [std.http_client.Header(name: "Accept-Encoding", value: Public(b"identity"))],
+        body: [],
+    )
+    let client_scope.Job(input: take previous, deadline, ..) = take job
+    let mut response = result.unwrap(client.release_redirect(session, take previous, req, deadline))
+    let mut body: Bytes = list.with_capacity(4)
+    while result.unwrap(client.read(mut response, mut body)) != 0 {}
+    take body
+}
+
+@test
+fn install_redirect(n: Net, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (take first, base) = listen(n)
+    let (take second, other) = listen(n)
+    let (
+        take setup,
+        take origin,
+    ) = peer(
+        n,
+        c,
+        tasks,
+        take first,
+        [
+            exchange(
+                "/start",
+                true, "302 Found\r\nLocation: \(other)/end\r\nContent-Length: 0\r\n\r\n",
+            ),
+        ],
+    )
+    let scope = client_scope.Scope(
+        network: n,
+        clock: c,
+        random: r,
+        tasks,
+        budget: 16777216,
+        deadline: host.mono_ns(c) + 5000000000,
+    )
+    let initial = client_scope.Route(
+        target: Release("\(base)/start"),
+        proxy: None,
+        trust: clone(setup.trust),
+    )
+    let token = result.unwrap(secret.seal(b"pencil", "tls_send(127.0.0.1)"))
+    let child = result
+        .unwrap(client_scope.start_install(scope, initial, clone(initial), take token, first_hop))
+    let previous = result.unwrap(result.unwrap(task.join(take child)))
+    result.unwrap(task.join(take origin))
+    let next = client_scope.Route(
+        target: Release(result.unwrap(client.location(previous))),
+        proxy: None,
+        trust: clone(initial.trust),
+    )
+    let Error(
+        (WrongRoute, take saved),
+    ) = client_scope.start_install(scope, initial, clone(next), take previous, next_hop) else {
+        return Error(())
+    }
+    let mut trap = take second
+    let Error(TimedOut) = host.accept(mut trap, At(c, host.mono_ns(c) + 10000000)) else {
+        return Error(())
+    }
+    let (
+        _,
+        take destination,
+    ) = peer(
+        n,
+        c,
+        tasks,
+        take trap,
+        [exchange("/end", false, "200 OK\r\nContent-Length: 3\r\n\r\nabc")],
+    )
+    let authorized = client_scope.Route(
+        target: Release("\(other)/end"),
+        proxy: None,
+        trust: clone(initial.trust),
+    )
+    let worker = result
+        .unwrap(client_scope.start_install(scope, authorized, take next, take saved, next_hop))
+    assert(result.unwrap(result.unwrap(task.join(take worker))) == b"abc")
+    result.unwrap(task.join(take destination))
+    Ok(())
+}
