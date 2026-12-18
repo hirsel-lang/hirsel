@@ -795,10 +795,12 @@ def check_process(compiler, kit, work):
 
 def linked_move_bytes(compiler, kit, work):
     # Use the linked member so the law can pass overlapping ranges that source loans forbid.
+    # Only move_bytes_member/direct_check/layout is reachable from main, keeping the probe tiny.
     units = [(unit, path.read_bytes()) for path, unit in bootstrap.package_units(
         Path("compiler/hirsel-compiler")) if unit != "main"]
+    units.append(("native", Path("compiler/hirsel-compiler/tests/move_bytes_native_fixture.hirsel").read_bytes()))
     units.append(("main", Path("compiler/hirsel-compiler/tests/move_bytes_fixture.hirsel").read_bytes()))
-    probe = standalone(compiler, kit, units, [], work / "move-bytes-member", 16 << 20)
+    probe = standalone(compiler, kit, units, [], work / "move-bytes-member", WORKER_LIMIT)
     return subprocess.check_output([probe])
 
 
@@ -864,8 +866,13 @@ def check_self_compiled(compiler, kit, work):
         units.append((name, stream[start:start + int(size)]))
     c2 = standalone(compiler, kit, units, [], work / "compiler-c2", 20 << 20)
     c3 = standalone(c2, kit, units, [], work / "compiler-c3", 20 << 20)
-    if c2.read_bytes() != c3.read_bytes():
+    c2_bytes = c2.read_bytes()
+    if c2_bytes != c3.read_bytes():
         raise SystemExit("the self-laid-out compiler does not reproduce itself")
+    print(
+        f"registered Direct: C2 == C3 ({len(c2_bytes)} B, sha256={hashlib.sha256(c2_bytes).hexdigest()})",
+        flush=True,
+    )
     check_move_bytes(linked_move_bytes(c2, kit, work))
     check_heap_lifetime(c2, kit, work)
 
