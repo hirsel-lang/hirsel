@@ -356,6 +356,7 @@ def runtime_fixtures(out, call, Raw, fixture_deps, runtime_deps):
         "hirsel-core-rt-contained": ["contained"],
         "hirsel-core-rt-record": ["contained", "record"],
         "hirsel-core-rt-sim-world": ["contained", "sim-world"],
+        "hirsel-core-rt-sim-without-identity": ["contained", "sim-world", "sim-without-identity"],
     }.items():
         out.append("\n" + call("hirsel_library", name=name, crate="hirsel_core_rt", crate_root="crates/hirsel-core-rt/src/lib.rs",
             srcs=Raw('glob(["crates/hirsel-core-rt/src/**"])'), features=features, deps=runtime_deps(features),
@@ -401,7 +402,10 @@ def runtime_fixtures(out, call, Raw, fixture_deps, runtime_deps):
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-record-runtime-pic", library=":hirsel-core-rt-record-native-host"))
     out.append("\n" + native_host(call, Raw, "hirsel-core-rt-sim-world", ["contained", "sim-world"], fixture_deps))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-sim-world-runtime-pic", library=":hirsel-core-rt-sim-world-native-host"))
-    out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-sim-without-identity-runtime-pic",
+    out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-sim-fault-runtime-pic",
                            library=":hirsel-core-rt-sim-world-native-host", fault_laws=True))
+    out.append("\n" + native_host(call, Raw, "hirsel-core-rt-sim-without-identity", ["contained", "sim-world", "sim-without-identity"], fixture_deps))
+    out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-sim-without-identity-runtime-pic",
+                           library=":hirsel-core-rt-sim-without-identity-native-host", fault_laws=True))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-observed-runtime-pic", library=":hirsel-core-rt-standalone-observed-native-host"))
     out.append("\n" + call("hirsel_core_runtime_archives", name="core-cranelift-runtime-fixtures", library=":core-llvm-runtime-fixture", archive_name="libcore_cranelift_fixture.a", role="program", shipped=False))

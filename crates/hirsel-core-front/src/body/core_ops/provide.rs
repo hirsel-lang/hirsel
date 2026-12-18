@@ -160,13 +160,10 @@ impl Cx<'_, '_, '_> {
                 self.raise_unless(ok, value, written, n);
                 Some(value)
             }
-            HostOp::ProcessTrigger => {
-                self.consume(vals[0], n);
-                None
-            }
             HostOp::ClockAdvance
             | HostOp::ClockAdvanceBoot
             | HostOp::ClockSetWall
+            | HostOp::ProcessTrigger
             | HostOp::CallPayload => None,
             _ => unreachable!(
                 "provider lowering dispatches only the registered virtual port operations"

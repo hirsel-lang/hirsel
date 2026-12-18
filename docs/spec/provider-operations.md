@@ -50,7 +50,7 @@ pub fn advance_to_with_boot(mut h: ClockHand, mono_ns: u64, boot_ns: u64)
 pub fn set_wall(mut h: ClockHand, wall_ms: u64)
 pub fn idle(mut h: ClockHand) -> Option[u64] waits
 pub fn idle_armed(mut h: ClockHand) -> Option[u64] waits
-pub fn trigger(take t: StopTrigger)
+pub fn trigger(mut t: StopTrigger)
 ```
 
 `advance_to`, `set_wall`, `idle` and `idle_armed` are in module `clock`, and `trigger` in module `process`.

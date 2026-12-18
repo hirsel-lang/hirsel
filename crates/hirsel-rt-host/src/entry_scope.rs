@@ -253,7 +253,11 @@ impl OsProcess {
                 Metadata::source(target, n_place, describe_mode)
                     .with_launch_identity(revision, n_place_explicit)
             } else {
-                #[cfg(all(hirsel_fault_laws, feature = "sim-world"))]
+                #[cfg(all(
+                    hirsel_fault_laws,
+                    feature = "sim-world",
+                    feature = "sim-without-identity"
+                ))]
                 let (digest, revision, launch_metadata) =
                     if hirsel_rt_kernel::sim_hooks::is_active() {
                         (

@@ -81,6 +81,8 @@ enum Cell {
 #[derive(Default)]
 struct ProcessCell {
     stopped: bool,
+    #[cfg(all(hirsel_fault_laws, feature = "sim-world"))]
+    delivered: bool,
     waiters: Vec<u64>,
 }
 
@@ -536,9 +538,16 @@ unsafe extern "C" fn issue(state: *mut u8, request: *mut Request, token: u64) ->
             }
         }
         (Cell::Process(process), STOPPED) => {
+            #[cfg(all(hirsel_fault_laws, feature = "sim-world"))]
+            let mut process = lock(process);
+            #[cfg(not(all(hirsel_fault_laws, feature = "sim-world")))]
             let _held = lock(process);
             if !live(state, handle) {
                 return done(WITHDRAWN);
+            }
+            #[cfg(all(hirsel_fault_laws, feature = "sim-world"))]
+            {
+                process.delivered = true;
             }
         }
         (Cell::Port(port), PORT_NEXT) => return next_step(state, port, request.handle, token),
@@ -814,36 +823,44 @@ pub unsafe extern "C" fn hirsel_core_provide_process(context: *mut Context, _sit
     cells.designate(files, provider, Some(CLOSE_CELL))
 }
 
-/// `process.trigger(take t)`: the process stays stopped; every `stopped` wait on it is readied.
+/// `process.trigger(mut t)`: the process stays stopped; every `stopped` wait on it is readied.
 /// # Safety
-/// Context is running and `trigger` is a live StopTrigger, consumed here.
+/// Context is running and `trigger` is a live StopTrigger.
 #[unsafe(no_mangle)]
-#[expect(clippy::unreachable, reason = "a StopTrigger is a process cell")]
 pub unsafe extern "C" fn hirsel_core_process_trigger(
     context: *mut Context,
     trigger: u64,
     site: u64,
 ) -> Outcome {
-    // SAFETY: forwarded; the trigger's carrier is consumed, never closed.
-    let (provider, handle) = unsafe { files(context).registry.take_held(trigger) };
-    if provider.state.is_null() {
-        // SAFETY: forwarded.
+    // SAFETY: forwarded.
+    let Some((Cell::Process(process), state, handle)) = (unsafe { held(context, trigger) }) else {
+        // SAFETY: forwarded; a forgotten trigger's cell was withdrawn.
         return unsafe { withdrawn(context, site) };
-    }
-    // SAFETY: the run pins the cell.
-    let Cell::Process(process) = (unsafe { cell(provider.state) }) else {
-        unreachable!("a StopTrigger designates a process cell")
     };
+    #[cfg(all(hirsel_fault_laws, feature = "sim-world"))]
+    let second_after_delivery;
     let waiters = {
         let mut process = lock(process);
-        if !live(provider.state, handle) {
+        if !live(state, handle) {
             drop(process);
             // SAFETY: forwarded.
             return unsafe { withdrawn(context, site) };
         }
+        #[cfg(all(hirsel_fault_laws, feature = "sim-world"))]
+        {
+            second_after_delivery = process.stopped && process.delivered;
+        }
         process.stopped = true;
         std::mem::take(&mut process.waiters)
     };
+    #[cfg(all(hirsel_fault_laws, feature = "sim-world"))]
+    if second_after_delivery && hirsel_rt_kernel::sim_hooks::is_active() {
+        // SAFETY: `context` is the running task context.
+        unsafe {
+            causes::record(&mut *context, cause::Cause::new(cause::CANCELLED, site));
+        }
+        return Outcome::CANCELLED;
+    }
     for token in waiters {
         readiness::hirsel_core_ready(token);
     }

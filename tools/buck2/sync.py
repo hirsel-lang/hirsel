@@ -672,7 +672,7 @@ def generate(out_root: pathlib.Path, parts=tuple(generated.PARTS)) -> dict[str, 
     # Each slot's base twin leaves out the contained Wasm runtime.
     runtime_features.extend([f for f in features if f != "contained"] for features in list(runtime_features))
     runtime_features.extend([["contained", "standalone", "allocation-count"], ["contained"], ["contained", "record"],
-                             ["contained", "sim-world"], *NATIVE_RUNTIME_FIXTURES.values()])
+                             ["contained", "sim-world"], ["contained", "sim-world", "sim-without-identity"], *NATIVE_RUNTIME_FIXTURES.values()])
     env = rust_environment.environment(ROOT)
     cargo_home = rust_environment.cargo_home(ROOT, env)
     with tempfile.TemporaryDirectory(prefix="hirsel-sync-cargo-") as temporary:
