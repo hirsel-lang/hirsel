@@ -1,0 +1,145 @@
+fn cap(recv: u32, tune: bool, dscp: u64) -> Rule {
+    SocketCeiling(
+        max_recv_bytes: recv,
+        max_send_bytes: 4096,
+        max_busy_poll_us: 0,
+        allow_tcp_tuning: tune,
+        allow_sw_stamps: true,
+        allow_hw_stamps: false,
+        allowed_dscp: dscp,
+    )
+}
+
+fn install_one(take grant: Grant, charge: u64) -> Grant {
+    assert(charge == 64)
+    take grant
+}
+
+@test
+fn narrowing_never_recovers_a_withheld_port_option_or_mark() -> Result[(), ()] {
+    let root = admitted([
+        permits_ports(Connect, V4(0, 0, 0, 0), 0, 80, 443),
+        permits_ports(Listen, V4(0, 0, 0, 0), 0, 1, 65535),
+    ])
+    assert(ceiling(root) == None)
+    let listed: List[
+        Rule,
+    ] = [
+        restricted(V4(192, 31, 196, 0), 24),
+        cap(8192, false, 0x8000000000000003),
+        cap(1024, true, 0x8000000000000005),
+    ]
+    let Ok(take child) = narrow(root, listed, install_one) else {
+        return Error(())
+    }
+    let Ok(
+        take limited,
+    ) = narrow(
+        child,
+        [
+            permits_ports(Connect, V4(192, 31, 0, 0), 16, 443, 65535),
+            permits_ports(Listen, V4(0, 0, 0, 0), 0, 1, 65535),
+        ],
+        install_one,
+    ) else {
+        return Error(())
+    }
+    let peer = Addr(ip: V4(192, 31, 196, 1), port: 443)
+    assert(preflight(limited.rules, Connect, peer) == CheckLocal)
+    assert(preflight(limited.rules, Listen, peer) == Missing)
+    assert(preflight(limited.rules, Connect, Addr(ip: peer.ip, port: 444)) == Missing)
+    assert(preflight(limited.rules, Connect, Addr(ip: peer.ip, port: 442)) == Missing)
+    assert(preflight(limited.rules, Connect, Addr(ip: V4(192, 31, 197, 1), port: 443)) == Missing)
+    assert(permits_dscp(limited, 0xffffffffffffffff, 63))
+    assert(!permits_dscp(limited, 1, 63))
+    assert(!permits_dscp(limited, 7, 1) && !permits_dscp(limited, 7, 2))
+    assert(!permits_dscp(limited, 7, 64))
+    let mut options = net.tcp_defaults()
+    options.recv_bytes = 1024
+    let Ok(()) = check_tcp(limited, options, false) else {
+        return Error(())
+    }
+    options.recv_bytes = 1025
+    let Error(Denied) = check_tcp(limited, options, false) else {
+        return Error(())
+    }
+    options.recv_bytes = 0
+    options.nodelay = false
+    let Error(Denied) = check_tcp(limited, options, true) else {
+        return Error(())
+    }
+    let Error(Other(0x40000003)) = check_tcp(root, options, true) else {
+        return Error(())
+    }
+    options.keepalive = Some(TcpKeepalive(idle_s: 1, interval_s: 0, count: 1))
+    let Error(Other(22)) = check_tcp(limited, options, true) else {
+        return Error(())
+    }
+    let Error(
+        Invalid(),
+    ) = narrow(
+        child,
+        [loopback_rule(), cap(0x80000000, true, 1)],
+        fn(take _g: Grant, _charge: u64) -> Grant {
+            fail("published invalid grant")
+        },
+    ) else {
+        return Error(())
+    }
+    let Ok(take empty) = narrow(
+        child,
+        [loopback_rule()],
+        fn(take g: Grant, charge: u64) -> Grant {
+            assert(charge == 24)
+            take g
+        },
+    ) else {
+        return Error(())
+    }
+    assert(preflight(empty.rules, Connect, peer) == Missing && ceiling(empty) == ceiling(limited))
+    Ok(())
+}
+
+@test
+fn udp_slots_and_timestamp_domains_are_checked_before_issue() -> Result[(), ()] {
+    let root = admitted([permits_ports(UdpBind, V4(127, 0, 0, 1), 32, 1, 65535)])
+    let Ok(()) = check_udp(root, net.udp_defaults()) else {
+        return Error(())
+    }
+    for (
+        slots,
+        slot_bytes,
+    ) in [
+        (0u32, 1536u32),
+        (3u32, 1536u32),
+        (65536u32, 1536u32),
+        (1u32, 1528u32),
+        (1u32, 1537u32),
+        (32768u32, 65800u32),
+    ] {
+        let options = UdpOptions(
+            slots,
+            slot_bytes,
+            recv_bytes: 0,
+            send_bytes: 0,
+            busy_poll_us: 0,
+            stamps: None,
+        )
+        let Error(Other(22)) = check_udp(root, options) else {
+            return Error(())
+        }
+    }
+    let mut mask = TimestampMask(
+        rx: false,
+        tx_sched: false,
+        tx_sw: false,
+        tx_hw: false,
+        tx_ack: false,
+    )
+    assert(!valid_stamps(Software, mask, false))
+    mask.tx_hw = true
+    assert(!valid_stamps(Software, mask, false) && valid_stamps(Hardware, mask, true))
+    mask.tx_ack = true
+    assert(valid_stamps(Hardware, mask, false) && !valid_stamps(Hardware, mask, true))
+    Ok(())
+}
