@@ -1,0 +1,288 @@
+pub type Limits {
+    bytes: u64,
+    rows: u64,
+    candidates: u64,
+    payload_bytes: u64,
+}
+
+pub type Refusal = Damaged | Truncated
+
+// Structural validation grants no trust. This owner cannot export a body
+// or authorize replay, even when every digest and checksum agrees.
+pub opaque type Unverified {
+    snapshot: Bytes,
+    first: u64,
+    count: u64,
+}
+
+const HEAD: u64 = 24
+
+const ROW: u64 = 64
+
+const AUTH: u64 = 88
+
+const TAIL: u64 = 72
+
+fn half(b: Bytes, at: u64) -> u64 noalloc {
+    let n: u32 = list.word_le(b, at)
+    int.widen(n)
+}
+
+fn origin(b: Bytes, row: u64) -> u64 noalloc {
+    let n: u16 = list.word_le(b, row + 2)
+    int.widen(n)
+}
+
+fn zero(b: Bytes, start: u64, end: u64) -> bool noalloc {
+    for i in start .. end {
+        if b[i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn digest(b: Bytes, at: u64) -> View[Bytes] in b noalloc {
+    list.slice(b, at, at + 32)
+}
+
+fn matches_hash(hash: Inline[u8, 32], expected: Bytes) -> bool noalloc {
+    for i in 0u64 .. 32 {
+        if hash[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn check_index(b: Bytes, index: u64, auth: u64, tail: u64) -> Result[(), Refusal] noalloc {
+    if list.word_le(b, auth) != 1u64
+        || list.word_le(b, auth + 8) != 1u64
+        || !zero(b, auth + 16, auth + 48)
+        || list.word_le(b, auth + 48) != 32u64 {
+        return Error(Damaged)
+    }
+    let mut sha = std.sha256.start()
+    std.sha256.add(mut sha, b, 0, HEAD)
+    std.sha256.add(mut sha, b, index, auth)
+    std.sha256.add(mut sha, b, tail, tail + 24)
+    let root = std.sha256.finish(sha)
+    if !matches_hash(root, digest(b, tail + 24)) {
+        return Error(Damaged)
+    }
+    let mut check = std.check.start()
+    std.check.add(mut check, b, 0, HEAD)
+    std.check.add(mut check, b, index, tail + 56)
+    if std.check.finish(check) != list.word_le(b, tail + 56) {
+        return Error(Damaged)
+    }
+    Ok(())
+}
+
+// The origin commits to N, RECORD, P, LE64 length and the exact body.
+// This public consistency check cannot establish a trusted writer.
+fn committed(body: Bytes, scope: Bytes, name: Bytes, expected: Bytes) -> bool noalloc {
+    let n = list.len(body)
+    let mut sha = std.sha256.start()
+    let domain = string.as_bytes("hirsel.direct-check-record.v1")
+    std.sha256.add(mut sha, domain, 0, list.len(domain))
+    std.sha256.add_byte(mut sha, 0)
+    std.sha256.add(mut sha, scope, 0, 32)
+    std.sha256.add_byte(mut sha, 1)
+    std.sha256.add(mut sha, name, 0, 32)
+    for i in 0u64 .. 8 {
+        std.sha256.add_byte(mut sha, int.truncate(n >> (8 * i)))
+    }
+    std.sha256.add(mut sha, body, 0, n)
+    let hash = std.sha256.finish(sha)
+    matches_hash(hash, expected)
+}
+
+type Index {
+    start: u64,
+    rows: u64,
+    bits: u64,
+    fanout: u64,
+    origins: u64,
+}
+
+fn open_index(b: Bytes, limits: Limits) -> Result[Index, Refusal] noalloc {
+    let size = list.len(b)
+    if size > limits.bytes {
+        return Error(Truncated)
+    }
+    if size < HEAD + AUTH + TAIL
+        || list.compare_bytes(list.slice(b, 0, 8), string.as_bytes("HIRSELPK")) != Equal
+        || list.word_le(b, 8) != 3u64
+        || list.word_le(b, 16) != 4u64
+        || list.compare_bytes(list.slice(b, size - 8, size), string.as_bytes("HPACKEND")) != Equal {
+        return Error(Damaged)
+    }
+    let tail = size - TAIL
+    let auth = tail - AUTH
+    let start: u64 = list.word_le(b, tail)
+    let rows = half(b, tail + 8)
+    let origins = half(b, tail + 12)
+    if rows > limits.rows {
+        return Error(Truncated)
+    }
+    // One LOCAL sentinel, then one distinct content commitment per
+    // RECORD. The row origin field is a u16. All extents below fit u64.
+    if rows == 0 || origins != rows + 1 || origins > 65536 || start < HEAD || start > auth {
+        return Error(Damaged)
+    }
+    let mut bits = 0u64
+    while bits < 16 && (8u64 << bits) <= rows {
+        bits += 1
+    }
+    let fan = 4u64 << bits
+    if list.word_le(b, tail + 16) != bits || auth - start != rows * ROW + fan + origins * 32 {
+        return Error(Damaged)
+    }
+    check_index(b, start, auth, tail)?
+    let table = auth - origins * 32
+    if !zero(b, table, table + 32) {
+        return Error(Damaged)
+    }
+    for i in 1u64 .. origins {
+        let at = table + i * 32
+        if list.compare_bytes(digest(b, at - 32), digest(b, at)) != Less {
+            return Error(Damaged)
+        }
+    }
+    Ok(Index(start: start, rows: rows, bits: bits, fanout: table - fan, origins: table))
+}
+
+fn validate_rows(b: Bytes, index: Index) -> Result[(), Refusal] noalloc {
+    let mut next = HEAD
+    let mut bucket = 0u64
+    let mut used: Inline[u64, 1024] = [0; 1024]
+    for i in 0u64 .. index.rows {
+        let row = index.start + i * ROW
+        let id = origin(b, row)
+        let name = digest(b, row + 8)
+        let n = half(b, row + 48)
+        if b[row] != 1
+            || b[row + 1] != 0
+            || id == 0
+            || id > index.rows
+            || half(b, row + 4) != 0
+            || list.word_le(b, row + 40) != next
+            || n != half(b, row + 52)
+            || n == 0 {
+            return Error(Damaged)
+        }
+        let bit = 1u64 << (id % 64)
+        if (used[id / 64] & bit) != 0 {
+            return Error(Damaged)
+        }
+        used[id / 64] = used[id / 64] | bit
+        let padded = (n + 7) / 8 * 8
+        if padded > index.start - next || !zero(b, next + n, next + padded) {
+            return Error(Damaged)
+        }
+        next += padded
+        if i > 0 {
+            let order = list.compare_bytes(digest(b, row - ROW + 8), name)
+            if order == Greater || (order == Equal && origin(b, row - ROW) >= id) {
+                return Error(Damaged)
+            }
+        }
+        let prefix: u16 = list.word_be(name, 0)
+        let slot: u64 = int.widen(prefix)
+        while bucket < (slot >> (16 - index.bits)) {
+            if half(b, index.fanout + bucket * 4) != i {
+                return Error(Damaged)
+            }
+            bucket += 1
+        }
+    }
+    while bucket < (1u64 << index.bits) {
+        if half(b, index.fanout + bucket * 4) != index.rows {
+            return Error(Damaged)
+        }
+        bucket += 1
+    }
+    if next != index.start {
+        return Error(Damaged)
+    }
+    Ok(())
+}
+
+fn candidates(
+    b: Bytes,
+    index: Index,
+    name: Bytes,
+    limits: Limits,
+) -> Result[(u64, u64), Refusal] noalloc {
+    let high: u16 = list.word_be(name, 0)
+    let prefix: u64 = int.widen(high)
+    let slot = prefix >> (16 - index.bits)
+    let at = index.fanout + slot * 4
+    let lo = if slot == 0 {
+        0u64
+    } else {
+        half(b, at - 4)
+    }
+    let hi = half(b, at)
+    let mut first = 0u64
+    let mut count = 0u64
+    let mut remaining = limits.payload_bytes
+    for i in lo .. hi {
+        let row = index.start + i * ROW
+        let order = list.compare_bytes(digest(b, row + 8), name)
+        if order == Greater {
+            break
+        }
+        if order == Less {
+            continue
+        }
+        let n = half(b, row + 48)
+        if count == limits.candidates || n > remaining {
+            return Error(Truncated)
+        }
+        remaining -= n
+        if count == 0 {
+            first = row
+        }
+        count += 1
+    }
+    Ok((first, count))
+}
+
+pub fn inspect(
+    take snapshot: Bytes,
+    scope: Bytes,
+    name: Bytes,
+    limits: Limits,
+) -> Result[Unverified, Refusal] noalloc {
+    if list.len(scope) != 32 || list.len(name) != 32 {
+        return Error(Damaged)
+    }
+    let index = open_index(snapshot, limits)?
+    validate_rows(snapshot, index)?
+    let (first, count) = candidates(snapshot, index, name, limits)?
+    let found = Unverified(snapshot: take snapshot, first: first, count: count)
+    for i in 0u64 .. count {
+        let row = first + i * ROW
+        let Some(body) = payload(found, i) else {
+            return Error(Damaged)
+        }
+        let expected = digest(found.snapshot, index.origins + origin(found.snapshot, row) * 32)
+        if std.check.xxh3(body, 0, list.len(body)) != list.word_le(found.snapshot, row + 56)
+            || !committed(body, scope, name, expected) {
+            return Error(Damaged)
+        }
+    }
+    Ok(take found)
+}
+
+fn payload(found: Unverified, i: u64) -> Option[View[Bytes]] in found noalloc {
+    if i >= found.count {
+        return None
+    }
+    let row = found.first + i * ROW
+    let start: u64 = list.word_le(found.snapshot, row + 40)
+    let n = half(found.snapshot, row + 48)
+    Some(list.slice(found.snapshot, start, start + n))
+}
