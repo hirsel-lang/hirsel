@@ -238,6 +238,8 @@ def drill(hirsel, work):
     backup2_line = run("store", "backup", source, export2, "--custody", custody).strip()
     stamp2 = backup2_line.split()
     assert stamp2[0] == "backup" and stamp2[1] == stamp[1] and stamp2[5].startswith("2:"), stamp2
+    # Rotation advanced custody to epoch 2, so the second backup is sealed at epoch 2.
+    assert json.loads(anchor_file.read_bytes())["epoch"] == 2
     moved_proc = subprocess.run(
         [hirsel, "store", "backup", source, export, "--custody", custody],
         cwd=work, env=env, text=True, capture_output=True, check=False,
