@@ -1,12 +1,18 @@
+use hirsel_core_program_tests::Checked;
+
+const PAIR: &str = include_str!("protected_pair.hirsel");
+
 /// `core/core/protected.authority` is exactly the rows the kit's protected form
-/// sites generate, over the production modules and every `// test-of:`
+/// sites generate over production, the typed pair and every `// test-of:`
 /// compilation: a missing, extra, altered or unsorted row fails here before a
 /// host denies the entry at Invoke.
 #[test]
 fn protected_authority_is_generated_from_the_kit() {
-    use hirsel_core_program_tests::Checked;
     let repo = hirsel_core_program_tests::repo();
-    let mut checked = vec![Checked::source("", None)];
+    let mut checked = vec![
+        Checked::source("", None),
+        Checked::core_with_fixture("protected_hkdf_sha256", PAIR),
+    ];
     let mut tests: Vec<_> = std::fs::read_dir(repo.join("core/core/tests"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -42,7 +48,6 @@ fn protected_authority_is_generated_from_the_kit() {
 /// Only a change to reviewed semantics changes the operator grant.
 #[test]
 fn protected_identity_binds_the_kernel_closure() {
-    use hirsel_core_program_tests::Checked;
     let fixture = |shift: &str, step: &str, extra: &str| {
         format!(
             r#"
@@ -182,7 +187,6 @@ fn checked_hirsel_component_is_independent_of_application_code() {
     use hirsel_core_ids::{CodegenProfile, DefPath};
     use hirsel_core_ir::Identity;
     use hirsel_core_layout::Target;
-    use hirsel_core_program_tests::Checked;
     let root =
         Identity::plain(DefPath::from_full("core@1/protected_hkdf_sha256/derive_secret").unwrap());
     let first = Checked::source("", None);
@@ -231,13 +235,8 @@ fn checked_hirsel_component_is_independent_of_application_code() {
 
 #[test]
 fn protected_pair_has_exact_roles_layout_and_disclosure() {
-    use hirsel_core_program_tests::Checked;
-    let source = std::fs::read_to_string(
-        hirsel_core_program_tests::repo().join("core/core/tests/protected_pair.hirsel"),
-    )
-    .unwrap();
     let check = |text: &str| Checked::core_with_fixture("protected_hkdf_sha256", text);
-    let ok = check(&source);
+    let ok = check(PAIR);
     if let Some(d) = ok.product.diagnostics.first() {
         panic!("{}", ok.product.render_refusal(d).unwrap());
     }
@@ -282,7 +281,7 @@ fn protected_pair_has_exact_roles_layout_and_disclosure() {
             "a protected invocation requires a secret fn",
         ),
     ] {
-        let bad = check(&source.replacen(before, after, 1));
+        let bad = check(&PAIR.replacen(before, after, 1));
         let errors = bad
             .product
             .diagnostics
@@ -299,7 +298,6 @@ fn protected_pair_has_exact_roles_layout_and_disclosure() {
 #[test]
 fn private_credential_operations_stay_in_the_checked_module() {
     use hirsel_core_ir::{Callee, HostOp, Identity, RtOp, wf};
-    use hirsel_core_program_tests::Checked;
     let checked = Checked::source("", None);
     if let Some(d) = checked.product.diagnostics.first() {
         panic!("{}", checked.product.render_refusal(d).unwrap());
