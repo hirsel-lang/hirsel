@@ -87,6 +87,7 @@ type DialJob: send {
     trust: Trust,
     profile: tls.TlsProfile,
     presenting: Option[Presenting],
+    proxy: Option[Arc[http_client.Proxy]],
     site: Arc[Site],
     deadline: u64,
     id: u64,
@@ -107,6 +108,7 @@ type Coordinator: send {
     trust: Trust,
     profile: tls.TlsProfile,
     identities: List[Entry],
+    proxy: Option[Arc[http_client.Proxy]],
     conns_max: u64,
     waiters_max: u64,
     idle_ns: u64,
@@ -363,8 +365,25 @@ pub fn pool(
     take identities: List[http_client.Identity],
     cfg: http_client.Limits,
 ) -> Result[Pool, http_client.PoolError] {
+    pool_with_proxy(n, c, tasks, take trust, profile, take identities, NoProxy, cfg)
+}
+
+pub fn pool_with_proxy(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    take trust: Trust,
+    profile: tls.TlsProfile,
+    take identities: List[http_client.Identity],
+    take proxy: http_client.ProxyPolicy,
+    cfg: http_client.Limits,
+) -> Result[Pool, http_client.PoolError] {
     let cost = pool_charge(trust, cfg)?
     let table = identity_table(take identities)?
+    let proxy_arc: Option[Arc[http_client.Proxy]] = match take proxy {
+        NoProxy => None,
+        Route(take p) => Some(arc.new(take p)),
+    }
     let conns: u64 = int.widen(cfg.conns_max)
     let waiting: u64 = int.widen(cfg.waiters_max)
     let opened = bound bytes cost.total {
@@ -377,6 +396,7 @@ pub fn pool(
             trust: take trust,
             profile,
             identities: take table,
+            proxy: take proxy_arc,
             conns_max: conns,
             waiters_max: waiting,
             idle_ns: cfg.idle_ns,
@@ -610,12 +630,17 @@ fn start_dial(mut co: Coordinator, mut dials: List[Dial], take c: Checkout) {
     let id = co.next_id
     co.next_id += 1
     co.live += 1
+    let proxy_ref: Option[Arc[http_client.Proxy]] = match co.proxy {
+        Some(p) => Some(arc.share(p)),
+        None => None,
+    }
     let job = DialJob(
         net: co.net,
         clock: co.clock,
         trust: clone(co.trust),
         profile: co.profile,
         presenting: take presenting,
+        proxy: take proxy_ref,
         site: arc.share(site),
         deadline,
         id,
@@ -808,11 +833,17 @@ fn open(
     trust: Trust,
     profile: tls.TlsProfile,
     presenting: Option[Presenting],
+    proxy: Option[Arc[http_client.Proxy]],
     site: Arc[Site],
     deadline: u64,
 ) -> Result[http_client.Connection, http_client.FetchError] waits {
     if host.mono_ns(c) >= deadline {
         return Error(Http(Deadline))
+    }
+    if let Some(p) = proxy {
+        if http_client.proxy_applies(p, site.host, site.port, site.tls) {
+            return open_via_proxy(n, c, trust, profile, presenting, site, p, deadline)
+        }
     }
     if let Ok(ip) = net.parse_ip(site.host) {
         return result.map_err(
@@ -849,6 +880,7 @@ fn dial_task(take job: DialJob) -> Result[http_client.Connection, http_client.Fe
         job.trust,
         job.profile,
         job.presenting,
+        job.proxy,
         job.site,
         job.deadline,
     )
@@ -1224,6 +1256,10 @@ fn response(
     Ok(take r)
 }
 
+fn allow_any_redirect(_hop: http_client.RedirectHop) -> bool noalloc {
+    true
+}
+
 fn run(
     cl: Client,
     take first: HopUrl,
@@ -1231,10 +1267,15 @@ fn run(
     request_headers: List[http_client.Header],
     request_body: List[http_client.Segment],
     confined: bool,
+    https_only: bool,
     deadline_ns: u64,
     connect_ns: Option[u64],
     silence_ns: Option[u64],
+    allow_redirect: scoped[view] fn(http_client.RedirectHop) -> bool,
 ) -> Result[Response, http_client.FetchError] waits {
+    if https_only && !first.site.tls {
+        return Error(Scheme)
+    }
     let mut current = take first
     let mut kept: Option[Lease] = None
     let mut followed: u8 = 0
@@ -1277,9 +1318,23 @@ fn run(
                     if followed == max {
                         return Error(TooManyRedirects)
                     }
+                    if https_only && !next.site.tls {
+                        return Error(Scheme)
+                    }
                     let same = same_site(current.site, next.site)
                     if !same && confined {
                         return Error(CrossOrigin)
+                    }
+                    let candidate = http_client.RedirectHop(
+                        from_url: string.from(current.text),
+                        to_url: string.from(next.text),
+                        status: code,
+                        hop: followed + 1,
+                        same_origin: same,
+                        https: next.site.tls,
+                    )
+                    if !allow_redirect(candidate) {
+                        return Error(RedirectDenied)
                     }
                     if code == 303 || (code == 301 || code == 302) && method == "POST" {
                         dropped = true
@@ -1325,9 +1380,11 @@ pub fn fetch(
         req.headers,
         req.body,
         false,
+        false,
         deadline_ns,
         cl.limits.connect_ns,
         cl.limits.silence_ns,
+        allow_any_redirect,
     )
 }
 
@@ -1344,9 +1401,34 @@ pub fn fetch_timed(
         req.headers,
         req.body,
         false,
+        false,
         timing.deadline_ns,
         effective_timeout(timing.connect_ns, cl.limits.connect_ns),
         effective_timeout(timing.silence_ns, cl.limits.silence_ns),
+        allow_any_redirect,
+    )
+}
+
+pub fn fetch_checked(
+    cl: Client,
+    req: http_client.Fetch,
+    timing: http_client.Timing,
+    https_only: bool,
+    allow_redirect: scoped[view] fn(http_client.RedirectHop) -> bool,
+) -> Result[Response, http_client.FetchError] waits {
+    let first = parse_url(string.from(req.url))?
+    run(
+        cl,
+        take first,
+        req.method,
+        req.headers,
+        req.body,
+        false,
+        https_only,
+        timing.deadline_ns,
+        effective_timeout(timing.connect_ns, cl.limits.connect_ns),
+        effective_timeout(timing.silence_ns, cl.limits.silence_ns),
+        allow_redirect,
     )
 }
 
@@ -1616,9 +1698,11 @@ pub fn call(
         req.headers,
         req.body,
         true,
+        false,
         deadline_ns,
         e.client.limits.connect_ns,
         e.client.limits.silence_ns,
+        allow_any_redirect,
     )
 }
 
@@ -1678,9 +1762,11 @@ pub fn get(
         headers,
         body,
         false,
+        false,
         deadline_ns,
         cl.limits.connect_ns,
         cl.limits.silence_ns,
+        allow_any_redirect,
     )?
     let h = read_all(take r, mut out, cl.limits.body_max)?
     Ok(http_client.status(h))

@@ -198,6 +198,17 @@ pub type Timing: key + send {
 }
 pub fn timing(deadline_ns: u64, connect_ns: Option[u64], silence_ns: Option[u64]) -> Timing noalloc
 pub fn set_silence(mut c: Connection, silence_ns: Option[u64]) noalloc
+pub type ProxyError: key + send = InvalidUrl | UnsupportedScheme | Refused(u16) | AuthRequired | MalformedResponse | TunnelClosed
+pub opaque type Proxy: shareable + send
+pub type ProxyPolicy: send = NoProxy | Route(Proxy)
+pub fn proxy(url: String, no_proxy: String) -> Result[Proxy, ProxyError]
+pub fn proxy_from_values(https_proxy: Option[String], all_proxy: Option[String], no_proxy: Option[String]) -> Result[ProxyPolicy, ProxyError]
+pub fn proxy_from_env(e: Env) -> Result[ProxyPolicy, ProxyError]
+pub fn proxy_host(p: Proxy) -> View[String] in p noalloc
+pub fn proxy_port(p: Proxy) -> u16 noalloc
+pub fn proxy_bypasses(p: Proxy, host: String, port: u16) -> bool noalloc
+pub fn proxy_for(policy: ProxyPolicy, host: String, port: u16, secure: bool) -> Option[(String, u16)]
+pub type RedirectHop: send { from_url: String, to_url: String, status: u16, hop: u8, same_origin: bool, https: bool }
 pub fn limits(body_max: u64) -> Limits
 pub opaque type Pool
 pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64)
@@ -205,6 +216,7 @@ pub fn pool_bytes(trust: Trust, cfg: Limits) -> Result[u64, PoolError] noalloc
 pub fn pool(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, cfg: Limits) -> Result[Pool, PoolError]
 pub type Identity { names: String, chain: List[Bytes], key: Secret[Bytes] }
 pub fn pool_presenting(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, take identities: List[Identity], cfg: Limits) -> Result[Pool, PoolError]
+pub fn pool_with_proxy(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, take identities: List[Identity], take proxy: ProxyPolicy, cfg: Limits) -> Result[Pool, PoolError]
 pub opaque type Client: send
 pub fn handle(p: Pool) -> Client noalloc
 pub fn share(cl: Client) -> Client noalloc
@@ -214,10 +226,11 @@ pub type Fetch: send { method: String, url: String, headers: List[Header], body:
 pub type Call: send { method: String, target: String, headers: List[Header], body: List[Segment] }
 pub type ContentCoding: key + send = Gzip | Deflate | Zstd
 pub type CodingError: send = Unsupported | Flate(flate.FlateError) | Zstd(zstd.ZstdError)
-pub type FetchError: send = Http(Error) | Uncertain(Error) | Url(uri.Error) | Scheme | UserInfo | Resolve(NetError) | NoAddress | Location | TooManyRedirects | CrossOriginSecret | CrossOrigin | Coding(CodingError) | Busy | Gone
+pub type FetchError: send = Http(Error) | Uncertain(Error) | Url(uri.Error) | Scheme | UserInfo | Resolve(NetError) | NoAddress | Location | TooManyRedirects | CrossOriginSecret | CrossOrigin | Coding(CodingError) | Busy | Gone | Proxy(ProxyError) | RedirectDenied
 pub opaque type Response: send
 pub fn fetch(cl: Client, req: Fetch, deadline_ns: u64) -> Result[Response, FetchError] waits
 pub fn fetch_timed(cl: Client, req: Fetch, timing: Timing) -> Result[Response, FetchError] waits
+pub fn fetch_checked(cl: Client, req: Fetch, timing: Timing, https_only: bool, allow_redirect: scoped[view] fn(RedirectHop) -> bool) -> Result[Response, FetchError] waits
 pub fn fetch_guarded[G](cl: Client, req: Fetch, deadline_ns: u64, acquire: scoped[view] fn() -> Option[G] waits) -> Result[Response, FetchError] waits
 pub fn call(e: Endpoint, req: Call, deadline_ns: u64) -> Result[Response, FetchError] waits
 pub fn fetch_all(cl: Client, mut out: Bytes, req: Fetch, deadline_ns: u64) -> Result[ResponseHead, FetchError] waits

@@ -25,8 +25,662 @@ fn read_deadline(c: Connection) -> u64 noalloc {
     }
 }
 
+/// Typed proxy configuration and CONNECT tunnel refusals, distinct from origin
+/// transport failures.
+pub type ProxyError: key + send =
+    InvalidUrl
+    | UnsupportedScheme
+    | Refused(u16)
+    | AuthRequired
+    | MalformedResponse
+    | TunnelClosed
+
+type NoProxyRule: shareable + send =
+    Any(Option[u16])
+    | Exact(String, Option[u16])
+    | Suffix(String, Option[u16])
+    | Prefix(String, Option[u16])
+    | Cidr(net.Prefix, Option[u16])
+
+/// A parsed HTTP CONNECT proxy endpoint and its `NO_PROXY` bypass list.
+pub opaque type Proxy: shareable + send {
+    host: String,
+    port: u16,
+    auth: Option[Bytes],
+    https_only: bool,
+    no_proxy: List[NoProxyRule]
+}
+
+/// Explicit proxy policy for a pool. `NoProxy` ignores environment variables.
+pub type ProxyPolicy: send = NoProxy | Route(Proxy)
+
+/// Candidate redirect hop passed to `fetch_checked`'s route validator before
+/// draining or dialing the next target.
+pub type RedirectHop: send {
+    from_url: String,
+    to_url: String,
+    status: u16,
+    hop: u8,
+    same_origin: bool,
+    https: bool
+}
+
+fn is_ascii_space(b: u8) -> bool noalloc {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fn trim_ascii(text: String) -> View[String] in text noalloc {
+    let raw = string.as_bytes(text)
+    let mut lo: u64 = 0
+    let mut hi = list.len(raw)
+    while lo < hi && is_ascii_space(raw[lo]) {
+        lo += 1
+    }
+    while hi > lo && is_ascii_space(raw[hi - 1]) {
+        hi -= 1
+    }
+    string.slice(text, lo, hi)
+}
+
+fn lower_byte(b: u8) -> u8 noalloc {
+    if b >= b'A' && b <= b'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn ascii_eq_lower(input: String, lower_pat: String) -> bool noalloc {
+    let a = string.as_bytes(input)
+    let b = string.as_bytes(lower_pat)
+    let n = list.len(a)
+    if n != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. n {
+        if lower_byte(a[i]) != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn ascii_starts_lower(input: String, lower_pre: String) -> bool noalloc {
+    let a = string.as_bytes(input)
+    let b = string.as_bytes(lower_pre)
+    let m = list.len(b)
+    if list.len(a) < m {
+        return false
+    }
+    for i in 0u64 .. m {
+        if lower_byte(a[i]) != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn ascii_ends_lower(input: String, lower_suf: String) -> bool noalloc {
+    let a = string.as_bytes(input)
+    let b = string.as_bytes(lower_suf)
+    let n = list.len(a)
+    let m = list.len(b)
+    if n < m {
+        return false
+    }
+    let off = n - m
+    for i in 0u64 .. m {
+        if lower_byte(a[off + i]) != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_port_str(text: String) -> Option[u16] noalloc {
+    let Ok(value) = (int.parse(text) : Result[u16, ParseError]) else {
+        return None
+    }
+    if value == 0 {
+        return None
+    }
+    Some(value)
+}
+
+fn lower_copy(text: String) -> String {
+    let mut out = string.with_capacity(string.byte_len(text))
+    string.push_lower(mut out, text)
+    take out
+}
+
+fn strip_trailing_dot(text: String) -> View[String] in text noalloc {
+    let n = string.byte_len(text)
+    if n > 1 && string.ends_with(text, ".") {
+        string.slice(text, 0, n - 1)
+    } else {
+        string.slice(text, 0, n)
+    }
+}
+
+fn parse_no_proxy_entry(raw: String) -> Option[NoProxyRule] {
+    let token = trim_ascii(raw)
+    let len = string.byte_len(token)
+    if len == 0 {
+        return None
+    }
+    if token == "*" {
+        return Some(Any(None))
+    }
+    let tok = string.as_bytes(token)
+    // Bracketed IPv6: [::1] or [::1]:8080
+    if tok[0] == b'[' {
+        let mut close: u64 = 0
+        for i in 1u64 .. len {
+            if tok[i] == b']' {
+                close = i
+                break
+            }
+        }
+        if close <= 1 {
+            return None
+        }
+        let inner = string.slice(token, 1, close)
+        let port: Option[u16] = if close + 1 == len {
+            None
+        } else if close + 2 < len && tok[close + 1] == b':' {
+            let Some(p) = parse_port_str(string.slice(token, close + 2, len)) else {
+                return None
+            }
+            Some(p)
+        } else {
+            return None
+        }
+        if string.contains(inner, "/") {
+            let Some(p) = net.parse_prefix(inner) else {
+                return None
+            }
+            return Some(Cidr(p, port))
+        }
+        return Some(Exact(lower_copy(inner), port))
+    }
+    // CIDR: 127.0.0.0/8, ::1/128, or 127.0.0.0/8:8080
+    if let Some((left, right)) = string.split_once(token, "/") {
+        let (cidr_text, port): (View[String], Option[u16]) = if let Some(
+            (bits_str, port_str),
+        ) = string.split_once(right, ":") {
+            let Some(p) = parse_port_str(port_str) else {
+                return None
+            }
+            let slash_end = string.byte_len(left) + 1 + string.byte_len(bits_str)
+            (string.slice(token, 0, slash_end), Some(p))
+        } else {
+            (string.slice(token, 0, len), None)
+        }
+        let Some(prefix) = net.parse_prefix(cidr_text) else {
+            return None
+        }
+        return Some(Cidr(prefix, port))
+    }
+    // Count colons to distinguish host:port from unbracketed IPv6 (e.g. ::1).
+    let mut colons: u64 = 0
+    let mut colon_at: u64 = 0
+    for i in 0u64 .. len {
+        if tok[i] == b':' {
+            colons += 1
+            colon_at = i
+        }
+    }
+    let (host_part, port): (View[String], Option[u16]) = if colons == 1 {
+        let Some(p) = parse_port_str(string.slice(token, colon_at + 1, len)) else {
+            return None
+        }
+        (string.slice(token, 0, colon_at), Some(p))
+    } else {
+        (string.slice(token, 0, len), None)
+    }
+    let hlen = string.byte_len(host_part)
+    if hlen == 0 {
+        return None
+    }
+    if host_part == "*" {
+        return Some(Any(port))
+    }
+    if string.starts_with(host_part, "*") {
+        let stripped = strip_trailing_dot(string.slice(host_part, 1, hlen))
+        if string.byte_len(stripped) == 0 || stripped == "." {
+            return None
+        }
+        return Some(Suffix(lower_copy(stripped), port))
+    }
+    if string.starts_with(host_part, ".") {
+        let stripped = strip_trailing_dot(host_part)
+        if string.byte_len(stripped) <= 1 {
+            return None
+        }
+        return Some(Suffix(lower_copy(stripped), port))
+    }
+    if string.ends_with(host_part, "*") {
+        let stripped = string.slice(host_part, 0, hlen - 1)
+        if string.byte_len(stripped) == 0 {
+            return None
+        }
+        return Some(Prefix(lower_copy(stripped), port))
+    }
+    if string.ends_with(host_part, ".") {
+        return Some(Prefix(lower_copy(host_part), port))
+    }
+    Some(Exact(lower_copy(strip_trailing_dot(host_part)), port))
+}
+
+fn parse_no_proxy(text: String) -> List[NoProxyRule] {
+    let mut rules: List[NoProxyRule] = list.new()
+    let raw = string.as_bytes(text)
+    let len = list.len(raw)
+    let mut start: u64 = 0
+    for at in 0u64 .. len + 1 {
+        if at == len || raw[at] == b',' {
+            if let Some(take rule) = parse_no_proxy_entry(string.slice(text, start, at)) {
+                list.push(mut rules, take rule)
+            }
+            start = at + 1
+        }
+    }
+    take rules
+}
+
+fn decode_basic_auth(url: String, info: http1.Span) -> Result[Bytes, ProxyError] {
+    let raw = string.as_bytes(url)
+    let mut colon: Option[u64] = None
+    for i in info.start .. info.end {
+        if raw[i] == b':' {
+            colon = Some(i)
+            break
+        }
+    }
+    let mut creds: Bytes = list.new()
+    match colon {
+        Some(at) => {
+            let mut user_buf: Bytes = list.new()
+            uri.decode(url, http1.Span(start: info.start, end: at), mut user_buf)
+                ?=> |_| InvalidUrl
+            let _ = string.from_utf8(clone(user_buf)) ?=> |_| InvalidUrl
+            let mut pass_buf: Bytes = list.new()
+            uri.decode(url, http1.Span(start: at + 1, end: info.end), mut pass_buf)
+                ?=> |_| InvalidUrl
+            let _ = string.from_utf8(clone(pass_buf)) ?=> |_| InvalidUrl
+            list.append(mut creds, user_buf)
+            list.push(mut creds, b':')
+            list.append(mut creds, pass_buf)
+        },
+        None => {
+            uri.decode(url, info, mut creds) ?=> |_| InvalidUrl
+            let _ = string.from_utf8(clone(creds)) ?=> |_| InvalidUrl
+            list.push(mut creds, b':')
+        },
+    }
+    for byte in creds {
+        if byte == b'\r' || byte == b'\n' || byte == 0 {
+            return Error(InvalidUrl)
+        }
+    }
+    let mut header: Bytes = list.with_capacity(6 + ((list.len(creds) + 2) / 3) * 4)
+    list.append(mut header, string.as_bytes("Basic "))
+    base64.encode_bytes(mut header, creds)
+    Ok(take header)
+}
+
+fn parse_proxy_url(
+    raw: String,
+    https_only: bool,
+    take no_proxy: List[NoProxyRule],
+) -> Result[Proxy, ProxyError] {
+    let trimmed = trim_ascii(raw)
+    if string.byte_len(trimmed) == 0 {
+        return Error(InvalidUrl)
+    }
+    let candidate = if string.contains(trimmed, "://") {
+        string.from(trimmed)
+    } else {
+        let mut s = string.with_capacity(string.byte_len(trimmed) + 7)
+        string.push(mut s, "http://")
+        string.push(mut s, trimmed)
+        take s
+    }
+    let parsed = uri.parse(candidate) ?=> |_| InvalidUrl
+    let Some(scheme_span) = parsed.scheme else {
+        return Error(InvalidUrl)
+    }
+    let scheme = string.as_bytes(string.slice(candidate, scheme_span.start, scheme_span.end))
+    if !http1.equal_ascii(scheme, b"http") {
+        if http1.equal_ascii(scheme, b"https")
+            || http1.equal_ascii(scheme, b"socks")
+            || http1.equal_ascii(scheme, b"socks4")
+            || http1.equal_ascii(scheme, b"socks4a")
+            || http1.equal_ascii(scheme, b"socks5")
+            || http1.equal_ascii(scheme, b"socks5h") {
+            return Error(UnsupportedScheme)
+        }
+        return Error(InvalidUrl)
+    }
+    if parsed.query != None || parsed.fragment != None {
+        return Error(InvalidUrl)
+    }
+    let path_len = parsed.path.end - parsed.path.start
+    if path_len > 1
+        || (path_len == 1 && string.slice(candidate, parsed.path.start, parsed.path.end) != "/") {
+        return Error(InvalidUrl)
+    }
+    let Some(raw_host) = parsed.host else {
+        return Error(InvalidUrl)
+    }
+    let host_span = match raw_host {
+        Name(s) => s,
+        Ip6(s) => s,
+    }
+    if host_span.start == host_span.end || host_span.end - host_span.start > 255 {
+        return Error(InvalidUrl)
+    }
+    let host_view = string.slice(candidate, host_span.start, host_span.end)
+    if string.contains(host_view, "%") {
+        return Error(InvalidUrl)
+    }
+    let host = lower_copy(host_view)
+    let port: u16 = match parsed.port {
+        None => 80,
+        Some(_) => match uri.port_number(candidate, parsed) {
+            None | Some(0) => return Error(InvalidUrl),
+            Some(p) => p,
+        },
+    }
+    let auth: Option[Bytes] = match parsed.userinfo {
+        Some(info) => Some(decode_basic_auth(candidate, info)?),
+        None => None,
+    }
+    Ok(Proxy(host: take host, port, auth: take auth, https_only, no_proxy: take no_proxy))
+}
+
+/// Parses an explicit HTTP CONNECT proxy URL and `NO_PROXY` list.
+/// Refuses non-HTTP schemes (`https://`, `socks*://`) with `UnsupportedScheme`.
+pub fn proxy(url: String, no_proxy: String) -> Result[Proxy, ProxyError] {
+    parse_proxy_url(url, false, parse_no_proxy(no_proxy))
+}
+
+/// Resolves an environment-style proxy policy from explicit string values.
+/// `https_proxy` applies to HTTPS origins only; `all_proxy` applies to all origins.
+/// Invalid or unsupported non-empty proxy URLs fail closed instead of falling back to direct.
+pub fn proxy_from_values(
+    https_proxy: Option[String],
+    all_proxy: Option[String],
+    no_proxy: Option[String],
+) -> Result[ProxyPolicy, ProxyError] {
+    let rules = match no_proxy {
+        Some(text) => parse_no_proxy(text),
+        None => list.new(),
+    }
+    if let Some(value) = https_proxy {
+        if string.byte_len(trim_ascii(value)) != 0 {
+            return Ok(Route(parse_proxy_url(value, true, take rules)?))
+        }
+    }
+    if let Some(value) = all_proxy {
+        if string.byte_len(trim_ascii(value)) != 0 {
+            return Ok(Route(parse_proxy_url(value, false, take rules)?))
+        }
+    }
+    Ok(NoProxy)
+}
+
+fn read_env_nonempty(e: Env, key: String) -> Result[Option[String], ProxyError] {
+    match env.get(e, key) {
+        Ok(Some(value)) => if string.byte_len(trim_ascii(value)) != 0 {
+            Ok(Some(string.from(value)))
+        } else {
+            Ok(None)
+        },
+        Ok(None) | Error(Denied) => Ok(None),
+        Error(NotUtf8) => Error(InvalidUrl),
+    }
+}
+
+fn read_env_present(e: Env, key: String) -> Result[Option[String], ProxyError] {
+    match env.get(e, key) {
+        Ok(Some(value)) => Ok(Some(string.from(value))),
+        Ok(None) | Error(Denied) => Ok(None),
+        Error(NotUtf8) => Error(InvalidUrl),
+    }
+}
+
+/// Reads `HTTPS_PROXY`/`https_proxy`/`ALL_PROXY`/`all_proxy` and `NO_PROXY`/`no_proxy`
+/// from `e`. Returns `Ok(NoProxy)` when no proxy variable is set, or a typed `ProxyError`
+/// when a configured proxy URL is malformed or uses an unsupported scheme.
+pub fn proxy_from_env(e: Env) -> Result[ProxyPolicy, ProxyError] {
+    let https_proxy = match read_env_nonempty(e, "HTTPS_PROXY")? {
+        Some(take v) => Some(take v),
+        None => read_env_nonempty(e, "https_proxy")?,
+    }
+    let all_proxy = match read_env_nonempty(e, "ALL_PROXY")? {
+        Some(take v) => Some(take v),
+        None => read_env_nonempty(e, "all_proxy")?,
+    }
+    let no_proxy = match read_env_present(e, "NO_PROXY")? {
+        Some(take v) => Some(take v),
+        None => read_env_present(e, "no_proxy")?,
+    }
+    proxy_from_values(https_proxy, all_proxy, no_proxy)
+}
+
+pub fn proxy_host(p: Proxy) -> View[String] in p noalloc {
+    view p.host
+}
+
+pub fn proxy_port(p: Proxy) -> u16 noalloc {
+    p.port
+}
+
+pkg fn proxy_auth(p: Proxy) -> Option[View[Bytes]] in p noalloc {
+    match p.auth {
+        Some(header) => Some(view header),
+        None => None,
+    }
+}
+
+fn clean_host(host: String) -> View[String] in host noalloc {
+    let raw = string.as_bytes(host)
+    let mut lo: u64 = 0
+    let mut hi = list.len(raw)
+    if hi >= 2 && raw[0] == b'[' && raw[hi - 1] == b']' {
+        lo = 1
+        hi -= 1
+    }
+    if hi - lo > 1 && raw[hi - 1] == b'.' {
+        hi -= 1
+    }
+    string.slice(host, lo, hi)
+}
+
+/// Whether `p`'s `NO_PROXY` rules bypass the proxy for `(host, port)`.
+pub fn proxy_bypasses(p: Proxy, host: String, port: u16) -> bool noalloc {
+    let clean = clean_host(host)
+    let host_ip: Option[Ip] = match net.parse_ip(clean) {
+        Ok(ip) => Some(ip),
+        Error(_) => None,
+    }
+    for rule in p.no_proxy {
+        match rule {
+            Any(rp) => if rp == None || rp == Some(port) {
+                return true
+            },
+            Cidr(prefix, rp) => if rp == None || rp == Some(port) {
+                if let Some(ip) = host_ip {
+                    if net.contains(prefix, ip) {
+                        return true
+                    }
+                }
+            },
+            Exact(pat, rp) => if rp == None || rp == Some(port) {
+                if ascii_eq_lower(clean, pat) {
+                    return true
+                }
+                match (host_ip, net.parse_ip(pat)) {
+                    (Some(a), Ok(b)) => if a == b {
+                        return true
+                    },
+                    _ => (),
+                }
+            },
+            Suffix(suf, rp) => if rp == None || rp == Some(port) {
+                if ascii_ends_lower(clean, suf) {
+                    return true
+                }
+            },
+            Prefix(pre, rp) => if rp == None || rp == Some(port) {
+                if ascii_starts_lower(clean, pre) {
+                    return true
+                }
+            },
+        }
+    }
+    false
+}
+
+pkg fn proxy_applies(p: Proxy, host: String, port: u16, secure: bool) -> bool noalloc {
+    if p.https_only && !secure {
+        return false
+    }
+    !proxy_bypasses(p, host, port)
+}
+
+/// Returns the `(proxy_host, proxy_port)` that `policy` selects for `(host, port, secure)`,
+/// or `None` when `policy` is `NoProxy` or bypassed by `NO_PROXY`.
+pub fn proxy_for(
+    policy: ProxyPolicy,
+    host: String,
+    port: u16,
+    secure: bool,
+) -> Option[(String, u16)] {
+    match policy {
+        NoProxy => None,
+        Route(p) => if proxy_applies(p, host, port, secure) {
+            Some((string.from(p.host), p.port))
+        } else {
+            None
+        },
+    }
+}
+
+pkg fn connect_tcp(
+    n: Net,
+    address: Addr,
+    clock: Clock,
+    deadline_ns: u64,
+) -> Result[Socket, Error] waits {
+    connect_socket(n, address, clock, deadline_ns)
+}
+
+pkg fn attach_socket(
+    take socket: Socket,
+    authority: String,
+    clock: Clock,
+    deadline_ns: u64,
+) -> Result[Connection, Error] {
+    let (take input, take output) = net.split(take socket)
+    idle_connection(take input, take output, authority, clock, deadline_ns)
+}
+
+pkg fn attach_tls(
+    n: Net,
+    take socket: Socket,
+    authority: String,
+    name: String,
+    trust: Trust,
+    profile: tls.TlsProfile,
+    clock: Clock,
+    deadline_ns: u64,
+) -> Result[Connection, Error] waits {
+    let alpn = http11()
+    let (
+        take input,
+        take output,
+        _,
+    ) = match tls.connect_profiled(
+        n,
+        take socket,
+        name,
+        trust,
+        alpn,
+        profile,
+        At(clock, deadline_ns),
+    ) {
+        Ok(take stream) => take stream,
+        Error(e) => return Error(connect_error(e)),
+    }
+    idle_connection(take input, take output, authority, clock, deadline_ns)
+}
+
+pkg fn attach_presenting(
+    n: Net,
+    take socket: Socket,
+    authority: String,
+    name: String,
+    trust: Trust,
+    profile: tls.TlsProfile,
+    chain: List[Bytes],
+    key: Secret[Bytes],
+    clock: Clock,
+    deadline_ns: u64,
+) -> Result[Connection, Error] waits {
+    let alpn = http11()
+    let (
+        take input,
+        take output,
+        _,
+    ) = match tls.connect_presenting_profiled(
+        n,
+        take socket,
+        name,
+        trust,
+        chain,
+        key,
+        alpn,
+        profile,
+        At(clock, deadline_ns),
+    ) {
+        Ok(take stream) => take stream,
+        Error(e) => return Error(connect_error(e)),
+    }
+    idle_connection(take input, take output, authority, clock, deadline_ns)
+}
+
+/// Starts a pool with explicit client identities and an explicit proxy policy.
+/// `NoProxy` ignores environment proxy variables.
+pub fn pool_with_proxy(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    take trust: Trust,
+    profile: tls.TlsProfile,
+    take identities: List[Identity],
+    take proxy: ProxyPolicy,
+    cfg: Limits,
+) -> Result[Pool, PoolError] {
+    http_fetch.pool_with_proxy(n, c, tasks, take trust, profile, take identities, take proxy, cfg)
+}
+
 pub fn fetch_timed(cl: Client, req: Fetch, timing: Timing) -> Result[Response, FetchError] waits {
     http_fetch.fetch_timed(cl, req, timing)
+}
+
+/// Runs a timed fetch enforcing `https_only` on the initial URL and every redirect
+/// hop, and validating each redirect hop with `allow_redirect` before draining or
+/// sending any bytes to the next target.
+pub fn fetch_checked(
+    cl: Client,
+    req: Fetch,
+    timing: Timing,
+    https_only: bool,
+    allow_redirect: scoped[view] fn(RedirectHop) -> bool,
+) -> Result[Response, FetchError] waits {
+    http_fetch.fetch_checked(cl, req, timing, https_only, allow_redirect)
 }
 
 pub fn fetch_all(
