@@ -264,6 +264,25 @@ fn effect_worker(take work: EffectWorker) -> Result[(), store.Error] waits {
     Ok(())
 }
 
+type EffectApprover: send {
+    requests: Receiver[runner.steps.WriteRequest],
+    clock: Clock,
+}
+
+// Grants every first write the Runner still asks for once the law stops
+// deciding, so a replayed ambiguous POST would reach the peer.
+fn effect_approve(take job: EffectApprover) -> u64 waits {
+    let EffectApprover(requests: take requests, clock) = take job
+    let end = std.clock.deadline_after_ms(host.mono_ns(clock), 30000)
+    let mut approved = 0u64
+    while let Ok(take request) = channel.receive_until(requests, At(clock, end)) {
+        let runner.steps.WriteRequest(origin: _, released: _, reply: take reply) = take request
+        let _ = channel.try_send(reply, Some(true))
+        approved += 1
+    }
+    approved
+}
+
 type EffectPeer: send {
     port: Served[NetOp],
     events: Sender[EffectEvent],
@@ -282,7 +301,9 @@ fn effect_peer(take job: EffectPeer) -> (u64, u64, u64) waits {
     let mut connected = false
     let mut secure = false
     let mut warm = false
-    let mut spent = false
+    let mut reset = false
+    let mut done = false
+    let mut finished = false
     let mut victim = 0u64
     let mut siblings = 0u64
     let mut ambiguous = 0u64
@@ -292,6 +313,7 @@ fn effect_peer(take job: EffectPeer) -> (u64, u64, u64) waits {
             Connect(addr, ..) => {
                 assert(!connected && addr == std.net.localhost(443))
                 connected = true
+                secure = false
                 Socket(1, addr)
             },
             Handshake(socket: 1, system: true, ..) => {
@@ -317,6 +339,9 @@ fn effect_peer(take job: EffectPeer) -> (u64, u64, u64) waits {
                 if !warm {
                     assert(method == b"GET" && path == b"/warm")
                     warm = true
+                } else if method == b"GET" {
+                    assert(path == b"/done" && !done)
+                    done = true
                 } else {
                     assert(method == b"POST")
                     let index = if path == b"/6" {
@@ -330,7 +355,7 @@ fn effect_peer(take job: EffectPeer) -> (u64, u64, u64) waits {
                     } else {
                         assert(path == b"/3")
                         ambiguous += 1
-                        spent = true
+                        reset = true
                         2u64
                     }
                     let expected = "\"\(keys[index]:x)\""
@@ -354,26 +379,31 @@ fn effect_peer(take job: EffectPeer) -> (u64, u64, u64) waits {
                 Count(prefix + tail)
             },
             Recv(socket: 1, ..) => {
-                if spent {
-                    result.unwrap(channel.send(events, Sent))
-                    result.unwrap(channel.receive(release))
+                if reset {
+                    reset = false
+                    if ambiguous == 1 {
+                        result.unwrap(channel.send(events, Sent))
+                        result.unwrap(channel.receive(release))
+                    }
                     Failed(Reset)
                 } else {
                     let response = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"
                     assert(provide.fill(mut port, mut c, response) == list.len(response))
+                    finished = done
                     Count(list.len(response))
                 }
             },
             Released(..) => {
                 let _ = provide.reply(mut port, take c, provide.net_reply(Done))
-                if spent {
-                    break
-                }
+                connected = false
                 continue
             },
             _ => fail("unexpected transport operation"),
         }
         result.unwrap(provide.reply(mut port, take c, provide.net_reply(reply)))
+        if finished {
+            break
+        }
     }
     (victim, siblings, ambiguous)
 }
@@ -477,6 +507,7 @@ fn child_withdrawal_after_schedule(
         requests,
     ): (Sender[runner.steps.WriteRequest], Receiver[runner.steps.WriteRequest]) = channel.new(4)
     let writer = runner.steps.post_writer(client, control, c)
+    let _ = take control
     let worker = task.spawn(
         tasks,
         bytes 41943040u64,
@@ -539,6 +570,12 @@ fn child_withdrawal_after_schedule(
         fail("withdrawal lost possible spend before the response")
     }
     result.unwrap(channel.send(resume, ()))
+    let approver = task.spawn(
+        tasks,
+        bytes 65536u64,
+        EffectApprover(requests: take requests, clock: c),
+        effect_approve,
+    )
     result.unwrap(task.join(take worker))?
     for _i in 0 .. 2u64 {
         let Doubt(id) = result.unwrap(channel.try_receive(seen)) else {
@@ -547,7 +584,19 @@ fn child_withdrawal_after_schedule(
         assert(id == lost)
     }
     assert(result.is_err(channel.try_receive(seen)))
-    assert(result.is_err(channel.try_receive(requests)))
+    let done = std.clock.deadline_after_ms(host.mono_ns(c), 10000)
+    let finish = std.http_client.Fetch(
+        method: "GET",
+        url: "https://127.0.0.1/done",
+        headers: list.new(),
+        body: list.new(),
+    )
+    effect_drain(result.unwrap(std.http_client.fetch(client, finish, done)))
+    let (bytes_sent, successes, possible) = result.unwrap(task.join(take peer))
+    if possible != 1 {
+        fail("ambiguous POST reached the peer \(possible) times")
+    }
+    assert(successes == 1 && result.unwrap(task.join(take approver)) == 0)
     let orphaned = option.unwrap(result.unwrap(stack_get(r.h, r.h.t.app_requests, unused)))
     let (permit, gone): (Sender[()], Receiver[()]) = channel.new(1)
     assert(result.unwrap(app_hold_write(mut r.h, orphaned.origin, take gone)))
@@ -574,8 +623,6 @@ fn child_withdrawal_after_schedule(
     }
     assert(option.is_some(result.unwrap(stack_get(r.h, r.h.t.app_writes, orphan.grant))))
     assert(option.is_none(result.unwrap(stack_get(r.h, r.h.t.app_writes, winning.grant))))
-    let (bytes_sent, successes, possible) = result.unwrap(task.join(take peer))
-    assert(successes == 1 && possible == 1)
     unplug(mut r)
     let mut opened = store.open(tasks, dir, c, rnd, child_opening(false))?
     let rows = store.bind_declaration(mut opened, Open, effect_schema)?
