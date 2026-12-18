@@ -220,6 +220,40 @@ def worker_reference(driver, work):
                    env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
 
 
+# request/internal_route.rs encodes these six names before argc and argv[..min(argc, 6)].
+ROUTE_NAMES = (b"__build-module", b"--dev-build-worker", b"__compile-source-module",
+               b"__restore-publication-module", b"--hirsel-check-app", b"--hirsel-plan-dependencies")
+
+
+def exercise_discovery(observe):
+    # docs/commands.rs rank_local sends every module and its symbols in one op 11.
+    grants = _str_list(*b"Dir Net Clock Random Stdout Stderr Stdin Env Process Tasks Args Secret Foreign "
+                       b"Exec Cred Compiler Loader Places Seed Telemetry TelemetrySource Hub ChildCall Cores Handover".split())
+
+    def record(identity, title, signature=None):
+        return (_fields(identity, b"library", title, b"") + _opt_field(signature)
+                + _words(0, 0))  # keywords, headings
+
+    pure = b"\0" + _words(0)
+    net = b"\1" + _str_list(b"Net")
+    one = (record(b"std/first", b"first") + _fields(b"std@1", b"first") + b"\1" + _words(2)
+           + record(b"std/first/open", b"open", b"fn open()") + b"\1" + net
+           + record(b"std/first/close", b"close", b"fn close()") + b"\1" + pure)
+    two = (record(b"std/open", b"open") + _fields(b"std@1", b"open") + b"\1" + _words(1)
+           + record(b"std/open/read", b"read", b"fn read()") + b"\1" + pure)
+    modules = _words(3) + one + two + one
+
+    def rank(query, symbols, limit, filters, expected):
+        frame = b"\x0b" + _fields(query) + bytes([symbols]) + _words(limit) + grants + filters + modules
+        observe(frame, expected, "docs_library")
+
+    # Exact module before discounted symbol, duplicate suppressed, authority combined.
+    rank(b"open", False, 3, bytes(4), _words(2, 1, 0) + pure + _words(0, 0) + net)
+    rank(b"open", False, 1, bytes(4), _words(1, 1, 0) + pure)
+    rank(b"close", True, 3, b"\1" + _fields(b"std") + b"\1\0\0", _words(1, 0, 1) + pure)
+    rank(b"open", True, 3, b"\0\0\1" + _fields(b"Net") + b"\1" + _str_list(b"Dir"), _words(0))
+
+
 def exercise_workers(observe, compare):
     words = _words
     fields = _fields
@@ -327,13 +361,17 @@ def exercise_workers(observe, compare):
         observe(b"\2" + fields(bad), b"\1the CI ID token is not a compact JWS with a JSON claims object", "ci_oidc")
     observe(b"\4" + fields(document({"value": gh.decode()})), b"\0" + gh, "ci_oidc")
     compare("fleet_settings", b"\x04")
-    compare("internal_route", fields(b"build", b"dev", b"compile", b"publish", b"app") + words(1, 1) + fields(b"dev"))
+    for args, lease, action in [([ROUTE_NAMES[1]], False, 2), ([ROUTE_NAMES[5]], True, 14),
+                                ([ROUTE_NAMES[5], b"extra"], False, 0)]:
+        observe(fields(*ROUTE_NAMES) + words(len(args)) + _str_list(*args),
+                bytes([lease]) + tags(action), "internal_route")
     compare("release_manifest", b"\x03" + fields(b"reason"))
     compare("release_manifest", b"\x01" + fields(b"0" * 32, b"a" * 32, b"", b"host")
             + words(12, 15, 0, 1) + fields(b"compute", b"app@1/a/f()") + words(0, 2**64 - 1) + fields(b"") + words(0))
     compare("release_manifest", b"\0" + words(257) + fields(b"x" * 32) + words(1) + fields(b"Net")
             + words(2) + fields(b"b") + b"\0" + fields(b"a") + b"\0")
     compare("docs_library", b"\0\0" + words(1, 0, 1) + fields(b"Network"))
+    exercise_discovery(observe)
     observe(b"\x10" + fields(b"HTTP://127.0.0.1:8080/"), b"\1" + fields(b"http://127.0.0.1:8080"), "docs_library")
     observe(b"\x10" + fields(b"http://[::ffff:127.0.0.1]:8080"), b"\0", "docs_library")
     observe(b"\x11" + words(422) + fields(b'"bad \\"q\\""'), b"\2" + fields(b'bad "q"'), "docs_library")
@@ -707,6 +745,11 @@ def check_workers(work, workers):
         unknown = subprocess.run([program, "__unknown_worker__"], input=b"", capture_output=True)
         if unknown.returncode == 0 or unknown.stdout != b"":
             raise SystemExit(f"{program.name} accepted unknown worker: {unknown}")
+        malformed = _fields(*ROUTE_NAMES) + _words(1, 0)
+        refused = subprocess.run([program, "internal_route"], input=malformed, capture_output=True)
+        if (refused.returncode != 101 or refused.stdout
+                or not refused.stderr.endswith(b"internal_route.hirsel:109:50\n")):
+            raise SystemExit(f"{program.name} wrong internal argument count refusal: {refused}")
 
     exercised = set()
     comparisons = 0
