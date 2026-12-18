@@ -4,13 +4,6 @@ use hirsel_rt_host::secret::designate;
 use hirsel_rt_kernel::Context;
 use zeroize::Zeroizing;
 
-fn denied(o: Outcome, tag: u8) {
-    assert_eq!(
-        (o.status, o.error, o.value, o.written),
-        (0, IoError { tag, code: 0 }, 0, 0)
-    );
-}
-
 fn untaped_contracts(holders: usize, mut exercise: impl FnMut(*mut Context, bool)) {
     let mut store = Store::default();
     let mut h = header(REVISION);
@@ -212,37 +205,29 @@ fn typed_creation_and_replacement_refuse_before_disclosure_in_a_tape_group() {
 }
 
 fn signer_contracts() -> (Inventory, Entry, Entry) {
-    let sign_fields = "1 32 64 0 signature - 1 signer sign operator-provisioned 64";
-    let (_, sign) = fixtures::fixture(sign_fields);
-    let id = hirsel_core_ids::hex::encode(&sign.contract_id);
-    let expand_fields = format!(
-        "0 0 64 0 - exact:{id}:signer:sign:64..64 1 seed expand_seed operator-provisioned 32"
-    );
     let meaning = "a".repeat(64);
-    let fields = format!("{meaning} {expand_fields}");
-    let digest = ring::digest::digest(
-        &ring::digest::SHA256,
-        format!("hirsel.protected-contract.v2\0{fields}").as_bytes(),
-    );
+    let fields = format!("{meaning} 1 32 64 0 signature - 1 signer sign operator-provisioned 64");
+    let (sign_row, sign_id) = fixtures::reviewed(&fields);
+    let sign = Entry {
+        steps: 3,
+        ..fixtures::entry(&fields, sign_id)
+    };
+    let id = hirsel_core_ids::hex::encode(&sign_id);
+    let (expand_row, expand_id) = fixtures::reviewed(&format!(
+        "{meaning} 0 0 64 0 - exact:{id}:signer:sign:64..64 1 seed expand_seed operator-provisioned 32"
+    ));
+    let mut rows = [sign_row, expand_row];
+    rows.sort();
     let expand = Entry {
-        contract_id: digest.as_ref().try_into().unwrap(),
+        contract_id: expand_id,
         form: 0,
         witness: 0,
-        steps: 3,
         ..sign
     };
-    let mut rows = [
-        format!("{id} {meaning} {sign_fields}\n"),
-        format!(
-            "{} {fields}\n",
-            hirsel_core_ids::hex::encode(&expand.contract_id)
-        ),
-    ];
-    rows.sort();
     (
         Inventory::parse(rows.concat().leak()).unwrap(),
         expand,
-        Entry { steps: 3, ..sign },
+        sign,
     )
 }
 
@@ -472,24 +457,18 @@ fn recorded_restriction_requires_fresh_evidence_and_replays_without_a_loan() {
     let (original, root) = derivation();
     let meaning = "10a3ac31a43a006e88a836b64328cd875026331f53333b1706708c3b6fa5eda4";
     let fields = format!("{meaning} 0 0 32 1 - exact_uses:3:32..32 1 ikm kdf existing 0");
-    let digest = ring::digest::digest(
-        &ring::digest::SHA256,
-        format!("hirsel.protected-contract.v2\0{fields}").as_bytes(),
-    );
+    let (narrow, contract_id) = fixtures::reviewed(&fields);
     let entry = Entry {
-        contract_id: digest.as_ref().try_into().unwrap(),
+        contract_id,
         result: 32,
         ..root
     };
     let mut rows = [
-        format!(
-            "{} {meaning} 0 0 0 1 - inherit_narrowed 1 ikm kdf existing 0\n",
-            hirsel_core_ids::hex::encode(&root.contract_id)
-        ),
-        format!(
-            "{} {fields}\n",
-            hirsel_core_ids::hex::encode(&entry.contract_id)
-        ),
+        fixtures::reviewed(&format!(
+            "{meaning} 0 0 0 1 - inherit_narrowed 1 ikm kdf existing 0"
+        ))
+        .0,
+        narrow,
     ];
     rows.sort();
     let extended = Inventory::parse(rows.concat().leak()).unwrap();

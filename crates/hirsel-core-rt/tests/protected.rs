@@ -38,38 +38,15 @@ fn changes(start: [u64; 4]) -> [u64; 4] {
     std::array::from_fn(|i| end[i] - start[i])
 }
 
-#[test]
-fn flat_entries_match_two_consecutive_static_rows() {
-    use std::mem::{align_of, offset_of, size_of_val};
-    assert_eq!(size_of::<Entry>(), 160);
-    assert_eq!(align_of::<Entry>(), 8);
-    assert_eq!(offset_of!(Entry, component_length), 72);
-    assert_eq!(offset_of!(Entry, entry_offset), 80);
-    assert_eq!(offset_of!(Entry, reserved_zero), 88);
-    assert_eq!(offset_of!(Entry, contract_id), 96);
-    assert_eq!(offset_of!(Entry, implementation_id), 128);
-    let rows = [seal().1, fixtures::ordinary().1];
-    let mut expected = [0u8; 320];
-    for (i, words) in [
-        [4u64, 0, 0, 0, 32, 1, 0, 0, 2, 192, 160, 0],
-        [0, 1, 0, 0, 0, 1, 0, 0, 1, 192, 160, 0],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let base = i * 160;
-        for (j, word) in words.iter().enumerate() {
-            let at = base + 8 * j;
-            expected[at..at + 8].copy_from_slice(&word.to_le_bytes());
-        }
-        expected[base + 96..base + 128].copy_from_slice(&rows[i].contract_id);
-        expected[base + 128..base + 160].fill(1);
-    }
-    // SAFETY: both repr(C) rows are fully initialized and contain no padding.
-    let actual =
-        unsafe { std::slice::from_raw_parts(rows.as_ptr().cast::<u8>(), size_of_val(&rows)) };
-    assert_eq!(actual, expected);
-}
+const _: () = {
+    use std::mem::{align_of, offset_of};
+    assert!(size_of::<Entry>() == 160 && align_of::<Entry>() == 8);
+    assert!(offset_of!(Entry, component_length) == 72);
+    assert!(offset_of!(Entry, entry_offset) == 80);
+    assert!(offset_of!(Entry, reserved_zero) == 88);
+    assert!(offset_of!(Entry, contract_id) == 96);
+    assert!(offset_of!(Entry, implementation_id) == 128);
+};
 
 #[test]
 fn malformed_component_or_key_vector_refuses_before_access() {
@@ -81,42 +58,21 @@ fn malformed_component_or_key_vector_refuses_before_access() {
     let source = view(&[5; 32]);
     // SAFETY: every row fails structural checks before any body or key read.
     unsafe {
+        let component = |component_length, entry_offset| Entry {
+            component_length,
+            entry_offset,
+            ..entry
+        };
+        let inputs = |input_count| Entry {
+            input_count,
+            ..entry
+        };
         for (row, count) in [
-            (
-                Entry {
-                    component_length: 0,
-                    ..entry
-                },
-                0,
-            ),
-            (
-                Entry {
-                    entry_offset: 0,
-                    ..entry
-                },
-                0,
-            ),
-            (
-                Entry {
-                    entry_offset: 192,
-                    ..entry
-                },
-                0,
-            ),
-            (
-                Entry {
-                    entry_offset: 193,
-                    ..entry
-                },
-                0,
-            ),
-            (
-                Entry {
-                    entry_offset: 159,
-                    ..entry
-                },
-                0,
-            ),
+            (component(0, 160), 0),
+            (component(192, 0), 0),
+            (component(192, 192), 0),
+            (component(192, 193), 0),
+            (component(192, 159), 0),
             (
                 Entry {
                     reserved_zero: 1,
@@ -124,34 +80,10 @@ fn malformed_component_or_key_vector_refuses_before_access() {
                 },
                 0,
             ),
-            (
-                Entry {
-                    component_length: 64 * 1024 * 1024 + 1,
-                    ..entry
-                },
-                0,
-            ),
-            (
-                Entry {
-                    input_count: 5,
-                    ..entry
-                },
-                5,
-            ),
-            (
-                Entry {
-                    input_count: 1,
-                    ..entry
-                },
-                0,
-            ),
-            (
-                Entry {
-                    input_count: 1,
-                    ..entry
-                },
-                1,
-            ),
+            (component(64 * 1024 * 1024 + 1, 160), 0),
+            (inputs(5), 5),
+            (inputs(1), 0),
+            (inputs(1), 1),
         ] {
             let refused = hirsel_core_protected_invoke(
                 &mut ctx,

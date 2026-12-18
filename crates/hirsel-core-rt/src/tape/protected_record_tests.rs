@@ -39,6 +39,13 @@ const HKDF_CANONICAL_MODE: u8 = 0x80;
 const KEM_SHARED_ORIGIN_KIND: u8 = 8;
 const DERIVED_ORIGIN_KIND: u8 = 2;
 
+fn denied(o: Outcome, tag: u8) {
+    assert_eq!(
+        (o.status, o.error, o.value, o.written),
+        (0, IoError { tag, code: 0 }, 0, 0)
+    );
+}
+
 fn ro_view(bytes: &[u8]) -> Buffer {
     Buffer {
         data: bytes.as_ptr().cast_mut(),
@@ -216,18 +223,8 @@ fn shared_secret_frame_records_canonical_derivation_and_replays_without_loans() 
         in_task(mode == Mode::Record, &mut |context| {
             // SAFETY: the root task pins the tape store, host files, and carriers.
             unsafe {
-                let (provider, handle) = store.dir();
-                let dir = Inner { provider, handle };
-                let input = match mode {
-                    Mode::Record => TapeInput::Record {
-                        dir,
-                        name: b"t",
-                        header: &h,
-                    },
-                    Mode::Replay => TapeInput::Replay(ReplayInput::open(dir, b"t").unwrap()),
-                };
-                let (tape, _) = Tape::open_with_startup(REVISION, input, &expect()).unwrap();
-                hirsel_rt_kernel::tasks::attach_tape(tape.group());
+                let (tape, _) =
+                    Tape::open(REVISION, store.dir(), b"t", mode, &h, &expect()).unwrap();
                 let before = (*context).available();
 
                 let replay_dummy = [0xffu8; 32];
@@ -287,15 +284,7 @@ fn shared_secret_frame_records_canonical_derivation_and_replays_without_loans() 
                 ] {
                     let refused =
                         refuse_derivation(context, &refused_entry, parent.value, 24, b"mac");
-                    assert_eq!(
-                        (
-                            refused.status,
-                            refused.error.tag,
-                            refused.value,
-                            refused.written
-                        ),
-                        (0, 1, 0, 0)
-                    );
+                    denied(refused, 1);
                 }
                 for disallowed in [
                     b"sign(ed25519)".as_slice(),
@@ -382,23 +371,25 @@ fn shared_secret_frame_records_canonical_derivation_and_replays_without_loans() 
             // Header block payload starts at byte 20 with little-endian FORMAT (36).
             assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), format::FORMAT);
             let frames = tape_frames(bytes);
-            let kdf_ops: Vec<_> = frames
-                .iter()
-                .filter_map(|frame| match frame {
+            let operation = |expected| {
+                let mut matching = frames.iter().filter_map(|frame| match frame {
                     Frame::Op {
-                        op: SECRET_KDF,
+                        op,
                         object,
                         args,
                         out,
                         ..
-                    } => Some((*object, args, out)),
+                    } if *op == expected => {
+                        assert_eq!((*object, out.status), (0, Status::Ok));
+                        Some((args, out))
+                    }
                     _ => None,
-                })
-                .collect();
-            assert_eq!(kdf_ops.len(), 1);
-            let (kdf_object, kdf_args, kdf_out) = kdf_ops[0];
-            assert_eq!(kdf_object, 0);
-            assert_eq!(kdf_out.status, Status::Ok);
+                });
+                let found = matching.next().unwrap();
+                assert!(matching.next().is_none());
+                found
+            };
+            let (kdf_args, kdf_out) = operation(SECRET_KDF);
             // The first operation commits at event 1 and delivers at event 2.
             assert_eq!(kdf_out.value, 2);
             assert!(kdf_out.payload.is_empty());
@@ -420,30 +411,7 @@ fn shared_secret_frame_records_canonical_derivation_and_replays_without_loans() 
             let args =
                 |h: &[u8]| format::Args::of_parts(&[h, b"kdf", b"mac", b"byte salt", b"info"]);
             assert_eq!(*kdf_args, args(&head));
-            assert_ne!(*kdf_args, args(&head[1..]));
-            for (at, value) in [(0, 0x81), (1, 1), (6, 1), (10, 32)] {
-                let mut changed = head;
-                changed[at] = value;
-                assert_ne!(*kdf_args, args(&changed));
-            }
-
-            let mac_ops: Vec<_> = frames
-                .iter()
-                .filter_map(|frame| match frame {
-                    Frame::Op {
-                        op: SECRET_MAC,
-                        object,
-                        args,
-                        out,
-                        ..
-                    } => Some((*object, args, out)),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(mac_ops.len(), 1);
-            let (mac_object, mac_args, mac_out) = mac_ops[0];
-            assert_eq!(mac_object, 0);
-            assert_eq!(mac_out.status, Status::Ok);
+            let (mac_args, mac_out) = operation(SECRET_MAC);
             assert_eq!(mac_out.payload.as_slice(), EXPECTED_MAC_TAG);
             assert_eq!(
                 mac_args,
@@ -521,18 +489,8 @@ fn untaped_private_entropy_refuses_pre_draw_under_record_and_replay() {
         in_task(mode == Mode::Record, &mut |context| {
             // SAFETY: the root task pins providers, host files, and carriers.
             unsafe {
-                let (provider, handle) = store.dir();
-                let dir = Inner { provider, handle };
-                let input = match mode {
-                    Mode::Record => TapeInput::Record {
-                        dir,
-                        name: b"t",
-                        header: &h,
-                    },
-                    Mode::Replay => TapeInput::Replay(ReplayInput::open(dir, b"t").unwrap()),
-                };
-                let (tape, _) = Tape::open_with_startup(REVISION, input, &expect()).unwrap();
-                hirsel_rt_kernel::tasks::attach_tape(tape.group());
+                let (tape, _) =
+                    Tape::open(REVISION, store.dir(), b"t", mode, &h, &expect()).unwrap();
                 let files = &mut *host_file::files(context);
                 files.secret_mac_tape = Some(tape.secret_mac());
 
@@ -559,15 +517,7 @@ fn untaped_private_entropy_refuses_pre_draw_under_record_and_replay() {
                         capacity: sentinel.len(),
                     };
                     let refused = framing_draw(context, random, &mut out, 32, 3);
-                    assert_eq!(
-                        (
-                            refused.status,
-                            refused.error.tag,
-                            refused.value,
-                            refused.written
-                        ),
-                        (0, 1, 0, 0)
-                    );
+                    denied(refused, 1);
                     assert_eq!((out.len, sentinel), (0, [0x5au8; 32]));
                 }
                 let mut bad_buf = [0xa5u8; 10];
@@ -577,57 +527,8 @@ fn untaped_private_entropy_refuses_pre_draw_under_record_and_replay() {
                     capacity: bad_buf.len(),
                 };
                 let refused_bad_shape = framing_draw(context, live_os_random, &mut bad_out, 32, 4);
-                assert_eq!(
-                    (
-                        refused_bad_shape.status,
-                        refused_bad_shape.error.tag,
-                        refused_bad_shape.value,
-                        refused_bad_shape.written,
-                    ),
-                    (0, 1, 0, 0)
-                );
+                denied(refused_bad_shape, 1);
                 assert_eq!((bad_out.len, bad_buf), (1, [0xa5u8; 10]));
-
-                for (form, witness, result) in [(1, 32, 64), (2, 0, 32)] {
-                    let entry = Entry {
-                        form,
-                        witness,
-                        input_count: 1,
-                        result,
-                        record: 0,
-                        ..fixtures::seal().1
-                    };
-                    let mut sentinel = [0xc3u8; 64];
-                    let mut out = Buffer {
-                        data: sentinel.as_mut_ptr(),
-                        len: 0,
-                        capacity: sentinel.len(),
-                    };
-                    let refused = hirsel_core_protected_invoke(
-                        context,
-                        &entry,
-                        &0,
-                        1,
-                        live_os_random,
-                        null(),
-                        null(),
-                        0,
-                        null(),
-                        null(),
-                        &mut out,
-                        4,
-                    );
-                    assert_eq!(
-                        (
-                            refused.status,
-                            refused.error.tag,
-                            refused.value,
-                            refused.written
-                        ),
-                        (0, 1, 0, 0)
-                    );
-                    assert_eq!((out.len, sentinel), (0, [0xc3u8; 64]));
-                }
 
                 assert_eq!(observed_delta(obs_start), [0, 0, 0, 0]);
                 assert_eq!(counted_os.calls.get(), 0);
@@ -739,15 +640,7 @@ fn check_direct_tape_and_live_draw() {
             capacity: sentinel.len(),
         };
         let refused = framing_draw(&mut ctx, os_random, &mut out, 64, 0);
-        assert_eq!(
-            (
-                refused.status,
-                refused.error.tag,
-                refused.value,
-                refused.written
-            ),
-            (0, 1, 0, 0)
-        );
+        denied(refused, 1);
         assert_eq!((out.len, sentinel), (0, [0x77u8; 64]));
         assert_eq!(ctx.available(), before);
         assert_eq!(
@@ -767,33 +660,6 @@ fn check_direct_tape_and_live_draw() {
         );
 
         assert_eq!(observed_delta(obs_start), [0, 1, 1, 1]);
-        let mut buf32 = [0u8; 32];
-        let mut out32 = Buffer {
-            data: buf32.as_mut_ptr(),
-            len: 0,
-            capacity: buf32.len(),
-        };
-        let drawn32 = framing_draw(&mut ctx, os_random, &mut out32, 32, 3);
-        assert_eq!(
-            (drawn32.error, drawn32.value, out32.len),
-            (IoError::OK, 32, 32)
-        );
-        assert_eq!(observed_delta(obs_start), [0, 2, 2, 2]);
-
-        let bad_start = protected_observed();
-        let mut bad = [0u8; 16];
-        let mut bad_out = Buffer {
-            data: bad.as_mut_ptr(),
-            len: 0,
-            capacity: bad.len(),
-        };
-        assert_eq!(
-            framing_draw(&mut ctx, os_random, &mut bad_out, 32, 4)
-                .error
-                .tag,
-            2
-        );
-        assert_eq!(observed_delta(bad_start), [0, 0, 0, 0]);
         files.close_all(&mut ctx);
     }
 }

@@ -41,7 +41,7 @@ fn with_meaning(meaning: &str, fields: &str) -> (Inventory, Entry) {
     )
 }
 
-fn reviewed(fields: &str) -> (String, [u8; 32]) {
+pub fn reviewed(fields: &str) -> (String, [u8; 32]) {
     let mut hash = hirsel_core_ids::sha256::Sha256Writer::default();
     hash.write_all(b"hirsel.protected-contract.v2\0").unwrap();
     hash.write_all(fields.as_bytes()).unwrap();
@@ -75,7 +75,7 @@ pub fn issuance() -> (Inventory, [Entry; 2], [String; 2]) {
     )
 }
 
-fn entry(fields: &str, contract_id: [u8; 32]) -> Entry {
+pub fn entry(fields: &str, contract_id: [u8; 32]) -> Entry {
     let tokens: Vec<_> = fields.split(' ').collect();
     let word = |i: usize| tokens[i].parse::<u64>().unwrap();
     Entry {
