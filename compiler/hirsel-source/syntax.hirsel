@@ -454,7 +454,125 @@ pub fn fault_text(code: u8) -> String {
 /// The most nested expressions and blocks a read accepts.
 pub const MAX_DEPTH: u64 = 256
 
+/// Syntax-only forms never supply values to the checker. A slot ends just
+/// before its terminator. All positions are significant token indices.
+pub type Detail: key =
+    Slot(name: u32, end: u32)
+    | Label(token: u32)
+    | BoundAlias(token: u32)
+    | RemovedField(token: u32)
+    | FormerName(token: u32)
+
+pub type Document {
+    source: Bytes,
+    tokens: List[lex.Token],
+    details: List[Detail],
+    functions: List[Function],
+    constants: List[Constant],
+    records: List[Record],
+    sums: List[Sum],
+    variants: List[Variant],
+    fields: List[FieldDef],
+    types: List[TypeExpr],
+    exprs: ExprTable,
+    stmts: List[Stmt],
+    args: List[Arg],
+    patterns: List[Pattern],
+    pat_fields: List[PatField],
+    arms: List[Arm]
+}
+
+type Parsed = Program(Module) | Surface(Document)
+
+pub fn document_expr(d: Document, id: ExprId) -> Expr {
+    expr_row(d.exprs, int.widen(id.index))
+}
+
+pub fn document_span(d: Document, id: ExprId) -> lex.Span {
+    expr_span_row(d.exprs, int.widen(id.index))
+}
+
+pub fn read_document(take source: Bytes, max_bytes: u64) -> Result[Document, Fault] {
+    let ends: List[u64] = [list.len(source)]
+    let owners: List[Owner] = [Owner(package: 0, module: list.new())]
+    let packages: List[
+        Package,
+    ] = [Package(id: string.new(), root: string.new(), aliases: list.new())]
+    let mut next = reads(false)
+    let Surface(
+        take result,
+    ) = parse_units(
+        take source,
+        [""],
+        owners,
+        ends,
+        take packages,
+        max_bytes,
+        [],
+        reads(false),
+        mut next,
+        true,
+    )? else {
+        fail("expected syntax document")
+    }
+    Ok(take result)
+}
+
+fn syntax_only(mut p: Parser, take detail: Detail) -> Result[(), Fault] {
+    if !p.document {
+        return Error(refuse(p, UNSUPPORTED))
+    }
+    list.push(mut p.details, take detail)
+    Ok(())
+}
+
+fn bound_alias(mut p: Parser) -> Result[(), Fault] {
+    let at = here(p)
+    syntax_only(mut p, BoundAlias(token: at))?
+    p.at += 1
+    if word_is(p, lex.IDENT, "_") {
+        return Error(refuse(p, EXPECTED_NAME))
+    }
+    name(mut p)?
+    if !operator_is(p, "=") {
+        return Error(refuse(p, EXPECTED_TOKEN))
+    }
+    loop {
+        p.at += 1
+        let mut valid = false
+        for b in [
+            "plain",
+            "shareable",
+            "send",
+            "cross",
+            "key",
+            "ordered",
+            "integer",
+            "float",
+            "packed",
+            "streamable",
+            "codec",
+            "inert",
+            "noalloc_drop",
+        ] {
+            if word_is(p, lex.IDENT, b) {
+                valid = true
+            }
+        }
+        if !valid {
+            return Error(refuse(p, EXPECTED_NAME))
+        }
+        p.at += 1
+        if !continuing(p) || !operator_is(p, "+") {
+            break
+        }
+    }
+    Ok(())
+}
+
 type Parser {
+    document: bool,
+    details: List[Detail],
     src: Bytes,
     toks: List[lex.Token],
     // Whether token i is the first on its line.
@@ -1076,7 +1194,24 @@ fn primary(mut p: Parser) -> Result[ExprId, Fault] {
     if (keyword_is(p, "fn") && next_is(p, lex.LPAREN)) || keyword_is(p, "scoped") {
         return closure(mut p)
     }
-    if t.kind == lex.KEYWORD || t.kind == lex.LABEL {
+    if t.kind == lex.LABEL {
+        syntax_only(mut p, Label(token: at))?
+        p.at += 1
+        expect_kind(mut p, lex.COLON)?
+        if !kind_is(p, lex.LBRACE)
+            && !keyword_is(p, "loop")
+            && !keyword_is(p, "while")
+            && !keyword_is(p, "for") {
+            return Error(refuse(p, EXPECTED_EXPRESSION))
+        }
+        enter(mut p)?
+        let body = primary(mut p)?
+        leave(mut p)
+        let span = span_since(p, at)
+        set_expr_span(mut p.exprs, int.widen(body.index), span)
+        return Ok(body)
+    }
+    if t.kind == lex.KEYWORD {
         return Error(refuse(p, UNSUPPORTED))
     }
     Error(refuse(p, EXPECTED_EXPRESSION))
@@ -1539,6 +1674,9 @@ fn expression(mut p: Parser) -> Result[ExprId, Fault] {
     let at = here(p)
     if keyword_is(p, "return") {
         p.at += 1
+        if !starts_line(p) && kind_is(p, lex.LABEL) {
+            return Error(refuse(p, UNSUPPORTED))
+        }
         let mut value: Option[ExprId] = None
         if !ends_exit(p) {
             enter(mut p)?
@@ -1551,6 +1689,11 @@ fn expression(mut p: Parser) -> Result[ExprId, Fault] {
     }
     if keyword_is(p, "break") {
         p.at += 1
+        if !starts_line(p) && kind_is(p, lex.LABEL) {
+            let label = here(p)
+            syntax_only(mut p, Label(token: label))?
+            p.at += 1
+        }
         let mut value: Option[ExprId] = None
         if !ends_exit(p) {
             enter(mut p)?
@@ -1563,6 +1706,11 @@ fn expression(mut p: Parser) -> Result[ExprId, Fault] {
     }
     if keyword_is(p, "continue") {
         p.at += 1
+        if !starts_line(p) && kind_is(p, lex.LABEL) {
+            let label = here(p)
+            syntax_only(mut p, Label(token: label))?
+            p.at += 1
+        }
         if !ends_exit(p) {
             return Error(refuse(p, UNSUPPORTED))
         }
@@ -1611,6 +1759,7 @@ fn pattern_let(p: Parser) -> bool {
     }
     let k = p.toks[i + 1].kind
     k == lex.LPAREN || k == lex.DOT
+        || p.document && k == lex.OPERATOR && lex.spelled(p.src, p.toks[i + 1].span, "|")
 }
 
 fn pattern_binding(mut p: Parser, at: u32) -> Result[ExprId, Fault] {
@@ -1665,7 +1814,7 @@ fn binding_arms(
     Ok(push(mut p, token, Match(subject: value, arms: Range(start: start, len: n), token: token)))
 }
 
-fn binding(mut p: Parser) -> Result[Stmt, Fault] {
+fn binding(mut p: Parser) -> Result[Option[Stmt], Fault] {
     p.at += 1
     let mut taking = NO_TOKEN
     if keyword_is(p, "take") {
@@ -1675,6 +1824,13 @@ fn binding(mut p: Parser) -> Result[Stmt, Fault] {
     let mut mutable = false
     if keyword_is(p, "mut") {
         mutable = true
+        p.at += 1
+    }
+    if mutable && taking == NO_TOKEN && keyword_is(p, "take") {
+        if !p.document {
+            return Error(refuse(p, UNSUPPORTED))
+        }
+        taking = here(p)
         p.at += 1
     }
     let n = name(mut p)?
@@ -1693,6 +1849,17 @@ fn binding(mut p: Parser) -> Result[Stmt, Fault] {
             }
         }
     }
+    if !p.document && operator_is(p, "|") {
+        return Error(refuse(p, UNSUPPORTED))
+    }
+    if ty != None
+        && !lex.spelled(p.src, p.toks[int.widen(n)].span, "_")
+        && (kind_is(p, lex.SEMICOLON) || ends_line(p))
+        && !operator_is(p, "=") {
+        let end = here(p)
+        syntax_only(mut p, Slot(name: n, end: end))?
+        return Ok(None)
+    }
     if !operator_is(p, "=") {
         return Error(refuse(p, EXPECTED_TOKEN))
     }
@@ -1703,7 +1870,7 @@ fn binding(mut p: Parser) -> Result[Stmt, Fault] {
         // Transfer through the ordinary move and local-binding checks.
         value = push(mut p, start, Moved(mode: TAKE, operand: value, token: taking))
     }
-    Ok(Let(name: n, mutable: mutable, ty: ty, last_anchor: last_anchor, value: value))
+    Ok(Some(Let(name: n, mutable: mutable, ty: ty, last_anchor: last_anchor, value: value)))
 }
 
 // The operator of an assignment token: `=` or a compound `op=`.
@@ -1767,7 +1934,10 @@ fn block_rest(mut p: Parser, at: u32) -> Result[ExprId, Fault] {
         }
         if keyword_is(p, "let") {
             let token = here(p)
-            let item = binding(mut p)?
+            let Some(take item) = binding(mut p)? else {
+                statement_end(mut p)?
+                continue
+            }
             if keyword_is(p, "else") {
                 let Let(name: n, mutable: false, ty: None, value: v, ..) = item else {
                     return Error(refuse(p, UNSUPPORTED))

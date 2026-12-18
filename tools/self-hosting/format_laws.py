@@ -9,7 +9,7 @@ import bootstrap
 from registered_shell import expect, standalone
 
 
-def compare(program, oracle, path, mode, invalid=False, corpus=False):
+def compare(program, oracle, path, mode, invalid=False):
     original = path.read_bytes()
     reference = subprocess.run([oracle, "--" + mode, path], capture_output=True)
 
@@ -25,14 +25,9 @@ def compare(program, oracle, path, mode, invalid=False, corpus=False):
     if reference.returncode or reference.stderr or not reference.stdout:
         raise SystemExit(f"missing oracle output for {path}: {reference}")
     first = invoke(original)
-    if corpus and first.returncode == 65:
-        expect(first, 65, b"")
-        print(f"shared syntax reader refused {path}")
-        return False
     if first.returncode or first.stderr or first.stdout != reference.stdout:
         raise SystemExit(f"format difference for {path}: {first.returncode}, {first.stderr[:200]!r}")
     expect(invoke(first.stdout), 0, reference.stdout)
-    return True
 
 
 def source_files():
@@ -50,6 +45,11 @@ def source_check(program, oracle, sample):
         b"fn f(){}\n/// doc\nfn g(){}",
         b"fn f(){} // hi\nfn g(){}",
         b"fn f(){return\n(x)}",
+        b"type R:codec{removed id:u64,removed:String,word:u8}",
+        b"type S:codec=removed Missing(u8)|Here|removed Gone",
+        b"type Renamed:codec was Old{current:u8 was previous}",
+        b"fn f(x:Option[u8]){let None|Some(_)=x\n0}",
+        b"fn f(){let mut take x:u64;x=1;'out:loop{break 'out x}}",
         b"fn f(){1 .0.1;1.25 .0.1}",
         b"type T= A|B\npkg fn x(){(1,)}",
         b"type Foo {x: // type\nList[u8]}",
@@ -63,14 +63,16 @@ def source_check(program, oracle, sample):
         *[b"fn f(){call(" + b"a" * 42 + b"," + b"b" * n + b")}" for n in (45, 46, 47)],
     ]
     bad = [b"fn unfinished(", b"fn f(){1 + }", b'fn f(){"unterminated}', b"fn f(){\xff}"]
+    bad += [b"fn f(){'out:1}", b"fn f(){return 'out 1}", b"fn f(){let x; x=1}",
+            b"fn f(){let _:u64}", b"fn f(){let (x,y):Pair}", b"bound Alias=unknown",
+            b"type Row:codec{removed old:}", b"type Row:codec{old:String was}",
+            b"type T:codec=removed Old(u8)|", b"fn f(){let None|=x}"]
     for raw in cases + bad:
         sample.write_bytes(raw)
         compare(program, oracle, sample, "source", raw in bad)
-    checked = refused = altered = 0
+    checked = altered = 0
     for path in source_files():
-        if not compare(program, oracle, path, "source", corpus=True):
-            refused += 1
-            continue
+        compare(program, oracle, path, "source")
         checked += 1
         raw = path.read_bytes()
         left = unindent(raw)
@@ -80,7 +82,7 @@ def source_check(program, oracle, sample):
             altered += 1
     if not checked:
         raise SystemExit("empty source corpus")
-    print(f"Source format: {checked} files, {refused} reader refusals, {altered} reindented, "
+    print(f"Source format: {checked} files, {altered} reindented, "
           f"{len(cases)} layouts, {len(bad)} refusals")
 
 
