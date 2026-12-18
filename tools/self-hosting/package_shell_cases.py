@@ -129,3 +129,66 @@ fn omitted() { fail("not selected") }
     dep_dir = {**fx_files, "lib/lib.hirsel": files_base["lib/lib.hirsel"] + b"\npub fn dep_dir(d: Dir) {}\n"}
     request("fixture does not widen dependency", capture(dep_dir), mode="test", flags=("--list", *fx_flags),
             refuse=b"member capability unsupported")
+
+
+def dir_build_cases(request, files_base):
+    config = "app/hirsel.hcfg"
+    probe = (
+        b"pub fn run(root: Dir) -> Result[(), Exit] waits {\n"
+        b'    match host.open(root, "note.txt", Write) {\n'
+        b"        Ok(mut f) => {\n"
+        b'            let _ = host.write(mut f, b"ok")\n'
+        b"            drop(take f)\n"
+        b"            Error(Exit(status: 41))\n"
+        b"        },\n"
+        b"        Error(_) => Error(Exit(status: 42)),\n"
+        b"    }\n"
+        b"}\n"
+    )
+
+    def make(grants):
+        return capture({
+            **files_base,
+            config: files_base[config].replace(b"grants: Some([])", b"grants: Some([" + grants + b"])"),
+            "app/entry.hirsel": probe,
+        })
+
+    def run_in(image, workdir):
+        path = workdir / "program"
+        if path.exists():
+            path.unlink()
+        path.write_bytes(image)
+        path.chmod(0o500)
+        return subprocess.run([
+            "bwrap", "--unshare-all", "--clearenv", "--die-with-parent", "--new-session",
+            "--bind", str(workdir), "/work", "--chdir", "/work",
+            "--setenv", "HOME", "/work", "--setenv", "TMPDIR", "/work", "--setenv", "LC_ALL", "C",
+            "--ro-bind", "/usr/lib", "/usr/lib", "--ro-bind", "/lib", "/lib",
+            "--ro-bind", "/lib64", "/lib64", "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",
+            "--ro-bind", str(path), "/candidate", "--", "/candidate",
+        ], capture_output=True)
+
+    rw = request("standalone selected dir build", make(b'Dir(".")'))["body"]
+    ro = request("standalone selected readonly dir build", make(b'ReadOnlyDir(".")'))["body"]
+    sub = request("standalone selected sub dir build", make(b'Dir("sub")'))["body"]
+    assert rw != ro and rw != sub
+    with tempfile.TemporaryDirectory() as tmp:
+        w = Path(tmp)
+        r_rw = run_in(rw, w)
+        assert r_rw.returncode == 41 and (w / "note.txt").read_bytes() == b"ok", r_rw
+        (w / "note.txt").unlink()
+        r_ro = run_in(ro, w)
+        assert r_ro.returncode == 42 and not (w / "note.txt").exists(), r_ro
+        r_missing = run_in(sub, w)
+        assert r_missing.returncode == 103, r_missing
+        (w / "sub").mkdir()
+        r_sub = run_in(sub, w)
+        assert r_sub.returncode == 41 and (w / "sub/note.txt").read_bytes() == b"ok", r_sub
+    request("standalone malformed dir refused", make(b'Dir("")'), refuse=b"invalid directory grant")
+    request("standalone malformed readonly dir refused", make(b'ReadOnlyDir("")'), refuse=b"invalid directory grant")
+    request("standalone duplicate dir refused", make(b'Dir("."), Dir(".")'), refuse=b"duplicate directory grant")
+    request("standalone conflated dir + readonly refused", make(b'Dir("."), ReadOnlyDir(".")'),
+            refuse=b"duplicate directory grant")
+    request("standalone undeclared dir param refused", capture({**files_base, "app/entry.hirsel": probe}),
+            refuse=b"do not match declared stream grants")
+

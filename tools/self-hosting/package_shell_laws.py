@@ -11,7 +11,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from package_capture import capture, standard_library
-from package_shell_cases import suite_cases
+from package_shell_cases import dir_build_cases, suite_cases
 from tools.compiler_cycle.producer import load_producer
 from tools.compiler_cycle.session import SessionV1Client, isolated_command
 
@@ -386,11 +386,11 @@ def exercise(compiler, kit, standard=None):
                 refuse=b"app/hirsel.hcfg:1: unsupported member capability")
         request("compiler in authority", change(config, b"authority: []", b"authority: [Compiler]"),
                 refuse=b"app/hirsel.hcfg:1: unsupported member capability")
-        request("selected directory", change(config, b"grants: Some([])", b'grants: Some([Dir(".")])'),
-                refuse=b"unsupported member capability")
+        request("selected directory without param", change(config, b"grants: Some([])", b'grants: Some([Dir(".")])'),
+                refuse=b"do not match declared stream grants")
         request("directory in authority", change(config, b"authority: []", b'authority: [Dir(".")]'),
                 refuse=b"unsupported member capability")
-        # Check-only admits declared Dir/Tasks and nonempty Path authority while still refusing absent/overbroad grants.
+        # Check-only and standalone admit declared Dir/ReadOnlyDir while refusing InstalledDir/absent/overbroad grants.
         dir_checked = {
             **FILES,
             config: FILES[config].replace(b"grants: Some([])", b'grants: Some([Stdin, Stdout, Stderr, Dir(".")])'),
@@ -398,7 +398,7 @@ def exercise(compiler, kit, standard=None):
                 b"run()", b"run(i: Stdin, o: Stdout, e: Stderr, root: Dir)"),
         }
         request("check selected dir", capture(dir_checked), mode="check")
-        request("standalone selected dir still refused", capture(dir_checked), refuse=b"unsupported member capability")
+        dir_build_cases(request, FILES)
         request("check undeclared dir refused", capture({
             **dir_checked, config: FILES[config].replace(b"grants: Some([])", b"grants: Some([Stdin, Stdout, Stderr])"),
         }), mode="check", refuse=b"do not match declared stream grants")
@@ -442,8 +442,6 @@ def exercise(compiler, kit, standard=None):
             "app/entry.hirsel": dir_checked["app/entry.hirsel"],
         }
         request("check selected readonly dir", capture(ro_dir_checked), mode="check")
-        request("standalone selected readonly dir refused", capture(ro_dir_checked),
-                refuse=b"unsupported member capability")
         request("check malformed readonly dir refused",
                 change(config, b"grants: Some([])", b'grants: Some([ReadOnlyDir("")])'),
                 mode="check", refuse=b"invalid directory grant")
