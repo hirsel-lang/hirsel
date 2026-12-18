@@ -199,3 +199,141 @@ b0(v0: ptr(place t0), v1: u64):
         (&edge.replace("&view", "&mut"), ""),
     ]);
 }
+
+pub(super) fn copied_carrier() {
+    // The mutable argument outlives both local slots. Replacing it
+    // releases the hold, but ending either slot cannot do that.
+    let src = r#"core v1
+type t0 = scoped "Span" { data: view seq u64 }
+inst n0 = core@1/m/probe [] []
+sig g0 = (&mut t0) -> ()
+fn f0 = n0 g0 {
+  slot s0 = t0
+  slot s1 = t0
+  addr a0 = s0 : t0
+  addr a1 = s1 : t0
+  addr a2 = v0 : t0
+  addr a3 = a1 field 0 seq len : u64
+b0(v0: ptr(place t0)):
+  live s0
+  live s1
+  v1: u64 = const 8
+  v2: ptr(storage seq u64), v3: u64 = alloc for seq u64 capacity v1 align 8 charge v1
+  v4: ptr(storage seq u64) = const 0x0
+  v5: bool = ne v2, v4
+  branch v5, b1, b2
+b1:
+  address a0
+  address a1
+  address a2
+  carrier a0 block v2, v1, v1
+  copy a1, a0, whole
+  ORDER
+  dead s0
+  dead s1
+  return
+b2:
+  dead s0
+  dead s1
+  return
+}
+"#;
+    let read = "address a3\n  v6: u64 = read a3";
+    let free = "free v2 charge v1";
+    let publish = "copy a2, a1, whole";
+    let stale = "f0: b1: leaves a view of a block given up in a place the caller keeps";
+    parity_laws(&[
+        (&src.replace("ORDER", &format!("{read}\n  {free}")), ""),
+        (
+            &src.replace("ORDER", &format!("{free}\n  {read}")),
+            "f0: b1: a3: reads a word that may hold a stale borrow",
+        ),
+        (&src.replace("ORDER", publish), ""),
+        (
+            &src.replace("ORDER", &format!("{publish}\n  {free}")),
+            stale,
+        ),
+        (
+            &src.replace("ORDER", &format!("{publish}\n  carrier a1 empty\n  {free}")),
+            stale,
+        ),
+        (
+            &src.replace("ORDER", &format!("{publish}\n  carrier a2 empty\n  {free}")),
+            "",
+        ),
+        (
+            &src.replace("ORDER", &format!("carrier a1 empty\n  {publish}\n  {free}")),
+            "",
+        ),
+    ]);
+}
+
+pub(super) fn region_storage() {
+    let src = r#"core v1
+type t0 = scoped "Buffer" { data: mut seq u8 }
+type t1 = scoped "View" { data: view seq u8 }
+inst n0 = app@1/main/use_buffer [] []
+sig g0 = () -> ()
+fn f0 = n0 g0 {
+  slot s0 = t0
+  slot s1 = DST
+  addr a0 = s0 : t0
+  addr a1 = s1 : DST
+  addr a2 = a0 field 0 deref byte v1 : u8
+  addr a3 = a1 field 0 seq len : u64
+b0:
+  live s0
+  live s1
+  v0: u64 = const 8
+  v1: u64 = const 0
+  v2: ptr(token region) = region_open
+  v3: ptr(storage seq u8), v4: u64, v5: u64 = alloc region v0 align 8 charge v0 in v2
+  v6: ptr(storage seq u8) = const 0x0
+  v7: bool = ne v3, v6
+  branch v7, b1, b2
+b1:
+  address a0
+  address a1
+  carrier a0 block v3, v0, v0
+  ORDER
+  dead s0
+  dead s1
+  return
+b2:
+  region_close v2
+  dead s0
+  dead s1
+  return
+}
+"#;
+    let moved = "copy a1, a0, whole move";
+    let len = "address a3\n  v8: u64 = read a3";
+    let close = "region_close v2";
+    let install = "carrier a1 block v3, v0, v0\n  region_close v2";
+    let dst = src.replace("DST", "t0");
+    let frozen = src.replace("DST", "t1");
+    let before = format!("{moved}\n  {len}\n  {close}");
+    let after = format!("{moved}\n  {close}\n  {len}");
+    // The writer omits the unused byte address in the length cases.
+    let stale = "f0: b1: a2: reads a word that may hold a stale borrow";
+    let write = "address a2\n  v8: u8 = const 1\n  store a2, v8";
+    parity_laws(&[
+        (&dst.replace("ORDER", &before), ""),
+        (&dst.replace("ORDER", &after), stale),
+        (&frozen.replace("ORDER", &before), ""),
+        (&frozen.replace("ORDER", &after), stale),
+        (
+            &dst.replace("ORDER", install),
+            "f0: b1: v3: consumed where it may be consumed already",
+        ),
+        (
+            &frozen.replace("ORDER", install),
+            "f0: b1: v3: used where it may be consumed",
+        ),
+        (&dst.replace("ORDER", &format!("{write}\n  {close}")), ""),
+        (
+            &dst.replace("ORDER", &format!("{close}\n  {write}")),
+            "f0: b1: a2: writes through a word that may hold a stale borrow",
+        ),
+    ]);
+}

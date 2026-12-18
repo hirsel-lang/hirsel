@@ -425,6 +425,7 @@ fn admission_rejects_use_after_drop_before_codegen() {
     parity::projected_writes();
     held::retag();
     held::held_words();
+    held::region_storage();
     let uad_entry = r#"core v1
 type t0 = resource "app@1/main/R" drop f3 { id: u64 }
 sig g0 = () -> ()
@@ -487,6 +488,7 @@ fn f3 = n3 g3 extern
 #[test]
 fn admission_rejects_escaping_borrow_and_dangling_view_before_codegen() {
     parity::allocations();
+    held::copied_carrier();
     let dangling_view_entry = r#"core v1
 type t0 = resource "app@1/main/R" drop f4 { id: u64 }
 sig g0 = () -> ()
