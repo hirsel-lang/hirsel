@@ -1,0 +1,896 @@
+// --- Query 9: Annotate (crates/hirsel-prof/src/query.rs:567-628 + annotate.sql) ---
+
+type FileLineKey {
+    file: String,
+    line: u32,
+}
+
+fn path_ends_with(candidate: String, suffix: String) -> bool noalloc {
+    let cb = string.as_bytes(candidate)
+    let sb = string.as_bytes(suffix)
+    let cn = list.len(cb)
+    let sn = list.len(sb)
+    if sn == 0 || cn < sn {
+        return false
+    }
+    if cn == sn {
+        return list.compare_bytes(cb, sb) == Equal
+    }
+    cb[cn - sn - 1] == b'/' && list.compare_bytes(list.slice(cb, cn - sn, cn), sb) == Equal
+}
+
+fn resolve_source_file(p: hprof_format.Hprof, file: String) -> Result[Option[String], String] {
+    if string.byte_len(file) == 0 {
+        return Ok(None)
+    }
+    let mut all_files: List[String] = list.new()
+    for i in 0u64 .. list.len(p.line_cpu_summary) {
+        push_unique_str(mut all_files, clone(p.line_cpu_summary[i].file))
+    }
+    for i in 0u64 .. list.len(p.codegen_remarks) {
+        push_unique_str(mut all_files, clone(p.codegen_remarks[i].file))
+    }
+    for i in 0u64 .. list.len(p.frames) {
+        if let Some(f) = p.frames[i].file {
+            push_unique_str(mut all_files, f)
+        }
+    }
+    let mut matches: List[String] = list.new()
+    for i in 0u64 .. list.len(all_files) {
+        let c = all_files[i]
+        if c == file {
+            return Ok(Some(clone(c)))
+        }
+        if path_ends_with(c, file) {
+            list.push(mut matches, clone(c))
+        }
+    }
+    if list.len(matches) > 1 {
+        let mut msg = clone("ambiguous source path \"")
+        string.push(mut msg, file)
+        string.push(mut msg, "\"")
+        return Error(take msg)
+    }
+    if list.len(matches) == 1 {
+        Ok(Some(clone(matches[0])))
+    } else {
+        Ok(None)
+    }
+}
+
+fn find_snippet_for_line(p: hprof_format.Hprof, file: String, line: u32) -> Option[String] {
+    let mut best: Option[String] = None
+    let mut best_span = 0xffffffffu32
+    let mut best_start = 0xffffffffu32
+    for i in 0u64 .. list.len(p.source_snippets) {
+        let sn = p.source_snippets[i]
+        if sn.file == file && sn.start_line <= line && sn.end_line >= line {
+            let span = sn.end_line - sn.start_line
+            if span < best_span || (span == best_span && sn.start_line < best_start) {
+                best_span = span
+                best_start = sn.start_line
+                best = Some(clone(sn.text))
+            }
+        }
+    }
+    best
+}
+
+fn add_file_line(mut keys: List[FileLineKey], file: String, line: u32) {
+    for i in 0u64 .. list.len(keys) {
+        if keys[i].file == file && keys[i].line == line {
+            return
+        }
+    }
+    list.push(mut keys, FileLineKey(file: clone(file), line: line))
+}
+
+fn fn_matches_target(f: hprof_format.FunctionRow, target: String) -> bool noalloc {
+    let dp_hit = match f.def_path {
+        Some(dp) => dp == target,
+        None => false,
+    }
+    dp_hit || f.instance_label == target || f.name == target
+}
+
+type AnnotateCpuGroup {
+    event: String,
+    self_total: u64,
+    sample_count: u64,
+}
+
+type AnnotateRemarkGroup {
+    kind: String,
+    outcome: String,
+    evidence_level: String,
+    details: String,
+    instance: Option[String],
+    count: u64,
+}
+
+type AnnotateAllocGroup {
+    allocation_kind: String,
+    observed_count: u64,
+    observed_bytes: u64,
+    estimated_count_x1000: u64,
+    estimated_bytes_x1000: u64,
+}
+
+fn match_fns_has(match_fns: List[u64], fid: u64) -> bool noalloc {
+    for i in 0u64 .. list.len(match_fns) {
+        if match_fns[i] == fid {
+            return true
+        }
+    }
+    false
+}
+
+fn inject_llvm_instance(details: String, instance: String) -> String {
+    // Insert "instance": "<instance>" into a JSON object string `details` (matching SQLite json_set(details, '$.instance', instance)).
+    let b = string.as_bytes(details)
+    let mut end = list.len(b)
+    while end > 0 && (b[end - 1] == b' ' || b[end - 1] == b'\t' || b[end - 1] == b'\n' || b[end - 1] == b'\r') {
+        end -= 1
+    }
+    if end == 0 || b[end - 1] != b'}' {
+        return clone(details)
+    }
+    let prefix = clone(string.slice(details, 0, end - 1))
+    let mut out = clone(prefix)
+    let mut non_empty = false
+    let pb = string.as_bytes(prefix)
+    for i in 0u64 .. list.len(pb) {
+        let c = pb[i]
+        if c != b'{' && c != b' ' && c != b'\t' && c != b'\n' && c != b'\r' {
+            non_empty = true
+            break
+        }
+    }
+    if non_empty {
+        string.push_char(mut out, ',')
+    }
+    string.push(mut out, "\"instance\":")
+    string.push(mut out, prof_export.json_escape(instance))
+    string.push_char(mut out, '}')
+    out
+}
+
+fn remark_group_before(a: AnnotateRemarkGroup, b: AnnotateRemarkGroup) -> bool noalloc {
+    let ck = list.compare_bytes(string.as_bytes(a.kind), string.as_bytes(b.kind))
+    if ck != Equal { return ck == Less }
+    let co = list.compare_bytes(string.as_bytes(a.outcome), string.as_bytes(b.outcome))
+    if co != Equal { return co == Less }
+    let ce = list.compare_bytes(string.as_bytes(a.evidence_level), string.as_bytes(b.evidence_level))
+    if ce != Equal { return ce == Less }
+    let cd = list.compare_bytes(string.as_bytes(a.details), string.as_bytes(b.details))
+    if cd != Equal { return cd == Less }
+    match a.instance {
+        None => match b.instance {
+            Some(_) => true,
+            None => false,
+        },
+        Some(sa) => match b.instance {
+            None => false,
+            Some(sb) => list.compare_bytes(string.as_bytes(sa), string.as_bytes(sb)) == Less,
+        },
+    }
+}
+
+pub fn query_annotate(p: hprof_format.Hprof, target: String, limit: u64) -> Result[String, String] {
+    if limit == 0 {
+        return Error("--limit must be positive")
+    }
+    // Parse optional FILE:LINE
+    let tb = string.as_bytes(target)
+    let tn = list.len(tb)
+    let mut colon: Option[u64] = None
+    for i in 0u64 .. tn {
+        if tb[i] == b':' {
+            colon = Some(i)
+        }
+    }
+    let mut file_target = clone(target)
+    let mut line_target: Option[u32] = None
+    if let Some(pos) = colon {
+        let rhs = clone(string.slice(target, pos + 1, tn))
+        if let Some(ln) = bytes_io.parse_u64_dec(rhs) {
+            if ln >= 1 && ln <= 0xffffffffu64 {
+                file_target = clone(string.slice(target, 0, pos))
+                line_target = Some(int.truncate(ln))
+            }
+        }
+    }
+    if option.is_some(line_target) {
+        if let Some(resolved) = resolve_source_file(p, file_target)? {
+            file_target = resolved
+        }
+    }
+    let mut match_fns: List[u64] = list.new()
+    if option.is_none(line_target) {
+        for i in 0u64 .. list.len(p.functions) {
+            if fn_matches_target(p.functions[i], file_target) {
+                list.push(mut match_fns, p.functions[i].id)
+            }
+        }
+    }
+    let mut keys: List[FileLineKey] = list.new()
+    for i in 0u64 .. list.len(p.line_cpu_summary) {
+        let r = p.line_cpu_summary[i]
+        let hit = match line_target {
+            Some(ln) => r.file == file_target && r.line == ln,
+            None => match_fns_has(match_fns, r.function_id),
+        }
+        if hit {
+            add_file_line(mut keys, clone(r.file), r.line)
+        }
+    }
+    for i in 0u64 .. list.len(p.codegen_remarks) {
+        let r = p.codegen_remarks[i]
+        let hit = match line_target {
+            Some(ln) => r.file == file_target && r.line == ln,
+            None => match_fns_has(match_fns, r.function_id),
+        }
+        if hit {
+            add_file_line(mut keys, clone(r.file), r.line)
+        }
+    }
+    for i in 0u64 .. list.len(p.mem_alloc_agg) {
+        let a = p.mem_alloc_agg[i]
+        if let Some(cs) = hprof_format.find_callsite(p, a.callsite_id) {
+            if let Some(fr) = hprof_format.find_frame(p, cs.frame_id) {
+                if let Some(ff) = fr.file {
+                    if let Some(fln) = fr.line {
+                        let hit = match line_target {
+                            Some(ln) => ff == file_target && fln == ln,
+                            None => match fr.function_id {
+                                Some(fid) => match_fns_has(match_fns, fid),
+                                None => false,
+                            },
+                        }
+                        if hit {
+                            add_file_line(mut keys, clone(ff), fln)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Sort keys by (file, line)
+    let kn = list.len(keys)
+    let mut ki = 1u64
+    while ki < kn {
+        let mut kj = ki
+        while kj > 0 {
+            let cmp = list.compare_bytes(string.as_bytes(keys[kj].file), string.as_bytes(keys[kj - 1].file))
+            if cmp == Less || (cmp == Equal && keys[kj].line < keys[kj - 1].line) {
+                let tmp = clone(keys[kj])
+                keys[kj] = clone(keys[kj - 1])
+                keys[kj - 1] = take tmp
+                kj -= 1
+            } else {
+                break
+            }
+        }
+        ki += 1
+    }
+    let shown = if kn > limit { limit } else { kn }
+    let mut rows = clone("[")
+    for i in 0u64 .. shown {
+        if i > 0 {
+            string.push_char(mut rows, ',')
+        }
+        let k = keys[i]
+        let snip = find_snippet_for_line(p, k.file, k.line)
+
+        // CPU events grouped by event ASC
+        let mut cpu_g: List[AnnotateCpuGroup] = list.new()
+        for ci in 0u64 .. list.len(p.line_cpu_summary) {
+            let r = p.line_cpu_summary[ci]
+            let fn_ok = option.is_some(line_target) || match_fns_has(match_fns, r.function_id)
+            if fn_ok && r.file == k.file && r.line == k.line {
+                let mut found = false
+                for gi in 0u64 .. list.len(cpu_g) {
+                    if cpu_g[gi].event == r.event {
+                        cpu_g[gi].self_total += r.self_total
+                        cpu_g[gi].sample_count += r.sample_count
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    list.push(
+                        mut cpu_g,
+                        AnnotateCpuGroup(
+                            event: clone(r.event),
+                            self_total: r.self_total,
+                            sample_count: r.sample_count,
+                        ),
+                    )
+                }
+            }
+        }
+        let cgn = list.len(cpu_g)
+        let mut cgi = 1u64
+        while cgi < cgn {
+            let mut cgj = cgi
+            while cgj > 0
+                && list.compare_bytes(string.as_bytes(cpu_g[cgj].event), string.as_bytes(cpu_g[cgj - 1].event)) == Less
+            {
+                let tmp = clone(cpu_g[cgj])
+                cpu_g[cgj] = clone(cpu_g[cgj - 1])
+                cpu_g[cgj - 1] = take tmp
+                cgj -= 1
+            }
+            cgi += 1
+        }
+        let mut cpu_j = clone("[")
+        for ci in 0u64 .. cgn {
+            if ci > 0 {
+                string.push_char(mut cpu_j, ',')
+            }
+            let r = cpu_g[ci]
+            string.push_char(mut cpu_j, '{')
+            let mut f = true
+            f = prof_export.json_kv(mut cpu_j, f, "event", prof_export.json_escape(r.event))
+            f = prof_export.json_kv(mut cpu_j, f, "self_total", prof_export.json_u64(r.self_total))
+            let _ = prof_export.json_kv(mut cpu_j, f, "sample_count", prof_export.json_u64(r.sample_count))
+            string.push_char(mut cpu_j, '}')
+        }
+        string.push_char(mut cpu_j, ']')
+
+        // Remarks grouped by (kind, outcome, evidence_level, details, instance)
+        let mut rem_g: List[AnnotateRemarkGroup] = list.new()
+        for ri in 0u64 .. list.len(p.codegen_remarks) {
+            let r = p.codegen_remarks[ri]
+            let fn_ok = option.is_some(line_target) || match_fns_has(match_fns, r.function_id)
+            if fn_ok && r.file == k.file && r.line == k.line {
+                let mut inst: Option[String] = None
+                if r.details != "{}" {
+                    if let Some(fn_row) = hprof_format.find_function(p, r.function_id) {
+                        inst = Some(clone(fn_row.instance_label))
+                    }
+                }
+                let mut found = false
+                for gi in 0u64 .. list.len(rem_g) {
+                    if rem_g[gi].kind == r.kind
+                        && rem_g[gi].outcome == r.outcome
+                        && rem_g[gi].evidence_level == r.evidence_level
+                        && rem_g[gi].details == r.details
+                        && rem_g[gi].instance == inst
+                    {
+                        rem_g[gi].count += r.count
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    list.push(
+                        mut rem_g,
+                        AnnotateRemarkGroup(
+                            kind: clone(r.kind),
+                            outcome: clone(r.outcome),
+                            evidence_level: clone(r.evidence_level),
+                            details: clone(r.details),
+                            instance: take inst,
+                            count: r.count,
+                        ),
+                    )
+                }
+            }
+        }
+        let rgn = list.len(rem_g)
+        let mut rgi = 1u64
+        while rgi < rgn {
+            let mut rgj = rgi
+            while rgj > 0 && remark_group_before(rem_g[rgj], rem_g[rgj - 1]) {
+                let tmp = clone(rem_g[rgj])
+                rem_g[rgj] = clone(rem_g[rgj - 1])
+                rem_g[rgj - 1] = take tmp
+                rgj -= 1
+            }
+            rgi += 1
+        }
+        let mut rem_j = clone("[")
+        for ri in 0u64 .. rgn {
+            if ri > 0 {
+                string.push_char(mut rem_j, ',')
+            }
+            let r = rem_g[ri]
+            string.push_char(mut rem_j, '{')
+            let mut f = true
+            f = prof_export.json_kv(mut rem_j, f, "kind", prof_export.json_escape(r.kind))
+            f = prof_export.json_kv(mut rem_j, f, "outcome", prof_export.json_escape(r.outcome))
+            f = prof_export.json_kv(mut rem_j, f, "evidence_level", prof_export.json_escape(r.evidence_level))
+            f = prof_export.json_kv(mut rem_j, f, "count", prof_export.json_u64(r.count))
+            if let Some(inst) = r.instance {
+                let _ = prof_export.json_kv(mut rem_j, f, "llvm", inject_llvm_instance(r.details, inst))
+            }
+            string.push_char(mut rem_j, '}')
+        }
+        string.push_char(mut rem_j, ']')
+
+        // Allocations grouped by allocation_kind ASC
+        let mut al_g: List[AnnotateAllocGroup] = list.new()
+        for ai in 0u64 .. list.len(p.mem_alloc_agg) {
+            let a = p.mem_alloc_agg[ai]
+            if let Some(cs) = hprof_format.find_callsite(p, a.callsite_id) {
+                if let Some(fr) = hprof_format.find_frame(p, cs.frame_id) {
+                    let fn_ok = option.is_some(line_target) || match fr.function_id {
+                        Some(fid) => match_fns_has(match_fns, fid),
+                        None => false,
+                    }
+                    let file_hit = match fr.file {
+                        Some(ff) => ff == k.file,
+                        None => false,
+                    }
+                    if fn_ok && file_hit && fr.line == Some(k.line) {
+                        let mut found = false
+                        for gi in 0u64 .. list.len(al_g) {
+                            if al_g[gi].allocation_kind == a.allocation_kind {
+                                al_g[gi].observed_count += a.observed_count
+                                al_g[gi].observed_bytes += a.observed_bytes
+                                al_g[gi].estimated_count_x1000 += a.estimated_count_x1000
+                                al_g[gi].estimated_bytes_x1000 += a.estimated_bytes_x1000
+                                found = true
+                                break
+                            }
+                        }
+                        if !found {
+                            list.push(
+                                mut al_g,
+                                AnnotateAllocGroup(
+                                    allocation_kind: clone(a.allocation_kind),
+                                    observed_count: a.observed_count,
+                                    observed_bytes: a.observed_bytes,
+                                    estimated_count_x1000: a.estimated_count_x1000,
+                                    estimated_bytes_x1000: a.estimated_bytes_x1000,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        let agn = list.len(al_g)
+        let mut agi = 1u64
+        while agi < agn {
+            let mut agj = agi
+            while agj > 0
+                && list.compare_bytes(
+                    string.as_bytes(al_g[agj].allocation_kind),
+                    string.as_bytes(al_g[agj - 1].allocation_kind),
+                ) == Less
+            {
+                let tmp = clone(al_g[agj])
+                al_g[agj] = clone(al_g[agj - 1])
+                al_g[agj - 1] = take tmp
+                agj -= 1
+            }
+            agi += 1
+        }
+        let mut al_j = clone("[")
+        for ai in 0u64 .. agn {
+            if ai > 0 {
+                string.push_char(mut al_j, ',')
+            }
+            let a = al_g[ai]
+            let est_cnt_f: f64 = float.from_int(a.estimated_count_x1000) / 1000.0
+            let est_bytes_f: f64 = float.from_int(a.estimated_bytes_x1000) / 1000.0
+            string.push_char(mut al_j, '{')
+            let mut f = true
+            f = prof_export.json_kv(mut al_j, f, "allocation_kind", prof_export.json_escape(a.allocation_kind))
+            f = prof_export.json_kv(mut al_j, f, "observed_count", prof_export.json_u64(a.observed_count))
+            f = prof_export.json_kv(mut al_j, f, "observed_bytes", prof_export.json_u64(a.observed_bytes))
+            f = prof_export.json_kv(mut al_j, f, "estimated_count", prof_export.json_f64(est_cnt_f))
+            let _ = prof_export.json_kv(mut al_j, f, "estimated_bytes", prof_export.json_f64(est_bytes_f))
+            string.push_char(mut al_j, '}')
+        }
+        string.push_char(mut al_j, ']')
+
+        string.push_char(mut rows, '{')
+        let mut rf = true
+        rf = prof_export.json_kv(mut rows, rf, "file", prof_export.json_escape(k.file))
+        rf = prof_export.json_kv(mut rows, rf, "line", prof_export.json_u64(int.widen(k.line)))
+        rf = prof_export.json_kv(mut rows, rf, "source", prof_export.json_opt_str(snip))
+        rf = prof_export.json_kv(mut rows, rf, "cpu", cpu_j)
+        rf = prof_export.json_kv(mut rows, rf, "remarks", rem_j)
+        let _ = prof_export.json_kv(mut rows, rf, "allocations", al_j)
+        string.push_char(mut rows, '}')
+    }
+    string.push_char(mut rows, ']')
+    let mut out = clone("{")
+    let mut f = true
+    f = prof_export.json_kv(mut out, f, "rows", rows)
+    f = prof_export.json_kv(mut out, f, "limit", prof_export.json_u64(limit))
+    f = prof_export.json_kv(mut out, f, "returned_rows", prof_export.json_u64(shown))
+    let _ = prof_export.json_kv(mut out, f, "truncated", prof_export.json_bool(kn > limit))
+    string.push_char(mut out, '}')
+    Ok(take out)
+}
+
+// --- Queries 10 & 11: Callers & Callees (crates/hirsel-prof/src/query.rs:630-665) ---
+
+type RelatedRow {
+    distance: u32,
+    function_id: u64,
+    def_path: Option[String],
+    instance_label: String,
+    name: String,
+    total: u64,
+    sample_count: u64,
+}
+
+type ChainNode {
+    depth: u32,
+    function_id: Option[u64],
+}
+
+fn related_before(a: RelatedRow, b: RelatedRow) -> bool noalloc {
+    if a.distance != b.distance {
+        return a.distance < b.distance
+    }
+    if a.total != b.total {
+        return a.total > b.total
+    }
+    list.compare_bytes(string.as_bytes(a.instance_label), string.as_bytes(b.instance_label)) == Less
+}
+
+pub fn query_related(
+    p: hprof_format.Hprof,
+    target: String,
+    max_depth: u32,
+    callers: bool,
+    limit: u64,
+) -> Result[String, String] {
+    if limit == 0 {
+        return Error("--limit must be positive")
+    }
+    let q = compute_quality(p)?
+    let mut rows: List[RelatedRow] = list.new()
+    for si in 0u64 .. list.len(p.cpu_samples) {
+        let s = p.cpu_samples[si]
+        if s.event != q.primary_event {
+            continue
+        }
+        // Build chain of (depth, function_id)
+        let mut chain: List[ChainNode] = list.new()
+        let mut anchors: List[u32] = list.new()
+        let mut cur: Option[u64] = Some(s.callsite_id)
+        while let Some(cid) = cur {
+            let Some(cs) = hprof_format.find_callsite(p, cid) else {
+                return Error("missing callsite in profile")
+            }
+            if let Some(pid) = cs.parent_id {
+                if pid >= cid {
+                    return Error("invalid callsite ancestry")
+                }
+            }
+            let mut fn_id_opt: Option[u64] = None
+            if let Some(fr) = hprof_format.find_frame(p, cs.frame_id) {
+                fn_id_opt = fr.function_id
+                if let Some(fid) = fr.function_id {
+                    if let Some(f) = hprof_format.find_function(p, fid) {
+                        if fn_matches_target(f, target) {
+                            list.push(mut anchors, cs.depth)
+                        }
+                    }
+                }
+            }
+            list.push(mut chain, ChainNode(depth: cs.depth, function_id: fn_id_opt))
+            cur = cs.parent_id
+        }
+        if list.len(anchors) == 0 {
+            continue
+        }
+        // Distinct (distance, function_id) per sample
+        let mut seen_dist: List[u32] = list.new()
+        let mut seen_fn: List[u64] = list.new()
+        for ai in 0u64 .. list.len(anchors) {
+            let od = anchors[ai]
+            for ci in 0u64 .. list.len(chain) {
+                let Some(fid) = chain[ci].function_id else { continue }
+                let cd = chain[ci].depth
+                let dist_opt = if callers {
+                    if od > cd { Some(od - cd) } else { None }
+                } else {
+                    if cd > od { Some(cd - od) } else { None }
+                }
+                let Some(dist) = dist_opt else { continue }
+                if dist < 1 || dist > max_depth {
+                    continue
+                }
+                let mut dup = false
+                for ki in 0u64 .. list.len(seen_dist) {
+                    if seen_dist[ki] == dist && seen_fn[ki] == fid {
+                        dup = true
+                        break
+                    }
+                }
+                if !dup {
+                    list.push(mut seen_dist, dist)
+                    list.push(mut seen_fn, fid)
+                    let mut found = false
+                    for ri in 0u64 .. list.len(rows) {
+                        if rows[ri].distance == dist && rows[ri].function_id == fid {
+                            rows[ri].total += s.period
+                            rows[ri].sample_count += 1
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        if let Some(f) = hprof_format.find_function(p, fid) {
+                            list.push(
+                                mut rows,
+                                RelatedRow(
+                                    distance: dist,
+                                    function_id: fid,
+                                    def_path: clone(f.def_path),
+                                    instance_label: clone(f.instance_label),
+                                    name: clone(f.name),
+                                    total: s.period,
+                                    sample_count: 1,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let rn = list.len(rows)
+    let mut i = 1u64
+    while i < rn {
+        let mut j = i
+        while j > 0 && related_before(rows[j], rows[j - 1]) {
+            let tmp = clone(rows[j])
+            rows[j] = clone(rows[j - 1])
+            rows[j - 1] = take tmp
+            j -= 1
+        }
+        i += 1
+    }
+    let shown = if rn > limit { limit } else { rn }
+    let mut rj = clone("[")
+    for k in 0u64 .. shown {
+        if k > 0 {
+            string.push_char(mut rj, ',')
+        }
+        let r = rows[k]
+        string.push_char(mut rj, '[')
+        string.push(mut rj, prof_export.json_u64(int.widen(r.distance)))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_opt_str(r.def_path))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_escape(r.instance_label))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_escape(r.name))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_u64(r.total))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_u64(r.sample_count))
+        string.push_char(mut rj, ']')
+    }
+    string.push_char(mut rj, ']')
+    let mut out = clone("{\"columns\":[\"depth\",\"def_path\",\"instance_label\",\"name\",\"total\",\"sample_count\"],\"rows\":")
+    string.push(mut out, rj)
+    string.push(mut out, ",\"limit\":")
+    string.push(mut out, prof_export.json_u64(limit))
+    string.push(mut out, ",\"returned_rows\":")
+    string.push(mut out, prof_export.json_u64(shown))
+    string.push(mut out, ",\"truncated\":")
+    string.push(mut out, prof_export.json_bool(rn > limit))
+    string.push_char(mut out, '}')
+    Ok(take out)
+}
+
+// --- Query 12: Diff (crates/hirsel-prof/src/query.rs:667-778) ---
+
+type DiffEntry {
+    function: String,
+    base: Option[u64],
+    head: Option[u64],
+    match_kind: String,
+    neg: bool,
+    abs_delta: u64,
+}
+
+fn achieved_kernel_scope(p: hprof_format.Hprof) -> Result[String, String] {
+    match hprof_format.meta_get(p, "kernel_capture") {
+        None => Ok("unknown"),
+        Some(s) => {
+            if s == "enabled" {
+                Ok("enabled")
+            } else if s == "user_only" || s == "unavailable" {
+                Ok("user_only")
+            } else {
+                Error("invalid kernel_capture metadata")
+            }
+        },
+    }
+}
+
+pub fn query_diff(
+    base: hprof_format.Hprof,
+    head: hprof_format.Hprof,
+    by_inclusive: bool,
+    by_instance: bool,
+    min_delta_pct_x100: u64,
+    limit: u64,
+) -> Result[String, String] {
+    if limit == 0 {
+        return Error("--limit must be positive")
+    }
+    let bq = compute_quality(base)?
+    let hq = compute_quality(head)?
+    let compat_keys: List[String] = ["target", "primary_event", "primary_unit", "clock"]
+    for i in 0u64 .. list.len(compat_keys) {
+        let k = compat_keys[i]
+        if hprof_format.meta_get(base, k) != hprof_format.meta_get(head, k) {
+            let mut msg = clone("incompatible captures have different ")
+            string.push(mut msg, k)
+            return Error(take msg)
+        }
+    }
+    let b_mode = hprof_format.meta_get(base, "capture_mode")
+    let h_mode = hprof_format.meta_get(head, "capture_mode")
+    let b_replay = b_mode == Some("replay")
+    let h_replay = h_mode == Some("replay")
+    if b_replay != h_replay {
+        return Error("incompatible live and replay captures")
+    }
+    let b_scope = achieved_kernel_scope(base)?
+    let h_scope = achieved_kernel_scope(head)?
+    if b_scope != h_scope {
+        return Error("incompatible captures have different achieved kernel scope")
+    }
+
+    let mut comp_warnings: List[String] = list.new()
+    if b_mode != h_mode {
+        list.push(mut comp_warnings, "capture_mode")
+    }
+    let warn_fields: List[String] = [
+        "cmdline", "freq_hz", "duration_ns", "mem_mode",
+        "cpu_enabled", "tasks_enabled", "joins_enabled", "memory_enabled",
+    ]
+    for i in 0u64 .. list.len(warn_fields) {
+        let k = warn_fields[i]
+        if hprof_format.meta_get(base, k) != hprof_format.meta_get(head, k) {
+            list.push(mut comp_warnings, clone(k))
+        }
+    }
+    if bq.verdict != "healthy" || hq.verdict != "healthy" {
+        list.push(mut comp_warnings, "capture_quality")
+    }
+
+    let ev = clone(bq.primary_event)
+    let b_rows = compute_totals(base, ev, by_inclusive, by_instance, "*", None)?
+    let h_rows = compute_totals(head, ev, by_inclusive, by_instance, "*", None)?
+    let mut keys: List[String] = list.new()
+    for i in 0u64 .. list.len(b_rows) {
+        push_unique_str(mut keys, clone(b_rows[i].key))
+    }
+    for i in 0u64 .. list.len(h_rows) {
+        push_unique_str(mut keys, clone(h_rows[i].key))
+    }
+    let sorted_keys = sort_strings_asc(take keys)
+
+    let mut diffs: List[DiffEntry] = list.new()
+    for i in 0u64 .. list.len(sorted_keys) {
+        let k = sorted_keys[i]
+        let mut bv: Option[u64] = None
+        for bi in 0u64 .. list.len(b_rows) {
+            if b_rows[bi].key == k {
+                bv = Some(if by_inclusive { b_rows[bi].inclusive_total } else { b_rows[bi].self_total })
+                break
+            }
+        }
+        let mut hv: Option[u64] = None
+        for hi in 0u64 .. list.len(h_rows) {
+            if h_rows[hi].key == k {
+                hv = Some(if by_inclusive { h_rows[hi].inclusive_total } else { h_rows[hi].self_total })
+                break
+            }
+        }
+        let mkind = match (bv, hv) {
+            (None, _) => "head_only",
+            (_, None) => "base_only",
+            _ => "matched",
+        }
+        let bnum = match bv {
+            Some(v) => v,
+            None => 0u64,
+        }
+        let hnum = match hv {
+            Some(v) => v,
+            None => 0u64,
+        }
+        let neg = hnum < bnum
+        let abs_d = if neg { bnum - hnum } else { hnum - bnum }
+        if mkind == "matched" && min_delta_pct_x100 > 0 {
+            if let Some(b0) = bv {
+                if b0 > 0 {
+                    // Check abs_d / b0 * 100 < min_delta_pct_x100 / 100
+                    // i.e. abs_d * 10000 < min_delta_pct_x100 * b0
+                    let lhs = match int.checked_mul(abs_d, 10000) {
+                        Some(v) => v,
+                        None => int.U64_MAX,
+                    }
+                    let rhs = match int.checked_mul(min_delta_pct_x100, b0) {
+                        Some(v) => v,
+                        None => int.U64_MAX,
+                    }
+                    if lhs < rhs {
+                        continue
+                    }
+                }
+            }
+        }
+        list.push(
+            mut diffs,
+            DiffEntry(
+                function: clone(k),
+                base: bv,
+                head: hv,
+                match_kind: mkind,
+                neg: neg,
+                abs_delta: abs_d,
+            ),
+        )
+    }
+    // Sort by abs_delta descending
+    let dn = list.len(diffs)
+    let mut di = 1u64
+    while di < dn {
+        let mut dj = di
+        while dj > 0 && diffs[dj].abs_delta > diffs[dj - 1].abs_delta {
+            let tmp = clone(diffs[dj])
+            diffs[dj] = clone(diffs[dj - 1])
+            diffs[dj - 1] = take tmp
+            dj -= 1
+        }
+        di += 1
+    }
+    let shown = if dn > limit { limit } else { dn }
+    let mut rj = clone("[")
+    for k in 0u64 .. shown {
+        if k > 0 {
+            string.push_char(mut rj, ',')
+        }
+        let d = diffs[k]
+        let pct_json = match d.base {
+            Some(b0) => prof_export.json_signed_pct(d.neg, d.abs_delta, b0),
+            None => "null",
+        }
+        string.push_char(mut rj, '{')
+        let mut f = true
+        f = prof_export.json_kv(mut rj, f, "function", prof_export.json_escape(d.function))
+        f = prof_export.json_kv(mut rj, f, "base", prof_export.json_opt_u64(d.base))
+        f = prof_export.json_kv(mut rj, f, "head", prof_export.json_opt_u64(d.head))
+        f = prof_export.json_kv(mut rj, f, "match", prof_export.json_escape(d.match_kind))
+        f = prof_export.json_kv(mut rj, f, "delta", prof_export.json_signed_delta(d.neg, d.abs_delta))
+        let _ = prof_export.json_kv(mut rj, f, "delta_pct", pct_json)
+        string.push_char(mut rj, '}')
+    }
+    string.push_char(mut rj, ']')
+
+    let mut out = clone("{")
+    let mut f = true
+    f = prof_export.json_kv(mut out, f, "head_quality", hq.json)
+    f = prof_export.json_kv(mut out, f, "event", prof_export.json_escape(ev))
+    f = prof_export.json_kv(mut out, f, "statistical_noise", "true")
+    f = prof_export.json_kv(mut out, f, "comparison_warnings", prof_export.json_str_array(comp_warnings))
+    f = prof_export.json_kv(mut out, f, "rows", rj)
+    let _ = prof_export.json_kv(mut out, f, "truncated", prof_export.json_bool(dn > limit))
+    string.push_char(mut out, '}')
+    Ok(take out)
+}
+
+pub fn wrap_query_envelope(quality_json: String, result_json: String) -> String {
+    let mut out = clone("{\"quality\":")
+    string.push(mut out, quality_json)
+    string.push(mut out, ",\"result\":")
+    string.push(mut out, result_json)
+    string.push_char(mut out, '}')
+    out
+}

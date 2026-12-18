@@ -1,6 +1,8 @@
 // Pure Hirsel runtime-join queries (stages, units, losses) and loss ledger.
 //
-// Replaces crates/hirsel-prof/src/query/joins.rs on the framed .hprof v1 format.
+// Full schema and ordering parity with crates/hirsel-prof/src/query/joins.rs,
+// schema.sql, linked_waits.sql, resource_totals.sql, resource_cost.sql, and
+// post_release on the framed .hprof v1 format.
 
 fn sort_u64_asc(init_vals: List[u64]) -> List[u64] {
     let mut arr = clone(init_vals)
@@ -22,7 +24,6 @@ fn sort_u64_asc(init_vals: List[u64]) -> List[u64] {
     arr
 }
 
-
 fn nearest_rank(sorted: List[u64], pct: u64) -> Option[u64] noalloc {
     let n = list.len(sorted)
     if n == 0 {
@@ -33,7 +34,86 @@ fn nearest_rank(sorted: List[u64], pct: u64) -> Option[u64] noalloc {
     Some(sorted[idx])
 }
 
-// --- Loss Ledger (derived from gaps, intervals, footers, unit slices/times) ---
+fn str_cmp(a: String, b: String) -> Order noalloc {
+    list.compare_bytes(string.as_bytes(a), string.as_bytes(b))
+}
+
+fn opt_str_cmp(a: Option[String], b: Option[String]) -> Order noalloc {
+    match a {
+        None => match b {
+            None => Equal,
+            Some(_) => Less,
+        },
+        Some(sa) => match b {
+            None => Greater,
+            Some(sb) => str_cmp(sa, sb),
+        },
+    }
+}
+
+fn opt_u32_cmp(a: Option[u32], b: Option[u32]) -> Order noalloc {
+    match (a, b) {
+        (None, None) => Equal,
+        (None, Some(_)) => Less,
+        (Some(_), None) => Greater,
+        (Some(va), Some(vb)) => {
+            if va < vb { Less } else if va > vb { Greater } else { Equal }
+        },
+    }
+}
+
+fn opt_u64_asc(a: Option[u64], b: Option[u64]) -> Order noalloc {
+    match (a, b) {
+        (None, None) => Equal,
+        (None, Some(_)) => Less,
+        (Some(_), None) => Greater,
+        (Some(va), Some(vb)) => {
+            if va < vb { Less } else if va > vb { Greater } else { Equal }
+        },
+    }
+}
+
+fn opt_u64_desc(a: Option[u64], b: Option[u64]) -> Order noalloc {
+    match (a, b) {
+        (None, None) => Equal,
+        (None, Some(_)) => Greater,
+        (Some(_), None) => Less,
+        (Some(va), Some(vb)) => {
+            if va > vb { Less } else if va < vb { Greater } else { Equal }
+        },
+    }
+}
+
+fn min_opt_u64(a: Option[u64], b: Option[u64]) -> Option[u64] noalloc {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x < y { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn max_opt_u64(a: Option[u64], b: Option[u64]) -> Option[u64] noalloc {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x > y { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn json_seq_i64(seq: Option[u64]) -> String {
+    match seq {
+        Some(v) => prof_export.json_u64(v),
+        None => "-1",
+    }
+}
+
+fn non_empty_opt(s: String) -> Option[String] {
+    if string.byte_len(s) == 0 { None } else { Some(clone(s)) }
+}
+
+// --- Loss Ledger (schema.sql:610-636) ---
 
 pub type LossLedgerRow {
     source: String,
@@ -44,11 +124,167 @@ pub type LossLedgerRow {
     last_ns: Option[u64],
 }
 
+type WriterGapKey {
+    seq: Option[u64],
+    cause: String,
+    tid: u32,
+    count: u64,
+    first_ns: u64,
+    last_ns: u64,
+}
+
+type WorkerCovRow {
+    sequence: Option[u64],
+    tid: u32,
+    lost: u64,
+    lost_tasks: u64,
+    lost_joins: u64,
+    lost_memory: u64,
+    lost_cpu: u64,
+    unlocated: u64,
+    attempted: u64,
+    retained: u64,
+    evicted: u64,
+    retired: bool,
+    observed_ns: u64,
+    retained_first_ns: Option[u64],
+    retained_last_ns: Option[u64],
+    omitted: u64,
+    dropped: u64,
+    pooled: bool,
+}
+
+fn derive_worker_coverage(p: hprof_format.Hprof) -> List[WorkerCovRow] {
+    let mut rows: List[WorkerCovRow] = list.new()
+    for i in 0u64 .. list.len(p.loss_footers) {
+        let f = p.loss_footers[i]
+        let mut lt = 0u64
+        let mut lj = 0u64
+        let mut lm = 0u64
+        let mut lc = 0u64
+        let mut non_ev = 0u64
+        let mut omitted = 0u64
+        let mut dropped = 0u64
+        for gi in 0u64 .. list.len(p.runtime_gaps) {
+            let g = p.runtime_gaps[gi]
+            if g.sequence == f.sequence && g.tid == f.tid {
+                if g.cause != "evicted" {
+                    non_ev += g.count
+                    if g.category == "tasks" || g.category == "wake" {
+                        lt += g.count
+                    } else if g.category == "mark"
+                        || g.category == "link"
+                        || g.category == "unit"
+                        || g.category == "counter"
+                    {
+                        lj += g.count
+                    } else if g.category == "memory" {
+                        lm += g.count
+                    } else if g.category == "cpu" {
+                        lc += g.count
+                    }
+                }
+                if g.cause == "omitted" {
+                    omitted += g.count
+                } else if g.cause == "lost" {
+                    dropped += g.count
+                }
+            }
+        }
+        let unloc = if f.lost > non_ev { f.lost - non_ev } else { 0u64 }
+        let retained = if f.attempts >= f.evicted + f.lost {
+            f.attempts - f.evicted - f.lost
+        } else {
+            0u64
+        }
+        list.push(
+            mut rows,
+            WorkerCovRow(
+                sequence: f.sequence,
+                tid: f.tid,
+                lost: f.lost,
+                lost_tasks: lt,
+                lost_joins: lj,
+                lost_memory: lm,
+                lost_cpu: lc,
+                unlocated: unloc,
+                attempted: f.attempts,
+                retained: retained,
+                evicted: f.evicted,
+                retired: f.retired,
+                observed_ns: f.observed_ns,
+                retained_first_ns: f.retained_first_ns,
+                retained_last_ns: f.retained_last_ns,
+                omitted: omitted,
+                dropped: dropped,
+                pooled: option.is_none(f.sequence),
+            ),
+        )
+    }
+    // Sort by sequence ASC (None/-1 first)
+    let n = list.len(rows)
+    let mut i = 1u64
+    while i < n {
+        let mut j = i
+        while j > 0 && opt_u64_asc(rows[j].sequence, rows[j - 1].sequence) == Less {
+            let tmp = clone(rows[j])
+            rows[j] = clone(rows[j - 1])
+            rows[j - 1] = take tmp
+            j -= 1
+        }
+        i += 1
+    }
+    take rows
+}
+
+fn ledger_before(a: LossLedgerRow, b: LossLedgerRow) -> bool noalloc {
+    let cs = str_cmp(a.source, b.source)
+    if cs != Equal {
+        return cs == Less
+    }
+    let cc = str_cmp(a.cause, b.cause)
+    if cc != Equal {
+        return cc == Less
+    }
+    opt_u32_cmp(a.tid, b.tid) == Less
+}
+
 pub fn derive_loss_ledger(p: hprof_format.Hprof) -> List[LossLedgerRow] {
     let mut out: List[LossLedgerRow] = list.new()
-    // 1. Located writer gaps
+    // 1. Writer gaps grouped by (sequence, cause, tid)
+    let mut wg: List[WriterGapKey] = list.new()
     for i in 0u64 .. list.len(p.runtime_gaps) {
         let g = p.runtime_gaps[i]
+        let mut found = false
+        for wi in 0u64 .. list.len(wg) {
+            if wg[wi].seq == g.sequence && wg[wi].cause == g.cause && wg[wi].tid == g.tid {
+                wg[wi].count += g.count
+                if g.first_ns < wg[wi].first_ns {
+                    wg[wi].first_ns = g.first_ns
+                }
+                if g.last_ns > wg[wi].last_ns {
+                    wg[wi].last_ns = g.last_ns
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            list.push(
+                mut wg,
+                WriterGapKey(
+                    seq: g.sequence,
+                    cause: clone(g.cause),
+                    tid: g.tid,
+                    count: g.count,
+                    first_ns: g.first_ns,
+                    last_ns: g.last_ns,
+                ),
+            )
+        }
+    }
+    for i in 0u64 .. list.len(wg) {
+        let g = wg[i]
         list.push(
             mut out,
             LossLedgerRow(
@@ -61,38 +297,28 @@ pub fn derive_loss_ledger(p: hprof_format.Hprof) -> List[LossLedgerRow] {
             ),
         )
     }
-    // 2. Unlocated loss in footers
-    for i in 0u64 .. list.len(p.loss_footers) {
-        let f = p.loss_footers[i]
-        let mut located = 0u64
-        for gi in 0u64 .. list.len(p.runtime_gaps) {
-            let g = p.runtime_gaps[gi]
-            if g.sequence == f.sequence && g.cause == "lost" {
-                located += g.count
-            }
-        }
-        if f.lost > located {
-            list.push(
-                mut out,
-                LossLedgerRow(
-                    source: "footer",
-                    cause: "unlocated",
-                    tid: Some(f.tid),
-                    count: f.lost - located,
-                    first_ns: f.retained_first_ns,
-                    last_ns: Some(f.observed_ns),
-                ),
-            )
-        }
-    }
-    // 3. Stage intervals with boundary != None
+    // 2. Stage intervals with boundary != None grouped by (boundary, coalesce(begin_tid, end_tid))
     for i in 0u64 .. list.len(p.stage_intervals) {
         let s = p.stage_intervals[i]
         if let Some(bd) = s.boundary {
+            let tid_opt = match s.begin_tid {
+                Some(t) => Some(t),
+                None => s.end_tid,
+            }
+            let f_ns = match s.start_ns {
+                Some(v) => Some(v),
+                None => s.end_ns,
+            }
+            let l_ns = match s.end_ns {
+                Some(v) => Some(v),
+                None => s.start_ns,
+            }
             let mut found = false
             for oi in 0u64 .. list.len(out) {
-                if out[oi].source == "interval" && out[oi].cause == bd {
+                if out[oi].source == "interval" && out[oi].cause == bd && out[oi].tid == tid_opt {
                     out[oi].count += 1
+                    out[oi].first_ns = min_opt_u64(out[oi].first_ns, f_ns)
+                    out[oi].last_ns = max_opt_u64(out[oi].last_ns, l_ns)
                     found = true
                     break
                 }
@@ -103,36 +329,45 @@ pub fn derive_loss_ledger(p: hprof_format.Hprof) -> List[LossLedgerRow] {
                     LossLedgerRow(
                         source: "interval",
                         cause: clone(bd),
-                        tid: s.begin_tid,
+                        tid: tid_opt,
                         count: 1,
-                        first_ns: s.start_ns,
-                        last_ns: s.end_ns,
+                        first_ns: f_ns,
+                        last_ns: l_ns,
                     ),
                 )
             }
         }
     }
-    // 4. Open unit_state_slices
-    let mut open_us = 0u64
+    // 3. Open unit_state_slices grouped by tid
     for i in 0u64 .. list.len(p.unit_state_slices) {
-        if option.is_none(p.unit_state_slices[i].end_ns) {
-            open_us += 1
+        let sl = p.unit_state_slices[i]
+        if option.is_none(sl.end_ns) {
+            let mut found = false
+            for oi in 0u64 .. list.len(out) {
+                if out[oi].source == "unit" && out[oi].cause == "open" && out[oi].tid == Some(sl.tid) {
+                    out[oi].count += 1
+                    out[oi].first_ns = min_opt_u64(out[oi].first_ns, Some(sl.start_ns))
+                    out[oi].last_ns = max_opt_u64(out[oi].last_ns, Some(sl.start_ns))
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                list.push(
+                    mut out,
+                    LossLedgerRow(
+                        source: "unit",
+                        cause: "open",
+                        tid: Some(sl.tid),
+                        count: 1,
+                        first_ns: Some(sl.start_ns),
+                        last_ns: Some(sl.start_ns),
+                    ),
+                )
+            }
         }
     }
-    if open_us > 0 {
-        list.push(
-            mut out,
-            LossLedgerRow(
-                source: "unit",
-                cause: "open",
-                tid: None,
-                count: open_us,
-                first_ns: None,
-                last_ns: None,
-            ),
-        )
-    }
-    // 5. Open unit_time units (units present in unit_times without an "ended" row)
+    // 4. Open unit_time units
     let mut ut_units: List[u64] = list.new()
     for i in 0u64 .. list.len(p.unit_times) {
         let uid = p.unit_times[i].unit_id
@@ -148,17 +383,27 @@ pub fn derive_loss_ledger(p: hprof_format.Hprof) -> List[LossLedgerRow] {
         }
     }
     let mut open_ut = 0u64
+    let mut ut_first: Option[u64] = None
+    let mut ut_last: Option[u64] = None
     for i in 0u64 .. list.len(ut_units) {
         let uid = ut_units[i]
         let mut ended = false
+        let mut max_ts = 0u64
         for j in 0u64 .. list.len(p.unit_times) {
-            if p.unit_times[j].unit_id == uid && p.unit_times[j].state == "ended" {
-                ended = true
-                break
+            let u = p.unit_times[j]
+            if u.unit_id == uid {
+                if u.state == "ended" {
+                    ended = true
+                }
+                if u.ts_ns > max_ts {
+                    max_ts = u.ts_ns
+                }
             }
         }
         if !ended {
             open_ut += 1
+            ut_first = min_opt_u64(ut_first, Some(max_ts))
+            ut_last = max_opt_u64(ut_last, Some(max_ts))
         }
     }
     if open_ut > 0 {
@@ -169,12 +414,58 @@ pub fn derive_loss_ledger(p: hprof_format.Hprof) -> List[LossLedgerRow] {
                 cause: "open",
                 tid: None,
                 count: open_ut,
-                first_ns: None,
-                last_ns: None,
+                first_ns: ut_first,
+                last_ns: ut_last,
             ),
         )
     }
-    // 6. Stream truncation / missing workers
+    // 5. Unlocated footer loss from worker_coverage
+    let workers = derive_worker_coverage(p)
+    for i in 0u64 .. list.len(workers) {
+        let w = workers[i]
+        if w.unlocated > 0 {
+            list.push(
+                mut out,
+                LossLedgerRow(
+                    source: "footer",
+                    cause: "unlocated",
+                    tid: Some(w.tid),
+                    count: w.unlocated,
+                    first_ns: None,
+                    last_ns: None,
+                ),
+            )
+        }
+    }
+    // 6. Stream missing_worker and truncated
+    match hprof_format.meta_u64(p, "runtime_workers_expected") {
+        Ok(Some(exp)) => {
+            let mut seq_footers = 0u64
+            for i in 0u64 .. list.len(p.loss_footers) {
+                if option.is_some(p.loss_footers[i].sequence) {
+                    seq_footers += 1
+                }
+            }
+            let pooled = match hprof_format.meta_u64(p, "runtime_workers_pooled") {
+                Ok(Some(v)) => v,
+                _ => 0u64,
+            }
+            if exp > seq_footers + pooled {
+                list.push(
+                    mut out,
+                    LossLedgerRow(
+                        source: "stream",
+                        cause: "missing_worker",
+                        tid: None,
+                        count: exp - seq_footers - pooled,
+                        first_ns: None,
+                        last_ns: None,
+                    ),
+                )
+            }
+        },
+        _ => {},
+    }
     match hprof_format.meta_u64(p, "runtime_trace_complete") {
         Ok(Some(v)) => {
             if v == 0 {
@@ -193,48 +484,49 @@ pub fn derive_loss_ledger(p: hprof_format.Hprof) -> List[LossLedgerRow] {
         },
         _ => {},
     }
-    match hprof_format.meta_u64(p, "runtime_workers_expected") {
-        Ok(Some(exp)) => {
-            let obs = match hprof_format.meta_u64(p, "runtime_workers_observed") {
-                Ok(Some(v)) => v,
-                _ => list.len(p.loss_footers),
+    // 7. Open wait task_slices grouped by tid
+    for i in 0u64 .. list.len(p.task_slices) {
+        let ts = p.task_slices[i]
+        if (ts.state == "waiting" || ts.state == "provider") && option.is_none(ts.end_ns) {
+            let mut found = false
+            for oi in 0u64 .. list.len(out) {
+                if out[oi].source == "wait" && out[oi].cause == "open" && out[oi].tid == Some(ts.tid) {
+                    out[oi].count += 1
+                    out[oi].first_ns = min_opt_u64(out[oi].first_ns, Some(ts.start_ns))
+                    out[oi].last_ns = max_opt_u64(out[oi].last_ns, Some(ts.start_ns))
+                    found = true
+                    break
+                }
             }
-            if exp > obs {
+            if !found {
                 list.push(
                     mut out,
                     LossLedgerRow(
-                        source: "stream",
-                        cause: "missing_worker",
-                        tid: None,
-                        count: exp - obs,
-                        first_ns: None,
-                        last_ns: None,
+                        source: "wait",
+                        cause: "open",
+                        tid: Some(ts.tid),
+                        count: 1,
+                        first_ns: Some(ts.start_ns),
+                        last_ns: Some(ts.start_ns),
                     ),
                 )
             }
-        },
-        _ => {},
+        }
     }
-    out
-}
-
-
-// --- Query 5: Stages (crates/hirsel-prof/src/query/joins.rs:44-161 + resource_totals/cost) ---
-
-type StageGroup {
-    stage: String,
-    entity_kind: String,
-    durs: List[u64],
-    items: u64,
-    byte_count: u64,
-    total_ns: u64,
-    boundary_count: u64,
-}
-
-type CounterGroup {
-    counter: String,
-    obs: u64,
-    total: u64,
+    // Sort by (source ASC, cause ASC, tid ASC)
+    let n = list.len(out)
+    let mut i = 1u64
+    while i < n {
+        let mut j = i
+        while j > 0 && ledger_before(out[j], out[j - 1]) {
+            let tmp = clone(out[j])
+            out[j] = clone(out[j - 1])
+            out[j - 1] = take tmp
+            j -= 1
+        }
+        i += 1
+    }
+    take out
 }
 
 fn format_ledger_table(ledger: List[LossLedgerRow], limit: u64) -> String {
@@ -261,23 +553,747 @@ fn format_ledger_table(ledger: List[LossLedgerRow], limit: u64) -> String {
         string.push_char(mut rows, ']')
     }
     string.push_char(mut rows, ']')
-    let mut out = clone("{\"columns\":[\"source\",\"cause\",\"tid\",\"count\",\"first_ns\",\"last_ns\"],\"rows\":")
-    string.push(mut out, rows)
-    string.push(mut out, ",\"limit\":")
-    string.push(mut out, prof_export.json_u64(limit))
-    string.push(mut out, ",\"returned_rows\":")
-    string.push(mut out, prof_export.json_u64(shown))
-    string.push(mut out, ",\"truncated\":")
-    string.push(mut out, prof_export.json_bool(total > limit))
-    string.push_char(mut out, '}')
-    out
+    let cols: List[String] = ["source", "cause", "tid", "count", "first_ns", "last_ns"]
+    prof_export.json_select_result(cols, rows, limit, shown, total > limit)
 }
 
-pub fn query_stages(p: hprof_format.Hprof, limit: u64) -> Result[String, String] {
+// --- Stage Busy & Request Stage Spans (joins.rs:417-562) ---
+
+type StageBusyRow {
+    stage: String,
+    through: u64,
+    busy_ns: u64,
+    intervals: u64,
+    items: u64,
+    byte_count: u64,
+}
+
+type EntityRef {
+    kind: String,
+    id: u64,
+}
+
+type CoverInterval {
+    id: u64,
+    stage: String,
+    start_ns: u64,
+    end_ns: u64,
+}
+
+type ReqStageSpan {
+    request_id: u64,
+    stage: String,
+    interval_id: Option[u64],
+    start_ns: u64,
+    end_ns: u64,
+    duration_ns: u64,
+}
+
+fn closed_iv_before(a: hprof_format.StageIntervalRow, b: hprof_format.StageIntervalRow) -> bool noalloc {
+    let as0 = match a.start_ns { Some(v) => v, None => 0u64 }
+    let bs0 = match b.start_ns { Some(v) => v, None => 0u64 }
+    as0 < bs0 || (as0 == bs0 && a.id < b.id)
+}
+
+fn derive_stage_busy(p: hprof_format.Hprof) -> List[StageBusyRow] {
+    // Collect closed stage_intervals sorted by (start_ns ASC, id ASC)
+    let mut closed: List[hprof_format.StageIntervalRow] = list.new()
+    for i in 0u64 .. list.len(p.stage_intervals) {
+        let s = p.stage_intervals[i]
+        if option.is_none(s.boundary) && option.is_some(s.start_ns) && option.is_some(s.end_ns) {
+            list.push(mut closed, clone(s))
+        }
+    }
+    let cn = list.len(closed)
+    let mut ci = 1u64
+    while ci < cn {
+        let mut cj = ci
+        while cj > 0 && closed_iv_before(closed[cj], closed[cj - 1]) {
+            let tmp = clone(closed[cj])
+            closed[cj] = clone(closed[cj - 1])
+            closed[cj - 1] = take tmp
+            cj -= 1
+        }
+        ci += 1
+    }
+    let mut busy: List[StageBusyRow] = list.new()
+    for i in 0u64 .. cn {
+        let s = closed[i]
+        if s.stage == "request" {
+            continue
+        }
+        let st = match s.start_ns { Some(v) => v, None => 0u64 }
+        let en = match s.end_ns { Some(v) => v, None => 0u64 }
+        let mut idx: Option[u64] = None
+        for bi in 0u64 .. list.len(busy) {
+            if busy[bi].stage == s.stage {
+                idx = Some(bi)
+                break
+            }
+        }
+        let bi = match idx {
+            Some(k) => k,
+            None => {
+                let pos = list.len(busy)
+                list.push(
+                    mut busy,
+                    StageBusyRow(
+                        stage: clone(s.stage),
+                        through: 0,
+                        busy_ns: 0,
+                        intervals: 0,
+                        items: 0,
+                        byte_count: 0,
+                    ),
+                )
+                pos
+            },
+        }
+        let base = if busy[bi].through > st { busy[bi].through } else { st }
+        if en > base {
+            busy[bi].busy_ns += en - base
+        }
+        if en > busy[bi].through {
+            busy[bi].through = en
+        }
+        busy[bi].intervals += 1
+        busy[bi].items += s.width
+        busy[bi].byte_count += s.byte_count
+    }
+    // Sort by (busy_ns DESC, stage ASC)
+    let bn = list.len(busy)
+    let mut bi = 1u64
+    while bi < bn {
+        let mut bj = bi
+        while bj > 0
+            && (busy[bj].busy_ns > busy[bj - 1].busy_ns
+                || (busy[bj].busy_ns == busy[bj - 1].busy_ns && str_cmp(busy[bj].stage, busy[bj - 1].stage) == Less))
+        {
+            let tmp = clone(busy[bj])
+            busy[bj] = clone(busy[bj - 1])
+            busy[bj - 1] = take tmp
+            bj -= 1
+        }
+        bi += 1
+    }
+    take busy
+}
+
+fn related_has(items: List[EntityRef], kind: String, id: u64) -> bool noalloc {
+    for i in 0u64 .. list.len(items) {
+        if items[i].id == id && items[i].kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+fn collect_related_entities(p: hprof_format.Hprof, req_id: u64, skip_request_containers: bool) -> List[EntityRef] {
+    let mut rel: List[EntityRef] = [EntityRef(kind: "request", id: req_id)]
+    // Direct members of ('request', req_id)
+    for i in 0u64 .. list.len(p.entity_links) {
+        let l = p.entity_links[i]
+        if l.container_kind == "request" && l.container_id == req_id {
+            if !related_has(rel, l.member_kind, l.member_id) {
+                list.push(mut rel, EntityRef(kind: clone(l.member_kind), id: l.member_id))
+            }
+        }
+    }
+    // Transitive containers
+    let mut at = 0u64
+    while at < list.len(rel) {
+        let cur = clone(rel[at])
+        at += 1
+        for i in 0u64 .. list.len(p.entity_links) {
+            let l = p.entity_links[i]
+            if l.member_kind == cur.kind && l.member_id == cur.id {
+                if skip_request_containers && l.container_kind == "request" {
+                    continue
+                }
+                if !related_has(rel, l.container_kind, l.container_id) {
+                    list.push(mut rel, EntityRef(kind: clone(l.container_kind), id: l.container_id))
+                }
+            }
+        }
+    }
+    take rel
+}
+
+fn cover_better(a: CoverInterval, b: CoverInterval) -> bool noalloc {
+    if a.start_ns != b.start_ns {
+        return a.start_ns > b.start_ns
+    }
+    if a.end_ns != b.end_ns {
+        return a.end_ns < b.end_ns
+    }
+    a.id > b.id
+}
+
+fn derive_request_stage_spans(p: hprof_format.Hprof) -> List[ReqStageSpan] {
+    let mut first_link_loss: Option[u64] = None
+    for i in 0u64 .. list.len(p.runtime_gaps) {
+        let g = p.runtime_gaps[i]
+        if g.category == "link" {
+            first_link_loss = min_opt_u64(first_link_loss, Some(g.first_ns))
+        }
+    }
+    let mut out: List[ReqStageSpan] = list.new()
+    for ri in 0u64 .. list.len(p.stage_intervals) {
+        let req = p.stage_intervals[ri]
+        if req.stage != "request" || req.entity_kind != "request" || option.is_some(req.boundary) {
+            continue
+        }
+        let Some(lo) = req.start_ns else { continue }
+        let Some(hi) = req.end_ns else { continue }
+        if lo >= hi {
+            continue
+        }
+        if let Some(fl) = first_link_loss {
+            if fl <= hi {
+                continue
+            }
+        }
+        let rel = collect_related_entities(p, req.entity_id, false)
+        let mut covering: List[CoverInterval] = list.new()
+        let mut points: List[u64] = [lo, hi]
+        for ii in 0u64 .. list.len(p.stage_intervals) {
+            let iv = p.stage_intervals[ii]
+            if option.is_some(iv.boundary) || iv.id == req.id {
+                continue
+            }
+            if !related_has(rel, iv.entity_kind, iv.entity_id) {
+                continue
+            }
+            let Some(st) = iv.start_ns else { continue }
+            let Some(en) = iv.end_ns else { continue }
+            if st < hi && en > lo {
+                let p_lo = if st > lo { st } else { lo }
+                let p_hi = if en < hi { en } else { hi }
+                list.push(mut points, p_lo)
+                list.push(mut points, p_hi)
+                list.push(
+                    mut covering,
+                    CoverInterval(id: iv.id, stage: clone(iv.stage), start_ns: st, end_ns: en),
+                )
+            }
+        }
+        let sorted_pts = sort_u64_asc(take points)
+        let mut uniq_pts: List[u64] = list.new()
+        for pi in 0u64 .. list.len(sorted_pts) {
+            if list.len(uniq_pts) == 0 || uniq_pts[list.len(uniq_pts) - 1] != sorted_pts[pi] {
+                list.push(mut uniq_pts, sorted_pts[pi])
+            }
+        }
+        let mut cur_owner: Option[CoverInterval] = None
+        let mut cur_start = 0u64
+        let mut cur_end = 0u64
+        let mut has_cur = false
+        for pi in 1u64 .. list.len(uniq_pts) {
+            let a = uniq_pts[pi - 1]
+            let b = uniq_pts[pi]
+            let mut best: Option[CoverInterval] = None
+            for ci in 0u64 .. list.len(covering) {
+                let c = covering[ci]
+                if c.start_ns <= a && b <= c.end_ns {
+                    let take_it = match best {
+                        Some(prev) => cover_better(c, prev),
+                        None => true,
+                    }
+                    if take_it {
+                        best = Some(clone(c))
+                    }
+                }
+            }
+            let best_id: Option[u64] = match best {
+                Some(v) => Some(v.id),
+                None => None,
+            }
+            let cur_id: Option[u64] = match cur_owner {
+                Some(v) => Some(v.id),
+                None => None,
+            }
+            if has_cur && best_id == cur_id {
+                cur_end = b
+            } else {
+                if has_cur {
+                    let stg = match cur_owner {
+                        Some(v) => clone(v.stage),
+                        None => clone("unattributed"),
+                    }
+                    list.push(
+                        mut out,
+                        ReqStageSpan(
+                            request_id: req.entity_id,
+                            stage: take stg,
+                            interval_id: cur_id,
+                            start_ns: cur_start,
+                            end_ns: cur_end,
+                            duration_ns: cur_end - cur_start,
+                        ),
+                    )
+                }
+                cur_owner = take best
+                cur_start = a
+                cur_end = b
+                has_cur = true
+            }
+        }
+        if has_cur {
+            let cur_id: Option[u64] = match cur_owner {
+                Some(v) => Some(v.id),
+                None => None,
+            }
+            let stg = match cur_owner {
+                Some(v) => clone(v.stage),
+                None => clone("unattributed"),
+            }
+            list.push(
+                mut out,
+                ReqStageSpan(
+                    request_id: req.entity_id,
+                    stage: take stg,
+                    interval_id: cur_id,
+                    start_ns: cur_start,
+                    end_ns: cur_end,
+                    duration_ns: cur_end - cur_start,
+                ),
+            )
+        }
+    }
+    take out
+}
+
+// --- Query 5: Stages (joins.rs:97-161 + query.rs:98-110) ---
+
+type StageGroup {
+    stage: String,
+    entity_kind: String,
+    durs: List[u64],
+    items: u64,
+    byte_count: u64,
+    total_ns: u64,
+    boundary_count: u64,
+}
+
+type CounterGroup {
+    counter: String,
+    obs: u64,
+    total: u64,
+}
+
+type TailStageRow {
+    stage: String,
+    ns: u64,
+}
+
+type ResourceTotalRow {
+    res_name: String,
+    basis: String,
+    observations: u64,
+    cost: u64,
+}
+
+type LinkedWaitRow {
+    request_id: u64,
+    root: u64,
+    status: String,
+    interval_id: Option[u64],
+    stage: Option[String],
+    boundary: Option[String],
+    overlap_ns: Option[u64],
+    end_ns: Option[u64],
+    slack_ns: Option[u64],
+    latest_count: Option[u64],
+}
+
+fn is_wait_stage(s: String) -> bool noalloc {
+    s == "head_queue" || s == "seal_wait" || s == "cut_wait" || s == "release_wait"
+}
+
+fn add_res_total(mut rows: List[ResourceTotalRow], res_name: String, basis: String, obs: u64, cost: u64) {
+    for i in 0u64 .. list.len(rows) {
+        if rows[i].res_name == res_name && rows[i].basis == basis {
+            rows[i].observations += obs
+            rows[i].cost += cost
+            return
+        }
+    }
+    list.push(
+        mut rows,
+        ResourceTotalRow(res_name: clone(res_name), basis: clone(basis), observations: obs, cost: cost),
+    )
+}
+
+fn build_resource_totals(p: hprof_format.Hprof, spans: List[ReqStageSpan], limit: u64) -> String {
+    let mut rows: List[ResourceTotalRow] = list.new()
+    for i in 0u64 .. list.len(p.cpu_samples) {
+        let s = p.cpu_samples[i]
+        add_res_total(mut rows, "cpu", s.event, 1, s.period)
+    }
+    for i in 0u64 .. list.len(p.mem_alloc_agg) {
+        let a = p.mem_alloc_agg[i]
+        add_res_total(mut rows, "allocations", a.allocation_kind, 1, a.observed_count)
+        add_res_total(mut rows, "allocated_bytes", a.allocation_kind, 1, a.observed_bytes)
+    }
+    for i in 0u64 .. list.len(p.runtime_counters) {
+        let c = p.runtime_counters[i]
+        add_res_total(mut rows, "counter", c.counter, 1, c.value)
+    }
+    for i in 0u64 .. list.len(p.stage_intervals) {
+        let s = p.stage_intervals[i]
+        if s.stage != "request" && option.is_none(s.boundary) {
+            if let Some(d) = s.duration_ns {
+                add_res_total(mut rows, "wall_ns", s.stage, 1, d)
+            }
+        }
+    }
+    for i in 0u64 .. list.len(spans) {
+        let sp = spans[i]
+        if is_wait_stage(sp.stage) {
+            add_res_total(mut rows, "attributed_wait_ns", sp.stage, 1, sp.duration_ns)
+        }
+    }
+    // Sort by (resource ASC, basis ASC)
+    let n = list.len(rows)
+    let mut i = 1u64
+    while i < n {
+        let mut j = i
+        while j > 0 {
+            let cr = str_cmp(rows[j].res_name, rows[j - 1].res_name)
+            if cr == Less || (cr == Equal && str_cmp(rows[j].basis, rows[j - 1].basis) == Less) {
+                let tmp = clone(rows[j])
+                rows[j] = clone(rows[j - 1])
+                rows[j - 1] = take tmp
+                j -= 1
+            } else {
+                break
+            }
+        }
+        i += 1
+    }
+    let shown = if n > limit { limit } else { n }
+    let mut rj = clone("[")
+    for k in 0u64 .. shown {
+        if k > 0 {
+            string.push_char(mut rj, ',')
+        }
+        let r = rows[k]
+        string.push_char(mut rj, '[')
+        string.push(mut rj, prof_export.json_escape(r.res_name))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_escape(r.basis))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_u64(r.observations))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_u64(r.cost))
+        string.push_char(mut rj, ']')
+    }
+    string.push_char(mut rj, ']')
+    let cols: List[String] = ["resource", "basis", "observations", "cost"]
+    prof_export.json_select_result(cols, rj, limit, shown, n > limit)
+}
+
+fn build_interval_costs(p: hprof_format.Hprof, spans: List[ReqStageSpan], limit: u64) -> String {
+    let mut ivs: List[hprof_format.StageIntervalRow] = list.new()
+    for i in 0u64 .. list.len(p.stage_intervals) {
+        let s = p.stage_intervals[i]
+        if s.stage != "request" {
+            list.push(mut ivs, clone(s))
+        }
+    }
+    // Sort by (duration_ns DESC NULLS LAST, id ASC)
+    let n = list.len(ivs)
+    let mut i = 1u64
+    while i < n {
+        let mut j = i
+        while j > 0 {
+            let cd = opt_u64_desc(ivs[j].duration_ns, ivs[j - 1].duration_ns)
+            if cd == Less || (cd == Equal && ivs[j].id < ivs[j - 1].id) {
+                let tmp = clone(ivs[j])
+                ivs[j] = clone(ivs[j - 1])
+                ivs[j - 1] = take tmp
+                j -= 1
+            } else {
+                break
+            }
+        }
+        i += 1
+    }
+    let shown = if n > limit { limit } else { n }
+    let mut rj = clone("[")
+    for k in 0u64 .. shown {
+        if k > 0 {
+            string.push_char(mut rj, ',')
+        }
+        let iv = ivs[k]
+        let mut req_ids: List[u64] = list.new()
+        let mut attr_ns = 0u64
+        for si in 0u64 .. list.len(spans) {
+            let sp = spans[si]
+            if sp.interval_id == Some(iv.id) {
+                attr_ns += sp.duration_ns
+                let mut seen = false
+                for ri in 0u64 .. list.len(req_ids) {
+                    if req_ids[ri] == sp.request_id {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    list.push(mut req_ids, sp.request_id)
+                }
+            }
+        }
+        let attr_reqs: Option[u64] = if list.len(req_ids) > 0 { Some(list.len(req_ids)) } else { None }
+        let attr_ns_opt: Option[u64] = if list.len(req_ids) > 0 { Some(attr_ns) } else { None }
+        let bytes_opt: Option[u64] = if option.is_none(iv.boundary) { Some(iv.byte_count) } else { None }
+        string.push_char(mut rj, '[')
+        string.push(mut rj, prof_export.json_u64(iv.id))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_escape(iv.stage))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_escape(iv.entity_kind))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_u64(iv.entity_id))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_opt_u64(iv.duration_ns))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_opt_u64(bytes_opt))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_opt_u64(attr_reqs))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_opt_u64(attr_ns_opt))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_opt_str(iv.boundary))
+        string.push_char(mut rj, ']')
+    }
+    string.push_char(mut rj, ']')
+    let cols: List[String] = [
+        "interval_id", "stage", "entity_kind", "entity_id",
+        "wall_ns", "bytes", "attributed_requests", "attributed_ns", "boundary",
+    ]
+    prof_export.json_select_result(cols, rj, limit, shown, n > limit)
+}
+
+fn linked_wait_before(a: LinkedWaitRow, b: LinkedWaitRow) -> bool noalloc {
+    if a.request_id != b.request_id {
+        return a.request_id < b.request_id
+    }
+    if a.root != b.root {
+        return a.root < b.root
+    }
+    let cs = opt_str_cmp(a.stage, b.stage)
+    if cs != Equal {
+        return cs == Less
+    }
+    let ce = opt_u64_asc(a.end_ns, b.end_ns)
+    if ce != Equal {
+        return ce == Less
+    }
+    opt_u64_asc(a.interval_id, b.interval_id) == Less
+}
+
+fn build_linked_waits(p: hprof_format.Hprof, coverage_ok: bool, limit: u64) -> String {
+    let mut reqs: List[hprof_format.StageIntervalRow] = list.new()
+    for i in 0u64 .. list.len(p.stage_intervals) {
+        let s = p.stage_intervals[i]
+        if s.stage == "request" && s.entity_kind == "request" {
+            list.push(mut reqs, clone(s))
+        }
+    }
+    let mut out: List[LinkedWaitRow] = list.new()
+    for ri in 0u64 .. list.len(reqs) {
+        let r = reqs[ri]
+        let mut uses = 0u64
+        for uj in 0u64 .. list.len(reqs) {
+            if reqs[uj].entity_id == r.entity_id {
+                uses += 1
+            }
+        }
+        let rel = collect_related_entities(p, r.entity_id, true)
+        let mut has_inc_dep = false
+        let mut wait_ivs: List[hprof_format.StageIntervalRow] = list.new()
+        for ii in 0u64 .. list.len(p.stage_intervals) {
+            let iv = p.stage_intervals[ii]
+            if iv.stage == "request" || !related_has(rel, iv.entity_kind, iv.entity_id) {
+                continue
+            }
+            if option.is_some(iv.boundary) {
+                has_inc_dep = true
+            }
+            if is_wait_stage(iv.stage) {
+                let ok_start = match (iv.start_ns, r.end_ns) {
+                    (Some(a), Some(b)) => a < b,
+                    _ => true,
+                }
+                let ok_end = match (iv.end_ns, r.start_ns) {
+                    (Some(a), Some(b)) => a > b,
+                    _ => true,
+                }
+                if ok_start && ok_end {
+                    list.push(mut wait_ivs, clone(iv))
+                }
+            }
+        }
+        let mut has_link_gap = false
+        if let Some(rend) = r.end_ns {
+            for gi in 0u64 .. list.len(p.runtime_gaps) {
+                let g = p.runtime_gaps[gi]
+                if g.category == "link" && g.first_ns <= rend {
+                    has_link_gap = true
+                    break
+                }
+            }
+        }
+        let status = match r.boundary {
+            Some(b) => clone(b),
+            None => if uses > 1 {
+                clone("reused_request_id")
+            } else if !coverage_ok {
+                clone("unknown_coverage")
+            } else if has_inc_dep {
+                clone("incomplete_dependency")
+            } else if has_link_gap {
+                clone("possible_missing_link")
+            } else {
+                clone("observed")
+            },
+        }
+        if list.len(wait_ivs) == 0 {
+            list.push(
+                mut out,
+                LinkedWaitRow(
+                    request_id: r.entity_id,
+                    root: r.id,
+                    status: status,
+                    interval_id: None,
+                    stage: None,
+                    boundary: None,
+                    overlap_ns: None,
+                    end_ns: None,
+                    slack_ns: None,
+                    latest_count: None,
+                ),
+            )
+        } else {
+            for wi in 0u64 .. list.len(wait_ivs) {
+                let w = wait_ivs[wi]
+                let mut ov: Option[u64] = None
+                if option.is_none(r.boundary) && option.is_none(w.boundary) && uses == 1 {
+                    match (r.start_ns, r.end_ns, w.start_ns, w.end_ns) {
+                        (Some(rs), Some(re), Some(ws), Some(we)) => {
+                            let lo = if rs > ws { rs } else { ws }
+                            let hi = if re < we { re } else { we }
+                            if hi >= lo {
+                                ov = Some(hi - lo)
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                let mut slack: Option[u64] = None
+                let mut lcnt: Option[u64] = None
+                if status == "observed" {
+                    if let Some(we) = w.end_ns {
+                        let mut last_ns = we
+                        for wj in 0u64 .. list.len(wait_ivs) {
+                            if wait_ivs[wj].stage == w.stage {
+                                if let Some(other_e) = wait_ivs[wj].end_ns {
+                                    if other_e > last_ns {
+                                        last_ns = other_e
+                                    }
+                                }
+                            }
+                        }
+                        let mut cnt = 0u64
+                        for wj in 0u64 .. list.len(wait_ivs) {
+                            if wait_ivs[wj].stage == w.stage && wait_ivs[wj].end_ns == Some(last_ns) {
+                                cnt += 1
+                            }
+                        }
+                        slack = Some(last_ns - we)
+                        lcnt = Some(cnt)
+                    }
+                }
+                list.push(
+                    mut out,
+                    LinkedWaitRow(
+                        request_id: r.entity_id,
+                        root: r.id,
+                        status: clone(status),
+                        interval_id: Some(w.id),
+                        stage: Some(clone(w.stage)),
+                        boundary: clone(w.boundary),
+                        overlap_ns: ov,
+                        end_ns: w.end_ns,
+                        slack_ns: slack,
+                        latest_count: lcnt,
+                    ),
+                )
+            }
+        }
+    }
+    let n = list.len(out)
+    let mut i = 1u64
+    while i < n {
+        let mut j = i
+        while j > 0 && linked_wait_before(out[j], out[j - 1]) {
+            let tmp = clone(out[j])
+            out[j] = clone(out[j - 1])
+            out[j - 1] = take tmp
+            j -= 1
+        }
+        i += 1
+    }
+    let shown = if n > limit { limit } else { n }
+    let mut rj = clone("[")
+    for k in 0u64 .. shown {
+        if k > 0 {
+            string.push_char(mut rj, ',')
+        }
+        let r = out[k]
+        string.push_char(mut rj, '[')
+        string.push(mut rj, prof_export.json_u64(r.request_id))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_escape(r.status))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_opt_u64(r.interval_id))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_opt_str(r.stage))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_opt_str(r.boundary))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_opt_u64(r.overlap_ns))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_opt_u64(r.slack_ns))
+        string.push_char(mut rj, ',')
+        string.push(mut rj, prof_export.json_opt_u64(r.latest_count))
+        string.push_char(mut rj, ']')
+    }
+    string.push_char(mut rj, ']')
+    let cols: List[String] = [
+        "request_id", "status", "interval_id", "stage",
+        "boundary", "overlap_ns", "slack_ns", "latest_count",
+    ]
+    prof_export.json_select_result(cols, rj, limit, shown, n > limit)
+}
+
+fn stage_group_before(a: StageGroup, b: StageGroup) -> bool noalloc {
+    let cs = str_cmp(a.stage, b.stage)
+    a.total_ns > b.total_ns
+        || (a.total_ns == b.total_ns && cs == Less)
+        || (a.total_ns == b.total_ns && cs == Equal && str_cmp(a.entity_kind, b.entity_kind) == Less)
+}
+
+fn query_stages_core(p: hprof_format.Hprof, limit: u64, extended: bool) -> Result[String, String] {
     if limit == 0 {
         return Error("--limit must be positive")
     }
     let join_win = hprof_format.meta_u64(p, "join_window_ns")?
+    let win_ns = match join_win {
+        Some(v) => v,
+        None => 0u64,
+    }
     let mut req_durs: List[u64] = list.new()
     let mut req_boundary = 0u64
     let mut groups: List[StageGroup] = list.new()
@@ -292,57 +1308,57 @@ pub fn query_stages(p: hprof_format.Hprof, limit: u64) -> Result[String, String]
             } else {
                 req_boundary += 1
             }
-        } else {
-            let mut found = false
-            for gi in 0u64 .. list.len(groups) {
-                if groups[gi].stage == s.stage && groups[gi].entity_kind == s.entity_kind {
-                    if option.is_none(s.boundary) {
-                        if let Some(d) = s.duration_ns {
-                            list.push(mut groups[gi].durs, d)
-                            groups[gi].total_ns += d
-                        }
-                        groups[gi].items += s.width
-                        groups[gi].byte_count += s.byte_count
-                    } else {
-                        groups[gi].boundary_count += 1
-                    }
-                    found = true
-                    break
-                }
-            }
-            if !found {
-                let mut durs: List[u64] = list.new()
-                let mut tns = 0u64
-                let mut itms = 0u64
-                let mut bc = 0u64
-                let mut bcnt = 0u64
+        }
+        // ALL (stage, entity_kind) including ("request", "request") go into stage_duration!
+        let mut found = false
+        for gi in 0u64 .. list.len(groups) {
+            if groups[gi].stage == s.stage && groups[gi].entity_kind == s.entity_kind {
                 if option.is_none(s.boundary) {
                     if let Some(d) = s.duration_ns {
-                        list.push(mut durs, d)
-                        tns = d
+                        list.push(mut groups[gi].durs, d)
+                        groups[gi].total_ns += d
                     }
-                    itms = s.width
-                    bc = s.byte_count
+                    groups[gi].items += s.width
+                    groups[gi].byte_count += s.byte_count
                 } else {
-                    bcnt = 1
+                    groups[gi].boundary_count += 1
                 }
-                list.push(
-                    mut groups,
-                    StageGroup(
-                        stage: clone(s.stage),
-                        entity_kind: clone(s.entity_kind),
-                        durs: take durs,
-                        items: itms,
-                        byte_count: bc,
-                        total_ns: tns,
-                        boundary_count: bcnt,
-                    ),
-                )
+                found = true
+                break
             }
+        }
+        if !found {
+            let mut durs: List[u64] = list.new()
+            let mut tns = 0u64
+            let mut itms = 0u64
+            let mut bc = 0u64
+            let mut bcnt = 0u64
+            if option.is_none(s.boundary) {
+                if let Some(d) = s.duration_ns {
+                    list.push(mut durs, d)
+                    tns = d
+                }
+                itms = s.width
+                bc = s.byte_count
+            } else {
+                bcnt = 1
+            }
+            list.push(
+                mut groups,
+                StageGroup(
+                    stage: clone(s.stage),
+                    entity_kind: clone(s.entity_kind),
+                    durs: take durs,
+                    items: itms,
+                    byte_count: bc,
+                    total_ns: tns,
+                    boundary_count: bcnt,
+                ),
+            )
         }
     }
 
-    // Request latency with censored percentile withholding (matching joins.rs:63-72)
+    // Request latency with censored percentile withholding (joins.rs:63-72)
     let sorted_req = sort_u64_asc(take req_durs)
     let closed_req = list.len(sorted_req)
     let total_req = closed_req + req_boundary
@@ -370,16 +1386,49 @@ pub fn query_stages(p: hprof_format.Hprof, limit: u64) -> Result[String, String]
     let _ = prof_export.json_kv(mut rlat, rf, "p99_ns", prof_export.json_opt_u64(rp99))
     string.push_char(mut rlat, '}')
 
-    // Stage durations sorted by total_ns DESC, stage ASC
+    // Limits (stage_limit)
+    let busy = derive_stage_busy(p)
+    let bn = list.len(busy)
+    let b_shown = if bn > limit { limit } else { bn }
+    let mut lim_rows = clone("[")
+    for k in 0u64 .. b_shown {
+        if k > 0 {
+            string.push_char(mut lim_rows, ',')
+        }
+        let b = busy[k]
+        string.push_char(mut lim_rows, '[')
+        string.push(mut lim_rows, prof_export.json_u64(k + 1))
+        string.push_char(mut lim_rows, ',')
+        string.push(mut lim_rows, prof_export.json_escape(b.stage))
+        string.push_char(mut lim_rows, ',')
+        string.push(mut lim_rows, prof_export.json_u64(b.busy_ns))
+        string.push_char(mut lim_rows, ',')
+        string.push(mut lim_rows, prof_export.json_u64(b.intervals))
+        string.push_char(mut lim_rows, ',')
+        string.push(mut lim_rows, prof_export.json_u64(b.items))
+        string.push_char(mut lim_rows, ',')
+        string.push(mut lim_rows, prof_export.json_u64(b.byte_count))
+        string.push_char(mut lim_rows, ',')
+        string.push(mut lim_rows, prof_export.json_ratio(b.busy_ns, win_ns, 1))
+        string.push_char(mut lim_rows, ',')
+        string.push(mut lim_rows, prof_export.json_ratio(b.busy_ns, b.items, 1))
+        string.push_char(mut lim_rows, ',')
+        string.push(mut lim_rows, prof_export.json_ratio(b.busy_ns, b.intervals, 1))
+        string.push_char(mut lim_rows, ']')
+    }
+    string.push_char(mut lim_rows, ']')
+    let lim_cols: List[String] = [
+        "rank", "stage", "busy_ns", "intervals", "items",
+        "bytes", "occupancy", "per_item_ns", "per_interval_ns",
+    ]
+    let lim_table = prof_export.json_select_result(lim_cols, lim_rows, limit, b_shown, bn > limit)
+
+    // Stage durations sorted by (total_ns DESC, stage ASC, entity_kind ASC)
     let gn = list.len(groups)
     let mut gi = 1u64
     while gi < gn {
         let mut gj = gi
-        while gj > 0
-            && (groups[gj].total_ns > groups[gj - 1].total_ns
-                || (groups[gj].total_ns == groups[gj - 1].total_ns
-                    && list.compare_bytes(string.as_bytes(groups[gj].stage), string.as_bytes(groups[gj - 1].stage)) == Less))
-        {
+        while gj > 0 && stage_group_before(groups[gj], groups[gj - 1]) {
             let tmp = clone(groups[gj])
             groups[gj] = clone(groups[gj - 1])
             groups[gj - 1] = take tmp
@@ -396,8 +1445,24 @@ pub fn query_stages(p: hprof_format.Hprof, limit: u64) -> Result[String, String]
         let g = groups[k]
         let sd = sort_u64_asc(clone(g.durs))
         let cnt = list.len(sd)
+        let tot_g = cnt + g.boundary_count
         let min_v = if cnt > 0 { Some(sd[0]) } else { None }
         let max_v = if cnt > 0 { Some(sd[cnt - 1]) } else { None }
+        let gp50 = if cnt > 0 && (g.boundary_count == 0 || (50 * tot_g + 99) / 100 <= cnt) {
+            nearest_rank(sd, 50)
+        } else {
+            None
+        }
+        let gp95 = if cnt > 0 && (g.boundary_count == 0 || (95 * tot_g + 99) / 100 <= cnt) {
+            nearest_rank(sd, 95)
+        } else {
+            None
+        }
+        let gp99 = if cnt > 0 && (g.boundary_count == 0 || (99 * tot_g + 99) / 100 <= cnt) {
+            nearest_rank(sd, 99)
+        } else {
+            None
+        }
         string.push_char(mut dur_rows, '[')
         string.push(mut dur_rows, prof_export.json_escape(g.stage))
         string.push_char(mut dur_rows, ',')
@@ -413,11 +1478,11 @@ pub fn query_stages(p: hprof_format.Hprof, limit: u64) -> Result[String, String]
         string.push_char(mut dur_rows, ',')
         string.push(mut dur_rows, prof_export.json_opt_u64(min_v))
         string.push_char(mut dur_rows, ',')
-        string.push(mut dur_rows, prof_export.json_opt_u64(nearest_rank(sd, 50)))
+        string.push(mut dur_rows, prof_export.json_opt_u64(gp50))
         string.push_char(mut dur_rows, ',')
-        string.push(mut dur_rows, prof_export.json_opt_u64(nearest_rank(sd, 95)))
+        string.push(mut dur_rows, prof_export.json_opt_u64(gp95))
         string.push_char(mut dur_rows, ',')
-        string.push(mut dur_rows, prof_export.json_opt_u64(nearest_rank(sd, 99)))
+        string.push(mut dur_rows, prof_export.json_opt_u64(gp99))
         string.push_char(mut dur_rows, ',')
         string.push(mut dur_rows, prof_export.json_opt_u64(max_v))
         string.push_char(mut dur_rows, ',')
@@ -429,17 +1494,99 @@ pub fn query_stages(p: hprof_format.Hprof, limit: u64) -> Result[String, String]
         string.push_char(mut dur_rows, ']')
     }
     string.push_char(mut dur_rows, ']')
-    let mut dur_table = clone("{\"columns\":[\"stage\",\"entity_kind\",\"intervals\",\"items\",\"bytes\",\"total_ns\",\"min_ns\",\"p50_ns\",\"p95_ns\",\"p99_ns\",\"max_ns\",\"per_item_ns\",\"per_interval_ns\",\"boundary_intervals\"],\"rows\":")
-    string.push(mut dur_table, dur_rows)
-    string.push(mut dur_table, ",\"limit\":")
-    string.push(mut dur_table, prof_export.json_u64(limit))
-    string.push(mut dur_table, ",\"returned_rows\":")
-    string.push(mut dur_table, prof_export.json_u64(g_shown))
-    string.push(mut dur_table, ",\"truncated\":")
-    string.push(mut dur_table, prof_export.json_bool(gn > limit))
-    string.push_char(mut dur_table, '}')
+    let dur_cols: List[String] = [
+        "stage", "entity_kind", "intervals", "items", "bytes", "total_ns",
+        "min_ns", "p50_ns", "p95_ns", "p99_ns", "max_ns",
+        "per_item_ns", "per_interval_ns", "boundary_intervals",
+    ]
+    let dur_table = prof_export.json_select_result(dur_cols, dur_rows, limit, g_shown, gn > limit)
 
-    // Counters
+    // Request stage spans & tail_stages
+    let spans = derive_request_stage_spans(p)
+    let tail_cols: List[String] = ["rank", "stage", "ns", "share", "requests"]
+    let tail_table = match rp99 {
+        None => prof_export.json_select_result(tail_cols, "[]", limit, 0, false),
+        Some(thresh) => {
+            let mut tail_reqs: List[u64] = list.new()
+            for i in 0u64 .. list.len(p.stage_intervals) {
+                let s = p.stage_intervals[i]
+                if s.stage == "request" && s.entity_kind == "request" && option.is_none(s.boundary) {
+                    if let Some(d) = s.duration_ns {
+                        if d >= thresh {
+                            list.push(mut tail_reqs, s.entity_id)
+                        }
+                    }
+                }
+            }
+            let tail_req_n = list.len(tail_reqs)
+            let mut ts_rows: List[TailStageRow] = list.new()
+            let mut tail_tot_ns = 0u64
+            for si in 0u64 .. list.len(spans) {
+                let sp = spans[si]
+                let mut in_tail = false
+                for ti in 0u64 .. tail_req_n {
+                    if tail_reqs[ti] == sp.request_id {
+                        in_tail = true
+                        break
+                    }
+                }
+                if !in_tail {
+                    continue
+                }
+                tail_tot_ns += sp.duration_ns
+                let mut found = false
+                for ri in 0u64 .. list.len(ts_rows) {
+                    if ts_rows[ri].stage == sp.stage {
+                        ts_rows[ri].ns += sp.duration_ns
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    list.push(mut ts_rows, TailStageRow(stage: clone(sp.stage), ns: sp.duration_ns))
+                }
+            }
+            let tn = list.len(ts_rows)
+            let mut ti = 1u64
+            while ti < tn {
+                let mut tj = ti
+                while tj > 0
+                    && (ts_rows[tj].ns > ts_rows[tj - 1].ns
+                        || (ts_rows[tj].ns == ts_rows[tj - 1].ns
+                            && str_cmp(ts_rows[tj].stage, ts_rows[tj - 1].stage) == Less))
+                {
+                    let tmp = clone(ts_rows[tj])
+                    ts_rows[tj] = clone(ts_rows[tj - 1])
+                    ts_rows[tj - 1] = take tmp
+                    tj -= 1
+                }
+                ti += 1
+            }
+            let t_shown = if tn > limit { limit } else { tn }
+            let mut trj = clone("[")
+            for k in 0u64 .. t_shown {
+                if k > 0 {
+                    string.push_char(mut trj, ',')
+                }
+                let r = ts_rows[k]
+                string.push_char(mut trj, '[')
+                string.push(mut trj, prof_export.json_u64(k + 1))
+                string.push_char(mut trj, ',')
+                string.push(mut trj, prof_export.json_escape(r.stage))
+                string.push_char(mut trj, ',')
+                string.push(mut trj, prof_export.json_u64(r.ns))
+                string.push_char(mut trj, ',')
+                string.push(mut trj, prof_export.json_ratio(r.ns, tail_tot_ns, 1))
+                string.push_char(mut trj, ',')
+                string.push(mut trj, prof_export.json_u64(tail_req_n))
+                string.push_char(mut trj, ']')
+            }
+            string.push_char(mut trj, ']')
+            prof_export.json_select_result(tail_cols, trj, limit, t_shown, tn > limit)
+        },
+    }
+
+    // Counters sorted by (total DESC, counter ASC)
     let mut cgroups: List[CounterGroup] = list.new()
     for i in 0u64 .. list.len(p.runtime_counters) {
         let c = p.runtime_counters[i]
@@ -457,14 +1604,22 @@ pub fn query_stages(p: hprof_format.Hprof, limit: u64) -> Result[String, String]
         }
     }
     let cn = list.len(cgroups)
-    let c_shown = if cn > limit { limit } else { cn }
-    let win_ns = match join_win {
-        Some(v) => v,
-        None => match hprof_format.meta_u64(p, "duration_ns")? {
-            Some(v) => v,
-            None => 0u64,
-        },
+    let mut ci = 1u64
+    while ci < cn {
+        let mut cj = ci
+        while cj > 0
+            && (cgroups[cj].total > cgroups[cj - 1].total
+                || (cgroups[cj].total == cgroups[cj - 1].total
+                    && str_cmp(cgroups[cj].counter, cgroups[cj - 1].counter) == Less))
+        {
+            let tmp = clone(cgroups[cj])
+            cgroups[cj] = clone(cgroups[cj - 1])
+            cgroups[cj - 1] = take tmp
+            cj -= 1
+        }
+        ci += 1
     }
+    let c_shown = if cn > limit { limit } else { cn }
     let mut cnt_rows = clone("[")
     for k in 0u64 .. c_shown {
         if k > 0 {
@@ -482,289 +1637,59 @@ pub fn query_stages(p: hprof_format.Hprof, limit: u64) -> Result[String, String]
         string.push_char(mut cnt_rows, ']')
     }
     string.push_char(mut cnt_rows, ']')
-    let mut cnt_table = clone("{\"columns\":[\"counter\",\"total\",\"per_s\",\"per_request\"],\"rows\":")
-    string.push(mut cnt_table, cnt_rows)
-    string.push(mut cnt_table, ",\"limit\":")
-    string.push(mut cnt_table, prof_export.json_u64(limit))
-    string.push(mut cnt_table, ",\"returned_rows\":")
-    string.push(mut cnt_table, prof_export.json_u64(c_shown))
-    string.push(mut cnt_table, ",\"truncated\":")
-    string.push(mut cnt_table, prof_export.json_bool(cn > limit))
-    string.push_char(mut cnt_table, '}')
-
-    // Resource totals (cpu, counter, wall_ns)
-    let mut rt_rows = clone("[")
-    let mut rt_n = 0u64
-    for k in 0u64 .. cn {
-        if rt_n >= limit {
-            break
-        }
-        if rt_n > 0 {
-            string.push_char(mut rt_rows, ',')
-        }
-        let cg = cgroups[k]
-        string.push(mut rt_rows, "[\"counter\",")
-        string.push(mut rt_rows, prof_export.json_escape(cg.counter))
-        string.push_char(mut rt_rows, ',')
-        string.push(mut rt_rows, prof_export.json_u64(cg.obs))
-        string.push_char(mut rt_rows, ',')
-        string.push(mut rt_rows, prof_export.json_u64(cg.total))
-        string.push_char(mut rt_rows, ']')
-        rt_n += 1
-    }
-    for k in 0u64 .. gn {
-        if rt_n >= limit {
-            break
-        }
-        if rt_n > 0 {
-            string.push_char(mut rt_rows, ',')
-        }
-        let g = groups[k]
-        string.push(mut rt_rows, "[\"wall_ns\",")
-        string.push(mut rt_rows, prof_export.json_escape(g.stage))
-        string.push_char(mut rt_rows, ',')
-        string.push(mut rt_rows, prof_export.json_u64(list.len(g.durs)))
-        string.push_char(mut rt_rows, ',')
-        string.push(mut rt_rows, prof_export.json_u64(g.total_ns))
-        string.push_char(mut rt_rows, ']')
-        rt_n += 1
-    }
-    string.push_char(mut rt_rows, ']')
+    let cnt_cols: List[String] = ["counter", "total", "per_s", "per_request"]
+    let cnt_table = prof_export.json_select_result(cnt_cols, cnt_rows, limit, c_shown, cn > limit)
 
     let ledger = derive_loss_ledger(p)
     let mut out = clone("{")
     let mut f = true
     f = prof_export.json_kv(mut out, f, "join_window_ns", prof_export.json_opt_u64(join_win))
     f = prof_export.json_kv(mut out, f, "request_latency", rlat)
+    f = prof_export.json_kv(mut out, f, "limits", lim_table)
     f = prof_export.json_kv(mut out, f, "durations", dur_table)
+    f = prof_export.json_kv(mut out, f, "tail_stages", tail_table)
     f = prof_export.json_kv(mut out, f, "counters", cnt_table)
-    f = prof_export.json_kv(mut out, f, "resource_totals", rt_rows)
-    let _ = prof_export.json_kv(mut out, f, "losses", format_ledger_table(ledger, limit))
-    string.push_char(mut out, '}')
-    Ok(take out)
-}
-
-// --- Query 6: Units (crates/hirsel-prof/src/query/joins.rs:163-204) ---
-
-type UnitSummary {
-    unit_id: u64,
-    entries: u64,
-    total_ns: u64,
-    running_ns: u64,
-    runnable_ns: u64,
-    blocked_ns: u64,
-    blocked_wake_ns: u64,
-    blocked_timer_ns: u64,
-    blocked_vacate_ns: u64,
-    ended: bool,
-}
-
-pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[String, String] {
-    if limit == 0 {
-        return Error("--limit must be positive")
-    }
-    let mut sums: List[UnitSummary] = list.new()
-    for i in 0u64 .. list.len(p.unit_times) {
-        let u = p.unit_times[i]
-        let mut idx: Option[u64] = None
-        for k in 0u64 .. list.len(sums) {
-            if sums[k].unit_id == u.unit_id {
-                idx = Some(k)
+    f = prof_export.json_kv(mut out, f, "losses", format_ledger_table(ledger, limit))
+    if extended {
+        let mut has_stream_or_footer_loss = false
+        for li in 0u64 .. list.len(ledger) {
+            if ledger[li].source == "stream" || ledger[li].source == "footer" {
+                has_stream_or_footer_loss = true
                 break
             }
         }
-        let k = match idx {
-            Some(v) => v,
-            None => {
-                let pos = list.len(sums)
-                list.push(
-                    mut sums,
-                    UnitSummary(
-                        unit_id: u.unit_id,
-                        entries: 0,
-                        total_ns: 0,
-                        running_ns: 0,
-                        runnable_ns: 0,
-                        blocked_ns: 0,
-                        blocked_wake_ns: 0,
-                        blocked_timer_ns: 0,
-                        blocked_vacate_ns: 0,
-                        ended: false,
-                    ),
-                )
-                pos
-            },
+        let trace_complete = hprof_format.meta_u64(p, "runtime_trace_complete")? == Some(1)
+        let has_expected = option.is_some(hprof_format.meta_get(p, "runtime_workers_expected"))
+        let coverage_ok = trace_complete && has_expected && !has_stream_or_footer_loss
+        if option.is_some(hprof_format.meta_get(p, "runtime_workers_retired")) {
+            f = prof_export.json_kv(mut out, f, "linked_waits", build_linked_waits(p, coverage_ok, limit))
         }
-        if u.state == "ended" {
-            sums[k].ended = true
-        } else {
-            sums[k].entries += u.entries
-            sums[k].total_ns += u.ns
-            if u.state == "running" {
-                sums[k].running_ns += u.ns
-            } else if u.state == "runnable" {
-                sums[k].runnable_ns += u.ns
-            } else if u.state == "blocked" {
-                sums[k].blocked_ns += u.ns
-                if u.cause == "wake" {
-                    sums[k].blocked_wake_ns += u.ns
-                } else if u.cause == "timer" {
-                    sums[k].blocked_timer_ns += u.ns
-                } else if u.cause == "vacate" {
-                    sums[k].blocked_vacate_ns += u.ns
-                }
-            }
+        f = prof_export.json_kv(mut out, f, "resource_totals", build_resource_totals(p, spans, limit))
+        f = prof_export.json_kv(mut out, f, "interval_costs", build_interval_costs(p, spans, limit))
+        let mut pr_spans: List[prof_post_release.RequestSpanInput] = list.with_capacity(list.len(spans))
+        for si in 0u64 .. list.len(spans) {
+            let sp = spans[si]
+            list.push(
+                mut pr_spans,
+                prof_post_release.RequestSpanInput(
+                    request_id: sp.request_id,
+                    stage: clone(sp.stage),
+                    duration_ns: sp.duration_ns,
+                ),
+            )
         }
+        let pr_json = prof_post_release.query_post_release(p, pr_spans, coverage_ok, limit)?
+        let _ = prof_export.json_kv(mut out, f, "post_release", pr_json)
     }
-    let sn = list.len(sums)
-    let shown = if sn > limit { limit } else { sn }
-    let mut urows = clone("[")
-    for k in 0u64 .. shown {
-        if k > 0 {
-            string.push_char(mut urows, ',')
-        }
-        let u = sums[k]
-        string.push_char(mut urows, '[')
-        string.push(mut urows, prof_export.json_u64(u.unit_id))
-        string.push_char(mut urows, ',')
-        string.push(mut urows, prof_export.json_u64(u.entries))
-        string.push_char(mut urows, ',')
-        string.push(mut urows, prof_export.json_u64(u.total_ns))
-        string.push_char(mut urows, ',')
-        string.push(mut urows, prof_export.json_u64(u.running_ns))
-        string.push_char(mut urows, ',')
-        string.push(mut urows, prof_export.json_u64(u.runnable_ns))
-        string.push_char(mut urows, ',')
-        string.push(mut urows, prof_export.json_u64(u.blocked_ns))
-        string.push_char(mut urows, ',')
-        string.push(mut urows, prof_export.json_u64(u.blocked_wake_ns))
-        string.push_char(mut urows, ',')
-        string.push(mut urows, prof_export.json_u64(u.blocked_timer_ns))
-        string.push_char(mut urows, ',')
-        string.push(mut urows, prof_export.json_u64(u.blocked_vacate_ns))
-        string.push_char(mut urows, ',')
-        string.push(mut urows, if u.ended { "1" } else { "0" })
-        string.push_char(mut urows, ']')
-    }
-    string.push_char(mut urows, ']')
-
-    let sl_n = list.len(p.unit_state_slices)
-    let sl_shown = if sl_n > limit { limit } else { sl_n }
-    let mut sl_rows = clone("[")
-    for k in 0u64 .. sl_shown {
-        if k > 0 {
-            string.push_char(mut sl_rows, ',')
-        }
-        let s = p.unit_state_slices[k]
-        string.push_char(mut sl_rows, '[')
-        string.push(mut sl_rows, prof_export.json_u64(s.unit_id))
-        string.push_char(mut sl_rows, ',')
-        string.push(mut sl_rows, prof_export.json_escape(s.state))
-        string.push_char(mut sl_rows, ',')
-        string.push(mut sl_rows, prof_export.json_escape(s.cause))
-        string.push_char(mut sl_rows, ',')
-        string.push(mut sl_rows, prof_export.json_opt_u64(s.duration_ns))
-        string.push_char(mut sl_rows, ',')
-        string.push(mut sl_rows, prof_export.json_u64(s.pending))
-        string.push_char(mut sl_rows, ']')
-    }
-    string.push_char(mut sl_rows, ']')
-
-    let ledger = derive_loss_ledger(p)
-    let mut out = clone("{")
-    let mut f = true
-    f = prof_export.json_kv(mut out, f, "units", urows)
-    f = prof_export.json_kv(mut out, f, "state_slices", sl_rows)
-    let _ = prof_export.json_kv(mut out, f, "losses", format_ledger_table(ledger, limit))
     string.push_char(mut out, '}')
     Ok(take out)
 }
 
-// --- Query 7: Losses (crates/hirsel-prof/src/query/joins.rs:206-244) ---
-
-pub fn query_losses(p: hprof_format.Hprof, limit: u64) -> Result[String, String] {
-    if limit == 0 {
-        return Error("--limit must be positive")
-    }
-    let ledger = derive_loss_ledger(p)
-    let gn = list.len(p.runtime_gaps)
-    let g_shown = if gn > limit { limit } else { gn }
-    let mut grows = clone("[")
-    for i in 0u64 .. g_shown {
-        if i > 0 {
-            string.push_char(mut grows, ',')
-        }
-        let g = p.runtime_gaps[i]
-        string.push_char(mut grows, '[')
-        string.push(mut grows, prof_export.json_u64(g.id))
-        string.push_char(mut grows, ',')
-        string.push(mut grows, prof_export.json_u64(int.widen(g.tid)))
-        string.push_char(mut grows, ',')
-        string.push(mut grows, prof_export.json_escape(g.cause))
-        string.push_char(mut grows, ',')
-        string.push(mut grows, prof_export.json_u64(g.count))
-        string.push_char(mut grows, ',')
-        string.push(mut grows, prof_export.json_u64(g.first_ns))
-        string.push_char(mut grows, ',')
-        string.push(mut grows, prof_export.json_u64(g.last_ns))
-        string.push_char(mut grows, ',')
-        string.push(mut grows, prof_export.json_opt_u64(g.sequence))
-        string.push_char(mut grows, ',')
-        string.push(mut grows, prof_export.json_escape(g.category))
-        string.push_char(mut grows, ']')
-    }
-    string.push_char(mut grows, ']')
-
-    let mut frows = clone("[")
-    let mut f_shown = 0u64
-    let mut wrows = clone("[")
-    let mut w_shown = 0u64
-    for i in 0u64 .. list.len(p.loss_footers) {
-        let lf = p.loss_footers[i]
-        if lf.lost != 0 && f_shown < limit {
-            if f_shown > 0 {
-                string.push_char(mut frows, ',')
-            }
-            string.push_char(mut frows, '[')
-            string.push(mut frows, prof_export.json_u64(lf.stream_id))
-            string.push_char(mut frows, ',')
-            string.push(mut frows, prof_export.json_u64(lf.ordinal))
-            string.push_char(mut frows, ',')
-            string.push(mut frows, prof_export.json_u64(int.widen(lf.tid)))
-            string.push_char(mut frows, ',')
-            string.push(mut frows, prof_export.json_u64(lf.lost))
-            string.push_char(mut frows, ',')
-            string.push(mut frows, prof_export.json_u64(lf.memory_emitted))
-            string.push_char(mut frows, ']')
-            f_shown += 1
-        }
-        if w_shown < limit {
-            if w_shown > 0 {
-                string.push_char(mut wrows, ',')
-            }
-            string.push_char(mut wrows, '[')
-            string.push(mut wrows, prof_export.json_opt_u64(lf.sequence))
-            string.push_char(mut wrows, ',')
-            string.push(mut wrows, prof_export.json_u64(int.widen(lf.tid)))
-            string.push_char(mut wrows, ',')
-            string.push(mut wrows, prof_export.json_bool(lf.retired))
-            string.push_char(mut wrows, ',')
-            string.push(mut wrows, prof_export.json_u64(lf.lost))
-            string.push_char(mut wrows, ',')
-            string.push(mut wrows, prof_export.json_u64(lf.evicted))
-            string.push_char(mut wrows, ']')
-            w_shown += 1
-        }
-    }
-    string.push_char(mut frows, ']')
-    string.push_char(mut wrows, ']')
-
-    let mut out = clone("{")
-    let mut f = true
-    f = prof_export.json_kv(mut out, f, "ledger", format_ledger_table(ledger, limit))
-    f = prof_export.json_kv(mut out, f, "gaps", grows)
-    f = prof_export.json_kv(mut out, f, "footers", frows)
-    let _ = prof_export.json_kv(mut out, f, "workers", wrows)
-    string.push_char(mut out, '}')
-    Ok(take out)
+pub fn query_stages_summary(p: hprof_format.Hprof, limit: u64) -> Result[String, String] {
+    query_stages_core(p, limit, false)
 }
+
+pub fn query_stages(p: hprof_format.Hprof, limit: u64) -> Result[String, String] {
+    query_stages_core(p, limit, true)
+}
+

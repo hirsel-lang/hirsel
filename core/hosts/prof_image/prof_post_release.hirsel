@@ -1,0 +1,1179 @@
+// Pure Hirsel post-release latency report for `prof stages`.
+//
+// Direct port of crates/hirsel-prof/src/query/post_release/{intervals,report}.hirsel
+// and report.rs operating directly on framed .hprof v1 data without SQLite or
+// hirsel-core-eval.
+
+pub type Span {
+    start: u64,
+    end: u64,
+}
+
+pub type RequestSpanInput {
+    request_id: u64,
+    stage: String,
+    duration_ns: u64,
+}
+
+type Mark {
+    id: u64,
+    stage: String,
+    entity_id: u64,
+    start: Option[u64],
+    end: Option[u64],
+    reason: Option[String],
+    boundary: Option[String],
+}
+
+type WriteChunk {
+    id: u64,
+    span: Span,
+}
+
+type PostPartition {
+    serve: u64,
+    queue: u64,
+    write: u64,
+    wait: u64,
+    residual: u64,
+    chunks: List[WriteChunk],
+}
+
+type ArrivalSplit {
+    read: Option[u64],
+    admit: Option[u64],
+    serve: Option[u64],
+    residual: u64,
+    total: u64,
+}
+
+type ArrivalCoverage = Unknown | Unobserved | Observed(ArrivalSplit)
+
+type InRequest {
+    queue: u64,
+    service: u64,
+    release: u64,
+    residual: u64,
+}
+
+type Activity {
+    span: Span,
+    priority: u64,
+}
+
+type IdCount {
+    id: u64,
+    count: u64,
+}
+
+type ReasonCount {
+    reason: String,
+    count: u64,
+}
+
+type IdSpan {
+    id: u64,
+    span: Span,
+}
+
+type SentRow {
+    output: WriteChunk,
+    width: u64,
+    coalesced: bool,
+    arrival: ArrivalCoverage,
+    post: PostPartition,
+    elapsed: u64,
+    head: u64,
+}
+
+fn min_u64(a: u64, b: u64) -> u64 noalloc {
+    if a < b { a } else { b }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 noalloc {
+    if a > b { a } else { b }
+}
+
+fn add_checked(mut total: u64, n: u64) -> Result[(), String] noalloc {
+    let Some(sum) = int.checked_add(total, n) else {
+        return Error("post-release latency sum exceeds u64")
+    }
+    total = sum
+    Ok(())
+}
+
+fn sort_u64_asc(mut arr: List[u64]) {
+    let n = list.len(arr)
+    let mut i = 1u64
+    while i < n {
+        let mut j = i
+        while j > 0 && arr[j] < arr[j - 1] {
+            let tmp = arr[j]
+            arr[j] = arr[j - 1]
+            arr[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fn sort_spans(mut arr: List[Span]) {
+    let n = list.len(arr)
+    let mut i = 1u64
+    while i < n {
+        let mut j = i
+        while j > 0
+            && (arr[j].start < arr[j - 1].start
+                || (arr[j].start == arr[j - 1].start && arr[j].end < arr[j - 1].end))
+        {
+            let tmp = arr[j]
+            arr[j] = arr[j - 1]
+            arr[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fn mark_before(a: Mark, b: Mark) -> bool noalloc {
+    if a.entity_id != b.entity_id {
+        return a.entity_id < b.entity_id
+    }
+    match (a.start, b.start) {
+        (None, Some(_)) => return true,
+        (Some(_), None) => return false,
+        (Some(as0), Some(bs0)) => {
+            if as0 != bs0 {
+                return as0 < bs0
+            }
+        },
+        (None, None) => {},
+    }
+    a.id < b.id
+}
+
+fn sort_marks(mut arr: List[Mark]) {
+    let n = list.len(arr)
+    let mut i = 1u64
+    while i < n {
+        let mut j = i
+        while j > 0 && mark_before(arr[j], arr[j - 1]) {
+            let tmp = clone(arr[j])
+            arr[j] = clone(arr[j - 1])
+            arr[j - 1] = take tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fn sort_requests(mut arr: List[Mark]) {
+    let n = list.len(arr)
+    let mut i = 1u64
+    while i < n {
+        let mut j = i
+        while j > 0
+            && (arr[j].entity_id < arr[j - 1].entity_id
+                || (arr[j].entity_id == arr[j - 1].entity_id && arr[j].id < arr[j - 1].id))
+        {
+            let tmp = clone(arr[j])
+            arr[j] = clone(arr[j - 1])
+            arr[j - 1] = take tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fn has_gap(gaps: List[Span], lo: u64, hi: u64) -> bool noalloc {
+    for i in 0u64 .. list.len(gaps) {
+        let g = gaps[i]
+        if g.start > hi {
+            break
+        }
+        if g.end >= lo {
+            return true
+        }
+    }
+    false
+}
+
+fn cut_points(mut points: List[u64], s: Span, lo: u64, hi: u64) {
+    let a = max_u64(lo, s.start)
+    let b = min_u64(hi, s.end)
+    if a < b {
+        list.push(mut points, a)
+        list.push(mut points, b)
+    }
+}
+
+fn covers(spans: List[Span], a: u64, b: u64) -> bool noalloc {
+    for i in 0u64 .. list.len(spans) {
+        let s = spans[i]
+        if s.start <= a && b <= s.end {
+            return true
+        }
+    }
+    false
+}
+
+fn overlaps(s: Span, lo: u64, hi: u64) -> bool noalloc {
+    (s.start < hi && s.end > lo) || (s.start == s.end && s.start >= lo && s.end <= hi)
+}
+
+fn partition(lo: u64, output: Span, take chunks: List[WriteChunk], serves: List[Span]) -> PostPartition {
+    let hi = output.end
+    let mut points: List[u64] = [lo, hi]
+    cut_points(mut points, output, lo, hi)
+    let mut writes: List[Span] = list.new()
+    let mut first_end = hi
+    let mut last_start = lo
+    for i in 0u64 .. list.len(chunks) {
+        let s = chunks[i].span
+        list.push(mut writes, s)
+        cut_points(mut points, s, lo, hi)
+        first_end = min_u64(first_end, s.end)
+        last_start = max_u64(last_start, s.start)
+    }
+    for i in 0u64 .. list.len(serves) {
+        cut_points(mut points, serves[i], lo, hi)
+    }
+    if list.len(writes) >= 2 && first_end < last_start {
+        list.push(mut points, first_end)
+        list.push(mut points, last_start)
+    }
+    sort_u64_asc(mut points)
+    let mut post = PostPartition(
+        serve: 0,
+        queue: 0,
+        write: 0,
+        wait: 0,
+        residual: 0,
+        chunks: take chunks,
+    )
+    let pn = list.len(points)
+    for i in 1u64 .. pn {
+        let a = points[i - 1]
+        let b = points[i]
+        if a == b {
+            continue
+        }
+        let n = b - a
+        if covers(writes, a, b) {
+            post.write += n
+        } else if covers(serves, a, b) {
+            post.serve += n
+        } else if a < output.start {
+            post.residual += n
+        } else if list.len(writes) >= 2 && first_end <= a && b <= last_start {
+            post.wait += n
+        } else {
+            post.queue += n
+        }
+    }
+    take post
+}
+
+fn later_activity(x: Activity, y: Activity) -> bool noalloc {
+    if x.span.start != y.span.start {
+        return x.span.start > y.span.start
+    }
+    if x.span.end != y.span.end {
+        return x.span.end < y.span.end
+    }
+    x.priority > y.priority
+}
+
+fn compute_arrival(extras: List[Mark], mark_gaps: List[Span], request_id: u64, hi: u64) -> ArrivalCoverage {
+    let mut active: List[Activity] = list.new()
+    let mut read_opt: Option[u64] = None
+    let mut admit_opt: Option[u64] = None
+    let mut serve_opt: Option[u64] = None
+    let mut lo = hi
+    let mut any_row = false
+    for i in 0u64 .. list.len(extras) {
+        let r = extras[i]
+        if r.entity_id != request_id {
+            continue
+        }
+        any_row = true
+        if option.is_some(r.boundary) {
+            let st = match r.start {
+                Some(v) => v,
+                None => hi,
+            }
+            if st <= hi {
+                return Unknown
+            }
+            continue
+        }
+        let Some(start) = r.start else { return Unknown }
+        let Some(end) = r.end else { return Unknown }
+        if start >= hi {
+            continue
+        }
+        let mut prio = 0u64
+        if r.stage == "socket_read" {
+            read_opt = Some(0)
+            prio = 3
+        } else if r.stage == "serve" {
+            serve_opt = Some(0)
+            prio = 2
+        } else if r.stage == "front_admit" {
+            admit_opt = Some(0)
+            prio = 1
+        } else {
+            continue
+        }
+        lo = min_u64(lo, start)
+        list.push(mut active, Activity(span: Span(start: start, end: end), priority: prio))
+    }
+    if !any_row || lo == hi {
+        return Unobserved
+    }
+    if has_gap(mark_gaps, lo, hi) {
+        return Unknown
+    }
+    let mut points: List[u64] = [lo, hi]
+    for i in 0u64 .. list.len(active) {
+        cut_points(mut points, active[i].span, lo, hi)
+    }
+    sort_u64_asc(mut points)
+    let mut residual = 0u64
+    let total = hi - lo
+    for i in 1u64 .. list.len(points) {
+        let a = points[i - 1]
+        let b = points[i]
+        if a == b {
+            continue
+        }
+        let mut best: Option[Activity] = None
+        for ai in 0u64 .. list.len(active) {
+            let x = active[ai]
+            if x.span.start <= a && b <= x.span.end {
+                let take_it = match best {
+                    Some(y) => later_activity(x, y),
+                    None => true,
+                }
+                if take_it {
+                    best = Some(x)
+                }
+            }
+        }
+        let n = b - a
+        match best {
+            Some(x) => {
+                if x.priority == 3 {
+                    let cur = match read_opt { Some(v) => v, None => 0u64 }
+                    read_opt = Some(cur + n)
+                } else if x.priority == 2 {
+                    let cur = match serve_opt { Some(v) => v, None => 0u64 }
+                    serve_opt = Some(cur + n)
+                } else {
+                    let cur = match admit_opt { Some(v) => v, None => 0u64 }
+                    admit_opt = Some(cur + n)
+                }
+            },
+            None => {
+                residual += n
+            },
+        }
+    }
+    Observed(ArrivalSplit(
+        read: read_opt,
+        admit: admit_opt,
+        serve: serve_opt,
+        residual: residual,
+        total: total,
+    ))
+}
+
+fn boundary_label(prefix: String, kind: String) -> String {
+    let mut out = clone(prefix)
+    string.push_char(mut out, '_')
+    if kind == "open" || kind == "reopened" || kind == "missing_begin" || kind == "gap" {
+        string.push(mut out, kind)
+    } else {
+        string.push(mut out, "boundary")
+    }
+    out
+}
+
+fn list_has_u64(items: List[u64], v: u64) -> bool noalloc {
+    for i in 0u64 .. list.len(items) {
+        if items[i] == v {
+            return true
+        }
+    }
+    false
+}
+
+fn inc_id_count(mut items: List[IdCount], id: u64) {
+    for i in 0u64 .. list.len(items) {
+        if items[i].id == id {
+            items[i].count += 1
+            return
+        }
+    }
+    list.push(mut items, IdCount(id: id, count: 1))
+}
+
+fn get_id_count(items: List[IdCount], id: u64) -> u64 noalloc {
+    for i in 0u64 .. list.len(items) {
+        if items[i].id == id {
+            return items[i].count
+        }
+    }
+    0u64
+}
+
+fn inc_reason(mut items: List[ReasonCount], reason: String) {
+    for i in 0u64 .. list.len(items) {
+        if items[i].reason == reason {
+            items[i].count += 1
+            return
+        }
+    }
+    list.push(mut items, ReasonCount(reason: clone(reason), count: 1))
+}
+
+fn put_id_span(mut items: List[IdSpan], id: u64, span: Span) {
+    for i in 0u64 .. list.len(items) {
+        if items[i].id == id {
+            items[i].span = span
+            return
+        }
+    }
+    list.push(mut items, IdSpan(id: id, span: span))
+}
+
+fn busy_union(items: List[IdSpan]) -> u64 {
+    let mut sorted: List[Span] = list.with_capacity(list.len(items))
+    for i in 0u64 .. list.len(items) {
+        list.push(mut sorted, items[i].span)
+    }
+    sort_spans(mut sorted)
+    let mut end = 0u64
+    let mut total = 0u64
+    for i in 0u64 .. list.len(sorted) {
+        let s = sorted[i]
+        if s.end > end {
+            total += s.end - max_u64(end, s.start)
+            end = s.end
+        }
+    }
+    total
+}
+
+fn reply_entities(p: hprof_format.Hprof, root: u64) -> List[u64] {
+    let mut ids: List[u64] = [root]
+    let mut at = 0u64
+    while at < list.len(ids) {
+        let id = ids[at]
+        at += 1
+        for i in 0u64 .. list.len(p.entity_links) {
+            let l = p.entity_links[i]
+            if l.member_kind == "reply" && l.container_kind == "reply" && l.member_id == id {
+                if !list_has_u64(ids, l.container_id) {
+                    list.push(mut ids, l.container_id)
+                }
+            }
+        }
+    }
+    take ids
+}
+
+fn partition_reply_marks(
+    post_marks: List[Mark],
+    extras: List[Mark],
+    entities: List[u64],
+    request_id: u64,
+    lo: u64,
+    output: Span,
+) -> Result[PostPartition, String] {
+    let hi = output.end
+    let mut chunks: List[WriteChunk] = list.new()
+    let mut serves: List[Span] = list.new()
+    for ei in 0u64 .. list.len(entities) {
+        let eid = entities[ei]
+        for mi in 0u64 .. list.len(post_marks) {
+            let r = post_marks[mi]
+            if r.entity_id != eid {
+                continue
+            }
+            if option.is_some(r.boundary) {
+                let st = match r.start { Some(v) => v, None => lo }
+                let en = match r.end { Some(v) => v, None => hi }
+                if st <= hi && en >= lo {
+                    return Error("incomplete_post_release_interval")
+                }
+                continue
+            }
+            let Some(start) = r.start else { return Error("incomplete_post_release_interval") }
+            let Some(end) = r.end else { return Error("incomplete_post_release_interval") }
+            let s = Span(start: start, end: end)
+            if !overlaps(s, lo, hi) {
+                continue
+            }
+            if r.stage == "socket_write" {
+                if r.reason == Some("abandoned") || r.reason == Some("refused") {
+                    return Error("socket_write_failed")
+                }
+                list.push(mut chunks, WriteChunk(id: r.id, span: s))
+            } else {
+                list.push(mut serves, s)
+            }
+        }
+    }
+    for mi in 0u64 .. list.len(extras) {
+        let r = extras[mi]
+        if r.entity_id != request_id || r.stage != "serve" {
+            continue
+        }
+        if option.is_some(r.boundary) {
+            let anchor = match r.start { Some(t) => Some(t), None => r.end }
+            if let Some(t) = anchor {
+                if lo <= t && t <= hi {
+                    return Error("incomplete_post_release_interval")
+                }
+            }
+            continue
+        }
+        let Some(start) = r.start else { continue }
+        let Some(end) = r.end else { continue }
+        let s = Span(start: start, end: end)
+        if overlaps(s, lo, hi) {
+            list.push(mut serves, s)
+        }
+    }
+    Ok(partition(lo, output, take chunks, serves))
+}
+
+fn format_latency_summary(init_samples: List[u64], population: u64, sum: u64) -> String {
+    let mut samples = clone(init_samples)
+    let n = list.len(samples)
+    if n == 0 {
+        return "{\"p50_ns\":null,\"p95_ns\":null,\"p99_ns\":null,\"max_ns\":null,\"mean_ns\":null}"
+    }
+    sort_u64_asc(mut samples)
+    let r50 = (50 * population + 99) / 100
+    let r95 = (95 * population + 99) / 100
+    let r99 = (99 * population + 99) / 100
+    let p50 = if r50 > 0 && r50 <= n { Some(samples[r50 - 1]) } else { None }
+    let p95 = if r95 > 0 && r95 <= n { Some(samples[r95 - 1]) } else { None }
+    let p99 = if r99 > 0 && r99 <= n { Some(samples[r99 - 1]) } else { None }
+    let max_v = Some(samples[n - 1])
+    let mean_json = prof_export.json_ratio(sum, n, 1)
+    let mut out = clone("{")
+    let mut f = true
+    f = prof_export.json_kv(mut out, f, "p50_ns", prof_export.json_opt_u64(p50))
+    f = prof_export.json_kv(mut out, f, "p95_ns", prof_export.json_opt_u64(p95))
+    f = prof_export.json_kv(mut out, f, "p99_ns", prof_export.json_opt_u64(p99))
+    f = prof_export.json_kv(mut out, f, "max_ns", prof_export.json_opt_u64(max_v))
+    let _ = prof_export.json_kv(mut out, f, "mean_ns", mean_json)
+    string.push_char(mut out, '}')
+    out
+}
+
+fn push_missing_row(
+    mut rows_json: String,
+    mut row_n: u64,
+    id: u64,
+    reason: String,
+    rid: Option[u64],
+    costs: Option[InRequest],
+    duration: Option[u64],
+) {
+    if row_n > 0 {
+        string.push_char(mut rows_json, ',')
+    }
+    string.push_char(mut rows_json, '[')
+    string.push(mut rows_json, prof_export.json_u64(id))
+    string.push_char(mut rows_json, ',')
+    string.push(mut rows_json, prof_export.json_escape(reason))
+    string.push_char(mut rows_json, ',')
+    string.push(mut rows_json, prof_export.json_opt_u64(rid))
+    // reply_width, socket_write_chunks, arrival_status, arrival_ns, socket_read_ns, front_admit_ns, arrival_serve_ns, arrival_residual_ns
+    string.push(mut rows_json, ",null,null,\"unknown\",null,null,null,null,null,")
+    match costs {
+        Some(c) => {
+            string.push(mut rows_json, prof_export.json_u64(c.queue))
+            string.push_char(mut rows_json, ',')
+            string.push(mut rows_json, prof_export.json_u64(c.service))
+            string.push_char(mut rows_json, ',')
+            string.push(mut rows_json, prof_export.json_u64(c.release))
+            string.push_char(mut rows_json, ',')
+            string.push(mut rows_json, prof_export.json_u64(c.residual))
+        },
+        None => {
+            string.push(mut rows_json, "null,null,null,null")
+        },
+    }
+    string.push_char(mut rows_json, ',')
+    string.push(mut rows_json, prof_export.json_opt_u64(duration))
+    // 8 post-release / total columns
+    string.push(mut rows_json, ",null,null,null,null,null,null,null,null]")
+    row_n += 1
+}
+
+fn push_observed_row(
+    mut rows_json: String,
+    mut row_n: u64,
+    id: u64,
+    rid: u64,
+    costs: Option[InRequest],
+    row: SentRow,
+) {
+    if row_n > 0 {
+        string.push_char(mut rows_json, ',')
+    }
+    string.push_char(mut rows_json, '[')
+    string.push(mut rows_json, prof_export.json_u64(id))
+    string.push(mut rows_json, ",\"observed\",")
+    string.push(mut rows_json, prof_export.json_u64(rid))
+    string.push_char(mut rows_json, ',')
+    string.push(mut rows_json, prof_export.json_u64(row.width))
+    string.push_char(mut rows_json, ',')
+    string.push(mut rows_json, prof_export.json_u64(list.len(row.post.chunks)))
+    string.push_char(mut rows_json, ',')
+    let mut server_opt: Option[u64] = None
+    match row.arrival {
+        Unknown => {
+            string.push(mut rows_json, "\"unknown\",null,null,null,null,null")
+        },
+        Unobserved => {
+            string.push(mut rows_json, "\"unobserved\",null,null,null,null,null")
+        },
+        Observed(a) => {
+            string.push(mut rows_json, "\"observed\",")
+            string.push(mut rows_json, prof_export.json_u64(a.total))
+            string.push_char(mut rows_json, ',')
+            string.push(mut rows_json, prof_export.json_opt_u64(a.read))
+            string.push_char(mut rows_json, ',')
+            string.push(mut rows_json, prof_export.json_opt_u64(a.admit))
+            string.push_char(mut rows_json, ',')
+            string.push(mut rows_json, prof_export.json_opt_u64(a.serve))
+            string.push_char(mut rows_json, ',')
+            string.push(mut rows_json, prof_export.json_u64(a.residual))
+            server_opt = Some(a.total + row.head)
+        },
+    }
+    string.push_char(mut rows_json, ',')
+    match costs {
+        Some(c) => {
+            string.push(mut rows_json, prof_export.json_u64(c.queue))
+            string.push_char(mut rows_json, ',')
+            string.push(mut rows_json, prof_export.json_u64(c.service))
+            string.push_char(mut rows_json, ',')
+            string.push(mut rows_json, prof_export.json_u64(c.release))
+            string.push_char(mut rows_json, ',')
+            string.push(mut rows_json, prof_export.json_u64(c.residual))
+        },
+        None => {
+            string.push(mut rows_json, "null,null,null,null")
+        },
+    }
+    string.push_char(mut rows_json, ',')
+    string.push(mut rows_json, prof_export.json_u64(row.head - row.elapsed))
+    string.push_char(mut rows_json, ',')
+    string.push(mut rows_json, prof_export.json_u64(row.post.serve))
+    string.push_char(mut rows_json, ',')
+    string.push(mut rows_json, prof_export.json_u64(row.post.queue))
+    string.push_char(mut rows_json, ',')
+    string.push(mut rows_json, prof_export.json_u64(row.post.write))
+    string.push_char(mut rows_json, ',')
+    string.push(mut rows_json, prof_export.json_u64(row.post.wait))
+    string.push_char(mut rows_json, ',')
+    string.push(mut rows_json, prof_export.json_u64(row.post.residual))
+    string.push_char(mut rows_json, ',')
+    string.push(mut rows_json, prof_export.json_u64(row.elapsed))
+    string.push_char(mut rows_json, ',')
+    string.push(mut rows_json, prof_export.json_u64(row.head))
+    string.push_char(mut rows_json, ',')
+    string.push(mut rows_json, prof_export.json_opt_u64(server_opt))
+    string.push_char(mut rows_json, ']')
+    row_n += 1
+}
+
+pub fn query_post_release(
+    p: hprof_format.Hprof,
+    spans: List[RequestSpanInput],
+    coverage_complete: bool,
+    limit: u64,
+) -> Result[String, String] {
+    let mut requests: List[Mark] = list.new()
+    let mut extras: List[Mark] = list.new()
+    let mut outputs: List[Mark] = list.new()
+    let mut post_marks: List[Mark] = list.new()
+    for i in 0u64 .. list.len(p.stage_intervals) {
+        let s = p.stage_intervals[i]
+        let m = Mark(
+            id: s.id,
+            stage: clone(s.stage),
+            entity_id: s.entity_id,
+            start: s.start_ns,
+            end: s.end_ns,
+            reason: clone(s.reason),
+            boundary: clone(s.boundary),
+        )
+        if s.entity_kind == "request" && s.stage == "request" {
+            list.push(mut requests, take m)
+        } else if s.entity_kind == "request"
+            && (s.stage == "socket_read" || s.stage == "front_admit" || s.stage == "serve")
+        {
+            list.push(mut extras, take m)
+        } else if s.entity_kind == "reply" && s.stage == "output" {
+            list.push(mut outputs, take m)
+        } else if s.entity_kind == "reply" && (s.stage == "socket_write" || s.stage == "serve") {
+            list.push(mut post_marks, take m)
+        }
+    }
+    sort_requests(mut requests)
+    sort_marks(mut extras)
+    sort_marks(mut outputs)
+    sort_marks(mut post_marks)
+
+    let mut link_gaps: List[Span] = list.new()
+    let mut mark_gaps: List[Span] = list.new()
+    for i in 0u64 .. list.len(p.runtime_gaps) {
+        let g = p.runtime_gaps[i]
+        if g.category == "link" {
+            list.push(mut link_gaps, Span(start: g.first_ns, end: g.last_ns))
+        } else if g.category == "mark" {
+            list.push(mut mark_gaps, Span(start: g.first_ns, end: g.last_ns))
+        }
+    }
+    sort_spans(mut link_gaps)
+    sort_spans(mut mark_gaps)
+
+    // Count request ID uses and reply widths
+    let mut req_uses: List[IdCount] = list.new()
+    for i in 0u64 .. list.len(requests) {
+        inc_id_count(mut req_uses, requests[i].entity_id)
+    }
+    let mut reply_widths: List[IdCount] = list.new()
+    for i in 0u64 .. list.len(p.entity_links) {
+        let l = p.entity_links[i]
+        if l.member_kind == "request" && l.container_kind == "reply" {
+            inc_id_count(mut reply_widths, l.container_id)
+        }
+    }
+
+    let population = list.len(requests)
+    let mut reasons: List[ReasonCount] = list.new()
+    let mut arrivals = 0u64
+    let mut reads = 0u64
+    let mut admits = 0u64
+    let mut serves = 0u64
+    let mut unobserved = 0u64
+    let mut unknown = 0u64
+    let mut tot_queue = 0u64
+    let mut tot_service = 0u64
+    let mut tot_release = 0u64
+    let mut tot_in_res = 0u64
+    let mut tot_requests = 0u64
+    let mut tot_post_serve = 0u64
+    let mut tot_post_queue = 0u64
+    let mut tot_post_write = 0u64
+    let mut tot_post_wait = 0u64
+    let mut tot_post_res = 0u64
+    let mut tot_post = 0u64
+    let mut tot_head = 0u64
+    let mut arr_read = 0u64
+    let mut arr_admit = 0u64
+    let mut arr_serve = 0u64
+    let mut arr_res = 0u64
+    let mut arr_total = 0u64
+    let mut arr_req = 0u64
+    let mut arr_post = 0u64
+    let mut arr_server = 0u64
+    let mut elapsed_samples: List[u64] = list.new()
+    let mut head_samples: List[u64] = list.new()
+    let mut reply_obs: List[IdCount] = list.new()
+    let mut output_spans: List[IdSpan] = list.new()
+    let mut write_spans: List[IdSpan] = list.new()
+    let mut coalesced_replies: List[u64] = list.new()
+    let mut partial_replies: List[u64] = list.new()
+    let mut partial_requests = 0u64
+
+    let mut rows_json = clone("[")
+    let mut row_n = 0u64
+
+    for i in 0u64 .. population {
+        let req = requests[i]
+        let id = req.entity_id
+        let uses = get_id_count(req_uses, id)
+        let mut dur_opt: Option[u64] = None
+        if uses == 1 && option.is_none(req.boundary) {
+            if let Some(a) = req.start {
+                if let Some(b) = req.end {
+                    if b >= a {
+                        dur_opt = Some(b - a)
+                    }
+                }
+            }
+        }
+        // Compute in-request cost breakdown from RequestStageSpan rows
+        let mut costs: Option[InRequest] = None
+        if let Some(dur) = dur_opt {
+            let mut q = 0u64
+            let mut sv = 0u64
+            let mut rl = 0u64
+            let mut rs = 0u64
+            let mut any_span = false
+            for si in 0u64 .. list.len(spans) {
+                let sp = spans[si]
+                if sp.request_id == id {
+                    any_span = true
+                    if sp.stage == "head_queue" {
+                        add_checked(mut q, sp.duration_ns)?
+                    } else if sp.stage == "head_run"
+                        || sp.stage == "store"
+                        || sp.stage == "cut"
+                        || sp.stage == "cut_wait"
+                        || sp.stage == "serve"
+                    {
+                        add_checked(mut sv, sp.duration_ns)?
+                    } else if sp.stage == "seal_wait"
+                        || sp.stage == "seal"
+                        || sp.stage == "log_issue"
+                        || sp.stage == "log_sync"
+                        || sp.stage == "release_wait"
+                        || sp.stage == "durable_release"
+                    {
+                        add_checked(mut rl, sp.duration_ns)?
+                    } else {
+                        add_checked(mut rs, sp.duration_ns)?
+                    }
+                }
+            }
+            if !any_span {
+                if dur == 0 {
+                    costs = Some(InRequest(queue: 0, service: 0, release: 0, residual: 0))
+                }
+            } else {
+                let mut left = dur
+                let mut ok = true
+                if q > left { ok = false } else { left -= q }
+                if ok && sv > left { ok = false } else if ok { left -= sv }
+                if ok && rl > left { ok = false } else if ok { left -= rl }
+                if ok && rs > left { ok = false } else if ok { left -= rs }
+                if ok && left == 0 {
+                    costs = Some(InRequest(queue: q, service: sv, release: rl, residual: rs))
+                }
+            }
+        }
+
+        // Resolve reply link
+        let mut err_reason: Option[String] = None
+        let mut rid_opt: Option[u64] = None
+        if !coverage_complete {
+            err_reason = Some("unknown_coverage")
+        } else if let Some(b) = req.boundary {
+            err_reason = Some(boundary_label("request", b))
+        } else if uses > 1 {
+            err_reason = Some("reused_request_id")
+        } else if req.reason == Some("abandoned") {
+            err_reason = Some("request_abandoned")
+        } else if req.reason == Some("refused") {
+            err_reason = Some("request_refused")
+        } else if req.reason == Some("rollback") {
+            err_reason = Some("request_rollback")
+        } else if option.is_none(req.start) || option.is_none(req.end) {
+            err_reason = Some("request_boundary")
+        } else {
+            let mut rids: List[u64] = list.new()
+            for li in 0u64 .. list.len(p.entity_links) {
+                let l = p.entity_links[li]
+                if l.member_kind == "request" && l.container_kind == "reply" && l.member_id == id {
+                    list.push(mut rids, l.container_id)
+                }
+            }
+            if list.len(rids) == 0 {
+                err_reason = Some(if list.len(link_gaps) == 0 {
+                    "missing_reply_link"
+                } else {
+                    "possible_missing_link"
+                })
+            } else if list.len(rids) != 1 {
+                err_reason = Some("ambiguous_reply_link")
+            } else {
+                rid_opt = Some(rids[0])
+            }
+        }
+
+        if let Some(reason) = err_reason {
+            inc_reason(mut reasons, reason)
+            if i < limit {
+                push_missing_row(mut rows_json, mut row_n, id, reason, None, costs, dur_opt)
+            }
+            continue
+        }
+        let rid = match rid_opt {
+            Some(v) => v,
+            None => 0u64,
+        }
+
+        // Resolve output mark & post-release partition
+        let lo = match req.end { Some(v) => v, None => 0u64 }
+        let begin = match req.start { Some(v) => v, None => 0u64 }
+        let mut out_rows: List[Mark] = list.new()
+        for oi in 0u64 .. list.len(outputs) {
+            if outputs[oi].entity_id == rid {
+                list.push(mut out_rows, clone(outputs[oi]))
+            }
+        }
+        let mut sent_err: Option[String] = None
+        let mut out_id = 0u64
+        let mut out_span = Span(start: 0, end: 0)
+        if list.len(out_rows) == 0 {
+            sent_err = Some(if has_gap(mark_gaps, lo, int.U64_MAX) {
+                "possible_missing_output_mark"
+            } else {
+                "missing_output"
+            })
+        } else if list.len(out_rows) != 1 {
+            sent_err = Some("reused_reply_id")
+        } else {
+            let r = out_rows[0]
+            if let Some(b) = r.boundary {
+                sent_err = Some(boundary_label("output", b))
+            } else if r.reason == Some("commit") {
+                match (r.start, r.end) {
+                    (Some(st), Some(en)) => {
+                        if en < lo {
+                            sent_err = Some("timestamp_inversion")
+                        } else if has_gap(link_gaps, 0, en) {
+                            sent_err = Some("possible_missing_link")
+                        } else if has_gap(mark_gaps, lo, en) {
+                            sent_err = Some("post_release_mark_gap")
+                        } else if option.is_none(costs) {
+                            sent_err = Some("missing_request_spans")
+                        } else {
+                            out_id = r.id
+                            out_span = Span(start: st, end: en)
+                        }
+                    },
+                    _ => {
+                        sent_err = Some("output_boundary")
+                    },
+                }
+            } else if r.reason == Some("abandoned") {
+                sent_err = Some("reply_abandoned")
+            } else if r.reason == Some("refused") {
+                sent_err = Some("reply_refused")
+            } else if r.reason == Some("rollback") {
+                sent_err = Some("reply_rollback")
+            } else {
+                sent_err = Some("output_not_committed")
+            }
+        }
+        if let Some(reason) = sent_err {
+            inc_reason(mut reasons, reason)
+            if i < limit {
+                push_missing_row(mut rows_json, mut row_n, id, reason, Some(rid), costs, dur_opt)
+            }
+            continue
+        }
+
+        let ents = reply_entities(p, rid)
+        let part_res = partition_reply_marks(post_marks, extras, ents, id, lo, out_span)
+        match part_res {
+            Error(reason) => {
+                inc_reason(mut reasons, reason)
+                if i < limit {
+                    push_missing_row(mut rows_json, mut row_n, id, reason, Some(rid), costs, dur_opt)
+                }
+                continue
+            },
+            Ok(take post) => {
+                let width = get_id_count(reply_widths, rid)
+                let arr = compute_arrival(extras, mark_gaps, id, begin)
+                let elapsed = out_span.end - lo
+                let head = out_span.end - begin
+                let duration = head - elapsed
+                let c = match costs {
+                    Some(v) => v,
+                    None => InRequest(queue: 0, service: 0, release: 0, residual: 0),
+                }
+                match arr {
+                    Unknown => { unknown += 1 },
+                    Unobserved => { unobserved += 1 },
+                    Observed(a) => {
+                        arrivals += 1
+                        if let Some(v) = a.read {
+                            reads += 1
+                            add_checked(mut arr_read, v)?
+                        }
+                        if let Some(v) = a.admit {
+                            admits += 1
+                            add_checked(mut arr_admit, v)?
+                        }
+                        if let Some(v) = a.serve {
+                            serves += 1
+                            add_checked(mut arr_serve, v)?
+                        }
+                        add_checked(mut arr_res, a.residual)?
+                        add_checked(mut arr_total, a.total)?
+                        add_checked(mut arr_req, duration)?
+                        add_checked(mut arr_post, elapsed)?
+                        add_checked(mut arr_server, a.total + head)?
+                    },
+                }
+                add_checked(mut tot_queue, c.queue)?
+                add_checked(mut tot_service, c.service)?
+                add_checked(mut tot_release, c.release)?
+                add_checked(mut tot_in_res, c.residual)?
+                add_checked(mut tot_requests, duration)?
+                add_checked(mut tot_post_serve, post.serve)?
+                add_checked(mut tot_post_queue, post.queue)?
+                add_checked(mut tot_post_write, post.write)?
+                add_checked(mut tot_post_wait, post.wait)?
+                add_checked(mut tot_post_res, post.residual)?
+                add_checked(mut tot_post, elapsed)?
+                add_checked(mut tot_head, head)?
+                list.push(mut elapsed_samples, elapsed)
+                list.push(mut head_samples, head)
+                inc_id_count(mut reply_obs, rid)
+                put_id_span(mut output_spans, out_id, out_span)
+                if list.len(ents) > 1 && !list_has_u64(coalesced_replies, rid) {
+                    list.push(mut coalesced_replies, rid)
+                }
+                if list.len(post.chunks) >= 2 {
+                    partial_requests += 1
+                    if !list_has_u64(partial_replies, rid) {
+                        list.push(mut partial_replies, rid)
+                    }
+                }
+                for ci in 0u64 .. list.len(post.chunks) {
+                    put_id_span(mut write_spans, post.chunks[ci].id, post.chunks[ci].span)
+                }
+                let sent_row = SentRow(
+                    output: WriteChunk(id: out_id, span: out_span),
+                    width: width,
+                    coalesced: list.len(ents) > 1,
+                    arrival: arr,
+                    post: take post,
+                    elapsed: elapsed,
+                    head: head,
+                )
+                if i < limit {
+                    push_observed_row(mut rows_json, mut row_n, id, rid, costs, sent_row)
+                }
+            },
+        }
+    }
+    string.push_char(mut rows_json, ']')
+
+    // Sort unknown_by_reason keys lexicographically
+    let rn = list.len(reasons)
+    let mut ri = 1u64
+    while ri < rn {
+        let mut rj = ri
+        while rj > 0
+            && list.compare_bytes(string.as_bytes(reasons[rj].reason), string.as_bytes(reasons[rj - 1].reason)) == Less
+        {
+            let tmp = clone(reasons[rj])
+            reasons[rj] = clone(reasons[rj - 1])
+            reasons[rj - 1] = take tmp
+            rj -= 1
+        }
+        ri += 1
+    }
+    let mut unk_map = clone("{")
+    let mut uf = true
+    for i in 0u64 .. rn {
+        uf = prof_export.json_kv(mut unk_map, uf, reasons[i].reason, prof_export.json_u64(reasons[i].count))
+    }
+    string.push_char(mut unk_map, '}')
+
+    let obs_sent = list.len(elapsed_samples)
+    let mut batches = 0u64
+    let mut batched_reqs = 0u64
+    for i in 0u64 .. list.len(reply_obs) {
+        if get_id_count(reply_widths, reply_obs[i].id) >= 2 {
+            batches += 1
+            batched_reqs += reply_obs[i].count
+        }
+    }
+
+    let mut totals_j = clone("{")
+    let mut tf = true
+    tf = prof_export.json_kv(mut totals_j, tf, "queue_ns", prof_export.json_u64(tot_queue))
+    tf = prof_export.json_kv(mut totals_j, tf, "service_ns", prof_export.json_u64(tot_service))
+    tf = prof_export.json_kv(mut totals_j, tf, "durable_release_ns", prof_export.json_u64(tot_release))
+    tf = prof_export.json_kv(mut totals_j, tf, "in_request_residual_ns", prof_export.json_u64(tot_in_res))
+    tf = prof_export.json_kv(mut totals_j, tf, "request_ns", prof_export.json_u64(tot_requests))
+    tf = prof_export.json_kv(mut totals_j, tf, "post_release_serve_ns", prof_export.json_u64(tot_post_serve))
+    tf = prof_export.json_kv(mut totals_j, tf, "post_release_output_queue_ns", prof_export.json_u64(tot_post_queue))
+    tf = prof_export.json_kv(mut totals_j, tf, "post_release_socket_write_ns", prof_export.json_u64(tot_post_write))
+    tf = prof_export.json_kv(mut totals_j, tf, "post_release_write_wait_ns", prof_export.json_u64(tot_post_wait))
+    tf = prof_export.json_kv(mut totals_j, tf, "post_release_residual_ns", prof_export.json_u64(tot_post_res))
+    tf = prof_export.json_kv(mut totals_j, tf, "post_release_ns", prof_export.json_u64(tot_post))
+    let _ = prof_export.json_kv(mut totals_j, tf, "head_to_sent_ns", prof_export.json_u64(tot_head))
+    string.push_char(mut totals_j, '}')
+
+    let mut arr_j = clone("{")
+    let mut af = true
+    af = prof_export.json_kv(mut arr_j, af, "socket_read_ns", prof_export.json_u64(arr_read))
+    af = prof_export.json_kv(mut arr_j, af, "front_admit_ns", prof_export.json_u64(arr_admit))
+    af = prof_export.json_kv(mut arr_j, af, "serve_ns", prof_export.json_u64(arr_serve))
+    af = prof_export.json_kv(mut arr_j, af, "residual_ns", prof_export.json_u64(arr_res))
+    af = prof_export.json_kv(mut arr_j, af, "arrival_ns", prof_export.json_u64(arr_total))
+    af = prof_export.json_kv(mut arr_j, af, "request_ns", prof_export.json_u64(arr_req))
+    af = prof_export.json_kv(mut arr_j, af, "post_release_ns", prof_export.json_u64(arr_post))
+    let _ = prof_export.json_kv(mut arr_j, af, "total_server_ns", prof_export.json_u64(arr_server))
+    string.push_char(mut arr_j, '}')
+
+    let mut lat_j = clone("{")
+    let mut lf = true
+    lf = prof_export.json_kv(mut lat_j, lf, "post_release", format_latency_summary(elapsed_samples, population, tot_post))
+    let _ = prof_export.json_kv(mut lat_j, lf, "head_to_sent", format_latency_summary(head_samples, population, tot_head))
+    string.push_char(mut lat_j, '}')
+
+    let mut rep_j = clone("{")
+    let mut rpf = true
+    rpf = prof_export.json_kv(mut rep_j, rpf, "observed_replies", prof_export.json_u64(list.len(reply_obs)))
+    rpf = prof_export.json_kv(mut rep_j, rpf, "batched_replies", prof_export.json_u64(batches))
+    rpf = prof_export.json_kv(mut rep_j, rpf, "batched_requests", prof_export.json_u64(batched_reqs))
+    rpf = prof_export.json_kv(mut rep_j, rpf, "coalesced_write_replies", prof_export.json_u64(list.len(coalesced_replies)))
+    rpf = prof_export.json_kv(mut rep_j, rpf, "partial_write_replies", prof_export.json_u64(list.len(partial_replies)))
+    rpf = prof_export.json_kv(mut rep_j, rpf, "partial_write_requests", prof_export.json_u64(partial_requests))
+    rpf = prof_export.json_kv(mut rep_j, rpf, "socket_write_chunks", prof_export.json_u64(list.len(write_spans)))
+    rpf = prof_export.json_kv(mut rep_j, rpf, "unique_output_busy_ns", prof_export.json_u64(busy_union(output_spans)))
+    let _ = prof_export.json_kv(mut rep_j, rpf, "unique_socket_write_busy_ns", prof_export.json_u64(busy_union(write_spans)))
+    string.push_char(mut rep_j, '}')
+
+    let req_cols: List[String] = [
+        "request_id", "status", "reply_id", "reply_width", "socket_write_chunks",
+        "arrival_status", "arrival_ns", "socket_read_ns", "front_admit_ns",
+        "arrival_serve_ns", "arrival_residual_ns", "queue_ns", "service_ns",
+        "durable_release_ns", "in_request_residual_ns", "request_ns",
+        "post_release_serve_ns", "post_release_output_queue_ns",
+        "post_release_socket_write_ns", "post_release_write_wait_ns",
+        "post_release_residual_ns", "post_release_ns", "head_to_sent_ns",
+        "total_server_ns",
+    ]
+    let req_table = prof_export.json_select_result(req_cols, rows_json, limit, row_n, population > limit)
+
+    let mut out = clone("{")
+    let mut f = true
+    f = prof_export.json_kv(mut out, f, "window_ns", "null")
+    f = prof_export.json_kv(mut out, f, "requests_total", prof_export.json_u64(population))
+    f = prof_export.json_kv(mut out, f, "observed_sent", prof_export.json_u64(obs_sent))
+    f = prof_export.json_kv(mut out, f, "unknown_requests", prof_export.json_u64(population - obs_sent))
+    f = prof_export.json_kv(mut out, f, "unknown_by_reason", unk_map)
+    f = prof_export.json_kv(mut out, f, "observed_with_arrival", prof_export.json_u64(arrivals))
+    f = prof_export.json_kv(mut out, f, "observed_socket_read", prof_export.json_u64(reads))
+    f = prof_export.json_kv(mut out, f, "observed_front_admit", prof_export.json_u64(admits))
+    f = prof_export.json_kv(mut out, f, "observed_arrival_serve", prof_export.json_u64(serves))
+    f = prof_export.json_kv(mut out, f, "arrival_unobserved", prof_export.json_u64(unobserved))
+    f = prof_export.json_kv(mut out, f, "arrival_unknown", prof_export.json_u64(unknown))
+    f = prof_export.json_kv(mut out, f, "totals_ns", totals_j)
+    f = prof_export.json_kv(mut out, f, "arrival_totals_ns", arr_j)
+    f = prof_export.json_kv(mut out, f, "latency_ns", lat_j)
+    f = prof_export.json_kv(mut out, f, "reply_units", rep_j)
+    let _ = prof_export.json_kv(mut out, f, "requests", req_table)
+    string.push_char(mut out, '}')
+    Ok(take out)
+}

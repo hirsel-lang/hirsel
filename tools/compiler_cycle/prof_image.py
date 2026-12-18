@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 STD_UNITS = (
     ("std.bits", "core/std/bits.hirsel"),
     ("std.int", "core/std/int.hirsel"),
+    ("std.float", "core/std/float-ieee.hirsel"),
+    ("std.float", "core/std/float-math.hirsel"),
+    ("std.float", "core/std/float.hirsel"),
     ("std.char", "core/std/char.hirsel"),
     ("std.list", "core/std/list.hirsel"),
     ("std.string", "core/std/string-find.hirsel"),
@@ -55,8 +58,11 @@ PROF_IMAGE_UNITS = (
     ("hprof_format", "core/hosts/prof_image/hprof_format.hirsel"),
     ("prof_import", "core/hosts/prof_image/prof_import.hirsel"),
     ("prof_export", "core/hosts/prof_image/prof_export.hirsel"),
+    ("prof_post_release", "core/hosts/prof_image/prof_post_release.hirsel"),
     ("prof_query_joins", "core/hosts/prof_image/prof_query_joins.hirsel"),
+    ("prof_query_joins", "core/hosts/prof_image/prof_query_joins-units.hirsel"),
     ("prof_query", "core/hosts/prof_image/prof_query.hirsel"),
+    ("prof_query", "core/hosts/prof_image/prof_query-annotate.hirsel"),
     ("main", "core/hosts/prof_image/main.hirsel"),
 )
 GRANT_FLAGS = ("--grant", "ReadOnlyDir=.")
