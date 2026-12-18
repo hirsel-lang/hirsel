@@ -89,6 +89,7 @@ def traces():
         "corrupt-decision": 6, "index-order": 2, "unknown-tag": 3,
         "wrong-state": 4, "truncated": 6, "overflow": 7,
     }
+    yield "FleetEvidence", "Windows", "witness-path-change", {"shared-suspicion": 7}
     yield "FleetIssuer", "", "successor", {}
     yield "FleetIssuer", "Refused", "deposed", {}
     yield "FleetIssuer", "Lost", "reply-lost", {}

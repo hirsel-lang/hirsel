@@ -26,6 +26,7 @@ Probe ==
 TraceNext ==
     /\ Consume
     /\ \/ Probe
+       \/ Later /\ Observed("FixtureNextWindow", <<window'>>, <<>>)
        \/ /\ Assess
           /\ Observed("FixtureAssess", <<window>>, <<Tagged("FixtureDecision", <<assessment'>>)>>)
     /\ Row.state = Snapshot'
