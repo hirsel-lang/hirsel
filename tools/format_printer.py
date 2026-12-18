@@ -1,4 +1,4 @@
-"""Build the Direct printer from a declared producer, check or write cases, and audit both passes."""
+"""Build the Direct printer with the development producer, check or write cases, and audit both passes."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -85,23 +85,23 @@ def layout_printer(root, compiler, kit, compiler_sha256, program):
 
 
 @contextmanager
-def declared_printer(root, state, producer_sha256, *, output=None):
-    """Lay out the printer with the declared producer and recheck that producer after use."""
-    from tools.compiler_cycle.declared import open_declared
+def development_printer(root, *, output=None):
+    """Lay out the printer with the shared development producer and recheck that producer after use."""
+    from tools.compiler_cycle.development import open_development
     from tools.compiler_cycle.errors import Refused
 
     try:
         with tempfile.TemporaryDirectory(prefix='hirsel-case-printer-',
                                          dir=output.parent if output else None) as scratch:
             work = Path(scratch)
-            producer = open_declared(state, producer_sha256, root / 'compiler', work)
+            producer = open_development(work)
             program = work / 'format'
             pin = layout_printer(root, producer['path'], producer['kit'],
                                  producer['record']['producer_sha256'], program)
             with verified_printer(root, program, pin) as printer:
                 yield printer, pin
             with tempfile.TemporaryDirectory(dir=work) as verify:
-                open_declared(state, producer_sha256, root / 'compiler', Path(verify))
+                open_development(Path(verify))
             if output:
                 os.link(program, output)
     except Refused as error:
@@ -201,25 +201,23 @@ def _render(formatter, printer, mode, files, scratch, cwd):
     return outcomes
 
 
+def run_cases(root, paths, write):
+    """Select, project and format the named cases, or every selected case when none are named."""
+    with format_cases.development_projection() as project:
+        cases = workspace_cases(root, paths, project)
+    if not cases:
+        return 0
+    with development_printer(root) as (printer, _):
+        return format_cases_with(root, printer, cases, write)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('check', 'write'))
     parser.add_argument('paths', nargs='*', help='Workspace files; all selected cases when omitted')
-    parser.add_argument('--producer-state', type=Path, required=True,
-                        help='Declared Direct producer state from tools/compiler_cycle/declared.py')
-    parser.add_argument('--producer-sha256', required=True, help='Independent pin of the producer binding')
-    parser.add_argument('--config-projections', type=Path, required=True,
-                        help=f'Corpus projections from {format_cases.PRODUCER}')
-    parser.add_argument('--config-projections-sha256', required=True)
-    args = parser.parse_intermixed_args(argv)
-    root = format_cases.ROOT
+    args = parser.parse_args(argv)
     try:
-        with format_cases.declared_projection(args.config_projections, args.config_projections_sha256) as project:
-            cases = workspace_cases(root, args.paths, project)
-        if not cases:
-            return 0
-        with declared_printer(root, args.producer_state.absolute(), args.producer_sha256) as (printer, _):
-            return format_cases_with(root, printer, cases, args.action == 'write')
+        return run_cases(format_cases.ROOT, args.paths, args.action == 'write')
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f'format: {error}')
 

@@ -5,8 +5,6 @@ mod grammar;
 mod lexer;
 mod literals;
 mod module_docs;
-#[cfg(feature = "formatter")]
-mod package_format;
 mod parser;
 pub mod source_layout;
 mod symbols;
@@ -26,10 +24,6 @@ pub use literals::{
     FormatSpec, byte_value, character_value, cooked_into, quoted_bytes, quoted_into,
 };
 pub use module_docs::{DocExample, ModuleDoc};
-#[cfg(feature = "formatter")]
-pub use package_format::{
-    FormatAction, FormatRefusal, FormatReport, format_paths, format_sources, source_inputs,
-};
 pub use parser::{
     DataParseError, DataSyntax, PARSER_NESTING_LIMIT, ParseMode, ParseOutput, ResourceRefusal,
     parse, parse_bytes, parse_data, parse_data_file,

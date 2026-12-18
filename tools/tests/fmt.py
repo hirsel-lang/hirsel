@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the formatting, lint and Buck gate entry points."""
 
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
@@ -20,6 +20,7 @@ sys.path[:0] = [str(ROOT / 'tools/buck2'), str(ROOT / 'tools')]
 import ci_gates
 import fmt
 import format_cases
+import format_printer
 import lint
 from gate_paths import Changes
 
@@ -40,21 +41,22 @@ class Fixture(unittest.TestCase):
         self.write('core/front/cases/case.hirsel', 'fn f() -> u64 {\n    1\n}\n')
         self.write('core/front/cases/deleted.hirsel', 'fn f() {}\n')
         self.write('core/front/cases/legacy.hirsel', 'fn old() {}\n')
-        fake = self.write('.buck2/bin/fake-case-formatter', '''#!/usr/bin/env python3
-# The fixture's formatter oracle: canonical hirsel ends in a newline and carries no
-# compact `){` or mid-line doubled spaces. Selection logic is what these tests check.
-import re
-import sys
-status = 0
-for path in [arg for arg in sys.argv[1:] if not arg.startswith('--')]:
-    text = open(path).read()
-    if not text.endswith('\\n') or re.search(r'\\S  ', text) or '){' in text:
-        print(path)
-        status = 1
-sys.exit(status)
+        self.printer_log = self.root / '.buck2/printer-invocations.jsonl'
+        printer = self.write('.buck2/bin/direct-printer', f'''#!/usr/bin/env python3
+# The fixture's Direct printer: it refuses unbalanced parentheses and otherwise spaces `){{`,
+# collapses mid-line doubled spaces and ends with a newline. Selection is what these tests check.
+import json, re, sys
+data = sys.stdin.read()
+with open({str(self.printer_log)!r}, 'a') as log:
+    log.write(json.dumps([*sys.argv[1:], data]) + '\\n')
+if data.count('(') != data.count(')'):
+    sys.exit('refused')
+text = re.sub(r'(\\S)  +', r'\\1 ', data.replace('){{', ') {{'))
+sys.stdout.write(text if text.endswith('\\n') else text + '\\n')
 ''')
-        fake.chmod(0o755)
-        formatter = str(Path(os.environ.get('HIRSEL_TEST_CASE_FORMATTER', str(fake))).resolve())
+        printer.chmod(0o755)
+        self.projections = self.write('fixture-projections.json', '{}')
+        formatter = str(Path(os.environ.get('HIRSEL_TEST_CASE_FORMATTER', '/bin/false')).resolve())
         self.formatter_log = self.root / '.buck2/formatter-invocations.jsonl'
         wrapper = self.write('.buck2/bin/case-formatter', f'''#!/usr/bin/env python3
 import json, os, sys
@@ -71,7 +73,7 @@ import json, os, sys
 with open({str(self.buck_log)!r}, 'a') as log:
     log.write(json.dumps(sys.argv[1:]) + '\\n')
 if '--show-json-output' in sys.argv:
-    artifacts = {{'{ci_gates.SYNTAX}': {str(wrapper)!r}, '{ci_gates.COMPILER}': {str(compiler)!r},
+    artifacts = {{'{ci_gates.COMPILER}': {str(compiler)!r},
                   '{ci_gates.RUNTIME_PIC}': 'fixture-runtime.a'}}
     target = sys.argv[-1]
     print(json.dumps({{target: artifacts[target]}}))
@@ -134,6 +136,17 @@ sys.exit(index.read_text() != 'current')
         for module in (fmt, lint, ci_gates, format_cases):
             patches.enter_context(patch.object(module, 'ROOT', self.root))
         patches.enter_context(patch.object(ci_gates, 'BUCK2', buck))
+
+        @contextmanager
+        def fixture_printer(root, output=None):
+            yield printer, 'fixture-pin'
+
+        @contextmanager
+        def fixture_projection():
+            yield lambda manifest, data=None: format_cases.hcfg.projected(
+                self.root / manifest, projections=self.projections, input_bytes=data)
+        patches.enter_context(patch.object(format_printer, 'development_printer', fixture_printer))
+        patches.enter_context(patch.object(format_cases, 'development_projection', fixture_projection))
         patches.enter_context(patch.dict(sys.modules, {'settings_reference': SimpleNamespace(
             DECLARATIONS=(), operator_inputs=lambda: ['docs/operator-settings.md'])}))
 
@@ -171,8 +184,11 @@ sys.exit(index.read_text() != 'current')
     def formatter_invocations(self):
         return self.log_rows(self.formatter_log)
 
-    def formatter_invocations_with(self, path):
-        return [args for args in self.formatter_invocations() if path in args]
+    def printer_calls(self):
+        return self.log_rows(self.printer_log)
+
+    def printer_calls_with(self, text):
+        return [args for args in self.printer_calls() if args[-1] == text]
 
     def log_rows(self, path):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -193,7 +209,7 @@ class ChangedCases(Fixture):
         self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         self.write('core/front/cases/case.hirsel', 'fn g() -> u64 {\n    1\n}\n')
         self.assertEqual(self.run_ci('--cases'), 0)
-        self.assertEqual(self.formatter_invocations(), [['--check', 'core/front/cases/case.hirsel']])
+        self.assertEqual(self.printer_calls(), [['source', 'fn g() -> u64 {\n    1\n}\n']])
         self.assertEqual(legacy.read_text(), 'fn old(){1}')
         status, output = self.run_ci_result('--full-tree', '--cases')
         self.assertEqual(status, 1, output)
@@ -215,13 +231,15 @@ class ChangedCases(Fixture):
         for file in ['core/front/cases/reports/old.hirsel', 'stdlib/std@1/string.hir',
                      'native-tests/library/format-fixture.hirsel']:
             self.write(file, 'fn old(){1}')
-        self.assertEqual(list(ci_gates.case_modes(Changes(self.root).paths)), [
-            'core/front/cases/branch.hirsel', 'core/front/cases/case.hirsel',
-            'core/front/cases/staged.hirsel', 'core/front/cases/untracked.hirsel'])
+        self.assertEqual(self.run_ci('--cases'), 1)
+        self.assertCountEqual(self.printer_calls(), [['source', f'fn f(){{{n}}}'] for n in range(1, 5)])
 
     def test_no_changed_cases_do_not_build_a_formatter(self):
-        self.assertEqual(self.run_ci('--cases'), 0)
-        self.assertEqual(self.formatter_invocations(), [])
+        with patch.object(format_printer, 'run_cases') as run_cases:
+            self.assertEqual(self.run_ci('--cases'), 0)
+            (self.root / 'core/front/cases/deleted.hirsel').unlink()
+            self.assertEqual(self.run_ci('--cases'), 0)
+        run_cases.assert_not_called()
 
     def test_stale_std_index_fails_without_changing_it(self):
         index = self.write('core/std/API-INDEX.md', 'stale')
@@ -300,14 +318,14 @@ if __name__ == '__main__':
         status, output = self.run_ci_result('--cases')
         self.assertEqual(status, 1)
         self.assertIn(path, output)
-        self.assertTrue(any('--signatures' not in args for args in self.formatter_invocations_with(path)))
+        self.assertEqual(self.printer_calls_with('fn f(){1}'), [['source', 'fn f(){1}']])
 
     def test_modified_program_refusal_fixture_is_skipped(self):
         path = 'core/programs/store/refusal.hirsel'
         self.write(path, '// expect: refuse LANG-5 at 2:7\nfn f(\n')
         status, _output = self.run_ci_result('--cases')
         self.assertEqual(status, 0)
-        self.assertEqual(self.formatter_invocations_with(path), [])
+        self.assertEqual(self.printer_calls(), [])
 
     def test_foreign_source_reaches_the_restrictive_foreign_parser(self):
         path = 'core/programs/ffi_laws/native.hirsel'
@@ -325,40 +343,30 @@ if __name__ == '__main__':
             'sources': [('native.hirsel', 'native')],
             'foreign': {'case': 'Some', 'fields': [[('native', {})]]},
         }}
-        key = ci_gates.hcfg.projection_key('--auto', manifest.read_bytes())
-        self.write(ci_gates.hcfg.PROJECTIONS, json.dumps({
+        key = format_cases.hcfg.projection_key('--auto', manifest.read_bytes())
+        self.write('fixture-projections.json', json.dumps({
             key: {'status': 0, 'stdout': json.dumps(projection), 'stderr': ''},
         }))
         self.write(path, 'pub fn f(x: u64) -> u64\n')
         status, output = self.run_ci_result('--cases')
         self.assertEqual(status, 0, output)
-        self.assertEqual(self.formatter_invocations_with(path), [['--check', '--foreign', path]])
-
-        if 'HIRSEL_TEST_CASE_FORMATTER' in os.environ:
-            # This is canonical and legal in Signatures, but Foreign forbids function bodies.
-            self.write(path, 'pub fn f(x: u64) -> u64 {\n    x\n}\n')
-            self.assertEqual(self.run_ci('--cases'), 1)
+        self.assertEqual(self.printer_calls_with('pub fn f(x: u64) -> u64\n'), [['foreign', 'pub fn f(x: u64) -> u64\n']])
 
     def test_all_modes_are_dispatched_from_their_actual_file_roles(self):
         cases = {
             'core/core/int.hirsel': ('signatures', 'pub fn f(x: u64) -> u64\n'),
-            'core/core/tests/int.hirsel': ('source', 'fn f() {}\n'),
-            'core/std/int.hirsel': ('source', 'fn f() {}\n'),
-            'core/programs/m1/files/main.hirsel': ('source', 'fn f() {}\n'),
-            'core/langarena/sort.hirsel': ('source', 'fn f() {}\n'),
+            'core/core/tests/int.hirsel': ('source', 'fn a() {}\n'),
+            'core/std/int.hirsel': ('source', 'fn b() {}\n'),
+            'core/programs/m1/files/main.hirsel': ('source', 'fn c() {}\n'),
+            'core/langarena/sort.hirsel': ('source', 'fn d() {}\n'),
             'deploy/example.hcfg': ('data', 'settings.Config(\n    enabled: true,\n)\n'),
         }
         for path, (_, source) in cases.items():
             self.write(path, source)
-        self.assertEqual(ci_gates.case_modes(Changes(self.root).paths), {path: mode for path, (mode, _) in cases.items()})
         status, output = self.run_ci_result('--cases')
         self.assertEqual(status, 0, output)
-        expected = [
-            ['--check', '--signatures', 'core/core/int.hirsel'],
-            ['--check', *sorted(path for path, (mode, _) in cases.items() if mode == 'source')],
-            ['--check', '--data', 'deploy/example.hcfg'],
-        ]
-        self.assertEqual(self.formatter_invocations(), expected)
+        self.assertCountEqual(self.printer_calls(), [
+            [source] if mode == 'data' else [mode, source] for mode, source in cases.values()])
 
 
 class NoticeRecords(Fixture):
@@ -547,7 +555,6 @@ if 'operator' in sys.argv and '--check' in sys.argv:
              'root//:native-host-release-archives'],
             ['build', '--show-json-output', ci_gates.COMPILER],
             ['build', '--show-json-output', ci_gates.RUNTIME_PIC],
-            ['build', '--show-json-output', ci_gates.SYNTAX],
         ])
 
     def test_explicit_heavy_gate_propagates_buck_failure(self):

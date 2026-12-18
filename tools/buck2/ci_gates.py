@@ -10,12 +10,11 @@ import subprocess
 import sys
 import tempfile
 
-from gate_paths import Changes, ROOT, under, workspace_paths
+from gate_paths import Changes, ROOT, under
 
 sys.path.insert(0, str(ROOT / 'tools'))
 from check_ci_reach import check as check_ci_reach
-import format_cases
-from lib import hcfg
+import format_printer
 
 
 DARWIN_IMPORT_LAW = 'root//:hirsel-core-rt-archives-darwin-import-law'
@@ -23,7 +22,6 @@ DARWIN_IMPORT_LAW = 'root//:hirsel-core-rt-archives-darwin-import-law'
 
 OPENAT2_SUITE = 'root//:core-driver-static-pie-openat2'
 COMPILER = 'root//:hirsel-cli-bin-hirsel'
-SYNTAX = 'root//:hirsel-core-syntax-bin-hirsel-core-syntax'
 RUNTIME_PIC = 'root//:core-driver-runtime-pic'
 
 
@@ -42,17 +40,6 @@ CI_REACH_ROOTS = ('.github', 'tools/ci', 'tools/tests', 'proofs', 'tools/toolcha
 
 
 BUCK2 = ROOT / '.buck2/bin/buck2'
-
-
-def config_projection(path, schema='--auto'):
-    return hcfg.projected(ROOT / path, schema, projections=hcfg.projection_path(ROOT))
-
-
-def case_modes(paths):
-    """Select changed cases or the full tracked case set, with modes resolved before checking."""
-    present = [p for p in paths if (ROOT / p).is_file() and not (ROOT / p).is_symlink()]
-    return format_cases.checked(present, lambda path: (ROOT / path).read_bytes(), config_projection,
-                                [p for p in workspace_paths(ROOT) if (ROOT / p).is_file()])
 
 
 def build_executable(target):
@@ -94,17 +81,13 @@ def check_settings_reference(launch, operator, build=build_executable):
         return subprocess.run(command, cwd=ROOT, env=env).returncode
 
 
-def check_cases(cases):
-    if not cases:
+def check_cases(paths, full_tree):
+    """Check changed cases, or every tracked case, with Direct without rewriting them."""
+    present = [p for p in paths if p.endswith(format_printer.format_cases.SUFFIXES)
+               and (ROOT / p).is_file() and not (ROOT / p).is_symlink()]
+    if not full_tree and not present:
         return 0
-    executable = build_executable(SYNTAX)
-    status = 0
-    for mode in ('foreign', 'signatures', 'source', 'data'):
-        selected = [path for path, effective_mode in cases.items() if effective_mode == mode]
-        if selected:
-            flags = [] if mode == 'source' else [f'--{mode}']
-            status = subprocess.run([str(executable), '--check', *flags, *selected], cwd=ROOT).returncode or status
-    return status
+    return format_printer.run_cases(ROOT, [] if full_tree else [str(ROOT / p) for p in present], write=False)
 
 
 def settings_selection(paths):
@@ -181,7 +164,7 @@ def main(argv=None):
             ('settings', launch or operator, lambda: check_settings_reference(launch, operator, build)),
             ('compiler-metadata', 'compiler-metadata' in selected, lambda: check_compiler_metadata(build)),
             ('cases', 'cases' in selected and (args.full_tree or any(p.endswith(('.hirsel', '.hcfg')) for p in paths)),
-             lambda: check_cases(case_modes(workspace_paths(ROOT) if args.full_tree else paths))),
+             lambda: check_cases(paths, args.full_tree)),
         )
         for name, enabled, check in checks:
             if enabled:

@@ -10,7 +10,7 @@ from registered_shell import expect
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import format_cases
-from format_printer import declared_printer
+from format_printer import development_printer
 
 
 def compare(program, oracle, path, mode, invalid=False):
@@ -144,9 +144,6 @@ def check(program, oracle, work, edits, sources):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--producer-state", type=Path, required=True,
-                        help="Declared Direct producer state from tools/compiler_cycle/declared.py")
-    parser.add_argument("--producer-sha256", required=True, help="Independent pin of the producer binding")
     parser.add_argument("oracle")
     parser.add_argument("edits", nargs="+", type=Path)
     parser.add_argument("--config-projections", type=Path, required=True,
@@ -158,8 +155,7 @@ if __name__ == "__main__":
         with format_cases.declared_projection(args.config_projections, args.config_projections_sha256) as project:
             sources = list(source_files(project))
         with tempfile.TemporaryDirectory(dir=args.output.parent if args.output else None) as directory:
-            with declared_printer(format_cases.ROOT, args.producer_state.absolute(), args.producer_sha256,
-                                  output=args.output) as (printer, pin):
+            with development_printer(format_cases.ROOT, output=args.output) as (printer, pin):
                 check(printer, args.oracle, Path(directory), args.edits, sources)
         if args.output:
             print(f"Printer pin {pin}")

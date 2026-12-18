@@ -40,27 +40,19 @@ and compares syntax paths, token spellings and comment ownership.
 prints located rule diagnostics and exits unsuccessfully without formatted output.
 Pass `--foreign`, `--signatures`, or `--data` to select the parser. Source is the default.
 
-`format_paths(inputs, FormatAction::{Check, Write})` takes `(PathBuf, ParseMode)`
-inputs. A file input is a source; a directory input contributes every `.hirsel` file
-below it, recursively, skipping `.git` directories and directory symlinks. It returns
-`FormatReport { files, differing, refused }`
-in sorted path order. A `FormatRefusal` contains its path, syntax diagnostics and
-optional resource refusal. Check never writes. Write prepares every input first and
-writes nothing when any source refuses, an equivalence check fails or a read fails. A write-time I/O failure is
-returned as an error and may leave earlier files formatted.
+The internal binary supplies independent syntax checks of an original and both Direct passes
+through `--audit-original` and `--audit-rendered`. Its single-file stdout mode supplies the byte
+differential. It neither checks nor writes files.
 
-The internal binary accepts `--check FILE...` with any one parse mode. It prints
-differing paths and fails on differences or refusals. The public CLI calls the
-library directly to write.
-
-`tools/buck2/ci_gates.py --cases` checks changed cases in the covered source roots and package
-Foreign modules, plus HCFG files. Full mode also checks unchanged tracked cases.
-Refusal, gap and resource fixtures retain their original bytes for coordinate checks.
-
-Without Buck, `tools/format_printer.py check|write [FILE...]` lays out the Direct printer with the
-declared producer state from `tools/compiler_cycle/declared.py` and selects the same cases from the
-pinned corpus projections. Check prints differing paths. Write prepares every case first and writes
-nothing when any case refuses. Both refuse a producer binding whose pin or compiled sources differ.
+`tools/format_printer.py check|write [FILE...]` formats cases with the Direct printer, without Buck.
+It lays the printer out with the shared development producer
+(`tools/compiler_cycle/development.py`) and selects cases from corpus projections that the
+development config exporter derives from this checkout. With no files it covers every selected case.
+Check prints differing paths and fails on differences or refusals. Write prepares every case first
+and writes nothing when any case refuses. `tools/buck2/ci_gates.py --cases` runs the same check on
+changed cases in the covered source roots and package Foreign modules, plus HCFG files. Full mode
+also checks unchanged tracked cases. Refusal, gap and resource fixtures keep their original bytes
+for coordinate checks.
 
 Build `//:hirsel-core-syntax-bin-hirsel-core-syntax` with Buck2 for the syntax oracle. The formatter
 differential lays out the same printer and keeps it with `--output`. Keep the printed pin separately
@@ -68,10 +60,7 @@ for the audit. It covers the executable, the ordered source units, the entry and
 
 ```sh
 python3 tools/self-hosting/config_export.py corpus --binding BINDING --binding-sha256 BINDING_SHA --output PROJECTIONS
-python3 tools/format_printer.py check --producer-state STATE --producer-sha256 BINDING_PIN \
-    --config-projections PROJECTIONS --config-projections-sha256 PROJECTIONS_SHA
 python3 tools/self-hosting/format_laws.py ORACLE EDIT.hcfg --output PRINTER \
-    --producer-state STATE --producer-sha256 BINDING_PIN \
     --config-projections PROJECTIONS --config-projections-sha256 PROJECTIONS_SHA
 python3 tools/fmt_corpus.py REVISION --formatter ORACLE --printer PRINTER --printer-pin PIN --output REPORT.json \
     --config-projections PROJECTIONS --config-projections-sha256 PROJECTIONS_SHA

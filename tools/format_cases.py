@@ -51,6 +51,25 @@ def declared_projection(path, sha256):
         yield project
 
 
+@contextmanager
+def development_projection():
+    """Project the corpus with the exporter the shared development producer builds from this checkout."""
+    sys.path.insert(0, str(ROOT / 'tools/self-hosting'))
+    import config_export
+
+    with tempfile.TemporaryDirectory(prefix='hirsel-corpus-') as scratch:
+        work = Path(scratch).resolve()
+        try:
+            config_export.build_development(work / 'exporter')
+            binding = work / 'exporter/binding.json'
+            digest, _ = config_export.project_corpus(binding, hashlib.sha256(binding.read_bytes()).hexdigest(),
+                                                     work / 'projections.json', root=ROOT)
+        except config_export.bootstrap.Refused as error:
+            raise ValueError(f'config projections: {error}') from error
+        with declared_projection(work / 'projections.json', digest) as project:
+            yield project
+
+
 def declared_foreign_sources(manifests, project):
     """Every source file its package manifest declares as a foreign module."""
     foreign = set()
