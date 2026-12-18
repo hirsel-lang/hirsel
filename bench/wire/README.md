@@ -122,7 +122,13 @@ session must complete the same snapshot. The output records the reached
 population if an admission limit prevents the requested sample.
 
 `wire-load codec` reads one binary Frame from stdin and writes its strict
-re-encoding to stdout for the third-codec differential driver.
+re-encoding to stdout for the third-codec differential driver. `wire-load` is
+built from Hirsel (`bench/wire/load/main.hirsel`) via `bench/wire/build.py`
+and invoked through `bench/wire/load_driver.py` (which routes `run`/`echo`
+through `bench/sampling/launch.py:wire` for `/proc/self/stat` ticks and reads
+`/proc/<pid>` snapshots at `MEM_PHASE` barriers for memory modes). The original
+Rust `bench/wire/load/{main,mod}.rs` sources are frozen at `1163d25e` in
+`control.json`.
 
 The Rust convergence driver uses seeded overlapping bits, including the six
 specified boundary bits, and reconnects every client once after sending a Call.

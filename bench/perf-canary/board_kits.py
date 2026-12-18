@@ -90,6 +90,7 @@ def vendor(rust, inputs):
 def checkbox_kit(kit, work, source, artifacts, cargo, inputs):
     sys.path.insert(0, str(source))
     from bench.wire.control import stage_control
+    from bench.wire.build import build_wire_load
     from checkbox_perf import prepare
     from measurement_artifacts import sha256
 
@@ -102,8 +103,11 @@ def checkbox_kit(kit, work, source, artifacts, cargo, inputs):
     vendor(rust, inputs)
     target = work / "wire-target"
     subprocess.run([cargo, "build", "--offline", "--release", "--locked", "--target-dir", target, "-j2",
-                    "--bin", "wire-reference", "--bin", "wire-load"], cwd=rust, check=True)
-    for path in (executable, wants, target / "release/wire-reference", target / "release/wire-load"):
+                    "--bin", "wire-reference"], cwd=rust, check=True)
+    build_wire_load(kit / "wire-load", inputs / "wire-control", work / "wire-load-stage",
+                    compiler=artifacts["compiler"], runtime=artifacts["runtime"],
+                    libraries=libraries, store=work / "wire-load-store")
+    for path in (executable, wants, target / "release/wire-reference"):
         shutil.copy2(path, kit / path.name)
     images = {"hirsel": "checkbox", "rust": "wire-reference"}
     pins = {engine: sha256(kit / image) for engine, image in images.items()}

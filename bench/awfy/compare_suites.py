@@ -269,12 +269,17 @@ def prepare_checkbox(out, artifacts, env, *, rust_control, wire_tools=None, jobs
     out.mkdir()
     if wire_tools is None:
         from bench.wire.control import stage_control
+        from bench.wire.build import build_wire_load
         target = out / "wire-target"
         with tempfile.TemporaryDirectory(dir=out) as tmp:
             rust = stage_control(rust_control, Path(tmp) / "wire-source")
-            run(cargo("build", "--release", "--locked", "--offline", f"-j{jobs}", "--target-dir", target),
+            run(cargo("build", "--release", "--locked", "--offline", "--bin", "wire-reference",
+                      f"-j{jobs}", "--target-dir", target),
                 cwd=rust, env=cargo_scope(env))
         wire_tools = target / "release"
+        build_wire_load(wire_tools / "wire-load", rust_control, out / "wire-load-stage",
+                        compiler=artifacts["compiler"], runtime=artifacts["runtime"],
+                        store=out / "wire-load-store")
     with socket.socket() as spare:
         spare.bind(("127.0.0.1", 0))
         port = spare.getsockname()[1]
@@ -312,13 +317,13 @@ def checkbox_rows(board, out, prepared, server_cpu, loader_cpu):
                     command, address, directory, env, server_cpu,
                     executable.parent if side == "hirsel" else ROOT,
                 ) as pid:
+                    from bench.wire.load_driver import run_wire_load
                     idle_rss = process_rss_bytes(pid) if metric == "server_rss_bytes" else None
-                    load_command = [tools / "wire-load", mode, "--url", f"ws://{address}/hirsel",
-                                    "--wants", wants, "--clients", str(clients)]
-                    load_command += ["--toggles", str(toggles), "--pace", "1000"] if mode == "converge" else ["--server-pid", str(pid)]
+                    load_args = ["--url", f"ws://{address}/hirsel", "--wants", wants, "--clients", str(clients)]
+                    load_args += ["--toggles", str(toggles), "--pace", "1000"] if mode == "converge" else ["--server-pid", str(pid)]
                     started = time.monotonic()
-                    result = subprocess.run(["taskset", "-c", str(loader_cpu), CAP, *load_command], env=env,
-                                            capture_output=True, text=True)
+                    result = run_wire_load(tools / "wire-load", mode, load_args,
+                                           prefix=("taskset", "-c", str(loader_cpu), CAP), env=env, text=True)
                     (directory / "client.log").write_text(result.stdout + result.stderr)
                     seconds = time.monotonic() - started
                 if mode == "converge":

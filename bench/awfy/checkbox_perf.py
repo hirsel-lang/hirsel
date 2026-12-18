@@ -87,15 +87,18 @@ def run(row, engine, out, host, assets, reserved_cpus):
     with smt_activity(siblings, f"{mode}/{engine}") as busy, private_server(
         command, address, directory, env, server_cpu, work,
     ) as pid:
-        load = ["taskset", "-c", str(loader_cpu), CAP, loader, mode, "--url", f"ws://{address}/hirsel",
-                "--wants", wants, "--clients", str(SESSIONS)]
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from bench.wire.load_driver import run_wire_load
+        load_args = ["--url", f"ws://{address}/hirsel", "--wants", wants, "--clients", str(SESSIONS)]
         if mode == "converge":
-            load += ["--toggles", "200", "--pace", "1000"]
+            load_args += ["--toggles", "200", "--pace", "1000"]
         else:
-            load += ["--server-pid", str(pid), "--server-snapshots", directory / "snapshots"]
+            load_args += ["--server-pid", str(pid), "--server-snapshots", directory / "snapshots"]
         start = time.monotonic()
         started_at = utc_now()
-        result = subprocess.run(load, env=env, capture_output=True, text=True)
+        result = run_wire_load(loader, mode, load_args,
+                               prefix=("taskset", "-c", str(loader_cpu), CAP), env=env, text=True)
         measured_at = utc_now()
         seconds = time.monotonic() - start
         (directory / "client.log").write_text(result.stdout + result.stderr)

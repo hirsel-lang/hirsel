@@ -31,7 +31,7 @@ def stage_control(root, directory):
         path = directory / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
-    for name in ("bench/wire/load/main.rs", "bench/wire/load/mod.rs", "core/programs/runner/frame-vectors.json"):
+    for name in ("core/programs/runner/frame-vectors.json",):
         path = directory / name
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, path)

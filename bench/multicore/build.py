@@ -278,18 +278,19 @@ def build_hirsel(out, compiler, runtime, engine, s0=False, regimes=False, *,
 def build_wire(out, *, control, prefix=(ROOT / "tools/capped",), jobs=2, target=None):
     sys.path.insert(0, str(ROOT))
     from bench.wire.control import stage_control
+    from bench.wire.build import build_wire_load
 
     env = os.environ | {"HIRSEL_MEMORY_LIMIT": "2G", "HIRSEL_JOBS": str(jobs)}
     with tempfile.TemporaryDirectory() as work:
         crate = stage_control(control, Path(work) / "wire-source")
         run([*prefix, "rustup", "run", "1.99.0", "cargo", "build", f"-j{jobs}",
-             "--release", "--offline", "--locked", "--bins",
+             "--release", "--offline", "--locked", "--bin", "wire-reference",
              "--manifest-path", crate / "Cargo.toml", "--target-dir", target or out / "wire"], env=env)
+    binaries = out / "wire/release"
+    binaries.mkdir(parents=True, exist_ok=True)
     if target is not None:
-        binaries = out / "wire/release"
-        binaries.mkdir(parents=True, exist_ok=True)
-        for name in ("wire-reference", "wire-load"):
-            shutil.copy2(target / "release" / name, binaries / name)
+        shutil.copy2(target / "release/wire-reference", binaries / "wire-reference")
+    build_wire_load(binaries / "wire-load", control, out / "wire/load-stage")
 
 
 def build_checkbox(out, compiler, runtime, *, prefix=(ROOT / "tools/capped",), jobs=2, wire=True, control=None):

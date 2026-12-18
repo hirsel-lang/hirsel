@@ -12,7 +12,7 @@ PACKAGE = 'hirsel.ai/sampling@1'
 TARGET = 'x86_64-unknown-linux-gnu'
 
 
-def stage(out, main, compiler, runtime, installed=False, cc=None, ar=None, with_std=False, lock=None):
+def stage(out, main, compiler, runtime, installed=False, cc=None, ar=None, with_std=False, lock=None, deps=(), min_hirsel=None):
     package = out / 'generator'
     package.mkdir(parents=True)
     for src, dst in (('native.in', 'native.hirsel'), ('samples.hirsel', 'samples.hirsel')):
@@ -23,10 +23,15 @@ def stage(out, main, compiler, runtime, installed=False, cc=None, ar=None, with_
     manifest = package / 'hirsel.hcfg'
     archive = package / 'libsample.a'
     template = (HERE / 'package.in').read_text()
+    if min_hirsel is not None:
+        template = template.replace('min_hirsel: "0.4.4",', f'min_hirsel: "{min_hirsel}",', 1)
+    dep_list = list(deps)
     if with_std:
+        dep_list.insert(0, '("std", Toolchain(package: "std", major: 1, authority: []))')
+    if dep_list:
         template = template.replace(
             'dependencies: [],',
-            'dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],',
+            'dependencies: [' + ', '.join(dep_list) + '],',
             1,
         )
     manifest.write_text(template.replace('DIGEST', '0' * 64))
@@ -57,6 +62,9 @@ if __name__ == '__main__':
     parser.add_argument('--cc', type=Path, default=None)
     parser.add_argument('--ar', type=Path, default=None)
     parser.add_argument('--lock', type=Path, default=None)
+    parser.add_argument('--dep', action='append', default=[])
+    parser.add_argument('--min-hirsel', default=None)
     args = parser.parse_args()
     stage(args.out, args.main, args.compiler, args.runtime, args.installed,
-          cc=args.cc, ar=args.ar, with_std=args.with_std, lock=args.lock)
+          cc=args.cc, ar=args.ar, with_std=args.with_std, lock=args.lock, deps=args.dep,
+          min_hirsel=args.min_hirsel)

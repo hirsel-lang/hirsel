@@ -372,8 +372,6 @@ def hirsel_test_sources(manifest, root):
 
 def standalone_rust_roots(root, files):
     """The nested benchmark and corpus workspaces have their own Cargo runners."""
-    if root / 'bench/wire/control.py' in files:
-        yield root / 'bench/wire/load/mod.rs'
     for manifest in sorted(files):
         directory = manifest.parent
         if manifest.name != 'Cargo.toml' or not directory.is_relative_to(root / 'core/twins'):

@@ -464,7 +464,8 @@ def observe_service(bins, directory, case, language, cpus, load_cpus, size, roun
                       "--wants", board / "wants.bin", "--n-place", "1048576",
                       "--wal", directory / "checkbox.wal"]
         load = [bins / "wire/release/wire-load", "converge", "--url", f"ws://{listen}/hirsel",
-                "--wants", board / "wants.bin", "--clients", work.units, "--toggles", size, "--pace", "1000"]
+                "--wants-hex", (board / "wants.bin").read_bytes().hex(), "--clients", work.units,
+                "--toggles", size, "--pace", "1000"]
     else:
         port = 0
         server = regimes.command(bins, "socket_server", language, width, size, rounds, port, work.connections)

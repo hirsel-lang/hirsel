@@ -46,9 +46,13 @@ def sample(work, output, snapshots, prepared, mode, clients, server_cpu, loader_
     output.mkdir()
     try:
         with private_server(command, address, output, env, server_cpu, executable.parent) as pid:
-            load = [tools / "wire-load", mode, "--url", f"ws://{address}/hirsel", "--wants", wants,
-                    "--clients", str(clients), "--server-pid", str(pid), "--server-snapshots", snapshots]
-            result = subprocess.run(["taskset", "-c", str(loader_cpu), CAP, *load], env=env, capture_output=True)
+            if str(build.ROOT) not in sys.path:
+                sys.path.insert(0, str(build.ROOT))
+            from bench.wire.load_driver import run_wire_load
+            load_args = ["--url", f"ws://{address}/hirsel", "--wants", wants,
+                         "--clients", str(clients), "--server-pid", str(pid), "--server-snapshots", snapshots]
+            result = run_wire_load(tools / "wire-load", mode, load_args,
+                                   prefix=("taskset", "-c", str(loader_cpu), CAP), env=env, text=False)
             (output / "client.stdout").write_bytes(result.stdout)
             (output / "client.stderr").write_bytes(result.stderr)
         row = receipt.read(output / "client.stdout")

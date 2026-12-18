@@ -147,7 +147,7 @@ def python_gates(out, reads, root):
                             visibility=["//bench/perf-canary:"],
                             srcs=bench_sources(
                                 globs=[
-                                    "bench/awfy/**", "bench/core-std/**", "bench/cross-place/**", "bench/structures/**", "bench/wire/**", "core/langarena/**",
+                                    "bench/awfy/**", "bench/core-std/**", "bench/cross-place/**", "bench/sampling/**", "bench/structures/**", "bench/wire/**", "core/langarena/**",
                                     "core/tools/*.py", "core/programs/checkbox/**", "core/programs/checkbox_rules/*",
                                     "core/programs/wasm_numbers/*", "core/programs/store/*.hirsel",
                                     "core/programs/store/refusals/*.hirsel", "core/programs/claim_rule/*.hirsel",
@@ -158,7 +158,7 @@ def python_gates(out, reads, root):
                                 ],
                                 excludes=["crates/hirsel-sdk/client/node_modules/**"],
                                 extras=[
-                                    "bench/http/controls.py",
+                                    "bench/http/controls.py", "bench/units/build.py",
                                     "tools/capped", "tools/loopback_peer.py", "tools/perf_producer.py", "tools/perf_sr.py",
                                     "tools/perf_core_lease.py", "tools/tests/library_root.py", "tools/tests/wire_process.py",
                                 ],
@@ -262,6 +262,7 @@ def python_gates(out, reads, root):
             "measurement_artifacts", "scratch_xdg", "std_contracts", "std_native", "timing_shield")]
         + ["bench/core-std/core_std_bench.py", "bench/core-std/corpora.py", "bench/core-std/cases.json",
            "bench/cross-place/cross_place_bench.py", "bench/structures/structures_bench.py",
+           "bench/wire/load_driver.py", "bench/sampling/launch.py",
            "tools/perf_board/controller.py", "tools/perf_board/flows.py", "tools/perf_board/nightly.py",
            "tools/perf_board/incremental.py", "tools/perf_board/shadow.py", "tools/perf_board/shadow_evidence.py",
            tools_lib_map["tools/lib/hashutil.py"],
