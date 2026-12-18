@@ -1,142 +1,272 @@
 #!/usr/bin/env python3
-"""Execute core/front/runtime C and CLI oracles on a declared target."""
+"""Build and run whole-program native fixtures through the CLI on a declared backend and target.
+
+Each fixture in core/front/runtime, and each case in core/front/cases/body that opts in, declares its
+build and its observable result in `// program:` lines:
+
+    // program: run                      opt in (cases/body only need this line when no other applies)
+    // program: limit 380                build.root_limit (default 1 MiB)
+    // program: instances 64             build.native.instance_limit (default: the CLI's)
+    // program: grant Stdout Tasks       exact grants
+    // program: dir                      grant an empty Dir that must stay empty
+    // program: dir-input "hello"        grant a Dir holding `input` with these bytes, unchanged after
+    // program: argv ["a", ""]           process arguments
+    // program: exit 101                 expected exit status (default 0)
+    // program: stdout "out"             exact stdout (default empty); likewise stderr
+    // program: stderr-prefix "Bounds"   stderr diagnostic prefix in place of exact stderr
+    // program: stdout-lines {"a": 2}    stdout is exactly these whole lines, in any order
+    // program: close stdout             run with stdout (or stderr) a closed peer
+    // program: stdout-read "x"          read these bytes from a stream stdout, then close it
+    // program: repeat PAYLOAD "x" 4     substitute the token by the byte string repeated N times
+    // program: core add                 core/front/runtime/core/<name>/<module>.hirsel are new core modules
+    // program: core replace             ... or is the whole core package
+    // program: also-release llvm        on that backend also build and run the release profile
+"""
 import argparse
 import json
 import os
 from pathlib import Path
+import re
+import socket
 import subprocess
 import tempfile
+import threading
 
 from case_progress import Case
 
 ROOT = Path(__file__).resolve().parents[2]
-NAMES = ['args-empty', 'args-len', 'args-print', 'args-returned-views', 'args-values',
-         'clocks', 'host-close-cancel', 'host-read', 'host-wait-cancel', 'host', 'host-rename-sleep', 'sleep-peer', 'sleep-cancel', 'parent-failure',
-         'mkdtemp-bounds', 'mkdtemp', 'stderr-cancel', 'stderr-closed', 'stderr-line', 'stdout-cancel',
-         'stdout-closed', 'stdout-line', 'stdout-line-alloc', 'stdout-line-tasks', 'streams',
-         'string-growth-refusal', 'string-growth', 'string-shorten']
+# Fixtures still driven by crates/hirsel-driver-tests/tests/native/operations.rs.
+RUST_OWNED = {'generic-arc-boxed-refusal', 'generic-arc-unwrap', 'generic-box-record-refusal',
+              'generic-box-resource-refusal', 'generic-box-string', 'generic-box-unit',
+              'generic-channel-count-refusal', 'generic-channel-record-refusal',
+              'generic-channel-resource-refusal', 'generic-channel-transfer-record',
+              'generic-channel-transfer-resource', 'generic-channel-unit', 'generic-rc-boxed-refusal',
+              'generic-rc-unwrap', 'generic-task-spawn-join', 'generic-task-spawn-refusal',
+              'generic-view-payload', 'map-update-drop', 'region-recursive-json'}
 
 
-def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=None, only=None, report=None, backend="llvm", optimize=True):
-    paths = {p.stem: p for p in (root / 'core/front/runtime').glob('*.hirsel')}
-    if set(paths) != set(NAMES):
-        raise ValueError(f'runtime inventory changed: missing {set(NAMES)-set(paths)}, new {set(paths)-set(NAMES)}')
-    names = [name for name in NAMES if only is None or name in only]
+def spec(path):
+    found = dict(limit=1_048_576, instances=None, grants=[], dir=False, dir_input=None, argv=[], exit=0,
+                 stdout=b'', stderr=b'', stderr_prefix=None, stdout_lines=None, close=None,
+                 stdout_read=None, repeat=[], core=None, also_release=None)
+    declared = False
+    for line, text in enumerate(path.read_text().splitlines(), 1):
+        match = re.fullmatch(r'// program: ([a-z-]+)(?: (.*))?', text)
+        if not match:
+            continue
+        declared = True
+        key, value = match.groups()
+        where = f'{path}:{line}'
+        if key == 'run' and value is None:
+            continue
+        if value is None:
+            if key == 'dir':
+                found['dir'] = True
+                continue
+            raise ValueError(f'{where}: {key} needs a value')
+        if key in ('limit', 'instances', 'exit'):
+            found[key] = int(value)
+        elif key == 'grant':
+            found['grants'] += value.split()
+        elif key in ('dir-input', 'stdout', 'stderr', 'stderr-prefix', 'stdout-read'):
+            found[key.replace('-', '_')] = json.loads(value).encode()
+        elif key == 'argv':
+            found['argv'] = json.loads(value)
+        elif key == 'stdout-lines':
+            found['stdout_lines'] = {k.encode(): n for k, n in json.loads(value).items()}
+        elif key == 'close' and value in ('stdout', 'stderr'):
+            found['close'] = value
+        elif key == 'repeat':
+            token, unit, count = re.fullmatch(r'([A-Z_]+) ("[^"]*") (\d+)', value).groups()
+            found['repeat'].append((token, json.loads(unit) * int(count)))
+        elif key == 'core' and value in ('add', 'replace'):
+            found['core'] = value
+        elif key == 'also-release' and value in ('llvm', 'cranelift'):
+            found['also_release'] = value
+        else:
+            raise ValueError(f'{where}: unknown program line {text!r}')
+    return found if declared else None
+
+
+def fixtures(root):
+    runtime = {p.stem: p for p in (root / 'core/front/runtime').glob('*.hirsel')}
+    found = {}
+    for name, path in sorted(runtime.items()):
+        declared = spec(path)
+        if (declared is None) != (name in RUST_OWNED):
+            raise ValueError(f'{path}: every runtime fixture declares // program: lines unless Rust owns it')
+        if declared is not None:
+            found[name] = (path, declared)
+    if missing := RUST_OWNED - set(runtime):
+        raise ValueError(f'Rust-owned fixtures are gone: {sorted(missing)}')
+    for path in sorted((root / 'core/front/cases/body').glob('*.hirsel')):
+        if (declared := spec(path)) is not None:
+            found['body/' + path.stem] = (path, declared)
+    return found
+
+
+def core_sources(root, name, declared):
+    sources = [{'file': str(p.resolve()), 'modules': [p.stem], 'signatures': True}
+               for p in sorted((root / 'core/core').glob('*.hirsel'))]
+    if declared['core'] is None:
+        return sources
+    extra = sorted((root / 'core/front/runtime/core' / name).glob('*.hirsel'))
+    if not extra:
+        raise ValueError(f'{name}: core {declared["core"]} needs core/front/runtime/core/{name}/*.hirsel')
+    if declared['core'] == 'replace':
+        return [{'file': str(p.resolve()), 'modules': [p.stem], 'signatures': True} for p in extra]
+    for part in extra:
+        # Core modules that open work cursors are pinned to their reviewed text, so fixtures add modules
+        # beside them and never edit one.
+        if any(s['modules'] == [part.stem] for s in sources):
+            raise ValueError(f'{name}: core already has a module {part.stem}')
+        sources.append({'file': str(part.resolve()), 'modules': [part.stem], 'signatures': True})
+    return sources
+
+
+def run_program(run_command, scratch, declared, progress):
+    stdout, stderr = subprocess.PIPE, subprocess.PIPE
+    peer = writer = reading = None
+    failure = []
+    if declared['close']:
+        reader, writer = os.pipe()
+        os.close(reader)
+    elif declared['stdout_read'] is not None:
+        peer, child = socket.socketpair()
+        writer = os.dup(child.fileno())
+        child.close()
+
+        def drain():
+            try:
+                want = declared['stdout_read']
+                got = peer.recv(len(want), socket.MSG_WAITALL)
+                if got != want:
+                    failure.append(f'stream stdout read {got!r} != {want!r}')
+            finally:
+                peer.close()
+        reading = threading.Thread(target=drain)
+        reading.start()
+    if writer is not None:
+        if declared['close'] == 'stderr':
+            stderr = writer
+        else:
+            stdout = writer
+    try:
+        result = progress.run(run_command, cwd=scratch, stdout=stdout, stderr=stderr)
+    finally:
+        if writer is not None:
+            os.close(writer)
+        if reading is not None:
+            reading.join()
+    if failure:
+        raise AssertionError(failure[0])
+    return result
+
+
+def check(result, declared):
+    out, err = result.stdout or b'', result.stderr or b''
+    assert result.returncode == declared['exit'], f'exit {result.returncode}, stderr={err!r}'
+    if declared['stdout_lines'] is not None:
+        lines = out.split(b'\n')
+        assert lines[-1:] == [b''], f'stdout {out[-16:]!r} does not end a line'
+        counts = {}
+        for line in lines[:-1]:
+            counts[line] = counts.get(line, 0) + 1
+        assert counts == declared['stdout_lines'], f'stdout lines {dict(list(counts.items())[:4])}'
+    else:
+        assert out == declared['stdout'], f'stdout {out!r} != {declared["stdout"]!r}'
+    if declared['stderr_prefix'] is not None:
+        assert err.startswith(declared['stderr_prefix']), repr(err)
+    else:
+        assert err == declared['stderr'], f'stderr {err!r} != {declared["stderr"]!r}'
+
+
+def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=None, only=None, report=None,
+        backend='llvm', optimize=True):
+    available = fixtures(root)
+    names = [name for name in available if only is None or name in only]
     if not names or only and set(only) - set(names):
         raise ValueError('unknown or empty runtime selection')
     rows = []
     with tempfile.TemporaryDirectory(prefix='hirsel-front-native-') as temporary:
         work = Path(temporary)
         for name in names:
-            scratch = work / name
-            scratch.mkdir()
-            grant = scratch / 'grant'
-            grant.mkdir()
-            if name in ('host-read', 'host-close-cancel', 'host-wait-cancel'):
-                (grant / 'input').write_bytes(b'hello')
-            core = {'name': 'core', 'version': '1'}
-            sources = [{'file': str(p.resolve()), 'modules': [p.stem], 'signatures': True}
-                       for p in sorted((root / 'core/core').glob('*.hirsel'))]
-            if name in ('mkdtemp', 'host-wait-cancel'):
-                string = next(s for s in sources if s['modules'] == ['string'])
-                adapted = scratch / 'string.hirsel'
-                adapted.write_text(Path(string['file']).read_text() + '\npub fn proof_temp_name() -> String { let b:Bytes = list.with_capacity(host.TEMP_NAME_SPARE_BYTES); of_bytes(take b) }\n')
-                string['file'] = str(adapted)
-            inputs = scratch / 'inputs.json'
-            inputs.write_text(json.dumps({'core': core, 'packages': [
-                {'package': core, 'dependencies': [], 'sources': sources},
-                {'package': {'name': 'app', 'version': '1'}, 'dependencies': [core],
-                 'sources': [{'file': str(paths[name]), 'modules': ['main'], 'signatures': False}]}]}))
-            limit = {'args-returned-views': 288, 'string-growth': 344,
-                     'string-growth-refusal': 320, 'string-shorten': 296,
-                     'stdout-line-alloc': 632}.get(name, 1_048_576)
-            sleeping = ('sleep-peer', 'sleep-cancel', 'parent-failure')
-            grants = {
-                'Stdout': ('streams', 'args-print', 'args-returned-views', 'stdout-closed', 'stdout-cancel',
-                           'stdout-line', 'stdout-line-alloc', 'stdout-line-tasks', *sleeping),
-                'Stderr': ('streams', 'stderr-closed', 'stderr-cancel', 'stderr-line'),
-                'Clock': ('clocks', 'host-rename-sleep', *sleeping),
-                'Tasks': ('stdout-cancel', 'stderr-cancel', 'host-close-cancel', 'host-wait-cancel',
-                          'stdout-line-alloc', 'stdout-line-tasks', *sleeping),
-            }
-            binary = scratch / 'program'
-            command = [str(compiler), 'build', '--source-core', '--inputs', str(inputs),
-                       '--entry', 'app@1/main/main', '--backend', backend,
-                       '--runtime', str(runtime), '--store', str(work / 'store'),
-                       '--set', f'build.root_limit={limit}', '--json', '-o', str(binary)]
-            if optimize:
-                command.append('--release')
-            if name.startswith('host') or name in ('mkdtemp', 'mkdtemp-bounds'):
-                command.extend(['--dir', str(grant)])
-            for capability, cases in grants.items():
-                if name in cases:
-                    command.extend(['--grant', capability])
-            if target:
-                command.extend(['--target', target])
-            if cc:
-                command.extend(['--cc', str(cc)])
-            row = dict(case=name, target=target, built=False, ran=False, passed=False, failure=None)
-            try:
-                with Case(name, backend) as progress:
-                    built = progress.run(command, cwd=root, capture_output=True)
-                    product = json.loads(built.stdout)['result'] or {}
-                    if built.returncode or not product.get('accepted') or not product.get('native'):
-                        raise ValueError(f'build exit {built.returncode}: {product}; {built.stderr.decode(errors="replace")}')
-                    row['built'] = True
-                    arguments = {
-                        'args-values': ['word', 'beta', ''],
-                        'args-print': ['alpha', 'beta', ''],
-                        'args-returned-views': ['alpha', 'beta', ''],
-                    }.get(name, [])
-                    run_command = ([str(emulator), '-L', str(sysroot)] if emulator else []) + [str(binary), *arguments]
-                    writer = None
-                    stdout, stderr = subprocess.PIPE, subprocess.PIPE
-                    if name in ('stdout-closed', 'stderr-closed'):
-                        reader, writer = os.pipe()
-                        os.close(reader)
-                        if name == 'stdout-closed':
-                            stdout = writer
-                        else:
-                            stderr = writer
-                    try:
-                        result = progress.run(run_command, cwd=scratch, stdout=stdout, stderr=stderr)
-                    finally:
-                        if writer is not None:
-                            os.close(writer)
-                row['ran'] = True
-                want_stdout = b'alphabeta' if name in ('args-print', 'args-returned-views') else b'out' if name == 'streams' else b'PS' if name == 'sleep-peer' else b'C' if name == 'sleep-cancel' else b'F' if name == 'parent-failure' else b'hi\n' if name == 'stdout-line' else b'abcdefgh\n' if name == 'stdout-line-alloc' else b''
-                want_stderr = b'err' if name == 'streams' else b'hi\n' if name == 'stderr-line' else b''
-                want_exit = 101 if name == 'mkdtemp-bounds' else 0
-                assert result.returncode == want_exit, f'exit {result.returncode}, stderr={result.stderr!r}'
-                if name == 'stdout-line-tasks':
-                    lines = (result.stdout or b'').split(b'\n')
-                    assert lines[-1:] == [b''] and len(lines) == 2001, f'{len(lines) - 1} records'
-                    assert lines[:-1].count(b'aaaa') == 1000 and lines[:-1].count(b'bbbb') == 1000, 'line split'
-                else:
-                    assert (result.stdout or b'') == want_stdout, f'stdout {result.stdout!r} != {want_stdout!r}'
-                if name == 'mkdtemp-bounds':
-                    assert result.stderr.startswith(b'Bounds'), repr(result.stderr)
-                else:
-                    assert (result.stderr or b'') == want_stderr, f'stderr {result.stderr!r} != {want_stderr!r}'
-                if name in ('host-read', 'host-close-cancel', 'host-wait-cancel'):
-                    assert (grant / 'input').read_bytes() == b'hello'
-                elif name.startswith('host') or name in ('mkdtemp', 'mkdtemp-bounds'):
-                    assert not list(grant.iterdir()), 'granted directory has unexpected contents'
-                row['passed'] = True
-            except (OSError, ValueError, AssertionError) as error:
-                row['failure'] = str(error)
-            rows.append(row)
-            print(f'{name}: ' + ('PASS' if row['passed'] else 'FAIL ' + row['failure']), flush=True)
-            if report:
-                report.write_text(json.dumps(rows, indent=2) + '\n')
+            path, declared = available[name]
+            profiles = [optimize]
+            if declared['also_release'] == backend and not optimize:
+                profiles.append(True)
+            for release in profiles:
+                case = name + (' release' if release and not optimize else '')
+                scratch = work / case.replace('/', '-').replace(' ', '-')
+                scratch.mkdir()
+                grant = scratch / 'grant'
+                grant.mkdir()
+                if declared['dir_input'] is not None:
+                    (grant / 'input').write_bytes(declared['dir_input'])
+                row = dict(case=case, target=target, built=False, ran=False, passed=False, failure=None)
+                try:
+                    source = path.read_text()
+                    for token, text in declared['repeat']:
+                        source = source.replace(token, text)
+                    program = scratch / 'main.hirsel'
+                    program.write_text(source)
+                    core = {'name': 'core', 'version': '1'}
+                    inputs = scratch / 'inputs.json'
+                    inputs.write_text(json.dumps({'core': core, 'packages': [
+                        {'package': core, 'dependencies': [], 'sources': core_sources(root, name, declared)},
+                        {'package': {'name': 'app', 'version': '1'}, 'dependencies': [core],
+                         'sources': [{'file': str(program), 'modules': ['main'], 'signatures': False}]}]}))
+                    binary = scratch / 'program'
+                    command = [str(compiler), 'build', '--source-core', '--inputs', str(inputs),
+                               '--entry', 'app@1/main/main', '--backend', backend,
+                               '--runtime', str(runtime), '--store', str(work / 'store'),
+                               '--set', f'build.root_limit={declared["limit"]}', '--json', '-o', str(binary)]
+                    if declared['instances'] is not None:
+                        command += ['--set', f'build.native.instance_limit={declared["instances"]}']
+                    if release:
+                        command.append('--release')
+                    if declared['dir'] or declared['dir_input'] is not None:
+                        command += ['--dir', str(grant)]
+                    for capability in declared['grants']:
+                        command += ['--grant', capability]
+                    if target:
+                        command += ['--target', target]
+                    if cc:
+                        command += ['--cc', str(cc)]
+                    with Case(case, backend) as progress:
+                        built = progress.run(command, cwd=root, capture_output=True)
+                        reply = json.loads(built.stdout)
+                        product = reply['result'] or {}
+                        if built.returncode or not product.get('accepted') or not product.get('native'):
+                            stop = (product.get('reachable') or {}).get('first_stops') or reply.get('error')
+                            raise ValueError(f'build exit {built.returncode}: {stop}; '
+                                             f'{built.stderr.decode(errors="replace")}')
+                        row['built'] = True
+                        run_command = (([str(emulator), '-L', str(sysroot)] if emulator else [])
+                                       + [str(binary), *declared['argv']])
+                        result = run_program(run_command, scratch, declared, progress)
+                    row['ran'] = True
+                    check(result, declared)
+                    if declared['dir_input'] is not None:
+                        assert (grant / 'input').read_bytes() == declared['dir_input'], 'granted input changed'
+                    else:
+                        assert not list(grant.iterdir()), 'granted directory has unexpected contents'
+                    row['passed'] = True
+                except (OSError, ValueError, AssertionError) as error:
+                    row['failure'] = str(error)
+                rows.append(row)
+                print(f'{case}: ' + ('PASS' if row['passed'] else 'FAIL ' + row['failure']), flush=True)
+                if report:
+                    report.write_text(json.dumps(rows, indent=2) + '\n')
     return rows
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--compiler', type=Path, required=True)
-    parser.add_argument('--runtime', type=Path, required=True)
+    parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'),
+                        required='HIRSEL_CORE_RT_ARCHIVE' not in os.environ)
     parser.add_argument('--cc', type=Path)
     parser.add_argument('--backend', choices=['llvm', 'cranelift'], default='llvm')
     parser.add_argument('--dev', action='store_true')
@@ -148,7 +278,8 @@ def main():
     args = parser.parse_args()
     if bool(args.emulator) != bool(args.sysroot):
         parser.error('--emulator and --sysroot must be supplied together')
-    rows = run(args.compiler.resolve(), args.runtime.resolve(), args.root.resolve(),
+    runtime = args.runtime if args.runtime.is_absolute() else args.root / args.runtime
+    rows = run(args.compiler.resolve(), runtime.resolve(), args.root.resolve(),
                args.cc.resolve() if args.cc else None, args.target,
                args.emulator.resolve() if args.emulator else None,
                args.sysroot.resolve() if args.sysroot else None, args.only, args.report, args.backend, not args.dev)

@@ -237,6 +237,12 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                                 bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
                                 files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
                                 data=Raw('glob(["core/core/**", "core/std/**", "core/programs/m1/**", "core/corpus/m1/**", "crates/hirsel-core-rt/include/**"]) + ["core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/tools/case_progress.py"]')))
+        # host: the host fixtures open a Dir, which needs the host's openat2.
+        out.append("\n" + call("hirsel_script_test", name="core-front-native-" + engine, script="core/tools/front_native.py", host=True,
+                                args=["--backend", engine, "--dev", "--compiler", "buck-out/tmp/cargo-bin-exe/core-front-native-" + engine + "/hirsel"],
+                                bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+                                files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
+                                data=Raw('glob(["core/core/**", "core/front/runtime/**", "core/front/cases/body/**"]) + ["core/tools/case_progress.py"]')))
     # core-m2b-host runs the workloads with a spool directory on the invoking host.
     for name, host in (("core-m2b", False), ("core-m2b-host", True)):
         out.append("\n" + call("hirsel_script_test", name=name, script="core/tools/m2b.py",

@@ -1,5 +1,4 @@
-use super::allocation::core_ops_options;
-use crate::support::source_request;
+use crate::support::{native_options, source_request};
 use hirsel_core_driver::prelude::*;
 use hirsel_core_driver::{Driver, Meter, native::Backend, package};
 use hirsel_core_ids::DefPath;
@@ -39,22 +38,12 @@ fn host_operations(backend: Backend) {
         let mut request = source_request(&source, dir.path());
         request.inputs.packages[1] =
             PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
-        if name == "mkdtemp" || name == "host-wait-cancel" {
-            let module = request.inputs.packages[1]
-                .sources
-                .iter_mut()
-                .find(|s| s.modules == ["string"])
-                .unwrap();
-            let mut text = std::fs::read_to_string(&module.file).unwrap();
-            text.push_str("\npub fn proof_temp_name() -> String { let b:Bytes = list.with_capacity(host.TEMP_NAME_SPARE_BYTES); of_bytes(take b) }\n");
-            module.file = dir.path().join("string.hirsel");
-            std::fs::write(&module.file, text).unwrap();
-        }
         let product = Driver::new(hirsel_compiler_id::IDENTITY)
             .check(request, &mut Meter::new(false))
             .unwrap();
         let entry = DefPath::from_full("app@1/main/main").unwrap();
-        let mut options = core_ops_options(backend, dir.path());
+        let mut options = native_options(backend, dir.path());
+        options.instance_limit = 64;
         options.directories = if grants.contains(&"Dir") {
             vec![grant.to_str().unwrap().into()]
         } else {
