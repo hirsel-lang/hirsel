@@ -429,94 +429,44 @@ fn crosses(clobbers: List[u64], start: u64, stop: u64) -> bool {
     lo < list.len(clobbers) && clobbers[lo] < stop
 }
 
-fn active_names(b: ir.Body, names: u64) -> List[bool] {
-    let mut active: List[bool] = list.new()
-    list.fill(mut active, names, false)
-    let mut uses: List[u64] = list.new()
-    let mut defs: List[u64] = list.new()
-    for t in 0u64 .. list.len(b.blocks) {
-        let blk = b.blocks[t]
-        for p in 0u64 .. int.widen(blk.params.len) {
-            active[ir.value_name(ir.param(b, t, p))] = true
-        }
-        list.clear(mut uses)
-        ir.terminator_uses(b, t, mut uses)
-        for u in uses {
-            active[u] = true
-        }
-        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
-            list.clear(mut uses)
-            list.clear(mut defs)
-            ir.operands(b, b.insts[k], mut uses, mut defs)
-            for u in uses {
-                active[u] = true
-            }
-            for d in defs {
-                active[d] = true
-            }
-        }
+fn adjacent_access(next: ir.Inst, address: ir.AddressId) -> bool {
+    match next {
+        ir.Read(address: a, ..) => a == address,
+        ir.Store(address: a, ..) => a == address,
+        _ => false,
     }
-    active
 }
 
-fn place_scratch_small(b: ir.Body, f: frame.Frame, names: u64) -> List[bool] {
-    let mut r10: List[bool] = list.new()
-    list.fill(mut r10, names, false)
-    let mut def_count: List[u64] = list.new()
-    let mut use_count: List[u64] = list.new()
-    let mut sole_use: List[u64] = list.new()
-    list.fill(mut def_count, names, 0)
-    list.fill(mut use_count, names, 0)
-    list.fill(mut sole_use, names, NO_SPILL)
+// Count definitions and uses together. An adjacent place and access account for
+// two occurrences, so exactly two leaves no other reader of the scratch address.
+fn occurrences(b: ir.Body, names: u64) -> (List[u64], List[bool]) {
+    let mut count: List[u64] = list.new()
+    let mut adjacent: List[bool] = list.new()
+    list.fill(mut count, names, 0)
+    list.fill(mut adjacent, names, false)
     let mut uses: List[u64] = list.new()
     let mut defs: List[u64] = list.new()
     for t in 0u64 .. list.len(b.blocks) {
         let blk = b.blocks[t]
         for p in 0u64 .. int.widen(blk.params.len) {
-            let x = ir.value_name(ir.param(b, t, p))
-            def_count[x] += 2
+            count[ir.value_name(ir.param(b, t, p))] += 1
         }
         list.clear(mut uses)
         ir.terminator_uses(b, t, mut uses)
-        for u in uses {
-            use_count[u] += 2
-        }
-        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+        for u in uses { count[u] += 1 }
+        let stop = ir.end(blk.insts)
+        for k in int.widen(blk.insts.start) .. stop {
             list.clear(mut uses)
             list.clear(mut defs)
             ir.operands(b, b.insts[k], mut uses, mut defs)
-            for u in uses {
-                use_count[u] += 1
-                sole_use[u] = k
-            }
-            for d in defs {
-                def_count[d] += 1
-            }
-        }
-    }
-    for t in 0u64 .. list.len(b.blocks) {
-        let range = b.blocks[t].insts
-        let stop = ir.end(range)
-        for k in int.widen(range.start) .. stop {
-            if k + 1 >= stop {
-                continue
-            }
+            for u in uses { count[u] += 1 }
+            for d in defs { count[d] += 1 }
             if let ir.Place(address: a, ..) = b.insts[k] {
-                let x = ir.address_name(b, a)
-                if f.homes[x] == frame.NO_HOME
-                    && def_count[x] == 1
-                    && use_count[x] == 1
-                    && sole_use[x] == k + 1 {
-                    match b.insts[k + 1] {
-                        ir.Read(address: a2, ..) => if a2 == a { r10[x] = true },
-                        ir.Store(address: a2, ..) => if a2 == a { r10[x] = true },
-                        _ => {}
-                    }
-                }
+                adjacent[ir.address_name(b, a)] = k + 1 < stop && adjacent_access(b.insts[k + 1], a)
             }
         }
     }
-    r10
+    (take count, take adjacent)
 }
 
 // Interference as a bit matrix: row `x` is `words` words from `x * words`, bit `y` set
@@ -634,7 +584,6 @@ fn allocate_sparse(
     live: liveness.Live,
     f: frame.Frame,
     regs: List[u8],
-    scratch_place: bool,
     take slots: List[u64],
     status: u64,
 ) -> Homes {
@@ -649,6 +598,8 @@ fn allocate_sparse(
     list.fill(mut term_pos, nb, 0)
     let mut inst_use: List[u64] = list.new()
     list.fill(mut inst_use, list.len(b.insts), 0)
+    let mut adjacent: List[u64] = list.new()
+    list.fill(mut adjacent, names, NO_SPILL)
     let mut clobbers: List[u64] = list.new()
     let mut pos = 1u64
     for t in 0u64 .. nb {
@@ -659,6 +610,11 @@ fn allocate_sparse(
             inst_use[k] = pos
             match b.insts[k] {
                 ir.Call(..) | ir.Drop(..) => list.push(mut clobbers, pos),
+                ir.Place(address: a, ..) => {
+                    if k + 1 < ir.end(range) && adjacent_access(b.insts[k + 1], a) {
+                        adjacent[ir.address_name(b, a)] = pos + 1
+                    }
+                }
                 _ => {}
             }
             pos += 2
@@ -756,35 +712,11 @@ fn allocate_sparse(
     let dummy = if list.len(regs) > 0 { machine.Reg(regs[0]) } else { machine.Reg(0) }
     let mut locs: List[machine.Loc] = list.new()
     list.fill(mut locs, names, dummy)
-    let mut r10: List[bool] = list.new()
-    if scratch_place {
-        list.fill(mut r10, names, false)
-        for t in 0u64 .. nb {
-            let range = b.blocks[t].insts
-            let stop = ir.end(range)
-            for k in int.widen(range.start) .. stop {
-                if k + 1 >= stop {
-                    continue
-                }
-                if let ir.Place(address: a, ..) = b.insts[k] {
-                    let x = ir.address_name(b, a)
-                    let d = inst_use[k] + 1
-                    if f.homes[x] == frame.NO_HOME && lo[x] == d && hi[x] == inst_use[k + 1] {
-                        match b.insts[k + 1] {
-                            ir.Read(address: a2, ..) => if a2 == a { r10[x] = true },
-                            ir.Store(address: a2, ..) => if a2 == a { r10[x] = true },
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-    }
     let mut items: List[u64] = list.new()
     for x in 0u64 .. names {
         if f.homes[x] != frame.NO_HOME {
             locs[x] = machine.Slot(f.homes[x])
-        } else if scratch_place && r10[x] {
+        } else if lo[x] != NO_SPILL && adjacent[x] == lo[x] && hi[x] == lo[x] + 1 {
             locs[x] = machine.Reg(machine.R10)
         } else if lo[x] != NO_SPILL {
             list.push(mut items, x)
@@ -840,18 +772,12 @@ fn allocate_dense(
     live: liveness.Live,
     f: frame.Frame,
     regs: List[u8],
-    scratch_place: bool,
     take slots: List[u64],
     status: u64,
 ) -> Homes {
     let names = live.names
     let spill_base = status + 8
-    let active = active_names(b, names)
-    let r10 = if scratch_place {
-        place_scratch_small(b, f, names)
-    } else {
-        list.new()
-    }
+    let (count, adjacent) = occurrences(b, names)
     let mut spill: List[bool] = list.new()
     list.fill(mut spill, names, false)
     let mut uses: List[u64] = list.new()
@@ -895,11 +821,11 @@ fn allocate_dense(
             list.push(mut locs, machine.Slot(f.homes[x]))
             continue
         }
-        if !active[x] {
+        if count[x] == 0 {
             list.push(mut locs, dummy)
             continue
         }
-        if scratch_place && r10[x] {
+        if count[x] == 2 && adjacent[x] {
             list.push(mut locs, machine.Reg(machine.R10))
             continue
         }
@@ -966,17 +892,16 @@ fn allocate_dense(
     )
 }
 
-// A home for every name, coloured from `regs`, and the complete fixed frame: the capture
-// frame's words, the body's slots, the status word, then compacted spill slots.
+// Both targets reserve register 10 for addresses consumed immediately. The
+// remaining homes come from `regs`, the capture frame and compacted spills.
 pub fn allocate(b: ir.Body, regs: List[u8]) -> Result[Homes, SelectError] {
-    let (homes, _) = allocation(b, regs, false)?
+    let (homes, _) = allocation(b, regs)?
     Ok(take homes)
 }
 
 fn allocation(
     b: ir.Body,
     regs: List[u8],
-    scratch_place: bool,
 ) -> Result[(Homes, liveness.Live), SelectError] {
     let names = ir.names(b)
     if names > MAX_NAMES {
@@ -991,9 +916,9 @@ fn allocation(
     }
     let status = f.size + list.len(slots) * 8
     let homes = if names > COLOR_LIMIT {
-        allocate_sparse(b, live, f, regs, scratch_place, take slots, status)
+        allocate_sparse(b, live, f, regs, take slots, status)
     } else {
-        allocate_dense(b, live, f, regs, scratch_place, take slots, status)
+        allocate_dense(b, live, f, regs, take slots, status)
     }
     Ok((take homes, take live))
 }
@@ -1110,6 +1035,13 @@ fn load_expect(mut ops: List[machine.Op], reg: u8, at: machine.Loc, name: u64) {
     list.push(mut ops, machine.Expect(loc: machine.Reg(reg), name: name))
 }
 
+fn data_reg(at: machine.Loc) -> u8 {
+    match at {
+        machine.Reg(r) => r,
+        machine.Slot(_) => machine.RAX,
+    }
+}
+
 fn inst_ops(
     b: ir.Body,
     h: Homes,
@@ -1209,8 +1141,24 @@ fn inst_ops(
                 }
                 ir.ValueBase(v) => {
                     if row.steps.len != 1 { return Error(Unsupported(inst: k)) }
+                    let step = b.steps[int.widen(row.steps.start)]
+                    if dst == machine.R10 {
+                        if let ir.Field(n) = step {
+                            if n <= 268435455 {
+                                let at = h.locs[ir.value_name(v)]
+                                let base = match at {
+                                    machine.Reg(r) => r,
+                                    machine.Slot(_) => machine.R10,
+                                }
+                                load_expect(mut ops, base, at, ir.value_name(v))
+                                list.push(mut ops, machine.Field(base: base, offset: n * 8))
+                                list.push(mut ops, machine.Define(loc: h.locs[name], name: name))
+                                return Ok(())
+                            }
+                        }
+                    }
                     load_expect(mut ops, dst, h.locs[ir.value_name(v)], ir.value_name(v))
-                    match b.steps[int.widen(row.steps.start)] {
+                    match step {
                         ir.Field(0) => {
                             // Like Locate, give the unchanged address its own result name.
                             list.push(mut ops, machine.Arith(op: machine.Or, dst: dst, src: dst))
@@ -1234,12 +1182,15 @@ fn inst_ops(
         }
         ir.Read(result: r, address: a) => {
             load_expect(mut ops, machine.R10, h.locs[ir.address_name(b, a)], ir.address_name(b, a))
+            let at = h.locs[ir.value_name(r)]
+            let dst = data_reg(at)
             if byte_address(b, a) {
-                list.push(mut ops, machine.LoadByte(dst: machine.RAX))
+                list.push(mut ops, machine.LoadByte(dst: dst))
             } else {
-                list.push(mut ops, machine.Load(dst: machine.RAX))
+                list.push(mut ops, machine.Load(dst: dst))
             }
-            result_to(mut ops, h.locs[ir.value_name(r)], ir.value_name(r))
+            transfer(mut ops, at, machine.Reg(dst))
+            list.push(mut ops, machine.Define(loc: at, name: ir.value_name(r)))
         }
         ir.Locate(result: r, address: a) => {
             load_expect(mut ops, machine.RAX, h.locs[ir.address_name(b, a)], ir.address_name(b, a))
@@ -1248,19 +1199,14 @@ fn inst_ops(
         }
         ir.Store(address: a, value: v) => {
             transfer(mut ops, machine.Reg(machine.R10), h.locs[ir.address_name(b, a)])
-            transfer(mut ops, machine.Reg(machine.RAX), h.locs[ir.value_name(v)])
-            list.push(
-                mut ops,
-                machine.Expect(loc: machine.Reg(machine.R10), name: ir.address_name(b, a)),
-            )
-            list.push(
-                mut ops,
-                machine.Expect(loc: machine.Reg(machine.RAX), name: ir.value_name(v)),
-            )
+            let src = data_reg(h.locs[ir.value_name(v)])
+            transfer(mut ops, machine.Reg(src), h.locs[ir.value_name(v)])
+            list.push(mut ops, machine.Expect(loc: machine.Reg(machine.R10), name: ir.address_name(b, a)))
+            list.push(mut ops, machine.Expect(loc: machine.Reg(src), name: ir.value_name(v)))
             if byte_address(b, a) {
-                list.push(mut ops, machine.StoreByte(src: machine.RAX))
+                list.push(mut ops, machine.StoreByte(src: src))
             } else {
-                list.push(mut ops, machine.Store(src: machine.RAX))
+                list.push(mut ops, machine.Store(src: src))
             }
         }
         ir.Drop(address: a, fail: f) => {
@@ -1563,8 +1509,13 @@ fn term_ops(
         ir.Switch(value: x, arms: arms, otherwise: o) => {
             load_expect(mut ops, machine.RAX, h.locs[ir.value_name(x)], ir.value_name(x))
             for i in int.widen(arms.start) .. ir.end(arms) {
-                list.push(mut ops, machine.Imm(dst: machine.R10, bits: b.arms[i].key))
-                list.push(mut ops, machine.Cmp(left: machine.RAX, right: machine.R10))
+                let key = b.arms[i].key
+                if key <= 2147483647 {
+                    list.push(mut ops, machine.CmpKey(key: int.narrow(key)))
+                } else {
+                    list.push(mut ops, machine.Imm(dst: machine.R10, bits: key))
+                    list.push(mut ops, machine.Cmp(left: machine.RAX, right: machine.R10))
+                }
                 list.push(
                     mut ops,
                     machine.Branch(cond: machine.Equal, to: edge_target(b, bl, b.arms[i].edge)),
@@ -1578,12 +1529,12 @@ fn term_ops(
 
 // The machine plan of a body.
 pub fn select(b: ir.Body) -> Result[machine.Plan, SelectError] {
-    let (h, _) = allocation(b, pool(), true)?
+    let (h, _) = allocation(b, pool())?
     plan(b, h)
 }
 
 pub fn selection(b: ir.Body) -> Result[(machine.Plan, Homes, liveness.Live), SelectError] {
-    let (take homes, take live) = allocation(b, pool(), true)?
+    let (take homes, take live) = allocation(b, pool())?
     let p = plan(b, homes)?
     Ok((take p, take homes, take live))
 }
