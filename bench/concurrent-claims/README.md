@@ -72,3 +72,47 @@ oversubscription when callers plus owners exceed four. Reverse arm order on even
 repeats. Use `--regime compare` with two distinct labels for paired Hirsel runs.
 `--owner-policy` and `--caller-policy` independently select `parked` (default),
 `fixed-poll` or `adaptive-poll` for message waits.
+
+## Hirsel waiting policies
+
+Use the same Hirsel binary throughout each policy matrix. Labels give the owner
+policy first and the caller policy second. The nine combinations include each
+single-role change against parked/parked and both ways to pair fixed with adaptive
+polling. Compare within a repeat and CPU layout, keeping the other role fixed.
+
+```bash
+python3 bench/concurrent-claims/run.py measure --bins /tmp/claims-bins --out /tmp/claims-waits --regime policies --seed 42 --repeats 5
+python3 bench/concurrent-claims/run.py measure --bins /tmp/claims-bins --out /tmp/claims-waits-ded --regime policies --dedicated --seed 42 --repeats 5
+```
+
+Parked goes straight to `conn.receive`. Fixed tries up to 64 nonblocking receives
+before falling back to it. Adaptive starts each timed epoch at 16 probes per
+receiver, doubles on a hit up to 256 and halves on exhaustion down to one. The
+floor lets a later hit grow the budget again. These rules describe the Hirsel
+matrix. Keep Rust controls separate, including their original waiting policies.
+
+Each `try_receive` is one scan. Owner scans are on the sole request inbox. Caller
+scans are on individual reply inboxes. Each role reports scans, hits, empty
+misses and calls to `receive`. The latter can complete immediately and do not
+count actual scheduler sleeps. Scans must equal hits plus misses. Hits plus
+receives must account for every timed request at the owner and every reply at
+each caller, including repeats and refusals. Setup, control messages and replay
+do not contribute. Raw rows preserve per-caller counts. Summary counters are
+separate medians across repeats.
+
+On Linux the driver reads the Hirsel process CPU clock across all its threads.
+After key preparation, warmup and reset, the coordinator sends READY and waits
+for a byte on stdin. The driver checks the kernel-supplied sender PID and
+executable, reads the clock and releases the coordinator. All callers wait again
+after their final replies. The coordinator sends DONE and waits for a second
+byte while the driver samples the same clock. A missing, reversed or inconsistent
+gate rejects the cell. The driver saves both readings in `service.json`.
+
+`service_cpu_us_per_win` divides that CPU delta by 1,000 and by all first wins.
+It includes runtime work, caller checksums, polling, release and completion
+barriers, intermediate synchronization and gate overhead. Skew also includes
+wave construction, cloning and reporting. Replay, joining, sorting and final
+reporting occur after DONE. The gate wall interval encloses the request span.
+Throughput, overlap and reply latency still use the original caller timestamps.
+Process counters remain separate and cover the entire run. Only Hirsel rows
+provide gated CPU and wait counters.

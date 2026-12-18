@@ -16,7 +16,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "core/tools"))
 from timing_shield import BOARD, REGIMES, hold, in_timing_slice, local_host, scoped_command
-from results import RESET, SKEW, parse_result_line, records, validate
+from results import RESET, SKEW, WAIT, parse_result_line, records, validate, wait_counts
+from service import gated, service_cost
 
 DEFAULT_CALLERS = (1, 2, 4, 8, 16, 32)
 DEFAULT_OPS_BY_CALLERS = {1: 20000, 2: 20000, 4: 24000, 8: 48000, 16: 48000, 32: 48000}
@@ -24,6 +25,7 @@ MASK64 = 0xFFFFFFFFFFFFFFFF
 SHIELD_CPUS = "16,17,18,19"
 SHIELD_CPU_COUNT = 4
 MEMORY_LIMIT_BYTES = 2 << 30
+POLICIES = {"parked": "parked", "fixed": "fixed-poll", "adapt": "adaptive-poll"}
 
 
 def mix64(x: int) -> int:
@@ -197,7 +199,7 @@ def build_binaries(out: Path, hirsel_bin: Path, hirsel_src: Path, rust_src: Path
         cmd = [
             hirsel_bin, "build", package,
             "--backend", "llvm", "--release", "--opt-goal", "speed",
-            "--grant", "Stdout", "--grant", "Stderr", "--grant", "Tasks", "--grant", "Clock",
+            "--grant", "Stdin", "--grant", "Stdout", "--grant", "Stderr", "--grant", "Tasks", "--grant", "Clock",
             "--grant", cores_grant, "--set", "build.root_limit=1610612736",
             "--store", store, "-o", target, *extra,
         ]
@@ -418,9 +420,8 @@ def run_verify(bins: Path, hirsel_label: str, seed: int, only_hirsel: bool = Fal
         ("rust-owner", False, "parked", "parked"),
         ("rust-owner", True, "parked", "parked"),
         ("rust-owner", False, "fixed-poll", "adaptive-poll"),
-        ("hirsel", False, "parked", "parked"),
-        ("hirsel", True, "parked", "parked"),
-        ("hirsel", False, "fixed-poll", "adaptive-poll"),
+        *(("hirsel", dedicated, owner, caller)
+          for dedicated in (False, True) for owner in POLICIES.values() for caller in POLICIES.values()),
     ]
     if only_hirsel:
         configs = [c for c in configs if c[0] == "hirsel"]
@@ -433,11 +434,18 @@ def run_verify(bins: Path, hirsel_label: str, seed: int, only_hirsel: bool = Fal
                 owner_policy=opol, caller_policy=cpol, hirsel_label=hirsel_label,
             )
             full_cmd = ["taskset", "-c", SHIELD_CPUS, *cmd]
-            res = run_checked(full_cmd)
+            if arm == "hirsel":
+                res, gate = gated(full_cmd, cmd[0])
+                res.check_returncode()
+            else:
+                res = run_checked(full_cmd)
             row = parse_result_line(res.stdout)
             validate(row, res.stderr, arm=arm, mode=mode, callers=callers, ops=ops, warmup=warmup,
                      seed=seed, max_keys=max_keys, refuse_at=refuse_at, dedicated=dedicated,
                      owner_policy=opol, caller_policy=cpol, scored=False)
+            if arm == "hirsel":
+                wait_counts(row, res.stderr)
+                service_cost(row, gate, SHIELD_CPU_COUNT)
             ok, msg = check_oracle(
                 row, mode, callers, ops, seed, max_keys, refuse_at=refuse_at, stderr=res.stderr,
             )
@@ -480,7 +488,11 @@ def measure_one(cmd: list[str], work: Path, **spec) -> dict:
         memory_bytes=MEMORY_LIMIT_BYTES, runtime_seconds=120,
     )
     env = os.environ | {"HIRSEL_MEMORY_LIMIT": "2G", "LC_ALL": "C"}
-    res = subprocess.run(launch, env=env, text=True, capture_output=True)
+    if spec["arm"] == "hirsel":
+        res, gate = gated(launch, cmd[0], env=env)
+        (work / "service.json").write_text(json.dumps(gate) + "\n")
+    else:
+        res = subprocess.run(launch, env=env, text=True, capture_output=True)
     (work / "stdout").write_text(res.stdout)
     (work / "stderr").write_text(res.stderr)
     res.check_returncode()
@@ -516,6 +528,12 @@ def measure_one(cmd: list[str], work: Path, **spec) -> dict:
         process_duration_ns=perf["duration_time"],
         process_max_rss_kib=rss_kib,
     )
+    row["refusal_rate"] = row["refused"] / row["total_ops"]
+    row["common_reply_fraction_min"] = min(r["common_replies"] / r["replies"] for r in row["caller_reports"])
+    row["common_win_fraction"] = row["common_wins"] / row["first_wins"]
+    if spec["arm"] == "hirsel":
+        row.update(wait_counts(row, res.stderr))
+        row.update(service_cost(row, gate, SHIELD_CPU_COUNT))
     return row
 
 
@@ -536,7 +554,16 @@ def summarize_group(samples: list[dict], repeats: int) -> dict:
         return (statistics.stdev(vals) / m * 100.0) if m > 0 else 0.0
 
     first = samples[0]
+    service = {}
+    if first["arm"] == "hirsel":
+        service = {key: med(key) for key in ("service_cpu_us_per_win", "service_cpu_ns", "service_wall_ns")}
+        service.update({f"{role}_{key}": med(f"{role}_{key}")
+                        for role in ("owner", "caller") for key in sorted(WAIT)})
     return {
+        **service,
+        "refusal_rate": med("refusal_rate"),
+        "common_reply_fraction_min": min(s["common_reply_fraction_min"] for s in samples),
+        "common_win_fraction_min": min(s["common_win_fraction"] for s in samples),
         "arm": first["arm"],
         "path": first["path"],
         "common_replies_min": min(s["common_replies"] for s in samples),
@@ -569,10 +596,12 @@ def summarize_group(samples: list[dict], repeats: int) -> dict:
         "throughput_cv_pct": round(cv("throughput_ops_s"), 2),
         "wins_per_s": round(med("wins_per_s"), 1),
         "first_p50_ns": int(med("first_p50_ns")),
+        "first_p95_ns": int(med("first_p95_ns")),
         "first_p99_ns": int(med("first_p99_ns")),
         "first_p999_ns": int(med("first_p999_ns")),
         "first_max_ns": int(med("first_max_ns")),
         "repeat_p50_ns": int(med("repeat_p50_ns")),
+        "repeat_p95_ns": int(med("repeat_p95_ns")),
         "repeat_p99_ns": int(med("repeat_p99_ns")),
         "repeat_p999_ns": int(med("repeat_p999_ns")),
         "repeat_max_ns": int(med("repeat_max_ns")),
@@ -604,11 +633,8 @@ def run_measure(args) -> int:
         ]
     elif args.regime == "policies":
         arm_specs = [
-            ("hirsel", f"{args.hirsel_label}-parked/parked", args.dedicated, "parked", "parked"),
-            ("hirsel", f"{args.hirsel_label}-fixed/parked", args.dedicated, "fixed-poll", "parked"),
-            ("hirsel", f"{args.hirsel_label}-parked/fixed", args.dedicated, "parked", "fixed-poll"),
-            ("hirsel", f"{args.hirsel_label}-fixed/fixed", args.dedicated, "fixed-poll", "fixed-poll"),
-            ("hirsel", f"{args.hirsel_label}-adapt/adapt", args.dedicated, "adaptive-poll", "adaptive-poll"),
+            ("hirsel", f"{args.hirsel_label}-{o}/{c}", args.dedicated, owner, caller)
+            for o, owner in POLICIES.items() for c, caller in POLICIES.items()
         ]
     elif args.regime == "compare":
         arm_specs = [
@@ -665,16 +691,18 @@ def run_measure(args) -> int:
     summaries = [summarize_group(v, args.repeats) for v in grouped.values()]
     (out / "summary.json").write_text(json.dumps(summaries, indent=2) + "\n")
 
-    print("\n| Arm (path) | C | Over | OvOK | OvRatio | Ops/s | CV% | 1st p50/p99/p999/max (ns) | Rep p50/p99/p999/max (ns) | Process CPU us/win | Process insns | Process cycles |")
-    print("|---|---:|:---:|:---:|---:|---:|---:|---|---|---:|---:|---:|")
+    print("\n| Arm (path) | C | Over | OvOK | OvRatio | Ops/s | CV% | 1st p50/p99/p999/max (ns) | Rep p50/p99/p999/max (ns) | Service CPU us/win | Owner/caller misses | Refused | Process CPU us/win | Process insns | Process cycles |")
+    print("|---|---:|:---:|:---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---:|")
     for s in summaries:
+        cpu = f"{s['service_cpu_us_per_win']:.3f}" if "service_cpu_us_per_win" in s else "–"
+        misses = f"{s['owner_misses']}/{s['caller_misses']}" if "owner_misses" in s else "–"
         print(
             f"| {s['label']} ({s['path']}) | {s['callers']} | {'Y' if s['oversubscribed'] else 'N'} | "
             f"{'Y' if s['overlap_all_ok'] else 'N'} | {s['overlap_ratio_med']:.3f} | "
             f"{s['throughput_ops_s']:,.0f} | {s['throughput_cv_pct']:.1f} | "
             f"{s['first_p50_ns']}/{s['first_p99_ns']}/{s['first_p999_ns']}/{s['first_max_ns']} | "
             f"{s['repeat_p50_ns']}/{s['repeat_p99_ns']}/{s['repeat_p999_ns']}/{s['repeat_max_ns']} | "
-            f"{s['process_cpu_us_per_win']:.2f} | {s['process_instructions_u']:,} | {s['process_cycles_u']:,} |"
+            f"{cpu} | {misses} | {s['refused']} | {s['process_cpu_us_per_win']:.2f} | {s['process_instructions_u']:,} | {s['process_cycles_u']:,} |"
         )
     return 0
 

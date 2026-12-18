@@ -129,5 +129,122 @@ class Score(unittest.TestCase):
                 self.assertIn(reason, self.exercise(fault))
 
 
+
+def policy_cell(command, binary, *, env):
+    perf = Path(command[command.index("-o") + 1])
+    perf.write_text("23;;instructions:u\n54;;cycles:u\n100000000;;duration_time\n")
+    (perf.parent / "time.txt").write_text("0.01 0.02 1024\n")
+    out, err = peer(None)
+    out = out.replace("arm=rust-owner", "arm=hirsel")
+    for role, count in (("owner", 1024), ("caller", 512)):
+        policy = command[command.index(f"--{role}-policy") + 1]
+        out = out.replace(f"{role}_policy=parked", f"{role}_policy={policy}")
+        if policy == "parked":
+            hits, misses = 0, 0
+        elif policy == "fixed-poll":
+            hits, misses = count // 2, 64 * (count // 2)
+        else:
+            hits, misses = 0, count + 26
+        for tag in (["OWNER_WAIT"] if role == "owner" else ["CALLER_WAIT id=0", "CALLER_WAIT id=1"]):
+            err += (f"\n{tag} scans={hits + misses} hits={hits} misses={misses}"
+                    f" receives={count - hits}")
+    gate = dict(pid=42, start_ns=100, finish_ns=20000100, before_ns=300, after_ns=256300)
+    return subprocess.CompletedProcess(command, 0, out, err), gate
+
+
+class Policies(unittest.TestCase):
+    def exercise(self, fault=None):
+        def launch(*args, **kwargs):
+            result, gate = policy_cell(*args, **kwargs)
+            if fault and launch.calls == 1:
+                fault(result, gate)
+            launch.calls += 1
+            return result, gate
+
+        launch.calls = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "measure"
+            argv = ["run.py", "measure", "--bins", tmp, "--out", str(out), "--repeats", "2",
+                    "--mode", "collision", "--callers", "2", "--ops", "512", "--regime", "policies"]
+            if fault:
+                argv += ["--only-arms", "hirsel-base-fixed/adapt"]
+            with (patch.object(sys, "argv", argv), patch.object(run, "hold", return_value=nullcontext()),
+                  patch.object(run, "local_host", return_value=True),
+                  patch.object(run, "in_timing_slice", return_value=True),
+                  patch.object(run, "gated", side_effect=launch),
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+                status = run.main()
+            raw = json.loads((out / "raw.json").read_text())
+            summary = out / "summary.json"
+            if fault:
+                self.assertEqual(status, 1)
+                self.assertFalse(summary.exists())
+                self.assertEqual([r["oracle_ok"] for r in raw], [True, False])
+                self.assertEqual(raw[-1]["repeat"], 2)
+                return raw[-1]["failure"]
+            self.assertEqual(status, 0)
+            self.assertEqual(len(raw), 18)
+            labels = [r["arm_label"] for r in raw]
+            self.assertEqual(labels[:9], labels[9:][::-1])
+            return {r["label"]: r for r in json.loads(summary.read_text())}
+
+    def test_all_role_combinations_and_cpu_denominator(self):
+        rows = self.exercise()
+        self.assertEqual(len(rows), 9)
+        for o, owner in (("parked", 0), ("fixed", 32768), ("adapt", 1050)):
+            for c, caller in (("parked", 0), ("fixed", 32768), ("adapt", 1076)):
+                row = rows[f"hirsel-base-{o}/{c}"]
+                self.assertEqual((row["owner_misses"], row["caller_misses"]), (owner, caller))
+                self.assertEqual(row["service_cpu_us_per_win"], 1)
+                self.assertEqual(row["process_cpu_us_per_win"], 117.188)
+                self.assertEqual(row["service_replies"], 1024)
+                self.assertEqual(row["refusal_rate"], 0)
+
+    def test_absent_invalid_and_impossible_counters(self):
+        for fault in (lambda r, g: g.clear(), lambda r, g: g.pop("after_ns"),
+                      lambda r, g: g.update(before_ns=-1), lambda r, g: g.update(after_ns=True),
+                      lambda r, g: g.update(after_ns=300), lambda r, g: g.update(finish_ns=500),
+                      lambda r, g: g.update(after_ns=90000000), lambda r, g: g.update(after_ns=60000000),
+                      lambda r, g: g.update(finish_ns=110000000)):
+            with self.subTest(fault=fault):
+                self.assertIn("service", self.exercise(fault))
+
+    def test_missing_swapped_and_inconsistent_wait_accounting(self):
+        for old, new, reason in (
+            ("OWNER_WAIT", "absent", "wait report"),
+            ("CALLER_WAIT id=1", "CALLER_WAIT id=0", "wait report"),
+            ("hits=512", "hits=510", "scans"),
+            ("receives=512", "receives=513", "receives"),
+            ("scans=33280 hits=512 misses=32768", "scans=33279 hits=512 misses=32767", "poll misses"),
+            ("scans=538 hits=0 misses=538", "scans=0 hits=0 misses=0", "poll misses"),
+            ("scans=538 hits=0 misses=538", "scans=32768 hits=0 misses=32768", "poll misses"),
+            ("misses=538", "misses=538 misses=538", "duplicate field"),
+        ):
+            with self.subTest(old=old, new=new):
+                def change(result, gate):
+                    result.stderr = result.stderr.replace(old, new)
+                self.assertIn(reason, self.exercise(change))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux process CPU clock")
+    def test_live_gate_protocol(self):
+        code = ("import os\n"
+                "os.write(1, b'READY\\n')\n"
+                "assert os.read(0, 1) == b'\\x01'\n"
+                "sum(range(10000))\n"
+                "os.write(1, b'DONE\\n')\n"
+                "assert os.read(0, 1) == b'\\x02'\n"
+                "print('finished')\n")
+        result, gate = run.gated([sys.executable, "-c", code], sys.executable)
+        result.check_returncode()
+        self.assertEqual(result.stdout, "finished\n")
+        self.assertGreater(gate["after_ns"], gate["before_ns"])
+        for bad in (code.replace("READY", "DONE"), code.replace("DONE", "READY"),
+                    code.split("sum(")[0]):
+            with self.assertRaisesRegex(ValueError, "service gate"):
+                run.gated([sys.executable, "-c", bad], sys.executable)
+        with self.assertRaisesRegex(ValueError, "service executable"):
+            run.gated([sys.executable, "-c", code], __file__)
+
+
 if __name__ == "__main__":
     unittest.main()

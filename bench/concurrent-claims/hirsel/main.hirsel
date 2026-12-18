@@ -28,10 +28,12 @@ type ClaimReq: cross =
     Register(caller: u64, reply: Client[ClaimReply])
     | Claim(caller: u64, key: Bytes)
     | Reset(ack: Client[Service])
+    | Begin(count: u64)
     | Stop
 
 type OwnerSetup: cross {
     ready: Client[Client[ClaimReq]],
+    warm_ops: u64,
     callers: u64,
     max_keys: u64,
     refuse_at: u64,
@@ -58,7 +60,20 @@ type CallerJob: cross {
 
 const STRIDE: u64 = 1024
 
+type WaitStats: plain + cross {
+    budget: u64,
+    scans: u64,
+    hits: u64,
+    misses: u64,
+    receives: u64
+}
+
+fn new_wait() -> WaitStats {
+    WaitStats(budget: POLL_ADAPT_INIT, scans: 0, hits: 0, misses: 0, receives: 0)
+}
+
 type Service: plain + cross {
+    waits_for_claim: WaitStats,
     requests: u64,
     replies: u64,
     wins: u64,
@@ -68,7 +83,15 @@ type Service: plain + cross {
 }
 
 fn empty_service() -> Service {
-    Service(requests: 0, replies: 0, wins: 0, repeats: 0, refused: 0, rotations: 0)
+    Service(
+        waits_for_claim: new_wait(),
+        requests: 0,
+        replies: 0,
+        wins: 0,
+        repeats: 0,
+        refused: 0,
+        rotations: 0,
+    )
 }
 
 type Sample: plain + cross {
@@ -78,6 +101,7 @@ type Sample: plain + cross {
 }
 
 type CallerReport: cross {
+    waits_for_reply: WaitStats,
     id: u64,
     first_wins: u64,
     repeats: u64,
@@ -347,110 +371,48 @@ fn generate_mode_keys(
     take keys
 }
 
-fn recv_req(inbox: Inbox[ClaimReq], policy: u64, budget: u64) -> (Option[ClaimReq], u64) waits {
-    if policy == POLICY_PARKED {
-        return match conn.receive(inbox) {
-            Ok(take req) => (Some(take req), budget),
-            Error(Closed) => (None, budget),
-            Error(Capacity(_)) => fail("owner inbox capacity"),
-        }
-    }
-    let limit = if policy == POLICY_FIXED {
-        POLL_FIXED_ITERS
-    } else {
-        budget
-    }
-    for _ in 0u64 .. limit {
-        match conn.try_receive(inbox) {
-            Ok(take req) => {
-                let next_budget = if policy == POLICY_ADAPTIVE {
-                    let doubled = if budget == 0 {
-                        2u64
-                    } else {
-                        budget * 2
-                    }
-                    if doubled > POLL_ADAPT_MAX {
-                        POLL_ADAPT_MAX
-                    } else {
-                        doubled
-                    }
-                } else {
-                    budget
-                }
-                return (Some(take req), next_budget)
-            },
-            Error(Empty) => {},
-            Error(Closed) => return (None, budget),
-            Error(Capacity(_)) => fail("owner inbox capacity"),
-        }
-    }
-    let next_budget = if policy == POLICY_ADAPTIVE {
-        budget / 2
-    } else {
-        budget
-    }
-    match conn.receive(inbox) {
-        Ok(take req) => (Some(take req), next_budget),
-        Error(Closed) => (None, next_budget),
-        Error(Capacity(_)) => fail("owner inbox capacity"),
-    }
-}
-
-fn recv_reply(
-    inbox: Inbox[ClaimReply],
+fn receive_with_policy[T: cross](
+    inbox: Inbox[T],
     policy: u64,
-    budget: u64,
-) -> (Option[ClaimReply], u64) waits {
-    if policy == POLICY_PARKED {
-        return match conn.receive(inbox) {
-            Ok(rep) => (Some(rep), budget),
-            Error(Closed) => (None, budget),
-            Error(Capacity(_)) => fail("caller reply capacity"),
-        }
-    }
-    let limit = if policy == POLICY_FIXED {
+    mut stats: WaitStats,
+) -> Option[T] waits {
+    let limit = if policy == POLICY_PARKED {
+        0u64
+    } else if policy == POLICY_FIXED {
         POLL_FIXED_ITERS
     } else {
-        budget
+        stats.budget
     }
     for _ in 0u64 .. limit {
+        stats.scans += 1
         match conn.try_receive(inbox) {
-            Ok(rep) => {
-                let next_budget = if policy == POLICY_ADAPTIVE {
-                    let doubled = if budget == 0 {
-                        2u64
-                    } else {
-                        budget * 2
-                    }
-                    if doubled > POLL_ADAPT_MAX {
-                        POLL_ADAPT_MAX
-                    } else {
-                        doubled
-                    }
-                } else {
-                    budget
+            Ok(take item) => {
+                stats.hits += 1
+                if policy == POLICY_ADAPTIVE && stats.budget < POLL_ADAPT_MAX {
+                    stats.budget *= 2
                 }
-                return (Some(rep), next_budget)
+                return Some(take item)
             },
-            Error(Empty) => {},
-            Error(Closed) => return (None, budget),
-            Error(Capacity(_)) => fail("caller reply capacity"),
+            Error(Empty) => {
+                stats.misses += 1
+            },
+            Error(Closed) => return None,
+            Error(Capacity(_)) => fail("inbox capacity"),
         }
     }
-    let next_budget = if policy == POLICY_ADAPTIVE {
-        budget / 2
-    } else {
-        budget
+    if policy == POLICY_ADAPTIVE && stats.budget > 1 {
+        stats.budget /= 2
     }
+    stats.receives += 1
     match conn.receive(inbox) {
-        Ok(rep) => (Some(rep), next_budget),
-        Error(Closed) => (None, next_budget),
-        Error(Capacity(_)) => fail("caller reply capacity"),
+        Ok(take item) => Some(take item),
+        Error(Closed) => None,
+        Error(Capacity(_)) => fail("inbox capacity"),
     }
 }
 
 fn owner_unit(take setup: OwnerSetup) -> Service waits {
-    let OwnerSetup(ready: take ready, callers, max_keys, refuse_at, owner_policy) = take setup
+    let OwnerSetup(ready: take ready, warm_ops, callers, max_keys, refuse_at, owner_policy) = take setup
     let (
         take client,
         take inbox,
@@ -464,16 +426,24 @@ fn owner_unit(take setup: OwnerSetup) -> Service waits {
     let mut previous: Map[Bytes, u64] = map.new()
     let mut admitted: u64 = 0
     let mut service = empty_service()
-    let mut budget: u64 = POLL_ADAPT_INIT
+    let mut remaining = warm_ops
     loop {
-        let (take msg, next_b) = recv_req(inbox, owner_policy, budget)
-        budget = next_b
+        let msg = if remaining == 0 {
+            Some(result.unwrap(conn.receive(inbox)))
+        } else {
+            receive_with_policy(inbox, owner_policy, mut service.waits_for_claim)
+        }
         match take msg {
+            Some(Begin(count)) => {
+                assert(remaining == 0 && service.requests == 0 && count > 0)
+                remaining = count
+            },
             Some(Register(caller, reply: take reply)) => {
                 result.unwrap(conn.send(reply, Registered))
                 replies[caller] = Some(take reply)
             },
             Some(Claim(caller, key: take key)) => {
+                remaining -= 1
                 service.requests += 1
                 let reply: ClaimReply = if map.contains(current, key)
                     || (map.len(previous) > 0 && map.contains(previous, key)) {
@@ -515,9 +485,13 @@ fn owner_unit(take setup: OwnerSetup) -> Service waits {
                 admitted = 0
                 let snapshot = service
                 service = empty_service()
+                assert(remaining == 0)
                 result.unwrap(conn.send(ack, snapshot))
             },
-            Some(Stop) => break,
+            Some(Stop) => {
+                assert(remaining == 0)
+                break
+            },
             None => break,
         }
     }
@@ -562,11 +536,10 @@ fn caller_unit(take job: CallerJob) -> CallerReport waits {
         list.new()
     }
 
-    let mut budget: u64 = POLL_ADAPT_INIT
+    let mut waits_for_reply = new_wait()
     for take wk in take warm_keys {
         result.unwrap(conn.send(owner, Claim(caller: id, key: take wk)))
-        let (warm_reply, nb) = recv_reply(reply_in, caller_policy, budget)
-        budget = nb
+        let warm_reply = receive_with_policy(reply_in, caller_policy, mut waits_for_reply)
         let _ = option.unwrap(warm_reply)
     }
 
@@ -584,6 +557,7 @@ fn caller_unit(take job: CallerJob) -> CallerReport waits {
     } else {
         ops
     }
+    waits_for_reply = new_wait()
     let mut samples: List[Sample] = list.with_capacity(n)
     result.unwrap(conn.send(barrier_ready, (id, take go_tx)))
     let _ = result.unwrap(conn.receive(go_in))
@@ -602,8 +576,7 @@ fn caller_unit(take job: CallerJob) -> CallerReport waits {
                 let t0 = host.mono_ns(clock)
                 match conn.send(owner, Claim(caller: id, key: take key)) {
                     Ok(()) => {
-                        let (rep_opt, nb) = recv_reply(reply_in, caller_policy, budget)
-                        budget = nb
+                        let rep_opt = receive_with_policy(reply_in, caller_policy, mut waits_for_reply)
                         let t1 = host.mono_ns(clock)
                         let dt = t1 - t0
                         let won = match rep_opt {
@@ -655,8 +628,7 @@ fn caller_unit(take job: CallerJob) -> CallerReport waits {
             let t0 = host.mono_ns(clock)
             match conn.send(owner, Claim(caller: id, key: take key)) {
                 Ok(()) => {
-                    let (rep_opt, nb) = recv_reply(reply_in, caller_policy, budget)
-                    budget = nb
+                    let rep_opt = receive_with_policy(reply_in, caller_policy, mut waits_for_reply)
                     let t1 = host.mono_ns(clock)
                     let dt = t1 - t0
                     let won = match rep_opt {
@@ -698,9 +670,10 @@ fn caller_unit(take job: CallerJob) -> CallerReport waits {
         }
     }
 
+    let timed_waits = waits_for_reply
+    result.unwrap(conn.send(barrier_done, id))
+    let _ = result.unwrap(conn.receive(go_in))
     if mode == MODE_RESET {
-        result.unwrap(conn.send(barrier_done, id))
-        let _ = result.unwrap(conn.receive(go_in))
         let ep2_keys_a = generate_mode_keys(mode, id, callers, ops, seed, epoch_salt)
         let ep2_keys_b = generate_mode_keys(mode, id, callers, ops, seed, epoch_salt)
         let mut ep2_first: u64 = 0
@@ -711,8 +684,7 @@ fn caller_unit(take job: CallerJob) -> CallerReport waits {
             let h1 = key_hash1(key)
             let h2 = key_hash2(key)
             result.unwrap(conn.send(owner, Claim(caller: id, key: take key)))
-            let (rep_opt, nb) = recv_reply(reply_in, caller_policy, budget)
-            budget = nb
+            let rep_opt = receive_with_policy(reply_in, caller_policy, mut waits_for_reply)
             match rep_opt {
                 Some(FirstWin) => {
                     ep2_first += 1
@@ -731,8 +703,7 @@ fn caller_unit(take job: CallerJob) -> CallerReport waits {
         let mut ep2_w2_rep: u64 = 0
         for take key in take ep2_keys_b {
             result.unwrap(conn.send(owner, Claim(caller: id, key: take key)))
-            let (rep_opt, nb) = recv_reply(reply_in, caller_policy, budget)
-            budget = nb
+            let rep_opt = receive_with_policy(reply_in, caller_policy, mut waits_for_reply)
             match rep_opt {
                 Some(FirstWin) => {
                     ep2_w2_first += 1
@@ -750,6 +721,7 @@ fn caller_unit(take job: CallerJob) -> CallerReport waits {
     }
 
     CallerReport(
+        waits_for_reply: timed_waits,
         id: id,
         samples: take samples,
         first_wins: first_wins,
@@ -835,7 +807,14 @@ fn percentile(sorted: List[u64], num: u64, den: u64) -> u64 noalloc {
     sorted[idx]
 }
 
+fn gate(input: Stdin, out: Stdout, mark: String, expected: u8) waits {
+    let mut byte: Bytes = list.with_capacity(1)
+    result.unwrap(stdout.write(out, mark))
+    assert(result.unwrap(stdin.read(input, mut byte, Never)) == 1 && byte[0] == expected)
+}
+
 pub fn main(
+    input: Stdin,
     tasks: Tasks,
     c: Cores,
     clock: Clock,
@@ -913,6 +892,7 @@ pub fn main(
 
     let owner_setup = OwnerSetup(
         ready: take ready_tx,
+        warm_ops: callers * warmup,
         callers: callers,
         max_keys: max_keys,
         refuse_at: refuse_at,
@@ -962,6 +942,13 @@ pub fn main(
     let mut timed = empty_service()
     let warm = result.unwrap(conn.receive(ack_in))
     assert(warm.requests == warmup * callers && warm.replies == warmup * callers)
+    let per_caller = if mode == MODE_SKEW {
+        9 * max_keys
+    } else {
+        ops
+    }
+    gate(input, out, "READY\n", 1u8)
+    result.unwrap(conn.send(owner_tx, Begin(count: callers * per_caller)))
     for i in 0u64 .. callers {
         result.unwrap(conn.send(go_clients[i], 1u64))
     }
@@ -982,15 +969,17 @@ pub fn main(
         }
     }
 
+    for _ in 0u64 .. callers {
+        let _ = result.unwrap(conn.receive(bdone_in))
+    }
+    gate(input, out, "DONE\n", 2u8)
     if mode == MODE_RESET {
-        for _ in 0u64 .. callers {
-            let _ = result.unwrap(conn.receive(bdone_in))
-        }
         result.unwrap(conn.send(owner_tx, Reset(ack: conn.client(ack_tx))))
         timed = result.unwrap(conn.receive(ack_in))
-        for i in 0u64 .. callers {
-            result.unwrap(conn.send(go_clients[i], 2u64))
-        }
+        result.unwrap(conn.send(owner_tx, Begin(count: callers * ops * 2)))
+    }
+    for i in 0u64 .. callers {
+        result.unwrap(conn.send(go_clients[i], 2u64))
     }
 
     let mut min_start: u64 = 18446744073709551615u64
@@ -1043,6 +1032,9 @@ pub fn main(
         timed = last
     }
     let rotations = timed.rotations
+    let ow = timed.waits_for_claim
+    let owner_line = "OWNER_WAIT scans=\(ow.scans) hits=\(ow.hits) misses=\(ow.misses) receives=\(ow.receives)\n"
+    result.unwrap(stderr.write(err, owner_line))
     let mut common_replies: u64 = 0
     let mut common_wins: u64 = 0
     for take rep in take reports {
@@ -1061,6 +1053,9 @@ pub fn main(
         }
         common_replies += inside
         common_wins += wins
+        let cw = rep.waits_for_reply
+        let caller_line = "CALLER_WAIT id=\(rep.id) scans=\(cw.scans) hits=\(cw.hits) misses=\(cw.misses) receives=\(cw.receives)\n"
+        result.unwrap(stderr.write(err, caller_line))
         let msg = "CALLER id=\(rep.id) start=\(start) finish=\(finish) replies=\(n) wins=\(rep.first_wins) common_replies=\(inside) common_wins=\(wins)\n"
         result.unwrap(stderr.write(err, msg))
     }

@@ -97,3 +97,36 @@ def validate(row, stderr, *, arm, mode, callers, ops, warmup, seed, max_keys,
         if row["common_wins"] * 5 < wins * 4:
             raise ValueError(f"insufficient common first wins {row['common_wins']}/{wins}")
     return reports
+
+
+WAIT = {"scans", "hits", "misses", "receives"}
+
+
+def validate_wait(stats, policy, count):
+    hits, misses, receives = stats["hits"], stats["misses"], stats["receives"]
+    expect(stats, scans=hits + misses, receives=count - hits)
+    if policy == "parked":
+        expect(stats, scans=0)
+        return
+    if policy == "fixed-poll":
+        low = 64 * receives
+        high = low + 63 * hits
+    else:
+        # The fastest possible decay is 16, 8, 4, 2, then one probe per wait.
+        low = receives + sum((15, 7, 3, 1)[:receives])
+        high = 256 * receives + 255 * hits if hits else low
+    if not low <= misses <= high:
+        raise ValueError(f"invalid {policy} poll misses {stats}")
+
+
+def wait_counts(row, stderr):
+    owners = records(stderr, "OWNER_WAIT", WAIT)
+    callers = records(stderr, "CALLER_WAIT", WAIT | {"id"})
+    if len(owners) != 1 or sorted(r["id"] for r in callers) != list(range(row["callers"])):
+        raise ValueError("missing or duplicate wait report")
+    validate_wait(owners[0], row["owner_policy"], row["service_requests"])
+    for caller in callers:
+        validate_wait(caller, row["caller_policy"], row["total_ops"] // row["callers"])
+    return dict(caller_wait_reports=callers,
+                **{f"owner_{key}": owners[0][key] for key in sorted(WAIT)},
+                **{f"caller_{key}": sum(c[key] for c in callers) for key in sorted(WAIT)})
