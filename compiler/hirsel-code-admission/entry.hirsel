@@ -1,0 +1,112 @@
+// Wire order from core.launch_grant. The four Places types also
+// accept the names from the places module.
+fn grant_type(param: String, g: Grant) -> bool {
+    if g.kind == 12 {
+        let Some(name) = guest_inner(param, "core@1/core/Foreign[") else { return false }
+        return list.len(g.values) == 1 && g.values[0] == name
+    }
+    let name = match g.kind {
+        0 => "Dir", 1 => "Net", 2 => "Clock", 3 => "Random", 4 => "Stdout", 5 => "Stderr",
+        6 => "Stdin", 7 => "Env", 8 => "Process", 9 => "Tasks", 10 => "Args", 11 => "Secret",
+        13 => "Exec", 14 => "Cred", 15 => "Compiler", 16 => "Loader", 17 => "Places", 18 => "Seed",
+        19 => "Telemetry", 20 => "TelemetrySource", 21 => "Hub", 22 => "ChildCall",
+        23 => "Cores", 24 => "Handover", _ => return false,
+    }
+    if param == "core@1/core/\(name)" { return true }
+    (g.kind == 17 || g.kind == 18 || g.kind == 21 || g.kind == 22) && param == "core@1/places/\(name)"
+}
+
+fn child_grants(params: List[Parameter], grants: List[Grant], place: bool, mut d: Debit) -> Result[Option[String], AdmissionError] {
+    let mut child = false
+    for g in grants { if g.kind == 22 { child = true } }
+    if !child { return Ok(None) }
+    if !place { return Ok(Some("ChildCall requires a serving Place")) }
+    let mut managers: Map[String, bool] = map.new()
+    for i in 0u64 .. list.len(params) {
+        let name = view params[i].name
+        if name == "" || option.is_some(map.get(managers, name)) { return Ok(Some("empty or duplicate serving parameter")) }
+        charge(mut d, 96+string.byte_len(name))?
+        map.insert(mut managers, string.from(name), grants[i].kind == 17 && list.is_empty(grants[i].values))
+    }
+    for g in grants {
+        if g.kind == 22 {
+            if list.len(g.values) == 2 {
+                if let Some(manager) = map.get(managers, g.values[0]) {
+                    if manager { continue }
+                }
+            }
+            return Ok(Some("ChildCall requires a manager Places binding"))
+        }
+    }
+    Ok(None)
+}
+
+fn entry_exit(raw: Bytes, m: Module, sig: TableRow) -> Result[bool, AdmissionError] {
+    let Some(id) = sig.dest else { return Ok(false) }
+    let dest = view m.tables.shapes[int.widen(id)]
+    if !dest.is_variant || list.len(dest.cases) < 2 { return Ok(false) }
+    let error = view dest.cases[1]
+    if error.end != error.start+1 { return Ok(false) }
+    let mut at = dest.field_ranges[error.start].start
+    if byte(raw, mut at)? != 1 { return Ok(false) }
+    Ok(m.tables.shapes[int.widen(index(raw, mut at)?)].name == "core@1/core/Exit")
+}
+
+fn grant_carrier(raw: Bytes, m: Module, param: Formal, name: String) -> Result[bool, AdmissionError] {
+    if param.mode != 1 { return Ok(scalar_formal(raw, param, 9)) }
+    let Declared(id) = storage_type(raw, param.at)? else { return Ok(false) }
+    Ok(m.tables.shapes[int.widen(id)].name == name)
+}
+
+// Compute the verdict while the module is live. Apply it only after
+// binding and archive grants, once the unique serving body is known.
+fn launch_problem(r: Recipe, raw: Bytes, m: Module, annex: Annex, mut d: Debit) -> Result[Option[String], AdmissionError] {
+    let Some(params) = view annex.parameters else { return Ok(None) }
+    let sig = view m.tables.signatures[int.widen(m.functions[0].signature)]
+    let grants = view r.launch.grants
+    let bad_ordinals = "launch grant ordinals differ from entry parameters"
+    if list.len(grants) != list.len(sig.params) { return Ok(Some(bad_ordinals)) }
+    for i in 0u64 .. list.len(grants) {
+        if int.widen(grants[i].ordinal) != i { return Ok(Some(bad_ordinals)) }
+    }
+    let mut place = false
+    for item in r.exports { if let Place(_) = view item.role { place = true } }
+    if let Some(take problem) = child_grants(params, grants, place, mut d)? { return Ok(Some(take problem)) }
+    for i in 0u64 .. list.len(params) {
+        if !grant_type(params[i].ty, grants[i]) || !grant_carrier(raw, m, sig.params[i], params[i].ty)? {
+            return Ok(Some("launch grant type differs from entry parameter"))
+        }
+    }
+    if r.launch.unit {
+        if r.launch.exit_status || place || option.is_some(sig.dest) || !list.is_empty(sig.returns) || option.is_some(annex.error) {
+            return Ok(Some("unit entry differs from its result shape"))
+        }
+        return Ok(None)
+    }
+    let exit = entry_exit(raw, m, sig)?
+    if r.launch.exit_status != exit { return Ok(Some("entry exit status differs from its result shape")) }
+    let bad = "entry error description differs from its result shape"
+    if option.is_some(annex.error) == exit { return Ok(Some(bad)) }
+    if let Some(raw_error) = view annex.error {
+        charge(mut d, 129*8)?
+        let valid = shown_description(raw_error)
+        d.decoded -= 129*8
+        let Ok(true) = valid else { return Ok(Some(bad)) }
+    }
+    Ok(None)
+}
+
+fn check_launch(r: Recipe, entry: u64, bodies: List[BodySummary]) -> Result[(), AdmissionError] {
+    let mut accepts = false
+    for i in 0u64 .. list.len(bodies) {
+        let body = view bodies[i]
+        if body.entry != (i == entry) { return Error(Binding("startup parameters belong to the entry annex")) }
+        if body.abi.has_error_desc && i != entry { return Error(Binding("an error description belongs to the entry annex")) }
+        for slot in body.abi.slots {
+            if slot.identity.definition == "core@1/places/accept" { accepts = true }
+        }
+    }
+    if let Some(why) = view bodies[entry].launch_problem { return Error(Binding(string.from(why))) }
+    if accepts != r.launch.accepts_place_links { return Error(Binding("place link acceptance differs from the closure")) }
+    Ok(())
+}

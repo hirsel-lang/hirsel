@@ -2,6 +2,7 @@
 // result is obtained from the Rust admission path.
 mod archive_laws;
 pub(super) mod callback_laws;
+pub(super) mod launch_laws;
 
 use super::*;
 use hirsel_pkg::publication_closure::{Key, write_bundle_prefix, write_member_prefix};
@@ -502,6 +503,14 @@ fn slot_cost() -> u64 {{ {slot_size} }}
 "#
         ),
         Some(provider),
+    );
+}
+
+pub(super) fn check_binding(fixture: &Fixture, expected: &str) {
+    fixture_source(
+        fixture,
+        "tests/binding",
+        &format!("fn expected() -> String {{ {expected:?} }}"),
     );
 }
 

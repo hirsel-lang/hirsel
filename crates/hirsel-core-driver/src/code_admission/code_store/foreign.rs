@@ -30,6 +30,7 @@ fn launch_grants_match_entry_capability_types() {
             "{:?}",
             result.as_ref().err()
         );
+        publication::check_binding(fixture, "launch grant type differs from entry parameter");
     };
     mismatch(&fixture);
 
@@ -44,6 +45,14 @@ fn launch_grants_match_entry_capability_types() {
 
     fixture.recipe.launch.grants[0].values = vec![interface.into()];
     assert!(harness.admit(&fixture).is_ok());
+    publication::check_binding(&fixture, "");
+    fixture.recipe.launch.grants[0].ordinal = 1;
+    let why = "launch grant ordinals differ from entry parameters";
+    assert!(
+        matches!(harness.admit(&fixture), Err(AdmissionError::Binding(reason)) if reason == why)
+    );
+    publication::check_binding(&fixture, why);
+    publication::launch_laws::results(&harness);
 }
 
 #[test]
