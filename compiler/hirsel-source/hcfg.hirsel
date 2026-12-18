@@ -191,6 +191,29 @@ const AFTER: u8 = 2
 /// Refuses the first lexical or structural error, or the first exceeded budget, with
 /// its byte span. Work and host stack use are independent of nesting.
 pub fn read(take source: Bytes, limits: Limits) -> Result[Document, lex.Refusal] {
+    read_document(take source, limits, false)
+}
+
+// Discovery reads data expressions without reserving the current compiler's keywords.
+fn data_name(source: Bytes, t: lex.Token) -> bool {
+    (t.kind == lex.IDENT || t.kind == lex.KEYWORD) && !lex.spelled(source, t.span, "_")
+}
+
+fn data_path(source: Bytes, tokens: List[lex.Token], first: u64) -> Result[(lex.Token, u64), lex.Refusal] {
+    let mut path = tokens[first]
+    let mut next = significant(tokens, first + 1)
+    while tokens[next].kind == lex.DOT {
+        let part = significant(tokens, next + 1)
+        if !data_name(source, tokens[part]) {
+            return Error(refuse(lex.EXPECTED_VALUE, tokens[part]))
+        }
+        path.span = lex.span(int.widen(path.span.start), lex.end(tokens[part].span))
+        next = significant(tokens, part + 1)
+    }
+    Ok((path, next))
+}
+
+fn read_document(take source: Bytes, limits: Limits, discovery: bool) -> Result[Document, lex.Refusal] {
     let tokens = lex.scan(source, limits.bytes)?
     let mut nodes: List[Node] = list.new()
     let mut edges: List[u32] = list.new()
@@ -201,7 +224,8 @@ pub fn read(take source: Bytes, limits: Limits) -> Result[Document, lex.Refusal]
     let head = [lex.IDENT, lex.DOT, lex.IDENT, lex.LPAREN]
     for want in head {
         let t = tokens[p]
-        if t.kind != want {
+        let matches = if discovery && want == lex.IDENT { data_name(source, t) } else { t.kind == want }
+        if !matches {
             let code = if t.kind == lex.KEYWORD || t.kind == lex.BOOL {
                 lex.KEYWORD_NAME
             } else {
@@ -210,7 +234,7 @@ pub fn read(take source: Bytes, limits: Limits) -> Result[Document, lex.Refusal]
             return Error(refuse(code, t))
         }
         if want == lex.LPAREN {
-            if limits.depth == 0 {
+            if !discovery && limits.depth == 0 {
                 return Error(refuse(lex.TOO_DEEP, t))
             }
             let first = significant(tokens, 0)
@@ -237,7 +261,7 @@ pub fn read(take source: Bytes, limits: Limits) -> Result[Document, lex.Refusal]
             }
             let f = frames[list.len(frames) - 1]
             if f.close == 0 {
-                // A label frame closes after its one value, at that value's end.
+                if discovery && nodes[int.widen(f.node)].kind == NEGATE { depth -= 1 }
                 let value = pending[list.len(pending) - 1]
                 let stop = lex.end(nodes[int.widen(value)].span)
                 close(mut nodes, mut edges, mut pending, f, stop)
@@ -271,12 +295,17 @@ pub fn read(take source: Bytes, limits: Limits) -> Result[Document, lex.Refusal]
         if state == START
             && (parent_kind == CALL || parent_kind == ROOT)
             && (t.kind == lex.IDENT || t.kind == lex.KEYWORD || t.kind == lex.BOOL)
-            && tokens[next].kind == lex.COLON {
+            && tokens[next].kind == lex.COLON
+            && (!discovery || !lex.spelled(source, t.span, "_")) {
             let id = add(mut nodes, mut pending, limits, LABELLED, t, p, parent)?
             list.push(mut frames, Frame(node: id, close: 0, base: list.len(pending), comma: false))
             state = VALUE
             p = significant(tokens, next + 1)
             continue
+        }
+        // The root is outside the expression budget. Labels do not consume a level.
+        if discovery && depth > limits.depth {
+            return Error(refuse(lex.TOO_DEEP, t))
         }
         if literal(t.kind) {
             let _ = add(mut nodes, mut pending, limits, LITERAL, t, p, parent)?
@@ -286,31 +315,30 @@ pub fn read(take source: Bytes, limits: Limits) -> Result[Document, lex.Refusal]
         }
         if t.kind == lex.MINUS {
             let operand = tokens[next]
-            if operand.kind != lex.INTEGER && operand.kind != lex.FLOAT {
+            if !discovery && operand.kind != lex.INTEGER && operand.kind != lex.FLOAT {
                 return Error(refuse(lex.NEGATED_NON_NUMBER, operand))
             }
-            let both = lex.Token(
-                kind: lex.MINUS,
-                span: lex.span(int.widen(t.span.start), lex.end(operand.span)),
-            )
-            let id = add(mut nodes, mut pending, limits, NEGATE, both, p, parent)?
-            let inner_base = list.len(pending)
-            let _ = add(mut nodes, mut pending, limits, LITERAL, operand, next, id)?
-            close(
-                mut nodes,
-                mut edges,
-                mut pending,
-                Frame(node: id, close: 0, base: inner_base, comma: false),
-                lex.end(operand.span),
-            )
-            state = AFTER
-            p = significant(tokens, next + 1)
+            let mut prefix = t
+            if !discovery {
+                prefix.span = lex.span(int.widen(t.span.start), lex.end(operand.span))
+            }
+            let id = add(mut nodes, mut pending, limits, NEGATE, prefix, p, parent)?
+            list.push(mut frames, Frame(node: id, close: 0, base: list.len(pending), comma: false))
+            if discovery { depth += 1 }
+            state = VALUE
+            p = next
             continue
         }
-        if t.kind == lex.IDENT {
-            if tokens[next].kind == lex.LPAREN {
-                if depth >= limits.depth {
-                    return Error(refuse(lex.TOO_DEEP, tokens[next]))
+        let name = if discovery { data_name(source, t) } else { t.kind == lex.IDENT }
+        if name {
+            let (path, after) = if discovery {
+                data_path(source, tokens, p)?
+            } else {
+                (t, next)
+            }
+            if tokens[after].kind == lex.LPAREN {
+                if !discovery && depth >= limits.depth {
+                    return Error(refuse(lex.TOO_DEEP, tokens[after]))
                 }
                 let id = add(mut nodes, mut pending, limits, CALL, t, p, parent)?
                 list.push(
@@ -319,16 +347,16 @@ pub fn read(take source: Bytes, limits: Limits) -> Result[Document, lex.Refusal]
                 )
                 depth += 1
                 state = START
-                p = significant(tokens, next + 1)
+                p = significant(tokens, after + 1)
                 continue
             }
-            let _ = add(mut nodes, mut pending, limits, NAME, t, p, parent)?
+            let _ = add(mut nodes, mut pending, limits, NAME, path, p, parent)?
             state = AFTER
-            p = next
+            p = after
             continue
         }
         if t.kind == lex.LPAREN || t.kind == lex.LBRACKET {
-            if depth >= limits.depth {
+            if !discovery && depth >= limits.depth {
                 return Error(refuse(lex.TOO_DEEP, t))
             }
             let kind = if t.kind == lex.LPAREN {
