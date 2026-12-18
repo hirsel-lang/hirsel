@@ -131,6 +131,36 @@ def make_fake_seed_kit(root: Path, script_body: str) -> tuple[Path, Path, str]:
 
 
 class FixturesAndParsersTest(unittest.TestCase):
+    def test_equal_output_does_not_cover_rechecks_recompiles_or_relinks(self):
+        cold = {
+            "checked": 5, "reused": 0, "retained": {"bodies": 5},
+            "compile": {"compiled": 3, "reused": 0, "generated": 1},
+            "layout": {"rewritten": 4, "kept": 0}, "relink": "full",
+        }
+        warm = {
+            "checked": 0, "reused": 5, "retained": {"bodies": 5},
+            "compile": {"compiled": 0, "reused": 3, "generated": 1},
+            "layout": {"rewritten": 0, "kept": 4}, "relink": "repaired",
+        }
+        base = {
+            "run_dir": "cold", "candidate_launched": True, "source_manifest": "source",
+            "subject": "program", "observed": {"rc": 42}, "last_good_after": "compiler",
+            "last_good_promoted": True,
+            "build": {"candidate_sha256": "compiler", "producer_request": 1, "work": cold},
+        }
+        repeat = dict(base, run_dir="warm", last_good_promoted=False,
+                      build=dict(base["build"], producer_request=2, work=warm))
+        runner._check_unchanged(base, repeat)
+        for bad in (
+            dict(warm, checked=1, reused=4),
+            dict(warm, compile={"compiled": 1, "reused": 2, "generated": 1}),
+            dict(warm, layout={"rewritten": 1, "kept": 3}),
+            dict(warm, relink="full"),
+            dict(warm, reused=0),
+        ):
+            with self.subTest(work=bad), self.assertRaisesRegex(Refused, "did not reuse"):
+                runner._check_unchanged(base, dict(repeat, build=dict(repeat["build"], work=bad)))
+
     def test_tampered_fixture_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             copy = Path(tmp) / "fixtures"

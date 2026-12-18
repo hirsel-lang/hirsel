@@ -567,6 +567,36 @@ def _check_runtime_failure(fault: RuntimeFailure, failed: dict, base: dict, edit
         raise Refused("failed candidate returned or promoted an answer")
 
 
+def _check_unchanged(base: dict, repeat: dict) -> None:
+    first, second = base["build"], repeat["build"]
+    if (first["producer_request"], second["producer_request"]) != (1, 2):
+        raise Refused("unchanged control requires consecutive cold and warm producer requests")
+    if base["run_dir"] == repeat["run_dir"] or not repeat["candidate_launched"]:
+        raise Refused("unchanged control requires a fresh candidate launch")
+    if (first["candidate_sha256"] != second["candidate_sha256"]
+            or any(base[key] != repeat[key] for key in ("source_manifest", "subject", "observed"))
+            or repeat["last_good_after"] != first["candidate_sha256"] or repeat["last_good_promoted"]):
+        raise Refused("unchanged repeat changed inputs, executable, answer or last working compiler")
+
+    cold, warm = first["work"], second["work"]
+    if not cold or not warm or not cold.get("compile") or not cold.get("retained"):
+        raise Refused("missing producer reuse evidence")
+    bodies = cold["checked"]
+    members = cold["compile"].get("compiled")
+    generated = cold["compile"].get("generated")
+    if any(type(n) is not int or n <= 0 for n in (bodies, members, generated)):
+        raise Refused("empty or invalid cold compiler inventory")
+    windows = members + generated
+    if (cold["retained"].get("bodies") != bodies or cold["reused"] != 0
+            or cold["compile"].get("reused") != 0 or cold["relink"] != "full"
+            or cold["layout"] != {"rewritten": windows, "kept": 0}):
+        raise Refused("inconsistent cold compiler inventory")
+    if (warm["checked"] != 0 or warm["reused"] != bodies or warm["retained"] != cold["retained"]
+            or warm["compile"] != {"compiled": 0, "reused": members, "generated": generated}
+            or warm["relink"] != "repaired" or warm["layout"] != {"rewritten": 0, "kept": windows}):
+        raise Refused(f"unchanged producer did not reuse all bodies, members and layout windows: {warm!r}")
+
+
 def run_control(
     case: CaseSpec,
     *,
@@ -579,7 +609,7 @@ def run_control(
     runner_cmd: str | None = None,
     use_bwrap: bool = True,
 ) -> tuple[bool, dict]:
-    """Establish a producer cold from a private copy of compiler/, then edit, break, recover and revert."""
+    """Establish a private producer and exercise one control in a single resident session."""
     state_dir = Path(state_dir).resolve()
     state_dir.mkdir(parents=True, exist_ok=True)
     scratch_compiler = state_dir / f"scratch-compiler-{case.name}-{secrets.token_hex(4)}"
@@ -598,15 +628,8 @@ def run_control(
         return run_cycle(case, compiler_root=scratch_compiler, state_dir=control_state,
                          producer_session=session, use_bwrap=use_bwrap, **kwargs)
 
-    try:
-        # 0. Cold: the trusted seed builds the baseline compiler, which lays itself out to a fixpoint.
-        seed_info = verify_seed_kit(seed_kit, seed_sha256=seed_sha256, seed_inventory=seed_inventory)
-        producer = establish_producer(control_state, seed_info, scratch_compiler, kit, runner_cmd=runner_cmd)
-        steps["producer"] = producer
-        # Every layout below is a request to this one resident producer.
-        session = open_producer_session(control_state, runner_cmd=runner_cmd)
-
-        # 1. Baseline: the producer lays the unedited sources out to its own bytes, which answer.
+    def exercise(producer: dict) -> None:
+        assert session is not None
         base_ok, base = cycle(promote_on_pass=True, run_witness=True)
         steps["baseline"] = base
         if not base_ok:
@@ -619,7 +642,15 @@ def run_control(
         if not last_good or last_good["candidate_sha256"] != base_bin_sha:
             raise Refused("baseline was not saved as the last working compiler")
 
-        # 2. Edit: one body changes, so must the executable and its answer, to the predicted one.
+        if case.mutation is None:
+            repeated, repeat = cycle(promote_on_pass=False)
+            steps["unchanged"] = repeat
+            if not repeated:
+                raise Refused(f"unchanged step failed: {repeat['status']} {repeat['mismatches']}")
+            _check_unchanged(base, repeat)
+            steps["tampered_candidate_refusal"] = _tamper_refusal(case, base, control_state, producer, use_bwrap)
+            return
+
         target_file = scratch_compiler / case.mutation.relpath
         original_bytes = _apply_unique_replacement(target_file, case.mutation.old, case.mutation.new)
         mut_ok, mut = cycle(require_changed_from=base_bin_sha, expected_override=case.mutated_expected,
@@ -644,10 +675,8 @@ def run_control(
             raise Refused(f"resident edit {mut['build']['candidate_sha256']} differs from the fresh layout "
                           f"{fresh['candidate_sha256']} (rc {fresh['rc']})")
 
-        # 3. Invalid edit on top: the producer refuses it, nothing launches, last_good stays.
-        broken_file = scratch_compiler / case.broken_relpath
-        before_break = broken_file.read_bytes()
-        broken_file.write_bytes(before_break + b"\nfn __compiler_cycle_broken_syntax( -> {\n")
+        before_break = target_file.read_bytes()
+        target_file.write_bytes(before_break + b"\nfn __compiler_cycle_broken_syntax( -> {\n")
         fail_ok, fail = cycle(promote_on_pass=False, run_witness=False)
         steps["failed_build"] = fail
         if fail_ok or fail["status"] != "build_failed":
@@ -657,7 +686,7 @@ def run_control(
         if fail["last_good_after"] != base_bin_sha:
             raise Refused("failed build damaged or replaced last_good")
 
-        broken_file.write_bytes(before_break)
+        target_file.write_bytes(before_break)
         if fault := case.runtime_failure:
             line = before_break.count(b"\n") + 2
             if (fail["build"]["rc"] != 65 or fail["build"]["candidate_sha256"] is not None
@@ -682,10 +711,8 @@ def run_control(
         if rec["source_manifest"] != mut["source_manifest"] or rec["observed"] != mut["observed"]:
             raise Refused("repair did not reproduce the edited source and result")
 
-        # 5. A tampered copy of the sealed baseline candidate is refused before exec.
         steps["tampered_candidate_refusal"] = _tamper_refusal(case, base, control_state, producer, use_bwrap)
 
-        # 6. Revert: the exact baseline bytes lay out to the baseline executable and its answer.
         target_file.write_bytes(original_bytes)
         rest_ok, rest = cycle(promote_on_pass=True, run_witness=True)
         steps["restored"] = rest
@@ -697,6 +724,14 @@ def run_control(
             raise Refused("restored sources did not lay out to the baseline executable byte for byte")
         if rest["observed"] != base["observed"]:
             raise Refused("restored candidate output does not match baseline")
+
+    try:
+        seed_info = verify_seed_kit(seed_kit, seed_sha256=seed_sha256, seed_inventory=seed_inventory)
+        producer = establish_producer(control_state, seed_info, scratch_compiler, kit, runner_cmd=runner_cmd)
+        steps["producer"] = producer
+        # Every layout below is a request to this one resident producer.
+        session = open_producer_session(control_state, runner_cmd=runner_cmd)
+        exercise(producer)
         steps["producer_session"] = session.close()
     except Refused as exc:
         ok = False
@@ -710,7 +745,7 @@ def run_control(
         "version": 2,
         "finished_at": utc_now(),
         "case": case.name,
-        "mutation": {
+        "mutation": None if case.mutation is None else {
             "relpath": case.mutation.relpath,
             "description": case.mutation.description,
         },

@@ -46,10 +46,9 @@ class CaseSpec:
     session_mode: str
     subject_fixture: str
     witness_fixture: str | None
-    mutation: MutationSpec
-    broken_relpath: str
+    mutation: MutationSpec | None
     baseline_expected: dict
-    mutated_expected: dict
+    mutated_expected: dict | None
     runtime_failure: RuntimeFailure | None = None
 
 
@@ -216,13 +215,13 @@ ARITHMETIC = CaseSpec(
         new="if op == source.syntax.ADD {\n        ir.Sub",
         description="lower integer addition as subtraction in binary_inst",
     ),
-    broken_relpath="hirsel-compiler/lower_number.hirsel",
     baseline_expected={"rc": 37 + 5, "stdout": "", "stderr": ""},
     mutated_expected={"rc": 37 - 5, "stdout": "", "stderr": ""},
 )
 
 
 CASES: dict[str, CaseSpec] = {
+    "e0": replace(ARITHMETIC, name="e0", mutation=None, mutated_expected=None),
     "e4": ARITHMETIC,
     "e6": replace(
         ARITHMETIC,
@@ -248,7 +247,6 @@ CASES: dict[str, CaseSpec] = {
             new="rows[base + i] = s.now[i]",
             description="omit instruction-local failure-edge union in record_sites",
         ),
-        broken_relpath="hirsel-compiler/liveness.hirsel",
         baseline_expected={
             "rc": 0,
             "after": {
@@ -286,7 +284,6 @@ CASES: dict[str, CaseSpec] = {
             new="    if t == types.U8 {\n        source.number.U16",
             description="widen u8 literal range check to u16 in number_type",
         ),
-        broken_relpath="hirsel-compiler/check_number.hirsel",
         baseline_expected={
             "outcome": "refused",
             "rc": 65,
@@ -320,7 +317,6 @@ CASES: dict[str, CaseSpec] = {
             ),
             description="restrict moved-slot check in available to MAYBE state only",
         ),
-        broken_relpath="hirsel-compiler/check_moves.hirsel",
         baseline_expected={
             "outcome": "refused",
             "rc": 65,
@@ -339,6 +335,7 @@ CASES: dict[str, CaseSpec] = {
 }
 
 ALIASES: dict[str, str] = {
+    "e0": "e0",
     "e1": "e1",
     "e2": "e2",
     "e2-literal": "e2",

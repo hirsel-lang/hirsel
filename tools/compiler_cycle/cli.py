@@ -140,7 +140,7 @@ def _print_control_summary(receipt: dict) -> None:
     print(f"compiler-cycle control {receipt['case']}: {verdict}")
     if "producer" in receipt["steps"]:
         _print_producer_summary(receipt["steps"]["producer"])
-    for step_name in ("baseline", "mutated", "failed_build", "failed_runtime", "recovered", "restored"):
+    for step_name in ("baseline", "unchanged", "mutated", "failed_build", "failed_runtime", "recovered", "restored"):
         step = receipt["steps"].get(step_name)
         if not step:
             continue
@@ -170,7 +170,7 @@ USAGE = (
     "\nbaseline and control compose the registered shell from the Direct kit inputs\n"
     "HIRSEL_DIRECT_KIT, HIRSEL_KIT_{KERNEL,PROVIDER,SUPERVISOR,LOADER,PROVIDER_X86_64} and\n"
     "HIRSEL_TARGET_SHELL_X86_64; a cycle lays the edited compiler out with the baseline producer.\n"
-    "\ncases: e1, e2 (alias e2-literal), e2-loan, e4, e6"
+    "\ncases: e0 (control only), e1, e2 (alias e2-literal), e2-loan, e4, e6"
 )
 
 
@@ -202,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog=f"tools/compiler-cycle {mode}", allow_abbrev=False)
     if mode != "baseline":
-        parser.add_argument("case", help="Case to execute (e1, e2, e2-literal, e2-loan, e4, e6).")
+        parser.add_argument("case", help="Case to execute (e0 control only, e1, e2, e2-literal, e2-loan, e4, e6).")
         _add_launch_args(parser)
     if mode != "cycle":
         _add_seed_args(parser)
@@ -231,6 +231,8 @@ def main(argv: list[str] | None = None) -> int:
 
         case = resolve_case(parsed.case)
         if mode == "cycle":
+            if case.mutation is None:
+                raise Refused("unchanged work requires two revisions in one session: use 'control e0'")
             # One command is one cold resident session; `control` keeps one across its edits.
             session = open_producer_session(state_dir, runner_cmd=parsed.runner)
             try:
