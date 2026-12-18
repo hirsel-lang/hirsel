@@ -1,0 +1,607 @@
+const CUT_PORT_BYTES: u64 = 262144
+
+const CUT_MOUNT_BYTES: u64 = 67108864
+
+const CUT_SERVER_BYTES: u64 = 134217728
+
+const CUT_CLIENT_BYTES: u64 = 67108864
+
+type CutMount: send {
+    image: std.sim.fs.Fs,
+    plan: std.sim.world.Plan,
+    clock: Clock,
+    ready: Sender[Dir],
+    tap: Sender[std.sim.world.Receipt],
+    gates: Receiver[std.sim.fs.ServeGate],
+    ops: Latest[std.sim.fs.GateCounts]
+}
+
+fn cut_serve(take m: CutMount) -> std.sim.fs.Fs waits {
+    let CutMount(
+        image: take saved,
+        plan: take decisions,
+        clock,
+        ready: take ready,
+        tap: take tap,
+        gates: take gates,
+        ops: take ops,
+    ) = take m
+    let (d, port) = provide.dir(bytes CUT_PORT_BYTES)
+    let _ = channel.try_send(ready, d)
+    drop(take ready)
+    let mut image = take saved
+    let mut plan = take decisions
+    std.sim.fs.serve_tapped_gated(
+        mut image,
+        mut plan,
+        clock,
+        take port,
+        take tap,
+        take gates,
+        take ops,
+    )
+    take image
+}
+
+type ServerJob: send {
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    out: Sender[String],
+    trace_sink: Telemetry,
+    phase: String,
+    scenario: String,
+    done: bool,
+    floor: u64
+}
+
+fn server_job(take j: ServerJob) -> () waits {
+    let ServerJob(
+        d: d,
+        clock: c,
+        random: r,
+        tasks: tasks,
+        net: n,
+        out: take tx,
+        trace_sink: trace_sink,
+        phase: take phase,
+        scenario: take scenario,
+        done: done,
+        floor: floor,
+    ) = take j
+    let out = Log(take tx)
+    crash_server(d, c, r, tasks, n, out, trace_sink, whole(phase), whole(scenario), done, floor)
+}
+
+// The server runs as a child that a fired cut cancels at once, as a process
+// dies at a power cut. Its end is reported on the marks channel.
+type Supervised: send {
+    job: ServerJob,
+    tasks: Tasks,
+    fired: Option[Receiver[bool]],
+    marks: Sender[String]
+}
+
+fn supervise(take s: Supervised) -> () waits {
+    let Supervised(job: take job, tasks: tasks, fired: take fired, marks: take marks) = take s
+    let mut child = task.spawn(tasks, bytes CUT_SERVER_BYTES, take job, server_job)
+    if let Some(take rx) = take fired {
+        if let Ok(true) = channel.receive(rx) {
+            task.cancel(mut child)
+            let _ = task.join(take child)
+            let _ = channel.send(marks, "END CUT")
+            return
+        }
+    }
+    let line = match task.join(take child) {
+        Ok(()) => string.from("END OK"),
+        Error(Failed(causes)) => "END FAILED \(std.task.causes_text(causes))",
+        Error(Cancelled(causes)) => "END CANCELLED \(std.task.causes_text(causes))",
+    }
+    let _ = channel.send(marks, take line)
+}
+
+type ClientJob: send {
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    out: Sender[String],
+    scenario: String,
+    mode: String,
+    port: u16,
+    principal: Option[Bytes],
+    birth: u64
+}
+
+fn client_job(take j: ClientJob) -> () waits {
+    let ClientJob(
+        clock: c,
+        random: r,
+        tasks: tasks,
+        net: n,
+        out: take tx,
+        scenario: take scenario,
+        mode: take mode,
+        port: port,
+        principal: take principal,
+        birth: birth,
+    ) = take j
+    let out = Log(take tx)
+    crash_client(c, r, tasks, n, out, whole(scenario), whole(mode), port, take principal, birth)
+}
+
+type ClientRun: send {
+    job: ClientJob,
+    tasks: Tasks,
+    marks: Sender[String]
+}
+
+fn run_client(take s: ClientRun) -> () waits {
+    let ClientRun(job: take job, tasks: tasks, marks: take marks) = take s
+    let child = task.spawn(tasks, bytes CUT_CLIENT_BYTES, take job, client_job)
+    let line = match task.join(take child) {
+        Ok(()) => string.from("CLIENT OK"),
+        Error(Failed(causes)) => "CLIENT FAILED \(std.task.causes_text(causes))",
+        Error(Cancelled(causes)) => "CLIENT CANCELLED \(std.task.causes_text(causes))",
+    }
+    let _ = channel.send(marks, take line)
+}
+
+type Rig {
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry
+}
+
+// What outlives a phase: the saved credential, the stream birth, the
+// acknowledged floor and whether the write run finished.
+type Seen {
+    token: Option[Bytes],
+    birth: u64,
+    floor: u64,
+    acked: bool
+}
+
+type Phase {
+    image: std.sim.fs.Fs,
+    counts: std.sim.fs.GateCounts,
+    cut: bool,
+    armed: bool,
+    failure: Option[String],
+    receipts: List[std.sim.world.Receipt]
+}
+
+fn whole(s: String) -> View[String] in s {
+    string.slice(s, 0u64, string.byte_len(s))
+}
+
+fn hex_token(text: View[String]) -> Result[Bytes, String] {
+    let mut decoded: Bytes = list.new()
+    if !std.hex.decode(mut decoded, string.as_bytes(text)) {
+        return Error("runner_crash: invalid saved credential")
+    }
+    Ok(take decoded)
+}
+
+fn digits(text: View[String]) -> Result[u64, String] {
+    let raw = string.as_bytes(text)
+    if list.len(raw) == 0u64 {
+        return Error("runner_crash: empty number")
+    }
+    let mut n = 0u64
+    for digit in raw {
+        if digit < b'0' || digit > b'9' {
+            return Error("runner_crash: not a number")
+        }
+        n = n * 10u64 + int.widen(digit - b'0')
+    }
+    Ok(n)
+}
+
+// Runs one phase over `image`: the server, then the client once the
+// server names its port. `stop` arms a cut before that write or barrier.
+fn run_phase(
+    rig: Rig,
+    take image: std.sim.fs.Fs,
+    take plan: std.sim.world.Plan,
+    phase: String,
+    scenario: String,
+    mut seen: Seen,
+    stop: Option[u64],
+) -> Result[Phase, String] waits {
+    let ran = run_ending(rig, take image, take plan, phase, scenario, mut seen, stop)?
+    if let Some(take failure) = clone(ran.failure) {
+        return Error(take failure)
+    }
+    Ok(take ran)
+}
+
+fn run_ending(
+    rig: Rig,
+    take image: std.sim.fs.Fs,
+    take plan: std.sim.world.Plan,
+    phase: String,
+    scenario: String,
+    mut seen: Seen,
+    stop: Option[u64],
+) -> Result[Phase, String] waits {
+    let (marks_tx, marks): (Sender[String], Receiver[String]) = channel.new(256u64)
+    let (
+        gate_tx,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(4u64)
+    let (
+        tap_tx,
+        taps,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(4096u64)
+    let ops = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let (ready, wait_ready): (Sender[Dir], Receiver[Dir]) = channel.new(1u64)
+    let mount = task.spawn(
+        rig.tasks,
+        bytes CUT_MOUNT_BYTES + CUT_PORT_BYTES,
+        CutMount(
+            image: take image,
+            plan: take plan,
+            clock: rig.clock,
+            ready: take ready,
+            tap: take tap_tx,
+            gates: take gates,
+            ops: latest.handle(ops),
+        ),
+        cut_serve,
+    )
+    let d = channel.receive(wait_ready) ?=> |_| "runner_crash: the mount did not start"
+    let fired = match stop {
+        Some(k) => {
+            let (ftx, frx): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+            let _ = channel.try_send(
+                gate_tx,
+                ArmStop(after: k, scope: WriteOrBarrier, fired: take ftx),
+            )
+            Some(take frx)
+        },
+        None => None,
+    }
+    drop(take gate_tx)
+    let (done, floor) = if phase == "read" {
+        (seen.acked, seen.floor)
+    } else {
+        (false, 0u64)
+    }
+    let server = task.spawn(
+        rig.tasks,
+        bytes CUT_SERVER_BYTES + 1048576u64,
+        Supervised(
+            job: ServerJob(
+                d: take d,
+                clock: rig.clock,
+                random: rig.random,
+                tasks: rig.tasks,
+                net: rig.net,
+                out: channel.sender(marks_tx),
+                trace_sink: rig.trace_sink,
+                phase: clone(phase),
+                scenario: clone(scenario),
+                done,
+                floor,
+            ),
+            tasks: rig.tasks,
+            fired: take fired,
+            marks: channel.sender(marks_tx),
+        ),
+        supervise,
+    )
+    let mut client: Option[Task[()]] = None
+    let mut server_end: Option[String] = None
+    let mut client_end: Option[String] = None
+    let mut bad = string.from("")
+    let mut armed = false
+    loop {
+        if let Some(_) = server_end {
+            match client {
+                None => break,
+                Some(_) => if let Some(_) = client_end {
+                    break
+                },
+            }
+        }
+        let line = channel.receive(marks) ?=> |_| "runner_crash: the marks channel closed"
+        if string.starts_with(line, "PORT ") {
+            let port: u16 = int.narrow(digits(string.slice(line, 5u64, string.byte_len(line)))?)
+            if let Some(_) = client {
+                bad = "runner_crash: a second server port"
+                continue
+            }
+            client = Some(task.spawn(
+                rig.tasks,
+                bytes CUT_CLIENT_BYTES + 1048576u64,
+                ClientRun(
+                    job: ClientJob(
+                        clock: rig.clock,
+                        random: rig.random,
+                        tasks: rig.tasks,
+                        net: rig.net,
+                        out: channel.sender(marks_tx),
+                        scenario: clone(scenario),
+                        mode: clone(phase),
+                        port,
+                        principal: clone(seen.token),
+                        birth: seen.birth,
+                    ),
+                    tasks: rig.tasks,
+                    marks: channel.sender(marks_tx),
+                ),
+                run_client,
+            ))
+        } else if string.starts_with(line, "TOKEN ") {
+            seen.token = Some(hex_token(string.slice(line, 6u64, string.byte_len(line)))?)
+        } else if string.starts_with(line, "ACK ") {
+            if phase == "write" {
+                let version = digits(string.slice(line, 4u64, string.byte_len(line)))?
+                if version < seen.floor {
+                    bad = "runner_crash: durability acknowledgments regressed"
+                }
+                seen.floor = version
+            }
+        } else if line == "ARM" {
+            armed = true
+        } else if line == "DONE" {
+            if phase == "write" {
+                seen.acked = true
+            }
+        } else if string.starts_with(line, "END ") {
+            server_end = Some(take line)
+        } else if string.starts_with(line, "CLIENT ") {
+            client_end = Some(take line)
+        }
+    }
+    drop(take marks_tx)
+    let _ = task.join(take server)
+    if let Some(take running) = take client {
+        let _ = task.join(take running)
+    }
+    let image = task.join(take mount) ?=> |_| "runner_crash: the mount failed"
+    let mut receipts: List[std.sim.world.Receipt] = list.new()
+    while let Ok(take receipt) = channel.try_receive(taps) {
+        list.push(mut receipts, take receipt)
+    }
+    if bad != "" {
+        return Error(take bad)
+    }
+    let ended = option.unwrap(take server_end)
+    let cut = ended == "END CUT"
+    let mut failure: Option[String] = None
+    if !cut && ended != "END OK" {
+        failure = Some("\(scenario) \(phase) server: \(ended)")
+    } else if let Some(take said) = take client_end {
+        if said != "CLIENT OK" {
+            failure = Some("\(scenario) \(phase) client: \(said)")
+        }
+    }
+    let counts = latest.read(ops)
+    Ok(Phase(
+        image: take image,
+        counts: std.sim.fs.GateCounts(
+            all: counts.all,
+            writes: counts.writes,
+            barriers: counts.barriers,
+            sync_dirs: counts.sync_dirs,
+        ),
+        cut,
+        armed,
+        failure: take failure,
+        receipts: take receipts,
+    ))
+}
+
+fn rig(clock: Clock, random: Random, tasks: Tasks, net: Net, trace_sink: Telemetry) -> Rig {
+    Rig(clock: clock, random: random, tasks: tasks, net: net, trace_sink: trace_sink)
+}
+
+// The init phase: a fresh Store with its data installed and the
+// client's first session, whose credential every later phase reuses.
+fn initialized(rig: Rig, scenario: String) -> Result[(std.sim.fs.Fs, Seen), String] waits {
+    let mut seen = Seen(token: None, birth: host.wall_ms(rig.clock), floor: 0u64, acked: false)
+    let ran = run_phase(
+        rig,
+        std.sim.fs.new(),
+        std.sim.world.plan(0),
+        "init",
+        scenario,
+        mut seen,
+        None,
+    )?
+    if let None = seen.token {
+        return Error("\(scenario): init saved no credential")
+    }
+    let Phase(image: take image, ..) = take ran
+    Ok((take image, take seen))
+}
+
+// Cuts the write phase before each of its writes and barriers in turn (and once
+// uncut), loses what was not durable, and reopens: no commit a client saw is
+// lost (L1), each effect runs exactly once (C1), and a re-send after a finished
+// run commits nothing.
+fn cut_sweep(rig: Rig, scenario: String) -> Result[(), String] waits {
+    let (base, start) = initialized(rig, scenario)?
+    let mut uncut_seen = clone(start)
+    let uncut = run_phase(
+        rig,
+        clone(base),
+        std.sim.world.plan(1),
+        "write",
+        scenario,
+        mut uncut_seen,
+        None,
+    )?
+    if !uncut_seen.acked {
+        return Error("\(scenario): uncut run did not acknowledge its checkpoint")
+    }
+    let total = uncut.counts.writes
+    if total == 0u64 {
+        return Error("\(scenario): the write phase wrote nothing")
+    }
+    let Phase(image: take uncut_image, ..) = take uncut
+    let _ = run_phase(
+        rig,
+        take uncut_image,
+        std.sim.world.plan(2),
+        "read",
+        scenario,
+        mut uncut_seen,
+        None,
+    )?
+    let mut fired = 0u64
+    for k in 0u64 .. total + 1u64 {
+        let mut seen = clone(start)
+        let wrote = run_phase(
+            rig,
+            clone(base),
+            std.sim.world.plan(3u64 + k),
+            "write",
+            scenario,
+            mut seen,
+            Some(k),
+        )
+            ?=> |e| "cut \(k) of \(total): \(e)"
+        let Phase(image: take written, counts, cut, ..) = take wrote
+        let mut image = take written
+        if !cut && k < counts.writes {
+            return Error("\(scenario): cut \(k) of \(counts.writes) writes did not fire")
+        }
+        if cut {
+            fired += 1u64
+            let mut cut_plan = std.sim.world.plan(1000003u64 + k)
+            std.sim.fs.crash(mut image, mut cut_plan)
+        }
+        let _ = run_phase(
+            rig,
+            take image,
+            std.sim.world.plan(2000003u64 + k),
+            "read",
+            scenario,
+            mut seen,
+            None,
+        )
+            ?=> |e| "cut \(k) of \(total): \(e)"
+    }
+    if fired == 0u64 {
+        return Error("\(scenario): no cut was reached")
+    }
+    Ok(())
+}
+
+@test
+fn runner_cross_cuts(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    cut_sweep(rig(clock, random, tasks, net, trace_sink), "runner-cross")
+}
+
+@test
+fn runner_order_cuts(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    cut_sweep(rig(clock, random, tasks, net, trace_sink), "runner-order")
+}
+
+fn segment_sync(r: std.sim.world.Receipt) -> bool {
+    let name = match string.rfind(r.path, "/") {
+        Some(at) => string.from(string.slice(r.path, at + 1u64, string.byte_len(r.path))),
+        None => clone(r.path),
+    }
+    (r.op == "sync" || (r.op == "refused" && r.len > 0u64))
+        && string.starts_with(name, "j-")
+        && !string.ends_with(name, ".end")
+}
+
+// Fails each write-phase operation in turn with EIO. Every failed journal
+// segment sync stops the head, and after a power cut no acknowledged commit is
+// lost (L1) and each effect runs exactly once (C1). At least two such failures
+// fall after the client armed its sends.
+fn poison_sweep(rig: Rig) -> Result[(), String] waits {
+    let scenario = "poison-segment"
+    let (base, start) = initialized(rig, scenario)?
+    let mut probe_seen = clone(start)
+    let probe = run_ending(
+        rig,
+        clone(base),
+        std.sim.world.plan(1),
+        "write",
+        scenario,
+        mut probe_seen,
+        None,
+    )?
+    let total = probe.counts.all
+    if total == 0u64 {
+        return Error("poison-segment: the write phase did nothing")
+    }
+    let mut armed = 0u64
+    for site in 0u64 .. total + 16u64 {
+        let mut seen = clone(start)
+        let mut plan = std.sim.world.plan(3u64 + site)
+        std.sim.world.script(mut plan, site, Eio)
+        let wrote = run_ending(rig, clone(base), take plan, "write", scenario, mut seen, None)
+            ?=> |e| "site \(site): \(e)"
+        let mut hit: Option[String] = None
+        for r in wrote.receipts {
+            if r.site == site && segment_sync(r) {
+                if let Some(Eio) = r.fault {
+                    hit = Some("\(r.op) \(r.path) at \(r.at) len \(r.len)")
+                }
+            }
+        }
+        let Some(take op) = take hit else {
+            continue
+        }
+        if let Some(take failure) = clone(wrote.failure) {
+            return Error("site \(site) (\(op), armed \(wrote.armed)): \(failure)")
+        }
+        if wrote.armed {
+            armed += 1u64
+        }
+        let Phase(image: take written, ..) = take wrote
+        let mut image = take written
+        let mut cut_plan = std.sim.world.plan(1000003u64 + site)
+        std.sim.fs.crash(mut image, mut cut_plan)
+        let _ = run_phase(
+            rig,
+            take image,
+            std.sim.world.plan(2000003u64 + site),
+            "read",
+            scenario,
+            mut seen,
+            None,
+        )
+            ?=> |e| "site \(site): \(e)"
+    }
+    if armed < 2u64 {
+        return Error("poison-segment: \(armed) armed segment syncs failed")
+    }
+    Ok(())
+}
+
+@test
+fn runner_poison_segment(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    poison_sweep(rig(clock, random, tasks, net, trace_sink))
+}
