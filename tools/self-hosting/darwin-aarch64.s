@@ -56,15 +56,20 @@
     mov x25, sp
     mov x19, x16
     ldr x20, .Lconfig
-    load_static x0
-    mov x1, #0x310000
-    mov w2, #3                      // PROT_READ | PROT_WRITE
-    mov w3, #0x1002                 // MAP_PRIVATE | MAP_ANON (non-replacing; equality guard refuses if occupied)
-    mov w4, #-1
-    mov x5, #0
-    bl mmap
+    bl task_self_trap
+    cbz w0, .Lrefused
+    sub sp, sp, #16
     load_static x9
-    cmp x0, x9
+    str x9, [sp]
+    mov x1, sp
+    mov x2, #0x310000
+    mov w3, #0                      // VM_FLAGS_FIXED (non-replacing; KERN_NO_SPACE if occupied)
+    bl mach_vm_allocate
+    ldr x9, [sp]
+    add sp, sp, #16
+    cbnz w0, .Lrefused
+    load_static x10
+    cmp x9, x10
     b.ne .Lrefused
     load_state x21
     sub x21, x21, #4096
@@ -235,7 +240,7 @@
     mov x0, #0
     mov w2, #3                      // PROT_READ | PROT_WRITE
     mov w3, #0x1002                 // MAP_PRIVATE | MAP_ANON
-    mov w4, #-1
+    mov x4, #-1
     mov x5, #0
     bl mmap
     ldr x1, [sp, #64]

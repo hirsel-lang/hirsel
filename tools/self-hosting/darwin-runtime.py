@@ -28,6 +28,7 @@ ALLOWED_IMPORTS = (
     "geteuid",
     "getpeereid",
     "getsockopt",
+    "mach_vm_allocate",
     "mmap",
     "mprotect",
     "nanosleep",
@@ -38,6 +39,7 @@ ALLOWED_IMPORTS = (
     "shutdown",
     "signal",
     "socket",
+    "task_self_trap",
     "write",
     "writev",
 )
