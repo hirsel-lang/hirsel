@@ -6,7 +6,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SAMPLING = ROOT / "bench/sampling"
-SAMPLING_FILES = ("build.py", "dispatch.c", "sample.c", "rate.c", "native.hirsel", "samples.hirsel", "package.in")
+SAMPLING_FILES = ("build.py", "dispatch.c", "sample.c", "rate.c", "native.in", "samples.hirsel", "package.in")
 
 
 def _sha256(path):
