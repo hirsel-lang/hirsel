@@ -208,27 +208,16 @@ class RunnerPartitionTest(unittest.TestCase):
         self.assertEqual(len(covered), len(set(covered)), "duplicate R1 coverage across Buck targets")
         self.assertEqual(set(covered), set(expected), "Buck R1 targets miss or add laws")
 
-    def test_front_buck_targets_run_every_front_law_once_per_engine(self):
-        # A new @test in a Front law file joins its file's leaves; no leaf is empty, a
-        # FRONT_GROUPS group runs only in its own leaf on its engine, and the evaluator runs
-        # exactly the laws whose parameters the evaluator's test grants model.
-        from runner_rest import (EVALUATOR_GRANTS, FRONT_ENGINES, FRONT_FILES, FRONT_GROUPS, front_laws,
-                                 front_selection)
+    def test_front_buck_targets_are_retired_and_evaluator_grants_match_model(self):
+        # Runner Front leaves moved off Buck to tools/ci/hirsel_test.py (partition checked in
+        # tools/ci/test_hirsel_test.py). Keep evaluator grant parity checked against test_eval.rs.
+        from runner_rest import EVALUATOR_GRANTS
         model = re.search(r'const MODEL_GRANTS: [^=]*= \[(.*?)\];', (ROOT / 'crates/hirsel-core-driver/src/test_eval.rs').read_text(), re.S)
         self.assertEqual(EVALUATOR_GRANTS, frozenset(re.findall(r'\("core@1/core/\w+", "(\w+)"\)', model[1])))
-        self.assertEqual(runner_gates.FRONT_FILES, FRONT_FILES)
-        self.assertEqual(set(runner_gates.FRONT_GROUP_LEAVES), set(FRONT_GROUPS))
-        covered = []
-        for name, part, backends, host, _comp, _ev, _env, extra in runner_gates.RUNNER_FRONT_SPLITS:
-            self.assertIn(part, runner_tests.ALL_PARTS, name)
-            self.assertTrue(host and not extra and len(backends) == 1 and backends[0] in FRONT_ENGINES, name)
-            laws = front_selection(ROOT, part, None, backends[0])
-            self.assertTrue(laws, f"{name} runs no law")
-            covered.extend((backends[0], law) for _, law in laws)
-        self.assertEqual(len(covered), len(set(covered)), "a Front law runs in two leaves")
-        self.assertEqual(set(covered), {(eng, law) for eng in FRONT_ENGINES for name in FRONT_FILES
-                                        for law, grants in front_laws(ROOT, name).items()
-                                        if eng != 'evaluator' or grants <= EVALUATOR_GRANTS})
+        self.assertFalse(hasattr(runner_gates, "RUNNER_FRONT_SPLITS"))
+        emitted = []
+        runner_gates.runner_gates(emitted)
+        self.assertNotIn("core-runner-front-", "\n".join(emitted))
 
     def test_observe_drive_children_preserve_every_original_group_and_mix(self):
         groups = starlark_emit.OBSERVE_DRIVE_GROUPS
@@ -267,7 +256,7 @@ class RunnerPartitionTest(unittest.TestCase):
         self.assertEqual(len(s3_eval_covered), len(set(s3_eval_covered)), "duplicate store-s3 eval laws")
         self.assertEqual(set(s3_eval_covered), set(s3_eval_expected), "store-s3 eval parts mismatch LAW_GROUPS")
 
-    def test_store_s1_native_targets_partition_the_inventory_for_each_backend(self):
+    def test_store_s1_native_targets_keep_only_scripted_schedules_on_buck(self):
         with patch.object(starlark_emit, "emit") as emit:
             starlark_emit.emit_core_and_tool_script_gates([], "", lambda: None, lambda: None)
         gates = [call.kwargs for call in emit.call_args_list
@@ -276,36 +265,21 @@ class RunnerPartitionTest(unittest.TestCase):
             self.assertEqual(gate["files_env"]["HIRSEL_CONFIG_EXPORTER"],
                              "//:config-exporter", gate["name"])
         targets = [gate for gate in gates if "--compiler" in gate["args"] and "--checker-only" not in gate["args"]]
-        definitions = [f"store@1/store/test_{i:02}" for i in range(34)] + ["store@1/store/follow_schedules"]
-        inventory = {"tests": [{"definition": name} for name in reversed(definitions)]}
         by_name = {target["name"]: target for target in targets}
         expected_names = []
         for backend in ("cranelift", "llvm", "llvm-release"):
-            prefix = f"core-store-s1-{backend}"
-            covered = []
-            for shard in range(1, store_tests.S1_NATIVE_SHARDS + 1):
-                name = f"{prefix}-{shard}"
-                expected_names.append(name)
-                args = by_name[name]["args"]
-                self.assertEqual(args[2:6], ["--backend", backend, "--no-checker", "--native-shard"])
-                index, total = store_tests.parse_eval_shard(args[6])
-                self.assertEqual((index, total), (shard, store_tests.S1_NATIVE_SHARDS))
-                selected = store_tests.native_shard_definitions(inventory, index, total)
-                self.assertTrue(selected, name)
-                covered.extend(selected)
-            self.assertCountEqual(covered, definitions, backend)
-            name = f"{prefix}-schedules"
+            name = f"core-store-s1-{backend}-schedules"
             expected_names.append(name)
             self.assertEqual(by_name[name]["args"][2:], ["--backend", backend, "--no-checker", "--schedules-only"])
-        name = "core-store-s1-llvm-release-smoke"
-        expected_names.append(name)
-        self.assertEqual(by_name[name]["args"][2:], ["--backend", "llvm-release", "--no-checker", "--smoke"])
         self.assertCountEqual([target["name"] for target in targets], expected_names)
-        # Only the full optimized slices leave the sentinel's primary universe; the debug and
-        # Cranelift slices, the schedules and the smoke stay in it.
-        nightly = {target["name"] for target in targets if "nightly" in target.get("labels", [])}
-        self.assertEqual(nightly, {f"core-store-s1-llvm-release-{shard}"
-                                   for shard in range(1, store_tests.S1_NATIVE_SHARDS + 1)})
+        definitions = [f"store@1/store/test_{i:02}" for i in range(34)] + ["store@1/store/follow_schedules"]
+        inventory = {"tests": [{"definition": name} for name in reversed(definitions)]}
+        covered = [
+            defn
+            for shard in range(1, store_tests.S1_NATIVE_SHARDS + 1)
+            for defn in store_tests.native_shard_definitions(inventory, shard, store_tests.S1_NATIVE_SHARDS)
+        ]
+        self.assertCountEqual(covered, definitions)
 
     def test_arm_std_suite_runs_every_contract_in_both_modes_on_the_required_kernel(self):
         import aarch64

@@ -381,27 +381,19 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
                    "--backend", "evaluator", "--no-checker", "--eval-shard", f"{shard}/8"],
              bin_exes={"hirsel-core-contract-eval": "//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval"},
              files_env=store_s1_exporter, data=store_s1_data)
-    native_parts = [(f"-{part}", ["--native-shard", f"{part}/16"]) for part in range(1, 17)]
-    native_parts.append(("-schedules", ["--schedules-only"]))
+    # Pure Store S1 native shards and smoke run directly via tools/ci/hirsel_test.py; only the
+    # scripted-runtime schedule gates remain on Buck.
     for backend in ("cranelift", "llvm", "llvm-release"):
-        # The full optimized package runs nightly only (label `nightly`, outside the sentinel's
-        # `full-tests --primary`); the primary graph keeps its schedules and the --smoke selection.
-        release = backend == "llvm-release"
-        for suffix, selection in native_parts + ([("-smoke", ["--smoke"])] if release else []):
-            target = f"core-store-s1-{backend}{suffix}"
-            # Keep native package launches on the host. The LLVM schedule gates use the scripted runtime.
-            host = backend == "cranelift" or suffix != "-schedules"
-            nightly = release and "--native-shard" in selection
-            emit(out, "hirsel_script_test", name=target, script="core/tools/store_tests.py",
-                 host=host, labels=["nightly"] if nightly else [],
-                 args=["--compiler", f"buck-out/tmp/cargo-bin-exe/{target}/hirsel", "--backend", backend, "--no-checker", *selection],
-                 bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
-                 files_env=store_s1_exporter | {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-                                               **({"HIRSEL_STD_SCHEDULE_RUNTIME": "//:core-std-schedule-runtime[x86_64]",
-                                                   "HIRSEL_FAULT_TEST_COMPILER": "//:hirsel-cli-fault-laws",
-                                                   "HIRSEL_FAULT_LINK_KIT": "//tools/buck2/native-toolchain:kit"}
-                                                  if suffix == "-schedules" else {})},
-                 data=store_s1_data)
+        target = f"core-store-s1-{backend}-schedules"
+        emit(out, "hirsel_script_test", name=target, script="core/tools/store_tests.py",
+             host=(backend == "cranelift"),
+             args=["--compiler", f"buck-out/tmp/cargo-bin-exe/{target}/hirsel", "--backend", backend, "--no-checker", "--schedules-only"],
+             bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+             files_env=store_s1_exporter | {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
+                                           "HIRSEL_STD_SCHEDULE_RUNTIME": "//:core-std-schedule-runtime[x86_64]",
+                                           "HIRSEL_FAULT_TEST_COMPILER": "//:hirsel-cli-fault-laws",
+                                           "HIRSEL_FAULT_LINK_KIT": "//tools/buck2/native-toolchain:kit"},
+             data=store_s1_data)
     emit(out, "hirsel_library", name="core-store-crash-provider", crate="store_crash_bridge",
          crate_root="core/tools/store_crash_bridge.rs",
          srcs=["core/tools/store_crash_bridge.rs", "core/tools/store_crash_late.rs", "core/tools/store_crash_reach.rs", "core/tools/store_crash_snapshot.rs", "core/tools/store_crash_staged.rs", "core/tools/store_crash_sync.rs"],

@@ -120,33 +120,7 @@ RUNNER_R1_SPLITS = (
 )
 
 
-# The Runner Front's laws (NW-FR3) through `hirsel test`: a leaf per law file and engine (none
-# where no law of the file is left for that engine: each is in a group, or on the evaluator takes a
-# grant outside runner_rest.EVALUATOR_GRANTS) and one per runner_rest.FRONT_GROUPS group. The
-# evaluator threads groups are known reds, never in the pull-request step.
-# tools/tests/runner_partition.py checks these tables against runner_rest.
-FRONT_FILES = ("h2", "h3", "route", "edge", "fairness", "row", "h3-early", "link")
-FRONT_FILE_LEAVES = tuple((name, "cranelift") for name in FRONT_FILES) + tuple(
-    (name, "evaluator") for name in FRONT_FILES)
-FRONT_GROUP_LEAVES = (("h3", "threads", "evaluator"), ("edge", "threads", "evaluator"),
-                      ("edge", "idle", "evaluator"), ("edge", "idle", "cranelift"))
-RUNNER_FRONT_DATA = (
-    'glob(["core/core/**", "core/std/**", "core/programs/runner/**", "crates/hirsel-core-rt/include/**", ' + WORKSPACE
-    + ']) + ["core/tools/runner_host_laws.py", "core/tools/store_r6.py", "core/tools/frame_vectors.py", "core/tools/runner_host.py", '
-    '"core/tools/operator_fixture.py", "core/tools/runner_rest.py", "core/tools/std_native.py", '
-    '"core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", '
-    '"core/tools/store_tests.py", "core/tools/store_crash_tests.py", "core/tools/case_progress.py"]'
-)
-_FRONT_ENV = {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"}
-# Native route laws launch Places, so they run the installation that ships the places harness.
-_FRONT_PLACES = frozenset({("route", "cranelift")})
-RUNNER_FRONT_SPLITS = (
-    *((f"core-runner-front-{name}-{eng}", f"front-{name}", (eng,), True, (name, eng) not in _FRONT_PLACES, False,
-       RUNNER_PLACES_ENV if (name, eng) in _FRONT_PLACES else _FRONT_ENV, ())
-      for name, eng in FRONT_FILE_LEAVES),
-    *((f"core-runner-front-{name}-{group}-{eng}", f"front-{name}-{group}", (eng,), True, True, False, _FRONT_ENV, ())
-      for name, group, eng in FRONT_GROUP_LEAVES),
-)
+# Runner Front laws run directly through tools/ci/hirsel_test.py (off Buck).
 
 
 def _emit_runner_splits(out, splits, data_expr):
@@ -240,7 +214,6 @@ def runner_gates(out):
     # Both split into <=5 min sub-targets, with pure evaluator/non-Dir parts on RE.
     _emit_runner_splits(out, RUNNER_R1_SPLITS, RUNNER_BASE_DATA)
     _emit_runner_splits(out, RUNNER_R0_SPLITS, RUNNER_R0_DATA)
-    _emit_runner_splits(out, RUNNER_FRONT_SPLITS, RUNNER_FRONT_DATA)
     out.append("\n" + call("hirsel_script_test", name="core-runner-wire", script="core/tools/runner_tests.py",
                             host=True,
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-runner-wire/hirsel",
