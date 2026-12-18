@@ -1,11 +1,33 @@
 // Only the complete toolchain module has access to code.type_text and
 // the special resolution of its recursive of[T] declaration.
 fn supplied_codec(m: source.syntax.Module) -> bool {
-    let mut i = 0u64
+    let mut spans: List[(String, u64, u64)] = list.new()
     for u in m.units {
-        if u.name != "std.codec" { continue }
+        if u.name == LIBRARY_START { break }
+        list.push(mut spans, (clone(u.name), u.start, u.len))
+    }
+    standard_codec(m.source, spans)
+}
+
+// Whether the program units `names`, laid end to end in `text` up to `ends`, supply
+// the toolchain's std.codec.
+fn supplied_codec_text(text: Bytes, names: List[String], ends: List[u64]) -> bool {
+    let mut spans: List[(String, u64, u64)] = list.new()
+    for i in 0u64 .. list.len(names) {
+        let start = if i == 0 { 0u64 } else { ends[i - 1] }
+        list.push(mut spans, (clone(names[i]), start, ends[i] - start))
+    }
+    standard_codec(text, spans)
+}
+
+// Whether the units named std.codec among `spans` (name, start, length) are, in order,
+// exactly the toolchain's std.codec sources.
+fn standard_codec(source: Bytes, spans: List[(String, u64, u64)]) -> bool {
+    let mut i = 0u64
+    for s in spans {
+        if s.0 != "std.codec" { continue }
         let Some((size, digest)) = codec_source(i) else { return false }
-        if u.len != size || digest_bytes(list.slice(m.source, u.start, u.start + size)) != digest {
+        if s.2 != size || digest_bytes(list.slice(source, s.1, s.1 + size)) != digest {
             return false
         }
         i += 1
@@ -28,25 +50,93 @@ fn call_instance(
         return Ok(option.unwrap_or(instance_of(m, mut c, GENERIC_FUNCTION, index, bound, n)?, index))
     }
     let ty = bound[0]
-    let (u, name) = match c.tys[int.widen(ty)] {
-        types.RecordOf(r) => (m.records[int.widen(r)].unit, "codec_of_\(m.records[int.widen(r)].name)"),
-        types.SumOf(s) => (m.sums[int.widen(s)].unit, "codec_of_\(m.sums[int.widen(s)].name)"),
-        _ if ty == types.UNIT => (f.unit, "of_unit"),
-        _ if ty == types.BOOL || types.is_integer(ty) => (f.unit, "of_\(text(m, c, ty))"),
+    let (u, name, args): (u32, String, List[u32]) = match c.tys[int.widen(ty)] {
+        types.RecordOf(r) => (m.records[int.widen(r)].unit, "codec_of_\(m.records[int.widen(r)].name)", []),
+        types.SumOf(s) => (m.sums[int.widen(s)].unit, "codec_of_\(m.sums[int.widen(s)].name)", []),
+        types.ListOf(e) if e == types.U8 => (f.unit, "of_bytes", []),
+        types.ListOf(e) => (f.unit, "of_list", [e]),
+        types.OptionOf(e) => (f.unit, "of_option", [e]),
+        types.ResultOf(ok: a, err: b) => (f.unit, "of_result", [a, b]),
+        types.MapOf(k: a, v: b) => (f.unit, "of_map", [a, b]),
+        types.TupleOf(..) => {
+            let items = tuple_items(c, ty)
+            if list.len(items) > TUPLE_CODEC_MOST { return Error(refuse(m, n, "the codec of this type is outside the subset")) }
+            (f.unit, "codec_tuple_of\(list.len(items))", take items)
+        },
+        _ if ty == types.UNIT => (f.unit, "of_unit", []),
+        _ if ty == types.NEVER => (f.unit, "of_never", []),
+        _ if ty == types.STRING => (f.unit, "of_string", []),
+        _ if ty == types.BOOL || ty == types.CHAR || types.is_integer(ty)
+            || types.is_float(ty) => (f.unit, "of_\(text(m, c, ty))", []),
         _ => return Error(refuse(m, n, "the codec of this type is outside the subset")),
     }
     let start = m.units[int.widen(program_units(m))].start
     if let Some(rows) = map.get(m.symbols, string.as_bytes(name)) {
         for row in rows {
-            if row.unit != u || row.kind != source.syntax.FUNCTION_NAME { continue }
+            let module = row.unit == u || u == f.unit && m.units[int.widen(row.unit)].name == m.units[int.widen(u)].name
+            if !module || row.kind != source.syntax.FUNCTION_NAME { continue }
             let maker = m.functions[int.widen(row.row)]
-            if (c.standard_codec && u == f.unit || int.widen(source.syntax.token(m, maker.name).span.start) >= start)
-                && c.signatures[int.widen(row.row)].result == result {
+            if !(c.standard_codec && u == f.unit || int.widen(source.syntax.token(m, maker.name).span.start) >= start) {
+                continue
+            }
+            if !list.is_empty(args) && int.widen(maker.generics.len) == list.len(args) {
+                return Ok(option.unwrap_or(instance_of(m, mut c, GENERIC_FUNCTION, row.row, args, n)?, row.row))
+            }
+            if c.signatures[int.widen(row.row)].result == result {
                 return Ok(row.row)
             }
         }
     }
     Error(refuse(m, n, "the codec of this type is outside the subset"))
+}
+
+// The widest tuple whose codec the toolchain composes.
+const TUPLE_CODEC_MOST: u64 = 12
+
+// The element types of tuple type `t`, in order.
+fn tuple_items(c: Ctx, t: u32) -> List[u32] {
+    let mut items: List[u32] = list.new()
+    let mut at = t
+    while let types.TupleOf(head: h, rest: r) = c.tys[int.widen(at)] {
+        list.push(mut items, h)
+        at = r
+    }
+    items
+}
+
+// SEM-10's componentwise tuple codecs, which the toolchain supplies in std.codec for
+// every arity it composes: each part in order through its own codec, a tuple schema
+// of the parts, the parts' least sizes summed and empty when any part is.
+pub fn tuple_codec_source() -> String {
+    let mut code = string.new()
+    for n in 2u64 .. TUPLE_CODEC_MOST + 1 {
+        let mut params = string.new()
+        let mut tuple = string.new()
+        let mut codecs = string.new()
+        let mut put = string.new()
+        let mut read = string.new()
+        let mut built = string.new()
+        let mut schema = "    schema_tuple(mut s, \(n))?\n"
+        let mut least = string.new()
+        let mut empty = string.new()
+        for k in 0u64 .. n {
+            let sep = if k == 0 { "" } else { ", " }
+            string.push(mut params, "\(sep)T\(k): codec")
+            string.push(mut tuple, "\(sep)T\(k)")
+            string.push(mut codecs, "    let c\(k): Codec[T\(k)] = of()\n")
+            string.push(mut put, "    emit_with(x.\(k), c\(k), out)?\n")
+            string.push(mut read, "    let x\(k) = take_with(b, mut at, c\(k))?\n")
+            string.push(mut built, "\(sep)take x\(k)")
+            string.push(mut schema, "    schema_of(mut s, c\(k))?\n")
+            string.push(mut least, if k == 0 { "c0.smallest" } else { " + c\(k).smallest" })
+            string.push(mut empty, if k == 0 { "c0.empty" } else { " || c\(k).empty" })
+        }
+        string.push(mut code, "fn codec_tuple_encode\(n)[\(params)](x: (\(tuple)), out: Sink) -> Result[(), EncodeError] {\n\(codecs)\(put)    Ok(())\n}\n")
+        string.push(mut code, "fn codec_tuple_decode\(n)[\(params)](b: Bytes, mut at: u64) -> Result[(\(tuple)), DecodeError] {\n\(codecs)\(read)    Ok((\(built)))\n}\n")
+        string.push(mut code, "fn codec_tuple_describe\(n)[\(params)](mut s: Schema, _c: Codec[(\(tuple))]) -> Result[(), EncodeError] {\n\(codecs)\(schema)    Ok(())\n}\n")
+        string.push(mut code, "fn codec_tuple_of\(n)[\(params)]() -> Codec[(\(tuple))] noalloc {\n\(codecs)    storage_make(codec_tuple_encode\(n), codec_tuple_decode\(n), codec_tuple_describe\(n), \(least), \(empty))\n}\n")
+    }
+    code
 }
 
 type Wire {
