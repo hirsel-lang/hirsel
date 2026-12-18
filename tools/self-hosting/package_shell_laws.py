@@ -501,6 +501,32 @@ def exercise(compiler, kit, standard=None):
             **auth_checked,
             "lib/lib.hirsel": FILES["lib/lib.hirsel"] + b"\npub fn bad_in(i: Stdin) {}\n",
         }), mode="check", refuse=b"member capability unsupported")
+        # Causes comes from pure isolate() and is not a Tasks capability; entry parameters still refuse it.
+        causes_checked = {
+            **FILES,
+            "lib/lib.hirsel": FILES["lib/lib.hirsel"] + b"\npub fn check_fail() { let _ = isolate(fn() { fail(\"x\") }); if let Ok(Error(cs)) = isolate(fn() { fail(\"y\") }) { let _ = take cs } }\n",
+            "app/entry.hirsel": b"pub fn run() -> Result[(), Exit] { answer.check_fail(); Error(Exit(status: 41)) }\n",
+        }
+        request("check isolate causes needs no Tasks grant", capture(causes_checked), mode="check")
+        request("check entry Causes parameter refused", capture({
+            **FILES,
+            "app/entry.hirsel": b"pub fn run(c: Causes) -> Result[(), Exit] { let _ = view c; Error(Exit(status: 41)) }\n",
+        }), mode="check", refuse=b"unsupported or repeated entry capability")
+        # Pure memory handles (arc/box/shared) are not host capabilities; task/env handle calls stay refused.
+        arc_checked = {
+            **FILES,
+            "lib/lib.hirsel": FILES["lib/lib.hirsel"] + b"\npub fn keep(n: u64) -> u64 { let a = arc.new(n); let b = arc.share(a); drop(take a); drop(take b); n }\n",
+            "app/entry.hirsel": b"pub fn run() -> Result[(), Exit] { let _ = answer.keep(41); Error(Exit(status: 41)) }\n",
+        }
+        request("check arc handles need no host grant", capture(arc_checked), mode="check")
+        request("check non-memory handle call still refused", capture({
+            **FILES,
+            "app/entry.hirsel": b"pub fn run() -> Result[(), Exit] { let _ = channel.new::[u64](1); Error(Exit(status: 41)) }\n",
+        }), mode="check", refuse=b"member capability unsupported")
+        request("check Tasks parameter in dep still refused", capture({
+            **FILES,
+            "lib/lib.hirsel": FILES["lib/lib.hirsel"] + b"\npub fn bad_task(t: Tasks) {}\n",
+        }), mode="check", refuse=b"member capability unsupported")
         request("test-only alias", capture({
             **wide, "app/entry.hirsel": wide["app/entry.hirsel"].replace(b"value()", b"util.value()"),
         }), refuse=b"app/entry.hirsel")
