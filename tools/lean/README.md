@@ -77,6 +77,12 @@ key and every point read invalidates its recorded readers, including readers of
 absent values. Replay may reorder, deduplicate or include extra keys. Deletion
 means absence. A conversion error must abort the round.
 
+For a deterministic sequence of point reads, `recheck_trace_iff` derives the
+dependency condition from the old read trace. Later reads can depend on earlier
+answers. If all the old answers are unchanged, execution follows the same path.
+Otherwise the first changed answer invalidates the dependent row. The reverse
+index must include those reads even when a lookup returned no value.
+
 This is a model of one successful round of `collect_dirty` and `replay_built_rows`
 in `core/programs/store/store-catchup.hirsel`. The caller must establish initial
 agreement, complete changes, sufficient read dependencies and coverage of the

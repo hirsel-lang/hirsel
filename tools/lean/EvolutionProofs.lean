@@ -10,6 +10,35 @@ open Hirsel
 
 variable {P K V W : Type}
 
+/-- A deterministic row view can branch on previous point reads, including
+    failed lookups. The trace is taken on the old snapshot only. -/
+inductive Query (P V W : Type) where
+  | done (value : Option W)
+  | read (point : P) (next : Option V → Query P V W)
+
+namespace Query
+variable [DecidableEq P]
+
+def run (db : Map P V) : Query P V W → Option W
+  | .done v => v
+  | .read p next => run db (next (db.get p))
+
+def trace (db : Map P V) : Query P V W → List P
+  | .done _ => []
+  | .read p next => p :: trace db (next (db.get p))
+
+theorem stable (before final : Map P V) (q : Query P V W)
+    (same : ∀ p ∈ q.trace before, before.get p = final.get p) :
+    q.run before = q.run final := by
+  induction q with
+  | done => rfl
+  | read p next ih =>
+    have head := same p (by simp [trace])
+    rw [run, run, ← head]
+    exact ih _ fun j hj => same j (by simp [trace, hj])
+
+end Query
+
 /-- A changed source point invalidates its own row even if it had no prior
     entry. Other tables can affect the result through recorded point reads. -/
 def dirty (source : P → Option K) (readers : P → List K) (changes : List P) : List K :=
@@ -67,14 +96,39 @@ theorem recheck_iff [DecidableEq P] [DecidableEq W]
   · intro allRows k hk
     simpa [read_replay, hk] using allRows k
 
+/-- For deterministic point reads the old read trace suffices, even when
+    later queries depend on earlier answers. -/
+theorem recheck_trace_iff [DecidableEq P] [DecidableEq W]
+    (source : P → Option K) (readers : P → List K) (changes : List P)
+    (before final : Map P V) (view : K → Query P V W)
+    (rows : Map K W) (after : K → Option W) (keys : List K)
+    (initial : ∀ k, rows.get k = (view k).run before)
+    (complete : ∀ p, before.get p ≠ final.get p → p ∈ changes)
+    (reads : ∀ k, ∀ p ∈ (view k).trace before, source p = some k ∨ k ∈ readers p)
+    (covered : ∀ k, k ∈ dirty source readers changes → k ∈ keys) :
+    keys.all (fun k => decide (after k = (view k).run final)) = true ↔
+      ∀ k, (replay after rows keys).get k = (view k).run final := by
+  apply recheck_iff source readers changes before final (fun db k => (view k).run db)
+    rows after keys initial complete _ covered
+  intro k same
+  exact Query.stable before final (view k) fun p hp => same p (reads k p hp)
+
 /- A previously absent lookup becomes present. Checking just the changed
    table's own key passes but leaves the dependent row stale. -/
 private def prepared : Map Nat Nat := Map.empty.insert 0 7
+private def lookupView (k : Nat) : Query Nat Nat Nat :=
+  if k = 1 then .done none  -- The lookup point belongs to a different table.
+  else .read k fun row => if k = 0 then
+    .read 1 fun other => .done (other.or row)
+  else .done row
 private def expected (k : Nat) : Option Nat :=
-  if k = 0 then some 9 else if k = 2 then some 4 else none
+  (lookupView k).run ((prepared.insert 1 9).insert 2 4)
 private def stale (k : Nat) : Option Nat := if k = 2 then some 4 else prepared.get k
 private def own (p : Nat) : Option Nat := if p = 1 then none else some p
 private def users (p : Nat) : List Nat := if p = 1 then [0] else []
+
+example : (lookupView 0).trace prepared = [0, 1] ∧
+    (lookupView 0).run prepared = some 7 := by decide
 
 example :
     let keys := dirty own (fun _ => []) [1, 2]

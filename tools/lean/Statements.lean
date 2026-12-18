@@ -148,6 +148,18 @@ example [DecidableEq P] [DecidableEq W]
       ∀ k, (replay after rows keys).get k = view final k :=
   recheck_iff source readers changes before final view rows after keys initial complete reads covered
 
+example [DecidableEq P] [DecidableEq W]
+    (source : P → Option K) (readers : P → List K) (changes : List P)
+    (before final : Map P V) (view : K → Query P V W)
+    (rows : Map K W) (after : K → Option W) (keys : List K)
+    (initial : ∀ k, rows.get k = (view k).run before)
+    (complete : ∀ p, before.get p ≠ final.get p → p ∈ changes)
+    (reads : ∀ k, ∀ p ∈ (view k).trace before, source p = some k ∨ k ∈ readers p)
+    (covered : ∀ k, k ∈ changes.flatMap (fun p => (source p).toList ++ readers p) → k ∈ keys) :
+    keys.all (fun k => decide (after k = (view k).run final)) = true ↔
+      ∀ k, (replay after rows keys).get k = (view k).run final :=
+  recheck_trace_iff source readers changes before final view rows after keys initial complete reads covered
+
 end Evolution
 
 /-! Axiom audit: every theorem this project declares, in any of its modules, may rest only on
