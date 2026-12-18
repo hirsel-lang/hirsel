@@ -31,8 +31,8 @@ STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
        "float", "float-ieee", "float-math", "cursor")
 
 
-def layout(compiler, kit, work):
-    """Lay the command line package out as one Direct program."""
+def units():
+    """The (module, source) units of the command line package and everything it uses, entry module last."""
     units = [(f"std.{stem.partition('-')[0]}", Path(f"core/std/{stem}.hirsel").read_bytes()) for stem in STD]
     for module in ("docs_library", "environment_plan"):
         units.append((f"evaluator.{module}", Path(f"compiler/hirsel-guest-eval/{module}.hirsel").read_bytes()))
@@ -40,7 +40,12 @@ def layout(compiler, kit, work):
     manifest = (PACKAGE / "hirsel.hcfg").read_text()
     units.extend((module, (PACKAGE / file).read_bytes())
                  for file, module in re.findall(r'\("([^"]+\.hirsel)", "(\w+)"\)', manifest))
-    return standalone(compiler, kit, units, [], work / "cli-args", 8 << 20)
+    return units
+
+
+def layout(compiler, kit, work):
+    """Lay the command line package out as one Direct program."""
+    return standalone(compiler, kit, units(), [], work / "cli-args", 8 << 20)
 
 
 def run(program, argv, data=b"", timeout=60):
