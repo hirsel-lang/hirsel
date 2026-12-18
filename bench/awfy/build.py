@@ -10,6 +10,7 @@ import re
 import subprocess
 import shutil
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -394,28 +395,43 @@ def rust(args, matched=False):
     source = args.out / "rust-src"
     main = stage_awfy_rust(args.rust, source)
     sources = [("harness", main)]
-    if getattr(args, "hello", True):
-        sources.append(("hello", HERE / "hello.rs"))
-    if matched:
-        standard = source
-        source = args.out / "rust-pool-src"
-        shutil.copytree(standard, source)
-        variants = sorted((HERE / "pool-ports/rust").glob("*.rs"))
-        for variant in variants:
-            shutil.copyfile(variant, source / variant.name)
-        main = source / "main.rs"
-        port(main, main, {
-            "mod som;": "mod som;\n" + "\n".join(f"mod {variant.stem};" for variant in variants),
-            "havlak::inner(inner)": "havlak_pool::benchmark(inner)",
-            "cd::inner(inner)": "cd_pool::inner(inner)",
-            "deltablue::inner(inner)": "deltablue_pool::inner(inner)",
-            "small::list_inner(inner, input)": "small::verify_numbers(inner, input, 15, |n| linked_small::list(n.into()) == 10)",
-            "small::towers_inner(inner, input)": "small::verify_numbers(inner, input, 13, |n| linked_small::towers(n as usize) == 8191)",
-            "    match name {\n": '    match name {\n'
-            '        "JsonPool" => (0..inner).all(|_| json_pool::benchmark(input.as_bytes()) == 156),\n'
-            '        "StoragePool" => small::verify_numbers(inner, input, 7, |n| trees_pool::benchmark(n as u32) == 5461),\n',
-        })
-        sources.append(("pool_index", main))
+    need_hello = getattr(args, "hello", True)
+    ctrl_ctx = None
+    try:
+        ctrl = None
+        if need_hello or matched:
+            if str(ROOT) not in sys.path:
+                sys.path.insert(0, str(ROOT))
+            from bench.http import controls
+            ctrl_ctx = tempfile.TemporaryDirectory()
+            ctrl = controls.stage(getattr(args, "rust_control", None), "awfy", Path(ctrl_ctx.name) / "ctrl")
+        if need_hello:
+            hello_copy = args.out / "rust-hello.rs"
+            shutil.copyfile(ctrl / "hello.rs", hello_copy)
+            sources.append(("hello", hello_copy))
+        if matched:
+            standard = source
+            source = args.out / "rust-pool-src"
+            shutil.copytree(standard, source)
+            variants = sorted((ctrl / "pool-ports/rust").glob("*.rs"))
+            for variant in variants:
+                shutil.copyfile(variant, source / variant.name)
+            main = source / "main.rs"
+            port(main, main, {
+                "mod som;": "mod som;\n" + "\n".join(f"mod {variant.stem};" for variant in variants),
+                "havlak::inner(inner)": "havlak_pool::benchmark(inner)",
+                "cd::inner(inner)": "cd_pool::inner(inner)",
+                "deltablue::inner(inner)": "deltablue_pool::inner(inner)",
+                "small::list_inner(inner, input)": "small::verify_numbers(inner, input, 15, |n| linked_small::list(n.into()) == 10)",
+                "small::towers_inner(inner, input)": "small::verify_numbers(inner, input, 13, |n| linked_small::towers(n as usize) == 8191)",
+                "    match name {\n": '    match name {\n'
+                '        "JsonPool" => (0..inner).all(|_| json_pool::benchmark(input.as_bytes()) == 156),\n'
+                '        "StoragePool" => small::verify_numbers(inner, input, 7, |n| trees_pool::benchmark(n as u32) == 5461),\n',
+            })
+            sources.append(("pool_index", main))
+    finally:
+        if ctrl_ctx is not None:
+            ctrl_ctx.cleanup()
     for module, source in sources:
         subprocess.run([ROOT / "tools/capped", "rustc", "--edition=2021", "-C", "opt-level=3", "-C", "debuginfo=1",
                         source, "-o", args.out / f"rust-{module}"],
@@ -434,6 +450,7 @@ def main():
                         default=["hello", "harness", "pools"])
     parser.add_argument("--goose", type=Path, help="Goose release compiler")
     parser.add_argument("--rust", type=Path, help="Resid's bench/v2/t1-awfy/rust directory")
+    parser.add_argument("--rust-control", type=Path, help="offline source root for frozen AWFY hello.rs and pool-ports/rust")
     args = parser.parse_args()
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)

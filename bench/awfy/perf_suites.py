@@ -110,6 +110,7 @@ def prepare(args):
         entries = ("harness", "pools", "pool_index")
         inputs = argparse.Namespace(out=out, artifacts=args.artifacts, upstream=upstream, goose=goose,
             clang=args.peer_tools / "bin/cc", rust=checkout["resid"] / "bench/v2/t1-awfy/rust", env=env, hello=False,
+            rust_control=getattr(args, "awfy_control", None),
             hirsel_entries=entries, goose_entries=entries)
         build.rust(inputs, matched=True)
         build.goose(inputs, matched=True)

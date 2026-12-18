@@ -75,6 +75,16 @@ CRATES = {
         "structures.rs": "fb91bd9435c8f0476b38132671f60a76be38f57c764fb0470c9374e271bdacf8",
         "unionfind.rs": "24f484862ea112f698f6ce2c58127d2ddb9dab11cc098619a07ac8c938ee7f10",
     }),
+    # Frozen AWFY Rust hello probe and matched pool ports (bench/awfy/build.py).
+    "awfy": ("bench/awfy", {
+        "hello.rs": "c8e0583694bb1e0188dbe28fe0d65ac1130723c55f968b6262b906c147f72549",
+        "pool-ports/rust/cd_pool.rs": "76fb134517338427a52003090f803a468b667d7ba171f2dde997d46892b5a4e6",
+        "pool-ports/rust/deltablue_pool.rs": "cc6b466f67b8e1b1413844eb439105b11269423b44727db9344f458b9121f0ac",
+        "pool-ports/rust/havlak_pool.rs": "71d66716eeb807b12dd40c88e4453616dd9443475089443622faf78b2be483f2",
+        "pool-ports/rust/json_pool.rs": "c8e119c90dc585927453b8e055058ca155dce42f578b964ed585a801d8e4c726",
+        "pool-ports/rust/linked_small.rs": "2a7fcb05edbc62d4865e9c0b84c5e2400b3e9c0ac460d5808936f56ac41b7544",
+        "pool-ports/rust/trees_pool.rs": "315949c0b1b7d52b9041a335843080dbf52855bf3052f4103a6efa1a9b30c71d",
+    }),
 }
 # Pinned files outside a crate's directory that its sources include by relative path,
 # by repository-relative path. The langarena pair is shared with the langarena peers.

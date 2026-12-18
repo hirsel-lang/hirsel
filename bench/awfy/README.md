@@ -120,7 +120,7 @@ Build the harnesses as above, then sample the pool cases at the same AWFY
 sizes. Each Hirsel and Goose run must report `verified checksum=156` for
 Json and `verified checksum=5461` for Storage. These are the AWFY reference
 operations length and tree node count. The Rust denominator uses the
-matched ports in `pool-ports/rust`, compiled separately from the original
+matched ports supplied offline via `--rust-control` (`bench/awfy/hello.rs` and `bench/awfy/pool-ports/rust/*.rs` at `1163d25ed7fd1151459fc48aa21dac0392a6eb7f`), compiled separately from the original
 Resid harness. Do not use original `Json` or `Storage` as pool denominators.
 
 ```sh

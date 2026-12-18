@@ -174,7 +174,12 @@ def perf_board_kits():
         remote = True,
     )
     kits = {
-        "awfy": rustc | {"goose": ":board-goose", "awfy": ":awfy-peer", "resid": ":board-resid", "strip": ":board-strip", "cmake": ":board-cmake"},
+        "awfy": rustc | {"goose": ":board-goose", "awfy": ":awfy-peer", "resid": ":board-resid", "strip": ":board-strip", "cmake": ":board-cmake"} | {
+            "awfy-control/bench/awfy/" + name: ":awfy-control-" + name.replace("/", "-").removesuffix(".rs")
+            for name in ("hello.rs", "pool-ports/rust/cd_pool.rs", "pool-ports/rust/deltablue_pool.rs",
+                         "pool-ports/rust/havlak_pool.rs", "pool-ports/rust/json_pool.rs",
+                         "pool-ports/rust/linked_small.rs", "pool-ports/rust/trees_pool.rs")
+        },
         "langarena": rust | {"goose": ":board-goose", "goose-source": ":board-goose-source", "langarena": ":arena-peer", "cmake": ":board-cmake"},
         "structures": rustc | {
             "structures-control/bench/structures/rust/" + name: ":structures-control-" + name.removesuffix(".rs")
