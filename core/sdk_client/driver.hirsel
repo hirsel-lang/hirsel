@@ -1,0 +1,234 @@
+pub const INITIAL_BACKOFF_MS: u64 = 100
+
+pub const MAX_BACKOFF_MS: u64 = 10000
+
+pub const STABLE_MS: u64 = 30000
+
+pub fn next_backoff(ms: u64) -> u64 {
+    if ms >= MAX_BACKOFF_MS / 2 {
+        MAX_BACKOFF_MS
+    } else {
+        ms * 2
+    }
+}
+
+type Timer {
+    operation: u64,
+    due_us: u64,
+}
+
+type Link = Down | Closing | Dialing(u64) | Up(u64, u64)
+
+pub opaque type Driver {
+    state: kernel.ClientState,
+    credential: Option[Bytes],
+    link: Link,
+    backoff_ms: Option[u64],
+    retry_us: Option[u64],
+    timers: List[Timer],
+    work: List[wire.StepEffect],
+    queued: List[wire.StepEffect],
+}
+
+pub type Action: key = Dial(u64, Option[Bytes]) | Write(u64, Bytes) | Disconnect(Option[u64])
+
+pub fn new(take place: kernel.PlaceConfiguration, nonce: u64) -> Driver {
+    Driver(
+        state: kernel.new(take place, nonce),
+        credential: None,
+        link: Down,
+        backoff_ms: None,
+        retry_us: None,
+        timers: list.new(),
+        work: list.new(),
+        queued: list.new(),
+    )
+}
+
+pub fn credential(mut d: Driver, take token: Option[Bytes]) {
+    d.credential = take token
+}
+
+pub fn reconnecting(mut d: Driver) {
+    d.backoff_ms = Some(INITIAL_BACKOFF_MS)
+}
+
+pub fn state(d: Driver) -> View[kernel.ClientState] in d {
+    view d.state
+}
+
+fn apply(
+    mut d: Driver,
+    input: wire.StepInput,
+    now_us: u64,
+    size: u64,
+    peer: bool,
+) -> wire.StepOutput {
+    let mut out = kernel.step(mut d.state, input, now_us, size, peer)
+    if kernel.phase(d.state) != Offline {
+        d.retry_us = None
+    }
+    let mut effects = replace(mut out.effects, list.new())
+    std.list.reverse(mut effects)
+    while let Some(take effect) = list.pop(mut effects) {
+        list.push(mut d.queued, take effect)
+    }
+    take out
+}
+
+pub fn submit(mut d: Driver, take cmd: wire.HostCommand, now_us: u64) -> Option[wire.EndReason] {
+    let wire.StepOutput(refusal: take refusal, ..) = apply(mut d, Host(take cmd), now_us, 0, true)
+    take refusal
+}
+
+pub fn pull(mut d: Driver, budget: wire.Budget, now_us: u64) -> wire.PullResult {
+    let wire.StepOutput(pull: take pulled, ..) = apply(mut d, Host(Pull(budget)), now_us, 0, true)
+    match pulled {
+        Some(take result) => take result,
+        None => Empty,
+    }
+}
+
+pub fn connected(mut d: Driver, attempt: u64, now_us: u64) {
+    if let Dialing(id) = d.link {
+        if id == attempt {
+            d.link = Up(id, now_us)
+            let _ = apply(mut d, Completed(id, Done), now_us, 0, true)
+        }
+    }
+}
+
+pub fn lost(mut d: Driver, attempt: u64, code: u32, peer: bool, now_us: u64) {
+    match d.link {
+        Down | Closing => return,
+        Dialing(id) => {
+            if attempt != id {
+                return
+            }
+        },
+        Up(id, since) => {
+            if attempt != id {
+                return
+            }
+            if d.backoff_ms != None && int.saturating_sub(now_us, since) >= STABLE_MS * 1000 {
+                d.backoff_ms = Some(INITIAL_BACKOFF_MS)
+            }
+        },
+    }
+    d.link = Down
+    let _ = apply(mut d, Lost(attempt, code), now_us, 0, peer)
+    if let Some(delay) = d.backoff_ms {
+        if kernel.phase(d.state) == Offline {
+            d.retry_us = Some(int.saturating_add(now_us, delay * 1000))
+            d.backoff_ms = Some(next_backoff(delay))
+        }
+    }
+}
+
+pub fn receive(mut d: Driver, attempt: u64, data: Bytes, now_us: u64) {
+    let Up(id, _) = d.link else {
+        return
+    }
+    if attempt != id {
+        return
+    }
+    let decoded: Result[wire.Frame, std.codec.DecodeError] = std.codec.decode(std.codec.of(), data)
+    match decoded {
+        Ok(take frame) => {
+            let _ = apply(mut d, Received(id, take frame), now_us, list.len(data), true)
+        },
+        Error(_) => {
+            lost(mut d, id, 1007, false, now_us)
+            d.link = Closing
+        },
+    }
+}
+
+pub fn wake(mut d: Driver, now_us: u64) {
+    let mut i = 0u64
+    while i < list.len(d.timers) {
+        if d.timers[i].due_us <= now_us {
+            let timer = std.list.swap_remove(mut d.timers, i)
+            let _ = apply(mut d, Completed(timer.operation, Done), now_us, 0, true)
+        } else {
+            i += 1
+        }
+    }
+    if let Some(retry) = d.retry_us {
+        if retry <= now_us {
+            d.retry_us = None
+            let _ = submit(mut d, Reconnect, now_us)
+        }
+    }
+}
+
+pub fn wait_us(d: Driver, now_us: u64, limit: u64) -> u64 {
+    let mut delay = limit
+    if let Some(due) = d.retry_us {
+        delay = order.min(delay, int.saturating_sub(due, now_us))
+    }
+    for timer in d.timers {
+        delay = order.min(delay, int.saturating_sub(timer.due_us, now_us))
+    }
+    delay
+}
+
+pub fn completed(mut d: Driver, id: u64, now_us: u64) {
+    let _ = apply(mut d, Completed(id, Done), now_us, 0, true)
+}
+
+pub fn action(mut d: Driver, now_us: u64, wall_ms: u64) -> Option[Action] {
+    if let Closing = d.link {
+        d.link = Down
+        return Some(Disconnect(None))
+    }
+    loop {
+        if list.len(d.work) == 0 {
+            while let Some(take pending) = list.pop(mut d.queued) {
+                list.push(mut d.work, take pending)
+            }
+        }
+        let Some(
+            wire.StepEffect(operation: id, request: take request),
+        ) = list.pop(mut d.work) else {
+            return None
+        }
+        let done: wire.Completion = match request {
+            Credential => Credential(clone(d.credential)),
+            Connect => {
+                d.link = Dialing(id)
+                return Some(Dial(id, clone(d.credential)))
+            },
+            Send(frame) => {
+                if let Up(attempt, _) = d.link {
+                    let mut data: Bytes = list.new()
+                    if let Error(
+                        _,
+                    ) = std.codec.encode(
+                        (std.codec.of() : std.codec.Codec[wire.Frame]),
+                        mut data,
+                        frame,
+                    ) {
+                        lost(mut d, attempt, 1007, false, now_us)
+                        return Some(Disconnect(None))
+                    }
+                    return Some(Write(id, take data))
+                }
+                Done
+            },
+            Hangup => {
+                d.link = Down
+                return Some(Disconnect(Some(id)))
+            },
+            Clock => Time(wall_ms),
+            WaitUntil(until) => {
+                let ms = int.saturating_sub(until, wall_ms)
+                let due_us = int.saturating_add(now_us, int.saturating_mul(ms, 1000u64))
+                list.push(mut d.timers, Timer(operation: id, due_us))
+                continue
+            },
+            Storage(_) => Failed("CapabilityUnavailable"),
+        }
+        let _ = apply(mut d, Completed(id, take done), now_us, 0, true)
+    }
+}
