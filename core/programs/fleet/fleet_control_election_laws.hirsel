@@ -187,7 +187,7 @@ type Won: send {
     roster: fleet_kernel.roster.Roster
 }
 
-fn stand_by(take s: Standby) -> Won waits {
+fn elect_standby(take s: Standby) -> store.Db waits {
     let link = SimLink(endpoint: s.endpoint, host: "spare.test", seed: 21)
     let e = Election(
         expected: s.expected,
@@ -209,7 +209,11 @@ fn stand_by(take s: Standby) -> Won waits {
         provide.random(22),
     ))
     let _ = take observer
-    let mut db = take owner
+    take owner
+}
+
+fn stand_by(take s: Standby) -> Won waits {
+    let mut db = elect_standby(take s)
     let Ok((cell, take tables, take sent, _, epoch, _)) = controller_schema(mut db, Migrate) else {
         fail("the new controller could not declare the controller schema")
     }
@@ -1542,5 +1546,216 @@ fn fleet_latch_and_outbox_survive_election(
     result.unwrap(store.close(take db))
     let _ = take watcher
     let _ = s3.bucket.finish(take bucket)
+    Ok(())
+}
+
+// Read the adopted prefix before the successor issues any transaction of its own.
+type RecoveredBatch: send {
+    claim: store.Claim,
+    version: u64,
+    batch: Option[List[Inline[u8, 32]]]
+}
+
+fn recover_confirmation(take s: Standby) -> RecoveredBatch waits {
+    let mut db = elect_standby(take s)
+    let claim = result.unwrap(store.claim_of(db))
+    let version = store.version(store.snapshot(db))
+    let (take control, _) = recovery_control(mut db)
+    assert(store.version(store.snapshot(db)) == version)
+    let batch = result
+        .unwrap(store.cell_get(
+        result.unwrap(store.reader(db)),
+        store.snapshot(db),
+        control.tables.confirmation_batch,
+    ))
+    result.unwrap(store.close(take db))
+    RecoveredBatch(claim: take claim, version, batch: take batch)
+}
+
+// Only one transaction is attempted after the founding prefix. Select its first
+// Head PUT by peer and ordinal, independently of the result seen by the issuer.
+fn confirmation_put(report: s3.sim.Report, nth: u64) -> u64 {
+    let mut puts = 0u64
+    for i in 0 .. list.len(report.requests) {
+        let r = report.requests[i]
+        if r.key == ELECT_HEAD && r.method == "PUT" && !from_spare(report, r.request) {
+            puts += 1
+            if puts == nth {
+                return i
+            }
+        }
+    }
+    fail("no conditional Head PUT for the confirmation")
+}
+
+// These are the two failed barriers, not general rules for other fault schedules.
+// The HTTP outcome is observed independently of the issuer's knowledge.
+fn agrees_with_head(attempt: live.ConfirmationAttempt, applied: bool, old_epoch: u64) -> bool {
+    if attempt.acknowledged || attempt.signatures != 0 {
+        return false
+    }
+    match attempt.barrier_error {
+        Some(Undecided) => applied,
+        Some(Fenced(epoch)) => !applied && epoch == old_epoch,
+        _ => false,
+    }
+}
+
+fn confirmation_takeover(
+    c: Clock,
+    tasks: Tasks,
+    out: Stdout,
+    nth: u64,
+    lose_reply: bool,
+) -> (store.StoreId, u64, u64, u32, u64, Inline[u8, 32]) waits {
+    // A one-shot lost reply can be resolved by a read-back. Cut only the
+    // incumbent's wire to keep the acknowledgement ambiguous through takeover.
+    let holds: List[s3.sim.Hold] = if lose_reply {
+        [
+            s3.sim.Hold(
+                method: "PUT",
+                key: ELECT_HEAD,
+                from: nth,
+                count: 1,
+                until: At(0),
+                then: CutWire(true),
+            ),
+        ]
+    } else {
+        race_holds(nth, false)
+    }
+    let bucket = s3.bucket.start(tasks, c, elect_spec(take holds))
+    let mut inc = found_incumbent(bucket, tasks)
+    let (take control, _) = recovery_control(mut inc.db)
+    let revision = store.version(store.snapshot(inc.db))
+    assert(
+        result
+            .unwrap(store.cell_get(
+            result.unwrap(store.reader(inc.db)),
+            store.snapshot(inc.db),
+            control.tables.confirmation_batch,
+        ))
+            == None,
+    )
+    let standby = Standby(
+        endpoint: bucket.endpoint,
+        network: bucket.network,
+        time: bucket.time,
+        tasks,
+        expected: inc.control,
+    )
+    let running = task.spawn(tasks, bytes 67108864, take standby, recover_confirmation)
+    let (take signer, _) = law1_signer(provide.random(85))
+    let epoch = inc.incarnation
+    let challenge = 4u64
+    let mut attempt = live.test_confirmation_attempt(control, mut inc.db, signer, epoch, challenge)
+    let ticket = attempt.ticket
+    let digest = attempt.digest
+    let Journal(seq, branch, version) = ticket.mark else {
+        fail("confirmation has no journal ticket")
+    }
+    assert(ticket.store == inc.control && branch == 0 && version == revision + 1)
+    let won = result.unwrap(task.join(take running))
+    let before = option.unwrap(live.claim_pair(inc.claim))
+    let after = option.unwrap(live.claim_pair(won.claim))
+    assert(after.epoch == before.epoch + 1 && after.holder != before.holder)
+    let Incumbent(db: take db, ..) = take inc
+    let _ = store.close(take db)
+    let report = s3.bucket.finish(take bucket)
+    let t = audit(report)
+    let index = confirmation_put(report, nth)
+    let put = report.requests[index]
+    let last = head_write(report, report.requests[t.last_beat].request)
+    let adopted = head_write(report, report.requests[t.adopt].request)
+    let (old, _) = result.unwrap(store.history.history_decode_head_attach(last.data))
+    let (new, _) = result.unwrap(store.history.history_decode_head_attach(adopted.data))
+    assert(old.head.store.hi == ticket.store.hi && old.head.store.lo == ticket.store.lo)
+    assert(new.head.store.hi == ticket.store.hi && new.head.store.lo == ticket.store.lo)
+    assert(old.head.pair.epoch == before.epoch && new.head.pair.epoch == after.epoch)
+    assert(
+        old.head.pair.holder.hi == before.holder.hi && old.head.pair.holder.lo == before.holder.lo,
+    )
+    assert(new.head.pair.holder.hi == after.holder.hi && new.head.pair.holder.lo == after.holder.lo)
+    assert(store.history.history_ref_matches(old.head.entry, new.head.entry))
+    assert(put.applied == lose_reply)
+    // Head history positions include schema changes and cuts. Compare them to
+    // their own predecessor, never to the ticket's journal frame number.
+    let prior = confirmation_put(report, nth - 1)
+    let previous = head_write(report, report.requests[prior].request)
+    let (prefix, _) = result.unwrap(store.history.history_decode_head_attach(previous.data))
+    if put.applied {
+        assert(index == t.last_beat && put.status == 200)
+        assert(last.if_match == Some(clone(previous.etag)) && last.etag != previous.etag)
+        assert(new.head.entry.seq == prefix.head.entry.seq + 1)
+        assert(won.version == version && won.batch == Some([digest]))
+    } else {
+        assert(index > t.adopt && put.status == 412)
+        assert(t.last_beat == prior && won.version == revision && won.batch == None)
+    }
+
+    assert(agrees_with_head(attempt, put.applied, before.epoch))
+    let error = store.refusal_text(option.unwrap(clone(attempt.barrier_error)))
+    let mut raw: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut raw, digest[i])
+    }
+    let mut recovered: Bytes = list.with_capacity(32)
+    if let Some(batch) = won.batch {
+        for i in 0u64 .. 32 {
+            list.push(mut recovered, batch[0][i])
+        }
+    }
+    let schedule = if lose_reply {
+        "lost"
+    } else {
+        "refused"
+    }
+    result.unwrap(stdout.write(out, "Digest alias=\(challenge) sha256=\(raw:x)\n"))
+    result
+        .unwrap(stdout.write(
+        out, "Head case=\(schedule) request=\(put.request) status=\(put.status) applied=\(put.applied) prior=\(prefix.head.entry.seq) adopted=\(adopted.request) head_seq=\(new.head.entry.seq) recovered=\(won.version) recovered_sha256=\(recovered:x)\n",
+    ))
+    result
+        .unwrap(stdout.write(
+        out, "Barrier case=\(schedule) store=\(ticket.store.hi).\(ticket.store.lo) open=\(ticket.open) journal=\(seq),\(branch),\(version) acknowledged=\(attempt.acknowledged) error=\(error)\n",
+    ))
+    // Committed describes the local store.run ticket. The barrier failed in
+    // both runs. Recovery cannot retroactively authorize a signature.
+    let batch = topology.oracle.BatchResult(
+        controller_epoch: epoch,
+        snapshot_version: revision,
+        ordered_digests: [challenge],
+        decision: Committed(version),
+        durability: Unknown,
+    )
+    assert(!topology.oracle.may_issue(batch, epoch, revision, challenge))
+    result
+        .unwrap(stdout.write(
+        out, "BatchResult epoch=\(epoch) snapshot=\(revision) challenge=\(challenge) digest_alias=\(challenge) decision=Committed(\(version)) durability=Unknown signatures=\(attempt.signatures)\n",
+    ))
+    // Feed the same predicate a false release, then a loss mislabeled as refusal.
+    attempt.signatures = 1
+    let release = agrees_with_head(attempt, put.applied, before.epoch)
+    assert(!release)
+    result.unwrap(stdout.write(out, "Control case=\(schedule) signatures=1 accepted=\(release)\n"))
+    if put.applied {
+        attempt.signatures = 0
+        attempt.barrier_error = Some(Fenced(before.epoch))
+        let collapse = agrees_with_head(attempt, put.applied, before.epoch)
+        assert(!collapse)
+        result
+            .unwrap(stdout.write(
+            out, "Control case=\(schedule) substituted=Fenced accepted=\(collapse)\n",
+        ))
+    }
+    (ticket.store, ticket.open, seq, branch, version, digest)
+}
+
+@test
+fn fleet_confirmation_head_outcomes(c: Clock, tasks: Tasks, out: Stdout) -> Result[(), ()] waits {
+    let nth = founding_puts(c, tasks) + 1
+    let applied = confirmation_takeover(c, tasks, out, nth, true)
+    let refused = confirmation_takeover(c, tasks, out, nth, false)
+    assert(applied == refused)
     Ok(())
 }
