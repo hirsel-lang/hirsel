@@ -1,0 +1,317 @@
+pub type Verb = Install | Prune | Uninstall | Help
+pub type Extent = Check | DryRun | Apply
+pub type BootstrapStatus = Current | Available | Planned
+
+pub type WorkerOptions {
+    verb: Verb,
+    check: bool,
+    dry_run: bool,
+    version: Option[String],
+    channel: Option[String],
+    prefix: Option[String],
+    no_modify_path: bool,
+    quiesced: bool,
+    asset_base: Option[String],
+}
+
+fn seen_flag(seen: List[String], flag: String) -> bool {
+    for item in seen {
+        if item == flag { return true }
+    }
+    false
+}
+
+/// Parse `hirsel-install` worker arguments with exact duplicate, mutual-exclusion
+/// and `--quiesced` maintenance guards.
+pub fn parse_worker_args(
+    argv: List[String],
+) -> Result[WorkerOptions, client.release_download.Refusal] {
+    let total = list.len(argv)
+    if total == 0 {
+        return Error(InvalidInput)
+    }
+    let first = argv[0]
+    if first == "--help" || first == "-h" {
+        if total != 1 {
+            return Error(InvalidInput)
+        }
+        return Ok(WorkerOptions(
+            verb: Help,
+            check: false,
+            dry_run: false,
+            version: None,
+            channel: None,
+            prefix: None,
+            no_modify_path: false,
+            quiesced: false,
+            asset_base: None,
+        ))
+    }
+    let verb = if first == "install" {
+        Install
+    } else if first == "prune" {
+        Prune
+    } else if first == "uninstall" {
+        Uninstall
+    } else {
+        return Error(InvalidInput)
+    }
+    let mut opts = WorkerOptions(
+        verb,
+        check: false,
+        dry_run: false,
+        version: None,
+        channel: None,
+        prefix: None,
+        no_modify_path: false,
+        quiesced: false,
+        asset_base: None,
+    )
+    let mut seen: List[String] = list.new()
+    let mut i = 1u64
+    while i < total {
+        let flag = argv[i]
+        if seen_flag(seen, flag) {
+            return Error(InvalidInput)
+        }
+        list.push(mut seen, clone(flag))
+        if flag == "--prefix" {
+            if i + 1 >= total { return Error(InvalidInput) }
+            opts.prefix = Some(clone(argv[i + 1]))
+            i += 2
+        } else if flag == "--version" {
+            if i + 1 >= total { return Error(InvalidInput) }
+            opts.version = Some(clone(argv[i + 1]))
+            i += 2
+        } else if flag == "--asset-base" {
+            if i + 1 >= total { return Error(InvalidInput) }
+            opts.asset_base = Some(clone(argv[i + 1]))
+            i += 2
+        } else if flag == "--channel" {
+            if i + 1 >= total { return Error(InvalidInput) }
+            opts.channel = Some(clone(argv[i + 1]))
+            i += 2
+        } else if flag == "--check" {
+            opts.check = true
+            i += 1
+        } else if flag == "--dry-run" {
+            opts.dry_run = true
+            i += 1
+        } else if flag == "--no-modify-path" {
+            opts.no_modify_path = true
+            i += 1
+        } else if flag == "--quiesced" {
+            opts.quiesced = true
+            i += 1
+        } else {
+            return Error(InvalidInput)
+        }
+    }
+    if opts.check && opts.dry_run {
+        return Error(InvalidInput)
+    }
+    match opts.verb {
+        Install => {
+            if opts.quiesced {
+                return Error(InvalidInput)
+            }
+            let _ = catalog.select_channel(clone(opts.version), clone(opts.channel))?
+        },
+        Prune => {
+            if !opts.quiesced
+                || opts.check
+                || opts.dry_run
+                || opts.no_modify_path
+                || option.is_some(opts.version)
+                || option.is_some(opts.channel)
+                || option.is_some(opts.asset_base) {
+                return Error(InvalidInput)
+            }
+        },
+        Uninstall => {
+            if !opts.quiesced
+                || opts.check
+                || opts.dry_run
+                || option.is_some(opts.version)
+                || option.is_some(opts.channel)
+                || option.is_some(opts.asset_base) {
+                return Error(InvalidInput)
+            }
+        },
+        Help => (),
+    }
+    Ok(take opts)
+}
+
+/// Resolve the effective asset base (`--asset-base` overrides `HIRSEL_DOWNLOAD_BASE`),
+/// validated through Network's `release_download.mirror`.
+pub fn select_asset_base(
+    take flag: Option[String],
+    take env_default: Option[String],
+) -> Result[Option[client.release_download.MirrorBase], client.release_download.Refusal] {
+    match take flag {
+        Some(take base) => Ok(Some(client.release_download.mirror(take base)?)),
+        None => match take env_default {
+            Some(take base) => Ok(Some(client.release_download.mirror(take base)?)),
+            None => Ok(None),
+        },
+    }
+}
+
+pub fn worker_extent(opts: WorkerOptions) -> Extent {
+    if opts.check {
+        Check
+    } else if opts.dry_run {
+        DryRun
+    } else {
+        Apply
+    }
+}
+
+pub type Bootstrapped {
+    status: BootstrapStatus,
+    selected: catalog.Tag,
+    asset: String,
+    sha256: Inline[u8, 32],
+    launcher_asset: (String, Inline[u8, 32]),
+    release: catalog.Release,
+}
+
+pub fn bootstrap_exit(mode: Extent, status: BootstrapStatus) -> u64 {
+    match (mode, status) {
+        (Check, Available) => 1u64,
+        _ => 0u64,
+    }
+}
+
+/// Evaluate release selection and bootstrap status without performing live
+/// installation or activation. Checks `same_release` against any prior default.
+pub fn bootstrap_plan(
+    trust: catalog.ReleaseTrust,
+    host_name: String,
+    channel: catalog.Channel,
+    mode: Extent,
+    now: u64,
+    offline: bool,
+    state: Option[Dir],
+    prior_default: Option[Inline[u8, 32]],
+    get_checkpoint: scoped fn(String) -> Result[Option[catalog.Checkpoint], client.release_download.Refusal] waits,
+    read_cached: scoped fn(catalog.Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits,
+    read_remote: scoped fn(catalog.Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits,
+    advance: scoped fn(String, catalog.Checkpoint, Bytes, catalog.Release) -> Result[(), client.release_download.Refusal] waits,
+) -> Result[Bootstrapped, client.release_download.Refusal] waits {
+    let rel = catalog.resolve_bootstrap(
+        trust,
+        host_name,
+        [],
+        channel,
+        now,
+        offline,
+        get_checkpoint,
+        read_cached,
+        read_remote,
+        advance,
+    )?
+    let Some(launcher) = clone(rel.launcher_asset) else {
+        return Error(ReleaseMissing)
+    }
+    let status = match prior_default {
+        Some(record) => {
+            let Some(state_dir) = state else {
+                return Error(Integrity("prefix already has another default"))
+            }
+            if catalog.same_release(state_dir, clone(rel), record)? {
+                Current
+            } else {
+                return Error(Integrity("prefix already has another default"))
+            }
+        },
+        None => match mode {
+            DryRun => Planned,
+            _ => Available,
+        },
+    }
+    let asset = "hirsel-\(rel.tag.canonical)-\(rel.host).tar.gz"
+    Ok(Bootstrapped(
+        status,
+        selected: clone(rel.tag),
+        asset: take asset,
+        sha256: rel.archive,
+        launcher_asset: take launcher,
+        release: take rel,
+    ))
+}
+
+/// Discover the signed tagged release for a `(major, minor, patch)` core:
+/// refuses offline, tries cached `vM.m.p` then `vM.m.p-pre`, then remote,
+/// then falls back to `latest` when its core matches.
+pub fn discover_tagged_compiler(
+    major: u64,
+    minor: u64,
+    patch: u64,
+    trust: catalog.ReleaseTrust,
+    host_name: String,
+    now: u64,
+    offline: bool,
+    read_cached: scoped fn(catalog.Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits,
+    read_remote: scoped fn(catalog.Lookup) -> Result[Option[Bytes], client.release_download.Refusal] waits,
+) -> Result[catalog.Release, client.release_download.Refusal] waits {
+    if offline {
+        return Error(ReleaseMissing)
+    }
+    let stable_tag = option.unwrap(catalog.parse_tag("v\(major).\(minor).\(patch)"))
+    let pre_tag = option.unwrap(catalog.parse_tag("v\(major).\(minor).\(patch)-pre"))
+    for cached_only in [true, false] {
+        for tag in [clone(stable_tag), clone(pre_tag)] {
+            match catalog.resolve_exact(
+                trust,
+                host_name,
+                [],
+                tag,
+                None,
+                None,
+                cached_only,
+                read_cached,
+                read_remote,
+            ) {
+                Ok(take rel) => return Ok(take rel),
+                Error(ReleaseMissing) => (),
+                Error(take e) => return Error(take e),
+            }
+        }
+    }
+    let latest = catalog.resolve_pointer(
+        trust,
+        host_name,
+        [],
+        "latest",
+        now,
+        false,
+        None,
+        read_cached,
+        read_remote,
+        scoped fn(
+            _cp: catalog.Checkpoint,
+            _raw: Bytes,
+            _r: catalog.Release,
+        ) -> Result[(), client.release_download.Refusal] waits {
+            Ok(())
+        },
+    )?
+    if let Some(rel) = take latest {
+        if rel.tag.major == major && rel.tag.minor == minor && rel.tag.patch == patch {
+            return catalog.resolve_exact(
+                trust,
+                host_name,
+                [],
+                rel.tag,
+                None,
+                None,
+                false,
+                read_cached,
+                read_remote,
+            )
+        }
+    }
+    Error(ReleaseMissing)
+}

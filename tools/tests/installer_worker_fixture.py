@@ -1,0 +1,197 @@
+"""Worker, launcher tagged discovery and offline qualification fixture suite."""
+
+import hashlib
+import http.client
+import json
+import os
+import selectors
+import socket
+import ssl
+import subprocess
+
+from installer_catalog_fixture import (
+    COMMIT,
+    TARGET,
+    build_synthetic_authority,
+    make_channels,
+    make_host_row,
+    make_pointer,
+    make_record,
+    pub_bytes,
+)
+from loopback_peer import owned_by
+
+
+def run_worker_suite(install, driver, root, client):
+    units = [
+        ("cli_generation", "generation"),
+        ("hirsel_install", "installer"),
+        ("hirsel_install_download", "installer"),
+        ("hirsel_install_provenance", "provenance"),
+        ("hirsel_install_statements", "catalog"),
+        ("hirsel_install_catalog", "catalog"),
+        ("hirsel_install_worker", "worker"),
+        ("hirsel_install_worker_laws", "main"),
+    ]
+    off_dir = root / "worker-off"
+    off_dir.mkdir()
+    off_bin = install.build(driver, off_dir, units, 'Dir("."), Stdout', "offline", client)
+
+    work = root / "worker-local"
+    cat = work / "catalog"
+    (cat / "records").mkdir(parents=True)
+    (cat / "tags").mkdir(parents=True)
+    cache = work / "cache"
+    (cache / "tags").mkdir(parents=True)
+    assets = work / "assets"
+    assets.mkdir()
+    state = work / "state"
+    state.mkdir()
+
+    def run_off(args, expected, ok=False):
+        r = install.offline(off_bin, work, *args)
+        assert (r.returncode, r.stdout, r.stderr) == (0 if ok else 1, (expected + "\n").encode(), b""), r
+
+    run_off(["unit"], "unit ok", ok=True)
+
+    auth = build_synthetic_authority(install.SHA, len(install.BODY), install.LAUNCHER_SHA)
+    (work / "root.pub").write_bytes(pub_bytes(auth["root"]))
+    (cat / "keys.json").write_bytes(auth["keys_env"])
+
+    rec1, d1 = auth["rec1"]
+    rec2, d2 = auth["rec2"]
+    rec_mod, d_mod = auth["rec_mod"]
+    (cat / "records" / f"{d1}.json").write_bytes(rec1)
+    (cat / "records" / f"{d2}.json").write_bytes(rec2)
+    (cat / "tags" / "v1.2.3.json").write_bytes(rec2)
+    (cat / "channels.json").write_bytes(make_channels(stable=auth["ptr_stable"], latest=auth["ptr_latest"]))
+
+    # Pre-release and latest-core fallback records for tagged discovery.
+    row_pre = make_host_row("v1.4.0-pre", TARGET, install.SHA, len(install.BODY), install.LAUNCHER_SHA)
+    rec_pre, d_pre = make_record(auth["rec_key"], "v1.4.0-pre", [row_pre], release_class="pre")
+    (cat / "tags" / "v1.4.0-pre.json").write_bytes(rec_pre)
+    row_rc = make_host_row("v2.0.0-rc.1", TARGET, install.SHA, len(install.BODY), install.LAUNCHER_SHA)
+    rec_rc, d_rc = make_record(auth["rec_key"], "v2.0.0-rc.1", [row_rc], release_class="pre")
+    (cat / "tags" / "v2.0.0-rc.1.json").write_bytes(rec_rc)
+    (cat / "records" / f"{d_rc}.json").write_bytes(rec_rc)
+    ptr_rc = make_pointer(auth["ptr_key"], "latest", "v2.0.0-rc.1", d_rc, sequence=4)
+
+    # Qualification --as-worker checks (offline under bwrap --unshare-net).
+    (assets / install.LAUNCHER_NAME).write_bytes(install.LAUNCHER_BODY)
+    (assets / f"{install.NAME}.attestation.json").write_text(json.dumps(dict(sha256=install.SHA, commit=COMMIT)))
+    run_off(["qualify-worker", "1766050000", "-", "install", "--check", "--asset-base", "file:///assets"],
+            f"available 1 v1.2.3 {install.NAME}", ok=True)
+    run_off(["qualify-worker", "1766050000", "-", "install", "--dry-run", "--asset-base", "file:///assets"],
+            f"planned 0 v1.2.3 {install.NAME}", ok=True)
+
+    # Prior default matching via same_release (identical and schema 3 append) vs different default refused.
+    (state / f"record-{d1}.json").write_bytes(rec1)
+    (state / f"record-{d1}.tag").write_text(json.dumps("v1.2.3"))
+    (state / f"record-{d_mod}.json").write_bytes(rec_mod)
+    (state / f"record-{d_mod}.tag").write_text(json.dumps("v1.2.3"))
+    run_off(["qualify-worker", "1766050000", d1, "install", "--check", "--version", "v1.2.3"],
+            f"current 0 v1.2.3 {install.NAME}", ok=True)
+    run_off(["qualify-worker", "1766050000", d_mod, "install", "--check", "--version", "v1.2.3"],
+            "integrity prefix already has another default")
+
+    # Local attestation failure blocks qualification.
+    (assets / f"{install.NAME}.attestation.json").write_text(json.dumps(dict(sha256=install.SHA, commit="f" * 40)))
+    run_off(["qualify-worker", "1766050000", "-", "install", "--check", "--asset-base", "file:///assets"],
+            "integrity no accepted build attestation")
+
+    # Tagged compiler discovery: offline refused, cached 0 remote calls, -pre discovery, latest fallback + leased.
+    run_off(["tagged", "1", "2", "3", "offline"], "missing")
+    (cache / "tags" / "v1.2.3.json").write_bytes(rec2)
+    run_off(["tagged", "1", "2", "3", "online"], "v1.2.3 0", ok=True)
+    run_off(["tagged", "1", "4", "0", "online"], "v1.4.0-pre 2", ok=True)
+    (cat / "channels.json").write_bytes(make_channels(stable=auth["ptr_stable"], latest=ptr_rc))
+    run_off(["tagged", "2", "0", "0", "online"], "v2.0.0-rc.1 5", ok=True)
+    run_off(["tagged", "3", "0", "0", "online"], "missing")
+
+    # Leased retained generation via discover_tagged_compiler + installer.retained.
+    home = work / "home"
+    inst = home / ".install"
+    inst.mkdir(mode=0o700, parents=True)
+    owner = "12" * 16
+    (inst / "owner.json").write_text(json.dumps(dict(v=2, install_id=owner)))
+    history = inst / f"generation-{hashlib.sha256(b'v1.2.3').hexdigest()}.json"
+    history.write_text(json.dumps(dict(tag="v1.2.3", archive=install.SHA, inventory="34" * 32,
+                                       record=d2, compiler_leases=True)))
+    (inst / f"lease-{install.SHA}").touch(mode=0o400)
+    folder = home / "toolchains" / "v1.2.3" / TARGET / install.SHA
+    folder.mkdir(parents=True)
+    (folder / "install-receipt.json").write_text(json.dumps(dict(
+        v=1, product="hirsel", install_id=owner, method="standalone",
+        installed_by="hirsel toolchain", version="1.2.3", target=TARGET,
+        archive_sha256=install.SHA, prefix="/work/home",
+        path=dict(policy="no-modify", status="skipped"),
+    )))
+    run_off(["tagged", "1", "2", "3", "leased"], "leased v1.2.3 0", ok=True)
+    print("worker & qualification offline: CLI guards, bootstrap same_release, tagged discovery and lease verified", flush=True)
+
+    # Online HTTPS worker bootstrap: catalog on first, --asset-base overrides HIRSEL_DOWNLOAD_BASE (hits other, not first).
+    peer, roots = install.loopback(root)
+    on_dir = root / "worker-on"
+    on_dir.mkdir()
+    digest = hashlib.sha256(roots).hexdigest()
+    grants = f'''Dir("."), Stdout, Clock, Random, Tasks,
+        Net(Connect(cidr: "127.0.0.1/32", first_port: 1024, last_port: 65535)),
+        Net(Tls("127.0.0.1 1024-65535 Roots=sha256:{digest}"))'''
+    on_bin = install.build(driver, on_dir, units, grants, "main", client)
+    wwork = root / "worker-net"
+    wwork.mkdir()
+    (wwork / "ca.pem").write_bytes(roots)
+    (wwork / "root.pub").write_bytes(pub_bytes(auth["root"]))
+
+    with socket.create_server(("127.0.0.1", 0)) as first, socket.create_server(("127.0.0.1", 0)) as other:
+        cat_base = install.origin(first) + "/releases/v2"
+        env_base = install.origin(first) + "/unused-env"
+        flag_base = install.origin(other) + "/mirror"
+        ch_bytes = make_channels(stable=auth["ptr_stable"], latest=auth["ptr_latest"])
+        script = [
+            (first, "/releases/v2/keys.json", install.reply(200, auth["keys_env"])),
+            (first, "/releases/v2/channels.json", install.reply(200, ch_bytes)),
+            (first, f"/releases/v2/records/{d1}.json", install.reply(200, rec1)),
+            (other, f"/mirror/v1.2.3/{install.LAUNCHER_NAME}", install.reply(200, install.LAUNCHER_BODY)),
+            (other, f"/mirror/v1.2.3/{install.NAME}", install.reply(200, install.BODY)),
+        ]
+        trace = []
+        env = {"HOME": str(wwork), "HIRSEL_HOME": str(wwork / "home")}
+        with subprocess.Popen([on_bin, cat_base, env_base, flag_base], cwd=wwork, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child, \
+                selectors.DefaultSelector() as events:
+            with os.fdopen(os.pidfd_open(child.pid), "rb") as done:
+                events.register(done, selectors.EVENT_READ)
+                for listener in (first, other):
+                    events.register(listener, selectors.EVENT_READ)
+                while True:
+                    ready = [key.fileobj for key, _ in events.select()]
+                    if ready == [done]:
+                        break
+                    for listener in ready:
+                        if listener is done:
+                            continue
+                        conn, _ = listener.accept()
+                        with conn:
+                            assert len(trace) < len(script), ("unexpected connection", trace)
+                            wanted, path, response = script[len(trace)]
+                            assert listener is wanted, (path, trace)
+                            assert owned_by(child.pid, conn), "unexpected loopback peer"
+                            with peer.wrap_socket(conn, server_side=True) as tls:
+                                with tls.makefile("rb") as stream:
+                                    line = stream.readline()
+                                    headers = http.client.parse_headers(stream)
+                                trace.append((line, list(headers.items())))
+                                assert line == f"GET {path} HTTP/1.1\r\n".encode(), trace
+                                assert headers.get_all("Authorization", []) == [], trace
+                                try:
+                                    tls.sendall(response)
+                                    tls.unwrap().close()
+                                except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
+                                    pass
+            out, err = child.communicate()
+            assert (child.returncode, out, err) == (0, b"bootstrapped v1.2.3\n", b""), (
+                trace, child.returncode, out, err)
+            assert len(trace) == len(script), trace
+        assert (wwork / "partial").read_bytes() == install.BODY
+    print("worker online: catalog + --asset-base override + launcher image + archive download verified", flush=True)
