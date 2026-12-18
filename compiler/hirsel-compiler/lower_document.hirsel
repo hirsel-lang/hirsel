@@ -85,3 +85,624 @@ fn release_arena(mut l: Lower, ptr: ir.ValueId) {
     l.cur = Some(done)
     let _ = runtime(mut l, "free_list", [ptr], 0, false)
 }
+
+fn stream_store_byte(mut l: Lower, root: ir.ValueId, at: ir.ValueId, value: ir.ValueId) {
+    let buf = read_word(mut l, root, 0)
+    let data = read_word(mut l, buf, 0)
+    let a = address(mut l, ir.ValueBase(data), [ir.Byte(at)])
+    emit(mut l, ir.Store(address: a, value: value))
+}
+
+fn stream_store_u32(mut l: Lower, root: ir.ValueId, at: ir.ValueId, value: ir.ValueId) {
+    let mask = constant(mut l, 255)
+    for k in 0u64 .. 4 {
+        let shift = constant(mut l, k * 8)
+        let part = binary_op(mut l, ir.Shr, types.U64, value, shift)
+        let octet = wrap(mut l, ir.BitAnd, part, mask)
+        let off = constant(mut l, k)
+        let pos = wrap(mut l, ir.Add, at, off)
+        stream_store_byte(mut l, root, pos, octet)
+    }
+}
+
+fn stream_copy_bytes(mut l: Lower, root: ir.ValueId, at: ir.ValueId, src: ir.ValueId, len: ir.ValueId) {
+    let buf = read_word(mut l, root, 0)
+    let dst = read_word(mut l, buf, 0)
+    let head = block(mut l, 1)
+    let body = block(mut l, 0)
+    let done = block(mut l, 0)
+    let zero = constant(mut l, 0)
+    let one = constant(mut l, 1)
+    jump(mut l, head, [zero])
+    l.cur = Some(head)
+    let i = params_of(l, head)[0]
+    let more = compare(mut l, ir.Lt, types.U64, i, len)
+    branch(mut l, more, body, done)
+    l.cur = Some(body)
+    let sa = address(mut l, ir.ValueBase(src), [ir.Byte(i)])
+    let octet = load(mut l, sa)
+    let pos = wrap(mut l, ir.Add, at, i)
+    let da = address(mut l, ir.ValueBase(dst), [ir.Byte(pos)])
+    emit(mut l, ir.Store(address: da, value: octet))
+    let next = wrap(mut l, ir.Add, i, one)
+    jump(mut l, head, [next])
+    l.cur = Some(done)
+}
+
+fn stream_reserve(mut l: Lower, root: ir.ValueId, need: ir.ValueId, overflow: u32) -> ir.ValueId {
+    let cap = read_word(mut l, root, 1)
+    let used = read_word(mut l, root, 2)
+    let avail = wrap(mut l, ir.Sub, cap, used)
+    let fits = compare(mut l, ir.Le, types.U64, need, avail)
+    let ok = block(mut l, 0)
+    branch(mut l, fits, ok, overflow)
+    l.cur = Some(ok)
+    let next = wrap(mut l, ir.Add, used, need)
+    store_word(mut l, root, 2, next)
+    used
+}
+
+fn stream_free_offsets(mut l: Lower, frame: ir.ValueId) {
+    let offsets = read_word(mut l, frame, 3)
+    let zero = constant(mut l, 0)
+    let live = compare(mut l, ir.Ne, types.U64, offsets, zero)
+    let drop_blk = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, live, drop_blk, done)
+    l.cur = Some(drop_blk)
+    let _ = runtime(mut l, "free_list", [offsets], 0, false)
+    store_word(mut l, frame, 3, zero)
+    jump(mut l, done, [])
+    l.cur = Some(done)
+}
+
+fn stream_is_indexed(c: check.Checked, item: u32) -> bool {
+    if int.widen(item) < types.FIRST_COMPOSITE { return false }
+    match c.tys[int.widen(item)] {
+        types.CompactRef(indexed: ix, ..) => ix,
+        _ => false,
+    }
+}
+
+fn stream_open_frame(c: check.Checked, mut l: Lower, root: ir.ValueId, item: u32, overflow: u32) -> ir.ValueId {
+    let zero = constant(mut l, 0)
+    let frame = scratch_words(mut l, 4)
+    store_word(mut l, frame, 0, root)
+    store_word(mut l, frame, 2, zero)
+    store_word(mut l, frame, 3, zero)
+    if item == types.STRING {
+        let four = constant(mut l, 4)
+        let start = stream_reserve(mut l, root, four, overflow)
+        store_word(mut l, frame, 1, start)
+    } else if stream_is_indexed(c, item) {
+        let eight = constant(mut l, 8)
+        let start = stream_reserve(mut l, root, eight, overflow)
+        let offsets = one(runtime(mut l, "list_new", list.new(), 1, true))
+        store_word(mut l, frame, 1, start)
+        store_word(mut l, frame, 3, offsets)
+    } else {
+        let start = read_word(mut l, root, 2)
+        store_word(mut l, frame, 1, start)
+    }
+    frame
+}
+
+fn stream_write_text(mut l: Lower, root: ir.ValueId, text: ir.ValueId, overflow: u32) {
+    let src = read_word(mut l, text, 0)
+    let slen = read_word(mut l, text, 1)
+    let four = constant(mut l, 4)
+    let max_u32 = constant(mut l, 4294967295)
+    let small = compare(mut l, ir.Le, types.U64, slen, max_u32)
+    let ok = block(mut l, 0)
+    branch(mut l, small, ok, overflow)
+    l.cur = Some(ok)
+    let total = wrap(mut l, ir.Add, slen, four)
+    let start = stream_reserve(mut l, root, total, overflow)
+    stream_store_u32(mut l, root, start, slen)
+    let body = wrap(mut l, ir.Add, start, four)
+    stream_copy_bytes(mut l, root, body, src, slen)
+}
+
+fn stream_utf8_cont(mut l: Lower, ch: ir.ValueId, shift_n: u64) -> ir.ValueId {
+    let shift = constant(mut l, shift_n)
+    let part = binary_op(mut l, ir.Shr, types.U64, ch, shift)
+    let m63 = constant(mut l, 63)
+    let low = wrap(mut l, ir.BitAnd, part, m63)
+    let tag = constant(mut l, 128)
+    wrap(mut l, ir.BitOr, low, tag)
+}
+
+fn stream_write_scalar(mut l: Lower, root: ir.ValueId, ch: ir.ValueId, overflow: u32) {
+    let b1 = block(mut l, 0)
+    let c2 = block(mut l, 0)
+    let b2 = block(mut l, 0)
+    let c3 = block(mut l, 0)
+    let b3 = block(mut l, 0)
+    let b4 = block(mut l, 0)
+    let done = block(mut l, 0)
+    let one = constant(mut l, 1)
+    let two = constant(mut l, 2)
+    let three = constant(mut l, 3)
+    let four = constant(mut l, 4)
+    let l1 = constant(mut l, 128)
+    let lt1 = compare(mut l, ir.Lt, types.U64, ch, l1)
+    branch(mut l, lt1, b1, c2)
+    l.cur = Some(b1)
+    let p1 = stream_reserve(mut l, root, one, overflow)
+    stream_store_byte(mut l, root, p1, ch)
+    jump(mut l, done, [])
+    l.cur = Some(c2)
+    let l2 = constant(mut l, 2048)
+    let lt2 = compare(mut l, ir.Lt, types.U64, ch, l2)
+    branch(mut l, lt2, b2, c3)
+    l.cur = Some(b2)
+    let p2 = stream_reserve(mut l, root, two, overflow)
+    let s6 = constant(mut l, 6)
+    let t2 = constant(mut l, 192)
+    let q2 = binary_op(mut l, ir.Shr, types.U64, ch, s6)
+    let h2 = wrap(mut l, ir.BitOr, q2, t2)
+    let x2 = stream_utf8_cont(mut l, ch, 0)
+    stream_store_byte(mut l, root, p2, h2)
+    let p2_1 = wrap(mut l, ir.Add, p2, one)
+    stream_store_byte(mut l, root, p2_1, x2)
+    jump(mut l, done, [])
+    l.cur = Some(c3)
+    let l3 = constant(mut l, 65536)
+    let lt3 = compare(mut l, ir.Lt, types.U64, ch, l3)
+    branch(mut l, lt3, b3, b4)
+    l.cur = Some(b3)
+    let p3 = stream_reserve(mut l, root, three, overflow)
+    let s12 = constant(mut l, 12)
+    let t3 = constant(mut l, 224)
+    let q3 = binary_op(mut l, ir.Shr, types.U64, ch, s12)
+    let h3 = wrap(mut l, ir.BitOr, q3, t3)
+    let x3a = stream_utf8_cont(mut l, ch, 6)
+    let x3b = stream_utf8_cont(mut l, ch, 0)
+    stream_store_byte(mut l, root, p3, h3)
+    let p3_1 = wrap(mut l, ir.Add, p3, one)
+    stream_store_byte(mut l, root, p3_1, x3a)
+    let p3_2 = wrap(mut l, ir.Add, p3, two)
+    stream_store_byte(mut l, root, p3_2, x3b)
+    jump(mut l, done, [])
+    l.cur = Some(b4)
+    let p4 = stream_reserve(mut l, root, four, overflow)
+    let s18 = constant(mut l, 18)
+    let t4 = constant(mut l, 240)
+    let q4 = binary_op(mut l, ir.Shr, types.U64, ch, s18)
+    let h4 = wrap(mut l, ir.BitOr, q4, t4)
+    let x4a = stream_utf8_cont(mut l, ch, 12)
+    let x4b = stream_utf8_cont(mut l, ch, 6)
+    let x4c = stream_utf8_cont(mut l, ch, 0)
+    stream_store_byte(mut l, root, p4, h4)
+    let p4_1 = wrap(mut l, ir.Add, p4, one)
+    stream_store_byte(mut l, root, p4_1, x4a)
+    let p4_2 = wrap(mut l, ir.Add, p4, two)
+    stream_store_byte(mut l, root, p4_2, x4b)
+    let p4_3 = wrap(mut l, ir.Add, p4, three)
+    stream_store_byte(mut l, root, p4_3, x4c)
+    jump(mut l, done, [])
+    l.cur = Some(done)
+}
+
+fn invoke_stream_cb(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    cb_expr: source.syntax.ExprId,
+    frame: ir.ValueId,
+) -> Result[Option[List[ir.ValueId]], String] {
+    let at: u64 = int.widen(cb_expr.index)
+    let ft = type_at(c, cb_expr)
+    let mark = list.len(l.scope)
+    let callee = sub(m, c, mut l, cb_expr)?
+    if l.cur == None {
+        close_to(m, c, mut l, mark)
+        return Ok(None)
+    }
+    let res_ty = match c.tys[int.widen(ft)] {
+        types.CallableOf(result: r, ..) => r,
+        _ => {
+            close_to(m, c, mut l, mark)
+            return refuse(m, cb_expr, "expected a writer callback")
+        }
+    }
+    let held = words(m, c, res_ty)
+    let nf = list.len(m.functions)
+    let empty_place = Place(local: 0, at: None, offset: 0, byte: false)
+    if c.kind[at] == check.CLOSURE {
+        let target: u64 = nf + int.widen(c.target[at])
+        let mut vs: List[List[ir.ValueId]] = [[callee[1]], [frame]]
+        let mut places: List[Place] = [clone(empty_place), empty_place]
+        let mut muts: List[bool] = [false, false]
+        let mut passed: List[ir.Arg] = list.new()
+        header_argument(mut l, target, mut vs, mut muts)
+        marshal(mut l, vs, places, muts, check.NONE, mut passed)?
+        let out = call(mut l, ir.Direct(int.narrow(target)), take passed, held, true)
+        close_to(m, c, mut l, mark)
+        return Ok(if l.cur == None { None } else { Some(out) })
+    }
+    let mut targets: List[u64] = list.new()
+    let mut literal: List[bool] = list.new()
+    for k in 0u64 .. list.len(c.lifted) {
+        if types.fits_callable(c.tys, c.lifted[k].ty, ft) {
+            list.push(mut targets, nf + k)
+            list.push(mut literal, true)
+        }
+    }
+    for k in 0u64 .. list.len(c.called) {
+        if types.fits_callable(c.tys, c.called[k].1, ft) {
+            list.push(mut targets, int.widen(c.called[k].0))
+            list.push(mut literal, false)
+        }
+    }
+    let join = block(mut l, held)
+    let mut entries: List[u32] = list.new()
+    for _ in 0u64 .. list.len(targets) { list.push(mut entries, block(mut l, 0)) }
+    let start: u32 = int.narrow(list.len(l.arms))
+    for q in 0u64 .. list.len(targets) {
+        let e = edge(mut l, entries[q], list.new())
+        list.push(mut l.arms, ir.Arm(key: targets[q], edge: e))
+    }
+    let none = block(mut l, 0)
+    let otherwise = edge(mut l, none, list.new())
+    close(mut l, ir.Switch(value: callee[0], arms: ir.Range(start: start, len: int.narrow(list.len(targets))), otherwise: otherwise))
+    for q in 0u64 .. list.len(targets) {
+        l.cur = Some(entries[q])
+        let mut vs: List[List[ir.ValueId]] = list.new()
+        let mut places: List[Place] = list.new()
+        let mut muts: List[bool] = list.new()
+        if literal[q] {
+            list.push(mut vs, [callee[1]])
+            list.push(mut places, clone(empty_place))
+            list.push(mut muts, false)
+        }
+        list.push(mut vs, [frame])
+        list.push(mut places, clone(empty_place))
+        list.push(mut muts, false)
+        let mut passed: List[ir.Arg] = list.new()
+        header_argument(mut l, targets[q], mut vs, mut muts)
+        marshal(mut l, vs, places, muts, check.NONE, mut passed)?
+        let out = call(mut l, ir.Direct(int.narrow(targets[q])), take passed, held, true)
+        jump(mut l, join, out)
+    }
+    l.cur = Some(join)
+    let joined = params_of(l, join)
+    close_to(m, c, mut l, mark)
+    Ok(if l.cur == None { None } else { Some(joined) })
+}
+
+fn stream_cb_item(c: check.Checked, cb_expr: source.syntax.ExprId) -> Option[u32] {
+    let types.CallableOf(params: ps, ..) = c.tys[int.widen(type_at(c, cb_expr))] else { return None }
+    let items = types.items(c.tys, ps)
+    if list.len(items) != 1 { return None }
+    let types.Stream(item: item, ..) = c.tys[int.widen(items[0])] else { return None }
+    Some(item)
+}
+
+fn stream_run_child(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    root: ir.ValueId,
+    item: u32,
+    cb_expr: source.syntax.ExprId,
+    overflow: u32,
+) -> Result[(), String] {
+    let child = stream_open_frame(c, mut l, root, item, overflow)
+    let cleanup = block(mut l, 0)
+    let outer = l.fail
+    l.fail = Some(ir.BlockId(id: cleanup))
+    let res = invoke_stream_cb(m, c, mut l, cb_expr, child)?
+    l.fail = outer
+    let live = l.cur
+    l.cur = Some(cleanup)
+    stream_free_offsets(mut l, child)
+    let next = fail_block(mut l)
+    jump(mut l, next.id, [])
+    l.cur = live
+    let Some(rv) = res else { return Ok(()) }
+    let zero = constant(mut l, 0)
+    let ok_flag = compare(mut l, ir.Eq, types.U64, rv[0], zero)
+    let ok_blk = block(mut l, 0)
+    let err_blk = block(mut l, 0)
+    branch(mut l, ok_flag, ok_blk, err_blk)
+    l.cur = Some(err_blk)
+    stream_free_offsets(mut l, child)
+    jump(mut l, overflow, [])
+    l.cur = Some(ok_blk)
+    Ok(())
+}
+
+fn stream_is_sum(m: source.syntax.Module, name: u32) -> bool {
+    for s in m.sums { if s.name == name { return true } }
+    false
+}
+
+fn stream_emit_literal(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    root: ir.ValueId,
+    item: u32,
+    expr_id: source.syntax.ExprId,
+    overflow: u32,
+) -> Result[(), String] {
+    let at: u64 = int.widen(expr_id.index)
+    let op_args = match source.syntax.expr(m, expr_id) {
+        Name(..) => source.syntax.Range(start: 0, len: 0),
+        Call(args: a, ..) => a,
+        _ => return Error("unsupported stream operand"),
+    }
+    let types.CompactRef(name: name, indexed: false, ..) = c.tys[int.widen(item)] else {
+        return Error("unsupported stream operand")
+    }
+    if stream_is_sum(m, name) {
+        let one = constant(mut l, 1)
+        let pos = stream_reserve(mut l, root, one, overflow)
+        let tag = constant(mut l, int.widen(c.target[at]))
+        stream_store_byte(mut l, root, pos, tag)
+    }
+    for j in check.low(op_args) .. check.high(op_args) {
+        let fv = m.args[j].value
+        let fat: u64 = int.widen(fv.index)
+        if c.kind[fat] == check.STREAM_LITERAL {
+            if let Call(callee: f, args: fa, ..) = source.syntax.expr(m, fv) {
+                if let Name(token: n) = source.syntax.expr(m, f) {
+                    if check.spelled(m, n, "emit") && fa.len == 1 {
+                        let cb = m.args[check.low(fa)].value
+                        let Some(fi) = stream_cb_item(c, cb) else {
+                            return Error("expected a writer callback")
+                        }
+                        stream_run_child(m, c, mut l, root, fi, cb, overflow)?
+                        if l.cur == None { return Ok(()) }
+                        continue
+                    }
+                }
+            }
+            return Error("nested inline stream literal outside the native subset")
+        }
+        let fty = type_at(c, fv)
+        let mark = list.len(l.scope)
+        let val_res = sub(m, c, mut l, fv)?
+        if l.cur == None {
+            close_to(m, c, mut l, mark)
+            return Ok(())
+        }
+        let val = one(val_res)
+        if fty == types.STRING {
+            let ov_local = block(mut l, 0)
+            stream_write_text(mut l, root, val, ov_local)
+            let ok_cur = l.cur
+            l.cur = Some(ov_local)
+            drop_leaving(m, c, mut l, mark, types.UNIT, [])
+            jump(mut l, overflow, [])
+            l.cur = ok_cur
+            close_to(m, c, mut l, mark)
+        } else {
+            close_to(m, c, mut l, mark)
+            return Error("unsupported stream field operand")
+        }
+    }
+    Ok(())
+}
+
+fn stream_build(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range) -> Result[Values, String] {
+    let start = check.low(args)
+    let arena = one(sub(m, c, mut l, m.args[start].value)?)
+    if l.cur == None { return Ok(None) }
+    let cap = one(sub(m, c, mut l, m.args[start + 1].value)?)
+    if l.cur == None { return Ok(None) }
+    let cb = m.args[start + 2].value
+    let Some(item) = stream_cb_item(c, cb) else {
+        return refuse(m, cb, "expected a writer callback")
+    }
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let max_u32 = constant(mut l, 4294967295)
+    let alloc_blk = block(mut l, 0)
+    let overflow = block(mut l, 0)
+    let join = block(mut l, 3)
+    let ok_cap = compare(mut l, ir.Le, types.U64, cap, max_u32)
+    branch(mut l, ok_cap, alloc_blk, overflow)
+    l.cur = Some(overflow)
+    jump(mut l, join, [one_v, zero, zero])
+    l.cur = Some(alloc_blk)
+    let buf = one(runtime(mut l, "list_new", list.new(), 1, true))
+    let nonzero = compare(mut l, ir.Ne, types.U64, cap, zero)
+    let grow = block(mut l, 0)
+    let ready = block(mut l, 0)
+    branch(mut l, nonzero, grow, ready)
+    l.cur = Some(grow)
+    let _ = reserve(mut l, buf, packed_list(1), cap)
+    jump(mut l, ready, [])
+    l.cur = Some(ready)
+    let root = scratch_words(mut l, 3)
+    store_words(mut l, root, 0, [buf, cap, zero])
+    let err_free = block(mut l, 0)
+    let cleanup = block(mut l, 0)
+    let outer = l.fail
+    l.fail = Some(ir.BlockId(id: cleanup))
+    stream_run_child(m, c, mut l, root, item, cb, err_free)?
+    l.fail = outer
+    let live = l.cur
+    l.cur = Some(cleanup)
+    let _ = runtime(mut l, "free_list", [buf], 0, false)
+    let next = fail_block(mut l)
+    jump(mut l, next.id, [])
+    l.cur = Some(err_free)
+    let _ = runtime(mut l, "free_list", [buf], 0, false)
+    jump(mut l, join, [one_v, zero, zero])
+    l.cur = live
+    if l.cur != None {
+        let used = read_word(mut l, root, 2)
+        store_word(mut l, buf, 1, used)
+        jump(mut l, join, [zero, buf, arena])
+    }
+    l.cur = Some(join)
+    l.owned = true
+    Ok(Some(params_of(l, join)))
+}
+
+fn stream_finish(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range) -> Result[Values, String] {
+    let b = owned_value(m, c, mut l, m.args[check.low(args)].value)?
+    if l.cur == None { return Ok(None) }
+    let buf = b[0]
+    let arena = b[1]
+    let count = constant(mut l, 2)
+    let cleanup = block(mut l, 0)
+    let outer = l.fail
+    l.fail = Some(ir.BlockId(id: cleanup))
+    let slot = reserve(mut l, arena, packed_list(8), count)
+    l.fail = outer
+    let live = l.cur
+    l.cur = Some(cleanup)
+    let _ = runtime(mut l, "free_list", [buf], 0, false)
+    let next = fail_block(mut l)
+    jump(mut l, next.id, [])
+    l.cur = live
+    let block_ptr = read_word(mut l, buf, 0)
+    store_word(mut l, slot, 0, block_ptr)
+    store_word(mut l, slot, 1, buf)
+    let zero = constant(mut l, 0)
+    l.owned = true
+    Ok(Some([buf, zero, arena]))
+}
+
+fn doc_stream_write(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[Values, String] {
+    let Call(callee: callee, ..) = source.syntax.expr(m, e) else {
+        return refuse(m, e, "expected a stream write")
+    }
+    let name = match source.syntax.expr(m, callee) {
+        Name(token: n) => n,
+        Field(name: n, ..) => n,
+        _ => return refuse(m, e, "expected a stream write"),
+    }
+    let start = check.low(args)
+    let w_expr = m.args[start].value
+    let types.Stream(item: item, ..) = c.tys[int.widen(type_at(c, w_expr))] else {
+        return refuse(m, w_expr, "expected a writer")
+    }
+    let frame = one(sub(m, c, mut l, w_expr)?)
+    if l.cur == None { return Ok(None) }
+    let root = read_word(mut l, frame, 0)
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let overflow = block(mut l, 0)
+    let join = block(mut l, 2)
+    if check.spelled(m, name, "push") {
+        let mark = list.len(l.scope)
+        let s_res = sub(m, c, mut l, m.args[start + 1].value)?
+        if l.cur != None {
+            let s = one(s_res)
+            let src = read_word(mut l, s, 0)
+            let slen = read_word(mut l, s, 1)
+            let ov_local = block(mut l, 0)
+            let pos = stream_reserve(mut l, root, slen, ov_local)
+            stream_copy_bytes(mut l, root, pos, src, slen)
+            let ok_cur = l.cur
+            l.cur = Some(ov_local)
+            drop_leaving(m, c, mut l, mark, types.UNIT, [])
+            jump(mut l, overflow, [])
+            l.cur = ok_cur
+            close_to(m, c, mut l, mark)
+            if l.cur != None { jump(mut l, join, [zero, zero]) }
+        } else {
+            close_to(m, c, mut l, mark)
+        }
+    } else if check.spelled(m, name, "scalar") {
+        let ch = one(sub(m, c, mut l, m.args[start + 1].value)?)
+        if l.cur != None {
+            stream_write_scalar(mut l, root, ch, overflow)
+            jump(mut l, join, [zero, zero])
+        }
+    } else if check.spelled(m, name, "close") {
+        let fstart = read_word(mut l, frame, 1)
+        let used = read_word(mut l, root, 2)
+        if item == types.STRING {
+            let four = constant(mut l, 4)
+            let head_end = wrap(mut l, ir.Add, fstart, four)
+            let slen = wrap(mut l, ir.Sub, used, head_end)
+            stream_store_u32(mut l, root, fstart, slen)
+        } else {
+            let count = read_word(mut l, frame, 2)
+            let offsets = read_word(mut l, frame, 3)
+            let four = constant(mut l, 4)
+            let eight = constant(mut l, 8)
+            let head_end = wrap(mut l, ir.Add, fstart, eight)
+            let payload = wrap(mut l, ir.Sub, used, head_end)
+            let trailer = wrap(mut l, ir.Mul, count, four)
+            let tpos = stream_reserve(mut l, root, trailer, overflow)
+            stream_store_u32(mut l, root, fstart, count)
+            let p_at = wrap(mut l, ir.Add, fstart, four)
+            stream_store_u32(mut l, root, p_at, payload)
+            let odata = read_word(mut l, offsets, 0)
+            let lh = block(mut l, 1)
+            let lb = block(mut l, 0)
+            let ld = block(mut l, 0)
+            jump(mut l, lh, [zero])
+            l.cur = Some(lh)
+            let k = params_of(l, lh)[0]
+            let more = compare(mut l, ir.Lt, types.U64, k, count)
+            branch(mut l, more, lb, ld)
+            l.cur = Some(lb)
+            let o_off = wrap(mut l, ir.Mul, k, eight)
+            let oa = wrap(mut l, ir.Add, odata, o_off)
+            let rel = read_word(mut l, oa, 0)
+            let d_off = wrap(mut l, ir.Mul, k, four)
+            let dst = wrap(mut l, ir.Add, tpos, d_off)
+            stream_store_u32(mut l, root, dst, rel)
+            let next_k = wrap(mut l, ir.Add, k, one_v)
+            jump(mut l, lh, [next_k])
+            l.cur = Some(ld)
+            stream_free_offsets(mut l, frame)
+        }
+        jump(mut l, join, [zero, zero])
+    } else if check.spelled(m, name, "append") {
+        let cb = m.args[start + 1].value
+        let Some(el_item) = stream_cb_item(c, cb) else {
+            return refuse(m, cb, "expected a writer callback")
+        }
+        let elem_start = read_word(mut l, root, 2)
+        let eight = constant(mut l, 8)
+        let fstart = read_word(mut l, frame, 1)
+        let seq_start = wrap(mut l, ir.Add, fstart, eight)
+        let rel = wrap(mut l, ir.Sub, elem_start, seq_start)
+        let offsets = read_word(mut l, frame, 3)
+        let slot = reserve_one(mut l, offsets, packed_list(8))
+        store_word(mut l, slot, 0, rel)
+        let old_count = read_word(mut l, frame, 2)
+        let next_count = wrap(mut l, ir.Add, old_count, one_v)
+        store_word(mut l, frame, 2, next_count)
+        stream_run_child(m, c, mut l, root, el_item, cb, overflow)?
+        if l.cur != None { jump(mut l, join, [zero, zero]) }
+    } else if check.spelled(m, name, "emit") {
+        stream_emit_literal(m, c, mut l, root, item, m.args[start + 1].value, overflow)?
+        if l.cur != None { jump(mut l, join, [zero, zero]) }
+    } else {
+        return refuse(m, e, "unsupported stream write")
+    }
+    l.cur = Some(overflow)
+    jump(mut l, join, [one_v, zero])
+    l.cur = Some(join)
+    l.owned = true
+    Ok(Some(params_of(l, join)))
+}
+
+fn stream_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+    kind: u8,
+) -> Result[Values, String] {
+    if kind == check.BUILD_STREAM { return stream_build(m, c, mut l, args) }
+    if kind == check.STREAM_FINISH { return stream_finish(m, c, mut l, args) }
+    doc_stream_write(m, c, mut l, e, args)
+}
