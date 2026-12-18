@@ -82,10 +82,21 @@ def run_direct():
         src_root = work / "src"
         src_root.mkdir()
         inputs, bundle, laws = direct_inputs(src_root)
+        # Exercise the actual verifier result type at the private handoff. The
+        # law supplies independently varied reached rows, not a recipe decoder.
+        exports = (ROOT / "compiler/hirsel-code-admission/exports.hirsel").read_bytes()
+        declaration = re.findall(rb"(?ms)^pub type ReachedEntry \{.*?^}\n", exports)
+        assert len(declaration) == 1
+        body = (OWNER / "u18_reached.hirsel").read_bytes()
+        tests = (OWNER / "u18_reached_laws.hirsel").read_bytes()
+        bundle = b"\n".join((bundle, body, tests))
+        entry = b"fn main() -> i64 { net_host.reached_laws() }\n"
+        fixed = [(mod, path.read_bytes()) for mod, path in inputs if mod.startswith("std.")]
+        fixed.append(("publication", declaration[0]))
         with closing(ProducerSession(compiler, auth["kit"], comp.digest)) as session:
             def build(label, data, expect=42):
                 dest = work / label
-                units = [(mod, data if mod == "net_host" else path.read_bytes()) for mod, path in inputs]
+                units = [*fixed, ("net_host", data), ("main", entry)]
                 result = session.lay_out(units, dest)
                 if expect is None:
                     assert result["rc"] == 65 and not dest.exists(), (label, result)
@@ -108,6 +119,8 @@ def run_direct():
             assert changed["work"]["compile"]["compiled"] == 1
             join = (src_root / "u18_launch_producer.hirsel").read_bytes()
             assert bundle.count(join) == 1
+            build("missing_reached", bundle.replace(body, b""), None)
+            build("changed_reached", bundle.replace(b"fn activate_reached(", b"fn changed_reached("), None)
             build("missing", bundle.replace(join, b""), None)
             build("renamed", bundle.replace(b"fn activate_issued_program(", b"fn changed_issued_program("), None)
             print(
