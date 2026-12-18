@@ -2,14 +2,18 @@
 
 import copy
 import hashlib
+import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'self-hosting'))
+import bootstrap
 from bootstrap_evidence import check_receipt
-from bootstrap_release import check_predecessor
+from bootstrap_release import check_predecessor, package_projection
 
 
 def sha(data):
@@ -17,9 +21,11 @@ def sha(data):
 
 
 def fixture(work):
-    workers = ['libexec/hirsel/' + name for name in
-               ('pack_host', 'pin_reader', 'store_tool', 'fleet_link', 'certs_host')]
-    required = ['hirsel', *workers, 'core-packages/images/core', 'core-packages/images/std']
+    workers = ['libexec/hirsel/graph', 'libexec/hirsel/dns']
+    required = ['hirsel', *workers, 'core-packages/images/units.json']
+    shell = dict(sha256=sha(b'shell'), descriptor=sha(b'descriptor'), bytes=5)
+    lock = dict(payload=required, seed_tools={'bin/ld.lld': sha(b'linker')}, runtime={},
+                shell_sha256=shell['sha256'], shell_descriptor=shell['descriptor'])
     stdin = work / 'stdin'
     stdin.write_bytes(b'compiler')
     inputs = dict(stdin=str(stdin), sha256=sha(b'compiler'), producer=dict(pin='first', objects=[]),
@@ -27,7 +33,8 @@ def fixture(work):
 
     def observed(name, ran, rc):
         store = work / name
-        store.mkdir()
+        if not name.startswith('worker-'):
+            store.mkdir()
         return dict(stage=name, ran=ran, rc=rc, producer='fixed', target='fixed', peak_bytes=1024,
                     qualified=True, isolated=True, network_hits=[], forbidden_hits=[],
                     observed_files=['/program'], observed_execs=[dict(path='/program', sha256=ran)])
@@ -38,6 +45,10 @@ def fixture(work):
         row = observed(name, previous, 0)
         if name == 'c1':
             row['producer'] = 'first'
+            row['observed_execs'] = [dict(path='/kit/hirsel', sha256=previous),
+                                     dict(path='/kit/bin/ld.lld', sha256=sha(b'linker'))]
+            row['observed_files'] = ['/kit/hirsel', '/kit/bin/ld.lld', '/source/hirsel-compiler/hirsel.hcfg',
+                                     '/source/hirsel.lock']
         compiler = b'first' if name == 'c1' else b'final'
         for file in required:
             path = work / name / 'payload' / file
@@ -46,9 +57,23 @@ def fixture(work):
             if file == 'hirsel' or file in workers:
                 path.chmod(0o555)
         previous = sha(compiler)
-        stages.append(dict(row, produced=previous, bytes=len(compiler)))
+        built, units = {}, {}
+        directory = work / name / 'worker-inputs'
+        directory.mkdir()
+        for file in workers:
+            group = Path(file).name
+            units[group] = [dict(unit='main', bytes=len(group), sha256=sha(group.encode()))]
+            frozen = directory / ('published-' + group)
+            frozen.write_bytes(b'shell' + group.encode())
+            args = ['standalone', '--shell', '5', '--descriptor', shell['descriptor'], f'main:{len(group)}']
+            built[group] = dict(observed('worker-' + group, previous, 0), produced=sha(file.encode()), bytes=len(file),
+                                input=dict(stdin=str(frozen), sha256=sha(frozen.read_bytes()), args=args))
+        (work / name / 'payload/core-packages/images/units.json').write_text(json.dumps(units) + '\n')
+        stages.append(dict(row, produced=previous, bytes=len(compiler), workers=built))
 
-    programs = {'bad': {'refused': 'stage bad: exit 65: main:1:16: literal out of range for u8'}}
+    bad = observed('bad', previous, 65)
+    (work / 'bad/out').touch()
+    programs = {'bad': dict(bad, refused='stage bad: exit 65: main:1:16: literal out of range for u8')}
     for name, code in [('good', 42), ('pipe', 3), ('wrong-error', 4)]:
         row = observed(name, previous, 0)
         out = work / name / 'out'
@@ -59,11 +84,61 @@ def fixture(work):
         programs[name] = dict(row, bytes=len(name), produced=sha(name.encode()), run=run)
     programs['wrong-error']['refused'] = (
         'program wrong-error: a write error other than Closed on a closed standard output (exit 4)')
-    return dict(seed=dict(sha256=sha(b'initial')), input=inputs, stages=stages, qualified=True,
-                programs=programs, compared={'c2 = c3': True, 'c3 = c3-again': True}), inputs, required
+    return dict(seed=dict(sha256=sha(b'initial')), shell=shell, input=inputs, stages=stages, qualified=True,
+                programs=programs, compared={'c2 = c3': True, 'c3 = c3-again': True}), inputs, lock
 
 
 class BootstrapEvidence(unittest.TestCase):
+    def test_only_the_offline_package_projection_matches_the_release_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs = Path(tmp)
+            root = inputs / 'package-projection'
+            path = root / 'binding.json'
+            files = {}
+            for name in ('exporter/out', 'runtime/ld-linux-x86-64.so.2', 'runtime/libc.so.6',
+                         'runtime/libdl.so.2', 'runtime/libpthread.so.0'):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes(name.encode())
+                files[name] = sha(name.encode())
+
+            def binding(producer):
+                return (json.dumps(dict(files=files, version=1, producer_sha256=sha(producer)),
+                                   sort_keys=True) + '\n').encode()
+
+            raw = binding(b'producer')
+            path.write_bytes(raw)
+            lock = dict(package_projection_sha256=sha(raw), projection_sha256=sha(b'host'))
+            with patch.dict(os.environ, HIRSEL_BOOTSTRAP_PROJECTION=str(path),
+                            HIRSEL_BOOTSTRAP_PROJECTION_SHA256=sha(raw)):
+                with self.assertRaisesRegex(ValueError, 'missing package projection digest'):
+                    package_projection(inputs, dict(projection_sha256=sha(raw)))
+                with self.assertRaisesRegex(ValueError, 'missing or redirected'):
+                    package_projection(inputs / 'absent', lock)
+            with self.assertRaisesRegex(bootstrap.Refused, 'binding differs'):
+                package_projection(inputs, dict(lock, package_projection_sha256=lock['projection_sha256']))
+            for name in files:
+                with self.subTest(swapped=name):
+                    (root / name).write_bytes(b'substituted')
+                    with self.assertRaisesRegex(bootstrap.Refused, 'changed bootstrap projection input'):
+                        package_projection(inputs, lock)
+                    (root / name).write_bytes(name.encode())
+            path.write_bytes(binding(b'different receipt'))
+            with self.assertRaisesRegex(bootstrap.Refused, 'binding differs'):
+                package_projection(inputs, lock)
+            path.write_bytes(raw)
+            with patch.dict(os.environ, HIRSEL_BOOTSTRAP_PROJECTION='/absent',
+                            HIRSEL_BOOTSTRAP_PROJECTION_SHA256=sha(b'wrong')):
+                self.assertEqual(package_projection(inputs, lock), (path, sha(raw)))
+
+    def test_release_without_verified_inputs_cannot_run_a_standalone_seed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seed = root / 'seed'
+            seed.write_bytes(bootstrap._exit_zero_elf())
+            with self.assertRaisesRegex(bootstrap.Refused, 'missing signed release inputs'):
+                bootstrap.bootstrap(seed, sha(seed.read_bytes()), root / 'stages', None, release=True)
+            self.assertFalse((root / 'stages').exists())
+
     def test_a_republished_binary_does_not_authorize_an_old_record(self):
         lock = dict(record_digest=sha(b'new'), seed_binary_sha256=sha(b'same'), archive_sha256=sha(b'kit'))
         with self.assertRaisesRegex(ValueError, 'stale_predecessor: expected record_digest'):
@@ -72,15 +147,22 @@ class BootstrapEvidence(unittest.TestCase):
     def test_only_the_observed_chain_can_qualify(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            receipt, inputs, required = fixture(work)
+            receipt, inputs, lock = fixture(work)
 
             def verify(row):
-                return check_receipt(row, work, sha(b'initial'), inputs, required)
+                return check_receipt(row, work, sha(b'initial'), inputs, lock)
 
             verify(receipt)
             for reason, path, value in [
                 ('seed substitution', ('seed', 'sha256'), sha(b'local')),
                 ('wrong predecessor', ('stages', 1, 'ran'), sha(b'initial')),
+                ('missing signed CLI', ('stages', 0, 'observed_execs', 0, 'path'), '/program'),
+                ('undeclared tool', ('stages', 0, 'observed_execs', 1, 'sha256'), sha(b'wrong linker')),
+                ('locked package read', ('stages', 0, 'observed_files'), ['/kit/hirsel']),
+                ('wrong predecessor', ('stages', 2, 'workers', 'graph', 'ran'), sha(b'first')),
+                ('changed worker input', ('stages', 2, 'workers', 'graph', 'input', 'sha256'), sha(b'changed')),
+                ('changed worker arguments', ('stages', 1, 'workers', 'dns', 'input', 'args'), []),
+                ('missing or unexpected worker', ('stages', 1, 'workers'), {}),
                 ('unqualified stage', ('stages', 3, 'qualified'), False),
                 ('unqualified pipe', ('programs', 'pipe', 'qualified'), False),
                 ('undeclared tool', ('stages', 2, 'observed_execs'),
@@ -106,9 +188,9 @@ class BootstrapEvidence(unittest.TestCase):
     def test_equal_compilers_do_not_mask_changed_products(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            receipt, inputs, required = fixture(work)
-            for stage, name, reason in [('c2', 'core-packages/images/std', 'no fixed point'),
-                                        ('c3-again', 'libexec/hirsel/pack_host', 'omitted worker'),
+            receipt, inputs, lock = fixture(work)
+            for stage, name, reason in [('c2', 'core-packages/images/units.json', 'no fixed point'),
+                                        ('c3-again', 'libexec/hirsel/graph', 'omitted worker'),
                                         ('good', 'out', 'changed consumer'),
                                         ('', 'stdin', 'changed compiler input')]:
                 with self.subTest(stage=stage):
@@ -117,9 +199,9 @@ class BootstrapEvidence(unittest.TestCase):
                     mode = path.stat().st_mode
                     path.unlink()
                     if stage != 'c3-again':
-                        path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+                        path.write_bytes(data + b' ')
                     with self.assertRaisesRegex(ValueError, reason):
-                        check_receipt(receipt, work, sha(b'initial'), inputs, required)
+                        check_receipt(receipt, work, sha(b'initial'), inputs, lock)
                     path.write_bytes(data)
                     path.chmod(mode)
 
@@ -145,6 +227,11 @@ void _start(void) {
             call(60, 0, 0, 0);
         }
         call(61, -1, 0, 0);
+    }
+    if (n >= 4 && input[0] == 'f' && input[3] == 'm') {
+        static char error[] = "main:4:29: field access needs a record, found WriteError\n";
+        call(1, 2, (long)error, sizeof error - 1);
+        call(60, 65, 0, 0);
     }
     long fd = call(2, (long)"/program", 0, 0);
     while ((n = call(0, fd, (long)input, sizeof input)) > 0) call(1, 1, (long)input, n);
@@ -189,6 +276,18 @@ class BootstrapExecution(unittest.TestCase):
             run('wrong-pin', tools={'/program': sha(b'another program')})
         with self.assertRaisesRegex(bootstrap.Refused, 'overlapping mount'):
             run('shadow', writable=[(self.root, '/program')])
+
+    def test_primitive_write_error_ends_the_run(self):
+        from types import SimpleNamespace
+        import bootstrap
+
+        (self.root / 'input').mkdir()
+        kit = SimpleNamespace(shell=(b'', '0' * 64))
+        runtime = dict(pin=dict(runtime='static'), objects=[])
+        with self.assertRaisesRegex(bootstrap.Refused, 'stage pipe: exit 65: main:4:29: field access needs a record'):
+            bootstrap.programs(self.root, self.program, sha(self.program.read_bytes()), kit, runtime,
+                               '2G', 300, lambda _: None, release=True)
+        self.assertFalse((self.root / 'pipe-legacy').exists())
 
 
 if __name__ == '__main__':

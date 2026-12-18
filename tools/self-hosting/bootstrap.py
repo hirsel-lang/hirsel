@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline development bootstrap of the self-hosted compiler on the registered target shell.
+"""Offline compiler bootstrap of the self-hosted compiler on the registered target shell.
 
 Run `bootstrap.py {run,controls} --help` for the required inputs. Both commands reopen an
 already composed private kit against the separately retained edge and reader digest. Supply the
@@ -7,7 +7,7 @@ locked //tools/buck2/native-toolchain:link-kit-glibc-amd64 package for the targe
 dynamic seed. Supply `static` for a seed without runtime dependencies. Prepare the checkout's
 host inventory projection before going offline.
 
-Every stage runs the compiler's standalone writer over one frozen input: the registered shell,
+After the signed CLI crossing, each release stage runs the compiler's standalone writer over one frozen input: the registered shell,
 then the sources of `compiler/hirsel-compiler` with its path dependencies first, as the package's
 `hirsel.hcfg` lists them, fed as `standalone --shell N --descriptor HEX UNIT:BYTES..` on standard
 input. A stage runs in its own fresh store, `DIR/<stage>`, which must not exist yet.
@@ -15,7 +15,8 @@ The stage copies its predecessor's bytes there only after they match the SHA-256
 they were produced (the seed: `--seed-sha256`). `bwrap --unshare-all --clearenv` gives the copy no
 network, no environment and an empty root apart from `/program` and its producer runtime. The
 target bindings are checked before each build and become the producer bindings when the output
-runs. Each stage runs
+runs. Release builds enter through tools/compiler-bootstrap with a signed CLI for C1 and one
+enclosing resource bound. Each private development stage runs
 inside a `systemd-run --user --scope` with a hard memory cap, no swap, a task limit and a runtime
 limit. A stage must exit 0 with a nonempty ELF on standard output. The
 predecessor copy is deleted when its stage ends, so the seed is gone after C1, and C1 is deleted
@@ -63,14 +64,6 @@ PIPE = ('pipe', b'fn main(out: Stdout) -> Result[(), Exit] waits {\n'
         b'        Ok(()) => Ok(()),\n'
         b'        Error(e) => match e.error { Closed => Error(Exit(status: 3)), _ => Error(Exit(status: 4)) },\n'
         b'    }\n}\n', 3)
-# A compiler whose WriteError is a primitive without fields refuses PIPE with exactly this; it can
-# only run LEGACY_PIPE, which cannot tell Closed from other errors, so its pipe stage is unqualified.
-PRIMITIVE_WRITE_ERROR = 'stage pipe: exit 65: main:4:29: field access needs a record, found WriteError'
-LEGACY_PIPE = ('pipe-legacy', b'fn main(out: Stdout) -> Result[(), Exit] waits {\n'
-                      b'    match stdout.write_bytes(out, string.into_bytes(string.from("abcd"))) {\n'
-                      b'        Ok(()) => Ok(()),\n'
-                      b'        Error(_) => Error(Exit(status: 3)),\n'
-                      b'    }\n}\n', 3)
 # Exits as a program whose write reported an error other than Closed; the pipe verdict must refuse it.
 WRONG_ERROR = ('wrong-error', b'fn main() -> Result[(), Exit] { Error(Exit(status: 4)) }\n', 4)
 
@@ -285,7 +278,7 @@ def program_input(kit, source, path, runtime):
     return dict(freeze_layout(kit.shell, [f'main:{len(source)}'], source, path), producer=runtime, target=runtime)
 
 
-def _sandboxed(store, name, program, inputs, memory_max, runtime_max, stdout=None):
+def _sandboxed(store, name, program, inputs, memory_max, runtime_max, stdout=None, *, release=False):
     """Run the store's `program` alone on `inputs`, writing to `store/out` or to descriptor `stdout`;
     returns (rc, record)."""
     from bootstrap_kit import check_abi
@@ -306,6 +299,15 @@ def _sandboxed(store, name, program, inputs, memory_max, runtime_max, stdout=Non
             raise Refused(f'stage {name}: input {path} changed since it was frozen')
     out, err, peak = store / 'out', store / 'stderr', store / 'memory.peak'
     os.close(os.open(out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+    if release:
+        from bootstrap_observe import run
+        runtime = [(Path(obj['frozen']), obj['path']) for obj in producer['objects']]
+        with open(inputs['stdin'], 'rb') as stdin, out.open('wb') as output, err.open('xb') as stderr:
+            row = run(store, name, program, inputs['args'], stdin, output if stdout is None else stdout,
+                      stderr, runtime)
+        if row['qualified'] is not True or row['ran'] != sha256(program):
+            raise Refused(f'unqualified stage: {name}')
+        return row['rc'], dict(row, producer=producer['pin'], target=target['pin'] if target else None)
     binds = [arg for o in producer['objects'] for arg in ('--ro-bind', o['frozen'], o['path'])]
     command = [SYSTEMD_RUN, '--user', '--quiet', '--scope', f'--unit=hirsel-bootstrap-{os.getpid()}-{name}',
                '-p', f'MemoryMax={memory_max}', '-p', 'MemorySwapMax=0', '-p', 'TasksMax=128',
@@ -340,18 +342,25 @@ def _store(work, name, predecessor, expected):
     return store, program, ran
 
 
-def run_stage(work, name, predecessor, expected, inputs, memory_max, runtime_max):
+def run_stage(work, name, predecessor, expected, inputs, memory_max, runtime_max, *, release=False):
     """Lay out `inputs` with `predecessor` (whose bytes must hash to `expected`) in a fresh store."""
     store, program, ran = _store(work, name, predecessor, expected)
     try:
-        rc, record = _sandboxed(store, name, program, inputs, memory_max, runtime_max)
+        rc, record = _sandboxed(store, name, program, inputs, memory_max, runtime_max, release=release)
     finally:
         program.unlink()
+    if release and record['ran'] != ran:
+        raise Refused(f'stage {name}: observed producer differs from predecessor')
     record['ran'] = ran
     out, err = store / 'out', store / 'stderr'
     if rc != 0:
         first = err.read_bytes().decode(errors='replace').strip().splitlines()[:1]
-        raise Refused(f'stage {name}: exit {rc}: {first[0] if first else "no diagnostic"}')
+        failure = Refused(f'stage {name}: exit {rc}: {first[0] if first else "no diagnostic"}')
+        if release:
+            failure.observation = record
+        raise failure
+    if release and err.stat().st_size:
+        raise Refused(f'stage {name}: unexpected diagnostic')
     size = out.stat().st_size
     with open(out, 'rb') as f:
         magic = f.read(4)
@@ -372,19 +381,19 @@ def identical(a, b):
                 return True
 
 
-def closed_pipe(work, spec, compiler, expected, kit, runtime, empty, memory_max, runtime_max):
+def closed_pipe(work, spec, compiler, expected, kit, runtime, empty, memory_max, runtime_max, *, release=False):
     """Lay out `spec` and run it with a standard output whose reader has gone; returns
     (layout, rc, run, stderr bytes)."""
     name, source, _ = spec
     layout = run_stage(work, name, compiler, expected, program_input(kit, source, work / 'input' / name, runtime),
-                       memory_max, runtime_max)
+                       memory_max, runtime_max, release=release)
     store, program, _ = _store(work, f'{name}-run', layout['output'], layout['produced'])
     gone, pipe = os.pipe()
     os.close(gone)
     try:
         rc, run = _sandboxed(store, f'{name}-run', program, {'stdin': str(empty), 'sha256': sha256(empty),
                                                              'args': [], 'producer': runtime}, memory_max, runtime_max,
-                             stdout=pipe)
+                             stdout=pipe, release=release)
     finally:
         os.close(pipe)
         program.unlink()
@@ -399,20 +408,21 @@ def pipe_verdict(name, rc, said):
         raise Refused(f'program {name}: exit {rc} on a closed standard output, expected 3 and no diagnostic')
 
 
-def programs(work, compiler, expected, kit, runtime, memory_max, runtime_max, log):
+def programs(work, compiler, expected, kit, runtime, memory_max, runtime_max, log, *, release=False):
     """`compiler` lays out the good program, which must return its code, the pipe probe, which must report
     Closed, and the wrong-error program, which the pipe verdict must refuse; and it refuses the bad one."""
     work = Path(work)
     records = {}
     name, source, code = GOOD
     layout = run_stage(work, name, compiler, expected, program_input(kit, source, work / 'input' / name, runtime),
-                       memory_max, runtime_max)
+                       memory_max, runtime_max, release=release)
     empty = work / 'input' / 'empty'
     empty.touch(0o444)
     store, program, _ = _store(work, f'{name}-run', layout['output'], layout['produced'])
     try:
         rc, run = _sandboxed(store, f'{name}-run', program, {'stdin': str(empty), 'sha256': sha256(empty),
-                                                             'args': [], 'producer': runtime}, memory_max, runtime_max)
+                                                             'args': [], 'producer': runtime},
+                             memory_max, runtime_max, release=release)
     finally:
         program.unlink()
     if rc != code or (store / 'out').stat().st_size or (store / 'stderr').stat().st_size:
@@ -421,21 +431,12 @@ def programs(work, compiler, expected, kit, runtime, memory_max, runtime_max, lo
     log(f'program {name}: laid out {layout["produced"]} ({layout["bytes"]} bytes), returned {rc}')
 
     def closed(spec):
-        return closed_pipe(work, spec, compiler, expected, kit, runtime, empty, memory_max, runtime_max)
+        return closed_pipe(work, spec, compiler, expected, kit, runtime, empty, memory_max, runtime_max, release=release)
 
-    try:
-        layout, rc, run, said = closed(PIPE)
-        pipe_verdict('pipe', rc, said)
-        records['pipe'] = dict(layout, run=run, qualified=True)
-        log(f'program pipe: laid out {layout["produced"]} ({layout["bytes"]} bytes), returned {rc} on a closed pipe')
-    except Refused as refused:
-        if str(refused) != PRIMITIVE_WRITE_ERROR:
-            raise
-        layout, rc, run, said = closed(LEGACY_PIPE)
-        records['pipe'] = dict(layout, run=run, exit=rc, stderr_bytes=said, qualified=False,
-                               unqualified=f'legacy: {refused}')
-        log(f'program pipe: UNQUALIFIED (legacy): {refused}; the legacy probe {layout["produced"]} '
-            f'returned {rc} on a closed pipe')
+    layout, rc, run, said = closed(PIPE)
+    pipe_verdict('pipe', rc, said)
+    records['pipe'] = dict(layout, run=run, qualified=True)
+    log(f'program pipe: laid out {layout["produced"]} ({layout["bytes"]} bytes), returned {rc} on a closed pipe')
     name = WRONG_ERROR[0]
     layout, rc, run, said = closed(WRONG_ERROR)
     try:
@@ -450,18 +451,33 @@ def programs(work, compiler, expected, kit, runtime, memory_max, runtime_max, lo
     name, source, refusal = BAD
     try:
         run_stage(work, name, compiler, expected, program_input(kit, source, work / 'input' / name, runtime),
-                  memory_max, runtime_max)
+                  memory_max, runtime_max, release=release)
     except Refused as refused:
         if str(refused) != f'stage {name}: {refusal}':
             raise Refused(f'program {name}: refused for another reason: {refused}') from None
         records[name] = {'refused': str(refused), 'producer': runtime['pin'], 'target': runtime['pin']}
+        if release:
+            records[name].update(refused.observation)
         log(f'program {name}: {refused}')
         return records
     raise Refused(f'program {name}: was laid out')
 
 
-def bootstrap(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', runtime_max=300, log=print):
+def bootstrap(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', runtime_max=300, log=print,
+              *, release=False, approval=None):
     """S -> C1 -> C2 -> C3 and C3 -> C3 again, then C3's programs; returns the receipt or raises Refused."""
+    if release:
+        from bootstrap_release import Release
+        if type(approval) is not Release:
+            raise Refused('missing signed release inputs')
+        approval.validate(seed, seed_sha256, package)
+        try:
+            from bootstrap_workers import payload_names, publish
+            from bootstrap_evidence import check_receipt
+        except ImportError as error:
+            raise Refused(f'missing release worker integration: {error}') from None
+        if sorted(approval.lock['payload']) != sorted(payload_names()):
+            raise Refused('incomplete or undeclared compiler payload')
     work = Path(work)
     try:
         work.mkdir(mode=0o700, parents=True)
@@ -473,6 +489,8 @@ def bootstrap(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', ru
                'shell': {'sha256': hashlib.sha256(shell).hexdigest(), 'bytes': len(shell), 'descriptor': descriptor},
                'stages': [], 'compared': {}}
     inputs = compiler_input(package, kit, work)
+    if release and inputs != approval.expected:
+        raise Refused('changed frozen release inputs')
     receipt['input'] = inputs
     log(f'input: shell {receipt["shell"]["sha256"]}, {len(inputs["units"])} units, {inputs["bytes"]} bytes, '
         f'sha256 {inputs["sha256"]}')
@@ -482,11 +500,16 @@ def bootstrap(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', ru
     for name, retire in chain:
         if name == 'c3-again':
             previous, expected = outputs['c3']
-        record = run_stage(work, name, previous, expected, inputs, memory_max, runtime_max)
+        if release and name == 'c1':
+            record = approval.initial(work, inputs)
+        else:
+            record = run_stage(work, name, previous, expected, inputs, memory_max, runtime_max, release=release)
+        if release:
+            record['workers'] = publish(work / name, Path(record['output']), record['produced'], kit, inputs['target'])
         receipt['stages'].append(record)
         peak = record['peak_bytes']
         log(f'{name}: ran {record["ran"]}, produced {record["produced"]} ({record["bytes"]} bytes), '
-            f'{record["wall_s"]} s, cgroup peak {"unread" if peak is None else f"{peak / (1 << 20):.0f} MiB"}')
+            f'cgroup peak {"unread" if peak is None else f"{peak / (1 << 20):.0f} MiB"}')
         outputs[name] = (Path(record['output']), record['produced'])
         if retire:
             if name == 'c3':
@@ -502,8 +525,11 @@ def bootstrap(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', ru
     if not (receipt['compared']['c2 = c3'] and receipt['compared']['c3 = c3-again']):
         (work / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
         raise Refused('no fixed point: ' + ', '.join(p for p, same in receipt['compared'].items() if not same))
-    receipt['programs'] = programs(work, *outputs['c3'], kit, inputs['target'], memory_max, runtime_max, log)
+    receipt['programs'] = programs(work, *outputs['c3'], kit, inputs['target'], memory_max, runtime_max, log,
+                                   release=release)
     receipt['qualified'] = receipt['programs']['pipe']['qualified']
+    if release:
+        receipt['payload_sha256'] = check_receipt(receipt, work, seed_sha256, approval.expected, approval.lock)
     (work / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
     return receipt
 
@@ -682,11 +708,8 @@ def main(argv=None):
         if args.command == 'controls':
             controls(args, kit)
         else:
-            receipt = bootstrap(args.seed.resolve(), args.seed_sha256, args.work.resolve(), kit,
-                                args.package.resolve(), args.memory_max, args.runtime_max)
-            if not receipt['qualified']:
-                print(f'bootstrap: UNQUALIFIED: {receipt["programs"]["pipe"]["unqualified"]}', file=sys.stderr)
-                return 2
+            bootstrap(args.seed.resolve(), args.seed_sha256, args.work.resolve(), kit,
+                      args.package.resolve(), args.memory_max, args.runtime_max)
     except (Refused, OSError, ValueError) as refusal:
         print(f'bootstrap: {refusal}', file=sys.stderr)
         return 1

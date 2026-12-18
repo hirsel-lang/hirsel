@@ -27,20 +27,29 @@ can be diagnosed without a new lock. The lock is a JSON object with these fields
 | `shell_descriptor`, `shell_sha256` | Registered target descriptor and exact extracted shell |
 | `runtime` | Map of loader and shared library names to SHA-256 for `runtime/<name>` under the offline inputs |
 | `native_lock_sha256` | Repository native lock, which pins the runtime packages `producer.deb` and `target.deb` |
-| `projection_sha256`, `bwrap_sha256` | Prepared config projection and isolation tool |
-| `source_sha256`, `stdin_sha256` | Source, library and schema inventory, then shell plus ordered compiler source bytes |
-| `payload` | Exact relative file names of the complete deterministic distribution, including workers and library images |
+| `projection_sha256` | Prepared `.buck2/config-projections.json` |
+| `package_projection_sha256` | Exact offline `package-projection/binding.json` bytes, including producer identity, reader and four runtime hashes |
+| `bwrap_sha256`, `strace_sha256` | Isolation and observation tools |
+| `seed_tools` | Map of allowed helper paths relative to the signed kit to their executable SHA-256 |
+| `source_sha256`, `stdin_sha256` | Source, library, schema and worker shell inventory, then shell plus ordered compiler source bytes |
+| `payload` | Exact relative file names of the complete deterministic distribution, including all Direct workers and their linked unit inventory |
 
 Digests are lowercase SHA-256. Tree hashes cover sorted relative file names,
 four-digit octal modes, decimal lengths and content hashes separated by NUL,
 one LF-terminated row per file. The source hash covers the ordered roots in
 `bootstrap_release.SOURCE`, each followed by NUL, its tree hash and LF.
 
-The compiler harness must support `bootstrap(..., release=True)`. The release
-entry must start with the signed CLI, disable the legacy probe, isolate each
-invocation with a new store and return the observations checked by
-`bootstrap_evidence.py`. Each stage retains its deterministic `payload/` for
-independent comparison outside the sandbox. The ordinary standalone-only
-driver cannot qualify. The final compiler must build and run the 42 and
-closed-pipe programs, distinguish another write error and refuse the invalid
-literal. A successful compiler-only fixed point is insufficient.
+Run the command in a single resource scope with a 2 GiB memory limit, no
+swap, at most 128 tasks and a 300 second runtime limit. The harness uses
+that enclosing scope for all observed stages. It checks the package reader
+against the independent lock digest and requires the same binding when
+freezing the compiler input. A missing reader or binding refuses the run.
+
+The signed CLI builds C1 offline from read-only source and its lock file.
+Each subsequent stage runs only its predecessor and declared runtime in
+a fresh sandbox. Each compiler builds all worker images. The check compares
+C2, C3 and C3-again byte for byte, including the compiler, every worker and
+`core-packages/images/units.json`. The stage stores retain the payloads and
+execution traces. C3 must independently build and run the 42 and closed-pipe
+programs, distinguish another write error and refuse the invalid literal.
+A compiler that cannot distinguish Closed fails immediately.

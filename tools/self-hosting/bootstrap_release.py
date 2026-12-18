@@ -1,10 +1,11 @@
 """One release check. The checkout selects the inputs and the compiler harness builds them."""
 
 import argparse
-import inspect
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,14 +13,15 @@ import tempfile
 import bootstrap
 import bootstrap_kit
 from bootstrap_driver import probe_drv6
-from bootstrap_evidence import check_receipt, inventory
+from bootstrap_evidence import inventory
 from bootstrap_seed import ROOT, check_lineage, decode, digest, git, require, signed_seed, verify_seed_kit
 
 LOCK = 'tools/self-hosting/bootstrap.lock.json'
-SOURCE = ('compiler', 'core/core', 'core/std', 'crates/hirsel-config-schema/schemas')
+SOURCE = ('compiler', 'core/core', 'core/std', 'crates/hirsel-config-schema/schemas',
+          'tools/self-hosting/worker-shell')
 PINS = ('record_digest', 'archive_sha256', 'seed_binary_sha256', 'direct_kit_sha256', 'kit_sha256',
         'shell_descriptor', 'shell_sha256', 'projection_sha256', 'bwrap_sha256', 'source_sha256',
-        'stdin_sha256', 'native_lock_sha256')
+        'stdin_sha256', 'native_lock_sha256', 'package_projection_sha256', 'strace_sha256')
 
 
 def locked_inputs(seed):
@@ -28,13 +30,17 @@ def locked_inputs(seed):
     except subprocess.CalledProcessError:
         raise ValueError(f'missing approved predecessor and input lock: HEAD:{LOCK}') from None
     lock = decode(raw)
-    require(set(lock) == {*PINS, 'kit_edge', 'runtime', 'payload'}, 'missing or unknown lock fields')
+    require(set(lock) == {*PINS, 'kit_edge', 'runtime', 'payload', 'seed_tools'}, 'missing or unknown lock fields')
     for key in PINS:
         require(re.fullmatch('[a-f0-9]{64}', lock[key]), f'invalid lock: {key}')
     require(re.fullmatch('[a-f0-9]{64}(:[a-f0-9]{64}){3}', lock['kit_edge']), 'invalid kit edge')
-    require(isinstance(lock['payload'], list) and len(lock['payload']) == len(set(lock['payload']))
-            and any(p.startswith('core-packages/images/') for p in lock['payload']),
-            'missing deterministic library inventory')
+    require(isinstance(lock['seed_tools'], dict), 'missing seed tool inventory')
+    for name, sha in lock['seed_tools'].items():
+        require(name and Path(name).as_posix() == name and not Path(name).is_absolute()
+                and '..' not in Path(name).parts and name != 'hirsel' and re.fullmatch('[a-f0-9]{64}', sha),
+                'invalid seed tool pin')
+    require(isinstance(lock['payload'], list) and len(lock['payload']) == len(set(lock['payload'])),
+            'invalid deterministic payload inventory')
     check_predecessor(lock, seed)
     return lock, digest(raw)
 
@@ -50,14 +56,92 @@ def checked(path, expected):
     return path
 
 
-def source_digest():
-    return digest(''.join(f'{name}\0{inventory(ROOT / name)[0]}\n' for name in SOURCE).encode())
+def package_projection(inputs, lock):
+    path = inputs.absolute() / 'package-projection/binding.json'
+    expected = lock.get('package_projection_sha256')
+    require(expected and re.fullmatch('[a-f0-9]{64}', expected), 'missing package projection digest')
+    require(path.is_file() and path.resolve() == path, 'missing or redirected package projection binding')
+    with tempfile.TemporaryDirectory() as scratch:
+        bootstrap.projection_command(Path(scratch), path, expected)
+    return path, expected
+
+
+@dataclass(frozen=True)
+class Release:
+    record: Path
+    seed_kit: Path
+    seed_runtime: list
+    lock: dict
+    expected: dict
+
+    def validate(self, seed, sha, package):
+        require(package == bootstrap.PACKAGE and seed == self.seed_kit / 'hirsel'
+                and sha == self.lock['seed_binary_sha256'], 'seed or source substitution')
+        signed = signed_seed(self.record, self.seed_kit)
+        check_lineage(signed['commit'])
+        require(locked_inputs(signed)[0] == self.lock, 'changed release lock')
+        require(self.expected['sha256'] == self.lock['stdin_sha256'], 'changed release compiler input')
+        require(self.expected['package_projection_sha256'] == self.lock['package_projection_sha256'],
+                'changed package projection identity')
+        for path, dest in self.seed_runtime:
+            checked(path, self.lock['runtime'][Path(dest).name])
+
+    def initial(self, work, inputs):
+        from bootstrap_observe import run as observe
+
+        store = work / 'c1'
+        store.mkdir()
+        scratch = store / 'scratch'
+        scratch.mkdir()
+        source = store / 'source'
+        source.mkdir()
+        root = bootstrap.PACKAGE.parent
+        compiler, files = inventory(root)
+        require(source_digest(compiler) == self.lock['source_sha256'], 'changed source before signed build')
+        for name, (_, _, sha) in files.items():
+            if Path(name).suffix in ('.hcfg', '.hirsel', '.lock'):
+                dest = source / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(root / name, dest)
+                checked(dest, sha).chmod(0o444)
+        tools = {}
+        for name, sha in self.lock['seed_tools'].items():
+            checked(self.seed_kit / name, sha)
+            tools['/kit/' + name] = sha
+        args = ['build', '/source/hirsel-compiler', '--release', '--offline', '--frozen',
+                '--set', 'build.root_limit=268435456', '-o', '/work/compiler']
+        env = dict(HOME='/work', TMPDIR='/work', HIRSEL_OFFLINE='1', HIRSEL_NO_RESIDENT='1',
+                   HIRSEL_CACHE_DIR='/work/cache')
+        binary = checked(self.seed_kit / 'hirsel', self.lock['seed_binary_sha256'])
+        with open('/dev/null', 'rb') as stdin, (store / 'stdout').open('xb') as out, (store / 'stderr').open('xb') as err:
+            row = observe(store, 'c1', binary, args, stdin, out, err, self.seed_runtime,
+                          mounts=[(self.seed_kit, '/kit'), (source, '/source')], writable=[(scratch, '/work')],
+                          proc=True, env=env, executable='/kit/hirsel', tools=tools)
+        require(row['ran'] == self.lock['seed_binary_sha256'] and row['qualified'] is True,
+                'unqualified signed CLI invocation')
+        require(row['rc'] == 0, f"signed CLI build failed: exit {row['rc']} (see {store / 'stderr'})")
+        result = scratch / 'compiler'
+        require(result.is_file() and not result.is_symlink() and result.stat().st_nlink == 1,
+                'signed CLI did not produce a private C1 executable')
+        bootstrap_kit.check_abi(result.read_bytes(), True, 'c1')
+        output = store / 'out'
+        result.rename(output)
+        output.chmod(0o555)
+        shutil.rmtree(scratch)
+        return dict(row, producer=inputs['producer']['pin'], target=inputs['target']['pin'],
+                    output=str(output), produced=bootstrap.sha256(output), bytes=output.stat().st_size)
+
+
+def source_digest(compiler=None):
+    roots = {name: compiler if name == 'compiler' and compiler else inventory(ROOT / name)[0] for name in SOURCE}
+    return digest(''.join(f'{name}\0{sha}\n' for name, sha in roots.items()).encode())
 
 
 def check_inputs(lock, inputs):
     checked(ROOT / '.buck2/config-projections.json', lock['projection_sha256'])
     checked(ROOT / 'tools/native-toolchain/native.lock.json', lock['native_lock_sha256'])
     checked(Path(bootstrap.BWRAP), lock['bwrap_sha256'])
+    checked(Path('/usr/bin/strace'), lock['strace_sha256'])
     checked(inputs / 'direct-kit', lock['direct_kit_sha256'])
     require(inventory(inputs / 'kit')[0] == lock['kit_sha256'], 'changed native kit')
     require(source_digest() == lock['source_sha256'], 'changed compiler, library or schema input')
@@ -77,6 +161,8 @@ def check_inputs(lock, inputs):
 
 def compiler_inputs(kit, scratch, stages, lock):
     inputs = bootstrap.compiler_input(bootstrap.PACKAGE, kit, scratch)
+    require(inputs.get('package_projection_sha256') == lock['package_projection_sha256'],
+            'missing or changed frozen package projection')
     require(inputs['sha256'] == lock['stdin_sha256'], 'changed standalone input')
     for key in ('stream', 'stdin'):
         inputs[key] = str(stages / Path(inputs[key]).relative_to(scratch))
@@ -93,6 +179,9 @@ def run(args, evidence):
     check_lineage(seed['commit'])
     lock, address = locked_inputs(seed)
     evidence.update(revision=revision, lock_sha256=address)
+    pair = package_projection(args.inputs, lock)
+    evidence['package_projection_sha256'] = pair[1]
+    require(hasattr(bootstrap, 'bind_package_projection'), 'missing verified package projection reader')
     runtime = check_inputs(lock, args.inputs)
     stages = args.work / 'stages'
     with tempfile.TemporaryDirectory(dir=args.work) as tmp:
@@ -102,19 +191,19 @@ def run(args, evidence):
         require(signed_seed(args.record, private) == seed, 'changed signed seed')
         seed['kit'] = verified
         seed['drv6_probe'] = probe_drv6(private, scratch, runtime)
-        if 'release' not in inspect.signature(bootstrap.bootstrap).parameters:
-            raise ValueError('missing strict release entry in bootstrap.py (signed CLI to C1)')
         kit = bootstrap.load_kit(argparse.Namespace(
             direct_kit=args.inputs / 'direct-kit', direct_kit_sha256=lock['direct_kit_sha256'],
             kit_root=args.inputs / 'kit', kit_edge=lock['kit_edge'], shell_descriptor=lock['shell_descriptor'],
             producer_runtime=args.inputs / 'producer.deb', target_runtime=args.inputs / 'target.deb'))
         require(digest(kit.shell[0]) == lock['shell_sha256'], 'changed registered shell')
-        expected = compiler_inputs(kit, scratch, stages, lock)
-        binary = checked(private / 'hirsel', seed['seed_binary_sha256'])
-        receipt = bootstrap.bootstrap(binary, seed['seed_binary_sha256'], stages, kit, release=True)
+        with bootstrap.bind_package_projection(*pair):
+            expected = compiler_inputs(kit, scratch, stages, lock)
+            approval = Release(args.record, private, runtime, lock, expected)
+            receipt = bootstrap.bootstrap(private / 'hirsel', seed['seed_binary_sha256'], stages, kit,
+                                          release=True, approval=approval)
+        package_projection(args.inputs, lock)
         require(receipt == decode((stages / 'receipt.json').read_bytes()), 'changed stage receipt')
-        evidence['payload_sha256'] = check_receipt(receipt, stages, seed['seed_binary_sha256'],
-                                                   expected, lock['payload'])
+        evidence['payload_sha256'] = receipt['payload_sha256']
         check_inputs(lock, args.inputs)
         require(git('rev-parse', 'HEAD').decode().strip() == revision, 'changed source revision')
         evidence['bootstrap'] = receipt
@@ -142,7 +231,7 @@ def main():
         evidence['qualified'] = True
     except (KeyError, TypeError, IndexError, AttributeError) as error:
         evidence['refusal'] = f'missing or invalid evidence: {error}'
-    except (bootstrap.Refused, OSError, ValueError, subprocess.SubprocessError) as error:
+    except (bootstrap.Refused, ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
         evidence['refusal'] = str(error)
     try:
         with (args.work / 'bootstrap.json').open('x') as out:
