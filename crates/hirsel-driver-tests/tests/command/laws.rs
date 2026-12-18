@@ -586,38 +586,6 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-fn run_std_contract(selector: &str, timeout: &str) {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let status = std::process::Command::new("python3")
-        .current_dir(root)
-        .arg("core/tools/std_native.py")
-        .arg("--compiler")
-        .arg(std::env::var_os("HIRSEL_DEV_TEST_DRIVER").unwrap())
-        .arg("--runtime")
-        .arg(std::env::var_os("HIRSEL_CORE_RT_ARCHIVE").unwrap())
-        .arg("--cc")
-        .arg(hirsel_driver_fixtures::test_cc())
-        .args([
-            "--backend",
-            "cranelift",
-            "--filter",
-            selector,
-            "--timeout",
-            timeout,
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success(), "{selector}");
-}
-
-#[test]
-fn http_stream_allowance_message() {
-    run_std_contract(
-        "http_connection_request:http_stream_allowance_message",
-        "30",
-    );
-}
-
 #[test]
 fn http_assets_module_graph_agrees_with_from_dir() {
     use std::collections::BTreeSet;
@@ -901,31 +869,6 @@ fn http_assets_module_graph_agrees_with_from_dir() {
         let _ = child.kill();
         let _ = child.wait();
     }
-}
-
-#[test]
-fn http_file_changed_mid_send() {
-    run_std_contract("http_writer:http_file_changed_mid_send", "30");
-}
-
-#[test]
-fn http_disk_file_budget() {
-    run_std_contract("http_connection_request:http_disk_file_budget", "30");
-}
-
-#[test]
-fn narrow_udp_bind_and_denied_connect() {
-    run_std_contract("net:udp_gro_first_truncates", "300");
-}
-
-#[test]
-fn net_socket_served_by_receiving_unit() {
-    run_std_contract("net:socket_served_by_receiving_unit", "300");
-}
-
-#[test]
-fn noalloc_admits_nothing() {
-    run_std_contract("noalloc:noalloc_admits_nothing", "120");
 }
 
 #[test]

@@ -294,7 +294,11 @@ def python_gates(out, reads, root):
          ["core/tools/aarch64.py", "core/tools/front_native.py", "core/tools/m1.py",
           "core/tools/std_native_owners.json"] + std_inputs),
         ("test-std-native", "core/tools/test_std_native.py",
-         ["core/std/tests/io.hirsel", "core/tools/std_native_owners.json"] + std_inputs),
+         ["core/tools/gate_native_laws.py", "core/tools/gate_evaluator.py", "core/tools/sdk_package.py",
+          "core/tools/std_native_owners.json", "core/std/http.hirsel"]
+         + [f"core/std/tests/{name}.hirsel" for name in ("io", "http_connection_request", "http_writer", "net", "noalloc")]
+         + [f"core/std/http-{name}.hirsel" for name in ("app", "body", "ingress", "promotion", "reader", "server", "serving", "trailers")]
+         + std_inputs),
         ("test-boat-dispatch", "tools/test_boat_dispatch.py", ["tools/boat-dispatch", "tools/perf_board_guest.py",
                                                              "tools/perf_core_lease.py", "core/tools/bench_cpus.py"]),
         ("test-sim-campaign", "tools/test_sim_campaign.py", ["tools/sim-campaign", "core/tools/vopr_canary.py"]),

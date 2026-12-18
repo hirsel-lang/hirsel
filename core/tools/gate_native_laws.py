@@ -13,8 +13,20 @@ from gate_evaluator import parse_shard, shard_laws
 from std_native import ROOT, discover, reviewed_cases, run
 
 
-def select_laws(contracts, shard):
+def select_laws(contracts, shard, *, full=False):
     native = [case for case in contracts if not case.evaluator_only]
+    if full:
+        required = {
+            'http_connection_request:http_stream_allowance_message',
+            'http_connection_request:http_disk_file_budget',
+            'http_writer:http_file_changed_mid_send',
+            'net:udp_gro_first_truncates',
+            'net:socket_served_by_receiving_unit',
+            'noalloc:noalloc_admits_nothing',
+        }
+        missing = required - {case.name for case in native if case.expected == 'true'}
+        if missing:
+            raise AssertionError(f'missing native laws expecting true: {sorted(missing)}')
     index, total = shard
     return shard_laws(native, index, total), index == 1
 
@@ -89,7 +101,7 @@ def main():
     class Laws(unittest.TestCase):
         def test_every_native_runnable_law(self):
             root = args.root.resolve()
-            contracts, include_ffi = select_laws(discover(root, args.filter), args.shard)
+            contracts, include_ffi = select_laws(discover(root, args.filter), args.shard, full=not args.filter)
             self.assertTrue(contracts, 'zero native-runnable laws selected')
             owners = json.loads(Path(__file__).with_name('std_native_owners.json').read_text())
             rows = run(root, args.compiler.resolve(), args.runtime.resolve(), contracts, engines, None, owners,

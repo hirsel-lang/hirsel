@@ -33,7 +33,7 @@ def cli_result(command, payload, status=0, *, refusal=None, argv=()):
 
 def runner_result(command, test):
     output = Path(command[command.index('--test-outputs') + 1])
-    reported = dict(test)
+    reported = {'source': 'executed', **test}
     guest_stream(output, reported['definition'], 'stdout', reported['stdout'].encode())
     guest_stream(output, reported['definition'], 'stderr', reported.pop('stderr').encode())
     return cli_result('test', dict(tests=[reported]), int(not test['passed']), argv=command,
@@ -153,10 +153,17 @@ class Walker(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'no expect: run'):
                 discover(root, ['missing'])
 
+    def test_native_selection_requires_named_laws_before_sharding(self):
+        from gate_native_laws import ROOT, select_laws
+        cases = discover(ROOT, [])
+        select_laws(cases, (1, 2), full=True)
+        with self.assertRaisesRegex(AssertionError, 'net:udp_gro_first_truncates'):
+            select_laws([c for c in cases if c.file.stem != 'net'], (1, 2), full=True)
+
     def test_driver_test_outcomes_preserve_oracles_and_reject_partial_discovery(self):
         case = Contract(Path('law.hirsel'), 1, 'law()', 'true', False)
         entry = 'std@1/tests/law/native_contract'
-        test = dict(definition=entry, passed=True, status=0, stdout='', stderr='', engine='cranelift')
+        test = dict(definition=entry, passed=True, status=0, stdout='', stderr='', engine='cranelift', source='executed')
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp)
             def result(tests, status=0):
@@ -172,7 +179,8 @@ class Walker(unittest.TestCase):
                 'v': 2, 'command': 'test', 'exit': 0, 'result': None, 'error': None, 'tests': [test],
             }).encode(), b'')
             self.assertFalse(test_observation(case, misplaced, entry, output, engine='cranelift')[0])
-            for tests in [[], [test, test], [dict(test, definition='wrong')]]:
+            for tests in [[], [test, test], [dict(test, definition='wrong')],
+                          [dict(test, source='cached')], [dict(test, not_run=True)]]:
                 self.assertFalse(observe(case, tests)[0])
             self.assertIsNotNone(observe(case, [test], 1)[1])
             self.assertFalse(observe(case, [dict(test, failure=dict(kind='stopped', detail='link failed'))])[0])
@@ -237,7 +245,8 @@ class Walker(unittest.TestCase):
                 self.assertEqual(command[1], 'test')
                 self.assertNotIn('--entry', command)
                 self.assertNotIn('--filter', command)
-                self.assertIn('--test-timeout', command)
+                self.assertEqual(command[command.index('--test-timeout') + 1], '30')
+                self.assertEqual(command.count('--rerun'), 1)
                 adapted = Path(command[command.index('--inputs') + 1]).parent / 'law.hirsel'
                 failed = 'let _ = two()' in adapted.read_text()
                 test = dict(definition='std@1/tests/law/native_contract', passed=not failed,

@@ -413,6 +413,8 @@ def test_observation(case, result, entry, outputs, *, engine, replay=False):
         return False, f"{entry}: expected {engine} execution, reported {test.get('engine')!r}"
     if (failure := test.get('failure') or {}).get('kind') == 'stopped':
         return False, f"runner stopped the test: {failure['detail']}"
+    if test.get('not_run') or test.get('source') != 'executed':
+        return False, f"{entry}: test body did not execute: {test!r}"
     if test.get('timed_out'):
         return True, 'native test execution timed out'
     if result.returncode != int(not test['passed']):
@@ -653,7 +655,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                            '--runtime', str((record_runtime or runtime) if https or replay else runtime),
                            '--store', str(work / 'store'), '--json', '--set', f'{setting_owner}.root_limit={case.root_limit}', '-o', str(scratch / 'programs')]
                 if replay:
-                    command.extend(['--replay', '--expect-verdict', 'Sealed', '--rerun'])
+                    command.extend(['--replay', '--expect-verdict', 'Sealed'])
                 environment = None
                 if https:
                     tape = scratch / 'https.tape'
@@ -667,7 +669,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                     command.extend(['--entry', entry])
                 else:
                     test_outputs = scratch / 'test-outputs'
-                    command.extend(['--exact', entry, '--test-timeout', str(timeout), '--test-outputs', str(test_outputs)])
+                    command.extend(['--exact', entry, '--rerun', '--test-timeout', str(timeout), '--test-outputs', str(test_outputs)])
                     if not case.requires_compiler_worker and case.reviewed_id is None:
                         command.extend(['--dir', str(host)])
                 compiler_worker = (compiler or evaluator) if case.requires_compiler_worker else None
@@ -732,8 +734,6 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                 coverage_out = scratch / 'coverage.json' if agree and determined(case) else None
                 if coverage_out:
                     command.extend(['--coverage-out', str(coverage_out)])
-                if metering:
-                    command.append('--rerun')
                 command.append('--source-core')
                 if case.requires_compiler_worker:
                     command.extend(['--grant', 'Compiler'])
