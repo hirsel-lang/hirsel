@@ -1,3 +1,4 @@
+use super::library::LocalModule;
 use super::overlay::{DependencyOverlay, DocOrigin, OverlayWarning, load_docs_overlay};
 use super::store::{DocsError, VerifiedSidecar};
 use super::{DocHeading, IndexRecord, extract_anchor_text, project, valid_dump_path};
@@ -6,6 +7,7 @@ use hirsel_cli_output::{
     ContractMode, Diagnostic, DiagnosticKind, Effect, Envelope, Failure, NextAction, RefusalCode,
     RetryPolicy,
 };
+use hirsel_pkg::grant::GRANT_NAMES;
 use serde::Serialize;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -271,12 +273,33 @@ pub(crate) fn execute_search(
     })
 }
 
-pub(crate) fn score_record(
-    rec: &IndexRecord,
-    q_lower: &str,
-    terms: &[&str],
-) -> Option<(u32, Option<String>)> {
-    project((11u8, q_lower, terms, record_facts(rec)))
+pub(crate) fn rank_local(
+    query: &str,
+    symbols: bool,
+    limit: usize,
+    filters: impl Serialize,
+    modules: &[LocalModule<'_>],
+) -> Vec<(usize, usize, u8, Vec<String>)> {
+    let modules: Vec<_> = modules
+        .iter()
+        .map(|module| {
+            let symbols: Vec<_> = module
+                .symbols
+                .iter()
+                .map(|record| {
+                    let authority = module.symbol_authority(record);
+                    let verdict = authority.verdict as u8;
+                    let signed = record.signature.is_some();
+                    (record_facts(record), signed, verdict, &authority.kinds)
+                })
+                .collect();
+            let packaged = module.package.is_some();
+            let facts = record_facts(module.record);
+            (facts, module.identity, module.name, packaged, symbols)
+        })
+        .collect();
+    let grants = &GRANT_NAMES[..];
+    project((11u8, query, symbols, limit, grants, filters, modules))
 }
 
 pub(crate) fn execute_show(

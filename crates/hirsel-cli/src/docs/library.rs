@@ -53,13 +53,12 @@ fn get_s(b: &[u8], at: &mut usize) -> String {
     std::str::from_utf8(&b[*at - n..*at]).expect("utf8").into()
 }
 fn auth_of(r: &[u8]) -> Authority {
-    use Verdict::*;
-    let (verdict, mut at) = ([Pure, Kinds, Conditional, Unknown][usize::from(r[0])], 1);
+    let mut at = 1;
     let kinds = (0..get_u64(r, &mut at))
         .map(|_| get_s(r, &mut at))
         .collect();
     assert_eq!(at, r.len());
-    Authority { verdict, kinds }
+    Authority::from_parts(r[0], kinds)
 }
 
 impl Authority {
@@ -67,6 +66,12 @@ impl Authority {
         verdict: Verdict::Unknown,
         kinds: Vec::new(),
     };
+
+    pub(crate) fn from_parts(verdict: u8, kinds: Vec<String>) -> Self {
+        use Verdict::*;
+        let verdict = [Pure, Kinds, Conditional, Unknown][usize::from(verdict)];
+        Self { verdict, kinds }
+    }
 
     pub(crate) fn from_export(export: &Export) -> Self {
         let mut i = vec![0, u8::from(export.reached.unresolved.is_some())];

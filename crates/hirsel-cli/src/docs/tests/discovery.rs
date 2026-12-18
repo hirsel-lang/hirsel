@@ -186,6 +186,71 @@ fn library_discovery_signed_local_locked_and_offline() {
 }
 
 #[test]
+fn local_discovery_filters_whitespace_and_limit_over_the_real_index() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let sidecar = signed_sidecar(dir);
+    let work = locked_project(dir);
+    let index = sidecar.load_index().unwrap();
+    let local = |args: &[&str]| {
+        let args = [args, &["--local"]].concat();
+        let (output, _) = search_at(&work, &args, || Ok(index.clone()));
+        assert_eq!(output["exit"], 0, "{output}");
+        output["result"]["local"].as_array().unwrap().clone()
+    };
+    let kinds = |hit: &Value| -> Vec<String> {
+        serde_json::from_value(hit["authority"]["kinds"].clone()).unwrap()
+    };
+
+    let pure = local(&["a", "--pure", "--limit", "100"]);
+    assert!(!pure.is_empty());
+    assert!(pure.iter().all(|hit| hit["authority"]["verdict"] == "pure"));
+    let net = local(&["a", "--authority", "Net", "--limit", "100"]);
+    assert!(
+        net.iter()
+            .any(|hit| hit["package"] == "std@1" && hit["module"] == "dns")
+    );
+    assert!(
+        net.iter()
+            .all(|hit| kinds(hit).iter().any(|kind| kind == "Net"))
+    );
+    let within = local(&["a", "--allow", "Net,Clock", "--limit", "100"]);
+    assert!(within.iter().any(|hit| !kinds(hit).is_empty()));
+    assert!(within.iter().all(|hit| {
+        hit["authority"]["verdict"] != "unknown"
+            && kinds(hit)
+                .iter()
+                .all(|kind| kind == "Net" || kind == "Clock")
+    }));
+    let scoped = local(&["a", "--scope", "example.com", "--limit", "100"]);
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0]["doc_id"], "dep/pg/postgres");
+    assert_eq!(
+        local(&["a", "--scope", "zzz", "--limit", "100"]),
+        Vec::<Value>::new()
+    );
+
+    let symbol = local(&["fixture", "--symbol", "--scope", "example.com/postgres@1"]);
+    assert_eq!(symbol.len(), 1);
+    assert_eq!(
+        symbol[0]["definition"],
+        "example.com/postgres@1/postgres/fixture"
+    );
+    assert_eq!(symbol[0]["signature"], "pub fn fixture() -> u64");
+
+    let spaced = local(&["base64 encode", "--symbol"]);
+    assert!(!spaced.is_empty());
+    assert_eq!(local(&["base64\u{3000}encode", "--symbol"]), spaced);
+    assert_eq!(
+        local(&["\u{a0}base64\u{2003}\u{2003}encode\u{a0}", "--symbol"]),
+        spaced
+    );
+
+    let full = local(&["t", "--limit", "100"]);
+    assert_eq!(local(&["t", "--limit", "3"]), full[..3]);
+}
+
+#[test]
 fn library_discovery_post_selectors_and_server_filters() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();

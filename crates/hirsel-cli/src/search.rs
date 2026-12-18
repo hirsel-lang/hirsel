@@ -1,5 +1,5 @@
 use crate::discovery_http::{RegistryOrigin, Reply};
-use crate::docs::cli::{attach_overlay_warnings, score_record};
+use crate::docs::cli::{attach_overlay_warnings, rank_local};
 use crate::docs::library::{Authority, LocalLibraries, LocalModule, Verdict};
 use crate::docs::store::{DocsError, VerifiedSidecar};
 use crate::docs::truncate_chars;
@@ -41,23 +41,6 @@ struct Filters<'a> {
     kind: Option<&'a str>,
     allow: Option<Vec<&'a str>>,
     scope: Option<&'a str>,
-}
-
-impl Filters<'_> {
-    fn accepts(&self, identity: &str, authority: &Authority) -> bool {
-        self.scope.is_none_or(|scope| identity.starts_with(scope))
-            && (!self.pure || authority.verdict == Verdict::Pure)
-            && self
-                .kind
-                .is_none_or(|kind| authority.kinds.iter().any(|k| k == kind))
-            && self.allow.as_ref().is_none_or(|allow| {
-                authority.verdict != Verdict::Unknown
-                    && authority
-                        .kinds
-                        .iter()
-                        .all(|kind| allow.contains(&kind.as_str()))
-            })
-    }
 }
 
 impl<'a> Query<'a> {
@@ -431,88 +414,56 @@ pub(crate) fn execute(
 }
 
 fn local_hits<'a>(query: &Query<'_>, modules: &'a [LocalModule<'a>]) -> Vec<LocalHit<'a>> {
-    let text = query.text.to_ascii_lowercase();
-    let terms = text.split_whitespace().collect::<Vec<_>>();
-    let mut hits = Vec::new();
-    for module in modules {
-        if query.mode == Mode::Packages {
-            let scored_module = score_record(module.record, &text, &terms).map(|(score, _)| score);
-            let scored_symbol = module
-                .symbols
-                .iter()
-                .filter_map(|record| score_record(record, &text, &terms))
-                .map(|(score, _)| score.saturating_sub(300))
-                .max();
-            if let Some(score) = scored_module.into_iter().chain(scored_symbol).max() {
-                let authority = module.authority();
-                if query.filters.accepts(module.identity, &authority) {
-                    let top_exports = module
-                        .symbols
-                        .iter()
-                        .filter_map(|record| record.signature.as_deref())
-                        .take(3)
-                        .map(compact_signature)
-                        .collect();
-                    hits.push((
-                        score,
-                        module.record.id.as_str(),
-                        LocalHit::Package(PackageHit {
-                            origin: module.origin(),
-                            package: module.identity,
-                            module: module.name,
-                            authority,
-                            summary: &module.record.summary,
-                            exports_count: module.symbols.len(),
-                            top_exports,
-                            doc_id: &module.record.id,
-                            use_hint: module.use_hint(),
-                        }),
-                    ));
-                }
+    let symbols = query.mode != Mode::Packages;
+    let Filters {
+        pure,
+        kind,
+        allow,
+        scope,
+    } = &query.filters;
+    let filters = (scope, pure, kind, allow);
+    rank_local(query.text, symbols, query.limit, filters, modules)
+        .into_iter()
+        .map(|(index, symbol, verdict, kinds)| {
+            let module = &modules[index];
+            if !symbols {
+                let top_exports = module
+                    .symbols
+                    .iter()
+                    .filter_map(|record| record.signature.as_deref())
+                    .take(3)
+                    .map(compact_signature)
+                    .collect();
+                return LocalHit::Package(PackageHit {
+                    origin: module.origin(),
+                    package: module.identity,
+                    module: module.name,
+                    authority: Authority::from_parts(verdict, kinds),
+                    summary: &module.record.summary,
+                    exports_count: module.symbols.len(),
+                    top_exports,
+                    doc_id: &module.record.id,
+                    use_hint: module.use_hint(),
+                });
             }
-        } else {
-            for record in &module.symbols {
-                let authority = module.symbol_authority(record);
-                if let Some((score, _)) = score_record(record, &text, &terms)
-                    && let Some(signature) = record.signature.as_deref()
-                    && query.filters.accepts(module.identity, authority)
-                {
-                    let name = record.title.rsplit('/').next().unwrap_or(&record.title);
-                    let definition = if let Some(alias) = module.alias {
-                        let path = record.title.strip_prefix(alias).unwrap_or(&record.title);
-                        format!("{}{path}", module.identity)
-                    } else {
-                        record.title.clone()
-                    };
-                    hits.push((
-                        score,
-                        record.id.as_str(),
-                        LocalHit::Symbol(SymbolHit {
-                            package: module.identity,
-                            module: module.name,
-                            name,
-                            definition,
-                            signature,
-                            authority,
-                            doc_id: &record.id,
-                        }),
-                    ));
-                }
-            }
-        }
-    }
-    hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    let mut seen = BTreeSet::new();
-    hits.into_iter()
-        .map(|(_, _, hit)| hit)
-        .filter(|hit| {
-            let key = match hit {
-                LocalHit::Package(hit) => (hit.package, hit.module),
-                LocalHit::Symbol(hit) => (hit.package, hit.doc_id),
+            let record = module.symbols[symbol];
+            let name = record.title.rsplit('/').next().unwrap_or(&record.title);
+            let definition = if let Some(alias) = module.alias {
+                let path = record.title.strip_prefix(alias).unwrap_or(&record.title);
+                format!("{}{path}", module.identity)
+            } else {
+                record.title.clone()
             };
-            seen.insert(key)
+            LocalHit::Symbol(SymbolHit {
+                package: module.identity,
+                module: module.name,
+                name,
+                definition,
+                signature: record.signature.as_deref().unwrap_or_default(),
+                authority: module.symbol_authority(record),
+                doc_id: &record.id,
+            })
         })
-        .take(query.limit)
         .collect()
 }
 
