@@ -204,10 +204,11 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-package-codec/hirsel"],
                             bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-                                       "HIRSEL_PLACE_TEST_PACKAGES": "//:place-starter-packages"},
+                                       "HIRSEL_PLACE_TEST_PACKAGES": "//:place-starter-packages",
+                                       "HIRSEL_PACKAGE_CODEC_TOOL": "toolchains//:package-codec-law"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/vendor/**", '
                                      '"core/programs/runner/**", "core/programs/store/**", '
-                                     '"core/programs/claim_rule/**", "tools/tests/fixtures/package-codec/**"]) + '
+                                     '"core/programs/claim_rule/**"]) + '
                                      '["tools/tests/package_codec_packages.py", '
                                      '"crates/hirsel-config-schema/fixtures/class-policy.tsv", '
                                      '"crates/hirsel-config-schema/schemas/pkg_v1.hirsel", '

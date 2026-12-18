@@ -188,6 +188,8 @@ class BuckClient(ClientCheckout):
         (self.root / 'compiler/hirsel-read-source/main.hirsel').write_text('pub fn main() {}\n')
         (self.root / 'compiler/hirsel-pin-source').mkdir(parents=True)
         (self.root / 'compiler/hirsel-pin-source/main.hirsel').write_text('pub fn main() {}\n')
+        (self.root / 'tools/tests/fixtures/package-codec').mkdir(parents=True)
+        (self.root / 'tools/tests/fixtures/package-codec/main.hirsel').write_text('pub fn main() {}\n')
         (self.root / 'core/std').mkdir(parents=True)
         (self.root / 'core/std/sha256.hirsel').write_text('pub fn hash() {}\n')
 
@@ -197,6 +199,7 @@ class BuckClient(ClientCheckout):
 
             reader_in = source_tools.inputs_fingerprint(self.root, source_tools.READER)
             binder_in = source_tools.inputs_fingerprint(self.root, source_tools.BINDER)
+            codec_in = source_tools.inputs_fingerprint(self.root, source_tools.PACKAGE_CODEC)
         finally:
             sys.path.pop(0)
 
@@ -231,51 +234,58 @@ class BuckClient(ClientCheckout):
         self.assertIn('missing hirsel-pin-source artifact', refused.stderr)
         self.assertFalse(self.called.exists())
 
+        # Half-staged (missing package-codec-law) is refused.
+        write_pair('hirsel-pin-source', elf, binder_in)
+        refused = self.run_client('build', '//:core-package-codec')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('missing package-codec-law artifact', refused.stderr)
+        self.assertFalse(self.called.exists())
+
         # Bogus receipt is refused.
-        write_pair('hirsel-pin-source', elf, binder_in, receipt_override=b'bogus\n')
-        refused = self.run_client('build', '//:hirsel-read-source')
+        write_pair('package-codec-law', elf, codec_in, receipt_override=b'bogus\n')
+        refused = self.run_client('build', '//:core-package-codec')
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('malformed source tool receipt', refused.stderr)
         self.assertFalse(self.called.exists())
 
         # Stale inputs digest is refused.
-        write_pair('hirsel-pin-source', elf, '0' * 64)
-        refused = self.run_client('build', '//:hirsel-read-source')
+        write_pair('package-codec-law', elf, '0' * 64)
+        refused = self.run_client('build', '//:core-package-codec')
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('stale source tool receipt', refused.stderr)
         self.assertFalse(self.called.exists())
 
         # Mismatched binary digest is refused.
-        write_pair('hirsel-pin-source', elf, binder_in)
-        (tc / 'hirsel-pin-source').chmod(0o644)
-        (tc / 'hirsel-pin-source').write_bytes(elf + b'!')
-        refused = self.run_client('build', '//:hirsel-read-source')
+        write_pair('package-codec-law', elf, codec_in)
+        (tc / 'package-codec-law').chmod(0o644)
+        (tc / 'package-codec-law').write_bytes(elf + b'!')
+        refused = self.run_client('build', '//:core-package-codec')
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('differs from receipt', refused.stderr)
         self.assertFalse(self.called.exists())
 
         # Non-ELF binary with matching digest is refused.
-        write_pair('hirsel-pin-source', b'#!/bin/sh\n' + b'0' * 64, binder_in)
-        refused = self.run_client('build', '//:hirsel-read-source')
+        write_pair('package-codec-law', b'#!/bin/sh\n' + b'0' * 64, codec_in)
+        refused = self.run_client('build', '//:core-package-codec')
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('expected an x86-64 ELF executable', refused.stderr)
         self.assertFalse(self.called.exists())
 
         # Symlinked binary is refused.
-        other = self.root / 'elsewhere-pin'
+        other = self.root / 'elsewhere-codec'
         other.write_bytes(elf)
-        write_pair('hirsel-pin-source', elf, binder_in)
-        (tc / 'hirsel-pin-source').unlink()
-        (tc / 'hirsel-pin-source').symlink_to(other)
-        refused = self.run_client('build', '//:hirsel-read-source')
+        write_pair('package-codec-law', elf, codec_in)
+        (tc / 'package-codec-law').unlink()
+        (tc / 'package-codec-law').symlink_to(other)
+        refused = self.run_client('build', '//:core-package-codec')
         self.assertNotEqual(refused.returncode, 0)
-        self.assertIn('symlinked hirsel-pin-source artifact', refused.stderr)
+        self.assertIn('symlinked package-codec-law artifact', refused.stderr)
         self.assertFalse(self.called.exists())
 
-        # Valid pair passes through to Buck.
-        write_pair('hirsel-pin-source', elf, binder_in)
+        # Valid triple passes through to Buck.
+        write_pair('package-codec-law', elf, codec_in)
         self.assertEqual(hashlib.sha256((tc / 'hirsel-read-source').read_bytes()).hexdigest(), elf_hex)
-        ok = self.run_client('build', '//:hirsel-read-source')
+        ok = self.run_client('build', '//:core-package-codec')
         self.assertEqual(ok.returncode, 17, ok.stderr)
         self.assertTrue(self.called.exists())
 

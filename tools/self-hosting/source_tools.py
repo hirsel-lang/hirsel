@@ -16,7 +16,9 @@ ROOT = Path(__file__).resolve().parents[2]
 TOOLCHAINS_REL = Path("tools/buck2/toolchains")
 READER = "hirsel-read-source"
 BINDER = "hirsel-pin-source"
-TOOLS = (READER, BINDER)
+PACKAGE_CODEC = "package-codec-law"
+PACKAGE_CODEC_DIR = Path("tools/tests/fixtures/package-codec")
+TOOLS = (READER, BINDER, PACKAGE_CODEC)
 TOOL_LIMIT = 16 << 20
 RECEIPT_VERSION = "hirsel-source-tool-v1"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -90,6 +92,11 @@ def inputs_fingerprint(root: Path = ROOT, tool: str = READER) -> str:
     h.update(f"hirsel.source-tool.inputs.v1\0{tool}\0".encode("ascii"))
     _hash_tree(h, root / "compiler", "compiler")
     _hash_tree(h, root / "core/std", "std")
+    if tool == PACKAGE_CODEC:
+        pkg_dir = root / PACKAGE_CODEC_DIR
+        if pkg_dir.is_symlink():
+            raise Refused(f"symlinked {PACKAGE_CODEC} source tree: {pkg_dir}")
+        _hash_tree(h, pkg_dir, "package-codec")
     return h.hexdigest()
 
 
@@ -208,10 +215,13 @@ def _plan_member(driver: Path, base: Path, member: str) -> tuple[dict[str, bytes
     return items, head.endswith(" std@1")
 
 
-def _build_reader(
+def _build_package(
     root: Path,
     kit: tuple[bytes, str],
     driver: Path,
+    base: Path,
+    member: str,
+    role: str,
     expected_inputs: str,
 ) -> bytes:
     _ensure_paths()
@@ -220,9 +230,9 @@ def _build_reader(
     from tools.compiler_cycle.errors import Refused
     from tools.compiler_cycle.session import isolated_command
 
-    items, uses_std = _plan_member(driver, root / "compiler", READER)
+    items, uses_std = _plan_member(driver, base, member)
     cap_raw = package_capture.capture(items)
-    args = ["--package", READER, _sha256_bytes(cap_raw)]
+    args = ["--package", member, _sha256_bytes(cap_raw)]
     payload = cap_raw
     if uses_std:
         exp = config_export.ensure_development()
@@ -238,11 +248,11 @@ def _build_reader(
     proc = subprocess.run([*isolated_command(driver), "standalone", *args], input=payload, capture_output=True, env={})
     if proc.returncode != 0 or proc.stderr or not proc.stdout:
         msg = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise Refused(f"{READER} standalone build failed ({proc.returncode}): {msg}")
+        raise Refused(f"{role} standalone build failed ({proc.returncode}): {msg}")
     data = proc.stdout
-    validate_binary(data, role=READER, require_abi=True)
-    if inputs_fingerprint(root, READER) != expected_inputs:
-        raise Refused(f"{READER} inputs changed during build")
+    validate_binary(data, role=role, require_abi=True)
+    if inputs_fingerprint(root, role) != expected_inputs:
+        raise Refused(f"{role} inputs changed during build")
     return data
 
 
@@ -290,6 +300,7 @@ def build_all(root: Path = ROOT, *, cache_root: Path | None = None) -> dict[str,
     compiler_hex = compiler_manifest["manifest_sha256"]
     reader_inputs = inputs_fingerprint(root, READER)
     binder_inputs = inputs_fingerprint(root, BINDER)
+    codec_inputs = inputs_fingerprint(root, PACKAGE_CODEC)
 
     with NativeBuildCache.open(cache_root) as cache, tempfile.TemporaryDirectory(prefix="hirsel-source-tools-") as tmp:
         work = Path(tmp)
@@ -306,47 +317,48 @@ def build_all(root: Path = ROOT, *, cache_root: Path | None = None) -> dict[str,
                 driver_state.append((dest, built.digest))
             return driver_state[0]
 
-        reader_spec = ComponentSpec(
-            name=f"source-tools.{READER}",
-            units=(("inputs", reader_inputs.encode("ascii")),),
-            deps=(
-                ("compiler", compiler_hex),
-                ("descriptor", development.DESCRIPTOR),
-                ("inputs", reader_inputs),
-                ("shell", development.SHELL),
-            ),
-        )
-        binder_spec = ComponentSpec(
-            name=f"source-tools.{BINDER}",
-            units=(("inputs", binder_inputs.encode("ascii")),),
-            deps=(
-                ("compiler", compiler_hex),
-                ("descriptor", development.DESCRIPTOR),
-                ("inputs", binder_inputs),
-                ("shell", development.SHELL),
-            ),
-        )
+        def tool_spec(name: str, inputs_hex: str) -> ComponentSpec:
+            return ComponentSpec(
+                name=f"source-tools.{name}",
+                units=(("inputs", inputs_hex.encode("ascii")),),
+                deps=(
+                    ("compiler", compiler_hex),
+                    ("descriptor", development.DESCRIPTOR),
+                    ("inputs", inputs_hex),
+                    ("shell", development.SHELL),
+                ),
+            )
 
         def emit_reader(_seed: dict, _units: list[tuple[str, bytes]], _work: Path) -> bytes:
             driver, _ = ensure_driver()
-            return _build_reader(root, loaded["kit"], driver, reader_inputs)
+            return _build_package(root, loaded["kit"], driver, root / "compiler", READER, READER, reader_inputs)
 
         def emit_binder(_seed: dict, _units: list[tuple[str, bytes]], build_work: Path) -> bytes:
             driver, driver_digest = ensure_driver()
             return _build_binder(root, loaded["kit"], driver, driver_digest, build_work, binder_inputs)
 
-        reader_res = cache.build_component(reader_spec, producer=loaded, builder=emit_reader)
-        binder_res = cache.build_component(binder_spec, producer=loaded, builder=emit_binder)
+        def emit_codec(_seed: dict, _units: list[tuple[str, bytes]], _work: Path) -> bytes:
+            driver, _ = ensure_driver()
+            return _build_package(
+                root, loaded["kit"], driver, root / PACKAGE_CODEC_DIR, ".", PACKAGE_CODEC, codec_inputs
+            )
 
-    if inputs_fingerprint(root, READER) != reader_inputs:
-        raise Refused(f"{READER} inputs changed during lookup")
-    if inputs_fingerprint(root, BINDER) != binder_inputs:
-        raise Refused(f"{BINDER} inputs changed during lookup")
-    validate_binary(reader_res.data, role=READER, expected_sha256=reader_res.digest, require_abi=True)
-    validate_binary(binder_res.data, role=BINDER, expected_sha256=binder_res.digest, require_abi=True)
+        reader_res = cache.build_component(tool_spec(READER, reader_inputs), producer=loaded, builder=emit_reader)
+        binder_res = cache.build_component(tool_spec(BINDER, binder_inputs), producer=loaded, builder=emit_binder)
+        codec_res = cache.build_component(tool_spec(PACKAGE_CODEC, codec_inputs), producer=loaded, builder=emit_codec)
+
+    for role, expected, res in (
+        (READER, reader_inputs, reader_res),
+        (BINDER, binder_inputs, binder_res),
+        (PACKAGE_CODEC, codec_inputs, codec_res),
+    ):
+        if inputs_fingerprint(root, role) != expected:
+            raise Refused(f"{role} inputs changed during lookup")
+        validate_binary(res.data, role=role, expected_sha256=res.digest, require_abi=True)
     return {
         READER: (reader_res.data, reader_res.digest, reader_inputs, reader_res.hit),
         BINDER: (binder_res.data, binder_res.digest, binder_inputs, binder_res.hit),
+        PACKAGE_CODEC: (codec_res.data, codec_res.digest, codec_inputs, codec_res.hit),
     }
 
 
@@ -451,6 +463,26 @@ def verify(root: Path = ROOT, *, cache_root: Path | None = None) -> dict[str, di
         pin = subprocess.run([binder_path, str(len(results[READER][0]))], input=results[READER][0], capture_output=True)
         if (pin.returncode, pin.stdout, pin.stderr) != (0, digest, b""):
             raise SystemExit(f"binder registration mismatch: rc={pin.returncode} err={pin.stderr!r}")
+
+        codec_path = work / PACKAGE_CODEC
+        atomic_write_bytes(codec_path, results[PACKAGE_CODEC][0], mode=0o500)
+        seeds = subprocess.run([codec_path, "seeds"], env={}, capture_output=True)
+        if seeds.returncode != 0 or seeds.stderr:
+            raise SystemExit(f"{PACKAGE_CODEC} seeds failed: rc={seeds.returncode} err={seeds.stderr!r}")
+        seed_list = seeds.stdout.decode("ascii").splitlines()
+        if len(seed_list) != 2:
+            raise SystemExit(f"{PACKAGE_CODEC} expected 2 seeds, got {seed_list!r}")
+        lengths = []
+        for seed in seed_list:
+            gen = subprocess.run([codec_path, "first", seed], env={}, capture_output=True)
+            if gen.returncode != 0 or gen.stderr:
+                raise SystemExit(f"{PACKAGE_CODEC} first {seed} failed: rc={gen.returncode} err={gen.stderr!r}")
+            lengths.append(len(gen.stdout))
+        if lengths != [10960, 11299]:
+            raise SystemExit(f"{PACKAGE_CODEC} unexpected first-seed lengths {lengths!r}")
+        bad_seed = subprocess.run([codec_path, "first", "not-a-seed"], env={}, capture_output=True)
+        if bad_seed.returncode == 0:
+            raise SystemExit(f"{PACKAGE_CODEC} accepted invalid seed")
 
     return {
         name: {"bytes": len(data), "sha256": digest, "hit": hit}

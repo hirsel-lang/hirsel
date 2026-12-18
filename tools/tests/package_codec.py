@@ -13,7 +13,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "core/tools"))
 from scratch_xdg import scratch_xdg  # noqa: E402
 
-FIXTURE = ROOT / "tools/tests/fixtures/package-codec"
 SEPARATOR = "\x1e"
 
 
@@ -527,6 +526,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--runtime", type=Path, default=os.environ.get("HIRSEL_CORE_RT_ARCHIVE"))
+    parser.add_argument("--tool", type=Path, default=os.environ.get("HIRSEL_PACKAGE_CODEC_TOOL"))
     parser.add_argument("--case", action="append", choices=[
         "codec_source", "codec_projection", "workspace", "archives", "class_policy", "visibility",
         "packages_core", "packages_policy",
@@ -534,8 +534,14 @@ def main() -> int:
     args = parser.parse_args()
     if args.runtime is None:
         parser.error("missing --runtime or HIRSEL_CORE_RT_ARCHIVE")
+    if args.tool is None:
+        parser.error("missing --tool or HIRSEL_PACKAGE_CODEC_TOOL")
     compiler = str(args.compiler.resolve())
     runtime = str((args.runtime if args.runtime.is_absolute() else ROOT / args.runtime).resolve())
+    tool_path = (args.tool if args.tool.is_absolute() else ROOT / args.tool).resolve()
+    if not tool_path.is_file() or not os.access(tool_path, os.X_OK):
+        raise SystemExit(f"package_codec: missing or non-executable tool {tool_path}")
+    tool = str(tool_path)
     contained = os.environ.get("HIRSEL_CORE_RT_CONTAINED_ARCHIVE")
     contained_flags = ["--contained-runtime", str((Path(contained) if Path(contained).is_absolute() else ROOT / contained).resolve())] if contained else []
     libraries = str((ROOT / "core").resolve())
@@ -546,24 +552,12 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="hirsel-package-codec-") as tmp:
         work = Path(tmp)
-        build_env = os.environ | scratch_xdg(work / "tool-cache", work / "tool-state")
-        (work / "tool-packages").mkdir()
-        tool = str(work / "package-codec")
-        law_src = work / "law"
-        shutil.copytree(FIXTURE, law_src)
-        run_checked([
-            compiler, "build", str(law_src), "--backend", "cranelift",
-            "--package-store", str(work / "tool-packages"),
-            "--code-store", str(work / "tool-code-store"),
-            "--libraries", libraries, "--runtime", runtime, *contained_flags,
-            "-o", tool,
-        ], cwd=ROOT, env=build_env)
 
         def law(*law_args: str, stdin: str | None = None) -> str:
-            return run_checked([tool, *law_args], env=build_env, stdin=stdin)
+            return run_checked([tool, *law_args], env={}, stdin=stdin)
 
         def law_bytes(*law_args: str, stdin: bytes | None = None) -> bytes:
-            return run_checked_bytes([tool, *law_args], env=build_env, stdin=stdin)
+            return run_checked_bytes([tool, *law_args], env={}, stdin=stdin)
 
         def make_host(name: str) -> CaseHost:
             return CaseHost(work / name, compiler, runtime, contained_flags, libraries, dict(os.environ))
