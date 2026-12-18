@@ -1,0 +1,148 @@
+fn fill_bytes(len: u64, value: u8) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.fill(mut b, len, value)
+    take b
+}
+
+@test
+fn frame_descriptors_and_escaping_preserve_exact_boundaries() -> Result[(), ()] {
+    // Plain direct rows stay direct.
+    let Direct = parse_row(b"") else {
+        fail("empty direct")
+    }
+    let Direct = parse_row(b"hello") else {
+        fail("plain direct")
+    }
+    let Direct = parse_row(fill_bytes(BLOCK + 1, 0xFE)) else {
+        fail("above block is direct")
+    }
+
+    // Leading 0xFE 0x00 in rows <= 4096 gets doubled; larger rows do not.
+    let mut tricky = fill_bytes(4, 0xAA)
+    tricky[0] = 0xFE
+    tricky[1] = 0x00
+    let escaped = escape_direct(tricky)
+    assert(list.len(escaped) == 6)
+    assert(escaped[0] == 0xFE && escaped[1] == 0x00 && escaped[2] == 0xFE && escaped[3] == 0x00)
+    let Escaped = parse_row(escaped) else {
+        fail("escaped row")
+    }
+    assert(list.compare_bytes(list.slice(escaped, 2, 6), tricky) == Equal)
+
+    let mut at_direct = fill_bytes(DIRECT, 0x11)
+    at_direct[0] = 0xFE
+    at_direct[1] = 0x00
+    assert(list.len(escape_direct(at_direct)) == DIRECT + 2)
+
+    let mut over_direct = fill_bytes(DIRECT + 1, 0x11)
+    over_direct[0] = 0xFE
+    over_direct[1] = 0x00
+    assert(list.len(escape_direct(over_direct)) == DIRECT + 1)
+
+    // Descriptor bounds: span must be > 4096 and end <= 2 MiB.
+    let mut id: Inline[u8, 32] = [0; 32]
+    id[0] = 0xAB
+    assert(option.is_none(encode_descriptor(id, 0, DIRECT)))
+    assert(option.is_none(encode_descriptor(id, 100, 100)))
+    assert(option.is_none(encode_descriptor(id, 100, 50)))
+    assert(option.is_none(encode_descriptor(id, 0, BLOCK + 1)))
+    let desc = option.unwrap(encode_descriptor(id, 16, 16 + DIRECT + 1))
+    assert(list.len(desc) == DESCRIPTOR_BYTES)
+    let Framed(parsed) = parse_row(desc) else {
+        fail("valid descriptor")
+    }
+    assert(same_digest(parsed.name, id))
+    assert(parsed.start == 16 && parsed.end == 16 + DIRECT + 1)
+
+    // Malformed descriptor tag, length or span refuses.
+    let mut bad_tag = clone(desc)
+    bad_tag[2] = 1
+    let Invalid = parse_row(take bad_tag) else {
+        fail("bad tag")
+    }
+    let mut bad_len = clone(desc)
+    list.truncate(mut bad_len, 42)
+    let Invalid = parse_row(take bad_len) else {
+        fail("short descriptor")
+    }
+    let mut bad_span = clone(desc)
+    put_u32_le(mut bad_span, 39, 16 + DIRECT)
+    let Invalid = parse_row(take bad_span) else {
+        fail("span equals DIRECT")
+    }
+    let mut bad_end = clone(desc)
+    put_u32_le(mut bad_end, 39, BLOCK + 1)
+    let Invalid = parse_row(take bad_end) else {
+        fail("end past BLOCK")
+    }
+
+    // Goals, levels and ELF window offset.
+    assert(group_goal(3) == GOAL_IR)
+    assert(group_goal(1) == GOAL_RECORD)
+    assert(group_goal(5) == GOAL_OTHER)
+    assert(compression_level(5) == LEVEL_BLOB)
+    assert(compression_level(3) == LEVEL_OTHER)
+    assert(window_start(b"\x7fELF\x02rest") == 64)
+    assert(window_start(b"\x7fELF\x01rest") == 0)
+    assert(window_start(b"plain") == 0)
+
+    // Identifier anchor selects earliest lexicographic 48-byte window at run >= 10.
+    let mut ir_data = fill_bytes(200, b' ')
+    let first_word = string.as_bytes("zeta_identifier_padding_123456789012345678901234")
+    let second_word = string.as_bytes("alpha_identifier_padding_12345678901234567890123")
+    list.copy_from_slice(mut ir_data, 10, first_word)
+    list.copy_from_slice(mut ir_data, 100, second_word)
+    let anchor = frame_anchor(3, ir_data)
+    for i in 0u64 .. 48 {
+        assert(anchor[i] == second_word[i])
+    }
+    let blob_anchor = frame_anchor(5, ir_data)
+    assert(blob_anchor[0] == 0)
+    Ok(())
+}
+
+@test
+fn native_zstd_frames_compress_and_revalidate_live_bytes() -> Result[(), ()] {
+    let part_a = fill_bytes(5000, b'A')
+    let part_b = fill_bytes(6000, b'B')
+    let mut block: Bytes = list.with_capacity(11000)
+    list.append(mut block, part_a)
+    list.append(mut block, part_b)
+    let compressed_1 = option.unwrap(encode_block(LEVEL_OTHER, block))
+    let compressed_2 = option.unwrap(encode_block(LEVEL_OTHER, block))
+    assert(list.compare_bytes(compressed_1, compressed_2) == Equal)
+    assert(list.len(compressed_1) < 256)
+    let name = frame_digest(compressed_1)
+
+    // Header check rejects missing content size or limit below declared size.
+    assert(option.is_none(decode_block(compressed_1, 10999)))
+    assert(option.is_none(decode_block(b"not zstd", BLOCK)))
+    // Minimal skippable/empty-magic or bad-magic frames refuse, as do trailing bytes.
+    assert(option.is_none(decode_block(b"\x28\xb5\x2f", BLOCK)))
+    let mut trailing = clone(compressed_1)
+    list.push(mut trailing, 0u8)
+    assert(option.is_none(decode_block(take trailing, BLOCK)))
+
+    let ref_a = FrameRef(name: name, start: 0, end: 5000)
+    let ref_b = FrameRef(name: name, start: 5000, end: 11000)
+    let mut reader = new_reader()
+    let got_a = option.unwrap(read_framed(mut reader, ref_a, compressed_1))
+    assert(list.compare_bytes(got_a, part_a) == Equal)
+    let got_b = option.unwrap(read_framed(mut reader, ref_b, compressed_1))
+    assert(list.compare_bytes(got_b, part_b) == Equal)
+
+    // A mutated live frame must be refused even when the same frame name is cached.
+    let mut corrupt = clone(compressed_1)
+    let last = list.len(corrupt) - 1
+    corrupt[last] = corrupt[last] ^ 1
+    assert(option.is_none(read_framed(mut reader, ref_a, corrupt)))
+
+    // Reading a second frame evicts the first while returning an independent slice.
+    let block_c = fill_bytes(5000, b'C')
+    let compressed_c = option.unwrap(encode_block(LEVEL_BLOB, block_c))
+    let ref_c = FrameRef(name: frame_digest(compressed_c), start: 0, end: 5000)
+    let got_c = option.unwrap(read_framed(mut reader, ref_c, compressed_c))
+    assert(list.compare_bytes(got_c, block_c) == Equal)
+    assert(list.compare_bytes(got_a, part_a) == Equal)
+    Ok(())
+}

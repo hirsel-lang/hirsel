@@ -1,0 +1,269 @@
+pub const DIRECT: u64 = 4096
+
+pub const BLOCK: u64 = 2097152
+
+pub const DESCRIPTOR_BYTES: u64 = 43
+
+pub const GOAL_IR: u64 = 1572864
+
+pub const GOAL_RECORD: u64 = 327680
+
+pub const GOAL_OTHER: u64 = 262144
+
+pub const LEVEL_BLOB: u8 = 15
+
+pub const LEVEL_OTHER: u8 = 12
+
+const KIND_RECORD: u8 = 1
+
+const KIND_IR: u8 = 3
+
+const KIND_BLOB: u8 = 5
+
+pub const KIND_FRAME: u8 = 13
+
+pub type FrameRef {
+    name: Inline[u8, 32],
+    start: u64,
+    end: u64,
+}
+
+pub type RowView = Direct | Escaped | Framed(FrameRef) | Invalid
+
+fn u32_le(data: Bytes, at: u64) -> u64 noalloc {
+    let n: u32 = list.word_le(data, at)
+    int.widen(n)
+}
+
+fn put_u32_le(mut data: Bytes, at: u64, value: u64) noalloc {
+    for i in 0u64 .. 4 {
+        data[at + i] = int.truncate(value >> (8 * i))
+    }
+}
+
+pub fn group_goal(kind: u8) -> u64 noalloc {
+    if kind == KIND_IR {
+        return GOAL_IR
+    }
+    if kind == KIND_RECORD {
+        return GOAL_RECORD
+    }
+    GOAL_OTHER
+}
+
+pub fn compression_level(kind: u8) -> u8 noalloc {
+    if kind == KIND_BLOB {
+        LEVEL_BLOB
+    } else {
+        LEVEL_OTHER
+    }
+}
+
+pub fn parse_row(row: Bytes) -> RowView noalloc {
+    let n = list.len(row)
+    if n > BLOCK || n < 2 || row[0] != 0xFE || row[1] != 0x00 {
+        return Direct
+    }
+    if n >= 4 && row[2] == 0xFE && row[3] == 0x00 {
+        return Escaped
+    }
+    if n != DESCRIPTOR_BYTES || row[2] != 0x00 {
+        return Invalid
+    }
+    let start = u32_le(row, 35)
+    let end = u32_le(row, 39)
+    if end > BLOCK || end <= start || end - start <= DIRECT {
+        return Invalid
+    }
+    let mut name: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        name[i] = row[3 + i]
+    }
+    Framed(FrameRef(name: name, start: start, end: end))
+}
+
+pub fn escape_direct(data: Bytes) -> Bytes {
+    let n = list.len(data)
+    if n <= DIRECT && n >= 2 && data[0] == 0xFE && data[1] == 0x00 {
+        let mut out: Bytes = list.with_capacity(n + 2)
+        list.push(mut out, 0xFE)
+        list.push(mut out, 0x00)
+        list.append(mut out, data)
+        return take out
+    }
+    clone(data)
+}
+
+pub fn encode_descriptor(name: Inline[u8, 32], start: u64, end: u64) -> Option[Bytes] {
+    if end > BLOCK || end <= start || end - start <= DIRECT {
+        return None
+    }
+    let mut out: Bytes = list.new()
+    list.fill(mut out, DESCRIPTOR_BYTES, 0)
+    out[0] = 0xFE
+    out[1] = 0x00
+    out[2] = 0x00
+    for i in 0u64 .. 32 {
+        out[3 + i] = name[i]
+    }
+    put_u32_le(mut out, 35, start)
+    put_u32_le(mut out, 39, end)
+    Some(take out)
+}
+
+pub fn frame_digest(compressed: Bytes) -> Inline[u8, 32] noalloc {
+    let mut sha = std.sha256.start()
+    std.sha256.add(mut sha, compressed, 0, list.len(compressed))
+    std.sha256.finish(sha)
+}
+
+pub fn same_digest(a: Inline[u8, 32], b: Inline[u8, 32]) -> bool noalloc {
+    for i in 0u64 .. 32 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn encode_block(level_num: u8, block: Bytes) -> Option[Bytes] {
+    let n = list.len(block)
+    if n == 0 || n > BLOCK {
+        return None
+    }
+    let Some(level) = std.zstd.checked_level(level_num) else {
+        return None
+    }
+    let profile = std.zstd.Profile(level: level, window_log: 21, checksum: false)
+    let Some(cap) = std.zstd.encode_bound(profile, n) else {
+        return None
+    }
+    let mut enc = std.zstd.encoder(level)
+    let mut out: Bytes = list.with_capacity(cap)
+    let std.zstd.Fit = std.zstd.encode_bounded(mut enc, mut out, block, cap) else {
+        return None
+    }
+    Some(take out)
+}
+
+pub fn decode_block(compressed: Bytes, max_output: u64) -> Option[Bytes] {
+    let limit = if max_output < BLOCK {
+        max_output
+    } else {
+        BLOCK
+    }
+    let Ok(hdr) = std.zstd.inspect_header(compressed) else {
+        return None
+    }
+    let Some(declared) = hdr.content_size else {
+        return None
+    }
+    if declared == 0
+        || declared > limit
+        || hdr.window > BLOCK
+        || option.is_some(hdr.dictionary_id) {
+        return None
+    }
+    let mut dec = std.zstd.decoder(BLOCK, declared, None())
+    let mut out: Bytes = list.with_capacity(declared)
+    let Ok(()) = std.zstd.decode_frame(mut dec, mut out, compressed) else {
+        return None
+    }
+    if list.len(out) != declared {
+        return None
+    }
+    Some(take out)
+}
+
+pub fn extract_slice(decoded: Bytes, item: FrameRef) -> Option[Bytes] {
+    let n = list.len(decoded)
+    if item.end > n
+        || item.end > BLOCK
+        || item.end <= item.start
+        || item.end - item.start <= DIRECT {
+        return None
+    }
+    let len = item.end - item.start
+    let mut out: Bytes = list.with_capacity(len)
+    list.append(mut out, list.slice(decoded, item.start, item.end))
+    Some(take out)
+}
+
+// Retain at most one decoded frame. Every read still checks the live
+// compressed frame digest against the descriptor name before returning.
+pub opaque type Reader: send {
+    has_frame: bool,
+    name: Inline[u8, 32],
+    decoded: Bytes,
+}
+
+pub fn new_reader() -> Reader noalloc {
+    Reader(has_frame: false, name: [0; 32], decoded: list.new())
+}
+
+pub fn read_framed(mut reader: Reader, item: FrameRef, live_compressed: Bytes) -> Option[Bytes] {
+    if !same_digest(frame_digest(live_compressed), item.name) {
+        return None
+    }
+    if !reader.has_frame || !same_digest(reader.name, item.name) {
+        let Some(fresh) = decode_block(live_compressed, BLOCK) else {
+            return None
+        }
+        reader.has_frame = true
+        reader.name = item.name
+        reader.decoded = take fresh
+    }
+    extract_slice(reader.decoded, item)
+}
+
+pub fn frame_anchor(kind: u8, data: Bytes) -> Inline[u8, 48] noalloc {
+    let mut anchor: Inline[u8, 48] = [0; 48]
+    if kind != KIND_IR && kind != KIND_RECORD {
+        return anchor
+    }
+    let n = list.len(data)
+    let mut run = 0u64
+    for i in 0u64 .. n {
+        let ch = data[i]
+        if (ch >= b'a' && ch <= b'z') || ch == b'_' {
+            run += 1
+            if run == 10 && i >= 9 && n - (i - 9) >= 48 {
+                let start = i - 9
+                let mut take_it = anchor[0] == 0
+                if !take_it {
+                    for j in 0u64 .. 48 {
+                        if data[start + j] < anchor[j] {
+                            take_it = true
+                            break
+                        }
+                        if data[start + j] > anchor[j] {
+                            break
+                        }
+                    }
+                }
+                if take_it {
+                    for j in 0u64 .. 48 {
+                        anchor[j] = data[start + j]
+                    }
+                }
+            }
+        } else {
+            run = 0
+        }
+    }
+    anchor
+}
+
+pub fn window_start(data: Bytes) -> u64 noalloc {
+    let n = list.len(data)
+    if n >= 5
+        && data[0] == 0x7F
+        && data[1] == b'E'
+        && data[2] == b'L'
+        && data[3] == b'F'
+        && data[4] == 0x02 {
+        64
+    } else {
+        0
+    }
+}
