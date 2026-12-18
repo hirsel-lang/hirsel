@@ -31,7 +31,10 @@ FMT_PATHS = ("x", "a.hcfg", "a.hcfg/", "x.hcfg/.", ".hcfg", "dir/.", "a..hcfg")
 TREE = {"a.hcfg": b"p.P(a:1)", "ok.hcfg": b"p.P(\n    a: 1,\n)\n", "bad.hcfg": b"p.P(", "s.hirsel": b"pub fn f(x:u64)->u64",
         "t.hirsel": b"pub fn f(x: u64) -> u64\n", "sub/b.hcfg": b"p.P(a:1)", "sub/c.hirsel": b"pub fn g(  )",
         "sub/d/e.hcfg": b"q.Q( )", "sub/bad.hirsel": b"pub fn g(", "pkg/hirsel.hcfg": "compiler/hirsel.hcfg",
-        "pkg/hirsel.lock": "compiler/hirsel.lock", "pkg/string.hirsel": "core/core/string.hirsel"}
+        "pkg/hirsel.lock": "compiler/hirsel.lock", "pkg/string.hirsel": "core/core/string.hirsel",
+        "sig/a.hirsel": b"pub fn a(x:u64)", "sig/n/b.hirsel": b"pub fn b( )", "sig/.git/x.hirsel": b"pub fn (",
+        "sig/n/.git/y.hirsel": b"pub fn (", "sig/notes.txt": b"x", "sig/x.hirsel.bak": b"pub fn (", "sig/.hirsel": b"pub fn (",
+        "empty": None, "sub/empty": None}
 FILES = ((("a.hcfg", "ok.hcfg", "sub/b.hcfg"), True), (("./a.hcfg", "a.hcfg", "sub//b.hcfg", "sub/./b.hcfg"), True),
          (("sub/b.hcfg", "a.hcfg", "./sub/d/e.hcfg", "sub/b.hcfg"), True), (("pkg/hirsel.hcfg", "--data", "pkg/hirsel.lock"), True),
          (("--signatures", "s.hirsel", "t.hirsel", "sub/c.hirsel", "pkg/string.hirsel"), True),
@@ -41,10 +44,13 @@ FILES = ((("a.hcfg", "ok.hcfg", "sub/b.hcfg"), True), (("./a.hcfg", "a.hcfg", "s
          (("a.hcfg", "bad.hcfg", "sub/b.hcfg"), None), (("--signatures", "s.hirsel", "sub/bad.hirsel"), None),
          (("--data", "ok.hcfg", "t.hirsel"), None), (("missing.hcfg",), False), (("a.hcfg", "missing.hcfg"), False),
          (("--data", "a.hcfg/"), False), (("t.hirsel",), False), (("sub",), False), ((), False), (("--data",), False),
-         (("--data", "../a.hcfg"), False), (("sub/../a.hcfg",), False))
+         (("--data", "../a.hcfg"), False), (("sub/../a.hcfg",), False), (("--signatures", "sig"), True),
+         (("--signatures", "sig/", "sig/a.hirsel", "./sig"), True), (("--signatures", "./sig//", "sig/n"), True), (("empty",), True),
+         (("--signatures", "empty", "sub/empty"), True), (("--signatures",), None), (("--signatures", "sub"), None),
+         (("empty", "missing.hcfg"), False), (("sig",), False), (("--signatures", "sig/n", "sig/../sig"), False))
 PACKAGE = Path("compiler/hirsel-cli-args")
 STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
-       "float", "float-ieee", "float-math", "cursor", "path_pattern", "path", "file", "io")
+       "float", "float-ieee", "float-math", "cursor", "path_pattern", "path", "file", "dir", "io")
 
 
 def units():
@@ -65,7 +71,8 @@ def layout(compiler, kit, work):
 
 
 def fixture():
-    return {name: Path(text).read_bytes() if isinstance(text, str) else text for name, text in TREE.items()}
+    """TREE's files; a None entry is an empty directory."""
+    return {name: Path(text).read_bytes() if isinstance(text, str) else text for name, text in TREE.items() if text is not None}
 
 
 def snapshot(root):
@@ -76,6 +83,8 @@ def run(program, argv, data=b"", tree=False, timeout=60):
     """Run in a private working directory, a fresh copy of TREE when `tree`, returning the copy as it was left."""
     with tempfile.TemporaryDirectory() as home:
         cwd = os.path.join(home, "tree") if tree else home
+        for name in (name for name, text in TREE.items() if tree and text is None):
+            Path(cwd, name).mkdir(parents=True)
         for name, text in (fixture() if tree else {}).items():
             Path(cwd, name).parent.mkdir(parents=True, exist_ok=True)
             Path(cwd, name).write_bytes(text)
@@ -212,12 +221,13 @@ def cases(commands):
 
 def fmt_served(argv):
     """fmt in an empty directory, where named files are absent: mode conflicts, a data path naming the directory,
-    paths beside --stdin, and formatting supplied bytes."""
+    paths beside --stdin, formatting supplied bytes, and discovering no sources in the directory."""
     words = argv[1:]
     data, signatures = "--data" in words, "--signatures" in words
-    if data and signatures:
+    paths = [word for word in words if not word.startswith("--")]
+    if data and signatures or not paths:
         return True
-    for path in (word for word in words if not word.startswith("--")):
+    for path in paths:
         hcfg = PurePosixPath(path).suffix == ".hcfg"
         if hcfg and signatures:
             return True
