@@ -385,6 +385,17 @@ def first_party(meta: dict, resolution: Resolution) -> str:
     out.append("\n" + call("cxx_library", name="native-spawn", preferred_linkage="static",
                             srcs=["crates/hirsel-core-layout/src/stack/spawn.c", "crates/hirsel-core-layout/src/stack/child.S"],
                             compiler_flags=["-Oz", "-ffreestanding", "-fno-stack-protector"]))
+    stack = "crates/hirsel-core-layout/src/stack/"
+    out.append("\n" + call("cxx_library", name="native-resolver-stream", preferred_linkage="static",
+                            target_compatible_with=["prelude//os:linux"],
+                            srcs=[stack + "resolver_stream.c", stack + "resolver_right.S"],
+                            headers={name: stack + name for name in ("receive_right.inc", "resolver_stream.h")},
+                            header_namespace="", compiler_flags=["-Oz", "-fvisibility=hidden"]))
+    out.append("\n" + call("cxx_binary", name="resolver-stream-law", deps=[":native-resolver-stream"],
+                            srcs=["tools/tests/resolver_stream.c"], header_namespace="",
+                            headers={"resolver_stream.h": stack + "resolver_stream.h"}))
+    out.append("\n" + call("hirsel_script_test", name="test-resolver-stream", script=":resolver-stream-law",
+                            data=[], needs_llvm=False))
     out.append("\n" + call("cxx_library", name="native-stack", preferred_linkage="static",
                             srcs=Raw('select({"prelude//cpu:arm64": ["crates/hirsel-core-layout/src/stack/aarch64.S"], '
                                      '"prelude//cpu:x86_64": ["crates/hirsel-core-layout/src/stack/x86_64.S"]})')))

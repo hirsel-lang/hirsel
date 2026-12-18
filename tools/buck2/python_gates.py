@@ -380,9 +380,11 @@ def python_gates(out, reads, root):
                                    "//tools/lib:__init__.py", "//tools/lib:hcfg.py",
                                    "//tools/toolchain-dist:release_record.py", "//tools/toolchain-dist:product.py",
                                    "//tools/toolchain-dist:hcfg.py"]))
+    out.append("\n" + call("filegroup", name="checker-right-include", copy=True,
+                            srcs={"receive_right.inc": "crates/hirsel-core-layout/src/stack/receive_right.inc"}))
     for target, sources, flags in (
         ("checker-entry-law", ["tools/self-hosting/checker-x86_64.s", "tools/tests/checker-probe-x86_64.s"],
-         "-nostdlib -static"),
+         "-nostdlib -static -I$(location :checker-right-include)"),
         ("checker-files-law", ["tools/self-hosting/checker-files-x86_64.s", "tools/tests/checker-files.c"],
          "-Wall -Werror -O2"),
         ("generation-platform-law", ["tools/self-hosting/checker-files-x86_64.s",

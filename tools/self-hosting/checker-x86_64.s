@@ -2,6 +2,7 @@
 # Only this entry owns the root. checker_main borrows it and the identity frame until return and must
 # consume session stdin through checker_read. No descriptor argument at launch.
 .intel_syntax noprefix
+.include "receive_right.inc"
 .section .text.checker_entry,"ax",@progbits
 .globl _start
 .hidden checker_main
@@ -14,42 +15,7 @@ _start:
     cmp rax, 1
     jne .Lrefuse
 
-    # msghdr[56], iovec[16], control[20], byte, padding. Zero all fields
-    # so an unsuccessful receive can never be mistaken for delivered rights.
-    sub rsp, 96
-    mov rdi, rsp
-    xor eax, eax
-    mov ecx, 12
-    rep stosq
-    lea rax, [rsp + 56]
-    mov [rsp + 16], rax
-    mov qword ptr [rsp + 24], 1
-    lea rax, [rsp + 72]
-    mov [rsp + 32], rax
-    mov qword ptr [rsp + 40], 20   # CMSG_LEN(int), not CMSG_SPACE(int) which fits two
-    lea rax, [rsp + 92]
-    mov [rsp + 56], rax
-    mov qword ptr [rsp + 64], 1
-    mov eax, 47                    # recvmsg
-    xor edi, edi
-    mov rsi, rsp
-    mov edx, 0x40000000            # MSG_CMSG_CLOEXEC
-    syscall
-    # Linux closes excess rights that did not fit. Own the delivered one
-    # before checking truncation, payload or EOF, including zero-byte packets.
-    cmp qword ptr [rsp + 72], 20
-    jne .Lrefuse
-    cmp dword ptr [rsp + 80], 1    # SOL_SOCKET
-    jne .Lrefuse
-    cmp dword ptr [rsp + 84], 1    # SCM_RIGHTS
-    jne .Lrefuse
-    mov ebx, [rsp + 88]
-    cmp rax, 1
-    jne .Ldrop
-    cmp qword ptr [rsp + 40], 20
-    jne .Ldrop
-    test dword ptr [rsp + 48], 0x28  # MSG_CTRUNC | MSG_TRUNC
-    jnz .Ldrop
+    receive_right
     cmp byte ptr [rsp + 92], 'D'
     jne .Ldrop
 
