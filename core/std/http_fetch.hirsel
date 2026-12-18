@@ -173,26 +173,42 @@ const ADDRESSES: u64 = 64
 /// the origin keys the coordinator copies.
 const HOST_MAX: u64 = 255
 
-fn roots_bytes(trust: Trust) -> Option[u64] noalloc {
-    match trust {
-        Roots(data) => charge.round(list.len(data)),
-        System => Some(0),
+pkg type PoolCharge {
+    dial: u64,
+    worker: u64,
+    total: u64
+}
+
+pkg fn pool_charge(
+    trust: Trust,
+    cfg: http_client.Limits,
+) -> Result[PoolCharge, http_client.PoolError] noalloc {
+    http_client.check_limits(cfg) ?=> Settings
+    let roots_len = match trust {
+        Roots(data) => list.len(data),
+        System => 0u64,
+    }
+    match reservation(int.widen(cfg.conns_max), int.widen(cfg.waiters_max), roots_len) {
+        Some(cost) => Ok(cost),
+        None => Error(PoolSize),
     }
 }
 
-fn pool_charge(conns: u64, waiting: u64, roots: u64) -> Option[(u64, u64)] noalloc {
+fn reservation(conns: u64, waiting: u64, roots_len: u64) -> Option[PoolCharge] noalloc {
+    let roots = charge.round(roots_len)?
     let asks_bytes = charge.channel(bytes[Ask], order.max(waiting, 1))?
     let back_bytes = charge.channel(bytes[Back], conns)?
-    let tables = charge.seq(bytes[Idle], conns)?
-        + charge.seq(bytes[Dial], conns)?
-        + charge.seq(bytes[Checkout], waiting)?
+    let tables = int.checked_add(
+        int.checked_add(charge.seq(bytes[Idle], conns)?, charge.seq(bytes[Dial], conns)?)?,
+        charge.seq(bytes[Checkout], waiting)?,
+    )?
     let root_copies = int.checked_mul(roots, 2u64)?
     let slot_bytes = int.checked_add(SLOT_BYTES, root_copies)?
     let slots = int.checked_mul(conns, slot_bytes)?
-    let worker = int.checked_add(slots, POOL_BYTES + tables)?
+    let worker = int.checked_add(slots, int.checked_add(POOL_BYTES, tables)?)?
     let task_bytes = charge.task(bytes[()], worker)?
-    let total = int.checked_add(task_bytes, asks_bytes + back_bytes)?
-    Some((worker, total))
+    let total = int.checked_add(task_bytes, int.checked_add(asks_bytes, back_bytes)?)?
+    Some(PoolCharge(dial: int.checked_add(DIAL_BYTES, roots)?, worker, total))
 }
 
 // A name as TLS-1 verifies it: ASCII lower case, without a trailing dot.
@@ -344,17 +360,11 @@ pub fn pool(
     take identities: List[http_client.Identity],
     cfg: http_client.Limits,
 ) -> Result[Pool, http_client.PoolError] {
-    http_client.check_limits(cfg) ?=> Settings
+    let cost = pool_charge(trust, cfg)?
     let table = identity_table(take identities)?
     let conns: u64 = int.widen(cfg.conns_max)
     let waiting: u64 = int.widen(cfg.waiters_max)
-    let Some(roots) = roots_bytes(trust) else {
-        return Error(PoolSize)
-    }
-    let Some((worker, total)) = pool_charge(conns, waiting, roots) else {
-        return Error(PoolSize)
-    }
-    let opened = bound bytes total {
+    let opened = bound bytes cost.total {
         let (wake, asks): (Sender[Ask], Receiver[Ask]) = channel.new(order.max(waiting, 1))
         let (back, returns): (Sender[Back], Receiver[Back]) = channel.new(conns)
         let setup = Coordinator(
@@ -366,7 +376,7 @@ pub fn pool(
             conns_max: conns,
             waiters_max: waiting,
             idle_ns: cfg.idle_ns,
-            dial_bytes: DIAL_BYTES + roots,
+            dial_bytes: cost.dial,
             asks: take asks,
             wake: channel.sender(wake),
             returns: take returns,
@@ -376,7 +386,7 @@ pub fn pool(
             live: 0,
             next_id: 0,
         )
-        let t = task.try_spawn(tasks, bytes worker, take setup, coordinate)
+        let t = task.try_spawn(tasks, bytes cost.worker, take setup, coordinate)
             ?=> |(refused, _)| Budget(refused)
         Pool(coordinator: take t, ask: take wake, clock: c, limits: cfg)
     }

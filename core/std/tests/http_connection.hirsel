@@ -142,12 +142,25 @@ fn listen_with_routes(
     budget: u64,
     take source: Option[Arc[http.SourcePolicy]],
 ) -> (Task[()], Addr) waits {
+    listen_reporting(n, c, tasks, take cfg, take routes, budget, take source, discard_diagnostics())
+}
+
+fn listen_reporting(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    take cfg: http.Config,
+    take routes: router.Router[EchoState],
+    budget: u64,
+    take source: Option[Arc[http.SourcePolicy]],
+    err: Stderr,
+) -> (Task[()], Addr) waits {
     let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
     let job = TestServer(
         listener: take listener,
         c,
         tasks,
-        err: discard_diagnostics(),
+        err,
         cfg: take cfg,
         routes: take routes,
         source: take source,
@@ -2474,18 +2487,14 @@ fn listen_with_budget(
     budget: u64,
     take source: Option[Arc[http.SourcePolicy]],
 ) -> (Task[()], Addr) waits {
+    listen_with_routes(n, c, tasks, take cfg, echo_routes(), budget, take source)
+}
+
+fn echo_routes() -> router.Router[EchoState] {
     let mut routes: router.Builder[EchoState] = router.builder()
     result.unwrap(router.add(mut routes, "GET", "/{tail...}", router.raw(echo)))
     result.unwrap(router.add(mut routes, "POST", "/{tail...}", router.raw(echo)))
-    listen_with_routes(
-        n,
-        c,
-        tasks,
-        take cfg,
-        result.unwrap(router.build(take routes)),
-        budget,
-        take source,
-    )
+    result.unwrap(router.build(take routes))
 }
 
 fn client_response(
@@ -2672,6 +2681,102 @@ fn http_bodyless_connection_admission_budget(n: Net, c: Clock, tasks: Tasks) -> 
     let mut in4 = take r4
     let mut out4 = take w4
     empty_get(mut out4, mut in4, req, c, until) == 200
+}
+
+// HTTP-1/HTTP-12/HTTP-15. A connection task the supervisor cannot fund gets the static
+// refusal and one diagnostic with the refused reservation and the bytes left; the admitted
+// connection keeps serving. Funding exactly the reported shortfall admits both, and one
+// byte less refuses the second again.
+// expect: run http_connection_admission_report(network) = true
+fn http_connection_admission_report(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut single = test_config()
+    single.http_max = 1
+    let tight = echo_supervisor_bytes(single)
+    let until = after_ms(host.mono_ns(c), 90)
+    let req = string.as_bytes("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    let (err, port) = provide.stderr(bytes 4096, None)
+    let mut diagnostics = take port
+    let (
+        tight_server,
+        tight_addr,
+    ) = listen_reporting(n, c, tasks, test_config(), echo_routes(), tight, None, err)
+    let (r1, w1) = net.split(result.unwrap(host.connect(n, tight_addr, Never)))
+    let mut in1 = take r1
+    let mut out1 = take w1
+    if empty_get(mut out1, mut in1, req, c, until) != 200 {
+        return false
+    }
+    let (r2, w2) = net.split(result.unwrap(host.connect(n, tight_addr, Never)))
+    let mut in2 = take r2
+    let mut received: Bytes = list.with_capacity(512)
+    if !client_end(mut in2, mut received, At(c, until)) {
+        return false
+    }
+    assert(
+        received
+            == b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+    )
+    assert(empty_get(mut out1, mut in1, req, c, until) == 200)
+    let line = result.unwrap(string.from_utf8(next_write(mut diagnostics)))
+    let counts = option.unwrap(string.strip_prefix(line, "HTTP connection admission requested="))
+    let (requested, rest) = option.unwrap(string.split_once(counts, " available="))
+    let available = option.unwrap(string.strip_suffix(rest, "\n"))
+    let need = result.unwrap(int.parse_uint(requested, 10))
+    let left = result.unwrap(int.parse_uint(available, 10))
+    assert(need > test_config().handler_bytes && left < need)
+    let _ = task.cancel_join(take tight_server)
+    let _ = take in1
+    let _ = take out1
+    let _ = take in2
+    let _ = take w2
+    let later = after_ms(host.mono_ns(c), 90)
+    let (
+        short_server,
+        short_addr,
+    ) = listen_with_budget(n, c, tasks, test_config(), tight + need - left - 1, None)
+    let (r5, w5) = net.split(result.unwrap(host.connect(n, short_addr, Never)))
+    let mut in5 = take r5
+    let mut out5 = take w5
+    if empty_get(mut out5, mut in5, req, c, later) != 200 {
+        return false
+    }
+    let (r6, w6) = net.split(result.unwrap(host.connect(n, short_addr, Never)))
+    let mut in6 = take r6
+    let mut refused: Bytes = list.with_capacity(512)
+    if !client_end(mut in6, mut refused, At(c, later)) || refused != received {
+        return false
+    }
+    let _ = task.cancel_join(take short_server)
+    let _ = take in5
+    let _ = take out5
+    let _ = take in6
+    let _ = take w6
+    let (
+        funded_server,
+        funded_addr,
+    ) = listen_with_budget(n, c, tasks, test_config(), tight + need - left, None)
+    let (r3, w3) = net.split(result.unwrap(host.connect(n, funded_addr, Never)))
+    let mut in3 = take r3
+    let mut out3 = take w3
+    if empty_get(mut out3, mut in3, req, c, later) != 200 {
+        return false
+    }
+    let (r4, w4) = net.split(result.unwrap(host.connect(n, funded_addr, Never)))
+    let mut in4 = take r4
+    let mut out4 = take w4
+    empty_get(mut out4, mut in4, req, c, later) == 200
+}
+
+fn next_write(mut port: Served[StreamOp]) -> Bytes waits {
+    let mut data: Bytes = list.new()
+    let Some(take call) = provide.next(mut port) else {
+        return data
+    }
+    let Write(len: n) = provide.stream_op(call)
+    list.reserve(mut data, n)
+    provide.payload(call, 0, mut data)
+    let _ = provide.reply(mut port, take call, provide.stream_reply(Done))
+    data
 }
 
 // HTTP-7/MEM-24. Body reads and bounded close share one 8192-byte allowance.

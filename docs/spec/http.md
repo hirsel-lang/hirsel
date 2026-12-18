@@ -210,8 +210,10 @@ final HEADERS, including when that stream has no DATA credit. A local dial repor
 | Refusal | Free refusal slot | Refusal task ends |
 
 The total socket bound is `sockets_max + refuse_max + inbox_cap + listener_count`. HTTP-15
-gives the logical byte bound. Calls reserve connection bytes at spawn. No promotion depends
-on capacity obtained after committing its head.
+gives the logical byte bound. Calls reserve connection bytes at spawn. A socket whose
+connection reservation the supervisor cannot admit is refused like any other, and HTTP-12
+reports the reservation requested and the bytes available. No promotion depends on capacity
+obtained after committing its head.
 
 Cancelling `serve` cancels and joins its children. On `Stop(D)` the server drops its
 listeners, admits no new connections or promotions, and forwards the stop to established
@@ -594,6 +596,10 @@ After any final-head byte, including a 101 prefix, failure closes the transport.
 chunk producer leaves its accepted chunks unterminated. The owner finishes the wire before
 reporting the registered method and route pattern, the ordered causes and their sites, or
 the refused limit and counts. A preselection diagnostic identifies the admission phase.
+A refused connection reservation reports
+`HTTP connection admission requested=<bytes> available=<bytes>`. The supervisor offers it to
+the one-slot report channel without waiting, so acceptance never waits for logging and a
+refusal arriving while that slot is full is not reported.
 Request data and application failure text stay out of the diagnostic.
 
 
@@ -846,7 +852,17 @@ Leased responses remain usable.
 admits the combined charge under the current limit. The charge includes the coordinator
 and timer, a dial and connection reservation per slot, the ask and return channels,
 and the idle, dial and waiter tables. A dial's reservation includes workspace and trust-root
-copies. A budget refusal creates neither channels nor a coordinator. The pool pays for the
+copies. A budget refusal creates neither channels nor a coordinator.
+[`pool_bytes(trust, cfg)`](../../core/std/api/http_client.md#pool-memory) returns that
+charge from the calculation construction admits, so funding exactly that amount opens the
+pool and one byte less gives `Budget` with that amount requested. With `N = conns_max`,
+`Q = waiters_max` and `r = round8(len(roots))`, or 0 for `System`, the charge is
+`T(W) + ch(max(Q, 1), ask) + ch(N, return)`, where
+`W = N × (2 × HEAD_MAX + 32768 + 2r) + 8192 + seq(idle, N) + seq(dial, N) + seq(waiter, Q)`
+in MEM-24's recipes over the pool's item and entry sizes. No other limit enters it.
+Invalid limits give `Settings` and an unrepresentable charge gives `PoolSize`, from both
+`pool_bytes` and construction. The charge excludes the caller's trust value, identity
+list and every fetch's own storage. The pool pays for the
 origin key, lease and connection wherever they travel. A fetch pays for its own URL, rebuilt
 headers, reply channel, head copy and decoder. A parked connection leaves no charge on its
 handler.

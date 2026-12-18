@@ -191,6 +191,7 @@ pub type Limits: send {
 pub fn limits(body_max: u64) -> Limits
 pub opaque type Pool
 pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64)
+pub fn pool_bytes(trust: Trust, cfg: Limits) -> Result[u64, PoolError] noalloc
 pub fn pool(n: Net, c: Clock, tasks: Tasks, take trust: Trust, cfg: Limits) -> Result[Pool, PoolError]
 pub type Identity { names: String, chain: List[Bytes], key: Secret }
 pub fn pool_presenting(n: Net, c: Clock, tasks: Tasks, take trust: Trust, take identities: List[Identity], cfg: Limits) -> Result[Pool, PoolError]
@@ -383,9 +384,10 @@ fn put_asking(cl: std.http_client.Client, url: String, mut source: HostFile, siz
   `Capacity`. Cancellation and the deadline end the fetch as on a connection, and the
   response's connection is closed.
 - **Charging.** `pool` takes ownership of its trust value and admits, under the limit
-  current at the call, its coordinator task with a reservation of `conns_max` × (2 ×
-  `http1.HEAD_MAX` + 32768 + r) + 8192 bytes, where r is the trust value's roots, plus its channels and tables
-  (see the [fetch specification](../../../docs/spec/http.md#http-18-client-fetch-redirects-decoding-and-reuse) for the exact terms). `Error(c)` makes nothing. That reservation pays for
+  current at the call, exactly [`pool_bytes(trust, cfg)`](#pool-memory): its coordinator
+  task with a reservation of `conns_max` × (2 × `http1.HEAD_MAX` + 32768 + 2r) + 8192
+  bytes, where r is the length of the trust value's roots rounded up to 8, plus its
+  channels and tables. `Error(c)` makes nothing. That reservation pays for
   every connection: its two `http1.HEAD_MAX` buffers for wire data and the response
   head, its 8192-byte request encoding buffer, its TLS state on the host's side, its lease and its origin key. A
   handler that exits while its connection is idle in the pool leaves no charge behind.
@@ -402,6 +404,28 @@ fn put_asking(cl: std.http_client.Client, url: String, mut source: HostFile, siz
 - **Replay.** `fetch` passes no replay point of its own. Each resolve, connect, send,
   receive, channel message and Clock read passes its own, and decoding is recomputed.
   Pool choices depend only on those values, so a replay reuses the same connections.
+
+### Pool memory
+
+`pool_bytes(trust, cfg)` quotes the bytes `pool` and `pool_presenting` admit for that trust
+value and those limits. Construction admits the same figure from the same calculation, so a
+limit of exactly the quote opens the pool and one byte less gives `Budget(c)` with
+`c.requested` equal to the quote. Only `conns_max`, `waiters_max` and the length of the
+roots, rounded up to 8, change it: each slot keeps two copies of the roots, and `body_max`,
+`max_window`, `idle_ns` and the other limits never enter it. Invalid limits give the same
+`Settings` refusal as `pool`, and `PoolSize` means the charge does not fit in a `u64`.
+The caller's trust value and identity list, and each fetch's own storage, are charged
+separately. The exact terms are in the [fetch
+specification](../../../docs/spec/http.md#http-18-client-fetch-redirects-decoding-and-reuse).
+
+```hirsel
+let cfg = std.http_client.limits(1 << 20)
+let need = result.unwrap(std.http_client.pool_bytes(System, cfg))
+let opened = bound bytes need {
+    std.http_client.pool(n, c, tasks, System, cfg)
+}
+let p = result.unwrap(result.unwrap(take opened))
+```
 
 ### Prior art
 
