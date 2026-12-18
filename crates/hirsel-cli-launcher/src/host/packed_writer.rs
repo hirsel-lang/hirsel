@@ -256,14 +256,9 @@ impl Writer {
                     } else if resident {
                         command.arg("resident");
                     }
-                    let mut child = command.spawn()?;
+                    let child = command.spawn()?;
                     drop(command);
-                    let status = child.wait()?;
-                    if !status.success() && status.code().is_some() {
-                        return Err(io::Error::other(format!(
-                            "packed writer ended with {status}"
-                        )));
-                    }
+                    wait_writer(child)?;
                 }
                 if let Some(listener) = listener
                     && let Some(path) = listener.local_addr()?.as_pathname()
@@ -306,17 +301,41 @@ impl Writer {
         }
         Ok(stream)
     }
-}
 
-impl Drop for Writer {
-    fn drop(&mut self) {
-        let _ = self
+    fn shutdown(&mut self) -> io::Result<()> {
+        let Some(owner) = self.owner.take() else {
+            return Ok(());
+        };
+        let closed = self
             .channel
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .shutdown(std::net::Shutdown::Both);
-        if let Some(owner) = self.owner.take() {
-            let _ = owner.join();
+        owner
+            .join()
+            .map_err(|_| io::Error::other("packed writer thread panicked"))??;
+        closed
+    }
+}
+
+fn wait_writer(mut child: std::process::Child) -> io::Result<()> {
+    let status = child.wait()?;
+    if !status.success() && status.code().is_some() {
+        return Err(io::Error::other(format!(
+            "packed writer ended with {status}"
+        )));
+    }
+    Ok(())
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Err(error) = self.shutdown() {
+            use std::io::Write;
+            let _ = writeln!(
+                hirsel_guard::output::stderr().lock(),
+                "hirsel launcher: packed writer shutdown failed: {error}"
+            );
         }
     }
 }
@@ -395,4 +414,69 @@ pub fn run_packed_writer(
             })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn writer_child(code: u8) -> (Writer, libc::pid_t) {
+        let (client, control) = UnixStream::pair().unwrap();
+        let child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"read -r line || exit "$1""#,
+                "writer",
+                &code.to_string(),
+            ])
+            .stdin(Stdio::from(OwnedFd::from(control)))
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let writer = Writer {
+            channel: Mutex::new(client),
+            owner: Some(std::thread::spawn(move || wait_writer(child))),
+        };
+        (writer, pid)
+    }
+
+    fn assert_reaped(pid: libc::pid_t) {
+        let error = crate::launcher::wait_pid_until(pid, Instant::now()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+    }
+
+    #[test]
+    fn clean_writer_shutdown_reaps_the_child() {
+        let (mut writer, pid) = writer_child(0);
+        writer.shutdown().unwrap();
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn failed_writer_shutdown_reports_the_exit_and_reaps_the_child() {
+        let (mut writer, pid) = writer_child(23);
+        let error = writer.shutdown().unwrap_err();
+        assert_reaped(pid);
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("23"), "{error}");
+    }
+
+    #[test]
+    fn dropping_a_failed_writer_reaps_the_child_without_panicking() {
+        let (writer, pid) = writer_child(23);
+        drop(writer);
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn writer_thread_panic_is_a_shutdown_error() {
+        let (client, _control) = UnixStream::pair().unwrap();
+        let mut writer = Writer {
+            channel: Mutex::new(client),
+            owner: Some(std::thread::spawn(|| panic!("writer failed"))),
+        };
+        let error = writer.shutdown().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("panicked"), "{error}");
+    }
 }
