@@ -135,10 +135,17 @@ def format_cases_with(root, printer, cases, write):
     originals = {path: (root / path).read_bytes() for path in cases}
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         rendered = dict(zip(cases, pool.map(lambda path: render(printer, cases[path], originals[path]), cases)))
-    refused = {path: reason for path, (_, reason) in rendered.items() if reason}
+        refused = {path: reason for path, (_, reason) in rendered.items() if reason}
+        differing = sorted(path for path, (text, _) in rendered.items() if text is not None and text != originals[path])
+        if differing:
+            second = dict(zip(differing, pool.map(lambda path: render(printer, cases[path], rendered[path][0]), differing)))
+            for path, (text, reason) in second.items():
+                if reason:
+                    refused[path] = f'second pass failed: {reason}'
+                elif text != rendered[path][0]:
+                    refused[path] = 'non-idempotent'
     for path, reason in sorted(refused.items()):
         print(f'{path}: {cases[path]} formatter refused: {reason}', file=sys.stderr)
-    differing = sorted(path for path, (text, _) in rendered.items() if text is not None and text != originals[path])
     if refused:
         return 1
     if not write:
@@ -156,48 +163,36 @@ def format_cases_with(root, printer, cases, write):
     return 0
 
 
-def audit_batch(formatter, mode, action, args, expected, *, cwd=None):
-    records = subprocess.check_output([formatter, action, f'--{mode}', *args], cwd=cwd).split(b'\0')
-    if records.pop() != b'' or len(records) % 3:
-        raise ValueError(f'{mode}: malformed audit output')
+def audit_printed(printer, mode, files, *, original_only=False, cwd=None):
+    """Run the Direct printer over each file and verify idempotence on formatted outputs."""
+    command = [printer] if mode == 'data' else [printer, mode]
     outcomes = {}
-    for index in range(0, len(records), 3):
-        raw_path, outcome, reason = records[index:index + 3]
-        name = Path(os.fsdecode(raw_path))
-        if name not in expected or name in outcomes:
-            raise ValueError(f'{mode}: unexpected or repeated audit row {name}')
-        outcomes[name] = dict(outcome=outcome.decode(), reason=reason.decode())
-    if outcomes.keys() != expected.keys():
-        raise ValueError(f'{mode}: missing audit rows for {expected.keys() - outcomes.keys()}')
-    return outcomes
-
-
-def audit_printed(formatter, printer, mode, files, *, cwd=None):
-    with tempfile.TemporaryDirectory(prefix='hirsel-rendered-') as scratch:
-        return _render(formatter, printer, mode, files, Path(scratch), cwd)
-
-
-def _render(formatter, printer, mode, files, scratch, cwd):
-    outcomes = audit_batch(formatter, mode, '--audit-original', files, files, cwd=cwd)
-    triples = {}
-    for index, (original, row) in enumerate(outcomes.items()):
-        if row['outcome'] != 'original-only':
+    for original in files:
+        raw = (Path(cwd or '.') / original).read_bytes()
+        first = subprocess.run(command, input=raw, capture_output=True)
+        if first.returncode or first.stderr:
+            reason = first.stderr.decode(errors='replace').strip() or f'exit {first.returncode}'
+            if first.returncode == 66:
+                outcome = 'oracle-mismatch'
+            elif original_only and first.returncode == 65:
+                outcome = 'syntax-refusal'
+            else:
+                outcome = 'formatter-refusal'
+            outcomes[original] = dict(outcome=outcome, reason=reason)
             continue
-        first = scratch / f'{index}.first'
-        second = scratch / f'{index}.second'
-        for source, target in [(original, first), (first, second)]:
-            command = [printer] if mode == 'data' else [printer, mode]
-            run = subprocess.run(command, input=(Path(cwd or '.') / source).read_bytes(), capture_output=True)
-            if run.returncode or run.stderr:
-                row.update(outcome='formatter-refusal' if source == original else 'non-idempotent',
-                           reason=run.stderr.decode(errors='replace').strip() or f'exit {run.returncode}')
-                break
-            target.write_bytes(run.stdout)
+        if original_only:
+            outcomes[original] = dict(outcome='original-only', reason='original bytes parse cleanly')
+            continue
+        second = subprocess.run(command, input=first.stdout, capture_output=True)
+        if second.returncode or second.stderr:
+            reason = second.stderr.decode(errors='replace').strip() or f'exit {second.returncode}'
+            outcomes[original] = dict(outcome='non-idempotent', reason=reason)
+        elif first.stdout != second.stdout:
+            outcomes[original] = dict(outcome='non-idempotent', reason='second pass produced different bytes')
+        elif raw == first.stdout:
+            outcomes[original] = dict(outcome='stable', reason='')
         else:
-            triples[original] = (original, first, second)
-    if triples:
-        args = [path for paths in triples.values() for path in paths]
-        outcomes.update(audit_batch(formatter, mode, '--audit-rendered', args, triples, cwd=cwd))
+            outcomes[original] = dict(outcome='canonical-drift', reason='')
     return outcomes
 
 

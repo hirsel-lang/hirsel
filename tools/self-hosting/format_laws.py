@@ -1,4 +1,4 @@
-"""Differential for a self-produced compiler, verified shell, format oracle and edited manifests."""
+"""Check the Direct printer for idempotence, refusals and unindent stability."""
 import argparse
 from collections import Counter
 from pathlib import Path
@@ -13,25 +13,21 @@ import format_cases
 from format_printer import development_printer
 
 
-def compare(program, oracle, path, mode, invalid=False):
+def compare(program, path, mode, invalid=False):
     original = path.read_bytes()
-    reference = subprocess.run([oracle, "--" + mode, path], capture_output=True)
 
     def invoke(data):
         args = [program] if mode == "data" else [program, mode]
         return subprocess.run(args, input=data, capture_output=True)
 
     if invalid:
-        if reference.returncode != 1 or reference.stdout or not reference.stderr:
-            raise SystemExit(f"missing oracle refusal for {path}: {reference}")
         expect(invoke(original), 65, b"")
-        return
-    if reference.returncode or reference.stderr or not reference.stdout:
-        raise SystemExit(f"missing oracle output for {path}: {reference}")
+        return None
     first = invoke(original)
-    if first.returncode or first.stderr or first.stdout != reference.stdout:
-        raise SystemExit(f"format difference for {path}: {first.returncode}, {first.stderr[:200]!r}")
-    expect(invoke(first.stdout), 0, reference.stdout)
+    if first.returncode or first.stderr or not first.stdout:
+        raise SystemExit(f"format failure for {path}: {first.returncode}, {first.stderr[:200]!r}")
+    expect(invoke(first.stdout), 0, first.stdout)
+    return first.stdout
 
 
 def source_files(project):
@@ -42,7 +38,7 @@ def source_files(project):
             yield Path(name), mode
 
 
-def source_check(program, oracle, sample, sources):
+def source_check(program, sample, sources):
     cases = [
         b"fn f(){}\n/// doc\nfn g(){}",
         b"fn f(){} // hi\nfn g(){}",
@@ -75,7 +71,7 @@ def source_check(program, oracle, sample, sources):
             b"type X{}drop(x){x+}"]
     for raw in cases + bad:
         sample.write_bytes(raw)
-        compare(program, oracle, sample, "source", raw in bad)
+        compare(program, sample, "source", raw in bad)
     headers = [
         b"pub fn f(x:u64)->u64",
         b"pub fn f[T](x:T)->T\npub fn g()->u8",
@@ -84,21 +80,22 @@ def source_check(program, oracle, sample, sources):
     for mode in ("signatures", "foreign"):
         for raw in headers + bodies:
             sample.write_bytes(raw)
-            compare(program, oracle, sample, mode, mode == "foreign" and raw in bodies)
+            compare(program, sample, mode, mode == "foreign" and raw in bodies)
     for mode, raw in [("foreign", b"@test\npub fn f()"), ("foreign", b"fn f()"),
                       ("signatures", b"clone(x:X)"), ("signatures", b"@private_kernel\nfn f(){x+}")]:
         sample.write_bytes(raw)
-        compare(program, oracle, sample, mode, True)
+        compare(program, sample, mode, True)
     checked = Counter()
     altered = 0
     for path, mode in sources:
-        compare(program, oracle, path, mode)
+        expected = compare(program, path, mode)
         checked[mode] += 1
         raw = path.read_bytes()
         left = unindent(raw)
         if left != raw:
             sample.write_bytes(left)
-            compare(program, oracle, sample, mode)
+            if compare(program, sample, mode) != expected:
+                raise SystemExit(f"unindent changed output for {path}")
             altered += 1
     if not all(checked[mode] for mode in ("source", "signatures", "foreign")):
         raise SystemExit(f"missing source cohort: {checked}")
@@ -110,7 +107,7 @@ def unindent(raw):
     return b"\n".join(line.lstrip(b" \t") for line in raw.split(b"\n"))
 
 
-def check(program, oracle, work, edits, sources):
+def check(program, work, edits, sources):
     manifests = subprocess.check_output(["git", "ls-files", "-z", "*.hcfg"]).decode().split("\0")[:-1]
     if not manifests or not edits:
         raise SystemExit("expected tracked manifests and package-edit outputs")
@@ -118,12 +115,13 @@ def check(program, oracle, work, edits, sources):
     altered = 0
     for name in [*manifests, *edits]:
         path = Path(name)
-        compare(program, oracle, path, "data")
+        expected = compare(program, path, "data")
         original = path.read_bytes()
         left_aligned = unindent(original)
         if left_aligned != original:
             sample.write_bytes(left_aligned)
-            compare(program, oracle, sample, "data")
+            if compare(program, sample, "data") != expected:
+                raise SystemExit(f"unindent changed output for {path}")
             altered += 1
     cases = [
         b"// head\npkg . Package (sources:[1,2], // sources\n)",
@@ -136,15 +134,14 @@ def check(program, oracle, work, edits, sources):
            b"a.B", b"a.B()\na.B()", b"const x: A = A()", b"a.B(", b"a.B(\xff)", b"a.B([1 2])"]
     for data in cases + bad:
         sample.write_bytes(data)
-        compare(program, oracle, sample, "data", data in bad)
+        compare(program, sample, "data", data in bad)
     print(f"Direct format: {len(manifests)} manifests, {len(edits)} edits, {altered} reindented, {len(cases)} layouts, "
           f"{len(bad)} refusals, {program.stat().st_size} bytes")
-    source_check(program, oracle, work / "sample.hirsel", sources)
+    source_check(program, work / "sample.hirsel", sources)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("oracle")
     parser.add_argument("edits", nargs="+", type=Path)
     parser.add_argument("--config-projections", type=Path, required=True,
                         help="Corpus projections from tools/self-hosting/config_export.py corpus")
@@ -156,7 +153,7 @@ if __name__ == "__main__":
             sources = list(source_files(project))
         with tempfile.TemporaryDirectory(dir=args.output.parent if args.output else None) as directory:
             with development_printer(format_cases.ROOT, output=args.output) as (printer, pin):
-                check(printer, args.oracle, Path(directory), args.edits, sources)
+                check(printer, Path(directory), args.edits, sources)
         if args.output:
             print(f"Printer pin {pin}")
     except (OSError, ValueError) as error:

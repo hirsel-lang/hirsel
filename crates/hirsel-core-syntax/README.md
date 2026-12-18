@@ -36,33 +36,26 @@ formatting rules. `format_anchored` also returns matching source and output byte
 for verbatim fragments. `format_verified` reparses changed output in the original mode
 and compares syntax paths, token spellings and comment ownership.
 
-`hirsel-core-syntax FILE` writes canonical text to stdout. Invalid source
-prints located rule diagnostics and exits unsuccessfully without formatted output.
-Pass `--foreign`, `--signatures`, or `--data` to select the parser. Source is the default.
-
-The internal binary supplies independent syntax checks of an original and both Direct passes
-through `--audit-original` and `--audit-rendered`. Its single-file stdout mode supplies the byte
-differential. It neither checks nor writes files.
-
-`tools/format_printer.py check|write [FILE...]` formats cases with the Direct printer, without Buck.
+`tools/format_printer.py check|write [FILE...]` formats cases with the Direct printer (`compiler/hirsel-format`), without Buck.
 It lays the printer out with the shared development producer
 (`tools/compiler_cycle/development.py`) and selects cases from corpus projections that the
 development config exporter derives from this checkout. With no files it covers every selected case.
-Check prints differing paths and fails on differences or refusals. Write prepares every case first
-and writes nothing when any case refuses. `tools/buck2/ci_gates.py --cases` runs the same check on
+Check prints differing paths and fails on differences, refusals or non-idempotent outputs. Write
+prepares and verifies a second pass on every changed case first and writes nothing when any case
+refuses. `tools/buck2/ci_gates.py --cases` runs the same check on
 changed cases in the covered source roots and package Foreign modules, plus HCFG files. Full mode
 also checks unchanged tracked cases. Refusal, gap and resource fixtures keep their original bytes
 for coordinate checks.
 
-Build `//:hirsel-core-syntax-bin-hirsel-core-syntax` with Buck2 for the syntax oracle. The formatter
-differential lays out the same printer and keeps it with `--output`. Keep the printed pin separately
-for the audit. It covers the executable, the ordered source units, the entry and both manifests.
+The formatter law script lays out the Direct printer, verifies idempotence, unindent stability and
+refusals, and keeps the printer with `--output`. Keep the printed pin separately for the corpus
+audit. It covers the executable, the ordered source units, the entry and both manifests.
 
 ```sh
 python3 tools/self-hosting/config_export.py corpus --binding BINDING --binding-sha256 BINDING_SHA --output PROJECTIONS
-python3 tools/self-hosting/format_laws.py ORACLE EDIT.hcfg --output PRINTER \
+python3 tools/self-hosting/format_laws.py EDIT.hcfg --output PRINTER \
     --config-projections PROJECTIONS --config-projections-sha256 PROJECTIONS_SHA
-python3 tools/fmt_corpus.py REVISION --formatter ORACLE --printer PRINTER --printer-pin PIN --output REPORT.json \
+python3 tools/fmt_corpus.py REVISION --printer PRINTER --printer-pin PIN --output REPORT.json \
     --config-projections PROJECTIONS --config-projections-sha256 PROJECTIONS_SHA
 ```
 
@@ -71,7 +64,7 @@ audit read manifest projections only from the pinned corpus projection, never fr
 and refuse a missing, changed or stale one before printing. This audit reads regular `.hirsel`
 and `.hcfg` blobs from the named commit and the projections of those same manifest bytes. The Direct printer
 reads both passes on stdin in the mode selected by the manifest and source root.
-The oracle checks the original and both outputs independently. The audit records
+The Direct printer verifies each changed output internally and is run twice to check idempotence. The audit records
 per-file parser mode, refusals, contract failures and canonical drift. Every admitted
 file must preserve the syntax, comments and documentation and produce exact bytes
 on the second pass. Generator and original-byte contracts stay with their owners.

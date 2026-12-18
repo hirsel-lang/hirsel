@@ -56,15 +56,6 @@ sys.stdout.write(text if text.endswith('\\n') else text + '\\n')
 ''')
         printer.chmod(0o755)
         self.projections = self.write('fixture-projections.json', '{}')
-        formatter = str(Path(os.environ.get('HIRSEL_TEST_CASE_FORMATTER', '/bin/false')).resolve())
-        self.formatter_log = self.root / '.buck2/formatter-invocations.jsonl'
-        wrapper = self.write('.buck2/bin/case-formatter', f'''#!/usr/bin/env python3
-import json, os, sys
-with open({str(self.formatter_log)!r}, 'a') as log:
- log.write(json.dumps(sys.argv[1:]) + '\\n')
-os.execv({formatter!r}, [{formatter!r}, *sys.argv[1:]])
-''')
-        wrapper.chmod(0o755)
         compiler = self.write('.buck2/bin/hirsel', '#!/bin/sh\nexit 0\n')
         compiler.chmod(0o755)
         self.buck_log = self.root / '.buck2/buck.jsonl'
@@ -181,9 +172,6 @@ sys.exit(index.read_text() != 'current')
     def run_ci(self, *args):
         return ci_gates.main(args)
 
-    def formatter_invocations(self):
-        return self.log_rows(self.formatter_log)
-
     def printer_calls(self):
         return self.log_rows(self.printer_log)
 
@@ -232,7 +220,10 @@ class ChangedCases(Fixture):
                      'native-tests/library/format-fixture.hirsel']:
             self.write(file, 'fn old(){1}')
         self.assertEqual(self.run_ci('--cases'), 1)
-        self.assertCountEqual(self.printer_calls(), [['source', f'fn f(){{{n}}}'] for n in range(1, 5)])
+        self.assertCountEqual(self.printer_calls(), [
+            call for n in range(1, 5)
+            for call in (['source', f'fn f(){{{n}}}'], ['source', f'fn f() {{{n}}}\n'])
+        ])
 
     def test_no_changed_cases_do_not_build_a_formatter(self):
         with patch.object(format_printer, 'run_cases') as run_cases:
@@ -694,7 +685,7 @@ class CorpusInventory(Fixture):
             binary.write_bytes(data)
             binary.chmod(0o555)
 
-        def mutate(oracle, paths, blobs, program, project):
+        def mutate(paths, blobs, program, project):
             self.assertNotEqual(program, binary)
             publish(b'\x7fELFother')
             self.assertEqual(program.read_bytes(), original)
@@ -702,7 +693,7 @@ class CorpusInventory(Fixture):
 
         projections = self.write('projections.json', '{}')
         digest = hashlib.sha256(b'{}').hexdigest()
-        argv = ['fmt_corpus.py', 'HEAD', '--formatter', str(self.root / '.buck2/bin/case-formatter'),
+        argv = ['fmt_corpus.py', 'HEAD',
                 '--printer', str(binary), '--printer-pin', pin, '--output', str(report),
                 '--config-projections', str(projections), '--config-projections-sha256', digest]
         with patch.object(sys, 'argv', argv), patch.object(fmt_corpus, 'audit_rows', side_effect=mutate) as audit, \
@@ -728,23 +719,27 @@ class CorpusInventory(Fixture):
             self.assertEqual(audit.call_count, 1)
             self.assertEqual(report.read_text(), 'previous')
 
-    @unittest.skipUnless('HIRSEL_TEST_CASE_FORMATTER' in os.environ, 'requires the Buck syntax oracle')
     def test_corpus_printer_uses_each_mode_twice_without_oracle_printing(self):
         import fmt_corpus
 
-        printer = self.write('.buck2/bin/printer', """#!/usr/bin/env python3
-import sys
+        log = self.root / 'corpus-printer.jsonl'
+        printer = self.write('.buck2/bin/printer', f"""#!/usr/bin/env python3
+import json, sys
 data = sys.stdin.buffer.read()
+with open({str(log)!r}, 'a') as out:
+    out.write(json.dumps([*sys.argv[1:], data.decode()]) + '\\n')
 if data.startswith(b'pub fn'):
     assert sys.argv[1:] == ['foreign']
-elif data.startswith(b'fn'):
+elif data.startswith(b'fn') or b'fn f(' in data:
     assert sys.argv[1:] == ['signatures' if b'header' in data else 'source']
 else:
     assert not sys.argv[1:]
-if b'refuse' in data:
+if b'refuse' in data and b'// expect:' not in data:
+    sys.exit(65)
+if b'fn f(\\n' in data:
     sys.exit(65)
 if b'changed' in data:
-    data = data.replace(b'changed', b'other')
+    sys.exit(66)
 if b'unstable' in data:
     data += b' '
 sys.stdout.buffer.write(data.replace(b'( ', b'('))
@@ -762,23 +757,16 @@ sys.stdout.buffer.write(data.replace(b'( ', b'('))
             'invalid.hirsel': b'// expect: refuse\nfn f(\n',
         }
         paths = {name: b'blob' for name in blobs}
-        oracle = self.root / '.buck2/bin/case-formatter'
         with patch.object(format_cases, 'declared_foreign_sources', return_value={'native.hirsel'}):
-            rows = fmt_corpus.audit_rows(oracle, paths, blobs, printer, None)
+            rows = fmt_corpus.audit_rows(paths, blobs, printer, None)
         self.assertEqual({r['path']: r['outcome'] for r in rows}, {
             'clean.hcfg': 'canonical-drift', 'changed.hcfg': 'oracle-mismatch',
             'refuse.hcfg': 'formatter-refusal', 'unstable.hcfg': 'non-idempotent',
             'original.hcfg': 'original-only', 'invalid.hirsel': 'syntax-refusal',
             'app.hirsel': 'stable', 'core/core/lib.hirsel': 'stable', 'native.hirsel': 'stable',
         })
-        calls = self.formatter_invocations()
-        self.assertCountEqual([tuple(args[:2]) for args in calls], [
-            (action, '--' + mode) for mode in fmt_corpus.MODES
-            for action in ('--audit-original', '--audit-rendered')
-        ] + [('--audit-original', '--data'), ('--audit-original', '--source')])
-        for action, mode, *paths in calls:
-            if action == '--audit-rendered':
-                self.assertEqual(len(paths), 9 if mode == '--data' else 3)
+        modes = {row[0] if len(row) == 2 else 'data' for row in self.log_rows(log)}
+        self.assertEqual(modes, set(fmt_corpus.MODES))
 
     def test_inventory_reads_one_exact_git_tree_and_its_original_blobs(self):
         import fmt_corpus
@@ -856,6 +844,36 @@ sys.stdout.buffer.write(data.replace(b'( ', b'('))
         self.assertEqual(format_printer.format_cases_with(self.root, printer, cases, write=True), 0)
         self.assertEqual((self.root / 'core/std/a.hirsel').read_text(), 'FN A\n')
         self.assertEqual(format_printer.format_cases_with(self.root, printer, cases, write=False), 0)
+
+    def test_direct_check_and_write_reject_noncanonical_and_non_idempotent_outputs(self):
+        import format_printer
+        printer = self.write('idemp-printer', '#!/usr/bin/env python3\nimport sys\n'
+                             'data = sys.stdin.buffer.read()\n'
+                             'if b"unstable" in data:\n'
+                             '    sys.stdout.buffer.write(data + b" ")\n'
+                             'else:\n'
+                             '    sys.stdout.buffer.write(data.replace(b"( ", b"("))\n')
+        printer.chmod(0o755)
+        self.write('clean.hcfg', 'a.B( 1)\n')
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            status = format_printer.format_cases_with(self.root, printer, {'clean.hcfg': 'data'}, write=False)
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout.getvalue(), 'clean.hcfg\n')
+        self.assertEqual(stderr.getvalue(), '')
+        self.assertEqual((self.root / 'clean.hcfg').read_text(), 'a.B( 1)\n')
+
+        self.write('unstable.hcfg', 'a.B("unstable")\n')
+        cases = {'clean.hcfg': 'data', 'unstable.hcfg': 'data'}
+        for write in (False, True):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                status = format_printer.format_cases_with(self.root, printer, cases, write=write)
+            self.assertEqual(status, 1, f'write={write}')
+            self.assertIn('unstable.hcfg: data formatter refused: non-idempotent', stderr.getvalue(), f'write={write}')
+            self.assertEqual(stdout.getvalue(), '', f'write={write}')
+            self.assertEqual((self.root / 'clean.hcfg').read_text(), 'a.B( 1)\n', f'write={write}')
+            self.assertEqual((self.root / 'unstable.hcfg').read_text(), 'a.B("unstable")\n', f'write={write}')
 
 if __name__ == '__main__':
     unittest.main()

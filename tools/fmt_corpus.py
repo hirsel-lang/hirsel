@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 import format_cases
-from format_printer import audit_batch, audit_printed, verified_printer
+from format_printer import audit_printed, verified_printer
 
 
 MODES = ('source', 'signatures', 'foreign', 'data')
@@ -63,7 +63,7 @@ def committed_bytes(paths):
     return {path: blobs[oid] for path, oid in paths.items()}
 
 
-def audit_rows(formatter, paths, blobs, printer, project):
+def audit_rows(paths, blobs, printer, project):
     cases = format_cases.corpus(paths, blobs.__getitem__, lambda path: project(path, blobs[path]))
     rows = {}
     batches = defaultdict(dict)
@@ -82,10 +82,7 @@ def audit_rows(formatter, paths, blobs, printer, project):
             batches[mode, bool(original)][name] = path
 
         for (mode, original_only), files in batches.items():
-            if original_only:
-                outcomes = audit_batch(formatter, mode, '--audit-original', files, files)
-            else:
-                outcomes = audit_printed(formatter, printer, mode, files)
+            outcomes = audit_printed(printer, mode, files, original_only=original_only)
             for name, result in outcomes.items():
                 rows[files[name]].update(result)
     if rows.keys() != paths.keys() or any('outcome' not in row for row in rows.values()):
@@ -96,7 +93,6 @@ def audit_rows(formatter, paths, blobs, printer, project):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('revision', help='Commit whose tree and blobs form the corpus')
-    parser.add_argument('--formatter', type=Path, required=True, help='Built hirsel-core-syntax executable with the audit entry points')
     parser.add_argument('--printer', type=Path, required=True, help='Direct printer from format_laws.py')
     parser.add_argument('--printer-pin', required=True, help='Independent printer and source pin from format_laws.py')
     parser.add_argument('--output', type=Path, required=True, help='Per-path JSON outcome report')
@@ -105,15 +101,14 @@ def main():
     parser.add_argument('--config-projections-sha256', required=True)
     args = parser.parse_args()
     sha, paths = tracked_corpus(args.revision)
-    formatter = args.formatter.resolve(strict=True)
     with format_cases.declared_projection(args.config_projections, args.config_projections_sha256) as project, \
             verified_printer(format_cases.ROOT, args.printer, args.printer_pin) as printer:
-        rows = audit_rows(formatter, paths, committed_bytes(paths), printer, project)
+        rows = audit_rows(paths, committed_bytes(paths), printer, project)
     counts = Counter(Path(path).suffix for path in paths)
     outcomes = Counter(row['outcome'] for row in rows)
     cohorts = Counter(row['mode'] for row in rows if row['outcome'] in ('stable', 'canonical-drift'))
     args.output.write_text(json.dumps({
-        'sha': sha, 'printer': str(args.printer.absolute()), 'printer_pin': args.printer_pin, 'oracle': str(formatter),
+        'sha': sha, 'printer': str(args.printer.absolute()), 'printer_pin': args.printer_pin,
         'counts': counts, 'outcomes': outcomes, 'verified_by_mode': cohorts, 'rows': rows,
     }, indent=2, ensure_ascii=True) + '\n')
     print(f'{sha}: {dict(counts)}; {dict(outcomes)}; verified by mode {dict(cohorts)}')
