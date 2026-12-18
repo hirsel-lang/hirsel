@@ -14,11 +14,15 @@ to `core.schedule` and `core.secret`.
   `decode_server_hello`, `encode_server_hello` (including HelloRetryRequest
   detection via the RFC 8446 §4.1.3 sentinel random, SNI and ALPN extraction,
   and duplicate/unknown-extension refusals).
-- `EncryptedExtensions`, `Certificate`, `CertificateVerify`:
-  `decode_encrypted_extensions`, `decode_certificate`,
-  `decode_certificate_verify`, `encode_certificate_verify`.
+- `EncryptedExtensions`, `Certificate`, `CertificateRequest`, `CertificateVerify`, `Finished`:
+  `decode_encrypted_extensions`, `encode_encrypted_extensions`,
+  `decode_certificate`, `encode_certificate`,
+  `decode_certificate_request`, `encode_certificate_request`,
+  `decode_certificate_verify`, `encode_certificate_verify`,
+  `encode_finished`, `decode_finished`.
 - `verify_content` and `verify_certificate_verify` verify `CertificateVerify`
   using `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`,
   `rsa_pss_rsae_sha{256,384,512}`, and `ed25519`. RSA PKCS#1 v1.5 schemes are
   refused.
-- `client_step` advances `ClientStage` strictly along RFC 8446 §2.
+- `client_step` and `server_step` advance `ClientStage` and `ServerStage`
+  strictly along RFC 8446 §2.

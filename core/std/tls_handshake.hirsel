@@ -112,6 +112,14 @@ pub type ClientStage: key + send =
     | AwaitServerFinished
     | ClientComplete
 
+pub type ServerStage: key + send =
+    AwaitClientHello
+    | AwaitClientHelloRetry
+    | AwaitClientCertificate
+    | AwaitClientCertVerify
+    | AwaitClientFinished
+    | ServerComplete
+
 pub opaque type Transcript {
     s256: sha256.Sha256,
     s384: sha384.Sha384
@@ -825,5 +833,185 @@ pub fn client_step(stage: ClientStage, msg_type: u8, is_retry: bool) -> Result[C
             Error(UnexpectedMessage)
         },
         ClientComplete => Error(UnexpectedMessage),
+    }
+}
+
+pub fn encode_encrypted_extensions(
+    ee: EncryptedExtensions,
+    mut out: Bytes,
+) -> Result[(), HandshakeError] {
+    let mut exts: Bytes = list.new()
+    if ee.server_name_ack {
+        push_ext(mut exts, EXT_SERVER_NAME, b"")
+    }
+    if let Some(proto) = ee.alpn {
+        let n = list.len(proto)
+        if n == 0 || n > tls_record.ALPN_NAME_MAX {
+            return Error(IllegalParameter)
+        }
+        let mut inner: Bytes = list.with_capacity(3 + n)
+        push_u16(mut inner, int.truncate(1 + n))
+        list.push(mut inner, int.truncate(n))
+        list.append(mut inner, proto)
+        push_ext(mut exts, EXT_ALPN, inner)
+    }
+    let mut body: Bytes = list.with_capacity(2 + list.len(exts))
+    push_vec16(mut body, exts)
+    encode_handshake_header(ENCRYPTED_EXTENSIONS, list.len(body), mut out)
+    list.append(mut out, body)
+    Ok(())
+}
+
+fn push_u24(mut out: Bytes, v: u64) {
+    list.push(mut out, int.truncate(v >> 16))
+    list.push(mut out, int.truncate(v >> 8))
+    list.push(mut out, int.truncate(v))
+}
+
+pub fn encode_certificate(cert: CertificateMessage, mut out: Bytes) -> Result[(), HandshakeError] {
+    if list.len(cert.context) > 255
+        || list.len(cert.chain) == 0
+        || list.len(cert.chain) > MAX_CHAIN_LEN {
+        return Error(IllegalParameter)
+    }
+    let mut entries: Bytes = list.new()
+    for der in cert.chain {
+        let n = list.len(der)
+        if n == 0 || n > 0xffffff {
+            return Error(IllegalParameter)
+        }
+        push_u24(mut entries, n)
+        list.append(mut entries, der)
+        push_u16(mut entries, 0)
+    }
+    let mut body: Bytes = list.with_capacity(4 + list.len(cert.context) + list.len(entries))
+    list.push(mut body, int.truncate(list.len(cert.context)))
+    list.append(mut body, cert.context)
+    push_u24(mut body, list.len(entries))
+    list.append(mut body, entries)
+    encode_handshake_header(CERTIFICATE, list.len(body), mut out)
+    list.append(mut out, body)
+    Ok(())
+}
+
+pub fn encode_certificate_request(
+    req: CertificateRequest,
+    mut out: Bytes,
+) -> Result[(), HandshakeError] {
+    if list.len(req.context) > 255 || list.len(req.signature_algorithms) == 0 {
+        return Error(IllegalParameter)
+    }
+    let mut sigs: Bytes = list.with_capacity(2 + 2 * list.len(req.signature_algorithms))
+    push_u16(mut sigs, int.truncate(2 * list.len(req.signature_algorithms)))
+    for s in req.signature_algorithms {
+        push_u16(mut sigs, s)
+    }
+    let mut exts: Bytes = list.with_capacity(4 + list.len(sigs))
+    push_ext(mut exts, EXT_SIGNATURE_ALGORITHMS, sigs)
+    let mut body: Bytes = list.with_capacity(3 + list.len(req.context) + list.len(exts))
+    list.push(mut body, int.truncate(list.len(req.context)))
+    list.append(mut body, req.context)
+    push_vec16(mut body, exts)
+    encode_handshake_header(CERTIFICATE_REQUEST, list.len(body), mut out)
+    list.append(mut out, body)
+    Ok(())
+}
+
+pub fn decode_certificate_request(body: Bytes) -> Result[CertificateRequest, HandshakeError] {
+    let end = list.len(body)
+    let mut at = 0u64
+    let (cs, ce) = read_vec1(body, mut at, end)?
+    let (es, ee) = read_vec2(body, mut at, end)?
+    if at != end {
+        return Error(DecodeError)
+    }
+    let mut seen: List[u16] = list.new()
+    let mut sigs: List[u16] = list.new()
+    let mut ea = es
+    while ea < ee {
+        let kind = read_u16(body, mut ea, ee)?
+        if !add_ext(mut seen, kind) {
+            return Error(IllegalParameter)
+        }
+        let (vs, ve) = read_vec2(body, mut ea, ee)?
+        if kind == EXT_SIGNATURE_ALGORITHMS {
+            let mut va = vs
+            let (ss, se) = read_vec2(body, mut va, ve)?
+            if va != ve || ss == se || ((se - ss) & 1) != 0 {
+                return Error(DecodeError)
+            }
+            let mut sa = ss
+            while sa < se {
+                list.push(mut sigs, read_u16(body, mut sa, se)?)
+            }
+        }
+    }
+    if list.len(sigs) == 0 {
+        return Error(MissingExtension)
+    }
+    Ok(CertificateRequest(context: clone(list.slice(body, cs, ce)), signature_algorithms: take sigs))
+}
+
+pub fn encode_finished(verify_data: Bytes, mut out: Bytes) -> Result[(), HandshakeError] {
+    let n = list.len(verify_data)
+    if n != 32 && n != 48 {
+        return Error(IllegalParameter)
+    }
+    encode_handshake_header(FINISHED, n, mut out)
+    list.append(mut out, verify_data)
+    Ok(())
+}
+
+pub fn decode_finished(body: Bytes, expected_len: u64) -> Result[Bytes, HandshakeError] {
+    if (expected_len != 32 && expected_len != 48) || list.len(body) != expected_len {
+        return Error(DecodeError)
+    }
+    Ok(clone(body))
+}
+
+/// Advance the TLS 1.3 server handshake message-order FSM (RFC 8446 §2).
+pub fn server_step(
+    stage: ServerStage,
+    msg_type: u8,
+    require_client_auth: bool,
+    send_retry: bool,
+) -> Result[ServerStage, HandshakeError] noalloc {
+    match stage {
+        AwaitClientHello => if msg_type == CLIENT_HELLO {
+            if send_retry {
+                Ok(AwaitClientHelloRetry)
+            } else if require_client_auth {
+                Ok(AwaitClientCertificate)
+            } else {
+                Ok(AwaitClientFinished)
+            }
+        } else {
+            Error(UnexpectedMessage)
+        },
+        AwaitClientHelloRetry => if msg_type == CLIENT_HELLO {
+            if require_client_auth {
+                Ok(AwaitClientCertificate)
+            } else {
+                Ok(AwaitClientFinished)
+            }
+        } else {
+            Error(UnexpectedMessage)
+        },
+        AwaitClientCertificate => if msg_type == CERTIFICATE {
+            Ok(AwaitClientCertVerify)
+        } else {
+            Error(UnexpectedMessage)
+        },
+        AwaitClientCertVerify => if msg_type == CERTIFICATE_VERIFY {
+            Ok(AwaitClientFinished)
+        } else {
+            Error(UnexpectedMessage)
+        },
+        AwaitClientFinished => if msg_type == FINISHED {
+            Ok(ServerComplete)
+        } else {
+            Error(UnexpectedMessage)
+        },
+        ServerComplete => Error(UnexpectedMessage),
     }
 }
