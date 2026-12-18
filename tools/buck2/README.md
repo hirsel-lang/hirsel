@@ -45,15 +45,17 @@ then install the declared development compiler once with
 (or `python3 -B -m tools.compiler_cycle.empty_shell --install-development DIR`)
 as described in [development.py](../compiler_cycle/development.py). Run
 `python3 -B -m tools.compiler_cycle.baseline_fma` outside Buck. The command
-reopens the verified producer, checks the exact ordered source inputs and
-reuses the pinned object in the Hirsel cache when they match. An edit to the
-writer requires a fresh check. Identical output leaves the object untouched.
+reopens the verified producer and uses the native build cache to authenticate
+the pack for the ordered source inputs, target and approved object digest.
+A cache hit skips compiling and running the FMA writer. An edit to the writer
+requires a fresh check. Identical output leaves the Rust input untouched.
+If that input is missing, the command can restore it from an authenticated pack.
 
 The Rust client reads only the verified bytes. It checks the [consumer
 pin](toolchains/baseline-fma.sha256) before staging them in ignored checkout
 state. The `toolchains//:baseline-fma` rule checks the copied bytes again for
-the driver, Cranelift and LLVM. A staged copy cannot replace a missing cache
-entry. Run `python3 -B tools/tests/baseline_fma.py --inputs DIR` to exercise
+the driver, Cranelift and LLVM. A staged copy cannot replace a missing native
+input. Run `python3 -B tools/tests/baseline_fma.py --inputs DIR` to exercise
 cold production, fresh-process reuse, edits and refusals without Buck or Cargo.
 
 ## Setup per checkout or worktree
