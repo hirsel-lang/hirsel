@@ -1,0 +1,129 @@
+// Single-event-loop scheduler park and wake core.
+// Reserves unit 0xffffff on the one poller for cross-thread eventfd wakes
+// and timerfd deadlines so idle_park is the sole blocking wait.
+const RESERVED_UNIT: u64 = 0xffffff
+
+const WAKE_TAG: u64 = 0xffffff0000000001
+
+const TIMER_TAG: u64 = 0xffffff0000000002
+
+type ReactorMode: key = Epoll | IoUring
+
+type ParkState: key = Empty | Notified | Parked
+
+type Parker {
+    state: ParkState,
+}
+
+type ParkAction: key = DrainNow | TakeTimersNow | BlockForever | BlockUntil(u64)
+
+fn is_reserved_tag(tag: u64) -> bool noalloc {
+    (tag >> 40) == RESERVED_UNIT
+}
+
+fn parker_new() -> Parker noalloc {
+    Parker(state: Empty)
+}
+
+// Consumes a pre-existing wake token without sleeping; otherwise transitions
+// Empty -> Parked so the caller may enter the single blocking poll.
+fn park_enter(mut p: Parker) -> bool noalloc {
+    match p.state {
+        Notified => {
+            p.state = Empty
+            false
+        }
+        Empty => {
+            p.state = Parked
+            true
+        }
+        Parked => true,
+    }
+}
+
+// Clears the parker state after returning from the blocking wait.
+fn park_leave(mut p: Parker) noalloc {
+    p.state = Empty
+}
+
+// Publishes a wake token. Returns true only when the scheduler was Parked,
+// telling the caller to signal the single wake eventfd / MSG_RING once.
+fn unpark(mut p: Parker) -> bool noalloc {
+    let was_parked = p.state == Parked
+    p.state = Notified
+    was_parked
+}
+
+fn decide_park(
+    has_runnable: bool,
+    has_pending_wake: bool,
+    has_cancels: bool,
+    has_latched: bool,
+    deadline_ns: Option[u64],
+    now_ns: u64,
+) -> ParkAction noalloc {
+    if has_runnable || has_pending_wake || has_cancels || has_latched {
+        return DrainNow
+    }
+    match deadline_ns {
+        Some(at) => {
+            if now_ns >= at {
+                TakeTimersNow
+            } else {
+                BlockUntil(at)
+            }
+        }
+        None => BlockForever,
+    }
+}
+
+// The scheduler's sole wait point. Uses non-blocking poll(0) whenever work,
+// wakes, cancels, latched edges, or due timers exist; blocks in poll(-1) only
+// when genuinely idle, after arming/disarming timerfd and rechecking races.
+fn idle_park(
+    mut p: Parker,
+    has_runnable: bool,
+    has_cancels: bool,
+    has_latched: bool,
+    deadline_ns: Option[u64],
+    now_ns: u64,
+    arm_timer: scoped fn(u64) -> Result[(), i64],
+    poll_once: scoped fn(bool) -> Result[u64, i64],
+    recheck_pending: scoped fn() -> bool,
+) -> Result[u64, i64] {
+    let action = decide_park(
+        has_runnable,
+        p.state == Notified,
+        has_cancels,
+        has_latched,
+        deadline_ns,
+        now_ns,
+    )
+    let timer_ns = match action {
+        DrainNow | TakeTimersNow => {
+            if p.state == Notified {
+                p.state = Empty
+            }
+            return poll_once(false)
+        }
+        BlockForever => 0u64,
+        BlockUntil(at) => at,
+    }
+    if !park_enter(mut p) {
+        return poll_once(false)
+    }
+    if recheck_pending() {
+        park_leave(mut p)
+        return poll_once(false)
+    }
+    match arm_timer(timer_ns) {
+        Ok(()) => (),
+        Error(err) => {
+            park_leave(mut p)
+            return Error(err)
+        }
+    }
+    let result = poll_once(true)
+    park_leave(mut p)
+    result
+}
