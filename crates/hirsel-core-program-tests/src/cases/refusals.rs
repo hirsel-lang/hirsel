@@ -244,12 +244,12 @@ fn shaped_example_refuses_with_its_asserted_detail() {
 fn call_comparison_examples_assert_their_shapes() {
     let path = super::root().join("cases/body/diag-machine-comparison.hirsel");
     let source = std::fs::read_to_string(&path).unwrap();
-    let shifted = source.replace("at 3:35", "at 3:36");
+    let shifted = source.replace("at 8:5", "at 8:6");
     let errors = super::run_source_case(&path, shifted);
     assert!(
         errors
             .iter()
-            .any(|e| e.starts_with("missing machine LANG-11 at 3:36")),
+            .any(|e| e.starts_with("missing machine LANG-11 at 8:6")),
         "{errors:?}"
     );
     for case in [
