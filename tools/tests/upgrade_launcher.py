@@ -687,6 +687,7 @@ def generation_law(driver):
         unit(repo / "tools/self-hosting/cli_generation.hirsel", "generation")
         unit(repo / "tools/self-hosting/cli_generation_laws.hirsel", "main")
         unit(repo / "tools/self-hosting/cli_version.hirsel", "main")
+        unit(repo / "tools/self-hosting/cli_version_request.hirsel", "main")
         for stem in ("types", "commands", "flags", "tool_flags", "operate_commands", "profile_commands"):
             unit(cli / f"{stem}.hirsel", "table")
         for stem in ("parse", "render"):
@@ -711,7 +712,7 @@ def generation_law(driver):
         folder.mkdir(parents=True)
         executable = folder / "hirsel"
         executable.touch()
-        (root / "registration").write_text("runtime-id")
+        (root / "registration").write_bytes(bytes(range(32)))
         state = home / ".install"
         owner = state / "owner.json"
         history = state / f"generation-{sha256(tag.encode()).hexdigest()}.json"
@@ -741,7 +742,7 @@ def generation_law(driver):
                     match, mode, links = facts(entry)
                     args.extend([entry.lstat().st_ino, 0 if entry == foreign else match, mode, links])
             return subprocess.Popen([program, *map(str, args)], cwd=root, env=environment,
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
         def collect(held):
             with lease.open("rb") as probe:
@@ -768,11 +769,11 @@ def generation_law(driver):
                     step("leased", True)
                 step("ShowVersion", managed)
                 assert [child.stdout.readline() for _ in range(4)] == [
-                    f"hirsel {tag[1:]}\n", "compiler fixture\n", "docs https://hirsel.ai\n",
-                    f"runtime {target} runtime-id\n"]
+                    f"hirsel {tag[1:]}\n", "compiler " + "ab" * 32 + "\n", "docs https://hirsel.ai\n",
+                    f"runtime {target} {bytes(range(32)).hex()}\n"]
                 step("dispatch", managed)
                 step("finished", False)
-                assert child.communicate()[0] == "" and child.returncode == 0
+                assert child.communicate() == ("", "") and child.returncode == 0
 
         refused = 0
 
@@ -780,8 +781,8 @@ def generation_law(driver):
             nonlocal refused
             before = snapshot(home)
             with launch(path, **options) as child:
-                out, _ = child.communicate()
-                assert child.returncode == 0 and out == message + "\n", (out, message)
+                out, err = child.communicate()
+                assert (child.returncode, out, err) == (0, message + "\n", ""), (out, err, message)
             assert snapshot(home) == before
             if not busy and lease.exists() and lease.is_file():
                 collect(False)
@@ -795,6 +796,7 @@ def generation_law(driver):
         lease.touch(mode=0o400)
         admitted(root / "dev" / "hirsel", False)
         admitted(executable, True)
+        registration = (root / "registration").rename(root / "held")
         with lease.open("rb") as collector:
             fcntl.flock(collector, fcntl.LOCK_EX)
             refuse("busy", busy=True)
@@ -860,6 +862,7 @@ def generation_law(driver):
             path.symlink_to(saved.name)
             refuse("filesystem open generation lease" if path == lease else "filesystem open install record")
             saved.replace(path)
+        registration.rename(root / "registration")
         admitted(executable, True)
         print(f"generation admission passed, 2 unmanaged, 2 managed, {refused} refusals")
 
