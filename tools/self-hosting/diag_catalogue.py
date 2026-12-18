@@ -27,7 +27,6 @@ DIAG_STD = (
     "sha256",
 )
 GENERATOR_LIMIT = 8 << 20
-CLI_LIMIT = 12 << 20
 STAGED_REL = Path("tools/buck2/toolchains/core-diag-catalogue.dat")
 UNIT_STAGED_REL = Path("compiler/hirsel-cli-args/diag_data.hirsel")
 UNIT_GUIDES = ("docs/index.md", "docs/PRIMER.md", "docs/FIRST-DAY.md", "docs/COOKBOOK.md")
@@ -508,16 +507,6 @@ def verify_live_explain(cli: Path, work: Path) -> dict:
     return {"rules": len(rules), "refusals_verified": len(refusals) * 2}
 
 
-def build_cli_with_explain(
-    compiler: str, kit: tuple[bytes, str], data_unit: bytes, out: Path
-) -> Path:
-    """Assemble the actual self-hosted Hirsel CLI with the Hirsel-generated diag_data unit."""
-    import cli_args_differential
-    from registered_shell import standalone
-
-    return standalone(compiler, kit, cli_args_differential.units(data_unit), ["--dir", "."], out, CLI_LIMIT)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", action="store_true", help="Stage verified catalogue.dat using the shared development cache")
@@ -610,10 +599,12 @@ def main() -> None:
             "deterministic": True,
         }
         if args.verify_cli:
-            cli = build_cli_with_explain(compiler, kit, data1, work / "hirsel-cli-explain")
-            explain_info = verify_live_explain(cli, work)
-            receipt["cli_bytes"] = cli.stat().st_size
-            receipt["cli_sha256"] = sha256_bytes(cli.read_bytes())
+            import dev_entry
+
+            staged = dev_entry.stage()
+            explain_info = verify_live_explain(ROOT / "tools/hirsel", work)
+            receipt["launcher_digest"] = staged["digest"]
+            receipt["diag_data_staged_sha256"] = staged["diag_data_sha256"]
             receipt["explain"] = explain_info
         print(json.dumps(receipt, indent=2))
 
