@@ -40,7 +40,7 @@ def build(driver, root, units, grants, entry="main", client=None):
         (root / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["consumer", "net_client"])\n')
         shutil.copytree(client, root / "net_client", ignore=shutil.ignore_patterns("hirsel.lock"))
         dependency = """("client", Path(package: "hirsel.ai/network_client", major: 1,
-                         path: "../net_client", authority: [Dir, Clock, Net, Tasks, Secret])),"""
+                         path: "../net_client", authority: [Dir, Clock, Net, Random, Tasks, Secret])),"""
     (package / "hirsel.hcfg").write_text(f"""pkg_v1.Package(
     name: "local/install_consumer", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
     sources: [{", ".join(rows)}],
@@ -50,7 +50,8 @@ def build(driver, root, units, grants, entry="main", client=None):
 )
 """)
     binary = root / "install-consumer"
-    subprocess.run([driver, "build", package, "--backend", "cranelift", "-o", binary],
+    compiler, flags = driver
+    subprocess.run([compiler, "build", package, *flags, "-o", binary],
                    env=dict(os.environ, HIRSEL_HOME=str(root / "compiler-home")), check=True)
     return binary
 
@@ -129,7 +130,7 @@ def download_binary(driver, root, client, roots=None):
     grants = 'Dir("."), Stdout'
     if roots is not None:
         digest = hashlib.sha256(roots).hexdigest()
-        grants += f''', Clock, Tasks,
+        grants += f''', Clock, Random, Tasks,
         Net(Connect(cidr: "127.0.0.1/32", first_port: 1024, last_port: 65535)),
         Net(Tls("127.0.0.1 1024-65535 Roots=sha256:{digest}"))'''
     return build(driver, root, [("cli_generation", "generation"), ("hirsel_install", "installer"),
@@ -232,10 +233,15 @@ def exchange(binary, work, peer, listeners, args, script, expected):
                         continue
                     conn, _ = listener.accept()
                     with conn:
-                        assert owned_by(child.pid, conn), "unexpected loopback peer"
                         assert len(trace) < len(script), ("unexpected connection", args, trace)
                         wanted, path, bearer, byte_range, response = script[len(trace)]
                         assert listener is wanted, (args, path)
+                        if path is None and response == b"":
+                            # TLS-3 checks the grant on an already connected socket.
+                            assert conn.recv(1) == b"", "ungranted TLS handshake"
+                            trace.append("no handshake")
+                            continue
+                        assert owned_by(child.pid, conn), "unexpected loopback peer"
                         try:
                             tls = peer.wrap_socket(conn, server_side=True)
                         except ssl.SSLError:
@@ -279,10 +285,14 @@ def online(driver, root, client, test):
 
         partial = work / "partial"
         if test is mirror:
-            stranger, _ = loopback(root)
+            stranger, ungranted = loopback(root)
             partial.write_bytes(PREFIX)
-            exchange(binary, work, stranger, (first, other),
-                     ["mirror", origin(first), str(len(BODY)), SHA],
+            args = ["mirror", origin(first), str(len(BODY)), SHA, f"{origin(first)}/{TAG}/{NAME}"]
+            (work / "ca.pem").write_bytes(ungranted)
+            run(args, [(first, None, False, None, b"")], "unavailable release route refused")
+            assert partial.read_bytes() == PREFIX
+            (work / "ca.pem").write_bytes(roots)
+            exchange(binary, work, stranger, (first, other), args,
                      [(first, None, False, None, None)],
                      "unavailable TLS verification or handshake failed")
             assert partial.read_bytes() == PREFIX
@@ -299,9 +309,14 @@ def redirects(run, partial, first, other):
     def check(expected, links):
         script = [(site, path, i == 0, None, response)
                   for i, (site, path, response) in enumerate(links)]
-        run(["request", url], script, expected)
+        run(["request", url, url], script, expected)
 
-    run(["request", url.replace("https:", "http:")], [], "invalid")
+    run(["request", url.replace("https:", "http:"), url], [], "invalid")
+    refused = "unavailable release route refused"
+    run(["request", url, origin(other) + "/start"], [], refused)
+    run(["request", url, url + "-stale"], [], refused)
+    for site in first, other:
+        check(refused, [(first, "/start", reply(302, b"", f"Location: {origin(site)}/denied"))])
     check("unavailable refused redirect outside HTTPS", [
         (first, "/start", reply(308, b"", f"Location: http://127.0.0.1:{other.getsockname()[1]}/end"))])
     check("unavailable invalid redirect", [
@@ -325,14 +340,14 @@ def mirror(run, partial, first, other):
     invalid = "integrity invalid partial response"
     chunked = "Transfer-Encoding: chunked"
 
-    def check(response, expected, before=PREFIX, *, base=url, unchanged=True):
+    def check(response, expected, before=PREFIX, *, base=url, authority=origin(first) + path, unchanged=True):
         if before is None:
             before = partial.read_bytes()
         else:
             partial.write_bytes(before)
         inode = partial.stat().st_ino
         script = [] if response is None else [(first, path, False, len(before), response)]
-        run(["mirror", base, str(size), SHA], script, expected)
+        run(["mirror", base, str(size), SHA, authority], script, expected)
         assert not partial.with_name("replacement").exists()
         if expected == "accepted":
             assert partial.read_bytes() == BODY
@@ -343,6 +358,8 @@ def mirror(run, partial, first, other):
         else:
             assert partial.stat().st_size <= size
 
+    for wrong in (origin(other) + path, origin(first) + path + ".stale"):
+        check(None, "unavailable release route refused", authority=wrong)
     check(None, "invalid", base=url.replace("https:", "http:"))
     check(None, "invalid", base=url + "%2e%2e/")
     check(reply(302, b"", f"Location: {origin(other)}/asset"), "unavailable release mirror refused redirect")
@@ -390,10 +407,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("driver", type=Path)
     parser.add_argument("case", choices=["retained", "directory", "redirects", "mirror"])
+    parser.add_argument("--runtime", type=Path, help="LLVM diagnostic runtime for source core and std")
     parser.add_argument("--network-client", type=Path, default=ROOT / "core/net_client")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        driver = args.driver.resolve(strict=True)
+        flags = ["--backend", "cranelift"]
+        if args.runtime:
+            flags = ["--backend", "llvm", "--runtime", args.runtime.resolve(strict=True),
+                     "--libraries", ROOT / "core", "--source-core", "--source-std"]
+        driver = args.driver.resolve(strict=True), flags
         if args.case == "retained":
             retained(driver, Path(tmp))
         elif args.case == "directory":
