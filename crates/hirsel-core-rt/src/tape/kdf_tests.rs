@@ -1,3 +1,5 @@
+#[path = "protected_record_tests.rs"]
+mod protected_tests;
 use super::*;
 use hirsel_core_net::{SecretGrant, SecretPolicy};
 use hirsel_rt_host::{
@@ -5,10 +7,7 @@ use hirsel_rt_host::{
     secret::{
         Granted, MAC_PROVIDER, Made, Origin, Secret, hirsel_core_secret_drop,
         hirsel_core_secret_hmac_sha256, hirsel_core_secret_seal,
-        kdf::{
-            hirsel_core_secret_derive_argon2id, hirsel_core_secret_derive_hkdf_sha256,
-            hirsel_core_secret_derive_hmac_sha256,
-        },
+        kdf::{hirsel_core_secret_derive_argon2id, hirsel_core_secret_derive_hmac_sha256},
         key::hirsel_core_secret_wrap,
         sink::MacTape,
     },
@@ -19,13 +18,8 @@ use hirsel_rt_kernel::steps::{
 
 const IKM: &[u8] = &[0x0b; 22];
 const PASSWORD: &[u8] = b"password";
-const SALT: &[u8] = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c";
-const INFO: &[u8] = b"\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9";
-const OKM_HEX: &str =
-    "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865";
 const ARGON_TAG_HEX: &str = "6d093c501fd5999645e0ea3bf620d7b8be7fd2db59c20d9fff9539da2bf57037";
-// Python hmac.digest with RFC 5869 A.1's OKM and the Argon2_id tag in libargon2 src/test.c.
-const HKDF_MAC: &str = "f24d157d396fd46cc712da839e284d3daddf384b77873b47c056c590c208f95a";
+// Python hmac.digest with the Argon2_id tag in libargon2 src/test.c.
 const ARGON_MAC: &str = "ded0fe8e0ae5d825ccb4f9278d7837ba650705bdd2b02d129c256f916b53b391";
 const CHARGE: u64 = 262_208;
 
@@ -110,17 +104,6 @@ fn kdf_grants_charge_before_issue_and_replay_without_keys() {
                         .unwrap()
                         .register(secret)
                 });
-                let hkdf = move |parent, len, uses| {
-                    hirsel_core_secret_derive_hkdf_sha256(
-                        context,
-                        parent,
-                        &view(SALT),
-                        &view(INFO),
-                        len,
-                        &view(uses),
-                        10,
-                    )
-                };
                 let argon = move |parent, uses| {
                     hirsel_core_secret_derive_argon2id(
                         context,
@@ -166,19 +149,14 @@ fn kdf_grants_charge_before_issue_and_replay_without_keys() {
                     b"wrap",
                     b"mtls_client_id(alpha.test)",
                 ] {
-                    assert_eq!(hkdf(ikm, 42, uses).error.tag, 1);
                     assert_eq!(argon(password, uses).error.tag, 1);
                     assert_eq!(hmac(ikm, uses).error.tag, 1);
                 }
                 let narrowed = hirsel_core_secret_seal(context, &view(b""), &view(b"mac"), 14);
                 assert_eq!(narrowed.error.tag, 0);
-                assert_eq!(hkdf(narrowed.value, 42, b"mac").error.tag, 1);
                 assert_eq!(argon(narrowed.value, b"mac").error.tag, 1);
                 assert_eq!(hmac(narrowed.value, b"mac").error.tag, 1);
                 hirsel_core_secret_drop(context, narrowed.value);
-                for len in [0, 8161] {
-                    assert_eq!(hkdf(ikm, len, b"mac").error.tag, 1);
-                }
 
                 (*context).limit_enter(0).unwrap();
                 let mut bound = hirsel_rt_kernel::steps::Slot::new();
@@ -198,9 +176,8 @@ fn kdf_grants_charge_before_issue_and_replay_without_keys() {
                 assert_eq!(counted.calls.get(), 0);
 
                 (*host_file::files(context)).secret_mac_tape = Some(tape.secret_mac());
-                let hkdf_child = hkdf(ikm, 42, b"mac");
-                assert_eq!(hkdf_child.error.tag, 0);
-                mac(hkdf_child.value, HKDF_MAC);
+                let child = hmac(ikm, b"mac");
+                assert_eq!(child.error.tag, 0);
 
                 let mut kek_bytes = [0x9c; 32];
                 let kek = hirsel_core_secret_seal(
@@ -218,7 +195,7 @@ fn kdf_grants_charge_before_issue_and_replay_without_keys() {
                     hirsel_core_secret_wrap(
                         context,
                         kek.value,
-                        hkdf_child.value,
+                        child.value,
                         &mut hirsel_rt_host::net::empty_buffer(),
                         15
                     )
@@ -227,7 +204,7 @@ fn kdf_grants_charge_before_issue_and_replay_without_keys() {
                     1
                 );
                 hirsel_core_secret_drop(context, kek.value);
-                hirsel_core_secret_drop(context, hkdf_child.value);
+                hirsel_core_secret_drop(context, child.value);
 
                 (*context).limit_enter(CHARGE).unwrap();
                 let mut bound = hirsel_rt_kernel::steps::Slot::new();
@@ -269,11 +246,6 @@ fn kdf_grants_charge_before_issue_and_replay_without_keys() {
             for (raw, hex, b64) in [
                 (IKM, "0b".repeat(22), "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCw=="),
                 (PASSWORD, "70617373776f7264".into(), "cGFzc3dvcmQ="),
-                (
-                    &unhex(OKM_HEX),
-                    OKM_HEX.into(),
-                    "PLJfJfqs1XqQQ09k0DYvKi0tCpDPGlpMXbAtVuzExb80AHII1biHGFhl",
-                ),
                 (
                     &unhex(ARGON_TAG_HEX),
                     ARGON_TAG_HEX.into(),

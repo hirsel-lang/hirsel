@@ -133,6 +133,7 @@ pub struct CheckProduct {
     pub foreign_inputs:
         BTreeMap<PackageId, BTreeMap<Vec<String>, hirsel_core_resolve::ForeignModuleCapture>>,
     pub foreign_headers: BTreeMap<DefPath, (DefPath, String)>,
+    pub protected_authority: Vec<String>,
     /// Each function of a module that a contained module's imports bind, with
     /// its import lanes or why it cannot be bound (FFI-11, FFI-12).
     pub contained_callbacks: BTreeMap<DefPath, Result<hirsel_core_front::CallbackLanes, String>>,
@@ -144,10 +145,8 @@ pub struct CheckProduct {
     pub tripwire_inventory: Arc<hirsel_core_ir::law::Tripwires>,
     pub fail_calls: Arc<BTreeMap<DefPath, Vec<(u32, u32)>>>,
     pub tripwires: Arc<std::sync::OnceLock<Result<Arc<hirsel_core_ir::law::Tripwires>, String>>>,
-    /// Closed `pub fn` and entry PACK-14/15 exports captured during check.
     pub pack_exports: BTreeMap<ExportSelection, PackExportDecl>,
     pub replay_adapters: BTreeMap<DefPath, PackExportDecl>,
-    /// DRV-4 launch thunks by thunk path, each rooted at its own body.
     pub launch_thunks: BTreeMap<DefPath, PackExportDecl>,
     pub startup_bodies: BTreeMap<hirsel_core_ir::Identity, PackExportDecl>,
     pub serving_selection: Option<crate::program_exports::PlaceSelection>,
@@ -659,6 +658,7 @@ impl Driver {
                 );
             }
             result.collect_foreign_headers(&p);
+            result.protected_authority = hirsel_core_front::authority_rows(&p);
             #[cfg(any(test, feature = "native-test-fixtures"))]
             if self.layers.law && !working_sets::probing() {
                 self.layers.tables = p.tables();

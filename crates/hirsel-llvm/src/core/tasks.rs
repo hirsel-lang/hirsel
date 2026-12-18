@@ -5,6 +5,7 @@ mod cross;
 mod held;
 mod host;
 mod layout;
+mod protected;
 use super::*;
 mod writers;
 const P: Ty = RAW_PTR;
@@ -106,6 +107,7 @@ impl FunctionEmitter<'_> {
                 | RtOp::ConnTryReceive { .. }
                 | RtOp::ConnReceiveUntil { .. }
                 | RtOp::Flow(_)
+                | RtOp::ProtectedInvoke { .. }
         ) {
             self.site_word()
         } else {
@@ -333,6 +335,7 @@ impl FunctionEmitter<'_> {
             RtOp::LaunchTarget { .. } => {
                 self.native_call(hirsel_core_launch_target, &[], &[ptr(CONTEXT), p(&args[0])])
             }
+            RtOp::ProtectedInvoke { inputs, .. } => self.protected_invoke(site, inputs, &args, at),
             RtOp::SecretShare => {
                 self.native_call(hirsel_core_secret_share, &[U], &[ptr(CONTEXT), u(&args[0])])
             }

@@ -5,6 +5,7 @@ pub mod incremental_link;
 pub mod link_closure;
 pub mod module_link;
 pub mod native_debug;
+pub mod protected;
 
 #[cfg(test)]
 hirsel_guard::install!();

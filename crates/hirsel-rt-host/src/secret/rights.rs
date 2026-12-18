@@ -484,6 +484,11 @@ fn read_descriptor(pipe: OwnedFd) -> io::Result<Vec<SecretRight>> {
 
 fn secret(right: SecretRight, ordinal: u64) -> io::Result<Secret> {
     let policy = SecretPolicy::parse(&right.policy).ok_or_else(refusal)?;
+    if (right.label >> 32) as u32 == ENTRY_SECRET {
+        return super::Granted::embedded_material(policy, ordinal, right.material)
+            .map(|grant| grant.secret)
+            .map_err(|_| refusal());
+    }
     if !policy.fits(right.material.len() as u64) {
         return Err(refusal());
     }

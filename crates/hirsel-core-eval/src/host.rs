@@ -81,13 +81,11 @@ impl Machine<'_> {
             HostOp::SecretDeriveHmac
             | HostOp::SecretDeriveDigest
             | HostOp::SecretDeriveBase64
-            | HostOp::SecretDeriveHkdf
             | HostOp::TlsDerive
             | HostOp::SecretDeriveArgon2id => {
                 return self.secret_derive(t, op, a);
             }
             op if op.is_secret_mac() => return self.secret_mac(t, op, a),
-            HostOp::MlKemDraw | HostOp::MlKemShared => return self.mlkem_host(t, op, a),
             HostOp::SecretTicketKey | HostOp::SecretTicketSeal | HostOp::SecretTicketOpen => {
                 return self.secret_ticket(t, op, a);
             }
@@ -227,7 +225,6 @@ impl Machine<'_> {
             | HostOp::SecretDeriveHmac
             | HostOp::SecretDeriveDigest
             | HostOp::SecretDeriveBase64
-            | HostOp::SecretDeriveHkdf
             | HostOp::TlsDerive
             | HostOp::SecretDeriveArgon2id
             | HostOp::SecretHmac
@@ -245,8 +242,6 @@ impl Machine<'_> {
             | HostOp::SecretAnswerServer
             | HostOp::SecretFinishClient
             | HostOp::ScheduleTls13Pq
-            | HostOp::MlKemDraw
-            | HostOp::MlKemShared
             | HostOp::SecretTicketKey
             | HostOp::SecretTicketSeal
             | HostOp::SecretTicketOpen
@@ -379,6 +374,10 @@ impl Machine<'_> {
                 }
                 vec![tag, 0, 0, 0]
             }
+            HostOp::CredBegin
+            | HostOp::CredCommit
+            | HostOp::CredReference
+            | HostOp::CredUseChecked => return Ok(vec![0, 1, 0, 0]),
             HostOp::CredFetch => unreachable!("a model world has no Cred"),
             HostOp::HubCall
             | HostOp::ChildCall

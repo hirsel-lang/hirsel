@@ -281,6 +281,7 @@ impl From<Vec<u8>> for ImageBytes {
 /// links into its session's scratch directory and keeps nothing past its
 /// request ([`LinkReuse`]).
 pub(crate) struct NativeImage {
+    pub(crate) protected: Option<crate::native::protected::Mapping>,
     pub(crate) private_variants: usize,
     pub(crate) bytes: ImageBytes,
     pub(crate) debug: Vec<u8>,
@@ -366,8 +367,12 @@ pub(crate) mod slots {
     pub(crate) fn load(cas: &Path, key: ContentHash) -> io::Result<Option<NativeImage>> {
         let _phase = crate::meter::trace::span("link slot probe");
         let path = slot(cas, key);
-        let Some((private_variants, image, debug)) = present(fs::read(path.join(RECORD)))?
-            .and_then(|bytes| crate::decode::<(usize, u64, u64)>(&bytes))
+        let Some((private_variants, image, debug, protected)) =
+            present(fs::read(path.join(RECORD)))?.and_then(|bytes| {
+                crate::decode::<(usize, u64, u64, Option<crate::native::protected::Mapping>)>(
+                    &bytes,
+                )
+            })
         else {
             return Ok(None);
         };
@@ -386,13 +391,16 @@ pub(crate) mod slots {
             return Ok(None);
         };
         touch(&path);
-        Ok(Some(NativeImage {
+        let image = NativeImage {
+            protected,
             bytes,
             debug,
             private_variants,
             assembly_digest: None,
             blobs: Some([image, detached]),
-        }))
+        };
+        image.verify_protected()?;
+        Ok(Some(image))
     }
 
     pub(crate) fn keep(
@@ -413,6 +421,7 @@ pub(crate) mod slots {
             image.private_variants,
             crate::store::checksum(&image.bytes),
             crate::store::checksum(&image.debug),
+            &image.protected,
         );
         for (name, bytes) in [
             (RECORD, &crate::encode(&record)?[..]),
@@ -564,6 +573,7 @@ impl NativeImage {
     fn share(&self) -> Self {
         Self {
             private_variants: self.private_variants,
+            protected: self.protected.clone(),
             bytes: self.bytes.clone(),
             debug: self.debug.clone(),
             assembly_digest: self.assembly_digest,
@@ -578,13 +588,22 @@ impl NativeImage {
             bytes,
             debug,
             private_variants,
+            protected: None,
             assembly_digest: None,
             blobs: None,
         }
     }
 
+    pub(crate) fn verify_protected(&self) -> io::Result<()> {
+        if let Some(mapping) = &self.protected {
+            mapping.verify(&self.bytes).map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
     pub fn deliver(&self, path: &Path) -> io::Result<Option<std::path::PathBuf>> {
         let _phase = crate::meter::trace::span("output delivery");
+        self.verify_protected()?;
         let [image, detached] = match &self.blobs {
             Some([image, detached]) => [Some(image), Some(detached)],
             None => [None, None],
@@ -593,6 +612,11 @@ impl NativeImage {
             .then(|| deliver(path, &self.bytes, &self.debug, detached))
             .transpose()?;
         crate::executable::deliver(path, &self.bytes, image)?;
+        if let Some(mapping) = &self.protected {
+            mapping
+                .verify(&ImageBytes::map(path)?)
+                .map_err(io::Error::other)?;
+        }
         Ok(debug)
     }
 }

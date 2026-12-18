@@ -78,6 +78,8 @@ fn credential_snapshots_require_a_replayable_source() {
     );
     assert_eq!(super::cred_snapshot(&grants.cred_grants[0]).unwrap(), fetch);
     assert!(capability_snapshot(GrantKind::Cred, fetch).is_ok());
+    let source = hirsel_core_net::CredGrant::parse("Cred:c=synthetic-v1").unwrap();
+    assert!(super::cred_snapshot(&source).is_err());
     assert!(header(intake).is_err());
     assert!(capability_snapshot(GrantKind::Cred, intake).is_err());
 }

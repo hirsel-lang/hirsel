@@ -1,5 +1,3 @@
-#[path = "secret_mlkem.rs"]
-mod mlkem;
 #[path = "secret_ticket.rs"]
 mod ticket;
 use super::*;
@@ -10,7 +8,7 @@ impl Machine<'_> {
         let Some(policy) = std::str::from_utf8(self.carrier_bytes(a[1]))
             .ok()
             .and_then(SecretPolicy::parse)
-            .filter(|policy| policy.fits(1024))
+            .filter(|policy| policy.grantable() && policy.fits(1024))
         else {
             return Ok(vec![0, 9, 1, 0]);
         };
@@ -34,7 +32,10 @@ impl Machine<'_> {
         };
         let (policy, len) = if op == HostOp::SecretSeal {
             let len = self.load(a[0] + 8, 8);
-            if policy.uses().permits(SecretUse::TLS_TICKET) || !policy.fits(len) {
+            if !policy.grantable()
+                || policy.uses().permits(SecretUse::TLS_TICKET)
+                || !policy.fits(len)
+            {
                 return vec![0, 1, 0, 0];
             }
             (policy, len)
@@ -108,6 +109,25 @@ impl Machine<'_> {
         charge: u64,
         opaque: bool,
     ) -> u64 {
+        self.store_typed(
+            policy,
+            bytes,
+            payer,
+            charge,
+            opaque,
+            hirsel_core_net::protected::Payload::Bytes,
+        )
+    }
+
+    pub(super) fn store_typed(
+        &mut self,
+        policy: SecretPolicy,
+        bytes: Zeroizing<Vec<u8>>,
+        payer: Limit,
+        charge: u64,
+        opaque: bool,
+        payload: hirsel_core_net::protected::Payload,
+    ) -> u64 {
         let seal = Arc::new(());
         self.host
             .world
@@ -124,7 +144,7 @@ impl Machine<'_> {
                 opaque,
                 import,
                 policy,
-                bytes: Arc::new(SecretBytes::new(bytes)),
+                bytes: Arc::new(SecretBytes::with_payload(bytes, payload)),
                 seal,
             },
             (payer, 0),

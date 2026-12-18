@@ -326,6 +326,9 @@ impl Machine<'_> {
                 vec![std::mem::take(&mut self.host.world.startup.scratch)]
             }
             RtOp::SecretShare => vec![self.secret_share(a[0])],
+            RtOp::ProtectedInvoke { inputs, random } => {
+                self.protected_invoke(t, inputs, random, a)?
+            }
             RtOp::DescribeEmit => {
                 if self.host.world.launch.as_ref().unwrap().is_describe() {
                     let (bytes, _, _, _) = self.carrier(a[0]);

@@ -4,6 +4,7 @@ pub use formals::Generic;
 pub(crate) use formals::formal_root;
 mod named_types;
 mod noalloc;
+pub(crate) mod secret;
 mod signatures;
 mod structure;
 mod visibility;
@@ -252,6 +253,7 @@ pub struct FnDecl {
     pub is_test: bool,
     pub codec_value: bool,
     pub private_kernel: bool,
+    pub secret_fn: bool,
     #[serde(default)]
     pub private_operands: bool,
     #[serde(default)]
@@ -292,6 +294,10 @@ pub(crate) enum Pending {
         params: Vec<u16>,
         site: Site,
         rule: &'static str,
+    },
+    SecretPayload {
+        ty: TyId,
+        site: Site,
     },
     NotScoped {
         ty: TyId,
@@ -416,6 +422,7 @@ impl Program<'_> {
                 let mut is_test = false;
                 let mut codec_value = false;
                 let mut private_kernel = false;
+                let mut secret_fn = false;
                 let mut validate = None;
                 let mut cold = false;
                 let mut opaque = false;
@@ -429,6 +436,7 @@ impl Program<'_> {
                     match n.kind {
                         NodeKind::Opaque => opaque = true,
                         NodeKind::Cold => cold = true,
+                        NodeKind::SecretFn => secret_fn = true,
                         NodeKind::Generics => generics = self.generics(at, c),
                         NodeKind::Bounds => {
                             declared |= self.declaration_bounds(at, c, compact.is_some());
@@ -501,6 +509,7 @@ impl Program<'_> {
                             is_test,
                             codec_value,
                             private_kernel,
+                            secret_fn,
                             private_operands: private_kernel,
                             cold,
                             path,
@@ -545,6 +554,7 @@ impl Program<'_> {
                         is_test: false,
                         codec_value: false,
                         private_kernel: false,
+                        secret_fn: false,
                         private_operands: false,
                         cold: false,
                         path: path.clone(),
@@ -664,6 +674,7 @@ impl Program<'_> {
             is_test: false,
             codec_value: false,
             private_kernel: false,
+            secret_fn: false,
             private_operands: false,
             cold: false,
             path,
@@ -1183,6 +1194,12 @@ impl Program<'_> {
                         }
                     }
                 }
+                Pending::SecretPayload { ty, site } => {
+                    if ty != ERROR && !self.secret_payload(&self.types, ty) {
+                        self.refusals
+                            .push(refusal("SECRET-1", site, secret::PAYLOAD));
+                    }
+                }
                 Pending::NotScoped { ty, site, element } => {
                     if crate::foreign::holds_raw_handle(&self.decls, &self.types, ty) {
                         self.refusals.push(refusal(
@@ -1552,50 +1569,6 @@ impl Program<'_> {
                 }
             }
             self.refusals.extend(out);
-        }
-    }
-
-    fn check_signatures(&mut self) {
-        for f in self.fns.base_len()..self.fns.len() {
-            let fd = &self.fns[f];
-            let params: Vec<u16> = fd.generics.iter().map(|g| g.bounds).collect();
-            if unrooted_region(&self.decls, &self.types, fd.result) {
-                self.refusals.push(refusal(
-                    "MEM-6",
-                    fd.result_site,
-                    "a stable result names its region",
-                ));
-            }
-            for p in &fd.params {
-                if p.mode == Mode::Mut
-                    && kind(&self.decls, &self.types, p.ty, &params) == Kind::Region
-                {
-                    self.refusals.push(
-                        refusal("MEM-5", p.site, "stable data cannot be mutated")
-                            .with_comparison("mut", "view"),
-                    );
-                }
-            }
-            if kind(&self.decls, &self.types, fd.result, &params) == Kind::Scoped
-                && {
-                    let item = self.item(fd.at);
-                    let result = item
-                        .tree
-                        .children(item.root)
-                        .iter()
-                        .copied()
-                        .find(|&c| item.tree.node(c).kind == NodeKind::ResultType)
-                        .unwrap();
-                    written_missing_anchor(self, fd.at, item.tree.children(result)[0])
-                }
-                && !matches!(self.types.kind(fd.result), TyKind::Error)
-            {
-                self.refusals.push(refusal(
-                    "OWN-20",
-                    fd.result_site,
-                    "a scoped result names its anchor",
-                ));
-            }
         }
     }
 }

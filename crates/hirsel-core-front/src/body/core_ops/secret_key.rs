@@ -54,9 +54,7 @@ impl Cx<'_, '_, '_> {
             | HostOp::SecretSignKeyFromSeed => {
                 vec![self.runtime_alg(f, 0, vals[0], n)?]
             }
-            HostOp::MlKemDraw
-            | HostOp::MlKemShared
-            | HostOp::SecretKeyShare
+            HostOp::SecretKeyShare
             | HostOp::SecretAgreementKey
             | HostOp::SecretTicketKey
             | HostOp::Hse1Seal => vec![first],
@@ -69,11 +67,10 @@ impl Cx<'_, '_, '_> {
             _ => vec![self.runtime_key(first, n)],
         };
         match op {
-            HostOp::MlKemShared | HostOp::SecretTicketKey => {}
+            HostOp::SecretTicketKey => {}
             HostOp::SecretOfferClient => operands.extend([vals[1]?, vals[2]?]),
             HostOp::SecretAnswerServer => operands.extend([vals[1]?, vals[2]?, vals[3]?]),
             HostOp::SecretFinishClient => operands.push(vals[1]?),
-            HostOp::MlKemDraw => operands.push(vals[1]?),
             HostOp::SecretTicketSeal => {
                 operands.extend([self.runtime_key(vals[1]?, n), vals[2]?, vals[3]?, vals[4]?])
             }
@@ -134,39 +131,11 @@ impl Cx<'_, '_, '_> {
                 }
             },
             |cx, to, ty| {
-                let Some(at) =
+                if let Some(at) =
                     cx.runtime_field(to, &[Step::CaseField { case: 1, field: 0 }], ty, n)
-                else {
-                    return;
-                };
-                let join = cx.new_block(&[]);
-                for case in 0..3 {
-                    let Some(this) = cx.runtime_compare(byte, error, case as u64 + 1, n) else {
-                        return;
-                    };
-                    let yes = cx.new_block(&[]);
-                    let no = cx.new_block(&[]);
-                    cx.runtime_branch(this, yes, no, n);
-                    cx.start(yes);
-                    cx.inst(Inst::SetCase { address: at, case }, n);
-                    cx.jump(join, &[], n);
-                    cx.start(no);
-                }
-                cx.inst(
-                    Inst::SetCase {
-                        address: at,
-                        case: 3,
-                    },
-                    n,
-                );
-                let capacity = cx.capacity_ty(n);
-                if let Some(field) =
-                    cx.runtime_field(at, &[Step::CaseField { case: 3, field: 0 }], capacity, n)
                 {
-                    cx.runtime_capacity(field, value, written, n);
+                    cx.runtime_key_error(at, error, value, written, n);
                 }
-                cx.jump(join, &[], n);
-                cx.start(join);
             },
         )
     }

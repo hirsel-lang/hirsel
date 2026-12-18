@@ -10,13 +10,13 @@ use hirsel_pkg::grant::kind as grant_kind;
 use std::path::Path;
 
 const IMPORT_VERDICTS: &str = r#"
-fn sealed(uses: String) -> Secret {
+fn sealed(uses: String) -> Secret[Bytes] {
     let mut raw: Bytes = list.with_capacity(16)
     for _ in 0u64..16u64 { list.push(mut raw, 42) }
     result.unwrap(secret.seal(take raw, uses))
 }
 
-fn helper(take alias: Secret) -> Result[schedule.Schedule, Exit] {
+fn helper(take alias: Secret[Bytes]) -> Result[schedule.Schedule, Exit] {
     let spent = result.unwrap(schedule.import_sframe(Aes128GcmSha256_128, take alias))
     drop(take spent)
     let duplicate = sealed("sframe_import(send,4,2)")

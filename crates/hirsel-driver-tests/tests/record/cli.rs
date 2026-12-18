@@ -147,7 +147,7 @@ fn unwrap_payload_provenance_on_both_engines_and_sealed_replay() {
         std::fs::read_to_string(law.libraries.join("core/tests/provide.hirsel")).unwrap();
     source.push_str(r#"
 @test
-fn unwrap_custody(host_key: Secret) -> Result[(), ()] {
+fn unwrap_custody(host_key: Secret[Bytes]) -> Result[(), ()] {
     assert(wrap_round_trip() && unwrap_tampered() && unwrap_widened_denied() && kek_without_wrap_denied())
     let known = kek(string.from("wrap"))
     let mut stored: Bytes = list.with_capacity(128)

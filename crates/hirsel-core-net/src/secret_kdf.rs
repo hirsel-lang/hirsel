@@ -30,9 +30,6 @@ pub enum Derivation {
         alg: DigestAlg,
         inner: Inner,
     },
-    Hkdf {
-        len: usize,
-    },
     Argon2id {
         len: usize,
         cost: [u32; 3],
@@ -44,11 +41,6 @@ pub enum Derivation {
         affixes: u64,
     },
 }
-
-/// The HKDF length floor of every child but a sealed nonce.
-const HKDF_FLOOR: usize = 16;
-/// The nonce length of every `AeadAlg`.
-const NONCE_LEN: usize = 12;
 
 /// The longest parent `derive_base64` encodes.
 pub const BASE64_PARENT_MAX: usize = 2048;
@@ -92,15 +84,6 @@ impl Derivation {
             Self::Tls13 { hash, step } => step.child(*hash, parent, requested),
             Self::Base64 { affixes } => parent.encoded(requested, *affixes),
             Self::Digest { .. } => parent.derived(SecretUse::DIGEST, requested),
-            // Only HKDF makes a sealed nonce, and only at exactly the
-            // algorithm's nonce length; every other child keeps the floor.
-            Self::Hkdf { len } => match SecretPolicy::parse(requested)? {
-                SecretPolicy::Nonce(alg) => (parent.uses().permits(SecretUse::KDF)
-                    && *len == NONCE_LEN)
-                    .then_some(SecretPolicy::Nonce(alg)),
-                _ if *len < HKDF_FLOOR => None,
-                _ => parent.derived(SecretUse::KDF, requested),
-            },
             _ => parent.derived(SecretUse::KDF, requested),
         }
     }
@@ -108,17 +91,6 @@ impl Derivation {
     pub fn base64(prefix_len: u64, suffix_len: u64) -> Option<Self> {
         let affixes = prefix_len.checked_add(suffix_len)?;
         (affixes <= BASE64_AFFIX_MAX as u64).then_some(Self::Base64 { affixes })
-    }
-
-    /// HKDF output of `n` bytes is a prefix of `n + 1`'s and the MAC sinks take any key
-    /// length, so a child shorter than 16 bytes would let a `kdf` holder guess a longer
-    /// child byte by byte through `mac` children. A sealed nonce is the one exception,
-    /// exactly 12 bytes (checked with the requested policy, in `child`): its use reaches
-    /// no sink but the AEAD nonce position (TLS-5, sealed nonces).
-    pub fn hkdf(len: u64) -> Option<Self> {
-        (NONCE_LEN as u64..=255 * 32)
-            .contains(&len)
-            .then_some(Self::Hkdf { len: len as usize })
     }
 
     pub fn argon2id(cost: [u32; 3], len: u64, salt_len: u64) -> Option<Self> {
@@ -143,7 +115,6 @@ impl Derivation {
                 DigestAlg::Md5 => (16, 0, 0),
                 DigestAlg::Sha256 => (32, 0, 0),
             },
-            Self::Hkdf { len } => (*len as u64, 0, 0),
             Self::Argon2id { len, plan, .. } => (*len as u64, plan.steps(), plan.memory_bytes()),
             Self::Base64 { .. } => (BASE64_CHILD_MAX as u64, 0, 0),
         }
@@ -172,18 +143,6 @@ impl Derivation {
                 parent,
                 info_or_data,
             )),
-            Self::Hkdf { len } => {
-                let mut out = Zeroizing::new(vec![0; len]);
-                tls_kdf::hkdf(
-                    TlsHash::Sha256,
-                    salt_or_prefix,
-                    parent,
-                    &[info_or_data],
-                    &mut out,
-                )
-                .expect("validated HKDF length");
-                Ok(out)
-            }
             Self::Argon2id { len, plan, .. } => {
                 if !argon2id::valid_input_lengths([
                     parent.len() as u64,

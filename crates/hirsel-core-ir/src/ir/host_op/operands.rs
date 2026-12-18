@@ -301,8 +301,6 @@ impl HostOp {
             HostOp::ScheduleTls13Pq => {
                 (vec![v(u64_), v(u64_), v(u64_), v(u64_), v(bytes)], outcome)
             }
-            HostOp::MlKemDraw => (vec![v(u64_), v(bytes)], outcome),
-            HostOp::MlKemShared => (vec![v(bytes)], outcome),
             HostOp::SecretTicketKey => (vec![v(u64_)], outcome),
             HostOp::SecretTicketSeal => (
                 vec![v(u64_), v(u64_), v(bytes), v(bytes), v(bytes)],
@@ -341,10 +339,6 @@ impl HostOp {
                 outcome,
             ),
             HostOp::TlsDerive => (vec![v(u64_), v(u64_), v(u64_), v(bytes), v(bytes)], outcome),
-            HostOp::SecretDeriveHkdf => (
-                vec![v(u64_), v(bytes), v(bytes), v(u64_), v(bytes)],
-                outcome,
-            ),
             HostOp::SecretDeriveArgon2id => (
                 vec![
                     v(u64_),
@@ -626,6 +620,39 @@ impl HostOp {
                 (vec![v(u64_), v(bytes), v(u8_), v(u64_), v(u64_)], outcome)
             }
             HostOp::DirRestrict => (vec![v(u64_), v(u8_)], outcome),
+            HostOp::CredBegin => (
+                vec![
+                    v(u64_),
+                    v(u64_),
+                    v(u64_),
+                    v(bytes),
+                    v(u8_),
+                    v(u64_),
+                    v(u64_),
+                ],
+                outcome,
+            ),
+            HostOp::CredCommit => (
+                vec![
+                    v(u64_),
+                    v(u64_),
+                    v(u64_),
+                    v(u64_),
+                    v(u64_),
+                    v(u8_),
+                    v(u64_),
+                    v(u64_),
+                ],
+                outcome,
+            ),
+            HostOp::CredReference => (
+                vec![v(u64_), v(u64_), v(u64_), v(u8_), v(u8_), v(u64_), v(u64_)],
+                outcome,
+            ),
+            HostOp::CredUseChecked => (
+                vec![v(u64_), v(u64_), v(u64_), v(u8_), v(u64_), v(u64_)],
+                outcome,
+            ),
             HostOp::Open => (vec![v(u64_), v(bytes), v(u8_)], outcome),
             HostOp::SleepUntil | HostOp::SleepUntilWall | HostOp::WaitUntil => {
                 (vec![v(u64_), v(u64_)], outcome)

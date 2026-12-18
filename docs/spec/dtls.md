@@ -107,7 +107,7 @@ pub fn read_transport_settings(input: Bytes, limits: std.data.Limits) -> Result[
 pub fn bind_transport(settings: TransportSettings, datagram: u64, receive_budget: u64) -> Result[
     Transport, TransportError] noalloc
 pub fn config_for(transport: Transport) -> Config
-pub fn identity(take key: Secret, take chain: List[Bytes], r: Random) -> Result[Identity, DtlsError]
+pub fn identity(take key: Secret[Bytes], take chain: List[Bytes], r: Random) -> Result[Identity, DtlsError]
 pub fn share_identity(i: Identity) -> Identity
 pub fn fingerprint(i: Identity, h: HashFunc) -> Fingerprint
 pub fn fingerprint_text(f: Fingerprint, mut out: Bytes) -> u64

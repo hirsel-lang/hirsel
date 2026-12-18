@@ -55,7 +55,7 @@ std.trace.log(mut lg, c, err, Info, telemetry.current(scope), "fetched", take fi
   likewise leave a prefix. Lines from one logger appear in call order. This module promises
   no order between tasks or between loggers, and no atomicity of a line against another
   task's writes.
-- **Secrets.** `Value` has no variant that holds a `Secret`, and program code never gets
+- **Secrets.** `Value` has no variant that holds a `Secret[T]`, and program code never gets
   a secret's bytes, so no log line can hold one. A program that wants to record
   that a credential was used logs `Str(secret.render(s))`, which is `[secret]`.
 

@@ -20,12 +20,13 @@ pub mod capture;
 pub mod hse1;
 pub mod import;
 mod import_state;
+pub mod intake;
 pub mod kdf;
 pub mod key;
 pub mod key_share;
 mod mac;
-mod mlkem;
-pub use mlkem::{hirsel_core_mlkem_draw, hirsel_core_mlkem_shared};
+pub mod protected;
+pub use protected::hirsel_core_protected_invoke;
 pub mod sink;
 pub use mac::*;
 pub mod redact;
@@ -320,6 +321,9 @@ impl Granted {
         index: u64,
         bytes: Arc<SecretBytes>,
     ) -> Result<Self, String> {
+        if !policy.grantable() {
+            return Err("SecretSource(invalid use)".into());
+        }
         if bytes.is_empty() {
             return Err("SecretSource(empty material)".into());
         }

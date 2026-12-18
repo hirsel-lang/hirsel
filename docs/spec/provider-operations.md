@@ -37,7 +37,7 @@ pub fn stream_op(c: Call[StreamOp]) -> StreamOp
 pub fn payload[Op](c: Call[Op], field: u64, mut out: Bytes)
 pub fn payload_prefix[Op](c: Call[Op], field: u64, max: u64, mut out: Bytes) -> u64
 pub fn fill[Op](mut s: Served[Op], mut c: Call[Op], b: Bytes) -> u64
-pub fn secret(c: Call[NetOp], i: u64) -> Secret
+pub fn secret(c: Call[NetOp], i: u64) -> Secret[Bytes]
 pub fn reply[Op](mut s: Served[Op], take c: Call[Op], take r: Reply[Op]) -> Result[(), Withdrawn]
 pub fn dir_reply(r: DirReply) -> Reply[DirOp]
 pub fn net_reply(r: NetReply) -> Reply[NetOp]
@@ -114,10 +114,10 @@ pub fn trigger(take t: StopTrigger)
   is no virtual `Stdin`; a model-world stream answers `false` and `None`.
 - **Net authority.** A `provide.net` `Net` permits every address, name and TLS name, and
   `net.narrow` narrows it. Its TLS handshakes are answered by its server, so it never
-  authorizes a granted `Secret` ([TLS-5](tls.md#tls-5-secrets)). `net.join` reunites a
+  authorizes a granted `Secret[Bytes]` ([TLS-5](tls.md#tls-5-secrets)). `net.join` reunites a
   virtual socket's halves in the caller and asks the server nothing
   ([NET-7](net.md#net-7-owned-connections)). `secret.scram_sha256` on a virtual TLS half
-  reaches its server only as `Send` calls, and only for a sealed `Secret`
+  reaches its server only as `Send` calls, and only for a sealed `Secret[Bytes]`
   ([TLS-6](tls.md#tls-6-scram-sha-256)).
 - **Cells.** `host.mono_ns`, `host.boot_ns`, `host.wall_ms`, `host.random` and `host.stopped` on a cell's
   capability answer at issue from the cell, never switch task and never allocate.

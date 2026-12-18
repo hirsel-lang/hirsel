@@ -646,6 +646,7 @@ tags!(RtOp {
     199 => StagedBindings { output },
     200 => InstanceDrop,
     201 => GuestMemory(part0),
+    202 => ProtectedInvoke { inputs, random },
 });
 
 tags!(Wait {
@@ -785,7 +786,6 @@ tags!(wide HostOp {
     126 => Mkstemp,
     127 => SecretAeadSeal,
     128 => SecretAeadOpen,
-    129 => SecretDeriveHkdf,
     130 => SecretDeriveArgon2id,
     131 => ZeroExtension,
     132 => SecretHmacSha384,
@@ -907,8 +907,6 @@ tags!(wide HostOp {
     248 => Hse1Seal,
     249 => Hse1SealChunk,
     250 => PlacesScope,
-    251 => MlKemDraw,
-    252 => MlKemShared,
     253 => HubCall,
     254 => ChildCall,
     255 => SecretAgreeWith,
@@ -922,6 +920,10 @@ tags!(wide HostOp {
     263 => CreateExecutable,
     264 => CreateLink,
     265 => DirRestrict,
+    266 => CredBegin,
+    267 => CredCommit,
+    268 => CredReference,
+    269 => CredUseChecked,
 });
 
 tags!(RaiseCause {

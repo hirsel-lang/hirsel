@@ -7,6 +7,9 @@ impl RtOp {
         recipes: &[hirsel_core_layout::RecipeRow],
         sig: &Signature,
     ) -> bool {
+        if matches!(self, RtOp::ProtectedInvoke { inputs: 5.., .. }) {
+            return false;
+        }
         if let RtOp::BuildStream { callback, output } = self {
             if writer_build(module, recipes, callback, output).is_none()
                 || sig.dest != Some(output)
@@ -549,6 +552,23 @@ fn check_rt_ty(
                         Carried::Nothing => vec![],
                     };
                     rest == expected_x.as_slice()
+                }
+                RtPtr::ProtectedRow { inputs, random } => {
+                    let Pointee::Static(data) = pt else {
+                        return false;
+                    };
+                    matches!(module.statics.get(data.index()), Some(crate::Static::Bytes { align: 8 | 4096, bytes })
+                        if crate::wf::protected::row(bytes, inputs, random))
+                }
+                RtPtr::ProtectedKernel(inputs) => {
+                    matches!(pt, Pointee::Function(id) if module.signatures.get(id.index()).is_some_and(|sig| {
+                        let n = sig.params.len();
+                        n == usize::from(inputs.max(1)) + 5 && sig.dest.is_none() && sig.results.is_empty()
+                            && !sig.never && sig.anchors.is_empty() && sig.params.iter().enumerate().all(|(i,param)| {
+                                matches!(param, Param::Address { place: PlaceTy::Declared(t), loan }
+                                    if *loan == if i+2 >= n {Loan::Mut} else {Loan::View} && is_byte_carrier_row(module,*t))
+                            })
+                    }))
                 }
                 RtPtr::StaticBytes => matches!(pt, Pointee::Static(_)),
                 RtPtr::ByteStorage => matches!(

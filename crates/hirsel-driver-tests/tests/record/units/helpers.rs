@@ -446,8 +446,8 @@ fn u5_items_replay_from_their_takes() {
 }
 
 const U5_SECRETS: &str = r#"
-fn bounce(take k: Secret) -> Secret waits {
-    let (c, i): (Client[Secret], Inbox[Secret]) = result.unwrap(conn.new(1, bytes 0))
+fn bounce(take k: Secret[Bytes]) -> Secret[Bytes] waits {
+    let (c, i): (Client[Secret[Bytes]], Inbox[Secret[Bytes]]) = result.unwrap(conn.new(1, bytes 0))
     result.unwrap(conn.send(c, take k))
     result.unwrap(conn.receive(i))
 }
@@ -456,7 +456,7 @@ pub fn main(tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
     let mut b: Bytes = list.with_capacity(1)
     list.push(mut b, 5)
     let s = result.unwrap(secret.seal(take b, "mac"))
-    let (c, i): (Client[Secret], Inbox[Secret]) = result.unwrap(conn.new(1, bytes 0))
+    let (c, i): (Client[Secret[Bytes]], Inbox[Secret[Bytes]]) = result.unwrap(conn.new(1, bytes 0))
     result.unwrap(conn.send(c, take s))
     let k = result.unwrap(conn.receive(i))
     let h = result.unwrap(task.spawn_unit(tasks, bytes 65536, take k, bounce))

@@ -906,6 +906,9 @@ mod posted_register;
 #[path = "support/helper_proofs.rs"]
 mod helper_proofs;
 
+#[path = "support/protected_authority.rs"]
+mod protected_authority;
+
 #[test]
 fn fixed_byte_keys_compare_without_unmetered_loops() {
     for n in [0, 1, 2, 3, 7, 8, 9, 31, 32, 33, 64, 256] {

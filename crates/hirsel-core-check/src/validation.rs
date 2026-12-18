@@ -645,7 +645,8 @@ fn refused_operation(op: RtOp, allow_scopes: bool) -> Option<&'static str> {
         | RtOp::Widen
         | RtOp::CodeLoad
         | RtOp::CodeSlotNew
-        | RtOp::SecretShare => "a granted authority",
+        | RtOp::SecretShare
+        | RtOp::ProtectedInvoke { .. } => "a granted authority",
         RtOp::CheckCancel
         | RtOp::ChannelNew { .. }
         | RtOp::ChannelDepth

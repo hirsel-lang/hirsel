@@ -365,7 +365,21 @@ pub(super) fn crypto(name: &str) -> Option<RtOp> {
         "crc32c" => RtOp::Crc32c,
         "crc64nvme" => RtOp::Crc64Nvme,
         "xxh3_blocks" => RtOp::Xxh3Blocks,
-        _ => return None,
+        _ => {
+            let suffix = name.strip_prefix("protected_invoke_")?;
+            let inputs = suffix
+                .strip_suffix("_random")
+                .unwrap_or(suffix)
+                .parse::<u8>()
+                .ok()?;
+            if inputs > 4 {
+                return None;
+            }
+            RtOp::ProtectedInvoke {
+                inputs,
+                random: suffix.ends_with("_random"),
+            }
+        }
     })
 }
 
@@ -654,6 +668,10 @@ pub fn rt(op: RtOp) -> String {
         RtOp::LifecycleSession => "rt.lifecycle_session".into(),
         RtOp::StartupScratch => "rt.startup_scratch".into(),
         RtOp::SecretShare => "rt.secret_share".into(),
+        RtOp::ProtectedInvoke { inputs, random } => format!(
+            "rt.protected_invoke_{inputs}{}",
+            if random { "_random" } else { "" }
+        ),
         RtOp::ClassInstallReply => "rt.class_install_reply".into(),
         RtOp::PrepareFields { view } => format!("rt.prepare_fields[t{}]", view.0),
         RtOp::ClassInstallFields { view } => format!("rt.class_install_fields[t{}]", view.0),

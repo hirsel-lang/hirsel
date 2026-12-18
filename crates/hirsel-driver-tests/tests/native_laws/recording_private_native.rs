@@ -1,13 +1,13 @@
 const U5_WORKERS: &str = r#"
-fn inner(take k: (Secret, secret.KeyShare)) -> (Secret, secret.KeyShare) waits {
-    let (c, i): (Client[(Secret, secret.KeyShare)], Inbox[(Secret, secret.KeyShare)]) = result.unwrap(conn.new(1, bytes 0))
+fn inner(take k: (Secret[Bytes], secret.KeyShare)) -> (Secret[Bytes], secret.KeyShare) waits {
+    let (c, i): (Client[(Secret[Bytes], secret.KeyShare)], Inbox[(Secret[Bytes], secret.KeyShare)]) = result.unwrap(conn.new(1, bytes 0))
     result.unwrap(conn.send(c, take k))
     result.unwrap(conn.receive(i))
 }
 
-fn outer(take input: (Tasks, (Secret, secret.KeyShare))) -> (Secret, secret.KeyShare) waits {
+fn outer(take input: (Tasks, (Secret[Bytes], secret.KeyShare))) -> (Secret[Bytes], secret.KeyShare) waits {
     let (take tasks, take k) = take input
-    let (c, i): (Client[(Secret, secret.KeyShare)], Inbox[(Secret, secret.KeyShare)]) = result.unwrap(conn.new(1, bytes 0))
+    let (c, i): (Client[(Secret[Bytes], secret.KeyShare)], Inbox[(Secret[Bytes], secret.KeyShare)]) = result.unwrap(conn.new(1, bytes 0))
     result.unwrap(conn.send(c, take k))
     let held = result.unwrap(conn.receive(i))
     let h = result.unwrap(task.spawn_unit(tasks, bytes 65536, take held, inner))
@@ -22,7 +22,7 @@ pub fn main(tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
     let share = result.unwrap(secret.key_share(provide.random(11), X25519, mut point))
     let h = result.unwrap(task.spawn_unit(tasks, bytes 262144, (tasks, (take s, take share)), outer))
     let back = result.unwrap(task.join(take h))
-    let (c, i): (Client[(Secret, secret.KeyShare)], Inbox[(Secret, secret.KeyShare)]) = result.unwrap(conn.new(1, bytes 0))
+    let (c, i): (Client[(Secret[Bytes], secret.KeyShare)], Inbox[(Secret[Bytes], secret.KeyShare)]) = result.unwrap(conn.new(1, bytes 0))
     result.unwrap(conn.send(c, take back))
     let (take kept, take last) = result.unwrap(conn.receive(i))
     let profile: schedule.Profile13 = Quic(Aes128GcmSha256)

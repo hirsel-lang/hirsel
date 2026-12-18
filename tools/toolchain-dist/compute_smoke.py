@@ -48,7 +48,7 @@ pub fn refused_wait() -> u64 waits {
     let _ = clock.idle(mut hand)
     1
 }
-pub fn traffic_input(take secret: Secret) -> Result[schedule.Schedule, (schedule.ScheduleError, Option[Secret])] {
+pub fn traffic_input(take secret: Secret[Bytes]) -> Result[schedule.Schedule, (schedule.ScheduleError, Option[Secret[Bytes]])] {
     schedule.import_traffic(Tls13(Aes128GcmSha256), take secret)
 }
 pub fn sealer_input(sealer: packet.Sealer) -> u64 { 0 }

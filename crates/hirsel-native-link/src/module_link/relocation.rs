@@ -217,7 +217,11 @@ pub(super) fn resolve_relocation_with(
     };
     let takes_address = match arch {
         Arch::X86_64 => relocation.rip_load() && matches!(target, Target::Place(..)),
-        Arch::Aarch64 => false,
+        Arch::Aarch64 => {
+            headers.get(part.0).fixed_component
+                && matches!(kind, Use::Pointer | Use::PointerLow)
+                && matches!(target, Target::Place(..))
+        }
     };
     Ok(Reference {
         part,
@@ -252,6 +256,30 @@ impl Placement {
             .ok_or("a reference into a section the image does not hold")?;
         let at = section_start + site;
         let field = site as usize;
+        // A fixed component cannot carry an absolute GOT slot. At the
+        // original GOT relocations, link ADRP/LDR as a local ADRP/ADD.
+        let kind = match arch {
+            Arch::X86_64 => kind,
+            Arch::Aarch64 if takes_address => {
+                if addend != 0 {
+                    return refuse("a protected GOT reference with an addend");
+                }
+                if kind == Use::Pointer {
+                    Use::Direct(Kind::PageData)
+                } else {
+                    let bytes: &mut [u8; 4] =
+                        (&mut out.bytes[field..field + 4]).try_into().unwrap();
+                    let word = u32::from_le_bytes(*bytes);
+                    Form::SlotLoad.check(word, at)?;
+                    if word & 31 == 31 || (word >> 5) & 31 == 31 {
+                        return refuse("a protected GOT load with a special register");
+                    }
+                    *bytes = (0x9100_0000 | (word & 0x3ff)).to_le_bytes();
+                    Use::Direct(Kind::Low12AddData)
+                }
+            }
+            Arch::Aarch64 => kind,
+        };
         match (kind, target) {
             (Use::Word, Target::Import(import)) if subtract.is_none() => {
                 out.words.push(hirsel_mod::slab::Word {

@@ -35,11 +35,14 @@ fn fixed_class_projects_the_verified_secret_slots() {
             .secret_grants
             .push(hirsel_core_net::SecretGrant::new(name, "sealed:churn_pin", "mac").unwrap());
     }
-    let source = "pub fn main(pin: Secret, spare: Secret) -> Result[(), Exit] { Ok(()) }";
+    let source =
+        "pub fn main(pin: Secret[Bytes], spare: Secret[Bytes]) -> Result[(), Exit] { Ok(()) }";
     let inputs = hirsel_driver_fixtures::native_source_inputs(source, &work);
     let core = work.join("core.hirsel");
     let mut declarations = fs::read_to_string(&core).unwrap();
-    declarations.push_str("pub opaque resource type Secret\n");
+    declarations.push_str(
+        "pub opaque type List[T]\npub type Bytes = List[u8]\npub opaque resource type Secret[T]\n",
+    );
     fs::write(core, declarations).unwrap();
     let mut driver = Driver::new(compiler);
     let checked = driver

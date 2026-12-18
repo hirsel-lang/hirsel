@@ -44,15 +44,20 @@ use zeroize::Zeroizing;
 
 #[unsafe(no_mangle)]
 pub static hirsel_embed_secret_ops: EmbedSecretOps = EmbedSecretOps {
-    valid_policy: |policy| SecretPolicy::parse(policy).is_some(),
+    valid_policy: |policy| SecretPolicy::parse(policy).is_some_and(|p| p.grantable()),
     material: |index, uses, material| {
-        let policy = SecretPolicy::parse(uses).ok_or("SecretSource(invalid use policy)")?;
+        let policy = SecretPolicy::parse(uses)
+            .filter(SecretPolicy::grantable)
+            .ok_or("SecretSource(invalid use policy)")?;
         let bytes = Zeroizing::new(copy(material)?);
         Ok(Granted::embedded_material(policy, index as u64, bytes)?)
     },
     file: |index, source, budget| {
         use std::io::Read;
         let refusal = || format!("SecretSource({})", source.param);
+        let policy = SecretPolicy::parse(&source.policy)
+            .filter(SecretPolicy::grantable)
+            .ok_or_else(refusal)?;
         let (mut file, chain) = hirsel_rt_host::os::directory_grant::pin_secret_file(&source.path)
             .map_err(|_| refusal())?;
         let len = file.metadata().map_err(|_| refusal())?.len();
@@ -75,7 +80,6 @@ pub static hirsel_embed_secret_ops: EmbedSecretOps = EmbedSecretOps {
         {
             return Err(refusal().into());
         }
-        let policy = SecretPolicy::parse(&source.policy).ok_or_else(refusal)?;
         let grant = Granted::embedded_material(policy, index as u64, bytes)?;
         Ok((grant, chain))
     },

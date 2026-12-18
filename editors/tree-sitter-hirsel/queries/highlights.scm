@@ -7,6 +7,7 @@
   "pkg"
   "opaque"
   "cold"
+  "secret"
   "resource"
   "scoped"
   "region"

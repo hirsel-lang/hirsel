@@ -464,6 +464,7 @@ pub mod packet_sframe;
 pub mod random_stream;
 pub mod secret_aead;
 mod secret_grant;
+pub use secret_grant::protected;
 pub mod secret_kdf;
 pub mod secret_redact;
 pub mod secret_rights;

@@ -50,6 +50,7 @@ mod launch;
 mod map;
 mod media;
 mod port_slots;
+pub mod protected;
 mod provide;
 mod pure;
 mod scram;
@@ -164,6 +165,8 @@ pub struct Checked {
     pub calls: BTreeMap<CallKey, u64>,
     pub task_stack_peak: usize,
     pub task_call_depth: usize,
+    /// Protected private loans, entropy draws, commits and frame erasures.
+    pub protected: [u64; 4],
     #[cfg(feature = "map-observation")]
     pub maps: Option<MapObservation>,
 }

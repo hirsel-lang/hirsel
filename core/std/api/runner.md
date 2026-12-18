@@ -117,7 +117,7 @@ gets `call`'s `G` only for the granted entries
 `call.entries` lists (by path and argument schema, built with `triggers.granted` and
 `triggers.allow`). Any other wire call to a granted entry is `Refused(NotAllowed)`
 before any mint. A keyed HTTP claim gets `claim`'s `G`. Give each mint its own seed:
-duplicate a `Sender` with `channel.sender` and a `Secret` with `secret.share`. A
+duplicate a `Sender` with `channel.sender` and a `Secret[T]` with `secret.share`. A
 listed granted trigger entry with no `attempt` mint refuses the open
 (`TriggerNoGrant`), as does a `call` list element that names no registered granted
 entry (`CallNotGranted`) and a keyed binding with no `claim` mint (`KeyedNoGrant`).

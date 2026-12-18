@@ -22,7 +22,7 @@ for example by signing a probe or sending a signed request. Parsing is not a pro
 `ProofError` is `Refused(reason)` or `TimedOut`.
 
 `admit` returns the material rather than publishing it, because a `Latest` cannot hold a
-`Secret`. Each owner installs what it returns:
+`Secret[Bytes]`. Each owner installs what it returns:
 
 | owner | proof | installs with |
 |---|---|---|

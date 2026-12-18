@@ -13,7 +13,7 @@ import sys
 
 CORE = 'core/core'
 NAMES = 'compiler/hirsel-compiler/check_core.hirsel'
-ITEM = re.compile(r'^(?:(?:pub|pkg|opaque|scoped|cold|resource)\s+)*(?:fn|type|const)\s+([A-Za-z_][A-Za-z0-9_]*)')
+ITEM = re.compile(r'^(?:(?:pub|pkg|opaque|scoped|cold|secret|resource)\s+)*(?:fn|type|const)\s+([A-Za-z_][A-Za-z0-9_]*)')
 GROUP = re.compile(r"^([ \t]*)b'([a-z])' => \{(.*?)^\1\}", re.M | re.S)
 LIST = re.compile(r'if module == b"([a-z0-9_]+)" \{\s*return "([^"]*)"')
 

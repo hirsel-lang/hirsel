@@ -947,7 +947,7 @@ take more than one state, or there is no target, the state rests on which target
 module imports, and both commands refuse rather than read `mut s: S` as a loan.
 
 **What containment promises.** A contained module runs in the program's process, beside its
-secrets (`Secret`, TLS keys). Containment promises that the module reads and writes only its
+secrets (`Secret[T]`, TLS keys). Containment promises that the module reads and writes only its
 own linear memory and its loans. Its only host operations are the checked imports of FFI-12.
 Containment does not promise that the module cannot learn anything through timing: the guest has no clock, no threads and no
 shared memory, so it has no timer of its own, and Cranelift's heap Spectre mitigations stay on

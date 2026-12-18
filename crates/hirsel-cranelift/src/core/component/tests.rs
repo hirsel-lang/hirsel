@@ -63,6 +63,7 @@ fn release_entry_refuses_a_substitute_root_or_target_before_codegen() {
             Component {
                 root: FuncId(0),
                 entry: ZSTD,
+                protected: false,
             },
         )
         .unwrap_err();

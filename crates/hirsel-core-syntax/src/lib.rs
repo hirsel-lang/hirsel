@@ -228,6 +228,7 @@ pub enum NodeKind {
     BoundAlias,
     BoundAliasUse,
     RecordMoveUpdate,
+    SecretFn,
 }
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Node {

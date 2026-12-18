@@ -497,3 +497,52 @@ fn aarch64_branch26_patches_only_b_or_bl_within_its_signed_reach() {
         );
     }
 }
+
+#[test]
+fn fixed_component_forms_the_local_address_without_a_pointer_slot() {
+    let mut obj = Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
+    let code = words(&[0x9000_0004, 0xf940_0083, 0xd65f_03c0]);
+    let text = section(&mut obj, ".text", SectionKind::Text, &code, 4);
+    symbol(&mut obj, ENTRY, Some((text, code.len() as u64)), true);
+    let data = section(
+        &mut obj,
+        ".rodata",
+        SectionKind::ReadOnlyData,
+        &[0x51; 8],
+        8,
+    );
+    let k = symbol(&mut obj, "literal", Some((data, 8)), false);
+    relocate(&mut obj, text, 0, k, elf::R_AARCH64_ADR_GOT_PAGE, 0);
+    relocate(&mut obj, text, 4, k, elf::R_AARCH64_LD64_GOT_LO12_NC, 0);
+    let header = Header {
+        target: Target::Aarch64Linux,
+        ..header()
+    };
+    let mut unit = link_component(
+        header,
+        &obj.write().unwrap(),
+        root().into_iter().next().unwrap(),
+    )
+    .unwrap();
+    assert!(unit.data_fixups.is_empty());
+    let mut data = vec![0; hirsel_mod::SLOTS];
+    data.extend_from_slice(&unit.data);
+    let start = unit.entries[0].text as u64;
+    let data_at = unit.text.len().next_multiple_of(4096) as u64;
+    hirsel_mod::fixup::apply(
+        Arch::Aarch64,
+        (&mut unit.text, 0),
+        (&mut data, data_at),
+        unit.text_fixups.into_iter(),
+        std::iter::empty(),
+    )
+    .unwrap();
+    let adrp = word(&unit.text, start);
+    let low = word(&unit.text, start + 4);
+    assert_eq!(low & 0xffc0_03ff, 0x9100_0083);
+    for base in [0x1000, 0x4030_0000] {
+        let addr = paired(base + start, adrp, low, 0);
+        let offset = (addr - base - data_at) as usize;
+        assert_eq!(&data[offset..offset + 8], &[0x51; 8]);
+    }
+}

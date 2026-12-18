@@ -34,12 +34,41 @@ pub(super) fn link_objects(
     let objects = ObjectProduct::link_inputs(objects);
     let objects = objects.as_slice();
     let store = Store::cas(&options.cas)?;
+    let mut protected = if hirsel_core_front::protected::qualification::RECEIPTS.is_empty() {
+        None
+    } else {
+        let target = hirsel_core_layout::Target::from_triple(&options.target)
+            .ok_or_else(|| NativeStop::Link("missing protected target".into()))?;
+        let inputs = objects.iter().collect::<Vec<_>>();
+        let members = match link_input::object_members(&inputs, &mut counters)? {
+            Ok(members) => members,
+            Err(refused) => {
+                return Ok(Linked::Damaged(
+                    refused,
+                    objects.iter().filter(|o| o.compiled).count(),
+                    counters,
+                ));
+            }
+        };
+        let names = super::protected::required(&members, target).map_err(NativeStop::Link)?;
+        if !names.is_empty() && options.output_kind != OutputKind::Executable {
+            return Err(NativeStop::Link(format!(
+                "{} {:?} requires verification of a final protected executable mapping",
+                target.triple(),
+                options.output_kind
+            )));
+        }
+        super::protected::Mapping::new(options, names)?
+    };
     let expected_link = recipe.identity;
     let assembling = assembly.is_some();
     let recapture = || link::recapture_checked(options, expected_link, closed_image, assembling);
     // A development slab script depends on its host. A recipe assembly
     // carries its runtime and launches from its retained executable alone.
-    let slab = match !assembling && slab::runs(options, entry_plan, link_archives) {
+    let slab = match protected.is_none()
+        && !assembling
+        && slab::runs(options, entry_plan, link_archives)
+    {
         true => match slab::host(&store, options, toolchain, &recipe) {
             Err(_) if !crate::tool_inputs::missing_recipe_inputs(&recipe).is_empty() => {
                 slab::host(&store, options, toolchain, &recapture()?)?
@@ -49,7 +78,8 @@ pub(super) fn link_objects(
         false => None,
     };
     // The executable key includes the mode-specific lld options.
-    let atom_executable = options.backend == Backend::Cranelift
+    let atom_executable = protected.is_none()
+        && options.backend == Backend::Cranelift
         && !options.codegen.optimized()
         && !options.debug_lines
         && options.output_kind == OutputKind::Executable
@@ -141,6 +171,10 @@ pub(super) fn link_objects(
     };
     let cached = cached.or_else(|| reuse.and_then(|(reuse, _)| reuse.take(slot_key)));
     let (binary, linked) = if let Some(binary) = cached {
+        if !super::protected::Mapping::matches_inputs(binary.protected.as_ref(), protected.as_ref())
+        {
+            return Err(NativeStop::Link("wrong protected link slot".into()));
+        }
         counters = counters.image_hit(standalone);
         (binary, false)
     } else if let Some(prefix) = &slab {
@@ -165,6 +199,8 @@ pub(super) fn link_objects(
         };
         let private_variants = objects.iter().map(|o| o.private_variants).sum();
         let mut binary = NativeImage::new(script.into(), Vec::new(), private_variants);
+        binary.protected = protected;
+        binary.verify_protected()?;
         slots::keep(link_store, slot_key, &mut binary)?;
         if let Some((reuse, reuses)) = reuse {
             reuse.keep(slot_key, &binary, reuses);
@@ -254,6 +290,7 @@ pub(super) fn link_objects(
             }
             Err(refused) => return Ok(Linked::Damaged(refused, compiled, counters)),
         };
+        let required = super::protected::required(&members, target).map_err(NativeStop::Link)?;
         let mut inputs = vec![entry.clone()];
         let keys: Vec<_> = unit
             .iter()
@@ -422,6 +459,15 @@ pub(super) fn link_objects(
             probe.sample("link-done", 0, bytes.len() as u64);
         }
         crate::native_entry::check_linked_sites(&bytes).map_err(NativeStop::Link)?;
+        if super::protected::Mapping::new(options, required)? != protected {
+            return Err(NativeStop::Link(
+                "protected inputs changed during prelink".into(),
+            ));
+        }
+        if let Some(mapping) = &mut protected {
+            mapping.resolve(&bytes).map_err(NativeStop::Link)?;
+            mapping.verify(&bytes).map_err(NativeStop::Link)?;
+        }
         let rows = match rows.take() {
             Some(rows) => rows,
             None => match link::load_debug_rows(objects)? {
@@ -446,6 +492,8 @@ pub(super) fn link_objects(
             entry_plan.remarks,
             private_variants,
         )?;
+        binary.protected = protected;
+        binary.verify_protected()?;
         if let Some(probe) = &memory {
             probe.sample("link-slot-keep", 0, binary.bytes.len() as u64);
         }
@@ -455,6 +503,19 @@ pub(super) fn link_objects(
         }
         (binary, true)
     };
+    if linked
+        && let Some(store) = link_store
+        && binary.protected.is_some()
+    {
+        let published = slots::load(store.root(), slot_key)?
+            .ok_or_else(|| NativeStop::Link("missing protected link slot".into()))?;
+
+        if published.protected != binary.protected || *published.bytes != *binary.bytes {
+            return Err(NativeStop::Link(
+                "protected slot changed during publication".into(),
+            ));
+        }
+    }
     // The reach record names the link key; an output failure leaves both reusable.
     match record(link_key)? {
         0 => {}

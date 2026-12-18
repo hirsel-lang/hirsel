@@ -3,6 +3,7 @@
 //! streaming codec reply without linking the guest runtime.
 use super::*;
 mod limits;
+mod protected;
 mod release_zstd;
 pub(super) mod window;
 mod work;
@@ -53,6 +54,7 @@ thread_local! {
 /// One closed component row: the joined module's root and the one global the
 /// object defines.
 pub struct Component {
+    pub protected: bool,
     pub root: c::FuncId,
     pub entry: &'static str,
 }
@@ -247,7 +249,11 @@ pub(super) fn define(
     if tables.release_zstd {
         return release_zstd::entry(object, tables, component, observer, scratch);
     }
-    entry(object, tables, component, observer, scratch)
+    if component.protected {
+        protected::emit(object, tables, component, observer, scratch)
+    } else {
+        entry(object, tables, component, observer, scratch)
+    }
 }
 
 /// The most buffers a release suspends at once; a cycle or a counted edge

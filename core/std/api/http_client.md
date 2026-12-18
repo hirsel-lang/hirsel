@@ -6,13 +6,13 @@
 target is an origin-form path and optional query, or `*` for OPTIONS.
 Each `Header(name, value)` has a token name. Use `Public(bytes)` for an
 ordinary field and `Protected(prefix, credential)` for a field ending in a
-`Secret`. For example, the public prefix for bearer authorization is
+`Secret[Bytes]`. For example, the public prefix for bearer authorization is
 `string.as_bytes("Bearer ")`. The credential's source must supply bytes
 suitable for an HTTP field value. The connection writes Host from its
 explicit authority, including a port when supplied. The body mode is
 `Fixed(length)`, `Chunked`, `ChunkedTrailers(plan)` or `Segments(list)`, a whole body given with the
 request. A `Segment` is `Plain(bytes)` or `Sealed(credential, coding)`, whose
-`Secret` the runtime writes `Raw` or `Form`-urlencoded. An OAuth refresh body is
+`Secret[Bytes]` the runtime writes `Raw` or `Form`-urlencoded. An OAuth refresh body is
 `Segments([Plain("grant_type=refresh_token&refresh_token="), Sealed(token, Form)])`
 with a `Content-Type: application/x-www-form-urlencoded` field
 ([client request bodies](../../../docs/spec/http.md#http-17-client-request-bodies)). The writer owns the
@@ -194,7 +194,7 @@ pub opaque type Pool
 pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64)
 pub fn pool_bytes(trust: Trust, cfg: Limits) -> Result[u64, PoolError] noalloc
 pub fn pool(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, cfg: Limits) -> Result[Pool, PoolError]
-pub type Identity { names: String, chain: List[Bytes], key: Secret }
+pub type Identity { names: String, chain: List[Bytes], key: Secret[Bytes] }
 pub fn pool_presenting(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, take identities: List[Identity], cfg: Limits) -> Result[Pool, PoolError]
 pub opaque type Client: send
 pub fn handle(p: Pool) -> Client noalloc

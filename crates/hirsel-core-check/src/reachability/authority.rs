@@ -67,6 +67,12 @@ impl Node {
             RtOp::CoresAvailable | RtOp::CoresSplit => &[GrantKind::Cores],
             RtOp::CodeLoad | RtOp::CodeSlotNew => &[GrantKind::Loader],
             RtOp::SecretShare => &[GrantKind::Secret],
+            RtOp::ProtectedInvoke { inputs, random } => match (inputs != 0, random) {
+                (false, false) => &[],
+                (true, false) => &[GrantKind::Secret],
+                (false, true) => &[GrantKind::Random],
+                (true, true) => &[GrantKind::Secret, GrantKind::Random],
+            },
             RtOp::TelemetryEmit
             | RtOp::TelemetryOpen
             | RtOp::TelemetryClose

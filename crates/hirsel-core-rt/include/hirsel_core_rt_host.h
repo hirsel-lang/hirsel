@@ -399,6 +399,10 @@ HirselCoreHostOutcome hirsel_core_host_resolve(HirselCoreContext *, uint64_t, co
 HirselCoreHostOutcome hirsel_core_net_narrow_resolve(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t);
 #define HIRSEL_CORE_CRED_FETCH 80
 HirselCoreHostOutcome hirsel_core_cred_fetch(HirselCoreContext *, uint64_t, HirselCoreBuffer *, HirselCoreBuffer *, uint8_t, uint64_t, uint64_t, uint64_t);
+HirselCoreHostOutcome hirsel_core_cred_begin(HirselCoreContext *, uint64_t, uint64_t, uint64_t, HirselCoreBuffer *, uint8_t, uint64_t, uint64_t, uint64_t);
+HirselCoreHostOutcome hirsel_core_cred_commit(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint8_t, uint64_t, uint64_t, uint64_t);
+HirselCoreHostOutcome hirsel_core_cred_reference(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint8_t, uint8_t, uint64_t, uint64_t, uint64_t);
+HirselCoreHostOutcome hirsel_core_cred_use_checked(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint8_t, uint64_t, uint64_t, uint64_t);
 /* Until is lowered to kind (0 Never, 1 At), Clock capability, absolute ns.
    Listen/accept append normalized address scalars. Split has no replay point. */
 typedef struct {
@@ -649,7 +653,6 @@ HirselCoreHostOutcome hirsel_core_secret_derive_digest(HirselCoreContext *, uint
 HirselCoreHostOutcome hirsel_core_tls_handshake_psk(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_tls_resumption_master(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_tls_derive(HirselCoreContext *, uint64_t, uint64_t, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_secret_derive_hkdf_sha256(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_derive_argon2id(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint32_t, uint32_t, uint32_t, uint64_t, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_hmac_sha1(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint8_t *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_hmac_sha256(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint8_t *, uint64_t);
@@ -667,8 +670,6 @@ HirselCoreHostOutcome hirsel_core_secret_offer_client(HirselCoreContext *, uint6
 HirselCoreHostOutcome hirsel_core_secret_answer_server(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t, HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_finish_client(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_tls13_pq(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t, const HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_mlkem_draw(HirselCoreContext *, uint64_t, HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_mlkem_shared(HirselCoreContext *, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_ticket_key(HirselCoreContext *, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_ticket_seal(HirselCoreContext *, uint64_t, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_ticket_open(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, HirselCoreBuffer *, uint64_t);

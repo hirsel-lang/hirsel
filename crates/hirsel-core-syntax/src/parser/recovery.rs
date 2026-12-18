@@ -152,6 +152,8 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
                         | sym::OPAQUE
                         | sym::COLD
                 )
+            || (self.at(sym::PKG) && self.secret_fn(1))
+            || self.secret_fn(0)
             || (self.at(sym::COLD) && self.word(1) == sym::FN))
             && !(self.at(sym::FN) && self.word(1) == sym::LPAREN)
             && !(self.at(sym::SCOPED) && self.word(1) == sym::FN)

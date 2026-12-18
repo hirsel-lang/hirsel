@@ -14,7 +14,7 @@
 | Packet keys | TLS-8 pins the schedules for TLS, DTLS, QUIC v1, SRTP and SFrame, including the multipath draft and SRTP erratum. |
 
 The provider performs the stream handshake. The program receives Net halves for
-plaintext I/O. A `Secret` designates key material and its permitted uses (TLS-5).
+plaintext I/O. A `Secret[Bytes]` designates key material and its permitted uses (TLS-5).
 A `Cred` designates a source of fresh credentials (TLS-7).
 
 ## Profile settings
@@ -54,11 +54,11 @@ A TLS failure is the `Tls(TlsFailure)` case of `NetError`. Other Net errors reta
 
 | type | kind | bounds | logical size | cleanup |
 |---|---|---|---|---|
-| `Secret` | resource, mechanical | `cross` | 8 | releases one holder (TLS-5) |
+| `Secret[T]` | resource, mechanical | `cross` | 8 | releases one holder (TLS-5) |
 
-`Secret` is a capability type ([CAP-2](capabilities.md#cap-2-capabilities-are-opaque)).
+`Secret[T]` is a capability type ([CAP-2](capabilities.md#cap-2-capabilities-are-opaque)).
 It designates bytes that let a program act as an account. It has neither `key` nor
-`codec`. So no program can compare two `Secret` values, encode one, or store one in a type that
+`codec`. So no program can compare two `Secret[T]` values, encode one, or store one in a type that
 declares `codec` ([OWN-4](ownership.md#own-4-bounds)). Unlike the other capabilities it is
 a resource ([OWN-3](ownership.md#own-3-kinds)) that holds run-owned storage, so `let` moves
 it, dropping it releases that storage (TLS-5), and no `Rc` or `Arc` payload holds one. It
@@ -157,10 +157,10 @@ Failure, refusal or cancellation closes the socket exactly once and releases its
 **Client certificates.**
 
 ```hirsel core
-pub fn connect_presenting(n: Net, take s: Socket, name: String, trust: Trust, chain: List[Bytes], key: Secret, alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits
+pub fn connect_presenting(n: Net, take s: Socket, name: String, trust: Trust, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits
 ```
 
-`TlsFailure` gains `Unrequested` (Types), and the `Secret` use is
+`TlsFailure` gains `Unrequested` (Types), and the `Secret[Bytes]` use is
 `mtls_client_id(<patterns>)` (the use, below).
 
 `tls.connect_presenting` is `tls.connect` with one more requirement: the server must ask
@@ -168,14 +168,14 @@ for a client certificate, and the client answers with `chain` and proves possess
 `key`. Everything `connect` specifies for `s`, `name`, `trust`, `alpn`, the peer digest,
 the channel binding, STARTTLS and the consumption of `s` holds unchanged, and the stream's
 verified name is `name`. `tls.connect` itself does not change: it holds no credential.
-Presenting is a second operation because it takes a `Secret` and a chain that no plain
+Presenting is a second operation because it takes a `Secret[Bytes]` and a chain that no plain
 client has, as `accept_verified` stands beside `accept`
 ([TLS-9](#tls-9-server-handshake)).
 
 - **Chain.** `chain` holds DER certificates in RFC 8446 §4.4.2 order, leaf first, as
   `tls.accept` takes them. They are public bytes the program holds. Verifying the chain,
   its validity and its name belongs to the server.
-- **Key.** `key` is a `Secret` whose policy holds `mtls_client_id(<patterns>)` with a
+- **Key.** `key` is a `Secret[Bytes]` whose policy holds `mtls_client_id(<patterns>)` with a
   pattern that covers `name` (the use, below). Its bytes are a PKCS#8 private key of a kind
   `tls.accept` takes, under the same RSA modulus range, so an ML-DSA-65 key gives
   `Tls(Key)`. Its public half must be the leaf's subject public key. The signature is
@@ -460,22 +460,22 @@ digest, the plaintext to receive and the plaintext it expects to be sent.
 ### TLS-5: Secrets
 
 ```hirsel core
-pub fn seal(take b: Bytes, uses: String) -> Result[Secret, (SecretError, Bytes)]
-pub fn narrow(s: Secret, uses: String) -> Result[Secret, SecretError]
-pub fn share(s: Secret) -> Secret
-pub fn render(s: Secret) -> View[String] in s
+pub fn seal(take b: Bytes, uses: String) -> Result[Secret[Bytes], (SecretError, Bytes)]
+pub fn narrow[T](s: Secret[T], uses: String) -> Result[Secret[T], SecretError]
+pub fn share[T](s: Secret[T]) -> Secret[T] noalloc
+pub fn render[T](s: Secret[T]) -> View[String] in s noalloc
 pub type SendFailure { cause: NetError, spent: bool }
-pub fn send_secret(mut w: WriteHalf, wire: Bytes, secrets: List[Secret], marks: List[u64], until: Until) -> Result[(), SendFailure] waits
+pub fn send_secret(mut w: WriteHalf, wire: Bytes, secrets: List[Secret[Bytes]], marks: List[u64], until: Until) -> Result[(), SendFailure] waits
 pub type SecretError: codec + cross = Invalid | Capacity(Capacity)
-pub fn ticket_key(r: Random) -> Result[Secret, KeyError]
-pub fn ticket_seal(key: Secret, psk: Secret, scope: Bytes, metadata: Bytes, mut out: Bytes) -> Result[u64, KeyError]
-pub fn ticket_open(key: Secret, ticket: Bytes, scope: Bytes, mut metadata: Bytes) -> Result[Secret, KeyError]
-pub fn wrap(kek: Secret, s: Secret, mut out: Bytes) -> Result[u64, KeyError]
-pub fn unwrap(kek: Secret, blob: Bytes, uses: String) -> Result[Secret, KeyError]
-pub fn sign(key: Secret, alg: SignAlg, r: Random, msg: Bytes, mut out: Bytes) -> Result[u64, KeyError]
-pub fn sign_key(alg: SignAlg, r: Random, uses: String, mut public: Bytes) -> Result[Secret, KeyError]
-pub fn sign_key_from_seed(alg: SignAlg, seed: Secret, uses: String, mut public: Bytes) -> Result[Secret, KeyError]
-pub fn public_key(key: Secret, alg: SignAlg, mut out: Bytes) -> Result[u64, KeyError]
+pub fn ticket_key(r: Random) -> Result[Secret[Bytes], KeyError]
+pub fn ticket_seal(key: Secret[Bytes], psk: Secret[Bytes], scope: Bytes, metadata: Bytes, mut out: Bytes) -> Result[u64, KeyError]
+pub fn ticket_open(key: Secret[Bytes], ticket: Bytes, scope: Bytes, mut metadata: Bytes) -> Result[Secret[Bytes], KeyError]
+pub fn wrap(kek: Secret[Bytes], s: Secret[Bytes], mut out: Bytes) -> Result[u64, KeyError]
+pub fn unwrap(kek: Secret[Bytes], blob: Bytes, uses: String) -> Result[Secret[Bytes], KeyError]
+pub fn sign(key: Secret[Bytes], alg: SignAlg, r: Random, msg: Bytes, mut out: Bytes) -> Result[u64, KeyError]
+pub fn sign_key(alg: SignAlg, r: Random, uses: String, mut public: Bytes) -> Result[Secret[Bytes], KeyError]
+pub fn sign_key_from_seed(alg: SignAlg, seed: Secret[Bytes], uses: String, mut public: Bytes) -> Result[Secret[Bytes], KeyError]
+pub fn public_key(key: Secret[Bytes], alg: SignAlg, mut out: Bytes) -> Result[u64, KeyError]
 pub type KeyError = Denied | Invalid | Tampered | Capacity(Capacity)
 pub type SignAlg = Ed25519 | P256 | Rs256 | MlDsa65
 ```
@@ -554,7 +554,7 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
 
 **Ingestion.** A secret's bytes enter the run in one of three ways:
 
-- **An entry grant.** `main` takes a `Secret` parameter, which the run configuration
+- **An entry grant.** `main` takes a `Secret[Bytes]` parameter, which the run configuration
   grants ([CAP-4](capabilities.md#cap-4-entry-grants)):
 
   ```sh
@@ -637,7 +637,7 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
   limit before touching the terminal. A policy with `redact(<max>)` is `Invalid` unless
   `<max>` is at least that limit, 1024 bytes. Neither the charge nor the recording reveals
   the typed length. The recording holds the designation only.
-  [Secret input](../../core/std/api/stdin.md#secret-input).
+  [Secret[Bytes] input](../../core/std/api/stdin.md#secret-input).
 
 `secret.narrow` keeps the uses of `s` that the new policy also permits and designates the
 same bytes. Its `tls_send` patterns are the TLS-3 intersection of the two lists, so
@@ -647,12 +647,12 @@ both policies hold it; `redact(<max>)` remains when both hold it with the same c
 `Invalid`, the result is `Invalid`. It admits `round_up_8(pattern_bytes + 32)` for the new designation, and a
 refusal returns `Capacity(c)`.
 
-**Holders and release.** Each `Secret` value is one **holder** of a **designation**: the
+**Holders and release.** Each `Secret[T]` value is one **holder** of a **designation**: the
 bytes it designates together with its policy. `seal`, the three derivations, `narrow` and `provide.secret`
 ([core](core.md#provide)) each make a new designation with one holder.
 `secret.share(s)` returns one more holder of the designation of `s`, as `share` adds a
 holder of an `Rc` ([MEM-16](memory.md#mem-16-counting)): it is `noalloc`, never fails
-and never waits. Dropping a `Secret` removes its holder. When the last holder of a
+and never waits. Dropping a `Secret[T]` removes its holder. When the last holder of a
 designation is dropped, the designation is **released**: the charge that `narrow` or
 `provide.secret` admitted for it is refunded. The bytes of a sealed secret stay while
 any designation of them is held, since `narrow` and `provide.secret` designate the same
@@ -688,13 +688,13 @@ computed from them that reach the program. A redactor's output is the one compar
 among them, and it holds only for a secret that permits `redact`: it shows where a whole
 needle of the secret occurred in text the program chose, and nothing about a text that
 holds less than a whole needle (redaction, below). A derivation
-returns an opaque designation. The SCRAM proof goes only onto an authorized stream (TLS-6). Because `Secret` is not `codec`, no
+returns an opaque designation. The SCRAM proof goes only onto an authorized stream (TLS-6). Because `Secret[T]` is not `codec`, no
 store or JSON codec encodes one. `secret.render` returns the fixed marker
 `[secret]` for every secret. Every std function that renders, logs or describes a value
 holding a secret writes this marker in the secret's place. This includes the HTTP
 client's request and error renders. Run diagnostics, failure causes and the launcher's
 grant summary print the parameter name and `[secret]`, never the source's contents.
-Since program code never gets the bytes from a `Secret`, it can log or render copies
+Since program code never gets the bytes from a `Secret[T]`, it can log or render copies
 it had before sealing. A child process started through `Exec` is outside this guarantee: it
 runs with the OS user's authority and may read a granted secret's source
 ([EXEC-1](exec.md#exec-1-an-exec-grant-confers-what-its-programs-can-do-and-hirsel-does-not-confine-them)),
@@ -770,7 +770,7 @@ memory or a buffer that the program can see.
 **Virtual streams.** A TLS half of a `Net` made by `provide.net` ([core](core.md#provide))
 was verified by its server, not by a trust rule the run was granted, so it never satisfies
 a granted secret: `send_secret` on it gives `Denied` before issue when any element of
-`secrets` is opaque (see Key operations below), whatever its patterns, and the server sees nothing. A `Secret` made by
+`secrets` is opaque (see Key operations below), whatever its patterns, and the server sees nothing. A `Secret[Bytes]` made by
 `secret.seal` passes the two checks above as usual. Its server receives the operation as
 `SendSecret` with `wire` and `marks` as payload fields 1 and 2 and each element of `secrets`
 itself, narrowed to the stream's verified name, and never its bytes
@@ -997,7 +997,7 @@ exactly when `key` has no bytes on replay (TLS-8); otherwise it is computed agai
 **The HMAC derivation sink.**
 
 ```hirsel core
-pub fn derive_hmac_sha256(s: Secret, key_prefix: Bytes, data: Bytes, uses: String) -> Result[Secret, SecretError]
+pub fn derive_hmac_sha256(s: Secret[Bytes], key_prefix: Bytes, data: Bytes, uses: String) -> Result[Secret[Bytes], SecretError]
 ```
 
 The HMAC key is `key_prefix` followed by the bytes of `s` and the message is
@@ -1019,7 +1019,7 @@ below, with `digest` on the parent, and its charges, frames and replay are
 **The Base64 derivation sink.**
 
 ```hirsel core
-pub fn derive_base64(s: Secret, prefix: Bytes, suffix: Bytes, uses: String) -> Result[Secret, SecretError]
+pub fn derive_base64(s: Secret[Bytes], prefix: Bytes, suffix: Bytes, uses: String) -> Result[Secret[Bytes], SecretError]
 ```
 
 `derive_base64` keeps the padded Base64 ([RFC 4648 §4](https://www.rfc-editor.org/rfc/rfc4648#section-4))
@@ -1065,8 +1065,8 @@ same long key.
 **The HKDF and Argon2id derivation sinks.**
 
 ```hirsel core
-pub fn derive_hkdf_sha256(s: Secret, salt: Bytes, info: Bytes, len: u64, uses: String) -> Result[Secret, SecretError]
-pub fn derive_argon2id(s: Secret, salt: Bytes, cost: Argon2Cost, len: u64, uses: String) -> Result[Secret, SecretError]
+pub fn derive_hkdf_sha256(s: Secret[Bytes], salt: Bytes, info: Bytes, len: u64, uses: String) -> Result[Secret[Bytes], SecretError]
+pub fn derive_argon2id(s: Secret[Bytes], salt: Bytes, cost: Argon2Cost, len: u64, uses: String) -> Result[Secret[Bytes], SecretError]
 ```
 
 `derive_hkdf_sha256` applies [RFC 5869 §§2.2–2.3](https://www.rfc-editor.org/rfc/rfc5869#section-2.2)
@@ -1122,6 +1122,16 @@ and never the parent's or the child's bytes. Replay makes the child designation 
 key material, and a later use of it replays from the recording, as for
 `derive_hmac_sha256`.
 
+For `derive_hkdf_sha256`, the toolchain qualifies the closed computation for the
+selected engine and target. Before lending the parent's bytes, the runtime checks
+that qualification, the current designation's `kdf` use, the requested child
+policy and length, and the child's admission. The computation borrows the parent
+in place and sees `salt` and `info` separately. Its fixed scratch adds no guest
+charge. The only result is the child designation. The runtime erases scratch
+and any unpublished result on exit, including task teardown. Replay performs
+the same policy and admission checks without lending bytes or running the
+computation.
+
 HKDF, HMAC and Argon2id over the parent's bytes run with no branch or memory index that
 depends on them, except Argon2id's data-dependent addressing after its first half pass,
 which RFC 9106 §3.4 designs in.
@@ -1130,9 +1140,9 @@ which RFC 9106 §3.4 designs in.
 
 ```hirsel core
 pub type AeadAlg = ChaCha20Poly1305 | Aes128Gcm | Aes256Gcm
-pub type Nonce = Public(Bytes) | Sealed(Secret, u64)
-pub fn aead_seal(key: Secret, alg: AeadAlg, nonce: Nonce, aad: Bytes, plain: Bytes, mut out: Bytes) -> Result[u64, KeyError]
-pub fn aead_open(key: Secret, alg: AeadAlg, nonce: Nonce, aad: Bytes, sealed: Bytes, mut out: Bytes) -> Result[u64, KeyError]
+pub type Nonce = Public(Bytes) | Sealed(Secret[Bytes], u64)
+pub fn aead_seal(key: Secret[Bytes], alg: AeadAlg, nonce: Nonce, aad: Bytes, plain: Bytes, mut out: Bytes) -> Result[u64, KeyError]
+pub fn aead_open(key: Secret[Bytes], alg: AeadAlg, nonce: Nonce, aad: Bytes, sealed: Bytes, mut out: Bytes) -> Result[u64, KeyError]
 ```
 
 The sealed nonces section below describes both `Nonce` arms.
@@ -1189,7 +1199,7 @@ delivery pass the replay point. The issue holds the key's designation, `alg`, `n
 recording never holds the key. A replay, whose key has no bytes behind it, delivers the
 recorded result. A recording of `aead_open` holds the plaintext it opened, so it is as
 sensitive as that plaintext, as a recording of received TLS plaintext is. To keep opened
-bytes sealed, store them with `wrap` and open them with `unwrap`, which give a `Secret`.
+bytes sealed, store them with `wrap` and open them with `unwrap`, which give a `Secret[Bytes]`.
 
 **Charge and timing.** An AEAD call never waits and is `noalloc`. After preflight
 refusals and before work, it charges the call step and the MEM-30 work steps for
@@ -1327,8 +1337,8 @@ are never program bytes, and the opaque nonce meets an opaque key.
 
 ```hirsel core
 pub opaque resource type Redactor
-pub fn redactor(s: Secret) -> Result[Redactor, KeyError]
-pub fn redactor_add(mut r: Redactor, s: Secret) -> Result[u64, KeyError]
+pub fn redactor(s: Secret[Bytes]) -> Result[Redactor, KeyError]
+pub fn redactor_add(mut r: Redactor, s: Secret[Bytes]) -> Result[u64, KeyError]
 pub fn redact(mut r: Redactor, chunk: Bytes, mut out: Bytes) -> Result[u64, KeyError]
 pub fn redact_finish(mut r: Redactor, mut out: Bytes) -> Result[u64, KeyError]
 ```
@@ -1431,17 +1441,17 @@ the `Redactor` is dropped, which zeroes the matcher and the held bytes.
 ```hirsel core
 pub opaque resource type Scram
 pub type ScramError = Denied | Transcript | Iterations | Binding | Net(NetError)
-pub fn scram_sha256(mut w: WriteHalf, s: Secret, client_first: Bytes, server_first: Bytes, before: Bytes, after: Bytes, until: Until) -> Result[Scram, ScramError] waits
+pub fn scram_sha256(mut w: WriteHalf, s: Secret[Bytes], client_first: Bytes, server_first: Bytes, before: Bytes, after: Bytes, until: Until) -> Result[Scram, ScramError] waits
 pub fn scram_final_len(w: WriteHalf, client_first: Bytes, server_first: Bytes) -> Result[u64, ScramError]
 pub fn scram_verify(take c: Scram, server_final: Bytes) -> bool
 ```
 
-The three `secret` operations implement SCRAM-SHA-256 with a `Secret` password.
+The three `secret` operations implement SCRAM-SHA-256 with a `Secret[Bytes]` password.
 RFC 5802 §3 and RFC 7677 §3 define the proof and server signature over the exact
 transcript. The password, salted password, client key, stored key and server key
 stay outside program memory. The proof goes only to the authorized stream.
 The `Scram` retains the expected server signature and exposes only a verdict.
-There is no general SCRAM-key or PBKDF2 accessor over a `Secret`.
+There is no general SCRAM-key or PBKDF2 accessor over a `Secret[Bytes]`.
 
 The caller draws its nonce from `host.random`, sends its client-first message and
 reads the server-first message. `scram_sha256` sends `before ‖ client-final-message ‖ after`.
@@ -1514,7 +1524,7 @@ signature, a wrong length or anything else gives `false`. It never waits or fail
 refunds the `Scram`'s storage. A client accepts the server, as RFC 5802 §5 requires, only
 after `true`. Dropping a `Scram` unverified refunds it and reveals nothing.
 
-**Virtual streams.** A SCRAM exchange on a TLS half of `provide.net` with a sealed `Secret`
+**Virtual streams.** A SCRAM exchange on a TLS half of `provide.net` with a sealed `Secret[Bytes]`
 runs the checks and the derivation above in the runtime, which holds the sealed bytes. The
 bytes go to the server as ordinary `Send` calls on the half: the first one offers the whole
 message as `prefix` with an empty `tail`, and each later one offers the bytes after the
@@ -1555,13 +1565,13 @@ transcript it permits offline password guesses. The [credential recording rules]
 
 ```hirsel core
 pub type CredError = Room(key_id: u64, token: u64) | Net(NetError) | Token(IoError) | Status(u16) | Malformed | Invalid
-pub fn fetch(c: Cred, mut key_id: String, mut token: String, until: Until) -> Result[(Secret, u64), CredError] waits
+pub fn fetch(c: Cred, mut key_id: String, mut token: String, until: Until) -> Result[(Secret[Bytes], u64), CredError] waits
 ```
 
 A `Cred` is a plain capability designating one host source of short-lived
 AWS-style credentials. Only the host needs endpoint access. A `Cred` grant
 confers no `Net` access and requires no such grant. `cred.fetch` returns the secret
-access key as a host-sealed `Secret`. Its bytes never enter program memory.
+access key as a host-sealed `Secret[Bytes]`. Its bytes never enter program memory.
 The access key ID, session token and expiration are public. A static key uses a
 TLS-5 `Secret` grant and a public ID.
 
@@ -1695,9 +1705,9 @@ designation with no bytes behind it, as a replayed grant has
 **Std credentials.** Std's `cred` module wraps the fetch in a record:
 
 ```hirsel core
-pub type Credentials: send { access_key_id: String, secret: Secret, session_token: String, expires_ns: u64 }
+pub type Credentials: send { access_key_id: String, secret: Secret[Bytes], session_token: String, expires_ns: u64 }
 pub fn credentials(c: Cred, until: Until) -> Result[Credentials, CredError] waits
-pub fn from_secret(take access_key_id: String, take secret: Secret, take session_token: String) -> Credentials
+pub fn from_secret(take access_key_id: String, take secret: Secret[Bytes], take session_token: String) -> Credentials
 ```
 
 `credentials` reserves the initial credential key ID and token buffer sizes.
@@ -1761,20 +1771,20 @@ pub fn offer_client(group: PqGroup, r: Random, mut share: Bytes) -> Result[Clien
 pub fn answer_server(group: PqGroup, peer: Bytes, r: Random, mut reply: Bytes) -> Result[HandshakeIkm, KeyError]
 pub fn finish_client(take state: ClientOffer, peer: Bytes) -> Result[HandshakeIkm, KeyError]
 pub fn key_share(r: Random, g: Group, mut public: Bytes) -> Result[KeyShare, KeyError]
-pub fn agree(take k: KeyShare, peer: Bytes, uses: String) -> Result[Secret, KeyError]
+pub fn agree(take k: KeyShare, peer: Bytes, uses: String) -> Result[Secret[Bytes], KeyError]
 pub fn agreement_key(r: Random, g: Group, mut public: Bytes) -> Result[AgreementKey, KeyError]
-pub fn agree_with(k: AgreementKey, peer: Bytes, uses: String) -> Result[Secret, KeyError]
-pub fn sign_key(alg: SignAlg, r: Random, uses: String, mut public: Bytes) -> Result[Secret, KeyError]
-pub fn sign(key: Secret, alg: SignAlg, r: Random, msg: Bytes, mut out: Bytes) -> Result[u64, KeyError]
+pub fn agree_with(k: AgreementKey, peer: Bytes, uses: String) -> Result[Secret[Bytes], KeyError]
+pub fn sign_key(alg: SignAlg, r: Random, uses: String, mut public: Bytes) -> Result[Secret[Bytes], KeyError]
+pub fn sign(key: Secret[Bytes], alg: SignAlg, r: Random, msg: Bytes, mut out: Bytes) -> Result[u64, KeyError]
 
 // module schedule
 pub fn tls13_pq(p: Profile13, side: Side, take ikm: secret.HandshakeIkm, hello_hash: Bytes) -> Result[Schedule, ScheduleError]
 pub fn tls13(p: Profile13, side: Side, take k: KeyShare, peer: Bytes, hello_hash: Bytes) -> Result[Schedule, (ScheduleError, Option[KeyShare])]
 pub fn quic_initial(side: Side, dcid: Bytes) -> Result[Schedule, ScheduleError]
 pub fn dtls12(suite: Suite12, side: Side, epoch: u16, take k: KeyShare, peer: Bytes, client_random: Bytes, server_random: Bytes, session_hash: Option[Bytes]) -> Result[Schedule, (ScheduleError, Option[KeyShare])]
-pub fn import_traffic(p: Profile13, take s: Secret) -> Result[Schedule, (ScheduleError, Option[Secret])]
-pub fn import_srtp(p: SrtpProfile, take s: Secret) -> Result[Schedule, (ScheduleError, Option[Secret])]
-pub fn import_sframe(suite: SframeSuite, take s: Secret) -> Result[Schedule, (ScheduleError, Option[Secret])]
+pub fn import_traffic(p: Profile13, take s: Secret[Bytes]) -> Result[Schedule, (ScheduleError, Option[Secret[Bytes]])]
+pub fn import_srtp(p: SrtpProfile, take s: Secret[Bytes]) -> Result[Schedule, (ScheduleError, Option[Secret[Bytes]])]
+pub fn import_sframe(suite: SframeSuite, take s: Secret[Bytes]) -> Result[Schedule, (ScheduleError, Option[Secret[Bytes]])]
 pub fn application(mut s: Schedule, finished_hash: Bytes) -> Result[(), ScheduleError]
 pub fn key_update(mut s: Schedule, local: bool) -> Result[(), ScheduleError]
 pub fn retire(mut s: Schedule, space: Space) -> Result[(), ScheduleError]
@@ -1815,7 +1825,7 @@ neither domain is marked issued. A recorded pair binds each sealer to its positi
 | `Schedule` | resource, mechanical | `cross` | 8 | erase secrets, retire sender ledgers and refund schedule charges |
 | `Sealer`, `Opener`, `HeaderMask` | resource, mechanical | `cross` | 8 | erase owned state and refund the object |
 
-Each type is a capability type in the sense of `Secret`
+Each type is a capability type in the sense of `Secret[T]`
 ([CAP-2](capabilities.md#cap-2-capabilities-are-opaque)). It has neither `key` nor `codec`, so
 a program cannot compare, encode or store one. Each is move-only: `let` moves it, no `Rc` or
 `Arc` payload holds one, and no operation shares one. Each crosses to another unit as a
@@ -1827,7 +1837,7 @@ for `g` and appends its public key to the spare of `public`. For X25519 that is 
 ([RFC 7748 §6.1](https://www.rfc-editor.org/rfc/rfc7748#section-6.1)). For P-256 it is the
 65-byte uncompressed SEC 1 point. The private key stays in run-owned memory. A share is used
 by exactly one of `tls13`, `dtls12` and `secret.agree`, which consumes it. No operation
-returns the agreed value as bytes: `agree` (below) holds it as a `Secret`. The results, in
+returns the agreed value as bytes: `agree` (below) holds it as a `Secret[Bytes]`. The results, in
 this order:
 
 - `Capacity(c)` before issue when `public`'s spare is shorter than the public key, with its
@@ -1861,7 +1871,7 @@ can complete decapsulation. The peers authenticate the exchange with Finished.
 [RFC 10024 §4](https://www.rfc-editor.org/rfc/rfc10024#section-4)
 
 **Agreed secrets.** `secret.agree(take k, peer, uses)` agrees the share `k` with `peer`, as a
-schedule constructor does, and designates the 32-byte agreed value as a `Secret` under
+schedule constructor does, and designates the 32-byte agreed value as a `Secret[Bytes]` under
 `uses`. It is for protocols that key their own records from an ECDH value, such as Web Push
 ([RFC 8291](https://www.rfc-editor.org/rfc/rfc8291)), which derives its content key with
 `derive_hkdf_sha256` and seals with `aead_seal`. Both groups agree, by the rules above.
@@ -2037,7 +2047,7 @@ The constructors and transitions:
   pair to the peer. A second export gives `Issued`.
 - The import operations take external material with the authority specified below.
 
-**TLS 1.3 PSKs and resumption.** The `tls` module takes a PSK as a `Secret`
+**TLS 1.3 PSKs and resumption.** The `tls` module takes a PSK as a `Secret[Bytes]`
 with the exclusive use `tls_psk(sha256)` or `tls_psk(sha384)`. The use fixes
 the hash for the lifetime of the PSK, including after wrapping or unwrapping
 a ticket. A serving key's `tls_serve` use grants no PSK operation. The
@@ -2051,7 +2061,7 @@ following operations require no network, clock or random source.
 | `tls.binder(key, transcript, mut out)`, `tls.verify_binder(key, transcript, received)` | `transcript` is the HashLen-byte digest of RFC 8446 §4.2.11.2's truncated ClientHello transcript, including the prior messages after HelloRetryRequest. The first call appends the Finished MAC to spare capacity. The second compares the full tag in constant time for equal lengths. A wrong or short tag gives `Ok(false)`. A wrong transcript length gives `Invalid`. |
 | `tls.handshake_psk(profile, early, side, take share, peer, hello_hash)` | Combines the Early Secret with the ECDHE result for `psk_dhe_ke`. It accepts TLS 1.3 and both QUIC profiles with the PSK's hash and follows the `tls13` constructor's share-return and registry rules. |
 | `tls.resumption_master_secret(mut s, client_finished_hash)` | After `schedule.application`, derives `"res master"` from the master secret and the digest **through client Finished**. It erases the retained master. The first successful export consumes this right, including across unit boundaries. A repeated export gives `Issued`. |
-| `tls.ticket_psk(master, ticket_nonce)` | Expands the resumption master with `"resumption"` and the ticket's 0–255 nonce bytes as the context. Each ticket receives its hash-bound PSK as a `Secret`. The issuer chooses distinct nonces for tickets on one connection. |
+| `tls.ticket_psk(master, ticket_nonce)` | Expands the resumption master with `"resumption"` and the ticket's 0–255 nonce bytes as the context. Each ticket receives its hash-bound PSK as a `Secret[Bytes]`. The issuer chooses distinct nonces for tickets on one connection. |
 | `tls.client_early_traffic_secret(early, side, client_hello_hash)` | Derives `"c e traffic"` with the digest of the **complete ClientHello**, including its binders. `Client` selects send authority and `Server` selects receive authority. |
 | `tls.quic_early_keys(take traffic)` | Issues a single-direction QUIC v1 schedule for `Application`, the packet-number space that 0-RTT shares with 1-RTT. It applies the suite's `"quic key"`, `"quic iv"` and `"quic hp"` labels. Early keys use domain zero. The opposite direction, key update and next opener give `Invalid`. |
 
@@ -2486,7 +2496,7 @@ one variable-base scalar multiplication. The ratchet step limit
 bounds work per call. Packet lengths do not add a per-byte step charge.
 
 **Replay and recording.** Whether key material can be recomputed on replay is a property of
-its own, separate from opacity. A `Secret` **has bytes on replay** when the operation that
+its own, separate from opacity. A `Secret[Bytes]` **has bytes on replay** when the operation that
 made its bytes is recomputed on replay: `seal`, `sign_key` with a virtual `Random`, and
 `agree` of a share that is not opaque (`share`, `narrow` and `provide.secret` designate the same bytes). A grant, a derivation
 (`sign_key_from_seed` among them), an `unwrap`, a host `sign_key` and `agree` of an opaque share make bytes that a replay does not have, whatever their
@@ -2500,18 +2510,18 @@ every object made from one, has bytes on replay exactly when it is not opaque.
 
 An operation **passes the replay point**
 ([CAP-8](capabilities.md#cap-8-the-replay-point)) exactly when it draws from a host `Random`,
-reads key material without bytes on replay (any opaque object, or a `Secret` as above),
+reads key material without bytes on replay (any opaque object, or a `Secret[Bytes]` as above),
 observes an agreement registry verdict at a `tls13`, `dtls12` or `agree`, or is an
 `import_srtp`, `import_traffic` or `import_sframe`, which observes the run-wide spent mark. A virtual `Random`
 counts as a host one in a unit where its operations pass the replay point
 ([unit recordings](../recording.md#unit-recordings): one made in another unit, or one
-whose home has sent it out of its unit), and a `Secret` or key object that arrived from another unit
+whose home has sent it out of its unit), and a `Secret[Bytes]` or key object that arrived from another unit
 has no bytes on replay there.
 The registry is a run-wide input to the unit. The root records each verdict, including
 a verdict for a wholly virtual agreement. Replay reads the verdict from the tape and
 never recomputes it. An entry's retirement depends on shares in every unit, so its refund
 is an input of the unit that paid it, supplied from that unit's stream; replay never
-retires an entry from its own share count. The same holds for a `Secret` designation and
+retires an entry from its own share count. The same holds for a `Secret[Bytes]` designation and
 the sealed bytes behind it, whose holders are counted run-wide.
 The run tape records the root unit. Every other TLS-8 operation is **wholly virtual**. It is recomputed on replay as it
 was computed live, with no frame, and its virtual draws advance the stream exactly once
@@ -2646,11 +2656,11 @@ pub type CertFailure = UnknownIssuer | NameMismatch | Expired | NotYetValid | In
 pub fn hello(take s: Socket, until: Until) -> Result[Hello, NetError] waits
 pub fn server_name(h: Hello) -> View[String] in h
 pub fn alpn_offers(h: Hello) -> View[List[Bytes]] in h
-pub fn accept(take h: Hello, chain: List[Bytes], key: Secret, alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Option[u64]), NetError] waits
-pub type TicketKey: send { key: Secret, issued_at: u64 }
-pub fn accept_with_tickets(take h: Hello, chain: List[Bytes], key: Secret, alpn: List[String], keys: List[TicketKey], until: Until) -> Result[(ReadHalf, WriteHalf, Option[u64]), NetError] waits
+pub fn accept(take h: Hello, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Option[u64]), NetError] waits
+pub type TicketKey: send { key: Secret[Bytes], issued_at: u64 }
+pub fn accept_with_tickets(take h: Hello, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], keys: List[TicketKey], until: Until) -> Result[(ReadHalf, WriteHalf, Option[u64]), NetError] waits
 pub type ClientIdentity: send = SingleSan | Expected(String)
-pub fn accept_verified(n: Net, take h: Hello, chain: List[Bytes], key: Secret, roots: Bytes, identity: ClientIdentity, alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits
+pub fn accept_verified(n: Net, take h: Hello, chain: List[Bytes], key: Secret[Bytes], roots: Bytes, identity: ClientIdentity, alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits
 pub fn verified_name(w: WriteHalf) -> View[String] in w
 ```
 
@@ -2725,7 +2735,7 @@ name the program chooses whether to decline or to serve a default certificate.
   The provider reads the leaf only as far as its SubjectPublicKeyInfo, so a
   critical extension it does not know, such as RFC 8737's acmeIdentifier, is
   served.
-- **Key.** `key` is a `Secret` whose policy holds `tls_serve` (TLS-5). Its bytes are a
+- **Key.** `key` is a `Secret[Bytes]` whose policy holds `tls_serve` (TLS-5). Its bytes are a
   PKCS#8 private key of one of TLS-5's signing kinds other than ML-DSA-65, subject to the
   same RSA modulus range. The server offers no ML-DSA signature scheme, so an ML-DSA-65
   key gives `Tls(Key)`. Its public half must be the leaf's subject public
@@ -2811,7 +2821,7 @@ write half `send_secret`, `scram_sha256` and `scram_final_len` give `Denied` bef
 issue. `net.join` gives `Unjoined`. [NET-7](net.md#net-7-owned-connections).
 
 **Authority.** A server needs an accepted socket under its listener's authority
-and a `Secret` permitting `tls_serve`. `accept` takes no `Net` argument and needs
+and a `Secret[Bytes]` permitting `tls_serve`. `accept` takes no `Net` argument and needs
 no `Tls` rule. A file grant supplies the PKCS#8 document in DER.
 
 **Client certificates.**
@@ -2974,7 +2984,7 @@ CertificateVerify content; it cannot sign arbitrary messages.
 **Server CertificateVerify for QUIC (`secret.sign_tls_server_verify`).**
 
 ```hirsel core
-pub fn sign_tls_server_verify(key: Secret, alg: SignAlg, r: Random, hash: Bytes, mut out: Bytes) ->
+pub fn sign_tls_server_verify(key: Secret[Bytes], alg: SignAlg, r: Random, hash: Bytes, mut out: Bytes) ->
     Result[u64, KeyError]
 ```
 
@@ -3088,7 +3098,7 @@ returns `next`, and on an error it drops `next` and returns `Unproven(e)`. A ref
 `next` leaves the owner's material as it is. `admit` reads no clock: the caller supplies
 `now_ns`, and `expires_ns` is `u64` max for material that does not expire. The proof is a
 scoped callback, so it can use the owner's network, pool and keys for the one call.
-A `Latest` cannot hold a `Secret` ([CONC-13](tasks.md#conc-13-latest), [OWN-4](ownership.md#own-4-bounds)),
+A `Latest` cannot hold a `Secret[T]` ([CONC-13](tasks.md#conc-13-latest), [OWN-4](ownership.md#own-4-bounds)),
 so `admit` returns the material rather than publishing it. Each owner installs only what
 `admit` returned:
 
@@ -3194,6 +3204,6 @@ the fixture.
 - [TLS server laws](../../crates/hirsel-core-rt/src/host/tls/tests/server.rs)
 - [TLS authority laws](../../crates/hirsel-core-rt/src/host/tls/tests/authority.rs)
 - [Served TLS server cases](../../core/core/tests/provide_tls_serve.hirsel)
-- [Secret and SCRAM laws](../../core/std/tests/secret_kdf.hirsel)
+- [Secret[Bytes] and SCRAM laws](../../core/std/tests/secret_kdf.hirsel)
 - [Credential refresh and rotation laws](../../core/std/tests/cred_rotate.hirsel)
 - [S3 credential grant laws](https://github.com/hirsel-lang/s3/blob/main/tests/credentials.hirsel)

@@ -10,6 +10,7 @@ pub(super) use map_placement::HashStateCache;
 mod pack_code;
 mod paired;
 mod prof;
+mod protected;
 mod signature;
 
 use super::{abi::op_signature, function::Function, *};
@@ -76,7 +77,8 @@ impl Function<'_, '_, '_> {
             | RtOp::ConnReceive { .. }
             | RtOp::ConnTryReceive { .. }
             | RtOp::ConnReceiveUntil { .. }
-            | RtOp::Flow(_) => self.site()?,
+            | RtOp::Flow(_)
+            | RtOp::ProtectedInvoke { .. } => self.site()?,
             _ => self.b.ins().iconst(types::I64, 0),
         };
         let n = match op {
@@ -255,6 +257,9 @@ impl Function<'_, '_, '_> {
                     &[args[0], args[1]],
                 )?[0];
                 1
+            }
+            RtOp::ProtectedInvoke { inputs, .. } => {
+                self.protected(inputs, &args, site, call, &mut outputs)?
             }
             RtOp::SecretShare => {
                 outputs[0] = self.ctx_call(hirsel_core_secret_share, &[P, U], &[U], &[args[0]])?[0];

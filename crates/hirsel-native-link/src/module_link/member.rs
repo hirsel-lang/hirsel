@@ -2,11 +2,31 @@ use super::*;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+pub(crate) fn link_component(
+    header: Header,
+    object: &[u8],
+    root: Root<'_>,
+) -> Result<Image, String> {
+    let mut member = LinkMember::read(object)?;
+    member.header.fixed_component = true;
+    link_members(
+        header,
+        &[Arc::new(member)],
+        &[root],
+        &[],
+        Vec::new(),
+        None,
+        None,
+    )
+    .map(|image| image.map_text(Text::into_owned))
+}
+
 pub struct LinkMember {
     pub(super) header: MemberHeader,
 }
 
 pub(super) struct MemberHeader {
+    pub(super) fixed_component: bool,
     pub(super) format: ObjectFormat,
     pub(super) arch: object::Architecture,
     // A loaded member already pins its immutable object, including its string
@@ -587,6 +607,7 @@ impl MemberHeader {
             ContentHash::of_parts("hirsel.link.member", defined)
         };
         Ok(Self {
+            fixed_component: false,
             format,
             arch: file.architecture(),
             backing,

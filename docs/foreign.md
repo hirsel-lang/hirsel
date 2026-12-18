@@ -9,7 +9,7 @@ To keep those guarantees intact while still letting you call existing C, C++, an
 | Layer | Mechanism | Memory & step bounds | Replay (`SEM-8`) | Trust & status |
 | --- | --- | --- | --- | --- |
 | 1. Pure Hirsel packages | Standard `.hpkg` (`authority: [...]`) | Full (`bound bytes` / `bound steps`) | Yes | Verified by compiler & `hirsel audit`; shipped |
-| 2. Audited `core` / `std` | Toolchain host primitives (`Net`, `Dir`, `Secret`, TLS, crypto) | Full (with `std.sim` twins) | Yes | Audited in toolchain; shipped |
+| 2. Audited `core` / `std` | Toolchain host primitives (`Net`, `Dir`, `Secret[T]`, TLS, crypto) | Full (with `std.sim` twins) | Yes | Audited in toolchain; shipped |
 | 3. Wasm-contained `Foreign` | `Contained` `.wasm` module in Wasmtime (`FFI-10` to `FFI-16`) | Linear memory → `bound bytes`; fuel → `bound steps` | Yes | Zero OS access; supported on Linux and Apple Silicon macOS, refused on iOS |
 | 4. Audited native `Foreign` | SHA-256-pinned static archive (`FFI-1` to `FFI-9`) | Trusted (unchecked inside native code) | **Refused (`FFI-8`)** | Full process trust; explicit `--grant Foreign=D`; shipped |
 
@@ -89,7 +89,7 @@ Third, `FFI-15` ahead-of-time compiles the `.wasm` module for the target CPU bas
 
 Fourth, `FFI-14` keeps `cranelift_nan_canonicalization` enabled to canonicalize floating-point NaNs under `SEM-2`. With no clock, threads, or OS access, programs reaching only contained `Foreign` modules keep full recording and replay.
 
-> Timing side channels are outside the containment guarantee (`FFI-10`). A contained module shares the host process with your program's memory and `Secret` values, even though it cannot address them directly and Cranelift's heap Spectre mitigations remain on. Do not load untrusted contained modules into the same process as sensitive secrets.
+> Timing side channels are outside the containment guarantee (`FFI-10`). A contained module shares the host process with your program's memory and `Secret[T]` values, even though it cannot address them directly and Cranelift's heap Spectre mitigations remain on. Do not load untrusted contained modules into the same process as sensitive secrets.
 
 ## Audited native `Foreign` (`FFI-1` to `FFI-9`)
 

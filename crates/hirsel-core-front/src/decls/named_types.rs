@@ -161,6 +161,12 @@ impl Program<'_> {
                 }
             }
         }
+        if role == Some(Role::Secret) && let [(ty, site)] = args
+            && !(matches!(self.types.kind(*ty), TyKind::Param(_))
+                && self.fns.own_iter().any(|f| f.at == at && f.body.is_none()
+                    && f.path.package_is("core", "1") && matches!(f.path.0.modules.as_slice(), [m] if m == "protected" || m == "secret"))) {
+            self.pending.push(Pending::SecretPayload { ty: *ty, site: *site });
+        }
         if self.invalid_pack_carrier(decl, &arg_tys, site) {
             return ERROR;
         }

@@ -3,7 +3,7 @@
 ### CAP-1: Authority is explicit
 
 Files, directories, network, processes, clocks, randomness, standard streams, environment
-variables, tasks, credentials ([`Secret`](tls.md#tls-5-secrets)), credential sources
+variables, tasks, credentials ([`Secret[Bytes]`](tls.md#tls-5-secrets)), credential sources
 ([`Cred`](tls.md#tls-7-credential-grants)), native code
 ([`Foreign[I]`](foreign.md#ffi-4-the-foreign-capability)) and child processes
 ([`Exec`](exec.md#exec-2-launch-profiles-and-narrowing)) are reached only
@@ -26,7 +26,7 @@ fn stamp() -> u64 { host.mono_ns() }                     // refused: CAP-1, no C
 A capability type is an opaque type ([PROG-2](programs.md#prog-2-visibility)) declared by core. Its values are made only by its own module, from entry grants (CAP-4) or
 by attenuation (CAP-7), so no program can forge one. `Foreign[I]` is made only from an
 entry grant ([FFI-4](foreign.md#ffi-4-the-foreign-capability)).
-A `Secret` can also be sealed from bytes the program already holds
+A `Secret[Bytes]` can also be sealed from bytes the program already holds
 ([TLS-5](tls.md#tls-5-secrets)). Sealing gives the program no authority it did not have
 before, because it already held those bytes. A capability is also made by **virtual
 construction**: `provide.dir`, `provide.net`, `provide.stdout`, `provide.stderr`,
@@ -35,10 +35,10 @@ construction**: `provide.dir`, `provide.net`, `provide.stdout`, `provide.stderr`
 a fresh capability whose provider is local state of the run, with the endpoint that answers
 it (a `Served` port, a `ClockHand` or a `StopTrigger`). Virtual construction grants no host
 authority: what such a capability reaches is only what the program that answers it already
-reaches (CAP-1), and a virtual `Net` never authorizes a granted `Secret`
+reaches (CAP-1), and a virtual `Net` never authorizes a granted `Secret[Bytes]`
 ([TLS-5](tls.md#tls-5-secrets)). A capability that holds state is a
 resource ([OWN-3](ownership.md#own-3-kinds)); one that only designates authority is plain,
-and copying it copies the designation, never the thing designated. A `Secret` is a
+and copying it copies the designation, never the thing designated. A `Secret[T]` is a
 resource: each holder keeps its bytes and charges until it is dropped
 ([TLS-5](tls.md#tls-5-secrets)). Each capability type
 declares whether it is `send` ([CONC-2](tasks.md#conc-2-the-send-bound)).
@@ -73,7 +73,7 @@ fn opener(d: Dir) -> own fn(String) -> Result[HostFile, IoError] waits {
 
 The only capabilities a run starts with are the arguments of `main`
 ([PROG-3](programs.md#prog-3-entry)). The run's configuration grants each parameter. A
-`Secret` parameter is granted from an environment variable or a file that the launcher
+`Secret[Bytes]` parameter is granted from an environment variable or a file that the launcher
 reads before the run starts ([TLS-5](tls.md#tls-5-secrets)), and a `Cred` parameter from a
 credential source that only the provider contacts ([TLS-7](tls.md#tls-7-credential-grants)); a run
 whose configuration does not grant one of them, or whose provider cannot give one on this
@@ -191,7 +191,7 @@ the pair. A missing directory never binds to the host's scratch directory.
 A slot's type is either a primitive grant of this host or an input declared by the
 installed provider (CAP-2 provider inputs); any other type refuses admission. A
 `Singleton` or `HostOnly` provider input occupies at most one slot. When a slot's
-source is absent, for example a declared `Secret` that is not set, the start reports
+source is absent, for example a declared `Secret[Bytes]` that is not set, the start reports
 status 103 under PROG-3 before either call of the pair, and every input already
 acquired for it is released. An absent serving input never blocks an export that
 does not acquire it. Program code never selects a phase.
@@ -387,7 +387,7 @@ replay point and no value depends on it or on the placement salts and strong pla
 
 A capability can be narrowed by its module's functions: a `Dir` to a subdirectory or to
 read-only access, a `Net` to a subset of its rules (including its `Tls` rules,
-[TLS-3](tls.md#tls-3-authority)), a `Secret` to fewer destination names, an `Env` to fewer
+[TLS-3](tls.md#tls-3-authority)), a `Secret[Bytes]` to fewer destination names, an `Env` to fewer
 variable names ([env](../../core/std/api/env.md)), an `Exec` to fewer profiles,
 argument forms, environment keys or cwd labels
 ([EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing)). A narrowed
@@ -600,7 +600,7 @@ scheduler turn, is no cancellation point and is no provider operation (CAP-5).
 **Records.** A record is the held bytes of a `plain` value `e`, at most 240 of them. A call
 of `emit` or `close` whose `E` holds more than 240 bytes is refused at the call, and so is
 one whose `E` names a type parameter, whose size the call does not fix. A `plain` type
-holds no `String`, `Bytes`, `Secret` or other block, so a record cannot carry one
+holds no `String`, `Bytes`, `Secret[T]` or other block, so a record cannot carry one
 ([OWN-4](ownership.md#own-4-bounds)).
 
 ```hirsel

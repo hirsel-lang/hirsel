@@ -352,6 +352,7 @@ pub(super) fn run_world_module(
     {
         l.find().subtract(n);
     }
+    mach.protected_teardown();
     for slot in std::mem::take(&mut mach.host.world.secrets)
         .into_iter()
         .flatten()
@@ -389,6 +390,7 @@ pub(super) fn run_world_module(
         calls: mach.calls.take().unwrap_or_default(),
         task_stack_peak: mach.host.task_stack_peak,
         task_call_depth: mach.host.task_call_depth,
+        protected: mach.host.world.protected_observed,
         #[cfg(feature = "map-observation")]
         maps: mach.maps.observed.take(),
     };

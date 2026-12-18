@@ -112,11 +112,11 @@ module.exports = (name, entry, data = false) => grammar({
     attribute: $ => seq('@', choice('test', 'codec_value', ...(data ? [] : ['private_kernel']), seq('compact', '(', choice('u16', 'u32', 'u64'), ')'),
       seq('validate', '(', field('hook', $.identifier), ')'))),
     function_definition: $ => seq(
-      repeat($.attribute), optional($.visibility), optional('cold'), 'fn', field('name', $.identifier),
+      repeat($.attribute), optional($.visibility), optional(choice('cold', ...(data ? [] : ['secret']))), 'fn', field('name', $.identifier),
       $._function_header, field('body', $.block),
     ),
     function_signature: $ => prec.right(seq(
-      repeat($.attribute), optional($.visibility), optional('cold'), 'fn', field('name', $.identifier),
+      repeat($.attribute), optional($.visibility), optional(choice('cold', ...(data ? [] : ['secret']))), 'fn', field('name', $.identifier),
       $._function_header,
     )),
     clone_definition: $ => seq(

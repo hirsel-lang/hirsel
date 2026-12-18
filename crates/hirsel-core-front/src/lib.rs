@@ -28,6 +28,8 @@ mod layout;
 mod library;
 pub use library::{Library, Rows};
 mod own;
+pub mod protected;
+pub use protected::authority_rows;
 mod test_functions;
 mod tripwires;
 mod type_limits;
@@ -655,6 +657,7 @@ impl<'a> Program<'a> {
             p.core_operations
                 .push(body::core_ops::binding(&p.fns[f], toolchain));
         }
+        p.check_secret_declarations();
         p
     }
 

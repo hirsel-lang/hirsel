@@ -300,6 +300,7 @@ pub unsafe extern "C" fn hirsel_core_secret_wrap(
             || (secret.policy.uses().permits(SecretUse::TLS_TICKET)
                 && (!super::ticket::authorized(&secret)
                     || !super::ticket::fleet_kek(&kek.origin, &kek.policy)))
+            || matches!(secret.policy, SecretPolicy::Protected(_))
             || secret.policy.import().is_some()
             || (secret.origin.opaque() && !kek.origin.opaque())
         {
@@ -338,7 +339,9 @@ pub unsafe extern "C" fn hirsel_core_secret_unwrap(
         if !kek.policy.uses().permits(SecretUse::WRAP) {
             return key_error(KEY_DENIED);
         }
-        let Some(requested) = policy(uses).filter(|policy| policy.import().is_none()) else {
+        let Some(requested) = policy(uses).filter(|policy| {
+            policy.import().is_none() && !matches!(policy, SecretPolicy::Protected(_))
+        }) else {
             return key_error(KEY_INVALID);
         };
         let ticket = requested.uses().permits(SecretUse::TLS_TICKET);

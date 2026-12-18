@@ -63,7 +63,7 @@ FRAGMENTS = {
         "\nOk(())\n}\n",
     ),
     "std.http_client.pool": (
-        "fn recipe(n: Net, c: Clock, tasks: Tasks, token: Secret) -> Result[(), std.http_client.FetchError] waits {\n",
+        "fn recipe(n: Net, c: Clock, tasks: Tasks, token: Secret[Bytes]) -> Result[(), std.http_client.FetchError] waits {\n",
         "\nOk(())\n}\n",
     ),
     "std.trace.logger": (

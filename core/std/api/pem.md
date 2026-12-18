@@ -11,7 +11,7 @@ trailing bits. Errors leave the reader at its previous position.
 The supported labels are CERTIFICATE, X509 CRL, CERTIFICATE REQUEST,
 PKCS7, CMS, PUBLIC KEY, and ATTRIBUTE CERTIFICATE. The reader refuses
 private-key and unknown labels before decoding payloads. Cryptographic
-private keys use `Secret`. PEM handles the envelope and the caller checks
+private keys use `Secret[Bytes]`. PEM handles the envelope and the caller checks
 the payload for its intended use.
 
 `pem.write(mut out, label, der, max_bytes)` appends a block with matching

@@ -105,7 +105,7 @@ fn checkout(s: telemetry.Scope, done: telemetry.Name, requests: telemetry.Counte
   ask whether anything listens.
 - **Fields.** Fields are positional; the name fixes their meaning. `Field` has no case
   that holds bytes, and its only text case holds a `Disclosed`.
-- **Secrets.** A `String`, `Bytes`, `Secret` or `HeaderValue` is not a `Field` and cannot
+- **Secrets.** A `String`, `Bytes`, `Secret[T]` or `HeaderValue` is not a `Field` and cannot
   become one by conversion: `Field` is closed and has no generic payload. Run-time text
   enters only through `disclose`, so every disclosure is one call a reader or a policy can
   find by name. `disclose` cannot know what its argument holds: a program that discloses

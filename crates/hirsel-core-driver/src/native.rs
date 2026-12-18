@@ -27,6 +27,7 @@ pub(super) mod module;
 pub use module::source_module;
 #[path = "object_product.rs"]
 mod object_product;
+pub mod protected;
 #[path = "release_publication.rs"]
 pub mod recipe_build;
 pub use crate::prebuild::Prebuilt;

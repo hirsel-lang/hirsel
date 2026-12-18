@@ -4,7 +4,11 @@ use crate::{Name, Pattern};
 use std::sync::Arc;
 
 mod import_spend;
+mod parameter;
+pub mod protected;
 pub use import_spend::{ImportKind, ImportRefusal, ImportSpend, Spending};
+pub use parameter::Parameter;
+pub use protected::ProtectedUse;
 
 /// Non-import uses of a Secret other than `tls_send` and `mtls_client_id`
 /// (TLS-5), as a set. `mac`
@@ -244,6 +248,7 @@ impl SecretUse {
 /// exclusive sealed AEAD nonce, or a set of uses.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SecretPolicy {
+    Protected(ProtectedUse),
     Import(ImportUse),
     /// `nonce(<alg>)`: the secret is the `Sealed` nonce of the AEAD sink with
     /// `<alg>`, and nothing else (TLS-5, sealed nonces).
@@ -301,6 +306,13 @@ impl SecretPolicy {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
+        if let Some(power) = ProtectedUse::exclusive(text) {
+            return Some(Self::Protected(power));
+        }
+        Self::ordinary(text)
+    }
+
+    fn ordinary(text: &str) -> Option<Self> {
         if let Some(import) = ImportUse::parse(text) {
             return Some(Self::Import(import));
         }
@@ -370,6 +382,9 @@ impl SecretPolicy {
     /// The one length a secret under this policy holds: 32 bytes for a
     /// `tls_ticket` key and 64 for a `store_restore` seed `d ‖ z` (TLS-5).
     pub fn exact_len(&self) -> Option<u64> {
+        if let Self::Protected(power) = self {
+            return power.exact_len();
+        }
         let uses = self.uses();
         if uses.permits(SecretUse::TLS_TICKET) {
             Some(32)
@@ -384,7 +399,8 @@ impl SecretPolicy {
     /// exact length holds exactly it, and one that permits redaction holds
     /// at most its class.
     pub fn fits(&self, len: u64) -> bool {
-        self.exact_len().is_none_or(|exact| len == exact)
+        !matches!(self, Self::Protected(_))
+            && self.exact_len().is_none_or(|exact| len == exact)
             && self.redact().is_none_or(|max| len <= max)
     }
 
@@ -392,7 +408,7 @@ impl SecretPolicy {
     pub fn import(&self) -> Option<ImportUse> {
         match self {
             Self::Import(import) => Some(*import),
-            Self::Nonce(_) | Self::Uses { .. } => None,
+            Self::Protected(_) | Self::Nonce(_) | Self::Uses { .. } => None,
         }
     }
 
@@ -400,14 +416,14 @@ impl SecretPolicy {
     pub fn nonce(&self) -> Option<AeadAlg> {
         match self {
             Self::Nonce(alg) => Some(*alg),
-            Self::Import(_) | Self::Uses { .. } => None,
+            Self::Protected(_) | Self::Import(_) | Self::Uses { .. } => None,
         }
     }
 
     /// The `tls_send` patterns (TLS-3 syntax).
     pub fn send(&self) -> &[Pattern] {
         match self {
-            Self::Import(_) | Self::Nonce(_) => &[],
+            Self::Protected(_) | Self::Import(_) | Self::Nonce(_) => &[],
             Self::Uses { send, .. } => send,
         }
     }
@@ -415,7 +431,7 @@ impl SecretPolicy {
     /// The `mtls_client_id` patterns (TLS-3 syntax).
     pub fn client(&self) -> &[Pattern] {
         match self {
-            Self::Import(_) | Self::Nonce(_) => &[],
+            Self::Protected(_) | Self::Import(_) | Self::Nonce(_) => &[],
             Self::Uses { client, .. } => client,
         }
     }
@@ -427,14 +443,14 @@ impl SecretPolicy {
 
     pub fn shared_send(&self) -> Arc<[Pattern]> {
         match self {
-            Self::Import(_) | Self::Nonce(_) => Arc::from([]),
+            Self::Protected(_) | Self::Import(_) | Self::Nonce(_) => Arc::from([]),
             Self::Uses { send, .. } => Arc::clone(send),
         }
     }
 
     pub fn uses(&self) -> SecretUse {
         match self {
-            Self::Import(_) | Self::Nonce(_) => SecretUse::default(),
+            Self::Protected(_) | Self::Import(_) | Self::Nonce(_) => SecretUse::default(),
             Self::Uses { uses, .. } => *uses,
         }
     }
@@ -528,6 +544,7 @@ impl SecretPolicy {
 
     pub fn intersect(&self, requested: &Self) -> Option<Self> {
         match (self, requested) {
+            (Self::Protected(a), Self::Protected(b)) => a.intersect(b).map(Self::Protected),
             (Self::Import(a), Self::Import(b)) if a == b => Some(Self::Import(*a)),
             (Self::Nonce(a), Self::Nonce(b)) if a == b => Some(Self::Nonce(*a)),
             (
@@ -567,6 +584,7 @@ impl SecretPolicy {
     /// Whether every name and use this policy permits, `bound` permits too.
     pub fn within(&self, bound: &Self) -> bool {
         match self {
+            Self::Protected(held) => matches!(bound, Self::Protected(other) if held.within(other)),
             Self::Import(import) => bound.import() == Some(*import),
             Self::Nonce(alg) => bound.nonce() == Some(*alg),
             Self::Uses {
@@ -586,6 +604,7 @@ impl SecretPolicy {
 
     pub fn text(&self) -> String {
         let (patterns, uses) = match self {
+            Self::Protected(power) => return power.text(),
             Self::Import(import) => return import.text(),
             Self::Nonce(alg) => return format!("nonce({})", alg.name()),
             Self::Uses { send, uses, .. } => (send, uses),
@@ -638,64 +657,6 @@ impl std::fmt::Display for SecretPolicy {
 impl serde::Serialize for SecretPolicy {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.text())
-    }
-}
-
-/// A validated non-empty entry parameter name.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct Parameter(String);
-
-impl Parameter {
-    pub fn new(name: &str) -> Option<Self> {
-        (!name.is_empty()).then(|| Self(name.to_owned()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl AsRef<str> for Parameter {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::ops::Deref for Parameter {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for Parameter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl PartialEq<str> for Parameter {
-    fn eq(&self, other: &str) -> bool {
-        self.0 == other
-    }
-}
-
-impl PartialEq<&str> for Parameter {
-    fn eq(&self, other: &&str) -> bool {
-        self.0 == *other
-    }
-}
-
-impl PartialEq<String> for Parameter {
-    fn eq(&self, other: &String) -> bool {
-        self.0 == *other
-    }
-}
-
-impl serde::Serialize for Parameter {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
     }
 }
 
@@ -893,6 +854,9 @@ impl SecretGrant {
         source: &str,
         policy: SecretPolicy,
     ) -> Result<Self, SecretGrantError> {
+        if !policy.grantable() {
+            return Err(SecretGrantError::Syntax);
+        }
         let parameter = Parameter::new(parameter).ok_or(SecretGrantError::Syntax)?;
         let source = SecretSource::parse(source).ok_or_else(|| {
             if source.starts_with("dotenv:") {

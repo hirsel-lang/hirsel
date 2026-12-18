@@ -72,6 +72,7 @@ impl CheckProduct {
             environment: ContentHash::default(),
             foreign_inputs: BTreeMap::new(),
             foreign_headers: BTreeMap::new(),
+            protected_authority: Vec::new(),
             contained_callbacks: BTreeMap::new(),
             image: None,
             prepared_image: None,

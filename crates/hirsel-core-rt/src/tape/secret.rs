@@ -137,6 +137,7 @@ pub(super) unsafe fn kdf_args(r: &Request) -> Args {
     let policy = kdf.secret.policy.text();
     let child = kdf.child.text();
     use hirsel_core_net::secret_kdf::Derivation;
+    use hirsel_rt_host::secret::kdf::Delivery;
     let mut head = Vec::new();
     // Keep the HMAC argument encoding. New mode tags are disjoint
     // from the origin kinds which begin its arguments.
@@ -148,16 +149,18 @@ pub(super) unsafe fn kdf_args(r: &Request) -> Args {
     put_varint(&mut head, child.len() as u64);
     put_varint(&mut head, kdf.salt_or_prefix.len() as u64);
     match kdf.derivation.as_ref().unwrap() {
-        Derivation::Tls13 { hash, step } => head.extend([hash.output_len() as u8, *step as u8]),
-        Derivation::Hmac | Derivation::Base64 { .. } => {}
-        Derivation::Digest { alg, inner } => head.extend([*alg as u8, *inner as u8]),
-        Derivation::Hkdf { len } => put_varint(&mut head, *len as u64),
-        Derivation::Argon2id { len, cost, .. } => {
-            put_varint(&mut head, *len as u64);
-            for value in cost {
-                put_varint(&mut head, u64::from(*value));
+        Delivery::Staged(len) => put_varint(&mut head, *len),
+        Delivery::Compute(op) => match op {
+            Derivation::Tls13 { hash, step } => head.extend([hash.output_len() as u8, *step as u8]),
+            Derivation::Hmac | Derivation::Base64 { .. } => {}
+            Derivation::Digest { alg, inner } => head.extend([*alg as u8, *inner as u8]),
+            Derivation::Argon2id { len, cost, .. } => {
+                put_varint(&mut head, *len as u64);
+                for value in cost {
+                    put_varint(&mut head, u64::from(*value));
+                }
             }
-        }
+        },
     }
     Args::of_parts(&[
         &head,

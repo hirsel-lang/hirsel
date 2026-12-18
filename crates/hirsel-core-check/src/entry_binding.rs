@@ -9,27 +9,20 @@ pub(crate) fn bind_entry(p: &mut Program<'_>, entry: &DefPath, test: bool) -> En
     use hirsel_core_front::TyKind;
     let binding = (|| {
         let fd = p.function(entry).ok_or("entry declaration unavailable")?;
-        let unit = test && matches!(p.types.kind(fd.result), TyKind::Unit);
-        let error_ty = if unit {
-            None
-        } else {
-            let TyKind::Adt(result, args) = p.types.kind(fd.result) else {
-                return Err("PROG-3 requires Result[(), E]");
-            };
-            if p.decls[result.index()].path != DefPath::from_full("core@1/core/Result").unwrap()
-                || args.len() != 2
-                || !matches!(p.types.kind(args[0]), TyKind::Unit)
+        let error_ty = match p.types.kind(fd.result) {
+            TyKind::Unit if test => None,
+            TyKind::Adt(result, args)
+                if p.decls[result.index()].path.is_core("core.Result")
+                    && args.len() == 2
+                    && matches!(p.types.kind(args[0]), TyKind::Unit) =>
             {
-                return Err("PROG-3 requires Result[(), E]");
+                Some(args[1])
             }
-            Some(args[1])
+            _ => return Err("PROG-3 requires Result[(), E]"),
         };
         let exit = error_ty.is_some_and(|ty| {
-            matches!(
-                p.types.kind(ty),
-                TyKind::Adt(d, a) if a.is_empty()
-                    && p.decls[d.index()].path == DefPath::from_full("core@1/core/Exit").unwrap()
-            )
+            matches!(p.types.kind(ty), TyKind::Adt(d, a)
+                if a.is_empty() && p.decls[d.index()].path.is_core("core.Exit"))
         });
         let parameters = fd
             .params
@@ -41,18 +34,21 @@ pub(crate) fn bind_entry(p: &mut Program<'_>, entry: &DefPath, test: bool) -> En
                 let TyKind::Adt(d, args) = p.types.kind(param.ty) else {
                     return Err("entry parameter has no provider handle type");
                 };
-                let mut ty = p.decls[d.index()].path.to_string();
-                if ty == "core@1/core/Foreign" {
+                let path = &p.decls[d.index()].path;
+                let ty = if path.is_core("core.Secret") {
+                    p.closed_type_text(param.ty)
+                        .ok_or("Secret requires a closed payload")?
+                } else if path.is_core("core.Foreign") {
                     let [argument] = args.as_slice() else {
                         return Err("Foreign requires its interface");
                     };
                     let TyKind::Adt(interface, _) = p.types.kind(*argument) else {
                         return Err("Foreign requires its interface");
                     };
-                    ty.push('[');
-                    ty.push_str(&p.decls[interface.index()].path.to_string());
-                    ty.push(']');
-                }
+                    format!("{path}[{}]", p.decls[interface.index()].path)
+                } else {
+                    path.to_string()
+                };
                 let hub = matches!(ty.as_str(), "core@1/places/Hub" | "core@1/places/ChildCall")
                     .then(|| crate::codec_schema::hub_schemas(p, args))
                     .transpose()?;
@@ -67,7 +63,7 @@ pub(crate) fn bind_entry(p: &mut Program<'_>, entry: &DefPath, test: bool) -> En
             .filter(|_| !exit)
             .map(|ty| crate::entry_show::describe(&mut p.types, &p.decls, ty));
         Ok(EntryDecl {
-            unit,
+            unit: error_ty.is_none(),
             exit,
             error,
             parameters,

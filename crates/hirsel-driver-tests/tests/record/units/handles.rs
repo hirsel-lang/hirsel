@@ -608,11 +608,11 @@ fn rl9_list_elements_cross() {
 }
 
 const RL9_SECRET: &str = r#"
-fn sealer(take k: Secret) -> u64 {
+fn sealer(take k: Secret[Bytes]) -> u64 {
     let mut b: Bytes = list.with_capacity(1)
     list.push(mut b, 7)
     let own = result.unwrap(secret.seal(take b, "mac"))
-    let (c, i): (Client[Secret], Inbox[Secret]) = result.unwrap(conn.new(1, bytes 0))
+    let (c, i): (Client[Secret[Bytes]], Inbox[Secret[Bytes]]) = result.unwrap(conn.new(1, bytes 0))
     result.unwrap(conn.try_send(c, take own))
     let back = result.unwrap(conn.try_receive(i))
     9
@@ -622,7 +622,7 @@ pub fn main(tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
     let mut b: Bytes = list.with_capacity(1)
     list.push(mut b, 5)
     let s = result.unwrap(secret.seal(take b, "mac"))
-    let (c, i): (Client[Secret], Inbox[Secret]) = result.unwrap(conn.new(1, bytes 0))
+    let (c, i): (Client[Secret[Bytes]], Inbox[Secret[Bytes]]) = result.unwrap(conn.new(1, bytes 0))
     result.unwrap(conn.try_send(c, take s))
     let k = result.unwrap(conn.try_receive(i))
     let h = result.unwrap(task.spawn_unit(tasks, bytes 65536, take k, sealer))
@@ -694,7 +694,7 @@ fn rl9_secret_crosses_with_its_designation() {
 }
 
 const RL9_SURVIVORS: &str = r#"
-fn sealer(take n: u64) -> Secret {
+fn sealer(take n: u64) -> Secret[Bytes] {
     let mut b: Bytes = list.with_capacity(1)
     list.push(mut b, 7)
     let own = result.unwrap(secret.seal(take b, "mac"))

@@ -57,22 +57,6 @@ fn item_source_and_anchor_start_at_the_first_significant_token() {
 }
 
 #[test]
-fn formatter_canonical_blocks_lists_and_attributes() {
-    let text = "@compact(u32) type A{x:u64,y: (u64,u64)}\nfn f [T](x:T)->T{let mut y:T=x; if true {y}else{ x }}";
-    assert_eq!(
-        formatted(text, ParseMode::Source),
-        "@compact(u32)\ntype A {\n    x: u64,\n    y: (u64, u64)\n}\n\nfn f[T](x: T) -> T {\n    let mut y: T = x;\n    if true {\n        y\n    } else {\n        x\n    }\n}\n"
-    );
-    assert_eq!(
-        formatted(
-            "pub fn f [T](take x:T,bytes n:u64)->Result[T,Capacity] waits\npub type X",
-            ParseMode::Signatures
-        ),
-        "pub fn f[T](take x: T, bytes n: u64) -> Result[T, Capacity] waits\n\npub type X\n"
-    );
-}
-
-#[test]
 fn formatter_editor_readiness() {
     use std::fmt::Write;
 

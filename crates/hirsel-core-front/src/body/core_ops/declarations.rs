@@ -56,7 +56,7 @@ pub(crate) fn assert_no_ambient_input(p: &Program<'_>) {
             | Kernel::ArgsGet
             | Kernel::Env(_) => true,
             Kernel::Media(op) => op != HostOp::ScheduleQuicInitial,
-            Kernel::Net(op) => !matches!(op, HostOp::SharedReceive | HostOp::MlKemShared),
+            Kernel::Net(op) => op != HostOp::SharedReceive,
             Kernel::Provide(_)
             | Kernel::ReadOnlyDir
             | Kernel::CarrierMove
@@ -120,6 +120,7 @@ pub(crate) fn assert_no_ambient_input(p: &Program<'_>) {
             | Kernel::InstanceDrop
             | Kernel::ReserveDrop
             | Kernel::Cell(_)
+            | Kernel::Protected(_)
             | Kernel::Flow(_) => false,
         }
     }

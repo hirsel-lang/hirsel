@@ -18,7 +18,7 @@ const HKDF: &str = r#"secret.derive_hkdf_sha256(ikm, b"\x00\x01\x02\x03\x04\x05\
 const HKDF_TAG: &str = "f24d157d396fd46cc712da839e284d3daddf384b77873b47c056c590c208f95a";
 
 const SOURCE: &str = r#"
-pub fn main(ikm: Secret) -> Result[(), Exit] {
+pub fn main(ikm: Secret[Bytes]) -> Result[(), Exit] {
     let info: Bytes = b"\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9"
     let Ok(key) = DERIVE else {
         return Error(Exit(status: 11))
@@ -107,6 +107,9 @@ fn record_and_replay(record: Backend, replay: Backend, derive: &str, tag: &str) 
             product.diagnostics,
             product.incomplete
         );
+        let (_, binding) = product.native_entry.as_ref().unwrap();
+        let params = &binding.as_ref().unwrap().parameters;
+        assert_eq!(params[0].ty, "core@1/core/Secret[core@1/core/List[u8]]");
         let mut options = native_options(backend, &root);
         options.runtime = env_record_runtime();
         options.recording = true;

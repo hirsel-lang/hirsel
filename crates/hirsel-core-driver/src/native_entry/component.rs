@@ -210,6 +210,7 @@ pub(crate) fn emit(
                     debug_lines: false,
                 },
                 hirsel_cranelift::core::Component {
+                    protected: false,
                     root: function,
                     entry: row.entry,
                 },
@@ -221,6 +222,7 @@ pub(crate) fn emit(
             target,
             options.codegen,
             hirsel_llvm_lazy::core::Component {
+                protected: false,
                 root: function,
                 entry: row.entry,
             },
@@ -229,6 +231,24 @@ pub(crate) fn emit(
     };
     check(row, target, &object).map_err(|found| stop(format!("{found:?}")))?;
     Ok(object)
+}
+
+impl super::Plan<'_> {
+    pub(super) fn embed_protected(
+        &self,
+        object: &mut cranelift_object::object::write::Object<'_>,
+        members: &[crate::native::link_input::Member],
+        target: Target,
+    ) -> super::Result<()> {
+        let protected = crate::native::protected::required(members, target)?;
+        crate::native::protected::embed(
+            object,
+            &protected,
+            self.backend,
+            target,
+            self.protected_profile,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -604,7 +624,11 @@ sig g3 = (borrow view(token env), u64) -> ()
                                 module.clone(),
                                 &layouts,
                                 &options,
-                                Component { root, entry },
+                                Component {
+                                    root,
+                                    entry,
+                                    protected: false,
+                                },
                             )
                             .unwrap()
                         }
@@ -614,7 +638,11 @@ sig g3 = (borrow view(token env), u64) -> ()
                                 module.clone(),
                                 target,
                                 profile,
-                                Component { root, entry },
+                                Component {
+                                    root,
+                                    entry,
+                                    protected: false,
+                                },
                             )
                             .unwrap()
                         }

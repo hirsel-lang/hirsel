@@ -81,8 +81,8 @@ def exercise(cli, host, root):
     manifest.write_text(manifest.read_text().replace(
         "grants: Some([", 'grants: Some([Secret(parameter: "proof", source: Sealed("probe"), policy: "mac"),', 1))
     main = app / "main.hirsel"
-    source = re.sub(r"(fn (?:main|serve)\()", r"\1proof: Secret,", main.read_text())
-    assert source.count("proof: Secret") == 2 and source.count("runner.serve_main(") == 1
+    source = re.sub(r"(fn (?:main|serve)\()", r"\1proof: Secret[Bytes],", main.read_text())
+    assert source.count("proof: Secret[Bytes]") == 2 and source.count("runner.serve_main(") == 1
     tag = "".join(f"\\x{byte:02x}" for byte in hmac.digest(second, b"boot", "sha256"))
     main.write_text(source.replace("runner.serve_main(", f'''
     if !result.unwrap(secret.verify_hmac_sha256(proof, b"boot", b"{tag}")) {{

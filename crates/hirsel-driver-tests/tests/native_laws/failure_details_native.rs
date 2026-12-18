@@ -37,7 +37,7 @@ pub fn main(tasks: Tasks) -> Result[(), Exit] waits {
         true,
     ));
     programs.push((
-        r#"type Problem = Key(Secret)
+        r#"type Problem = Key(Secret[Bytes])
 pub fn main() -> Result[(), Exit] {
     let material = string.into_bytes("unwrapped secret")
     let key = result.unwrap(secret.seal(take material, "mac"))

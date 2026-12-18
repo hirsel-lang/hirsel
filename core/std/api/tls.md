@@ -63,7 +63,7 @@ SAN on a leaf that may carry multiple names. The same rule must cover that name.
 patterns against that name. A client that offers no certificate gets
 `Tls(Certificate(Absent))`.
 
-The launcher can grant a `Secret` from the environment or a file. Use
+The launcher can grant a `Secret[Bytes]` from the environment or a file. Use
 `secret.seal` to transfer owned bytes into secret storage. If sealing refuses, its
 `Error((reason, bytes))` gives back the original bytes. Use `secret.narrow`
 to restrict the permitted names. `secret.render` always returns `[secret]`.

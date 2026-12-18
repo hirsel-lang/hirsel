@@ -331,7 +331,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let mut replacement = None;
         let prior_refusals = self.out.refusals.len();
         let mut inferred: Option<inference::ArgumentInference> = None;
-        for (i, &a) in args.iter().enumerate() {
+        for (i, &a) in args.iter().enumerate().skip(self.named_operands(f)) {
             let anchored = g.anchors.contains(&(i as u32));
             let a_mode = g.params[i].mode;
             let a = self.step_argument(a, a_mode);

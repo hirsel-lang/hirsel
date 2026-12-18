@@ -785,11 +785,13 @@ impl Emitter {
     /// The handle word of a CAP-4 grant held as a one-handle record, which a
     /// `view` parameter passes across PACK-15 as a process entry receives it.
     fn grant_word(&mut self, p: &Program, t: &impl TyRead, ty: TyId) -> Option<Ty> {
-        let TyKind::Adt(d, _) = t.kind(ty) else {
+        let TyKind::Adt(d, args) = t.kind(ty) else {
             return None;
         };
         match p.decls[d.index()].role {
-            Some(Role::Secret) => Some(Ty::Scalar(Scalar::U64)),
+            Some(Role::Secret) if matches!(args.as_slice(), [payload] if p.bytes_payload(t, *payload)) => {
+                Some(Ty::Scalar(Scalar::U64))
+            }
             Some(Role::Cores) => Some(self.handle_ptr(hirsel_core_layout::Handle::Cores)),
             _ => None,
         }

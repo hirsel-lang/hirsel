@@ -74,7 +74,7 @@ fn launch_grants_admit_every_entry_parameter_carriage() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("main.hirsel"),
-        "pub fn main(c: Clock, s: Secret) -> Result[(), ()] { Ok(()) }\n",
+        "pub fn main(c: Clock, s: Secret[Bytes]) -> Result[(), ()] { Ok(()) }\n",
     )
     .unwrap();
     let kinds = admitted(dir.path(), &[], |recipe| {

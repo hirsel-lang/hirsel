@@ -13,6 +13,7 @@ pub struct CredGrant {
 /// A credential source the runtime can contact.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CredSource {
+    Synthetic,
     Sealed(String),
     /// IMDSv2 at this address: `imds` is `169.254.169.254:80`.
     Imds(SocketAddrV4),
@@ -32,6 +33,7 @@ impl CredSource {
     /// The canonical text spelling of this source.
     pub fn text(&self) -> String {
         match self {
+            Self::Synthetic => "synthetic-v1".to_owned(),
             Self::Sealed(name) => format!("sealed:{name}"),
             Self::Imds(addr) if *addr == Self::DEFAULT_IMDS => "imds".to_owned(),
             Self::Imds(addr) => format!("imds:{addr}"),
@@ -40,6 +42,9 @@ impl CredSource {
     }
 
     pub fn parse(source: &str) -> Result<Self, &'static str> {
+        if source == "synthetic-v1" {
+            return Ok(Self::Synthetic);
+        }
         if let Some(name) = source.strip_prefix("sealed:")
             && crate::SecretSource::valid_sealed_name(name)
         {
@@ -77,7 +82,7 @@ impl serde::Serialize for CredSource {
 }
 
 impl CredGrant {
-    pub const SYNTAX: &str = "expected --grant 'Cred:<parameter>=<source> <uses>', <source> being sealed:NAME, imds, imds:<ipv4>:<port> or sts:<role-arn> [at:<name>:<port>] [roots:<pem-path>] file:<token-path>, and <uses> the policy of each fetched secret key in a Secret grant's spelling";
+    pub const SYNTAX: &str = "expected --grant 'Cred:<parameter>=synthetic-v1' or 'Cred:<parameter>=<source> <uses>', <source> being sealed:NAME, imds, imds:<ipv4>:<port> or sts:<role-arn> [at:<name>:<port>] [roots:<pem-path>] file:<token-path>, and <uses> the policy of each fetched secret key in a Secret grant's spelling";
 
     pub fn parameter(&self) -> &str {
         self.parameter.as_str()
@@ -98,6 +103,9 @@ impl CredGrant {
             .strip_prefix("Cred:")
             .and_then(|rest| rest.split_once('='))
             .ok_or(Self::SYNTAX)?;
+        if value == "synthetic-v1" {
+            return Self::new(parameter, value, "");
+        }
         let (source, policy) = value
             .match_indices(' ')
             .find_map(|(at, _)| Some((&value[..at], SecretPolicy::cli(&value[at + 1..])?)))
@@ -106,7 +114,11 @@ impl CredGrant {
     }
 
     pub fn new(parameter: &str, source: &str, policy: &str) -> Result<Self, &'static str> {
-        let policy = SecretPolicy::parse(policy).ok_or(Self::SYNTAX)?;
+        let policy = if source == "synthetic-v1" && policy.is_empty() {
+            SecretPolicy::default()
+        } else {
+            SecretPolicy::parse(policy).ok_or(Self::SYNTAX)?
+        };
         Self::with_policy(parameter, source, policy)
     }
 
@@ -117,6 +129,11 @@ impl CredGrant {
     ) -> Result<Self, &'static str> {
         let parameter = Parameter::new(parameter).ok_or(Self::SYNTAX)?;
         let source = CredSource::parse(source)?;
+        if (source == CredSource::Synthetic) != (policy == SecretPolicy::default())
+            || !policy.grantable()
+        {
+            return Err(Self::SYNTAX);
+        }
         // A fetched key's length is not known at the grant, so no fetched key
         // takes a use that fixes its length (TLS-5).
         if policy.exact_len().is_some() {

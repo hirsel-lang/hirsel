@@ -11,10 +11,10 @@ pub type StdinError = Aborted | TimedOut | Other(u32)
 pub fn read(i: Stdin, mut buf: Bytes, until: Until) -> Result[u64, StdinError] waits
 pub fn is_terminal(i: Stdin) -> bool
 pub type SecretReadError = NotTerminal | Busy | Empty | TooLong | Eof | Aborted | TimedOut | Policy(SecretError) | Other(u32)
-pub fn read_secret(i: Stdin, uses: String, until: Until) -> Result[Secret, SecretReadError] waits
+pub fn read_secret(i: Stdin, uses: String, until: Until) -> Result[Secret[Bytes], SecretReadError] waits
 ```
 
-`read_secret` reads a line with echo off into a `Secret` ([Secret input](#secret-input)).
+`read_secret` reads a line with echo off into a `Secret[Bytes]` ([Secret[Bytes] input](#secret-input)).
 
 Modules `stdout` and `stderr` declare the same query, `stdout.is_terminal(o: Stdout) -> bool`
 and `stderr.is_terminal(e: Stderr) -> bool` ([Terminals](#terminals)).
@@ -145,11 +145,11 @@ are used. There is no `stdin.size`, and the run never opens `/dev/tty`.
 
 ```
 pub type SecretReadError = NotTerminal | Busy | Empty | TooLong | Eof | Aborted | TimedOut | Policy(SecretError) | Other(u32)
-pub fn read_secret(i: Stdin, uses: String, until: Until) -> Result[Secret, SecretReadError] waits
+pub fn read_secret(i: Stdin, uses: String, until: Until) -> Result[Secret[Bytes], SecretReadError] waits
 ```
 
 `stdin.read_secret(i, uses, until)` reads one line from the terminal on the run's standard
-input with echo off, and returns it as a [`Secret`](../../../docs/spec/tls.md#tls-5-secrets)
+input with echo off, and returns it as a [`Secret[Bytes]`](../../../docs/spec/tls.md#tls-5-secrets)
 with policy `uses`. The bytes go from the host into run-owned secret storage and never into
 program memory, as for a [credential fetch](../../../docs/spec/tls.md#tls-7-credential-grants).
 It is the one way a program prompts for a password or a token, as `getpass(3)`, Python's

@@ -56,7 +56,14 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
 }
 
 impl<const BORROWED: bool> Parser<'_, BORROWED> {
-    pub(super) fn visibility_and_cold(&mut self, c: &mut Nodes) -> Parsed<bool> {
+    pub(super) fn secret_fn(&self, offset: usize) -> bool {
+        self.word(offset + 1) == sym::FN && {
+            let span = self.token(offset).span;
+            &self.text[span.start as usize..span.end as usize] == "secret"
+        }
+    }
+
+    pub(super) fn item_modifiers(&mut self, c: &mut Nodes) -> Parsed<bool> {
         let visibility = if self.eat(sym::PUB) {
             Some(NodeKind::Public)
         } else if self.eat(sym::PKG) {
@@ -74,7 +81,10 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
                 c.push(self.node(self.pos - 1, NodeKind::Opaque, None, &[])?);
             }
         }
-        if self.at(sym::COLD) {
+        if self.secret_fn(0) {
+            self.bump();
+            c.push(self.node(self.pos - 1, NodeKind::SecretFn, None, &[])?);
+        } else if self.at(sym::COLD) {
             if self.word(1) != sym::FN {
                 return self.fail(
                     "LANG-5",

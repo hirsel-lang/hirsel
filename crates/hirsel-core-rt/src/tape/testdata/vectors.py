@@ -13,6 +13,8 @@ It writes, next to itself:
 - grant-gap-tape.bin and model-f4-tape.bin: the positioned grant and wait
   example and the two-clock model;
 - net-tape.bin: a Run with duplicate Net rules, socket outcomes and DATA.
+- derived-tape.bin and derived-error.bin: a Run with a protected designation
+  and a structurally valid but impossible error for the same operation.
 """
 import ctypes, pathlib, re, struct
 
@@ -92,9 +94,9 @@ class Tape:
             f += lb(payload[:65536])
             data = [bytes([9]) + lb(payload[i:i + 65536]) for i in range(65536, len(payload), 65536)]
         s.put(f, data)
-    def end(s, kind, outcome, charge=0):
+    def end(s, kind, outcome, charge=0, gap=2):
         # v2.3 R9 + format 33: END status 0, outcome kind, args encoding, charge varint.
-        s.put(bytes([10, 2, 0, kind]) + args(outcome) + vi(charge)); s.close(2)
+        s.put(bytes([10]) + vi(gap) + bytes([0, kind]) + args(outcome) + vi(charge)); s.close(2)
         return b''.join(s.blocks)
 
 t = Tape()
@@ -171,3 +173,19 @@ net.op(RECV_BOUNDED, 4, deadline, 70000, payload=big, spare=70_000)
 net.op(SEND_PAIR, 4, deadline + lb(b'abc') + lb(b'def'), value=4)
 net.op(RECV_BOUNDED, 4, deadline, error=(5, 0), spare=1)
 (HERE / 'net-tape.bin').write_bytes(net.end(0, struct.pack('<I', 0)))
+
+
+# A restricted KemShared result feeds a single opaque derivation. Its
+# designation is the delivery ordinal, never a provider-local handle.
+header = (struct.pack('<HB', FORMAT, 1) + TAPE_ID + lb(b'app@1/main/run') + BUILD
+          + struct.pack('<IQQ', 0, 1000, 0) + bytes([0]) + lb(b'arg') + vi(0))
+SECRET_KDF = 79
+request = bytes([0x80, 8, 0, 0, 0, 0, 0, 3, 3, 9, 24]) + b'kdfmacbyte saltinfo'
+for name, value, error in [('derived-tape.bin', 2, None), ('derived-error.bin', 0, (1, 0))]:
+    derived = Tape()
+    derived.op(SECRET_KDF, 0, request, value, error)
+    if not error:
+        # First drop folds the counted refund of the 24-byte child plus 32 bytes of custody.
+        refund = bytes([9, 1, 0]) + struct.pack('<Q', 56)
+        derived.put(bytes([14, 2, 1]) + vi(len(refund)) + lb(refund))
+    (HERE / name).write_bytes(derived.end(0, b'', gap=2 if error else 0))

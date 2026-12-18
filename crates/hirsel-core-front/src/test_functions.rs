@@ -50,7 +50,7 @@ impl Program<'_> {
         match self.types.kind(ty) {
             TyKind::Adt(d, _) => {
                 let path = &self.decls[d.index()].path;
-                crate::decls::is_grant_type(path, &GRANTS)
+                self.grant_args(ty, &GRANTS).is_some()
                     || crate::decls::is_core_prelude(path, &["Args"])
             }
             _ => false,
@@ -68,13 +68,6 @@ pub(crate) fn check(p: &mut Program<'_>) {
     if !p.has_test_functions {
         return;
     }
-    let core = |ty: TyId, names: &[&str]| match p.types.kind(ty) {
-        TyKind::Adt(d, args) => {
-            let path = &p.decls[d.index()].path;
-            crate::decls::is_grant_type(path, names).then_some(args.as_slice())
-        }
-        _ => None,
-    };
     for f in p.fns.base_len()..p.fns.len() {
         let fd = &p.fns[f];
         if !fd.is_test {
@@ -97,7 +90,7 @@ pub(crate) fn check(p: &mut Program<'_>) {
         }
         for param in &fd.params {
             if param.ty != ERROR
-                && (param.mode != Mode::View || core(param.ty, TEST_GRANTS).is_none())
+                && (param.mode != Mode::View || p.grant_args(param.ty, TEST_GRANTS).is_none())
             {
                 p.refusals.push(refusal(
                     "PROG-4",
@@ -108,7 +101,8 @@ pub(crate) fn check(p: &mut Program<'_>) {
         }
         if fd.result != ERROR
             && fd.result != UNIT
-            && core(fd.result, &["Result"]).is_none_or(|a| a[0] != UNIT)
+            && p.grant_args(fd.result, &["Result"])
+                .is_none_or(|a| a[0] != UNIT)
         {
             p.refusals.push(refusal(
                 "PROG-4",

@@ -813,3 +813,89 @@ fn handover_public_operations_lower() {
     }
     assert!(bodies >= 8);
 }
+
+#[test]
+fn secret_designations_preserve_the_payload() {
+    for (source, expected) in [
+        ("fn pass(take s: Secret) -> Secret { s }", Some("LANG-12")),
+        (
+            "fn pass(take secret: Secret[Bytes]) -> Secret[Bytes] { secret }",
+            None,
+        ),
+        (
+            "fn pass(take s: Secret[Record]) -> Secret[Record] { s }",
+            None,
+        ),
+        (
+            "fn pass(take s: Secret[Record]) -> Secret[Bytes] { s }",
+            Some("LANG-11"),
+        ),
+        ("fn pass(s: Secret[Dir]) {}", Some("SECRET-1")),
+        (
+            "secret fn leak(s: Secret[Bytes]) -> Bytes { s }",
+            Some("SECRET-2"),
+        ),
+    ] {
+        let (index, modules) = canonical(&format!(
+            "type Record {{ label: Bytes, data: Bytes }}\n{source}"
+        ));
+        let p = Program::declare(&index, &modules);
+        let mut rules = p
+            .refusals
+            .iter()
+            .map(|r| r.rule.as_str())
+            .collect::<Vec<_>>();
+        let mut emitter = Emitter::new();
+        let body;
+        if rules.is_empty() {
+            let f = p
+                .fns
+                .iter()
+                .position(|f| f.path.package_is("app", "1"))
+                .unwrap();
+            body = p.check_lower(f, &mut emitter);
+            assert!(body.gaps.is_empty(), "{source}: {body:?}");
+            rules.extend(body.refusals.iter().map(|r| r.rule.as_str()));
+            if rules.is_empty() {
+                wf::module(&emitter.module).unwrap();
+            }
+        }
+        assert_eq!(rules.first().copied(), expected, "{source}: {rules:?}");
+    }
+}
+
+#[test]
+fn forged_protected_form_is_not_well_formed() {
+    let (index, modules) = canonical("");
+    let p = Program::declare(&index, &modules);
+    assert!(p.refusals.is_empty(), "{:?}", p.refusals.first());
+    let f = p
+        .fns
+        .iter()
+        .position(|f| f.path.to_string() == "core@1/protected_hkdf_sha256/derive_secret")
+        .unwrap();
+    let mut emitter = Emitter::new();
+    let body = p.check_lower(f, &mut emitter);
+    assert!(body.gaps.is_empty() && body.refusals.is_empty(), "{body:?}");
+    let m = &mut emitter.module;
+    wf::module(m).unwrap();
+    let [(_, row)] = wf::private_kernel::bindings(m).unwrap()[..] else {
+        panic!("missing protected invoke")
+    };
+    let original = *row;
+    let bytes = m
+        .statics
+        .iter_mut()
+        .find_map(|s| match s {
+            hirsel_core_ir::Static::Bytes { bytes, .. } if bytes.as_slice() == original => {
+                Some(bytes)
+            }
+            _ => None,
+        })
+        .unwrap();
+    bytes[0] = 6;
+    assert!(
+        wf::module(m).is_err(),
+        "an update cannot use the recordable KDF row"
+    );
+}

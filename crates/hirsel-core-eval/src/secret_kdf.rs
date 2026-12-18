@@ -17,7 +17,6 @@ impl Machine<'_> {
                 Derivation::base64(self.load(a[1] + 8, 8), self.load(a[2] + 8, 8))
             }
             HostOp::TlsDerive => Derivation::tls13(a[1], a[2], self.carrier_bytes(a[3])),
-            HostOp::SecretDeriveHkdf => Derivation::hkdf(a[3]),
             HostOp::SecretDeriveArgon2id => Derivation::argon2id(
                 [a[2] as u32, a[3] as u32, a[4] as u32],
                 a[5],

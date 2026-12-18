@@ -147,7 +147,7 @@ pub type Kind: key = TextFrame | BinaryFrame | PingFrame | PongFrame | CloseFram
 pub type Opened: send { input: ReadHalf, output: WriteHalf, read_ahead: Bytes, cursor: u64, protocol: Option[String] }
 pub opaque type Session: send
 pub fn open(take input: ReadHalf, take output: WriteHalf, take opening: Offer, clock: Clock, deadline: u64) -> Result[Opened, Error] waits
-pub fn open_sealed(take input: ReadHalf, take output: WriteHalf, take opening: Offer, take token: Secret, clock: Clock, deadline: u64) -> Result[Opened, Error] waits
+pub fn open_sealed(take input: ReadHalf, take output: WriteHalf, take opening: Offer, take token: Secret[Bytes], clock: Clock, deadline: u64) -> Result[Opened, Error] waits
 pub fn connect(n: Net, trust: Option[Trust], clock: Clock, random: Random, url: String, take config: Config, deadline: u64) -> Result[(Session, Option[String]), Error] waits
 pub fn send(mut session: Session, kind: Kind, payload: Bytes, clock: Clock, random: Random, deadline: u64) -> Result[(), Error] waits
 pub fn receive(mut session: Session, clock: Clock, random: Random, deadline: u64) -> Result[Received, Error] waits
@@ -164,7 +164,7 @@ A `wss://` caller passes the halves `tls.connect` returns.
 [`wsock.client`](wsock.md), the Runner's `hirsel.17` client, is built on `open`.
 
 `offer_bearer` builds an offer with `Authorization: Bearer <token>` for a token the
-program holds. `offer_sealed` reserves that field for a `Secret`, and only
+program holds. `offer_sealed` reserves that field for a `Secret[Bytes]`, and only
 `open_sealed` sends such an offer: `tls.send_secret` writes the request as one message
 with the token placed outside program memory (TLS-5), and a half that is not TLS under
 a name the secret covers is `Network(Denied)` before any byte. `open` refuses an

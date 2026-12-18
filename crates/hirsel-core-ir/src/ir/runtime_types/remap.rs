@@ -221,6 +221,7 @@ impl RtOp {
             | RtOp::LifecycleSession
             | RtOp::StartupScratch
             | RtOp::SecretShare
+            | RtOp::ProtectedInvoke { .. }
             | RtOp::CoresAvailable
             | RtOp::CoresSplit
             | RtOp::ClassInstallReply

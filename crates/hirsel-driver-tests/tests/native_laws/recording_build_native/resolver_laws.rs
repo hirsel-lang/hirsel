@@ -163,7 +163,7 @@ fn launcher_runs_built_image_without_toolchain() {
     const KEY: &[u8] = b"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
     const MAC_OF_X: &str = "6601539f5439dea50305982bb16cb241bfde747c9db741797a9b913aa4c318d8";
     let source = r#"
-pub fn main(n: Net, key: Secret, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(n: Net, key: Secret[Bytes], out: Stdout) -> Result[(), Exit] waits {
     let mut ips: List[Ip] = list.with_capacity(4)
     match host.resolve(n, "localhost", mut ips, Never) {
         Ok(count) => if count == 0 { return Error(Exit(status: 41)) },

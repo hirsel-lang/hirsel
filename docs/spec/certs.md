@@ -298,7 +298,7 @@ issuance beside the key of another.
   ([TLS-5](tls.md#tls-5-secrets)). It signs the certificate request with it and stores it
   as a `wrap` blob under the edge KEK. The blob binds both uses. Each reader narrows at
   `unwrap`: the ingress serves with `tls_serve` alone (CERT-5). A renewal draws a new key.
-- **The edge KEK** is one `Secret` with use `wrap`, held by `certs@1` and by every
+- **The edge KEK** is one `Secret[Bytes]` with use `wrap`, held by `certs@1` and by every
   ingress. It is a secret right on each host
   ([FLT-9](fleet.md#flt-9-the-edge-place-certs1-and-the-edge-kek)), which makes it
   opaque, as wrapping an opaque key requires. Every blob's row carries `kek_gen`.
@@ -421,7 +421,7 @@ it does any group's serving child.
 
   | what | source | arrives as | becomes |
   |---|---|---|---|
-  | each generation of the edge KEK, a `Secret` with use `wrap` | `host.edge.kek` | a secret right of set 1, numbered by generation | `Seed.keks` |
+  | each generation of the edge KEK, a `Secret[Bytes]` with use `wrap` | `host.edge.kek` | a secret right of set 1, numbered by generation | `Seed.keks` |
   | each DNS provider credential | `host.certs.dns` | a secret right named by a label in the grant list: set 2 for a Cloudflare token, set 6 for a Route 53 key pair (key id and secret key) | `Seed.dns`, under the entry name a `dns` row names |
   | each DNS provider entry's name and zone | `host.certs.dns` | a codec-encoded list of named grants with explicit secret-right labels | the same `Seed.dns` entry |
   | ACME directory URL, account contact and terms acceptance | `host.certs.directory`, `host.certs.contact` and `host.certs.terms_agreed` | arguments of the child | `Seed.config` |

@@ -174,6 +174,10 @@ fn runtime_probes() -> Module {
         RtOp::TryAesRound,
         RtOp::TryClmul,
         RtOp::SecretShare,
+        RtOp::ProtectedInvoke {
+            inputs: 1,
+            random: false,
+        },
         RtOp::Crc64Nvme,
         RtOp::TelemetryEmit,
         RtOp::TelemetryOpen,

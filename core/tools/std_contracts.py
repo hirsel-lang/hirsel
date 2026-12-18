@@ -278,11 +278,11 @@ def host_parameter(case):
     if case.argv is not None:
         return 'native_args:Args' + (',native_env:Env' if '(args, env' in case.call else ''), ''
     for pattern, parameters in (
-        ('(https)', 'native_net:Net,native_clock:Clock,token:Secret,native_out:Stdout,native_err:Stderr'),
+        ('(https)', 'native_net:Net,native_clock:Clock,token:Secret[Bytes],native_out:Stdout,native_err:Stderr'),
         ('(network)', 'native_net:Net,native_clock:Clock,native_tasks:Tasks'),
         ('(unix, dir, tasks)', 'native_net:Net,native_dir:Dir,native_tasks:Tasks'),
         ('(exec, tasks)', 'native_tasks:Tasks,native_exec:Exec'),
-        ('(granted, tasks)', 'native_tasks:Tasks,native_granted:Secret'),
+        ('(granted, tasks)', 'native_tasks:Tasks,native_granted:Secret[Bytes]'),
         ('(dir, tasks)', 'native_dir:Dir,native_tasks:Tasks'),
         ('(out, tasks)', 'native_tasks:Tasks,native_out:Stdout'),
         ('(clock, tasks)', 'native_clock:Clock,native_tasks:Tasks'),

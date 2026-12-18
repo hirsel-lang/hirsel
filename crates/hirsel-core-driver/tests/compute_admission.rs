@@ -252,7 +252,7 @@ fn reach_schedule_opener(s: Option[schedule.Schedule]) -> u64 {
     }
 }
 pub fn host_schedule_opener() -> u64 { reach_schedule_opener(None) }
-fn reach_secret_hmac(s: Option[Secret]) -> u64 {
+fn reach_secret_hmac(s: Option[Secret[Bytes]]) -> u64 {
     match s {
         Some(sec) => {
             let _ = secret.derive_hmac_sha256(sec, b"p", b"d", "mac")
@@ -262,7 +262,7 @@ fn reach_secret_hmac(s: Option[Secret]) -> u64 {
     }
 }
 pub fn host_secret_hmac() -> u64 { reach_secret_hmac(None) }
-fn reach_secret_argon2(s: Option[Secret]) -> u64 {
+fn reach_secret_argon2(s: Option[Secret[Bytes]]) -> u64 {
     let cost = Argon2Cost(memory_kib: 8, passes: 1, lanes: 1)
     match s {
         Some(sec) => {
@@ -273,7 +273,7 @@ fn reach_secret_argon2(s: Option[Secret]) -> u64 {
     }
 }
 pub fn host_secret_argon2() -> u64 { reach_secret_argon2(None) }
-fn reach_import_sframe(take s: Option[Secret]) -> u64 {
+fn reach_import_sframe(take s: Option[Secret[Bytes]]) -> u64 {
     match take s {
         Some(take sec) => {
             let _ = schedule.import_sframe(Aes128GcmSha256_128(), take sec)
@@ -299,12 +299,12 @@ fn buffered(rx: Option[Receiver[u64]]) -> u64 {
 pub fn channel_depth_op() -> u64 { buffered(None) }
 pub fn carries_dir(d: Dir) -> u64 { 0 }
 pub fn carries_file(take f: HostFile) -> u64 { 0 }
-pub fn carries_secret(s: Secret) -> u64 { 0 }
+pub fn carries_secret(s: Secret[Bytes]) -> u64 { 0 }
 pub fn carries_latest(l: Latest[u64]) -> u64 { 0 }
 pub fn carries_sender(s: Sender[u64]) -> u64 { 0 }
 pub fn carries_slice(s: std.stream.Slice) -> u64 { 0 }
 type HoldHandles {
-    s: Option[Secret],
+    s: Option[Secret[Bytes]],
     d: Option[Dir],
     f: Option[HostFile],
     l: Option[Latest[u64]],

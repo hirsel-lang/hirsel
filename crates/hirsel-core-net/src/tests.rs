@@ -139,6 +139,30 @@ fn udp_grants_bind_and_send_with_distinct_authority() {
 }
 
 #[test]
+fn credential_sources_cannot_provision_variable_length_child_rights() {
+    for (class, allowed) in [("operator-provisioned", true), ("child-only", false)] {
+        let fields = format!(
+            "{} 2 0 1 0 matched - 1 value compare {class} 0",
+            "a".repeat(64)
+        );
+        let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+        h.update(b"hirsel.protected-contract.v2\0");
+        h.update(fields.as_bytes());
+        let id = hirsel_core_ids::hex::encode(h.finish().as_ref());
+        let table = protected::Inventory::parse(format!("{id} {fields}\n").leak()).unwrap();
+        let rights = table.parse_rights(&format!("{id}:value:compare")).unwrap();
+        let policy = SecretPolicy::Protected(rights);
+        assert_eq!(policy.exact_len(), None);
+        for source in ["imds", "sealed:source"] {
+            assert_eq!(
+                CredGrant::with_policy("issuer", source, policy.clone()).is_ok(),
+                allowed
+            );
+        }
+    }
+}
+
+#[test]
 fn secret_grant_policy_grammar() {
     // TLS-5: `to <patterns>` is CLI sugar for tls_send(<patterns>), so
     // `to mac` sends to the host `mac` and grants no MAC use; a bare name
@@ -202,6 +226,15 @@ fn secret_grant_policy_grammar() {
     assert_eq!(cred.policy().text(), "mac wrap");
     assert!(CredGrant::new("", "imds", "mac").is_err());
     assert!(CredGrant::new("aws", "imds", "tls_ticket").is_err());
+    let synthetic = CredGrant::parse("Cred:issuer=synthetic-v1").unwrap();
+    assert_eq!(synthetic.source(), &CredSource::Synthetic);
+    assert_eq!(synthetic.policy().text(), "");
+    for policy in ["tls_send(issuer.test)", "mac", "kdf", "wrap"] {
+        assert!(CredGrant::parse(&format!("Cred:issuer=synthetic-v1 {policy}")).is_err());
+        assert!(CredGrant::new("issuer", "synthetic-v1", policy).is_err());
+    }
+    assert!(CredGrant::new("issuer", "imds", "").is_err());
+    assert!(CredGrant::with_policy("issuer", "imds", SecretPolicy::default()).is_err());
 
     // LaunchPlan derives grant_mask and per-kind bindings directly from parameters.
     use hirsel_core_ids::launch::GrantKind;

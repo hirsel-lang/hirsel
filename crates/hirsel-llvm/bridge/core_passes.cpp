@@ -16,7 +16,10 @@
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
+#include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/Transforms/Utils/LowerMemIntrinsics.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/MDBuilder.h>
@@ -480,11 +483,36 @@ static void outline_step_refill(llvm::Module &m) {
     builder.CreateRet(status);
 }
 
+// Loop idiom recognition can introduce memory intrinsics even when the
+// input only contains element operations. Expand after the last such pass.
+static void close_memory_operations(llvm::Module &module) {
+    using namespace llvm;
+    TargetTransformInfo tti(module.getDataLayout());
+    SmallVector<MemIntrinsic *, 16> work;
+    for (Function &f : module)
+        for (Instruction &i : instructions(f))
+            if (auto *op = dyn_cast<MemIntrinsic>(&i)) work.push_back(op);
+    for (MemIntrinsic *op : work) {
+        if (auto *fill = dyn_cast<MemSetInst>(op))
+            expandMemSetAsLoop(fill);
+        else if (auto *copy = dyn_cast<MemCpyInst>(op))
+            expandMemCpyAsLoop(copy, tti);
+        else if (auto *move = dyn_cast<MemMoveInst>(op)) {
+            if (!expandMemMoveAsLoop(move, tti)) continue;
+        } else {
+            continue;
+        }
+        op->eraseFromParent();
+    }
+}
+
 extern "C" void hirsel_llvm_prepare_codegen(LLVMModuleRef module, int profile, uint64_t frame_limit) {
     if (profile != HIRSEL_CODEGEN_DEV)
         for (llvm::Function &f : *llvm::unwrap(module))
             if (!f.isDeclaration()) begin_conditional_slots(f);
     outline_step_refill(*llvm::unwrap(module));
+    if (llvm::unwrap(module)->getNamedMetadata("hirsel.protected"))
+        close_memory_operations(*llvm::unwrap(module));
     if (profile == HIRSEL_CODEGEN_SPEED) hirsel_llvm_align_release_functions(module);
     if (profile == HIRSEL_CODEGEN_DEV) {
         lowerPacketPrefixes(*llvm::unwrap(module));

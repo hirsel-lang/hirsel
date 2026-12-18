@@ -528,6 +528,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 self.refuse_compared("LANG-12", at, "region", "type", message);
                 return ERROR;
             }
+            if decl.role == Some(Role::Secret) && t != ERROR && !p.secret_payload(&self.t, t) {
+                self.refuse("SECRET-1", at, crate::decls::secret::PAYLOAD);
+                return ERROR;
+            }
             if decl.role == Some(Role::Cell) && self.element_refused(at, t) {
                 return ERROR;
             }

@@ -56,7 +56,7 @@ pub(super) fn launch(producer: u8) -> FunctionIdentity {
 pub(super) const THUNK: u8 = 70;
 
 /// `begin(dir: Dir, ticks: Clock, lamp: Lamp, take T)` paired with the
-/// client's `producer(token: Secret) -> Result[T, E]`.
+/// client's `producer(token: Secret[Bytes]) -> Result[T, E]`.
 pub(super) fn inventory(producer: u8) -> DriverInventory {
     let slots = vec![
         slot(1, 0, "dir", DIR),

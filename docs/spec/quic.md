@@ -49,8 +49,8 @@ pub type EndpointConfig: cross {
     retry: Retry,
     ack: AckPolicy,
     path: PathPolicy,
-    reset_key: Secret,
-    token_key: Secret,
+    reset_key: Secret[Bytes],
+    token_key: Secret[Bytes],
     limits: EndpointLimits
 }
 pub type EndpointLimits: cross {
@@ -209,7 +209,7 @@ current path MTU. After `Connected`, each change to it is reported once as `Data
 `quic.handshake` declares the identity and pin types.
 
 ```hirsel signatures quic/handshake
-pub type Identity: send = Identity(chain: List[Bytes], key: Secret, alg: SignAlg)
+pub type Identity: send = Identity(chain: List[Bytes], key: Secret[Bytes], alg: SignAlg)
 pub type Pin = Spki(Inline[u8, 32]) | Cert(Inline[u8, 32])
 ```
 

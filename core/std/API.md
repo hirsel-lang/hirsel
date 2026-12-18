@@ -3,7 +3,7 @@
 Admit a module to `std` when it meets all three conditions. It is universal across real
 Hirsel services and CLIs. It has one settled, familiar shape with either an RFC or a spec
 behind it or an implementation under about 300 lines. It must get a Hirsel invariant right,
-such as `bound bytes` and `Capacity`, `Secret` redaction, explicit capabilities, constant-time
+such as `bound bytes` and `Capacity`, `Secret[T]` redaction, explicit capabilities, constant-time
 cryptography, or deterministic simulation with `Clock` and `Pcg`. As a tie-breaker, put
 it in `std` if an agent would otherwise hand-roll 80 lines of subtle, bug-prone boilerplate.
 

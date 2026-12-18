@@ -305,12 +305,12 @@ mod tests {
         use std::fs;
 
         let mut inputs = hirsel_driver_fixtures::native_source_inputs(
-            "pub fn main(k: Secret) -> Result[(), Exit] { runner.describe_launch() }",
+            "pub fn main(k: Secret[Bytes]) -> Result[(), Exit] { runner.describe_launch() }",
             work,
         );
         let core = work.join("core.hirsel");
         let declarations = fs::read_to_string(&core).unwrap();
-        fs::write(core, declarations + "pub opaque resource type Secret\n").unwrap();
+        fs::write(core, declarations + "pub opaque type List[T]\npub type Bytes = List[u8]\npub opaque resource type Secret[T]\n").unwrap();
         let runner = work.join("runner.hirsel");
         fs::write(
             &runner,

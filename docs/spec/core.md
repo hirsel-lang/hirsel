@@ -122,7 +122,7 @@ the format's u32 field. Fixed-width scalar and key writers return unit.
 | `Places`, `Seed`, `ServingEntry`, `Hub[A, R]`, `ChildCall[A, R]` ([CAP-4](capabilities.md#cap-4-entry-grants)) | plain | `shareable`, `send` | 8 | capability |
 | `Cores` ([CONC-15](tasks.md#conc-15-units)) | resource, mechanical | `send` | 8 | capability |
 | `Code[F]`, `CodeSlot[F]` ([PACK-14](packing.md#pack-14-loading-and-calling-an-entry)) | resource, mechanical | `send` | 8 | resource |
-| `Secret` ([TLS-5](tls.md#tls-5-secrets)) | resource, mechanical | `send` | 8 | resource |
+| `Secret[T]` ([TLS-5](tls.md#tls-5-secrets)) | resource, mechanical | `send` | 8 | resource |
 | `KeyShare`, `Schedule`, `Sealer`, `Opener`, `HeaderMask` ([TLS-8](tls.md#tls-8-packet-ciphers-and-key-agreement)) | resource, mechanical | `send` | 8 | resource |
 | `Foreign[I]` ([FFI-4](foreign.md#ffi-4-the-foreign-capability)) | plain | `shareable`, `send` | 8 | capability |
 | `Exec` ([EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing)) | plain | `shareable`, `send` | 8 | capability |
@@ -919,7 +919,7 @@ Outcome: success.
   nothing. Bytes the host supplies afterwards go to the next read. The provider never
   changes the flags of the inherited descriptor
   ([stdin](../../core/std/api/stdin.md)). `stdin.read_secret(i, uses, until)` reads one
-  terminal line with echo off into a `Secret` and restores the terminal's modes before it
+  terminal line with echo off into a `Secret[Bytes]` and restores the terminal's modes before it
   returns ([secret input](../../core/std/api/stdin.md#secret-input)). `stdin.is_terminal(i)`, `stdout.is_terminal(o)`
   and `stderr.is_terminal(e)` return the stream's **terminal bit**: whether its descriptor
   referred to a terminal when the run started. The launcher takes the bit once per granted

@@ -32,7 +32,7 @@ pub fn access(e: Env) -> u8 {
     0
 }
 
-pub fn main(e: Env, secret: Secret) -> Result[(), Exit] {
+pub fn main(e: Env, secret: Secret[Bytes]) -> Result[(), Exit] {
     let status = access(e)
     if status == 0 { Ok(()) } else { Error(Exit(status: status)) }
 }
@@ -218,7 +218,7 @@ fn dir_authority_refuses_secret_source_overlap() {
     std::fs::create_dir(&secrets).unwrap();
     std::fs::create_dir(&other).unwrap();
     std::fs::write(secrets.join("key"), "fixture").unwrap();
-    let source = "pub fn main(files: Dir, key: Secret) -> Result[(), Exit] { Ok(()) }";
+    let source = "pub fn main(files: Dir, key: Secret[Bytes]) -> Result[(), Exit] { Ok(()) }";
     let mut request = source_request(source, dir.path());
     request.inputs.packages[1] =
         PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();

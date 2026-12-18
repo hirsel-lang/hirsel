@@ -197,6 +197,7 @@ impl Program<'_> {
             is_test: false,
             codec_value: false,
             private_kernel: false,
+            secret_fn: false,
             private_operands: false,
             cold: false,
             path,

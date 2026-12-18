@@ -4,20 +4,22 @@ use hirsel_core_ids::native_import;
 impl HostOp {
     pub const fn provider_code(self) -> Option<u8> {
         Some(match self {
-            Self::DirRestrict => return None,
+            Self::DirRestrict
+            | Self::CredBegin
+            | Self::CredCommit
+            | Self::CredReference
+            | Self::CredUseChecked => return None,
             Self::OpenRegular => hirsel_core_ids::host_op::OPEN_REGULAR,
             Self::ClassifyExecutable => hirsel_core_ids::host_op::CLASSIFY_EXECUTABLE,
             Self::ReadLink => hirsel_core_ids::host_op::READ_LINK,
             Self::CreateExecutable => hirsel_core_ids::host_op::CREATE_EXECUTABLE,
             Self::CreateLink => hirsel_core_ids::host_op::CREATE_LINK,
-            Self::MlKemDraw
-            | Self::SecretOfferClient
+            Self::SecretOfferClient
             | Self::SecretAnswerServer
             | Self::SecretFinishClient
             | Self::ScheduleTls13Pq
             | Self::SecretAgreementKey
             | Self::SecretAgreeWith
-            | Self::MlKemShared
             | Self::SecretTicketKey
             | Self::SecretTicketSeal
             | Self::SecretTicketOpen
@@ -64,6 +66,10 @@ impl HostOp {
             Self::CompilerEvaluate => native_import::hirsel_core_compiler_evaluate,
             Self::CompilerReadSource => native_import::hirsel_core_compiler_read_source,
             Self::CredFetch => native_import::hirsel_core_cred_fetch,
+            Self::CredBegin => native_import::hirsel_core_cred_begin,
+            Self::CredCommit => native_import::hirsel_core_cred_commit,
+            Self::CredReference => native_import::hirsel_core_cred_reference,
+            Self::CredUseChecked => native_import::hirsel_core_cred_use_checked,
             Self::Listen => native_import::hirsel_core_host_listen,
             Self::ListenWith => native_import::hirsel_core_host_listen_with,
             Self::TcpSetOption => native_import::hirsel_core_host_tcp_set_option,
@@ -125,7 +131,6 @@ impl HostOp {
             Self::TlsHandshakePsk => native_import::hirsel_core_tls_handshake_psk,
             Self::TlsResumptionMaster => native_import::hirsel_core_tls_resumption_master,
             Self::TlsDerive => native_import::hirsel_core_tls_derive,
-            Self::SecretDeriveHkdf => native_import::hirsel_core_secret_derive_hkdf_sha256,
             Self::SecretDeriveArgon2id => native_import::hirsel_core_secret_derive_argon2id,
             Self::SecretVerifyHmac => native_import::hirsel_core_secret_verify_hmac_sha256,
             Self::SecretHmacSha384 => native_import::hirsel_core_secret_hmac_sha384,
@@ -138,8 +143,6 @@ impl HostOp {
             Self::SecretAnswerServer => native_import::hirsel_core_secret_answer_server,
             Self::SecretFinishClient => native_import::hirsel_core_secret_finish_client,
             Self::ScheduleTls13Pq => native_import::hirsel_core_schedule_tls13_pq,
-            Self::MlKemDraw => native_import::hirsel_core_mlkem_draw,
-            Self::MlKemShared => native_import::hirsel_core_mlkem_shared,
             Self::SecretTicketKey => native_import::hirsel_core_secret_ticket_key,
             Self::SecretTicketSeal => native_import::hirsel_core_secret_ticket_seal,
             Self::SecretTicketOpen => native_import::hirsel_core_secret_ticket_open,

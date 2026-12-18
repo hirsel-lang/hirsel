@@ -49,19 +49,19 @@ pub fn hmac.sha1(key: Bytes, data: Bytes) -> Inline[u8, 20]
 
 ```
 pub type MacError: codec + cross = Denied()
-pub fn secret.hmac_sha1(s: Secret, data: Bytes) -> Result[Inline[u8, 20], MacError]
-pub fn secret.hmac_sha256(s: Secret, data: Bytes) -> Result[Inline[u8, 32], MacError]
-pub fn secret.hmac_sha384(s: Secret, data: Bytes) -> Result[Inline[u8, 48], MacError]
-pub fn secret.hmac_sha512(s: Secret, data: Bytes) -> Result[Inline[u8, 64], MacError]
-pub fn secret.verify_hmac_sha1(s: Secret, data: Bytes, tag: Bytes) -> Result[bool, MacError]
-pub fn secret.verify_hmac_sha256(s: Secret, data: Bytes, tag: Bytes) -> Result[bool, MacError]
-pub fn secret.verify_hmac_sha384(s: Secret, data: Bytes, tag: Bytes) -> Result[bool, MacError]
-pub fn secret.verify_hmac_sha512(s: Secret, data: Bytes, tag: Bytes) -> Result[bool, MacError]
+pub fn secret.hmac_sha1(s: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 20], MacError]
+pub fn secret.hmac_sha256(s: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 32], MacError]
+pub fn secret.hmac_sha384(s: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 48], MacError]
+pub fn secret.hmac_sha512(s: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 64], MacError]
+pub fn secret.verify_hmac_sha1(s: Secret[Bytes], data: Bytes, tag: Bytes) -> Result[bool, MacError]
+pub fn secret.verify_hmac_sha256(s: Secret[Bytes], data: Bytes, tag: Bytes) -> Result[bool, MacError]
+pub fn secret.verify_hmac_sha384(s: Secret[Bytes], data: Bytes, tag: Bytes) -> Result[bool, MacError]
+pub fn secret.verify_hmac_sha512(s: Secret[Bytes], data: Bytes, tag: Bytes) -> Result[bool, MacError]
 
 pub type JwsMacAlg = Sha256 | Sha384 | Sha512
 pub type JwsMacError = Denied() | ShortKey()
-pub fn secret.jws_hmac_sign(s: Secret, alg: JwsMacAlg, data: Bytes) -> Result[Inline[u8, 64], JwsMacError]
-pub fn secret.jws_hmac_verify(s: Secret, alg: JwsMacAlg, data: Bytes, tag: Bytes) -> Result[bool, JwsMacError]
+pub fn secret.jws_hmac_sign(s: Secret[Bytes], alg: JwsMacAlg, data: Bytes) -> Result[Inline[u8, 64], JwsMacError]
+pub fn secret.jws_hmac_verify(s: Secret[Bytes], alg: JwsMacAlg, data: Bytes, tag: Bytes) -> Result[bool, JwsMacError]
 ```
 
 The runtime reads the key from run-owned memory. It compares full-length tags in
@@ -106,7 +106,7 @@ The `MacError` codec writes only the denial tag.
 
 `secret.derive_digest(s, alg, prefix, inner, suffix, uses)` hashes the prefix, the
 secret's bytes, and the suffix in that order. `Raw` uses the secret bytes directly.
-`Base64` uses their padded standard encoding. The digest stays in a new `Secret`
+`Base64` uses their padded standard encoding. The digest stays in a new `Secret[Bytes]`
 with the requested policy. `Md5` is for TURN interoperability. `Sha256` with
 `Raw` requires at least one nonempty affix.
 

@@ -2,7 +2,8 @@ use super::HostOp;
 
 impl HostOp {
     pub const fn waits(self) -> bool {
-        !self.is_media()
+        !self.cred_intake()
+            && !self.is_media()
             && !self.is_secret_derivation()
             && !matches!(
                 self,
@@ -32,8 +33,6 @@ impl HostOp {
                     | HostOp::SecretJwsHmacSign
                     | HostOp::SecretJwsHmacVerify
                     | HostOp::SecretVerifyHmac
-                    | HostOp::MlKemDraw
-                    | HostOp::MlKemShared
                     | HostOp::SecretTicketKey
                     | HostOp::SecretTicketSeal
                     | HostOp::SecretTicketOpen

@@ -59,7 +59,7 @@ fn startup_refusals(backend: Backend) {
         assert_eq!(std::fs::read_dir(&effects).unwrap().count(), 0);
     }
 
-    let three = r#"pub fn main(files: Dir, key: Secret, output: Stdout) -> Result[(), Exit] waits {
+    let three = r#"pub fn main(files: Dir, key: Secret[Bytes], output: Stdout) -> Result[(), Exit] waits {
         result.unwrap(stdout.write(output, "entered\n"));
         Ok(())
     }"#;
@@ -180,7 +180,7 @@ fn startup_refusals(backend: Backend) {
         "not started: grant `Telemetry` for parameter `t` is not in the run's configuration; pass --grant Telemetry\n",
     );
 
-    let serving = r#"pub fn main(key: Secret, output: Stdout) -> Result[(), Exit] waits {
+    let serving = r#"pub fn main(key: Secret[Bytes], output: Stdout) -> Result[(), Exit] waits {
         result.unwrap(stdout.write(output, "entered\n"))
         Ok(())
     }"#;

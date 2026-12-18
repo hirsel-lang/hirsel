@@ -25,8 +25,13 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod intake;
 mod startup;
 mod sts;
+pub use intake::{
+    hirsel_core_cred_begin, hirsel_core_cred_commit, hirsel_core_cred_reference,
+    hirsel_core_cred_use_checked,
+};
 pub use startup::{GrantOperations, hirsel_core_os_cred_ops};
 use sts::assume_role;
 
@@ -34,6 +39,7 @@ use sts::assume_role;
 /// and the provider handle its fetches carry (a tape's grant handle, or 0).
 #[derive(Clone)]
 pub struct Granted {
+    issuer: Option<Arc<Mutex<intake::Issuer>>>,
     pub record: CredGrant,
     pub(crate) sealed: Option<Arc<SecretBytes>>,
     workdir: Option<Arc<OwnedFd>>,
@@ -87,6 +93,8 @@ impl Granted {
 
     pub fn bound(record: CredGrant, handle: u64, imds_ttl_s: u32) -> Self {
         Self {
+            issuer: matches!(record.source(), CredSource::Synthetic)
+                .then(|| Arc::new(Mutex::new(intake::Issuer::default()))),
             sealed: None,
             workdir: None,
             imds_ttl_s,
@@ -296,6 +304,7 @@ unsafe extern "C" fn submit_on_stack(state: *mut u8, request: *mut Request) -> O
     let result = completion.clone();
     let helper = hirsel_core_net::pool::submit(move || {
         let answer = match source {
+            CredSource::Synthetic => Err(failure(INVALID, 0, 0, 0)),
             CredSource::Sealed(_) => sealed
                 .as_ref()
                 .ok_or_else(|| failure(MALFORMED, 0, 0, 0))
@@ -809,6 +818,9 @@ pub unsafe extern "C" fn hirsel_core_cred_fetch(
         // A describe run's inert designation has no grant behind it; its
         // provider denies the request before any source is used.
         let grant = (hirsel_core_capability_handle(context, cred) as *const Granted).as_ref();
+        if grant.is_some_and(|g| g.issuer.is_some()) {
+            return failure(INVALID, 0, 0, 0);
+        }
         let (key_id, token) = (&mut *key_id, &mut *token);
         let mut fetch = CredRequest {
             sealed: grant.and_then(|g| g.sealed.clone()),

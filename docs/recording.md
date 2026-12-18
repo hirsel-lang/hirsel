@@ -271,7 +271,7 @@ designation's delivery position. It holds no byte of the line and no length
 | `SECRET_MAC` redaction ([secrets](spec/tls.md#tls-5-secrets)) | object 0; mode 19 `redactor` and `redactor_add`, 20 `redact`, 21 `redact_finish`; canonical args = mode, the count of secrets the redactor holds, the bytes read since its last finish, for mode 19 the added secret's designation and policy, and `chunk` | the outcome; for modes 20 and 21 the appended bytes |
 | `SECRET_MAC` AEAD ([secrets](spec/tls.md#tls-5-secrets)) | object 0; mode 5 `aead_seal`, 6 `aead_open`; canonical args = mode, key designation and policy, algorithm, nonce (a `Public` nonce's bytes, or a `Sealed` nonce's designation, policy and `seq`, never its bytes), associated data, plaintext or sealed bytes, and output spare | the refusal or the appended bytes, including the authenticated plaintext for open |
 | `MEDIA_KEY_SHARE` ([packet ciphers and key agreement](spec/tls.md#tls-8-packet-ciphers-and-key-agreement)) | object 0. Canonical args bind the Random designation, group and public buffer spare. | The delivery position and public key bytes. Replay holds a share ticket with no private key. |
-| `MEDIA_SIGN_KEY` ([packet ciphers and key agreement](spec/tls.md#tls-8-packet-ciphers-and-key-agreement)) | root-owned key generator at object 0. Mode 0 (`sign_key`): canonical args bind the `SignAlg`, Random designation, signing policy and public buffer spare. Mode 1 (`sign_key_from_seed`): byte `0x80`, the `SignAlg`, the seed's origin, the spare and the policy. | The delivery position and the public half: Ed25519's 32 bytes, P-256's 65-byte point or ML-DSA-65's 1952 bytes. Mode 1 may instead deliver `Invalid` for a seed that is not 32 bytes, with no public bytes. The Secret’s document stays with the provider. |
+| `MEDIA_SIGN_KEY` ([packet ciphers and key agreement](spec/tls.md#tls-8-packet-ciphers-and-key-agreement)) | root-owned key generator at object 0. Mode 0 (`sign_key`): canonical args bind the `SignAlg`, Random designation, signing policy and public buffer spare. Mode 1 (`sign_key_from_seed`): byte `0x80`, the `SignAlg`, the seed's origin, the spare and the policy. | The delivery position and the public half: Ed25519's 32 bytes, P-256's 65-byte point or ML-DSA-65's 1952 bytes. Mode 1 may instead deliver `Invalid` for a seed that is not 32 bytes, with no public bytes. The `Secret[Bytes]` document stays with the provider. |
 | `MEDIA_CAPTURE` ([packet ciphers and key agreement](spec/tls.md#tls-8-packet-ciphers-and-key-agreement)) | The unit's media outcome at object 0. Canonical args bind the operation, public arguments and writable spare. | A child origin, public output bytes, or a refusal. Ticket mint (26) returns a designation, seal (27) returns ciphertext, and open (28) returns a PSK designation and authenticated metadata. HSE1 recipient (29) returns the 1,568-byte public key, open (30) returns nothing and the `Opening` is the host's, open_chunk (31) returns the chunk's plaintext written over the sealed chunk, seal (32) returns H ‖ R ‖ MAC and the `Sealer` is the host's, and seal_chunk (33) returns the sealed chunk with its tag written over the plaintext; their canonical args bind the key's origin and policy or Random designation, the operation's public operands and, for chunks, the index, proof and input bytes. Replay validates the delivery shape before it writes any bytes. |
 | `MEDIA_AGREEMENT` ([packet ciphers and key agreement](spec/tls.md#tls-8-packet-ciphers-and-key-agreement)) | registry verdict at object 0 in the constructor's or `secret.agree`'s unit. Canonical args bind the constructor's public operands and the share's origin, named within the unit: origin kind 1 and a host share's delivery position, origin kind 0 and a virtual share's number among the key object and registry entry charges its unit admitted, or origin kind 2 and an arrived share's ordinal where it arrived; no part is a run-wide count. `agree`'s bind side 2, the group, its policy text and `peer`. | `Invalid` (0), accepted (1), or `Issued` (2). Replay supplies the verdict without an agreement provider call. |
 | `SCRAM` | half ordinal; canonical args = secret designation, `client_first`, `server_first`, `before`, `after`, `until` | the outcome, and the committed count on failure. The new `Scram`'s ordinal on success. |
@@ -606,7 +606,7 @@ their commands run.
 ## Credentials
 
 A recording holds what servers sent to the run, exactly as received, so a recording of a
-run that used a `Net` grant for a TLS session, sent through a `Secret`, or received minted
+run that used a `Net` grant for a TLS session, sent through a `Secret[Bytes]`, or received minted
 tokens, `Authorization` headers, `Random` bytes or environment values holds credentials. Every recording is
 treated as **credential-bearing**:
 
@@ -827,7 +827,7 @@ and `--anchors DIR`<!-- doc-ref: planned --> reads them.
 ### Values and expressions
 
 - Locals, arguments and captured values are read from the unit's state through the debug
-  map. A `Secret` shows its designation; it has no bytes in a replay.
+  map. A `Secret[Bytes]` shows its designation; it has no bytes in a replay.
 - A watch, hover or breakpoint condition is compiled against the stopped frame's scope and
   run on a clone of the unit under a host with no provider and a step bound. A session's
   state and position are the same before and after any evaluation.
@@ -936,10 +936,10 @@ refunded.
 **Charges released by a run-wide count.** Five charges are released when the last of
 holders that can sit in several units is dropped: an agreement registry entry's 48 bytes
 ([packet ciphers and key agreement](spec/tls.md#tls-8-packet-ciphers-and-key-agreement)), the charge that `narrow` or
-`provide.secret` admitted for a `Secret` designation, and the charge of the sealed bytes
+`provide.secret` admitted for a `Secret[Bytes]` designation, and the charge of the sealed bytes
 behind one, which `seal` or the derivation admitted and which is released with the last
 designation of those bytes, a `Shared` node's charges and a connection's charges.
-`share` adds holders, a `Secret` is `cross`, and the counts are
+`share` adds holders, a `Secret[Bytes]` is `cross`, and the counts are
 run-wide, so whether a given drop is the last one follows the order of drops in every unit,
 which replay does not keep. One rule covers all five, every time, whether or not a holder
 ever left the unit:
@@ -1144,11 +1144,11 @@ changes no program observation ([Laws](#laws)). Its body is one of:
 | close | the inbox's ordinal (its last client was cleaned in another unit) |
 | seal answer | the ordinal of the connection whose inbox this unit cleaned. When it comes depends on how many sends other units had accepted before the seal, so the replaying unit takes the recorded answer and makes none of its own |
 | settlement of a waiting send | the send's issue position in this stream; `Accepted` with its `send_seq`, `Closed` with the returned item in full, or `Withdrawn` |
-| helper end | the helper handle's ordinal; the result in full with its handle snapshots, or the causes; the helper's residual steps (Step accounts, below); the bytes of the helper's run grants the owner keeps charged through its own end; and each survivor charge the owner keeps ([units](spec/tasks.md#conc-15-units)): every open connection, `Shared` node, held `Secret` designation, held sealed bytes, live key object or unretired agreement registry entry ([packet ciphers and key agreement](spec/tls.md#tls-8-packet-ciphers-and-key-agreement)), and unretired `UdpSocket` pool or group queue the helper paid for, each with its ordinal and amount |
+| helper end | the helper handle's ordinal; the result in full with its handle snapshots, or the causes; the helper's residual steps (Step accounts, below); the bytes of the helper's run grants the owner keeps charged through its own end; and each survivor charge the owner keeps ([units](spec/tasks.md#conc-15-units)): every open connection, `Shared` node, held `Secret[Bytes]` designation, held sealed bytes, live key object or unretired agreement registry entry ([packet ciphers and key agreement](spec/tls.md#tls-8-packet-ciphers-and-key-agreement)), and unretired `UdpSocket` pool or group queue the helper paid for, each with its ordinal and amount |
 | last release | the connection's making stream and its ordinal there, its retained header and its unused room |
 | shared release | the `Shared` node's home stream and its ordinal there |
 | cancel | nothing: a cancellation request for this unit's root |
-| refund | whether it is counted, and the limit ordinal and amount: a plain refund another unit posted to this unit's mailbox (a key object whose charge this unit admitted and whose holder ended elsewhere, among others), or the counted release of a charge released by a run-wide count (above): a registry entry, a `Secret` designation, the sealed bytes behind one, or a key object a helper's end handed this unit, at the paying unit's own drop or at a drain. A post that carries a UDP retirement is its `RETIRED` frame, not a refund take |
+| refund | whether it is counted, and the limit ordinal and amount: a plain refund another unit posted to this unit's mailbox (a key object whose charge this unit admitted and whose holder ended elsewhere, among others), or the counted release of a charge released by a run-wide count (above): a registry entry, a `Secret[Bytes]` designation, the sealed bytes behind one, or a key object a helper's end handed this unit, at the paying unit's own drop or at a drain. A post that carries a UDP retirement is its `RETIRED` frame, not a refund take |
 | shared wake | the shared receive's ordinal among the run's shared receives ([NET-20](spec/net.md#net-20-shared-receives)): the scheduler published its note here. A pump take |
 | shared take | the shared receive's ordinal, the name the socket was added under, and what the take got: the bytes in full, the peer's end, or the failure's errno. An in-operation take; a take that found nothing writes none |
 | shared send | the shared receive's ordinal, the name the write half was lent under, and what it answered: a send's or commit's committed byte count, its terminal error, or the wake `shared_writable` returned with its count. An in-operation take; a send that would block and a `shared_writable` with no wake due write none, and neither does a served socket's member, whose server answers again on replay. The wake of a watched inbox or of reserved room is recorded the same way under its key; a replay makes no reservation and takes those wakes from here |
@@ -1185,20 +1185,20 @@ what the receiving unit can observe of it without a host operation:
 | `Socket`, `Listener`, `UdpSocket` | its direction, the bound or peer address, the negotiated protocol, peer digest and binding where they exist, and the readiness and protocol state already observed |
 | a capability | its kind and its rule list in the grant snapshot encoding above (a narrowed `Net` holds its narrowed rules) |
 | a capability of virtual construction | its kind and its home unit's stream number; no rule list and no cell state. Every operation on it in the receiving unit passes the replay point there (virtual capabilities across units, above) |
-| `Secret` designation | its designation (below) and its canonical policy |
+| `Secret[Bytes]` designation | its designation (below) and its canonical policy |
 | `KeyShare`, `Schedule`, `Sealer`, `Opener`, `HeaderMask` | its origin and profile; a schedule's stage, generations, retired spaces and sender ledger; a sealer's floor and highest sealed counter per domain; never key bytes |
 | `AgreementKey` | none: it has no recorded form. `secret.agreement_key` and `secret.agree_with` are `Denied` in a recording or a replay before any draw, charge or write, and no operation frame is written |
 | `Args`, `Child`, `Unique`, `Site`, `StaticFn`, a plain `fn` | as plain bytes; a function as its code descriptor |
 
 A snapshot starts with its kind tag: `Client` 0, `Shared` 1, `Socket` 2, `Listener` 3,
-`UdpSocket` 4, capability 5, virtual capability 6, `Secret` 7, `KeyShare` 8, `Schedule` 9,
+`UdpSocket` 4, capability 5, virtual capability 6, `Secret[Bytes]` 7, `KeyShare` 8, `Schedule` 9,
 `Sealer` 10, `Opener` 11, `HeaderMask` 12, homed capability 13, served Dir 14, marker
 capability 15 (`Foreign` or `Telemetry`), `Publisher` 16, `Reader` 17. Any other tag is corrupt. Plain values have no
 tag: the receiving type's layout says where they are. Because capabilities are plain, the
 `cross` descriptor of a value lists every capability word it holds, inside list elements,
 variants and `Shared` payloads included, so the recorder can snapshot each one.
 
-A `Secret` or key object that arrives has no bytes on replay in the receiving unit, whatever
+A `Secret[Bytes]` or key object that arrives has no bytes on replay in the receiving unit, whatever
 it had where it was made, so every use of it there passes the replay point with an issue
 and a delivery.
 
@@ -1220,7 +1220,7 @@ the position of the `SECRET_KDF`, credential, `MEDIA_SIGN_KEY`, `STDIN_SECRET` o
 `secret.agree` of an opaque share, `MEDIA_AGREEMENT` delivery. No count is run-wide. A designation that arrives keeps its origin. The canonical arguments
 of `SEND_SECRET`, `SECRET_MAC` and `SECRET_KDF` bind the full designation. Every field that
 holds a designation, in these arguments, `SCRAM`, `TLS_ACCEPT`, a schedule import and a
-`Secret` snapshot (tag 7), writes it as origin kind `u8`, stream `u32`, ordinal `varint`.
+`Secret[Bytes]` snapshot (tag 7), writes it as origin kind `u8`, stream `u32`, ordinal `varint`.
 
 Connection send admission and withdrawal take effect at the sending unit's current
 position. Replay supplies the recorded admission or waiting ID and resolves a cancellation
@@ -1416,16 +1416,16 @@ unit's stream alone and leaves the other streams unread.
 
 **What this build replays.** Every stream replays as above, each helper as a unit of its
 own from its stream's entry, on the pool beside the root, when its entry's value, its helper ends' results, and its items hold plain bytes, lists (including lists whose elements hold handles or functions),
-functions, granted capabilities, marker capabilities (`Foreign`, `Telemetry`), `Secret`s (other than derived or unwrapped), `KeyShare`s, `Client`s, `Shared` holders (plain payloads, foreign `Shared[Bytes]`, and nested-owner `Shared[T]` payloads unpacked from `BLOB_STREAM` into per-unit stand-in nodes), and TCP `Socket`s or `Listener`s. A helper's entry capability becomes an object of the helper's stream, by the
+functions, granted capabilities, marker capabilities (`Foreign`, `Telemetry`), `Secret[Bytes]` values (other than derived or unwrapped), `KeyShare`s, `Client`s, `Shared` holders (plain payloads, foreign `Shared[Bytes]`, and nested-owner `Shared[T]` payloads unpacked from `BLOB_STREAM` into per-unit stand-in nodes), and TCP `Socket`s or `Listener`s. A helper's entry capability becomes an object of the helper's stream, by the
 ordinal the entry gives it. Helper-end survivors are kept by their owner under their `SurvivorName` and released at the recorded `LastRelease`, `SharedRelease`, foreign `RETIRED`, or tag-9 `Refund` take (during replay, the limit forest holds real foreign refund posts and credits each refund at its take). Waiting sends (`CONN_SEND` `ISSUE`) enter a pending-send ledger resolved by their tag-3 settlement take (`Accepted`, `Closed`, or `Withdrawn`), returning detached crossing sockets on refusal. When every started stream has its verdict, the replay writes the
 lines that are not `Sealed`, as below, and exits 1 if it wrote any, else 0.
 The unit pumps when a scheduler take is due, even if every task waits for a helper.
 What this build does not replay yet stops the replay with
 `replay: refused: WHY` and exit 2 for the whole replay, as a refusal at open does: an entry, result or item holding a `Schedule`, a
-`Sealer`, an `Opener`, a `HeaderMask`, a `UdpSocket`, or a `Secret` derived or unwrapped in another unit (its
+`Sealer`, an `Opener`, a `HeaderMask`, a `UdpSocket`, or a `Secret[Bytes]` derived or unwrapped in another unit (its
 designation does not say whether the program held its parent's bytes); and an entry, result or item holding a capability of
 virtual construction (including a virtual-provider `Net`) or an `Env`, `Exec` or `Cred` capability, whose rules the
-root's startup holds by its own ordinals. A granted or narrowed `Net` capability replays: its tag 5 snapshot carries its recorded rules and installs them under the receiving unit's arrival ordinal. Any other arriving granted capability replays as its tag 5 snapshot, numbered where it arrives and granted on the receiving unit's own cell with the kind and stored bytes the snapshot carries, so its operations are checked against that unit's stream. An arriving `Secret` replays as its designation and
+root's startup holds by its own ordinals. A granted or narrowed `Net` capability replays: its tag 5 snapshot carries its recorded rules and installs them under the receiving unit's arrival ordinal. Any other arriving granted capability replays as its tag 5 snapshot, numbered where it arrives and granted on the receiving unit's own cell with the kind and stored bytes the snapshot carries, so its operations are checked against that unit's stream. An arriving `Secret[Bytes]` replays as its designation and
 policy with no bytes behind it, as one holder with no charge: its charges stay with the
 unit that paid them, and only that unit's refund takes return them. An arriving `KeyShare`
 replays as its snapshot, numbered where it arrives, with no key and no charge: its
@@ -1495,7 +1495,7 @@ its last complete block. The launcher writes `record: truncated at N in UNIT: RE
 per truncated stream, ordered by spawn-index path, compared numerically. Its replay ends `Truncated` at that position.
 
 **Credentials.** A taken item, a helper's entry and its result are received plaintext, so
-they are stored in full and the recording stays credential-bearing. A `Secret` that moves
+they are stored in full and the recording stays credential-bearing. A `Secret[Bytes]` that moves
 between units moves as its designation, never as bytes.
 
 ### Offline verification
@@ -1708,7 +1708,7 @@ part is followed at once by the parts of the owner words inside its elements, el
 element, before the next owner word of the value that holds the sequence. Padding crosses
 as zero, including any bytes outside a variant's tag and active fields. A variant is its tag,
 in the plain bytes where its layout puts it, then its active case as a record of that case's
-fields: each owner word of that case (a sequence, client, socket, `Shared` holder, `Secret`,
+fields: each owner word of that case (a sequence, client, socket, `Shared` holder, `Secret[Bytes]`,
 capability or function word) gets a part, and nothing of another case does. The `cross`
 descriptor lists each case's owner words and padding behind a guard row that names the case
 by its tag word, both inline and in sequence elements. A variant laid out in the niche of one
@@ -1740,7 +1740,7 @@ receiving stream as a `varint`, then:
 | 4 `UdpSocket` | direction `u8`, always 0, any other value is `Corrupt`; bound address, 19 bytes; peer `u8` 0, or 1 followed by the connected address, 19 bytes |
 | 5 capability | grant kind `u8` as the `GRANT` frame writes it (`Dir` 0, `Net` 1, `Clock` 2, `Random` 3, `Stdout` 4, `Stderr` 5, `Stdin` 6, `Env` 7, `Process` 8, `Tasks` 9, `Exec` 13, `Cred` 14; a `random_tape` cell is `Random`; any other kind is `Corrupt`); then `bytes`: for `Net` its rule count `varint` and rules as the header's grant snapshot writes them after the `Net` kind byte, where the count may be 0 (a narrowing can keep no rule); for `Env` its record as the header writes it after the `Env` kind byte; for `Cred` its record after its kind byte; for `Exec` the profile snapshot; for `Dir` its read-only byte; for `Stdin`, `Stdout` and `Stderr` the terminal byte; for every other kind nothing |
 | 6 virtual capability | grant kind `u8`, as for tag 5; home stream `u32` |
-| 7 `Secret` | designation: origin kind `u8`, stream `u32`, ordinal `varint`; canonical policy text `bytes` |
+| 7 `Secret[Bytes]` | designation: origin kind `u8`, stream `u32`, ordinal `varint`; canonical policy text `bytes` |
 | 8 `KeyShare` | media origin (below); group `u8` (`X25519` 0, `P256` 1) |
 | 9 `Schedule` | media origin; profile; side `u8` (`Client` 0, `Server` 1, imported send 2, imported receive 3); stage `u8` (handshake 0, `Application` 1); send generation `u64`; receive generation `u64`; retired spaces `u8`, bit `i` for space `i`; exported `u8` (1 once `srtp` was called on it); ledger count `varint`, then per issued domain of a current send epoch its space `u8` and domain `u64`, sorted by space then domain. An SFrame sending schedule continues with the first KID `u64` and the width of the KID block in bits `u8` |
 | 10 `Sealer` | media origin; profile; space `u8`; domain `u64`; `floor` `u64`; sealed `u8` 0, or 1 followed by the highest sealed counter `u64` |
@@ -1833,7 +1833,7 @@ task bit. The head is followed by these fields in order:
   as a `varint` (0 for static text, which no limit pays for; the owner's join admits a
   message of that capacity, so its replay charges what the run did), for `Capacity` its requested and
   available bytes as two `u64`s, and nothing for the others.
-- A **survivor** is its kind `u8` (connection 0, `Shared` node 1, `Secret` designation 2,
+- A **survivor** is its kind `u8` (connection 0, `Shared` node 1, `Secret[Bytes]` designation 2,
   key object 3, agreement registry entry 4, `UdpSocket` pool 5, group queue 6, sealed bytes
   7, `Posted` register root 8), then for kinds 2 and 7 the designation's origin kind `u8`, then the stream `u32` that
   names it, its ordinal `varint` and its amount `u64`. The stream is the one that made the
@@ -2257,5 +2257,5 @@ recording. It runs against a controlled provider that the run's configuration ch
 | **Head boot stamp** (PLANNED) | a Store retry resamples time or replay uses the caller's clock | In the participating Runner entry harness force a Store retry. Check one head read and one stamp frame for the call, identical values in both executions of the body, and a fresh stamp for the next call. Replay with no host clock. |
 | **Complete Place transfer replay** | a later schedule divergence escapes a prefix replay | In the tape replay harness, freshly record the `keynote2` Place workload through account setup, concurrent transfers, balance verification and shutdown. Replay the whole recording and require `Sealed` at its natural end. |
 | **Replay is offline** | replay reaching the host or needing keys | Record an HTTPS GET against a loopback server. Replay it with a refuse-all inner provider, the server stopped, and the roots file removed. The response bytes, the protocol and the peer digest equal the recorded run's, and the inner provider records zero calls. |
-| **Replay without the secret** | replay reading the secret's source | Replay a recorded run that sent a `Secret` ([TLS verification](spec/tls.md#laws)) with the environment variable unset. The run starts, its outputs match byte for byte, and the inner provider records zero calls. |
-| **Secrets never reach a recording** | a secret's bytes appearing in a frame or digest | Search a recording of a `Secret`-sending run for the secret value, its base64 encoding, and its raw bytes: there are no hits. |
+| **Replay without the secret** | replay reading the secret's source | Replay a recorded run that sent a `Secret[Bytes]` ([TLS verification](spec/tls.md#laws)) with the environment variable unset. The run starts, its outputs match byte for byte, and the inner provider records zero calls. |
+| **Secrets never reach a recording** | a secret's bytes appearing in a frame or digest | Search a recording of a `Secret[Bytes]`-sending run for the secret value, its base64 encoding, and its raw bytes: there are no hits. |

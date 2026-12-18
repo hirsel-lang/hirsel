@@ -42,6 +42,11 @@ pub enum RtPtr {
         r: TypeId,
         with_env: bool,
     },
+    ProtectedRow {
+        inputs: u8,
+        random: bool,
+    },
+    ProtectedKernel(u8),
     StaticBytes,
     ByteStorage,
     PlainReadBytes,
@@ -170,6 +175,10 @@ pub enum RtOp {
     },
     ConnClient,
     SecretShare,
+    ProtectedInvoke {
+        inputs: u8,
+        random: bool,
+    },
     ConnSend {
         item: TypeId,
     },

@@ -4,6 +4,7 @@ use crate::{
     SecretPolicy, SecretUse,
     key_wrap::KeyFailure,
     packet_cipher::{PacketCipher, TAG_LEN},
+    protected::Payload,
     secret_kdf::Wiped,
 };
 use ring::aead;
@@ -105,16 +106,31 @@ pub struct AeadInput<'a> {
 /// to the bytes, so narrowing and sharing a designation do not expand again.
 /// The expanded key is zeroed with the bytes: ring wipes neither.
 pub struct SecretBytes {
+    payload: Payload,
     bytes: Zeroizing<Vec<u8>>,
     aead: [OnceLock<Result<Box<Wiped<PacketCipher>>, KeyFailure>>; 3],
 }
 
 impl SecretBytes {
     pub fn new(bytes: Zeroizing<Vec<u8>>) -> Self {
+        Self::with_payload(bytes, Payload::Bytes)
+    }
+
+    pub fn with_payload(bytes: Zeroizing<Vec<u8>>, payload: Payload) -> Self {
         Self {
+            payload,
             bytes,
             aead: Default::default(),
         }
+    }
+
+    pub fn payload(&self) -> Payload {
+        self.payload
+    }
+
+    pub fn replace_contents(&mut self, value: &[u8]) {
+        self.aead = Default::default();
+        self.bytes.copy_from_slice(value);
     }
 
     /// The bytes, for an import that takes custody of them (TLS-8, imports).

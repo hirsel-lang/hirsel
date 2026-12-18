@@ -278,7 +278,7 @@ fn packet_boundary() -> Result<(), Box<dyn std::error::Error>> {
         app.join("main.hirsel"),
         source
             + r#"
-fn import_pair(take sending: Secret, take receiving: Secret) -> Result[
+fn import_pair(take sending: Secret[Bytes], take receiving: Secret[Bytes]) -> Result[
     (packet.Sealer, packet.Opener), schedule.ScheduleError
 ] {
     let profile: schedule.Profile13 = Tls13(Aes128GcmSha256)
@@ -295,7 +295,7 @@ fn import_pair(take sending: Secret, take receiving: Secret) -> Result[
     Ok((take sealer, take opener))
 }
 
-pub fn open_pair(take tx: Secret, take rx: Secret, plan: u64) -> Result[Keys, Refusal] {
+pub fn open_pair(take tx: Secret[Bytes], take rx: Secret[Bytes], plan: u64) -> Result[Keys, Refusal] {
     match import_pair(take tx, take rx) {
         Ok((take sealer, take opener)) => Ok(Keys(send: Some(take sealer), receive: Some(take opener))),
         Error(error) => Error(schedule_error(plan, error, false)),

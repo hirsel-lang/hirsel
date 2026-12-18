@@ -401,7 +401,6 @@ const BUILTIN_SEMANTICS: &[(&str, Definitions)] = &[
             ("with_value", 3),
         ],
     ),
-    ("mlkem", &[("draw_private", 1), ("shared_secret", 1)]),
     (
         "net",
         &[
@@ -429,6 +428,16 @@ const BUILTIN_SEMANTICS: &[(&str, Definitions)] = &[
     (
         "prof",
         &[("count", 1), ("link", 1), ("mark", 1), ("unit_state", 1)],
+    ),
+    (
+        "protected",
+        &[
+            ("disclose", 1),
+            ("draw", 1),
+            ("reveal", 1),
+            ("seal", 1),
+            ("seal_private", 1),
+        ],
     ),
     (
         "rc",

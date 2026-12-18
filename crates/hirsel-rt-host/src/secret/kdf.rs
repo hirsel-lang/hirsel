@@ -1,17 +1,24 @@
 use super::*;
 use hirsel_core_net::{argon2id::Error as Argon2Error, secret_kdf::Derivation};
 
-pub(crate) const HKDF_MODE: u8 = 0x80;
+const PROTECTED_MODE: u8 = 0x80;
 pub const ARGON2ID_MODE: u8 = 0x81;
 pub const TLS13_MODE: u8 = 0x84;
 const DIGEST_MODE: u8 = 0x82;
 pub const BASE64_MODE: u8 = 0x83;
 
+/// Protected results have already been computed. Only the public length
+/// belongs to the existing FORMAT 36 request.
+pub enum Delivery {
+    Compute(Derivation),
+    Staged(u64),
+}
+
 pub struct KdfRequest<'a> {
     pub secret: &'a Secret,
     pub salt_or_prefix: &'a [u8],
     pub info_or_data: &'a [u8],
-    pub derivation: Option<Derivation>,
+    pub derivation: Option<Delivery>,
     #[cfg(feature = "record")]
     pub child: &'a SecretPolicy,
     output: Option<Arc<SecretBytes>>,
@@ -25,9 +32,17 @@ pub const KDF_PROVIDER: Provider = Provider {
 unsafe extern "C" fn kdf_issue(_: *mut u8, request: *mut Request, _: u64) -> Step {
     // SAFETY: the adapter pins the exclusive request through delivery.
     let args = unsafe { &mut *(*request).path.cast_mut().cast::<KdfRequest<'_>>() };
+    if args.output.is_some() {
+        return Step {
+            kind: STEP_DONE,
+            outcome: Outcome::default(),
+            deadline_ns: 0,
+        };
+    }
     // Only a replaying unit holds a Secret without bytes, and its tape
     // answers in place of this sink.
-    let (Some(key), Some(derivation)) = (args.secret.bytes.as_deref(), args.derivation.take())
+    let (Some(key), Some(Delivery::Compute(derivation))) =
+        (args.secret.bytes.as_deref(), args.derivation.take())
     else {
         return Step {
             kind: STEP_DONE,
@@ -100,31 +115,6 @@ pub unsafe extern "C" fn hirsel_core_secret_derive_digest(
 /// # Safety
 /// The Secret is live and all three input carriers stay pinned through delivery.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_secret_derive_hkdf_sha256(
-    context: *mut Context,
-    s: u64,
-    salt: *const Buffer,
-    info: *const Buffer,
-    len: u64,
-    uses: *const Buffer,
-    site: u64,
-) -> Outcome {
-    unsafe {
-        derive(
-            context,
-            s,
-            Derivation::hkdf(len),
-            crate::tls::bytes(&*salt),
-            crate::tls::bytes(&*info),
-            uses,
-            site,
-        )
-    }
-}
-
-/// # Safety
-/// The Secret is live and all three input carriers stay pinned through delivery.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_secret_derive_base64(
     context: *mut Context,
     s: u64,
@@ -189,47 +179,6 @@ pub unsafe extern "C" fn hirsel_core_tls_derive(
     }
 }
 
-/// The result policy is fixed before admission. Only a successful delivery
-/// transfers its charge to the designation. All other exits refund both parts.
-struct SealedResult {
-    policy: SecretPolicy,
-    retained: Charge,
-    working: Charge,
-}
-
-impl SealedResult {
-    unsafe fn admit(
-        context: *mut Context,
-        policy: SecretPolicy,
-        (len, steps, working): (u64, u64, u64),
-        site: u64,
-    ) -> Result<Self, Outcome> {
-        let retained = SecretGrant::logical_size(policy.pattern_bytes(), len).ok_or(INVALID)?;
-        let total_size = retained.checked_add(working).ok_or(INVALID)?;
-        if steps != 0 && !unsafe { hirsel_rt_kernel::steps::take_charge(context, steps, site) } {
-            return Err(Outcome::CANCELLED);
-        }
-        let payer = unsafe { (*context).current.payer() };
-        let mut total = admit_size(payer, Some(total_size))?;
-        let working = total.partition(working);
-        Ok(Self {
-            policy,
-            retained: total,
-            working,
-        })
-    }
-
-    unsafe fn commit(
-        self,
-        context: *mut Context,
-        bytes: Option<Arc<SecretBytes>>,
-        origin: Origin,
-    ) -> Outcome {
-        drop(self.working);
-        unsafe { store_sealed(context, self.policy, bytes, self.retained, Some(origin)) }
-    }
-}
-
 unsafe fn derive(
     context: *mut Context,
     s: u64,
@@ -252,26 +201,54 @@ unsafe fn derive(
         else {
             return INVALID;
         };
-        let result = match SealedResult::admit(context, child, derivation.charges(), site) {
-            Ok(result) => result,
-            Err(error) => return error,
-        };
+        let result =
+            match protected::SealedResult::admit(context, child, derivation.charges(), site) {
+                Ok(result) => result,
+                Err(error) => return error,
+            };
+        deliver(
+            context,
+            &secret,
+            Delivery::Compute(derivation),
+            salt_or_prefix,
+            info_or_data,
+            result,
+            None,
+            site,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn deliver(
+    context: *mut Context,
+    secret: &Secret,
+    derivation: Delivery,
+    salt_or_prefix: &[u8],
+    info_or_data: &[u8],
+    result: protected::SealedResult,
+    output: Option<Arc<SecretBytes>>,
+    site: u64,
+) -> Outcome {
+    unsafe {
         let mode = match derivation {
-            Derivation::Hmac => 0,
-            Derivation::Tls13 { .. } => TLS13_MODE,
-            Derivation::Hkdf { .. } => HKDF_MODE,
-            Derivation::Argon2id { .. } => ARGON2ID_MODE,
-            Derivation::Digest { .. } => DIGEST_MODE,
-            Derivation::Base64 { .. } => BASE64_MODE,
+            Delivery::Staged(_) => PROTECTED_MODE,
+            Delivery::Compute(ref op) => match op {
+                Derivation::Hmac => 0,
+                Derivation::Tls13 { .. } => TLS13_MODE,
+                Derivation::Argon2id { .. } => ARGON2ID_MODE,
+                Derivation::Digest { .. } => DIGEST_MODE,
+                Derivation::Base64 { .. } => BASE64_MODE,
+            },
         };
         let mut args = KdfRequest {
-            secret: &secret,
+            secret,
             salt_or_prefix,
             info_or_data,
             derivation: Some(derivation),
             #[cfg(feature = "record")]
-            child: &result.policy,
-            output: None,
+            child: result.policy(),
+            output,
         };
         let mut request = Request {
             operation: crate::provider::SECRET_KDF,

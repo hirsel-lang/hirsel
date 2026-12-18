@@ -435,6 +435,10 @@ operations! {
     ("host", "connect_with", Lane::Runtime(Kernel::Net(HostOp::ConnectWith)), "B", "p3-net1-s0", false),
     ("host", "resolve", Lane::Runtime(Kernel::Net(HostOp::Resolve)), "B", "dns-resolve-1503", false),
     ("cred", "fetch", Lane::Runtime(Kernel::Net(HostOp::CredFetch)), "B", "credential-grant-1818", false),
+    ("cred_intake", "begin", Lane::Runtime(Kernel::Net(HostOp::CredBegin)), "B", "credential-intake", true),
+    ("cred_intake", "commit", Lane::Runtime(Kernel::Net(HostOp::CredCommit)), "B", "credential-intake", true),
+    ("cred_intake", "reference", Lane::Runtime(Kernel::Net(HostOp::CredReference)), "B", "credential-intake", true),
+    ("cred_intake", "use_checked", Lane::Runtime(Kernel::Net(HostOp::CredUseChecked)), "B", "credential-intake", true),
     ("host", "listen", Lane::Runtime(Kernel::Net(HostOp::Listen)), "B", "wire-w1a-1063", false),
     ("host", "listen_with", Lane::Runtime(Kernel::Net(HostOp::ListenWith)), "B", "p3-net1-s0", false),
     ("host", "tcp_set_option", Lane::Runtime(Kernel::Net(HostOp::TcpSetOption)), "B", "p3-net1-s0", false),
@@ -507,7 +511,6 @@ operations! {
     ("tls", "handshake_psk_raw", Lane::Runtime(Kernel::Media(HostOp::TlsHandshakePsk)), "A", "tls-psk-6464", false),
     ("tls", "resumption_master_raw", Lane::Runtime(Kernel::Media(HostOp::TlsResumptionMaster)), "A", "tls-psk-6464", false),
     ("tls", "derive_raw", Lane::Runtime(Kernel::Net(HostOp::TlsDerive)), "B", "tls-psk-6464", false),
-    ("secret", "derive_hkdf_sha256", Lane::Runtime(Kernel::Net(HostOp::SecretDeriveHkdf)), "B", "crypto-derive-2137", false),
     ("secret", "derive_argon2id", Lane::Runtime(Kernel::Net(HostOp::SecretDeriveArgon2id)), "B", "crypto-derive-2137", false),
     ("secret", "verify_hmac_sha1", Lane::Runtime(Kernel::Net(HostOp::SecretVerifyHmacSha1)), "B", "stun-message-layer-2384", false),
     ("secret", "verify_hmac_sha256", Lane::Runtime(Kernel::Net(HostOp::SecretVerifyHmac)), "B", "hmac-1504", false),
@@ -518,8 +521,28 @@ operations! {
     ("secret", "scram_sha256", Lane::Runtime(Kernel::Net(HostOp::ScramSha256)), "B", "small-host-impl-1576", false),
     ("secret", "scram_final_len", Lane::Runtime(Kernel::Net(HostOp::ScramFinalLen)), "B", "small-host-impl-1576", false),
     ("secret", "scram_verify", Lane::Runtime(Kernel::Net(HostOp::ScramVerify)), "B", "small-host-impl-1576", false),
-    ("mlkem", "draw_private", Lane::Runtime(Kernel::Net(HostOp::MlKemDraw)), "B", "pqc-phase-1b", true),
-    ("mlkem", "shared_secret", Lane::Runtime(Kernel::Net(HostOp::MlKemShared)), "B", "pqc-phase-1b", true),
+    ("protected", "combine", Lane::Runtime(Kernel::Protected(5)), "B", "protected-entry", false),
+    ("protected", "combine2", Lane::Runtime(Kernel::Protected(5)), "B", "protected-entry", false),
+    ("protected", "combine3", Lane::Runtime(Kernel::Protected(5)), "B", "protected-entry", false),
+    ("protected", "combine4", Lane::Runtime(Kernel::Protected(5)), "B", "protected-entry", false),
+    ("protected", "update", Lane::Runtime(Kernel::Protected(6)), "B", "protected-entry", false),
+    ("protected", "update2", Lane::Runtime(Kernel::Protected(6)), "B", "protected-entry", false),
+    ("protected", "update3", Lane::Runtime(Kernel::Protected(6)), "B", "protected-entry", false),
+    ("protected", "update4", Lane::Runtime(Kernel::Protected(6)), "B", "protected-entry", false),
+    ("protected", "seal", Lane::Runtime(Kernel::Protected(0)), "B", "protected-entry", false),
+    ("protected", "seal4", Lane::Runtime(Kernel::Protected(0)), "B", "protected-entry", false),
+    ("protected", "seal3", Lane::Runtime(Kernel::Protected(0)), "B", "protected-entry", false),
+    ("protected", "seal2", Lane::Runtime(Kernel::Protected(0)), "B", "protected-entry", false),
+    ("protected", "disclose", Lane::Runtime(Kernel::Protected(1)), "B", "protected-entry", false),
+    ("protected", "disclose4", Lane::Runtime(Kernel::Protected(1)), "B", "protected-entry", false),
+    ("protected", "disclose3", Lane::Runtime(Kernel::Protected(1)), "B", "protected-entry", false),
+    ("protected", "disclose2", Lane::Runtime(Kernel::Protected(1)), "B", "protected-entry", false),
+    ("protected", "reveal", Lane::Runtime(Kernel::Protected(2)), "B", "protected-entry", false),
+    ("protected", "reveal4", Lane::Runtime(Kernel::Protected(2)), "B", "protected-entry", false),
+    ("protected", "reveal3", Lane::Runtime(Kernel::Protected(2)), "B", "protected-entry", false),
+    ("protected", "reveal2", Lane::Runtime(Kernel::Protected(2)), "B", "protected-entry", false),
+    ("protected", "draw", Lane::Runtime(Kernel::Protected(3)), "B", "protected-entry", false),
+    ("protected", "seal_private", Lane::Runtime(Kernel::Protected(4)), "B", "protected-entry", false),
     ("secret", "ticket_key", Lane::Runtime(Kernel::Net(HostOp::SecretTicketKey)), "B", "tls-ticket-9209", false),
     ("secret", "ticket_seal", Lane::Runtime(Kernel::Net(HostOp::SecretTicketSeal)), "B", "tls-ticket-9209", false),
     ("secret", "ticket_open", Lane::Runtime(Kernel::Net(HostOp::SecretTicketOpen)), "B", "tls-ticket-9209", false),
@@ -798,6 +821,14 @@ pub(crate) fn binding(f: &FnDecl, toolchain: bool) -> Option<u16> {
     bound
         .get(&(module.as_str(), f.path.0.name.as_str()))
         .copied()
+}
+
+/// The entry form a bodiless protected operation lowers, if it is one.
+pub(crate) fn protected_form(row: Option<u16>) -> Option<u8> {
+    match OPERATIONS.get(row? as usize)?.lane {
+        Lane::Runtime(Kernel::Protected(form)) => Some(form),
+        _ => None,
+    }
 }
 
 pub(in crate::body) fn simd_call(row: Option<u16>) -> Option<SimdCall> {

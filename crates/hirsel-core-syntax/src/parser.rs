@@ -319,7 +319,7 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
             }
         }
         let function_attribute = self.attributes(&mut c)?;
-        let visible = self.visibility_and_cold(&mut c)?;
+        let visible = self.item_modifiers(&mut c)?;
         if self.eat(sym::FN) {
             let name = self.name()?;
             c.extend(self.header(Header::Function)?);

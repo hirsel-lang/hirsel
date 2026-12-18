@@ -7,7 +7,7 @@ use hirsel_driver_fixtures::recording::{
 use std::path::Path;
 
 const RL9_SECRET_HELPER_LAST: &str = r#"
-fn keeper(take input: (Secret, Client[Client[u64]])) -> u64 waits {
+fn keeper(take input: (Secret[Bytes], Client[Client[u64]])) -> u64 waits {
     let (take k, take hello) = take input
     let (back, back_in): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(1, bytes 0))
     result.unwrap(conn.send(hello, take back))
@@ -33,7 +33,7 @@ pub fn main(tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
 "#;
 
 const RL9_SECRET_ROOT_LAST: &str = r#"
-fn keeper(take k: Secret) -> u64 {
+fn keeper(take k: Secret[Bytes]) -> u64 {
     drop(take k)
     7
 }
@@ -58,12 +58,12 @@ pub fn main(tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
 "#;
 
 const RL9_SECRET_TASK_LAST: &str = r#"
-fn keeper(take k: Secret) -> u64 {
+fn keeper(take k: Secret[Bytes]) -> u64 {
     drop(take k)
     7
 }
 
-fn dropper(take s: Secret) -> u64 waits {
+fn dropper(take s: Secret[Bytes]) -> u64 waits {
     drop(take s)
     7
 }
@@ -89,7 +89,7 @@ pub fn main(tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
 "#;
 
 const RL9_SECRET_RETURNED: &str = r#"
-fn maker(take n: u64) -> Secret {
+fn maker(take n: u64) -> Secret[Bytes] {
     let mut b: Bytes = list.with_capacity(1)
     list.push(mut b, 5)
     result.unwrap(secret.seal(take b, "mac"))

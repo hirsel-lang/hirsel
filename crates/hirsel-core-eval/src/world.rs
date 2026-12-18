@@ -31,6 +31,8 @@ pub(super) struct World {
     pub(super) cell_charges: BTreeMap<usize, (Limit, u64)>,
     pub(super) withdrawn: BTreeSet<usize>,
     pub(super) secrets: Vec<Option<EvalSlot>>,
+    pub(super) protected: Option<protected::Frame>,
+    pub(super) protected_observed: [u64; 4],
     pub(super) media: Vec<Option<media::Media>>,
     pub(super) agreements:
         Arc<hirsel_core_net::agreement_registry::AgreementRegistry<media::RegistryCharge>>,

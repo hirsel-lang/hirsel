@@ -41,7 +41,7 @@ provider issues under the algorithms JWS registers for it: `RS256`, `PS256`, `ES
 [RFC 8037](https://www.rfc-editor.org/rfc/rfc8037)).
 Signing is `secret.sign` ([TLS-5](tls.md#tls-5-secrets)), and ephemeral key agreement is
 `secret.key_share`, consumed by a `schedule` constructor ([TLS-8](tls.md#tls-8-packet-ciphers-and-key-agreement)):
-both keep the private key in a `Secret` or a `KeyShare`, never in program bytes, and the
+both keep the private key in a `Secret[Bytes]` or a `KeyShare`, never in program bytes, and the
 agreed value never leaves the schedule.
 
 - **Ed25519.** `ed25519.verify` is pure Ed25519 ([RFC 8032 §5.1.7](https://www.rfc-editor.org/rfc/rfc8032#section-5.1.7)),
@@ -360,7 +360,7 @@ tag shorter than 4 bytes. A well-formed string whose parameters the kernel refus
 capability. `recommended` returns RFC 9106 §4's second recommendation, `m = 65536`, `t = 3`,
 `p = 4`, which costs `196,609` steps and 64 MiB.
 
-A password sealed as a `Secret` derives a key with `secret.derive_argon2id`
+A password sealed as a `Secret[Bytes]` derives a key with `secret.derive_argon2id`
 ([TLS-5](tls.md#tls-5-secrets)). It uses the same Argon2id parameters, block steps
 and working-memory charge. TLS-5 defines the child policy, storage charge and
 refusal order.
@@ -400,12 +400,12 @@ pub opaque resource type Opening
 
 pub fn seal(o: Object, epoch: u64, recipients: List[Bytes], len: u64, r: Random, mut headers: Bytes) -> Result[Sealer, KeyError]
 pub fn seal_chunk(mut s: Sealer, mut chunk: Bytes) -> Result[(), KeyError] noalloc
-pub fn open(key: Secret, o: Object, epoch: u64, c: Commitment, headers: Bytes) -> Result[Opening, KeyError]
+pub fn open(key: Secret[Bytes], o: Object, epoch: u64, c: Commitment, headers: Bytes) -> Result[Opening, KeyError]
 pub fn open_chunk(mut o: Opening, index: u64, proof: Bytes, mut chunk: Bytes) -> Result[(), KeyError] noalloc
-pub fn recipient(key: Secret, mut public: Bytes) -> Result[u64, KeyError]
+pub fn recipient(key: Secret[Bytes], mut public: Bytes) -> Result[u64, KeyError]
 ```
 
-`KeyError` is [TLS-5](tls.md#tls-5-secrets)'s. A recipient key is a `Secret` whose one use
+`KeyError` is [TLS-5](tls.md#tls-5-secrets)'s. A recipient key is a `Secret[Bytes]` whose one use
 is `store_restore` (TLS-5).
 
 ### The object
@@ -560,7 +560,7 @@ Store's backup reader does this with a bound of 1,024
 
 ### Keys, memory and replay
 
-- **Keys.** The recipient key's bytes are a `Secret`'s and stay in run-owned host memory
+- **Keys.** The recipient key's bytes are a `Secret[Bytes]`'s and stay in run-owned host memory
   (TLS-5). The host builds the provider's key from them inside `open` and `recipient`
   and frees it before the operation returns. The data key, the MAC key and the HPKE
   shared secrets exist only inside `seal` and `open`. The payload key lives in the

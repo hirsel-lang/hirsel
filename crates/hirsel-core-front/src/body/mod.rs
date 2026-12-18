@@ -1,6 +1,6 @@
 use crate::decls::{
     DeclBody, FLOAT, FnDecl, INTEGER, KEY, Kind, ORDERED, Repr, Role, copyable, has_bounds,
-    is_core_prelude, is_grant_type, kind,
+    is_core_prelude, kind,
 };
 use crate::own::{Act, Avail, Extent, Freeze, Hold, Origin, PStep, Place, breaks, join, overlap};
 use crate::types::*;
@@ -803,12 +803,7 @@ pub(crate) fn closed(path: &DefPath) -> Option<u8> {
 
 impl Program<'_> {
     fn check_entry(&self, fd: &FnDecl, refusals: &mut Vec<crate::Refusal>) {
-        let core = |t: TyId, names: &[&str]| match self.types.kind(t) {
-            TyKind::Adt(d, args) => {
-                is_grant_type(&self.decls[d.0 as usize].path, names).then_some(args.as_slice())
-            }
-            _ => None,
-        };
+        let core = |t: TyId, names: &[&str]| self.grant_args(t, names);
         let grants = crate::test_functions::entry_grants(self, fd);
         for param in &fd.params {
             if param.ty != ERROR

@@ -88,7 +88,7 @@ authority. Otherwise it counts the request as `malformed` and sends no reply
 ### TURN-4: The STUN message layer
 
 ```hirsel signatures stun_ice/stun_ice
-pub type Key = Short(Bytes) | Long(Secret)
+pub type Key = Short(Bytes) | Long(Secret[Bytes])
 pub type Attr { kind: u16, value: Range }
 pub type Header { method: u16, class: Class, transaction: Transaction, length: u16 }
 
@@ -112,7 +112,7 @@ Hirsel rejects a misplaced trailer to keep a single accepted attribute order.
 RFC 8489 §9 directs receivers to ignore unexpected attributes after integrity. An unknown comprehension-required kind yields
 `UnknownRequired(kind)`. TURN-5 specifies when it may receive a 420.
 
-`Key.Short` holds ICE password bytes. `Key.Long` holds the derived `Secret` of
+`Key.Short` holds ICE password bytes. `Key.Long` holds the derived `Secret[Bytes]` of
 TURN-5. Signing requires `mac`, verification requires `mac` or `verify`.
 The MAC input, tag and fingerprint follow RFC 8489 §§14.5–14.7. This profile
 uses the full 32-byte SHA-256 tag. Verification selects SHA-256 when present,
@@ -126,8 +126,8 @@ are printable ASCII. [TLS-5](tls.md#tls-5-secrets) owns the secret MAC sinks,
 digest derivation, use grants, opacity, charges and recording behavior.
 
 ```hirsel signatures turn/turn
-pub fn mint(master: Secret, expiry_unix_s: u64, subject: Bytes, mut username: Bytes, mut password: Bytes) -> Result[(), TurnError]
-pub fn relay_key(master: Secret, username: Bytes, realm: Bytes, alg: Algorithm) -> Result[Secret, TurnError]
+pub fn mint(master: Secret[Bytes], expiry_unix_s: u64, subject: Bytes, mut username: Bytes, mut password: Bytes) -> Result[(), TurnError]
+pub fn relay_key(master: Secret[Bytes], username: Bytes, realm: Bytes, alg: Algorithm) -> Result[Secret[Bytes], TurnError]
 ```
 
 A minted username is `expiry ":" subject`. Expiry is a positive decimal Unix
@@ -138,7 +138,7 @@ ASCII bytes excluding colon. The password is the padded base64 of
 | Holder | Authority and result |
 |---|---|
 | Signaling | `mint` uses `mac` on the master. Its plaintext output is a bearer password until expiry. An explicit signaling recording contains the raw MAC delivery and discloses every password minted in it. |
-| Client with a provisioned password | The client receives a `Secret` with `digest` from a grant or `seal`. It derives the MAC key with the same prefix and suffix and `Raw` encoding. |
+| Client with a provisioned password | The client receives a `Secret[Bytes]` with `digest` from a grant or `seal`. It derives the MAC key with the same prefix and suffix and `Raw` encoding. |
 
 The master may have any length. A place combining signaling and relay uses
 `mac kdf` and can compute every password and key in plaintext. Its recordings
@@ -281,7 +281,7 @@ pub opaque type Client
 pub fn client_defaults() -> ClientConfig
 pub fn read_client_settings(input: Bytes, limits: std.data.Limits) -> Result[ClientSettings, std.data.Report]
 pub fn client_config(settings: ClientSettings) -> ClientConfig
-pub fn client(c: ClientConfig, server: Addr, take username: Bytes, take password: Secret) -> Result[Client, TurnError]
+pub fn client(c: ClientConfig, server: Addr, take username: Bytes, take password: Secret[Bytes]) -> Result[Client, TurnError]
 pub fn permit(mut c: Client, peer: Addr, now: Now) -> Result[(), TurnError]
 pub fn bind(mut c: Client, peer: Addr, now: Now) -> Result[u16, TurnError]
 pub fn send_to(mut c: Client, peer: Addr, mut slot: Bytes, lo: u64, hi: u64) -> Result[stun_ice.Range, TurnError]
@@ -399,7 +399,7 @@ pub opaque type Relay
 
 pub const HEADROOM: u64 = 48
 pub fn relay_defaults(realm: Bytes) -> RelayConfig
-pub fn relay(take c: RelayConfig, rnd: Random, take master: Secret, take nonce_key: Secret, take pool: List[Addr]) -> Result[Relay, TurnError]
+pub fn relay(take c: RelayConfig, rnd: Random, take master: Secret[Bytes], take nonce_key: Secret[Bytes], take pool: List[Addr]) -> Result[Relay, TurnError]
 pub fn from_client(mut r: Relay, now: Now, rnd: Random, o: Origin, mut packet: Bytes, mut out: Bytes) -> Result[Out, TurnError]
 pub fn from_peer(mut r: Relay, now: Now, relayed: Addr, peer: Addr, mut slot: Bytes, lo: u64, hi: u64) -> Result[Out, TurnError]
 pub fn connected(mut r: Relay, conn: u64, local: Addr, source: Addr, now: Now) -> Result[(), TurnError]
@@ -559,7 +559,7 @@ TURN-6 headroom and padding space. It frames the result in place and returns
 §§12.4–12.7. Other permitted peers receive a Data indication. A payload too
 large for the indication's 16-bit length counts as `oversize`. Missing allocation,
 missing permission and policy denial each give counted `Nothing`. An established
-ChannelData relay path makes zero allocations and zero `Secret` calls per packet.
+ChannelData relay path makes zero allocations and zero `Secret[Bytes]` calls per packet.
 
 #### Stream admission and expiry
 

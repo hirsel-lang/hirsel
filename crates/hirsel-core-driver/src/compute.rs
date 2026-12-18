@@ -841,7 +841,7 @@ fn compute_export(
             (p.mode == Mode::Take) as u8,
             direct(p.ty) as u8,
             contains(p.ty) as u8,
-            plain(p.ty).is_some_and(|path| path.is_core("core.Secret")) as u8,
+            program.byte_secret(p.ty) as u8,
         ]);
     }
     let plan = decide(input).map_err(|why| fail(&why))?;

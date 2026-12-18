@@ -392,7 +392,7 @@ fn prompt_line(mut reader: PromptInput, err: Stderr, message: String, no_input: 
 }
 
 fn prompt_secret(i: Stdin, err: Stderr, message: String, uses: String, no_input: bool) ->
-    Result[Option[Secret], PromptError] waits {
+    Result[Option[Secret[Bytes]], PromptError] waits {
     if !can_prompt(i, no_input) { return Error(PromptUnavailable) }
     prompt_text(err, message)?
     match stdin.read_secret(i, uses, Never) {

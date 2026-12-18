@@ -8,7 +8,7 @@ fn run_writes_main_error_value_then_names_the_outcome() {
         "sources: [(\"main.hirsel\", \"main\")], dependencies: [],",
     );
     let types = "type ServeError = Configuration | Bind(port: u16)\n\
-        type AppError = Serve(ServeError) | Config(file: String, key: Secret)\n";
+        type AppError = Serve(ServeError) | Config(file: String, key: Secret[Bytes])\n";
     let cases = [
         (
             r#"pub fn main() -> Result[(), AppError] {

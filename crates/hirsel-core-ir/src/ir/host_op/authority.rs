@@ -65,7 +65,6 @@ impl HostOp {
             | Self::ProvideRandomTape
             | Self::SecretOfferClient
             | Self::SecretAnswerServer
-            | Self::MlKemDraw
             | Self::SecretTicketKey
             | Self::SecretSignKey
             | Self::SecretKeyShare
@@ -164,7 +163,11 @@ impl HostOp {
             Self::PlaceLinkOpen => &[GrantKind::Places, GrantKind::Net],
             Self::SeedRead => &[GrantKind::Seed],
             Self::PlacesScope => &[GrantKind::Places],
-            Self::CredFetch => &[GrantKind::Cred],
+            Self::CredFetch
+            | Self::CredBegin
+            | Self::CredCommit
+            | Self::CredReference
+            | Self::CredUseChecked => &[GrantKind::Cred],
             Self::Stopped | Self::ProvideProcess | Self::ProcessTrigger => &[GrantKind::Process],
             Self::EnvGet | Self::EnvLen | Self::EnvName | Self::EnvNarrow => &[GrantKind::Env],
             Self::ExecSpawn
@@ -193,7 +196,6 @@ impl HostOp {
             | Self::SecretRedactorAdd
             | Self::SecretRedact
             | Self::SecretRedactFinish
-            | Self::SecretDeriveHkdf
             | Self::TlsDerive
             | Self::SecretDeriveArgon2id
             | Self::SecretHmacSha384
@@ -253,7 +255,6 @@ impl HostOp {
             | Self::PacketOpen
             | Self::PacketOpenInto
             | Self::PacketMask
-            | Self::MlKemShared
             | Self::PlaceLinkAccept
             | Self::PlaceHosted
             | Self::PlaceLinkSend

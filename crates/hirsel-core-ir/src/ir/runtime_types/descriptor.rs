@@ -598,6 +598,29 @@ impl RtOp {
             RtOp::SeatRight => (vec![w(u64_), w(u64_), w(u64_)], vec![u64_]),
             RtOp::LaunchWord | RtOp::IngressRight => (vec![w(u64_), w(u64_)], vec![u64_]),
             RtOp::SecretShare => (vec![w(u64_)], vec![u64_]),
+            RtOp::ProtectedInvoke { inputs, random } => (
+                vec![
+                    w(RtTy::Ptr(RtPtr::ProtectedRow { inputs, random })),
+                    w(RtTy::Ptr(RtPtr::ProtectedKernel(inputs))),
+                    w(u64_),
+                    w(u64_),
+                    w(u64_),
+                    w(u64_),
+                    w(u64_),
+                    w(byte_carrier),
+                    w(byte_carrier),
+                    w(u64_),
+                    w(byte_carrier),
+                    w(byte_carrier),
+                    w(byte_carrier),
+                ],
+                vec![
+                    u64_,
+                    RtTy::Scalar(Scalar::U8),
+                    RtTy::Scalar(Scalar::U32),
+                    u64_,
+                ],
+            ),
             RtOp::FrameRecord(t) => (vec![w(u64_)], vec![record(t)]),
             RtOp::Transfer { x, r } => (
                 vec![

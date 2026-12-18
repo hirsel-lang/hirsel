@@ -34,7 +34,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, errors: Stderr) -> Result[(), 
 
 UNSET_SECRET = "HIRSEL_DEV_UNSET_SECRET_6259"
 REFUSED = '''
-pub fn main(token: Secret) -> Result[(), Exit] {
+pub fn main(token: Secret[Bytes]) -> Result[(), Exit] {
     Error(Exit(status: 1u8))
 }
 '''

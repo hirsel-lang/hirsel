@@ -283,6 +283,15 @@ cold fn report(x: u64) -> u64 { x + 1 }
 fn step(x: u64) -> u64 { if x > 1000 { report(x) } else { x } }
 ```
 
+The modifier `secret` is contextual immediately before `fn`. It remains an ordinary
+identifier elsewhere, including in `secret.share(s)`. A `secret fn` declares a
+single [protected invocation](secret.md#invocation) with a named private kernel
+and a literal contract. Its declaration grants no rights. A byte designation
+has type `Secret[Bytes]`. A designation for a closed record `Pair` of two owned
+byte fields has type `Secret[Pair]`. Both types are opaque. Passing, moving,
+borrowing or sharing a designation preserves its payload type. A bare
+`Secret` in type position is an arity error. The grant kind remains `Secret`.
+
 ### LANG-9: Nominal types
 
 A type definition declares a record (`type P { x: i64, y: i64 }`), a variant type
@@ -1026,7 +1035,7 @@ except these:
   objects, or that read the run itself:
   - every function of core module `provide`, which makes virtual providers, and so
     capabilities, from nothing;
-  - `secret.seal` and `schedule.quic_initial`, which make a `Secret` and a `Schedule`,
+  - `secret.seal` and `schedule.quic_initial`, which make a `Secret[Bytes]` and a `Schedule`,
     whose key material a provider holds outside the run;
   - `channel.new`, `channel.sender`, `conn.new`, `conn.client`, `latest.new`,
     `latest.handle` and `flow.new`, which make task objects ([tasks](tasks.md));

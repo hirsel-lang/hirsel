@@ -86,7 +86,7 @@ pub type CascadeLink: cross {
     node: NodeId,
     limits: LinkLimits,
     certificate_chain: Bytes,
-    key: Secret,
+    key: Secret[Bytes],
     algorithm: SignAlg,
     cert_pins: List[(NodeId, Inline[u8, 32])],
     max_connections: u32,

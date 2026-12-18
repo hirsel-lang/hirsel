@@ -1412,7 +1412,7 @@ impl FunctionEmitter<'_> {
             Inst::Const { .. } => {}
             Inst::LayoutConst { .. } => unreachable!("engine-private operands are resolved"),
             Inst::ReadStatic { result, data } => {
-                self.put(result, &Value::global(format!("s{}", data.0)))
+                self.put(result, &Value::global(format!("s{}", data.index())))
             }
             Inst::FunctionRef { result, function } => {
                 let name = self.items.function_symbol(function).to_owned();

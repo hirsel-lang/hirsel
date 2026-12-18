@@ -11,7 +11,7 @@ fn compute_packet_grants_are_owned_open_parameters() {
         r#"
 pub type Session { send: Option[packet.Sealer], receive: Option[packet.Opener] }
 pub fn plain() -> Session { Session(send: None, receive: None) }
-pub fn open(take tx: Secret, take rx: Secret, plan: u64) -> Session {
+pub fn open(take tx: Secret[Bytes], take rx: Secret[Bytes], plan: u64) -> Session {
     let mut send = match schedule.import_traffic(Tls13(Aes128GcmSha256), take tx) {
         Ok(take schedule) => take schedule,
         Error(_) => fail("send import"),
@@ -24,10 +24,10 @@ pub fn open(take tx: Secret, take rx: Secret, plan: u64) -> Session {
     let opener = result.unwrap(schedule.opener(receive, Application))
     Session(send: Some(take sealer), receive: Some(take opener))
 }
-pub fn misplaced(label: u64, take tx: Secret, take rx: Secret) -> Session {
+pub fn misplaced(label: u64, take tx: Secret[Bytes], take rx: Secret[Bytes]) -> Session {
     open(take tx, take rx, label)
 }
-pub fn stateless(take tx: Secret, take rx: Secret) -> u64 {
+pub fn stateless(take tx: Secret[Bytes], take rx: Secret[Bytes]) -> u64 {
     let _ = open(take tx, take rx, 0)
     0
 }

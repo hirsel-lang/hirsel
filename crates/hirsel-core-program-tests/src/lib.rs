@@ -235,6 +235,25 @@ impl Checked {
         let inputs = source_manifest(source, path, core, "main");
         Self::check(inputs, files, entry)
     }
+    /// The core kit with `fixture` appended to core module `module`, as a
+    /// `// test-of:` compilation sees it.
+    pub fn core_with_fixture(module: &str, fixture: &str) -> Self {
+        let files = tempfile::tempdir().unwrap();
+        let app = files.path().join("main.hirsel");
+        std::fs::write(&app, "").unwrap();
+        let mut manifest = source_manifest("", app, &repo().join("core/core"), "main");
+        let core = manifest
+            .packages
+            .iter_mut()
+            .find(|p| p.package == package("core"))
+            .unwrap();
+        assert!(core.sources.iter().any(|s| s.modules == [module]));
+        let file = files.path().join(format!("{module}.hirsel"));
+        std::fs::write(&file, fixture).unwrap();
+        core.sources
+            .push(ModuleSource::disk(file, vec![module.into()], false));
+        Self::check(manifest, files, None)
+    }
     pub fn corpus(corpus: &Corpus) -> Self {
         Self::corpus_with_entry(corpus, None)
     }

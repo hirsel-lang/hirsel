@@ -4,11 +4,9 @@ impl HostOp {
     pub const fn is_secret_key(self) -> bool {
         matches!(
             self,
-            Self::MlKemDraw
-                | Self::SecretOfferClient
+            Self::SecretOfferClient
                 | Self::SecretAnswerServer
                 | Self::SecretFinishClient
-                | Self::MlKemShared
                 | Self::SecretTicketKey
                 | Self::SecretTicketSeal
                 | Self::SecretTicketOpen
@@ -43,7 +41,6 @@ impl HostOp {
             Self::SecretDeriveHmac
                 | Self::SecretDeriveDigest
                 | Self::SecretDeriveBase64
-                | Self::SecretDeriveHkdf
                 | Self::TlsDerive
                 | Self::SecretDeriveArgon2id
         )

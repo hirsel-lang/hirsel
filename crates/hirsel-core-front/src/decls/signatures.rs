@@ -73,6 +73,7 @@ impl File {
                     unreachable!("a function signature has no data assertions")
                 }
                 Pending::Bound { ty, .. }
+                | Pending::SecretPayload { ty, .. }
                 | Pending::NotScoped { ty, .. }
                 | Pending::Array { ty, .. }
                 | Pending::CallableResult { ty, .. }
@@ -442,6 +443,52 @@ impl Program<'_> {
                     self.fns[callee].private_operands = true;
                     work.push(callee);
                 }
+            }
+        }
+    }
+}
+
+impl Program<'_> {
+    pub(super) fn check_signatures(&mut self) {
+        for f in self.fns.base_len()..self.fns.len() {
+            let fd = &self.fns[f];
+            let params: Vec<u16> = fd.generics.iter().map(|g| g.bounds).collect();
+            if unrooted_region(&self.decls, &self.types, fd.result) {
+                self.refusals.push(refusal(
+                    "MEM-6",
+                    fd.result_site,
+                    "a stable result names its region",
+                ));
+            }
+            for p in &fd.params {
+                if p.mode == Mode::Mut
+                    && kind(&self.decls, &self.types, p.ty, &params) == Kind::Region
+                {
+                    self.refusals.push(
+                        refusal("MEM-5", p.site, "stable data cannot be mutated")
+                            .with_comparison("mut", "view"),
+                    );
+                }
+            }
+            if kind(&self.decls, &self.types, fd.result, &params) == Kind::Scoped
+                && {
+                    let item = self.item(fd.at);
+                    let result = item
+                        .tree
+                        .children(item.root)
+                        .iter()
+                        .copied()
+                        .find(|&c| item.tree.node(c).kind == NodeKind::ResultType)
+                        .unwrap();
+                    written_missing_anchor(self, fd.at, item.tree.children(result)[0])
+                }
+                && !matches!(self.types.kind(fd.result), TyKind::Error)
+            {
+                self.refusals.push(refusal(
+                    "OWN-20",
+                    fd.result_site,
+                    "a scoped result names its anchor",
+                ));
             }
         }
     }

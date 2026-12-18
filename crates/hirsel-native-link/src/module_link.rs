@@ -10,6 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 mod member;
 pub use member::LinkMember;
+pub(crate) use member::link_component;
 use member::{MemberHeader, Section};
 mod cells;
 mod tables;

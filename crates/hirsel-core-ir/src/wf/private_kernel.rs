@@ -62,7 +62,8 @@ pub fn check_entry(m: &Module, b: &Body, kernel: impl Fn(&DefPath) -> bool) -> R
                     loan: Loan::Mut,
                     ..
                 }
-            ) && !matches!(arg, Arg::Address(a) if private_storage_loan(b, &pointers, m, a))
+            ) && !matches!(arg, Arg::Address(a)
+                if private_storage_loan(b, &pointers, m, a))
             {
                 return Err(
                     "a private kernel entered from ordinary code writes only into private storage"
@@ -438,4 +439,121 @@ pub fn check(
         }
     }
     Ok(())
+}
+
+/// Resolve the actual kernel and its canonical reachable bodies and data.
+pub fn implementation(
+    m: &Module,
+    root: FuncId,
+    inputs: usize,
+) -> Result<crate::normal::EncodedBody, &'static str> {
+    let bad = "invalid protected kernel signature";
+    let function = m.functions.get(root.index()).ok_or(bad)?;
+    let sig = &m.signatures[function.signature.index()];
+    if inputs>4 || function.body.is_none() || sig.dest.is_some() || !sig.results.is_empty()
+        || sig.never || !sig.anchors.is_empty() || sig.params.len()!=inputs.max(1)+5
+        || !sig.params.iter().enumerate().all(|(i,param)| matches!(param,Param::Address{place,loan}
+            if byte_header(m,*place) && *loan == if i+2>=sig.params.len() { Loan::Mut } else { Loan::View })) {
+        return Err(bad);
+    }
+    let mut closed = true;
+    let reach = crate::normal::RetainedReach::visit(m, root, |_, body, _| {
+        closed &= body.calls.iter().all(|site| {
+            matches!(
+                site.callee,
+                Callee::Direct(_) | Callee::Runtime(RtOp::CtBarrier | RtOp::WorkSteps)
+            )
+        });
+        closed &= !body
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::FunctionRef { .. } | Inst::DescriptorRef { .. }));
+    });
+    let encoded = crate::normal::encode(m, root);
+    if !closed
+        || reach.external_functions().next().is_some()
+        || reach.finalizers().next().is_some()
+        || !encoded.constants.is_empty()
+        || !encoded.described.is_empty()
+        || encoded
+            .slots
+            .iter()
+            .any(|s| matches!(s, crate::normal::Slot::External(_)))
+    {
+        return Err("unaccounted protected kernel target");
+    }
+    Ok(encoded)
+}
+
+pub const ROW_PREFIX: &str = "hirsel_protected_row_";
+pub const CALL_PREFIX: &str = "hirsel_protected_call_";
+
+pub fn symbol(row: &[u8]) -> String {
+    format!(
+        "{ROW_PREFIX}{}",
+        hirsel_core_ids::hex::encode(&row[96..160])
+    )
+}
+
+pub fn imported_call(module: &Module, body: &Body, call: &CallSite) -> Option<String> {
+    if !matches!(call.callee, Callee::Runtime(RtOp::ProtectedInvoke { .. })) {
+        return None;
+    }
+    let Arg::Value(row) = call.args.get(&body.pools.args)?.first()? else {
+        return None;
+    };
+    let id = body.insts.iter().find_map(|inst| match inst {
+        Inst::ReadStatic { result, data } if result == row => Some(data.index()),
+        _ => None,
+    })?;
+    let Static::Bytes { align: 4096, bytes } = module.statics.get(id)? else {
+        return None;
+    };
+    let row: &[u8; 160] = bytes.as_slice().try_into().ok()?;
+    Some(format!(
+        "{CALL_PREFIX}{}",
+        hirsel_core_ids::hex::encode(&row[96..])
+    ))
+}
+
+/// Resolve the two SSA definitions at the invoke itself. Row discovery by
+/// size alone would also accept unrelated byte strings in the same module.
+pub fn bindings(module: &Module) -> Result<Vec<(FuncId, &[u8; 160])>, &'static str> {
+    let bad = "protected invoke requires a static row and a direct kernel";
+    let mut bindings = Vec::new();
+    for body in module.functions.iter().filter_map(|f| f.body.as_ref()) {
+        for call in &body.calls {
+            let Callee::Runtime(RtOp::ProtectedInvoke { inputs, random }) = call.callee else {
+                continue;
+            };
+            let [Arg::Value(row), Arg::Value(kernel), ..] =
+                call.args.get(&body.pools.args).ok_or(bad)?
+            else {
+                return Err(bad);
+            };
+            let (mut data, mut code) = (None, None);
+            for inst in &body.insts {
+                match inst {
+                    Inst::ReadStatic { result, data: id } if result == row => data = Some(*id),
+                    Inst::FunctionRef { result, function } if result == kernel => {
+                        code = Some(*function)
+                    }
+                    _ => {}
+                }
+            }
+            let Some(Static::Bytes {
+                bytes,
+                align: 8 | 4096,
+            }) = module.statics.get(data.ok_or(bad)?.index())
+            else {
+                return Err(bad);
+            };
+            let bytes: &[u8; 160] = bytes.as_slice().try_into().map_err(|_| bad)?;
+            if !super::protected::row(bytes, inputs, random) {
+                return Err(bad);
+            }
+            bindings.push((code.ok_or(bad)?, bytes));
+        }
+    }
+    Ok(bindings)
 }

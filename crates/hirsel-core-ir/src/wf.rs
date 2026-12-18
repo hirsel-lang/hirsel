@@ -28,6 +28,7 @@ mod own_names;
 mod permission;
 pub(crate) mod places;
 pub mod private_kernel;
+pub(crate) mod protected;
 mod raised;
 mod roots;
 mod signatures;
@@ -208,6 +209,7 @@ fn structural(m: &Module, budget: &Debit<'_>, specialized: bool) -> Result<(), E
         })
         .map_err(Error::Invalid)?;
         if let Some(b) = &f.body {
+            protected::check_sites(b, &k.definition)?;
             body_with_layouts(
                 m,
                 &m.signatures[f.signature.index()],
@@ -667,6 +669,7 @@ fn body_with_layouts(
         format!("v{v} defined {} times", c.defined[v])
     })
     .map_err(Error::Invalid)?;
+    protected::check(m, b, &scratch)?;
     writers::body(m, sig, b, &scratch)?;
     let ats = c.ats;
     let roots = c.roots;
@@ -708,14 +711,10 @@ fn step_catch(b: &Body, bi: usize) -> Option<ValueId> {
         return None;
     };
     let site = &b.calls[call.index()];
-    (site.callee == Callee::Runtime(RtOp::StepCatch))
-        .then(|| {
-            site.results
-                .get(&b.pools.values)
-                .and_then(|v| v.first())
-                .copied()
-        })
-        .flatten()
+    if site.callee != Callee::Runtime(RtOp::StepCatch) {
+        return None;
+    }
+    site.results.get(&b.pools.values)?.first().copied()
 }
 
 fn no_catch(b: &Body, budget: &Debit<'_>) -> Result<(), Error> {

@@ -357,6 +357,7 @@ impl FastReachState<'_, '_> {
             | RtOp::PostedReader
             | RtOp::ConnClient
             | RtOp::SecretShare
+            | RtOp::ProtectedInvoke { .. }
             | RtOp::CoresAvailable
             | RtOp::CoresSplit
             | RtOp::DestId

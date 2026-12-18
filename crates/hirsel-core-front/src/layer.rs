@@ -45,6 +45,7 @@ fn bind_pending(pending: &mut [Pending], b: &mut impl Bind) -> Option<()> {
             Pending::Assertion { site, .. }
             | Pending::Array { site, .. }
             | Pending::Bound { site, .. }
+            | Pending::SecretPayload { site, .. }
             | Pending::NotScoped { site, .. }
             | Pending::ForeignMarker { site, .. }
             | Pending::ColumnsType { site, .. } => b.site(site)?,

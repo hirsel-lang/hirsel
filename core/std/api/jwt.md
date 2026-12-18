@@ -7,7 +7,7 @@
 ([RFC 7515](https://www.rfc-editor.org/rfc/rfc7515)) and JWTs
 ([RFC 7519](https://www.rfc-editor.org/rfc/rfc7519)), and reads verification keys from
 JWKs and JWK Sets ([RFC 7517](https://www.rfc-editor.org/rfc/rfc7517)). It is built over
-`std.base64` (URL alphabet, unpadded, strict), `std.json`, the `Secret` HMAC sink and the
+`std.base64` (URL alphabet, unpadded, strict), `std.json`, the `Secret[Bytes]` HMAC sink and the
 core `ed25519`, `p256` and `rsa` verifiers.
 
 ```
@@ -62,7 +62,7 @@ Each invariant is a property of the types, not a caller's discipline.
    Each key also records its family (RSA, EC or OKP) and, from a JWK `alg`, an optional
    pinned algorithm. A header whose algorithm is of another family, or differs from the
    pin, gives `WrongKey`.
-3. **Constant-time MAC.** The runtime checks HMAC tags against `Secret` keys.
+3. **Constant-time MAC.** The runtime checks HMAC tags against `Secret[Bytes]` keys.
    It requires the key minimum in the table for both signing and verification.
    An undersized key gives `BadKey`. Signing requires the `mac` use. A JWK `oct`
    key is sealed with the `verify` use only.
@@ -121,7 +121,7 @@ header has been fully admitted, and claims are read only after the signature ver
   keys with small order give `BadKey`. P-256 coordinates are below the field
   prime and name a point on the curve (SEC 1 §3.2.2.1); any other pair gives
   `BadKey`.
-- Signing keys are `Secret`s: `signer(alg, random, key)` takes a sealed HMAC key or PKCS#8 private
+- Signing keys are `Secret[Bytes]`s: `signer(alg, random, key)` takes a sealed HMAC key or PKCS#8 private
   key. A use missing from the secret's policy gives `Denied`.
 
 ## Signing
@@ -139,7 +139,7 @@ algorithm's static spelling and allocates nothing.
   `hmac_key`, `jwk_hmac`, `jwks_hmac`, the HMAC verifiers and signing reach `Secret` and
   use the secret's policy ([secrets](../../../docs/spec/tls.md#tls-5-secrets)).
 - **Charging.** Work is linear in the token or set size; both are bounded above.
-- **Replay.** Parsing and public-key verification are pure. The `Secret` operations are
+- **Replay.** Parsing and public-key verification are pure. The `Secret[Bytes]` operations are
   provider operations and record their tag, verdict or signature, never the key.
 
 ## Oracle

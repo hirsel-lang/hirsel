@@ -235,6 +235,8 @@ pub struct Plan<'a> {
     accepts_place_links: bool,
     #[serde(skip)]
     backend: Backend,
+    #[serde(skip)]
+    protected_profile: hirsel_core_ids::CodegenProfile,
     /// `store@1/store/verify_teardown` symbol registered at `@test` startup.
     #[serde(skip_serializing_if = "Option::is_none")]
     store_teardown_fn: Option<String>,
@@ -390,6 +392,7 @@ impl<'a> Plan<'a> {
             place_allowance: launch.place_allowance,
             accepts_place_links: launch.accepts_place_links,
             backend: options.backend,
+            protected_profile: options.codegen,
             store_teardown_fn: None,
             reach: None,
             replay: options.replay.as_ref(),
@@ -684,6 +687,7 @@ impl<'a> Plan<'a> {
         if self.law_timing || self.recording || self.replay.is_some() || self.place {
             crate::native_debug::detached::add_revision_note(&mut product.object, revision);
         }
+        self.embed_protected(&mut product.object, members, target)?;
         sites::define(&mut product.object, sources)?;
         sites::define_release(&mut product.object, sources, self.release_sites)?;
         product.object.write().map_err(error)

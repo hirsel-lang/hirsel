@@ -54,7 +54,6 @@ pub enum HostOp {
     SecretSignKeyFromSeed = 201,
     SecretAeadSeal = 120,
     SecretAeadOpen = 121,
-    SecretDeriveHkdf = 122,
     SecretDeriveArgon2id = 123,
     Resolve = hirsel_core_ids::host_op::RESOLVE as isize,
     CredFetch = hirsel_core_ids::host_op::CRED_FETCH as isize,
@@ -191,8 +190,6 @@ pub enum HostOp {
     SecretAgreementKey = 283,
     /// TLS-8: the agreed value of a borrowed `AgreementKey`, designated as a `Secret`.
     SecretAgreeWith = 284,
-    MlKemDraw = 277,
-    MlKemShared = 278,
     StdoutSize = hirsel_core_ids::host_op::TERM_SIZE as isize,
     StdinSecret = hirsel_core_ids::host_op::STDIN_SECRET as isize,
     BootNs = hirsel_core_ids::host_op::BOOT_NS as isize,
@@ -269,6 +266,10 @@ pub enum HostOp {
     CreateExecutable = 288,
     CreateLink = 289,
     DirRestrict = 290,
+    CredBegin = 291,
+    CredCommit = 292,
+    CredReference = 293,
+    CredUseChecked = 294,
 }
 
 mod authority;
@@ -280,6 +281,23 @@ mod waits;
 pub use symbol::host_drop_symbol;
 
 impl HostOp {
+    pub fn admits_intake_site(self, path: &hirsel_core_ids::DefPath) -> bool {
+        if !path.package_is("core", "1") || path.0.modules != ["cred_intake"] {
+            return false;
+        }
+        matches!(
+            (self, path.0.name.as_str()),
+            (Self::CredBegin | Self::CredCommit, "receive")
+                | (Self::CredReference, "renew" | "use_access")
+                | (Self::CredUseChecked, "use_access")
+        )
+    }
+    pub const fn cred_intake(self) -> bool {
+        matches!(
+            self,
+            Self::CredBegin | Self::CredCommit | Self::CredReference | Self::CredUseChecked
+        )
+    }
     pub const fn address_outcome(self) -> bool {
         matches!(
             self,
@@ -381,7 +399,6 @@ impl HostOp {
         HostOp::SecretDeriveHmac,
         HostOp::SecretDeriveDigest,
         HostOp::SecretDeriveBase64,
-        HostOp::SecretDeriveHkdf,
         HostOp::TlsDerive,
         HostOp::TlsHandshakePsk,
         HostOp::TlsResumptionMaster,
@@ -398,8 +415,6 @@ impl HostOp {
         HostOp::SecretAnswerServer,
         HostOp::SecretFinishClient,
         HostOp::ScheduleTls13Pq,
-        HostOp::MlKemDraw,
-        HostOp::MlKemShared,
         HostOp::SecretDeriveArgon2id,
         HostOp::SecretWrap,
         HostOp::SecretUnwrap,
@@ -590,6 +605,10 @@ impl HostOp {
         HostOp::CreateExecutable,
         HostOp::CreateLink,
         HostOp::DirRestrict,
+        HostOp::CredBegin,
+        HostOp::CredCommit,
+        HostOp::CredReference,
+        HostOp::CredUseChecked,
     ];
     pub const fn terminal_stream(self) -> Option<u8> {
         match self {

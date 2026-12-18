@@ -316,7 +316,15 @@ fn hosted_driver_links_a_producer_taking_every_core_grant_kind() {
     Ok(shape.make(code()))
 }}
 ",
-            names(|i| format!("{}: {}", i.0, i.1))
+            names(|i| format!(
+                "{}: {}",
+                i.0,
+                if i.1 == "Secret" {
+                    "Secret[Bytes]"
+                } else {
+                    i.1
+                }
+            ))
         ),
     );
     let module = law.path("alpha.module");

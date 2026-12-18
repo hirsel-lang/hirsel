@@ -9,6 +9,7 @@ mod cell;
 mod charge;
 mod code;
 mod conn;
+mod cred;
 #[cfg(test)]
 mod declarations;
 mod flow;
@@ -22,11 +23,13 @@ mod net_addr;
 mod net_denials;
 mod net_error;
 mod posted;
+mod protected;
 mod provide;
 mod scram;
 mod secret_kdf;
 mod secret_key;
 mod shared_runtime;
+mod spawn;
 mod startup;
 mod stdin_secret;
 mod stop;
@@ -43,6 +46,7 @@ mod with_unique;
 #[cfg(test)]
 use binding::OPERATIONS;
 pub(crate) use binding::binding;
+pub(crate) use binding::protected_form;
 pub(super) use binding::simd_call;
 #[cfg(test)]
 pub(crate) use declarations::{assert_declarations, assert_no_ambient_input};
@@ -123,6 +127,8 @@ pub(crate) enum Kernel {
     InstanceDrop,
     Flow(FlowOp),
     Cell(cell::CellOp),
+    /// A protected form, by its entry form code.
+    Protected(u8),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -212,6 +218,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Kernel::Net(op) => self.runtime_network(op, f, vals, result, n),
             Kernel::Media(op) => self.runtime_media(op, f, vals, result, n),
             Kernel::SecretSeal => self.runtime_secret_seal(f, vals, result, n),
+            Kernel::Protected(form) => self.runtime_protected(form, f, vals, result, n),
             Kernel::SecretRender => self.static_string(b"[secret]", self.bare(result), true, n),
             Kernel::Spawn | Kernel::TrySpawn => self.runtime_spawn(
                 types[0],
@@ -852,82 +859,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 None
             }
         }
-    }
-}
-
-impl<'c, 'a> Cx<'c, 'a, '_> {
-    #[allow(clippy::too_many_arguments)]
-    fn runtime_spawn(
-        &mut self,
-        x: TyId,
-        r: TyId,
-        tasks: ValueId,
-        bytes: ValueId,
-        value: Option<ValueId>,
-        function: ValueId,
-        result: TyId,
-        try_spawn: bool,
-        n: NodeId,
-    ) -> Option<ValueId> {
-        let logical = self.layout_size(r, true, n)?;
-        let xrep = self.rep_at(x, n)?;
-        let rid = self.runtime_type(r, n)?;
-        let (xid, input, function, value) = self.task_entry_adapter(x, r, function, value, n)?;
-        let u = Ty::Scalar(Scalar::U64);
-        let one = self.konst(u, 1, n)?;
-        let overhead = self.konst(
-            u,
-            hirsel_core_layout::charge::TASK_RECORD + hirsel_core_layout::charge::CAUSE_CELL,
-            n,
-        )?;
-        let base = self.runtime_charge(logical, one, overhead, n)?;
-        let requested = self.runtime_charge(bytes, one, base, n)?;
-        let [task, available, ..] = self.runtime_row(
-            RtOp::Spawn { x: xid, r: rid },
-            &[
-                Arg::Value(bytes),
-                Arg::Address(input),
-                Arg::Value(function),
-                Arg::Value(tasks),
-            ],
-            n,
-        )?;
-        let task_ty = self.b.values[task.index()];
-        let ok = self.runtime_nonzero(task_ty, task, n)?;
-        if !try_spawn {
-            return self.runtime_admitted(result, ok, [requested, available], n, |cx, to| {
-                cx.consume(value, n);
-                cx.runtime_store(to, &[Step::Field(0)], task_ty, task, n);
-            });
-        }
-        self.consume(value, n);
-        self.runtime_result(
-            result,
-            ok,
-            n,
-            |cx, to, ty| {
-                if let Some(at) =
-                    cx.runtime_field(to, &[Step::CaseField { case: 0, field: 0 }], ty, n)
-                {
-                    cx.runtime_store(at, &[Step::Field(0)], task_ty, task, n);
-                }
-            },
-            |cx, to, pair| {
-                let TyKind::Tuple(types) = cx.t.kind(pair).clone() else {
-                    return;
-                };
-                if let Some(to) =
-                    cx.runtime_field(to, &[Step::CaseField { case: 1, field: 0 }], pair, n)
-                {
-                    if let Some(capacity) = cx.runtime_field(to, &[Step::Field(0)], types[0], n) {
-                        cx.runtime_capacity(capacity, requested, available, n);
-                    }
-                    if let Some(at) = cx.runtime_field(to, &[Step::Field(1)], x, n) {
-                        cx.install(at, xrep, value, n);
-                    }
-                }
-            },
-        )
     }
 }
 
@@ -1807,126 +1738,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.start(join);
     }
 
-    fn runtime_cred_fetch(
-        &mut self,
-        f: usize,
-        vals: &[Option<ValueId>],
-        result: TyId,
-        n: NodeId,
-    ) -> Option<ValueId> {
-        let u = Ty::Scalar(Scalar::U64);
-        let byte = Ty::Scalar(Scalar::U8);
-        let mut operands = vec![vals[0]?, vals[1]?, vals[2]?];
-        operands.extend(self.net_until(self.p.fns[f].params[3].ty, vals[3]?, n)?);
-        let args: Vec<_> = operands.into_iter().map(Arg::Value).collect();
-        let [value, error, code, written] =
-            self.runtime_outputs::<4>(RtOp::Host(HostOp::CredFetch), &args, n)?;
-        let invalid = self.konst(byte, 6, n)?;
-        let decided = self.test(CompareOp::Le, error, invalid, n);
-        self.raise_unless(decided, value, written, n);
-        let ok = self.runtime_compare(byte, error, 0, n)?;
-        self.runtime_result(
-            result,
-            ok,
-            n,
-            |cx, to, ty| {
-                if let Some(pair) =
-                    cx.runtime_field(to, &[Step::CaseField { case: 0, field: 0 }], ty, n)
-                {
-                    if let Some((_, secret)) = cx.net_field(ty, pair, 0, n) {
-                        cx.runtime_store(secret, &[], u, value, n);
-                    }
-                    cx.runtime_store(pair, &[Step::Field(1)], u, written, n);
-                }
-            },
-            |cx, to, ty| {
-                if let Some(at) =
-                    cx.runtime_field(to, &[Step::CaseField { case: 1, field: 0 }], ty, n)
-                {
-                    cx.runtime_cred_error(at, ty, [error, code, value, written], n);
-                }
-            },
-        )
-    }
-
-    fn runtime_cred_error(
-        &mut self,
-        to: AddressId,
-        ty: TyId,
-        [error, code, value, written]: [ValueId; 4],
-        n: NodeId,
-    ) {
-        let u = Ty::Scalar(Scalar::U64);
-        let byte = Ty::Scalar(Scalar::U8);
-        let join = self.new_block(&[]);
-        for case in 0..5 {
-            let Some(on) = self.runtime_compare(byte, error, u64::from(case + 1), n) else {
-                return;
-            };
-            let yes = self.new_block(&[]);
-            let no = self.new_block(&[]);
-            self.runtime_branch(on, yes, no, n);
-            self.start(yes);
-            self.inst(Inst::SetCase { address: to, case }, n);
-            match case {
-                0 => {
-                    let room = |field| Step::CaseField { case: 0, field };
-                    self.runtime_store(to, &[room(0)], u, value, n);
-                    self.runtime_store(to, &[room(1)], u, written, n);
-                }
-                1 | 2 => {
-                    let tag = self.value(byte);
-                    self.inst(
-                        Inst::Convert {
-                            result: tag,
-                            flag: None,
-                            operand: written,
-                            mode: ConvertMode::Truncate,
-                        },
-                        n,
-                    );
-                    if let Some((inner, at)) = self.net_case_field(ty, to, case, 0, n) {
-                        if case == 1 {
-                            self.runtime_net_error(at, inner, tag, code, n);
-                        } else {
-                            self.runtime_io_error(at, tag, code, n);
-                        }
-                    }
-                }
-                4 => {}
-                _ => {
-                    let status = self.value(Ty::Scalar(Scalar::U16));
-                    self.inst(
-                        Inst::Convert {
-                            result: status,
-                            flag: None,
-                            operand: value,
-                            mode: ConvertMode::Truncate,
-                        },
-                        n,
-                    );
-                    self.runtime_store(
-                        to,
-                        &[Step::CaseField { case: 3, field: 0 }],
-                        Ty::Scalar(Scalar::U16),
-                        status,
-                        n,
-                    );
-                }
-            }
-            self.jump(join, &[], n);
-            self.start(no);
-        }
-        self.inst(
-            Inst::SetCase {
-                address: to,
-                case: 5,
-            },
-            n,
-        );
-        self.jump(join, &[], n);
-        self.start(join);
-    }
     fn runtime_net(
         &mut self,
         op: HostOp,
@@ -1964,6 +1775,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             HostOp::ScramSha256 | HostOp::ScramFinalLen | HostOp::ScramVerify
         ) {
             return self.runtime_scram(op, f, vals, result, n);
+        }
+        if op.cred_intake() {
+            return self.runtime_intake(op, f, vals, result, n);
         }
         if op == HostOp::CredFetch {
             return self.runtime_cred_fetch(f, vals, result, n);

@@ -15,7 +15,7 @@ use producing::Producing;
 
 const KINDS: usize = Kind::ALL.len();
 type Counts = [u32; KINDS];
-pub(super) const FORMAT: u32 = 6;
+pub(super) const FORMAT: u32 = 7;
 
 #[derive(Clone)]
 pub(crate) struct Layer {

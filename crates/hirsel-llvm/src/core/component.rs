@@ -3,6 +3,7 @@
 //! `data_decode/1` providers; its one global is the entry, which builds the
 //! frame, calls the root and settles the `NativeReturn`.
 use super::*;
+mod protected;
 use hirsel_core_ir::native_layout::CallLayouts;
 use hirsel_core_layout::component as frame;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -40,6 +41,7 @@ const U8: Ty = Ty::Scalar(Scalar::U8);
 /// One closed component row: the joined module's root and the one global the
 /// object defines.
 pub struct Component<'a> {
+    pub protected: bool,
     pub root: FuncId,
     pub entry: &'a str,
 }
@@ -99,7 +101,12 @@ pub fn emit_component(
     for (name, signature) in std::mem::take(&mut closing.services) {
         runtime.service(&name, &signature, depth, &mut *closing.inner, &mut items)?;
     }
-    runtime.entry(&component, &mut *closing.inner, &mut items)?;
+    if component.protected {
+        closing.inner.named_metadata("hirsel.protected", &[]);
+        runtime.protected_entry(&component, &mut *closing.inner, &mut items)?;
+    } else {
+        runtime.entry(&component, &mut *closing.inner, &mut items)?;
+    }
     items.emit(&mut closing);
     closing.settle()?;
     drop(closing);

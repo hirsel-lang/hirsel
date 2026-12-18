@@ -156,7 +156,7 @@ therefore tunnels over TLS through `serve_connection_ingress`. There is no separ
 entry point. A `TlsListeners` ingress uses TLS 1.3 and offers `http/1.1`. Each accepted
 socket completes the handshake in its own connection task before its first request.
 The handshake runs through the share that `https.terminator` binds. A server over
-`Listeners`, `UnixIngress` or `Exchanges` never reaches a TLS key or `Secret`. The handshake
+`Listeners`, `UnixIngress` or `Exchanges` never reaches a TLS key or `Secret[Bytes]`. The handshake
 selects the identity matching the
 client's SNI, ignoring ASCII case, or the first identity for an unmatched name, absent name
 or IP literal. The handshake shares the first-head deadline. Failure closes without a
@@ -722,7 +722,7 @@ grow to `http1.HEAD_MAX`. The connection reserves that ceiling for final-head st
 
 ```hirsel signatures std/http_client
 pub type Coding: key + send = Raw | Form
-pub type Segment: send = Plain(Bytes) | Sealed(Secret, Coding)
+pub type Segment: send = Plain(Bytes) | Sealed(Secret[Bytes], Coding)
 pub type RequestBody: send = Fixed(u64) | Chunked | ChunkedTrailers(http.TrailerPlan) | Segments(List[Segment])
 ```
 
@@ -911,7 +911,7 @@ error is `Http(e)`.
 **Client identity.**
 
 ```hirsel signatures std/http_client
-pub type Identity { names: String, chain: List[Bytes], key: Secret }
+pub type Identity { names: String, chain: List[Bytes], key: Secret[Bytes] }
 pub fn pool_presenting(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, take identities: List[Identity], cfg: Limits) -> Result[Pool, PoolError]
 pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64)
 ```
@@ -1111,7 +1111,7 @@ matched route tag selects the registered binding and its entry for admission (B-
 An application-defined managed handler (`HttpHandlerRoute[A]`) selects its callback shape
 explicitly per route via `HttpHandler[A]`: `Scoped` receives only the request-scoped `runner.Ctx`
 with no access to `A`, while `WithApp` explicitly opts that route into also receiving a read-only
-view of the connection's `A` (carrying caller-supplied host capabilities such as `Net` or `Secret`)
+view of the connection's `A` (carrying caller-supplied host capabilities such as `Net` or `Secret[Bytes]`)
 alongside `runner.Ctx` without self-dialing loopback or adding ambient authority to `Ctx`.
 `ctx.caller` returns the admitted Caller, and `ctx.random` (`runner.context_random`)
 returns the Place's `Random` capability (`noalloc`, zero Store writes) for per-request

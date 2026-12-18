@@ -18,7 +18,7 @@ fn audit_uses_declared_reach() {
         "local/declared",
         "1.0.0",
         r#"
-pub fn share[T](_state: T, key: Secret) -> Secret { secret.share(key) }
+pub fn share[T](_state: T, key: Secret[Bytes]) -> Secret[Bytes] { secret.share(key) }
 
 pub fn impossible[T: float + key](_state: T) -> (Clock, ClockHand) {
     provide.clock(0, 0)
@@ -108,7 +108,7 @@ pub fn read_tick[T: codec](b: Bytes) -> Result[Tick[T], std.codec.DecodeError] {
     law.write(
         "app/main.hirsel",
         format!(
-            "{}\npub fn use_share(s: Secret) -> Secret {{ declared.share(0u64, s) }}\n",
+            "{}\npub fn use_share(s: Secret[Bytes]) -> Secret[Bytes] {{ declared.share(0u64, s) }}\n",
             super::PACKAGE_MAIN
         ),
     );

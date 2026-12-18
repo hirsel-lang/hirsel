@@ -775,10 +775,9 @@ mod frame_tests {
                 .as_ref(),
         )
         .unwrap();
-        assert!(
-            generated
-                .contains("fn invoke_0(f: fn(take Secret, take Secret, u32) -> subject.Machine")
-        );
+        assert!(generated.contains(
+            "fn invoke_0(f: fn(take Secret[Bytes], take Secret[Bytes], u32) -> subject.Machine"
+        ));
         assert!(
             generated.contains("fn invoke_1[A0: codec](f: fn(mut subject.Machine, take A0) -> u64")
         );

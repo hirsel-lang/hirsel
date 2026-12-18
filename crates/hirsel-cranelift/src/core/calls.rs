@@ -185,7 +185,45 @@ impl<'a> Calls<'a> {
                 },
             );
         }
-        let imported = &imports.functions[name];
+        self.call_imported(object, b, &imports.functions[name], structure, args)
+    }
+
+    pub fn bound_call(
+        &mut self,
+        object: &mut ObjectModule,
+        b: &mut FunctionBuilder<'_>,
+        name: &str,
+        params: &[Ty],
+        results: &[Ty],
+        args: &[Value],
+    ) -> Result<NativeValues> {
+        let signature = abi::Signature::c(object, self.c_abi, params, results);
+        let function = object
+            .declare_function(name, Linkage::Import, &signature.clif)
+            .map_err(error)?;
+        let reference = self.reference(object, b, function);
+        b.func.dfg.ext_funcs[reference].colocated = true;
+        self.call_imported(
+            object,
+            b,
+            &Imported {
+                signature,
+                function,
+            },
+            None,
+            args,
+        )
+    }
+
+    fn call_imported(
+        &mut self,
+        object: &mut ObjectModule,
+        b: &mut FunctionBuilder<'_>,
+        imported: &Imported,
+        structure: Option<(usize, u32)>,
+        args: &[Value],
+    ) -> Result<NativeValues> {
+        let arm = abi::aapcs64(self.c_abi);
         let signature = &imported.signature;
         let storage = signature.indirect.then(|| self.storage(b, signature.size));
         let mut actual = std::mem::take(&mut self.args);

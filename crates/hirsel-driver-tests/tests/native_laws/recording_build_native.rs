@@ -1898,7 +1898,7 @@ fn run_tape_records_scram_outcome_without_key_material() {
             .unwrap();
 
     let source = r#"
-pub fn main(n: Net, password: Secret, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(n: Net, password: Secret[Bytes], out: Stdout) -> Result[(), Exit] waits {
     let peer = Addr(ip: V4(127, 0, 0, 1), port: 12345u16)
     let socket = result.unwrap(host.connect(n, peer, Never))
     let alpn: List[String] = list.new()
