@@ -87,6 +87,48 @@ def sha256(path):
     return digest.hexdigest()
 
 
+# The only executable and loader paths exposed to the offline package reader.
+PROJECTION_FILES = {
+    'exporter/out': '/program',
+    'runtime/ld-linux-x86-64.so.2': '/lib64/ld-linux-x86-64.so.2',
+    **{f'runtime/{name}': f'/lib/x86_64-linux-gnu/{name}'
+       for name in ('libc.so.6', 'libpthread.so.0', 'libdl.so.2')},
+}
+
+
+def projection_command(directory, path, digest):
+    """Stage private copies against an independent digest before making any executable available."""
+    if not path.is_absolute() or path.is_symlink() or not path.is_file():
+        raise Refused(f'missing bootstrap projection binding: {path}')
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise Refused('bootstrap projection binding differs from pin')
+    try:
+        record = json.loads(data)
+    except ValueError as exc:
+        raise Refused('invalid bootstrap projection binding') from exc
+    if (not isinstance(record, dict) or set(record) != {'version', 'producer_sha256', 'files'}
+            or type(record['version']) is not int or record['version'] != 1
+            or not isinstance(record['files'], dict) or record['files'].keys() != PROJECTION_FILES.keys()
+            or any(not isinstance(h, str) or not re.fullmatch('[0-9a-f]{64}', h)
+                   for h in (record['producer_sha256'], *record['files'].values()))
+            or data != (json.dumps(record, sort_keys=True) + '\n').encode()):
+        raise Refused('invalid bootstrap projection binding')
+    command = [BWRAP, '--unshare-all', '--clearenv', '--die-with-parent', '--new-session']
+    for name, guest in PROJECTION_FILES.items():
+        source = path.parent / name
+        if source.parent.is_symlink() or source.is_symlink() or not source.is_file():
+            raise Refused(f'missing bootstrap projection input: {source}')
+        private = directory / source.name
+        with source.open('rb') as src, private.open('xb') as dst:
+            shutil.copyfileobj(src, dst)
+        if sha256(private) != record['files'][name]:
+            raise Refused(f'changed bootstrap projection input: {source}')
+        private.chmod(0o555)
+        command.extend(('--ro-bind', str(private), guest))
+    return [*command, '--', '/program']
+
+
 def _list(text, key):
     """The body of the top-level `key: [...]` field of an hcfg text, or None when it has none."""
     m = re.search(rf'^    {key}:\s*\[', text, re.M)

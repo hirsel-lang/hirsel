@@ -153,6 +153,13 @@ def build(args):
                     stages=[(s['args'], s['sha256']) for s in (generator, exporter)])
     result = dict(identity=identity, key=sha(json.dumps(identity, sort_keys=True).encode()),
                   generator=generator, exporter=exporter, runtime=runtime)
+    # Bind only portable names and content. The local receipt also contains scratch paths and timings.
+    objects = {'exporter/out': exporter['produced']}
+    objects.update({f"runtime/{Path(obj['path']).name}": obj['sha256'] for obj in runtime['objects']})
+    if objects.keys() != bootstrap.PROJECTION_FILES.keys():
+        raise ValueError('incomplete package projection runtime')
+    manifest = dict(version=1, producer_sha256=result['key'], files=objects)
+    (work / 'binding.json').write_text(json.dumps(manifest, sort_keys=True) + '\n')
     (work / 'receipt.json').write_text(json.dumps(result, indent=2) + '\n')
     return result
 

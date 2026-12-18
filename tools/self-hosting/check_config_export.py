@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 import config_export as export
 
@@ -126,6 +127,63 @@ def cold(args):
     print(len(records), 'offline projections', export.bootstrap.sha256(output))
 
 
+def check_packages(work, reference):
+    """Use one cold build's digest with only the other build's portable package files."""
+    digest = export.bootstrap.sha256(work / 'first/binding.json')
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        for name in ['binding.json', *export.bootstrap.PROJECTION_FILES]:
+            (base / name).parent.mkdir(exist_ok=True)
+            shutil.copyfile(work / 'repeat' / name, base / name)
+
+        def command(directory, pin=digest):
+            return export.bootstrap.projection_command(Path(directory), base / 'binding.json', pin)
+
+        with tempfile.TemporaryDirectory() as directory:
+            reader = command(directory)
+            for name in ('hirsel-compiler', 'hirsel-source', 'hirsel-guest-eval'):
+                raw = (ROOT / 'compiler' / name / 'hirsel.hcfg').read_bytes()
+                rust = subprocess.run([reference, 'pkg_v1.Package', '/dev/stdin'],
+                                      input=raw, capture_output=True, check=True)
+                result = subprocess.run([*reader, '--package-input', '/dev/stdin'],
+                                        input=raw, capture_output=True, check=True)
+                row = json.loads(result.stdout)
+                for field, (start, end, left, right) in row.pop('fields').items():
+                    if not raw[start:end].startswith(field.encode()) or not start < left < right <= end:
+                        raise ValueError(f'{name}: incorrect {field} span')
+                extra = row.pop('test_dependencies', None)
+                if name == 'hirsel-compiler' and (not extra or b'"evaluator"' not in raw[slice(*extra)]):
+                    raise ValueError('missing test dependency range')
+                if row != json.loads(rust.stdout) or result.stderr:
+                    raise ValueError(f'{name}: package projection differs from Rust')
+
+        def refuse(reason, pin=digest):
+            with tempfile.TemporaryDirectory() as directory:
+                try:
+                    command(directory, pin)
+                except export.bootstrap.Refused as error:
+                    if reason not in str(error):
+                        raise
+                else:
+                    raise ValueError(f'expected refusal: {reason}')
+
+        refuse('differs from pin', '0' * 64)
+        for name in export.bootstrap.PROJECTION_FILES:
+            path = base / name
+            data = path.read_bytes()
+            path.unlink()
+            refuse(f'missing bootstrap projection input: {path}')
+            path.write_bytes(data[:-1])
+            refuse(f'changed bootstrap projection input: {path}')
+            path.write_bytes(data)
+        binding = base / 'binding.json'
+        malformed = json.loads(binding.read_bytes())
+        malformed['files']['runtime/extra'] = digest
+        binding.write_text(json.dumps(malformed, sort_keys=True) + '\n')
+        refuse('invalid bootstrap projection binding', export.bootstrap.sha256(binding))
+    print('three package projections, missing/changed files and pin controls passed', digest)
+
+
 def compare(args):
     sys.path.insert(0, str(ROOT / 'tools/buck2'))
     import project_config
@@ -136,6 +194,8 @@ def compare(args):
     reference = args.reference.resolve()
     if reference.samefile(binary):
         raise ValueError('expected an independent reference')
+
+    check_packages(args.work, reference)
 
     def check(request):
         expected = emit(reference, request)
