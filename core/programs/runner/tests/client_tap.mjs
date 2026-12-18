@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 const hex = bytes => Buffer.from(bytes).toString('hex');
 export const tapLawNames = ['tap_recording_redacts_and_grades', 'tap_metadata_ring_names_its_holes', 'tap_observe_denies'];
 
-export function tapLaws({runtime, setup, ready, settle, want, bytes, returned}) {
+export function tapLaws({runtime, setup, ready, settle, want, bytes, returned, batch, complete, row}) {
   const tests = {};
   const secret = Uint8Array.from([0xc7, 0x5e, 0xc2, 0xe7, 0x9a, 0x3d, 0x41, 0xb6, 0x08, 0xf1, 0x6c, 0xd3, 0x27, 0x8e, 0x55, 0xa9]);
   const answerAll = server => { server.onCall = (item, socket) => server.answer(socket, item.stream, item.p, returned(item.arg[0])); };
@@ -115,6 +115,32 @@ export function tapLaws({runtime, setup, ready, settle, want, bytes, returned}) 
     const images = h.tap.observe({entries: [want], fields: ['images', 'pending', 'arguments']});
     assert.deepEqual(images.read({read: 'image', handle: 77}), denied('PrivateEntry'));
     assert.deepEqual(images.read({read: 'pending', arguments: true}).value.intents.map(({arguments: args}) => args), [hex(bytes(7))]);
+
+    const query = {...want, identity: bytes(3), recovery: {tag: 'None'}};
+    for (const capture of ['payload', 'metadata']) {
+      const session = await setup(undefined, {tap: {capture}, wants: [query], kinds: ['query']});
+      await ready(session);
+      const sub = session.client.subscribe(query, bytes(1));
+      await settle();
+      const wire = session.server.sent.findLast(frame => frame.tag === 'Subscribe').values[0];
+      session.server.emit(session.server.sockets[0], batch(7n, [complete(wire, [row(0, 1, 42)], bytes(90))]));
+      await settle();
+      session.server.check();
+      assert.deepEqual(sub.value(), {tag: 'Ready', value: bytes(90)});
+      assert.deepEqual(sub.rows(0).value, [row(0, 1, 42)]);
+      const request = {read: 'image', handle: sub.id};
+      const read = entry => session.tap.observe({entries: [entry], fields: ['images']}).read(request);
+      const sent = session.server.sent.length, next = session.tap.recording().next;
+      assert.deepEqual(read(hidden), denied('PrivateEntry'), 'another entry cannot read a published image');
+      if (capture === 'payload') {
+        const image = {value: '5a', rows: {'0:01': '2a'}};
+        assert.deepEqual(read(query), {tag: 'Ok', value: {version: '7', image}}, 'granted image at the published version');
+        assert.deepEqual(runtime.tap.replay(session.tap.recording()).projection.images[sub.id], image);
+      } else {
+        assert.deepEqual(read(query), denied('CaptureEscalation'));
+      }
+      assert.deepEqual([session.server.sent.length, session.tap.recording().next], [sent, next]);
+    }
     const quiet = await setup(undefined, {tap: {capture: 'metadata'}});
     await ready(quiet);
     assert.deepEqual(quiet.tap.observe({entries: [want], fields: ['pending', 'arguments']}).read({read: 'pending', arguments: true}),

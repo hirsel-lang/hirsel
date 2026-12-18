@@ -32,12 +32,14 @@ export const controls = {
   advance_on_refusal: ['refused_p_reused', text => replace(text,
     'if (advance && p !== maxU64) record.next = p + 1n;',
     'if (p !== maxU64) record.next = p + 1n;'), 'lanes', /refused_p_reused/],
-  send_then_commit: ['commit_before_send', text => replace(text,
-    '      const committed = this.host.patch(records, edits);\n      return committed === true ? commit() : committed.then(ok => ok ? commit() : undefined);',
-    '      for (const frame of window.frames(starts)) this.host.send(frame);\n      const committed = this.host.patch(records, edits);\n      return committed === true ? commit() : committed.then(ok => ok ? commit() : undefined);'), 'ordered'],
+  send_then_commit: ['commit_before_send', text => {
+    const send = 'for (const frame of window.frames(saved, room => access.cursors(room, false))) host.send(frame);';
+    const patch = '    const committed = host.patch(records, edits);\n    return committed === true ? commit() : committed.then(ok => ok ? commit() : undefined);';
+    return replace(replace(text, send, ''), patch, '    ' + send.replace('saved', 'starts') + '\n' + patch);
+  }, 'ordered-store'],
   settle_each_reply: ['adjacent_replies_share_a_durable_completion', text => replace(text,
-    '\n        adjacent.push(frame);',
-    '\n        adjacent.push(frame);\n        const settled = receive.settle(adjacent);\n        if (settled instanceof Promise) return settled.then(() => { adjacent.length = 0; return this.drain(messages, adjacent, codec, receive, i + 1); });\n        adjacent.length = 0;'), 'inbox', /adjacent_replies_share_a_durable_completion/],
+    '      adjacent.push(frame);',
+    '      adjacent.push(frame);\n      const settled = receive.settle(adjacent);\n      if (settled instanceof Promise) return settled.then(() => { empty(adjacent); return this.drain(batch, i + 1); });\n      empty(adjacent);'), 'inbox', /adjacent_replies_share_a_durable_completion/],
   delay_invalidation_until_loss_recorded: ['L_D1e_invalidate_before_replacement', text => replace(text,
     "          ...teardown, {tag: 'RecordLoss'});",
     "          ...teardown.filter(action => action.tag !== 'ClearSubscriptions'), {tag: 'RecordLoss'});"), 'state'],
@@ -45,8 +47,8 @@ export const controls = {
     'const accepted = {...phase, credential:',
     'const accepted = {...phase, backoff: initialBackoff, credential:'), 'state'],
   collapse_delivery_versions: ['adjacent_replies_share_a_durable_completion', text => replace(text,
-    'const settlement = {claim, item, outcome, version: frame.values[0], group};',
-    'const settlement = {claim, item, outcome, version: frames.at(-1)!.values[0], group};'),
+    '      const settled = this.settle(rows, through, undefined, undefined, rowCount);',
+    '      for (let i = 0; i < rowCount; ++i) rows[i].version = frames[unitCount - 1].values[0];\n      const settled = this.settle(rows, through, undefined, undefined, rowCount);'),
     'ordered', /adjacent_replies_share_a_durable_completion/],
   reuse_decided_refusal: ['refused_p_reused', text => replace(text,
     '          through.set(claim, row.position);',
