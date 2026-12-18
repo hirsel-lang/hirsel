@@ -2692,6 +2692,68 @@
 .Lusw_ok:
     finish
 
+.section .text.exec_minimum_check,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 320
+    mov edi, edi
+    mov esi, esi
+    mov edx, edx
+    cmp rdi, 3
+    jb .Lmin_bad
+    cmp rsi, 3
+    jb .Lmin_bad
+    cmp rdx, 3
+    jb .Lmin_bad
+    mov [rbp-8], rdi
+    mov [rbp-16], rsi
+    mov [rbp-24], rdx
+    lea rsi, [rbp-176]
+    mov eax, 5                        # fstat(work_fd)
+    syscall
+    test rax, rax
+    js .Lmin_bad
+    mov edx, [rbp-152]
+    and edx, 0xf000
+    cmp edx, 0x4000                   # S_IFDIR
+    jne .Lmin_bad
+    mov rdi, [rbp-16]
+    lea rsi, [rbp-320]
+    mov eax, 5                        # fstat(issued_dir_fd)
+    syscall
+    test rax, rax
+    js .Lmin_bad
+    mov edx, [rbp-296]
+    and edx, 0xf000
+    cmp edx, 0x4000                   # S_IFDIR
+    jne .Lmin_bad
+    mov rax, [rbp-176]                # st_dev
+    mov rcx, [rbp-320]
+    cmp rax, rcx
+    jne .Lmin_bad
+    mov rax, [rbp-168]                # st_ino
+    mov rcx, [rbp-312]
+    cmp rax, rcx
+    jne .Lmin_bad
+    mov rdi, [rbp-24]
+    mov esi, 3                        # F_GETFL
+    xor edx, edx
+    mov eax, 72                       # fcntl
+    syscall
+    test rax, rax
+    js .Lmin_bad
+    mov edx, eax
+    and edx, 3                        # O_ACCMODE == O_RDONLY
+    test edx, edx
+    jne .Lmin_bad
+    mov eax, 1
+    leave
+    finish
+.Lmin_bad:
+    xor eax, eax
+    leave
+    finish
+
 # The Direct status is a site pointer shifted left eight bits and a cause
 # code. Only the entry continuation consumes it, after unwinding has ended.
 .section .text.uncaught,"ax"

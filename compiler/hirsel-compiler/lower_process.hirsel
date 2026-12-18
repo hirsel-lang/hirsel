@@ -67,6 +67,11 @@ fn verify_profiles(mut l: Lower, profiles: ir.ValueId) -> ir.ValueId {
     l.cur = Some(body)
     let fd = read_word(mut l, fields[0], 1)
     let pin = read_word(mut l, fields[0], 2)
+    let pin_len = read_word(mut l, pin, 1)
+    let armed = wrap(mut l, ir.BitOr, fd, pin_len)
+    let check_it = block(mut l, 0)
+    branch(mut l, armed, check_it, next)
+    l.cur = Some(check_it)
     let valid = verified_image(mut l, fd, pin, None)
     branch(mut l, valid, next, invalid)
     l.cur = Some(next)
@@ -177,4 +182,206 @@ fn process_call(mut l: Lower, vs: List[ir.ValueId], op: u32, count: u64) -> List
         else { "pipe_recv" }
     let _ = runtime(mut l, name, [input, output], 0, false)
     read_words(mut l, output, 0, count)
+}
+
+const MINIMUM_CONTRACT: String = "fn spawn_minimum(\n    e: Exec,\n    work: Dir,\n    image: HostFile,\n    record_digest: Inline[u8, 32],\n    image_digest: Inline[u8, 32],\n    launch: Launch,\n) -> Result[Spawned, ExecError] waits\n"
+
+fn in_unit(m: source.syntax.Module, ui: u64, pos: u64) -> bool {
+    let u = view m.units[ui]
+    pos >= u.start && pos < u.start + u.len
+}
+
+fn minimum_contract_unit(m: source.syntax.Module) -> Option[u64] {
+    for i in 0u64 .. list.len(m.staged) {
+        if m.staged[i] && check.staged_core_unit(m, i) && m.units[i].module == ["worker"] {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn is_minimum_spawn(m: source.syntax.Module, index: u64) -> bool {
+    if index >= list.len(m.functions) { return false }
+    let f = view m.functions[index]
+    if f.body.index != source.syntax.NO_BODY || !check.spelled(m, f.name, "spawn_minimum") {
+        return false
+    }
+    let Some(cu) = minimum_contract_unit(m) else { return false }
+    in_unit(m, cu, int.widen(source.syntax.token(m, f.name).span.start))
+}
+
+fn prelude_record(m: source.syntax.Module, c: check.Checked, ty: u32, name: String) -> bool {
+    let Some(pu) = check.prelude(m) else { return false }
+    let types.RecordOf(r) = c.tys[int.widen(ty)] else { return false }
+    let rec = view m.records[int.widen(r)]
+    rec.unit == pu && check.spelled(m, rec.name, name)
+}
+
+fn prelude_sum(m: source.syntax.Module, c: check.Checked, ty: u32, name: String) -> bool {
+    let Some(pu) = check.prelude(m) else { return false }
+    let types.SumOf(s) = c.tys[int.widen(ty)] else { return false }
+    let sum = view m.sums[int.widen(s)]
+    sum.unit == pu && check.spelled(m, sum.name, name)
+}
+
+fn check_minimum_staging(m: source.syntax.Module, c: check.Checked) -> Result[(), String] {
+    let staged_err = "a staged module is outside the native subset"
+    let mut contract: Option[u64] = None
+    for i in 0u64 .. list.len(m.staged) {
+        if !m.staged[i] { continue }
+        if contract != None || !check.staged_core_unit(m, i) || m.units[i].module != ["worker"] {
+            return Error(staged_err)
+        }
+        let u = view m.units[i]
+        if u.len != string.byte_len(MINIMUM_CONTRACT)
+            || list.slice(m.source, u.start, u.start + u.len) != string.as_bytes(MINIMUM_CONTRACT) {
+            return Error(staged_err)
+        }
+        contract = Some(i)
+    }
+    let Some(cu) = contract else { return Error(staged_err) }
+    let mut fn_id: Option[u32] = None
+    for fi in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[fi]
+        let pos: u64 = int.widen(source.syntax.token(m, f.name).span.start)
+        if !in_unit(m, cu, pos) { continue }
+        if fn_id != None || !check.spelled(m, f.name, "spawn_minimum")
+            || f.body.index != source.syntax.NO_BODY || f.visibility != source.syntax.MODULE
+            || !f.waits || f.noalloc || f.test || f.private_kernel
+            || f.generics.len != 0 || f.params.len != 6 {
+            return Error(staged_err)
+        }
+        let sig = view c.signatures[fi]
+        if sig.modes != [
+            source.syntax.PLAIN, source.syntax.PLAIN, source.syntax.PLAIN,
+            source.syntax.PLAIN, source.syntax.PLAIN, source.syntax.PLAIN,
+        ] {
+            return Error(staged_err)
+        }
+        if sig.params[0] != types.EXEC || sig.params[1] != types.DIR || sig.params[2] != types.HOST_FILE {
+            return Error(staged_err)
+        }
+        let d0 = c.tys[int.widen(sig.params[3])]
+        let d1 = c.tys[int.widen(sig.params[4])]
+        if d0 != types.InlineOf(element: types.U8, count: 32)
+            || d1 != types.InlineOf(element: types.U8, count: 32)
+            || !prelude_record(m, c, sig.params[5], "Launch") {
+            return Error(staged_err)
+        }
+        let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(sig.result)] else {
+            return Error(staged_err)
+        }
+        if !prelude_sum(m, c, ok, "Spawned") || !prelude_sum(m, c, err, "ExecError") {
+            return Error(staged_err)
+        }
+        fn_id = Some(int.narrow(fi))
+    }
+    let Some(fid) = fn_id else { return Error(staged_err) }
+    if c.entry == Some(fid) { return Error("private minimum_contract cannot be an entry") }
+    let prog: u64 = int.widen(check.program_units(m))
+    for ei in 0u64 .. list.len(c.kind) {
+        if c.target[ei] != fid { continue }
+        if c.kind[ei] == check.FUNCTION_VALUE {
+            return Error("private minimum_contract cannot be used as a callable")
+        }
+        if c.kind[ei] == check.FUNCTION {
+            let pos: u64 = int.widen(source.syntax.expr_span(m, source.syntax.ExprId(index: int.narrow(ei))).start)
+            let mut trusted = false
+            for ui in 0u64 .. prog {
+                let is_staged = ui < list.len(m.staged) && m.staged[ui]
+                if !is_staged && m.units[ui].package == check.CORE_PACKAGE
+                    && m.units[ui].module == ["worker"] && in_unit(m, ui, pos) {
+                    trusted = true
+                }
+            }
+            if !trusted {
+                return Error("private minimum_contract called outside trusted worker")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn inline_bytes_header(mut l: Lower, octets: List[ir.ValueId]) -> ir.ValueId {
+    let ptr = packed_inline(mut l, octets)
+    let len = constant(mut l, list.len(octets))
+    let zero = constant(mut l, 0)
+    let hdr = scratch_words(mut l, 3)
+    store_words(mut l, hdr, 0, [ptr, len, zero])
+    hdr
+}
+
+fn spawn_minimum_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    args: source.syntax.Range,
+) -> Result[Values, String] {
+    let start = check.low(args)
+    let e_vs = sub(m, c, mut l, m.args[start].value)?
+    if l.cur == None { return Ok(None) }
+    let work_vs = sub(m, c, mut l, m.args[start + 1].value)?
+    if l.cur == None { return Ok(None) }
+    let img_vs = sub(m, c, mut l, m.args[start + 2].value)?
+    if l.cur == None { return Ok(None) }
+    let rec_vs = sub(m, c, mut l, m.args[start + 3].value)?
+    if l.cur == None { return Ok(None) }
+    let dig_vs = sub(m, c, mut l, m.args[start + 4].value)?
+    if l.cur == None { return Ok(None) }
+    let launch = sub(m, c, mut l, m.args[start + 5].value)?
+    if l.cur == None { return Ok(None) }
+    let zero = constant(mut l, 0)
+    let tag = constant(mut l, 1)
+    let request = scratch_words(mut l, list.len(launch))
+    store_words(mut l, request, 0, launch)
+    let rec_hdr = inline_bytes_header(mut l, rec_vs)
+    let dig_hdr = inline_bytes_header(mut l, dig_vs)
+    let selected = runtime(mut l, "exec_plan_minimum", [request, rec_hdr, e_vs[0]], 2, true)
+    let inspect = block(mut l, 0)
+    let verify = block(mut l, 0)
+    let denied = block(mut l, 0)
+    let invalid = block(mut l, 0)
+    let issue = block(mut l, 0)
+    let join = block(mut l, 9)
+    branch(mut l, selected[0], inspect, denied)
+    l.cur = Some(denied)
+    jump(mut l, join, [tag, zero, zero, zero, zero, zero, zero, zero, zero])
+    l.cur = Some(inspect)
+    let plan = read_word(mut l, selected[1], 0)
+    let fields = read_words(mut l, plan, 0, 5)
+    let mask = constant(mut l, 4294967295)
+    let img_fd = wrap(mut l, ir.BitAnd, img_vs[0], mask)
+    let same = one(runtime(mut l, "exec_minimum_check", [work_vs[0], fields[2], img_fd], 1, false))
+    branch(mut l, same, verify, denied)
+    l.cur = Some(verify)
+    let valid = verified_image(mut l, img_fd, dig_hdr, Some(selected[1]))
+    branch(mut l, valid, issue, invalid)
+    l.cur = Some(invalid)
+    let other = constant(mut l, 3)
+    let stale = constant(mut l, 116)
+    jump(mut l, join, [tag, other, stale, zero, zero, zero, zero, zero, zero])
+    l.cur = Some(issue)
+    let directory = constant(mut l, 8)
+    let opened = one(runtime(mut l, "dir_open", [fields[2], launch[4], directory], 1, false))
+    let failed = compare(mut l, ir.Lt, types.I64, opened, zero)
+    let ok = block(mut l, 0)
+    branch(mut l, failed, denied, ok)
+    l.cur = Some(ok)
+    let input = scratch_words(mut l, 7)
+    store_words(mut l, input, 0, [img_fd, opened, fields[3], fields[4], launch[6], launch[7], launch[8]])
+    let output = scratch_words(mut l, 9)
+    for i in 0u32 .. 9 { store_word(mut l, output, i, zero) }
+    let _ = runtime(mut l, "exec_spawn", [input, output], 0, false)
+    let result = read_words(mut l, output, 0, 9)
+    let _ = runtime(mut l, "file_close", [opened], 0, false)
+    jump(mut l, join, result)
+    l.cur = Some(join)
+    let release = block(mut l, 0)
+    let exit = block(mut l, 0)
+    branch(mut l, selected[0], release, exit)
+    l.cur = Some(release)
+    let _ = runtime(mut l, "exec_release", [selected[1]], 0, false)
+    jump(mut l, exit, [])
+    l.cur = Some(exit)
+    Ok(Some(params_of(l, join)))
 }
