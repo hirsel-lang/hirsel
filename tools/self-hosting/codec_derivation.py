@@ -10,7 +10,8 @@ def check_codec_derivation(driver, compiler, kit, work):
 
     The bytes follow std/api/codec.md's format by hand: integers little-endian at their width,
     String and Bytes as a u32 count then their bytes, a sum as its u32 declared index then its
-    payload, a record or tuple as its fields in order. Tuples of any arity are codecs."""
+    payload, a record or tuple as its fields in order. Tuples of any arity are codecs. A core sum
+    derives as a program one does: launch_grant.Exec is GrantKind's index 13."""
     std = std_sources(driver)
     modules = {"crc64avro", "hex", "int", "key_sink", "list", "map", "result", "sha256", "string",
                "utf8"}
@@ -24,6 +25,8 @@ def check_codec_derivation(driver, compiler, kit, work):
 }
 
 type Shape: codec = Dot | Circle(u32) | Box(Point)
+
+type Grant: codec { kind: launch_grant.GrantKind, n: u8 }
 
 type Context = (u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)
 
@@ -57,6 +60,12 @@ pub fn main() -> Result[(), Exit] {
     assert(framed == wide)
     let Ok(Some(read)) = std.codec.decode(contexts, wide) else { fail("decode context") }
     assert(read.0 == 1 && read.12 == 13 && read.24 == 25)
+    let grants: std.codec.Codec[Grant] = std.codec.of()
+    let mut held: Bytes = list.new()
+    let Ok(()) = std.codec.encode(grants, mut held, Grant(kind: launch_grant.Exec, n: 7)) else { fail("grant") }
+    assert(held == b"\x0d\x00\x00\x00\x07")
+    let Ok(grant) = std.codec.decode(grants, held) else { fail("decode grant") }
+    assert(grant.kind == launch_grant.Exec && grant.n == 7)
     Error(Exit(status: 42))
 }
 """))
