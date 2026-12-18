@@ -407,10 +407,9 @@ fn place(
     } else {
         prefix_len + entry_in_code
     }
-    let mut text: Bytes = list.with_capacity(prefix_len + list.len(link.image))
-    list.append(mut text, prog.prefix)
-    list.append(mut text, link.image)
-    let text_len = list.len(text)
+    let Some(text_len) = int.checked_add(prefix_len, list.len(link.image)) else {
+        return Error(GeometryOverflow)
+    }
     if text_len == 0 || entry_offset >= text_len {
         return Error(EntryRange)
     }
@@ -503,6 +502,21 @@ fn place(
     }
     let jump = encode_entry_jump(shell.target, jump_delta)?
 
+    // Reserve the mandatory trailer, including both eight-byte alignments.
+    let str_old = shell.sections[shell.strtab_index]
+    let sym_old = shell.sections[shell.symtab_index]
+    let shstr_old = shell.sections[shell.shstrndx]
+    let trailer = str_old.size + sym_old.size + shstr_old.size + string.byte_len(".text.hirsel") + 1
+        + 14 + (list.len(shell.sections) + 1) * SHENT
+    let Some(room) = int.checked_add(text_end, trailer) else { return Error(GeometryOverflow) }
+    let mut out: Bytes = list.with_capacity(room)
+    list.append(mut out, shell_bytes)
+    list.fill(mut out, t - list.len(shell_bytes), 0u8)
+    list.copy_from_slice(mut out, entry_sec.offset, jump)
+    list.copy_from_slice(mut out, data_file + import_bytes, prog.data)
+    list.append(mut out, prog.prefix)
+    list.append(mut out, link.image)
+
     for i in 0u64 .. list.len(prog.code_fixups) {
         match prog.code_fixups[i] {
             Pc32Data(site: site, data_offset: off, addend: addend) => {
@@ -518,7 +532,7 @@ fn place(
                 let Some(narrow): Option[i32] = int.try_narrow(diff) else {
                     return Error(FixupOutOfRange(index: i))
                 }
-                set_u32_le(mut text, site, int.truncate(narrow))
+                set_u32_le(mut out, t + site, int.truncate(narrow))
             }
             Pc32Code(site: site, code_offset: off, addend: addend) => {
                 if shell.target != member.X86_64Linux || site + 4 > text_len || off > text_len {
@@ -533,7 +547,7 @@ fn place(
                 let Some(narrow): Option[i32] = int.try_narrow(diff) else {
                     return Error(FixupOutOfRange(index: i))
                 }
-                set_u32_le(mut text, site, int.truncate(narrow))
+                set_u32_le(mut out, t + site, int.truncate(narrow))
             }
             Aarch64AdrpData(site: site, data_offset: off) => {
                 if shell.target != member.Aarch64Linux
@@ -544,10 +558,10 @@ fn place(
                 }
                 let Ok(
                     patched,
-                ) = aarch64.patch(aarch64.Page21, u32_le(text, site), t + site, d + off) else {
+                ) = aarch64.patch(aarch64.Page21, u32_le(out, t + site), t + site, d + off) else {
                     return Error(FixupOutOfRange(index: i))
                 }
-                set_u32_le(mut text, site, patched)
+                set_u32_le(mut out, t + site, patched)
             }
             Aarch64Low12Data(site: site, data_offset: off) => {
                 if shell.target != member.Aarch64Linux
@@ -558,17 +572,13 @@ fn place(
                 }
                 let Ok(
                     patched,
-                ) = aarch64.patch(aarch64.Low12, u32_le(text, site), t + site, d + off) else {
+                ) = aarch64.patch(aarch64.Low12, u32_le(out, t + site), t + site, d + off) else {
                     return Error(FixupOutOfRange(index: i))
                 }
-                set_u32_le(mut text, site, patched)
+                set_u32_le(mut out, t + site, patched)
             }
         }
     }
-
-    let mut data_buf: Bytes = list.new()
-    list.fill(mut data_buf, import_bytes, 0)
-    list.append(mut data_buf, prog.data)
 
     let mut added_sites: List[u64] = list.new()
     let mut added_addends: List[u64] = list.new()
@@ -576,7 +586,7 @@ fn place(
         let site = 8 * i
         list.push(mut added_sites, d + site)
         list.push(mut added_addends, prefix.words[i])
-        set_u64_le(mut data_buf, site, prefix.words[i])
+        set_u64_le(mut out, data_file + site, prefix.words[i])
     }
     for i in 0u64 .. list.len(prog.data_relocs) {
         let (site_off, target_addr) = match prog.data_relocs[i] {
@@ -620,20 +630,8 @@ fn place(
         }
         list.push(mut added_sites, vaddr)
         list.push(mut added_addends, target_addr)
-        set_u64_le(mut data_buf, site_off, target_addr)
+        set_u64_le(mut out, data_file + site_off, target_addr)
     }
-
-    let mut out = clone(shell_bytes)
-    while list.len(out) < t {
-        list.push(mut out, 0u8)
-    }
-    for i in 0u64 .. list.len(jump) {
-        out[entry_sec.offset + i] = jump[i]
-    }
-    for i in 0u64 .. data_len {
-        out[data_file + i] = data_buf[i]
-    }
-    list.append(mut out, text)
 
     let mut rela_moved: Option[ByteRange] = None
     let mut unwind_data: Option[ByteRange] = None
@@ -757,17 +755,11 @@ fn place(
     }
 
     let mut sections = clone(shell.sections)
-    let shstr_old = sections[shell.shstrndx]
     let mut shstr = clone(list.slice(
         shell_bytes,
         shstr_old.offset,
         shstr_old.offset + shstr_old.size,
     ))
-    let str_old = sections[shell.strtab_index]
-    let strtab = clone(list.slice(shell_bytes, str_old.offset, str_old.offset + str_old.size))
-    let sym_old = sections[shell.symtab_index]
-    let symtab = clone(list.slice(shell_bytes, sym_old.offset, sym_old.offset + sym_old.size))
-
     if let Some(rm) = rela_moved {
         let mut s = sections[shell.rela_index]
         s.offset = rm.start
@@ -909,10 +901,9 @@ fn place(
     }
 
     let str_at = list.len(out)
-    list.append(mut out, strtab)
+    list.append(mut out, list.slice(shell_bytes, str_old.offset, str_old.offset + str_old.size))
     let mut s_str = sections[shell.strtab_index]
     s_str.offset = str_at
-    s_str.size = list.len(strtab)
     sections[shell.strtab_index] = s_str
 
     let shstr_at = list.len(out)
@@ -924,10 +915,9 @@ fn place(
 
     pad_zero(mut out, 8)
     let sym_at = list.len(out)
-    list.append(mut out, symtab)
+    list.append(mut out, list.slice(shell_bytes, sym_old.offset, sym_old.offset + sym_old.size))
     let mut s_sym = sections[shell.symtab_index]
     s_sym.offset = sym_at
-    s_sym.size = list.len(symtab)
     sections[shell.symtab_index] = s_sym
 
     pad_zero(mut out, 8)
