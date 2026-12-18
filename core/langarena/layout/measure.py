@@ -6,6 +6,9 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
+
+from run import control_record, stage_control
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'core/tools'))
@@ -18,12 +21,20 @@ def main():
     parser.add_argument('--twins', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--rust', type=Path, help='optional separate graph twin binary')
+    parser.add_argument('--rust-control', type=Path, required=True, help='offline layout control directory')
     args = parser.parse_args()
     os.environ["HIRSEL_MEMORY_LIMIT"] = "2G"
-    for source in ['rust.rs', 'json_matched.rs']:
-        if not any(line.startswith('// Reviewed-by:') for line in Path(__file__).with_name(source).read_text().splitlines()):
-            parser.error(f'{source} requires independent review')
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            twins = stage_control(args.rust_control, Path(tmp))
+            unreviewed = [source for source in ['rust.rs', 'json_matched.rs'] if not any(
+                line.startswith('// Reviewed-by:') for line in (twins / source).read_text().splitlines())]
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+    for source in unreviewed:
+        parser.error(f'{source} requires independent review')
     args.out.mkdir(parents=True, exist_ok=False)
+    (args.out / 'control.json').write_text(json.dumps(control_record(), indent=2) + '\n')
     spec = importlib.util.spec_from_file_location('measurement', ROOT / 'core/tools/measure.py')
     measurement = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(measurement)

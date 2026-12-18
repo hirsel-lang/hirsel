@@ -48,8 +48,6 @@ def main():
     header = '// Generated alongside inputs/graph.json by generate.py. Do not edit.\n'
     (root / 'graph_inputs.hirsel').write_text(header + ''.join(
         f'pub const {k.upper()}: u64 = {v}\n' for k, v in graph.items()))
-    (root / 'graph_inputs.rs').write_text(header + ''.join(
-        f'pub const {k.upper()}: u64 = {v};\n' for k, v in graph.items()))
     phases = {
         'ordinary': checksum * 64,
         'sized': checksum * 64,

@@ -2,16 +2,47 @@
 """LAYOUT correctness and one-sample measurements through the native product path."""
 import argparse
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'core/tools'))
 from std_native import build_result, first_stop, library_sources, wait_load
+
+# The layout Rust twins are a frozen offline control, laid out like core/langarena; see README.md.
+REVISION = '1163d25ed7fd1151459fc48aa21dac0392a6eb7f'
+PINS = {
+    'layout/rust.rs': '13b6fce1c3c83b19ec24da0520878932911021672adaa19160ea6c16f72bf0cf',
+    'layout/json_matched.rs': '39f383fdccd0899a3a89944724c577f840b0db0cfdd8788a8032baf346bb4fa5',
+    'layout/json_serde.rs': '864025d3a99ad27b82351a959e1c907aabe7ac697d28bd18309df37550f21dd4',
+    'layout/graph_matched.rs': '6462719d231f67cd23d98b5441c62e33223122eea066c9c2a19354cb5f5a43eb',
+    'layout/graph_idiomatic.rs': '585eb22e074c9506f6cef523e3b4be82548d7e51e26b996e5ab78c91ec9e4062',
+    'layout/graph_inputs.rs': '0b93dafca553d2fc3e46ead3900ebb81ce1d51c51ea29bc4e4ead065cca9b819',
+}
+
+
+def stage_control(control, target):
+    """Copy every pinned twin from `control` into target/layout and return that folder; refuse an omitted, missing or altered file."""
+    if control is None:
+        raise ValueError('--rust-control is required for the Rust twins')
+    for name, digest in PINS.items():
+        data = (control / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f'{control / name}: expected SHA-256 {digest} at {REVISION}')
+        path = target / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return target / 'layout'
+
+
+def control_record():
+    return {'rust_revision': REVISION, 'rust_sha256': PINS}
 
 
 def toolchain_identity(compiler, runtime, compiler_profile):
@@ -46,7 +77,17 @@ def main():
     parser.add_argument('--backend', choices=['both', 'llvm', 'cranelift'], default='both')
     parser.add_argument('--measure', action='store_true')
     parser.add_argument('--compiler-profile', choices=['release', 'checked', 'unknown'], default='unknown')
+    parser.add_argument('--rust-control', type=Path, help='offline layout control directory; required with --measure')
     args = parser.parse_args()
+    if args.measure:
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                twins = stage_control(args.rust_control, Path(tmp))
+                reviewed = 'Reviewed-by:' in (twins / 'rust.rs').read_text()
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
+        if not reviewed:
+            parser.error('matched Rust twin needs independent review before ratios')
     args.out.mkdir(parents=True, exist_ok=True)
     expected = json.loads(Path(__file__).with_name('inputs').joinpath('expected.json').read_text())['phases']
     rows = []
@@ -56,13 +97,11 @@ def main():
             identity = toolchain_identity(args.compiler, args.runtime, args.compiler_profile)
         except ValueError as error:
             parser.error(str(error))
-        (args.out / 'toolchain.json').write_text(json.dumps(identity, indent=2) + '\n')
+        (args.out / 'toolchain.json').write_text(json.dumps(dict(identity, **control_record()), indent=2) + '\n')
         os.environ["HIRSEL_MEMORY_LIMIT"] = "2G"
         spec = importlib.util.spec_from_file_location('layout_measure', ROOT / 'core/tools/measure.py')
         measure = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(measure)
-        if 'Reviewed-by:' not in Path(__file__).with_name('rust.rs').read_text():
-            parser.error('matched Rust twin needs independent review before ratios')
     for phase in args.phase or PHASES:
         module = PHASES[phase]
         for backend in ['cranelift', 'llvm'] if args.backend == 'both' else [args.backend]:

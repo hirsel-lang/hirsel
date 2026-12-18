@@ -9,7 +9,8 @@ import re
 from pathlib import Path
 import subprocess
 import sys
-from run import manifest, toolchain_identity
+import tempfile
+from run import control_record, manifest, stage_control, toolchain_identity
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'core/tools'))
@@ -23,13 +24,21 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--compiler-profile', choices=['release', 'checked', 'unknown'], default='unknown')
     parser.add_argument('--hirsel-only', action='store_true', help='replace invalid Hirsel samples and retain prior Rust samples')
+    parser.add_argument('--rust-control', type=Path, help='offline layout control directory; required unless --hirsel-only')
     args = parser.parse_args()
+    reviewed = None
+    if not args.hirsel_only:
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                reviewed = (stage_control(args.rust_control, Path(tmp)) / 'rust.rs').read_text()
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
     try:
         identity = toolchain_identity(args.compiler, args.runtime, args.compiler_profile)
     except ValueError as error:
         parser.error(str(error))
     args.out.mkdir(parents=True, exist_ok=False)
-    (args.out / 'toolchain.json').write_text(json.dumps(identity, indent=2) + '\n')
+    (args.out / 'toolchain.json').write_text(json.dumps(identity if args.hirsel_only else dict(identity, **control_record()), indent=2) + '\n')
     os.environ['HIRSEL_MEMORY_LIMIT'] = '2G'
     spec = importlib.util.spec_from_file_location('measurement', ROOT / 'core/tools/measure.py')
     measurement = importlib.util.module_from_spec(spec)
@@ -41,11 +50,11 @@ def main():
     sources['packages'][2]['sources'][0]['file'] = str(hirsel.resolve())
     inputs = args.out / 'inputs.json'
     inputs.write_text(json.dumps(sources))
-    reviewed = Path(__file__).with_name('rust.rs').read_text()
-    functions = reviewed[reviewed.index('#[derive(Clone)]'):reviewed.index('fn main()')]
-    rust_source = 'use std::{rc::Rc,sync::{Arc,atomic::{AtomicU64,Ordering}}};\n' + functions + '\nfn main(){println!("{}",exclusive(8192,32)+churn(4096,16)+snapshots_rc(64,256)+snapshots_arc(64,256));}\n'
     rust = args.out / 'graph.rs'
-    rust.write_text(rust_source)
+    if reviewed is not None:
+        functions = reviewed[reviewed.index('#[derive(Clone)]'):reviewed.index('fn main()')]
+        rust_source = 'use std::{rc::Rc,sync::{Arc,atomic::{AtomicU64,Ordering}}};\n' + functions + '\nfn main(){println!("{}",exclusive(8192,32)+churn(4096,16)+snapshots_rc(64,256)+snapshots_arc(64,256));}\n'
+        rust.write_text(rust_source)
     rustc = ROOT / 'tools/buck2/toolchains/rust-files/bin/rustc'
     flags = ['--edition=2024', '--target=x86_64-unknown-linux-gnu', '-C', 'target-cpu=x86-64',
              '-C', 'opt-level=3', '-C', 'overflow-checks=yes', '-C', 'codegen-units=1',
@@ -54,7 +63,8 @@ def main():
     for stage in ['check', 'fresh', 'reuse', 'edit']:
         if stage == 'edit':
             hirsel.write_text(graph.replace('let mut sum: u64 = 0', 'let mut sum: u64 = 1', 1))
-            rust.write_text(re.sub(r'let mut sum\s*=\s*0\s*;', 'let mut sum = 1;', rust_source, count=1))
+            if reviewed is not None:
+                rust.write_text(re.sub(r'let mut sum\s*=\s*0\s*;', 'let mut sum = 1;', rust_source, count=1))
         for side in ['hirsel'] if args.hirsel_only else ['hirsel', 'rust']:
             binary = args.out / f'{stage}-{side}-program'
             if side == 'hirsel':

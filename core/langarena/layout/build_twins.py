@@ -5,7 +5,10 @@ from pathlib import Path
 import os
 import subprocess
 import sys
+import tempfile
 import time
+
+from run import control_record, stage_control
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -23,8 +26,15 @@ def main():
     parser.add_argument('--serde-core', type=Path, help='prebuilt core for the same optimization profile')
     parser.add_argument('--serde-core-out-dir', type=Path, help='cached serde_core build-script output; build core with this profile')
     parser.add_argument('--profile', choices=['release', 'dev'], default='release')
+    parser.add_argument('--rust-control', type=Path, required=True, help='offline layout control directory')
     args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            stage_control(args.rust_control, Path(tmp))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     args.out.mkdir(parents=True, exist_ok=True)
+    twins = stage_control(args.rust_control, args.out / 'control')
     rustc = ROOT / 'tools/buck2/toolchains/rust-files/bin/rustc'
     flags = ['--target=x86_64-unknown-linux-gnu', '-C', 'target-cpu=x86-64',
              '-C', 'opt-level=' + ('3' if args.profile == 'release' else '0'),
@@ -58,9 +68,9 @@ def main():
     for name in ['rust', 'json_matched', 'json_serde']:
         extra = ['--extern', f'serde_json={serde.resolve()}', '-L', f'dependency={args.out.resolve()}',
                  '-L', f'dependency={args.serde_core.resolve().parent}'] if name == 'json_serde' else []
-        build([rustc, '--edition=2024', *flags, *extra, Path(__file__).with_name(name + '.rs'), '-o', args.out / name])
+        build([rustc, '--edition=2024', *flags, *extra, twins / (name + '.rs'), '-o', args.out / name])
     environment = subprocess.check_output([rustc, '-vV']).decode()
-    (args.out / 'environment.txt').write_text(environment + repr(flags) + '\n' + repr(versions) + '\n')
+    (args.out / 'environment.txt').write_text(environment + repr(flags) + '\n' + repr(versions) + '\n' + repr(control_record()) + '\n')
 
 
 if __name__ == '__main__':

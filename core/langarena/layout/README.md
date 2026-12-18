@@ -34,6 +34,27 @@ has no physical layout assertion. In particular Option niche changes do not chan
 oracle unless the language changes logical charges. Arena failure-prefix contracts are
 in `core/std/tests/arena.hirsel`; JSON admission/print-prefix contracts are in its std file.
 
+## Rust control
+
+The six Rust twins below are frozen at https://github.com/hirsel-lang/hirsel.git and
+no longer live in this tree. `run.py` pins each by SHA-256 (`PINS`). Every driver that
+builds or reviews a twin takes `--rust-control "$control"`, a directory laid out like
+`core/langarena`. That means `build_twins.py`, `measure.py`, `build_measure.py` (unless
+`--hirsel-only`), `run.py --measure`, `service.py --stage twins`, and `service_build.py`
+with a matched or idiomatic side. Before any output, the driver checks all six pins and
+refuses an omitted, missing or altered file. It then builds only the verified staged
+bytes and records the revision and pins with its results. Extract the control offline
+from a full clone:
+
+```sh
+rev=1163d25ed7fd1151459fc48aa21dac0392a6eb7f
+control=$(mktemp -d)
+mkdir -p "$control/layout"
+for file in rust json_matched json_serde graph_matched graph_idiomatic graph_inputs; do
+    git show "$rev:core/langarena/layout/$file.rs" > "$control/layout/$file.rs"
+done
+```
+
 `rust.rs` is the reviewed safe Rust enum/packed-byte and generational arena/path-copy twin.
 `json_matched.rs` mirrors std.json's two passes and compact headers/table. Number validation
 runs only in sizing; printing appends byte runs without revalidating published text.
@@ -88,8 +109,9 @@ or RSS, so diagnostic emission cannot replace a shipping performance sample.
 
 ## Completing the service and document cells
 
-`graph_inputs.hirsel` and `graph_inputs.rs` are generated beside `inputs/graph.json`.
-Both languages consume those constants. They fix a ring for exclusive/churn and a
+`generate.py` writes `graph_inputs.hirsel` beside `inputs/graph.json`. The frozen
+control's `graph_inputs.rs` holds the same constants for the Rust twins, so changing a
+graph parameter needs a new control. They fix a ring for exclusive/churn and a
 linear counted path for snapshots. Edges are u32; the public pool's opaque Id has
 u64 identity, slot index and generation. Every removed handle is probed, free slots
 reuse LIFO, all256 snapshots are retained, and each traversal includes the shared suffix.

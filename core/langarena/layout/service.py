@@ -10,13 +10,14 @@ import shutil
 import shlex
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'core/tools'))
 import measure
 import measurement_artifacts
 import std_native
-from run import manifest, PHASES
+from run import control_record, manifest, PHASES, stage_control
 
 MATRIX = ['ordinary', 'sized', 'streaming', 'json_parse', 'json_print',
           'exclusive', 'churn', 'rc', 'arc', 'lifetime',
@@ -163,7 +164,7 @@ def laws(args):
 def twins(args):
     rustc = ROOT / 'tools/buck2/toolchains/rust-files/bin/rustc'
     environment = execute([rustc, '-vV'])
-    (args.out / 'rustc.txt').write_bytes(environment.stdout)
+    (args.out / 'rustc.txt').write_bytes(environment.stdout + (repr(control_record()) + '\n').encode())
     expected = json.loads(Path(__file__).with_name('inputs').joinpath('expected.json').read_text())['phases']
     for backend in args.backend:
         flags = ['--edition=2024', '--target=x86_64-unknown-linux-gnu', '-C', 'target-cpu=x86-64',
@@ -172,7 +173,7 @@ def twins(args):
                  '-C', 'debug-assertions=' + ('no' if backend == 'llvm' else 'yes')]
         for side in args.side or ['graph_matched', 'graph_idiomatic']:
             binary = args.out / f'{side}-{backend}'
-            built = execute([rustc, *flags, Path(__file__).with_name(side + '.rs'), '-o', binary])
+            built = execute([rustc, *flags, args.twins / (side + '.rs'), '-o', binary])
             if built.returncode:
                 raise ValueError(built.stderr.decode())
             for phase in args.phase:
@@ -202,6 +203,7 @@ def main():
     parser.add_argument('--side', action='append', choices=['graph_matched', 'graph_idiomatic'])
     parser.add_argument('--skip-twin-laws', action='store_true', help='reuse completed laws when resuming missing twin cells')
     parser.add_argument('--events', action='store_true', help='separate Arc recording-sink configuration')
+    parser.add_argument('--rust-control', type=Path, help='offline layout control directory; required by --stage twins')
     args = parser.parse_args()
     if args.matrix:
         if args.phase or args.stage not in ['runtime', 'observe']:
@@ -210,7 +212,15 @@ def main():
     if args.events and (args.phase != ['arc'] or args.stage not in ['runtime', 'observe']):
         parser.error('--events requires the single arc runtime/observe phase')
     args.out = args.out.resolve()
+    if args.stage == 'twins':
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                stage_control(args.rust_control, Path(tmp))
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
     args.out.mkdir(parents=True, exist_ok=False)
+    if args.stage == 'twins':
+        args.twins = stage_control(args.rust_control, args.out / 'control')
     args.artifacts = json.loads(args.artifacts.read_text())
     args.identity = measurement_artifacts.identity(Path(args.artifacts['compiler']), Path(args.artifacts['runtime']), args.artifacts['compiler_build_profile'])
     if args.stage == 'observe':

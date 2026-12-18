@@ -7,12 +7,13 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'core/tools'))
 import measure
 import measurement_artifacts
-from run import manifest
+from run import control_record, manifest, stage_control
 from service import execute, sample
 
 
@@ -35,7 +36,8 @@ def inputs(args, module, source):
     return file, request
 
 
-def source_sets(args, group):
+def source_sets(args, group, twins=None):
+    """The Hirsel family with its build adapter and, given the staged control folder `twins`, both Rust twins."""
     folder = Path(__file__).resolve().parent
     source = (folder / (group + '.hirsel')).read_text()
     if group == 'graph':
@@ -63,10 +65,10 @@ pub fn build_family(out:Stdout)->Result[(),Exit] waits {
     else:
         candidates = {'matched': 'json_matched.rs', 'idiomatic': 'json_serde.rs'}
     rust = {}
-    for side, name in candidates.items():
-        text = (folder / name).read_text().split('fn main()', 1)[0]
+    for side, name in candidates.items() if twins else ():
+        text = (twins / name).read_text().split('fn main()', 1)[0]
         if group == 'graph':
-            text = text.replace('include!("graph_inputs.rs");', 'include!(' + json.dumps(str(folder / 'graph_inputs.rs')) + ');')
+            text = text.replace('include!("graph_inputs.rs");', 'include!(' + json.dumps(str(twins / 'graph_inputs.rs')) + ');')
             if side == 'matched':
                 body = 'exclusive(EXCLUSIVE_NODES,EXCLUSIVE_ROUNDS).unwrap()+churn(CHURN_NODES,CHURN_ROUNDS).unwrap()+snapshots_rc(SNAPSHOT_NODES,SNAPSHOT_VERSIONS).unwrap()+snapshots_arc(SNAPSHOT_NODES,SNAPSHOT_VERSIONS).unwrap()'
             else:
@@ -112,13 +114,24 @@ def main():
     parser.add_argument('--stage', action='append', choices=['check', 'fresh', 'reuse', 'edit'])
     parser.add_argument('--side', action='append', choices=['hirsel', 'matched', 'idiomatic'])
     parser.add_argument('--reuse-hirsel-check', type=Path)
+    parser.add_argument('--rust-control', type=Path, help='offline layout control directory; required by the matched and idiomatic sides')
     args = parser.parse_args()
     os.environ['HIRSEL_MEMORY_LIMIT'] = '2G'
     args.out = args.out.resolve()
+    rust_sides = set(args.side or ['hirsel', 'matched', 'idiomatic']) - {'hirsel'}
+    if rust_sides:
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                stage_control(args.rust_control, Path(tmp))
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
     args.out.mkdir(parents=True, exist_ok=False)
+    control = stage_control(args.rust_control, args.out / 'control') if rust_sides else None
+    if control:
+        (args.out / 'control.json').write_text(json.dumps(control_record(), indent=2) + '\n')
     artifacts = json.loads(args.artifacts.read_text())
     identity = measurement_artifacts.identity(Path(artifacts['compiler']), Path(artifacts['runtime']), artifacts['compiler_build_profile'])
-    own, original, request, data, twins, expected = source_sets(args, args.group)
+    own, original, request, data, twins, expected = source_sets(args, args.group, control)
     sources = [Path(x['file']) for p in data['packages'] for x in p['sources']]
     app = [Path(x['file']) for x in data['packages'][-1]['sources']]
     counts = dict(request_code_lines=sum(measure.source_lines(p) for p in sources), own_code_lines=sum(measure.source_lines(p) for p in app))
@@ -176,7 +189,7 @@ def main():
             if side != 'hirsel':
                 row['own_code_lines'] = measure.source_lines(twins[side][0])
                 if args.group == 'graph':
-                    row['own_code_lines'] += measure.source_lines(Path(__file__).with_name('graph_inputs.rs'))
+                    row['own_code_lines'] += measure.source_lines(control / 'graph_inputs.rs')
             row.update(sample(command, directory))
             if side == 'hirsel':
                 try:
