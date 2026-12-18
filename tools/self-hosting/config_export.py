@@ -152,7 +152,7 @@ def build(args):
                     sources=[(p, sha(b)) for p, b in files.items()], plans=[(p, sha(b)) for p, b in plans.items()],
                     stages=[(s['args'], s['sha256']) for s in (generator, exporter)])
     result = dict(identity=identity, key=sha(json.dumps(identity, sort_keys=True).encode()),
-                  generator=generator, exporter=exporter)
+                  generator=generator, exporter=exporter, runtime=runtime)
     (work / 'receipt.json').write_text(json.dumps(result, indent=2) + '\n')
     return result
 
