@@ -95,43 +95,39 @@ fn store_buffer(m: source.syntax.Module, mut c: Ctx, t: u32, data: Bytes, capaci
     Ok(cursor)
 }
 
-fn hex_format_spec(m: source.syntax.Module, t: u32) -> Option[(u64, bool)] {
+fn format_spec(m: source.syntax.Module, t: u32) -> Option[(u8, u64)] {
+    if t == source.syntax.NO_TOKEN { return Some((0u8, 0u64)) }
     let s = source.syntax.token(m, t).span
     let lo: u64 = int.widen(s.start)
     let hi = source.lex.end(s)
-    if hi < lo + 2 || m.source[lo] != b':' {
-        return None
-    }
+    if hi < lo + 2 || m.source[lo] != b':' { return None }
+    let first = m.source[lo + 1]
     let last = m.source[hi - 1]
-    let upper = last == b'X'
-    if last != b'x' && !upper {
-        return None
+    let align = first == b'<' || first == b'>' || first == b'^'
+    if !align {
+        if last == b'd' || last == b'x' || last == b'X' {
+            if hi == lo + 2 { return Some((last, 0u64)) }
+            if first != b'0' { return None }
+        } else if first != b'.' || last != b'f' {
+            return None
+        }
     }
-    if lo + 1 == hi - 1 {
-        return Some((0u64, upper))
-    }
-    if m.source[lo + 1] != b'0' || lo + 2 >= hi - 1 {
-        return None
-    }
+    let end = if align { hi } else { hi - 1 }
+    if lo + 2 >= end { return None }
     let mut width = 0u64
-    for i in lo + 2 .. hi - 1 {
-        let b = m.source[i]
-        if b < b'0' || b > b'9' {
-            return None
-        }
-        let d: u64 = int.widen(b - b'0')
-        if width > (18446744073709551615u64 - d) / 10 {
-            return None
-        }
-        width = width * 10 + d
+    for i in lo + 2 .. end {
+        let d = int.ascii_digit(m.source[i], 10)?
+        width = int.accumulate_digit(width, 10, d, int.U64_MAX)?
     }
-    Some((width, upper))
+    Some((if align { first } else { last }, width))
 }
 
 pub type FormatPlan { pieces: List[FormatPiece], init: u32 }
 pub type FormatPiece = FormatLiteral(Bytes) | FormatField(value: source.syntax.ExprId, render: Render)
 pub type Render =
     FormatInteger(field: u32, size: u32, byte: u32, width: u64, base: u32, upper: bool)
+    | FormatFloat(field: u32, size: u32, byte: u32, fixed: bool, precision: u64)
+    | FormatAligned(padding: u32, byte: u32, align: u8, width: u64)
     | FormatText
     | FormatBool(u32)
     | FormatChar(size: u32, byte: u32)
@@ -177,7 +173,9 @@ fn format_intrinsic(
 fn format_helper(m: source.syntax.Module, t: u32, unit: String, name: String) -> Result[u32, Refusal] {
     if let Some(rows) = map.get(m.symbols, string.as_bytes(name)) {
         for row in rows {
-            if row.kind == source.syntax.FUNCTION_NAME && m.units[int.widen(row.unit)].name == unit
+            let name = view m.units[int.widen(row.unit)].name
+            if row.kind == source.syntax.FUNCTION_NAME
+                && (name == unit || unit == "core.core_decimal" && name == DECIMAL_UNIT)
                 && library_unit(m, row.unit) {
                 return Ok(row.row)
             }
@@ -193,13 +191,11 @@ fn field_render(
     replay: bool,
 ) -> Result[Render, Refusal] {
     let t = token_of(m, a.value)
-    let hex = a.label != source.syntax.NO_TOKEN
-    let (width, upper) = if hex {
-        let Some(spec) = hex_format_spec(m, a.label) else {
-            return Error(refuse(m, a.label, "a format specification other than `:x` is outside the subset"))
-        }
-        spec
-    } else { (0u64, false) }
+    let Some((kind, width)) = format_spec(m, a.label) else {
+        return Error(refuse(m, a.label, "invalid interpolation format specification"))
+    }
+    let upper = kind == b'X'
+    let hex = kind == b'x' || upper
     let ft = if replay { c.types[int.widen(a.value.index)] } else { expr(m, mut c, a.value, types.NO_TYPE)? }
     if hex {
         if width == 0 && !upper && types.element(c.tys, ft) == Some(types.U8) {
@@ -216,6 +212,33 @@ fn field_render(
                 },
             ))
         }
+    }
+    if kind == b'<' || kind == b'>' || kind == b'^' {
+        if ft != types.STRING {
+            return Error(refuse(m, a.label, "`\(token_text(m, a.label))` formats text, found \(text(m, c, ft))"))
+        }
+        return Ok(FormatAligned(
+            padding: format_helper(m, t, "core.string", "padding")?,
+            byte: format_helper(m, t, "core.string", "aligned_byte")?,
+            align: kind,
+            width: width,
+        ))
+    }
+    if kind == b'd' && !types.is_integer(ft) || kind == b'f' && !types.is_float(ft) {
+        let family = if kind == b'd' { "integers" } else { "floats" }
+        return Error(refuse(m, a.label, "`\(token_text(m, a.label))` formats \(family), found \(text(m, c, ft))"))
+    }
+    if types.is_float(ft) {
+        let unit = "core.core_decimal"
+        let template = format_helper(m, t, unit, "prepare")?
+        let field = instance_of(m, mut c, GENERIC_FUNCTION, template, [ft], t)?
+        return Ok(FormatFloat(
+            field: option.unwrap_or(field, NONE),
+            size: format_helper(m, t, unit, "size")?,
+            byte: format_helper(m, t, unit, "field_byte")?,
+            fixed: kind == b'f',
+            precision: width,
+        ))
     }
     if types.is_integer(ft) {
         let template = format_helper(m, t, "core.string", "integer_field")?

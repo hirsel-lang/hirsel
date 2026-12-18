@@ -12,12 +12,18 @@ def main():
         ("FORMAT_STRING", [(core, "string", """
             with_capacity bool_text pay_copy integer_field hex_field_digits integer_size integer_byte
         """)]),
+        ("FORMAT_ALIGNED", [(core, "string", "next_scalar scalar_count padding aligned_byte")]),
         ("FORMAT_INT", [(core, "int", """
             unsigned_abs radix_digits DECIMAL_PAIRS decimal_pairs decimal_four_word
             decimal_eight_word decimal_digits
         """)]),
         ("FORMAT_CHAR", [(core, "char", "utf8_len utf8_byte")]),
         ("FORMAT_BYTES", [(core, "bytebuf", "HEX_DIGITS hex_chunk")]),
+        ("FORMAT_POWER5", [(core, "core_ryu", "POW5_U64 integer_powers5 power5")]),
+        ("FORMAT_DECIMAL", [(core, "core_decimal", """
+            add_digit trim shift_right shift_left new_digits parts exact digits_of fixed_scaled
+            coefficient round_fixed nonfinite fixed prepare prefix_size size
+        """)]),
         ("DECIMAL_FIELD_BYTE", [(core, "core_decimal", "whole_digits Runs runs ZEROS reserved_zero field_byte")]),
         ("COMPILER_TYPES", [(core, "compiler", "Coverage Span Applicability Edit Fix Related Diagnostic Report MemberResult")]),
         ("STD_ZSTD_TYPES", [
