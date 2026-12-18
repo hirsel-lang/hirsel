@@ -456,35 +456,36 @@ class SeedAndManifestTest(unittest.TestCase):
             manifest.write_text(manifest.read_text().replace(
                 '        ("liveness.hirsel", "liveness"),',
                 '        ("driver.hirsel", "driver"),\n'
+                '        ("test_selection.hirsel", "test_selection"),\n'
                 '        ("body.hirsel", "closed"),\n'
                 '        ("standalone.hirsel", "standalone"),\n'
                 '        ("compact.hirsel", "closed"),\n'
                 '        ("standalone_sha256.hirsel", "standalone"),',
             ))
-            driver = package / "driver.hirsel"
-            driver.write_bytes(b"pkg fn instances() {}")
+            (package / "driver.hirsel").write_bytes(b"pkg fn instances() {}")
+            (package / "test_selection.hirsel").write_bytes(b"pub fn select_tests() {}")
             (package / "body.hirsel").write_bytes(b"fn body() { driver.instances() }")
-            compact = package / "compact.hirsel"
-            compact.write_bytes(b"fn compact() { body() }")
+            (package / "compact.hirsel").write_bytes(b"fn compact() { body() }")
             (package / "standalone_sha256.hirsel").write_bytes(b"fn digest() {}")
             (package / "main.hirsel").unlink()
             selected = bootstrap.guest_producer(package)
             self.assertEqual(selected.units, (
                 ("source.lex", (root / "hirsel-source/lex.hirsel").read_bytes()),
                 ("driver", b"pkg fn instances() {}"),
+                ("test_selection", b"pub fn select_tests() {}"),
                 ("closed", b"fn body() { driver.instances() }"),
                 ("closed", b"fn compact() { body() }"),
                 ("standalone", b"fn digest() {}"),
             ))
             with self.assertRaisesRegex(bootstrap.Refused, "missing input: .*main.hirsel"):
                 bootstrap.package_units(package)
-            driver.unlink()
-            with self.assertRaisesRegex(bootstrap.Refused, "missing input: .*driver.hirsel"):
-                bootstrap.guest_producer(package)
-            driver.write_bytes(b"pkg fn instances() {}")
-            compact.unlink()
-            with self.assertRaisesRegex(bootstrap.Refused, "missing input: .*compact.hirsel"):
-                bootstrap.guest_producer(package)
+            for name in ("driver", "test_selection", "compact"):
+                path = package / f"{name}.hirsel"
+                content = path.read_bytes()
+                path.unlink()
+                with self.assertRaisesRegex(bootstrap.Refused, f"missing input: .*{name}.hirsel"):
+                    bootstrap.guest_producer(package)
+                path.write_bytes(content)
             staged = root / "staged"
             shutil.copytree(root / "hirsel-source", staged / "hirsel-source")
             selected.write_package(staged / package.name)

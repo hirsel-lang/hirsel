@@ -219,7 +219,7 @@ class GuestProducer:
 def guest_producer(package=PACKAGE):
     """Select the closed checker from the compiler inventory, preserving source order."""
     package = Path(package).resolve()
-    modules = {'ir', 'types', 'check', 'patterns', 'intrinsic', 'pack_export', 'driver', 'closed'}
+    modules = {'ir', 'types', 'check', 'patterns', 'intrinsic', 'pack_export', 'driver', 'closed', 'test_selection'}
 
     def selected(file, unit):
         return unit in modules or (unit == 'standalone' and Path(file).name == 'standalone_sha256.hirsel')
