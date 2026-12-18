@@ -183,7 +183,23 @@ fn object_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, law: &mut St
     let missing = " does not define hfl_f, declared at app@1/native/f";
     let malformed = ": member a.o is not a relocatable object for x86_64-unknown-linux-gnu";
     writeln!(law, "fn object_laws(leaf: ForeignLeaf) -> u64 {{").unwrap();
+    let change = |from: &[u8], to: &[u8]| {
+        assert_eq!(from.len(), to.len());
+        let mut bytes = valid.clone();
+        let pos = bytes.windows(from.len()).position(|s| s == from).unwrap();
+        bytes[pos..pos + to.len()].copy_from_slice(to);
+        bytes
+    };
+    let no_line = ": the ABI of hfl_f is missing, but its header declares hfl_f stack () -> (), declared at app@1/native/f";
+    let stale = ": the ABI of hfl_f is hfl_f waits () -> (), but its header declares hfl_f stack () -> (), declared at app@1/native/f";
     let linux = [
+        (
+            change(b".hirsel_abi\0", b".hirsel_bad\0"),
+            " has no ABI text",
+        ),
+        (change(b"hfl_f stack", b"hfl_f waits"), stale),
+        (change(b"() -> ()\n", b"() -> () "), no_line),
+        (change(b"hfl_f stack", b"hfl_f\xffstack"), no_line),
         (valid.clone(), ""),
         (wrong_machine, malformed),
         (valid[..63].to_vec(), malformed),

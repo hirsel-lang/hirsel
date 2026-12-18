@@ -249,6 +249,9 @@ fn foreign_archive_objects_follow_grant_inventory_and_raw_pins() {
         ))
     ));
 
+    wrong_abi.object(ObjectKind::ForeignArchive, b"abc".to_vec());
+    publication::wrong_foreign_abi(&wrong_abi);
+
     let mut no_system = Fixture {
         recipe: fixture.recipe.clone(),
         objects: fixture.objects.clone(),

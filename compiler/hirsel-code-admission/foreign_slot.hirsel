@@ -1,0 +1,155 @@
+fn carried_at(raw: Bytes, row: TableRow) -> Result[u64, AdmissionError] {
+    let mut at = row.start
+    let size = count(raw, mut at)?
+    at += size
+    Ok(at + (if raw[at] == 3 { 2u64 } else { 1u64 }))
+}
+
+fn foreign_list(raw: Bytes, row: TableRow, tag: u8) -> Result[bool, AdmissionError] {
+    if row.is_variant || list.len(row.field_ranges) != 1 || raw[row.held_at] == 0 ||
+        option.is_some(row.hooks[0]) || row_repr(raw, row)? != 0 || raw[carried_at(raw, row)?] != 0 ||
+        row.name != "core@1/core/List[\(scalar_name(tag))]" { return Ok(false) }
+    let field = row.field_ranges[0].start
+    let held = row.held_at+1
+    Ok(raw[field] == 3 && raw[field+1] == 0 && raw[field+2] == tag &&
+       raw[held] == 3 && raw[held+1] == 0 && raw[held+2] == tag)
+}
+
+fn foreign_instance(raw: Bytes, row: TableRow, interface: String) -> Result[bool, AdmissionError] {
+    let Some(name) = guest_inner(row.name, "core@1/foreign/Instance[") else { return Ok(false) }
+    let Ok(take key) = grant_interface(name) else { return Ok(false) }
+    if key != interface || row.is_variant || list.len(row.field_ranges) != 2 || row_repr(raw, row)? != 1 ||
+        raw[carried_at(raw, row)?] != 0 || raw[row.held_at] != 0 || (raw[row.grant_at+8] & 1) != 0 ||
+        !option.is_some(row.hooks[0]) || option.is_some(row.hooks[1]) || option.is_some(row.hooks[2]) { return Ok(false) }
+    let mut at = carried_at(raw, row)?+2
+    let _ = count(raw, mut at)?
+    for i in 0u64 .. 2 {
+        let n = count(raw, mut at)?
+        let field = if i == 0 { b"id" } else { b"generation" }
+        if list.slice(raw, at, at+n) != field { return Ok(false) }
+        at = row.field_ranges[i].start
+        if raw[at] != 0 || raw[at+1] != 9 { return Ok(false) }
+        at = row.field_ranges[i].end
+    }
+    Ok(true)
+}
+
+fn foreign_option(raw: Bytes, m: Module, row: TableRow, kind: String) -> Result[bool, AdmissionError] {
+    if row_repr(raw, row)? != 0 || raw[carried_at(raw, row)?] != 0 || raw[row.held_at] != 0 ||
+        option.is_some(row.hooks[0]) || !case_names(raw, row, ["None", "Some"])? ||
+        row.cases[0].end != 0 || row.cases[1].end != 1 { return Ok(false) }
+    let mut at = row.field_ranges[0].start
+    if byte(raw, mut at)? != 1 { return Ok(false) }
+    let ptr = view m.tables.shapes[int.widen(index(raw, mut at)?)]
+    if row.name != "core@1/core/Option[\(ptr.name)]" || row_repr(raw, ptr)? != 0 ||
+        option.is_some(ptr.hooks[0]) || ptr.is_variant || list.len(ptr.field_ranges) != 1 { return Ok(false) }
+    let Some(name) = guest_inner(ptr.name, "core@1/foreign/Ptr[") else { return Ok(false) }
+    let Ok(take key) = grant_interface(name) else { return Ok(false) }
+    let carrier = carried_at(raw, ptr)?
+    let field = ptr.field_ranges[0].start
+    Ok(key == kind && raw[carrier] == 1 && raw[carrier+1] == 0 && raw[carrier+2] == 9 &&
+        raw[field] == 0 && raw[field+1] == 9)
+}
+
+fn scalar_formal(raw: Bytes, p: Formal, tag: u8) -> bool {
+    p.mode == 0 && raw[p.at] == 0 && raw[p.at+1] == tag
+}
+
+fn slot_result(raw: Bytes, m: Module, sig: TableRow, abi: ForeignAbi) -> Result[bool, AdmissionError] {
+    if !abi.contained {
+        match abi.reply {
+            UnitReply => return Ok(!option.is_some(sig.dest) && list.is_empty(sig.returns)),
+            ScalarReply(tag) => return Ok(!option.is_some(sig.dest) && list.len(sig.returns) == 1 && scalar_formal(raw, sig.returns[0], tag)),
+            NewReply(kind) => {
+                let Some(id) = sig.dest else { return Ok(false) }
+                return Ok(list.is_empty(sig.returns) && foreign_option(raw, m, m.tables.shapes[int.widen(id)], kind)?)
+            },
+            _ => return Ok(false),
+        }
+    }
+    let Some(id) = sig.dest else { return Ok(false) }
+    if !list.is_empty(sig.returns) || !outcome_shape(raw, m, id, false)? { return Ok(false) }
+    let row = view m.tables.shapes[int.widen(id)]
+    let mut at = row.field_ranges[0].start
+    if let ScalarReply(tag) = abi.reply {
+        return Ok(row.name == "core@1/core/Result[\(scalar_name(tag)), core@1/foreign/GuestStop]" &&
+            raw[at] == 0 && raw[at+1] == tag)
+    }
+    if byte(raw, mut at)? != 1 { return Ok(false) }
+    let item = view m.tables.shapes[int.widen(index(raw, mut at)?)]
+    if row.name != "core@1/core/Result[\(item.name), core@1/foreign/GuestStop]" { return Ok(false) }
+    match abi.reply {
+        UnitReply => Ok(item.name == "()" && plain_row(raw, item, 2)? && !item.is_variant && list.is_empty(item.field_ranges)),
+        BytesReply => foreign_list(raw, item, 6),
+        InstanceReply => foreign_instance(raw, item, abi.interface),
+        NewReply(kind) => foreign_option(raw, m, item, kind),
+        ScalarReply(_) => Ok(false),
+    }
+}
+
+fn matches_foreign(raw: Bytes, m: Module, sig: TableRow, abi: ForeignAbi, mut d: Debit) -> Result[bool, AdmissionError] {
+    let n = list.len(sig.params)
+    if n == 0 || sig.never || !list.is_empty(sig.anchors) || !scalar_formal(raw, sig.params[0], 9) { return Ok(false) }
+    let mut at = 1u64
+    if abi.instance {
+        if at == n { return Ok(false) }
+        let Some(Declared(id)) = mutable_type(raw, sig.params[at])? else { return Ok(false) }
+        if !foreign_instance(raw, m.tables.shapes[int.widen(id)], abi.interface)? { return Ok(false) }
+        at += 1
+    }
+    if let Some(state) = view abi.state {
+        if at == n { return Ok(false) }
+        match mutable_type(raw, sig.params[at])? {
+            Some(Word(tag)) => { if tag >= 12 || scalar_name(tag) != state { return Ok(false) } },
+            Some(Declared(id)) => {
+                let Some(take name) = state_name(m.tables.shapes[int.widen(id)].name, mut d)? else { return Ok(false) }
+                if name != state { return Ok(false) }
+            },
+            _ => return Ok(false),
+        }
+        at += 1
+    }
+    if n-at != list.len(abi.args) { return Ok(false) }
+    for arg in abi.args {
+        let p = view sig.params[at]
+        match arg {
+            ScalarArg(tag) => { if !scalar_formal(raw, p, tag) { return Ok(false) } },
+            HandleArg(_, _) | DirectoryArg => { if !scalar_formal(raw, p, 9) { return Ok(false) } },
+            ListArg(tag, mutable) => {
+                let loan = if mutable { 0u8 } else { 1u8 }
+                if p.mode != 1 || p.loan != loan { return Ok(false) }
+                let Declared(id) = storage_type(raw, p.at)? else { return Ok(false) }
+                if !foreign_list(raw, m.tables.shapes[int.widen(id)], tag)? { return Ok(false) }
+            },
+        }
+        at += 1
+    }
+    slot_result(raw, m, sig, abi)
+}
+
+// Remember failures by binding, not merely by body. A packed body may
+// back several members whose slots resolve to different foreign headers.
+fn foreign_mismatches(raw: Bytes, m: Module, summary: BodySummary, g: GroupIndex, ordinal: u64,
+                      foreign: ForeignIndex, mut d: Debit) -> Result[Map[(u64, Inline[u8, 32]), bool], AdmissionError] {
+    let mut bad: Map[(u64, Inline[u8, 32]), bool] = map.new()
+    if map.is_empty(foreign.addresses) { return Ok(take bad) }
+    for loc in g.uses[ordinal] {
+        let (i, j) = view loc
+        let bindings = view g.groups[i].items[j].slots
+        for k in 0u64 .. list.len(summary.abi.slots) {
+            if k >= list.len(bindings) { break }
+            let External(address) = bindings[k] else { continue }
+            let Some((leaf, func)) = map.get(foreign.addresses, address) else { continue }
+            let Some(id) = summary.abi.slots[k].function else { continue }
+            let sig = m.functions[int.widen(id)].signature
+            let held = d.decoded
+            let valid = matches_foreign(raw, m, m.tables.signatures[int.widen(sig)], foreign.headers[leaf][func], mut d)?
+            d.decoded = held
+            if !valid {
+                charge(mut d, 96)?
+                map.insert(mut bad, (k, address), true)
+            }
+        }
+    }
+    Ok(take bad)
+}

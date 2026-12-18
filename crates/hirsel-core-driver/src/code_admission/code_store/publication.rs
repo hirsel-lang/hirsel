@@ -505,6 +505,10 @@ fn slot_cost() -> u64 {{ {slot_size} }}
     );
 }
 
+pub(super) fn wrong_foreign_abi(fixture: &Fixture) {
+    fixture_source(fixture, "tests/foreign_abi", "");
+}
+
 pub(super) fn foreign_rows(recipe: &Recipe) {
     let mut fixture = Fixture::new("entry");
     fixture.recipe = recipe.clone();
