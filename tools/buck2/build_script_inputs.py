@@ -10,6 +10,9 @@ BUILD_SCRIPT_INPUTS = {
 
 
 def workspace_inputs(reads, root, name, member, nodes, packages, members):
+    if name == "hirsel-config-schema":
+        generator = ".buck2/hirsel-config-export/schema-generator"
+        return BUILD_SCRIPT_INPUTS[name], [], {generator: generator}
     if name == "hirsel-core-driver":
         return ["tools/native-toolchain/system-libraries.json", "tools/native-toolchain/darwin/*.symbols"], [], None
     if name == "hirsel-bundled":

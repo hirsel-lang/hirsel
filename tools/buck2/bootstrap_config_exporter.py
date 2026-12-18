@@ -16,6 +16,7 @@ import bootstrap_store
 
 ROOT = Path(__file__).resolve().parents[2]
 EXPORTER = 'hirsel-config-export'
+GENERATOR = 'schema-generator'
 
 
 def driver(*arguments):
@@ -26,20 +27,22 @@ def driver(*arguments):
     return result.stdout.strip()
 
 
-def read_pin(record):
+def read_pin(record, identity):
     pin = json.loads(record.read_bytes())
-    if (not isinstance(pin, dict) or set(pin) != {'inputs', 'key', 'sha256'}
+    if isinstance(pin, dict) and (pin.get('inputs') != identity or 'generator' not in pin):
+        return None
+    if (not isinstance(pin, dict) or set(pin) != {'inputs', 'key', 'sha256', 'generator'}
             or not all(isinstance(v, str) and re.fullmatch('[a-f0-9]{64}', v) for v in pin.values())):
         raise ValueError('invalid exporter build pin')
     return pin
 
 
-def checked(binary, expected):
+def checked(binary, expected, kind='exporter'):
     if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
-        raise ValueError(f'{binary}: missing executable exporter')
+        raise ValueError(f'{binary}: missing executable {kind}')
     with binary.open('rb') as source:
         if hashlib.file_digest(source, 'sha256').hexdigest() != expected:
-            raise ValueError(f'{binary}: exporter differs from build receipt')
+            raise ValueError(f'{binary}: {kind} differs from build receipt')
     return binary
 
 
@@ -49,12 +52,16 @@ def prepare_exporter():
             work = Path(scratch) / 'build'
             binary = Path(driver('--work', work))
             receipt = json.loads((work / 'receipt.json').read_bytes())
-            pin = dict(inputs=identity, key=receipt['key'], sha256=receipt['exporter']['produced'])
+            pin = dict(inputs=identity, key=receipt['key'], sha256=receipt['exporter']['produced'],
+                       generator=receipt['generator']['produced'])
             if driver('--fingerprint') != identity:
                 raise ValueError('exporter inputs changed during the build')
             tree.mkdir()
-            shutil.copyfile(checked(binary, pin['sha256']), tree / EXPORTER)
-            (tree / EXPORTER).chmod(0o755)
+            generator = Path(receipt['generator']['output'])
+            for name, tool in [(GENERATOR, checked(generator, pin['generator'], 'generator')),
+                               (EXPORTER, checked(binary, pin['sha256']))]:
+                shutil.copyfile(tool, tree / name)
+                (tree / name).chmod(0o755)
             (tree / 'pin.json').write_text(json.dumps(pin, sort_keys=True))
 
     directory = ROOT / '.buck2' / EXPORTER
@@ -62,22 +69,24 @@ def prepare_exporter():
     with (directory / 'install.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         identity = driver('--fingerprint')
+        store_key = hashlib.sha256(f'{GENERATOR}:{identity}'.encode()).hexdigest()
         binary = directory / EXPORTER
         record = directory / 'pin.json'
-        if record.exists():
-            pin = read_pin(record)
-            if pin['inputs'] == identity:
-                return checked(binary, pin['sha256']), pin
+        if record.exists() and (pin := read_pin(record, identity)):
+            checked(directory / GENERATOR, pin['generator'], 'generator')
+            return checked(binary, pin['sha256']), pin
         stage = directory / 'stage'
         if stage.exists():
             shutil.rmtree(stage)
         try:
-            if not bootstrap_store.materialize(ROOT, EXPORTER, identity, build, stage, private=True):
+            if not bootstrap_store.materialize(ROOT, EXPORTER, store_key, build, stage, private=True):
                 build(stage)
-            pin = read_pin(stage / 'pin.json')
-            if pin['inputs'] != identity:
+            pin = read_pin(stage / 'pin.json', identity)
+            if not pin:
                 raise ValueError('cached exporter differs from predecessor or source inventory')
+            checked(stage / GENERATOR, pin['generator'], 'generator')
             os.replace(checked(stage / EXPORTER, pin['sha256']), binary)
+            os.replace(stage / GENERATOR, directory / GENERATOR)
             os.replace(stage / 'pin.json', record)
             return binary, pin
         finally:

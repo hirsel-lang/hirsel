@@ -39,7 +39,8 @@ else:
     exe = args.work / 'out'
     exe.write_text('#!/bin/sh\\necho ' + value + '\\n')
     exe.chmod(0o755)
-    receipt = dict(key=key, exporter=dict(produced=hashlib.sha256(exe.read_bytes()).hexdigest()))
+    digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+    receipt = dict(key=key, exporter=dict(produced=digest), generator=dict(output=str(exe), produced=digest))
     (args.work / 'receipt.json').write_text(json.dumps(receipt))
     print(exe)
 '''
@@ -107,6 +108,16 @@ class ConfigExporterCache(unittest.TestCase):
         self.assertIn('differs from build receipt', self.prepare(root).stderr)
         binary.unlink()
         self.assertIn('missing executable exporter', self.prepare(root).stderr)
+
+    def test_generator_is_required_and_checked_on_reuse(self):
+        root = self.checkout('generator')
+        binary = self.verify(self.prepare(root), 'old')
+        tool = binary.with_name('schema-generator')
+        tool.unlink()
+        self.assertIn('missing executable generator', self.prepare(root).stderr)
+        tool.write_text('broken')
+        tool.chmod(0o755)
+        self.assertIn('generator differs from build receipt', self.prepare(root).stderr)
 
     def test_disabled_store_builds_locally(self):
         self.verify(self.prepare(self.checkout('local'), HIRSEL_BUCK2_STORE='off'), 'old')
