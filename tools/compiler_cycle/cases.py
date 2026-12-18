@@ -1,8 +1,8 @@
-"""Case definitions, pinned fixtures, and independent output observers for E1 and E2."""
+"""Case definitions, pinned fixtures, and independent output observers."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -34,6 +34,12 @@ class MutationSpec:
 
 
 @dataclass(frozen=True)
+class RuntimeFailure(MutationSpec):
+    exit_rc: int
+    stderr: str
+
+
+@dataclass(frozen=True)
 class CaseSpec:
     name: str
     kind: str
@@ -44,6 +50,7 @@ class CaseSpec:
     broken_relpath: str
     baseline_expected: dict
     mutated_expected: dict
+    runtime_failure: RuntimeFailure | None = None
 
 
 def load_manifest(manifest_path: Path = MANIFEST_PATH) -> dict:
@@ -197,7 +204,38 @@ def verify_source_witness(status: int, body: str) -> dict:
     return {"functions": len(graphs), "failure_edge_graphs": fail_graphs}
 
 
+ARITHMETIC = CaseSpec(
+    name="e4",
+    kind="program",
+    session_mode="native",
+    subject_fixture="e4_arithmetic.hirsel",
+    witness_fixture=None,
+    mutation=MutationSpec(
+        relpath="hirsel-compiler/lower_number.hirsel",
+        old="if op == source.syntax.ADD {\n        ir.Add",
+        new="if op == source.syntax.ADD {\n        ir.Sub",
+        description="lower integer addition as subtraction in binary_inst",
+    ),
+    broken_relpath="hirsel-compiler/lower_number.hirsel",
+    baseline_expected={"rc": 37 + 5, "stdout": "", "stderr": ""},
+    mutated_expected={"rc": 37 - 5, "stdout": "", "stderr": ""},
+)
+
+
 CASES: dict[str, CaseSpec] = {
+    "e4": ARITHMETIC,
+    "e6": replace(
+        ARITHMETIC,
+        name="e6",
+        runtime_failure=RuntimeFailure(
+            relpath=ARITHMETIC.mutation.relpath,
+            old=ARITHMETIC.mutation.new,
+            new='if op == source.syntax.ADD {\n        fail("integer addition")',
+            description="fail while lowering integer addition in binary_inst",
+            exit_rc=101,
+            stderr="Fail at lower.hirsel:68:9\n",
+        ),
+    ),
     "e1": CaseSpec(
         name="e1",
         kind="graph",
@@ -305,6 +343,8 @@ ALIASES: dict[str, str] = {
     "e2": "e2",
     "e2-literal": "e2",
     "e2-loan": "e2-loan",
+    "e4": "e4",
+    "e6": "e6",
 }
 
 

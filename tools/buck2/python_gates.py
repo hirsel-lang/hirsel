@@ -367,7 +367,7 @@ def python_gates(out, reads, root):
                                     "session.py",
                                     "fixtures/MANIFEST.json", "fixtures/e1_failure_edge.graph",
                                     "fixtures/e1_source_witness.hirsel", "fixtures/e2_literal_refusal.hirsel",
-                                    "fixtures/e2_loan_refusal.hirsel")]))
+                                    "fixtures/e2_loan_refusal.hirsel", "fixtures/e4_arithmetic.hirsel")]))
     out.append("\n" + call("hirsel_script_test", name="test-pinned-workspace",
                            script="tools/tests/test_pinned_workspace.py", needs_llvm=False, files_env=exporter,
                            data=Raw('glob(["core/programs/realtime_cohort/**", "core/vendor/**"]) + '

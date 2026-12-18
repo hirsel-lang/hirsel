@@ -1,4 +1,4 @@
-"""Focused compiler edit-build-run cycle harness for E1 and E2."""
+"""Focused compiler edit-build-run cycle harness."""
 
 from .errors import Refused
 

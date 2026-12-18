@@ -21,8 +21,8 @@ from tools.compiler_cycle.errors import Refused  # noqa: E402
 from tools.lib.hashutil import sha256_bytes, sha256_file  # noqa: E402
 
 
-def make_static_x86_64_elf(stdout: bytes = b"", rc: int = 0) -> bytes:
-    """Build a minimal static x86-64 Linux ELF that writes `stdout`, drains stdin to EOF, and exits rc."""
+def make_static_x86_64_elf(stdout: bytes = b"", rc: int = 0, *, read_once: bool = False) -> bytes:
+    """Write stdout, read stdin and exit rc."""
     vaddr_base = 0x400000
     header_size = 64 + 56
     code = bytearray()
@@ -38,7 +38,8 @@ def make_static_x86_64_elf(stdout: bytes = b"", rc: int = 0) -> bytes:
     code.extend(b"\x48\x81\xec\x00\x20\x00\x00")  # sub rsp, 0x2000
     loop = bytes.fromhex("31c0" "31ff" "4889e6" "ba00100000" "0f05" "4885c0")  # read(0, rsp, 4096)
     code.extend(loop)
-    code.extend(bytes([0x7F, (-(len(loop) + 2)) & 0xFF]))  # jg loop
+    if not read_once:
+        code.extend(bytes([0x7F, (-(len(loop) + 2)) & 0xFF]))  # jg loop
     code.extend(b"\xb8\x3c\x00\x00\x00")  # mov eax, 60 (SYS_exit)
     code.extend(b"\xbf" + struct.pack("<I", rc & 0xFF))  # mov edi, rc
     code.extend(b"\x0f\x05")  # syscall
@@ -337,6 +338,49 @@ def seed_building(root: Path, producer_bytes: bytes) -> str:
 
 @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64", "Linux x86-64 static ELF test")
 class ProducerCycleTest(unittest.TestCase):
+    def test_native_answer_and_unrelated_runtime_exit_cannot_replace_last_good(self):
+        case = cases.resolve_case("e6")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            comp = make_fake_compiler_root(root)
+            edited = root / "edited"
+            fake = make_fake_producer(root / "producer", edited, root / "drift")
+            kit, inv, _ = make_fake_seed_kit(root, seed_building(root, fake))
+            state = root / "state"
+            info = seed.verify_seed_kit(kit, seed_inventory=inv)
+            producer.establish_producer(state, info, comp, (FAKE_SHELL, FAKE_DESCRIPTOR))
+            resident = producer.open_producer_session(state)
+            self.addCleanup(resident.abort)
+            (comp / "hirsel-compiler/liveness.hirsel").write_text("pub fn f() -> u64 { 2 }\n")
+
+            def cycle(binary, expected):
+                edited.write_bytes(binary)
+                return runner.run_cycle(case, compiler_root=comp, state_dir=state,
+                                        producer_session=resident, expected_override=expected)
+
+            program = make_static_x86_64_elf(rc=42)
+            candidate = make_session_candidate("native", 0, program)
+            ok, good = cycle(candidate, case.baseline_expected)
+            self.assertTrue(ok, good)
+            self.assertEqual(good["observed"]["program_sha256"], sha256_bytes(program))
+            saved = runner.read_last_good(state)
+
+            ok, stale = cycle(candidate, case.mutated_expected)
+            self.assertFalse(ok)
+            self.assertEqual(stale["status"], "observation_mismatch")
+            self.assertEqual(stale["observed"]["rc"], 42)
+            self.assertEqual(runner.read_last_good(state), saved)
+
+            ok, failed = cycle(make_static_x86_64_elf(rc=101, read_once=True), case.mutated_expected)
+            self.assertFalse(ok)
+            self.assertEqual(failed["status"], "candidate_exited")
+            self.assertEqual(failed["launch"]["exit_rc"], 101)
+            self.assertIsNone(failed["observed"])
+            with self.assertRaisesRegex(Refused, "unexpected candidate exit"):
+                runner._check_runtime_failure(case.runtime_failure, failed, good, stale)
+            self.assertEqual(runner.read_last_good(state), saved)
+            resident.close()
+
     def test_producer_must_reproduce_itself(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

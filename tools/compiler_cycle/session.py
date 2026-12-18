@@ -17,6 +17,15 @@ RESPONSE_RE = re.compile(rb"^response (\d+) (\d+) (\d+)\n$")
 MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 
 
+class SessionClosed(Refused):
+    """The process exited before writing any part of the next response."""
+
+    def __init__(self, mode: str, rc: int, stderr: bytes):
+        self.rc = rc
+        self.stderr = stderr
+        super().__init__(f"session v1 closed without response on {mode} (exit {rc}): {stderr[:400]!r}")
+
+
 def _read_exact(stream, count: int, label: str) -> bytes:
     if count == 0:
         return b""
@@ -115,10 +124,13 @@ class SessionV1Client:
 
         line = self._proc.stdout.readline(65536)
         if not line:
-            stderr = self._abort_and_read_stderr()
+            # EOF may precede waitable exit. Keep the watchdog armed while collecting the real status.
+            _, stderr = self._proc.communicate()
+            self._closed = True
+            self._watchdog.cancel()
             if self.timed_out:
                 raise Refused(f"session v1 candidate timed out after {self._timeout_s}s on {mode} (pid {self.pid})")
-            raise Refused(f"session v1 closed without response on {mode}: {stderr.strip()!r}")
+            raise SessionClosed(mode, self._proc.returncode, stderr)
         m = RESPONSE_RE.match(line)
         if not m:
             stderr = self._abort_and_read_stderr()

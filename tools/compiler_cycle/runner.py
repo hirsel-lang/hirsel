@@ -7,6 +7,7 @@ from pathlib import Path
 import secrets
 import shutil
 import stat
+import subprocess
 import time
 
 from tools.lib.atomic import atomic_write_bytes, atomic_write_json, utc_now
@@ -14,6 +15,7 @@ from tools.lib.hashutil import sha256_bytes, sha256_file
 
 from .cases import (
     CaseSpec,
+    RuntimeFailure,
     check_expectation,
     load_pinned_fixture,
     observe_case,
@@ -29,7 +31,7 @@ from .producer import (
     open_producer_session,
 )
 from .seed import compute_source_manifest, verify_seed_kit
-from .session import SessionV1Client
+from .session import SessionClosed, SessionV1Client
 
 BWRAP = Path("/usr/bin/bwrap")
 ELF_MAGIC = b"\x7fELF"
@@ -132,6 +134,40 @@ def _build_bwrap_cmd(candidate_path: Path) -> list[str]:
     return cmd
 
 
+def _private_launch(path: Path, env_root: Path, use_bwrap: bool) -> tuple[list[str], dict[str, str], str]:
+    private_env = _make_private_candidate_env(env_root)
+    if not use_bwrap:
+        return [str(path)], private_env, "env-only"
+    if not BWRAP.is_file():
+        raise Refused(f"bubblewrap unavailable at {BWRAP}; pass --no-bwrap only for env-only isolation")
+    return _build_bwrap_cmd(path), {"LC_ALL": "C"}, "bwrap-unshare-all"
+
+
+def _run_program(run_dir: Path, image: bytes, digest: str, use_bwrap: bool) -> tuple[dict, dict]:
+    program = run_dir / "staged" / "program"
+    atomic_write_bytes(program, image, mode=0o555)
+    env_root = run_dir / "program_env"
+    cmd, env, isolation = _private_launch(program, env_root, use_bwrap)
+    before = _verify_candidate_before_launch(program, digest)
+    started = time.monotonic_ns()
+    try:
+        result = subprocess.run(cmd, input=b"", capture_output=True, cwd=env_root / "tmp", env=env, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Refused(f"could not run emitted program: {exc}") from exc
+    launch = {
+        "exec_ms": _ms_since(started),
+        "isolation": isolation,
+        "sha256_before": before,
+        "sha256_after": _verify_candidate_before_launch(program, digest),
+    }
+    return {
+        "rc": result.returncode,
+        "stdout": result.stdout.decode("utf-8", errors="replace"),
+        "stderr": result.stderr.decode("utf-8", errors="replace"),
+        "program_sha256": digest,
+    }, launch
+
+
 class SealedSession:
     """One private `session v1` process of the exact sealed candidate.
 
@@ -144,24 +180,19 @@ class SealedSession:
         self.candidate_path = Path(record["candidate_path"])
         self.expected_sha = record["candidate_sha256"]
         self.sha_before = _verify_candidate_before_launch(self.candidate_path, self.expected_sha)
-        private_env = _make_private_candidate_env(env_root)
-        if use_bwrap:
-            if not BWRAP.is_file():
-                raise Refused(f"bubblewrap unavailable at {BWRAP}; pass --no-bwrap only for env-only isolation")
-            cmd = _build_bwrap_cmd(self.candidate_path)
-            self.isolation = "bwrap-unshare-all"
-            run_env = {"LC_ALL": "C"}
-        else:
-            cmd = [str(self.candidate_path)]
-            self.isolation = "env-only"
-            run_env = private_env
+        cmd, run_env, self.isolation = _private_launch(self.candidate_path, env_root, use_bwrap)
         self.requests: list[dict] = []
+        self.unanswered: dict | None = None
         self._started = time.monotonic_ns()
         self._client = SessionV1Client(cmd, cwd=str(env_root / "tmp"), env=run_env, timeout_s=timeout_s)
         self.pid = self._client.pid
 
     def request(self, mode: str, payload: bytes, extra_args: tuple[str, ...] = ()) -> dict:
-        reply = self._client.request(mode, payload, extra_args)
+        try:
+            reply = self._client.request(mode, payload, extra_args)
+        except SessionClosed:
+            self.unanswered = {"mode": mode, "payload_sha256": sha256_bytes(payload)}
+            raise
         want_id = len(self.requests) + 1
         meta = reply["meta"]
         if meta.get("mode") != mode or meta.get("request") != want_id:
@@ -170,7 +201,9 @@ class SealedSession:
                 f"session v1 reply does not answer request {want_id} ({mode}): "
                 f"mode={meta.get('mode')!r} request={meta.get('request')!r}"
             )
-        body = reply["body"].decode("utf-8", errors="replace")
+        body = reply["body"]
+        if mode != "native" or reply["status"] != 0:
+            body = body.decode("utf-8", errors="replace")
         self.requests.append(
             {
                 "request": want_id,
@@ -348,7 +381,6 @@ def run_cycle(
     }
 
     def finish(status: str, mismatches: list[str]) -> tuple[bool, dict]:
-        # Nothing was launched: last_good must still be the artifact it was before.
         after_lg = read_last_good(state_dir)
         receipt["last_good_after"] = after_lg["candidate_sha256"] if after_lg else None
         receipt["status"] = status
@@ -388,6 +420,7 @@ def run_cycle(
     # One private session of the exact candidate serves every request of this cycle.
     session = SealedSession(launch_record_path, run_dir / "candidate_env", use_bwrap=use_bwrap)
     receipt["candidate_launched"] = True
+    started = time.monotonic_ns()
     try:
         reply = session.request(case.session_mode, subject_bytes)
         receipt["intervals_ms"]["exec_ms"] = reply["exec_ms"]
@@ -413,18 +446,36 @@ def run_cycle(
                 "frame_size": w_report["frame_size"],
             }
         receipt["intervals_ms"]["witness_ms"] = round(witness_ms, 3)
+    except SessionClosed as exc:
+        receipt["intervals_ms"]["exec_ms"] = _ms_since(started)
+        receipt["launch"] = session.close()
+        receipt["launch"]["stderr"] = exc.stderr.decode("utf-8", errors="replace")
+        receipt["launch"]["unanswered"] = session.unanswered
+        return finish("candidate_exited", [str(exc)])
     except Refused:
         session.abort()
         raise
     receipt["launch"] = session.close()
 
     t_obs = time.monotonic_ns()
+    program_ms = 0.0
     expected = expected_override if expected_override is not None else case.baseline_expected
     try:
-        observed = observe_case(case, reply["status"], reply["body"])
+        if case.kind == "program":
+            if reply["status"] != 0:
+                raise Refused(f"native compilation failed: {reply['body']!r}")
+            emitted = receipt["launch"]["requests"][0]["body_sha256"]
+            observed, program_launch = _run_program(run_dir, reply["body"], emitted, use_bwrap)
+            receipt["program_launch"] = program_launch
+            program_ms = program_launch["exec_ms"]
+            receipt["intervals_ms"]["exec_ms"] = round(reply["exec_ms"] + program_ms, 3)
+        else:
+            observed = observe_case(case, reply["status"], reply["body"])
         mismatches = check_expectation(case, observed, expected, case.name)
     except Refused as exc:
-        observed = {"rc": reply["status"], "body": reply["body"]}
+        observed = {"rc": reply["status"]}
+        if isinstance(reply["body"], str):
+            observed["body"] = reply["body"]
         mismatches = [str(exc)]
     receipt["observed"] = observed
     receipt["mismatches"] = mismatches
@@ -448,7 +499,7 @@ def run_cycle(
         after_lg = read_last_good(state_dir)
         receipt["last_good_after"] = after_lg["candidate_sha256"] if after_lg else None
     receipt["status"] = "passed" if passed else "observation_mismatch"
-    receipt["intervals_ms"]["observe_promote_ms"] = _ms_since(t_obs)
+    receipt["intervals_ms"]["observe_promote_ms"] = round(_ms_since(t_obs) - program_ms, 3)
     receipt["intervals_ms"]["total_ms"] = _ms_since(total_started)
     receipt["finished_at"] = utc_now()
     atomic_write_json(run_dir / "receipt.json", receipt)
@@ -499,6 +550,23 @@ def _tamper_refusal(case: CaseSpec, base: dict, control_state: Path, producer_re
     raise Refused("tampered candidate was not refused before launch")
 
 
+def _check_runtime_failure(fault: RuntimeFailure, failed: dict, base: dict, edited: dict) -> None:
+    launch = failed["launch"]
+    if failed["status"] != "candidate_exited" or not failed["candidate_launched"] or not launch:
+        raise Refused(f"expected a candidate runtime failure, got {failed['status']}")
+    digest = failed["build"]["candidate_sha256"]
+    if (failed["build"]["rc"] != 0 or not digest
+            or digest in (base["build"]["candidate_sha256"], edited["build"]["candidate_sha256"])
+            or launch["candidate_sha256_before"] != digest or launch["candidate_sha256_after"] != digest):
+        raise Refused("runtime failure did not execute a distinct, intact compiler")
+    if (launch["exit_rc"], launch["stderr"]) != (fault.exit_rc, fault.stderr):
+        raise Refused(f"unexpected candidate exit {launch['exit_rc']}: {launch['stderr']!r}")
+    if launch["unanswered"] != {"mode": "native", "payload_sha256": edited["subject"]["sha256"]}:
+        raise Refused("candidate did not fail on the original program")
+    if launch["requests"] or failed["observed"] is not None or failed["last_good_promoted"]:
+        raise Refused("failed candidate returned or promoted an answer")
+
+
 def run_control(
     case: CaseSpec,
     *,
@@ -547,6 +615,9 @@ def run_control(
         base_bin_sha = base["build"]["candidate_sha256"]
         if base_bin_sha != producer["producer_sha256"]:
             raise Refused("baseline candidate is not the producer")
+        last_good = read_last_good(control_state)
+        if not last_good or last_good["candidate_sha256"] != base_bin_sha:
+            raise Refused("baseline was not saved as the last working compiler")
 
         # 2. Edit: one body changes, so must the executable and its answer, to the predicted one.
         target_file = scratch_compiler / case.mutation.relpath
@@ -560,6 +631,8 @@ def run_control(
             raise Refused("mutated source manifest digest did not change")
         if mut["observed"] == base["observed"]:
             raise Refused("mutated candidate produced identical output to baseline")
+        if case.kind == "program" and mut["observed"]["program_sha256"] == base["observed"]["program_sha256"]:
+            raise Refused("lowering edit did not change the emitted executable")
         if mut["last_good_after"] != base_bin_sha:
             raise Refused("mutated step unexpectedly altered last_good")
         # The resident answer must be the bytes a producer with no session state lays out.
@@ -584,14 +657,30 @@ def run_control(
         if fail["last_good_after"] != base_bin_sha:
             raise Refused("failed build damaged or replaced last_good")
 
-        # 4. Recovery: undoing the invalid edit lays the edited compiler out to the same bytes again.
         broken_file.write_bytes(before_break)
+        if fault := case.runtime_failure:
+            line = before_break.count(b"\n") + 2
+            if (fail["build"]["rc"] != 65 or fail["build"]["candidate_sha256"] is not None
+                    or fail["build"]["stderr_tail"] != f"lower:{line}:36: expected a name\n"):
+                raise Refused(f"unexpected source failure: {fail['build']['stderr_tail']!r}")
+            fault_file = scratch_compiler / fault.relpath
+            repaired = _apply_unique_replacement(fault_file, fault.old, fault.new)
+            _, failed = cycle(require_changed_from=mut["build"]["candidate_sha256"], run_witness=False)
+            steps["failed_runtime"] = failed
+            _check_runtime_failure(fault, failed, base, mut)
+            if read_last_good(control_state) != last_good or load_producer(control_state)["record"] != producer:
+                raise Refused("failure changed the producer or last working compiler")
+            _verify_candidate_before_launch(control_state / "last_good" / "candidate", base_bin_sha)
+            fault_file.write_bytes(repaired)
+
         rec_ok, rec = cycle(expected_override=case.mutated_expected, promote_on_pass=False, run_witness=False)
         steps["recovered"] = rec
         if not rec_ok:
             raise Refused(f"recovered step failed: {rec['status']} {rec['mismatches']}")
         if rec["build"]["candidate_sha256"] != mut["build"]["candidate_sha256"]:
             raise Refused("recovered edit did not lay out to the edited executable's bytes")
+        if rec["source_manifest"] != mut["source_manifest"] or rec["observed"] != mut["observed"]:
+            raise Refused("repair did not reproduce the edited source and result")
 
         # 5. A tampered copy of the sealed baseline candidate is refused before exec.
         steps["tampered_candidate_refusal"] = _tamper_refusal(case, base, control_state, producer, use_bwrap)
