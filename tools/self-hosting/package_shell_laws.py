@@ -476,7 +476,17 @@ def exercise(compiler, kit, standard=None):
         client.close()
 
 
-def minimum_law():
+def minimum_law(record=None):
+    import base64
+    import json
+
+    tag = "v0.5.0-pre"
+    if record is not None:
+        envelope = Path(record).read_bytes()
+        assert sha256(envelope).hexdigest() == "552d1c9a51325c5df64d5ff7d177bee5b5fcadd41702c597d61656400c19550c"
+        tag = json.loads(base64.b64decode(json.loads(envelope)["payload"], validate=True))["tag"]
+        print("pinned record", tag, flush=True)
+    core = tag.removeprefix("v").split("-", 1)[0].split(".")
     repo = Path(__file__).resolve().parents[2]
     sources = repo / "tools/self-hosting"
     from cli_dev_loop import component
@@ -500,7 +510,7 @@ def minimum_law():
             run = subprocess.run([*isolated_command(program)[:-2], "--dev", "/dev", "--proc", "/proc",
                                   "--ro-bind", "/usr/bin/dash", "/setup", "--ro-bind", image, "/checker",
                                   "--bind", anchor, "/work", "--", "/setup", "-c",
-                                  "cd /work && exec 3</checker 4</work && exec /candidate"],
+                                  'cd /work && exec 3</checker 4</work && exec /candidate "$@"', "proof", *core],
                                  env={}, capture_output=True)
             assert (run.returncode, run.stdout) == expected and not run.stderr, run
             assert not list(anchor.iterdir())
@@ -508,8 +518,8 @@ def minimum_law():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--minimum"]:
-        minimum_law()
+    if sys.argv[1:2] == ["--minimum"]:
+        minimum_law(*sys.argv[2:])
         sys.exit(0)
     producer = load_producer(Path(sys.argv[1]))
     standard = None
