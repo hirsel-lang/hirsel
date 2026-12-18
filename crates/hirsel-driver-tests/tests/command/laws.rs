@@ -334,6 +334,13 @@ fn law_report_distinguishes_cached_workers_and_fail_fast() {
     assert_eq!(rows.last().unwrap()["result"]["tests"][1]["not_run"], true);
 }
 
+fn model_rows(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("model."))
+        .collect()
+}
+
 #[test]
 fn model_law_table_reports_handler_failure() {
     let law = model_law_package(
@@ -345,12 +352,8 @@ fn c9() -> Result[(), ()] {
 "#,
     );
     let text = PackageLaw::pass(law.run(&["test", "app", "--laws"]));
-    let rows = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("model."));
     assert_eq!(
-        rows.collect::<Vec<_>>(),
+        model_rows(&text),
         ["model.explore  explore_handler_timeout#1  failed (Handler) (per build)",],
         "{text}"
     );
@@ -362,8 +365,7 @@ fn model_law_table_reports_conformance() {
         r#"
 @test
 fn t1() -> Result[(), ()] {
-    let mut b = model_bounds()
-    b.states = 10
+    let b = model_bounds()
     let _ = std.model.conforms(pipe(), b, pipe_boundary(), pipe_trace())
     std.model.conforms_check(pipe(), model_bounds(), pipe_boundary(), pipe_trace())
 }
@@ -375,12 +377,8 @@ fn t4() -> Result[(), ()] {
 "#,
     );
     let text = PackageLaw::pass(law.run(&["test", "app", "--laws", "-j", "1"]));
-    let rows = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("model."));
     assert_eq!(
-        rows.collect::<Vec<_>>(),
+        model_rows(&text),
         [
             "model.conforms  t1#1  conforms (4)",
             "model.conforms_check  t1#1  conforms (4)",
@@ -394,11 +392,18 @@ fn t4() -> Result[(), ()] {
 fn model_law_table_reports_exploration() {
     let law = model_law_package(
         r#"
+fn via(engine: fn(std.model.Model[u64, CounterAction], std.model.Bounds, std.model.Coverage) -> std.model.Outcome) {
+    let Closed(stats) = engine(counter(false), model_bounds(), Examples) else { fail("closure") }
+    assert(stats.witnessed[0].1 == 1)
+}
+
 @test
 fn c1() -> Result[(), ()] {
-    let mut b = model_bounds()
-    b.depth = 10
-    let _ = std.model.explore(counter(false), b)
+    via(std.model.explore)
+    let b = model_bounds()
+    let Closed(stats) = std.model.explore(counter(false), b, Examples) else { return Error(()) }
+    let Some(path) = stats.examples[0] else { return Error(()) }
+    assert(std.model.witness_actions(counter(false), b, 0, path) == [Inc, Inc, Inc])
     if explore_counter_closed() { Ok(()) } else { Error(()) }
 }
 
@@ -409,16 +414,13 @@ fn c3() -> Result[(), ()] {
 "#,
     );
     let text = PackageLaw::pass(law.run(&["test", "app", "--laws", "-j", "1"]));
-    let rows = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("model."));
     assert_eq!(
-        rows.collect::<Vec<_>>(),
+        model_rows(&text),
         [
             "model.check  explore_counter_closed#1  closed (3, 3, 2); witnessed wrap 1",
             "model.explore  c1#1  closed (3, 3, 2); witnessed wrap 1",
             "model.explore  explore_counter_closed#1  closed (3, 3, 2); witnessed wrap 1",
+            "model.explore  via#1  closed (3, 3, 2); witnessed wrap 1",
             "model.explore  explore_counter_depth#1  to depth 1 (depth=1); witnessed wrap 0",
         ],
         "{text}"

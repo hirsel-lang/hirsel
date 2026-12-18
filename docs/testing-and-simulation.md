@@ -32,7 +32,7 @@ Every generator draws choices from an explicit `std.prop.Source` backed by a `st
 - `always`: two-state invariants checked on every edge `(prev, action, next)` (and initial states via `start`);
 - `sometimes` and `sometimes_step`: reachability and transition-coverage laws that must fire on at least one real edge.
 
-Pass explicit `Bounds { depth, states, step_steps, step_bytes }` so exploration stays finite. Once the reducer passes BFS, call `model.conforms` on traces recorded from your real implementation to check that every observed step matches a legal transition of the model.
+Pass explicit `Bounds { depth, states, step_steps, step_bytes }` so exploration stays finite. Use `std.model.explore(m, b, Counts)` to count hits or `std.model.explore(m, b, Examples)` to keep each goal's shortest path too. For a path in `stats.examples[i]`, `std.model.witness_actions(m, b, i, path)` recovers the actions and verifies the last edge. Once the reducer passes BFS, call `model.conforms` on traces recorded from your real implementation to check that every observed step matches a legal transition of the model.
 
 ## Law strength and anti-vacuity (`hirsel test --laws`)
 

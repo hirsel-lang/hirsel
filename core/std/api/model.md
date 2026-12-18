@@ -68,11 +68,18 @@ is an ordinary field and is part of the key.
 
 ```hirsel
 pub type Limit = Depth | States
-pub type Stats { states: u64, edges: u64, depth: u64, witnessed: List[(String, u64)] }
-pub type Outcome = Closed(Stats) | ToDepth(Stats, Limit) | Failed(Failure)
+pub type Coverage: key = Counts | Examples
+pub type Path: key { initial: u64, choices: List[u64] }
+pub type Stats {
+    states: u64, edges: u64, depth: u64,
+    witnessed: List[(String, u64)], examples: List[Option[Path]]
+}
+pub type Outcome = Closed(Stats) | ToDepth(Stats, Limit, Path) | Failed(Failure)
 pub opaque type Failure
 pub type Kind = Violated(String) | Stuck | Unwitnessed(String) | Handler
-pub fn explore[S: key, A](m: Model[S, A], b: Bounds) -> Outcome
+pub fn explore[S: key, A](m: Model[S, A], b: Bounds, coverage: Coverage) -> Outcome
+pub fn failure_examples(f: Failure) -> View[List[Option[Path]]] in f noalloc
+pub fn witness_actions[S: key, A](m: Model[S, A], b: Bounds, goal: u64, path: Path) -> List[A]
 pub fn check[S: key, A](m: Model[S, A], b: Bounds) -> Result[(), ()]
 pub fn kind(f: Failure) -> Kind
 pub fn depth(f: Failure) -> u64
@@ -106,19 +113,19 @@ and its bounds always give the same outcome:
   followed by the `sometimes_step` counts, each in declaration order. If any count
   is 0, the outcome is `Failed` with kind `Unwitnessed(label)` for the first zero
   count. The whole finite space was explored, so that law holds on no explored edge.
-- **`ToDepth(stats, Depth)`.** A state at depth `b.depth` was discovered and is left
+- **`ToDepth(stats, Depth, path)`.** A state at depth `b.depth` was discovered and is left
   unexpanded. Expanding stops at `b.depth`, so this is reported even when that state has
-  no successors. Its coverage counts may be 0, and `ToDepth` does not judge them.
-- **`ToDepth(stats, States)`.** A new state would have been inserted as state number
-  `b.states + 1`. Its edge was checked first, so `stats.edges` counts it. The walk stops
-  at that edge.
-- **`stats.depth`.**
-  - Under `Closed`, the greatest depth of a discovered state.
-  - Under `ToDepth`, the **complete depth** *k*. Every state reachable in at most *k*
-    transitions has been discovered, and every edge out of a state at depth below *k*
-    has been checked.
-  - Under `Depth`, *k* is `b.depth`. Under `States`, it is the depth of the state being
-    expanded when the bound was hit.
+  no successors. The path names the first unexpanded state. Its coverage counts may be 0, and `ToDepth` does not judge them.
+- **`ToDepth(stats, States, path)`.** A new state would have been inserted as state number
+  `b.states + 1`. The path names the first excluded root or ends with the first
+  excluded successor's action. The edge and its coverage hits count even though
+  the successor was never admitted. The source layer may be partially expanded.
+  Initial invariants run before admission, even with zero state slots. In that case
+  the first valid root exhausts the bound with zero states and zero edges.
+- **`stats.depth`.** On closure this is the greatest discovered depth. At a depth
+  limit it is `b.depth`. When inserting a successor would exceed the state limit
+  it is the source depth. All shallower layers have been expanded. When admitting
+  roots hits the state limit it is zero and even the root layer is incomplete.
 - **`Failed` with kind `Handler`.** A call into model code raised a failure. That
   includes `OutOfTime` under `step_steps` and `Capacity` under `step_bytes`. The failure
   carries the path to the state being expanded, and its report names the handler and
@@ -130,13 +137,43 @@ other collection growth is. A refused admission raises `Capacity` from `explore`
 is no partial verdict, and `b.states` is the way to stay inside memory with an answer.
 
 `check` returns `Ok(())` on `Closed`. On `Failed` it raises `fail` with the report line,
-and on `ToDepth` it raises `model: to depth K (LIMIT), not closed; states S, edges E`. A
-law that accepts a horizon matches on `explore` itself.
+and on `ToDepth` it reports depth, limit, state count, edge count and the first
+excluded or unexpanded path as initial and action indices. A law that accepts a
+horizon matches on `explore` itself.
 
 No outcome is a run stop or a new cause. A violated law, a stuck state, an unwitnessed
 coverage law and a handler failure are values. `check` turns them into one `fail(text)`.
 "Stuck" is not the runtime's `Deadlock` ([run stops](../../../docs/spec/failure.md#fail-15-run-stops)),
 which stops real tasks: a stuck model state is a finding about the model.
+
+## Shortest examples
+
+Use `explore(m, b, Counts)` for counts alone. This is the mode used by `check`.
+It leaves `examples` empty. Use `explore(m, b, Examples)` to also keep one path
+per hit goal. Both modes keep checking until closure, a bound or a failure.
+
+`stats.examples[i]` corresponds to `stats.witnessed[i]`, including when two labels
+are equal. Positions start at zero with the state goals and continue with the
+transition goals. On failure, `failure_examples(f)` gives the same slots for the
+completed edges so far. A predicate failure excludes its unfinished edge.
+A missing slot value (`None`) means no completed hit was seen. Only an exhausted
+frontier establishes that a goal is unreachable.
+
+A path starts at `m.init[path.initial]`. Each choice is the zero-based index in the
+current state's list of enabled actions. The checker uses the first matching real
+edge in breadth-first order. Ties follow root order, then action order. The last
+choice is the action that hit the goal even on a self-loop or a revisit.
+
+`witness_actions(m, b, i, path)` follows those exact offers from the indicated root,
+checks the invariants and requires goal `i` on the **last** real edge. It returns
+the concrete actions. An empty path, a path beyond the depth bound, a bad index,
+a missed goal or a callback failure raises a diagnostic. Replay uses the per-call
+limits and does not search for other roots or expand the destination.
+
+The optional bookkeeping stores one source and offer per goal and walks discovery
+parents once per returned path. The caller pays for this storage, the returned
+choices (at most `b.depth` per goal), and any requested action replay. Either mode
+returns a single frontier path on a bound. No formatter runs to collect these paths.
 
 ## Paths, tokens and replay
 
@@ -145,8 +182,7 @@ on it:
 
 - for `Violated`, the depth of the edge's source plus 1, or 0 for an initial
   pseudo-edge;
-- for `Stuck` and `Handler`, the depth of the state, which for a failing
-  `show` is the source of the action being displayed;
+- for `Stuck` and `Handler`, the depth of the state being expanded;
 - for `Unwitnessed`, 0, because there is no path.
 
  Because the walk is breadth first, it has
@@ -154,12 +190,14 @@ the fewest transitions of any path to the failing edge or state. Its **tape** is
 initial state's index in `init`, followed by the index of each action within its state's
 `actions` list.
 
-When `show` fails, the report displays the path through that action's source.
-The token keeps the full tape for the failure that triggered the report. Replay
-reaches that failure, invokes `show` again, and recovers the source depth
-separately from the tape length. For example, if the wrapping counter's `show` fails while
-rendering the first `Inc`, the depth is 0 and the tape is still `[0, 0, 0, 0]`.
-Its token is `AQAEAAAAAA==`.
+Edge callback failures name the zero-based offered action and, for predicates,
+the declaration label. The tape ends at the source. Replay rescans that state's
+actions in order. Gathering actions, testing a terminal state and checking initial
+invariants have no offered action.
+
+If `show` fails, the rendered path stops at that action's source and a separate
+rendering diagnostic names the cause, action index and source depth. The original
+kind, cause, depth and full replay tape remain intact.
 
 `token` writes that tape in `std.prop`'s
 [token format](prop.md#report-and-replay) with case index 0:
@@ -206,7 +244,7 @@ An action eliminates paths on which it is disabled. `FollowFailed(step, Disabled
 identifies the first action enabled on none of the remaining paths. A violated invariant
 or a handler failure on any path being evaluated ends replay at that step. Action steps
 are numbered from 1. `FollowViolated` carries the invariant label. `FollowHandler`
-carries the handler name and cause, including `OutOfTime` or `Capacity` for exhaustion
+carries the handler name, the first matching offer index for edge callbacks, and the cause, including `OutOfTime` or `Capacity` for exhaustion
 of the per-call step or byte budget.
 
 `b.states` caps the number of distinct initial states. Exceeding it returns
@@ -486,7 +524,12 @@ wire is empty, so `(Recv,1)` would diverge.
 
 ## Checker self-test corpus
 
-The corpus lives in `std.model`'s contract tests (`core/std/tests/model.hirsel`). Each entry has an outcome derived by
+The generated oracle in `core/std/tests/model_graphs.hirsel` covers all 81 ordered
+two-vertex graphs with two optional outgoing actions per vertex. It derives counts
+and shortest paths from the four slots and checks both bounds for all 45 graphs
+that reach the second vertex.
+
+The hand-derived corpus lives in `std.model`'s contract tests (`core/std/tests/model.hirsel`). Each entry has an outcome derived by
 hand. Each bad entry names the checker bug that would make it report the wrong outcome.
 The scaling case closes a 1,024-state ring under a linear step bound. There is no
 expected-failure registry. A negative entry asserts its exact `Failed` kind, depth and
@@ -509,7 +552,7 @@ token in its own body.
 Notes:
 
 - **Distinct initial states** runs twice. With `Bounds.depth = 0` the outcome is `ToDepth(Stats(states: 2,
-  edges: 0, depth: 0, ..), Depth)`. Both states are discovered at depth 0 and left
+  edges: 0, depth: 0, ..), Depth, ..)`. Both states are discovered at depth 0 and left
   unexpanded. With `depth = 1` it is `Unwitnessed("any")`, because `sometimes` counts
   real edges only and the model has none.
 - **Initial violation.** The pseudo-edge `(5, start, 5)` fails, so the path is init 0 alone. The tape

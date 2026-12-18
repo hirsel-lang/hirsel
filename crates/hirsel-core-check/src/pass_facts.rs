@@ -4,7 +4,8 @@
 use crate::instances::CompactSites;
 use hirsel_core_ids::DefPath;
 use hirsel_core_ir::{
-    Callee, Inst, Module, Param, PlaceTy, RtOp, Signature, normal::RetainedSites,
+    Callee, Inst, Module, Param, PlaceTy, Pointee, RtOp, Signature, TokenKind,
+    normal::RetainedSites,
 };
 use hirsel_core_layout::law;
 use serde::{Deserialize, Serialize};
@@ -112,21 +113,29 @@ impl PassFacts {
 }
 
 fn indirect_law_callee(module: &Module, signature: &Signature) -> Option<u64> {
+    let params = match signature.params.as_slice() {
+        [Param::Borrow { pt, .. }, rest @ ..]
+            if module.pointees[pt.index()] == Pointee::Token(TokenKind::Env) =>
+        {
+            rest
+        }
+        params => params,
+    };
     let dest = signature
         .dest
         .map(|ty| module.types[ty.index()].name.as_str());
     if dest == Some("std@1/sim/world/CampaignResult")
-        && signature.params.len() == 4
-        && matches!(signature.params.get(1), Some(Param::Address { place: PlaceTy::Declared(ty), .. })
+        && params.len() == 4
+        && matches!(params.get(1), Some(Param::Address { place: PlaceTy::Declared(ty), .. })
             if module.types[ty.index()].name == "std@1/sim/world/CampaignConfig")
     {
         return Some(law::CAMPAIGN);
     }
-    if matches!(signature.params.get(1), Some(Param::Address { place: PlaceTy::Declared(ty), .. })
+    if matches!(params.get(1), Some(Param::Address { place: PlaceTy::Declared(ty), .. })
         if module.types[ty.index()].name == "std@1/model/Bounds")
     {
-        return match (dest, signature.params.len()) {
-            (Some("std@1/model/Outcome"), 2) => Some(law::MODEL_EXPLORE),
+        return match (dest, params.len()) {
+            (Some("std@1/model/Outcome"), 3) => Some(law::MODEL_EXPLORE),
             (_, 2) => Some(law::MODEL_CHECK),
             (Some(dest), 4) if dest.starts_with("std@1/model/Conformance[") => {
                 Some(law::MODEL_CONFORMS)
@@ -135,7 +144,7 @@ fn indirect_law_callee(module: &Module, signature: &Signature) -> Option<u64> {
             _ => None,
         };
     }
-    let config = signature.params.iter().position(|param| {
+    let config = params.iter().position(|param| {
         matches!(param, Param::Address { place: PlaceTy::Declared(ty), .. }
             if module.types[ty.index()].name == "std@1/prop/Config")
     })?;
@@ -143,7 +152,7 @@ fn indirect_law_callee(module: &Module, signature: &Signature) -> Option<u64> {
         (Some("std@1/prop/AllOutcome"), 0) => Some(law::ALL),
         (Some("std@1/prop/Outcome"), 0) => Some(law::SEARCH),
         (_, 0)
-            if matches!(signature.params.get(3), Some(Param::Address { place: PlaceTy::Declared(ty), .. })
+            if matches!(params.get(3), Some(Param::Address { place: PlaceTy::Declared(ty), .. })
                 if module.types[ty.index()].name == "core@1/core/String") =>
         {
             Some(law::CHECK_COVERAGE)

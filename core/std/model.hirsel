@@ -91,14 +91,22 @@ pub type Bounds {
 
 pub type Limit: key = Depth | States
 
+pub type Coverage: key = Counts | Examples
+
+pub type Path: key {
+    initial: u64,
+    choices: List[u64]
+}
+
 pub type Stats {
     states: u64,
     edges: u64,
     depth: u64,
-    witnessed: List[(String, u64)]
+    witnessed: List[(String, u64)],
+    examples: List[Option[Path]]
 }
 
-pub type Outcome = Closed(Stats) | ToDepth(Stats, Limit) | Failed(Failure)
+pub type Outcome = Closed(Stats) | ToDepth(Stats, Limit, Path) | Failed(Failure)
 
 pub type Kind: key = Violated(String) | Stuck | Unwitnessed(String) | Handler
 
@@ -108,7 +116,9 @@ pub opaque type Failure {
     depth: u64,
     path: String,
     states: u64,
-    handler: Option[HandlerError]
+    handler: Option[HandlerError],
+    rendering: Option[HandlerError],
+    examples: List[Option[Path]]
 }
 
 type HandlerError {
@@ -194,6 +204,30 @@ fn terminal[S: key, A](m: Model[S, A], b: Bounds, state: S) -> Result[bool, Hand
     )
 }
 
+fn predicate(
+    b: Bounds,
+    name: String,
+    label: String,
+    call: scoped[view] fn() -> bool,
+) -> Result[bool, HandlerError] {
+    let checked = bounded(b, name, call)
+    match take checked {
+        Ok(value) => Ok(value),
+        Error(take error) => {
+            let mut fault = take error
+            string.push(mut fault.name, " ")
+            string.push(mut fault.name, label)
+            Error(take fault)
+        },
+    }
+}
+
+fn on_action(take error: HandlerError, index: u64) -> HandlerError {
+    let mut fault = take error
+    string.push(mut fault.name, " on action \(index)")
+    take fault
+}
+
 fn violates[S: key, A](
     m: Model[S, A],
     b: Bounds,
@@ -202,9 +236,10 @@ fn violates[S: key, A](
     next: S,
 ) -> Result[Option[String], HandlerError] {
     for law in m.always {
-        if !bounded(
+        if !predicate(
             b,
             "always",
+            law.label,
             scoped fn() -> bool {
                 law.holds(prev, action, next)
             },
@@ -215,12 +250,30 @@ fn violates[S: key, A](
     Ok(None)
 }
 
+type Hits {
+    first: List[Option[(u64, u64)]],
+    source: u64,
+    index: u64
+}
+
+fn hits() -> Hits {
+    Hits(first: list.new(), source: 0, index: 0)
+}
+
+fn hit(mut counts: List[(String, u64)], mut hits: Hits, i: u64) {
+    counts[i].1 += 1
+    if counts[i].1 == 1 && list.len(hits.first) != 0 {
+        hits.first[i] = Some((hits.source, hits.index))
+    }
+}
+
 fn step_edge[S: key, A](
     m: Model[S, A],
     b: Bounds,
     state: S,
     action: A,
     mut counts: List[(String, u64)],
+    mut seen: Hits,
 ) -> Result[Edge[S], HandlerError] {
     let next = advance(m, b, state, action)?
     let verdict = violates(m, b, state, action, next)?
@@ -230,26 +283,28 @@ fn step_edge[S: key, A](
     let state_laws = list.len(m.sometimes)
     for i in 0 .. state_laws {
         let law = view m.sometimes[i]
-        if bounded(
+        if predicate(
             b,
             "sometimes",
+            law.label,
             scoped fn() -> bool {
                 law.holds(next)
             },
         )? {
-            counts[i].1 += 1
+            hit(mut counts, mut seen, i)
         }
     }
     for i in 0 .. list.len(m.sometimes_step) {
         let law = view m.sometimes_step[i]
-        if bounded(
+        if predicate(
             b,
             "sometimes_step",
+            law.label,
             scoped fn() -> bool {
                 law.holds(state, action, next)
             },
         )? {
-            counts[state_laws + i].1 += 1
+            hit(mut counts, mut seen, state_laws + i)
         }
     }
     Ok(Accepted(take next))
@@ -270,6 +325,27 @@ fn append_path(mut path: String, text: String) -> bool {
     false
 }
 
+fn ancestry[A](paths: Paths[A], tip: u64, mut reversed: List[u64]) -> u64 {
+    let mut at = tip
+    let roots = list.len(paths.roots)
+    while at >= roots {
+        let link = at - roots
+        list.push(mut reversed, link)
+        at = paths.links[link].parent
+    }
+    paths.roots[at]
+}
+
+fn path_to[A](paths: Paths[A], tip: u64) -> Path {
+    let mut choices: List[u64] = list.new()
+    let initial = ancestry(paths, tip, mut choices)
+    list.reverse(mut choices)
+    for i in 0 .. list.len(choices) {
+        choices[i] = paths.links[choices[i]].index
+    }
+    Path(initial, choices: take choices)
+}
+
 fn make_failure[A](
     show: own fn(A, mut String),
     b: Bounds,
@@ -279,18 +355,10 @@ fn make_failure[A](
     take handler: Option[HandlerError],
 ) -> Failure {
     let mut reversed: List[u64] = list.new()
-    let mut at = tip
-    let roots = list.len(paths.roots)
-    while at >= roots {
-        let link = at - roots
-        list.push(mut reversed, link)
-        at = paths.links[link].parent
-    }
-    let initial = paths.roots[at]
-    let mut at_depth = list.len(reversed)
+    let initial = ancestry(paths, tip, mut reversed)
+    let at_depth = list.len(reversed)
     let mut tape: List[u64] = list.with_capacity(at_depth + 1)
-    let mut found = take reason
-    let mut fault = take handler
+    let mut rendering: Option[HandlerError] = None
     list.push(mut tape, initial)
     let mut path = string.from("init ")
     string.push(mut path, "\(initial)")
@@ -312,9 +380,10 @@ fn make_failure[A](
                     fits = append_path(mut path, ", ") && append_path(mut path, text)
                 },
                 Error(take error) => {
-                    at_depth = list.len(tape) - 1
-                    found = Handler
-                    fault = Some(take error)
+                    let mut fault = on_action(take error, link.index)
+                    let source = list.len(tape) - 1
+                    string.push(mut fault.name, " at depth \(source)")
+                    rendering = Some(take fault)
                     fits = false
                 },
             }
@@ -322,12 +391,14 @@ fn make_failure[A](
         list.push(mut tape, link.index)
     }
     Failure(
-        reason: take found,
+        reason: take reason,
         tape: take tape,
         depth: at_depth,
         path: take path,
         states: 0,
-        handler: take fault,
+        handler: take handler,
+        rendering: take rendering,
+        examples: list.new(),
     )
 }
 
@@ -347,11 +418,61 @@ fn witness_counts[S: key, A](m: Model[S, A]) -> List[(String, u64)] {
     take counts
 }
 
-pub fn explore[S: key, A](m: Model[S, A], b: Bounds) -> Outcome {
+pub fn explore[S: key, A](m: Model[S, A], b: Bounds, coverage: Coverage) -> Outcome {
     validate(m)
-    let mut stats = Stats(states: 0, edges: 0, depth: 0, witnessed: witness_counts(m))
-    let mut visited = map.index_set(m.init)
     let mut paths: Paths[A] = Paths(roots: list.new(), links: list.new())
+    let mut seen = hits()
+    if coverage == Examples {
+        for _i in 0 .. list.len(m.sometimes) + list.len(m.sometimes_step) {
+            list.push(mut seen.first, None)
+        }
+    }
+    let outcome = search(m, b, mut paths, mut seen)
+    if coverage == Counts {
+        return take outcome
+    }
+    let mut examples: List[Option[Path]] = list.with_capacity(list.len(seen.first))
+    for hit in seen.first {
+        if let Some((source, index)) = hit {
+            let mut path = path_to(paths, source)
+            list.push(mut path.choices, index)
+            list.push(mut examples, Some(take path))
+        } else {
+            list.push(mut examples, None)
+        }
+    }
+    match take outcome {
+        Closed(take stats) => {
+            let mut result = take stats
+            result.examples = take examples
+            Closed(take result)
+        },
+        ToDepth(take stats, limit, take path) => {
+            let mut result = take stats
+            result.examples = take examples
+            ToDepth(take result, limit, take path)
+        },
+        Failed(take failure) => {
+            let mut result = take failure
+            result.examples = take examples
+            Failed(take result)
+        },
+    }
+}
+
+pub fn failure_examples(f: Failure) -> View[List[Option[Path]]] in f noalloc {
+    view f.examples
+}
+
+fn search[S: key, A](m: Model[S, A], b: Bounds, mut paths: Paths[A], mut seen: Hits) -> Outcome {
+    let mut stats = Stats(
+        states: 0,
+        edges: 0,
+        depth: 0,
+        witnessed: witness_counts(m),
+        examples: list.new(),
+    )
+    let mut visited = map.index_set(m.init)
     for i in 0 .. list.len(m.init) {
         let state = view m.init[i]
         let pseudo = violates(m, b, state, m.start, state)
@@ -382,7 +503,7 @@ pub fn explore[S: key, A](m: Model[S, A], b: Bounds) -> Outcome {
         }
         if stats.states == b.states {
             if let None = map.index_of(visited, state) {
-                return ToDepth(take stats, States)
+                return ToDepth(take stats, States, Path(initial: i, choices: list.new()))
             }
             continue
         }
@@ -402,7 +523,7 @@ pub fn explore[S: key, A](m: Model[S, A], b: Bounds) -> Outcome {
             layer_end = stats.states
         }
         if stats.depth == b.depth {
-            return ToDepth(take stats, Depth)
+            return ToDepth(take stats, Depth, path_to(paths, from))
         }
         let gathered = enabled(m, b, discovered(visited, from))
         let actions = match take gathered {
@@ -421,9 +542,18 @@ pub fn explore[S: key, A](m: Model[S, A], b: Bounds) -> Outcome {
                 Ok(true) => {},
             }
         }
-        let mut index: u64 = 0
+        seen.source = from
+        seen.index = 0
         for take action in take actions {
-            let stepped = step_edge(m, b, discovered(visited, from), action, mut stats.witnessed)
+            let index = seen.index
+            let stepped = step_edge(
+                m,
+                b,
+                discovered(visited, from),
+                action,
+                mut stats.witnessed,
+                mut seen,
+            )
             stats.edges += 1
             let next = match take stepped {
                 Ok(Accepted(take next)) => take next,
@@ -438,19 +568,34 @@ pub fn explore[S: key, A](m: Model[S, A], b: Bounds) -> Outcome {
                         None,
                     ))
                 },
-                Error(
-                    take error,
-                ) => return Failed(make_failure(m.show, b, paths, from, Handler, Some(take error))),
+                Error(take error) => {
+                    // Earlier predicates on this unfinished edge cannot be replayed through it.
+                    for i in 0 .. list.len(seen.first) {
+                        if seen.first[i] == Some((from, index)) {
+                            seen.first[i] = None
+                        }
+                    }
+                    return Failed(make_failure(
+                        m.show,
+                        b,
+                        paths,
+                        from,
+                        Handler,
+                        Some(on_action(take error, index)),
+                    ))
+                },
             }
             if stats.states == b.states {
                 if let None = map.index_of(visited, next) {
-                    return ToDepth(take stats, States)
+                    let mut path = path_to(paths, from)
+                    list.push(mut path.choices, index)
+                    return ToDepth(take stats, States, take path)
                 }
             } else if map.include_owned(mut visited, take next) == stats.states {
                 list.push(mut paths.links, Link(parent: from, index, action: take action))
                 stats.states += 1
             }
-            index += 1
+            seen.index += 1
         }
         from += 1
     }
@@ -463,6 +608,8 @@ pub fn explore[S: key, A](m: Model[S, A], b: Bounds) -> Outcome {
                 path: string.new(),
                 states: stats.states,
                 handler: None,
+                rendering: None,
+                examples: list.new(),
             ))
         }
     }
@@ -998,6 +1145,12 @@ pub fn report(f: Failure, mut out: String) {
     string.push(mut out, "\(depth(f))")
     string.push(mut out, "; path: ")
     string.push(mut out, f.path)
+    if let Some(error) = f.rendering {
+        string.push(mut out, "; rendering: ")
+        string.push(mut out, error.cause)
+        string.push(mut out, " in ")
+        string.push(mut out, error.name)
+    }
 }
 
 fn limit_name(limit: Limit) -> String {
@@ -1008,7 +1161,7 @@ fn limit_name(limit: Limit) -> String {
 }
 
 pub fn check[S: key, A](m: Model[S, A], b: Bounds) -> Result[(), ()] {
-    let outcome = explore(m, b)
+    let outcome = explore(m, b, Counts)
     match outcome {
         Closed(_) => Ok(()),
         Failed(failure) => {
@@ -1016,11 +1169,23 @@ pub fn check[S: key, A](m: Model[S, A], b: Bounds) -> Result[(), ()] {
             report(failure, mut text)
             fail(take text)
         },
-        ToDepth(stats, limit) => {
+        ToDepth(stats, limit, path) => {
             let mut text = string.from("model: to depth ")
             string.push(
                 mut text, "\(stats.depth) (\(limit_name(limit))), not closed; states \(stats.states), edges \(stats.edges)",
             )
+            string.push(
+                mut text,
+                if limit == States {
+                    "; first excluded"
+                } else {
+                    "; first unexpanded"
+                },
+            )
+            string.push(mut text, ": init \(path.initial)")
+            for index in path.choices {
+                string.push(mut text, ", action \(index)")
+            }
             fail(take text)
         },
     }
@@ -1102,16 +1267,23 @@ fn follow_action[S: key, A: key](
             HandlerError(name: take name, cause: take cause),
         ) => return Error(FollowHandler(take name, take cause)),
     }
-    if !list.contains(actions, action) {
+    let Some(index) = list.position(
+        actions,
+        scoped fn(a: A) -> bool {
+            a == action
+        },
+    ) else {
         return Error(Disabled)
     }
-    let stepped = step_edge(m, b, state, action, mut witnessed)
+    let mut seen = hits()
+    let stepped = step_edge(m, b, state, action, mut witnessed, mut seen)
     match take stepped {
         Ok(Accepted(take next)) => Ok(take next),
         Ok(Rejected(take label)) => Error(FollowViolated(take label)),
-        Error(
-            HandlerError(name: take name, cause: take cause),
-        ) => Error(FollowHandler(take name, take cause)),
+        Error(take error) => {
+            let HandlerError(name: take name, cause: take cause) = on_action(take error, index)
+            Error(FollowHandler(take name, take cause))
+        },
     }
 }
 
@@ -1182,28 +1354,31 @@ pub fn follow[S: key, A: key](m: Model[S, A], b: Bounds, actions: List[A]) -> Fo
     FollowedTrace(take witnessed)
 }
 
-pub fn replay[S: key, A](m: Model[S, A], b: Bounds, text: String) -> Replayed {
-    validate(m)
-    let tape = replay_tape(text)
-    let initial = tape[0]
+fn replay_prefix[S: key, A](
+    m: Model[S, A],
+    b: Bounds,
+    initial: u64,
+    choices: List[u64],
+    mut paths: Paths[A],
+    mut counts: List[(String, u64)],
+) -> Result[Option[S], Failure] {
     if initial >= list.len(m.init) {
         bad_replay(0)
     }
     let mut current: Option[S] = None
-    let mut paths: Paths[A] = Paths(roots: list.new(), links: list.new())
     list.push(mut paths.roots, initial)
     let pseudo = violates(m, b, m.init[initial], m.start, m.init[initial])
     match take pseudo {
         Ok(
             Some(take label),
-        ) => return Reproduced(make_failure(m.show, b, paths, 0, Violated(take label), None)),
+        ) => return Error(make_failure(m.show, b, paths, 0, Violated(take label), None)),
         Error(
             take error,
-        ) => return Reproduced(make_failure(m.show, b, paths, 0, Handler, Some(take error))),
+        ) => return Error(make_failure(m.show, b, paths, 0, Handler, Some(take error))),
         Ok(None) => {},
     }
-    let mut counts = witness_counts(m)
-    for i in 1 .. list.len(tape) {
+    let mut seen = hits()
+    for i in 0 .. list.len(choices) {
         let gathered = with_replay_state(
             m.init[initial],
             current,
@@ -1215,48 +1390,93 @@ pub fn replay[S: key, A](m: Model[S, A], b: Bounds, text: String) -> Replayed {
             Ok(take actions) => take actions,
             Error(
                 take error,
-            ) => return Reproduced(make_failure(
-                m.show,
-                b,
-                paths,
-                i - 1,
-                Handler,
-                Some(take error),
-            )),
+            ) => return Error(make_failure(m.show, b, paths, i, Handler, Some(take error))),
         }
-        let index = tape[i]
+        let index = choices[i]
         if index >= list.len(actions) {
-            bad_replay(i - 1)
+            bad_replay(i)
         }
         let action = list.swap_remove(mut actions, index)
+        if i + 1 == list.len(choices) {
+            for j in 0 .. list.len(counts) {
+                counts[j].1 = 0
+            }
+        }
         let stepped = with_replay_state(
             m.init[initial],
             current,
             scoped fn(state: S) -> Result[Edge[S], HandlerError] {
-                step_edge(m, b, state, action, mut counts)
+                step_edge(m, b, state, action, mut counts, mut seen)
             },
         )
         match take stepped {
             Ok(Rejected(take label)) => {
-                list.push(mut paths.links, Link(parent: i - 1, index, action: take action))
-                return Reproduced(make_failure(m.show, b, paths, i, Violated(take label), None))
+                list.push(mut paths.links, Link(parent: i, index, action: take action))
+                return Error(make_failure(m.show, b, paths, i + 1, Violated(take label), None))
             },
             Error(
                 take error,
-            ) => return Reproduced(make_failure(
+            ) => return Error(make_failure(
                 m.show,
                 b,
                 paths,
-                i - 1,
+                i,
                 Handler,
-                Some(take error),
+                Some(on_action(take error, index)),
             )),
             Ok(Accepted(take next)) => {
                 current = Some(take next)
-                list.push(mut paths.links, Link(parent: i - 1, index, action: take action))
+                list.push(mut paths.links, Link(parent: i, index, action: take action))
             },
         }
     }
+    Ok(take current)
+}
+
+pub fn witness_actions[S: key, A](m: Model[S, A], b: Bounds, goal: u64, path: Path) -> List[A] {
+    validate(m)
+    let mut counts = witness_counts(m)
+    if goal >= list.len(counts) || list.len(path.choices) == 0 || list.len(path.choices) > b.depth {
+        fail("model: invalid witness")
+    }
+    let mut paths: Paths[A] = Paths(roots: list.new(), links: list.new())
+    let checked = replay_prefix(m, b, path.initial, path.choices, mut paths, mut counts)
+    if let Error(failure) = checked {
+        let mut text = string.new()
+        report(failure, mut text)
+        fail(take text)
+    }
+    if counts[goal].1 == 0 {
+        fail("model: final edge misses goal \(goal)")
+    }
+    let mut actions: List[A] = list.with_capacity(list.len(path.choices))
+    let Paths(links: take links, ..) = take paths
+    for take link in take links {
+        let Link(action: take action, ..) = take link
+        list.push(mut actions, take action)
+    }
+    take actions
+}
+
+pub fn replay[S: key, A](m: Model[S, A], b: Bounds, text: String) -> Replayed {
+    validate(m)
+    let tape = replay_tape(text)
+    let initial = tape[0]
+    let mut paths: Paths[A] = Paths(roots: list.new(), links: list.new())
+    let mut counts = witness_counts(m)
+    let checked = replay_prefix(
+        m,
+        b,
+        initial,
+        list.slice(tape, 1, list.len(tape)),
+        mut paths,
+        mut counts,
+    )
+    let current = match take checked {
+        Ok(take state) => take state,
+        Error(take failure) => return Reproduced(take failure),
+    }
+    let mut seen = hits()
     let tip = list.len(paths.links)
     let gathered = with_replay_state(
         m.init[initial],
@@ -1288,12 +1508,13 @@ pub fn replay[S: key, A](m: Model[S, A], b: Bounds, text: String) -> Replayed {
         }
     }
     // A failing handler on an outgoing edge has a path to this state.
-    for action in actions {
+    for index in 0 .. list.len(actions) {
+        let action = view actions[index]
         let stepped = with_replay_state(
             m.init[initial],
             current,
             scoped fn(state: S) -> Result[Edge[S], HandlerError] {
-                step_edge(m, b, state, action, mut counts)
+                step_edge(m, b, state, action, mut counts, mut seen)
             },
         )
         match take stepped {
@@ -1301,7 +1522,14 @@ pub fn replay[S: key, A](m: Model[S, A], b: Bounds, text: String) -> Replayed {
             Ok(Rejected(_)) => return NoLongerFails,
             Error(
                 take error,
-            ) => return Reproduced(make_failure(m.show, b, paths, tip, Handler, Some(take error))),
+            ) => return Reproduced(make_failure(
+                m.show,
+                b,
+                paths,
+                tip,
+                Handler,
+                Some(on_action(take error, index)),
+            )),
         }
     }
     NoLongerFails
