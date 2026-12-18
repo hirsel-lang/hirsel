@@ -16,9 +16,7 @@ use std::{
 
 mod install;
 
-pub use install::{
-    INSTALLED_LINKER_LIBRARY, installation_linker, installed_executable, loaded_libraries,
-};
+pub use install::{installation_linker, installed_executable, loaded_libraries};
 
 pub(super) fn runtime_root(_uid: libc::uid_t) -> Option<PathBuf> {
     let mut bytes = [0u8; libc::MAXPATHLEN as usize];

@@ -99,7 +99,9 @@ b0(v0: f64, v1: f64, v2: f64):
     let compute = dir.path().join("compute");
     let source_prefix = kit.directory().parent().expect("installed compute prefix");
     std::fs::create_dir(&compute)?;
-    for path in std::iter::once("bin/ld.lld").chain(hirsel_host_tools::INSTALLED_LINKER_LIBRARY) {
+    for path in std::iter::once("bin/ld.lld")
+        .chain(hirsel_core_driver::installation::INSTALLED_LINKER_LIBRARY)
+    {
         let destination = dir.path().join(path);
         std::fs::create_dir_all(destination.parent().unwrap())?;
         std::fs::copy(source_prefix.join(path), destination)?;

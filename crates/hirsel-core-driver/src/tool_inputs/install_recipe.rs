@@ -288,7 +288,7 @@ fn resolve_operands(
     };
     let mut paths = closure.files;
     paths.push(linker.path.clone());
-    paths.extend(hirsel_host_tools::INSTALLED_LINKER_LIBRARY.map(|library| root.join(library)));
+    paths.extend(crate::installation::INSTALLED_LINKER_LIBRARY.map(|library| root.join(library)));
     let real_root = root.canonicalize()?;
     for path in &paths {
         match path.canonicalize() {

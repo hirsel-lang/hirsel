@@ -145,7 +145,7 @@ impl LinkRecipe {
                             .system_files
                             .values()
                             .any(|stub| stub.path == file.path)
-                            || hirsel_host_tools::INSTALLED_LINKER_LIBRARY
+                            || crate::installation::INSTALLED_LINKER_LIBRARY
                                 .is_some_and(|library| file.path.ends_with(library)))
             })
             && !self.args.iter().any(|arg| {

@@ -17,8 +17,6 @@ pub fn installation_linker(_kit: &Path, library: &Path) -> io::Result<PathBuf> {
     Ok(prefix.join("bin/ld.lld"))
 }
 
-pub const INSTALLED_LINKER_LIBRARY: Option<&str> = Some(hirsel_bundled::DARWIN_LLVM_LIBRARY);
-
 pub fn loaded_libraries(bytes: &[u8], origin: &Path) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
     let malformed = |error: object::Error| io::Error::other(format!("malformed Mach-O: {error}"));
     let header =

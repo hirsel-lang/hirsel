@@ -23,8 +23,6 @@ pub fn installation_linker(kit: &Path, _library: &Path) -> io::Result<PathBuf> {
     Ok(kit.join("ld.lld"))
 }
 
-pub const INSTALLED_LINKER_LIBRARY: Option<&str> = None;
-
 pub const CGROUPS: bool = true;
 
 pub fn release_command(file: &File, executable: &Path) -> Command {

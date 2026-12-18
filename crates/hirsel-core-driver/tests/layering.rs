@@ -380,7 +380,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                 && kind == Kind::Production
         }
         _ if to == "hirsel-cli-args" => from == "hirsel-distribution" && kind == Kind::Production,
-        _ if from == "hirsel-host-tools" => to == "hirsel-bundled" && kind == Kind::Production,
         _ if from == "hirsel-native-link" => {
             matches!(
                 to,

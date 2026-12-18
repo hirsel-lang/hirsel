@@ -513,7 +513,7 @@ impl ComputeSteps for Driver {
                 (input_bytes, &roles, map_key, packet_grants),
                 kit.identity(
                     LINK_TOOLS.linker,
-                    hirsel_host_tools::INSTALLED_LINKER_LIBRARY,
+                    crate::installation::INSTALLED_LINKER_LIBRARY,
                     |path| crate::tool_inputs::recipe_file(path).map(|file| file.content),
                 )?,
                 hirsel_compute::LINK_PROFILE,

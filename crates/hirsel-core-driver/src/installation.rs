@@ -33,12 +33,15 @@ pub use crate::install_info::{
 };
 use crate::prelude::*;
 pub use crate::tool_inputs::MissingInstalledLinkInput;
+#[path = "host/installed_linker.rs"]
+mod installed_linker;
 use crate::{CoreImage, Meter, PackageProduct};
 use hirsel_config_schema::install_layout;
 use hirsel_config_schema::install_layout::{REGISTRATION as FILE, registration_roots};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_layout::Target;
 use hirsel_host_tools::compiler_executable;
+pub use installed_linker::INSTALLED_LINKER_LIBRARY;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
