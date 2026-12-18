@@ -19,7 +19,16 @@ fn main() {
         );
     }
     if cfg!(feature = "native-fault") {
-        compile("fault", "src/stack/fault.c", &["-std=c11", "-Oz"]);
+        let mut flags = vec![
+            "-std=c11",
+            "-Oz",
+            "-fno-asynchronous-unwind-tables",
+            "-fno-unwind-tables",
+        ];
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+            flags.push("-fno-plt");
+        }
+        compile("fault", "src/stack/fault.c", &flags);
     }
     if cfg!(feature = "native-prof") {
         compile("prof", "src/stack/prof.S", &[]);

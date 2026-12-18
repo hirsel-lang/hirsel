@@ -380,7 +380,10 @@ def first_party(meta: dict, resolution: Resolution) -> str:
     ]
     out.append(apple_metadata_gate(READS, starlark))
     out.append("\n" + call("cxx_library", name="native-fault", preferred_linkage="static",
-                            srcs=["crates/hirsel-core-layout/src/stack/fault.c"], compiler_flags=["-std=c11", "-Oz"]))
+                            srcs=["crates/hirsel-core-layout/src/stack/fault.c"],
+                            compiler_flags=Raw('["-std=c11", "-Oz", "-fno-asynchronous-unwind-tables", '
+                                               '"-fno-unwind-tables"] + '
+                                               'select({"prelude//os:linux": ["-fno-plt"], "DEFAULT": []})')))
     out.append("\n" + call("cxx_library", name="native-resolver", preferred_linkage="static",
                             srcs=["crates/hirsel-core-layout/src/stack/resolver.c"],
                             compiler_flags=["-Oz", "-fvisibility=hidden"]))

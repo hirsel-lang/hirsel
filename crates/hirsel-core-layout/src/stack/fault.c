@@ -9,21 +9,21 @@
 typedef void (*hs_fault_fn)(int, siginfo_t *, void *);
 _Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "signal entry must be lock free");
 static _Atomic(hs_fault_fn) handler;
+static struct sigaction action;
 
-// Only the installer reads the action returned by sigaction, under ARM_LOCK.
-struct sigaction hs_fault_replaced;
-
-void hs_fault_entry(int signal, siginfo_t *info, void *context) {
+static void fault_entry(int signal, siginfo_t *info, void *context) {
     atomic_load_explicit(&handler, memory_order_acquire)(signal, info, context);
 }
 
-int hs_fault_arm(uint32_t signal, hs_fault_fn policy) {
-    struct sigaction action = {0};
+int hs_fault_is_entry(uintptr_t addr) {
+    return addr == (uintptr_t)fault_entry;
+}
+
+int hs_fault_arm(uint32_t signal, hs_fault_fn policy, struct sigaction *replaced) {
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    action.sa_sigaction = hs_fault_entry;
-    sigemptyset(&action.sa_mask);
+    action.sa_sigaction = fault_entry;
     atomic_store_explicit(&handler, policy, memory_order_release);
-    return sigaction(signal, &action, &hs_fault_replaced);
+    return sigaction(signal, &action, replaced);
 }
 
 #ifdef __APPLE__
@@ -39,10 +39,8 @@ int hs_fault_arm(uint32_t signal, hs_fault_fn policy) {
 #error unsupported ucontext
 #endif
 
-void hs_ucontext_pcsp(const void *context, uintptr_t out[2]) {
-    const ucontext_t *uc = context;
-    out[0] = PC(uc);
-    out[1] = SP(uc);
+uintptr_t hs_ucontext_pc(const void *context) {
+    return PC((const ucontext_t *)context);
 }
 
 void hs_ucontext_redirect(void *context, uintptr_t sp, uintptr_t pc) {

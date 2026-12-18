@@ -35,12 +35,12 @@ const FAULTS: [libc::c_int; FAULT_COUNT] = {
 };
 
 unsafe extern "C" {
-    fn hs_fault_entry(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void);
+    fn hs_fault_is_entry(addr: usize) -> i32;
     fn hs_fault_arm(
         signal: u32,
         policy: unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void),
+        replaced: *mut libc::sigaction,
     ) -> i32;
-    static mut hs_fault_replaced: libc::sigaction;
     fn hs_ucontext_redirect(context: *mut libc::c_void, sp: usize, pc: usize);
 }
 
@@ -124,7 +124,8 @@ fn is_armed_handler(index: usize, action: &libc::sigaction) -> bool {
     if (action.sa_flags & libc::SA_SIGINFO) == 0 {
         return false;
     }
-    if action.sa_sigaction == hs_fault_entry as *const () as usize {
+    // SAFETY: pure address comparison against the static signal entry.
+    if unsafe { hs_fault_is_entry(action.sa_sigaction) != 0 } {
         return true;
     }
     let chained = CHAINED_HANDLER[index].load(Ordering::Acquire);
@@ -218,12 +219,11 @@ fn arm_through(count: usize) -> Result<(), ArmError> {
             SAVED_INITIAL[i].0.get().write(current);
             PREVIOUS_SLOT[i].store(SAVED_INITIAL[i].0.get(), Ordering::Release);
 
-            if hs_fault_arm(signal as u32, fault) != 0 {
+            let mut replaced: libc::sigaction = std::mem::zeroed();
+            if hs_fault_arm(signal as u32, fault, &mut replaced) != 0 {
                 PREVIOUS_SLOT[i].store(ptr::null_mut(), Ordering::Release);
                 return Err(ArmError::SignalStack);
             }
-            // ARM_LOCK excludes another installer until the copy is published.
-            let replaced = hs_fault_replaced;
             if !sigactions_equal(&current, &replaced) {
                 SAVED_REPLACED[i].0.get().write(replaced);
                 PREVIOUS_SLOT[i].store(SAVED_REPLACED[i].0.get(), Ordering::Release);

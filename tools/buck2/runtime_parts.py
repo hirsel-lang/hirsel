@@ -121,6 +121,93 @@ def refuse_macho_initializers(archive):
         raise SystemExit(f"{archive}: Mach-O initializers in program runtime members: {found}")
 
 
+def elf_sections(data):
+    if data[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<HH", data, 16) != (1, 62):
+        return None
+    table, = struct.unpack_from("<Q", data, 40)
+    stride, count = struct.unpack_from("<HH", data, 58)
+    section = struct.Struct("<IIQQQQIIQQ")
+    if stride != section.size:
+        raise ValueError("unexpected x86-64 section table")
+    return [section.unpack_from(data, table + n * stride) for n in range(count)]
+
+
+def hidden_hs_symbols(archive):
+    blob = archive.read_bytes()
+    if blob[:8] != b"!<arch>\n":
+        return set()
+    names, pos = set(), 8
+    while pos + 60 <= len(blob):
+        size = int(blob[pos + 48:pos + 58])
+        member = blob[pos + 60:pos + 60 + size]
+        pos += 60 + size + (size & 1)
+        sections = elf_sections(member)
+        if not sections:
+            continue
+        for _, kind, _, _, offset, sz, link, _, _, entry in sections:
+            if kind != 2 or entry != 24:  # SHT_SYMTAB
+                continue
+            strings = sections[link]
+            str_start, str_end = strings[4], strings[4] + strings[5]
+            for at in range(offset, offset + sz, entry):
+                st_name, _, st_other, st_shndx = struct.unpack_from("<IBBH", member, at)
+                if st_other & 3 == 2 and 0 < st_shndx < 0xff00:
+                    nul = member.find(b"\0", str_start + st_name, str_end)
+                    if nul > str_start + st_name:
+                        names.add(member[str_start + st_name:nul + 1])
+    return names
+
+
+def relax_hidden_hs_calls(data, hidden):
+    sections = elf_sections(data)
+    if not sections:
+        return 0
+    changed = 0
+    for _, kind, _, _, offset, size, link, target, _, entry in sections:
+        if kind != 4 or entry != 24:  # SHT_RELA
+            continue
+        code, symbols = sections[target], sections[link]
+        if not code[2] & 4 or symbols[1] != 2 or symbols[9] != 24:
+            continue
+        strings = sections[symbols[6]]
+        str_start, str_end = strings[4], strings[4] + strings[5]
+        for at in range(offset, offset + size, entry):
+            disp, reloc, index, addend = struct.unpack_from("<QIIq", data, at)
+            if reloc != 9 or addend != -4 or not 2 <= disp <= code[5] - 4:
+                continue
+            name, info, _, defined = struct.unpack_from("<IBBH", data, symbols[4] + index * 24)
+            if defined or info >> 4 != 1:
+                continue
+            nul = data.find(b"\0", str_start + name, str_end)
+            if nul < 0 or bytes(data[str_start + name:nul + 1]) not in hidden:
+                continue
+            end = code[4] + disp
+            if data[end - 2:end] in (b"\xff\x15", b"\xff\x25"):
+                struct.pack_into("<I", data, at + 8, 41)  # R_X86_64_GOTPCRELX
+                changed += 1
+            elif disp >= 3 and data[end - 3] in (0x48, 0x4c) and data[end - 2] == 0x8b and data[end - 1] & 0xc7 == 0x05:
+                struct.pack_into("<I", data, at + 8, 42)  # R_X86_64_REX_GOTPCRELX
+                changed += 1
+    return changed
+
+
+def relax_host(ar, archive, environment, scratch, listing):
+    members = re.findall(r"^hirsel_(?:native|rt)_host-[^/\n]+\.rcgu\.o$", listing, re.MULTILINE)
+    if not members:
+        return
+    hidden = None
+    for name in members:
+        subprocess.run([ar, "x", archive, name], check=True, env=environment, cwd=scratch)
+        data = bytearray((scratch / name).read_bytes())
+        if not elf_sections(data):
+            continue
+        if hidden is None:
+            hidden = hidden_hs_symbols(archive)
+        if hidden and relax_hidden_hs_calls(data, hidden):
+            (scratch / name).write_bytes(data)
+            subprocess.run([ar, "rcsD", archive, name], check=True, env=environment, cwd=scratch)
+
+
 def gate_aws_lc_lifecycle(tool, archive, environment, scratch):
     # The fat-LTO Rust object refers to AWS-LC even when none of those calls
     # survive GC. LLD follows SHF_LINK_ORDER from live state to its init and
@@ -128,6 +215,7 @@ def gate_aws_lc_lifecycle(tool, archive, environment, scratch):
     ar = tool("llvm-ar")
     archive = Path(archive).resolve()
     listing = subprocess.check_output([ar, "t", archive], text=True, env=environment)
+    relax_host(ar, archive, environment, scratch, listing)
     members = re.findall(r"^([a-f0-9]{16}-(?:bcm|crypto|cpucap)\.o)$", listing, re.MULTILINE)
     if not any(member.endswith("-bcm.o") for member in members):
         return

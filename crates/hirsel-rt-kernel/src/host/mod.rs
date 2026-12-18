@@ -45,7 +45,7 @@ pub(crate) mod fault;
 pub(crate) mod page_backing;
 
 unsafe extern "C" {
-    fn hs_ucontext_pcsp(context: *const libc::c_void, out: *mut usize);
+    fn hs_ucontext_pc(context: *const libc::c_void) -> usize;
 }
 
 pub(crate) unsafe fn valid_context(context: *mut libc::c_void) -> bool {
@@ -62,16 +62,10 @@ pub(crate) unsafe fn valid_context(context: *mut libc::c_void) -> bool {
 }
 
 pub(crate) unsafe fn fault_pc(signal: i32, context: *mut libc::c_void) -> Option<usize> {
-    let mut regs = [0; 2];
-    // SAFETY: the kernel supplied this context and both outputs are writable.
-    unsafe {
-        if !valid_context(context) {
-            return None;
-        }
-        hs_ucontext_pcsp(context, regs.as_mut_ptr());
-    }
+    // SAFETY: the kernel supplied this context.
+    let pc = unsafe { valid_context(context).then(|| hs_ucontext_pc(context))? };
     let trap = cfg!(target_arch = "x86_64") && signal == libc::SIGTRAP;
-    Some(regs[0].wrapping_sub(usize::from(trap)))
+    Some(pc.wrapping_sub(usize::from(trap)))
 }
 
 #[cfg(target_os = "linux")]
