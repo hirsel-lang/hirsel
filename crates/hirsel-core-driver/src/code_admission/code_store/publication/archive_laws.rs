@@ -41,7 +41,7 @@ pub(super) fn cases(fixture: &Fixture) {
         .unwrap();
     }
     let law = "tests/foreign_rows";
-    let source = fixture_code(fixture, law, &members);
+    let source = fixture_code(fixture, &members);
     let output = law_output(&source, &[law, "tests/archive_examples"]);
     let mut input = output.as_slice();
     let leaf = &fixture.recipe.foreign_modules[0];

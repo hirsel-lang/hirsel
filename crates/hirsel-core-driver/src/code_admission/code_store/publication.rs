@@ -198,10 +198,10 @@ fn fixture_with_grant(
     extra: &str,
     grant: Option<hirsel_core_eval::CompilerGrant>,
 ) {
-    evaluate(&fixture_code(fixture, law, extra), law, grant);
+    evaluate(&fixture_code(fixture, extra), law, grant);
 }
 
-fn fixture_code(fixture: &Fixture, law: &str, extra: &str) -> String {
+fn fixture_code(fixture: &Fixture, extra: &str) -> String {
     let recipe = fixture.recipe.encode();
     let root = Key {
         kind: 3,
@@ -225,33 +225,6 @@ fn fixture_code(fixture: &Fixture, law: &str, extra: &str) -> String {
     let complete = bundle(root, &rows);
     let expected = root.digest;
     let n = recipe.len();
-    let variants = if law == "tests/inventory" {
-        let first = rows.remove(0);
-        assert_eq!(first.0.kind, 0);
-        let absent = first.0.digest;
-        let missing = bundle(root, &rows);
-        rows.insert(0, first);
-        rows.push((
-            Key {
-                kind: 4,
-                digest: [125; 32],
-            },
-            b"extra",
-        ));
-        let extra = bundle(root, &rows);
-        rows[1] = first;
-        let duplicate = bundle(root, &rows);
-        format!(
-            r#"
-fn withheld() -> Inline[u8, 32] {{ {absent:?} }}
-fn missing() -> Bytes {{ {missing} }}
-fn extra() -> Bytes {{ {extra} }}
-fn duplicate() -> Bytes {{ {duplicate} }}
-"#
-        )
-    } else {
-        String::new()
-    };
     format!(
         r#"
 fn complete() -> Bytes {{ {complete} }}
@@ -261,7 +234,6 @@ fn limits() -> Limits {{
     Limits(recipe_bytes: 4096, closure_objects: 8, object_bytes: 4096,
            decoded_bytes: 65536, members: 8, edges: 8, nesting: 8)
 }}
-{variants}
 {extra}
 "#
     )
@@ -296,7 +268,13 @@ pub(super) fn exact_inventory() {
     assert_eq!(size_of::<ir::release_recipe::ContainedImport>(), 168);
     assert_eq!(size_of::<ir::normal::EntryParameter>(), 96);
     assert_eq!(size_of::<Option<ir::normal::FunctionAnnex>>(), 144);
-    fixture_source(&Fixture::leaf(), "tests/inventory", "");
+    let fixture = Fixture::leaf();
+    let body = fixture.recipe.bodies[0].body.hash.0;
+    fixture_source(
+        &fixture,
+        "tests/inventory",
+        &format!("fn withheld() -> Inline[u8, 32] {{ {body:?} }}"),
+    );
 }
 
 pub(super) fn repeated_annex() {
