@@ -380,6 +380,17 @@ def first_party(meta: dict, resolution: Resolution) -> str:
     ]
     out.append(call("hirsel_direct_producer", name="hirsel-direct-producer"))
     out.append(apple_metadata_gate(READS, starlark))
+    out.append("\n" + call("cxx_library", name="native-resolver", preferred_linkage="static",
+                            srcs=["crates/hirsel-core-layout/src/stack/resolver.c"],
+                            compiler_flags=["-Oz", "-fvisibility=hidden"]))
+    resolver_archives = {}
+    for platform in ("x86_64", "aarch64", "darwin", "ios", "ios-sim"):
+        name = "native-resolver-" + platform
+        out.append("\n" + call("configured_alias", name=name, actual=":native-resolver",
+                                platform="//tools/buck2:runtime-" + platform))
+        resolver_archives["RESOLVER_" + platform.upper().replace("-", "_")] = "//:" + name + "[static-pic]"
+    out.append("\n" + call("hirsel_script_test", name="test-resolver-imports", script="tools/tests/resolver_imports.py",
+                            data=[], files_env=resolver_archives))
     out.append("\n" + call("cxx_library", name="native-prof", preferred_linkage="static",
                             srcs=["crates/hirsel-core-layout/src/stack/prof.S"]))
     out.append("\n" + call("cxx_library", name="native-spawn", preferred_linkage="static",
