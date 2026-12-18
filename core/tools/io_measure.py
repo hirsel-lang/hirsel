@@ -16,6 +16,14 @@ ROOT = Path(__file__).resolve().parents[2]
 LINE = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.\n"
 SIZE = len(LINE) * 65536
 READ_OUTPUT = b'65536 4128768\n'
+CONTROL = '9af99bfc66164f6a04feee7eb2cdaec9627a70c00ac26112b5edae04544ca901'
+
+
+def rust_control(path, lines):
+    source = path.read_bytes()
+    if hashlib.sha256(source).hexdigest() != CONTROL:
+        raise ValueError(f'{path}: expected I/O control {CONTROL}')
+    return source.replace(b'0..65536', f'0..{lines}'.encode())
 
 
 def checked(command, **kwargs):
@@ -64,6 +72,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--runtime', type=Path, required=True)
+    parser.add_argument('--rust-control', type=Path, required=True)
     parser.add_argument('--rustc', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--write-lines', type=int, default=65536,
@@ -75,6 +84,7 @@ def main():
     args = parser.parse_args()
     if args.write_lines <= 0:
         parser.error('--write-lines must be positive')
+    rust_source = rust_control(args.rust_control, args.write_lines)
     artifacts = identity(args.compiler, args.runtime, 'release')
     reused = json.loads(args.reuse_rust.read_text()) if args.reuse_rust else None
     out = args.out.resolve()
@@ -89,13 +99,10 @@ def main():
     host.mkdir()
     (host / 'input').write_bytes(LINE * 65536)
     (host / 'parity').write_bytes((ROOT / 'core/langarena/tests/io/parity.txt').read_bytes())
-    outputs = {'artifacts': artifacts, 'revision': subprocess.check_output(
+    outputs = {'artifacts': artifacts, 'rust_control_sha256': CONTROL, 'revision': subprocess.check_output(
         ['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
         'rust_reused_from': str(args.reuse_rust) if args.reuse_rust else None}
     (out / 'identity.json').write_text(json.dumps(outputs, indent=2) + '\n')
-    rust_source = out / 'rust.rs'
-    rust_source.write_text((ROOT / 'core/langarena/tests/io/rust.rs').read_text().replace(
-        '0..65536', '0..' + str(args.write_lines)))
     write_source = out / 'write.hirsel'
     write_source.write_text((ROOT / 'core/langarena/tests/io/write.hirsel').read_text().replace(
         '65536u64', str(args.write_lines) + 'u64'))
@@ -105,7 +112,7 @@ def main():
             checked([str(rustc), '--edition=2024', '--target=x86_64-unknown-linux-gnu',
                      '-C', 'opt-level=' + opt, '-C', 'overflow-checks=yes',
                      '-C', 'codegen-units=1', '-C', 'lto=off', '-C', 'debuginfo=0',
-                     '-C', 'target-cpu=x86-64', str(rust_source), '-o', str(rust)])
+                     '-C', 'target-cpu=x86-64', '--crate-name=rust', '-', '-o', rust], input=rust_source)
         for operation in ['read', 'write']:
             size = SIZE if operation == 'read' else len(LINE) * args.write_lines
             if reused is not None:
@@ -113,7 +120,10 @@ def main():
                 outputs[key] = reused_reference(reused, key, size, opt)
             module = 'tests/io/' + operation
             manifest = out / f'{operation}.inputs.json'
-            manifest.write_text(json.dumps(inputs(ROOT, module, write_source if operation == 'write' else None)))
+            spec = inputs(ROOT, module, write_source if operation == 'write' else None)
+            app = spec['packages'][-1]
+            app['sources'] = [s for s in app['sources'] if s['modules'][:2] == ['tests', 'io']]
+            manifest.write_text(json.dumps(spec))
             binary = out / f'hirsel-{engine}-{operation}'
             command = [str(args.compiler.resolve()), 'build', '--inputs', str(manifest),
                        '--entry', f'langarena@1/{module}/main', '--backend', engine,
