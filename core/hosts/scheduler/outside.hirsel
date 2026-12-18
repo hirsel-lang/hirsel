@@ -1,0 +1,117 @@
+// Per-run outside-issuer pin and bounded ready queue for kernel lowering.
+// Zero heap allocation and zero scoped callbacks. Each accepted open reserves
+// one slot in the fixed ring so a detached worker's post is strictly noalloc.
+const OUTSIDE_CAP: u64 = 64
+
+const OUTSIDE_SLOT_BYTES: u64 = 8
+
+const RESERVED_UNIT_U32: u32 = 0xffffffu32
+
+type OutsidePin: key + send {
+    run: u64,
+    unit: u32,
+}
+
+type OutsideQueue {
+    run: u64,
+    unit: u32,
+    head: u64,
+    len: u64,
+    open: u64,
+    pending: bool,
+    items: Inline[u64, 64],
+}
+
+fn outside_valid_identity(run: u64, unit: u32) -> bool noalloc {
+    run != 0 && unit < RESERVED_UNIT_U32
+}
+
+fn outside_new(run: u64, unit: u32) -> OutsideQueue noalloc {
+    OutsideQueue(run: run, unit: unit, head: 0, len: 0, open: 0, pending: false, items: [0u64; 64])
+}
+
+fn outside_pin(q: OutsideQueue) -> Option[OutsidePin] noalloc {
+    if !outside_valid_identity(q.run, q.unit) {
+        return None
+    }
+    Some(OutsidePin(run: q.run, unit: q.unit))
+}
+
+fn outside_matches(q: OutsideQueue, pin: OutsidePin) -> bool noalloc {
+    outside_valid_identity(q.run, q.unit) && q.run == pin.run && q.unit == pin.unit
+}
+
+// Reserves one queued token slot for an outside issuer so a subsequent post
+// cannot allocate or fail. Rejects invalid or mismatched pins and exhaustion.
+fn outside_open(mut q: OutsideQueue, pin: OutsidePin) -> Result[(), Capacity] noalloc {
+    if !outside_matches(q, pin) {
+        return Error(Capacity(requested: OUTSIDE_SLOT_BYTES, available: 0))
+    }
+    if q.len >= OUTSIDE_CAP || q.open >= OUTSIDE_CAP - q.len {
+        return Error(Capacity(requested: OUTSIDE_SLOT_BYTES, available: 0))
+    }
+    q.open = q.open + 1
+    Ok(())
+}
+
+// Appends a ready token to the issuing run's queue without deduplication.
+// Returns true only when the waiter transitioned out of Parked and must be
+// signaled via its wake descriptor.
+fn outside_post(mut q: OutsideQueue, mut p: Parker, pin: OutsidePin, token: u64) -> bool noalloc {
+    if !outside_matches(q, pin) || q.open == 0 || q.len >= OUTSIDE_CAP {
+        return false
+    }
+    let tail = (q.head + q.len) % OUTSIDE_CAP
+    q.items[tail] = token
+    q.len = q.len + 1
+    q.pending = true
+    unpark(mut p)
+}
+
+// Releases one open outside-work count. Returns true when dropping from 1 to 0
+// wakes a parked waiter so it can re-check quiescence instead of hanging.
+fn outside_finish(mut q: OutsideQueue, mut p: Parker, pin: OutsidePin) -> bool noalloc {
+    if !outside_matches(q, pin) || q.open == 0 {
+        return false
+    }
+    let prev = q.open
+    q.open = prev - 1
+    if prev == 1 {
+        return unpark(mut p)
+    }
+    false
+}
+
+fn outside_pop(mut q: OutsideQueue) -> Option[u64] noalloc {
+    if q.len == 0 {
+        q.pending = false
+        return None
+    }
+    let token = q.items[q.head]
+    q.items[q.head] = 0
+    q.head = (q.head + 1) % OUTSIDE_CAP
+    q.len = q.len - 1
+    if q.len == 0 {
+        q.pending = false
+    }
+    Some(token)
+}
+
+fn outside_has_work(q: OutsideQueue) -> bool noalloc {
+    q.open > 0
+}
+
+fn outside_has_pending(q: OutsideQueue) -> bool noalloc {
+    q.pending
+}
+
+// A waiter may decide quiescence only after observing zero open outside work,
+// no pending posted tokens, and no cancels, latched edges, or active deadline.
+fn outside_can_decide_idle(
+    q: OutsideQueue,
+    has_cancels: bool,
+    has_latched: bool,
+    has_deadline: bool,
+) -> bool noalloc {
+    !q.pending && q.open == 0 && !has_cancels && !has_latched && !has_deadline
+}

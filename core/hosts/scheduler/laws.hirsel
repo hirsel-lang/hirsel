@@ -944,3 +944,136 @@ fn forget_retires_on_kernel_error_and_clears_latched_unparked_arms() -> Result[(
     assert(bounded_watch_commit(mut breg, 7, tag_b) == 0)
     Ok(())
 }
+
+@test
+fn outside_two_issuers_equal_tokens_stay_isolated_and_preserved() -> Result[(), ()] {
+    let mut qa = outside_new(1, 1)
+    let mut qb = outside_new(2, 1)
+    let mut pa = parker_new()
+    let mut pb = parker_new()
+    let Some(pin_a) = outside_pin(qa) else {
+        return Error(())
+    }
+    let Some(pin_b) = outside_pin(qb) else {
+        return Error(())
+    }
+    // Cross-run pin is refused on open, post, and finish.
+    assert(!result.is_ok(outside_open(mut qa, pin_b)))
+    assert(result.is_ok(outside_open(mut qa, pin_a)))
+    assert(result.is_ok(outside_open(mut qb, pin_b)))
+    assert(park_enter(mut pa) == EnteredPark)
+    assert(park_enter(mut pb) == EnteredPark)
+    assert(!outside_post(mut qa, mut pa, pin_b, 99))
+    assert(!outside_finish(mut qa, mut pa, pin_b))
+    assert(pa.state == Parked && qa.len == 0 && qa.open == 1)
+
+    // Two distinct runs posting equal token 42 wake only their own waiter.
+    assert(outside_post(mut qa, mut pa, pin_a, 42))
+    assert(pa.state == Notified && pb.state == Parked)
+    assert(outside_has_pending(qa) && !outside_has_pending(qb))
+    assert(outside_post(mut qb, mut pb, pin_b, 42))
+    assert(pb.state == Notified)
+    assert(outside_pop(mut qa) == Some(42u64) && outside_pop(mut qa) == None)
+    assert(outside_pop(mut qb) == Some(42u64) && outside_pop(mut qb) == None)
+    assert(!outside_has_pending(qa) && !outside_has_pending(qb))
+
+    // Two issuers on the same run posting equal token 42 preserve both without deduplicating.
+    park_leave(mut pa)
+    assert(result.is_ok(outside_open(mut qa, pin_a)))
+    assert(qa.open == 2)
+    assert(!outside_post(mut qa, mut pa, pin_a, 42))
+    assert(!outside_post(mut qa, mut pa, pin_a, 42))
+    assert(qa.len == 2)
+    assert(outside_pop(mut qa) == Some(42u64))
+    assert(outside_has_pending(qa))
+    assert(outside_pop(mut qa) == Some(42u64))
+    assert(!outside_has_pending(qa))
+
+    // Dropping 2 -> 1 does not wake a parked waiter; 1 -> 0 wakes it once.
+    park_leave(mut pa)
+    assert(park_enter(mut pa) == EnteredPark)
+    assert(!outside_finish(mut qa, mut pa, pin_a))
+    assert(pa.state == Parked && outside_has_work(qa))
+    assert(!outside_can_decide_idle(qa, false, false, false))
+    assert(outside_finish(mut qa, mut pa, pin_a))
+    assert(pa.state == Notified && !outside_has_work(qa))
+    assert(outside_can_decide_idle(qa, false, false, false))
+    Ok(())
+}
+
+@test
+fn outside_abandoned_issuer_blocks_idle_then_wakes_and_ignores_late_return() -> Result[(), ()] {
+    let mut q = outside_new(7, 3)
+    let mut p = parker_new()
+    let Some(pin) = outside_pin(q) else {
+        return Error(())
+    }
+    assert(outside_can_decide_idle(q, false, false, false))
+    assert(result.is_ok(outside_open(mut q, pin)))
+    assert(outside_has_work(q) && !outside_has_pending(q))
+    assert(!outside_can_decide_idle(q, false, false, false))
+    assert(park_enter(mut p) == EnteredPark)
+
+    // Abandonment calls finish without post and wakes the parked waiter.
+    assert(outside_finish(mut q, mut p, pin))
+    assert(p.state == Notified && !outside_has_work(q) && !outside_has_pending(q))
+    park_leave(mut p)
+    assert(outside_can_decide_idle(q, false, false, false))
+
+    // Late post and duplicate finish are side-effect free and never underflow.
+    assert(!outside_post(mut q, mut p, pin, 123))
+    assert(!outside_finish(mut q, mut p, pin))
+    assert(q.open == 0 && q.len == 0 && p.state == Empty)
+    Ok(())
+}
+
+@test
+fn outside_capacity_reserves_slot_and_invalid_identity_refused() -> Result[(), ()] {
+    assert(outside_pin(outside_new(0, 1)) == None)
+    assert(outside_pin(outside_new(1, 0xffffffu32)) == None)
+    let mut bad = outside_new(0, 1)
+    assert(!result.is_ok(outside_open(mut bad, OutsidePin(run: 0, unit: 1))))
+
+    let mut q = outside_new(9, 2)
+    let mut p = parker_new()
+    let Some(pin) = outside_pin(q) else {
+        return Error(())
+    }
+    for i in 0u64 .. OUTSIDE_CAP {
+        let _ = i
+        assert(result.is_ok(outside_open(mut q, pin)))
+    }
+    let Error(Capacity(requested: 8, available: 0)) = outside_open(mut q, pin) else {
+        return Error(())
+    }
+    assert(q.open == OUTSIDE_CAP)
+
+    // Every accepted open has a guaranteed slot for noalloc post.
+    assert(park_enter(mut p) == EnteredPark)
+    for i in 0u64 .. OUTSIDE_CAP {
+        let woke = outside_post(mut q, mut p, pin, 1000 + i)
+        assert(woke == (i == 0))
+    }
+    // All finishes leave queued tokens blocking idle until drained.
+    for i in 0u64 .. OUTSIDE_CAP {
+        let _ = i
+        let _ = outside_finish(mut q, mut p, pin)
+    }
+    assert(!outside_has_work(q) && outside_has_pending(q))
+    assert(!outside_can_decide_idle(q, false, false, false))
+    for i in 0u64 .. OUTSIDE_CAP {
+        assert(outside_pop(mut q) == Some(1000 + i))
+    }
+    assert(outside_pop(mut q) == None && !outside_has_pending(q))
+    assert(outside_can_decide_idle(q, false, false, false))
+    assert(!outside_can_decide_idle(q, true, false, false))
+    assert(!outside_can_decide_idle(q, false, true, false))
+    assert(!outside_can_decide_idle(q, false, false, true))
+
+    // Wrap-around check after advancing head.
+    assert(result.is_ok(outside_open(mut q, pin)))
+    let _ = outside_post(mut q, mut p, pin, 777)
+    let _ = outside_finish(mut q, mut p, pin)
+    assert(outside_pop(mut q) == Some(777u64))
+    Ok(())
+}
