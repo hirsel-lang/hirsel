@@ -1,4 +1,4 @@
-use super::places::{At, Walked};
+use super::places::{At, BoxAccess, Walked};
 use super::*;
 
 #[derive(Clone, Copy, Default)]
@@ -99,7 +99,8 @@ pub(super) fn shared_places(
                     let info = &b.addresses[address.index()];
                     let data = info.steps.get(&b.pools.steps).and_then(|s| s.last())
                         == Some(&Step::Seq(SeqWord::Data));
-                    if (data && places[address.index()] != Writable)
+                    if ((data || ats[address.index()].box_access == BoxAccess::Frozen)
+                        && places[address.index()] != Writable)
                         || ats[address.index()].view
                             && matches!(ats[address.index()].at, At::Value(Ty::Ptr(_)))
                     {

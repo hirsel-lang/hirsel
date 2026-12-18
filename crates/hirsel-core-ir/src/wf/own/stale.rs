@@ -65,7 +65,7 @@ pub(in crate::wf) struct Stale {
     deads: HashMap<usize, Vec<u32>>,
     begins: HashMap<usize, Vec<u32>>,
     escapes: HashMap<Arg, Vec<u32>>,
-    view_calls: HashMap<Arg, Vec<u32>>,
+    view_calls: HashMap<(Arg, Loan), Vec<u32>>,
     muts: HashMap<usize, Vec<u32>>,
     edges: HashMap<usize, (Vec<u32>, Vec<Move>)>,
     on_kill: HashMap<u32, Vec<(u32, u32)>>,
@@ -163,7 +163,7 @@ impl Stale {
         let mut share_sites = Vec::new();
         let mut lend_sites = Vec::new();
         let mut holder_lends = Vec::new();
-        let mut view_call_sites: Vec<Arg> = Vec::new();
+        let mut view_call_sites: Vec<(Arg, Loan)> = Vec::new();
         for (index, i) in b.insts.iter().enumerate() {
             scratch.check()?;
             own.acts(m, i, &mut acts);
@@ -331,17 +331,7 @@ impl Stale {
         let shared_places =
             crate::wf::permission::shared_places(m, b, ats, modes, entry, &own.views, scratch)?;
         let mut vals: ByRoot<Id> = ByRoot::new();
-        let read_only = capture_words::read_only(m, b, ats, modes, l, scratch)?;
-        let shared = capture_words::shared_pointers(
-            m,
-            b,
-            ats,
-            modes,
-            l,
-            &shared_places,
-            &read_only,
-            scratch,
-        )?;
+        let shared = capture_words::shared_pointers(m, b, ats, modes, l, &shared_places, scratch)?;
         let mut out = Vec::new();
         for v in 0..nv {
             if !matches!(b.values[v], Ty::Ptr(_)) {

@@ -84,13 +84,19 @@ pub(super) fn behind_box(o: &Pl, p: &Pl) -> bool {
     box_barrier_pos(o, p).is_some()
 }
 
-pub(super) fn under_box(o: &Pl, p: &Pl) -> bool {
+fn under_box(o: &Pl, p: &Pl, shared: bool) -> bool {
     let Some(pos) = box_barrier_pos(o, p) else {
         return false;
     };
+    let frozen = shared
+        && !p.cut
+        && !o.cut
+        && o.steps.starts_with(&p.steps)
+        && o.steps[p.steps.len()..pos].iter().all(|&(k, ..)| k <= 1)
+        && o.steps[pos].2 == crate::wf::places::BoxAccess::Frozen as u32;
     o.steps[pos + 1..]
         .iter()
-        .any(|&(k, ..)| matches!(k, 1 | 6 | 7))
+        .any(|&(k, ..)| matches!(k, 6 | 7) || k == 1 && !frozen)
 }
 
 fn box_barrier_pos(o: &Pl, p: &Pl) -> Option<usize> {
@@ -116,12 +122,12 @@ pub(super) fn view_call_kills(
     b: &Body,
     l: &Names,
     slots: usize,
-    view_call_sites: &[Arg],
+    view_call_sites: &[(Arg, Loan)],
     vals: &ByRoot<Id>,
     held: &ByRoot<(u32, bool)>,
     scratch: &Debit<'_>,
-) -> Result<HashMap<Arg, Vec<Id>>, Error> {
-    let mut view_calls: HashMap<Arg, Vec<Id>> = HashMap::new();
+) -> Result<HashMap<(Arg, Loan), Vec<Id>>, Error> {
+    let mut view_calls: HashMap<(Arg, Loan), Vec<Id>> = HashMap::new();
     if view_call_sites.is_empty() {
         return Ok(view_calls);
     }
@@ -133,7 +139,7 @@ pub(super) fn view_call_kills(
             _ => None,
         })
         .collect();
-    for &arg in view_call_sites {
+    for &(arg, loan) in view_call_sites {
         scratch.check()?;
         let mut places = own_names::reaches(l, slots, l.places(arg), false, scratch)?.into_owned();
         if !closures.is_empty() {
@@ -157,20 +163,22 @@ pub(super) fn view_call_kills(
         }
         let mut ids = Vec::new();
         for p in &places {
+            let shared =
+                loan == Loan::View && matches!(arg, Arg::Address(_)) && l.places(arg).contains(p);
             for (o, id) in vals.at(p.root) {
-                if under_box(o, p) {
+                if under_box(o, p, shared) {
                     push(&mut ids, *id);
                 }
             }
             for (o, (e, lend)) in held.at(p.root) {
-                if (*lend && behind_box(o, p)) || (!*lend && under_box(o, p)) {
+                if (*lend && behind_box(o, p)) || (!*lend && under_box(o, p, false)) {
                     push(&mut ids, Id::Hold(*e));
                 }
             }
         }
         if !ids.is_empty() {
             scratch.allocation::<Id>(ids.len() + 1)?;
-            view_calls.insert(arg, ids);
+            view_calls.insert((arg, loan), ids);
         }
     }
     Ok(view_calls)

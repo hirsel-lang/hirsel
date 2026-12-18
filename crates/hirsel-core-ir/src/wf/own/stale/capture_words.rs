@@ -1,6 +1,6 @@
 use super::*;
 use crate::wf::permission::Permission;
-use crate::wf::places::At as PlaceAt;
+use crate::wf::places::{At as PlaceAt, BoxAccess};
 
 fn add_spilled(spilled: &mut Vec<Pl>, place: Pl, scratch: &Debit<'_>) -> Result<bool, Error> {
     if spilled
@@ -107,7 +107,8 @@ fn propagate(
                 } if matches!(b.values[result.index()], Ty::Ptr(_))
                     && !pointers[result.index()] =>
                 {
-                    if (!modes.holder[address.index()]
+                    if ((!modes.holder[address.index()]
+                        || ats[address.index()].box_access == BoxAccess::Frozen)
                         && (base_read_only(pointers, address) || place_spilled(spilled, address)))
                         || read_from_ro(pointers, result, address)
                     {
@@ -208,89 +209,6 @@ fn propagate(
     Ok(())
 }
 
-pub(super) fn read_only(
-    m: &Module,
-    b: &Body,
-    ats: &[crate::wf::places::Walked],
-    modes: &Modes,
-    names: &Names,
-    scratch: &Debit<'_>,
-) -> Result<Vec<bool>, Error> {
-    let mut pointers = Vec::new();
-    let mut spilled = Vec::new();
-    let ensure = |pointers: &mut Vec<bool>| -> Result<(), Error> {
-        if pointers.is_empty() {
-            scratch.reserve(pointers, b.values.len())?;
-            pointers.resize(b.values.len(), false);
-        }
-        Ok(())
-    };
-    let is_view_ptr = |a: AddressId| {
-        ats[a.index()].view && matches!(ats[a.index()].at, PlaceAt::Value(Ty::Ptr(_)))
-    };
-
-    for inst in &b.insts {
-        match *inst {
-            Inst::Read {
-                result, address, ..
-            } if matches!(b.values[result.index()], Ty::Ptr(_)) && is_view_ptr(address) => {
-                ensure(&mut pointers)?;
-                pointers[result.index()] = true;
-            }
-            Inst::Copy { to, from, .. } | Inst::Move { to, from, .. } if is_view_ptr(from) => {
-                ensure(&mut pointers)?;
-                for place in &names.addrs[to.index()] {
-                    add_spilled(&mut spilled, place.clone(), scratch)?;
-                }
-            }
-            _ => {}
-        }
-    }
-    if pointers.is_empty() {
-        return Ok(pointers);
-    }
-
-    propagate(
-        m,
-        b,
-        ats,
-        modes,
-        names,
-        &mut pointers,
-        &mut spilled,
-        scratch,
-    )?;
-
-    for i in &b.insts {
-        if let Inst::Call { call } = *i {
-            let site = &b.calls[call.index()];
-            let sig = &m.signatures[site.signature.index()];
-            let args = site.args.get(&b.pools.args).unwrap_or_default();
-            let first = usize::from(sig.dest.is_some());
-            let env = usize::from(matches!(site.callee, Callee::Closure(_)));
-            for (p, arg) in sig.params[env..].iter().zip(&args[first..]) {
-                if let Arg::Value(v) = *arg
-                    && pointers[v.index()]
-                {
-                    refuse(
-                        matches!(
-                            p,
-                            Param::Borrow {
-                                loan: Loan::View,
-                                ..
-                            }
-                        ),
-                        Kind::WriteThroughShared,
-                        || format!("v{}: a mutable argument through a read-only capture", v.0),
-                    )
-                    .map_err(Error::Own)?;
-                }
-            }
-        }
-    }
-    Ok(pointers)
-}
-
 pub(super) fn shared_pointers(
     m: &Module,
     b: &Body,
@@ -298,11 +216,9 @@ pub(super) fn shared_pointers(
     modes: &Modes,
     names: &Names,
     shared_places: &[Permission],
-    read_only: &[bool],
     scratch: &Debit<'_>,
 ) -> Result<Vec<bool>, Error> {
     let mut pointers = Vec::new();
-    let mut spilled = Vec::new();
     let ensure = |pointers: &mut Vec<bool>| -> Result<(), Error> {
         if pointers.is_empty() {
             scratch.reserve(pointers, b.values.len())?;
@@ -311,46 +227,80 @@ pub(super) fn shared_pointers(
         Ok(())
     };
 
-    if read_only.iter().any(|&flag| flag) {
-        ensure(&mut pointers)?;
-        pointers.copy_from_slice(read_only);
-    }
-    for inst in &b.insts {
-        match *inst {
-            Inst::Read {
+    let is_view_ptr = |a: AddressId| {
+        ats[a.index()].view && matches!(ats[a.index()].at, PlaceAt::Value(Ty::Ptr(_)))
+    };
+
+    let collect = |captures: bool, pointers: &mut Vec<bool>| -> Result<(), Error> {
+        let mut spilled = Vec::new();
+        for inst in &b.insts {
+            if let Inst::Read {
                 result, address, ..
-            } if matches!(b.values[result.index()], Ty::Ptr(_))
-                && !modes.holder[address.index()]
-                && shared_places[address.index()] == Permission::Frozen =>
+            } = *inst
             {
-                ensure(&mut pointers)?;
-                pointers[result.index()] = true;
-            }
-            _ => {
-                if let Some((to, from, true)) = carried::copy_source(b, inst)
-                    && shared_places[from.index()] == Permission::Frozen
-                {
-                    ensure(&mut pointers)?;
+                let i = address.index();
+                let frozen = shared_places[i] == Permission::Frozen;
+                let shared = if captures {
+                    is_view_ptr(address) || frozen && ats[i].box_access == BoxAccess::Frozen
+                } else {
+                    frozen && !modes.holder[i]
+                };
+                if shared && matches!(b.values[result.index()], Ty::Ptr(_)) {
+                    ensure(pointers)?;
+                    pointers[result.index()] = true;
+                }
+            } else if let Some((to, from, lend)) = carried::copy_source(b, inst) {
+                let shared = if captures {
+                    matches!(inst, Inst::Copy { .. } | Inst::Move { .. }) && is_view_ptr(from)
+                } else {
+                    lend && shared_places[from.index()] == Permission::Frozen
+                };
+                if shared {
+                    ensure(pointers)?;
                     for place in &names.addrs[to.index()] {
                         add_spilled(&mut spilled, place.clone(), scratch)?;
                     }
                 }
             }
         }
-    }
-    if pointers.is_empty() {
-        return Ok(pointers);
-    }
+        if !pointers.is_empty() {
+            propagate(m, b, ats, modes, names, pointers, &mut spilled, scratch)?;
+        }
+        Ok(())
+    };
 
-    propagate(
-        m,
-        b,
-        ats,
-        modes,
-        names,
-        &mut pointers,
-        &mut spilled,
-        scratch,
-    )?;
+    // A view capture forbids passing the pointer on as mutable. Shared
+    // storage alone can still contain an independent mutable borrow.
+    collect(true, &mut pointers)?;
+    if !pointers.is_empty() {
+        for i in &b.insts {
+            if let Inst::Call { call } = *i {
+                let site = &b.calls[call.index()];
+                let sig = &m.signatures[site.signature.index()];
+                let args = site.args.get(&b.pools.args).unwrap_or_default();
+                let first = usize::from(sig.dest.is_some());
+                let env = usize::from(matches!(site.callee, Callee::Closure(_)));
+                for (p, arg) in sig.params[env..].iter().zip(&args[first..]) {
+                    if let Arg::Value(v) = *arg
+                        && pointers[v.index()]
+                    {
+                        refuse(
+                            matches!(
+                                p,
+                                Param::Borrow {
+                                    loan: Loan::View,
+                                    ..
+                                }
+                            ),
+                            Kind::WriteThroughShared,
+                            || format!("v{}: a mutable argument through a read-only capture", v.0),
+                        )
+                        .map_err(Error::Own)?;
+                    }
+                }
+            }
+        }
+    }
+    collect(false, &mut pointers)?;
     Ok(pointers)
 }

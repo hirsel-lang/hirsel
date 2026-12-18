@@ -635,95 +635,16 @@ pub(super) fn is_strictly_below_carrier(writer: &Pl, carrier: &Pl, word: Carrier
 }
 
 pub(super) fn type_may_contain_row(m: &Module, outer: PlaceTy, target: TypeId) -> bool {
-    let PlaceTy::Declared(root) = outer else {
-        return false;
-    };
-    if root == target {
-        return true;
-    }
-    let mut seen = vec![false; m.types.len()];
-    let mut stack = vec![root];
-    while let Some(t) = stack.pop() {
-        if t == target {
-            return true;
-        }
-        if t.index() >= m.types.len() || std::mem::replace(&mut seen[t.index()], true) {
-            continue;
-        }
-        let shape = &m.types[t.index()];
-        let push_field = |ft: &FieldTy, stack: &mut Vec<TypeId>| {
-            fn walk(ft: &FieldTy, stack: &mut Vec<TypeId>) {
-                match ft {
-                    FieldTy::Inline(x) => stack.push(TypeId(x.0)),
-                    FieldTy::Array(e, _) | FieldTy::View(e) | FieldTy::Mut(e) => walk(e, stack),
-                    _ => {}
-                }
-            }
-            walk(ft, stack);
-        };
-        match &shape.body {
-            RowBody::Record(fs) => {
-                for f in fs {
-                    push_field(&f.ty, &mut stack);
-                }
-            }
-            RowBody::Variant(cs) => {
-                for c in cs {
-                    for f in &c.fields {
-                        push_field(&f.ty, &mut stack);
-                    }
-                }
-            }
-        }
-    }
-    false
+    places::contains_inline(m, outer, |t| t == target, |_| false)
 }
 
 pub(super) fn type_may_contain_carrier(m: &Module, outer: PlaceTy) -> bool {
-    let PlaceTy::Declared(root) = outer else {
-        return false;
-    };
-    let mut seen = vec![false; m.types.len()];
-    let mut stack = vec![root];
-    while let Some(t) = stack.pop() {
-        if t.index() >= m.types.len() || std::mem::replace(&mut seen[t.index()], true) {
-            continue;
-        }
-        let shape = &m.types[t.index()];
-        let check_field = |ft: &FieldTy, stack: &mut Vec<TypeId>| -> bool {
-            fn walk(ft: &FieldTy, stack: &mut Vec<TypeId>) -> bool {
-                match ft {
-                    FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..) => true,
-                    FieldTy::Inline(x) => {
-                        stack.push(TypeId(x.0));
-                        false
-                    }
-                    FieldTy::Array(e, _) | FieldTy::View(e) | FieldTy::Mut(e) => walk(e, stack),
-                    _ => false,
-                }
-            }
-            walk(ft, stack)
-        };
-        match &shape.body {
-            RowBody::Record(fs) => {
-                for f in fs {
-                    if check_field(&f.ty, &mut stack) {
-                        return true;
-                    }
-                }
-            }
-            RowBody::Variant(cs) => {
-                for c in cs {
-                    for f in &c.fields {
-                        if check_field(&f.ty, &mut stack) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
+    places::contains_inline(
+        m,
+        outer,
+        |_| false,
+        |ty| matches!(ty, FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..)),
+    )
 }
 
 pub(super) fn compute_private_slots(

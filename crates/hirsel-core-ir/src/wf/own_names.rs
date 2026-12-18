@@ -1,3 +1,4 @@
+use super::places::BoxAccess;
 use super::*;
 use super::{Refusal, RefusalKind as Kind, refuse};
 use crate::decode::Debit;
@@ -38,12 +39,12 @@ pub(super) struct Span {
     ty: Option<u32>,
 }
 
-fn reach(p: &mut Pl, steps: &[Step], nodes: &[(u32, bool)], elements: bool) {
+fn reach(p: &mut Pl, steps: &[Step], nodes: &[(u32, BoxAccess)], elements: bool) {
     let mut nodes = nodes.iter();
     for s in steps {
         match s {
             Step::Deref => {
-                let (node, boxed) = nodes.next().copied().unwrap_or((0, false));
+                let (node, boxed) = nodes.next().copied().unwrap_or_default();
                 enter_boxed(p, node, boxed);
             }
             Step::Index(_) | Step::Element(_) if elements && !p.cut && p.steps.len() < DEEP => {
@@ -57,21 +58,21 @@ fn reach(p: &mut Pl, steps: &[Step], nodes: &[(u32, bool)], elements: bool) {
 }
 
 pub(super) fn enter(p: &mut Pl, node: u32) {
-    enter_boxed(p, node, false);
+    enter_boxed(p, node, BoxAccess::None);
 }
 
-pub(super) fn enter_boxed(p: &mut Pl, node: u32, boxed: bool) {
+pub(super) fn enter_boxed(p: &mut Pl, node: u32, boxed: BoxAccess) {
     if opened(p).is_some_and(|w| p.steps[w].0 == 3) {
         p.cut = false;
     }
     if !p.cut && p.steps.len() < DEEP {
-        p.steps.push((6, node, u32::from(boxed)));
+        p.steps.push((6, node, boxed as u32));
     } else {
         p.cut = true;
         if node != 0 && !p.steps.contains(&(7, node, 0)) {
             p.steps.push((7, node, 0));
         }
-        if boxed && !p.steps.contains(&(7, 0, 1)) {
+        if boxed != BoxAccess::None && !p.steps.contains(&(7, 0, 1)) {
             p.steps.push((7, 0, 1));
         }
     }
@@ -314,7 +315,7 @@ fn spread(
                         Some(Win::Whole) => {}
                         Some(Win::Deref(at)) => {
                             let d = steps[..at].iter().filter(|s| **s == Step::Deref).count();
-                            let (node, boxed) = nodes.get(d).copied().unwrap_or((0, false));
+                            let (node, boxed) = nodes.get(d).copied().unwrap_or_default();
                             enter_boxed(&mut p, node, boxed);
                             let rest = nodes.get(d + 1..).unwrap_or(&[]);
                             reach(&mut p, &steps[at + 1..], rest, h.elements);
@@ -481,8 +482,8 @@ pub(super) fn names(
 
 #[derive(Clone)]
 struct Holders {
-    derefs: Vec<Vec<(u32, bool)>>,
-    reads: Vec<(usize, usize, u32, bool)>,
+    derefs: Vec<Vec<(u32, BoxAccess)>>,
+    reads: Vec<(usize, usize, u32, BoxAccess)>,
     elements: bool,
 }
 
@@ -497,7 +498,7 @@ fn holders(b: &Body, ats: &[places::Walked], scratch: &Debit<'_>) -> Result<Hold
         };
         let own = ats[i].counted.get(from..).unwrap_or_default();
         let own_boxed = ats[i].boxed.get(from..).unwrap_or_default();
-        scratch.allocation::<(u32, bool)>(own.len())?;
+        scratch.allocation::<(u32, BoxAccess)>(own.len())?;
         derefs.push(
             own.iter()
                 .zip(own_boxed)
@@ -514,13 +515,12 @@ fn holders(b: &Body, ats: &[places::Walked], scratch: &Debit<'_>) -> Result<Hold
         } = *i
         {
             let (t, boxed) = match ats.get(address.index()).map(|w| &w.at) {
-                Some(places::At::Pointer(hirsel_core_layout::FieldTy::Box(_))) => (None, true),
-                Some(places::At::Pointer(_)) => (None, false),
+                Some(places::At::Pointer(_)) => (None, ats[address.index()].box_access),
                 Some(places::At::Counted(
                     hirsel_core_layout::FieldTy::Rc(t)
                     | hirsel_core_layout::FieldTy::Arc(t)
                     | hirsel_core_layout::FieldTy::Shared(t),
-                )) => (Some(TypeId(t.0)), false),
+                )) => (Some(TypeId(t.0)), BoxAccess::None),
                 _ => continue,
             };
             scratch.reserve(&mut reads, 1)?;

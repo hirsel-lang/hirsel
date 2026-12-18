@@ -567,3 +567,30 @@ b0(v0: ptr(place t0), v1: u64):
         Err(Some(RefusalKind::WriteThroughShared))
     );
 }
+
+#[test]
+fn a_boxed_resource_case_stays_live_during_a_shared_call() {
+    let source = include_str!("boxed_case.core");
+    assert_eq!(
+        own_refusal(&source.replace("resource", "own")),
+        Err(Some(RefusalKind::StaleBorrow))
+    );
+    let loaded = source
+        .replace("  addr a1 = v0 field 0 deref", "  addr a1 = v3")
+        .replace(
+            "b0(v0:",
+            "  addr a4 = v0 field 0 : ptr(node box t2)\nb0(v0:",
+        )
+        .replace(
+            "  address a1",
+            "  address a4\n  v3: ptr(node box t2) = read a4\n  address a1",
+        );
+    for source in [source, &loaded] {
+        assert_eq!(own_refusal(source), Ok(()));
+        let retag = source.replace("call f1 g1 (&a0, &a3)", "set_case a1, 0");
+        assert_eq!(
+            own_refusal(&retag),
+            Err(Some(RefusalKind::WriteThroughShared))
+        );
+    }
+}

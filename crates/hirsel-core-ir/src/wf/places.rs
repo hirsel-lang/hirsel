@@ -21,12 +21,90 @@ pub(super) enum At {
     MapEntry(FieldTy, FieldTy),
 }
 
+pub(super) fn contains_inline(
+    m: &Module,
+    outer: PlaceTy,
+    row: impl Fn(TypeId) -> bool,
+    field: impl Fn(&FieldTy) -> bool,
+) -> bool {
+    let PlaceTy::Declared(root) = outer else {
+        return false;
+    };
+    if row(root) {
+        return true;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(t) = stack.pop() {
+        if !seen.insert(t) {
+            continue;
+        }
+        let Some(shape) = m.types.get(t.index()) else {
+            continue;
+        };
+        let (fields, cases): (&[_], &[_]) = match &shape.body {
+            RowBody::Record(fs) => (fs, &[]),
+            RowBody::Variant(cs) => (&[], cs),
+        };
+        for f in fields.iter().chain(cases.iter().flat_map(|c| &c.fields)) {
+            let mut ty = &f.ty;
+            while let FieldTy::Array(e, _) | FieldTy::View(e) | FieldTy::Mut(e) = ty {
+                ty = e;
+            }
+            if field(ty) {
+                return true;
+            }
+            if let FieldTy::Inline(child) = ty {
+                let child = TypeId(child.0);
+                if row(child) {
+                    return true;
+                }
+                stack.push(child);
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum BoxAccess {
+    #[default]
+    None,
+    Interior,
+    Frozen,
+}
+
+impl BoxAccess {
+    // A Cell cannot contain a resource (MEM-29). Its box and an ordinary
+    // box otherwise have the same representation.
+    pub(super) fn of(m: &Module, at: &At) -> Self {
+        let At::Pointer(FieldTy::Box(t)) = at else {
+            return Self::None;
+        };
+        if contains_inline(
+            m,
+            PlaceTy::Declared(TypeId(t.0)),
+            |id| {
+                m.types
+                    .get(id.index())
+                    .is_some_and(|r| r.repr == Repr::Resource)
+            },
+            |_| false,
+        ) {
+            Self::Frozen
+        } else {
+            Self::Interior
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Walked {
     pub(super) at: At,
     pub(super) readonly: bool,
     pub(super) counted: Vec<Option<TypeId>>,
-    pub(super) boxed: Vec<bool>,
+    pub(super) boxed: Vec<BoxAccess>,
+    pub(super) box_access: BoxAccess,
     pub(super) view: bool,
     pub(super) buffer: bool,
     pub(super) access: super::permission::Access,
@@ -379,6 +457,7 @@ pub(super) fn address(
         mut readonly,
         mut counted,
         mut boxed,
+        box_access: _,
         mut view,
         mut buffer,
         mut access,
@@ -388,6 +467,7 @@ pub(super) fn address(
             readonly: false,
             counted: Vec::new(),
             boxed: Vec::new(),
+            box_access: BoxAccess::None,
             view: false,
             buffer: false,
             access: Default::default(),
@@ -408,6 +488,7 @@ pub(super) fn address(
                 readonly,
                 counted: Vec::new(),
                 boxed: Vec::new(),
+                box_access: BoxAccess::None,
                 view: false,
                 buffer: false,
                 access: Default::default(),
@@ -553,7 +634,10 @@ pub(super) fn address(
             }
             Step::Deref => {
                 let (ty, is_view, _) = unwrap_view(m, at);
-                if matches!(
+                let access_kind = BoxAccess::of(m, &ty);
+                if access_kind == BoxAccess::Frozen {
+                    access.shared |= view || is_view;
+                } else if matches!(
                     ty,
                     At::Field(FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))
                 ) {
@@ -565,10 +649,10 @@ pub(super) fn address(
                     view = false;
                     buffer = false;
                 }
+                boxed.push(access_kind);
                 match ty {
                     At::Pointer(FieldTy::Inline(t)) => {
                         counted.push(None);
-                        boxed.push(false);
                         if m.types
                             .get(t.index())
                             .is_some_and(|r| r.repr == Repr::Region)
@@ -579,22 +663,18 @@ pub(super) fn address(
                     }
                     At::Pointer(FieldTy::Box(t)) => {
                         counted.push(None);
-                        boxed.push(true);
                         held(m, TypeId(t.0))
                     }
                     At::Counted(FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t)) => {
                         counted.push(Some(TypeId(t.0)));
-                        boxed.push(false);
                         held(m, TypeId(t.0))
                     }
                     At::Field(ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))) => {
                         counted.push(None);
-                        boxed.push(false);
                         At::Storage(ft)
                     }
                     At::Value(Ty::Ptr(pt)) => {
                         counted.push(None);
-                        boxed.push(false);
                         let (next_at, next_ro) = pointee_walk(m, pt, i)?;
                         readonly |= next_ro;
                         next_at
@@ -683,6 +763,7 @@ pub(super) fn address(
         };
     }
     ats.push(Walked {
+        box_access: BoxAccess::of(m, &at),
         at,
         readonly,
         counted,

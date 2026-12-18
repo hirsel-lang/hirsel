@@ -23,7 +23,7 @@ pub(in crate::wf) enum Act {
     Define(ValueId),
     Escape(Arg),
     MutArg(ValueId),
-    ViewCall(Arg),
+    ViewCall((Arg, Loan)),
 }
 
 impl Own<'_> {
@@ -154,26 +154,18 @@ impl Own<'_> {
                 let skip = usize::from(matches!(site.callee, Callee::Closure(_)));
                 if !runtime {
                     if let Callee::Closure(a) = site.callee {
-                        out.push(Act::ViewCall(Arg::Address(a)));
+                        out.push(Act::ViewCall((Arg::Address(a), Loan::View)));
                     }
-                    for (k, &arg) in args.iter().enumerate() {
-                        match (
-                            arg,
-                            k.checked_sub(dest).and_then(|k| sig.params.get(k + skip)),
-                        ) {
-                            (
-                                Arg::Address(a),
-                                Some(Param::Address {
-                                    loan: Loan::View | Loan::Take,
-                                    ..
-                                }),
-                            ) => out.push(Act::ViewCall(Arg::Address(a))),
-                            (
-                                Arg::Value(v),
-                                Some(Param::Borrow {
-                                    loan: Loan::View, ..
-                                }),
-                            ) => out.push(Act::ViewCall(Arg::Value(v))),
+                    for (&arg, param) in args.iter().skip(dest).zip(sig.params.iter().skip(skip)) {
+                        match *param {
+                            Param::Address {
+                                loan: loan @ (Loan::View | Loan::Take),
+                                ..
+                            }
+                            | Param::Borrow {
+                                loan: loan @ Loan::View,
+                                ..
+                            } => out.push(Act::ViewCall((arg, loan))),
                             _ => {}
                         }
                     }
