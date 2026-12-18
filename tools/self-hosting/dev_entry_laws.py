@@ -17,8 +17,8 @@ import dev_entry
 
 
 def entry(cwd, env=None):
-    def invoke(*args):
-        r = subprocess.run([ROOT / "tools/hirsel", *args], input=b"", cwd=cwd, env=env, capture_output=True,
+    def invoke(*args, data=b""):
+        r = subprocess.run([ROOT / "tools/hirsel", *args], input=data, cwd=cwd, env=env, capture_output=True,
                            timeout=240)
         print(args, r.returncode, r.stdout[:160], r.stderr[:240], flush=True)
         return r.returncode, r.stdout, r.stderr
@@ -104,6 +104,84 @@ def main():
             assert invoke("run", "app") == (1, b"", b"hirsel: the launcher refused app\n")
         shell.chmod(0o400)
         assert invoke("run", "app") == (41, b"", b"")
+
+        # Ordinary source, directory, stdin, foreign manifest and atomic refusal via tools/hirsel fmt.
+        fmt_root = Path(tmp) / "fmt-project"
+        fmt_root.mkdir()
+        fmt = entry(fmt_root)
+        sig_in = b"pub fn f(x:u64)->u64\r\n"
+        sig_canon = b"pub fn f(x: u64) -> u64\n"
+        assert fmt("fmt", "--stdin", "--signatures", data=sig_in) == (0, sig_canon, b"")
+        assert fmt("fmt", "--stdin", "--check", "--signatures", data=sig_in) == (1, b"", b"")
+        assert fmt("fmt", "--stdin", "--check", "--signatures", data=sig_canon) == (0, b"", b"")
+        assert fmt("fmt", "--stdin", data=b"// ok\r\n\xff") == (
+            1, b"", b"<stdin>:2:1-2: LANG-1: source is not UTF-8\n")
+        bad_source = "// header\r\nfn bad() { \"  é→😀  \" # }\r\n".encode()
+        bad_stdin = fmt("fmt", "--stdin", data=bad_source)
+        assert bad_stdin[:2] == (1, b"") and b"<stdin>:2:22-23: LANG-1: " in bad_stdin[2], bad_stdin
+
+        good = fmt_root / "a.hirsel"
+        good_raw = b"fn a(){1}"
+        good.write_bytes(good_raw)
+        bad = fmt_root / "bad.hirsel"
+        bad.write_bytes(bad_source)
+        atomic = fmt("fmt", ".")
+        assert atomic[0] == 1 and atomic[1] == b"./a.hirsel\n", atomic
+        assert b"./bad.hirsel:2:22-23: LANG-1: " in atomic[2], atomic
+        assert good.read_bytes() == good_raw and bad.read_bytes() == bad_source
+        bad.unlink()
+
+        assert fmt("fmt", "--check", "a.hirsel") == (1, b"a.hirsel\n", b"")
+        assert good.read_bytes() == good_raw
+        assert fmt("fmt", "a.hirsel") == (0, b"a.hirsel\n", b"")
+        assert good.read_bytes() == b"fn a() {\n    1\n}\n"
+        assert fmt("fmt", "--check", ".") == (0, b"", b"")
+
+        (fmt_root / "tree/nested").mkdir(parents=True)
+        (fmt_root / "tree/.git").mkdir(parents=True)
+        (fmt_root / "tree/.git/ignored.hirsel").write_bytes(b"fn broken(")
+        file_b = fmt_root / "b.hirsel"
+        walked_c = fmt_root / "tree/nested/c.hirsel"
+        skipped = fmt_root / "tree/nested/c.txt"
+        for p in (file_b, walked_c, skipped):
+            p.write_bytes(b"fn b(){2}")
+        assert fmt("fmt", "--check", "b.hirsel", "tree") == (1, b"b.hirsel\ntree/nested/c.hirsel\n", b"")
+        assert fmt("fmt", "b.hirsel", "tree") == (0, b"b.hirsel\ntree/nested/c.hirsel\n", b"")
+        assert file_b.read_bytes() == b"fn b() {\n    2\n}\n"
+        assert walked_c.read_bytes() == b"fn b() {\n    2\n}\n"
+        assert skipped.read_bytes() == b"fn b(){2}"
+
+        missing = fmt("fmt", "missing.hirsel")
+        assert missing[0] == 2 and b"missing.hirsel: No such file or directory" in missing[2], missing
+        missing_check = fmt("fmt", "--check", "missing.hirsel")
+        assert missing_check[0] == 2 and b"missing.hirsel: No such file or directory" in missing_check[2], missing_check
+        escape = fmt("fmt", "../escape.hirsel")
+        assert escape[0] == 70, escape
+
+        ffi = fmt_root / "ffi"
+        ffi.mkdir()
+        (ffi / "hirsel.hcfg").write_text(
+            'pkg_v1.Package(\n    name: "fixture.test/ffi",\n    version: "1.0.0",\n    min_hirsel: "0.6.0",\n'
+            '    charge: ChargeV1,\n    sources: [("api.hirsel", "api"), ("native.hirsel", "native")],\n'
+            '    dependencies: [],\n    foreign: Some([("native", Native(symbols: "aa_", archives: []))]),\n)\n')
+        (ffi / "api.hirsel").write_text(
+            "pub opaque type Api {}\n\npub fn ping(f: Foreign[Api]) -> u64 {\n    native.ping(f)\n}\n")
+        (ffi / "native.hirsel").write_text(
+            "/// Opens the codec for `channels` channels.\npub fn open(f:Foreign[api.Api],channels:i32)->i32\n\n"
+            "// Raw calls follow.\npub fn ping( f: Foreign[api.Api] ) -> u64\n\n"
+            "/// Closes the codec.\n/// A second doc line.\npub fn close(f: Foreign[api.Api],handle:i32)\n")
+        ffi_canon = (
+            "/// Opens the codec for `channels` channels.\npub fn open(f: Foreign[api.Api], channels: i32) -> i32\n\n"
+            "// Raw calls follow.\npub fn ping(f: Foreign[api.Api]) -> u64\n\n"
+            "/// Closes the codec.\n/// A second doc line.\npub fn close(f: Foreign[api.Api], handle: i32)\n")
+        assert fmt("fmt", "--check", "ffi") == (1, b"ffi/native.hirsel\n", b"")
+        assert fmt("fmt", "ffi") == (0, b"ffi/native.hirsel\n", b"")
+        assert (ffi / "native.hirsel").read_text() == ffi_canon
+        assert fmt("fmt", "--check", "ffi") == (0, b"", b"")
+
+        # Real checkout package files (regular + foreign modules) via tools/hirsel.
+        root_cli = entry(ROOT)
+        assert root_cli("fmt", "--check", "core/programs/ffi_laws") == (0, b"", b"")
 
     writes = Path(tempfile.mkdtemp())
     checkout = entry(ROOT / "compiler", isolated_objects(writes))

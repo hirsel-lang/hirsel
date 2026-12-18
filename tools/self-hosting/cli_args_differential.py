@@ -25,7 +25,9 @@ CORPUS = (("source", "compiler/hirsel-cli-args/render.hirsel"), ("source", "comp
           ("source", "tools/self-hosting/format_laws.hirsel"), ("signatures", "core/core/string.hirsel"),
           ("signatures", "core/core/char.hirsel"), ("data", "compiler/hirsel-cli-args/hirsel.hcfg"),
           ("data", "compiler/hirsel.hcfg"), ("data", "compiler/hirsel.lock"))
-REFUSED = (("source", b"\xff\n"), ("source", b"fn main( {\n"), ("source", b"fn f() {}\x00\n"),
+REFUSED = (("source", b"\xff\n"), ("source", b"// ok\r\n\xff"),
+           ("source", "// header\r\nfn bad() { \"  é→😀  \" # }\r\n".encode()),
+           ("source", b"fn main( {\n"), ("source", b"fn f() {}\x00\n"),
            ("signatures", b"fn f() {\n"), ("data", b""), ("data", b"\n"), ("data", b"a: [1,2\n"), ("data", b"pkg_v1.Package(\n"),
            ("data", b"p.P(a: " + b"[" * 64 + b"1" + b"]" * 64 + b")\n"))
 FMT_PATHS = ("x", "a.hcfg", "a.hcfg/", "x.hcfg/.", ".hcfg", "dir/.", "a..hcfg")
@@ -35,6 +37,12 @@ TREE = {"a.hcfg": b"p.P(a:1)", "ok.hcfg": b"p.P(\n    a: 1,\n)\n", "bad.hcfg": b
         "pkg/hirsel.lock": "compiler/hirsel.lock", "pkg/string.hirsel": "core/core/string.hirsel",
         "sig/a.hirsel": b"pub fn a(x:u64)", "sig/n/b.hirsel": b"pub fn b( )", "sig/.git/x.hirsel": b"pub fn (",
         "sig/n/.git/y.hirsel": b"pub fn (", "sig/notes.txt": b"x", "sig/x.hirsel.bak": b"pub fn (", "sig/.hirsel": b"pub fn (",
+        "src/a.hirsel": b"fn a(){1}", "src/ok.hirsel": b"fn ok() {\n    1\n}\n", "src/nested/b.hirsel": b"fn b(){2}",
+        "src/.git/bad.hirsel": b"fn broken(", "src/nested/.git/bad.hirsel": b"fn broken(", "src/nested/c.txt": b"fn b(){2}",
+        "mix/a.hirsel": b"fn a(){1}", "mix/bad.hirsel": "// header\r\nfn bad() { \"  é→😀  \" # }\r\n".encode(),
+        "ffi/hirsel.hcfg": b'pkg_v1.Package(name: "fixture.test/ffi", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("api.hirsel", "api"), ("native.hirsel", "native")], dependencies: [], foreign: Some([("native", Native(symbols: "aa_", archives: []))]))\n',
+        "ffi/api.hirsel": b"pub opaque type Api {}\n\npub fn ping(f: Foreign[Api]) -> u64 {\n    native.ping(f)\n}\n",
+        "ffi/native.hirsel": b"/// Opens the codec for `channels` channels.\npub fn open(f:Foreign[api.Api],channels:i32)->i32\n\n// Raw calls follow.\npub fn ping( f: Foreign[api.Api] ) -> u64\n\n/// Closes the codec.\n/// A second doc line.\npub fn close(f: Foreign[api.Api],handle:i32)\n",
         "empty": None, "sub/empty": None}
 FILES = ((("a.hcfg", "ok.hcfg", "sub/b.hcfg"), True), (("./a.hcfg", "a.hcfg", "sub//b.hcfg", "sub/./b.hcfg"), True),
          (("sub/b.hcfg", "a.hcfg", "./sub/d/e.hcfg", "sub/b.hcfg"), True), (("pkg/hirsel.hcfg", "--data", "pkg/hirsel.lock"), True),
@@ -42,13 +50,17 @@ FILES = ((("a.hcfg", "ok.hcfg", "sub/b.hcfg"), True), (("./a.hcfg", "a.hcfg", "s
          (("--signatures", "sub/c.hirsel", "./s.hirsel", "s.hirsel"), True), (("--data", "ok.hcfg"), True),
          (("--data", "sub"), True), (("--data", "a.hcfg", "sub/"), True), (("--data", "./sub/d"), True), (("--data", ".//."), True),
          (("--stdin", "--data", "sub"), True), (("--stdin", "a.hcfg"), True), (("--signatures", "s.hirsel", "a.hcfg"), True),
-         (("a.hcfg", "bad.hcfg", "sub/b.hcfg"), None), (("--signatures", "s.hirsel", "sub/bad.hirsel"), None),
-         (("--data", "ok.hcfg", "t.hirsel"), None), (("missing.hcfg",), False), (("a.hcfg", "missing.hcfg"), False),
-         (("--data", "a.hcfg/"), False), (("t.hirsel",), False), (("sub",), False), ((), False), (("--data",), False),
+         (("a.hcfg", "bad.hcfg", "sub/b.hcfg"), None), (("--signatures", "s.hirsel", "sub/bad.hirsel"), True),
+         (("--data", "ok.hcfg", "t.hirsel"), None), (("missing.hcfg",), True), (("a.hcfg", "missing.hcfg"), True),
+         (("--data", "a.hcfg/"), True), (("t.hirsel",), True), (("sub",), True), (("--data",), False),
          (("--data", "../a.hcfg"), False), (("sub/../a.hcfg",), False), (("--signatures", "sig"), True),
          (("--signatures", "sig/", "sig/a.hirsel", "./sig"), True), (("--signatures", "./sig//", "sig/n"), True), (("empty",), True),
-         (("--signatures", "empty", "sub/empty"), True), (("--signatures",), None), (("--signatures", "sub"), None),
-         (("empty", "missing.hcfg"), False), (("sig",), False), (("--signatures", "sig/n", "sig/../sig"), False))
+         (("--signatures", "empty", "sub/empty"), True), (("--signatures",), True), (("--signatures", "sub"), True),
+         (("empty", "missing.hcfg"), True), (("sig",), True), (("--signatures", "sig/n", "sig/../sig"), False),
+         (("src",), True), (("src/a.hirsel",), True), (("src/a.hirsel", "src/nested"), True), (("src/ok.hirsel",), True),
+         (("src/a.hirsel", "./src/nested/b.hirsel", "src/a.hirsel"), True), (("mix",), True),
+         (("ffi",), True), (("ffi/native.hirsel",), True), (("ffi/api.hirsel", "ffi/native.hirsel"), True),
+         (("ffi/hirsel.hcfg", "ffi"), True))
 PACKAGE = Path("compiler/hirsel-cli-args")
 STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
        "float", "float-ieee", "float-math", "cursor", "path_pattern", "path", "file", "dir", "io",
@@ -231,22 +243,16 @@ def cases(commands):
 
 def fmt_served(argv):
     """fmt in an empty directory, where named files are absent: mode conflicts, a data path naming the directory,
-    paths beside --stdin, formatting supplied bytes, and discovering no sources in the directory."""
+    paths beside --stdin, formatting supplied bytes, relative missing paths, and discovering no sources in the directory."""
     words = argv[1:]
     data, signatures = "--data" in words, "--signatures" in words
     paths = [word for word in words if not word.startswith("--")]
     if data and signatures or not paths:
         return True
     for path in paths:
-        hcfg = PurePosixPath(path).suffix == ".hcfg"
-        if hcfg and signatures:
-            return True
-        if hcfg or data:
-            if path.startswith("/") or ".." in PurePosixPath(path).parts:
-                return False
-            if not PurePosixPath(path).parts:
-                return True
-    return SUPPLIED in words
+        if path.startswith("/") or ".." in PurePosixPath(path).parts:
+            return False
+    return True
 
 
 def served(name, argv):
@@ -457,15 +463,118 @@ def require_bwrap():
                          f"{probe.stderr.decode(errors='replace').strip()}")
 
 
+def check_fmt_contracts(candidate, oracle):
+    """Preserve the four retired command/format.rs checks across the Direct CLI and live installed hirsel."""
+    def invoke(program, cwd, argv, data=b""):
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(cwd), "TMPDIR": str(cwd),
+               "HIRSEL_OFFLINE": "1", "HIRSEL_NO_RESIDENT": "1"}
+        r = subprocess.run([program, *argv], cwd=cwd, env=env, input=data, capture_output=True, timeout=60)
+        return r.returncode, r.stdout, r.stderr
+
+    # 1. Exact stdin bytes and refusal locations on both Direct CLI and installed hirsel.
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        sig_in = b"pub fn f(x:u64)->u64\r\n"
+        sig_canon = b"pub fn f(x: u64) -> u64\n"
+        bad_scalar = "// header\r\nfn bad() { \"  é→😀  \" # }\r\n".encode()
+        for program in (candidate, oracle):
+            assert invoke(program, cwd, ["fmt", "--stdin", "--signatures"], sig_in) == (0, sig_canon, b"")
+            assert invoke(program, cwd, ["fmt", "--stdin", "--check", "--signatures"], sig_in) == (1, b"", b"")
+            assert invoke(program, cwd, ["fmt", "--stdin", "--check", "--signatures"], sig_canon) == (0, b"", b"")
+            assert invoke(program, cwd, ["fmt", "--stdin"], b"// ok\r\n\xff") == (
+                1, b"", b"<stdin>:2:1-2: LANG-1: source is not UTF-8\n")
+            rc, out, err = invoke(program, cwd, ["fmt", "--stdin"], bad_scalar)
+            assert (rc, out) == (1, b"") and b"<stdin>:2:22-23: LANG-1: " in err, (program, rc, out, err)
+
+    # 2. Directory preparation, no partial writes, and matching check --inputs sites on the live caller.
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        good = cwd / "a.hirsel"
+        good_source = b"fn a(){1}"
+        good.write_bytes(good_source)
+        bad = cwd / "main.hirsel"
+        bad_source = "// header\r\nfn bad() { \"  é→😀  \" # }\r\n".encode()
+        bad.write_bytes(bad_source)
+        manifest = cwd / "inputs.json"
+        manifest.write_text(json.dumps({
+            "core": {"name": "core", "version": "1"},
+            "packages": [{
+                "package": {"name": "app", "version": "1"},
+                "sources": [{"file": str(bad), "modules": ["main"], "signatures": False}],
+                "dependencies": [],
+            }],
+        }))
+        store = cwd / "store"
+        rc, _, check_err = invoke(oracle, cwd, ["check", "--inputs", str(manifest), "--store", str(store)])
+        assert rc == 1 and f"{bad}:2:22-23: LANG-1 ".encode() in check_err, (rc, check_err)
+        for program in (candidate, oracle):
+            rc, out, err = invoke(program, cwd, ["fmt", "."])
+            assert rc == 1 and out == b"./a.hirsel\n", (program, rc, out, err)
+            assert b"./main.hirsel:2:22-23: LANG-1: " in err, (program, err)
+            assert good.read_bytes() == good_source and bad.read_bytes() == bad_source
+        bad.unlink()
+        for program in (candidate, oracle):
+            good.write_bytes(good_source)
+            assert invoke(program, cwd, ["fmt", "--check", "a.hirsel"]) == (1, b"a.hirsel\n", b"")
+            assert good.read_bytes() == good_source
+            assert invoke(program, cwd, ["fmt", "a.hirsel"]) == (0, b"a.hirsel\n", b"")
+            assert good.read_bytes() == b"fn a() {\n    1\n}\n"
+
+    # 3. Unreadable-path matrix: Direct CLI on fmt/fmt --check, live installed hirsel across all 10 commands.
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        for argv in (["fmt", "missing"], ["fmt", "--check", "missing"]):
+            rc, _, err = invoke(candidate, cwd, argv)
+            assert rc == 2 and b"missing: No such file or directory" in err, (argv, rc, err)
+        missing = str(cwd / "missing")
+        for command in (["fmt"], ["fmt", "--check"], ["build"], ["check"], ["test"], ["run"],
+                        ["inspect"], ["audit"], ["lock"], ["data", "check"]):
+            rc, _, err = invoke(oracle, cwd, [*command, missing])
+            assert rc == 2 and f"{missing}: No such file or directory".encode() in err, (command, rc, err)
+
+    # 4. Foreign manifest resolution parity between check and fmt on both Direct CLI and installed hirsel.
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        ffi = cwd / "ffi"
+        ffi.mkdir()
+        (ffi / "hirsel.hcfg").write_text(
+            'pkg_v1.Package(\n    name: "fixture.test/ffi",\n    version: "1.0.0",\n    min_hirsel: "0.6.0",\n'
+            '    charge: ChargeV1,\n    sources: [("api.hirsel", "api"), ("native.hirsel", "native")],\n'
+            '    dependencies: [],\n    foreign: Some([("native", Native(symbols: "aa_", archives: []))]),\n)\n')
+        (ffi / "api.hirsel").write_text(
+            "pub opaque type Api {}\n\npub fn ping(f: Foreign[Api]) -> u64 {\n    native.ping(f)\n}\n")
+        unformatted = (
+            "/// Opens the codec for `channels` channels.\npub fn open(f:Foreign[api.Api],channels:i32)->i32\n\n"
+            "// Raw calls follow.\npub fn ping( f: Foreign[api.Api] ) -> u64\n\n"
+            "/// Closes the codec.\n/// A second doc line.\npub fn close(f: Foreign[api.Api],handle:i32)\n")
+        canonical = (
+            "/// Opens the codec for `channels` channels.\npub fn open(f: Foreign[api.Api], channels: i32) -> i32\n\n"
+            "// Raw calls follow.\npub fn ping(f: Foreign[api.Api]) -> u64\n\n"
+            "/// Closes the codec.\n/// A second doc line.\npub fn close(f: Foreign[api.Api], handle: i32)\n")
+        (ffi / "native.hirsel").write_text(unformatted)
+        rc, _, err = invoke(oracle, cwd, ["check", "ffi"])
+        assert rc == 0, (rc, err)
+        for program in (candidate, oracle):
+            (ffi / "native.hirsel").write_text(unformatted)
+            assert invoke(program, cwd, ["fmt", "--check", "ffi"]) == (1, b"ffi/native.hirsel\n", b"")
+            assert invoke(program, cwd, ["fmt", "ffi"]) == (0, b"ffi/native.hirsel\n", b"")
+            assert (ffi / "native.hirsel").read_text() == canonical
+            assert invoke(program, cwd, ["fmt", "--check", "ffi"]) == (0, b"", b"")
+        rc, _, err = invoke(oracle, cwd, ["check", "ffi"])
+        assert rc == 0, (rc, err)
+
+
 def check(compiler, kit, work, oracle):
     """Require the Direct command line to answer every help and refusal case as `oracle` does."""
-    rows = compare(layout(compiler, kit, work), oracle)
+    candidate = layout(compiler, kit, work)
+    rows = compare(candidate, oracle)
     failed = list(faults(rows))
     for (argv, data, tree), name, mine, actual in failed[:20]:
         print("argv", list(argv), f"stdin {len(data)} bytes", "tree" if tree else "", "\n  hirsel:", name or actual[:3],
               "\n  direct:", mine[:3], "" if mine[3] == (actual or mine)[3] else "\n  trees differ")
     if failed:
         raise SystemExit(f"command line differs on {len(failed)} of {len(rows)} cases")
+    check_fmt_contracts(candidate, oracle)
     rejected = controls(rows)
     unserved = [name for _, name, _, _ in rows if name is not None]
     print(f"command line: {len(rows) - len(unserved)} of {len(rows)} cases match hirsel; "

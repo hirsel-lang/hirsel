@@ -16,6 +16,16 @@ type Prepared {
     text: Bytes
 }
 
+type ManifestEntry {
+    present: bool,
+    foreign: Map[String, bool]
+}
+
+type ManifestCache {
+    index: Map[String, u64],
+    entries: List[ManifestEntry]
+}
+
 fn components(path: String) -> Option[(bool, List[String])] {
     let b = string.as_bytes(path)
     if list.len(b) == 0 || b[0] == b'/' { return None }
@@ -38,14 +48,18 @@ fn components(path: String) -> Option[(bool, List[String])] {
     Some((current, take parts))
 }
 
-fn joined(parts: List[String]) -> String {
-    if list.len(parts) == 0 { return "." }
+fn joined_slice(parts: List[String], from: u64, to: u64) -> String {
     let mut out = string.new()
-    for part in parts {
+    for i in from .. to {
         if !string.is_empty(out) { string.push(mut out, "/") }
-        string.push(mut out, part)
+        string.push(mut out, parts[i])
     }
     out
+}
+
+fn joined(parts: List[String]) -> String {
+    if list.len(parts) == 0 { return "." }
+    joined_slice(parts, 0, list.len(parts))
 }
 
 fn precedes(a: Source, b: Source) -> Order {
@@ -60,16 +74,156 @@ fn precedes(a: Source, b: Source) -> Order {
     order.compare(list.len(a.parts), list.len(b.parts))
 }
 
-fn resolved(layout: supplied.Layout) -> bool {
-    match layout {
-        supplied.Data() => true,
-        supplied.Program(Signatures) => true,
-        _ => false,
+fn same(a: Source, b: Source) -> bool {
+    a.current == b.current && a.parts == b.parts
+}
+
+fn cfg_is(doc: source.hcfg.Document, id: source.hcfg.NodeId, kind: u8, name: String) -> bool {
+    let n = source.hcfg.node(doc, id)
+    n.kind == kind && n.token.index != source.hcfg.NONE
+        && source.lex.spelled(doc.source, source.hcfg.token(doc, n.token).span, name)
+}
+
+fn root_type(doc: source.hcfg.Document) -> source.lex.Token {
+    let n = source.hcfg.node(doc, source.hcfg.root())
+    let mut i: u64 = int.widen(n.token.index)
+    let mut seen = 0u64
+    loop {
+        i += 1
+        let t = doc.tokens[i]
+        if t.kind == source.lex.COMMENT || t.kind == source.lex.DOC { continue }
+        seen += 1
+        if seen == 2 { return t }
     }
 }
 
-fn same(a: Source, b: Source) -> bool {
-    a.current == b.current && a.parts == b.parts
+fn decode_string(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[String] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LITERAL { return None }
+    let t = source.hcfg.token(doc, n.token)
+    if t.kind != source.lex.STRING { return None }
+    let mut raw: Bytes = list.new()
+    if !source.lex.decode(doc.source, t, mut raw, 4096) { return None }
+    match string.from_utf8(take raw) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+fn package_foreign(take raw: Bytes) -> Option[Map[String, bool]] {
+    let Ok(doc) = source.hcfg.read(take raw, source.hcfg.limits()) else { return None }
+    let root = source.hcfg.root()
+    if !cfg_is(doc, root, source.hcfg.ROOT, "pkg_v1") { return None }
+    let mut budget = source.hcfg.budget()
+    let Ok(repeated) = source.hcfg.labels(doc, root, mut budget) else { return None }
+    if !list.is_empty(repeated) { return None }
+    let ty = root_type(doc).span
+    let pkg = if source.lex.spelled(doc.source, ty, "Package") {
+        root
+    } else if source.lex.spelled(doc.source, ty, "Workspace") {
+        let Ok(maybe_root) = source.hcfg.field(doc, root, "root_package") else { return None }
+        let Some(rp) = maybe_root else { return Some(map.new()) }
+        if cfg_is(doc, rp, source.hcfg.NAME, "None") { return Some(map.new()) }
+        if !cfg_is(doc, rp, source.hcfg.CALL, "Some") || source.hcfg.node(doc, rp).count != 1 { return None }
+        let inner = source.hcfg.child(doc, rp, 0)
+        if !cfg_is(doc, inner, source.hcfg.CALL, "Package") { return None }
+        let Ok(inner_rep) = source.hcfg.labels(doc, inner, mut budget) else { return None }
+        if !list.is_empty(inner_rep) { return None }
+        inner
+    } else {
+        return None
+    }
+    let Ok(maybe_foreign) = source.hcfg.field(doc, pkg, "foreign") else { return None }
+    let Some(f_id) = maybe_foreign else { return Some(map.new()) }
+    if cfg_is(doc, f_id, source.hcfg.NAME, "None") { return Some(map.new()) }
+    if !cfg_is(doc, f_id, source.hcfg.CALL, "Some") || source.hcfg.node(doc, f_id).count != 1 { return None }
+    let flist_id = source.hcfg.child(doc, f_id, 0)
+    let flist = source.hcfg.node(doc, flist_id)
+    if flist.kind != source.hcfg.LIST { return None }
+    let Ok(fdup) = source.hcfg.map_keys(doc, flist_id, mut budget) else { return None }
+    if !list.is_empty(fdup) { return None }
+    let mut modules: Map[String, bool] = map.new()
+    for k in 0u32 .. flist.count {
+        let pair = source.hcfg.child(doc, flist_id, k)
+        let Some(mod_name) = decode_string(doc, source.hcfg.child(doc, pair, 0)) else { return None }
+        map.insert(mut modules, take mod_name, true)
+    }
+    if map.len(modules) == 0 { return Some(map.new()) }
+    let Ok(Some(slist_id)) = source.hcfg.field(doc, pkg, "sources") else { return None }
+    let slist = source.hcfg.node(doc, slist_id)
+    if slist.kind != source.hcfg.LIST { return None }
+    let Ok(sdup) = source.hcfg.map_keys(doc, slist_id, mut budget) else { return None }
+    if !list.is_empty(sdup) { return None }
+    let mut foreign_files: Map[String, bool] = map.new()
+    for k in 0u32 .. slist.count {
+        let pair = source.hcfg.child(doc, slist_id, k)
+        let Some(file_path) = decode_string(doc, source.hcfg.child(doc, pair, 0)) else { return None }
+        let Some(mod_name) = decode_string(doc, source.hcfg.child(doc, pair, 1)) else { return None }
+        if option.is_some(map.get(modules, mod_name)) {
+            map.insert(mut foreign_files, take file_path, true)
+        }
+    }
+    Some(take foreign_files)
+}
+
+fn resolve_layout(
+    d: Dir,
+    mut cache: ManifestCache,
+    parts: List[String],
+    layout: supplied.Layout,
+) -> Result[supplied.Layout, render.Output] waits {
+    let supplied.Program(Source) = layout else { return Ok(layout) }
+    let n = list.len(parts)
+    if n == 0 { return Ok(layout) }
+    for step in 0u64 .. n {
+        let depth = n - 1 - step
+        let dir_key = joined_slice(parts, 0, depth)
+        if let Some(idx) = map.get(cache.index, dir_key) {
+            if !cache.entries[idx].present { continue }
+            let rel = joined_slice(parts, depth, n)
+            return Ok(if option.is_some(map.get(cache.entries[idx].foreign, rel)) {
+                supplied.Program(Foreign)
+            } else {
+                supplied.Program(Source)
+            })
+        }
+        let manifest = if depth == 0 { "hirsel.hcfg" } else { "\(dir_key)/hirsel.hcfg" }
+        match host.stat(d, clone(manifest)) {
+            Error(NotFound) => {
+                let idx = list.len(cache.entries)
+                list.push(mut cache.entries, ManifestEntry(present: false, foreign: map.new()))
+                map.insert(mut cache.index, take dir_key, idx)
+            },
+            Ok(meta) => match meta.kind {
+                Directory => {
+                    let idx = list.len(cache.entries)
+                    list.push(mut cache.entries, ManifestEntry(present: false, foreign: map.new()))
+                    map.insert(mut cache.index, take dir_key, idx)
+                },
+                File => {
+                    let mut raw: Bytes = list.new()
+                    let Ok(()) = std.file.read(d, mut raw, clone(manifest)) else {
+                        return Error(render.unserved("fmt"))
+                    }
+                    let Some(take foreign) = package_foreign(take raw) else {
+                        return Error(supplied.refusal("\(manifest): invalid package manifest"))
+                    }
+                    let idx = list.len(cache.entries)
+                    list.push(mut cache.entries, ManifestEntry(present: true, foreign: take foreign))
+                    map.insert(mut cache.index, take dir_key, idx)
+                    let rel = joined_slice(parts, depth, n)
+                    return Ok(if option.is_some(map.get(cache.entries[idx].foreign, rel)) {
+                        supplied.Program(Foreign)
+                    } else {
+                        supplied.Program(Source)
+                    })
+                },
+                _ => return Error(render.unserved("fmt")),
+            },
+            Error(_) => return Error(render.unserved("fmt")),
+        }
+    }
+    Ok(supplied.Program(Source))
 }
 
 pub fn run(d: Dir, input: Stdin, r: supplied.Request) -> render.Output waits {
@@ -156,13 +310,18 @@ fn files(d: Dir, check: bool, inputs: List[Named]) -> render.Output waits {
                 File => false,
                 _ => return render.unserved("fmt"),
             },
+            Error(NotFound) => return supplied.refusal("\(n.given): No such file or directory (os error 2)"),
+            Error(Denied) => return supplied.refusal("\(n.given): Permission denied (os error 13)"),
+            Error(Other(20)) => return supplied.refusal("\(n.given): Not a directory (os error 20)"),
             Error(_) => return render.unserved("fmt"),
         }
         let named = Source(given: clone(n.given), current: current, parts: take parts, layout: clone(n.layout))
         if directory {
             if !discover(d, named, mut sources) { return render.unserved("fmt") }
         } else {
-            if string.ends_with(n.given, "/") || string.ends_with(n.given, "/.") { return render.unserved("fmt") }
+            if string.ends_with(n.given, "/") || string.ends_with(n.given, "/.") {
+                return supplied.refusal("\(n.given): Not a directory (os error 20)")
+            }
             list.push(mut sources, take named)
         }
     }
@@ -175,20 +334,49 @@ fn files(d: Dir, check: bool, inputs: List[Named]) -> render.Output waits {
         return supplied.refusal("no .hirsel sources in \(shown)")
     }
     list.sort_stable(mut sources, precedes)
+    let mut cache = ManifestCache(index: map.new(), entries: list.new())
     let mut prepared: List[Prepared] = list.new()
+    let mut refused = string.new()
+    let mut has_refusal = false
     let mut kept = 0u64
     for i in 0u64 .. list.len(sources) {
-        if i > 0 && same(sources[kept], sources[i]) { continue }
+        if i > 0 && same(sources[kept], sources[i]) {
+            if sources[kept].layout != sources[i].layout {
+                return supplied.refusal("conflicting parse modes for one source")
+            }
+            continue
+        }
         kept = i
         let s = sources[i]
-        if !resolved(s.layout) { return render.unserved("fmt") }
+        let layout = match resolve_layout(d, mut cache, s.parts, s.layout) {
+            Ok(resolved) => resolved,
+            Error(output) => return output,
+        }
         let path = joined(s.parts)
         let mut raw: Bytes = list.new()
-        let Ok(()) = std.file.read(d, mut raw, clone(path)) else { return render.unserved("fmt") }
-        let Some(text) = supplied.formatting(s.layout, raw) else { return render.unserved("fmt") }
-        if text != raw { list.push(mut prepared, Prepared(given: clone(s.given), path: path, text: text)) }
+        match std.file.read(d, mut raw, clone(path)) {
+            Ok(()) => {},
+            Error(Io(NotFound)) => return supplied.refusal("\(s.given): No such file or directory (os error 2)"),
+            Error(Io(Denied)) => return supplied.refusal("\(s.given): Permission denied (os error 13)"),
+            Error(_) => return render.unserved("fmt"),
+        }
+        match supplied.attempt(layout, clone(raw)) {
+            Ok(take text) => {
+                if text != raw {
+                    list.push(mut prepared, Prepared(given: clone(s.given), path: path, text: take text))
+                }
+            },
+            Error(failure) => {
+                let supplied.Program(_) = layout else { return render.unserved("fmt") }
+                let Some(shown) = format.diagnostic(clone(s.given), raw, failure) else {
+                    return render.unserved("fmt")
+                }
+                string.push(mut refused, shown)
+                has_refusal = true
+            },
+        }
     }
-    if !check {
+    if !check && !has_refusal {
         for p in prepared {
             let Ok(()) = std.file.write(d, clone(p.path), p.text) else { return render.unserved("fmt") }
         }
@@ -198,6 +386,6 @@ fn files(d: Dir, check: bool, inputs: List[Named]) -> render.Output waits {
         string.push(mut out, p.given)
         string.push(mut out, "\n")
     }
-    let status: u8 = if check && list.len(prepared) > 0 { 1 } else { 0 }
-    render.Output(status: status, out: out, err: "")
+    let status: u8 = if has_refusal || (check && list.len(prepared) > 0) { 1 } else { 0 }
+    render.Output(status: status, out: out, err: refused)
 }
