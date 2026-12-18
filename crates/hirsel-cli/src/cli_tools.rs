@@ -134,130 +134,6 @@ fn print_format_refusal(
     }
 }
 
-const GUIDES: &[(&str, &str)] = &[
-    ("index", include_str!("../../../docs/index.md")),
-    ("primer", include_str!("../../../docs/PRIMER.md")),
-    ("first-day", include_str!("../../../docs/FIRST-DAY.md")),
-    ("cookbook", include_str!("../../../docs/COOKBOOK.md")),
-];
-
-fn emit_explain_json(result: serde_json::Value) {
-    let mut env = hirsel_cli_output::Envelope::read("explain");
-    env.set_result(result);
-    env.render(true);
-}
-
-pub fn explain(
-    rule: Option<&str>,
-    shape: Option<&str>,
-    list: bool,
-    json: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if shape.is_some() && (list || rule.and_then(hirsel_core_diag::rule).is_none()) {
-        return Err("explain --shape requires a specification rule".into());
-    }
-    if !list && let Some(&(name, text)) = GUIDES.iter().find(|(name, _)| Some(*name) == rule) {
-        if json {
-            emit_explain_json(serde_json::json!({"name": name, "text": text}));
-        } else {
-            print!("{text}");
-        }
-        return Ok(());
-    }
-    if rule == Some("debug-lines") && !list {
-        let statement = "Native executable builds write detached DWARF. For build, run and test on ELF, --debug-lines on also embeds it. On macOS keep the UUID-matched .dSYM. The flag defaults to off for every profile and engine. The choice participates in the executable link cache identity. Both settings use the same object emission and keep failure-site symbols, source tables and file:line:column failure reports enabled. A line-only edit reuses existing native objects. With embedding enabled, the ELF link rebinds current debug coordinates.";
-        if json {
-            emit_explain_json(
-                serde_json::json!({"option":"--debug-lines","default_dev":"off","default_release":"off","statement":statement}),
-            );
-        } else {
-            println!("{statement}");
-        }
-        return Ok(());
-    }
-    if list {
-        if rule.is_some() {
-            return Err("explain --list takes no rule".into());
-        }
-        if json {
-            emit_explain_json(serde_json::to_value(hirsel_core_diag::rules())?);
-        } else {
-            for rule in hirsel_core_diag::rules() {
-                println!("{}: {}", rule.id, rule.title);
-            }
-        }
-    } else {
-        let id = rule.ok_or("explain requires a rule or --list")?;
-        let Some(rule) = hirsel_core_diag::rule_for(id, shape) else {
-            return explain_library(id, json);
-        };
-        let example = match shape {
-            Some(shape) => hirsel_core_diag::example_for(rule.id, shape),
-            None => hirsel_core_diag::example(rule.id),
-        };
-        if json {
-            #[derive(serde::Serialize)]
-            struct Explanation {
-                #[serde(flatten)]
-                rule: &'static hirsel_core_diag::Rule,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                shape: Option<String>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                example: Option<&'static hirsel_core_diag::Example>,
-            }
-            emit_explain_json(serde_json::to_value(&Explanation {
-                rule,
-                shape: shape.map(str::to_owned),
-                example,
-            })?);
-        } else {
-            let spec_url = hirsel_core_driver::installation::spec_url(rule.spec_file, rule.anchor)?;
-            println!(
-                "{}: {}\n\n{}\n\n{}#{}\n{spec_url}",
-                rule.id, rule.title, rule.statement, rule.spec_file, rule.anchor
-            );
-            let shown = match (example, shape) {
-                (None, Some(shape)) => {
-                    println!(
-                        "\nNo asserted example for shape {shape:?}; showing the rule's example."
-                    );
-                    hirsel_core_diag::example(rule.id)
-                }
-                _ => example,
-            };
-            if let Some(example) = shown {
-                println!(
-                    "\nOne example ({})\n\n{}",
-                    example.path,
-                    example.source.trim_end()
-                );
-                println!("\nAsserted refusals\n\n{}", example.assertions.join("\n"));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn explain_library(name: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let rules = hirsel_core_diag::rules().iter().map(|rule| rule.id);
-    let (module, commands, rule) =
-        hirsel_cli_launcher::library_guidance(name, rules).map_err(|e| e.to_string())?;
-    if json {
-        emit_explain_json(
-            serde_json::json!({"module": module, "commands": commands, "rule": rule}),
-        );
-    } else {
-        println!("Declarations for `{name}`");
-        for command in commands {
-            println!("  {command}");
-        }
-        if let Some(rule) = rule {
-            println!("  hirsel explain {rule}");
-        }
-    }
-    Ok(())
-}
-
 const SCAFFOLD_GITIGNORE: &str = "program\n.hirsel-debug/\n";
 
 // A gated document: see docs/gated-documents.txt.
@@ -486,6 +362,78 @@ fn print_scaffold_summary(directory: &str, template: Scaffold) {
         println!("  hirsel check");
         println!("  hirsel run");
         println!("  hirsel test");
+    }
+}
+
+pub(crate) fn run_explain(
+    topic: Option<&str>,
+    shape: Option<&str>,
+    list: bool,
+    json: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    use std::process::Stdio;
+
+    #[cfg(test)]
+    let (keep, mut command) = {
+        let mut path =
+            PathBuf::from(std::env::var_os("HIRSEL_EXPLAIN_HELPER").expect("the explain helper"));
+        if path.is_dir() {
+            path = path.join("explain");
+        }
+        (None::<std::fs::File>, std::process::Command::new(path))
+    };
+    #[cfg(not(test))]
+    let (keep, mut command) = {
+        let helper = crate::installed_helper(
+            &crate::toolchain::require_installation(
+                &hirsel_host_tools::compiler_executable()?,
+                "explain",
+                "",
+            )?,
+            "explain",
+            "explain helper",
+        )?;
+        let command = helper.command();
+        (helper.file, command)
+    };
+
+    let version = hirsel_pkg::installed::running_version()?;
+    let git_ref = if version.is_local() {
+        "main".to_owned()
+    } else {
+        format!("v{version}")
+    };
+    let flag = |set: bool| if set { "1" } else { "0" };
+    command
+        .args([
+            git_ref.as_str(),
+            flag(list),
+            flag(json),
+            flag(topic.is_some()),
+            topic.unwrap_or(""),
+            flag(shape.is_some()),
+            shape.unwrap_or(""),
+        ])
+        .stdin(Stdio::null());
+    let output = command.output()?;
+    drop(keep);
+    match output.status.code() {
+        Some(code @ (0 | 2)) => {
+            if !output.stdout.is_empty() {
+                hirsel_guard::output::stdout()
+                    .lock()
+                    .write_all(&output.stdout)?;
+            }
+            if !output.stderr.is_empty() {
+                io::stderr().write_all(&output.stderr)?;
+            }
+            Ok(code)
+        }
+        _ => Err(format!(
+            "explain helper failed ({})",
+            hirsel_launch::outcome_text(output.status)
+        )
+        .into()),
     }
 }
 

@@ -506,13 +506,13 @@ pub(super) fn run(
                 ExplainOption::ExplainShape(shape) => Some(shape.as_str()),
                 _ => None,
             });
-            crate::cli_tools::explain(
+            let status = crate::cli_tools::run_explain(
                 request.positional.as_deref(),
                 shape,
                 request.options.contains(&ExplainOption::ListRules),
                 request.options.contains(&ExplainOption::Json),
             )?;
-            conclude(Outcome::Exit(0))
+            conclude(Outcome::Exit(status))
         }
         Invocation::Search(request) => conclude(Outcome::Exit(crate::search::run(request))),
         Invocation::Info(request) => conclude(Outcome::Exit(crate::info::run(compiler, request))),

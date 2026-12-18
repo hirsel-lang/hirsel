@@ -142,10 +142,10 @@ class HostProduct(unittest.TestCase):
                     write(alias=alias)
                     with self.assertRaisesRegex(ValueError, 'overlapping host assembly'):
                         targets(release, 'v1.0.0', 'a' * 40, target)
-                # fleet_sim, fleet_dev, prof and prof-image: the CLI starts them from the installation.
+                # fleet_sim, fleet_dev, prof, prof-image and explain: the CLI starts them from the installation.
                 for path in (pack, kit_file, 'libexec/hirsel/fleet_link', 'libexec/hirsel/fleet_redeem', 'libexec/hirsel/certs_host',
                              'libexec/hirsel/fleet_sim', 'libexec/hirsel/fleet_dev', 'libexec/hirsel/prof',
-                             'libexec/hirsel/prof-image'):
+                             'libexec/hirsel/prof-image', 'libexec/hirsel/explain'):
                     write(excluded=(path,))
                     with self.assertRaisesRegex(ValueError, 'missing'):
                         targets(release, 'v1.0.0', 'a' * 40, target)

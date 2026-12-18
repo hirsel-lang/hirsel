@@ -28,12 +28,21 @@ pub fn request_command_at(
         ])
         .env("REQUEST_CHILD_ARGS", serde_json::to_string(args).unwrap())
         .current_dir(directory);
-    // A `hirsel prof` request hands its job to the profiler an installation
-    // ships; the test gives the child its built profiler instead.
-    for key in ["HIRSEL_PROF_HELPER", "HIRSEL_PROF_IMAGE_HELPER"] {
-        if let Some(profiler) = std::env::var_os(key) {
-            let profiler = crate::workspace().join(profiler).canonicalize().unwrap();
-            command.env(key, profiler);
+    // A `hirsel prof` or `hirsel explain` request hands its job to the helper an
+    // installation ships; the test gives the child its built helper instead.
+    for (key, binary) in [
+        ("HIRSEL_PROF_HELPER", None),
+        ("HIRSEL_PROF_IMAGE_HELPER", Some("prof-image")),
+        ("HIRSEL_EXPLAIN_HELPER", Some("explain")),
+    ] {
+        if let Some(helper) = std::env::var_os(key) {
+            let mut path = crate::workspace().join(helper);
+            if let Some(name) = binary
+                && path.is_dir()
+            {
+                path = path.join(name);
+            }
+            command.env(key, path.canonicalize().unwrap());
         }
     }
     command

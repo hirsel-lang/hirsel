@@ -51,6 +51,7 @@ Code Hirsel adapts into its own sources is listed in [third-party/NOTICES.md](th
 | `libexec/hirsel/prof` | the profiler `hirsel prof` runs, which alone reads and writes SQLite profiles | Hirsel; the Rust standard library; crates linked into `libexec/hirsel/prof`, below |
 | `libexec/hirsel/prof-image` | the Hirsel profile reader `hirsel prof export` runs, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/dev-control` | the Hirsel Direct dev control client | Hirsel |
+| `libexec/hirsel/explain` | the Hirsel rule, guide and library explainer `hirsel explain` runs, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/.hirsel-debug/*.debug` | detached debug information for the platform executables | Hirsel |
 | `libexec/hirsel/darwin-foreign/*` | Hirsel's Darwin foreign archive scripts, input pins and link stubs | Hirsel |
 | `bin/ld.lld` | the linker, a static PIE (tools/native-toolchain/build-static-lld) | native component `static_lld_aarch64`, below |
@@ -3161,6 +3162,10 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
   {
    "contents": "the Hirsel Direct dev control client",
    "path": "libexec/hirsel/dev-control"
+  },
+  {
+   "contents": "the Hirsel rule, guide and library explainer `hirsel explain` runs, linked with the shipped runtime archive",
+   "path": "libexec/hirsel/explain"
   },
   {
    "contents": "detached debug information for the platform executables",

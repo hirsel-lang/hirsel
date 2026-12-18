@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -661,6 +662,64 @@ def main() -> None:
             receipt["diag_data_staged_sha256"] = staged["diag_data_sha256"]
             receipt["explain"] = explain_info
         print(json.dumps(receipt, indent=2))
+
+
+EXPLAIN_CASES = (
+    ("LANG-7",),
+    ("OWN-7", "--shape", "unmarked | mut"),
+    ("OWN-7", "--shape", "view | take"),
+    ("LANG-17", "--shape", "missing_pattern"),
+    ("LANG-11", "--shape", "call.arity"),
+    ("LANG-11", "--shape", "call.shared_type"),
+    ("LANG-11", "--shape", "call.waits"),
+    ("LANG-11", "--shape", "call.parameter_mode"),
+    ("LANG-21", "--shape", "core@1/core/String | u64"),
+    ("--list",),
+    ("index",),
+    ("primer",),
+    ("first-day",),
+    ("cookbook",),
+    ("debug-lines",),
+    ("clock",),
+    ("std.string",),
+    ("Bytes",),
+    ("net",),
+    ("Args",),
+    ("json",),
+    (),
+    ("--list", "LANG-7"),
+    ("--shape", "x", "--list"),
+    ("--shape", "x", "index"),
+    ("LANG4",),
+    ("OWN7",),
+    ("LAN-7",),
+    ("LNAG-7",),
+    ("net.listen",),
+    ("not-a-rule",),
+    ("UNKNOWN-999",),
+)
+
+
+def add_explain_cases(compared):
+    for row in EXPLAIN_CASES:
+        for argv in (("explain", *row), ("explain", *row, "--json"), ("--json", "explain", *row)):
+            compared[argv, b"", False] = None
+
+
+def stage_installed_driver(driver_root, work):
+    """Return an installed `hirsel` driver, adding the built `explain` helper when supplied."""
+    explain_dir = os.environ.get("HIRSEL_EXPLAIN_HELPER")
+    if not explain_dir:
+        return driver_root / "hirsel"
+    staged_install = work / "prepared-install"
+    shutil.copytree(driver_root, staged_install, symlinks=True)
+    helper_src = Path(explain_dir).resolve()
+    if helper_src.is_dir():
+        helper_src = helper_src / "explain"
+    libexec = staged_install / "libexec/hirsel"
+    libexec.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(helper_src, libexec / "explain")
+    return staged_install / "hirsel"
 
 
 if __name__ == "__main__":

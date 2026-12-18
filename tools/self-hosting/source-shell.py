@@ -972,7 +972,7 @@ def run():
     with tempfile.TemporaryDirectory() as work:
         work = Path(work).resolve()
         compiler = build_compiler(work)
-        driver = Path(os.environ["HIRSEL_PREPARED_INSTALL"]).resolve() / "hirsel"
+        driver = cli_args_differential.stage_installed_driver(Path(os.environ["HIRSEL_PREPARED_INSTALL"]).resolve(), work)
         worker_reference(driver, work)
         workers = worker_units(work, Path.cwd())
         kit = registered_shell(work)

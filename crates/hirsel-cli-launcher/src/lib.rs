@@ -226,8 +226,7 @@ pub(crate) mod fleet_settings {
     }
 }
 
-// Both replay and compiler requests use this pinned program. Only a
-// successful library lookup returns a record. All misses return a message.
+// Definition-miss suggestions use this pinned program. All misses return a message.
 fn suggestion(facts: Vec<u8>) -> io::Result<Vec<u8>> {
     let bytes = hirsel_core_eval::validate::run_program(
         "hirsel.suggestions.v1",
@@ -265,25 +264,6 @@ pub fn definition_refusal(
     request()
         .err()
         .unwrap_or_else(|| io::Error::other("expected definition refusal"))
-}
-
-pub fn library_guidance<'a>(
-    name: &str,
-    rules: impl Iterator<Item = &'a str>,
-) -> io::Result<(String, Vec<String>, Option<String>)> {
-    let modules =
-        |sources: &[hirsel_bundled::LibrarySource]| sources.iter().map(|s| s.1).collect::<Vec<_>>();
-    let mut facts = encoding::encode_fixed(&(
-        1u8,
-        name,
-        name.to_lowercase(),
-        modules(hirsel_bundled::SOURCES),
-        modules(hirsel_bundled::STD_SOURCES),
-    ))?;
-    for id in rules {
-        encoding::write_fixed_vec(&mut facts, &(id, id.to_lowercase()))?;
-    }
-    encoding::read_fixed(&suggestion(facts)?[1..])
 }
 
 pub mod sizing {

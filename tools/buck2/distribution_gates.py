@@ -304,6 +304,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                             script="tools/tests/direct_dev_kit.py", data=[], needs_llvm=False,
                             files_env=dict(shell_files, HIRSEL_DIRECT_KIT="//:hirsel-cli-launcher-example-direct-kit")))
     shell_files.update(HIRSEL_PREPARED_INSTALL="//:hirsel-repro",
+                       HIRSEL_EXPLAIN_HELPER="//:toolchain-helpers[explain]",
                        HIRSEL_DIRECT_KIT="//:hirsel-cli-launcher-example-direct-kit")
     out.append("\n" + call("hirsel_script_test", name="direct-source-shell",
                             script="tools/self-hosting/source-shell.py", needs_llvm=False, files_env=shell_files,
@@ -389,8 +390,17 @@ def distribution_gates(out, call, Raw, reads, slots):
     helper_patterns.extend(f"core/programs/{package}/**/{file}" for package in sorted(helper_packages)
                            for file in ("*.hirsel", "hirsel.hcfg"))
     helper_patterns.extend(f"core/{helper['source_package']}/{file}" for helper in helpers
-                           if 'source_package' in helper for file in ("*.hirsel", "hirsel.hcfg", "hirsel.lock"))
+                           if 'source_package' in helper and helper['source_package'] != 'hosts/explain'
+                           for file in ("*.hirsel", "hirsel.hcfg", "hirsel.lock"))
     platform_sources = Raw(f'glob({helper_patterns!r}, exclude = ["core/core/tests/**", "core/std/tests/**"])')
+    explain_patterns = [
+        "core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg",
+        "core/hosts/explain/*.hirsel", "core/hosts/explain/hirsel.hcfg", "core/hosts/explain/hirsel.lock",
+        "compiler/hirsel-core-diag/*.hirsel", "compiler/hirsel-core-diag/hirsel.hcfg",
+        "core/front/cases/**/*.hirsel", "docs/spec/*.md",
+        "docs/index.md", "docs/PRIMER.md", "docs/FIRST-DAY.md", "docs/COOKBOOK.md",
+    ]
+    explain_sources = Raw(f'glob({explain_patterns!r}, exclude = ["core/core/tests/**", "core/std/tests/**"])')
     retain_patterns = ["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"] + [
         f"core/programs/{package}/**/*.{ext}"
         for package in ("claim_rule", "platform", "runner", "store") for ext in ("hirsel", "hcfg")
@@ -466,7 +476,8 @@ def distribution_gates(out, call, Raw, reads, slots):
         out.append("\n" + call("hirsel_toolchain_helpers", name=helpers, base=f"//:{name}-base",
                                 distribution=name.endswith("-dist"),
                                 toolchain_packages="//:toolchain-packages",
-                                platform_sources=platform_sources))
+                                platform_sources=platform_sources,
+                                explain_sources=explain_sources))
         out.append("\n" + call("hirsel_toolchain_bundle", name=name, base=f"//:{name}-base",
                                 helpers=f"//:{helpers}",
                                 pack_host="//:hirsel-cli-bin-hirsel-pack-host",

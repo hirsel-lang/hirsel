@@ -77,7 +77,10 @@ TEST_FILES_ENV = {
         "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
     },
     "hirsel-cli-test-native_roots": {"HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel"},
-    "hirsel-cli-test-cli_dx": {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
+    "hirsel-cli-test-cli_dx": {
+        "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
+        "HIRSEL_EXPLAIN_HELPER": "//:toolchain-helpers[explain]",
+    },
     "hirsel-cli-package-unittest": {
         "HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
@@ -96,6 +99,7 @@ TEST_FILES_ENV = {
         "HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
         "HIRSEL_TEST_SUPERVISOR": "//:toolchain-helpers[supervisor]",
         "HIRSEL_PLACE_TEST_HOST": "//:toolchain-helpers[platform_main]",
+        "HIRSEL_EXPLAIN_HELPER": "//:toolchain-helpers[explain]",
         "HIRSEL_PACK_HOST_TEST_HELPER": "//:hirsel-cli-bin-hirsel-pack-host",
     },
     "hirsel-cli-operator-unittest": {
@@ -111,6 +115,7 @@ TEST_FILES_ENV = {
         "HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
         "HIRSEL_TEST_SUPERVISOR": "//:toolchain-helpers[supervisor]",
         "HIRSEL_PLACE_TEST_HOST": "//:toolchain-helpers[platform_main]",
+        "HIRSEL_EXPLAIN_HELPER": "//:toolchain-helpers[explain]",
         "HIRSEL_PACK_HOST_TEST_HELPER": "//:hirsel-cli-bin-hirsel-pack-host",
         "HIRSEL_FLEET_TEST_CONTROL": "//:toolchain-helpers[fleet_control]",
         "HIRSEL_FLEET_TEST_JANITOR": "//:toolchain-helpers[fleet_janitor]",

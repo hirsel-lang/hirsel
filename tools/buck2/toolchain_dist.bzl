@@ -714,28 +714,27 @@ def hirsel_toolchain_base(fault_test = False, **kwargs):
 INSTALLED_SH = 'mkdir -p "$root"; tar -m -C "$root" -xf "$base"; cp "$packages"/*.hpkg "$root/core-packages/"'
 
 def _toolchain_helpers_impl(ctx):
-    # The host programs product.hcfg names, each built by the installed host
-    # compiler in its own action: <helper>/<helper> and the debug file the
-    # installer binds to the shipped image. They are host programs of the host installation,
-    # so every bundle takes the same ones. Buck2 empties an action's scratch only
-    # before that action runs again, so each helper deletes its own (about 2 GB: the
-    # unpacked base and the compiler's cache) or a local build keeps all of them.
+    # Host programs named in product.hcfg, each built by the installed host compiler into
+    # <helper>/<helper> + debug file. Buck2 only empties an action's scratch before rerunning
+    # it, so each action deletes its own (~2 GB unpacked base + cache) after building.
     platform_sources = _program_sources(ctx, "platform-sources", ctx.attrs.platform_sources)
+    explain_sources = ctx.actions.symlinked_dir("explain-sources", {s.short_path: s for s in ctx.attrs.explain_sources}) if ctx.attrs.explain_sources else None
     target = [ctx.attrs.target] if ctx.attrs.target else []
     views = {}
     for helper, embedded in BUILT_HELPERS.items():
         # The embedded platform host has no separate debug file in the bundle.
         install = ["--install-elf"] if ctx.attrs.distribution and not embedded else []
         output = ctx.actions.declare_output("helpers/" + helper, dir = True)
+        helper_sources = cmd_args(explain_sources, format = "{}/core/programs/platform") if helper == "explain" and explain_sources else cmd_args(platform_sources, format = "{}/programs/platform")
         ctx.actions.run(
             cmd_args("/bin/sh", "-c", "set -eu; " + SCRATCH_SH +
                      'base="$1"; packages="$2"; root="$scratch/root"; export TMPDIR="$scratch/tmp"; mkdir -p "$TMPDIR"; ' +
                      INSTALLED_SH + '; programs="$3"; product="$4"; sources="$5"; name="$6"; out="$7"; shift 7; ' +
-                     'python3 "$programs" helper "$product" "$root" "$sources/programs/platform" "$TMPDIR" "$name" "$out" "$@"; ' +
+                     'python3 "$programs" helper "$product" "$root" "$sources" "$TMPDIR" "$name" "$out" "$@"; ' +
                      'rm -rf "$scratch"', "sh",
                      ctx.attrs.base[DefaultInfo].default_outputs[0],
                      ctx.attrs.toolchain_packages[DefaultInfo].default_outputs[0],
-                     ctx.attrs._programs, ctx.attrs._product, platform_sources, helper, output.as_output(), install, target,
+                     ctx.attrs._programs, ctx.attrs._product, helper_sources, helper, output.as_output(), install, target,
                      hidden = [ctx.attrs._hcfg] + ctx.attrs._hcfg_lib),
             env = _product_env(ctx),
             category = "toolchain_helper",
@@ -752,6 +751,7 @@ _toolchain_helpers = rule(
         "toolchain_packages": attrs.one_of(attrs.configured_dep(), attrs.dep()),
         "target": attrs.option(attrs.string(), default = None),
         "platform_sources": attrs.list(attrs.source()),
+        "explain_sources": attrs.list(attrs.source(), default = []),
         "distribution": attrs.bool(),
         "_product": attrs.source(default = "root//tools/toolchain-dist:product.hcfg"),
         "_hcfg": attrs.source(default = "root//tools/toolchain-dist:hcfg.py"),
@@ -761,8 +761,7 @@ _toolchain_helpers = rule(
 )
 
 def hirsel_toolchain_helpers(base, toolchain_packages, **kwargs):
-    _product_rule(_toolchain_helpers, "toolchain_helper", base = _arm_cross_dep(base),
-                  toolchain_packages = _arm_cross_dep(toolchain_packages),
+    _product_rule(_toolchain_helpers, "toolchain_helper", base = _arm_cross_dep(base), toolchain_packages = _arm_cross_dep(toolchain_packages),
                   target = _arm_cross_value("aarch64-unknown-linux-gnu"), **kwargs)
 
 def _toolchain_images_impl(ctx):

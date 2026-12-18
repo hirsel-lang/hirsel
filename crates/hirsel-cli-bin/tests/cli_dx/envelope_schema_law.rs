@@ -1,4 +1,4 @@
-use super::{hirsel_bin, stderr, stdout};
+use super::{hirsel_bin, installed_explain_bin, stderr, stdout};
 use hirsel_envelope::{Envelope, SCHEMA_VERSION};
 use serde_json::Value;
 use std::path::Path;
@@ -825,6 +825,18 @@ fn s4_finite_commands_envelope_schema_law() {
     assert_eq!(vendor_info["result"]["schema"], 1);
     assert_eq!(vendor_info["result"]["skip"], "no-lock");
 
+    let explain_install = tempfile::tempdir().unwrap();
+    let explain_compiler = installed_explain_bin(explain_install.path());
+    let run_explain = |args: &[&str]| {
+        Command::new(&explain_compiler)
+            .current_dir(&pkg)
+            .env("XDG_RUNTIME_DIR", pkg.join(".xdg-run"))
+            .env("XDG_CACHE_HOME", pkg.join(".xdg-cache"))
+            .env("XDG_CONFIG_HOME", pkg.join(".xdg-config"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
     for args in [
         &["explain", "LANG-7", "--json"][..],
         &["explain", "--list", "--json"],
@@ -832,11 +844,11 @@ fn s4_finite_commands_envelope_schema_law() {
         &["explain", "primer", "--json"],
         &["explain", "json", "--json"],
     ] {
-        let doc = assert_envelope_law(&run_isolated(&pkg, args), 0, "explain");
+        let doc = assert_envelope_law(&run_explain(args), 0, "explain");
         assert_eq!(doc["contract"], "read");
     }
     let explain_bad = assert_envelope_law(
-        &run_isolated(&pkg, &["explain", "UNKNOWN-999", "--json"]),
+        &run_explain(&["explain", "UNKNOWN-999", "--json"]),
         2,
         "explain",
     );

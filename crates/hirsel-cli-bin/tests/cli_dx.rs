@@ -589,11 +589,42 @@ fn hirsel_inspect_std_module_json_and_filter_return_docs_and_examples() {
     assert_eq!(stdout(&inside), text);
 }
 
+fn installed_explain_bin(prefix: &Path) -> PathBuf {
+    let compiler = prefix.join("hirsel");
+    std::fs::copy(hirsel_bin(), &compiler).unwrap();
+    write_registration(
+        &prefix.join("hirsel-core-toolchain.json"),
+        serde_json::json!([]),
+        serde_json::json!({}),
+    );
+    let helper = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(std::env::var_os("HIRSEL_EXPLAIN_HELPER").expect("explain helper"));
+    let helper = if helper.is_dir() {
+        helper.join("explain")
+    } else {
+        helper
+    };
+    let libexec = prefix.join("libexec/hirsel");
+    std::fs::create_dir_all(&libexec).unwrap();
+    std::fs::copy(helper.canonicalize().unwrap(), libexec.join("explain")).unwrap();
+    compiler
+}
+
 #[test]
 fn hirsel_explain_module_hint_and_rule_canonical_url() {
+    let install = tempfile::tempdir().unwrap();
+    let compiler = installed_explain_bin(install.path());
     let work = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(&compiler)
+            .current_dir(work.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
 
-    let json_mod = run_in(work.path(), &["explain", "json"]);
+    let json_mod = run(&["explain", "json"]);
     assert!(json_mod.status.success(), "stderr:\n{}", stderr(&json_mod));
     let text = stdout(&json_mod);
     assert!(
@@ -601,7 +632,7 @@ fn hirsel_explain_module_hint_and_rule_canonical_url() {
         "{text}"
     );
 
-    let json_mod_structured = run_in(work.path(), &["explain", "json", "--json"]);
+    let json_mod_structured = run(&["explain", "json", "--json"]);
     assert!(
         json_mod_structured.status.success(),
         "stderr:\n{}",
@@ -615,7 +646,7 @@ fn hirsel_explain_module_hint_and_rule_canonical_url() {
         serde_json::json!(["hirsel inspect --std --module json --interface"])
     );
 
-    let rule_out = run_in(work.path(), &["explain", "LANG-7"]);
+    let rule_out = run(&["explain", "LANG-7"]);
     assert!(rule_out.status.success(), "stderr:\n{}", stderr(&rule_out));
     let rule_text = stdout(&rule_out);
     assert!(rule_text.contains("docs/spec/"), "{rule_text}");
@@ -851,6 +882,8 @@ fn write_registration(path: &Path, runtimes: Value, links: Value) {
 fn a_full_nonblocking_stdout_waits_for_its_reader() {
     use std::io::Read;
     use std::os::fd::AsRawFd;
+    let install = tempfile::tempdir().unwrap();
+    let compiler = installed_explain_bin(install.path());
     let (mut read, write) = std::io::pipe().unwrap();
     let fd = write.as_raw_fd();
     // SAFETY: `fd` is open; the flag sits on the pipe the child inherits.
@@ -858,7 +891,7 @@ fn a_full_nonblocking_stdout_waits_for_its_reader() {
         let flags = libc::fcntl(fd, libc::F_GETFL);
         assert_eq!(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
     }
-    let mut child = Command::new(hirsel_bin())
+    let mut child = Command::new(&compiler)
         .args(["explain", "--list", "--json"])
         .stdout(write)
         .stderr(std::process::Stdio::piped())
@@ -885,7 +918,7 @@ fn a_full_nonblocking_stdout_waits_for_its_reader() {
     assert!(report.len() > 65_536, "{}", report.len());
     let envelope: Value = serde_json::from_slice(&report).unwrap();
     let rules = &envelope["result"];
-    let listed = Command::new(hirsel_bin())
+    let listed = Command::new(&compiler)
         .args(["explain", "--list"])
         .output()
         .unwrap();

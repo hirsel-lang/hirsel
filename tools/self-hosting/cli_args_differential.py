@@ -9,7 +9,7 @@ import tempfile
 import threading
 
 from bootstrap import BWRAP, package_units
-from diag_catalogue import build_generator, diag_units, run_generator
+from diag_catalogue import add_explain_cases, build_generator, diag_units, run_generator, stage_installed_driver
 import lock_witness
 import place_starter
 import place_starter_laws
@@ -400,6 +400,7 @@ def plan(commands):
                 compared[key] = None
             if match == "refuse":
                 refusals.add(key)
+    add_explain_cases(compared)
     if both := compared.keys() & unserved.keys():
         raise SystemExit(f"requests both compared and unserved: {sorted(both)[:5]}")
     return {**compared, **unserved}, refusals

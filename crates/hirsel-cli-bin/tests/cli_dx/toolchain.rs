@@ -386,6 +386,101 @@ fn toolchain_diagnostics_corpus() {
     let control = Command::new(&helper).output().unwrap();
     assert!(control.status.success(), "{}", stderr(&control));
     assert!(swap_canary.exists(), "swap control did not create canary");
+
+    // Managed-generation explain helper: missing, changed, wrong-target and verified fd exec.
+    let explain_src =
+        workspace.join(std::env::var_os("HIRSEL_EXPLAIN_HELPER").expect("explain helper"));
+    let explain_src = if explain_src.is_dir() {
+        explain_src.join("explain")
+    } else {
+        explain_src
+    };
+    let explain_recorded = fs::read(explain_src.canonicalize().unwrap()).unwrap();
+    let explain_helper = libexec.join("explain");
+    let explain_canary = prefix.join("explain-ran");
+    let place_explain = |image: &[u8]| {
+        let _ = fs::remove_file(&explain_helper);
+        fs::write(&explain_helper, image).unwrap();
+        fs::set_permissions(&explain_helper, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let explain_inventory = serde_json::to_vec(&json!([{
+        "path": "libexec/hirsel/explain", "kind": "file", "executable": 0o100,
+        "sha256": hirsel_distribution::Digest::of(&explain_recorded),
+    }]))
+    .unwrap();
+    fs::write(
+        state.join("inventories").join(format!("{digest}.json")),
+        &explain_inventory,
+    )
+    .unwrap();
+    let history = state.join(format!("generation-{key}.json"));
+    fs::remove_file(&history).unwrap();
+    write(
+        history,
+        json!({
+            "tag": tag, "archive": digest, "record": "32".repeat(32),
+            "inventory": hirsel_distribution::Digest::of(&explain_inventory), "compiler_leases": true,
+        }),
+    );
+    let explain_changed = format!("#!/bin/sh\ntouch '{}'\n", explain_canary.display());
+    place_explain(explain_changed.as_bytes());
+    refuse(
+        &installed,
+        &["explain", "LANG-7"],
+        "explain helper: helper explain differs from its generation inventory".into(),
+    );
+    fs::remove_file(&explain_helper).unwrap();
+    refuse(
+        &installed,
+        &["explain", "LANG-7"],
+        "explain helper: helper explain is missing from its generation".into(),
+    );
+    place_explain(&explain_recorded);
+    let receipt_path = generation.join("install-receipt.json");
+    let saved_receipt = fs::read(&receipt_path).unwrap();
+    let (other_target, wrong_machine) = match hirsel_core_driver::host::HOST_TARGET.arch() {
+        hirsel_core_layout::Arch::Aarch64 => ("x86_64-unknown-linux-gnu", [0x3e, 0x00]),
+        hirsel_core_layout::Arch::X86_64 => ("aarch64-unknown-linux-gnu", [0xb7, 0x00]),
+    };
+    let mut wrong_receipt: serde_json::Value = serde_json::from_slice(&saved_receipt).unwrap();
+    wrong_receipt["target"] = json!(other_target);
+    fs::write(&receipt_path, serde_json::to_vec(&wrong_receipt).unwrap()).unwrap();
+    let wrong_target_out = Command::new(&installed)
+        .current_dir(&app)
+        .args(["explain", "LANG-7"])
+        .output()
+        .unwrap();
+    assert_eq!(wrong_target_out.status.code(), Some(1));
+    assert!(
+        stderr(&wrong_target_out)
+            .contains("installer receipt does not bind this installation, generation and host"),
+        "{}",
+        stderr(&wrong_target_out)
+    );
+    fs::write(&receipt_path, &saved_receipt).unwrap();
+    // An executable built for another target (aarch64 ELF header) is also refused by digest before exec.
+    let mut wrong_arch = vec![0u8; 64];
+    wrong_arch[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    wrong_arch[18..20].copy_from_slice(&wrong_machine);
+    place_explain(&wrong_arch);
+    refuse(
+        &installed,
+        &["explain", "LANG-7"],
+        "explain helper: helper explain differs from its generation inventory".into(),
+    );
+    place_explain(&explain_recorded);
+    assert!(!explain_canary.exists(), "a refused explain helper ran");
+    let explain_ok = Command::new(&installed)
+        .current_dir(&app)
+        .args(["explain", "LANG-7"])
+        .output()
+        .unwrap();
+    assert!(explain_ok.status.success(), "{}", stderr(&explain_ok));
+    assert!(
+        String::from_utf8_lossy(&explain_ok.stdout).starts_with("LANG-7: Names\n"),
+        "{}",
+        String::from_utf8_lossy(&explain_ok.stdout)
+    );
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
