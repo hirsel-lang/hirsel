@@ -122,9 +122,10 @@ def build_b1(paths, control):
     return binaries, source
 
 
-def build_services(paths, with_allocations):
+def build_services(paths, with_allocations, control):
+    crate = stage(control, "axum", paths / "rust-axum")
     tools = buck("release", (COMPILER, RUNTIME))
-    axum = cargo(HERE / "rust", ("http-service-axum",))["http-service-axum"]
+    axum = cargo(crate, ("http-service-axum",))["http-service-axum"]
     shutil.copy2(axum, paths / "axum")
     for package, binary in (("server", "go"), ("load", "load")):
         run([CAPPED, "go", "build", "-mod=readonly", "-o", paths / binary, f"./{package}"],
@@ -134,7 +135,7 @@ def build_services(paths, with_allocations):
     native(tools, paths, paths / "hirsel", "bench@1/service/main", document, service=True)
     if with_allocations:
         flags = link_flags(paths)
-        axum = cargo(HERE / "rust", ("http-service-axum",), link=flags)["http-service-axum"]
+        axum = cargo(crate, ("http-service-axum",), link=flags)["http-service-axum"]
         shutil.copy2(axum, paths / "axum-allocations")
         run([CAPPED, "go", "build", "-mod=readonly", "-o", paths / "go-allocations",
              *go_link_flags(flags), "./server"],

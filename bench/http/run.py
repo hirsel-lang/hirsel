@@ -34,8 +34,8 @@ def main():
     parser.add_argument("--rust-control", type=Path,
                         help="offline extraction root of the frozen Rust peers (README.md)")
     args = parser.parse_args()
-    if args.stage in ("all", "b1") and not args.check and not args.rust_control:
-        parser.error("B1 builds the frozen Rust peers from --rust-control")
+    if not args.plan and not args.rust_control:
+        parser.error("B1 and the services build the frozen Rust peers from --rust-control")
     if args.check and args.stage == "b1":
         parser.error("--check probes the service routes")
     if (args.knee_only or args.shared_timing_locks) and (args.stage != "services" or args.check):
@@ -78,7 +78,7 @@ def main():
             commands = [part for name, path in binaries.items() for part in (f"--{name}", path)]
             measure("compare_b1.py", "--source", source, *commands)
         if args.stage in ("all", "services"):
-            build_services(artifacts, with_allocations=not (args.knee_only or args.bulk))
+            build_services(artifacts, not (args.knee_only or args.bulk), args.rust_control.resolve())
             options = ["--check"] if args.check else ["--soak-seconds", "0"] if args.knee_only else []
             if args.replay:
                 options += ["--replay", args.replay.resolve()]

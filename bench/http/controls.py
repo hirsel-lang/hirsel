@@ -20,6 +20,11 @@ CRATES = {
         "tokio/Cargo.toml": "d99cda96ac6f7ed654c1ff96f8a3a1ebc2c0ebd8ffd3fbac4d3227ea2bc84e44",
         "tokio/src/main.rs": "a48006f84454e6ed9cd41322926095bc50666833bc66d638b830bb55d2da422c",
     }),
+    "axum": ("bench/http/rust", {
+        "Cargo.toml": "a99eb218aea0e5502f6beeeec184b0b9b47b44bf6589368ebb83871a4d41f422",
+        "Cargo.lock": "1f098a084296ce6f2c97f0d650f933a506c0a5662a20514f4b076b70f8d62929",
+        "src/main.rs": "955327b494c2712d70a7b5c6f7e61e9357ac6d251d322b1ac8ac3452a886e006",
+    }),
 }
 
 
