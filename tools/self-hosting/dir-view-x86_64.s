@@ -382,6 +382,114 @@ dir_view_create_executable:
     ret
 .size dir_view_create_executable, .-dir_view_create_executable
 
+# Internal: copy one component rdi[0..rsi) to rdx with a NUL terminator.
+# CF=1 when it is empty, over 1023 bytes, ".", "..", or holds NUL or '/'.
+# Clobbers rax, rcx, rdi, rdx.
+dv_component:
+    test rsi, rsi
+    jz .Ldv_cm_fail
+    cmp rsi, 1023
+    ja .Ldv_cm_fail
+    cmp rsi, 2
+    ja .Ldv_cm_copy_init
+    cmp BYTE PTR [rdi], 46
+    jne .Ldv_cm_copy_init
+    cmp rsi, 1
+    je .Ldv_cm_fail
+    cmp BYTE PTR [rdi + 1], 46
+    je .Ldv_cm_fail
+.Ldv_cm_copy_init:
+    mov rcx, rsi
+.Ldv_cm_copy:
+    movzx eax, BYTE PTR [rdi]
+    test eax, eax
+    jz .Ldv_cm_fail
+    cmp eax, 47
+    je .Ldv_cm_fail
+    mov [rdx], al
+    add rdi, 1
+    add rdx, 1
+    sub rcx, 1
+    jnz .Ldv_cm_copy
+    mov BYTE PTR [rdx], 0
+    clc
+    ret
+.Ldv_cm_fail:
+    stc
+    ret
+
+# dir_view_replace_executable(dir: rdi, from_ptr: rsi, from_len: rdx, to_ptr: rcx, to_len: r8) -> rax
+# Renames `from` over `to` in one directory. `from` must be a regular 0700 file,
+# the only kind dir_view_create_executable leaves behind; symlinks are not followed.
+.globl dir_view_replace_executable
+.hidden dir_view_replace_executable
+.type dir_view_replace_executable,@function
+dir_view_replace_executable:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 2200                # 1024 from + 1024 to + 144 stat + pad (aligned)
+    mov r12, rsi                 # from_ptr
+    mov r13, rdx                 # from_len
+    mov r14, rcx                 # to_ptr
+    mov r15, r8                  # to_len
+    call dv_resolve
+    jc .Ldv_rx_denied
+    test r10, r10                # must be writable
+    jnz .Ldv_rx_denied
+    test r11d, 4                 # must hold create_executable (bit 2)
+    jz .Ldv_rx_denied
+    mov ebx, eax                 # dir fd
+    mov rdi, r12
+    mov rsi, r13
+    mov rdx, rsp
+    call dv_component
+    jc .Ldv_rx_denied
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rsp + 1024]
+    call dv_component
+    jc .Ldv_rx_denied
+    # newfstatat(fd, from, &st, AT_SYMLINK_NOFOLLOW) and require S_IFREG | 0700
+    mov edi, ebx
+    mov rsi, rsp
+    lea rdx, [rsp + 2048]
+    mov r10d, 0x100
+    mov eax, 262
+    syscall
+    test rax, rax
+    js .Ldv_rx_ret
+    mov eax, DWORD PTR [rsp + 2048 + 24]
+    and eax, DV_MODE_MASK
+    cmp eax, DV_MODE_REG_0700
+    jne .Ldv_rx_denied
+    # renameat2(fd, from, fd, to, 0)
+    mov edi, ebx
+    mov rsi, rsp
+    mov edx, ebx
+    lea r10, [rsp + 1024]
+    xor r8d, r8d
+    mov eax, 316
+    syscall
+    jmp .Ldv_rx_ret
+.Ldv_rx_denied:
+    mov rax, -13
+.Ldv_rx_ret:
+    add rsp, 2200
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    xor edx, edx
+    ret
+.size dir_view_replace_executable, .-dir_view_replace_executable
+
 # dir_view_restrict(dir: rdi, subset: rsi, out_dir: rdx) -> rax
 .globl dir_view_restrict
 .hidden dir_view_restrict

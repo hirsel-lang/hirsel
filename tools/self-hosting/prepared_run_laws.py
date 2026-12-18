@@ -113,6 +113,9 @@ def exercise(work):
     cli_dev_loop.write(workspace, {cli_dev_loop.LIB: files[cli_dev_loop.LIB].replace(b"Number(n: 41)", b"Number(n: 42)")})
     assert invoke("run", "app") == (42, b"", b"")
     assert image.read_bytes() == stale
+    assert invoke("build", "app", "-o", "program") == (0, b"", b"")
+    assert subprocess.run([image], cwd=workspace, env={}).returncode == 42 and image.stat().st_mode & 0o777 == 0o700
+    assert sorted(p.name for p in workspace.iterdir() if p.name.startswith(".program")) == []
     cli_dev_loop.write(workspace, {cli_dev_loop.LIB: files[cli_dev_loop.LIB]})
     prefix = "local/app@1/laws/"
     names = [prefix + n for n in ("fail_answer", "ordinary_error", "pass_answer")]

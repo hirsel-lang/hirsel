@@ -23,6 +23,7 @@ extern i64 dir_view_create_executable(u64 dir, const char *name, u64 len, u64 *o
 extern i64 dir_view_restrict(u64 dir, u64 subset, u64 *out_dir);
 extern i64 dir_view_descend(u64 dir, const char *path, u64 len, u64 *out_dir);
 extern i64 dir_view_open_fd(u64 dir);
+extern i64 dir_view_replace_executable(u64 dir, const char *from, u64 from_len, const char *to, u64 to_len);
 extern i64 (*dir_view_test_fchmod)(int fd);
 
 extern u64 probe_dir_grant(const List *path, u64 ro_bit);
@@ -222,6 +223,29 @@ int main(void) {
     assert(dir_view_create_executable(v_exec, "eperm-mode", 10, &out_f, &written) == -EPERM);
     assert(out_f == 0 && written == 1 && exists("eperm-mode") && (mode_of("eperm-mode") & 0777) == 0600);
     dir_view_test_fchmod = NULL;
+
+    // 12. Replace renames a created 0700 file over an occupied leaf and refuses any other source or view.
+    List old_name = { "old-app", 7, 7 };
+    i64 old_file = probe_dir_open(ordinary, &old_name, 1);
+    assert(old_file > 0);
+    write_all((u64)old_file, (const unsigned char *)"stale", 5);
+    assert(probe_file_close((u64)old_file) == 0);
+    assert(dir_view_create_executable(v_exec, "next-app", 8, &ef, &written) == 0);
+    write_all(ef, app, app_len);
+    assert(probe_file_close(ef) == 0);
+    assert(symlink("next-app", "next-link") == 0);
+    assert(dir_view_replace_executable(v_narrow, "next-app", 8, "old-app", 7) == -EACCES);
+    assert(dir_view_replace_executable(v_exec | DIR_READ_ONLY, "next-app", 8, "old-app", 7) == -EACCES);
+    assert(dir_view_replace_executable(ordinary, "next-app", 8, "old-app", 7) == -EACCES);
+    assert(dir_view_replace_executable(v_exec, "plain-app", 9, "old-app", 7) == -EACCES);
+    assert(dir_view_replace_executable(v_exec, "next-link", 9, "old-app", 7) == -EACCES);
+    assert(dir_view_replace_executable(v_exec, "next-app", 8, "sub/x", 5) == -EACCES);
+    assert(dir_view_replace_executable(v_exec, "..", 2, "old-app", 7) == -EACCES);
+    assert(dir_view_replace_executable(v_exec, "absent", 6, "old-app", 7) == -ENOENT);
+    assert(exists("next-app") && (mode_of("old-app") & 0111) == 0 && (mode_of("plain-app") & 0111) == 0);
+    assert(dir_view_replace_executable(v_exec, "next-app", 8, "old-app", 7) == 0);
+    assert(!exists("next-app") && (mode_of("old-app") & 0177777) == (S_IFREG | 0700));
+    assert(run_file("./old-app") == 41);
 
     printf("dir_view ok: plain=126 built=41 nested=41 created_failed=1\n");
     return 0;

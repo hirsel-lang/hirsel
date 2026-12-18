@@ -55,7 +55,7 @@ def metadata(owner):
 
 def bind(work, obj, sources):
     first, end, size = struct.unpack_from("<3Q", obj)
-    targets = (".Lseal", ".Lissue", ".Ltest", "prepared_time", ".Loutput", ".Lcreate", ".Lrestrict", ".Ldescend")
+    targets = (".Lseal", ".Lissue", ".Ltest", "prepared_time", ".Loutput", ".Lcreate", ".Lrestrict", ".Ldescend", ".Lreplace")
     if not (first and first + 64 * len(targets) == end and end < size < len(obj) - 24):
         raise Refused("invalid launcher slot layout")
     code = obj[24:24 + size]
@@ -91,7 +91,7 @@ def launcher(cache, work):
     # The assembly wrappers below implement exactly these two ordered signatures.
     if (sha256(owner[0][1]).hexdigest(), sha256(owner[1][1]).hexdigest()) != (
         "245c8accaf78b3ecfa7d0d06600217d395c9cfab9e40f7ca9e178d2344a385c7",
-        "4d51c6e7d7e0443bc3d9cee65922fbc5f71be2ac0ed9bd803c379418e939d3cd",
+        "f44364bab39479c8b0eb9e4c7d669eebbc751de19d7ac03427d8797d971ac441",
     ):
         raise Refused("private launcher ABI changed")
     raw = b"".join(source for _, source in owner)

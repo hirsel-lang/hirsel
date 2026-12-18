@@ -115,8 +115,14 @@ _start:
     neg rax
     mov qword ptr [rdi], 1
     mov [rdi + 8], r8
+    cmp rax, 17
+    je .Lcreate_exists
     mov qword ptr [rdi + 16], 4
     mov [rdi + 24], rax
+    xor edx, edx
+    ret
+.Lcreate_exists:
+    mov qword ptr [rdi + 16], 2
     xor edx, edx
     ret
 
@@ -136,6 +142,16 @@ _start:
     mov rdi, rsi
     mov rsi, rax
     call dir_view_restrict
+    jmp .Ldirectory_result
+.Lreplace:
+    push rdi
+    mov r9, rcx
+    mov rdi, rsi
+    mov rsi, [rdx]
+    mov rdx, [rdx + 8]
+    mov rcx, [r9]
+    mov r8, [r9 + 8]
+    call dir_view_replace_executable
 .Ldirectory_result:
     pop rdi
     mov qword ptr [rdi + 16], 0
