@@ -426,3 +426,45 @@ fn recording_and_replay_refuse_before_stack_effects() {
         );
     }
 }
+
+#[test]
+fn host_deploy_refuses_multi_region_intent_before_contact() {
+    use crate::operator_cli::app_fixture::{Member, workspace};
+    let host = MockHost::new();
+    let dir = host.root.join("spread");
+    workspace(
+        &dir,
+        &[Member::plain("seat")],
+        &[
+            "app.host(seat)".into(),
+            r#"app.placement(seat, "fr-par")"#.into(),
+            r#"app.placement(seat, "nl-ams")"#.into(),
+        ],
+    );
+    let release = super::Release {
+        dir,
+        bound: vec![("seat".into(), host.recipe("seat", 0).to_string())],
+    };
+    let (env, result) = std::thread::scope(|scope| {
+        let client = scope.spawn(|| host.deploy_and_wake(&release, &[]));
+        let (mut socket, _) = host.listener.accept().unwrap();
+        assert_eq!(
+            std::io::Read::read(&mut socket, &mut [0]).unwrap(),
+            0,
+            "the deploy contacted the host"
+        );
+        let outcome = client.join().unwrap();
+        host.listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            host.listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        outcome
+    });
+    assert_eq!(
+        env.outcome.effect,
+        crate::operator_cli::finite::Effect::None
+    );
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains("multi-region spread"), "{message}");
+}
