@@ -2438,6 +2438,7 @@
     mov r8, rdx
     shr r8, 8
     and edx, 255
+    xor r9d, r9d
     sub rsp, 16
     .macro cause last, word, size
     cmp edx, \last
@@ -2455,7 +2456,19 @@
     cause 2, 0x6d6954664f74754f, 9    # OutOfTime
     cause 3, 0x73646e756f42, 6        # Bounds
     cause 4, 0x706172776e55, 6        # Unwrap
-    cause 6, 0x6c696146, 4            # Fail and assert
+    cause 5, 0x6c696146, 4            # Fail
+    cmp edx, 6
+    jne .Lother_cause
+    # Fail("assert"). Only the uncaught continuation reads the suffix,
+    # ending at native.ASSERTION + 96 on the writable state page.
+    movabs rax, 0x736122286c696146
+    mov [rsp], rax
+    movabs rax, 0x292274726573
+    mov [rsp+8], rax
+    mov edx, 14
+    mov r9d, 0x3ff800
+    jmp .Lcause_name
+.Lother_cause:
     cause 7, 0x7974696361706143, 8    # Capacity
     cause 8, 0x6e6f697369766944, 8    # Division
     ud2
@@ -2473,10 +2486,21 @@
     sub rdx, rax
     jne .Lcause_write
     test r8, r8
-    je .Lcause_exit
+    je .Lcause_detail
     mov edx, [r8]
     lea rsi, [r8+4]
     xor r8d, r8d
+    test r9, r9
+    je .Lcause_write
+    sub rdx, 1                       # suffix supplies the newline
+    jmp .Lcause_write
+.Lcause_detail:
+    test r9, r9
+    je .Lcause_exit
+    mov rdx, [r9]
+    lea rsi, [r9+96]
+    sub rsi, rdx
+    xor r9d, r9d
     jmp .Lcause_write
 .Lcause_exit:
     mov edi, 101

@@ -94,6 +94,12 @@
 .Luncaught:
     lsr x9, x1, #8
     and x10, x1, #255
+    mov x11, #0
+    cmp x10, #6
+    b.ne .Lcause
+    mov x11, #STATE
+    add x11, x11, #2048             // native.ASSERTION
+.Lcause:
     adr x1, .Lcauses
 1:  ldrb w2, [x1], #1
     subs x10, x10, #1
@@ -111,16 +117,25 @@
     add x1, x1, x0
     subs x2, x2, x0
     b.ne .Lreport
-    cbz x9, .Lfailed
+    cbz x9, .Ldetail
     ldr w2, [x9]
     add x1, x9, #4
     mov x9, #0
+    cbz x11, .Lreport
+    sub x2, x2, #1                  // suffix supplies the newline
+    b .Lreport
+.Ldetail:
+    cbz x11, .Lfailed
+    ldr x2, [x11]
+    add x1, x11, #96
+    sub x1, x1, x2
+    mov x11, #0
     b .Lreport
 .Lfailed:
     mov x0, #101
     b .Lexit
 .Lcauses:
-    .ascii "\010Overflow\011OutOfTime\006Bounds\006Unwrap\004Fail\004Fail\010Capacity\010Division"
+    .ascii "\010Overflow\011OutOfTime\006Bounds\006Unwrap\004Fail\016Fail(\"assert\")\010Capacity\010Division"
     .balign 8, 0
 .Lconfig:
     // The aligned grant byte count, with program and seed flags in bits 0 and 1.
