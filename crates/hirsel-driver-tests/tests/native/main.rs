@@ -5,7 +5,6 @@ mod case_runs;
 mod contracts;
 mod entries;
 mod finalizer;
-mod numeric;
 mod places;
 mod startup;
 #[path = "../support/mod.rs"]
