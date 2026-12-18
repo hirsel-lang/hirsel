@@ -97,7 +97,8 @@ pub fn registry_bytes(
 // Redirects return control to the paid scope. A different origin needs fresh authority.
 pub opaque type Follow: send {
     route: client.Route,
-    count: u64
+    count: u64,
+    goal: Option[Goal]
 }
 
 pub fn destination(f: Follow) -> View[client.Route] in f {
@@ -127,7 +128,7 @@ fn archive_hop(
             }
             let route: client.Route = Archive(client.location(r)?)
             let _ = client.endpoint(route)?
-            return Ok(Redirect(Follow(route: take route, count: hops + 1)))
+            return Ok(Redirect(Follow(route: take route, count: hops + 1, goal: None)))
         },
         _ => {},
     }
@@ -166,7 +167,7 @@ pub type Credential: send =
     | WorkspaceBearer(String, Secret)
     | WorkspaceBasic(String, Secret)
 
-pub type Operation: send =
+type Operation: send =
     Discover
     | ListRefs(git.Capabilities, List[String])
     | Upload(git.Capabilities, String)
@@ -192,7 +193,40 @@ fn git_redirect(r: client.Response, code: u16, hops: u64) -> Result[Follow, clie
     )))
     let _ = client.endpoint(route)
         ?=> |_| Protocol("redirected to \(shown), which is not a Git endpoint")
-    Ok(Follow(route: take route, count: hops + 1))
+    Ok(Follow(route: take route, count: hops + 1, goal: None))
+}
+
+// The credential route compares the original path. Normalizing a URI first
+// could turn an alternate spelling into a credential-bearing request.
+fn binding(url: String) -> Result[(String, u16, String), client.Error] {
+    let endpoint = client.endpoint(Git(clone(url)))?
+    let uri = std.uri.parse(url) ?=> |_| Denied
+    let mut name = string.new()
+    match uri.host {
+        Some(Ip6(_)) => {
+            let ip = std.net.parse_ip(endpoint.name) ?=> |_| Denied
+            std.net.push_ip(mut name, ip)
+        },
+        Some(Name(_)) => {
+            for b in string.as_bytes(endpoint.name) {
+                if !int.is_ascii_alpha(b) && !int.is_ascii_digit(b) && b != 45 && b != 46 {
+                    return Error(Denied)
+                }
+            }
+            name = clone(endpoint.name)
+        },
+        None => return Error(Denied),
+    }
+    let path = string.slice(url, uri.path.start, uri.path.end)
+    if path == ""
+        || std.string.contains(path, "//")
+        || std.string.contains("\(path)/", "/./")
+        || std.string.contains("\(path)/", "/../")
+        || std.string.ends_with(path, "/")
+        || std.string.contains(path, "%") {
+        return Error(Denied)
+    }
+    Ok((take name, endpoint.port, clone(path)))
 }
 
 fn git_request(
@@ -204,7 +238,7 @@ fn git_request(
     match auth {
         Anonymous => {},
         WorkspaceBearer(bound, key) | WorkspaceBasic(bound, key) => {
-            if bound != repository {
+            if binding(bound)? != binding(repository)? {
                 return Error(Denied)
             }
             let prefix: Bytes = match auth {
@@ -266,7 +300,6 @@ fn git_hop(
     hops: u64,
     mut budget: git.Budget,
     deadline_ns: u64,
-    echoed: scoped fn(String) -> bool,
 ) -> Result[Outcome, client.Error] waits {
     let Git(bound) = client.authority(s) else {
         return Error(Denied)
@@ -278,10 +311,12 @@ fn git_hop(
         Anonymous => false,
         _ => true
     }
-    let (take req, take request) = git_request(repository, auth, op)?
-    if let Upload(_, _) = op {
-        git.begin_fetch(mut budget) ?=> Protocol
+    if authenticated {
+        let Discover = op else {
+            return Error(Denied)
+        }
     }
+    let (take req, take request) = git_request(repository, auth, op)?
     let mut r = client.issue(s, req, hops, deadline_ns)
         ?=> |e| git_failure(take e, authenticated, false)
     {
@@ -325,7 +360,7 @@ fn git_hop(
         if size == 0 {
             break
         }
-        let done = git.push(mut parser, mut budget, buf, echoed) ?=> Protocol
+        let done = git.consume(mut parser, mut budget, buf) ?=> Protocol
         received += size
         // At an exact HTTP boundary, consume EOF so the pool can reuse the connection.
         // Never drain an untrusted suffix after a protocol flush.
@@ -343,19 +378,18 @@ fn git_hop(
     Ok(Answer(take answer))
 }
 
-pub fn git_exchange(
+fn git_exchange(
     s: client.Session,
     repository: String,
     auth: Credential,
     op: Operation,
     mut budget: git.Budget,
     deadline_ns: u64,
-    echoed: scoped fn(String) -> bool,
 ) -> Result[Outcome, client.Error] waits {
-    git_hop(s, repository, auth, op, 0, mut budget, deadline_ns, echoed)
+    git_hop(s, repository, auth, op, 0, mut budget, deadline_ns)
 }
 
-pub fn git_follow(
+fn git_follow(
     s: client.Session,
     take prior: Follow,
     mut budget: git.Budget,
@@ -364,16 +398,5 @@ pub fn git_follow(
     let Git(repository) = view prior.route else {
         return Error(Denied)
     }
-    git_hop(
-        s,
-        repository,
-        Anonymous,
-        Discover,
-        prior.count,
-        mut budget,
-        deadline_ns,
-        scoped fn(_: String) -> bool {
-            false
-        },
-    )
+    git_hop(s, repository, Anonymous, Discover, prior.count, mut budget, deadline_ns)
 }

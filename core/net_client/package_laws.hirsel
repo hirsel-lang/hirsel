@@ -151,10 +151,6 @@ fn package_registry_reads_and_refusals(tasks: Tasks) -> Result[(), ()] waits {
     Ok(())
 }
 
-fn no_echo(_: String) -> bool {
-    false
-}
-
 @test
 fn package_git_discovery_and_auth(tasks: Tasks) -> Result[(), ()] waits {
     let (c, _hand) = provide.clock(0, 0)
@@ -175,19 +171,17 @@ fn package_git_discovery_and_auth(tasks: Tasks) -> Result[(), ()] waits {
     let mut budget = git.budget(REPO)
     let token = result.unwrap(secret.seal(b"synthetic", "tls_send(127.0.0.1)"))
     let wrong: Credential = WorkspaceBearer("https://127.0.0.1/other", secret.share(token))
-    let Error(Denied) = git_exchange(s, REPO, wrong, Discover, mut budget, 1000, no_echo) else {
+    let Error(Denied) = git_exchange(s, REPO, wrong, Discover, mut budget, 1000) else {
         fail("credential")
     }
     let Ok(
         Answer(Advertised(caps)),
-    ) = git_exchange(s, REPO, Anonymous, Discover, mut budget, 1000, no_echo) else {
+    ) = git_exchange(s, REPO, Anonymous, Discover, mut budget, 1000) else {
         fail("advertisement")
     }
     assert(caps.format == Sha1 && !caps.announced)
     let auth: Credential = WorkspaceBearer(REPO, take token)
-    let Error(
-        Protocol(why),
-    ) = git_exchange(s, REPO, auth, Discover, mut budget, 1000, no_echo) else {
+    let Error(Protocol(why)) = git_exchange(s, REPO, auth, Discover, mut budget, 1000) else {
         fail("redirect")
     }
     assert(why == "authenticated Git requests do not follow redirects")
@@ -232,13 +226,13 @@ fn package_git_anonymous_redirects(tasks: Tasks) -> Result[(), ()] waits {
     let child = task.spawn(tasks, bytes 262144, (take port, take cases), serve_package)
     let s = result.unwrap(client.open(n, c, tasks, System, Git(REPO), 1))
     let mut budget = git.budget(REPO)
-    let Ok(
-        Moved(take follow),
-    ) = git_exchange(s, REPO, Anonymous, Discover, mut budget, 1000, no_echo) else {
+    let Ok(Moved(take follow)) = git_exchange(s, REPO, Anonymous, Discover, mut budget, 1000) else {
         fail("discovery")
     }
     assert(destination(follow) == Git("https://127.0.0.1:8080/other"))
-    let Error(Denied) = git_follow(s, take follow, mut budget, 1000) else {
+    let Error(
+        Denied,
+    ) = acquire(s, REPO, Anonymous, Probe, Some(take follow), mut budget, 1000) else {
         fail("stale authority")
     }
     let _ = take s
@@ -258,10 +252,22 @@ fn upload_peer(take port: Served[NetOp]) -> Bytes waits {
     )
     list.append(mut reply, payload)
     let mut sent: Bytes = list.with_capacity(8192)
+    let mut connected = false
+    let mut advertised = false
+    let ad = b"000eversion 2\n0012fetch=shallow\n0019object-format=sha256\n0000"
+    let mut discovery = string.into_bytes(
+        "HTTP/1.1 200 OK\r\nContent-Length: \(list.len(ad))\r\n\r\n",
+    )
+    list.append(mut discovery, ad)
     while let Some(take next) = provide.next(mut peer) {
         let mut call = take next
         let answer: NetReply = match provide.net_op(call) {
-            Connect(..) => Socket(1, net.localhost(443)),
+            Connect(..) => {
+                assert(!connected)
+                connected = true
+                Socket(1, net.localhost(443))
+            },
+            Ready(..) => Failed(TimedOut),
             Handshake(..) => verified(mut peer, mut call),
             Send(prefix: n, tail: m, ..) => {
                 provide.payload(call, 1, mut sent)
@@ -269,9 +275,19 @@ fn upload_peer(take port: Served[NetOp]) -> Bytes waits {
                 Count(n + m)
             },
             Recv(..) => {
-                let written = provide.fill(mut peer, mut call, reply)
-                assert(written == list.len(reply))
-                Count(written)
+                if !advertised {
+                    assert(std.list.starts_with(
+                        sent,
+                        b"GET /my.git/info/refs?service=git-upload-pack HTTP/1.1\r\n",
+                    ))
+                    list.clear(mut sent)
+                    advertised = true
+                    Count(provide.fill(mut peer, mut call, discovery))
+                } else {
+                    let written = provide.fill(mut peer, mut call, reply)
+                    assert(written == list.len(reply))
+                    Count(written)
+                }
             },
             Released(..) => Done,
             _ => fail("unexpected operation")
@@ -289,15 +305,24 @@ fn package_git_upload_and_verify(tasks: Tasks) -> Result[(), ()] waits {
     let pool = result.unwrap(client.open(n, c, tasks, System, Git(REPO), 1))
     let mut budget = git.budget(REPO)
     let caps = git.Capabilities(format: Sha256, announced: true, shallow: true)
-    let exchange = git_exchange(
-        pool,
-        REPO,
-        Anonymous,
-        Upload(caps, WANTED),
-        mut budget,
-        1000,
-        no_echo,
-    )
+    let key = result.unwrap(secret.seal(b"pencil", "tls_send(127.0.0.1)"))
+    let auth: Credential = WorkspaceBearer(REPO, take key)
+    for goal in [Select(["HEAD"]), Fetch(WANTED)] {
+        let Error(Denied) = acquire(pool, REPO, auth, goal, None, mut budget, 1000) else {
+            fail("unqualified result")
+        }
+    }
+    let mut spent = git.budget(REPO)
+    for _ in 0u64 .. 256 {
+        result.unwrap(git.begin_fetch(mut spent))
+    }
+    let Error(
+        Protocol(reason),
+    ) = acquire(pool, REPO, Anonymous, Fetch(WANTED), None, mut spent, 1000) else {
+        fail("fetch limit")
+    }
+    assert(reason == "\(REPO) causes more than 256 fetches")
+    let exchange = acquire(pool, REPO, Anonymous, Fetch(WANTED), None, mut budget, 1000)
     let _ = take pool
     let wire = match task.join(take worker) {
         Ok(take data) => take data,
@@ -316,5 +341,23 @@ fn package_git_upload_and_verify(tasks: Tasks) -> Result[(), ()] waits {
     }
     let tree = result.unwrap(git.root(pack, WANTED))
     assert(git.metadata(pack, tree) == Some((Tree, 0)))
+    Ok(())
+}
+
+@test
+fn package_git_binding_authority() -> Result[(), ()] {
+    let canonical = result.unwrap(binding("https://Git.Example:443/a/my.git"))
+    assert(canonical == result.unwrap(binding("https://git.example/a/my.git")))
+    assert(canonical != result.unwrap(binding("https://git.example:444/a/my.git")))
+    assert(canonical != result.unwrap(binding("https://git.example/a/My.git")))
+    assert(
+        result.unwrap(binding("https://[::1]/repo"))
+            == result.unwrap(binding("https://[0:0:0:0:0:0:0:1]:443/repo")),
+    )
+    for path in ["a//b", "a/../b", "./repo", "user/", "a/%61", "a/b?query", "a/b#frag", ""] {
+        let Error(Denied) = binding("https://git.example/\(path)") else {
+            fail("ambiguous path")
+        }
+    }
     Ok(())
 }
