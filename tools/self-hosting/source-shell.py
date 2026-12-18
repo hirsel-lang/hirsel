@@ -468,7 +468,7 @@ def exercise_workers(observe, compare):
     compare("suggestions", b"\0" + fields("a.猫".encode(), b"name") + b"\0"
             + fields("pkg@1/a/猫".encode(), b"item", b"pkg@1/a/b", b"other"))
     compare("package_report", fields(b"fetches", b"conflict") + words(2) + fields(b"a", b"b"))
-    compare("release_partition", b"\x03\x01\x00" + words(20000))
+    observe(b"\x03\x01\x00" + fields(b"20000"), tags(0) + words(16000), "release_partition")
     record = (words(0, 1) + b"\x01\0\0" + words(1) + struct.pack("<I", 0)
               + words(1) + b"\0" + words(1) + struct.pack("<I", 0) + words(1) + b"\0")
     compare("std_record_select", record)

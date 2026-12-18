@@ -512,11 +512,14 @@ pub(super) fn partition_bound(packed: bool) -> usize {
     if let Some(bound) = RELEASE_PARTITION.get() {
         return bound;
     }
+    // The limit is a startup setting. A resident request can change presence.
+    static STARTUP: std::sync::LazyLock<std::ffi::OsString> =
+        std::sync::LazyLock::new(|| DevDiag::LlvmPartitionInstructions.get().unwrap_or_default());
     run_release_partition::<u64>(&(
         3u8,
         packed,
         DevDiag::LlvmPartitionInstructions.is_set(),
-        hirsel_llvm_lazy::core::partition_instructions() as u64,
+        STARTUP.as_encoded_bytes(),
     )) as usize
 }
 
