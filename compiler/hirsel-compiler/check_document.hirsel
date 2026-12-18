@@ -64,7 +64,7 @@ fn leaves_region(c: Ctx, t: u32, root: u32) -> bool {
 fn mentions_region(c: Ctx, t: u32, root: u32) -> bool {
     if t == types.NO_TYPE || int.widen(t) < types.FIRST_COMPOSITE { return false }
     match c.tys[int.widen(t)] {
-        types.CompactRef(region: r, ..) => root == r,
+        types.CompactRef(region: r, ..) | types.Stream(region: r, ..) => root == r,
         types.OptionOf(x) | types.OptionViewOf(payload: x, ..) | types.BoxOf(x)
             | types.ArcOf(x) | types.CellOf(x) | types.ListOf(x) | types.DequeOf(x)
             | types.InlineOf(element: x, ..) | types.ColumnsOf(x) => mentions_region(c, x, root),
@@ -916,3 +916,316 @@ const QUOTE_SOURCE: String =
     #|    take out
     #|}
     #|
+
+// MEM-4. Keep the allocation's binding on the builder and on each writer
+// lent during the build. Child values identify a frame, not a region loan.
+pub const BUILD_STREAM: u8 = 154
+pub const STREAM_WRITE: u8 = 155
+pub const STREAM_LITERAL: u8 = 156
+pub const STREAM_FINISH: u8 = 157
+
+fn stream_builtin(m: source.syntax.Module, unit: u32, n: u32) -> bool {
+    (spelled(m, n, "build_stream_in") || spelled(m, n, "emit") || spelled(m, n, "finish")
+        || spelled(m, n, "finish_trim")) && function_in(m, unit, n) == None && nominal_generics(m, unit, n) == None
+}
+
+fn stream_args(
+    m: source.syntax.Module, unit: u32, id: source.syntax.TypeId, name: String,
+) -> Option[source.syntax.Range] {
+    if id.anchor != source.syntax.NO_TOKEN { return None }
+    match source.syntax.type_expr_of(m, id) {
+        Named(name: n, args: a) if spelled(m, n, name) && nominal_generics(m, unit, n) == None
+            && alias_in(m, unit, n) == None => Some(a),
+        Qualified(module: q, name: n, args: a) if n == q + 2 && spelled(m, q, "core") && spelled(m, n, name) => Some(a),
+        _ => None,
+    }
+}
+
+fn writer_parts(
+    m: source.syntax.Module, unit: u32, id: source.syntax.TypeId,
+) -> Option[(source.syntax.TypeId, u32)] {
+    let a = stream_args(m, unit, id, "Writer")?
+    if a.len != 2 { return None }
+    let r = m.type_args[low(a) + 1]
+    if r.anchor == source.syntax.NO_TOKEN || !spelled(m, type_token(m, r), "in") { return None }
+    Some((m.type_args[low(a)], r.anchor))
+}
+
+fn writer_region(m: source.syntax.Module, c: Ctx, n: u32, local: bool) -> Option[u32] {
+    if local {
+        if let Some(slot) = local_of(m, c, n) {
+            let types.RegionParam = c.tys[int.widen(c.local_ty[int.widen(slot)])] else { return None }
+            for i in 0u64 .. list.len(c.scope.locals) {
+                if c.scope.locals[i] == slot { return Some(c.scope.names[i]) }
+            }
+        }
+    }
+    if borrow_region(m, c, n) {
+        for name in c.generic.names { if same_name(m, n, name) { return Some(name) } }
+    }
+    None
+}
+
+// A stream's item is the declaration, independent of any use-site
+// region. Text has a single built-in spelling and takes a String operand.
+fn stream_item(
+    m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId,
+) -> Result[u32, Refusal] {
+    let t = type_token(m, id)
+    if id.anchor != source.syntax.NO_TOKEN || type_parameter(m, c, t) != None {
+        return Error(refuse(m, t, "expected a concrete stream item"))
+    }
+    let Some((name, element)) = compact_name(m, unit, id) else {
+        return Error(refuse(m, t, "expected a concrete stream item"))
+    }
+    if compact_text(m, name) { return Ok(types.STRING) }
+    Ok(intern(mut c, types.CompactRef(name: name, indexed: element != None, region: source.syntax.NO_TOKEN)))
+}
+
+fn writer_slot(
+    m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId, root: u32,
+) -> Result[u32, Refusal] {
+    let item = stream_item(m, mut c, unit, id)?
+    Ok(intern(mut c, types.Stream(role: types.WRITER, item: item, region: root)))
+}
+
+fn writer_type(c: Ctx, ty: u32) -> bool {
+    if int.widen(ty) < types.FIRST_COMPOSITE { return false }
+    match c.tys[int.widen(ty)] {
+        types.Stream(role: k, ..) => k == types.WRITER,
+        _ => false,
+    }
+}
+
+fn literal_writer(m: source.syntax.Module, mut c: Ctx, p: source.syntax.Param, want: u32) -> Result[u32, Refusal] {
+    let Some((item, r)) = writer_parts(m, c.unit, p.ty) else { return Error(refuse(m, p.name, "expected a writer")) }
+    let types.Stream(region: root, ..) = c.tys[int.widen(want)] else { return Error(refuse(m, r, REGION_VALUE)) }
+    if writer_region(m, c, r, true) != Some(root) {
+        return Error(refuse(m, r, "writer region differs from its allocation"))
+    }
+    writer_slot(m, mut c, c.unit, item, root)
+}
+
+// Resolve a generic region at the call without giving the instance a
+// caller-local token. All parameters naming that region must agree.
+fn writer_input(
+    m: source.syntax.Module, mut c: Ctx, f: source.syntax.Function, args: source.syntax.Range,
+    i: u64, item: source.syntax.TypeId, root: u32,
+) -> Result[u32, Refusal] {
+    let mut root_id = source.syntax.NO_TOKEN
+    for j in 0u64 .. (i + 1) {
+        let p = m.params[low(f.params) + j]
+        let Some((_, r)) = writer_parts(m, f.unit, p.ty) else { continue }
+        if !same_name(m, r, root) { continue }
+        let a = arg(m, args, j)
+        let at = token_of(m, a.value)
+        if p.mode != source.syntax.TAKE || a.mode != source.syntax.TAKE {
+            return Error(refuse(m, at, "expected a taken writer"))
+        }
+        let Name(token: n) = source.syntax.expr(m, a.value) else { return Error(refuse(m, at, "expected a writer")) }
+        let Some(slot) = local_of(m, c, n) else { return Error(refuse(m, n, "expected a writer")) }
+        let t = c.local_ty[int.widen(slot)]
+        if !writer_type(c, t) { return Error(refuse(m, n, "expected a writer")) }
+        let types.Stream(region: actual, ..) = c.tys[int.widen(t)] else { return Error(refuse(m, n, REGION_VALUE)) }
+        if root_id != source.syntax.NO_TOKEN && root_id != actual {
+            return Error(refuse(m, n, "writer region differs from its allocation"))
+        }
+        root_id = actual
+    }
+    writer_slot(m, mut c, f.unit, item, root_id)
+}
+
+fn stream_result(m: source.syntax.Module, mut c: Ctx, ok: u32) -> Result[u32, Refusal] {
+    let err = prelude_type(m, mut c, "BuildError")?
+    Ok(intern(mut c, types.ResultOf(ok: ok, err: err)))
+}
+
+fn child_result(
+    m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId,
+) -> Result[Option[u32], Refusal] {
+    let Some(ok) = result_success(m, id) else { return Ok(None) }
+    let Some(a) = stream_args(m, unit, ok, "Child") else { return Ok(None) }
+    if a.len != 1 || id.anchor != source.syntax.NO_TOKEN { return Error(refuse(m, type_token(m, ok), "expected one child type")) }
+    let item = stream_item(m, mut c, unit, m.type_args[low(a)])?
+    let child = intern(mut c, types.Stream(role: types.CHILD, item: item, region: source.syntax.NO_TOKEN))
+    let Named(args: parts, ..) = source.syntax.type_expr_of(m, id) else { return Ok(None) }
+    let err = resolve_type(m, mut c, unit, m.type_args[low(parts) + 1])?
+    Ok(Some(intern(mut c, types.ResultOf(ok: child, err: err))))
+}
+
+fn stream_callback(
+    m: source.syntax.Module, mut c: Ctx, args: source.syntax.Range, i: u64, item: u32, root: u32,
+) -> Result[(), Refusal] {
+    let a = arg(m, args, i)
+    let n = token_of(m, a.value)
+    if a.mode != source.syntax.PLAIN { return Error(refuse(m, n, "expected a scoped writer callback")) }
+    let writer = intern(mut c, types.Stream(role: types.WRITER, item: item, region: root))
+    let child = intern(mut c, types.Stream(role: types.CHILD, item: item, region: source.syntax.NO_TOKEN))
+    let result = stream_result(m, mut c, child)?
+    let ty = callable(m, mut c, n, source.syntax.SCOPED, [writer], [source.syntax.TAKE], result, false, c.noalloc)?
+    let _ = passed(m, mut c, args, i, ty)?
+    Ok(())
+}
+
+fn stream_build(
+    m: source.syntax.Module, mut c: Ctx, at: u64, n: u32, args: source.syntax.Range,
+) -> Result[u32, Refusal] {
+    arity(m, n, args, 3)?
+    no_alloc(m, c, n)?
+    let root_id = intern(mut c, types.RegionParam)
+    let _ = plain_arg(m, mut c, args, 0, root_id)?
+    let a = arg(m, args, 0)
+    if a.mode != source.syntax.PLAIN { return Error(refuse(m, n, "expected a region binding")) }
+    let Name(token: name) = source.syntax.expr(m, a.value) else { return Error(refuse(m, n, "expected a region binding")) }
+    let Some(root) = writer_region(m, c, name, true) else { return Error(refuse(m, name, "expected a region binding")) }
+    let _ = plain_arg(m, mut c, args, 1, types.U64)?
+    let x = arg(m, args, 2).value
+    let Closure(params: ps, ..) = source.syntax.expr(m, x) else { return Error(refuse(m, n, "expected a writer literal")) }
+    if ps.len != 1 { return Error(refuse(m, n, "expected a single writer")) }
+    let p = m.params[low(ps)]
+    let Some((id, _)) = writer_parts(m, c.unit, p.ty) else { return Error(refuse(m, p.name, "expected a writer")) }
+    let item = stream_item(m, mut c, c.unit, id)?
+    if item == types.STRING { return Error(refuse(m, p.name, REGION_VALUE)) }
+    stream_callback(m, mut c, args, 2, item, root)?
+    disjoint(m, c, args)?
+    c.kind[at] = BUILD_STREAM
+    let builder = intern(mut c, types.Stream(role: types.BUILDER, item: item, region: root))
+    stream_result(m, mut c, builder)
+}
+
+fn stream_finish(
+    m: source.syntax.Module, mut c: Ctx, at: u64, n: u32, args: source.syntax.Range,
+) -> Result[u32, Refusal] {
+    arity(m, n, args, 1)?
+    let t = plain_arg(m, mut c, args, 0, types.NO_TYPE)?
+    let types.Stream(role: k, item: item, region: r) = c.tys[int.widen(t)] else {
+        return Error(refuse(m, n, "expected a builder"))
+    }
+    if k != types.BUILDER || arg(m, args, 0).mode != source.syntax.TAKE {
+        return Error(refuse(m, n, "expected a taken builder"))
+    }
+    let types.CompactRef(name: name, indexed: ix, ..) = c.tys[int.widen(item)] else { return Error(refuse(m, n, REGION_VALUE)) }
+    c.kind[at] = STREAM_FINISH
+    Ok(intern(mut c, types.CompactRef(name: name, indexed: ix, region: r)))
+}
+
+fn stream_write(
+    m: source.syntax.Module, mut c: Ctx, at: u64, n: u32, args: source.syntax.Range, emit_value: bool,
+) -> Result[u32, Refusal] {
+    let close = spelled(m, n, "close")
+    arity(m, n, args, if close { 1 } else { 2 })?
+    let t = if close || emit_value {
+        if arg(m, args, 0).mode != source.syntax.TAKE { return Error(refuse(m, n, "expected a taken writer")) }
+        plain_arg(m, mut c, args, 0, types.NO_TYPE)?
+    } else { mut_arg(m, mut c, args, 0)? }
+    if !writer_type(c, t) { return Error(refuse(m, n, "expected a writer")) }
+    let types.Stream(item: item, region: r, ..) = c.tys[int.widen(t)] else { return Error(refuse(m, n, REGION_VALUE)) }
+    if emit_value {
+        stream_operand(m, mut c, arg(m, args, 1), item, r, false)?
+    } else if item == types.STRING {
+        if !close {
+            if spelled(m, n, "append") { return Error(refuse(m, n, "expected a sequence writer")) }
+            let _ = plain_arg(m, mut c, args, 1, if spelled(m, n, "scalar") { types.CHAR } else { types.STRING })?
+        }
+    } else {
+        let types.CompactRef(name: name, indexed: true, ..) = c.tys[int.widen(item)] else {
+            return Error(refuse(m, n, "expected a text or sequence writer"))
+        }
+        if !close {
+            if !spelled(m, n, "append") { return Error(refuse(m, n, "expected a text writer")) }
+            let element = intern(mut c, types.CompactRef(name: name, indexed: false, region: source.syntax.NO_TOKEN))
+            stream_callback(m, mut c, args, 1, element, r)?
+        }
+    }
+    disjoint(m, c, args)?
+    c.kind[at] = STREAM_WRITE
+    let ok = if close || emit_value {
+        intern(mut c, types.Stream(role: types.CHILD, item: item, region: source.syntax.NO_TOKEN))
+    } else { types.UNIT }
+    stream_result(m, mut c, ok)
+}
+
+// An emit field callback is a loan for just that operand. All other
+// operands are ordinary expressions or ordered construction literals.
+fn stream_operand(
+    m: source.syntax.Module, mut c: Ctx, a: source.syntax.Arg, item: u32, root: u32, field: bool,
+) -> Result[(), Refusal] {
+    let x = a.value
+    let at: u64 = int.widen(x.index)
+    let t = token_of(m, x)
+    if a.mode != source.syntax.PLAIN { return Error(refuse(m, t, "expected a construction operand")) }
+    if field {
+        if let Call(callee: f, args: args, ..) = source.syntax.expr(m, x) {
+            if let Name(token: n) = source.syntax.expr(m, f) {
+                if spelled(m, n, "emit") && local_of(m, c, n) == None && stream_builtin(m, c.unit, n) {
+                    arity(m, n, args, 1)?
+                    stream_callback(m, mut c, args, 0, item, root)?
+                    c.kind[at] = STREAM_LITERAL
+                    let _ = set(mut c, x, types.UNIT)
+                    return Ok(())
+                }
+            }
+        }
+    }
+    if int.widen(item) < types.FIRST_COMPOSITE {
+        let got = expr(m, mut c, x, item)?
+        return expect(m, c, x, got, item)
+    }
+    let types.CompactRef(name: name, indexed: false, ..) = c.tys[int.widen(item)] else {
+        return Error(refuse(m, t, "expected a field callback"))
+    }
+    let (n, args) = match source.syntax.expr(m, x) {
+        Name(token: n) => (n, source.syntax.Range(start: 0, len: 0)),
+        Call(callee: f, args: args, ..) => {
+            let Name(token: n) = source.syntax.expr(m, f) else { return Error(refuse(m, t, "expected a construction literal")) }
+            (n, args)
+        }
+        _ => return Error(refuse(m, t, "expected a construction literal")),
+    }
+    if local_of(m, c, n) != None || function_in(m, c.unit, n) != None || constant_in(m, c.unit, n) != None {
+        return Error(refuse(m, t, "expected a construction literal"))
+    }
+    let fields = if let Some(i) = sum_in(m, c.unit, name) {
+        let s = m.sums[int.widen(i)]
+        let Some(tag) = tag_in(m, i, n) else { return Error(refuse(m, n, "expected a compact constructor")) }
+        if s.name != name { return Error(refuse(m, n, "expected a compact constructor")) }
+        c.target[at] = tag
+        m.variants[low(s.variants) + int.widen(tag)].fields
+    } else {
+        let Some(i) = record_in(m, c.unit, n) else { return Error(refuse(m, t, "expected a compact constructor")) }
+        let row = m.records[int.widen(i)]
+        if row.name != name { return Error(refuse(m, n, "expected a compact constructor")) }
+        c.target[at] = i
+        row.fields
+    }
+    if fields.len != args.len { return Error(refuse(m, t, "wrong number of compact fields")) }
+    for i in 0u64 .. int.widen(fields.len) {
+        let f = m.fields[low(fields) + i]
+        let value = arg(m, args, i)
+        if f.name == source.syntax.NO_TOKEN && value.label != source.syntax.NO_TOKEN
+            || f.name != source.syntax.NO_TOKEN && !field_label(m, value, f.name) {
+            return Error(refuse(m, token_of(m, value.value), "emit requires declaration order"))
+        }
+        let ty = if compact_name(m, c.unit, f.ty) != None {
+            stream_item(m, mut c, c.unit, f.ty)?
+        } else { resolve_type(m, mut c, c.unit, f.ty)? }
+        stream_operand(m, mut c, value, ty, root, true)?
+    }
+    c.kind[at] = STREAM_LITERAL
+    let _ = set(mut c, x, types.UNIT)
+    Ok(())
+}
+
+fn writer_call(c: Ctx, at: u64) -> bool {
+    if c.kind[at] == STREAM_WRITE { return true }
+    if c.kind[at] != FUNCTION { return false }
+    let sig = view c.signatures[int.widen(c.target[at])]
+    let types.ResultOf(..) = c.tys[int.widen(sig.result)] else { return false }
+    for t in sig.params { if writer_type(c, t) { return true } }
+    false
+}
+
+fn writer_tail(m: source.syntax.Module, w: Flow, e: source.syntax.ExprId) -> Result[(), Refusal] {
+    for at in w.returned { if at == int.widen(e.index) { return Ok(()) } }
+    Error(refuse(m, token_of(m, e), "a writer result must propagate or be returned"))
+}
