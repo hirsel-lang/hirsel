@@ -730,7 +730,216 @@ fn read_member_file_bytes(p: Provider, member_dir: String, is_single_root: bool,
     None
 }
 
+fn unit_for_origin(m: source.syntax.Module, is_single_root: bool, orig_path: String) -> Option[u64] {
+    for i in 0u64 .. list.len(m.units) {
+        if snapshot_unit_path(m.units[i].name, is_single_root) == orig_path {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn tok_text_ws(m: source.syntax.Module, tok: u32) -> String {
+    let sp = source.syntax.token(m, tok).span
+    let start: u64 = int.widen(sp.start)
+    let end = start + int.widen(sp.len)
+    if end > list.len(m.source) { return "" }
+    match string.from_utf8(clone(list.slice(m.source, start, end))) {
+        Ok(take s) => s,
+        Error(_) => "",
+    }
+}
+
+fn scalars_ws(s: String) -> List[char] {
+    let mut out: List[char] = list.new()
+    let mut at = 0u64
+    while let Some((ch, next)) = string.next_scalar(s, at) {
+        list.push(mut out, ch)
+        at = next
+    }
+    take out
+}
+
+fn close_name_ws(written: String, candidate: String) -> Option[u64] {
+    if written == candidate || string.is_empty(candidate) { return None }
+    let w = scalars_ws(written)
+    let c = scalars_ws(candidate)
+    let wl = list.len(w)
+    let limit = if wl <= 3 { 1u64 } else if wl <= 6 { 2u64 } else { 3u64 }
+    let d = evaluator.docs_library.spelling_distance(w, c)
+    if d <= limit { Some(d) } else { None }
+}
+
+fn lang7_qualified_candidates(
+    m: source.syntax.Module, is_single_root: bool, orig_path: String, written: String,
+) -> Option[List[String]] {
+    let wb = string.as_bytes(written)
+    let mut last_dot: Option[u64] = None
+    for i in 0u64 .. list.len(wb) {
+        if wb[i] == b'.' { last_dot = Some(i) }
+    }
+    let Some(dot) = last_dot else { return None }
+    let mut out: List[String] = list.new()
+    let Some(uid) = unit_for_origin(m, is_single_root, orig_path) else { return Some(take out) }
+    let u = view m.units[uid]
+    let qual = string.slice(written, 0, dot)
+    let leaf = string.slice(written, dot + 1, list.len(wb))
+    let mut qparts: List[String] = list.new()
+    let qb = string.as_bytes(qual)
+    let mut pstart = 0u64
+    for i in 0u64 .. list.len(qb) + 1 {
+        if i == list.len(qb) || qb[i] == b'.' {
+            list.push(mut qparts, clone(string.slice(qual, pstart, i)))
+            pstart = i + 1
+        }
+    }
+    if list.is_empty(qparts) { return Some(take out) }
+    let mut target_pkg = u.package
+    let mut target_mod = clone(qparts)
+    let mut other_pkg = false
+    let pkg_idx: u64 = int.widen(u.package)
+    if pkg_idx < list.len(m.packages) {
+        for a in m.packages[pkg_idx].aliases {
+            if a.alias == qparts[0] {
+                target_pkg = a.package
+                other_pkg = a.package != u.package
+                let mut mpath: List[String] = list.new()
+                let tpi: u64 = int.widen(a.package)
+                if tpi < list.len(m.packages) && !string.is_empty(m.packages[tpi].root) {
+                    list.push(mut mpath, clone(m.packages[tpi].root))
+                }
+                for j in 1u64 .. list.len(qparts) { list.push(mut mpath, clone(qparts[j])) }
+                target_mod = take mpath
+                break
+            }
+        }
+    }
+    let mut best_dist = 99u64
+    let mut scored: List[(u64, String)] = list.new()
+    let mut seen: Map[String, bool] = map.new()
+    let try_q = scoped fn(cand: String, mut best_d: u64, mut sc: List[(u64, String)], mut sn: Map[String, bool]) {
+        if option.is_some(map.get(sn, cand)) { return }
+        if let Some(d) = close_name_ws(leaf, cand) {
+            map.insert(mut sn, clone(cand), true)
+            if d < best_d { best_d = d }
+            list.push(mut sc, (d, "\(qual).\(cand)"))
+        }
+    }
+    let unit_ok = scoped fn(un: u32) -> bool {
+        let ui: u64 = int.widen(un)
+        ui < list.len(m.units) && m.units[ui].package == target_pkg && m.units[ui].module == target_mod
+    }
+    for f in m.functions {
+        if unit_ok(f.unit) && f.generics.len == 0 && (!other_pkg || f.visibility == source.syntax.PUBLIC) {
+            try_q(tok_text_ws(m, f.name), mut best_dist, mut scored, mut seen)
+        }
+    }
+    for c in m.constants {
+        if unit_ok(c.unit) && (!other_pkg || c.visibility == source.syntax.PUBLIC) {
+            try_q(tok_text_ws(m, c.name), mut best_dist, mut scored, mut seen)
+        }
+    }
+    for r in m.records {
+        if unit_ok(r.unit) && (!other_pkg || r.visibility == source.syntax.PUBLIC) {
+            try_q(tok_text_ws(m, r.name), mut best_dist, mut scored, mut seen)
+        }
+    }
+    for s in m.sums {
+        if unit_ok(s.unit) && (!other_pkg || s.visibility == source.syntax.PUBLIC) {
+            try_q(tok_text_ws(m, s.name), mut best_dist, mut scored, mut seen)
+        }
+    }
+    for (d, name) in scored {
+        if d <= best_dist + 1u64 { list.push(mut out, clone(name)) }
+    }
+    list.sort_ordered(mut out)
+    Some(take out)
+}
+
+fn untyped_let_insert_at(
+    m: source.syntax.Module, is_single_root: bool, orig_path: String, orig_start: u64, orig_end: u64,
+) -> Option[u64] {
+    let Some(uid) = unit_for_origin(m, is_single_root, orig_path) else { return None }
+    let u_start = m.units[uid].start
+    let want_start = u_start + orig_start
+    let want_end = u_start + orig_end
+    for st in m.stmts {
+        let source.syntax.Let(name: name, ty: None, value: v, ..) = st else { continue }
+        let vsp = source.syntax.expr_span(m, v)
+        if int.widen(vsp.start) == want_start && source.lex.end(vsp) == want_end {
+            let nend = source.lex.end(source.syntax.token(m, name).span)
+            if nend >= u_start { return Some(nend - u_start) }
+        }
+    }
+    None
+}
+
+fn find_match_close(src: Bytes, match_start: u64) -> Option[u64] {
+    let n = list.len(src)
+    let mut i = match_start
+    let mut depth = 0u64
+    let mut entered = false
+    while i < n {
+        let b = src[i]
+        if b == b'/' && i + 1 < n && src[i + 1] == b'/' {
+            i += 2
+            while i < n && src[i] != b'\n' { i += 1 }
+            continue
+        }
+        if b == b'"' || b == b'\'' {
+            let q = b
+            i += 1
+            while i < n {
+                if src[i] == b'\\' && i + 1 < n { i += 2; continue }
+                if src[i] == q { i += 1; break }
+                i += 1
+            }
+            continue
+        }
+        if b == b'{' {
+            depth += 1
+            entered = true
+        } else if b == b'}' && depth > 0 {
+            depth -= 1
+            if entered && depth == 0 { return Some(i) }
+        }
+        i += 1
+    }
+    None
+}
+
+fn missing_match_pattern(
+    m: source.syntax.Module, is_single_root: bool, orig_path: String, orig_start: u64,
+) -> String {
+    let Some(uid) = unit_for_origin(m, is_single_root, orig_path) else { return "_" }
+    let want_start = m.units[uid].start + orig_start
+    for i in 0u64 .. source.syntax.expr_count(m) {
+        let source.syntax.Match(arms: arms, token: tok, ..) = source.syntax.expr(m, source.syntax.ExprId(index: int.narrow(i))) else { continue }
+        if int.widen(source.syntax.token(m, tok).span.start) != want_start { continue }
+        let mut has_true = false
+        let mut has_false = false
+        let astart: u64 = int.widen(arms.start)
+        let alen: u64 = int.widen(arms.len)
+        for k in astart .. astart + alen {
+            let pat = source.syntax.pattern_of(m, m.arms[k].pattern)
+            if let source.syntax.Scalar(token: pt, negative: false) = pat {
+                let text = tok_text_ws(m, pt)
+                if text == "true" { has_true = true }
+                if text == "false" { has_false = true }
+            }
+        }
+        if has_true && !has_false { return "false" }
+        if has_false && !has_true { return "true" }
+        break
+    }
+    "_"
+}
+
 pub fn fixes_in(p: Provider, root_path: String, abs_path: String) -> List[facts.Fix] {
+    fixes_in_opts(p, root_path, abs_path, true)
+}
+
+pub fn fixes_in_opts(p: Provider, root_path: String, abs_path: String, verify: bool) -> List[facts.Fix] {
     let mut out: List[facts.Fix] = list.new()
     for item in p.cached {
         let rows = view item.result.diagnostics.rows
@@ -820,6 +1029,87 @@ pub fn fixes_in(p: Provider, root_path: String, abs_path: String) -> List[facts.
                     )
                 }
             }
+            // Synthesize LANG-11 Maybe fixes for untyped numeric/float literals.
+            if row.rule == "LANG-11"
+                && (row.message == "an unsuffixed number needs an expected type"
+                    || row.message == "an unsuffixed float literal needs an expected float type")
+                && list.is_empty(row.fixes) {
+                let mut dup = false
+                for prev in out {
+                    if prev.code == "LANG-11" && prev.start == orig.start && prev.end == orig.end {
+                        dup = true
+                        break
+                    }
+                }
+                if !dup {
+                    let is_float = row.message == "an unsuffixed float literal needs an expected float type"
+                    let types: List[String] = if is_float { ["f64", "f32"] } else { ["u64", "i64"] }
+                    let let_at = match view item.module {
+                        Some(m) => untyped_let_insert_at(m, item.is_single_root, orig.path, orig.start, orig.end),
+                        None => None,
+                    }
+                    for ty in types {
+                        let (at, ins) = match let_at {
+                            Some(pos) => (pos, ": \(ty)"),
+                            None => (orig.end, clone(ty)),
+                        }
+                        let mut edits: List[facts.FixEdit] = list.new()
+                        list.push(mut edits, facts.FixEdit(path: clone(abs_path), start: at, end: at, new_text: clone(ins)))
+                        list.push(
+                            mut out,
+                            facts.Fix(
+                                start: orig.start,
+                                end: orig.end,
+                                title: "Insert \"\(ins)\" (LANG-11)",
+                                code: "LANG-11",
+                                applicability: "maybe",
+                                edits: take edits,
+                                preferred: false,
+                                verified: None,
+                            ),
+                        )
+                    }
+                }
+            }
+            // Synthesize LANG-17 Placeholder fix for non-exhaustive match.
+            if row.rule == "LANG-17"
+                && (row.message == "match is missing cases (does not cover every value)"
+                    || row.message == "match does not cover every value")
+                && list.is_empty(row.fixes) {
+                let mut dup = false
+                for prev in out {
+                    if prev.code == "LANG-17" && prev.start == orig.start && prev.end == orig.end {
+                        dup = true
+                        break
+                    }
+                }
+                if !dup {
+                    if let Some(file_bytes) = read_member_file_bytes(p, item.directory, item.is_single_root, orig.path) {
+                        if let Some(close_at) = find_match_close(file_bytes, orig.start) {
+                            let pat = match view item.module {
+                                Some(m) => missing_match_pattern(m, item.is_single_root, orig.path, orig.start),
+                                None => "_",
+                            }
+                            let text = "\n    \(pat) => fail(\"TODO: handle missing case\"),\n"
+                            let mut edits: List[facts.FixEdit] = list.new()
+                            list.push(mut edits, facts.FixEdit(path: clone(abs_path), start: close_at, end: close_at, new_text: clone(text)))
+                            list.push(
+                                mut out,
+                                facts.Fix(
+                                    start: orig.start,
+                                    end: orig.end,
+                                    title: "Add missing match arm (LANG-17)",
+                                    code: "LANG-17",
+                                    applicability: "placeholder",
+                                    edits: take edits,
+                                    preferred: false,
+                                    verified: None,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
             // Synthesize LANG-7 typo-replacement fixes when no explicit fix exists.
             if row.rule == "LANG-7" && list.is_empty(row.fixes) {
                 let mut already_lang7 = false
@@ -836,7 +1126,10 @@ pub fn fixes_in(p: Provider, root_path: String, abs_path: String) -> List[facts.
                 ) {
                     if orig.end <= list.len(file_bytes) {
                         if let Ok(written) = string.from_utf8(clone(list.slice(file_bytes, orig.start, orig.end))) {
-                            let cands = facts.lang7_candidates(m, item.is_single_root, clone(root_path), clone(abs_path), written, orig.start)
+                            let cands = match lang7_qualified_candidates(m, item.is_single_root, orig.path, written) {
+                                Some(take qs) => qs,
+                                None => facts.lang7_candidates(m, item.is_single_root, clone(root_path), clone(abs_path), written, orig.start),
+                            }
                             let mut clean_indices: List[u64] = list.new()
                             let base_len = list.len(out)
                             let Some((dir, inner)) = abs_to_member_rel(p, root_path, clone(abs_path)) else {
@@ -845,23 +1138,38 @@ pub fn fixes_in(p: Provider, root_path: String, abs_path: String) -> List[facts.
                             for ci in 0u64 .. list.len(cands) {
                                 if ci >= 4u64 { break }
                                 let cand = view cands[ci]
-                                let mut is_clean = false
-                                if let Some(take updated) = apply_byte_edits(file_bytes, [(orig.start, orig.end, clone(string.as_bytes(cand)))]) {
-                                    let mut trial = new()
-                                    trial.workspace = clone(p.workspace)
-                                    trial.root_manifest = clone(p.root_manifest)
-                                    trial.root_lock = clone(p.root_lock)
-                                    trial.std_capture = clone(p.std_capture)
-                                    edit(mut trial, [Put(directory: clone(dir), file: compiler.WorkspaceFile(path: clone(inner), content: take updated))])
-                                    is_clean = true
-                                    for ti in trial.cached {
-                                        if !list.is_empty(ti.result.diagnostics.rows) {
-                                            is_clean = false
-                                            break
+                                let verified_opt: Option[bool] = if verify {
+                                    let mut is_clean = false
+                                    if let Some(take updated) = apply_byte_edits(file_bytes, [(orig.start, orig.end, clone(string.as_bytes(cand)))]) {
+                                        let mut trial = new()
+                                        trial.workspace = clone(p.workspace)
+                                        trial.root_manifest = clone(p.root_manifest)
+                                        trial.root_lock = clone(p.root_lock)
+                                        trial.std_capture = clone(p.std_capture)
+                                        edit(mut trial, [Put(directory: clone(dir), file: compiler.WorkspaceFile(path: clone(inner), content: take updated))])
+                                        is_clean = true
+                                        for ti in trial.cached {
+                                            if ti.directory != item.directory { continue }
+                                            for di in 0u64 .. list.len(ti.result.diagnostics.rows) {
+                                                if di < list.len(ti.result.facts) {
+                                                    if let Some(torig) = view ti.result.facts[di].primary {
+                                                        let tabs = resolve_abs_origin(root_path, ti.directory, ti.is_single_root, torig.path)
+                                                        if tabs != abs_path && (ti.is_single_root || !string.starts_with(torig.path, "\(ti.directory)/")) {
+                                                            continue
+                                                        }
+                                                    }
+                                                }
+                                                is_clean = false
+                                                break
+                                            }
+                                            if !is_clean { break }
                                         }
                                     }
+                                    if is_clean { list.push(mut clean_indices, base_len + ci) }
+                                    Some(is_clean)
+                                } else {
+                                    None
                                 }
-                                if is_clean { list.push(mut clean_indices, base_len + ci) }
                                 let mut edits: List[facts.FixEdit] = list.new()
                                 list.push(mut edits, facts.FixEdit(path: clone(abs_path), start: orig.start, end: orig.end, new_text: clone(cand)))
                                 list.push(
@@ -874,11 +1182,11 @@ pub fn fixes_in(p: Provider, root_path: String, abs_path: String) -> List[facts.
                                         applicability: "maybe",
                                         edits: take edits,
                                         preferred: false,
-                                        verified: Some(is_clean),
+                                        verified: verified_opt,
                                     ),
                                 )
                             }
-                            if list.len(clean_indices) == 1 { out[clean_indices[0]].preferred = true }
+                            if verify && list.len(clean_indices) == 1 { out[clean_indices[0]].preferred = true }
                         }
                     }
                 }
