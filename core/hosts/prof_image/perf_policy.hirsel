@@ -144,7 +144,7 @@ pub fn build_perf_attr(
     if lifetime || want_enable_on_exec {
         flags = flags | (1 << 12)
         if cpu != -1 {
-            flags = flags | (1 << 1) | (1 << 35) // inherit + inherit_thread
+            flags = flags | (1 << 1) // inherit across fork/exec (omit inherit_thread so fork/clone3 inherits)
         }
     }
 
@@ -518,6 +518,93 @@ pub fn plan_sampling(
     Ok(RingPlan(pages: pages, target: target, budget: budget, reason: take reason))
 }
 
+// Plan per-CPU rings across `tids` inheritance roots (e.g. /proc/self/task).
+// Refuses with a counted error before opening any ring when the minimum
+// `tids * cpus * events * (BASE_PAGES + 1) * page` bytes exceed the budget
+// or when `rings` exceeds `rlimit_nofile`. Never truncates silently.
+pub fn plan_sampling_threads(
+    page: u64,
+    tids: u64,
+    cpus: u64,
+    events: u64,
+    freq: u64,
+    stack_bytes: u64,
+    memory_budget: u64,
+    rlimit_memlock: u64,
+    perf_mlock_kb: u64,
+    rlimit_nofile: u64,
+) -> Result[RingPlan, String] {
+    let Some(slots) = int.checked_mul(tids, cpus) else {
+        return Error("perf ring count overflow")
+    }
+    let Some(rings) = int.checked_mul(slots, events) else {
+        return Error("perf ring count overflow")
+    }
+    if rings == 0 || page == 0 {
+        return Error("no perf rings")
+    }
+    if rings > rlimit_nofile {
+        let mut msg = clone("perf ring fd limit exceeded: ")
+        string.push(mut msg, bytes_io.format_u64_dec(rings))
+        string.push(mut msg, " rings (")
+        string.push(mut msg, bytes_io.format_u64_dec(tids))
+        string.push(mut msg, " tids x ")
+        string.push(mut msg, bytes_io.format_u64_dec(cpus))
+        string.push(mut msg, " cpus x ")
+        string.push(mut msg, bytes_io.format_u64_dec(events))
+        string.push(mut msg, " events) exceeds RLIMIT_NOFILE=")
+        string.push(mut msg, bytes_io.format_u64_dec(rlimit_nofile))
+        return Error(take msg)
+    }
+    let Some(min_per_ring) = int.checked_mul(BASE_PAGES + 1, page) else {
+        return Error("perf ring size overflow")
+    }
+    let Some(min_total) = int.checked_mul(rings, min_per_ring) else {
+        return Error("perf ring budget overflow")
+    }
+    let allowance = sat_mul(sat_mul(perf_mlock_kb, 1024), cpus)
+    let locked = sat_add(rlimit_memlock, allowance)
+    let budget = min2(min2(MAX_GROUP_BYTES, memory_budget), locked)
+    if min_total > budget {
+        let mut msg = clone("perf ring budget exceeded: ")
+        string.push(mut msg, bytes_io.format_u64_dec(rings))
+        string.push(mut msg, " rings (")
+        string.push(mut msg, bytes_io.format_u64_dec(tids))
+        string.push(mut msg, " tids x ")
+        string.push(mut msg, bytes_io.format_u64_dec(cpus))
+        string.push(mut msg, " cpus x ")
+        string.push(mut msg, bytes_io.format_u64_dec(events))
+        string.push(mut msg, " events) require ")
+        string.push(mut msg, bytes_io.format_u64_dec(min_total))
+        string.push(mut msg, " bytes, budget is ")
+        string.push(mut msg, bytes_io.format_u64_dec(budget))
+        string.push(mut msg, " bytes")
+        return Error(take msg)
+    }
+    let rec_raw = stack_bytes + 128 + 128 * 8
+    let record_size = min2(rec_raw, 65535)
+    let samples = max2((sat_mul(freq, 30) + 999) / 1000, 12)
+    let raw_target = min2(sat_mul(record_size, samples), MAX_DATA_BYTES)
+    let target = max2(next_pow2(raw_target), BASE_PAGES * page)
+    let per_ring_budget = budget / rings
+    let mut pages = target / page
+    while pages > BASE_PAGES && (pages + 1) * page > per_ring_budget {
+        pages = pages / 2
+    }
+    let reason: Option[String] = if pages * page < target {
+        if budget == locked {
+            Some("locked memory")
+        } else if budget == memory_budget {
+            Some("memory")
+        } else {
+            Some("group cap")
+        }
+    } else {
+        None
+    }
+    Ok(RingPlan(pages: pages, target: target, budget: budget, reason: take reason))
+}
+
 pub fn plan_reduce(plan: RingPlan, is_pressure_errno: bool) -> Option[RingPlan] {
     if plan.pages <= BASE_PAGES || !is_pressure_errno {
         return None
@@ -556,4 +643,110 @@ pub fn format_perf_open_error(
         string.push(mut out, "; check the PMU event and /proc/sys/kernel/perf_event_max_sample_rate")
     }
     out
+}
+
+// --- Bounded /proc/self/task inheritance root & COMM_EXEC target-PID filter ---
+
+fn list_contains_u64(xs: List[u64], needle: u64) -> bool noalloc {
+    for i in 0u64 .. list.len(xs) {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+// Return TIDs present in `current` that are not yet in `opened`.
+pub fn diff_task_tids(opened: List[u64], current: List[u64]) -> List[u64] {
+    let mut added: List[u64] = list.new()
+    for i in 0u64 .. list.len(current) {
+        let tid = current[i]
+        if !list_contains_u64(opened, tid) {
+            list.push(mut added, tid)
+        }
+    }
+    added
+}
+
+// Second bounded pass before Exec: refuse with the count of newly observed TIDs
+// instead of looping unbounded.
+pub fn check_task_tids_stable(opened: List[u64], before_exec: List[u64]) -> Result[(), u64] {
+    let mut extra = 0u64
+    for i in 0u64 .. list.len(before_exec) {
+        if !list_contains_u64(opened, before_exec[i]) {
+            extra += 1
+        }
+    }
+    if extra == 0 {
+        Ok(())
+    } else {
+        Error(extra)
+    }
+}
+
+pub type TargetFilter {
+    target_pid: Option[u64],
+    buffered: List[record.Record],
+    accepted: List[record.Record],
+    dropped_pre_exec: u64,
+    dropped_other_pid: u64,
+}
+
+pub fn new_target_filter() -> TargetFilter {
+    TargetFilter(
+        target_pid: None,
+        buffered: list.new(),
+        accepted: list.new(),
+        dropped_pre_exec: 0,
+        dropped_other_pid: 0,
+    )
+}
+
+fn is_loss_record(k: record.Kind) -> bool noalloc {
+    match k {
+        record.LostKind(_) => true,
+        _ => false,
+    }
+}
+
+fn is_comm_exec(k: record.Kind) -> bool noalloc {
+    match k {
+        record.CommKind(_, is_exec) => is_exec,
+        _ => false,
+    }
+}
+
+// Discover the target PID from the first PERF_RECORD_COMM carrying
+// PERF_RECORD_MISC_COMM_EXEC. Records arriving before it are buffered and then
+// attributed or dropped by that PID rule; grandchildren are dropped by PID.
+// Loss records are always preserved so loss counts are never hidden.
+pub fn target_filter_push(mut f: TargetFilter, rec: record.Record) {
+    if is_loss_record(rec.kind) {
+        list.push(mut f.accepted, clone(rec))
+        return
+    }
+    if let Some(tpid) = f.target_pid {
+        if rec.pid == tpid {
+            list.push(mut f.accepted, clone(rec))
+        } else {
+            f.dropped_other_pid += 1
+        }
+        return
+    }
+    if is_comm_exec(rec.kind) {
+        let tpid = rec.pid
+        f.target_pid = Some(tpid)
+        let pending = clone(f.buffered)
+        f.buffered = list.new()
+        for i in 0u64 .. list.len(pending) {
+            if pending[i].pid == tpid {
+                list.push(mut f.accepted, clone(pending[i]))
+            } else {
+                f.dropped_pre_exec += 1
+            }
+        }
+        list.push(mut f.accepted, clone(rec))
+        return
+    }
+    list.push(mut f.buffered, clone(rec))
 }
