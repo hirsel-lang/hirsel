@@ -115,10 +115,18 @@ fn core_operation_declarations_do_not_drift() {
         "ed25519.verify",
         "p256.verify",
         "p256.verify_der",
+        "p256.verify_der_sha384",
+        "p256.verify_der_sha512",
         "p384.verify",
         "p384.verify_der",
+        "p384.verify_der_sha256",
+        "p384.verify_der_sha512",
         "rsa.verify_pkcs1_sha256",
+        "rsa.verify_pkcs1_sha384",
+        "rsa.verify_pkcs1_sha512",
         "rsa.verify_pss_sha256",
+        "rsa.verify_pss_sha384",
+        "rsa.verify_pss_sha512",
     ] {
         let path = DefPath::core(name);
         let function = p.fns.iter().find(|f| f.path == path).unwrap();

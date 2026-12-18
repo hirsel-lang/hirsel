@@ -189,21 +189,26 @@ fn subject_dns_names(data: Bytes, mut out: List[String]) -> Result[(), ()] {
 
 fn read_spki(data: Bytes) -> Result[PublicKey, ()] {
     let spki = fields(data)?.spki
-    let mut at = spki.start
-    let algorithm = field(data, mut at, spki.end, 0x30)?
-    let bits = field(data, mut at, spki.end, 0x03)?
-    if at != spki.end {
+    read_spki_value(body(data, spki))
+}
+
+fn read_spki_value(spki: Bytes) -> Result[PublicKey, ()] {
+    let end = list.len(spki)
+    let mut at = 0u64
+    let algorithm = field(spki, mut at, end, 0x30)?
+    let bits = field(spki, mut at, end, 0x03)?
+    if at != end {
         return Error(())
     }
     // DER for id-ecPublicKey followed by a namedCurve OID.
-    let identifiers = list.slice(data, algorithm.start, algorithm.end)
+    let identifiers = list.slice(spki, algorithm.start, algorithm.end)
     // RFC 8410 §4. Parameters must be absent.
     if identifiers == b"\x06\x03\x2b\x65\x70" {
-        if bits.end - bits.start != 33 || data[bits.start] != 0 {
+        if bits.end - bits.start != 33 || spki[bits.start] != 0 {
             return Error(())
         }
         let mut key: Bytes = list.with_capacity(32)
-        list.append(mut key, list.slice(data, bits.start + 1, bits.end))
+        list.append(mut key, list.slice(spki, bits.start + 1, bits.end))
         return Ok(Ed25519(take key))
     }
     let size = if list.compare_bytes(
@@ -221,11 +226,11 @@ fn read_spki(data: Bytes) -> Result[PublicKey, ()] {
     } else {
         return Error(())
     }
-    if bits.end - bits.start != size + 1 || data[bits.start] != 0 || data[bits.start + 1] != 4 {
+    if bits.end - bits.start != size + 1 || spki[bits.start] != 0 || spki[bits.start + 1] != 4 {
         return Error(())
     }
     let mut point: Bytes = list.with_capacity(size)
-    list.append(mut point, list.slice(data, bits.start + 1, bits.end))
+    list.append(mut point, list.slice(spki, bits.start + 1, bits.end))
     if size == 65 {
         Ok(P256(take point))
     } else {
@@ -334,7 +339,36 @@ fn tls_usage(value: Bytes, client: bool) -> Result[(), ()] {
     Ok(())
 }
 
-fn constraints(value: Bytes, depth: u64) -> Result[(), ()] {
+fn der_bool(data: Bytes, mut at: u64, end: u64) -> Result[bool, ()] noalloc {
+    if at >= end || data[at] != 0x01 {
+        return Ok(false)
+    }
+    let flag = field(data, mut at, end, 0x01)?
+    if flag.end - flag.start != 1 {
+        return Error(())
+    }
+    if data[flag.start] == 0xff {
+        return Ok(true)
+    }
+    if data[flag.start] == 0x00 {
+        return Ok(false)
+    }
+    Error(())
+}
+
+fn der_u8(data: Bytes, mut at: u64, end: u64) -> Result[u64, ()] noalloc {
+    let path = field(data, mut at, end, 0x02)?
+    let len = path.end - path.start
+    if len == 1 && data[path.start] < 128 {
+        return Ok(int.widen(data[path.start]))
+    }
+    if len == 2 && data[path.start] == 0 && data[path.start + 1] >= 128 {
+        return Ok(int.widen(data[path.start + 1]))
+    }
+    Error(())
+}
+
+fn constraints(value: Bytes, depth: u64, pinned: bool) -> Result[(), ()] {
     let mut at = 0u64
     let sequence = field(value, mut at, list.len(value), 0x30)?
     if at != list.len(value) {
@@ -347,12 +381,17 @@ fn constraints(value: Bytes, depth: u64) -> Result[(), ()] {
             return Error(())
         }
         if at < sequence.end {
-            let path = field(value, mut at, sequence.end, 0x02)?
-            if path.end - path.start != 1
-                || value[path.start] >= 128
-                || depth - 1 > int.widen(value[path.start]) {
+            let max_depth = der_u8(value, mut at, sequence.end)?
+            if depth - 1 > max_depth {
                 return Error(())
             }
+        }
+    } else if !pinned {
+        if der_bool(value, mut at, sequence.end)? {
+            return Error(())
+        }
+        if at < sequence.end {
+            let _ = der_u8(value, mut at, sequence.end)?
         }
     }
     if at != sequence.end {
@@ -361,26 +400,30 @@ fn constraints(value: Bytes, depth: u64) -> Result[(), ()] {
     Ok(())
 }
 
-type Role: key = Pinned | Anchor | Server | Client
+type Role: key = Pinned | Server | Client
 
 type Extensions {
     san: Option[Body],
     limits: Option[Body]
 }
 
+fn add_oid(data: Bytes, mut seen: List[Body], oid: Body) -> bool {
+    let id = body(data, oid)
+    for prev in seen {
+        if body(data, prev) == id {
+            return false
+        }
+    }
+    list.push(mut seen, oid)
+    true
+}
+
 fn usage(data: Bytes, cert: Fields, depth: u64, role: Role) -> Result[Extensions, ()] {
     let mut found = Extensions(san: None, limits: None)
-    if role == Anchor
-        && cert.version.start == cert.version.end
-        && cert.extensions.start == cert.extensions.end {
-        return Ok(found)
-    }
     if body(data, cert.version) != b"\x02\x01\x02" {
         return Error(())
     }
-    if role != Pinned
-        && cert.extensions.start == cert.extensions.end
-        && (depth == 0 || role == Anchor) {
+    if role != Pinned && cert.extensions.start == cert.extensions.end && depth == 0 {
         return Ok(found)
     }
     let mut at = cert.extensions.start
@@ -389,21 +432,27 @@ fn usage(data: Bytes, cert: Fields, depth: u64, role: Role) -> Result[Extensions
         return Error(())
     }
     at = all.start
-    let mut seen: set.Set[Bytes] = set.new()
+    let mut seen: List[Body] = list.new()
+    let mut has_bc = false
     while at < all.end {
         let ext = field(data, mut at, all.end, 0x30)?
         let mut inner = ext.start
         let oid = field(data, mut inner, ext.end, 0x06)?
         let id = body(data, oid)
-        if !set.insert(mut seen, clone(id)) {
+        if !add_oid(data, mut seen, oid) {
             return Error(())
         }
-        let critical = inner < ext.end && data[inner] == 0x01
-        if critical {
-            let flag = field(data, mut inner, ext.end, 0x01)?
-            if body(data, flag) != b"\xff" {
-                return Error(())
+        let critical = if role == Pinned {
+            let present = inner < ext.end && data[inner] == 0x01
+            if present {
+                let flag = field(data, mut inner, ext.end, 0x01)?
+                if body(data, flag) != b"\xff" {
+                    return Error(())
+                }
             }
+            present
+        } else {
+            der_bool(data, mut inner, ext.end)?
         }
         let content = field(data, mut inner, ext.end, 0x04)?
         if inner != ext.end {
@@ -413,52 +462,64 @@ fn usage(data: Bytes, cert: Fields, depth: u64, role: Role) -> Result[Extensions
         if role != Pinned && id == b"\x55\x1d\x11" {
             let mut k = content.start
             let names = field(data, mut k, content.end, 0x30)?
-            if k != content.end || names.start == names.end {
+            if k != content.end {
                 return Error(())
             }
             found.san = Some(names)
         } else if role != Pinned && id == b"\x55\x1d\x1e" {
-            if depth == 0 {
+            let mut k = content.start
+            let seq = field(data, mut k, content.end, 0x30)?
+            if k != content.end {
                 return Error(())
             }
-            found.limits = Some(content)
-        } else if role == Anchor {
-            if critical && id != b"\x55\x1d\x13" && id != b"\x55\x1d\x0f" && id != b"\x55\x1d\x25" {
-                return Error(())
-            }
+            found.limits = Some(seq)
         } else if id == b"\x55\x1d\x13" {
-            constraints(value, depth)?
+            has_bc = true
+            constraints(value, depth, role == Pinned)?
         } else if id == b"\x55\x1d\x0f" {
-            let mut k = 0u64
-            let bits = field(value, mut k, list.len(value), 0x03)?
-            let required = if depth == 0 {
-                0x80u8
-            } else {
-                0x04u8
-            }
-            if k != list.len(value)
-                || bits.end - bits.start < 2
-                || value[bits.start] > 7
-                || (value[bits.start + 1] & required) == 0
-                || (depth == 0 && (value[bits.start + 1] & 4) != 0)
-                || (value[k - 1] & ((1u8 << value[bits.start]) - 1)) != 0 {
-                return Error(())
+            if role == Pinned {
+                let mut k = 0u64
+                let bits = field(value, mut k, list.len(value), 0x03)?
+                let required = if depth == 0 {
+                    0x80u8
+                } else {
+                    0x04u8
+                }
+                if k != list.len(value)
+                    || bits.end - bits.start < 2
+                    || value[bits.start] > 7
+                    || (value[bits.start + 1] & required) == 0
+                    || (depth == 0 && (value[bits.start + 1] & 4) != 0)
+                    || (value[k - 1] & ((1u8 << value[bits.start]) - 1)) != 0 {
+                    return Error(())
+                }
             }
         } else if id == b"\x55\x1d\x25" {
             tls_usage(value, role == Client)?
+        } else if role != Pinned && id == b"\x55\x1d\x1f" {
+            let mut k = content.start
+            let _ = field(data, mut k, content.end, 0x30)?
+            if k != content.end {
+                return Error(())
+            }
+        } else if role != Pinned && id == b"\x2b\x06\x01\x04\x01\xd6\x79\x02\x04\x02" {
+            let mut k = content.start
+            let _ = field(data, mut k, content.end, 0x04)?
+            if k != content.end {
+                return Error(())
+            }
         } else if id == b"\x55\x1d\x1e" || (critical && !(depth == 0 && id == b"\x55\x1d\x11")) {
             return Error(())
         }
     }
-    if role != Anchor && depth > 0 && !set.contains(seen, b"\x55\x1d\x13") {
+    if depth > 0 && !has_bc {
         return Error(())
     }
     Ok(found)
 }
 
-fn valid_signature(der: Bytes, cert: Fields, issuer: Bytes, ca: Fields, allow_rsa: bool) -> bool {
-    if body(der, cert.issuer) != body(issuer, ca.subject)
-        || body(der, cert.signed_algorithm) != body(der, cert.algorithm)
+fn verify_signature_spki(der: Bytes, cert: Fields, issuer_spki: Bytes, allow_rsa: bool) -> bool {
+    if body(der, cert.signed_algorithm) != body(der, cert.algorithm)
         || cert.signature.end - cert.signature.start < 2
         || der[cert.signature.start] != 0 {
         return false
@@ -466,28 +527,55 @@ fn valid_signature(der: Bytes, cert: Fields, issuer: Bytes, ca: Fields, allow_rs
     let algorithm = body(der, cert.algorithm)
     let msg = body(der, cert.tbs)
     let sig = list.slice(der, cert.signature.start + 1, cert.signature.end)
-    match read(issuer) {
-        P256(
-            point,
-        ) => algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02"
-            && p256.verify_der(point, msg, sig),
-        P384(
-            point,
-        ) => algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03"
-            && p384.verify_der(point, msg, sig),
-        Ed25519(key) => algorithm == b"\x06\x03\x2b\x65\x70" && ed25519.verify(key, msg, sig),
-        Invalid => allow_rsa && rsa_signature(issuer, ca.spki, algorithm, msg, sig),
+    let parsed = match read_spki_value(issuer_spki) {
+        Ok(take key) => take key,
+        Error(_) => Invalid,
     }
+    match parsed {
+        P256(point) => if algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02" {
+            p256.verify_der(point, msg, sig)
+        } else if allow_rsa && algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03" {
+            p256.verify_der_sha384(point, msg, sig)
+        } else if allow_rsa && algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x04" {
+            p256.verify_der_sha512(point, msg, sig)
+        } else {
+            false
+        },
+        P384(point) => if algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03" {
+            p384.verify_der(point, msg, sig)
+        } else if allow_rsa && algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02" {
+            p384.verify_der_sha256(point, msg, sig)
+        } else if allow_rsa && algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x04" {
+            p384.verify_der_sha512(point, msg, sig)
+        } else {
+            false
+        },
+        Ed25519(key) => algorithm == b"\x06\x03\x2b\x65\x70" && ed25519.verify(key, msg, sig),
+        Invalid => allow_rsa && rsa_signature(issuer_spki, algorithm, msg, sig),
+    }
+}
+
+fn valid_signature(der: Bytes, cert: Fields, issuer: Bytes, ca: Fields, allow_rsa: bool) -> bool {
+    body(der, cert.issuer) == body(issuer, ca.subject)
+        && verify_signature_spki(der, cert, body(issuer, ca.spki), allow_rsa)
 }
 
 fn window(der: Bytes, cert: Fields) -> Result[(u64, u64), ()] noalloc {
     let mut at = cert.validity.start
     let start = instant(der, mut at, cert.validity.end)?
     let end = instant(der, mut at, cert.validity.end)?
-    if at != cert.validity.end || start >= end {
+    if at != cert.validity.end || start > end {
         return Error(())
     }
     Ok((start, end))
+}
+
+fn same_bytes(a: Bytes, b: Bytes) -> bool noalloc {
+    a == b
+}
+
+fn copy_bytes(a: Bytes) -> Bytes {
+    clone(a)
 }
 
 /// Verify an ordered TLS server chain against its pinned direct issuer key.
@@ -505,7 +593,7 @@ pub fn verify_issuer(
         return Error(Invalid)
     }
     let digest = sha256.hash(list.slice(chain[1], range.start, range.end))
-    if bytebuf.view_inline(digest, 0, 32) != pin {
+    if !same_bytes(bytebuf.view_inline(digest, 0, 32), pin) {
         return Error(UnknownIssuer)
     }
     let mut expiry = 0xffffffffffffffffu64
@@ -539,5 +627,5 @@ pub fn verify_issuer(
             }
         }
     }
-    Ok((clone(bytebuf.view_inline(digest, 0, 32)), expiry))
+    Ok((copy_bytes(bytebuf.view_inline(digest, 0, 32)), expiry))
 }

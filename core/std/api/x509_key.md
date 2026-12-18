@@ -35,9 +35,25 @@ the leaf SAN separately.
 
 ## TLS certificate paths
 
-`verify_chain(chain, roots, purpose, now)` returns `Result[(), CertFailure]`.
+`AnchorSet` is an opaque immutable set of parsed X.509 trust anchors (v1 or v3
+subject, SPKI, and optional name constraints; unknown critical extensions on
+anchors are ignored; distrusted SPKIs are rejected during verification rather
+than loading).
+
+- `anchors_from_der(certs)` parses DER certificates strictly, failing closed
+  with `Invalid` on any unparsable certificate.
+- `anchors_from_der_parsable(certs)` skips unparsable entries and returns
+  `(anchors, skipped)`.
+- `anchors_from_pem(bundle)` parses a PEM bundle strictly, failing closed on
+  malformed PEM, non-`CERTIFICATE` blocks, or unparsable DER.
+- `anchors_from_pem_parsable(bundle)` skips malformed blocks, non-`CERTIFICATE`
+  labels, and unparsable DER, returning `(anchors, skipped)`.
+- `anchor_count(roots)` returns the number of anchors in `roots`. Callers
+  requiring at least one anchor (such as custom `Roots(PEM)`) reject count 0.
+
+`verify_chain(chain, roots, purpose, now_ms)` returns `Result[(), CertFailure]`.
 Pass a DER leaf followed by untrusted candidate intermediates in any order.
-Supply the trusted DER anchors separately. An anchor contributes its subject,
+Supply the trusted `AnchorSet` separately. An anchor contributes its subject,
 public key and name constraints. Its self-signature and lifetime do not
 establish trust. A certificate sent by the peer never adds an anchor.
 
@@ -47,15 +63,19 @@ IP addresses must match an iPAddress SAN. There is no common-name fallback.
 `ClientAuth` checks the client purpose. The caller must separately select
 and authorize a client identity.
 
-The verifier checks every signature to an explicit anchor, validity at
-Unix millisecond `now` (inclusive endpoints), basic constraints, path length,
-key usage, EKU and DNS/IP name constraints over subordinate SANs. It rejects
-unknown critical extensions and unsupported constraints. The leaf must
-carry a P-256, P-384, Ed25519 or RSA encryption key in the supported
-encoding. This checks key framing only. The verifier supports the
-signature pairs of `verify_issuer` plus RSA PKCS#1 v1.5 and RSA-PSS with
-SHA-256, MGF1-SHA256 and a 32-byte PSS salt, using RSA encryption keys
-of 2048 to 8192 bits. Other signature pairs fail closed.
+`now_ms` is Unix milliseconds UTC, floored to whole seconds (`now_ms / 1000`)
+and compared inclusively against `notBefore..=notAfter` (RFC 5280 and
+`rustls-webpki` boundary semantics). The verifier checks every signature to an
+explicit anchor, validity, basic constraints, path length, EKU and name
+constraints over subordinate SANs (plus implicit `directoryName` rejection when
+constrained). Following `rustls-webpki`, `keyUsage` is ignored during chain
+validation, unknown critical extensions on leaf and intermediate certificates
+fail closed, and unsupported name-constraint forms fail closed only when a
+matching name form appears on a subordinate certificate. Supported signatures
+are ECDSA P-256 and P-384 (SHA-256, SHA-384, SHA-512), Ed25519, RSA PKCS#1 v1.5
+(SHA-256, SHA-384, SHA-512, NULL or absent parameters), and RSA-PSS (SHA-256,
+SHA-384, SHA-512, MGF1 with the same hash and salt length equal to hash length)
+for RSA encryption keys of 2048 to 8192 bits. Other signature pairs fail closed.
 
 The search admits up to six intermediates, 100 signature checks, 200000
 candidate visits and 250000 name-constraint comparisons. Certificates are
