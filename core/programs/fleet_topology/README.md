@@ -33,6 +33,17 @@ and observed fault counts. Count directed links from actual receives.
 The separate 40-pair census uses synthetic connection observations. Neither
 number measures allocations in the 50- or 1,000-host scale scenarios.
 
+The scale receipt (`hirsel fleet sim --hosts N --json`) reports `allocations`
+from every kernel transition of every simulated Place. Slots are (node, Place)
+units from the controller's slot producer: `spent` for the incumbent and
+`reserved` for each open permit target. Permits, outbox and settled entries are
+rows in per-Place kernel state. `peak` and `steady` record each field's maximum
+separately, over the whole run and over the steady move rounds. `settled` is
+the final state. The run fails if the running totals disagree with a direct
+scan of every Place or with an independent replay of the slot deltas. The
+scenario configures no slot capacity and opens no links, so the receipt
+reports no capacity, connection or byte counts.
+
 The election trace freezes each observed provider prefix before and after
 the simulated filesystem decision and channel delivery. A refusal has its
 own boundary with zero writes. Every cut must recur with the same identity,
