@@ -612,6 +612,7 @@ fn runtime_reuses_wf_for_authenticated_packed_bodies() {
 
 #[test]
 fn runtime_rechecks_wf_when_a_constant_binding_changes() {
+    publication::precedence_laws::bound_static();
     let fixture = Fixture::constant;
     let harness = Harness::new(LARGE);
     let passes = Verdicts::new(COMPILER);
