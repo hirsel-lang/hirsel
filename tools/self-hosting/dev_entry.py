@@ -68,7 +68,7 @@ def stage(dest: Path | None = None) -> dict:
     with NativeBuildCache.open() as cache, tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         work = Path(tmp)
         built, _ = prepared_build.launcher(cache, work / "build")
-        _, diag_data_sha = diag_catalogue.stage_unit(ROOT, cache=cache)
+        diag_data_sha, rule_links_sha = diag_catalogue.stage_units(ROOT, cache=cache)
         if launcher_inputs() != inputs:
             raise Refused("launcher inputs changed during staging")
         new = work / "staged"
@@ -80,7 +80,7 @@ def stage(dest: Path | None = None) -> dict:
         (new / "hirsel").chmod(0o500)
         record = {
             "inputs": inputs, "scope": built.scope, "key": built.key, "digest": built.digest,
-            "hit": built.hit, "diag_data_sha256": diag_data_sha,
+            "hit": built.hit, "diag_data_sha256": diag_data_sha, "rule_links_sha256": rule_links_sha,
         }
         (new / "record.json").write_text(json.dumps(record, sort_keys=True))
         (new / "record.json").chmod(0o400)
@@ -89,6 +89,20 @@ def stage(dest: Path | None = None) -> dict:
             dest.rename(old)
         new.rename(dest)
     return record
+
+
+def _read_regular_sha256(path: Path) -> str | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            return sha256(stream.read()).hexdigest()
+    finally:
+        os.close(fd)
 
 
 def launcher_image(dest: Path) -> bytes:
@@ -102,9 +116,13 @@ def launcher_image(dest: Path) -> bytes:
         found = cache.lookup(bytes.fromhex(record["scope"]), bytes.fromhex(record["key"]))
     if found is None or sha256(found[0]).hexdigest() != record["digest"]:
         raise Refused(f"the staged development launcher is not in the authenticated cache; run {STAGE}")
-    unit = ROOT / diag_catalogue.UNIT_STAGED_REL
-    if unit.is_symlink() or not unit.is_file() or sha256(unit.read_bytes()).hexdigest() != record["diag_data_sha256"]:
-        raise Refused(f"the staged diagnostic unit is missing or changed; run {STAGE}")
+    for rel, key, label in (
+        (diag_catalogue.UNIT_STAGED_REL, "diag_data_sha256", "diagnostic unit"),
+        (diag_catalogue.LINKS_STAGED_REL, "rule_links_sha256", "rule links unit"),
+    ):
+        expected = record.get(key)
+        if not isinstance(expected, str) or _read_regular_sha256(ROOT / rel) != expected:
+            raise Refused(f"the staged {label} is missing or changed; run {STAGE}")
     return found[0]
 
 

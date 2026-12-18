@@ -361,8 +361,8 @@ def rule_links_unit(unit: bytes) -> bytes:
     return (f"{UNIT_HEADER}pub fn rule_links() -> String {{\n    \"{''.join(lines)}\"\n}}\n").encode('utf-8')
 
 
-def stage_unit(root: Path = ROOT, *, cache=None) -> tuple[Path, str]:
-    """Ensure compiler/hirsel-cli-args/diag_data.hirsel holds verified generated Hirsel data."""
+def stage_units(root: Path = ROOT, *, cache=None) -> tuple[str, str]:
+    """Ensure diag_data.hirsel and rule_links.hirsel hold verified generated Hirsel data."""
     _ensure_paths()
     from tools.compiler_cycle.build_cache import NativeBuildCache
     from tools.compiler_cycle.errors import Refused
@@ -371,22 +371,28 @@ def stage_unit(root: Path = ROOT, *, cache=None) -> tuple[Path, str]:
     dest = root / UNIT_STAGED_REL
     if dest.is_symlink():
         raise Refused(f"symlinked diagnostic unit: {dest}")
+    links = root / LINKS_STAGED_REL
+    if links.is_symlink():
+        raise Refused(f"symlinked rule links: {links}")
     if cache is not None:
         data = explain_data_cached(cache, root)
     else:
         with NativeBuildCache.open() as build_cache:
             data = explain_data_cached(build_cache, root)
     digest = sha256_bytes(data)
-    links = root / LINKS_STAGED_REL
-    if links.is_symlink():
-        raise Refused(f"symlinked rule links: {links}")
     linked = rule_links_unit(data)
+    links_digest = sha256_bytes(linked)
     if not links.is_file() or links.read_bytes() != linked:
         atomic_write_bytes(links, linked, mode=0o444)
-    if dest.is_file() and dest.read_bytes() == data:
-        return dest, digest
-    atomic_write_bytes(dest, data, mode=0o444)
-    return dest, digest
+    if not dest.is_file() or dest.read_bytes() != data:
+        atomic_write_bytes(dest, data, mode=0o444)
+    return digest, links_digest
+
+
+def stage_unit(root: Path = ROOT, *, cache=None) -> tuple[Path, str]:
+    """Ensure compiler/hirsel-cli-args/diag_data.hirsel holds verified generated Hirsel data."""
+    digest, _ = stage_units(root, cache=cache)
+    return root / UNIT_STAGED_REL, digest
 
 
 def stage(root: Path = ROOT) -> Path | None:

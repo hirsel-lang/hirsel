@@ -676,6 +676,32 @@ def main():
     st, out, err = hosts("test", "split_bytes", "--exact", split_exact)
     assert st == 0 and err == b"" and (b"pass executed " + split_exact.encode()) in out, (st, out[:200], err[:200])
 
+    # Staged LSP rule_links.hirsel is bound to the verified catalogue; missing, altered or symlinked is refused before parse.
+    lsp_listed = checkout("test", "hirsel-lsp", "--list", "--json")
+    assert lsp_listed[0] in (0, 1) and lsp_listed[2] == b"" and b"rule_links.hirsel" not in lsp_listed[1], lsp_listed
+    assert json.loads(lsp_listed[1])["command"] == "test", lsp_listed
+    rule_links = ROOT / "compiler/hirsel-lsp/rule_links.hirsel"
+    rule_links_saved = rule_links.read_bytes()
+    try:
+        rule_links.unlink()
+        refused(checkout("test", "hirsel-lsp", "--list", "--json"), b"rule links unit is missing or changed")
+        rule_links.write_bytes(rule_links_saved.replace(b"pub fn rule_links()", b"pub fn rule_links(broken!)", 1))
+        refused(checkout("test", "hirsel-lsp", "--list", "--json"), b"rule links unit is missing or changed")
+        rule_links.unlink()
+        with tempfile.TemporaryDirectory() as link_tmp:
+            target = Path(link_tmp) / "rule_links.hirsel"
+            target.write_bytes(rule_links_saved)
+            rule_links.symlink_to(target)
+            refused(checkout("test", "hirsel-lsp", "--list", "--json"), b"rule links unit is missing or changed")
+            rule_links.unlink()
+    finally:
+        if rule_links.exists() or rule_links.is_symlink():
+            rule_links.unlink()
+        rule_links.write_bytes(rule_links_saved)
+        rule_links.chmod(0o444)
+    assert checkout("test", "hirsel-lsp", "--list", "--json") == lsp_listed
+    assert checkout("explain", "index") == (0, (ROOT / "docs/index.md").read_bytes(), b"")
+
     for path, data in ((ROOT / "compiler/hirsel-cli-args/dev_entry_probe.hirsel", b"fn probe() {}\n"),
                        (ROOT / "core/core/string.hirsel", (ROOT / "core/core/string.hirsel").read_bytes() + b"\n"),
                        (ROOT / "core/std/sha256.hirsel", (ROOT / "core/std/sha256.hirsel").read_bytes() + b"\n"),
