@@ -198,6 +198,36 @@ def exercise(compiler, kit, standard=None):
         assert short["body"] != enough["body"] and short["meta"]["compile"]["compiled"] == 0
         assert execute("restore root", root(352), 41)["body"] == enough["body"]
 
+        # MEM-34: lib's manifest bounds lib's constants. Each warm transition changes only that
+        # manifest, so a refusal follows a warm hit on the same sources. count(1000) takes 1,002
+        # steps (the entry, the call and 1,000 back edges) and two activations.
+        counted = dict(FILES)
+        lib = "lib/hirsel.hcfg"
+        counted["lib/lib.hirsel"] = FILES["lib/lib.hirsel"].replace(b"Number(n: 41)", b"Number(n: int.narrow(SMALL - 959))") + (
+            b"fn count(n: u64) -> u64 { let mut i: u64 = 0; while i < n { i += 1 }; i }\n"
+            b"const SMALL: u64 = count(1000)\n")
+
+        def budget(fields, files=counted):
+            limits = f"    comptime: Some(Comptime({fields})),\n    sources:".encode()
+            return capture({**files, lib: files[lib].replace(b"    sources:", limits)})
+
+        plain = execute("default budget", capture(counted), 41)
+        explicit = "steps: 16777216, bytes: 67108864, activations: 4096, package_steps: 33554432"
+        assert execute("explicit defaults", budget(explicit), 41)["body"] == plain["body"]
+        assert execute("exact steps", budget("steps: 1002"), 41)["body"] == plain["body"]
+        request("one step short", budget("steps: 1001"), refuse=b"(OutOfTime, MEM-34, steps=1001)")
+        request("zero steps", budget("steps: 0"), refuse=b"(OutOfTime, MEM-34, steps=0)")
+        assert execute("zero steps, no computed constant", budget("steps: 0", FILES), 41)["body"] == first["body"]
+        assert execute("exact activations", budget("activations: 2"), 41)["body"] == plain["body"]
+        request("one activation short", budget("activations: 1"), refuse=b"(Activations, MEM-34, activations=1)")
+        assert execute("exact package steps", budget("package_steps: 1002"), 41)["body"] == plain["body"]
+        request("package one step short", budget("package_steps: 1001"), refuse=b"package_steps=1001)")
+        request("activations past u32", budget("activations: 4294967296"), refuse=b"invalid unsigned integer")
+        request("unknown budget field", budget("seconds: 1"), refuse=b"unsupported package field")
+        request("not a budget", capture({**counted, lib: counted[lib].replace(
+            b"    sources:", b"    comptime: Some(Build(steps: 1)),\n    sources:")}), refuse=b"expected Comptime")
+        assert execute("restore budget", capture(counted), 41)["meta"]["checked"] == 0
+
         # A disconnected member still binds the production lock. Its sources
         # and the application's test-only bindings never enter this program.
         wide = dict(FILES)
