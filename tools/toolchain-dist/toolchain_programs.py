@@ -249,7 +249,15 @@ def install_library(libraries, name, output, compiler):
         raise ValueError(f'installed directory {name} names no toolchain library')
     (output / name).mkdir(parents=True, exist_ok=True)
     (output / name / f'{name}.capture').write_bytes(capture)
-    (output / name / f'{name}.sha256').write_text(hashlib.sha256(capture).hexdigest() + '\n')
+    digest = hashlib.sha256(capture).hexdigest()
+    (output / name / f'{name}.sha256').write_text(digest + '\n')
+    sources = output / name / 'src'
+    for path in ['hirsel.hcfg', *manifest['sources']]:
+        (sources / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(libraries / package / path, sources / path)
+    _, installed = library_capture(sources, compiler)
+    if hashlib.sha256(installed).hexdigest() != digest:
+        raise ValueError(f'installed directory {name}: src/ does not match the pinned capture')
 
 
 def helpers(product, root, source, work, host_image, retain_image):
@@ -263,14 +271,16 @@ def helpers(product, root, source, work, host_image, retain_image):
             build.build(name, host_image if helper.get('embedded') else directory / name)
 
 
-def built(name, digest='0' * 64, installs=()):
+def built(name, digest='0' * 64, installs=(), libraries=Path(__file__).resolve().parents[2] / 'core'):
     """What the build of helper `name` leaves in its directory: the image, the
     detached DWARF `hirsel build -o` writes for an ELF image with no GNU build ID
-    (docs/spec/profiling.md), and each directory it `installs`. `digest` stands for
-    the image's."""
+    (docs/spec/profiling.md), and each directory it `installs` with the library's
+    sources under src/. `digest` stands for the image's."""
     return sorted([f'.hirsel-debug/{digest}.debug', name,
                    *(f'{directory}/{directory}.{suffix}' for directory in installs
-                     for suffix in ('capture', 'sha256'))])
+                     for suffix in ('capture', 'sha256')),
+                   *(f'{directory}/src/{path}' for directory in installs
+                     for path in ['hirsel.hcfg', *hcfg.package(libraries / directory.partition('@')[0])['sources']])])
 
 
 def installed(product, digest='0' * 64, sources=Path(__file__).resolve().parents[2] / 'core'):
