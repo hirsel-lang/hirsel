@@ -521,5 +521,11 @@ def python_gates(out, reads, root):
     out.append("\n" + call("hirsel_script_test", name="bench-http-services", script="bench/http/test_services.py",
                             data=["bench/http/services.py", "bench/http/b1.py", "bench/http/allocations.py"],
                             needs_llvm=False))
+    out.append("\n" + call("hirsel_script_test", name="bench-concurrent-claims-results",
+                            script="bench/concurrent-claims/test_results.py",
+                            data=["bench/concurrent-claims/run.py", "bench/concurrent-claims/results.py",
+                                  "bench/concurrent-claims/cell.py", "core/tools/timing_shield.py",
+                                  "core/tools/bench_cpus.py"],
+                            needs_llvm=False))
     out.append("\n" + call("hirsel_script_test", name="bench-micro-http-instructions", script="bench/micro/http/test_instructions.py",
                             data=Raw('glob(["bench/micro/http/**"])')))
