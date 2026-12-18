@@ -1,0 +1,208 @@
+pub type Projection: key {
+    version: Option[u64],
+    images: List[(u32, client.kernel.Image)],
+    pending: List[Bytes],
+    ended: Option[client.wire.EndReason],
+}
+
+pub type Verdict = Complete(Projection) | Partial(List[TapRange], List[String])
+
+fn empty() -> Projection {
+    Projection(version: None, images: list.new(), pending: list.new(), ended: None)
+}
+
+fn remove_image(mut p: Projection, handle: u32) -> Option[client.kernel.Image] {
+    for i in 0 .. list.len(p.images) {
+        let (id, _) = p.images[i]
+        if id == handle {
+            let (_, take image) = std.list.remove(mut p.images, i)
+            return Some(take image)
+        }
+    }
+    None
+}
+
+fn forget(mut p: Projection, fates: List[client.wire.Fate]) {
+    for fate in fates {
+        for i in 0 .. list.len(p.pending) {
+            if p.pending[i] == fate.intent {
+                let _ = std.list.remove(mut p.pending, i)
+                break
+            }
+        }
+    }
+}
+
+fn fold(mut p: Projection, entry: TapEntry, output: client.wire.StepOutput) -> bool {
+    if !entry.refused && entry.input == "host.call" {
+        if let Some(id) = entry.intent {
+            list.push(mut p.pending, clone(id))
+        }
+    }
+    let Some(Page(page)) = output.pull else {
+        return true
+    }
+    match page.unit {
+        Batch(batch) => {
+            if batch.version != None {
+                p.version = batch.version
+            }
+            for group in batch.groups {
+                let handle = match group {
+                    Complete(id, ..) => id,
+                    Delta(id, ..) => id,
+                }
+                let Some(version) = batch.version else {
+                    return false
+                }
+                let previous = remove_image(mut p, handle)
+                let Ok(take image) = client.kernel.apply_image(previous, version, group) else {
+                    return false
+                }
+                list.push(mut p.images, (handle, take image))
+            }
+            forget(mut p, batch.fates)
+        },
+        Gap(gap) => {
+            for id in gap.handles {
+                let _ = remove_image(mut p, id)
+            }
+            forget(mut p, gap.fates)
+        },
+        Ended(end) => {
+            if let Subscription(id, _) = end.reason {
+                let _ = remove_image(mut p, id)
+            } else {
+                p.images = list.new()
+                p.ended = Some(clone(end.reason))
+            }
+            forget(mut p, end.fates)
+        },
+        _ => {},
+    }
+    true
+}
+
+fn fold_entry(mut p: Projection, entry: TapEntry) -> bool {
+    let Some(raw) = entry.payload_output else {
+        return false
+    }
+    let codec: std.codec.Codec[client.wire.StepOutput] = std.codec.of()
+    let Ok(take output) = std.codec.decode(codec, raw) else {
+        return false
+    }
+    fold(mut p, entry, output)
+}
+
+fn timeline(data: TapRecording, after: Option[u64]) -> List[String] {
+    let mut rows: List[String] = list.new()
+    for entry in data.entries {
+        if let Some(start) = after {
+            if entry.sequence <= start {
+                continue
+            }
+        }
+        list.push(mut rows, "\(entry.sequence) \(entry.input)")
+    }
+    take rows
+}
+
+pub fn replay(data: TapRecording) -> Verdict {
+    let mut holes: List[TapRange] = list.new()
+    let first = if list.len(data.entries) == 0 {
+        data.next
+    } else {
+        data.entries[0].sequence
+    }
+    if data.capture != Payload || data.checkpoint == None {
+        list.push(
+            mut holes,
+            TapRange(from: 0, to: int.saturating_sub(data.next, 1), reason: "CaptureLevel"),
+        )
+    } else if data.checkpoint_sequence != first {
+        list.push(
+            mut holes,
+            TapRange(
+                from: data.checkpoint_sequence,
+                to: int.saturating_sub(first, 1),
+                reason: "MissingStart",
+            ),
+        )
+    }
+    for hole in data.lost {
+        list.push(mut holes, clone(hole))
+    }
+    if list.len(holes) == 0 {
+        let mut projection = option.unwrap(clone(data.checkpoint))
+        let mut expected = first
+        for entry in data.entries {
+            if entry.sequence != expected || !fold_entry(mut projection, entry) {
+                lose(mut holes, entry.sequence, "Malformed")
+                break
+            }
+            expected += 1
+        }
+        if list.len(holes) == 0 {
+            if expected == data.next {
+                return Complete(take projection)
+            }
+            lose(mut holes, expected, "Malformed")
+        }
+    }
+    Partial(take holes, timeline(data, None))
+}
+
+pub type WorldEvidence {
+    fixture: String,
+    driver: String,
+    verdict: String,
+    concurrent_writers_recorded: bool,
+}
+
+pub type ServingEvidence {
+    tape: String,
+    verdict: String,
+}
+
+pub type Repro {
+    format: String,
+    grade: u8,
+    recording: TapRecording,
+    projection: Verdict,
+    world: Option[WorldEvidence],
+    serving: Option[ServingEvidence],
+}
+
+pub fn export_repro(
+    data: TapRecording,
+    world: Option[WorldEvidence],
+    serving: Option[ServingEvidence],
+) -> Repro {
+    let verdict = replay(data)
+    let mut grade = 0u8
+    let mut scenario: Option[WorldEvidence] = None
+    let mut operator: Option[ServingEvidence] = None
+    if let Complete(_) = verdict {
+        grade = 1
+        if let Some(w) = world {
+            if w.fixture != "" && w.driver != "" && w.verdict != "" {
+                scenario = Some(clone(w))
+                grade = 2
+            }
+        }
+    }
+    if let Some(tape) = serving {
+        if tape.tape != "" && tape.verdict != "" {
+            operator = Some(clone(tape))
+            grade = 3
+        }
+    }
+    Repro(
+        format: "hirsel.repro.v1",
+        grade,
+        recording: clone(data),
+        projection: take verdict,
+        world: take scenario,
+        serving: take operator,
+    )
+}

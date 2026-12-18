@@ -1,0 +1,232 @@
+pub type TapCapture: key = Metadata | Payload
+
+pub type TapEntry: key {
+    sequence: u64,
+    at: u64,
+    input: String,
+    intent: Option[Bytes],
+    effects: List[String],
+    page: Option[String],
+    refused: bool,
+    payload_input: Option[Bytes],
+    payload_output: Option[Bytes],
+}
+
+pub type TapRange: key {
+    from: u64,
+    to: u64,
+    reason: String,
+}
+
+pub type TapRedaction: key {
+    sequence: u64,
+    field: String,
+}
+
+pub type TapRecording: key {
+    format: String,
+    contract: Option[String],
+    subprotocol: String,
+    scope: String,
+    principal: Option[Bytes],
+    capture: TapCapture,
+    checkpoint_sequence: u64,
+    checkpoint: Option[Projection],
+    next: u64,
+    entries: List[TapEntry],
+    redactions: List[TapRedaction],
+    lost: List[TapRange],
+}
+
+pub opaque type Recorder {
+    data: TapRecording,
+    ring: u64,
+    current: Projection,
+    handles: List[(u32, client.wire.Want)],
+    intents: List[ObservedIntent],
+}
+
+pub fn new(
+    scope: String,
+    capture: TapCapture,
+    ring: u64,
+    contract: Option[String],
+    subprotocol: String,
+) -> Option[Recorder] {
+    if ring == 0 {
+        return None
+    }
+    let data = TapRecording(
+        format: "hirsel.tap.v1",
+        contract: clone(contract),
+        subprotocol: clone(subprotocol),
+        scope: clone(scope),
+        principal: None,
+        capture,
+        checkpoint_sequence: 0,
+        checkpoint: if capture == Payload {
+            Some(empty())
+        } else {
+            None
+        },
+        next: 0,
+        entries: list.new(),
+        redactions: list.new(),
+        lost: list.new(),
+    )
+    Some(Recorder(
+        data: take data,
+        ring,
+        current: empty(),
+        handles: list.new(),
+        intents: list.new(),
+    ))
+}
+
+pub fn recording(recorder: Recorder) -> TapRecording {
+    clone(recorder.data)
+}
+
+fn lose(mut lost: List[TapRange], sequence: u64, reason: String) {
+    let n = list.len(lost)
+    if n > 0 && lost[n - 1].to + 1 == sequence && lost[n - 1].reason == reason {
+        lost[n - 1].to = sequence
+        return
+    }
+    list.push(mut lost, TapRange(from: sequence, to: sequence, reason: clone(reason)))
+}
+
+fn encode_input(
+    mut data: TapRecording,
+    sequence: u64,
+    input: client.wire.StepInput,
+) -> Option[Bytes] {
+    let codec: std.codec.Codec[client.wire.StepInput] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    if let Completed(id, Credential(Some(_))) = input {
+        list.push(mut data.redactions, TapRedaction(sequence, field: "Completed.Credential"))
+        if let Error(_) = std.codec.encode(codec, mut raw, Completed(id, Credential(None))) {
+            return None
+        }
+    } else {
+        if let Error(_) = std.codec.encode(codec, mut raw, input) {
+            return None
+        }
+    }
+    Some(take raw)
+}
+
+fn evict(mut data: TapRecording) {
+    let old = std.list.remove(mut data.entries, 0)
+    if let Some(mut checkpoint) = data.checkpoint {
+        if old.payload_output != None && !fold_entry(mut checkpoint, old) {
+            lose(mut data.lost, old.sequence, "Malformed")
+        }
+    } else {
+        lose(mut data.lost, old.sequence, "Evicted")
+    }
+    data.checkpoint_sequence = old.sequence + 1
+    if list.len(data.redactions) > 0 && data.redactions[0].sequence == old.sequence {
+        let _ = std.list.remove(mut data.redactions, 0)
+    }
+}
+
+pub fn record(
+    mut recorder: Recorder,
+    input: client.wire.StepInput,
+    output: client.wire.StepOutput,
+    at: u64,
+) {
+    let sequence = recorder.data.next
+    recorder.data.next += 1
+    let mut entry = TapEntry(
+        sequence,
+        at,
+        input: input_label(input),
+        intent: None,
+        effects: list.new(),
+        page: None,
+        refused: output.refusal != None,
+        payload_input: None,
+        payload_output: None,
+    )
+    for effect in output.effects {
+        list.push(mut entry.effects, effect_label(effect))
+    }
+    if let Some(Page(page)) = output.pull {
+        entry.page = Some(page_label(page.unit))
+    }
+    let payload = recorder.data.capture == Payload
+    if payload {
+        let mut raw: Bytes = list.new()
+        entry.payload_input = encode_input(mut recorder.data, sequence, input)
+        let codec: std.codec.Codec[client.wire.StepOutput] = std.codec.of()
+        if entry.payload_input == None || result.is_err(std.codec.encode(codec, mut raw, output)) {
+            entry.payload_input = None
+            lose(mut recorder.data.lost, sequence, "Unencodable")
+        } else {
+            entry.payload_output = Some(take raw)
+        }
+    }
+    match input {
+        Host(Call(id, want, arg, _, _)) => {
+            entry.intent = Some(clone(id))
+            if !entry.refused {
+                let arguments: Option[Bytes] = if payload {
+                    Some(clone(arg))
+                } else {
+                    None
+                }
+                list.push(
+                    mut recorder.intents,
+                    ObservedIntent(
+                        intent: clone(id),
+                        entry: clone(want),
+                        arguments: take arguments,
+                    ),
+                )
+            }
+        },
+        Host(Subscribe(handle, want, _)) => {
+            if !entry.refused {
+                forget_handle(mut recorder, handle)
+                list.push(mut recorder.handles, (handle, clone(want)))
+            }
+        },
+        Host(Unsubscribe(handle)) => {
+            if !entry.refused {
+                forget_handle(mut recorder, handle)
+            }
+        },
+        Received(_, Welcome(caller, ..)) => {
+            recorder.data.principal = Some(clone(caller.subject))
+        },
+        _ => {},
+    }
+    if payload && entry.payload_output != None {
+        if !fold(mut recorder.current, entry, output) {
+            lose(mut recorder.data.lost, sequence, "Malformed")
+        }
+    }
+    if let Some(Page(page)) = output.pull {
+        settle(mut recorder.intents, page.unit)
+    }
+    list.push(mut recorder.data.entries, take entry)
+    if list.len(recorder.data.entries) > recorder.ring {
+        evict(mut recorder.data)
+    }
+}
+
+pub fn step(
+    mut recorder: Recorder,
+    mut state: client.kernel.ClientState,
+    input: client.wire.StepInput,
+    arrival_us: u64,
+    frame_bytes: u64,
+    from_peer: bool,
+    at: u64,
+) -> client.wire.StepOutput {
+    let output = client.kernel.step(mut state, input, arrival_us, frame_bytes, from_peer)
+    record(mut recorder, input, output, at)
+    take output
+}
