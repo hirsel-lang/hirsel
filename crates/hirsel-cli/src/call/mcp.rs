@@ -633,32 +633,108 @@ mod tests {
 
     #[test]
     fn mcp_schema_projects_variants_bytes_and_refuses_invalid_codec() {
-        let variant = Schema::value(
-            json!([19, 0]),
-            vec![json!({
-                "kind": 1,
-                "name": "Choice",
-                "body": [
-                    {"name": "Empty", "fields": [], "removed": false},
-                    {"name": "Drop", "fields": [], "removed": true},
-                    {"name": "Raw", "fields": [{"type": [14, [3]], "removed": false}], "removed": false},
-                    {"name": "Pair", "fields": [
-                        {"type": [16, [1]], "removed": false},
-                        {"type": [17, [13], [7]], "removed": false}
-                    ], "removed": false}
-                ]
-            })],
-        );
-        let projected = input_schema(&variant).unwrap();
+        let variant = Schema::read(
+            b"\x03\x01\0\0\0\x06\0\0\0Choice\0\0\0\0\x01\x04\0\0\0\
+              \0\x05\0\0\0Empty\0\0\0\0\
+              \x01\x04\0\0\0Drop\x01\0\0\0\x06\
+              \0\x03\0\0\0Raw\x01\0\0\0\x0e\x03\
+              \0\x04\0\0\0Pair\x02\0\0\0\x10\x01\x11\x0d\x07\
+              \x13\0\0\0\0",
+        )
+        .unwrap();
+        let manifest = json!({
+            "version": 2, "launch": {"digest": [], "target": "test", "n_place": "0"},
+            "entries": [{
+                "kind": "compute", "module": ["m"], "name": "pick",
+                "identity": b"\x03app@1/m/pick(take app@1/m/Choice)->u64".to_vec(),
+                "args": variant, "result": Schema::read(&[3, 0, 0, 0, 0, 6]).unwrap(),
+                "args_fp": "1", "result_fp": "2", "slots": []
+            }]
+        });
+        let drive = Drive::new(
+            Catalog::read(manifest.to_string().as_bytes()).unwrap(),
+            Url::parse("ws://127.0.0.1:1/").unwrap(),
+            vec![],
+            Duration::from_secs(1),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let tools = drive.tool_list().unwrap();
+        assert_eq!(tools[0]["name"], "m.pick");
+        let projected = &tools[0]["inputSchema"];
         assert_eq!(projected["properties"]["arg"]["$ref"], "#/$defs/0");
+        assert_eq!(projected["required"], json!(["arg"]));
         let one_of = projected["$defs"]["0"]["oneOf"].as_array().unwrap();
         assert_eq!(one_of.len(), 3);
-        assert_eq!(one_of[0]["properties"]["tag"]["const"], "Empty");
+        assert_eq!(one_of[0]["properties"], json!({"tag": {"const": "Empty"}}));
+        assert_eq!(one_of[0]["required"], json!(["tag"]));
+        assert_eq!(one_of[1]["properties"]["tag"]["const"], "Raw");
+        assert_eq!(one_of[1]["required"], json!(["tag", "value"]));
         assert_eq!(
             one_of[1]["properties"]["value"],
             json!({"type": "string", "pattern": "^(?:[0-9a-fA-F]{2})*$"})
         );
-        assert_eq!(one_of[2]["properties"]["values"]["minItems"], 2);
+        assert_eq!(one_of[2]["properties"]["tag"]["const"], "Pair");
+        assert_eq!(one_of[2]["required"], json!(["tag", "values"]));
+        let tuple = &one_of[2]["properties"]["values"];
+        assert_eq!(tuple["minItems"], 2);
+        assert_eq!(tuple["maxItems"], 2);
+        assert_eq!(tuple["items"], false);
+        let option = &tuple["prefixItems"][0]["oneOf"];
+        let result = &tuple["prefixItems"][1]["oneOf"];
+        assert_eq!(option[0]["properties"]["tag"]["const"], "None");
+        assert_eq!(option[1]["properties"]["tag"]["const"], "Some");
+        assert_eq!(option[1]["properties"]["value"]["type"], "boolean");
+        assert_eq!(result[0]["properties"]["tag"]["const"], "Ok");
+        assert_eq!(result[0]["properties"]["value"]["type"], "string");
+        assert_eq!(result[1]["properties"]["tag"]["const"], "Error");
+        assert_eq!(result[1]["properties"]["value"]["minimum"], -128);
+
+        let args = &drive.entries[0].args;
+        let argument = |value: Value| schema_arguments(args, json!({"arg": value}));
+        for (value, bytes) in [
+            (json!({"tag": "Empty"}), vec![0, 0, 0, 0]),
+            (
+                json!({"tag": "Raw", "value": "00ff"}),
+                vec![2, 0, 0, 0, 2, 0, 0, 0, 0, 255],
+            ),
+            (
+                json!({"tag": "Pair", "values": [{"tag":"Some","value":true},{"tag":"Error","value":-2}]}),
+                vec![3, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 254],
+            ),
+            (
+                json!({"tag": "Pair", "values": [{"tag":"None"},{"tag":"Ok","value":"a"}]}),
+                vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, b'a'],
+            ),
+        ] {
+            assert_eq!(argument(value.clone()).unwrap(), bytes);
+            assert_eq!(decode(args, &bytes).unwrap(), value);
+        }
+        for (value, reason) in [
+            (
+                json!({"tag":"Empty","value":0}),
+                ".Empty: unexpected key \"value\"",
+            ),
+            (
+                json!({"tag":"Drop"}),
+                "value expected Choice, got {\"tag\":\"Drop\"}",
+            ),
+            (json!({"tag":"Raw"}), ".Raw: needs \"value\""),
+            (
+                json!({"tag":"Pair","values":[{"tag":"None"}]}),
+                ".Pair: needs \"values\" with 2 items",
+            ),
+            (
+                json!({"tag":"Pair","values":[{"tag":"Some"},{"tag":"Ok","value":"a"}]}),
+                ".Pair[0]: Some needs \"value\"",
+            ),
+            (
+                json!({"tag":"Pair","values":[{"tag":"None"},{"tag":"Error","value":128}]}),
+                ".Pair[1].Error: 128 is outside -128..=127",
+            ),
+        ] {
+            assert_eq!(argument(value).unwrap_err().to_string(), reason);
+        }
 
         let bad = Schema::value(json!([99]), vec![]);
         assert_eq!(
