@@ -459,14 +459,11 @@ digest, the plaintext to receive and the plaintext it expects to be sent.
 
 ### TLS-5: Secrets
 
-```hirsel core
+```hirsel signatures core/secret
 pub fn seal(take b: Bytes, uses: String) -> Result[Secret[Bytes], (SecretError, Bytes)]
 pub fn narrow[T](s: Secret[T], uses: String) -> Result[Secret[T], SecretError]
 pub fn share[T](s: Secret[T]) -> Secret[T] noalloc
 pub fn render[T](s: Secret[T]) -> View[String] in s noalloc
-pub type SendFailure { cause: NetError, spent: bool }
-pub fn send_secret(mut w: WriteHalf, wire: Bytes, secrets: List[Secret[Bytes]], marks: List[u64], until: Until) -> Result[(), SendFailure] waits
-pub type SecretError: codec + cross = Invalid | Capacity(Capacity)
 pub fn ticket_key(r: Random) -> Result[Secret[Bytes], KeyError]
 pub fn ticket_seal(key: Secret[Bytes], psk: Secret[Bytes], scope: Bytes, metadata: Bytes, mut out: Bytes) -> Result[u64, KeyError]
 pub fn ticket_open(key: Secret[Bytes], ticket: Bytes, scope: Bytes, mut metadata: Bytes) -> Result[Secret[Bytes], KeyError]
@@ -476,6 +473,15 @@ pub fn sign(key: Secret[Bytes], alg: SignAlg, r: Random, msg: Bytes, mut out: By
 pub fn sign_key(alg: SignAlg, r: Random, uses: String, mut public: Bytes) -> Result[Secret[Bytes], KeyError]
 pub fn sign_key_from_seed(alg: SignAlg, seed: Secret[Bytes], uses: String, mut public: Bytes) -> Result[Secret[Bytes], KeyError]
 pub fn public_key(key: Secret[Bytes], alg: SignAlg, mut out: Bytes) -> Result[u64, KeyError]
+```
+
+```hirsel signatures core/tls
+pub type SendFailure { cause: NetError, spent: bool }
+pub fn send_secret(mut w: WriteHalf, wire: Bytes, secrets: List[Secret[Bytes]], marks: List[u64], until: Until) -> Result[(), SendFailure] waits
+```
+
+```hirsel signatures core/core
+pub type SecretError: codec + cross = Invalid | Capacity(Capacity)
 pub type KeyError = Denied | Invalid | Tampered | Capacity(Capacity)
 pub type SignAlg = Ed25519 | P256 | Rs256 | MlDsa65
 ```
