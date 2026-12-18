@@ -1,0 +1,241 @@
+// The isolated live boundary has exactly one Tasks requirement. Reaching
+// task operations from any other root still fails closed.
+pub fn task_root(c: check.Checked) -> bool {
+    let Some(entry) = c.entry else { return false }
+    let params = view c.signatures[int.widen(entry)].params
+    list.len(params) == 1 && params[0] == types.TASKS
+}
+
+const TASK_BODY: u8 = 12
+
+// Source references stay local to the body across session repairs. The
+// runtime's file directory binds each range to its current source offset.
+pub fn task_base(index: u64) -> u64 { (index + 1) << 32 }
+
+fn task_site(mut l: Lower) -> ir.ValueId {
+    let site = l.program.task_base + int.widen::[u32, u64](l.site)
+    constant(mut l, site)
+}
+
+fn task_tick(mut l: Lower) {
+    if l.program.tasks && l.cur != None {
+        let site = task_site(mut l)
+        let _ = runtime(mut l, "task_tick", [site], 0, true)
+    }
+}
+
+// One Direct adapter per checked function. The outer SysV callback
+// establishes Context and passes the two pinned, word-aligned slots.
+fn task_body(m: source.syntax.Module, c: check.Checked, f: u32, mut p: Program) -> Result[ir.Body, String] {
+    let sig = view c.signatures[int.widen(f)]
+    let mut l = fresh(c, types.UNIT, replace(mut p, blank()))
+    let first = block(mut l, 2)
+    l.cur = Some(first)
+    let args = params_of(l, first)
+    let lifted = int.widen::[u32, u64](f) >= list.len(m.functions)
+    let x = read_words(mut l, args[1], 0, words(m, c, sig.params[if lifted { 1u64 } else { 0u64 }]))
+    let n = words(m, c, sig.result)
+    let base = direct_base(mut l, f, n)
+    let mut passed: List[ir.Arg] = []
+    if lifted {
+        let env = constant(mut l, 0)
+        marshal(mut l, [[env], take x], [], [false, false], base, mut passed)?
+    } else {
+        marshal(mut l, [take x], [], [false], base, mut passed)?
+    }
+    let result = direct_result(mut l, f, n, base, take passed)
+    store_words(mut l, args[0], 0, result)
+    ret(m, c, mut l, [])
+    assemble(take l, mut p)
+}
+
+fn task_layout(m: source.syntax.Module, c: check.Checked, mut l: Lower, layout_ptr: ir.ValueId, at: u64, ty: u32) -> Result[u64, String] {
+    let Some(size) = types.logical_size(m, c.tys, c.field_ty, ty) else { return Error("unsupported task layout") }
+    if needs_drop(m, c, mut l, ty) || types.reader_result(m, c.tys, ty) {
+        return Error("task payload requires a cleanup recipe")
+    }
+    let count = constant(mut l, 8 * words(m, c, ty))
+    let align = constant(mut l, 8)
+    let logical = constant(mut l, size)
+    let clean = constant(mut l, 0)
+    store_words(mut l, layout_ptr, at, [count, align, logical, clean])
+    Ok(size)
+}
+
+fn spawn_task(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source.syntax.ExprId, args: source.syntax.Range, ty: u32, attempt: bool) -> Result[Values, String] {
+    let first = check.low(args)
+    let callback: u64 = int.widen(m.args[first + 3].value.index)
+    let (f, param) = if c.kind[callback] == check.FUNCTION_VALUE {
+        (c.target[callback], 0u64)
+    } else if let source.syntax.Closure(..) = source.syntax.expr(m, m.args[first + 3].value) {
+        let k: u64 = int.widen(c.target[callback])
+        if !list.is_empty(c.lifted[k].captures) { return refuse(m, e, "capturing task callback") }
+        (int.narrow(list.len(m.functions) + k), 1u64)
+    } else { return refuse(m, e, "indirect task callback") }
+    let sig = view c.signatures[int.widen(f)]
+    if list.len(sig.params) != param + 1 || sig.modes[param] != source.syntax.TAKE
+        || l.program.header_counts[int.widen(f)] != 0 || sig.result == types.NEVER {
+        return refuse(m, e, "unsupported task callback")
+    }
+    let grant = one(sub(m, c, mut l, m.args[first].value)?)
+    let budget = one(sub(m, c, mut l, m.args[first + 1].value)?)
+    let input = sub(m, c, mut l, m.args[first + 2].value)?
+    if l.cur == None { return Ok(None) }
+    let data = scratch_words(mut l, list.len(input) + 1)
+    store_words(mut l, data, 0, input)
+    let layout_ptr = scratch_words(mut l, 8)
+    let _ = task_layout(m, c, mut l, layout_ptr, 0, sig.params[param])?
+    let size = task_layout(m, c, mut l, layout_ptr, 4, sig.result)?
+    let ir.Direct(adapter) = helper(mut l, TASK_BODY, f) else { fail("missing task adapter") }
+    let body = one(call(mut l, ir.TaskEntry(adapter), [], 1, false))
+    let site = task_site(mut l)
+    task_tick(mut l)
+    let got = runtime(mut l, "task_spawn", [grant, budget, data, body, layout_ptr, site], 2, true)
+    let ok = block(mut l, 0)
+    let no = block(mut l, 0)
+    let done = block(mut l, words(m, c, ty))
+    branch(mut l, got[0], ok, no)
+    l.cur = Some(ok)
+    let out = if attempt { variant_value(m, c, mut l, ty, 0, [got[0]]) } else { [got[0]] }
+    jump(mut l, done, out)
+    l.cur = Some(no)
+    let fixed = constant(mut l, 288 + size)
+    let total = wrap(mut l, ir.Add, budget, fixed)
+    let overflow = compare(mut l, ir.Lt, types.U64, total, budget)
+    let max = constant(mut l, 18446744073709551615)
+    let requested = select(mut l, overflow, max, total)
+    if attempt {
+        let mut back: List[ir.ValueId] = [requested, got[1]]
+        list.append(mut back, input)
+        let refused = variant_value(m, c, mut l, ty, 1, back)
+        jump(mut l, done, refused)
+    } else {
+        let _ = runtime(mut l, "task_raise_capacity", [site, requested, got[1]], 0, true)
+        close(mut l, ir.Unreachable)
+    }
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}
+
+fn join_task(m: source.syntax.Module, c: check.Checked, mut l: Lower, arg: source.syntax.ExprId, ty: u32, poll: bool) -> Result[Values, String] {
+    let h = type_at(c, arg)
+    let types.TaskOf(t) = c.tys[int.widen(h)] else { return Error("expected a task handle") }
+    let Some(take v) = value_at(m, c, mut l, arg, MOVE)? else { return Ok(None) }
+    let handle = one(v)
+    // A refused step or cancelled join leaves the caller responsible for
+    // abandonment. Only successful completion or a poll transfers the handle.
+    list.push(mut l.scope, Temp(values: take v, ty: h))
+    let n = words(m, c, t)
+    let result = scratch_words(mut l, n + 1)
+    let site = task_site(mut l)
+    task_tick(mut l)
+    let got = if poll {
+        runtime(mut l, "task_try_join", [handle, result], 2, false)
+    } else {
+        runtime(mut l, "task_join", [handle, result, site], 2, true)
+    }
+    let _ = pop_hold(m, c, mut l)
+    let done = block(mut l, words(m, c, ty))
+    if poll {
+        let pending = block(mut l, 0)
+        let joined = block(mut l, 0)
+        let running = constant(mut l, 3)
+        let wait = compare(mut l, ir.Eq, types.U64, got[0], running)
+        branch(mut l, wait, pending, joined)
+        l.cur = Some(pending)
+        let back = variant_value(m, c, mut l, ty, 1, [handle])
+        jump(mut l, done, back)
+        l.cur = Some(joined)
+    }
+    let ok = block(mut l, 0)
+    let no = block(mut l, 0)
+    branch(mut l, got[0], no, ok)
+    l.cur = Some(ok)
+    let mut good: List[ir.ValueId] = []
+    if poll { list.push(mut good, constant(mut l, 0)) }
+    list.push(mut good, constant(mut l, 0))
+    let value = read_words(mut l, result, 0, n)
+    list.append(mut good, value)
+    zeros(mut l, words(m, c, ty) - list.len(good), mut good)
+    jump(mut l, done, good)
+    l.cur = Some(no)
+    let mut bad: List[ir.ValueId] = []
+    if poll { list.push(mut bad, constant(mut l, 0)) }
+    let err = constant(mut l, 1)
+    let tag = wrap(mut l, ir.Sub, got[0], err)
+    list.append(mut bad, [err, tag, got[1]])
+    zeros(mut l, words(m, c, ty) - list.len(bad), mut bad)
+    jump(mut l, done, bad)
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}
+
+fn task_call(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source.syntax.ExprId, args: source.syntax.Range, ty: u32) -> Result[Values, String] {
+    let source.syntax.Call(callee: f, ..) = source.syntax.expr(m, e) else { return Error("expected call") }
+    let source.syntax.Field(base: q, name: n) = source.syntax.expr(m, f) else { return refuse(m, e, "expected task operation") }
+    let source.syntax.Name(token: t) = source.syntax.expr(m, q) else { return refuse(m, e, "expected core module") }
+    if !check.spelled(m, t, "task") { return refuse(m, e, "operation outside the isolated Tasks runtime") }
+    let name = check.token_text(m, n)
+    if name == "spawn" || name == "try_spawn" {
+        return spawn_task(m, c, mut l, e, args, ty, name == "try_spawn")
+    }
+    if name == "join" || name == "try_join" {
+        return join_task(m, c, mut l, m.args[check.low(args)].value, ty, name == "try_join")
+    }
+    if name == "cancel" {
+        let h = one(sub(m, c, mut l, m.args[check.low(args)].value)?)
+        task_tick(mut l)
+        let _ = runtime(mut l, "task_cancel", [h], 0, false)
+        return Ok(Some([]))
+    }
+    if name == "check_cancel" {
+        task_tick(mut l)
+        let site = task_site(mut l)
+        let _ = runtime(mut l, "task_check_cancel", [site], 0, true)
+        return Ok(Some([]))
+    }
+    refuse(m, e, "unsupported task operation")
+}
+
+// Byte limits belong to Context. A step scope additionally installs a
+// failure continuation behind the body's own cleanup, before outer cleanup.
+fn task_bound(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source.syntax.ExprId,
+    n: ir.ValueId, body: source.syntax.ExprId, ty: u32, level: u8, tail: u64, steps: bool, clamped: bool) -> Result[Values, String] {
+    let mut budget = n
+    let site = task_site(mut l)
+    let (fits, detail) = if steps {
+        let record = scratch_words(mut l, 6)
+        if clamped {
+            budget = one(runtime(mut l, "task_step_clamped", [record, n], 1, false))
+            (constant(mut l, 1), site)
+        } else {
+            (one(runtime(mut l, "task_step_enter", [record, n, site], 1, false)), site)
+        }
+    } else {
+        let allocation = runtime(mut l, "task_limit_enter", [n], 2, false)
+        (allocation[0], allocation[1])
+    }
+    let admitted = block(mut l, 0)
+    let refused = block(mut l, 1)
+    let failed = block(mut l, 0)
+    let join = block(mut l, words(m, c, ty))
+    branch(mut l, fits, admitted, failed)
+    l.cur = Some(failed)
+    jump(mut l, refused, [detail])
+    l.cur = Some(refused)
+    let reason = params_of(l, refused)[0]
+    let no = variant_value(m, c, mut l, ty, 1, [budget, reason])
+    let mut legs: List[Leg] = [Leg(block: refused, values: no, owned: true)]
+    l.cur = Some(admitted)
+    let Some((inner, _)) = result_parts(c, ty) else { return Error("expected bound result") }
+    let mark = list.len(l.scope)
+    list.push(mut l.scope, if steps { StepScope(refused) } else { TaskLimit })
+    if let Some(g) = arm(m, c, mut l, body, level, tail, inner, mark)? {
+        l.cur = Some(g.block)
+        let yes = variant_value(m, c, mut l, ty, 0, g.values)
+        list.push(mut legs, Leg(block: g.block, values: yes, owned: g.owned))
+    }
+    join_legs(m, c, mut l, e, legs, join, ty)?
+    l.cur = Some(join)
+    Ok(Some(params_of(l, join)))
+}

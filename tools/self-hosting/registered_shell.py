@@ -278,8 +278,8 @@ pub fn main(d: Dir) -> Result[(), Exit] waits {
         raise SystemExit("\n".join(differences))
 
 
-def check_task_graphs(driver, compiler, work):
-    """Check all bodies on both paths. Only Cranelift can mount the task root."""
+def check_task_graphs(driver, compiler, kit, work):
+    """Check the whole module and compare live, isolated Tasks roots."""
     manifest = json.loads((driver.parent / "hirsel-core-toolchain.json").read_text())
     std = driver.parent / manifest["products"]["std"] / "sources/std"
     library = (std / "exec.hirsel").read_bytes()
@@ -334,16 +334,52 @@ fn exercise(t: Tasks) waits {
         raise SystemExit(f"Cranelift accepted or misdiagnosed an unmarked reservation: {refused}")
     expect(direct("native", invalid), 65, b"", b"main:9:49: argument and parameter differ in `bytes` mark\n")
 
-    live = task_program(driver, work, "live_tasks", active, "Tasks")
-    expect(subprocess.run([live], capture_output=True), 0, b"")
+    def paired(name, source, status=0, failure=b""):
+        reference = task_program(driver, work, name, source, "Tasks")
+        oracle = subprocess.run([reference], capture_output=True)
+        expect(oracle, status, b"", failure)
+        logical = f"local/{name}@1/main.hirsel"
+        image = standalone(compiler, kit, [("std.exec", library), (logical, source)],
+                           ["--grant", "Tasks"], work / (name + "-direct"))
+        expect(subprocess.run([image], capture_output=True), oracle.returncode, oracle.stdout, oracle.stderr)
+
+    paired("live_tasks", active)
     expect(direct("check", active), 0, b"accepted: 11 functions\n")
     expect(direct("native", active), 70, b"", b"unsupported entry capability\n")
 
-    check_task_turns(driver, work, direct)
+    def refuse(source, grants, reason, descriptor=kit[1]):
+        result = subprocess.run([compiler, "standalone", "--shell", str(len(kit[0])),
+                                 "--descriptor", descriptor, *grants, f"main:{len(source)}"],
+                                input=kit[0] + source, capture_output=True)
+        expect(result, 70, b"", reason + b"\n")
+
+    grant = ["--grant", "Tasks"]
+    for grants in ([], ["--grant", "Clock"], grant * 2):
+        refuse(active, grants, b"entry capability requires a matching grant")
+    refuse(active, grant, b"standalone layout refused: shell descriptor differs from pin", "0" * 64)
+    refuse(b"""fn identity(take s: String) -> String { take s }
+pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    let h = task.spawn(t, bytes 64, "owned", identity)
+    let _ = task.join(take h)
+    Ok(())
+}
+""", grant, b"task payload requires a cleanup recipe")
+    obj = subprocess.run([compiler, "native-object", *grant, f"main:{len(active)}"],
+                         input=active, capture_output=True)
+    expect(obj, 70, b"", b"Tasks requires a verified target shell\n")
+    refuse(b"""pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    while true limit 1 { task.check_cancel() }
+    Ok(())
+}
+""", grant, b"explicit loop limit outside the isolated Tasks runtime")
+    mixed = active.replace(b"main(t: Tasks)", b"main(t: Tasks, c: Clock)")
+    refuse(mixed, [*grant, "--grant", "Clock"], b"unsupported entry capability")
+    check_task_turns(paired, direct)
+    check_task_cleanup(paired)
     check_task_output(driver, work, direct)
 
 
-def check_task_turns(driver, work, direct):
+def check_task_turns(paired, direct):
     # Fresh countdown per child. Entry, spawn, n backedges and try_join
     # reach 65,535 / 65,536 / 65,537 charged steps (MEM-30).
     turns = b"""fn ready(take x: u64) -> u64 { x }
@@ -370,8 +406,7 @@ pub fn main(t: Tasks) -> Result[(), Exit] waits {
     Ok(())
 }
 """
-    probe = task_program(driver, work, "turns", turns, "Tasks")
-    expect(subprocess.run([probe], capture_output=True), 0, b"")
+    paired("turns", turns)
     expect(direct("check", turns), 0, b"accepted: 9 functions\n")
     expect(direct("native", turns), 70, b"", b"unsupported entry capability\n")
 
@@ -394,9 +429,104 @@ pub fn main(t: Tasks) -> Result[(), Exit] waits {
     Ok(())
 }
 """
-    measured = task_program(driver, work, "charged_steps", steps, "Tasks")
-    expect(subprocess.run([measured], capture_output=True), 0, b"")
-    expect(direct("native", steps), 65, b"", b"main:5:21: step limits are outside the subset\n")
+    paired("charged_steps", steps)
+    expect(direct("native", steps), 70, b"", b"unsupported entry capability\n")
+    paired("shared_steps", b"""fn plus(take n: u64) -> u64 { n + 1 }
+pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    for budget in 2u64 .. 4u64 {
+        let spent = bound steps budget {
+            let h = task.spawn(t, bytes 0, 41u64, plus)
+            task.join(take h)
+        }
+        match spent {
+            Ok(Ok(42)) => assert(budget == 3),
+            Ok(Error(Failed(_))) => assert(budget == 2),
+            _ => fail("shared"),
+        }
+    }
+    let Ok(Error(OutOfTime(steps: 1, ..))) = (bound steps 1 {
+        bound steps <= 2 { for _ in 0u64 .. 2 {} }
+    }) else { fail("clamp") }
+    let Ok(Error(OutOfTime(steps: 3, ..))) = (bound steps 2 {
+        bound steps 3 { fail("entered") }
+    }) else { fail("nested") }
+    Ok(())
+}
+""")
+
+
+def check_task_cleanup(paired):
+    # The first parent uses all 592 bytes. A missed refund prevents the
+    # next admission. A full turn lets the parent park in join before cancel.
+    paired("task_cleanup", b"""fn wait(take n: u64) -> u64 {
+    while n == 0 { task.check_cancel() }
+    n
+}
+fn joining(take t: Tasks) -> u64 waits {
+    let h = task.spawn(t, bytes 0, 0u64, wait)
+    let Ok(n) = task.join(take h) else { fail("unexpected child completion") }
+    n
+}
+fn triple(take x: (u64, u64, u64)) -> (u64, u64, u64) {
+    (x.2, x.0, x.1)
+}
+pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    let Ok(()) = (bound bytes 592 {
+        for _ in 0u64 .. 3 {
+            let mut parent = task.spawn(t, bytes 296, t, joining)
+            for _ in 0u64 .. 65536 {}
+            task.cancel(mut parent)
+            let Error(Cancelled(_)) = task.join(take parent) else { fail("parent") }
+        }
+        let abandoned = task.spawn(t, bytes 296, t, joining)
+        drop(take abandoned)
+        let h = task.spawn(t, bytes 280, (1u64, 2u64, 3u64), triple)
+        let Ok((3, 1, 2)) = task.join(take h) else { fail("wide result") }
+    }) else { fail("refund") }
+    Error(Exit(status: 37))
+}
+""", 37)
+    paired("task_literal", b"""pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    let h = task.spawn(t, bytes 0, 7u64, fn(take n: u64) -> u64 { n + 4 })
+    let Ok(11) = task.join(take h) else { fail("literal") }
+    Ok(())
+}
+""")
+    paired("task_layout", b"""fn done(take n: ()) -> () { n }
+fn next(take n: u8) -> u8 { n + 1 }
+pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    let Error((cap, n)) = task.try_spawn(t, bytes 18446744073709551615u64, 41u8, next) else { fail("overflow") }
+    assert(cap.requested == 18446744073709551615u64 && n == 41)
+    let Ok(()) = (bound bytes 289 {
+        let h = task.spawn(t, bytes 0, 41u8, next)
+        let Ok(42) = task.join(take h) else { fail("byte") }
+        let h2 = task.spawn(t, bytes 1, (), done)
+        let Ok(()) = task.join(take h2) else { fail("unit") }
+    }) else { fail("limit") }
+    Ok(())
+}
+""")
+    paired("task_overflow", b"""fn plus(n: u8) -> u8 { n + 1 }
+pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    task.check_cancel()
+    let _ = plus(255u8)
+    Ok(())
+}
+""", 101, b"Overflow at local/task_overflow@1/main.hirsel:1:24\n")
+    paired("task_assert", b"""pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    assert(false)
+    Ok(())
+}
+""", 101, b'Fail("assert") at local/task_assert@1/main.hirsel:2:5\n')
+    paired("task_capacity", b"""fn go(take n: u64) -> u64 { n }
+pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    let Ok(()) = (bound bytes 295 {
+        let h = task.spawn(t, bytes 0, 0u64, go)
+        let _ = task.join(take h)
+    }) else { fail("limit") }
+    Ok(())
+}
+""", 101, b"Capacity(requested: 296, available: 295) at local/task_capacity@1/main.hirsel:4:17\n")
 
 
 def check_task_output(driver, work, direct):
@@ -468,7 +598,7 @@ pub fn main(t: Tasks, e: Exec, c: Clock) -> Result[(), Exit] waits {
 
 
 def check_process(compiler, kit, work):
-    check_task_graphs(Path(os.environ["HIRSEL_PREPARED_INSTALL"]).resolve() / "hirsel", compiler, work)
+    check_task_graphs(Path(os.environ["HIRSEL_PREPARED_INSTALL"]).resolve() / "hirsel", compiler, kit, work)
     tool = standalone(compiler, kit, [("main", Path("tools/target-shell/child.hirsel").read_bytes())],
                       ["--dir", ".", "--grant", "Env=INPUT,FIXED"], work / "tool")
     pin = hashlib.sha256(tool.read_bytes()).hexdigest().upper()

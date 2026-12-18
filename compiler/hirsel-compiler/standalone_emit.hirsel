@@ -1590,21 +1590,48 @@ pub fn compile_standalone(
     if shell.exec_binding != None {
         return Error(ExecClosed)
     }
+    let tasks = lower.task_root(c)
+    if tasks && (shell.target != member.X86_64Linux || list.len(shell.exports) != 54
+        || pin.shell_digest == None) {
+        return Error(ShellSection(what: TASK_ABI))
+    }
     let data = match native.standalone_link(mut s, m, c, grants) {
         Ok(take d) => take d,
         Error(why) => return Error(CompileFailed(reason: why)),
     }
+    let prefix = native.entry_prefix()
+    let mut imports: List[String] = []
+    let mut fixups: List[CodeFixup] = []
+    let mut payload: Bytes = []
+    let growth = if tasks { shell.page } else { 0u64 }
+    list.push(mut fixups, Pc32Data(site: 3, data_offset: growth, addend: -4))
+    if tasks {
+        let Some(link) = view s.link else { return Error(EmptyMembers) }
+        let sites = match native.task_imports(link) {
+            Ok(take v) => take v,
+            Error(why) => return Error(CompileFailed(reason: why)),
+        }
+        for (off, name) in sites {
+            let at = list.len(imports) * 8
+            list.push(mut fixups, Pc32Data(site: list.len(prefix) + off, data_offset: at, addend: -4))
+            list.push(mut imports, clone(name))
+        }
+        if list.len(imports) * 8 > growth { return Error(GeometryOverflow) }
+        list.fill(mut payload, growth - 8 * list.len(imports), 0u8)
+    }
+    list.append(mut payload, data)
+    if tasks { task_sources(m, c, s, mut payload) }
     let prog = Program(
         entry: member.Runtime(native.START),
-        prefix: native.entry_prefix(),
+        prefix: take prefix,
         enter_prefix: true,
         text_align: 16,
-        code_fixups: [Pc32Data(site: 3, data_offset: 0, addend: -4)],
-        imports: [],
-        data: take data,
+        code_fixups: take fixups,
+        imports: take imports,
+        data: take payload,
         data_align: 8,
         data_relocs: [],
-        relro_growth: 0,
+        relro_growth: growth,
         unwind: [],
         named_data: [],
         notes: [],
@@ -1663,4 +1690,57 @@ pub fn fault_text(f: Fault) -> String {
         VerifyTruncated => "verify: truncated",
         CompileFailed(reason: r) => clone(r),
     }
+}
+
+// SourceFile views are relative to the directory. Share one marker stream
+// per file while rebinding each member to its current position after repair.
+fn task_sources(m: source.syntax.Module, c: check.Checked, s: native.Session, mut data: Bytes) {
+    let mut ids: List[u64] = []
+    for i in 0u64 .. list.len(c.signatures) {
+        if map.get(s.inputs.index, int.narrow(i)) != None { list.push(mut ids, i) }
+    }
+    list.put_word_le(mut data, list.len(ids))
+    let mut rows: Bytes = []
+    let mut views: Bytes = []
+    let mut files: Map[u64, (u64, u64, u64, u64, Bytes)] = map.new()
+    let mut lines: List[List[u32]] = []
+    for i in ids {
+        let body = if i < list.len(m.functions) { m.functions[i].body } else { c.lifted[i - list.len(m.functions)].body }
+        let offset: u64 = int.widen(source.syntax.expr_span(m, body).start)
+        let mut unit = 0u64
+        while unit + 1 < list.len(m.units) && m.units[unit + 1].start <= offset { unit += 1 }
+        let u = view m.units[unit]
+        if map.get(files, unit) == None {
+            let at = 72 * list.len(ids) + list.len(views)
+            let label = check.source_site(m, mut lines, int.narrow(u.start))
+            let n = string.byte_len(label) - 4
+            list.append(mut views, list.slice(string.as_bytes(label), 0, n))
+            let first = list.len(views)
+            list.push(mut views, 0xFFu8)
+            let mut last = u.start
+            for j in u.start .. u.start + u.len {
+                let b = m.source[j]
+                if b == 10 || b & 0xC0 == 0x80 {
+                    let mut marker = 2 * (j + 1 - last) + if b == 10 { 1u64 } else { 0u64 }
+                    while marker >= 128 {
+                        list.push(mut views, int.truncate(marker) | 0x80u8)
+                        marker = marker >> 7
+                    }
+                    list.push(mut views, int.truncate(marker))
+                    last = j + 1
+                }
+            }
+            let digest = sha256_bytes(list.slice(m.source, u.start, u.start + u.len))
+            map.insert(mut files, unit, (at, n, at + n, list.len(views) - first, take digest))
+        }
+        let Some(row) = map.get(files, unit) else { fail("missing source row") }
+        list.put_word_le(mut rows, row.0)
+        list.put_word_le(mut rows, row.1)
+        list.put_word_le(mut rows, row.2)
+        list.put_word_le(mut rows, row.3)
+        list.put_word_le(mut rows, lower.task_base(i) + 1 - (offset - u.start))
+        list.append(mut rows, row.4)
+    }
+    list.append(mut data, rows)
+    list.append(mut data, views)
 }
