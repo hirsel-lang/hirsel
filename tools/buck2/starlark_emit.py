@@ -524,10 +524,6 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
          data=["core/tools/measurement_artifacts.py", "core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/tools/case_progress.py"])
     emit(out, "hirsel_script_test", name="test-core-sweep", script="tools/tests/core_sweep.py",
          data=["tools/sweep"])
-    emit(out, "hirsel_test", name="test-report-fixture", crate="test_report_fixture",
-         crate_root="tools/tests/fixtures/test_report.rs",
-         srcs=["tools/tests/fixtures/test_report.rs"], features=[], deps=[],
-         manifest_dir=".", package_name="test-report-fixture", version="0.0.0", edition="2024")
     emit(out, "hirsel_script_test", name="test-supervisor-deadline", script="tools/tests/supervisor_deadline.py",
          data=["tools/tests/supervisor_deadline.py"],
          files_env={"HIRSEL_TEST_SUPERVISOR": "//tools/buck2:test_supervisor.py"})
@@ -537,13 +533,14 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
          data=["//tools/buck2:test_launcher.sh", "//tools/buck2:test_body.sh", "//tools/buck2:depot_sandbox.py", "//tools/buck2:scratch.py", "//tools/buck2:test_qualification.py",
                "//tools/buck2:test_supervisor.py", "//tools/buck2:sentinel_depot.py", "//tools/buck2:event_logs.py", "//tools/buck2:stall_watch.py"])
     emit(out, "hirsel_script_test", name="test-buck2-launcher", script="tools/tests/buck2_launcher.py",
-         data=["tools/tests/buck2_launcher.py"],
+         data=["tools/tests/buck2_launcher.py", "tools/tests/fixtures/test_report.hirsel"],
          files_env={"HIRSEL_TEST_LAUNCHER": "//tools/buck2:test_body.sh",
                     "HIRSEL_SCRATCH_OWNER": "//tools/buck2:scratch.py",
                     "HIRSEL_TEST_REPORTER": "//tools/buck2:test_report.py",
                     "HIRSEL_TEST_SUPERVISOR": "//tools/buck2:test_supervisor.py",
                     "HIRSEL_TEST_EXECUTOR": "//tools/buck2:test_executor.py",
-                    "HIRSEL_TEST_REPORT_FIXTURE": "//:test-report-fixture-harness",
+                    "HIRSEL_REPORT_RUNTIME": "//:hirsel-core-rt-unittest-harness",
+                    "HIRSEL_REPORT_COMPILER": "//:hirsel-cli-bin-hirsel",
                     "HIRSEL_TEST_NATIVE_ENVIRONMENT": "//tools/buck2/native-toolchain:environment.tsv",
                     "HIRSEL_TEST_PRIVATE_NATIVE_INPUTS": "//tools/buck2:private_native_inputs.py",
                     **{f"HIRSEL_TEST_{name.upper()}": f"//tools/buck2:{name}.bzl"

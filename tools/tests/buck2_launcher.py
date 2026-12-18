@@ -23,8 +23,7 @@ CASES = {
     'pool::smoke': False,
     'pool::other': False,
 }
-# Emulate the external libtest CLI with argparse, independently of the shell
-# selector. Real Buck2 --list probes also exercise the pinned Rust harness.
+# Model libtest selection independently of the shell selector.
 HARNESS = '''#!/usr/bin/env python3
 import argparse, json, os, sys
 parser = argparse.ArgumentParser()
@@ -468,8 +467,6 @@ class LauncherReporting(LauncherFixture):
 
 
     def fixture(self):
-        # Same started/result JSON events emitted by pinned libtest. The Rust
-        # fixture below additionally exercises the real formatter remotely.
         (self.root / 'harness').write_text(r'''#!/usr/bin/env python3
 import json, os, signal, sys, time
 from pathlib import Path
@@ -498,25 +495,26 @@ print('fixture ready', flush=True)
 while True: signal.pause()
 ''')
 
-
-
-
-
     def test_real_libtest_results(self):
-        fixture = os.environ.get('HIRSEL_TEST_REPORT_FIXTURE')
-        if not fixture:
-            self.skipTest('real libtest fixture supplied by Buck2')
-        import shutil
-        shutil.copy2(Path(fixture).resolve(), self.root / 'harness')
-        result = self.run_report(('--include-ignored',))
-        self.assertEqual(result.returncode, 101, result.stderr)
-        self.assertIn('test a_pass ... ok', result.stdout)
-        self.assertIn('test b_fail ... FAILED', result.stdout)
-        self.assertIn('fixture failure output', result.stdout)
-        self.assertIn('test result: FAILED. 1 passed; 1 failed; 0 ignored;', result.stdout)
-        result = self.run_report(('--exact', 'b_fail'))
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn('fixture-test-it executed zero test bodies', result.stderr)
+        runtime = os.environ.get('HIRSEL_REPORT_RUNTIME')
+        if not runtime:
+            self.skipTest('real libtest harness supplied by Buck2')
+        harness = self.root / 'harness'
+        harness.unlink()
+        harness.symlink_to(Path(runtime).resolve())
+        failed = 'host_ops_tests::reports_unavailable_host_child_failure'
+        passed = 'host_ops_tests::static_and_short_temp_carriers_fail_bounds_before_issue'
+        run = self.run_report(('--include-ignored', '--exact', passed, failed))
+        ignored = self.run_report(('--exact', failed))
+        law = (ROOT / 'tools/tests/fixtures/test_report.hirsel').read_text()
+        args = ', '.join(map(json.dumps, (run.returncode, run.stdout, ignored.returncode, ignored.stderr)))
+        module = self.root / 'report.hirsel'
+        module.write_text(law + f'pub fn main() -> bool {{ reported({args}) }}')
+        check = subprocess.run([os.environ['HIRSEL_REPORT_COMPILER'], 'eval', module],
+                               capture_output=True, text=True)
+        self.assertEqual((check.returncode, check.stdout.strip()), (0, 'true'),
+                         check.stderr + run.stdout + run.stderr + ignored.stderr)
+
     def test_executor_process_group_is_preserved_and_orphans_are_reaped(self):
         self.env['EXPECTED_PGID'] = str(os.getpgrp())
         (self.root / 'harness').write_text(r'''#!/usr/bin/env python3

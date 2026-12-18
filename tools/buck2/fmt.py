@@ -21,7 +21,7 @@ SHARED_RUST_MODULES = {
     'crates/hirsel-cli/src/lsp/unit_tests.rs', 'crates/hirsel-core-rt/testdata/embed_abi_fixture.rs',
     'crates/hirsel-core-rt/testdata/embed_stop_fixture.rs', 'crates/hirsel-driver-tests/fixtures/panic_fixture.rs',
     'crates/hirsel-llvm/tests/core_runtime/lib.rs', 'tools/decoder-fuzz/host_target.rs',
-    'tools/tests/fixtures/test_report.rs', 'tools/tests/test_tool_profile.rs',
+    'tools/tests/test_tool_profile.rs',
 }
 AUTO_TARGETS = {'bin': 'src/bin', 'test': 'tests', 'example': 'examples', 'bench': 'benches'}
 
