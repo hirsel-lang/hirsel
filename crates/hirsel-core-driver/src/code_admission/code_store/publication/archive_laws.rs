@@ -1,7 +1,6 @@
 use super::*;
 use hirsel_code_admission::foreign::SealedArchive;
 use hirsel_core_ir::decode::DecodeBudget;
-use std::fmt::Write as _;
 
 fn field<'a>(input: &mut &'a [u8]) -> &'a [u8] {
     let len = u64::from_le_bytes(input.split_off(..8).unwrap().try_into().unwrap());
@@ -16,33 +15,16 @@ fn archive_ref(raw: &[u8]) -> ObjectRef {
 }
 
 pub(super) fn cases(fixture: &Fixture) {
-    // Only the platform object writer lives here. Hirsel assembles the
-    // archives and emits the same pinned bytes it passed to its reader.
-    let mut members = String::new();
-    for (name, data) in [
-        ("elf_unit", elf_member(false, true, false)),
-        ("elf_weak", elf_member(true, true, false)),
-        ("elf_no_stack", elf_member(false, false, false)),
-        ("elf_extra", elf_member(false, true, true)),
-        ("elf_versions", elf_symbols(false, true, false, true)),
-        ("apple_unit", apple_member(1, 26 << 16, true)),
-        ("apple_platform_mismatch", apple_member(2, 26 << 16, true)),
-        (
-            "apple_version_mismatch",
-            apple_member(1, (26 << 16) + 1, true),
-        ),
-        ("apple_data", apple_member(1, 26 << 16, false)),
-    ] {
-        writeln!(
-            members,
-            "fn {name}() -> Bytes {{ {} }}",
-            bytes_literal(&data)
-        )
-        .unwrap();
-    }
-    let law = "tests/foreign_rows";
-    let source = fixture_code(fixture, &members);
-    let output = law_output(&source, &["tests/fixture", law, "tests/archive_examples"]);
+    let source = fixture_code(fixture, "");
+    let output = law_output(
+        &source,
+        &[
+            "tests/fixture",
+            "tests/foreign_rows",
+            "tests/archive_objects",
+            "tests/archive_examples",
+        ],
+    );
     let mut input = output.as_slice();
     let leaf = &fixture.recipe.foreign_modules[0];
     for (headers, count, refused) in [(false, 13, 9), (true, 14, 12)] {
@@ -82,104 +64,6 @@ pub(super) fn cases(fixture: &Fixture) {
     link_cases(leaf, &mut input);
     versioned_link(&mut input);
     assert!(input.is_empty());
-}
-
-fn elf_member(weak: bool, stack: bool, extra: bool) -> Vec<u8> {
-    elf_symbols(weak, stack, extra, false)
-}
-
-fn elf_symbols(weak: bool, stack: bool, extra: bool, versions: bool) -> Vec<u8> {
-    use object::write::{Object, StandardSection, Symbol, SymbolSection};
-    use object::{
-        Architecture, BinaryFormat, Endianness, SectionKind, SymbolFlags, SymbolKind, SymbolScope,
-    };
-    let mut elf = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
-    let text = elf.section_id(StandardSection::Text);
-    elf.append_section_data(text, &[0xc3], 1);
-    let mut define = |name: &[u8]| {
-        elf.add_symbol(Symbol {
-            name: name.to_vec(),
-            value: 0,
-            size: 1,
-            kind: SymbolKind::Text,
-            scope: SymbolScope::Dynamic,
-            weak,
-            section: SymbolSection::Section(text),
-            flags: SymbolFlags::None,
-        });
-    };
-    define(b"hfl_f");
-    if extra {
-        define(b"alien");
-    }
-    if versions {
-        define(b"hfl_g@@v");
-        for name in [b"hfl_g".as_slice(), b"hfl_g@v", b"hfl_g@w"] {
-            elf.add_symbol(Symbol {
-                name: name.to_vec(),
-                value: 0,
-                size: 0,
-                kind: SymbolKind::Text,
-                scope: SymbolScope::Dynamic,
-                weak: false,
-                section: SymbolSection::Undefined,
-                flags: SymbolFlags::None,
-            });
-        }
-    }
-    if stack {
-        elf.add_section(vec![], b".note.GNU-stack".to_vec(), SectionKind::Note);
-    }
-    let abi = elf.add_section(vec![], b".hirsel_abi".to_vec(), SectionKind::ReadOnlyData);
-    elf.append_section_data(abi, b"hfl_f stack () -> ()\n", 1);
-    elf.write().unwrap()
-}
-
-fn apple_member(platform: u32, minos: u32, text: bool) -> Vec<u8> {
-    use object::write::{
-        MachOBuildVersion, Mangling, Object, StandardSection, Symbol, SymbolSection,
-    };
-    use object::{
-        Architecture, BinaryFormat, Endianness, SectionKind, SymbolFlags, SymbolKind, SymbolScope,
-    };
-    let mut file = Object::new(
-        BinaryFormat::MachO,
-        Architecture::Aarch64,
-        Endianness::Little,
-    );
-    file.set_mangling(Mangling::None);
-    let mut version = MachOBuildVersion::default();
-    version.platform = object::macho::Platform(platform);
-    version.minos = object::macho::Version(minos);
-    version.sdk = version.minos;
-    file.set_macho_build_version(version);
-    let section = file.section_id(if text {
-        StandardSection::Text
-    } else {
-        StandardSection::Data
-    });
-    file.append_section_data(section, &[0xc0, 0x03, 0x5f, 0xd6], 4);
-    file.add_symbol(Symbol {
-        name: b"_hfl_f".to_vec(),
-        value: 0,
-        size: 4,
-        kind: if text {
-            SymbolKind::Text
-        } else {
-            SymbolKind::Data
-        },
-        scope: SymbolScope::Dynamic,
-        weak: false,
-        section: SymbolSection::Section(section),
-        flags: SymbolFlags::None,
-    });
-    let abi = file.add_section(
-        b"__TEXT".to_vec(),
-        b"__hirsel_abi".to_vec(),
-        SectionKind::ReadOnlyData,
-    );
-    file.append_section_data(abi, b"hfl_f stack () -> ()\n", 1);
-    file.write().unwrap()
 }
 
 fn link_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, input: &mut &[u8]) {
