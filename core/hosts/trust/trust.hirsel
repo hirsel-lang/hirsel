@@ -1,0 +1,501 @@
+// Portable TLS trust-root policy (T13), Apple SecTrust status mapping (T14),
+// and explicit validation-clock contract (T35).
+//
+// macOS Trust.System stays on the Keychain (KeychainRequired) and iOS stays on
+// SecTrust (PlatformOnly). Only Linux reads fixed OS trust files, and any
+// SSL_CERT_FILE / SSL_CERT_DIR override suppresses default OS paths with no
+// fallback.
+//
+// Generic `A` holds the opaque immutable `std.x509_key.AnchorSet` built once
+// by `anchors_from_der` / `anchors_from_pem`.
+
+pub const MAX_CERT_DER: u64 = 65535
+
+pub const MAX_FILE_BYTES: u64 = 16777216
+
+pub const MAX_TOTAL_BYTES: u64 = 67108864
+
+const UNIX_TO_CF_SECONDS: f64 = 978307200.0
+
+pub type TrustError: key = InvalidRoots | KeychainRequired | PlatformOnly | Unsupported
+
+pub type ClockError: key = Unavailable | PreEpoch
+
+pub type FileId: key {
+    dev: u64,
+    ino: u64,
+}
+
+pub type ReadOutcome = Loaded(FileId, Bytes) | NotFound | Skip | Failed
+
+pub type DirOutcome = Entries(List[String]) | NotFound | Failed
+
+pub type LoadPlan {
+    from_env: bool,
+    files: List[String],
+    dirs: List[String],
+}
+
+pub type SystemRoots[A] {
+    anchors: A,
+    loaded: u64,
+    skipped: u64,
+    io_errors: u64,
+}
+
+pub type PinnedRoots[A] {
+    anchors: A,
+    digest: Inline[u8, 32],
+}
+
+pub type CacheEntry[A] {
+    pem: Bytes,
+    digest: Inline[u8, 32],
+    anchors: A,
+    size: u64,
+}
+
+pub type RootCache[A] {
+    system: Option[SystemRoots[A]],
+    custom: List[CacheEntry[A]],
+    limit: u64,
+    used: u64,
+    refused: u64,
+}
+
+pub fn system_paths_for(os: target.Os) -> Result[LoadPlan, TrustError] {
+    match os {
+        Linux => Ok(LoadPlan(
+            from_env: false,
+            files: [
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/ca-bundle.pem",
+                "/etc/pki/tls/cacert.pem",
+                "/etc/ssl/cert.pem",
+                "/opt/etc/ssl/certs/ca-certificates.crt",
+                "/etc/ssl/certs/cacert.pem",
+            ],
+            dirs: ["/etc/ssl/certs", "/etc/pki/tls/certs", "/etc/security/certificates"],
+        )),
+        Macos => Error(KeychainRequired),
+        Ios => Error(PlatformOnly),
+        Freestanding => Error(Unsupported),
+    }
+}
+
+pub fn system_paths() -> Result[LoadPlan, TrustError] {
+    system_paths_for(target.os)
+}
+
+fn split_nonempty_colons(raw: String) -> List[String] {
+    let raw_bytes = string.as_bytes(raw)
+    let n = list.len(raw_bytes)
+    let mut out: List[String] = list.new()
+    let mut start: u64 = 0
+    while start <= n {
+        let end = match list.find_byte(raw_bytes, start, n, b':') {
+            Some(pos) => pos,
+            None => n,
+        }
+        if end > start {
+            if let Ok(seg) = string.from_utf8(clone(list.slice(raw_bytes, start, end))) {
+                list.push(mut out, take seg)
+            }
+        }
+        if end == n {
+            break
+        }
+        start = end + 1
+    }
+    take out
+}
+
+pub fn resolve_plan_for(
+    os: target.Os,
+    env_file: Option[String],
+    env_dir: Option[String],
+) -> Result[LoadPlan, TrustError] {
+    let dirs = match env_dir {
+        Some(raw) => split_nonempty_colons(raw),
+        None => list.new(),
+    }
+    let has_file = match env_file {
+        Some(_) => true,
+        None => false,
+    }
+    if has_file || list.len(dirs) > 0 {
+        let mut files: List[String] = list.new()
+        if let Some(path) = env_file {
+            list.push(mut files, clone(path))
+        }
+        return Ok(LoadPlan(from_env: true, files: take files, dirs: take dirs))
+    }
+    system_paths_for(os)
+}
+
+pub fn resolve_plan(
+    env_file: Option[String],
+    env_dir: Option[String],
+) -> Result[LoadPlan, TrustError] {
+    resolve_plan_for(target.os, env_file, env_dir)
+}
+
+fn line_end(data: Bytes, start: u64, n: u64) -> (u64, u64) noalloc {
+    match list.find_byte(data, start, n, b'\n') {
+        Some(lf) => {
+            let trimmed = if lf > start && data[lf - 1] == b'\r' {
+                lf - 1
+            } else {
+                lf
+            }
+            (trimmed, lf + 1)
+        },
+        None => (n, n),
+    }
+}
+
+/// Parses RFC 7468 CERTIFICATE blocks for a system trust store. Unparsable PEM
+/// envelopes, non-CERTIFICATE labels, oversized blocks and invalid DER framing
+/// are skipped and counted in `skipped`. Duplicate DER certificates are ignored
+/// without incrementing `skipped`.
+pub fn parse_system_pem(
+    bundle: Bytes,
+    mut skipped: u64,
+    mut seen_der: Map[Inline[u8, 32], ()],
+    mut out: List[Bytes],
+) {
+    let n = list.len(bundle)
+    let mut at: u64 = 0
+    while at < n {
+        let (end, next) = line_end(bundle, at, n)
+        let text = list.slice(bundle, at, end)
+        if !list.starts_with(text, b"-----BEGIN") {
+            at = next
+            continue
+        }
+        let block_start = at
+        let mut scan = next
+        let mut block_end = n
+        while scan < n {
+            let (e2, n2) = line_end(bundle, scan, n)
+            let t2 = list.slice(bundle, scan, e2)
+            if list.starts_with(t2, b"-----END") {
+                block_end = n2
+                break
+            }
+            if list.starts_with(t2, b"-----BEGIN") {
+                block_end = scan
+                break
+            }
+            scan = n2
+        }
+        at = block_end
+        let slice = list.slice(bundle, block_start, block_end)
+        let Ok(Some(take block)) = std.pem.parse_any(slice, MAX_CERT_DER) else {
+            skipped += 1
+            continue
+        }
+        let std.pem.AnyBlock(label, der: take der) = take block
+        if label != b"CERTIFICATE" {
+            skipped += 1
+            continue
+        }
+        let Some(_) = std.x509_key.spki_range(der) else {
+            skipped += 1
+            continue
+        }
+        let id = sha256.hash(der)
+        if let Some(_) = map.get(seen_der, id) {
+            continue
+        }
+        map.insert(mut seen_der, id, ())
+        list.push(mut out, take der)
+    }
+}
+
+/// Parses custom Roots(PEM) fail-closed. Refuses empty input, malformed PEM,
+/// any non-CERTIFICATE label, oversized certificates and invalid DER framing.
+/// Returns the DER certificates and the SHA-256 digest of the raw PEM bytes.
+pub fn parse_custom_pem(bundle: Bytes) -> Result[(List[Bytes], Inline[u8, 32]), TrustError] {
+    let digest = sha256.hash(bundle)
+    let mut reader = std.pem.reader(clone(bundle))
+    let mut out: List[Bytes] = list.new()
+    loop {
+        let block = match std.pem.next(mut reader, MAX_CERT_DER) {
+            Ok(Some(take b)) => take b,
+            Ok(None) => break,
+            Error(_) => return Error(InvalidRoots),
+        }
+        let std.pem.Block(label, der: take der) = take block
+        let std.pem.Certificate = label else {
+            return Error(InvalidRoots)
+        }
+        let Some(_) = std.x509_key.spki_range(der) else {
+            return Error(InvalidRoots)
+        }
+        list.push(mut out, take der)
+    }
+    if list.len(out) == 0 {
+        return Error(InvalidRoots)
+    }
+    Ok((take out, digest))
+}
+
+fn ingest_file(
+    path: String,
+    read_file: scoped fn(String) -> ReadOutcome,
+    mut seen_files: Map[FileId, ()],
+    mut total_bytes: u64,
+    mut skipped: u64,
+    mut io_errors: u64,
+    mut seen_der: Map[Inline[u8, 32], ()],
+    mut out: List[Bytes],
+) -> bool {
+    if list.len(string.as_bytes(path)) == 0 {
+        return false
+    }
+    match read_file(path) {
+        NotFound => false,
+        Skip => true,
+        Failed => {
+            io_errors += 1
+            false
+        },
+        Loaded(id, take data) => {
+            if let Some(_) = map.get(seen_files, id) {
+                return true
+            }
+            map.insert(mut seen_files, id, ())
+            let len = list.len(data)
+            if len == 0 {
+                return true
+            }
+            if len > MAX_FILE_BYTES || len > MAX_TOTAL_BYTES - total_bytes {
+                io_errors += 1
+                return true
+            }
+            total_bytes += len
+            parse_system_pem(data, mut skipped, mut seen_der, mut out)
+            true
+        },
+    }
+}
+
+fn ingest_dir(
+    dir_path: String,
+    read_file: scoped fn(String) -> ReadOutcome,
+    list_dir: scoped fn(String) -> DirOutcome,
+    mut seen_files: Map[FileId, ()],
+    mut total_bytes: u64,
+    mut skipped: u64,
+    mut io_errors: u64,
+    mut seen_der: Map[Inline[u8, 32], ()],
+    mut out: List[Bytes],
+) -> bool {
+    match list_dir(dir_path) {
+        NotFound => false,
+        Failed => {
+            io_errors += 1
+            false
+        },
+        Entries(take entries) => {
+            for entry in entries {
+                if entry == "." || entry == ".." {
+                    continue
+                }
+                let _ = ingest_file(
+                    "\(dir_path)/\(entry)",
+                    read_file,
+                    mut seen_files,
+                    mut total_bytes,
+                    mut skipped,
+                    mut io_errors,
+                    mut seen_der,
+                    mut out,
+                )
+            }
+            true
+        },
+    }
+}
+
+pub fn load_system[A](
+    plan: LoadPlan,
+    read_file: scoped fn(String) -> ReadOutcome,
+    list_dir: scoped fn(String) -> DirOutcome,
+    build_anchors: scoped fn(take List[Bytes]) -> A,
+) -> SystemRoots[A] {
+    let mut seen_files: Map[FileId, ()] = map.new()
+    let mut seen_der: Map[Inline[u8, 32], ()] = map.new()
+    let mut out: List[Bytes] = list.new()
+    let mut total_bytes: u64 = 0
+    let mut skipped: u64 = 0
+    let mut io_errors: u64 = 0
+    if plan.from_env {
+        for path in plan.files {
+            let _ = ingest_file(
+                path,
+                read_file,
+                mut seen_files,
+                mut total_bytes,
+                mut skipped,
+                mut io_errors,
+                mut seen_der,
+                mut out,
+            )
+        }
+        for dir_path in plan.dirs {
+            let _ = ingest_dir(
+                dir_path,
+                read_file,
+                list_dir,
+                mut seen_files,
+                mut total_bytes,
+                mut skipped,
+                mut io_errors,
+                mut seen_der,
+                mut out,
+            )
+        }
+    } else {
+        let mut found_file = false
+        for path in plan.files {
+            if ingest_file(
+                path,
+                read_file,
+                mut seen_files,
+                mut total_bytes,
+                mut skipped,
+                mut io_errors,
+                mut seen_der,
+                mut out,
+            ) {
+                found_file = true
+                break
+            }
+        }
+        if !found_file {
+            for dir_path in plan.dirs {
+                if ingest_dir(
+                    dir_path,
+                    read_file,
+                    list_dir,
+                    mut seen_files,
+                    mut total_bytes,
+                    mut skipped,
+                    mut io_errors,
+                    mut seen_der,
+                    mut out,
+                ) {
+                    break
+                }
+            }
+        }
+    }
+    let loaded = list.len(out)
+    SystemRoots(anchors: build_anchors(take out), loaded, skipped, io_errors)
+}
+
+pub fn load_custom[A](
+    pem: Bytes,
+    build_anchors: scoped fn(take List[Bytes]) -> Result[A, TrustError],
+) -> Result[PinnedRoots[A], TrustError] {
+    let (take ders, digest) = parse_custom_pem(pem)?
+    let anchors = build_anchors(take ders)?
+    Ok(PinnedRoots(anchors: take anchors, digest))
+}
+
+pub fn cache_new[A](limit: u64) -> RootCache[A] {
+    RootCache(system: None, custom: list.new(), limit, used: 0, refused: 0)
+}
+
+pub fn cache_find_custom[A](cache: RootCache[A], pem: Bytes) -> Option[u64] noalloc {
+    let n = list.len(cache.custom)
+    for i in 0u64 .. n {
+        if cache.custom[i].pem == pem {
+            return Some(i)
+        }
+    }
+    None
+}
+
+pub fn cache_remember_custom[A](
+    mut cache: RootCache[A],
+    take pem: Bytes,
+    digest: Inline[u8, 32],
+    take anchors: A,
+    size: u64,
+) -> bool {
+    if let Some(_) = cache_find_custom(cache, pem) {
+        return true
+    }
+    if size > cache.limit || cache.used > cache.limit - size {
+        cache.refused += 1
+        return false
+    }
+    cache.used += size
+    list.push(mut cache.custom, CacheEntry(pem: take pem, digest, anchors: take anchors, size))
+    true
+}
+
+/// Validates a signed wall-clock timestamp in Unix ms UTC before verification.
+pub fn check_wall_ms(raw_ms: Option[i64]) -> Result[u64, ClockError] noalloc {
+    let Some(ms) = raw_ms else {
+        return Error(Unavailable)
+    }
+    if ms < 0 {
+        return Error(PreEpoch)
+    }
+    Ok(int.unsigned_abs(ms))
+}
+
+pub fn clock_wall_ms(c: Clock) -> u64 noalloc {
+    host.wall_ms(c)
+}
+
+/// Converts Unix milliseconds (floored to whole seconds) to Apple CFAbsoluteTime.
+pub fn unix_ms_to_cf_seconds(now_ms: u64) -> f64 noalloc {
+    let secs: f64 = float.from_int(now_ms / 1000u64)
+    secs - UNIX_TO_CF_SECONDS
+}
+
+/// Runs `verify` against an explicit Unix-ms timestamp (no ambient clock read).
+pub fn verify_at[A](
+    chain: List[Bytes],
+    anchors: A,
+    purpose: std.x509_key.ChainPurpose,
+    now_ms: u64,
+    verify: scoped fn(List[Bytes], A, std.x509_key.ChainPurpose, u64) -> Result[(), CertFailure],
+) -> Result[(), CertFailure] {
+    verify(chain, anchors, purpose, now_ms)
+}
+
+/// Reads the granted/simulated runtime clock and delegates to `verify`.
+pub fn verify_with_clock[A](
+    chain: List[Bytes],
+    anchors: A,
+    purpose: std.x509_key.ChainPurpose,
+    c: Clock,
+    verify: scoped fn(List[Bytes], A, std.x509_key.ChainPurpose, u64) -> Result[(), CertFailure],
+) -> Result[(), CertFailure] {
+    verify(chain, anchors, purpose, host.wall_ms(c))
+}
+
+/// Maps `hs_trust_apple_evaluate` return codes to `CertFailure`.
+pub fn apple_failure(code: i32) -> Option[CertFailure] noalloc {
+    if code == 0 {
+        None
+    } else if code == 1 {
+        Some(UnknownIssuer)
+    } else if code == 2 {
+        Some(NameMismatch)
+    } else if code == 3 {
+        Some(Expired)
+    } else if code == 4 {
+        Some(NotYetValid)
+    } else {
+        Some(Invalid)
+    }
+}
