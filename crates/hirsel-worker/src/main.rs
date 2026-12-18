@@ -18,5 +18,9 @@ fn main() {
             program: include_bytes!(concat!("../registry.", "ir")),
             digest: include_bytes!(concat!("../registry.", "digest")),
         },
+        Program {
+            code: include_bytes!(concat!("../lsp-format.", "ir")),
+            digest: include_bytes!(concat!("../lsp-format.", "digest")),
+        },
     ));
 }

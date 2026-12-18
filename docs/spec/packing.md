@@ -373,6 +373,10 @@ uses excluding the declaration. `Dependents` returns direct readers or the
 transitive reverse closure, excluding the subject. `Authority` returns
 available export evidence, keeping carried and reached grants distinct and
 including witness paths. An absent card is `None`, never evidence of purity.
+`Completions` takes the same path and byte boundary as `Definition` and
+returns the language server's candidates for that position, in its order,
+each with the half-open byte range it replaces. A member that cannot be
+checked yields no candidates and its coverage row gives the reason.
 Name queries accept a resolved identity or an unambiguous suffix. Site
 ranges are half-open byte offsets. A name or position can be `Unresolved`
 or `Ambiguous`. Only `Resolved` with every member `Complete` supports a
@@ -381,11 +385,11 @@ Unsupported inputs, including missing toolchain packages, cannot silently
 shrink the search.
 
 The grant bounds input, retained state, worker CPU and wall time, memory and
-output. `max_rows` limits diagnostic, site or evidence rows. Limits refuse
+output. `max_rows` limits diagnostic, site, evidence or completion rows. Limits refuse
 the operation without a truncated answer. Cancellation returns `Cancelled`
 and an incompatible handle returns `Evicted`. Recording refuses the private
-Compiler check operation before dispatch. Open and edit run in a confined
-worker. Queries read the immutable facts held by the caller.
+Compiler check operation before dispatch. Open, edit and completion run in a
+confined worker. Other queries read the immutable facts held by the caller.
 
 `hirsel inspect DIR --dependents NAME` searches the selected workspace,
 including tests. An unchecked member fails the command before any names

@@ -14,7 +14,7 @@ pub(super) fn admit(frame: &[u8], len: usize, caps: CheckLibraryCaps) -> Result<
         [1, ..] => caps
             .output_bytes
             .saturating_add(caps.max_total_content_bytes),
-        [2, ..] => caps.output_bytes.saturating_add(caps.max_raw_content_bytes),
+        [2 | 3, ..] => caps.output_bytes.saturating_add(caps.max_raw_content_bytes),
         _ => return Err(crate::workspace::invalid()),
     };
     if len as u64 > ceiling {
@@ -35,10 +35,13 @@ pub(super) fn run(
     if cancelled.load(Ordering::Acquire) {
         return (15, Vec::new());
     }
-    if frame[0] == 2 {
-        return crate::workspace::query(input, grant.bounds, cancelled);
+    match frame[0] {
+        2 => crate::workspace::query(input, grant.bounds, cancelled),
+        3 => crate::workspace::complete(input, grant.bounds, cancelled, || {
+            run_worker(grant, WORKER_ARG, input, cancelled)
+        }),
+        _ => run_worker(grant, WORKER_ARG, input, cancelled),
     }
-    run_worker(grant, WORKER_ARG, input, cancelled)
 }
 
 pub(super) fn run_worker(

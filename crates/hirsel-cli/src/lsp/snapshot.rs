@@ -4,9 +4,9 @@ use super::hover::{self, Authority};
 use super::inlay_hints::{self, Hint};
 use super::navigation::{self, Location, absolute};
 use super::rename::Graph;
-use super::scope::TypesAt;
 use super::text::{Encoding, Position, Text};
 use super::workspace::{EditorInputs, Project};
+use hirsel_compiler_worker::completion::{TypesAt, item_types};
 use hirsel_core_driver::analysis::{self, Key, References};
 use hirsel_core_driver::editor_cache::{Check, Stats};
 use hirsel_core_driver::reachability::authority::card::Cards;
@@ -308,31 +308,12 @@ impl EditorSnapshot {
                 }
                 let ordinal = ordinal as u32;
                 let invalid = Invalid::new(product, file.file, ordinal);
-                let types = check
-                    .types
-                    .get(&(file.file, ordinal))
-                    .map(AsRef::as_ref)
-                    .unwrap_or_default();
-                let types: BTreeMap<_, _> = types
-                    .iter()
-                    .map(|(span, ty, nominal)| {
-                        (
-                            (span.start, span.end),
-                            (Arc::<str>::from(ty.as_str()), nominal.as_ref()),
-                        )
-                    })
-                    .collect();
+                let types = item_types(check, file, ordinal);
                 context.item(
                     self, &mut facts, file, item, ordinal, &path, &package, resolution, &types,
                     &invalid,
                 );
-                for (&(start, end), (ty, nominal)) in &types {
-                    let at = (item.file_offset + start, item.file_offset + end);
-                    completion_types.shown.insert(at, Arc::clone(ty));
-                    if let Some(nominal) = nominal {
-                        completion_types.nominal.insert(at, (*nominal).clone());
-                    }
-                }
+                completion_types.item(item, &types);
                 inlay_hints::bindings(item, resolution, &types, &mut hints);
                 inlay_hints::parameters(
                     item,
@@ -367,7 +348,7 @@ impl EditorSnapshot {
     }
 }
 
-pub(super) type Types<'a> = BTreeMap<(u32, u32), (Arc<str>, Option<&'a DefPath>)>;
+pub(super) use hirsel_compiler_worker::completion::Types;
 
 struct Context<'a> {
     product: &'a CheckProduct,

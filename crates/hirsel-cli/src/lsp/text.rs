@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock};
 
 pub(super) use super::file_uri::file_uri;
 
-fn run(input: Vec<u8>) -> Option<Vec<u8>> {
+pub(super) fn format(input: Vec<u8>) -> Option<Vec<u8>> {
     type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
     static PROGRAM: LazyLock<Result<Box<Program>, String>> = LazyLock::new(|| {
         hirsel_core_eval::validate::prepare_program(
@@ -63,7 +63,7 @@ impl Encoding {
         items
             .into_iter()
             .for_each(|s| push_bytes(&mut req, s.as_bytes()));
-        if run(req).as_deref() == Some(&[0]) {
+        if format(req).as_deref() == Some(&[0]) {
             Self::Utf8
         } else {
             Self::Utf16
@@ -106,7 +106,7 @@ impl Text {
     pub(super) fn new(bytes: Bytes) -> Self {
         let mut req = vec![9];
         push_bytes(&mut req, &bytes);
-        let reply = run(req).expect("lsp-format lines");
+        let reply = format(req).expect("lsp-format lines");
         let lines = pop_lines(&mut reply.as_slice()).expect("lsp-format lines decode");
         Self { bytes, lines }
     }
@@ -116,7 +116,7 @@ impl Text {
         let mut req = vec![10, encoding as u8];
         push_bytes(&mut req, &self.bytes[start..end]);
         req.extend_from_slice(&(position.character as u64).to_le_bytes());
-        Some(start + pop_usize(&mut run(req)?.as_slice())?)
+        Some(start + pop_usize(&mut format(req)?.as_slice())?)
     }
 
     pub(super) fn position(&self, offset: u32, encoding: Encoding) -> Option<Value> {
@@ -151,7 +151,7 @@ impl Text {
             };
             let mut req = vec![11, encoding as u8];
             push_bytes(&mut req, &self.bytes[from..offset]);
-            let character = base + pop_usize(&mut run(req)?.as_slice())?;
+            let character = base + pop_usize(&mut format(req)?.as_slice())?;
             previous = (line, offset, character);
             Some((line, character))
         }
@@ -198,7 +198,7 @@ impl Document {
             }
             push_bytes(&mut req, change.text.as_bytes());
         }
-        let reply = run(req)?;
+        let reply = format(req)?;
         let mut rest = reply.as_slice();
         let len = pop_usize(&mut rest)?;
         let (bytes, mut tail) = rest.split_at_checked(len)?;
@@ -216,7 +216,7 @@ pub(super) type SourceOverlay = BTreeMap<PathBuf, Document>;
 pub(super) fn file_path(uri: &str) -> Option<PathBuf> {
     let mut req = vec![13];
     push_bytes(&mut req, uri.as_bytes());
-    let reply = run(req)?;
+    let reply = format(req)?;
     let mut rest = reply.as_slice();
     let len = pop_usize(&mut rest)?;
     Some(PathBuf::from(OsString::from_vec(rest.get(..len)?.to_vec())))

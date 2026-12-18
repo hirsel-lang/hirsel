@@ -271,7 +271,7 @@ _PACKAGE_PROGRAMS = {
     "crates/hirsel-cli/src/lib.rs": ["app-image", "cache-cli", "submission", "dev-classes", "dev-front", "dev-history-desk", "dev-history-image", "dev-session-plan", "diagnostic", "dns-providers", "doc-examples", "docs-library", "eval-desk-package", "eval-replay", "fleet-cli", "lean-bindings", "lean-audit", "lean-syntax", "lean-stmt-emit", "lean-expr-emit", "lean-extract", "foreign-header", "interface-view", "internal-route", "request-envelope", "request-fix", "request-output-plan", "rebind-plan", "remote-build-plan", "remote-test-client-plan", "remote-test-snapshot-plan", "remote-test-worker-plan", "environment-plan", "compute-parity-plan", "compiler-flags-plan", "lsp-format", "mcp-schema", "place-url", "resident-route", "show-settings", "sim-flags", "release-manifest", "test-report"],
     "crates/hirsel-cli/src/lsp/unit_tests.rs": ["lsp-format"],
     "crates/hirsel-core-contract-eval/src/main.rs": ["submission"],
-    "crates/hirsel-worker/src/main.rs": ["submission", "registry"],
+    "crates/hirsel-worker/src/main.rs": ["submission", "registry", "lsp-format"],
 }
 
 _EVAL_MAPPED_SRCS = {

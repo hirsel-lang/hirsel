@@ -1,3 +1,4 @@
+use crate::completion::{self, Format, Graph, TypesAt};
 use crate::worker_dir;
 use hirsel_compiler::check_library::{seal_worker, wire::STORE_ENV};
 use hirsel_compiler::grant::Reply;
@@ -32,10 +33,19 @@ fn empty(limit: usize) -> Reply {
     }
 }
 
-pub fn serve(compiler: CompilerIdentity) -> i32 {
+pub fn serve(compiler: CompilerIdentity, format: crate::module::Program) -> i32 {
     serve_bounded(
         |caps| caps.total.saturating_add(caps.output as u64),
-        |store, caps, bytes| run_request(compiler, store, caps, bytes, |_| {}),
+        |store, caps, bytes| {
+            run_request(
+                compiler,
+                store,
+                caps,
+                bytes,
+                &|input| completion::run(format, input),
+                |_| {},
+            )
+        },
     )
 }
 
@@ -113,11 +123,13 @@ pub fn run_request(
     store: &Path,
     caps: &Bounds,
     input: &[u8],
+    format: Format<'_>,
     mut checked: impl FnMut(&str),
 ) -> Result<Vec<u8>, Refusal> {
     let mut reader = Reader(input.strip_prefix(b"HIRSELWS").ok_or_else(invalid)?);
     let mut inventory = Inventory::new();
     let mut reuse = BTreeMap::new();
+    let mut cursor = None;
     let identity = compiler.0.to_string();
     let (tests, target) = match reader.byte()? {
         0 => {
@@ -143,30 +155,12 @@ pub fn run_request(
             (tests, target)
         }
         1 => {
-            let mut state = Reader(reader.component()?);
-            if state.text()? != identity {
-                return Err(Refusal::Unavailable("evicted".into()));
-            }
-            state.text()?;
-            let tests = state.byte()?;
-            let target = state.text()?;
-            for _ in 0..state.count()? {
-                let directory = state.text()?;
-                let prefix = format!("{directory}/");
-                let mut files = Files::new();
-                for _ in 0..state.count()? {
-                    let name = state.text()?.strip_prefix(&prefix).ok_or_else(invalid)?;
-                    let bytes = state.bytes()?;
-                    // Expanded pin sources are for byte-position lookup only. The
-                    // canonical content is the sole input to the next revision.
-                    if !directory.starts_with('@') || !name.starts_with("sources/") {
-                        files.insert(name.to_owned(), bytes.to_vec());
-                    }
-                }
-                inventory.insert(directory.to_owned(), files);
-                reuse.insert(directory, (state.text()?, state.bytes()?));
-            }
-            state.finish()?;
+            let restored = restore(
+                Reader(reader.component()?),
+                &identity,
+                &mut inventory,
+                &mut reuse,
+            )?;
             let mut edited = BTreeSet::new();
             for _ in 0..reader.word()? {
                 let tag = reader.byte()?;
@@ -184,7 +178,23 @@ pub fn run_request(
                     _ => return Err(invalid()),
                 }
             }
-            (tests, target)
+            restored
+        }
+        3 => {
+            let restored = restore(
+                Reader(reader.component()?),
+                &identity,
+                &mut inventory,
+                &mut reuse,
+            )?;
+            if reader.byte()? != 6 {
+                return Err(invalid());
+            }
+            let path = path(&mut reader)?;
+            let offset = u32::try_from(reader.word()?).map_err(|_| invalid())?;
+            reader.word()?;
+            cursor = Some((path, offset));
+            restored
         }
         _ => return Err(invalid()),
     };
@@ -245,6 +255,66 @@ pub fn run_request(
             encoding::hash_fixed("hirsel.workspace.files", &(files, stamps)).map_err(internal)?,
         );
     }
+    let mut driver = Driver::for_package_check(compiler);
+    if let Some((path, offset)) = cursor {
+        let mut out = empty(caps.output);
+        let found = inventory.iter().find_map(|(dir, files)| {
+            let name = path.strip_prefix(dir.as_str())?.strip_prefix('/')?;
+            let source = files.get(name)?;
+            let member = members.get(dir.as_str())?.as_ref().ok()?;
+            let packages = manifests
+                .root_status(dir)
+                .unwrap_or(Ok(()))
+                .and_then(|()| closure(dir, &members, &ids))
+                .ok()?;
+            Some((dir.as_str(), source, member, packages))
+        });
+        let items = match found {
+            Some((dir, source, member, packages)) => {
+                let request = member.request(
+                    store,
+                    dir,
+                    &packages,
+                    &members,
+                    &mut toolchain,
+                    caps.output,
+                    &mut checked,
+                );
+                match request {
+                    Ok(Prepared::Source(request)) => {
+                        checked(dir);
+                        let mut check = editor_cache::Check::default();
+                        driver
+                            .check_for_editor(
+                                request,
+                                &mut editor_cache::Cache::default(),
+                                &mut check,
+                            )
+                            .ok()
+                            .and_then(|product| {
+                                complete(&product, &check, &path, source, offset, format)
+                            })
+                    }
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        let Some((start, end, items)) = items else {
+            out.count(0)?;
+            return Ok(out.bytes);
+        };
+        out.count(items.len())?;
+        for item in items {
+            out.text(&item.label)?;
+            out.text(item.role)?;
+            out.optional(item.detail.as_deref())?;
+            out.optional(item.documentation.as_deref())?;
+            out.count(start as usize)?;
+            out.count(end as usize)?;
+        }
+        return Ok(out.bytes);
+    }
     let revision = encoding::hash_fixed("hirsel.workspace", &(&identity, host, tests, &digests))
         .map_err(internal)?;
     let mut out = empty(caps.output);
@@ -253,7 +323,6 @@ pub fn run_request(
     out.write(&[tests])?;
     out.text(host)?;
     out.count(inventory.len())?;
-    let mut driver = Driver::for_package_check(compiler);
     for (directory, files) in &inventory {
         let dir = directory.as_str();
         let pinned = members
@@ -371,6 +440,64 @@ pub fn run_request(
         out.write(&facts.bytes)?;
     }
     Ok(out.bytes)
+}
+
+type Reuse<'a> = BTreeMap<&'a str, (&'a str, &'a [u8])>;
+
+fn restore<'a>(
+    mut state: Reader<'a>,
+    identity: &str,
+    inventory: &mut Inventory,
+    reuse: &mut Reuse<'a>,
+) -> Result<(u8, &'a str), Refusal> {
+    if state.text()? != identity {
+        return Err(Refusal::Unavailable("evicted".into()));
+    }
+    state.text()?;
+    let tests = state.byte()?;
+    let target = state.text()?;
+    for _ in 0..state.count()? {
+        let directory = state.text()?;
+        let prefix = format!("{directory}/");
+        let mut files = Files::new();
+        for _ in 0..state.count()? {
+            let name = state.text()?.strip_prefix(&prefix).ok_or_else(invalid)?;
+            let bytes = state.bytes()?;
+            // Expanded pin sources are for byte-position lookup only. The
+            // canonical content is the sole input to the next revision.
+            if !directory.starts_with('@') || !name.starts_with("sources/") {
+                files.insert(name.to_owned(), bytes.to_vec());
+            }
+        }
+        inventory.insert(directory.to_owned(), files);
+        reuse.insert(directory, (state.text()?, state.bytes()?));
+    }
+    state.finish()?;
+    Ok((tests, target))
+}
+
+fn complete(
+    product: &hirsel_core_check::CheckProduct,
+    check: &editor_cache::Check,
+    path: &str,
+    source: &[u8],
+    offset: u32,
+    format: Format<'_>,
+) -> Option<(u32, u32, Vec<completion::Suggestion>)> {
+    let file_id = product
+        .files
+        .iter()
+        .position(|file| file.name.as_deref() == Some(path))?;
+    let types = TypesAt::file(check, &product.files[file_id], source.len());
+    let graph = Graph {
+        index: &product.index,
+        files: &product.files,
+        resolutions: &check.resolutions,
+        callables: &check.callables,
+        field_types: &check.field_types,
+    };
+    let found = completion::complete(&graph, file_id, source, offset, Some(&types), format)?;
+    Some((found.span.start, found.span.end, found.items))
 }
 
 struct Member {

@@ -96,6 +96,7 @@ fn incremental_inventory_matches_fresh_and_invalidates_absence() {
             temp.path(),
             &caps,
             &frame,
+            &super::super::text::format,
             |dir| work.push(dir.to_owned()),
         )
         .unwrap();
@@ -128,7 +129,7 @@ fn incremental_inventory_matches_fresh_and_invalidates_absence() {
     let empty = ask(&base, 2, "value", 0);
     assert_eq!(empty.0, 0);
     assert_eq!(status(&empty.1), (vec![0, 0], 0));
-    assert!(empty.1.ends_with(&[0; 5]));
+    assert!(empty.1.ends_with(&[0; 9]));
     let missing = build(edit(&base, &[("app", "hirsel.hcfg", &app)]), &[]);
     assert_eq!(status(&ask(&missing, 2, "value", 0).1), (vec![2, 0, 0], 0));
     let derived = build(edit(&missing, &[("app", "main.hirsel", source)]), &["app"]);
@@ -160,7 +161,7 @@ fn incremental_inventory_matches_fresh_and_invalidates_absence() {
     let empty_source = build(edit(&derived, &[("app", "main.hirsel", "")]), &["app"]);
     let no_users = ask(&empty_source, 2, "value", 0);
     assert_eq!(status(&no_users.1), (vec![0, 0, 0], 0));
-    assert!(no_users.1.ends_with(&[0; 5]));
+    assert!(no_users.1.ends_with(&[0; 9]));
     assert_ne!(no_users.1, ask(&derived, 2, "value", 0).1);
     for (name, bad, good, work, coverage) in [
         (
@@ -202,6 +203,7 @@ fn incremental_inventory_matches_fresh_and_invalidates_absence() {
             temp.path(),
             caps,
             frame,
+            &super::super::text::format,
             |_| panic!("unexpected check"),
         )
     };
@@ -241,6 +243,7 @@ fn test_membership_and_authority_evidence_are_explicit() {
             dir.path(),
             &caps,
             &frame,
+            &super::super::text::format,
             |_| {},
         )
         .unwrap();
@@ -277,6 +280,7 @@ fn inherited_workspace_edits_rebind_references_and_charge() {
             temp.path(),
             &caps,
             &input,
+            &super::super::text::format,
             |_| {},
         )
         .unwrap()
@@ -398,6 +402,7 @@ fn workspace_requires_exact_pin_bytes_even_with_archive_locator() {
             temp.path(),
             &caps,
             &frame,
+            &super::super::text::format,
             |_| {},
         )
         .unwrap()
@@ -513,6 +518,7 @@ fn workspace_shared_pin_closure_rechecks_edits_and_consumer_authority() {
             temp.path(),
             &caps,
             &input,
+            &super::super::text::format,
             |dir| checked.push(dir.to_owned()),
         )
         .unwrap();
@@ -605,4 +611,243 @@ fn workspace_shared_pin_closure_rechecks_edits_and_consumer_authority() {
     let broken = run(invalid).0;
     assert_eq!(broken, run(frame("Clock", source, &right.1)).0);
     assert_eq!(status(&ask(&broken, 2, "now", 0).1).0, [2; 4]);
+}
+
+type Row = (String, Option<String>, Option<String>, u64, u64);
+
+fn complete_at(
+    state: &[u8],
+    path: &str,
+    offset: u64,
+    work: &mut Vec<String>,
+) -> (Vec<u8>, Vec<Row>) {
+    let temp = tempfile::tempdir().unwrap();
+    let caps = Bounds {
+        raw: 1 << 20,
+        total: 4 << 20,
+        packages: 8,
+        output: 4 << 20,
+    };
+    let mut input = b"HIRSELWS\x03".to_vec();
+    component(&mut input, state);
+    input.push(6);
+    component(&mut input, path.as_bytes());
+    input.extend(offset.to_le_bytes());
+    input.extend(100u64.to_le_bytes());
+    let (tag, answer) = hirsel_compiler::workspace::complete(
+        &input,
+        CheckLibraryCaps::REGISTRY,
+        &AtomicBool::new(false),
+        || {
+            let rows = run_request(
+                hirsel_compiler_id::IDENTITY,
+                temp.path(),
+                &caps,
+                &input,
+                &super::super::text::format,
+                |dir| work.push(dir.to_owned()),
+            )
+            .unwrap();
+            (0, rows)
+        },
+    );
+    assert_eq!(tag, 0, "{}", String::from_utf8_lossy(&answer));
+    let (members, resolution) = status(&answer);
+    assert_eq!(resolution, 0);
+    let mut r = Reader(answer.as_slice());
+    r.text().unwrap();
+    r.text().unwrap();
+    r.byte().unwrap();
+    r.text().unwrap();
+    for _ in 0..r.count().unwrap() {
+        r.text().unwrap();
+        r.text().unwrap();
+        r.byte().unwrap();
+        r.text().unwrap();
+        r.take(12).unwrap();
+    }
+    assert_eq!(r.take(7).unwrap(), [0; 7]);
+    let optional =
+        |r: &mut Reader<'_>| (r.byte().unwrap() != 0).then(|| r.text().unwrap().to_owned());
+    let rows = (0..r.count().unwrap())
+        .map(|_| {
+            let label = r.text().unwrap().to_owned();
+            r.text().unwrap();
+            let detail = optional(&mut r);
+            let documentation = optional(&mut r);
+            (
+                label,
+                detail,
+                documentation,
+                r.count().unwrap() as u64,
+                r.count().unwrap() as u64,
+            )
+        })
+        .collect();
+    r.finish().unwrap();
+    (members, rows)
+}
+
+#[test]
+fn workspace_completion_matches_editor_at_same_offset() {
+    use super::super::text::{Document, Encoding, Position, Text};
+    use super::super::workspace::{EditorInputs, EditorSession};
+
+    let driver = driver();
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap().join("ws");
+    let caps = Bounds {
+        raw: 1 << 20,
+        total: 4 << 20,
+        packages: 8,
+        output: 4 << 20,
+    };
+    let workspace = r#"pkg_v1.Workspace(members: ["app", "lib"])"#;
+    let lib = source_manifest("fixture.test/lib", "main", "lib");
+    let app = manifest("local/app", "main").replace(
+        "dependencies: []",
+        r#"dependencies: [("dep", Path(package: "fixture.test/lib", major: 1, path: "../lib", authority: []))]"#,
+    );
+    let library = "/// The result.\npub fn value() -> u64 { 1u64 }\npub fn other() -> u64 { 2u64 }";
+    let start = "fn read(n: u64) -> u64 { n }";
+    write(&root.join("hirsel.hcfg"), workspace);
+    write(&root.join("app/hirsel.hcfg"), &app);
+    write(&root.join("lib/hirsel.hcfg"), &lib);
+    write(&root.join("app/main.hirsel"), start);
+    write(&root.join("lib/main.hirsel"), library);
+    cli(&driver, &root, &root, &["lock"], 0);
+    let run = |frame: Vec<u8>| {
+        let temp = tempfile::tempdir().unwrap();
+        run_request(
+            hirsel_compiler_id::IDENTITY,
+            temp.path(),
+            &caps,
+            &frame,
+            &super::super::text::format,
+            |_| {},
+        )
+        .unwrap()
+    };
+    let mut state = run(open(&[
+        ("ws", vec![("hirsel.hcfg", workspace)]),
+        (
+            "ws/app",
+            vec![("hirsel.hcfg", &app), ("main.hirsel", start)],
+        ),
+        (
+            "ws/lib",
+            vec![("hirsel.hcfg", &lib), ("main.hirsel", library)],
+        ),
+    ]));
+    let mut session = EditorSession::new(hirsel_compiler_id::IDENTITY);
+    let app_path = root.join("app/main.hirsel");
+    let lib_path = root.join("lib/main.hirsel");
+    let mut lib_text = library.to_owned();
+    for (generation, (source, cursor, library_edit, coverage, expected)) in [
+        (
+            "fn read(n: u64) -> u64 { dep.val }",
+            "dep.val",
+            None,
+            1,
+            &["value"][..],
+        ),
+        ("fn read(n: u64) -> u64 { n }", "n", None, 0, &["n"][..]),
+        ("fn read(n: u64) -> bool { n }", "n", None, 1, &["n"][..]),
+        (
+            "type Point { x: u64, y: u64 }\nfn read(point: Point) -> u64 { point. }",
+            "point.",
+            None,
+            1,
+            &["x", "y"][..],
+        ),
+        (
+            "fn read(n: u64) -> u64 { dep.val }",
+            "dep.val",
+            Some("pub fn other() -> u64 { 2u64 }"),
+            1,
+            &[][..],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut changes = vec![("ws/app", "main.hirsel", source)];
+        if let Some(text) = library_edit {
+            lib_text = text.to_owned();
+            changes.push(("ws/lib", "main.hirsel", text));
+        }
+        state = run(edit(&state, &changes));
+        let offset = source.rfind(cursor).unwrap() + cursor.len();
+        let mut work = vec![];
+        let (members, rows) = complete_at(&state, "ws/app/main.hirsel", offset as u64, &mut work);
+        assert_eq!(members, [0, coverage, 0], "{source}");
+        assert_eq!(work, ["ws/app"]);
+        let labels: Vec<_> = rows.iter().map(|row| row.0.as_str()).collect();
+        for label in expected {
+            assert!(labels.contains(label), "{source}: {labels:?}");
+        }
+        if library_edit.is_some() {
+            assert!(!labels.contains(&"value"), "{labels:?}");
+        }
+        let fresh = run(open(&[
+            ("ws", vec![("hirsel.hcfg", workspace)]),
+            (
+                "ws/app",
+                vec![("hirsel.hcfg", &app), ("main.hirsel", source)],
+            ),
+            (
+                "ws/lib",
+                vec![("hirsel.hcfg", &lib), ("main.hirsel", &lib_text)],
+            ),
+        ]));
+        assert_eq!(
+            complete_at(&fresh, "ws/app/main.hirsel", offset as u64, &mut vec![]).1,
+            rows
+        );
+
+        let generation = generation as u64 + 1;
+        let snapshot = session.check(
+            EditorInputs {
+                generation,
+                overlay: BTreeMap::from([
+                    (
+                        app_path.clone(),
+                        Document::open(file_uri(&app_path), generation as i64, source.to_owned()),
+                    ),
+                    (
+                        lib_path.clone(),
+                        Document::open(file_uri(&lib_path), generation as i64, lib_text.clone()),
+                    ),
+                ]),
+                ..EditorInputs::default()
+            },
+            || false,
+        );
+        let text = Text::new(source.as_bytes().to_vec().into());
+        let position: Position =
+            serde_json::from_value(text.position(offset as u32, Encoding::Utf8).unwrap()).unwrap();
+        let editor = snapshot
+            .complete(&app_path, position, Encoding::Utf8)
+            .unwrap_or_else(|| json!([]));
+        let editor: Vec<Row> = editor
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                let range = &item["textEdit"]["range"];
+                let at = |p: &Value| {
+                    text.offset(serde_json::from_value(p.clone()).unwrap(), Encoding::Utf8)
+                        .unwrap() as u64
+                };
+                (
+                    item["label"].as_str().unwrap().to_owned(),
+                    item["detail"].as_str().map(str::to_owned),
+                    item["documentation"]["value"].as_str().map(str::to_owned),
+                    at(&range["start"]),
+                    at(&range["end"]),
+                )
+            })
+            .collect();
+        assert_eq!(rows, editor, "{source}");
+    }
 }

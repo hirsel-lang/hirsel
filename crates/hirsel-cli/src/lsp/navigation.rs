@@ -1,8 +1,8 @@
 use super::QueryKind;
 use super::text::{Encoding, Text, file_uri};
 use hirsel_core_syntax::{
-    Item, NodeId, NodeKind, ParseMode, Span, Symbols, SyntaxFile, Token, TokenKind,
-    format_anchored, format_group_anchored, parse_bytes, verify_format,
+    Item, NodeId, NodeKind, ParseMode, Span, Symbols, SyntaxFile, format_anchored,
+    format_group_anchored, parse_bytes, verify_format,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,15 +79,7 @@ pub(super) fn range(text: &Text, span: Span, encoding: Encoding) -> Option<Value
 }
 
 pub(super) fn project<T: serde::de::DeserializeOwned>(input: impl serde::Serialize) -> Option<T> {
-    use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
-    let reply = hirsel_core_eval::validate::run_program(
-        "hirsel.lsp-format.v1",
-        include_bytes!(concat!("../../lsp-format.", "ir")),
-        include_bytes!(concat!("../../lsp-format.", "digest")),
-        encode_fixed(&input).ok()?,
-    )
-    .ok()?;
-    read_fixed(reply.strip_prefix(&[0])?).ok()
+    hirsel_compiler_worker::completion::project(&super::text::format, input)
 }
 
 #[derive(serde::Deserialize)]
@@ -210,24 +202,4 @@ pub(super) fn document(
         }));
     }
     Some(Value::Array(out))
-}
-
-pub(super) fn cursor_tokens(tokens: &[Token]) -> Vec<(u8, usize, usize)> {
-    tokens
-        .iter()
-        .map(|t| {
-            let kind = match t.kind {
-                TokenKind::Dot => b'.',
-                TokenKind::Ident => b'i',
-                TokenKind::Colon => b':',
-                TokenKind::LParen => b'(',
-                TokenKind::RParen => b')',
-                TokenKind::LBracket => b'[',
-                TokenKind::RBracket => b']',
-                k if k.is_trivia() => b'#',
-                _ => b'_',
-            };
-            (kind, t.span.start as usize, t.span.end as usize)
-        })
-        .collect()
 }

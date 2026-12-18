@@ -8,7 +8,6 @@ mod navigation;
 mod protocol;
 mod references;
 mod rename;
-mod scope;
 mod semantic_tokens;
 mod signature_help;
 mod snapshot;

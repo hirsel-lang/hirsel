@@ -126,6 +126,39 @@ impl Budget<'_> {
 }
 
 pub fn query(input: &[u8], caps: CheckLibraryCaps, cancelled: &AtomicBool) -> (u64, Vec<u8>) {
+    respond(input, caps, cancelled, |_, bytes| Ok(bytes))
+}
+
+pub fn complete(
+    input: &[u8],
+    caps: CheckLibraryCaps,
+    cancelled: &AtomicBool,
+    worker: impl FnOnce() -> (u64, Vec<u8>),
+) -> (u64, Vec<u8>) {
+    respond(input, caps, cancelled, |budget, mut bytes| {
+        let (tag, rows) = worker();
+        if tag != 0 {
+            return Err((tag, rows));
+        }
+        let fail = |error| crate::grant::refusal(error);
+        budget
+            .emit(Reader(&rows).count().map_err(fail)?)
+            .map_err(fail)?;
+        bytes.truncate(bytes.len() - 4);
+        if (bytes.len() + rows.len()) as u64 > caps.output_bytes {
+            return Err(fail(Refusal::Limit(Limit::Output)));
+        }
+        bytes.extend(rows);
+        Ok(bytes)
+    })
+}
+
+fn respond(
+    input: &[u8],
+    caps: CheckLibraryCaps,
+    cancelled: &AtomicBool,
+    finish: impl FnOnce(&mut Budget<'_>, Vec<u8>) -> Result<Vec<u8>, (u64, Vec<u8>)>,
+) -> (u64, Vec<u8>) {
     let start = Instant::now();
     let cpu = match thread_time() {
         Ok(cpu) => cpu,
@@ -139,20 +172,22 @@ pub fn query(input: &[u8], caps: CheckLibraryCaps, cancelled: &AtomicBool) -> (u
         remaining: caps.memory_bytes,
         rows: 0,
     };
-    let answer = answer(input, &mut budget).and_then(|bytes| budget.charge(0).map(|()| bytes));
+    let reply = match answer(input, &mut budget).and_then(|bytes| budget.charge(0).map(|()| bytes))
+    {
+        Ok(bytes) => finish(&mut budget, bytes),
+        Err(Refusal::Unavailable(_)) => Err((16, Vec::new())),
+        Err(error) => Err(crate::grant::refusal(error)),
+    };
     if cancelled.load(Ordering::Acquire) {
         return (15, Vec::new());
     }
-    match answer {
-        Ok(bytes) => (0, bytes),
-        Err(Refusal::Unavailable(_)) => (16, Vec::new()),
-        Err(error) => crate::grant::refusal(error),
-    }
+    reply.map_or_else(|reply| reply, |bytes| (0, bytes))
 }
 
 fn answer(input: &[u8], budget: &mut Budget<'_>) -> Result<Vec<u8>, Refusal> {
     budget.charge(0)?;
-    let mut request = Reader(input.strip_prefix(b"HIRSELWS\x02").ok_or_else(invalid)?);
+    let mut request = Reader(input.strip_prefix(b"HIRSELWS").ok_or_else(invalid)?);
+    let frame = request.byte()?;
     let bytes = request.component()?;
     let kind = request.byte()?;
     let selector = std::str::from_utf8(request.component()?).map_err(|_| invalid())?;
@@ -165,7 +200,11 @@ fn answer(input: &[u8], budget: &mut Budget<'_>) -> Result<Vec<u8>, Refusal> {
     {
         return Err(Refusal::Limit(Limit::Input));
     }
-    if kind > 5 || (kind == 0) != selector.is_empty() || kind != 1 && offset != 0 {
+    let at_offset = matches!(kind, 1 | 6);
+    if !matches!((frame, kind), (2, 0..=5) | (3, 6))
+        || (kind == 0) != selector.is_empty()
+        || !at_offset && offset != 0
+    {
         return Err(invalid());
     }
     let mut state = Reader(bytes);
@@ -199,7 +238,7 @@ fn answer(input: &[u8], budget: &mut Budget<'_>) -> Result<Vec<u8>, Refusal> {
             budget.charge(0)?;
             let path = state.text()?;
             let source = state.bytes()?;
-            if kind == 1 && path == selector {
+            if at_offset && path == selector {
                 valid_offset |=
                     std::str::from_utf8(source).is_ok_and(|s| s.is_char_boundary(offset as usize));
             }
@@ -218,7 +257,7 @@ fn answer(input: &[u8], budget: &mut Budget<'_>) -> Result<Vec<u8>, Refusal> {
         } else {
             out.write(&[0; 12])?;
         }
-        if kind == 0 {
+        if matches!(kind, 0 | 6) {
             continue;
         }
         facts.push(member);
@@ -255,13 +294,13 @@ fn answer(input: &[u8], budget: &mut Budget<'_>) -> Result<Vec<u8>, Refusal> {
         }
     }
     state.finish()?;
-    if kind == 1 && !valid_offset {
+    if at_offset && !valid_offset {
         return Err(invalid());
     }
     let resolved = selected.filter(|_| !ambiguous);
     out.write(&[if ambiguous {
         2
-    } else if kind != 0 && resolved.is_none() {
+    } else if matches!(kind, 1..=5) && resolved.is_none() {
         1
     } else {
         0
@@ -321,5 +360,6 @@ fn answer(input: &[u8], budget: &mut Budget<'_>) -> Result<Vec<u8>, Refusal> {
         budget.emit(1)?;
         out.write(row)?;
     }
+    out.count(0)?;
     Ok(out.bytes)
 }

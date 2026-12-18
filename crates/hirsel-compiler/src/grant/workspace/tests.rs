@@ -101,7 +101,9 @@ fn query_requires_live_state_and_refuses_exhausted_budgets() {
     let (tag, reply) = service.check(&request);
     assert_eq!(tag, 0);
     assert!(reply.starts_with(b"\x01\0\0\0c\x01\0\0\0a"));
-    assert!(reply.ends_with(b"\x01\0\0\0\x07\0\0\0pkg@1/f\x01\0\0\0a\x01\0\0\0\x02\0\0\0\0"));
+    assert!(
+        reply.ends_with(b"\x01\0\0\0\x07\0\0\0pkg@1/f\x01\0\0\0a\x01\0\0\0\x02\0\0\0\0\0\0\0\0")
+    );
     assert!(service.bound.lock().unwrap().is_none());
 }
 
@@ -129,7 +131,7 @@ fn query_keeps_its_issued_revision_through_release_and_cancellation() {
         let (tag, new) = service.check(&changed);
         assert_eq!(tag, 0);
         assert!(new.starts_with(b"\x01\0\0\0c\x03\0\0\0new"));
-        assert!(new.ends_with(b"pkg@1/f\0\0\0\0\0"));
+        assert!(new.ends_with(b"pkg@1/f\0\0\0\0\0\0\0\0\0"));
         cancelled.store(true, Ordering::Release);
         let result = working.join().unwrap();
         assert!(result == expected || result == (15, vec![]));
