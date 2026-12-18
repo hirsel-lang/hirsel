@@ -401,23 +401,17 @@ def stage(root: Path = ROOT) -> Path | None:
 
 
 def run_laws(root: Path = ROOT) -> dict:
-    """Run compiler/hirsel-core-diag package laws through the staged development CLI."""
-    import dev_entry
+    """Run compiler/hirsel-core-diag package laws through compiler_laws and tools/hirsel --json."""
+    tests_dir = str(root / "tools/tests")
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    import compiler_laws
 
-    dev_entry.stage()
-    res = subprocess.run(
-        [str(root / "tools/hirsel"), "test", "hirsel-core-diag"],
-        cwd=root / "compiler",
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    if res.returncode != 0 or res.stderr:
-        raise SystemExit(f"diag package laws failed: rc={res.returncode} out={res.stdout!r} err={res.stderr!r}")
-    passed = [line for line in res.stdout.splitlines() if line.startswith("pass executed ")]
-    if not passed:
-        raise SystemExit(f"diag package laws executed 0 tests: out={res.stdout!r}")
-    return {"passed": len(passed)}
+    compiler_laws.ensure_native_entry()
+    problems, passed = compiler_laws.run_native_checked("hirsel-core-diag")
+    if problems or not passed:
+        raise SystemExit(f"diag package laws failed: {problems!r}")
+    return {"passed": passed}
 
 
 def invoke_cli(program: Path, argv: list[str], work: Path) -> tuple[int, bytes, bytes]:

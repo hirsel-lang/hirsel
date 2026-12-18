@@ -213,8 +213,15 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                                      '"crates/hirsel-config-schema/schemas/pkg_v1.hirsel", '
                                      '"crates/hirsel-config-schema/schemas/grants.hirsel", '
                                      '"core/programs/platform/operator.hirsel"]')))
-    # The compiler workspace laws (source, source-laws, read-source, format).
-    compiler_members = ["hirsel-source", "hirsel-source-laws", "hirsel-read-source", "hirsel-format"]
+    # The compiler workspace laws (source, source-laws, read-source, format, core-diag, registry-check).
+    compiler_members = [
+        "hirsel-source",
+        "hirsel-source-laws",
+        "hirsel-read-source",
+        "hirsel-format",
+        "hirsel-core-diag",
+        "hirsel-registry-check",
+    ]
     if buck_host_triple(reads) == "x86_64-unknown-linux-gnu":
         out.append("\n" + call("hirsel_script_test", name="compiler-source-laws", script="tools/tests/compiler_laws.py",
                                 host=True, needs_llvm=False,

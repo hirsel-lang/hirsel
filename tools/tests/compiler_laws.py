@@ -24,7 +24,14 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE = ROOT / 'compiler'
-DEFAULT_MEMBERS = ('hirsel-source', 'hirsel-source-laws', 'hirsel-read-source', 'hirsel-format')
+DEFAULT_MEMBERS = (
+    'hirsel-source',
+    'hirsel-source-laws',
+    'hirsel-read-source',
+    'hirsel-format',
+    'hirsel-core-diag',
+    'hirsel-registry-check',
+)
 
 for _entry in (str(ROOT), str(ROOT / 'core/tools'), str(ROOT / 'tools/self-hosting')):
     if _entry not in sys.path:
@@ -129,18 +136,23 @@ def ensure_native_entry():
         dev_entry.stage()
 
 
-def run_native(member):
+def run_native_checked(member):
     expected, dup_declared = declared(member)
     if dup_declared:
-        return [f'{member}: duplicate @test declaration {name}' for name in dup_declared]
+        return [f'{member}: duplicate @test declaration {name}' for name in dup_declared], 0
     if not expected:
-        return [f'{member}: its test sources declare no @test']
+        return [f'{member}: its test sources declare no @test'], 0
     command = [str(ROOT / 'tools/hirsel'), 'test', member, '--json']
     result = subprocess.run(command, cwd=WORKSPACE, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     problems, passed = check_report(member, expected, result.stdout, result.returncode, result.stderr)
     if not problems:
         print(f'{member}: {passed} laws passed')
+    return problems, passed
+
+
+def run_native(member):
+    problems, _ = run_native_checked(member)
     return problems
 
 
