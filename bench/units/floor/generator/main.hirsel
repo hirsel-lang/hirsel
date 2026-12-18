@@ -1,0 +1,277 @@
+// Single-stream Linux echo floor Poisson load generator.
+// Mirrors bench/units/floor/generator.rs (frozen at 1163d25e) using the private
+// bench/sampling launcher for child CPU, owner perf counters and raw CLOCK_MONOTONIC.
+
+const SIZE: u64 = 64
+const WARM: u64 = 1000
+
+fn read_one(s: Foreign[samples.Session], op: u8) -> u64 {
+    let mut out: List[u64] = list.with_capacity(1)
+    list.push(mut out, 0u64)
+    let ok: u8 = if op == 1 {
+        native.child_cpu(s, mut out)
+    } else if op == 2 {
+        native.cycles(s, mut out)
+    } else {
+        native.instructions(s, mut out)
+    }
+    assert(ok == 1)
+    out[0]
+}
+
+fn make_payload(i: u64) -> Bytes {
+    let mut frame: Bytes = list.with_capacity(SIZE)
+    let base = i * SIZE
+    for j in 0u64 .. 8u64 {
+        list.put_word_le(mut frame, base + j)
+    }
+    frame
+}
+
+fn check_payload(reply: Bytes, i: u64) noalloc {
+    assert(list.len(reply) == SIZE)
+    let base = i * SIZE
+    for j in 0u64 .. 8u64 {
+        let got: u64 = list.word_le(reply, j * 8)
+        assert(got == base + j)
+    }
+}
+
+fn schedule(count: u64, rate: u64, init_seed: u64) -> List[u64] {
+    let mut due: List[u64] = list.with_capacity(count)
+    let mut seed: u64 = init_seed
+    let mut elapsed: f64 = 0.0
+    let rate_f: f64 = float.from_int(rate)
+    for _ in 0u64 .. count {
+        seed = int.wrapping_add(seed, 0x9e3779b97f4a7c15u64)
+        let mut x: u64 = seed
+        x = int.wrapping_mul(x ^ (x >> 30), 0xbf58476d1ce4e5b9u64)
+        x = int.wrapping_mul(x ^ (x >> 27), 0x94d049bb133111ebu64)
+        let u_bits: u64 = (x ^ (x >> 31)) >> 12
+        let uniform: f64 = (float.from_int(u_bits) + 0.5) / 4503599627370496.0
+        if rate > 0 {
+            elapsed -= std.float.ln(uniform) * 1000000000.0 / rate_f
+        }
+        list.push(mut due, result.unwrap(float.to_int(float.round(elapsed))))
+    }
+    due
+}
+
+type WriterArgs: send {
+    w: WriteHalf,
+    due: Shared[List[u64]],
+    count: u64,
+    start_rel: u64,
+    epoch_off: u64,
+    tracing: bool,
+    clock: Clock,
+}
+
+type WriterResult: send {
+    w: WriteHalf,
+    sent: List[u64],
+    short: u64,
+}
+
+fn run_writer(take a: WriterArgs) -> WriterResult waits {
+    let WriterArgs(
+        w: take wh,
+        due: due,
+        count: count,
+        start_rel: start_rel,
+        epoch_off: epoch_off,
+        tracing: tracing,
+        clock: clock,
+    ) = take a
+    let mut w = take wh
+    let mut sent_ts: List[u64] = list.with_capacity(if tracing { count } else { 0 })
+    let mut short: u64 = 0
+    for i in 0u64 .. count {
+        let target_rel = start_rel + due[i]
+        loop {
+            let now_rel = host.mono_ns(clock)
+            if now_rel >= target_rel {
+                break
+            }
+            if target_rel - now_rel > 100000u64 {
+                host.sleep_until(clock, target_rel - 50000u64)
+            }
+        }
+        let frame = make_payload(i)
+        let mut written: u64 = 0
+        while written < SIZE {
+            let n = match host.send_pair(mut w, list.slice(frame, written, SIZE), b"", Never) {
+                Ok(0) => fail("write zero"),
+                Ok(k) => k,
+                Error(_) => fail("send failed"),
+            }
+            written += n
+            if written < SIZE {
+                short += 1
+            }
+        }
+        if tracing {
+            list.push(mut sent_ts, epoch_off + host.mono_ns(clock))
+        }
+    }
+    WriterResult(w: take w, sent: take sent_ts, short)
+}
+
+type DriveResult: send {
+    r: ReadHalf,
+    w: WriteHalf,
+    start_abs: u64,
+    short: u64,
+    sent: List[u64],
+    ends: List[u64],
+}
+
+fn drive(
+    s: Foreign[samples.Session],
+    tasks: Tasks,
+    clock: Clock,
+    take r_in: ReadHalf,
+    take w_in: WriteHalf,
+    due: Shared[List[u64]],
+    count: u64,
+    tracing: bool,
+) -> DriveResult waits {
+    let mono = native.mono_ns(s)
+    let start_rel = host.mono_ns(clock)
+    assert(mono >= start_rel)
+    let epoch_off = mono - start_rel
+    let start_abs = mono
+    let writer_budget: u64 = 16 * 1024 * 1024 + (if tracing { count * 16 } else { 0 })
+    let wargs = WriterArgs(
+        w: take w_in,
+        due: shared.share(due),
+        count,
+        start_rel,
+        epoch_off,
+        tracing,
+        clock,
+    )
+    let whandle = task.spawn(tasks, bytes writer_budget, take wargs, run_writer)
+    let mut r = take r_in
+    let mut reply: Bytes = list.with_capacity(SIZE)
+    let mut ends: List[u64] = list.with_capacity(count)
+    for done in 0u64 .. count {
+        list.clear(mut reply)
+        let Ok(true) = std.net.read_exact(mut r, mut reply, SIZE, Never) else {
+            fail("early EOF")
+        }
+        list.push(mut ends, epoch_off + host.mono_ns(clock))
+        check_payload(reply, done)
+    }
+    let WriterResult(w: take w_out, sent: take sent_ts, short: short) = result.unwrap(task.join(take whandle))
+    DriveResult(r: take r, w: take w_out, start_abs, short, sent: take sent_ts, ends: take ends)
+}
+
+fn parse_u64(text: String) -> u64 {
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    assert(n > 0)
+    let mut acc: u64 = 0
+    for i in 0u64 .. n {
+        let ch = b[i]
+        assert(ch >= 48 && ch <= 57)
+        let digit: u64 = int.widen(ch)
+        acc = acc * 10 + (digit - 48)
+    }
+    acc
+}
+
+fn quantile(sorted_vals: List[u64], p: u64) -> u64 noalloc {
+    let n = list.len(sorted_vals)
+    sorted_vals[(p * n + 999) / 1000 - 1]
+}
+
+pub fn main(
+    s: Foreign[samples.Session],
+    tasks: Tasks,
+    nw: Net,
+    clock: Clock,
+    out: Stdout,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    let count_args = args.len(argv)
+    assert(count_args == 5 || count_args == 6)
+    let Some(addr_str) = args.get(argv, 0) else { fail("missing address") }
+    let Some(count_str) = args.get(argv, 1) else { fail("missing count") }
+    let Some(rate_str) = args.get(argv, 2) else { fail("missing rate") }
+    let Some(seed_str) = args.get(argv, 3) else { fail("missing seed") }
+    let Some(pid_str) = args.get(argv, 4) else { fail("missing pid") }
+    let count = parse_u64(count_str)
+    let rate = parse_u64(rate_str)
+    let seed = parse_u64(seed_str)
+    let pid = parse_u64(pid_str)
+    let tracing = match args.get(argv, 5) {
+        Some(t_str) => parse_u64(t_str) != 0,
+        None => false,
+    }
+
+    let rows_due = shared.new(schedule(count, rate, seed))
+    let warm_due = shared.new(schedule(WARM, 100000, 0))
+    let addr = result.unwrap(std.net.parse_addr(addr_str))
+    let sock = result.unwrap(host.connect(nw, addr, Never))
+    let (take r0, take w0) = net.split(take sock)
+
+    host.sleep_until(clock, host.mono_ns(clock) + 5000000u64)
+    let idle0: u64 = if pid != 0 { read_one(s, 1) } else { 0 }
+    let before = native.mono_ns(s)
+    host.sleep_until(clock, host.mono_ns(clock) + 30000000u64)
+    let idle1: u64 = if pid != 0 { read_one(s, 1) } else { 0 }
+    let idle_ns = idle1 - idle0
+    let idle_wall = native.mono_ns(s) - before
+
+    let DriveResult(r: take r1, w: take w1, start_abs: _, short: _, sent: _, ends: _) =
+        drive(s, tasks, clock, take r0, take w0, shared.share(warm_due), WARM, false)
+
+    let cyc0: u64 = if pid != 0 { read_one(s, 2) } else { 0 }
+    let ins0: u64 = if pid != 0 { read_one(s, 3) } else { 0 }
+    let cpu0: u64 = if pid != 0 { read_one(s, 1) } else { 0 }
+    let DriveResult(r: take r2, w: take w2, start_abs: start, short: short, sent: take sent_ts, ends: take ends) =
+        drive(s, tasks, clock, take r1, take w1, shared.share(rows_due), count, tracing)
+    let cpu1: u64 = if pid != 0 { read_one(s, 1) } else { 0 }
+    let cyc1: u64 = if pid != 0 { read_one(s, 2) } else { 0 }
+    let ins1: u64 = if pid != 0 { read_one(s, 3) } else { 0 }
+    let cpu_ns = cpu1 - cpu0
+
+    let wall = ends[count - 1] - start
+    drop(take w2)
+    let mut r_end = take r2
+    let mut extra: Bytes = list.with_capacity(1)
+    assert(result.unwrap(host.recv_bounded(mut r_end, mut extra, 1, Never)) == 0)
+    drop(take r_end)
+
+    let mut buf: String = string.new()
+    if tracing {
+        for i in 0u64 .. count {
+            let sched = start + rows_due[i]
+            let s_ns = sent_ts[i]
+            let e_ns = ends[i]
+            let s_clamped = if s_ns < sched { sched } else if s_ns > e_ns { e_ns } else { s_ns }
+            string.push(mut buf, "T \(sched) \(s_clamped) \(e_ns)\n")
+            if list.len(string.as_bytes(buf)) >= 65536 {
+                result.unwrap(stdout.write(out, buf))
+                buf = string.new()
+            }
+        }
+        if list.len(string.as_bytes(buf)) > 0 {
+            result.unwrap(stdout.write(out, buf))
+        }
+    }
+
+    let mut times: List[u64] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        list.push(mut times, ends[i] - start - rows_due[i])
+    }
+    list.sort_ordered(mut times)
+    let mut line: String = string.new()
+    if pid != 0 {
+        string.push(mut line, "\(cyc1 - cyc0) \(ins1 - ins0) ")
+    }
+    string.push(mut line, "\(count) \(short) \(wall) \(cpu_ns) \(idle_ns) \(idle_wall) \(quantile(times, 500)) \(quantile(times, 990)) \(quantile(times, 999))\n")
+    result.unwrap(stdout.write(out, line))
+    Ok(())
+}

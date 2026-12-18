@@ -59,6 +59,13 @@ CRATES = {
         "client_corpus_rust_room.rs": "407665a236316fbc88de9444a5a74449c0f49bb4028c67182c139497c8a11382",
         "client_tap_rust.rs": "268cf37ad0f4ee3496d78462d01b4a04aa226fba287e59cd6d992293933d73be",
     }),
+    # Single-stream Linux echo floor peer and trace probe (bench/units/floor/build.py).
+    "floor": ("bench/units/floor", {
+        "main.rs": "058947fab381b8df9df6206477009802cf15d7cf3e7080684f56f569cc066dd3",
+        "uring.rs": "39f01efa90206eaa8736260c8c3c69d4d31af8460353e4eb8e73d562032c1e60",
+        "generator.rs": "a4260c915c1e7fff16aa9142a3d24d84b5deb6a44cfe2c9bca944f4f45c63f7f",
+        "trace.rs": "f8b996fd4696083a24a4a16b1ffdfc06ec38d80b38d2c6da38a2ccc9f2d14664",
+    }),
 }
 # Pinned files outside a crate's directory that its sources include by relative path,
 # by repository-relative path. The langarena pair is shared with the langarena peers.

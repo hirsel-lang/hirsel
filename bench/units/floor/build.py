@@ -28,7 +28,7 @@ def buck(targets, *options):
     return {k.split(':')[-1]: ROOT / v for k, v in json.loads(output).items()}
 
 
-def instrument(directory):
+def instrument(directory, trace_bytes):
     # The alternate build file changes source roots only. Use the same feature
     # graph and release flags as the production archive. Refuse stale probes.
     graph = (ROOT / 'BUCK').read_text()
@@ -37,7 +37,7 @@ def instrument(directory):
         target = directory / name
         shutil.copytree(ROOT / source, target)
         graph = graph.replace(source + '/', str(target.relative_to(ROOT)) + '/')
-    shutil.copy(HERE / 'trace.rs', directory / 'rt-reactor/floor.rs')
+    (directory / 'rt-reactor/floor.rs').write_bytes(trace_bytes)
 
     def replace(name, old, new):
         path = directory / name
@@ -81,13 +81,11 @@ def instrument(directory):
 def diagnostics(sources):
     # Resolve the feature labels from the same manifest as the reactor.
     with tempfile.TemporaryDirectory(dir=HERE) as tmp:
-        graph = instrument(Path(tmp))
+        graph = instrument(Path(tmp), sources['trace.rs'])
         peer = Path(tmp) / 'peer'
         peer.mkdir()
         for name, data in sources.items():
             (peer / name).write_bytes(data)
-        for name in ('generator.rs', 'trace.rs'):
-            shutil.copyfile(HERE / name, peer / name)
         crate = peer.relative_to(ROOT).as_posix()
         deps = [re.search(f'"(//third-party:{name}-[0-9.]+-features-[a-f0-9]+)"', graph)[1]
                 for name in ('libc', 'io-uring')]
@@ -124,15 +122,83 @@ def compile_echo(out, compiler, runtime, tape, listen):
         'LD_LIBRARY_PATH': str(llvm / 'lib'), 'HIRSEL_MEMORY_LIMIT': '2G', 'HIRSEL_JOBS': '2', 'FLOOR_ROWS': '0'})
 
 
-def manifest(out):
-    files = ('live/echo', 'tape/echo', 'trace-live/echo', 'trace-tape/echo', 'floor')
+def generator_inputs():
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from bench.units import build as ub
+    compiler, digest = ub._pinned_compiler()
+    runtime = ub._kit_runtime(compiler)
+    cc = ub._find_cc()
+    ar = (compiler.parent / 'bin/llvm-ar').resolve(strict=True)
+    files = [
+        HERE / 'generator/main.hirsel',
+        HERE / 'generator/hirsel.lock',
+        compiler.parent / 'hirsel-core-toolchain.json',
+        *(ub.SAMPLING / name for name in ub.SAMPLING_FILES),
+    ]
+    manifest_data = {
+        'compiler': digest,
+        'runtime': ub._sha256(runtime),
+        'cc': ub._sha256(cc),
+        'ar': ub._sha256(ar),
+    }
+    for path in files:
+        key = str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else path.name
+        manifest_data[key] = ub._sha256(path)
+    return (compiler, runtime, cc, ar), manifest_data
+
+
+def build_generator(out, control_root, listen='127.0.0.1', stage=None):
+    control(control_root)
+    out = Path(out).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(stage).resolve() if stage is not None else out.parent / '.generator-stage'
+    (compiler, runtime, cc, ar), manifest_data = generator_inputs()
+    stamp = hashlib.sha256(json.dumps(manifest_data, sort_keys=True).encode()).hexdigest()
+    stamp_file = stage / 'stamp'
+    if not (stamp_file.is_file() and stamp_file.read_text().strip() == stamp
+            and (stage / 'generator/hirsel.hcfg').is_file() and (stage / 'runtime.a').is_file()):
+        shutil.rmtree(stage, ignore_errors=True)
+        subprocess.run([sys.executable, '-B', ROOT / 'bench/sampling/build.py', '--private-samples',
+                        '--out', stage, '--main', HERE / 'generator/main.hirsel',
+                        '--compiler', compiler, '--runtime', runtime, '--installed', '--with-std',
+                        '--cc', cc, '--ar', ar, '--lock', HERE / 'generator/hirsel.lock'], check=True)
+        stamp_file.write_text(stamp + '\n')
+    cmd = [compiler, 'build', stage / 'generator', '--release', '--frozen', '--offline',
+           '--backend', 'llvm', '--runtime', stage / 'runtime.a',
+           '--grant', 'Foreign=hirsel.ai/sampling@1/samples/Session',
+           '--grant', 'Tasks', '--grant', 'Clock',
+           '--grant', f'Net=Connect {listen}/32 0-65535',
+           '--grant', 'Stdout', '--set', 'build.root_limit=1073741824',
+           '--json', '--no-debug-bundle', '-o', out]
+    if os.environ.get('UNITS_HIRSEL_STORE'):
+        cmd += ['--store', os.environ['UNITS_HIRSEL_STORE']]
+    subprocess.run(cmd, check=True)
+    return manifest_data
+
+
+def manifest(out, gen_inputs):
+    files = ('live/echo', 'tape/echo', 'trace-live/echo', 'trace-tape/echo', 'floor', 'generator')
     hashes = {p: hashlib.sha256((out / p).read_bytes()).hexdigest() for p in files}
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     (out / 'build.json').write_text(json.dumps(dict(
-        revision=revision, sha256=hashes, rust_revision=REVISION, rust_sha256=PINS)))
+        revision=revision, sha256=hashes, rust_revision=REVISION, rust_sha256=PINS,
+        generator_inputs=gen_inputs)))
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == '--generator':
+        parser = argparse.ArgumentParser()
+        parser.add_argument('out', type=Path)
+        parser.add_argument('control', type=Path)
+        parser.add_argument('stage', type=Path, nargs='?', default=None)
+        parser.add_argument('--listen', default='127.0.0.1')
+        args = parser.parse_args(sys.argv[2:])
+        try:
+            build_generator(args.out, args.control, args.listen, args.stage)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        return
     parser = argparse.ArgumentParser()
     parser.add_argument('out', type=Path)
     parser.add_argument('--listen', default='127.0.0.1')
@@ -144,6 +210,7 @@ def main():
         parser.error(str(error))
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    gen_inputs = build_generator(out / 'generator', args.rust_control, args.listen, out / 'generator-stage')
     base = buck([CLI, *ARCHIVES])
     # Both builds materialize archives at the same paths. Link live images first.
     for prefix in ('', 'trace-'):
@@ -153,7 +220,7 @@ def main():
                          paths[name], tape, args.listen)
         if prefix:
             shutil.copy(paths['floor'], out / 'floor')
-    manifest(out)
+    manifest(out, gen_inputs)
 
 
 if __name__ == '__main__':

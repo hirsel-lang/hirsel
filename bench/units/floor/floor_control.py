@@ -1,19 +1,15 @@
 """Original single-stream Linux comparison sources, supplied offline."""
-import hashlib
+from pathlib import Path
+import sys
 
-REVISION = '1163d25ed7fd1151459fc48aa21dac0392a6eb7f'
-PINS = {
-    'bench/units/floor/main.rs': '058947fab381b8df9df6206477009802cf15d7cf3e7080684f56f569cc066dd3',
-    'bench/units/floor/uring.rs': '39f01efa90206eaa8736260c8c3c69d4d31af8460353e4eb8e73d562032c1e60',
-}
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from bench.http import controls
+
+REVISION = controls.REVISION
+PINS = controls.pins('floor')
 
 
 def control(root):
-    sources = {}
-    for name, digest in PINS.items():
-        path = root / name
-        data = path.read_bytes()
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError(f'{name}: expected SHA-256 {digest} at {REVISION}')
-        sources[path.name] = data
-    return sources
+    return {Path(name).name: data for name, data in controls.verified(root, 'floor').items()}

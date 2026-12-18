@@ -1,6 +1,6 @@
 """Interleave fresh-process floor trials. All emitted rows are independent evidence."""
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 import ctypes
 import hashlib
 import json
@@ -133,7 +133,7 @@ def trial(bins, dst, arm, rate, count, seed, trace):
         env.pop(key, None)
     if trace:
         env['FLOOR_ROWS'] = str(count + WARM)
-    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+    with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         if hirsel:
             placement = work / 'placement'
@@ -146,14 +146,23 @@ def trial(bins, dst, arm, rate, count, seed, trace):
         else:
             cmd = ['taskset', '-c', '16', bins / 'floor', arm, addr]
         with echo_process(cmd, work, env) as server:
-            tid = listening(server, port, hirsel)
-            fds = meters(stack, tid)
-            data = subprocess.check_output(
-                ['taskset', '-c', '17', bins / 'floor', 'load', addr, str(count), str(rate),
-                 str(seed), str(server.pid)], cwd=work, text=True, pass_fds=fds,
-                env=env | {'FLOOR_METERS': ' '.join(map(str, fds))})
+            listening(server, port, hirsel)
+            sampling_dir = str(ROOT / 'bench/sampling')
+            if sampling_dir not in sys.path:
+                sys.path.insert(0, sampling_dir)
+            import launch
+            raw = launch.floor(
+                [str(bins / 'generator'), addr, str(count), str(rate), str(seed),
+                 str(server.pid), '1' if trace else '0'],
+                server=server, port=port, arm=arm, env=env, cwd=work, capture_stdout=True,
+            ).decode()
             if server.wait():
                 raise RuntimeError(f'{arm} exit {server.returncode}')
+        lines = raw.splitlines()
+        if trace:
+            rows = [line[2:] for line in lines if line.startswith('T ')]
+            (work / 'generator').write_text('\n'.join(rows) + ('\n' if rows else ''))
+        data = [line for line in lines if not line.startswith('T ')][-1]
         cycles, instructions, done, short, wall, cpu, idle, idle_wall, *rtt = map(int, data.split())
         recording = work / 'echo.tape'
         size = recording.stat().st_size if recording.exists() else 0
@@ -185,7 +194,7 @@ def main():
     arms = ['R-uring'] if calibrate else ARMS
     rounds = 1 if smoke else 3 if calibrate else 10
     hashes = {p: hashlib.sha256((bins / p).read_bytes()).hexdigest()
-              for p in ('live/echo', 'tape/echo', 'trace-live/echo', 'trace-tape/echo', 'floor')}
+              for p in ('live/echo', 'tape/echo', 'trace-live/echo', 'trace-tape/echo', 'floor', 'generator')}
     build = json.loads((bins / 'build.json').read_text())
     if build.get('rust_revision') != REVISION or build.get('rust_sha256') != PINS:
         raise RuntimeError('missing or changed floor comparison inputs')

@@ -19,7 +19,7 @@ out=$(mktemp -d "$HOME/.cache/hirsel-scratch/floor.XXXXXXXX")
 control=$(mktemp -d)
 rev=1163d25ed7fd1151459fc48aa21dac0392a6eb7f
 mkdir -p "$control/bench/units/floor"
-for path in bench/units/floor/main.rs bench/units/floor/uring.rs; do
+for path in bench/units/floor/main.rs bench/units/floor/uring.rs bench/units/floor/generator.rs bench/units/floor/trace.rs; do
     git -C "$upstream" show "$rev:$path" > "$control/$path"
 done
 python3 tools/buck2/prepare.py
@@ -33,7 +33,9 @@ done
 python3 bench/units/floor/analyze.py "$out" > "$out/summary.jsonl"
 ```
 
-The build links the ordinary release archives first. A temporary Buck build
+Set `UNITS_HIRSEL` to the installed producer and `UNITS_HIRSEL_SHA256` to its
+independently pinned SHA-256 to build the Hirsel generator offline with the
+native cache (no Buck or Cargo). The build links the ordinary release archives first. A temporary Buck build
 file then points at private source copies with diagnostic probes. Probe sites
 must match once. The probes never enter a production source file. Both builds
 use the release platform, the same Rust dependencies and the LLVM backend for
@@ -152,5 +154,7 @@ repeat the rotating protocol. Only RTT has a common clock across these hosts.
 
 | Source | Git blob | SHA-256 |
 | --- | --- | --- |
+| `bench/units/floor/generator.rs` | `42f627b8aebaf7a558c3122b9d38b66baadff18c` | `a4260c915c1e7fff16aa9142a3d24d84b5deb6a44cfe2c9bca944f4f45c63f7f` |
 | `bench/units/floor/main.rs` | `db5fc62a33cc6574f951406a80e8f68110c09f60` | `058947fab381b8df9df6206477009802cf15d7cf3e7080684f56f569cc066dd3` |
+| `bench/units/floor/trace.rs` | `15cf8a8d2721fae78791185a4bccd9caae7ef6e3` | `f8b996fd4696083a24a4a16b1ffdfc06ec38d80b38d2c6da38a2ccc9f2d14664` |
 | `bench/units/floor/uring.rs` | `20a1871d7077158a61b18cd8f5ff1129b1230003` | `39f01efa90206eaa8736260c8c3c69d4d31af8460353e4eb8e73d562032c1e60` |

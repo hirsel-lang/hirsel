@@ -76,7 +76,7 @@ def read(folder):
         else:
             groups[arm].append(r)
     for arm, runs in groups.items():
-        fields = ['floor', 'tape/echo' if arm == 'H-tape' else 'live/echo']
+        fields = ['floor', 'generator', 'tape/echo' if arm == 'H-tape' else 'live/echo']
         for r in runs:
             if (r['revision'] != data[0]['revision'] or any(
                     r['sha256'][k] != data[0]['sha256'][k] for k in fields)):
