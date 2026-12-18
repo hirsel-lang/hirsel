@@ -18,7 +18,11 @@ pub type State {
     shadowed_arms: bool,
     docs: List[text.Document],
     published: List[String],
-    members: List[String]
+    members: List[String],
+    link_support: bool,
+    caps: editor.Caps,
+    generation: u64,
+    diag_items: List[String]
 }
 
 pub fn initial() -> State {
@@ -31,6 +35,10 @@ pub fn initial() -> State {
         docs: list.new(),
         published: list.new(),
         members: list.new(),
+        link_support: false,
+        caps: editor.Caps(defer_code_action_edits: false, register_watchers: false),
+        generation: 0,
+        diag_items: list.new(),
     )
 }
 
@@ -336,7 +344,11 @@ fn publish_from_provider(
         diagnostics.append_advice(mut groups, arms, st.docs, st.encoding)
     }
     let mut next_published: List[String] = list.new()
+    let mut items: List[String] = list.new()
     for g in groups {
+        for it in g.items {
+            list.push(mut items, clone(it))
+        }
         let ver = match find_doc_by_uri(st.docs, g.uri) {
             Some(idx) => Some(st.docs[idx].version),
             None => None,
@@ -363,7 +375,30 @@ fn publish_from_provider(
         }
     }
     st.published = take next_published
+    st.diag_items = take items
     Ok(())
+}
+
+// Dir(".") cannot reveal its absolute path, so the root is the shortest suffix of
+// root_path that holds a manifest beneath it.
+fn workspace_dir(root: Dir, root_path: String) -> Dir waits {
+    let pb = string.as_bytes(root_path)
+    let n = list.len(pb)
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        if pb[i] == b'/' && i + 1 < n {
+            let rel = clone(string.slice(root_path, i + 1, n))
+            let mut probe: Bytes = list.new()
+            let manifest = diagnostics.join_path(rel, "hirsel.hcfg")
+            if let Ok(()) = std.file.read_bounded(root, mut probe, manifest, 1048576) {
+                if let Ok(d) = std.dir.narrow(root, rel) {
+                    return d
+                }
+            }
+        }
+    }
+    root
 }
 
 fn refresh_open(
@@ -375,6 +410,7 @@ fn refresh_open(
     changed_path: String,
     take changed_bytes: Bytes,
 ) -> Result[(), WriteError] waits {
+    let root = workspace_dir(root, st.root_path)
     if !opened {
         st.members = discover_members(root)
         let root_manifest = if has_string(st.members, ".") {
@@ -450,7 +486,7 @@ fn parse_changes(params: std.json.Json) -> Option[List[text.Change]] {
 }
 
 fn init_result(enc: u8) -> String {
-    let caps = requests.capabilities_json(text.encoding_name(enc))
+    let caps = editor.merge_caps(requests.capabilities_json(text.encoding_name(enc)))
     "{\"capabilities\":\(caps),\"serverInfo\":{\"name\":\"Hirsel\",\"version\":\"0.6.0\"}}"
 }
 
@@ -477,6 +513,13 @@ fn handle_initialize(mut st: State, params: std.json.Json) -> bool {
             }
         }
         if let Some(td) = jfield(caps, "textDocument") {
+            if let Some(dv) = jfield(td, "definition") {
+                if let Some(ls) = jfield(dv, "linkSupport") {
+                    if let True = ls {
+                        st.link_support = true
+                    }
+                }
+            }
             if let Some(pd) = jfield(td, "publishDiagnostics") {
                 if let Some(ri) = jfield(pd, "relatedInformation") {
                     if let True = ri {
@@ -487,10 +530,26 @@ fn handle_initialize(mut st: State, params: std.json.Json) -> bool {
         }
     }
     st.encoding = text.negotiate_encoding(take enc_names)
+    st.caps = editor.read_caps(params)
     if let Some(ru) = jfield(params, "rootUri") {
         if let Some(uri) = jstr(ru) {
             if let Some(p) = text.file_path(uri) {
                 st.root_path = take p
+            }
+        }
+    }
+    if string.is_empty(st.root_path) {
+        if let Some(fs) = jfield(params, "workspaceFolders") {
+            if let Arr(xs) = fs {
+                if let Some(f) = indexed.get(xs, 0) {
+                    if let Some(uv) = jfield(f, "uri") {
+                        if let Some(uri) = jstr(uv) {
+                            if let Some(p) = text.file_path(uri) {
+                                st.root_path = take p
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -555,6 +614,14 @@ pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir) -> Result[u8, Str
                 protocol.write_frame(out, protocol.json_error("null", -32600, "Invalid request")) ?=> |_| "stdout write failed"
                 continue
             }
+            let is_response = match (jfield(msg, "method"), jfield(msg, "result"), jfield(msg, "error")) {
+                (None, Some(_), _) => true,
+                (None, _, Some(_)) => true,
+                _ => false,
+            }
+            if is_response {
+                continue
+            }
             let method = match jfield(msg, "method") {
                 Some(mv) => match jstr(mv) {
                     Some(take s) => s,
@@ -592,7 +659,17 @@ pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir) -> Result[u8, Str
                     } else if method == "initialize" {
                         protocol.write_frame(out, protocol.json_error(id_raw, -32600, "Invalid request")) ?=> |_| "stdout write failed"
                     } else if let Some(pv) = jfield(msg, "params") {
-                        match requests.handle_request(method, pv, prov, st.root_path, st.docs, st.encoding) {
+                        let answer = if method == "textDocument/codeAction" {
+                            Some(editor.code_actions(pv, prov, st.root_path, st.docs, st.diag_items, st.encoding, st.caps, st.generation))
+                        } else if method == "codeAction/resolve" {
+                            Some(editor.resolve_code_action(pv, prov, st.root_path, st.docs, st.encoding, st.generation))
+                        } else {
+                            match editor.handle(method, pv, prov, st.root_path, st.docs, st.encoding) {
+                                Some(take r) => Some(r),
+                                None => requests.handle_request_with(method, pv, prov, st.root_path, st.docs, st.encoding, st.link_support),
+                            }
+                        }
+                        match answer {
                             Some(Ok(take res_json)) => {
                                 protocol.write_frame(out, protocol.json_result(id_raw, res_json)) ?=> |_| "stdout write failed"
                             },
@@ -613,7 +690,19 @@ pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir) -> Result[u8, Str
                 let code = if st.phase == PHASE_SHUTDOWN { 0u8 } else { 1u8 }
                 return Ok(code)
             } else if st.phase == PHASE_RUNNING {
-                if method == "textDocument/didOpen" {
+                if method == "initialized" {
+                    if st.caps.register_watchers {
+                        protocol.write_frame(out, editor.watcher_registration()) ?=> |_| "stdout write failed"
+                    }
+                } else if method == "textDocument/didSave" || method == "workspace/didChangeWatchedFiles" {
+                    st.generation += 1
+                    if opened {
+                        prov = workspace.new()
+                        opened = false
+                        refresh_open(root, out, mut st, mut prov, mut opened, "", list.new()) ?=> |_| "stdout write failed"
+                    }
+                } else if method == "textDocument/didOpen" {
+                    st.generation += 1
                     if let Some(pv) = jfield(msg, "params") {
                         if let Some(td) = jfield(pv, "textDocument") {
                             if let (Some(uv), Some(vv), Some(tv)) = (jfield(td, "uri"), jfield(td, "version"), jfield(td, "text")) {
@@ -632,6 +721,7 @@ pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir) -> Result[u8, Str
                         }
                     }
                 } else if method == "textDocument/didChange" {
+                    st.generation += 1
                     if let Some(pv) = jfield(msg, "params") {
                         if let Some(td) = jfield(pv, "textDocument") {
                             if let (Some(uv), Some(vv), Some(changes)) = (jfield(td, "uri"), jfield(td, "version"), parse_changes(pv)) {
@@ -651,6 +741,7 @@ pub fn run(input: Stdin, out: Stdout, _err: Stderr, root: Dir) -> Result[u8, Str
                         }
                     }
                 } else if method == "textDocument/didClose" {
+                    st.generation += 1
                     if let Some(pv) = jfield(msg, "params") {
                         if let Some(td) = jfield(pv, "textDocument") {
                             if let Some(uv) = jfield(td, "uri") {
