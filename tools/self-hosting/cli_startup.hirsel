@@ -1,0 +1,237 @@
+// Private adapters at the verified non-worker entry. Neither the command
+// line nor the registration supplies any of these values.
+scoped type RunningImage {
+    image: scoped fn() -> Result[Bytes, IoError] waits,
+    host: scoped fn() -> String,
+    named: scoped fn(Bytes) -> Result[bool, IoError] waits,
+    slot: scoped fn() -> Inline[u8, 128],
+    compiler: scoped fn() -> Inline[u8, 32],
+}
+
+type PhysicalImage {
+    path: Bytes,
+    target: String,
+}
+
+fn current_image(running: RunningImage) -> Result[PhysicalImage, generation.Refusal] waits {
+    let path = (running.image)() ?=> |e| Filesystem("locate running compiler", e)
+    Ok(PhysicalImage(path: take path, target: (running.host)()))
+}
+
+// Own the facts across the call. The three mut providers move each payload
+// once so the renderer can order its rows without retaining platform access.
+type Startup {
+    rows: Option[List[RegisteredRuntime]],
+    slot: Bytes,
+    record: String,
+    build: Result[BuildRecord, String],
+    compiler: Inline[u8, 32],
+}
+
+// The caller holds generation.admit(image.path, image.target, platform)
+// through dispatch. Only a parsed bare --version can inspect launch facts.
+fn startup_version(
+    action: parse.Action,
+    image: PhysicalImage,
+    running: RunningImage,
+    platform: generation.Platform,
+) -> Option[render.Output] waits {
+    let ShowVersion() = action else {
+        return None
+    }
+    let installed = match discover(image, running, platform) {
+        Ok(take found) => take found,
+        Error(why) => return Some(render.Output(status: 2, out: "", err: "hirsel: \(why)\n")),
+    }
+    // Snapshot the volatile bytes once, only after successful discovery.
+    let slot = (running.slot)()
+    let mut data: Bytes = list.with_capacity(128)
+    for b in slot {
+        list.push(mut data, b)
+    }
+    let mut startup = Startup(
+        rows: None,
+        slot: take data,
+        record: "",
+        build: Ok(Uninstalled),
+        compiler: (running.compiler)(),
+    )
+    if let Some((dir, take record, take rows)) = installed {
+        startup.rows = Some(take rows)
+        startup.record = take record
+        if let Ok(_) = embedded_release(startup.slot) {
+            startup.build = read_build(platform, dir, startup.record)
+        }
+    }
+    show_version(action, mut startup)
+}
+
+fn parent_end(path: Bytes, end: u64) -> u64 {
+    let mut i = end
+    while i > 0 && path[i - 1] != b'/' {
+        i -= 1
+    }
+    if i > 1 {
+        i - 1
+    } else {
+        i
+    }
+}
+
+fn registration_roots(path: Bytes) -> List[u64] {
+    let end = parent_end(path, list.len(path))
+    if end == 0 {
+        return []
+    }
+    let parent = parent_end(path, end)
+    let prefix = parent_end(path, parent)
+    if end >= 4 && list.slice(path, end - 4, end) == b"/bin" {
+        return [end, parent]
+    }
+    if end >= 15 && list.slice(path, end - 15, end) == b"/libexec/hirsel" {
+        return [end, prefix]
+    }
+    [end]
+}
+
+fn record_path(directory: Bytes, name: String) -> String {
+    let mut out = string.new()
+    let mut i = 0u64
+    while i < list.len(directory) {
+        let rest = list.slice(directory, i, list.len(directory))
+        match string.validate_utf8(rest) {
+            Ok(()) => {
+                let text = option.unwrap(string.view_utf8(rest))
+                string.push(mut out, text)
+                break
+            },
+            Error(e) => {
+                let text = option.unwrap(string.view_utf8(list.slice(rest, 0, e.valid_up_to)))
+                string.push(mut out, text)
+                string.push(mut out, "�")
+                let Some(n) = e.error_len else {
+                    break
+                }
+                i += e.valid_up_to + n
+            },
+        }
+    }
+    if directory != b"/" {
+        string.push(mut out, "/")
+    }
+    string.push(mut out, name)
+    take out
+}
+
+fn io_message(e: IoError) -> String {
+    match e {
+        NotFound => "No such file or directory (os error 2)",
+        Denied => "Permission denied (os error 13)",
+        Exists => "File exists (os error 17)",
+        Closed => "Bad file descriptor (os error 9)",
+        NoSpace => "No space left on device (os error 28)",
+        Other(n) => "os error \(n)",
+    }
+}
+
+fn read_record(
+    platform: generation.Platform,
+    dir: Dir,
+    name: String,
+) -> Result[Bytes, IoError] waits {
+    let mut file = (platform.open)(dir, name)?
+    let mut raw: Bytes = list.with_capacity(4096)
+    loop {
+        if list.len(raw) == list.capacity(raw) {
+            list.reserve(mut raw, list.len(raw))
+        }
+        if host.read(mut file, mut raw)? == 0 {
+            return Ok(take raw)
+        }
+    }
+}
+
+const REGISTRATION: String = "hirsel-core-toolchain.json"
+
+const BUILD_RECORD: String = "hirsel-build.json"
+
+fn discover(
+    image: PhysicalImage,
+    running: RunningImage,
+    platform: generation.Platform,
+) -> Result[Option[(Dir, String, List[RegisteredRuntime])], String] waits {
+    if !((running.named)(image.path) ?=> |e| io_message(e)) {
+        return Error("compiler was launched from an anonymous file with no install prefix")
+    }
+    let roots = registration_roots(image.path)
+    if list.is_empty(roots) {
+        return Error("compiler has no installation directory")
+    }
+    for end in roots {
+        let dir = match (platform.home)(list.slice(image.path, 0, end)) {
+            Ok(d) => d,
+            Error(NotFound) => continue,
+            Error(e) => return Error(io_message(e)),
+        }
+        let raw = match read_record(platform, dir, REGISTRATION) {
+            Ok(take data) => take data,
+            Error(NotFound) => continue,
+            Error(e) => return Error(io_message(e)),
+        }
+        let Ok(input) = string.from_utf8(take raw) else {
+            return Error(BAD_SCHEMA)
+        }
+        let rows = registration(input, record_path(list.slice(image.path, 0, end), REGISTRATION))?
+        let record = record_path(list.slice(image.path, 0, end), BUILD_RECORD)
+        return Ok(Some((dir, take record, take rows)))
+    }
+    Ok(None)
+}
+
+fn discover_runtimes(mut s: Startup) -> Result[Option[List[RegisteredRuntime]], String] waits {
+    Ok(replace(mut s.rows, None))
+}
+
+fn release_slot(mut s: Startup) -> Result[Bytes, String] waits {
+    Ok(replace(mut s.slot, list.new()))
+}
+
+fn build_record(mut s: Startup) -> Result[BuildRecord, String] waits {
+    replace(mut s.build, Ok(Uninstalled))
+}
+
+fn read_build(
+    platform: generation.Platform,
+    dir: Dir,
+    record: String,
+) -> Result[BuildRecord, String] waits {
+    let raw = match read_record(platform, dir, BUILD_RECORD) {
+        Ok(take data) => take data,
+        Error(NotFound) => return Ok(MissingRecord),
+        Error(e) => return Error("\(record): \(io_message(e))"),
+    }
+    let Ok(input) = string.from_utf8(take raw) else {
+        return Ok(BadRecord)
+    }
+    let stamp: Result[String, String] = version_field(input)
+    match stamp {
+        Ok(take value) => Ok(Recorded(take value)),
+        Error(_) => Ok(BadRecord),
+    }
+}
+
+fn release_diagnostic(s: Startup, why: ReleaseError) -> String {
+    match why {
+        InvalidStamp => "invalid embedded Hirsel release version",
+        RecordRequired => "\(s.record): \(io_message(NotFound))",
+        InvalidRecord => "\(s.record) does not stamp a version MAJOR.MINOR.PATCH[-PRE][+BUILD]",
+        Mismatch(
+            stamp,
+            record,
+        ) => "embedded Hirsel version \(stamp) differs from \(s.record) version \(record)",
+    }
+}
+
+fn running_compiler(s: Startup) -> Inline[u8, 32] {
+    s.compiler
+}

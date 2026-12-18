@@ -665,6 +665,116 @@ def native_project_services(directory, launcher, source):
                     process.wait(timeout=10)
 
 
+def startup_laws(root, launch, target):
+    """Physical discovery order, registration-v12 invariants and release precedence."""
+    from upgrade_read import register
+
+    name = "hirsel-core-toolchain.json"
+    base = root / "distribution"
+    binary = base / "bin" / "hirsel"
+    helper = base / "libexec" / "hirsel" / "tool"
+    for image in (binary, helper):
+        image.parent.mkdir(parents=True)
+        image.touch()
+    record = base / "hirsel-build.json"
+    compiler = "compiler " + "ab" * 32 + "\ndocs https://hirsel.ai\n"
+    runtime = f"runtime {target} " + "00" * 32 + "\n"
+    failures = []
+    checks = 0
+
+    def check(label, image=binary, stamp="", version=None, rows="", error=None, named=True):
+        nonlocal checks
+        checks += 1
+        with launch(image, stamp=stamp, named=named) as child:
+            out, err = child.communicate("!!!")
+            expected = (f"hirsel: {error}\n" if error else
+                        f"hirsel {version}\n{compiler}{rows}")
+            expected = "ShowVersion\n" + expected + "dispatch\nfinished\n"
+            if (child.returncode, out, err) != (0, expected, ""):
+                failures.append((label, child.returncode, out, err, expected))
+
+    check("dev", version="0.0.0-dev")
+    check("standalone stamp", stamp="1.2.3", version="1.2.3")
+    deleted = binary.with_name("hirsel (deleted)")
+    check("anonymous", deleted, "unread", named=False,
+          error="compiler was launched from an anonymous file with no install prefix")
+    check("named suffix", deleted, "1.0.0", version="1.0.0")
+    register(base, target)
+    defaults = json.loads((base / name).read_bytes())
+    check("bin prefix", version="0.0.0-dev", rows=runtime)
+    check("libexec prefix", helper, version="0.0.0-dev", rows=runtime)
+    check("missing stamped record", stamp="1.2.3",
+          error=f"{record}: No such file or directory (os error 2)")
+    record.write_text('{"version":"1.0.0","build":true}')
+    check("record only", version="1.0.0", rows=runtime)
+    check("same release", stamp="1.0.0", version="1.0.0", rows=runtime)
+    check("mismatch", stamp="1.2.3",
+          error=f"embedded Hirsel version 1.2.3 differs from {record} version 1.0.0")
+    record.write_text('{"extra":1,"extra":2,"version":"1.0.0"}')
+    check("ignored record fields", version="1.0.0", rows=runtime)
+    for value in ('{}', '{"version":"v1.0.0"}', '{"version":"1.0.0","version":"2.0.0"}', '{'):
+        record.write_text(value)
+        check("bad record " + value,
+              error=f"{record} does not stamp a version MAJOR.MINOR.PATCH[-PRE][+BUILD]")
+    check("stamp before record", stamp="bad", error="invalid embedded Hirsel release version")
+    local = binary.parent / name
+    local.write_text('{"version":11}')
+    check("header before body and stamp", stamp="unread", error=(
+        f"unsupported core toolchain registration version 11 in {local}; "
+        "reinstall the toolchain in a fresh prefix"))
+    row, = defaults["runtimes"]
+    other = row | dict(observation="prof", record=True, path=row["path"].replace("00" * 32, "12" * 32))
+    local.write_text(json.dumps(defaults | dict(runtimes=[other, row])))
+    (binary.parent / record.name).write_text('{"version":"2.1.0"}')
+    check("local wins, sort slots", version="2.1.0",
+          rows=runtime + f"profiling recording runtime {target} " + "12" * 32 + "\n")
+    side = dict(triple=target, origin=[0]*32, abi=[1]*32, inventory=[2]*32, grants=[1, 2],
+                operation_table=[3], approved=[[4, [1, 2]]], inputs=[[5, [3]*32]])
+    kit = dict(role=4, producer=side, target=None)
+    good = defaults | dict(native_kits=[kit], prepared={target: [dict(
+        directory="prepared", image=[1]*32, record=[2]*32)]}, platform={target: dict(
+            image=[1]*32, signature=[1], public=[2]*32, root=[3]*32, index_bytes=9)})
+    local.write_text(json.dumps(good))
+    check("complete registration", version="2.1.0", rows=runtime)
+    local.write_text('{"extra":1,"extra":2,' + json.dumps(good)[1:])
+    check("ignored registration fields", version="2.1.0", rows=runtime)
+    repeated = json.dumps(good | dict(products={})).replace(
+        '"products": {}', '"products": {"one":"old","one":"new"}')
+    local.write_text(repeated)
+    check("repeated map entry", version="2.1.0", rows=runtime)
+    for change, why in [
+        (dict(source_targets=[]), "installed source target table differs from the compiler"),
+        (dict(native_kits=[kit, kit]), "duplicate native kit role and targets"),
+        (dict(native_kits=[kit | dict(producer=side | dict(inputs=[]))]), "invalid native kit registration"),
+        (dict(native_kits=[kit | dict(target=side | dict(grants=[1, 1]))]), "invalid native kit registration"),
+        (dict(runtimes=[row, row]), "duplicate runtime in core toolchain registration"),
+        (dict(runtimes=[row, row | dict(record=True)]),
+         f"one runtime archive registered under two slots: {row['path']}"),
+        (dict(runtimes=[row | dict(target="bad")]), "unsupported installed runtime target"),
+        (dict(runtimes=[row | dict(target="aarch64-apple-ios")]), "iOS targets have only an embed runtime slot"),
+        (dict(runtimes=[other | dict(embedded=True)]), "the embed runtime slot has no recording or observation flavour"),
+        (dict(runtimes=[row | dict(path="other")]),
+         f"runtime archive other is not at runtime/{target}/<digest>/libhirsel_core_rt.a"),
+    ]:
+        local.write_text(json.dumps(good | change))
+        check(why, stamp="unread", error=why)
+    for change in (
+        dict(platform={target: good["platform"][target] | dict(public=[0])}),
+        dict(prepared={target: [dict(directory="bad", image=[], record=[])]}),
+        dict(products={"bad": 1}), dict(links=[]), dict(exec_helpers={"bad": False}),
+        dict(native_kits=[kit | dict(extra=1)]),
+        dict(native_kits=[kit | dict(producer=side | dict(abi=[0]))]),
+        dict(runtimes=[row | dict(observation="other")]),
+        dict(source_targets=[], runtimes=[row | dict(observation="other")]),
+        dict(source_targets=[], native_kits=[kit | dict(producer=side | dict(grants=[256]))]),
+    ):
+        local.write_text(json.dumps(good | change))
+        check("registration shape " + str(list(change)), stamp="unread",
+              error="invalid core toolchain registration")
+    assert not failures, (len(failures), checks, failures[:2])
+    print(f"checked startup passed, {checks} cases")
+
+
 def generation_law(driver):
     import fcntl
     import tempfile
@@ -686,6 +796,8 @@ def generation_law(driver):
 
         unit(repo / "tools/self-hosting/cli_generation.hirsel", "generation")
         unit(repo / "tools/self-hosting/cli_generation_laws.hirsel", "main")
+        unit(repo / "tools/self-hosting/cli_startup.hirsel", "main")
+        unit(repo / "tools/self-hosting/cli_registration.hirsel", "main")
         unit(repo / "tools/self-hosting/cli_version.hirsel", "main")
         unit(repo / "tools/self-hosting/cli_version_request.hirsel", "main")
         for stem in ("types", "commands", "flags", "tool_flags", "operate_commands", "profile_commands"):
@@ -712,7 +824,13 @@ def generation_law(driver):
         folder.mkdir(parents=True)
         executable = folder / "hirsel"
         executable.touch()
-        (root / "registration").write_bytes(bytes(range(32)))
+        from upgrade_read import register
+        (root / "dev").mkdir()
+        for directory in (root / "dev", folder):
+            register(directory, target)
+            entry = directory / "hirsel-core-toolchain.json"
+            entry.write_text(entry.read_text().replace("00" * 32, bytes(range(32)).hex()))
+            (directory / "hirsel-build.json").write_text(json.dumps(dict(version=tag[1:])))
         state = home / ".install"
         owner = state / "owner.json"
         history = state / f"generation-{sha256(tag.encode()).hexdigest()}.json"
@@ -734,13 +852,14 @@ def generation_law(driver):
             stat = path.lstat()
             return [int(stat.st_uid == os.geteuid()), stat.st_mode, stat.st_nlink]
 
-        def launch(path, foreign=None, inherit=True):
+        def launch(path, foreign=None, inherit=True, stamp=tag[1:], named=True):
             args = [path, target, home, lease.stat().st_ino if inherit and lease.exists() else 0,
                     *facts(home), *(facts(state) if state.exists() else [0, 0, 0])]
             for entry in files:
                 if entry.exists():
                     match, mode, links = facts(entry)
                     args.extend([entry.lstat().st_ino, 0 if entry == foreign else match, mode, links])
+            args.extend([stamp, int(named)])
             return subprocess.Popen([program, *map(str, args)], cwd=root, env=environment,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
@@ -788,6 +907,7 @@ def generation_law(driver):
                 collect(False)
             refused += 1
 
+        startup_laws(root, launch, target)
         admitted(executable, False)
         state.mkdir(mode=0o700)
         for path, data in records.items():
@@ -796,7 +916,7 @@ def generation_law(driver):
         lease.touch(mode=0o400)
         admitted(root / "dev" / "hirsel", False)
         admitted(executable, True)
-        registration = (root / "registration").rename(root / "held")
+        registration = (folder / "hirsel-core-toolchain.json").rename(root / "held")
         with lease.open("rb") as collector:
             fcntl.flock(collector, fcntl.LOCK_EX)
             refuse("busy", busy=True)
@@ -862,7 +982,7 @@ def generation_law(driver):
             path.symlink_to(saved.name)
             refuse("filesystem open generation lease" if path == lease else "filesystem open install record")
             saved.replace(path)
-        registration.rename(root / "registration")
+        registration.rename(folder / "hirsel-core-toolchain.json")
         admitted(executable, True)
         print(f"generation admission passed, 2 unmanaged, 2 managed, {refused} refusals")
 
