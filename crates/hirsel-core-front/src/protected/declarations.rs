@@ -9,7 +9,7 @@ impl Program<'_> {
             if fd.path.package_is("core", "1") && fd.path.0.modules == ["cred_intake"] {
                 let source = &self.modules[fd.at.module as usize].syntax.source;
                 if hirsel_core_ids::ContentHash::of_bytes(source.as_bytes()).to_string()
-                    != "eec04a00950d6a93526127d9f4137012fc5d876db98458a4927a80c4956c2d2b"
+                    != "25db90355a58faf380db75ca272138131f374b30bb90e617bc1fefb186f10632"
                 {
                     self.refusals.push(refusal(
                         "SECRET-2",
