@@ -314,6 +314,8 @@ def distribution_gates(out, call, Raw, reads, slots):
                                      '"core/std/float.hirsel", "core/std/float-ieee.hirsel", "core/std/float-math.hirsel", '
                                      '"core/std/base64-decode.hirsel", "core/std/sha256.hirsel", "core/std/cursor.hirsel", '
                                      '"core/std/sha1.hirsel", "core/std/sha384.hirsel", "core/std/sha512.hirsel", "core/std/hmac.hirsel", '
+                                     '"core/std/char.hirsel", "core/std/list.hirsel", "core/std/string.hirsel", '
+                                     '"core/std/string-find.hirsel", "core/std/string-unicode.hirsel", '
                                      '"core/std/data.hirsel", "core/std/net.hirsel", "core/std/int.hirsel", "core/std/lock-schema.hirsel", '
                                      '"core/std/path_pattern.hirsel", "core/std/path.hirsel", "core/std/file.hirsel", '
                                      '"core/std/dir.hirsel", "core/std/tests/dir.hirsel", '

@@ -62,8 +62,9 @@ WORKER_GROUPS = {
         "lean_expr_emit", "lean_extract", "lean_stmt_emit",
     ),
     "preview": (
-        "interface_view", "tape_verdict", "operator_preview", "saved_plan", "dns_providers",
+        "interface_view", "tape_verdict", "operator_preview", "saved_plan",
     ),
+    "dns": ("dns_providers",),
 }
 
 
@@ -179,16 +180,19 @@ def worker_units(work):
         units = ["core.sha3 sha3"]
         if group == "documents":
             units.extend([*floats, "std.base64 base64-decode"])
-        if group == "preview":
-            units.extend([*floats, "std.sha256 sha256"])
+        if group in ("preview", "dns"):
+            units.extend(floats)
         if "dev_classes" in members or group in ("reports", "requests"):
             units.append("std.sha256 sha256")
-        if group in ("reports", "requests", "audits", "plans", "documents", "testing", "preview"):
+        if group in ("reports", "requests", "audits", "plans", "documents", "testing", "preview", "dns"):
             units.append("std.cursor cursor")
         if "release_manifest" in members:
             units.extend(lock)
         if "dns_providers" in members:
-            units.extend([*hmac, "std.net net"])
+            # DNS diagnostics use char.category and string.trim. Check all
+            # three string units together with their list and int dependencies.
+            units.extend(["std.sha256 sha256", *hmac, "std.net net", "std.int int", "std.list list",
+                          "std.char char", "std.string string-find", "std.string string-unicode", "std.string string"])
         if "docs_library" in members:
             units.extend(unit for unit in floats if unit not in units)
         units.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module in selected)
@@ -678,6 +682,10 @@ def exercise_workers(observe, compare):
             + fields(b"A", b"203.0.113.10", b"AAAA", b"2001:db8::1") + b"\1" + tags(60), "dns_providers")
     observe(b"\6" + words(1) + fields(b"203.0.113.1") + b"\1" + fields(b"203.0.113.1") + b"\0",
             b'\1front DNS name "203.0.113.1" must be a hostname, not an IP address', "dns_providers")
+    observe(b"\6" + words(1) + fields("bad\u200b.example".encode()) + b"\1" + fields(b"203.0.113.1") + b"\0",
+            b'\1invalid front DNS name: "bad\\u{200b}.example"', "dns_providers")
+    observe(b"\6" + words(1) + fields(b"app.example") + b"\1" + fields(b"203.0.113.1") + b"\1" + fields(b"86401"),
+            b"\1invalid --ttl 86401: expected 1..=86400 seconds", "dns_providers")
     zones = words(2) + fields(b"example.org") + b"\0" + fields(b"app.example.org.") + b"\1"
     observe(b"\7" + fields(b"svc.app.example.org") + b"\0" + zones + b"\0" + b"\0",
             b"\0" + words(1) + tags(60) + b"\0", "dns_providers")
