@@ -124,5 +124,72 @@ class BootstrapEvidence(unittest.TestCase):
                     path.chmod(mode)
 
 
+PROBE = r"""
+static long call(long number, long a, long b, long c) {
+    long result;
+    __asm__ volatile ("syscall" : "=a"(result) : "a"(number), "D"(a), "S"(b), "d"(c)
+                      : "rcx", "r11", "memory");
+    return result;
+}
+
+void _start(void) {
+    char input[4096];
+    long n = call(0, 0, (long)input, sizeof input);
+    if (!n) call(60, 42, 0, 0);
+    if (input[0] == 't') call(59, (long)"/bin/sh", 0, 0);
+    if (input[0] == 'n') call(41, 2, 1, 0);
+    if (input[0] == 'f' && input[1] == 'i') call(2, (long)"/cache/answer", 0, 0);
+    if (input[0] == 's') {
+        if (call(57, 0, 0, 0) == 0) {
+            call(2, (long)"/cache/child", 0, 0);
+            call(60, 0, 0, 0);
+        }
+        call(61, -1, 0, 0);
+    }
+    long fd = call(2, (long)"/program", 0, 0);
+    while ((n = call(0, fd, (long)input, sizeof input)) > 0) call(1, 1, (long)input, n);
+    call(60, 0, 0, 0);
+}
+"""
+
+
+class BootstrapExecution(unittest.TestCase):
+    def setUp(self):
+        import subprocess
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.program = self.root / 'program'
+        subprocess.run(['cc', '-static', '-nostdlib', '-fno-stack-protector', '-x', 'c', '-o', self.program, '-'],
+                       input=PROBE.encode(), check=True)
+
+    def test_only_declared_inputs_even_when_the_program_ignores_failure(self):
+        import bootstrap
+        import bootstrap_observe
+
+        def run(name, **kwargs):
+            store = self.root / name
+            store.mkdir()
+            (store / 'in').write_text(name)
+            with (store / 'in').open('rb') as src, (store / 'out').open('wb') as out:
+                row = bootstrap_observe.run(store, name, self.program, [], src, out, out, [], **kwargs)
+            self.assertEqual(row['rc'], 0)
+            self.assertEqual((store / 'out').read_bytes(), self.program.read_bytes())
+            return row
+
+        record = run('copy')
+        self.assertEqual(record['observed_files'], ['/program'])
+        self.assertEqual(record['observed_execs'], [dict(path='/program', sha256=sha(self.program.read_bytes()))])
+        for name, reason in [('file', 'undeclared file'), ('tool', 'undeclared tool'),
+                              ('spawn', 'undeclared file'), ('network', 'network')]:
+            with self.subTest(attempt=name), self.assertRaisesRegex(bootstrap.Refused, reason):
+                run(name)
+        with self.assertRaisesRegex(bootstrap.Refused, 'changed executable'):
+            run('wrong-pin', tools={'/program': sha(b'another program')})
+        with self.assertRaisesRegex(bootstrap.Refused, 'overlapping mount'):
+            run('shadow', writable=[(self.root, '/program')])
+
+
 if __name__ == '__main__':
     unittest.main()
