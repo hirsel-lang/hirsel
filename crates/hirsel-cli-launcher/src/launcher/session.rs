@@ -1,8 +1,7 @@
 use hirsel_core_driver::code_admission::ObjectKey;
 use std::io;
 
-pub use super::grants::Grants;
-pub use super::package_staging::PackageRoot;
+pub use super::{grants::Grants, package_staging::PackageRoot, places::InstallRefusal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Attempt {
@@ -277,9 +276,8 @@ pub enum HostReply {
     StageDeclined(StageDecline),
     StageRestart(String),
     ExecutionAsk(Vec<u8>),
+    Ended(u8, u8),
 }
-
-pub use super::places::InstallRefusal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaimClass {

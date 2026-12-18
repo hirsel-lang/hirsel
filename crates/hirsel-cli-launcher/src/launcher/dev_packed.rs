@@ -50,6 +50,7 @@ pub enum ClassChild {
         child: Child,
         status: Status,
         startup_cause: Option<StartupCause>,
+        end_reason: Option<&'static str>,
     },
 }
 

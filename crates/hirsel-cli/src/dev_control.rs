@@ -817,11 +817,15 @@ fn child_payload(change: &crate::launcher::dev::ClassChild) -> Value {
             child,
             status,
             startup_cause,
+            end_reason,
         } => {
             let mut payload = json!({
                 "event": "child", "phase": "ended", "key": child.group.name,
                 "incarnation": child.group.incarnation, "status": format!("{status:?}"),
             });
+            if let Some(reason) = end_reason {
+                payload["end_reason"] = json!(reason);
+            }
             if let Some(cause) = startup_cause
                 && let crate::launcher::session::Role::Serving(generation) = child.role
             {

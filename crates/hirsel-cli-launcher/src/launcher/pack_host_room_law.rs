@@ -414,6 +414,7 @@ orders.sendall(Path("notices").read_bytes())
                 child: who,
                 status,
                 startup_cause: Some(first),
+                ..
             },
         ] = changes.as_slice()
         else {

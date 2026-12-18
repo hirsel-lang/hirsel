@@ -39,6 +39,7 @@ fn first_child_startup_failure_survives_restart_in_json_and_text() {
         startup_cause: Some(StartupCause::refused(
             "OpeningShare: executable root grant: 80 bytes requested, 64 available; raise build.root_limit to at least 144 bytes",
         )),
+        end_reason: None,
     };
     let expected = json!({"event":"child","phase":"ended","key":"worker","incarnation":4,
         "generation":"1", "status":"Code(1)","startup_cause":{"source":"control",
@@ -61,7 +62,9 @@ fn first_child_startup_failure_survives_restart_in_json_and_text() {
         child: child(2),
         status: Status::Code(1),
         startup_cause: Some(StartupCause::refused(&"secret".repeat(4096))),
+        end_reason: Some("Start(StopLost)"),
     };
+    assert_eq!(child_payload(&later)["end_reason"], "Start(StopLost)");
     assert_eq!(
         child_payload(&later)["startup_cause"]["code"],
         "OpenRefused"

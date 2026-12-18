@@ -117,7 +117,7 @@ impl StartupCause {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Opening {
     opened: bool,
     cause: Option<StartupCause>,
@@ -260,15 +260,30 @@ impl CatalogLink {
             }
             Event::Ended(child, end) => {
                 if !self.members.contains_key(&child.group.name) {
-                    let startup_cause = self
-                        .running
-                        .remove(child)
+                    let packed = supervisor.packed_outcome(child);
+                    let opening = self.running.remove(child);
+                    let startup_cause = opening
                         .filter(|_| matches!(child.role, session::Role::Serving(_)))
-                        .and_then(|opening| opening.failure(end, supervisor.packed_outcome(child)));
+                        .and_then(|opening| opening.failure(end, packed));
+                    let end_reason = supervisor
+                        .end_reason(child)
+                        .or_else(|| end.report.map(|_| "Stopped"))
+                        .or_else(|| {
+                            (end.status != Status::Code(0))
+                                .then(|| {
+                                    opening
+                                        .filter(|o| !o.opened)
+                                        .and_then(|o| o.cause)
+                                        .or_else(|| packed.and_then(|(_, r)| r))
+                                        .map(|cause| cause.code)
+                                })
+                                .flatten()
+                        });
                     let change = ClassChild::Ended {
                         child: child.clone(),
                         status: end.status,
                         startup_cause,
+                        end_reason,
                     };
                     if startup_cause.is_some() {
                         self.first_failure.get_or_init(|| change.clone());

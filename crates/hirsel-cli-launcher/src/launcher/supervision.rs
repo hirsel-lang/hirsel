@@ -82,6 +82,7 @@ struct Process {
 
 struct Kept {
     packed_end: Option<&'static str>,
+    end_reason: Option<&'static str>,
     control_refusal: Option<super::dev::StartupCause>,
     process: Option<Process>,
     install_reply: Option<HostReply>,
@@ -868,6 +869,7 @@ impl ChildSupervisor {
         let Some(kept) = self.children.get_mut(child) else {
             return;
         };
+        let (end_reason, control_refusal) = (&mut kept.end_reason, &mut kept.control_refusal);
         let Some(process) = kept.process.as_mut() else {
             return;
         };
@@ -878,7 +880,7 @@ impl ChildSupervisor {
         let mut staged = None;
         let flight = &mut self.flight;
         for mut reply in process.report.read(conn, &child.group.name, |reply| {
-            super::flight::consume(flight, reply)
+            super::flight::consume_reply(flight, end_reason, reply)
         }) {
             // An unsolicited, superseded, or guest-forged reply cannot authorize a development restart.
             if matches!(reply, HostReply::StageRestart(_))
@@ -892,8 +894,7 @@ impl ChildSupervisor {
             if process.child.is_none()
                 && let HostReply::Refused(why) = &reply
             {
-                kept.control_refusal
-                    .get_or_insert_with(|| super::dev::StartupCause::refused(why));
+                control_refusal.get_or_insert_with(|| super::dev::StartupCause::refused(why));
             }
             staged = dev::stage_verdict(&reply).or(staged);
             if let HostReply::Child(key, ..) = &reply {

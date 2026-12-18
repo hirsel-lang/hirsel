@@ -131,13 +131,51 @@ impl fmt::Display for Stage {
     }
 }
 
-pub(super) fn consume(recorder: &mut Option<Recorder>, reply: HostReply) -> Option<HostReply> {
+pub(super) fn end_reason_name(result: u8, number: u8) -> &'static str {
+    match (result, number) {
+        (0, 0) => "Stopped",
+        (1, 0) => "Unstarted",
+        (2, 0) => "Forced",
+        (3, 0) => "Deposed",
+        (4, 0) => "Start(Open)",
+        (4, 1) => "Start(Listen)",
+        (4, 2) => "Start(Missing)",
+        (4, 3) => "Start(DuplicateSetting)",
+        (4, 4) => "Start(InapplicableSetting)",
+        (4, 5) => "Start(Exceeds)",
+        (4, 6) => "Start(ServerReserve)",
+        (4, 7) => "Start(Full)",
+        (4, 8) => "Start(Route)",
+        (4, 9) => "Start(StopLost)",
+        (4, 10) => "Start(Seated)",
+        (4, 11) => "Start(NoSeat)",
+        _ => "Unknown",
+    }
+}
+
+pub(super) fn consume_reply(
+    recorder: &mut Option<Recorder>,
+    end_reason: &mut Option<&'static str>,
+    reply: HostReply,
+) -> Option<HostReply> {
     match reply {
         HostReply::Flight(sample) => {
             if let Some(recorder) = recorder {
                 recorder.offer(sample);
             }
             None
+        }
+        HostReply::Ended(result, number) => {
+            end_reason.get_or_insert_with(|| end_reason_name(result, number));
+            None
+        }
+        HostReply::Drained => {
+            end_reason.get_or_insert("Stopped");
+            Some(HostReply::Drained)
+        }
+        HostReply::Deposed(..) => {
+            end_reason.get_or_insert("Deposed");
+            Some(reply)
         }
         reply => Some(reply),
     }

@@ -695,6 +695,7 @@ impl Wire for HostReply {
                 w.u32(41);
                 w.bytes(bytes);
             }
+            Self::Ended(result, number) => (w.u32(42), w.0.extend([*result, *number])).1,
             Self::Opened(ready) => {
                 w.u32(0);
                 ready.put(w);
@@ -876,6 +877,7 @@ impl Wire for HostReply {
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
         Ok(match r.u32()? {
             41 => Self::ExecutionAsk(r.bytes()?),
+            42 => Self::Ended(r.u8()?, r.u8()?),
             0 => Self::Opened(PlaceReady::get(r)?),
             1 => Self::Current(r.u64()?, r.bytes()?),
             2 => Self::Refused(r.string()?),

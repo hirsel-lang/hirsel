@@ -397,6 +397,10 @@ impl ChildSupervisor {
         Some((kept.packed_end?, kept.control_refusal))
     }
 
+    pub(in crate::launcher) fn end_reason(&self, child: &Child) -> Option<&'static str> {
+        self.children.get(child)?.end_reason
+    }
+
     pub(in crate::launcher) fn acknowledge(&mut self, child: &Child) {
         if self
             .children
@@ -699,6 +703,7 @@ impl ChildSupervisor {
             child.clone(),
             Kept {
                 packed_end: None,
+                end_reason: None,
                 control_refusal: None,
                 process: Some(process),
                 install_reply: None,
