@@ -1,0 +1,131 @@
+type Scenario: key = Success | Redirect | Oversize | Timeout | Cancel
+
+fn exchange(n: Net, c: Clock, r: Random, tasks: Tasks, mode: Scenario) waits {
+    let (take socket, target) = result.unwrap(host.listen(n, std.net.localhost(0), 2))
+    let mut listener = take socket
+    let url = "http://127.0.0.1:\((int.widen(target.port): u64))/place/manifest?from=test"
+    let route = client_scope.Route(
+        target: Place(take url, BridgeHybrid1),
+        proxy: None,
+        trust: System,
+    )
+    let until = At(c, host.mono_ns(c) + 5000000000)
+    let scope = client_scope.Scope(
+        network: n,
+        clock: c,
+        random: r,
+        tasks,
+        budget: 4194304,
+        deadline: host.mono_ns(c)
+            + (
+                if mode == Timeout {
+                    500000000u64
+                } else {
+                    5000000000u64
+                }
+            ),
+    )
+    let mut wrong = clone(route)
+    wrong.target = Place("https://127.0.0.1/wrong", BridgeHybrid1)
+    let Error((WrongRoute, ())) = call_open(scope, route, take wrong) else {
+        fail("admitted a different manifest")
+    }
+    let mut child = result.unwrap(call_open(scope, route, clone(route)))
+    let (take conn, _) = result.unwrap(host.accept(mut listener, until))
+    let (take source, take sink) = net.split(take conn)
+    let mut reader = take source
+    let mut writer = take sink
+    let mut wire: Bytes = list.with_capacity(2048)
+    let mut head = std.http1.head()
+    loop {
+        match std.http1.request(wire, mut head) {
+            Complete => break,
+            Partial => {},
+            _ => fail("invalid manifest request"),
+        }
+        let room = 2048 - list.len(wire)
+        assert(room > 0 && result.unwrap(host.recv_bounded(mut reader, mut wire, room, until)) > 0)
+    }
+    assert(std.list.starts_with(wire, b"GET /place/manifest?from=test HTTP/1.1\r\n"))
+    let reply: Bytes = match mode {
+        Success => b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"version\":2}",
+        Oversize => b"HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n",
+        Redirect => b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n",
+        Cancel | Timeout => b"",
+    }
+    if !list.is_empty(reply) {
+        result.unwrap(std.net.send_all(mut writer, reply, b"", until))
+    }
+    if mode == Cancel {
+        task.cancel(mut child)
+    }
+    match task.join(take child) {
+        Ok(Ok(Ok(take body))) => assert(mode == Success && body == b"{\"version\":2}"),
+        Ok(Ok(Error(Status(302)))) => assert(mode == Redirect),
+        Ok(Ok(Error(Limit))) => assert(mode == Oversize),
+        Ok(Ok(Error(Http(Deadline)))) => assert(mode == Timeout),
+        Error(Cancelled(_)) => assert(mode == Cancel),
+        _ => fail("unexpected catalog result"),
+    }
+    let mut rest: Bytes = list.with_capacity(1)
+    assert(result.unwrap(host.recv_bounded(mut reader, mut rest, 1, until)) == 0)
+    let _ = take writer
+}
+
+@test
+fn catalog_response(n: Net, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    for mode in [Success, Oversize, Redirect] {
+        exchange(n, c, r, tasks, mode)
+    }
+    Ok(())
+}
+
+@test
+fn catalog_stop(n: Net, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    exchange(n, c, r, tasks, Timeout)
+    exchange(n, c, r, tasks, Cancel)
+    Ok(())
+}
+
+fn wrong_profile(take port: Served[NetOp]) waits {
+    let mut peer = take port
+    let connect = option.unwrap(provide.next(mut peer))
+    let addr = net.localhost(443)
+    result.unwrap(provide.reply(mut peer, take connect, provide.net_reply(Socket(1u64, addr))))
+    let mut hello = option.unwrap(provide.next(mut peer))
+    assert(provide.tls_profile(hello) == Some(BridgeHybrid1))
+    let receipt = b"\x02\x01\x04\x03\x02\x02\x02\x13\x01\x00"
+    assert(provide.fill(mut peer, mut hello, receipt) == list.len(receipt))
+    let secured: NetReply = Secured(Handshake(protocol: None, peer: (1, 2, 3, 4)))
+    result.unwrap(provide.reply(mut peer, take hello, provide.net_reply(secured)))
+    let drop = option.unwrap(provide.next(mut peer))
+    let Released(id: 1u64, part: Whole) = provide.net_op(drop) else {
+        fail("mismatched TLS profile reached the catalog request")
+    }
+    result.unwrap(provide.reply(mut peer, take drop, provide.net_reply(Done)))
+}
+
+@test
+fn catalog_wrong_profile(c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (n, take port) = provide.net(bytes 4096)
+    let peer = task.spawn(tasks, bytes 65536, take port, wrong_profile)
+    let route = client_scope.Route(
+        target: Place("https://127.0.0.1/manifest", BridgeHybrid1),
+        proxy: None,
+        trust: System,
+    )
+    let job = client_scope.Job(
+        network: n,
+        clock: c,
+        random: r,
+        tasks,
+        deadline: host.mono_ns(c) + 5000000000,
+        route: take route,
+        input: (),
+    )
+    let Error(Http(Connect(Tls(UnsupportedProfile)))) = catalog_fetch(take job) else {
+        fail("accepted a different owned profile")
+    }
+    result.unwrap(task.join(take peer))
+    Ok(())
+}

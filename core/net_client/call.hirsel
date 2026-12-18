@@ -1,0 +1,131 @@
+// The trusted caller supplies the exact manifest URL and owned KEX before
+// admitting a task. A Place catalog never enters the public web pool.
+pub const CATALOG_LIMIT: u64 = 67108864
+
+pub type Error: send =
+    WrongRoute
+    | Lookup(NetError)
+    | NoAddress
+    | Http(std.http_client.Error)
+    | Status(u16)
+    | Limit
+    | Budget(Capacity)
+
+pub fn call_open(
+    scope: client_scope.Scope,
+    authority: client_scope.Route,
+    take requested: client_scope.Route,
+) -> Result[
+    Task[Result[Result[Bytes, Error], (client_scope.Refusal, ())]],
+    (client_scope.Refusal, ()),
+] {
+    client_scope.start_place(scope, authority, take requested, (), catalog_fetch)
+}
+
+fn failure(take e: std.http_client.Error) -> Error {
+    match e {
+        TooLarge => Limit,
+        take other => Http(take other),
+    }
+}
+
+// Try another address only before a request exists. Every address has the
+// same TLS policy, verification name and absolute deadline.
+fn dial(
+    job: client_scope.Job[()],
+    site: client.Endpoint,
+    authority: String,
+    profile: tls.TlsProfile,
+) -> Result[std.http_client.Connection, Error] waits {
+    let c = job.clock
+    let n = job.network
+    let end = job.deadline
+    let mut peers: List[Ip] = list.with_capacity(64)
+    if let Ok(ip) = std.net.parse_ip(site.name) {
+        list.push(mut peers, ip)
+    } else {
+        let _ = host.resolve(n, site.name, mut peers, At(c, end)) ?=> Lookup
+    }
+    let mut last: Error = NoAddress
+    for ip in peers {
+        task.check_cancel()
+        let addr = Addr(ip, port: site.port)
+        let opened = if site.secure {
+            std.http_client.open_tls(n, addr, authority, site.name, System, profile, c, end)
+        } else {
+            std.http_client.open(n, addr, authority, c, end)
+        }
+        match take opened {
+            Ok(take conn) => return Ok(take conn),
+            Error(Connect(Tls(t))) => return Error(Http(Connect(Tls(t)))),
+            Error(Deadline) => return Error(Http(Deadline)),
+            Error(Cancelled) => return Error(Http(Cancelled)),
+            Error(take e) => {
+                last = Http(take e)
+            },
+        }
+    }
+    Error(take last)
+}
+
+/// Fetch one manifest. The CLI validates launch and entry identities on the
+/// returned bytes before using them to establish a Wire session.
+pub fn catalog_fetch(take job: client_scope.Job[()]) -> Result[Bytes, Error] waits {
+    task.check_cancel()
+    let answer = fetch(job)
+    // An interrupted host wait may first return an ordinary transport error.
+    task.check_cancel()
+    take answer
+}
+
+fn fetch(job: client_scope.Job[()]) -> Result[Bytes, Error] waits {
+    let Place(url, profile) = view job.route.target else {
+        return Error(WrongRoute)
+    }
+    if job.route.proxy != None {
+        return Error(WrongRoute)
+    }
+    let System = view job.route.trust else {
+        return Error(WrongRoute)
+    }
+    let site = client.endpoint(job.route.target) ?=> |_| WrongRoute
+    let uri = std.uri.parse(url) ?=> |_| WrongRoute
+    let Some(scheme) = uri.scheme else {
+        return Error(WrongRoute)
+    }
+    let authority = string.slice(url, scheme.end + 3, uri.path.start)
+    let mut target = string.new()
+    if uri.path.start == uri.path.end {
+        string.push(mut target, "/")
+    }
+    string.push(mut target, string.slice(url, uri.path.start, string.byte_len(url)))
+    let mut conn = dial(job, site, authority, profile)?
+    task.check_cancel()
+    let req = std.http_client.Request(
+        method: "GET",
+        target: take target,
+        headers: [std.http_client.Header(name: "Accept-Encoding", value: Public(b"identity"))],
+        body: Fixed(0),
+    )
+    std.http_client.start(mut conn, req, job.deadline) ?=> failure
+    std.http_client.finish_request(mut conn, CATALOG_LIMIT) ?=> failure
+    let status = std.http_client.status(std.http_client.head(conn))
+    if status != 200 {
+        return Error(Status(status))
+    }
+    let mut body: Bytes = list.new()
+    let mut chunk: Bytes = list.with_capacity(65536)
+    loop {
+        task.check_cancel()
+        list.clear(mut chunk)
+        let count = std.http_client.read(mut conn, mut chunk) ?=> failure
+        if count == 0 {
+            return Ok(take body)
+        }
+        if count > CATALOG_LIMIT - list.len(body) {
+            return Error(Limit)
+        }
+        list.try_reserve(mut body, count) ?=> Budget
+        list.append(mut body, chunk)
+    }
+}
