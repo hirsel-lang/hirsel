@@ -47,41 +47,62 @@ fn receiver(c: check.Checked, r: u64) -> u32 {
 }
 
 // Whether releasing a value of type `t` can run a finalizer, and so fail.
-fn finalizes(m: source.syntax.Module, c: check.Checked, t: u32, depth: u64) -> bool {
-    if int.widen(t) < types.FIRST_COMPOSITE || depth > 64 {
-        return false
-    }
-    if let Some(r) = resource_of(m, c, t) {
-        if m.records[r].finalizer != None {
-            return true
+fn finalizes(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    helper_hazard(m, c, t, RELEASE)
+}
+
+// Both queries look for a witness in the same graph of payloads: a finalizer
+// for RELEASE, or a field without a native deep copy for COPY.
+fn helper_hazard(m: source.syntax.Module, c: check.Checked, t: u32, kind: u8) -> bool {
+    let mut seen: Map[u32, u64] = map.new()
+    payload_hazard(m, c, t, kind, 0, mut seen)
+}
+
+fn payload_hazard(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    kind: u8,
+    depth: u64,
+    mut seen: Map[u32, u64],
+) -> bool {
+    if depth > 64 { return false }
+    if kind == COPY {
+        if types.plain(m, c.tys, c.field_ty, t) { return false }
+    } else {
+        if int.widen(t) < types.FIRST_COMPOSITE { return false }
+        if let Some(r) = resource_of(m, c, t) {
+            if m.records[r].finalizer != None { return true }
+        }
+        if let types.BoxOf(el) = c.tys[int.widen(t)] {
+            // Keep the conservative failure edge for a nested owning box,
+            // even when a cycle leads back to the root box.
+            if depth > 0 { return types.owns(m, c.tys, c.field_ty, el, 0) }
+            return payload_hazard(m, c, el, kind, depth + 1, mut seen)
         }
     }
-    if let types.BoxOf(el) = c.tys[int.widen(t)] {
-        // A nested box can lead back to the enclosing type. Keep a failure
-        // edge for an owning payload there instead of unfolding a cycle.
-        if depth > 0 { return types.owns(m, c.tys, c.field_ty, el, 0) }
-        return finalizes(m, c, el, depth + 1)
-    }
     if let Some(el) = list_element(c, t) {
-        return finalizes(m, c, el, depth + 1)
-    }
-    if let Some((key, item)) = types.map_parts(c.tys, t) {
-        return finalizes(m, c, key, depth + 1) || finalizes(m, c, item, depth + 1)
+        return payload_hazard(m, c, el, kind, depth + 1, mut seen)
     }
     if let Some((el, _)) = types.inline_parts(c.tys, t) {
-        return finalizes(m, c, el, depth + 1)
+        return payload_hazard(m, c, el, kind, depth + 1, mut seen)
     }
-    let tags = if types.is_product(c.tys, t) {
-        1u32
-    } else {
-        types.tags(m, c.tys, t)
+    // Mark before branching. The first visit still checks every sibling.
+    // A shorter path must inspect fields beyond the earlier depth cutoff.
+    if let Some(previous) = option.copied(map.get(seen, t)) {
+        if previous <= depth { return false }
     }
+    map.insert(mut seen, t, depth)
+    if let Some((key, item)) = types.map_parts(c.tys, t) {
+        return payload_hazard(m, c, key, kind, depth + 1, mut seen)
+            || payload_hazard(m, c, item, kind, depth + 1, mut seen)
+    }
+    let tags = if types.is_product(c.tys, t) { 1u32 } else { types.tags(m, c.tys, t) }
+    if tags == 0 { return kind == COPY }
     for k in 0u32 .. tags {
         let ps = types.payload(m, c.tys, c.field_ty, t, k)
         for i in 0u64 .. list.len(ps) {
-            if finalizes(m, c, ps[i], depth + 1) {
-                return true
-            }
+            if payload_hazard(m, c, ps[i], kind, depth + 1, mut seen) { return true }
         }
     }
     false
