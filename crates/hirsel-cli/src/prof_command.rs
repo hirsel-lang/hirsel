@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -425,7 +425,7 @@ fn prof_image(request: &str, arguments: &[&OsStr]) -> Result<(Option<File>, Comm
         let command = helper.command();
         (helper.file, command)
     };
-    command.args(arguments);
+    command.args(arguments).stdin(Stdio::null());
     Ok((keep, command))
 }
 
@@ -447,6 +447,16 @@ fn read_bounded_panic_log(path: &Path) -> Result<String> {
         return Err("panic log contains a NUL byte".into());
     }
     Ok(text)
+}
+
+/// Snapshot the bounded panic log into an anonymous, unlinked, rewound file so
+/// raw log bytes never enter argv/env and the helper sees one fixed input.
+fn stage_bounded_panic_log(path: &Path) -> Result<File> {
+    let text = read_bounded_panic_log(path)?;
+    let mut private = tempfile::tempfile()?;
+    private.write_all(text.as_bytes())?;
+    private.seek(SeekFrom::Start(0))?;
+    Ok(private)
 }
 
 fn hand_off(job: &Job) -> Result<()> {
@@ -495,16 +505,14 @@ pub(crate) fn symbolize(trace: Option<&str>, arguments: &[String]) -> Result<()>
         .file_name()
         .ok_or("prof symbolize executable must be a file path")?;
     let exec_dir = raw_observation_dir(exec_path);
-    let trace_text = read_bounded_panic_log(Path::new(trace_path))?;
+    let trace_input = stage_bounded_panic_log(Path::new(trace_path))?;
     let (_helper_fd, mut command) = prof_image(
         "prof symbolize",
-        &[
-            OsStr::new("symbolize-text"),
-            exec_name,
-            OsStr::new(&trace_text),
-        ],
+        &[OsStr::new("symbolize-stdin"), exec_name],
     )?;
-    command.current_dir(exec_dir);
+    command
+        .current_dir(exec_dir)
+        .stdin(Stdio::from(trace_input));
     let error = command.exec();
     Err(format!("cannot start the profile reader: {error}").into())
 }
@@ -677,7 +685,7 @@ mod tests {
 
     use super::{
         MAX_PANIC_LOG_BYTES, Run, attach, raw_observation_dir, raw_observation_file,
-        read_bounded_panic_log,
+        read_bounded_panic_log, stage_bounded_panic_log,
     };
 
     fn invoke(args: &[&str]) -> Invocation {
@@ -924,6 +932,10 @@ mod tests {
                 .len(),
             MAX_PANIC_LOG_BYTES as usize
         );
+        let mut staged = stage_bounded_panic_log(&exact).expect("stage 64 KiB log");
+        let mut rewound = Vec::new();
+        std::io::Read::read_to_end(&mut staged, &mut rewound).expect("read rewound snapshot");
+        assert_eq!(rewound, exact_bytes);
 
         let too_big = dir.path().join("oversized.log");
         std::fs::write(&too_big, vec![b'a'; MAX_PANIC_LOG_BYTES as usize + 1])
