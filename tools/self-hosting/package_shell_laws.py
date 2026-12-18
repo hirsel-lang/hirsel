@@ -111,8 +111,8 @@ def exercise(compiler, kit, standard=None):
     client = SessionV1Client(cmd, cwd=str(compiler.parent), env={"LC_ALL": "C"})
 
     def request(label, data, *, mode="standalone", pin=None, refuse=None, status=65, desc=descriptor,
-                library=None):
-        args = ("--package", "app", pin or sha256(data).hexdigest())
+                library=None, member="app"):
+        args = ("--package", member, pin or sha256(data).hexdigest())
         if library is not None:
             raw, std_pin = library
             args += ("--std", str(len(raw)), std_pin)
@@ -144,6 +144,15 @@ def exercise(compiler, kit, standard=None):
     try:
         base = planning(cmd)
         edit = change("lib/lib.hirsel", b"41", b"42")
+        request("library cannot emit", base, member="lib", refuse=b"missing member program")
+        checked = request("library", base, mode="check", member="lib")
+        assert checked["body"] == b"accepted: 2 functions\n"
+        request("library broken", change("lib/lib.hirsel", b"41", b"false"), mode="check", member="lib",
+                refuse=b"lib/lib.hirsel:2:37: expected u8, found bool\n")
+        request("library hidden stream", change("lib/lib.hirsel", b"pub type Number",
+                b"fn unused(out: Stdout) {}\npub type Number"), mode="check", member="lib",
+                refuse=b"member capability")
+        assert request("library repair", base, mode="check", member="lib")["body"] == checked["body"]
         first = execute("cold", base, 41)
         assert execute("unchanged", base, 41)["meta"]["checked"] == 0
         request("check", base, mode="check")
@@ -251,6 +260,8 @@ def exercise(compiler, kit, standard=None):
         assert execute("explicit defaults", budget(explicit), 41)["body"] == plain["body"]
         assert execute("exact steps", budget("steps: 1002"), 41)["body"] == plain["body"]
         request("one step short", budget("steps: 1001"), refuse=b"(OutOfTime, MEM-34, steps=1001)")
+        request("library one step short", budget("steps: 1001"), mode="check", member="lib",
+                refuse=b"(OutOfTime, MEM-34, steps=1001)")
         request("zero steps", budget("steps: 0"), refuse=b"(OutOfTime, MEM-34, steps=0)")
         assert execute("zero steps, no computed constant", budget("steps: 0", FILES), 41)["body"] == first["body"]
         assert execute("exact activations", budget("activations: 2"), 41)["body"] == plain["body"]
