@@ -1,4 +1,5 @@
 mod aliases;
+mod bounds;
 mod held;
 mod parity;
 mod regions;
@@ -496,6 +497,7 @@ fn f3 = n3 g3 extern
 #[test]
 fn admission_rejects_escaping_borrow_and_dangling_view_before_codegen() {
     parity::allocations();
+    bounds::inline_arrays();
     held::copied_carrier();
     held::region_result();
     regions::call_results();

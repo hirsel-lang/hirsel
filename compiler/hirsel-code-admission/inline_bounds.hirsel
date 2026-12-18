@@ -1,0 +1,111 @@
+type ArrayBound {
+    site: u64,
+    offset: u32,
+    bytes: bool,
+    length: u64,
+}
+
+fn inline_row(raw: Bytes, start: u64) -> Result[Option[u32], AdmissionError] {
+    if raw[start] != 1 && raw[start] != 6 { return Ok(None) }
+    let mut at = start+1
+    Ok(Some(index(raw, mut at)?))
+}
+
+fn array_steps(raw: Bytes, m: Module, b: LocalBody, site: u64, mut checks: List[ArrayBound], mut d: Debit) -> Result[(), AdmissionError] {
+    let a = view b.addresses[int.widen(b.instructions[site].operands.refs[0].id)]
+    if list.len(a.refs) < 2 || a.refs[1].kind != ValueRef { return Ok(()) }
+    let mut ty = projected_row(raw, m, b, a.refs[0])?
+    let mut at = a.refs[0].end
+    let n = number(raw, mut at)?
+    let mut start = 0u64
+    let mut end = 0u64
+    for j in 0u64 .. n {
+        let t = byte(raw, mut at)?
+        if t == 0 || t == 4 || t == 6 { break }
+        let x = index(raw, mut at)?
+        if t == 1 || t == 2 {
+            let Some(id) = ty else { break }
+            let row = view m.tables.shapes[int.widen(id)]
+            let c: u64 = if t == 2 { int.widen(x) } else { 0u64 }
+            let field: u64 = if t == 2 { int.widen(index(raw, mut at)?) } else { int.widen(x) }
+            if row.is_variant != (t == 2) || c >= list.len(row.cases) || field >= row.cases[c].end-row.cases[c].start { break }
+            let range = view row.field_ranges[row.cases[c].start+field]
+            start = range.start
+            end = range.end
+            if raw[start] == 11 || raw[start] == 30 { start += 1 }
+            ty = inline_row(raw, start)?
+            continue
+        }
+        // Index and byte steps may omit any number of transparent
+        // wrapper fields. The table size also bounds a cyclic input.
+        for _ in 0u64 .. list.len(m.tables.shapes) {
+            let Some(id) = ty else { break }
+            let row = view m.tables.shapes[int.widen(id)]
+            let repr = row_repr(raw, row)?
+            if (repr != 0 && repr != 4) || row.is_variant || list.len(row.field_ranges) != 1 { return Ok(()) }
+            start = row.field_ranges[0].start
+            end = row.field_ranges[0].end
+            if raw[start] == 11 || raw[start] == 30 { start += 1 }
+            ty = inline_row(raw, start)?
+        }
+        if start == end || raw[start] != 7 { break }
+        start += 1
+        end -= 8
+        if t == 5 && (j+1 != n || raw[start] != 0 || raw[start+1] != 6) { break }
+        row(mut d, list.len(checks), 24)?
+        list.push(mut checks, ArrayBound(site: site, offset: x, bytes: t == 5, length: list.word_le(raw, end)))
+        ty = inline_row(raw, start)?
+    }
+    Ok(())
+}
+
+fn access_width(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], addr: TableRow) -> Result[Option[u64], AdmissionError] {
+    let ty = storage_type(raw, addr.place_at)?
+    if let Word(w) = ty { return Ok(Some(word_bytes(w))) }
+    if let Declared(t) = ty {
+        let id: u64 = int.widen(t)
+        let repr = row_repr(raw, m.tables.shapes[id])?
+        if repr == 1 || repr == 2 { return Ok(Some(8u64)) }
+        let Some(layout) = layouts[id] else { return Ok(None) }
+        return Ok(Some(layout.size))
+    }
+    Ok(Some(8u64))
+}
+
+fn inline_range(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[u64]], bi: u64, check: ArrayBound, width: u64) -> bool {
+    if width > check.length { return false }
+    if let Some(start) = constants[int.widen(check.offset)] { return start <= check.length-width }
+    if width <= 1 {
+        return guarded_le(raw, b, g, constants, bi, check.site, check.offset, None, Some(check.length-width))
+    }
+    // A bound on the first byte alone says nothing about the last.
+    // A successful addition supplies a range ending at its result.
+    if list.is_empty(g.states) || list.is_empty(g.states[bi]) { return false }
+    for k in 0u64 .. list.len(g.tests) {
+        let i = g.tests[k]
+        let inst = view b.instructions[i]
+        if inst.opcode != 5 || !completed(b, g, bi, check.site, k) { continue }
+        let r = view inst.operands.refs
+        if raw[r[0].end] != 0 || r[1].id != check.offset { continue }
+        let Some(size) = constants[int.widen(r[2].id)] else { continue }
+        if width <= size && guarded_le(raw, b, g, constants, bi, check.site, r[0].id, None, Some(check.length)) { return true }
+    }
+    false
+}
+
+fn verify_inline(raw: Bytes, m: Module, b: LocalBody, layouts: List[Option[SizeAlign]], g: BoundGuards,
+                 constants: List[Option[u64]], f: u64, bi: u64, check: ArrayBound) -> Result[(), AdmissionError] {
+    let a = b.instructions[check.site].operands.refs[0].id
+    let mut width = 1u64
+    if check.bytes {
+        let Some(size) = access_width(raw, m, layouts, b.addresses[int.widen(a)])? else {
+            return Error(invalid_block(f, bi, "a\(a): byte step into non-fixed place"))
+        }
+        width = size
+    }
+    if inline_range(raw, b, g, constants, bi, check, width) { return Ok(()) }
+    if check.bytes {
+        return Error(invalid_block(f, bi, "a\(a): byte step v\(check.offset) not proven within inline byte array length \(check.length)"))
+    }
+    Error(invalid_block(f, bi, "a\(a): index v\(check.offset) not proven below inline array length \(check.length)"))
+}
