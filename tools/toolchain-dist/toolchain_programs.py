@@ -20,6 +20,8 @@ import hcfg
 DIRECT_HELPER_MODE = 0o555
 _HEX64 = re.compile(r'^[0-9a-f]{64}$')
 _DARWIN_TARGET = 'aarch64-apple-darwin'
+_DIRECT_HELPERS = ('dev-control',)
+_VERIFIED_DARWIN_DIRECT_HELPERS = frozenset({'dev-control'})
 
 
 def place(compiler, source, destination, libraries=None, closed_example=None, left_out=None):
@@ -375,33 +377,46 @@ def _record_inventory_member(inventory_path, member, generation_path=None):
 
 
 def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, shell, shell_sha256,
-                        descriptor, inventory=None, generation=None):
+                        descriptor, lld=None, lld_sha256=None, inventory=None, generation=None):
     """Build and stage a Direct empty-shell helper directly from the release toolchain's
-    pinned Direct driver and empty shell.
+    pinned Direct driver and empty shell (or Darwin libSystem.tbd + pinned ld.lld).
 
     Never reads dev NativeBuildCache or HIRSEL_CACHE_DIR, creates no second cache, and
-    requires no Buck rule. Refuses aarch64-apple-darwin until Compiler's 1e10e58a lands.
+    requires no Buck rule. Refuses aarch64-apple-darwin for any helper not explicitly
+    verified on Darwin.
     """
-    if name != 'dev-control':
+    if name not in _DIRECT_HELPERS:
         raise ValueError(f'unknown direct helper: {name}')
-    if target == _DARWIN_TARGET:
-        raise ValueError(f'direct helper {name} refuses {target}: waiting on Compiler 1e10e58a')
+    if target == _DARWIN_TARGET and name not in _VERIFIED_DARWIN_DIRECT_HELPERS:
+        raise ValueError(f'direct helper {name} refuses {target}: not verified on Darwin')
     repo = str(Path(root).resolve())
     if repo not in sys.path:
         sys.path.insert(0, repo)
-    from tools.compiler_cycle import dev_control, session
+    from tools.compiler_cycle import darwin_link, dev_control, session
 
     if target not in dev_control.TARGETS:
         raise ValueError(f'unsupported direct helper target for {name}: {target}')
     _check_hex64('driver_sha256', driver_sha256)
     _check_hex64('shell_sha256', shell_sha256)
     _check_hex64('descriptor', descriptor)
+    is_darwin = target == _DARWIN_TARGET
+    if is_darwin:
+        if lld is None or lld_sha256 is None:
+            raise ValueError(f'direct helper {name} for {target} requires lld and lld_sha256')
+        _check_hex64('lld_sha256', lld_sha256)
+        if descriptor != shell_sha256:
+            raise ValueError(f'direct helper {name} for {target} requires descriptor == shell_sha256')
+        lld = Path(lld)
+        _read_pinned_file(lld, lld_sha256, 'Darwin linker', executable=True)
+    elif lld is not None or lld_sha256 is not None:
+        raise ValueError(f'direct helper {name} for {target} does not accept lld')
     output = Path(output)
     if output.is_symlink() or output.is_dir():
         raise ValueError(f'direct helper output must be a file path, not symlink or directory: {output}')
     driver = Path(driver)
     _read_pinned_file(driver, driver_sha256, 'Direct driver', executable=True)
-    shell_bytes = _read_pinned_file(shell, shell_sha256, 'empty shell')
+    shell_label = 'Darwin libSystem.tbd' if is_darwin else 'empty shell'
+    shell_bytes = _read_pinned_file(shell, shell_sha256, shell_label)
 
     root_path = Path(root)
     resolved = []
@@ -434,8 +449,14 @@ def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, sh
     if proc.returncode != 0 or proc.stderr or not proc.stdout:
         detail = proc.stderr.decode('utf-8', errors='replace').strip()
         raise ValueError(f'direct helper {name} layout failed ({proc.returncode}): {detail}')
-    image = proc.stdout
-    dev_control.verify_elf(image, target)
+    if is_darwin:
+        _read_pinned_file(lld, lld_sha256, 'Darwin linker (pre-link)', executable=True)
+        image = darwin_link.link_macho(proc.stdout, shell_bytes, lld, lld_sha256=lld_sha256)
+        _read_pinned_file(lld, lld_sha256, 'Darwin linker (post-link)', executable=True)
+        darwin_link.verify_macho(image, image_limit=dev_control.IMAGE_LIMIT)
+    else:
+        image = proc.stdout
+        dev_control.verify_elf(image, target)
     digest = hashlib.sha256(image).hexdigest()
     _write_atomic(output, image, DIRECT_HELPER_MODE)
     member = {
@@ -446,7 +467,7 @@ def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, sh
     }
     if inventory is not None:
         _record_inventory_member(inventory, member, generation)
-    return {
+    record = {
         'name': name,
         'target': target,
         'path': member['path'],
@@ -459,6 +480,9 @@ def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, sh
         'grants': list(flags),
         'member': member,
     }
+    if is_darwin:
+        record['lld_sha256'] = lld_sha256
+    return record
 
 
 def _direct_helper_cli(args):
@@ -474,6 +498,8 @@ def _direct_helper_cli(args):
     parser.add_argument('--shell', type=Path, required=True)
     parser.add_argument('--shell-sha256', required=True)
     parser.add_argument('--descriptor', required=True)
+    parser.add_argument('--lld', type=Path)
+    parser.add_argument('--lld-sha256')
     parser.add_argument('--inventory', type=Path)
     parser.add_argument('--generation', type=Path)
     parser.add_argument('--json', action='store_true')
@@ -487,6 +513,7 @@ def _direct_helper_cli(args):
             driver=parsed.driver, driver_sha256=parsed.driver_sha256,
             shell=parsed.shell, shell_sha256=parsed.shell_sha256,
             descriptor=parsed.descriptor,
+            lld=parsed.lld, lld_sha256=parsed.lld_sha256,
             inventory=parsed.inventory, generation=parsed.generation,
         )
     except (OSError, ValueError) as exc:

@@ -330,6 +330,7 @@ class HostProduct(unittest.TestCase):
                 verify_docs_sidecar_at(root / 'bad-tag', wrong_tag_build, tag, compiler_sha)
 
     def test_direct_helper_staging_and_inventory(self):
+        import product as product_mod
         from product import host_inventory, load, runtime_flavour, runtime_slots
         import stat
         import toolchain_programs
@@ -348,17 +349,74 @@ class HostProduct(unittest.TestCase):
             driver.write_bytes(driver_bytes)
             driver.chmod(0o555)
             driver_sha = hashlib.sha256(driver_bytes).hexdigest()
+
+            lld = tmp / 'ld.lld'
+            lld_bytes = b'fake-static-lld'
+            lld.write_bytes(lld_bytes)
+            lld.chmod(0o555)
+            lld_sha = hashlib.sha256(lld_bytes).hexdigest()
+
             descriptor = '11' * 32
             out = tmp / 'prefix/libexec/hirsel/dev-control'
 
-            # Darwin is explicitly refused until Compiler's 1e10e58a lands.
-            with self.assertRaisesRegex(ValueError, '1e10e58a'):
+            # Unverified Direct helpers stay refused on Darwin.
+            with patch.object(toolchain_programs, '_DIRECT_HELPERS', ('dev-control', 'unverified-helper')):
+                with self.assertRaisesRegex(ValueError, 'not verified on Darwin'):
+                    toolchain_programs.stage_direct_helper(
+                        'unverified-helper', 'aarch64-apple-darwin', repo_root, out,
+                        driver=driver, driver_sha256=driver_sha,
+                        shell=shell, shell_sha256=shell_sha, descriptor=shell_sha,
+                        lld=lld, lld_sha256=lld_sha,
+                    )
+            self.assertFalse(out.exists())
+
+            # Darwin dev-control requires pinned lld + lld_sha256 and descriptor == shell_sha256.
+            with self.assertRaisesRegex(ValueError, 'requires lld and lld_sha256'):
+                toolchain_programs.stage_direct_helper(
+                    'dev-control', 'aarch64-apple-darwin', repo_root, out,
+                    driver=driver, driver_sha256=driver_sha,
+                    shell=shell, shell_sha256=shell_sha, descriptor=shell_sha,
+                )
+            with self.assertRaisesRegex(ValueError, 'descriptor == shell_sha256'):
                 toolchain_programs.stage_direct_helper(
                     'dev-control', 'aarch64-apple-darwin', repo_root, out,
                     driver=driver, driver_sha256=driver_sha,
                     shell=shell, shell_sha256=shell_sha, descriptor=descriptor,
+                    lld=lld, lld_sha256=lld_sha,
                 )
-            self.assertFalse(out.exists())
+            with self.assertRaisesRegex(ValueError, 'Darwin linker.*digest'):
+                toolchain_programs.stage_direct_helper(
+                    'dev-control', 'aarch64-apple-darwin', repo_root, out,
+                    driver=driver, driver_sha256=driver_sha,
+                    shell=shell, shell_sha256=shell_sha, descriptor=shell_sha,
+                    lld=lld, lld_sha256='55' * 32,
+                )
+            lld.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, 'writable'):
+                toolchain_programs.stage_direct_helper(
+                    'dev-control', 'aarch64-apple-darwin', repo_root, out,
+                    driver=driver, driver_sha256=driver_sha,
+                    shell=shell, shell_sha256=shell_sha, descriptor=shell_sha,
+                    lld=lld, lld_sha256=lld_sha,
+                )
+            lld.chmod(0o555)
+            sym_lld = tmp / 'sym-lld'
+            sym_lld.symlink_to(lld)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                toolchain_programs.stage_direct_helper(
+                    'dev-control', 'aarch64-apple-darwin', repo_root, out,
+                    driver=driver, driver_sha256=driver_sha,
+                    shell=shell, shell_sha256=shell_sha, descriptor=shell_sha,
+                    lld=sym_lld, lld_sha256=lld_sha,
+                )
+            # Linux targets refuse unexpected Darwin linker arguments.
+            with self.assertRaisesRegex(ValueError, 'does not accept lld'):
+                toolchain_programs.stage_direct_helper(
+                    'dev-control', 'x86_64-unknown-linux-gnu', repo_root, out,
+                    driver=driver, driver_sha256=driver_sha,
+                    shell=shell, shell_sha256=shell_sha, descriptor=descriptor,
+                    lld=lld, lld_sha256=lld_sha,
+                )
 
             # Unknown helper, wrong digests, writable driver, and symlinked shell refuse.
             with self.assertRaisesRegex(ValueError, 'unknown direct helper'):
@@ -406,54 +464,78 @@ class HostProduct(unittest.TestCase):
             self.assertFalse(out.exists())
 
             # Successful staging invokes the pinned driver directly (never NativeBuildCache)
-            # and records the single-inventory member row matching generation_helper.
-            fake_elf = b'\x7fELF\x02\x01' + bytes(12) + b'\x3e\x00' + bytes(64)
-            fake_sha = hashlib.sha256(fake_elf).hexdigest()
-            inv_path = tmp / 'state/inventories' / f'{"ab" * 32}.json'
-            inv_path.parent.mkdir(parents=True, mode=0o700)
-            inv_path.write_text(json.dumps([
-                {'path': 'libexec/hirsel/prof-image', 'kind': 'file', 'executable': 0o111, 'sha256': '44' * 32},
-            ]))
-            gen_path = tmp / 'state/generation.json'
-            gen_path.write_text(json.dumps({'tag': 'v1.0.0', 'inventory': '00' * 32}))
+            # and records the single-inventory member row on all three hosts.
+            target_images = {
+                'x86_64-unknown-linux-gnu': b'\x7fELF\x02\x01' + bytes(12) + b'\x3e\x00' + bytes(64),
+                'aarch64-unknown-linux-gnu': b'\x7fELF\x02\x01' + bytes(12) + b'\xb7\x00' + bytes(64),
+                'aarch64-apple-darwin': b'\xcf\xfa\xed\xfe' + bytes(64),
+            }
+            for target, fake_image in target_images.items():
+                target_out = tmp / target / 'prefix/libexec/hirsel/dev-control'
+                fake_sha = hashlib.sha256(fake_image).hexdigest()
+                inv_path = tmp / target / 'state/inventories' / f'{"ab" * 32}.json'
+                inv_path.parent.mkdir(parents=True, mode=0o700)
+                inv_path.write_text(json.dumps([
+                    {'path': 'libexec/hirsel/prof-image', 'kind': 'file', 'executable': 0o111, 'sha256': '44' * 32},
+                ]))
+                gen_path = tmp / target / 'state/generation.json'
+                gen_path.write_text(json.dumps({'tag': 'v1.0.0', 'inventory': '00' * 32}))
 
-            seen = {}
-            def fake_run(cmd, *, input, capture_output):
-                seen['cmd'] = cmd
-                seen['stdin'] = input
-                class Res:
-                    returncode = 0
-                    stdout = fake_elf
-                    stderr = b''
-                return Res()
+                seen = {}
+                def fake_run(cmd, *, input, capture_output, payload=fake_image, is_mac=(target == 'aarch64-apple-darwin')):
+                    seen['cmd'] = cmd
+                    seen['stdin'] = input
+                    class Res:
+                        returncode = 0
+                        stdout = b'fake-arm64-macho-obj' if is_mac else payload
+                        stderr = b''
+                    return Res()
 
-            with patch.dict(os.environ, {'HIRSEL_CACHE_DIR': '/nonexistent-s5-no-cache'}), \
-                 patch('subprocess.run', side_effect=fake_run), \
-                 patch('tools.compiler_cycle.dev_control.verify_elf'):
-                record = toolchain_programs.stage_direct_helper(
-                    'dev-control', 'x86_64-unknown-linux-gnu', repo_root, out,
+                kwargs = dict(
                     driver=driver, driver_sha256=driver_sha,
-                    shell=shell, shell_sha256=shell_sha, descriptor=descriptor,
+                    shell=shell, shell_sha256=shell_sha,
+                    descriptor=shell_sha if target == 'aarch64-apple-darwin' else descriptor,
                     inventory=inv_path, generation=gen_path,
                 )
-            self.assertEqual(record['sha256'], fake_sha)
-            self.assertEqual(record['path'], 'libexec/hirsel/dev-control')
-            self.assertEqual(out.read_bytes(), fake_elf)
-            self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o555)
-            # Single inventory, no sibling pin files.
-            self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ['dev-control'])
-            self.assertIn('standalone', seen['cmd'])
-            self.assertIn('UnixClient=/proc/self/fd/8', seen['cmd'])
-            self.assertTrue(seen['stdin'].startswith(shell_bytes))
-            inv_bytes = inv_path.read_bytes()
-            rows = json.loads(inv_bytes)
-            self.assertEqual([r['path'] for r in rows], ['libexec/hirsel/dev-control', 'libexec/hirsel/prof-image'])
-            self.assertEqual(rows[0], {'path': 'libexec/hirsel/dev-control', 'kind': 'file', 'executable': 0o111, 'sha256': fake_sha})
-            self.assertEqual(json.loads(gen_path.read_bytes())['inventory'], hashlib.sha256(inv_bytes).hexdigest())
+                if target == 'aarch64-apple-darwin':
+                    kwargs.update(lld=lld, lld_sha256=lld_sha)
 
-            # host_inventory includes libexec/hirsel/dev-control in assembly on Linux and refuses Darwin.
+                with patch.dict(os.environ, {'HIRSEL_CACHE_DIR': '/nonexistent-s5-no-cache'}), \
+                     patch('subprocess.run', side_effect=fake_run), \
+                     patch('tools.compiler_cycle.dev_control.verify_elf') as mock_elf, \
+                     patch('tools.compiler_cycle.darwin_link.link_macho', return_value=fake_image) as mock_link, \
+                     patch('tools.compiler_cycle.darwin_link.verify_macho') as mock_macho:
+                    record = toolchain_programs.stage_direct_helper(
+                        'dev-control', target, repo_root, target_out, **kwargs,
+                    )
+                if target == 'aarch64-apple-darwin':
+                    mock_link.assert_called_once_with(b'fake-arm64-macho-obj', shell_bytes, lld, lld_sha256=lld_sha)
+                    mock_macho.assert_called_once()
+                    mock_elf.assert_not_called()
+                    self.assertEqual(record['lld_sha256'], lld_sha)
+                else:
+                    mock_elf.assert_called_once_with(fake_image, target)
+                    mock_link.assert_not_called()
+                    mock_macho.assert_not_called()
+                    self.assertNotIn('lld_sha256', record)
+                self.assertEqual(record['sha256'], fake_sha)
+                self.assertEqual(record['path'], 'libexec/hirsel/dev-control')
+                self.assertEqual(target_out.read_bytes(), fake_image)
+                self.assertEqual(stat.S_IMODE(target_out.stat().st_mode), 0o555)
+                self.assertEqual(sorted(p.name for p in target_out.parent.iterdir()), ['dev-control'])
+                self.assertIn('standalone', seen['cmd'])
+                self.assertIn('UnixClient=/proc/self/fd/8', seen['cmd'])
+                self.assertTrue(seen['stdin'].startswith(shell_bytes))
+                inv_bytes = inv_path.read_bytes()
+                rows = json.loads(inv_bytes)
+                self.assertEqual([r['path'] for r in rows], ['libexec/hirsel/dev-control', 'libexec/hirsel/prof-image'])
+                self.assertEqual(rows[0], {'path': 'libexec/hirsel/dev-control', 'kind': 'file', 'executable': 0o111, 'sha256': fake_sha})
+                self.assertEqual(json.loads(gen_path.read_bytes())['inventory'], hashlib.sha256(inv_bytes).hexdigest())
+
+            # host_inventory admits libexec/hirsel/dev-control in assembly on all three hosts
+            # (enforcing executability) and refuses unverified Direct helpers on Darwin.
             product = load()
-            for target in ('x86_64-unknown-linux-gnu', 'aarch64-apple-darwin'):
+            for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin'):
                 link = f'link/{target}.json'
                 helper = f'runtime/{target}/fixture/hirsel-exec-helper'
                 rt_rows = [dict(target=target, observation=obs, record=rec, embedded=emb,
@@ -468,15 +550,18 @@ class HostProduct(unittest.TestCase):
                               product['hosts'][target]['llvm_library']: 0o644,
                               'libexec/hirsel/dev-control': 0o555})
                 recipe = dict(target=target, args=[kit_file], native_foreign=None, system={})
+                manifest = host_inventory(product, target, files, reg, recipe)
+                self.assertIn('libexec/hirsel/dev-control', manifest['roles']['assembly'])
+                files['libexec/hirsel/dev-control'] = 0o644
+                with self.assertRaisesRegex(ValueError, 'not executable'):
+                    host_inventory(product, target, files, reg, recipe)
                 if target == 'aarch64-apple-darwin':
-                    with self.assertRaisesRegex(ValueError, 'not supported'):
-                        host_inventory(product, target, files, reg, recipe)
-                else:
-                    manifest = host_inventory(product, target, files, reg, recipe)
-                    self.assertIn('libexec/hirsel/dev-control', manifest['roles']['assembly'])
-                    files['libexec/hirsel/dev-control'] = 0o644
-                    with self.assertRaisesRegex(ValueError, 'not executable'):
-                        host_inventory(product, target, files, reg, recipe)
+                    files['libexec/hirsel/dev-control'] = 0o555
+                    files['libexec/hirsel/unverified-direct'] = 0o555
+                    with patch.object(product_mod, 'DIRECT_HOST_PAYLOAD',
+                                      ('libexec/hirsel/dev-control', 'libexec/hirsel/unverified-direct')):
+                        with self.assertRaisesRegex(ValueError, 'not supported'):
+                            host_inventory(product, target, files, reg, recipe)
 
 
 if __name__ == '__main__':
