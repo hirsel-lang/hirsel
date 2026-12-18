@@ -213,6 +213,24 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                                      '"crates/hirsel-config-schema/schemas/pkg_v1.hirsel", '
                                      '"crates/hirsel-config-schema/schemas/grants.hirsel", '
                                      '"core/programs/platform/operator.hirsel"]')))
+    out.append("\n" + call("hirsel_script_test", name="core-command-laws", script="tools/tests/command_laws.py",
+                            args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-command-laws/hirsel"],
+                            bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+                            native_tools=True,
+                            files_env={
+                                "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
+                                "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
+                                "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
+                                "HIRSEL_PROF_IMAGE_HELPER": "//:toolchain-helpers[prof-image]",
+                                "HIRSEL_PANIC_FIXTURE": "//:panic-fixture",
+                                "HIRSEL_PANIC_ORDINARY": "//:panic-ordinary",
+                                "HIRSEL_PANIC_NO_ID": "//:panic-no-id",
+                                "HIRSEL_PANIC_LONG_ID": "//:panic-long-id",
+                            },
+                            data=Raw('glob(["core/core/**", "core/std/**", "core/vendor/**", '
+                                     '"core/programs/runner/**", "core/programs/store/**", "core/programs/claim_rule/**", '
+                                     '"tools/tests/fixtures/command-laws/**"]) + '
+                                     '["core/tools/http_assets.py", "core/tools/http_assets_js.py"]')))
     # The compiler workspace laws (source, source-laws, read-source, format, core-diag, registry-check).
     compiler_members = [
         "hirsel-source",

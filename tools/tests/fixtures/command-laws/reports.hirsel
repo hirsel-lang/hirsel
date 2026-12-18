@@ -1,0 +1,376 @@
+pub const APP_MANIFEST: String =
+    #|pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("main.hirsel", "main")], tests: Some(Tests(sources: [], root_limit: Some(67108864), grants: [], runs: [])), dependencies: [],)
+    #|
+
+pub const KILL_MAIN: String =
+    #|@test fn first() -> Result[(), ()] { Ok(()) }
+    #|@test fn second() -> Result[(), ()] { loop {} }
+    #|
+
+pub const CACHE_OK_MAIN: String =
+    #|@test fn first() -> Result[(), ()] { Ok(()) }
+    #|@test fn second() -> Result[(), ()] { Ok(()) }
+    #|
+
+pub const CACHE_FAIL_MAIN: String =
+    #|@test fn first() -> Result[(), ()] { Error(()) }
+    #|@test fn second() -> Result[(), ()] { Ok(()) }
+    #|
+
+type SpanRow {
+    phase: String,
+    begin: String,
+    start_ns: u64,
+    end_ns: u64,
+    pid: u64,
+    has_task: bool,
+    task: u64,
+    has_span: bool,
+    span: u64,
+    has_worker: bool,
+    worker: u64
+}
+
+fn complete_lines(raw: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    let n = string.byte_len(raw)
+    while let Some(nl) = std.string.find(raw, at, "\n") {
+        let line = string.slice(raw, at, nl)
+        if !string.is_empty(line) {
+            list.push(mut out, string.from(line))
+        }
+        at = nl + 1
+    }
+    let _ = n
+    take out
+}
+
+pub fn check_killed(raw: String) -> Result[(), String] {
+    let lines = complete_lines(raw)
+    let mut has_plan = false
+    let mut first = 0u64
+    let mut sched0 = string.new()
+    let mut sched1 = string.new()
+    let mut events: List[String] = list.new()
+    let mut begins: List[SpanRow] = list.new()
+    let mut ends: List[SpanRow] = list.new()
+    let mut has_compile_check = false
+    for line in lines {
+        region r {
+            let Ok(doc) = std.json.parse(r, line) else {
+                return Error("invalid JSONL row: \(line)")
+            }
+            if frame.ptr_exists(doc, "/result") {
+                return Error("killed report unexpectedly contained result row: \(line)")
+            }
+            if !has_plan && frame.ptr_exists(doc, "/scheduled") {
+                let Some(f) = frame.ptr_u64(doc, "/first") else {
+                    return Error("plan row missing first: \(line)")
+                }
+                let Some(s0) = frame.ptr_str(doc, "/scheduled/0/definition") else {
+                    return Error("plan row missing scheduled[0]")
+                }
+                let Some(s1) = frame.ptr_str(doc, "/scheduled/1/definition") else {
+                    return Error("plan row missing scheduled[1]")
+                }
+                has_plan = true
+                first = f
+                sched0 = take s0
+                sched1 = take s1
+            }
+            if let Some(t) = frame.find_u64(doc, "task") {
+                if let Some(ev) = frame.find_str(doc, "event") {
+                    list.push(mut events, "\(t):\(ev)")
+                }
+            }
+            if let Some(p) = frame.find_str(doc, "phase") {
+                if p == "compile_check" {
+                    has_compile_check = true
+                }
+                let task_opt = frame.find_u64(doc, "task")
+                let span_opt = frame.find_u64(doc, "span")
+                let worker_opt = frame.find_u64(doc, "worker")
+                list.push(
+                    mut ends,
+                    SpanRow(
+                        phase: take p,
+                        begin: string.new(),
+                        start_ns: option.unwrap_or(frame.find_u64(doc, "start_ns"), 0),
+                        end_ns: option.unwrap_or(frame.find_u64(doc, "end_ns"), 0),
+                        pid: option.unwrap_or(frame.find_u64(doc, "pid"), 0),
+                        has_task: option.is_some(task_opt),
+                        task: option.unwrap_or(task_opt, 0),
+                        has_span: option.is_some(span_opt),
+                        span: option.unwrap_or(span_opt, 0),
+                        has_worker: option.is_some(worker_opt),
+                        worker: option.unwrap_or(worker_opt, 0),
+                    ),
+                )
+            }
+            if let Some(b) = frame.find_str(doc, "begin") {
+                let task_opt = frame.find_u64(doc, "task")
+                let span_opt = frame.find_u64(doc, "span")
+                let worker_opt = frame.find_u64(doc, "worker")
+                list.push(
+                    mut begins,
+                    SpanRow(
+                        phase: string.new(),
+                        begin: take b,
+                        start_ns: option.unwrap_or(frame.find_u64(doc, "start_ns"), 0),
+                        end_ns: 0,
+                        pid: option.unwrap_or(frame.find_u64(doc, "pid"), 0),
+                        has_task: option.is_some(task_opt),
+                        task: option.unwrap_or(task_opt, 0),
+                        has_span: option.is_some(span_opt),
+                        span: option.unwrap_or(span_opt, 0),
+                        has_worker: option.is_some(worker_opt),
+                        worker: option.unwrap_or(worker_opt, 0),
+                    ),
+                )
+            }
+        }
+    }
+    if !has_plan {
+        return Error("killed report missing scheduled plan row")
+    }
+    frame.expect_eq_str("scheduled[0]", sched0, "local/app@1/main/first")?
+    frame.expect_eq_str("scheduled[1]", sched1, "local/app@1/main/second")?
+    let want_events: List[
+        String,
+    ] = ["\(first):started", "\(first):executed", "\(first + 1):started"]
+    if events != want_events {
+        return Error("killed report events mismatch:\n\(raw)")
+    }
+    let mut body_count = 0u64
+    let mut body_end = 0u64
+    let mut has_second_startup = false
+    let mut second_start = 0u64
+    let mut second_end = 0u64
+    for e in ends {
+        if e.phase == "body" {
+            body_count += 1
+            body_end = e.end_ns
+        }
+        if e.phase == "worker_startup" {
+            has_second_startup = true
+            second_start = e.start_ns
+            second_end = e.end_ns
+        }
+    }
+    if body_count != 1 {
+        return Error("expected 1 completed body row, got \(body_count)")
+    }
+    if !has_second_startup {
+        return Error("missing worker_startup row")
+    }
+    if body_end > second_start {
+        return Error("first body ended (\(body_end)) after second startup began (\(second_start))")
+    }
+    if !has_compile_check {
+        return Error("missing compile_check phase")
+    }
+    let mut open_rows: List[SpanRow] = list.new()
+    for b in begins {
+        let mut closed = false
+        for e in ends {
+            if e.phase == b.begin && e.start_ns == b.start_ns && e.pid == b.pid {
+                closed = true
+                break
+            }
+        }
+        if !closed {
+            list.push(mut open_rows, clone(b))
+        }
+    }
+    let mut stuck_count = 0u64
+    let mut stuck_start = 0u64
+    let mut stuck_worker = 0u64
+    let mut stuck_has_worker = false
+    for o in open_rows {
+        if o.begin == "body" {
+            stuck_count += 1
+            stuck_start = o.start_ns
+            stuck_worker = o.worker
+            stuck_has_worker = o.has_worker
+        }
+    }
+    if stuck_count != 1 {
+        return Error("expected 1 open body row, got \(stuck_count)")
+    }
+    if stuck_start != second_end {
+        return Error(
+            "stuck body start_ns (\(stuck_start)) != second worker_startup end_ns (\(second_end))",
+        )
+    }
+    let mut matched_wp = false
+    for o in open_rows {
+        if o.begin == "worker_process"
+            && o.has_task
+            && o.task == first + 1
+            && o.has_span
+            && stuck_has_worker
+            && o.span == stuck_worker {
+            matched_wp = true
+            break
+        }
+    }
+    if !matched_wp {
+        return Error("missing open worker_process matching stuck body worker")
+    }
+    Ok(())
+}
+
+pub fn check_warm(stdout: String) -> Result[(), String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, stdout) else {
+            return Error("warm envelope is not valid JSON")
+        }
+        let Some(src) = frame.ptr_str(doc, "/result/tests/0/source") else {
+            return Error("warm envelope missing result.tests[0].source")
+        }
+        frame.expect_eq_str("warm source", src, "executed")
+    }
+}
+
+pub fn check_cached_j2(raw: String) -> Result[(), String] {
+    let lines = complete_lines(raw)
+    if list.is_empty(lines) {
+        return Error("empty j2 progress JSONL")
+    }
+    let mut has_first = false
+    let mut first = 0u64
+    let mut events: List[String] = list.new()
+    let mut body_count = 0u64
+    let mut body_worker = 0u64
+    let mut body_has_worker = false
+    let mut has_wp = false
+    let mut wp_rows: List[(u64, u64)] = list.new()
+    for line in lines {
+        region r {
+            let Ok(doc) = std.json.parse(r, line) else {
+                return Error("invalid JSONL row in j2: \(line)")
+            }
+            if !has_first {
+                if let Some(f) = frame.find_u64(doc, "first") {
+                    has_first = true
+                    first = f
+                }
+            }
+            if let Some(t) = frame.find_u64(doc, "task") {
+                if let Some(ev) = frame.find_str(doc, "event") {
+                    list.push(mut events, "\(t):\(ev)")
+                }
+            }
+            if let Some(p) = frame.find_str(doc, "phase") {
+                if p == "body" {
+                    body_count += 1
+                    if let Some(w) = frame.find_u64(doc, "worker") {
+                        body_worker = w
+                        body_has_worker = true
+                    }
+                } else if p == "worker_process" {
+                    if let (
+                        Some(sp),
+                        Some(t),
+                    ) = (frame.find_u64(doc, "span"), frame.find_u64(doc, "task")) {
+                        list.push(mut wp_rows, (sp, t))
+                    }
+                }
+            }
+        }
+    }
+    if !has_first {
+        return Error("j2 report missing first task id")
+    }
+    let last = lines[list.len(lines) - 1]
+    region r {
+        let Ok(doc) = std.json.parse(r, last) else {
+            return Error("j2 last row not valid JSON")
+        }
+        let s0 = option.unwrap_or(frame.ptr_str(doc, "/result/tests/0/source"), string.new())
+        let s1 = option.unwrap_or(frame.ptr_str(doc, "/result/tests/1/source"), string.new())
+        frame.expect_eq_str("j2 tests[0].source", s0, "cached")?
+        frame.expect_eq_str("j2 tests[1].source", s1, "executed")?
+    }
+    let want0 = "\(first):cached"
+    let want1 = "\(first + 1):executed"
+    let mut found0 = false
+    let mut found1 = false
+    for ev in events {
+        if ev == want0 {
+            found0 = true
+        }
+        if ev == want1 {
+            found1 = true
+        }
+    }
+    if !found0 || !found1 {
+        return Error("j2 missing cached/executed events:\n\(raw)")
+    }
+    if body_count != 1 {
+        return Error("j2 expected 1 body row, got \(body_count)")
+    }
+    for (sp, t) in wp_rows {
+        if body_has_worker && sp == body_worker && t == first + 1 {
+            has_wp = true
+            break
+        }
+    }
+    if !has_wp {
+        return Error("j2 missing worker_process matching executed body")
+    }
+    Ok(())
+}
+
+pub fn check_fail_fast(raw: String) -> Result[(), String] {
+    let lines = complete_lines(raw)
+    if list.is_empty(lines) {
+        return Error("empty fail-fast JSONL")
+    }
+    let mut has_first = false
+    let mut first = 0u64
+    let mut all_events: List[(u64, String)] = list.new()
+    for line in lines {
+        region r {
+            let Ok(doc) = std.json.parse(r, line) else {
+                return Error("invalid JSONL row in fail-fast: \(line)")
+            }
+            if !has_first {
+                if let Some(f) = frame.find_u64(doc, "first") {
+                    has_first = true
+                    first = f
+                }
+            }
+            if let (
+                Some(t),
+                Some(ev),
+            ) = (frame.find_u64(doc, "task"), frame.find_str(doc, "event")) {
+                list.push(mut all_events, (t, take ev))
+            }
+        }
+    }
+    if !has_first {
+        return Error("fail-fast report missing first")
+    }
+    let second = first + 1
+    let mut skipped: List[String] = list.new()
+    for (t, ev) in all_events {
+        if t == second {
+            list.push(mut skipped, clone(ev))
+        }
+    }
+    if skipped != ["not_run"] {
+        return Error("fail-fast expected second task events [not_run], got:\n\(raw)")
+    }
+    let last = lines[list.len(lines) - 1]
+    region r {
+        let Ok(doc) = std.json.parse(r, last) else {
+            return Error("fail-fast last row not valid JSON")
+        }
+        if frame.ptr_bool(doc, "/result/tests/1/not_run") != Some(true) {
+            return Error("fail-fast missing result.tests[1].not_run == true")
+        }
+    }
+    Ok(())
+}

@@ -43,6 +43,7 @@ LEAF_TIMEOUTS_S = {
     "core-client-corpus": 744,
     "core-client-corpus-rust": 936,
     "core-closed-pipe": 600,
+    "core-command-laws": 675,
     "core-deploy-e2e-golden-path": 4039,
     "core-deploy-front": 600,
     "core-driver-archive-laws-driver": 600,

@@ -24,16 +24,9 @@ TEST_NATIVE_FILES = {
 TEST_FILES_ENV = {
     "hirsel-check-tests-test-link": {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
     "hirsel-driver-tests-test-command": {
-        "HIRSEL_PANIC_FIXTURE": "//:panic-fixture",
-        "HIRSEL_PANIC_ORDINARY": "//:panic-ordinary",
-        "HIRSEL_PANIC_NO_ID": "//:panic-no-id",
-        "HIRSEL_PANIC_LONG_ID": "//:panic-long-id",
-        "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
-        "HIRSEL_PROF_IMAGE_HELPER": "//:toolchain-helpers[prof-image]",
         "HIRSEL_PLACE_TEST_PACKAGES": "//:place-starter-packages",
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
         "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-        "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
     },
     "hirsel-driver-tests-test-native": {
         "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
@@ -221,10 +214,7 @@ TEST_DATA = {
         "core/core/**", "core/std/**", "core/front/runtime/**",
         "core/front/fixtures/numeric-generics/oracle/**",
     ],
-    "hirsel-driver-tests-test-command": [
-        "core/core/**", "core/std/**", "core/vendor/**", "core/tools/http_assets.py", "core/tools/http_assets_js.py",
-        "core/programs/runner/**", "core/programs/store/**", "core/programs/claim_rule/**",
-    ],
+    "hirsel-driver-tests-test-command": ["core/core/**", "core/std/**"],
     "hirsel-driver-tests-test-record": ["core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**"],
     "hirsel-sdk-unittest": ["crates/hirsel-sdk/client/protocol/**"],
     "hirsel-core-ir-unittest": ["proofs/core-ir/OwnSoundness/ProgFixture.lean"],
