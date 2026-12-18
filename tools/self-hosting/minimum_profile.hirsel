@@ -1,7 +1,9 @@
 // Private worker unit. Only tagged_compiler can supply the managed lock,
 // signed release and authenticated inventory row together.
-pub opaque resource type Minimum {
-    tagged: TaggedCompiler,
+resource type Minimum {
+    record: Inline[u8, 32],
+    digest: Inline[u8, 32],
+    tag: String,
     image: HostFile,
     parent: Dir,
     name: String,
@@ -65,8 +67,8 @@ fn minimum_image(
     Ok(take image)
 }
 
-pub fn prepare_minimum(
-    take tagged: TaggedCompiler,
+fn prepare_minimum(
+    tagged: TaggedCompiler,
     parent: Dir,
     name: String,
     platform: generation.Platform,
@@ -78,7 +80,9 @@ pub fn prepare_minimum(
     let launch = minimum.launch(name, tagged.release.record)
     Ok(
         Minimum(
-            tagged: take tagged,
+            record: tagged.release.record,
+            digest: tagged.image,
+            tag: clone(tagged.release.tag.canonical),
             image: take image,
             parent,
             name: clone(name),
@@ -89,45 +93,91 @@ pub fn prepare_minimum(
 }
 
 fn minimum_matches(p: Minimum) -> bool {
-    let expected = minimum.launch(p.name, p.tagged.release.record)
+    let expected = minimum.launch(p.name, p.record)
     let row = view p.launch
     let Streams(stdin: Discard, stdout: Discard, stderr: Piped) = row.io else {
         return false
     }
-    generation.held(p.tagged.lease)
-        && row.program == expected.program
+    row.program == expected.program
         && row.args == expected.args
         && row.env == expected.env
         && row.dir == expected.dir
         && row.path == expected.path
 }
 
-pub fn run_minimum[T](
-    e: Exec,
-    take prepared: Minimum,
-    consume: scoped fn(take Spawned) -> T waits,
-) -> Result[T, ExecError] waits {
+fn run_minimum(e: Exec, take prepared: Minimum) -> Result[(), String] waits {
     if !minimum_matches(prepared) {
-        return Error(Denied)
+        return Error("run tagged check: denied")
     }
-    let Minimum(
-        tagged: take tagged,
-        image: take image,
-        parent,
-        launch: take launch,
-        ..,
-    ) = take prepared
-    let result = match spawn_minimum(
+    let spawned = match spawn_minimum(
         e,
-        parent,
-        image,
-        tagged.release.record,
-        tagged.image,
-        launch,
+        prepared.parent,
+        prepared.image,
+        prepared.record,
+        prepared.digest,
+        prepared.launch,
     ) {
-        Ok(take child) => Ok(consume(take child)),
-        Error(why) => Error(why),
+        Ok(take child) => take child,
+        Error(Denied) => return Error("run tagged check: denied"),
+        Error(_) => return Error("run tagged check: spawn failed"),
     }
+    minimum.finish_check(take spawned, prepared.tag)
+}
+
+// The tagged value outlives the scratch directory. check_archive removes
+// that directory before returning on success and on each failure path.
+fn with_minimum(
+    take tagged: TaggedCompiler,
+    parent: Dir,
+    version: (u32, u32, u32),
+    proof: Bytes,
+    platform: generation.Platform,
+    prefix: Bytes,
+    invoke: scoped fn(take Minimum) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    if !generation.held(tagged.lease)
+        || int.widen(version.0) != tagged.release.tag.major
+        || int.widen(version.1) != tagged.release.tag.minor
+        || int.widen(version.2) != tagged.release.tag.patch {
+        return Error("run tagged check: wrong generation")
+    }
+    let mut used = false
+    let result = minimum.check_archive(
+        parent,
+        version,
+        proof,
+        scoped fn(name: String) -> Result[(), String] waits {
+            if used {
+                return Error("run tagged check: already prepared")
+            }
+            used = true
+            let prepared = prepare_minimum(tagged, parent, name, platform, prefix)
+                ?=> |_| "run tagged check: denied"
+            invoke(take prepared)
+        },
+    )
     finish_tagged(take tagged)
     take result
+}
+
+pub fn check_minimum(
+    e: Exec,
+    take tagged: TaggedCompiler,
+    parent: Dir,
+    version: (u32, u32, u32),
+    proof: Bytes,
+    platform: generation.Platform,
+    prefix: Bytes,
+) -> Result[(), String] waits {
+    with_minimum(
+        take tagged,
+        parent,
+        version,
+        proof,
+        platform,
+        prefix,
+        scoped fn(take prepared: Minimum) -> Result[(), String] waits {
+            run_minimum(e, take prepared)
+        },
+    )
 }

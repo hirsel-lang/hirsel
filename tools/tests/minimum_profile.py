@@ -57,31 +57,34 @@ def exercise(driver, root):
     image = fixture(root / "work")
     exe = install.build(driver, root, UNITS, 'Dir(".")', client=install.ROOT / "core/net_client")
     original = image.read_bytes()
-    for mode in ["bound", "substituted", "stale"]:
+    work = root / "work"
+    before = set(work.iterdir())
+    for mode in ["bound", "error", "version", "substituted", "stale"]:
         if mode == "substituted":
             image.write_bytes(b"!" + image.read_bytes()[1:])
         else:
             image.write_bytes(original)
         result = install.offline(exe, root / "work", mode)
+        assert set(work.iterdir()) == before, mode
         assert (result.returncode, result.stdout, result.stderr) == (0, b"", b""), result
     print("minimum preparation verified lease lifetime, exact profile, stale record and substituted image refusals")
     replay_laws(driver, root)
 
 
 def replay_laws(driver, root):
-    expired = """fn expired(take tagged: TaggedCompiler, parent: Dir, platform: generation.Platform) waits {
+    expired = """fn expired(e: Exec, take tagged: TaggedCompiler, parent: Dir, platform: generation.Platform) waits {
     finish_tagged(take tagged)
-    let _ = prepare_minimum(take tagged, parent, "scratch", platform, b"/work/home")
+    let _ = check_minimum(e, take tagged, parent, (1, 2, 3), b"proof", platform, b"/work/home")
 }
 """
-    reuse = """fn reused(take tagged: TaggedCompiler, parent: Dir, platform: generation.Platform) waits {
-    let _ = prepare_minimum(take tagged, parent, "scratch", platform, b"/work/home")
-    let _ = prepare_minimum(take tagged, parent, "scratch", platform, b"/work/home")
+    reuse = """fn reused(e: Exec, take tagged: TaggedCompiler, parent: Dir, platform: generation.Platform) waits {
+    let _ = check_minimum(e, take tagged, parent, (1, 2, 3), b"proof", platform, b"/work/home")
+    let _ = check_minimum(e, take tagged, parent, (1, 2, 3), b"proof", platform, b"/work/home")
 }
 """
-    replay = """fn replay(e: Exec, take prepared: Minimum, consume: scoped fn(take Spawned) -> () waits) waits {
-    let _ = run_minimum(e, take prepared, consume)
-    let _ = run_minimum(e, take prepared, consume)
+    replay = """fn replay(e: Exec, take prepared: Minimum) waits {
+    let _ = run_minimum(e, take prepared)
+    let _ = run_minimum(e, take prepared)
 }
 """
     for arg, bad in [("tagged", expired), ("tagged", reuse), ("prepared", replay)]:
