@@ -1055,7 +1055,12 @@
     mov QWORD PTR [rbx], 1
     add rbx, 8
     cmp rax, -32
+    je .Lreset\@
+    cmp rax, -104
+    je .Lreset\@
+    cmp rax, -107
     jne .Lother\@
+.Lreset\@:
     mov QWORD PTR [rbx], 4
     finish
 .Lother\@:
@@ -2430,6 +2435,246 @@
     syscall
     mov rax, r9
 .Ldsync_done:
+    finish
+
+# unix_connect(input, output): input = [dir_handle, name_str, until.tag, until.clock, until.deadline].
+# Connects to a single relative socket leaf inside the granted UnixClient directory, authenticates
+# SO_PEERCRED.uid == geteuid(), duplicates the fd for WriteHalf, and returns Result[(ReadHalf, WriteHalf), NetError].
+.section .text.unix_connect,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 192
+    mov rbx, rsi
+    mov r15, rdi
+    mov QWORD PTR [rbp-32], -1
+    mov r8, [r15+8]
+    mov r9, [r8+8]
+    mov r8, [r8]
+    test r9, r9
+    jz .Luc_denied
+    cmp r9, 80
+    ja .Luc_denied
+    movzx eax, BYTE PTR [r8]
+    cmp eax, 46
+    jne .Luc_scan_init
+    cmp r9, 1
+    je .Luc_denied
+    cmp r9, 2
+    jne .Luc_scan_init
+    movzx eax, BYTE PTR [r8+1]
+    cmp eax, 46
+    je .Luc_denied
+.Luc_scan_init:
+    mov r10, r8
+    mov rcx, r9
+.Luc_scan:
+    movzx eax, BYTE PTR [r10]
+    test eax, eax
+    jz .Luc_denied
+    cmp eax, 47
+    je .Luc_denied
+    add r10, 1
+    sub rcx, 1
+    jnz .Luc_scan
+    mov DWORD PTR [rbp-192], 1        # AF_UNIX
+    movabs rax, 0x65732f636f72702f    # "/proc/se"
+    mov [rbp-190], rax
+    movabs rax, 0x00002f64662f666c    # "lf/fd/\0\0"
+    mov [rbp-182], rax
+    mov eax, [r15]
+    lea rsi, [rbp-80]
+    mov ecx, 10
+.Luc_digits:
+    xor edx, edx
+    div rcx
+    add edx, 48
+    mov [rsi], dl
+    add rsi, 1
+    test rax, rax
+    jnz .Luc_digits
+    lea rdi, [rbp-176]
+    lea r11, [rbp-80]
+.Luc_copy_fd:
+    sub rsi, 1
+    movzx eax, BYTE PTR [rsi]
+    mov [rdi], al
+    add rdi, 1
+    cmp rsi, r11
+    jne .Luc_copy_fd
+    mov eax, 47
+    mov [rdi], al
+    add rdi, 1
+    mov rcx, r9
+    mov rsi, r8
+.Luc_copy_name:
+    movzx eax, BYTE PTR [rsi]
+    mov [rdi], al
+    add rsi, 1
+    add rdi, 1
+    sub rcx, 1
+    jnz .Luc_copy_name
+    xor eax, eax
+    mov [rdi], al
+    add rdi, 1
+    lea rax, [rbp-192]
+    sub rdi, rax
+    mov [rbp-40], rdi
+    mov edi, 1                        # AF_UNIX
+    mov esi, 0x80801                  # SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+    xor edx, edx
+    mov eax, 41                       # socket
+    syscall
+    test rax, rax
+    js .Luc_errno
+    mov [rbp-32], rax
+.Luc_connect:
+    mov rdi, [rbp-32]
+    lea rsi, [rbp-192]
+    mov rdx, [rbp-40]
+    mov eax, 42                       # connect
+    syscall
+    cmp rax, -4
+    je .Luc_connect
+    test rax, rax
+    jz .Luc_connected
+    cmp rax, -115                     # EINPROGRESS
+    je .Luc_wait
+    cmp rax, -11                      # EAGAIN
+    jne .Luc_errno
+.Luc_wait:
+    mov eax, [rbp-32]
+    await_fd 16, 4, .Luc_timeout, .Luc_errno
+    mov DWORD PTR [rbp-48], 4
+    mov DWORD PTR [rbp-44], 0
+    mov rdi, [rbp-32]
+    mov esi, 1                        # SOL_SOCKET
+    mov edx, 4                        # SO_ERROR
+    lea r10, [rbp-44]
+    lea r8, [rbp-48]
+    mov eax, 55                       # getsockopt
+    syscall
+    test rax, rax
+    js .Luc_errno
+    mov eax, [rbp-44]
+    test eax, eax
+    jz .Luc_connected
+    neg rax
+    jmp .Luc_errno
+.Luc_connected:
+    mov DWORD PTR [rbp-48], 12        # sizeof(struct ucred)
+    mov rdi, [rbp-32]
+    mov esi, 1                        # SOL_SOCKET
+    mov edx, 17                       # SO_PEERCRED
+    lea r10, [rbp-64]
+    lea r8, [rbp-48]
+    mov eax, 55                       # getsockopt
+    syscall
+    test rax, rax
+    js .Luc_denied
+    mov eax, [rbp-48]
+    cmp eax, 12
+    jne .Luc_denied
+    mov eax, 107                      # geteuid
+    syscall
+    mov ecx, [rbp-60]                 # ucred.uid
+    cmp eax, ecx
+    jne .Luc_denied
+    mov rdi, [rbp-32]
+    mov esi, 1030                     # F_DUPFD_CLOEXEC
+    xor edx, edx
+    mov eax, 72                       # fcntl
+    syscall
+    test rax, rax
+    js .Luc_errno
+    mov r8, 0x100000000
+    mov rcx, [rbp-32]
+    or rcx, r8
+    or rax, r8
+    mov [rbx+8], rcx
+    mov [rbx+16], rax
+    leave
+    finish
+.Luc_denied:
+    mov rax, -13
+    jmp .Luc_errno
+.Luc_timeout:
+    mov rax, -110
+.Luc_errno:
+    mov r8, rax
+    mov rdi, [rbp-32]
+    test rdi, rdi
+    js .Luc_closed
+    mov eax, 3
+    syscall
+.Luc_closed:
+    mov QWORD PTR [rbx], 1
+    cmp r8, -13
+    je .Luc_e_denied
+    cmp r8, -1
+    je .Luc_e_denied
+    cmp r8, -2
+    je .Luc_e_refused
+    cmp r8, -111
+    je .Luc_e_refused
+    cmp r8, -104
+    je .Luc_e_reset
+    cmp r8, -32
+    je .Luc_e_reset
+    cmp r8, -107
+    je .Luc_e_reset
+    cmp r8, -110
+    je .Luc_e_timeout
+    mov QWORD PTR [rbx+8], 7
+    neg r8
+    mov [rbx+16], r8
+    leave
+    finish
+.Luc_e_denied:
+    mov QWORD PTR [rbx+8], 0
+    leave
+    finish
+.Luc_e_refused:
+    mov QWORD PTR [rbx+8], 1
+    leave
+    finish
+.Luc_e_reset:
+    mov QWORD PTR [rbx+8], 4
+    leave
+    finish
+.Luc_e_timeout:
+    mov QWORD PTR [rbx+8], 5
+    leave
+    finish
+
+# unix_shutdown_write(input, output): consumes WriteHalf, performs shutdown(fd, SHUT_WR), closes fd.
+.section .text.unix_shutdown_write,"ax"
+    mov rbx, rsi
+    mov r9, [rdi]
+    mov edi, r9d
+    mov esi, 1                        # SHUT_WR
+    mov eax, 48                       # shutdown
+    syscall
+    mov r8, rax
+    mov edi, r9d
+    mov eax, 3                        # close
+    syscall
+    test r8, r8
+    jz .Lusw_ok
+    mov QWORD PTR [rbx], 1
+    cmp r8, -107
+    je .Lusw_reset
+    cmp r8, -32
+    je .Lusw_reset
+    cmp r8, -104
+    je .Lusw_reset
+    mov QWORD PTR [rbx+8], 7
+    neg r8
+    mov [rbx+16], r8
+    finish
+.Lusw_reset:
+    mov QWORD PTR [rbx+8], 4
+    finish
+.Lusw_ok:
     finish
 
 # The Direct status is a site pointer shifted left eight bits and a cause
