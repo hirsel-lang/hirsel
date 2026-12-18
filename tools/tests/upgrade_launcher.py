@@ -11,6 +11,10 @@ import subprocess
 import sys
 import tarfile
 
+if __name__ == "__main__":
+    sys.path[:0] = [str(Path(__file__).resolve().parents[2]),
+                    str(Path(__file__).resolve().parents[1] / "toolchain-dist" / "fixtures")]
+
 from synthetic_releases import RESOURCE, write_release
 from upgrade_read import snapshot
 from product import installer, inventory_v1, load, minimum_roles
@@ -659,3 +663,206 @@ def native_project_services(directory, launcher, source):
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=10)
+
+
+def generation_law(driver):
+    import fcntl
+    import tempfile
+
+    repo = Path(__file__).resolve().parents[2]
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        root = Path(tmp)
+        home = root / "home"
+        home.mkdir(mode=0o700)
+        environment = dict(os.environ, HIRSEL_HOME=str(home))
+        package = root / "startup"
+        package.mkdir()
+        cli = repo / "compiler/hirsel-cli-args"
+        sources = []
+
+        def unit(path, module):
+            shutil.copyfile(path, package / path.name)
+            sources.append(f'("{path.name}", "{module}")')
+
+        unit(repo / "tools/self-hosting/cli_generation.hirsel", "generation")
+        unit(repo / "tools/self-hosting/cli_generation_laws.hirsel", "main")
+        unit(repo / "tools/self-hosting/cli_version.hirsel", "main")
+        for stem in ("types", "commands", "flags", "tool_flags", "operate_commands", "profile_commands"):
+            unit(cli / f"{stem}.hirsel", "table")
+        for stem in ("parse", "render"):
+            unit(cli / f"{stem}.hirsel", stem)
+        for stem in ("docs_library", "environment_plan"):
+            unit(repo / f"compiler/hirsel-guest-eval/{stem}.hirsel", f"evaluator.{stem}")
+        (package / "hirsel.hcfg").write_text(f"""pkg_v1.Package(
+    name: "local/startup", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+    sources: [{", ".join(sources)}],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    program: Some(Program(module: Some("main"), grants: Some([Dir("."), Stdin, Stdout]))),
+)
+""")
+        program = root / "check"
+        subprocess.run([driver, "build", package, "--backend", "cranelift", "-o", program],
+                       env=environment, check=True)
+
+        target = "x86_64-unknown-linux-gnu"
+        archive = "ab" * 32
+        tag = "v1.2.3-rc.2+001"
+        folder = home / "toolchains" / tag / target / archive
+        folder.mkdir(parents=True)
+        executable = folder / "hirsel"
+        executable.touch()
+        (root / "registration").write_text("runtime-id")
+        state = home / ".install"
+        owner = state / "owner.json"
+        history = state / f"generation-{sha256(tag.encode()).hexdigest()}.json"
+        receipt = folder / "install-receipt.json"
+        lease = state / f"lease-{archive}"
+        files = (owner, history, receipt, lease)
+        identity = "12" * 16
+        records = {
+            owner: dict(v=2, install_id=identity),
+            history: dict(tag=tag, archive=archive, record="34" * 32,
+                          inventory="56" * 32, compiler_leases=True),
+            receipt: dict(v=1, product="hirsel", install_id=identity, method="standalone",
+                          installed_by="hirsel toolchain", version=tag[1:], target=target,
+                          archive_sha256=archive, prefix=str(home),
+                          path=dict(policy="no-modify", status="skipped")),
+        }
+
+        def facts(path):
+            stat = path.lstat()
+            return [int(stat.st_uid == os.geteuid()), stat.st_mode, stat.st_nlink]
+
+        def launch(path, foreign=None, inherit=True):
+            args = [path, target, home, lease.stat().st_ino if inherit and lease.exists() else 0,
+                    *facts(home), *(facts(state) if state.exists() else [0, 0, 0])]
+            for entry in files:
+                if entry.exists():
+                    match, mode, links = facts(entry)
+                    args.extend([entry.lstat().st_ino, 0 if entry == foreign else match, mode, links])
+            return subprocess.Popen([program, *map(str, args)], cwd=root, env=environment,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+        def collect(held):
+            with lease.open("rb") as probe:
+                fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(probe, fcntl.LOCK_UN)
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    assert held
+                else:
+                    assert not held
+
+        def admitted(path, managed):
+            with launch(path) as child:
+                def step(expected, held):
+                    line = child.stdout.readline()
+                    assert line == expected + "\n", (line, expected)
+                    if lease.exists():
+                        collect(held)
+                    child.stdin.write("!")
+                    child.stdin.flush()
+
+                if managed:
+                    step("leased", True)
+                step("ShowVersion", managed)
+                assert [child.stdout.readline() for _ in range(4)] == [
+                    f"hirsel {tag[1:]}\n", "compiler fixture\n", "docs https://hirsel.ai\n",
+                    f"runtime {target} runtime-id\n"]
+                step("dispatch", managed)
+                step("finished", False)
+                assert child.communicate()[0] == "" and child.returncode == 0
+
+        refused = 0
+
+        def refuse(message, path=executable, busy=False, **options):
+            nonlocal refused
+            before = snapshot(home)
+            with launch(path, **options) as child:
+                out, _ = child.communicate()
+                assert child.returncode == 0 and out == message + "\n", (out, message)
+            assert snapshot(home) == before
+            if not busy and lease.exists() and lease.is_file():
+                collect(False)
+            refused += 1
+
+        admitted(executable, False)
+        state.mkdir(mode=0o700)
+        for path, data in records.items():
+            path.write_text(json.dumps(data))
+            path.chmod(0o600)
+        lease.touch(mode=0o400)
+        admitted(root / "dev" / "hirsel", False)
+        admitted(executable, True)
+        with lease.open("rb") as collector:
+            fcntl.flock(collector, fcntl.LOCK_EX)
+            refuse("busy", busy=True)
+
+        invalid_owner = "integrity_failure invalid manager owner record"
+        binding = "integrity_failure installer receipt does not bind this installation, generation and host"
+        mismatch = "integrity_failure physical compiler differs from generation history"
+        refuse(mismatch, folder.with_name("cd" * 32) / "hirsel")
+        refuse("invalid_input", str(executable).replace(tag, "v1.2.3-01"))
+        for path, changes, message in (
+            (owner, dict(v=1), invalid_owner),
+            (owner, dict(install_id="AA" * 16), invalid_owner),
+            (history, dict(tag="v1.2.4"), mismatch),
+            (history, dict(archive="cd" * 32), mismatch),
+            (receipt, dict(install_id="78" * 16), binding),
+            (receipt, dict(version="1.2.2"), binding),
+            (receipt, dict(target="aarch64-unknown-linux-gnu"), binding),
+            (receipt, dict(prefix=str(root)), binding),
+            (receipt, dict(method="external"), binding),
+            (receipt, dict(installed_by="other"), binding),
+            (receipt, dict(archive_sha256="cd" * 32),
+             "integrity_failure generation receipt differs from signed archive"),
+        ):
+            path.write_text(json.dumps(records[path] | changes))
+            refuse(message)
+            path.write_text(json.dumps(records[path]))
+        for path, message in ((owner, invalid_owner), (history, "integrity_failure missing generation history"),
+                              (receipt, "integrity_failure generation has no receipt"),
+                              (lease, "filesystem open generation lease")):
+            saved = path.rename(root / "saved")
+            refuse(message)
+            saved.rename(path)
+        for path in records:
+            invalid = f"unowned_prefix invalid install record {path.name}"
+            original = path.read_text()
+            for corrupt in (original[:-1] + ', "extra": 0}', original[:-1] + ', ' + original[1:],
+                            original.ljust(1048577)):
+                path.write_text(corrupt)
+                refuse(invalid)
+            path.write_text(original)
+            path.chmod(0o666)
+            refuse(invalid)
+            path.chmod(0o600)
+        for path, label in ((home, "manager home"), (state, ".install"), (lease, "generation lease")):
+            mode = path.stat().st_mode
+            path.chmod(mode | 0o020)
+            refuse(f"unowned_prefix {label} has an unexpected owner or is group/world writable")
+            path.chmod(mode)
+        refuse("filesystem inherit compiler generation lease", inherit=False)
+        refuse("unowned_prefix generation lease has an unexpected owner or is group/world writable",
+               foreign=lease)
+        refuse(f"unowned_prefix invalid install record {receipt.name}", foreign=receipt)
+        alias = root / "alias"
+        alias.hardlink_to(lease)
+        refuse("integrity_failure invalid generation lease file")
+        alias.unlink()
+        lease.chmod(0o600)
+        lease.write_bytes(b"x")
+        refuse("integrity_failure invalid generation lease file")
+        lease.write_bytes(b"")
+        for path in (lease, receipt):
+            saved = path.rename(path.with_suffix(".saved"))
+            path.symlink_to(saved.name)
+            refuse("filesystem open generation lease" if path == lease else "filesystem open install record")
+            saved.replace(path)
+        admitted(executable, True)
+        print(f"generation admission passed, 2 unmanaged, 2 managed, {refused} refusals")
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--generation"]:
+    generation_law(sys.argv[2])
