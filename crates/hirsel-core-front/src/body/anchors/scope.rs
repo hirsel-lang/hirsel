@@ -54,6 +54,17 @@ impl Cx<'_, '_, '_> {
             return 0;
         }
         let subject = self.anchor_argument(args[0]);
+        if let Some((_, at)) = self.anchors.place.filter(|(node, _)| *node == args[0]) {
+            let mut roots = std::mem::take(&mut self.anchors.left);
+            roots.clear();
+            self.anchors.collect(subject, &mut roots);
+            let whole =
+                matches!(roots[..], [Root::Place(p, _)] if p.slot == at.place.slot && p.len == 0);
+            self.anchors.left = roots;
+            if whole {
+                return self.storage_root(at.place, false);
+            }
+        }
         let case = u32::from(path.0.modules == ["option"]);
         self.anchors.project(subject, Component::Case(case, 0))
     }
