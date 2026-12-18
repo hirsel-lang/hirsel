@@ -1,0 +1,259 @@
+"""Live checked-CLI coverage for `check` and `build` JSON envelopes and Unicode LANG-11 diagnostics.
+
+Covers both `--json` flag positions, real compiler workspace checking, workspace-root and
+`--workspace --json` refusals, clean and refused package builds without partial output,
+structured primary/secondary sites, declared/required types, explain refs, next actions,
+and tab-expanded Unicode source excerpts.
+"""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+HIRSEL = ROOT / "tools/hirsel"
+
+ENVELOPE_KEYS = frozenset((
+    "v", "command", "contract", "exit", "exit_class", "outcome", "result", "diagnostics", "error", "next",
+))
+FORBIDDEN_RESULT_KEYS = frozenset(("diagnostics", "incomplete", "resources", "stopped", "warnings"))
+VALID_DIAG_KINDS = frozenset(("refusal", "gap", "resource", "runtime", "authority", "input", "transport", "internal"))
+VALID_CODES = frozenset(("check_refused", "build_refused", "invalid_input", "internal"))
+
+PACKAGE_MANIFEST = (
+    'pkg_v1.Package(\n'
+    '    name: "local/demo",\n'
+    '    version: "1.0.0",\n'
+    '    min_hirsel: "0.6.0",\n'
+    '    charge: ChargeV1,\n'
+    '    sources: [("main.hirsel", "main")],\n'
+    '    dependencies: [],\n'
+    '    program: Some(Program(module: Some("main"), grants: Some([]))),\n'
+    ')\n'
+)
+
+PACKAGE_LOCK = (
+    '// hirsel.lock: written by hirsel; do not edit.\n'
+    'pkg_v1.Lock(\n'
+    '    packages: [\n'
+    '        ("local/demo@1", LockRow(\n'
+    '            kind: Member(\n'
+    '                version: "1.0.0",\n'
+    '                dir: ".",\n'
+    '            ),\n'
+    '            edges: [],\n'
+    '        )),\n'
+    '    ],\n'
+    ')\n'
+)
+
+
+def _run(args, cwd):
+    r = subprocess.run([str(HIRSEL), *args], cwd=cwd, stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=240)
+    return r.returncode, r.stdout, r.stderr
+
+
+def assert_envelope(doc, *, command, contract, exit_code):
+    assert isinstance(doc, dict) and set(doc.keys()) == ENVELOPE_KEYS, doc
+    assert doc["v"] == 2 and doc["command"] == command and doc["contract"] == contract, doc
+    assert doc["exit"] == exit_code, doc
+    assert isinstance(doc["outcome"], dict) and set(doc["outcome"].keys()) == {"kind", "effect"}, doc["outcome"]
+    assert isinstance(doc["diagnostics"], list) and isinstance(doc["next"], list), doc
+    if isinstance(doc["result"], dict):
+        assert not (FORBIDDEN_RESULT_KEYS & set(doc["result"].keys())), doc["result"]
+    if exit_code == 0:
+        assert doc["exit_class"] == "ok" and doc["error"] is None, doc
+        assert all(d.get("severity") != "error" for d in doc["diagnostics"]), doc["diagnostics"]
+    else:
+        assert doc["exit_class"] != "ok" and isinstance(doc["error"], dict), doc
+        err = doc["error"]
+        assert err["code"] in VALID_CODES and err["exit_class"] == doc["exit_class"], err
+        assert isinstance(err["message"], str) and err["message"], err
+        assert err["retry"] == {"kind": "none"}, err
+        assert len(doc["diagnostics"]) >= 1, doc
+        assert any(d.get("severity") == "error" for d in doc["diagnostics"]), doc["diagnostics"]
+        for d in doc["diagnostics"]:
+            assert d["kind"] in VALID_DIAG_KINDS and d["code"] in VALID_CODES, d
+            assert isinstance(d["message"], str) and d["message"], d
+
+
+def _write_pkg(directory: Path, source: str) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "hirsel.hcfg").write_text(PACKAGE_MANIFEST)
+    (directory / "hirsel.lock").write_text(PACKAGE_LOCK)
+    (directory / "main.hirsel").write_text(source)
+
+
+def verify_compiler_workspace(member: str = "hirsel-source") -> None:
+    compiler = ROOT / "compiler"
+    for args in (["check", member, "--json"], ["--json", "check", member]):
+        rc, out, err = _run(args, compiler)
+        assert rc == 0 and err == "", (args, rc, out[:300], err[:300])
+        doc = json.loads(out)
+        assert_envelope(doc, command="check", contract="read", exit_code=0)
+        assert doc["outcome"] == {"kind": "Observed", "effect": "none"}, doc
+        assert doc["diagnostics"] == [] and doc["next"] == [], doc
+        res = doc["result"]
+        assert res["accepted"] is True and res["files"] > 0 and res["checked_definitions"] > 0, res
+        if member == "hirsel-cli-args":
+            assert res["files"] == 133 and res["checked_definitions"] >= 4500, res
+        assert len(res["root"]) == 64 and res["source_bytes"] > 0 and res["native"] is None, res
+
+    for args, cmd, contract in (
+        (["check", "--json"], "check", "read"),
+        (["--json", "check"], "check", "read"),
+        (["check", ".", "--json"], "check", "read"),
+        (["build", "--json"], "build", "execute"),
+        (["--json", "build", "."], "build", "execute"),
+    ):
+        rc, out, err = _run(args, compiler)
+        assert rc == 2 and err == "", (args, rc, out[:300], err[:300])
+        doc = json.loads(out)
+        assert_envelope(doc, command=cmd, contract=contract, exit_code=2)
+        assert doc["exit_class"] == "invalid" and doc["outcome"] == {"kind": "Invalid", "effect": "none"}, doc
+        assert doc["error"]["code"] == "invalid_input" and doc["error"]["field"] == "package", doc
+        assert doc["result"]["manifest"] == "./hirsel.hcfg" and member in doc["result"]["members"], doc["result"]
+
+    for args in (["check", "--workspace", "--json"], ["--json", "check", "--workspace"]):
+        rc, out, err = _run(args, compiler)
+        assert rc == 2 and err == "", (args, rc, out[:300], err[:300])
+        doc = json.loads(out)
+        assert_envelope(doc, command="check", contract="read", exit_code=2)
+        assert doc["error"]["code"] == "invalid_input" and doc["error"]["field"] == "arguments", doc
+        assert doc["error"]["message"] == "--workspace accepts --json only with test", doc["error"]
+        assert doc["result"] is None, doc
+
+
+def verify_acceptance_cases() -> None:
+    with tempfile.TemporaryDirectory(prefix="check-build-json-") as tmp:
+        root = Path(tmp)
+
+        # Case 1: unreached ill-typed definition refused identically by check and build (no output written).
+        bad = root / "bad"
+        _write_pkg(bad, "pub fn main() -> Result[(), Exit] { Ok(()) }\npub fn f() -> u64 { true }\n")
+        for action, contract, code, variants in (
+            ("check", "read", "check_refused", (["check", ".", "--json"], ["--json", "check", "."], ["check", "--json"])),
+            ("build", "execute", "build_refused", (["build", ".", "--json"], ["--json", "build", "."], ["build", ".", "-o", "out_bin", "--json"])),
+        ):
+            for args in variants:
+                rc, out, err = _run(args, bad)
+                assert rc == 1 and err == "", (args, rc, out, err)
+                assert not (bad / "out_bin").exists() and not (bad / "program").exists()
+                doc = json.loads(out)
+                assert_envelope(doc, command=action, contract=contract, exit_code=1)
+                assert doc["error"]["code"] == code, doc
+                assert doc["result"]["accepted"] is False and doc["result"]["native"] is None, doc["result"]
+                assert len(doc["diagnostics"]) == 1, doc["diagnostics"]
+                ref = doc["diagnostics"][0]
+                assert ref["kind"] == "refusal" and ref["rule"] == "LANG-11", ref
+                assert ref["explain"]["command"] == "hirsel explain LANG-11 --shape 'bool | u64'", ref["explain"]
+                spec_url = ref["explain"]["spec_url"]
+                assert spec_url.startswith("https://github.com/hirsel-lang/hirsel/blob/"), spec_url
+                assert spec_url.endswith("/docs/spec/language.md#lang-11-typing-is-local"), spec_url
+                assert doc["next"] == [{
+                    "kind": "explain",
+                    "rule": "LANG-11",
+                    "argv": ["hirsel", "explain", "LANG-11", "--shape", "bool | u64"],
+                }], doc["next"]
+                assert (ref["primary"]["line"], ref["primary"]["column"]) == (2, 21), ref["primary"]
+                assert ref["declared"] == "bool" and ref["required"] == "u64", ref
+
+        # Clean package check and build in both JSON positions, plus output write refusal.
+        clean = root / "clean"
+        _write_pkg(clean, "pub fn main() -> Result[(), Exit] { Ok(()) }\n")
+        for args in (["check", ".", "--json"], ["--json", "check", "."]):
+            rc, out, err = _run(args, clean)
+            assert rc == 0 and err == "", (args, rc, out, err)
+            doc = json.loads(out)
+            assert_envelope(doc, command="check", contract="read", exit_code=0)
+            assert doc["result"]["accepted"] is True and doc["next"] == [], doc
+
+        for args, exe_name in ((["build", ".", "-o", "app1", "--json"], "app1"),
+                               (["--json", "build", ".", "-o", "app2"], "app2")):
+            rc, out, err = _run(args, clean)
+            assert rc == 0 and err == "", (args, rc, out, err)
+            doc = json.loads(out)
+            assert_envelope(doc, command="build", contract="execute", exit_code=0)
+            assert doc["outcome"] == {"kind": "Built", "effect": "committed"}, doc
+            native = doc["result"]["native"]
+            assert doc["result"]["accepted"] is True and native["executable"] == exe_name, doc["result"]
+            assert len(native["identity"]) == 64 and native["linked"] is True, native
+            assert native["observation_mode"] is False and native["debug_lines"] is False, native
+            assert subprocess.run([str(clean / exe_name)], cwd=clean, env={}).returncode == 0
+
+        rc, out, err = _run(["build", ".", "-o", "../escape", "--json"], clean)
+        assert rc == 1 and err == "" and not (root / "escape").exists(), (rc, out, err)
+        doc = json.loads(out)
+        assert_envelope(doc, command="build", contract="execute", exit_code=1)
+        assert doc["error"]["code"] == "build_refused" and doc["result"] is None, doc
+
+        for args, cmd, contract in (
+            (["check", "..", "--json"], "check", "read"),
+            (["--json", "build", "../app"], "build", "execute"),
+        ):
+            rc, out, err = _run(args, clean)
+            assert rc == 1 and err == "", (args, rc, out, err)
+            doc = json.loads(out)
+            assert_envelope(doc, command=cmd, contract=contract, exit_code=1)
+            assert doc["error"]["code"] == "invalid_input" and doc["error"]["field"] == "package", doc
+
+        # Syntax error preserves structured primary site.
+        syntax = root / "syntax"
+        _write_pkg(syntax, "pub fn main() -> Result[(), Exit] {\n    let x =\n}\n")
+        rc, out, err = _run(["check", ".", "--json"], syntax)
+        assert rc == 1 and err == "", (rc, out, err)
+        doc = json.loads(out)
+        assert_envelope(doc, command="check", contract="read", exit_code=1)
+        assert doc["error"]["code"] == "check_refused" and doc["diagnostics"][0]["primary"]["line"] >= 2, doc
+
+        # Case 2: Unicode tab-expanded terminal excerpt + JSON causal declared_here secondary.
+        uni = root / "uni"
+        _write_pkg(
+            uni,
+            'fn port(value: u16) -> u16 { value }\n'
+            'fn wrong() -> u16 {\n'
+            '\tlet _ = "é"; port(true)\n'
+            '}\n'
+            'pub fn main() -> Result[(), Exit] { Ok(()) }\n',
+        )
+        rc, out, err = _run(["check", "."], uni)
+        assert rc == 1 and out == "", (rc, out, err)
+        assert '3 |     let _ = "é"; port(true)' in err, err
+        assert f"    | {' ' * 22}^~~~" in err, err
+        assert "declared here:" in err, err
+        assert "1 | fn port(value: u16) -> u16 { value }" in err, err
+        assert "  declared: bool\n  required: u16" in err, err
+
+        for args, cmd, contract, code in (
+            (["check", ".", "--json"], "check", "read", "check_refused"),
+            (["--json", "check", "."], "check", "read", "check_refused"),
+            (["build", ".", "-o", "nope", "--json"], "build", "execute", "build_refused"),
+        ):
+            rc, out, err = _run(args, uni)
+            assert rc == 1 and err == "" and not (uni / "nope").exists(), (args, rc, out, err)
+            doc = json.loads(out)
+            assert_envelope(doc, command=cmd, contract=contract, exit_code=1)
+            assert doc["error"]["code"] == code, doc
+            found = [d for d in doc["diagnostics"] if d.get("rule") == "LANG-11"]
+            assert len(found) == 1, doc["diagnostics"]
+            diag = found[0]
+            assert diag["primary"]["line"] == 3, diag
+            assert diag["secondary"][0]["role"] == "declared_here", diag
+            assert diag["secondary"][0]["site"]["line"] == 1, diag
+            assert diag["declared"] == "bool" and diag["required"] == "u16", diag
+            assert "shape" not in diag["explain"], diag["explain"]
+            assert doc["next"] == [{"kind": "explain", "rule": "LANG-11", "argv": ["hirsel", "explain", "LANG-11"]}], doc["next"]
+
+
+def verify_all(workspace_member: str = "hirsel-source") -> None:
+    verify_compiler_workspace(workspace_member)
+    verify_acceptance_cases()
+
+
+if __name__ == "__main__":
+    verify_all(sys.argv[1] if len(sys.argv) > 1 else "hirsel-cli-args")
+    print("check_build_json_laws passed")

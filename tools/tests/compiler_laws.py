@@ -197,6 +197,10 @@ def main(argv=None):
             ensure_native_entry()
         for member in args.members:
             problems += run_native(member)
+        if not problems and args.members == list(DEFAULT_MEMBERS):
+            import check_build_json_laws
+            check_build_json_laws.verify_all("hirsel-source")
+            print('check/build --json and Unicode LANG-11 consumer laws passed')
     for problem in problems:
         print(problem, file=sys.stderr)
     return 1 if problems else 0

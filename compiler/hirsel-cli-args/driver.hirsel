@@ -8,7 +8,7 @@ type Planned {
     standard: bool
 }
 
-type Goal = Check | Build(String) | Workspace | Listing(List[String], bool) | Tested(List[String], bool) | Main(List[String])
+type Goal = Check(bool) | Build(String, bool) | Workspace(bool) | Listing(List[String], bool) | Tested(List[String], bool) | Main(List[String])
 
 pub type Launched = Entry(List[String]) | Selected(List[String], bool)
 
@@ -21,7 +21,9 @@ pub type Handoff {
 pub type Emission {
     path: String,
     image: Bytes,
-    notes: String
+    notes: String,
+    json: bool,
+    counts: Option[driver_call.Counts]
 }
 
 pub type Served = Shown(render.Output) | Handed(Handoff) | Emitted(Emission)
@@ -190,25 +192,43 @@ fn member(request: parse.Request) -> Option[String] {
 
 fn goal(commands: List[table.Command], request: parse.Request) -> Option[Goal] {
     let name = view commands[request.command].name
-    if name == "check" && list.is_empty(request.options) { return Some(Check) }
-    if name == "check" && list.len(request.options) == 1
-        && commands[request.command].options[request.options[0].option].names[0] == "--workspace" {
-        return Some(Workspace)
-    }
     if name == "run" {
         if !list.is_empty(request.options) { return None }
         return Some(Main(clone(request.arguments)))
     }
     if !list.is_empty(request.arguments) { return None }
+    if name == "check" {
+        let mut json = false
+        let mut ws = false
+        for option in request.options {
+            let flag = view commands[request.command].options[option.option].names[0]
+            if flag == "--json" {
+                json = true
+            } else if flag == "--workspace" {
+                ws = true
+            } else {
+                return None
+            }
+        }
+        if ws { return Some(Workspace(json)) }
+        return Some(Check(json))
+    }
     if name == "test" { return listing(commands, request) }
     if name != "build" { return None }
     let mut output = "program"
+    let mut json = false
     for option in request.options {
-        if commands[request.command].options[option.option].names[0] != "-o" { return None }
-        let Some(path) = option.value else { return None }
-        output = clone(path)
+        let flag = view commands[request.command].options[option.option].names[0]
+        if flag == "--json" {
+            json = true
+        } else if flag == "-o" {
+            let Some(path) = option.value else { return None }
+            output = clone(path)
+        } else {
+            return None
+        }
     }
-    Some(Build(take output))
+    Some(Build(take output, json))
 }
 
 fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal] {
@@ -238,6 +258,225 @@ fn json_quoted(value: String) -> String {
     let mut out = string.new()
     schema.quote(mut out, value)
     take out
+}
+
+fn push_site(mut out: String, s: driver_call.Site) {
+    string.push(mut out, "{\"module\":")
+    schema.quote(mut out, s.module)
+    string.push(mut out, ",\"span\":{\"start\":\(s.start),\"end\":\(s.end)},\"line\":\(s.line),\"column\":\(s.column),\"end_line\":\(s.end_line),\"end_column\":\(s.end_column),\"line_text\":")
+    schema.quote(mut out, s.line_text)
+    string.push(mut out, "}")
+}
+
+fn push_explain_ref(mut out: String, ex: diag.ExplainRef) {
+    string.push(mut out, "{\"command\":")
+    schema.quote(mut out, ex.command)
+    if let Some(s) = view ex.shape {
+        string.push(mut out, ",\"shape\":")
+        schema.quote(mut out, s)
+    }
+    string.push(mut out, ",\"spec_url\":")
+    schema.quote(mut out, ex.spec_url)
+    string.push(mut out, ",\"statement\":")
+    schema.quote(mut out, ex.statement)
+    string.push(mut out, "}")
+}
+
+fn shape_for(d: driver_call.Diagnostic) -> Option[String] {
+    if !list.is_empty(d.secondary) { return None }
+    match (view d.declared, view d.required) {
+        (Some(a), Some(b)) => Some("\(a) | \(b)"),
+        (Some(a), None) => Some(clone(a)),
+        (None, Some(b)) => Some(clone(b)),
+        (None, None) => None,
+    }
+}
+
+fn counts_result_json(c: driver_call.Counts, accepted: bool, native_json: String) -> String {
+    let acc = if accepted { "true" } else { "false" }
+    "{\"accepted\":\(acc),\"checked_definitions\":\(c.checked_definitions),\"files\":\(c.files),\"image\":null,\"native\":\(native_json),\"reachable\":null,\"rechecked\":0,\"root\":\(json_quoted(c.root)),\"source_bytes\":\(c.source_bytes)}"
+}
+
+fn json_check_ok(c: driver_call.Counts) -> render.Output {
+    let result = counts_result_json(c, true, "null")
+    render.Output(
+        status: 0,
+        out: "{\"v\":2,\"command\":\"check\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+        err: "",
+    )
+}
+
+pub fn json_build_ok(path: String, image: Bytes, c: driver_call.Counts) -> render.Output {
+    let identity = hex(std.sha256.hash(image))
+    let native = "{\"executable\":\(json_quoted(path)),\"identity\":\(json_quoted(identity)),\"linked\":true,\"observation_mode\":false,\"debug_lines\":false}"
+    let result = counts_result_json(c, true, native)
+    render.Output(
+        status: 0,
+        out: "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Built\",\"effect\":\"committed\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn json_simple_refusal(
+    command: String,
+    contract: String,
+    status: u8,
+    exit_class: String,
+    outcome_kind: String,
+    code: String,
+    diag_kind: String,
+    result_json: String,
+    field: Option[String],
+    message: String,
+) -> render.Output {
+    let msg = json_quoted(if string.is_empty(message) { "\(command) failed" } else { clone(message) })
+    let field_part = match view field {
+        Some(f) => ",\"field\":\(json_quoted(f))",
+        None => "",
+    }
+    let out = "{\"v\":2,\"command\":\"\(command)\",\"contract\":\"\(contract)\",\"exit\":\(status),\"exit_class\":\"\(exit_class)\",\"outcome\":{\"kind\":\"\(outcome_kind)\",\"effect\":\"none\"},\"result\":\(result_json),\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"\(diag_kind)\",\"code\":\"\(code)\",\"message\":\(msg)\(field_part)}],\"error\":{\"code\":\"\(code)\",\"exit_class\":\"\(exit_class)\",\"message\":\(msg),\"retry\":{\"kind\":\"none\"}\(field_part)},\"next\":[]}\n"
+    render.Output(status: status, out: take out, err: "")
+}
+
+pub fn json_build_write_refused(path: String) -> render.Output {
+    json_simple_refusal("build", "execute", 1, "negative", "Refused", "build_refused", "refusal", "null", None, "cannot write \(path)")
+}
+
+fn strip_cli_prefix(raw: String) -> String {
+    let trimmed = string.trim(raw)
+    if string.starts_with(trimmed, "hirsel: ") {
+        return clone(string.slice(trimmed, 8, string.byte_len(trimmed)))
+    }
+    clone(trimmed)
+}
+
+fn json_from_output(command: String, contract: String, output: render.Output) -> render.Output {
+    let message = strip_cli_prefix(output.err)
+    if output.status == 1 {
+        let code = if command == "build" { "build_refused" } else { "check_refused" }
+        return json_simple_refusal(command, contract, 1, "negative", "Refused", code, "refusal", "null", None, message)
+    }
+    json_simple_refusal(command, contract, output.status, "forwarded", "Refused", "internal", "internal", "null", None, message)
+}
+
+fn json_workspace_root_refusal(command: String, contract: String, names: List[String]) -> render.Output {
+    let mut members_json = "["
+    let mut listed = string.new()
+    for i in 0u64 .. list.len(names) {
+        if i > 0 {
+            string.push(mut members_json, ",")
+            string.push(mut listed, ", ")
+        }
+        let q = json_quoted(names[i])
+        string.push(mut members_json, q)
+        string.push(mut listed, q)
+    }
+    string.push(mut members_json, "]")
+    let result = "{\"manifest\":\"./hirsel.hcfg\",\"members\":\(members_json),\"omitted\":0}"
+    let message = "./hirsel.hcfg is a workspace root, not a package; name a member directory. Declared members: \(listed)"
+    json_simple_refusal(command, contract, 2, "invalid", "Invalid", "invalid_input", "input", result, Some("package"), message)
+}
+
+fn has_next_entry(seen: List[(String, Option[String])], rule: String, shape: Option[String]) -> bool {
+    for row in seen {
+        if row.0 == rule && row.1 == shape { return true }
+    }
+    false
+}
+
+fn json_compiler_refusal(
+    command: String,
+    contract: String,
+    code: String,
+    counts: driver_call.Counts,
+    diags: List[driver_call.Diagnostic],
+) -> render.Output {
+    if list.is_empty(diags) {
+        return json_simple_refusal(command, contract, 1, "negative", "Refused", code, "refusal", "null", None, "the package has diagnostics")
+    }
+    let rs = diag.decode_rules(diag_data.rules_text())
+    let mut diag_json = "["
+    let mut next_json = "["
+    let mut seen_next: List[(String, Option[String])] = list.new()
+    let mut next_count = 0u64
+    let mut structured = false
+    for i in 0u64 .. list.len(diags) {
+        if i > 0 { string.push(mut diag_json, ",") }
+        let d = view diags[i]
+        if option.is_some(d.primary) || option.is_some(d.rule) { structured = true }
+        string.push(mut diag_json, "{\"severity\":\"error\",\"kind\":")
+        schema.quote(mut diag_json, d.kind)
+        string.push(mut diag_json, ",\"code\":\"\(code)\"")
+        if let Some(rule) = view d.rule {
+            string.push(mut diag_json, ",\"rule\":")
+            schema.quote(mut diag_json, rule)
+            let shape = shape_for(d)
+            if let Some(ex) = diag.explain_ref(rs.rules, rs.call_rules, rule, shape, "main") {
+                string.push(mut diag_json, ",\"explain\":")
+                push_explain_ref(mut diag_json, ex)
+                if !has_next_entry(seen_next, rule, ex.shape) {
+                    if next_count > 0 { string.push(mut next_json, ",") }
+                    next_count += 1
+                    string.push(mut next_json, "{\"kind\":\"explain\",\"rule\":")
+                    schema.quote(mut next_json, rule)
+                    string.push(mut next_json, ",\"argv\":[\"hirsel\",\"explain\",")
+                    schema.quote(mut next_json, rule)
+                    if let Some(s) = view ex.shape {
+                        string.push(mut next_json, ",\"--shape\",")
+                        schema.quote(mut next_json, s)
+                    }
+                    string.push(mut next_json, "]}")
+                    list.push(mut seen_next, (clone(rule), clone(ex.shape)))
+                }
+            }
+        }
+        string.push(mut diag_json, ",\"message\":")
+        schema.quote(mut diag_json, if string.is_empty(d.message) { "the package has diagnostics" } else { clone(d.message) })
+        if let Some(p) = view d.primary {
+            string.push(mut diag_json, ",\"primary\":")
+            push_site(mut diag_json, p)
+        }
+        if !list.is_empty(d.secondary) {
+            string.push(mut diag_json, ",\"secondary\":[")
+            for j in 0u64 .. list.len(d.secondary) {
+                if j > 0 { string.push(mut diag_json, ",") }
+                let s = view d.secondary[j]
+                string.push(mut diag_json, "{\"site\":")
+                push_site(mut diag_json, s.site)
+                string.push(mut diag_json, ",\"role\":")
+                schema.quote(mut diag_json, s.role)
+                if !string.is_empty(s.label) {
+                    string.push(mut diag_json, ",\"label\":")
+                    schema.quote(mut diag_json, s.label)
+                }
+                string.push(mut diag_json, "}")
+            }
+            string.push(mut diag_json, "]")
+        }
+        if let Some(dec) = view d.declared {
+            string.push(mut diag_json, ",\"declared\":")
+            schema.quote(mut diag_json, dec)
+        }
+        if let Some(req) = view d.required {
+            string.push(mut diag_json, ",\"required\":")
+            schema.quote(mut diag_json, req)
+        }
+        string.push(mut diag_json, "}")
+    }
+    string.push(mut diag_json, "]")
+    string.push(mut next_json, "]")
+    let result_json = if counts.files > 0 || structured {
+        counts_result_json(counts, false, "null")
+    } else {
+        "null"
+    }
+    let err_msg = if structured || list.len(diags) != 1 || string.is_empty(diags[0].message) {
+        "the package has diagnostics"
+    } else {
+        clone(diags[0].message)
+    }
+    let out = "{\"v\":2,\"command\":\"\(command)\",\"contract\":\"\(contract)\",\"exit\":1,\"exit_class\":\"negative\",\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":\(result_json),\"diagnostics\":\(diag_json),\"error\":{\"code\":\"\(code)\",\"exit_class\":\"negative\",\"message\":\(json_quoted(err_msg)),\"retry\":{\"kind\":\"none\"}},\"next\":\(next_json)}\n"
+    render.Output(status: 1, out: take out, err: "")
 }
 
 fn json_test_list(selected: List[String]) -> render.Output {
@@ -297,25 +536,49 @@ fn compile(d: Dir, t: Dir, e: driver_call.Backend, name: String, goal: Goal) -> 
         Listing(_, json) | Tested(_, json) => json,
         _ => false,
     }
+    let pkg_json = match goal {
+        Check(json) | Build(_, json) => json,
+        _ => false,
+    }
+    let pkg_cmd = match goal {
+        Build(_, _) => "build",
+        _ => "check",
+    }
+    let pkg_contract = match goal {
+        Build(_, _) => "execute",
+        _ => "read",
+    }
     let test_contract = match goal {
         Listing(_, _) => "read",
         _ => "execute",
     }
     let planned = match plan(d, e, name, tests) {
         Ok(take p) => take p,
-        Error(take o) => return Shown(if test_json { json_test_from_output(take o, test_contract) } else { take o }),
+        Error(take o) => return Shown(if test_json {
+            json_test_from_output(take o, test_contract)
+        } else if pkg_json {
+            json_from_output(pkg_cmd, pkg_contract, take o)
+        } else {
+            take o
+        }),
     }
     if let Main(arguments) = goal {
         return Handed(Handoff(member: clone(name), capture: clone(planned.capture), launched: Entry(clone(arguments))))
     }
     let library = match standard(t, planned.standard) {
         Ok(take s) => take s,
-        Error(take o) => return Shown(if test_json { json_test_from_output(take o, test_contract) } else { take o }),
+        Error(take o) => return Shown(if test_json {
+            json_test_from_output(take o, test_contract)
+        } else if pkg_json {
+            json_from_output(pkg_cmd, pkg_contract, take o)
+        } else {
+            take o
+        }),
     }
     let mut words: List[String] = list.new()
     let mut data: Bytes = list.new()
     let mode = match goal {
-        Build(_) => "standalone",
+        Build(_, _) => "standalone",
         Listing(_, _) | Tested(_, _) => "test",
         _ => "check",
     }
@@ -335,14 +598,14 @@ fn compile(d: Dir, t: Dir, e: driver_call.Backend, name: String, goal: Goal) -> 
         },
         _ => (),
     }
-    if let Build(_) = goal {
+    if let Build(_, _) = goal {
         let shell = match toolchain(t, "shell") {
             Ok(take b) => take b,
-            Error(take o) => return Shown(take o),
+            Error(take o) => return Shown(if pkg_json { json_from_output("build", "execute", take o) } else { take o }),
         }
         let descriptor = match digest(t, "descriptor") {
             Ok(take s) => take s,
-            Error(take o) => return Shown(take o),
+            Error(take o) => return Shown(if pkg_json { json_from_output("build", "execute", take o) } else { take o }),
         }
         list.push(mut words, "--shell")
         list.push(mut words, "\(list.len(shell))")
@@ -352,6 +615,26 @@ fn compile(d: Dir, t: Dir, e: driver_call.Backend, name: String, goal: Goal) -> 
     }
     if let Some(s) = library { list.append(mut data, s.data) }
     list.append(mut data, planned.capture)
+    if pkg_json {
+        let code = if pkg_cmd == "build" { "build_refused" } else { "check_refused" }
+        return match driver_call.inspect_package(e, words, data) {
+            driver_call.Accepted(take counts, take image) => match goal {
+                Build(path, _) => {
+                    if list.is_empty(image) {
+                        Shown(json_simple_refusal("build", "execute", 70, "forwarded", "Refused", "internal", "internal", "null", None, "the development driver built no executable"))
+                    } else {
+                        Emitted(Emission(path: clone(path), image: take image, notes: "", json: true, counts: Some(take counts)))
+                    }
+                },
+                _ => Shown(json_check_ok(take counts)),
+            },
+            driver_call.Refused(take counts, take diags) => Shown(json_compiler_refusal(pkg_cmd, pkg_contract, code, take counts, take diags)),
+            driver_call.Failed(status, take why) => {
+                let out = refused(driver_call.Answer(status: status, out: b"", err: string.into_bytes("\(why)\n")))
+                Shown(json_from_output(pkg_cmd, pkg_contract, take out))
+            },
+        }
+    }
     let answer = match driver_call.call(e, words, data) {
         Ok(take a) => take a,
         Error(take o) => return Shown(if test_json { json_test_from_output(take o, test_contract) } else { take o }),
@@ -374,9 +657,9 @@ fn compile(d: Dir, t: Dir, e: driver_call.Backend, name: String, goal: Goal) -> 
     }
     let driver_call.Answer(status: _, out: take out, err: take err) = take answer
     match goal {
-        Build(path) => {
+        Build(path, _) => {
             if list.is_empty(out) { return Shown(failed("the development driver built no executable")) }
-            Emitted(Emission(path: clone(path), image: take out, notes: text(take err)))
+            Emitted(Emission(path: clone(path), image: take out, notes: text(take err), json: false, counts: None))
         },
         Listing(_, true) => Shown(json_test_list(names(out))),
         Tested(_, json) => {
@@ -430,7 +713,7 @@ fn workspace(d: Dir, t: Dir, e: driver_call.Backend) -> render.Output waits {
         Error(take o) => return take o,
     }
     if list.is_empty(names) {
-        return match compile(d, t, e, ".", Check) {
+        return match compile(d, t, e, ".", Check(false)) {
             Shown(take o) => take o,
             _ => failed("checking . handed off a launch"),
         }
@@ -440,7 +723,7 @@ fn workspace(d: Dir, t: Dir, e: driver_call.Backend) -> render.Output waits {
     let mut err = string.new()
     for name in names {
         string.push(mut out, "== \(name)\n")
-        let one = match compile(d, t, e, clone(name), Check) {
+        let one = match compile(d, t, e, clone(name), Check(false)) {
             Shown(take o) => take o,
             _ => failed("checking \(name) handed off a launch"),
         }
@@ -452,9 +735,16 @@ fn workspace(d: Dir, t: Dir, e: driver_call.Backend) -> render.Output waits {
 }
 
 pub fn save(d: Dir, take emission: Emission) -> render.Output waits {
-    let Emission(path: take path, image: take image, notes: take notes) = take emission
+    let Emission(path: take path, image: take image, notes: take notes, json: json, counts: take counts) = take emission
     if let Error(_) = std.file.write(d, clone(path), image) {
+        if json { return json_build_write_refused(take path) }
         return render.Output(status: 1, out: "", err: "hirsel: cannot write \(path)\n")
+    }
+    if json {
+        return match take counts {
+            Some(take c) => json_build_ok(take path, image, take c),
+            None => json_build_write_refused(take path),
+        }
     }
     render.Output(status: 0, out: "", err: take notes)
 }
@@ -466,24 +756,50 @@ pub fn serve(d: Dir, t: Dir, e: driver_call.Backend, commands: List[table.Comman
         if escapes(given) {
             let message = "package path \(given) escapes the workspace"
             match chosen {
+                Check(true) | Workspace(true) => return Shown(json_simple_refusal("check", "read", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
+                Build(_, true) => return Shown(json_simple_refusal("build", "execute", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
                 Listing(_, true) => return Shown(json_test_refusal(1, "read", "negative", "Refused", "invalid_input", "input", "null", message)),
                 Tested(_, true) => return Shown(json_test_refusal(1, "execute", "negative", "Refused", "invalid_input", "input", "null", message)),
                 _ => return Shown(render.Output(status: 1, out: "", err: "hirsel: \(message)\n")),
             }
         }
     }
+    let root_given = match request.positional {
+        None => true,
+        Some(given) => is_root(given),
+    }
+    if let Workspace(true) = chosen {
+        if !root_given { return Shown(render.unserved(name)) }
+        return Shown(json_simple_refusal("check", "read", 2, "invalid", "Invalid", "invalid_input", "input", "null", Some("arguments"), "--workspace accepts --json only with test"))
+    }
+    if root_given {
+        match chosen {
+            Check(true) => {
+                let names = match members(d, e) {
+                    Ok(take n) => take n,
+                    Error(take o) => return Shown(json_from_output("check", "read", take o)),
+                }
+                if list.is_empty(names) { return compile(d, t, e, ".", Check(true)) }
+                return Shown(json_workspace_root_refusal("check", "read", names))
+            },
+            Build(path, true) => {
+                let names = match members(d, e) {
+                    Ok(take n) => take n,
+                    Error(take o) => return Shown(json_from_output("build", "execute", take o)),
+                }
+                if list.is_empty(names) { return compile(d, t, e, ".", Build(clone(path), true)) }
+                return Shown(json_workspace_root_refusal("build", "execute", names))
+            },
+            _ => (),
+        }
+    }
     let whole = match chosen {
-        Workspace => true,
-        Check => match request.positional {
-            None => true,
-            Some(given) => is_root(given),
-        },
+        Workspace(false) => true,
+        Check(false) => root_given,
         _ => false,
     }
     if whole {
-        if let Some(given) = request.positional {
-            if !is_root(given) { return Shown(render.unserved(name)) }
-        }
+        if !root_given { return Shown(render.unserved(name)) }
         return Shown(workspace(d, t, e))
     }
     let Some(selected) = member(request) else { return Shown(render.unserved(name)) }

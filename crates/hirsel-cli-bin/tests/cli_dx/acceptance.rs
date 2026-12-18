@@ -186,87 +186,6 @@ fn forced_checker_panics_report_the_phase_and_request() {
 }
 
 #[test]
-fn build_refuses_an_unreached_ill_typed_definition_as_check_does() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    std::fs::write(
-        root.join("main.hirsel"),
-        "pub fn main() -> Result[(), Exit] { Ok(()) }\npub fn f() -> u64 { true }\n",
-    )
-    .unwrap();
-    for (action, code) in [("check", "check_refused"), ("build", "build_refused")] {
-        let output = Command::new(hirsel_bin())
-            .current_dir(&root)
-            .env("XDG_RUNTIME_DIR", root.join("run"))
-            .env("XDG_CACHE_HOME", root.join("cache"))
-            .args([action, ".", "--json"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "{action}: {}",
-            stderr(&output)
-        );
-        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let result = &document["result"];
-        assert_eq!(document["error"]["code"], code, "{action}");
-        assert_eq!(result["accepted"], false, "{action}");
-        assert_eq!(result["native"], Value::Null, "{action}");
-        let [refusal] = document["diagnostics"].as_array().unwrap().as_slice() else {
-            panic!("{action}: {document}")
-        };
-        assert_eq!(refusal["kind"], "refusal", "{action}");
-        assert_eq!(refusal["rule"], "LANG-11", "{action}");
-        assert_eq!(
-            refusal["explain"]["command"], "hirsel explain LANG-11 --shape 'bool | u64'",
-            "{action}"
-        );
-        let spec_url = refusal["explain"]["spec_url"].as_str().unwrap();
-        assert!(
-            spec_url.starts_with("https://github.com/hirsel-lang/hirsel/blob/")
-                && spec_url.ends_with("/docs/spec/language.md#lang-11-typing-is-local"),
-            "{action}: {spec_url}"
-        );
-        assert_eq!(
-            document["next"],
-            serde_json::json!([{
-                "kind": "explain",
-                "rule": "LANG-11",
-                "argv": ["hirsel", "explain", "LANG-11", "--shape", "bool | u64"],
-            }]),
-            "{action}"
-        );
-        let site = &refusal["primary"];
-        assert_eq!((&site["line"], &site["column"]), (&2.into(), &21.into()));
-    }
-
-    let clean_dir = root.join("clean");
-    std::fs::create_dir(&clean_dir).unwrap();
-    std::fs::write(
-        clean_dir.join("main.hirsel"),
-        "pub fn main() -> Result[(), Exit] { Ok(()) }\n",
-    )
-    .unwrap();
-    let clean = Command::new(hirsel_bin())
-        .current_dir(&clean_dir)
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .args(["check", ".", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        clean.status.success(),
-        "stdout: {}\nstderr: {}",
-        stdout(&clean),
-        stderr(&clean)
-    );
-    let clean_doc: Value = serde_json::from_slice(&clean.stdout).unwrap();
-    assert_eq!(clean_doc["result"]["accepted"], true);
-    assert_eq!(clean_doc["next"], serde_json::json!([]));
-}
-
-#[test]
 fn first_day_errors_name_the_correction() {
     let dir = tempfile::tempdir().unwrap();
     let cases: &[(&[&str], &str, &str)] = &[
@@ -323,51 +242,6 @@ fn first_day_errors_name_the_correction() {
     let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
     assert!(left.is_empty(), "a refused command wrote {left:?}");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
-fn terminal_diagnostics_show_primary_and_causal_source_excerpts() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = "fn port(value: u16) -> u16 { value }\nfn wrong() -> u16 {\n\tlet _ = \"é\"; port(true)\n}\n";
-    std::fs::write(dir.path().join("main.hirsel"), source).unwrap();
-    let check = |args: &[&str]| {
-        Command::new(hirsel_bin())
-            .current_dir(dir.path())
-            .env("HIRSEL_NO_RESIDENT", "1")
-            .args(["check", "--store", "store"])
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let terminal = check(&[]);
-    let text = stderr(&terminal);
-    assert_eq!(terminal.status.code(), Some(1), "{text}");
-    assert!(text.contains("3 |     let _ = \"é\"; port(true)"), "{text}");
-    assert!(
-        text.contains(&format!("    | {}^~~~", " ".repeat(22))),
-        "{text}"
-    );
-    assert!(text.contains("declared here:"), "{text}");
-    assert!(
-        text.contains("1 | fn port(value: u16) -> u16 { value }"),
-        "{text}"
-    );
-    assert!(text.contains("  declared: bool\n  required: u16"), "{text}");
-
-    let machine = check(&["--json"]);
-    assert_eq!(machine.status.code(), Some(1));
-    let envelope: Value = serde_json::from_slice(&machine.stdout).unwrap();
-    let diagnostic = envelope["diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|diagnostic| diagnostic["rule"] == "LANG-11")
-        .unwrap();
-    assert_eq!(diagnostic["primary"]["line"], 3);
-    assert_eq!(diagnostic["secondary"][0]["role"], "declared_here");
-    assert_eq!(diagnostic["secondary"][0]["site"]["line"], 1);
-    assert_eq!(diagnostic["declared"], "bool");
-    assert_eq!(diagnostic["required"], "u16");
 }
 
 #[test]
