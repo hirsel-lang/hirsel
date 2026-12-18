@@ -16,6 +16,8 @@ pub const P_VALUE: u8 = 5
 
 pub const P_ALT: u8 = 6
 
+pub const P_RANGE: u8 = 7
+
 pub fn match_expr(
     m: source.syntax.Module,
     mut c: check.Ctx,
@@ -94,6 +96,9 @@ pub fn match_expr(
         if a.guard == None {
             list.push(mut rows, a.pattern)
         }
+    }
+    if types.is_integer(st) || st == types.CHAR {
+        disjoint_ranges(m, c, rows, st)?
     }
     if !covers(m, c, rows, st) {
         return Error(check.refuse(m, t, "match does not cover every value"))
@@ -340,6 +345,55 @@ pub fn template_head(
     Ok(())
 }
 
+fn scalar_bits(
+    m: source.syntax.Module, c: check.Ctx, t: u32, ty: u32, negative: bool,
+) -> Result[u64, check.Refusal] {
+    let k = source.syntax.token(m, t)
+    if k.kind == source.lex.BOOL && ty == types.BOOL {
+        return Ok(if check.spelled(m, t, "true") { 1u64 } else { 0 })
+    }
+    if k.kind == source.lex.BYTE && ty == types.U8 { return check.byte_bits(m, t) }
+    if k.kind == source.lex.CHAR && ty == types.CHAR { return check.char_bits(m, t) }
+    if k.kind == source.lex.INTEGER && types.is_integer(ty) {
+        let (lt, bits) = check.integer_bits(m, c, t, ty, negative)?
+        if lt == ty { return Ok(bits) }
+    }
+    Error(check.refuse(m, t, "pattern does not match \(check.text(m, c, ty))"))
+}
+
+// Flip the sign bit after removing sign extension, so every domain starts at zero.
+pub fn rank(ty: u32, bits: u64) -> u64 {
+    if !types.is_signed(ty) { return bits }
+    let sign = 1u64 << (types.width(ty) - 1)
+    (bits & (sign | (sign - 1))) ^ sign
+}
+
+fn interval(c: check.Ctx, at: u64, ty: u32) -> (u64, u64) {
+    let lo = rank(ty, c.pat_bits[at])
+    (lo, if c.pat_kind[at] == P_RANGE { rank(ty, c.pat_high[at]) } else { lo })
+}
+
+fn disjoint_ranges(
+    m: source.syntax.Module, c: check.Ctx, rows: List[source.syntax.PatId], ty: u32,
+) -> Result[(), check.Refusal] {
+    let mut parts: List[source.syntax.PatId] = []
+    for p in rows { flatten(m, c, p, mut parts) }
+    for i in 0u64 .. list.len(parts) {
+        let a: u64 = int.widen(parts[i].index)
+        if c.pat_kind[a] != P_RANGE { continue }
+        let (lo, hi) = interval(c, a, ty)
+        for j in 0u64 .. list.len(parts) {
+            let b: u64 = int.widen(parts[j].index)
+            if c.pat_kind[b] != P_VALUE && !(j < i && c.pat_kind[b] == P_RANGE) { continue }
+            let (left, right) = interval(c, b, ty)
+            if lo <= right && left <= hi {
+                return Error(check.refuse(m, pattern_token(m, parts[i]), "overlapping pattern ranges"))
+            }
+        }
+    }
+    Ok(())
+}
+
 fn pattern(
     m: source.syntax.Module,
     mut c: check.Ctx,
@@ -374,10 +428,19 @@ fn pattern(
             let local = check.bind(mut c, n, ty, mutable)
             c.pat_target[at] = local
         }
-        ScalarRange(
-            low: t,
-            ..,
-        ) => return Error(check.refuse(m, t, "range patterns are outside the subset")),
+        ScalarRange(low: lo, high: hi, low_negative: a, high_negative: b) => {
+            if !types.is_integer(ty) && ty != types.CHAR {
+                return Error(check.refuse(m, lo, "ranges match integers or char"))
+            }
+            let start = scalar_bits(m, c, lo, ty, a)?
+            let end = scalar_bits(m, c, hi, ty, b)?
+            if rank(ty, start) > rank(ty, end) {
+                return Error(check.refuse(m, lo, "a closed pattern range starts at or below its end"))
+            }
+            c.pat_kind[at] = P_RANGE
+            c.pat_bits[at] = start
+            c.pat_high[at] = end
+        }
         Scalar(token: t, negative: negative) => {
             let k = source.syntax.token(m, t)
             if k.kind == source.lex.STRING {
@@ -396,50 +459,7 @@ fn pattern(
             if k.kind == source.lex.BYTES {
                 return Error(check.refuse(m, t, "string patterns are outside the subset"))
             }
-            let bits = if k.kind == source.lex.BOOL {
-                if ty != types.BOOL {
-                    return Error(check.refuse(
-                        m,
-                        t, "pattern does not match \(check.text(m, c, ty))",
-                    ))
-                }
-                if check.spelled(m, t, "true") {
-                    1u64
-                } else {
-                    0
-                }
-            } else if k.kind == source.lex.BYTE {
-                if ty != types.U8 {
-                    return Error(check.refuse(
-                        m,
-                        t, "pattern does not match \(check.text(m, c, ty))",
-                    ))
-                }
-                check.byte_bits(m, t)?
-            } else if k.kind == source.lex.CHAR {
-                if ty != types.CHAR {
-                    return Error(check.refuse(
-                        m,
-                        t, "pattern does not match \(check.text(m, c, ty))",
-                    ))
-                }
-                check.char_bits(m, t)?
-            } else {
-                if !types.is_integer(ty) {
-                    return Error(check.refuse(
-                        m,
-                        t, "pattern does not match \(check.text(m, c, ty))",
-                    ))
-                }
-                let (lt, b) = check.integer_bits(m, c, t, ty, negative)?
-                if lt != ty {
-                    return Error(check.refuse(
-                        m,
-                        t, "pattern does not match \(check.text(m, c, ty))",
-                    ))
-                }
-                b
-            }
+            let bits = scalar_bits(m, c, t, ty, negative)?
             c.pat_kind[at] = P_VALUE
             c.pat_bits[at] = bits
         }
@@ -705,27 +725,41 @@ fn exhausts(
             list.push(mut rest, tys[f])
         }
     }
-    if ty == types.BOOL {
-        for v in 0u64 .. 2 {
-            let mut out: List[u32] = list.new()
+    if ty == types.BOOL || ty == types.CHAR || types.is_integer(ty) {
+        let last = if ty == types.BOOL {
+            1u64
+        } else if ty == types.CHAR {
+            0x10ffff
+        } else {
+            18446744073709551615u64 >> (64 - types.width(ty))
+        }
+        // The surviving rows change only at a lower bound or just after an upper bound.
+        let mut v = 0u64
+        loop {
+            let mut end = last
+            let mut out: List[u32] = []
             let mut kept = 0u64
             for r in 0u64 .. count {
                 let p = open[r * width + col]
-                if wild(c, p)
-                    || c.pat_kind[int.widen(p)] == P_VALUE && c.pat_bits[int.widen(p)] == v {
-                    for f in 0u64 .. width {
-                        if f != col {
-                            list.push(mut out, open[r * width + f])
-                        }
+                if !wild(c, p) {
+                    let (lo, hi) = interval(c, int.widen(p), ty)
+                    if hi < v { continue }
+                    if lo > v {
+                        if lo - 1 < end { end = lo - 1 }
+                        continue
                     }
-                    kept += 1
+                    if hi < end { end = hi }
                 }
+                for f in 0u64 .. width {
+                    if f != col { list.push(mut out, open[r * width + f]) }
+                }
+                kept += 1
             }
-            if !exhausts(m, c, out, kept, rest) {
-                return false
-            }
+            if !exhausts(m, c, out, kept, rest) { return false }
+            if end == last { return true }
+            v = end + 1
+            if ty == types.CHAR && v == 0xd800 { v = 0xe000 }
         }
-        return true
     }
     let record = types.is_product(c.tys, ty)
     let tags = if record {

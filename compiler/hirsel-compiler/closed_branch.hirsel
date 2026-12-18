@@ -170,7 +170,20 @@ fn bind_parts(
     if kind == patterns.P_BIND {
         let local = c.pat_target[index]
         if c.local_mut[int.widen(local)] {
-            return Error(Expression(site))
+            let Bind(name: n, ..) = source.syntax.pattern_of(m, p) else { return Error(Expression(site)) }
+            if n < 2 || !check.spelled(m, n - 2, "take") { return Error(Expression(site)) }
+            let t = c.pat_ty[index]
+            if let Some(layout) = declared(c, ids, t) {
+                let at = declared_place(mut w, 1, value, layout.row)
+                bind(mut w, local, at)
+            } else if t != types.UNIT {
+                let at = slot(mut w, t)?
+                write(mut w, at, value)
+                bind(mut w, local, at)
+            } else {
+                bind(mut w, local, value)
+            }
+            return Ok(())
         }
         bind(mut w, local, value)
         return Ok(())
@@ -406,7 +419,7 @@ fn match_value(
     if repeating && (types.tags(m, c.tys, t) == 0 || !types.plain(m, c.tys, c.field_ty, t)) {
         return Error(Expression(x.index))
     }
-    if arms.len != 0 && (t == types.U8 || t == types.U16 || t == types.U32 || t == types.U64) {
+    if arms.len != 0 && (types.is_integer(t) || t == types.CHAR) {
         return scalar_match(m, c, ids, mut w, x, subject, arms, output)
     }
     if types.tags(m, c.tys, t) == 0 || arms.len == 0 {
@@ -499,8 +512,89 @@ fn match_value(
     Ok(resume(mut w, j))
 }
 
-// A checked Result may propagate into a different success type. Copy only
-// the error payload, never the source tag or padding.
+fn wrap_payload(
+    c: check.Checked, ids: Indices, mut w: Writer, ty: u32, tag: u32, field: u32, part: u32,
+) -> Result[u32, Issue] {
+    let Some(layout) = declared(c, ids, ty) else { return Error(Layout(ty)) }
+    let dst = declared_slot(mut w, layout.row, layout.size)
+    op(mut w, 27)
+    id(mut w, dst)
+    id(mut w, tag)
+    if field != types.UNIT {
+        let at = field_place(c, ids, mut w, dst, tag, 0, field)?
+        if let Some(child) = declared(c, ids, field) {
+            let source = declared_place(mut w, 1, part, child.row)
+            transfer(mut w, at, source)
+        } else {
+            write(mut w, at, part)
+        }
+    }
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+fn drop_mapper_fields(
+    m: source.syntax.Module, c: check.Checked, ids: Indices, mut w: Writer,
+    p: source.syntax.PatId, value: u32,
+) -> Result[(), Issue] {
+    let at: u64 = int.widen(p.index)
+    let t = c.pat_ty[at]
+    let fields = match source.syntax.pattern_of(m, p) {
+        Ctor(fields: fs, ..) | TuplePattern(items: fs, ..) => fs,
+        _ => return Ok(()),
+    }
+    if !types.owns(m, c.tys, c.field_ty, t, 0) { return Ok(()) }
+    let Some(parent) = declared(c, ids, t) else { return Error(Layout(t)) }
+    let arm = if c.pat_kind[at] == patterns.P_TAG { c.pat_target[at] } else { 0u32 }
+    let parts = types.payload(m, c.tys, c.field_ty, t, arm)
+    for i in 0u64 .. list.len(parts) {
+        let field = parts[i]
+        if !types.owns(m, c.tys, c.field_ty, field, 0) { continue }
+        let mut child: Option[source.syntax.PatId] = None
+        for k in check.low(fields) .. check.high(fields) {
+            if int.widen(c.pat_field[k]) == i { child = Some(m.pat_fields[k].pattern) }
+        }
+        if let Some(q) = child {
+            if c.pat_kind[int.widen(q.index)] == patterns.P_BIND { continue }
+        }
+        let from = declared_place(mut w, 1, value, parent.row)
+        if let Some(q) = child {
+            if c.pat_kind[int.widen(q.index)] != patterns.P_WILD {
+                let part = get_field(c, ids, mut w, from, arm, int.narrow(i), field)?
+                drop_mapper_fields(m, c, ids, mut w, q, part)?
+                continue
+            }
+        }
+        let Some(layout) = declared(c, ids, field) else { return Error(Layout(field)) }
+        let place = field_place(c, ids, mut w, from, arm, int.narrow(i), field)?
+        op(mut w, 33)
+        id(mut w, place)
+        id(mut w, if w.compact { w.core.shapes[int.widen(layout.row)] } else { layout.row })
+        byte(mut w, 0)
+    }
+    Ok(())
+}
+
+fn mapped_error(
+    m: source.syntax.Module, c: check.Checked, ids: Indices, mut w: Writer,
+    x: source.syntax.ExprId, mapper: source.syntax.ExprId, err: u32, part: u32,
+) -> Result[u32, Issue] {
+    let i: u64 = int.widen(mapper.index)
+    if c.kind[i] == check.MAPPED_VARIANT {
+        return wrap_payload(c, ids, mut w, c.types[i], c.target[i], err, part)
+    }
+    let local = c.target[int.widen(x.index)]
+    if local != check.NONE { bind(mut w, local, part) }
+    if let Match(token: t, arms: arms, ..) = source.syntax.expr(m, mapper) {
+        if check.spelled(m, t, "|") {
+            let arm = m.arms[check.low(arms)]
+            bind_parts(m, c, ids, mut w, arm.pattern, part, mapper.index)?
+            drop_mapper_fields(m, c, ids, mut w, arm.pattern, part)?
+            return expression(m, c, ids, mut w, arm.body)
+        }
+    }
+    expression(m, c, ids, mut w, mapper)
+}
+
 fn propagate(
     m: source.syntax.Module,
     c: check.Checked,
@@ -508,48 +602,43 @@ fn propagate(
     mut w: Writer,
     x: source.syntax.ExprId,
     subject: source.syntax.ExprId,
+    mapper: Option[source.syntax.ExprId],
 ) -> Result[u32, Issue] {
     let t = c.types[int.widen(subject.index)]
-    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(t)] else {
-        return Error(Expression(x.index))
+    let (ok, err, tag) = match c.tys[int.widen(t)] {
+        types.ResultOf(ok: o, err: e) => (o, e, 1u32),
+        types.OptionOf(o) if mapper != None => (o, types.UNIT, 0u32),
+        _ => return Error(Expression(x.index)),
     }
     let types.ResultOf(err: dest, ..) = c.tys[int.widen(w.result)] else {
         return Error(Expression(x.index))
     }
-    if dest != err {
+    if mapper == None && dest != err {
         return Error(Expression(x.index))
-    }
-    let Some(layout) = declared(c, ids, w.result) else {
-        return Error(Layout(w.result))
     }
     let Some(src) = declared(c, ids, t) else {
         return Error(Layout(t))
     }
     let ptr = expression(m, c, ids, mut w, subject)?
+    if w.terminated { return Ok(check.NONE) }
     let success = block(mut w)
     let error = block(mut w)
-    tag_test(mut w, ptr, src.row, 1, error, success)?
+    tag_test(mut w, ptr, src.row, tag, error, success)?
     start(mut w, error, 0)
     let from = declared_place(mut w, 1, ptr, src.row)
-    let part = get_field(c, ids, mut w, from, 1, 0, err)?
-    let dst = declared_slot(mut w, layout.row, layout.size)
-    op(mut w, 27)
-    id(mut w, dst)
-    id(mut w, 1)
-    if err != types.UNIT {
-        let at = field_place(c, ids, mut w, dst, 1, 0, err)?
-        if let Some(child) = declared(c, ids, err) {
-            let source = declared_place(mut w, 1, part, child.row)
-            transfer(mut w, at, source)
-        } else {
-            write(mut w, at, part)
-        }
+    let part = get_field(c, ids, mut w, from, tag, 0, err)?
+    let mapped = if let Some(f) = mapper {
+        mapped_error(m, c, ids, mut w, x, f, err, part)?
+    } else {
+        part
     }
-    let result = address_of(mut w, dst, layout.row)
-    return_value(c, ids, mut w, result, x.index)?
+    if !w.terminated {
+        let result = wrap_payload(c, ids, mut w, w.result, 1, dest, mapped)?
+        return_value(c, ids, mut w, result, x.index)?
+    }
     start(mut w, success, 0)
     let payload = declared_place(mut w, 1, ptr, src.row)
-    get_field(c, ids, mut w, payload, 0, 0, ok)
+    get_field(c, ids, mut w, payload, 1 - tag, 0, ok)
 }
 
 fn unwrap_value(
