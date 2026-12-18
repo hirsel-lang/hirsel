@@ -1,0 +1,89 @@
+// Fixed private profiler owner. The issuer provides one selected PID and
+// its original observation. No code path rebinds a lifetime to a new PID.
+type Lifetime {
+    pid: u64,
+    ticks: u64,
+    device: u64,
+    inode: u64,
+    fd: i64,
+    phase: u64,
+}
+
+fn prof_same(t: Lifetime, dir: i64, mut scratch: Bytes) -> i64 noalloc {
+    let rc = proc_stat(dir, mut scratch)
+    if rc < 0 { return rc }
+    if !prof_stat_matches(scratch, t.pid, t.ticks) { return -116 }
+    let mut image = (0u64, 0u64)
+    let status = proc_exe(dir, mut image)
+    if status < 0 { return status }
+    if image.0 != t.device || image.1 != t.inode { return -116 }
+    0
+}
+
+fn prof_validate(t: Lifetime, dir: i64, mut scratch: Bytes) -> i64 noalloc {
+    let rc = proc_fdinfo(t.fd, mut scratch)
+    if rc < 0 { return rc }
+    if !prof_pid_matches(scratch, t.pid) { return -116 }
+    prof_same(t, dir, mut scratch)
+}
+
+fn prof_acquire(mut t: Lifetime, selected: SelectedProfileTarget, dir: i64, mut scratch: Bytes) -> i64 noalloc {
+    let before = prof_same(t, dir, mut scratch)
+    if before < 0 { return before }
+    let fd: i64 = int.widen(prof_open(selected))
+    if fd < 0 { return fd }
+    t.fd = fd
+    let after = prof_validate(t, dir, mut scratch)
+    let ready = prof_readiness(proc_poll(fd))
+    if after == 0 && ready == 0 {
+        t.phase = 1
+        return 0
+    }
+    t.fd = -1
+    let _ = proc_close(fd)
+    if ready < 0 { return ready }
+    if ready == 1 { return -3 }
+    after
+}
+
+fn attach_open(mut t: Lifetime, mut scratch: Bytes) -> i64 noalloc {
+    if t.phase != 0 { return -22 }
+    t.phase = 2
+    if t.pid == 0 || t.pid > 2147483647 || t.inode == 0 || t.ticks == 0 { return -22 }
+    let selected = SelectedProfileTarget(pid: int.narrow(t.pid))
+    // Pin the original proc directory across pidfd_open. A recycled PID
+    // cannot redirect the second stat even inside the same clock tick.
+    let dir = proc_dir(selected)
+    if dir < 0 { return dir }
+    let result = prof_acquire(mut t, selected, dir, mut scratch)
+    let _ = proc_close(dir)
+    result
+}
+
+fn attach_close(mut t: Lifetime) -> i64 noalloc {
+    if t.phase != 1 { return -22 }
+    let fd = t.fd
+    t.phase = 2
+    t.fd = -1
+    proc_close(fd)
+}
+
+fn attach_ready(mut t: Lifetime, mut scratch: Bytes) -> i64 noalloc {
+    if t.phase != 1 { return -22 }
+    let ready = prof_readiness(proc_poll(t.fd))
+    if ready < 0 { let _ = attach_close(mut t) }
+    if ready != 0 { return ready }
+    let dir = proc_dir(SelectedProfileTarget(pid: int.narrow(t.pid)))
+    let status = if dir < 0 {
+        dir
+    } else {
+        let checked = prof_validate(t, dir, mut scratch)
+        let _ = proc_close(dir)
+        checked
+    }
+    // Exit can race either observation, including removal of /proc/PID.
+    let last = prof_readiness(proc_poll(t.fd))
+    if last < 0 || last == 0 && status < 0 { let _ = attach_close(mut t) }
+    if last != 0 { return last }
+    status
+}
