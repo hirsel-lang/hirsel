@@ -671,6 +671,48 @@ class CursorSourcePins(Fixture):
 
 
 class CorpusInventory(Fixture):
+    def test_pinned_printer_is_rechecked_before_warm_reuse_and_report_publication(self):
+        import fmt_corpus
+        import format_printer
+
+        binary = self.root / '.buck2/bin/direct'
+        report = self.write('report.json', 'previous')
+        original = b'\x7fELFprinter'
+        inputs = [('format.hirsel', 'format', 'first')]
+        pin = format_printer.printer_pin(inputs, original)
+
+        def publish(data):
+            binary.unlink(missing_ok=True)
+            binary.write_bytes(data)
+            binary.chmod(0o555)
+
+        def mutate(oracle, paths, blobs, program):
+            self.assertNotEqual(program, binary)
+            publish(b'\x7fELFother')
+            self.assertEqual(program.read_bytes(), original)
+            return []
+
+        argv = ['fmt_corpus.py', 'HEAD', '--formatter', str(self.root / '.buck2/bin/case-formatter'),
+                '--printer', str(binary), '--printer-pin', pin, '--output', str(report)]
+        with patch.object(sys, 'argv', argv), patch.object(fmt_corpus, 'audit_rows', side_effect=mutate) as audit, \
+                patch.object(format_printer, 'printer_inputs', return_value=([], inputs)) as capture:
+            with self.assertRaises(FileNotFoundError):
+                fmt_corpus.main()
+            publish(b'\x7fELFother')
+            with self.assertRaisesRegex(ValueError, 'wrong printer'):
+                fmt_corpus.main()
+            publish(original)
+            with self.assertRaisesRegex(ValueError, 'changed during use'):
+                fmt_corpus.main()
+            with self.assertRaisesRegex(ValueError, 'wrong printer'):
+                fmt_corpus.main()
+            publish(original)
+            capture.return_value = ([], [('format.hirsel', 'format', 'second')])
+            with self.assertRaisesRegex(ValueError, 'stale'):
+                fmt_corpus.main()
+            self.assertEqual(audit.call_count, 1)
+            self.assertEqual(report.read_text(), 'previous')
+
     @unittest.skipUnless('HIRSEL_TEST_CASE_FORMATTER' in os.environ, 'requires the Buck syntax oracle')
     def test_corpus_printer_uses_each_mode_twice_without_oracle_printing(self):
         import fmt_corpus

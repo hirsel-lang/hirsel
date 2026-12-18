@@ -59,11 +59,14 @@ Refusal, gap and resource fixtures retain their original bytes for coordinate ch
 
 Build `//:hirsel-core-syntax-bin-hirsel-core-syntax` with Buck2 for the syntax oracle.
 Supply the self-produced compiler, verified shell and package-edit outputs to
-the formatter differential to retain its Direct printer.
+the formatter differential to retain its Direct printer. Pass the independently
+recorded compiler and shell hashes. Keep the printed pin separately for the audit.
+It covers the executable, the ordered source units, the entry and both manifests.
 
 ```sh
-python3 tools/self-hosting/format_laws.py COMPILER SHELL DESCRIPTOR ORACLE EDIT.hcfg --output PRINTER
-python3 tools/fmt_corpus.py REVISION --formatter ORACLE --printer PRINTER --output REPORT.json
+python3 tools/self-hosting/format_laws.py COMPILER SHELL DESCRIPTOR ORACLE EDIT.hcfg \
+    --compiler-sha256 COMPILER_SHA --shell-sha256 SHELL_SHA --output PRINTER
+python3 tools/fmt_corpus.py REVISION --formatter ORACLE --printer PRINTER --printer-pin PIN --output REPORT.json
 ```
 
 This audit reads regular `.hirsel` and `.hcfg` blobs from the named commit and uses

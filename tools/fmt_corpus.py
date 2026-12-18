@@ -12,6 +12,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().with_name('buck2')))
 import ci_gates
+from format_printer import audit_batch, audit_printed, verified_printer
 
 
 SUFFIXES = ('.hirsel', '.hcfg')
@@ -70,46 +71,6 @@ def original_byte_reason(path, data):
     return None
 
 
-def audit_batch(formatter, mode, action, args, expected):
-    records = subprocess.check_output([formatter, action, f'--{mode}', *args]).split(b'\0')
-    if records.pop() != b'' or len(records) % 3:
-        raise ValueError(f'{mode}: malformed audit output')
-    outcomes = {}
-    for index in range(0, len(records), 3):
-        raw_path, outcome, reason = records[index:index + 3]
-        name = Path(os.fsdecode(raw_path))
-        if name not in expected or name in outcomes:
-            raise ValueError(f'{mode}: unexpected or repeated audit row {name}')
-        outcomes[name] = dict(outcome=outcome.decode(), reason=reason.decode())
-    if outcomes.keys() != expected.keys():
-        raise ValueError(f'{mode}: missing audit rows for {expected.keys() - outcomes.keys()}')
-    return outcomes
-
-
-def audit_printed(formatter, printer, mode, files):
-    outcomes = audit_batch(formatter, mode, '--audit-original', files, files)
-    triples = {}
-    for original, row in outcomes.items():
-        if row['outcome'] != 'original-only':
-            continue
-        first = original.with_suffix('.first')
-        second = original.with_suffix('.second')
-        for source, target in [(original, first), (first, second)]:
-            command = [printer] if mode == 'data' else [printer, mode]
-            run = subprocess.run(command, input=source.read_bytes(), capture_output=True)
-            if run.returncode:
-                row.update(outcome='formatter-refusal' if source == original else 'non-idempotent',
-                           reason=run.stderr.decode(errors='replace').strip() or f'exit {run.returncode}')
-                break
-            target.write_bytes(run.stdout)
-        else:
-            triples[original] = (original, first, second)
-    if triples:
-        args = [path for paths in triples.values() for path in paths]
-        outcomes.update(audit_batch(formatter, mode, '--audit-rendered', args, triples))
-    return outcomes
-
-
 def audit_rows(formatter, paths, blobs, printer):
     manifests = [path for path in paths if Path(path).name == 'hirsel.hcfg']
     foreign = ci_gates.declared_foreign_sources(manifests, lambda path: ci_gates.hcfg.projected(
@@ -147,17 +108,18 @@ def main():
     parser.add_argument('revision', help='Commit whose tree and blobs form the corpus')
     parser.add_argument('--formatter', type=Path, required=True, help='Built hirsel-core-syntax executable with the audit entry points')
     parser.add_argument('--printer', type=Path, required=True, help='Direct printer from format_laws.py')
+    parser.add_argument('--printer-pin', required=True, help='Independent printer and source pin from format_laws.py')
     parser.add_argument('--output', type=Path, required=True, help='Per-path JSON outcome report')
     args = parser.parse_args()
     sha, paths = tracked_corpus(args.revision)
     formatter = args.formatter.resolve(strict=True)
-    printer = args.printer.resolve(strict=True)
-    rows = audit_rows(formatter, paths, committed_bytes(paths), printer)
+    with verified_printer(ci_gates.ROOT, args.printer, args.printer_pin) as printer:
+        rows = audit_rows(formatter, paths, committed_bytes(paths), printer)
     counts = Counter(Path(path).suffix for path in paths)
     outcomes = Counter(row['outcome'] for row in rows)
     cohorts = Counter(row['mode'] for row in rows if row['outcome'] in ('stable', 'canonical-drift'))
     args.output.write_text(json.dumps({
-        'sha': sha, 'printer': str(printer), 'oracle': str(formatter),
+        'sha': sha, 'printer': str(args.printer.absolute()), 'printer_pin': args.printer_pin, 'oracle': str(formatter),
         'counts': counts, 'outcomes': outcomes, 'verified_by_mode': cohorts, 'rows': rows,
     }, indent=2, ensure_ascii=True) + '\n')
     print(f'{sha}: {dict(counts)}; {dict(outcomes)}; verified by mode {dict(cohorts)}')
@@ -168,4 +130,7 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f'fmt_corpus: {error}')

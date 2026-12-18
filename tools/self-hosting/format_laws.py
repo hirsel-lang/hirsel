@@ -1,17 +1,19 @@
 """Differential for a self-produced compiler, verified shell, format oracle and edited manifests."""
 import argparse
 from collections import Counter
+import hashlib
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-import bootstrap
-from registered_shell import expect, standalone
+from registered_shell import expect
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "buck2"))
 import ci_gates
+from format_printer import printer_inputs, printer_pin, read_printer, verified_printer
+from tools.compiler_cycle.producer import fresh_layout, Refused
 
 
 def compare(program, oracle, path, mode, invalid=False):
@@ -116,10 +118,7 @@ def unindent(raw):
     return b"\n".join(line.lstrip(b" \t") for line in raw.split(b"\n"))
 
 
-def check(compiler, kit, oracle, work, edits):
-    units = [(name, path.read_bytes()) for path, name in bootstrap.package_units("compiler/hirsel-format")]
-    units.append(("main", Path(__file__).with_suffix(".hirsel").read_bytes()))
-    program = standalone(compiler, kit, units, [], work / "format")
+def check(program, oracle, work, edits):
     manifests = subprocess.check_output(["git", "ls-files", "-z", "*.hcfg"]).decode().split("\0")[:-1]
     if not manifests or not edits:
         raise SystemExit("expected tracked manifests and package-edit outputs")
@@ -149,12 +148,13 @@ def check(compiler, kit, oracle, work, edits):
     print(f"Direct format: {len(manifests)} manifests, {len(edits)} edits, {altered} reindented, {len(cases)} layouts, "
           f"{len(bad)} refusals, {program.stat().st_size} bytes")
     source_check(program, oracle, work / "sample.hirsel")
-    return program
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("compiler")
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("--compiler-sha256", required=True)
+    parser.add_argument("--shell-sha256", required=True)
     parser.add_argument("shell", type=Path)
     parser.add_argument("descriptor")
     parser.add_argument("oracle")
@@ -162,7 +162,24 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, help="Keep the verified Direct printer at a new path")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.output.parent if args.output else None) as directory:
-        program = check(args.compiler, (args.shell.read_bytes(), args.descriptor), args.oracle,
-                        Path(directory), args.edits)
-        if args.output:
-            os.link(program, args.output)
+        shell = args.shell.read_bytes()
+        if hashlib.sha256(shell).hexdigest() != args.shell_sha256:
+            sys.exit("registered shell digest mismatch")
+        units, inputs = printer_inputs(ci_gates.ROOT)
+        program = Path(directory) / "format"
+        try:
+            result = fresh_layout(args.compiler.absolute(), (shell, args.descriptor), units,
+                                  program, expected_sha256=args.compiler_sha256)
+            if result["rc"]:
+                sys.exit(f"formatter layout failed ({result['rc']}): {result['stderr']}")
+            image = read_printer(program)
+            if hashlib.sha256(image).hexdigest() != result["candidate_sha256"]:
+                sys.exit("formatter changed after layout")
+            pin = printer_pin(inputs, image)
+            with verified_printer(ci_gates.ROOT, program, pin) as printer:
+                check(printer, args.oracle, Path(directory), args.edits)
+            if args.output:
+                os.link(program, args.output)
+                print(f"Printer pin {pin}")
+        except (OSError, ValueError, Refused) as error:
+            sys.exit(f"format_laws: {error}")
