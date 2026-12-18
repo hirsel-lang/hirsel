@@ -197,3 +197,13 @@ fn call_comparison_examples_assert_their_shapes() {
         assert!(failures.is_empty(), "{case}: {failures:?}");
     }
 }
+
+#[test]
+fn noalloc_growth_and_reach_cases() {
+    let mut failures =
+        super::run_case(&super::root().join("cases/rules/LANG-8-noalloc-growth.hirsel"));
+    failures.extend(super::run_case(
+        &super::root().join("cases/rules/LANG-8-noalloc-reach.hirsel"),
+    ));
+    assert!(failures.is_empty(), "{failures:#?}");
+}

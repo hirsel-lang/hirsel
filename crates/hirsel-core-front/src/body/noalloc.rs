@@ -5,7 +5,25 @@ pub(super) enum Admits {
     Operation(&'static str),
 }
 
+fn push_within_hint(replacement: &str) -> String {
+    format!(
+        "; use `{replacement}` to append within existing capacity (`false` means insufficient capacity, destination unchanged; handle the returned `bool`)"
+    )
+}
+
 impl Cx<'_, '_, '_> {
+    fn proven_plain(&self, ty: TyId) -> bool {
+        !mentions_error(&self.t, ty)
+            && !has_hole(&self.t, ty)
+            && crate::decls::missing_bounds(
+                &self.p.decls,
+                &self.t,
+                ty,
+                &self.params,
+                crate::decls::PLAIN,
+            ) == 0
+    }
+
     pub(super) fn calls_marked(&mut self, f: usize, n: NodeId) {
         let g = &self.p.fns[f];
         if !g.noalloc
@@ -29,6 +47,29 @@ impl Cx<'_, '_, '_> {
             return;
         }
         let path = &self.p.fns[f].path;
+        if self.fd.noalloc
+            && path.is_core("list.push")
+            && tys.first().copied().is_some_and(|ty| self.proven_plain(ty))
+        {
+            let at = self.p.site(self.at, n);
+            if self
+                .out
+                .flow
+                .admits
+                .as_ref()
+                .is_some_and(|admit| admit.call && admit.at == at)
+                && let Some(refusal) = self
+                    .out
+                    .refusals
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.rule == "LANG-8" && r.primary == at)
+            {
+                refusal
+                    .message
+                    .push_str(&push_within_hint("list.push_within"));
+            }
+        }
         if path.is_core("list.sort_ordered") && self.ordered_sort_integer_type(tys[0]) != Some(true)
         {
             self.may_admit(n, Admits::Call(f));
@@ -145,11 +186,14 @@ impl Cx<'_, '_, '_> {
         if !self.fd.noalloc {
             return;
         }
-        let message = if call {
+        let mut message = if call {
             format!("noalloc function calls '{what}', which may allocate")
         } else {
             format!("noalloc function {what}, which may allocate")
         };
+        if matches!(admits, Admits::Call(f) if self.p.fns[f].path.is_core("string.push")) {
+            message.push_str(&push_within_hint("string.push_within"));
+        }
         if let Some(callee) = through {
             self.out.flow.noalloc_calls.push((at, callee));
         }
@@ -168,3 +212,7 @@ impl Cx<'_, '_, '_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "noalloc_tests.rs"]
+mod tests;

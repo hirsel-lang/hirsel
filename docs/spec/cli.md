@@ -3012,9 +3012,27 @@ when reporting the conflict to the registry operator.
 
 `hirsel audit [DIR] --since REV [--release] [--libraries ROOT] [--json]` compares the workspace's own
 packages with themselves at the Git revision REV, without touching the checkout. For each
-export it lists the kinds newly reached, each with its witness path, and the kinds no longer
-reached. Kinds are coarse, so a wider directory or address range under a kind already reached
-does not show. It exits 2 when an export reaches a new kind, and reads no registry status.
+export it lists the kinds newly reached, each with its witness path, the kinds no longer
+reached, and changes to public `noalloc` promises. Kinds are coarse, so a wider directory
+or address range under a kind already reached does not show. Removing `noalloc` from a
+public function (`pub fn`) is reported as `removed noalloc (breaking)` and exits 2 even when
+authority is unchanged; adding `noalloc` to a public function is reported as
+`added noalloc (compatible)` and exits 0 when no other change widens authority or fails;
+`noalloc` changes on private functions are ignored (printing `hirsel: authority unchanged
+since REV` and exiting 0 when no export changed). With `--json`, each changed export adds a
+`noalloc` object with `before`, `after`, and `breaking` Boolean fields under
+`result.packages[].diff.exports`. This mode exits 2 when an export reaches a new kind or
+loses a public `noalloc` promise, when a member's reach is unresolved, or when a dependency
+row's authority ceiling is exceeded in the working tree; it reads no registry status.
+
+In CI, compare a branch against its base revision to gate both authority widening and public
+`noalloc` regressions:
+
+```sh
+git fetch origin main
+hirsel audit --since origin/main --release --frozen
+```
+
 [Packages](packages.md#auditing-dependencies)
 
 ## CPU profiles
