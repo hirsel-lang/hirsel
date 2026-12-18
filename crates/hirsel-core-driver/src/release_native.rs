@@ -680,7 +680,7 @@ fn prepare_release_unit(
     // batch and retain its shared type rows across batches. Only the caller
     // writes the frame file, restoring the original encounter slots.
     let width = if options.output_kind == OutputKind::Module || std.uses_prepared_libraries() {
-        crate::callable_variants::preparation_width()
+        parts::preparation_width()
     } else {
         1
     };

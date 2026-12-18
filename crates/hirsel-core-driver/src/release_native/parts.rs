@@ -497,6 +497,11 @@ pub(super) fn program_workers(
     }
 }
 
+pub(super) fn preparation_width() -> usize {
+    let (limit, used) = (hirsel_guard::limit(), hirsel_guard::data_used());
+    run_release_partition(&(5u8, hirsel_guard::jobs(), limit, used))
+}
+
 pub(crate) fn compute_partition_workers() -> usize {
     let (jobs, left) = budget();
     run_release_partition::<u64>(&(1u8, jobs as u64, left)) as usize
@@ -552,6 +557,7 @@ mod partition_tests {
         assert_eq!(fixed.workers, 2);
         assert!(fixed.grow_after.is_empty());
 
+        assert!((1..=6).contains(&preparation_width()));
         assert_eq!(compute_partition_workers(), 6);
         assert_eq!(std_module_workers(), 4);
 

@@ -3,14 +3,6 @@ use hirsel_core_ir::{Body, body_frame::BodyFrame};
 use std::fs::File;
 use std::io;
 
-pub fn preparation_width() -> usize {
-    let spare = hirsel_guard::limit()
-        .zip(hirsel_guard::data_used())
-        .map_or(0, |(limit, used)| limit.saturating_sub(used));
-    // Keep room for the joined module and the per-worker type and ABI caches.
-    hirsel_guard::jobs().min((spare / (192 << 20)).clamp(1, 6) as usize)
-}
-
 /// About a MiB of input per worker. Oversized units and single-worker
 /// builds keep the streaming path's one-unit working set.
 pub fn batch<T>(

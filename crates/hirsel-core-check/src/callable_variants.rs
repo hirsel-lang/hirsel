@@ -28,7 +28,7 @@ mod ordered;
 mod ordered_laws;
 pub mod origins;
 mod recipes;
-pub use ordered::{OrderedUnits, batch, preparation_width};
+pub use ordered::{OrderedUnits, batch};
 mod targets;
 
 #[derive(Clone, Copy, Debug)]
