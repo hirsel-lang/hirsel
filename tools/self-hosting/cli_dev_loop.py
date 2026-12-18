@@ -156,9 +156,13 @@ def exercise(state):
         listed = b"local/app@1/laws/fail_answer\nlocal/app@1/laws/pass_answer\n"
         assert invoke("test", "app", "--list") == (0, listed, b"")
         assert invoke("test", "app", "--list", "--filter", "pass") == (0, b"local/app@1/laws/pass_answer\n", b"")
-        status, out, err = invoke("test", "app", "--list", "--filter", "absent")
-        assert status == 1 and out == b"" and b"absent" in err, (status, out, err)
-        assert invoke("test", "app", "--filter", "absent") == (status, out, err)
+        for selector in (("--filter", "absent"), ("--exact", "local/app@1/laws/absent")):
+            status, out, err = invoke("test", "app", "--list", *selector)
+            assert status == 2 and out == b"" and selector[1].encode() in err, (selector, status, out, err)
+            assert invoke("test", "app", *selector) == (status, out, err)
+        assert invoke("test", "lib", "--list") == (0, b"", b"")
+        status, out, err = invoke("test", "lib")
+        assert status == 2 and out == b"", (status, out, err)
         for op in ("run", "test"):
             status, out, err = invoke(op, "app")
             assert status == 70 and out == b"", (op, status, err)
@@ -178,6 +182,8 @@ def exercise(state):
         assert refused[:2] == (1, b"") and refused[2].startswith(f"{LIB}:{line}:{column}".encode()), refused
         assert b"bool" in refused[2] and invoke("build", "app", "-o", "broken") == refused
         assert not (src / "broken").exists()
+        for words in (("--list",), ("--filter", "absent")):
+            assert invoke("test", "app", *words) == refused, (words, invoke("test", "app", *words), refused)
 
         write(src, {LIB: files[LIB].replace(b"Number(n: 41)", b"Number(n: 42)")})
         assert invoke("check", "app") == checked
