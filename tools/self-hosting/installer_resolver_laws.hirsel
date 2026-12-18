@@ -13,12 +13,16 @@ fn pool_lookup(take job: client.client_scope.Job[(String, Addr, Addr)]) -> bool 
     let (other, allowed, denied) = view job.input
     refused_net(job.network, job.clock, other, denied)
     let end = At(job.clock, job.deadline)
-    let peer = result.unwrap(client.client.endpoint(job.route.target))
+    let origin = result.unwrap(client.client.endpoint(job.route.target))
+    let peer = match job.route.proxy {
+        Some(proxy) => clone(proxy.name),
+        None => clone(origin.name),
+    }
     let mut peers: List[Ip] = list.with_capacity(1)
-    assert(result.unwrap(host.resolve(job.network, peer.name, mut peers, end)) == 1)
+    assert(result.unwrap(host.resolve(job.network, peer, mut peers, end)) == 1)
     assert(peers[0] == allowed.ip)
     let socket = result.unwrap(host.connect(job.network, allowed, end))
-    let Ok(_) = tls.connect(job.network, take socket, peer.name, System, [], end) else {
+    let Ok(_) = tls.connect(job.network, take socket, origin.name, System, [], end) else {
         return false
     }
     true
@@ -53,52 +57,70 @@ fn combined(
         if name == asset {
             route.target = option.unwrap(network.authorize(network.authority.target, destination))
         }
-        let child = result
-            .unwrap(client.client_scope.start_install(
-            network.scope,
-            route,
-            clone(route),
-            (clone(other), allowed, denied),
-            pool_lookup,
-        ))
-        for _ in 0u64 .. 2 {
-            let mut query = option.unwrap(provide.next(mut server))
-            let Resolve(..) = provide.net_op(query) else {
-                fail("missing lookup")
-            }
-            let mut raw: Bytes = list.with_capacity(64)
-            provide.payload(query, 0, mut raw)
-            assert(raw == string.as_bytes(name))
-            let address: Bytes = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 2, last]
-            assert(provide.fill(mut server, mut query, address) == 17)
-            result.unwrap(provide.reply(mut server, take query, provide.net_reply(Count(1))))
-        }
-        let dial = option.unwrap(provide.next(mut server))
-        let Connect(addr, ..) = provide.net_op(dial) else {
-            fail("missing dial")
-        }
-        assert(addr == allowed)
-        result.unwrap(provide.reply(mut server, take dial, provide.net_reply(Socket(1, allowed))))
-        let hello = option.unwrap(provide.next(mut server))
-        let Handshake(system: true, ..) = provide.net_op(hello) else {
-            fail("TLS trust")
+        served(network.scope, route, name, other, allowed, denied, last, mut server)
+    }
+}
+
+// One hop through client_scope on the served Net: two lookups of `name`
+// (narrowing, then the job), one dial of `allowed`, and System TLS for the
+// origin on that socket. `other` and `denied` must stay refused.
+fn served(
+    scope: client.client_scope.Scope,
+    route: client.client_scope.Route,
+    name: String,
+    other: String,
+    allowed: Addr,
+    denied: Addr,
+    last: u8,
+    mut server: Served[NetOp],
+) waits {
+    let target = result.unwrap(client.client.endpoint(route.target))
+    let origin = clone(target.name)
+    let child = result
+        .unwrap(client.client_scope.start_install(
+        scope,
+        route,
+        clone(route),
+        (clone(other), allowed, denied),
+        pool_lookup,
+    ))
+    for _ in 0u64 .. 2 {
+        let mut query = option.unwrap(provide.next(mut server))
+        let Resolve(..) = provide.net_op(query) else {
+            fail("missing lookup")
         }
         let mut raw: Bytes = list.with_capacity(64)
-        provide.payload(hello, 1, mut raw)
+        provide.payload(query, 0, mut raw)
         assert(raw == string.as_bytes(name))
-        let reply: NetReply = Secured(Handshake(protocol: None, peer: (0, 0, 0, 0)))
-        result.unwrap(provide.reply(mut server, take hello, provide.net_reply(reply)))
-        for _ in 0u64 .. 2 {
-            let close = option.unwrap(provide.next(mut server))
-            let Released(..) = provide.net_op(close) else {
-                fail("missing release")
-            }
-            result.unwrap(provide.reply(mut server, take close, provide.net_reply(Done)))
+        let address: Bytes = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 2, last]
+        assert(provide.fill(mut server, mut query, address) == 17)
+        result.unwrap(provide.reply(mut server, take query, provide.net_reply(Count(1))))
+    }
+    let dial = option.unwrap(provide.next(mut server))
+    let Connect(addr, ..) = provide.net_op(dial) else {
+        fail("missing dial")
+    }
+    assert(addr == allowed)
+    result.unwrap(provide.reply(mut server, take dial, provide.net_reply(Socket(1, allowed))))
+    let hello = option.unwrap(provide.next(mut server))
+    let Handshake(system: true, ..) = provide.net_op(hello) else {
+        fail("TLS trust")
+    }
+    let mut raw: Bytes = list.with_capacity(64)
+    provide.payload(hello, 1, mut raw)
+    assert(raw == string.as_bytes(origin))
+    let reply: NetReply = Secured(Handshake(protocol: None, peer: (0, 0, 0, 0)))
+    result.unwrap(provide.reply(mut server, take hello, provide.net_reply(reply)))
+    for _ in 0u64 .. 2 {
+        let close = option.unwrap(provide.next(mut server))
+        let Released(..) = provide.net_op(close) else {
+            fail("missing release")
         }
-        assert(result.unwrap(result.unwrap(task.join(take child))))
-        let None = provide.next(mut server) else {
-            fail("unexpected operation")
-        }
+        result.unwrap(provide.reply(mut server, take close, provide.net_reply(Done)))
+    }
+    assert(result.unwrap(result.unwrap(task.join(take child))))
+    let None = provide.next(mut server) else {
+        fail("unexpected operation")
     }
 }
 
@@ -132,7 +154,7 @@ fn observe(
     provide.payload(call, 0, mut raw)
     let spelling = result.unwrap(string.from_utf8(take raw))
     assert(spelling == expected && room == 64 * 17)
-    let query = result.unwrap(installer_query(network, redirect, spelling, room / 17))
+    let query = result.unwrap(installer_query(network, NoProxy, redirect, spelling, room / 17))
     assert(query.name == expected && query.capacity == 64)
     result.unwrap(provide.reply(mut server, take call, provide.net_reply(Count(0))))
     let Ok(Error((NoAddress, _))) = task.join(take child) else {
@@ -144,9 +166,107 @@ fn observe(
 }
 
 fn denied(network: client.release_download.Network, redirect: Option[String], name: String) {
-    let Error(Refused) = installer_query(network, redirect, name, 64) else {
+    let Error(Refused) = installer_query(network, NoProxy, redirect, name, 64) else {
         fail("unauthorized lookup")
     }
+}
+
+fn routed_denied(
+    network: client.release_download.Network,
+    policy: std.http_client.ProxyPolicy,
+    redirect: Option[String],
+    name: String,
+) {
+    let Error(Refused) = installer_query(network, policy, redirect, name, 64) else {
+        fail("unauthorized proxied lookup")
+    }
+}
+
+// github.com:443 goes through the CONNECT proxy; NO_PROXY bypasses the
+// asset host. The proxied origin gets System TLS at the proxy port and no
+// lookup or dial of its own; the bypassed origin never reaches the proxy.
+fn mixed(
+    broad: Net,
+    scope: client.client_scope.Scope,
+    selected: installer.Selection,
+    mut server: Served[NetOp],
+) waits {
+    let first = "github.com"
+    let asset = "release-assets.githubusercontent.com"
+    let gate = "proxy.invalid"
+    let proxy = result.unwrap(std.http_client.proxy("http://proxy.invalid:3128", asset))
+    let policy: std.http_client.ProxyPolicy = Route(clone(proxy))
+    let p = Addr(ip: V4(192, 0, 2, 9), port: 3128)
+    let d = Addr(ip: V4(192, 0, 2, 2), port: 443)
+    for bad in [
+        ProxiedInstaller(broad, Tagged, [], clone(proxy), [p.ip]),
+        ProxiedInstaller(broad, Tagged, [d.ip], clone(proxy), []),
+        ProxiedInstaller(broad, Tagged, [d.ip], clone(proxy), [d.ip]),
+        ProxiedInstaller(broad, Rolling, [d.ip], clone(proxy), [p.ip]),
+        ProxiedInstaller(
+            broad,
+            Mirror("https://release-assets.githubusercontent.com"),
+            [d.ip],
+            clone(proxy),
+            [p.ip],
+        ),
+        ProxiedInstaller(
+            broad,
+            Tagged,
+            [d.ip],
+            result.unwrap(std.http_client.proxy("http://192.0.2.8:3128", asset)),
+            [p.ip],
+        ),
+    ] {
+        let Error(Refused) = installer_parent(bad) else {
+            fail("unexpected proxied parent")
+        }
+    }
+    let parent = option
+        .unwrap(result
+        .unwrap(installer_parent(ProxiedInstaller(broad, Tagged, [d.ip], clone(proxy), [p.ip]))))
+    assert(net.permits_connect(parent, p) && net.permits_connect(parent, d))
+    // No crossed ports: the proxy is not an origin and the origin is not a proxy.
+    refused_net(parent, scope.clock, first, Addr(ip: p.ip, port: 443))
+    refused_net(parent, scope.clock, "foreign.invalid", Addr(ip: d.ip, port: 3128))
+    let mut limited = scope
+    limited.network = parent
+    let Online(take issued) = result.unwrap(installer.published(limited, selected, Tagged)) else {
+        fail("offline")
+    }
+    let mut network = take issued
+    let destination = "https://release-assets.githubusercontent.com:443/asset?token=x"
+    // The issued authority must state the proxy the policy selects.
+    routed_denied(network, clone(policy), None, gate)
+    let hop = result.unwrap(client.client.resolve_proxy(clone(policy), network.authority.target))
+    let Some(endpoint) = clone(hop) else {
+        fail("github.com bypassed the proxy")
+    }
+    assert(endpoint.name == gate && endpoint.port == 3128 && !endpoint.secure)
+    network.authority.proxy = clone(hop)
+    let query = result.unwrap(installer_query(network, clone(policy), None, gate, 64))
+    assert(query.name == gate && query.capacity == 64)
+    routed_denied(network, clone(policy), None, first)
+    routed_denied(network, NoProxy, None, gate)
+    let redirected = result
+        .unwrap(installer_query(network, clone(policy), Some(clone(destination)), asset, 64))
+    assert(redirected.name == asset)
+    routed_denied(network, clone(policy), Some(clone(destination)), gate)
+    served(
+        network.scope,
+        network.authority,
+        gate,
+        first,
+        p,
+        Addr(ip: d.ip, port: 3128),
+        9,
+        mut server,
+    )
+    let mut bypass = clone(network.authority)
+    bypass.target = option.unwrap(network.authorize(network.authority.target, destination))
+    bypass.proxy = result.unwrap(client.client.resolve_proxy(clone(policy), bypass.target))
+    assert(bypass.proxy == None)
+    served(network.scope, bypass, asset, gate, d, Addr(ip: p.ip, port: 443), 2, mut server)
 }
 
 pub fn main(out: Stdout, clock: Clock, random: Random, tasks: Tasks) -> Result[(), Exit] waits {
@@ -192,6 +312,7 @@ pub fn main(out: Stdout, clock: Clock, random: Random, tasks: Tasks) -> Result[(
     let asset = "release-assets.githubusercontent.com"
     let destination = Some("https://release-assets.githubusercontent.com:443/asset?token=x")
     combined(network, option.unwrap(clone(destination)), mut server)
+    mixed(broad, scope, selected, mut server)
     observe(network, None, first, mut server)
     denied(network, None, asset)
     denied(network, destination, first)
@@ -229,7 +350,7 @@ pub fn main(out: Stdout, clock: Clock, random: Random, tasks: Tasks) -> Result[(
     let mut mirror = take issued
     observe(mirror, None, "release.invalid.", mut server)
     denied(mirror, destination, asset)
-    let original = result.unwrap(installer_query(mirror, None, "ReLeAsE.invalid.", 1))
+    let original = result.unwrap(installer_query(mirror, NoProxy, None, "ReLeAsE.invalid.", 1))
     assert(original.name == "ReLeAsE.invalid.")
     mirror
         .authority
