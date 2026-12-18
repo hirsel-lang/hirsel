@@ -1,0 +1,209 @@
+type WorkerLive { running: bool }
+
+type WorkerSyncGate: send {
+    active: Latest[WorkerLive],
+    events: core.Client[bool],
+    resume: Receiver[()],
+    durable: Map[u64, bool],
+    syncing: bool,
+    target: Option[u64],
+    count: u64,
+}
+
+fn worker_sync_next(
+    mut s: core.Served[DirOp],
+    mut files: Map[u64, HostFile],
+    next_id: u64,
+    mut gate: WorkerSyncGate,
+) -> Option[Call[DirOp]] waits {
+    let Some(take call) = provide.next(mut s) else {
+        return None
+    }
+    gate.syncing = match provide.dir_op(call) {
+        Open(mode, ..) => {
+            let _ = map.remove(mut gate.durable, next_id)
+            match mode {
+                Durable | Direct => map.insert(mut gate.durable, next_id, true),
+                _ => (),
+            }
+            false
+        },
+        Sync(..) | SyncDir(..) => true,
+        Write(file: id, ..) | WriteAt(file: id, ..) => map.contains(gate.durable, id),
+        _ => false,
+    }
+    Some(take call)
+}
+
+fn worker_sync_reply(mut gate: WorkerSyncGate) waits {
+    if gate.syncing && latest.read(gate.active).running {
+        let n = gate.count
+        gate.count += 1
+        if gate.target == Some(n) {
+            result.unwrap(conn.send(gate.events, true))
+            result.unwrap(channel.receive(gate.resume))
+        }
+    }
+}
+
+fn worker_sync_proxy(take input: (FdCountProxy, WorkerSyncGate)) -> u64 waits {
+    let (take proxy, take state) = take input
+    let mut gate = take state
+    serve_fd_proxy_observed(take proxy, false, mut gate, worker_sync_next, worker_sync_reply)
+    gate.count
+}
+
+fn worker_sync_log(
+    take input: (journal.LogUnitStart, core.Client[bool]),
+) -> Result[(), types.Failure] waits {
+    let (take start, take events) = take input
+    let ran = journal.log_unit_worker(take start)
+    result.unwrap(conn.send(events, false))
+    take ran
+}
+
+type WorkerSyncWatch: send {
+    tasks: Tasks,
+    grant: u64,
+    start: journal.LogUnitStart,
+    events: core.Client[bool],
+    inbox: Inbox[bool],
+    resume: Sender[()],
+    active: Latest[WorkerLive],
+    cancelled: Sender[bool],
+}
+
+// The parent alone can hold a Task. Cancel after the disk applies the
+// operation, then release its reply so the worker can reach the join.
+fn worker_sync_watch(take input: WorkerSyncWatch) -> Result[(), types.Failure] waits {
+    let WorkerSyncWatch(
+        tasks,
+        grant,
+        start: take start,
+        events: take events,
+        inbox: take inbox,
+        resume: take resume,
+        active: take active,
+        cancelled: take cancelled,
+    ) = take input
+    latest.publish(active, arc.new(WorkerLive(running: true)))
+    let mut unit = result.unwrap(task.spawn_unit(
+        tasks,
+        bytes grant,
+        (take start, take events),
+        worker_sync_log,
+    ))
+    let fired = result.unwrap(conn.receive(inbox))
+    if fired {
+        task.cancel(mut unit)
+        result.unwrap(channel.send(resume, ()))
+    }
+    let joined = task.join(take unit)
+    latest.publish(active, arc.new(WorkerLive(running: false)))
+    match take joined {
+        Error(Cancelled(_)) if fired => {
+            result.unwrap(channel.send(cancelled, true))
+            // Preserve a failed join at the Directory owner. Only that owner
+            // may turn the missing worker into a poisoned journal.
+            fail("journal worker cancelled during sync")
+        },
+        Ok(take ran) if !fired => {
+            result.unwrap(channel.send(cancelled, false))
+            take ran
+        },
+        _ => fail("worker cancellation did not match the issued sync"),
+    }
+}
+
+fn worker_sync_edits(mut db: Db, mut floor: u64) -> Result[(), Error] waits {
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    for k in 0u64 .. 6 {
+        let ticket = journal_put_ticket(mut db, rows, k)?
+        durable(mut db, ticket)?
+        floor = k + 2
+    }
+    Ok(())
+}
+
+fn worker_sync_run(
+    tasks: Tasks,
+    initial: std.sim.fs.Fs,
+    target: Option[u64],
+) -> Result[u64, Error] waits {
+    let (c, hand) = provide.clock(0, 1)
+    let (backing, disk) = std.sim.fs.mount(tasks, c, clone(initial), 262144, bytes 8388608)
+    let (d, port) = provide.dir(bytes 262144)
+    let proxy = FdCountProxy(backing, port: take port, counts: latest.new(arc.new((0u64, 0u64))))
+    let (events, inbox): (core.Client[bool], Inbox[bool]) = result.unwrap(conn.new(2, bytes 0))
+    let (resume, waiting): (Sender[()], Receiver[()]) = channel.new(1)
+    let (cancelled, result_rx): (Sender[bool], Receiver[bool]) = channel.new(1)
+    let active = latest.new(arc.new(WorkerLive(running: false)))
+    let gate = WorkerSyncGate(
+        active: latest.handle(active), events: conn.client(events), resume: take waiting,
+        durable: map.new(), syncing: false, target, count: 0,
+    )
+    let serving = task.spawn(tasks, bytes 2097152, (take proxy, take gate), worker_sync_proxy)
+    let mut listener = Some(take inbox)
+    let r = provide.random(7)
+    let options = journal_crash_options()
+    let session = disk_session(d, c, r, options, list.new(), None, true)?
+    let opening = open_started(
+        tasks, d, c, r, options, JOURNAL_IMMEDIATE_CADENCE, take session, list.new(), None, None,
+        scoped fn(t: Tasks, grant: u64, take start: journal.LogUnitStart)
+            -> Result[Task[Result[(), types.Failure]], (Capacity, journal.LogUnitStart)] {
+            let watch = WorkerSyncWatch(
+                tasks: t, grant, start: take start, events: conn.client(events),
+                inbox: option.unwrap(replace(mut listener, None)),
+                resume: channel.sender(resume), active: latest.handle(active),
+                cancelled: channel.sender(cancelled),
+            )
+            Ok(task.spawn(t, bytes grant + 65536, take watch, worker_sync_watch))
+        },
+    )
+    let mut floor = 1u64
+    let ran = match take opening {
+        Ok(take opened) => {
+            let mut db = take opened
+            let edited = worker_sync_edits(mut db, mut floor)
+            if result.is_err(edited) {
+                allow_unverified_teardown(mut db)
+            }
+            let closed = close(take db)
+            match take edited {
+                Ok(()) => take closed,
+                Error(take e) => Error(take e),
+            }
+        },
+        Error(take e) => Error(take e),
+    }
+    match take ran {
+        Ok(()) => assert(floor == 7),
+        Error(Io(_)) | Error(Poisoned(_)) => assert(option.is_some(target)),
+        Error(take e) => return Error(take e),
+    }
+    drop(take d)
+    let count = result.unwrap(task.join(take serving))
+    assert(result.unwrap(channel.try_receive(result_rx)) == option.is_some(target))
+    let image = result.unwrap(std.sim.fs.power_cut(take disk, l66_cut(0)))
+    let (read, control) = provide.clock(0, 2)
+    let (after, reboot) = std.sim.fs.mount(tasks, read, take image, 262144, bytes 8388608)
+    assert(journal_crash_read(after, read, provide.random(7), tasks, floor, "journal-worker-cancel")?)
+    let _ = sim_disk_unmount(take after, take reboot)
+    Ok(count)
+}
+
+@test
+fn journal_cancel_issued_sync(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 8388608)
+    let mut db = open_funded(tasks, d, c, provide.random(7), journal_crash_options())?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    close(take db)?
+    let initial = sim_disk_unmount(take d, take disk)
+    let issued = worker_sync_run(tasks, initial, None)?
+    assert(issued >= 6)
+    for k in 0u64 .. issued {
+        assert(worker_sync_run(tasks, initial, Some(k))? > k)
+    }
+    Ok(())
+}
