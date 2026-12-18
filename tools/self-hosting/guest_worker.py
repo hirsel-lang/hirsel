@@ -10,6 +10,13 @@ import subprocess
 import bootstrap
 
 
+WORKER_TARGETS = {
+    "x86_64-unknown-linux-gnu": ("Linux", "X86_64"),
+    "aarch64-unknown-linux-gnu": ("Linux", "Aarch64"),
+    "aarch64-apple-darwin": ("Macos", "Aarch64"),
+}
+
+
 # Take every file in each supplied module, in manifest order. The codec
 # uses std.string, whose full implementation also needs list and char.
 GUEST_MODULES = frozenset({
@@ -81,8 +88,11 @@ def worker_identity(producer, sources, workspace, standard, core):
     return digest.digest()
 
 
-def stage_reference(root, compiler=bootstrap.PACKAGE):
+def stage_reference(root, compiler=bootstrap.PACKAGE, *, target):
     """Use the compiler's existing test dependencies without granting the reader program."""
+    if target not in WORKER_TARGETS:
+        raise bootstrap.Refused(f"unsupported guest worker target: {target}")
+    os_name, arch = WORKER_TARGETS[target]
     sources = worker_sources(compiler)
     producer = bootstrap.guest_producer(compiler)
     workspace = workspace_inputs(compiler.parent)
@@ -146,9 +156,12 @@ def stage_reference(root, compiler=bootstrap.PACKAGE):
         'fn guest_library() -> List[guest_worker.StandardSource] {\n    [\n'
         + "\n".join(inputs) + '\n    ]\n}\n'
         + f"""pub fn installation() -> guest_worker.Installation {{
+    if target.os != ({os_name} : target.Os) || target.arch != ({arch} : target.Arch) {{
+        target.unsupported("guest installation differs from its executable target")
+    }}
     let common: Inline[u8, 32] = [{tag}]
     let env = closed.GuestEnvironment(
-        compiler: common, target: "x86_64-unknown-linux-gnu",
+        compiler: common, target: "{target}",
         schema: common, prices: common, manifests: common, bindings: common,
         authority: common, published_sources: common, declared: common, host_functions: common,
     )
@@ -197,8 +210,9 @@ def run_laws(root, hirsel):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
+    parser.add_argument("--target", required=True, choices=WORKER_TARGETS)
     parser.add_argument("--test", type=Path, metavar="HIRSEL", help="run the staged worker laws")
     args = parser.parse_args()
-    stage_reference(args.root)
+    stage_reference(args.root, target=args.target)
     if args.test:
         run_laws(args.root, args.test)
