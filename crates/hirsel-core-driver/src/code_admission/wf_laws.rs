@@ -313,6 +313,7 @@ fn admission_rejects_double_drop_before_codegen() {
     parity::owner_and_writer_modes();
     held::payload_authority();
     aliases::repeated_holder();
+    aliases::boxed_holders();
     aliases::enclosing_holders();
     held::view_authority();
     let valid_entry = r#"core v1

@@ -367,3 +367,58 @@ b0(v0: ptr(place t2)):
         (overwrite, "f0: b0: a1: writes through shared storage"),
     ]);
 }
+
+pub(super) fn boxed_holders() {
+    // The address through the loaded Box and the inline dereference
+    // both select the same counted holder. Distinct boxes stay separate.
+    let source = r#"core v1
+type t0 = own "Data" { value: u64 }
+type t1 = own "Holder" { item: rc t0 }
+type t2 = own "Outer" { left: box t1, right: box t1 }
+pointee p0 = node rc t0
+pointee p1 = node box t1
+sig g0 = (&mut t2, u64) -> ()
+inst n0 = app@1/main/update [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 deref field 0 : ptr p0
+  addr a1 = v0 field 0 : ptr p1
+  addr a2 = v3 field 0 : ptr p0
+  addr a3 = v4 field 1 field 0 : u64
+b0(v0: ptr(place t2), v1: u64):
+  address a0
+  v2: ptr p0 = read a0
+  address a1
+  v3: ptr p1 = read a1
+  address a2
+  v4: ptr p0 = read a2
+  v5: bool = try_unwrap v2 rc
+  branch v5, b1, b2
+b1:
+  address a3
+  store a3, v1
+  return
+b2:
+  return
+}
+"#;
+    let sibling = |s: &str| s.replace("a1 = v0 field 0", "a1 = v0 field 1");
+    let direct = source.replace("a2 = v3 field 0", "a2 = a1 deref field 0");
+    let reverse = source
+        .replace("a3 = v4", "a3 = v2")
+        .replace("try_unwrap v2", "try_unwrap v4");
+    let shared = source
+        .replace("  address a3", "  v6: ptr p0 = share v2 rc\n  address a3")
+        .replace("  store a3, v1", "  store a3, v1\n  release v6 rc t0");
+    let bad = "f0: b1: a3: a counted payload whose node may have another holder";
+    parity_laws(&[
+        (source, ""),
+        (&sibling(source), bad),
+        (&direct, ""),
+        (&sibling(&direct), bad),
+        (&reverse, ""),
+        (&sibling(&reverse), bad),
+        (&shared, bad),
+        (&source.replace(" rc", " arc"), ""),
+        (&shared.replace(" rc", " arc"), bad),
+    ]);
+}
