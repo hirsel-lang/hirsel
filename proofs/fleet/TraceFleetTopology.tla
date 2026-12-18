@@ -139,4 +139,55 @@ MigrationRow ==
                   ELSE IF j = 1 /\ i \in {3,6} THEN TRUE ELSE c = base
 
 MigrationSpec == (Init /\ matched = 0) /\ [][Consume /\ MigrationRow /\ UNCHANGED vars]_<<vars, matched>>
+
+\* Each window ends before the next hold, including any expiry at that
+\* boundary. Balances follow two legs and two funded attempts per frame.
+PressureRow ==
+    LET shared == matched >= 7
+        tick == matched % 7
+        bulk == 4 * 49153
+        cap == 4 * 49152
+        budget == bulk + 5 * cap
+        stalled(t, cells) == <<"Bulk", t, 1, cells, bulk \div 4, 2, Seconds(6), Seconds(5)>>
+    IN CASE tick = 0 ->
+        /\ Observed("Writers", <<IF shared THEN "true" ELSE "false", budget, 2, 2, bulk, cap,
+                                 bulk, 1, "Full", "Exhausted", "Exhausted">>,
+                    <<<<"Hold", Seconds(0), 1, bulk, budget-bulk, bulk, 0, 0>>, stalled(Seconds(0), 1)>>)
+        /\ Row.state = <<>>
+    [] tick <= 5 ->
+        LET id == tick + 1
+            now == Seconds(tick)
+            timer == Seconds(id)
+            ready == Seconds(IF shared THEN 5 ELSE 0)
+            last == <<tick, 999999999>>
+            retry == <<tick, 250000000>>
+            used == IF shared THEN 0 ELSE (tick-1)*cap
+            free == budget - bulk - cap - used
+            cell(t, left) == <<"Control", t, id, 2, cap \div 4, left, timer, ready>>
+            issue(t, n) == <<"Issue", t, id, n, cap \div 4>>
+            paid == <<<<"Forward", now, id, cap, free, bulk, used+cap, 0>>, issue(now, 1)>>
+            actions == CASE tick = 5 -> paid
+                         [] shared -> <<stalled(now, 2), stalled(last, 2),
+                                       <<"Cancel", timer, id, cap, free+cap, bulk, used, 0>>>>
+                         [] OTHER -> paid \o <<stalled(now, 2), cell(retry, 1), issue(retry, 2),
+                                        <<"Limited", last, id, 250000000, "Stale", "RateLimited">>,
+                                        stalled(last, 1)>>
+        IN /\ Observed("Window", <<"Hold", now, id, cap, free, bulk+cap, used, 0>>,
+                       <<<<"Backpressure", now, tick, cap>>, cell(now, 2)>> \o actions)
+           /\ Row.state = <<>>
+    [] OTHER ->
+        LET windows == SubSeq(TraceLog, matched-4, matched)
+            paid == SelectSeq(windows, LAMBDA w : w.actions[3][1] = "Forward")
+            beats == <<0>> \o [i \in DOMAIN paid |-> paid[i].actions[4][2][1]]
+            gaps == {beats[i+1] - beats[i] : i \in DOMAIN paid}
+            longest == CHOOSE g \in gaps : \A h \in gaps : h <= g
+            spent == Len(paid)*cap
+            refund == budget - spent
+        IN /\ Observed("Shutdown", <<Len(paid), Seconds(longest), Seconds(2),
+                                     IF longest > 2 THEN "true" ELSE "false">>,
+                       <<<<"shutdown", Seconds(5), 2, 6, 1, 1>>,
+                         <<"Cancel", Seconds(5), 1, bulk, refund, 0, spent, 0>>>>)
+           /\ Row.state = <<"Ok", 2, 0, 0, "Stale", "Stale", refund, refund, 0, spent, 0>>
+
+PressureSpec == (Init /\ matched = 0) /\ [][Consume /\ PressureRow /\ UNCHANGED vars]_<<vars, matched>>
 =============================================================================
