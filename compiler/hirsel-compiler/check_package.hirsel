@@ -1,0 +1,388 @@
+// A captured workspace supplies files, never a pre-resolved set of bindings.
+// Only ordinary local members, sibling Path edges and empty authority are
+// admitted here. Unknown settings fail closed before any source is read.
+type LocalMember {
+    dir: String,
+    root: String,
+    id: String,
+    version: String,
+    sources: List[(String, List[String])],
+    edges: List[(String, String, String)],
+    program: Option[(List[String], String)]
+}
+
+fn capture_part(raw: Bytes, mut at: u64) -> Result[Bytes, String] {
+    if list.len(raw) - at < 4 { return Error("short capture length") }
+    let size: u64 = int.widen(list.word_le::[u32](raw, at))
+    at += 4
+    if size > list.len(raw) - at { return Error("short capture field") }
+    at += size
+    Ok(clone(list.slice(raw, at - size, at)))
+}
+
+fn capture_files(raw: Bytes) -> Result[Map[String, Bytes], String] {
+    let mut files: Map[String, Bytes] = map.new()
+    let mut at = 0u64
+    while at < list.len(raw) {
+        let Ok(take path) = string.from_utf8(capture_part(raw, mut at)?) else {
+            return Error("invalid capture path")
+        }
+        let data = capture_part(raw, mut at)?
+        if option.is_some(map.get(files, path)) { return Error("duplicate capture path") }
+        map.insert(mut files, take path, take data)
+    }
+    Ok(take files)
+}
+
+fn captured_file(mut files: Map[String, Bytes], path: String) -> Result[Bytes, String] {
+    let Some(take data) = map.remove(mut files, path) else {
+        return Error("missing captured file \(path)")
+    }
+    Ok(take data)
+}
+
+fn cfg_is(doc: source.hcfg.Document, id: source.hcfg.NodeId, kind: u8, name: String) -> bool {
+    let n = source.hcfg.node(doc, id)
+    n.kind == kind && source.lex.spelled(doc.source, source.hcfg.token(doc, n.token).span, name)
+}
+
+fn cfg_fields(doc: source.hcfg.Document, id: source.hcfg.NodeId, allowed: List[String]) -> Result[(), String] {
+    let mut budget = source.hcfg.budget()
+    let Ok(repeated) = source.hcfg.labels(doc, id, mut budget) else { return Error("invalid fields") }
+    if !list.is_empty(repeated) { return Error("duplicate field") }
+    for k in 0u32 .. source.hcfg.node(doc, id).count {
+        let arg = source.hcfg.child(doc, id, k)
+        let mut known = false
+        for name in allowed {
+            if cfg_is(doc, arg, source.hcfg.LABELLED, name) { known = true }
+        }
+        if !known { return Error("unsupported package field") }
+    }
+    Ok(())
+}
+
+fn cfg_document(take data: Bytes, kind: String, allowed: List[String]) -> Result[source.hcfg.Document, String] {
+    let Ok(take doc) = source.hcfg.read(take data, source.hcfg.limits()) else { return Error("invalid HCFG") }
+    let root = source.hcfg.root()
+    if !cfg_is(doc, root, source.hcfg.ROOT, "pkg_v1") { return Error("expected pkg_v1") }
+    let mut left = 2u32
+    let mut i: u64 = int.widen(source.hcfg.node(doc, root).token.index)
+    while left > 0 {
+        i += 1
+        let t = doc.tokens[i]
+        if t.kind != source.lex.COMMENT && t.kind != source.lex.DOC { left -= 1 }
+    }
+    if !source.lex.spelled(doc.source, doc.tokens[i].span, kind) { return Error("expected pkg_v1.\(kind)") }
+    cfg_fields(doc, root, allowed)?
+    Ok(take doc)
+}
+
+fn cfg_get(doc: source.hcfg.Document, id: source.hcfg.NodeId, name: String) -> Result[source.hcfg.NodeId, String] {
+    let Ok(Some(value)) = source.hcfg.field(doc, id, name) else { return Error("expected \(name)") }
+    Ok(value)
+}
+
+fn cfg_option(doc: source.hcfg.Document, id: source.hcfg.NodeId, name: String) -> Result[Option[source.hcfg.NodeId], String] {
+    let Ok(opt) = source.hcfg.field(doc, id, name) else { return Error("duplicate \(name)") }
+    let Some(v) = opt else { return Ok(None) }
+    if cfg_is(doc, v, source.hcfg.NAME, "None") { return Ok(None) }
+    if !cfg_is(doc, v, source.hcfg.CALL, "Some") || source.hcfg.node(doc, v).count != 1 {
+        return Error("expected option for \(name)")
+    }
+    Ok(Some(source.hcfg.child(doc, v, 0)))
+}
+
+fn cfg_text(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Result[String, String] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LITERAL { return Error("expected string") }
+    let token = source.hcfg.token(doc, n.token)
+    let mut data: Bytes = list.new()
+    if token.kind != source.lex.STRING || !source.lex.decode(doc.source, token, mut data, 1024) {
+        return Error("invalid manifest string")
+    }
+    let Ok(take value) = string.from_utf8(take data) else { return Error("invalid manifest text") }
+    Ok(take value)
+}
+
+fn cfg_pairs(doc: source.hcfg.Document, name: String) -> Result[List[(String, source.hcfg.NodeId)], String] {
+    let id = cfg_get(doc, source.hcfg.root(), name)?
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LIST { return Error("expected \(name) list") }
+    let mut b = source.hcfg.budget()
+    let Ok(dups) = source.hcfg.map_keys(doc, id, mut b) else { return Error("invalid \(name) map") }
+    if !list.is_empty(dups) { return Error("duplicate \(name) key") }
+    let mut rows: List[(String, source.hcfg.NodeId)] = list.new()
+    for i in 0u32 .. n.count {
+        let pair = source.hcfg.child(doc, id, i)
+        let key = cfg_text(doc, source.hcfg.child(doc, pair, 0))?
+        list.push(mut rows, (take key, source.hcfg.child(doc, pair, 1)))
+    }
+    Ok(take rows)
+}
+
+fn local_word(name: String) -> bool {
+    let b = string.as_bytes(name)
+    if list.is_empty(b) || list.len(b) > 64 || b[0] < b'a' || b[0] > b'z' { return false }
+    for x in b {
+        if !(x >= b'a' && x <= b'z' || x >= b'0' && x <= b'9' || x == b'_') { return false }
+    }
+    true
+}
+
+fn member_module(name: String) -> Result[List[String], String] {
+    let parts = components(name)
+    for part in parts {
+        let Ok(tokens) = source.lex.scan_source(string.as_bytes(part), 1024) else { return Error("invalid module") }
+        if list.len(tokens) != 2 || tokens[0].kind != source.lex.IDENT
+            || int.widen(tokens[0].span.len) != string.byte_len(part) { return Error("invalid module") }
+    }
+    Ok(take parts)
+}
+
+fn member_number(b: Bytes) -> Result[u32, String] {
+    if list.is_empty(b) || list.len(b) > 1 && b[0] == b'0' { return Error("invalid version") }
+    let mut value = 0u64
+    for x in b {
+        let Some(d) = int.ascii_digit(x, 10) else { return Error("invalid version") }
+        let Some(n) = int.accumulate_digit(value, 10, d, 4294967295) else { return Error("invalid version") }
+        value = n
+    }
+    Ok(int.narrow(value))
+}
+
+fn member_program(doc: source.hcfg.Document) -> Result[Option[(List[String], String)], String] {
+    let Some(id) = cfg_option(doc, source.hcfg.root(), "program")? else { return Ok(None) }
+    if !cfg_is(doc, id, source.hcfg.CALL, "Program") { return Error("expected Program") }
+    cfg_fields(doc, id, ["module", "function", "grants"])?
+    if let Some(g) = cfg_option(doc, id, "grants")? {
+        let n = source.hcfg.node(doc, g)
+        if n.kind != source.hcfg.LIST || n.count != 0 { return Error("program grants unsupported") }
+    }
+    let name = if let Some(v) = cfg_option(doc, id, "module")? { cfg_text(doc, v)? } else { "main" }
+    let function = if let Some(v) = cfg_option(doc, id, "function")? { cfg_text(doc, v)? } else { "main" }
+    Ok(Some((member_module(name)?, take function)))
+}
+
+fn local_member(dir: String, take data: Bytes) -> Result[LocalMember, String] {
+    let doc = cfg_document(take data, "Package", [
+        "name", "version", "min_hirsel", "charge", "sources", "dependencies", "program",
+    ])?
+    let root = source.hcfg.root()
+    if !cfg_is(doc, cfg_get(doc, root, "charge")?, source.hcfg.NAME, "ChargeV1")
+        || cfg_text(doc, cfg_get(doc, root, "min_hirsel")?)? != "0.6.0" {
+        return Error("expected ChargeV1 and min_hirsel 0.6.0")
+    }
+    let name = cfg_text(doc, cfg_get(doc, root, "name")?)?
+    let len = string.byte_len(name)
+    if len <= 6 || list.slice(string.as_bytes(name), 0, 6) != string.as_bytes("local/") || !local_word(string.slice(name, 6, len)) {
+        return Error("expected local package name")
+    }
+    let version = cfg_text(doc, cfg_get(doc, root, "version")?)?
+    let parts = components(version)
+    if list.len(parts) != 3 { return Error("expected MAJOR.MINOR.PATCH") }
+    for part in parts { let _ = member_number(string.as_bytes(part))? }
+    let mut sources: List[(String, List[String])] = list.new()
+    for (path, v) in cfg_pairs(doc, "sources")? {
+        let file = components(path)
+        if list.len(file) != 2 || !local_word(file[0]) || file[1] != "hirsel" {
+            return Error("expected a direct member source file")
+        }
+        list.push(mut sources, (clone(path), member_module(cfg_text(doc, v)?)?))
+    }
+    if list.is_empty(sources) { return Error("missing sources") }
+    let mut edges: List[(String, String, String)] = list.new()
+    for (alias, v) in cfg_pairs(doc, "dependencies")? {
+        if !local_word(alias) || alias == "core" || !cfg_is(doc, v, source.hcfg.CALL, "Path") {
+            return Error("expected a local Path binding")
+        }
+        cfg_fields(doc, v, ["package", "major", "path", "authority"])?
+        let auth = source.hcfg.node(doc, cfg_get(doc, v, "authority")?)
+        if auth.kind != source.hcfg.LIST || auth.count != 0 { return Error("nonempty Path authority") }
+        let package = cfg_text(doc, cfg_get(doc, v, "package")?)?
+        let path = cfg_text(doc, cfg_get(doc, v, "path")?)?
+        let n = source.hcfg.node(doc, cfg_get(doc, v, "major")?)
+        if n.kind != source.hcfg.LITERAL { return Error("expected major") }
+        let start: u64 = int.widen(n.span.start)
+        let major = member_number(list.slice(doc.source, start, start + int.widen(n.span.len)))?
+        list.push(mut edges, (clone(alias), "\(package)@\(major)", take path))
+    }
+    Ok(LocalMember(
+        dir: clone(dir), root: clone(string.slice(name, 6, len)), id: "\(name)@\(parts[0])",
+        version: take version, sources: take sources, edges: take edges, program: member_program(doc)?,
+    ))
+}
+
+// One major per local name. Sort by name, not by the spelling of name@major.
+// Two aliases of a member create two bindings but only one lock edge.
+fn workspace_members(mut files: Map[String, Bytes]) -> Result[List[LocalMember], String] {
+    let doc = cfg_document(captured_file(mut files, "hirsel.hcfg")?, "Workspace", ["members"])?
+    let dirs = cfg_get(doc, source.hcfg.root(), "members")?
+    let n = source.hcfg.node(doc, dirs)
+    if n.kind != source.hcfg.LIST { return Error("expected workspace members") }
+    let mut names: List[String] = list.new()
+    let mut by_name: Map[String, LocalMember] = map.new()
+    for i in 0u32 .. n.count {
+        let dir = cfg_text(doc, source.hcfg.child(doc, dirs, i))?
+        if !local_word(dir) { return Error("expected direct member directory") }
+        let row = local_member(dir, captured_file(mut files, "\(dir)/hirsel.hcfg")?)?
+        if option.is_some(map.get(by_name, row.root)) { return Error("duplicate local package name") }
+        list.push(mut names, clone(row.root))
+        map.insert(mut by_name, clone(row.root), take row)
+    }
+    list.sort_ordered(mut names)
+    let mut rows: List[LocalMember] = list.new()
+    for name in names {
+        let Some(take row) = map.remove(mut by_name, name) else { return Error("missing member") }
+        list.push(mut rows, take row)
+    }
+    Ok(take rows)
+}
+
+fn frozen_members(rows: List[LocalMember], lock: Bytes) -> Result[List[source.syntax.Package], String] {
+    let mut packages = toolchain()
+    let mut by_id: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(rows) { map.insert(mut by_id, clone(rows[i].id), i) }
+    let mut text = "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n"
+    for row in rows {
+        let mut aliases: List[source.syntax.Binding] = list.new()
+        let mut targets: List[u64] = list.new()
+        for (alias, id, path) in row.edges {
+            let Some(j) = map.get(by_id, id) else { return Error("missing frozen dependency \(id)") }
+            if path != "../\(rows[j].dir)" { return Error("wrong member path for \(id)") }
+            list.push(mut aliases, source.syntax.Binding(alias: clone(alias), package: int.narrow(j + 2)))
+            list.push(mut targets, j)
+        }
+        list.push(mut packages, source.syntax.Package(id: clone(row.id), root: clone(row.root), aliases: take aliases))
+        string.push(mut text, "        (\"\(row.id)\", LockRow(\n            kind: Member(\n")
+        string.push(mut text, "                version: \"\(row.version)\",\n                dir: \"\(row.dir)\",\n")
+        string.push(mut text, "            ),\n            edges: [")
+        list.sort_ordered(mut targets)
+        for k in 0u64 .. list.len(targets) {
+            if k > 0 {
+                if targets[k] == targets[k - 1] { continue }
+                string.push(mut text, ", ")
+            }
+            string.push(mut text, "\"\(rows[targets[k]].id)\"")
+        }
+        string.push(mut text, "],\n        )),\n")
+    }
+    string.push(mut text, "    ],\n)\n")
+    if string.as_bytes(text) != lock { return Error("frozen member lock mismatch") }
+    Ok(take packages)
+}
+
+// Only the selected production closure is a build input. No recursion on
+// untrusted graph depth, and a diamond adds the shared member just once.
+fn member_order(packages: List[source.syntax.Package], start: u64) -> Result[List[u64], String] {
+    let mut state: List[u8] = list.new()
+    list.fill(mut state, list.len(packages), 0)
+    let mut stack: List[(u64, u64)] = [(start, 0u64)]
+    let mut order: List[u64] = list.new()
+    while let Some((i, edge)) = list.pop(mut stack) {
+        state[i] = 1
+        let aliases = view packages[i].aliases
+        if edge == list.len(aliases) {
+            state[i] = 2
+            list.push(mut order, i)
+        } else {
+            let j: u64 = int.widen(aliases[edge].package)
+            if state[j] == 1 { return Error("member dependency cycle") }
+            list.push(mut stack, (i, edge + 1))
+            if state[j] == 0 { list.push(mut stack, (j, 0)) }
+        }
+    }
+    if list.len(order) + 2 != list.len(packages) { return Error("capture outside selected closure") }
+    Ok(take order)
+}
+
+pub type MemberInput {
+    text: Bytes,
+    units: List[source.syntax.Unit],
+    packages: List[source.syntax.Package],
+    selected: u32,
+    module: List[String],
+    function: String
+}
+
+pub fn member_input(raw: Bytes, dir: String) -> Result[MemberInput, String] {
+    let mut files = capture_files(raw)?
+    let rows = workspace_members(mut files)?
+    let packages = frozen_members(rows, captured_file(mut files, "hirsel.lock")?)?
+    let mut selected: Option[u64] = None
+    for i in 0u64 .. list.len(rows) {
+        if rows[i].dir == dir { selected = Some(i) }
+    }
+    let Some(head) = selected else { return Error("missing selected member") }
+    let Some((module, function)) = view rows[head].program else { return Error("missing member program") }
+    let mut text: Bytes = list.new()
+    let mut units: List[source.syntax.Unit] = list.new()
+    for p in member_order(packages, head + 2)? {
+        let row = view rows[p - 2]
+        for (path, parts) in row.sources {
+            let name = "\(row.dir)/\(path)"
+            let data = captured_file(mut files, name)?
+            list.push(mut units, source.syntax.Unit(
+                name: take name, package: int.narrow(p), module: clone(parts), start: list.len(text), len: list.len(data),
+            ))
+            list.append(mut text, data)
+        }
+    }
+    if map.len(files) != 0 { return Error("unclaimed captured file") }
+    Ok(MemberInput(
+        text: take text, units: take units, packages: take packages,
+        selected: int.narrow(head + 2), module: clone(module), function: clone(function),
+    ))
+}
+
+pub fn read_member(input: MemberInput, max_bytes: u64, prior: SourceReads, mut next: SourceReads)
+    -> Result[source.syntax.Module, source.syntax.Fault] {
+    let mut names: List[String] = list.new()
+    let mut owners: List[source.syntax.Owner] = list.new()
+    let mut ends: List[u64] = list.new()
+    for unit in input.units {
+        list.push(mut names, clone(unit.name))
+        list.push(mut owners, source.syntax.Owner(package: unit.package, module: clone(unit.module)))
+        list.push(mut ends, unit.start + unit.len)
+    }
+    read_sources(clone(input.text), names, owners, ends, clone(input.packages), max_bytes, list.new(), prior, mut next)
+}
+
+pub fn member_entry(input: MemberInput, m: source.syntax.Module) -> Result[u32, String] {
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        let u = view m.units[int.widen(f.unit)]
+        if u.package == input.selected && u.module == input.module && spelled(m, f.name, input.function) {
+            if f.visibility != source.syntax.PUBLIC || f.generics.len != 0 || f.test {
+                return Error("expected a public nongeneric program entry")
+            }
+            return Ok(int.narrow(i))
+        }
+    }
+    Error("missing program entry")
+}
+
+// A conservative empty-authority slice. Include uncalled functions and
+// instantiated bodies. No handle or implicit stream operation is admitted.
+fn member_authority(m: source.syntax.Module, c: Ctx, entry: u32) -> Result[(), Refusal] {
+    if int.widen(entry) >= list.len(m.functions) { return Error(refuse(m, 0, "missing program entry")) }
+    let name = m.functions[int.widen(entry)].name
+    let sig = view c.signatures[int.widen(entry)]
+    if !list.is_empty(sig.params) || c.tys[int.widen(sig.result)] != types.ResultOf(ok: types.UNIT, err: types.EXIT) {
+        return Error(refuse(m, name, "expected a no-grant process returning Result[(), Exit]"))
+    }
+    for t in c.local_ty {
+        if types.is_grant(t) || types.is_owned_handle(t) {
+            return Error(refuse(m, name, "member capability unsupported"))
+        }
+    }
+    for i in 0u64 .. list.len(c.kind) {
+        let k = c.kind[i]
+        if types.is_grant(c.types[i]) || types.is_owned_handle(c.types[i])
+            || k == STREAM_PROVIDER || k == HANDLE_CALL || k == HANDLE_TAKE || k == HOST_CALL
+            || k == ENV_CALL || k == WRITE_BYTES || k == STDIN_READ || k == ARGS_LEN || k == ARGS_GET {
+            let at = token_of(m, source.syntax.ExprId(index: int.narrow(i)))
+            return Error(refuse(m, at, "member operation exceeds empty authority"))
+        }
+    }
+    Ok(())
+}

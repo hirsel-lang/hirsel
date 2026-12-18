@@ -236,6 +236,7 @@ type ShellInput {
 
 // One parsed source request: the module text, its units and what the mode emits onto.
 type SourceRequest {
+    selected: Option[u32],
     module: source.syntax.Module,
     text: Bytes,
     units: List[source.syntax.Unit],
@@ -252,6 +253,9 @@ fn source_request(
     extra: List[String],
     take raw: Bytes,
 ) -> Result[SourceRequest, (u8, String)] {
+    if !list.is_empty(extra) && extra[0] == "--package" {
+        return package_request(prior, mut next, mode, extra, raw)
+    }
     if mode == "standalone" {
         let (n, descriptor, grants, first) = match standalone_args(extra) {
             Ok(take x) => x,
@@ -271,6 +275,7 @@ fn source_request(
             Error(why) => return Error((65, why)),
         }
         return Ok(SourceRequest(
+            selected: None,
             module: take m,
             text: take text,
             units: take units,
@@ -288,11 +293,48 @@ fn source_request(
         Error(why) => return Error((65, why)),
     }
     Ok(SourceRequest(
+        selected: None,
         module: take m,
         text: take text,
         units: take units,
         grants: take grants,
         shell: None,
+    ))
+}
+
+// check|standalone --package MEMBER SHA256 [--shell N --descriptor HEX]
+// After the optional shell: captured (path, data) byte pairs, each field
+// prefixed by its u32 little-endian length. SHA256 binds that entire capture.
+fn package_request(
+    prior: check.SourceReads, mut next: check.SourceReads, mode: String, extra: List[String], raw: Bytes,
+) -> Result[SourceRequest, (u8, String)] {
+    if list.len(extra) < 3 || list.len(raw) > MAX_REQUEST_BYTES {
+        return Error((64, "expected member and capture digest within request limit"))
+    }
+    let Some(pin) = hex_digest(extra[2]) else { return Error((64, "invalid capture digest")) }
+    let mut start = 0u64
+    let mut shell: Option[ShellInput] = None
+    if mode == "standalone" {
+        let flags = list.slice(extra, 3, list.len(extra))
+        let (n, descriptor, grants, first) = standalone_args(flags) ?=> |why| (64u8, clone(why))
+        if n > list.len(raw) || !list.is_empty(grants) || first != list.len(flags) {
+            return Error((64, "expected only a registered shell for package build"))
+        }
+        start = n
+        shell = Some(ShellInput(bytes: clone(list.slice(raw, 0, n)), descriptor: take descriptor))
+    } else if mode != "check" || list.len(extra) != 3 {
+        return Error((64, "expected check or standalone package request"))
+    }
+    let capture = list.slice(raw, start, list.len(raw))
+    if standalone.sha256_bytes(capture) != pin { return Error((65, "capture digest mismatch")) }
+    let input = check.member_input(capture, extra[1]) ?=> |why| (65u8, clone(why))
+    let parsed = check.read_member(input, MAX_REQUEST_BYTES, prior, mut next)
+    let m = source_result(take parsed, input.text, input.units) ?=> |why| (65u8, clone(why))
+    let entry = check.member_entry(input, m) ?=> |why| (65u8, clone(why))
+    let check.MemberInput(text: take text, units: take units, ..) = take input
+    Ok(SourceRequest(
+        selected: Some(entry), module: take m, text: take text, units: take units,
+        grants: list.new(), shell: take shell,
     ))
 }
 
@@ -343,7 +385,14 @@ fn read_source(
     ends: List[u64],
     units: List[source.syntax.Unit],
 ) -> Result[source.syntax.Module, String] {
-    match check.read_resident(take raw, names, ends, MAX_REQUEST_BYTES, prior, mut next) {
+    let parsed = check.read_resident(take raw, names, ends, MAX_REQUEST_BYTES, prior, mut next)
+    source_result(take parsed, text, units)
+}
+
+fn source_result(
+    take parsed: Result[source.syntax.Module, source.syntax.Fault], text: Bytes, units: List[source.syntax.Unit],
+) -> Result[source.syntax.Module, String] {
+    match take parsed {
         Ok(take m) => Ok(take m),
         Error(source.syntax.Lexical(r)) => {
             let at = position(text, units, int.widen(r.span.start))
@@ -969,7 +1018,7 @@ fn handle_source(
     } else {
         Some(clone(rs.sem))
     }
-    let (c, diag) = match check.check_session(mut rs.sem, mut req.module) {
+    let (c, diag) = match check.check_session_entry(mut rs.sem, mut req.module, req.selected) {
         Ok(take x) => x,
         Error(r) => {
             let at = position(req.module.source, req.module.units, int.widen(r.span.start))
@@ -1249,7 +1298,7 @@ fn source_mode(take raw: Bytes, argv: Args, out: Stdout, err: Stderr) -> Result[
             return Error(Exit(status: status))
         }
     }
-    let c = match check.check(mut req.module) {
+    let c = match check.check_entry(mut req.module, req.selected) {
         Ok(take c) => c,
         Error(r) => {
             let at = position(req.module.source, req.module.units, int.widen(r.span.start))
