@@ -1,9 +1,10 @@
-"""Resolver exclusions for the private installer and ordinary direct executables."""
+"""Installer hop authority and exclusions for offline and direct executables."""
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 import installer_download as install
 
@@ -19,7 +20,32 @@ def without_lookup(image):
     assert not (found := sorted(filter(forbidden.fullmatch, names))), found
 
 
+def hops(driver, root, client):
+    local = root / "hops"
+    sources = local / "sources"
+    sources.mkdir(parents=True)
+    units = [("cli_generation", "generation"), ("hirsel_install", "installer"),
+             ("hirsel_install_download", "installer"), ("installer_resolver", "main"),
+             ("installer_resolver_laws", "main")]
+    for stem, _ in units:
+        name = f"{stem}.hirsel"
+        (sources / name).symlink_to(install.SOURCES / name)
+    for stem in ("broker", "worker", "client", "ceiling"):
+        name = f"{stem}.hirsel"
+        (sources / name).symlink_to(install.ROOT / "core/hosts/resolver" / name)
+        units.append((stem, "main"))
+    with patch.object(install, "SOURCES", sources):
+        binary = install.build(driver, local, units, "Stdout, Clock, Random, Tasks", client=client)
+    work = local / "cold"
+    work.mkdir()
+    run = install.offline(binary, work)
+    assert (run.returncode, run.stdout, run.stderr) == (0, b"installer hops accepted\n", b""), run
+    assert not list(work.iterdir())
+    print("checked published, redirect, rolling and mirror lookup scopes with served Net", flush=True)
+
+
 def check(driver, root, client):
+    hops(driver, root, client)
     local = root / "offline"
     local.mkdir()
     binary = install.download_binary(driver, local, client)
