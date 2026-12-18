@@ -3,22 +3,36 @@
 // borrow depends. Bit 1 follows the base, bit 2 goes through storage
 // that may move when a carrier grows.
 fn index_loans(raw: Bytes, b: LocalBody, mut p: Places, mut d: Debit) -> Result[(), AdmissionError] {
+    let n = list.len(b.values)
     for inst in b.instructions {
-        if inst.opcode != 12 && inst.opcode != 18 { continue }
+        let t = inst.opcode
+        if t != 12 && t != 13 && t != 18 { continue }
         let r = view inst.operands.refs
-        let result: u64 = int.widen(r[0].id)
-        if b.lanes[result] != 12 { continue }
-        let place = view p.addresses[int.widen(r[1].id)]
-        let Some(v) = place.base else { continue }
-        if inst.opcode == 12 && ((!place.holder && !place.data_word) || raw[r[1].end] == 1) { continue }
+        let v: u64 = int.widen(r[if t == 13 { 1u64 } else { 0u64 }].id)
+        if b.lanes[v] != 12 { continue }
+        let place = view p.addresses[int.widen(r[if t == 13 { 0u64 } else { 1u64 }].id)]
+        if t == 12 && raw[r[1].end] == 1 { continue }
+        if option.is_none(place.node) && (t == 13 || option.is_none(place.base) ||
+            (t == 12 && !place.holder && !place.data_word)) { continue }
         if list.is_empty(p.borrowers) {
-            let n = list.len(b.values)
-            charge(mut d, n*16)?
-            p.borrowers = zeros(n)
-            p.lenders = zeros(n)
+            let count = n+list.len(p.paths)
+            charge(mut d, count*16)?
+            p.borrowers = zeros(count)
+            p.lenders = zeros(count)
         }
-        p.lenders[int.widen(v)] = 1
-        p.borrowers[result] = 1
+        // Slot words and values share the same transfer rules. Two
+        // addresses spelling the same word must replace the same row.
+        if let Some(node) = place.node {
+            if t == 13 {
+                p.borrowers[n+node] = 1
+                p.lenders[v] = 1
+                continue
+            }
+            if t == 18 || place.holder || place.data_word { p.lenders[n+node] = 1 }
+        } else if let Some(base) = place.base {
+            p.lenders[int.widen(base)] = 1
+        }
+        p.borrowers[v] = 1
     }
     if list.is_empty(p.borrowers) { return Ok(()) }
     // Only the two endpoints and the parameters that can receive
@@ -44,7 +58,7 @@ fn index_loans(raw: Bytes, b: LocalBody, mut p: Places, mut d: Debit) -> Result[
             }
         }
     }
-    for i in 0u64 .. list.len(b.values) {
+    for i in 0u64 .. list.len(p.borrowers) {
         if p.borrowers[i] != 0 {
             p.loan_count += 1
             p.borrowers[i] = p.loan_count
@@ -72,39 +86,105 @@ fn end_loans(p: Places, mut now: Flow, value: u64, mask: u8) {
     }
 }
 
-fn loan_effect(raw: Bytes, b: LocalBody, p: Places, inst: Instruction, results: List[Reference], mut now: Flow) {
-    if p.cols == 0 { return }
+fn inherit_loan(p: Places, mut now: Flow, dest: u64, source: u64, mask: u8) {
+    let width = p.cols+1
+    let at = (p.borrowers[dest]-1)*width
+    let from = p.borrowers[source]
+    if from != 0 {
+        let via = (from-1)*width
+        for j in 0u64 .. width { now.loans[at+j] = now.loans[via+j] }
+    } else {
+        list.fill_slice(mut now.loans, at, width, 0u8)
+    }
+    if mask != 0 {
+        let i = at+p.lenders[source]
+        now.loans[i] = now.loans[i] | mask
+    }
+}
+
+// Only descendants in a different case die when setting a tag.
+// Reasserting the active case preserves references into its payload.
+fn invalidate_places(p: Places, mut now: Flow, root: u64, keep: Option[u32], mask: u8, clear: bool) {
+    let n = list.len(p.borrowers)-list.len(p.paths)
+    for node in root .. list.len(p.paths) {
+        let id = n+node
+        if p.borrowers[id] == 0 && p.lenders[id] == 0 { continue }
+        if !place_contains(p, root, node) { continue }
+        if let Some(tag) = keep {
+            if node == root { continue }
+            let mut k = node
+            while p.paths[k].parent != root { k = p.paths[k].parent }
+            if p.paths[k].tag != 2 || p.paths[k].x == tag { continue }
+        }
+        if mask != 0 { end_loans(p, mut now, id, mask) }
+        if clear && p.borrowers[id] != 0 {
+            list.fill_slice(mut now.loans, (p.borrowers[id]-1)*(p.cols+1), p.cols+1, 0u8)
+        }
+    }
+}
+
+fn loan_effect(raw: Bytes, b: LocalBody, p: Places, inst: Instruction, results: List[Reference], mut now: Flow) -> Result[(), AdmissionError] {
+    if p.cols == 0 { return Ok(()) }
     let width = p.cols+1
     let r = view inst.operands.refs
     let t = inst.opcode
+    let n = list.len(b.values)
     for result in results {
         let k = p.borrowers[int.widen(result.id)]
         if k != 0 { list.fill_slice(mut now.loans, (k-1)*width, width, 0u8) }
     }
-    if t == 18 || t == 12 {
-        let dest = p.borrowers[int.widen(r[0].id)]
-        if dest == 0 { return }
-        let place = view p.addresses[int.widen(r[1].id)]
-        let Some(v) = place.base else { return }
-        let src = p.lenders[int.widen(v)]
-        let at = (dest-1)*width
-        let from = p.borrowers[int.widen(v)]
-        if from != 0 {
-            let via = (from-1)*width
-            for j in 1u64 .. width { now.loans[at+j] = now.loans[via+j] }
-        }
-        now.loans[at+src] = if place.indirect || place.data_word { 2u8 } else { 1u8 }
-        return
+    if t == 14 || t == 15 {
+        invalidate_places(p, mut now, int.widen(r[0].id), None, if t == 15 { 3u8 } else { 0u8 }, true)
+        return Ok(())
     }
-    if t != 31 && t != 23 && t != 38 && t != 56 && t != 57 && t != 58 && t != 59 { return }
+    if t == 25 || t == 13 {
+        let Some(node) = p.addresses[int.widen(r[0].id)].node else { return Ok(()) }
+        if t == 25 {
+            let mut cursor = r[0].end
+            invalidate_places(p, mut now, node, Some(index(raw, mut cursor)?), 3, true)
+        } else if p.borrowers[n+node] != 0 {
+            let src: u64 = int.widen(r[1].id)
+            if b.lanes[src] == 12 && now.consumed[src] == 0 {
+                inherit_loan(p, mut now, n+node, src, 1)
+            } else {
+                list.fill_slice(mut now.loans, (p.borrowers[n+node]-1)*width, width, 0u8)
+            }
+        }
+        return Ok(())
+    }
+    if t == 18 || t == 12 {
+        let dest: u64 = int.widen(r[0].id)
+        let place = view p.addresses[int.widen(r[1].id)]
+        if t == 12 && raw[r[1].end] == 1 {
+            if let Some(node) = place.node { invalidate_places(p, mut now, node, None, 3, true) }
+            return Ok(())
+        }
+        if p.borrowers[dest] == 0 { return Ok(()) }
+        let mask = if place.indirect || place.data_word { 2u8 } else { 1u8 }
+        if let Some(node) = place.node {
+            if t == 18 || place.holder || place.data_word {
+                now.loans[(p.borrowers[dest]-1)*width+p.lenders[n+node]] = mask
+            } else {
+                inherit_loan(p, mut now, dest, n+node, 0)
+            }
+        } else if let Some(v) = place.base {
+            inherit_loan(p, mut now, dest, int.widen(v), mask)
+        }
+        return Ok(())
+    }
+    if t != 31 && t != 23 && t != 38 && t != 56 && t != 57 && t != 58 && t != 59 { return Ok(()) }
     for arg in r {
         if arg.kind != AddressRef || (t == 57 && arg.start != r[0].start) { continue }
         let a = view b.addresses[int.widen(arg.id)]
         let base = view a.refs[0]
-        if base.kind != ValueRef || raw[base.end] != 0 { continue }
         let mask = if t == 31 || (t == 56 && arg.start == r[1].start) { 3u8 } else { 2u8 }
-        end_loans(p, mut now, int.widen(base.id), mask)
+        if let Some(node) = p.addresses[int.widen(arg.id)].node {
+            invalidate_places(p, mut now, node, None, mask, mask == 3)
+        } else if base.kind == ValueRef && raw[base.end] == 0 {
+            end_loans(p, mut now, int.widen(base.id), mask)
+        }
     }
+    Ok(())
 }
 
 // Read both borrower and owner arguments from the pre-edge state.

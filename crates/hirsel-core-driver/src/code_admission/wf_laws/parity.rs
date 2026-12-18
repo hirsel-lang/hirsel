@@ -2,7 +2,7 @@ use super::*;
 
 // Fix expected refusals independently. Both verifiers see the same
 // canonical body, including its writer-assigned local numbers.
-fn parity_laws(cases: &[(&str, &str)]) {
+pub(super) fn parity_laws(cases: &[(&str, &str)]) {
     use hirsel_core_ir::{decode::DecodeBudget, text, wf};
     for &(source, expected) in cases {
         let module = text::parse(source).unwrap_or_else(|e| panic!("{}: {}", e.line, e.message));

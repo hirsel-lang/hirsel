@@ -1,3 +1,4 @@
+mod held;
 mod parity;
 
 use super::code_store::publication::body_laws;
@@ -420,6 +421,8 @@ fn f2 = n2 g2 extern
 #[test]
 fn admission_rejects_use_after_drop_before_codegen() {
     parity::projected_writes();
+    held::retag();
+    held::held_words();
     let uad_entry = r#"core v1
 type t0 = resource "app@1/main/R" drop f3 { id: u64 }
 sig g0 = () -> ()
