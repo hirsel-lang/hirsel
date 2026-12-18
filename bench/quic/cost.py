@@ -22,7 +22,10 @@ The receive side is timed in process by batch.hirsel: one full 64-packet udp_rec
 10th and 90th percentile are reported.
 
 The quic package comes from the commit core/programs/realtime_cohort pins, staged
-under OUT. --tree builds the Hirsel programs from another checkout's pinned quic and bench/quic
+under OUT. cost_quinn.rs is the frozen external control (bench/http/controls.py, crate quic),
+read from the --rust-control extraction root and checked by SHA-256. It builds against a
+clean checkout of quinn at QUINN_COMMIT (--quinn) whose Cargo.lock has QUINN_LOCK_SHA256;
+`build` refuses anything else. --tree builds the Hirsel programs from another checkout's pinned quic and bench/quic
 (a before arm) instead of this one's.
 
 `build` builds both senders and the receiver. `measure` runs the pairs and the count; run it
@@ -30,6 +33,7 @@ inside a shielded hold:
     python3 core/tools/timing_shield.py run -- python3 bench/quic/cost.py measure OUT
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -55,7 +59,8 @@ from measurement_artifacts import (  # noqa: E402
     phase_allocations,
 )
 
-QUINN_COMMIT = '75d08d9'
+QUINN_COMMIT = '75d08d9800b339b54eb51d68c9be5220163a462b'
+QUINN_LOCK_SHA256 = '017b55a4920c1f9200d24f74a3ab0fb0a4e908ce0cadebd466a11fd070e7540e'
 BYTES = 1 << 30
 PAIRS = 7
 BATCH_ROUNDS = 2000
@@ -65,11 +70,15 @@ GRANTS = ['--grant', 'Clock', '--grant', 'Random', '--grant', 'Stdout',
 TICK = os.sysconf('SC_CLK_TCK')
 
 
-def interop(out):
-    spec = importlib.util.spec_from_file_location('quic_interop', out / 'interop.py')
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def interop(out):
+    return load('quic_interop', out / 'interop.py')
 
 
 def library(name, extra=()):
@@ -121,14 +130,20 @@ def build_hirsel(out, tree):
                        env=os.environ | {'HIRSEL_MEMORY_LIMIT': '2G'})
 
 
-def build_quinn(out, quinn):
+def build_quinn(out, quinn, control):
+    source = load('controls', ROOT / 'bench/http/controls.py').verified(control, 'quic')
     head = subprocess.check_output(['git', '-C', str(quinn), 'rev-parse', 'HEAD'], text=True).strip()
-    if not head.startswith(QUINN_COMMIT):
+    if head != QUINN_COMMIT:
         raise SystemExit(f'{quinn} is at {head}, not quinn {QUINN_COMMIT}')
+    if changed := subprocess.check_output(['git', '-C', str(quinn), 'status', '--porcelain'], text=True):
+        raise SystemExit(f'{quinn} differs from quinn {QUINN_COMMIT}:\n{changed}')
+    lock = (quinn / 'Cargo.lock').read_bytes()
+    if hashlib.sha256(lock).hexdigest() != QUINN_LOCK_SHA256:
+        raise SystemExit(f'{quinn}/Cargo.lock: expected SHA-256 {QUINN_LOCK_SHA256}')
     crate = out / 'quinn-cost'
     (crate / 'src').mkdir(parents=True, exist_ok=True)
-    (crate / 'src/main.rs').write_text((HERE / 'cost_quinn.rs').read_text())
-    (crate / 'Cargo.lock').write_text((quinn / 'Cargo.lock').read_text())
+    (crate / 'src/main.rs').write_bytes(source['bench/quic/cost_quinn.rs'])
+    (crate / 'Cargo.lock').write_bytes(lock)
     (crate / 'Cargo.toml').write_text(
         '[package]\nname = "cost_quinn"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n'
         f'[dependencies]\nquinn = {{ path = "{quinn}/quinn" }}\n'
@@ -229,7 +244,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=['build', 'measure', 'batch'])
     parser.add_argument('output', type=Path)
-    parser.add_argument('--quinn', type=Path, default=Path('/tmp/ref-quinn'))
+    parser.add_argument('--quinn', type=Path, help=f'clean checkout of quinn at {QUINN_COMMIT} (build)')
+    parser.add_argument('--rust-control', type=Path, help='extraction root of the frozen Rust controls (build)')
     parser.add_argument('--bytes', type=int, default=BYTES)
     parser.add_argument('--pairs', type=int, default=PAIRS)
     parser.add_argument('--tree', type=Path, default=ROOT)
@@ -237,9 +253,11 @@ def main():
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    if args.command == 'build' and (args.quinn is None or args.rust_control is None):
+        parser.error('build requires --quinn and --rust-control')
     if args.command == 'build':
         build_hirsel(out, args.tree.resolve())
-        build_quinn(out, args.quinn.resolve())
+        build_quinn(out, args.quinn.resolve(), args.rust_control.resolve())
         return 0
     if args.command == 'batch':
         print(json.dumps(batch(out, args.rounds), indent=2))

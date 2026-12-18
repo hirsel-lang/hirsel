@@ -1,4 +1,4 @@
-"""Frozen external Rust peers for the network, multicore and Frames benchmarks.
+"""Frozen external Rust peers for the network, QUIC, multicore and Frames benchmarks.
 
 Each crate is the original source at REVISION of UPSTREAM, extracted offline to a
 directory that keeps repository-relative paths (see README.md). Every pinned file is
@@ -44,6 +44,10 @@ CRATES = {
         "src/bin/regimes.rs": "abe574a0e807bc92272e31ca237749102e9963db41b9896c28bcd2eea68dfbbf",
         "src/bin/runtime.rs": "697fde6a6e0e210067eede4d6fedfbcf2ff94f5b11eae1cd6a241ac2175bcc65",
         "src/bin/s0.rs": "90205de12002baf6de11c701f9e66167f7353afbee2d54fede3f2975f2297047",
+    }),
+    # quinn's sender and receiver for the QUIC cost target, built against quinn by bench/quic/cost.py.
+    "quic": ("bench/quic", {
+        "cost_quinn.rs": "a3377e734ded573f658a46fe28f79eb1c2d82b59716b2ebdb72ce84d535e56d3",
     }),
     # The Rust client of the nightly Frames ceiling, built against the kernel and Place
     # bindings `hirsel sdk rust-remote` generates for this checkout (core/tools/client_corpus.py).
