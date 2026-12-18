@@ -1,0 +1,333 @@
+// A fresh mark per key avoids clearing the entire type table per member.
+pub opaque type TypeMarks {
+    key: u64,
+    marks: List[u64],
+    lines: List[List[u32]]
+}
+
+pub fn type_marks(c: Checked) -> TypeMarks {
+    let mut marks: List[u64] = list.new()
+    list.fill(mut marks, list.len(c.tys), 0u64)
+    TypeMarks(key: 0, marks: take marks, lines: list.new())
+}
+
+fn is_local_expr(m: source.syntax.Module, e: u32, k: u8, raw_t: u32) -> bool {
+    k == LOCAL
+        || match source.syntax.expr(m, source.syntax.ExprId(index: e)) {
+            RegionBlock(..) => raw_t != NONE,
+            TryMap(..) => raw_t != NONE,
+            _ => false,
+        }
+}
+
+fn local_offset(raw: u32, base: u64, end: u64) -> Option[u32] {
+    let id: u64 = int.widen(raw)
+    if id < base || id >= end { return None }
+    Some(int.narrow(id - base))
+}
+
+// Finalizer locals follow the last function's locals in `c.local_ty`.
+fn function_local_end(c: Checked, i: u64) -> u64 {
+    if i + 1 < list.len(c.local_base) {
+        return int.widen(c.local_base[i + 1])
+    }
+    let mut end = list.len(c.local_ty)
+    for local in c.finalizer_self {
+        if local != NONE && int.widen(local) < end {
+            end = int.widen(local)
+        }
+    }
+    end
+}
+
+pub fn body_site(
+    m: source.syntax.Module,
+    c: Checked,
+    i: u64,
+    mut seen: TypeMarks,
+) -> Option[String] {
+    if i >= list.len(c.body_nodes) { return None }
+    let Some(nodes) = view c.body_nodes[i] else { return None }
+    let first = source.syntax.token(m, nodes.first_token)
+    if first.kind != source.lex.LBRACE { return None }
+    Some(source_site(m, mut seen.lines, first.span.start))
+}
+
+// Bind the resolved columns and function-local slots relative to `local_base[i]`
+// so local edits in earlier functions do not perturb unrelated body keys.
+// Callers that emit absolute source sites bind `body_site` separately.
+pub fn resolved_body(
+    m: source.syntax.Module,
+    c: Checked,
+    i: u64,
+    mut seen: TypeMarks,
+) -> Option[Inline[u32, 8]] {
+    if i >= list.len(c.body_nodes) || i >= list.len(c.local_base) { return None }
+    let Some(nodes) = view c.body_nodes[i] else { return None }
+    let base: u64 = int.widen(c.local_base[i])
+    let end = function_local_end(c, i)
+    if base > end || end > list.len(c.local_ty) || end > list.len(c.local_mut) { return None }
+    let mut buf: Bytes = list.new()
+    seen.key += 1
+    put_u8(mut buf, 0x51)
+    put_digest(mut buf, nodes.structure)
+    put_u64(mut buf, end - base)
+    for local in base .. end {
+        physical_type(mut buf, c, mut seen, c.local_ty[local])
+        put_bool(mut buf, c.local_mut[local])
+    }
+    put_u64(mut buf, list.len(nodes.exprs))
+    for e in nodes.exprs {
+        let j: u64 = int.widen(e)
+        let k = c.kind[j]
+        let raw_t = c.target[j]
+        physical_type(mut buf, c, mut seen, c.types[j])
+        if k == CONSTANT && !c.constant[j] {
+            // Inline initializers can read checked nodes outside this body.
+            let cid: u64 = int.widen(raw_t)
+            if list.is_empty(c.const_words[cid]) {
+                let x = m.constants[cid].value
+                if x.index == source.syntax.NO_BODY { return None }
+                let source.syntax.Literal(..) = source.syntax.expr(m, x) else { return None }
+            }
+        }
+        if let Some(plan) = map.get(c.formats, e) {
+            put_u32(mut buf, plan.init)
+            for piece in plan.pieces {
+                if let FormatField(render: r, ..) = piece {
+                    match r {
+                        FormatInteger(field: f, size: s, byte: b, ..)
+                        | FormatFloat(field: f, size: s, byte: b, ..) => put_ids(mut buf, [f, s, b]),
+                        FormatChar(size: s, byte: b)
+                        | FormatAligned(padding: s, byte: b, ..) => put_ids(mut buf, [s, b]),
+                        FormatBool(f) | FormatHex(f) => put_u32(mut buf, f),
+                        FormatText => {}
+                    }
+                }
+            }
+        }
+        put_u8(mut buf, k)
+        if k == CALL_VALUE {
+            physical_type(mut buf, c, mut seen, raw_t)
+        } else if is_local_expr(m, e, k, raw_t) {
+            put_u32(mut buf, local_offset(raw_t, base, end)?)
+        } else if k == CLOSURE {
+            let lifted_id: u64 = int.widen(raw_t)
+            if lifted_id >= list.len(c.lifted) { return None }
+            let row = view c.lifted[lifted_id]
+            let first: u64 = int.widen(row.first)
+            if first < base || first > end { return None }
+            put_u32(mut buf, raw_t)
+            put_u32(mut buf, int.narrow(first - base))
+            physical_type(mut buf, c, mut seen, row.ty)
+            put_u64(mut buf, list.len(row.captures))
+            for cap in row.captures { put_u32(mut buf, local_offset(cap, base, end)?) }
+            put_u64(mut buf, list.len(row.writes))
+            for w in row.writes { put_u32(mut buf, local_offset(w, base, end)?) }
+        } else {
+            put_u32(mut buf, raw_t)
+        }
+        put_bool(mut buf, c.constant[j])
+        put_u64(mut buf, c.bits[j])
+    }
+    put_u64(mut buf, list.len(nodes.stmts))
+    for s in nodes.stmts {
+        let b = c.binds[int.widen(s)]
+        if b == NONE {
+            put_u8(mut buf, 0)
+        } else {
+            put_u8(mut buf, 1)
+            put_u32(mut buf, local_offset(b, base, end)?)
+        }
+    }
+    put_u64(mut buf, list.len(nodes.pats))
+    for p in nodes.pats {
+        let j: u64 = int.widen(p)
+        let pk = c.pat_kind[j]
+        let pt = c.pat_target[j]
+        physical_type(mut buf, c, mut seen, c.pat_ty[j])
+        put_u8(mut buf, pk)
+        if pk == patterns.P_BIND {
+            put_u32(mut buf, local_offset(pt, base, end)?)
+        } else {
+            put_u32(mut buf, pt)
+        }
+        put_u64(mut buf, c.pat_bits[j])
+        put_u64(mut buf, c.pat_high[j])
+    }
+    put_u64(mut buf, list.len(nodes.pat_fields))
+    for k in nodes.pat_fields { put_u32(mut buf, c.pat_field[int.widen(k)]) }
+    put_u64(mut buf, list.len(nodes.args))
+    for a in nodes.args { put_u32(mut buf, c.arg_field[int.widen(a)]) }
+
+    // Lowering also reads literal pieces between format fields and the token
+    // before a pattern binding. Bind the complete block including those bytes.
+    let first = source.syntax.token(m, nodes.first_token)
+    if first.kind != source.lex.LBRACE { return None }
+    let mut depth = 1u64
+    for k in int.widen::[u32, u64](nodes.first_token) + 1 .. list.len(m.tokens) {
+        let t = m.tokens[k]
+        if t.kind == source.lex.LBRACE { depth += 1 }
+        if t.kind == source.lex.RBRACE {
+            depth -= 1
+            if depth == 0 {
+                list.append(mut buf, list.slice(m.source, int.widen(first.span.start), source.lex.end(t.span)))
+                return Some(digest_bytes(buf))
+            }
+        }
+    }
+    None
+}
+
+fn put_ids(mut buf: Bytes, ids: List[u32]) {
+    put_u64(mut buf, list.len(ids))
+    for id in ids { put_u32(mut buf, id) }
+}
+
+// Numeric type and symbol space shared by all native bodies. Bind declaration
+// order, physical layouts, borrowing and dispatch even for names no body calls
+// directly. Function-local types and mutability live in `resolved_body`, while
+// whole-program unwind changes flow through `Program.unwind`.
+pub fn resolved_headers(m: source.syntax.Module, c: Checked, mut seen: TypeMarks) -> Inline[u32, 8] {
+    let mut buf: Bytes = list.new()
+    put_u8(mut buf, 0x52)
+    seen.key += 1
+    put_u64(mut buf, list.len(m.units))
+    let owners = owner_prefixes(m)
+    for owner in owners { put_str(mut buf, owner) }
+    put_u64(mut buf, list.len(m.aliases))
+    for a in m.aliases {
+        put_str(mut buf, qualified_name(m, owners, a.unit, a.name))
+        put_u8(mut buf, a.visibility)
+        hash_type_expr(mut buf, m, a.ty)
+    }
+    put_u64(mut buf, list.len(m.functions))
+    for f in m.functions {
+        put_str(mut buf, qualified_name(m, owners, f.unit, f.name))
+        put_u32(mut buf, f.generics.len)
+        match f.result {
+            Some(t) => {
+                put_u8(mut buf, 1)
+                hash_type_expr(mut buf, m, t)
+            }
+            None => put_u8(mut buf, 0),
+        }
+    }
+    put_u64(mut buf, list.len(c.signatures))
+    for sig in c.signatures {
+        put_u64(mut buf, list.len(sig.params))
+        for t in sig.params { physical_type(mut buf, c, mut seen, t) }
+        list.append(mut buf, sig.modes)
+        physical_type(mut buf, c, mut seen, sig.result)
+    }
+    put_u64(mut buf, list.len(m.records))
+    for r in m.records {
+        put_str(mut buf, qualified_name(m, owners, r.unit, r.name))
+        put_u32(mut buf, r.fields.start)
+        put_u32(mut buf, r.fields.len)
+        put_bool(mut buf, r.is_resource)
+        put_bool(mut buf, r.is_scoped)
+        match r.finalizer {
+            Some(_) => put_u8(mut buf, 1),
+            None => put_u8(mut buf, 0),
+        }
+    }
+    put_u64(mut buf, list.len(m.sums))
+    for x in m.sums {
+        put_str(mut buf, qualified_name(m, owners, x.unit, x.name))
+        put_bool(mut buf, x.is_scoped)
+        put_u32(mut buf, x.variants.start)
+        put_u32(mut buf, x.variants.len)
+    }
+    put_u64(mut buf, list.len(m.variants))
+    for v in m.variants {
+        put_tok(mut buf, m, v.name)
+        put_u32(mut buf, v.fields.start)
+        put_u32(mut buf, v.fields.len)
+    }
+    put_u64(mut buf, list.len(c.field_ty))
+    for t in c.field_ty { physical_type(mut buf, c, mut seen, t) }
+    put_u64(mut buf, list.len(m.fields))
+    for f in m.fields {
+        put_tok(mut buf, m, f.name)
+        hash_type_expr(mut buf, m, f.ty)
+    }
+    put_u64(mut buf, list.len(m.constants))
+    for k in 0u64 .. list.len(m.constants) {
+        let d = m.constants[k]
+        put_str(mut buf, qualified_name(m, owners, d.unit, d.name))
+        // An unbound target declaration contributes its type alone.
+        put_bool(mut buf, d.value.index == source.syntax.NO_BODY)
+        if d.value.index == source.syntax.NO_BODY {
+            hash_type_expr(mut buf, m, d.ty)
+            continue
+        }
+        let at: u64 = int.widen(d.value.index)
+        physical_type(mut buf, c, mut seen, c.types[at])
+        put_u8(mut buf, c.kind[at])
+        put_u64(mut buf, c.bits[at])
+        hash_expr_structure(mut buf, m, d.value)
+        put_u64(mut buf, list.len(c.const_words[k]))
+        for word in c.const_words[k] { put_u64(mut buf, word) }
+    }
+    put_u64(mut buf, list.len(c.finalizer_self))
+    for local in c.finalizer_self { put_bool(mut buf, local != NONE) }
+    put_u64(mut buf, list.len(c.lifted))
+    for l in c.lifted {
+        physical_type(mut buf, c, mut seen, l.ty)
+        put_u64(mut buf, list.len(l.captures))
+        for local in l.captures {
+            physical_type(mut buf, c, mut seen, c.local_ty[int.widen(local)])
+        }
+    }
+    put_u64(mut buf, list.len(c.called))
+    for pair in c.called {
+        put_u32(mut buf, pair.0)
+        physical_type(mut buf, c, mut seen, pair.1)
+    }
+    put_u64(mut buf, c.static_count)
+    list.append(mut buf, c.statics)
+    digest_bytes(buf)
+}
+
+// Replay interns composite types on demand, so two otherwise identical
+// revisions may assign unrelated expression types different numbers.
+// Bind the ID and the full row of each type reached from this key. Nominal
+// rows lead into the field and variant tables bound in resolved_headers.
+fn physical_type(mut buf: Bytes, c: Checked, mut seen: TypeMarks, t: u32) {
+    put_u32(mut buf, t)
+    let i: u64 = int.widen(t)
+    if i < types.FIRST_COMPOSITE || i >= list.len(c.tys) { return }
+    if seen.marks[i] == seen.key {
+        put_u8(mut buf, 0)
+        return
+    }
+    seen.marks[i] = seen.key
+    put_u8(mut buf, 1)
+    put_str(mut buf, types.row_key(c.tys[i]))
+    match c.tys[i] {
+        types.Fixed | types.Formal(..) | types.RecordOf(_) | types.SumOf(_)
+        | types.RegionParam | types.CompactRef(..) | types.Stream(..) | types.FrozenBuffer => {}
+        types.Applied(base: a, args: b) | types.MapOf(k: a, v: b)
+        | types.ResultOf(ok: a, err: b) | types.TupleOf(head: a, rest: b)
+        | types.CallableOf(params: a, result: b, ..) => {
+            physical_type(mut buf, c, mut seen, a)
+            physical_type(mut buf, c, mut seen, b)
+        }
+        types.SecretOf(e) | types.ServedOf(e) | types.CallOf(e) | types.StaticFnOf(e) | types.ViewParamOf(e)
+        | types.SenderOf(e) | types.ReceiverOf(e) | types.SharedOf(e) | types.CellOf(e)
+        | types.BoxOf(e) | types.ArcOf(e) | types.ClientOf(e) | types.InboxOf(e)
+        | types.TaskOf(e) | types.LatestOf(e) | types.PublisherOf(e) | types.ReaderOf(e)
+        | types.ListOf(e) | types.DequeOf(e) | types.ColumnsOf(e) | types.SimdOf(lane: e, ..)
+        | types.InlineOf(element: e, ..) | types.OptionOf(e) | types.OptionViewOf(payload: e, ..) => {
+            physical_type(mut buf, c, mut seen, e)
+        }
+    }
+}
+
+pub fn resolved_helper(c: Checked, ty: u32, mut seen: TypeMarks) -> Inline[u32, 8] {
+    let mut buf: Bytes = [0x55]
+    seen.key += 1
+    physical_type(mut buf, c, mut seen, ty)
+    digest_bytes(buf)
+}

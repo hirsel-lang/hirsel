@@ -343,3 +343,138 @@ fn client_callback_forwards_one_ordered_grant_vector() -> Result[(), ()] {
     }
     Ok(())
 }
+
+@test
+fn local_lowering_reuse_skips_trailing_functions_across_local_edits() -> Result[(), ()] {
+    let base =
+        #|fn a() -> i64 { 20 }
+        #|fn b(x: i64) -> i64 { let mut y = x + 1; y += 2; y }
+        #|fn c(o: Option[i64]) -> i64 { match o { Some(v) => v + 1, None => 0 } }
+        #|fn d(r: Result[i64, i64]) -> Result[i64, i64] { let v = r ?=> |e| e + 1; Ok(v) }
+        #|fn main() -> i64 { a() + b(1) + c(Some(2)) + match d(Ok(3)) { Ok(v) => v, Error(e) => e } }
+        #|
+    let mut rs = main.resident_session()
+    let cold = native_revision(mut rs, "standalone", base)
+    assert(rs.code.inputs.lowered == 5)
+    let added = swap(base, "{ 20 }", "{ let t = 21i64; t }")
+    let warm = native_revision(mut rs, "standalone", added)
+    assert(warm.body != cold.body && rs.code.inputs.lowered == 1 && rs.code.inputs.reused == 4)
+    native_work(warm, 1, 4, "repaired")
+    let repeat = native_revision(mut rs, "standalone", added)
+    assert(repeat.body == warm.body && rs.code.inputs.lowered == 0 && rs.code.inputs.reused == 5)
+    let reverted = native_revision(mut rs, "standalone", base)
+    assert(reverted.body == cold.body && rs.code.inputs.lowered == 1 && rs.code.inputs.reused == 4)
+    let new_ty = swap(base, "{ 20 }", "{ let opt: Option[u16] = None; match opt { Some(_) => 1, None => 20 } }")
+    let new_ty_reply = native_revision(mut rs, "standalone", new_ty)
+    assert(new_ty_reply.body != cold.body && rs.code.inputs.lowered == 1 && rs.code.inputs.reused == 4)
+    let mut_changed = swap(base, "let mut y = x + 1; y += 2; y", "let y = x + 1; y + 2")
+    let mut_reply = native_revision(mut rs, "standalone", mut_changed)
+    assert(mut_reply.body != cold.body && rs.code.inputs.lowered == 2 && rs.code.inputs.reused == 3)
+    Ok(())
+}
+
+@test
+fn local_lowering_reuse_tracks_shifted_sites_and_skips_site_free_bodies() -> Result[(), ()] {
+    let base =
+        #|fn a() -> i64 { 20 }
+        #|fn pure(x: i64) -> i64 { let y = x; y }
+        #|fn checked(x: i64) -> i64 { let y = x + 1; y }
+        #|fn main() -> i64 { a() + pure(10) + checked(10) }
+        #|
+    let mut rs = main.resident_session()
+    let cold = native_revision(mut rs, "native", base)
+    assert(rs.code.inputs.lowered == 4)
+    let shifted = swap(base, "{ 20 }", "{ let v = 21i64\n v }")
+    let moved = native_revision(mut rs, "native", shifted)
+    assert(moved.body != cold.body && rs.code.inputs.lowered == 3 && rs.code.inputs.reused == 1)
+    let bad = swap(shifted, "let y = x + 1", "let y = x + true")
+    let mut fresh = main.resident_session()
+    let warm_err = inc_call_source(mut rs, "native", [("main", clone(bad))])
+    let cold_err = inc_call_source(mut fresh, "native", [("main", clone(bad))])
+    assert(warm_err.status == 65 && warm_err.body == cold_err.body)
+    let recovered = native_revision(mut rs, "native", shifted)
+    assert(recovered.body == moved.body && rs.code.inputs.lowered == 0 && rs.code.inputs.reused == 4)
+    let restored = native_revision(mut rs, "native", base)
+    assert(restored.body == cold.body && rs.code.inputs.lowered == 3 && rs.code.inputs.reused == 1)
+
+    let early_a = "pub fn a() -> i64 { 20 }\n"
+    let early_b = "pub fn a() -> i64 {\n    let v = 21i64\n    v\n}\n"
+    let tail = "fn b(x: i64) -> i64 { let y = x + 1; y }\nfn main() -> i64 { early.a() + b(20) }\n"
+    let mut ms = main.resident_session()
+    let u0: List[(String, String)] = [("early", clone(early_a)), ("main", clone(tail))]
+    let u1: List[(String, String)] = [("early", clone(early_b)), ("main", clone(tail))]
+    let r0 = inc_call_source(mut ms, "native", clone(u0))
+    assert(r0.status == 0 && ms.code.inputs.lowered == 3)
+    let r1 = inc_call_source(mut ms, "native", clone(u1))
+    assert(r1.status == 0 && r1.body != r0.body && ms.code.inputs.lowered == 1 && ms.code.inputs.reused == 2)
+    let mut cm = inc_read_units(take u1)
+    let Ok(take cc) = check.check(mut cm) else { return Error(()) }
+    let Ok(take ci) = native.image(cm, cc) else { return Error(()) }
+    assert(r1.body == native.elf(ci, cc))
+    Ok(())
+}
+
+@test
+fn local_lowering_reuse_handles_captures_finalizers_and_probes() -> Result[(), ()] {
+    let cap =
+        #|fn head() -> i64 { 1 }
+        #|fn apply(f: scoped fn(i64) -> i64) -> i64 { f(2) }
+        #|fn tail() -> i64 { let x = 10i64; let y = 20i64; apply(fn(z: i64) -> i64 { z + x }) }
+        #|fn main() -> i64 { head() + tail() }
+        #|
+    let mut rs = main.resident_session()
+    let c0 = native_revision(mut rs, "native", cap)
+    let c1 = native_revision(mut rs, "native", swap(cap, "{ 1 }", "{ let v = 2i64; v }"))
+    assert(c1.body != c0.body && rs.code.inputs.lowered == 2 && rs.code.inputs.reused == 4)
+    let c2 = native_revision(mut rs, "native", swap(cap, "z + x", "z + y"))
+    assert(c2.body != c0.body && rs.code.inputs.lowered == 3 && rs.code.inputs.reused == 3)
+
+    let own_cap =
+        #|fn drop_cb(take f: own fn(i64) -> i64) {}
+        #|fn make() -> own fn(i64) -> i64 { let w: i64 = 3; fn(x: i64) -> i64 { x + w } }
+        #|fn main() -> i64 { drop_cb(make()); 0 }
+        #|
+    let mut os = main.resident_session()
+    let o0 = native_revision(mut os, "native", own_cap)
+    let o1 = native_revision(
+        mut os,
+        "native",
+        swap(own_cap, "let w: i64 = 3; fn(x: i64) -> i64 { x + w }", "let w: Bytes = [1u8, 2u8]; fn(x: i64) -> i64 { x + int.widen(w[0]) }"),
+    )
+    assert(o1.body != o0.body)
+
+    let unwind_base =
+        #|fn head() -> i64 { 1 }
+        #|fn body(xs: Bytes) -> i64 { let ys = clone(xs); int.widen(ys[0]) }
+        #|fn main() -> i64 { head() + body([7u8]) }
+        #|
+    let mut us = main.resident_session()
+    let u0 = native_revision(mut us, "native", unwind_base)
+    let u1 = native_revision(mut us, "native", swap(unwind_base, "{ 1 }", "{ let data = [1u8]; let _b = box.new(take data); 1 }"))
+    assert(u1.body != u0.body && us.code.inputs.lowered >= 3)
+
+    let fin =
+        #|fn head() -> i64 { 1 }
+        #|fn main(out: Stdout) -> Result[(), Exit] waits { let _ = note(out, "a"); let _ = head(); Ok(()) }
+        #|
+    let f_src = "\(rn_note())\(fin)"
+    let mut fs = main.resident_session()
+    let f0 = native_revision(mut fs, "native-object", f_src)
+    let f1 = native_revision(mut fs, "native-object", swap(f_src, "fn head() -> i64 { 1 }", "fn head() -> i64 { let v = 2i64; v }"))
+    assert(f1.body != f0.body && fs.code.inputs.reused >= 3)
+    let f2 = native_revision(mut fs, "native-object", swap(f_src, "n.tag) }", "n.tag)\n let _ = stdout.write(n.out, n.tag) }"))
+    assert(f2.body != f0.body)
+
+    let probe =
+        #|type Row { a: i64, b: i64, c: i64 }
+        #|fn head(x: i64) -> i64 { x }
+        #|fn leaf(x: i64) -> Row { Row(a: x, b: x + 1, c: 18) }
+        #|fn main() -> i64 { head(1) + leaf(2).c }
+        #|
+    let mut ps = main.resident_session()
+    let p0 = native_revision(mut ps, "standalone", probe)
+    assert(lower.probe_work(ps.code.inputs.probes) == (1, 0))
+    let p1 = native_revision(mut ps, "standalone", swap(probe, "fn head(x: i64) -> i64 { x }", "fn head(x: i64) -> i64 { let v = x\n v }"))
+    assert(p1.body != p0.body && lower.probe_work(ps.code.inputs.probes) == (0, 1))
+    Ok(())
+}
