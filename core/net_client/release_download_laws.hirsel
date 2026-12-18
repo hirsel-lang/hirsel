@@ -806,3 +806,107 @@ fn scoped_release_redirect(c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] wai
     result.unwrap(task.join(take origin))
     Ok(())
 }
+
+fn receive_prefix(take input: (Source, HostFile, Sender[()])) waits {
+    let (take source, take held, take written) = take input
+    let plan = fixture_plan()
+    let body = result.unwrap(fetch_asset(source, plan.tag, plan.name, None, plan.size))
+    let mut file = take held
+    let mut interrupted = false
+    let Error(
+        Interrupted,
+    ) = stream(
+        take body,
+        plan.size,
+        mut interrupted,
+        fn(at: u64, chunk: Bytes) -> Result[(), Refusal] waits {
+            assert(at == 0 && chunk == b"a")
+            host.write_at(mut file, at, chunk) ?=> |e| Filesystem(e.error)
+            result.unwrap(channel.send(written, ()))
+            Ok(())
+        },
+    ) else {
+        fail("interrupted stream accepted")
+    }
+    assert(interrupted)
+    task.check_cancel()
+}
+
+@test
+fn cancel_after_prefix(root: Dir, c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits {
+    let (take site, base) = listen(n)
+    let mut cut = archive_reply("200 OK\r\nContent-Length: 3\r\n\r\na")
+    cut.range = b""
+    cut.stall = true
+    let resume = archive_reply(
+        "206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nbc",
+    )
+    let (setup, take server) = peer(n, c, tasks, take site, [take cut, take resume])
+    let source: Source = Online(pinned(setup, base))
+    let (written, ready): (Sender[()], Receiver[()]) = channel.new(1)
+    let mut file = partial(root, "active", b"")
+    assert(result.unwrap(host.try_lock(mut file)))
+    let transfer = task.spawn(
+        tasks,
+        bytes 8388608,
+        (clone(source), take file, take written),
+        receive_prefix,
+    )
+    result.unwrap(channel.receive(ready))
+    let mut active = result.unwrap(host.open(root, "active", ReadWrite))
+    assert(!result.unwrap(host.try_lock(mut active)) && content(mut active) == b"a")
+    let Error(Cancelled(_)) = task.cancel_join(take transfer) else {
+        fail("expected cancellation after prefix")
+    }
+    assert(result.unwrap(host.try_lock(mut active)) && content(mut active) == b"a")
+    let mut interrupted = false
+    result.unwrap(download_to(source, fixture_plan(), mut active, mut interrupted, no_restart))
+    assert(!interrupted && content(mut active) == b"abc")
+    result.unwrap(task.join(take server))
+    Ok(())
+}
+
+@test
+fn pinned_launcher_image(c: Clock, tasks: Tasks, n: Net) -> Result[(), ()] waits {
+    let (take site, base) = listen(n)
+    let (take second, other) = listen(n)
+    let path = "/mirror/v1.1.0-rc.10/hirsel-launcher-x86_64-unknown-linux-gnu"
+    let (
+        setup,
+        take server,
+    ) = peer(
+        n,
+        c,
+        tasks,
+        take site,
+        [
+            exchange(
+                path,
+                false, "302 Found\r\nLocation: \(other)/asset\r\nContent-Length: 0\r\n\r\n",
+            ),
+            exchange(path, false, "200 OK\r\nContent-Length: 3\r\n\r\nabd"),
+            exchange(path, false, "200 OK\r\nContent-Length: 3\r\n\r\nabc"),
+        ],
+    )
+    let mut network = online(setup, "\(base)\(path)")
+    network.base = Mirror("\(base)/mirror")
+    let source: Source = Online(take network)
+    let name = "hirsel-launcher-x86_64-unknown-linux-gnu"
+    let tag = "v1.1.0-rc.10"
+    let expected = fixture_plan().sha256
+    let Error(Unavailable(reason)) = image(source, tag, name, expected) else {
+        fail("pinned launcher redirect")
+    }
+    assert(reason == "release mirror refused redirect")
+    let mut trap = take second
+    let Error(TimedOut) = host.accept(mut trap, At(c, host.mono_ns(c) + 10000000)) else {
+        fail("contacted redirected launcher host")
+    }
+    let Error(Integrity(detail)) = image(source, tag, name, expected) else {
+        fail("launcher digest")
+    }
+    assert(detail == "launcher checksum mismatch")
+    assert(result.unwrap(image(source, tag, name, expected)) == b"abc")
+    result.unwrap(task.join(take server))
+    Ok(())
+}
