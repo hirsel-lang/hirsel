@@ -229,15 +229,7 @@ fn ace_init(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] wait
     close(take db)
 }
 
-fn ace_write(
-    d: Dir,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-    ops: List[String],
-    out: Stdout,
-) -> Result[(), Error] waits {
-    let mut db = open_funded(tasks, d, c, r, ace_options(false))?
+fn ace_write_body(mut db: Db, ops: List[String], out: Stdout) -> Result[(), Error] waits {
     let (take schema, _) = ace_declare(mut db, Open, false)?
     let mut last_ticket: Option[Ticket] = None
     let n = list.len(ops)
@@ -401,6 +393,24 @@ fn ace_write(
             return Error(MigrationFault)
         }
     }
+    Ok(())
+}
+
+fn ace_write(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    ops: List[String],
+    out: Stdout,
+    faulted: bool,
+) -> Result[(), Error] waits {
+    let mut db = open_funded(tasks, d, c, r, ace_options(false))?
+    if faulted {
+        allow_unverified_teardown(mut db)
+    }
+    let outcome = ace_write_body(mut db, ops, out)
+    w2_unverified(mut db, take outcome)?
     close(take db)
 }
 
@@ -529,50 +539,6 @@ fn ace_check_prefix(actual: AceState, ops: List[String], min_k: u64) -> Result[b
     Ok(false)
 }
 
-pub fn ace_crash_main(
-    d: Dir,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-    argv: Args,
-    out: Stdout,
-) -> Result[(), Exit] waits {
-    let phase = option.unwrap(args.get(argv, 0u64))
-    let scenario = option.unwrap(args.get(argv, 1u64))
-    let ops = ace_parse_ops(scenario)?
-    if phase == "init" {
-        ace_init(d, c, r, tasks) ?=> |_| Exit(status: 51u8)
-        return Ok(())
-    }
-    if phase == "write" {
-        return match ace_write(d, c, r, tasks, ops, out) {
-            Ok(()) => {
-                let _ = stdout.write(out, "DONE")
-                Ok(())
-            },
-            Error(Io(_)) => Ok(()),
-            Error(Poisoned(_)) => Ok(()),
-            Error(_) => Error(Exit(status: 52u8)),
-        }
-    }
-    let required_new = option.unwrap(args.get(argv, 2u64)) == "new"
-    let floor_text = option.unwrap(args.get(argv, 3u64))
-    let floor = ace_parse_u64(floor_text)
-    let min_k = if required_new {
-        list.len(ops)
-    } else {
-        floor
-    }
-    let mut db = open_funded(tasks, d, c, r, ace_options(false)) ?=> |_| Exit(status: 53u8)
-    let observed = ace_observe(mut db) ?=> |_| Exit(status: 53u8)
-    close(take db) ?=> |_| Exit(status: 53u8)
-    if ace_check_prefix(observed, ops, min_k)? {
-        Ok(())
-    } else {
-        Error(Exit(status: 54u8))
-    }
-}
-
 @test
 fn test_ace_model_oracle_smoke(
     d: Dir,
@@ -618,4 +584,479 @@ fn test_ace_model_oracle_smoke(
         fail("ACE model oracle accepted mismatched state")
     }
     Ok(())
+}
+
+type AcePreState {
+    has_a: bool,
+    has_b: bool,
+    pinned: bool,
+    branched: bool,
+    log_len: u64,
+    has_schema: bool,
+    dirty_journal: bool,
+    dirty_cut: bool
+}
+
+fn ace_empty_pre() -> AcePreState {
+    AcePreState(
+        has_a: false,
+        has_b: false,
+        pinned: false,
+        branched: false,
+        log_len: 0,
+        has_schema: false,
+        dirty_journal: false,
+        dirty_cut: true,
+    )
+}
+
+fn ace_apply_pre(st: AcePreState, op: String) -> Option[AcePreState] {
+    if op == "put_a" || op == "blob" {
+        Some(AcePreState(
+            has_a: true,
+            has_b: st.has_b,
+            pinned: st.pinned,
+            branched: st.branched,
+            log_len: st.log_len,
+            has_schema: st.has_schema,
+            dirty_journal: true,
+            dirty_cut: true,
+        ))
+    } else if op == "put_b" {
+        if !st.has_a && !st.has_b {
+            return None
+        }
+        Some(AcePreState(
+            has_a: st.has_a,
+            has_b: true,
+            pinned: st.pinned,
+            branched: st.branched,
+            log_len: st.log_len,
+            has_schema: st.has_schema,
+            dirty_journal: true,
+            dirty_cut: true,
+        ))
+    } else if op == "del_a" {
+        if !st.has_a {
+            return None
+        }
+        Some(AcePreState(
+            has_a: false,
+            has_b: st.has_b,
+            pinned: st.pinned,
+            branched: st.branched,
+            log_len: st.log_len,
+            has_schema: st.has_schema,
+            dirty_journal: true,
+            dirty_cut: true,
+        ))
+    } else if op == "cut" {
+        if !st.dirty_cut {
+            return None
+        }
+        Some(AcePreState(
+            has_a: st.has_a,
+            has_b: st.has_b,
+            pinned: st.pinned,
+            branched: st.branched,
+            log_len: st.log_len,
+            has_schema: st.has_schema,
+            dirty_journal: false,
+            dirty_cut: false,
+        ))
+    } else if op == "pin" {
+        if st.pinned {
+            return None
+        }
+        Some(AcePreState(
+            has_a: st.has_a,
+            has_b: st.has_b,
+            pinned: true,
+            branched: st.branched,
+            log_len: st.log_len,
+            has_schema: st.has_schema,
+            dirty_journal: false,
+            dirty_cut: true,
+        ))
+    } else if op == "unpin" {
+        if !st.pinned {
+            return None
+        }
+        Some(AcePreState(
+            has_a: st.has_a,
+            has_b: st.has_b,
+            pinned: false,
+            branched: st.branched,
+            log_len: st.log_len,
+            has_schema: st.has_schema,
+            dirty_journal: false,
+            dirty_cut: true,
+        ))
+    } else if op == "fork" {
+        if st.branched {
+            return None
+        }
+        Some(AcePreState(
+            has_a: st.has_a,
+            has_b: st.has_b,
+            pinned: st.pinned,
+            branched: true,
+            log_len: st.log_len,
+            has_schema: st.has_schema,
+            dirty_journal: false,
+            dirty_cut: true,
+        ))
+    } else if op == "put_branch" {
+        if !st.branched {
+            return None
+        }
+        Some(AcePreState(
+            has_a: st.has_a,
+            has_b: st.has_b,
+            pinned: st.pinned,
+            branched: true,
+            log_len: st.log_len,
+            has_schema: st.has_schema,
+            dirty_journal: true,
+            dirty_cut: true,
+        ))
+    } else if op == "del_branch" {
+        if !st.branched {
+            return None
+        }
+        Some(AcePreState(
+            has_a: st.has_a,
+            has_b: st.has_b,
+            pinned: st.pinned,
+            branched: false,
+            log_len: st.log_len,
+            has_schema: st.has_schema,
+            dirty_journal: false,
+            dirty_cut: true,
+        ))
+    } else if op == "cell" {
+        Some(AcePreState(
+            has_a: st.has_a,
+            has_b: st.has_b,
+            pinned: st.pinned,
+            branched: st.branched,
+            log_len: st.log_len,
+            has_schema: st.has_schema,
+            dirty_journal: true,
+            dirty_cut: true,
+        ))
+    } else if op == "log" {
+        Some(AcePreState(
+            has_a: st.has_a,
+            has_b: st.has_b,
+            pinned: st.pinned,
+            branched: st.branched,
+            log_len: st.log_len + 1u64,
+            has_schema: st.has_schema,
+            dirty_journal: true,
+            dirty_cut: true,
+        ))
+    } else if op == "trim" {
+        if st.log_len == 0 {
+            return None
+        }
+        Some(AcePreState(
+            has_a: st.has_a,
+            has_b: st.has_b,
+            pinned: st.pinned,
+            branched: st.branched,
+            log_len: 0,
+            has_schema: st.has_schema,
+            dirty_journal: true,
+            dirty_cut: true,
+        ))
+    } else if op == "schema" {
+        if st.has_schema {
+            return None
+        }
+        Some(AcePreState(
+            has_a: st.has_a,
+            has_b: st.has_b,
+            pinned: st.pinned,
+            branched: st.branched,
+            log_len: st.log_len,
+            has_schema: true,
+            dirty_journal: false,
+            dirty_cut: true,
+        ))
+    } else if op == "sync" {
+        if !st.dirty_journal {
+            return None
+        }
+        Some(AcePreState(
+            has_a: st.has_a,
+            has_b: st.has_b,
+            pinned: st.pinned,
+            branched: st.branched,
+            log_len: st.log_len,
+            has_schema: st.has_schema,
+            dirty_journal: false,
+            dirty_cut: st.dirty_cut,
+        ))
+    } else {
+        None
+    }
+}
+
+fn ace_enumerate_3() -> List[List[String]] {
+    let ops: List[
+        String,
+    ] = [
+        "put_a",
+        "put_b",
+        "del_a",
+        "blob",
+        "cut",
+        "pin",
+        "unpin",
+        "fork",
+        "put_branch",
+        "del_branch",
+        "cell",
+        "log",
+        "trim",
+        "schema",
+        "sync",
+    ]
+    let mut out: List[List[String]] = list.new()
+    let s0 = ace_empty_pre()
+    for a in view ops {
+        let Some(s1) = ace_apply_pre(s0, clone(a)) else {
+            continue
+        }
+        list.push(mut out, [clone(a)])
+        for b in view ops {
+            let Some(s2) = ace_apply_pre(s1, clone(b)) else {
+                continue
+            }
+            list.push(mut out, [clone(a), clone(b)])
+            for c in view ops {
+                if option.is_some(ace_apply_pre(s2, clone(c))) {
+                    list.push(mut out, [clone(a), clone(b), clone(c)])
+                }
+            }
+        }
+    }
+    out
+}
+
+fn ace_ack_reader(take port: core.Served[StreamOp]) -> u64 waits {
+    let mut stream = take port
+    let mut floor = 0u64
+    while let Some(take call) = provide.next(mut stream) forever {
+        let Write(len: n) = provide.stream_op(call)
+        let mut raw: Bytes = list.with_capacity(n)
+        provide.payload(call, 0, mut raw)
+        let msg = result.unwrap(string.from_utf8(take raw))
+        if let Some(rest) = string.strip_prefix(msg, "ACK ") {
+            let step = ace_parse_u64(rest)
+            if step > floor {
+                floor = step
+            }
+        }
+        result.unwrap(provide.reply(mut stream, take call, provide.stream_reply(Done)))
+    }
+    floor
+}
+
+fn ace_run_write(
+    tasks: Tasks,
+    c: Clock,
+    d: Dir,
+    ops: List[String],
+    faulted: bool,
+) -> Result[(bool, u64), String] waits {
+    let (out, stream) = provide.stdout(bytes 256, None)
+    let reader_task = task.spawn(tasks, bytes 16384, take stream, ace_ack_reader)
+    let ran = ace_write(d, c, provide.random(W2_SEED), tasks, ops, out, faulted)
+    drop(take out)
+    let floor = result.unwrap(task.join(take reader_task))
+    match take ran {
+        Ok(()) => Ok((true, floor)),
+        Error(Io(_)) | Error(Poisoned(_)) => Ok((false, floor)),
+        Error(e) => Error("ACE write returned \(csim_error_name(e))"),
+    }
+}
+
+fn ace_check_reopen(
+    tasks: Tasks,
+    c: Clock,
+    image: std.sim.fs.Fs,
+    ops: List[String],
+    min_k: u64,
+    label: String,
+) -> Result[(), String] waits {
+    let (d, srv) = sim_disk_mount(tasks, c, clone(image), std.sim.world.plan(3), W2_COUNT_ROOM)
+    let mut db = open_funded(tasks, d, c, provide.random(W2_SEED), ace_options(false))
+        ?=> |e| "\(label): reopen returned \(csim_error_name(e))"
+    let observed = ace_observe(mut db) ?=> |e| "\(label): observe returned \(csim_error_name(e))"
+    close(take db) ?=> |e| "\(label): close returned \(csim_error_name(e))"
+    let _ = sim_disk_unmount(take d, take srv)
+    let ok = match ace_check_prefix(observed, ops, min_k) {
+        Ok(v) => v,
+        Error(_) => return Error("\(label): model step failed"),
+    }
+    if !ok {
+        return Error("\(label): recovered state is not a valid prefix >= \(min_k)")
+    }
+    Ok(())
+}
+
+fn ace_run_workload(
+    tasks: Tasks,
+    c: Clock,
+    initial: std.sim.fs.Fs,
+    ops: List[String],
+    idx: u64,
+    mut saw_old: bool,
+    mut saw_partial: bool,
+) -> Result[(), String] waits {
+    let W2Gate(
+        root: take r0,
+        server: take s0,
+        arm: take arm0,
+        counts: take counts0,
+    ) = w2_gate(tasks, c, clone(initial), W2_COUNT_ROOM)
+    assert(result.is_ok(channel.try_send(arm0, Record(scope: AllOps))))
+    let (acked0, _) = ace_run_write(tasks, c, r0, ops, false)?
+    let total_wob = latest.read(counts0).writes
+    let uncut = sim_disk_unmount(take r0, take s0)
+    if !acked0 {
+        return Error("ACE #\(idx): uncut write did not acknowledge")
+    }
+    ace_check_reopen(tasks, c, csim_persist(uncut, false), ops, list.len(ops), "ACE #\(idx) uncut")?
+    let mut sites: List[u64] = list.new()
+    for op in std.sim.fs.served_ops(uncut) {
+        if op.stop.op == "write" && w2_is_journal(op.stop.op, op.stop.path) {
+            list.push(mut sites, op.stop.index)
+        }
+    }
+    for k in 0u64 .. total_wob {
+        let W2Gate(
+            root: take rk,
+            server: take sk,
+            arm: take armk,
+            counts: _,
+        ) = w2_gate(tasks, c, clone(initial), W2_COUNT_ROOM)
+        let hit = w2_arm(armk, k, WriteOrBarrier)
+        let (acked, floor) = ace_run_write(tasks, c, rk, ops, true)?
+        let img = sim_disk_unmount(take rk, take sk)
+        let _ = channel.try_receive(hit)
+        let min_k = if acked {
+            list.len(ops)
+        } else {
+            floor
+        }
+        ace_check_reopen(tasks, c, csim_persist(img, false), ops, min_k, "ACE #\(idx) cut \(k)")?
+    }
+    for site in sites {
+        let mut plan = std.sim.world.plan(700u64 + idx * 31u64 + site)
+        std.sim.world.script(mut plan, site, Eio)
+        let (
+            tx,
+            rx,
+        ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(4096)
+        let (
+            dw,
+            sw,
+        ) = sim_disk_mount_tapped(tasks, c, clone(initial), take plan, W2_COUNT_ROOM, Some(take tx))
+        let (acked, floor) = ace_run_write(tasks, c, dw, ops, true)?
+        let img = sim_disk_unmount(take dw, take sw)
+        if w2_drain(rx) != 1 {
+            continue
+        }
+        let min_k = if acked {
+            list.len(ops)
+        } else {
+            floor
+        }
+        for mode in 0u64 .. 3u64 {
+            let mut crashed = clone(img)
+            let mut cplan = st_cut(mode, 64u64)
+            std.sim.fs.crash(mut crashed, mut cplan)
+            let _ = w2_note_torn(crashed, mut saw_old, mut saw_partial)
+            ace_check_reopen(
+                tasks,
+                c,
+                crashed,
+                ops,
+                min_k, "ACE #\(idx) site \(site) mode \(mode)",
+            )?
+        }
+    }
+    Ok(())
+}
+
+fn ace_shard(tasks: Tasks, shard: u64, shards: u64) -> Result[(), String] waits {
+    let workloads = ace_enumerate_3()
+    if list.len(workloads) != 768 {
+        return Error("ACE: expected 768 workloads, got \(list.len(workloads))")
+    }
+    let (c, _) = provide.clock(0, 0)
+    let (
+        d0,
+        srv0,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), W2_COUNT_ROOM)
+    ace_init(d0, c, provide.random(W2_SEED), tasks)
+        ?=> |e| "ACE init returned \(csim_error_name(e))"
+    let initial = csim_persist(sim_disk_unmount(take d0, take srv0), false)
+    let mut saw_old = false
+    let mut saw_partial = false
+    for idx in 0u64 .. list.len(workloads) {
+        if idx % shards != shard {
+            continue
+        }
+        ace_run_workload(tasks, c, initial, workloads[idx], idx, mut saw_old, mut saw_partial)?
+    }
+    if !saw_old || !saw_partial {
+        return Error(
+            "ACE shard \(shard): vacuous sector tears (old=\(saw_old) partial=\(saw_partial))",
+        )
+    }
+    Ok(())
+}
+
+@test
+fn test_ace_exhaustive_1(tasks: Tasks) -> Result[(), String] waits {
+    ace_shard(tasks, 0, 8)
+}
+
+@test
+fn test_ace_exhaustive_2(tasks: Tasks) -> Result[(), String] waits {
+    ace_shard(tasks, 1, 8)
+}
+
+@test
+fn test_ace_exhaustive_3(tasks: Tasks) -> Result[(), String] waits {
+    ace_shard(tasks, 2, 8)
+}
+
+@test
+fn test_ace_exhaustive_4(tasks: Tasks) -> Result[(), String] waits {
+    ace_shard(tasks, 3, 8)
+}
+
+@test
+fn test_ace_exhaustive_5(tasks: Tasks) -> Result[(), String] waits {
+    ace_shard(tasks, 4, 8)
+}
+
+@test
+fn test_ace_exhaustive_6(tasks: Tasks) -> Result[(), String] waits {
+    ace_shard(tasks, 5, 8)
+}
+
+@test
+fn test_ace_exhaustive_7(tasks: Tasks) -> Result[(), String] waits {
+    ace_shard(tasks, 6, 8)
+}
+
+@test
+fn test_ace_exhaustive_8(tasks: Tasks) -> Result[(), String] waits {
+    ace_shard(tasks, 7, 8)
 }

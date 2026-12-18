@@ -1196,3 +1196,234 @@ fn test_w2_eio_checkpoint(tasks: Tasks) -> Result[(), String] waits {
     }
     Ok(())
 }
+
+// Negative control for the W2 prefix oracle: genesis stopped at cut 0 must
+// pass when only the old/prefix state is required and fail when a false ack
+// demands the new state.
+@test
+fn test_w2_negative_false_ack(tasks: Tasks) -> Result[(), String] waits {
+    let (c, _) = provide.clock(0, 0)
+    let run = w2_run(tasks, c, std.sim.fs.new(), "genesis", 0, Some(WriteOrBarrier))?
+    if run.acked || option.is_none(run.at) {
+        return Error("W2 false ack: genesis cut 0 did not stop before acknowledging")
+    }
+    let crashed = csim_persist(run.image, false)
+    w2_check(tasks, c, crashed, "genesis", false, 0)
+        ?=> |e| "W2 false ack: clean prefix check failed: \(e)"
+    if result.is_ok(w2_check(tasks, c, crashed, "genesis", true, 0)) {
+        return Error("W2 false ack: oracle accepted uncreated genesis as new")
+    }
+    Ok(())
+}
+
+fn w2_tear_sectors(runs: List[(u64, u64)]) -> u64 {
+    let mut total = 0u64
+    for (_, n) in runs {
+        total += (n + std.sim.fs_disk.SECTOR - 1u64) / std.sim.fs_disk.SECTOR
+    }
+    total
+}
+
+fn w2_note_torn(image: std.sim.fs.Fs, mut saw_old: bool, mut saw_partial: bool) -> bool {
+    let mut torn: List[std.sim.world.Receipt] = list.new()
+    std.sim.fs.torn_writes(image, mut torn)
+    let mut any = false
+    for r in torn {
+        if let Torn(t) = r.outcome {
+            let cand = w2_tear_sectors(t.candidates)
+            let kept = w2_tear_sectors(t.kept)
+            if cand > 0 {
+                any = true
+                if kept == 0 {
+                    saw_old = true
+                } else if kept < cand {
+                    saw_partial = true
+                }
+            }
+        }
+    }
+    any
+}
+
+fn w2_damage_required_new(
+    tasks: Tasks,
+    c: Clock,
+    scenario: String,
+    room: u64,
+    acked: bool,
+    before: Option[(Option[Bytes], Option[Bytes])],
+    crashed: std.sim.fs.Fs,
+    label: String,
+) -> Result[bool, String] waits {
+    let Some((a, b)) = before else {
+        return Ok(acked)
+    }
+    let (after_a, after_b) = w2_manifests(tasks, c, crashed, room)
+    let replaced = (
+        if after_a != a {
+            1u64
+        } else {
+            0u64
+        }
+    )
+        + (
+            if after_b != b {
+                1u64
+            } else {
+                0u64
+            }
+        )
+    if scenario == "read-only" {
+        Ok(acked || replaced == 2)
+    } else {
+        if acked && replaced == 0 {
+            return Error("\(label): acknowledged before its MANIFEST was durable")
+        }
+        Ok(replaced != 0)
+    }
+}
+
+fn w2_damage_scenario(
+    tasks: Tasks,
+    scenario: String,
+    seed_base: u64,
+    mut saw_old: bool,
+    mut saw_partial: bool,
+) -> Result[u64, String] waits {
+    let (c, _) = provide.clock(0, 0)
+    let room = w2_room(scenario)
+    let (d0, srv0) = w2_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), room, None)
+    let initiated = w2_init(d0, c, provide.random(W2_SEED), tasks, scenario)
+    let initial = sim_disk_unmount(take d0, take srv0)
+    let account = initiated?
+    let W2Gate(
+        root: take r0,
+        server: take s0,
+        arm: take arm0,
+        counts: _,
+    ) = w2_gate(tasks, c, clone(initial), room)
+    assert(result.is_ok(channel.try_send(arm0, Record(scope: AllOps))))
+    let acked0 = w2_write(r0, c, provide.random(W2_SEED), tasks, scenario)?
+    let uncut = sim_disk_unmount(take r0, take s0)
+    if !acked0 {
+        return Error("W2 damage \(scenario): uncut write did not acknowledge")
+    }
+    let mut sites: List[u64] = list.new()
+    for op in std.sim.fs.served_ops(uncut) {
+        if op.stop.op == "write"
+            && (w2_is_journal(op.stop.op, op.stop.path) || string.ends_with(op.stop.path, ".end")) {
+            list.push(mut sites, op.stop.index)
+        }
+    }
+    let watched = scenario == "read-only" || scenario == "publication-retain"
+    let before = if watched {
+        Some(w2_manifests(tasks, c, initial, room))
+    } else {
+        None
+    }
+    let mut torn_sites = 0u64
+    for site in sites {
+        let mut plan = std.sim.world.plan(seed_base + site)
+        std.sim.world.script(mut plan, site, Eio)
+        let (
+            tx,
+            rx,
+        ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(4096)
+        let (dw, sw) = w2_mount(tasks, c, clone(initial), take plan, room, Some(Faults(take tx)))
+        let acked = w2_write(dw, c, provide.random(W2_SEED), tasks, scenario)?
+        let image = sim_disk_unmount(take dw, take sw)
+        let delivered = w2_drain(rx)
+        if delivered != 1 {
+            continue
+        }
+        if acked {
+            return Error("W2 damage \(scenario) site \(site): acknowledged after injected EIO")
+        }
+        let mut trial = clone(image)
+        let mut trial_plan = st_cut(0u64, 128u64)
+        std.sim.fs.crash(mut trial, mut trial_plan)
+        if !w2_note_torn(trial, mut saw_old, mut saw_partial) {
+            continue
+        }
+        torn_sites += 1
+        let label0 = "W2 damage \(scenario) site \(site) mode 0"
+        let req0 = w2_damage_required_new(tasks, c, scenario, room, acked, before, trial, label0)?
+        w2_check(tasks, c, trial, scenario, req0, account) ?=> |e| "\(label0): \(e)"
+        for mode in 1u64 .. 4u64 {
+            let mut crashed = clone(image)
+            let mut cplan = if mode < 3u64 {
+                st_cut(mode, 128u64)
+            } else {
+                std.sim.world.plan(seed_base + site * 17u64 + mode)
+            }
+            std.sim.fs.crash(mut crashed, mut cplan)
+            let _ = w2_note_torn(crashed, mut saw_old, mut saw_partial)
+            let label = "W2 damage \(scenario) site \(site) mode \(mode)"
+            let req = w2_damage_required_new(
+                tasks,
+                c,
+                scenario,
+                room,
+                acked,
+                before,
+                crashed,
+                label,
+            )?
+            w2_check(tasks, c, crashed, scenario, req, account) ?=> |e| "\(label): \(e)"
+        }
+    }
+    Ok(torn_sites)
+}
+
+fn w2_damage_group(
+    tasks: Tasks,
+    scenarios: List[String],
+    seed_base: u64,
+    require_partial: bool,
+) -> Result[(), String] waits {
+    let mut saw_old = false
+    let mut saw_partial = false
+    let mut total_sites = 0u64
+    for s in scenarios {
+        total_sites += w2_damage_scenario(tasks, s, seed_base, mut saw_old, mut saw_partial)?
+    }
+    if total_sites == 0 || !saw_old || (require_partial && !saw_partial) {
+        return Error(
+            "W2 damage: vacuous sector coverage (sites=\(total_sites) old=\(saw_old) partial=\(saw_partial))",
+        )
+    }
+    Ok(())
+}
+
+@test
+fn test_w2_damage_disk_a(tasks: Tasks) -> Result[(), String] waits {
+    w2_damage_group(
+        tasks,
+        ["checkpoint", "gap", "oversize", "schema", "genesis", "branches"],
+        101u64,
+        true,
+    )
+}
+
+@test
+fn test_w2_damage_disk_b(tasks: Tasks) -> Result[(), String] waits {
+    w2_damage_group(
+        tasks,
+        [
+            "migrate",
+            "install",
+            "read-only",
+            "index-build",
+            "catch-up",
+            "publication-retain",
+            "publication-release",
+        ],
+        202u64,
+        true,
+    )
+}
+
+@test
+fn test_w2_damage_disk_refusal(tasks: Tasks) -> Result[(), String] waits {
+    w2_damage_group(tasks, ["refusal"], 303u64, false)
+}

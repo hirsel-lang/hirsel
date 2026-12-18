@@ -562,7 +562,6 @@ def python_gates(out, reads, root):
          Raw('glob(["tools/perf_board/*.py", "bench/place-density/**", "core/tools/*.py"]) + ' +
              starlark(list(dict.fromkeys(perf_page + perf_scheduler))))),
         ("test-store-cross-build", "core/tools/test_store_cross_build.py", vopr),
-        ("test-store-ace", "core/tools/test_store_ace.py", vopr),
         ("test-board-build-diagnostics", "tools/tests/test_board_build_diagnostics.py", awfy_fixtures),
         ("test-driver-acceptance-harness", "tools/tests/test_driver_acceptance_harness.py",
          ["tools/tests/driver_acceptance_harness.py"]),

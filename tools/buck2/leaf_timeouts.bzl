@@ -587,7 +587,6 @@ LEAF_TIMEOUTS_S = {
     "test-recovery-fuzz": 600,
     "test-redteam-ctf": 600,
     "test-runner-partition": 600,
-    "test-store-ace": 600,
     "test-store-chaos": 600,
     "test-store-crash-sim-gate": 600,
     "test-toolchain-packages": 600,
