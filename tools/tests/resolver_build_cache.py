@@ -16,6 +16,7 @@ from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.development import PIN, check_image
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.producer import fresh_layout
+from tools.compiler_cycle.seed import load_bootstrap
 from tools.compiler_cycle.session import isolated_command
 from tools.lib.hashutil import sha256_bytes
 
@@ -23,14 +24,27 @@ CORE = Path(__file__).resolve().parents[2] / "core"
 STD = ("char", "int", "list", "net", "sha256", "string-find", "string-unicode", "string", "utf8")
 SOURCES = ("broker", "worker", "client", "ceiling", "stream")
 LAWS = {"resolver_laws": 12, "stream_laws": 4}
+WORKSPACE = ("hirsel.hcfg", "hirsel.lock")
+RESOLVER_ROW = b'''        ("local/resolver_host@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "resolver",
+            ),
+            edges: ["std@1"],
+        )),'''
+STD_ROW = b'''        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),'''
 
 
 def component(root, suite):
     units = [("std." + stem.partition("-")[0], CORE / "std" / (stem + ".hirsel")) for stem in STD]
     units.extend(("resolver_host", root / (stem + ".hirsel")) for stem in SOURCES)
     units.append(("laws", root / (suite + ".hirsel")))
-    units.extend((name, root / name) for name in ("hirsel.hcfg", "hirsel.lock"))
-    return ComponentSpec("resolver-host." + suite + ".v1", tuple(units))
+    units.append(("manifest", root / "hirsel.hcfg"))
+    units.extend((name, root.parent / name) for name in WORKSPACE)
+    return ComponentSpec("resolver-host." + suite + ".v2", tuple(units))
 
 
 def tests_in(data):
@@ -40,9 +54,13 @@ def tests_in(data):
 def layout(producer, units, work):
     # The standalone producer needs a single entry in the private source unit.
     # Preserve the law bodies, reporting each name only after it returns Ok.
-    (_, tests), (_, manifest), (_, lock) = units[-3:]
-    if (sha256_bytes(manifest) != "374843b2f61d72c7f590bb69d0ee2794f0bd15f08fa0c7442974e35b084da3f8"
-            or sha256_bytes(lock) != "5d0ecfc82bb8b6f2ef698b70874ee12e5dc7a300e14a90325ef5939c8b12eb0c"):
+    (_, tests), (_, manifest), (_, workspace), (_, lock) = units[-4:]
+    members = load_bootstrap()._list(workspace.decode(), "members") or ""
+    # Pin the complete resolver dependency closure independently of sibling packages.
+    if (sha256_bytes(manifest) != "532a02638e3e793ec9d0a5860676c23e9242a42b53dbbcb2c3bbc44ffaeda8c2"
+            or members.count('"resolver"') != 1
+            or lock.count(b'("local/resolver_host@1",') != 1 or RESOLVER_ROW not in lock
+            or lock.count(b'("std@1",') != 1 or STD_ROW not in lock):
         raise Refused("resolver source inventory or lock changed")
     names = tests_in(tests)
     entry = b"pub fn main(out: Stdout) -> Result[(), Exit] waits {\n"
@@ -68,6 +86,8 @@ class ResolverCacheTest(unittest.TestCase):
             work = Path(tmp)
             root = work / "resolver"
             shutil.copytree(CORE / "hosts/resolver", root, symlinks=True)
+            for name in WORKSPACE:
+                shutil.copyfile(CORE / "hosts" / name, work / name, follow_symlinks=False)
             print("producer", PIN, flush=True)
 
             def run(label, misses, broken=False):
@@ -115,6 +135,18 @@ class ResolverCacheTest(unittest.TestCase):
                 spec = component(root, "stream_laws")
                 dest = work / "refused"
                 lookup = cache.lookup
+
+                for name, old, new in (("hirsel.hcfg", b'"resolver"', b'"missing"'),
+                                       ("hirsel.lock", b'dir: "resolver"', b'dir: "net"'),
+                                       ("hirsel.lock", STD_ROW, b"")):
+                    path = work / name
+                    saved = path.read_bytes()
+                    self.assertEqual(saved.count(old), 1)
+                    path.write_bytes(saved.replace(old, new))
+                    with self.assertRaisesRegex(Refused, "resolver source inventory or lock changed"):
+                        cache.build_component(spec, builder=layout, materialize=dest)
+                    self.assertFalse(dest.exists())
+                    path.write_bytes(saved)
 
                 def change_after_lookup(scope, key):
                     hit = lookup(scope, key)
