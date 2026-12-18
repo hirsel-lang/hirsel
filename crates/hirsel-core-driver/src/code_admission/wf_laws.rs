@@ -2,6 +2,7 @@ mod aliases;
 mod bounds;
 mod descriptors;
 mod held;
+mod host;
 mod parity;
 mod regions;
 
@@ -732,6 +733,7 @@ fn f2 = n2 g2 extern
 #[test]
 fn admission_requires_a_charge_in_a_counted_guest_loop() {
     parity::nested_drops();
+    host::host_calls();
     descriptors::competing_rows();
     descriptors::carriers();
     descriptors::runtime_words();
