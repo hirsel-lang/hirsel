@@ -377,6 +377,7 @@ def python_gates(out, reads, root):
                            data=[f"tools/self-hosting/bootstrap{suffix}.py" for suffix in (
                                "", "_driver", "_evidence", "_kit", "_observe", "_release", "_seed")]
                                 + ["tools/self-hosting/config_export.py",
+                                   "tools/self-hosting/empty_shell_laws.py",
                                    "//tools/lib:deb_unpack.py",
                                    "//tools/lib:__init__.py", "//tools/lib:hcfg.py",
                                    "crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg",

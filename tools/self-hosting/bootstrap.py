@@ -285,8 +285,8 @@ def _sandboxed(store, name, program, inputs, memory_max, runtime_max, stdout=Non
 
     producer, target = inputs['producer'], inputs.get('target')
     try:
-        check_abi(program.read_bytes(), producer['pin']['runtime'] != 'static', 'producer')
-    except ValueError as error:
+        check_abi(program.read_bytes(), producer['pin']['abi'], 'producer')
+    except (KeyError, ValueError) as error:
         raise Refused(f'stage {name}: {error}') from error
     frozen = {inputs['stdin']: inputs['sha256']}
     for binding in (producer, target):
@@ -366,6 +366,11 @@ def run_stage(work, name, predecessor, expected, inputs, memory_max, runtime_max
         magic = f.read(4)
     if size == 0 or magic != ELF_MAGIC:
         raise Refused(f'stage {name}: exit 0 without an executable ({size} bytes on standard output)')
+    from bootstrap_kit import check_abi
+    try:
+        check_abi(out.read_bytes(), inputs['target']['pin']['abi'], name)
+    except (KeyError, ValueError) as error:
+        raise Refused(f'stage {name}: {error}') from error
     out.chmod(0o555)
     record.update(produced=sha256(out), bytes=size, output=str(out))
     return record
@@ -484,6 +489,12 @@ def bootstrap(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', ru
     except FileExistsError:
         raise Refused(f'work directory {work} already exists') from None
     shell, descriptor = kit.shell
+    from bootstrap_kit import shell_abi
+    try:
+        if shell_abi(shell, descriptor) != kit.target.abi:
+            raise Refused('target ABI profile differs from shell identity')
+    except ValueError as error:
+        raise Refused(str(error)) from error
     receipt = {'host_abi': kit.abi, 'direct_kit_sha256': kit.reader_sha256,
                'source': str(package), 'seed': {'path': str(seed), 'sha256': seed_sha256},
                'shell': {'sha256': hashlib.sha256(shell).hexdigest(), 'bytes': len(shell), 'descriptor': descriptor},
@@ -497,6 +508,8 @@ def bootstrap(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', ru
     previous, expected = Path(seed), seed_sha256
     chain = [('c1', None), ('c2', 'c1'), ('c3', 'c2'), ('c3-again', None)]
     outputs = {}
+    c1_producer = (inputs['producer']
+                   if release and inputs['producer']['pin']['abi'] != inputs['target']['pin']['abi'] else None)
     for name, retire in chain:
         if name == 'c3-again':
             previous, expected = outputs['c3']
@@ -505,7 +518,8 @@ def bootstrap(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', ru
         else:
             record = run_stage(work, name, previous, expected, inputs, memory_max, runtime_max, release=release)
         if release:
-            record['workers'] = publish(work / name, Path(record['output']), record['produced'], kit, inputs['target'])
+            record['workers'] = publish(work / name, Path(record['output']), record['produced'], kit, inputs['target'],
+                                        producer_runtime=c1_producer if name == 'c1' else None)
         receipt['stages'].append(record)
         peak = record['peak_bytes']
         log(f'{name}: ran {record["ran"]}, produced {record["produced"]} ({record["bytes"]} bytes), '
@@ -518,7 +532,8 @@ def bootstrap(seed, seed_sha256, work, kit, package=PACKAGE, memory_max='2G', ru
                 receipt['compared']['c1 = c2'] = identical(outputs['c1'][0], outputs['c2'][0])
             outputs[retire][0].unlink()
         previous, expected = outputs[name]
-        inputs = dict(inputs, producer=inputs['target'])
+        if not (name == 'c1' and c1_producer is not None):
+            inputs = dict(inputs, producer=inputs['target'])
     receipt['compared']['c3 = c3-again'] = identical(outputs['c3'][0], outputs['c3-again'][0])
     for pair, same in receipt['compared'].items():
         log(f'{pair}: {"identical" if same else "DIFFERENT"}')
@@ -652,7 +667,7 @@ def controls(args, kit, log=print):
 
     def wrong_kit(inputs):
         if kit.producer.files:
-            inputs['producer'] = replace(kit.producer, archive='static', files={}).freeze(work / 'static')
+            inputs['producer'] = replace(kit.producer, archive='static', files={}, abi='static').freeze(work / 'static')
         else:
             inputs['producer'] = inputs['target']
     runtime_control('wrong producer kit', 'producer ABI: runtime dependencies differ from kit', wrong_kit)
@@ -668,7 +683,7 @@ def controls(args, kit, log=print):
 
     def cached_no_op():
         store, inputs = private_store('cached-no-op')
-        inputs['producer'] = replace(kit.producer, archive='static', files={}).freeze(store / 'static')
+        inputs['producer'] = replace(kit.producer, archive='static', files={}, abi='static').freeze(store / 'static')
         noop = store / 'noop.elf'
         noop.write_bytes(_exit_zero_elf())
         run_stage(store, 'c1', noop, sha256(noop), inputs, memory_max, runtime_max)
@@ -695,6 +710,8 @@ def main(argv=None):
     parser.add_argument('--kit-edge', required=True, help='external producer-origin:inventory:target-origin:inventory')
     parser.add_argument('--shell-descriptor', required=True, help='registered target shell descriptor')
     parser.add_argument('--producer-runtime', required=True, help='static or locked glibc:amd64 package for the seed')
+    parser.add_argument('--producer-abi', choices=('static', 'full', 'empty'),
+                        help='ABI profile of the producer/seed binary (required unless --producer-runtime is static)')
     parser.add_argument('--target-runtime', required=True, type=Path, help='locked glibc:amd64 package for the output')
     parser.add_argument('--host-projection', required=True, type=Path, help='offline host inventory projection JSON')
     parser.add_argument('--host-projection-sha256', required=True,

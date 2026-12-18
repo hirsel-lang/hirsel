@@ -24,7 +24,8 @@ can be diagnosed without a new lock. The lock is a JSON object with these fields
 | `record_digest`, `archive_sha256`, `seed_binary_sha256` | Signed record payload, compressed host archive and compiler bytes |
 | `direct_kit_sha256`, `kit_sha256` | Offline inputs `direct-kit` executable and `kit/` tree |
 | `kit_edge` | Producer origin, inventory, target origin and inventory as four colon-separated digests |
-| `shell_descriptor`, `shell_sha256` | Registered target descriptor and exact extracted shell |
+| `shell_descriptor`, `shell_sha256` | Registered target descriptor and exact extracted shell (determines target ABI profile: `empty` or `full`) |
+| `producer_abi` | Explicit ABI profile (`static`, `full`, or `empty`) of the signed predecessor and initial C1 stage |
 | `runtime` | Map of loader and shared library names to SHA-256 for `runtime/<name>` under the offline inputs |
 | `native_lock_sha256` | Repository native lock, which pins the runtime packages `producer.deb` and `target.deb` |
 | `projection_sha256` | Exact offline `host-projection.json` bytes emitted by the pinned Hirsel config exporter for `crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg` |

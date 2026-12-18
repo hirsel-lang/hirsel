@@ -205,6 +205,53 @@ class BootstrapEvidence(unittest.TestCase):
                     with self.assertRaisesRegex(bootstrap.Refused, reason):
                         host_projection(inputs, dict(lock, projection_sha256=sha(content)), pair)
 
+    def test_abi_profiles_are_strict_and_never_inferred(self):
+        static = bootstrap._exit_zero_elf()
+        bootstrap_kit.check_abi(static, 'static', 'seed')
+        for bad in (True, False, None, 'auto', 'dynamic', ''):
+            with self.subTest(profile=bad), self.assertRaisesRegex(ValueError, 'unknown ABI profile'):
+                bootstrap_kit.check_abi(static, bad, 'seed')
+        for profile in ('empty', 'full'):
+            with self.subTest(mismatch=profile), self.assertRaisesRegex(ValueError, f'expected {profile} profile'):
+                bootstrap_kit.check_abi(static, profile, 'seed')
+        with self.assertRaisesRegex(ValueError, 'unknown ABI profile'):
+            bootstrap_kit.Binding('o', 'i', 'static', {}, abi='auto')
+        with tempfile.TemporaryDirectory() as tmp:
+            frozen = bootstrap_kit.Binding('o', 'i', 'static', {}, abi='static').freeze(Path(tmp) / 'b')
+            self.assertEqual(frozen['pin']['abi'], 'static')
+        with self.assertRaisesRegex(ValueError, 'invalid shell descriptor'):
+            bootstrap_kit.shell_abi(static, 'not-hex')
+        with self.assertRaisesRegex(ValueError, 'invalid section headers|missing .hirsel_host_names'):
+            bootstrap_kit.shell_abi(static, '0' * 64)
+        # Cross-profile receipt (full -> empty): c1 workers and c2 use producer; c3/c3-again use target.
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            receipt, inputs, lock = fixture(work)
+            inputs['producer']['pin'] = dict(triple='x86_64-unknown-linux-gnu', origin='p', abi='full')
+            inputs['target']['pin'] = dict(triple='x86_64-unknown-linux-gnu', origin='t', abi='empty')
+            p_pin, t_pin = inputs['producer']['pin'], inputs['target']['pin']
+            for i, stage in enumerate(receipt['stages']):
+                stage['producer'] = p_pin if i in (0, 1) else t_pin
+                stage['target'] = t_pin
+                for w in stage['workers'].values():
+                    w['producer'] = p_pin if i == 0 else t_pin
+                    w['target'] = t_pin
+            for name in ('good', 'pipe', 'wrong-error'):
+                receipt['programs'][name]['producer'] = t_pin
+                receipt['programs'][name]['target'] = t_pin
+                receipt['programs'][name]['run']['producer'] = t_pin
+            receipt['programs']['bad']['producer'] = t_pin
+            receipt['programs']['bad']['target'] = t_pin
+            check_receipt(receipt, work, sha(b'initial'), inputs, lock)
+            bad_c2 = copy.deepcopy(receipt)
+            bad_c2['stages'][1]['producer'] = t_pin
+            with self.assertRaisesRegex(ValueError, 'c2: changed kit'):
+                check_receipt(bad_c2, work, sha(b'initial'), inputs, lock)
+            bad_c3 = copy.deepcopy(receipt)
+            bad_c3['stages'][2]['producer'] = p_pin
+            with self.assertRaisesRegex(ValueError, 'c3: changed kit'):
+                check_receipt(bad_c3, work, sha(b'initial'), inputs, lock)
+
     def test_release_without_verified_inputs_cannot_run_a_standalone_seed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -358,7 +405,7 @@ class BootstrapExecution(unittest.TestCase):
 
         (self.root / 'input').mkdir()
         kit = SimpleNamespace(shell=(b'', '0' * 64))
-        runtime = dict(pin=dict(runtime='static'), objects=[])
+        runtime = dict(pin=dict(runtime='static', abi='static'), objects=[])
         with self.assertRaisesRegex(bootstrap.Refused, 'stage pipe: exit 65: main:4:29: field access needs a record'):
             bootstrap.programs(self.root, self.program, sha(self.program.read_bytes()), kit, runtime,
                                '2G', 300, lambda _: None, release=True)
@@ -419,6 +466,37 @@ class BootstrapExecution(unittest.TestCase):
         proj.write_bytes(forged_raw)
         with self.assertRaisesRegex(bootstrap.Refused, 'host projection differs from verified exporter'):
             host_projection(inputs, dict(lock, projection_sha256=sha(forged_raw)), pair)
+
+
+    def test_run_stage_checks_producer_and_target_abi_profiles(self):
+        import subprocess
+
+        dyn = self.root / 'dyn'
+        subprocess.run(['cc', '-x', 'c', '-o', dyn, '-'], input=b'int main(void){return 0;}\n', check=True)
+        dyn_bytes = dyn.read_bytes()
+        if bootstrap_kit.elf_dependencies(dyn_bytes) == bootstrap_kit.PROFILES['empty']:
+            bootstrap_kit.check_abi(dyn_bytes, 'empty', 'dyn')
+            with self.assertRaisesRegex(ValueError, 'expected full profile'):
+                bootstrap_kit.check_abi(dyn_bytes, 'full', 'dyn')
+            with self.assertRaisesRegex(ValueError, 'expected static profile'):
+                bootstrap_kit.check_abi(dyn_bytes, 'static', 'dyn')
+        with self.assertRaisesRegex(ValueError, 'missing .hirsel_host_names'):
+            bootstrap_kit.shell_abi(dyn_bytes, '0' * 64)
+        # Missing abi key in producer pin is refused.
+        stdin = self.root / 'in'
+        stdin.write_bytes(b'ok')
+        inputs = dict(stdin=str(stdin), sha256=sha(b'ok'), args=[],
+                      producer=dict(pin=dict(runtime='static'), objects=[]),
+                      target=dict(pin=dict(runtime='static', abi='static'), objects=[]))
+        with self.assertRaisesRegex(bootstrap.Refused, 'abi'):
+            bootstrap.run_stage(self.root, 'no-abi', self.program, sha(self.program.read_bytes()),
+                                inputs, '2G', 300, release=True)
+        # Static output when target declares 'empty' is refused.
+        inputs['producer'] = dict(pin=dict(runtime='static', abi='static'), objects=[])
+        inputs['target'] = dict(pin=dict(runtime='dyn', abi='empty'), objects=[])
+        with self.assertRaisesRegex(bootstrap.Refused, 'expected empty profile'):
+            bootstrap.run_stage(self.root, 'wrong-target', self.program, sha(self.program.read_bytes()),
+                                inputs, '2G', 300, release=True)
 
 
 if __name__ == '__main__':

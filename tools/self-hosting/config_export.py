@@ -89,7 +89,10 @@ def predecessor(args):
     shell = args.shell.read_bytes()
     if sha(shell) != receipt['shell']['sha256'] or len(shell) != receipt['shell']['bytes']:
         raise ValueError('registered shell differs from predecessor')
-    binding = kit.Binding(pin['origin'], pin['inventory'], *kit.runtime(args.runtime))
+    profile = kit.shell_abi(shell, receipt['shell']['descriptor'])
+    if 'abi' in pin and pin['abi'] != profile:
+        raise ValueError('shell ABI profile differs from predecessor')
+    binding = kit.Binding(pin['origin'], pin['inventory'], *kit.runtime(args.runtime), abi=profile)
     if binding.archive != pin['runtime']:
         raise ValueError('runtime differs from predecessor')
     if bootstrap.sha256(args.seed) != c3['produced']:
@@ -101,7 +104,7 @@ def compile_units(work, name, seed, digest, shell, runtime, units, grants=()):
     inputs = bootstrap.freeze_layout(shell, [*grants, *(f'{unit}:{len(data)}' for unit, data in units)],
                                      b''.join(data for _, data in units), work / f'{name}.stdin')
     stage = bootstrap.run_stage(work, name, seed, digest, dict(inputs, producer=runtime, target=runtime), '2G', 300)
-    kit.check_abi(Path(stage['output']).read_bytes(), True, name)
+    kit.check_abi(Path(stage['output']).read_bytes(), runtime['pin']['abi'], name)
     return dict(stage, **inputs)
 
 

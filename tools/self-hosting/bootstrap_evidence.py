@@ -51,7 +51,7 @@ def worker_input(directory, group, frozen, units, shell):
         require(not stream.read(1), f'{group}: undeclared worker input')
 
 
-def payloads(work, stages, required, target, shell):
+def payloads(work, stages, required, target, shell, *, c1_producer=None):
     groups = {name.removeprefix(WORKER_DIR) for name in required if name.startswith(WORKER_DIR)}
     require('graph' in groups and UNITS in required, 'missing Direct worker or unit inventory')
     previous = None
@@ -62,12 +62,14 @@ def payloads(work, stages, required, target, shell):
         require(UNITS in files, 'missing worker unit inventory')
         units = decode((root / UNITS).read_bytes())
         require(set(units) == groups, 'missing or unexpected worker units')
+        w_producer = c1_producer if stage['stage'] == 'c1' and c1_producer is not None else target
         for group in groups:
             name = WORKER_DIR + group
             worker = stage['workers'][group]
-            observed(worker, 'worker-' + group, stage['produced'], 0, target)
+            observed(worker, 'worker-' + group, stage['produced'], 0, w_producer)
             worker_input(root.parent, group, worker['input'], units[group], shell)
-            require(worker['producer'] == worker['target'] == target['pin'], f'{name}: changed worker kit')
+            require(worker['producer'] == w_producer['pin'] and worker['target'] == target['pin'],
+                    f'{name}: changed worker kit')
             require(name in files and files[name][0] & 0o111 and files[name][1],
                     f'omitted worker: {name}')
             require(files[name][1:] == (worker['bytes'], worker['produced']), f'changed worker: {name}')
@@ -128,10 +130,12 @@ def check_receipt(receipt, work, seed, inputs, lock):
     stages = receipt['stages']
     require([s['stage'] for s in stages] == list(CHAIN), 'missing or repeated bootstrap stage')
     target = inputs['target']['pin']
+    p_pin = inputs['producer']['pin']
+    cross = isinstance(p_pin, dict) and isinstance(target, dict) and p_pin.get('abi') != target.get('abi')
     prior = seed
     for stage in stages:
         name = stage['stage']
-        binding = inputs['producer' if name == 'c1' else 'target']
+        binding = inputs['producer' if name == 'c1' or (name == 'c2' and cross) else 'target']
         observed(stage, name, prior, 0, binding, seed_lock=lock if name == 'c1' else None)
         require(stage['producer'] == binding['pin'] and stage['target'] == target, f'{name}: changed kit')
         require(stage['bytes'] > 0 and stage['produced'], f'{name}: cached no-op')
@@ -164,4 +168,5 @@ def check_receipt(receipt, work, seed, inputs, lock):
     shell = receipt['shell']
     require(shell['sha256'] == lock['shell_sha256'] and shell['descriptor'] == lock['shell_descriptor'],
             'changed registered shell')
-    return payloads(work, stages, lock['payload'], inputs['target'], shell)
+    return payloads(work, stages, lock['payload'], inputs['target'], shell,
+                    c1_producer=inputs['producer'] if cross else None)

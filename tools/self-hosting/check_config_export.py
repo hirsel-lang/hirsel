@@ -15,7 +15,8 @@ import config_export as export
 ROOT = export.ROOT
 HOST = export.HOST
 DRIVER = ('tools/self-hosting/config_export.py', 'tools/self-hosting/bootstrap.py',
-          'tools/self-hosting/bootstrap_kit.py', 'tools/lib/deb_unpack.py',
+          'tools/self-hosting/bootstrap_kit.py', 'tools/self-hosting/empty_shell_laws.py',
+          'tools/lib/deb_unpack.py',
           'tools/lib/__init__.py', 'tools/lib/hcfg.py', 'tools/native-toolchain/native.lock.json')
 
 

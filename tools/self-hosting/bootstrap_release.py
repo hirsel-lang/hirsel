@@ -30,7 +30,9 @@ def locked_inputs(seed):
     except subprocess.CalledProcessError:
         raise ValueError(f'missing approved predecessor and input lock: HEAD:{LOCK}') from None
     lock = decode(raw)
-    require(set(lock) == {*PINS, 'kit_edge', 'runtime', 'payload', 'seed_tools'}, 'missing or unknown lock fields')
+    require(set(lock) == {*PINS, 'kit_edge', 'runtime', 'payload', 'seed_tools', 'producer_abi'},
+            'missing or unknown lock fields')
+    require(lock['producer_abi'] in bootstrap_kit.PROFILES, 'invalid producer ABI profile')
     for key in PINS:
         require(re.fullmatch('[a-f0-9]{64}', lock[key]), f'invalid lock: {key}')
     require(re.fullmatch('[a-f0-9]{64}(:[a-f0-9]{64}){3}', lock['kit_edge']), 'invalid kit edge')
@@ -135,7 +137,7 @@ class Release:
         result = scratch / 'compiler'
         require(result.is_file() and not result.is_symlink() and result.stat().st_nlink == 1,
                 'signed CLI did not produce a private C1 executable')
-        bootstrap_kit.check_abi(result.read_bytes(), True, 'c1')
+        bootstrap_kit.check_abi(result.read_bytes(), self.lock['producer_abi'], 'c1')
         output = store / 'out'
         result.rename(output)
         output.chmod(0o555)
@@ -207,6 +209,7 @@ def run(args, evidence):
             direct_kit=args.inputs / 'direct-kit', direct_kit_sha256=lock['direct_kit_sha256'],
             kit_root=args.inputs / 'kit', kit_edge=lock['kit_edge'], shell_descriptor=lock['shell_descriptor'],
             producer_runtime=args.inputs / 'producer.deb', target_runtime=args.inputs / 'target.deb',
+            producer_abi=lock['producer_abi'],
             host_projection=projection, host_projection_sha256=lock['projection_sha256']))
         require(digest(kit.shell[0]) == lock['shell_sha256'], 'changed registered shell')
         with bootstrap.bind_package_projection(*pair):
