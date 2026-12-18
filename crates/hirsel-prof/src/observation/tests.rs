@@ -24,6 +24,24 @@ fn record_limit_round_trips_and_refuses_overflow() {
         _ => panic!("the exact record is its mapping payload"),
     }
 
+    let wrapped_path = dir.path().join("wrapped.observations");
+    let payloads: Vec<_> = (0..5).map(|i| vec![i; PAYLOAD_BYTES]).collect();
+    std::fs::write(
+        &wrapped_path,
+        hirsel_rt_kernel::prof::testing::mapping_stream(
+            RECORD_BYTES,
+            &payloads.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        ),
+    )
+    .unwrap();
+    let wrapped = Observation::read(&wrapped_path).unwrap();
+    assert!(wrapped.complete);
+    let records = wrapped.collect_records().unwrap();
+    assert_eq!(records.len(), payloads.len());
+    for (record, expected) in records.iter().zip(payloads) {
+        assert!(matches!(&record.kind, RecordKind::Mapping(bytes) if *bytes == expected));
+    }
+
     let over_payload = vec![0x5a; PAYLOAD_BYTES + 1];
     let over_path = dir.path().join("over.observations");
     std::fs::write(

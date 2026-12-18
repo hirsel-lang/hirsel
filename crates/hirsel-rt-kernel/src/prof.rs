@@ -862,9 +862,7 @@ pub mod testing {
         }
         drop(writer);
         let mut stream = MAGIC.to_vec();
-        for chunk in &thread.chunks {
-            chunk.drain(&mut stream).unwrap();
-        }
+        thread.drain(&mut 0, &mut stream).unwrap();
         loss_footer(&mut stream, &thread).unwrap();
         end(&mut stream, 1, true, false).unwrap();
         stream
