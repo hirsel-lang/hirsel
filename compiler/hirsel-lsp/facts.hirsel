@@ -1190,6 +1190,86 @@ pub fn prepare_rename(
     None
 }
 
+fn to_scalars(s: String) -> List[char] {
+    let mut out: List[char] = list.new()
+    let mut at = 0u64
+    while let Some((ch, next)) = string.next_scalar(s, at) {
+        list.push(mut out, ch)
+        at = next
+    }
+    take out
+}
+
+fn close_name(written: String, candidate: String) -> Option[u64] {
+    if written == candidate || string.is_empty(candidate) {
+        return None
+    }
+    let w = to_scalars(written)
+    let c = to_scalars(candidate)
+    let wl = list.len(w)
+    let limit = if wl <= 3 { 1u64 } else if wl <= 6 { 2u64 } else { 3u64 }
+    let d = evaluator.docs_library.spelling_distance(w, c)
+    if d <= limit { Some(d) } else { None }
+}
+
+pub fn lang7_candidates(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    root_path: String,
+    abs_path: String,
+    written: String,
+    offset: u64,
+) -> List[String] {
+    let mut out: List[String] = list.new()
+    let Some(uid) = find_unit_for_abs(m, is_single_root, root_path, "", abs_path) else {
+        return take out
+    }
+    let u = view m.units[uid]
+    let uid32: u32 = int.narrow(uid)
+    let raw_off = u.start + offset
+    let mut best_dist = 99u64
+    let mut scored: List[(u64, String)] = list.new()
+    let mut seen: Map[String, bool] = map.new()
+    let try_add = scoped fn(cand: String, mut best_d: u64, mut sc: List[(u64, String)], mut sn: Map[String, bool]) {
+        if option.is_some(map.get(sn, cand)) { return }
+        if let Some(d) = close_name(written, cand) {
+            map.insert(mut sn, clone(cand), true)
+            if d < best_d { best_d = d }
+            list.push(mut sc, (d, clone(cand)))
+        }
+    }
+    for f in m.functions {
+        if f.unit == uid32 && f.generics.len == 0 {
+            try_add(tok_text(m, f.name), mut best_dist, mut scored, mut seen)
+            if f.body.index != source.syntax.NO_BODY {
+                let bsp = source.syntax.expr_span(m, f.body)
+                let bs: u64 = int.widen(bsp.start)
+                if raw_off >= bs && raw_off <= bs + int.widen(bsp.len) {
+                    for k in range_lo(f.params) .. range_hi(f.params) {
+                        try_add(tok_text(m, m.params[k].name), mut best_dist, mut scored, mut seen)
+                    }
+                }
+            }
+        }
+    }
+    for c in m.constants {
+        if c.unit == uid32 { try_add(tok_text(m, c.name), mut best_dist, mut scored, mut seen) }
+    }
+    for r in m.records {
+        if r.unit == uid32 { try_add(tok_text(m, r.name), mut best_dist, mut scored, mut seen) }
+    }
+    for s in m.sums {
+        if s.unit == uid32 { try_add(tok_text(m, s.name), mut best_dist, mut scored, mut seen) }
+    }
+    for (d, name) in scored {
+        if d <= best_dist + 1u64 {
+            list.push(mut out, clone(name))
+        }
+    }
+    list.sort_ordered(mut out)
+    take out
+}
+
 pub fn is_valid_identifier(name: String) -> bool {
     let b = string.as_bytes(name)
     if list.is_empty(b) {
@@ -1201,4 +1281,414 @@ pub fn is_valid_identifier(name: String) -> bool {
     list.len(tokens) == 2
         && tokens[0].kind == source.lex.IDENT
         && int.widen(tokens[0].span.len) == list.len(b)
+}
+
+pub type Completion {
+    label: String,
+    kind: u8,
+    detail: Option[String],
+    start: u64,
+    end: u64,
+    sort_text: String
+}
+
+pub type FixEdit {
+    path: String,
+    start: u64,
+    end: u64,
+    new_text: String
+}
+
+pub type Fix {
+    start: u64,
+    end: u64,
+    title: String,
+    code: String,
+    safe: bool,
+    edits: List[FixEdit],
+    preferred: bool,
+    verified: Option[bool]
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+fn to_ascii_lower(s: String) -> String {
+    let b = string.as_bytes(s)
+    let mut out: Bytes = list.with_capacity(list.len(b))
+    for ch in b {
+        if ch >= b'A' && ch <= b'Z' {
+            list.push(mut out, ch + 32u8)
+        } else {
+            list.push(mut out, ch)
+        }
+    }
+    match string.from_utf8(take out) {
+        Ok(take low) => low,
+        Error(_) => clone(s),
+    }
+}
+
+fn starts_with_ci(name: String, prefix: String) -> bool {
+    if string.is_empty(prefix) {
+        return true
+    }
+    string.starts_with(to_ascii_lower(name), to_ascii_lower(prefix))
+}
+
+fn push_completion(
+    mut out: List[Completion],
+    mut seen: Map[String, bool],
+    label: String,
+    kind: u8,
+    take detail: Option[String],
+    start: u64,
+    end: u64,
+    rank: u8,
+    prefix: String,
+) {
+    if !starts_with_ci(label, prefix) {
+        return
+    }
+    if option.is_some(map.get(seen, label)) {
+        return
+    }
+    map.insert(mut seen, clone(label), true)
+    list.push(
+        mut out,
+        Completion(
+            label: clone(label),
+            kind: kind,
+            detail: detail,
+            start: start,
+            end: end,
+            sort_text: "\(rank)\(label)",
+        ),
+    )
+}
+
+fn dotted_chain_before(raw: Bytes, mut dot_pos: u64) -> List[String] {
+    let mut rev: List[String] = list.new()
+    loop {
+        while dot_pos > 0 && (raw[dot_pos - 1] == b' ' || raw[dot_pos - 1] == b'\t') {
+            dot_pos -= 1
+        }
+        let end = dot_pos
+        while dot_pos > 0 && is_ident_byte(raw[dot_pos - 1]) {
+            dot_pos -= 1
+        }
+        if dot_pos == end || !is_ident_start(raw[dot_pos]) {
+            break
+        }
+        if let Ok(take seg) = string.from_utf8(clone(list.slice(raw, dot_pos, end))) {
+            list.push(mut rev, take seg)
+        }
+        while dot_pos > 0 && (raw[dot_pos - 1] == b' ' || raw[dot_pos - 1] == b'\t') {
+            dot_pos -= 1
+        }
+        if dot_pos > 0 && raw[dot_pos - 1] == b'.' {
+            dot_pos -= 1
+        } else {
+            break
+        }
+    }
+    let mut chain: List[String] = list.with_capacity(list.len(rev))
+    let mut i = list.len(rev)
+    while i > 0 {
+        i -= 1
+        list.push(mut chain, clone(rev[i]))
+    }
+    take chain
+}
+
+fn module_matches_chain(u: source.syntax.Unit, m: source.syntax.Module, from_pkg: u32, chain: List[String]) -> bool {
+    if list.is_empty(chain) {
+        return false
+    }
+    let pkg = u.package
+    if pkg == from_pkg {
+        if u.module == chain {
+            return true
+        }
+    }
+    if list.len(chain) == 1 {
+        let head = view chain[0]
+        if pkg != from_pkg {
+            for b in m.packages[int.widen(from_pkg)].aliases {
+                if b.alias == head && b.package == pkg {
+                    let root = view m.packages[int.widen(pkg)].root
+                    if list.len(u.module) == 1 && u.module[0] == root {
+                        return true
+                    }
+                }
+            }
+        }
+    } else {
+        let head = view chain[0]
+        for b in m.packages[int.widen(from_pkg)].aliases {
+            if b.alias == head && b.package == pkg {
+                if list.len(u.module) + 1 == list.len(chain) {
+                    let mut ok = true
+                    for k in 0u64 .. list.len(u.module) {
+                        if u.module[k] != chain[k + 1] {
+                            ok = false
+                            break
+                        }
+                    }
+                    if ok {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn visible_from(vis: u8, def_unit: u32, from_unit: u32, m: source.syntax.Module) -> bool {
+    if def_unit == from_unit {
+        return true
+    }
+    let dp = m.units[int.widen(def_unit)].package
+    let fp = m.units[int.widen(from_unit)].package
+    if dp == fp {
+        vis == source.syntax.PUBLIC || vis == source.syntax.PACKAGE
+    } else {
+        vis == source.syntax.PUBLIC
+    }
+}
+
+fn type_fields_for(
+    m: source.syntax.Module,
+    chk: hcompiler.check.Checked,
+    ty: u32,
+    mut out: List[Completion],
+    mut seen: Map[String, bool],
+    start: u64,
+    end: u64,
+    prefix: String,
+) {
+    let tid: u64 = int.widen(ty)
+    if tid >= list.len(chk.tys) {
+        return
+    }
+    let rec_idx_opt: Option[u32] = match chk.tys[tid] {
+        RecordOf(r) => Some(r),
+        ViewParamOf(inner) => match chk.tys[int.widen(inner)] {
+            RecordOf(r) => Some(r),
+            _ => None,
+        },
+        BoxOf(inner) => match chk.tys[int.widen(inner)] {
+            RecordOf(r) => Some(r),
+            _ => None,
+        },
+        ArcOf(inner) => match chk.tys[int.widen(inner)] {
+            RecordOf(r) => Some(r),
+            _ => None,
+        },
+        SharedOf(inner) => match chk.tys[int.widen(inner)] {
+            RecordOf(r) => Some(r),
+            _ => None,
+        },
+        _ => None,
+    }
+    let Some(ri) = rec_idx_opt else {
+        return
+    }
+    let r = view m.records[int.widen(ri)]
+    for k in range_lo(r.fields) .. range_hi(r.fields) {
+        let f = view m.fields[k]
+        if f.name == source.syntax.NO_TOKEN {
+            continue
+        }
+        let det = if k < list.len(chk.field_ty) && chk.field_ty[k] != hcompiler.types.NO_TYPE {
+            Some(hcompiler.types.type_text(m, chk.tys, chk.field_ty[k]))
+        } else {
+            None
+        }
+        push_completion(mut out, mut seen, tok_text(m, f.name), 5u8, take det, start, end, 0u8, prefix)
+    }
+}
+
+pub fn completions(
+    m: source.syntax.Module,
+    chk: hcompiler.check.Checked,
+    is_single_root: bool,
+    root_path: String,
+    member_dir: String,
+    abs_path: String,
+    byte_offset: u64,
+) -> List[Completion] {
+    let mut out: List[Completion] = list.new()
+    let Some(uid) = find_unit_for_abs(m, is_single_root, root_path, member_dir, abs_path) else {
+        return take out
+    }
+    let u = view m.units[uid]
+    let raw = list.slice(m.source, u.start, u.start + u.len)
+    let off = if byte_offset > list.len(raw) { list.len(raw) } else { byte_offset }
+    let mut start = off
+    while start > 0 && is_ident_byte(raw[start - 1]) {
+        start -= 1
+    }
+    let mut end = off
+    while end < list.len(raw) && is_ident_byte(raw[end]) {
+        end += 1
+    }
+    let prefix = if start < off {
+        match string.from_utf8(clone(list.slice(raw, start, off))) {
+            Ok(take s) => s,
+            Error(_) => "",
+        }
+    } else {
+        ""
+    }
+    let mut before = start
+    while before > 0 && (raw[before - 1] == b' ' || raw[before - 1] == b'\t') {
+        before -= 1
+    }
+    let mut seen: Map[String, bool] = map.new()
+    let uid32: u32 = int.narrow(uid)
+    let from_pkg = u.package
+    if before > 0 && raw[before - 1] == b'.' {
+        let dot_pos = before - 1
+        let mut dot_pos_mut = dot_pos
+        let chain = dotted_chain_before(raw, mut dot_pos_mut)
+        // Module/package-qualified members.
+        for other_i in 0u64 .. list.len(m.units) {
+            let ou = view m.units[other_i]
+            if !module_matches_chain(ou, m, from_pkg, chain) {
+                continue
+            }
+            let ou32: u32 = int.narrow(other_i)
+            for fi in 0u64 .. list.len(m.functions) {
+                let f = view m.functions[fi]
+                if f.unit == ou32 && f.generics.len == 0 && visible_from(f.visibility, ou32, uid32, m) {
+                    let det = if fi < list.len(chk.signatures) { Some(fn_signature_text(m, chk, fi)) } else { None }
+                    push_completion(mut out, mut seen, tok_text(m, f.name), 3u8, take det, start, end, 2u8, prefix)
+                }
+            }
+            for c in m.constants {
+                if c.unit == ou32 && visible_from(c.visibility, ou32, uid32, m) {
+                    push_completion(mut out, mut seen, tok_text(m, c.name), 21u8, None, start, end, 2u8, prefix)
+                }
+            }
+            for r in m.records {
+                if r.unit == ou32 && visible_from(r.visibility, ou32, uid32, m) {
+                    push_completion(mut out, mut seen, tok_text(m, r.name), 7u8, None, start, end, 2u8, prefix)
+                }
+            }
+            for s in m.sums {
+                if s.unit == ou32 && visible_from(s.visibility, ou32, uid32, m) {
+                    push_completion(mut out, mut seen, tok_text(m, s.name), 7u8, None, start, end, 2u8, prefix)
+                }
+            }
+        }
+        // Record field completion from the receiver expression ending at `dot_pos`.
+        if dot_pos > 0 {
+            let recv_raw = u.start + dot_pos
+            let mut best_len = 0xffffffffffffffffu64
+            let mut best_ty: Option[u32] = None
+            let expr_count = source.syntax.expr_count(m)
+            for ei in 0u64 .. expr_count {
+                let sp = source.syntax.expr_span(m, source.syntax.ExprId(index: int.narrow(ei)))
+                let es: u64 = int.widen(sp.start)
+                let ee = es + int.widen(sp.len)
+                if ee == recv_raw && (ee - es) < best_len && ei < list.len(chk.types) && chk.types[ei] != hcompiler.types.NO_TYPE {
+                    best_len = ee - es
+                    best_ty = Some(chk.types[ei])
+                }
+            }
+            if let Some(ty) = best_ty {
+                type_fields_for(m, chk, ty, mut out, mut seen, start, end, prefix)
+            }
+        }
+        return take out
+    }
+    // Unqualified completion: enclosing function locals first, then unit items, then peer modules/aliases.
+    let raw_cursor = u.start + off
+    for fi in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[fi]
+        if f.unit != uid32 || f.body.index == source.syntax.NO_BODY {
+            continue
+        }
+        let bsp = source.syntax.expr_span(m, f.body)
+        let bs: u64 = int.widen(bsp.start)
+        let be = bs + int.widen(bsp.len)
+        if !span_contains(bs, be, raw_cursor) {
+            continue
+        }
+        let base: u64 = if fi < list.len(chk.local_base) { int.widen(chk.local_base[fi]) } else { 0u64 }
+        for k in 0u64 .. int.widen(f.params.len) {
+            let pn = tok_text(m, m.params[range_lo(f.params) + k].name)
+            let lid = base + k
+            let det = if lid < list.len(chk.local_ty) && chk.local_ty[lid] != hcompiler.types.NO_TYPE {
+                Some(hcompiler.types.type_text(m, chk.tys, chk.local_ty[lid]))
+            } else {
+                None
+            }
+            push_completion(mut out, mut seen, pn, 6u8, take det, start, end, 0u8, prefix)
+        }
+        for si in 0u64 .. list.len(chk.binds) {
+            let lid = chk.binds[si]
+            if lid == hcompiler.check.NONE {
+                continue
+            }
+            if let Let(name: n, ..) = m.stmts[si] {
+                let (ns, ne) = tok_span(m, n)
+                if ns >= bs && ne <= raw_cursor {
+                    let lidx: u64 = int.widen(lid)
+                    let det = if lidx < list.len(chk.local_ty) && chk.local_ty[lidx] != hcompiler.types.NO_TYPE {
+                        Some(hcompiler.types.type_text(m, chk.tys, chk.local_ty[lidx]))
+                    } else {
+                        None
+                    }
+                    push_completion(mut out, mut seen, tok_text(m, n), 6u8, take det, start, end, 0u8, prefix)
+                }
+            }
+        }
+        break
+    }
+    for fi in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[fi]
+        if f.unit == uid32 && f.generics.len == 0 {
+            let det = if fi < list.len(chk.signatures) { Some(fn_signature_text(m, chk, fi)) } else { None }
+            push_completion(mut out, mut seen, tok_text(m, f.name), 3u8, take det, start, end, 1u8, prefix)
+        }
+    }
+    for c in m.constants {
+        if c.unit == uid32 {
+            push_completion(mut out, mut seen, tok_text(m, c.name), 21u8, None, start, end, 1u8, prefix)
+        }
+    }
+    for r in m.records {
+        if r.unit == uid32 {
+            push_completion(mut out, mut seen, tok_text(m, r.name), 7u8, None, start, end, 1u8, prefix)
+        }
+    }
+    for s in m.sums {
+        if s.unit == uid32 {
+            push_completion(mut out, mut seen, tok_text(m, s.name), 7u8, None, start, end, 1u8, prefix)
+            for vi in range_lo(s.variants) .. range_hi(s.variants) {
+                push_completion(mut out, mut seen, tok_text(m, m.variants[vi].name), 20u8, None, start, end, 1u8, prefix)
+            }
+        }
+    }
+    for b in m.packages[int.widen(from_pkg)].aliases {
+        push_completion(mut out, mut seen, clone(b.alias), 9u8, None, start, end, 2u8, prefix)
+    }
+    for other_i in 0u64 .. list.len(m.units) {
+        if other_i == uid {
+            continue
+        }
+        let ou = view m.units[other_i]
+        if ou.package == from_pkg && list.len(ou.module) == 1 {
+            push_completion(mut out, mut seen, clone(ou.module[0]), 9u8, None, start, end, 2u8, prefix)
+        }
+    }
+    take out
 }

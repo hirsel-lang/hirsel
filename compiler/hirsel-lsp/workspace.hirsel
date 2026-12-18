@@ -186,6 +186,293 @@ pub fn prepare_rename_at(p: Provider, root_path: String, abs_path: String, byte_
     None
 }
 
+pub fn completions_at(p: Provider, root_path: String, abs_path: String, byte_offset: u64) -> List[facts.Completion] {
+    for item in p.cached {
+        if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
+            let items = facts.completions(m, chk, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), byte_offset)
+            if !list.is_empty(items) {
+                return items
+            }
+        }
+    }
+    list.new()
+}
+
+fn resolve_abs_origin(root_path: String, member_dir: String, is_single_root: bool, origin_path: String) -> String {
+    if is_single_root {
+        if let Some(inner) = strip_prefix_dir(origin_path, diagnostics.ROOT_MEMBER) {
+            return diagnostics.join_path(root_path, inner)
+        }
+    } else if !string.is_empty(member_dir) && member_dir != "." {
+        if let Some(_) = strip_prefix_dir(origin_path, member_dir) {
+            return diagnostics.join_path(root_path, origin_path)
+        }
+    }
+    diagnostics.join_path(root_path, origin_path)
+}
+
+fn abs_to_member_rel(p: Provider, root_path: String, abs_path: String) -> Option[(String, String)] {
+    let rel = strip_prefix_dir(abs_path, root_path)?
+    if list.len(p.workspace.members) == 1 && p.workspace.members[0].directory == diagnostics.ROOT_MEMBER {
+        return Some((clone(diagnostics.ROOT_MEMBER), rel))
+    }
+    for m in p.workspace.members {
+        if let Some(inner) = strip_prefix_dir(rel, m.directory) {
+            return Some((clone(m.directory), inner))
+        }
+    }
+    None
+}
+
+fn apply_byte_edits(raw: Bytes, edits: List[(u64, u64, Bytes)]) -> Option[Bytes] {
+    let mut sorted: List[(u64, u64, Bytes)] = list.new()
+    for e in edits {
+        list.push(mut sorted, (e.0, e.1, clone(e.2)))
+    }
+    // Simple insertion sort by descending start offset so earlier offsets stay valid.
+    let n = list.len(sorted)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 && sorted[j - 1].0 < sorted[j].0 {
+            let tmp = (sorted[j - 1].0, sorted[j - 1].1, clone(sorted[j - 1].2))
+            sorted[j - 1] = (sorted[j].0, sorted[j].1, clone(sorted[j].2))
+            sorted[j] = tmp
+            j -= 1
+        }
+    }
+    let mut out = clone(raw)
+    let mut prev_start = 0xffffffffffffffffu64
+    for e in sorted {
+        if e.0 > e.1 || e.1 > list.len(out) || e.1 > prev_start {
+            return None
+        }
+        let mut next: Bytes = list.with_capacity(list.len(out) - (e.1 - e.0) + list.len(e.2))
+        list.append(mut next, list.slice(out, 0, e.0))
+        list.append(mut next, e.2)
+        list.append(mut next, list.slice(out, e.1, list.len(out)))
+        out = take next
+        prev_start = e.0
+    }
+    Some(take out)
+}
+
+pub fn validates_rename(
+    p: Provider,
+    root_path: String,
+    sites: List[facts.SiteFact],
+    new_name: String,
+) -> bool {
+    if list.is_empty(sites) || !facts.is_valid_identifier(new_name) {
+        return false
+    }
+    let mut by_path: Map[String, List[(u64, u64, Bytes)]] = map.new()
+    let rep = string.as_bytes(new_name)
+    for s in sites {
+        let mut bucket = match map.remove(mut by_path, s.path) {
+            Some(take b) => b,
+            None => list.new(),
+        }
+        list.push(mut bucket, (s.selection_start, s.selection_end, clone(rep)))
+        map.insert(mut by_path, clone(s.path), take bucket)
+    }
+    let mut trial = new()
+    trial.workspace = clone(p.workspace)
+    trial.root_manifest = clone(p.root_manifest)
+    trial.root_lock = clone(p.root_lock)
+    trial.std_capture = clone(p.std_capture)
+    let mut ws_edits: List[compiler.WorkspaceEdit] = list.new()
+    let mut seen_paths: Map[String, bool] = map.new()
+    for s in sites {
+        if option.is_some(map.get(seen_paths, s.path)) {
+            continue
+        }
+        map.insert(mut seen_paths, clone(s.path), true)
+        let Some((dir, inner)) = abs_to_member_rel(p, root_path, clone(s.path)) else {
+            return false
+        }
+        let mut orig_opt: Option[Bytes] = None
+        for m in p.workspace.members {
+            if m.directory == dir {
+                orig_opt = find_member_file(m.files, inner)
+                break
+            }
+        }
+        let Some(orig) = orig_opt else {
+            return false
+        }
+        let Some(file_edits) = map.get(by_path, s.path) else {
+            return false
+        }
+        let Some(take updated) = apply_byte_edits(orig, clone(file_edits)) else {
+            return false
+        }
+        list.push(
+            mut ws_edits,
+            Put(directory: dir, file: compiler.WorkspaceFile(path: inner, content: take updated)),
+        )
+    }
+    edit(mut trial, ws_edits)
+    for item in trial.cached {
+        if !list.is_empty(item.result.diagnostics.rows) {
+            return false
+        }
+    }
+    true
+}
+
+fn read_member_file_bytes(p: Provider, member_dir: String, is_single_root: bool, origin_path: String) -> Option[Bytes] {
+    let rel = if is_single_root {
+        match strip_prefix_dir(origin_path, diagnostics.ROOT_MEMBER) {
+            Some(take inner) => inner,
+            None => clone(origin_path),
+        }
+    } else {
+        match strip_prefix_dir(origin_path, member_dir) {
+            Some(take inner) => inner,
+            None => clone(origin_path),
+        }
+    }
+    for m in p.workspace.members {
+        if m.directory == member_dir {
+            return find_member_file(m.files, rel)
+        }
+    }
+    None
+}
+
+pub fn fixes_in(p: Provider, root_path: String, abs_path: String) -> List[facts.Fix] {
+    let mut out: List[facts.Fix] = list.new()
+    for item in p.cached {
+        let rows = view item.result.diagnostics.rows
+        let rfacts = view item.result.facts
+        let count = list.len(rows)
+        for i in 0u64 .. count {
+            if i >= list.len(rfacts) {
+                continue
+            }
+            let row = view rows[i]
+            let rf = view rfacts[i]
+            let Some(orig) = view rf.primary else {
+                continue
+            }
+            let target_abs = resolve_abs_origin(root_path, item.directory, item.is_single_root, orig.path)
+            if target_abs != abs_path {
+                continue
+            }
+            // Existing structured fixes (b31f6bfe shape).
+            for j in 0u64 .. list.len(row.fixes) {
+                let fx = view row.fixes[j]
+                if j >= list.len(rf.fixes) {
+                    continue
+                }
+                let ff = view rf.fixes[j]
+                let mut edits: List[facts.FixEdit] = list.new()
+                for k in 0u64 .. list.len(fx.edits) {
+                    if k >= list.len(ff.edits) {
+                        continue
+                    }
+                    let eo = view ff.edits[k]
+                    let ep = resolve_abs_origin(root_path, item.directory, item.is_single_root, eo.path)
+                    list.push(
+                        mut edits,
+                        facts.FixEdit(path: ep, start: eo.start, end: eo.end, new_text: clone(fx.edits[k].text)),
+                    )
+                }
+                if list.is_empty(edits) {
+                    continue
+                }
+                let is_safe = match fx.applicability {
+                    Safe => true,
+                    _ => false,
+                }
+                let is_pref = match rf.preferred {
+                    Some(pi) => pi == j,
+                    None => is_safe,
+                }
+                let verified = match view ff.check {
+                    Some(fc) => Some(fc.answered && list.is_empty(fc.introduced)),
+                    None => None,
+                }
+                list.push(
+                    mut out,
+                    facts.Fix(
+                        start: orig.start,
+                        end: orig.end,
+                        title: "Apply fix (\(row.rule))",
+                        code: clone(row.rule),
+                        safe: is_safe,
+                        edits: take edits,
+                        preferred: is_pref,
+                        verified: verified,
+                    ),
+                )
+            }
+            // Synthesize LANG-7 typo-replacement fixes when no explicit fix exists.
+            if row.rule == "LANG-7" && list.is_empty(row.fixes) {
+                if let (Some(m), Some(file_bytes)) = (
+                    view item.module,
+                    read_member_file_bytes(p, item.directory, item.is_single_root, orig.path),
+                ) {
+                    if orig.end <= list.len(file_bytes) {
+                        if let Ok(written) = string.from_utf8(clone(list.slice(file_bytes, orig.start, orig.end))) {
+                            let cands = facts.lang7_candidates(m, item.is_single_root, clone(root_path), clone(abs_path), written, orig.start)
+                            let mut clean_indices: List[u64] = list.new()
+                            let base_len = list.len(out)
+                            let Some((dir, inner)) = abs_to_member_rel(p, root_path, clone(abs_path)) else {
+                                continue
+                            }
+                            for ci in 0u64 .. list.len(cands) {
+                                if ci >= 4u64 {
+                                    break
+                                }
+                                let cand = view cands[ci]
+                                let mut is_clean = false
+                                if let Some(take updated) = apply_byte_edits(file_bytes, [(orig.start, orig.end, clone(string.as_bytes(cand)))]) {
+                                    let mut trial = new()
+                                    trial.workspace = clone(p.workspace)
+                                    trial.root_manifest = clone(p.root_manifest)
+                                    trial.root_lock = clone(p.root_lock)
+                                    trial.std_capture = clone(p.std_capture)
+                                    edit(mut trial, [Put(directory: clone(dir), file: compiler.WorkspaceFile(path: clone(inner), content: take updated))])
+                                    is_clean = true
+                                    for ti in trial.cached {
+                                        if !list.is_empty(ti.result.diagnostics.rows) {
+                                            is_clean = false
+                                            break
+                                        }
+                                    }
+                                }
+                                if is_clean {
+                                    list.push(mut clean_indices, base_len + ci)
+                                }
+                                let mut edits: List[facts.FixEdit] = list.new()
+                                list.push(mut edits, facts.FixEdit(path: clone(abs_path), start: orig.start, end: orig.end, new_text: clone(cand)))
+                                list.push(
+                                    mut out,
+                                    facts.Fix(
+                                        start: orig.start,
+                                        end: orig.end,
+                                        title: "Replace \(written) with \(cand) (LANG-7)",
+                                        code: "LANG-7",
+                                        safe: false,
+                                        edits: take edits,
+                                        preferred: false,
+                                        verified: Some(is_clean),
+                                    ),
+                                )
+                            }
+                            if list.len(clean_indices) == 1 {
+                                out[clean_indices[0]].preferred = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    take out
+}
+
 fn hex_digest(digest: Inline[u8, 32]) -> String {
     let digits = "0123456789abcdef"
     let mut out = string.with_capacity(64)
