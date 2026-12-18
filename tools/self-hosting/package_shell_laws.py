@@ -1,6 +1,6 @@
 """Direct package laws. Supply a pinned producer directory and optionally
 the std directory, P9 binding, P9 digest and frozen std capture digest.
---publish-plan [NEW_FIXTURE_DIR] and --minimum [RECORD] run against the pinned development producer.
+--publish-plan [NEW_FIXTURE_DIR], --publish-leased and --minimum [RECORD] use the pinned development producer.
 """
 
 from hashlib import sha256
@@ -506,13 +506,17 @@ def publication_entry(repo, standard, issuer):
 
 
 
-def publication_law(destination=None):
+def publication_standard(repo):
     import config_export
+    exporter = config_export.ensure_development()
+    return capture(standard_library(repo / "core/std", exporter["binding"], exporter["binding_sha256"]))
+
+
+def publication_law(destination=None):
     from tools.compiler_cycle.build_cache import NativeBuildCache
 
     repo = Path(__file__).resolve().parents[2]
-    exporter = config_export.ensure_development()
-    standard = capture(standard_library(repo / "core/std", exporter["binding"], exporter["binding_sha256"]))
+    standard = publication_standard(repo)
     issuer = repo / "tools/self-hosting/cli_publish_plan_laws.hirsel"
     units = [*publication_units(repo), publication_entry(repo, standard, issuer)]
     files = {path: data.replace(b"local/", b"fixture.test/") for path, data in FILES.items()}
@@ -639,6 +643,71 @@ def proof_fixture(cache, work, name, units):
     return launch
 
 
+def stage_proof(cache, work, units):
+    from cli_dev_loop import component
+    from prepared_build import constant, metadata
+    from tools.compiler_cycle import development, seed
+    from tools.compiler_cycle.build_cache import ComponentSpec
+    from tools.compiler_cycle.errors import Refused
+
+    repo = Path(__file__).resolve().parents[2]
+    compiler = seed.read_sources(repo / "compiler")
+    shell, descriptor = development.open_development(work)["kit"]
+    owner = [(name, src.read_bytes() if isinstance(src, Path) else src) for name, src in units]
+    raw = shell + b"".join(source for _, source in owner)
+    entry = (metadata(owner) + constant("source_pin", sha256(raw).hexdigest())
+             + constant("descriptor_pin", descriptor)
+             + f"fn shell_size() -> u64 {{ {len(shell)} }}\n".encode()
+             + Path(__file__).with_name("cli_publish_builder.hirsel").read_bytes())
+    build_units = [(name, data) for name, data in compiler[1] if name != "main"] + [("main", entry)]
+    builder = component(cache, "publication-builder", build_units, (), 16 << 20, work / "builder")
+    digest = sha256(builder.read_bytes()).hexdigest()
+
+    def layout(producer, resolved, tmp):
+        if sha256(builder.read_bytes()).hexdigest() != digest:
+            raise Refused("publication builder changed")
+        data = producer["kit"][0] + b"".join(src for _, src in resolved)
+        run = subprocess.run(isolated_command(builder), input=data, capture_output=True, env={})
+        if run.returncode or run.stderr or not run.stdout.startswith(b"\x7fELF"):
+            raise Refused(f"publication layout refused ({run.returncode}): {run.stderr[:500]!r}")
+        return run.stdout
+
+    spec = ComponentSpec("publication-leased", tuple(units), deps=(("builder", digest),))
+    result = cache.build_component(spec, materialize=work / "proof", mode=0o500, builder=layout)
+    if compiler != seed.read_sources(repo / "compiler"):
+        raise Refused("publication compiler changed")
+    print("leased proof", result.digest, len(result.data), flush=True)
+
+
+def leased_law():
+    from tools.compiler_cycle.build_cache import NativeBuildCache
+
+    repo = Path(__file__).resolve().parents[2]
+    sources = repo / "tools/self-hosting"
+    standard = publication_standard(repo)
+    files = {path: data.replace(b"local/", b"fixture.test/") for path, data in FILES.items()}
+    raw = capture(files)
+    args = ["--package", "app", sha256(raw).hexdigest()]
+    # The same ordinary exec.spawn used by --publish-plan must not arm a LEASED profile.
+    owner = [("worker", sources / "minimum_contract.hirsel"), ("std.hex", repo / "core/std/hex.hirsel"),
+             ("minimum", sources / "cli_publish_minimum.hirsel"), *publication_units(repo),
+             publication_entry(repo, standard, sources / "cli_publish_plan_laws.hirsel")]
+    with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
+        work = Path(tmp)
+        stage_proof(cache, work, owner)
+        anchor = work / "scratch"
+        anchor.mkdir(mode=0o700)
+        program = work / "proof"
+        r = subprocess.run([*isolated_command(program)[:-2], "--dev", "/dev", "--proc", "/proc",
+                            "--ro-bind", "/usr/bin/dash", "/setup", "--bind", anchor, "/work",
+                            "--", "/setup", "-c", 'cd /work && exec 3</work && exec /candidate "$@"', "proof", *args],
+                           env={}, input=raw, capture_output=True)
+        assert (r.returncode, r.stdout, r.stderr) == (2, b"",
+            b"publish: app/hirsel.hcfg: cannot prove min_hirsel 0.6.0 for fixture.test/app@1: run tagged check: denied\n"), r
+        assert not list(anchor.iterdir())
+        print("leased publication denied ordinary spawn and removed the staged proof")
+
+
 def minimum_law(record=None):
     import base64
     import json
@@ -664,6 +733,9 @@ def minimum_law(record=None):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--publish-plan"]:
         publication_law(*sys.argv[2:])
+        sys.exit(0)
+    if sys.argv[1:] == ["--publish-leased"]:
+        leased_law()
         sys.exit(0)
     if sys.argv[1:2] == ["--minimum"]:
         minimum_law(*sys.argv[2:])
