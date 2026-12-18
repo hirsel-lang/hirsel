@@ -71,6 +71,7 @@ fn compute_body_key(
     put_bool(mut env_buf, main)
     put_bool(mut env_buf, prelude(m) != None)
     put_bool(mut env_buf, c.standard_codec)
+    if c.inspection.source_only { put_u8(mut env_buf, 1) }
     let env_hash = digest_bytes(env_buf)
 
     let mut sig_buf: Bytes = list.new()
@@ -931,6 +932,7 @@ fn replay_body(
             let Some(fn_id) = option.copied(map.get(idx.fn_by_name, se.target_sym)) else {
                 return Ok(false)
             }
+            if c.inspection.enabled && option.is_some(map.get(c.inspection.unresolved, int.widen(fn_id))) { return Ok(false) }
             fn_id
         } else if se.target_kind == TGT_CONSTANT {
             let Some(cid) = option.copied(map.get(idx.const_by_name, se.target_sym)) else {
@@ -1276,8 +1278,19 @@ pub fn comptime_rows(m: source.syntax.Module, selected: Option[MemberEntry]) -> 
 // Only a function under diagnostic inspection can recover at a written
 // annotation. A new context discards provisional findings on instantiation.
 pub type Inspection {
+    enabled: bool,
+    source_only: bool,
+    unresolved: Map[u64, u64],
+    dependent: bool,
     active: Option[u64],
     refusals: List[(u64, Refusal)]
+}
+
+fn no_inspection() -> Inspection {
+    Inspection(
+        enabled: false, source_only: false, active: None, dependent: false,
+        unresolved: map.new(), refusals: list.new(),
+    )
 }
 
 // A rejected program has reference columns for the driver, never a Checked
@@ -1310,6 +1323,52 @@ fn abandon_body(mut c: Ctx) {
     c.generic.in_type_argument = false
 }
 
+// LANG-7: a source graph without a prelude cannot acquire core declarations
+// from the compiler's built-in layouts. A local declaration still wins.
+fn source_type(
+    m: source.syntax.Module, mut c: Ctx, unit: u32, n: u32, args: List[source.syntax.TypeId],
+) -> Result[u32, Refusal] {
+    if let Some(t) = type_item(m, mut c, unit, n, unit, args)? { return Ok(t) }
+    let mut r = refuse(m, n, "type outside the subset")
+    r.finding = Some(Finding(
+        rule: "LANG-7", at: r.span, message: "name `\(token_text(m, n))` was not found",
+        declared: None, required: None, definition: None, qualifier: None,
+    ))
+    Error(take r)
+}
+
+// Keep rows aligned for inspection without substituting a valid type for
+// an unresolved header. Its body and every dependent read are ineligible.
+fn checked_header(m: source.syntax.Module, mut c: Ctx, i: u64, compact: bool) -> Result[Signature, Refusal] {
+    match concrete_header(m, mut c, i, compact) {
+        Ok(take sig) => Ok(take sig),
+        Error(take r) => {
+            let missing = if let Some(f) = view r.finding { f.rule == "LANG-7" } else { false }
+            if !c.inspection.enabled || !missing { return Error(take r) }
+            map.insert(mut c.inspection.unresolved, i, list.len(c.inspection.refusals))
+            list.push(mut c.inspection.refusals, (i, take r))
+            abandon_body(mut c)
+            let mut params: List[u32] = list.new()
+            let mut modes: List[u8] = list.new()
+            let args = m.functions[i].params
+            for k in low(args) .. high(args) {
+                list.push(mut params, types.NO_TYPE)
+                list.push(mut modes, m.params[k].mode)
+            }
+            Ok(Signature(params: take params, modes: take modes, result: types.NO_TYPE))
+        }
+    }
+}
+
+// A failed resolution already has its own diagnostic. Stop at the actual
+// read, after visibility and local shadowing, instead of checking arguments
+// or binding a pattern against an invented result type.
+fn require_header(mut c: Ctx, i: u64) -> Result[(), Refusal] {
+    let Some(row) = option.copied(map.get(c.inspection.unresolved, i)) else { return Ok(()) }
+    c.inspection.dependent = true
+    Error(clone(c.inspection.refusals[row].1))
+}
+
 type LookupWork {
     keys: List[Option[RoundKey]],
     built: u64,
@@ -1329,6 +1388,8 @@ fn round_with_session(
     mut work: LookupWork,
     inspect: bool,
 ) -> Result[(Option[u32], List[u32], RevisionDiagnosis), Refusal] {
+    c.inspection.enabled = inspect
+    c.inspection.source_only = inspect && prelude(m) == None && staged_prelude(m) == None
     let (entry, constant_end) = round_headers(m, mut c, schemas, selected)?
     work.rounds += 1
     let labels = display_prefixes(m)
@@ -1362,6 +1423,10 @@ fn round_with_session(
             continue
         }
         let prior = replace(mut bodies[i], None)
+        if inspect && option.is_some(map.get(c.inspection.unresolved, i)) {
+            list.push(mut skip_moves, true)
+            continue
+        }
         let mut key = compute_body_key(m, c, mut rev_idx, i, entry, mut work)
         list.push(mut live_names, clone(key.name))
         let (slot_opt, initial) = diagnose_body(s, key)
@@ -1410,10 +1475,11 @@ fn round_with_session(
         if inspect { c.inspection.active = Some(i) }
         if let Error(take r) = check_function_body(m, mut c, i, entry) {
             if !inspect { return Error(take r) }
-            list.push(mut c.inspection.refusals, (i, take r))
+            if !c.inspection.dependent { list.push(mut c.inspection.refusals, (i, take r)) }
         }
         c.inspection.active = None
-        if before != list.len(c.inspection.refusals) {
+        if c.inspection.dependent || before != list.len(c.inspection.refusals) {
+            c.inspection.dependent = false
             abandon_body(mut c)
             skip_moves[i] = true
             continue
