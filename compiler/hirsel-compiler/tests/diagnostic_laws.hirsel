@@ -143,3 +143,184 @@ fn residue_rows_preserve_sites_analysis_outcome_and_loop_order() -> Result[(), (
     assert(worker(tail) == b"f\tb12\tb12\tterm\t-\tfast-loop\tclean\tversioned\tchecked header b9; range and step window guarded at entry\n")
     Ok(())
 }
+
+fn raw_field(mut data: Bytes, raw: Bytes) {
+    list.put_word_le(mut data, list.len(raw))
+    list.append(mut data, raw)
+}
+
+fn raw_excerpt(mut data: Bytes, line: u64, raw: Bytes, start: u64, end: Option[u64]) {
+    list.push(mut data, 1u8)
+    list.put_word_le(mut data, line)
+    raw_field(mut data, raw)
+    list.put_word_le(mut data, start)
+    match end {
+        Some(e) => {
+            list.push(mut data, 1u8)
+            list.put_word_le(mut data, e)
+        }
+        None => list.push(mut data, 0u8),
+    }
+}
+
+fn render_primary(line: u64, raw: Bytes, start: u64, end: Option[u64]) -> Bytes {
+    let mut data = row(0, false)
+    some(mut data, "f")
+    raw_excerpt(mut data, line, raw, start, end)
+    finish(mut data)
+}
+
+fn assert_no_excerpt_controls(rendered: Bytes) {
+    let Ok(s) = string.from_utf8(clone(rendered)) else {
+        assert(false)
+        return
+    }
+    let mut at = 0u64
+    while let Some((ch, next)) = string.next_scalar(s, at) {
+        let v = char.to_u32(ch)
+        assert(v == 0x0a || v >= 0x20)
+        assert(v != 0x7f)
+        assert(v < 0x80 || v > 0x9f)
+        assert(!source.lex.bidi(v))
+        at = next
+    }
+}
+
+@test
+fn diagnostic_excerpts_sanitize_c0_del_c1_and_bidi_controls() -> Result[(), ()] {
+    // Exhaustively check all non-tab C0 bytes (0x00..=0x1f except 0x09) and DEL (0x7f).
+    for b in 0u64 .. 0x80 {
+        if b == 0x09 || (b >= 0x20 && b < 0x7f) {
+            continue
+        }
+        let raw: Bytes = [b'a', int.truncate::[u64, u8](b), b'b']
+        let rendered = render_primary(7, raw, 3, Some(4))
+        assert_no_excerpt_controls(rendered)
+        assert(rendered == b"f: message\n  7 | a b\n    |   ^")
+    }
+
+    // Exhaustively check all C1 control scalars (U+0080..=U+009F) and verify U+00A0 stays unchanged.
+    for low in 0x80u64 .. 0xa0 {
+        let raw: Bytes = [b'a', 0xc2u8, int.truncate::[u64, u8](low), b'b']
+        let rendered = render_primary(8, raw, 3, Some(4))
+        assert_no_excerpt_controls(rendered)
+        assert(rendered == b"f: message\n  8 | a b\n    |   ^")
+    }
+    let nbsp = render_primary(8, [b'a', 0xc2u8, 0xa0u8, b'b'], 3, Some(4))
+    assert(nbsp == string.as_bytes("f: message\n  8 | a\u{00a0}b\n    |   ^"))
+
+    // Exhaustively check all LANG-1 Bidi_Control scalars and verify adjacent non-bidi scalars stay unchanged.
+    let bidi_scalars: List[u32] = [
+        0x061cu32,
+        0x200eu32,
+        0x200fu32,
+        0x202au32,
+        0x202bu32,
+        0x202cu32,
+        0x202du32,
+        0x202eu32,
+        0x2066u32,
+        0x2067u32,
+        0x2068u32,
+        0x2069u32,
+    ]
+    for code in bidi_scalars {
+        assert(source.lex.bidi(code))
+        let Some(ch) = char.from_u32(code) else {
+            return Error(())
+        }
+        let mut s = string.from("x")
+        string.push_char(mut s, ch)
+        string.push(mut s, "y")
+        let rendered = render_primary(9, string.as_bytes(s), 3, Some(4))
+        assert_no_excerpt_controls(rendered)
+        assert(rendered == b"f: message\n  9 | x y\n    |   ^")
+    }
+    let keep_scalars: List[u32] = [0x061bu32, 0x200du32, 0x2029u32, 0x202fu32, 0x206au32]
+    for code in keep_scalars {
+        assert(!source.lex.bidi(code))
+        let Some(ch) = char.from_u32(code) else {
+            return Error(())
+        }
+        let mut s = string.from("x")
+        string.push_char(mut s, ch)
+        string.push(mut s, "y")
+        let mut expected = string.from("f: message\n  9 | ")
+        string.push(mut expected, s)
+        string.push(mut expected, "\n    |   ^")
+        let rendered = render_primary(9, string.as_bytes(s), 3, Some(4))
+        assert(rendered == string.as_bytes(expected))
+    }
+
+    // Escape sequence, CR, DEL, C1 CSI, bidi override, and tab stops in one line.
+    let mut mixed: Bytes = [0x1bu8, b'[', b'3', b'1', b'm', 0x0du8, b'\t', 0xc2u8, 0x9bu8]
+    list.append(mut mixed, string.as_bytes("\u{202e}ok"))
+    list.push(mut mixed, 0x7fu8)
+    let rendered = render_primary(42, mixed, 10, Some(12))
+    assert_no_excerpt_controls(rendered)
+    // Cols 1..6: " [31m " (width 6), col 7: '\t' -> 2 spaces (width 8),
+    // col 8: C1 -> ' ' (width 9), col 9: U+202E -> ' ' (width 10),
+    // cols 10..11: "ok" (width 12), col 12: DEL -> ' ' (width 13).
+    assert(rendered == b"f: message\n  42 |  [31m     ok \n     |           ^~")
+    Ok(())
+}
+
+@test
+fn diagnostic_secondary_and_non_bmp_excerpts_preserve_valid_text_and_columns() -> Result[(), ()] {
+    // Valid Unicode including BMP and non-BMP scalars is unchanged and aligns by scalar column.
+    let valid_line = "🚲\t猫é𝄞!"
+    let rendered = render_primary(12, string.as_bytes(valid_line), 3, Some(6))
+    assert_no_excerpt_controls(rendered)
+    // Col 1: 🚲 (w=1), col 2: \t -> 3 spaces (w=4), cols 3..5: 猫é𝄞 (w=7), col 6: ! (w=8).
+    assert(rendered == string.as_bytes("f: message\n  12 | 🚲   猫é𝄞!\n     |     ^~~"))
+
+    // Primary + non-compact secondary excerpt both sanitize controls and align markers.
+    let mut data = row(0, true)
+    some(mut data, "a.hirsel")
+    let mut primary_raw: Bytes = [0x1bu8, b'a', b'\t', b'b']
+    raw_excerpt(mut data, 3, primary_raw, 4, Some(5))
+    list.put_word_le(mut data, 1u64)
+    text(mut data, "b.hirsel")
+    list.push(mut data, 0u8)
+    text(mut data, "note")
+    some(mut data, "related")
+    let mut sec_raw: Bytes = [b'x', 0xc2u8, 0x85u8]
+    list.append(mut sec_raw, string.as_bytes("\u{202e}🚲z"))
+    raw_excerpt(mut data, 19, sec_raw, 4, Some(6))
+    list.put_word_le(mut data, 0u16)
+    list.put_word_le(mut data, 0u64)
+    list.push(mut data, 0u8)
+    let out = worker(data)
+    assert_no_excerpt_controls(out)
+    let expected = "a.hirsel: R message\n  3 |  a  b\n    |     ^\n  note: b.hirsel  related\n  19 | x  🚲z\n     |    ^~"
+    assert(out == string.as_bytes(expected))
+    Ok(())
+}
+
+@test
+fn diagnostic_excerpts_handle_clipped_and_malformed_utf8_consistently() -> Result[(), ()] {
+    // Clipped 2-, 3-, and 4-byte UTF-8 tails at the end of a line become single U+FFFD replacements.
+    let clip2 = render_primary(5, [b'a', b'b', 0xc2u8], 3, Some(4))
+    assert_no_excerpt_controls(clip2)
+    assert(clip2 == string.as_bytes("f: message\n  5 | ab\u{fffd}\n    |   ^"))
+
+    let clip3 = render_primary(5, [b'a', 0xe2u8, 0x80u8], 2, Some(3))
+    assert_no_excerpt_controls(clip3)
+    assert(clip3 == string.as_bytes("f: message\n  5 | a\u{fffd}\n    |  ^"))
+
+    let clip4 = render_primary(5, [b'a', 0xf0u8, 0x9fu8, 0x9au8], 2, Some(3))
+    assert_no_excerpt_controls(clip4)
+    assert(clip4 == string.as_bytes("f: message\n  5 | a\u{fffd}\n    |  ^"))
+
+    // Truncated lead before ESC must not swallow ESC; stray continuation and overlong bytes become U+FFFD.
+    let bad_esc = render_primary(6, [0xc2u8, 0x1bu8, b'k'], 3, Some(4))
+    assert_no_excerpt_controls(bad_esc)
+    assert(bad_esc == string.as_bytes("f: message\n  6 | \u{fffd} k\n    |   ^"))
+
+    let bad_mid = render_primary(6, [b'a', 0x80u8, 0xe2u8, 0x80u8, b'x', 0xc0u8, 0xafu8, b'y'], 5, Some(8))
+    assert_no_excerpt_controls(bad_mid)
+    // Col 1: 'a', col 2: \x80 -> FFFD, col 3: \xe2\x80 -> FFFD, col 4: 'x',
+    // col 5: \xc0 -> FFFD, col 6: \xaf -> FFFD, col 7: 'y'.
+    assert(bad_mid == string.as_bytes("f: message\n  6 | a\u{fffd}\u{fffd}x\u{fffd}\u{fffd}y\n    |     ^~~"))
+    Ok(())
+}
