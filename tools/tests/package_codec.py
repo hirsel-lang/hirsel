@@ -529,7 +529,7 @@ def main() -> int:
     parser.add_argument("--tool", type=Path, default=os.environ.get("HIRSEL_PACKAGE_CODEC_TOOL"))
     parser.add_argument("--case", action="append", choices=[
         "codec_source", "codec_projection", "workspace", "archives", "class_policy", "visibility",
-        "packages_core", "packages_policy",
+        "packages_core", "packages_policy", "workspace_locks",
     ])
     args = parser.parse_args()
     if args.runtime is None:
@@ -547,7 +547,7 @@ def main() -> int:
     libraries = str((ROOT / "core").resolve())
     selected = args.case or [
         "codec_source", "codec_projection", "workspace", "archives", "class_policy", "visibility",
-        "packages_core", "packages_policy",
+        "packages_core", "packages_policy", "workspace_locks",
     ]
 
     with tempfile.TemporaryDirectory(prefix="hirsel-package-codec-") as tmp:
@@ -574,15 +574,17 @@ def main() -> int:
             run_class_policy(law, law_bytes, make_host)
         if "visibility" in selected:
             run_visibility(law, law_bytes, make_host)
-        if "packages_core" in selected or "packages_policy" in selected:
+        if "packages_core" in selected or "packages_policy" in selected or "workspace_locks" in selected:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             sys.modules.setdefault("package_codec", sys.modules[__name__])
-            from package_codec_packages import run_packages_core, run_packages_policy
+            from package_codec_packages import run_packages_core, run_packages_policy, run_workspace_locks
 
             if "packages_core" in selected:
                 run_packages_core(law, law_bytes, make_host)
             if "packages_policy" in selected:
                 run_packages_policy(law, law_bytes, make_host)
+            if "workspace_locks" in selected:
+                run_workspace_locks(law, law_bytes, make_host)
     return 0
 
 

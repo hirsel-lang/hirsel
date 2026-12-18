@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 
 from package_codec import (
     CaseHost,
@@ -440,5 +441,205 @@ def run_packages_policy(law, law_bytes, make_host) -> None:
     law_bytes("pkgp-check", "guest-test-zero-cpu", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
     host.assert_empty_store()
     print("hirsel_test_forwards_host_registry_check_settings_to_compiler_grant: PASS", flush=True)
+
+
+def run_workspace_locks(law, law_bytes, make_host) -> None:
+    # 1. package_l2_stale_locks_are_diffs_of_canonical_rows
+    host = make_host("wlock-l2-stale")
+    setup_fixture_json(law, host)
+    for archive in ("jx", "jy"):
+        write_bytes(host.path(f"app/vendor/{archive}.hpkg"), host.path(f"vendor/{archive}.hpkg").read_bytes())
+    write(host.path("app/main.hirsel"), law("arch-file", "app.main"))
+    lock_path = host.path("app/hirsel.lock")
+
+    write(host.path("app/hirsel.hcfg"), law("wlock-file", "l2.app.jx.hcfg"))
+    host.cli_pass("lock", "app")
+    retired = law("wlock-file", "l2.retired")
+    write(lock_path, retired)
+    for cli_args in (("check", "app", "--frozen"), ("check", "app"), ("lock", "app")):
+        res = host.cli(*cli_args)
+        law_bytes("wlock-check-refuse", "l2-retired", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+        law_bytes("arch-check-bytes-eq", stdin=frame_strs(lock_path.read_text(), retired))
+    lock_path.unlink()
+    host.cli_pass("lock", "app")
+    original = law("wlock-file", "l2.lock.jx")
+    law_bytes("arch-check-bytes-eq", stdin=frame_strs(lock_path.read_text(), original))
+
+    write(host.path("app/hirsel.hcfg"), law("wlock-file", "l2.app.jy.hcfg"))
+    res = host.cli("check", "app", "--locked")
+    law_bytes("wlock-check-refuse", "l2-stale", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    law_bytes("arch-check-bytes-eq", stdin=frame_strs(lock_path.read_text(), original))
+    ordinary = host.cli("check", "app")
+    law_bytes("wlock-check-l2-ordinary", stdin=frame_strs(str(ordinary.returncode), ordinary.stdout, ordinary.stderr))
+    law_bytes("arch-check-bytes-eq", stdin=frame_strs(lock_path.read_text(), law("wlock-file", "l2.lock.jy")))
+
+    write(host.path("work/hirsel.hcfg"), law("wlock-file", "l2.ws.hcfg"))
+    write(host.path("work/app/hirsel.hcfg"), law("wlock-file", "l2.ws.app.hcfg"))
+    write(host.path("work/app/main.hirsel"), law("arch-file", "app.main"))
+    write(host.path("work/util/util.hirsel"), law("wlock-file", "one.hirsel"))
+    for archive in ("jx", "jy"):
+        write_bytes(host.path(f"work/vendor/{archive}.hpkg"), host.path(f"vendor/{archive}.hpkg").read_bytes())
+    write(host.path("work/util/hirsel.hcfg"), law("wlock-file", "l2.ws.util.jx.hcfg"))
+    host.cli_pass("lock", "work")
+    write(host.path("work/util/hirsel.hcfg"), law("wlock-file", "l2.ws.util.jy.hcfg"))
+    res = host.cli("check", "work/app", "--locked")
+    law_bytes("wlock-check-refuse", "l2-stale", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    print("package_l2_stale_locks_are_diffs_of_canonical_rows: PASS", flush=True)
+
+    # 2. package_l1_diamond_and_major_identity
+    host = make_host("wlock-l1-diamond")
+    setup_fixture_json(law, host)
+    write(host.path("work/hirsel.hcfg"), law("wlock-file", "l1.ws.hcfg"))
+    write(host.path("work/app/hirsel.hcfg"), law("wlock-file", "l1.app.hcfg"))
+    write(host.path("work/app/main.hirsel"), law("arch-file", "app.main"))
+    write(host.path("work/a/hirsel.hcfg"), law("wlock-file", "l1.a.hcfg"))
+    write(host.path("work/a/a.hirsel"), law("wlock-file", "one.hirsel"))
+    write(host.path("work/b/hirsel.hcfg"), law("wlock-file", "l1.b.jy.hcfg"))
+    write(host.path("work/b/b.hirsel"), law("wlock-file", "one.hirsel"))
+    for archive in ("jx", "jy"):
+        write_bytes(host.path(f"work/vendor/{archive}.hpkg"), host.path(f"vendor/{archive}.hpkg").read_bytes())
+    res = host.cli("check", "work/app")
+    law_bytes("wlock-check-refuse", "l1-diamond", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    if host.path("work/hirsel.lock").exists():
+        raise AssertionError("work/hirsel.lock must not exist after diamond refusal")
+
+    write(host.path("work/b/hirsel.hcfg"), law("wlock-file", "l1.b.jx.hcfg"))
+    host.cli_pass("check", "work/app")
+    law_bytes("wlock-check-l1-lock", "single", stdin=host.path("work/hirsel.lock").read_bytes())
+
+    write(host.path("j2/hirsel.hcfg"), law("wlock-file", "l1.j2.hcfg"))
+    write(host.path("j2/json.hirsel"), law("arch-file", "jy.hirsel"))
+    j2_pin = host.cli_pass("pack", "j2", "--output", "work/vendor/j2.hpkg", store="fixtures").strip().rsplit(" ", 1)[1]
+    write(host.path("work/b/hirsel.hcfg"), law("wlock-file", "l1.b.j2.hcfg", j2_pin))
+    host.cli_pass("check", "work/app")
+    law_bytes("wlock-check-l1-lock", "both", stdin=host.path("work/hirsel.lock").read_bytes())
+    print("package_l1_diamond_and_major_identity: PASS", flush=True)
+
+    # 3. package_l3_frozen_does_not_open_an_archive
+    host = make_host("wlock-l3-frozen")
+    pkg_x, _ = setup_fixture_json(law, host)
+    write(host.path("app/main.hirsel"), law("arch-file", "app.main"))
+    write(host.path("app/hirsel.hcfg"), law("wlock-file", "l3.app.url.hcfg"))
+    host.cli_pass("lock", "app", store="fixtures")
+    res = host.cli("check", "app", "--frozen")
+    law_bytes("wlock-check-refuse", "l3-url-missing", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    host.assert_empty_store()
+    encoded_x = package_entry_path(host.path("fixtures"), pkg_x).read_bytes()
+    damaged_x = law_bytes("wlock-flip-first-byte", stdin=encoded_x)
+    pkg_store_entry = package_entry_path(host.path("packages"), pkg_x)
+    write_bytes(pkg_store_entry, damaged_x)
+    res = host.cli("check", "app", "--frozen")
+    law_bytes("wlock-check-refuse", "l3-url-damaged", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    pkg_store_entry.unlink()
+    pkg_store_entry.parent.rmdir()
+
+    write(host.path("app/hirsel.hcfg"), law("wlock-file", "l3.app.arch.hcfg"))
+    archive = host.path("app/vendor/jx.hpkg")
+    write_bytes(archive, host.path("vendor/jx.hpkg").read_bytes())
+    host.cli_pass("lock", "app", store="fixtures")
+    host.cli_pass("check", "app", "--locked", store="third-store")
+    law_bytes(
+        "arch-check-bytes-eq",
+        stdin=frame_bytes(package_entry_path(host.path("third-store"), pkg_x).read_bytes(), encoded_x),
+    )
+
+    archive.unlink()
+    os.mkfifo(archive, 0o600)
+    started = threading.Event()
+    opened = threading.Event()
+
+    def fifo_writer() -> None:
+        started.set()
+        fd = os.open(archive, os.O_WRONLY)
+        try:
+            opened.set()
+        finally:
+            os.close(fd)
+
+    writer = threading.Thread(target=fifo_writer, daemon=True)
+    writer.start()
+    started.wait()
+    res = host.cli("check", "app", "--frozen")
+    touched = opened.is_set()
+    if not touched:
+        reader_fd = os.open(archive, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            opened.wait(timeout=5.0)
+        finally:
+            os.close(reader_fd)
+    writer.join(timeout=5.0)
+    if writer.is_alive():
+        raise AssertionError("fifo writer thread did not finish")
+    law_bytes("wlock-check-refuse", "l3-arch-missing", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    if touched:
+        raise AssertionError("--frozen opened archive FIFO")
+    host.assert_empty_store()
+    print("package_l3_frozen_does_not_open_an_archive: PASS", flush=True)
+
+    # 4. package_l10_coalesced_member_keeps_the_published_obligation
+    host = make_host("wlock-l10-coalesced")
+    setup_fixture_json(law, host)
+    write(host.path("work/hirsel.hcfg"), law("wlock-file", "l10.ws.hcfg"))
+    write(host.path("work/app/main.hirsel"), law("arch-file", "app.main"))
+    for archive in ("jx", "jy"):
+        write_bytes(host.path(f"work/vendor/{archive}.hpkg"), host.path(f"vendor/{archive}.hpkg").read_bytes())
+    write(host.path("work/json/hirsel.hcfg"), law("arch-file", "jx.hcfg"))
+    write(host.path("work/json/json.hirsel"), law("arch-file", "jx.hirsel"))
+    write(host.path("work/app/hirsel.hcfg"), law("wlock-file", "l10.app.jx.hcfg"))
+    host.cli_pass("lock", "work")
+    lock_path = host.path("work/hirsel.lock")
+    original = law("wlock-file", "l10.lock.original")
+    law_bytes("arch-check-bytes-eq", stdin=frame_strs(lock_path.read_text(), original))
+
+    write(host.path("work/json/hirsel.hcfg"), law("arch-file", "jy.hcfg"))
+    write(host.path("work/json/json.hirsel"), law("arch-file", "jy.hirsel"))
+    write(host.path("work/app/hirsel.hcfg"), law("wlock-file", "l10.app.jy.hcfg"))
+    res = host.cli("check", "work/app", "--locked")
+    law_bytes("wlock-check-refuse", "l10-stale-ver-root", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    law_bytes("arch-check-bytes-eq", stdin=frame_strs(lock_path.read_text(), original))
+
+    write(host.path("work/json/hirsel.hcfg"), law("arch-file", "jx.hcfg"))
+    write(host.path("work/json/json.hirsel"), law("arch-file", "jx.hirsel"))
+    write(host.path("work/app/hirsel.hcfg"), law("wlock-file", "l10.app.path.hcfg"))
+    res = host.cli("check", "work/app", "--locked")
+    law_bytes("wlock-check-refuse", "l10-stale-root-none", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    law_bytes("arch-check-bytes-eq", stdin=frame_strs(lock_path.read_text(), original))
+    print("package_l10_coalesced_member_keeps_the_published_obligation: PASS", flush=True)
+
+    # 5. package_l11_store_hits_validate_every_incoming_edge
+    host = make_host("wlock-l11-store-hits")
+    write(host.path("jx/hirsel.hcfg"), law("arch-file", "jx.hcfg"))
+    write(host.path("jx/json.hirsel"), law("arch-file", "jx.hirsel"))
+    host.cli_pass("pack", "jx", "--output", "jx.hpkg")
+    write(host.path("app/main.hirsel"), law("arch-file", "app.main"))
+    for slot in ("l11.app.store.hcfg", "l11.app.both.hcfg"):
+        write(host.path("app/hirsel.hcfg"), law("wlock-file", slot))
+        res = host.cli("lock", "app")
+        law_bytes("wlock-check-refuse", "l11-wrong-pkg", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
+    if host.path("app/hirsel.lock").exists():
+        raise AssertionError("app/hirsel.lock must not exist after L11 refusal")
+    print("package_l11_store_hits_validate_every_incoming_edge: PASS", flush=True)
+
+    # 6. inspect_reads_a_package_archive_and_a_named_dependency
+    host = make_host("wlock-inspect")
+    write(host.path("jx/hirsel.hcfg"), law("arch-file", "jx.hcfg"))
+    write(host.path("jx/json.hirsel"), law("arch-file", "jx.hirsel"))
+    host.cli_pass("pack", "jx", "--output", "vendored.hpkg", store="fixtures")
+    write(host.path("hirsel.hcfg"), law("wlock-file", "insp.app.hcfg"))
+    write(host.path("main.hirsel"), law("arch-file", "app.main"))
+    for cli_args in (("inspect", "vendored.hpkg", "--interface"), ("inspect", "json")):
+        out = host.cli_pass(*cli_args)
+        law_bytes("wlock-check-inspect", stdin=out.encode("utf-8"))
+    print("inspect_reads_a_package_archive_and_a_named_dependency: PASS", flush=True)
+
+    # 7. check_reports_definition_count_on_a_request_hit
+    host = make_host("wlock-hit-count")
+    write(host.path("app/hirsel.hcfg"), law("wlock-file", "hit.app.hcfg"))
+    write(host.path("app/main.hirsel"), law("wlock-file", "hit.main.hirsel"))
+    core_product = str(host.path("core-product"))
+    for _ in range(2):
+        out = host.cli_pass("check", "app", "--core-product", core_product)
+        law_bytes("wlock-check-hit", stdin=out.encode("utf-8"))
+    print("check_reports_definition_count_on_a_request_hit: PASS", flush=True)
 
 
