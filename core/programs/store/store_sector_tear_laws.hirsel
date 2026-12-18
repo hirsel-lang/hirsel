@@ -77,6 +77,16 @@ fn st_durable(
     rows: Table[u64, Bytes],
     edits: List[(u64, Option[u8])],
 ) -> Result[(), Error] waits {
+    let ticket = st_append(mut db, head, rows, edits)?
+    durable(mut db, ticket)
+}
+
+fn st_append(
+    mut db: Db,
+    head: String,
+    rows: Table[u64, Bytes],
+    edits: List[(u64, Option[u8])],
+) -> Result[Ticket, Error] waits {
     let Some(b) = csim_branch(db, head) else {
         fail("sector tear: the head has no branch")
     }
@@ -96,8 +106,9 @@ fn st_durable(
         },
     )?
     match outcome {
-        Committed(done) => durable(mut db, done.ticket),
-        _ => Error(Io(Closed)),
+        Committed(done) => Ok(done.ticket),
+        Aborted(abort) => Error(clone(abort.value)),
+        _ => fail("sector tear transaction did not commit"),
     }
 }
 
@@ -118,7 +129,7 @@ fn st_prefix(
     r: Random,
     options: OpenPlan,
     shape: u64,
-) -> Result[(std.sim.fs.Fs, Table[u64, Bytes], CsimWorld), String] waits {
+) -> Result[(std.sim.fs.Fs, Table[u64, Bytes], CsimWorld, u64), String] waits {
     let (d, server) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), CSIM_ROOM)
     host.mkdir(d, "s") ?=> |_| "sector tear: setup mkdir failed"
     host.sync_dir(d) ?=> |_| "sector tear: setup sync_dir failed"
@@ -149,8 +160,9 @@ fn st_prefix(
         st_durable(mut db, "", rows, second) ?=> |e| st_text("setup second commit", e)
         st_apply(mut w, "", second)
     }
+    let head = version(snapshot(db))
     close(take db) ?=> |e| st_text("setup close", e)
-    Ok((sim_disk_unmount(take d, take server), take rows, take w))
+    Ok((sim_disk_unmount(take d, take server), take rows, take w, head))
 }
 
 // The head the torn commit writes: the fork when there is one.
@@ -427,6 +439,7 @@ fn st_cut_case(
     final: bool,
     mode: u64,
     wide: bool,
+    prior_head: u64,
 ) -> Result[(), String] waits {
     let Hit(
         refused,
@@ -473,6 +486,14 @@ fn st_cut_case(
     if whole && final {
         st_apply(mut want, st_head(shape), edits)
     }
+    if shape == ST_PLAIN && wide && final {
+        let v = if whole {
+            prior_head + 2
+        } else {
+            prior_head + 1
+        }
+        st_second_cut(tasks, c, r, options, crashed, rows, want, v)?
+    }
     st_recover(tasks, c, r, options, take crashed, rows, take want, st_head(shape))
 }
 
@@ -498,7 +519,7 @@ fn st_law(
     let (c, take hand) = provide.clock(0, ST_SEARCH_WALL)
     let mut wall = take hand
     let options = st_options(group_bytes)
-    let (image, rows, closed) = st_prefix(tasks, c, r, options, shape)?
+    let (image, rows, closed, head) = st_prefix(tasks, c, r, options, shape)?
     let mut before: CsimWorld = clone(closed)
     st_apply(mut before, st_head(shape), st_warm())
     let edits = st_edits(width, 2u8)
@@ -526,6 +547,7 @@ fn st_law(
             n == 1,
             mode,
             true,
+            head,
         )?
         if n > 1 {
             st_cut_case(
@@ -542,6 +564,7 @@ fn st_law(
                 true,
                 mode,
                 false,
+                head,
             )?
         }
     }
@@ -689,7 +712,7 @@ fn nc_trial(
 fn test_store_name_subset_checkpoint(tasks: Tasks, c: Clock) -> Result[(), String] waits {
     let r = provide.random(1)
     let options = st_options(None)
-    let (closed, rows, base) = st_prefix(tasks, c, r, options, ST_PLAIN)?
+    let (closed, rows, base, _) = st_prefix(tasks, c, r, options, ST_PLAIN)?
     let mut want = take base
     // Every key rewritten at its widest, ten times: the checkpoint then
     // installs several packs before its one sync_dir.
@@ -762,5 +785,96 @@ fn test_store_name_subset_checkpoint(tasks: Tasks, c: Clock) -> Result[(), Strin
             "name subset: no refused sync_dir had a create pending after a rename, so the law checks nothing",
         )
     }
+    Ok(())
+}
+
+fn st_second_cut(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    first: std.sim.fs.Fs,
+    rows: Table[u64, Bytes],
+    expected: CsimWorld,
+    head: u64,
+) -> Result[(), String] waits {
+    let mut k = 0u64
+    let mut interrupted = false
+    let mut barrier = false
+    loop forever {
+        let (root, server, arm) = csim_gate_mount(tasks, c, clone(first))
+        let dir = result.unwrap(host.open_dir(root, "s"))
+        let hit = csim_arm(arm, k)
+        let opened = open_funded(tasks, dir, c, r, options)
+        drop(take dir)
+        let observed = match take opened {
+            Ok(take db) => {
+                let v = version(snapshot(db))
+                assert(v == head)
+                st_observe(db, rows, expected, "observed open")?
+                drop(take db)
+                Some(v)
+            },
+            Error(Io(Closed)) | Error(Poisoned(Closed)) => None,
+            Error(e) => return Error(st_text("interrupted open", e)),
+        }
+        let stopped = sim_disk_unmount(take root, take server)
+        let at = csim_stopped(stopped, hit, k)
+        if let Some(stop) = view at {
+            assert(option.is_none(observed))
+            interrupted = true
+            barrier = barrier || stop.op == "sync_dir" && stop.path == "/s"
+        } else {
+            assert(option.is_some(observed) && interrupted && barrier)
+        }
+        for variant in 0u64 .. 2 {
+            let again = csim_persist(stopped, variant == 1)
+            let (d, after) = sim_disk_mount(tasks, c, take again, std.sim.world.plan(8), CSIM_ROOM)
+            let source = result.unwrap(host.open_dir(d, "s"))
+            let db = open_funded(tasks, source, c, r, options) ?=> |e| st_text("second recovery", e)
+            assert(version(snapshot(db)) == option.unwrap_or(observed, head))
+            st_observe(db, rows, expected, "second recovery")?
+            close(take db) ?=> |e| st_text("close after second recovery", e)
+            drop(take source)
+            let _ = sim_disk_unmount(take d, take after)
+        }
+        if option.is_none(at) {
+            break
+        }
+        k += 1
+    }
+    let (d, server) = sim_disk_mount(tasks, c, clone(first), std.sim.world.plan(9), CSIM_ROOM)
+    let dir = result.unwrap(host.open_dir(d, "s"))
+    let mut db = open_funded(tasks, dir, c, r, options) ?=> |e| st_text("continuation open", e)
+    drop(take dir)
+    let observed = version(snapshot(db))
+    assert(observed == head)
+    st_observe(db, rows, expected, "before continuation")?
+    let mut want = clone(expected)
+    let a: List[(u64, Option[u8])] = [(19, Some(28)), (22, Some(16))]
+    let b: List[(u64, Option[u8])] = [(19, Some(32)), (23, Some(24))]
+    let first_ticket = st_append(mut db, "", rows, a) ?=> |e| st_text("first continuation", e)
+    st_apply(mut want, "", a)
+    st_observe(db, rows, want, "between continuation requests")?
+    let second_ticket = st_append(mut db, "", rows, b) ?=> |e| st_text("second continuation", e)
+    durable(mut db, first_ticket) ?=> |e| st_text("first acknowledgment", e)
+    durable(mut db, second_ticket) ?=> |e| st_text("second acknowledgment", e)
+    st_apply(mut want, "", b)
+    st_observe(db, rows, want, "acknowledged continuation")?
+    assert(version(snapshot(db)) == observed + 2)
+    drop(take db)
+    let after = sim_disk_unmount(take d, take server)
+    let (
+        root,
+        reboot,
+    ) = sim_disk_mount(tasks, c, csim_persist(after, false), std.sim.world.plan(10), CSIM_ROOM)
+    let src = result.unwrap(host.open_dir(root, "s"))
+    let final_db = open_funded(tasks, src, c, r, options)
+        ?=> |e| st_text("continuation recovery", e)
+    assert(version(snapshot(final_db)) == observed + 2)
+    st_observe(final_db, rows, want, "recovered continuation")?
+    close(take final_db) ?=> |e| st_text("close recovered continuation", e)
+    drop(take src)
+    let _ = sim_disk_unmount(take root, take reboot)
     Ok(())
 }
