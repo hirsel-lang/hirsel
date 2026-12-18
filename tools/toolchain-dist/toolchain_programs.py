@@ -10,6 +10,7 @@ import platform
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -201,6 +202,7 @@ class Helpers:
         restated = [field for field in ('grants', 'root_limit') if own.get(field) and helper.get(field)]
         if restated:
             raise ValueError(f'helpers.{name}: {", ".join(restated)} restate what its source package declares')
+        installs = installed_dirs(hcfg.package(staged, self.root / 'hirsel'))
         grants = helper_args(helper['grants'], self.values)
         default_limit = (self.store_root
                          if name in ('store_tool', 'store_seal', 'store_open', 'store_desk',
@@ -215,6 +217,39 @@ class Helpers:
                         *(['--frozen'] if source_package is not None else []),
                         *libraries, *grants, *settings, '-o', image],
                        stdout=subprocess.DEVNULL, check=True)
+        for directory in installs:
+            install_library(self.source.parent.parent, directory, Path(image).parent, self.root / 'hirsel')
+        return installs
+
+
+def installed_dirs(manifest):
+    """The installed directories a helper's own manifest grants
+    (docs/spec/launch.md, installed directories)."""
+    return [grant['fields'][0] for grant in manifest['program'].get('grants') or []
+            if grant['case'] == 'InstalledDir']
+
+
+def library_capture(directory, compiler):
+    """A toolchain library as an installed helper loads it: hirsel.hcfg, then each
+    source in manifest order, each path and its bytes length-framed as
+    tools/self-hosting/package_capture.capture frames them."""
+    manifest = hcfg.package(directory, compiler)
+    files = [('hirsel.hcfg', (directory / 'hirsel.hcfg').read_bytes())]
+    files += [(path, (directory / path).read_bytes()) for path in manifest['sources']]
+    return manifest, b''.join(struct.pack('<I', len(field)) + field
+                              for path, data in files for field in (path.encode(), data))
+
+
+def install_library(libraries, name, output, compiler):
+    """Install directory `name`, a toolchain library `package@major`: its capture
+    and the SHA-256 the helper refuses any other capture under."""
+    package, _, major = name.partition('@')
+    manifest, capture = library_capture(libraries / package, compiler)
+    if f"{manifest['name']}@{manifest['version'].split('.')[0]}" != name:
+        raise ValueError(f'installed directory {name} names no toolchain library')
+    (output / name).mkdir(parents=True, exist_ok=True)
+    (output / name / f'{name}.capture').write_bytes(capture)
+    (output / name / f'{name}.sha256').write_text(hashlib.sha256(capture).hexdigest() + '\n')
 
 
 def helpers(product, root, source, work, host_image, retain_image):
@@ -228,23 +263,29 @@ def helpers(product, root, source, work, host_image, retain_image):
             build.build(name, host_image if helper.get('embedded') else directory / name)
 
 
-def built(name, digest='0' * 64):
-    """What the build of helper `name` leaves in its directory: the image and the
+def built(name, digest='0' * 64, installs=()):
+    """What the build of helper `name` leaves in its directory: the image, the
     detached DWARF `hirsel build -o` writes for an ELF image with no GNU build ID
-    (docs/spec/profiling.md). `digest` stands for the image's."""
-    return [f'.hirsel-debug/{digest}.debug', name]
+    (docs/spec/profiling.md), and each directory it `installs`. `digest` stands for
+    the image's."""
+    return sorted([f'.hirsel-debug/{digest}.debug', name,
+                   *(f'{directory}/{directory}.{suffix}' for directory in installs
+                     for suffix in ('capture', 'sha256'))])
 
 
-def installed(product, digest='0' * 64):
+def installed(product, digest='0' * 64, sources=Path(__file__).resolve().parents[2] / 'core'):
     """Every path the helpers put under an ELF installation's libexec/hirsel. The
-    embedded helper goes into `hirsel`; store_retain is linked, not built."""
-    paths = []
+    embedded helper goes into `hirsel`; store_retain is linked, not built. Only a
+    source package's own manifest grants installed directories."""
+    paths = set()
     for name, helper in product['helpers'].items():
         if name == 'store_retain':
-            paths.append(name)
+            paths.add(name)
         elif not helper.get('embedded'):
-            paths += built(name, digest)
-    return paths
+            source_package = helper.get('source_package')
+            installs = installed_dirs(hcfg.package(sources / source_package)) if source_package else ()
+            paths.update(built(name, digest, installs))
+    return sorted(paths)
 
 
 def helper(product, root, source, work, name, output, target=None, *, install_elf=False):
@@ -252,14 +293,17 @@ def helper(product, root, source, work, name, output, target=None, *, install_el
     builder = Helpers(product, root, source, work, target=target)
     if install_elf:
         linked = work / 'linked'
-        builder.build(name, linked)
+        installs = builder.build(name, linked)
+        for directory in installs:
+            shutil.copytree(linked.parent / directory, output / directory)
         subprocess.run([root / 'hirsel', 'toolchain-install-helper', linked, output / name], check=True)
     else:
-        builder.build(name, output / name)
+        installs = builder.build(name, output / name)
     # notices.py classifies the shipped helpers from `installed` without building them.
     left = sorted(p.relative_to(output).as_posix() for p in output.rglob('*') if not p.is_dir())
     if platform.system() != 'Darwin' and not (
-            len(left) == 2 and all(fnmatch.fnmatchcase(*pair) for pair in zip(left, built(name, '[0-9a-f]' * 64)))):
+            len(left) == len(expected := built(name, '[0-9a-f]' * 64, installs)) and
+            all(fnmatch.fnmatchcase(*pair) for pair in zip(left, expected))):
         raise ValueError(f'toolchain_programs.built does not name what the {name} build left: {left}')
 
 def _check_hex64(label, value):

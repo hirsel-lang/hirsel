@@ -458,6 +458,10 @@ def exercise(compiler, kit, standard=None):
         assert execute("separate toolchain member", capture(wide), 41)["body"] == first["body"]
         request("malformed sibling grant", capture({**wide, sibling: wide[sibling].replace(b'Dir(".")', b'Dir("")')}),
                 refuse=b"invalid directory grant")
+        installed = {**wide, sibling: wide[sibling].replace(b'Dir(".")', b'Dir("."), InstalledDir("std@1")')}
+        assert execute("sibling installed directory", capture(installed), 41)["body"] == first["body"]
+        request("selected installed directory", change(config, b"grants: Some([])", b'grants: Some([InstalledDir("std@1")])'),
+                refuse=b"unsupported member capability")
         for value, reason in [(b"Compiler, Compiler", b"duplicate member capability"),
                               (b"Compiler(1)", b"unsupported member capability")]:
             request("invalid sibling " + value.decode(), capture({**wide, sibling: wide[sibling].replace(b"Compiler", value)}),
