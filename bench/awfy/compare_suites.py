@@ -19,13 +19,14 @@ import awfy_measure
 from bench_cpus import add_cpu_sets, sibling_cpus, smt_activity, validate_cpu_sets
 import board_size
 import build
+from langarena import rust_control
 from checkbox_gate import CHECKBOX_CLIENTS, process_rss_bytes, session_rss_sample
 from checkbox_server import private_server
 import comparison
 import comparison_units
 from comparison import SPECTRALNORM, SPECTRALNORM_CHECKSUM, spectralnorm_marker
 from perf_compile import (accepted, cargo, cargo_scope, compile_commands, compile_profile,
-                          edit_arena_hirsel, edit_arena_rust, edit_checksum, fetch, load, prepare_hirsel_compile,
+                          edit_arena_hirsel, edit_arena_rust, edit_checksum, load, prepare_hirsel_compile,
                           prime_cargo, publish_std, release_flags, run, stage_arena_cargo, verify_output)
 from perf_language import PINS, git, source_check
 import receipt
@@ -137,7 +138,7 @@ def prepare_comparison_compile(out, recipe, args, artifacts, goose, packages, en
             "goose": lambda: edit_checksum(goose_source, r'"verified\n"', r'"verified board-edit\n"'),
         }
     else:
-        rust = stage_arena_cargo(out)
+        rust = stage_arena_cargo(out, args.langarena / "rust")
         prepare_hirsel_compile(out, artifacts, env, packages=packages)
         shutil.copytree(args.goose / "bench/kostya/goose/src", out / "goose-src")
         goose_source = out / "goose-src/main.goose"
@@ -341,7 +342,7 @@ def prepare_arena(out, args, compiler, artifacts, env, *, jobs=2):
     out.mkdir()
     rust = args.langarena / "rust"
     target = out / "rust-target"
-    fetch(rust, env)
+    rust_control(rust)
     run(cargo("build", "--release", "--locked", "--offline", f"-j{jobs}", "--target-dir", target),
         cwd=rust, env=cargo_scope(env))
     shutil.copy2(target / "release/benchmarks", out / "rust")

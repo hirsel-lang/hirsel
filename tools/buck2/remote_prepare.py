@@ -68,7 +68,7 @@ def reads_contents(name):
     config manifests, the third-party fixups and notices, and the tools' own
     code, pins and measurements. It only tests whether any other file exists."""
     path = PurePosixPath(name)
-    return (name in (DOC_REGISTRY, LISTS) or path.name in CARGO_FILES or path.suffix in ('.rs', '.hcfg')
+    return (name in (DOC_REGISTRY, LISTS, 'core/langarena/rust/crates.tsv') or path.name in CARGO_FILES or path.suffix in ('.rs', '.hcfg')
             or name.startswith(('.cargo/', 'third-party/'))
             or name.startswith('tools/') and path.suffix in ('.py', '.json', '.lock', '.bzl')
             or '/' not in name and fnmatch(name, 'NOTICES*.md'))

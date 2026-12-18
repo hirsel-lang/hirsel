@@ -13,6 +13,7 @@ import run
 
 
 REAL_RUN = subprocess.run
+CONTROL = Path(os.environ["HIRSEL_LANGARENA"]) / "rust"
 
 
 def fixture_version(command, **kwargs):
@@ -35,7 +36,7 @@ class BuildDenominatorTests(unittest.TestCase):
             resume = root / 'previous.json'
             resume.write_text(json.dumps(dict(module='base64', backend='llvm', toolchain=tools,
                                               source_lines=counts, rows=rows)))
-            args = argparse.Namespace(out=root / 'new', backend='llvm', module='base64', suite=False,
+            args = argparse.Namespace(rust_control=CONTROL, out=root / 'new', backend='llvm', module='base64', suite=False,
                                       matched_source=run.ROOT / 'core/langarena/rust-matched/base64.rs',
                                       matched_author='langs-numeric-920', compiler=root / 'compiler',
                                       runtime=root / 'runtime', resume=resume, diagnostic=False, toolchain=tools,
@@ -69,7 +70,7 @@ class BuildDenominatorTests(unittest.TestCase):
                                                     for side in ['hirsel', 'matched']}, 'ratios': {}})
             resume = root / 'previous.json'
             resume.write_text(json.dumps(previous))
-            args = argparse.Namespace(out=root / 'new', backend='llvm', module='base64', suite=False,
+            args = argparse.Namespace(rust_control=CONTROL, out=root / 'new', backend='llvm', module='base64', suite=False,
                                       matched_source=run.ROOT / 'core/langarena/rust-matched/base64.rs',
                                       matched_author='langs-numeric-920', compiler=root / 'unused', runtime=root / 'unused',
                                       resume=resume, diagnostic=False, toolchain=tools, limit=64 << 20)
@@ -121,7 +122,7 @@ class ProfileResumeTests(unittest.TestCase):
                 return dict(status='ok', instructions=count, seconds=1, max_rss_kib=1)
 
             def invoke(name, argument, resume=None):
-                argv = ['run.py', '--compiler', str(root / 'compiler'), '--runtime', str(root / 'runtime'),
+                argv = ['run.py', '--rust-control', str(CONTROL), '--compiler', str(root / 'compiler'), '--runtime', str(root / 'runtime'),
                         '--module', 'base64', '--task', 'Fixture::Run', '--backend', 'llvm',
                         '--idiomatic', str(idiomatic), '--matched', str(matched), '--matched-source', str(source),
                         '--config', str(config), '--out', str(root / name), '--matched-args', argument]
@@ -163,7 +164,7 @@ class ProfileResumeTests(unittest.TestCase):
                 (root / 'rust').write_bytes(b'idiomatic binary')
                 (root / 'matched').write_bytes(b'matched binary')
                 (root / 'matched.rs').write_text('// Reviewed-by: core-regions-pools-922\n')
-                argv = ['run.py', '--compiler', str(root / 'compiler'), '--runtime', str(root / 'runtime'),
+                argv = ['run.py', '--rust-control', str(CONTROL), '--compiler', str(root / 'compiler'), '--runtime', str(root / 'runtime'),
                         '--module', 'base64', '--task', 'Fixture::Run', '--backend', 'llvm',
                         '--idiomatic', str(root / 'rust'), '--matched', str(root / 'matched'),
                         '--matched-source', str(root / 'matched.rs'), '--config', str(root / 'config.json')]

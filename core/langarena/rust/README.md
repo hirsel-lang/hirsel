@@ -1,15 +1,33 @@
 # Upstream Rust twin
 
-Sources: kostya/LangArena 3c9f84ddaeec834c0631747cb789e8cfd602f993.
-The source files and test/run configurations are unchanged. Cargo profiles add
-the fixed checked-arithmetic settings from core/MEASURE.md. Dependencies use
-the supplied upstream lockfile. Run `core/langarena/rust/vendor.sh` once to
-populate `core/langarena/rust/vendor/`, which is ignored by git. Build from
-this directory with `rustup run 1.99.0 cargo build --offline --locked`,
-or add `--release`. Upstream uses edition 2021; its unchanged patterns do
-not compile under edition 2024. Matched twins use edition 2024.
-The measurement runner checks the vendor files against the locked checksums
-and refuses an absent or changed dependency before measuring.
+Use the original [LangArena archive](https://codeload.github.com/kostya/LangArena/tar.gz/3c9f84ddaeec834c0631747cb789e8cfd602f993)
+at revision `3c9f84ddaeec834c0631747cb789e8cfd602f993`. The board already
+declares this archive as `//bench/perf-canary:arena-peer`. To prepare a local
+control offline, supply the archive and a Cargo cache with the locked crates.
+Run these commands outside the checkout with Rust 1.99.0.
+
+```sh
+set -eu
+echo "63c830c8a0e987bbbf3cc5e6b751a1c6403cbaa0fa339b7f027da78e03dd3987  $archive" | sha256sum -c -
+peer=$(mktemp -d)
+tar -xzf "$archive" -C "$peer" --strip-components=1
+cd "$peer/rust"
+cargo vendor --offline --locked vendor >/dev/null
+for profile in dev release; do
+    cargo build --offline --locked --target x86_64-unknown-linux-gnu --profile "$profile" \
+        --config "profile.$profile.overflow-checks=true" --config "profile.$profile.codegen-units=1" \
+        --config "profile.$profile.incremental=false" --config "profile.$profile.debug=false"
+done
+```
+
+Pass `--rust-control "$peer/rust"` to `run.py` and supply the matching
+`--idiomatic` binary under `target/x86_64-unknown-linux-gnu/{debug,release}`.
+The runner verifies the original manifest, lock, and entire source tree as
+one SHA-256 input, then checks the vendor files against that lock.
+The board stages verified bytes and applies the fixed comparison profiles.
+`crates.tsv` supplies the archive checksums for offline board builds and
+the versions for the separate layout controls. Both configurations here
+match the archive. Keep the upstream edition 2021 and matched edition 2024.
 
 The task named Hash::SHA256 uses upstream SimpleSHA256, an eight-lane rolling
 hash. It is not a cryptographic SHA-256 implementation. The Hirsel task must

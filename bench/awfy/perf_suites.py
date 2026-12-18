@@ -154,7 +154,7 @@ def prepare(args):
     else:
         path = kit / "run.js"
         shutil.copyfile(checkout["langarena"] / "run.js", path)
-        prepare_fixture(kit / "compile", artifacts, path, args.packages, env, args.vendor)
+        prepare_fixture(kit / "compile", artifacts, path, args.packages, env, args.vendor, checkout["langarena"] / "rust")
         track.update({name: build.sha256(kit / name) for name in (
             "run.js", "compile/fixture.json", "compile/inputs.json", "compile/rust/Cargo.lock",
             "compile/clbg.hirsel", "compile/helper.hirsel", "compile/suite.hirsel", "compile/rust/.cargo/config.toml",

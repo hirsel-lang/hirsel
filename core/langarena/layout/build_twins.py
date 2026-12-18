@@ -6,7 +6,6 @@ import os
 import subprocess
 import sys
 import time
-import tomllib
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -31,8 +30,8 @@ def main():
              '-C', 'opt-level=' + ('3' if args.profile == 'release' else '0'),
              '-C', 'overflow-checks=yes', '-C', 'codegen-units=1', '-C', 'lto=no',
              '-C', 'debuginfo=0', '-C', 'debug-assertions=' + ('no' if args.profile == 'release' else 'yes')]
-    lock = tomllib.loads((ROOT / 'core/langarena/rust/Cargo.lock').read_text())
-    versions = {p['name']: p['version'] for p in lock['package']}
+    pins = (ROOT / 'core/langarena/rust/crates.tsv').read_text().splitlines()
+    versions = {name: version for name, version, _ in (row.split('\t') for row in pins)}
     dependencies = {}
     registry = Path.home() / '.cargo/registry/src'
     for name in ['itoa', 'memchr', 'zmij']:

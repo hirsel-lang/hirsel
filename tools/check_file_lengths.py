@@ -24,7 +24,6 @@ EXCLUDED_TREES = (
     'third_party/',  # Vendored third-party dependencies.
     'third-party/',  # Vendored headers and generated dependency inputs.
     'vendor/',  # Vendored dependencies.
-    'core/langarena/rust/',  # The upstream LangArena Rust suite and its dependencies.
     'editors/tree-sitter-hirsel/data/src/tree_sitter/',  # Tree-sitter's bundled headers.
     'editors/tree-sitter-hirsel/src/tree_sitter/',  # Tree-sitter's bundled headers.
     'crates/hirsel-sdk/client/dist/',  # Emitted from the TypeScript sources, which keep their own caps.

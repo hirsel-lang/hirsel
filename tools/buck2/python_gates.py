@@ -86,8 +86,10 @@ def python_gates(out, reads, root):
         "link-kit": "//tools/buck2/native-toolchain:kit",
         "llvm": "toolchains//:llvm",
     }))
-    crates = {}
-    for lock in ("core/langarena/rust/Cargo.lock", "bench/wire/Cargo.lock", "bench/core-std/rust/Cargo.lock"):
+    arena = reads.text(root / "core/langarena/rust/crates.tsv").splitlines()
+    crates = {f"{name}-{version}": (name, version, checksum)
+              for name, version, checksum in (row.split("\t") for row in arena)}
+    for lock in ("bench/wire/Cargo.lock", "bench/core-std/rust/Cargo.lock"):
         packages = tomllib.loads(reads.text(root / lock))["package"]
         for package in packages:
             if package.get("source") != "registry+https://github.com/rust-lang/crates.io-index":
@@ -524,11 +526,12 @@ def python_gates(out, reads, root):
         ("bench-awfy-receipt", "bench/awfy/test_receipt.py", awfy_fixtures),
         ("bench-awfy-weekly", "bench/awfy/test_weekly.py", awfy_fixtures),
         ("bench-store-transfer-producer", "bench/store-transfer/test_producer.py", store_transfer),
-        ("test-langarena", "core/langarena/test_run.py", arena),
         ("test-langarena-peak", "core/langarena/layout/test_peak.py", ["core/langarena/layout/peak.py"]),
         ("test-langarena-service-build", "core/langarena/layout/test_service_build.py", arena),
     ]:
         out.append("\n" + call("hirsel_script_test", name=target, script=script, host=True, data=data))
+    out.append("\n" + call("hirsel_script_test", name="test-langarena", script="core/langarena/test_run.py",
+                            data=arena, host=True, files_env={"HIRSEL_LANGARENA": "//bench/perf-canary:arena-peer"}))
     out.append("\n" + call("hirsel_script_test", name="bench-http-services", script="bench/http/test_services.py",
                             data=["bench/http/services.py", "bench/http/b1.py", "bench/http/allocations.py"],
                             needs_llvm=False))

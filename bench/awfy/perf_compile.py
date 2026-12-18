@@ -7,6 +7,7 @@ import subprocess
 import awfy_measure
 from bench_cpus import sibling_cpus, smt_activity
 import build
+from langarena import rust_control
 from comparison import SPECTRALNORM, SPECTRALNORM_CHECKSUM, spectralnorm_marker
 from perf_language import PINS, RUNTIME, evidence, ordered_arms, runtime_metrics
 from perf_producer import row, utc
@@ -54,11 +55,6 @@ def cargo(*args, executable=None):
     return [executable, *args] if executable else ["cargo", "+1.99.0", *args]
 
 
-def fetch(rust, env):
-    """Download the locked crates the Cargo cache lacks; the measured builds stay offline."""
-    run(cargo("fetch", "--locked", executable=env.get("HIRSEL_PERF_CARGO")), cwd=rust, env=cargo_scope(env))
-
-
 def compile_profile(target):
     return ["--offline", "--locked", "--release", "--target-dir", target,
             "--config", "profile.release.incremental=true",
@@ -78,13 +74,33 @@ def compile_commands(out, *, clang=None, cargo_bin=None):
             executable, target / "release/benchmarks")
 
 
-def stage_arena_cargo(out):
+def stage_arena_cargo(out, source):
+    files = rust_control(source)
     rust = out / "rust"
-    source = ROOT / "core/langarena/rust"
     rust.mkdir()
-    for name in ("Cargo.toml", "Cargo.lock"):
-        shutil.copyfile(source / name, rust / name)
-    shutil.copytree(source / "src", rust / "src")
+    for name, data in files.items():
+        path = rust / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    with (rust / "Cargo.toml").open("a") as manifest:
+        manifest.write("""
+[workspace]
+
+[profile.dev]
+opt-level = 0
+overflow-checks = true
+codegen-units = 1
+incremental = false
+debug = false
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+codegen-units = 1
+incremental = false
+debug = false
+lto = false
+""")
     return rust
 
 
@@ -242,9 +258,9 @@ def compile_suite(producer, out, fixture, raw, provenance, *, clang, libraries, 
                             values, reason=issue)
 
 
-def prepare_fixture(out, artifacts, original, packages, env, vendor):
+def prepare_fixture(out, artifacts, original, packages, env, vendor, control):
     out.mkdir()
-    rust = stage_arena_cargo(out)
+    rust = stage_arena_cargo(out, control)
     vendor(rust)
     target = out / "target"
     prime_cargo("build", compile_profile(target), rust, target, "benchmarks", env, release=True)

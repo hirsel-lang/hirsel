@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build and run a LangArena port through the native product driver."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -9,6 +10,25 @@ from std_native import library_sources, wait_load
 
 ROOT = Path(__file__).resolve().parents[2]
 MOVED = frozenset({'CSV::Parse', 'Etc::LogParser', 'Template::Regex'})
+
+
+RUST_REVISION = '3c9f84ddaeec834c0631747cb789e8cfd602f993'
+RUST_SHA256 = '07c8fc535e888d4737bcb9e2ac6e96f3c67a9d0b297b5aab295a75c0d579ae96'
+
+
+def rust_control(root):
+    digest = hashlib.sha256()
+    files = {}
+    for path in [root / 'Cargo.toml', root / 'Cargo.lock', *sorted((root / 'src').rglob('*'))]:
+        if path.is_dir():
+            continue
+        name = path.relative_to(root).as_posix()
+        data = path.read_bytes()
+        digest.update(name.encode() + b'\0' + hashlib.sha256(data).digest())
+        files[name] = data
+    if digest.hexdigest() != RUST_SHA256:
+        raise ValueError(f'{root}: expected LangArena {RUST_REVISION} Rust SHA-256 {RUST_SHA256}')
+    return files
 
 
 def inputs(root, module, source=None):

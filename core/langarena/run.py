@@ -17,7 +17,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'core/tools'))
-from langarena import grant_args, inputs
+from langarena import RUST_REVISION, RUST_SHA256, grant_args, inputs, rust_control
 from std_native import wait_load
 import measurement_artifacts
 
@@ -25,7 +25,7 @@ _spec = importlib.util.spec_from_file_location('core_measure', ROOT / 'core/tool
 _measure = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_measure)
 
-POPULATE = 'core/langarena/rust/vendor.sh'
+POPULATE = 'cargo vendor --offline --locked vendor in the external control directory'
 
 
 def vendor_check(rust):
@@ -155,7 +155,7 @@ def suite_source():
 def build_samples(args):
     out = args.out.resolve()
     out.mkdir(parents=True)
-    rust = ROOT / 'core/langarena/rust'
+    rust = args.rust_control
     profile = 'release' if args.backend == 'llvm' else 'debug'
     rustc = ROOT / 'tools/buck2/toolchains/rust-files/bin/rustc'
     flags = ['--target', 'x86_64-unknown-linux-gnu', '-C', 'target-cpu=x86-64',
@@ -172,7 +172,8 @@ def build_samples(args):
         else:
             selected = max(choices, key=lambda p: p.stat().st_mtime_ns)
             dependencies += ['--extern', name + '=' + str(selected)]
-    report = {'module': args.module, 'backend': args.backend, 'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
+    report = {'rust_revision': RUST_REVISION, 'rust_sha256': RUST_SHA256,
+              'module': args.module, 'backend': args.backend, 'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
               'rows': [], 'missing_rust_dependencies': missing, 'toolchain': args.toolchain,
               'root_bytes': args.limit if args.backend == 'llvm' else None,
               'result_kind': 'diagnostic' if args.diagnostic else 'result',
@@ -336,6 +337,7 @@ def main():
     parser.add_argument('--task', required=True)
     parser.add_argument('--config', type=Path, default=ROOT / 'core/langarena/rust/run.js')
     parser.add_argument('--backend', choices=['cranelift', 'llvm'], required=True)
+    parser.add_argument('--rust-control', type=Path, required=True, help='pinned LangArena rust directory')
     parser.add_argument('--idiomatic', type=Path, required=True)
     parser.add_argument('--matched', type=Path)
     parser.add_argument('--matched-source', type=Path)
@@ -353,7 +355,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     try:
-        vendor_check(ROOT / 'core/langarena/rust')
+        rust_control(args.rust_control)
+        vendor_check(args.rust_control)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
     try:
@@ -383,7 +386,8 @@ def main():
     os.sched_setaffinity(0, {16})
     os.environ['HIRSEL_MEMORY_LIMIT'] = '2G'
     os.environ['HIRSEL_JOBS'] = '1'
-    report = {'task': args.task, 'backend': args.backend, 'config': str(args.config.resolve()),
+    report = {'rust_revision': RUST_REVISION, 'rust_sha256': RUST_SHA256,
+              'task': args.task, 'backend': args.backend, 'config': str(args.config.resolve()),
               'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
               'cpu': 16, 'toolchain': args.toolchain, 'result_kind': 'diagnostic' if args.diagnostic else 'result',
               'sample_policy': 'one sample per side; no retry; no system page-cache flush',
