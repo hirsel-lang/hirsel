@@ -70,7 +70,8 @@ def units(data):
     units.extend([*diag_units(), ("diag_data", data)])
     manifest = (PACKAGE / "hirsel.hcfg").read_text()
     units.extend((module, (PACKAGE / file).read_bytes())
-                 for file, module in re.findall(r'\("([^"]+\.hirsel)", "(\w+)"\)', manifest))
+                 for file, module in re.findall(r'\("([^"]+\.hirsel)", "(\w+)"\)', manifest)
+                 if file != "diag_data.hirsel")
     return units
 
 

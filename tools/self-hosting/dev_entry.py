@@ -20,6 +20,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT)]
+import diag_catalogue
 import prepared_build
 from tools.compiler_cycle.build_cache import NativeBuildCache
 from tools.compiler_cycle.cache import cache_root
@@ -66,6 +67,7 @@ def stage(dest: Path | None = None) -> dict:
     with NativeBuildCache.open() as cache, tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         work = Path(tmp)
         built, _ = prepared_build.launcher(cache, work / "build")
+        _, diag_data_sha = diag_catalogue.stage_unit(ROOT, cache=cache)
         if launcher_inputs() != inputs:
             raise Refused("launcher inputs changed during staging")
         new = work / "staged"
@@ -73,7 +75,10 @@ def stage(dest: Path | None = None) -> dict:
         for item in sorted((work / "build/toolchain").iterdir()):
             shutil.copyfile(item, new / "toolchain" / item.name)
             (new / "toolchain" / item.name).chmod(0o400)
-        record = {"inputs": inputs, "scope": built.scope, "key": built.key, "digest": built.digest, "hit": built.hit}
+        record = {
+            "inputs": inputs, "scope": built.scope, "key": built.key, "digest": built.digest,
+            "hit": built.hit, "diag_data_sha256": diag_data_sha,
+        }
         (new / "record.json").write_text(json.dumps(record, sort_keys=True))
         (new / "record.json").chmod(0o400)
         old = work / "old"
@@ -94,6 +99,9 @@ def launcher_image(dest: Path) -> bytes:
         found = cache.lookup(bytes.fromhex(record["scope"]), bytes.fromhex(record["key"]))
     if found is None or sha256(found[0]).hexdigest() != record["digest"]:
         raise Refused(f"the staged development launcher is not in the authenticated cache; run {STAGE}")
+    unit = ROOT / diag_catalogue.UNIT_STAGED_REL
+    if unit.is_symlink() or not unit.is_file() or sha256(unit.read_bytes()).hexdigest() != record["diag_data_sha256"]:
+        raise Refused(f"the staged diagnostic unit is missing or changed; run {STAGE}")
     return found[0]
 
 

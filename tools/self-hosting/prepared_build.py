@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 
 import cli_args_differential
 import cli_dev_loop
+import diag_catalogue
 from tools.compiler_cycle import development, producer, seed, session
 from tools.compiler_cycle.build_cache import ComponentSpec
 from tools.compiler_cycle.errors import Refused
@@ -84,7 +85,7 @@ def launcher(cache, work):
     loaded = development.open_development(work)
     if seed.read_sources(ROOT / "compiler") != compiler:
         raise Refused("compiler changed during launcher build")
-    cli = cli_args_differential.units(cli_args_differential.explain_data(driver, loaded["kit"], work))
+    cli = cli_args_differential.units(diag_catalogue.explain_data_cached(cache, ROOT))
     tools = cli_dev_loop.toolchain(work, loaded["kit"])
     standard = sha256((tools / "std@1.capture").read_bytes()).hexdigest()
     owner = owner_units(compiler[1], built.digest, standard, cli)
