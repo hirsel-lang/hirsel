@@ -682,7 +682,8 @@ def distribution_gates(out, call, Raw, reads, slots):
                             needs_llvm=False,
                             data=["//tools/toolchain-dist:archive_members.py", "//tools/toolchain-dist:product.py",
                                   "//tools/toolchain-dist:hcfg.py", "//tools/toolchain-dist:product.hcfg", "crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg",
-                                  "//tools/toolchain-dist:release_queue.py", "//tools/toolchain-dist:release_record.py", "//tools/toolchain-dist:release_version.py", "//tools/toolchain-dist:fixtures/synthetic_releases.py"],
+                                  "//tools/toolchain-dist:release_queue.py", "//tools/toolchain-dist:release_record.py", "//tools/toolchain-dist:release_version.py", "//tools/toolchain-dist:fixtures/synthetic_releases.py",
+                                  "tools/self-hosting/helper_registration.py"],
                             files_env={"HIRSEL_CONFIG_EXPORTER": "//:config-exporter"}))
     out.append("\n" + call("hirsel_script_test", name="gate-distribution-notices", script="tools/tests/distribution_notices.py",
                             args=["--present", *adapted_citations_present(reads)],

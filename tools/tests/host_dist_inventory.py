@@ -142,7 +142,9 @@ class HostProduct(unittest.TestCase):
                     write(alias=alias)
                     with self.assertRaisesRegex(ValueError, 'overlapping host assembly'):
                         targets(release, 'v1.0.0', 'a' * 40, target)
-                for path in (pack, kit_file, 'libexec/hirsel/fleet_link', 'libexec/hirsel/fleet_redeem', 'libexec/hirsel/certs_host'):
+                # fleet_sim, fleet_dev and prof: the CLI starts them from the installation.
+                for path in (pack, kit_file, 'libexec/hirsel/fleet_link', 'libexec/hirsel/fleet_redeem', 'libexec/hirsel/certs_host',
+                             'libexec/hirsel/fleet_sim', 'libexec/hirsel/fleet_dev', 'libexec/hirsel/prof'):
                     write(excluded=(path,))
                     with self.assertRaisesRegex(ValueError, 'missing'):
                         targets(release, 'v1.0.0', 'a' * 40, target)
@@ -325,6 +327,69 @@ class HostProduct(unittest.TestCase):
             write_prefix(root / 'bad-tag', docs_map=wrong_tag_files, build_doc=wrong_tag_build)
             with self.assertRaisesRegex(ValueError, 'differs from release'):
                 verify_docs_sidecar_at(root / 'bad-tag', wrong_tag_build, tag, compiler_sha)
+
+
+class HelperIdentity(unittest.TestCase):
+    """A CLI helper is the executable its generation's authenticated inventory records."""
+
+    def test_helper_is_admitted_only_as_its_inventory_record(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools/self-hosting'))
+        from helper_registration import Refused, verify
+
+        tag, target, other = 'v1.0.0', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'
+        archive = 'ab' * 32
+        image = b'\x7fELF fleet simulator'
+
+        def install(home, target=target, receipt_target=target):
+            generation = home / 'toolchains' / tag / target / archive
+            (generation / 'libexec/hirsel').mkdir(parents=True)
+            helper = generation / 'libexec/hirsel/fleet_sim'
+            helper.write_bytes(image)
+            helper.chmod(0o755)
+            (generation / 'install-receipt.json').write_text(json.dumps(
+                {'target': receipt_target, 'archive_sha256': archive}))
+            rows = [{'path': 'libexec/hirsel', 'kind': 'directory'},
+                    {'path': 'libexec/hirsel/fleet_sim', 'kind': 'file', 'executable': 0o111,
+                     'sha256': hashlib.sha256(image).hexdigest()}]
+            inventory = home / '.install/inventories' / f'{archive}.json'
+            inventory.parent.mkdir(parents=True)
+            inventory.write_bytes(json.dumps(rows).encode())
+            history = {'tag': tag, 'archive': archive, 'record': 'cd' * 32,
+                       'inventory': hashlib.sha256(inventory.read_bytes()).hexdigest()}
+            (home / '.install' / f'generation-{hashlib.sha256(tag.encode()).hexdigest()}.json').write_text(
+                json.dumps(history))
+            return generation, helper, inventory, rows
+
+        with tempfile.TemporaryDirectory() as work:
+            generation, helper, _, _ = install(Path(work) / 'kept')
+            self.assertEqual(verify(generation, target, ['fleet_sim']), {'fleet_sim': helper})
+
+            generation, helper, _, _ = install(Path(work) / 'missing')
+            helper.unlink()
+            with self.assertRaisesRegex(Refused, 'missing helper image fleet_sim'):
+                verify(generation, target, ['fleet_sim'])
+
+            generation, helper, _, _ = install(Path(work) / 'changed')
+            helper.write_bytes(b'\x7fELF another program')
+            with self.assertRaisesRegex(Refused, 'differs from its generation inventory'):
+                verify(generation, target, ['fleet_sim'])
+
+            # A writer that replaces the image re-records its row to match.
+            generation, helper, inventory, rows = install(Path(work) / 'swapped')
+            swapped = b'\x7fELF another program'
+            helper.write_bytes(swapped)
+            rows[1]['sha256'] = hashlib.sha256(swapped).hexdigest()
+            inventory.write_bytes(json.dumps(rows).encode())
+            with self.assertRaisesRegex(Refused, 'generation inventory changed'):
+                verify(generation, target, ['fleet_sim'])
+
+            generation, _, _, _ = install(Path(work) / 'host')
+            with self.assertRaisesRegex(Refused, f'installed for {target}, not {other}'):
+                verify(generation, other, ['fleet_sim'])
+            # A generation moved under the caller's target still names its own.
+            generation, _, _, _ = install(Path(work) / 'moved', target=other, receipt_target=target)
+            with self.assertRaisesRegex(Refused, 'another target or archive'):
+                verify(generation, other, ['fleet_sim'])
 
 
 if __name__ == '__main__':
