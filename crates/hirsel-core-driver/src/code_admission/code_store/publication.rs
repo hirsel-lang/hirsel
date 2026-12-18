@@ -5,6 +5,7 @@ mod archive_laws;
 pub(super) mod builtin_laws;
 pub(super) mod callback_laws;
 pub(super) mod launch_laws;
+mod shortcut_laws;
 
 use super::*;
 use hirsel_pkg::publication_closure::{Key, write_bundle_prefix, write_member_prefix};
@@ -344,6 +345,7 @@ fn wrong_closure() -> Bytes {{ {wrong_closure} }}
 }
 
 pub(super) fn prepared(fixture: &Fixture) {
+    shortcut_laws::check();
     use hirsel_code_admission::prepared as index;
     use hirsel_core_ir::normal::{MemberAbi, SlotContract};
     use hirsel_pkg::installed::registration::{PreparedSelection, Registration};
