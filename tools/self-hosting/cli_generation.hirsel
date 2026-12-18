@@ -16,19 +16,23 @@ pub type Metadata {
 /// the running image, without following the final component.
 /// open reads a single regular file with NOFOLLOW, NONBLOCK and CLOEXEC.
 /// inherit clears close-on-exec on the same read-only file, without duplicating it.
-pub scoped type Platform {
-    home: scoped fn(Bytes) -> Result[Dir, IoError] waits,
-    directory: scoped fn(Dir) -> Result[Metadata, IoError] waits,
-    open: scoped fn(Dir, String) -> Result[HostFile, IoError] waits,
-    file: scoped fn(mut HostFile) -> Result[Metadata, IoError] waits,
-    inherit: scoped fn(mut HostFile) -> Result[(), IoError] waits,
-}
+/// Keep the five operations as parameters. Direct can borrow each
+/// callback for the call, but cannot lay out a record of scoped callbacks.
+pub type Home = scoped fn(Bytes) -> Result[Dir, IoError] waits
+
+pub type Directory = scoped fn(Dir) -> Result[Metadata, IoError] waits
+
+pub type Open = scoped fn(Dir, String) -> Result[HostFile, IoError] waits
+
+pub type FileMetadata = scoped fn(mut HostFile) -> Result[Metadata, IoError] waits
+
+pub type Inherit = scoped fn(mut HostFile) -> Result[(), IoError] waits
 
 pub opaque type Lease {
     held: Option[HostFile]
 }
 
-type History: codec {
+type History {
     tag: String,
     archive: String,
     record: String,
@@ -36,17 +40,17 @@ type History: codec {
     compiler_leases: bool,
 }
 
-type Owner: codec {
+type Owner {
     v: u8,
     install_id: String,
 }
 
-type ReceiptPath: codec {
+type ReceiptPath {
     policy: String,
     status: String,
 }
 
-type Receipt: codec {
+type Receipt {
     v: u8,
     product: String,
     install_id: String,
@@ -63,8 +67,8 @@ fn owned(meta: Metadata) -> bool {
     meta.effective_owner && meta.mode & 0x12u32 == 0
 }
 
-fn directory(platform: Platform, dir: Dir, name: String) -> Result[(), Refusal] waits {
-    let meta = (platform.directory)(dir) ?=> |e| Filesystem("inspect install directory", e)
+fn directory(inspect: Directory, dir: Dir, name: String) -> Result[(), Refusal] waits {
+    let meta = inspect(dir) ?=> |e| Filesystem("inspect install directory", e)
     if !owned(meta) {
         return Error(Unowned("\(name) has an unexpected owner or is group/world writable"))
     }
@@ -77,20 +81,111 @@ fn invalid(name: String) -> Refusal {
     Unowned("invalid install record \(name)")
 }
 
-fn record[T: codec](
-    platform: Platform,
+// Every field is required and looked up by name. An exact member count
+// therefore rejects both duplicate keys and unknown extensions.
+fn exact(doc: std.json.Json, count: u64) -> bool {
+    let Obj(ms) = doc else {
+        return false
+    }
+    seq.len(ms) == count
+}
+
+fn member(doc: std.json.Json, name: String) -> Option[View[std.json.Json]] in doc {
+    let Obj(ms) = doc else {
+        return None
+    }
+    std.json.find(ms, name)
+}
+
+fn value(doc: std.json.Json, name: String) -> Option[String] {
+    let Some(node) = member(doc, name) else {
+        return None
+    }
+    let Some(data) = std.json.as_text(node) else {
+        return None
+    }
+    Some(clone(data))
+}
+
+fn version_byte(doc: std.json.Json) -> Option[u8] {
+    let Some(node) = member(doc, "v") else {
+        return None
+    }
+    let Some(n) = std.json.as_u64(node) else {
+        return None
+    }
+    if n > 255 {
+        return None
+    }
+    Some(int.narrow(n))
+}
+
+fn read_owner(doc: std.json.Json) -> Option[Owner] {
+    if !exact(doc, 2) {
+        return None
+    }
+    Some(Owner(v: version_byte(doc)?, install_id: value(doc, "install_id")?))
+}
+
+fn read_history(doc: std.json.Json) -> Option[History] {
+    if !exact(doc, 5) {
+        return None
+    }
+    let leases = match member(doc, "compiler_leases") {
+        Some(True) => true,
+        Some(False) => false,
+        _ => return None,
+    }
+    Some(History(
+        tag: value(doc, "tag")?,
+        archive: value(doc, "archive")?,
+        record: value(doc, "record")?,
+        inventory: value(doc, "inventory")?,
+        compiler_leases: leases,
+    ))
+}
+
+fn read_receipt(doc: std.json.Json) -> Option[Receipt] {
+    if !exact(doc, 10) {
+        return None
+    }
+    let Some(path) = member(doc, "path") else {
+        return None
+    }
+    if !exact(path, 2) {
+        return None
+    }
+    Some(Receipt(
+        v: version_byte(doc)?,
+        product: value(doc, "product")?,
+        install_id: value(doc, "install_id")?,
+        method: value(doc, "method")?,
+        installed_by: value(doc, "installed_by")?,
+        version: value(doc, "version")?,
+        target: value(doc, "target")?,
+        archive_sha256: value(doc, "archive_sha256")?,
+        prefix: value(doc, "prefix")?,
+        path: ReceiptPath(policy: value(path, "policy")?, status: value(path, "status")?),
+    ))
+}
+
+fn record(
+    open: Open,
+    metadata: FileMetadata,
     dir: Dir,
     name: String,
     missing: String,
-) -> Result[T, Refusal] waits {
-    let mut file = match (platform.open)(dir, name) {
+) -> Result[String, Refusal] waits {
+    let mut file = match open(dir, name) {
         Ok(take f) => take f,
         Error(NotFound) => return Error(Integrity(clone(missing))),
         Error(e) => return Error(Filesystem("open install record", e)),
     }
-    let meta = (platform.file)(mut file) ?=> |e| Filesystem("inspect install record", e)
+    let meta = metadata(mut file) ?=> |e| Filesystem("inspect install record", e)
     let stat = host.stat_file(mut file) ?=> |e| Filesystem("inspect install record", e)
-    let File = stat.kind else { return Error(invalid(name)) }
+    let File = stat.kind else {
+        return Error(invalid(name))
+    }
     if !owned(meta) || stat.size > LIMIT {
         return Error(invalid(name))
     }
@@ -100,10 +195,10 @@ fn record[T: codec](
             return Error(invalid(name))
         }
     }
-    let Ok(take text) = string.from_utf8(take raw) else { return Error(invalid(name)) }
-    let format: std.json.Format[T] = result.unwrap(std.json.interop(RejectUnknown))
-    let decoded: T = std.json.from_string_in_scope(format, text) ?=> |_| invalid(name)
-    Ok(take decoded)
+    let Ok(take text) = string.from_utf8(take raw) else {
+        return Error(invalid(name))
+    }
+    Ok(take text)
 }
 
 fn digits(text: String, n: u64, lower: bool) -> bool {
@@ -126,13 +221,19 @@ fn version_valid(version: String) -> bool {
     let mut numeric = true
     for i in 0u64 .. list.len(data) + 1 {
         let end = i == list.len(data)
-        let b = if end { b'.' } else { data[i] }
+        let b = if end {
+            b'.'
+        } else {
+            data[i]
+        }
         if b == b'.' || b == b'+' || (b == b'-' && numbers < 3) {
             if i == first || (!build && numeric && i - first > 1 && data[first] == b'0') {
                 return false
             }
             if numbers < 3 {
-                if let Error(_) = std.int.parse_decimal_span(data, first, i, 18446744073709551615u64) {
+                if let Error(
+                    _,
+                ) = std.int.parse_decimal_span(data, first, i, 18446744073709551615u64) {
                     return false
                 }
                 numbers += 1
@@ -141,7 +242,9 @@ fn version_valid(version: String) -> bool {
                 }
             }
             if b == b'+' {
-                if build { return false }
+                if build {
+                    return false
+                }
                 build = true
             }
             first = i + 1
@@ -159,20 +262,32 @@ fn version_valid(version: String) -> bool {
 fn history_key(tag: String) -> String {
     let hash = std.sha256.hash(string.as_bytes(tag))
     let mut key = string.into_bytes("generation-")
-    std.hex.append_from(mut key, 32, scoped fn(i: u64) -> u8 { hash[i] })
+    std.hex.append_from(
+        mut key,
+        32,
+        scoped fn(i: u64) -> u8 {
+            hash[i]
+        },
+    )
     list.append(mut key, b".json")
     result.unwrap(string.from_utf8(take key))
 }
 
-fn lock(platform: Platform, state: Dir, archive: String) -> Result[HostFile, Refusal] waits {
-    let mut file = (platform.open)(state, "lease-\(archive)")
-        ?=> |e| Filesystem("open generation lease", e)
-    let meta = (platform.file)(mut file) ?=> |e| Filesystem("inspect generation lease", e)
+fn lock(
+    open: Open,
+    metadata: FileMetadata,
+    state: Dir,
+    archive: String,
+) -> Result[HostFile, Refusal] waits {
+    let mut file = open(state, "lease-\(archive)") ?=> |e| Filesystem("open generation lease", e)
+    let meta = metadata(mut file) ?=> |e| Filesystem("inspect generation lease", e)
     if !owned(meta) {
         return Error(Unowned("generation lease has an unexpected owner or is group/world writable"))
     }
     let stat = host.stat_file(mut file) ?=> |e| Filesystem("inspect generation lease", e)
-    let File = stat.kind else { return Error(Integrity("invalid generation lease file")) }
+    let File = stat.kind else {
+        return Error(Integrity("invalid generation lease file"))
+    }
     if meta.links != 1 || stat.size != 0 {
         return Error(Integrity("invalid generation lease file"))
     }
@@ -184,7 +299,8 @@ fn lock(platform: Platform, state: Dir, archive: String) -> Result[HostFile, Ref
 }
 
 fn receipt(
-    platform: Platform,
+    open: Open,
+    metadata: FileMetadata,
     state: Dir,
     root: Dir,
     prefix: Bytes,
@@ -192,23 +308,52 @@ fn receipt(
     target: String,
     archive: String,
 ) -> Result[(), Refusal] waits {
-    let owner: Owner = record(platform, state, "owner.json", "invalid manager owner record")?
+    let owner_text = record(open, metadata, state, "owner.json", "invalid manager owner record")?
+    let owner: Owner = region r {
+        let Ok(doc) = std.json.parse(r, take owner_text) else {
+            return Error(invalid("owner.json"))
+        }
+        let Some(take decoded) = read_owner(doc) else {
+            return Error(invalid("owner.json"))
+        }
+        take decoded
+    }
     if owner.v != 2 || !digits(owner.install_id, 32, true) {
         return Error(Integrity("invalid manager owner record"))
     }
     let name = "install-receipt.json"
-    let r: Receipt = record(platform, root, name, "generation has no receipt")?
+    let receipt_text = record(open, metadata, root, name, "generation has no receipt")?
+    let r: Receipt = region r {
+        let Ok(doc) = std.json.parse(r, take receipt_text) else {
+            return Error(invalid(name))
+        }
+        let Some(take decoded) = read_receipt(doc) else {
+            return Error(invalid(name))
+        }
+        take decoded
+    }
     if !digits(r.archive_sha256, 64, false)
         || !(r.path.policy == "manage" || r.path.policy == "no-modify")
-        || !(r.path.status == "skipped" || r.path.status == "managed" || r.path.status == "pending") {
+        || !(
+            r.path.status == "skipped" || r.path.status == "managed" || r.path.status == "pending"
+        ) {
         return Error(invalid(name))
     }
-    if r.v != 1 || r.product != "hirsel" || r.install_id != owner.install_id
-        || r.method != "standalone" || r.version != version || r.target != target
+    if r.v != 1
+        || r.product != "hirsel"
+        || r.install_id != owner.install_id
+        || r.method != "standalone"
+        || r.version != version
+        || r.target != target
         || string.as_bytes(r.prefix) != prefix
-        || !(r.installed_by == "install.sh" || r.installed_by == "hirsel upgrade"
-            || r.installed_by == "hirsel toolchain") {
-        return Error(Integrity("installer receipt does not bind this installation, generation and host"))
+        || !(
+            r.installed_by == "install.sh"
+                || r.installed_by == "hirsel upgrade"
+                || r.installed_by == "hirsel toolchain"
+        ) {
+        return Error(Integrity(
+            "installer receipt does not bind this installation, generation and host",
+        ))
     }
     if !std.string.eq_ignore_case(r.archive_sha256, archive) {
         return Error(Integrity("generation receipt differs from signed archive"))
@@ -218,7 +363,15 @@ fn receipt(
 
 /// Call before parsing. Supply the physical running image path and compiled host.
 /// Keep the returned owner in startup until dispatch returns, including error paths.
-pub fn admit(executable: Bytes, target: String, platform: Platform) -> Result[Lease, Refusal] waits {
+pub fn admit_with(
+    executable: Bytes,
+    target: String,
+    open_home: Home,
+    inspect: Directory,
+    open: Open,
+    metadata: FileMetadata,
+    inherit: Inherit,
+) -> Result[Lease, Refusal] waits {
     let mut slash: Inline[u64, 5] = [0; 5]
     let mut at = list.len(executable)
     for i in 0u64 .. 5 {
@@ -236,43 +389,73 @@ pub fn admit(executable: Bytes, target: String, platform: Platform) -> Result[Le
         || list.slice(executable, slash[4] + 1, slash[3]) != b"toolchains" {
         return Ok(Lease(held: None))
     }
-    let prefix = list.slice(executable, 0, if slash[4] == 0 { 1 } else { slash[4] })
-    let home = match (platform.home)(prefix) {
+    let prefix = list.slice(
+        executable,
+        0,
+        if slash[4] == 0 {
+            1
+        } else {
+            slash[4]
+        },
+    )
+    let home = match open_home(prefix) {
         Ok(take d) => take d,
         Error(NotFound) => return Ok(Lease(held: None)),
         Error(e) => return Error(Filesystem("open manager home", e)),
     }
-    directory(platform, home, "manager home")?
+    directory(inspect, home, "manager home")?
     let state = match host.open_dir(home, ".install") {
         Ok(take d) => take d,
         Error(NotFound) => return Ok(Lease(held: None)),
         Error(Denied) => return Error(Unowned(".install is not an installer directory")),
         Error(e) => return Error(Filesystem("open install directory", e)),
     }
-    directory(platform, state, ".install")?
+    directory(inspect, state, ".install")?
     let Some(tag) = string.view_utf8(list.slice(executable, slash[3] + 1, slash[2])) else {
         return Error(Integrity("invalid generation tag"))
     }
-    let version = string.slice(tag, if std.string.starts_with(tag, "v") { 1 } else { 0 }, string.byte_len(tag))
+    let version = string.slice(
+        tag,
+        if std.string.starts_with(tag, "v") {
+            1
+        } else {
+            0
+        },
+        string.byte_len(tag),
+    )
     if !version_valid(version) {
         return Error(InvalidVersion)
     }
     let key = history_key("v\(version)")
-    let mut history: History = record(platform, state, key, "missing generation history")?
-    let Some(stored) = std.string.strip_prefix(history.tag, "v") else { return Error(invalid(key)) }
-    if !version_valid(stored) || !digits(history.archive, 64, false)
-        || !digits(history.record, 64, false) || !digits(history.inventory, 64, false) {
+    let history_text = record(open, metadata, state, key, "missing generation history")?
+    let mut history: History = region r {
+        let Ok(doc) = std.json.parse(r, take history_text) else {
+            return Error(invalid(key))
+        }
+        let Some(take decoded) = read_history(doc) else {
+            return Error(invalid(key))
+        }
+        take decoded
+    }
+    let Some(stored) = std.string.strip_prefix(history.tag, "v") else {
+        return Error(invalid(key))
+    }
+    if !version_valid(stored)
+        || !digits(history.archive, 64, false)
+        || !digits(history.record, 64, false)
+        || !digits(history.inventory, 64, false) {
         return Error(invalid(key))
     }
     string.make_ascii_lower(mut history.archive)
-    if history.tag != tag || string.as_bytes(history.archive) != list.slice(executable, slash[1] + 1, slash[0]) {
+    if history.tag != tag
+        || string.as_bytes(history.archive) != list.slice(executable, slash[1] + 1, slash[0]) {
         return Error(Integrity("physical compiler differs from generation history"))
     }
-    let mut lease = lock(platform, state, history.archive)?
+    let mut lease = lock(open, metadata, state, history.archive)?
     let root = host.open_dir(home, "toolchains/\(tag)/\(target)/\(history.archive)")
         ?=> |e| Filesystem("reopen leased generation", e)
-    receipt(platform, state, root, prefix, version, target, history.archive)?
-    (platform.inherit)(mut lease) ?=> |e| Filesystem("inherit compiler generation lease", e)
+    receipt(open, metadata, state, root, prefix, version, target, history.archive)?
+    inherit(mut lease) ?=> |e| Filesystem("inherit compiler generation lease", e)
     Ok(Lease(held: Some(take lease)))
 }
 

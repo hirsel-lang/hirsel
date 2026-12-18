@@ -775,7 +775,7 @@ def startup_laws(root, launch, target):
     print(f"checked startup passed, {checks} cases")
 
 
-def generation_law(driver):
+def generation_law():
     import fcntl
     import tempfile
 
@@ -785,35 +785,9 @@ def generation_law(driver):
         home = root / "home"
         home.mkdir(mode=0o700)
         environment = dict(os.environ, HIRSEL_HOME=str(home))
-        package = root / "startup"
-        package.mkdir()
-        cli = repo / "compiler/hirsel-cli-args"
-        sources = []
-
-        def unit(path, module):
-            shutil.copyfile(path, package / path.name)
-            sources.append(f'("{path.name}", "{module}")')
-
-        unit(repo / "tools/self-hosting/cli_generation.hirsel", "generation")
-        for stem in ("generation_laws", "startup", "version_dispatch", "registration", "version", "version_request"):
-            unit(repo / f"tools/self-hosting/cli_{stem}.hirsel", "main")
-        for stem in ("types", "commands", "flags", "tool_flags", "operate_commands", "profile_commands"):
-            unit(cli / f"{stem}.hirsel", "table")
-        for stem in ("parse", "render"):
-            unit(cli / f"{stem}.hirsel", stem)
-        for stem in ("docs_library", "environment_plan"):
-            unit(repo / f"compiler/hirsel-guest-eval/{stem}.hirsel", f"evaluator.{stem}")
-        (package / "hirsel.hcfg").write_text(f"""pkg_v1.Package(
-    name: "local/startup", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
-    sources: [{", ".join(sources)}],
-    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
-    program: Some(Program(module: Some("main"), grants: Some([Dir("."), Stdin, Stdout]))),
-)
-""")
-        program = root / "check"
-        subprocess.run([driver, "build", package, "--backend", "cranelift", "-o", program],
-                       env=environment, check=True)
-
+        sys.path.insert(0, str(repo / "tools/self-hosting"))
+        from cli_startup import build_laws
+        program = build_laws(root)
         target = "x86_64-unknown-linux-gnu"
         archive = "ab" * 32
         tag = "v1.2.3-rc.2+001"
@@ -965,6 +939,11 @@ def generation_law(driver):
             path.chmod(0o666)
             refuse(invalid)
             path.chmod(0o600)
+        original = receipt.read_text()
+        for extra in ('"status":"skipped",', '"extra":true,'):
+            receipt.write_text(original.replace('"path": {', '"path": {' + extra))
+            refuse(f"unowned_prefix invalid install record {receipt.name}")
+        receipt.write_text(original)
         for path, label in ((home, "manager home"), (state, ".install"), (lease, "generation lease")):
             mode = path.stat().st_mode
             path.chmod(mode | 0o020)
@@ -993,4 +972,4 @@ def generation_law(driver):
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--generation"]:
-    generation_law(sys.argv[2])
+    generation_law()

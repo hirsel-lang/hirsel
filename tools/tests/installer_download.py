@@ -38,6 +38,10 @@ def build(driver, root, units, grants, entry="main", client=None):
         file = f"{stem}.hirsel"
         shutil.copyfile(SOURCES / file, package / file)
         rows.append(f'("{file}", "{module}")')
+        if stem == "cli_generation":
+            platform = "cli_generation_platform.hirsel"
+            shutil.copyfile(ROOT / "tools/self-hosting" / platform, package / platform)
+            rows.append(f'("{platform}", "{module}")')
     dependency = ""
     if client:
         (root / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["consumer", "net_client"])\n')
