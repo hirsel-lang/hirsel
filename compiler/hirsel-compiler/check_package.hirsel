@@ -4,6 +4,21 @@
 // MEM-24 reserves the initial task and its primary cause cell before main.
 pub const ENTRY_CHARGE: u64 = 256 + 32
 
+const EDGE_PATH: u8 = 0
+const EDGE_TOOLCHAIN: u8 = 1
+const EDGE_PUBLISHED: u8 = 2
+
+type MemberEdge {
+    alias: String,
+    id: String,
+    name: String,
+    path: String,
+    root: String,
+    kind: u8,
+    auth: u32,
+    unsupported_auth: bool
+}
+
 type LocalMember {
     dir: String,
     name: String,
@@ -11,7 +26,7 @@ type LocalMember {
     id: String,
     version: String,
     sources: List[(String, List[String])],
-    edges: List[(String, String, String, u32)],
+    edges: List[MemberEdge],
     restricted: bool,
     root_limit: Option[u64],
     comptime: Comptime,
@@ -19,7 +34,7 @@ type LocalMember {
     test_sources: List[(String, List[String])],
     test_root_limit: Option[u64],
     test_streams: u32,
-    test_edges: List[(String, String, String, u32)]
+    test_edges: List[MemberEdge]
 }
 
 // The MEM-34 budget `doc` declares, each omitted field and an omitted record taking the default.
@@ -248,6 +263,64 @@ fn cap_bit(t: u32) -> u32 {
     stream_bit(t)
 }
 
+fn is_known_authority(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[String] {
+    let kinds: List[String] = [
+        "Dir", "Net", "Clock", "Random", "Stdout", "Stderr", "Stdin", "Env", "Process", "Tasks",
+        "Args", "Secret", "Foreign", "Exec", "Cred", "Compiler", "Loader", "Places", "Seed", "Telemetry",
+    ]
+    for k in kinds {
+        if cfg_is(doc, id, source.hcfg.NAME, k) { return Some(clone(k)) }
+    }
+    None
+}
+
+fn sibling_authority_set(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Result[(u32, bool), String] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LIST { return Error("expected capability list") }
+    let mut seen: Map[String, bool] = map.new()
+    let mut mask = 0u32
+    let mut extra = false
+    for i in 0u32 .. n.count {
+        let v = source.hcfg.child(doc, id, i)
+        let Some(name) = is_known_authority(doc, v) else { return Error("unsupported member capability") }
+        if option.is_some(map.get(seen, name)) { return Error("duplicate member capability") }
+        map.insert(mut seen, clone(name), true)
+        if name == "Stdin" { mask = mask | 1 }
+        else if name == "Stdout" { mask = mask | 2 }
+        else if name == "Stderr" { mask = mask | 4 }
+        else if name == "Args" { mask = mask | 8 }
+        else { extra = true }
+    }
+    Ok((mask, extra))
+}
+
+fn valid_sha256_root(s: String) -> bool {
+    let b = string.as_bytes(s)
+    if list.len(b) != 71 || string.slice(s, 0, 7) != "sha256:" { return false }
+    for i in 7u64 .. 71 {
+        let c = b[i]
+        let ok = (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f')
+        if !ok { return false }
+    }
+    true
+}
+
+fn plain_lock_str(s: String) -> bool {
+    let b = string.as_bytes(s)
+    if list.len(b) == 0 { return false }
+    for c in b {
+        if c < 0x20 || c == b'"' || c == b'\\' { return false }
+    }
+    true
+}
+
+fn validate_semver(v: String) -> Result[String, String] {
+    let parts = components(v)
+    if list.len(parts) != 3 { return Error("expected MAJOR.MINOR.PATCH") }
+    for part in parts { let _ = member_number(string.as_bytes(part))? }
+    Ok(clone(parts[0]))
+}
+
 type CapabilitySite: key = PathAuthority | SelectedProgram | CheckProgram | OtherProgram
 
 fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: CapabilitySite) -> Result[u32, String] {
@@ -324,14 +397,14 @@ fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool, 
     let mut test_sources: List[(String, List[String])] = list.new()
     let mut test_root_limit: Option[u64] = None
     let mut test_streams = 0u32
-    let mut test_edges: List[(String, String, String, u32)] = list.new()
+    let mut test_edges: List[MemberEdge] = list.new()
     let mut test_restricted = false
     if let Some(tests) = cfg_option(doc, root, "tests")? {
         if !cfg_is(doc, tests, source.hcfg.CALL, "Tests") { return Error("expected Tests") }
         cfg_fields(doc, tests, ["sources", "dependencies", "root_limit", "grants", "runs"])?
         if test_mode {
             if let Some(deps) = cfg_option(doc, tests, "dependencies")? {
-                let (edges, restricted) = member_edges(doc, cfg_pairs_of(doc, deps, "tests.dependencies")?)?
+                let (edges, restricted) = member_edges(doc, cfg_pairs_of(doc, deps, "tests.dependencies")?, selected)?
                 test_edges = edges
                 test_restricted = restricted
             }
@@ -379,10 +452,10 @@ fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool, 
         list.push(mut sources, (clone(path), member_module(cfg_text(doc, v)?)?))
     }
     if list.is_empty(sources) { return Error("missing sources") }
-    let (edges, production_restricted) = member_edges(doc, cfg_pairs(doc, "dependencies")?)?
-    for (alias, _, _, _) in test_edges {
-        for (bound, _, _, _) in edges {
-            if alias == bound { return Error("duplicate test dependency alias") }
+    let (edges, production_restricted) = member_edges(doc, cfg_pairs(doc, "dependencies")?, selected)?
+    for te in test_edges {
+        for pe in edges {
+            if te.alias == pe.alias { return Error("duplicate test dependency alias") }
         }
     }
     let restricted = production_restricted || selected && test_restricted
@@ -400,32 +473,70 @@ fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool, 
     ))
 }
 
-// The bindings `pairs` declares, each an alias, its `name@major` and its member path (empty
-// for the toolchain), and whether any of them passes a nonempty Path authority.
-fn member_edges(doc: source.hcfg.Document, pairs: List[(String, source.hcfg.NodeId)])
-    -> Result[(List[(String, String, String, u32)], bool), String] {
-    let mut edges: List[(String, String, String, u32)] = list.new()
+// The bindings `pairs` declares. Sibling manifests outside the selected closure
+// may record Published or non-std Toolchain bindings and wider §11 authority lists
+// (validated syntactically and against the frozen lock); the selected closure
+// enforces Path + std@1 and supported PathAuthority kinds.
+fn member_edges(doc: source.hcfg.Document, pairs: List[(String, source.hcfg.NodeId)], selected: bool)
+    -> Result[(List[MemberEdge], bool), String] {
+    let mut edges: List[MemberEdge] = list.new()
     let mut restricted = false
     for (alias, v) in pairs {
-        let std = cfg_is(doc, v, source.hcfg.CALL, "Toolchain")
-        if !local_word(alias) || alias == "core" || !std && !cfg_is(doc, v, source.hcfg.CALL, "Path") {
+        if !local_word(alias) || alias == "core" {
             return Error("expected Path or Toolchain binding")
         }
-        let path = if std {
-            cfg_fields(doc, v, ["package", "major", "authority"])?
-            ""
-        } else {
-            cfg_fields(doc, v, ["package", "major", "path", "authority"])?
-            let path = cfg_text(doc, cfg_get(doc, v, "path")?)?
-            if string.is_empty(path) { return Error("empty Path binding") }
-            take path
+        let is_tc = cfg_is(doc, v, source.hcfg.CALL, "Toolchain")
+        let is_path = cfg_is(doc, v, source.hcfg.CALL, "Path")
+        let is_pub = cfg_is(doc, v, source.hcfg.CALL, "Published")
+        if !is_tc && !is_path && (!is_pub || selected) {
+            return Error("expected Path or Toolchain binding")
         }
-        let auth = stream_set(doc, cfg_get(doc, v, "authority")?, PathAuthority)?
+        let mut kind = EDGE_PATH
+        let mut path = string.new()
+        let mut root = string.new()
+        if is_tc {
+            kind = EDGE_TOOLCHAIN
+            cfg_fields(doc, v, ["package", "major", "authority"])?
+        } else if is_path {
+            cfg_fields(doc, v, ["package", "major", "path", "authority"])?
+            path = cfg_text(doc, cfg_get(doc, v, "path")?)?
+            if string.is_empty(path) { return Error("empty Path binding") }
+        } else {
+            kind = EDGE_PUBLISHED
+            cfg_fields(doc, v, ["package", "major", "root", "locator", "authority"])?
+            root = cfg_text(doc, cfg_get(doc, v, "root")?)?
+            if !valid_sha256_root(root) { return Error("invalid published root") }
+            let loc = cfg_get(doc, v, "locator")?
+            if !cfg_is(doc, loc, source.hcfg.NAME, "Store") {
+                if !cfg_is(doc, loc, source.hcfg.CALL, "Registry") || source.hcfg.node(doc, loc).count != 1 {
+                    return Error("unsupported published locator")
+                }
+                let url = cfg_text(doc, source.hcfg.child(doc, loc, 0))?
+                if !plain_lock_str(url) { return Error("invalid published locator") }
+            }
+        }
+        let auth_node = cfg_get(doc, v, "authority")?
+        let (auth, unsupported_auth) = if selected || is_tc {
+            (stream_set(doc, auth_node, PathAuthority)?, false)
+        } else {
+            sibling_authority_set(doc, auth_node)?
+        }
         let package = cfg_text(doc, cfg_get(doc, v, "package")?)?
         let major = cfg_uint(doc, cfg_get(doc, v, "major")?, source.number.U32)?
-        if std && (package != "std" || major != 1 || auth != 0) { return Error("unsupported toolchain binding") }
-        if auth != 0 { restricted = true }
-        list.push(mut edges, (clone(alias), "\(package)@\(major)", take path, auth))
+        if is_tc {
+            if !local_word(package) { return Error("invalid toolchain package name") }
+            if auth != 0 || (selected && (package != "std" || major != 1)) {
+                return Error("unsupported toolchain binding")
+            }
+        } else {
+            let _ = member_root(package)?
+        }
+        if is_path && (auth != 0 || unsupported_auth) { restricted = true }
+        let id = "\(package)@\(major)"
+        list.push(mut edges, MemberEdge(
+            alias: clone(alias), id: take id, name: take package, path: take path,
+            root: take root, kind: kind, auth: auth, unsupported_auth: unsupported_auth,
+        ))
     }
     Ok((take edges, restricted))
 }
@@ -468,20 +579,28 @@ fn edge_target(rows: List[LocalMember], by_id: Map[String, u64], id: String, pat
     Ok((clone(rows[j].name), int.narrow(j + 2)))
 }
 
-// The package rows of `rows` after the toolchain. Each binds its production edges, and
-// the selected member `head` also its test edges when `test` holds.
+// The package rows of `rows` after the toolchain. Each binds its production Path/std@1 edges,
+// and the selected member `head` also its test edges when `test` holds.
 fn frozen_members(rows: List[LocalMember], by_id: Map[String, u64], head: u64, test: bool) -> Result[List[source.syntax.Package], String] {
     let mut packages = toolchain()
     for i in 0u64 .. list.len(rows) {
         let mut aliases: List[source.syntax.Binding] = list.new()
-        for (alias, id, path, _) in rows[i].edges {
-            let (_, p) = edge_target(rows, by_id, id, path)?
-            list.push(mut aliases, source.syntax.Binding(alias: clone(alias), package: p))
+        for e in rows[i].edges {
+            if e.kind == EDGE_PATH {
+                let (_, p) = edge_target(rows, by_id, e.id, e.path)?
+                list.push(mut aliases, source.syntax.Binding(alias: clone(e.alias), package: p))
+            } else if e.kind == EDGE_TOOLCHAIN && e.id == "std@1" {
+                list.push(mut aliases, source.syntax.Binding(alias: clone(e.alias), package: STD_PACKAGE))
+            }
         }
         if test && i == head {
-            for (alias, id, path, _) in rows[i].test_edges {
-                let (_, p) = edge_target(rows, by_id, id, path)?
-                list.push(mut aliases, source.syntax.Binding(alias: clone(alias), package: p))
+            for e in rows[i].test_edges {
+                if e.kind == EDGE_PATH {
+                    let (_, p) = edge_target(rows, by_id, e.id, e.path)?
+                    list.push(mut aliases, source.syntax.Binding(alias: clone(e.alias), package: p))
+                } else if e.kind == EDGE_TOOLCHAIN && e.id == "std@1" {
+                    list.push(mut aliases, source.syntax.Binding(alias: clone(e.alias), package: STD_PACKAGE))
+                }
             }
         }
         list.push(mut packages, source.syntax.Package(id: clone(rows[i].id), root: clone(rows[i].root), aliases: take aliases))
@@ -501,12 +620,15 @@ fn lock_text(rows: List[LocalMember], by_id: Map[String, u64], file: String, tes
         }
         let mut targets: List[String] = list.new()
         let mut edges: Map[String, String] = map.new()
-        for (_, id, path, _) in all {
-            let (name, _) = edge_target(rows, by_id, id, path)?
-            if string.is_empty(path) { needs_std = true }
-            if !option.is_some(map.get(edges, name)) {
-                list.push(mut targets, clone(name))
-                map.insert(mut edges, take name, clone(id))
+        for e in all {
+            if e.kind == EDGE_PATH {
+                let _ = edge_target(rows, by_id, e.id, e.path)?
+            } else if e.kind == EDGE_TOOLCHAIN && e.id == "std@1" {
+                needs_std = true
+            }
+            if !option.is_some(map.get(edges, e.name)) {
+                list.push(mut targets, clone(e.name))
+                map.insert(mut edges, clone(e.name), clone(e.id))
             }
         }
         let mut line = "        (\"\(row.id)\", LockRow(\n            kind: Member(\n"
@@ -536,9 +658,235 @@ fn lock_text(rows: List[LocalMember], by_id: Map[String, u64], file: String, tes
     Ok(take text)
 }
 
+fn split_lock_id(id: String) -> Result[(String, String), String] {
+    let b = string.as_bytes(id)
+    let mut at: Option[u64] = None
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'@' {
+            if option.is_some(at) { return Error("invalid lock package id") }
+            at = Some(i)
+        }
+    }
+    let Some(pos) = at else { return Error("invalid lock package id") }
+    let name = clone(string.slice(id, 0, pos))
+    let major = clone(string.slice(id, pos + 1, list.len(b)))
+    let _ = member_number(string.as_bytes(major))?
+    Ok((take name, take major))
+}
+
+fn sorted_member_edge_ids(row: LocalMember, test: bool) -> List[String] {
+    let mut names: List[String] = list.new()
+    let mut by_name: Map[String, String] = map.new()
+    for e in row.edges {
+        if !option.is_some(map.get(by_name, e.name)) {
+            list.push(mut names, clone(e.name))
+            map.insert(mut by_name, clone(e.name), clone(e.id))
+        }
+    }
+    if test {
+        for e in row.test_edges {
+            if !option.is_some(map.get(by_name, e.name)) {
+                list.push(mut names, clone(e.name))
+                map.insert(mut by_name, clone(e.name), clone(e.id))
+            }
+        }
+    }
+    list.sort_ordered(mut names)
+    let mut out: List[String] = list.new()
+    for name in names {
+        if let Some(id) = map.get(by_name, name) { list.push(mut out, clone(id)) }
+    }
+    take out
+}
+
+const LOCK_MEMBER: u8 = 0
+const LOCK_TOOLCHAIN: u8 = 1
+const LOCK_PUBLISHED: u8 = 2
+
+type ParsedLockRow {
+    id: String,
+    kind: u8,
+    version: String,
+    dir: String,
+    root: String,
+    source_text: String,
+    via: Option[String],
+    edges: List[String]
+}
+
+fn verify_external_lock(rows: List[LocalMember], by_id: Map[String, u64], lock: Bytes, file: String, test: bool) -> Result[(), String] {
+    let header = "// \(file): written by hirsel; do not edit.\n"
+    let hb = string.as_bytes(header)
+    if list.len(lock) < list.len(hb) || list.slice(lock, 0, list.len(hb)) != hb {
+        return Error("frozen member lock mismatch")
+    }
+    let doc = cfg_document(clone(lock), "Lock", ["packages"]) ?=> |_| "frozen member lock mismatch"
+    let pairs = cfg_pairs_of(doc, cfg_get(doc, source.hcfg.root(), "packages")?, "packages") ?=> |_| "frozen member lock mismatch"
+    let mut parsed: List[ParsedLockRow] = list.new()
+    let mut idx_by_id: Map[String, u64] = map.new()
+    let mut prev_name = string.new()
+    let mut member_count = 0u64
+    let mut canon = "\(header)pkg_v1.Lock(\n    packages: [\n"
+    for (id, v) in pairs {
+        let (name, _) = split_lock_id(id)?
+        if !string.is_empty(prev_name) && name <= prev_name { return Error("frozen member lock mismatch") }
+        prev_name = clone(name)
+        if !cfg_is(doc, v, source.hcfg.CALL, "LockRow") { return Error("frozen member lock mismatch") }
+        cfg_fields(doc, v, ["kind", "edges"]) ?=> |_| "frozen member lock mismatch"
+        let kv = cfg_get(doc, v, "kind")?
+        let ev = cfg_get(doc, v, "edges")?
+        let en = source.hcfg.node(doc, ev)
+        if en.kind != source.hcfg.LIST { return Error("frozen member lock mismatch") }
+        let mut edges: List[String] = list.new()
+        let mut prev_edge = string.new()
+        for k in 0u32 .. en.count {
+            let eid = cfg_text(doc, source.hcfg.child(doc, ev, k))?
+            let (ename, _) = split_lock_id(eid)?
+            if !string.is_empty(prev_edge) && ename <= prev_edge { return Error("frozen member lock mismatch") }
+            prev_edge = take ename
+            list.push(mut edges, take eid)
+        }
+        let mut kind = LOCK_TOOLCHAIN
+        let mut version = string.new()
+        let mut dir = string.new()
+        let mut root = string.new()
+        let mut source_text = string.new()
+        let mut via: Option[String] = None
+        if cfg_is(doc, kv, source.hcfg.NAME, "Toolchain") {
+            if !local_word(name) { return Error("frozen member lock mismatch") }
+        } else if cfg_is(doc, kv, source.hcfg.CALL, "Member") {
+            kind = LOCK_MEMBER
+            member_count += 1
+            let _ = member_root(name)?
+            cfg_fields(doc, kv, ["version", "dir"]) ?=> |_| "frozen member lock mismatch"
+            version = cfg_text(doc, cfg_get(doc, kv, "version")?)?
+            let _ = validate_semver(version)?
+            dir = cfg_text(doc, cfg_get(doc, kv, "dir")?)?
+            if !plain_lock_str(dir) { return Error("frozen member lock mismatch") }
+        } else if cfg_is(doc, kv, source.hcfg.CALL, "Published") {
+            kind = LOCK_PUBLISHED
+            let _ = member_root(name)?
+            cfg_fields(doc, kv, ["version", "root", "source"]) ?=> |_| "frozen member lock mismatch"
+            version = cfg_text(doc, cfg_get(doc, kv, "version")?)?
+            let _ = validate_semver(version)?
+            root = cfg_text(doc, cfg_get(doc, kv, "root")?)?
+            if !valid_sha256_root(root) { return Error("frozen member lock mismatch") }
+            let sv = cfg_get(doc, kv, "source")?
+            if cfg_is(doc, sv, source.hcfg.NAME, "Store") {
+                source_text = "Store"
+            } else if cfg_is(doc, sv, source.hcfg.CALL, "Via") && source.hcfg.node(doc, sv).count == 1 {
+                let target = cfg_text(doc, source.hcfg.child(doc, sv, 0))?
+                if !plain_lock_str(target) { return Error("frozen member lock mismatch") }
+                source_text = "Via(\"\(target)\")"
+                via = Some(take target)
+            } else if cfg_is(doc, sv, source.hcfg.CALL, "Registry") && source.hcfg.node(doc, sv).count == 1 {
+                let url = cfg_text(doc, source.hcfg.child(doc, sv, 0))?
+                if !plain_lock_str(url) { return Error("frozen member lock mismatch") }
+                source_text = "Registry(\"\(url)\")"
+            } else {
+                return Error("frozen member lock mismatch")
+            }
+        } else {
+            return Error("frozen member lock mismatch")
+        }
+        string.push(mut canon, "        (\"\(id)\", LockRow(\n")
+        if kind == LOCK_TOOLCHAIN {
+            string.push(mut canon, "            kind: Toolchain,\n")
+        } else if kind == LOCK_MEMBER {
+            string.push(mut canon, "            kind: Member(\n                version: \"\(version)\",\n                dir: \"\(dir)\",\n            ),\n")
+        } else {
+            string.push(mut canon, "            kind: Published(\n                version: \"\(version)\",\n                root: \"\(root)\",\n                source: \(source_text),\n            ),\n")
+        }
+        string.push(mut canon, "            edges: [")
+        for k in 0u64 .. list.len(edges) {
+            if k > 0 { string.push(mut canon, ", ") }
+            string.push(mut canon, "\"\(edges[k])\"")
+        }
+        string.push(mut canon, "],\n        )),\n")
+        map.insert(mut idx_by_id, clone(id), list.len(parsed))
+        list.push(mut parsed, ParsedLockRow(
+            id: clone(id), kind: kind, version: take version, dir: take dir,
+            root: take root, source_text: take source_text, via: take via, edges: take edges,
+        ))
+    }
+    string.push(mut canon, "    ],\n)\n")
+    if string.as_bytes(canon) != lock { return Error("frozen member lock mismatch") }
+    if member_count != list.len(rows) { return Error("frozen member lock mismatch") }
+    for row in rows {
+        let Some(li) = map.get(idx_by_id, row.id) else { return Error("frozen member lock mismatch") }
+        let lr = view parsed[li]
+        if lr.kind != LOCK_MEMBER || lr.version != row.version || lr.dir != row.dir {
+            return Error("frozen member lock mismatch")
+        }
+        if lr.edges != sorted_member_edge_ids(row, test) { return Error("frozen member lock mismatch") }
+        let mut all = clone(row.edges)
+        if test {
+            for e in row.test_edges { list.push(mut all, clone(e)) }
+        }
+        for e in all {
+            if e.kind == EDGE_PATH {
+                let _ = edge_target(rows, by_id, e.id, e.path)?
+            } else if e.kind == EDGE_TOOLCHAIN {
+                let Some(ti) = map.get(idx_by_id, e.id) else { return Error("frozen member lock mismatch") }
+                if parsed[ti].kind != LOCK_TOOLCHAIN { return Error("frozen member lock mismatch") }
+            } else {
+                let Some(pi) = map.get(idx_by_id, e.id) else { return Error("frozen member lock mismatch") }
+                if parsed[pi].kind != LOCK_PUBLISHED || parsed[pi].root != e.root {
+                    return Error("frozen member lock mismatch")
+                }
+            }
+        }
+    }
+    let n = list.len(parsed)
+    let mut state: List[u8] = list.new()
+    list.fill(mut state, n, 0)
+    for i in 0u64 .. n {
+        if let Some(target) = view parsed[i].via {
+            if !option.is_some(map.get(idx_by_id, target)) { return Error("frozen member lock mismatch") }
+        }
+        for eid in parsed[i].edges {
+            if !option.is_some(map.get(idx_by_id, eid)) { return Error("frozen member lock mismatch") }
+        }
+    }
+    for root in 0u64 .. n {
+        if parsed[root].kind != LOCK_MEMBER || state[root] != 0 { continue }
+        let mut stack: List[(u64, u64)] = [(root, 0)]
+        while let Some((i, edge)) = list.pop(mut stack) {
+            state[i] = 1
+            if edge == list.len(parsed[i].edges) {
+                state[i] = 2
+            } else {
+                let Some(j) = map.get(idx_by_id, parsed[i].edges[edge]) else { return Error("frozen member lock mismatch") }
+                if state[j] == 1 { return Error("member dependency cycle") }
+                list.push(mut stack, (i, edge + 1))
+                if state[j] == 0 { list.push(mut stack, (j, 0)) }
+            }
+        }
+    }
+    for i in 0u64 .. n {
+        if state[i] == 0 { return Error("frozen member lock mismatch") }
+    }
+    Ok(())
+}
+
 // Refuse a captured lock `file` that differs from the one `rows` give.
 fn frozen_lock(rows: List[LocalMember], by_id: Map[String, u64], mut files: Map[String, Bytes], file: String, test: bool) -> Result[(), String] {
     let lock = captured_file(mut files, file)?
+    let mut external = false
+    for row in rows {
+        for e in row.edges {
+            if e.kind == EDGE_PUBLISHED || (e.kind == EDGE_TOOLCHAIN && e.id != "std@1") { external = true }
+        }
+        if test {
+            for e in row.test_edges {
+                if e.kind == EDGE_PUBLISHED || (e.kind == EDGE_TOOLCHAIN && e.id != "std@1") { external = true }
+            }
+        }
+    }
+    if external {
+        verify_external_lock(rows, by_id, lock, file, test) ?=> |why| "\(file):1: \(why)"
+        return Ok(())
+    }
     let text = lock_text(rows, by_id, file, test) ?=> |why| "\(file):1: \(why)"
     if string.as_bytes(text) != lock { return Error("\(file):1: frozen member lock mismatch") }
     Ok(())
@@ -630,24 +978,36 @@ fn member_plan(dirs: List[String], mut files: Map[String, Bytes], dir: String, t
         let row = view rows[p - 2]
         if !check_only && row.restricted { return Error("\(row.dir)/hirsel.hcfg:1: nonempty Path authority in closure") }
         for edge in row.edges {
-            if string.is_empty(edge.2) { needs_std = true }
-            else if check_only {
-                if let Some(j) = map.get(by_id, edge.1) {
-                    let k = j + 2
-                    authority[k] = if seen_auth[k] { authority[k] & edge.3 } else { edge.3 }
-                    seen_auth[k] = true
+            if edge.kind == EDGE_PUBLISHED { return Error("\(row.dir)/hirsel.hcfg:1: expected Path or Toolchain binding") }
+            if edge.kind == EDGE_TOOLCHAIN {
+                if edge.id != "std@1" { return Error("\(row.dir)/hirsel.hcfg:1: unsupported toolchain binding") }
+                needs_std = true
+            } else {
+                if edge.unsupported_auth { return Error("\(row.dir)/hirsel.hcfg:1: unsupported member capability") }
+                if check_only {
+                    if let Some(j) = map.get(by_id, edge.id) {
+                        let k = j + 2
+                        authority[k] = if seen_auth[k] { authority[k] & edge.auth } else { edge.auth }
+                        seen_auth[k] = true
+                    }
                 }
             }
         }
         if p == head + 2 {
             if test_mode {
                 for edge in row.test_edges {
-                    if string.is_empty(edge.2) { needs_std = true }
-                    else if check_only {
-                        if let Some(j) = map.get(by_id, edge.1) {
-                            let k = j + 2
-                            authority[k] = if seen_auth[k] { authority[k] & edge.3 } else { edge.3 }
-                            seen_auth[k] = true
+                    if edge.kind == EDGE_PUBLISHED { return Error("\(row.dir)/hirsel.hcfg:1: expected Path or Toolchain binding") }
+                    if edge.kind == EDGE_TOOLCHAIN {
+                        if edge.id != "std@1" { return Error("\(row.dir)/hirsel.hcfg:1: unsupported toolchain binding") }
+                        needs_std = true
+                    } else {
+                        if edge.unsupported_auth { return Error("\(row.dir)/hirsel.hcfg:1: unsupported member capability") }
+                        if check_only {
+                            if let Some(j) = map.get(by_id, edge.id) {
+                                let k = j + 2
+                                authority[k] = if seen_auth[k] { authority[k] & edge.auth } else { edge.auth }
+                                seen_auth[k] = true
+                            }
                         }
                     }
                 }
