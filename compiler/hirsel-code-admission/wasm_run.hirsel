@@ -3,7 +3,7 @@
 // the sites where compiled code saves it, so a trap reports the fuel of the
 // last save. A check whose counter reaches zero stops at a checkpoint; the
 // host's grant resumes the same operation without charging it again.
-type WasmEvent = WasmReturned(List[u64]) | WasmTrapped(WasmTrap) | WasmCheckpoint(u64) | WasmCalled(u64, List[u64])
+type WasmEvent = WasmReturned(List[u64]) | WasmTrapped(WasmTrap) | WasmCheckpoint(u64) | WasmCalled(u64, List[u64]) | WasmAdmit(u64) | WasmHostMemory
 
 type WasmCall: plain {
     func: u64,
@@ -38,15 +38,25 @@ type WasmMachine {
     reserve: u64,
     skip: bool,
     tail: bool,
+    admit: u8,
 }
 
 fn wasm_refused(why: String) -> AdmissionError { Refused(string.from(why)) }
 
-fn wasm_machine(raw: Bytes, m: WasmModule, allowance: u64, mut d: Debit) -> Result[WasmMachine, AdmissionError] {
-    let mut w = WasmMachine(types: clone(m.types), functions: clone(m.functions), imports: list.len(m.imports), bodies: list.new(),
-        memory: list.new(), pages: 0, maximum: 0, tables: list.new(), limits: list.new(), globals: list.new(), datas: list.new(),
-        elems: list.new(), stack: list.new(), calls: list.new(), func: 0, pc: 0, base: 0, size: 0, allowance: allowance, used: 0,
-        var: 0, stored: 0, reserve: 0, skip: false, tail: false)
+fn wasm_initial_bytes(m: WasmModule) -> u64 {
+    let mut total = match m.memory { Some((initial, _)) => initial*65536, None => 0u64 }
+    for i in 0u64 .. list.len(m.tables) {
+        let (lo, _) = m.tables[i]
+        total = int.saturating_add(total, int.saturating_mul(lo, 8))
+    }
+    total
+}
+
+fn wasm_init(mut w: WasmMachine, raw: Bytes, m: WasmModule, decode: bool, mut d: Debit) -> Result[(), AdmissionError] {
+    list.fill_slice(mut w.memory, 0, list.len(w.memory), 0)
+    list.clear(mut w.memory)
+    w.pages = 0
+    w.maximum = 0
     if let Some((initial, maximum)) = m.memory {
         let Ok(()) = list.try_reserve(mut w.memory, initial*65536) else { return Error(wasm_refused("contained Wasm memory exceeds capacity")) }
         list.fill(mut w.memory, initial*65536, 0)
@@ -55,18 +65,44 @@ fn wasm_machine(raw: Bytes, m: WasmModule, allowance: u64, mut d: Debit) -> Resu
     }
     for i in 0u64 .. list.len(m.tables) {
         let (lo, hi) = m.tables[i]
-        let mut table: List[u64] = list.new()
-        let Ok(()) = list.try_reserve(mut table, lo) else { return Error(wasm_refused("contained Wasm table exceeds capacity")) }
-        list.fill(mut table, lo, 0)
-        list.push(mut w.tables, take table)
-        list.push(mut w.limits, hi)
+        if i < list.len(w.tables) {
+            list.fill_slice(mut w.tables[i], 0, list.len(w.tables[i]), 0)
+            list.clear(mut w.tables[i])
+            let Ok(()) = list.try_reserve(mut w.tables[i], lo) else { return Error(wasm_refused("contained Wasm table exceeds capacity")) }
+            list.fill(mut w.tables[i], lo, 0)
+            w.limits[i] = hi
+        } else {
+            let mut table: List[u64] = list.new()
+            let Ok(()) = list.try_reserve(mut table, lo) else { return Error(wasm_refused("contained Wasm table exceeds capacity")) }
+            list.fill(mut table, lo, 0)
+            list.push(mut w.tables, take table)
+            list.push(mut w.limits, hi)
+        }
     }
+    list.truncate(mut w.tables, list.len(m.tables))
+    list.truncate(mut w.limits, list.len(m.tables))
+    list.clear(mut w.globals)
+    list.clear(mut w.datas)
+    list.clear(mut w.elems)
+    list.clear(mut w.stack)
+    list.clear(mut w.calls)
+    w.func = 0
+    w.pc = 0
+    w.base = 0
+    w.size = 0
+    w.used = 0
+    w.var = 0
+    w.stored = 0
+    w.reserve = 0
+    w.skip = false
+    w.tail = false
+    w.admit = 0
     let mut fixed: List[(bool, u64)] = list.new()
     for s in 0u64 .. list.len(m.sections) {
         let (id, from, to) = m.sections[s]
         let section = list.slice(raw, from, to)
         let mut at = 0u64
-        if id == 6 || id == 9 || id == 10 || id == 11 {
+        if id == 6 || id == 9 || (decode && id == 10) || id == 11 {
             let n = wasm_uint(section, mut at)?
             for i in 0u64 .. n {
                 if id == 6 {
@@ -74,8 +110,10 @@ fn wasm_machine(raw: Bytes, m: WasmModule, allowance: u64, mut d: Debit) -> Resu
                     let mutable = flag(section, mut at)?
                     let start = at
                     list.push(mut w.globals, wasm_const(section, mut at, ty, mut d)?)
-                    let single = if mutable { None } else { wasm_fixed(section, start, ty) }
-                    list.push(mut fixed, match single { Some(v) => (true, v), None => (false, 0u64) })
+                    if decode {
+                        let single = if mutable { None } else { wasm_fixed(section, start, ty) }
+                        list.push(mut fixed, match single { Some(v) => (true, v), None => (false, 0u64) })
+                    }
                 } else if id == 9 {
                     wasm_segment(section, mut at, mut w, mut d)?
                 } else if id == 10 {
@@ -89,7 +127,20 @@ fn wasm_machine(raw: Bytes, m: WasmModule, allowance: u64, mut d: Debit) -> Resu
             }
         }
     }
+    Ok(())
+}
+
+fn wasm_machine(raw: Bytes, m: WasmModule, allowance: u64, mut d: Debit) -> Result[WasmMachine, AdmissionError] {
+    let mut w = WasmMachine(types: clone(m.types), functions: clone(m.functions), imports: list.len(m.imports), bodies: list.new(),
+        memory: list.new(), pages: 0, maximum: 0, tables: list.new(), limits: list.new(), globals: list.new(), datas: list.new(),
+        elems: list.new(), stack: list.new(), calls: list.new(), func: 0, pc: 0, base: 0, size: 0, allowance: allowance, used: 0,
+        var: 0, stored: 0, reserve: 0, skip: false, tail: false, admit: 0)
+    wasm_init(mut w, raw, m, true, mut d)?
     Ok(take w)
+}
+
+fn wasm_reset(mut w: WasmMachine, raw: Bytes, m: WasmModule, mut d: Debit) -> Result[(), AdmissionError] {
+    wasm_init(mut w, raw, m, false, mut d)
 }
 
 fn wasm_segment(raw: Bytes, mut at: u64, mut w: WasmMachine, mut d: Debit) -> Result[(), AdmissionError] {
@@ -157,13 +208,23 @@ fn wasm_set_fuel(mut w: WasmMachine, n: u64) {
     w.var = w.stored
 }
 
-fn wasm_trap(mut w: WasmMachine, t: WasmTrap) -> WasmEvent {
+fn wasm_clear_call(mut w: WasmMachine) {
     list.clear(mut w.stack)
     list.clear(mut w.calls)
     w.used = 0
     w.skip = false
     w.tail = false
+    w.admit = 0
+}
+
+fn wasm_trap(mut w: WasmMachine, t: WasmTrap) -> WasmEvent {
+    wasm_clear_call(mut w)
     WasmTrapped(t)
+}
+
+fn wasm_host_memory(mut w: WasmMachine) -> WasmEvent {
+    wasm_clear_call(mut w)
+    WasmHostMemory
 }
 
 // out_of_gas: save, refuel from the reserve, then ask the host for a grant.
@@ -177,10 +238,7 @@ fn wasm_gas(mut w: WasmMachine) -> WasmEvent {
 }
 
 fn wasm_call(mut w: WasmMachine, func: u64, args: List[u64]) -> WasmEvent {
-    list.clear(mut w.stack)
-    list.clear(mut w.calls)
-    w.skip = false
-    w.tail = false
+    wasm_clear_call(mut w)
     w.var = w.stored
     if func < w.imports || func >= list.len(w.functions) { return wasm_trap(mut w, TrapSignature) }
     let frame = w.bodies[func-w.imports].frame
@@ -198,6 +256,11 @@ fn wasm_call(mut w: WasmMachine, func: u64, args: List[u64]) -> WasmEvent {
 fn wasm_grant(mut w: WasmMachine, fuel: u64) -> WasmEvent {
     if fuel == 0 { return wasm_trap(mut w, TrapFuel) }
     wasm_set_fuel(mut w, fuel)
+    wasm_run(mut w)
+}
+
+fn wasm_admit(mut w: WasmMachine, ok: bool) -> WasmEvent {
+    w.admit = if ok { 2 } else { 1 }
     wasm_run(mut w)
 }
 
@@ -390,31 +453,67 @@ fn wasm_bulk_op(mut w: WasmMachine, o: WasmOp, resumed: bool) -> Result[Option[W
         w.var = w.var+units
         if o.k == 1 && w.var >= 0 { return Ok(Some(wasm_gas(mut w))) }
     }
-    let _ = wasm_take(mut w)
+    let decided = w.admit
+    w.admit = 0
     if sub == 64 {
         let old = w.pages
-        let grown = n <= w.maximum-w.pages && match list.try_reserve(mut w.memory, n*65536) { Ok(()) => true, Error(_) => false }
-        if !grown {
+        if n > w.maximum-old {
+            let _ = wasm_take(mut w)
             list.push(mut w.stack, 0xffffffff)
-        } else {
-            list.fill(mut w.memory, n*65536, 0)
-            w.pages += n
-            list.push(mut w.stack, old)
+            return Ok(None)
         }
+        if n == 0 {
+            let _ = wasm_take(mut w)
+            list.push(mut w.stack, old)
+            return Ok(None)
+        }
+        if decided == 0 {
+            w.stored = w.var
+            w.skip = true
+            return Ok(Some(WasmAdmit(n*65536)))
+        }
+        let _ = wasm_take(mut w)
+        if decided == 1 {
+            list.push(mut w.stack, 0xffffffff)
+            return Ok(None)
+        }
+        let Ok(()) = list.try_reserve(mut w.memory, n*65536) else { return Ok(Some(wasm_host_memory(mut w))) }
+        list.fill(mut w.memory, n*65536, 0)
+        w.pages += n
+        list.push(mut w.stack, old)
         return Ok(None)
     }
     if sub == 15 {
-        let init = wasm_take(mut w)
         let old = list.len(w.tables[o.a])
-        let grown = n <= w.limits[o.a]-old && match list.try_reserve(mut w.tables[o.a], n) { Ok(()) => true, Error(_) => false }
-        if !grown {
+        if n > w.limits[o.a]-old {
+            let _ = wasm_take(mut w)
+            let _ = wasm_take(mut w)
             list.push(mut w.stack, 0xffffffff)
-        } else {
-            list.fill(mut w.tables[o.a], n, init)
-            list.push(mut w.stack, old)
+            return Ok(None)
         }
+        if n == 0 {
+            let _ = wasm_take(mut w)
+            let _ = wasm_take(mut w)
+            list.push(mut w.stack, old)
+            return Ok(None)
+        }
+        if decided == 0 {
+            w.stored = w.var
+            w.skip = true
+            return Ok(Some(WasmAdmit(int.saturating_mul(n, 8))))
+        }
+        let _ = wasm_take(mut w)
+        let init = wasm_take(mut w)
+        if decided == 1 {
+            list.push(mut w.stack, 0xffffffff)
+            return Ok(None)
+        }
+        let Ok(()) = list.try_reserve(mut w.tables[o.a], n) else { return Ok(Some(wasm_host_memory(mut w))) }
+        list.fill(mut w.tables[o.a], n, init)
+        list.push(mut w.stack, old)
         return Ok(None)
     }
+    let _ = wasm_take(mut w)
     let s = wasm_take(mut w)
     let dst = wasm_take(mut w)
     if sub == 8 {

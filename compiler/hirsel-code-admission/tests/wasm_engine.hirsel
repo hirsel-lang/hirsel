@@ -29,6 +29,8 @@ fn engine_shown(e: WasmEvent) -> String {
         WasmTrapped(t) => "trap \(engine_trap(t))",
         WasmCheckpoint(left) => "checkpoint \(left)",
         WasmCalled(f, args) => "called \(f) \(engine_values(args))",
+        WasmAdmit(n) => "admit \(n)",
+        WasmHostMemory => "host memory",
     }
 }
 
@@ -84,16 +86,265 @@ fn engine_constant_units() -> Result[(), String] {
     Ok(())
 }
 
-@test
-fn contained_engine(wasm_laws: Dir) -> Result[(), String] waits {
-    let mut raw: Bytes = list.new()
-    result.unwrap(std.file.read(wasm_laws, mut raw, "box.wasm"))
-    engine_laws(raw)
+fn engine_build(sections: List[(u8, Bytes)]) -> Bytes {
+    let mut out = b"\x00asm\x01\x00\x00\x00"
+    for s in sections {
+        let (id, data) = s
+        list.push(mut out, id)
+        wasm_leb(mut out, list.len(data))
+        list.append(mut out, data)
+    }
+    take out
 }
 
-fn engine_laws(raw: Bytes) -> Result[(), String] {
+fn engine_code(bodies: List[Bytes]) -> Bytes {
+    let mut out: Bytes = list.new()
+    wasm_leb(mut out, list.len(bodies))
+    for b in bodies {
+        wasm_leb(mut out, list.len(b))
+        list.append(mut out, b)
+    }
+    take out
+}
+
+fn engine_refuses_module(raw: Bytes, label: String) -> Result[(), String] {
+    let mut d = box_debit()
+    match wasm_module(raw, mut d) {
+        Ok(_) => Error("\(label): expected refusal"),
+        Error(_) => Ok(()),
+    }
+}
+
+fn engine_run_budget(mut w: WasmMachine, m: WasmModule, name: String, args: List[u64], fuel: u64,
+                     mut room: u64, mut admits: u64, mut last_admit: u64) -> Result[String, String] {
+    let Some((0, func)) = map.get(m.exports, name) else { return Error("\(name) is not exported") }
+    wasm_set_fuel(mut w, fuel)
+    let mut event = wasm_call(mut w, func, args)
+    loop {
+        if let WasmCheckpoint(left) = event {
+            event = wasm_grant(mut w, left)
+        } else if let WasmAdmit(n) = event {
+            admits += 1
+            last_admit = n
+            if n <= room {
+                room -= n
+                event = wasm_admit(mut w, true)
+            } else {
+                event = wasm_admit(mut w, false)
+            }
+        } else { break }
+    }
+    Ok(engine_shown(event))
+}
+
+fn engine_typed_select() -> Result[(), String] {
+    let all = 0xffffffffffffffffu64
+    // i32
+    let i32_mod = engine_build([
+        (1, b"\x01\x60\x01\x7f\x01\x7f"), (3, b"\x01\x00"), (7, b"\x01\x01f\x00\x00"),
+        (10, engine_code([b"\x00\x41\x0a\x41\x14\x20\x00\x1c\x01\x7f\x0b"])),
+    ])
+    let mut d = box_debit()
+    let m32 = match wasm_module(i32_mod, mut d) { Ok(m) => m, Error(_) => return Error("typed select i32 rejected") }
+    let mut w32 = match wasm_machine(i32_mod, m32, 1048576, mut d) { Ok(w) => w, Error(_) => return Error("typed select i32 instantiate") }
+    engine_law(mut w32, m32, "f", [1], 1000, "returned 0xa", 0, 0, 1000-4)?
+    engine_law(mut w32, m32, "f", [0], 1000, "returned 0x14", 0, 0, 1000-4)?
+    engine_law(mut w32, m32, "f", [7], 1000, "returned 0xa", 0, 0, 1000-4)?
+    // i64
+    let i64_mod = engine_build([
+        (1, b"\x01\x60\x03\x7e\x7e\x7f\x01\x7e"), (3, b"\x01\x00"), (7, b"\x01\x01f\x00\x00"),
+        (10, engine_code([b"\x00\x20\x00\x20\x01\x20\x02\x1c\x01\x7e\x0b"])),
+    ])
+    let m64 = match wasm_module(i64_mod, mut d) { Ok(m) => m, Error(_) => return Error("typed select i64 rejected") }
+    let mut w64 = match wasm_machine(i64_mod, m64, 1048576, mut d) { Ok(w) => w, Error(_) => return Error("typed select i64 instantiate") }
+    engine_law(mut w64, m64, "f", [0x1122334455667788, 0x99aabbccddeeff00, 1], 1000, "returned 0x1122334455667788", 0, 0, 1000-4)?
+    engine_law(mut w64, m64, "f", [0x1122334455667788, 0x99aabbccddeeff00, 0], 1000, "returned 0x99aabbccddeeff00", 0, 0, 1000-4)?
+    // f32 preserves non-canonical NaN bits
+    let f32_mod = engine_build([
+        (1, b"\x01\x60\x03\x7d\x7d\x7f\x01\x7d"), (3, b"\x01\x00"), (7, b"\x01\x01f\x00\x00"),
+        (10, engine_code([b"\x00\x20\x00\x20\x01\x20\x02\x1c\x01\x7d\x0b"])),
+    ])
+    let mf = match wasm_module(f32_mod, mut d) { Ok(m) => m, Error(_) => return Error("typed select f32 rejected") }
+    let mut wf = match wasm_machine(f32_mod, mf, 1048576, mut d) { Ok(w) => w, Error(_) => return Error("typed select f32 instantiate") }
+    engine_law(mut wf, mf, "f", [0x7fa00001, 0x7fb00002, 0], 1000, "returned 0x7fb00002", 0, 0, all)?
+    // v128
+    let v_mod = engine_build([
+        (1, b"\x01\x60\x01\x7f\x00"), (3, b"\x01\x00"), (5, b"\x01\x00\x01"), (7, b"\x01\x01f\x00\x00"),
+        (10, engine_code([b"\x00\x41\x20\x41\x00\xfd\x00\x00\x00\x41\x10\xfd\x00\x00\x00\x20\x00\x1c\x01\x7b\xfd\x0b\x00\x00\x0b"])),
+    ])
+    let mv = match wasm_module(v_mod, mut d) { Ok(m) => m, Error(_) => return Error("typed select v128 rejected") }
+    let mut wv = match wasm_machine(v_mod, mv, 1048576, mut d) { Ok(w) => w, Error(_) => return Error("typed select v128 instantiate") }
+    list.set_word_le(mut wv.memory, 0, 0x0102030405060708u64)
+    list.set_word_le(mut wv.memory, 8, 0x1112131415161718u64)
+    list.set_word_le(mut wv.memory, 16, 0xa1a2a3a4a5a6a7a8u64)
+    list.set_word_le(mut wv.memory, 24, 0xb1b2b3b4b5b6b7b8u64)
+    engine_law(mut wv, mv, "f", [1], 1000, "returned ", 0, 0, all)?
+    let lo1: u64 = list.word_le(wv.memory, 32)
+    let hi1: u64 = list.word_le(wv.memory, 40)
+    if lo1 != 0x0102030405060708 || hi1 != 0x1112131415161718 { return Error("typed select v128 true branch") }
+    engine_law(mut wv, mv, "f", [0], 1000, "returned ", 0, 0, all)?
+    let lo0: u64 = list.word_le(wv.memory, 32)
+    let hi0: u64 = list.word_le(wv.memory, 40)
+    if lo0 != 0xa1a2a3a4a5a6a7a8 || hi0 != 0xb1b2b3b4b5b6b7b8 { return Error("typed select v128 false branch") }
+    // funcref
+    let ref_mod = engine_build([
+        (1, b"\x01\x60\x01\x7f\x01\x7f"), (3, b"\x01\x00"), (4, b"\x01\x70\x00\x02"),
+        (7, b"\x01\x01f\x00\x00"), (9, b"\x01\x00\x41\x01\x0b\x01\x00"),
+        (10, engine_code([b"\x00\x41\x00\x25\x00\x41\x01\x25\x00\x20\x00\x1c\x01\x70\xd1\x0b"])),
+    ])
+    let mr = match wasm_module(ref_mod, mut d) { Ok(m) => m, Error(_) => return Error("typed select funcref rejected") }
+    let mut wr = match wasm_machine(ref_mod, mr, 1048576, mut d) { Ok(w) => w, Error(_) => return Error("typed select funcref instantiate") }
+    engine_law(mut wr, mr, "f", [1], 1000, "returned 0x1", 0, 0, all)?
+    engine_law(mut wr, mr, "f", [0], 1000, "returned 0x0", 0, 0, all)?
+    // polymorphic stack after unreachable
+    let poly_ok = engine_build([(1, b"\x01\x60\x00\x01\x7e"), (3, b"\x01\x00"), (10, engine_code([b"\x00\x00\x1c\x01\x7e\x0b"]))])
+    if let Error(_) = wasm_module(poly_ok, mut d) { return Error("typed select polymorphic rejected") }
+    // refusals: arity 0, arity 2, externref, type mismatch, polymorphic mismatch
+    engine_refuses_module(engine_build([(1, b"\x01\x60\x00\x00"), (3, b"\x01\x00"), (10, engine_code([b"\x00\x41\x01\x41\x02\x41\x01\x1c\x00\x0b"]))]), "select arity 0")?
+    engine_refuses_module(engine_build([(1, b"\x01\x60\x00\x02\x7f\x7f"), (3, b"\x01\x00"), (10, engine_code([b"\x00\x41\x01\x41\x02\x41\x01\x1c\x02\x7f\x7f\x0b"]))]), "select arity 2")?
+    engine_refuses_module(engine_build([(1, b"\x01\x60\x00\x00"), (3, b"\x01\x00"), (10, engine_code([b"\x00\x00\x1c\x01\x6f\x1a\x0b"]))]), "select externref")?
+    engine_refuses_module(engine_build([(1, b"\x01\x60\x03\x7f\x7e\x7f\x01\x7f"), (3, b"\x01\x00"), (10, engine_code([b"\x00\x20\x00\x20\x01\x20\x02\x1c\x01\x7f\x0b"]))]), "select mismatch")?
+    engine_refuses_module(engine_build([(1, b"\x01\x60\x00\x01\x7e"), (3, b"\x01\x00"), (10, engine_code([b"\x00\x00\x41\x01\x41\x02\x1c\x01\x7e\x0b"]))]), "select poly mismatch")?
+    Ok(())
+}
+
+fn engine_grow_child(take raw: Bytes) -> u64 {
+    let mut d = box_debit()
+    let Ok(m) = wasm_module(raw, mut d) else { return 100 }
+    let init = wasm_initial_bytes(m)
+    let mut held: List[Bytes] = list.with_capacity(4)
+    let mut tok0: Bytes = list.new()
+    if let Error(_) = list.try_reserve(mut tok0, init) { return 101 }
+    list.push(mut held, take tok0)
+    let Ok(take w0) = wasm_machine(raw, m, 1048576, mut d) else { return 102 }
+    let mut w = take w0
+    let Some((0, grow)) = map.get(m.exports, "hwl_grow") else { return 103 }
+    wasm_set_fuel(mut w, 1000000)
+    let mut ev = wasm_call(mut w, grow, [16])
+    loop {
+        if let WasmCheckpoint(left) = ev { ev = wasm_grant(mut w, left) }
+        else if let WasmAdmit(n) = ev {
+            let mut tok: Bytes = list.new()
+            let ok = match list.try_reserve(mut tok, n) { Ok(()) => true, Error(_) => false }
+            if ok { list.push(mut held, take tok) }
+            ev = wasm_admit(mut w, ok)
+        } else { break }
+    }
+    match ev { WasmReturned(vs) => if list.len(vs) == 1 { vs[0] } else { 104 }, _ => 105 }
+}
+
+fn engine_bytes(raw: Bytes, m: WasmModule, tasks: Tasks) -> Result[(), String] waits {
+    // FW10: initial charge is 2 pages + 4 table slots = 131,104 bytes.
+    let init = wasm_initial_bytes(m)
+    if init != 131104 { return Error("initial bytes \(init), expected 131104") }
+    let short = bound bytes 131103 {
+        let mut tok: Bytes = list.new()
+        result.is_err(list.try_reserve(mut tok, init))
+    }
+    let Ok(true) = short else { return Error("131103 admitted 131104") }
+    let exact = bound bytes 131104 {
+        let mut tok: Bytes = list.new()
+        result.is_ok(list.try_reserve(mut tok, init))
+    }
+    let Ok(true) = exact else { return Error("131104 refused 131104") }
+    let mut d = box_debit()
+    let mut w = match wasm_machine(raw, m, 1048576, mut d) { Ok(w) => w, Error(_) => return Error("fw10 instantiate") }
+    let mut room = 1048576u64
+    let mut admits = 0u64
+    let mut last = 0u64
+    if engine_run_budget(mut w, m, "hwl_grow", [32], 1000000, mut room, mut admits, mut last)? != "returned 0xffffffff" || admits != 1 || last != 2097152 {
+        return Error("FW10 grow(32) failed")
+    }
+    if engine_run_budget(mut w, m, "hwl_grow", [1], 1000000, mut room, mut admits, mut last)? != "returned 0x2" || admits != 2 || last != 65536 || room != 1048576-65536 {
+        return Error("FW10 grow(1) failed")
+    }
+    // Past declared maximum (65536 pages) returns -1 with no admission event.
+    if engine_run_budget(mut w, m, "hwl_grow", [65535], 1000000, mut room, mut admits, mut last)? != "returned 0xffffffff" || admits != 2 {
+        return Error("FW10 grow past max asked for admission")
+    }
+    // table.grow admission: min 1, max 10, memory min 1 max 2, mutable global 42, passive data 0x5a.
+    let mut ex: Bytes = b"\x03"
+    list.append(mut ex, b"\x02tg\x00\x00")
+    list.append(mut ex, b"\x03mut\x00\x01")
+    list.append(mut ex, b"\x03chk\x00\x02")
+    let t_mod = engine_build([
+        (1, b"\x03\x60\x01\x7f\x01\x7f\x60\x00\x00\x60\x00\x01\x7f"),
+        (3, b"\x03\x00\x01\x02"),
+        (4, b"\x01\x70\x01\x01\x0a"),
+        (5, b"\x01\x01\x01\x02"),
+        (6, b"\x01\x7f\x01\x41\x2a\x0b"),
+        (7, take ex),
+        (9, b"\x01\x00\x41\x00\x0b\x01\x00"),
+        (12, b"\x01"),
+        (10, engine_code([
+            b"\x00\xd0\x70\x20\x00\xfc\x0f\x00\x0b",
+            b"\x00\x41\xe3\x00\x24\x00\x41\x00\xd0\x70\x26\x00\xfc\x09\x00\x0b",
+            b"\x00\x41\x00\x41\x00\x41\x01\xfc\x08\x00\x00\x41\x00\x2d\x00\x00\x23\x00\x6a\x41\x00\x25\x00\xd1\x41\x64\x6c\x6b\x0b",
+        ])),
+        (11, b"\x01\x01\x01\x5a"),
+    ])
+    let mt = match wasm_module(t_mod, mut d) { Ok(m) => m, Error(_) => return Error("table reset module decode") }
+    if wasm_initial_bytes(mt) != 65544 { return Error("table module initial bytes") }
+    let mut wt = match wasm_machine(t_mod, mt, 1048576, mut d) { Ok(w) => w, Error(_) => return Error("table reset module instantiate") }
+    let mut troom = 32u64
+    let mut tad = 0u64
+    let mut tlast = 0u64
+    if engine_run_budget(mut wt, mt, "tg", [0], 1000, mut troom, mut tad, mut tlast)? != "returned 0x1" || tad != 0 { return Error("table.grow(0)") }
+    if engine_run_budget(mut wt, mt, "tg", [10], 1000, mut troom, mut tad, mut tlast)? != "returned 0xffffffff" || tad != 0 { return Error("table.grow past max") }
+    if engine_run_budget(mut wt, mt, "tg", [5], 1000, mut troom, mut tad, mut tlast)? != "returned 0xffffffff" || tad != 1 || tlast != 40 { return Error("table.grow refused") }
+    // Refused table.grow(5) still charged 3 ops + 5 elements = 8 fuel.
+    if wasm_fuel(wt) != 1000-8 { return Error("refused table.grow fuel \(wasm_fuel(wt))") }
+    troom = 40
+    if engine_run_budget(mut wt, mt, "tg", [5], 1000, mut troom, mut tad, mut tlast)? != "returned 0x1" || tad != 2 || troom != 0 { return Error("table.grow granted") }
+    if engine_run_budget(mut wt, mt, "mut", list.new(), 1000, mut troom, mut tad, mut tlast)? != "returned " { return Error("table mutate") }
+    if let Error(_) = wasm_reset(mut wt, t_mod, mt, mut d) { return Error("table reset") }
+    if list.len(wt.tables[0]) != 1 || list.capacity(wt.tables[0]) < 6 { return Error("table slot not reused or reset") }
+    if engine_run_budget(mut wt, mt, "chk", list.new(), 1000, mut troom, mut tad, mut tlast)? != "returned 0x84" { return Error("reset global/table/passive data") }
+    // FW31: reuse box.wasm slot after 16-page grow and dirty fill under exact 196,640 bytes.
+    let mut dirty = match wasm_machine(raw, m, 1048576, mut d) { Ok(w) => w, Error(_) => return Error("fw31 instantiate") }
+    let mut droom = 4194304u64
+    let mut dad = 0u64
+    let mut dlast = 0u64
+    if engine_run_budget(mut dirty, m, "hwl_count", list.new(), 1000000, mut droom, mut dad, mut dlast)? != "returned 0x1" { return Error("fw31 dirty count") }
+    if engine_run_budget(mut dirty, m, "hwl_grow", [16], 1000000, mut droom, mut dad, mut dlast)? != "returned 0x2" { return Error("fw31 dirty grow") }
+    if engine_run_budget(mut dirty, m, "hwl_fill_mem", [1114112], 10000000, mut droom, mut dad, mut dlast)? != "returned 0xab" { return Error("fw31 dirty fill") }
+    let cap_before = list.capacity(dirty.memory)
+    if let Error(_) = wasm_reset(mut dirty, raw, m, mut d) { return Error("fw31 reset") }
+    if list.capacity(dirty.memory) < cap_before || list.len(dirty.memory) != 131072 { return Error("fw31 slot not reused at initial len") }
+    let mut croom = 196640u64
+    if init > croom { return Error("fw31 initial") }
+    croom -= init
+    let mut cad = 0u64
+    let mut clast = 0u64
+    if engine_run_budget(mut dirty, m, "hwl_count", list.new(), 1000000, mut croom, mut cad, mut clast)? != "returned 0x1" { return Error("fw31 clean count") }
+    if engine_run_budget(mut dirty, m, "hwl_fill_mem", [0], 1000000, mut croom, mut cad, mut clast)? != "returned 0x0" { return Error("fw31 clean byte") }
+    if engine_run_budget(mut dirty, m, "hwl_grow", [0], 1000000, mut croom, mut cad, mut clast)? != "returned 0x2" || cad != 0 { return Error("fw31 clean pages") }
+    // Pages past initial size are closed even though capacity holds 18 pages.
+    if engine_run_budget(mut dirty, m, "hwl_fill_mem", [65537], 1000000, mut croom, mut cad, mut clast)? != "trap memory" { return Error("fw31 open page leak") }
+    if engine_run_budget(mut dirty, m, "hwl_grow", [1], 1000000, mut croom, mut cad, mut clast)? != "returned 0x2" || cad != 1 || croom != 0 { return Error("fw31 clean grow 1") }
+    if engine_run_budget(mut dirty, m, "hwl_grow", [1], 1000000, mut croom, mut cad, mut clast)? != "returned 0xffffffff" || cad != 2 { return Error("fw31 clean grow 2") }
+    // FW10 task-exit refund: child grows 16 pages and exits; parent re-admits its budget.
+    let refunded = bound bytes 8388608 {
+        let child = task.spawn(tasks, bytes 6291456, clone(raw), engine_grow_child)
+        let old = result.unwrap(task.join(take child))
+        old == 2 && result.is_ok(bound bytes 8323072 { true })
+    }
+    let Ok(true) = refunded else { return Error("FW10 task-exit refund") }
+    Ok(())
+}
+
+@test
+fn contained_engine(wasm_laws: Dir, tasks: Tasks) -> Result[(), String] waits {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.file.read(wasm_laws, mut raw, "box.wasm"))
+    engine_laws(raw, tasks)
+}
+
+fn engine_laws(raw: Bytes, tasks: Tasks) -> Result[(), String] waits {
+    engine_typed_select()?
     let mut decoding = box_debit()
     let m = match wasm_module(raw, mut decoding) { Ok(m) => m, Error(_) => return Error("box.wasm does not decode") }
+    engine_bytes(raw, m, tasks)?
     let mut building = box_debit()
     let mut w = match wasm_machine(raw, m, 1048576, mut building) { Ok(w) => w, Error(_) => return Error("box.wasm does not instantiate") }
     let all = 0xffffffffffffffffu64
