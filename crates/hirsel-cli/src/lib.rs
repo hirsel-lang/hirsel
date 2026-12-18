@@ -112,6 +112,8 @@ pub(crate) fn installed_helper(
     match hirsel_distribution::startup::generation_helper(&installed.root, name) {
         Ok(Some(helper)) => {
             let (path, file) = helper.into_parts();
+            let file =
+                crate::launcher::above_launch_slots(std::os::fd::AsRawFd::as_raw_fd(&file))?.into();
             Ok(InstalledHelper {
                 path,
                 file: Some(file),

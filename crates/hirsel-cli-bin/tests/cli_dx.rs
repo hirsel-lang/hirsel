@@ -314,8 +314,8 @@ fn terminal_diagnostics_resolve_the_served_request_file() {
             if line.starts_with("hirsel dev:")
                 && line != "hirsel dev: Building the first release...\n"
             {
-                let stop = command(&["dev", "stop", "app"], None).output().unwrap();
-                if !stop.status.success() {
+                // SAFETY: `dev` has not been waited on yet, so its pid is still owned here.
+                if unsafe { libc::kill(dev.id() as libc::pid_t, libc::SIGTERM) } != 0 {
                     dev.kill().unwrap();
                 }
                 break;

@@ -57,14 +57,6 @@ pub fn at_socket<T: Send>(
 }
 
 pub fn query(socket: &Path, request: &[u8]) -> Result<Option<Value>, Failure> {
-    query_waiting(socket, request, Some(IO_WAIT))
-}
-
-pub fn query_waiting(
-    socket: &Path,
-    request: &[u8],
-    read_wait: Option<Duration>,
-) -> Result<Option<Value>, Failure> {
     let mut stream = match at_socket(socket, |p| UnixStream::connect(p)) {
         Ok(stream) => stream,
         Err(e)
@@ -81,7 +73,8 @@ pub fn query_waiting(
     {
         return Err(Failure::input("dev", "dev socket has a different peer UID"));
     }
-    hirsel_host_tools::socket_option(stream.set_read_timeout(read_wait)).map_err(Failure::io)?;
+    hirsel_host_tools::socket_option(stream.set_read_timeout(Some(IO_WAIT)))
+        .map_err(Failure::io)?;
     hirsel_host_tools::socket_option(stream.set_write_timeout(Some(IO_WAIT)))
         .map_err(Failure::io)?;
     let exchange = || -> io::Result<Vec<u8>> {
