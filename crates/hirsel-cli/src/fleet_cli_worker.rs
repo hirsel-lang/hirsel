@@ -185,9 +185,17 @@ fn dev(invocation: Request<FleetOption>) -> Result<Outcome, Error> {
     let installed = toolchain::require_installation(&compiler_executable()?, "fleet dev", "")?;
     let helper = toolchain::installed_input(installed.libexec("fleet_dev"), "fleet dev")?;
     let state = dev_state(plan.state)?;
-    std::fs::create_dir_all(&state)?;
-    let canonical = state.canonicalize()?;
-    std::env::set_current_dir(&state)?;
+    // Only start creates STATE; the other commands find a missing one stopped.
+    let _empty = if plan.arguments[0] == "start" || state.is_dir() {
+        std::fs::create_dir_all(&state)?;
+        std::env::set_current_dir(&state)?;
+        None
+    } else {
+        let empty = tempfile::tempdir()?;
+        std::env::set_current_dir(empty.path())?;
+        Some(empty)
+    };
+    let canonical = state.canonicalize().unwrap_or_else(|_| state.clone());
     let status = plan.arguments[0] == "status";
     let mut argv: Vec<std::ffi::OsString> = vec![helper.clone().into_os_string()];
     argv.extend(plan.arguments.into_iter().map(Into::into));
