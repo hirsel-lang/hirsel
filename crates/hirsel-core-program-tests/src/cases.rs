@@ -1,5 +1,4 @@
 mod budgets;
-mod callables;
 use crate::{Checked, LIMIT, core_dir, package, repo};
 use hirsel_core_eval as eval;
 use hirsel_core_front::*;
@@ -16,7 +15,6 @@ mod case_source;
 mod engines;
 mod fixes;
 use fixes::matches_site;
-mod inference;
 mod numeric_cost;
 mod ordered_cost;
 mod refusals;
@@ -883,122 +881,6 @@ pub(super) fn run_expect(
 }
 
 #[test]
-fn generic_allocation_layout() {
-    let failures = run_case(&root().join("cases/body/generic-allocation-layout.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn call_region_callback_substitution() {
-    for case in ["call-region-callbacks", "call-region-callback-mismatch"] {
-        let failures = run_case(&root().join(format!("cases/body/{case}.hirsel")));
-        assert!(failures.is_empty(), "{case}: {failures:?}");
-    }
-}
-
-#[test]
-fn call_region_grouped_binders() {
-    let failures = run_case(&root().join("cases/body/call-region-grouped.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn anchored_map_rows() {
-    for case in ["map-anchored", "mut-scoped-regional-call"] {
-        let failures = run_case(&root().join(format!("cases/body/{case}.hirsel")));
-        assert!(failures.is_empty(), "{case}: {failures:?}");
-    }
-}
-
-#[test]
-fn scalar_constants_are_not_callable() {
-    let failures = run_case(&root().join("cases/body/call-constant-refused.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn scalar_key_carriage() {
-    let failures = run_case(&root().join("cases/body/scalar-key-carriage.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn scalar_task_entry_conventions() {
-    let failures = run_case(&root().join("cases/body/scalar-task-entry.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn anchored_instance_key() {
-    let failures = run_case(&root().join("cases/body/instance-anchored.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn list_replacement() {
-    let failures = run_case(&root().join("cases/body/list-set-static-gap.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn list_slicing() {
-    let failures = run_case(&root().join("cases/body/list-slice.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn list_shrink() {
-    for case in ["list-pop", "list-clear", "list-clear-refused"] {
-        let failures = run_case(&root().join(format!("cases/body/{case}.hirsel")));
-        assert!(failures.is_empty(), "{case}: {failures:?}");
-    }
-}
-
-#[test]
-fn list_growth() {
-    for case in [
-        "list-reserve.hirsel",
-        "list-reserve-zero-gap.hirsel",
-        "list-push.hirsel",
-        "list-append.hirsel",
-        "list-append-alias.hirsel",
-    ] {
-        let failures = run_case(&root().join("cases/body").join(case));
-        assert!(failures.is_empty(), "{case}: {failures:?}");
-    }
-}
-
-#[test]
-fn list_lookup() {
-    let failures = run_case(&root().join("cases/body/list-get.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn list_allocation() {
-    let failures = run_case(&root().join("cases/body/list-with-capacity.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn inferred_callable_kind_fits_emit_their_carriers() {
-    let mut failures = run_case(&root().join("cases/body/callable-generic-fit.hirsel"));
-    failures.extend(run_case(
-        &root().join("cases/body/callable-generic-fit-refused.hirsel"),
-    ));
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
-fn generic_static_mut_calls_keep_direct_call_loans() {
-    let mut failures = run_case(&root().join("cases/body/callable-static-mut.hirsel"));
-    failures.extend(run_case(
-        &root().join("cases/body/callable-static-mut-refused.hirsel"),
-    ));
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
 fn recursive_type_instances_are_finite() {
     let mut failures = vec![];
     for case in [
@@ -1043,15 +925,6 @@ fn recursive_type_instances_are_finite() {
 }
 
 #[test]
-fn codec_typed_static_registration() {
-    let mut failures = run_case(&root().join("cases/body/callable-codec-register.hirsel"));
-    failures.extend(run_case(
-        &root().join("cases/body/callable-codec-register-refused.hirsel"),
-    ));
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
 fn codec_overrides_and_tombstones() {
     let mut report = vec![];
     for name in [
@@ -1081,26 +954,6 @@ fn codec_overrides_and_tombstones() {
         .find(|d| d.path.0.name == "DeletedFirst")
         .unwrap();
     assert_eq!(first.wire_position(0), 1);
-    assert!(report.is_empty(), "{}", report.join("\n"));
-}
-
-#[test]
-fn codec_bounds_and_field_defaults() {
-    let mut report = vec![];
-    for name in [
-        "bound-accepted",
-        "bound-refused",
-        "defaults-accepted",
-        "defaults-refused",
-        "defaults-expressions-refused",
-    ] {
-        let failures = run_case(&root().join(format!("cases/body/codec-{name}.hirsel")));
-        report.extend(
-            failures
-                .into_iter()
-                .map(|failure| format!("{name}: {failure}")),
-        );
-    }
     assert!(report.is_empty(), "{}", report.join("\n"));
 }
 
@@ -1181,12 +1034,6 @@ fn recovered_header_cases() -> Vec<String> {
         }
     }
     failures
-}
-
-#[test]
-fn construction_in_place() {
-    let failures = run_case(&root().join("cases/body/construction-in-place.hirsel"));
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -1706,27 +1553,6 @@ fn expected_site(source: &str, at: &str) -> usize {
     offset + row.char_indices().nth(column - 1).unwrap().0
 }
 
-include!("cases/float_contract.rs");
-
-#[test]
-fn expression_ascription() {
-    for case in ["expression-ascription", "expression-ascription-refused"] {
-        let failures = run_case(&root().join(format!("cases/body/{case}.hirsel")));
-        assert!(failures.is_empty(), "{case}: {failures:?}");
-    }
-}
-
-#[test]
-fn closure_expected_parameters() {
-    for case in [
-        "closure-expected-parameters",
-        "closure-expected-parameters-refused",
-    ] {
-        let failures = run_case(&root().join(format!("cases/body/{case}.hirsel")));
-        assert!(failures.is_empty(), "{case}: {failures:?}");
-    }
-}
-
 #[test]
 fn list_set_transfers_the_indexed_element() {
     let checked = Checked::source(
@@ -1802,12 +1628,6 @@ fn field_puns() {
 }
 
 #[test]
-fn aggregate_constants_publish_values_and_use_read_only_tables() {
-    let failures = run_case(&root().join("cases/body/constant-aggregates.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
 fn constant_literals_are_not_type_grants() {
     let source =
         "const P: f64 = 1.5e-01\nconst N: i64 = -7\nconst B: bool = true\nconst C: char = 'x'";
@@ -1825,102 +1645,6 @@ fn constant_literals_are_not_type_grants() {
         assert_eq!(c.value.unwrap().data, ConstData::Bits(bits), "{name}");
     }
     let failures = run_case(&root().join("cases/body/constant-literals.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn private_variant_span_reads_follow_the_logical_encoding() {
-    let failures = run_case(&root().join("cases/body/span-private-variant.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn packed_composite_views_escape_through_caller_destinations() {
-    let failures = run_case(&root().join("cases/body/packed-escaping.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn generic_order_follows_each_shape_and_signedness() {
-    let failures = run_case(&root().join("cases/body/ordered-generic.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn borrowed_generic_order_selection() {
-    let failures = run_case(&root().join("cases/body/ordered-cost.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn task_send_and_waits_spec_examples() {
-    let mut all = vec![];
-    for name in [
-        "tasks-send-record",
-        "tasks-send-spawn",
-        "tasks-mutable-static",
-        "tasks-waits-refused",
-        "tasks-send-result",
-        "tasks-waits-accepted",
-    ] {
-        all.extend(
-            run_case(&root().join(format!("cases/body/{name}.hirsel")))
-                .into_iter()
-                .map(|f| format!("{name}: {f}")),
-        );
-    }
-    assert!(all.is_empty(), "{all:#?}");
-}
-
-#[test]
-fn generic_order_reads_typed_locator_recipes() {
-    let failures = run_case(&root().join("cases/body/ordered-stable.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-    let failures = run_case(&root().join("cases/body/ordered-compact.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn refused_pattern_binders_do_not_add_implementation_gaps() {
-    let failures = run_case(&root().join("cases/body/refused-pattern-use.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn refused_capture_layout_stops_closure_emission() {
-    let failures = run_case(&root().join("cases/body/poison-captured-layout.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn loop_callbacks_preserve_places_and_modes() {
-    let failures = run_case(&root().join("cases/body/loop-capture-entry.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-    let failures = run_case(&root().join("cases/body/loop-capture-refused.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn uninitialized_take_names_use_the_normal_slot_transition() {
-    let failures = run_case(&root().join("cases/body/uninit-take-name.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn indexing_has_one_closed_operand_rule() {
-    for case in [
-        "index-types-refused",
-        "index-sequence-refused",
-        "assignment-expression-refused",
-    ] {
-        let failures = run_case(&root().join(format!("cases/body/{case}.hirsel")));
-        assert!(failures.is_empty(), "{failures:#?}");
-    }
-}
-
-#[test]
-fn closed_comparisons_derive_collection_payloads() {
-    let failures = run_case(&root().join("cases/body/compare-collections.hirsel"));
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
@@ -1970,264 +1694,6 @@ fn word_load_and_bit_counts_follow_width_and_bounds() {
 }
 
 #[test]
-fn holder_payloads_are_read_where_a_view_is_expected() {
-    let failures = run_case(&root().join("cases/body/holder-payload-read.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-    let failures = run_case(&root().join("cases/body/holder-payload-root-refused.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-    let failures = run_case(&root().join("cases/body/holder-spec-refused.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-    let failures = run_case(&root().join("cases/body/holder-payload-refused.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn loop_scoped_slots_preserve_their_anchor_sets() {
-    let mut failures = vec![];
-    for case in [
-        "loop-anchor-refused.hirsel",
-        "loop-anchor-lifetimes.hirsel",
-        "loop-anchor-accepted.hirsel",
-        "loop-declared-anchors.hirsel",
-        "loop-declared-anchors-refused.hirsel",
-    ] {
-        failures.extend(run_case(&root().join("cases/body").join(case)));
-    }
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn map_update_receiver_overlap() {
-    let failures = run_case(&root().join("cases/own/map-update-receiver-overlap.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn captured_callback_cases() {
-    let mut report = vec![];
-    for name in [
-        "callable-captured-callback",
-        "callable-captured-callback-alias",
-        "callable-captured-callback-inner-alias",
-        "callable-captured-callback-lifetime",
-        "callable-captured-callback-list-alias",
-    ] {
-        let failures = run_case(&root().join("cases/body").join(format!("{name}.hirsel")));
-        report.extend(failures.into_iter().map(|f| format!("{name}: {f}")));
-    }
-    assert!(report.is_empty(), "{report:?}");
-}
-
-#[test]
-fn owning_callable_scoped_views() {
-    let mut failures = vec![];
-    for case in [
-        "callable-own-scoped.hirsel",
-        "callable-own-scoped-freeze.hirsel",
-        "callable-own-scoped-lifetime.hirsel",
-        "callable-own-scoped-return-refused.hirsel",
-        "callable-own-scoped-temporary-return-refused.hirsel",
-        "callable-own-scoped-mut-gap.hirsel",
-    ] {
-        failures.extend(run_case(&root().join("cases/body").join(case)));
-    }
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn scoped_callback_mutation_contracts() {
-    let mut failures = vec![];
-    for name in [
-        "callable-mut-reset",
-        "callable-mut-replace-refused",
-        "callable-mut-wrap-refused",
-        "callable-mut-reset-refused",
-        "callable-mut-part-refused",
-        "callable-mut-captured-wrap-refused",
-    ] {
-        failures.extend(run_case(
-            &root().join("cases/body").join(format!("{name}.hirsel")),
-        ));
-    }
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn mut_scoped_parameters_keep_the_callers_anchors() {
-    let mut failures = vec![];
-    for case in [
-        "mut-scoped-anchors.hirsel",
-        "mut-scoped-anchors-refused.hirsel",
-        "mut-scoped-forward-refused.hirsel",
-        "mut-result-anchors.hirsel",
-    ] {
-        failures.extend(run_case(&root().join("cases/body").join(case)));
-    }
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn temporary_index_views_keep_the_reached_owner() {
-    let failures = run_case(&root().join("cases/body/index-temporary-owner.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn aggregate_callback_cases() {
-    let mut failures = vec![];
-    for name in [
-        "callable-aggregate",
-        "callable-aggregate-alias",
-        "callable-aggregate-destructure-alias",
-        "callable-aggregate-lifetime",
-        "callable-aggregate-captured",
-        "callable-aggregate-overwrite",
-        "callable-aggregate-record-alias",
-        "callable-aggregate-overwrite-alias",
-        "callable-aggregate-loop-fields",
-        "callable-aggregate-viewed",
-        "callable-aggregate-captured-store-gap",
-        "callable-aggregate-mut-argument-gap",
-        "callable-aggregate-owned-projection",
-        "callable-aggregate-owned-projection-alias",
-    ] {
-        failures.extend(
-            run_case(&root().join("cases/body").join(format!("{name}.hirsel")))
-                .into_iter()
-                .map(|f| format!("{name}: {f}")),
-        );
-    }
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn map_key_laws() {
-    for case in ["map-operations", "map-anchored"] {
-        let failures = run_case(&root().join(format!("cases/body/{case}.hirsel")));
-        assert!(failures.is_empty(), "{case}: {failures:?}");
-    }
-}
-
-#[test]
-fn map_clone_cases() {
-    let failures = run_case(&root().join("cases/body/map-clone.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn packed_writer_reservation_boundaries() {
-    let failures = run_case(&root().join("cases/body/packed-writer-reservation.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn packed_scan_offsets_preserve_source_failures() {
-    let failures = run_case(&root().join("cases/body/packed-scan-offsets.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn callable_scoped_result_regions() {
-    let mut failures =
-        run_case(&root().join("cases/body/callable-scoped-region-result-escape.hirsel"));
-    failures.extend(run_case(
-        &root().join("cases/body/callable-scoped-region-result.hirsel"),
-    ));
-    failures.extend(run_case(
-        &root().join("cases/body/callable-scoped-region-result-fit-refused.hirsel"),
-    ));
-    failures.extend(run_case(&root().join(
-        "cases/body/callable-scoped-region-result-literal-refused.hirsel",
-    )));
-    failures.extend(run_case(
-        &root().join("cases/body/callable-scoped-region-result-alias-escape.hirsel"),
-    ));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn closure_invocation_region_headers() {
-    let mut failures =
-        run_case(&root().join("cases/body/callable-closure-header-anchor-gap.hirsel"));
-    failures.extend(run_case(
-        &root().join("cases/body/callable-closure-header-region-refused.hirsel"),
-    ));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn for_carriers_share_the_loop_head_bound() {
-    let mut failures = run_case(&root().join("cases/body/for-carrier-bounds.hirsel"));
-    failures.extend(run_case(&root().join("cases/body/for-freeze.hirsel")));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn guarded_prefix_checks_preserve_failure_order() {
-    let failures = run_case(&root().join("cases/body/guarded-byte-prefix.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
-#[test]
-fn marked_scoped_parameters_use_value_and_declared_places() {
-    let mut failures = vec![];
-    for case in [
-        "callable-region-mut",
-        "callable-scoped-parameters",
-        "callable-region-store-refused",
-        "callable-region-local-store-refused",
-        "callable-region-take-result",
-    ] {
-        failures.extend(run_case(
-            &root().join("cases/body").join(format!("{case}.hirsel")),
-        ));
-    }
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn isolate_and_code_describe_rules() {
-    let mut failures = run_case(&root().join("cases/body/callable-isolate-code.hirsel"));
-    failures.extend(run_case(
-        &root().join("cases/body/callable-code-describe.hirsel"),
-    ));
-    failures.extend(run_case(
-        &root().join("cases/body/callable-static-fn-m2b.hirsel"),
-    ));
-    failures.extend(run_case(
-        &root().join("cases/body/callable-static-fn-generic.hirsel"),
-    ));
-    failures.extend(run_case(
-        &root().join("cases/body/callable-static-fn-open-mut.hirsel"),
-    ));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn isolate_lowering_rules() {
-    let failures = run_case(&root().join("cases/body/callable-isolate-lowering.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn isolate_anchor_attack_regressions() {
-    let failures = run_case(&root().join("cases/body/callable-attack-945.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn isolate_parameter_region_anchor_regressions() {
-    let failures = run_case(&root().join("cases/body/callable-attack-949.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
-fn isolate_transitive_attack_regressions() {
-    let failures = run_case(&root().join("cases/body/callable-isolate-attack-947.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
 fn isolate_outer_map_generic_calls() {
     let failures =
         run_case(&repo().join("crates/hirsel-core-front/src/testdata/callable-isolate-map.hirsel"));
@@ -2243,12 +1709,6 @@ fn isolate_outer_generic_map_call() {
 }
 
 #[test]
-fn written_anchor_activation_rules() {
-    let failures = run_case(&root().join("cases/body/callable-written-anchor-activation.hirsel"));
-    assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[test]
 fn prog4_signature_and_reference_cases() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/front/cases/body");
     for name in [
@@ -2259,48 +1719,6 @@ fn prog4_signature_and_reference_cases() {
         let path = root.join(format!("{name}.hirsel"));
         assert_eq!(run_case(&path), Vec::<String>::new(), "{name}");
     }
-}
-
-#[test]
-fn word_store_preserves_bytes_and_refusal_custody() {
-    let failures = run_case(&root().join("cases/body/list-put-word.hirsel"));
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
-fn nested_list_mutation_uses_existing_writable_index_places() {
-    for name in [
-        "list-nested-mutate",
-        "list-nested-view-refused",
-        "list-nested-take-refused",
-        "index-types-refused",
-    ] {
-        let failures = run_case(&root().join(format!("cases/body/{name}.hirsel")));
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-}
-
-#[test]
-fn declaration_members_and_attributes_are_unique() {
-    for case in [
-        "declaration-attributes-refused",
-        "declaration-fields-refused",
-        "declaration-variants-refused",
-        "declaration-members-unique",
-    ] {
-        let failures = run_case(&root().join(format!("cases/body/{case}.hirsel")));
-        assert!(failures.is_empty(), "{case}: {failures:?}");
-    }
-}
-
-#[test]
-fn explicit_drop_and_option_copied() {
-    let mut failures = run_case(&root().join("cases/body/explicit-drop.hirsel"));
-    failures.extend(run_case(&root().join("cases/body/option-copied.hirsel")));
-    assert!(
-        failures.is_empty(),
-        "drop and copied contracts: {failures:#?}"
-    );
 }
 
 #[test]

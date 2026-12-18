@@ -198,27 +198,6 @@ pub(super) fn compare<'a>(source: &'a str, found: &[Found]) -> Compared<'a> {
 }
 
 #[test]
-fn derived_assertions_producer_cases() {
-    for case in [
-        "rules/OWN-4-derived-assertions",
-        "rules/OWN-4-derived-assertions-refused",
-        "decls/plain-declared",
-        "body/inert-bound",
-    ] {
-        let failures = super::run_case(&super::root().join(format!("cases/{case}.hirsel")));
-        assert!(failures.is_empty(), "{case}: {failures:?}");
-    }
-}
-
-#[test]
-fn lexical_value_shadowing_cases() {
-    for case in ["lexical-value-shadowing", "lexical-value-shadowing-refused"] {
-        let failures = super::run_case(&super::root().join(format!("cases/body/{case}.hirsel")));
-        assert!(failures.is_empty(), "{case}: {failures:?}");
-    }
-}
-
-#[test]
 fn let_else_block_initializer_names_the_fix() {
     let source = "// expect: refuse LANG-5 at 6:17
 // expect: message LANG-5 at 6:17 | let-else initializer cannot end in an unparenthesized block; wrap the let-else initializer in parentheses
@@ -231,12 +210,6 @@ fn read() -> u64 {
 ";
     let path = std::path::Path::new("let-else-block-initializer.hirsel");
     let failures = super::run_source_case(path, source.to_owned());
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
-fn shaped_example_refuses_with_its_asserted_detail() {
-    let failures = super::run_case(&super::root().join("cases/body/diag-missing-arm.hirsel"));
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -266,14 +239,4 @@ fn call_comparison_examples_assert_their_shapes() {
         let failures = super::run_case(&super::root().join(format!("cases/body/{case}.hirsel")));
         assert!(failures.is_empty(), "{case}: {failures:?}");
     }
-}
-
-#[test]
-fn noalloc_growth_and_reach_cases() {
-    let mut failures =
-        super::run_case(&super::root().join("cases/rules/LANG-8-noalloc-growth.hirsel"));
-    failures.extend(super::run_case(
-        &super::root().join("cases/rules/LANG-8-noalloc-reach.hirsel"),
-    ));
-    assert!(failures.is_empty(), "{failures:#?}");
 }

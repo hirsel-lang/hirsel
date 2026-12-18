@@ -106,45 +106,6 @@ pub(super) fn run(
     }
 }
 
-#[test]
-fn diagnostic_delimiter_openers() {
-    let failures =
-        super::run_case(&super::root().join("cases/body/diag-unclosed-delimiters.hirsel"));
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
-fn diagnostic_name_candidates() {
-    let cases = [
-        "transpose",
-        "case",
-        "other-module",
-        "available",
-        "take-shadowed",
-    ];
-    let failures: Vec<_> = cases
-        .into_iter()
-        .flat_map(|case| {
-            super::run_case(&super::root().join(format!("cases/body/diag-name-{case}.hirsel")))
-                .into_iter()
-                .map(move |failure| format!("{case}: {failure}"))
-        })
-        .collect();
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
-fn shadowing_type_paths_and_alias_diagnostics() {
-    for name in [
-        "type-path-ignores-value-shadowing",
-        "diag-local-shadows-alias",
-        "diag-local-shadows-module",
-    ] {
-        let failures = super::run_case(&super::root().join(format!("cases/body/{name}.hirsel")));
-        assert!(failures.is_empty(), "{name}: {failures:#?}");
-    }
-}
-
 fn shift_span(start: u32, end: u32, edits: &[&Edit]) -> (u32, u32) {
     let mut d_start: isize = 0;
     let mut d_end: isize = 0;

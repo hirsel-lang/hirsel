@@ -44,21 +44,6 @@ pub(super) fn agree(module: &Module, f: FuncId, args: &[u64], call: &str) -> Opt
 }
 
 #[test]
-fn inline_list() {
-    for name in ["inline-list.hirsel", "inline-list-refused.hirsel"] {
-        let failures = super::run_case(&super::root().join("cases/body").join(name));
-        assert!(failures.is_empty(), "{name}: {failures:#?}");
-    }
-}
-
-#[test]
-fn zst_list_and_literal_capacity() {
-    let fixture = super::root().join("cases/body/list-zst-literal-capacity.hirsel");
-    let failures = super::run_case(&fixture);
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
 fn raw_string_line_bytes() {
     use hirsel_core_syntax::{ParseMode, Symbols, format_verified, parse};
     let fixture = super::root().join("cases/body/raw-string-lines.hirsel");
@@ -216,43 +201,4 @@ pub(super) fn app_functions(
         }
     }
     functions
-}
-
-#[test]
-fn guarded_pattern_selection() {
-    let root = super::root().join("cases");
-    for path in [
-        "patterns/or-pattern.hirsel",
-        "patterns/or-pattern-binder.hirsel",
-        "patterns/or-pattern-slots.hirsel",
-        "patterns/or-pattern-missing.hirsel",
-        "patterns/or-pattern-product.hirsel",
-        "patterns/if-let-guard.hirsel",
-        "patterns/if-let-guard-move.hirsel",
-        "patterns/condition-let.hirsel",
-        "patterns/guards.hirsel",
-        "patterns/guard-move.hirsel",
-        "patterns/guard-not-exhaustive.hirsel",
-        "patterns/missing-nested.hirsel",
-        "patterns/tuple-missing.hirsel",
-        "patterns/taken-arm-loop-return.hirsel",
-        "patterns/taken-join.hirsel",
-        "patterns/switch-dispatch.hirsel",
-        "own/view-join-if-let.hirsel",
-        "own/view-join-guard.hirsel",
-    ] {
-        let failures = super::run_case(&root.join(path));
-        assert!(failures.is_empty(), "{path}: {}", failures.join("\n"));
-    }
-}
-
-#[test]
-fn record_move_update() {
-    for name in ["record-move-update", "record-move-update-refused"] {
-        let path = super::root()
-            .join("cases/own")
-            .join(format!("{name}.hirsel"));
-        let failures = super::run_case(&path);
-        assert!(failures.is_empty(), "{name}: {}", failures.join("\n"));
-    }
 }

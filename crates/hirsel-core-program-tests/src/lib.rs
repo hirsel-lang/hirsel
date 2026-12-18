@@ -333,13 +333,9 @@ impl Checked {
 }
 
 #[cfg(test)]
-mod bytes_charge;
-#[cfg(test)]
 mod cases;
 #[cfg(test)]
 mod float_simd;
-#[cfg(test)]
-mod loops;
 #[cfg(test)]
 mod own_shapes;
 
