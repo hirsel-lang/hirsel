@@ -19,7 +19,7 @@ pub use write::{Dirty, ModuleFile, TextBand, WriteState, Written};
 pub use read::{
     ACTIVATOR, BindingCandidate, BindingOperation, BindingTable, Descriptor, DevBinding, Handoff,
     InstallEntry, Malformed, Module, PinnedDescriptor, PrepareRecipe, RegistrationKind,
-    ServingRecipe, has_bindings_getter,
+    ServingRecipe, TextIntervals, has_bindings_getter,
 };
 pub use rows::{ROWS, abi, private_runner_row, registered_row, rows_digest};
 

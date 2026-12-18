@@ -36,7 +36,12 @@ pub(crate) fn protect(_at: usize, _bytes: usize, _access: Access) -> io::Result<
 
 pub(crate) fn discard(_at: usize, _bytes: usize) {}
 
-pub(crate) fn mappings(_rx: usize, _rw: usize, _bytes: usize) -> Option<(usize, usize)> {
+pub(crate) fn mappings(
+    _rx: usize,
+    _rw: usize,
+    _bytes: usize,
+    _overlays: &super::Overlays,
+) -> Option<(usize, usize)> {
     None
 }
 

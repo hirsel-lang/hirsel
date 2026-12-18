@@ -782,7 +782,33 @@ descriptor can write live code.
    loader then returns its text run to the slab with the trap bytes in place, maps its
    data run `PROT_NONE`, returns the data pages (`MADV_DONTNEED`), and returns both
    ranges. The range may later open as a new cohort.
-6. **`mseal`** is never applied to a slab.
+6. **Sealed text of a serving Place.** A Place a serving pool installs from a module
+   file (`install_place`) takes its own page-aligned text and data at the same offset in
+   their bands, so its data lies exactly one band length above its text. Every relocated
+   text byte then depends only on the module and that distance, never on where the
+   image lands. Its text is not written through the writer view. It is a list of
+   **runs**, each a range of one sealed object: a `memfd` written once through a private
+   mapping, kept out of fork children and core dumps, cleaned to the point of
+   unification on aarch64, then sealed against writing, resizing and further seals.
+   Each run is mapped shared over the image's range, `PROT_NONE` first, then
+   `PROT_READ | PROT_EXEC`. The range past the module's text to the next page is the trap
+   pattern. Fixups are applied and range-checked as in step 4.1, and a refusal names
+   the same fixup a full copy would.
+
+   An edit of a live, unquarantined Place maps the predecessor's runs for every 64 KiB
+   text interval whose bytes and text fixups are unchanged, and builds new runs only
+   for the others. On x86-64 a fixup whose field or ModRM byte crosses an interval
+   boundary joins the two intervals, and a joined interval is rebuilt with its
+   neighbour. When the new runs would exceed 256 or a quarter more than the text, the
+   whole text is one new run. The image's sealed objects live until its last run is
+   unmapped. Retiring the image, or refusing it after it took its room, overwrites its
+   range of the band file with the trap pattern through the writer view and maps the
+   band file back over that range, then repeats steps 4.4 and 4.5. Text the host
+   refuses to map back stays unrevoked, as in step 5, and the next reclaim maps it
+   again before it synchronizes. The slab check of step 1 still holds: every page of
+   the text band is the band file at its own offset or one recorded run of a live
+   image.
+7. **`mseal`** is never applied to a slab.
 
 ## PACK-5: The code slab on Apple targets
 

@@ -13,6 +13,10 @@ pub(crate) use linux::*;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::*;
 #[cfg(not(target_os = "linux"))]
+mod unsealed;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use unsealed::*;
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn populate_writer(_at: usize, _bytes: usize) {}
 
 #[cfg(target_os = "linux")]

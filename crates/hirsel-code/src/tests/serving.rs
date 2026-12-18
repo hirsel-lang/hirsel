@@ -675,3 +675,174 @@ fn retired_candidate_only_leaves_blocks_shared_with_its_live_predecessor() {
         assert_eq!(restored.bindings().image().digest(), db);
     }
 }
+
+/// A text fixup at `site` naming data offset `to`, written over a nop field.
+/// `valid: false` leaves the field in a form the fixup must refuse.
+fn text_fixup(text: &mut [u8], site: usize, to: i64, valid: bool) -> Fixup {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // ModRM `[rip + disp32]` before the field.
+        text[site - 1] = if valid { 0x05 } else { 0x90 };
+        text[site..site + 4].fill(0);
+        Fixup {
+            site: site as u32,
+            kind: Kind::Rel32Data,
+            bias: 4,
+            addend: to,
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let word: u32 = if valid { 0x9000_0010 } else { 0xd503_201f }; // adrp x16 / nop
+        text[site..site + 4].copy_from_slice(&word.to_le_bytes());
+        Fixup {
+            site: site as u32,
+            kind: Kind::PageData,
+            bias: 0,
+            addend: to,
+        }
+    }
+}
+
+/// A 16-block Place whose text fixups sit in intervals 0, 2 and 5, with one whose
+/// field (x86: and ModRM byte) runs across the boundary between intervals 1 and 2.
+/// Its third fixup, in interval 2, is the one `valid: false` breaks.
+fn fixed_place(edit_byte: u8, valid: bool) -> (Vec<u8>, ServingRecipe) {
+    let (mut image, recipe) = serving_image(Density::Edit, 16, edit_byte);
+    let to = SLOTS as i64;
+    #[cfg(target_arch = "x86_64")]
+    let across = 2 * BLOCK - 2;
+    #[cfg(target_arch = "aarch64")]
+    let across = 2 * BLOCK - 4;
+    let text = &mut image.text;
+    image.text_fixups = vec![
+        text_fixup(text, 100, to, true),
+        text_fixup(text, across, to, true),
+        text_fixup(text, 2 * BLOCK + 200, to, valid),
+        text_fixup(text, 5 * BLOCK + 100, to, true),
+    ];
+    (image.encode(), recipe)
+}
+
+/// The relocated text of `bytes` at `(t, d)`, by the single-pass reference.
+fn reference_text(bytes: &[u8], t: usize, d: usize) -> Vec<u8> {
+    let module = Module::parse(bytes).unwrap();
+    let mut text = module.text().to_vec();
+    let mut data = module.data().to_vec();
+    fixup::apply(
+        TARGET.arch(),
+        (&mut text, t as u64),
+        (&mut data, d as u64),
+        module.text_fixups(),
+        module.data_fixups(),
+    )
+    .unwrap();
+    text
+}
+
+fn installed_text(image: &crate::Image, len: usize) -> &[u8] {
+    // SAFETY: the caller's pin keeps the image's RX text mapped for this read.
+    unsafe { std::slice::from_raw_parts(image.text as *const u8, len) }
+}
+
+fn run_class_install(held: &ServingInstallation) {
+    // SAFETY: `class_install` is a `ret` in a published image `held` keeps live.
+    let ret: extern "C" fn() = unsafe { std::mem::transmute(held.class_install()) };
+    ret();
+}
+
+/// An edit of a live Place relocates only its changed intervals, shares the rest
+/// with the predecessor, and is byte for byte the text a cold relocation at its
+/// own addresses would produce, including a field that crosses into the edit.
+/// Retiring the predecessor traps only its range; a refused edit refuses as a
+/// cold install does and leaves every mapping accounted for.
+#[test]
+fn sealed_edit_reuses_clean_intervals_and_matches_cold_relocation() {
+    if !crate::host::slab() || !crate::host::SEALED_TEXT {
+        return;
+    }
+    let pool = || {
+        ServingInstaller::new(Config {
+            mask: Mask::PROVIDER,
+            band_bytes: 32 << 20,
+            installed_bytes: 32 << 20,
+            ..config()
+        })
+        .unwrap()
+    };
+    let installer = pool();
+    let (a, recipe) = fixed_place(0x90, true);
+    let (b, _) = fixed_place(0x91, true);
+    let text_len = Module::parse(&a).unwrap().text().len();
+    let (da, db) = (hirsel_mod::digest(&a), hirsel_mod::digest(&b));
+
+    let held_a = installer.install_place(&recipe, &a[..], da).unwrap();
+    let image_a = held_a.bindings().image().0.clone();
+    let expected = reference_text(&a, image_a.text, image_a.data);
+    assert_eq!(installed_text(&image_a, text_len), expected.as_slice());
+    let sealed_a = image_a
+        .sealed_text()
+        .expect("a serving Place maps sealed text");
+
+    let counted = Counted {
+        bytes: &b,
+        read: Cell::new(0),
+    };
+    let held_b = installer.install_place(&recipe, &counted, db).unwrap();
+    let image_b = held_b.bindings().image().0.clone();
+    assert_ne!(image_a.text, image_b.text);
+    let expected = reference_text(&b, image_b.text, image_b.data);
+    assert_eq!(installed_text(&image_b, text_len), expected.as_slice());
+    let sealed_b = image_b.sealed_text().unwrap();
+    for clean in [0, 5, 15] {
+        assert!(
+            crate::host::same_object(&sealed_a, &sealed_b, clean * BLOCK),
+            "clean interval {clean} was rebuilt instead of shared"
+        );
+    }
+    assert!(!crate::host::same_object(&sealed_a, &sealed_b, 2 * BLOCK));
+    run_class_install(&held_b);
+    assert!(installer.loader().mappings().is_some());
+
+    let at_a = image_a.text;
+    drop((image_a, held_a));
+    installer.loader().reclaim().unwrap();
+    // SAFETY: the retired range stays inside the mapped RX text band.
+    let retired = unsafe { std::slice::from_raw_parts(at_a as *const u8, text_len) };
+    #[cfg(target_arch = "x86_64")]
+    assert!(retired.iter().all(|&b| b == 0xcc));
+    #[cfg(target_arch = "aarch64")]
+    assert!(retired.iter().all(|&b| b == 0x00));
+    assert_eq!(installed_text(&image_b, text_len), expected.as_slice());
+    run_class_install(&held_b);
+    assert!(installer.loader().mappings().is_some());
+
+    let (bad, _) = fixed_place(0x91, false);
+    let dbad = hirsel_mod::digest(&bad);
+    assert_eq!(
+        pool().install_place(&recipe, &bad[..], dbad).err(),
+        Some(Refusal::Fixup(2))
+    );
+    let before = installer.loader().installed();
+    let counted = Counted {
+        bytes: &bad,
+        read: Cell::new(0),
+    };
+    assert_eq!(
+        installer.install_place(&recipe, &counted, dbad).err(),
+        Some(Refusal::Fixup(2))
+    );
+    let file = Module::parse(&bad).unwrap().geometry().file();
+    assert_eq!(
+        counted.read.get(),
+        (file.front + 32 * file.blocks + BLOCK) as u64,
+        "the refused edit was not checked as an edit of the live Place"
+    );
+    assert_eq!(installer.loader().installed(), before);
+    assert!(installer.loader().mappings().is_some());
+    assert_eq!(installed_text(&image_b, text_len), expected.as_slice());
+    run_class_install(&held_b);
+    drop((image_b, held_b));
+    installer.loader().reclaim().unwrap();
+    assert!(installer.loader().mappings().is_some());
+}

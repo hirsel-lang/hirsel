@@ -3,8 +3,10 @@
 //! A [`Loader`] installs `.hirsel-mod` images into its slab and gives counted [`Code`]
 //! handles to their entries. It holds no compiler and calls no linker: an image is
 //! copied and fixed up at RX-relative addresses. Linux keeps two whole memfd views.
-//! Only the trusted loader knows the RW address. Loaded code receives RX addresses
-//! and admitted runtime rows. Native FFI, exec and launch belong in other processes.
+//! Only the trusted loader knows the RW address. A Linux serving Place instead maps
+//! sealed read-only runs of relocated text over its range. Loaded
+//! code receives RX addresses and admitted runtime rows. Native FFI, exec and launch
+//! belong in other processes.
 
 use hirsel_core_ids::ContentHash;
 use hirsel_mod::{Malformed, Mask, Module};
@@ -211,9 +213,18 @@ struct Cohort {
     retired: u64,
     images: Vec<(Owner, ContentHash)>,
     data_owners: Vec<DataRow>,
-    /// Dead text `(offset, length)` that holds traps the host has not synchronized
-    /// its cores with. While there is any, the cohort is neither published nor recycled.
-    unsynchronized: Vec<(usize, usize)>,
+    /// Dead text that holds traps the host has not synchronized its cores with, or
+    /// sealed runs it has not yet replaced with them. While there is any, the cohort
+    /// is neither published nor recycled.
+    unsynchronized: Vec<Dead>,
+}
+
+/// Dead text at band offset `at`. `remap` says sealed runs still map it.
+#[derive(Clone, Copy)]
+struct Dead {
+    at: usize,
+    len: usize,
+    remap: bool,
 }
 
 struct Window {
@@ -239,6 +250,7 @@ struct Slab {
     /// install of that digest cold.
     places: HashMap<ContentHash, serving::Place>,
     base: Option<serving::Base>,
+    overlays: host::Overlays,
 }
 
 struct Shared {
@@ -284,6 +296,11 @@ enum ImageEntries {
 }
 
 impl Image {
+    /// The sealed runs of this image's text, which an edit may take its clean pages from.
+    fn sealed_text(&self) -> Option<Arc<host::SealedText>> {
+        self.retire.as_ref()?.sealed.clone()
+    }
+
     fn entry_index(&self, want: &Want<'_>) -> Option<usize> {
         match &self.entries {
             ImageEntries::Native { entries, .. } => {
@@ -365,9 +382,14 @@ impl Shared {
         };
         cohort.state = match publish() {
             Ok(()) => {
-                // The whole run was synchronized, the dead text in it included.
-                let dead = cohort.unsynchronized.drain(..);
-                let dead = dead.map(|(_, length)| length as u64).sum();
+                // The whole run was synchronized, the dead traps in it included.
+                let mut dead = 0;
+                cohort.unsynchronized.retain(|entry| {
+                    if !entry.remap {
+                        dead += entry.len as u64;
+                    }
+                    entry.remap
+                });
                 self.unrevoked.fetch_sub(dead, Ordering::Relaxed);
                 let rows: Vec<Owner> = cohort.images.iter().map(|(row, _)| row.clone()).collect();
                 self.table.change(text, &rows);
@@ -471,6 +493,7 @@ impl Loader {
             installed: 0,
             places: HashMap::new(),
             base: None,
+            overlays: Default::default(),
         };
         Ok(Self(Arc::new(Shared {
             config,
@@ -583,7 +606,10 @@ impl Loader {
     /// host counts them.
     pub fn mappings(&self) -> Option<(usize, usize)> {
         let text = self.0.text(0);
-        host::mappings(text, self.0.writer, self.0.config.band_bytes)
+        let band = self.0.config.band_bytes;
+        // The lock keeps the sealed runs as listed while the maps are read.
+        let slab = self.0.slab.lock().unwrap();
+        host::mappings(text, self.0.writer, band, &slab.overlays)
     }
 
     /// Bytes of dead text the host has not synchronized its cores with. Their cohorts
@@ -627,7 +653,7 @@ impl Loader {
         serving: Option<&ServingInstaller>,
     ) -> Result<Arc<Image>, Refusal> {
         let module = Module::parse(bytes).map_err(Refusal::Malformed)?;
-        self.load_module(&module, digest, want, flush, serving)
+        self.load_module(&module, digest, want, flush, serving, None)
     }
 
     fn load_module(
@@ -637,6 +663,7 @@ impl Loader {
         want: Option<&Want<'_>>,
         flush: bool,
         serving: Option<&ServingInstaller>,
+        sealed: Option<host::Request>,
     ) -> Result<Arc<Image>, Refusal> {
         let shared = &*self.0;
         let config = &shared.config;
@@ -680,7 +707,7 @@ impl Loader {
         let held = slab.images.get(&digest).and_then(|held| held.1.upgrade());
         let image = match held {
             Some(held) => held,
-            None => self.install(&mut slab, module, digest, private_runner_row)?,
+            None => self.install(&mut slab, module, digest, private_runner_row, sealed)?,
         };
         shared.settled(slab, image, flush)
     }
@@ -740,6 +767,7 @@ impl Loader {
                 bytes: 0,
                 retired: false,
                 cause_data: None,
+                sealed: None,
             })),
         });
         slab.images
