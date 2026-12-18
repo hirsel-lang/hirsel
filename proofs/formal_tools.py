@@ -5,31 +5,36 @@ The tools live outside the repository, under FORMAL_TOOLS (default
 refuses a tool whose bytes or revision differ from its pin here.
 
     python3 proofs/formal_tools.py --fetch [tlc] [veil]
-        install each named tool (default tlc): the TLC and CommunityModules jars from their
-        release URLs into FORMAL_TOOLS, Veil cloned into VEIL_DIR
+        install each named tool (default tlc): the TLC jar from the pinned TLA+ VS Code extension
+        on Open VSX and the CommunityModules jar from its release into FORMAL_TOOLS, Veil cloned
+        into VEIL_DIR
 """
 
 import functools
 import hashlib
+import io
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
 import urllib.request
+import zipfile
 
 TOOLS = Path(os.environ.get("FORMAL_TOOLS", Path.home() / ".local" / "opt" / "fleet-formal"))
 VEIL_DIR = Path(os.environ.get("VEIL_DIR", "/tmp/ref-veil"))
 
-# tla2tools.jar built from tlaplus/tlaplus 5073dc59fc5b1e90558b178f034f910a0d1aab2d. Upstream re-publishes
-# its v1.8.0 asset in place, so the jar comes from a hirsel-lang/hirsel release that holds these bytes.
+# tla2tools.jar built from tlaplus/tlaplus 5073dc59fc5b1e90558b178f034f910a0d1aab2d (its X-Git-Revision).
+# Upstream re-publishes its v1.8.0 release asset in place, so these exact bytes come from the
+# extension/tools/tla2tools.jar of tlaplus.vscode-ide 2026.12.31944 on Open VSX, an archive pinned by size and sha256.
 TLC = ("tla2tools-1.8.0.jar", "05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e")
+TLC_ARCHIVE = ("https://open-vsx.org/api/tlaplus/vscode-ide/2026.12.31944/file/tlaplus.vscode-ide-2026.12.31944.vsix",
+               18583255, "815687776582ef36657d17b93bde5d5ac7975e28c7b867cc036f6815e9fa9702")
 # tlaplus/CommunityModules release 202611191749, its CommunityModules-deps.jar asset.
 COMMUNITY = ("CommunityModules-deps.jar", "5ca48222f7d137accbbae1e632ccfee14d786a2ad16ee31fe27fc540ee2dd8ba")
-SOURCES = {
-    TLC: "https://github.com/hirsel-lang/hirsel/releases/download/tla2tools-5073dc5/tla2tools.jar",
-    COMMUNITY: "https://github.com/tlaplus/CommunityModules/releases/download/202611191749/CommunityModules-deps.jar",
-}
+COMMUNITY_URL = "https://github.com/tlaplus/CommunityModules/releases/download/202611191749/CommunityModules-deps.jar"
+# The most any download may send; the pinned archive and jars are far smaller.
+DOWNLOAD_LIMIT = 64 << 20
 VEIL = "b1128cc5e0df337443b268e3c78dd2aaabf2706e"
 VEIL_REPO = "https://github.com/verse-lab/veil"
 
@@ -80,17 +85,38 @@ def pinned_file(name, sha256):
     return path
 
 
+def download(url):
+    with urllib.request.urlopen(url, timeout=120) as response:
+        data = response.read(DOWNLOAD_LIMIT + 1)
+    if len(data) > DOWNLOAD_LIMIT:
+        raise SystemExit(f"{url} sends more than {DOWNLOAD_LIMIT} bytes")
+    return data
+
+
+def tlc_jar():
+    """The TLC jar read in memory from the pinned extension archive, once its size and sha256 match."""
+    url, size, sha256 = TLC_ARCHIVE
+    data = download(url)
+    actual = hashlib.sha256(data).hexdigest()
+    if (len(data), actual) != (size, sha256):
+        raise SystemExit(f"{url} has {len(data)} bytes with sha256 {actual}; the pin is {size} bytes with sha256 {sha256}")
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return archive.read("extension/tools/tla2tools.jar")
+
+
+SOURCES = {TLC: tlc_jar, COMMUNITY: lambda: download(COMMUNITY_URL)}
+
+
 def fetch_tlc():
-    """Download each pinned jar FORMAL_TOOLS lacks from its release and check its bytes."""
+    """Download each pinned jar FORMAL_TOOLS lacks from its source and check its bytes."""
     TOOLS.mkdir(parents=True, exist_ok=True)
-    for (name, sha256), url in SOURCES.items():
+    for (name, sha256), read in SOURCES.items():
         path = TOOLS / name
         if not path.is_file():
-            with urllib.request.urlopen(url, timeout=120) as response:
-                data = response.read()
+            data = read()
             actual = hashlib.sha256(data).hexdigest()
             if actual != sha256:
-                raise SystemExit(f"{url} has sha256 {actual}; the pin is {sha256}")
+                raise SystemExit(f"the downloaded {name} has sha256 {actual}; the pin is {sha256}")
             partial = path.with_name(name + ".partial")
             partial.write_bytes(data)
             partial.rename(path)
